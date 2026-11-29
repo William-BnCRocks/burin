@@ -1,0 +1,428 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const kernel = @import("kernel.zig");
+const protocol = @import("protocol.zig");
+const layout = @import("layout.zig");
+const cpu_raster = @import("cpu_raster.zig");
+const theme = @import("theme.zig");
+const transport = @import("transport.zig");
+const parity = @import("parity.zig");
+const gpu = @import("gpu.zig");
+const spatial_grid = @import("spatial_grid.zig");
+const damage_mod = @import("damage.zig");
+const instance = @import("instance.zig");
+
+pub const SimConfig = struct {
+    seed: u64 = 0xB041_0001,
+    steps: u32 = 250,
+    width: u32 = 160,
+    height: u32 = 120,
+};
+
+pub const SimResult = struct {
+    seed: u64,
+    steps_executed: u32,
+    commands_ingested: u32,
+    final_frame_hash: u64,
+    final_node_count: u32,
+    final_instance_count: u32,
+};
+
+/// Runs a seeded deterministic simulation fuzzing node upserts, removals, viewport resizes,
+/// spring retargets, pointer hit-tests, and CPU SDF rasterization.
+/// Optionally records every emitted wire command into `record_log`.
+/// Zero heap allocations occur inside the simulation loop.
+pub fn runSimulation(
+    k: *kernel.Kernel,
+    fb: *cpu_raster.Framebuffer,
+    cfg: SimConfig,
+) !SimResult {
+    return runSimulationRecorded(k, fb, cfg, null);
+}
+
+pub fn runSimulationRecorded(
+    k: *kernel.Kernel,
+    fb: *cpu_raster.Framebuffer,
+    cfg: SimConfig,
+    record_log: ?*transport.CommandLog,
+) !SimResult {
+    assert(cfg.width == fb.width and cfg.height == fb.height);
+    assert(cfg.steps > 0);
+
+    k.initInPlace(cfg.width, cfg.height);
+    if (record_log) |log| log.reset();
+    const dark = theme.resolve(true);
+
+    var prng = std.Random.DefaultPrng.init(cfg.seed);
+    const rng = prng.random();
+
+    var seq: u32 = 1;
+    var commands_ingested: u32 = 0;
+
+    var root_cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+        .payload = .{ .upsert_node = .{
+            .node_id = 1,
+            .parent_id = 0,
+            .width = 0,
+            .height = 0,
+            .pos_x = 0,
+            .pos_y = 0,
+            .padding = 8,
+            .gap = 6,
+            .radius = 0,
+            .border_width = 0,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = dark.bg,
+            .border_rgba = .{ 0, 0, 0, 0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = @intFromEnum(layout.LayoutDir.column),
+            .align_items = @intFromEnum(layout.Align.center),
+            .position_mode = @intFromEnum(layout.PositionMode.relative),
+            .role = @intFromEnum(layout.Role.container),
+            .flags = protocol.Command.FLAG_FILL_W | protocol.Command.FLAG_FILL_H | protocol.Command.FLAG_CLIP_CHILDREN,
+            .label_len = 4,
+            .label = "root\x00\x00\x00".*,
+        } },
+    };
+    root_cmd.finalize();
+    try k.ingest(&root_cmd);
+    if (record_log) |log| log.record(root_cmd) catch {};
+    seq += 1;
+    commands_ingested += 1;
+
+    var step_i: u32 = 0;
+    while (step_i < cfg.steps) : (step_i += 1) {
+        const op_roll = rng.uintLessThan(u8, 10);
+        if (op_roll < 4) {
+            const node_id: u32 = 2 + rng.uintLessThan(u32, 24);
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+                .payload = .{ .upsert_node = .{
+                    .node_id = node_id,
+                    .parent_id = 1,
+                    .width = @floatFromInt(20 + rng.uintLessThan(u32, 80)),
+                    .height = @floatFromInt(12 + rng.uintLessThan(u32, 30)),
+                    .pos_x = 0,
+                    .pos_y = 0,
+                    .padding = 4,
+                    .gap = 4,
+                    .radius = @floatFromInt(rng.uintLessThan(u32, 10)),
+                    .border_width = if (rng.boolean()) 1.0 else 0.0,
+                    .shadow_blur = if (rng.boolean()) 3.0 else 0.0,
+                    .shadow_offset_y = 1.0,
+                    .fill_rgba = if (rng.boolean()) dark.accent else dark.surface_elevated,
+                    .border_rgba = dark.border,
+                    .shadow_rgba = dark.shadow,
+                    .dir = @intFromEnum(layout.LayoutDir.row),
+                    .align_items = @intFromEnum(layout.Align.center),
+                    .position_mode = @intFromEnum(layout.PositionMode.relative),
+                    .role = @intFromEnum(layout.Role.button),
+                    .flags = protocol.Command.FLAG_FOCUSABLE,
+                    .label_len = 3,
+                    .label = "btn\x00\x00\x00\x00".*,
+                } },
+            };
+            cmd.finalize();
+            if (k.ingest(&cmd)) |_| {
+                if (record_log) |log| log.record(cmd) catch {};
+            } else |_| {}
+            seq += 1;
+            commands_ingested += 1;
+        } else if (op_roll < 6) {
+            const node_id: u32 = 2 + rng.uintLessThan(u32, 24);
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_spring_target), .seq = seq },
+                .payload = .{ .spring_target = .{
+                    .node_id = node_id,
+                    .field = rng.uintLessThan(u8, 4),
+                    .target = @floatFromInt(10 + rng.uintLessThan(u32, 90)),
+                    .duration_s = 0.2,
+                    .bounce = 0.15,
+                } },
+            };
+            cmd.finalize();
+            if (k.ingest(&cmd)) |_| {
+                if (record_log) |log| log.record(cmd) catch {};
+            } else |_| {}
+            seq += 1;
+            commands_ingested += 1;
+        } else if (op_roll < 8) {
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.pointer_event), .seq = seq },
+                .payload = .{ .pointer = .{
+                    .kind = @intFromEnum(protocol.PointerKind.move),
+                    .button = 0,
+                    .x = @floatFromInt(rng.uintLessThan(u32, cfg.width)),
+                    .y = @floatFromInt(rng.uintLessThan(u32, cfg.height)),
+                } },
+            };
+            cmd.finalize();
+            try k.ingest(&cmd);
+            if (record_log) |log| log.record(cmd) catch {};
+            seq += 1;
+            commands_ingested += 1;
+        } else {
+            const node_id: u32 = 2 + rng.uintLessThan(u32, 24);
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.remove_node), .seq = seq },
+                .payload = .{ .remove_node = .{ .node_id = node_id } },
+            };
+            cmd.finalize();
+            try k.ingest(&cmd);
+            if (record_log) |log| log.record(cmd) catch {};
+            seq += 1;
+            commands_ingested += 1;
+        }
+
+        var commit_cmd: protocol.Command = .{
+            .header = .{ .opcode = @intFromEnum(protocol.Opcode.commit_frame), .seq = seq },
+            .payload = .{ .commit = .{ .dt_ns = 8_333_333 } },
+        };
+        commit_cmd.finalize();
+        try k.ingest(&commit_cmd);
+        if (record_log) |log| log.record(commit_cmd) catch {};
+        seq += 1;
+    }
+
+    cpu_raster.rasterize(fb, k.drawList(), dark.bg);
+
+    return .{
+        .seed = cfg.seed,
+        .steps_executed = cfg.steps,
+        .commands_ingested = commands_ingested,
+        .final_frame_hash = fb.hash64(),
+        .final_node_count = k.arena.node_count,
+        .final_instance_count = k.instance_count,
+    };
+}
+
+test "seeded simulation is bit-exact deterministic across replays" {
+    const gpa = std.testing.allocator;
+    const k = try gpa.create(kernel.Kernel);
+    defer gpa.destroy(k);
+
+    const pixels = try gpa.alloc(u8, 128 * 96 * 4);
+    defer gpa.free(pixels);
+    var fb = cpu_raster.Framebuffer.init(128, 96, pixels);
+
+    const cfg: SimConfig = .{
+        .seed = 0x5EED_1234_ABCD,
+        .steps = 300,
+        .width = 128,
+        .height = 96,
+    };
+
+    const r1 = try runSimulation(k, &fb, cfg);
+    const r2 = try runSimulation(k, &fb, cfg);
+
+    try std.testing.expectEqual(r1.final_frame_hash, r2.final_frame_hash);
+    try std.testing.expectEqual(r1.final_node_count, r2.final_node_count);
+    try std.testing.expectEqual(r1.final_instance_count, r2.final_instance_count);
+    try std.testing.expect(r1.commands_ingested > 200);
+}
+
+test "recorded binary wire stream replays to 0-pixel-diff parity" {
+    const gpa = std.testing.allocator;
+    const k_live = try gpa.create(kernel.Kernel);
+    defer gpa.destroy(k_live);
+    const k_replay = try gpa.create(kernel.Kernel);
+    defer gpa.destroy(k_replay);
+    const log = try gpa.create(transport.CommandLog);
+    defer gpa.destroy(log);
+    const log2 = try gpa.create(transport.CommandLog);
+    defer gpa.destroy(log2);
+    const upload = try gpa.create(gpu.FrameUpload);
+    defer gpa.destroy(upload);
+
+    const p1 = try gpa.alloc(u8, 128 * 96 * 4);
+    defer gpa.free(p1);
+    const p2 = try gpa.alloc(u8, 128 * 96 * 4);
+    defer gpa.free(p2);
+    var fb1 = cpu_raster.Framebuffer.init(128, 96, p1);
+    var fb2 = cpu_raster.Framebuffer.init(128, 96, p2);
+
+    const cfg: SimConfig = .{ .seed = 0xCAFE_BABE, .steps = 500, .width = 128, .height = 96 };
+    _ = try runSimulationRecorded(k_live, &fb1, cfg, log);
+
+    const wire_buf = try gpa.alloc(u8, @as(usize, log.count) * 128);
+    defer gpa.free(wire_buf);
+    const encoded = try log.encodeStream(wire_buf);
+    _ = try log2.decodeStream(encoded);
+
+    k_replay.initInPlace(128, 96);
+    for (log2.slice()) |*cmd| {
+        try k_replay.ingest(cmd);
+    }
+
+    var oracle: gpu.CpuOracleBackend = .{};
+    upload.reset(128, 96, theme.DARK.bg, k_replay.frame_index);
+    try upload.pushInstances(k_replay.drawList());
+    oracle.backend().submit(upload, null, &fb2);
+
+    const report = parity.compareFramebuffers(&fb1, &fb2, 0, 0.0);
+    try std.testing.expect(report.passed);
+    try std.testing.expectEqual(@as(u32, 0), report.mismatched_pixels);
+    try std.testing.expectEqual(@as(u8, 0), report.max_channel_delta);
+}
+
+test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-frame oracle bit-for-bit across 60 frames" {
+    const gpa = std.testing.allocator;
+    const W: u32 = 160;
+    const H: u32 = 120;
+    const k = try gpa.create(kernel.Kernel);
+    defer gpa.destroy(k);
+    const sg = try gpa.create(spatial_grid.SpatialGrid);
+    defer gpa.destroy(sg);
+    sg.* = spatial_grid.SpatialGrid.init(W, H);
+
+    const p_full = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(p_full);
+    const p_tiled = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(p_tiled);
+    var fb_full = cpu_raster.Framebuffer.init(W, H, p_full);
+    var fb_tiled = cpu_raster.Framebuffer.init(W, H, p_tiled);
+
+    const prev_insts = try gpa.alloc(instance.Instance, kernel.MAX_INSTANCES);
+    defer gpa.free(prev_insts);
+    var prev_len: usize = 0;
+
+    k.initInPlace(W, H);
+    const dark = theme.resolve(true);
+
+    var prng = std.Random.DefaultPrng.init(0xD57_F022_711E);
+    const rng = prng.random();
+    var seq: u32 = 1;
+
+    var root_cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+        .payload = .{ .upsert_node = .{
+            .node_id = 1,
+            .parent_id = 0,
+            .width = 0,
+            .height = 0,
+            .pos_x = 0,
+            .pos_y = 0,
+            .padding = 6,
+            .gap = 4,
+            .radius = 0,
+            .border_width = 0,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = dark.bg,
+            .border_rgba = .{ 0, 0, 0, 0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = @intFromEnum(layout.LayoutDir.column),
+            .align_items = @intFromEnum(layout.Align.center),
+            .position_mode = @intFromEnum(layout.PositionMode.relative),
+            .role = @intFromEnum(layout.Role.container),
+            .flags = protocol.Command.FLAG_FILL_W | protocol.Command.FLAG_FILL_H,
+            .label_len = 4,
+            .label = "root\x00\x00\x00".*,
+        } },
+    };
+    root_cmd.finalize();
+    try k.ingest(&root_cmd);
+    seq += 1;
+
+    var dt: damage_mod.DamageTracker = .{};
+    var frame: u32 = 0;
+    while (frame < 60) : (frame += 1) {
+        const op_roll = rng.uintLessThan(u8, 10);
+        const node_id: u32 = 2 + rng.uintLessThan(u32, 16);
+        if (op_roll < 5) {
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+                .payload = .{ .upsert_node = .{
+                    .node_id = node_id,
+                    .parent_id = 1,
+                    .width = @floatFromInt(18 + rng.uintLessThan(u32, 64)),
+                    .height = @floatFromInt(10 + rng.uintLessThan(u32, 20)),
+                    .pos_x = 0,
+                    .pos_y = 0,
+                    .padding = 4,
+                    .gap = 4,
+                    .radius = @floatFromInt(rng.uintLessThan(u32, 6)),
+                    .border_width = if (rng.boolean()) 1.0 else 0.0,
+                    .shadow_blur = 0,
+                    .shadow_offset_y = 0,
+                    .fill_rgba = if (rng.boolean()) dark.accent else dark.surface_elevated,
+                    .border_rgba = dark.border,
+                    .shadow_rgba = .{ 0, 0, 0, 0 },
+                    .dir = @intFromEnum(layout.LayoutDir.row),
+                    .align_items = @intFromEnum(layout.Align.center),
+                    .position_mode = @intFromEnum(layout.PositionMode.relative),
+                    .role = @intFromEnum(layout.Role.button),
+                    .flags = protocol.Command.FLAG_FOCUSABLE,
+                    .label_len = 3,
+                    .label = "btn\x00\x00\x00\x00".*,
+                } },
+            };
+            cmd.finalize();
+            k.ingest(&cmd) catch {};
+            seq += 1;
+        } else if (op_roll < 8) {
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_spring_target), .seq = seq },
+                .payload = .{ .spring_target = .{
+                    .node_id = node_id,
+                    .field = rng.uintLessThan(u8, 4),
+                    .target = @floatFromInt(12 + rng.uintLessThan(u32, 60)),
+                    .duration_s = 0.18,
+                    .bounce = 0.1,
+                } },
+            };
+            cmd.finalize();
+            k.ingest(&cmd) catch {};
+            seq += 1;
+        } else {
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.remove_node), .seq = seq },
+                .payload = .{ .remove_node = .{ .node_id = node_id } },
+            };
+            cmd.finalize();
+            try k.ingest(&cmd);
+            seq += 1;
+        }
+
+        var commit_cmd: protocol.Command = .{
+            .header = .{ .opcode = @intFromEnum(protocol.Opcode.commit_frame), .seq = seq },
+            .payload = .{ .commit = .{ .dt_ns = 16_666_667 } },
+        };
+        commit_cmd.finalize();
+        try k.ingest(&commit_cmd);
+        seq += 1;
+
+        const curr = k.drawList();
+        if (frame == 0) {
+            dt.markFull(@floatFromInt(W), @floatFromInt(H));
+        } else {
+            dt.diffInstances(prev_insts[0..prev_len], curr, @floatFromInt(W), @floatFromInt(H));
+        }
+        _ = cpu_raster.rasterizeTiledDamageWithAtlas(&fb_tiled, curr, dark.bg, null, null, sg, &dt);
+        cpu_raster.rasterizeWithAtlas(&fb_full, curr, dark.bg, null, null);
+
+        // Bit-for-bit equality on every single frame!
+        try std.testing.expectEqual(fb_full.hash64(), fb_tiled.hash64());
+
+        // SpatialGrid hit test must agree with reverse-painter scan at random probe coordinates.
+        const px: f32 = @floatFromInt(rng.uintLessThan(u32, W));
+        const py: f32 = @floatFromInt(rng.uintLessThan(u32, H));
+        const sg_hit = sg.hitTestTopmost(curr, px, py);
+        var expected_hit: ?u16 = null;
+        var ri: usize = curr.len;
+        while (ri > 0) {
+            ri -= 1;
+            const r = curr[ri].rect;
+            if (px >= r[0] and px <= r[0] + r[2] and py >= r[1] and py <= r[1] + r[3]) {
+                expected_hit = @intCast(ri);
+                break;
+            }
+        }
+        try std.testing.expectEqual(expected_hit, sg_hit);
+
+        @memcpy(prev_insts[0..curr.len], curr);
+        prev_len = curr.len;
+    }
+}

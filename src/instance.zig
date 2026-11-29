@@ -1,0 +1,108 @@
+const std = @import("std");
+const assert = std.debug.assert;
+
+/// Primitive kind drawn by the shared uber-quad pipeline (CPU oracle and GPU backend).
+pub const Kind = enum(u32) {
+    rect = 0,
+    glyph = 1,
+    backdrop_blur = 2,
+    glow = 3,
+    segment = 4,
+    arc = 5,
+};
+
+/// 128-byte fixed-layout draw record shared verbatim between the deterministic CPU
+/// reference rasterizer and GPU instanced uber-quad shaders.
+pub const Instance = extern struct {
+    /// Device-pixel bounding box: [x, y, width, height].
+    /// For `segment`: [x0, y0, x1, y1].
+    /// For `arc`: [cx, cy, radius, thickness].
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Per-corner radii: [top_left, top_right, bottom_right, bottom_left].
+    /// For `glyph`: [u0, v0, u1, v1] in atlas pixel coordinates.
+    /// For `arc`: [start_angle_rad, sweep_angle_rad, glow_radius, 0].
+    radii: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Primary fill color in straight RGBA [0.0, 1.0].
+    fill_rgba: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Border color for `rect` / `backdrop_blur`, or secondary gradient color when FLAG_GRADIENT is set.
+    border_rgba: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Shadow color for `rect`, or glow/secondary tint for `segment` / `arc` / `backdrop_blur`.
+    shadow_rgba: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Clip rectangle in device pixels: [x, y, width, height].
+    clip_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Stroke width (rect/backdrop) or segment thickness (segment).
+    border_width: f32 = 0,
+    /// Soft shadow blur radius (rect), backdrop blur radius (backdrop_blur), or glow spread (segment/glow).
+    shadow_blur: f32 = 0,
+    /// Shadow X offset (rect) or gradient angle in radians (when FLAG_GRADIENT is set).
+    shadow_offset_x: f32 = 0,
+    /// Shadow Y offset (rect) or specular rim strength (when FLAG_SPECULAR_RIM is set).
+    shadow_offset_y: f32 = 0,
+    /// Primitive kind (Kind enum value).
+    kind: u32 = @intFromEnum(Kind.rect),
+    /// Bitflags.
+    flags: u32 = 0,
+    /// Stable retained node identifier for inspection and picking.
+    node_id: u32 = 0,
+    /// Monotonic paint order index.
+    z_order: u32 = 0,
+
+    pub const FLAG_CLIP_ENABLED: u32 = 1 << 0;
+    pub const FLAG_GRADIENT: u32 = 1 << 1;
+    pub const FLAG_SPECULAR_RIM: u32 = 1 << 2;
+    pub const FLAG_ADDITIVE: u32 = 1 << 3;
+
+    pub fn assertValid(self: *const Instance) void {
+        for (self.rect) |v| assert(std.math.isFinite(v));
+        for (self.radii) |v| assert(std.math.isFinite(v));
+        for (self.fill_rgba) |v| assert(std.math.isFinite(v) and v >= 0.0 and v <= 1.0);
+        for (self.border_rgba) |v| assert(std.math.isFinite(v) and v >= 0.0 and v <= 1.0);
+        for (self.shadow_rgba) |v| assert(std.math.isFinite(v) and v >= 0.0 and v <= 1.0);
+        for (self.clip_rect) |v| assert(std.math.isFinite(v));
+        assert(std.math.isFinite(self.border_width) and self.border_width >= 0.0);
+        assert(std.math.isFinite(self.shadow_blur) and self.shadow_blur >= 0.0);
+        assert(std.math.isFinite(self.shadow_offset_x));
+        assert(std.math.isFinite(self.shadow_offset_y));
+        const k = std.enums.fromInt(Kind, self.kind) orelse unreachable;
+        if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow) {
+            assert(self.rect[2] >= 0.0);
+            assert(self.rect[3] >= 0.0);
+        }
+    }
+
+    pub fn clipEnabled(self: *const Instance) bool {
+        return (self.flags & FLAG_CLIP_ENABLED) != 0;
+    }
+
+    pub fn gradientEnabled(self: *const Instance) bool {
+        return (self.flags & FLAG_GRADIENT) != 0;
+    }
+
+    pub fn specularRimEnabled(self: *const Instance) bool {
+        return (self.flags & FLAG_SPECULAR_RIM) != 0;
+    }
+
+    pub fn additiveEnabled(self: *const Instance) bool {
+        return (self.flags & FLAG_ADDITIVE) != 0;
+    }
+};
+
+comptime {
+    assert(@sizeOf(Instance) == 128);
+}
+
+test "instance layout is exactly 128 bytes across all primitive kinds" {
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(Instance));
+    const inst: Instance = .{
+        .rect = .{ 10, 20, 100, 40 },
+        .radii = .{ 8, 8, 8, 8 },
+        .fill_rgba = .{ 0.2, 0.4, 0.8, 1.0 },
+        .kind = @intFromEnum(Kind.backdrop_blur),
+        .flags = Instance.FLAG_SPECULAR_RIM,
+        .node_id = 7,
+        .z_order = 1,
+    };
+    inst.assertValid();
+    try std.testing.expect(!inst.clipEnabled());
+    try std.testing.expect(inst.specularRimEnabled());
+}

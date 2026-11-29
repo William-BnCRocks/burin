@@ -1,0 +1,337 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const mod = b.addModule("burin", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+    });
+
+    const lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    b.installArtifact(lib);
+
+    const exe = b.addExecutable(.{
+        .name = "burin",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+
+    const showcase = b.addExecutable(.{
+        .name = "burin-showcase",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/showcase.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(showcase);
+
+    const console = b.addExecutable(.{
+        .name = "burin-console",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/telemetry_console.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(console);
+
+    const deck = b.addExecutable(.{
+        .name = "burin-deck",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/command_deck.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(deck);
+
+    const graph = b.addExecutable(.{
+        .name = "burin-graph",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/node_graph_studio.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(graph);
+
+    const dock_exe = b.addExecutable(.{
+        .name = "burin-dock",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/dock_particle_studio.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(dock_exe);
+
+    const grid_exe = b.addExecutable(.{
+        .name = "burin-grid",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/datagrid_toast_studio.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(grid_exe);
+
+    const flame_exe = b.addExecutable(.{
+        .name = "burin-flame",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/flamegraph_popover_studio.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(flame_exe);
+
+    const diff_exe = b.addExecutable(.{
+        .name = "burin-diff",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/diff_minimap_studio.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(diff_exe);
+
+    const synth_exe = b.addExecutable(.{
+        .name = "burin-synth",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/synth_cockpit.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "burin", .module = mod } },
+        }),
+    });
+    b.installArtifact(synth_exe);
+
+    const orbital_exe = b.addExecutable(.{
+        .name = "burin-orbital",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/orbital_mission.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "burin", .module = mod } },
+        }),
+    });
+    b.installArtifact(orbital_exe);
+
+    const cosmic_exe = b.addExecutable(.{
+        .name = "burin-spring-net",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/spring_net_57k.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "burin", .module = mod } },
+        }),
+    });
+    b.installArtifact(cosmic_exe);
+
+    const physics_exe = b.addExecutable(.{
+        .name = "burin-physics",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/fluid_physics_lab.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "burin", .module = mod } },
+        }),
+    });
+    b.installArtifact(physics_exe);
+
+    const font_exe = b.addExecutable(.{
+        .name = "burin-font",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/vector_font_drag_studio.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(font_exe);
+
+    const replay = b.addExecutable(.{
+        .name = "burin-replay",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/recorder_replay.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(replay);
+
+    const bench = b.addExecutable(.{
+        .name = "burin-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(bench);
+
+    // Freestanding WebAssembly module for browser hosts.
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const wasm = b.addExecutable(.{
+        .name = "burin",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm_api.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        }),
+    });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    const install_wasm = b.addInstallArtifact(wasm, .{});
+    const wasm_step = b.step("wasm", "Build freestanding wasm32 module (zig-out/bin/burin.wasm)");
+    wasm_step.dependOn(&install_wasm.step);
+
+    const run_step = b.step("run", "Run the headless Burin demo");
+    const run_cmd = b.addRunArtifact(exe);
+    run_step.dependOn(&run_cmd.step);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    const showcase_step = b.step("showcase", "Render all 3 animated Burin visual showcases to demo/");
+    const run_showcase = b.addRunArtifact(showcase);
+    showcase_step.dependOn(&run_showcase.step);
+    run_showcase.step.dependOn(b.getInstallStep());
+
+    const console_step = b.step("console", "Render the animated Telemetry Console showcase to demo/");
+    const run_console = b.addRunArtifact(console);
+    console_step.dependOn(&run_console.step);
+    run_console.step.dependOn(b.getInstallStep());
+
+    const deck_step = b.step("deck", "Render the animated Command Deck showcase to demo/");
+    const run_deck = b.addRunArtifact(deck);
+    deck_step.dependOn(&run_deck.step);
+    run_deck.step.dependOn(b.getInstallStep());
+
+    const graph_step = b.step("graph", "Render the animated Node Graph + Syntax Studio showcase to demo/");
+    const run_graph = b.addRunArtifact(graph);
+    graph_step.dependOn(&run_graph.step);
+    run_graph.step.dependOn(b.getInstallStep());
+
+    const dock_step = b.step("dock", "Render the animated Docking Split-Pane + Particle Studio showcase to demo/");
+    const run_dock = b.addRunArtifact(dock_exe);
+    dock_step.dependOn(&run_dock.step);
+    run_dock.step.dependOn(b.getInstallStep());
+
+    const grid_step = b.step("grid", "Render the animated Sortable DataGrid + Spring Toast Studio showcase to demo/");
+    const run_grid = b.addRunArtifact(grid_exe);
+    grid_step.dependOn(&run_grid.step);
+    run_grid.step.dependOn(b.getInstallStep());
+
+    const flame_step = b.step("flame", "Render the animated Flamegraph Waterfall + Anchor Popover Studio showcase to demo/");
+    const run_flame = b.addRunArtifact(flame_exe);
+    flame_step.dependOn(&run_flame.step);
+    run_flame.step.dependOn(b.getInstallStep());
+
+    const diff_step = b.step("diff", "Render the animated Code Diff LCS + Spatial Minimap Studio showcase to demo/");
+    const run_diff = b.addRunArtifact(diff_exe);
+    diff_step.dependOn(&run_diff.step);
+    run_diff.step.dependOn(b.getInstallStep());
+
+    const synth_step = b.step("synth", "Render Modular Synthesizer + Lissajous Oscilloscope showcase");
+    const run_synth = b.addRunArtifact(synth_exe);
+    synth_step.dependOn(&run_synth.step);
+    run_synth.step.dependOn(b.getInstallStep());
+
+    const orbital_step = b.step("orbital", "Render 3D Orbital Telemetry + Aerospace HUD showcase");
+    const run_orbital = b.addRunArtifact(orbital_exe);
+    orbital_step.dependOn(&run_orbital.step);
+    run_orbital.step.dependOn(b.getInstallStep());
+
+    const cosmic_step = b.step("spring-net", "Render Powers-of-10 Cosmic Cloth Zoom (84 to 1B+ nodes)");
+    const run_cosmic = b.addRunArtifact(cosmic_exe);
+    cosmic_step.dependOn(&run_cosmic.step);
+    run_cosmic.step.dependOn(b.getInstallStep());
+
+    const physics_step = b.step("physics", "Render 2D Spring-Cloth + Gravity Physics Lab showcase");
+    const run_physics = b.addRunArtifact(physics_exe);
+    physics_step.dependOn(&run_physics.step);
+    run_physics.step.dependOn(b.getInstallStep());
+
+    const font_step = b.step("font", "Render the animated TrueType Bezier Font + Drag & Drop Studio showcase to demo/");
+    const run_font = b.addRunArtifact(font_exe);
+    font_step.dependOn(&run_font.step);
+    run_font.step.dependOn(b.getInstallStep());
+
+    const replay_step = b.step("replay", "Record and replay a binary wire stream and verify 0-pixel-diff parity");
+    const run_replay = b.addRunArtifact(replay);
+    replay_step.dependOn(&run_replay.step);
+    run_replay.step.dependOn(b.getInstallStep());
+
+    const bench_step = b.step("bench", "Run deterministic performance benchmarks");
+    const run_bench = b.addRunArtifact(bench);
+    bench_step.dependOn(&run_bench.step);
+    run_bench.step.dependOn(b.getInstallStep());
+
+    const mod_tests = b.addTest(.{
+        .root_module = mod,
+    });
+    const run_mod_tests = b.addRunArtifact(mod_tests);
+
+    const exe_tests = b.addTest(.{
+        .root_module = exe.root_module,
+    });
+    const run_exe_tests = b.addRunArtifact(exe_tests);
+
+    const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
+    test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_exe_tests.step);
+}

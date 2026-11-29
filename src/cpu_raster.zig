@@ -1,0 +1,934 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const instance = @import("instance.zig");
+const theme = @import("theme.zig");
+const atlas_mod = @import("atlas.zig");
+const spatial_grid = @import("spatial_grid.zig");
+const damage_mod = @import("damage.zig");
+
+/// Caller-owned RGBA8 framebuffer. Zero allocations during rasterization.
+pub const MAX_FB_DIM: u32 = 8192;
+
+pub const Framebuffer = struct {
+    width: u32,
+    height: u32,
+    pixels: []u8,
+
+    pub fn init(width: u32, height: u32, pixels: []u8) Framebuffer {
+        assert(width > 0 and width <= MAX_FB_DIM);
+        assert(height > 0 and height <= MAX_FB_DIM);
+        const expected: usize = @as(usize, width) * @as(usize, height) * 4;
+        assert(pixels.len >= expected);
+        return .{
+            .width = width,
+            .height = height,
+            .pixels = pixels[0..expected],
+        };
+    }
+
+    pub fn clear(self: *Framebuffer, color: theme.Color) void {
+        theme.assertValidColor(color);
+        const r = floatToU8(color[0]);
+        const g = floatToU8(color[1]);
+        const b = floatToU8(color[2]);
+        const a = floatToU8(color[3]);
+        var i: usize = 0;
+        while (i < self.pixels.len) : (i += 4) {
+            self.pixels[i + 0] = r;
+            self.pixels[i + 1] = g;
+            self.pixels[i + 2] = b;
+            self.pixels[i + 3] = a;
+        }
+    }
+
+    pub fn clearRect(self: *Framebuffer, x0: u32, y0: u32, x1: u32, y1: u32, color: theme.Color) void {
+        theme.assertValidColor(color);
+        const cx0 = @min(x0, self.width);
+        const cy0 = @min(y0, self.height);
+        const cx1 = @min(x1, self.width);
+        const cy1 = @min(y1, self.height);
+        if (cx0 >= cx1 or cy0 >= cy1) return;
+        const r = floatToU8(color[0]);
+        const g = floatToU8(color[1]);
+        const b = floatToU8(color[2]);
+        const a = floatToU8(color[3]);
+        var py: u32 = cy0;
+        while (py < cy1) : (py += 1) {
+            const row_off: usize = @as(usize, py) * @as(usize, self.width) * 4;
+            var px: u32 = cx0;
+            while (px < cx1) : (px += 1) {
+                const off = row_off + @as(usize, px) * 4;
+                self.pixels[off + 0] = r;
+                self.pixels[off + 1] = g;
+                self.pixels[off + 2] = b;
+                self.pixels[off + 3] = a;
+            }
+        }
+    }
+
+    /// FNV-1a 64-bit hash of the pixel buffer for exact determinism checks.
+    pub fn hash64(self: *const Framebuffer) u64 {
+        var h: u64 = 14695981039346656037;
+        for (self.pixels) |byte| {
+            h ^= byte;
+            h *%= 1099511628211;
+        }
+        return h;
+    }
+};
+
+/// Scalar CPU SDF reference rasterizer consuming the exact 128-byte Instance stream.
+pub fn rasterize(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    clear_color: theme.Color,
+) void {
+    rasterizeWithAtlas(fb, instances, clear_color, null, null);
+}
+
+/// Full CPU reference rasterizer supporting rects, gradients, frosted-glass backdrop blur,
+/// ambient glows, capsule segments, radial arcs, and R8 glyph atlas text.
+/// If `scratch_pixels` is provided (same size as `fb.pixels`), `backdrop_blur` performs
+/// a true two-pass separable blur of the underlying framebuffer.
+/// Composites `instances` over an existing framebuffer without clearing it,
+/// enabling custom background pixel fields/shaders to refract behind `backdrop_blur` glass UI.
+pub fn rasterizeOverlayWithAtlas(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    scratch_pixels: ?[]u8,
+) void {
+    for (instances) |*inst| {
+        inst.assertValid();
+        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
+        switch (k) {
+            .rect => drawRect(fb, inst),
+            .glyph => if (glyph_atlas) |ga| drawGlyph(fb, inst, ga),
+            .backdrop_blur => drawBackdropBlur(fb, inst, scratch_pixels),
+            .glow => drawGlow(fb, inst),
+            .segment => drawSegment(fb, inst),
+            .arc => drawArc(fb, inst),
+        }
+    }
+}
+
+/// Tile-binned partial-damage CPU SDF rasterizer:
+/// Uses `SpatialGrid` (32x32 tiles) and `DamageTracker` dirty rects to clear and
+/// re-rasterize ONLY the dirty tiles, achieving bit-for-bit identical pixel parity
+/// with full-frame `rasterizeWithAtlas` while skipping untouched regions.
+/// Returns the number of 32x32 tiles rasterized.
+pub fn rasterizeTiledDamageWithAtlas(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    clear_color: theme.Color,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    scratch_pixels: ?[]u8,
+    grid: *spatial_grid.SpatialGrid,
+    damage: *const damage_mod.DamageTracker,
+) u32 {
+    if (damage.count == 0 and !damage.full_damage) return 0;
+    grid.build(instances) catch {
+        rasterizeWithAtlas(fb, instances, clear_color, glyph_atlas, scratch_pixels);
+        return grid.cols * grid.rows;
+    };
+
+    const ts: u32 = spatial_grid.TILE_SIZE;
+    var dirty_tiles: u32 = 0;
+
+    var tr: u32 = 0;
+    while (tr < grid.rows) : (tr += 1) {
+        const ty0: u32 = tr * ts;
+        const ty1: u32 = @min(fb.height, ty0 + ts);
+        const tile_rect_y: f32 = @floatFromInt(ty0);
+        const tile_rect_h: f32 = @floatFromInt(ty1 - ty0);
+
+        var tc: u32 = 0;
+        while (tc < grid.cols) : (tc += 1) {
+            const tx0: u32 = tc * ts;
+            const tx1: u32 = @min(fb.width, tx0 + ts);
+            const tile_rect: damage_mod.RectF = .{
+                .x = @floatFromInt(tx0),
+                .y = tile_rect_y,
+                .w = @floatFromInt(tx1 - tx0),
+                .h = tile_rect_h,
+            };
+
+            var is_dirty = damage.full_damage;
+            if (!is_dirty) {
+                var di: u32 = 0;
+                while (di < damage.count) : (di += 1) {
+                    if (damage.rects[di].intersects(tile_rect)) {
+                        is_dirty = true;
+                        break;
+                    }
+                }
+            }
+            if (!is_dirty) continue;
+
+            dirty_tiles += 1;
+            fb.clearRect(tx0, ty0, tx1, ty1, clear_color);
+
+            const bucket = grid.queryTile(tc, tr);
+            for (bucket) |inst_idx| {
+                var clipped = instances[inst_idx];
+                if (clipped.clipEnabled()) {
+                    const cx0 = @max(clipped.clip_rect[0], tile_rect.x);
+                    const cy0 = @max(clipped.clip_rect[1], tile_rect.y);
+                    const cx1 = @min(clipped.clip_rect[0] + clipped.clip_rect[2], tile_rect.x + tile_rect.w);
+                    const cy1 = @min(clipped.clip_rect[1] + clipped.clip_rect[3], tile_rect.y + tile_rect.h);
+                    clipped.clip_rect = .{ cx0, cy0, @max(0.0, cx1 - cx0), @max(0.0, cy1 - cy0) };
+                } else {
+                    clipped.flags |= instance.Instance.FLAG_CLIP_ENABLED;
+                    clipped.clip_rect = .{ tile_rect.x, tile_rect.y, tile_rect.w, tile_rect.h };
+                }
+                const k = std.enums.fromInt(instance.Kind, clipped.kind) orelse unreachable;
+                switch (k) {
+                    .rect => drawRect(fb, &clipped),
+                    .glyph => if (glyph_atlas) |ga| drawGlyph(fb, &clipped, ga),
+                    .backdrop_blur => drawBackdropBlur(fb, &clipped, scratch_pixels),
+                    .glow => drawGlow(fb, &clipped),
+                    .segment => drawSegment(fb, &clipped),
+                    .arc => drawArc(fb, &clipped),
+                }
+            }
+        }
+    }
+    return dirty_tiles;
+}
+
+pub fn rasterizeWithAtlas(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    clear_color: theme.Color,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    scratch_pixels: ?[]u8,
+) void {
+    fb.clear(clear_color);
+
+    for (instances) |*inst| {
+        inst.assertValid();
+        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
+        switch (k) {
+            .rect => drawRect(fb, inst),
+            .glyph => if (glyph_atlas) |ga| drawGlyph(fb, inst, ga),
+            .backdrop_blur => drawBackdropBlur(fb, inst, scratch_pixels),
+            .glow => drawGlow(fb, inst),
+            .segment => drawSegment(fb, inst),
+            .arc => drawArc(fb, inst),
+        }
+    }
+}
+
+fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, min_x: f32, min_y: f32, max_x: f32, max_y: f32) [4]u32 {
+    const fb_w_f: f32 = @floatFromInt(fb.width);
+    const fb_h_f: f32 = @floatFromInt(fb.height);
+    var x0_f = min_x;
+    var y0_f = min_y;
+    var x1_f = max_x;
+    var y1_f = max_y;
+
+    if (inst.clipEnabled()) {
+        x0_f = @max(x0_f, inst.clip_rect[0]);
+        y0_f = @max(y0_f, inst.clip_rect[1]);
+        x1_f = @min(x1_f, inst.clip_rect[0] + inst.clip_rect[2]);
+        y1_f = @min(y1_f, inst.clip_rect[1] + inst.clip_rect[3]);
+    }
+
+    x0_f = std.math.clamp(x0_f, 0.0, fb_w_f);
+    y0_f = std.math.clamp(y0_f, 0.0, fb_h_f);
+    x1_f = std.math.clamp(x1_f, 0.0, fb_w_f);
+    y1_f = std.math.clamp(y1_f, 0.0, fb_h_f);
+
+    const x0: u32 = @intFromFloat(@floor(x0_f));
+    const y0: u32 = @intFromFloat(@floor(y0_f));
+    const x1: u32 = @intFromFloat(@ceil(x1_f));
+    const y1: u32 = @intFromFloat(@ceil(y1_f));
+    return .{ x0, y0, x1, y1 };
+}
+
+fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
+    if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) return;
+
+    const grad = inst.gradientEnabled();
+    const spec = inst.specularRimEnabled();
+    const shadow_ox = if (grad) 0.0 else inst.shadow_offset_x;
+    const shadow_oy = if (spec) 0.0 else inst.shadow_offset_y;
+    const pad: f32 = inst.shadow_blur * 2.5 + @max(@abs(shadow_ox), @abs(shadow_oy)) + 2.0;
+
+    const b = computeClippedBounds(
+        fb,
+        inst,
+        inst.rect[0] - pad,
+        inst.rect[1] - pad,
+        inst.rect[0] + inst.rect[2] + pad,
+        inst.rect[1] + inst.rect[3] + pad,
+    );
+    const x0 = b[0];
+    const y0 = b[1];
+    const x1 = b[2];
+    const y1 = b[3];
+    if (x0 >= x1 or y0 >= y1) return;
+    assert(x1 <= fb.width and y1 <= fb.height);
+
+    const half_w = inst.rect[2] * 0.5;
+    const half_h = inst.rect[3] * 0.5;
+    const cx = inst.rect[0] + half_w;
+    const cy = inst.rect[1] + half_h;
+    const max_r = @min(half_w, half_h);
+    const radius = @min(inst.radii[0], max_r);
+
+    const has_shadow = inst.shadow_rgba[3] > 0.001 and inst.shadow_blur > 0.001;
+    const has_fill = inst.fill_rgba[3] > 0.001 or (grad and inst.border_rgba[3] > 0.001);
+    const has_border = !grad and inst.border_width > 0.001 and inst.border_rgba[3] > 0.001;
+
+    const cos_a = if (grad) @cos(inst.shadow_offset_x) else 1.0;
+    const sin_a = if (grad) @sin(inst.shadow_offset_x) else 0.0;
+
+    var py: u32 = y0;
+    while (py < y1) : (py += 1) {
+        const sample_y: f32 = @as(f32, @floatFromInt(py)) + 0.5;
+        const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+        const ny = (sample_y - inst.rect[1]) / @max(1.0, inst.rect[3]);
+
+        var px: u32 = x0;
+        while (px < x1) : (px += 1) {
+            const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+            const pix_off = row_off + @as(usize, px) * 4;
+
+            if (has_shadow) {
+                const sd_shadow = sdRoundedBox(
+                    sample_x - (cx + shadow_ox),
+                    sample_y - (cy + shadow_oy),
+                    half_w,
+                    half_h,
+                    radius,
+                );
+                const sigma = @max(0.5, inst.shadow_blur * 0.5);
+                const s_cov = smoothstep(sigma * 2.0, -sigma * 0.5, sd_shadow);
+                if (s_cov > 0.001) {
+                    blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, s_cov);
+                }
+            }
+
+            const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, radius);
+            const fill_cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
+            if (has_fill and fill_cov > 0.001) {
+                const col = if (grad) blk: {
+                    const nx = (sample_x - inst.rect[0]) / @max(1.0, inst.rect[2]);
+                    const t = std.math.clamp((nx - 0.5) * cos_a + (ny - 0.5) * sin_a + 0.5, 0.0, 1.0);
+                    break :blk lerpColor(inst.fill_rgba, inst.border_rgba, t);
+                } else inst.fill_rgba;
+                blendPixel(fb.pixels[pix_off..][0..4], col, fill_cov);
+            }
+
+            if (has_border and fill_cov > 0.001) {
+                const inner_cov = std.math.clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
+                const ring_cov = @max(0.0, fill_cov - inner_cov);
+                if (ring_cov > 0.001) {
+                    blendPixel(fb.pixels[pix_off..][0..4], inst.border_rgba, ring_cov);
+                }
+            }
+
+            if (spec and fill_cov > 0.001) {
+                const inner_cov = std.math.clamp(0.5 - (sd + 1.4), 0.0, 1.0);
+                const rim_cov = @max(0.0, fill_cov - inner_cov);
+                const top_bias = std.math.clamp(1.25 - ny * 1.6, 0.15, 1.0);
+                if (rim_cov > 0.001) {
+                    blendPixel(fb.pixels[pix_off..][0..4], .{ 1.0, 1.0, 1.0, 0.45 * top_bias }, rim_cov);
+                }
+            }
+        }
+    }
+}
+
+fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_opt: ?[]u8) void {
+    if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) return;
+
+    const b = computeClippedBounds(
+        fb,
+        inst,
+        inst.rect[0],
+        inst.rect[1],
+        inst.rect[0] + inst.rect[2],
+        inst.rect[1] + inst.rect[3],
+    );
+    const x0 = b[0];
+    const y0 = b[1];
+    const x1 = b[2];
+    const y1 = b[3];
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const blur_r: i32 = @intFromFloat(std.math.clamp(inst.shadow_blur, 1.0, 18.0));
+    const half_w = inst.rect[2] * 0.5;
+    const half_h = inst.rect[3] * 0.5;
+    const cx = inst.rect[0] + half_w;
+    const cy = inst.rect[1] + half_h;
+    const radius = @min(inst.radii[0], @min(half_w, half_h));
+
+    // Two-pass separable box blur (2 iterations approximates Gaussian smoothly).
+    if (scratch_opt) |scratch| {
+        assert(scratch.len >= fb.pixels.len);
+        const w_i: i32 = @intCast(fb.width);
+        const h_i: i32 = @intCast(fb.height);
+        const x0_i: i32 = @intCast(x0);
+        const y0_i: i32 = @intCast(y0);
+        const x1_i: i32 = @intCast(x1);
+        const y1_i: i32 = @intCast(y1);
+
+        // Horizontal pass into scratch.
+        var py_i: i32 = @max(0, y0_i - blur_r);
+        const py_end: i32 = @min(h_i, y1_i + blur_r);
+        while (py_i < py_end) : (py_i += 1) {
+            const row_off: usize = @as(usize, @intCast(py_i)) * @as(usize, fb.width) * 4;
+            var px_i: i32 = x0_i;
+            while (px_i < x1_i) : (px_i += 1) {
+                var sr: u32 = 0;
+                var sg: u32 = 0;
+                var sb: u32 = 0;
+                var cnt: u32 = 0;
+                var k: i32 = -blur_r;
+                while (k <= blur_r) : (k += 2) {
+                    const sx = std.math.clamp(px_i + k, 0, w_i - 1);
+                    const off = row_off + @as(usize, @intCast(sx)) * 4;
+                    sr += fb.pixels[off + 0];
+                    sg += fb.pixels[off + 1];
+                    sb += fb.pixels[off + 2];
+                    cnt += 1;
+                }
+                const dst = row_off + @as(usize, @intCast(px_i)) * 4;
+                scratch[dst + 0] = @intCast(sr / cnt);
+                scratch[dst + 1] = @intCast(sg / cnt);
+                scratch[dst + 2] = @intCast(sb / cnt);
+                scratch[dst + 3] = 255;
+            }
+        }
+
+        // Vertical pass composited through rounded SDF mask + glass tint + specular rim.
+        var py: u32 = y0;
+        while (py < y1) : (py += 1) {
+            const sample_y: f32 = @as(f32, @floatFromInt(py)) + 0.5;
+            const ny = (sample_y - inst.rect[1]) / @max(1.0, inst.rect[3]);
+            const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+
+            var px: u32 = x0;
+            while (px < x1) : (px += 1) {
+                const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+                const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, radius);
+                const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
+                if (cov <= 0.001) continue;
+
+                var sr: u32 = 0;
+                var sg: u32 = 0;
+                var sb: u32 = 0;
+                var cnt: u32 = 0;
+                var k: i32 = -blur_r;
+                while (k <= blur_r) : (k += 2) {
+                    const sy = std.math.clamp(@as(i32, @intCast(py)) + k, 0, h_i - 1);
+                    const off = @as(usize, @intCast(sy)) * @as(usize, fb.width) * 4 + @as(usize, px) * 4;
+                    sr += scratch[off + 0];
+                    sg += scratch[off + 1];
+                    sb += scratch[off + 2];
+                    cnt += 1;
+                }
+
+                const pix_off = row_off + @as(usize, px) * 4;
+                const blurred: theme.Color = .{
+                    @as(f32, @floatFromInt(sr / cnt)) / 255.0,
+                    @as(f32, @floatFromInt(sg / cnt)) / 255.0,
+                    @as(f32, @floatFromInt(sb / cnt)) / 255.0,
+                    1.0,
+                };
+                blendPixel(fb.pixels[pix_off..][0..4], blurred, cov);
+
+                // Glass tint overlay.
+                if (inst.fill_rgba[3] > 0.001) {
+                    blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+                }
+
+                // Subtle top-to-bottom glass sheen.
+                const sheen = std.math.clamp(0.10 * (1.0 - ny * 1.4), 0.0, 0.12);
+                if (sheen > 0.002) {
+                    blendPixel(fb.pixels[pix_off..][0..4], .{ 1.0, 1.0, 1.0, sheen }, cov);
+                }
+
+                // Crisp border + top-weighted specular rim.
+                if (inst.border_width > 0.001 and inst.border_rgba[3] > 0.001) {
+                    const inner_cov = std.math.clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
+                    const ring_cov = @max(0.0, cov - inner_cov);
+                    if (ring_cov > 0.001) {
+                        const rim_boost = if (inst.specularRimEnabled())
+                            std.math.clamp(1.4 - ny * 1.2, 0.35, 1.4)
+                        else
+                            1.0;
+                        const rim_col: theme.Color = .{
+                            @min(1.0, inst.border_rgba[0] * rim_boost),
+                            @min(1.0, inst.border_rgba[1] * rim_boost),
+                            @min(1.0, inst.border_rgba[2] * rim_boost),
+                            @min(1.0, inst.border_rgba[3] * rim_boost),
+                        };
+                        blendPixel(fb.pixels[pix_off..][0..4], rim_col, ring_cov);
+                    }
+                }
+            }
+        }
+    } else {
+        drawRect(fb, inst);
+    }
+}
+
+fn drawGlow(fb: *Framebuffer, inst: *const instance.Instance) void {
+    if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) return;
+    const b = computeClippedBounds(fb, inst, inst.rect[0], inst.rect[1], inst.rect[0] + inst.rect[2], inst.rect[1] + inst.rect[3]);
+    const x0 = b[0];
+    const y0 = b[1];
+    const x1 = b[2];
+    const y1 = b[3];
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const half_w = inst.rect[2] * 0.5;
+    const half_h = inst.rect[3] * 0.5;
+    const cx = inst.rect[0] + half_w;
+    const cy = inst.rect[1] + half_h;
+    const inv_w = 1.0 / @max(1.0, half_w);
+    const inv_h = 1.0 / @max(1.0, half_h);
+    const additive = inst.additiveEnabled();
+
+    var py: u32 = y0;
+    while (py < y1) : (py += 1) {
+        const dy = (@as(f32, @floatFromInt(py)) + 0.5 - cy) * inv_h;
+        const dy2 = dy * dy;
+        const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+        var px: u32 = x0;
+        while (px < x1) : (px += 1) {
+            const dx = (@as(f32, @floatFromInt(px)) + 0.5 - cx) * inv_w;
+            const d2 = dx * dx + dy2;
+            if (d2 >= 1.0) continue;
+            const t = 1.0 - @sqrt(d2);
+            const falloff = t * t * (3.0 - 2.0 * t);
+            const pix_off = row_off + @as(usize, px) * 4;
+            if (additive) {
+                blendAdditive(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
+            } else {
+                blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
+            }
+        }
+    }
+}
+
+fn drawSegment(fb: *Framebuffer, inst: *const instance.Instance) void {
+    const ax = inst.rect[0];
+    const ay = inst.rect[1];
+    const bx = inst.rect[2];
+    const by = inst.rect[3];
+    const r = @max(0.5, inst.border_width * 0.5);
+    const glow = inst.shadow_blur;
+    const pad = r + glow + 2.0;
+
+    const b = computeClippedBounds(fb, inst, @min(ax, bx) - pad, @min(ay, by) - pad, @max(ax, bx) + pad, @max(ay, by) + pad);
+    const x0 = b[0];
+    const y0 = b[1];
+    const x1 = b[2];
+    const y1 = b[3];
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const has_glow = glow > 0.1 and inst.shadow_rgba[3] > 0.001;
+    const additive = inst.additiveEnabled();
+
+    var py: u32 = y0;
+    while (py < y1) : (py += 1) {
+        const sy = @as(f32, @floatFromInt(py)) + 0.5;
+        const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+        var px: u32 = x0;
+        while (px < x1) : (px += 1) {
+            const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            const d = atlas_mod.sdSegment(sx, sy, ax, ay, bx, by);
+            const pix_off = row_off + @as(usize, px) * 4;
+            if (has_glow and d < r + glow) {
+                const gt = std.math.clamp(1.0 - (d - r) / glow, 0.0, 1.0);
+                const g_cov = gt * gt;
+                if (additive) {
+                    blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, g_cov);
+                } else {
+                    blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, g_cov);
+                }
+            }
+            const cov = std.math.clamp(0.5 + (r - d), 0.0, 1.0);
+            if (cov > 0.001) {
+                blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+            }
+        }
+    }
+}
+
+fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
+    const cx = inst.rect[0];
+    const cy = inst.rect[1];
+    const radius = inst.rect[2];
+    const thickness = @max(1.0, inst.rect[3]);
+    if (radius <= 0.5) return;
+
+    const start_a = inst.radii[0];
+    const sweep_a = std.math.clamp(inst.radii[1], 0.0, std.math.pi * 2.0);
+    if (sweep_a <= 0.001) return;
+
+    const glow = inst.radii[2];
+    const half_t = thickness * 0.5;
+    const pad = radius + half_t + glow + 2.0;
+
+    const b = computeClippedBounds(fb, inst, cx - pad, cy - pad, cx + pad, cy + pad);
+    const x0 = b[0];
+    const y0 = b[1];
+    const x1 = b[2];
+    const y1 = b[3];
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const end_a = start_a + sweep_a;
+    const cap0_x = cx + @cos(start_a) * radius;
+    const cap0_y = cy + @sin(start_a) * radius;
+    const cap1_x = cx + @cos(end_a) * radius;
+    const cap1_y = cy + @sin(end_a) * radius;
+    const has_glow = glow > 0.1 and inst.shadow_rgba[3] > 0.001;
+
+    var py: u32 = y0;
+    while (py < y1) : (py += 1) {
+        const sy = @as(f32, @floatFromInt(py)) + 0.5;
+        const dy = sy - cy;
+        const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+        var px: u32 = x0;
+        while (px < x1) : (px += 1) {
+            const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            const dx = sx - cx;
+            const dist = @sqrt(dx * dx + dy * dy);
+            var ang = std.math.atan2(dy, dx) - start_a;
+            while (ang < 0.0) ang += std.math.pi * 2.0;
+            while (ang >= std.math.pi * 2.0) ang -= std.math.pi * 2.0;
+
+            const d: f32 = if (ang <= sweep_a)
+                @abs(dist - radius)
+            else blk: {
+                const d0 = @sqrt((sx - cap0_x) * (sx - cap0_x) + (sy - cap0_y) * (sy - cap0_y));
+                const d1 = @sqrt((sx - cap1_x) * (sx - cap1_x) + (sy - cap1_y) * (sy - cap1_y));
+                break :blk @min(d0, d1);
+            };
+
+            const pix_off = row_off + @as(usize, px) * 4;
+            if (has_glow and d < half_t + glow) {
+                const gt = std.math.clamp(1.0 - (d - half_t) / glow, 0.0, 1.0);
+                blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
+            }
+            const cov = std.math.clamp(0.5 + (half_t - d), 0.0, 1.0);
+            if (cov > 0.001) {
+                blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+            }
+        }
+    }
+}
+
+fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_mod.GlyphAtlas) void {
+    if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) return;
+    const b = computeClippedBounds(fb, inst, inst.rect[0], inst.rect[1], inst.rect[0] + inst.rect[2], inst.rect[1] + inst.rect[3]);
+    const x0 = b[0];
+    const y0 = b[1];
+    const x1 = b[2];
+    const y1 = b[3];
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const uv_x0 = inst.radii[0];
+    const uv_y0 = inst.radii[1];
+    const uw = inst.radii[2] - uv_x0;
+    const vh = inst.radii[3] - uv_y0;
+    if (uw <= 0.0 or vh <= 0.0) return;
+
+    const inv_rw = 1.0 / inst.rect[2];
+    const inv_rh = 1.0 / inst.rect[3];
+
+    var py: u32 = y0;
+    while (py < y1) : (py += 1) {
+        const ty = std.math.clamp((@as(f32, @floatFromInt(py)) + 0.5 - inst.rect[1]) * inv_rh, 0.0, 0.9999);
+        const av: u32 = @intFromFloat(std.math.clamp(uv_y0 + ty * vh, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_H - 1))));
+        const a_row: usize = @as(usize, av) * @as(usize, atlas_mod.ATLAS_W);
+        const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+
+        var px: u32 = x0;
+        while (px < x1) : (px += 1) {
+            const tx = std.math.clamp((@as(f32, @floatFromInt(px)) + 0.5 - inst.rect[0]) * inv_rw, 0.0, 0.9999);
+            const au: u32 = @intFromFloat(std.math.clamp(uv_x0 + tx * uw, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_W - 1))));
+            const cov_u8 = ga.pixels[a_row + au];
+            if (cov_u8 == 0) continue;
+            const cov = @as(f32, @floatFromInt(cov_u8)) / 255.0;
+            const pix_off = row_off + @as(usize, px) * 4;
+            blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+        }
+    }
+}
+
+/// Signed distance to an axis-aligned rounded box centered at the origin.
+pub fn sdRoundedBox(px: f32, py: f32, bx: f32, by: f32, r: f32) f32 {
+    const qx = @abs(px) - bx + r;
+    const qy = @abs(py) - by + r;
+    const ox = @max(qx, 0.0);
+    const oy = @max(qy, 0.0);
+    const outside = @sqrt(ox * ox + oy * oy);
+    const inside = @min(@max(qx, qy), 0.0);
+    return outside + inside - r;
+}
+
+fn lerpColor(a: theme.Color, b: theme.Color, t: f32) theme.Color {
+    return .{
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    };
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
+    const denom = edge1 - edge0;
+    if (@abs(denom) < 1e-6) return 0.0;
+    const t = std.math.clamp((x - edge0) / denom, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn blendPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
+    const sa = src[3] * coverage;
+    if (sa <= 0.0) return;
+    const inv_sa = 1.0 - sa;
+
+    const dr = @as(f32, @floatFromInt(dst[0])) / 255.0;
+    const dg = @as(f32, @floatFromInt(dst[1])) / 255.0;
+    const db = @as(f32, @floatFromInt(dst[2])) / 255.0;
+    const da = @as(f32, @floatFromInt(dst[3])) / 255.0;
+
+    dst[0] = floatToU8(src[0] * sa + dr * inv_sa);
+    dst[1] = floatToU8(src[1] * sa + dg * inv_sa);
+    dst[2] = floatToU8(src[2] * sa + db * inv_sa);
+    dst[3] = floatToU8(sa + da * inv_sa);
+}
+
+fn blendAdditive(dst: *[4]u8, src: theme.Color, coverage: f32) void {
+    const sa = src[3] * coverage;
+    if (sa <= 0.0) return;
+    const dr = @as(f32, @floatFromInt(dst[0])) / 255.0;
+    const dg = @as(f32, @floatFromInt(dst[1])) / 255.0;
+    const db = @as(f32, @floatFromInt(dst[2])) / 255.0;
+    dst[0] = floatToU8(@min(1.0, dr + src[0] * sa));
+    dst[1] = floatToU8(@min(1.0, dg + src[1] * sa));
+    dst[2] = floatToU8(@min(1.0, db + src[2] * sa));
+    dst[3] = 255;
+}
+
+fn floatToU8(v: f32) u8 {
+    const clamped = std.math.clamp(v, 0.0, 1.0);
+    return @intFromFloat(@round(clamped * 255.0));
+}
+
+/// Computes the exact byte size needed to encode `fb` as an uncompressed PNG.
+pub fn pngBufferSize(width: u32, height: u32) usize {
+    const raw_scanlines: usize = @as(usize, height) * (@as(usize, width) * 4 + 1);
+    const block_count: usize = (raw_scanlines + 65534) / 65535;
+    const zlib_size: usize = 2 + raw_scanlines + block_count * 5 + 4;
+    return 8 + 25 + 12 + zlib_size + 12;
+}
+
+/// Encodes `fb` into a valid, uncompressed RGBA8 PNG inside caller-provided `out`.
+/// Zero heap allocations.
+pub fn encodePng(fb: *const Framebuffer, out: []u8) error{BufferTooSmall}![]const u8 {
+    const needed = pngBufferSize(fb.width, fb.height);
+    if (out.len < needed) return error.BufferTooSmall;
+
+    var pos: usize = 0;
+
+    const sig = [8]u8{ 137, 80, 78, 71, 13, 10, 26, 10 };
+    @memcpy(out[pos..][0..8], &sig);
+    pos += 8;
+
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], fb.width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], fb.height, .big);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    pos = writeChunk(out, pos, "IHDR", &ihdr);
+
+    const raw_len: usize = @as(usize, fb.height) * (@as(usize, fb.width) * 4 + 1);
+    const block_count: usize = (raw_len + 65534) / 65535;
+    const zlib_len: usize = 2 + raw_len + block_count * 5 + 4;
+
+    std.mem.writeInt(u32, out[pos..][0..4], @intCast(zlib_len), .big);
+    pos += 4;
+    const idat_type_pos = pos;
+    @memcpy(out[pos..][0..4], "IDAT");
+    pos += 4;
+
+    out[pos] = 0x78;
+    out[pos + 1] = 0x01;
+    pos += 2;
+
+    var adler_a: u32 = 1;
+    var adler_b: u32 = 0;
+
+    const row_stride: usize = @as(usize, fb.width) * 4;
+    var row: u32 = 0;
+    var col_byte: usize = 0;
+    var remaining: usize = raw_len;
+
+    while (remaining > 0) {
+        const block_len: u16 = @intCast(@min(remaining, @as(usize, 65535)));
+        const is_final: u8 = if (remaining <= 65535) 1 else 0;
+        out[pos] = is_final;
+        pos += 1;
+        std.mem.writeInt(u16, out[pos..][0..2], block_len, .little);
+        pos += 2;
+        std.mem.writeInt(u16, out[pos..][0..2], ~block_len, .little);
+        pos += 2;
+
+        var written: usize = 0;
+        while (written < block_len) {
+            const byte: u8 = if (col_byte == 0) 0 else fb.pixels[@as(usize, row) * row_stride + (col_byte - 1)];
+            out[pos] = byte;
+            pos += 1;
+            adler_a = (adler_a + byte) % 65521;
+            adler_b = (adler_b + adler_a) % 65521;
+
+            col_byte += 1;
+            if (col_byte > row_stride) {
+                col_byte = 0;
+                row += 1;
+            }
+            written += 1;
+        }
+        remaining -= block_len;
+    }
+
+    const adler32: u32 = (adler_b << 16) | adler_a;
+    std.mem.writeInt(u32, out[pos..][0..4], adler32, .big);
+    pos += 4;
+
+    const idat_crc = std.hash.Crc32.hash(out[idat_type_pos..pos]);
+    std.mem.writeInt(u32, out[pos..][0..4], idat_crc, .big);
+    pos += 4;
+
+    pos = writeChunk(out, pos, "IEND", &.{});
+
+    assert(pos == needed);
+    return out[0..pos];
+}
+
+fn writeChunk(out: []u8, start_pos: usize, chunk_type: *const [4]u8, data: []const u8) usize {
+    var pos = start_pos;
+    std.mem.writeInt(u32, out[pos..][0..4], @intCast(data.len), .big);
+    pos += 4;
+    const type_pos = pos;
+    @memcpy(out[pos..][0..4], chunk_type);
+    pos += 4;
+    if (data.len > 0) {
+        @memcpy(out[pos..][0..data.len], data);
+        pos += data.len;
+    }
+    const crc = std.hash.Crc32.hash(out[type_pos..pos]);
+    std.mem.writeInt(u32, out[pos..][0..4], crc, .big);
+    pos += 4;
+    return pos;
+}
+
+test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, and glyph" {
+    const gpa = std.testing.allocator;
+    var pixels: [64 * 64 * 4]u8 = undefined;
+    var scratch: [64 * 64 * 4]u8 = undefined;
+    var fb = Framebuffer.init(64, 64, &pixels);
+
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    var insts: [16]instance.Instance = @splat(.{});
+    var n: u32 = 0;
+    insts[n] = .{
+        .rect = .{ 0, 0, 64, 64 },
+        .fill_rgba = .{ 0.2, 0.5, 1.0, 0.8 },
+        .kind = @intFromEnum(instance.Kind.glow),
+        .flags = instance.Instance.FLAG_ADDITIVE,
+    };
+    n += 1;
+    insts[n] = .{
+        .rect = .{ 8, 8, 48, 48 },
+        .radii = .{ 10, 10, 10, 10 },
+        .fill_rgba = .{ 0.1, 0.12, 0.16, 0.5 },
+        .border_rgba = .{ 1.0, 1.0, 1.0, 0.35 },
+        .border_width = 1.5,
+        .shadow_blur = 6.0,
+        .kind = @intFromEnum(instance.Kind.backdrop_blur),
+        .flags = instance.Instance.FLAG_SPECULAR_RIM,
+    };
+    n += 1;
+    insts[n] = .{
+        .rect = .{ 32, 32, 14, 3.0 },
+        .radii = .{ 0.0, 4.2, 4.0, 0.0 },
+        .fill_rgba = .{ 0.2, 0.9, 0.6, 1.0 },
+        .shadow_rgba = .{ 0.2, 0.9, 0.6, 0.4 },
+        .kind = @intFromEnum(instance.Kind.arc),
+    };
+    n += 1;
+    try ga.emitText(&insts, &n, "HI", 22, 24, 14, theme.DARK.text_primary, null);
+
+    rasterizeWithAtlas(&fb, insts[0..n], theme.DARK.bg, ga, &scratch);
+    const h1 = fb.hash64();
+    rasterizeWithAtlas(&fb, insts[0..n], theme.DARK.bg, ga, &scratch);
+    try std.testing.expectEqual(h1, fb.hash64());
+
+    var png_buf: [32768]u8 = undefined;
+    const png = try encodePng(&fb, &png_buf);
+    try std.testing.expectEqualSlices(u8, &.{ 137, 80, 78, 71, 13, 10, 26, 10 }, png[0..8]);
+}
+
+test "tiled partial-damage rasterizer achieves 0-pixel-diff parity with full-frame oracle" {
+    const gpa = std.testing.allocator;
+    const W: u32 = 320;
+    const H: u32 = 192;
+    const pix_full = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(pix_full);
+    const pix_tiled = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(pix_tiled);
+
+    var fb_full = Framebuffer.init(W, H, pix_full);
+    var fb_tiled = Framebuffer.init(W, H, pix_tiled);
+
+    var prev_insts: [24]instance.Instance = @splat(.{});
+    var curr_insts: [24]instance.Instance = @splat(.{});
+    var i: usize = 0;
+    while (i < 24) : (i += 1) {
+        const fx: f32 = @floatFromInt((i * 41) % 260);
+        const fy: f32 = @floatFromInt((i * 29) % 140);
+        const base: instance.Instance = .{
+            .node_id = @intCast(i + 1),
+            .rect = .{ fx, fy, 36, 24 },
+            .radii = .{ 6, 6, 6, 6 },
+            .fill_rgba = .{ 0.15, 0.55, 0.90, 0.90 },
+            .border_rgba = .{ 0.8, 0.9, 1.0, 0.7 },
+            .border_width = 1.0,
+        };
+        prev_insts[i] = base;
+        curr_insts[i] = base;
+    }
+
+    // Frame 0: initial full render into fb_tiled
+    var sg = spatial_grid.SpatialGrid.init(W, H);
+    var dt: damage_mod.DamageTracker = .{};
+    dt.markFull(@floatFromInt(W), @floatFromInt(H));
+    const full_tiles = rasterizeTiledDamageWithAtlas(&fb_tiled, &prev_insts, theme.DARK.bg, null, null, &sg, &dt);
+    try std.testing.expectEqual(sg.cols * sg.rows, full_tiles);
+
+    // Frame 1: move a single widget (index 7) by +14px X, +8px Y
+    curr_insts[7].rect[0] += 14.0;
+    curr_insts[7].rect[1] += 8.0;
+    dt.diffInstances(&prev_insts, &curr_insts, @floatFromInt(W), @floatFromInt(H));
+    const dirty_tiles = rasterizeTiledDamageWithAtlas(&fb_tiled, &curr_insts, theme.DARK.bg, null, null, &sg, &dt);
+    try std.testing.expect(dirty_tiles > 0 and dirty_tiles < full_tiles);
+
+    // Compare against full-frame reference oracle on curr_insts: must be bit-for-bit identical!
+    rasterizeWithAtlas(&fb_full, &curr_insts, theme.DARK.bg, null, null);
+    try std.testing.expectEqual(fb_full.hash64(), fb_tiled.hash64());
+    try std.testing.expectEqualSlices(u8, fb_full.pixels, fb_tiled.pixels);
+}

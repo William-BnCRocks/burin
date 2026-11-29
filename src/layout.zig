@@ -1,0 +1,693 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const spring = @import("spring.zig");
+const instance = @import("instance.zig");
+const theme = @import("theme.zig");
+
+pub const MAX_NODES: u32 = 1024;
+pub const MAX_DEPTH: u32 = 32;
+pub const INVALID_INDEX: u32 = std.math.maxInt(u32);
+pub const ROOT_PARENT_ID: u32 = 0;
+
+pub const LayoutDir = enum(u8) {
+    column = 0,
+    row = 1,
+    stack = 2,
+};
+
+pub const Align = enum(u8) {
+    start = 0,
+    center = 1,
+    end = 2,
+    stretch = 3,
+};
+
+pub const PositionMode = enum(u8) {
+    relative = 0,
+    absolute = 1,
+};
+
+pub const Role = enum(u8) {
+    container = 0,
+    button = 1,
+    switch_ctrl = 2,
+    text = 3,
+    badge = 4,
+    panel = 5,
+
+    pub fn name(self: Role) []const u8 {
+        return switch (self) {
+            .container => "container",
+            .button => "button",
+            .switch_ctrl => "switch",
+            .text => "text",
+            .badge => "badge",
+            .panel => "panel",
+        };
+    }
+};
+
+pub const NodeStyle = struct {
+    width: f32 = 0.0,
+    height: f32 = 0.0,
+    pos_x: f32 = 0.0,
+    pos_y: f32 = 0.0,
+    padding: f32 = 0.0,
+    gap: f32 = 0.0,
+    radius: f32 = 0.0,
+    border_width: f32 = 0.0,
+    shadow_blur: f32 = 0.0,
+    shadow_offset_y: f32 = 0.0,
+    fill: theme.Color = .{ 0, 0, 0, 0 },
+    border: theme.Color = .{ 0, 0, 0, 0 },
+    shadow: theme.Color = .{ 0, 0, 0, 0 },
+    dir: LayoutDir = .column,
+    align_items: Align = .start,
+    position: PositionMode = .relative,
+    role: Role = .container,
+    fill_w: bool = false,
+    fill_h: bool = false,
+    justify_center: bool = false,
+    clip_children: bool = false,
+    focusable: bool = false,
+    checked: bool = false,
+
+    pub fn assertValid(self: *const NodeStyle) void {
+        assert(std.math.isFinite(self.width) and self.width >= 0.0);
+        assert(std.math.isFinite(self.height) and self.height >= 0.0);
+        assert(std.math.isFinite(self.pos_x));
+        assert(std.math.isFinite(self.pos_y));
+        assert(std.math.isFinite(self.padding) and self.padding >= 0.0);
+        assert(std.math.isFinite(self.gap) and self.gap >= 0.0);
+        assert(std.math.isFinite(self.radius) and self.radius >= 0.0);
+        assert(std.math.isFinite(self.border_width) and self.border_width >= 0.0);
+        assert(std.math.isFinite(self.shadow_blur) and self.shadow_blur >= 0.0);
+        assert(std.math.isFinite(self.shadow_offset_y));
+        theme.assertValidColor(self.fill);
+        theme.assertValidColor(self.border);
+        theme.assertValidColor(self.shadow);
+    }
+};
+
+pub const Node = struct {
+    alive: bool = false,
+    id: u32 = 0,
+    parent_idx: u32 = INVALID_INDEX,
+    first_child: u32 = INVALID_INDEX,
+    last_child: u32 = INVALID_INDEX,
+    next_sibling: u32 = INVALID_INDEX,
+
+    style: NodeStyle = .{},
+    /// Target layout rectangle computed by the iterative solver: [x, y, w, h].
+    target_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Clip rectangle inherited from clipping ancestors: [x, y, w, h].
+    clip_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    has_clip: bool = false,
+
+    /// Analytic spring tracks for animated properties.
+    anim_x: spring.SpringTrack = .{},
+    anim_y: spring.SpringTrack = .{},
+    anim_w: spring.SpringTrack = .{},
+    anim_h: spring.SpringTrack = .{},
+    anim_r: spring.SpringTrack = .{},
+    anim_g: spring.SpringTrack = .{},
+    anim_b: spring.SpringTrack = .{},
+    anim_a: spring.SpringTrack = .{},
+    has_laid_out: bool = false,
+
+    label: [32]u8 = @splat(0),
+    label_len: u8 = 0,
+
+    pub fn labelSlice(self: *const Node) []const u8 {
+        assert(self.label_len <= self.label.len);
+        return self.label[0..self.label_len];
+    }
+
+    pub fn setLabel(self: *Node, text: []const u8) void {
+        const n: usize = @min(text.len, self.label.len);
+        @memcpy(self.label[0..n], text[0..n]);
+        self.label_len = @intCast(n);
+    }
+
+    pub fn presentedRect(self: *const Node) [4]f32 {
+        return .{
+            self.anim_x.value,
+            self.anim_y.value,
+            @max(0.0, self.anim_w.value),
+            @max(0.0, self.anim_h.value),
+        };
+    }
+
+    pub fn presentedFill(self: *const Node) theme.Color {
+        return .{
+            std.math.clamp(self.anim_r.value, 0.0, 1.0),
+            std.math.clamp(self.anim_g.value, 0.0, 1.0),
+            std.math.clamp(self.anim_b.value, 0.0, 1.0),
+            std.math.clamp(self.anim_a.value, 0.0, 1.0),
+        };
+    }
+};
+
+/// Flat, static-capacity retained node arena and iterative (zero-recursion) layout solver.
+pub const LayoutArena = struct {
+    nodes: [MAX_NODES]Node = @splat(.{}),
+    node_count: u32 = 0,
+    root_idx: u32 = INVALID_INDEX,
+
+    /// Reusable scratch buffers for zero-recursion traversal.
+    order_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
+    order_len: u32 = 0,
+    stack_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
+    depth_buf: [MAX_NODES]u8 = @splat(0),
+
+    pub fn reset(self: *LayoutArena) void {
+        var i: u32 = 0;
+        while (i < MAX_NODES) : (i += 1) {
+            self.nodes[i].alive = false;
+            self.nodes[i].id = 0;
+            self.nodes[i].parent_idx = INVALID_INDEX;
+            self.nodes[i].first_child = INVALID_INDEX;
+            self.nodes[i].last_child = INVALID_INDEX;
+            self.nodes[i].next_sibling = INVALID_INDEX;
+            self.nodes[i].has_laid_out = false;
+        }
+        self.node_count = 0;
+        self.root_idx = INVALID_INDEX;
+        self.order_len = 0;
+    }
+
+    pub fn findIndexById(self: *const LayoutArena, node_id: u32) ?u32 {
+        if (node_id == 0) return null;
+        var i: u32 = 0;
+        while (i < MAX_NODES) : (i += 1) {
+            if (self.nodes[i].alive and self.nodes[i].id == node_id) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    fn allocSlot(self: *LayoutArena) error{ArenaFull}!u32 {
+        assert(self.node_count <= MAX_NODES);
+        if (self.node_count >= MAX_NODES) return error.ArenaFull;
+        var i: u32 = 0;
+        while (i < MAX_NODES) : (i += 1) {
+            if (!self.nodes[i].alive) {
+                self.node_count += 1;
+                return i;
+            }
+        }
+        return error.ArenaFull;
+    }
+
+    fn unlinkFromParent(self: *LayoutArena, idx: u32) void {
+        assert(idx < MAX_NODES);
+        const p_idx = self.nodes[idx].parent_idx;
+        if (p_idx == INVALID_INDEX) {
+            if (self.root_idx == idx) self.root_idx = INVALID_INDEX;
+            return;
+        }
+        assert(p_idx < MAX_NODES);
+        var prev: u32 = INVALID_INDEX;
+        var cur: u32 = self.nodes[p_idx].first_child;
+        var guard: u32 = 0;
+        while (cur != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
+            if (cur == idx) {
+                const next = self.nodes[cur].next_sibling;
+                if (prev == INVALID_INDEX) {
+                    self.nodes[p_idx].first_child = next;
+                } else {
+                    self.nodes[prev].next_sibling = next;
+                }
+                if (self.nodes[p_idx].last_child == cur) {
+                    self.nodes[p_idx].last_child = prev;
+                }
+                self.nodes[cur].next_sibling = INVALID_INDEX;
+                self.nodes[cur].parent_idx = INVALID_INDEX;
+                return;
+            }
+            prev = cur;
+            cur = self.nodes[cur].next_sibling;
+        }
+    }
+
+    fn linkToParent(self: *LayoutArena, idx: u32, parent_idx: u32) void {
+        assert(idx < MAX_NODES);
+        assert(idx != parent_idx);
+        self.nodes[idx].parent_idx = parent_idx;
+        self.nodes[idx].next_sibling = INVALID_INDEX;
+        if (parent_idx == INVALID_INDEX) {
+            self.root_idx = idx;
+            return;
+        }
+        assert(parent_idx < MAX_NODES);
+        if (self.nodes[parent_idx].last_child == INVALID_INDEX) {
+            self.nodes[parent_idx].first_child = idx;
+            self.nodes[parent_idx].last_child = idx;
+        } else {
+            const last = self.nodes[parent_idx].last_child;
+            self.nodes[last].next_sibling = idx;
+            self.nodes[parent_idx].last_child = idx;
+        }
+    }
+
+    /// Inserts or updates a node by stable id.
+    pub fn upsertNode(
+        self: *LayoutArena,
+        node_id: u32,
+        parent_id: u32,
+        style: NodeStyle,
+        label: []const u8,
+    ) !u32 {
+        if (node_id == 0) return error.InvalidNodeId;
+        if (node_id == parent_id) return error.CycleDetected;
+        style.assertValid();
+
+        const parent_idx: u32 = if (parent_id == ROOT_PARENT_ID)
+            INVALID_INDEX
+        else
+            self.findIndexById(parent_id) orelse return error.ParentNotFound;
+
+        if (self.findIndexById(node_id)) |existing_idx| {
+            const node = &self.nodes[existing_idx];
+            if (node.parent_idx != parent_idx) {
+                if (parent_idx != INVALID_INDEX and self.isDescendant(parent_idx, existing_idx)) {
+                    return error.CycleDetected;
+                }
+                self.unlinkFromParent(existing_idx);
+                self.linkToParent(existing_idx, parent_idx);
+            }
+            node.style = style;
+            node.setLabel(label);
+            // Smoothly retarget fill color if node already laid out.
+            if (node.has_laid_out) {
+                node.anim_r.retarget(style.fill[0], .SNAPPY);
+                node.anim_g.retarget(style.fill[1], .SNAPPY);
+                node.anim_b.retarget(style.fill[2], .SNAPPY);
+                node.anim_a.retarget(style.fill[3], .SNAPPY);
+            } else {
+                node.anim_r.snap(style.fill[0]);
+                node.anim_g.snap(style.fill[1]);
+                node.anim_b.snap(style.fill[2]);
+                node.anim_a.snap(style.fill[3]);
+            }
+            return existing_idx;
+        }
+
+        // Prevent attaching a second root if one already exists.
+        if (parent_idx == INVALID_INDEX and self.root_idx != INVALID_INDEX) {
+            return error.RootAlreadyExists;
+        }
+
+        const idx = try self.allocSlot();
+        var n: Node = .{
+            .alive = true,
+            .id = node_id,
+            .style = style,
+        };
+        n.setLabel(label);
+        n.anim_r.snap(style.fill[0]);
+        n.anim_g.snap(style.fill[1]);
+        n.anim_b.snap(style.fill[2]);
+        n.anim_a.snap(style.fill[3]);
+        self.nodes[idx] = n;
+        self.linkToParent(idx, parent_idx);
+        return idx;
+    }
+
+    /// Checks whether `candidate` is inside `ancestor`'s subtree iteratively (zero recursion).
+    fn isDescendant(self: *const LayoutArena, candidate: u32, ancestor: u32) bool {
+        var cur = candidate;
+        var guard: u32 = 0;
+        while (cur != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
+            if (cur == ancestor) return true;
+            cur = self.nodes[cur].parent_idx;
+        }
+        return false;
+    }
+
+    /// Removes a node and its entire subtree iteratively (zero recursion).
+    pub fn removeSubtree(self: *LayoutArena, node_id: u32) bool {
+        const start_idx = self.findIndexById(node_id) orelse return false;
+        self.unlinkFromParent(start_idx);
+
+        var sp: u32 = 0;
+        self.stack_buf[sp] = start_idx;
+        sp += 1;
+
+        var guard: u32 = 0;
+        while (sp > 0 and guard < MAX_NODES) : (guard += 1) {
+            sp -= 1;
+            const cur = self.stack_buf[sp];
+            assert(cur < MAX_NODES);
+
+            var child = self.nodes[cur].first_child;
+            var child_guard: u32 = 0;
+            while (child != INVALID_INDEX and child_guard < MAX_NODES) : (child_guard += 1) {
+                const next = self.nodes[child].next_sibling;
+                if (sp < MAX_NODES) {
+                    self.stack_buf[sp] = child;
+                    sp += 1;
+                }
+                child = next;
+            }
+
+            if (self.nodes[cur].alive) {
+                self.nodes[cur].alive = false;
+                self.nodes[cur].id = 0;
+                self.nodes[cur].parent_idx = INVALID_INDEX;
+                self.nodes[cur].first_child = INVALID_INDEX;
+                self.nodes[cur].last_child = INVALID_INDEX;
+                self.nodes[cur].next_sibling = INVALID_INDEX;
+                self.nodes[cur].has_laid_out = false;
+                assert(self.node_count > 0);
+                self.node_count -= 1;
+            }
+        }
+        assert(self.findIndexById(node_id) == null);
+        assert(self.node_count <= MAX_NODES);
+        return true;
+    }
+
+    /// Iterative pre-order traversal (paint order) bounded by MAX_NODES.
+    pub fn buildPaintOrder(self: *LayoutArena) []const u32 {
+        self.order_len = 0;
+        if (self.root_idx == INVALID_INDEX) return self.order_buf[0..0];
+
+        var sp: u32 = 0;
+        self.stack_buf[sp] = self.root_idx;
+        self.depth_buf[sp] = 0;
+        sp += 1;
+
+        // Temporary reversal buffer per parent so children pop in original sibling order.
+        var rev_buf: [MAX_NODES]u32 = undefined;
+
+        var guard: u32 = 0;
+        while (sp > 0 and guard < MAX_NODES) : (guard += 1) {
+            sp -= 1;
+            const idx = self.stack_buf[sp];
+            const depth = self.depth_buf[sp];
+            assert(idx < MAX_NODES);
+            assert(self.nodes[idx].alive);
+
+            self.order_buf[self.order_len] = idx;
+            self.order_len += 1;
+
+            if (depth + 1 >= MAX_DEPTH) continue;
+
+            var rev_len: u32 = 0;
+            var child = self.nodes[idx].first_child;
+            var child_guard: u32 = 0;
+            while (child != INVALID_INDEX and child_guard < MAX_NODES) : (child_guard += 1) {
+                rev_buf[rev_len] = child;
+                rev_len += 1;
+                child = self.nodes[child].next_sibling;
+            }
+
+            var k: u32 = rev_len;
+            while (k > 0) {
+                k -= 1;
+                if (sp < MAX_NODES) {
+                    self.stack_buf[sp] = rev_buf[k];
+                    self.depth_buf[sp] = depth + 1;
+                    sp += 1;
+                }
+            }
+        }
+        assert(self.order_len <= self.node_count);
+        return self.order_buf[0..self.order_len];
+    }
+
+    /// Two-pass iterative layout:
+    /// 1. Bottom-up intrinsic size pass (reverse paint order).
+    /// 2. Top-down placement + clip propagation pass (forward paint order).
+    pub fn computeLayout(self: *LayoutArena, viewport_w: f32, viewport_h: f32) void {
+        assert(std.math.isFinite(viewport_w) and viewport_w >= 0.0);
+        assert(std.math.isFinite(viewport_h) and viewport_h >= 0.0);
+
+        const order = self.buildPaintOrder();
+        if (order.len == 0) return;
+
+        // Pass 1: Bottom-up intrinsic sizing.
+        var i: usize = order.len;
+        while (i > 0) {
+            i -= 1;
+            const idx = order[i];
+            const node = &self.nodes[idx];
+            const st = node.style;
+
+            var content_w: f32 = 0.0;
+            var content_h: f32 = 0.0;
+            var rel_count: u32 = 0;
+
+            var child = node.first_child;
+            var guard: u32 = 0;
+            while (child != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
+                const c = &self.nodes[child];
+                if (c.style.position == .relative) {
+                    const cw = c.target_rect[2];
+                    const ch = c.target_rect[3];
+                    switch (st.dir) {
+                        .column => {
+                            content_w = @max(content_w, cw);
+                            content_h += ch;
+                        },
+                        .row => {
+                            content_w += cw;
+                            content_h = @max(content_h, ch);
+                        },
+                        .stack => {
+                            content_w = @max(content_w, cw);
+                            content_h = @max(content_h, ch);
+                        },
+                    }
+                    rel_count += 1;
+                }
+                child = c.next_sibling;
+            }
+
+            if (rel_count > 1) {
+                const total_gap = st.gap * @as(f32, @floatFromInt(rel_count - 1));
+                switch (st.dir) {
+                    .column => content_h += total_gap,
+                    .row => content_w += total_gap,
+                    .stack => {},
+                }
+            }
+
+            const pad2 = st.padding * 2.0;
+            const resolved_w: f32 = if (idx == self.root_idx and (st.fill_w or st.width == 0.0))
+                viewport_w
+            else if (st.width > 0.0)
+                st.width
+            else
+                content_w + pad2;
+
+            const resolved_h: f32 = if (idx == self.root_idx and (st.fill_h or st.height == 0.0))
+                viewport_h
+            else if (st.height > 0.0)
+                st.height
+            else
+                content_h + pad2;
+
+            node.target_rect[2] = @max(0.0, resolved_w);
+            node.target_rect[3] = @max(0.0, resolved_h);
+        }
+
+        // Pass 2: Top-down placement and clip inheritance.
+        const root = &self.nodes[self.root_idx];
+        root.target_rect[0] = root.style.pos_x;
+        root.target_rect[1] = root.style.pos_y;
+        root.has_clip = false;
+        root.clip_rect = .{ 0, 0, viewport_w, viewport_h };
+
+        for (order) |idx| {
+            const node = &self.nodes[idx];
+            const st = node.style;
+            const inner_x = node.target_rect[0] + st.padding;
+            const inner_y = node.target_rect[1] + st.padding;
+            const inner_w = @max(0.0, node.target_rect[2] - st.padding * 2.0);
+            const inner_h = @max(0.0, node.target_rect[3] - st.padding * 2.0);
+
+            // Compute child clip rect.
+            var child_has_clip = node.has_clip;
+            var child_clip = node.clip_rect;
+            if (st.clip_children) {
+                if (child_has_clip) {
+                    child_clip = intersectRect(child_clip, node.target_rect);
+                } else {
+                    child_clip = node.target_rect;
+                    child_has_clip = true;
+                }
+            }
+
+            // Compute total main-axis span for justify_center.
+            var total_main: f32 = 0.0;
+            var rel_count: u32 = 0;
+            var c_scan = node.first_child;
+            var guard_scan: u32 = 0;
+            while (c_scan != INVALID_INDEX and guard_scan < MAX_NODES) : (guard_scan += 1) {
+                const c = &self.nodes[c_scan];
+                if (c.style.position == .relative) {
+                    if (c.style.fill_w) c.target_rect[2] = inner_w;
+                    if (c.style.fill_h) c.target_rect[3] = inner_h;
+                    total_main += switch (st.dir) {
+                        .column => c.target_rect[3],
+                        .row => c.target_rect[2],
+                        .stack => 0.0,
+                    };
+                    rel_count += 1;
+                }
+                c_scan = c.next_sibling;
+            }
+            if (rel_count > 1 and st.dir != .stack) {
+                total_main += st.gap * @as(f32, @floatFromInt(rel_count - 1));
+            }
+
+            var cursor: f32 = 0.0;
+            if (st.justify_center) {
+                cursor = switch (st.dir) {
+                    .column => @max(0.0, (inner_h - total_main) * 0.5),
+                    .row => @max(0.0, (inner_w - total_main) * 0.5),
+                    .stack => 0.0,
+                };
+            }
+
+            var child = node.first_child;
+            var guard: u32 = 0;
+            while (child != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
+                const c = &self.nodes[child];
+                c.has_clip = child_has_clip;
+                c.clip_rect = child_clip;
+
+                if (c.style.position == .absolute) {
+                    c.target_rect[0] = node.target_rect[0] + c.style.pos_x;
+                    c.target_rect[1] = node.target_rect[1] + c.style.pos_y;
+                } else {
+                    switch (st.dir) {
+                        .column => {
+                            if (st.align_items == .stretch) c.target_rect[2] = inner_w;
+                            const cross_x: f32 = switch (st.align_items) {
+                                .start, .stretch => inner_x,
+                                .center => inner_x + (inner_w - c.target_rect[2]) * 0.5,
+                                .end => inner_x + (inner_w - c.target_rect[2]),
+                            };
+                            c.target_rect[0] = cross_x;
+                            c.target_rect[1] = inner_y + cursor;
+                            cursor += c.target_rect[3] + st.gap;
+                        },
+                        .row => {
+                            if (st.align_items == .stretch) c.target_rect[3] = inner_h;
+                            const cross_y: f32 = switch (st.align_items) {
+                                .start, .stretch => inner_y,
+                                .center => inner_y + (inner_h - c.target_rect[3]) * 0.5,
+                                .end => inner_y + (inner_h - c.target_rect[3]),
+                            };
+                            c.target_rect[0] = inner_x + cursor;
+                            c.target_rect[1] = cross_y;
+                            cursor += c.target_rect[2] + st.gap;
+                        },
+                        .stack => {
+                            c.target_rect[0] = inner_x;
+                            c.target_rect[1] = inner_y;
+                        },
+                    }
+                }
+                child = c.next_sibling;
+            }
+        }
+
+        // Sync spring targets with newly computed target rects.
+        for (order) |idx| {
+            const node = &self.nodes[idx];
+            if (!node.has_laid_out) {
+                node.anim_x.snap(node.target_rect[0]);
+                node.anim_y.snap(node.target_rect[1]);
+                node.anim_w.snap(node.target_rect[2]);
+                node.anim_h.snap(node.target_rect[3]);
+                node.has_laid_out = true;
+            } else {
+                node.anim_x.retarget(node.target_rect[0], .SNAPPY);
+                node.anim_y.retarget(node.target_rect[1], .SNAPPY);
+                node.anim_w.retarget(node.target_rect[2], .SNAPPY);
+                node.anim_h.retarget(node.target_rect[3], .SNAPPY);
+            }
+        }
+    }
+
+    /// Hit-tests a point in reverse paint order (topmost node first).
+    pub fn hitTest(self: *const LayoutArena, px: f32, py: f32) ?u32 {
+        assert(std.math.isFinite(px) and std.math.isFinite(py));
+        var i: usize = self.order_len;
+        while (i > 0) {
+            i -= 1;
+            const idx = self.order_buf[i];
+            const node = &self.nodes[idx];
+            if (!node.alive) continue;
+            const r = node.presentedRect();
+            if (node.has_clip) {
+                const c = node.clip_rect;
+                if (px < c[0] or py < c[1] or px >= c[0] + c[2] or py >= c[1] + c[3]) {
+                    continue;
+                }
+            }
+            if (px >= r[0] and py >= r[1] and px < r[0] + r[2] and py < r[1] + r[3]) {
+                return node.id;
+            }
+        }
+        return null;
+    }
+};
+
+fn intersectRect(a: [4]f32, b: [4]f32) [4]f32 {
+    const x0 = @max(a[0], b[0]);
+    const y0 = @max(a[1], b[1]);
+    const x1 = @min(a[0] + a[2], b[0] + b[2]);
+    const y1 = @min(a[1] + a[3], b[1] + b[3]);
+    return .{ x0, y0, @max(0.0, x1 - x0), @max(0.0, y1 - y0) };
+}
+
+test "iterative column and absolute layout positions children accurately" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(LayoutArena);
+    defer gpa.destroy(arena);
+    arena.* = .{};
+
+    _ = try arena.upsertNode(1, 0, .{
+        .dir = .column,
+        .align_items = .center,
+        .justify_center = true,
+        .gap = 10,
+        .fill_w = true,
+        .fill_h = true,
+    }, "root");
+
+    _ = try arena.upsertNode(2, 1, .{
+        .width = 100,
+        .height = 40,
+        .role = .switch_ctrl,
+        .focusable = true,
+    }, "switch");
+
+    _ = try arena.upsertNode(3, 2, .{
+        .width = 20,
+        .height = 20,
+        .position = .absolute,
+        .pos_x = 4,
+        .pos_y = 10,
+    }, "knob");
+
+    arena.computeLayout(400, 200);
+
+    const sw_idx = arena.findIndexById(2).?;
+    const knob_idx = arena.findIndexById(3).?;
+    try std.testing.expectEqual(@as(f32, 150.0), arena.nodes[sw_idx].target_rect[0]);
+    try std.testing.expectEqual(@as(f32, 80.0), arena.nodes[sw_idx].target_rect[1]);
+    try std.testing.expectEqual(@as(f32, 154.0), arena.nodes[knob_idx].target_rect[0]);
+    try std.testing.expectEqual(@as(f32, 90.0), arena.nodes[knob_idx].target_rect[1]);
+
+    // Hit test inside the knob returns node 3 (topmost).
+    try std.testing.expectEqual(@as(?u32, 3), arena.hitTest(160.0, 95.0));
+    // Hit test inside switch outside knob returns node 2.
+    try std.testing.expectEqual(@as(?u32, 2), arena.hitTest(220.0, 95.0));
+}
