@@ -70,6 +70,9 @@ pub const EtchPumpServer = struct {
                 },
             }
         }
+        // Retry flushing any backlogged responses (e.g., after an earlier TxBufferFull)
+        // even on ticks where no new .data events arrived.
+        self.flushAllClients(&out_buf);
         return processed;
     }
 

@@ -172,6 +172,13 @@ pub const EtchCompositor = struct {
                     }
                     return error.InvalidSurfaceId;
                 }
+                if (!boundsAreValid(c.bounds)) {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, c.surface_id);
+                        return 1;
+                    }
+                    return error.InvalidBounds;
+                }
                 if (c.root_node_id == COMPOSITOR_ROOT_NODE_ID or self.isRootOwnedByOtherSurface(c.root_node_id, c.surface_id)) {
                     if (emit_responses) {
                         try self.pushError(cmd.header.seq, .invalid_frame, c.root_node_id);
@@ -201,13 +208,15 @@ pub const EtchCompositor = struct {
                 const prev_pid = if (is_new) @as(u32, 0) else self.surfaces[slot].external_pid;
                 const prev_tw = if (is_new) @as(u32, 0) else self.surfaces[slot].tex_width;
                 const prev_th = if (is_new) @as(u32, 0) else self.surfaces[slot].tex_height;
+                const prev_focused: u32 = if (is_new) 0 else (self.surfaces[slot].flags & SURFACE_FLAG_FOCUSED);
+                const client_flags: u32 = c.flags & ~SURFACE_FLAG_FOCUSED;
 
                 self.surfaces[slot] = .{
                     .alive = true,
                     .surface_id = c.surface_id,
                     .root_node_id = c.root_node_id,
                     .z_layer = z_val,
-                    .flags = c.flags | SURFACE_FLAG_VISIBLE,
+                    .flags = client_flags | SURFACE_FLAG_VISIBLE | prev_focused,
                     .bounds = c.bounds,
                     .title = title_buf,
                     .title_len = tlen,
@@ -354,7 +363,7 @@ pub const EtchCompositor = struct {
                 self.surfaces[slot].external_pid = a.external_pid;
                 self.surfaces[slot].tex_width = a.tex_width;
                 self.surfaces[slot].tex_height = a.tex_height;
-                self.surfaces[slot].flags |= a.flags;
+                self.surfaces[slot].flags |= (a.flags & ~SURFACE_FLAG_FOCUSED);
                 self.kernel.layout_dirty = true;
                 self.syncLayoutIfDirty();
 
@@ -566,10 +575,7 @@ pub const EtchCompositor = struct {
                     }
                     return error.SurfaceNotFound;
                 };
-                if (!std.math.isFinite(sb.bounds[0]) or !std.math.isFinite(sb.bounds[1]) or
-                    !std.math.isFinite(sb.bounds[2]) or !std.math.isFinite(sb.bounds[3]) or
-                    sb.bounds[2] <= 0.0 or sb.bounds[3] <= 0.0)
-                {
+                if (!boundsAreValid(sb.bounds)) {
                     if (emit_responses) {
                         try self.pushError(cmd.header.seq, .invalid_frame, sb.surface_id);
                         return 1;
@@ -594,10 +600,20 @@ pub const EtchCompositor = struct {
                     }
                     return error.InvalidEnum;
                 };
-                const rx: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[0] else 0.0;
-                const ry: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[1] else 0.0;
-                const rw: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[2] else @floatFromInt(self.kernel.viewport_w);
-                const rh: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[3] else @floatFromInt(self.kernel.viewport_h);
+                const use_viewport = (ts.region[0] == 0.0 and ts.region[1] == 0.0 and ts.region[2] == 0.0 and ts.region[3] == 0.0);
+                if ((!use_viewport and !boundsAreValid(ts.region)) or
+                    !std.math.isFinite(ts.padding) or !std.math.isFinite(ts.gap) or !std.math.isFinite(ts.master_ratio))
+                {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, ts.mode);
+                        return 1;
+                    }
+                    return error.InvalidBounds;
+                }
+                const rx: f32 = if (use_viewport) 0.0 else ts.region[0];
+                const ry: f32 = if (use_viewport) 0.0 else ts.region[1];
+                const rw: f32 = if (use_viewport) @floatFromInt(self.kernel.viewport_w) else ts.region[2];
+                const rh: f32 = if (use_viewport) @floatFromInt(self.kernel.viewport_h) else ts.region[3];
                 const pad: f32 = @max(0.0, ts.padding);
                 const gap: f32 = @max(0.0, ts.gap);
                 const ratio: f32 = std.math.clamp(ts.master_ratio, 0.2, 0.8);
@@ -711,6 +727,12 @@ pub const EtchCompositor = struct {
         }
 
         return emitted;
+    }
+
+    fn boundsAreValid(b: [4]f32) bool {
+        return std.math.isFinite(b[0]) and std.math.isFinite(b[1]) and
+            std.math.isFinite(b[2]) and std.math.isFinite(b[3]) and
+            b[2] > 0.0 and b[3] > 0.0;
     }
 
     fn syncLayoutIfDirty(self: *EtchCompositor) void {
