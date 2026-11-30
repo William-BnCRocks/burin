@@ -372,4 +372,32 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
+
+    // Pre-push audit step: runs full test suite (including EtchCompositor + EtchPumpServer chaos oracles)
+    // and cross-checks the Win32 C11 host shim against include/burin.h with -Wall -Wextra -Werror.
+    const win32_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+    const win32_host_mod = b.createModule(.{
+        .target = win32_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_host_mod.addIncludePath(b.path("include"));
+    win32_host_mod.addCSourceFile(.{
+        .file = b.path("hosts/windows/burin_win32.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const win32_host_check = b.addObject(.{
+        .name = "burin-win32-host-audit",
+        .root_module = win32_host_mod,
+    });
+
+    const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
+    audit_step.dependOn(&run_mod_tests.step);
+    audit_step.dependOn(&run_exe_tests.step);
+    audit_step.dependOn(&run_wasm_tests.step);
+    audit_step.dependOn(&win32_host_check.step);
 }

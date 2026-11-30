@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+# 1. Whitespace & conflict-marker hygiene
+git diff --cached --check
+
+# 2. Block secrets and local build caches
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+[ -z "$staged_files" ] && exit 0
+
+zig_list=""
+OLD_IFS="$IFS"
+IFS='
+'
+for path in $staged_files; do
+  case "$path" in
+    .env|.env.*|*.pem|*.key|*.p12|.zig-cache/*|zig-out/*|zig-pkg/*)
+      echo "pre-commit: blocked path: $path" >&2
+      exit 1
+      ;;
+    *.zig|*.zon)
+      zig_list="$zig_list
+$path"
+      ;;
+  esac
+done
+
+# 3. Fast formatter check on staged Zig files only
+zig_bin="${ZIG_BIN:-zig}"
+if [ -n "$zig_list" ] && command -v "$zig_bin" >/dev/null 2>&1; then
+  for zf in $zig_list; do
+    [ -n "$zf" ] && "$zig_bin" fmt --check "$zf"
+  done
+fi
+IFS="$OLD_IFS"

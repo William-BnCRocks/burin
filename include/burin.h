@@ -189,8 +189,16 @@ static_assert(sizeof(BurinInstance) == 128, "BurinInstance must be 128 bytes");
  * Opaque Handles
  * ========================================================================= */
 
-typedef struct BurinHandle BurinHandle;
-typedef struct EtchHandle  EtchHandle;
+typedef enum BurinFontWeight {
+    BURIN_FONT_REGULAR  = 0,
+    BURIN_FONT_MEDIUM   = 1,
+    BURIN_FONT_SEMIBOLD = 2,
+    BURIN_FONT_BOLD     = 3
+} BurinFontWeight;
+
+typedef struct BurinHandle      BurinHandle;
+typedef struct EtchHandle       EtchHandle;
+typedef struct BurinAtlasHandle BurinAtlasHandle;
 
 /* =========================================================================
  * Kernel C-ABI (Low-Level Rendering Kernel)
@@ -206,6 +214,56 @@ uint64_t     burin_kernel_rasterize_rgba(
     uint8_t     *out_rgba,
     uint32_t     width,
     uint32_t     height
+);
+uint64_t     burin_kernel_rasterize_bgra_premul(
+    BurinHandle *handle,
+    uint8_t     *out_bgra,
+    uint32_t     width,
+    uint32_t     height,
+    float        clear_a
+);
+uint64_t     burin_kernel_rasterize_bgra_premul_with_atlas(
+    BurinHandle            *handle,
+    const BurinAtlasHandle *atlas,
+    uint8_t                *out_bgra,
+    uint32_t                width,
+    uint32_t                height,
+    float                   scale_factor,
+    float                   clear_a
+);
+
+/* =========================================================================
+ * Multi-Weight HiDPI Glyph Atlas C-ABI (Host Font & Glyph Injection Seam)
+ * ========================================================================= */
+
+BurinAtlasHandle *burin_atlas_create(void);
+void              burin_atlas_destroy(BurinAtlasHandle *atlas);
+
+/* Sets the HiDPI scale factor ([0.5, 4.0]). Returns 0 on success. */
+int32_t           burin_atlas_set_scale_factor(BurinAtlasHandle *atlas, float scale_factor);
+
+/* Loads a caller-supplied TrueType (.ttf) binary slice into a BurinFontWeight slot.
+ * Zero I/O inside the kernel; the caller may free ttf_bytes immediately after return.
+ * Returns 0 on success, -1 on null/empty, -2 on invalid weight, -3 on parse error. */
+int32_t           burin_atlas_load_ttf_slice(
+    BurinAtlasHandle *atlas,
+    uint8_t           weight,
+    const uint8_t    *ttf_bytes,
+    uint32_t          ttf_len
+);
+
+/* Injects a host-rasterized R8 coverage bitmap (e.g., DirectWrite/GDI or CoreText).
+ * Returns 0 on success, -1 on null, -2 on invalid weight/codepoint, -3 on invalid dims, -4 on atlas full. */
+int32_t           burin_atlas_upload_glyph(
+    BurinAtlasHandle *atlas,
+    uint32_t          codepoint,
+    uint16_t          px_height,
+    uint8_t           weight,
+    uint16_t          width,
+    uint16_t          height,
+    float             advance,
+    const uint8_t    *pixels_r8,
+    uint32_t          stride
 );
 
 /* =========================================================================

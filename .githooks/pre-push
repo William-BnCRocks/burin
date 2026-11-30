@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+# Run Burin's standalone mechanical audit target (unit/DST/chaos-oracle tests + Win32 C11 check)
+zig_bin="${ZIG_BIN:-zig}"
+if [ -f "build.zig" ] && command -v "$zig_bin" >/dev/null 2>&1; then
+  "$zig_bin" build audit -j2 --summary all
+else
+  echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
+  exit 1
+fi

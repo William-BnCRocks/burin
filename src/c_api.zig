@@ -4,6 +4,8 @@ const etch_mod = @import("etch.zig");
 const protocol = @import("protocol.zig");
 const instance = @import("instance.zig");
 const cpu_raster = @import("cpu_raster.zig");
+const atlas_mod = @import("atlas.zig");
+const ttf = @import("ttf.zig");
 const theme = @import("theme.zig");
 
 /// Stable C-ABI handle for embedding Burin inside thin native OS shells
@@ -12,6 +14,9 @@ pub const BurinHandle = opaque {};
 
 /// Stable C-ABI handle for an Etch v1 semantic compositor session.
 pub const EtchHandle = opaque {};
+
+/// Stable C-ABI handle for a multi-weight HiDPI glyph atlas (zero-I/O TTF slice + host glyph upload seam).
+pub const BurinAtlasHandle = opaque {};
 
 pub export fn burin_kernel_create(width: u32, height: u32) ?*BurinHandle {
     if (width == 0 or height == 0) return null;
@@ -59,12 +64,125 @@ pub export fn burin_kernel_rasterize_rgba(
     height: u32,
 ) u64 {
     const h = handle orelse return 0;
-    if (width == 0 or height == 0) return 0;
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
     const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
     const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
     var fb = cpu_raster.Framebuffer.init(width, height, out_rgba[0..byte_len]);
     cpu_raster.rasterize(&fb, k.drawList(), theme.DARK.bg);
     return fb.hash64();
+}
+
+/// Rasterizes the current draw list into a caller-owned premultiplied BGRA8 pixel buffer
+/// (`B, G, R, A` in memory, ready for Win32 DIBs / layered transparent windows) and returns its 64-bit hash.
+pub export fn burin_kernel_rasterize_bgra_premul(
+    handle: ?*BurinHandle,
+    out_bgra: [*]u8,
+    width: u32,
+    height: u32,
+    clear_a: f32,
+) u64 {
+    const h = handle orelse return 0;
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    var fb = cpu_raster.Framebuffer.init(width, height, out_bgra[0..byte_len]);
+    const alpha = if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0;
+    const clear: theme.Color = .{ theme.DARK.bg[0], theme.DARK.bg[1], theme.DARK.bg[2], alpha };
+    cpu_raster.rasterize(&fb, k.drawList(), clear);
+    fb.toBgraPremulInPlace();
+    return fb.hash64();
+}
+
+/// Rasterizes the current draw list into a caller-owned premultiplied BGRA8 pixel buffer
+/// with an optional multi-weight HiDPI glyph atlas and explicit DPI `scale_factor`.
+pub export fn burin_kernel_rasterize_bgra_premul_with_atlas(
+    handle: ?*BurinHandle,
+    atlas_handle: ?*const BurinAtlasHandle,
+    out_bgra: [*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_a: f32,
+) u64 {
+    const h = handle orelse return 0;
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
+    const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
+    var fb = cpu_raster.Framebuffer.initScaled(width, height, scale, out_bgra[0..byte_len]);
+    const alpha = if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0;
+    const clear: theme.Color = .{ theme.DARK.bg[0], theme.DARK.bg[1], theme.DARK.bg[2], alpha };
+    cpu_raster.rasterizeWithAtlas(&fb, k.drawList(), clear, ga, null);
+    fb.toBgraPremulInPlace();
+    return fb.hash64();
+}
+
+pub export fn burin_atlas_create() ?*BurinAtlasHandle {
+    const a = std.heap.page_allocator.create(atlas_mod.GlyphAtlas) catch return null;
+    a.reset();
+    return @ptrCast(a);
+}
+
+pub export fn burin_atlas_destroy(handle: ?*BurinAtlasHandle) void {
+    const h = handle orelse return;
+    const a: *atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
+    std.heap.page_allocator.destroy(a);
+}
+
+/// Sets the HiDPI scale factor (`[0.5, 4.0]`) on the glyph atlas.
+/// Returns 0 on success, -1 on null handle, -2 on invalid scale.
+pub export fn burin_atlas_set_scale_factor(handle: ?*BurinAtlasHandle, scale_factor: f32) i32 {
+    const h = handle orelse return -1;
+    const a: *atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
+    a.setScaleFactor(scale_factor) catch return -2;
+    return 0;
+}
+
+/// Loads a caller-supplied `.ttf` binary slice into a font weight slot (`0=regular..3=bold`).
+/// Zero I/O inside the kernel; the caller may free `ttf_bytes` immediately after this call returns.
+/// Returns 0 on success, -1 on null/empty input, -2 on invalid weight, -3 on parse error.
+pub export fn burin_atlas_load_ttf_slice(
+    handle: ?*BurinAtlasHandle,
+    weight: u8,
+    ttf_bytes: ?[*]const u8,
+    ttf_len: u32,
+) i32 {
+    const h = handle orelse return -1;
+    const ptr = ttf_bytes orelse return -1;
+    if (ttf_len == 0) return -1;
+    const w = std.enums.fromInt(ttf.FontWeight, weight) orelse return -2;
+    const a: *atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
+    a.loadTtfSlice(w, ptr[0..ttf_len]) catch return -3;
+    return 0;
+}
+
+/// Injects a host-rasterized R8 coverage bitmap (e.g., from Windows DirectWrite/GDI or macOS CoreText)
+/// directly into the glyph atlas.
+/// Returns 0 on success, -1 on null input, -2 on invalid weight/codepoint, -3 on invalid dims, -4 on atlas full.
+pub export fn burin_atlas_upload_glyph(
+    handle: ?*BurinAtlasHandle,
+    codepoint: u32,
+    px_height: u16,
+    weight: u8,
+    width: u16,
+    height: u16,
+    advance: f32,
+    pixels_r8: ?[*]const u8,
+    stride: u32,
+) i32 {
+    const h = handle orelse return -1;
+    const ptr = pixels_r8 orelse return -1;
+    if (codepoint > 0x10FFFF) return -2;
+    const w = std.enums.fromInt(ttf.FontWeight, weight) orelse return -2;
+    if (width == 0 or height == 0 or width > 256 or height > 256 or stride < width or stride > 4096) return -3;
+    const needed: usize = @as(usize, height - 1) * @as(usize, stride) + @as(usize, width);
+    const a: *atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
+    _ = a.uploadGlyphR8(@intCast(codepoint), px_height, w, width, height, advance, ptr[0..needed], stride) catch |err| switch (err) {
+        error.InvalidGlyphParams => return -3,
+        error.AtlasEntriesFull, error.AtlasPixelsFull => return -4,
+    };
+    return 0;
 }
 
 pub export fn burin_etch_create(width: u32, height: u32) ?*EtchHandle {
@@ -150,7 +268,7 @@ test "c abi lifecycle ingests wire frame, steps, and rasterizes cleanly" {
     defer burin_kernel_destroy(h);
 
     var cmd: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_viewport), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.set_viewport), .seq = 1 },
         .payload = .{ .viewport = .{ .width = 128, .height = 96, .scale_factor = 1.0 } },
     };
     cmd.finalize();
@@ -170,7 +288,7 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     var title: [31]u8 = @splat(0);
     @memcpy(title[0..4], "main");
     var cmd: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
         .payload = .{ .create_surface = .{
             .surface_id = 1,
             .root_node_id = 10,
@@ -186,11 +304,11 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     var resp_buf: [128]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 1), burin_etch_pop_response(h, &resp_buf));
     const sinfo = try protocol.Response.fromBytes(&resp_buf);
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), sinfo.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.surface_info), sinfo.header.kind);
 
     try std.testing.expectEqual(@as(i32, 1), burin_etch_pop_response(h, &resp_buf));
     const ack = try protocol.Response.fromBytes(&resp_buf);
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), ack.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), ack.header.kind);
     try std.testing.expectEqual(burin_etch_state_hash(h), ack.payload.ack.state_hash);
     try std.testing.expectEqual(@as(i32, 0), burin_etch_pop_response(h, &resp_buf));
 
@@ -199,4 +317,26 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     try std.testing.expect(n > 0);
     try std.testing.expect(std.mem.indexOf(u8, json_buf[0..n], "\"protocol\":\"etch\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf[0..n], "\"title\":\"main\"") != null);
+}
+
+test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and rasterizes bgra" {
+    const k = burin_kernel_create(64, 64) orelse return error.TestUnexpectedResult;
+    defer burin_kernel_destroy(k);
+    const a = burin_atlas_create() orelse return error.TestUnexpectedResult;
+    defer burin_atlas_destroy(a);
+
+    try std.testing.expectEqual(@as(i32, 0), burin_atlas_set_scale_factor(a, 2.0));
+    try std.testing.expectEqual(@as(i32, -2), burin_atlas_set_scale_factor(a, 0.1));
+
+    var ttf_buf: [512]u8 = undefined;
+    const ttf_len = ttf.buildSyntheticTestTtf(&ttf_buf);
+    try std.testing.expectEqual(@as(i32, 0), burin_atlas_load_ttf_slice(a, 0, &ttf_buf, @intCast(ttf_len)));
+    try std.testing.expectEqual(@as(i32, -2), burin_atlas_load_ttf_slice(a, 9, &ttf_buf, @intCast(ttf_len)));
+
+    const host_bmp = [_]u8{ 255, 128, 128, 255 };
+    try std.testing.expectEqual(@as(i32, 0), burin_atlas_upload_glyph(a, 'A', 12, 3, 2, 2, 6.0, &host_bmp, 2));
+
+    var bgra: [64 * 64 * 4]u8 = undefined;
+    const h = burin_kernel_rasterize_bgra_premul_with_atlas(k, a, &bgra, 64, 64, 2.0, 0.9);
+    try std.testing.expect(h != 0);
 }
