@@ -67,6 +67,27 @@ pub export fn burin_kernel_rasterize_rgba(
     return fb.hash64();
 }
 
+/// Rasterizes the current draw list into a caller-owned premultiplied BGRA8 pixel buffer
+/// (`B, G, R, A` in memory, ready for Win32 DIBs / layered transparent windows) and returns its 64-bit hash.
+pub export fn burin_kernel_rasterize_bgra_premul(
+    handle: ?*BurinHandle,
+    out_bgra: [*]u8,
+    width: u32,
+    height: u32,
+    clear_a: f32,
+) u64 {
+    const h = handle orelse return 0;
+    if (width == 0 or height == 0) return 0;
+    const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    var fb = cpu_raster.Framebuffer.init(width, height, out_bgra[0..byte_len]);
+    const alpha = if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0;
+    const clear: theme.Color = .{ theme.DARK.bg[0], theme.DARK.bg[1], theme.DARK.bg[2], alpha };
+    cpu_raster.rasterize(&fb, k.drawList(), clear);
+    fb.toBgraPremulInPlace();
+    return fb.hash64();
+}
+
 pub export fn burin_etch_create(width: u32, height: u32) ?*EtchHandle {
     if (width == 0 or height == 0) return null;
     const c = std.heap.page_allocator.create(etch_mod.EtchCompositor) catch return null;

@@ -192,10 +192,12 @@ pub const DrawBuilder = struct {
                 }
                 var acc: f32 = 0.0;
                 var keep: usize = 0;
-                while (keep < text.len) : (keep += 1) {
-                    const cw = atlas_mod.GlyphAtlas.measureChar(text[keep], px_height);
+                while (keep < text.len) {
+                    const step = atlas_mod.decodeOneUtf8(text[keep..]);
+                    const cw = atlas_mod.GlyphAtlas.measureCodepoint(step.cp, px_height);
                     if (acc + cw + dots_w > w) break;
                     acc += cw;
+                    keep += step.len;
                 }
                 try self.atlas.emitText(self.buf, &self.len, text[0..keep], x, y, px_height, color, base_clip);
                 try self.atlas.emitText(self.buf, &self.len, dots, x + acc, y, px_height, color, base_clip);

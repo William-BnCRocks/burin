@@ -75,6 +75,37 @@ pub const Framebuffer = struct {
         }
         return h;
     }
+
+    /// Swizzles straight RGBA8 pixels in-place into premultiplied BGRA8 (`B, G, R, A` in memory)
+    /// for direct zero-copy consumption by Win32 top-down DIBs, UpdateLayeredWindow, and DWM surfaces.
+    pub fn toBgraPremulInPlace(self: *Framebuffer) void {
+        var i: usize = 0;
+        while (i + 3 < self.pixels.len) : (i += 4) {
+            const r: u32 = self.pixels[i + 0];
+            const g: u32 = self.pixels[i + 1];
+            const b: u32 = self.pixels[i + 2];
+            const a: u32 = self.pixels[i + 3];
+            self.pixels[i + 0] = @intCast((b * a + 127) / 255);
+            self.pixels[i + 1] = @intCast((g * a + 127) / 255);
+            self.pixels[i + 2] = @intCast((r * a + 127) / 255);
+        }
+    }
+
+    /// Converts straight RGBA8 pixels into premultiplied BGRA8 inside caller-owned `out_bgra`.
+    pub fn toBgraPremul(self: *const Framebuffer, out_bgra: []u8) void {
+        assert(out_bgra.len >= self.pixels.len);
+        var i: usize = 0;
+        while (i + 3 < self.pixels.len) : (i += 4) {
+            const r: u32 = self.pixels[i + 0];
+            const g: u32 = self.pixels[i + 1];
+            const b: u32 = self.pixels[i + 2];
+            const a: u32 = self.pixels[i + 3];
+            out_bgra[i + 0] = @intCast((b * a + 127) / 255);
+            out_bgra[i + 1] = @intCast((g * a + 127) / 255);
+            out_bgra[i + 2] = @intCast((r * a + 127) / 255);
+            out_bgra[i + 3] = @intCast(a);
+        }
+    }
 };
 
 /// Scalar CPU SDF reference rasterizer consuming the exact 128-byte Instance stream.
@@ -194,6 +225,18 @@ pub fn rasterizeTiledDamageWithAtlas(
         }
     }
     return dirty_tiles;
+}
+
+/// Rasterizes `instances` and converts the framebuffer in-place to premultiplied BGRA8.
+pub fn rasterizeBgraPremulWithAtlas(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    clear_color: theme.Color,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    scratch_pixels: ?[]u8,
+) void {
+    rasterizeWithAtlas(fb, instances, clear_color, glyph_atlas, scratch_pixels);
+    fb.toBgraPremulInPlace();
 }
 
 pub fn rasterizeWithAtlas(
@@ -959,4 +1002,25 @@ test "tiled partial-damage rasterizer achieves 0-pixel-diff parity with full-fra
     rasterizeWithAtlas(&fb_full, &curr_insts, theme.DARK.bg, null, null);
     try std.testing.expectEqual(fb_full.hash64(), fb_tiled.hash64());
     try std.testing.expectEqualSlices(u8, fb_full.pixels, fb_tiled.pixels);
+}
+
+test "framebuffer converts RGBA8 to premultiplied BGRA8 in-place and out-of-place" {
+    var pix = [8]u8{
+        200, 100, 50, 128, // 50% alpha
+        255, 128, 64, 255, // 100% alpha
+    };
+    var fb = Framebuffer.init(2, 1, &pix);
+    var out: [8]u8 = undefined;
+    fb.toBgraPremul(&out);
+    try std.testing.expectEqual(@as(u8, 25), out[0]); // B premul
+    try std.testing.expectEqual(@as(u8, 50), out[1]); // G premul
+    try std.testing.expectEqual(@as(u8, 100), out[2]); // R premul
+    try std.testing.expectEqual(@as(u8, 128), out[3]); // A
+    try std.testing.expectEqual(@as(u8, 64), out[4]); // B
+    try std.testing.expectEqual(@as(u8, 128), out[5]); // G
+    try std.testing.expectEqual(@as(u8, 255), out[6]); // R
+    try std.testing.expectEqual(@as(u8, 255), out[7]); // A
+
+    fb.toBgraPremulInPlace();
+    try std.testing.expectEqualSlices(u8, &out, fb.pixels);
 }

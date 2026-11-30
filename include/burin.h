@@ -207,6 +207,13 @@ uint64_t     burin_kernel_rasterize_rgba(
     uint32_t     width,
     uint32_t     height
 );
+uint64_t     burin_kernel_rasterize_bgra_premul(
+    BurinHandle *handle,
+    uint8_t     *out_bgra,
+    uint32_t     width,
+    uint32_t     height,
+    float        clear_a
+);
 
 /* =========================================================================
  * Etch v1 Semantic Compositor C-ABI

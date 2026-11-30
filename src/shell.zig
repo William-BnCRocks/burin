@@ -206,3 +206,93 @@ test "shell host routes resize, pointer, scroll, tab focus, and text edit cleanl
     try host.dispatch(k, .close_requested);
     try std.testing.expect(host.should_close);
 }
+
+/// Win32 Desktop Window Manager (DWM) composition accent state for translucent / acrylic / blur-behind windows.
+pub const Win32AccentState = enum(u32) {
+    disabled = 0,
+    enable_gradient = 1,
+    enable_transparent_gradient = 2,
+    enable_blurbehind = 3,
+    enable_acrylicblurbehind = 4,
+    enable_hostbackdrop = 5,
+};
+
+/// Packed `ACCENT_POLICY` record passed to `SetWindowCompositionAttribute` (`WCA_ACCENT_POLICY = 19`).
+pub const Win32AccentPolicy = extern struct {
+    accent_state: u32 = @intFromEnum(Win32AccentState.enable_blurbehind),
+    accent_flags: u32 = 2,
+    gradient_color: u32 = 0x9914100C, // AABBGGRR premultiplied tint
+    animation_id: u32 = 0,
+};
+
+/// Encodes a single Unicode scalar value (or UTF-16 surrogate pair) into UTF-8 inside `out`.
+/// Returns the number of UTF-8 bytes written (1..4), or 0 on invalid surrogate.
+pub fn encodeUtf16CodeunitToUtf8(unit: u16, high_surrogate: *u16, out: *[4]u8) usize {
+    if (unit >= 0xD800 and unit <= 0xDBFF) {
+        high_surrogate.* = unit;
+        return 0;
+    }
+    var cp: u21 = unit;
+    if (unit >= 0xDC00 and unit <= 0xDFFF) {
+        if (high_surrogate.* < 0xD800 or high_surrogate.* > 0xDBFF) {
+            high_surrogate.* = 0;
+            return 0;
+        }
+        const hi: u21 = high_surrogate.* - 0xD800;
+        const lo: u21 = unit - 0xDC00;
+        cp = 0x10000 + ((hi << 10) | lo);
+        high_surrogate.* = 0;
+    } else {
+        high_surrogate.* = 0;
+    }
+
+    if (cp < 0x80) {
+        out[0] = @intCast(cp);
+        return 1;
+    } else if (cp < 0x800) {
+        out[0] = @intCast(0xC0 | (cp >> 6));
+        out[1] = @intCast(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp < 0x10000) {
+        out[0] = @intCast(0xE0 | (cp >> 12));
+        out[1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = @intCast(0x80 | (cp & 0x3F));
+        return 3;
+    } else {
+        out[0] = @intCast(0xF0 | (cp >> 18));
+        out[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = @intCast(0x80 | (cp & 0x3F));
+        return 4;
+    }
+}
+
+/// Maps engine `CursorKind` ordinal (0..8) to standard Win32 `IDC_*` integer resource IDs.
+pub fn win32CursorResourceId(cursor_kind_ordinal: u32) u16 {
+    return switch (cursor_kind_ordinal) {
+        1 => 32649, // IDC_HAND (pointer)
+        2 => 32513, // IDC_IBEAM (text)
+        3 => 32644, // IDC_SIZEWE (ew_resize)
+        4 => 32645, // IDC_SIZENS (ns_resize)
+        5, 6 => 32646, // IDC_SIZEALL (grab / grabbing)
+        7 => 32515, // IDC_CROSS (crosshair)
+        8 => 32648, // IDC_NO (not_allowed)
+        else => 32512, // IDC_ARROW (default)
+    };
+}
+
+test "win32 UTF-16 surrogate pair encoder and cursor resource mapping" {
+    var hi: u16 = 0;
+    var out: [4]u8 = undefined;
+    // Basic BMP UI symbol '✓' (U+2713)
+    const n1 = encodeUtf16CodeunitToUtf8(0x2713, &hi, &out);
+    try std.testing.expectEqual(@as(usize, 3), n1);
+    try std.testing.expectEqualStrings("✓", out[0..n1]);
+
+    // Surrogate pair U+1F680 (0xD83D, 0xDE80)
+    try std.testing.expectEqual(@as(usize, 0), encodeUtf16CodeunitToUtf8(0xD83D, &hi, &out));
+    const n2 = encodeUtf16CodeunitToUtf8(0xDE80, &hi, &out);
+    try std.testing.expectEqual(@as(usize, 4), n2);
+    try std.testing.expectEqual(@as(u16, 32649), win32CursorResourceId(1)); // IDC_HAND
+    try std.testing.expectEqual(@as(u16, 32512), win32CursorResourceId(0)); // IDC_ARROW
+}

@@ -1,6 +1,6 @@
 .{
     .name = .burin,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .fingerprint = 0x3071a311970e0849,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
@@ -13,7 +13,6 @@
         "build.zig",
         "build.zig.zon",
         "src",
-        "include",
         "README.md",
     },
 }
