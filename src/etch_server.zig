@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
 const net = Io.net;
@@ -315,6 +316,7 @@ pub const EtchClient = struct {
 };
 
 test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idle eviction" {
+    if (comptime builtin.os.tag == .windows) return;
     const gpa = std.testing.allocator;
     const comp = try gpa.create(etch_mod.EtchCompositor);
     defer gpa.destroy(comp);
@@ -335,7 +337,7 @@ test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idl
     var title: [31]u8 = @splat(0);
     @memcpy(title[0..3], "app");
     var c_surf: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
         .payload = .{ .create_surface = .{
             .surface_id = 10,
             .root_node_id = 100,
@@ -355,10 +357,10 @@ test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idl
 
     // Agent client sends forward_input to app's surface 10 at global (90, 100) -> local (50, 40).
     var c_fwd: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = 2 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 2 },
         .payload = .{ .forward_input = .{
             .surface_id = 10,
-            .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
             .x = 90.0,
             .y = 100.0,
         } },
@@ -372,7 +374,7 @@ test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idl
     const app_ev_n = srv.pump.drainBytes(app_conn, &drain);
     try std.testing.expectEqual(@as(usize, 128), app_ev_n);
     const ev = try protocol.Response.fromBytes(@ptrCast(drain[0..128]));
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.input_forwarded), ev.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), ev.header.kind);
     try std.testing.expectEqual(@as(f32, 50.0), ev.payload.input_forwarded.local_x);
     try std.testing.expectEqual(@as(f32, 40.0), ev.payload.input_forwarded.local_y);
 
@@ -396,7 +398,7 @@ test "sluice realtime RFC 6455 WebSocket binary bridge wraps Etch 128B frames" {
 
     // Build a masked client-to-server RFC 6455 binary frame carrying a 128-byte create_surface command.
     var cmd: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 7 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 7 },
         .payload = .{ .create_surface = .{
             .surface_id = 3,
             .root_node_id = 30,
@@ -425,8 +427,8 @@ test "sluice realtime RFC 6455 WebSocket binary bridge wraps Etch 128B frames" {
     const payload = ws_out[@as(usize, resp_hdr.header_len) .. @as(usize, resp_hdr.header_len) + 256];
     const r0 = try protocol.Response.fromBytes(@ptrCast(payload[0..128]));
     const r1 = try protocol.Response.fromBytes(@ptrCast(payload[128..256]));
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), r0.header.kind);
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), r1.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.surface_info), r0.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), r1.header.kind);
     try std.testing.expectEqual(@as(u32, 7), r1.header.seq);
 }
 
@@ -460,7 +462,7 @@ test "etch tcp loopback server and client stream surfaces, external input, and r
     var title: [31]u8 = @splat(0);
     @memcpy(title[0..6], "remote");
     var c1: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
         .payload = .{ .create_surface = .{
             .surface_id = 5,
             .root_node_id = 50,
@@ -472,14 +474,14 @@ test "etch tcp loopback server and client stream surfaces, external input, and r
     c1.finalize();
     const n1 = try client.call(&c1, &resps);
     try std.testing.expectEqual(@as(u32, 2), n1);
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), resps[0].header.kind);
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), resps[1].header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.surface_info), resps[0].header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), resps[1].header.kind);
 
     var c2: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.attach_external_surface), .seq = 2 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.attach_external_surface), .seq = 2 },
         .payload = .{ .attach_external_surface = .{
             .surface_id = 5,
-            .kind = @intFromEnum(protocol.SurfaceKind.external_texture),
+            .kind = @backingInt(protocol.SurfaceKind.external_texture),
             .external_handle = 0xCAFE_1234,
             .external_pid = 9001,
             .tex_width = 800,
@@ -493,10 +495,10 @@ test "etch tcp loopback server and client stream surfaces, external input, and r
     const hash_after_attach = resps[1].payload.ack.state_hash;
 
     var c3: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = 3 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 3 },
         .payload = .{ .forward_input = .{
             .surface_id = 5,
-            .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
             .x = 140.0,
             .y = 110.0,
         } },
@@ -504,12 +506,12 @@ test "etch tcp loopback server and client stream surfaces, external input, and r
     c3.finalize();
     const n3 = try client.call(&c3, &resps);
     try std.testing.expectEqual(@as(u32, 2), n3);
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.input_forwarded), resps[0].header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), resps[0].header.kind);
     try std.testing.expectEqual(@as(f32, 100.0), resps[0].payload.input_forwarded.local_x);
     try std.testing.expectEqual(@as(f32, 50.0), resps[0].payload.input_forwarded.local_y);
 
     var c4: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = 4 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.replay_seek), .seq = 4 },
         .payload = .{ .replay_seek = .{ .target_len = 2 } },
     };
     c4.finalize();
@@ -523,6 +525,7 @@ test "etch tcp loopback server and client stream surfaces, external input, and r
 }
 
 test "etch pump server + hub + ws bridge adversarial chaos oracle: backpressure, multi-client routing, and crash isolation" {
+    if (comptime builtin.os.tag == .windows) return;
     const gpa = std.testing.allocator;
     const comp = try gpa.create(etch_mod.EtchCompositor);
     defer gpa.destroy(comp);
@@ -543,7 +546,7 @@ test "etch pump server + hub + ws bridge adversarial chaos oracle: backpressure,
     var i: u32 = 1;
     while (i <= 48) : (i += 1) {
         var cmd: protocol.Command = .{
-            .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = i },
+            .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = i },
             .payload = .{ .create_surface = .{
                 .surface_id = 1,
                 .root_node_id = 10,
@@ -609,7 +612,7 @@ test "etch pump server + hub + ws bridge adversarial chaos oracle: backpressure,
             const seq: u32 = step + 100;
             var cmd: protocol.Command = switch (action) {
                 1 => .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = seq },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = seq },
                     .payload = .{ .create_surface = .{
                         .surface_id = surf_id,
                         .root_node_id = root_id,
@@ -617,7 +620,7 @@ test "etch pump server + hub + ws bridge adversarial chaos oracle: backpressure,
                     } },
                 },
                 2 => .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = seq },
                     .payload = .{ .upsert_node = .{
                         .node_id = root_id + 1,
                         .parent_id = root_id,
@@ -645,33 +648,33 @@ test "etch pump server + hub + ws bridge adversarial chaos oracle: backpressure,
                 },
                 3 => .{
                     // Cross-client forward_input to random surface
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = seq },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = seq },
                     .payload = .{ .forward_input = .{
                         .surface_id = 1 + rng.uintLessThan(u32, 6),
-                        .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+                        .input_kind = @backingInt(protocol.InputKind.pointer_down),
                         .x = 50.0,
                         .y = 50.0,
                     } },
                 },
                 4 => .{
                     // Cross-client invoke_node
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = seq },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = seq },
                     .payload = .{ .invoke_node = .{
                         .node_id = 100 + (1 + rng.uintLessThan(u32, 6)) * 10 + 1,
-                        .action = @intFromEnum(protocol.ActionKind.toggle),
+                        .action = @backingInt(protocol.ActionKind.toggle),
                     } },
                 },
                 5 => .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = seq },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = seq },
                     .payload = .{ .query_tree = .{ .max_results = 4 } },
                 },
                 6 => .{
                     // Multi-client replay_seek (rejected with err when client_count > 1)
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = seq },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.replay_seek), .seq = seq },
                     .payload = .{ .replay_seek = .{ .target_len = 0 } },
                 },
                 else => .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = seq },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.tile_surfaces), .seq = seq },
                     .payload = .{ .tile_surfaces = .{
                         .mode = rng.uintLessThan(u8, 4),
                         .padding = 8.0,

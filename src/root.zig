@@ -46,6 +46,7 @@ pub const kernel = @import("kernel.zig");
 pub const etch = @import("etch.zig");
 pub const etch_server = @import("etch_server.zig");
 pub const event_inbox = @import("event_inbox.zig");
+pub const wasm_bridge = @import("wasm_bridge.zig");
 pub const sim = @import("sim.zig");
 
 test {
@@ -97,5 +98,6 @@ test {
     _ = etch;
     _ = etch_server;
     _ = event_inbox;
+    _ = wasm_bridge;
     _ = sim;
 }
