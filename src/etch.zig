@@ -194,14 +194,68 @@ pub const EtchCompositor = struct {
                     return error.SurfaceTableFull;
                 };
 
+                var title_buf: [31]u8 = @splat(0);
+                const tlen: u8 = @intCast(@min(@as(usize, c.title_len), title_buf.len));
+                if (tlen > 0) @memcpy(title_buf[0..tlen], c.title[0..tlen]);
+
+                // Ensure the compositor stage root and surface root exist BEFORE mutating surface table
+                // so any ArenaFull / RootAlreadyExists failure leaves compositor state unchanged.
+                var created_stage = false;
+                if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) == null) {
+                    const stage_style: layout.NodeStyle = .{
+                        .width = @floatFromInt(self.kernel.viewport_w),
+                        .height = @floatFromInt(self.kernel.viewport_h),
+                        .dir = .stack,
+                        .fill_w = true,
+                        .fill_h = true,
+                        .role = .container,
+                    };
+                    _ = self.kernel.arena.upsertNode(
+                        COMPOSITOR_ROOT_NODE_ID,
+                        layout.ROOT_PARENT_ID,
+                        stage_style,
+                        "stage",
+                    ) catch |err| {
+                        if (emit_responses) {
+                            try self.pushError(cmd.header.seq, .kernel_error, COMPOSITOR_ROOT_NODE_ID);
+                            return 1;
+                        }
+                        return err;
+                    };
+                    created_stage = true;
+                }
+
+                if (c.root_node_id != 0 and self.kernel.arena.findIndexById(c.root_node_id) == null) {
+                    const style: layout.NodeStyle = .{
+                        .pos_x = c.bounds[0],
+                        .pos_y = c.bounds[1],
+                        .width = @max(1.0, c.bounds[2]),
+                        .height = @max(1.0, c.bounds[3]),
+                        .position = .absolute,
+                        .role = .panel,
+                    };
+                    _ = self.kernel.arena.upsertNode(
+                        c.root_node_id,
+                        COMPOSITOR_ROOT_NODE_ID,
+                        style,
+                        title_buf[0..tlen],
+                    ) catch |err| {
+                        if (created_stage) {
+                            _ = self.kernel.arena.removeSubtree(COMPOSITOR_ROOT_NODE_ID);
+                        }
+                        if (emit_responses) {
+                            try self.pushError(cmd.header.seq, .kernel_error, c.root_node_id);
+                            return 1;
+                        }
+                        return err;
+                    };
+                    self.kernel.layout_dirty = true;
+                }
+
                 const is_new = !self.surfaces[slot].alive;
                 if (self.next_z_layer >= std.math.maxInt(i32) - 1) self.compactZLayers();
                 const z_val = if (c.z_layer != 0) c.z_layer else self.next_z_layer;
                 if (z_val >= self.next_z_layer) self.next_z_layer = z_val + 1;
-
-                var title_buf: [31]u8 = @splat(0);
-                const tlen: u8 = @intCast(@min(@as(usize, c.title_len), title_buf.len));
-                if (tlen > 0) @memcpy(title_buf[0..tlen], c.title[0..tlen]);
 
                 const prev_kind = if (is_new) protocol.SurfaceKind.native_etch else self.surfaces[slot].kind;
                 const prev_handle = if (is_new) @as(u64, 0) else self.surfaces[slot].external_handle;
@@ -227,55 +281,7 @@ pub const EtchCompositor = struct {
                     .tex_height = prev_th,
                 };
                 if (is_new) self.surface_count += 1;
-
-                // Ensure the compositor stage root exists so multiple surfaces coexist under one tree.
-                if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) == null) {
-                    const stage_style: layout.NodeStyle = .{
-                        .width = @floatFromInt(self.kernel.viewport_w),
-                        .height = @floatFromInt(self.kernel.viewport_h),
-                        .dir = .stack,
-                        .fill_w = true,
-                        .fill_h = true,
-                        .role = .container,
-                    };
-                    _ = self.kernel.arena.upsertNode(
-                        COMPOSITOR_ROOT_NODE_ID,
-                        layout.ROOT_PARENT_ID,
-                        stage_style,
-                        "stage",
-                    ) catch |err| {
-                        if (emit_responses) {
-                            try self.pushError(cmd.header.seq, .kernel_error, COMPOSITOR_ROOT_NODE_ID);
-                            return 1;
-                        }
-                        return err;
-                    };
-                }
-
-                // Ensure the surface has a live root container mounted under the compositor stage root.
-                if (c.root_node_id != 0 and self.kernel.arena.findIndexById(c.root_node_id) == null) {
-                    const style: layout.NodeStyle = .{
-                        .pos_x = c.bounds[0],
-                        .pos_y = c.bounds[1],
-                        .width = @max(1.0, c.bounds[2]),
-                        .height = @max(1.0, c.bounds[3]),
-                        .position = .absolute,
-                        .role = .panel,
-                    };
-                    _ = self.kernel.arena.upsertNode(
-                        c.root_node_id,
-                        COMPOSITOR_ROOT_NODE_ID,
-                        style,
-                        title_buf[0..tlen],
-                    ) catch |err| {
-                        if (emit_responses) {
-                            try self.pushError(cmd.header.seq, .kernel_error, c.root_node_id);
-                            return 1;
-                        }
-                        return err;
-                    };
-                    self.kernel.layout_dirty = true;
-                }
+                if (!is_new) self.applySurfaceBounds(slot, c.bounds);
 
                 if (self.focused_surface == 0 or (c.flags & SURFACE_FLAG_FOCUSED) != 0) {
                     self.setFocusedSurfaceInternal(c.surface_id);
@@ -519,7 +525,10 @@ pub const EtchCompositor = struct {
 
                 switch (action) {
                     .click => {
-                        if (node.style.focusable) self.focused_node = node.id;
+                        if (node.style.focusable) {
+                            self.focused_node = node.id;
+                            if (surf_id != 0) self.setFocusedSurfaceInternal(surf_id);
+                        }
                     },
                     .toggle => {
                         node.style.checked = !node.style.checked;
@@ -642,8 +651,9 @@ pub const EtchCompositor = struct {
                 const iw = @max(1.0, rw - pad * 2.0);
                 const ih = @max(1.0, rh - pad * 2.0);
 
+                var target_bounds: [MAX_SURFACES][4]f32 = undefined;
                 if (n == 1) {
-                    self.applySurfaceBounds(slots[0], .{ ix, iy, iw, ih });
+                    target_bounds[0] = .{ ix, iy, iw, ih };
                 } else if (n > 1) {
                     switch (mode) {
                         .horizontal_split => {
@@ -652,7 +662,7 @@ pub const EtchCompositor = struct {
                             var k: u32 = 0;
                             while (k < n) : (k += 1) {
                                 const cx = ix + @as(f32, @floatFromInt(k)) * (cell_w + gap);
-                                self.applySurfaceBounds(slots[k], .{ cx, iy, cell_w, ih });
+                                target_bounds[k] = .{ cx, iy, cell_w, ih };
                             }
                         },
                         .vertical_split => {
@@ -661,7 +671,7 @@ pub const EtchCompositor = struct {
                             var k: u32 = 0;
                             while (k < n) : (k += 1) {
                                 const cy = iy + @as(f32, @floatFromInt(k)) * (cell_h + gap);
-                                self.applySurfaceBounds(slots[k], .{ ix, cy, iw, cell_h });
+                                target_bounds[k] = .{ ix, cy, iw, cell_h };
                             }
                         },
                         .master_stack => {
@@ -670,11 +680,11 @@ pub const EtchCompositor = struct {
                             const stack_n = n - 1;
                             const stack_gap = gap * @as(f32, @floatFromInt(stack_n - 1));
                             const cell_h = @max(1.0, (ih - stack_gap) / @as(f32, @floatFromInt(stack_n)));
-                            self.applySurfaceBounds(slots[0], .{ ix, iy, master_w, ih });
+                            target_bounds[0] = .{ ix, iy, master_w, ih };
                             var k: u32 = 1;
                             while (k < n) : (k += 1) {
                                 const cy = iy + @as(f32, @floatFromInt(k - 1)) * (cell_h + gap);
-                                self.applySurfaceBounds(slots[k], .{ ix + master_w + gap, cy, stack_w, cell_h });
+                                target_bounds[k] = .{ ix + master_w + gap, cy, stack_w, cell_h };
                             }
                         },
                         .grid => {
@@ -689,10 +699,26 @@ pub const EtchCompositor = struct {
                                 const r_idx = k / cols;
                                 const cx = ix + @as(f32, @floatFromInt(c_idx)) * (cell_w + gap);
                                 const cy = iy + @as(f32, @floatFromInt(r_idx)) * (cell_h + gap);
-                                self.applySurfaceBounds(slots[k], .{ cx, cy, cell_w, cell_h });
+                                target_bounds[k] = .{ cx, cy, cell_w, cell_h };
                             }
                         },
                     }
+                }
+
+                // Validate all computed bounds before mutating any surface (prevents f32 overflow to inf).
+                var vk: u32 = 0;
+                while (vk < n) : (vk += 1) {
+                    if (!boundsAreValid(target_bounds[vk])) {
+                        if (emit_responses) {
+                            try self.pushError(cmd.header.seq, .invalid_frame, ts.mode);
+                            return 1;
+                        }
+                        return error.InvalidBounds;
+                    }
+                }
+                var ak: u32 = 0;
+                while (ak < n) : (ak += 1) {
+                    self.applySurfaceBounds(slots[ak], target_bounds[ak]);
                 }
 
                 self.syncLayoutIfDirty();
@@ -1049,6 +1075,37 @@ pub const EtchCompositor = struct {
             node_written += 1;
         }
         try writer.writeAll("]}");
+    }
+
+    /// Verifies structural compositor invariants: surface_count parity, finite positive bounds,
+    /// single compositor-owned SURFACE_FLAG_FOCUSED bit, and focused_node belonging to focused_surface.
+    pub fn assertInvariants(self: *const EtchCompositor) void {
+        var alive_count: u32 = 0;
+        var focused_flag_count: u32 = 0;
+        var focused_found = false;
+        for (&self.surfaces) |*s| {
+            if (!s.alive) continue;
+            alive_count += 1;
+            assert(s.surface_id != 0);
+            assert(boundsAreValid(s.bounds));
+            if ((s.flags & SURFACE_FLAG_FOCUSED) != 0) {
+                focused_flag_count += 1;
+                assert(s.surface_id == self.focused_surface);
+            }
+            if (s.surface_id == self.focused_surface) {
+                focused_found = true;
+                assert((s.flags & SURFACE_FLAG_FOCUSED) != 0);
+            }
+        }
+        assert(alive_count == self.surface_count);
+        assert(focused_flag_count <= 1);
+        if (self.focused_surface != 0) {
+            assert(focused_found);
+            if (self.focused_node != 0) {
+                const owner = self.findSurfaceForNode(self.focused_node);
+                assert(owner == 0 or owner == self.focused_surface);
+            }
+        }
     }
 };
 
@@ -1529,4 +1586,234 @@ test "etch hardening: outbox pre-check, root ownership, focus sync, query_tree h
     var tw: TestWriter = .{ .buf = &jbuf };
     try comp.writeSemanticJson(&tw);
     try std.testing.expect(std.mem.indexOf(u8, jbuf[0..tw.pos], "\"a\\\"b\\\\c\"") != null);
+}
+
+test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants, JSON validity, and replay parity" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    const JsonBufWriter = struct {
+        buf: []u8,
+        pos: usize = 0,
+        pub fn writeAll(self: *@This(), bytes: []const u8) !void {
+            if (self.pos + bytes.len > self.buf.len) return error.NoSpaceLeft;
+            @memcpy(self.buf[self.pos .. self.pos + bytes.len], bytes);
+            self.pos += bytes.len;
+        }
+        pub fn writeByte(self: *@This(), b: u8) !void {
+            if (self.pos >= self.buf.len) return error.NoSpaceLeft;
+            self.buf[self.pos] = b;
+            self.pos += 1;
+        }
+        pub fn print(self: *@This(), comptime fmt: []const u8, args: anytype) !void {
+            const w = std.fmt.bufPrint(self.buf[self.pos..], fmt, args) catch return error.NoSpaceLeft;
+            self.pos += w.len;
+        }
+    };
+
+    var json_buf: [65536]u8 = undefined;
+    const validateJson = struct {
+        fn check(c: *const EtchCompositor, buf: []u8) !void {
+            var w: JsonBufWriter = .{ .buf = buf };
+            try c.writeSemanticJson(&w);
+            var scanner = std.json.Scanner.initCompleteInput(std.testing.allocator, buf[0..w.pos]);
+            defer scanner.deinit();
+            while (true) {
+                const tok = try scanner.next();
+                if (tok == .end_of_document) break;
+            }
+        }
+    }.check;
+
+    // Explicit fault-injection 1: RootAlreadyExists leaves surface table & stateHash64 unchanged.
+    {
+        const root_conflict = makeUpsertSwitch(1, 55, layout.ROOT_PARENT_ID, "orphan");
+        _ = try comp.dispatch(&root_conflict);
+        comp.outbox.clear();
+        const before_hash = comp.stateHash64();
+        const s_fail = makeCreateSurface(2, 10, 100, "blocked");
+        _ = try comp.dispatch(&s_fail);
+        const resp = comp.popResponse() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.err), resp.header.kind);
+        try std.testing.expectEqual(@as(u32, 0), comp.surface_count);
+        try std.testing.expectEqual(before_hash, comp.stateHash64());
+        comp.assertInvariants();
+        try validateJson(comp, &json_buf);
+    }
+
+    // Reset and run 400 seeded hostile/mixed commands across all Etch opcodes.
+    comp.initInPlace(1280, 720);
+    var prng = std.Random.DefaultPrng.init(0x3737_CAFE_BEEF);
+    const rng = prng.random();
+
+    const hostile_floats = [_]f32{
+        0.0,
+        -10.0,
+        120.0,
+        640.0,
+        2e38,
+        -2e38,
+        std.math.nan(f32),
+        std.math.inf(f32),
+        -std.math.inf(f32),
+    };
+
+    var step: u32 = 0;
+    while (step < 400) : (step += 1) {
+        const op_pick = rng.uintLessThan(u8, 10);
+        const seq = step + 10;
+        const before_hash = comp.stateHash64();
+        var cmd: protocol.Command = undefined;
+
+        switch (op_pick) {
+            0 => {
+                // create_surface (mix of valid, hostile bounds, spoofed FOCUSED flag, extreme z_layer, duplicate roots)
+                var title: [31]u8 = @splat(0);
+                @memcpy(title[0..5], "s\"\\a\n");
+                const sid: u32 = rng.uintLessThan(u32, 6);
+                const rid: u32 = if (sid == 0) 0 else 100 + (rng.uintLessThan(u32, 6) * 10);
+                const use_hostile = rng.uintLessThan(u8, 4) == 0;
+                const bounds: [4]f32 = if (use_hostile) .{
+                    hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                    hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                    hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                    hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                } else .{ 16, 16, 400, 300 };
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = seq },
+                    .payload = .{ .create_surface = .{
+                        .surface_id = sid,
+                        .root_node_id = rid,
+                        .z_layer = if (rng.uintLessThan(u8, 8) == 0) std.math.maxInt(i32) else 0,
+                        .flags = if (rng.uintLessThan(u8, 2) == 0) SURFACE_FLAG_FOCUSED else 0,
+                        .bounds = bounds,
+                        .title_len = 5,
+                        .title = title,
+                    } },
+                };
+            },
+            1 => {
+                // upsert_node under an existing surface root
+                const sid = 1 + rng.uintLessThan(u32, 5);
+                const root_id = 100 + sid * 10;
+                const nid = root_id + 1 + rng.uintLessThan(u32, 4);
+                cmd = makeUpsertSwitch(seq, nid, root_id, "btn");
+            },
+            2 => {
+                // invoke_node (click/toggle/focus across surfaces)
+                const sid = 1 + rng.uintLessThan(u32, 5);
+                const nid = 100 + sid * 10 + 1 + rng.uintLessThan(u32, 4);
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = seq },
+                    .payload = .{ .invoke_node = .{
+                        .node_id = nid,
+                        .action = rng.uintLessThan(u8, 6),
+                    } },
+                };
+            },
+            3 => {
+                // tile_surfaces with valid and extreme 2e38 / NaN regions & padding
+                const use_hostile = rng.uintLessThan(u8, 3) == 0;
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = seq },
+                    .payload = .{ .tile_surfaces = .{
+                        .mode = rng.uintLessThan(u8, 5),
+                        .padding = if (use_hostile) hostile_floats[rng.uintLessThan(usize, hostile_floats.len)] else 12.0,
+                        .gap = if (use_hostile) hostile_floats[rng.uintLessThan(usize, hostile_floats.len)] else 12.0,
+                        .master_ratio = if (use_hostile) hostile_floats[rng.uintLessThan(usize, hostile_floats.len)] else 0.6,
+                        .region = if (use_hostile) .{
+                            hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                            hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                            hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                            hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                        } else .{ 0, 0, 0, 0 },
+                    } },
+                };
+            },
+            4 => {
+                // attach_external_surface attempting to spoof SURFACE_FLAG_FOCUSED
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.attach_external_surface), .seq = seq },
+                    .payload = .{ .attach_external_surface = .{
+                        .surface_id = 1 + rng.uintLessThan(u32, 5),
+                        .kind = rng.uintLessThan(u8, 4),
+                        .external_handle = 0xDEAD_0000 + step,
+                        .flags = SURFACE_FLAG_FOCUSED,
+                    } },
+                };
+            },
+            5 => {
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.focus_surface), .seq = seq },
+                    .payload = .{ .focus_surface = .{ .surface_id = 1 + rng.uintLessThan(u32, 5) } },
+                };
+            },
+            6 => {
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.destroy_surface), .seq = seq },
+                    .payload = .{ .destroy_surface = .{ .surface_id = 1 + rng.uintLessThan(u32, 5) } },
+                };
+            },
+            7 => {
+                // Read-only query_tree must NEVER change stateHash64
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = seq },
+                    .payload = .{ .query_tree = .{ .max_results = rng.uintLessThan(u32, 8) } },
+                };
+            },
+            8 => {
+                // set_surface_bounds (mix of valid and hostile)
+                const use_hostile = rng.uintLessThan(u8, 3) == 0;
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_surface_bounds), .seq = seq },
+                    .payload = .{ .set_surface_bounds = .{
+                        .surface_id = 1 + rng.uintLessThan(u32, 5),
+                        .bounds = if (use_hostile) .{
+                            hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                            10,
+                            hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
+                            200,
+                        } else .{ 24, 24, 500, 320 },
+                    } },
+                };
+            },
+            else => {
+                // replay_seek to random in-range or out-of-range point
+                const target = if (comp.history_len > 0 and rng.uintLessThan(u8, 3) != 0)
+                    rng.uintLessThan(u32, comp.history_len + 1)
+                else
+                    comp.history_len + 5;
+                cmd = .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = seq },
+                    .payload = .{ .replay_seek = .{ .target_len = target } },
+                };
+            },
+        }
+        cmd.finalize();
+
+        const res = comp.dispatch(&cmd);
+        if (res) |_| {
+            if (op_pick == 7) {
+                try std.testing.expectEqual(before_hash, comp.stateHash64());
+            }
+            comp.outbox.clear();
+        } else |_| {
+            // Atomicity invariant: failed dispatch must leave stateHash64 bit-for-bit identical.
+            try std.testing.expectEqual(before_hash, comp.stateHash64());
+        }
+
+        // Universal invariants after EVERY step.
+        comp.assertInvariants();
+        if (step % 25 == 0) {
+            try validateJson(comp, &json_buf);
+            if (!comp.history_truncated) {
+                const live = comp.stateHash64();
+                const replayed = try comp.seekToCommand(comp.history_cursor);
+                try std.testing.expectEqual(live, replayed);
+            }
+        }
+    }
+    try validateJson(comp, &json_buf);
 }
