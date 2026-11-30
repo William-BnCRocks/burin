@@ -143,6 +143,23 @@ pub const EtchCompositor = struct {
             .commit_frame,
             .reset_tree,
             => {
+                if (opcode == .upsert_node and cmd.payload.upsert_node.node_id == COMPOSITOR_ROOT_NODE_ID) {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, COMPOSITOR_ROOT_NODE_ID);
+                        return 1;
+                    }
+                    return error.ReservedNodeId;
+                }
+                if (opcode == .remove_node) {
+                    const target_id = cmd.payload.remove_node.node_id;
+                    if (target_id == COMPOSITOR_ROOT_NODE_ID or self.isLiveSurfaceRoot(target_id)) {
+                        if (emit_responses) {
+                            try self.pushError(cmd.header.seq, .invalid_frame, target_id);
+                            return 1;
+                        }
+                        return error.ProtectedRootNode;
+                    }
+                }
                 self.kernel.ingest(cmd) catch |err| {
                     if (emit_responses) {
                         try self.pushError(cmd.header.seq, .kernel_error, 0);
@@ -150,6 +167,11 @@ pub const EtchCompositor = struct {
                     }
                     return err;
                 };
+                if (opcode == .remove_node and self.focused_node != 0) {
+                    if (self.kernel.arena.findIndexById(self.focused_node) == null) {
+                        self.focused_node = 0;
+                    }
+                }
                 if (opcode == .reset_tree) {
                     for (&self.surfaces) |*s| s.* = .{};
                     self.surface_count = 0;
@@ -253,9 +275,12 @@ pub const EtchCompositor = struct {
                 }
 
                 const is_new = !self.surfaces[slot].alive;
-                if (self.next_z_layer >= std.math.maxInt(i32) - 1) self.compactZLayers();
-                const z_val = if (c.z_layer != 0) c.z_layer else self.next_z_layer;
-                if (z_val >= self.next_z_layer) self.next_z_layer = z_val + 1;
+                var z_val: i32 = c.z_layer;
+                if (z_val == 0) {
+                    if (self.next_z_layer >= std.math.maxInt(i32) - 1) self.compactZLayers();
+                    z_val = self.next_z_layer;
+                    self.next_z_layer += 1;
+                }
 
                 const prev_kind = if (is_new) protocol.SurfaceKind.native_etch else self.surfaces[slot].kind;
                 const prev_handle = if (is_new) @as(u64, 0) else self.surfaces[slot].external_handle;
@@ -281,10 +306,21 @@ pub const EtchCompositor = struct {
                     .tex_height = prev_th,
                 };
                 if (is_new) self.surface_count += 1;
-                if (!is_new) self.applySurfaceBounds(slot, c.bounds);
+                if (c.z_layer != 0) {
+                    if (self.next_z_layer >= std.math.maxInt(i32) - 1) {
+                        self.compactZLayers();
+                    } else if (z_val >= self.next_z_layer) {
+                        self.next_z_layer = z_val + 1;
+                    }
+                }
+                self.applySurfaceBounds(slot, c.bounds);
 
                 if (self.focused_surface == 0 or (c.flags & SURFACE_FLAG_FOCUSED) != 0) {
                     self.setFocusedSurfaceInternal(c.surface_id);
+                } else if (self.focused_surface == c.surface_id) {
+                    if (self.focused_node == 0 or self.findSurfaceForNode(self.focused_node) != c.surface_id) {
+                        self.focused_node = c.root_node_id;
+                    }
                 }
                 self.syncLayoutIfDirty();
 
@@ -771,10 +807,35 @@ pub const EtchCompositor = struct {
         }
     }
 
+    fn isNodeDescendantOf(self: *const EtchCompositor, node_id: u32, ancestor_id: u32) bool {
+        if (node_id == 0 or ancestor_id == 0) return false;
+        var cur = self.kernel.arena.findIndexById(node_id) orelse return false;
+        var guard: u32 = 0;
+        while (cur != layout.INVALID_INDEX and guard < layout.MAX_NODES) : (guard += 1) {
+            const n = &self.kernel.arena.nodes[cur];
+            if (!n.alive) break;
+            if (n.id == ancestor_id) return true;
+            cur = n.parent_idx;
+        }
+        return false;
+    }
+
+    fn isLiveSurfaceRoot(self: *const EtchCompositor, node_id: u32) bool {
+        if (node_id == 0) return false;
+        for (&self.surfaces) |*s| {
+            if (s.alive and s.root_node_id == node_id) return true;
+        }
+        return false;
+    }
+
     fn isRootOwnedByOtherSurface(self: *const EtchCompositor, root_node_id: u32, surface_id: u32) bool {
         if (root_node_id == 0) return false;
         for (&self.surfaces) |*s| {
-            if (s.alive and s.surface_id != surface_id and s.root_node_id == root_node_id) {
+            if (!s.alive or s.surface_id == surface_id or s.root_node_id == 0) continue;
+            if (s.root_node_id == root_node_id or
+                self.isNodeDescendantOf(root_node_id, s.root_node_id) or
+                self.isNodeDescendantOf(s.root_node_id, root_node_id))
+            {
                 return true;
             }
         }
@@ -1665,6 +1726,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
         const op_pick = rng.uintLessThan(u8, 10);
         const seq = step + 10;
         const before_hash = comp.stateHash64();
+        const before_cursor = comp.history_cursor;
         var cmd: protocol.Command = undefined;
 
         switch (op_pick) {
@@ -1695,11 +1757,26 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
                 };
             },
             1 => {
-                // upsert_node under an existing surface root
+                // upsert_node (including hostile COMPOSITOR_ROOT_NODE_ID hijack attempts) or remove_node
                 const sid = 1 + rng.uintLessThan(u32, 5);
                 const root_id = 100 + sid * 10;
-                const nid = root_id + 1 + rng.uintLessThan(u32, 4);
-                cmd = makeUpsertSwitch(seq, nid, root_id, "btn");
+                if (rng.uintLessThan(u8, 4) == 0) {
+                    const rem_id = switch (rng.uintLessThan(u8, 3)) {
+                        0 => COMPOSITOR_ROOT_NODE_ID,
+                        1 => root_id,
+                        else => root_id + 1 + rng.uintLessThan(u32, 4),
+                    };
+                    cmd = .{
+                        .header = .{ .opcode = @intFromEnum(protocol.Opcode.remove_node), .seq = seq },
+                        .payload = .{ .remove_node = .{ .node_id = rem_id } },
+                    };
+                } else {
+                    const nid = if (rng.uintLessThan(u8, 8) == 0)
+                        COMPOSITOR_ROOT_NODE_ID
+                    else
+                        root_id + 1 + rng.uintLessThan(u32, 4);
+                    cmd = makeUpsertSwitch(seq, nid, root_id, "btn");
+                }
             },
             2 => {
                 // invoke_node (click/toggle/focus across surfaces)
@@ -1795,13 +1872,23 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
 
         const res = comp.dispatch(&cmd);
         if (res) |_| {
-            if (op_pick == 7) {
+            var saw_err = false;
+            while (comp.popResponse()) |resp| {
+                if (resp.header.kind == @intFromEnum(protocol.ResponseKind.err)) {
+                    saw_err = true;
+                }
+            }
+            if (saw_err) {
+                // Atomicity invariant: error-response dispatch must leave state and history unchanged.
+                try std.testing.expectEqual(before_hash, comp.stateHash64());
+                try std.testing.expectEqual(before_cursor, comp.history_cursor);
+            } else if (op_pick == 7) {
                 try std.testing.expectEqual(before_hash, comp.stateHash64());
             }
-            comp.outbox.clear();
         } else |_| {
             // Atomicity invariant: failed dispatch must leave stateHash64 bit-for-bit identical.
             try std.testing.expectEqual(before_hash, comp.stateHash64());
+            try std.testing.expectEqual(before_cursor, comp.history_cursor);
         }
 
         // Universal invariants after EVERY step.
@@ -1816,4 +1903,82 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
         }
     }
     try validateJson(comp, &json_buf);
+}
+
+test "etch compositor rejects overlapping subtrees, reconciles focus on root swap, applies adopted bounds, and preserves explicit z_layer order on compaction" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    // 1. Overlapping surface subtrees rejected (child of surface 10 cannot be adopted by surface 20).
+    const s10 = makeCreateSurface(1, 10, 100, "s10");
+    _ = try comp.dispatch(&s10);
+    const child101 = makeUpsertSwitch(2, 101, 100, "child");
+    _ = try comp.dispatch(&child101);
+    comp.outbox.clear();
+
+    const s20_overlap = makeCreateSurface(3, 20, 101, "overlap");
+    _ = try comp.dispatch(&s20_overlap);
+    const resp_ov = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.err), resp_ov.header.kind);
+    try std.testing.expectEqual(@as(u32, 1), comp.surface_count);
+
+    // 2. Updating focused surface's root reconciles focused_node even without FOCUSED bit.
+    try std.testing.expectEqual(@as(u32, 10), comp.focused_surface);
+    const focus_101: protocol.Command = blk: {
+        var c: protocol.Command = .{
+            .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 4 },
+            .payload = .{ .invoke_node = .{ .node_id = 101, .action = @intFromEnum(protocol.ActionKind.focus) } },
+        };
+        c.finalize();
+        break :blk c;
+    };
+    _ = try comp.dispatch(&focus_101);
+    try std.testing.expectEqual(@as(u32, 101), comp.focused_node);
+    comp.outbox.clear();
+
+    const s10_swap = makeCreateSurface(5, 10, 200, "s10-new");
+    _ = try comp.dispatch(&s10_swap);
+    try std.testing.expectEqual(@as(u32, 10), comp.focused_surface);
+    try std.testing.expectEqual(@as(u32, 200), comp.focused_node);
+    comp.outbox.clear();
+
+    // 3. Adopting a pre-existing root applies requested surface bounds on first create.
+    const pre_node = makeUpsertSwitch(6, 300, COMPOSITOR_ROOT_NODE_ID, "pre");
+    _ = try comp.dispatch(&pre_node);
+    var s30 = makeCreateSurface(7, 30, 300, "adopted");
+    s30.payload.create_surface.bounds = .{ 77, 88, 333, 222 };
+    s30.finalize();
+    _ = try comp.dispatch(&s30);
+    const idx300 = comp.kernel.arena.findIndexById(300) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f32, 77), comp.kernel.arena.nodes[idx300].style.pos_x);
+    try std.testing.expectEqual(@as(f32, 88), comp.kernel.arena.nodes[idx300].style.pos_y);
+    try std.testing.expectEqual(@as(f32, 333), comp.kernel.arena.nodes[idx300].style.width);
+    try std.testing.expectEqual(@as(f32, 222), comp.kernel.arena.nodes[idx300].style.height);
+    comp.outbox.clear();
+
+    // 4. Explicit z_layer compaction preserves requested relative order.
+    comp.initInPlace(1280, 720);
+    var z_low = makeCreateSurface(10, 1, 10, "low");
+    z_low.payload.create_surface.z_layer = 1000;
+    z_low.finalize();
+    _ = try comp.dispatch(&z_low);
+
+    var z_high = makeCreateSurface(11, 2, 20, "high");
+    z_high.payload.create_surface.z_layer = std.math.maxInt(i32) - 2;
+    z_high.finalize();
+    _ = try comp.dispatch(&z_high);
+
+    var z_below = makeCreateSurface(12, 3, 30, "below");
+    z_below.payload.create_surface.z_layer = 500;
+    z_below.finalize();
+    _ = try comp.dispatch(&z_below);
+
+    const idx1 = comp.findSurfaceIndex(1).?;
+    const idx2 = comp.findSurfaceIndex(2).?;
+    const idx3 = comp.findSurfaceIndex(3).?;
+    try std.testing.expect(comp.surfaces[idx3].z_layer < comp.surfaces[idx1].z_layer);
+    try std.testing.expect(comp.surfaces[idx1].z_layer < comp.surfaces[idx2].z_layer);
+    comp.assertInvariants();
 }
