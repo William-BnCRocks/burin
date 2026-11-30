@@ -245,8 +245,7 @@ pub const GlyphAtlas = struct {
         var logical_adv: f32 = 0.0;
         var sym_glyph: ?*const vector_font.VectorGlyph = null;
 
-        if (codepoint >= 0x20 and codepoint <= 0x7E) {
-            const box = ttf.glyphPixelBoxForFace(face_opt, @intCast(codepoint), phys_px);
+        if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, codepoint, phys_px)) |box| {
             w = box.width;
             h = box.height;
             logical_adv = box.advance / self.scale_factor;
@@ -284,11 +283,10 @@ pub const GlyphAtlas = struct {
             };
             vector_font.VectorFont.rasterizeGlyphR8Into(vg, &self.pixels, ATLAS_W, ax, ay, w, h, stroke_em);
         } else {
-            const ascii_ch: u8 = if (codepoint >= 0x20 and codepoint <= 0x7E) @intCast(codepoint) else '?';
             const bias = if (face_opt == null) weight.fallbackStemBiasPx() else 0.0;
-            self.fontCachePtr(weight).rasterizeGlyphR8WithOptions(
+            self.fontCachePtr(weight).rasterizeCodepointR8WithOptions(
                 face_opt,
-                ascii_ch,
+                codepoint,
                 phys_px,
                 &self.pixels,
                 ATLAS_W,
@@ -320,6 +318,10 @@ pub const GlyphAtlas = struct {
             0x00B7 => 0.44, // ·
             0x00D7 => 0.68, // ×
             0x2212 => 0.68, // −
+            0x2013 => 0.58, // – en dash
+            0x2014 => 0.92, // — em dash
+            0x2018, 0x2019 => 0.36, // ‘ ’ single curly quotes
+            0x201C, 0x201D => 0.56, // “ ” double curly quotes
             0x2026 => 0.82, // …
             0x2039, 0x203A => 0.52, // ‹ ›
             0x21B5, 0x21B6, 0x21B7 => 0.74, // ↵ ↶ ↷
@@ -333,8 +335,8 @@ pub const GlyphAtlas = struct {
     }
 
     fn measureCodepointForFace(face_opt: ?*const ttf.TtfFace, cp: u21, px_height: u16) f32 {
-        if (cp >= 0x20 and cp <= 0x7E) {
-            return ttf.glyphAdvanceForFace(face_opt, @intCast(cp), @floatFromInt(px_height));
+        if (ttf.glyphAdvanceForFaceCodepoint(face_opt, cp, @floatFromInt(px_height))) |adv| {
+            return adv;
         }
         if (symbolAdvanceEm(cp)) |em| {
             return em * @as(f32, @floatFromInt(px_height));
@@ -350,8 +352,10 @@ pub const GlyphAtlas = struct {
         while (i < text.len) {
             const step = decodeOneUtf8(text[i..]);
             if (prev_cp) |p| {
-                if (p <= 0x7E and step.cp <= 0x7E) {
-                    total += ttf.kernAdvanceForFace(null, @intCast(p), @intCast(step.cp), @floatFromInt(px_height));
+                if (ttf.normalizeKernAscii(p)) |l_ch| {
+                    if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
+                        total += ttf.kernAdvanceForFace(null, l_ch, r_ch, @floatFromInt(px_height));
+                    }
                 }
             }
             total += measureCodepoint(step.cp, px_height);
@@ -371,8 +375,10 @@ pub const GlyphAtlas = struct {
             const step = decodeOneUtf8(text[i..]);
             if (self.kerning_enabled) {
                 if (prev_cp) |p| {
-                    if (p <= 0x7E and step.cp <= 0x7E) {
-                        total += ttf.kernAdvanceForFace(face_opt, @intCast(p), @intCast(step.cp), @floatFromInt(px_height));
+                    if (ttf.normalizeKernAscii(p)) |l_ch| {
+                        if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
+                            total += ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(px_height));
+                        }
                     }
                 }
             }
@@ -428,8 +434,10 @@ pub const GlyphAtlas = struct {
             i += step.len;
             if (self.kerning_enabled) {
                 if (prev_cp) |p| {
-                    if (p <= 0x7E and step.cp <= 0x7E) {
-                        cursor_x += ttf.kernAdvanceForFace(face_opt, @intCast(p), @intCast(step.cp), @floatFromInt(px_height));
+                    if (ttf.normalizeKernAscii(p)) |l_ch| {
+                        if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
+                            cursor_x += ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(px_height));
+                        }
                     }
                 }
             }
@@ -593,4 +601,15 @@ test "glyph atlas supports 4 weights, external ttf slices, kerning, host glyph u
     try std.testing.expectApproxEqAbs(@as(f32, 7.5), uploaded.advance, 1e-4);
     const row1_off = @as(usize, uploaded.atlas_y + 1) * ATLAS_W + @as(usize, uploaded.atlas_x);
     try std.testing.expectEqual(@as(u8, 255), atlas.pixels[row1_off + 1]);
+
+    // 5. Typographic punctuation (‘ ’ “ ” – —) renders into distinct non-fallback glyph slots
+    // and loaded TTFs scale by unitsPerEm (650 / 1000 * 20px = 13.0px advance for 'A') even with tall hhea metrics.
+    try atlas.setScaleFactor(1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 13.0), atlas.measureWidthWeighted("A", 20, .semibold), 0.01);
+    const g_qmark = try atlas.getOrRasterizeCodepointWeighted('?', 16, .regular);
+    const punct_cps = [_]u21{ 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D };
+    for (punct_cps) |pcp| {
+        const gp = try atlas.getOrRasterizeCodepointWeighted(pcp, 16, .regular);
+        try std.testing.expect(gp.atlas_x != g_qmark.atlas_x or gp.atlas_y != g_qmark.atlas_y);
+    }
 }

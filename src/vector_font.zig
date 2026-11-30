@@ -125,8 +125,10 @@ pub const VectorFont = struct {
 
     /// Registers common typographic & UI control symbols so UTF-8 UI labels render crisply without
     /// missing-glyph fallback boxes:
-    /// `·` (U+00B7), `×` (U+00D7), `−` (U+2212), `…` (U+2026), `‹` (U+2039), `›` (U+203A),
-    /// `↵` (U+21B5), `↗` (U+2197), `✓` (U+2713), `↶` (U+21B6), `↷` (U+21B7).
+    /// `·` (U+00B7), `×` (U+00D7), `−` (U+2212), `–` (U+2013), `—` (U+2014),
+    /// `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026),
+    /// `‹` (U+2039), `›` (U+203A), `↵` (U+21B5), `↗` (U+2197), `✓` (U+2713),
+    /// `↶` (U+21B6), `↷` (U+21B7).
     pub fn populateCommonUiSymbols(self: *VectorFont) void {
         // U+00B7: Middle dot (·)
         if (self.registerGlyph(0x00B7, 0.44)) |g| {
@@ -196,6 +198,38 @@ pub const VectorFont = struct {
             g.addSegment(OutlineSegment.quad(0.22, 0.66, 0.48, 0.16, 0.76, 0.56)) catch {};
             g.addSegment(OutlineSegment.line(0.78, 0.34, 0.76, 0.58)) catch {};
             g.addSegment(OutlineSegment.line(0.54, 0.56, 0.76, 0.58)) catch {};
+        } else |_| {}
+
+        // U+2013: En dash (–)
+        if (self.registerGlyph(0x2013, 0.58)) |g| {
+            g.addSegment(OutlineSegment.line(0.18, 0.54, 0.82, 0.54)) catch {};
+        } else |_| {}
+
+        // U+2014: Em dash (—)
+        if (self.registerGlyph(0x2014, 0.92)) |g| {
+            g.addSegment(OutlineSegment.line(0.10, 0.54, 0.90, 0.54)) catch {};
+        } else |_| {}
+
+        // U+2018: Left single quotation mark (‘)
+        if (self.registerGlyph(0x2018, 0.36)) |g| {
+            g.addSegment(OutlineSegment.quad(0.58, 0.22, 0.36, 0.30, 0.44, 0.44)) catch {};
+        } else |_| {}
+
+        // U+2019: Right single quotation mark / apostrophe (’)
+        if (self.registerGlyph(0x2019, 0.36)) |g| {
+            g.addSegment(OutlineSegment.quad(0.46, 0.22, 0.64, 0.30, 0.42, 0.44)) catch {};
+        } else |_| {}
+
+        // U+201C: Left double quotation mark (“)
+        if (self.registerGlyph(0x201C, 0.56)) |g| {
+            g.addSegment(OutlineSegment.quad(0.42, 0.22, 0.24, 0.30, 0.30, 0.44)) catch {};
+            g.addSegment(OutlineSegment.quad(0.74, 0.22, 0.56, 0.30, 0.62, 0.44)) catch {};
+        } else |_| {}
+
+        // U+201D: Right double quotation mark (”)
+        if (self.registerGlyph(0x201D, 0.56)) |g| {
+            g.addSegment(OutlineSegment.quad(0.32, 0.22, 0.48, 0.30, 0.28, 0.44)) catch {};
+            g.addSegment(OutlineSegment.quad(0.64, 0.22, 0.80, 0.30, 0.60, 0.44)) catch {};
         } else |_| {}
     }
 
@@ -276,7 +310,7 @@ pub const VectorFont = struct {
                         .rect = .{ p0[0], p0[1], p1[0], p1[1] },
                         .radii = .{ 3.0, 0, 0, 0 },
                         .fill_rgba = stroke_color,
-                        .kind = @intFromEnum(instance.Kind.segment),
+                        .kind = @backingInt(instance.Kind.segment),
                     });
                 },
                 .quad_bezier => {
@@ -286,13 +320,13 @@ pub const VectorFont = struct {
                         .rect = .{ p0[0], p0[1], pc[0], pc[1] },
                         .radii = .{ 1.0, 0, 0, 0 },
                         .fill_rgba = .{ ctrl_color[0], ctrl_color[1], ctrl_color[2], 0.38 },
-                        .kind = @intFromEnum(instance.Kind.segment),
+                        .kind = @backingInt(instance.Kind.segment),
                     });
                     try ui.push(.{
                         .rect = .{ pc[0], pc[1], p1[0], p1[1] },
                         .radii = .{ 1.0, 0, 0, 0 },
                         .fill_rgba = .{ ctrl_color[0], ctrl_color[1], ctrl_color[2], 0.38 },
-                        .kind = @intFromEnum(instance.Kind.segment),
+                        .kind = @backingInt(instance.Kind.segment),
                     });
 
                     // Subdivide quadratic Bezier into 10 crisp capsule segments.
@@ -307,7 +341,7 @@ pub const VectorFont = struct {
                             .rect = .{ a[0], a[1], b[0], b[1] },
                             .radii = .{ 3.0, 0, 0, 0 },
                             .fill_rgba = stroke_color,
-                            .kind = @intFromEnum(instance.Kind.segment),
+                            .kind = @backingInt(instance.Kind.segment),
                         });
                     }
 

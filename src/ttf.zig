@@ -18,6 +18,42 @@ pub const MAX_SIMPLE_POINTS: usize = 256;
 pub const MAX_SIMPLE_CONTOURS: usize = 32;
 pub const MAX_COMPOUND_COMPONENTS: usize = 8;
 
+/// Common typographic punctuation codepoints indexed by `TtfFace` in addition to ASCII 0x20..0x7E:
+/// `–` (U+2013), `—` (U+2014), `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026).
+pub const EXTRA_PUNCT_CPS = [_]u21{
+    0x2013, // – en dash
+    0x2014, // — em dash
+    0x2018, // ‘ left single quote
+    0x2019, // ’ right single quote / apostrophe
+    0x201C, // “ left double quote
+    0x201D, // ” right double quote
+    0x2026, // … horizontal ellipsis
+};
+pub const FACE_GLYPH_COUNT: usize = font_data.GLYPH_COUNT + EXTRA_PUNCT_CPS.len;
+
+/// Maps an ASCII or supported typographic punctuation codepoint to its `TtfFace` glyph index (`0..FACE_GLYPH_COUNT`).
+pub fn codepointToFaceIndex(cp: u21) ?usize {
+    if (cp >= font_data.FIRST_CODEPOINT and cp <= font_data.LAST_CODEPOINT) {
+        return @intCast(cp - font_data.FIRST_CODEPOINT);
+    }
+    inline for (EXTRA_PUNCT_CPS, 0..) |pcp, idx| {
+        if (cp == pcp) return font_data.GLYPH_COUNT + idx;
+    }
+    return null;
+}
+
+/// Maps a kerning codepoint (folding typographic quotes/dashes to their ASCII equivalents) for 16-bit pair keys.
+pub fn normalizeKernAscii(cp: u21) ?u8 {
+    if (cp >= font_data.FIRST_CODEPOINT and cp <= font_data.LAST_CODEPOINT) return @intCast(cp);
+    return switch (cp) {
+        0x2013, 0x2014 => '-',
+        0x2018, 0x2019 => '\'',
+        0x201C, 0x201D => '"',
+        0x2026 => '.',
+        else => null,
+    };
+}
+
 /// Standard desktop UI font weight slots.
 pub const FontWeight = enum(u8) {
     regular = 0,
@@ -121,7 +157,7 @@ pub const TtfFace = struct {
     ascender: i16 = font_data.ASCENDER,
     descender: i16 = font_data.DESCENDER,
     line_gap: i16 = font_data.LINE_GAP,
-    glyphs: [font_data.GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
+    glyphs: [FACE_GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
         .advance = 0,
         .lsb = 0,
         .x_min = 0,
@@ -156,6 +192,13 @@ pub const TtfFace = struct {
     pub fn glyphRecord(self: *const TtfFace, ch: u8) font_data.GlyphRecord {
         const c: u8 = if (ch >= font_data.FIRST_CODEPOINT and ch <= font_data.LAST_CODEPOINT) ch else '?';
         return self.glyphs[c - font_data.FIRST_CODEPOINT];
+    }
+
+    pub fn glyphRecordCodepoint(self: *const TtfFace, cp: u21) ?font_data.GlyphRecord {
+        const idx = codepointToFaceIndex(cp) orelse return null;
+        const g = self.glyphs[idx];
+        if (idx >= font_data.GLYPH_COUNT and g.advance == 0 and g.curve_len == 0) return null;
+        return g;
     }
 
     pub fn curveSlice(self: *const TtfFace) []const font_data.QuadCurve {
@@ -233,7 +276,7 @@ pub const TtfFace = struct {
         if (asc <= desc or num_hmetrics == 0) return error.InvalidMetrics;
 
         // Parse into a fresh temporary workspace state before committing to `self` (atomic on error).
-        var temp_glyphs: [font_data.GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
+        var temp_glyphs: [FACE_GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
             .advance = 0,
             .lsb = 0,
             .x_min = 0,
@@ -250,11 +293,19 @@ pub const TtfFace = struct {
         var ascii_gids: [font_data.GLYPH_COUNT]u16 = @splat(0);
 
         var gi: usize = 0;
-        while (gi < font_data.GLYPH_COUNT) : (gi += 1) {
-            const cp: u21 = @intCast(font_data.FIRST_CODEPOINT + gi);
+        while (gi < FACE_GLYPH_COUNT) : (gi += 1) {
+            const cp: u21 = if (gi < font_data.GLYPH_COUNT)
+                @intCast(font_data.FIRST_CODEPOINT + gi)
+            else
+                EXTRA_PUNCT_CPS[gi - font_data.GLYPH_COUNT];
             const gid = lookupCmapGlyphId(cmap, cp);
             const clamped_gid: u16 = if (gid < num_glyphs) gid else 0;
-            ascii_gids[gi] = clamped_gid;
+            if (gi < font_data.GLYPH_COUNT) {
+                ascii_gids[gi] = clamped_gid;
+            } else if (clamped_gid == 0) {
+                // Extra typographic punctuation not present in this TTF's cmap; leave slot empty so VectorFont fallback renders it.
+                continue;
+            }
 
             const hm = readHMetrics(hmtx, num_hmetrics, clamped_gid) orelse return error.InvalidTableBounds;
             const curve_start: u16 = @intCast(temp_curve_count);
@@ -906,17 +957,24 @@ pub const BandedGlyph = struct {
     }
 
     pub fn buildFromFace(self: *BandedGlyph, face_opt: ?*const TtfFace, codepoint: u8) void {
-        const ch: u8 = if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) codepoint else '?';
-        const g = if (face_opt) |f|
-            (if (f.loaded) f.glyphRecord(ch) else font_data.GLYPHS[ch - font_data.FIRST_CODEPOINT])
+        self.buildFromFaceCodepoint(face_opt, codepoint);
+    }
+
+    pub fn buildFromFaceCodepoint(self: *BandedGlyph, face_opt: ?*const TtfFace, codepoint: u21) void {
+        const idx = codepointToFaceIndex(codepoint) orelse @as(usize, '?' - font_data.FIRST_CODEPOINT);
+        const use_face = face_opt != null and face_opt.?.loaded;
+        const g = if (use_face)
+            face_opt.?.glyphs[idx]
+        else if (idx < font_data.GLYPH_COUNT)
+            font_data.GLYPHS[idx]
         else
-            font_data.GLYPHS[ch - font_data.FIRST_CODEPOINT];
-        const curves: []const font_data.QuadCurve = if (face_opt) |f|
-            (if (f.loaded) f.curveSlice() else &font_data.CURVES)
+            font_data.GLYPHS['?' - font_data.FIRST_CODEPOINT];
+        const curves: []const font_data.QuadCurve = if (use_face)
+            face_opt.?.curveSlice()
         else
             &font_data.CURVES;
 
-        self.codepoint = ch;
+        self.codepoint = if (codepoint >= 0x20 and codepoint <= 0x7E) @intCast(codepoint) else '?';
         self.advance = @floatFromInt(g.advance);
         self.lsb = @floatFromInt(g.lsb);
         self.x_min = @floatFromInt(g.x_min);
@@ -1125,9 +1183,9 @@ pub const BandedGlyph = struct {
     }
 };
 
-/// Static-capacity cache of band-indexed TrueType glyphs for all 95 printable ASCII characters.
+/// Static-capacity cache of band-indexed TrueType glyphs for printable ASCII + common typographic punctuation.
 pub const BandedFontCache = struct {
-    glyphs: [font_data.GLYPH_COUNT]BandedGlyph = @splat(.{}),
+    glyphs: [FACE_GLYPH_COUNT]BandedGlyph = @splat(.{}),
 
     pub fn reset(self: *BandedFontCache) void {
         for (&self.glyphs) |*g| g.ready = false;
@@ -1138,10 +1196,13 @@ pub const BandedFontCache = struct {
     }
 
     pub fn getOrBuildFromFace(self: *BandedFontCache, face_opt: ?*const TtfFace, codepoint: u8) *const BandedGlyph {
-        const ch: u8 = if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) codepoint else '?';
-        const idx = ch - font_data.FIRST_CODEPOINT;
+        return self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
+    }
+
+    pub fn getOrBuildFromFaceCodepoint(self: *BandedFontCache, face_opt: ?*const TtfFace, codepoint: u21) *const BandedGlyph {
+        const idx = codepointToFaceIndex(codepoint) orelse @as(usize, '?' - font_data.FIRST_CODEPOINT);
         if (!self.glyphs[idx].ready) {
-            self.glyphs[idx].buildFromFace(face_opt, ch);
+            self.glyphs[idx].buildFromFaceCodepoint(face_opt, codepoint);
         }
         return &self.glyphs[idx];
     }
@@ -1177,19 +1238,42 @@ pub const BandedFontCache = struct {
         stem_darkening: bool,
         weight_bias_px: f32,
     ) void {
+        self.rasterizeCodepointR8WithOptions(face_opt, codepoint, px_height, out_pixels, stride, ax, ay, w, h, stem_darkening, weight_bias_px);
+    }
+
+    pub fn rasterizeCodepointR8WithOptions(
+        self: *BandedFontCache,
+        face_opt: ?*const TtfFace,
+        codepoint: u21,
+        px_height: u16,
+        out_pixels: []u8,
+        stride: u32,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+        stem_darkening: bool,
+        weight_bias_px: f32,
+    ) void {
         assert(px_height >= 6);
-        const bg = self.getOrBuildFromFace(face_opt, codepoint);
+        const bg = self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
         if (bg.curve_len == 0 or w == 0 or h == 0) return;
 
         const use_face = face_opt != null and face_opt.?.loaded;
-        const asc_i: i16 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
-        const desc_i: i16 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
+        const upem_i: i32 = if (use_face) face_opt.?.units_per_em else font_data.UNITS_PER_EM;
+        const asc_i: i32 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
+        const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
         const curves: []const font_data.QuadCurve = if (use_face) face_opt.?.curveSlice() else &font_data.CURVES;
 
-        const em_total: f32 = @floatFromInt(@as(i32, asc_i) - @as(i32, desc_i));
-        const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_total);
+        // Scale by CSS/DirectWrite standard `px_height / unitsPerEm` when a TTF is loaded
+        // (and center the 1-UPEM vertical box around the typographic cap/ascent-descent box so glyphs never clip).
+        const em_denom: f32 = if (use_face) @floatFromInt(upem_i) else @floatFromInt(asc_i - desc_i);
+        const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
         const em_per_px: f32 = 1.0 / scale;
-        const asc_f: f32 = @floatFromInt(asc_i);
+        const asc_f: f32 = if (use_face)
+            @max(@as(f32, @floatFromInt(upem_i)) * 0.82, bg.y_max + em_per_px * 0.5)
+        else
+            @floatFromInt(asc_i);
         const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
 
         var py: u32 = 0;
@@ -1306,8 +1390,8 @@ pub fn glyphAdvanceForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: 
     if (face_opt) |f| {
         if (f.loaded) {
             const g = f.glyphRecord(ch);
-            const em_total: f32 = @floatFromInt(@as(i32, f.ascender) - @as(i32, f.descender));
-            return @as(f32, @floatFromInt(g.advance)) * (px_height / @max(1.0, em_total));
+            const upem: f32 = @floatFromInt(@as(i32, f.units_per_em));
+            return @as(f32, @floatFromInt(g.advance)) * (px_height / @max(1.0, upem));
         }
     }
     const g = font_data.GLYPHS[ch - font_data.FIRST_CODEPOINT];
@@ -1315,7 +1399,21 @@ pub fn glyphAdvanceForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: 
     return @as(f32, @floatFromInt(g.advance)) * (px_height / em_total);
 }
 
-/// Returns kerning adjustment in pixels between two ASCII characters for `face_opt` (or bundled face).
+pub fn glyphAdvanceForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: f32) ?f32 {
+    if (face_opt) |f| {
+        if (f.loaded) {
+            const g = f.glyphRecordCodepoint(codepoint) orelse return null;
+            const upem: f32 = @floatFromInt(@as(i32, f.units_per_em));
+            return @as(f32, @floatFromInt(g.advance)) * (px_height / @max(1.0, upem));
+        }
+    }
+    if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) {
+        return glyphAdvanceForFace(null, @intCast(codepoint), px_height);
+    }
+    return null;
+}
+
+/// Returns kerning adjustment in pixels between two characters for `face_opt` (or bundled face).
 pub fn kernAdvanceForFace(face_opt: ?*const TtfFace, left: u8, right: u8, px_height: f32) f32 {
     if (left < font_data.FIRST_CODEPOINT or left > font_data.LAST_CODEPOINT) return 0.0;
     if (right < font_data.FIRST_CODEPOINT or right > font_data.LAST_CODEPOINT) return 0.0;
@@ -1323,8 +1421,8 @@ pub fn kernAdvanceForFace(face_opt: ?*const TtfFace, left: u8, right: u8, px_hei
         if (f.loaded) {
             const k_em = f.lookupKernEm(left, right);
             if (k_em == 0) return 0.0;
-            const em_total: f32 = @floatFromInt(@as(i32, f.ascender) - @as(i32, f.descender));
-            return @as(f32, @floatFromInt(k_em)) * (px_height / @max(1.0, em_total));
+            const upem: f32 = @floatFromInt(@as(i32, f.units_per_em));
+            return @as(f32, @floatFromInt(k_em)) * (px_height / @max(1.0, upem));
         }
     }
     const k_em = binarySearchKern(&BUILTIN_KERN_PAIRS, left, right);
@@ -1359,13 +1457,24 @@ pub fn glyphPixelBox(codepoint: u8, px_height: u16) struct { width: u16, height:
 }
 
 pub fn glyphPixelBoxForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: u16) struct { width: u16, height: u16, advance: f32 } {
-    const ch: u8 = if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) codepoint else '?';
+    return glyphPixelBoxForFaceCodepoint(face_opt, codepoint, px_height) orelse
+        glyphPixelBoxForFaceCodepoint(face_opt, '?', px_height).?;
+}
+
+pub fn glyphPixelBoxForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: u16) ?struct { width: u16, height: u16, advance: f32 } {
     const use_face = face_opt != null and face_opt.?.loaded;
-    const g = if (use_face) face_opt.?.glyphRecord(ch) else font_data.GLYPHS[ch - font_data.FIRST_CODEPOINT];
-    const asc_i: i32 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
-    const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
-    const em_total: f32 = @floatFromInt(asc_i - desc_i);
-    const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_total);
+    const g = if (use_face)
+        (face_opt.?.glyphRecordCodepoint(codepoint) orelse return null)
+    else if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT)
+        font_data.GLYPHS[@as(usize, @intCast(codepoint)) - font_data.FIRST_CODEPOINT]
+    else
+        return null;
+
+    const em_denom: f32 = if (use_face)
+        @floatFromInt(@as(i32, face_opt.?.units_per_em))
+    else
+        @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
+    const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
     const adv: f32 = @as(f32, @floatFromInt(g.advance)) * scale;
     if (g.curve_len == 0) {
         return .{ .width = 2, .height = px_height, .advance = adv };
@@ -1471,10 +1580,10 @@ pub fn buildSyntheticTestTtf(out: []u8) usize {
     writeDir(out, 1, "maxp", maxp_off, 6);
     cursor += 8;
 
-    // 2: hhea (36 bytes): asc=800, desc=-200, gap=0, numHMetrics=3
+    // 2: hhea (36 bytes): asc=1100, desc=-300 (span 1400 > upem 1000, like Segoe UI), gap=0, numHMetrics=3
     const hhea_off = cursor;
-    std.mem.writeInt(i16, out[hhea_off + 4 ..][0..2], 800, .big);
-    std.mem.writeInt(i16, out[hhea_off + 6 ..][0..2], -200, .big);
+    std.mem.writeInt(i16, out[hhea_off + 4 ..][0..2], 1100, .big);
+    std.mem.writeInt(i16, out[hhea_off + 6 ..][0..2], -300, .big);
     std.mem.writeInt(u16, out[hhea_off + 34 ..][0..2], 3, .big);
     writeDir(out, 2, "hhea", hhea_off, 36);
     cursor += 36;
