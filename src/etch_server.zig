@@ -59,20 +59,9 @@ pub const EtchPumpServer = struct {
                     const cid = self.lookupClientId(d.conn_id) orelse continue;
                     _ = self.hub.feedClientBytes(cid, d.slice()) catch {
                         self.pump.closeConn(d.conn_id);
-                        continue;
                     };
-                    // Flush responses for all connected clients (handles cross-client event delivery).
-                    for (&self.conns) |*m| {
-                        if (!m.active) continue;
-                        while (true) {
-                            const bytes = self.hub.drainClientBytes(m.client_id, &out_buf);
-                            if (bytes.len == 0) break;
-                            self.pump.send(m.conn_id, bytes) catch {
-                                self.pump.closeConn(m.conn_id);
-                                break;
-                            };
-                        }
-                    }
+                    // Flush responses for all surviving clients (even if sender failed mid-chunk).
+                    self.flushAllClients(&out_buf);
                 },
                 .closed => |cl| {
                     if (self.unbindConn(cl.conn_id)) |cid| {
@@ -82,6 +71,25 @@ pub const EtchPumpServer = struct {
             }
         }
         return processed;
+    }
+
+    /// Flushes queued hub responses into `TcpPump` without dropping frames on `TxBufferFull`.
+    pub fn flushAllClients(self: *EtchPumpServer, out_buf: []u8) void {
+        for (&self.conns) |*m| {
+            if (!m.active) continue;
+            while (true) {
+                const bytes = self.hub.peekClientBytes(m.client_id, out_buf);
+                if (bytes.len == 0) break;
+                self.pump.send(m.conn_id, bytes) catch |err| switch (err) {
+                    error.TxBufferFull => break,
+                    else => {
+                        self.pump.closeConn(m.conn_id);
+                        break;
+                    },
+                };
+                self.hub.discardClientFrames(m.client_id, @intCast(bytes.len / 128));
+            }
+        }
     }
 
     fn bindConn(self: *EtchPumpServer, conn_id: ConnId, client_id: u32) void {
@@ -134,10 +142,30 @@ pub const EtchWsBridge = struct {
         realtime.applyMask(payload, hdr.mask_key);
         _ = try hub.feedClientBytes(client_id, payload);
 
-        var resp_raw: [4096]u8 = undefined;
-        const resp_slice = hub.drainClientBytes(client_id, &resp_raw);
+        return drainClientWsFrame(hub, client_id, out_ws_buf);
+    }
+
+    /// Encodes queued Etch responses for `client_id` into a single server WebSocket binary frame
+    /// sized to fit `out_ws_buf`. Preserves queued responses if `out_ws_buf` is too small.
+    /// Call repeatedly until it returns an empty slice when a command emits many frames.
+    pub fn drainClientWsFrame(
+        hub: *transport.EtchHub,
+        client_id: u32,
+        out_ws_buf: []u8,
+    ) ![]const u8 {
+        // Reserve 4 bytes for the RFC 6455 extended 16-bit server header (payload >= 128 bytes).
+        if (out_ws_buf.len < 132) {
+            var probe: [128]u8 = undefined;
+            if (hub.peekClientBytes(client_id, &probe).len == 0) return out_ws_buf[0..0];
+            return error.BufferTooSmall;
+        }
+        var resp_raw: [8192]u8 = undefined;
+        const max_payload = @min(resp_raw.len, ((out_ws_buf.len - 4) / 128) * 128);
+        const resp_slice = hub.peekClientBytes(client_id, resp_raw[0..max_payload]);
         if (resp_slice.len == 0) return out_ws_buf[0..0];
-        return realtime.encodeServerFrame(.binary, true, resp_slice, out_ws_buf);
+        const encoded = try realtime.encodeServerFrame(.binary, true, resp_slice, out_ws_buf);
+        hub.discardClientFrames(client_id, @intCast(resp_slice.len / 128));
+        return encoded;
     }
 };
 
@@ -253,13 +281,19 @@ pub const EtchClient = struct {
     ) !u32 {
         try self.sendCommand(cmd);
         var count: u32 = 0;
-        while (count < out_resps.len) {
+        var truncated = false;
+        while (true) {
             const resp = try self.readResponse();
-            out_resps[count] = resp;
-            count += 1;
             const kind = try resp.verify();
+            if (count < out_resps.len) {
+                out_resps[count] = resp;
+                count += 1;
+            } else {
+                truncated = true;
+            }
             if (kind == .ack or kind == .err) break;
         }
+        if (truncated) return error.BufferTooSmall;
         return count;
     }
 };

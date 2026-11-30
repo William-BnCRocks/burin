@@ -86,7 +86,10 @@ pub export fn burin_etch_dispatch(handle: ?*EtchHandle, cmd_bytes: [*]const u8) 
     const h = handle orelse return -1;
     const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
     const frame: *const [128]u8 = @ptrCast(cmd_bytes);
-    const count = c.dispatchBytes(frame) catch return -2;
+    const count = c.dispatchBytes(frame) catch |err| switch (err) {
+        error.RingFull => return -3,
+        else => return -2,
+    };
     return @intCast(count);
 }
 

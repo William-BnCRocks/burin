@@ -109,10 +109,13 @@ pub const EtchStudioState = struct {
         };
         self.seq += 1;
         cmd.finalize();
-        _ = self.comp.dispatch(&cmd) catch return;
-        self.comp.outbox.clear();
+        const emitted = self.comp.dispatch(&cmd) catch return;
+        var k: u32 = 0;
+        while (k < emitted) : (k += 1) {
+            _ = self.comp.outbox.popBack();
+        }
         if (op != .replay_seek and op != .query_tree) {
-            self.seek_cursor = self.comp.history_len;
+            self.seek_cursor = self.comp.history_cursor;
         }
     }
 
@@ -157,15 +160,18 @@ pub const EtchStudioState = struct {
             };
             self.seq += 1;
             cmd.finalize();
-            _ = self.comp.dispatch(&cmd) catch return;
-            while (self.comp.popResponse()) |resp| {
-                if (resp.header.kind == @intFromEnum(protocol.ResponseKind.input_forwarded)) {
-                    self.last_local_x = resp.payload.input_forwarded.local_x;
-                    self.last_local_y = resp.payload.input_forwarded.local_y;
-                    self.has_fwd_click = true;
+            const emitted = self.comp.dispatch(&cmd) catch return;
+            var k: u32 = 0;
+            while (k < emitted) : (k += 1) {
+                if (self.comp.outbox.popBack()) |resp| {
+                    if (resp.header.kind == @intFromEnum(protocol.ResponseKind.input_forwarded)) {
+                        self.last_local_x = resp.payload.input_forwarded.local_x;
+                        self.last_local_y = resp.payload.input_forwarded.local_y;
+                        self.has_fwd_click = true;
+                    }
                 }
             }
-            self.seek_cursor = self.comp.history_len;
+            self.seek_cursor = self.comp.history_cursor;
             self.setEvent("FORWARD_INPUT -> SURF 20");
             return;
         } else if (x >= 348.0 and x <= 652.0 and y >= 68.0 and y <= 520.0) {

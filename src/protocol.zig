@@ -527,6 +527,27 @@ pub fn ResponseRing(comptime capacity: u32) type {
             self.count -= 1;
             return resp;
         }
+
+        pub fn popBack(self: *Self) ?Response {
+            assert(self.count <= capacity);
+            if (self.count == 0) return null;
+            self.tail = (self.tail + capacity - 1) & mask;
+            self.count -= 1;
+            return self.items[self.tail];
+        }
+
+        pub fn peekAt(self: *const Self, offset: u32) ?Response {
+            assert(self.count <= capacity);
+            if (offset >= self.count) return null;
+            return self.items[(self.head + offset) & mask];
+        }
+
+        pub fn discard(self: *Self, n: u32) void {
+            assert(self.count <= capacity);
+            const drop = @min(n, self.count);
+            self.head = (self.head + drop) & mask;
+            self.count -= drop;
+        }
     };
 }
 

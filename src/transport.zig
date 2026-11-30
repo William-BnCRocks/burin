@@ -5,7 +5,7 @@ const etch_mod = @import("etch.zig");
 
 pub const MAX_RECORDED_COMMANDS: u32 = 2048;
 pub const MAX_HUB_CLIENTS: u32 = 16;
-pub const CLIENT_TX_CAPACITY: u32 = 64;
+pub const CLIENT_TX_CAPACITY: u32 = 256;
 
 /// Bounded static command recorder and binary stream decoder for deterministic
 /// session capture, replay, and remote/out-of-process rendering.
@@ -40,7 +40,7 @@ pub const CommandLog = struct {
         return out_bytes[0..needed];
     }
 
-    /// Decodes and cryptographically verifies every 128-byte command frame in `bytes`.
+    /// Decodes and verifies the header and FNV-1a checksum of every 128-byte command frame in `bytes`.
     pub fn decodeStream(self: *CommandLog, bytes: []const u8) !u32 {
         if (bytes.len % 128 != 0) return error.UnalignedStream;
         const n: usize = bytes.len / 128;
@@ -231,16 +231,32 @@ pub const EtchHub = struct {
 
     /// Drains queued 128-byte response frames for `client_id` into `out_buf`.
     pub fn drainClientBytes(self: *EtchHub, client_id: u32, out_buf: []u8) []const u8 {
+        const peeked = self.peekClientBytes(client_id, out_buf);
+        self.discardClientFrames(client_id, @intCast(peeked.len / 128));
+        return peeked;
+    }
+
+    /// Non-destructively copies up to `out_buf.len / 128` queued 128-byte response frames.
+    pub fn peekClientBytes(self: *const EtchHub, client_id: u32, out_buf: []u8) []const u8 {
         const cidx = self.findClientSlot(client_id) orelse return out_buf[0..0];
         var pos: usize = 0;
-        while (pos + 128 <= out_buf.len) {
-            const resp = self.clients[cidx].tx.pop() orelse break;
+        var offset: u32 = 0;
+        while (pos + 128 <= out_buf.len) : (offset += 1) {
+            const resp = self.clients[cidx].tx.peekAt(offset) orelse break;
             const bytes = resp.toBytes();
             @memcpy(out_buf[pos .. pos + 128], &bytes);
             pos += 128;
-            self.clients[cidx].frames_out += 1;
         }
         return out_buf[0..pos];
+    }
+
+    /// Discards `count` previously peeked response frames after successful transport send.
+    pub fn discardClientFrames(self: *EtchHub, client_id: u32, count: u32) void {
+        if (count == 0) return;
+        const cidx = self.findClientSlot(client_id) orelse return;
+        const dropped = @min(count, self.clients[cidx].tx.len());
+        self.clients[cidx].tx.discard(dropped);
+        self.clients[cidx].frames_out += dropped;
     }
 
     /// Returns the owning client_id for `surface_id`, or 0 if unowned/not found.
@@ -256,24 +272,48 @@ pub const EtchHub = struct {
 
     fn dispatchForClient(self: *EtchHub, client_id: u32, cidx: u32, cmd: *const protocol.Command) !void {
         const opcode = try cmd.verify();
-        _ = try self.compositor.dispatch(cmd);
+        if (opcode == .replay_seek and self.client_count > 1) {
+            return error.ReplayUnsupportedMultiClient;
+        }
+        // Ensure destination client TX ring has room before mutating compositor state.
+        const min_tx_slots: u32 = switch (opcode) {
+            .create_surface, .focus_surface, .attach_external_surface, .forward_input, .invoke_node, .set_surface_bounds => 2,
+            else => 1,
+        };
+        if (self.clients[cidx].tx.available() < min_tx_slots) return error.ClientQueueFull;
+
+        // Cap query_tree max_results against remaining client TX capacity (reserving 1 slot for ack).
+        var effective_cmd = cmd.*;
+        if (opcode == .query_tree) {
+            const cap = self.clients[cidx].tx.available() - 1;
+            if (effective_cmd.payload.query_tree.max_results == 0 or effective_cmd.payload.query_tree.max_results > cap) {
+                effective_cmd.payload.query_tree.max_results = cap;
+                effective_cmd.finalize();
+            }
+        }
+
+        _ = try self.compositor.dispatch(&effective_cmd);
         self.clients[cidx].frames_in += 1;
 
-        // Track surface ownership on create_surface / destroy_surface.
+        // Track surface ownership on create_surface / destroy_surface / replay_seek.
         if (opcode == .create_surface) {
             const sid = cmd.payload.create_surface.surface_id;
             var i: u32 = 0;
             while (i < etch_mod.MAX_SURFACES) : (i += 1) {
                 if (self.compositor.surfaces[i].alive and self.compositor.surfaces[i].surface_id == sid) {
-                    self.surface_owner[i] = client_id;
+                    if (self.surface_owner[i] == 0) {
+                        self.surface_owner[i] = client_id;
+                    }
                     break;
                 }
             }
-        } else if (opcode == .destroy_surface or opcode == .reset_tree) {
+        } else if (opcode == .destroy_surface or opcode == .reset_tree or opcode == .replay_seek) {
             var i: u32 = 0;
             while (i < etch_mod.MAX_SURFACES) : (i += 1) {
                 if (!self.compositor.surfaces[i].alive) {
                     self.surface_owner[i] = 0;
+                } else if (opcode == .replay_seek) {
+                    self.surface_owner[i] = client_id;
                 }
             }
         }

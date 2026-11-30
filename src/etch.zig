@@ -54,6 +54,8 @@ pub const EtchCompositor = struct {
 
     history: [MAX_HISTORY]protocol.Command = undefined,
     history_len: u32 = 0,
+    history_cursor: u32 = 0,
+    history_truncated: bool = false,
     outbox: protocol.ResponseRing(OUTBOX_CAPACITY) = .{},
 
     pub fn initInPlace(self: *EtchCompositor, width: u32, height: u32) void {
@@ -61,6 +63,8 @@ pub const EtchCompositor = struct {
         self.init_w = width;
         self.init_h = height;
         self.history_len = 0;
+        self.history_cursor = 0;
+        self.history_truncated = false;
         self.outbox.clear();
         self.resetSessionState();
         assert(self.surface_count == 0);
@@ -96,12 +100,14 @@ pub const EtchCompositor = struct {
     /// Deterministically resets session state and replays history[0..target_len].
     /// Returns the resulting 64-bit semantic state hash.
     pub fn seekToCommand(self: *EtchCompositor, target_len: u32) anyerror!u64 {
+        if (self.history_truncated) return error.HistoryTruncated;
         if (target_len > self.history_len) return error.OutOfRange;
         self.resetSessionState();
         var i: u32 = 0;
         while (i < target_len) : (i += 1) {
             _ = try self.dispatchInternal(&self.history[i], false, false);
         }
+        self.history_cursor = target_len;
         return self.stateHash64();
     }
 
@@ -112,6 +118,19 @@ pub const EtchCompositor = struct {
         emit_responses: bool,
     ) !u32 {
         const opcode = try cmd.verify();
+        if (emit_responses) {
+            const min_slots: u32 = switch (opcode) {
+                .create_surface,
+                .focus_surface,
+                .attach_external_surface,
+                .forward_input,
+                .invoke_node,
+                .set_surface_bounds,
+                => 2,
+                else => 1,
+            };
+            if (self.outbox.available() < min_slots) return error.RingFull;
+        }
         var emitted: u32 = 0;
 
         switch (opcode) {
@@ -137,6 +156,7 @@ pub const EtchCompositor = struct {
                     self.focused_surface = 0;
                     self.focused_node = 0;
                 }
+                self.syncLayoutIfDirty();
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     try self.pushAck(cmd.header.seq);
@@ -145,12 +165,19 @@ pub const EtchCompositor = struct {
             },
             .create_surface => {
                 const c = cmd.payload.create_surface;
-                if (c.surface_id == 0) {
+                if (c.surface_id == 0 or c.z_layer >= std.math.maxInt(i32) - 1) {
                     if (emit_responses) {
-                        try self.pushError(cmd.header.seq, .invalid_frame, 0);
+                        try self.pushError(cmd.header.seq, .invalid_frame, c.surface_id);
                         return 1;
                     }
                     return error.InvalidSurfaceId;
+                }
+                if (c.root_node_id == COMPOSITOR_ROOT_NODE_ID or self.isRootOwnedByOtherSurface(c.root_node_id, c.surface_id)) {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, c.root_node_id);
+                        return 1;
+                    }
+                    return error.RootNodeInUse;
                 }
                 const slot = self.findSurfaceIndex(c.surface_id) orelse self.findFreeSurfaceSlot() orelse {
                     if (emit_responses) {
@@ -161,6 +188,7 @@ pub const EtchCompositor = struct {
                 };
 
                 const is_new = !self.surfaces[slot].alive;
+                if (self.next_z_layer >= std.math.maxInt(i32) - 1) self.compactZLayers();
                 const z_val = if (c.z_layer != 0) c.z_layer else self.next_z_layer;
                 if (z_val >= self.next_z_layer) self.next_z_layer = z_val + 1;
 
@@ -243,6 +271,7 @@ pub const EtchCompositor = struct {
                 if (self.focused_surface == 0 or (c.flags & SURFACE_FLAG_FOCUSED) != 0) {
                     self.setFocusedSurfaceInternal(c.surface_id);
                 }
+                self.syncLayoutIfDirty();
 
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
@@ -273,6 +302,7 @@ pub const EtchCompositor = struct {
                 if (self.focused_surface == d.surface_id) {
                     self.promoteTopSurfaceFocus();
                 }
+                self.syncLayoutIfDirty();
 
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
@@ -290,6 +320,7 @@ pub const EtchCompositor = struct {
                     return error.SurfaceNotFound;
                 };
 
+                if (self.next_z_layer >= std.math.maxInt(i32) - 1) self.compactZLayers();
                 self.surfaces[slot].z_layer = self.next_z_layer;
                 self.next_z_layer += 1;
                 self.setFocusedSurfaceInternal(f.surface_id);
@@ -325,6 +356,7 @@ pub const EtchCompositor = struct {
                 self.surfaces[slot].tex_height = a.tex_height;
                 self.surfaces[slot].flags |= a.flags;
                 self.kernel.layout_dirty = true;
+                self.syncLayoutIfDirty();
 
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
@@ -388,13 +420,6 @@ pub const EtchCompositor = struct {
             },
             .query_tree => {
                 const q = cmd.payload.query_tree;
-                if (self.kernel.layout_dirty) {
-                    self.kernel.arena.computeLayout(
-                        @floatFromInt(self.kernel.viewport_w),
-                        @floatFromInt(self.kernel.viewport_h),
-                    );
-                    self.kernel.layout_dirty = false;
-                }
 
                 if (emit_responses) {
                     const avail = self.outbox.available();
@@ -503,6 +528,7 @@ pub const EtchCompositor = struct {
                     },
                 }
 
+                self.syncLayoutIfDirty();
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     var txt: [63]u8 = @splat(0);
@@ -551,6 +577,7 @@ pub const EtchCompositor = struct {
                     return error.InvalidBounds;
                 }
                 self.applySurfaceBounds(slot, sb.bounds);
+                self.syncLayoutIfDirty();
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slot]);
@@ -652,6 +679,7 @@ pub const EtchCompositor = struct {
                     }
                 }
 
+                self.syncLayoutIfDirty();
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     var k: u32 = 0;
@@ -667,12 +695,12 @@ pub const EtchCompositor = struct {
             },
             .replay_seek => {
                 const target = cmd.payload.replay_seek.target_len;
-                if (target > self.history_len) {
+                if (self.history_truncated or target > self.history_len) {
                     if (emit_responses) {
                         try self.pushError(cmd.header.seq, .out_of_range, target);
                         return 1;
                     }
-                    return error.OutOfRange;
+                    return if (self.history_truncated) error.HistoryTruncated else error.OutOfRange;
                 }
                 _ = try self.seekToCommand(target);
                 if (emit_responses) {
@@ -685,10 +713,65 @@ pub const EtchCompositor = struct {
         return emitted;
     }
 
+    fn syncLayoutIfDirty(self: *EtchCompositor) void {
+        if (self.kernel.layout_dirty) {
+            self.kernel.arena.computeLayout(
+                @floatFromInt(self.kernel.viewport_w),
+                @floatFromInt(self.kernel.viewport_h),
+            );
+            self.kernel.layout_dirty = false;
+        }
+    }
+
+    fn isRootOwnedByOtherSurface(self: *const EtchCompositor, root_node_id: u32, surface_id: u32) bool {
+        if (root_node_id == 0) return false;
+        for (&self.surfaces) |*s| {
+            if (s.alive and s.surface_id != surface_id and s.root_node_id == root_node_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn compactZLayers(self: *EtchCompositor) void {
+        var slots: [MAX_SURFACES]u32 = undefined;
+        var n: u32 = 0;
+        var i: u32 = 0;
+        while (i < MAX_SURFACES) : (i += 1) {
+            if (self.surfaces[i].alive) {
+                slots[n] = i;
+                n += 1;
+            }
+        }
+        // Insertion sort by ascending z_layer (bounded by MAX_SURFACES = 32).
+        var a: u32 = 1;
+        while (a < n) : (a += 1) {
+            const key = slots[a];
+            const key_z = self.surfaces[key].z_layer;
+            var b: u32 = a;
+            while (b > 0 and self.surfaces[slots[b - 1]].z_layer > key_z) : (b -= 1) {
+                slots[b] = slots[b - 1];
+            }
+            slots[b] = key;
+        }
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            self.surfaces[slots[k]].z_layer = @intCast(k + 1);
+        }
+        self.next_z_layer = @intCast(n + 1);
+    }
+
     fn recordCommand(self: *EtchCompositor, cmd: *const protocol.Command) void {
+        if (self.history_cursor < self.history_len) {
+            self.history_len = self.history_cursor;
+            self.history_truncated = false;
+        }
         if (self.history_len < MAX_HISTORY) {
             self.history[self.history_len] = cmd.*;
             self.history_len += 1;
+            self.history_cursor = self.history_len;
+        } else {
+            self.history_truncated = true;
         }
     }
 
@@ -737,7 +820,7 @@ pub const EtchCompositor = struct {
             }
         }
         self.focused_surface = surface_id;
-        if (self.focused_node == 0 and found_root != 0) {
+        if (self.focused_node == 0 or self.findSurfaceForNode(self.focused_node) != surface_id) {
             self.focused_node = found_root;
         }
     }
@@ -897,7 +980,7 @@ pub const EtchCompositor = struct {
             if (!s.alive) continue;
             if (surf_written > 0) try writer.writeByte(',');
             try writer.print(
-                "{{\"id\":{d},\"root\":{d},\"z\":{d},\"kind\":\"{s}\",\"external_handle\":{d},\"external_pid\":{d},\"focused\":{},\"title\":\"{s}\",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                "{{\"id\":{d},\"root\":{d},\"z\":{d},\"kind\":\"{s}\",\"external_handle\":{d},\"external_pid\":{d},\"focused\":{},\"title\":",
                 .{
                     s.surface_id,
                     s.root_node_id,
@@ -906,12 +989,12 @@ pub const EtchCompositor = struct {
                     s.external_handle,
                     s.external_pid,
                     (s.flags & SURFACE_FLAG_FOCUSED) != 0,
-                    s.titleSlice(),
-                    s.bounds[0],
-                    s.bounds[1],
-                    s.bounds[2],
-                    s.bounds[3],
                 },
+            );
+            try writeJsonEscaped(writer, s.titleSlice());
+            try writer.print(
+                ",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                .{ s.bounds[0], s.bounds[1], s.bounds[2], s.bounds[3] },
             );
             surf_written += 1;
         }
@@ -925,12 +1008,13 @@ pub const EtchCompositor = struct {
             const r = node.presentedRect();
             const surf_id = self.findSurfaceForNode(node.id);
             try writer.print(
-                "{{\"id\":{d},\"surface\":{d},\"role\":\"{s}\",\"label\":\"{s}\",\"focusable\":{},\"checked\":{},\"focused\":{},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                "{{\"id\":{d},\"surface\":{d},\"role\":\"{s}\",\"label\":",
+                .{ node.id, surf_id, node.style.role.name() },
+            );
+            try writeJsonEscaped(writer, node.labelSlice());
+            try writer.print(
+                ",\"focusable\":{},\"checked\":{},\"focused\":{},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
                 .{
-                    node.id,
-                    surf_id,
-                    node.style.role.name(),
-                    node.labelSlice(),
                     node.style.focusable,
                     node.style.checked,
                     self.focused_node == node.id,
@@ -945,6 +1029,27 @@ pub const EtchCompositor = struct {
         try writer.writeAll("]}");
     }
 };
+
+fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
+    try writer.writeByte('"');
+    for (text) |ch| {
+        switch (ch) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (ch < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{ch});
+                } else {
+                    try writer.writeByte(ch);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
 
 fn hashBytes(h: *u64, bytes: []const u8) void {
     for (bytes) |b| {
@@ -1307,4 +1412,99 @@ test "etch set_surface_bounds and tile_surfaces arrange native and external surf
 
     const rewound = try comp.seekToCommand(5);
     try std.testing.expectEqual(hash_ms, rewound);
+}
+
+test "etch hardening: outbox pre-check, root ownership, focus sync, query_tree hash purity, history branch, and JSON escaping" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(800, 600);
+
+    // 1. Create surface 10 with title containing quotes and backslash.
+    const s1 = makeCreateSurface(1, 10, 100, "a\"b\\c");
+    _ = try comp.dispatch(&s1);
+    comp.outbox.clear();
+
+    // 2. Reject surface 20 reusing root 100.
+    const bad_s2 = makeCreateSurface(2, 20, 100, "dup");
+    try std.testing.expectEqual(@as(u32, 1), try comp.dispatch(&bad_s2));
+    const err_resp = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.err), err_resp.header.kind);
+
+    // 3. Create valid surface 20 with root 200 and verify focus_surface updates focused_node to 200.
+    const s2 = makeCreateSurface(3, 20, 200, "two");
+    _ = try comp.dispatch(&s2);
+    comp.outbox.clear();
+
+    var focus20: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.focus_surface), .seq = 4 },
+        .payload = .{ .focus_surface = .{ .surface_id = 20 } },
+    };
+    focus20.finalize();
+    _ = try comp.dispatch(&focus20);
+    comp.outbox.clear();
+    try std.testing.expectEqual(@as(u32, 20), comp.focused_surface);
+    try std.testing.expectEqual(@as(u32, 200), comp.focused_node);
+
+    // 4. Read-only query_tree must not change stateHash64.
+    const h_before_q = comp.stateHash64();
+    var q: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = 5 },
+        .payload = .{ .query_tree = .{} },
+    };
+    q.finalize();
+    _ = try comp.dispatch(&q);
+    comp.outbox.clear();
+    try std.testing.expectEqual(h_before_q, comp.stateHash64());
+
+    // 5. Rewind-then-mutate truncates old history tail cleanly.
+    const sw = makeUpsertSwitch(6, 101, 100, "sw");
+    _ = try comp.dispatch(&sw);
+    comp.outbox.clear();
+    const h_base_len = comp.history_len;
+
+    var tog: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 7 },
+        .payload = .{ .invoke_node = .{ .node_id = 101, .action = @intFromEnum(protocol.ActionKind.toggle) } },
+    };
+    tog.finalize();
+    _ = try comp.dispatch(&tog);
+    comp.outbox.clear();
+    _ = try comp.seekToCommand(h_base_len);
+    _ = try comp.dispatch(&tog);
+    comp.outbox.clear();
+    const live_hash = comp.stateHash64();
+    try std.testing.expectEqual(h_base_len + 1, comp.history_len);
+    try std.testing.expectEqual(live_hash, try comp.seekToCommand(comp.history_len));
+
+    // 6. Outbox pre-check rejects invoke_node without mutating when only 1 slot is free.
+    while (comp.outbox.available() > 1) {
+        try comp.pushAck(999);
+    }
+    const before_full_hash = comp.stateHash64();
+    try std.testing.expectError(error.RingFull, comp.dispatch(&tog));
+    try std.testing.expectEqual(before_full_hash, comp.stateHash64());
+    comp.outbox.clear();
+
+    // 7. JSON snapshot escapes quotes and backslashes cleanly.
+    const TestWriter = struct {
+        buf: []u8,
+        pos: usize = 0,
+        pub fn writeAll(self: *@This(), bytes: []const u8) !void {
+            @memcpy(self.buf[self.pos .. self.pos + bytes.len], bytes);
+            self.pos += bytes.len;
+        }
+        pub fn writeByte(self: *@This(), b: u8) !void {
+            self.buf[self.pos] = b;
+            self.pos += 1;
+        }
+        pub fn print(self: *@This(), comptime fmt: []const u8, args: anytype) !void {
+            const w = try std.fmt.bufPrint(self.buf[self.pos..], fmt, args);
+            self.pos += w.len;
+        }
+    };
+    var jbuf: [2048]u8 = undefined;
+    var tw: TestWriter = .{ .buf = &jbuf };
+    try comp.writeSemanticJson(&tw);
+    try std.testing.expect(std.mem.indexOf(u8, jbuf[0..tw.pos], "\"a\\\"b\\\\c\"") != null);
 }

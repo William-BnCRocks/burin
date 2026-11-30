@@ -159,6 +159,33 @@ static_assert(sizeof(BurinFrame) == 128, "BurinFrame must be 128 bytes");
 #endif
 
 /* =========================================================================
+ * 128-byte GPU/CPU Draw Instance Record (matches src/instance.zig)
+ * ========================================================================= */
+
+typedef struct BurinInstance {
+    float    rect[4];
+    float    radii[4];
+    float    fill_rgba[4];
+    float    border_rgba[4];
+    float    shadow_rgba[4];
+    float    clip_rect[4];
+    float    border_width;
+    float    shadow_blur;
+    float    shadow_offset_x;
+    float    shadow_offset_y;
+    uint32_t kind;
+    uint32_t flags;
+    uint32_t node_id;
+    uint32_t z_order;
+} BurinInstance;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BurinInstance) == 128, "BurinInstance must be 128 bytes");
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(BurinInstance) == 128, "BurinInstance must be 128 bytes");
+#endif
+
+/* =========================================================================
  * Opaque Handles
  * ========================================================================= */
 
@@ -173,7 +200,7 @@ BurinHandle *burin_kernel_create(uint32_t width, uint32_t height);
 void         burin_kernel_destroy(BurinHandle *handle);
 int32_t      burin_kernel_ingest(BurinHandle *handle, const uint8_t *cmd_bytes);
 uint32_t     burin_kernel_step(BurinHandle *handle, uint64_t dt_ns);
-const void  *burin_kernel_draw_list_ptr(BurinHandle *handle);
+const BurinInstance *burin_kernel_draw_list_ptr(BurinHandle *handle);
 uint64_t     burin_kernel_rasterize_rgba(
     BurinHandle *handle,
     uint8_t     *out_rgba,
@@ -189,7 +216,8 @@ EtchHandle *burin_etch_create(uint32_t width, uint32_t height);
 void        burin_etch_destroy(EtchHandle *handle);
 
 /* Dispatches a 128-byte verified Etch command frame.
- * Returns >= 0 (emitted response frame count) on success, or negative on error. */
+ * Returns >= 0 (emitted response frame count) on success, -1 on null handle,
+ * -2 on invalid/rejected frame, or -3 on outbox full (retry after popping responses). */
 int32_t     burin_etch_dispatch(EtchHandle *handle, const uint8_t *cmd_bytes);
 
 /* Pops the next 128-byte Etch response frame into out_bytes.
