@@ -220,17 +220,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(bench);
 
-    // Freestanding WebAssembly module for browser hosts.
+    // Freestanding WebAssembly module for browser hosts (ReleaseFast + SIMD128).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
     });
     const wasm = b.addExecutable(.{
         .name = "burin",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/wasm_api.zig"),
             .target = wasm_target,
-            .optimize = .ReleaseSmall,
+            .optimize = .ReleaseFast,
             .strip = true,
         }),
     });
@@ -331,7 +332,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
+    const wasm_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm_api.zig"),
+            .target = target,
+        }),
+    });
+    const run_wasm_tests = b.addRunArtifact(wasm_tests);
+
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_wasm_tests.step);
 }

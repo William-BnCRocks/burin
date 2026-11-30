@@ -1,5 +1,6 @@
 // Burin instanced uber-quad WGSL shader.
-// Consumes the exact 128-byte `Instance` record defined in `src/instance.zig`.
+// Consumes the exact 128-byte `Instance` record defined in `src/instance.zig`,
+// plus band-indexed quadratic Bezier curve buffers defined in `src/ttf.zig`.
 
 struct ViewportUniform {
     size: vec2<f32>,
@@ -23,10 +24,26 @@ struct Instance {
     z_order: u32,
 };
 
+struct GpuCurve {
+    p0: vec2<f32>,
+    p1: vec2<f32>,
+    p2: vec2<f32>,
+    _pad: vec2<f32>,
+};
+
+struct GpuBandHeader {
+    curve_offset: u32,
+    curve_count: u32,
+    min_bound: f32,
+    max_bound: f32,
+};
+
 @group(0) @binding(0) var<uniform> viewport: ViewportUniform;
 @group(0) @binding(1) var<storage, read> instances: array<Instance>;
 @group(0) @binding(2) var glyph_atlas: texture_2d<f32>;
 @group(0) @binding(3) var glyph_sampler: sampler;
+@group(0) @binding(4) var<storage, read> bezier_curves: array<GpuCurve>;
+@group(0) @binding(5) var<storage, read> bezier_bands: array<GpuBandHeader>;
 
 const KIND_RECT: u32 = 0u;
 const KIND_GLYPH: u32 = 1u;
@@ -34,10 +51,12 @@ const KIND_BACKDROP: u32 = 2u;
 const KIND_GLOW: u32 = 3u;
 const KIND_SEGMENT: u32 = 4u;
 const KIND_ARC: u32 = 5u;
+const KIND_BEZIER_GLYPH: u32 = 6u;
 
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
 const FLAG_SPECULAR_RIM: u32 = 4u;
+const NUM_BANDS: u32 = 8u;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -85,6 +104,79 @@ fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length(pa - ba * h);
 }
 
+fn calc_root_code(y0: f32, y1: f32, y2: f32) -> u32 {
+    let shift = (select(0u, 4u, y2 > 0.0)) | (select(0u, 2u, y1 > 0.0)) | (select(0u, 1u, y0 > 0.0));
+    return (0x2E74u >> (shift * 2u)) & 3u;
+}
+
+fn solve_quad_roots(y0: f32, y1: f32, y2: f32) -> vec2<f32> {
+    let a = y0 - 2.0 * y1 + y2;
+    let b = y0 - y1;
+    let c = y0;
+    if (abs(a) < 1e-5) {
+        let t = select(0.0, c / (2.0 * b), abs(b) > 1e-6);
+        return vec2<f32>(t, t);
+    }
+    let s = sqrt(max(0.0, b * b - a * c));
+    let inv_a = 1.0 / a;
+    return vec2<f32>((b - s) * inv_a, (b + s) * inv_a);
+}
+
+fn eval_bezier_coverage(em_pos: vec2<f32>, em_bounds: vec4<f32>, band_base: u32, inv_em_px: f32) -> f32 {
+    let span = max(vec2<f32>(1.0), em_bounds.zw - em_bounds.xy);
+    let bi_y = min(NUM_BANDS - 1u, u32(max(0.0, floor(((em_pos.y - em_bounds.y) / span.y) * f32(NUM_BANDS)))));
+    let h_hdr = bezier_bands[band_base + bi_y];
+
+    var xcov: f32 = 0.0;
+    for (var i: u32 = 0u; i < h_hdr.curve_count; i = i + 1u) {
+        let c = bezier_curves[h_hdr.curve_offset + i];
+        let p0 = c.p0 - em_pos;
+        let p1 = c.p1 - em_pos;
+        let p2 = c.p2 - em_pos;
+        if (max(p0.x, max(p1.x, p2.x)) * inv_em_px < -0.5) { break; }
+        let code = calc_root_code(p0.y, p1.y, p2.y);
+        if (code == 0u) { continue; }
+        let roots = solve_quad_roots(p0.y, p1.y, p2.y);
+        if ((code & 1u) != 0u) {
+            let t = roots.x;
+            let ax = (1.0 - t) * (1.0 - t) * p0.x + 2.0 * (1.0 - t) * t * p1.x + t * t * p2.x;
+            xcov += clamp(ax * inv_em_px + 0.5, 0.0, 1.0);
+        }
+        if ((code & 2u) != 0u) {
+            let t = roots.y;
+            let ax = (1.0 - t) * (1.0 - t) * p0.x + 2.0 * (1.0 - t) * t * p1.x + t * t * p2.x;
+            xcov -= clamp(ax * inv_em_px + 0.5, 0.0, 1.0);
+        }
+    }
+
+    let bi_x = min(NUM_BANDS - 1u, u32(max(0.0, floor(((em_pos.x - em_bounds.x) / span.x) * f32(NUM_BANDS)))));
+    let v_hdr = bezier_bands[band_base + NUM_BANDS + bi_x];
+
+    var ycov: f32 = 0.0;
+    for (var j: u32 = 0u; j < v_hdr.curve_count; j = j + 1u) {
+        let c = bezier_curves[v_hdr.curve_offset + j];
+        let p0 = c.p0 - em_pos;
+        let p1 = c.p1 - em_pos;
+        let p2 = c.p2 - em_pos;
+        if (max(p0.y, max(p1.y, p2.y)) * inv_em_px < -0.5) { break; }
+        let code = calc_root_code(p0.x, p1.x, p2.x);
+        if (code == 0u) { continue; }
+        let roots = solve_quad_roots(p0.x, p1.x, p2.x);
+        if ((code & 1u) != 0u) {
+            let t = roots.x;
+            let ay = (1.0 - t) * (1.0 - t) * p0.y + 2.0 * (1.0 - t) * t * p1.y + t * t * p2.y;
+            ycov -= clamp(ay * inv_em_px + 0.5, 0.0, 1.0);
+        }
+        if ((code & 2u) != 0u) {
+            let t = roots.y;
+            let ay = (1.0 - t) * (1.0 - t) * p0.y + 2.0 * (1.0 - t) * t * p1.y + t * t * p2.y;
+            ycov += clamp(ay * inv_em_px + 0.5, 0.0, 1.0);
+        }
+    }
+
+    return clamp((clamp(abs(xcov), 0.0, 1.0) + clamp(abs(ycov), 0.0, 1.0)) * 0.5, 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let inst = instances[in.inst_idx];
@@ -101,6 +193,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
         let uv = mix(inst.radii.xy, inst.radii.zw, t) / viewport.atlas_size;
         let cov = textureSample(glyph_atlas, glyph_sampler, uv).r;
+        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    }
+
+    if (inst.kind == KIND_BEZIER_GLYPH) {
+        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let em_bounds = inst.radii;
+        let em_pos = vec2<f32>(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));
+        let inv_em_px = inst.rect.w / max(1.0, em_bounds.w - em_bounds.y);
+        let cov = eval_bezier_coverage(em_pos, em_bounds, inst.node_id, inv_em_px);
         return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
     }
 
