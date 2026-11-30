@@ -69,6 +69,27 @@ fn effectiveGlyphBox(inst: *const instance.Instance) ?[4]f32 {
     return r;
 }
 
+/// Returns true if an opaque `Kind.rect` (`fill_rgba[3] >= 0.99`) painted strictly between
+/// `lo_idx` and `hi_idx` completely covers `box` (respecting the occluder's clip rect).
+fn isOccludedBetween(instances: []const instance.Instance, lo_idx: usize, hi_idx: usize, box: [4]f32) bool {
+    if (lo_idx + 1 >= hi_idx) return false;
+    var m: usize = lo_idx + 1;
+    while (m < hi_idx) : (m += 1) {
+        const occ = &instances[m];
+        const ok = std.enums.fromInt(instance.Kind, occ.kind) orelse continue;
+        if (ok != .rect or occ.fill_rgba[3] < 0.99) continue;
+        const eff = if (occ.clipEnabled()) kit.intersectRects(occ.rect, occ.clip_rect) else occ.rect;
+        if (eff[0] <= box[0] + 0.01 and
+            eff[1] <= box[1] + 0.01 and
+            eff[0] + eff[2] >= box[0] + box[2] - 0.01 and
+            eff[1] + eff[3] >= box[1] + box[3] - 0.01)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Returns true if a glyph box crosses a stroked border edge of a container rect (text over line/border).
 fn glyphCrossesRectBorder(g: [4]f32, r: [4]f32, bw: f32) bool {
     if (bw <= 0.01 or r[2] <= 4.0 or r[3] <= 4.0) return false;
@@ -157,7 +178,8 @@ pub fn sampleCompositedBg(
 }
 
 /// Verifies structural bounds, scissor clip invariants, composited WCAG 2.1 text contrast,
-/// AND geometric text-over-border / text-over-line / text-over-text collision invariants!
+/// AND geometric text-over-border / text-over-line / text-over-text collision invariants
+/// (accounting for painter's-order opaque rect occlusion for modals and overlays).
 pub fn verifyInstances(
     instances: []const instance.Instance,
     viewport_w: f32,
@@ -210,24 +232,49 @@ pub fn verifyInstances(
                 }
             }
 
-            // 3. Text-over-border and text-over-divider-line checks against containers painted before this glyph.
+            // 3. Text-over-border, text-over-divider, text-over-segment, and text-over-text checks
+            // against earlier instances not occluded by an intervening opaque rect.
+            var border_hit = false;
+            var seg_hit = false;
+            var text_hit = false;
             var j: usize = 0;
             while (j < idx) : (j += 1) {
                 const other = &instances[j];
                 const okind = std.enums.fromInt(instance.Kind, other.kind) orelse continue;
                 if (okind == .rect or okind == .backdrop_blur) {
+                    if (border_hit) continue;
                     if (glyphCrossesDividerRect(gbox, other.rect)) {
-                        rep.text_border_overlaps += 1;
-                        break;
-                    }
-                    if (other.border_rgba[3] > 0.05 and glyphCrossesRectBorder(gbox, other.rect, other.border_width)) {
-                        rep.text_border_overlaps += 1;
-                        break;
+                        const inter = kit.intersectRects(gbox, other.rect);
+                        if (!isOccludedBetween(instances, j, idx, inter)) {
+                            rep.text_border_overlaps += 1;
+                            border_hit = true;
+                        }
+                    } else if (other.border_rgba[3] > 0.05 and glyphCrossesRectBorder(gbox, other.rect, other.border_width)) {
+                        const inter = kit.intersectRects(gbox, other.rect);
+                        if (!isOccludedBetween(instances, j, idx, inter)) {
+                            rep.text_border_overlaps += 1;
+                            border_hit = true;
+                        }
                     }
                 } else if (okind == .segment) {
+                    if (seg_hit) continue;
                     if (other.fill_rgba[3] > 0.25 and glyphCrossesSegment(gbox, other)) {
-                        rep.text_segment_overlaps += 1;
-                        break;
+                        if (!isOccludedBetween(instances, j, idx, gbox)) {
+                            rep.text_segment_overlaps += 1;
+                            seg_hit = true;
+                        }
+                    }
+                } else if (okind == .glyph) {
+                    if (text_hit) continue;
+                    const obox = effectiveGlyphBox(other) orelse continue;
+                    // Ignore immediate left-to-right neighbors in the same baseline text run (atlas padding / kerning).
+                    if (idx <= j + 2 and @abs(inst.rect[1] - other.rect[1]) < 0.5 and inst.rect[0] >= other.rect[0] + 1.5) continue;
+                    const inter = kit.intersectRects(gbox, obox);
+                    if (inter[2] > 2.5 and inter[3] > 2.5) {
+                        if (!isOccludedBetween(instances, j, idx, inter)) {
+                            rep.text_text_overlaps += 1;
+                            text_hit = true;
+                        }
                     }
                 }
             }
@@ -244,7 +291,7 @@ fn splitMix64(state: *u64) u64 {
     return z ^ (z >> 31);
 }
 
-test "ui verifier catches text crossing container borders and divider lines" {
+test "ui verifier catches text crossing borders/dividers/text and respects opaque modal occlusion" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
@@ -274,6 +321,28 @@ test "ui verifier catches text crossing container borders and divider lines" {
     try ui_div.textBox(24, 42, 260, 20, "TEXT OVER DIVIDER LINE", 14, dark.text_primary, .clip, 0.0);
     const rep_div = verifyInstances(ui_div.slice(), 640, 360, dark.bg, 4.5);
     try std.testing.expect(rep_div.text_border_overlaps > 0);
+
+    // 4. Directly overlapping unoccluded text -> MUST fail with text_text_overlaps > 0!
+    var ui_tt = kit.DrawBuilder.init(&buf, dark, ga);
+    try ui_tt.textBox(30, 30, 200, 24, "BACKGROUND TEXT", 16, dark.text_primary, .clip, 0.0);
+    try ui_tt.textBox(30, 30, 200, 24, "COLLIDING TEXT", 16, dark.text_primary, .clip, 0.0);
+    const rep_tt = verifyInstances(ui_tt.slice(), 640, 360, dark.bg, 4.5);
+    try std.testing.expect(rep_tt.text_text_overlaps > 0);
+
+    // 5. Opaque modal overlay painted over background text -> 0 text_text_overlaps!
+    var ui_modal = kit.DrawBuilder.init(&buf, dark, ga);
+    try ui_modal.textBox(30, 30, 240, 24, "OCCLUDED CHAT HISTORY", 16, dark.text_primary, .clip, 0.0);
+    try ui_modal.push(.{
+        .rect = .{ 20, 20, 300, 100 },
+        .radii = .{ 10, 10, 10, 10 },
+        .fill_rgba = .{ dark.surface[0], dark.surface[1], dark.surface[2], 1.0 },
+        .border_rgba = dark.border,
+        .border_width = 1.0,
+    });
+    try ui_modal.textBox(30, 30, 240, 24, "COMMAND PALETTE", 16, dark.text_primary, .clip, 0.0);
+    const rep_modal = verifyInstances(ui_modal.slice(), 640, 360, dark.bg, 4.5);
+    try std.testing.expectEqual(@as(u32, 0), rep_modal.text_text_overlaps);
+    try std.testing.expect(rep_modal.ok());
 }
 
 test "ui verifier randomized fuzz across all 5 overflow modes, nested clips, and cursors" {
@@ -305,7 +374,7 @@ test "ui verifier randomized fuzz across all 5 overflow modes, nested clips, and
         const box_w: f32 = @floatFromInt(60 + (splitMix64(&rng) % 180));
         const box_h: f32 = @floatFromInt(24 + (splitMix64(&rng) % 56));
         const px_h: u16 = @intCast(10 + (splitMix64(&rng) % 24));
-        const mode: kit.Overflow = @enumFromInt(@as(u8, @intCast(1 + (splitMix64(&rng) % 4)))); // clip, ellipsis, fit, scroll
+        const mode: kit.Overflow = @fromBackingInt(@intCast(@as(u8, @intCast(1 + (splitMix64(&rng) % 4))))); // clip, ellipsis, fit, scroll
         const scroll_x: f32 = @floatFromInt(splitMix64(&rng) % 120);
         const text = samples[splitMix64(&rng) % samples.len];
 

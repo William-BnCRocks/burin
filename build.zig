@@ -29,9 +29,11 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(lib);
+    const lib_step = b.step("lib", "Build only the C-ABI static library (libburin.a) for native or mobile cross-compilation");
+    lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
 
     const exe = b.addExecutable(.{
-        .name = "burin",
+        .name = "burin-demo",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -153,7 +155,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/synth_cockpit.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "burin", .module = mod } },
+            .imports = &.{.{ .name = "burin", .module = mod }},
         }),
     });
     b.installArtifact(synth_exe);
@@ -164,7 +166,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/orbital_mission.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "burin", .module = mod } },
+            .imports = &.{.{ .name = "burin", .module = mod }},
         }),
     });
     b.installArtifact(orbital_exe);
@@ -175,7 +177,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/spring_net_57k.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "burin", .module = mod } },
+            .imports = &.{.{ .name = "burin", .module = mod }},
         }),
     });
     b.installArtifact(cosmic_exe);
@@ -186,7 +188,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/fluid_physics_lab.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "burin", .module = mod } },
+            .imports = &.{.{ .name = "burin", .module = mod }},
         }),
     });
     b.installArtifact(physics_exe);

@@ -1201,6 +1201,60 @@ pub const EtchCompositor = struct {
         try writer.writeAll("]}");
     }
 
+    /// Writes a self-contained, zero-JS semantic HTML5 document projected directly from the
+    /// live Etch surface/node tree (for build-time or edge WASI SSR + SEO without headless browsers).
+    /// Embeds JSON-LD state metadata and semantic ARIA roles matching `stateHash64()`.
+    pub fn writeSemanticHtml(self: *const EtchCompositor, writer: anytype, doc_title: []const u8) !void {
+        const hash = self.stateHash64();
+        try writer.writeAll("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"generator\" content=\"burin-etch-ssr\"><title>");
+        try writeHtmlEscaped(writer, doc_title);
+        try writer.writeAll("</title><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"WebApplication\",\"name\":");
+        try writeJsonEscaped(writer, doc_title);
+        try writer.print(
+            ",\"softwareVersion\":\"{d}\",\"identifier\":\"{x:0>16}\"}}</script></head><body><main data-etch-state-hash=\"{x:0>16}\" data-etch-frame=\"{d}\" data-focused-surface=\"{d}\" data-focused-node=\"{d}\">",
+            .{ protocol.WIRE_VERSION, hash, hash, self.kernel.frame_index, self.focused_surface, self.focused_node },
+        );
+
+        for (&self.surfaces) |*s| {
+            if (!s.alive) continue;
+            try writer.print(
+                "<section data-surface-id=\"{d}\" data-z=\"{d}\" aria-label=\"",
+                .{ s.surface_id, s.z_layer },
+            );
+            try writeHtmlEscaped(writer, s.titleSlice());
+            try writer.writeAll("\">");
+
+            var i: u32 = 0;
+            while (i < layout.MAX_NODES) : (i += 1) {
+                const node = &self.kernel.arena.nodes[i];
+                if (!node.alive or node.id == COMPOSITOR_ROOT_NODE_ID) continue;
+                if (self.findSurfaceForNode(node.id) != s.surface_id) continue;
+                const tag = switch (node.style.role) {
+                    .button, .switch_ctrl => "button",
+                    .text => "p",
+                    .badge => "span",
+                    .panel, .container => "div",
+                };
+                const r = node.presentedRect();
+                try writer.print(
+                    "<{s} data-node-id=\"{d}\" data-role=\"{s}\" data-rect=\"{d:.1},{d:.1},{d:.1},{d:.1}\"",
+                    .{ tag, node.id, node.style.role.name(), r[0], r[1], r[2], r[3] },
+                );
+                if (node.style.role == .switch_ctrl) {
+                    try writer.print(" role=\"switch\" aria-checked=\"{s}\"", .{if (node.style.checked) "true" else "false"});
+                }
+                try writer.writeByte('>');
+                try writeHtmlEscaped(writer, node.labelSlice());
+                try writer.print("</{s}>", .{tag});
+            }
+            try writer.writeAll("</section>");
+        }
+        try writer.print(
+            "</main><script type=\"application/x-etch-meta\" data-history-len=\"{d}\" data-state-hash=\"{x:0>16}\"></script></body></html>",
+            .{ self.history_len, hash },
+        );
+    }
+
     /// Verifies structural compositor invariants: surface_count parity, finite positive bounds,
     /// single compositor-owned SURFACE_FLAG_FOCUSED bit, and focused_node belonging to focused_surface.
     pub fn assertInvariants(self: *const EtchCompositor) void {
@@ -1232,6 +1286,19 @@ pub const EtchCompositor = struct {
         }
     }
 };
+
+fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
+    for (text) |ch| {
+        switch (ch) {
+            '&' => try writer.writeAll("&amp;"),
+            '<' => try writer.writeAll("&lt;"),
+            '>' => try writer.writeAll("&gt;"),
+            '"' => try writer.writeAll("&quot;"),
+            '\'' => try writer.writeAll("&#39;"),
+            else => try writer.writeByte(ch),
+        }
+    }
+}
 
 fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
     try writer.writeByte('"');
@@ -2095,4 +2162,28 @@ test "etch compositor rejects overlapping subtrees, reconciles focus on root swa
     try std.testing.expect(comp.surfaces[idx3].z_layer < comp.surfaces[idx1].z_layer);
     try std.testing.expect(comp.surfaces[idx1].z_layer < comp.surfaces[idx2].z_layer);
     comp.assertInvariants();
+}
+
+test "etch compositor projects deterministic SEO semantic HTML5 with escaping and stateHash64" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    const s1 = makeCreateSurface(1, 10, 100, "Docs & <API>");
+    _ = try comp.dispatch(&s1);
+    const sw = makeUpsertSwitch(2, 101, 100, "dark");
+    _ = try comp.dispatch(&sw);
+    comp.outbox.clear();
+
+    var out_buf: [4096]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&out_buf);
+    try comp.writeSemanticHtml(&fbs, "Burin <SSR>");
+    const html = fbs.buffered();
+
+    try std.testing.expect(std.mem.startsWith(u8, html, "<!DOCTYPE html>"));
+    try std.testing.expect(std.mem.indexOf(u8, html, "<title>Burin &lt;SSR&gt;</title>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "aria-label=\"Docs &amp; &lt;API&gt;\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "role=\"switch\" aria-checked=\"false\">dark</button>") != null);
+    try std.testing.expect(std.mem.endsWith(u8, html, "</body></html>"));
 }

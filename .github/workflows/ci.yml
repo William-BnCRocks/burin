@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit-linux:
+    name: Linux Audit & WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Run full audit suite
+        run: zig build audit -j2 --summary all
+      - name: Build freestanding wasm32 module
+        run: zig build wasm
+
+  test-windows:
+    name: Windows Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Run test suite
+        run: zig build test -j2 --summary all
+
+  test-macos-ios:
+    name: macOS Tests & iOS Simulator Cross-Compile
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Run test suite
+        run: zig build test -j2 --summary all
+      - name: Cross-compile static library for iOS Simulator (aarch64)
+        run: zig build lib -Dtarget=aarch64-ios-simulator
