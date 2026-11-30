@@ -4,12 +4,55 @@ const instance = @import("instance.zig");
 const theme = @import("theme.zig");
 const atlas_mod = @import("atlas.zig");
 
-/// Zero-allocation composable UI component kit emitting 128-byte `Instance` records.
+pub const MAX_CLIP_DEPTH: usize = 16;
+pub const MAX_CURSOR_REGIONS: usize = 256;
+
+/// Engine-level text/content overflow modes.
+pub const Overflow = enum(u8) {
+    visible = 0,
+    clip = 1,
+    ellipsis = 2,
+    fit = 3,
+    scroll = 4,
+};
+
+/// Engine-driven semantic browser/OS cursor kinds.
+pub const CursorKind = enum(u8) {
+    default = 0,
+    pointer = 1,
+    text = 2,
+    ew_resize = 3,
+    ns_resize = 4,
+    grab = 5,
+    grabbing = 6,
+    crosshair = 7,
+    not_allowed = 8,
+};
+
+pub const CursorRegion = struct {
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+    cursor: CursorKind = .default,
+};
+
+pub fn intersectRects(a: [4]f32, b: [4]f32) [4]f32 {
+    const x0 = @max(a[0], b[0]);
+    const y0 = @max(a[1], b[1]);
+    const x1 = @min(a[0] + a[2], b[0] + b[2]);
+    const y1 = @min(a[1] + a[3], b[1] + b[3]);
+    return .{ x0, y0, @max(0.0, x1 - x0), @max(0.0, y1 - y0) };
+}
+
+/// Zero-allocation composable UI component kit emitting 128-byte `Instance` records,
+/// with a 16-deep scissor clip stack, 5 overflow modes, and semantic cursor hit-testing.
 pub const DrawBuilder = struct {
     buf: []instance.Instance,
     len: u32 = 0,
     tokens: *const theme.ThemeTokens,
     atlas: *atlas_mod.GlyphAtlas,
+    clip_stack: [MAX_CLIP_DEPTH][4]f32 = @splat(.{ 0, 0, 0, 0 }),
+    clip_depth: u8 = 0,
+    cursor_regions: [MAX_CURSOR_REGIONS]CursorRegion = @splat(.{}),
+    cursor_count: u16 = 0,
 
     pub fn init(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ga: *atlas_mod.GlyphAtlas) DrawBuilder {
         return .{
@@ -24,13 +67,140 @@ pub const DrawBuilder = struct {
         return self.buf[0..self.len];
     }
 
+    pub fn pushClip(self: *DrawBuilder, rect: [4]f32) void {
+        assert(self.clip_depth < MAX_CLIP_DEPTH);
+        assert(rect[2] >= 0.0 and rect[3] >= 0.0);
+        const eff = if (self.clip_depth > 0)
+            intersectRects(self.clip_stack[self.clip_depth - 1], rect)
+        else
+            rect;
+        self.clip_stack[self.clip_depth] = eff;
+        self.clip_depth += 1;
+    }
+
+    pub fn popClip(self: *DrawBuilder) void {
+        assert(self.clip_depth > 0);
+        self.clip_depth -= 1;
+    }
+
+    pub fn currentClip(self: *const DrawBuilder) ?[4]f32 {
+        if (self.clip_depth == 0) return null;
+        return self.clip_stack[self.clip_depth - 1];
+    }
+
+    pub fn registerCursor(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, cursor: CursorKind) void {
+        if (self.cursor_count >= MAX_CURSOR_REGIONS) return;
+        const r = if (self.currentClip()) |cr| intersectRects(cr, .{ x, y, w, h }) else [4]f32{ x, y, w, h };
+        if (r[2] <= 0.0 or r[3] <= 0.0) return;
+        self.cursor_regions[self.cursor_count] = .{ .rect = r, .cursor = cursor };
+        self.cursor_count += 1;
+    }
+
+    /// Resolves the topmost semantic cursor under pointer (px, py) in reverse-painter order.
+    pub fn resolveCursor(self: *const DrawBuilder, px: f32, py: f32) CursorKind {
+        var i: usize = self.cursor_count;
+        while (i > 0) {
+            i -= 1;
+            const reg = self.cursor_regions[i];
+            if (px >= reg.rect[0] and px <= reg.rect[0] + reg.rect[2] and
+                py >= reg.rect[1] and py <= reg.rect[1] + reg.rect[3])
+            {
+                return reg.cursor;
+            }
+        }
+        return .default;
+    }
+
     pub fn push(self: *DrawBuilder, inst: instance.Instance) error{BufferFull}!void {
         if (self.len >= self.buf.len) return error.BufferFull;
         var copy = inst;
+        if (self.currentClip()) |cr| {
+            if (copy.clipEnabled()) {
+                copy.clip_rect = intersectRects(copy.clip_rect, cr);
+            } else {
+                copy.flags |= instance.Instance.FLAG_CLIP_ENABLED;
+                copy.clip_rect = cr;
+            }
+        }
         copy.z_order = self.len;
         copy.assertValid();
         self.buf[self.len] = copy;
         self.len += 1;
+    }
+
+    /// Emits text inside box `(x, y, w, h)` using any of the 5 engine-level `Overflow` modes.
+    pub fn textBox(
+        self: *DrawBuilder,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        text: []const u8,
+        px_height: u16,
+        color: theme.Color,
+        overflow: Overflow,
+        scroll_x: f32,
+    ) !void {
+        assert(w >= 0.0 and h >= 0.0);
+        if (text.len == 0) return;
+
+        const base_clip: ?[4]f32 = switch (overflow) {
+            .visible => self.currentClip(),
+            .clip, .ellipsis, .fit, .scroll => if (self.currentClip()) |cr|
+                intersectRects(cr, .{ x, y, w, h })
+            else
+                [4]f32{ x, y, w, h },
+        };
+
+        switch (overflow) {
+            .visible, .clip => {
+                try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
+            },
+            .scroll => {
+                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, px_height);
+                const max_scroll = @max(0.0, full_w - w);
+                const clamped_scroll = std.math.clamp(scroll_x, 0.0, max_scroll);
+                try self.atlas.emitText(self.buf, &self.len, text, x - clamped_scroll, y, px_height, color, base_clip);
+            },
+            .fit => {
+                var fitted_px: u16 = px_height;
+                const h_cap: u16 = @max(6, @as(u16, @intFromFloat(@floor(@max(6.0, h)))));
+                if (fitted_px > h_cap) fitted_px = h_cap;
+                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, fitted_px);
+                if (full_w > w and w > 4.0) {
+                    const ratio = w / full_w;
+                    const est: u16 = @max(6, @as(u16, @intFromFloat(@floor(@as(f32, @floatFromInt(fitted_px)) * ratio))));
+                    fitted_px = est;
+                    while (fitted_px > 6 and atlas_mod.GlyphAtlas.measureWidth(text, fitted_px) > w) {
+                        fitted_px -= 1;
+                    }
+                }
+                const y_off = @max(0.0, (h - @as(f32, @floatFromInt(fitted_px))) * 0.5);
+                try self.atlas.emitText(self.buf, &self.len, text, x, y + y_off, fitted_px, color, base_clip);
+            },
+            .ellipsis => {
+                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, px_height);
+                if (full_w <= w) {
+                    try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
+                    return;
+                }
+                const dots = "...";
+                const dots_w = atlas_mod.GlyphAtlas.measureWidth(dots, px_height);
+                if (dots_w >= w) {
+                    try self.atlas.emitText(self.buf, &self.len, dots, x, y, px_height, color, base_clip);
+                    return;
+                }
+                var acc: f32 = 0.0;
+                var keep: usize = 0;
+                while (keep < text.len) : (keep += 1) {
+                    const cw = atlas_mod.GlyphAtlas.measureChar(text[keep], px_height);
+                    if (acc + cw + dots_w > w) break;
+                    acc += cw;
+                }
+                try self.atlas.emitText(self.buf, &self.len, text[0..keep], x, y, px_height, color, base_clip);
+                try self.atlas.emitText(self.buf, &self.len, dots, x + acc, y, px_height, color, base_clip);
+            },
+        }
     }
 
     pub fn card(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32, glass: bool) !void {
@@ -48,6 +218,35 @@ pub const DrawBuilder = struct {
         });
     }
 
+    /// Hard-offset flat shadow card for bold graphic / zine layouts.
+    pub fn hardShadowCard(
+        self: *DrawBuilder,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill: theme.Color,
+        border: theme.Color,
+        shadow: theme.Color,
+        ox: f32,
+        oy: f32,
+        border_w: f32,
+    ) !void {
+        try self.push(.{
+            .rect = .{ x + ox, y + oy, w, h },
+            .radii = .{ radius, radius, radius, radius },
+            .fill_rgba = shadow,
+        });
+        try self.push(.{
+            .rect = .{ x, y, w, h },
+            .radii = .{ radius, radius, radius, radius },
+            .fill_rgba = fill,
+            .border_rgba = border,
+            .border_width = border_w,
+        });
+    }
+
     pub fn badge(self: *DrawBuilder, x: f32, y: f32, label: []const u8, accent: theme.Color) !void {
         const tw = atlas_mod.GlyphAtlas.measureWidth(label, 12);
         const w = tw + 20.0;
@@ -58,7 +257,7 @@ pub const DrawBuilder = struct {
             .border_rgba = .{ accent[0], accent[1], accent[2], 0.75 },
             .border_width = 1.0,
         });
-        try self.atlas.emitText(self.buf, &self.len, label, x + 10.0, y + 6.0, 12, accent, null);
+        try self.textBox(x + 10.0, y + 6.0, tw + 2.0, 14.0, label, 12, accent, .visible, 0.0);
     }
 
     pub fn toggleSwitch(self: *DrawBuilder, x: f32, y: f32, progress: f32, active_color: theme.Color) !void {
@@ -70,6 +269,7 @@ pub const DrawBuilder = struct {
             off[2] + (active_color[2] - off[2]) * v,
             1.0,
         };
+        self.registerCursor(x, y, 48.0, 26.0, .pointer);
         try self.push(.{
             .rect = .{ x, y, 48.0, 26.0 },
             .radii = .{ 13, 13, 13, 13 },
@@ -127,13 +327,13 @@ pub const DrawBuilder = struct {
     }
 };
 
-test "kit draw builder composes card, badge, toggle, progress bar, and radial gauge" {
+test "kit draw builder composes card, badge, toggle, clip stack, overflow modes, and cursor hit-testing" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
     ga.reset();
 
-    var buf: [128]instance.Instance = @splat(.{});
+    var buf: [256]instance.Instance = @splat(.{});
     const dark = theme.resolve(true);
     var ui = DrawBuilder.init(&buf, dark, ga);
 
@@ -143,5 +343,19 @@ test "kit draw builder composes card, badge, toggle, progress bar, and radial ga
     try ui.progressBar(24, 72, 220, 10, 0.65, dark.accent, dark.success);
     try ui.radialGauge(80, 124, 24, 5, 0.9, dark.accent);
 
-    try std.testing.expect(ui.slice().len >= 10);
+    // Nested scissor clip stack intersects child clip into parent.
+    ui.pushClip(.{ 20, 20, 100, 100 });
+    ui.pushClip(.{ 50, 50, 120, 120 });
+    const c = ui.currentClip().?;
+    try std.testing.expectEqual(@as(f32, 50.0), c[0]);
+    try std.testing.expectEqual(@as(f32, 70.0), c[2]);
+    try ui.textBox(54, 54, 60, 18, "LONG OVERFLOWING TEXT", 14, dark.text_primary, .ellipsis, 0.0);
+    try ui.textBox(54, 76, 60, 18, "FIT THIS LABEL", 20, dark.text_primary, .fit, 0.0);
+    ui.popClip();
+    ui.popClip();
+    try std.testing.expect(ui.currentClip() == null);
+
+    // Semantic cursor resolution.
+    try std.testing.expectEqual(CursorKind.pointer, ui.resolveCursor(215, 34));
+    try std.testing.expectEqual(CursorKind.default, ui.resolveCursor(5, 5));
 }
