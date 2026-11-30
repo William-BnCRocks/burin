@@ -93,10 +93,7 @@ pub const GlyphAtlas = struct {
             w = @max(4, @min(256, @as(u32, @intFromFloat(@ceil(adv) + 2.0))));
             h = px_height;
         } else {
-            const box = ttf.glyphPixelBox('?', px_height);
-            w = box.width;
-            h = box.height;
-            adv = box.advance;
+            return self.getOrRasterizeCodepoint('?', px_height);
         }
 
         // Shelf pack.
@@ -225,24 +222,10 @@ pub const GlyphAtlas = struct {
 
 pub fn decodeOneUtf8(bytes: []const u8) struct { cp: u21, len: usize } {
     if (bytes.len == 0) return .{ .cp = 0, .len = 0 };
-    const b0 = bytes[0];
-    if (b0 < 0x80) return .{ .cp = b0, .len = 1 };
-    if ((b0 & 0xE0) == 0xC0 and bytes.len >= 2) {
-        return .{ .cp = (@as(u21, b0 & 0x1F) << 6) | @as(u21, bytes[1] & 0x3F), .len = 2 };
-    }
-    if ((b0 & 0xF0) == 0xE0 and bytes.len >= 3) {
-        return .{
-            .cp = (@as(u21, b0 & 0x0F) << 12) | (@as(u21, bytes[1] & 0x3F) << 6) | @as(u21, bytes[2] & 0x3F),
-            .len = 3,
-        };
-    }
-    if ((b0 & 0xF8) == 0xF0 and bytes.len >= 4) {
-        return .{
-            .cp = (@as(u21, b0 & 0x07) << 18) | (@as(u21, bytes[1] & 0x3F) << 12) | (@as(u21, bytes[2] & 0x3F) << 6) | @as(u21, bytes[3] & 0x3F),
-            .len = 4,
-        };
-    }
-    return .{ .cp = '?', .len = 1 };
+    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return .{ .cp = '?', .len = 1 };
+    if (seq_len > bytes.len) return .{ .cp = '?', .len = 1 };
+    const cp = std.unicode.utf8Decode(bytes[0..seq_len]) catch return .{ .cp = '?', .len = 1 };
+    return .{ .cp = cp, .len = seq_len };
 }
 
 pub fn sdSegment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) f32 {
@@ -284,4 +267,14 @@ test "glyph shelf atlas packs and caches proportional truetype glyphs and UTF-8 
     var sym_count: u32 = 0;
     try atlas.emitText(&sym_insts, &sym_count, "·×−…‹↵↗✓↶↷", 10, 10, 18, theme.DARK.text_primary, null);
     try std.testing.expectEqual(@as(u32, 10), sym_count);
+
+    // Unsupported codepoints share a single cached '?' tile and malformed UTF-8 advances safely by 1 byte.
+    const bad_step = decodeOneUtf8(&[_]u8{ 0xC0, 'A' });
+    try std.testing.expectEqual(@as(u21, '?'), bad_step.cp);
+    try std.testing.expectEqual(@as(usize, 1), bad_step.len);
+    const before_unknown = atlas.entry_count;
+    const unk1 = try atlas.getOrRasterizeCodepoint(0x1F600, 18);
+    const unk2 = try atlas.getOrRasterizeCodepoint(0x1F601, 18);
+    try std.testing.expectEqual(unk1, unk2);
+    try std.testing.expect(atlas.entry_count <= before_unknown + 1);
 }

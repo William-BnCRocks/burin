@@ -201,7 +201,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SIZE: {
             uint32_t nw = (uint32_t)LOWORD(lp);
             uint32_t nh = (uint32_t)HIWORD(lp);
-            if (nw > 0 && nh > 0 && (nw != g_w || nh != g_h)) {
+            if (nw > 0 && nh > 0 && nw <= 8192U && nh <= 8192U && (nw != g_w || nh != g_h)) {
                 uint8_t *nbuf = (uint8_t *)realloc(g_bgra, (size_t)nw * (size_t)nh * 4);
                 if (nbuf) {
                     g_bgra = nbuf;
@@ -267,7 +267,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_LBUTTONUP:
         case WM_RBUTTONUP:
         case WM_MBUTTONUP: {
-            ReleaseCapture();
+            if ((wp & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON)) == 0 && GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
             uint8_t btn = (msg == WM_LBUTTONUP) ? 1 : (msg == WM_RBUTTONUP ? 2 : 3);
             float x = (float)GET_X_LPARAM(lp);
             float y = (float)GET_Y_LPARAM(lp);
@@ -290,6 +292,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SYSKEYDOWN: {
             burin_forward_etch_input(BURIN_INPUT_KEY_DOWN, 0, 0.0f, 0.0f, 0.0f, 0.0f, (uint32_t)wp, NULL, 0);
             InvalidateRect(hwnd, NULL, FALSE);
+            if (msg == WM_SYSKEYDOWN) return DefWindowProcW(hwnd, msg, wp, lp);
             return 0;
         }
 
@@ -297,6 +300,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SYSKEYUP: {
             burin_forward_etch_input(BURIN_INPUT_KEY_UP, 0, 0.0f, 0.0f, 0.0f, 0.0f, (uint32_t)wp, NULL, 0);
             InvalidateRect(hwnd, NULL, FALSE);
+            if (msg == WM_SYSKEYUP) return DefWindowProcW(hwnd, msg, wp, lp);
             return 0;
         }
 
@@ -355,7 +359,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
     g_kernel = burin_kernel_create(g_w, g_h);
     g_etch   = burin_etch_create(g_w, g_h);
     g_bgra   = (uint8_t *)malloc((size_t)g_w * (size_t)g_h * 4);
-    if (!g_kernel || !g_etch || !g_bgra) return 1;
+    if (!g_kernel || !g_etch || !g_bgra) {
+        burin_etch_destroy(g_etch);
+        burin_kernel_destroy(g_kernel);
+        free(g_bgra);
+        return 1;
+    }
 
     g_active_cursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
 
@@ -377,7 +386,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
         (int)g_w, (int)g_h,
         NULL, NULL, hInst, NULL
     );
-    if (!hwnd) return 1;
+    if (!hwnd) {
+        burin_etch_destroy(g_etch);
+        burin_kernel_destroy(g_kernel);
+        free(g_bgra);
+        return 1;
+    }
 
     burin_enable_win32_transparency(hwnd, BURIN_ACCENT_ENABLE_ACRYLICBLURBEHIND, 0xCC16120EU);
     ShowWindow(hwnd, nShow);

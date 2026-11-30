@@ -59,7 +59,7 @@ pub export fn burin_kernel_rasterize_rgba(
     height: u32,
 ) u64 {
     const h = handle orelse return 0;
-    if (width == 0 or height == 0) return 0;
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
     const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
     const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
     var fb = cpu_raster.Framebuffer.init(width, height, out_rgba[0..byte_len]);
@@ -77,7 +77,7 @@ pub export fn burin_kernel_rasterize_bgra_premul(
     clear_a: f32,
 ) u64 {
     const h = handle orelse return 0;
-    if (width == 0 or height == 0) return 0;
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
     const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
     const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
     var fb = cpu_raster.Framebuffer.init(width, height, out_bgra[0..byte_len]);

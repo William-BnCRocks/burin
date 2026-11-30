@@ -105,6 +105,8 @@ pub const VectorFont = struct {
         stroke_em: f32,
     ) void {
         assert(w > 0 and h > 0);
+        assert(ax + w <= stride);
+        assert(@as(usize, ay + h) * @as(usize, stride) <= out_r8.len);
         const aa_em: f32 = 1.25 / @as(f32, @floatFromInt(@max(w, h)));
 
         var py: u32 = 0;
