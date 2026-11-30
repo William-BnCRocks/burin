@@ -78,8 +78,9 @@ typedef BOOL (WINAPI *PFN_ImmReleaseContext)(HWND, HIMC);
 typedef LONG (WINAPI *PFN_ImmGetCompositionStringW)(HIMC, DWORD, LPVOID, DWORD);
 typedef BOOL (WINAPI *PFN_ImmSetCompositionWindow)(HIMC, LPCOMPOSITIONFORM);
 
-static BurinHandle *g_kernel = NULL;
-static EtchHandle  *g_etch   = NULL;
+static BurinHandle      *g_kernel = NULL;
+static EtchHandle       *g_etch   = NULL;
+static BurinAtlasHandle *g_atlas  = NULL;
 static uint8_t     *g_bgra   = NULL;
 static uint32_t     g_w      = 960;
 static uint32_t     g_h      = 540;
@@ -482,6 +483,81 @@ static void burin_append_local_clipboard_cache(const uint8_t *utf8, size_t len) 
     }
 }
 
+/* Loads a bounded TrueType (.ttf) file from disk in the Win32 host and hands its bytes
+ * to the zero-I/O Burin glyph atlas. Returns 1 on success, 0 on failure. */
+static int burin_win32_load_ttf_file(BurinAtlasHandle *atlas, uint8_t weight, const WCHAR *path) {
+    if (!atlas || !path) return 0;
+    HANDLE fh = CreateFileW(
+        path,
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (fh == INVALID_HANDLE_VALUE) return 0;
+
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart <= 12 || fsz.QuadPart > (LONGLONG)(16U * 1024U * 1024U)) {
+        CloseHandle(fh);
+        return 0;
+    }
+
+    uint32_t len = (uint32_t)fsz.QuadPart;
+    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    if (!buf) {
+        CloseHandle(fh);
+        return 0;
+    }
+
+    DWORD total = 0;
+    while (total < len) {
+        DWORD chunk = 0;
+        if (!ReadFile(fh, buf + total, (DWORD)(len - total), &chunk, NULL) || chunk == 0) {
+            free(buf);
+            CloseHandle(fh);
+            return 0;
+        }
+        total += chunk;
+    }
+    CloseHandle(fh);
+
+    int32_t rc = burin_atlas_load_ttf_slice(atlas, weight, buf, len);
+    free(buf);
+    return rc == 0 ? 1 : 0;
+}
+
+/* Probes %WINDIR%\Fonts for standard Windows UI font weights (Segoe UI family)
+ * and loads them into the Burin glyph atlas. Returns number of weight slots loaded. */
+static int burin_win32_load_system_fonts(BurinAtlasHandle *atlas) {
+    if (!atlas) return 0;
+    WCHAR win_dir[MAX_PATH];
+    UINT dir_len = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    if (dir_len == 0 || dir_len >= MAX_PATH - 32U) return 0;
+
+    static const struct {
+        uint8_t      weight;
+        const WCHAR *filename;
+    } k_fonts[4] = {
+        { (uint8_t)BURIN_FONT_REGULAR,  L"\\Fonts\\segoeui.ttf"  },
+        { (uint8_t)BURIN_FONT_MEDIUM,   L"\\Fonts\\seguisb.ttf"  },
+        { (uint8_t)BURIN_FONT_SEMIBOLD, L"\\Fonts\\seguisb.ttf"  },
+        { (uint8_t)BURIN_FONT_BOLD,     L"\\Fonts\\segoeuib.ttf" }
+    };
+
+    int loaded = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        WCHAR full_path[MAX_PATH];
+        size_t flen = wcslen(k_fonts[i].filename);
+        if ((size_t)dir_len + flen + 1U > MAX_PATH) continue;
+        memcpy(full_path, win_dir, (size_t)dir_len * sizeof(WCHAR));
+        memcpy(full_path + dir_len, k_fonts[i].filename, (flen + 1U) * sizeof(WCHAR));
+        loaded += burin_win32_load_ttf_file(atlas, k_fonts[i].weight, full_path);
+    }
+    return loaded;
+}
+
 static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_ERASEBKGND:
@@ -517,6 +593,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     suggested->bottom - suggested->top,
                     SWP_NOZORDER | SWP_NOACTIVATE
                 );
+            }
+            if (g_atlas) {
+                burin_atlas_set_scale_factor(g_atlas, g_scale);
             }
             burin_send_viewport(g_w, g_h, g_scale);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -724,7 +803,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             HDC hdc = BeginPaint(hwnd, &ps);
             if (g_kernel && g_bgra) {
                 burin_kernel_step(g_kernel, 16666666ULL);
-                burin_kernel_rasterize_bgra_premul(g_kernel, g_bgra, g_w, g_h, g_clear_alpha);
+                burin_kernel_rasterize_bgra_premul_with_atlas(g_kernel, g_atlas, g_bgra, g_w, g_h, g_scale, g_clear_alpha);
                 BITMAPINFO bmi;
                 memset(&bmi, 0, sizeof(bmi));
                 bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
@@ -763,13 +842,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
 
     g_kernel = burin_kernel_create(g_w, g_h);
     g_etch   = burin_etch_create(g_w, g_h);
+    g_atlas  = burin_atlas_create();
     g_bgra   = (uint8_t *)malloc((size_t)g_w * (size_t)g_h * 4);
-    if (!g_kernel || !g_etch || !g_bgra) {
+    if (!g_kernel || !g_etch || !g_atlas || !g_bgra) {
+        burin_atlas_destroy(g_atlas);
         burin_etch_destroy(g_etch);
         burin_kernel_destroy(g_kernel);
         free(g_bgra);
         return 1;
     }
+    burin_atlas_set_scale_factor(g_atlas, g_scale);
+    (void)burin_win32_load_system_fonts(g_atlas);
 
     g_active_cursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
 
@@ -792,6 +875,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
         NULL, NULL, hInst, NULL
     );
     if (!hwnd) {
+        burin_atlas_destroy(g_atlas);
         burin_etch_destroy(g_etch);
         burin_kernel_destroy(g_kernel);
         free(g_bgra);
@@ -814,6 +898,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
         FreeLibrary(g_imm32_mod);
         g_imm32_mod = NULL;
     }
+    burin_atlas_destroy(g_atlas);
     burin_etch_destroy(g_etch);
     burin_kernel_destroy(g_kernel);
     free(g_bgra);

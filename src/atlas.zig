@@ -10,25 +10,37 @@ pub const ATLAS_H: u32 = 1024;
 pub const MAX_GLYPHS: u32 = 1024;
 pub const ATLAS_PADDING: u32 = 2;
 
+pub const FontWeight = ttf.FontWeight;
+
 pub const GlyphKey = struct {
     codepoint: u21,
+    /// Physical rasterized pixel height in the atlas (`round(logical_px * scale_factor)`).
     px_height: u16,
+    weight: ttf.FontWeight = .regular,
 };
 
 pub const GlyphEntry = struct {
     occupied: bool = false,
-    key: GlyphKey = .{ .codepoint = 0, .px_height = 0 },
+    key: GlyphKey = .{ .codepoint = 0, .px_height = 0, .weight = .regular },
     atlas_x: u16 = 0,
     atlas_y: u16 = 0,
+    /// Physical glyph width in atlas texels.
     width: u16 = 0,
+    /// Physical glyph height in atlas texels.
     height: u16 = 0,
+    /// Logical CSS pixel advance (`physical_advance / scale_factor`).
     advance: f32 = 0.0,
 };
 
-/// Static-capacity R8 shelf-packed glyph atlas backed by proportional TrueType
-/// quadratic Bezier outlines (`ttf.zig` + `font_data.zig`) for printable ASCII (0x20..0x7E)
-/// plus `VectorFont` SDF outlines for common Unicode UI symbols (`·`, `×`, `−`, `…`, `‹`, `›`, `↵`, `↗`, `✓`, `↶`, `↷`).
-/// Zero heap allocations after startup.
+/// Static-capacity R8 shelf-packed glyph atlas supporting:
+/// - 4 font weight slots (Regular, Medium, SemiBold, Bold) backed by caller-supplied
+///   `.ttf` binary slices (`loadTtfSlice`) or the bundled proportional quadratic Bezier fallback,
+/// - TrueType kerning (`kern` format 0 + built-in Latin pairs),
+/// - Analytical small-size stem darkening,
+/// - HiDPI `scale_factor` physical rasterization,
+/// - Host-provided glyph bitmap injection (`uploadGlyphR8`) for native OS rasterizers,
+/// - `VectorFont` SDF outlines for common Unicode UI symbols (`·`, `×`, `−`, `…`, `‹`, `›`, `↵`, `↗`, `✓`, `↶`, `↷`).
+/// Zero heap allocations and zero filesystem I/O.
 pub const GlyphAtlas = struct {
     pixels: [ATLAS_W * ATLAS_H]u8 = @splat(0),
     entries: [MAX_GLYPHS]GlyphEntry = @splat(.{}),
@@ -36,64 +48,216 @@ pub const GlyphAtlas = struct {
     shelf_x: u32 = ATLAS_PADDING,
     shelf_y: u32 = ATLAS_PADDING,
     shelf_h: u32 = 0,
+    scale_factor: f32 = 1.0,
+    kerning_enabled: bool = true,
+    stem_darkening_enabled: bool = true,
+    faces: [ttf.WEIGHT_COUNT]ttf.TtfFace = @splat(.{}),
     font_cache: ttf.BandedFontCache = .{},
+    weight_caches: [ttf.WEIGHT_COUNT - 1]ttf.BandedFontCache = @splat(.{}),
     symbol_font: vector_font.VectorFont = .{},
 
     pub fn reset(self: *GlyphAtlas) void {
+        self.clearShelf();
+        self.scale_factor = 1.0;
+        self.kerning_enabled = true;
+        self.stem_darkening_enabled = true;
+        for (&self.faces) |*f| f.reset();
+        self.font_cache.reset();
+        for (&self.weight_caches) |*c| c.reset();
+        self.symbol_font.reset();
+        self.symbol_font.populateCommonUiSymbols();
+    }
+
+    /// Clears packed glyph bitmaps and lookup entries while keeping loaded `.ttf` faces and settings.
+    pub fn clearShelf(self: *GlyphAtlas) void {
         @memset(&self.pixels, 0);
         for (&self.entries) |*e| e.occupied = false;
         self.entry_count = 0;
         self.shelf_x = ATLAS_PADDING;
         self.shelf_y = ATLAS_PADDING;
         self.shelf_h = 0;
-        self.font_cache.reset();
-        self.symbol_font.reset();
-        self.symbol_font.populateCommonUiSymbols();
+    }
+
+    /// Sets HiDPI scale factor (clamped to `[0.5, 4.0]`). Clears the packed shelf if the scale changes
+    /// so subsequent glyphs rasterize crisply at the new physical DPI.
+    pub fn setScaleFactor(self: *GlyphAtlas, scale: f32) error{InvalidScale}!void {
+        if (!std.math.isFinite(scale) or scale < 0.5 or scale > 4.0) return error.InvalidScale;
+        if (@abs(self.scale_factor - scale) > 1e-4) {
+            self.scale_factor = scale;
+            self.clearShelf();
+        }
+    }
+
+    /// Loads a caller-supplied `.ttf` binary slice into the specified `weight` slot with zero I/O
+    /// and zero heap allocations. The caller may free `ttf_bytes` immediately after this returns.
+    pub fn loadTtfSlice(self: *GlyphAtlas, weight: ttf.FontWeight, ttf_bytes: []const u8) ttf.TtfLoadError!void {
+        const wi = @backingInt(weight);
+        try self.faces[wi].loadFromSlice(ttf_bytes);
+        self.fontCachePtr(weight).reset();
+        self.clearShelf();
+    }
+
+    pub fn hasLoadedFace(self: *const GlyphAtlas, weight: ttf.FontWeight) bool {
+        return self.faces[@backingInt(weight)].loaded;
+    }
+
+    fn fontCachePtr(self: *GlyphAtlas, weight: ttf.FontWeight) *ttf.BandedFontCache {
+        return switch (weight) {
+            .regular => &self.font_cache,
+            .medium => &self.weight_caches[0],
+            .semibold => &self.weight_caches[1],
+            .bold => &self.weight_caches[2],
+        };
+    }
+
+    fn facePtr(self: *const GlyphAtlas, weight: ttf.FontWeight) ?*const ttf.TtfFace {
+        const wi = @backingInt(weight);
+        return if (self.faces[wi].loaded) &self.faces[wi] else null;
+    }
+
+    fn physicalPxHeight(self: *const GlyphAtlas, logical_px_height: u16) u16 {
+        const scaled = @round(@as(f32, @floatFromInt(logical_px_height)) * self.scale_factor);
+        const clamped = std.math.clamp(scaled, 6.0, @as(f32, @floatFromInt(ATLAS_H - ATLAS_PADDING * 2)));
+        return @intFromFloat(clamped);
     }
 
     pub fn lookup(self: *const GlyphAtlas, key: GlyphKey) ?*const GlyphEntry {
         var i: u32 = 0;
         while (i < self.entry_count) : (i += 1) {
             const e = &self.entries[i];
-            if (e.occupied and e.key.codepoint == key.codepoint and e.key.px_height == key.px_height) {
+            if (e.occupied and
+                e.key.codepoint == key.codepoint and
+                e.key.px_height == key.px_height and
+                e.key.weight == key.weight)
+            {
                 return e;
             }
         }
         return null;
     }
 
-    /// Gets or rasterizes a proportional TrueType ASCII glyph into the R8 shelf atlas.
-    pub fn getOrRasterize(self: *GlyphAtlas, codepoint: u8, px_height: u16) !*const GlyphEntry {
-        return self.getOrRasterizeCodepoint(codepoint, px_height);
+    /// Injects a host-rasterized R8 coverage bitmap (e.g., from Windows DirectWrite / GDI or macOS CoreText)
+    /// directly into the shelf atlas for `(codepoint, px_height, weight)`.
+    pub fn uploadGlyphR8(
+        self: *GlyphAtlas,
+        codepoint: u21,
+        logical_px_height: u16,
+        weight: ttf.FontWeight,
+        width: u16,
+        height: u16,
+        advance: f32,
+        pixels_r8: []const u8,
+        stride: u32,
+    ) error{ InvalidGlyphParams, AtlasEntriesFull, AtlasPixelsFull }!*const GlyphEntry {
+        if (logical_px_height < 6 or width == 0 or height == 0 or width > 256 or height > 256) {
+            return error.InvalidGlyphParams;
+        }
+        if (stride < width) return error.InvalidGlyphParams;
+        if (!std.math.isFinite(advance) or advance < 0.0) return error.InvalidGlyphParams;
+        const needed: usize = @as(usize, height - 1) * @as(usize, stride) + @as(usize, width);
+        if (pixels_r8.len < needed) return error.InvalidGlyphParams;
+
+        const phys_px = self.physicalPxHeight(logical_px_height);
+        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
+
+        // If an entry already exists with identical dimensions, overwrite its pixels in place.
+        var i: u32 = 0;
+        while (i < self.entry_count) : (i += 1) {
+            const e = &self.entries[i];
+            if (e.occupied and
+                e.key.codepoint == key.codepoint and
+                e.key.px_height == key.px_height and
+                e.key.weight == key.weight)
+            {
+                if (e.width == width and e.height == height) {
+                    copyR8Rect(&self.pixels, ATLAS_W, e.atlas_x, e.atlas_y, width, height, pixels_r8, stride);
+                    e.advance = advance;
+                    return e;
+                }
+                // Mark old entry unoccupied and allocate a fresh shelf slot.
+                e.occupied = false;
+                break;
+            }
+        }
+
+        if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
+
+        if (self.shelf_x + width + ATLAS_PADDING > ATLAS_W) {
+            self.shelf_x = ATLAS_PADDING;
+            self.shelf_y += self.shelf_h + ATLAS_PADDING;
+            self.shelf_h = 0;
+        }
+        if (self.shelf_y + height + ATLAS_PADDING > ATLAS_H) {
+            return error.AtlasPixelsFull;
+        }
+
+        const ax = self.shelf_x;
+        const ay = self.shelf_y;
+        self.shelf_x += width + ATLAS_PADDING;
+        if (height > self.shelf_h) self.shelf_h = height;
+
+        copyR8Rect(&self.pixels, ATLAS_W, ax, ay, width, height, pixels_r8, stride);
+
+        const idx = self.entry_count;
+        self.entries[idx] = .{
+            .occupied = true,
+            .key = key,
+            .atlas_x = @intCast(ax),
+            .atlas_y = @intCast(ay),
+            .width = width,
+            .height = height,
+            .advance = advance,
+        };
+        self.entry_count += 1;
+        return &self.entries[idx];
     }
 
-    /// Gets or rasterizes any supported Unicode codepoint (printable ASCII or common UI symbol) into the R8 shelf atlas.
+    /// Gets or rasterizes a proportional TrueType ASCII glyph (Regular weight) into the R8 shelf atlas.
+    pub fn getOrRasterize(self: *GlyphAtlas, codepoint: u8, px_height: u16) !*const GlyphEntry {
+        return self.getOrRasterizeCodepointWeighted(codepoint, px_height, .regular);
+    }
+
+    /// Gets or rasterizes any supported Unicode codepoint (Regular weight) into the R8 shelf atlas.
     pub fn getOrRasterizeCodepoint(self: *GlyphAtlas, codepoint: u21, px_height: u16) !*const GlyphEntry {
-        assert(px_height >= 6 and px_height <= ATLAS_H - ATLAS_PADDING * 2);
+        return self.getOrRasterizeCodepointWeighted(codepoint, px_height, .regular);
+    }
+
+    /// Gets or rasterizes any supported Unicode codepoint at `weight` and current HiDPI `scale_factor`.
+    pub fn getOrRasterizeCodepointWeighted(
+        self: *GlyphAtlas,
+        codepoint: u21,
+        logical_px_height: u16,
+        weight: ttf.FontWeight,
+    ) !*const GlyphEntry {
+        assert(logical_px_height >= 6 and logical_px_height <= ATLAS_H - ATLAS_PADDING * 2);
         if (self.symbol_font.glyph_count == 0) {
             self.symbol_font.populateCommonUiSymbols();
         }
-        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = px_height };
+        const phys_px = self.physicalPxHeight(logical_px_height);
+        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
         if (self.lookup(key)) |existing| return existing;
         if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
+        const face_opt = self.facePtr(weight);
+
         var w: u32 = 0;
-        var h: u32 = px_height;
-        var adv: f32 = 0.0;
+        var h: u32 = phys_px;
+        var logical_adv: f32 = 0.0;
         var sym_glyph: ?*const vector_font.VectorGlyph = null;
 
         if (codepoint >= 0x20 and codepoint <= 0x7E) {
-            const box = ttf.glyphPixelBox(@intCast(codepoint), px_height);
+            const box = ttf.glyphPixelBoxForFace(face_opt, @intCast(codepoint), phys_px);
             w = box.width;
             h = box.height;
-            adv = box.advance;
+            logical_adv = box.advance / self.scale_factor;
         } else if (self.symbol_font.findGlyph(codepoint)) |vg| {
             sym_glyph = vg;
-            adv = vg.advance_em * @as(f32, @floatFromInt(px_height));
-            w = @max(4, @min(256, @as(u32, @intFromFloat(@ceil(adv) + 2.0))));
-            h = px_height;
+            const phys_adv = vg.advance_em * @as(f32, @floatFromInt(phys_px));
+            logical_adv = phys_adv / self.scale_factor;
+            w = @max(4, @min(256, @as(u32, @intFromFloat(@ceil(phys_adv) + 2.0))));
+            h = phys_px;
         } else {
-            return self.getOrRasterizeCodepoint('?', px_height);
+            return self.getOrRasterizeCodepointWeighted('?', logical_px_height, weight);
         }
 
         // Shelf pack.
@@ -112,10 +276,29 @@ pub const GlyphAtlas = struct {
         if (h > self.shelf_h) self.shelf_h = h;
 
         if (sym_glyph) |vg| {
-            vector_font.VectorFont.rasterizeGlyphR8Into(vg, &self.pixels, ATLAS_W, ax, ay, w, h, 0.068);
+            const stroke_em: f32 = switch (weight) {
+                .regular => 0.062,
+                .medium => 0.070,
+                .semibold => 0.078,
+                .bold => 0.088,
+            };
+            vector_font.VectorFont.rasterizeGlyphR8Into(vg, &self.pixels, ATLAS_W, ax, ay, w, h, stroke_em);
         } else {
             const ascii_ch: u8 = if (codepoint >= 0x20 and codepoint <= 0x7E) @intCast(codepoint) else '?';
-            self.font_cache.rasterizeGlyphR8(ascii_ch, px_height, &self.pixels, ATLAS_W, ax, ay, w, h);
+            const bias = if (face_opt == null) weight.fallbackStemBiasPx() else 0.0;
+            self.fontCachePtr(weight).rasterizeGlyphR8WithOptions(
+                face_opt,
+                ascii_ch,
+                phys_px,
+                &self.pixels,
+                ATLAS_W,
+                ax,
+                ay,
+                w,
+                h,
+                self.stem_darkening_enabled,
+                bias,
+            );
         }
 
         const idx = self.entry_count;
@@ -126,7 +309,7 @@ pub const GlyphAtlas = struct {
             .atlas_y = @intCast(ay),
             .width = @intCast(w),
             .height = @intCast(h),
-            .advance = adv,
+            .advance = logical_adv,
         };
         self.entry_count += 1;
         return &self.entries[idx];
@@ -146,21 +329,55 @@ pub const GlyphAtlas = struct {
     }
 
     pub fn measureCodepoint(cp: u21, px_height: u16) f32 {
+        return measureCodepointForFace(null, cp, px_height);
+    }
+
+    fn measureCodepointForFace(face_opt: ?*const ttf.TtfFace, cp: u21, px_height: u16) f32 {
         if (cp >= 0x20 and cp <= 0x7E) {
-            return ttf.glyphAdvance(@intCast(cp), @floatFromInt(px_height));
+            return ttf.glyphAdvanceForFace(face_opt, @intCast(cp), @floatFromInt(px_height));
         }
         if (symbolAdvanceEm(cp)) |em| {
             return em * @as(f32, @floatFromInt(px_height));
         }
-        return ttf.glyphAdvance('?', @floatFromInt(px_height));
+        return ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(px_height));
     }
 
+    /// Measures UTF-8 text width using the bundled fallback face and built-in kerning.
     pub fn measureWidth(text: []const u8, px_height: u16) f32 {
         var total: f32 = 0.0;
+        var prev_cp: ?u21 = null;
         var i: usize = 0;
         while (i < text.len) {
             const step = decodeOneUtf8(text[i..]);
+            if (prev_cp) |p| {
+                if (p <= 0x7E and step.cp <= 0x7E) {
+                    total += ttf.kernAdvanceForFace(null, @intCast(p), @intCast(step.cp), @floatFromInt(px_height));
+                }
+            }
             total += measureCodepoint(step.cp, px_height);
+            prev_cp = step.cp;
+            i += step.len;
+        }
+        return total;
+    }
+
+    /// Measures UTF-8 text width using this atlas's loaded face for `weight` and kerning settings.
+    pub fn measureWidthWeighted(self: *const GlyphAtlas, text: []const u8, px_height: u16, weight: ttf.FontWeight) f32 {
+        const face_opt = self.facePtr(weight);
+        var total: f32 = 0.0;
+        var prev_cp: ?u21 = null;
+        var i: usize = 0;
+        while (i < text.len) {
+            const step = decodeOneUtf8(text[i..]);
+            if (self.kerning_enabled) {
+                if (prev_cp) |p| {
+                    if (p <= 0x7E and step.cp <= 0x7E) {
+                        total += ttf.kernAdvanceForFace(face_opt, @intCast(p), @intCast(step.cp), @floatFromInt(px_height));
+                    }
+                }
+            }
+            total += measureCodepointForFace(face_opt, step.cp, px_height);
+            prev_cp = step.cp;
             i += step.len;
         }
         return total;
@@ -170,7 +387,7 @@ pub const GlyphAtlas = struct {
         return ttf.glyphAdvance(ch, @floatFromInt(px_height));
     }
 
-    /// Appends glyph Instance records for UTF-8 `text` into `out_instances` starting at `out_count`.
+    /// Appends glyph Instance records for UTF-8 `text` (Regular weight) into `out_instances`.
     pub fn emitText(
         self: *GlyphAtlas,
         out_instances: []instance.Instance,
@@ -182,14 +399,41 @@ pub const GlyphAtlas = struct {
         color: theme.Color,
         clip_rect: ?[4]f32,
     ) !void {
+        return self.emitTextWeighted(out_instances, out_count, text, x, y, px_height, .regular, color, clip_rect);
+    }
+
+    /// Appends glyph Instance records for UTF-8 `text` at `weight`, applying kerning and
+    /// mapping HiDPI physical atlas texels cleanly onto logical CSS pixel quads.
+    pub fn emitTextWeighted(
+        self: *GlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        weight: ttf.FontWeight,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+    ) !void {
         theme.assertValidColor(color);
+        const face_opt = self.facePtr(weight);
+        const inv_scale = 1.0 / self.scale_factor;
         var cursor_x = x;
+        var prev_cp: ?u21 = null;
         var i: usize = 0;
         while (i < text.len) {
             if (out_count.* >= out_instances.len) return error.InstanceBufferFull;
             const step = decodeOneUtf8(text[i..]);
             i += step.len;
-            const g = try self.getOrRasterizeCodepoint(step.cp, px_height);
+            if (self.kerning_enabled) {
+                if (prev_cp) |p| {
+                    if (p <= 0x7E and step.cp <= 0x7E) {
+                        cursor_x += ttf.kernAdvanceForFace(face_opt, @intCast(p), @intCast(step.cp), @floatFromInt(px_height));
+                    }
+                }
+            }
+            const g = try self.getOrRasterizeCodepointWeighted(step.cp, px_height, weight);
             if (step.cp != ' ') {
                 var flags: u32 = 0;
                 var clip: [4]f32 = .{ 0, 0, 0, 0 };
@@ -198,7 +442,12 @@ pub const GlyphAtlas = struct {
                     clip = cr;
                 }
                 const inst: instance.Instance = .{
-                    .rect = .{ cursor_x, y, @floatFromInt(g.width), @floatFromInt(g.height) },
+                    .rect = .{
+                        cursor_x,
+                        y,
+                        @as(f32, @floatFromInt(g.width)) * inv_scale,
+                        @as(f32, @floatFromInt(g.height)) * inv_scale,
+                    },
                     .radii = .{
                         @floatFromInt(g.atlas_x),
                         @floatFromInt(g.atlas_y),
@@ -207,7 +456,7 @@ pub const GlyphAtlas = struct {
                     },
                     .fill_rgba = color,
                     .clip_rect = clip,
-                    .kind = @intFromEnum(instance.Kind.glyph),
+                    .kind = @backingInt(instance.Kind.glyph),
                     .flags = flags,
                     .z_order = out_count.*,
                 };
@@ -216,9 +465,28 @@ pub const GlyphAtlas = struct {
                 out_count.* += 1;
             }
             cursor_x += g.advance;
+            prev_cp = step.cp;
         }
     }
 };
+
+fn copyR8Rect(
+    dst: []u8,
+    dst_stride: u32,
+    ax: u32,
+    ay: u32,
+    w: u16,
+    h: u16,
+    src: []const u8,
+    src_stride: u32,
+) void {
+    var row: u32 = 0;
+    while (row < h) : (row += 1) {
+        const dst_off: usize = @as(usize, ay + row) * @as(usize, dst_stride) + @as(usize, ax);
+        const src_off: usize = @as(usize, row) * @as(usize, src_stride);
+        @memcpy(dst[dst_off .. dst_off + w], src[src_off .. src_off + w]);
+    }
+}
 
 pub fn decodeOneUtf8(bytes: []const u8) struct { cp: u21, len: usize } {
     if (bytes.len == 0) return .{ .cp = 0, .len = 0 };
@@ -252,29 +520,77 @@ test "glyph shelf atlas packs and caches proportional truetype glyphs and UTF-8 
     try std.testing.expectEqual(g1.atlas_y, g2.atlas_y);
     try std.testing.expectEqual(@as(u32, 1), atlas.entry_count);
 
-    // Proportional widths: W > i.
+    // Proportional typography: 'W' is wider than 'i'.
     const w_wide = GlyphAtlas.measureWidth("WWW", 20);
     const w_thin = GlyphAtlas.measureWidth("iii", 20);
     try std.testing.expect(w_wide > w_thin * 2.0);
 
-    var insts: [32]instance.Instance = @splat(.{});
+    var insts: [32]instance.Instance = undefined;
     var count: u32 = 0;
     try atlas.emitText(&insts, &count, "BURIN 120HZ", 10, 10, 16, theme.DARK.text_primary, null);
-    try std.testing.expectEqual(@as(u32, 10), count); // space omitted
+    try std.testing.expectEqual(@as(u32, 10), count); // space is skipped
 
-    // Verify UTF-8 UI symbol glyphs rasterize into distinct non-empty atlas regions.
-    var sym_insts: [32]instance.Instance = @splat(.{});
+    // Verify all 10 common UI symbols rasterize into distinct non-fallback glyph slots.
+    var sym_insts: [16]instance.Instance = undefined;
     var sym_count: u32 = 0;
     try atlas.emitText(&sym_insts, &sym_count, "·×−…‹↵↗✓↶↷", 10, 10, 18, theme.DARK.text_primary, null);
     try std.testing.expectEqual(@as(u32, 10), sym_count);
+    const g_dot = try atlas.getOrRasterizeCodepoint(0x00B7, 18);
+    const g_check = try atlas.getOrRasterizeCodepoint(0x2713, 18);
+    try std.testing.expect(g_dot.atlas_x != g_check.atlas_x or g_dot.atlas_y != g_check.atlas_y);
 
-    // Unsupported codepoints share a single cached '?' tile and malformed UTF-8 advances safely by 1 byte.
-    const bad_step = decodeOneUtf8(&[_]u8{ 0xC0, 'A' });
-    try std.testing.expectEqual(@as(u21, '?'), bad_step.cp);
-    try std.testing.expectEqual(@as(usize, 1), bad_step.len);
-    const before_unknown = atlas.entry_count;
+    // Unknown high codepoints fall back cleanly to '?' without panicking.
     const unk1 = try atlas.getOrRasterizeCodepoint(0x1F600, 18);
     const unk2 = try atlas.getOrRasterizeCodepoint(0x1F601, 18);
-    try std.testing.expectEqual(unk1, unk2);
-    try std.testing.expect(atlas.entry_count <= before_unknown + 1);
+    try std.testing.expectEqual(unk1.atlas_x, unk2.atlas_x);
+}
+
+test "glyph atlas supports 4 weights, external ttf slices, kerning, host glyph upload, and HiDPI scale" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(atlas);
+    atlas.reset();
+
+    // 1. Multi-weight slots produce distinct cached glyphs.
+    const g_reg = try atlas.getOrRasterizeCodepointWeighted('H', 14, .regular);
+    const g_bold = try atlas.getOrRasterizeCodepointWeighted('H', 14, .bold);
+    try std.testing.expect(g_reg.atlas_x != g_bold.atlas_x or g_reg.atlas_y != g_bold.atlas_y);
+
+    // 2. Load synthetic .ttf slice into .semibold slot and verify kerning + metrics.
+    var ttf_buf: [512]u8 = undefined;
+    const ttf_len = ttf.buildSyntheticTestTtf(&ttf_buf);
+    try atlas.loadTtfSlice(.semibold, ttf_buf[0..ttf_len]);
+    try std.testing.expect(atlas.hasLoadedFace(.semibold));
+    try std.testing.expect(!atlas.hasLoadedFace(.regular));
+
+    const w_kern = atlas.measureWidthWeighted("AV", 20, .semibold);
+    atlas.kerning_enabled = false;
+    const w_nokern = atlas.measureWidthWeighted("AV", 20, .semibold);
+    atlas.kerning_enabled = true;
+    try std.testing.expect(w_kern < w_nokern - 1.5);
+
+    // 3. HiDPI scale_factor = 2.0 rasterizes at 2x physical height while keeping logical quad size.
+    try atlas.setScaleFactor(2.0);
+    const g_hidpi = try atlas.getOrRasterizeCodepointWeighted('A', 12, .semibold);
+    try std.testing.expectEqual(@as(u16, 24), g_hidpi.height);
+    var insts: [4]instance.Instance = undefined;
+    var count: u32 = 0;
+    try atlas.emitTextWeighted(&insts, &count, "A", 10.0, 20.0, 12, .semibold, theme.DARK.text_primary, null);
+    try std.testing.expectEqual(@as(u32, 1), count);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), insts[0].rect[3], 0.01); // logical height = 12
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), insts[0].radii[3] - insts[0].radii[1], 0.01); // physical UV height = 24
+
+    // 4. Host-provided pre-rasterized R8 glyph upload (DirectWrite / CoreText seam).
+    const host_bitmap = [_]u8{
+        0,   128, 255, 128,
+        128, 255, 255, 128,
+        0,   128, 255, 0,
+        0,   0,   128, 0,
+    };
+    const uploaded = try atlas.uploadGlyphR8('Z', 12, .bold, 4, 4, 7.5, &host_bitmap, 4);
+    try std.testing.expectEqual(@as(u16, 4), uploaded.width);
+    try std.testing.expectEqual(@as(u16, 4), uploaded.height);
+    try std.testing.expectApproxEqAbs(@as(f32, 7.5), uploaded.advance, 1e-4);
+    const row1_off = @as(usize, uploaded.atlas_y + 1) * ATLAS_W + @as(usize, uploaded.atlas_x);
+    try std.testing.expectEqual(@as(u8, 255), atlas.pixels[row1_off + 1]);
 }

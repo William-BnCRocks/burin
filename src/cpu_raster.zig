@@ -13,16 +13,23 @@ pub const Framebuffer = struct {
     width: u32,
     height: u32,
     pixels: []u8,
+    scale_factor: f32 = 1.0,
 
     pub fn init(width: u32, height: u32, pixels: []u8) Framebuffer {
+        return initScaled(width, height, 1.0, pixels);
+    }
+
+    pub fn initScaled(width: u32, height: u32, scale_factor: f32, pixels: []u8) Framebuffer {
         assert(width > 0 and width <= MAX_FB_DIM);
         assert(height > 0 and height <= MAX_FB_DIM);
+        assert(std.math.isFinite(scale_factor) and scale_factor >= 0.5 and scale_factor <= 4.0);
         const expected: usize = @as(usize, width) * @as(usize, height) * 4;
         assert(pixels.len >= expected);
         return .{
             .width = width,
             .height = height,
             .pixels = pixels[0..expected],
+            .scale_factor = scale_factor,
         };
     }
 
@@ -129,8 +136,10 @@ pub fn rasterizeOverlayWithAtlas(
     glyph_atlas: ?*const atlas_mod.GlyphAtlas,
     scratch_pixels: ?[]u8,
 ) void {
-    for (instances) |*inst| {
-        inst.assertValid();
+    for (instances) |*raw_inst| {
+        raw_inst.assertValid();
+        const scaled = scaleInstanceForFb(raw_inst, fb.scale_factor);
+        const inst = &scaled;
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
         switch (k) {
             .rect => drawRect(fb, inst),
@@ -158,6 +167,10 @@ pub fn rasterizeTiledDamageWithAtlas(
     damage: *const damage_mod.DamageTracker,
 ) u32 {
     if (damage.count == 0 and !damage.full_damage) return 0;
+    if (@abs(fb.scale_factor - 1.0) > 1e-4) {
+        rasterizeWithAtlas(fb, instances, clear_color, glyph_atlas, scratch_pixels);
+        return grid.cols * grid.rows;
+    }
     grid.build(instances) catch {
         rasterizeWithAtlas(fb, instances, clear_color, glyph_atlas, scratch_pixels);
         return grid.cols * grid.rows;
@@ -248,8 +261,10 @@ pub fn rasterizeWithAtlas(
 ) void {
     fb.clear(clear_color);
 
-    for (instances) |*inst| {
-        inst.assertValid();
+    for (instances) |*raw_inst| {
+        raw_inst.assertValid();
+        const scaled = scaleInstanceForFb(raw_inst, fb.scale_factor);
+        const inst = &scaled;
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
         switch (k) {
             .rect => drawRect(fb, inst),
@@ -260,6 +275,50 @@ pub fn rasterizeWithAtlas(
             .arc => drawArc(fb, inst),
         }
     }
+}
+
+fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
+    if (@abs(scale - 1.0) <= 1e-4) return inst.*;
+    var out = inst.*;
+    const k = std.enums.fromInt(instance.Kind, out.kind) orelse unreachable;
+    switch (k) {
+        .glyph => {
+            // Scale logical screen rect into physical framebuffer pixels; preserve physical atlas UVs in `radii`.
+            out.rect[0] *= scale;
+            out.rect[1] *= scale;
+            out.rect[2] *= scale;
+            out.rect[3] *= scale;
+        },
+        .arc => {
+            // rect = (cx, cy, radius, thickness); radii = (start_a, sweep_a, glow, 0).
+            out.rect[0] *= scale;
+            out.rect[1] *= scale;
+            out.rect[2] *= scale;
+            out.rect[3] *= scale;
+            out.radii[2] *= scale;
+        },
+        else => {
+            out.rect[0] *= scale;
+            out.rect[1] *= scale;
+            out.rect[2] *= scale;
+            out.rect[3] *= scale;
+            out.radii[0] *= scale;
+            out.radii[1] *= scale;
+            out.radii[2] *= scale;
+            out.radii[3] *= scale;
+        },
+    }
+    if (out.clipEnabled()) {
+        out.clip_rect[0] *= scale;
+        out.clip_rect[1] *= scale;
+        out.clip_rect[2] *= scale;
+        out.clip_rect[3] *= scale;
+    }
+    out.border_width *= scale;
+    out.shadow_blur *= scale;
+    if (!out.gradientEnabled()) out.shadow_offset_x *= scale;
+    if (!out.specularRimEnabled()) out.shadow_offset_y *= scale;
+    return out;
 }
 
 fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, min_x: f32, min_y: f32, max_x: f32, max_y: f32) [4]u32 {
@@ -728,7 +787,7 @@ fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_
             if (cov_u8 == 0) continue;
             const cov = @as(f32, @floatFromInt(cov_u8)) / 255.0;
             const pix_off = row_off + @as(usize, px) * 4;
-            blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+            blendGlyphPixelLinear(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
         }
     }
 }
@@ -773,6 +832,39 @@ fn blendPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     dst[0] = floatToU8(src[0] * sa + dr * inv_sa);
     dst[1] = floatToU8(src[1] * sa + dg * inv_sa);
     dst[2] = floatToU8(src[2] * sa + db * inv_sa);
+    dst[3] = floatToU8(sa + da * inv_sa);
+}
+
+inline fn srgbToLinear(c: f32) f32 {
+    const x = std.math.clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) return x / 12.92;
+    return std.math.pow(f32, (x + 0.055) / 1.055, 2.4);
+}
+
+inline fn linearToSrgb(c: f32) f32 {
+    const x = std.math.clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) return x * 12.92;
+    return 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
+}
+
+/// Gamma-correct (linear-light sRGB) alpha blending for crisp anti-aliased glyph edges.
+fn blendGlyphPixelLinear(dst: *[4]u8, src: theme.Color, coverage: f32) void {
+    const sa = src[3] * coverage;
+    if (sa <= 0.0) return;
+    const inv_sa = 1.0 - sa;
+
+    const sr = srgbToLinear(src[0]);
+    const sg = srgbToLinear(src[1]);
+    const sb = srgbToLinear(src[2]);
+
+    const dr = srgbToLinear(@as(f32, @floatFromInt(dst[0])) / 255.0);
+    const dg = srgbToLinear(@as(f32, @floatFromInt(dst[1])) / 255.0);
+    const db = srgbToLinear(@as(f32, @floatFromInt(dst[2])) / 255.0);
+    const da = @as(f32, @floatFromInt(dst[3])) / 255.0;
+
+    dst[0] = floatToU8(linearToSrgb(sr * sa + dr * inv_sa));
+    dst[1] = floatToU8(linearToSrgb(sg * sa + dg * inv_sa));
+    dst[2] = floatToU8(linearToSrgb(sb * sa + db * inv_sa));
     dst[3] = floatToU8(sa + da * inv_sa);
 }
 
@@ -919,7 +1011,7 @@ test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, and gly
     insts[n] = .{
         .rect = .{ 0, 0, 64, 64 },
         .fill_rgba = .{ 0.2, 0.5, 1.0, 0.8 },
-        .kind = @intFromEnum(instance.Kind.glow),
+        .kind = @backingInt(instance.Kind.glow),
         .flags = instance.Instance.FLAG_ADDITIVE,
     };
     n += 1;
@@ -930,7 +1022,7 @@ test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, and gly
         .border_rgba = .{ 1.0, 1.0, 1.0, 0.35 },
         .border_width = 1.5,
         .shadow_blur = 6.0,
-        .kind = @intFromEnum(instance.Kind.backdrop_blur),
+        .kind = @backingInt(instance.Kind.backdrop_blur),
         .flags = instance.Instance.FLAG_SPECULAR_RIM,
     };
     n += 1;
@@ -939,7 +1031,7 @@ test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, and gly
         .radii = .{ 0.0, 4.2, 4.0, 0.0 },
         .fill_rgba = .{ 0.2, 0.9, 0.6, 1.0 },
         .shadow_rgba = .{ 0.2, 0.9, 0.6, 0.4 },
-        .kind = @intFromEnum(instance.Kind.arc),
+        .kind = @backingInt(instance.Kind.arc),
     };
     n += 1;
     try ga.emitText(&insts, &n, "HI", 22, 24, 14, theme.DARK.text_primary, null);
@@ -1023,4 +1115,34 @@ test "framebuffer converts RGBA8 to premultiplied BGRA8 in-place and out-of-plac
 
     fb.toBgraPremulInPlace();
     try std.testing.expectEqualSlices(u8, &out, fb.pixels);
+}
+
+test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with gamma-correct linear blending" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+    try ga.setScaleFactor(2.0);
+
+    // Upload a 4x4 physical glyph with 50% coverage (128/255) to verify both 1:1 HiDPI mapping and linear sRGB blend.
+    const half_cov: [16]u8 = @splat(128);
+    _ = try ga.uploadGlyphR8('X', 12, .regular, 4, 4, 2.0, &half_cov, 4);
+
+    var insts: [4]instance.Instance = undefined;
+    var count: u32 = 0;
+    try ga.emitText(&insts, &count, "X", 4.0, 5.0, 12, .{ 1.0, 1.0, 1.0, 1.0 }, null);
+    try std.testing.expectEqual(@as(u32, 1), count);
+    // Logical rect is (4, 5, 2, 2); on a 2x HiDPI framebuffer this lands on physical [8..12, 10..14].
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    var fb = Framebuffer.initScaled(32, 32, 2.0, &pixels);
+    rasterizeWithAtlas(&fb, insts[0..count], .{ 0.0, 0.0, 0.0, 1.0 }, ga, null);
+
+    // Center pixel at physical (9, 11) must reflect linear-light 50% white on black (~188 sRGB, > 175).
+    const off: usize = (11 * 32 + 9) * 4;
+    try std.testing.expect(fb.pixels[off + 0] > 175);
+    try std.testing.expectEqual(fb.pixels[off + 0], fb.pixels[off + 1]);
+    try std.testing.expectEqual(fb.pixels[off + 0], fb.pixels[off + 2]);
+    // Outside physical rect at (7, 11) remains black.
+    const out_off: usize = (11 * 32 + 7) * 4;
+    try std.testing.expectEqual(@as(u8, 0), fb.pixels[out_off + 0]);
 }
