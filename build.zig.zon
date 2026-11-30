@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sluice = .{
-            .url = "https://github.com/William-BnCRocks/sluice/archive/refs/tags/v0.2.0.tar.gz",
+            .url = "git+https://github.com/William-BnCRocks/sluice#v0.2.0",
             .hash = "sluice-0.2.0-ZuzMszX2CADd88twRZ3X-USqXXnA0ur742pkejov9wmB",
         },
     },
