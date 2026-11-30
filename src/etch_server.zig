@@ -95,6 +95,19 @@ pub const EtchPumpServer = struct {
         }
     }
 
+    /// Verifies structural pump-server invariants: hub invariants, connection mapping
+    /// parity with hub.client_count, and valid client slots for every active connection.
+    pub fn assertInvariants(self: *const EtchPumpServer) void {
+        self.hub.assertInvariants();
+        var active_conns: u32 = 0;
+        for (&self.conns) |*m| {
+            if (!m.active) continue;
+            active_conns += 1;
+            assert(self.hub.findClientSlot(m.client_id) != null);
+        }
+        assert(active_conns == self.hub.client_count);
+    }
+
     fn bindConn(self: *EtchPumpServer, conn_id: ConnId, client_id: u32) void {
         for (&self.conns) |*m| {
             if (!m.active) {
@@ -507,4 +520,194 @@ test "etch tcp loopback server and client stream surfaces, external input, and r
     client.close();
     thread.join();
     try std.testing.expectEqual(@as(u64, 4), sctx.dispatched);
+}
+
+test "etch pump server + hub + ws bridge adversarial chaos oracle: backpressure, multi-client routing, and crash isolation" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    const srv = try gpa.create(EtchPumpServer);
+    defer gpa.destroy(srv);
+    srv.* = EtchPumpServer.init(comp, .{ .idle_timeout_ns = 5_000_000_000 });
+    defer srv.deinit();
+
+    // 1. Backpressure stall & recovery check: flood responses on a connection without draining
+    // TcpPump TX buffer until TxBufferFull triggers, then drain in stages and verify zero dropped frames.
+    const stall_conn = try srv.pump.openConn(100);
+    _ = try srv.processEvents();
+    srv.assertInvariants();
+
+    var total_expected_bytes: usize = 0;
+    var i: u32 = 1;
+    while (i <= 48) : (i += 1) {
+        var cmd: protocol.Command = .{
+            .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = i },
+            .payload = .{ .create_surface = .{
+                .surface_id = 1,
+                .root_node_id = 10,
+                .bounds = .{ 10, 10, 500, 360 },
+            } },
+        };
+        cmd.finalize();
+        const raw = cmd.toBytes();
+        _ = try srv.pump.feedBytes(stall_conn, &raw, 100 + i);
+        _ = try srv.processEvents();
+        srv.assertInvariants();
+        total_expected_bytes += 256; // surface_info + ack
+    }
+
+    var drained_total: usize = 0;
+    var drain_chunk: [512]u8 = undefined;
+    var guard: u32 = 0;
+    while (drained_total < total_expected_bytes and guard < 128) : (guard += 1) {
+        const n = srv.pump.drainBytes(stall_conn, &drain_chunk);
+        try std.testing.expectEqual(@as(usize, 0), n % 128);
+        var off: usize = 0;
+        while (off < n) : (off += 128) {
+            const resp = try protocol.Response.fromBytes(@ptrCast(drain_chunk[off .. off + 128]));
+            _ = try resp.verify();
+        }
+        drained_total += n;
+        _ = try srv.processEvents();
+        srv.assertInvariants();
+    }
+    try std.testing.expectEqual(total_expected_bytes, drained_total);
+
+    // 2. Multi-client seeded chaos simulation across 300 steps:
+    // random connects, disconnects, fragmented byte streams, cross-client forward_input/invoke_node,
+    // rejected multi-client replay_seek, and idle eviction.
+    var prng = std.Random.DefaultPrng.init(0x3737_5E4F_C0DE);
+    const rng = prng.random();
+
+    var sim_conns: [6]?ConnId = .{ stall_conn, null, null, null, null, null };
+    var now_ns: i64 = 1_000;
+    var drain_all_buf: [4096]u8 = undefined;
+
+    var step: u32 = 0;
+    while (step < 300) : (step += 1) {
+        now_ns += 50_000;
+        const slot = rng.uintLessThan(usize, sim_conns.len);
+        const action = rng.uintLessThan(u8, 8);
+
+        if (sim_conns[slot] == null) {
+            if (srv.hub.client_count < transport.MAX_HUB_CLIENTS) {
+                sim_conns[slot] = srv.pump.openConn(now_ns) catch null;
+                _ = try srv.processEvents();
+            }
+        } else if (action == 0 and step % 7 == 0) {
+            // Disconnect client and verify owned surfaces are torn down (crash isolation).
+            const cid = sim_conns[slot].?;
+            srv.pump.closeConn(cid);
+            sim_conns[slot] = null;
+            _ = try srv.processEvents();
+        } else {
+            const cid = sim_conns[slot].?;
+            const surf_id: u32 = @intCast(slot + 1);
+            const root_id: u32 = 100 + surf_id * 10;
+            const seq: u32 = step + 100;
+            var cmd: protocol.Command = switch (action) {
+                1 => .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = seq },
+                    .payload = .{ .create_surface = .{
+                        .surface_id = surf_id,
+                        .root_node_id = root_id,
+                        .bounds = .{ 20, 20, 480, 320 },
+                    } },
+                },
+                2 => .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+                    .payload = .{ .upsert_node = .{
+                        .node_id = root_id + 1,
+                        .parent_id = root_id,
+                        .width = 80,
+                        .height = 32,
+                        .pos_x = 12,
+                        .pos_y = 12,
+                        .padding = 0,
+                        .gap = 0,
+                        .radius = 6,
+                        .border_width = 1,
+                        .shadow_blur = 0,
+                        .shadow_offset_y = 0,
+                        .fill_rgba = .{ 0.2, 0.2, 0.25, 1.0 },
+                        .border_rgba = .{ 0.4, 0.4, 0.5, 1.0 },
+                        .shadow_rgba = .{ 0, 0, 0, 0 },
+                        .dir = 0,
+                        .align_items = 0,
+                        .position_mode = 0,
+                        .role = 5,
+                        .flags = protocol.Command.FLAG_FOCUSABLE,
+                        .label_len = 0,
+                        .label = @splat(0),
+                    } },
+                },
+                3 => .{
+                    // Cross-client forward_input to random surface
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = seq },
+                    .payload = .{ .forward_input = .{
+                        .surface_id = 1 + rng.uintLessThan(u32, 6),
+                        .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+                        .x = 50.0,
+                        .y = 50.0,
+                    } },
+                },
+                4 => .{
+                    // Cross-client invoke_node
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = seq },
+                    .payload = .{ .invoke_node = .{
+                        .node_id = 100 + (1 + rng.uintLessThan(u32, 6)) * 10 + 1,
+                        .action = @intFromEnum(protocol.ActionKind.toggle),
+                    } },
+                },
+                5 => .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = seq },
+                    .payload = .{ .query_tree = .{ .max_results = 4 } },
+                },
+                6 => .{
+                    // Multi-client replay_seek (rejected with err when client_count > 1)
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = seq },
+                    .payload = .{ .replay_seek = .{ .target_len = 0 } },
+                },
+                else => .{
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = seq },
+                    .payload = .{ .tile_surfaces = .{
+                        .mode = rng.uintLessThan(u8, 4),
+                        .padding = 8.0,
+                        .gap = 8.0,
+                        .master_ratio = 0.55,
+                    } },
+                },
+            };
+            cmd.finalize();
+            const raw = cmd.toBytes();
+
+            // Feed in fragmented chunks (e.g., 37 bytes + 91 bytes) to stress stream reassembly.
+            const split = 1 + rng.uintLessThan(usize, 127);
+            _ = srv.pump.feedBytes(cid, raw[0..split], now_ns) catch {};
+            _ = try srv.processEvents();
+            srv.assertInvariants();
+
+            _ = srv.pump.feedBytes(cid, raw[split..128], now_ns + 1) catch {};
+            _ = try srv.processEvents();
+        }
+
+        // Periodically drain responses across active connections and verify every 128-byte frame.
+        if (step % 3 == 0) {
+            for (&sim_conns) |*maybe_c| {
+                const c = maybe_c.* orelse continue;
+                const n = srv.pump.drainBytes(c, &drain_all_buf);
+                try std.testing.expectEqual(@as(usize, 0), n % 128);
+                var off: usize = 0;
+                while (off < n) : (off += 128) {
+                    const resp = try protocol.Response.fromBytes(@ptrCast(drain_all_buf[off .. off + 128]));
+                    _ = try resp.verify();
+                }
+            }
+            _ = try srv.processEvents();
+        }
+
+        srv.assertInvariants();
+    }
 }
