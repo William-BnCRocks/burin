@@ -102,7 +102,9 @@ pub export fn burin_etch_destroy(handle: ?*EtchHandle) void {
 }
 
 /// Dispatches a 128-byte Etch wire command frame.
-/// Returns >= 0 (number of emitted response frames) on success, or negative on error.
+/// Returns >= 0 (number of emitted response frames, including `err` frames for
+/// semantically rejected commands), -1 on null handle, -2 on decode/verify failure,
+/// or -3 on outbox full.
 pub export fn burin_etch_dispatch(handle: ?*EtchHandle, cmd_bytes: [*]const u8) i32 {
     const h = handle orelse return -1;
     const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));

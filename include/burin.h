@@ -223,8 +223,9 @@ EtchHandle *burin_etch_create(uint32_t width, uint32_t height);
 void        burin_etch_destroy(EtchHandle *handle);
 
 /* Dispatches a 128-byte verified Etch command frame.
- * Returns >= 0 (emitted response frame count) on success, -1 on null handle,
- * -2 on invalid/rejected frame, or -3 on outbox full (retry after popping responses). */
+ * Returns >= 0 (emitted response frame count, including BURIN_RESP_ERR frames for
+ * semantically rejected commands), -1 on null handle, -2 on wire decode/verify failure,
+ * or -3 on outbox full (retry after popping responses). */
 int32_t     burin_etch_dispatch(EtchHandle *handle, const uint8_t *cmd_bytes);
 
 /* Pops the next 128-byte Etch response frame into out_bytes.

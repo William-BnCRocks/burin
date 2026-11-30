@@ -273,14 +273,49 @@ pub const EtchHub = struct {
     fn dispatchForClient(self: *EtchHub, client_id: u32, cidx: u32, cmd: *const protocol.Command) !void {
         const opcode = try cmd.verify();
         if (opcode == .replay_seek and self.client_count > 1) {
-            return error.ReplayUnsupportedMultiClient;
+            if (self.clients[cidx].tx.available() < 1) return error.ClientQueueFull;
+            var err_resp: protocol.Response = .{
+                .header = .{
+                    .kind = @intFromEnum(protocol.ResponseKind.err),
+                    .seq = cmd.header.seq,
+                },
+                .payload = .{ .err = .{
+                    .code = @intFromEnum(protocol.ErrorCode.out_of_range),
+                    .detail_id = self.client_count,
+                } },
+            };
+            err_resp.finalize();
+            try self.clients[cidx].tx.push(err_resp);
+            self.clients[cidx].frames_in += 1;
+            return;
         }
-        // Ensure destination client TX ring has room before mutating compositor state.
+        // Ensure requesting client TX ring has room before mutating compositor state.
         const min_tx_slots: u32 = switch (opcode) {
-            .create_surface, .focus_surface, .attach_external_surface, .forward_input, .invoke_node, .set_surface_bounds => 2,
+            .create_surface, .focus_surface, .attach_external_surface, .forward_input, .invoke_node, .set_surface_bounds, .query_tree => 2,
+            .tile_surfaces => self.compositor.surface_count + 1,
             else => 1,
         };
         if (self.clients[cidx].tx.available() < min_tx_slots) return error.ClientQueueFull;
+
+        // Pre-check cross-client target owner's TX ring before mutating compositor state.
+        if (opcode == .forward_input) {
+            const fi = cmd.payload.forward_input;
+            const target_sid = if (fi.surface_id != 0) fi.surface_id else self.compositor.focused_surface;
+            const owner = self.ownerOfSurface(target_sid);
+            if (owner != 0 and owner != client_id) {
+                if (self.findClientSlot(owner)) |oidx| {
+                    if (self.clients[oidx].tx.available() < 1) return error.ClientQueueFull;
+                }
+            }
+        } else if (opcode == .invoke_node) {
+            const surf_id = self.compositor.findSurfaceForNode(cmd.payload.invoke_node.node_id);
+            const owner = self.ownerOfSurface(surf_id);
+            if (owner != 0 and owner != client_id) {
+                if (self.findClientSlot(owner)) |oidx| {
+                    if (self.clients[oidx].tx.available() < 1) return error.ClientQueueFull;
+                }
+            }
+        }
 
         // Cap query_tree max_results against remaining client TX capacity (reserving 1 slot for ack).
         var effective_cmd = cmd.*;
