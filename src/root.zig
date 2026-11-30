@@ -43,6 +43,8 @@ pub const transport = @import("transport.zig");
 pub const shell = @import("shell.zig");
 pub const c_api = @import("c_api.zig");
 pub const kernel = @import("kernel.zig");
+pub const etch = @import("etch.zig");
+pub const etch_server = @import("etch_server.zig");
 pub const sim = @import("sim.zig");
 
 test {
@@ -91,5 +93,7 @@ test {
     _ = shell;
     _ = c_api;
     _ = kernel;
+    _ = etch;
+    _ = etch_server;
     _ = sim;
 }

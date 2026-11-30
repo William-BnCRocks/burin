@@ -1,0 +1,473 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const Io = std.Io;
+const net = Io.net;
+const core_io = @import("core_io");
+const realtime = @import("realtime");
+const protocol = @import("protocol.zig");
+const etch_mod = @import("etch.zig");
+const transport = @import("transport.zig");
+
+pub const Pump = core_io.TcpPump(transport.MAX_HUB_CLIENTS, 64);
+pub const ConnId = core_io.tcp_pump.ConnId;
+
+const ConnMapping = struct {
+    active: bool = false,
+    conn_id: ConnId = 0,
+    client_id: u32 = 0,
+};
+
+/// Single-threaded, zero-allocation multi-client Etch v1 server driven by
+/// Sluice's `core_io.TcpPump` (zero C deps, zero mutexes, idle timeout eviction)
+/// and `transport.EtchHub` (per-client surface ownership & cross-client routing).
+///
+/// Works identically for both live non-blocking POSIX `poll()` (`stepPoll`)
+/// and deterministic zero-socket simulation (`openConn` / `feedBytes` / `drainBytes`).
+pub const EtchPumpServer = struct {
+    pump: Pump,
+    hub: transport.EtchHub,
+    conns: [transport.MAX_HUB_CLIENTS]ConnMapping = @splat(.{}),
+
+    pub fn init(compositor: *etch_mod.EtchCompositor, cfg: core_io.tcp_pump.TcpPumpConfig) EtchPumpServer {
+        return .{
+            .pump = Pump.init(cfg),
+            .hub = transport.EtchHub.init(compositor),
+        };
+    }
+
+    pub fn deinit(self: *EtchPumpServer) void {
+        self.pump.deinit();
+    }
+
+    /// Processes all pending `TcpPump` events (connect, data, close), routes Etch frames
+    /// through `EtchHub`, and flushes every client's queued responses back into `TcpPump`.
+    pub fn processEvents(self: *EtchPumpServer) !u32 {
+        var processed: u32 = 0;
+        var out_buf: [4096]u8 = undefined;
+
+        while (self.pump.pollEvent()) |ev| {
+            processed += 1;
+            switch (ev) {
+                .connected => |c| {
+                    const cid = self.hub.connect() catch {
+                        self.pump.closeConn(c.conn_id);
+                        continue;
+                    };
+                    self.bindConn(c.conn_id, cid);
+                },
+                .data => |d| {
+                    const cid = self.lookupClientId(d.conn_id) orelse continue;
+                    _ = self.hub.feedClientBytes(cid, d.slice()) catch {
+                        self.pump.closeConn(d.conn_id);
+                        continue;
+                    };
+                    // Flush responses for all connected clients (handles cross-client event delivery).
+                    for (&self.conns) |*m| {
+                        if (!m.active) continue;
+                        while (true) {
+                            const bytes = self.hub.drainClientBytes(m.client_id, &out_buf);
+                            if (bytes.len == 0) break;
+                            self.pump.send(m.conn_id, bytes) catch {
+                                self.pump.closeConn(m.conn_id);
+                                break;
+                            };
+                        }
+                    }
+                },
+                .closed => |cl| {
+                    if (self.unbindConn(cl.conn_id)) |cid| {
+                        self.hub.disconnect(cid);
+                    }
+                },
+            }
+        }
+        return processed;
+    }
+
+    fn bindConn(self: *EtchPumpServer, conn_id: ConnId, client_id: u32) void {
+        for (&self.conns) |*m| {
+            if (!m.active) {
+                m.* = .{ .active = true, .conn_id = conn_id, .client_id = client_id };
+                return;
+            }
+        }
+        unreachable;
+    }
+
+    fn lookupClientId(self: *const EtchPumpServer, conn_id: ConnId) ?u32 {
+        for (&self.conns) |*m| {
+            if (m.active and m.conn_id == conn_id) return m.client_id;
+        }
+        return null;
+    }
+
+    fn unbindConn(self: *EtchPumpServer, conn_id: ConnId) ?u32 {
+        for (&self.conns) |*m| {
+            if (m.active and m.conn_id == conn_id) {
+                const cid = m.client_id;
+                m.* = .{};
+                return cid;
+            }
+        }
+        return null;
+    }
+};
+
+/// Zero-allocation RFC 6455 WebSocket binary bridge for Etch v1 frames,
+/// powered by Sluice's `realtime` package.
+pub const EtchWsBridge = struct {
+    /// Decodes a single client-to-server masked RFC 6455 binary WebSocket frame
+    /// containing one or more 128-byte Etch commands, feeds them into `hub`, and
+    /// encodes any emitted responses for `client_id` into a server WebSocket binary frame.
+    pub fn handleClientWsFrame(
+        hub: *transport.EtchHub,
+        client_id: u32,
+        ws_frame_mut: []u8,
+        out_ws_buf: []u8,
+    ) ![]const u8 {
+        const hdr = try realtime.parseFrameHeader(ws_frame_mut, true);
+        if (hdr.opcode != .binary) return error.ExpectedBinaryFrame;
+        const total_len: usize = @as(usize, hdr.header_len) + @as(usize, @intCast(hdr.payload_len));
+        if (ws_frame_mut.len < total_len) return error.Incomplete;
+
+        const payload = ws_frame_mut[hdr.header_len..total_len];
+        realtime.applyMask(payload, hdr.mask_key);
+        _ = try hub.feedClientBytes(client_id, payload);
+
+        var resp_raw: [4096]u8 = undefined;
+        const resp_slice = hub.drainClientBytes(client_id, &resp_raw);
+        if (resp_slice.len == 0) return out_ws_buf[0..0];
+        return realtime.encodeServerFrame(.binary, true, resp_slice, out_ws_buf);
+    }
+};
+
+/// Lightweight stdlib TCP loopback server for quick local testing.
+pub const EtchServer = struct {
+    server: net.Server,
+    compositor: *etch_mod.EtchCompositor,
+
+    pub fn listenTcp(
+        io: Io,
+        compositor: *etch_mod.EtchCompositor,
+        addr: net.IpAddress,
+    ) !EtchServer {
+        const srv = try addr.listen(io, .{ .reuse_address = true });
+        return .{
+            .server = srv,
+            .compositor = compositor,
+        };
+    }
+
+    pub fn listenLoopback(
+        io: Io,
+        compositor: *etch_mod.EtchCompositor,
+        port: u16,
+    ) !EtchServer {
+        const addr: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(port) };
+        return listenTcp(io, compositor, addr);
+    }
+
+    pub fn boundPort(self: *const EtchServer) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    pub fn deinit(self: *EtchServer, io: Io) void {
+        self.server.deinit(io);
+    }
+
+    pub fn acceptOne(self: *EtchServer, io: Io) !u64 {
+        const stream = try self.server.accept(io);
+        defer stream.close(io);
+        return self.serveStream(io, stream);
+    }
+
+    pub fn serveStream(self: *EtchServer, io: Io, stream: net.Stream) !u64 {
+        var tx_buf: [4096]u8 = undefined;
+        var out_wire: [4096]u8 = undefined;
+
+        var reader = stream.reader(io, &.{});
+        var writer = stream.writer(io, &tx_buf);
+        var session = transport.EtchSession.init(self.compositor);
+
+        var frame_buf: [128]u8 = undefined;
+        while (true) {
+            reader.interface.readSliceAll(&frame_buf) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => return err,
+            };
+
+            _ = try session.feedBytes(&frame_buf);
+
+            while (true) {
+                const resp_bytes = session.drainResponseBytes(&out_wire);
+                if (resp_bytes.len == 0) break;
+                try writer.interface.writeAll(resp_bytes);
+            }
+            try writer.interface.flush();
+        }
+        return session.frames_in;
+    }
+};
+
+/// Native TCP client for sending verified 128-byte Etch v1 commands and reading responses.
+pub const EtchClient = struct {
+    stream: net.Stream,
+    io: Io,
+    tx_buf: [2048]u8 = undefined,
+
+    pub fn connectTcp(io: Io, addr: net.IpAddress) !EtchClient {
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        return .{
+            .stream = stream,
+            .io = io,
+        };
+    }
+
+    pub fn connectLoopback(io: Io, port: u16) !EtchClient {
+        const addr: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(port) };
+        return connectTcp(io, addr);
+    }
+
+    pub fn close(self: *EtchClient) void {
+        self.stream.close(self.io);
+    }
+
+    pub fn sendCommand(self: *EtchClient, cmd: *const protocol.Command) !void {
+        var writer = self.stream.writer(self.io, &self.tx_buf);
+        const bytes = cmd.toBytes();
+        try writer.interface.writeAll(&bytes);
+        try writer.interface.flush();
+    }
+
+    pub fn readResponse(self: *EtchClient) !protocol.Response {
+        var reader = self.stream.reader(self.io, &.{});
+        var frame_buf: [128]u8 = undefined;
+        try reader.interface.readSliceAll(&frame_buf);
+        return protocol.Response.fromBytes(&frame_buf);
+    }
+
+    pub fn call(
+        self: *EtchClient,
+        cmd: *const protocol.Command,
+        out_resps: []protocol.Response,
+    ) !u32 {
+        try self.sendCommand(cmd);
+        var count: u32 = 0;
+        while (count < out_resps.len) {
+            const resp = try self.readResponse();
+            out_resps[count] = resp;
+            count += 1;
+            const kind = try resp.verify();
+            if (kind == .ack or kind == .err) break;
+        }
+        return count;
+    }
+};
+
+test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idle eviction" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    const srv = try gpa.create(EtchPumpServer);
+    defer gpa.destroy(srv);
+    srv.* = EtchPumpServer.init(comp, .{ .idle_timeout_ns = 1_000_000_000 });
+    defer srv.deinit();
+
+    // Open two zero-socket deterministic connections via Sluice TcpPump: app + agent.
+    const app_conn = try srv.pump.openConn(100);
+    const agent_conn = try srv.pump.openConn(100);
+    _ = try srv.processEvents();
+    try std.testing.expectEqual(@as(u32, 2), srv.hub.client_count);
+
+    // App client creates surface 10 at (40, 60).
+    var title: [31]u8 = @splat(0);
+    @memcpy(title[0..3], "app");
+    var c_surf: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 10,
+            .root_node_id = 100,
+            .bounds = .{ 40, 60, 600, 400 },
+            .title_len = 3,
+            .title = title,
+        } },
+    };
+    c_surf.finalize();
+    const b_surf = c_surf.toBytes();
+    _ = try srv.pump.feedBytes(app_conn, &b_surf, 200);
+    _ = try srv.processEvents();
+
+    var drain: [1024]u8 = undefined;
+    const app_init_n = srv.pump.drainBytes(app_conn, &drain);
+    try std.testing.expectEqual(@as(usize, 256), app_init_n); // surface_info + ack
+
+    // Agent client sends forward_input to app's surface 10 at global (90, 100) -> local (50, 40).
+    var c_fwd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = 2 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 10,
+            .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+            .x = 90.0,
+            .y = 100.0,
+        } },
+    };
+    c_fwd.finalize();
+    const b_fwd = c_fwd.toBytes();
+    _ = try srv.pump.feedBytes(agent_conn, &b_fwd, 300);
+    _ = try srv.processEvents();
+
+    // App connection receives translated input_forwarded directly from Sluice TcpPump TX buffer.
+    const app_ev_n = srv.pump.drainBytes(app_conn, &drain);
+    try std.testing.expectEqual(@as(usize, 128), app_ev_n);
+    const ev = try protocol.Response.fromBytes(@ptrCast(drain[0..128]));
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.input_forwarded), ev.header.kind);
+    try std.testing.expectEqual(@as(f32, 50.0), ev.payload.input_forwarded.local_x);
+    try std.testing.expectEqual(@as(f32, 40.0), ev.payload.input_forwarded.local_y);
+
+    // Advance virtual clock past idle_timeout_ns -> Sluice evicts idle app connection & tears down surface!
+    _ = srv.pump.tick(2_000_000_000);
+    _ = try srv.processEvents();
+    try std.testing.expectEqual(@as(u32, 0), comp.surface_count);
+    try std.testing.expectEqual(@as(u32, 0), srv.hub.client_count);
+}
+
+test "sluice realtime RFC 6455 WebSocket binary bridge wraps Etch 128B frames" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(800, 600);
+
+    const hub = try gpa.create(transport.EtchHub);
+    defer gpa.destroy(hub);
+    hub.* = transport.EtchHub.init(comp);
+    const cid = try hub.connect();
+
+    // Build a masked client-to-server RFC 6455 binary frame carrying a 128-byte create_surface command.
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 7 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 3,
+            .root_node_id = 30,
+            .bounds = .{ 0, 0, 400, 300 },
+        } },
+    };
+    cmd.finalize();
+    const raw_cmd = cmd.toBytes();
+
+    const mask_key = [4]u8{ 0x12, 0x34, 0x56, 0x78 };
+    var ws_in: [8 + 128]u8 = undefined;
+    ws_in[0] = 0x82; // FIN + binary opcode
+    ws_in[1] = 0x80 | 126; // MASK + 16-bit extended length (128)
+    std.mem.writeInt(u16, ws_in[2..4], 128, .big);
+    @memcpy(ws_in[4..8], &mask_key);
+    @memcpy(ws_in[8..136], &raw_cmd);
+    realtime.applyMask(ws_in[8..136], mask_key);
+
+    var ws_out_buf: [1024]u8 = undefined;
+    const ws_out = try EtchWsBridge.handleClientWsFrame(hub, cid, &ws_in, &ws_out_buf);
+
+    // Parse the returned unmasked server WebSocket binary frame and verify Etch responses inside.
+    const resp_hdr = try realtime.parseFrameHeader(ws_out, false);
+    try std.testing.expectEqual(realtime.WsOpcode.binary, resp_hdr.opcode);
+    try std.testing.expectEqual(@as(u64, 256), resp_hdr.payload_len); // surface_info + ack
+    const payload = ws_out[@as(usize, resp_hdr.header_len) .. @as(usize, resp_hdr.header_len) + 256];
+    const r0 = try protocol.Response.fromBytes(@ptrCast(payload[0..128]));
+    const r1 = try protocol.Response.fromBytes(@ptrCast(payload[128..256]));
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), r0.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), r1.header.kind);
+    try std.testing.expectEqual(@as(u32, 7), r1.header.seq);
+}
+
+test "etch tcp loopback server and client stream surfaces, external input, and replay_seek" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    var srv = try EtchServer.listenLoopback(io, comp, 0);
+    defer srv.deinit(io);
+    const port = srv.boundPort();
+    try std.testing.expect(port != 0);
+
+    const ServerCtx = struct {
+        srv: *EtchServer,
+        io: Io,
+        dispatched: u64 = 0,
+        fn run(ctx: *@This()) void {
+            ctx.dispatched = ctx.srv.acceptOne(ctx.io) catch 0;
+        }
+    };
+    var sctx: ServerCtx = .{ .srv = &srv, .io = io };
+    const thread = try std.Thread.spawn(.{}, ServerCtx.run, .{&sctx});
+
+    var client = try EtchClient.connectLoopback(io, port);
+    var resps: [16]protocol.Response = undefined;
+
+    var title: [31]u8 = @splat(0);
+    @memcpy(title[0..6], "remote");
+    var c1: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 5,
+            .root_node_id = 50,
+            .bounds = .{ 40, 60, 800, 500 },
+            .title_len = 6,
+            .title = title,
+        } },
+    };
+    c1.finalize();
+    const n1 = try client.call(&c1, &resps);
+    try std.testing.expectEqual(@as(u32, 2), n1);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), resps[0].header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), resps[1].header.kind);
+
+    var c2: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.attach_external_surface), .seq = 2 },
+        .payload = .{ .attach_external_surface = .{
+            .surface_id = 5,
+            .kind = @intFromEnum(protocol.SurfaceKind.external_texture),
+            .external_handle = 0xCAFE_1234,
+            .external_pid = 9001,
+            .tex_width = 800,
+            .tex_height = 500,
+        } },
+    };
+    c2.finalize();
+    const n2 = try client.call(&c2, &resps);
+    try std.testing.expectEqual(@as(u32, 2), n2);
+    try std.testing.expectEqual(@as(u64, 0xCAFE_1234), resps[0].payload.surface_info.external_handle);
+    const hash_after_attach = resps[1].payload.ack.state_hash;
+
+    var c3: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = 3 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 5,
+            .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+            .x = 140.0,
+            .y = 110.0,
+        } },
+    };
+    c3.finalize();
+    const n3 = try client.call(&c3, &resps);
+    try std.testing.expectEqual(@as(u32, 2), n3);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.input_forwarded), resps[0].header.kind);
+    try std.testing.expectEqual(@as(f32, 100.0), resps[0].payload.input_forwarded.local_x);
+    try std.testing.expectEqual(@as(f32, 50.0), resps[0].payload.input_forwarded.local_y);
+
+    var c4: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = 4 },
+        .payload = .{ .replay_seek = .{ .target_len = 2 } },
+    };
+    c4.finalize();
+    const n4 = try client.call(&c4, &resps);
+    try std.testing.expectEqual(@as(u32, 1), n4);
+    try std.testing.expectEqual(hash_after_attach, resps[0].payload.ack.state_hash);
+
+    client.close();
+    thread.join();
+    try std.testing.expectEqual(@as(u64, 4), sctx.dispatched);
+}

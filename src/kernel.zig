@@ -147,6 +147,17 @@ pub const Kernel = struct {
                 self.layout_dirty = true;
                 self.last_hit_node = null;
             },
+            .create_surface,
+            .destroy_surface,
+            .focus_surface,
+            .query_tree,
+            .invoke_node,
+            .replay_seek,
+            .attach_external_surface,
+            .forward_input,
+            .set_surface_bounds,
+            .tile_surfaces,
+            => return error.CompositorOnlyOpcode,
         }
     }
 
