@@ -1,51 +1,236 @@
 #ifndef BURIN_H
 #define BURIN_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct BurinHandle BurinHandle;
+/* =========================================================================
+ * Etch v1 Wire Protocol Constants
+ * ========================================================================= */
 
-/* Fixed 128-byte uber-quad draw record shared with Metal and WGSL shaders. */
+#define BURIN_ETCH_MAGIC       0x45544348U /* "ETCH" */
+#define BURIN_ETCH_VERSION     1U
+#define BURIN_ETCH_FRAME_BYTES 128U
+
+/* Node flags for BURIN_OP_UPSERT_NODE */
+#define BURIN_FLAG_FILL_W         (1U << 0)
+#define BURIN_FLAG_FILL_H         (1U << 1)
+#define BURIN_FLAG_JUSTIFY_CENTER (1U << 2)
+#define BURIN_FLAG_CLIP_CHILDREN  (1U << 3)
+#define BURIN_FLAG_FOCUSABLE      (1U << 4)
+#define BURIN_FLAG_CHECKED        (1U << 5)
+
+/* Surface flags */
+#define BURIN_SURFACE_FLAG_VISIBLE (1U << 0)
+#define BURIN_SURFACE_FLAG_FOCUSED (1U << 1)
+
+/* NodeInfo response flags */
+#define BURIN_NODE_INFO_FOCUSABLE (1U << 0)
+#define BURIN_NODE_INFO_CHECKED   (1U << 1)
+#define BURIN_NODE_INFO_FOCUSED   (1U << 2)
+
+typedef enum BurinOpcode {
+    BURIN_OP_NOOP                    = 0,
+    BURIN_OP_SET_VIEWPORT            = 1,
+    BURIN_OP_UPSERT_NODE             = 2,
+    BURIN_OP_REMOVE_NODE             = 3,
+    BURIN_OP_SET_SPRING_TARGET       = 4,
+    BURIN_OP_POINTER_EVENT           = 5,
+    BURIN_OP_COMMIT_FRAME            = 6,
+    BURIN_OP_RESET_TREE              = 7,
+    BURIN_OP_CREATE_SURFACE          = 8,
+    BURIN_OP_DESTROY_SURFACE         = 9,
+    BURIN_OP_FOCUS_SURFACE           = 10,
+    BURIN_OP_QUERY_TREE              = 11,
+    BURIN_OP_INVOKE_NODE             = 12,
+    BURIN_OP_REPLAY_SEEK             = 13,
+    BURIN_OP_ATTACH_EXTERNAL_SURFACE = 14,
+    BURIN_OP_FORWARD_INPUT           = 15,
+    BURIN_OP_SET_SURFACE_BOUNDS      = 16,
+    BURIN_OP_TILE_SURFACES           = 17
+} BurinOpcode;
+
+typedef enum BurinSpringField {
+    BURIN_SPRING_POS_X  = 0,
+    BURIN_SPRING_POS_Y  = 1,
+    BURIN_SPRING_WIDTH  = 2,
+    BURIN_SPRING_HEIGHT = 3,
+    BURIN_SPRING_FILL_R = 4,
+    BURIN_SPRING_FILL_G = 5,
+    BURIN_SPRING_FILL_B = 6,
+    BURIN_SPRING_FILL_A = 7
+} BurinSpringField;
+
+typedef enum BurinPointerKind {
+    BURIN_POINTER_MOVE = 0,
+    BURIN_POINTER_DOWN = 1,
+    BURIN_POINTER_UP   = 2
+} BurinPointerKind;
+
+typedef enum BurinActionKind {
+    BURIN_ACTION_CLICK     = 0,
+    BURIN_ACTION_TOGGLE    = 1,
+    BURIN_ACTION_FOCUS     = 2,
+    BURIN_ACTION_SET_VALUE = 3,
+    BURIN_ACTION_SCROLL    = 4
+} BurinActionKind;
+
+typedef enum BurinSurfaceKind {
+    BURIN_SURFACE_NATIVE_ETCH      = 0,
+    BURIN_SURFACE_EXTERNAL_TEXTURE = 1,
+    BURIN_SURFACE_EXTERNAL_WINDOW  = 2
+} BurinSurfaceKind;
+
+typedef enum BurinTileMode {
+    BURIN_TILE_HORIZONTAL_SPLIT = 0,
+    BURIN_TILE_VERTICAL_SPLIT   = 1,
+    BURIN_TILE_MASTER_STACK     = 2,
+    BURIN_TILE_GRID             = 3
+} BurinTileMode;
+
+typedef enum BurinInputKind {
+    BURIN_INPUT_POINTER_MOVE = 0,
+    BURIN_INPUT_POINTER_DOWN = 1,
+    BURIN_INPUT_POINTER_UP   = 2,
+    BURIN_INPUT_SCROLL       = 3,
+    BURIN_INPUT_KEY_DOWN     = 4,
+    BURIN_INPUT_KEY_UP       = 5,
+    BURIN_INPUT_TEXT         = 6
+} BurinInputKind;
+
+typedef enum BurinResponseKind {
+    BURIN_RESP_ACK             = 0,
+    BURIN_RESP_ERR             = 1,
+    BURIN_RESP_NODE_INFO       = 2,
+    BURIN_RESP_ACTION_EVENT    = 3,
+    BURIN_RESP_SURFACE_INFO    = 4,
+    BURIN_RESP_INPUT_FORWARDED = 5
+} BurinResponseKind;
+
+typedef enum BurinErrorCode {
+    BURIN_ERR_NONE               = 0,
+    BURIN_ERR_INVALID_FRAME      = 1,
+    BURIN_ERR_SURFACE_NOT_FOUND  = 2,
+    BURIN_ERR_SURFACE_TABLE_FULL = 3,
+    BURIN_ERR_NODE_NOT_FOUND     = 4,
+    BURIN_ERR_OUT_OF_RANGE       = 5,
+    BURIN_ERR_OUTBOX_FULL        = 6,
+    BURIN_ERR_KERNEL_ERROR       = 7,
+    BURIN_ERR_INVALID_ENUM       = 8
+} BurinErrorCode;
+
+/* =========================================================================
+ * Fixed 16-byte Wire Headers & 128-byte Etch Frame Envelope
+ * ========================================================================= */
+
+typedef struct BurinCommandHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t opcode;
+    uint32_t seq;
+    uint32_t checksum;
+} BurinCommandHeader;
+
+typedef struct BurinResponseHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t kind;
+    uint32_t seq;
+    uint32_t checksum;
+} BurinResponseHeader;
+
+typedef struct BurinFrame {
+    BurinCommandHeader header;
+    uint8_t payload[112];
+} BurinFrame;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BurinCommandHeader) == 16, "BurinCommandHeader must be 16 bytes");
+_Static_assert(sizeof(BurinResponseHeader) == 16, "BurinResponseHeader must be 16 bytes");
+_Static_assert(sizeof(BurinFrame) == 128, "BurinFrame must be 128 bytes");
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(BurinCommandHeader) == 16, "BurinCommandHeader must be 16 bytes");
+static_assert(sizeof(BurinResponseHeader) == 16, "BurinResponseHeader must be 16 bytes");
+static_assert(sizeof(BurinFrame) == 128, "BurinFrame must be 128 bytes");
+#endif
+
+/* =========================================================================
+ * 128-byte GPU/CPU Draw Instance Record (matches src/instance.zig)
+ * ========================================================================= */
+
 typedef struct BurinInstance {
-    float rect[4];
-    float radii[4];
-    float fill_rgba[4];
-    float border_rgba[4];
-    float shadow_rgba[4];
-    float clip_rect[4];
-    float border_width;
-    float shadow_blur;
-    float shadow_offset_x;
-    float shadow_offset_y;
+    float    rect[4];
+    float    radii[4];
+    float    fill_rgba[4];
+    float    border_rgba[4];
+    float    shadow_rgba[4];
+    float    clip_rect[4];
+    float    border_width;
+    float    shadow_blur;
+    float    shadow_offset_x;
+    float    shadow_offset_y;
     uint32_t kind;
     uint32_t flags;
     uint32_t node_id;
     uint32_t z_order;
 } BurinInstance;
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BurinInstance) == 128, "BurinInstance must be 128 bytes");
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(BurinInstance) == 128, "BurinInstance must be 128 bytes");
+#endif
+
+/* =========================================================================
+ * Opaque Handles
+ * ========================================================================= */
+
+typedef struct BurinHandle BurinHandle;
+typedef struct EtchHandle  EtchHandle;
+
+/* =========================================================================
+ * Kernel C-ABI (Low-Level Rendering Kernel)
+ * ========================================================================= */
+
 BurinHandle *burin_kernel_create(uint32_t width, uint32_t height);
-void burin_kernel_destroy(BurinHandle *handle);
-
-/* Ingests a single 128-byte checksummed binary wire command. Returns 0 on success. */
-int32_t burin_kernel_ingest(BurinHandle *handle, const uint8_t *cmd_bytes_128);
-
-/* Advances the kernel by dt_ns nanoseconds and returns the emitted instance count. */
-uint32_t burin_kernel_step(BurinHandle *handle, uint64_t dt_ns);
-
-/* Returns a read-only pointer to the contiguous 128-byte Instance array. */
+void         burin_kernel_destroy(BurinHandle *handle);
+int32_t      burin_kernel_ingest(BurinHandle *handle, const uint8_t *cmd_bytes);
+uint32_t     burin_kernel_step(BurinHandle *handle, uint64_t dt_ns);
 const BurinInstance *burin_kernel_draw_list_ptr(BurinHandle *handle);
-
-/* Rasterizes the current draw list into a caller-owned RGBA8 buffer; returns 64-bit FNV-1a hash. */
-uint64_t burin_kernel_rasterize_rgba(
+uint64_t     burin_kernel_rasterize_rgba(
     BurinHandle *handle,
-    uint8_t *out_rgba,
-    uint32_t width,
-    uint32_t height
+    uint8_t     *out_rgba,
+    uint32_t     width,
+    uint32_t     height
 );
+
+/* =========================================================================
+ * Etch v1 Semantic Compositor C-ABI
+ * ========================================================================= */
+
+EtchHandle *burin_etch_create(uint32_t width, uint32_t height);
+void        burin_etch_destroy(EtchHandle *handle);
+
+/* Dispatches a 128-byte verified Etch command frame.
+ * Returns >= 0 (emitted response frame count, including BURIN_RESP_ERR frames for
+ * semantically rejected commands), -1 on null handle, -2 on wire decode/verify failure,
+ * or -3 on outbox full (retry after popping responses). */
+int32_t     burin_etch_dispatch(EtchHandle *handle, const uint8_t *cmd_bytes);
+
+/* Pops the next 128-byte Etch response frame into out_bytes.
+ * Returns 1 if popped, 0 if empty, -1 on null handle. */
+int32_t     burin_etch_pop_response(EtchHandle *handle, uint8_t *out_bytes);
+
+/* Returns the deterministic 64-bit FNV-1a semantic state hash. */
+uint64_t    burin_etch_state_hash(EtchHandle *handle);
+
+/* Writes the Etch semantic JSON snapshot into out_buf[0..out_cap].
+ * Returns bytes written, or 0 on error. */
+uint32_t    burin_etch_semantic_json(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
 
 #ifdef __cplusplus
 }

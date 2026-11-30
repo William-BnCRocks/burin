@@ -3,12 +3,16 @@
     .version = "0.0.0",
     .fingerprint = 0x3071a311970e0849,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .sluice = .{
+            .url = "git+https://github.com/William-BnCRocks/sluice#v0.2.0",
+            .hash = "sluice-0.2.0-ZuzMszX2CADd88twRZ3X-USqXXnA0ur742pkejov9wmB",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
         "README.md",
-        "ARCHITECTURE.md",
     },
 }

@@ -4,9 +4,19 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const sluice_dep = b.dependency("sluice", .{
+        .target = target,
+        .optimize = optimize,
+        .profile = .core,
+    });
+
     const mod = b.addModule("burin", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "core_io", .module = sluice_dep.module("core_io") },
+            .{ .name = "realtime", .module = sluice_dep.module("realtime") },
+        },
     });
 
     const lib = b.addLibrary(.{
@@ -207,6 +217,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(replay);
 
+    const etch_demo = b.addExecutable(.{
+        .name = "burin-etch",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/etch_compositor_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(etch_demo);
+
     const bench = b.addExecutable(.{
         .name = "burin-bench",
         .root_module = b.createModule(.{
@@ -316,6 +339,11 @@ pub fn build(b: *std.Build) void {
     const run_replay = b.addRunArtifact(replay);
     replay_step.dependOn(&run_replay.step);
     run_replay.step.dependOn(b.getInstallStep());
+
+    const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
+    const run_etch = b.addRunArtifact(etch_demo);
+    etch_step.dependOn(&run_etch.step);
+    run_etch.step.dependOn(b.getInstallStep());
 
     const bench_step = b.step("bench", "Run deterministic performance benchmarks");
     const run_bench = b.addRunArtifact(bench);
