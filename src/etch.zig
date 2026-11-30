@@ -1,0 +1,1310 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const protocol = @import("protocol.zig");
+const layout = @import("layout.zig");
+const kernel_mod = @import("kernel.zig");
+
+pub const MAX_SURFACES: u32 = 32;
+pub const MAX_HISTORY: u32 = 1024;
+pub const OUTBOX_CAPACITY: u32 = 256;
+pub const COMPOSITOR_ROOT_NODE_ID: u32 = 0xFFFF_FFFE;
+
+pub const SURFACE_FLAG_VISIBLE: u32 = 1 << 0;
+pub const SURFACE_FLAG_FOCUSED: u32 = 1 << 1;
+
+pub const NODE_INFO_FLAG_FOCUSABLE: u8 = 1 << 0;
+pub const NODE_INFO_FLAG_CHECKED: u8 = 1 << 1;
+pub const NODE_INFO_FLAG_FOCUSED: u8 = 1 << 2;
+
+pub const Surface = struct {
+    alive: bool = false,
+    surface_id: u32 = 0,
+    root_node_id: u32 = 0,
+    z_layer: i32 = 0,
+    flags: u32 = 0,
+    bounds: [4]f32 = .{ 0, 0, 0, 0 },
+    title: [31]u8 = @splat(0),
+    title_len: u8 = 0,
+    kind: protocol.SurfaceKind = .native_etch,
+    external_handle: u64 = 0,
+    external_pid: u32 = 0,
+    tex_width: u32 = 0,
+    tex_height: u32 = 0,
+
+    pub fn titleSlice(self: *const Surface) []const u8 {
+        const len: usize = @min(@as(usize, self.title_len), self.title.len);
+        return self.title[0..len];
+    }
+};
+
+/// Zero-allocation deterministic semantic compositor and agent-control engine for Etch v1.
+/// Wraps the Burin Kernel with bounded surfaces (native Etch or external texture/window
+/// surfaces for embedded apps like Electron/WebViews), focus/z-order, semantic tree queries,
+/// direct semantic node invocation, input forwarding, and deterministic time-travel replay.
+pub const EtchCompositor = struct {
+    kernel: kernel_mod.Kernel = .{},
+    surfaces: [MAX_SURFACES]Surface = @splat(.{}),
+    surface_count: u32 = 0,
+    next_z_layer: i32 = 1,
+    focused_surface: u32 = 0,
+    focused_node: u32 = 0,
+
+    init_w: u32 = 800,
+    init_h: u32 = 600,
+
+    history: [MAX_HISTORY]protocol.Command = undefined,
+    history_len: u32 = 0,
+    outbox: protocol.ResponseRing(OUTBOX_CAPACITY) = .{},
+
+    pub fn initInPlace(self: *EtchCompositor, width: u32, height: u32) void {
+        assert(width > 0 and height > 0);
+        self.init_w = width;
+        self.init_h = height;
+        self.history_len = 0;
+        self.outbox.clear();
+        self.resetSessionState();
+        assert(self.surface_count == 0);
+    }
+
+    pub fn resetSessionState(self: *EtchCompositor) void {
+        self.kernel.initInPlace(self.init_w, self.init_h);
+        for (&self.surfaces) |*s| {
+            s.* = .{};
+        }
+        self.surface_count = 0;
+        self.next_z_layer = 1;
+        self.focused_surface = 0;
+        self.focused_node = 0;
+    }
+
+    pub fn popResponse(self: *EtchCompositor) ?protocol.Response {
+        return self.outbox.pop();
+    }
+
+    /// Dispatches a raw 128-byte Etch wire frame and returns the number of emitted responses.
+    pub fn dispatchBytes(self: *EtchCompositor, frame: *const [128]u8) !u32 {
+        const cmd = try protocol.Command.fromBytes(frame);
+        return self.dispatch(&cmd);
+    }
+
+    /// Dispatches a verified Etch Command, records mutating commands in bounded history,
+    /// and pushes response frames into the static outbox.
+    pub fn dispatch(self: *EtchCompositor, cmd: *const protocol.Command) !u32 {
+        return self.dispatchInternal(cmd, true, true);
+    }
+
+    /// Deterministically resets session state and replays history[0..target_len].
+    /// Returns the resulting 64-bit semantic state hash.
+    pub fn seekToCommand(self: *EtchCompositor, target_len: u32) anyerror!u64 {
+        if (target_len > self.history_len) return error.OutOfRange;
+        self.resetSessionState();
+        var i: u32 = 0;
+        while (i < target_len) : (i += 1) {
+            _ = try self.dispatchInternal(&self.history[i], false, false);
+        }
+        return self.stateHash64();
+    }
+
+    fn dispatchInternal(
+        self: *EtchCompositor,
+        cmd: *const protocol.Command,
+        record_history: bool,
+        emit_responses: bool,
+    ) !u32 {
+        const opcode = try cmd.verify();
+        var emitted: u32 = 0;
+
+        switch (opcode) {
+            .noop,
+            .set_viewport,
+            .upsert_node,
+            .remove_node,
+            .set_spring_target,
+            .pointer_event,
+            .commit_frame,
+            .reset_tree,
+            => {
+                self.kernel.ingest(cmd) catch |err| {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .kernel_error, 0);
+                        return 1;
+                    }
+                    return err;
+                };
+                if (opcode == .reset_tree) {
+                    for (&self.surfaces) |*s| s.* = .{};
+                    self.surface_count = 0;
+                    self.focused_surface = 0;
+                    self.focused_node = 0;
+                }
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 1;
+                }
+            },
+            .create_surface => {
+                const c = cmd.payload.create_surface;
+                if (c.surface_id == 0) {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, 0);
+                        return 1;
+                    }
+                    return error.InvalidSurfaceId;
+                }
+                const slot = self.findSurfaceIndex(c.surface_id) orelse self.findFreeSurfaceSlot() orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .surface_table_full, c.surface_id);
+                        return 1;
+                    }
+                    return error.SurfaceTableFull;
+                };
+
+                const is_new = !self.surfaces[slot].alive;
+                const z_val = if (c.z_layer != 0) c.z_layer else self.next_z_layer;
+                if (z_val >= self.next_z_layer) self.next_z_layer = z_val + 1;
+
+                var title_buf: [31]u8 = @splat(0);
+                const tlen: u8 = @intCast(@min(@as(usize, c.title_len), title_buf.len));
+                if (tlen > 0) @memcpy(title_buf[0..tlen], c.title[0..tlen]);
+
+                const prev_kind = if (is_new) protocol.SurfaceKind.native_etch else self.surfaces[slot].kind;
+                const prev_handle = if (is_new) @as(u64, 0) else self.surfaces[slot].external_handle;
+                const prev_pid = if (is_new) @as(u32, 0) else self.surfaces[slot].external_pid;
+                const prev_tw = if (is_new) @as(u32, 0) else self.surfaces[slot].tex_width;
+                const prev_th = if (is_new) @as(u32, 0) else self.surfaces[slot].tex_height;
+
+                self.surfaces[slot] = .{
+                    .alive = true,
+                    .surface_id = c.surface_id,
+                    .root_node_id = c.root_node_id,
+                    .z_layer = z_val,
+                    .flags = c.flags | SURFACE_FLAG_VISIBLE,
+                    .bounds = c.bounds,
+                    .title = title_buf,
+                    .title_len = tlen,
+                    .kind = prev_kind,
+                    .external_handle = prev_handle,
+                    .external_pid = prev_pid,
+                    .tex_width = prev_tw,
+                    .tex_height = prev_th,
+                };
+                if (is_new) self.surface_count += 1;
+
+                // Ensure the compositor stage root exists so multiple surfaces coexist under one tree.
+                if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) == null) {
+                    const stage_style: layout.NodeStyle = .{
+                        .width = @floatFromInt(self.kernel.viewport_w),
+                        .height = @floatFromInt(self.kernel.viewport_h),
+                        .dir = .stack,
+                        .fill_w = true,
+                        .fill_h = true,
+                        .role = .container,
+                    };
+                    _ = self.kernel.arena.upsertNode(
+                        COMPOSITOR_ROOT_NODE_ID,
+                        layout.ROOT_PARENT_ID,
+                        stage_style,
+                        "stage",
+                    ) catch |err| {
+                        if (emit_responses) {
+                            try self.pushError(cmd.header.seq, .kernel_error, COMPOSITOR_ROOT_NODE_ID);
+                            return 1;
+                        }
+                        return err;
+                    };
+                }
+
+                // Ensure the surface has a live root container mounted under the compositor stage root.
+                if (c.root_node_id != 0 and self.kernel.arena.findIndexById(c.root_node_id) == null) {
+                    const style: layout.NodeStyle = .{
+                        .pos_x = c.bounds[0],
+                        .pos_y = c.bounds[1],
+                        .width = @max(1.0, c.bounds[2]),
+                        .height = @max(1.0, c.bounds[3]),
+                        .position = .absolute,
+                        .role = .panel,
+                    };
+                    _ = self.kernel.arena.upsertNode(
+                        c.root_node_id,
+                        COMPOSITOR_ROOT_NODE_ID,
+                        style,
+                        title_buf[0..tlen],
+                    ) catch |err| {
+                        if (emit_responses) {
+                            try self.pushError(cmd.header.seq, .kernel_error, c.root_node_id);
+                            return 1;
+                        }
+                        return err;
+                    };
+                    self.kernel.layout_dirty = true;
+                }
+
+                if (self.focused_surface == 0 or (c.flags & SURFACE_FLAG_FOCUSED) != 0) {
+                    self.setFocusedSurfaceInternal(c.surface_id);
+                }
+
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slot]);
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 2;
+                }
+            },
+            .destroy_surface => {
+                const d = cmd.payload.destroy_surface;
+                const slot = self.findSurfaceIndex(d.surface_id) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .surface_not_found, d.surface_id);
+                        return 1;
+                    }
+                    return error.SurfaceNotFound;
+                };
+
+                const root_id = self.surfaces[slot].root_node_id;
+                if (root_id != 0) {
+                    _ = self.kernel.arena.removeSubtree(root_id);
+                    self.kernel.layout_dirty = true;
+                }
+                self.surfaces[slot] = .{};
+                assert(self.surface_count > 0);
+                self.surface_count -= 1;
+
+                if (self.focused_surface == d.surface_id) {
+                    self.promoteTopSurfaceFocus();
+                }
+
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 1;
+                }
+            },
+            .focus_surface => {
+                const f = cmd.payload.focus_surface;
+                const slot = self.findSurfaceIndex(f.surface_id) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .surface_not_found, f.surface_id);
+                        return 1;
+                    }
+                    return error.SurfaceNotFound;
+                };
+
+                self.surfaces[slot].z_layer = self.next_z_layer;
+                self.next_z_layer += 1;
+                self.setFocusedSurfaceInternal(f.surface_id);
+
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slot]);
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 2;
+                }
+            },
+            .attach_external_surface => {
+                const a = cmd.payload.attach_external_surface;
+                const kind = std.enums.fromInt(protocol.SurfaceKind, a.kind) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_enum, a.surface_id);
+                        return 1;
+                    }
+                    return error.InvalidEnum;
+                };
+                const slot = self.findSurfaceIndex(a.surface_id) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .surface_not_found, a.surface_id);
+                        return 1;
+                    }
+                    return error.SurfaceNotFound;
+                };
+
+                self.surfaces[slot].kind = kind;
+                self.surfaces[slot].external_handle = a.external_handle;
+                self.surfaces[slot].external_pid = a.external_pid;
+                self.surfaces[slot].tex_width = a.tex_width;
+                self.surfaces[slot].tex_height = a.tex_height;
+                self.surfaces[slot].flags |= a.flags;
+                self.kernel.layout_dirty = true;
+
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slot]);
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 2;
+                }
+            },
+            .forward_input => {
+                const fi = cmd.payload.forward_input;
+                _ = std.enums.fromInt(protocol.InputKind, fi.input_kind) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_enum, fi.surface_id);
+                        return 1;
+                    }
+                    return error.InvalidEnum;
+                };
+                const target_id = if (fi.surface_id != 0) fi.surface_id else self.focused_surface;
+                const slot = self.findSurfaceIndex(target_id) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .surface_not_found, target_id);
+                        return 1;
+                    }
+                    return error.SurfaceNotFound;
+                };
+
+                const s = &self.surfaces[slot];
+                const local_x = fi.x - s.bounds[0];
+                const local_y = fi.y - s.bounds[1];
+
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    var txt: [52]u8 = @splat(0);
+                    const tlen: u8 = @intCast(@min(@as(usize, fi.text_len), fi.text.len));
+                    if (tlen > 0) @memcpy(txt[0..tlen], fi.text[0..tlen]);
+
+                    var resp: protocol.Response = .{
+                        .header = .{
+                            .kind = @intFromEnum(protocol.ResponseKind.input_forwarded),
+                            .seq = cmd.header.seq,
+                        },
+                        .payload = .{ .input_forwarded = .{
+                            .external_handle = s.external_handle,
+                            .surface_id = s.surface_id,
+                            .key_code = fi.key_code,
+                            .local_x = local_x,
+                            .local_y = local_y,
+                            .delta_x = fi.delta_x,
+                            .delta_y = fi.delta_y,
+                            .input_kind = fi.input_kind,
+                            .button_or_mods = fi.button_or_mods,
+                            .text_len = tlen,
+                            .text = txt,
+                        } },
+                    };
+                    resp.finalize();
+                    try self.outbox.push(resp);
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 2;
+                }
+            },
+            .query_tree => {
+                const q = cmd.payload.query_tree;
+                if (self.kernel.layout_dirty) {
+                    self.kernel.arena.computeLayout(
+                        @floatFromInt(self.kernel.viewport_w),
+                        @floatFromInt(self.kernel.viewport_h),
+                    );
+                    self.kernel.layout_dirty = false;
+                }
+
+                if (emit_responses) {
+                    const avail = self.outbox.available();
+                    if (avail == 0) return error.RingFull;
+                    const max_emit: u32 = if (q.max_results == 0)
+                        (if (avail > 1) avail - 1 else 0)
+                    else
+                        @min(q.max_results, if (avail > 1) avail - 1 else 0);
+
+                    var matched: u32 = 0;
+                    var sent: u32 = 0;
+                    var i: u32 = 0;
+                    while (i < layout.MAX_NODES) : (i += 1) {
+                        const node = &self.kernel.arena.nodes[i];
+                        if (!node.alive or node.id == COMPOSITOR_ROOT_NODE_ID) continue;
+
+                        const surf_id = self.findSurfaceForNode(node.id);
+                        if (q.surface_id != 0 and surf_id != q.surface_id) continue;
+                        if (q.role_filter != 0xFF and @intFromEnum(node.style.role) != q.role_filter) continue;
+
+                        if (matched < q.cursor_offset) {
+                            matched += 1;
+                            continue;
+                        }
+                        if (sent >= max_emit) break;
+
+                        var flags: u8 = 0;
+                        if (node.style.focusable) flags |= NODE_INFO_FLAG_FOCUSABLE;
+                        if (node.style.checked) flags |= NODE_INFO_FLAG_CHECKED;
+                        if (self.focused_node == node.id) flags |= NODE_INFO_FLAG_FOCUSED;
+
+                        const parent_id: u32 = if (node.parent_idx == layout.INVALID_INDEX)
+                            layout.ROOT_PARENT_ID
+                        else
+                            self.kernel.arena.nodes[node.parent_idx].id;
+
+                        var lbl: [32]u8 = @splat(0);
+                        const sl = node.labelSlice();
+                        const sl_len: u8 = @intCast(@min(sl.len, lbl.len));
+                        if (sl_len > 0) @memcpy(lbl[0..sl_len], sl[0..sl_len]);
+
+                        var resp: protocol.Response = .{
+                            .header = .{
+                                .kind = @intFromEnum(protocol.ResponseKind.node_info),
+                                .seq = cmd.header.seq,
+                            },
+                            .payload = .{ .node_info = .{
+                                .node_id = node.id,
+                                .parent_id = parent_id,
+                                .surface_id = surf_id,
+                                .role = @intFromEnum(node.style.role),
+                                .flags = flags,
+                                .label_len = sl_len,
+                                .rect = node.presentedRect(),
+                                .label = lbl,
+                            } },
+                        };
+                        resp.finalize();
+                        try self.outbox.push(resp);
+                        emitted += 1;
+                        sent += 1;
+                        matched += 1;
+                    }
+
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 1;
+                }
+            },
+            .invoke_node => {
+                const inv = cmd.payload.invoke_node;
+                const action = std.enums.fromInt(protocol.ActionKind, inv.action) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_enum, inv.node_id);
+                        return 1;
+                    }
+                    return error.InvalidEnum;
+                };
+                const idx = self.kernel.arena.findIndexById(inv.node_id) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .node_not_found, inv.node_id);
+                        return 1;
+                    }
+                    return error.NodeNotFound;
+                };
+
+                const node = &self.kernel.arena.nodes[idx];
+                const surf_id = self.findSurfaceForNode(node.id);
+
+                switch (action) {
+                    .click => {
+                        if (node.style.focusable) self.focused_node = node.id;
+                    },
+                    .toggle => {
+                        node.style.checked = !node.style.checked;
+                        self.kernel.layout_dirty = true;
+                    },
+                    .focus => {
+                        self.focused_node = node.id;
+                        if (surf_id != 0) self.setFocusedSurfaceInternal(surf_id);
+                    },
+                    .set_value => {
+                        self.kernel.layout_dirty = true;
+                    },
+                    .scroll => {
+                        self.kernel.layout_dirty = true;
+                    },
+                }
+
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    var txt: [63]u8 = @splat(0);
+                    const tlen: u8 = @intCast(@min(@as(usize, inv.text_len), txt.len));
+                    if (tlen > 0) @memcpy(txt[0..tlen], inv.text[0..tlen]);
+
+                    var ev: protocol.Response = .{
+                        .header = .{
+                            .kind = @intFromEnum(protocol.ResponseKind.action_event),
+                            .seq = cmd.header.seq,
+                        },
+                        .payload = .{ .action_event = .{
+                            .node_id = node.id,
+                            .surface_id = surf_id,
+                            .action = inv.action,
+                            .checked = if (node.style.checked) 1 else 0,
+                            .value_f32 = inv.value_f32,
+                            .value_i32 = inv.value_i32,
+                            .text_len = tlen,
+                            .text = txt,
+                        } },
+                    };
+                    ev.finalize();
+                    try self.outbox.push(ev);
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 2;
+                }
+            },
+            .set_surface_bounds => {
+                const sb = cmd.payload.set_surface_bounds;
+                const slot = self.findSurfaceIndex(sb.surface_id) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .surface_not_found, sb.surface_id);
+                        return 1;
+                    }
+                    return error.SurfaceNotFound;
+                };
+                if (!std.math.isFinite(sb.bounds[0]) or !std.math.isFinite(sb.bounds[1]) or
+                    !std.math.isFinite(sb.bounds[2]) or !std.math.isFinite(sb.bounds[3]) or
+                    sb.bounds[2] <= 0.0 or sb.bounds[3] <= 0.0)
+                {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, sb.surface_id);
+                        return 1;
+                    }
+                    return error.InvalidBounds;
+                }
+                self.applySurfaceBounds(slot, sb.bounds);
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slot]);
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 2;
+                }
+            },
+            .tile_surfaces => {
+                const ts = cmd.payload.tile_surfaces;
+                const mode = std.enums.fromInt(protocol.TileMode, ts.mode) orelse {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_enum, ts.mode);
+                        return 1;
+                    }
+                    return error.InvalidEnum;
+                };
+                const rx: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[0] else 0.0;
+                const ry: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[1] else 0.0;
+                const rw: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[2] else @floatFromInt(self.kernel.viewport_w);
+                const rh: f32 = if (ts.region[2] > 0.0 and ts.region[3] > 0.0) ts.region[3] else @floatFromInt(self.kernel.viewport_h);
+                const pad: f32 = @max(0.0, ts.padding);
+                const gap: f32 = @max(0.0, ts.gap);
+                const ratio: f32 = std.math.clamp(ts.master_ratio, 0.2, 0.8);
+
+                // Collect visible surface slots in deterministic order (focused surface first for master_stack).
+                var slots: [MAX_SURFACES]u32 = undefined;
+                var n: u32 = 0;
+                if (mode == .master_stack and self.focused_surface != 0) {
+                    if (self.findSurfaceIndex(self.focused_surface)) |fslot| {
+                        if ((self.surfaces[fslot].flags & SURFACE_FLAG_VISIBLE) != 0) {
+                            slots[n] = fslot;
+                            n += 1;
+                        }
+                    }
+                }
+                var si: u32 = 0;
+                while (si < MAX_SURFACES) : (si += 1) {
+                    if (!self.surfaces[si].alive or (self.surfaces[si].flags & SURFACE_FLAG_VISIBLE) == 0) continue;
+                    if (mode == .master_stack and n > 0 and slots[0] == si) continue;
+                    slots[n] = si;
+                    n += 1;
+                }
+
+                const ix = rx + pad;
+                const iy = ry + pad;
+                const iw = @max(1.0, rw - pad * 2.0);
+                const ih = @max(1.0, rh - pad * 2.0);
+
+                if (n == 1) {
+                    self.applySurfaceBounds(slots[0], .{ ix, iy, iw, ih });
+                } else if (n > 1) {
+                    switch (mode) {
+                        .horizontal_split => {
+                            const total_gap = gap * @as(f32, @floatFromInt(n - 1));
+                            const cell_w = @max(1.0, (iw - total_gap) / @as(f32, @floatFromInt(n)));
+                            var k: u32 = 0;
+                            while (k < n) : (k += 1) {
+                                const cx = ix + @as(f32, @floatFromInt(k)) * (cell_w + gap);
+                                self.applySurfaceBounds(slots[k], .{ cx, iy, cell_w, ih });
+                            }
+                        },
+                        .vertical_split => {
+                            const total_gap = gap * @as(f32, @floatFromInt(n - 1));
+                            const cell_h = @max(1.0, (ih - total_gap) / @as(f32, @floatFromInt(n)));
+                            var k: u32 = 0;
+                            while (k < n) : (k += 1) {
+                                const cy = iy + @as(f32, @floatFromInt(k)) * (cell_h + gap);
+                                self.applySurfaceBounds(slots[k], .{ ix, cy, iw, cell_h });
+                            }
+                        },
+                        .master_stack => {
+                            const master_w = @max(1.0, (iw - gap) * ratio);
+                            const stack_w = @max(1.0, iw - gap - master_w);
+                            const stack_n = n - 1;
+                            const stack_gap = gap * @as(f32, @floatFromInt(stack_n - 1));
+                            const cell_h = @max(1.0, (ih - stack_gap) / @as(f32, @floatFromInt(stack_n)));
+                            self.applySurfaceBounds(slots[0], .{ ix, iy, master_w, ih });
+                            var k: u32 = 1;
+                            while (k < n) : (k += 1) {
+                                const cy = iy + @as(f32, @floatFromInt(k - 1)) * (cell_h + gap);
+                                self.applySurfaceBounds(slots[k], .{ ix + master_w + gap, cy, stack_w, cell_h });
+                            }
+                        },
+                        .grid => {
+                            var cols: u32 = 1;
+                            while (cols * cols < n) : (cols += 1) {}
+                            const rows: u32 = (n + cols - 1) / cols;
+                            const cell_w = @max(1.0, (iw - gap * @as(f32, @floatFromInt(cols - 1))) / @as(f32, @floatFromInt(cols)));
+                            const cell_h = @max(1.0, (ih - gap * @as(f32, @floatFromInt(rows - 1))) / @as(f32, @floatFromInt(rows)));
+                            var k: u32 = 0;
+                            while (k < n) : (k += 1) {
+                                const c_idx = k % cols;
+                                const r_idx = k / cols;
+                                const cx = ix + @as(f32, @floatFromInt(c_idx)) * (cell_w + gap);
+                                const cy = iy + @as(f32, @floatFromInt(r_idx)) * (cell_h + gap);
+                                self.applySurfaceBounds(slots[k], .{ cx, cy, cell_w, cell_h });
+                            }
+                        },
+                    }
+                }
+
+                if (record_history) self.recordCommand(cmd);
+                if (emit_responses) {
+                    var k: u32 = 0;
+                    while (k < n) : (k += 1) {
+                        if (self.outbox.available() > 1) {
+                            try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slots[k]]);
+                            emitted += 1;
+                        }
+                    }
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 1;
+                }
+            },
+            .replay_seek => {
+                const target = cmd.payload.replay_seek.target_len;
+                if (target > self.history_len) {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .out_of_range, target);
+                        return 1;
+                    }
+                    return error.OutOfRange;
+                }
+                _ = try self.seekToCommand(target);
+                if (emit_responses) {
+                    try self.pushAck(cmd.header.seq);
+                    emitted += 1;
+                }
+            },
+        }
+
+        return emitted;
+    }
+
+    fn recordCommand(self: *EtchCompositor, cmd: *const protocol.Command) void {
+        if (self.history_len < MAX_HISTORY) {
+            self.history[self.history_len] = cmd.*;
+            self.history_len += 1;
+        }
+    }
+
+    fn findSurfaceIndex(self: *const EtchCompositor, surface_id: u32) ?u32 {
+        var i: u32 = 0;
+        while (i < MAX_SURFACES) : (i += 1) {
+            if (self.surfaces[i].alive and self.surfaces[i].surface_id == surface_id) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    fn findFreeSurfaceSlot(self: *const EtchCompositor) ?u32 {
+        var i: u32 = 0;
+        while (i < MAX_SURFACES) : (i += 1) {
+            if (!self.surfaces[i].alive) return i;
+        }
+        return null;
+    }
+
+    fn applySurfaceBounds(self: *EtchCompositor, slot: u32, bounds: [4]f32) void {
+        assert(slot < MAX_SURFACES);
+        self.surfaces[slot].bounds = bounds;
+        const root_id = self.surfaces[slot].root_node_id;
+        if (root_id != 0) {
+            if (self.kernel.arena.findIndexById(root_id)) |idx| {
+                self.kernel.arena.nodes[idx].style.pos_x = bounds[0];
+                self.kernel.arena.nodes[idx].style.pos_y = bounds[1];
+                self.kernel.arena.nodes[idx].style.width = @max(1.0, bounds[2]);
+                self.kernel.arena.nodes[idx].style.height = @max(1.0, bounds[3]);
+            }
+        }
+        self.kernel.layout_dirty = true;
+    }
+
+    fn setFocusedSurfaceInternal(self: *EtchCompositor, surface_id: u32) void {
+        var found_root: u32 = 0;
+        for (&self.surfaces) |*s| {
+            if (!s.alive) continue;
+            if (s.surface_id == surface_id) {
+                s.flags |= SURFACE_FLAG_FOCUSED;
+                found_root = s.root_node_id;
+            } else {
+                s.flags &= ~SURFACE_FLAG_FOCUSED;
+            }
+        }
+        self.focused_surface = surface_id;
+        if (self.focused_node == 0 and found_root != 0) {
+            self.focused_node = found_root;
+        }
+    }
+
+    fn promoteTopSurfaceFocus(self: *EtchCompositor) void {
+        var best_id: u32 = 0;
+        var best_z: i32 = std.math.minInt(i32);
+        for (&self.surfaces) |*s| {
+            if (!s.alive) continue;
+            if (s.z_layer >= best_z) {
+                best_z = s.z_layer;
+                best_id = s.surface_id;
+            }
+        }
+        self.focused_node = 0;
+        if (best_id != 0) {
+            self.setFocusedSurfaceInternal(best_id);
+        } else {
+            self.focused_surface = 0;
+        }
+    }
+
+    /// Resolves which surface owns `node_id` by iteratively walking parent links (bounded by MAX_DEPTH).
+    pub fn findSurfaceForNode(self: *const EtchCompositor, node_id: u32) u32 {
+        var idx = self.kernel.arena.findIndexById(node_id) orelse return 0;
+        var depth: u32 = 0;
+        while (depth < layout.MAX_DEPTH) : (depth += 1) {
+            const node = &self.kernel.arena.nodes[idx];
+            if (!node.alive) return 0;
+            for (&self.surfaces) |*s| {
+                if (s.alive and s.root_node_id != 0 and s.root_node_id == node.id) {
+                    return s.surface_id;
+                }
+            }
+            if (node.parent_idx == layout.INVALID_INDEX) return 0;
+            idx = node.parent_idx;
+        }
+        return 0;
+    }
+
+    fn pushAck(self: *EtchCompositor, seq: u32) !void {
+        var resp: protocol.Response = .{
+            .header = .{
+                .kind = @intFromEnum(protocol.ResponseKind.ack),
+                .seq = seq,
+            },
+            .payload = .{ .ack = .{
+                .state_hash = self.stateHash64(),
+                .frame_index = self.kernel.frame_index,
+                .surface_count = self.surface_count,
+                .node_count = self.kernel.arena.node_count,
+                .history_len = self.history_len,
+                .focused_surface = self.focused_surface,
+                .focused_node = self.focused_node,
+            } },
+        };
+        resp.finalize();
+        try self.outbox.push(resp);
+    }
+
+    fn pushError(self: *EtchCompositor, seq: u32, code: protocol.ErrorCode, detail_id: u32) !void {
+        var resp: protocol.Response = .{
+            .header = .{
+                .kind = @intFromEnum(protocol.ResponseKind.err),
+                .seq = seq,
+            },
+            .payload = .{ .err = .{
+                .code = @intFromEnum(code),
+                .detail_id = detail_id,
+            } },
+        };
+        resp.finalize();
+        try self.outbox.push(resp);
+    }
+
+    fn pushSurfaceInfo(self: *EtchCompositor, seq: u32, s: *const Surface) !void {
+        var resp: protocol.Response = .{
+            .header = .{
+                .kind = @intFromEnum(protocol.ResponseKind.surface_info),
+                .seq = seq,
+            },
+            .payload = .{ .surface_info = .{
+                .surface_id = s.surface_id,
+                .root_node_id = s.root_node_id,
+                .z_layer = s.z_layer,
+                .flags = s.flags,
+                .bounds = s.bounds,
+                .title_len = s.title_len,
+                .title = s.title,
+                .external_handle = s.external_handle,
+                .external_pid = s.external_pid,
+                .tex_width = s.tex_width,
+                .tex_height = s.tex_height,
+                .kind = @intFromEnum(s.kind),
+            } },
+        };
+        resp.finalize();
+        try self.outbox.push(resp);
+    }
+
+    /// Computes a deterministic 64-bit FNV-1a hash over all semantic compositor and layout state.
+    pub fn stateHash64(self: *const EtchCompositor) u64 {
+        var h: u64 = 14695981039346656037;
+        hashU32(&h, self.kernel.viewport_w);
+        hashU32(&h, self.kernel.viewport_h);
+        hashU64(&h, self.kernel.frame_index);
+        hashU64(&h, self.kernel.clock_ns);
+        hashU32(&h, self.surface_count);
+        hashU32(&h, self.focused_surface);
+        hashU32(&h, self.focused_node);
+
+        for (&self.surfaces) |*s| {
+            if (!s.alive) continue;
+            hashU32(&h, s.surface_id);
+            hashU32(&h, s.root_node_id);
+            hashU32(&h, @bitCast(s.z_layer));
+            hashU32(&h, s.flags);
+            hashU32(&h, @intFromEnum(s.kind));
+            hashU64(&h, s.external_handle);
+            hashU32(&h, s.external_pid);
+            hashU32(&h, s.tex_width);
+            hashU32(&h, s.tex_height);
+            for (s.bounds) |b| hashU32(&h, @bitCast(b));
+            hashBytes(&h, s.titleSlice());
+        }
+
+        var i: u32 = 0;
+        while (i < layout.MAX_NODES) : (i += 1) {
+            const node = &self.kernel.arena.nodes[i];
+            if (!node.alive) continue;
+            hashU32(&h, node.id);
+            hashU32(&h, node.parent_idx);
+            hashU32(&h, @intFromEnum(node.style.role));
+            hashU32(&h, @as(u32, if (node.style.focusable) 1 else 0) |
+                (@as(u32, if (node.style.checked) 2 else 0)));
+            for (node.presentedRect()) |v| hashU32(&h, @bitCast(v));
+            hashBytes(&h, node.labelSlice());
+        }
+
+        return h;
+    }
+
+    /// Writes the full semantic compositor snapshot (surfaces, focus, state hash, and nodes) as JSON.
+    pub fn writeSemanticJson(self: *const EtchCompositor, writer: anytype) !void {
+        try writer.print(
+            "{{\"protocol\":\"etch\",\"version\":{d},\"frame\":{d},\"state_hash\":\"{x:0>16}\",\"focused_surface\":{d},\"focused_node\":{d},\"surfaces\":[",
+            .{
+                protocol.WIRE_VERSION,
+                self.kernel.frame_index,
+                self.stateHash64(),
+                self.focused_surface,
+                self.focused_node,
+            },
+        );
+        var surf_written: u32 = 0;
+        for (&self.surfaces) |*s| {
+            if (!s.alive) continue;
+            if (surf_written > 0) try writer.writeByte(',');
+            try writer.print(
+                "{{\"id\":{d},\"root\":{d},\"z\":{d},\"kind\":\"{s}\",\"external_handle\":{d},\"external_pid\":{d},\"focused\":{},\"title\":\"{s}\",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                .{
+                    s.surface_id,
+                    s.root_node_id,
+                    s.z_layer,
+                    s.kind.name(),
+                    s.external_handle,
+                    s.external_pid,
+                    (s.flags & SURFACE_FLAG_FOCUSED) != 0,
+                    s.titleSlice(),
+                    s.bounds[0],
+                    s.bounds[1],
+                    s.bounds[2],
+                    s.bounds[3],
+                },
+            );
+            surf_written += 1;
+        }
+        try writer.writeAll("],\"nodes\":[");
+        var node_written: u32 = 0;
+        var i: u32 = 0;
+        while (i < layout.MAX_NODES) : (i += 1) {
+            const node = &self.kernel.arena.nodes[i];
+            if (!node.alive or node.id == COMPOSITOR_ROOT_NODE_ID) continue;
+            if (node_written > 0) try writer.writeByte(',');
+            const r = node.presentedRect();
+            const surf_id = self.findSurfaceForNode(node.id);
+            try writer.print(
+                "{{\"id\":{d},\"surface\":{d},\"role\":\"{s}\",\"label\":\"{s}\",\"focusable\":{},\"checked\":{},\"focused\":{},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                .{
+                    node.id,
+                    surf_id,
+                    node.style.role.name(),
+                    node.labelSlice(),
+                    node.style.focusable,
+                    node.style.checked,
+                    self.focused_node == node.id,
+                    r[0],
+                    r[1],
+                    r[2],
+                    r[3],
+                },
+            );
+            node_written += 1;
+        }
+        try writer.writeAll("]}");
+    }
+};
+
+fn hashBytes(h: *u64, bytes: []const u8) void {
+    for (bytes) |b| {
+        h.* ^= b;
+        h.* *%= 1099511628211;
+    }
+}
+
+fn hashU32(h: *u64, v: u32) void {
+    hashBytes(h, std.mem.asBytes(&v));
+}
+
+fn hashU64(h: *u64, v: u64) void {
+    hashBytes(h, std.mem.asBytes(&v));
+}
+
+fn makeCreateSurface(seq: u32, surface_id: u32, root_node_id: u32, title: []const u8) protocol.Command {
+    var title_buf: [31]u8 = @splat(0);
+    const tlen: u8 = @intCast(@min(title.len, title_buf.len));
+    if (tlen > 0) @memcpy(title_buf[0..tlen], title[0..tlen]);
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = seq },
+        .payload = .{ .create_surface = .{
+            .surface_id = surface_id,
+            .root_node_id = root_node_id,
+            .bounds = .{ 20, 20, 400, 300 },
+            .title_len = tlen,
+            .title = title_buf,
+        } },
+    };
+    cmd.finalize();
+    return cmd;
+}
+
+fn makeUpsertSwitch(seq: u32, node_id: u32, parent_id: u32, label: []const u8) protocol.Command {
+    var lbl: [7]u8 = @splat(0);
+    const llen: u8 = @intCast(@min(label.len, lbl.len));
+    if (llen > 0) @memcpy(lbl[0..llen], label[0..llen]);
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+        .payload = .{ .upsert_node = .{
+            .node_id = node_id,
+            .parent_id = parent_id,
+            .width = 64,
+            .height = 32,
+            .pos_x = 12,
+            .pos_y = 12,
+            .padding = 0,
+            .gap = 0,
+            .radius = 8,
+            .border_width = 1,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = .{ 0.2, 0.2, 0.25, 1.0 },
+            .border_rgba = .{ 0.4, 0.4, 0.5, 1.0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = @intFromEnum(layout.LayoutDir.stack),
+            .align_items = @intFromEnum(layout.Align.start),
+            .position_mode = @intFromEnum(layout.PositionMode.relative),
+            .role = @intFromEnum(layout.Role.switch_ctrl),
+            .flags = protocol.Command.FLAG_FOCUSABLE,
+            .label_len = llen,
+            .label = lbl,
+        } },
+    };
+    cmd.finalize();
+    return cmd;
+}
+
+test "etch compositor multi-surface lifecycle, semantic query_tree, and invoke_node" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    // 1. Create two surfaces.
+    const s1 = makeCreateSurface(1, 10, 100, "inspector");
+    try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&s1));
+    _ = comp.popResponse(); // surface_info
+    const ack1 = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), ack1.payload.ack.surface_count);
+    try std.testing.expectEqual(@as(u32, 10), ack1.payload.ack.focused_surface);
+
+    const s2 = makeCreateSurface(2, 20, 200, "console");
+    try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&s2));
+    _ = comp.popResponse();
+    _ = comp.popResponse();
+
+    // 2. Add a switch node under surface 10.
+    const sw = makeUpsertSwitch(3, 101, 100, "dark");
+    _ = try comp.dispatch(&sw);
+    _ = comp.popResponse();
+
+    // 3. Focus surface 20 and verify z-layer promotion.
+    var focus_cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.focus_surface), .seq = 4 },
+        .payload = .{ .focus_surface = .{ .surface_id = 20 } },
+    };
+    focus_cmd.finalize();
+    try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&focus_cmd));
+    const sinfo = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), sinfo.header.kind);
+    try std.testing.expectEqual(@as(u32, 20), sinfo.payload.surface_info.surface_id);
+    const ack_focus = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 20), ack_focus.payload.ack.focused_surface);
+
+    // 4. Agent queries semantic tree filtered to surface 10 and role switch_ctrl.
+    var q_cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = 5 },
+        .payload = .{ .query_tree = .{
+            .surface_id = 10,
+            .role_filter = @intFromEnum(layout.Role.switch_ctrl),
+        } },
+    };
+    q_cmd.finalize();
+    const q_emitted = try comp.dispatch(&q_cmd);
+    try std.testing.expectEqual(@as(u32, 2), q_emitted); // 1 node_info + 1 ack
+    const ninfo = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.node_info), ninfo.header.kind);
+    try std.testing.expectEqual(@as(u32, 101), ninfo.payload.node_info.node_id);
+    try std.testing.expectEqual(@as(u32, 10), ninfo.payload.node_info.surface_id);
+    try std.testing.expectEqual(@as(u8, 0), ninfo.payload.node_info.flags & NODE_INFO_FLAG_CHECKED);
+    _ = comp.popResponse(); // ack
+
+    // 5. Agent invokes semantic toggle on node 101 without pixel hit-testing.
+    var inv_cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 6 },
+        .payload = .{ .invoke_node = .{
+            .node_id = 101,
+            .action = @intFromEnum(protocol.ActionKind.toggle),
+        } },
+    };
+    inv_cmd.finalize();
+    try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&inv_cmd));
+    const aev = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.action_event), aev.header.kind);
+    try std.testing.expectEqual(@as(u8, 1), aev.payload.action_event.checked);
+    _ = comp.popResponse(); // ack
+
+    // 6. Destroy surface 20 and verify focus falls back to surface 10.
+    var destroy_cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.destroy_surface), .seq = 7 },
+        .payload = .{ .destroy_surface = .{ .surface_id = 20 } },
+    };
+    destroy_cmd.finalize();
+    _ = try comp.dispatch(&destroy_cmd);
+    const ack_destroy = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), ack_destroy.payload.ack.surface_count);
+    try std.testing.expectEqual(@as(u32, 10), ack_destroy.payload.ack.focused_surface);
+}
+
+test "etch external surface attachment and surface-local input forwarding" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1440, 900);
+
+    // Create a surface positioned at (100, 50) for an embedded foreign app (e.g. webview/electron).
+    var title: [31]u8 = @splat(0);
+    @memcpy(title[0..7], "webview");
+    var s_cmd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 30,
+            .root_node_id = 300,
+            .bounds = .{ 100, 50, 800, 600 },
+            .title_len = 7,
+            .title = title,
+        } },
+    };
+    s_cmd.finalize();
+    _ = try comp.dispatch(&s_cmd);
+    comp.outbox.clear();
+
+    // Attach external GPU texture handle + owning PID.
+    var attach: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.attach_external_surface), .seq = 2 },
+        .payload = .{ .attach_external_surface = .{
+            .surface_id = 30,
+            .kind = @intFromEnum(protocol.SurfaceKind.external_texture),
+            .external_handle = 0x1050_FACE_CAFE,
+            .external_pid = 4242,
+            .tex_width = 1600,
+            .tex_height = 1200,
+        } },
+    };
+    attach.finalize();
+    try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&attach));
+    const sinfo = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), sinfo.header.kind);
+    try std.testing.expectEqual(@as(u64, 0x1050_FACE_CAFE), sinfo.payload.surface_info.external_handle);
+    try std.testing.expectEqual(@as(u32, 4242), sinfo.payload.surface_info.external_pid);
+    try std.testing.expectEqual(@intFromEnum(protocol.SurfaceKind.external_texture), sinfo.payload.surface_info.kind);
+    _ = comp.popResponse(); // ack
+
+    // Forward global pointer click at (145, 90) -> must translate to surface-local (45, 40).
+    var fwd: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = 3 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 30,
+            .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+            .button_or_mods = 1,
+            .x = 145.0,
+            .y = 90.0,
+        } },
+    };
+    fwd.finalize();
+    try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&fwd));
+    const ev = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.input_forwarded), ev.header.kind);
+    try std.testing.expectEqual(@as(u64, 0x1050_FACE_CAFE), ev.payload.input_forwarded.external_handle);
+    try std.testing.expectEqual(@as(f32, 45.0), ev.payload.input_forwarded.local_x);
+    try std.testing.expectEqual(@as(f32, 40.0), ev.payload.input_forwarded.local_y);
+    _ = comp.popResponse(); // ack
+}
+
+test "etch DST: replay_seek produces bit-exact zero-diff stateHash64 across rewind and forward seek" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(800, 600);
+
+    var prng = std.Random.DefaultPrng.init(0xE7C4_0001);
+    const rng = prng.random();
+
+    // Create base surface + 4 toggleable switches.
+    const s1 = makeCreateSurface(1, 1, 10, "workspace");
+    _ = try comp.dispatch(&s1);
+    comp.outbox.clear();
+
+    var id: u32 = 11;
+    while (id <= 14) : (id += 1) {
+        const sw = makeUpsertSwitch(id, id, 10, "ctrl");
+        _ = try comp.dispatch(&sw);
+        comp.outbox.clear();
+    }
+
+    // Run 40 deterministic random semantic operations and snapshot stateHash64 after every step.
+    var hashes: [64]u64 = @splat(0);
+    var step_idx: u32 = 0;
+    while (step_idx < 40) : (step_idx += 1) {
+        const op_pick = rng.uintLessThan(u8, 3);
+        if (op_pick == 0) {
+            var inv: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 100 + step_idx },
+                .payload = .{ .invoke_node = .{
+                    .node_id = 11 + rng.uintLessThan(u32, 4),
+                    .action = @intFromEnum(protocol.ActionKind.toggle),
+                } },
+            };
+            inv.finalize();
+            _ = try comp.dispatch(&inv);
+        } else if (op_pick == 1) {
+            var inv: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 100 + step_idx },
+                .payload = .{ .invoke_node = .{
+                    .node_id = 11 + rng.uintLessThan(u32, 4),
+                    .action = @intFromEnum(protocol.ActionKind.focus),
+                } },
+            };
+            inv.finalize();
+            _ = try comp.dispatch(&inv);
+        } else {
+            var commit: protocol.Command = .{
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.commit_frame), .seq = 100 + step_idx },
+                .payload = .{ .commit = .{ .dt_ns = 16_666_667 } },
+            };
+            commit.finalize();
+            _ = try comp.dispatch(&commit);
+        }
+        comp.outbox.clear();
+        hashes[step_idx] = comp.stateHash64();
+    }
+
+    const total_history = comp.history_len;
+    try std.testing.expectEqual(@as(u32, 45), total_history);
+
+    // Seek backward and forward via replay_seek wire commands and assert bit-exact stateHash64.
+    const checkpoints = [_]u32{ 5, 17, 32, 45, 10, 45 };
+    for (checkpoints, 0..) |target, ci| {
+        var seek_cmd: protocol.Command = .{
+            .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = 500 + @as(u32, @intCast(ci)) },
+            .payload = .{ .replay_seek = .{ .target_len = target } },
+        };
+        seek_cmd.finalize();
+        try std.testing.expectEqual(@as(u32, 1), try comp.dispatch(&seek_cmd));
+        const ack = comp.popResponse() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), ack.header.kind);
+        if (target > 5) {
+            try std.testing.expectEqual(hashes[target - 6], ack.payload.ack.state_hash);
+        }
+    }
+}
+
+test "etch set_surface_bounds and tile_surfaces arrange native and external surfaces deterministically" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1200, 800);
+
+    const s1 = makeCreateSurface(1, 1, 10, "editor");
+    const s2 = makeCreateSurface(2, 2, 20, "terminal");
+    const s3 = makeCreateSurface(3, 3, 30, "browser");
+    _ = try comp.dispatch(&s1);
+    _ = try comp.dispatch(&s2);
+    _ = try comp.dispatch(&s3);
+    comp.outbox.clear();
+
+    // Explicit move/resize on surface 2.
+    var mv: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_surface_bounds), .seq = 4 },
+        .payload = .{ .set_surface_bounds = .{
+            .surface_id = 2,
+            .bounds = .{ 100, 80, 500, 400 },
+        } },
+    };
+    mv.finalize();
+    try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&mv));
+    const mv_info = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(f32, 100.0), mv_info.payload.surface_info.bounds[0]);
+    try std.testing.expectEqual(@as(f32, 500.0), mv_info.payload.surface_info.bounds[2]);
+    _ = comp.popResponse(); // ack
+
+    // Tile in master_stack mode (focused surface 1 gets 60% left, 2 & 3 stack on right).
+    var tile_ms: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = 5 },
+        .payload = .{ .tile_surfaces = .{
+            .mode = @intFromEnum(protocol.TileMode.master_stack),
+            .padding = 20.0,
+            .gap = 20.0,
+            .master_ratio = 0.6,
+        } },
+    };
+    tile_ms.finalize();
+    try std.testing.expectEqual(@as(u32, 4), try comp.dispatch(&tile_ms)); // 3 surface_info + 1 ack
+    comp.outbox.clear();
+
+    const idx1 = comp.findSurfaceIndex(1).?;
+    const idx2 = comp.findSurfaceIndex(2).?;
+    const idx3 = comp.findSurfaceIndex(3).?;
+    try std.testing.expectEqual(@as(f32, 20.0), comp.surfaces[idx1].bounds[0]);
+    try std.testing.expectEqual(@as(f32, 760.0), comp.surfaces[idx1].bounds[3]);
+    try std.testing.expect(comp.surfaces[idx2].bounds[0] > comp.surfaces[idx1].bounds[0] + comp.surfaces[idx1].bounds[2]);
+    try std.testing.expect(comp.surfaces[idx3].bounds[1] > comp.surfaces[idx2].bounds[1] + comp.surfaces[idx2].bounds[3]);
+    const hash_ms = comp.stateHash64();
+
+    // Tile in grid mode and verify replay_seek back to master_stack matches bit-for-bit.
+    var tile_grid: protocol.Command = .{
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = 6 },
+        .payload = .{ .tile_surfaces = .{
+            .mode = @intFromEnum(protocol.TileMode.grid),
+            .padding = 16.0,
+            .gap = 16.0,
+        } },
+    };
+    tile_grid.finalize();
+    _ = try comp.dispatch(&tile_grid);
+    comp.outbox.clear();
+    try std.testing.expect(comp.stateHash64() != hash_ms);
+
+    const rewound = try comp.seekToCommand(5);
+    try std.testing.expectEqual(hash_ms, rewound);
+}

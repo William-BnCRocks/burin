@@ -15,12 +15,13 @@ const ui_verifier = @import("ui_verifier.zig");
 const games3d = @import("games3d.zig");
 const apps_classic = @import("apps_classic.zig");
 const apps_studio = @import("apps_studio.zig");
+const apps_etch = @import("apps_etch.zig");
 
 const MAX_WASM_W: u32 = 960;
 const MAX_WASM_H: u32 = 540;
 const MAX_WASM_INSTANCES: u32 = 2048;
 
-// 13 distinct studio apps & 3D games (Modes 0..12).
+// 11 distinct studio apps & 3D games (Modes 0..10).
 pub const MODE_ATELIER: u32 = 0;
 pub const MODE_ATELIER_LAB: u32 = 1;
 pub const MODE_APEX: u32 = 2;
@@ -34,7 +35,8 @@ pub const MODE_PHANTASM: u32 = 9;
 pub const MODE_AETHER_BALL: u32 = 10;
 pub const MODE_PIXEL_CHASE: u32 = 11;
 pub const MODE_SANCTUM_FPS: u32 = 12;
-pub const MODE_COUNT: u32 = 13;
+pub const MODE_ETCH: u32 = 13;
+pub const MODE_COUNT: u32 = 14;
 
 // Real unified connected 2D Hookean spring-cloth bio-network (Mycelium):
 // 120 x 68 = 8,160 real 4-neighbor coupled nodes & 16,132 real spring edges.
@@ -48,6 +50,9 @@ var g_kernel: kernel_mod.Kernel = undefined;
 var g_pixels: [MAX_WASM_W * MAX_WASM_H * 4]u8 = undefined;
 var g_scratch: [MAX_WASM_W * MAX_WASM_H * 4]u8 = undefined;
 var g_cmd_scratch: [128]u8 = @splat(0);
+var g_resp_scratch: [128]u8 = @splat(0);
+var g_json_buf: [4096]u8 = @splat(0);
+var g_etch: apps_etch.EtchStudioState = undefined;
 var g_atlas: atlas_mod.GlyphAtlas = undefined;
 var g_instances: [MAX_WASM_INSTANCES]instance.Instance = undefined;
 
@@ -95,10 +100,10 @@ var g_lumen_zones: [3]bool = .{ true, true, false };
 // Pop! state.
 var g_pop_stamp: u8 = 0;
 
-// Spring Net state (8,160-node spring-cloth net).
+// Spring Net state (Mode 11: 8,160-node spring-cloth net).
 var g_zoom_norm: f32 = 0.25;
 
-// Mycelium Petri-dish state (8 tendrils x 8 nodes = 64 living hyphae + nutrient spores).
+// Mycelium Petri-dish state (Mode 6: 8 tendrils x 8 nodes = 64 living hyphae + nutrient spores).
 const MYC_TENDRILS: usize = 8;
 const MYC_SEGMENTS: usize = 8;
 const MYC_MAX_SPORES: usize = 16;
@@ -297,6 +302,7 @@ pub export fn burin_wasm_init(width: u32, height: u32) i32 {
     initClothNet();
     resetMyceliumDish();
     g_classic.init();
+    g_etch.init();
     apps_studio.setPhantasmDefault();
     apps_studio.clearPhantasmMirror();
     apps_studio.g_phantasm_fx = 0;
@@ -353,6 +359,57 @@ pub export fn burin_wasm_ingest() i32 {
     const cmd = protocol.Command.fromBytes(&g_cmd_scratch) catch return -2;
     g_kernel.ingest(&cmd) catch return -3;
     return 0;
+}
+
+pub export fn burin_wasm_resp_buf_ptr() [*]const u8 {
+    return &g_resp_scratch;
+}
+
+pub export fn burin_wasm_json_buf_ptr() [*]const u8 {
+    return &g_json_buf;
+}
+
+pub export fn burin_wasm_etch_dispatch() i32 {
+    const count = g_etch.comp.dispatchBytes(&g_cmd_scratch) catch return -2;
+    return @intCast(count);
+}
+
+pub export fn burin_wasm_etch_pop_response() i32 {
+    const resp = g_etch.comp.popResponse() orelse return 0;
+    g_resp_scratch = resp.toBytes();
+    return 1;
+}
+
+pub export fn burin_wasm_etch_state_hash() u64 {
+    return g_etch.comp.stateHash64();
+}
+
+const WasmJsonWriter = struct {
+    buf: []u8,
+    pos: usize = 0,
+
+    pub fn writeAll(self: *WasmJsonWriter, bytes: []const u8) error{NoSpaceLeft}!void {
+        if (self.pos + bytes.len > self.buf.len) return error.NoSpaceLeft;
+        @memcpy(self.buf[self.pos .. self.pos + bytes.len], bytes);
+        self.pos += bytes.len;
+    }
+
+    pub fn writeByte(self: *WasmJsonWriter, b: u8) error{NoSpaceLeft}!void {
+        if (self.pos >= self.buf.len) return error.NoSpaceLeft;
+        self.buf[self.pos] = b;
+        self.pos += 1;
+    }
+
+    pub fn print(self: *WasmJsonWriter, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}!void {
+        const written = std.fmt.bufPrint(self.buf[self.pos..], fmt, args) catch return error.NoSpaceLeft;
+        self.pos += written.len;
+    }
+};
+
+pub export fn burin_wasm_etch_semantic_json() u32 {
+    var w: WasmJsonWriter = .{ .buf = &g_json_buf };
+    g_etch.comp.writeSemanticJson(&w) catch return 0;
+    return @intCast(w.pos);
 }
 
 pub export fn burin_wasm_set_mode(mode: u32) void {
@@ -536,6 +593,7 @@ pub export fn burin_wasm_pointer_down(x: f32, y: f32) void {
                 }
             }
         },
+        MODE_ETCH => g_etch.handlePointerDown(x, y),
         else => {},
     }
 }
@@ -746,6 +804,7 @@ pub export fn burin_wasm_render_rgba() [*]const u8 {
         MODE_SANCTUM_FPS => apps_studio.renderGameHud(&fb, &ui, &g_atlas, g_scratch[0..len], w, h, &g_game, .sanctum_fps, &g_last_clear),
         MODE_ATELIER_LAB => renderAtelier(&fb, &ui, w, h, len),
         MODE_SPRING_NET => renderSpringNet(&fb, &ui, w, h, len),
+        MODE_ETCH => g_etch.render(&fb, &ui, &g_atlas, g_scratch[0..len], &g_last_clear),
         else => apps_classic.renderClassicAtelier(&g_classic, &fb, &ui, &g_atlas, g_scratch[0..len], w, h, &g_last_clear),
     }
 
@@ -836,6 +895,12 @@ fn renderAtelier(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, w: u32, h: u
     g_atlas.font_cache.renderTextClipped(fb.pixels, w, h, "Atelier.", 46.0, 82.0, 52.0, ink, .{ 44.0, 74.0, 404.0, 68.0 });
 }
 
+// ---------------------------------------------------------------------------
+// 1. APEX — High-Density Mission Telemetry & Sortable DataGrid Console
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// 6. MYCELIUM — Botanical Bio-Network & 8,160-Node Connected Spring-Cloth
+// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // 6. MYCELIUM — Living Bioluminescent Organism Petri Dish (Physarum Polycephalum)
 // ---------------------------------------------------------------------------
@@ -1007,7 +1072,7 @@ fn renderSpringNet(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, w: u32, h:
     cpu_raster.rasterizeOverlayWithAtlas(fb, ui.slice(), &g_atlas, g_scratch[0..len]);
 }
 
-test "all 13 studio apps render cleanly, phantasm supports 0-char backspace and newlines, and cursors resolve" {
+test "all 11 studio apps render cleanly, phantasm supports 0-char backspace and newlines, and cursors resolve" {
     try std.testing.expectEqual(@as(i32, 0), burin_wasm_init(960, 540));
 
     // Verify Phantasm 0-char Backspace, multi-line Enter/newlines, and 5 FX modes.
@@ -1032,7 +1097,7 @@ test "all 13 studio apps render cleanly, phantasm supports 0-char backspace and 
         _ = burin_wasm_render_rgba();
     }
 
-    // Verify all 13 apps render cleanly and pass headless UI verifier.
+    // Verify all 11 apps render cleanly and pass headless UI verifier.
     var m: u32 = 0;
     while (m < MODE_COUNT) : (m += 1) {
         burin_wasm_set_mode(m);
@@ -1048,4 +1113,19 @@ test "all 13 studio apps render cleanly, phantasm supports 0-char backspace and 
     burin_wasm_pointer_move(760, 336);
     _ = burin_wasm_render_rgba();
     try std.testing.expectEqual(@as(u32, @intFromEnum(kit.CursorKind.ew_resize)), burin_wasm_cursor_kind());
+
+    // Verify interactive MODE_ETCH toggles, forwards external input, rewinds, and exports semantic JSON.
+    burin_wasm_set_mode(MODE_ETCH);
+    const h_before = burin_wasm_etch_state_hash();
+    burin_wasm_pointer_down(720, 170); // Agent invoke: toggle deploy
+    const h_after = burin_wasm_etch_state_hash();
+    try std.testing.expect(h_after != h_before);
+    burin_wasm_pointer_down(464, 248); // Forward click into embedded external surface 20 -> local (100, 100)
+    try std.testing.expectEqual(@as(f32, 100.0), g_etch.last_local_x);
+    try std.testing.expectEqual(@as(f32, 100.0), g_etch.last_local_y);
+    const jlen = burin_wasm_etch_semantic_json();
+    try std.testing.expect(jlen > 0);
+    try std.testing.expect(std.mem.indexOf(u8, g_json_buf[0..jlen], "\"protocol\":\"etch\"") != null);
+    _ = burin_wasm_render_rgba();
+    try std.testing.expectEqual(@as(u32, 0), burin_wasm_verify_current_frame());
 }
