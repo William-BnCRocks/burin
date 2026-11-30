@@ -270,6 +270,31 @@ pub const EtchHub = struct {
         return 0;
     }
 
+    /// Verifies structural hub invariants: compositor invariants, empty compositor outbox,
+    /// client_count parity, and zero orphaned surface ownership references.
+    pub fn assertInvariants(self: *const EtchHub) void {
+        self.compositor.assertInvariants();
+        assert(self.compositor.outbox.len() == 0);
+
+        var alive_clients: u32 = 0;
+        for (&self.clients) |*c| {
+            if (!c.alive) continue;
+            alive_clients += 1;
+            assert(c.client_id != 0);
+        }
+        assert(alive_clients == self.client_count);
+
+        var i: u32 = 0;
+        while (i < etch_mod.MAX_SURFACES) : (i += 1) {
+            const owner = self.surface_owner[i];
+            if (!self.compositor.surfaces[i].alive) {
+                assert(owner == 0);
+            } else if (owner != 0) {
+                assert(self.findClientSlot(owner) != null);
+            }
+        }
+    }
+
     fn dispatchForClient(self: *EtchHub, client_id: u32, cidx: u32, cmd: *const protocol.Command) !void {
         const opcode = try cmd.verify();
         if (opcode == .replay_seek and self.client_count > 1) {
@@ -375,7 +400,7 @@ pub const EtchHub = struct {
         }
     }
 
-    fn findClientSlot(self: *const EtchHub, client_id: u32) ?u32 {
+    pub fn findClientSlot(self: *const EtchHub, client_id: u32) ?u32 {
         if (client_id == 0) return null;
         var i: u32 = 0;
         while (i < MAX_HUB_CLIENTS) : (i += 1) {
@@ -552,6 +577,7 @@ test "etch hub routes cross-client events to surface owners and cleans up on dis
 
     // App client disconnects -> surface 10 is automatically torn down (crash isolation).
     hub.disconnect(app_client);
+    hub.assertInvariants();
     try std.testing.expectEqual(@as(u32, 1), hub.client_count);
     try std.testing.expectEqual(@as(u32, 0), comp.surface_count);
 }
