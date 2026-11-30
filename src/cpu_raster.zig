@@ -284,15 +284,39 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
     const cos_a = if (grad) @cos(inst.shadow_offset_x) else 1.0;
     const sin_a = if (grad) @sin(inst.shadow_offset_x) else 0.0;
 
+    const fast_opaque = !has_shadow and !grad and !spec and !has_border and inst.fill_rgba[3] >= 0.999;
+    const fast_r = floatToU8(inst.fill_rgba[0]);
+    const fast_g = floatToU8(inst.fill_rgba[1]);
+    const fast_b = floatToU8(inst.fill_rgba[2]);
+    const inner_x0 = inst.rect[0] + radius + 1.5;
+    const inner_x1 = inst.rect[0] + inst.rect[2] - radius - 1.5;
+    const inner_y0 = inst.rect[1] + radius + 1.5;
+    const inner_y1 = inst.rect[1] + inst.rect[3] - radius - 1.5;
+
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
         const sample_y: f32 = @as(f32, @floatFromInt(py)) + 0.5;
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
         const ny = (sample_y - inst.rect[1]) / @max(1.0, inst.rect[3]);
+        if (fast_opaque and sample_y >= inner_y0 and sample_y <= inner_y1 and inner_x0 < inner_x1) {
+            const fx0: u32 = @max(x0, @as(u32, @intFromFloat(@ceil(inner_x0))));
+            const fx1: u32 = @min(x1, @as(u32, @intFromFloat(@floor(inner_x1))));
+            if (fx0 < fx1) {
+                var px_in: u32 = fx0;
+                while (px_in < fx1) : (px_in += 1) {
+                    const off = row_off + @as(usize, px_in) * 4;
+                    fb.pixels[off + 0] = fast_r;
+                    fb.pixels[off + 1] = fast_g;
+                    fb.pixels[off + 2] = fast_b;
+                    fb.pixels[off + 3] = 255;
+                }
+            }
+        }
 
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
             const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+            if (fast_opaque and sample_y >= inner_y0 and sample_y <= inner_y1 and sample_x >= inner_x0 and sample_x <= inner_x1) continue;
             const pix_off = row_off + @as(usize, px) * 4;
 
             if (has_shadow) {
@@ -598,7 +622,11 @@ fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
         while (px < x1) : (px += 1) {
             const sx = @as(f32, @floatFromInt(px)) + 0.5;
             const dx = sx - cx;
-            const dist = @sqrt(dx * dx + dy * dy);
+            const dist2 = dx * dx + dy * dy;
+            const max_rad = radius + half_t + glow + 1.5;
+            const min_rad = @max(0.0, radius - half_t - glow - 1.5);
+            if (dist2 > max_rad * max_rad or dist2 < min_rad * min_rad) continue;
+            const dist = @sqrt(dist2);
             var ang = std.math.atan2(dy, dx) - start_a;
             while (ang < 0.0) ang += std.math.pi * 2.0;
             while (ang >= std.math.pi * 2.0) ang -= std.math.pi * 2.0;
