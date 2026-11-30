@@ -114,6 +114,7 @@ pub const HoverDelayMachine = struct {
 };
 
 pub const MAX_TEXT_BYTES: u32 = 4096;
+pub const MAX_IME_COMP_BYTES: u32 = 256;
 pub const MAX_UNDO_DEPTH: u32 = 16;
 
 const UndoSnapshot = struct {
@@ -122,13 +123,16 @@ const UndoSnapshot = struct {
     caret: u32 = 0,
 };
 
-/// Static-capacity UTF-8 text editor with selection and bounded undo/redo history.
-/// Zero heap allocations.
+/// Static-capacity UTF-8 text editor with selection, IME composition preedit,
+/// clipboard copy/cut/paste helpers, and bounded undo/redo history. Zero heap allocations.
 pub const TextEdit = struct {
     buf: [MAX_TEXT_BYTES]u8 = @splat(0),
     len: u32 = 0,
     caret: u32 = 0,
     anchor: u32 = 0,
+
+    ime_comp_buf: [MAX_IME_COMP_BYTES]u8 = @splat(0),
+    ime_comp_len: u32 = 0,
 
     undo_stack: [MAX_UNDO_DEPTH]UndoSnapshot = @splat(.{}),
     undo_len: u32 = 0,
@@ -138,6 +142,7 @@ pub const TextEdit = struct {
         self.len = 0;
         self.caret = 0;
         self.anchor = 0;
+        self.ime_comp_len = 0;
         self.undo_len = 0;
         self.undo_cursor = 0;
         self.pushSnapshot();
@@ -148,8 +153,44 @@ pub const TextEdit = struct {
         return self.buf[0..self.len];
     }
 
+    pub fn compositionSlice(self: *const TextEdit) []const u8 {
+        assert(self.ime_comp_len <= MAX_IME_COMP_BYTES);
+        return self.ime_comp_buf[0..self.ime_comp_len];
+    }
+
     pub fn hasSelection(self: *const TextEdit) bool {
         return self.caret != self.anchor;
+    }
+
+    /// Returns the active selection slice, or the entire buffer slice when no selection is active.
+    pub fn copySlice(self: *const TextEdit) []const u8 {
+        if (self.caret != self.anchor) {
+            const lo = @min(self.caret, self.anchor);
+            const hi = @max(self.caret, self.anchor);
+            return self.buf[lo..hi];
+        }
+        return self.slice();
+    }
+
+    /// Updates the active IME composition preedit string (`WM_IME_COMPOSITION` / `GCS_COMPSTR`).
+    pub fn setComposition(self: *TextEdit, preedit: []const u8) error{BufferFull}!void {
+        if (preedit.len > MAX_IME_COMP_BYTES) return error.BufferFull;
+        const n: u32 = @intCast(preedit.len);
+        if (n > 0) {
+            @memcpy(self.ime_comp_buf[0..n], preedit);
+        }
+        self.ime_comp_len = n;
+    }
+
+    pub fn clearComposition(self: *TextEdit) void {
+        self.ime_comp_len = 0;
+    }
+
+    /// Commits a finalized IME composition string (`WM_IME_COMPOSITION` / `GCS_RESULTSTR`)
+    /// into the text buffer and clears the preedit state.
+    pub fn commitComposition(self: *TextEdit, result: []const u8) error{BufferFull}!void {
+        self.ime_comp_len = 0;
+        try self.insert(result);
     }
 
     fn pushSnapshot(self: *TextEdit) void {
@@ -206,6 +247,18 @@ pub const TextEdit = struct {
         self.pushSnapshot();
     }
 
+    /// Deletes the active selection (or the entire buffer if no selection is active)
+    /// and records an undo snapshot.
+    pub fn cutSelectionOrAll(self: *TextEdit) void {
+        if (!self.hasSelection()) {
+            if (self.len == 0) return;
+            self.selectAll();
+        }
+        self.deleteSelectionRaw();
+        self.pushSnapshot();
+    }
+
+    /// Deletes the active selection or the previous full UTF-8 codepoint before the caret.
     pub fn backspace(self: *TextEdit) void {
         if (self.hasSelection()) {
             self.deleteSelectionRaw();
@@ -213,12 +266,18 @@ pub const TextEdit = struct {
             return;
         }
         if (self.caret == 0) return;
+        var prev: u32 = self.caret - 1;
+        var steps: u32 = 0;
+        while (prev > 0 and steps < 3 and (self.buf[prev] & 0xC0) == 0x80) : (steps += 1) {
+            prev -= 1;
+        }
+        const del_len = self.caret - prev;
         const tail_len = self.len - self.caret;
         if (tail_len > 0) {
-            std.mem.copyForwards(u8, self.buf[self.caret - 1 ..][0..tail_len], self.buf[self.caret..][0..tail_len]);
+            std.mem.copyForwards(u8, self.buf[prev..][0..tail_len], self.buf[self.caret..][0..tail_len]);
         }
-        self.len -= 1;
-        self.caret -= 1;
+        self.len -= del_len;
+        self.caret = prev;
         self.anchor = self.caret;
         self.pushSnapshot();
     }
@@ -287,7 +346,7 @@ test "hover delay machine fences stale timer wakes" {
     try std.testing.expectEqual(HoverDelayMachine.State.active, hm.state);
 }
 
-test "text edit supports insert, selection replace, backspace, undo, and redo" {
+test "text edit supports insert, selection replace, UTF-8 codepoint backspace, IME composition, cut, undo, and redo" {
     const gpa = std.testing.allocator;
     const ed = try gpa.create(TextEdit);
     defer gpa.destroy(ed);
@@ -305,7 +364,18 @@ test "text edit supports insert, selection replace, backspace, undo, and redo" {
     try std.testing.expect(ed.redo());
     try std.testing.expectEqualStrings("burin zi", ed.slice());
 
+    // IME preedit + commit + multi-byte UTF-8 backspace
+    try ed.setComposition("にほん");
+    try std.testing.expectEqualStrings("にほん", ed.compositionSlice());
+    try ed.commitComposition("日本");
+    try std.testing.expectEqual(@as(usize, 0), ed.compositionSlice().len);
+    try std.testing.expectEqualStrings("burin zi日本", ed.slice());
+    ed.backspace();
+    try std.testing.expectEqualStrings("burin zi日", ed.slice());
+
     ed.selectAll();
     try ed.insert("fast");
     try std.testing.expectEqualStrings("fast", ed.slice());
+    ed.cutSelectionOrAll();
+    try std.testing.expectEqualStrings("", ed.slice());
 }
