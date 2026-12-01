@@ -1,0 +1,173 @@
+//! Runnable demo: Progressive 3-Tier Desktop Adoption (`PlatformIdiom` + `DesktopRuntime`).
+//!
+//! Demonstrates how a single shared Burin UI scene renders and verifies across:
+//!   - Tier 1: Generic pixel-identical cross-platform core (`kit.DrawBuilder` + `ui_verifier`)
+//!   - Tier 2: Automatic OS-native ergonomics (`PlatformIdiom`: `.macos_aqua`, `.windows_fluent`, `.linux_freedesktop`)
+//!             adapting window chrome insets, shortcut chords (`Cmd+Z` vs `Ctrl+Z`), and dialog button order
+//!   - Tier 3: Native OS surface integration (`DesktopRuntime`: multi-window roles, backdrop materials,
+//!             focus-loss & Battery Saver / Low Power Mode solid-tint fallback, status menu items, and global hotkeys)
+
+const std = @import("std");
+const Io = std.Io;
+const burin = @import("burin");
+
+const IdiomSummary = struct {
+    idiom: burin.platform.PlatformIdiom,
+    instance_count: usize,
+    checked_glyphs: u32,
+    min_contrast: f32,
+    chrome_leading_w: f32,
+    chrome_trailing_w: f32,
+    confirm_first: bool,
+    undo_resolved: bool,
+    redo_resolved: bool,
+    edited_text_matches: bool,
+    active_material: burin.platform.BackdropMaterial,
+    low_power_solid_fallback: bool,
+};
+
+fn renderIdiomWorkspace(
+    arena: std.mem.Allocator,
+    ga: *burin.atlas.GlyphAtlas,
+    idiom: burin.platform.PlatformIdiom,
+    out_instances: []burin.instance.Instance,
+) !IdiomSummary {
+    const spec = idiom.spec();
+    const chrome = idiom.chromeMetrics(.primary_window, 1.0);
+    const tokens = burin.theme.resolve(true);
+
+    const k = try arena.create(burin.kernel.Kernel);
+    k.initInPlace(960, 540);
+    const rt = try arena.create(burin.shell.DesktopRuntime);
+    rt.initWithIdiom(idiom);
+
+    var ui = burin.kit.DrawBuilder.init(out_instances, tokens, ga);
+
+    // 1. OS-idiomatic titlebar chrome.
+    const title_h = chrome.titlebar_height_px;
+    try ui.rect(0, 0, 960, title_h, tokens.surface_elevated, tokens.border, 1.0, 0);
+
+    if (spec.window_controls_side == .leading_left) {
+        // macOS Aqua traffic lights on left, title offset after leading inset.
+        try ui.rectId(14, 13, 12, 12, tokens.danger, .{ 0, 0, 0, 0 }, 0, 6, 101);
+        try ui.rectId(32, 13, 12, 12, .{ 0.92, 0.68, 0.16, 1.0 }, .{ 0, 0, 0, 0 }, 0, 6, 102);
+        try ui.rectId(50, 13, 12, 12, tokens.success, .{ 0, 0, 0, 0 }, 0, 6, 103);
+    } else if (spec.window_controls_side == .trailing_right) {
+        // Windows Fluent / Linux headerbar caption buttons on right.
+        try ui.rectId(960 - 110, 6, 30, title_h - 12, tokens.surface, tokens.border, 1.0, 4, 101);
+        try ui.rectId(960 - 74, 6, 30, title_h - 12, tokens.surface, tokens.border, 1.0, 4, 102);
+        try ui.rectId(960 - 38, 6, 30, title_h - 12, tokens.danger, .{ 0, 0, 0, 0 }, 0, 4, 103);
+    }
+
+    const title_x: f32 = 20.0 + chrome.leading_controls_inset_px;
+    try ui.textBox(title_x, 8, 420, 20, "Burin Studio - Progressive Native Idioms", 14, tokens.text_primary, .clip, 0);
+
+    // 2. Main workspace cards inside the shared deterministic layout.
+    const content_y = title_h + 16.0;
+    try ui.card(24, content_y, 580, 440, chrome.corner_radius_px, false);
+    try ui.textBox(44, content_y + 20, 520, 24, "Shared Deterministic Canvas + Layout Kernel", 15, tokens.text_primary, .clip, 0);
+    try ui.textBox(44, content_y + 56, 520, 24, "Same Zig scene graph and 128-byte Instance stream across all targets", 14, tokens.text_primary, .clip, 0);
+    try ui.textBox(44, content_y + 90, 520, 24, "Automatic OS shortcut, chrome inset, and material adaptation", 13, tokens.text_muted, .clip, 0);
+    try ui.progressBar(44, content_y + 138, 520, 12, 0.82, tokens.accent, tokens.success);
+    try ui.radialGauge(140, content_y + 260, 48, 8, 0.88, tokens.accent);
+    try ui.radialGauge(320, content_y + 260, 48, 8, 1.0, tokens.success);
+
+    // 3. OS-adapted inspector & confirmation dialog card.
+    try ui.card(628, content_y, 308, 440, chrome.corner_radius_px, false);
+    try ui.textBox(648, content_y + 20, 268, 24, "Platform Idiom Inspector", 15, tokens.text_primary, .clip, 0);
+    const pair = idiom.orderDialogButtons("Apply", "Cancel");
+
+    const left_border = if (pair.leading_is_confirm) tokens.accent else tokens.border;
+    const right_border = if (!pair.leading_is_confirm) tokens.accent else tokens.border;
+
+    try ui.rectId(648, content_y + 360, 126, 36, tokens.surface_elevated, left_border, 1.5, 6.0, 201);
+    try ui.textBox(668, content_y + 370, 86, 20, pair.leading_label, 13, tokens.text_primary, .clip, 0);
+
+    try ui.rectId(790, content_y + 360, 126, 36, tokens.surface_elevated, right_border, 1.5, 6.0, 202);
+    try ui.textBox(810, content_y + 370, 86, 20, pair.trailing_label, 13, tokens.text_primary, .clip, 0);
+
+    const rep = burin.ui_verifier.verifyInstances(ui.slice(), 960.0, 540.0, tokens.bg, 4.5);
+    if (!rep.ok()) return error.UiVerificationFailed;
+
+    // 4. Verify Tier 2 shortcut resolution and DesktopRuntime text editing undo/redo round-trip.
+    const primary_mod = spec.primary_shortcut_mod;
+    const undo_ok = (idiom.resolveShortcut(primary_mod, .z) == .undo);
+    const redo_mods = if (spec.redo_supports_ctrl_y)
+        primary_mod
+    else
+        primary_mod | burin.platform.MOD_SHIFT;
+    const redo_key: burin.platform.ShortcutKey = if (spec.redo_supports_ctrl_y) .y else .z;
+    const redo_ok = (idiom.resolveShortcut(redo_mods, redo_key) == .redo);
+
+    try rt.dispatch(k, .{ .text_input = "alpha" });
+    try rt.dispatch(k, .{ .text_input = " beta" });
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = primary_mod, .key = .z } });
+    const after_undo = std.mem.eql(u8, rt.text_edit.slice(), "alpha");
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = redo_mods, .key = redo_key } });
+    const after_redo = std.mem.eql(u8, rt.text_edit.slice(), "alpha beta");
+
+    // 5. Verify Tier 3 power-mode backdrop solid-tint fallback.
+    _ = rt.drainActions();
+    try rt.dispatch(k, .{ .power_mode_changed = .{ .low_power_mode = true } });
+
+    return .{
+        .idiom = idiom,
+        .instance_count = ui.len,
+        .checked_glyphs = rep.checked_glyphs,
+        .min_contrast = rep.min_contrast_ratio,
+        .chrome_leading_w = chrome.leading_controls_inset_px,
+        .chrome_trailing_w = chrome.trailing_controls_inset_px,
+        .confirm_first = pair.leading_is_confirm,
+        .undo_resolved = undo_ok,
+        .redo_resolved = redo_ok,
+        .edited_text_matches = (after_undo and after_redo),
+        .active_material = rt.backdrop_material,
+        .low_power_solid_fallback = rt.usingSolidBackdropFallback(),
+    };
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_fw: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const out = &stdout_fw.interface;
+
+    const ga = try arena.create(burin.atlas.GlyphAtlas);
+    ga.reset();
+
+    var inst_buf: [1024]burin.instance.Instance = @splat(.{});
+    const idioms = [_]burin.platform.PlatformIdiom{
+        .macos_aqua,
+        .windows_fluent,
+        .linux_freedesktop,
+    };
+
+    try out.print("Burin Hybrid PlatformIdiom + DesktopRuntime Demo\n", .{});
+    for (idioms) |idiom| {
+        const summary = try renderIdiomWorkspace(arena, ga, idiom, &inst_buf);
+        if (!summary.undo_resolved or !summary.redo_resolved or !summary.edited_text_matches) {
+            return error.ShortcutResolutionFailed;
+        }
+        if (!summary.low_power_solid_fallback) {
+            return error.LowPowerBackdropFallbackFailed;
+        }
+        try out.print(
+            "  [{s}] instances={d} glyphs={d} min_contrast={d:.2} chrome_insets=({d:.0},{d:.0}) confirm_first={} material={s} low_power_solid={}\n",
+            .{
+                @tagName(summary.idiom),
+                summary.instance_count,
+                summary.checked_glyphs,
+                summary.min_contrast,
+                summary.chrome_leading_w,
+                summary.chrome_trailing_w,
+                summary.confirm_first,
+                @tagName(summary.active_material),
+                summary.low_power_solid_fallback,
+            },
+        );
+    }
+
+    try out.flush();
+}
