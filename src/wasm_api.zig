@@ -500,8 +500,49 @@ pub export fn burin_wasm_etch_init_web_demo() i32 {
     return 0;
 }
 
+const WasmChunkedWriter = struct {
+    buf: []u8,
+    skip: usize = 0,
+    seen: usize = 0,
+    pos: usize = 0,
+
+    pub fn writeAll(self: *WasmChunkedWriter, bytes: []const u8) error{NoSpaceLeft}!void {
+        const start = self.seen;
+        const end = start + bytes.len;
+        self.seen = end;
+        if (end <= self.skip) return;
+        const src_off = if (self.skip > start) self.skip - start else 0;
+        const avail = self.buf.len - self.pos;
+        if (avail == 0) return;
+        const copy_len = @min(avail, bytes.len - src_off);
+        @memcpy(self.buf[self.pos .. self.pos + copy_len], bytes[src_off .. src_off + copy_len]);
+        self.pos += copy_len;
+    }
+
+    pub fn writeByte(self: *WasmChunkedWriter, b: u8) error{NoSpaceLeft}!void {
+        return self.writeAll(&.{b});
+    }
+
+    pub fn print(self: *WasmChunkedWriter, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}!void {
+        var tmp: [512]u8 = undefined;
+        const written = std.fmt.bufPrint(&tmp, fmt, args) catch return error.NoSpaceLeft;
+        return self.writeAll(written);
+    }
+};
+
 pub export fn burin_wasm_etch_ssr_html() u32 {
     var w: WasmJsonWriter = .{ .buf = &g_html_buf };
+    g_etch.comp.writeSemanticHtmlWithOptions(&w, .{
+        .title = "Burin Web Demo",
+        .description = "Zero-VDOM Zig WASM SSR HTML5 with 128-byte binary DOM patches and WebGL2 canvas islands.",
+        .canonical_url = "https://burin.dev/demo",
+        .hydration_script_src = "./burin_dom.mjs",
+    }) catch return 0xFFFF_FFFF;
+    return @intCast(w.pos);
+}
+
+pub export fn burin_wasm_etch_ssr_html_chunk(offset: u32) u32 {
+    var w: WasmChunkedWriter = .{ .buf = &g_html_buf, .skip = offset };
     g_etch.comp.writeSemanticHtmlWithOptions(&w, .{
         .title = "Burin Web Demo",
         .description = "Zero-VDOM Zig WASM SSR HTML5 with 128-byte binary DOM patches and WebGL2 canvas islands.",

@@ -38,7 +38,7 @@ fi
 IFS="$OLD_IFS"
 
 # 4. Block workaround/rationalization comments in added lines
-if git diff --cached -U0 -- ':!.githooks/*' | grep -Ei '^\+.*(//|/\*)[[:space:]]*(hack|workaround|release later|temporary([[:space:]]+(fix|hack|workaround)|:|!|$))' >/dev/null 2>&1; then
+if git diff --cached -U0 -- ':!.githooks/*' | grep -Ei '^\+.*((^|[[:space:]])//|/\*)[[:space:]]*(hack|workaround|release later|temporary([[:space:]]+(fix|hack|workaround)|:|!|$))' >/dev/null 2>&1; then
   echo "pre-commit: blocked workaround comment (fix root cause or document a real invariant)" >&2
   exit 1
 fi

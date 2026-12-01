@@ -14,6 +14,7 @@ const repoRoot = path.resolve(__dirname, "..");
 
 function checkWireContractParity() {
   const zigSrc = fs.readFileSync(path.join(repoRoot, "src/etch_dom_patch.zig"), "utf8");
+  const layoutSrc = fs.readFileSync(path.join(repoRoot, "src/layout.zig"), "utf8");
 
   const magicMatch = zigSrc.match(/pub const DOM_PATCH_WIRE_MAGIC\s*:\s*u16\s*=\s*(0x[0-9A-Fa-f]+)/);
   assert.ok(magicMatch, "src/etch_dom_patch.zig must define pub const DOM_PATCH_WIRE_MAGIC: u16");
@@ -21,6 +22,14 @@ function checkWireContractParity() {
     dom.DOM_PATCH_MAGIC,
     Number(magicMatch[1]),
     `DOM_PATCH_MAGIC mismatch: JS=${dom.DOM_PATCH_MAGIC} Zig=${magicMatch[1]}`
+  );
+
+  const checkedFlagMatch = zigSrc.match(/pub const FLAG_CHECKED\s*:\s*u8\s*=\s*1\s*<<\s*(\d+)/);
+  assert.ok(checkedFlagMatch, "src/etch_dom_patch.zig must define pub const FLAG_CHECKED: u8 = 1 << N");
+  assert.equal(
+    dom.PATCH_FLAG_CHECKED,
+    1 << Number(checkedFlagMatch[1]),
+    `PATCH_FLAG_CHECKED mismatch between etch_dom_patch.zig and burin_dom.mjs`
   );
 
   const enumBlock = zigSrc.match(/pub const PatchOp\s*=\s*enum\(u8\)\s*\{([\s\S]*?)\};/);
@@ -41,6 +50,25 @@ function checkWireContractParity() {
     opCount += 1;
   }
   assert.ok(opCount >= 11, `Expected at least 11 PatchOp opcodes, found ${opCount}`);
+
+  // Parse layout.Role enum and assert 1:1 parity with ROLE_NAME and ROLE_TAG.
+  const roleBlock = layoutSrc.match(/pub const Role\s*=\s*enum\(u8\)\s*\{([\s\S]*?)\n\s*pub fn name/);
+  assert.ok(roleBlock, "src/layout.zig must define pub const Role = enum(u8)");
+  const roleRegex = /^\s*([a-z0-9_]+)\s*=\s*(\d+)\s*,/gm;
+  let roleMatch;
+  let roleCount = 0;
+  while ((roleMatch = roleRegex.exec(roleBlock[1])) !== null) {
+    const [, rName, rNumStr] = roleMatch;
+    const rNum = Number(rNumStr);
+    assert.equal(
+      dom.ROLE_NAME[rNum],
+      rName,
+      `Role enum drift at ${rNum}: layout.zig Role.${rName} vs burin_dom.mjs ROLE_NAME[${rNum}]=${dom.ROLE_NAME[rNum]}`
+    );
+    assert.equal(typeof dom.ROLE_TAG[rNum], "string", `Missing ROLE_TAG[${rNum}] for Role.${rName}`);
+    roleCount += 1;
+  }
+  assert.equal(roleCount, 11, `Expected 11 Role variants in src/layout.zig, found ${roleCount}`);
 
   for (const bad of ["javascript:alert(1)", "data:text/html,x", "//evil.example/x", "/\\evil.example", "/ok\nSet-Cookie:x", ""]) {
     assert.equal(dom.isSafeHref(bad), false, `isSafeHref must reject unsafe URL: ${JSON.stringify(bad)}`);
@@ -78,17 +106,31 @@ function makeFakeDom() {
     setAttribute(k, v) { this.attrs.set(k, String(v)); }
     getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
     hasAttribute(k) { return this.attrs.has(k); }
+    removeAttribute(k) { this.attrs.delete(k); }
     appendChild(child) {
+      if (child.parent) child.remove();
       child.parent = this;
       this.children.push(child);
       return child;
     }
     insertBefore(child, ref) {
+      if (child.parent) child.remove();
       child.parent = this;
       const idx = ref ? this.children.indexOf(ref) : -1;
       if (idx >= 0) this.children.splice(idx, 0, child);
       else this.children.push(child);
       return child;
+    }
+    replaceWith(replacement) {
+      if (!this.parent) return;
+      const p = this.parent;
+      const idx = p.children.indexOf(this);
+      if (idx >= 0) {
+        if (replacement.parent) replacement.remove();
+        replacement.parent = p;
+        p.children[idx] = replacement;
+      }
+      this.parent = null;
     }
     remove() {
       if (!this.parent) return;
@@ -109,6 +151,16 @@ function makeFakeDom() {
       walk(this);
       return out;
     }
+    querySelector(sel) {
+      const m = sel.match(/\[data-surface-id="(\d+)"\]/);
+      if (m) {
+        return this.children.find((c) => c.nodeType === 1 && c.getAttribute("data-surface-id") === m[1]) || null;
+      }
+      if (sel === "main") {
+        return this.children.find((c) => c.nodeType === 1 && c.tagName === "MAIN") || null;
+      }
+      return null;
+    }
     addEventListener() {}
     removeEventListener() {}
     contains() { return true; }
@@ -123,7 +175,7 @@ function makeFakeDom() {
   return root;
 }
 
-function encodePatch({ op, role = 0, nodeId = 0, parentId = 0, surfaceId = 0, text = "" }) {
+function encodePatch({ op, role = 0, nodeId = 0, parentId = 0, surfaceId = 0, rect = [0, 0, 0, 0], flags = 0, text = "" }) {
   const buf = new Uint8Array(dom.PATCH_SIZE);
   const view = new DataView(buf.buffer);
   const enc = new TextEncoder().encode(text).subarray(0, 92);
@@ -133,6 +185,11 @@ function encodePatch({ op, role = 0, nodeId = 0, parentId = 0, surfaceId = 0, te
   view.setUint32(4, nodeId, true);
   view.setUint32(8, parentId, true);
   view.setUint32(12, surfaceId, true);
+  view.setFloat32(16, rect[0] || 0, true);
+  view.setFloat32(20, rect[1] || 0, true);
+  view.setFloat32(24, rect[2] || 0, true);
+  view.setFloat32(28, rect[3] || 0, true);
+  view.setUint8(32, flags);
   view.setUint8(33, enc.length);
   buf.set(enc, 36);
   return buf;
@@ -150,6 +207,7 @@ async function checkWasmAndDomHostParity() {
     "burin_wasm_init",
     "burin_wasm_etch_init_web_demo",
     "burin_wasm_etch_ssr_html",
+    "burin_wasm_etch_ssr_html_chunk",
     "burin_wasm_html_buf_ptr",
     "burin_wasm_etch_drain_dom_patches",
     "burin_wasm_dom_patch_buf_ptr",
@@ -165,18 +223,28 @@ async function checkWasmAndDomHostParity() {
   assert.equal(ex.burin_wasm_etch_init_web_demo(), 0);
 
   const htmlLen = ex.burin_wasm_etch_ssr_html();
-  assert.ok(htmlLen > 0, `burin_wasm_etch_ssr_html returned ${htmlLen}`);
+  assert.ok(htmlLen > 0 && htmlLen !== 0xFFFFFFFF, `burin_wasm_etch_ssr_html returned ${htmlLen}`);
   const htmlPtr = ex.burin_wasm_html_buf_ptr();
   const ssrHtml = new TextDecoder().decode(mem().subarray(htmlPtr, htmlPtr + htmlLen));
   assert.ok(ssrHtml.includes("<!DOCTYPE html>"), "SSR HTML missing DOCTYPE");
   assert.ok(ssrHtml.includes("data-burin-island-id="), "SSR HTML missing canvas island");
 
+  // Verify chunked SSR reader matches full single-shot SSR output byte-for-byte.
+  const chunkLen = ex.burin_wasm_etch_ssr_html_chunk(0);
+  assert.equal(chunkLen, htmlLen, "Chunked SSR reader at offset 0 must match full SSR length");
+  const chunkHtml = new TextDecoder().decode(mem().subarray(htmlPtr, htmlPtr + chunkLen));
+  assert.equal(chunkHtml, ssrHtml, "Chunked SSR HTML output must match single-shot SSR HTML");
+
   // Drain all initial patches and feed into BurinDomHost against fake DOM.
   const root = makeFakeDom();
   let resyncCount = 0;
+  let unmountedIslands = [];
   const host = new dom.BurinDomHost({
     root,
-    callbacks: { onResync: () => { resyncCount += 1; } },
+    callbacks: {
+      onResync: () => { resyncCount += 1; },
+      onUnmountIsland: (id) => { unmountedIslands.push(id); },
+    },
   });
 
   let totalDecoded = 0;
@@ -190,30 +258,72 @@ async function checkWasmAndDomHostParity() {
   }
   assert.ok(totalDecoded > 0, "Expected non-zero initial DOM patches from WASM demo");
   assert.ok(host.nodes.size > 0, "BurinDomHost must index inserted nodes");
+  assert.equal(host.nodes.get(14)?.getAttribute("aria-checked"), "true", "Switch node 14 must hydrate aria-checked=true");
+  assert.equal(host.nodes.get(15)?.getAttribute("aria-checked"), "false", "Switch node 15 must hydrate aria-checked=false");
+  assert.ok(host.nodes.get(11)?.getAttribute("data-rect"), "Inserted node 11 must carry layout data-rect");
 
-  // Verify child-preserving text update, recursive OP_REMOVE_NODE subtree cleanup, and OP_RESYNC.
+  // Exercise real WASM toggle + text input -> binary patch -> BurinDomHost state update.
+  assert.equal(ex.burin_wasm_etch_invoke_node(15), 0);
+  const filterBytes = new TextEncoder().encode("shader-sdf");
+  const cmdPtr = ex.burin_wasm_cmd_ptr();
+  mem().set(filterBytes, cmdPtr);
+  assert.equal(ex.burin_wasm_etch_set_value(17, cmdPtr, filterBytes.length), 0);
+  for (let i = 0; i < 8; i++) {
+    const nbytes = ex.burin_wasm_etch_drain_dom_patches();
+    if (nbytes === 0) break;
+    const ptr = ex.burin_wasm_dom_patch_buf_ptr();
+    host.applyPatchBuffer(mem().subarray(ptr, ptr + nbytes));
+  }
+  assert.equal(host.nodes.get(15)?.getAttribute("aria-checked"), "true", "burin_wasm_etch_invoke_node must toggle aria-checked to true");
+  assert.equal(host.nodes.get(17)?.value, "shader-sdf", "burin_wasm_etch_set_value must update input value");
+
+  // Verify child-preserving text update, role-changing upsert, OP_SET_RECT, and recursive OP_REMOVE_NODE subtree cleanup.
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 9001, parentId: 0, text: "Parent" }));
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 10, nodeId: 9002, parentId: 9001 }));
   assert.ok(host.nodes.has(9001) && host.nodes.has(9002) && host.islands.has(9002));
   host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_TEXT, nodeId: 9001, text: "Updated" }));
   assert.equal(host.nodes.get(9001).childElementCount, 1, "OP_SET_TEXT must not wipe child elements");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_RECT, nodeId: 9001, rect: [12, 24, 320, 180] }));
+  assert.equal(host.nodes.get(9001).getAttribute("data-rect"), "12.0,24.0,320.0,180.0", "OP_SET_RECT must update data-rect");
+
+  // Role-changing upsert replaces element tag/attributes cleanly.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9003, parentId: 9001, text: "ClickMe" }));
+  assert.equal(host.nodes.get(9003).tagName, "BUTTON");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 8, nodeId: 9003, parentId: 9001, text: "LinkMe" }));
+  assert.equal(host.nodes.get(9003).tagName, "A", "Role-changing upsert must replace DOM tag");
+  assert.equal(host.nodes.get(9003).getAttribute("data-role"), "link");
 
   host.applyPatchBuffer(encodePatch({ op: dom.OP_REMOVE_NODE, nodeId: 9001 }));
   assert.equal(host.nodes.has(9001), false, "OP_REMOVE_NODE must remove root node");
   assert.equal(host.nodes.has(9002), false, "OP_REMOVE_NODE must recursively remove descendant node");
   assert.equal(host.islands.has(9002), false, "OP_REMOVE_NODE must recursively clean up descendant islands");
 
-  host.applyPatchBuffer(encodePatch({ op: dom.OP_RESYNC }));
+  // Verify OP_RESYNC stops applying stale trailing patches in the same batch, and corrupt frames trigger OP_RESYNC.
+  const batchWithResync = new Uint8Array(dom.PATCH_SIZE * 2);
+  batchWithResync.set(encodePatch({ op: dom.OP_RESYNC }), 0);
+  batchWithResync.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9999, parentId: 0, text: "StaleAfterResync" }), dom.PATCH_SIZE);
+  host.applyPatchBuffer(batchWithResync);
   assert.equal(resyncCount, 1, "OP_RESYNC must invoke onResync callback");
+  assert.equal(host.nodes.has(9999), false, "OP_RESYNC must stop applying trailing patches in the same batch");
+
+  const corruptFrame = new Uint8Array(dom.PATCH_SIZE);
+  corruptFrame[0] = 0xFF;
+  host.applyPatchBuffer(corruptFrame);
+  assert.equal(resyncCount, 2, "Corrupt patch frame must trigger OP_RESYNC");
+
   const sec10 = globalThis.document.createElement("section");
   sec10.setAttribute("data-surface-id", "10");
   root.appendChild(sec10);
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9010, parentId: 0, surfaceId: 10, text: "SurfBtn" }));
-  sec10.appendChild(host.nodes.get(9010));
+  assert.equal(host.nodes.get(9010).parent, sec10, "OP_INSERT_NODE with surfaceId must mount inside matching surface section");
   host.applyPatchBuffer(encodePatch({ op: dom.OP_REMOVE_SURFACE, surfaceId: 10 }));
   assert.equal(root.children.includes(sec10), false, "OP_REMOVE_SURFACE must remove surface section");
   assert.equal(host.nodes.has(9010), false, "OP_REMOVE_SURFACE must unindex nodes inside removed surface");
+
+  unmountedIslands = [];
+  assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");
   host.destroy();
+  assert.ok(unmountedIslands.includes(16), "destroy() must invoke onUnmountIsland for mounted islands");
 }
 
 async function main() {

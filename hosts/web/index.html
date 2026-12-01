@@ -238,12 +238,34 @@
       if (ex.burin_wasm_init(960, 540) !== 0) throw new Error("burin_wasm_init failed");
       if (ex.burin_wasm_etch_init_web_demo() !== 0) throw new Error("burin_wasm_etch_init_web_demo failed");
 
+      function readFullSsrHtml() {
+        const htmlPtr = ex.burin_wasm_html_buf_ptr();
+        const firstLen = ex.burin_wasm_etch_ssr_html() >>> 0;
+        if (firstLen === 0) throw new Error("burin_wasm_etch_ssr_html returned 0 bytes");
+        if (firstLen !== 0xFFFFFFFF) {
+          return dec.decode(mem().subarray(htmlPtr, htmlPtr + firstLen));
+        }
+        const chunks = [];
+        let offset = 0;
+        for (let step = 0; step < 256; step++) {
+          const n = ex.burin_wasm_etch_ssr_html_chunk(offset) >>> 0;
+          if (n === 0) break;
+          chunks.push(mem().slice(htmlPtr, htmlPtr + n));
+          offset += n;
+        }
+        const total = new Uint8Array(offset);
+        let pos = 0;
+        for (const c of chunks) {
+          total.set(c, pos);
+          pos += c.byteLength;
+        }
+        return dec.decode(total);
+      }
+
       let canvas = null;
       function mountSsrProjection() {
-        const htmlLen = ex.burin_wasm_etch_ssr_html();
-        if (htmlLen <= 0) throw new Error("burin_wasm_etch_ssr_html returned 0 bytes");
-        const htmlPtr = ex.burin_wasm_html_buf_ptr();
-        const ssrHtml = dec.decode(mem().subarray(htmlPtr, htmlPtr + htmlLen));
+        while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
+        const ssrHtml = readFullSsrHtml();
         ssrSource.textContent = ssrHtml;
 
         const parsed = new DOMParser().parseFromString(ssrHtml, "text/html");
@@ -270,8 +292,7 @@
           if (nbytes <= 0) break;
           const ptr = ex.burin_wasm_dom_patch_buf_ptr();
           const slice = mem().subarray(ptr, ptr + nbytes);
-          totalPatches += Math.floor(nbytes / 128);
-          host.applyPatchBuffer(slice, opts);
+          totalPatches += host.applyPatchBuffer(slice, opts);
         }
         syncTelemetry();
       }
@@ -284,7 +305,7 @@
         }
         const ptr = ex.burin_wasm_cmd_ptr();
         mem().set(encoded.subarray(0, len), ptr);
-        return { ptr, len };
+        return { ptr, len, truncated: encoded.length > maxBytes };
       }
 
       let island = null;
@@ -307,19 +328,26 @@
       }
 
       function navigate(path, fromPopState = false) {
+        if (typeof path !== "string") return false;
+        const encoded = enc.encode(path);
+        if (encoded.length === 0 || encoded.length > 92) return false;
         const { ptr, len } = writeScratchString(path, 92);
         const rc = ex.burin_wasm_etch_navigate(ptr, len);
         if (rc === 0) {
           routeEl.textContent = path;
+          const basePath = path.split(/[?#]/)[0];
           for (const btn of document.querySelectorAll(".nav-btn")) {
-            btn.classList.toggle("active", btn.dataset.route === path);
+            btn.classList.toggle("active", btn.dataset.route === basePath);
           }
           drainAndApply({ suppressRouteHistory: Boolean(fromPopState) });
+          return true;
         }
+        return false;
       }
 
       host = new BurinDomHost({
         root: ssrMount,
+        externalRoots: [islandSlot],
         callbacks: {
           onClick(nodeId, target) {
             const role = target?.getAttribute?.("role");
@@ -355,13 +383,15 @@
       }
 
       const knownRoutes = new Set(["/overview", "/telemetry", "/canvas"]);
-      const initialRoute = knownRoutes.has(window.location.pathname) ? window.location.pathname : "/overview";
-      drainAndApply({ suppressRouteHistory: true });
+      const initialPathname = knownRoutes.has(window.location.pathname) ? window.location.pathname : "/overview";
+      const fullCandidate = `${initialPathname}${window.location.search || ""}${window.location.hash || ""}`;
+      const initialRoute = enc.encode(fullCandidate).length <= 92 ? fullCandidate : initialPathname;
       if (initialRoute !== "/overview") {
         navigate(initialRoute, true);
       } else {
         routeEl.textContent = "/overview";
       }
+      syncTelemetry();
       remountIsland();
 
       const snapshotMode = new URLSearchParams(window.location.search).has("snapshot");

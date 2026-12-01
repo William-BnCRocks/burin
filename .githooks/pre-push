@@ -21,8 +21,13 @@ fi
 base_ref="$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)"
 changed_zig="$( { git diff --name-only --diff-filter=ACMR "$base_ref"...HEAD -- '*.zig'; git diff --name-only --diff-filter=ACMR HEAD -- '*.zig'; } 2>/dev/null | sort -u || true)"
 if [ -n "$changed_zig" ]; then
-  # shellcheck disable=SC2086
-  "$zig_bin" fmt --check $changed_zig
+  OLD_IFS="$IFS"
+  IFS='
+'
+  for zf in $changed_zig; do
+    [ -n "$zf" ] && "$zig_bin" fmt --check "$zf"
+  done
+  IFS="$OLD_IFS"
 fi
 
 if [ -f "build.zig" ]; then

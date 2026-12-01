@@ -1,5 +1,7 @@
 export const DOM_PATCH_MAGIC = 0xB0D7;
 export const PATCH_SIZE = 128;
+export const PATCH_FLAG_CHECKED = 1 << 0;
+export const PATCH_FLAG_FOCUSABLE = 1 << 1;
 
 export const OP_SET_TEXT = 1;
 export const OP_SET_CHECKED = 2;
@@ -14,7 +16,7 @@ export const OP_MOUNT_ISLAND = 10;
 export const OP_RESYNC = 11;
 export const OP_REMOVE_SURFACE = 12;
 
-const ROLE_TAG = {
+export const ROLE_TAG = {
   0: "div",      // container
   1: "button",   // button
   2: "button",   // switch_ctrl
@@ -28,7 +30,7 @@ const ROLE_TAG = {
   10: "canvas",  // canvas_island
 };
 
-const ROLE_NAME = {
+export const ROLE_NAME = {
   0: "container",
   1: "button",
   2: "switch_ctrl",
@@ -57,15 +59,35 @@ export function isSafeHref(url) {
   return url.startsWith("https://") || url.startsWith("http://");
 }
 
+function makeResyncPatch() {
+  return {
+    op: OP_RESYNC,
+    role: 0,
+    nodeId: 0,
+    parentId: 0,
+    surfaceId: 0,
+    rect: [0, 0, 0, 0],
+    flags: 0,
+    text: "",
+  };
+}
+
 export function decodePatchBuffer(bytes) {
+  if (!bytes || bytes.byteLength === 0) return [];
+  if (bytes.byteLength % PATCH_SIZE !== 0) {
+    return [makeResyncPatch()];
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const count = Math.floor(bytes.byteLength / PATCH_SIZE);
+  const count = bytes.byteLength / PATCH_SIZE;
   const out = [];
   for (let i = 0; i < count; i++) {
     const base = i * PATCH_SIZE;
     const magic = view.getUint16(base + 0, true);
-    if (magic !== DOM_PATCH_MAGIC) continue;
     const op = view.getUint8(base + 2);
+    if (magic !== DOM_PATCH_MAGIC || op < OP_SET_TEXT || op > OP_REMOVE_SURFACE) {
+      out.push(makeResyncPatch());
+      break;
+    }
     const role = view.getUint8(base + 3);
     const nodeId = view.getUint32(base + 4, true);
     const parentId = view.getUint32(base + 8, true);
@@ -77,8 +99,12 @@ export function decodePatchBuffer(bytes) {
       view.getFloat32(base + 28, true),
     ];
     const flags = view.getUint8(base + 32);
-    const textLen = Math.min(92, view.getUint8(base + 33));
-    const text = textLen > 0 ? decoder.decode(bytes.subarray(base + 36, base + 36 + textLen)) : "";
+    const rawTextLen = view.getUint8(base + 33);
+    if (rawTextLen > 92) {
+      out.push(makeResyncPatch());
+      break;
+    }
+    const text = rawTextLen > 0 ? decoder.decode(bytes.subarray(base + 36, base + 36 + rawTextLen)) : "";
     out.push({ op, role, nodeId, parentId, surfaceId, rect, flags, text });
   }
   return out;
@@ -86,59 +112,199 @@ export function decodePatchBuffer(bytes) {
 
 const DEFAULT_VERT_GLSL = `#version 300 es
 precision highp float;
+precision highp int;
 layout(location = 0) in vec4 a_rect;
 layout(location = 1) in vec4 a_radii;
-layout(location = 2) in vec4 a_fill;
-layout(location = 3) in vec4 a_border;
-layout(location = 4) in vec4 a_shadow;
-layout(location = 5) in vec4 a_clip;
+layout(location = 2) in vec4 a_fill_rgba;
+layout(location = 3) in vec4 a_border_rgba;
+layout(location = 4) in vec4 a_shadow_rgba;
+layout(location = 5) in vec4 a_clip_rect;
 layout(location = 6) in vec4 a_params;
 layout(location = 7) in uvec4 a_meta;
 uniform vec2 u_viewport;
-out vec2 v_local;
-out vec2 v_size;
-out vec4 v_radii;
-out vec4 v_fill;
-out vec4 v_border;
-out float v_border_w;
+out vec2 v_logical_pos;
+flat out vec4 v_rect;
+flat out vec4 v_radii;
+flat out vec4 v_fill_rgba;
+flat out vec4 v_border_rgba;
+flat out vec4 v_shadow_rgba;
+flat out vec4 v_clip_rect;
+flat out vec4 v_params;
+flat out uint v_kind;
+flat out uint v_flags;
 void main() {
   vec2 corners[6] = vec2[6](
-    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0),
-    vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0)
+    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+    vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
   );
   vec2 uv = corners[gl_VertexID];
-  vec2 pos = a_rect.xy + uv * a_rect.zw;
-  vec2 ndc = (pos / u_viewport) * 2.0 - 1.0;
-  gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-  v_local = uv * a_rect.zw;
-  v_size = a_rect.zw;
+  uint kind = a_meta.x;
+  vec2 box_min;
+  vec2 box_max;
+  if (kind == 4u) {
+    float r = max(0.5, a_params.x * 0.5) + a_params.y + 2.0;
+    box_min = min(a_rect.xy, a_rect.zw) - vec2(r);
+    box_max = max(a_rect.xy, a_rect.zw) + vec2(r);
+  } else if (kind == 5u) {
+    float pad = a_rect.z + max(1.0, a_rect.w) * 0.5 + a_radii.z + 2.0;
+    box_min = a_rect.xy - vec2(pad);
+    box_max = a_rect.xy + vec2(pad);
+  } else {
+    float has_grad = (a_meta.y & 4u) != 0u ? 1.0 : 0.0;
+    float has_spec = (a_meta.y & 2u) != 0u ? 1.0 : 0.0;
+    float sox = has_grad > 0.5 ? 0.0 : abs(a_params.z);
+    float soy = has_spec > 0.5 ? 0.0 : abs(a_params.w);
+    float pad = a_params.y * 2.5 + max(sox, soy) + 2.0;
+    box_min = a_rect.xy - vec2(pad);
+    box_max = a_rect.xy + a_rect.zw + vec2(pad);
+  }
+  vec2 pos = mix(box_min, box_max, uv);
+  vec2 ndc = vec2(
+    (pos.x / max(u_viewport.x, 1.0)) * 2.0 - 1.0,
+    1.0 - (pos.y / max(u_viewport.y, 1.0)) * 2.0
+  );
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_logical_pos = pos;
+  v_rect = a_rect;
   v_radii = a_radii;
-  v_fill = a_fill;
-  v_border = a_border;
-  v_border_w = a_params.x;
+  v_fill_rgba = a_fill_rgba;
+  v_border_rgba = a_border_rgba;
+  v_shadow_rgba = a_shadow_rgba;
+  v_clip_rect = a_clip_rect;
+  v_params = a_params;
+  v_kind = kind;
+  v_flags = a_meta.y;
 }`;
 
 const DEFAULT_FRAG_GLSL = `#version 300 es
 precision highp float;
-in vec2 v_local;
-in vec2 v_size;
-in vec4 v_radii;
-in vec4 v_fill;
-in vec4 v_border;
-in float v_border_w;
-out vec4 out_color;
+precision highp int;
+in vec2 v_logical_pos;
+flat in vec4 v_rect;
+flat in vec4 v_radii;
+flat in vec4 v_fill_rgba;
+flat in vec4 v_border_rgba;
+flat in vec4 v_shadow_rgba;
+flat in vec4 v_clip_rect;
+flat in vec4 v_params;
+flat in uint v_kind;
+flat in uint v_flags;
+uniform sampler2D u_glyph_atlas;
+uniform sampler2D u_image_atlas;
+uniform vec2 u_glyph_atlas_size;
+uniform vec2 u_image_atlas_size;
+out vec4 fragColor;
+float selectCornerRadius(vec2 p, vec4 radii) {
+  if (p.x >= 0.0) {
+    return (p.y >= 0.0) ? radii.z : radii.y;
+  } else {
+    return (p.y >= 0.0) ? radii.w : radii.x;
+  }
+}
+float sdRoundedBox4(vec2 p, vec2 b, vec4 radii) {
+  float r = min(selectCornerRadius(p, radii), min(b.x, b.y));
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+float sdSegment(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
 void main() {
-  vec2 half_sz = v_size * 0.5;
-  vec2 p = v_local - half_sz;
-  float r = min(v_radii.x, min(half_sz.x, half_sz.y));
-  vec2 q = abs(p) - (half_sz - vec2(r));
-  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-  float aa = max(fwidth(d), 0.75);
-  float fill_a = 1.0 - smoothstep(-aa, aa, d);
-  if (fill_a <= 0.001) discard;
-  float border_t = v_border_w > 0.0 ? smoothstep(-v_border_w - aa, -v_border_w + aa, d) : 0.0;
-  vec4 col = mix(v_fill, v_border, border_t * v_border.a);
-  out_color = vec4(col.rgb, col.a * fill_a);
+  if ((v_flags & 1u) != 0u) {
+    if (v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||
+        v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {
+      discard;
+    }
+  }
+  if (v_kind == 1u) {
+    vec2 t = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4));
+    if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;
+    vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_glyph_atlas_size, vec2(1.0));
+    float cov = texture(u_glyph_atlas, uv).r;
+    fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+  } else if (v_kind == 2u) {
+    vec2 half_ext = v_rect.zw * 0.5;
+    vec2 center = v_rect.xy + half_ext;
+    float sd = sdRoundedBox4(v_logical_pos - center, half_ext, v_radii);
+    float cov = clamp(0.5 - sd, 0.0, 1.0);
+    if (cov <= 0.001) discard;
+    float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
+    vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
+    if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+      float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+      float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+      col = mix(col, v_border_rgba, ring);
+    }
+    fragColor = vec4(col.rgb, col.a * cov);
+  } else if (v_kind == 3u) {
+    vec2 half_ext = max(v_rect.zw * 0.5, vec2(1.0));
+    vec2 center = v_rect.xy + half_ext;
+    float d = length((v_logical_pos - center) / half_ext);
+    float t = clamp(1.0 - d, 0.0, 1.0);
+    float falloff = t * t * (3.0 - 2.0 * t);
+    if (falloff <= 0.001) discard;
+    fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
+  } else if (v_kind == 4u) {
+    float r = max(0.5, v_params.x * 0.5);
+    float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);
+    float cov = clamp(0.5 + (r - d), 0.0, 1.0);
+    if (cov <= 0.001) discard;
+    fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+  } else if (v_kind == 5u) {
+    float sweep = clamp(v_radii.y, 0.0, 6.2831853);
+    if (sweep <= 1e-4) discard;
+    vec2 d = v_logical_pos - v_rect.xy;
+    float radius = v_rect.z;
+    float half_t = max(0.5, v_rect.w * 0.5);
+    float rel = mod(atan(d.y, d.x) - v_radii.x, 6.2831853);
+    float arc_d = abs(length(d) - radius);
+    if (rel > sweep) {
+      vec2 c0 = vec2(cos(v_radii.x), sin(v_radii.x)) * radius;
+      float end_a = v_radii.x + sweep;
+      vec2 c1 = vec2(cos(end_a), sin(end_a)) * radius;
+      arc_d = min(length(d - c0), length(d - c1));
+    }
+    float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
+    if (cov <= 0.001) discard;
+    fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+  } else if (v_kind == 6u) {
+    vec2 half_ext = v_rect.zw * 0.5;
+    vec2 center = v_rect.xy + half_ext;
+    float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));
+    float sd = sdRoundedBox4(v_logical_pos - center, half_ext, vec4(r));
+    float cov = clamp(0.5 - sd, 0.0, 1.0);
+    if (cov <= 0.001) discard;
+    vec2 t = clamp((v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4)), 0.0, 1.0);
+    vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_image_atlas_size, vec2(1.0));
+    vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;
+    if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+      float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+      float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+      tex = mix(tex, v_border_rgba, ring);
+    }
+    fragColor = vec4(tex.rgb, tex.a * cov);
+  } else {
+    vec2 half_ext = v_rect.zw * 0.5;
+    vec2 center = v_rect.xy + half_ext;
+    float sd = sdRoundedBox4(v_logical_pos - center, half_ext, v_radii);
+    float cov = clamp(0.5 - sd, 0.0, 1.0);
+    if (cov <= 0.001) discard;
+    bool has_grad = (v_flags & 4u) != 0u;
+    vec4 col = v_fill_rgba;
+    if (has_grad) {
+      float nx = (v_logical_pos.x - v_rect.x) / max(v_rect.z, 1.0);
+      float ny = (v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0);
+      float gt = clamp((nx - 0.5) * cos(v_params.z) + (ny - 0.5) * sin(v_params.z) + 0.5, 0.0, 1.0);
+      col = mix(v_fill_rgba, v_border_rgba, gt);
+    } else if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+      float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+      float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+      col = mix(col, v_border_rgba, ring);
+    }
+    fragColor = vec4(col.rgb, col.a * cov);
+  }
 }`;
 
 export class BurinWebGL2Island {
@@ -147,13 +313,42 @@ export class BurinWebGL2Island {
     if (!gl) throw new Error("WebGL2 unavailable");
     this.canvas = canvas;
     this.gl = gl;
-    this.program = this._compileProgram(gl, vertexGlsl, fragmentGlsl);
+    this.vertexGlsl = vertexGlsl;
+    this.fragmentGlsl = fragmentGlsl;
+    this.contextLost = false;
+    this.glyphSize = [1024, 1024];
+    this.imageSize = [512, 512];
+    this._lastGlyphBytes = null;
+    this._lastImageBytes = null;
+    this._initGlResources();
+
+    this._onContextLost = (ev) => {
+      ev.preventDefault?.();
+      this.contextLost = true;
+    };
+    this._onContextRestored = () => {
+      this.contextLost = false;
+      this._initGlResources();
+      if (this._lastGlyphBytes) {
+        this.uploadGlyphAtlasR8(this.glyphSize[0], this.glyphSize[1], this._lastGlyphBytes);
+      }
+      if (this._lastImageBytes) {
+        this.uploadImageAtlasRgba(this.imageSize[0], this.imageSize[1], this._lastImageBytes);
+      }
+    };
+    if (typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("webglcontextlost", this._onContextLost);
+      canvas.addEventListener("webglcontextrestored", this._onContextRestored);
+    }
+  }
+
+  _initGlResources() {
+    const gl = this.gl;
+    this.program = this._compileProgram(gl, this.vertexGlsl, this.fragmentGlsl);
     this.vao = gl.createVertexArray();
     this.instanceBuf = gl.createBuffer();
     this.glyphTex = this._createTexture(gl, gl.TEXTURE0, false);
     this.imageTex = this._createTexture(gl, gl.TEXTURE1, true);
-    this.glyphSize = [1024, 1024];
-    this.imageSize = [1024, 1024];
     this.uViewport = gl.getUniformLocation(this.program, "u_viewport");
     this.uGlyphAtlas = gl.getUniformLocation(this.program, "u_glyph_atlas");
     this.uImageAtlas = gl.getUniformLocation(this.program, "u_image_atlas");
@@ -228,8 +423,10 @@ export class BurinWebGL2Island {
   }
 
   uploadGlyphAtlasR8(width, height, r8Bytes) {
-    const gl = this.gl;
     this.glyphSize = [width, height];
+    this._lastGlyphBytes = r8Bytes;
+    if (this.contextLost) return;
+    const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.glyphTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -237,8 +434,10 @@ export class BurinWebGL2Island {
   }
 
   uploadImageAtlasRgba(width, height, rgbaBytes) {
-    const gl = this.gl;
     this.imageSize = [width, height];
+    this._lastImageBytes = rgbaBytes;
+    if (this.contextLost) return;
+    const gl = this.gl;
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -246,7 +445,9 @@ export class BurinWebGL2Island {
   }
 
   drawInstances(logicalW, logicalH, instanceBytes, clearRgba = [0.07, 0.08, 0.09, 1.0]) {
+    if (this.contextLost) return;
     const gl = this.gl;
+    if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
     const count = Math.floor(instanceBytes.byteLength / 128);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(clearRgba[0], clearRgba[1], clearRgba[2], clearRgba[3]);
@@ -270,18 +471,25 @@ export class BurinWebGL2Island {
   }
 
   destroy() {
+    if (typeof this.canvas?.removeEventListener === "function") {
+      this.canvas.removeEventListener("webglcontextlost", this._onContextLost);
+      this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored);
+    }
     const gl = this.gl;
-    gl.deleteTexture(this.glyphTex);
-    gl.deleteTexture(this.imageTex);
-    gl.deleteBuffer(this.instanceBuf);
-    gl.deleteVertexArray(this.vao);
-    gl.deleteProgram(this.program);
+    if (!this.contextLost) {
+      gl.deleteTexture(this.glyphTex);
+      gl.deleteTexture(this.imageTex);
+      gl.deleteBuffer(this.instanceBuf);
+      gl.deleteVertexArray(this.vao);
+      gl.deleteProgram(this.program);
+    }
   }
 }
 
 export class BurinDomHost {
-  constructor({ root, callbacks = {} }) {
+  constructor({ root, externalRoots = [], callbacks = {} }) {
     this.root = root;
+    this.externalRoots = Array.isArray(externalRoots) ? externalRoots : [];
     this.callbacks = callbacks;
     this.nodes = new Map();
     this.islands = new Map();
@@ -290,14 +498,21 @@ export class BurinDomHost {
     this._bindEvents();
   }
 
+  _allRoots() {
+    return [this.root, ...this.externalRoots].filter(Boolean);
+  }
+
   _indexExistingDom() {
-    const els = this.root.querySelectorAll("[data-node-id]");
-    for (const el of els) {
-      const id = Number(el.getAttribute("data-node-id"));
-      if (Number.isFinite(id) && id > 0) {
-        this.nodes.set(id, el);
-        if (el.tagName === "CANVAS" || el.hasAttribute("data-burin-island-id")) {
-          this._registerIsland(id, el);
+    for (const r of this._allRoots()) {
+      if (typeof r.querySelectorAll !== "function") continue;
+      const els = r.querySelectorAll("[data-node-id]");
+      for (const el of els) {
+        const id = Number(el.getAttribute("data-node-id"));
+        if (Number.isFinite(id) && id > 0) {
+          this.nodes.set(id, el);
+          if (el.tagName === "CANVAS" || el.hasAttribute("data-burin-island-id")) {
+            this._registerIsland(id, el);
+          }
         }
       }
     }
@@ -428,12 +643,34 @@ export class BurinDomHost {
     this.nodes.delete(rootId);
   }
 
+  _configureElementForRole(el, nodeId, role) {
+    el.setAttribute("data-node-id", String(nodeId));
+    if (ROLE_NAME[role]) el.setAttribute("data-role", ROLE_NAME[role]);
+    if (role === 2) el.setAttribute("role", "switch");
+    else if (typeof el.removeAttribute === "function") el.removeAttribute("role");
+    if (role === 8) {
+      if (!el.hasAttribute("href")) el.setAttribute("href", "#");
+    } else if (typeof el.removeAttribute === "function") {
+      el.removeAttribute("href");
+    }
+    if (role === 9) el.setAttribute("type", "text");
+    else if (typeof el.removeAttribute === "function") el.removeAttribute("type");
+    if (role === 10) el.setAttribute("data-burin-island-id", String(nodeId));
+    else if (typeof el.removeAttribute === "function") el.removeAttribute("data-burin-island-id");
+  }
+
   applyPatchBuffer(bytes, opts = {}) {
     const patches = decodePatchBuffer(bytes);
+    let applied = 0;
     for (const p of patches) {
+      applied += 1;
+      if (p.op === OP_RESYNC) {
+        this.callbacks.onResync?.();
+        break;
+      }
       this._applyOne(p, opts);
     }
-    return patches.length;
+    return applied;
   }
 
   _applyOne({ op, role, nodeId, parentId, surfaceId, rect, flags, text }, opts = {}) {
@@ -446,18 +683,40 @@ export class BurinDomHost {
             ? this.root.querySelector(`section[data-surface-id="${surfaceId}"]`) || this.root.querySelector("main")
             : null) ||
           this.root;
-        if (!el) {
+        const desiredTag = (ROLE_TAG[role] || "div").toUpperCase();
+        if (el && (el.tagName !== desiredTag || el.getAttribute("data-role") !== (ROLE_NAME[role] || null))) {
+          if (this.islands.has(nodeId)) {
+            this.resizeObserver?.unobserve(el);
+            this.islands.delete(nodeId);
+            this.callbacks.onUnmountIsland?.(nodeId);
+          }
+          const replacement = document.createElement(ROLE_TAG[role] || "div");
+          this._configureElementForRole(replacement, nodeId, role);
+          if (role !== 9 && role !== 10 && Array.isArray(el.children)) {
+            for (const child of [...el.children]) {
+              if (child.nodeType === 1) replacement.appendChild(child);
+            }
+          }
+          const parent = el.parent || el.parentNode || targetParent;
+          if (typeof el.replaceWith === "function") {
+            el.replaceWith(replacement);
+          } else if (parent) {
+            if (typeof parent.insertBefore === "function") parent.insertBefore(replacement, el);
+            el.remove?.();
+          }
+          el = replacement;
+          this.nodes.set(nodeId, el);
+        } else if (!el) {
           el = document.createElement(ROLE_TAG[role] || "div");
-          el.setAttribute("data-node-id", String(nodeId));
-          if (ROLE_NAME[role]) el.setAttribute("data-role", ROLE_NAME[role]);
-          if (role === 2) el.setAttribute("role", "switch");
-          if (role === 8) el.setAttribute("href", "#");
-          if (role === 9) el.setAttribute("type", "text");
-          if (role === 10) el.setAttribute("data-burin-island-id", String(nodeId));
+          this._configureElementForRole(el, nodeId, role);
           targetParent.appendChild(el);
           this.nodes.set(nodeId, el);
-        } else if (el.parentNode && el.parentNode !== targetParent && parentId > 0 && this.nodes.has(parentId)) {
-          targetParent.appendChild(el);
+        } else {
+          this._configureElementForRole(el, nodeId, role);
+          const curParent = el.parent || el.parentNode;
+          if (curParent && curParent !== targetParent && parentId > 0 && this.nodes.has(parentId)) {
+            targetParent.appendChild(el);
+          }
         }
         if (role === 9) {
           if (el.value !== text) el.value = text;
@@ -465,7 +724,9 @@ export class BurinDomHost {
           this._setNodeText(el, text);
         }
         if (role === 2) {
-          el.setAttribute("aria-checked", (flags & 1) ? "true" : "false");
+          el.setAttribute("aria-checked", (flags & PATCH_FLAG_CHECKED) ? "true" : "false");
+        } else if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("aria-checked");
         }
         if (rect[2] > 0 && rect[3] > 0) {
           el.setAttribute("data-rect", `${rect[0].toFixed(1)},${rect[1].toFixed(1)},${rect[2].toFixed(1)},${rect[3].toFixed(1)}`);
@@ -491,7 +752,7 @@ export class BurinDomHost {
       }
       case OP_SET_CHECKED: {
         const el = this.nodes.get(nodeId);
-        if (el) el.setAttribute("aria-checked", (flags & 1) ? "true" : "false");
+        if (el) el.setAttribute("aria-checked", (flags & PATCH_FLAG_CHECKED) ? "true" : "false");
         break;
       }
       case OP_SET_FOCUS: {
@@ -518,14 +779,22 @@ export class BurinDomHost {
       case OP_PUSH_ROUTE: {
         if (!opts.suppressRouteHistory && typeof window !== "undefined" && isSafeHref(text) && text.startsWith("/")) {
           const cur = `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
-          if (cur !== text) window.history.pushState({ burin: true }, "", text);
+          if (cur !== text) {
+            try {
+              window.history.pushState({ burin: true }, "", text);
+            } catch (_) {}
+          }
         }
         break;
       }
       case OP_REPLACE_ROUTE: {
         if (!opts.suppressRouteHistory && typeof window !== "undefined" && isSafeHref(text) && text.startsWith("/")) {
           const cur = `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
-          if (cur !== text) window.history.replaceState({ burin: true }, "", text);
+          if (cur !== text) {
+            try {
+              window.history.replaceState({ burin: true }, "", text);
+            } catch (_) {}
+          }
         }
         break;
       }
@@ -560,6 +829,9 @@ export class BurinDomHost {
     this.root.removeEventListener("keydown", this._onKeyDown);
     if (typeof window !== "undefined") {
       window.removeEventListener("popstate", this._onPopState);
+    }
+    for (const id of this.islands.keys()) {
+      this.callbacks.onUnmountIsland?.(id);
     }
     this.resizeObserver?.disconnect();
     this.islands.clear();
