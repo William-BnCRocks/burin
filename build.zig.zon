@@ -13,6 +13,12 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "include",
+        "hosts",
+        "shaders",
+        "examples",
+        "demo",
         "README.md",
+        "LICENSE",
     },
 }
