@@ -497,6 +497,58 @@ pub const EtchCompositor = struct {
                     created_stage = true;
                 }
 
+                const is_new = !self.surfaces[slot].alive;
+                const prev_root_id: u32 = if (is_new) 0 else self.surfaces[slot].root_node_id;
+                var emitted_promoted_insert = false;
+                if (!is_new and prev_root_id != 0 and prev_root_id != c.root_node_id) {
+                    // If the new root already exists inside the old root's subtree, reparent it to the stage root
+                    // and emit its insert_node move patch BEFORE retiring and removing the old root so DOM children survive.
+                    if (c.root_node_id != 0) {
+                        if (self.kernel.arena.findIndexById(c.root_node_id)) |new_idx| {
+                            const new_node = &self.kernel.arena.nodes[new_idx];
+                            var lbl_copy: [64]u8 = @splat(0);
+                            const l_len = new_node.label_len;
+                            @memcpy(lbl_copy[0..l_len], new_node.label[0..l_len]);
+                            var promoted_style = new_node.style;
+                            promoted_style.pos_x = c.bounds[0];
+                            promoted_style.pos_y = c.bounds[1];
+                            promoted_style.width = @max(1.0, c.bounds[2]);
+                            promoted_style.height = @max(1.0, c.bounds[3]);
+                            promoted_style.position = .absolute;
+                            _ = self.kernel.arena.upsertNode(
+                                c.root_node_id,
+                                COMPOSITOR_ROOT_NODE_ID,
+                                promoted_style,
+                                lbl_copy[0..l_len],
+                            ) catch {};
+                            if (emit_responses) {
+                                const rnd = &self.kernel.arena.nodes[new_idx];
+                                var pflags: u8 = 0;
+                                if (rnd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                                if (rnd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+                                if (self.focused_node == rnd.id) pflags |= dom_patch.DomPatch.FLAG_FOCUSED;
+                                _ = self.dom_patches.push(dom_patch.DomPatch.initText(
+                                    .insert_node,
+                                    rnd.id,
+                                    COMPOSITOR_ROOT_NODE_ID,
+                                    c.surface_id,
+                                    @backingInt(rnd.style.role),
+                                    pflags,
+                                    .{ c.bounds[0], c.bounds[1], @max(1.0, c.bounds[2]), @max(1.0, c.bounds[3]) },
+                                    rnd.labelSlice(),
+                                ));
+                                emitted_promoted_insert = true;
+                            }
+                        }
+                    }
+                    _ = self.kernel.arena.removeSubtree(prev_root_id);
+                    self.pruneOrphanHrefs();
+                    if (emit_responses) {
+                        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.remove_node, prev_root_id, 0, c.surface_id, 0, 0, .{ 0, 0, 0, 0 }, ""));
+                    }
+                    self.kernel.layout_dirty = true;
+                }
+
                 if (c.root_node_id != 0 and self.kernel.arena.findIndexById(c.root_node_id) == null) {
                     const style: layout.NodeStyle = .{
                         .pos_x = c.bounds[0],
@@ -524,33 +576,16 @@ pub const EtchCompositor = struct {
                     self.kernel.layout_dirty = true;
                 }
 
-                const is_new = !self.surfaces[slot].alive;
-                const prev_root_id: u32 = if (is_new) 0 else self.surfaces[slot].root_node_id;
                 if (!is_new and prev_root_id != 0 and prev_root_id != c.root_node_id) {
-                    // If the new root already exists inside the old root's subtree, reparent it to the stage root first.
-                    if (c.root_node_id != 0) {
-                        if (self.kernel.arena.findIndexById(c.root_node_id)) |new_idx| {
-                            const new_node = &self.kernel.arena.nodes[new_idx];
-                            var lbl_copy: [64]u8 = @splat(0);
-                            const l_len = new_node.label_len;
-                            @memcpy(lbl_copy[0..l_len], new_node.label[0..l_len]);
-                            _ = self.kernel.arena.upsertNode(
-                                c.root_node_id,
-                                COMPOSITOR_ROOT_NODE_ID,
-                                new_node.style,
-                                lbl_copy[0..l_len],
-                            ) catch {};
+                    if (self.focused_node != 0 and self.kernel.arena.findIndexById(self.focused_node) == null) {
+                        if (self.focused_surface == c.surface_id or self.focused_surface == 0 or (c.flags & SURFACE_FLAG_FOCUSED) != 0) {
+                            self.focused_node = c.root_node_id;
+                        } else if (self.findSurfaceIndex(self.focused_surface)) |fidx| {
+                            self.focused_node = self.surfaces[fidx].root_node_id;
+                        } else {
+                            self.focused_node = 0;
                         }
                     }
-                    _ = self.kernel.arena.removeSubtree(prev_root_id);
-                    self.pruneOrphanHrefs();
-                    if (emit_responses) {
-                        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.remove_node, prev_root_id, 0, c.surface_id, 0, 0, .{ 0, 0, 0, 0 }, ""));
-                    }
-                    if (self.focused_node != 0 and self.kernel.arena.findIndexById(self.focused_node) == null) {
-                        self.focused_node = c.root_node_id;
-                    }
-                    self.kernel.layout_dirty = true;
                 }
                 var z_val: i32 = c.z_layer;
                 if (z_val == 0) {
@@ -603,7 +638,7 @@ pub const EtchCompositor = struct {
 
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
-                    if (c.root_node_id != 0) {
+                    if (c.root_node_id != 0 and !emitted_promoted_insert) {
                         if (self.kernel.arena.findIndexById(c.root_node_id)) |ridx| {
                             const rnd = &self.kernel.arena.nodes[ridx];
                             var pflags: u8 = 0;
@@ -3050,4 +3085,88 @@ test "surface root replacement retires previous root subtree and leaves zero orp
     try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(20));
     try std.testing.expect(comp.kernel.arena.hitTest(2.0, 2.0) != @as(?u32, 100));
     try std.testing.expect(comp.kernel.arena.hitTest(2.0, 2.0) != @as(?u32, 200));
+}
+
+test "surface root replacement handles descendant promotion, full-arena slot reuse, focus preservation, and invalid UTF-8 JSON" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(400, 300);
+
+    // 1. Descendant promotion emits insert_node for the promoted root BEFORE remove_node for the retired root.
+    var s1 = makeCreateSurface(1, 1, 10, "s1");
+    _ = try comp.dispatch(&s1);
+    var n11 = makeUpsertSwitch(2, 11, 10, "child");
+    _ = try comp.dispatch(&n11);
+    var n12 = makeUpsertSwitch(3, 12, 11, "grand");
+    _ = try comp.dispatch(&n12);
+    comp.dom_patches.clear();
+
+    var s1_promote = makeCreateSurface(4, 1, 11, "s1");
+    _ = try comp.dispatch(&s1_promote);
+    try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(10));
+    try std.testing.expect(comp.kernel.arena.findIndexById(11) != null);
+    try std.testing.expect(comp.kernel.arena.findIndexById(12) != null);
+
+    var pbuf: [8 * @sizeOf(dom_patch.DomPatch)]u8 = @splat(0);
+    const plen = comp.dom_patches.drainBytes(&pbuf);
+    const pcount = plen / @sizeOf(dom_patch.DomPatch);
+    try std.testing.expect(pcount >= 2);
+    const p0 = std.mem.bytesToValue(dom_patch.DomPatch, pbuf[0..@sizeOf(dom_patch.DomPatch)]);
+    const p1 = std.mem.bytesToValue(dom_patch.DomPatch, pbuf[@sizeOf(dom_patch.DomPatch) .. 2 * @sizeOf(dom_patch.DomPatch)]);
+    try std.testing.expectEqual(@backingInt(dom_patch.PatchOp.insert_node), p0.op);
+    try std.testing.expectEqual(@as(u32, 11), p0.node_id);
+    try std.testing.expectEqual(@backingInt(dom_patch.PatchOp.remove_node), p1.op);
+    try std.testing.expectEqual(@as(u32, 10), p1.node_id);
+
+    // 2. Replacing an unfocused surface does not steal focused_node from the focused surface.
+    var s2 = makeCreateSurface(5, 2, 200, "s2");
+    s2.payload.create_surface.flags = SURFACE_FLAG_FOCUSED;
+    s2.finalize();
+    _ = try comp.dispatch(&s2);
+    try std.testing.expectEqual(@as(u32, 2), comp.focused_surface);
+    comp.focused_node = 12;
+    var s1_replace = makeCreateSurface(6, 1, 30, "s1");
+    _ = try comp.dispatch(&s1_replace);
+    try std.testing.expectEqual(@as(u32, 2), comp.focused_surface);
+    try std.testing.expectEqual(@as(u32, 200), comp.focused_node);
+
+    // 3. writeSemanticJson replaces malformed UTF-8 sequences with U+FFFD.
+    var bad_surface = makeCreateSurface(7, 1, 30, "ok");
+    bad_surface.payload.create_surface.title = @splat(0);
+    bad_surface.payload.create_surface.title[0] = 'A';
+    bad_surface.payload.create_surface.title[1] = 0xFF;
+    bad_surface.payload.create_surface.title[2] = 0xE2;
+    bad_surface.payload.create_surface.title[3] = 0x82;
+    bad_surface.payload.create_surface.title[4] = 'B';
+    bad_surface.payload.create_surface.title_len = 5;
+    bad_surface.finalize();
+    _ = try comp.dispatch(&bad_surface);
+
+    var jbuf: [4096]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&jbuf);
+    try comp.writeSemanticJson(&jw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, jw.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, jw.buffered(), "\\ufffd") != null);
+
+    // 4. Full arena root replacement retires the old subtree first so freed slots are reused.
+    comp.initInPlace(400, 300);
+    var s_full = makeCreateSurface(10, 1, 10, "full");
+    _ = try comp.dispatch(&s_full);
+    var next_id: u32 = 11;
+    while (comp.kernel.arena.node_count < layout.MAX_NODES) : (next_id += 1) {
+        var child = makeUpsertSwitch(next_id, next_id, 10, "fill");
+        _ = try comp.dispatch(&child);
+        while (comp.popResponse()) |_| {}
+    }
+    try std.testing.expectEqual(@as(u32, layout.MAX_NODES), comp.kernel.arena.node_count);
+
+    var s_freed = makeCreateSurface(2000, 1, 9000, "freed");
+    _ = try comp.dispatch(&s_freed);
+    while (comp.popResponse()) |resp| {
+        try std.testing.expect((try resp.verify()) != .err);
+    }
+    try std.testing.expect(comp.kernel.arena.findIndexById(9000) != null);
+    try std.testing.expectEqual(@as(u32, 2), comp.kernel.arena.node_count);
 }

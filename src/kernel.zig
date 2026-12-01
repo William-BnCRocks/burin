@@ -423,13 +423,14 @@ fn writeJsonString(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
 }
 
-test "kernel writeA11yJson escapes quotes, backslashes, newlines, and invalid UTF-8 cleanly" {
+test "kernel writeA11yJson escapes quotes, control bytes, valid multibyte, and malformed UTF-8 with U+FFFD" {
     const gpa = std.testing.allocator;
     const k = try gpa.create(Kernel);
     defer gpa.destroy(k);
     k.initInPlace(320, 200);
 
-    _ = try k.arena.upsertNode(1, 0, .{ .width = 320, .height = 200 }, "root \"quoted\" \\path\nline2");
+    const raw_label = "root \"quoted\" \\path\n\r\t\x01 caf\xc3\xa9 \xff \xe2\x82 end";
+    _ = try k.arena.upsertNode(1, 0, .{ .width = 320, .height = 200 }, raw_label);
     _ = k.step(16_666_667);
 
     var out_buf: [1024]u8 = undefined;
@@ -438,4 +439,9 @@ test "kernel writeA11yJson escapes quotes, backslashes, newlines, and invalid UT
     const json_slice = fbs.buffered();
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_slice, .{});
     defer parsed.deinit();
+
+    const nodes = parsed.value.object.get("nodes").?.array;
+    try std.testing.expectEqual(@as(usize, 1), nodes.items.len);
+    const decoded_label = nodes.items[0].object.get("label").?.string;
+    try std.testing.expectEqualStrings("root \"quoted\" \\path\n\r\t\x01 caf\xc3\xa9 \xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd end", decoded_label);
 }
