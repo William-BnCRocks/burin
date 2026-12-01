@@ -1,7 +1,6 @@
 //! Band-indexed TrueType quadratic Bezier text engine.
 //! Evaluates exact quadratic curve roots per horizontal/vertical spatial band
-//! with analytical pixel coverage, small-size stem darkening, kerning,
-//! zero-I/O caller-supplied `.ttf` slice parsing, zero recursion, and zero heap allocations.
+//! with analytical pixel coverage, zero recursion, and zero heap allocations.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,898 +10,6 @@ const theme = @import("theme.zig");
 pub const NUM_BANDS: usize = 8;
 pub const MAX_CURVES_PER_BAND: usize = 48;
 pub const MAX_GLYPH_CURVES: usize = 128;
-
-pub const MAX_FACE_CURVES: usize = 4096;
-pub const MAX_FACE_KERN_PAIRS: usize = 512;
-pub const MAX_SIMPLE_POINTS: usize = 256;
-pub const MAX_SIMPLE_CONTOURS: usize = 32;
-pub const MAX_COMPOUND_COMPONENTS: usize = 8;
-
-/// Common typographic punctuation codepoints indexed by `TtfFace` in addition to ASCII 0x20..0x7E:
-/// `–` (U+2013), `—` (U+2014), `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026).
-pub const EXTRA_PUNCT_CPS = [_]u21{
-    0x2013, // – en dash
-    0x2014, // — em dash
-    0x2018, // ‘ left single quote
-    0x2019, // ’ right single quote / apostrophe
-    0x201C, // “ left double quote
-    0x201D, // ” right double quote
-    0x2026, // … horizontal ellipsis
-};
-pub const FACE_GLYPH_COUNT: usize = font_data.GLYPH_COUNT + EXTRA_PUNCT_CPS.len;
-
-/// Maps an ASCII or supported typographic punctuation codepoint to its `TtfFace` glyph index (`0..FACE_GLYPH_COUNT`).
-pub fn codepointToFaceIndex(cp: u21) ?usize {
-    if (cp >= font_data.FIRST_CODEPOINT and cp <= font_data.LAST_CODEPOINT) {
-        return @intCast(cp - font_data.FIRST_CODEPOINT);
-    }
-    inline for (EXTRA_PUNCT_CPS, 0..) |pcp, idx| {
-        if (cp == pcp) return font_data.GLYPH_COUNT + idx;
-    }
-    return null;
-}
-
-/// Maps a kerning codepoint (folding typographic quotes/dashes to their ASCII equivalents) for 16-bit pair keys.
-pub fn normalizeKernAscii(cp: u21) ?u8 {
-    if (cp >= font_data.FIRST_CODEPOINT and cp <= font_data.LAST_CODEPOINT) return @intCast(cp);
-    return switch (cp) {
-        0x2013, 0x2014 => '-',
-        0x2018, 0x2019 => '\'',
-        0x201C, 0x201D => '"',
-        0x2026 => '.',
-        else => null,
-    };
-}
-
-/// Standard desktop UI font weight slots.
-pub const FontWeight = enum(u8) {
-    regular = 0,
-    medium = 1,
-    semibold = 2,
-    bold = 3,
-
-    /// Synthetic stem bias in pixel fractions when no dedicated `.ttf` file is loaded for this weight.
-    /// Keeps Regular/Medium/SemiBold/Bold visually distinct out of the box.
-    pub fn fallbackStemBiasPx(self: FontWeight) f32 {
-        return switch (self) {
-            .regular => -0.05,
-            .medium => 0.02,
-            .semibold => 0.08,
-            .bold => 0.15,
-        };
-    }
-};
-
-pub const WEIGHT_COUNT: usize = 4;
-
-pub const KernPair = struct {
-    /// Packed `(left_ascii << 8) | right_ascii` for O(log N) binary search.
-    key: u16 = 0,
-    /// Kerning adjustment in font em units (negative tightens pair).
-    value_em: i16 = 0,
-};
-
-inline fn packKernKey(left: u8, right: u8) u16 {
-    return (@as(u16, left) << 8) | @as(u16, right);
-}
-
-/// Curated ASCII kerning pairs (in 2048-UPEM units) for the bundled fallback typeface.
-/// Sorted strictly ascending by `key` for binary search.
-pub const BUILTIN_KERN_PAIRS = [_]KernPair{
-    .{ .key = packKernKey('A', 'T'), .value_em = -110 },
-    .{ .key = packKernKey('A', 'V'), .value_em = -140 },
-    .{ .key = packKernKey('A', 'W'), .value_em = -115 },
-    .{ .key = packKernKey('A', 'Y'), .value_em = -135 },
-    .{ .key = packKernKey('F', ','), .value_em = -150 },
-    .{ .key = packKernKey('F', '.'), .value_em = -150 },
-    .{ .key = packKernKey('F', 'A'), .value_em = -125 },
-    .{ .key = packKernKey('L', 'T'), .value_em = -115 },
-    .{ .key = packKernKey('L', 'V'), .value_em = -135 },
-    .{ .key = packKernKey('L', 'W'), .value_em = -115 },
-    .{ .key = packKernKey('L', 'Y'), .value_em = -140 },
-    .{ .key = packKernKey('P', ','), .value_em = -165 },
-    .{ .key = packKernKey('P', '.'), .value_em = -165 },
-    .{ .key = packKernKey('P', 'A'), .value_em = -120 },
-    .{ .key = packKernKey('T', ','), .value_em = -140 },
-    .{ .key = packKernKey('T', '.'), .value_em = -140 },
-    .{ .key = packKernKey('T', 'A'), .value_em = -110 },
-    .{ .key = packKernKey('T', 'a'), .value_em = -95 },
-    .{ .key = packKernKey('T', 'e'), .value_em = -105 },
-    .{ .key = packKernKey('T', 'o'), .value_em = -105 },
-    .{ .key = packKernKey('T', 'r'), .value_em = -85 },
-    .{ .key = packKernKey('T', 'u'), .value_em = -85 },
-    .{ .key = packKernKey('T', 'y'), .value_em = -85 },
-    .{ .key = packKernKey('V', ','), .value_em = -150 },
-    .{ .key = packKernKey('V', '.'), .value_em = -150 },
-    .{ .key = packKernKey('V', 'A'), .value_em = -140 },
-    .{ .key = packKernKey('V', 'a'), .value_em = -105 },
-    .{ .key = packKernKey('V', 'e'), .value_em = -110 },
-    .{ .key = packKernKey('V', 'o'), .value_em = -110 },
-    .{ .key = packKernKey('W', ','), .value_em = -120 },
-    .{ .key = packKernKey('W', '.'), .value_em = -120 },
-    .{ .key = packKernKey('W', 'A'), .value_em = -115 },
-    .{ .key = packKernKey('W', 'a'), .value_em = -85 },
-    .{ .key = packKernKey('W', 'e'), .value_em = -90 },
-    .{ .key = packKernKey('W', 'o'), .value_em = -90 },
-    .{ .key = packKernKey('Y', ','), .value_em = -155 },
-    .{ .key = packKernKey('Y', '.'), .value_em = -155 },
-    .{ .key = packKernKey('Y', 'A'), .value_em = -135 },
-    .{ .key = packKernKey('Y', 'a'), .value_em = -115 },
-    .{ .key = packKernKey('Y', 'e'), .value_em = -120 },
-    .{ .key = packKernKey('Y', 'o'), .value_em = -120 },
-    .{ .key = packKernKey('f', '.'), .value_em = -45 },
-    .{ .key = packKernKey('r', ','), .value_em = -85 },
-    .{ .key = packKernKey('r', '.'), .value_em = -85 },
-    .{ .key = packKernKey('v', '.'), .value_em = -85 },
-    .{ .key = packKernKey('w', '.'), .value_em = -75 },
-    .{ .key = packKernKey('y', '.'), .value_em = -85 },
-};
-
-pub const TtfLoadError = error{
-    InvalidHeader,
-    MissingRequiredTable,
-    UnsupportedFormat,
-    InvalidTableBounds,
-    InvalidMetrics,
-    CurveBufferFull,
-};
-
-/// Static-capacity TrueType face populated from a caller-supplied `.ttf` binary slice.
-/// Zero heap allocations and zero filesystem I/O: all extracted printable-ASCII outlines
-/// and kerning pairs live inside fixed-size arrays so the caller may free the input slice
-/// immediately after `loadFromSlice` returns.
-pub const TtfFace = struct {
-    loaded: bool = false,
-    units_per_em: i16 = font_data.UNITS_PER_EM,
-    ascender: i16 = font_data.ASCENDER,
-    descender: i16 = font_data.DESCENDER,
-    line_gap: i16 = font_data.LINE_GAP,
-    glyphs: [FACE_GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
-        .advance = 0,
-        .lsb = 0,
-        .x_min = 0,
-        .y_min = 0,
-        .x_max = 0,
-        .y_max = 0,
-        .curve_start = 0,
-        .curve_len = 0,
-    }),
-    curves: [MAX_FACE_CURVES]font_data.QuadCurve = @splat(.{
-        .x0 = 0,
-        .y0 = 0,
-        .cx = 0,
-        .cy = 0,
-        .x1 = 0,
-        .y1 = 0,
-    }),
-    curve_count: u32 = 0,
-    kern_pairs: [MAX_FACE_KERN_PAIRS]KernPair = @splat(.{}),
-    kern_count: u32 = 0,
-
-    pub fn reset(self: *TtfFace) void {
-        self.loaded = false;
-        self.units_per_em = font_data.UNITS_PER_EM;
-        self.ascender = font_data.ASCENDER;
-        self.descender = font_data.DESCENDER;
-        self.line_gap = font_data.LINE_GAP;
-        self.curve_count = 0;
-        self.kern_count = 0;
-    }
-
-    pub fn glyphRecord(self: *const TtfFace, ch: u8) font_data.GlyphRecord {
-        const c: u8 = if (ch >= font_data.FIRST_CODEPOINT and ch <= font_data.LAST_CODEPOINT) ch else '?';
-        return self.glyphs[c - font_data.FIRST_CODEPOINT];
-    }
-
-    pub fn glyphRecordCodepoint(self: *const TtfFace, cp: u21) ?font_data.GlyphRecord {
-        const idx = codepointToFaceIndex(cp) orelse return null;
-        const g = self.glyphs[idx];
-        if (idx >= font_data.GLYPH_COUNT and g.advance == 0 and g.curve_len == 0) return null;
-        return g;
-    }
-
-    pub fn curveSlice(self: *const TtfFace) []const font_data.QuadCurve {
-        return self.curves[0..self.curve_count];
-    }
-
-    pub fn lookupKernEm(self: *const TtfFace, left: u8, right: u8) i16 {
-        return binarySearchKern(self.kern_pairs[0..self.kern_count], left, right);
-    }
-
-    /// Parses a TrueType (`.ttf`) binary slice into this static `TtfFace`.
-    /// Validates all table offsets and bounds; never allocates or panics on malformed bytes.
-    pub fn loadFromSlice(self: *TtfFace, bytes: []const u8) TtfLoadError!void {
-        if (bytes.len < 12) return error.InvalidHeader;
-
-        const sfnt = readU32Be(bytes, 0) orelse return error.InvalidHeader;
-        // Accept standard TrueType (0x00010000) and Apple 'true' (0x74727565).
-        if (sfnt != 0x00010000 and sfnt != 0x74727565) return error.UnsupportedFormat;
-
-        const num_tables = readU16Be(bytes, 4) orelse return error.InvalidHeader;
-        if (num_tables == 0 or num_tables > 64) return error.InvalidHeader;
-        const dir_end: usize = 12 + @as(usize, num_tables) * 16;
-        if (dir_end > bytes.len) return error.InvalidHeader;
-
-        var tbl_head: ?TableSpan = null;
-        var tbl_maxp: ?TableSpan = null;
-        var tbl_hhea: ?TableSpan = null;
-        var tbl_hmtx: ?TableSpan = null;
-        var tbl_cmap: ?TableSpan = null;
-        var tbl_loca: ?TableSpan = null;
-        var tbl_glyf: ?TableSpan = null;
-        var tbl_kern: ?TableSpan = null;
-
-        var ti: usize = 0;
-        while (ti < num_tables) : (ti += 1) {
-            const off = 12 + ti * 16;
-            const tag = bytes[off .. off + 4];
-            const t_off = readU32Be(bytes, off + 8) orelse return error.InvalidTableBounds;
-            const t_len = readU32Be(bytes, off + 12) orelse return error.InvalidTableBounds;
-            const span = makeSpan(bytes.len, t_off, t_len) orelse return error.InvalidTableBounds;
-
-            if (std.mem.eql(u8, tag, "head")) tbl_head = span else if (std.mem.eql(u8, tag, "maxp")) tbl_maxp = span else if (std.mem.eql(u8, tag, "hhea")) tbl_hhea = span else if (std.mem.eql(u8, tag, "hmtx")) tbl_hmtx = span else if (std.mem.eql(u8, tag, "cmap")) tbl_cmap = span else if (std.mem.eql(u8, tag, "loca")) tbl_loca = span else if (std.mem.eql(u8, tag, "glyf")) tbl_glyf = span else if (std.mem.eql(u8, tag, "kern")) tbl_kern = span;
-        }
-
-        const head_s = tbl_head orelse return error.MissingRequiredTable;
-        const maxp_s = tbl_maxp orelse return error.MissingRequiredTable;
-        const hhea_s = tbl_hhea orelse return error.MissingRequiredTable;
-        const hmtx_s = tbl_hmtx orelse return error.MissingRequiredTable;
-        const cmap_s = tbl_cmap orelse return error.MissingRequiredTable;
-        const loca_s = tbl_loca orelse return error.MissingRequiredTable;
-        const glyf_s = tbl_glyf orelse return error.MissingRequiredTable;
-
-        const head = bytes[head_s.off .. head_s.off + head_s.len];
-        const maxp = bytes[maxp_s.off .. maxp_s.off + maxp_s.len];
-        const hhea = bytes[hhea_s.off .. hhea_s.off + hhea_s.len];
-        const hmtx = bytes[hmtx_s.off .. hmtx_s.off + hmtx_s.len];
-        const cmap = bytes[cmap_s.off .. cmap_s.off + cmap_s.len];
-        const loca = bytes[loca_s.off .. loca_s.off + loca_s.len];
-        const glyf = bytes[glyf_s.off .. glyf_s.off + glyf_s.len];
-
-        if (head.len < 54 or maxp.len < 6 or hhea.len < 36) return error.InvalidTableBounds;
-
-        const upem_u16 = readU16Be(head, 18) orelse return error.InvalidMetrics;
-        const index_to_loc_fmt = readI16Be(head, 50) orelse return error.InvalidMetrics;
-        if (upem_u16 < 16 or upem_u16 > 16384) return error.InvalidMetrics;
-        if (index_to_loc_fmt != 0 and index_to_loc_fmt != 1) return error.UnsupportedFormat;
-
-        const num_glyphs = readU16Be(maxp, 4) orelse return error.InvalidMetrics;
-        if (num_glyphs == 0) return error.InvalidMetrics;
-
-        const asc = readI16Be(hhea, 4) orelse return error.InvalidMetrics;
-        const desc = readI16Be(hhea, 6) orelse return error.InvalidMetrics;
-        const lgap = readI16Be(hhea, 8) orelse return error.InvalidMetrics;
-        const num_hmetrics = readU16Be(hhea, 34) orelse return error.InvalidMetrics;
-        if (asc <= desc or num_hmetrics == 0) return error.InvalidMetrics;
-
-        // Parse into a fresh temporary workspace state before committing to `self` (atomic on error).
-        var temp_glyphs: [FACE_GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
-            .advance = 0,
-            .lsb = 0,
-            .x_min = 0,
-            .y_min = 0,
-            .x_max = 0,
-            .y_max = 0,
-            .curve_start = 0,
-            .curve_len = 0,
-        });
-        var temp_curves: [MAX_FACE_CURVES]font_data.QuadCurve = undefined;
-        var temp_curve_count: u32 = 0;
-
-        // Map ASCII 0x20..0x7E -> glyph IDs (also saved for kern lookup).
-        var ascii_gids: [font_data.GLYPH_COUNT]u16 = @splat(0);
-
-        var gi: usize = 0;
-        while (gi < FACE_GLYPH_COUNT) : (gi += 1) {
-            const cp: u21 = if (gi < font_data.GLYPH_COUNT)
-                @intCast(font_data.FIRST_CODEPOINT + gi)
-            else
-                EXTRA_PUNCT_CPS[gi - font_data.GLYPH_COUNT];
-            const gid = lookupCmapGlyphId(cmap, cp);
-            const clamped_gid: u16 = if (gid < num_glyphs) gid else 0;
-            if (gi < font_data.GLYPH_COUNT) {
-                ascii_gids[gi] = clamped_gid;
-            } else if (clamped_gid == 0) {
-                // Extra typographic punctuation not present in this TTF's cmap; leave slot empty so VectorFont fallback renders it.
-                continue;
-            }
-
-            const hm = readHMetrics(hmtx, num_hmetrics, clamped_gid) orelse return error.InvalidTableBounds;
-            const curve_start: u16 = @intCast(temp_curve_count);
-
-            var g_xmin: i16 = 0;
-            var g_ymin: i16 = 0;
-            var g_xmax: i16 = 0;
-            var g_ymax: i16 = 0;
-
-            try extractGlyphCurves(
-                loca,
-                glyf,
-                index_to_loc_fmt == 1,
-                num_glyphs,
-                clamped_gid,
-                0,
-                0,
-                &temp_curves,
-                &temp_curve_count,
-                &g_xmin,
-                &g_ymin,
-                &g_xmax,
-                &g_ymax,
-                0,
-            );
-
-            const added = temp_curve_count - @as(u32, curve_start);
-            temp_glyphs[gi] = .{
-                .advance = hm.advance,
-                .lsb = hm.lsb,
-                .x_min = g_xmin,
-                .y_min = g_ymin,
-                .x_max = g_xmax,
-                .y_max = g_ymax,
-                .curve_start = curve_start,
-                .curve_len = @intCast(added),
-            };
-        }
-
-        // Parse optional `kern` table (Format 0) for ASCII pairs.
-        var temp_kern: [MAX_FACE_KERN_PAIRS]KernPair = undefined;
-        var temp_kern_count: u32 = 0;
-        if (tbl_kern) |ks| {
-            const kern = bytes[ks.off .. ks.off + ks.len];
-            temp_kern_count = parseKernFormat0Ascii(kern, &ascii_gids, &temp_kern);
-        }
-
-        // Commit atomically.
-        self.units_per_em = @intCast(upem_u16);
-        self.ascender = asc;
-        self.descender = desc;
-        self.line_gap = lgap;
-        self.glyphs = temp_glyphs;
-        if (temp_curve_count > 0) {
-            @memcpy(self.curves[0..temp_curve_count], temp_curves[0..temp_curve_count]);
-        }
-        self.curve_count = temp_curve_count;
-        if (temp_kern_count > 0) {
-            @memcpy(self.kern_pairs[0..temp_kern_count], temp_kern[0..temp_kern_count]);
-        }
-        self.kern_count = temp_kern_count;
-        self.loaded = true;
-    }
-};
-
-const TableSpan = struct {
-    off: usize,
-    len: usize,
-};
-
-fn makeSpan(total_len: usize, off_u32: u32, len_u32: u32) ?TableSpan {
-    const off: usize = @intCast(off_u32);
-    const len: usize = @intCast(len_u32);
-    if (off > total_len or len > total_len - off) return null;
-    return .{ .off = off, .len = len };
-}
-
-fn readU16Be(buf: []const u8, off: usize) ?u16 {
-    if (off + 2 > buf.len) return null;
-    return std.mem.readInt(u16, buf[off..][0..2], .big);
-}
-
-fn readI16Be(buf: []const u8, off: usize) ?i16 {
-    if (off + 2 > buf.len) return null;
-    return std.mem.readInt(i16, buf[off..][0..2], .big);
-}
-
-fn readU32Be(buf: []const u8, off: usize) ?u32 {
-    if (off + 4 > buf.len) return null;
-    return std.mem.readInt(u32, buf[off..][0..4], .big);
-}
-
-fn readHMetrics(hmtx: []const u8, num_hmetrics: u16, gid: u16) ?struct { advance: u16, lsb: i16 } {
-    if (num_hmetrics == 0) return null;
-    if (gid < num_hmetrics) {
-        const off: usize = @as(usize, gid) * 4;
-        const adv = readU16Be(hmtx, off) orelse return null;
-        const lsb = readI16Be(hmtx, off + 2) orelse return null;
-        return .{ .advance = adv, .lsb = lsb };
-    }
-    const last_off: usize = @as(usize, num_hmetrics - 1) * 4;
-    const adv = readU16Be(hmtx, last_off) orelse return null;
-    const lsb_off: usize = @as(usize, num_hmetrics) * 4 + @as(usize, gid - num_hmetrics) * 2;
-    const lsb = readI16Be(hmtx, lsb_off) orelse 0;
-    return .{ .advance = adv, .lsb = lsb };
-}
-
-fn lookupCmapGlyphId(cmap: []const u8, cp: u21) u16 {
-    if (cmap.len < 4) return 0;
-    const num_tables = readU16Be(cmap, 2) orelse return 0;
-    const clamped_tables: usize = @min(@as(usize, num_tables), 32);
-
-    var best_fmt12: ?usize = null;
-    var best_fmt4: ?usize = null;
-
-    var i: usize = 0;
-    while (i < clamped_tables) : (i += 1) {
-        const rec_off = 4 + i * 8;
-        if (rec_off + 8 > cmap.len) break;
-        const platform_id = readU16Be(cmap, rec_off) orelse break;
-        const encoding_id = readU16Be(cmap, rec_off + 2) orelse break;
-        const sub_off_u32 = readU32Be(cmap, rec_off + 4) orelse break;
-        const sub_off: usize = @intCast(sub_off_u32);
-        if (sub_off + 2 > cmap.len) continue;
-        const fmt = readU16Be(cmap, sub_off) orelse continue;
-
-        const is_unicode = (platform_id == 0) or (platform_id == 3 and (encoding_id == 1 or encoding_id == 10));
-        if (!is_unicode) continue;
-        if (fmt == 12 and best_fmt12 == null) best_fmt12 = sub_off;
-        if (fmt == 4 and best_fmt4 == null) best_fmt4 = sub_off;
-    }
-
-    if (best_fmt12) |sub| {
-        const gid = lookupCmapFormat12(cmap[sub..], cp);
-        if (gid != 0) return gid;
-    }
-    if (best_fmt4) |sub| {
-        return lookupCmapFormat4(cmap[sub..], cp);
-    }
-    return 0;
-}
-
-fn lookupCmapFormat12(sub: []const u8, cp: u21) u16 {
-    if (sub.len < 16) return 0;
-    const n_groups = readU32Be(sub, 12) orelse return 0;
-    const max_groups: usize = @min(@as(usize, n_groups), (sub.len - 16) / 12);
-    const target: u32 = @intCast(cp);
-    var lo: usize = 0;
-    var hi: usize = max_groups;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const off = 16 + mid * 12;
-        const start_cp = readU32Be(sub, off) orelse return 0;
-        const end_cp = readU32Be(sub, off + 4) orelse return 0;
-        if (target < start_cp) {
-            hi = mid;
-        } else if (target > end_cp) {
-            lo = mid + 1;
-        } else {
-            const start_gid = readU32Be(sub, off + 8) orelse return 0;
-            const gid = std.math.add(u32, start_gid, target - start_cp) catch return 0;
-            return if (gid <= 0xFFFF) @intCast(gid) else 0;
-        }
-    }
-    return 0;
-}
-
-fn lookupCmapFormat4(sub: []const u8, cp: u21) u16 {
-    if (cp > 0xFFFF or sub.len < 14) return 0;
-    const seg_count_x2 = readU16Be(sub, 6) orelse return 0;
-    if (seg_count_x2 < 2 or (seg_count_x2 & 1) != 0) return 0;
-    const seg_count: usize = seg_count_x2 / 2;
-
-    const end_off: usize = 14;
-    const start_off: usize = end_off + seg_count_x2 + 2;
-    const delta_off: usize = start_off + seg_count_x2;
-    const range_off: usize = delta_off + seg_count_x2;
-    if (range_off + seg_count_x2 > sub.len) return 0;
-
-    const c: u16 = @intCast(cp);
-    var i: usize = 0;
-    while (i < seg_count) : (i += 1) {
-        const end_code = readU16Be(sub, end_off + i * 2) orelse return 0;
-        if (c > end_code) continue;
-        const start_code = readU16Be(sub, start_off + i * 2) orelse return 0;
-        if (c < start_code) return 0;
-        const id_delta = readI16Be(sub, delta_off + i * 2) orelse return 0;
-        const id_range_pos = range_off + i * 2;
-        const id_range = readU16Be(sub, id_range_pos) orelse return 0;
-        if (id_range == 0) {
-            const sum: i32 = @as(i32, c) + @as(i32, id_delta);
-            return @intCast(@as(u32, @bitCast(sum)) & 0xFFFF);
-        }
-        const glyph_idx_off = id_range_pos + @as(usize, id_range) + @as(usize, c - start_code) * 2;
-        const raw_gid = readU16Be(sub, glyph_idx_off) orelse return 0;
-        if (raw_gid == 0) return 0;
-        const sum: i32 = @as(i32, raw_gid) + @as(i32, id_delta);
-        return @intCast(@as(u32, @bitCast(sum)) & 0xFFFF);
-    }
-    return 0;
-}
-
-fn glyphLocaSpan(loca: []const u8, glyf_len: usize, long_loca: bool, num_glyphs: u16, gid: u16) ?TableSpan {
-    if (gid >= num_glyphs) return null;
-    if (long_loca) {
-        const o0 = readU32Be(loca, @as(usize, gid) * 4) orelse return null;
-        const o1 = readU32Be(loca, (@as(usize, gid) + 1) * 4) orelse return null;
-        if (o1 < o0 or o1 > glyf_len) return null;
-        return .{ .off = o0, .len = o1 - o0 };
-    } else {
-        const o0 = @as(usize, readU16Be(loca, @as(usize, gid) * 2) orelse return null) * 2;
-        const o1 = @as(usize, readU16Be(loca, (@as(usize, gid) + 1) * 2) orelse return null) * 2;
-        if (o1 < o0 or o1 > glyf_len) return null;
-        return .{ .off = o0, .len = o1 - o0 };
-    }
-}
-
-fn clampI16(v: i32) i16 {
-    return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
-}
-
-fn extractGlyphCurves(
-    loca: []const u8,
-    glyf: []const u8,
-    long_loca: bool,
-    num_glyphs: u16,
-    gid: u16,
-    dx: i32,
-    dy: i32,
-    out_curves: *[MAX_FACE_CURVES]font_data.QuadCurve,
-    out_count: *u32,
-    out_xmin: *i16,
-    out_ymin: *i16,
-    out_xmax: *i16,
-    out_ymax: *i16,
-    depth: u8,
-) TtfLoadError!void {
-    const span = glyphLocaSpan(loca, glyf.len, long_loca, num_glyphs, gid) orelse return error.InvalidTableBounds;
-    if (span.len == 0) return;
-    if (span.len < 10) return error.InvalidTableBounds;
-
-    const g = glyf[span.off .. span.off + span.len];
-    const num_contours = readI16Be(g, 0) orelse return error.InvalidTableBounds;
-    const xmin = readI16Be(g, 2) orelse return error.InvalidTableBounds;
-    const ymin = readI16Be(g, 4) orelse return error.InvalidTableBounds;
-    const xmax = readI16Be(g, 6) orelse return error.InvalidTableBounds;
-    const ymax = readI16Be(g, 8) orelse return error.InvalidTableBounds;
-
-    if (depth == 0) {
-        out_xmin.* = xmin;
-        out_ymin.* = ymin;
-        out_xmax.* = xmax;
-        out_ymax.* = ymax;
-    }
-
-    if (num_contours > 0) {
-        try extractSimpleGlyph(g, @intCast(num_contours), dx, dy, out_curves, out_count);
-        return;
-    }
-
-    // Compound glyph (single-level expansion, bounded iterations).
-    if (num_contours < 0 and depth == 0) {
-        var pos: usize = 10;
-        var comp_idx: usize = 0;
-        while (comp_idx < MAX_COMPOUND_COMPONENTS) : (comp_idx += 1) {
-            const flags = readU16Be(g, pos) orelse break;
-            const comp_gid = readU16Be(g, pos + 2) orelse break;
-            pos += 4;
-
-            var arg1: i32 = 0;
-            var arg2: i32 = 0;
-            const args_are_words = (flags & 0x0001) != 0;
-            const args_are_xy = (flags & 0x0002) != 0;
-            if (args_are_words) {
-                arg1 = readI16Be(g, pos) orelse break;
-                arg2 = readI16Be(g, pos + 2) orelse break;
-                pos += 4;
-            } else {
-                if (pos + 2 > g.len) break;
-                arg1 = @as(i8, @bitCast(g[pos]));
-                arg2 = @as(i8, @bitCast(g[pos + 1]));
-                pos += 2;
-            }
-
-            // Skip optional scale / 2x2 matrix fields.
-            if ((flags & 0x0008) != 0) {
-                pos += 2;
-            } else if ((flags & 0x0040) != 0) {
-                pos += 4;
-            } else if ((flags & 0x0080) != 0) {
-                pos += 8;
-            }
-            if (pos > g.len) break;
-
-            if (args_are_xy and comp_gid < num_glyphs) {
-                var dummy: i16 = 0;
-                extractGlyphCurves(
-                    loca,
-                    glyf,
-                    long_loca,
-                    num_glyphs,
-                    comp_gid,
-                    dx + arg1,
-                    dy + arg2,
-                    out_curves,
-                    out_count,
-                    &dummy,
-                    &dummy,
-                    &dummy,
-                    &dummy,
-                    1,
-                ) catch |err| switch (err) {
-                    error.CurveBufferFull => return error.CurveBufferFull,
-                    else => {},
-                };
-            }
-
-            if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
-        }
-    }
-}
-
-fn extractSimpleGlyph(
-    g: []const u8,
-    num_contours: usize,
-    dx: i32,
-    dy: i32,
-    out_curves: *[MAX_FACE_CURVES]font_data.QuadCurve,
-    out_count: *u32,
-) TtfLoadError!void {
-    if (num_contours > MAX_SIMPLE_CONTOURS) return error.InvalidTableBounds;
-    const end_pts_bytes = num_contours * 2;
-    if (10 + end_pts_bytes + 2 > g.len) return error.InvalidTableBounds;
-
-    var end_pts: [MAX_SIMPLE_CONTOURS]u16 = undefined;
-    var prev_end: i32 = -1;
-    var ci: usize = 0;
-    while (ci < num_contours) : (ci += 1) {
-        const ep = readU16Be(g, 10 + ci * 2) orelse return error.InvalidTableBounds;
-        if (@as(i32, ep) < prev_end) return error.InvalidTableBounds;
-        end_pts[ci] = ep;
-        prev_end = ep;
-    }
-
-    const num_points: usize = @as(usize, end_pts[num_contours - 1]) + 1;
-    if (num_points == 0 or num_points > MAX_SIMPLE_POINTS) return error.InvalidTableBounds;
-
-    const instr_len = readU16Be(g, 10 + end_pts_bytes) orelse return error.InvalidTableBounds;
-    var pos: usize = 10 + end_pts_bytes + 2 + @as(usize, instr_len);
-    if (pos > g.len) return error.InvalidTableBounds;
-
-    // Decode flags (with repeat flag 0x08).
-    var flags: [MAX_SIMPLE_POINTS]u8 = undefined;
-    var pi: usize = 0;
-    while (pi < num_points) {
-        if (pos >= g.len) return error.InvalidTableBounds;
-        const f = g[pos];
-        pos += 1;
-        flags[pi] = f;
-        pi += 1;
-        if ((f & 0x08) != 0) {
-            if (pos >= g.len) return error.InvalidTableBounds;
-            const repeat_count: usize = g[pos];
-            pos += 1;
-            if (pi + repeat_count > num_points) return error.InvalidTableBounds;
-            var r: usize = 0;
-            while (r < repeat_count) : (r += 1) {
-                flags[pi] = f;
-                pi += 1;
-            }
-        }
-    }
-
-    // Decode X coordinates.
-    var xs: [MAX_SIMPLE_POINTS]i32 = undefined;
-    var cur_x: i32 = dx;
-    pi = 0;
-    while (pi < num_points) : (pi += 1) {
-        const f = flags[pi];
-        if ((f & 0x02) != 0) {
-            if (pos >= g.len) return error.InvalidTableBounds;
-            const mag: i32 = g[pos];
-            pos += 1;
-            cur_x += if ((f & 0x10) != 0) mag else -mag;
-        } else if ((f & 0x10) == 0) {
-            const delta = readI16Be(g, pos) orelse return error.InvalidTableBounds;
-            pos += 2;
-            cur_x += delta;
-        }
-        xs[pi] = cur_x;
-    }
-
-    // Decode Y coordinates.
-    var ys: [MAX_SIMPLE_POINTS]i32 = undefined;
-    var cur_y: i32 = dy;
-    pi = 0;
-    while (pi < num_points) : (pi += 1) {
-        const f = flags[pi];
-        if ((f & 0x04) != 0) {
-            if (pos >= g.len) return error.InvalidTableBounds;
-            const mag: i32 = g[pos];
-            pos += 1;
-            cur_y += if ((f & 0x20) != 0) mag else -mag;
-        } else if ((f & 0x20) == 0) {
-            const delta = readI16Be(g, pos) orelse return error.InvalidTableBounds;
-            pos += 2;
-            cur_y += delta;
-        }
-        ys[pi] = cur_y;
-    }
-
-    // Emit quadratic Bezier segments per contour.
-    var start_pt: usize = 0;
-    ci = 0;
-    while (ci < num_contours) : (ci += 1) {
-        const end_pt: usize = end_pts[ci];
-        const count = end_pt - start_pt + 1;
-        if (count >= 2) {
-            const first_on = (flags[start_pt] & 1) != 0;
-            const last_on = (flags[end_pt] & 1) != 0;
-
-            var sx: i32 = undefined;
-            var sy: i32 = undefined;
-            var iter_start: usize = start_pt;
-            var iter_count: usize = count;
-
-            if (first_on) {
-                sx = xs[start_pt];
-                sy = ys[start_pt];
-                iter_start = start_pt + 1;
-                iter_count = count - 1;
-            } else if (last_on) {
-                sx = xs[end_pt];
-                sy = ys[end_pt];
-                iter_start = start_pt;
-                iter_count = count - 1;
-            } else {
-                sx = @divTrunc(xs[start_pt] + xs[end_pt], 2);
-                sy = @divTrunc(ys[start_pt] + ys[end_pt], 2);
-                iter_start = start_pt;
-                iter_count = count;
-            }
-
-            var prev_x = sx;
-            var prev_y = sy;
-            var has_ctrl = false;
-            var ctrl_x: i32 = 0;
-            var ctrl_y: i32 = 0;
-
-            var k: usize = 0;
-            while (k < iter_count) : (k += 1) {
-                const idx = start_pt + ((iter_start - start_pt + k) % count);
-                const px = xs[idx];
-                const py = ys[idx];
-                const on_curve = (flags[idx] & 1) != 0;
-
-                if (on_curve) {
-                    if (has_ctrl) {
-                        try appendCurve(out_curves, out_count, prev_x, prev_y, ctrl_x, ctrl_y, px, py);
-                        has_ctrl = false;
-                    } else {
-                        const mx = @divTrunc(prev_x + px, 2);
-                        const my = @divTrunc(prev_y + py, 2);
-                        try appendCurve(out_curves, out_count, prev_x, prev_y, mx, my, px, py);
-                    }
-                    prev_x = px;
-                    prev_y = py;
-                } else {
-                    if (has_ctrl) {
-                        const mx = @divTrunc(ctrl_x + px, 2);
-                        const my = @divTrunc(ctrl_y + py, 2);
-                        try appendCurve(out_curves, out_count, prev_x, prev_y, ctrl_x, ctrl_y, mx, my);
-                        prev_x = mx;
-                        prev_y = my;
-                    }
-                    ctrl_x = px;
-                    ctrl_y = py;
-                    has_ctrl = true;
-                }
-            }
-
-            // Close contour back to (sx, sy).
-            if (has_ctrl) {
-                try appendCurve(out_curves, out_count, prev_x, prev_y, ctrl_x, ctrl_y, sx, sy);
-            } else if (prev_x != sx or prev_y != sy) {
-                const mx = @divTrunc(prev_x + sx, 2);
-                const my = @divTrunc(prev_y + sy, 2);
-                try appendCurve(out_curves, out_count, prev_x, prev_y, mx, my, sx, sy);
-            }
-        }
-        start_pt = end_pt + 1;
-    }
-}
-
-fn appendCurve(
-    out_curves: *[MAX_FACE_CURVES]font_data.QuadCurve,
-    out_count: *u32,
-    x0: i32,
-    y0: i32,
-    cx: i32,
-    cy: i32,
-    x1: i32,
-    y1: i32,
-) TtfLoadError!void {
-    if (out_count.* >= MAX_FACE_CURVES) return error.CurveBufferFull;
-    out_curves[out_count.*] = .{
-        .x0 = clampI16(x0),
-        .y0 = clampI16(y0),
-        .cx = clampI16(cx),
-        .cy = clampI16(cy),
-        .x1 = clampI16(x1),
-        .y1 = clampI16(y1),
-    };
-    out_count.* += 1;
-}
-
-fn parseKernFormat0Ascii(
-    kern: []const u8,
-    ascii_gids: *const [font_data.GLYPH_COUNT]u16,
-    out_pairs: *[MAX_FACE_KERN_PAIRS]KernPair,
-) u32 {
-    if (kern.len < 4) return 0;
-    const version = readU16Be(kern, 0) orelse return 0;
-    if (version != 0) return 0;
-    const n_tables = readU16Be(kern, 2) orelse return 0;
-
-    var count: u32 = 0;
-    var pos: usize = 4;
-    var t: usize = 0;
-    while (t < @min(@as(usize, n_tables), 16)) : (t += 1) {
-        if (pos + 6 > kern.len) break;
-        const sub_len = readU16Be(kern, pos + 2) orelse break;
-        const coverage = readU16Be(kern, pos + 4) orelse break;
-        if (sub_len < 6 or pos + sub_len > kern.len) break;
-
-        const fmt = coverage >> 8;
-        const is_horiz = (coverage & 0x0001) != 0;
-        if (fmt == 0 and is_horiz and sub_len >= 14) {
-            const n_pairs = readU16Be(kern, pos + 6) orelse 0;
-            const max_pairs = @min(@as(usize, n_pairs), (sub_len - 14) / 6);
-            var p: usize = 0;
-            while (p < max_pairs and count < MAX_FACE_KERN_PAIRS) : (p += 1) {
-                const poff = pos + 14 + p * 6;
-                const lgid = readU16Be(kern, poff) orelse break;
-                const rgid = readU16Be(kern, poff + 2) orelse break;
-                const val = readI16Be(kern, poff + 4) orelse break;
-                if (val == 0) continue;
-
-                const l_ch = findAsciiForGid(ascii_gids, lgid) orelse continue;
-                const r_ch = findAsciiForGid(ascii_gids, rgid) orelse continue;
-                out_pairs[count] = .{ .key = packKernKey(l_ch, r_ch), .value_em = val };
-                count += 1;
-            }
-        }
-        pos += sub_len;
-    }
-
-    // Insertion-sort by key for binary search.
-    var i: usize = 1;
-    while (i < count) : (i += 1) {
-        const kv = out_pairs[i];
-        var j: usize = i;
-        while (j > 0 and out_pairs[j - 1].key > kv.key) : (j -= 1) {
-            out_pairs[j] = out_pairs[j - 1];
-        }
-        out_pairs[j] = kv;
-    }
-    return count;
-}
-
-fn findAsciiForGid(ascii_gids: *const [font_data.GLYPH_COUNT]u16, gid: u16) ?u8 {
-    if (gid == 0) return null;
-    var i: usize = 0;
-    while (i < font_data.GLYPH_COUNT) : (i += 1) {
-        if (ascii_gids[i] == gid) return @intCast(font_data.FIRST_CODEPOINT + i);
-    }
-    return null;
-}
-
-fn binarySearchKern(pairs: []const KernPair, left: u8, right: u8) i16 {
-    if (pairs.len == 0) return 0;
-    const target = packKernKey(left, right);
-    var lo: usize = 0;
-    var hi: usize = pairs.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const k = pairs[mid].key;
-        if (target < k) {
-            hi = mid;
-        } else if (target > k) {
-            lo = mid + 1;
-        } else {
-            return pairs[mid].value_em;
-        }
-    }
-    return 0;
-}
 
 pub const Band = struct {
     indices: [MAX_CURVES_PER_BAND]u16 = @splat(0),
@@ -932,10 +39,6 @@ pub const GpuBandHeader = extern struct {
 comptime {
     assert(@sizeOf(GpuCurve) == 32);
     assert(@sizeOf(GpuBandHeader) == 16);
-    var ki: usize = 1;
-    while (ki < BUILTIN_KERN_PAIRS.len) : (ki += 1) {
-        assert(BUILTIN_KERN_PAIRS[ki - 1].key < BUILTIN_KERN_PAIRS[ki].key);
-    }
 }
 
 pub const BandedGlyph = struct {
@@ -953,28 +56,10 @@ pub const BandedGlyph = struct {
     v_bands: [NUM_BANDS]Band = @splat(.{}),
 
     pub fn build(self: *BandedGlyph, codepoint: u8) void {
-        self.buildFromFace(null, codepoint);
-    }
+        const ch: u8 = if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) codepoint else '?';
+        const g = font_data.GLYPHS[ch - font_data.FIRST_CODEPOINT];
 
-    pub fn buildFromFace(self: *BandedGlyph, face_opt: ?*const TtfFace, codepoint: u8) void {
-        self.buildFromFaceCodepoint(face_opt, codepoint);
-    }
-
-    pub fn buildFromFaceCodepoint(self: *BandedGlyph, face_opt: ?*const TtfFace, codepoint: u21) void {
-        const idx = codepointToFaceIndex(codepoint) orelse @as(usize, '?' - font_data.FIRST_CODEPOINT);
-        const use_face = face_opt != null and face_opt.?.loaded;
-        const g = if (use_face)
-            face_opt.?.glyphs[idx]
-        else if (idx < font_data.GLYPH_COUNT)
-            font_data.GLYPHS[idx]
-        else
-            font_data.GLYPHS['?' - font_data.FIRST_CODEPOINT];
-        const curves: []const font_data.QuadCurve = if (use_face)
-            face_opt.?.curveSlice()
-        else
-            &font_data.CURVES;
-
-        self.codepoint = if (codepoint >= 0x20 and codepoint <= 0x7E) @intCast(codepoint) else '?';
+        self.codepoint = ch;
         self.advance = @floatFromInt(g.advance);
         self.lsb = @floatFromInt(g.lsb);
         self.x_min = @floatFromInt(g.x_min);
@@ -986,8 +71,7 @@ pub const BandedGlyph = struct {
         for (&self.h_bands) |*b| b.count = 0;
         for (&self.v_bands) |*b| b.count = 0;
 
-        if (g.curve_len == 0 or @as(usize, g.curve_start) + @as(usize, g.curve_len) > curves.len) {
-            self.curve_len = 0;
+        if (g.curve_len == 0) {
             self.ready = true;
             return;
         }
@@ -998,7 +82,7 @@ pub const BandedGlyph = struct {
 
         var ci: u16 = 0;
         while (ci < g.curve_len) : (ci += 1) {
-            const c = curves[g.curve_start + ci];
+            const c = font_data.CURVES[g.curve_start + ci];
             const x0: f32 = @floatFromInt(c.x0);
             const y0: f32 = @floatFromInt(c.y0);
             const cx: f32 = @floatFromInt(c.cx);
@@ -1045,8 +129,8 @@ pub const BandedGlyph = struct {
         // Insertion-sort each band by descending max coordinate for early-out ray tests.
         var bi: usize = 0;
         while (bi < NUM_BANDS) : (bi += 1) {
-            sortBandByMaxX(curves, &self.h_bands[bi], g.curve_start);
-            sortBandByMaxY(curves, &self.v_bands[bi], g.curve_start);
+            sortBandByMaxX(&self.h_bands[bi], g.curve_start);
+            sortBandByMaxY(&self.v_bands[bi], g.curve_start);
         }
 
         self.ready = true;
@@ -1054,16 +138,6 @@ pub const BandedGlyph = struct {
 
     /// Evaluates analytical anti-aliased coverage in [0.0, 1.0] at em-space coordinate (em_x, em_y).
     pub fn evalCoverage(self: *const BandedGlyph, em_x: f32, em_y: f32, em_per_px: f32) f32 {
-        return self.evalCoverageFromCurves(&font_data.CURVES, em_x, em_y, em_per_px);
-    }
-
-    pub fn evalCoverageFromCurves(
-        self: *const BandedGlyph,
-        curves: []const font_data.QuadCurve,
-        em_x: f32,
-        em_y: f32,
-        em_per_px: f32,
-    ) f32 {
         assert(self.ready);
         if (self.curve_len == 0) return 0.0;
         const pad = em_per_px * 1.25;
@@ -1074,37 +148,12 @@ pub const BandedGlyph = struct {
         }
 
         const inv_em_px = 1.0 / @max(1.0, em_per_px);
-        const h_cov = self.evalHorizontalBand(curves, em_x, em_y, inv_em_px);
-        const v_cov = self.evalVerticalBand(curves, em_x, em_y, inv_em_px);
+        const h_cov = self.evalHorizontalBand(em_x, em_y, inv_em_px);
+        const v_cov = self.evalVerticalBand(em_x, em_y, inv_em_px);
         return std.math.clamp((h_cov + v_cov) * 0.5, 0.0, 1.0);
     }
 
-    /// Analytical small-size stem darkening + optional synthetic weight bias.
-    /// Boosts sub-pixel stem contrast at 10-22px UI sizes while smoothly tapering to 0 at >= 32px.
-    pub fn applyStemDarkening(cov: f32, px_height_phys: u16, stem_darkening: bool, weight_bias_px: f32) f32 {
-        if (cov <= 0.0) return 0.0;
-        var out = cov;
-        if (stem_darkening and px_height_phys < 32) {
-            const px_f: f32 = @floatFromInt(px_height_phys);
-            // Smoothly taper darkening from ~0.18 at 10px down to 0.0 at 32px.
-            const t = std.math.clamp((32.0 - px_f) / 22.0, 0.0, 1.0);
-            const gamma = 1.0 - 0.24 * t;
-            out = std.math.pow(f32, std.math.clamp(out, 0.0, 1.0), gamma);
-        }
-        if (weight_bias_px != 0.0) {
-            // Subtle coverage contrast shift for synthetic weight hierarchy when no custom TTF is loaded.
-            if (weight_bias_px > 0.0) {
-                const boost = 1.0 + weight_bias_px * 1.4;
-                out = std.math.clamp(out * boost, 0.0, 1.0);
-            } else {
-                const gamma = 1.0 + (-weight_bias_px) * 3.0;
-                out = std.math.pow(f32, std.math.clamp(out, 0.0, 1.0), gamma);
-            }
-        }
-        return std.math.clamp(out, 0.0, 1.0);
-    }
-
-    fn evalHorizontalBand(self: *const BandedGlyph, curves: []const font_data.QuadCurve, em_x: f32, em_y: f32, inv_em_px: f32) f32 {
+    fn evalHorizontalBand(self: *const BandedGlyph, em_x: f32, em_y: f32, inv_em_px: f32) f32 {
         const span_y = @max(1.0, self.y_max - self.y_min);
         const nb_f: f32 = @floatFromInt(NUM_BANDS);
         const bf = @floor(((em_y - self.y_min) / span_y) * nb_f);
@@ -1114,7 +163,7 @@ pub const BandedGlyph = struct {
         var xcov: f32 = 0.0;
         var i: u16 = 0;
         while (i < band.count) : (i += 1) {
-            const c = curves[self.curve_start + band.indices[i]];
+            const c = font_data.CURVES[self.curve_start + band.indices[i]];
             const p0x = @as(f32, @floatFromInt(c.x0)) - em_x;
             const p0y = @as(f32, @floatFromInt(c.y0)) - em_y;
             const p1x = @as(f32, @floatFromInt(c.cx)) - em_x;
@@ -1143,7 +192,7 @@ pub const BandedGlyph = struct {
         return std.math.clamp(@abs(xcov), 0.0, 1.0);
     }
 
-    fn evalVerticalBand(self: *const BandedGlyph, curves: []const font_data.QuadCurve, em_x: f32, em_y: f32, inv_em_px: f32) f32 {
+    fn evalVerticalBand(self: *const BandedGlyph, em_x: f32, em_y: f32, inv_em_px: f32) f32 {
         const span_x = @max(1.0, self.x_max - self.x_min);
         const nb_f: f32 = @floatFromInt(NUM_BANDS);
         const bf = @floor(((em_x - self.x_min) / span_x) * nb_f);
@@ -1153,7 +202,7 @@ pub const BandedGlyph = struct {
         var ycov: f32 = 0.0;
         var i: u16 = 0;
         while (i < band.count) : (i += 1) {
-            const c = curves[self.curve_start + band.indices[i]];
+            const c = font_data.CURVES[self.curve_start + band.indices[i]];
             const p0x = @as(f32, @floatFromInt(c.x0)) - em_x;
             const p0y = @as(f32, @floatFromInt(c.y0)) - em_y;
             const p1x = @as(f32, @floatFromInt(c.cx)) - em_x;
@@ -1183,26 +232,19 @@ pub const BandedGlyph = struct {
     }
 };
 
-/// Static-capacity cache of band-indexed TrueType glyphs for printable ASCII + common typographic punctuation.
+/// Static-capacity cache of band-indexed TrueType glyphs for all 95 printable ASCII characters.
 pub const BandedFontCache = struct {
-    glyphs: [FACE_GLYPH_COUNT]BandedGlyph = @splat(.{}),
+    glyphs: [font_data.GLYPH_COUNT]BandedGlyph = @splat(.{}),
 
     pub fn reset(self: *BandedFontCache) void {
         for (&self.glyphs) |*g| g.ready = false;
     }
 
     pub fn getOrBuild(self: *BandedFontCache, codepoint: u8) *const BandedGlyph {
-        return self.getOrBuildFromFace(null, codepoint);
-    }
-
-    pub fn getOrBuildFromFace(self: *BandedFontCache, face_opt: ?*const TtfFace, codepoint: u8) *const BandedGlyph {
-        return self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
-    }
-
-    pub fn getOrBuildFromFaceCodepoint(self: *BandedFontCache, face_opt: ?*const TtfFace, codepoint: u21) *const BandedGlyph {
-        const idx = codepointToFaceIndex(codepoint) orelse @as(usize, '?' - font_data.FIRST_CODEPOINT);
+        const ch: u8 = if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) codepoint else '?';
+        const idx = ch - font_data.FIRST_CODEPOINT;
         if (!self.glyphs[idx].ready) {
-            self.glyphs[idx].buildFromFaceCodepoint(face_opt, codepoint);
+            self.glyphs[idx].build(ch);
         }
         return &self.glyphs[idx];
     }
@@ -1219,61 +261,14 @@ pub const BandedFontCache = struct {
         w: u32,
         h: u32,
     ) void {
-        self.rasterizeGlyphR8WithOptions(null, codepoint, px_height, out_pixels, stride, ax, ay, w, h, true, 0.0);
-    }
-
-    /// Rasterizes a glyph from either a loaded `TtfFace` or the bundled fallback face,
-    /// with optional analytical stem darkening and synthetic weight bias.
-    pub fn rasterizeGlyphR8WithOptions(
-        self: *BandedFontCache,
-        face_opt: ?*const TtfFace,
-        codepoint: u8,
-        px_height: u16,
-        out_pixels: []u8,
-        stride: u32,
-        ax: u32,
-        ay: u32,
-        w: u32,
-        h: u32,
-        stem_darkening: bool,
-        weight_bias_px: f32,
-    ) void {
-        self.rasterizeCodepointR8WithOptions(face_opt, codepoint, px_height, out_pixels, stride, ax, ay, w, h, stem_darkening, weight_bias_px);
-    }
-
-    pub fn rasterizeCodepointR8WithOptions(
-        self: *BandedFontCache,
-        face_opt: ?*const TtfFace,
-        codepoint: u21,
-        px_height: u16,
-        out_pixels: []u8,
-        stride: u32,
-        ax: u32,
-        ay: u32,
-        w: u32,
-        h: u32,
-        stem_darkening: bool,
-        weight_bias_px: f32,
-    ) void {
         assert(px_height >= 6);
-        const bg = self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
+        const bg = self.getOrBuild(codepoint);
         if (bg.curve_len == 0 or w == 0 or h == 0) return;
 
-        const use_face = face_opt != null and face_opt.?.loaded;
-        const upem_i: i32 = if (use_face) face_opt.?.units_per_em else font_data.UNITS_PER_EM;
-        const asc_i: i32 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
-        const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
-        const curves: []const font_data.QuadCurve = if (use_face) face_opt.?.curveSlice() else &font_data.CURVES;
-
-        // Scale by CSS/DirectWrite standard `px_height / unitsPerEm` when a TTF is loaded
-        // (and center the 1-UPEM vertical box around the typographic cap/ascent-descent box so glyphs never clip).
-        const em_denom: f32 = if (use_face) @floatFromInt(upem_i) else @floatFromInt(asc_i - desc_i);
-        const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
+        const em_total: f32 = @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
+        const scale: f32 = @as(f32, @floatFromInt(px_height)) / em_total;
         const em_per_px: f32 = 1.0 / scale;
-        const asc_f: f32 = if (use_face)
-            @max(@as(f32, @floatFromInt(upem_i)) * 0.82, bg.y_max + em_per_px * 0.5)
-        else
-            @floatFromInt(asc_i);
+        const asc_f: f32 = @floatFromInt(font_data.ASCENDER);
         const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
 
         var py: u32 = 0;
@@ -1283,8 +278,7 @@ pub const BandedFontCache = struct {
             var px: u32 = 0;
             while (px < w) : (px += 1) {
                 const em_x = x_origin + (@as(f32, @floatFromInt(px)) + 0.5) * em_per_px;
-                const raw_cov = bg.evalCoverageFromCurves(curves, em_x, em_y, em_per_px);
-                const cov = BandedGlyph.applyStemDarkening(raw_cov, px_height, stem_darkening, weight_bias_px);
+                const cov = bg.evalCoverage(em_x, em_y, em_per_px);
                 out_pixels[row_off + px] = @intFromFloat(@round(cov * 255.0));
             }
         }
@@ -1328,11 +322,7 @@ pub const BandedFontCache = struct {
         if (clip_x0 >= clip_x1 or clip_y0 >= clip_y1) return;
 
         var cursor_x = x;
-        var prev_ch: ?u8 = null;
         for (text) |ch| {
-            if (prev_ch) |p| {
-                cursor_x += kernAdvanceForFace(null, p, ch, px_height);
-            }
             const bg = self.getOrBuild(ch);
             if (bg.curve_len > 0) {
                 const gx0 = cursor_x + bg.x_min * scale - 1.5;
@@ -1375,106 +365,36 @@ pub const BandedFontCache = struct {
                 }
             }
             cursor_x += bg.advance * scale;
-            prev_ch = ch;
         }
     }
 };
 
 /// Returns exact proportional pixel advance for a single ASCII character at `px_height`.
 pub fn glyphAdvance(codepoint: u8, px_height: f32) f32 {
-    return glyphAdvanceForFace(null, codepoint, px_height);
-}
-
-pub fn glyphAdvanceForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: f32) f32 {
     const ch: u8 = if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) codepoint else '?';
-    if (face_opt) |f| {
-        if (f.loaded) {
-            const g = f.glyphRecord(ch);
-            const upem: f32 = @floatFromInt(@as(i32, f.units_per_em));
-            return @as(f32, @floatFromInt(g.advance)) * (px_height / @max(1.0, upem));
-        }
-    }
     const g = font_data.GLYPHS[ch - font_data.FIRST_CODEPOINT];
     const em_total: f32 = @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
     return @as(f32, @floatFromInt(g.advance)) * (px_height / em_total);
 }
 
-pub fn glyphAdvanceForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: f32) ?f32 {
-    if (face_opt) |f| {
-        if (f.loaded) {
-            const g = f.glyphRecordCodepoint(codepoint) orelse return null;
-            const upem: f32 = @floatFromInt(@as(i32, f.units_per_em));
-            return @as(f32, @floatFromInt(g.advance)) * (px_height / @max(1.0, upem));
-        }
-    }
-    if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) {
-        return glyphAdvanceForFace(null, @intCast(codepoint), px_height);
-    }
-    return null;
-}
-
-/// Returns kerning adjustment in pixels between two characters for `face_opt` (or bundled face).
-pub fn kernAdvanceForFace(face_opt: ?*const TtfFace, left: u8, right: u8, px_height: f32) f32 {
-    if (left < font_data.FIRST_CODEPOINT or left > font_data.LAST_CODEPOINT) return 0.0;
-    if (right < font_data.FIRST_CODEPOINT or right > font_data.LAST_CODEPOINT) return 0.0;
-    if (face_opt) |f| {
-        if (f.loaded) {
-            const k_em = f.lookupKernEm(left, right);
-            if (k_em == 0) return 0.0;
-            const upem: f32 = @floatFromInt(@as(i32, f.units_per_em));
-            return @as(f32, @floatFromInt(k_em)) * (px_height / @max(1.0, upem));
-        }
-    }
-    const k_em = binarySearchKern(&BUILTIN_KERN_PAIRS, left, right);
-    if (k_em == 0) return 0.0;
-    const em_total: f32 = @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
-    return @as(f32, @floatFromInt(k_em)) * (px_height / em_total);
-}
-
-/// Returns exact proportional pixel width of `text` at `px_height` (with kerning).
+/// Returns exact proportional pixel width of `text` at `px_height`.
 pub fn measureText(text: []const u8, px_height: f32) f32 {
-    return measureTextForFace(null, text, px_height, true);
-}
-
-pub fn measureTextForFace(face_opt: ?*const TtfFace, text: []const u8, px_height: f32, kerning: bool) f32 {
-    var total: f32 = 0.0;
-    var prev_ch: ?u8 = null;
+    const em_total: f32 = @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
+    const scale: f32 = px_height / em_total;
+    var total_em: f32 = 0.0;
     for (text) |ch| {
-        if (kerning) {
-            if (prev_ch) |p| {
-                total += kernAdvanceForFace(face_opt, p, ch, px_height);
-            }
-        }
-        total += glyphAdvanceForFace(face_opt, ch, px_height);
-        prev_ch = ch;
+        const c: u8 = if (ch >= font_data.FIRST_CODEPOINT and ch <= font_data.LAST_CODEPOINT) ch else '?';
+        total_em += @floatFromInt(font_data.GLYPHS[c - font_data.FIRST_CODEPOINT].advance);
     }
-    return total;
+    return total_em * scale;
 }
 
 /// Computes the exact pixel bounding box (width, height) for rasterizing `codepoint` into an R8 atlas.
 pub fn glyphPixelBox(codepoint: u8, px_height: u16) struct { width: u16, height: u16, advance: f32 } {
-    return glyphPixelBoxForFace(null, codepoint, px_height);
-}
-
-pub fn glyphPixelBoxForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: u16) struct { width: u16, height: u16, advance: f32 } {
-    return glyphPixelBoxForFaceCodepoint(face_opt, codepoint, px_height) orelse
-        glyphPixelBoxForFaceCodepoint(face_opt, '?', px_height).?;
-}
-
-pub fn glyphPixelBoxForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: u16) ?struct { width: u16, height: u16, advance: f32 } {
-    const use_face = face_opt != null and face_opt.?.loaded;
-    const g = if (use_face)
-        (face_opt.?.glyphRecordCodepoint(codepoint) orelse return null)
-    else if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT)
-        font_data.GLYPHS[@as(usize, @intCast(codepoint)) - font_data.FIRST_CODEPOINT]
-    else
-        return null;
-
-    const em_denom: f32 = if (use_face)
-        @floatFromInt(@as(i32, face_opt.?.units_per_em))
-    else
-        @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
-    const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
+    const ch: u8 = if (codepoint >= font_data.FIRST_CODEPOINT and codepoint <= font_data.LAST_CODEPOINT) codepoint else '?';
+    const g = font_data.GLYPHS[ch - font_data.FIRST_CODEPOINT];
+    const em_total: f32 = @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
+    const scale: f32 = @as(f32, @floatFromInt(px_height)) / em_total;
     const adv: f32 = @as(f32, @floatFromInt(g.advance)) * scale;
     if (g.curve_len == 0) {
         return .{ .width = 2, .height = px_height, .advance = adv };
@@ -1511,15 +431,15 @@ inline fn solveQuadraticRoots(y0: f32, y1: f32, y2: f32) [2]f32 {
     return .{ (b - s) * inv_a, (b + s) * inv_a };
 }
 
-fn sortBandByMaxX(curves: []const font_data.QuadCurve, band: *Band, curve_start: u16) void {
+fn sortBandByMaxX(band: *Band, curve_start: u16) void {
     var i: usize = 1;
     while (i < band.count) : (i += 1) {
         const key = band.indices[i];
-        const kc = curves[curve_start + key];
+        const kc = font_data.CURVES[curve_start + key];
         const kmax = @max(kc.x0, @max(kc.cx, kc.x1));
         var j: usize = i;
         while (j > 0) {
-            const pc = curves[curve_start + band.indices[j - 1]];
+            const pc = font_data.CURVES[curve_start + band.indices[j - 1]];
             const pmax = @max(pc.x0, @max(pc.cx, pc.x1));
             if (pmax >= kmax) break;
             band.indices[j] = band.indices[j - 1];
@@ -1529,15 +449,15 @@ fn sortBandByMaxX(curves: []const font_data.QuadCurve, band: *Band, curve_start:
     }
 }
 
-fn sortBandByMaxY(curves: []const font_data.QuadCurve, band: *Band, curve_start: u16) void {
+fn sortBandByMaxY(band: *Band, curve_start: u16) void {
     var i: usize = 1;
     while (i < band.count) : (i += 1) {
         const key = band.indices[i];
-        const kc = curves[curve_start + key];
+        const kc = font_data.CURVES[curve_start + key];
         const kmax = @max(kc.y0, @max(kc.cy, kc.y1));
         var j: usize = i;
         while (j > 0) {
-            const pc = curves[curve_start + band.indices[j - 1]];
+            const pc = font_data.CURVES[curve_start + band.indices[j - 1]];
             const pmax = @max(pc.y0, @max(pc.cy, pc.y1));
             if (pmax >= kmax) break;
             band.indices[j] = band.indices[j - 1];
@@ -1545,149 +465,6 @@ fn sortBandByMaxY(curves: []const font_data.QuadCurve, band: *Band, curve_start:
         }
         band.indices[j] = key;
     }
-}
-
-/// Builds a minimal valid TrueType binary in `out` with two simple square glyphs ('A' gid 1, 'V' gid 2)
-/// and a Format 0 `kern` pair ('A','V') = -120 em, for deterministic zero-I/O unit tests.
-pub fn buildSyntheticTestTtf(out: []u8) usize {
-    @memset(out, 0);
-    const num_tables: u16 = 8;
-    std.mem.writeInt(u32, out[0..4], 0x00010000, .big);
-    std.mem.writeInt(u16, out[4..6], num_tables, .big);
-
-    // Table payloads placed sequentially after 12 + 8*16 = 140 bytes.
-    var cursor: usize = 140;
-    const writeDir = struct {
-        fn put(buf: []u8, idx: usize, tag: *const [4]u8, off: usize, len: usize) void {
-            const d = 12 + idx * 16;
-            @memcpy(buf[d..][0..4], tag);
-            std.mem.writeInt(u32, buf[d + 8 ..][0..4], @intCast(off), .big);
-            std.mem.writeInt(u32, buf[d + 12 ..][0..4], @intCast(len), .big);
-        }
-    }.put;
-
-    // 0: head (54 bytes): upem=1000, indexToLocFormat=0 (short)
-    const head_off = cursor;
-    std.mem.writeInt(u16, out[head_off + 18 ..][0..2], 1000, .big);
-    std.mem.writeInt(i16, out[head_off + 50 ..][0..2], 0, .big);
-    writeDir(out, 0, "head", head_off, 54);
-    cursor += 56;
-
-    // 1: maxp (6 bytes): numGlyphs = 3 (0=.notdef, 1='A', 2='V')
-    const maxp_off = cursor;
-    std.mem.writeInt(u32, out[maxp_off..][0..4], 0x00010000, .big);
-    std.mem.writeInt(u16, out[maxp_off + 4 ..][0..2], 3, .big);
-    writeDir(out, 1, "maxp", maxp_off, 6);
-    cursor += 8;
-
-    // 2: hhea (36 bytes): asc=1100, desc=-300 (span 1400 > upem 1000, like Segoe UI), gap=0, numHMetrics=3
-    const hhea_off = cursor;
-    std.mem.writeInt(i16, out[hhea_off + 4 ..][0..2], 1100, .big);
-    std.mem.writeInt(i16, out[hhea_off + 6 ..][0..2], -300, .big);
-    std.mem.writeInt(u16, out[hhea_off + 34 ..][0..2], 3, .big);
-    writeDir(out, 2, "hhea", hhea_off, 36);
-    cursor += 36;
-
-    // 3: hmtx (3 * 4 = 12 bytes)
-    const hmtx_off = cursor;
-    std.mem.writeInt(u16, out[hmtx_off + 0 ..][0..2], 500, .big); // gid 0
-    std.mem.writeInt(u16, out[hmtx_off + 4 ..][0..2], 650, .big); // gid 1 ('A')
-    std.mem.writeInt(u16, out[hmtx_off + 8 ..][0..2], 620, .big); // gid 2 ('V')
-    writeDir(out, 3, "hmtx", hmtx_off, 12);
-    cursor += 12;
-
-    // 4: cmap (Format 4 with 3 segments: 'A'->1, 'V'->2, 0xFFFF sentinel)
-    const cmap_off = cursor;
-    std.mem.writeInt(u16, out[cmap_off + 0 ..][0..2], 0, .big); // version
-    std.mem.writeInt(u16, out[cmap_off + 2 ..][0..2], 1, .big); // numTables
-    std.mem.writeInt(u16, out[cmap_off + 4 ..][0..2], 3, .big); // platform Windows
-    std.mem.writeInt(u16, out[cmap_off + 6 ..][0..2], 1, .big); // Unicode BMP
-    std.mem.writeInt(u32, out[cmap_off + 8 ..][0..4], 12, .big); // subtable offset
-    const sub = cmap_off + 12;
-    const seg_cnt: u16 = 3;
-    const seg_x2: u16 = seg_cnt * 2;
-    const sub_len: u16 = 14 + seg_x2 * 4 + 2;
-    std.mem.writeInt(u16, out[sub + 0 ..][0..2], 4, .big); // format 4
-    std.mem.writeInt(u16, out[sub + 2 ..][0..2], sub_len, .big);
-    std.mem.writeInt(u16, out[sub + 6 ..][0..2], seg_x2, .big);
-    // endCodes: 'A'(65), 'V'(86), 0xFFFF
-    std.mem.writeInt(u16, out[sub + 14 ..][0..2], 'A', .big);
-    std.mem.writeInt(u16, out[sub + 16 ..][0..2], 'V', .big);
-    std.mem.writeInt(u16, out[sub + 18 ..][0..2], 0xFFFF, .big);
-    // reservedPad = 0 at sub+20
-    // startCodes: 'A', 'V', 0xFFFF
-    const st = sub + 22;
-    std.mem.writeInt(u16, out[st + 0 ..][0..2], 'A', .big);
-    std.mem.writeInt(u16, out[st + 2 ..][0..2], 'V', .big);
-    std.mem.writeInt(u16, out[st + 4 ..][0..2], 0xFFFF, .big);
-    // idDeltas: (1 - 65) = -64, (2 - 86) = -84, 1
-    const dl = st + 6;
-    std.mem.writeInt(i16, out[dl + 0 ..][0..2], 1 - @as(i16, 'A'), .big);
-    std.mem.writeInt(i16, out[dl + 2 ..][0..2], 2 - @as(i16, 'V'), .big);
-    std.mem.writeInt(i16, out[dl + 4 ..][0..2], 1, .big);
-    // idRangeOffsets: all 0
-    const cmap_len = 12 + sub_len;
-    writeDir(out, 4, "cmap", cmap_off, cmap_len);
-    cursor += cmap_len + (cmap_len & 1);
-
-    // 5: glyf (gid 0 empty; gid 1 = simple 4-point square [50..550, 0..700]; gid 2 = same)
-    const glyf_off = cursor;
-    // Simple glyph: 10B header + 2B endPts + 2B instrLen + 4B flags + 8B x + 8B y = 34 bytes
-    const writeSquareGlyph = struct {
-        fn put(buf: []u8, off: usize) void {
-            std.mem.writeInt(i16, buf[off + 0 ..][0..2], 1, .big); // 1 contour
-            std.mem.writeInt(i16, buf[off + 2 ..][0..2], 50, .big); // xmin
-            std.mem.writeInt(i16, buf[off + 4 ..][0..2], 0, .big); // ymin
-            std.mem.writeInt(i16, buf[off + 6 ..][0..2], 550, .big); // xmax
-            std.mem.writeInt(i16, buf[off + 8 ..][0..2], 700, .big); // ymax
-            std.mem.writeInt(u16, buf[off + 10 ..][0..2], 3, .big); // endPt = 3 (4 pts)
-            std.mem.writeInt(u16, buf[off + 12 ..][0..2], 0, .big); // instrLen = 0
-            // 4 on-curve points using 16-bit deltas (flag = 0x01)
-            buf[off + 14] = 0x01;
-            buf[off + 15] = 0x01;
-            buf[off + 16] = 0x01;
-            buf[off + 17] = 0x01;
-            // dx: +50, +500, 0, -500 -> x = 50, 550, 550, 50
-            std.mem.writeInt(i16, buf[off + 18 ..][0..2], 50, .big);
-            std.mem.writeInt(i16, buf[off + 20 ..][0..2], 500, .big);
-            std.mem.writeInt(i16, buf[off + 22 ..][0..2], 0, .big);
-            std.mem.writeInt(i16, buf[off + 24 ..][0..2], -500, .big);
-            // dy: 0, 0, +700, 0 -> y = 0, 0, 700, 700
-            std.mem.writeInt(i16, buf[off + 26 ..][0..2], 0, .big);
-            std.mem.writeInt(i16, buf[off + 28 ..][0..2], 0, .big);
-            std.mem.writeInt(i16, buf[off + 30 ..][0..2], 700, .big);
-            std.mem.writeInt(i16, buf[off + 32 ..][0..2], 0, .big);
-        }
-    }.put;
-    writeSquareGlyph(out, glyf_off);
-    writeSquareGlyph(out, glyf_off + 34);
-    writeDir(out, 5, "glyf", glyf_off, 68);
-    cursor += 68;
-
-    // 6: loca (short format: 4 u16 entries = 8 bytes -> offsets / 2: 0, 0, 17, 34)
-    const loca_off = cursor;
-    std.mem.writeInt(u16, out[loca_off + 0 ..][0..2], 0, .big);
-    std.mem.writeInt(u16, out[loca_off + 2 ..][0..2], 0, .big);
-    std.mem.writeInt(u16, out[loca_off + 4 ..][0..2], 17, .big);
-    std.mem.writeInt(u16, out[loca_off + 6 ..][0..2], 34, .big);
-    writeDir(out, 6, "loca", loca_off, 8);
-    cursor += 8;
-
-    // 7: kern (Format 0, 1 pair: gid 1 ('A') + gid 2 ('V') => -120)
-    const kern_off = cursor;
-    std.mem.writeInt(u16, out[kern_off + 0 ..][0..2], 0, .big); // version 0
-    std.mem.writeInt(u16, out[kern_off + 2 ..][0..2], 1, .big); // 1 subtable
-    std.mem.writeInt(u16, out[kern_off + 4 ..][0..2], 0, .big); // subtable version
-    std.mem.writeInt(u16, out[kern_off + 6 ..][0..2], 20, .big); // subtable length = 14 + 6
-    std.mem.writeInt(u16, out[kern_off + 8 ..][0..2], 0x0001, .big); // format 0, horizontal
-    std.mem.writeInt(u16, out[kern_off + 10 ..][0..2], 1, .big); // nPairs = 1
-    std.mem.writeInt(u16, out[kern_off + 18 ..][0..2], 1, .big); // left gid = 1 ('A')
-    std.mem.writeInt(u16, out[kern_off + 20 ..][0..2], 2, .big); // right gid = 2 ('V')
-    std.mem.writeInt(i16, out[kern_off + 22 ..][0..2], -120, .big); // value = -120 em
-    writeDir(out, 7, "kern", kern_off, 24);
-    cursor += 24;
-
-    return cursor;
 }
 
 test "band-indexed quadratic bezier font evaluates proportional widths and clipped rendering" {
@@ -1724,42 +501,4 @@ test "band-indexed quadratic bezier font evaluates proportional widths and clipp
     }
     try std.testing.expect(lit_inside > 20);
     try std.testing.expectEqual(@as(u32, 0), lit_outside);
-}
-
-test "zero-io ttf slice parser loads cmap, glyf, hmtx, kern and rejects malformed bytes safely" {
-    const gpa = std.testing.allocator;
-    const face = try gpa.create(TtfFace);
-    defer gpa.destroy(face);
-    face.reset();
-
-    var ttf_buf: [512]u8 = undefined;
-    const ttf_len = buildSyntheticTestTtf(&ttf_buf);
-    try face.loadFromSlice(ttf_buf[0..ttf_len]);
-    try std.testing.expect(face.loaded);
-    try std.testing.expectEqual(@as(i16, 1000), face.units_per_em);
-    try std.testing.expectEqual(@as(u16, 650), face.glyphRecord('A').advance);
-    try std.testing.expectEqual(@as(u16, 620), face.glyphRecord('V').advance);
-    try std.testing.expectEqual(@as(u16, 4), face.glyphRecord('A').curve_len);
-    try std.testing.expectEqual(@as(i16, -120), face.lookupKernEm('A', 'V'));
-
-    // Kerning reduces "AV" width relative to unkerned measurement.
-    const w_kerned = measureTextForFace(face, "AV", 20.0, true);
-    const w_unkerned = measureTextForFace(face, "AV", 20.0, false);
-    try std.testing.expect(w_kerned < w_unkerned - 1.5);
-
-    // Built-in fallback kerning also tightens "AV".
-    const fb_kerned = measureTextForFace(null, "AV", 20.0, true);
-    const fb_unkerned = measureTextForFace(null, "AV", 20.0, false);
-    try std.testing.expect(fb_kerned < fb_unkerned - 0.5);
-
-    // Analytical stem darkening boosts mid-gray coverage at small UI sizes (12px) and tapers off at 36px.
-    const boosted = BandedGlyph.applyStemDarkening(0.5, 12, true, 0.0);
-    const large = BandedGlyph.applyStemDarkening(0.5, 36, true, 0.0);
-    try std.testing.expect(boosted > 0.55);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.5), large, 1e-4);
-
-    // Malformed/truncated buffers return clean errors without mutating existing loaded state.
-    try std.testing.expectError(error.InvalidHeader, face.loadFromSlice("short"));
-    try std.testing.expectError(error.UnsupportedFormat, face.loadFromSlice("OTTO\x00\x01\x00\x00\x00\x00\x00\x00"));
-    try std.testing.expect(face.loaded);
 }
