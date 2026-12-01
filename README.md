@@ -8,10 +8,10 @@ Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks
 
 ## Why Burin
 
-- **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, and clipping automatically.
+- **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, density, and clipping automatically.
 - **Time-Travel Replay**: Every command is a fixed 128-byte wire frame. Record any session, rewind to any step, and reproduce bugs with bit-exact state hashes.
 - **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling — or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/William-BnCRocks/sluice).
-- **Fast Native & WebAssembly Targets**: Direct TrueType Bezier text rendering, 120Hz spring animations, a C/C++ API (`include/burin.h` + `libburin.a`), and a standalone `wasm32` build.
+- **Fast Native & WebAssembly Targets**: Direct TrueType Bezier text rendering, 120Hz spring animations, a C/C++ API (`include/burin.h` + `libburin.a`), and a reusable `wasm_bridge` exporting compact 128-byte `Instance[]` command buffers for WebGL2/WebGPU.
 
 ## Screenshots
 
@@ -24,25 +24,116 @@ Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks
 ### Apex — High-Density Telemetry & Order Book
 ![Apex Telemetry](demo/apex.svg)
 
-## Quick Start
+## Adding Burin to Your Zig Project (`build.zig.zon`)
 
-Under active development. Requires Zig `0.17.1+`.
+Requires Zig `0.17.1+`. Fetch Burin into your `build.zig.zon`:
 
 ```bash
-# Run all unit, C-ABI, parity, and simulation tests
-zig build test --summary all
+zig fetch --save=burin git+https://github.com/William-BnCRocks/burin#main
+```
 
-# Build all libraries and examples
-zig build
+Then import the `"burin"` Zig module (or link the `"burin"` C-ABI static library artifact) in your `build.zig`:
+
+```zig
+const burin_dep = b.dependency("burin", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("burin", burin_dep.module("burin"));
+
+// Optional: link C-ABI static library (libburin.a) for C/ObjC/Win32 hosts
+// exe.root_module.linkLibrary(burin_dep.artifact("burin"));
+```
+
+## Zig Quickstart (`GlyphAtlas` + `kit.DrawBuilder` + `cpu_raster` + `ui_verifier`)
+
+```zig
+const std = @import("std");
+const burin = @import("burin");
+
+pub fn main() !void {
+    const gpa = std.heap.page_allocator;
+
+    // 1. Initialize the static-capacity TrueType/UTF-8 glyph shelf atlas.
+    const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+    // Optional: load a custom/system .ttf byte slice (e.g. Segoe UI or Inter)
+    // try ga.loadTtfSlice(.regular, ttf_bytes);
+
+    // 2. Build a frame of 128-byte Instance draw records with DrawBuilder.
+    var instances: [256]burin.instance.Instance = @splat(.{});
+    const dark = burin.theme.resolve(true);
+    var ui = burin.kit.DrawBuilder.init(&instances, dark, ga);
+
+    try ui.card(24, 24, 360, 160, 12, false);
+    try ui.badge(40, 40, "READY", dark.success);
+    try ui.textBox(40, 76, 320, 24, "Deterministic CPU/GPU UI Kernel", 16, dark.text_primary, .ellipsis, 0.0);
+    try ui.button(40, 124, 120, 34, "Launch", 14, dark.accent, dark.border, dark.bg, 8.0, 101);
+
+    // 3. Hit-test pointer coordinates directly against the emitted Instance[] list.
+    const clicked_id = burin.hit_test.hitTestWidgetId(ui.slice(), 80.0, 140.0);
+    std.debug.assert(clicked_id == 101);
+
+    // 4. Verify WCAG 2.1 contrast, border/text overlaps, and non-vacuous content density.
+    const report = burin.ui_verifier.verifyInstancesWithPolicy(
+        ui.slice(),
+        640.0,
+        360.0,
+        dark.bg,
+        4.5,
+        .{ .min_glyphs = 4, .max_empty_area_ratio = 0.95, .min_cursor_regions = 1, .cursor_count = ui.cursor_count },
+    );
+    if (!report.ok()) {
+        var diag_buf: [2048]u8 = undefined;
+        var w = std.Io.Writer.fixed(&diag_buf);
+        try report.writeSummaryText(&w);
+        std.debug.print("{s}\n", .{w.buffered()});
+        return error.UiVerificationFailed;
+    }
+
+    // 5. Rasterize headlessly on the CPU (RGBA8 or Win32 premultiplied BGRA8).
+    const pixels = try gpa.alloc(u8, 640 * 360 * 4);
+    defer gpa.free(pixels);
+    var fb = burin.cpu_raster.Framebuffer.init(640, 360, pixels);
+    burin.cpu_raster.rasterizeWithAtlas(&fb, ui.slice(), dark.bg, ga, null);
+    // For Win32 StretchDIBits, convert in-place: fb.toBgraPremulInPlace();
+}
+```
+
+### Core `Instance` Struct Layout (`burin.instance.Instance`, 128 bytes)
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `rect` | `[4]f32` | `[x, y, width, height]` in logical pixels (`[x0, y0, x1, y1]` for `.segment`, `[cx, cy, radius, thickness]` for `.arc`). |
+| `radii` | `[4]f32` | Corner radii `[tl, tr, br, bl]` for `.rect`/`.backdrop_blur`, or atlas UV box `[u0, v0, u1, v1]` for `.glyph`. |
+| `fill_rgba` | `[4]f32` | Straight RGBA fill color in `[0.0, 1.0]`. |
+| `border_rgba` | `[4]f32` | Border stroke color (or secondary gradient stop when `FLAG_GRADIENT` is set). |
+| `shadow_rgba` | `[4]f32` | Drop-shadow / glow RGBA color. |
+| `clip_rect` | `[4]f32` | Scissor clip box `[x, y, w, h]` active when `FLAG_CLIP_ENABLED` is set in `flags`. |
+| `border_width` | `f32` | Border thickness in pixels (or line width for `.segment`). |
+| `shadow_blur` | `f32` | Drop-shadow blur radius in pixels (or frosted-glass box-blur radius for `.backdrop_blur` / glow spread for `.segment` and `.glow`). |
+| `shadow_offset_x` | `f32` | Drop-shadow horizontal offset in pixels (or gradient angle in radians when `FLAG_GRADIENT` is set). |
+| `shadow_offset_y` | `f32` | Drop-shadow vertical offset in pixels (should be `0.0` when `FLAG_SPECULAR_RIM` is set on `.backdrop_blur` glass surfaces). |
+| `kind` | `u32` | `@intFromEnum(instance.Kind)` (`rect`, `glyph`, `backdrop_blur`, `glow`, `segment`, `arc`). |
+| `flags` | `u32` | Bitmask of `FLAG_CLIP_ENABLED`, `FLAG_GRADIENT`, `FLAG_SPECULAR_RIM`, `FLAG_ADDITIVE`. |
+| `node_id` | `u32` | Widget/node identifier returned by `hit_test.hitTestInstances` / `hitTestWidgetId`. |
+| `z_order` | `u32` | Monotonic painter's-order index assigned automatically by `DrawBuilder.push`. |
+
+## CLI Commands
+
+```bash
+# Run all unit, C-ABI, parity, and simulation tests + Win32 C11 host check
+zig build audit -j2 --summary all
+
+# Build only the C-ABI static library (zig-out/lib/libburin.a)
+zig build lib
+
+# Build the standalone WASM32 module (zig-out/bin/burin.wasm)
+zig build wasm
 
 # Run the Etch compositor & time-travel replay demo
 zig build etch
-
-# Verify wire record/replay 0-pixel-diff parity
-zig build replay
-
-# Build the standalone WASM32 module
-zig build wasm
 ```
 
 ### C / C++ Usage

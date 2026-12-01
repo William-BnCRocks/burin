@@ -39,7 +39,7 @@ pub const Instance = extern struct {
     /// Shadow Y offset (rect) or specular rim strength (when FLAG_SPECULAR_RIM is set).
     shadow_offset_y: f32 = 0,
     /// Primitive kind (Kind enum value).
-    kind: u32 = @intFromEnum(Kind.rect),
+    kind: u32 = @backingInt(Kind.rect),
     /// Bitflags.
     flags: u32 = 0,
     /// Stable retained node identifier for inspection and picking.
@@ -52,22 +52,26 @@ pub const Instance = extern struct {
     pub const FLAG_SPECULAR_RIM: u32 = 1 << 2;
     pub const FLAG_ADDITIVE: u32 = 1 << 3;
 
-    pub fn assertValid(self: *const Instance) void {
-        for (self.rect) |v| assert(std.math.isFinite(v));
-        for (self.radii) |v| assert(std.math.isFinite(v));
-        for (self.fill_rgba) |v| assert(std.math.isFinite(v) and v >= 0.0 and v <= 1.0);
-        for (self.border_rgba) |v| assert(std.math.isFinite(v) and v >= 0.0 and v <= 1.0);
-        for (self.shadow_rgba) |v| assert(std.math.isFinite(v) and v >= 0.0 and v <= 1.0);
-        for (self.clip_rect) |v| assert(std.math.isFinite(v));
-        assert(std.math.isFinite(self.border_width) and self.border_width >= 0.0);
-        assert(std.math.isFinite(self.shadow_blur) and self.shadow_blur >= 0.0);
-        assert(std.math.isFinite(self.shadow_offset_x));
-        assert(std.math.isFinite(self.shadow_offset_y));
-        const k = std.enums.fromInt(Kind, self.kind) orelse unreachable;
+    pub fn isValid(self: *const Instance) bool {
+        for (self.rect) |v| if (!std.math.isFinite(v)) return false;
+        for (self.radii) |v| if (!std.math.isFinite(v)) return false;
+        for (self.fill_rgba) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
+        for (self.border_rgba) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
+        for (self.shadow_rgba) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
+        for (self.clip_rect) |v| if (!std.math.isFinite(v)) return false;
+        if (!std.math.isFinite(self.border_width) or self.border_width < 0.0) return false;
+        if (!std.math.isFinite(self.shadow_blur) or self.shadow_blur < 0.0) return false;
+        if (!std.math.isFinite(self.shadow_offset_x)) return false;
+        if (!std.math.isFinite(self.shadow_offset_y)) return false;
+        const k = std.enums.fromInt(Kind, self.kind) orelse return false;
         if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow) {
-            assert(self.rect[2] >= 0.0);
-            assert(self.rect[3] >= 0.0);
+            if (self.rect[2] < 0.0 or self.rect[3] < 0.0) return false;
         }
+        return true;
+    }
+
+    pub fn assertValid(self: *const Instance) void {
+        assert(self.isValid());
     }
 
     pub fn clipEnabled(self: *const Instance) bool {
@@ -97,7 +101,7 @@ test "instance layout is exactly 128 bytes across all primitive kinds" {
         .rect = .{ 10, 20, 100, 40 },
         .radii = .{ 8, 8, 8, 8 },
         .fill_rgba = .{ 0.2, 0.4, 0.8, 1.0 },
-        .kind = @intFromEnum(Kind.backdrop_blur),
+        .kind = @backingInt(Kind.backdrop_blur),
         .flags = Instance.FLAG_SPECULAR_RIM,
         .node_id = 7,
         .z_order = 1,

@@ -67,13 +67,13 @@ pub const DrawBuilder = struct {
         return self.buf[0..self.len];
     }
 
-    pub fn pushClip(self: *DrawBuilder, rect: [4]f32) void {
+    pub fn pushClip(self: *DrawBuilder, clip_rect: [4]f32) void {
         assert(self.clip_depth < MAX_CLIP_DEPTH);
-        assert(rect[2] >= 0.0 and rect[3] >= 0.0);
+        assert(clip_rect[2] >= 0.0 and clip_rect[3] >= 0.0);
         const eff = if (self.clip_depth > 0)
-            intersectRects(self.clip_stack[self.clip_depth - 1], rect)
+            intersectRects(self.clip_stack[self.clip_depth - 1], clip_rect)
         else
-            rect;
+            clip_rect;
         self.clip_stack[self.clip_depth] = eff;
         self.clip_depth += 1;
     }
@@ -157,7 +157,7 @@ pub const DrawBuilder = struct {
                 try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
             },
             .scroll => {
-                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, px_height);
+                const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
                 const max_scroll = @max(0.0, full_w - w);
                 const clamped_scroll = std.math.clamp(scroll_x, 0.0, max_scroll);
                 try self.atlas.emitText(self.buf, &self.len, text, x - clamped_scroll, y, px_height, color, base_clip);
@@ -166,12 +166,12 @@ pub const DrawBuilder = struct {
                 var fitted_px: u16 = px_height;
                 const h_cap: u16 = @max(6, @as(u16, @intFromFloat(@floor(@max(6.0, h)))));
                 if (fitted_px > h_cap) fitted_px = h_cap;
-                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, fitted_px);
+                const full_w = self.atlas.measureWidthWeighted(text, fitted_px, .regular);
                 if (full_w > w and w > 4.0) {
                     const ratio = w / full_w;
                     const est: u16 = @max(6, @as(u16, @intFromFloat(@floor(@as(f32, @floatFromInt(fitted_px)) * ratio))));
                     fitted_px = est;
-                    while (fitted_px > 6 and atlas_mod.GlyphAtlas.measureWidth(text, fitted_px) > w) {
+                    while (fitted_px > 6 and self.atlas.measureWidthWeighted(text, fitted_px, .regular) > w) {
                         fitted_px -= 1;
                     }
                 }
@@ -179,27 +179,97 @@ pub const DrawBuilder = struct {
                 try self.atlas.emitText(self.buf, &self.len, text, x, y + y_off, fitted_px, color, base_clip);
             },
             .ellipsis => {
-                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, px_height);
+                const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
                 if (full_w <= w) {
                     try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
                     return;
                 }
                 const dots = "...";
-                const dots_w = atlas_mod.GlyphAtlas.measureWidth(dots, px_height);
+                const dots_w = self.atlas.measureWidthWeighted(dots, px_height, .regular);
                 if (dots_w >= w) {
                     try self.atlas.emitText(self.buf, &self.len, dots, x, y, px_height, color, base_clip);
                     return;
                 }
                 var acc: f32 = 0.0;
                 var keep: usize = 0;
-                while (keep < text.len) : (keep += 1) {
-                    const cw = atlas_mod.GlyphAtlas.measureChar(text[keep], px_height);
+                var prev_cp: ?u21 = null;
+                while (keep < text.len) {
+                    const step = atlas_mod.decodeOneUtf8(text[keep..]);
+                    const cw = self.atlas.measurePairAdvanceWeighted(prev_cp, step.cp, px_height, .regular);
                     if (acc + cw + dots_w > w) break;
                     acc += cw;
+                    prev_cp = step.cp;
+                    keep += step.len;
                 }
                 try self.atlas.emitText(self.buf, &self.len, text[0..keep], x, y, px_height, color, base_clip);
                 try self.atlas.emitText(self.buf, &self.len, dots, x + acc, y, px_height, color, base_clip);
             },
+        }
+    }
+
+    /// Emits a simple rounded rectangle with fill, optional border, and corner radius.
+    pub fn rect(
+        self: *DrawBuilder,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: theme.Color,
+        border: theme.Color,
+        border_w: f32,
+        radius: f32,
+    ) !void {
+        try self.rectId(x, y, w, h, fill, border, border_w, radius, 0);
+    }
+
+    /// Emits a rounded rectangle tagged with `node_id` for `hit_test.hitTestInstances` picking.
+    pub fn rectId(
+        self: *DrawBuilder,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: theme.Color,
+        border: theme.Color,
+        border_w: f32,
+        radius: f32,
+        node_id: u32,
+    ) !void {
+        try self.push(.{
+            .rect = .{ x, y, w, h },
+            .radii = .{ radius, radius, radius, radius },
+            .fill_rgba = fill,
+            .border_rgba = border,
+            .border_width = border_w,
+            .node_id = node_id,
+        });
+    }
+
+    /// Emits an interactive button with pointer cursor registration, hit-test `node_id`,
+    /// rounded background/border, and centered label text with ellipsis overflow.
+    pub fn button(
+        self: *DrawBuilder,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: []const u8,
+        px_height: u16,
+        fill: theme.Color,
+        border: theme.Color,
+        text_color: theme.Color,
+        radius: f32,
+        node_id: u32,
+    ) !void {
+        try self.rectId(x, y, w, h, fill, border, if (border[3] > 0.01) 1.0 else 0.0, radius, node_id);
+        self.registerCursor(x, y, w, h, .pointer);
+        if (label.len > 0 and w > 8.0 and h >= @as(f32, @floatFromInt(px_height))) {
+            const pad_x: f32 = 8.0;
+            const avail_w = @max(0.0, w - pad_x * 2.0);
+            const tw = self.atlas.measureWidthWeighted(label, px_height, .regular);
+            const tx = if (tw < avail_w) x + (w - tw) * 0.5 else x + pad_x;
+            const ty = y + (h - @as(f32, @floatFromInt(px_height))) * 0.5;
+            try self.textBox(tx, ty, avail_w, @floatFromInt(px_height), label, px_height, text_color, .ellipsis, 0.0);
         }
     }
 
@@ -213,7 +283,7 @@ pub const DrawBuilder = struct {
             .border_width = 1.2,
             .shadow_blur = if (glass) 12.0 else 8.0,
             .shadow_offset_y = if (glass) 0.0 else 3.0,
-            .kind = @intFromEnum(if (glass) instance.Kind.backdrop_blur else instance.Kind.rect),
+            .kind = @backingInt(if (glass) instance.Kind.backdrop_blur else instance.Kind.rect),
             .flags = if (glass) instance.Instance.FLAG_SPECULAR_RIM else 0,
         });
     }
@@ -313,7 +383,7 @@ pub const DrawBuilder = struct {
             .rect = .{ cx, cy, radius, thickness },
             .radii = .{ 0.0, std.math.pi * 2.0, 0.0, 0.0 },
             .fill_rgba = .{ 1.0, 1.0, 1.0, 0.10 },
-            .kind = @intFromEnum(instance.Kind.arc),
+            .kind = @backingInt(instance.Kind.arc),
         });
         if (clamped > 0.001) {
             try self.push(.{
@@ -321,7 +391,7 @@ pub const DrawBuilder = struct {
                 .radii = .{ -std.math.pi * 0.5, clamped * std.math.pi * 2.0, 6.0, 0.0 },
                 .fill_rgba = color,
                 .shadow_rgba = .{ color[0], color[1], color[2], 0.45 },
-                .kind = @intFromEnum(instance.Kind.arc),
+                .kind = @backingInt(instance.Kind.arc),
             });
         }
     }
@@ -338,6 +408,8 @@ test "kit draw builder composes card, badge, toggle, clip stack, overflow modes,
     var ui = DrawBuilder.init(&buf, dark, ga);
 
     try ui.card(10, 10, 260, 160, 16, true);
+    try ui.rect(16, 178, 120, 28, dark.surface, dark.border, 1.0, 6.0);
+    try ui.button(144, 178, 96, 28, "Apply", 12, dark.accent, dark.border, dark.text_primary, 6.0, 77);
     try ui.badge(24, 24, "LIVE", dark.success);
     try ui.toggleSwitch(200, 24, 0.85, dark.accent);
     try ui.progressBar(24, 72, 220, 10, 0.65, dark.accent, dark.success);

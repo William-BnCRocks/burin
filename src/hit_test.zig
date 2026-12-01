@@ -1,12 +1,20 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const a11y = @import("a11y.zig");
+const instance = @import("instance.zig");
 const layout = @import("layout.zig");
 
 pub const HitResult = struct {
     node_id: u32,
     role: layout.Role,
     focusable: bool,
+    rect: [4]f32,
+};
+
+pub const InstanceHitResult = struct {
+    node_id: u32,
+    instance_index: u32,
+    kind: instance.Kind,
     rect: [4]f32,
 };
 
@@ -29,6 +37,45 @@ pub fn hitTestPoint(snapshot: *const a11y.A11ySnapshot, x: f32, y: f32) ?HitResu
         }
     }
     return null;
+}
+
+/// Reverse painter's order O(N) spatial hit test over a flat `Instance` draw list.
+/// Respects `FLAG_CLIP_ENABLED` scissor rectangles and blocks click-through behind
+/// opaque non-interactive modal rects (`node_id == 0`, `fill_rgba[3] >= 0.99`).
+pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?InstanceHitResult {
+    assert(std.math.isFinite(x) and std.math.isFinite(y));
+    var i: usize = instances.len;
+    while (i > 0) {
+        i -= 1;
+        const inst = &instances[i];
+        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+        if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow) continue;
+        if (inst.clipEnabled()) {
+            const cr = inst.clip_rect;
+            if (x < cr[0] or x > cr[0] + cr[2] or y < cr[1] or y > cr[1] + cr[3]) continue;
+        }
+        const r = inst.rect;
+        if (x >= r[0] and x <= r[0] + r[2] and y >= r[1] and y <= r[1] + r[3]) {
+            if (inst.node_id != 0) {
+                return .{
+                    .node_id = inst.node_id,
+                    .instance_index = @intCast(i),
+                    .kind = k,
+                    .rect = r,
+                };
+            }
+            if ((k == .rect or k == .backdrop_blur) and inst.fill_rgba[3] >= 0.99) {
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+/// Convenience helper returning only the topmost hit `node_id` (widget ID) at `(x, y)`.
+pub fn hitTestWidgetId(instances: []const instance.Instance, x: f32, y: f32) ?u32 {
+    const res = hitTestInstances(instances, x, y) orelse return null;
+    return res.node_id;
 }
 
 /// Deterministic keyboard focus manager supporting Tab / Shift+Tab cycling
@@ -81,7 +128,7 @@ pub const FocusNavigator = struct {
     }
 };
 
-test "hit test picks topmost node and focus navigator cycles Tab and Shift+Tab" {
+test "hit test picks topmost node, respects Instance clip and opaque modal occlusion, and cycles focus" {
     const gpa = std.testing.allocator;
     const arena = try gpa.create(layout.LayoutArena);
     defer gpa.destroy(arena);
@@ -108,4 +155,21 @@ test "hit test picks topmost node and focus navigator cycles Tab and Shift+Tab" 
     try std.testing.expectEqual(@as(?u32, 2), nav.step(snap, true));
     try std.testing.expectEqual(@as(?u32, 3), nav.step(snap, false));
     try std.testing.expect(nav.focusedRect(snap) != null);
+
+    // Instance[] hit-testing respects painter's order, clip rects, and opaque modal blocking.
+    const insts = [_]instance.Instance{
+        .{ .rect = .{ 10, 10, 200, 80 }, .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 }, .node_id = 101 },
+        .{ .rect = .{ 100, 10, 100, 80 }, .fill_rgba = .{ 0.1, 0.1, 0.1, 1.0 }, .node_id = 0 }, // opaque modal occluder
+        .{
+            .rect = .{ 110, 20, 80, 30 },
+            .clip_rect = .{ 110, 20, 40, 30 },
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+            .fill_rgba = .{ 0.3, 0.5, 0.9, 1.0 },
+            .node_id = 202,
+        },
+    };
+    try std.testing.expectEqual(@as(?u32, 101), hitTestWidgetId(&insts, 50, 40));
+    try std.testing.expectEqual(@as(?u32, 202), hitTestWidgetId(&insts, 130, 30));
+    // Clipped right half of 202 falls through to opaque modal (node_id=0), blocking click-through to 101.
+    try std.testing.expectEqual(@as(?u32, null), hitTestWidgetId(&insts, 170, 30));
 }

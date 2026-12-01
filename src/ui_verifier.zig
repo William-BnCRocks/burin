@@ -1,5 +1,6 @@
 //! Headless UI invariant, geometric overlap (text-over-line / text-over-border / text-over-text),
-//! composited WCAG 2.1 contrast, cursor, and randomized fuzz verifier.
+//! composited WCAG 2.1 contrast, non-vacuous content density, structured diagnostics,
+//! machine-readable layout dump, cursor, and randomized fuzz verifier.
 //! Runs deterministically with zero heap allocations on any `Instance` stream + `Framebuffer`.
 
 const std = @import("std");
@@ -10,6 +11,59 @@ const kit = @import("kit.zig");
 const atlas_mod = @import("atlas.zig");
 const cpu_raster = @import("cpu_raster.zig");
 
+pub const MAX_DIAGNOSTICS: usize = 32;
+
+pub const ViolationKind = enum(u8) {
+    bounds = 0,
+    clip = 1,
+    contrast = 2,
+    text_border_overlap = 3,
+    text_segment_overlap = 4,
+    text_text_overlap = 5,
+    low_glyph_count = 6,
+    excessive_empty_area = 7,
+    low_cursor_coverage = 8,
+
+    pub fn name(self: ViolationKind) []const u8 {
+        return switch (self) {
+            .bounds => "bounds",
+            .clip => "clip",
+            .contrast => "contrast",
+            .text_border_overlap => "text_border_overlap",
+            .text_segment_overlap => "text_segment_overlap",
+            .text_text_overlap => "text_text_overlap",
+            .low_glyph_count => "low_glyph_count",
+            .excessive_empty_area => "excessive_empty_area",
+            .low_cursor_coverage => "low_cursor_coverage",
+        };
+    }
+};
+
+/// Structured failure diagnostic identifying the exact instance index, colliding peer index,
+/// bounding rectangle, and measured vs. required threshold (e.g. contrast ratio or density).
+pub const Violation = struct {
+    kind: ViolationKind = .bounds,
+    instance_index: u32 = 0,
+    other_index: u32 = 0,
+    node_id: u32 = 0,
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+    measured: f32 = 0.0,
+    required: f32 = 0.0,
+};
+
+/// Opt-in / configurable quality gates preventing vacuous `VerifyReport.ok()` passes on
+/// blank screens, textless wireframes, or non-interactive stubs.
+pub const DensityPolicy = struct {
+    /// Minimum required visible glyphs (`0` disables the glyph-count gate).
+    min_glyphs: u32 = 1,
+    /// Maximum allowed fraction `[0.0, 1.0]` of the viewport left uncovered by non-background UI primitives.
+    max_empty_area_ratio: f32 = 0.95,
+    /// Minimum required interactive cursor regions (`0` disables the cursor gate).
+    min_cursor_regions: u16 = 0,
+    /// Actual cursor region count from `kit.DrawBuilder.cursor_count`.
+    cursor_count: u16 = 0,
+};
+
 pub const VerifyReport = struct {
     checked_instances: u32 = 0,
     checked_glyphs: u32 = 0,
@@ -19,8 +73,13 @@ pub const VerifyReport = struct {
     text_border_overlaps: u32 = 0,
     text_segment_overlaps: u32 = 0,
     text_text_overlaps: u32 = 0,
+    density_violations: u32 = 0,
     min_contrast_ratio: f32 = 21.0,
+    covered_area_ratio: f32 = 0.0,
+    empty_area_ratio: f32 = 1.0,
     cursor_checks_passed: u32 = 0,
+    diagnostics: [MAX_DIAGNOSTICS]Violation = @splat(.{}),
+    diagnostic_count: u32 = 0,
 
     pub fn totalViolations(self: *const VerifyReport) u32 {
         return self.clip_violations +
@@ -28,11 +87,118 @@ pub const VerifyReport = struct {
             self.contrast_violations +
             self.text_border_overlaps +
             self.text_segment_overlaps +
-            self.text_text_overlaps;
+            self.text_text_overlaps +
+            self.density_violations;
     }
 
     pub fn ok(self: *const VerifyReport) bool {
         return self.totalViolations() == 0;
+    }
+
+    pub fn diagnosticSlice(self: *const VerifyReport) []const Violation {
+        return self.diagnostics[0..self.diagnostic_count];
+    }
+
+    pub fn recordDiagnostic(self: *VerifyReport, v: Violation) void {
+        if (self.diagnostic_count < MAX_DIAGNOSTICS) {
+            self.diagnostics[self.diagnostic_count] = v;
+            self.diagnostic_count += 1;
+        }
+    }
+
+    /// Writes a human- and agent-readable failure summary listing every recorded violation
+    /// with its instance index, bounding rect, and measured vs. required value.
+    pub fn writeSummaryText(self: *const VerifyReport, writer: anytype) !void {
+        try writer.print(
+            "VerifyReport(ok={}, total_violations={d}, instances={d}, glyphs={d}, min_contrast={d:.2}, empty_area={d:.2}, diags={d})",
+            .{
+                self.ok(),
+                self.totalViolations(),
+                self.checked_instances,
+                self.checked_glyphs,
+                self.min_contrast_ratio,
+                self.empty_area_ratio,
+                self.diagnostic_count,
+            },
+        );
+        for (self.diagnosticSlice(), 0..) |d, i| {
+            try writer.print(
+                "\n  [{d}] {s} inst=#{d} peer=#{d} node={d} rect=[{d:.1},{d:.1},{d:.1},{d:.1}] measured={d:.2} req={d:.2}",
+                .{
+                    i,
+                    d.kind.name(),
+                    d.instance_index,
+                    d.other_index,
+                    d.node_id,
+                    d.rect[0],
+                    d.rect[1],
+                    d.rect[2],
+                    d.rect[3],
+                    d.measured,
+                    d.required,
+                },
+            );
+        }
+    }
+
+    /// Writes a machine-readable JSON diagnostic report + compact layout dump of non-glyph containers
+    /// so automated test runners and agents can pinpoint layout defects from `zig build test`.
+    pub fn writeSummaryJson(
+        self: *const VerifyReport,
+        instances: []const instance.Instance,
+        writer: anytype,
+    ) !void {
+        try writer.print(
+            "{{\"ok\":{},\"total_violations\":{d},\"checked_instances\":{d},\"checked_glyphs\":{d},\"min_contrast_ratio\":{d:.2},\"covered_area_ratio\":{d:.3},\"empty_area_ratio\":{d:.3},\"counts\":{{\"bounds\":{d},\"clip\":{d},\"contrast\":{d},\"text_border\":{d},\"text_segment\":{d},\"text_text\":{d},\"density\":{d}}},\"diagnostics\":[",
+            .{
+                self.ok(),
+                self.totalViolations(),
+                self.checked_instances,
+                self.checked_glyphs,
+                self.min_contrast_ratio,
+                self.covered_area_ratio,
+                self.empty_area_ratio,
+                self.bounds_violations,
+                self.clip_violations,
+                self.contrast_violations,
+                self.text_border_overlaps,
+                self.text_segment_overlaps,
+                self.text_text_overlaps,
+                self.density_violations,
+            },
+        );
+        for (self.diagnosticSlice(), 0..) |d, i| {
+            if (i > 0) try writer.writeByte(',');
+            try writer.print(
+                "{{\"kind\":\"{s}\",\"instance\":{d},\"other\":{d},\"node_id\":{d},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"measured\":{d:.2},\"required\":{d:.2}}}",
+                .{
+                    d.kind.name(),
+                    d.instance_index,
+                    d.other_index,
+                    d.node_id,
+                    d.rect[0],
+                    d.rect[1],
+                    d.rect[2],
+                    d.rect[3],
+                    d.measured,
+                    d.required,
+                },
+            );
+        }
+        try writer.writeAll("],\"layout_boxes\":[");
+        var emitted_boxes: u32 = 0;
+        for (instances, 0..) |*inst, idx| {
+            const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+            if (k == .glyph) continue;
+            if (emitted_boxes >= 32) break;
+            if (emitted_boxes > 0) try writer.writeByte(',');
+            try writer.print(
+                "{{\"index\":{d},\"kind\":{d},\"node_id\":{d},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                .{ idx, inst.kind, inst.node_id, inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3] },
+            );
+            emitted_boxes += 1;
+        }
+        try writer.writeAll("]}");
     }
 };
 
@@ -67,6 +233,29 @@ fn effectiveGlyphBox(inst: *const instance.Instance) ?[4]f32 {
     }
     if (r[2] <= 0.5 or r[3] <= 0.5) return null;
     return r;
+}
+
+/// Returns true if an opaque `Kind.rect` (`fill_rgba[3] >= 0.99`) painted strictly between
+/// `lo_idx` and `hi_idx` completely covers `box` (respecting the occluder's clip rect).
+fn isOccludedBetween(instances: []const instance.Instance, lo_idx: usize, hi_idx: usize, box: [4]f32) bool {
+    if (lo_idx + 1 >= hi_idx) return false;
+    var m: usize = lo_idx + 1;
+    while (m < hi_idx) : (m += 1) {
+        const occ = &instances[m];
+        const ok = std.enums.fromInt(instance.Kind, occ.kind) orelse continue;
+        if (ok != .rect or occ.fill_rgba[3] < 0.99) continue;
+        const eff = if (occ.clipEnabled()) kit.intersectRects(occ.rect, occ.clip_rect) else occ.rect;
+        const max_r = @max(@max(occ.radii[0], occ.radii[1]), @max(occ.radii[2], occ.radii[3]));
+        const corner_inset = @max(0.0, max_r * 0.293); // 1 - 1/sqrt(2)
+        if (eff[0] + corner_inset <= box[0] + 0.01 and
+            eff[1] + corner_inset <= box[1] + 0.01 and
+            eff[0] + eff[2] - corner_inset >= box[0] + box[2] - 0.01 and
+            eff[1] + eff[3] - corner_inset >= box[1] + box[3] - 0.01)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Returns true if a glyph box crosses a stroked border edge of a container rect (text over line/border).
@@ -156,8 +345,53 @@ pub fn sampleCompositedBg(
     return col;
 }
 
+/// Estimates the fraction of the viewport covered by visible UI primitives using a 16x16 grid sample.
+fn computeViewportCoverage(instances: []const instance.Instance, viewport_w: f32, viewport_h: f32, clear_color: theme.Color) f32 {
+    const grid_n: u32 = 16;
+    var covered: u32 = 0;
+    var gy: u32 = 0;
+    while (gy < grid_n) : (gy += 1) {
+        const py = ((@as(f32, @floatFromInt(gy)) + 0.5) / @as(f32, @floatFromInt(grid_n))) * viewport_h;
+        var gx: u32 = 0;
+        while (gx < grid_n) : (gx += 1) {
+            const px = ((@as(f32, @floatFromInt(gx)) + 0.5) / @as(f32, @floatFromInt(grid_n))) * viewport_w;
+            var cell_hit = false;
+            for (instances) |*inst| {
+                const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+                if (inst.clipEnabled()) {
+                    if (px < inst.clip_rect[0] or px > inst.clip_rect[0] + inst.clip_rect[2] or
+                        py < inst.clip_rect[1] or py > inst.clip_rect[1] + inst.clip_rect[3])
+                    {
+                        continue;
+                    }
+                }
+                if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow) {
+                    if (px >= inst.rect[0] and px <= inst.rect[0] + inst.rect[2] and
+                        py >= inst.rect[1] and py <= inst.rect[1] + inst.rect[3])
+                    {
+                        const diff = @abs(inst.fill_rgba[0] - clear_color[0]) +
+                            @abs(inst.fill_rgba[1] - clear_color[1]) +
+                            @abs(inst.fill_rgba[2] - clear_color[2]);
+                        if (k == .rect and inst.fill_rgba[3] >= 0.99 and diff <= 0.03 and inst.border_width <= 0.1) {
+                            cell_hit = false;
+                        } else if ((inst.fill_rgba[3] > 0.05 and diff > 0.03) or
+                            (inst.border_width > 0.1 and inst.border_rgba[3] > 0.05) or
+                            k == .glyph)
+                        {
+                            cell_hit = true;
+                        }
+                    }
+                }
+            }
+            if (cell_hit) covered += 1;
+        }
+    }
+    return @as(f32, @floatFromInt(covered)) / @as(f32, @floatFromInt(grid_n * grid_n));
+}
+
 /// Verifies structural bounds, scissor clip invariants, composited WCAG 2.1 text contrast,
-/// AND geometric text-over-border / text-over-line / text-over-text collision invariants!
+/// AND geometric text-over-border / text-over-line / text-over-text collision invariants
+/// (accounting for painter's-order opaque rect occlusion for modals and overlays).
 pub fn verifyInstances(
     instances: []const instance.Instance,
     viewport_w: f32,
@@ -165,18 +399,46 @@ pub fn verifyInstances(
     clear_color: theme.Color,
     min_aa_ratio: f32,
 ) VerifyReport {
+    return verifyInstancesWithPolicy(
+        instances,
+        viewport_w,
+        viewport_h,
+        clear_color,
+        min_aa_ratio,
+        .{ .min_glyphs = 0, .max_empty_area_ratio = 1.0, .min_cursor_regions = 0, .cursor_count = 0 },
+    );
+}
+
+/// Verifies all geometric/contrast invariants plus non-vacuous content density gates (`DensityPolicy`)
+/// and populates `report.diagnostics` with structured `Violation` records.
+pub fn verifyInstancesWithPolicy(
+    instances: []const instance.Instance,
+    viewport_w: f32,
+    viewport_h: f32,
+    clear_color: theme.Color,
+    min_aa_ratio: f32,
+    policy: DensityPolicy,
+) VerifyReport {
     assert(viewport_w > 0.0 and viewport_h > 0.0);
     assert(min_aa_ratio >= 1.0 and min_aa_ratio <= 21.0);
 
     var rep: VerifyReport = .{};
+    var visible_glyphs: u32 = 0;
     for (instances, 0..) |*inst, idx| {
         inst.assertValid();
         rep.checked_instances += 1;
+        const idx_u32: u32 = @intCast(idx);
 
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
         if (k == .rect or k == .backdrop_blur or k == .glyph) {
             if (inst.rect[2] < 0.0 or inst.rect[3] < 0.0) {
                 rep.bounds_violations += 1;
+                rep.recordDiagnostic(.{
+                    .kind = .bounds,
+                    .instance_index = idx_u32,
+                    .node_id = inst.node_id,
+                    .rect = inst.rect,
+                });
             }
         }
 
@@ -185,16 +447,37 @@ pub fn verifyInstances(
                 inst.clip_rect[0] < -viewport_w or inst.clip_rect[1] < -viewport_h)
             {
                 rep.clip_violations += 1;
+                rep.recordDiagnostic(.{
+                    .kind = .clip,
+                    .instance_index = idx_u32,
+                    .node_id = inst.node_id,
+                    .rect = inst.clip_rect,
+                });
             }
         }
 
         if (k == .glyph) {
             rep.checked_glyphs += 1;
             const gbox = effectiveGlyphBox(inst) orelse continue;
+            if (inst.fill_rgba[3] > 0.05 and
+                gbox[0] + gbox[2] > 0.0 and gbox[0] < viewport_w and
+                gbox[1] + gbox[3] > 0.0 and gbox[1] < viewport_h and
+                !isOccludedBetween(instances, idx, instances.len, gbox))
+            {
+                visible_glyphs += 1;
+            }
 
             // 1. Viewport containment check (no unclipped glyph spilling off-screen).
             if (gbox[0] < -0.5 or gbox[1] < -0.5 or gbox[0] + gbox[2] > viewport_w + 0.5 or gbox[1] + gbox[3] > viewport_h + 0.5) {
                 rep.bounds_violations += 1;
+                rep.recordDiagnostic(.{
+                    .kind = .bounds,
+                    .instance_index = idx_u32,
+                    .node_id = inst.node_id,
+                    .rect = gbox,
+                    .measured = gbox[0] + gbox[2],
+                    .required = viewport_w,
+                });
             }
 
             // 2. Composited WCAG 2.1 contrast check.
@@ -207,32 +490,124 @@ pub fn verifyInstances(
                 const req = if (inst.rect[3] >= 18.0) @min(min_aa_ratio, 3.0) else min_aa_ratio;
                 if (ratio < req) {
                     rep.contrast_violations += 1;
+                    rep.recordDiagnostic(.{
+                        .kind = .contrast,
+                        .instance_index = idx_u32,
+                        .node_id = inst.node_id,
+                        .rect = gbox,
+                        .measured = ratio,
+                        .required = req,
+                    });
                 }
             }
 
-            // 3. Text-over-border and text-over-divider-line checks against containers painted before this glyph.
+            // 3. Text-over-border, text-over-divider, text-over-segment, and text-over-text checks
+            // against earlier instances not occluded by an intervening opaque rect.
+            var border_hit = false;
+            var seg_hit = false;
+            var text_hit = false;
             var j: usize = 0;
             while (j < idx) : (j += 1) {
                 const other = &instances[j];
+                const j_u32: u32 = @intCast(j);
                 const okind = std.enums.fromInt(instance.Kind, other.kind) orelse continue;
                 if (okind == .rect or okind == .backdrop_blur) {
+                    if (border_hit) continue;
                     if (glyphCrossesDividerRect(gbox, other.rect)) {
-                        rep.text_border_overlaps += 1;
-                        break;
-                    }
-                    if (other.border_rgba[3] > 0.05 and glyphCrossesRectBorder(gbox, other.rect, other.border_width)) {
-                        rep.text_border_overlaps += 1;
-                        break;
+                        const inter = kit.intersectRects(gbox, other.rect);
+                        if (!isOccludedBetween(instances, j, idx, inter)) {
+                            rep.text_border_overlaps += 1;
+                            border_hit = true;
+                            rep.recordDiagnostic(.{
+                                .kind = .text_border_overlap,
+                                .instance_index = idx_u32,
+                                .other_index = j_u32,
+                                .node_id = inst.node_id,
+                                .rect = inter,
+                            });
+                        }
+                    } else if (other.border_rgba[3] > 0.05 and glyphCrossesRectBorder(gbox, other.rect, other.border_width)) {
+                        const inter = kit.intersectRects(gbox, other.rect);
+                        if (!isOccludedBetween(instances, j, idx, inter)) {
+                            rep.text_border_overlaps += 1;
+                            border_hit = true;
+                            rep.recordDiagnostic(.{
+                                .kind = .text_border_overlap,
+                                .instance_index = idx_u32,
+                                .other_index = j_u32,
+                                .node_id = inst.node_id,
+                                .rect = inter,
+                            });
+                        }
                     }
                 } else if (okind == .segment) {
+                    if (seg_hit) continue;
                     if (other.fill_rgba[3] > 0.25 and glyphCrossesSegment(gbox, other)) {
-                        rep.text_segment_overlaps += 1;
-                        break;
+                        if (!isOccludedBetween(instances, j, idx, gbox)) {
+                            rep.text_segment_overlaps += 1;
+                            seg_hit = true;
+                            rep.recordDiagnostic(.{
+                                .kind = .text_segment_overlap,
+                                .instance_index = idx_u32,
+                                .other_index = j_u32,
+                                .node_id = inst.node_id,
+                                .rect = gbox,
+                            });
+                        }
+                    }
+                } else if (okind == .glyph) {
+                    if (text_hit) continue;
+                    const obox = effectiveGlyphBox(other) orelse continue;
+                    // Ignore immediate left-to-right neighbors in the same baseline text run (atlas padding / kerning).
+                    if (idx <= j + 2 and @abs(inst.rect[1] - other.rect[1]) < 0.5 and inst.rect[0] >= other.rect[0] + 1.5) continue;
+                    const inter = kit.intersectRects(gbox, obox);
+                    if (inter[2] > 2.5 and inter[3] > 2.5) {
+                        if (!isOccludedBetween(instances, j, idx, inter)) {
+                            rep.text_text_overlaps += 1;
+                            text_hit = true;
+                            rep.recordDiagnostic(.{
+                                .kind = .text_text_overlap,
+                                .instance_index = idx_u32,
+                                .other_index = j_u32,
+                                .node_id = inst.node_id,
+                                .rect = inter,
+                            });
+                        }
                     }
                 }
             }
         }
     }
+
+    rep.covered_area_ratio = computeViewportCoverage(instances, viewport_w, viewport_h, clear_color);
+    rep.empty_area_ratio = 1.0 - rep.covered_area_ratio;
+
+    if (policy.min_glyphs > 0 and visible_glyphs < policy.min_glyphs) {
+        rep.density_violations += 1;
+        rep.recordDiagnostic(.{
+            .kind = .low_glyph_count,
+            .measured = @floatFromInt(visible_glyphs),
+            .required = @floatFromInt(policy.min_glyphs),
+        });
+    }
+    if (policy.max_empty_area_ratio < 1.0 and rep.empty_area_ratio > policy.max_empty_area_ratio) {
+        rep.density_violations += 1;
+        rep.recordDiagnostic(.{
+            .kind = .excessive_empty_area,
+            .rect = .{ 0, 0, viewport_w, viewport_h },
+            .measured = rep.empty_area_ratio,
+            .required = policy.max_empty_area_ratio,
+        });
+    }
+    if (policy.min_cursor_regions > 0 and policy.cursor_count < policy.min_cursor_regions) {
+        rep.density_violations += 1;
+        rep.recordDiagnostic(.{
+            .kind = .low_cursor_coverage,
+            .measured = @floatFromInt(policy.cursor_count),
+            .required = @floatFromInt(policy.min_cursor_regions),
+        });
+    }
+
     return rep;
 }
 
@@ -244,7 +619,7 @@ fn splitMix64(state: *u64) u64 {
     return z ^ (z >> 31);
 }
 
-test "ui verifier catches text crossing container borders and divider lines" {
+test "ui verifier catches text crossing borders/dividers/text, respects opaque modal occlusion, and emits structured diagnostics and density checks" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
@@ -259,14 +634,23 @@ test "ui verifier catches text crossing container borders and divider lines" {
     try ui_ok.textBox(36, 40, 260, 24, "CLEAN PADDED LABEL", 14, dark.text_primary, .clip, 0.0);
     const rep_ok = verifyInstances(ui_ok.slice(), 640, 360, dark.bg, 4.5);
     try std.testing.expect(rep_ok.ok());
+    try std.testing.expectEqual(@as(u32, 0), rep_ok.diagnostic_count);
 
-    // 2. Unclipped text spilling across the right border of a narrow card -> MUST fail with text_border_overlaps > 0!
+    // 2. Unclipped text spilling across the right border of a narrow card -> MUST fail with text_border_overlaps > 0 and record diagnostic!
     var ui_bad = kit.DrawBuilder.init(&buf, dark, ga);
     try ui_bad.card(20, 20, 90, 50, 8, false);
     try ui_bad.textBox(28, 34, 80, 20, "THIS TEXT SPILLS OVER THE BORDER LINE", 14, dark.text_primary, .visible, 0.0);
     const rep_bad = verifyInstances(ui_bad.slice(), 640, 360, dark.bg, 4.5);
     try std.testing.expect(rep_bad.text_border_overlaps > 0);
+    try std.testing.expect(rep_bad.diagnostic_count > 0);
+    try std.testing.expectEqual(ViolationKind.text_border_overlap, rep_bad.diagnosticSlice()[0].kind);
     try std.testing.expect(!rep_bad.ok());
+
+    var summary_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&summary_buf);
+    try rep_bad.writeSummaryJson(ui_bad.slice(), &fbs);
+    try std.testing.expect(std.mem.indexOf(u8, fbs.buffered(), "\"text_border_overlap\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fbs.buffered(), "\"layout_boxes\"") != null);
 
     // 3. Text overlapping a horizontal divider line -> MUST fail with text_border_overlaps > 0!
     var ui_div = kit.DrawBuilder.init(&buf, dark, ga);
@@ -274,6 +658,39 @@ test "ui verifier catches text crossing container borders and divider lines" {
     try ui_div.textBox(24, 42, 260, 20, "TEXT OVER DIVIDER LINE", 14, dark.text_primary, .clip, 0.0);
     const rep_div = verifyInstances(ui_div.slice(), 640, 360, dark.bg, 4.5);
     try std.testing.expect(rep_div.text_border_overlaps > 0);
+
+    // 4. Directly overlapping unoccluded text -> MUST fail with text_text_overlaps > 0!
+    var ui_tt = kit.DrawBuilder.init(&buf, dark, ga);
+    try ui_tt.textBox(30, 30, 200, 24, "BACKGROUND TEXT", 16, dark.text_primary, .clip, 0.0);
+    try ui_tt.textBox(30, 30, 200, 24, "COLLIDING TEXT", 16, dark.text_primary, .clip, 0.0);
+    const rep_tt = verifyInstances(ui_tt.slice(), 640, 360, dark.bg, 4.5);
+    try std.testing.expect(rep_tt.text_text_overlaps > 0);
+
+    // 5. Opaque modal overlay painted over background text -> 0 text_text_overlaps!
+    var ui_modal = kit.DrawBuilder.init(&buf, dark, ga);
+    try ui_modal.textBox(30, 30, 240, 24, "OCCLUDED CHAT HISTORY", 16, dark.text_primary, .clip, 0.0);
+    try ui_modal.push(.{
+        .rect = .{ 20, 20, 300, 100 },
+        .radii = .{ 10, 10, 10, 10 },
+        .fill_rgba = .{ dark.surface[0], dark.surface[1], dark.surface[2], 1.0 },
+        .border_rgba = dark.border,
+        .border_width = 1.0,
+    });
+    try ui_modal.textBox(30, 30, 240, 24, "COMMAND PALETTE", 16, dark.text_primary, .clip, 0.0);
+    const rep_modal = verifyInstances(ui_modal.slice(), 640, 360, dark.bg, 4.5);
+    try std.testing.expectEqual(@as(u32, 0), rep_modal.text_text_overlaps);
+    try std.testing.expect(rep_modal.ok());
+
+    // 6. Vacuous empty or zero-glyph screen is rejected when DensityPolicy is active.
+    var ui_empty = kit.DrawBuilder.init(&buf, dark, ga);
+    const rep_empty = verifyInstancesWithPolicy(ui_empty.slice(), 640, 360, dark.bg, 4.5, .{
+        .min_glyphs = 1,
+        .max_empty_area_ratio = 0.90,
+        .min_cursor_regions = 1,
+        .cursor_count = ui_empty.cursor_count,
+    });
+    try std.testing.expect(!rep_empty.ok());
+    try std.testing.expectEqual(@as(u32, 3), rep_empty.density_violations);
 }
 
 test "ui verifier randomized fuzz across all 5 overflow modes, nested clips, and cursors" {
@@ -305,7 +722,7 @@ test "ui verifier randomized fuzz across all 5 overflow modes, nested clips, and
         const box_w: f32 = @floatFromInt(60 + (splitMix64(&rng) % 180));
         const box_h: f32 = @floatFromInt(24 + (splitMix64(&rng) % 56));
         const px_h: u16 = @intCast(10 + (splitMix64(&rng) % 24));
-        const mode: kit.Overflow = @enumFromInt(@as(u8, @intCast(1 + (splitMix64(&rng) % 4)))); // clip, ellipsis, fit, scroll
+        const mode: kit.Overflow = @fromBackingInt(@intCast(@as(u8, @intCast(1 + (splitMix64(&rng) % 4))))); // clip, ellipsis, fit, scroll
         const scroll_x: f32 = @floatFromInt(splitMix64(&rng) % 120);
         const text = samples[splitMix64(&rng) % samples.len];
 

@@ -67,7 +67,7 @@ pub fn main(init: std.process.Init) !void {
     try cwd.createDirPath(io, "demo/frames_bento");
 
     try renderLiquidGlass(io, cwd, &fb, scratch, ga, sb, png_buf);
-    try renderOpenCodeStudio(io, cwd, &fb, scratch, ga, sb, png_buf);
+    try renderAgentStudio(io, cwd, &fb, scratch, ga, sb, png_buf);
     try renderSpringBento(io, cwd, &fb, scratch, ga, sb, png_buf);
 
     std.debug.print("Showcase rendered: 3 scenes x {d} frames ({d}x{d})\n", .{ FRAMES_PER_SCENE, WIDTH, HEIGHT });
@@ -336,7 +336,7 @@ fn renderLiquidGlass(
     }
 }
 
-fn renderOpenCodeStudio(
+fn renderAgentStudio(
     io: Io,
     cwd: Io.Dir,
     fb: *burin.cpu_raster.Framebuffer,
@@ -583,7 +583,7 @@ fn renderOpenCodeStudio(
         const frame_path = try std.fmt.bufPrint(&path_buf, "demo/frames_studio/frame_{d:0>3}.png", .{f});
         try saveFrame(io, cwd, fb, png_buf, frame_path);
         if (f == 48) {
-            try saveFrame(io, cwd, fb, png_buf, "demo/opencode_studio.png");
+            try saveFrame(io, cwd, fb, png_buf, "demo/agent_studio.png");
         }
     }
 }
