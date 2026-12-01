@@ -21,7 +21,9 @@ const AtlasGlyphDef = struct {
 
 /// Exports a Burin `Instance` draw list into a self-contained, scalable SVG document.
 /// Self-describing `.glyph` instances (carrying packed Unicode codepoints in `Instance.flags`)
-/// render as deduplicated quadratic Bezier `<defs>` outlines with zero `GlyphAtlas` dependency.
+/// within the bundled printable ASCII range (`0x20..0x7E`) render as deduplicated quadratic Bezier
+/// `<defs>` outlines with zero `GlyphAtlas` dependency, falling back to `<rect data-kind="glyph">`
+/// outside that range; callers requiring full R8 atlas coverage can call `writeSvgWithAtlas`.
 pub fn writeSvg(
     writer: anytype,
     width: u32,
@@ -70,7 +72,7 @@ pub fn writeSvgWithAtlas(
             const cw = @max(0.0, inst.clip_rect[2]);
             const ch = @max(0.0, inst.clip_rect[3]);
             try writer.print(
-                "  <clipPath id=\"c{d}\"><rect x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\"/></clipPath>\n",
+                "  <clipPath id=\"c{d}\"><rect x=\"{d:.3}\" y=\"{d:.3}\" width=\"{d:.3}\" height=\"{d:.3}\"/></clipPath>\n",
                 .{ idx, inst.clip_rect[0], inst.clip_rect[1], cw, ch },
             );
         }
@@ -242,8 +244,8 @@ pub fn writeSvgWithAtlas(
                             const sy = inst.rect[3] / vh;
                             if (inst.clipEnabled()) {
                                 try writer.print(
-                                    "<use data-kind=\"glyph\" href=\"#ga{d}\" transform=\"translate({d:.1},{d:.1}) scale({d:.3},{d:.3})\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" clip-path=\"url(#c{d})\"/>\n",
-                                    .{ def_id, inst.rect[0], inst.rect[1], sx, sy, c, inst.fill_rgba[3], idx },
+                                    "<g clip-path=\"url(#c{d})\"><use data-kind=\"glyph\" href=\"#ga{d}\" transform=\"translate({d:.1},{d:.1}) scale({d:.3},{d:.3})\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/></g>\n",
+                                    .{ idx, def_id, inst.rect[0], inst.rect[1], sx, sy, c, inst.fill_rgba[3] },
                                 );
                             } else {
                                 try writer.print(
@@ -253,7 +255,7 @@ pub fn writeSvgWithAtlas(
                             }
                             continue;
                         }
-                        _ = try writeAtlasGlyphPath(writer, inst, ga, uv.u_start, uv.v_start, uv.u_end, uv.v_end, c);
+                        _ = try writeAtlasGlyphPath(writer, inst, ga, uv.u_start, uv.v_start, uv.u_end, uv.v_end, c, if (inst.clipEnabled()) idx else null);
                         continue;
                     }
                 } else {
@@ -264,8 +266,8 @@ pub fn writeSvgWithAtlas(
                         if (rec.curve_len == 0) continue;
                         if (inst.clipEnabled()) {
                             try writer.print(
-                                "<use data-kind=\"glyph\" href=\"#gc{d}\" transform=\"translate({d:.1},{d:.1}) scale({d:.2},{d:.2})\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" clip-path=\"url(#c{d})\"/>\n",
-                                .{ gi, inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], c, inst.fill_rgba[3], idx },
+                                "<g clip-path=\"url(#c{d})\"><use data-kind=\"glyph\" href=\"#gc{d}\" transform=\"translate({d:.1},{d:.1}) scale({d:.2},{d:.2})\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/></g>\n",
+                                .{ idx, gi, inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], c, inst.fill_rgba[3] },
                             );
                         } else {
                             try writer.print(
@@ -300,11 +302,16 @@ fn atlasUvRegion(inst: *const instance.Instance) ?UvRegion {
     const v0_f = inst.radii[1];
     const u1_f = inst.radii[2];
     const v1_f = inst.radii[3];
+    if (!std.math.isFinite(u0_f) or !std.math.isFinite(v0_f) or
+        !std.math.isFinite(u1_f) or !std.math.isFinite(v1_f)) return null;
+    const max_w_f: f32 = @floatFromInt(atlas_mod.ATLAS_W);
+    const max_h_f: f32 = @floatFromInt(atlas_mod.ATLAS_H);
     if (!(u1_f > u0_f and v1_f > v0_f and u0_f >= 0.0 and v0_f >= 0.0)) return null;
+    if (u0_f >= max_w_f or v0_f >= max_h_f) return null;
     const u_start: u32 = @intFromFloat(@floor(u0_f));
     const v_start: u32 = @intFromFloat(@floor(v0_f));
-    const u_end: u32 = @min(atlas_mod.ATLAS_W, @as(u32, @intFromFloat(@ceil(u1_f))));
-    const v_end: u32 = @min(atlas_mod.ATLAS_H, @as(u32, @intFromFloat(@ceil(v1_f))));
+    const u_end: u32 = @intFromFloat(@ceil(@min(u1_f, max_w_f)));
+    const v_end: u32 = @intFromFloat(@ceil(@min(v1_f, max_h_f)));
     if (u_end <= u_start or v_end <= v_start) return null;
     return .{ .u_start = u_start, .v_start = v_start, .u_end = u_end, .v_end = v_end };
 }
@@ -385,21 +392,20 @@ fn emitTexelRun(
     );
 }
 
-fn writeAtlasGlyphDef(
-    writer: anytype,
-    def_id: usize,
+fn walkAtlasGlyphRuns(
     ga: *const atlas_mod.GlyphAtlas,
     u_start: u32,
     v_start: u32,
     u_end: u32,
     v_end: u32,
-) !AtlasDefResult {
+    ctx: anytype,
+    comptime onRun: fn (@TypeOf(ctx), ActiveGlyphRun) anyerror!void,
+) !void {
     const gw_tex = u_end - u_start;
     const gh_tex = v_end - v_start;
 
     var active: [16]ActiveGlyphRun = @splat(.{});
     var active_len: usize = 0;
-    var res: AtlasDefResult = .{};
 
     var ty: u32 = 0;
     while (ty < gh_tex) : (ty += 1) {
@@ -443,19 +449,19 @@ fn writeAtlasGlyphDef(
                     };
                     next_len += 1;
                 } else {
-                    try emitTexelRun(writer, def_id, .{
+                    try onRun(ctx, .{
                         .tx0 = tx0,
                         .tx1 = tx1,
                         .ty0 = ty,
                         .ty1 = ty + 1,
-                    }, &res);
+                    });
                 }
             }
         }
 
         for (active[0..active_len]) |ar| {
             if (!ar.matched) {
-                try emitTexelRun(writer, def_id, ar, &res);
+                try onRun(ctx, ar);
             }
         }
         active = next_runs;
@@ -463,9 +469,37 @@ fn writeAtlasGlyphDef(
     }
 
     for (active[0..active_len]) |ar| {
-        try emitTexelRun(writer, def_id, ar, &res);
+        try onRun(ctx, ar);
     }
+}
 
+fn writeAtlasGlyphDef(
+    writer: anytype,
+    def_id: usize,
+    ga: *const atlas_mod.GlyphAtlas,
+    u_start: u32,
+    v_start: u32,
+    u_end: u32,
+    v_end: u32,
+) !AtlasDefResult {
+    var res: AtlasDefResult = .{};
+    const DefCtx = struct {
+        w: @TypeOf(writer),
+        id: usize,
+        out: *AtlasDefResult,
+        fn emit(c: @This(), run: ActiveGlyphRun) anyerror!void {
+            try emitTexelRun(c.w, c.id, run, c.out);
+        }
+    };
+    try walkAtlasGlyphRuns(
+        ga,
+        u_start,
+        v_start,
+        u_end,
+        v_end,
+        DefCtx{ .w = writer, .id = def_id, .out = &res },
+        DefCtx.emit,
+    );
     if (res.has_geometry) {
         try writer.writeAll("\"/>\n");
     }
@@ -480,6 +514,7 @@ fn emitClippedGlyphRun(
     run: ActiveGlyphRun,
     opened: *bool,
     color_hex: [6]u8,
+    clip_idx: ?usize,
 ) !void {
     var rx0 = inst.rect[0] + (@as(f32, @floatFromInt(run.tx0)) / uw) * inst.rect[2];
     var rx1 = inst.rect[0] + (@as(f32, @floatFromInt(run.tx1)) / uw) * inst.rect[2];
@@ -493,14 +528,21 @@ fn emitClippedGlyphRun(
     }
     if (rx1 <= rx0 or ry1 <= ry0) return;
     if (!opened.*) {
-        try writer.print(
-            "<path data-kind=\"glyph\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" d=\"",
-            .{ color_hex, inst.fill_rgba[3] },
-        );
+        if (clip_idx) |cidx| {
+            try writer.print(
+                "<path data-kind=\"glyph\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" clip-path=\"url(#c{d})\" d=\"",
+                .{ color_hex, inst.fill_rgba[3], cidx },
+            );
+        } else {
+            try writer.print(
+                "<path data-kind=\"glyph\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" d=\"",
+                .{ color_hex, inst.fill_rgba[3] },
+            );
+        }
         opened.* = true;
     }
     try writer.print(
-        "M{d:.1} {d:.1}h{d:.1}v{d:.1}h-{d:.1}z",
+        "M{d:.3} {d:.3}h{d:.3}v{d:.3}h-{d:.3}z",
         .{ rx0, ry0, rx1 - rx0, ry1 - ry0, rx1 - rx0 },
     );
 }
@@ -514,81 +556,40 @@ fn writeAtlasGlyphPath(
     u_end: u32,
     v_end: u32,
     color_hex: [6]u8,
+    clip_idx: ?usize,
 ) !bool {
-    const gw_tex = u_end - u_start;
-    const gh_tex = v_end - v_start;
-    const uw: f32 = @floatFromInt(gw_tex);
-    const vh: f32 = @floatFromInt(gh_tex);
-
-    var active: [16]ActiveGlyphRun = @splat(.{});
-    var active_len: usize = 0;
+    const uw: f32 = @floatFromInt(u_end - u_start);
+    const vh: f32 = @floatFromInt(v_end - v_start);
     var opened = false;
-
-    var ty: u32 = 0;
-    while (ty < gh_tex) : (ty += 1) {
-        for (active[0..active_len]) |*ar| ar.matched = false;
-        var next_runs: [16]ActiveGlyphRun = @splat(.{});
-        var next_len: usize = 0;
-
-        const row_base: usize = @as(usize, v_start + ty) * @as(usize, atlas_mod.ATLAS_W) + @as(usize, u_start);
-        var tx: u32 = 0;
-        while (tx < gw_tex) {
-            while (tx < gw_tex and ga.pixels[row_base + tx] < 48) : (tx += 1) {}
-            if (tx >= gw_tex) break;
-            const tx0 = tx;
-            while (tx < gw_tex and ga.pixels[row_base + tx] >= 48) : (tx += 1) {}
-            const tx1 = tx;
-
-            var extended = false;
-            for (active[0..active_len]) |*ar| {
-                if (!ar.matched and ar.tx0 == tx0 and ar.tx1 == tx1 and ar.ty1 == ty) {
-                    if (next_len < next_runs.len) {
-                        ar.matched = true;
-                        next_runs[next_len] = .{
-                            .tx0 = tx0,
-                            .tx1 = tx1,
-                            .ty0 = ar.ty0,
-                            .ty1 = ty + 1,
-                        };
-                        next_len += 1;
-                        extended = true;
-                    }
-                    break;
-                }
-            }
-            if (!extended) {
-                if (next_len < next_runs.len) {
-                    next_runs[next_len] = .{
-                        .tx0 = tx0,
-                        .tx1 = tx1,
-                        .ty0 = ty,
-                        .ty1 = ty + 1,
-                    };
-                    next_len += 1;
-                } else {
-                    try emitClippedGlyphRun(writer, inst, uw, vh, .{
-                        .tx0 = tx0,
-                        .tx1 = tx1,
-                        .ty0 = ty,
-                        .ty1 = ty + 1,
-                    }, &opened, color_hex);
-                }
-            }
+    const PathCtx = struct {
+        w: @TypeOf(writer),
+        i: *const instance.Instance,
+        u_w: f32,
+        v_h: f32,
+        open_ptr: *bool,
+        hex: [6]u8,
+        cidx: ?usize,
+        fn emit(c: @This(), run: ActiveGlyphRun) anyerror!void {
+            try emitClippedGlyphRun(c.w, c.i, c.u_w, c.v_h, run, c.open_ptr, c.hex, c.cidx);
         }
-
-        for (active[0..active_len]) |ar| {
-            if (!ar.matched) {
-                try emitClippedGlyphRun(writer, inst, uw, vh, ar, &opened, color_hex);
-            }
-        }
-        active = next_runs;
-        active_len = next_len;
-    }
-
-    for (active[0..active_len]) |ar| {
-        try emitClippedGlyphRun(writer, inst, uw, vh, ar, &opened, color_hex);
-    }
-
+    };
+    try walkAtlasGlyphRuns(
+        ga,
+        u_start,
+        v_start,
+        u_end,
+        v_end,
+        PathCtx{
+            .w = writer,
+            .i = inst,
+            .u_w = uw,
+            .v_h = vh,
+            .open_ptr = &opened,
+            .hex = color_hex,
+            .cidx = clip_idx,
+        },
+        PathCtx.emit,
+    );
     if (opened) {
         try writer.writeAll("\"/>\n");
     }
@@ -694,11 +695,15 @@ test "svg exporter emits distinct atlas coverage glyph paths and clips glow elli
     var w_b = std.Io.Writer.fixed(&buf_b);
     try writeSvgWithAtlas(&w_b, 160, 80, theme.DARK.bg, insts_b[0..len_b], ga);
 
-    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "<path id=\"ga0\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "<use data-kind=\"glyph\" href=\"#ga0\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "clip-path=\"url(#c1)\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w_b.buffered(), "<path id=\"ga0\"") != null);
-    try std.testing.expect(!std.mem.eql(u8, w_a.buffered(), w_b.buffered()));
+    const svg_a = w_a.buffered();
+    const svg_b = w_b.buffered();
+    const ga0_a_start = std.mem.indexOf(u8, svg_a, "<path id=\"ga0\"") orelse return error.TestUnexpectedResult;
+    const ga0_a_end = std.mem.indexOfPos(u8, svg_a, ga0_a_start, "/>") orelse return error.TestUnexpectedResult;
+    const ga0_b_start = std.mem.indexOf(u8, svg_b, "<path id=\"ga0\"") orelse return error.TestUnexpectedResult;
+    const ga0_b_end = std.mem.indexOfPos(u8, svg_b, ga0_b_start, "/>") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!std.mem.eql(u8, svg_a[ga0_a_start..ga0_a_end], svg_b[ga0_b_start..ga0_b_end]));
+    try std.testing.expect(std.mem.indexOf(u8, svg_a, "<g clip-path=\"url(#c0)\"><use data-kind=\"glyph\" href=\"#ga0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svg_a, "clip-path=\"url(#c1)\"") != null);
 }
 
 test "svg exporter skips blank clipped glyphs without fallback boxes and flushes overflowed scanline runs" {

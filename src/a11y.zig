@@ -213,43 +213,82 @@ pub const A11ySnapshot = struct {
         return self.writeAriaDomMirrorHtmlWithHrefs(focused_id, null, writer);
     }
 
+    fn writeNavOpenTag(
+        n: *const A11ySnapshotNode,
+        focused_id: u32,
+        origin_x: f32,
+        origin_y: f32,
+        writer: anytype,
+    ) !void {
+        const r = [4]f32{ n.rect[0] - origin_x, n.rect[1] - origin_y, n.rect[2], n.rect[3] };
+        const tabindex: i32 = if (n.focusable) 0 else -1;
+        const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
+        const lbl = n.labelSlice();
+        try writer.print(
+            "<nav role=\"navigation\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+            .{ n.id, tabindex, focused_attr },
+        );
+        try writeHtmlEscaped(writer, lbl);
+        try writer.print(
+            "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+            .{ r[0], r[1], r[2], r[3] },
+        );
+    }
+
     pub fn writeAriaDomMirrorHtmlWithHrefs(
         self: *const A11ySnapshot,
         focused_id: u32,
         hrefs_opt: ?*const dom_patch.NodeHrefTable,
         writer: anytype,
     ) !void {
+        var enclosing_nav_ids: [layout.MAX_NODES]u32 = @splat(0);
+        var k: u32 = 0;
+        while (k < self.count) : (k += 1) {
+            enclosing_nav_ids[k] = self.enclosingNavId(&self.nodes[k]);
+        }
+
+        const NavFrame = struct {
+            nav_idx: u32 = 0,
+            child_cursor: u32 = 0,
+        };
+        var nav_stack: [layout.MAX_DEPTH]NavFrame = @splat(.{});
+
         try writer.writeAll("<div class=\"burin-aria-mirror\" role=\"region\" aria-label=\"Application Canvas\" style=\"position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap\">");
         var i: u32 = 0;
         while (i < self.count) : (i += 1) {
             const n = &self.nodes[i];
             if (!n.focusable and n.label_len == 0 and n.role == .container) continue;
+            if (enclosing_nav_ids[i] != 0) continue;
             if (n.role == .nav) {
-                const r = n.rect;
-                const tabindex: i32 = if (n.focusable) 0 else -1;
-                const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
-                const lbl = n.labelSlice();
-                try writer.print(
-                    "<nav role=\"navigation\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
-                    .{ n.id, tabindex, focused_attr },
-                );
-                try writeHtmlEscaped(writer, lbl);
-                try writer.print(
-                    "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
-                    .{ r[0], r[1], r[2], r[3] },
-                );
-                var j: u32 = 0;
-                while (j < self.count) : (j += 1) {
-                    const child = &self.nodes[j];
-                    if (child.role == .nav) continue;
-                    if (!child.focusable and child.label_len == 0 and child.role == .container) continue;
-                    if (self.enclosingNavId(child) == n.id) {
-                        try writeMirrorLeafOrGroup(child, focused_id, hrefs_opt, n.rect[0], n.rect[1], writer);
+                try writeNavOpenTag(n, focused_id, 0.0, 0.0, writer);
+                var stack_len: usize = 1;
+                nav_stack[0] = .{ .nav_idx = i, .child_cursor = 0 };
+                while (stack_len > 0) {
+                    const top = &nav_stack[stack_len - 1];
+                    const nav_node = &self.nodes[top.nav_idx];
+                    var pushed_child_nav = false;
+                    while (top.child_cursor < self.count) {
+                        const j = top.child_cursor;
+                        top.child_cursor += 1;
+                        if (enclosing_nav_ids[j] != nav_node.id) continue;
+                        const child = &self.nodes[j];
+                        if (!child.focusable and child.label_len == 0 and child.role == .container) continue;
+                        if (child.role == .nav and stack_len < layout.MAX_DEPTH) {
+                            try writeNavOpenTag(child, focused_id, nav_node.rect[0], nav_node.rect[1], writer);
+                            nav_stack[stack_len] = .{ .nav_idx = j, .child_cursor = 0 };
+                            stack_len += 1;
+                            pushed_child_nav = true;
+                            break;
+                        } else {
+                            try writeMirrorLeafOrGroup(child, focused_id, hrefs_opt, nav_node.rect[0], nav_node.rect[1], writer);
+                        }
+                    }
+                    if (!pushed_child_nav) {
+                        try writer.writeAll("</nav>");
+                        stack_len -= 1;
                     }
                 }
-                try writer.writeAll("</nav>");
             } else {
-                if (self.enclosingNavId(n) != 0) continue;
                 try writeMirrorLeafOrGroup(n, focused_id, hrefs_opt, 0.0, 0.0, writer);
             }
         }
@@ -365,4 +404,32 @@ test "nested nav children use relative coordinates inside enclosing nav landmark
     try std.testing.expect(std.mem.indexOf(u8, html, "<nav role=\"navigation\" data-node-id=\"2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "left:20px;top:10px") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<a role=\"link\" data-node-id=\"3\" tabindex=\"0\" style=\"position:absolute;left:20px;top:50px;width:80px;height:24px\">Docs</a>") != null);
+}
+
+test "nested inner nav inside outer nav preserves traversal order and relative coordinates" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(layout.LayoutArena);
+    defer gpa.destroy(arena);
+    arena.* = .{};
+
+    const snap = try gpa.create(A11ySnapshot);
+    defer gpa.destroy(snap);
+
+    _ = try arena.upsertNode(1, 0, .{ .fill_w = true, .fill_h = true }, "root");
+    _ = try arena.upsertNode(2, 1, .{ .position = .absolute, .pos_x = 10, .pos_y = 20, .width = 300, .height = 120, .role = .nav }, "Outer Nav");
+    _ = try arena.upsertNode(3, 2, .{ .position = .absolute, .pos_x = 15, .pos_y = 25, .width = 140, .height = 60, .role = .nav }, "Inner Nav");
+    _ = try arena.upsertNode(4, 3, .{ .position = .absolute, .pos_x = 5, .pos_y = 8, .width = 80, .height = 20, .focusable = true, .role = .link }, "Link A");
+    _ = try arena.upsertNode(5, 2, .{ .position = .absolute, .pos_x = 180, .pos_y = 30, .width = 80, .height = 20, .focusable = true, .role = .link }, "Link B");
+    arena.computeLayout(400, 300);
+    snap.capture(arena);
+
+    var html_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&html_buf);
+    try snap.writeAriaDomMirrorHtml(0, &fbs);
+    const html = fbs.buffered();
+    const pos_outer = std.mem.indexOf(u8, html, "data-node-id=\"2\"") orelse return error.TestUnexpectedResult;
+    const pos_inner = std.mem.indexOf(u8, html, "data-node-id=\"3\"") orelse return error.TestUnexpectedResult;
+    const pos_a = std.mem.indexOf(u8, html, "data-node-id=\"4\"") orelse return error.TestUnexpectedResult;
+    const pos_b = std.mem.indexOf(u8, html, "data-node-id=\"5\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(pos_outer < pos_inner and pos_inner < pos_a and pos_a < pos_b);
 }
