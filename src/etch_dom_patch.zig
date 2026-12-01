@@ -4,6 +4,7 @@ const assert = std.debug.assert;
 pub const DOM_PATCH_WIRE_MAGIC: u16 = 0xB0D7;
 pub const MAX_PATCH_TEXT: usize = 92;
 pub const MAX_ROUTE_LEN: usize = 92;
+pub const MAX_META_URL_LEN: usize = 2048;
 pub const MAX_HREFS: usize = 64;
 
 pub const PatchOp = enum(u8) {
@@ -19,6 +20,7 @@ pub const PatchOp = enum(u8) {
     replace_route = 9,
     mount_island = 10,
     resync = 11,
+    remove_surface = 12,
 };
 
 pub fn utf8SafePrefix(src: []const u8, max_len: usize) []const u8 {
@@ -76,10 +78,8 @@ comptime {
     assert(@sizeOf(DomPatch) == 128);
 }
 
-/// Validates that a URL/href/src uses a safe scheme (`/`, `#`, `https://`, `http://`)
-/// and contains no control characters, whitespace, or HTML attribute breakers.
-pub fn isSafeUrl(url: []const u8) bool {
-    if (url.len == 0 or url.len > MAX_ROUTE_LEN) return false;
+pub fn isSafeUrlWithMax(url: []const u8, max_len: usize) bool {
+    if (url.len == 0 or url.len > max_len) return false;
     for (url) |ch| {
         if (ch <= 0x20 or ch >= 0x7F or ch == '<' or ch == '>' or ch == '"' or ch == '\'' or ch == '\\') {
             return false;
@@ -91,11 +91,22 @@ pub fn isSafeUrl(url: []const u8) bool {
     return false;
 }
 
-/// Validates script/asset URLs for SSR hydration tags, additionally allowing
-/// relative `./<path>` module references without `..` traversal segments.
+/// Validates that a wire-bounded URL/href uses a safe scheme (`/`, `#`, `https://`, `http://`)
+/// within the 92-byte `MAX_ROUTE_LEN` wire payload limit.
+pub fn isSafeUrl(url: []const u8) bool {
+    return isSafeUrlWithMax(url, MAX_ROUTE_LEN);
+}
+
+/// Validates caller-owned SSR metadata URLs (`canonical_url`, `og_image`) up to `MAX_META_URL_LEN`.
+pub fn isSafeMetaUrl(url: []const u8) bool {
+    return isSafeUrlWithMax(url, MAX_META_URL_LEN);
+}
+
+/// Validates script/asset URLs for SSR hydration tags up to `MAX_META_URL_LEN`,
+/// additionally allowing relative `./<path>` module references without `..` traversal segments.
 pub fn isSafeScriptUrl(url: []const u8) bool {
-    if (isSafeUrl(url)) return true;
-    if (!std.mem.startsWith(u8, url, "./") or url.len <= 2 or url.len > MAX_ROUTE_LEN) return false;
+    if (isSafeMetaUrl(url)) return true;
+    if (!std.mem.startsWith(u8, url, "./") or url.len <= 2 or url.len > MAX_META_URL_LEN) return false;
     for (url) |ch| {
         if (ch <= 0x20 or ch >= 0x7F or ch == '<' or ch == '>' or ch == '"' or ch == '\'' or ch == '\\') {
             return false;
@@ -135,19 +146,26 @@ pub const NodeHrefTable = struct {
 
     pub fn set(self: *NodeHrefTable, node_id: u32, href: []const u8) error{ InvalidUrl, TableFull }!void {
         if (node_id == 0 or !isSafeUrl(href)) return error.InvalidUrl;
+        var tmp: [MAX_ROUTE_LEN]u8 = @splat(0);
+        @memcpy(tmp[0..href.len], href);
+        const hlen: u8 = @intCast(href.len);
+
         var free_slot: ?usize = null;
         for (&self.entries, 0..) |*e, idx| {
             if (e.occupied and e.node_id == node_id) {
-                @memset(&e.buf, 0);
-                @memcpy(e.buf[0..href.len], href);
-                e.len = @intCast(href.len);
+                e.buf = tmp;
+                e.len = hlen;
                 return;
             }
             if (!e.occupied and free_slot == null) free_slot = idx;
         }
         const slot = free_slot orelse return error.TableFull;
-        self.entries[slot] = .{ .occupied = true, .node_id = node_id, .len = @intCast(href.len) };
-        @memcpy(self.entries[slot].buf[0..href.len], href);
+        self.entries[slot] = .{
+            .occupied = true,
+            .node_id = node_id,
+            .len = hlen,
+            .buf = tmp,
+        };
     }
 
     pub fn remove(self: *NodeHrefTable, node_id: u32) void {
@@ -179,11 +197,44 @@ pub fn DomPatchRing(comptime capacity: usize) type {
             self.overflowed = false;
         }
 
-        pub fn markResync(self: *Self) void {
+        fn compactForResync(self: *Self) void {
+            var kept: [capacity]DomPatch = undefined;
+            var kept_count: usize = 0;
+            while (self.count > 0) {
+                const p = self.items[self.head];
+                self.head = (self.head + 1) % capacity;
+                self.count -= 1;
+                if (p.op == @backingInt(PatchOp.push_route) or p.op == @backingInt(PatchOp.replace_route)) {
+                    if (kept_count + 1 < capacity) {
+                        kept[kept_count] = p;
+                        kept_count += 1;
+                    } else {
+                        var shift: usize = 1;
+                        while (shift < kept_count) : (shift += 1) {
+                            kept[shift - 1] = kept[shift];
+                        }
+                        if (kept_count > 0) kept[kept_count - 1] = p;
+                    }
+                }
+            }
             self.head = 0;
             self.tail = 0;
             self.count = 0;
+            var i: usize = 0;
+            while (i < kept_count) : (i += 1) {
+                self.items[self.tail] = kept[i];
+                self.tail = (self.tail + 1) % capacity;
+                self.count += 1;
+            }
+            const resync_patch = DomPatch.initText(.resync, 0, 0, 0, 0, 0, .{ 0, 0, 0, 0 }, "");
+            self.items[self.tail] = resync_patch;
+            self.tail = (self.tail + 1) % capacity;
+            self.count += 1;
             self.overflowed = true;
+        }
+
+        pub fn markResync(self: *Self) void {
+            self.compactForResync();
         }
 
         pub fn len(self: *const Self) usize {
@@ -193,7 +244,14 @@ pub fn DomPatchRing(comptime capacity: usize) type {
         pub fn push(self: *Self, patch: DomPatch) bool {
             if (self.count >= capacity) {
                 self.dropped += 1;
-                self.overflowed = true;
+                self.compactForResync();
+                if (patch.op == @backingInt(PatchOp.push_route) or patch.op == @backingInt(PatchOp.replace_route)) {
+                    if (self.count < capacity) {
+                        self.items[self.tail] = patch;
+                        self.tail = (self.tail + 1) % capacity;
+                        self.count += 1;
+                    }
+                }
                 return false;
             }
             self.items[self.tail] = patch;
@@ -207,21 +265,13 @@ pub fn DomPatchRing(comptime capacity: usize) type {
             const out = self.items[self.head];
             self.head = (self.head + 1) % capacity;
             self.count -= 1;
+            if (self.count == 0) self.overflowed = false;
             return out;
         }
 
         pub fn drainBytes(self: *Self, out_bytes: []u8) usize {
             const max_frames = out_bytes.len / @sizeOf(DomPatch);
             if (max_frames == 0) return 0;
-            if (self.overflowed) {
-                self.head = 0;
-                self.tail = 0;
-                self.count = 0;
-                self.overflowed = false;
-                const resync_patch = DomPatch.initText(.resync, 0, 0, 0, 0, 0, .{ 0, 0, 0, 0 }, "");
-                @memcpy(out_bytes[0..@sizeOf(DomPatch)], resync_patch.asBytes());
-                return @sizeOf(DomPatch);
-            }
             var written: usize = 0;
             while (written < max_frames) {
                 const p = self.pop() orelse break;
@@ -229,6 +279,7 @@ pub fn DomPatchRing(comptime capacity: usize) type {
                 @memcpy(out_bytes[off .. off + @sizeOf(DomPatch)], p.asBytes());
                 written += 1;
             }
+            if (self.count == 0) self.overflowed = false;
             return written * @sizeOf(DomPatch);
         }
     };
@@ -259,12 +310,15 @@ pub const RouteState = struct {
                 return error.InvalidRoute;
             }
         }
-        const changed = !std.mem.eql(u8, self.pathSlice(), path);
-        @memset(&self.buf, 0);
-        @memcpy(self.buf[0..path.len], path);
-        self.len = @intCast(path.len);
-        if (changed) self.generation +%= 1;
-        return changed;
+        var tmp: [MAX_ROUTE_LEN]u8 = @splat(0);
+        @memcpy(tmp[0..path.len], path);
+        const plen: u8 = @intCast(path.len);
+        const changed = !std.mem.eql(u8, self.pathSlice(), tmp[0..plen]);
+        if (!changed) return false;
+        self.buf = tmp;
+        self.len = plen;
+        self.generation +%= 1;
+        return true;
     }
 };
 
@@ -302,10 +356,16 @@ test "dom patch ring preserves 128-byte wire layout, FIFO order, drainBytes, saf
     try std.testing.expect(!isSafeUrl("javascript:alert(1)"));
     try std.testing.expect(!isSafeUrl("//evil.example/x"));
     try std.testing.expect(!isSafeUrl("data:text/html,<script>"));
+    try std.testing.expect(isSafeMetaUrl("https://example.com/very/long/canonical/path/that/exceeds/ninety/two/bytes/for/ssr/seo/metadata/projection/index.html"));
 
     var hrefs: NodeHrefTable = .{};
     try hrefs.set(42, "/docs/api");
     try std.testing.expectEqualStrings("/docs/api", hrefs.get(42).?);
+    // Self-borrowed slice and prefix must not alias or zero-corrupt.
+    try hrefs.set(42, hrefs.get(42).?);
+    try std.testing.expectEqualStrings("/docs/api", hrefs.get(42).?);
+    try hrefs.set(42, hrefs.get(42).?[0..5]);
+    try std.testing.expectEqualStrings("/docs", hrefs.get(42).?);
     try std.testing.expectError(error.InvalidUrl, hrefs.set(43, "javascript:void(0)"));
     hrefs.remove(42);
     try std.testing.expect(hrefs.get(42) == null);
@@ -316,6 +376,11 @@ test "dom patch ring preserves 128-byte wire layout, FIFO order, drainBytes, saf
     var route = RouteState.initRoot();
     try std.testing.expect(try route.setPath("/projects/burin/overview"));
     try std.testing.expectEqualStrings("/projects/burin/overview", route.pathSlice());
+    // Self-borrowed slice and prefix must not alias or zero-corrupt.
+    try std.testing.expect(!(try route.setPath(route.pathSlice())));
+    try std.testing.expectEqualStrings("/projects/burin/overview", route.pathSlice());
+    try std.testing.expect(try route.setPath(route.pathSlice()[0..9]));
+    try std.testing.expectEqualStrings("/projects", route.pathSlice());
     try std.testing.expectError(error.InvalidRoute, route.setPath("//protocol-relative"));
 
     var small_ring: DomPatchRing(8) = .{};

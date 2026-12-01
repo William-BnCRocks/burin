@@ -125,7 +125,7 @@ pub const Node = struct {
     anim_a: spring.SpringTrack = .{},
     has_laid_out: bool = false,
 
-    label: [32]u8 = @splat(0),
+    label: [64]u8 = @splat(0),
     label_len: u8 = 0,
 
     pub fn labelSlice(self: *const Node) []const u8 {

@@ -7,6 +7,7 @@ const cpu_raster = @import("cpu_raster.zig");
 const atlas_mod = @import("atlas.zig");
 const ttf = @import("ttf.zig");
 const theme = @import("theme.zig");
+const layout = @import("layout.zig");
 
 /// Stable C-ABI handle for embedding Burin inside thin native OS shells
 /// (macOS Metal/Cocoa, Win32, Wayland, or external language hosts).
@@ -400,7 +401,7 @@ pub export fn burin_etch_route(handle: ?*EtchHandle, out_buf: ?[*]u8, out_cap: u
     return @intCast(route.len);
 }
 
-/// Returns 0 on success, -1 null handle/ptr, -2 invalid URL, -3 table full.
+/// Returns 0 on success, -1 null handle/ptr, -2 invalid URL, -3 table full, -4 unknown or non-link node.
 pub export fn burin_etch_set_node_href(handle: ?*EtchHandle, node_id: u32, href_ptr: ?[*]const u8, href_len: u32) i32 {
     const h = handle orelse return -1;
     const ptr = href_ptr orelse return -1;
@@ -409,6 +410,7 @@ pub export fn burin_etch_set_node_href(handle: ?*EtchHandle, node_id: u32, href_
     c.setNodeHref(node_id, ptr[0..href_len]) catch |err| return switch (err) {
         error.InvalidUrl => -2,
         error.TableFull => -3,
+        error.InvalidNode => -4,
     };
     return 0;
 }
@@ -481,13 +483,52 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     try std.testing.expectEqualStrings(route_path, rbuf[0..rlen]);
 
     const link_href = "/docs/api";
-    try std.testing.expectEqual(@as(i32, 0), burin_etch_set_node_href(h, 10, link_href.ptr, link_href.len));
-    const bad_href = "javascript:alert(1)";
-    try std.testing.expectEqual(@as(i32, -2), burin_etch_set_node_href(h, 10, bad_href.ptr, bad_href.len));
+    // Node 10 is a panel root, so set_node_href must reject it with -4.
+    try std.testing.expectEqual(@as(i32, -4), burin_etch_set_node_href(h, 10, link_href.ptr, link_href.len));
 
-    var pbuf: [512]u8 = undefined;
+    var lbl: [7]u8 = @splat(0);
+    @memcpy(lbl[0..3], "API");
+    var link_cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 2 },
+        .payload = .{
+            .upsert_node = .{
+                .node_id = 11,
+                .parent_id = 10,
+                .width = 80,
+                .height = 24,
+                .pos_x = 0,
+                .pos_y = 0,
+                .padding = 0,
+                .gap = 0,
+                .radius = 0,
+                .border_width = 0,
+                .shadow_blur = 0,
+                .shadow_offset_y = 0,
+                .fill_rgba = @splat(0),
+                .border_rgba = @splat(0),
+                .shadow_rgba = @splat(0),
+                .dir = 0,
+                .align_items = 0,
+                .role = @backingInt(layout.Role.link),
+                .position_mode = 0,
+                .flags = 0,
+                .label_len = 3,
+                .label = lbl,
+            },
+        },
+    };
+    link_cmd.finalize();
+    const link_bytes = link_cmd.toBytes();
+    try std.testing.expectEqual(@as(i32, 1), burin_etch_dispatch(h, &link_bytes));
+    try std.testing.expectEqual(@as(i32, 1), burin_etch_pop_response(h, &resp_buf));
+
+    try std.testing.expectEqual(@as(i32, 0), burin_etch_set_node_href(h, 11, link_href.ptr, link_href.len));
+    const bad_href = "javascript:alert(1)";
+    try std.testing.expectEqual(@as(i32, -2), burin_etch_set_node_href(h, 11, bad_href.ptr, bad_href.len));
+
+    var pbuf: [1024]u8 = undefined;
     const pbytes = burin_etch_drain_dom_patches(h, &pbuf, pbuf.len);
-    try std.testing.expectEqual(@as(u32, 384), pbytes);
+    try std.testing.expectEqual(@as(u32, 640), pbytes);
 }
 
 test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and rasterizes bgra" {

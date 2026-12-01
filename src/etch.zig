@@ -105,21 +105,25 @@ pub const EtchCompositor = struct {
     pub fn navigate(self: *EtchCompositor, path: []const u8, replace: bool) error{InvalidRoute}!void {
         const changed = try self.route.setPath(path);
         if (changed) {
-            var nav_entry: HistoryEntry = .{ .navigate = .{ .len = @intCast(path.len), .replace = replace } };
-            @memcpy(nav_entry.navigate.path[0..path.len], path);
+            const stored = self.route.pathSlice();
+            var nav_entry: HistoryEntry = .{ .navigate = .{ .len = @intCast(stored.len), .replace = replace } };
+            @memcpy(nav_entry.navigate.path[0..stored.len], stored);
             self.recordHistoryEntry(&nav_entry);
             const op: dom_patch.PatchOp = if (replace) .replace_route else .push_route;
-            _ = self.dom_patches.push(dom_patch.DomPatch.initText(op, 0, 0, self.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, path));
+            _ = self.dom_patches.push(dom_patch.DomPatch.initText(op, 0, 0, self.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, stored));
         }
     }
 
-    pub fn setNodeHref(self: *EtchCompositor, node_id: u32, href: []const u8) error{ InvalidUrl, TableFull }!void {
+    pub fn setNodeHref(self: *EtchCompositor, node_id: u32, href: []const u8) error{ InvalidUrl, TableFull, InvalidNode }!void {
+        const idx = self.kernel.arena.findIndexById(node_id) orelse return error.InvalidNode;
+        if (self.kernel.arena.nodes[idx].style.role != .link) return error.InvalidNode;
         try self.hrefs.set(node_id, href);
-        var href_entry: HistoryEntry = .{ .set_href = .{ .node_id = node_id, .len = @intCast(href.len) } };
-        @memcpy(href_entry.set_href.href[0..href.len], href);
+        const stored = self.hrefs.get(node_id) orelse href;
+        var href_entry: HistoryEntry = .{ .set_href = .{ .node_id = node_id, .len = @intCast(stored.len) } };
+        @memcpy(href_entry.set_href.href[0..stored.len], stored);
         self.recordHistoryEntry(&href_entry);
         const sid = self.findSurfaceForNode(node_id);
-        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_href, node_id, 0, sid, @backingInt(layout.Role.link), 0, .{ 0, 0, 0, 0 }, href));
+        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_href, node_id, 0, sid, @backingInt(layout.Role.link), 0, .{ 0, 0, 0, 0 }, stored));
     }
 
     pub fn popResponse(self: *EtchCompositor) ?protocol.Response {
@@ -153,8 +157,97 @@ pub const EtchCompositor = struct {
             }
         }
         self.history_cursor = target_len;
+        self.dom_patches.clear();
         self.dom_patches.markResync();
         return self.stateHash64();
+    }
+
+    fn snapshotPresentedRects(
+        self: *const EtchCompositor,
+        was_alive: *[layout.MAX_NODES]bool,
+        prev_rects: *[layout.MAX_NODES][4]f32,
+    ) void {
+        var i: u32 = 0;
+        while (i < layout.MAX_NODES) : (i += 1) {
+            const n = &self.kernel.arena.nodes[i];
+            if (n.alive and n.id != COMPOSITOR_ROOT_NODE_ID) {
+                was_alive[i] = true;
+                prev_rects[i] = n.presentedRect();
+            } else {
+                was_alive[i] = false;
+                prev_rects[i] = .{ 0, 0, 0, 0 };
+            }
+        }
+    }
+
+    fn rectsEqual(a: [4]f32, b: [4]f32) bool {
+        return a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3];
+    }
+
+    fn emitChangedRectPatches(
+        self: *EtchCompositor,
+        was_alive: *const [layout.MAX_NODES]bool,
+        prev_rects: *const [layout.MAX_NODES][4]f32,
+        skip_node_id: u32,
+    ) void {
+        const order = self.kernel.arena.order_buf[0..self.kernel.arena.order_len];
+        for (order) |idx| {
+            if (!was_alive[idx]) continue;
+            const nd = &self.kernel.arena.nodes[idx];
+            if (!nd.alive or nd.id == COMPOSITOR_ROOT_NODE_ID or nd.id == skip_node_id) continue;
+            const cur_rect = nd.presentedRect();
+            if (!rectsEqual(prev_rects[idx], cur_rect)) {
+                const sid = self.findSurfaceForNode(nd.id);
+                var pflags: u8 = 0;
+                if (nd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                if (nd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+                if (self.focused_node == nd.id) pflags |= dom_patch.DomPatch.FLAG_FOCUSED;
+                _ = self.dom_patches.push(dom_patch.DomPatch.initText(
+                    .set_rect,
+                    nd.id,
+                    0,
+                    sid,
+                    @backingInt(nd.style.role),
+                    pflags,
+                    cur_rect,
+                    "",
+                ));
+            }
+        }
+    }
+
+    fn emitFocusPatchIfChanged(self: *EtchCompositor, prev_focused_node: u32) void {
+        if (self.focused_node == prev_focused_node) return;
+        if (self.focused_node != 0) {
+            if (self.kernel.arena.findIndexById(self.focused_node)) |fidx| {
+                const fnd = &self.kernel.arena.nodes[fidx];
+                const sid = self.findSurfaceForNode(fnd.id);
+                var pflags: u8 = dom_patch.DomPatch.FLAG_FOCUSED;
+                if (fnd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                if (fnd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+                _ = self.dom_patches.push(dom_patch.DomPatch.initText(
+                    .set_focus,
+                    fnd.id,
+                    0,
+                    sid,
+                    @backingInt(fnd.style.role),
+                    pflags,
+                    fnd.presentedRect(),
+                    "",
+                ));
+                return;
+            }
+        }
+        _ = self.dom_patches.push(dom_patch.DomPatch.initText(
+            .set_focus,
+            0,
+            0,
+            self.focused_surface,
+            0,
+            0,
+            .{ 0, 0, 0, 0 },
+            "",
+        ));
     }
 
     fn dispatchInternal(
@@ -200,6 +293,30 @@ pub const EtchCompositor = struct {
                         }
                         return error.ReservedNodeId;
                     }
+                    // Leaf/void roles (.input and .canvas_island) cannot have child nodes.
+                    if (un.parent_id != layout.ROOT_PARENT_ID) {
+                        if (self.kernel.arena.findIndexById(un.parent_id)) |pidx| {
+                            const prole = self.kernel.arena.nodes[pidx].style.role;
+                            if (prole == .input or prole == .canvas_island) {
+                                if (emit_responses) {
+                                    try self.pushError(cmd.header.seq, .invalid_frame, un.node_id);
+                                    return 1;
+                                }
+                                return error.InvalidParentRole;
+                            }
+                        }
+                    }
+                    if (self.kernel.arena.findIndexById(un.node_id)) |eidx| {
+                        if (self.kernel.arena.nodes[eidx].first_child != layout.INVALID_INDEX) {
+                            if (un.role == @backingInt(layout.Role.input) or un.role == @backingInt(layout.Role.canvas_island)) {
+                                if (emit_responses) {
+                                    try self.pushError(cmd.header.seq, .invalid_frame, un.node_id);
+                                    return 1;
+                                }
+                                return error.InvalidParentRole;
+                            }
+                        }
+                    }
                 }
                 if (opcode == .remove_node) {
                     const target_id = cmd.payload.remove_node.node_id;
@@ -210,6 +327,12 @@ pub const EtchCompositor = struct {
                         }
                         return error.ProtectedRootNode;
                     }
+                }
+                const prev_focus = self.focused_node;
+                var was_alive: [layout.MAX_NODES]bool = undefined;
+                var prev_rects: [layout.MAX_NODES][4]f32 = undefined;
+                if (emit_responses and opcode != .reset_tree) {
+                    self.snapshotPresentedRects(&was_alive, &prev_rects);
                 }
                 self.kernel.ingest(cmd) catch |err| {
                     if (emit_responses) {
@@ -278,6 +401,8 @@ pub const EtchCompositor = struct {
                                 ));
                             }
                         }
+                        self.emitChangedRectPatches(&was_alive, &prev_rects, un.node_id);
+                        self.emitFocusPatchIfChanged(prev_focus);
                     } else if (opcode == .remove_node) {
                         self.pruneOrphanHrefs();
                         _ = self.dom_patches.push(dom_patch.DomPatch.initText(
@@ -290,6 +415,11 @@ pub const EtchCompositor = struct {
                             .{ 0, 0, 0, 0 },
                             "",
                         ));
+                        self.emitChangedRectPatches(&was_alive, &prev_rects, 0);
+                        self.emitFocusPatchIfChanged(prev_focus);
+                    } else if (opcode != .reset_tree) {
+                        self.emitChangedRectPatches(&was_alive, &prev_rects, 0);
+                        self.emitFocusPatchIfChanged(prev_focus);
                     }
                 }
                 if (record_history) self.recordCommand(cmd);
@@ -332,6 +462,13 @@ pub const EtchCompositor = struct {
                 var title_buf: [31]u8 = @splat(0);
                 const tlen: u8 = @intCast(@min(@as(usize, c.title_len), title_buf.len));
                 if (tlen > 0) @memcpy(title_buf[0..tlen], c.title[0..tlen]);
+
+                const prev_focus = self.focused_node;
+                var was_alive: [layout.MAX_NODES]bool = undefined;
+                var prev_rects: [layout.MAX_NODES][4]f32 = undefined;
+                if (emit_responses) {
+                    self.snapshotPresentedRects(&was_alive, &prev_rects);
+                }
 
                 // Ensure the compositor stage root and surface root exist BEFORE mutating surface table
                 // so any ArenaFull / RootAlreadyExists failure leaves compositor state unchanged.
@@ -458,6 +595,8 @@ pub const EtchCompositor = struct {
                             ));
                         }
                     }
+                    self.emitChangedRectPatches(&was_alive, &prev_rects, c.root_node_id);
+                    self.emitFocusPatchIfChanged(prev_focus);
                     try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slot]);
                     try self.pushAck(cmd.header.seq);
                     emitted += 2;
@@ -473,6 +612,13 @@ pub const EtchCompositor = struct {
                     return error.SurfaceNotFound;
                 };
 
+                const prev_focus = self.focused_node;
+                var was_alive: [layout.MAX_NODES]bool = undefined;
+                var prev_rects: [layout.MAX_NODES][4]f32 = undefined;
+                if (emit_responses) {
+                    self.snapshotPresentedRects(&was_alive, &prev_rects);
+                }
+
                 const root_id = self.surfaces[slot].root_node_id;
                 if (root_id != 0) {
                     _ = self.kernel.arena.removeSubtree(root_id);
@@ -482,6 +628,9 @@ pub const EtchCompositor = struct {
                     }
                     self.kernel.layout_dirty = true;
                 }
+                if (emit_responses) {
+                    _ = self.dom_patches.push(dom_patch.DomPatch.initText(.remove_surface, root_id, 0, d.surface_id, 0, 0, .{ 0, 0, 0, 0 }, ""));
+                }
                 self.surfaces[slot] = .{};
                 assert(self.surface_count > 0);
                 self.surface_count -= 1;
@@ -490,6 +639,10 @@ pub const EtchCompositor = struct {
                     self.promoteTopSurfaceFocus();
                 }
                 self.syncLayoutIfDirty();
+                if (emit_responses) {
+                    self.emitChangedRectPatches(&was_alive, &prev_rects, 0);
+                    self.emitFocusPatchIfChanged(prev_focus);
+                }
 
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
@@ -507,10 +660,14 @@ pub const EtchCompositor = struct {
                     return error.SurfaceNotFound;
                 };
 
+                const prev_focus = self.focused_node;
                 if (self.next_z_layer >= std.math.maxInt(i32) - 1) self.compactZLayers();
                 self.surfaces[slot].z_layer = self.next_z_layer;
                 self.next_z_layer += 1;
                 self.setFocusedSurfaceInternal(f.surface_id);
+                if (emit_responses) {
+                    self.emitFocusPatchIfChanged(prev_focus);
+                }
 
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
@@ -644,9 +801,9 @@ pub const EtchCompositor = struct {
                             self.kernel.arena.nodes[node.parent_idx].id;
 
                         var lbl: [32]u8 = @splat(0);
-                        const sl = node.labelSlice();
-                        const sl_len: u8 = @intCast(@min(sl.len, lbl.len));
-                        if (sl_len > 0) @memcpy(lbl[0..sl_len], sl[0..sl_len]);
+                        const sl = dom_patch.utf8SafePrefix(node.labelSlice(), lbl.len);
+                        const sl_len: u8 = @intCast(sl.len);
+                        if (sl_len > 0) @memcpy(lbl[0..sl_len], sl);
 
                         var resp: protocol.Response = .{
                             .header = .{
@@ -693,7 +850,19 @@ pub const EtchCompositor = struct {
                 };
 
                 const node = &self.kernel.arena.nodes[idx];
+                if (action == .set_value and node.style.role != .input) {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, inv.node_id);
+                        return 1;
+                    }
+                    return error.InvalidNodeRole;
+                }
                 const surf_id = self.findSurfaceForNode(node.id);
+                var was_alive: [layout.MAX_NODES]bool = undefined;
+                var prev_rects: [layout.MAX_NODES][4]f32 = undefined;
+                if (emit_responses) {
+                    self.snapshotPresentedRects(&was_alive, &prev_rects);
+                }
 
                 switch (action) {
                     .click => {
@@ -740,6 +909,7 @@ pub const EtchCompositor = struct {
                         },
                         .scroll => {},
                     }
+                    self.emitChangedRectPatches(&was_alive, &prev_rects, 0);
                 }
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
@@ -789,11 +959,16 @@ pub const EtchCompositor = struct {
                         return 1;
                     }
                     return error.InvalidBounds;
+                };
+                var was_alive: [layout.MAX_NODES]bool = undefined;
+                var prev_rects: [layout.MAX_NODES][4]f32 = undefined;
+                if (emit_responses) {
+                    self.snapshotPresentedRects(&was_alive, &prev_rects);
                 }
                 self.applySurfaceBounds(slot, sb.bounds);
                 self.syncLayoutIfDirty();
-                if (emit_responses and self.surfaces[slot].root_node_id != 0) {
-                    _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_rect, self.surfaces[slot].root_node_id, 0, sb.surface_id, @backingInt(layout.Role.panel), 0, sb.bounds, ""));
+                if (emit_responses) {
+                    self.emitChangedRectPatches(&was_alive, &prev_rects, 0);
                 }
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
@@ -918,15 +1093,20 @@ pub const EtchCompositor = struct {
                         return error.InvalidBounds;
                     }
                 }
+                var was_alive: [layout.MAX_NODES]bool = undefined;
+                var prev_rects: [layout.MAX_NODES][4]f32 = undefined;
+                if (emit_responses) {
+                    self.snapshotPresentedRects(&was_alive, &prev_rects);
+                }
                 var ak: u32 = 0;
                 while (ak < n) : (ak += 1) {
                     self.applySurfaceBounds(slots[ak], target_bounds[ak]);
-                    if (emit_responses and self.surfaces[slots[ak]].root_node_id != 0) {
-                        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_rect, self.surfaces[slots[ak]].root_node_id, 0, self.surfaces[slots[ak]].surface_id, @backingInt(layout.Role.panel), 0, target_bounds[ak], ""));
-                    }
                 }
 
                 self.syncLayoutIfDirty();
+                if (emit_responses) {
+                    self.emitChangedRectPatches(&was_alive, &prev_rects, 0);
+                }
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     var k: u32 = 0;
@@ -972,6 +1152,14 @@ pub const EtchCompositor = struct {
                 @floatFromInt(self.kernel.viewport_w),
                 @floatFromInt(self.kernel.viewport_h),
             );
+            const order = self.kernel.arena.order_buf[0..self.kernel.arena.order_len];
+            for (order) |idx| {
+                const node = &self.kernel.arena.nodes[idx];
+                node.anim_x.snap(node.target_rect[0]);
+                node.anim_y.snap(node.target_rect[1]);
+                node.anim_w.snap(node.target_rect[2]);
+                node.anim_h.snap(node.target_rect[3]);
+            }
             self.kernel.layout_dirty = false;
         }
     }
@@ -1127,7 +1315,7 @@ pub const EtchCompositor = struct {
                 st.width = @max(1.0, bounds[2]);
                 st.height = @max(1.0, bounds[3]);
                 st.position = .absolute;
-                var lbl_buf: [32]u8 = undefined;
+                var lbl_buf: [64]u8 = undefined;
                 const lslice = self.kernel.arena.nodes[idx].labelSlice();
                 const llen = lslice.len;
                 @memcpy(lbl_buf[0..llen], lslice);
@@ -1306,6 +1494,10 @@ pub const EtchCompositor = struct {
             if (!node.alive) continue;
             hashU32(&h, node.id);
             hashU32(&h, node.parent_idx);
+            const first_child_id: u32 = if (node.first_child == layout.INVALID_INDEX) 0 else self.kernel.arena.nodes[node.first_child].id;
+            const next_sibling_id: u32 = if (node.next_sibling == layout.INVALID_INDEX) 0 else self.kernel.arena.nodes[node.next_sibling].id;
+            hashU32(&h, first_child_id);
+            hashU32(&h, next_sibling_id);
             hashU32(&h, @backingInt(node.style.role));
             hashU32(&h, @as(u32, if (node.style.focusable) 1 else 0) |
                 (@as(u32, if (node.style.checked) 2 else 0)));
@@ -1406,14 +1598,14 @@ pub const EtchCompositor = struct {
             try writeHtmlEscaped(writer, meta.description);
             try writer.writeAll("\">");
         }
-        if (meta.canonical_url.len > 0 and dom_patch.isSafeUrl(meta.canonical_url)) {
+        if (meta.canonical_url.len > 0 and dom_patch.isSafeMetaUrl(meta.canonical_url)) {
             try writer.writeAll("<link rel=\"canonical\" href=\"");
             try writeHtmlEscaped(writer, meta.canonical_url);
             try writer.writeAll("\"><meta property=\"og:url\" content=\"");
             try writeHtmlEscaped(writer, meta.canonical_url);
             try writer.writeAll("\">");
         }
-        if (meta.og_image.len > 0 and dom_patch.isSafeUrl(meta.og_image)) {
+        if (meta.og_image.len > 0 and dom_patch.isSafeMetaUrl(meta.og_image)) {
             try writer.writeAll("<meta property=\"og:image\" content=\"");
             try writeHtmlEscaped(writer, meta.og_image);
             try writer.writeAll("\">");
@@ -2573,6 +2765,8 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     _ = try comp.dispatch(&l_cmd);
     try comp.setNodeHref(104, "/docs/quickstart");
     try std.testing.expectError(error.InvalidUrl, comp.setNodeHref(104, "javascript:alert(1)"));
+    try std.testing.expectError(error.InvalidNode, comp.setNodeHref(999, "/docs/missing"));
+    try std.testing.expectError(error.InvalidNode, comp.setNodeHref(101, "/docs/not-a-link"));
 
     try std.testing.expect(comp.dom_patches.len() >= 7);
     var wire: [1024]u8 = @splat(0);
@@ -2584,15 +2778,15 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     try comp.writeSemanticHtmlWithOptions(&w, .{
         .title = "Burin Web Studio",
         .description = "Zero-VDOM Zig UI engine",
-        .canonical_url = "https://example.com/studio/scene",
-        .og_image = "https://example.com/og.png",
+        .canonical_url = "https://example.com/studio/scene/with/a/long/canonical/path/that/exceeds/ninety/two/bytes/for/seo/verification",
+        .og_image = "https://example.com/assets/og-cards/burin-web-studio-high-res-preview-banner-1200x630-version-2026.png",
         .dark_mode = true,
         .include_base_css = true,
         .hydration_script_src = "/hosts/web/burin_dom.mjs",
     });
     const html = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, html, "<meta name=\"description\" content=\"Zero-VDOM Zig UI engine\">") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "<link rel=\"canonical\" href=\"https://example.com/studio/scene\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<link rel=\"canonical\" href=\"https://example.com/studio/scene/with/a/long/canonical/path/that/exceeds/ninety/two/bytes/for/seo/verification\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "data-etch-route=\"/studio/scene\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "--burin-bg:#111317") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<h2 data-node-id=\"101\"") != null);
@@ -2603,7 +2797,7 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     try std.testing.expect(std.mem.indexOf(u8, html, "<script type=\"module\" src=\"/hosts/web/burin_dom.mjs\"></script>") != null);
 }
 
-test "etch web hardening: replay preserves route/href, subtree removal prunes hrefs, set_value persists, and href hash is slot-order independent" {
+test "etch web hardening: replay preserves route/href, subtree removal prunes hrefs, 47-byte set_value persists, leaf roles reject children, and sibling order hashes" {
     var comp: EtchCompositor = undefined;
     comp.initInPlace(800, 600);
 
@@ -2636,22 +2830,35 @@ test "etch web hardening: replay preserves route/href, subtree removal prunes hr
     inp_cmd.finalize();
     _ = try comp.dispatch(&inp_cmd);
 
+    // Reject children under .input node 103.
+    const bad_child = makeUpsertSwitch(5, 199, 103, "bad");
+    _ = try comp.dispatch(&bad_child);
+    const bad_resp = comp.popResponse();
+    _ = bad_resp;
+    try std.testing.expect(comp.kernel.arena.findIndexById(199) == null);
+    comp.outbox.clear();
+
     try comp.navigate("/telemetry", false);
 
-    // Update input value via .set_value and verify it persists in node.label and SSR HTML.
+    // Update input value with a 47-byte string (> 32 bytes) via .set_value and verify full persistence.
+    const long_val = "https://example.com/telemetry/live-stream-47byt";
+    try std.testing.expectEqual(@as(usize, 47), long_val.len);
     var val_txt: [63]u8 = @splat(0);
-    @memcpy(val_txt[0..5], "query");
+    @memcpy(val_txt[0..long_val.len], long_val);
     var set_val_cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 5 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 6 },
         .payload = .{ .invoke_node = .{
             .node_id = 103,
             .action = @backingInt(protocol.ActionKind.set_value),
-            .text_len = 5,
+            .text_len = @intCast(long_val.len),
             .text = val_txt,
         } },
     };
     set_val_cmd.finalize();
     _ = try comp.dispatch(&set_val_cmd);
+    const aev = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(long_val, aev.payload.action_event.text[0..aev.payload.action_event.text_len]);
+    comp.outbox.clear();
 
     const live_hash = comp.stateHash64();
     const replayed_hash = try comp.seekToCommand(comp.history_len);
@@ -2666,28 +2873,61 @@ test "etch web hardening: replay preserves route/href, subtree removal prunes hr
         .hydration_script_src = "./burin_dom.mjs",
     });
     const html = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, html, "value=\"query\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, long_val) != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<script type=\"module\" src=\"./burin_dom.mjs\"></script>") != null);
 
     // Subtree removal of parent 101 must prune descendant 102's href.
     var rm_cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.remove_node), .seq = 6 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.remove_node), .seq = 7 },
         .payload = .{ .remove_node = .{ .node_id = 101 } },
     };
     rm_cmd.finalize();
     _ = try comp.dispatch(&rm_cmd);
     try std.testing.expect(comp.hrefs.get(102) == null);
 
-    // Slot-order independence for stateHash64.
+    // reset_tree preserves queued route transitions across markResync.
+    comp.dom_patches.clear();
+    try comp.navigate("/docs", false);
+    try comp.navigate("/reference", true);
+    var rst_cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.reset_tree), .seq = 8 },
+        .payload = .{ .raw = @splat(0) },
+    };
+    rst_cmd.finalize();
+    _ = try comp.dispatch(&rst_cmd);
+    var rwire: [512]u8 = @splat(0);
+    const rdrained = comp.dom_patches.drainBytes(&rwire);
+    try std.testing.expectEqual(@as(usize, 384), rdrained);
+    const p0 = std.mem.bytesToValue(dom_patch.DomPatch, rwire[0..128]);
+    const p1 = std.mem.bytesToValue(dom_patch.DomPatch, rwire[128..256]);
+    const p2 = std.mem.bytesToValue(dom_patch.DomPatch, rwire[256..384]);
+    try std.testing.expectEqual(@backingInt(dom_patch.PatchOp.push_route), p0.op);
+    try std.testing.expectEqualStrings("/docs", p0.textSlice());
+    try std.testing.expectEqual(@backingInt(dom_patch.PatchOp.replace_route), p1.op);
+    try std.testing.expectEqualStrings("/reference", p1.textSlice());
+    try std.testing.expectEqual(@backingInt(dom_patch.PatchOp.resync), p2.op);
+
+    // Slot-order independence for stateHash64 hrefs + sibling-order sensitivity.
+    var link_201 = makeUpsertSwitch(10, 201, 100, "A");
+    link_201.payload.upsert_node.role = @backingInt(layout.Role.link);
+    link_201.finalize();
+    var link_202 = makeUpsertSwitch(11, 202, 100, "B");
+    link_202.payload.upsert_node.role = @backingInt(layout.Role.link);
+    link_202.finalize();
+
     var comp_a: EtchCompositor = undefined;
     comp_a.initInPlace(800, 600);
     _ = try comp_a.dispatch(&create_surf);
+    _ = try comp_a.dispatch(&link_201);
+    _ = try comp_a.dispatch(&link_202);
     try comp_a.setNodeHref(201, "/a");
     try comp_a.setNodeHref(202, "/b");
 
     var comp_b: EtchCompositor = undefined;
     comp_b.initInPlace(800, 600);
     _ = try comp_b.dispatch(&create_surf);
+    _ = try comp_b.dispatch(&link_201);
+    _ = try comp_b.dispatch(&link_202);
     try comp_b.setNodeHref(202, "/b");
     try comp_b.setNodeHref(201, "/a");
     try std.testing.expectEqual(comp_a.stateHash64(), comp_b.stateHash64());
