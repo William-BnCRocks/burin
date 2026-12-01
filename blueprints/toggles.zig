@@ -1,5 +1,5 @@
 //! Blueprint: Checkbox, toggle switch, and radio group controls.
-//! Copy into your app's `src/ui/` and customize dimensions, radii, or colors freely.
+//! Copy into your app's `src/ui/` alongside `icons_studio.zig` and customize dimensions, radii, or colors freely.
 
 const std = @import("std");
 const burin = @import("burin");
@@ -29,6 +29,8 @@ pub fn checkbox(
     const total_h = @max(box_s, @as(f32, @floatFromInt(px_height)));
 
     ui.registerCursor(x, y, total_w, total_h, if (state.disabled) .not_allowed else .pointer);
+    // Transparent full-control hit surface so clicking the gap or trailing label hits `node_id`.
+    try ui.rectId(x, y, total_w, total_h, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, 0.0, 0.0, node_id);
 
     const box_y = y + (total_h - box_s) * 0.5;
     if (state.focused and !state.disabled) {
@@ -88,6 +90,8 @@ pub fn toggleSwitch(
     const total_h = @max(track_h, @as(f32, @floatFromInt(px_height)));
 
     ui.registerCursor(x, y, total_w, total_h, if (state.disabled) .not_allowed else .pointer);
+    // Transparent full-control hit surface so clicking the gap or trailing label hits `node_id`.
+    try ui.rectId(x, y, total_w, total_h, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, 0.0, 0.0, node_id);
 
     const track_y = y + (total_h - track_h) * 0.5;
     const track_r = track_h * 0.5;
@@ -129,6 +133,7 @@ pub fn toggleSwitch(
 }
 
 /// Emits a vertical radio group backed by `burin.contracts.TabsContract` for roving selection.
+/// Draws `@min(labels.len, contract.count)` rows so visual items stay synchronized with `contract`.
 /// Returns the bounding box `[x, y, w, h]` covering all rows.
 pub fn radioGroup(
     ui: *burin.kit.DrawBuilder,
@@ -149,9 +154,10 @@ pub fn radioGroup(
         .color = ui.tokens.text_primary,
     };
 
-    var max_w: f32 = outer_d;
+    const count = @min(labels.len, contract.count);
+    var max_w: f32 = if (count == 0) 0.0 else outer_d;
     var cur_y = y;
-    for (labels, 0..) |lbl, idx| {
+    for (labels[0..count], 0..) |lbl, idx| {
         const nid = base_node_id + @as(u32, @intCast(idx));
         const selected = idx == contract.active_idx;
         const focused = contract.focused_idx != null and contract.focused_idx.? == idx;
@@ -161,6 +167,8 @@ pub fn radioGroup(
         if (rw > max_w) max_w = rw;
 
         ui.registerCursor(x, cur_y, rw, row_h, .pointer);
+        // Transparent full-row hit surface so clicking the gap or radio label hits `nid`.
+        try ui.rectId(x, cur_y, rw, row_h, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, 0.0, 0.0, nid);
 
         const cy = cur_y + (row_h - outer_d) * 0.5;
         if (focused) {
@@ -194,11 +202,11 @@ pub fn radioGroup(
         cur_y += row_h + row_gap;
     }
 
-    const total_h = if (labels.len == 0) 0.0 else (cur_y - y - row_gap);
+    const total_h = if (count == 0) 0.0 else (cur_y - y - row_gap);
     return .{ x, y, max_w, total_h };
 }
 
-test "blueprint toggles pass ui_verifier" {
+test "blueprint toggles pass ui_verifier, hit-testing, and TabsContract transitions" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
     defer gpa.destroy(ga);
@@ -222,4 +230,21 @@ test "blueprint toggles pass ui_verifier" {
 
     const rep = burin.ui_verifier.verifyInstances(ui.slice(), 400.0, 220.0, dark.bg, 4.5);
     try std.testing.expect(rep.ok());
+
+    // Clicking over trailing labels must hit the owning control ID rather than falling through.
+    try std.testing.expectEqual(@as(?u32, 400), burin.hit_test.hitTestWidgetId(ui.slice(), cb_box[0] + cb_box[2] - 6.0, cb_box[1] + cb_box[3] * 0.5));
+    try std.testing.expectEqual(@as(?u32, 401), burin.hit_test.hitTestWidgetId(ui.slice(), sw_box[0] + sw_box[2] - 6.0, sw_box[1] + sw_box[3] * 0.5));
+    const third_row_hit = burin.hit_test.hitTestWidgetId(ui.slice(), rg_box[0] + 60.0, rg_box[1] + rg_box[3] - 6.0);
+    try std.testing.expectEqual(@as(?u32, 412), third_row_hit);
+
+    // TabsContract selection round-trip and count clamping when labels.len > contract.count.
+    try std.testing.expect(radio.select(2));
+    try std.testing.expectEqual(@as(usize, 2), radio.active_idx);
+
+    var short_contract = burin.contracts.TabsContract.init(2, 0);
+    var buf2: [128]burin.instance.Instance = @splat(.{});
+    var ui2 = burin.kit.DrawBuilder.init(&buf2, dark, ga);
+    const rg2 = try radioGroup(&ui2, 16, 16, &opts, &short_contract, 14, 8.0, 420);
+    try std.testing.expect(rg2[3] < rg_box[3]);
+    try std.testing.expectEqual(@as(?u32, null), burin.hit_test.hitTestWidgetId(ui2.slice(), 24.0, rg2[1] + rg2[3] + 10.0));
 }

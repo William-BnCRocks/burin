@@ -1,5 +1,5 @@
 //! Blueprint: Determinate progress bar, status badge, and severity alert banner.
-//! Copy into your app's `src/ui/` and customize palette, radii, or typography freely.
+//! Copy into your app's `src/ui/` alongside `icons_studio.zig` and customize palette, radii, or typography freely.
 
 const std = @import("std");
 const burin = @import("burin");
@@ -32,12 +32,17 @@ pub fn progressBar(
     accent: burin.theme.Color,
     node_id: u32,
 ) !void {
+    const cw = if (std.math.isFinite(w)) @max(0.0, w) else 0.0;
+    const ch = if (std.math.isFinite(h)) @max(0.0, h) else 0.0;
+    if (cw <= 0.0 or ch <= 0.0) return;
+
     const p = if (std.math.isFinite(progress)) std.math.clamp(progress, 0.0, 1.0) else 0.0;
-    const r = h * 0.5;
-    try ui.rectId(x, y, w, h, ui.tokens.surface_elevated, ui.tokens.border, 1.0, r, node_id);
-    if (p > 0.0) {
-        const fill_w = @max(h, w * p);
-        try ui.rectId(x, y, @min(w, fill_w), h, accent, .{ 0, 0, 0, 0 }, 0.0, r, node_id);
+    const r = ch * 0.5;
+    try ui.rectId(x, y, cw, ch, ui.tokens.surface_elevated, ui.tokens.border, 1.0, r, node_id);
+    const fill_w = cw * p;
+    if (fill_w > 0.0) {
+        const fill_r = @min(r, fill_w * 0.5);
+        try ui.rectId(x, y, @min(cw, fill_w), ch, accent, .{ 0, 0, 0, 0 }, 0.0, fill_r, node_id);
     }
 }
 
@@ -80,8 +85,8 @@ pub fn statusBadge(
     return .{ x, y, w, h };
 }
 
-/// Emits a structured alert banner with left accent stripe, severity icon, title, body text,
-/// and optional dismiss button (`dismiss_node_id != 0`).
+/// Emits a structured alert banner with left accent stripe, severity icon, clipped/ellipsized title and body text,
+/// and optional dismiss button (`dismiss_node_id != 0`) when width permits.
 pub fn alertBanner(
     ui: *burin.kit.DrawBuilder,
     x: f32,
@@ -93,15 +98,19 @@ pub fn alertBanner(
     node_id: u32,
     dismiss_node_id: u32,
 ) ![4]f32 {
+    const cw = if (std.math.isFinite(w)) @max(0.0, w) else 0.0;
     const tone = severityColor(ui.tokens, severity);
     const pad: f32 = 14.0;
     const title_px: u16 = 14;
     const body_px: u16 = 12;
     const h: f32 = if (body.len > 0) 64.0 else 44.0;
 
-    try ui.rectId(x, y, w, h, ui.tokens.surface_elevated, ui.tokens.border, 1.0, 8.0, node_id);
-    // Left severity accent bar.
-    try ui.rectId(x + 1.0, y + 6.0, 4.0, h - 12.0, tone, .{ 0, 0, 0, 0 }, 0.0, 2.0, node_id);
+    if (cw <= 0.0) return .{ x, y, 0.0, h };
+
+    try ui.rectId(x, y, cw, h, ui.tokens.surface_elevated, ui.tokens.border, 1.0, 8.0, node_id);
+    if (cw >= 6.0) {
+        try ui.rectId(x + 1.0, y + 6.0, 4.0, h - 12.0, tone, .{ 0, 0, 0, 0 }, 0.0, 2.0, node_id);
+    }
 
     const icon_kind: icons.IconKind = switch (severity) {
         .info => .layers,
@@ -112,36 +121,40 @@ pub fn alertBanner(
     const icon_s: f32 = 16.0;
     const ix = x + pad + 4.0;
     const iy = y + pad;
-    try icons.emitIcon(ui.buf, &ui.len, icon_kind, ix, iy, icon_s, tone, ui.currentClip(), node_id);
-
-    const text_x = ix + icon_s + 10.0;
-    const title_style = burin.atlas.TextStyle{
-        .px_height = title_px,
-        .color = ui.tokens.text_primary,
-    };
-    try ui.atlas.emitTextStyled(ui.buf, &ui.len, title, text_x, y + pad, title_style, ui.currentClip());
-
-    if (body.len > 0) {
-        const body_style = burin.atlas.TextStyle{
-            .px_height = body_px,
-            .color = ui.tokens.text_muted,
-        };
-        try ui.atlas.emitTextStyled(ui.buf, &ui.len, body, text_x, y + pad + 22.0, body_style, ui.currentClip());
+    const show_icon = (ix + icon_s) <= (x + cw - pad);
+    if (show_icon) {
+        try icons.emitIcon(ui.buf, &ui.len, icon_kind, ix, iy, icon_s, tone, ui.currentClip(), node_id);
     }
 
-    if (dismiss_node_id != 0) {
-        const btn_s: f32 = 22.0;
-        const bx = x + w - pad - btn_s;
+    const btn_s: f32 = 22.0;
+    const bx = x + cw - pad - btn_s;
+    const show_dismiss = dismiss_node_id != 0 and
+        cw >= (pad * 2.0 + btn_s) and
+        (!show_icon or bx >= (ix + icon_s + 8.0));
+
+    const text_x = if (show_icon) ix + icon_s + 10.0 else x + pad + 4.0;
+    const text_right = if (show_dismiss) bx - 8.0 else x + cw - pad;
+    const text_w = @max(0.0, text_right - text_x);
+
+    if (text_w > 0.0 and title.len > 0) {
+        try ui.textBox(text_x, y + pad, text_w, @as(f32, @floatFromInt(title_px)) + 4.0, title, title_px, ui.tokens.text_primary, .ellipsis, 0.0);
+    }
+
+    if (text_w > 0.0 and body.len > 0) {
+        try ui.textBox(text_x, y + pad + 22.0, text_w, @as(f32, @floatFromInt(body_px)) + 4.0, body, body_px, ui.tokens.text_muted, .ellipsis, 0.0);
+    }
+
+    if (show_dismiss) {
         const by = y + (h - btn_s) * 0.5;
         ui.registerCursor(bx, by, btn_s, btn_s, .pointer);
         try ui.rectId(bx, by, btn_s, btn_s, ui.tokens.surface, ui.tokens.border, 1.0, 6.0, dismiss_node_id);
         try icons.emitIcon(ui.buf, &ui.len, .close, bx + 5.0, by + 5.0, 12.0, ui.tokens.text_muted, ui.currentClip(), dismiss_node_id);
     }
 
-    return .{ x, y, w, h };
+    return .{ x, y, cw, h };
 }
 
-test "blueprint feedback controls pass ui_verifier" {
+test "blueprint feedback controls pass ui_verifier, hit-testing, and edge cases" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
     defer gpa.destroy(ga);
@@ -155,13 +168,14 @@ test "blueprint feedback controls pass ui_verifier" {
     const badge_box = try statusBadge(&ui, 16, 40, "Healthy", .success, 12, 501);
     try std.testing.expect(badge_box[2] > 50.0);
 
+    // Long text inside a 240 px dismissible banner must clip/ellipsize cleanly without overlapping the border or dismiss button.
     const banner_box = try alertBanner(
         &ui,
         16,
         80,
-        360,
-        "Build Verified",
-        "All 145 deterministic checks passed.",
+        240,
+        "Build Verification Completed Successfully",
+        "All 145 deterministic checks passed without warnings or regressions across platforms.",
         .info,
         502,
         503,
@@ -170,4 +184,22 @@ test "blueprint feedback controls pass ui_verifier" {
 
     const rep = burin.ui_verifier.verifyInstances(ui.slice(), 420.0, 180.0, dark.bg, 4.5);
     try std.testing.expect(rep.ok());
+
+    // Dismiss button center hits dismiss_node_id (503).
+    try std.testing.expectEqual(@as(?u32, 503), burin.hit_test.hitTestWidgetId(ui.slice(), 16.0 + 240.0 - 14.0 - 11.0, 80.0 + 32.0));
+
+    // Small positive progress value must not overstate fill width.
+    var pbuf: [16]burin.instance.Instance = @splat(.{});
+    var pui = burin.kit.DrawBuilder.init(&pbuf, dark, ga);
+    try progressBar(&pui, 0, 0, 40, 10, 0.01, dark.accent, 510);
+    try std.testing.expectEqual(@as(usize, 2), pui.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), pui.slice()[1].rect[2], 0.001);
+
+    // Negative and ultra-narrow widths must not panic or misplace dismiss button outside banner.
+    try progressBar(&pui, 0, 0, -20, 10, 0.5, dark.accent, 511);
+    const neg_banner = try alertBanner(&pui, 10, 10, -15, "Err", "Details", .danger, 512, 513);
+    try std.testing.expectEqual(@as(f32, 0.0), neg_banner[2]);
+    const narrow_banner = try alertBanner(&pui, 10, 10, 24, "Err", "", .warning, 514, 515);
+    try std.testing.expectEqual(@as(f32, 24.0), narrow_banner[2]);
+    try std.testing.expectEqual(@as(?u32, null), burin.hit_test.hitTestWidgetId(pui.slice(), 2.0, 20.0));
 }
