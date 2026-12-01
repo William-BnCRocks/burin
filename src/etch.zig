@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const protocol = @import("protocol.zig");
 const layout = @import("layout.zig");
 const kernel_mod = @import("kernel.zig");
+const dom_patch = @import("etch_dom_patch.zig");
 
 pub const MAX_SURFACES: u32 = 32;
 pub const MAX_HISTORY: u32 = 1024;
@@ -57,6 +58,9 @@ pub const EtchCompositor = struct {
     history_cursor: u32 = 0,
     history_truncated: bool = false,
     outbox: protocol.ResponseRing(OUTBOX_CAPACITY) = .{},
+    dom_patches: dom_patch.DomPatchRing(256) = .{},
+    route: dom_patch.RouteState = dom_patch.RouteState.initRoot(),
+    hrefs: dom_patch.NodeHrefTable = .{},
 
     pub fn initInPlace(self: *EtchCompositor, width: u32, height: u32) void {
         assert(width > 0 and height > 0);
@@ -66,6 +70,7 @@ pub const EtchCompositor = struct {
         self.history_cursor = 0;
         self.history_truncated = false;
         self.outbox.clear();
+        self.dom_patches.clear();
         self.resetSessionState();
         assert(self.surface_count == 0);
     }
@@ -79,6 +84,22 @@ pub const EtchCompositor = struct {
         self.next_z_layer = 1;
         self.focused_surface = 0;
         self.focused_node = 0;
+        self.route = dom_patch.RouteState.initRoot();
+        self.hrefs.clear();
+    }
+
+    pub fn navigate(self: *EtchCompositor, path: []const u8, replace: bool) error{InvalidRoute}!void {
+        const changed = try self.route.setPath(path);
+        if (changed) {
+            const op: dom_patch.PatchOp = if (replace) .replace_route else .push_route;
+            _ = self.dom_patches.push(dom_patch.DomPatch.initText(op, 0, 0, self.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, path));
+        }
+    }
+
+    pub fn setNodeHref(self: *EtchCompositor, node_id: u32, href: []const u8) error{ InvalidUrl, TableFull }!void {
+        try self.hrefs.set(node_id, href);
+        const sid = self.findSurfaceForNode(node_id);
+        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_href, node_id, 0, sid, @backingInt(layout.Role.link), 0, .{ 0, 0, 0, 0 }, href));
     }
 
     pub fn popResponse(self: *EtchCompositor) ?protocol.Response {
@@ -170,7 +191,7 @@ pub const EtchCompositor = struct {
                     }
                     return err;
                 };
-                if (opcode == .upsert_node and self.focused_node != 0 and cmd.payload.upsert_node.node_id == self.focused_node) {
+                if (opcode == .upsert_node and self.focused_node != 0) {
                     if (self.focused_surface != 0) {
                         const new_owner = self.findSurfaceForNode(self.focused_node);
                         if (new_owner != self.focused_surface) {
@@ -194,6 +215,53 @@ pub const EtchCompositor = struct {
                     self.focused_node = 0;
                 }
                 self.syncLayoutIfDirty();
+                if (emit_responses) {
+                    if (opcode == .upsert_node) {
+                        const un = cmd.payload.upsert_node;
+                        if (self.kernel.arena.findIndexById(un.node_id)) |nidx| {
+                            const nd = &self.kernel.arena.nodes[nidx];
+                            const sid = self.findSurfaceForNode(nd.id);
+                            var pflags: u8 = 0;
+                            if (nd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                            if (nd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+                            if (self.focused_node == nd.id) pflags |= dom_patch.DomPatch.FLAG_FOCUSED;
+                            _ = self.dom_patches.push(dom_patch.DomPatch.initText(
+                                .insert_node,
+                                nd.id,
+                                un.parent_id,
+                                sid,
+                                @backingInt(nd.style.role),
+                                pflags,
+                                nd.presentedRect(),
+                                nd.labelSlice(),
+                            ));
+                            if (nd.style.role == .canvas_island) {
+                                _ = self.dom_patches.push(dom_patch.DomPatch.initText(
+                                    .mount_island,
+                                    nd.id,
+                                    un.parent_id,
+                                    sid,
+                                    @backingInt(nd.style.role),
+                                    pflags,
+                                    nd.presentedRect(),
+                                    "",
+                                ));
+                            }
+                        }
+                    } else if (opcode == .remove_node) {
+                        self.hrefs.remove(cmd.payload.remove_node.node_id);
+                        _ = self.dom_patches.push(dom_patch.DomPatch.initText(
+                            .remove_node,
+                            cmd.payload.remove_node.node_id,
+                            0,
+                            0,
+                            0,
+                            0,
+                            .{ 0, 0, 0, 0 },
+                            "",
+                        ));
+                    }
+                }
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     try self.pushAck(cmd.header.seq);
@@ -359,6 +427,10 @@ pub const EtchCompositor = struct {
                 const root_id = self.surfaces[slot].root_node_id;
                 if (root_id != 0) {
                     _ = self.kernel.arena.removeSubtree(root_id);
+                    self.hrefs.remove(root_id);
+                    if (emit_responses) {
+                        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.remove_node, root_id, 0, d.surface_id, 0, 0, .{ 0, 0, 0, 0 }, ""));
+                    }
                     self.kernel.layout_dirty = true;
                 }
                 self.surfaces[slot] = .{};
@@ -598,6 +670,27 @@ pub const EtchCompositor = struct {
                 }
 
                 self.syncLayoutIfDirty();
+                if (emit_responses) {
+                    var pflags: u8 = 0;
+                    if (node.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                    if (node.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+                    if (self.focused_node == node.id) pflags |= dom_patch.DomPatch.FLAG_FOCUSED;
+                    switch (action) {
+                        .toggle => {
+                            _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_checked, node.id, 0, surf_id, @backingInt(node.style.role), pflags, node.presentedRect(), ""));
+                        },
+                        .focus, .click => {
+                            if (self.focused_node == node.id) {
+                                _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_focus, node.id, 0, surf_id, @backingInt(node.style.role), pflags, node.presentedRect(), ""));
+                            }
+                        },
+                        .set_value => {
+                            const vlen: usize = @min(@as(usize, inv.text_len), inv.text.len);
+                            _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_text, node.id, 0, surf_id, @backingInt(node.style.role), pflags, node.presentedRect(), inv.text[0..vlen]));
+                        },
+                        .scroll => {},
+                    }
+                }
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     var txt: [63]u8 = @splat(0);
@@ -644,6 +737,9 @@ pub const EtchCompositor = struct {
                 }
                 self.applySurfaceBounds(slot, sb.bounds);
                 self.syncLayoutIfDirty();
+                if (emit_responses and self.surfaces[slot].root_node_id != 0) {
+                    _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_rect, self.surfaces[slot].root_node_id, 0, sb.surface_id, @backingInt(layout.Role.panel), 0, sb.bounds, ""));
+                }
                 if (record_history) self.recordCommand(cmd);
                 if (emit_responses) {
                     try self.pushSurfaceInfo(cmd.header.seq, &self.surfaces[slot]);
@@ -770,6 +866,9 @@ pub const EtchCompositor = struct {
                 var ak: u32 = 0;
                 while (ak < n) : (ak += 1) {
                     self.applySurfaceBounds(slots[ak], target_bounds[ak]);
+                    if (emit_responses and self.surfaces[slots[ak]].root_node_id != 0) {
+                        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_rect, self.surfaces[slots[ak]].root_node_id, 0, self.surfaces[slots[ak]].surface_id, @backingInt(layout.Role.panel), 0, target_bounds[ak], ""));
+                    }
                 }
 
                 self.syncLayoutIfDirty();
@@ -1103,6 +1202,12 @@ pub const EtchCompositor = struct {
         hashU32(&h, self.surface_count);
         hashU32(&h, self.focused_surface);
         hashU32(&h, self.focused_node);
+        hashBytes(&h, self.route.pathSlice());
+        for (&self.hrefs.entries) |*he| {
+            if (!he.occupied) continue;
+            hashU32(&h, he.node_id);
+            hashBytes(&h, he.slice());
+        }
 
         for (&self.surfaces) |*s| {
             if (!s.alive) continue;
@@ -1205,14 +1310,67 @@ pub const EtchCompositor = struct {
     /// live Etch surface/node tree (for build-time or edge WASI SSR + SEO without headless browsers).
     /// Embeds JSON-LD state metadata and semantic ARIA roles matching `stateHash64()`.
     pub fn writeSemanticHtml(self: *const EtchCompositor, writer: anytype, doc_title: []const u8) !void {
+        return self.writeSemanticHtmlWithOptions(writer, .{
+            .title = doc_title,
+            .include_base_css = false,
+        });
+    }
+
+    pub fn writeSemanticHtmlWithOptions(self: *const EtchCompositor, writer: anytype, meta: dom_patch.SsrPageMeta) !void {
         const hash = self.stateHash64();
-        try writer.writeAll("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"generator\" content=\"burin-etch-ssr\"><title>");
-        try writeHtmlEscaped(writer, doc_title);
-        try writer.writeAll("</title><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"WebApplication\",\"name\":");
-        try writeJsonEscaped(writer, doc_title);
+        try writer.writeAll("<!DOCTYPE html><html lang=\"");
+        try writeHtmlEscaped(writer, meta.lang);
+        try writer.writeAll("\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"generator\" content=\"burin-etch-ssr\"><title>");
+        try writeHtmlEscaped(writer, meta.title);
+        try writer.writeAll("</title>");
+        if (meta.description.len > 0) {
+            try writer.writeAll("<meta name=\"description\" content=\"");
+            try writeHtmlEscaped(writer, meta.description);
+            try writer.writeAll("\"><meta property=\"og:description\" content=\"");
+            try writeHtmlEscaped(writer, meta.description);
+            try writer.writeAll("\">");
+        }
+        if (meta.canonical_url.len > 0 and dom_patch.isSafeUrl(meta.canonical_url)) {
+            try writer.writeAll("<link rel=\"canonical\" href=\"");
+            try writeHtmlEscaped(writer, meta.canonical_url);
+            try writer.writeAll("\"><meta property=\"og:url\" content=\"");
+            try writeHtmlEscaped(writer, meta.canonical_url);
+            try writer.writeAll("\">");
+        }
+        if (meta.og_image.len > 0 and dom_patch.isSafeUrl(meta.og_image)) {
+            try writer.writeAll("<meta property=\"og:image\" content=\"");
+            try writeHtmlEscaped(writer, meta.og_image);
+            try writer.writeAll("\">");
+        }
+        try writer.writeAll("<meta property=\"og:title\" content=\"");
+        try writeHtmlEscaped(writer, meta.title);
+        try writer.writeAll("\"><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"WebApplication\",\"name\":");
+        try writeJsonScriptSafe(writer, meta.title);
+        if (meta.description.len > 0) {
+            try writer.writeAll(",\"description\":");
+            try writeJsonScriptSafe(writer, meta.description);
+        }
         try writer.print(
-            ",\"softwareVersion\":\"{d}\",\"identifier\":\"{x:0>16}\"}}</script></head><body><main data-etch-state-hash=\"{x:0>16}\" data-etch-frame=\"{d}\" data-focused-surface=\"{d}\" data-focused-node=\"{d}\">",
-            .{ protocol.WIRE_VERSION, hash, hash, self.kernel.frame_index, self.focused_surface, self.focused_node },
+            ",\"softwareVersion\":\"{d}\",\"identifier\":\"{x:0>16}\"}}</script>",
+            .{ protocol.WIRE_VERSION, hash },
+        );
+        if (meta.include_base_css) {
+            const vars = if (meta.dark_mode)
+                ":root{--burin-bg:#111317;--burin-surface:#1a1e25;--burin-elevated:#232934;--burin-border:#313949;--burin-text:#f3f5f8;--burin-muted:#94a0b4;--burin-accent:#4f8cff}"
+            else
+                ":root{--burin-bg:#f5f7fa;--burin-surface:#ffffff;--burin-elevated:#edf1f7;--burin-border:#d3dce8;--burin-text:#141923;--burin-muted:#5a667a;--burin-accent:#2563eb}";
+            try writer.writeAll("<style>");
+            try writer.writeAll(vars);
+            try writer.writeAll("body{margin:0;background:var(--burin-bg);color:var(--burin-text);font-family:system-ui,-apple-system,sans-serif}main{padding:16px;display:flex;flex-direction:column;gap:12px}section{background:var(--burin-surface);border:1px solid var(--burin-border);border-radius:10px;padding:12px}button{background:var(--burin-elevated);color:var(--burin-text);border:1px solid var(--burin-border);border-radius:6px;padding:6px 12px;cursor:pointer}canvas[data-burin-island-id]{display:block;border-radius:8px}</style>");
+        }
+        try writer.print(
+            "</head><body><main data-etch-state-hash=\"{x:0>16}\" data-etch-frame=\"{d}\" data-etch-route=\"",
+            .{ hash, self.kernel.frame_index },
+        );
+        try writeHtmlEscaped(writer, self.route.pathSlice());
+        try writer.print(
+            "\" data-focused-surface=\"{d}\" data-focused-node=\"{d}\">",
+            .{ self.focused_surface, self.focused_node },
         );
 
         for (&self.surfaces) |*s| {
@@ -1229,30 +1387,63 @@ pub const EtchCompositor = struct {
                 const node = &self.kernel.arena.nodes[i];
                 if (!node.alive or node.id == COMPOSITOR_ROOT_NODE_ID) continue;
                 if (self.findSurfaceForNode(node.id) != s.surface_id) continue;
-                const tag = switch (node.style.role) {
-                    .button, .switch_ctrl => "button",
-                    .text => "p",
-                    .badge => "span",
-                    .panel, .container => "div",
-                };
                 const r = node.presentedRect();
-                try writer.print(
-                    "<{s} data-node-id=\"{d}\" data-role=\"{s}\" data-rect=\"{d:.1},{d:.1},{d:.1},{d:.1}\"",
-                    .{ tag, node.id, node.style.role.name(), r[0], r[1], r[2], r[3] },
-                );
-                if (node.style.role == .switch_ctrl) {
-                    try writer.print(" role=\"switch\" aria-checked=\"{s}\"", .{if (node.style.checked) "true" else "false"});
+                switch (node.style.role) {
+                    .input => {
+                        try writer.print(
+                            "<input type=\"text\" data-node-id=\"{d}\" data-role=\"input\" data-rect=\"{d:.1},{d:.1},{d:.1},{d:.1}\" value=\"",
+                            .{ node.id, r[0], r[1], r[2], r[3] },
+                        );
+                        try writeHtmlEscaped(writer, node.labelSlice());
+                        try writer.writeAll("\">");
+                    },
+                    .canvas_island => {
+                        try writer.print(
+                            "<canvas data-node-id=\"{d}\" data-burin-island-id=\"{d}\" data-role=\"canvas_island\" data-rect=\"{d:.1},{d:.1},{d:.1},{d:.1}\" width=\"{d:.0}\" height=\"{d:.0}\"></canvas>",
+                            .{ node.id, node.id, r[0], r[1], r[2], r[3], @max(1.0, r[2]), @max(1.0, r[3]) },
+                        );
+                    },
+                    else => {
+                        const tag = switch (node.style.role) {
+                            .button, .switch_ctrl => "button",
+                            .text => "p",
+                            .badge => "span",
+                            .panel, .container => "div",
+                            .heading => "h2",
+                            .nav => "nav",
+                            .link => "a",
+                            .input, .canvas_island => unreachable,
+                        };
+                        try writer.print(
+                            "<{s} data-node-id=\"{d}\" data-role=\"{s}\" data-rect=\"{d:.1},{d:.1},{d:.1},{d:.1}\"",
+                            .{ tag, node.id, node.style.role.name(), r[0], r[1], r[2], r[3] },
+                        );
+                        if (node.style.role == .switch_ctrl) {
+                            try writer.print(" role=\"switch\" aria-checked=\"{s}\"", .{if (node.style.checked) "true" else "false"});
+                        } else if (node.style.role == .link) {
+                            const href = self.hrefs.get(node.id) orelse "#";
+                            try writer.writeAll(" href=\"");
+                            try writeHtmlEscaped(writer, href);
+                            try writer.writeByte('"');
+                        }
+                        try writer.writeByte('>');
+                        try writeHtmlEscaped(writer, node.labelSlice());
+                        try writer.print("</{s}>", .{tag});
+                    },
                 }
-                try writer.writeByte('>');
-                try writeHtmlEscaped(writer, node.labelSlice());
-                try writer.print("</{s}>", .{tag});
             }
             try writer.writeAll("</section>");
         }
         try writer.print(
-            "</main><script type=\"application/x-etch-meta\" data-history-len=\"{d}\" data-state-hash=\"{x:0>16}\"></script></body></html>",
+            "</main><script type=\"application/x-etch-meta\" data-history-len=\"{d}\" data-state-hash=\"{x:0>16}\"></script>",
             .{ self.history_len, hash },
         );
+        if (meta.hydration_script_src.len > 0 and dom_patch.isSafeUrl(meta.hydration_script_src)) {
+            try writer.writeAll("<script type=\"module\" src=\"");
+            try writeHtmlEscaped(writer, meta.hydration_script_src);
+            try writer.writeAll("\"></script>");
+        }
+        try writer.writeAll("</body></html>");
     }
 
     /// Verifies structural compositor invariants: surface_count parity, finite positive bounds,
@@ -1286,6 +1477,30 @@ pub const EtchCompositor = struct {
         }
     }
 };
+
+fn writeJsonScriptSafe(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            '<' => try writer.writeAll("\\u003c"),
+            '>' => try writer.writeAll("\\u003e"),
+            '&' => try writer.writeAll("\\u0026"),
+            else => {
+                if (ch < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{ch});
+                } else {
+                    try writer.writeByte(ch);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
 
 fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
     for (text) |ch| {
@@ -2186,4 +2401,84 @@ test "etch compositor projects deterministic SEO semantic HTML5 with escaping an
     try std.testing.expect(std.mem.indexOf(u8, html, "aria-label=\"Docs &amp; &lt;API&gt;\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "role=\"switch\" aria-checked=\"false\">dark</button>") != null);
     try std.testing.expect(std.mem.endsWith(u8, html, "</body></html>"));
+}
+
+test "etch writeSemanticHtml escapes </script> in JSON-LD doc_title" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(640, 480);
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try comp.writeSemanticHtml(&w, "Title </script><script>alert(1)</script>");
+    const html = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<script>alert(1)</script>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e") != null);
+}
+
+test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-byte binary DomPatch ring, and RouteState" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    const s1 = makeCreateSurface(1, 10, 100, "Workspace");
+    _ = try comp.dispatch(&s1);
+
+    var h_cmd = makeUpsertSwitch(2, 101, 100, "Title");
+    h_cmd.payload.upsert_node.role = @backingInt(layout.Role.heading);
+    h_cmd.finalize();
+    _ = try comp.dispatch(&h_cmd);
+
+    var i_cmd = makeUpsertSwitch(3, 102, 100, "query");
+    i_cmd.payload.upsert_node.role = @backingInt(layout.Role.input);
+    i_cmd.finalize();
+    _ = try comp.dispatch(&i_cmd);
+
+    var c_cmd = makeUpsertSwitch(4, 103, 100, "gpu");
+    c_cmd.payload.upsert_node.role = @backingInt(layout.Role.canvas_island);
+    c_cmd.payload.upsert_node.width = 640;
+    c_cmd.payload.upsert_node.height = 360;
+    c_cmd.finalize();
+    _ = try comp.dispatch(&c_cmd);
+
+    const hash_root = comp.stateHash64();
+    try comp.navigate("/studio/scene", false);
+    try std.testing.expect(comp.stateHash64() != hash_root);
+
+    var l_cmd = makeUpsertSwitch(5, 104, 100, "Docs");
+    l_cmd.payload.upsert_node.role = @backingInt(layout.Role.link);
+    l_cmd.finalize();
+    _ = try comp.dispatch(&l_cmd);
+    try comp.setNodeHref(104, "/docs/quickstart");
+    try std.testing.expectError(error.InvalidUrl, comp.setNodeHref(104, "javascript:alert(1)"));
+
+    try std.testing.expect(comp.dom_patches.len() >= 7);
+    var wire: [1024]u8 = @splat(0);
+    const drained = comp.dom_patches.drainBytes(&wire);
+    try std.testing.expect(drained >= 7 * 128);
+
+    var html_buf: [8192]u8 = undefined;
+    var w = std.Io.Writer.fixed(&html_buf);
+    try comp.writeSemanticHtmlWithOptions(&w, .{
+        .title = "Burin Web Studio",
+        .description = "Zero-VDOM Zig UI engine",
+        .canonical_url = "https://example.com/studio/scene",
+        .og_image = "https://example.com/og.png",
+        .dark_mode = true,
+        .include_base_css = true,
+        .hydration_script_src = "/hosts/web/burin_dom.mjs",
+    });
+    const html = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<meta name=\"description\" content=\"Zero-VDOM Zig UI engine\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<link rel=\"canonical\" href=\"https://example.com/studio/scene\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-etch-route=\"/studio/scene\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "--burin-bg:#111317") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h2 data-node-id=\"101\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<input type=\"text\" data-node-id=\"102\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<a data-node-id=\"104\" data-role=\"link\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/docs/quickstart\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<canvas data-node-id=\"103\" data-burin-island-id=\"103\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<script type=\"module\" src=\"/hosts/web/burin_dom.mjs\"></script>") != null);
 }
