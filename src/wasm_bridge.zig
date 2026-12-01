@@ -171,6 +171,40 @@ pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 =
     \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / u_glyph_atlas_size;
     \\        float cov = texture(u_glyph_atlas, uv).r;
     \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\    } else if (v_kind == 2u) {
+    \\        vec2 half_ext = v_rect.zw * 0.5;
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
+    \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
+    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
+    \\        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
+    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            col = mix(col, v_border_rgba, ring);
+    \\        }
+    \\        fragColor = vec4(col.rgb, col.a * cov);
+    \\    } else if (v_kind == 3u) {
+    \\        vec2 half_ext = max(v_rect.zw * 0.5, vec2(1.0));
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        float d = length((v_logical_pos - center) / half_ext);
+    \\        float t = clamp(1.0 - d, 0.0, 1.0);
+    \\        float falloff = t * t * (3.0 - 2.0 * t);
+    \\        if (falloff <= 0.001) discard;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
+    \\    } else if (v_kind == 5u) {
+    \\        vec2 d = v_logical_pos - v_rect.xy;
+    \\        float dist = length(d);
+    \\        float ring_d = abs(dist - v_rect.z) - v_rect.w * 0.5;
+    \\        float ang = atan(d.y, d.x);
+    \\        float rel = mod(ang - v_radii.x, 6.2831853);
+    \\        float sweep = max(0.0, v_radii.y);
+    \\        if (sweep < 6.283 && rel > sweep) discard;
+    \\        float cov = clamp(0.5 - ring_d, 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
     \\    } else if (v_kind == 6u) {
     \\        vec2 half_ext = v_rect.zw * 0.5;
     \\        vec2 center = v_rect.xy + half_ext;
@@ -181,6 +215,11 @@ pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 =
     \\        vec2 t = clamp((v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4)), 0.0, 1.0);
     \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / u_image_atlas_size;
     \\        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;
+    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            tex = mix(tex, v_border_rgba, ring);
+    \\        }
     \\        fragColor = vec4(tex.rgb, tex.a * cov);
     \\    } else if (v_kind == 4u) {
     \\        float r = max(0.5, v_params.x * 0.5);
@@ -216,13 +255,128 @@ pub const WEBGPU_UBER_WGSL: []const u8 =
     \\    shadow_rgba: vec4<f32>,
     \\    clip_rect: vec4<f32>,
     \\    params: vec4<f32>,
-    \\    meta: vec4<u32>,
+    \\    meta_packed: vec4<u32>,
+    \\};
+    \\struct VsOut {
+    \\    @builtin(position) clip_pos: vec4<f32>,
+    \\    @location(0) pixel_pos: vec2<f32>,
+    \\    @location(1) @interpolate(flat) iid: u32,
     \\};
     \\@group(0) @binding(0) var<uniform> u_viewport: vec4<f32>;
     \\@group(0) @binding(1) var<storage, read> instances: array<Instance>;
     \\@group(0) @binding(2) var glyph_tex: texture_2d<f32>;
     \\@group(0) @binding(3) var image_tex: texture_2d<f32>;
     \\@group(0) @binding(4) var linear_samp: sampler;
+    \\const KIND_RECT: u32 = 0u;
+    \\const KIND_GLYPH: u32 = 1u;
+    \\const KIND_BACKDROP: u32 = 2u;
+    \\const KIND_GLOW: u32 = 3u;
+    \\const KIND_SEGMENT: u32 = 4u;
+    \\const KIND_ARC: u32 = 5u;
+    \\const KIND_IMAGE: u32 = 6u;
+    \\fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    \\    let q = abs(p) - b + vec2<f32>(r, r);
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
+    \\}
+    \\fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    \\    let pa = p - a;
+    \\    let ba = b - a;
+    \\    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    \\    return length(pa - ba * h);
+    \\}
+    \\@vertex
+    \\fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
+    \\    let inst = instances[iid];
+    \\    let kind = inst.meta_packed.x;
+    \\    let pad = inst.params.y * 2.5 + max(abs(inst.params.z), abs(inst.params.w)) + 2.0;
+    \\    var min_p = inst.rect.xy - vec2<f32>(pad, pad);
+    \\    var max_p = inst.rect.xy + inst.rect.zw + vec2<f32>(pad, pad);
+    \\    if (kind == KIND_SEGMENT) {
+    \\        let sp = inst.params.x * 0.5 + inst.params.y + 2.0;
+    \\        min_p = min(inst.rect.xy, inst.rect.zw) - vec2<f32>(sp, sp);
+    \\        max_p = max(inst.rect.xy, inst.rect.zw) + vec2<f32>(sp, sp);
+    \\    } else if (kind == KIND_ARC) {
+    \\        let ap = inst.rect.z + inst.rect.w * 0.5 + inst.radii.z + 2.0;
+    \\        min_p = inst.rect.xy - vec2<f32>(ap, ap);
+    \\        max_p = inst.rect.xy + vec2<f32>(ap, ap);
+    \\    }
+    \\    let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
+    \\    let px = mix(min_p, max_p, corner);
+    \\    let ndc = vec2<f32>((px.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (px.y / u_viewport.y) * 2.0);
+    \\    var out: VsOut;
+    \\    out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
+    \\    out.pixel_pos = px;
+    \\    out.iid = iid;
+    \\    return out;
+    \\}
+    \\@fragment
+    \\fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    \\    let inst = instances[in.iid];
+    \\    let kind = inst.meta_packed.x;
+    \\    let flags = inst.meta_packed.y;
+    \\    if ((flags & 1u) != 0u) {
+    \\        let c0 = inst.clip_rect.xy;
+    \\        let c1 = c0 + inst.clip_rect.zw;
+    \\        if (in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {
+    \\            discard;
+    \\        }
+    \\    }
+    \\    if (kind == KIND_GLYPH) {
+    \\        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(vec2<f32>(textureDimensions(glyph_tex)), vec2<f32>(1.0));
+    \\        let cov = textureSample(glyph_tex, linear_samp, uv).r;
+    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    \\    }
+    \\    if (kind == KIND_IMAGE) {
+    \\        let half = inst.rect.zw * 0.5;
+    \\        let center = inst.rect.xy + half;
+    \\        let r = clamp(inst.params.z, 0.0, min(half.x, half.y));
+    \\        let sd = sd_rounded_box(in.pixel_pos - center, half, r);
+    \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        if (cov <= 0.001) { discard; }
+    \\        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(vec2<f32>(textureDimensions(image_tex)), vec2<f32>(1.0));
+    \\        var col = textureSample(image_tex, linear_samp, uv) * inst.fill_rgba;
+    \\        if (inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
+    \\            let inner = clamp(0.5 - (sd + inst.params.x), 0.0, 1.0);
+    \\            let ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            col = mix(col, inst.border_rgba, ring);
+    \\        }
+    \\        return vec4<f32>(col.rgb, col.a * cov);
+    \\    }
+    \\    if (kind == KIND_GLOW) {
+    \\        let half = max(inst.rect.zw * 0.5, vec2<f32>(1.0));
+    \\        let center = inst.rect.xy + half;
+    \\        let d = length((in.pixel_pos - center) / half);
+    \\        let t = clamp(1.0 - d, 0.0, 1.0);
+    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * t * t * (3.0 - 2.0 * t));
+    \\    }
+    \\    if (kind == KIND_SEGMENT) {
+    \\        let r = max(0.5, inst.params.x * 0.5);
+    \\        let cov = clamp(0.5 + (r - sd_segment(in.pixel_pos, inst.rect.xy, inst.rect.zw)), 0.0, 1.0);
+    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    \\    }
+    \\    if (kind == KIND_ARC) {
+    \\        let d = in.pixel_pos - inst.rect.xy;
+    \\        let ring_d = abs(length(d) - inst.rect.z) - inst.rect.w * 0.5;
+    \\        let cov = clamp(0.5 - ring_d, 0.0, 1.0);
+    \\        if (cov <= 0.001) { discard; }
+    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    \\    }
+    \\    let half = inst.rect.zw * 0.5;
+    \\    let center = inst.rect.xy + half;
+    \\    let r = min(inst.radii.x, min(half.x, half.y));
+    \\    let sd = sd_rounded_box(in.pixel_pos - center, half, r);
+    \\    let cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\    if (cov <= 0.001) { discard; }
+    \\    var col = inst.fill_rgba;
+    \\    if (inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
+    \\        let inner = clamp(0.5 - (sd + inst.params.x), 0.0, 1.0);
+    \\        let ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\        col = mix(col, inst.border_rgba, ring);
+    \\    }
+    \\    return vec4<f32>(col.rgb, col.a * cov);
+    \\}
 ;
 
 /// Parameterized zero-heap WebAssembly bridge holding the frame's `Instance[]` command stream,
@@ -347,14 +501,17 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
 
         /// Feeds browser/OS wheel deltas directly into `self.scroll` physics with rubber-band bounds.
         pub fn onWheelSmooth(self: *Self, dx: f32, dy: f32, max_scroll_y: f32) void {
+            if (!std.math.isFinite(dx) or !std.math.isFinite(dy) or !std.math.isFinite(max_scroll_y)) return;
             self.onWheel(dx, dy);
             self.scroll.content_h = self.scroll.viewport_h + @max(0.0, max_scroll_y);
             self.scroll.applyImpulse(dx, dy, 0.0, dy * 6.0);
         }
 
         pub fn tickScroll(self: *Self, dt_sec: f32, max_scroll_y: f32) f32 {
+            if (!std.math.isFinite(dt_sec) or !std.math.isFinite(max_scroll_y)) return self.scroll.offset_y;
             self.scroll.content_h = self.scroll.viewport_h + @max(0.0, max_scroll_y);
-            const dt_ns: u64 = @intFromFloat(@max(0.0, dt_sec) * 1_000_000_000.0);
+            const clamped_dt = std.math.clamp(dt_sec, 0.0, 0.25);
+            const dt_ns: u64 = @intFromFloat(clamped_dt * 1_000_000_000.0);
             _ = self.scroll.step(dt_ns);
             return self.scroll.offset_y;
         }
@@ -370,9 +527,6 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             self.last_key_code = key_code;
             self.key_down = down;
             self.modifiers = modifiers;
-            if (down) {
-                _ = self.onKeyShortcut(key_code, modifiers);
-            }
         }
 
         /// Handles standard desktop/browser editing shortcuts (Ctrl/Cmd+A, Ctrl/Cmd+Z, Backspace,
@@ -382,11 +536,11 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             const cmd_or_ctrl = (modifiers & (MOD_CTRL | MOD_META)) != 0;
 
             if (cmd_or_ctrl) {
-                if (key_code == KEY_A or key_code == 'a') {
+                if (key_code == KEY_A) {
                     self.editor.selectAll();
                     return true;
                 }
-                if (key_code == KEY_Z or key_code == 'z') {
+                if (key_code == KEY_Z) {
                     if (shift) {
                         _ = self.editor.redo();
                     } else {
@@ -397,8 +551,12 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             }
 
             switch (key_code) {
-                KEY_BACKSPACE, KEY_DELETE => {
+                KEY_BACKSPACE => {
                     self.editor.backspace();
+                    return true;
+                },
+                KEY_DELETE => {
+                    self.editor.deleteForward();
                     return true;
                 },
                 KEY_ENTER => {
@@ -426,20 +584,21 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
         }
 
         /// Copies the active selection (or full buffer if none) in `self.editor` into `out_buf` for browser/OS clipboard export.
-        pub fn onClipboardCopy(self: *const Self, out_buf: []u8) []const u8 {
+        pub fn onClipboardCopy(self: *const Self, out_buf: []u8) error{BufferTooSmall}![]const u8 {
             const src = self.editor.copySlice();
-            const n = @min(out_buf.len, src.len);
-            if (n > 0) @memcpy(out_buf[0..n], src[0..n]);
-            return out_buf[0..n];
+            if (src.len > out_buf.len) return error.BufferTooSmall;
+            if (src.len > 0) @memcpy(out_buf[0..src.len], src);
+            return out_buf[0..src.len];
         }
 
-        /// Cuts the active selection in `self.editor` into `out_buf`.
-        pub fn onClipboardCut(self: *Self, out_buf: []u8) []const u8 {
+        /// Cuts only the active selection in `self.editor` into `out_buf` (no-op if no selection).
+        pub fn onClipboardCut(self: *Self, out_buf: []u8) error{BufferTooSmall}![]const u8 {
+            if (!self.editor.hasSelection()) return out_buf[0..0];
             const src = self.editor.copySlice();
-            const n = @min(out_buf.len, src.len);
-            if (n > 0) @memcpy(out_buf[0..n], src[0..n]);
-            self.editor.cutSelectionOrAll();
-            return out_buf[0..n];
+            if (src.len > out_buf.len) return error.BufferTooSmall;
+            if (src.len > 0) @memcpy(out_buf[0..src.len], src);
+            self.editor.deleteSelection();
+            return out_buf[0..src.len];
         }
 
         /// Pastes UTF-8 clipboard bytes into `self.editor` (replacing any active selection).
@@ -502,8 +661,23 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             tile_h: u32,
             out_rgba: []u8,
         ) error{TileBufferTooSmall}!void {
+            return self.rasterizeTileRgbaWithAtlases(ga, null, clear_color, tile_x, tile_y, tile_w, tile_h, out_rgba);
+        }
+
+        pub fn rasterizeTileRgbaWithAtlases(
+            self: *const Self,
+            ga: *const atlas_mod.GlyphAtlas,
+            ia: ?*const image_atlas_mod.ImageAtlas,
+            clear_color: theme.Color,
+            tile_x: u32,
+            tile_y: u32,
+            tile_w: u32,
+            tile_h: u32,
+            out_rgba: []u8,
+        ) error{TileBufferTooSmall}!void {
             if (tile_w == 0 or tile_h == 0) return;
-            const needed = @as(usize, tile_w) * @as(usize, tile_h) * 4;
+            const px_count = std.math.mul(usize, @as(usize, tile_w), @as(usize, tile_h)) catch return error.TileBufferTooSmall;
+            const needed = std.math.mul(usize, px_count, 4) catch return error.TileBufferTooSmall;
             if (out_rgba.len < needed) return error.TileBufferTooSmall;
 
             // Translate instances into tile-local coordinates on the stack in chunks of 64.
@@ -519,13 +693,13 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             var batch_len: usize = 0;
 
             for (self.instanceSlice()) |inst| {
-                var shifted = inst;
+                var shifted = cpu_raster.scaleInstanceForFb(&inst, self.scale_factor);
                 const k = std.enums.fromInt(instance.Kind, shifted.kind) orelse continue;
                 switch (k) {
                     .rect, .glyph, .backdrop_blur, .glow, .image => {
                         shifted.rect[0] -= tx_f;
                         shifted.rect[1] -= ty_f;
-                        const pad = shifted.shadow_blur * 2.0 + shifted.border_width + 4.0;
+                        const pad = shifted.shadow_blur * 2.5 + @max(@abs(shifted.shadow_offset_x), @abs(shifted.shadow_offset_y)) + shifted.border_width + 4.0;
                         if (shifted.rect[0] + shifted.rect[2] + pad < 0.0 or
                             shifted.rect[1] + shifted.rect[3] + pad < 0.0 or
                             shifted.rect[0] - pad > tw_f or
@@ -552,12 +726,12 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
                 local_batch[batch_len] = shifted;
                 batch_len += 1;
                 if (batch_len == local_batch.len) {
-                    cpu_raster.rasterizeOverlayWithAtlas(&fb, local_batch[0..batch_len], ga, null);
+                    cpu_raster.rasterizeOverlayWithAtlases(&fb, local_batch[0..batch_len], ga, ia, null);
                     batch_len = 0;
                 }
             }
             if (batch_len > 0) {
-                cpu_raster.rasterizeOverlayWithAtlas(&fb, local_batch[0..batch_len], ga, null);
+                cpu_raster.rasterizeOverlayWithAtlases(&fb, local_batch[0..batch_len], ga, ia, null);
             }
         }
     };
@@ -597,8 +771,8 @@ test "wasm_bridge exports compact Instance[] stream, WebGL2/WebGPU shader source
     try std.testing.expectEqualStrings("Burin 120fps", bridge.editor.slice());
     try std.testing.expect(bridge.onKeyShortcut(KEY_A, MOD_CTRL));
     var clip_buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("Burin 120fps", bridge.onClipboardCopy(&clip_buf));
-    try std.testing.expectEqualStrings("Burin 120fps", bridge.onClipboardCut(&clip_buf));
+    try std.testing.expectEqualStrings("Burin 120fps", try bridge.onClipboardCopy(&clip_buf));
+    try std.testing.expectEqualStrings("Burin 120fps", try bridge.onClipboardCut(&clip_buf));
     try std.testing.expectEqualStrings("", bridge.editor.slice());
     try bridge.onImeCommit("こんにちは");
     try std.testing.expectEqualStrings("こんにちは", bridge.editor.slice());
@@ -620,9 +794,10 @@ test "wasm_bridge exports compact Instance[] stream, WebGL2/WebGPU shader source
     try std.testing.expectEqual(@as(u32, 505), bridge.hovered_node_id);
     try std.testing.expectEqual(@as(u32, 505), bridge.onPointerButton(75.0, 65.0, 0, true));
 
-    // Render a 64x64 tile covering the button at (32, 32) using only 16 KiB of pixel memory.
+    // At scale_factor = 2.0, logical button (40, 50, 120, 36) maps to physical (80, 100, 240, 72).
+    // Render a 64x64 physical tile at (80, 96) using only 16 KiB of pixel memory.
     var tile_rgba: [64 * 64 * 4]u8 = @splat(0);
-    try bridge.rasterizeTileRgba(ga, dark.bg, 32, 32, 64, 64, &tile_rgba);
+    try bridge.rasterizeTileRgba(ga, dark.bg, 80, 96, 64, 64, &tile_rgba);
     var non_bg_pixels: u32 = 0;
     const bg_r: u8 = @intFromFloat(@round(dark.bg[0] * 255.0));
     var px: usize = 0;
@@ -630,4 +805,36 @@ test "wasm_bridge exports compact Instance[] stream, WebGL2/WebGPU shader source
         if (tile_rgba[px] != bg_r) non_bg_pixels += 1;
     }
     try std.testing.expect(non_bg_pixels > 100);
+}
+
+test "wasm_bridge rejects non-finite scroll inputs, keeps onKey state-only, supports forward Delete and lossless clipboard, and ships full WGSL stages" {
+    const gpa = std.testing.allocator;
+    const bridge = try gpa.create(WasmHostBridge(64));
+    defer gpa.destroy(bridge);
+    bridge.* = .{};
+    bridge.setViewport(null, 800, 600, 1.0);
+
+    bridge.onWheelSmooth(0.0, std.math.nan(f32), 100.0);
+    bridge.onWheelSmooth(std.math.inf(f32), 10.0, 100.0);
+    _ = bridge.tickScroll(std.math.inf(f32), 100.0);
+    _ = bridge.tickScroll(1e20, 100.0);
+
+    try bridge.onClipboardPaste("draft");
+    bridge.onKey(KEY_BACKSPACE, true, 0);
+    try std.testing.expectEqualStrings("draft", bridge.editor.slice());
+
+    bridge.editor.moveDocHome(false);
+    try std.testing.expect(bridge.onKeyShortcut(KEY_DELETE, 0));
+    try std.testing.expectEqualStrings("raft", bridge.editor.slice());
+
+    var small: [2]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), (try bridge.onClipboardCut(&small)).len);
+    try std.testing.expectEqualStrings("raft", bridge.editor.slice());
+    bridge.editor.selectAll();
+    try std.testing.expectError(error.BufferTooSmall, bridge.onClipboardCut(&small));
+    try std.testing.expectEqualStrings("raft", bridge.editor.slice());
+
+    try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "@vertex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "@fragment") != null);
+    try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "KIND_IMAGE: u32 = 6u") != null);
 }

@@ -178,13 +178,26 @@ pub fn rasterizeTiledDamageWithAtlas(
     grid: *spatial_grid.SpatialGrid,
     damage: *const damage_mod.DamageTracker,
 ) u32 {
+    return rasterizeTiledDamageWithAtlases(fb, instances, clear_color, glyph_atlas, null, scratch_pixels, grid, damage);
+}
+
+pub fn rasterizeTiledDamageWithAtlases(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    clear_color: theme.Color,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    image_atlas: ?*const image_atlas_mod.ImageAtlas,
+    scratch_pixels: ?[]u8,
+    grid: *spatial_grid.SpatialGrid,
+    damage: *const damage_mod.DamageTracker,
+) u32 {
     if (damage.count == 0 and !damage.full_damage) return 0;
     if (@abs(fb.scale_factor - 1.0) > 1e-4) {
-        rasterizeWithAtlas(fb, instances, clear_color, glyph_atlas, scratch_pixels);
+        rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
         return grid.cols * grid.rows;
     }
     grid.build(instances) catch {
-        rasterizeWithAtlas(fb, instances, clear_color, glyph_atlas, scratch_pixels);
+        rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
         return grid.cols * grid.rows;
     };
 
@@ -245,7 +258,7 @@ pub fn rasterizeTiledDamageWithAtlas(
                     .glow => drawGlow(fb, &clipped),
                     .segment => drawSegment(fb, &clipped),
                     .arc => drawArc(fb, &clipped),
-                    .image => drawImage(fb, &clipped, null),
+                    .image => drawImage(fb, &clipped, image_atlas),
                 }
             }
         }
@@ -287,7 +300,7 @@ pub fn rasterizeWithAtlases(
     rasterizeOverlayWithAtlases(fb, instances, glyph_atlas, image_atlas, scratch_pixels);
 }
 
-fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
+pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
     if (@abs(scale - 1.0) <= 1e-4) return inst.*;
     var out = inst.*;
     const k = std.enums.fromInt(instance.Kind, out.kind) orelse unreachable;
@@ -411,8 +424,11 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
         const ny = (sample_y - inst.rect[1]) / @max(1.0, inst.rect[3]);
         if (fast_opaque and sample_y >= inner_y0 and sample_y <= inner_y1 and inner_x0 < inner_x1) {
-            const fx0: u32 = @max(x0, @as(u32, @intFromFloat(@ceil(inner_x0))));
-            const fx1: u32 = @min(x1, @as(u32, @intFromFloat(@floor(inner_x1))));
+            const fb_w_f: f32 = @floatFromInt(fb.width);
+            const clamped_x0 = std.math.clamp(inner_x0, 0.0, fb_w_f);
+            const clamped_x1 = std.math.clamp(inner_x1, 0.0, fb_w_f);
+            const fx0: u32 = @max(x0, @as(u32, @intFromFloat(@ceil(clamped_x0))));
+            const fx1: u32 = @min(x1, @as(u32, @intFromFloat(@floor(clamped_x1))));
             if (fx0 < fx1) {
                 var px_in: u32 = fx0;
                 while (px_in < fx1) : (px_in += 1) {
@@ -902,7 +918,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
 }
 
 fn blendPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
-    const sa = src[3] * coverage;
+    const sa = std.math.clamp(src[3] * coverage, 0.0, 1.0);
     if (sa <= 0.0) return;
     const inv_sa = 1.0 - sa;
 
@@ -911,10 +927,17 @@ fn blendPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     const db = @as(f32, @floatFromInt(dst[2])) / 255.0;
     const da = @as(f32, @floatFromInt(dst[3])) / 255.0;
 
-    dst[0] = floatToU8(src[0] * sa + dr * inv_sa);
-    dst[1] = floatToU8(src[1] * sa + dg * inv_sa);
-    dst[2] = floatToU8(src[2] * sa + db * inv_sa);
-    dst[3] = floatToU8(sa + da * inv_sa);
+    const out_a = sa + da * inv_sa;
+    if (out_a <= 1e-6) {
+        dst.* = .{ 0, 0, 0, 0 };
+        return;
+    }
+    const dst_w = da * inv_sa;
+    const inv_out_a = 1.0 / out_a;
+    dst[0] = floatToU8((src[0] * sa + dr * dst_w) * inv_out_a);
+    dst[1] = floatToU8((src[1] * sa + dg * dst_w) * inv_out_a);
+    dst[2] = floatToU8((src[2] * sa + db * dst_w) * inv_out_a);
+    dst[3] = floatToU8(out_a);
 }
 
 inline fn srgbToLinear(c: f32) f32 {
@@ -931,7 +954,7 @@ inline fn linearToSrgb(c: f32) f32 {
 
 /// Gamma-correct (linear-light sRGB) alpha blending for crisp anti-aliased glyph edges.
 fn blendGlyphPixelLinear(dst: *[4]u8, src: theme.Color, coverage: f32) void {
-    const sa = src[3] * coverage;
+    const sa = std.math.clamp(src[3] * coverage, 0.0, 1.0);
     if (sa <= 0.0) return;
     const inv_sa = 1.0 - sa;
 
@@ -944,10 +967,17 @@ fn blendGlyphPixelLinear(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     const db = srgbToLinear(@as(f32, @floatFromInt(dst[2])) / 255.0);
     const da = @as(f32, @floatFromInt(dst[3])) / 255.0;
 
-    dst[0] = floatToU8(linearToSrgb(sr * sa + dr * inv_sa));
-    dst[1] = floatToU8(linearToSrgb(sg * sa + dg * inv_sa));
-    dst[2] = floatToU8(linearToSrgb(sb * sa + db * inv_sa));
-    dst[3] = floatToU8(sa + da * inv_sa);
+    const out_a = sa + da * inv_sa;
+    if (out_a <= 1e-6) {
+        dst.* = .{ 0, 0, 0, 0 };
+        return;
+    }
+    const dst_w = da * inv_sa;
+    const inv_out_a = 1.0 / out_a;
+    dst[0] = floatToU8(linearToSrgb((sr * sa + dr * dst_w) * inv_out_a));
+    dst[1] = floatToU8(linearToSrgb((sg * sa + dg * dst_w) * inv_out_a));
+    dst[2] = floatToU8(linearToSrgb((sb * sa + db * dst_w) * inv_out_a));
+    dst[3] = floatToU8(out_a);
 }
 
 fn blendAdditive(dst: *[4]u8, src: theme.Color, coverage: f32) void {
@@ -1254,4 +1284,43 @@ test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with gamma-correct linea
     // Outside physical rect at (7, 11) remains black.
     const out_off: usize = (11 * 32 + 7) * 4;
     try std.testing.expectEqual(@as(u8, 0), fb.pixels[out_off + 0]);
+}
+
+test "tiled damage rasterizer matches full-frame pixel parity for Kind.image with ImageAtlas" {
+    const gpa = std.testing.allocator;
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    ia.reset();
+
+    var red_tex: [4 * 4 * 4]u8 = undefined;
+    var pi: usize = 0;
+    while (pi < red_tex.len) : (pi += 4) {
+        red_tex[pi + 0] = 255;
+        red_tex[pi + 1] = 20;
+        red_tex[pi + 2] = 40;
+        red_tex[pi + 3] = 255;
+    }
+    const entry = try ia.uploadRgba(4, 4, &red_tex);
+    const insts = [_]instance.Instance{.{
+        .rect = .{ 8, 8, 16, 16 },
+        .radii = .{ @floatFromInt(entry.x), @floatFromInt(entry.y), @floatFromInt(entry.x + entry.w), @floatFromInt(entry.y + entry.h) },
+        .fill_rgba = .{ 1, 1, 1, 1 },
+        .kind = @backingInt(instance.Kind.image),
+    }};
+
+    var px_full: [64 * 64 * 4]u8 = @splat(0);
+    var px_tiled: [64 * 64 * 4]u8 = @splat(0);
+    var fb_full = Framebuffer.init(64, 64, &px_full);
+    var fb_tiled = Framebuffer.init(64, 64, &px_tiled);
+
+    rasterizeWithAtlases(&fb_full, &insts, theme.DARK.bg, null, ia, null);
+
+    const grid = try gpa.create(spatial_grid.SpatialGrid);
+    defer gpa.destroy(grid);
+    grid.* = spatial_grid.SpatialGrid.init(64, 64);
+    var dmg: damage_mod.DamageTracker = .{};
+    dmg.markFull(64, 64);
+    _ = rasterizeTiledDamageWithAtlases(&fb_tiled, &insts, theme.DARK.bg, null, ia, null, grid, &dmg);
+
+    try std.testing.expectEqualSlices(u8, &px_full, &px_tiled);
 }
