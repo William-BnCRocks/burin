@@ -397,9 +397,25 @@ pub fn build(b: *std.Build) void {
         .root_module = win32_host_mod,
     });
 
+    const win32_embed_mod = b.createModule(.{
+        .target = win32_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_embed_mod.addIncludePath(b.path("include"));
+    win32_embed_mod.addCSourceFile(.{
+        .file = b.path("hosts/windows/burin_win32_host.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const win32_embed_check = b.addObject(.{
+        .name = "burin-win32-embed-audit",
+        .root_module = win32_embed_mod,
+    });
+
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
     audit_step.dependOn(&win32_host_check.step);
+    audit_step.dependOn(&win32_embed_check.step);
 }

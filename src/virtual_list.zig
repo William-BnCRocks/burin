@@ -1,5 +1,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const atlas_mod = @import("atlas.zig");
+const instance = @import("instance.zig");
+const theme = @import("theme.zig");
 
 pub const MAX_VIRTUAL_ITEMS: u32 = 65536;
 
@@ -9,6 +12,152 @@ pub const VisibleRange = struct {
     first_item_y: f32,
     total_height: f32,
 };
+
+/// Semantic token kind for selectable rich/monospace spans inside virtualized log, transcript,
+/// unified-diff, and review-finding rows.
+pub const RichSpanKind = enum(u8) {
+    plain = 0,
+    monospace = 1,
+    code_keyword = 2,
+    code_string = 3,
+    code_comment = 4,
+    diff_add = 5,
+    diff_del = 6,
+    finding_p0 = 7,
+    finding_p1 = 8,
+    finding_p2 = 9,
+    finding_p3 = 10,
+
+    pub fn resolveColor(self: RichSpanKind, tokens: *const theme.ThemeTokens) theme.Color {
+        return switch (self) {
+            .plain => tokens.text_primary,
+            .monospace => tokens.text_muted,
+            .code_keyword => tokens.accent,
+            .code_string => tokens.success,
+            .code_comment => tokens.text_muted,
+            .diff_add => tokens.success,
+            .diff_del => tokens.danger,
+            .finding_p0 => tokens.danger,
+            .finding_p1 => tokens.accent,
+            .finding_p2 => tokens.accent,
+            .finding_p3 => tokens.text_muted,
+        };
+    }
+};
+
+/// A styled text span within a virtualized row's UTF-8 text buffer.
+pub const RichTextSpan = struct {
+    start_byte: u32 = 0,
+    end_byte: u32 = 0,
+    kind: RichSpanKind = .plain,
+    weight: atlas_mod.FontWeight = .regular,
+    span_id: u32 = 0,
+};
+
+/// 2D selection anchor/focus cursor across virtualized list rows (`item_index`, `byte_offset`).
+pub const VirtualCursor = struct {
+    item_index: u32 = 0,
+    byte_offset: u32 = 0,
+
+    pub fn lessThan(a: VirtualCursor, b: VirtualCursor) bool {
+        if (a.item_index != b.item_index) return a.item_index < b.item_index;
+        return a.byte_offset < b.byte_offset;
+    }
+};
+
+/// Ordered `[start..end)` selection range across a virtualized scroll list.
+pub const VirtualSelection = struct {
+    active: bool = false,
+    anchor: VirtualCursor = .{},
+    focus: VirtualCursor = .{},
+
+    pub fn clear(self: *VirtualSelection) void {
+        self.active = false;
+        self.anchor = .{};
+        self.focus = .{};
+    }
+
+    pub fn begin(self: *VirtualSelection, item_index: u32, byte_offset: u32) void {
+        self.active = true;
+        self.anchor = .{ .item_index = item_index, .byte_offset = byte_offset };
+        self.focus = self.anchor;
+    }
+
+    pub fn update(self: *VirtualSelection, item_index: u32, byte_offset: u32) void {
+        if (!self.active) {
+            self.begin(item_index, byte_offset);
+            return;
+        }
+        self.focus = .{ .item_index = item_index, .byte_offset = byte_offset };
+    }
+
+    pub fn hasNonEmptyRange(self: *const VirtualSelection) bool {
+        if (!self.active) return false;
+        return self.anchor.item_index != self.focus.item_index or self.anchor.byte_offset != self.focus.byte_offset;
+    }
+
+    pub fn ordered(self: *const VirtualSelection) struct { lo: VirtualCursor, hi: VirtualCursor } {
+        if (VirtualCursor.lessThan(self.focus, self.anchor)) {
+            return .{ .lo = self.focus, .hi = self.anchor };
+        }
+        return .{ .lo = self.anchor, .hi = self.focus };
+    }
+
+    /// Returns the selected byte slice `[lo_byte..hi_byte)` for `item_index` (clamped to `item_len`),
+    /// or `null` if `item_index` is outside the active selection.
+    pub fn itemSelectedByteRange(self: *const VirtualSelection, item_index: u32, item_len: u32) ?[2]u32 {
+        if (!self.hasNonEmptyRange()) return null;
+        const ord = self.ordered();
+        if (item_index < ord.lo.item_index or item_index > ord.hi.item_index) return null;
+        const lo_b: u32 = if (item_index == ord.lo.item_index) @min(ord.lo.byte_offset, item_len) else 0;
+        const hi_b: u32 = if (item_index == ord.hi.item_index) @min(ord.hi.byte_offset, item_len) else item_len;
+        if (hi_b < lo_b) return .{ lo_b, lo_b };
+        return .{ lo_b, hi_b };
+    }
+
+    /// Copies the selected UTF-8 text across one or more virtualized rows (`item_texts`)
+    /// into `out_buf` separated by `\n`, without splitting multi-byte UTF-8 codepoints.
+    pub fn extractSelectedUtf8(
+        self: *const VirtualSelection,
+        item_texts: []const []const u8,
+        out_buf: []u8,
+    ) usize {
+        if (!self.hasNonEmptyRange() or item_texts.len == 0 or out_buf.len == 0) return 0;
+        const ord = self.ordered();
+        const first_idx: usize = @min(@as(usize, ord.lo.item_index), item_texts.len - 1);
+        const last_idx: usize = @min(@as(usize, ord.hi.item_index), item_texts.len - 1);
+
+        var written: usize = 0;
+        var idx: usize = first_idx;
+        while (idx <= last_idx) : (idx += 1) {
+            const row_text = item_texts[idx];
+            const range = self.itemSelectedByteRange(@intCast(idx), @intCast(row_text.len)) orelse continue;
+            if (idx > first_idx) {
+                if (written + 1 > out_buf.len) break;
+                out_buf[written] = '\n';
+                written += 1;
+            }
+            const slice = row_text[range[0]..range[1]];
+            const avail = out_buf.len - written;
+            const to_copy = utf8SafePrefixLen(slice, avail);
+            if (to_copy > 0) {
+                @memcpy(out_buf[written .. written + to_copy], slice[0..to_copy]);
+                written += to_copy;
+            }
+            if (to_copy < slice.len) break;
+        }
+        return written;
+    }
+};
+
+fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
+    if (slice.len <= max_bytes) return slice.len;
+    var end = max_bytes;
+    while (end > 0 and (slice[end] & 0xC0) == 0x80) {
+        end -= 1;
+    }
+    return end;
+}
 
 /// Static-capacity Fenwick (Binary Indexed Tree) height index for virtualized lists
 /// up to 65,536 variable-height rows.
@@ -126,6 +275,173 @@ pub const VirtualHeightIndex = struct {
     }
 };
 
+/// High-level deterministic virtualized scroll container with 2D pointer hit-testing,
+/// rich/monospace span rendering, and multi-row text selection.
+pub const VirtualScrollContainer = struct {
+    index: VirtualHeightIndex = .{},
+    scroll_y: f32 = 0.0,
+    viewport_x: f32 = 0.0,
+    viewport_y: f32 = 0.0,
+    viewport_w: f32 = 640.0,
+    viewport_h: f32 = 360.0,
+    padding_x: f32 = 12.0,
+    px_height: u16 = 14,
+    overscan_items: u32 = 2,
+    selection: VirtualSelection = .{},
+
+    pub fn initUniform(
+        self: *VirtualScrollContainer,
+        count: u32,
+        row_height: f32,
+        viewport_x: f32,
+        viewport_y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) void {
+        self.index.initUniform(count, row_height);
+        self.scroll_y = 0.0;
+        self.viewport_x = viewport_x;
+        self.viewport_y = viewport_y;
+        self.viewport_w = @max(1.0, viewport_w);
+        self.viewport_h = @max(1.0, viewport_h);
+        self.padding_x = 12.0;
+        self.px_height = 14;
+        self.overscan_items = 2;
+        self.selection.clear();
+    }
+
+    pub fn maxScrollY(self: *const VirtualScrollContainer) f32 {
+        const total: f32 = @floatCast(self.index.total_height);
+        return @max(0.0, total - self.viewport_h);
+    }
+
+    pub fn scrollTo(self: *VirtualScrollContainer, target_y: f32) void {
+        if (!std.math.isFinite(target_y)) return;
+        self.scroll_y = std.math.clamp(target_y, 0.0, self.maxScrollY());
+    }
+
+    pub fn scrollBy(self: *VirtualScrollContainer, delta_y: f32) void {
+        if (!std.math.isFinite(delta_y)) return;
+        self.scrollTo(self.scroll_y + delta_y);
+    }
+
+    pub fn ensureIndexVisible(self: *VirtualScrollContainer, item_index: u32) void {
+        if (item_index >= self.index.item_count) return;
+        const top = self.index.offsetOf(item_index);
+        const bottom = top + self.index.heights[item_index];
+        if (top < self.scroll_y) {
+            self.scrollTo(top);
+        } else if (bottom > self.scroll_y + self.viewport_h) {
+            self.scrollTo(bottom - self.viewport_h);
+        }
+    }
+
+    pub fn visibleRange(self: *const VirtualScrollContainer) VisibleRange {
+        return self.index.visibleRange(self.scroll_y, self.viewport_h, self.overscan_items);
+    }
+
+    /// Maps a viewport-space pointer coordinate `(px, py)` to a `VirtualCursor` (`item_index`, `byte_offset`).
+    pub fn hitTestCursor(
+        self: *const VirtualScrollContainer,
+        item_texts: []const []const u8,
+        px: f32,
+        py: f32,
+    ) ?VirtualCursor {
+        if (self.index.item_count == 0 or item_texts.len == 0) return null;
+        const content_y = @max(0.0, (py - self.viewport_y) + self.scroll_y);
+        const item_idx = @min(self.index.findIndexAtY(content_y), @as(u32, @intCast(item_texts.len - 1)));
+        const row_text = item_texts[item_idx];
+        const local_x = (px - self.viewport_x) - self.padding_x;
+        if (local_x <= 0.0) return .{ .item_index = item_idx, .byte_offset = 0 };
+
+        var pos: usize = 0;
+        var acc: f32 = 0.0;
+        while (pos < row_text.len) {
+            const step = atlas_mod.decodeOneUtf8(row_text[pos..]);
+            if (step.len == 0) break;
+            const cw = atlas_mod.GlyphAtlas.measureCodepoint(step.cp, self.px_height);
+            if (local_x < acc + cw * 0.5) return .{ .item_index = item_idx, .byte_offset = @intCast(pos) };
+            acc += cw;
+            pos += step.len;
+        }
+        return .{ .item_index = item_idx, .byte_offset = @intCast(row_text.len) };
+    }
+
+    /// Emits visible row selection highlight rectangles and rich/monospace styled glyph instances
+    /// clipped to `[viewport_x, viewport_y, viewport_w, viewport_h]`.
+    pub fn emitVisibleRowInstances(
+        self: *const VirtualScrollContainer,
+        ga: *atlas_mod.GlyphAtlas,
+        tokens: *const theme.ThemeTokens,
+        item_texts: []const []const u8,
+        item_spans: ?[]const []const RichTextSpan,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+    ) !VisibleRange {
+        const range = self.visibleRange();
+        if (range.first_index >= range.last_index or item_texts.len == 0) return range;
+
+        const clip: [4]f32 = .{ self.viewport_x, self.viewport_y, self.viewport_w, self.viewport_h };
+        const px_f: f32 = @floatFromInt(self.px_height);
+        const last_clamped = @min(range.last_index, @as(u32, @intCast(item_texts.len)));
+
+        var idx: u32 = range.first_index;
+        while (idx < last_clamped) : (idx += 1) {
+            const row_top = self.viewport_y + (self.index.offsetOf(idx) - self.scroll_y);
+            const row_h = self.index.heights[idx];
+            if (row_top + row_h < self.viewport_y or row_top > self.viewport_y + self.viewport_h) continue;
+
+            const row_text = item_texts[idx];
+            const text_x = self.viewport_x + self.padding_x;
+            const text_y = row_top + (row_h - px_f) * 0.5;
+
+            // 1. Emit selection highlight rect if this row is selected.
+            if (self.selection.itemSelectedByteRange(idx, @intCast(row_text.len))) |sel| {
+                if (sel[1] > sel[0]) {
+                    const x0 = if (sel[0] > 0) ga.measureWidthWeighted(row_text[0..sel[0]], self.px_height, .regular) else 0.0;
+                    const sw = ga.measureWidthWeighted(row_text[sel[0]..sel[1]], self.px_height, .regular);
+                    if (sw > 0.0) {
+                        if (out_count.* >= out_instances.len) return error.OutOfInstanceCapacity;
+                        out_instances[out_count.*] = .{
+                            .rect = .{ text_x + x0, row_top + 2.0, sw, @max(4.0, row_h - 4.0) },
+                            .radii = .{ 3.0, 3.0, 3.0, 3.0 },
+                            .fill_rgba = .{ tokens.accent[0], tokens.accent[1], tokens.accent[2], 0.28 },
+                            .clip_rect = clip,
+                            .kind = @backingInt(instance.Kind.rect),
+                            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+                            .node_id = idx + 1,
+                            .z_order = out_count.*,
+                        };
+                        out_count.* += 1;
+                    }
+                }
+            }
+
+            // 2. Emit rich/monospace spans (or plain row text if no spans provided for this row).
+            const row_spans: []const RichTextSpan = if (item_spans) |all_spans|
+                (if (idx < all_spans.len) all_spans[idx] else &.{})
+            else
+                &.{};
+
+            if (row_spans.len == 0) {
+                try ga.emitText(out_instances, out_count, row_text, text_x, text_y, self.px_height, tokens.text_primary, clip);
+            } else {
+                var cur_x = text_x;
+                for (row_spans) |sp| {
+                    const s_lo: usize = @min(row_text.len, @as(usize, sp.start_byte));
+                    const s_hi: usize = @min(row_text.len, @as(usize, sp.end_byte));
+                    if (s_hi <= s_lo) continue;
+                    const seg = row_text[s_lo..s_hi];
+                    const col = sp.kind.resolveColor(tokens);
+                    try ga.emitTextWeighted(out_instances, out_count, seg, cur_x, text_y, self.px_height, sp.weight, col, clip);
+                    cur_x += ga.measureWidthWeighted(seg, self.px_height, sp.weight);
+                }
+            }
+        }
+        return range;
+    }
+};
+
 test "virtual height index handles 65536 variable-height rows in O(log N)" {
     const gpa = std.testing.allocator;
     const vhi = try gpa.create(VirtualHeightIndex);
@@ -141,4 +457,61 @@ test "virtual height index handles 65536 variable-height rows in O(log N)" {
     const range = vhi.visibleRange(32.0 * 1000.0 + 100.0, 320.0, 2);
     try std.testing.expectEqual(@as(u32, 998), range.first_index);
     try std.testing.expectEqual(@as(u32, 1013), range.last_index);
+}
+
+test "virtual scroll container renders bounded visible window, hit-tests 2D cursors, and extracts multi-row selected UTF-8" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const vsc = try gpa.create(VirtualScrollContainer);
+    defer gpa.destroy(vsc);
+    vsc.initUniform(5, 24.0, 0.0, 0.0, 480.0, 72.0);
+    vsc.overscan_items = 0;
+
+    const rows = [_][]const u8{
+        "[P0] auth/token.zig:42 missing signature check",
+        "+ const verified = try token.verify(key);",
+        "- const verified = true;",
+        "[P2] net/pump.zig:108 idle connection timeout",
+        "Done: 4 checks completed",
+    };
+
+    const row0_spans = [_]RichTextSpan{
+        .{ .start_byte = 0, .end_byte = 4, .kind = .finding_p0, .weight = .bold },
+        .{ .start_byte = 4, .end_byte = 46, .kind = .monospace, .weight = .regular },
+    };
+    const row1_spans = [_]RichTextSpan{
+        .{ .start_byte = 0, .end_byte = 41, .kind = .diff_add, .weight = .regular },
+    };
+    const all_spans = [_][]const RichTextSpan{
+        &row0_spans,
+        &row1_spans,
+        &.{},
+        &.{},
+        &.{},
+    };
+
+    // Select from byte 5 of row 0 ("auth/token.zig:42 missing signature check") through byte 16 of row 1 ("+ const verified")
+    vsc.selection.begin(0, 5);
+    vsc.selection.update(1, 16);
+
+    var clip_out: [256]u8 = undefined;
+    const copied_len = vsc.selection.extractSelectedUtf8(&rows, &clip_out);
+    try std.testing.expectEqualStrings("auth/token.zig:42 missing signature check\n+ const verified", clip_out[0..copied_len]);
+
+    // Hit-test pointer inside row 1
+    const cur = vsc.hitTestCursor(&rows, 40.0, 30.0);
+    try std.testing.expect(cur != null);
+    try std.testing.expectEqual(@as(u32, 1), cur.?.item_index);
+
+    // Emit visible rows (only 3 rows visible in 72px viewport with 24px row height and 0 overscan)
+    const dark = theme.resolve(true);
+    var instances: [256]instance.Instance = @splat(.{});
+    var inst_count: u32 = 0;
+    const vis = try vsc.emitVisibleRowInstances(ga, dark, &rows, &all_spans, &instances, &inst_count);
+    try std.testing.expectEqual(@as(u32, 0), vis.first_index);
+    try std.testing.expectEqual(@as(u32, 4), vis.last_index);
+    try std.testing.expect(inst_count > 30);
 }

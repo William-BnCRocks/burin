@@ -290,6 +290,10 @@ uint64_t    burin_etch_state_hash(EtchHandle *handle);
  * Returns bytes written, or 0 on error. */
 uint32_t    burin_etch_semantic_json(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
 
+/* Writes a semantic, accessible HTML5 pre-render of the Etch compositor tree into out_buf[0..out_cap].
+ * Returns bytes written, or 0 on error. */
+uint32_t    burin_etch_semantic_html(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif
