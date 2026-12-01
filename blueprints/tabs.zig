@@ -38,10 +38,16 @@ pub fn tabBar(
             try ui.focusRing(tx, ty, tab_w, tab_h, 6.0, ui.tokens.accent);
         }
         const fg = if (is_active) ui.tokens.text_primary else ui.tokens.text_muted;
-        const tw = ui.atlas.measureWidthWeighted(lbl, 12, if (is_active) .semibold else .regular);
-        const lx = tx + @max(4.0, (tab_w - tw) * 0.5);
-        const ly = ty + (tab_h - 12.0) * 0.5;
-        try ui.atlas.emitTextWeighted(ui.buf, &ui.len, lbl, lx, ly, 12, if (is_active) .semibold else .regular, fg, ui.currentClip());
+        if (tab_w > 8.0) {
+            const weight: burin.ttf.FontWeight = if (is_active) .semibold else .regular;
+            const tw = ui.atlas.measureWidthWeighted(lbl, 12, weight);
+            const inner_w = tab_w - 8.0;
+            const lx = tx + @max(4.0, (tab_w - tw) * 0.5);
+            const ly = ty + (tab_h - 12.0) * 0.5;
+            ui.pushClip(.{ tx + 4.0, ty, inner_w, tab_h });
+            defer ui.popClip();
+            try ui.atlas.emitTextWeighted(ui.buf, &ui.len, lbl, lx, ly, 12, weight, fg, ui.currentClip());
+        }
     }
 }
 

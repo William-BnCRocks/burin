@@ -84,7 +84,11 @@ pub const GlyphAtlas = struct {
     weight_caches: [ttf.WEIGHT_COUNT - 1]ttf.BandedFontCache = @splat(.{}),
     symbol_font: vector_font.VectorFont = .{},
 
+    var next_reset_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+
     pub fn reset(self: *GlyphAtlas) void {
+        const g = next_reset_gen.fetchAdd(1, .monotonic);
+        self.generation = if (g == 0) 1 else g;
         self.clearShelf();
         self.scale_factor = 1.0;
         self.kerning_enabled = true;
@@ -188,8 +192,7 @@ pub const GlyphAtlas = struct {
         const needed = std.math.add(usize, row_bytes, @as(usize, width)) catch return error.InvalidGlyphParams;
         if (pixels_r8.len < needed) return error.InvalidGlyphParams;
 
-        const phys_px = self.physicalPxHeight(logical_px_height);
-        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
+        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = logical_px_height, .weight = weight };
 
         // If an entry already exists with identical dimensions, overwrite its pixels in place.
         var old_idx: ?u32 = null;
@@ -277,7 +280,7 @@ pub const GlyphAtlas = struct {
             self.symbol_font.populateCommonUiSymbols();
         }
         const phys_px = self.physicalPxHeight(logical_px_height);
-        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
+        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = logical_px_height, .weight = weight };
         if (self.lookup(key)) |existing| return existing;
         if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
@@ -291,11 +294,11 @@ pub const GlyphAtlas = struct {
         if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, codepoint, phys_px)) |box| {
             w = box.width;
             h = box.height;
-            logical_adv = box.advance / self.scale_factor;
+            logical_adv = ttf.glyphAdvanceForFaceCodepoint(face_opt, codepoint, @floatFromInt(logical_px_height)) orelse (box.advance / self.scale_factor);
         } else if (self.symbol_font.findGlyph(codepoint)) |vg| {
             sym_glyph = vg;
             const phys_adv = vg.advance_em * @as(f32, @floatFromInt(phys_px));
-            logical_adv = phys_adv / self.scale_factor;
+            logical_adv = vg.advance_em * @as(f32, @floatFromInt(logical_px_height));
             w = @max(4, @min(256, @as(u32, @intFromFloat(@ceil(phys_adv) + 2.0))));
             h = phys_px;
         } else {
@@ -474,21 +477,20 @@ pub const GlyphAtlas = struct {
         if (style.family == .tabular_mono) {
             return delta + style.tabularCellWidth();
         }
-        const phys_px = self.physicalPxHeight(style.px_height);
         const lookup_key: GlyphKey = .{
             .codepoint = cp,
-            .px_height = phys_px,
+            .px_height = style.px_height,
             .weight = eff_weight,
         };
         if (self.lookup(lookup_key)) |entry| {
             return delta + entry.advance * family_scale;
         }
-        const logical_adv: f32 = if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, cp, phys_px)) |box|
-            box.advance / self.scale_factor
+        const logical_adv: f32 = if (ttf.glyphAdvanceForFaceCodepoint(face_opt, cp, @floatFromInt(style.px_height))) |adv|
+            adv
         else if (symbolAdvanceEm(cp)) |em|
-            (em * @as(f32, @floatFromInt(phys_px))) / self.scale_factor
+            em * @as(f32, @floatFromInt(style.px_height))
         else
-            (ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(phys_px))) / self.scale_factor;
+            ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(style.px_height));
         return delta + logical_adv * family_scale;
     }
 
@@ -788,10 +790,13 @@ test "measureTextStyled matches emitted advance for display_serif, fractional sc
     const ga = try gpa.create(GlyphAtlas);
     defer gpa.destroy(ga);
     ga.reset();
-    try ga.setScaleFactor(1.25);
-
+    try std.testing.expect(ga.generation >= 1);
     const serif_style: TextStyle = .{ .family = .display_serif, .weight = .regular, .px_height = 20, .color = theme.DARK.text_primary };
+    try ga.setScaleFactor(1.0);
+    const w_at_1x = ga.measureTextStyled("Burin 120fps", serif_style);
+    try ga.setScaleFactor(1.25);
     const before_w = ga.measureTextStyled("Burin 120fps", serif_style);
+    try std.testing.expectApproxEqAbs(w_at_1x, before_w, 0.01);
     var insts: [64]instance.Instance = @splat(.{});
     var cnt: u32 = 0;
     try ga.emitTextStyled(&insts, &cnt, "Burin 120fps", 0, 0, serif_style, null);

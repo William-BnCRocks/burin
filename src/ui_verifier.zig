@@ -376,7 +376,7 @@ fn computeViewportCoverage(instances: []const instance.Instance, viewport_w: f32
                             cell_hit = false;
                         } else if ((inst.fill_rgba[3] > 0.05 and diff > 0.03) or
                             (inst.border_width > 0.1 and inst.border_rgba[3] > 0.05) or
-                            k == .glyph or k == .image)
+                            ((k == .glyph or k == .image) and inst.fill_rgba[3] > 0.05))
                         {
                             cell_hit = true;
                         }

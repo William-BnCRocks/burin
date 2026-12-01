@@ -619,10 +619,10 @@ pub const LayoutArena = struct {
         for (order) |idx| {
             const node = &self.nodes[idx];
             if (!node.has_laid_out) {
-                node.anim_x.snap(node.target_rect[0]);
-                node.anim_y.snap(node.target_rect[1]);
-                node.anim_w.snap(node.target_rect[2]);
-                node.anim_h.snap(node.target_rect[3]);
+                if ((node.client_geom_mask & (1 << 0)) == 0) node.anim_x.snap(node.target_rect[0]);
+                if ((node.client_geom_mask & (1 << 1)) == 0) node.anim_y.snap(node.target_rect[1]);
+                if ((node.client_geom_mask & (1 << 2)) == 0) node.anim_w.snap(node.target_rect[2]);
+                if ((node.client_geom_mask & (1 << 3)) == 0) node.anim_h.snap(node.target_rect[3]);
                 node.has_laid_out = true;
             } else {
                 if ((node.client_geom_mask & (1 << 0)) == 0) node.anim_x.retarget(node.target_rect[0], .SNAPPY);

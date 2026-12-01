@@ -186,26 +186,58 @@ pub const ImageAtlas = struct {
         if (self.lookupByHashAndSize(hash, width, height)) |existing| return existing;
         if (self.entry_count >= MAX_IMAGES) return error.ImageAtlasEntriesFull;
 
-        if (self.shelf_x + width + IMG_PADDING > IMG_ATLAS_W) {
-            self.shelf_x = IMG_PADDING;
-            self.shelf_y += self.shelf_h + IMG_PADDING;
-            self.shelf_h = 0;
+        var cur_x = self.shelf_x;
+        var cur_y = self.shelf_y;
+        var cur_h = self.shelf_h;
+        if (cur_x + width + IMG_PADDING > IMG_ATLAS_W) {
+            cur_x = IMG_PADDING;
+            cur_y += cur_h + IMG_PADDING;
+            cur_h = 0;
         }
-        if (self.shelf_y + height + IMG_PADDING > IMG_ATLAS_H) {
+        if (cur_y + height + IMG_PADDING > IMG_ATLAS_H) {
             return error.ImageAtlasPixelsFull;
         }
 
-        const ax = self.shelf_x;
-        const ay = self.shelf_y;
-        self.shelf_x += width + IMG_PADDING;
-        if (height > self.shelf_h) self.shelf_h = height;
+        const ax = cur_x;
+        const ay = cur_y;
+        self.shelf_x = cur_x + width + IMG_PADDING;
+        self.shelf_y = cur_y;
+        self.shelf_h = if (height > cur_h) height else cur_h;
 
+        const row_bytes: usize = @as(usize, width) * 4;
         var row: u32 = 0;
         while (row < height) : (row += 1) {
             const dst_off: usize = (@as(usize, ay + row) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
             const src_off: usize = @as(usize, row) * @as(usize, width) * 4;
-            const row_bytes: usize = @as(usize, width) * 4;
             @memcpy(self.pixels[dst_off..][0..row_bytes], rgba[src_off..][0..row_bytes]);
+        }
+
+        // Extrude 1px border texels into the padding gutter to prevent bilinear edge bleed.
+        if (ay > 0) {
+            const top_src: usize = (@as(usize, ay) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
+            const top_dst: usize = (@as(usize, ay - 1) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
+            @memcpy(self.pixels[top_dst..][0..row_bytes], self.pixels[top_src..][0..row_bytes]);
+        }
+        if (ay + height < IMG_ATLAS_H) {
+            const bot_src: usize = (@as(usize, ay + height - 1) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
+            const bot_dst: usize = (@as(usize, ay + height) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
+            @memcpy(self.pixels[bot_dst..][0..row_bytes], self.pixels[bot_src..][0..row_bytes]);
+        }
+        const y_start: u32 = if (ay > 0) ay - 1 else ay;
+        const y_end: u32 = if (ay + height < IMG_ATLAS_H) ay + height + 1 else ay + height;
+        var gy: u32 = y_start;
+        while (gy < y_end) : (gy += 1) {
+            const row_base: usize = @as(usize, gy) * @as(usize, IMG_ATLAS_W);
+            if (ax > 0) {
+                const l_src = (row_base + @as(usize, ax)) * 4;
+                const l_dst = (row_base + @as(usize, ax - 1)) * 4;
+                @memcpy(self.pixels[l_dst..][0..4], self.pixels[l_src..][0..4]);
+            }
+            if (ax + width < IMG_ATLAS_W) {
+                const r_src = (row_base + @as(usize, ax + width - 1)) * 4;
+                const r_dst = (row_base + @as(usize, ax + width)) * 4;
+                @memcpy(self.pixels[r_dst..][0..4], self.pixels[r_src..][0..4]);
+            }
         }
 
         const idx = self.entry_count;
@@ -282,4 +314,10 @@ test "image atlas deduplicates identical RGBA uploads and computes cover/contain
     const found_3x2 = ia.lookupByHash(e_3x2.content_hash) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 3), found_3x2.w);
     try std.testing.expectEqual(@as(u16, 2), found_3x2.h);
+
+    // Verify 1px border gutter extrusion (top, bottom, left, right, and corners) for e1 (0xAA).
+    const top_corner = (@as(usize, e1.y - 1) * @as(usize, IMG_ATLAS_W) + @as(usize, e1.x - 1)) * 4;
+    const bot_corner = (@as(usize, e1.y + e1.h) * @as(usize, IMG_ATLAS_W) + @as(usize, e1.x + e1.w)) * 4;
+    try std.testing.expectEqual(@as(u8, 0xAA), ia.pixels[top_corner]);
+    try std.testing.expectEqual(@as(u8, 0xAA), ia.pixels[bot_corner]);
 }

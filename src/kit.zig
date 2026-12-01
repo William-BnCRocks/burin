@@ -63,7 +63,7 @@ pub const LayoutFrame = struct {
 
 pub fn intersectRects(a: [4]f32, b: [4]f32) [4]f32 {
     const x0 = @max(a[0], b[0]);
-    const y0 = @max(a[1], b[1]);
+    const y0 = @min(a[1] + a[3], @max(a[1], b[1]));
     const x1 = @min(a[0] + a[2], b[0] + b[2]);
     const y1 = @min(a[1] + a[3], b[1] + b[3]);
     return .{ x0, y0, @max(0.0, x1 - x0), @max(0.0, y1 - y0) };
@@ -423,7 +423,12 @@ pub const DrawBuilder = struct {
                 if (lw > widest) widest = lw;
             }
             pos = best_end;
-            if (pos < text.len and (text[pos] == '\n' or text[pos] == ' ')) pos += 1;
+            if (pos < text.len and text[pos] == '\n') {
+                pos += 1;
+            } else if (pos < text.len and text[pos] == ' ') {
+                while (pos < text.len and text[pos] == ' ') pos += 1;
+                if (pos < text.len and text[pos] == '\n') pos += 1;
+            }
             cur_y += line_h;
             line_idx += 1;
         }

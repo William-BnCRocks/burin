@@ -36,6 +36,9 @@ pub const DamageTracker = struct {
     rects: [MAX_DAMAGE_RECTS]RectF = @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 }),
     count: u32 = 0,
     full_damage: bool = false,
+    has_atlas_baseline: bool = false,
+    last_glyph_atlas_gen: u32 = 0,
+    last_image_atlas_gen: u32 = 0,
 
     pub fn reset(self: *DamageTracker) void {
         self.count = 0;
@@ -100,6 +103,33 @@ pub const DamageTracker = struct {
         i = min_len;
         while (i < curr.len) : (i += 1) {
             self.addRect(instanceBounds(&curr[i]), viewport_w, viewport_h);
+        }
+    }
+
+    /// Computes damaged rects between previous and current draw lists, and also invalidates
+    /// `Kind.glyph` / `Kind.image` instances when the corresponding atlas generation changes.
+    pub fn diffInstancesWithAtlases(
+        self: *DamageTracker,
+        prev: []const instance.Instance,
+        curr: []const instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+        glyph_atlas_gen: u32,
+        image_atlas_gen: u32,
+    ) void {
+        self.diffInstances(prev, curr, viewport_w, viewport_h);
+        const glyph_changed = self.has_atlas_baseline and self.last_glyph_atlas_gen != glyph_atlas_gen;
+        const image_changed = self.has_atlas_baseline and self.last_image_atlas_gen != image_atlas_gen;
+        self.has_atlas_baseline = true;
+        self.last_glyph_atlas_gen = glyph_atlas_gen;
+        self.last_image_atlas_gen = image_atlas_gen;
+        if (glyph_changed or image_changed) {
+            for (curr) |*inst| {
+                const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+                if ((glyph_changed and k == .glyph) or (image_changed and k == .image)) {
+                    self.addRect(instanceBounds(inst), viewport_w, viewport_h);
+                }
+            }
         }
     }
 

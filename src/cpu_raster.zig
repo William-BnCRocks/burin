@@ -191,7 +191,16 @@ pub fn rasterizeTiledDamageWithAtlases(
     grid: *spatial_grid.SpatialGrid,
     damage: *const damage_mod.DamageTracker,
 ) u32 {
-    if (damage.count == 0 and !damage.full_damage) return 0;
+    const cur_glyph_gen: u32 = if (glyph_atlas) |ga| ga.generation else 0;
+    const cur_image_gen: u32 = if (image_atlas) |ia| ia.generation else 0;
+    const glyph_gen_changed = grid.has_atlas_baseline and grid.last_glyph_atlas_gen != cur_glyph_gen;
+    const image_gen_changed = grid.has_atlas_baseline and grid.last_image_atlas_gen != cur_image_gen;
+    grid.has_atlas_baseline = true;
+    grid.last_glyph_atlas_gen = cur_glyph_gen;
+    grid.last_image_atlas_gen = cur_image_gen;
+
+    const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed;
+    if (damage.count == 0 and !force_full) return 0;
     if (@abs(fb.scale_factor - 1.0) > 1e-4) {
         rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
         return grid.cols * grid.rows;
@@ -222,7 +231,7 @@ pub fn rasterizeTiledDamageWithAtlases(
                 .h = tile_rect_h,
             };
 
-            var is_dirty = damage.full_damage;
+            var is_dirty = force_full;
             if (!is_dirty) {
                 var di: u32 = 0;
                 while (di < damage.count) : (di += 1) {
@@ -1322,5 +1331,23 @@ test "tiled damage rasterizer matches full-frame pixel parity for Kind.image wit
     dmg.markFull(64, 64);
     _ = rasterizeTiledDamageWithAtlases(&fb_tiled, &insts, theme.DARK.bg, null, ia, null, grid, &dmg);
 
+    try std.testing.expectEqualSlices(u8, &px_full, &px_tiled);
+
+    // Mutate ImageAtlas (new generation) with identical Instance[] bytes: tiled rasterizer must detect generation bump.
+    ia.reset();
+    var blue_tex: [4 * 4 * 4]u8 = undefined;
+    var bi: usize = 0;
+    while (bi < blue_tex.len) : (bi += 4) {
+        blue_tex[bi + 0] = 20;
+        blue_tex[bi + 1] = 80;
+        blue_tex[bi + 2] = 255;
+        blue_tex[bi + 3] = 255;
+    }
+    _ = try ia.uploadRgba(4, 4, &blue_tex);
+    dmg.diffInstances(&insts, &insts, 64, 64);
+    try std.testing.expectEqual(@as(u32, 0), dmg.count);
+    const redrawn = rasterizeTiledDamageWithAtlases(&fb_tiled, &insts, theme.DARK.bg, null, ia, null, grid, &dmg);
+    try std.testing.expect(redrawn > 0);
+    rasterizeWithAtlases(&fb_full, &insts, theme.DARK.bg, null, ia, null);
     try std.testing.expectEqualSlices(u8, &px_full, &px_tiled);
 }
