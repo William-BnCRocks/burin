@@ -50,6 +50,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     // 1. Initialize 4-pane DockTree:
@@ -102,14 +103,14 @@ pub fn main(init: std.process.Init) !void {
 
         // Ambient background glows.
         try ui.push(.{
-            .rect = .{ emitter_x, emitter_y, 240.0, 0.0 },
+            .rect = .{ emitter_x - 240.0, emitter_y - 240.0, 480.0, 480.0 },
             .fill_rgba = col(192, 132, 252, 55),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 160.0, 260.0, 220.0, 0.0 },
+            .rect = .{ 160.0 - 220.0, 260.0 - 220.0, 440.0, 440.0 },
             .fill_rgba = col(56, 189, 248, 45),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Top Header Bar.
@@ -206,8 +207,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 48) {
             try cwd.writeFile(io, .{ .sub_path = "demo/dock_particle_studio.png", .data = png_bytes });
-            var svg_buf: [65536]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/dock_particle_studio.svg", .data = sw.buffered() });
         }

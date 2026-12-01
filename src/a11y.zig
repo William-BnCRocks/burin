@@ -111,9 +111,11 @@ pub const A11ySnapshot = struct {
         n: *const A11ySnapshotNode,
         focused_id: u32,
         hrefs_opt: ?*const dom_patch.NodeHrefTable,
+        origin_x: f32,
+        origin_y: f32,
         writer: anytype,
     ) !void {
-        const r = n.rect;
+        const r = [4]f32{ n.rect[0] - origin_x, n.rect[1] - origin_y, n.rect[2], n.rect[3] };
         const tabindex: i32 = if (n.focusable) 0 else -1;
         const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
         const lbl = n.labelSlice();
@@ -242,13 +244,13 @@ pub const A11ySnapshot = struct {
                     if (child.role == .nav) continue;
                     if (!child.focusable and child.label_len == 0 and child.role == .container) continue;
                     if (self.enclosingNavId(child) == n.id) {
-                        try writeMirrorLeafOrGroup(child, focused_id, hrefs_opt, writer);
+                        try writeMirrorLeafOrGroup(child, focused_id, hrefs_opt, n.rect[0], n.rect[1], writer);
                     }
                 }
                 try writer.writeAll("</nav>");
             } else {
                 if (self.enclosingNavId(n) != 0) continue;
-                try writeMirrorLeafOrGroup(n, focused_id, hrefs_opt, writer);
+                try writeMirrorLeafOrGroup(n, focused_id, hrefs_opt, 0.0, 0.0, writer);
             }
         }
         try writer.writeAll("</div>");
@@ -338,4 +340,29 @@ test "a11y ARIA DOM mirror preserves input, link, heading, and nested navigation
     try std.testing.expect(std.mem.indexOf(u8, html, "href=\"#\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<h2 role=\"heading\" aria-level=\"2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<input type=\"text\" role=\"textbox\"") != null);
+}
+
+test "nested nav children use relative coordinates inside enclosing nav landmark" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(layout.LayoutArena);
+    defer gpa.destroy(arena);
+    arena.* = .{};
+
+    const snap = try gpa.create(A11ySnapshot);
+    defer gpa.destroy(snap);
+
+    _ = try arena.upsertNode(1, 0, .{ .fill_w = true, .fill_h = true }, "root");
+    _ = try arena.upsertNode(2, 1, .{ .position = .absolute, .pos_x = 20, .pos_y = 10, .width = 200, .height = 100, .role = .nav }, "Main Nav");
+    _ = try arena.upsertNode(3, 2, .{ .position = .absolute, .pos_x = 20, .pos_y = 50, .width = 80, .height = 24, .focusable = true, .role = .link }, "Docs");
+    arena.computeLayout(400, 300);
+    snap.capture(arena);
+
+    var html_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&html_buf);
+    try snap.writeAriaDomMirrorHtml(0, &fbs);
+    const html = fbs.buffered();
+    // Nav is at (20, 10) and link is at absolute (40, 60), so inside <nav> the link must be at left:20px;top:50px.
+    try std.testing.expect(std.mem.indexOf(u8, html, "<nav role=\"navigation\" data-node-id=\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "left:20px;top:10px") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<a role=\"link\" data-node-id=\"3\" tabindex=\"0\" style=\"position:absolute;left:20px;top:50px;width:80px;height:24px\">Docs</a>") != null);
 }

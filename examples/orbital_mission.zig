@@ -62,6 +62,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     var pf: burin.particles.ParticleField = .{ .drag = 1.6, .gravity_y = 0.0 };
@@ -105,14 +106,14 @@ pub fn main(init: std.process.Init) !void {
 
         // Planetary atmospheric bloom glow.
         try ui.push(.{
-            .rect = .{ cx, cy, 245.0, 0.0 },
+            .rect = .{ cx - 245.0, cy - 245.0, 490.0, 490.0 },
             .fill_rgba = col(30, 144, 255, 72),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ cx, cy, 130.0, 0.0 },
+            .rect = .{ cx - 130.0, cy - 130.0, 260.0, 260.0 },
             .fill_rgba = col(52, 211, 153, 46),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // 1. 3D Projected Rotating Wireframe Planet (Latitude & Longitude Geodesic).
@@ -143,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
                         .{ c_mint[0], c_mint[1], c_mint[2], depth_alpha }
                     else
                         .{ c_cyan[0], c_cyan[1], c_cyan[2], depth_alpha * 0.72 },
-                    .kind = @intFromEnum(Kind.segment),
+                    .kind = @backingInt(Kind.segment),
                 });
             }
         }
@@ -166,7 +167,7 @@ pub fn main(init: std.process.Init) !void {
                     .rect = .{ p0[0], p0[1], p1[0], p1[1] },
                     .radii = .{ 1.1, 0, 0, 0 },
                     .fill_rgba = .{ c_cyan[0], c_cyan[1], c_cyan[2], depth_alpha * 0.65 },
-                    .kind = @intFromEnum(Kind.segment),
+                    .kind = @backingInt(Kind.segment),
                 });
             }
         }
@@ -193,7 +194,7 @@ pub fn main(init: std.process.Init) !void {
                     .rect = .{ p0[0], p0[1], p1[0], p1[1] },
                     .radii = .{ 1.3, 0, 0, 0 },
                     .fill_rgba = .{ orb.col[0], orb.col[1], orb.col[2], alpha * 0.6 },
-                    .kind = @intFromEnum(Kind.segment),
+                    .kind = @backingInt(Kind.segment),
                 });
             }
 
@@ -205,9 +206,9 @@ pub fn main(init: std.process.Init) !void {
             _ = pf.spawnBurst(sp[0], sp[1], 1, 4.0, 18.0, 2.5, 0.65, &pal);
 
             try ui.push(.{
-                .rect = .{ sp[0], sp[1], 24.0, 0.0 },
+                .rect = .{ sp[0] - 24.0, sp[1] - 24.0, 48.0, 48.0 },
                 .fill_rgba = .{ orb.col[0], orb.col[1], orb.col[2], 0.55 },
-                .kind = @intFromEnum(Kind.glow),
+                .kind = @backingInt(Kind.glow),
             });
             try ui.push(.{
                 .rect = .{ sp[0] - 5.0, sp[1] - 5.0, 10.0, 10.0 },
@@ -225,13 +226,13 @@ pub fn main(init: std.process.Init) !void {
             .rect = .{ cx, cy, 178.0, 2.2 },
             .radii = .{ phase, 0.85, 0.0, 0.0 },
             .fill_rgba = .{ c_cyan[0], c_cyan[1], c_cyan[2], 0.55 },
-            .kind = @intFromEnum(Kind.arc),
+            .kind = @backingInt(Kind.arc),
         });
         try ui.push(.{
             .rect = .{ cx, cy, 178.0, 2.2 },
             .radii = .{ phase + std.math.pi, 0.85, 0.0, 0.0 },
             .fill_rgba = .{ c_cyan[0], c_cyan[1], c_cyan[2], 0.55 },
-            .kind = @intFromEnum(Kind.arc),
+            .kind = @backingInt(Kind.arc),
         });
 
         // 3. Translucent Liquid-Glass Aerospace HUD Wings (`backdrop_blur` over live 3D orbits!).
@@ -259,7 +260,7 @@ pub fn main(init: std.process.Init) !void {
             .rect = .{ hx0, hy0, hx1, hy1 },
             .radii = .{ 2.2, 0, 0, 0 },
             .fill_rgba = c_mint,
-            .kind = @intFromEnum(Kind.segment),
+            .kind = @backingInt(Kind.segment),
         });
         try ga.emitText(curr_buf, &ui.len, "APOGEE   418.4 KM", 36, 272, 11, c_cyan, null);
         try ga.emitText(curr_buf, &ui.len, "PERIGEE  409.2 KM", 36, 296, 11, c_mint, null);
@@ -309,8 +310,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 48) {
             try cwd.writeFile(io, .{ .sub_path = "demo/orbital_mission.png", .data = png_bytes });
-            var svg_buf: [131072]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/orbital_mission.svg", .data = sw.buffered() });
         }

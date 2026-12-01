@@ -293,7 +293,7 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 72) {
             try cwd.writeFile(io, .{ .sub_path = "demo/command_deck.png", .data = png_bytes });
-            const svg_buf = try gpa.alloc(u8, 524288);
+            const svg_buf = try gpa.alloc(u8, 262144);
             var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/command_deck.svg", .data = sw.buffered() });

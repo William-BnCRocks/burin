@@ -10,8 +10,6 @@ pub const ATLAS_H: u32 = 1024;
 pub const MAX_GLYPHS: u32 = 1024;
 pub const ATLAS_PADDING: u32 = 2;
 
-pub var last_active_atlas: ?*const GlyphAtlas = null;
-
 pub const FontWeight = ttf.FontWeight;
 
 /// Semantic font families for editorial headers, body UI sans, and fixed-width tabular data/code.
@@ -107,7 +105,6 @@ pub const GlyphAtlas = struct {
 
     /// Clears packed glyph bitmaps and lookup entries while keeping loaded `.ttf` faces and settings.
     pub fn clearShelf(self: *GlyphAtlas) void {
-        last_active_atlas = self;
         @memset(&self.pixels, 0);
         for (&self.entries) |*e| e.occupied = false;
         self.entry_count = 0;
@@ -188,7 +185,6 @@ pub const GlyphAtlas = struct {
         pixels_r8: []const u8,
         stride: u32,
     ) error{ InvalidGlyphParams, AtlasEntriesFull, AtlasPixelsFull }!*const GlyphEntry {
-        last_active_atlas = self;
         if (logical_px_height < 6 or width == 0 or height == 0 or width > 256 or height > 256) {
             return error.InvalidGlyphParams;
         }
@@ -566,7 +562,6 @@ pub const GlyphAtlas = struct {
         style: TextStyle,
         clip_rect: ?[4]f32,
     ) !void {
-        last_active_atlas = self;
         theme.assertValidColor(style.color);
         const eff_weight = effectiveWeight(style);
         const face_opt = self.facePtr(eff_weight);
@@ -599,7 +594,7 @@ pub const GlyphAtlas = struct {
             else
                 0.0;
             if (step.cp != ' ') {
-                var flags: u32 = 0;
+                var flags: u32 = instance.Instance.packGlyphCodepoint(step.cp);
                 var clip: [4]f32 = .{ 0, 0, 0, 0 };
                 if (clip_rect) |cr| {
                     flags |= instance.Instance.FLAG_CLIP_ENABLED;

@@ -52,6 +52,19 @@ pub const Instance = extern struct {
     pub const FLAG_GRADIENT: u32 = 1 << 1;
     pub const FLAG_SPECULAR_RIM: u32 = 1 << 2;
     pub const FLAG_ADDITIVE: u32 = 1 << 3;
+    /// Upper bits [8..28] of `flags` carry an optional 21-bit Unicode codepoint tag
+    /// on `.glyph` instances so vector/SVG exporters and diagnostics can identify text
+    /// without holding a live `GlyphAtlas` pointer.
+    pub const FLAG_GLYPH_CP_SHIFT: u5 = 8;
+    pub const FLAG_GLYPH_CP_MASK: u32 = 0x1FFFFF << FLAG_GLYPH_CP_SHIFT;
+
+    pub fn packGlyphCodepoint(cp: u21) u32 {
+        return (@as(u32, cp) << FLAG_GLYPH_CP_SHIFT) & FLAG_GLYPH_CP_MASK;
+    }
+
+    pub fn glyphCodepoint(self: *const Instance) u21 {
+        return @intCast((self.flags & FLAG_GLYPH_CP_MASK) >> FLAG_GLYPH_CP_SHIFT);
+    }
 
     pub fn isValid(self: *const Instance) bool {
         for (self.rect) |v| if (!std.math.isFinite(v)) return false;
