@@ -11,6 +11,10 @@ pub const A11ySnapshotNode = struct {
     label: [32]u8 = @splat(0),
     label_len: u8 = 0,
 
+    pub fn labelSlice(self: *const A11ySnapshotNode) []const u8 {
+        return self.label[0..self.label_len];
+    }
+
     pub fn eql(self: *const A11ySnapshotNode, other: *const A11ySnapshotNode) bool {
         if (self.id != other.id or self.role != other.role or
             self.focusable != other.focusable or self.checked != other.checked or
@@ -33,7 +37,7 @@ pub const A11yDiffSummary = struct {
 };
 
 /// Static-capacity accessibility tree snapshot and incremental diff engine
-/// for platform bridges (NSAccessibility, Windows UIA, Linux AT-SPI, Web DOM mirror).
+/// for platform bridges (NSAccessibility, Windows UIA, Linux AT-SPI, Web ARIA DOM mirror).
 pub const A11ySnapshot = struct {
     nodes: [layout.MAX_NODES]A11ySnapshotNode = @splat(.{}),
     count: u32 = 0,
@@ -83,9 +87,86 @@ pub const A11ySnapshot = struct {
         }
         return out;
     }
+
+    /// Writes a hidden, screen-reader and keyboard-focusable ARIA DOM mirror (`<div class="burin-aria-mirror">`)
+    /// with positioned `<button>`, `<input>`, and `role="..."` elements matching the canvas geometry.
+    pub fn writeAriaDomMirrorHtml(self: *const A11ySnapshot, focused_id: u32, writer: anytype) !void {
+        try writer.writeAll("<div class=\"burin-aria-mirror\" role=\"region\" aria-label=\"Application Canvas\">");
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            const n = &self.nodes[i];
+            if (!n.focusable and n.label_len == 0 and n.role == .container) continue;
+            const r = n.rect;
+            const tabindex: i32 = if (n.focusable) 0 else -1;
+            const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
+            const lbl = n.labelSlice();
+
+            switch (n.role) {
+                .button => {
+                    try writer.print(
+                        "<button type=\"button\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                        .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                    );
+                    try writeHtmlEscaped(writer, lbl);
+                    try writer.writeAll("</button>");
+                },
+                .switch_ctrl => {
+                    const checked_str = if (n.checked) "true" else "false";
+                    try writer.print(
+                        "<div role=\"switch\" aria-checked=\"{s}\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                        .{ checked_str, n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                    );
+                    try writeHtmlEscaped(writer, lbl);
+                    try writer.writeAll("</div>");
+                },
+                .text => {
+                    if (n.focusable) {
+                        try writer.print(
+                            "<input type=\"text\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} value=\"",
+                            .{ n.id, tabindex, focused_attr },
+                        );
+                        try writeHtmlEscaped(writer, lbl);
+                        try writer.print(
+                            "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\"/>",
+                            .{ r[0], r[1], r[2], r[3] },
+                        );
+                    } else {
+                        try writer.print(
+                            "<div role=\"note\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                            .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                        );
+                        try writeHtmlEscaped(writer, lbl);
+                        try writer.writeAll("</div>");
+                    }
+                },
+                else => {
+                    try writer.print(
+                        "<div role=\"group\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                        .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                    );
+                    try writeHtmlEscaped(writer, lbl);
+                    try writer.writeAll("</div>");
+                },
+            }
+        }
+        try writer.writeAll("</div>");
+    }
 };
 
-test "a11y snapshot detects added, updated, and removed nodes cleanly" {
+fn writeHtmlEscaped(writer: anytype, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '&' => try writer.writeAll("&amp;"),
+            '<' => try writer.writeAll("&lt;"),
+            '>' => try writer.writeAll("&gt;"),
+            '"' => try writer.writeAll("&quot;"),
+            '\'' => try writer.writeAll("&#39;"),
+            else => try writer.writeByte(c),
+        }
+    }
+}
+
+test "a11y snapshot detects added, updated, and removed nodes cleanly and emits ARIA DOM mirror HTML" {
     const gpa = std.testing.allocator;
     const arena = try gpa.create(layout.LayoutArena);
     defer gpa.destroy(arena);
@@ -97,12 +178,12 @@ test "a11y snapshot detects added, updated, and removed nodes cleanly" {
     defer gpa.destroy(s2);
 
     _ = try arena.upsertNode(1, 0, .{ .fill_w = true, .fill_h = true }, "root");
-    _ = try arena.upsertNode(2, 1, .{ .width = 80, .height = 30, .focusable = true }, "ok");
+    _ = try arena.upsertNode(2, 1, .{ .width = 80, .height = 30, .focusable = true, .role = .button }, "ok");
     arena.computeLayout(400, 300);
     s1.capture(arena);
 
-    _ = try arena.upsertNode(2, 1, .{ .width = 80, .height = 30, .focusable = true, .checked = true }, "ok");
-    _ = try arena.upsertNode(3, 1, .{ .width = 80, .height = 30, .focusable = true }, "cancel");
+    _ = try arena.upsertNode(2, 1, .{ .width = 80, .height = 30, .focusable = true, .checked = true, .role = .button }, "ok");
+    _ = try arena.upsertNode(3, 1, .{ .width = 80, .height = 30, .focusable = true, .role = .text }, "search");
     arena.computeLayout(400, 300);
     s2.capture(arena);
 
@@ -110,4 +191,11 @@ test "a11y snapshot detects added, updated, and removed nodes cleanly" {
     try std.testing.expectEqual(@as(u32, 1), d.added);
     try std.testing.expectEqual(@as(u32, 1), d.updated);
     try std.testing.expectEqual(@as(u32, 0), d.removed);
+
+    var html_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&html_buf);
+    try s2.writeAriaDomMirrorHtml(2, &fbs);
+    const html = fbs.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" data-node-id=\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<input type=\"text\" data-node-id=\"3\"") != null);
 }

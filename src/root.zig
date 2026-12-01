@@ -16,6 +16,7 @@ pub const ttf = @import("ttf.zig");
 pub const drag_drop = @import("drag_drop.zig");
 pub const atlas = @import("atlas.zig");
 pub const image_atlas = @import("image_atlas.zig");
+pub const icons = @import("icons.zig");
 pub const scroll = @import("scroll.zig");
 pub const input = @import("input.zig");
 pub const virtual_list = @import("virtual_list.zig");
@@ -68,6 +69,7 @@ test {
     _ = drag_drop;
     _ = atlas;
     _ = image_atlas;
+    _ = icons;
     _ = scroll;
     _ = input;
     _ = virtual_list;

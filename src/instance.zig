@@ -9,6 +9,7 @@ pub const Kind = enum(u32) {
     glow = 3,
     segment = 4,
     arc = 5,
+    image = 6,
 };
 
 /// 128-byte fixed-layout draw record shared verbatim between the deterministic CPU
@@ -19,27 +20,27 @@ pub const Instance = extern struct {
     /// For `arc`: [cx, cy, radius, thickness].
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     /// Per-corner radii: [top_left, top_right, bottom_right, bottom_left].
-    /// For `glyph`: [u0, v0, u1, v1] in atlas pixel coordinates.
+    /// For `glyph` and `image`: [u0, v0, u1, v1] in atlas pixel coordinates.
     /// For `arc`: [start_angle_rad, sweep_angle_rad, glow_radius, 0].
     radii: [4]f32 = .{ 0, 0, 0, 0 },
-    /// Primary fill color in straight RGBA [0.0, 1.0].
+    /// Primary fill color in straight RGBA [0.0, 1.0] (or tint multiplier for `image`).
     fill_rgba: [4]f32 = .{ 0, 0, 0, 0 },
-    /// Border color for `rect` / `backdrop_blur`, or secondary gradient color when FLAG_GRADIENT is set.
+    /// Border color for `rect` / `backdrop_blur` / `image`, or secondary gradient color when FLAG_GRADIENT is set.
     border_rgba: [4]f32 = .{ 0, 0, 0, 0 },
     /// Shadow color for `rect`, or glow/secondary tint for `segment` / `arc` / `backdrop_blur`.
     shadow_rgba: [4]f32 = .{ 0, 0, 0, 0 },
     /// Clip rectangle in device pixels: [x, y, width, height].
     clip_rect: [4]f32 = .{ 0, 0, 0, 0 },
-    /// Stroke width (rect/backdrop) or segment thickness (segment).
+    /// Stroke width (rect/backdrop/image) or segment thickness (segment).
     border_width: f32 = 0,
     /// Soft shadow blur radius (rect), backdrop blur radius (backdrop_blur), or glow spread (segment/glow).
     shadow_blur: f32 = 0,
-    /// Shadow X offset (rect) or gradient angle in radians (when FLAG_GRADIENT is set).
+    /// Shadow X offset (rect), gradient angle in radians (when FLAG_GRADIENT is set), or corner radius for `image`.
     shadow_offset_x: f32 = 0,
     /// Shadow Y offset (rect) or specular rim strength (when FLAG_SPECULAR_RIM is set).
     shadow_offset_y: f32 = 0,
     /// Primitive kind (Kind enum value).
-    kind: u32 = @intFromEnum(Kind.rect),
+    kind: u32 = @backingInt(Kind.rect),
     /// Bitflags.
     flags: u32 = 0,
     /// Stable retained node identifier for inspection and picking.
@@ -64,7 +65,7 @@ pub const Instance = extern struct {
         assert(std.math.isFinite(self.shadow_offset_x));
         assert(std.math.isFinite(self.shadow_offset_y));
         const k = std.enums.fromInt(Kind, self.kind) orelse unreachable;
-        if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow) {
+        if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow or k == .image) {
             assert(self.rect[2] >= 0.0);
             assert(self.rect[3] >= 0.0);
         }
@@ -97,7 +98,7 @@ test "instance layout is exactly 128 bytes across all primitive kinds" {
         .rect = .{ 10, 20, 100, 40 },
         .radii = .{ 8, 8, 8, 8 },
         .fill_rgba = .{ 0.2, 0.4, 0.8, 1.0 },
-        .kind = @intFromEnum(Kind.backdrop_blur),
+        .kind = @backingInt(Kind.backdrop_blur),
         .flags = Instance.FLAG_SPECULAR_RIM,
         .node_id = 7,
         .z_order = 1,
