@@ -119,10 +119,22 @@ pub const Kernel = struct {
                 };
                 const node = &self.arena.nodes[idx];
                 switch (field) {
-                    .pos_x => node.anim_x.retarget(s.target, cfg),
-                    .pos_y => node.anim_y.retarget(s.target, cfg),
-                    .width => node.anim_w.retarget(@max(0.0, s.target), cfg),
-                    .height => node.anim_h.retarget(@max(0.0, s.target), cfg),
+                    .pos_x => {
+                        node.client_geom_mask |= (1 << 0);
+                        node.anim_x.retarget(s.target, cfg);
+                    },
+                    .pos_y => {
+                        node.client_geom_mask |= (1 << 1);
+                        node.anim_y.retarget(s.target, cfg);
+                    },
+                    .width => {
+                        node.client_geom_mask |= (1 << 2);
+                        node.anim_w.retarget(@max(0.0, s.target), cfg);
+                    },
+                    .height => {
+                        node.client_geom_mask |= (1 << 3);
+                        node.anim_h.retarget(@max(0.0, s.target), cfg);
+                    },
                     .fill_r => node.anim_r.retarget(std.math.clamp(s.target, 0.0, 1.0), cfg),
                     .fill_g => node.anim_g.retarget(std.math.clamp(s.target, 0.0, 1.0), cfg),
                     .fill_b => node.anim_b.retarget(std.math.clamp(s.target, 0.0, 1.0), cfg),
@@ -218,7 +230,7 @@ pub const Kernel = struct {
                     .shadow_blur = node.style.shadow_blur,
                     .shadow_offset_x = 0.0,
                     .shadow_offset_y = node.style.shadow_offset_y,
-                    .kind = @intFromEnum(instance.Kind.rect),
+                    .kind = @backingInt(instance.Kind.rect),
                     .flags = if (node.has_clip) instance.Instance.FLAG_CLIP_ENABLED else 0,
                     .node_id = node.id,
                     .z_order = @intCast(z),
@@ -278,7 +290,7 @@ test "kernel processes command stream and steps springs deterministically" {
     const dark = theme.resolve(true);
 
     var cmd_root: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 1 },
         .payload = .{ .upsert_node = .{
             .node_id = 1,
             .parent_id = 0,
@@ -295,10 +307,10 @@ test "kernel processes command stream and steps springs deterministically" {
             .fill_rgba = dark.bg,
             .border_rgba = .{ 0, 0, 0, 0 },
             .shadow_rgba = .{ 0, 0, 0, 0 },
-            .dir = @intFromEnum(layout.LayoutDir.column),
-            .align_items = @intFromEnum(layout.Align.center),
-            .position_mode = @intFromEnum(layout.PositionMode.relative),
-            .role = @intFromEnum(layout.Role.container),
+            .dir = @backingInt(layout.LayoutDir.column),
+            .align_items = @backingInt(layout.Align.center),
+            .position_mode = @backingInt(layout.PositionMode.relative),
+            .role = @backingInt(layout.Role.container),
             .flags = protocol.Command.FLAG_FILL_W | protocol.Command.FLAG_FILL_H | protocol.Command.FLAG_JUSTIFY_CENTER,
             .label_len = 4,
             .label = "root\x00\x00\x00".*,
@@ -308,7 +320,7 @@ test "kernel processes command stream and steps springs deterministically" {
     try k.ingest(&cmd_root);
 
     var cmd_sw: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = 2 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 2 },
         .payload = .{ .upsert_node = .{
             .node_id = 2,
             .parent_id = 1,
@@ -325,10 +337,10 @@ test "kernel processes command stream and steps springs deterministically" {
             .fill_rgba = dark.control_off,
             .border_rgba = dark.border,
             .shadow_rgba = dark.shadow,
-            .dir = @intFromEnum(layout.LayoutDir.stack),
-            .align_items = @intFromEnum(layout.Align.start),
-            .position_mode = @intFromEnum(layout.PositionMode.relative),
-            .role = @intFromEnum(layout.Role.switch_ctrl),
+            .dir = @backingInt(layout.LayoutDir.stack),
+            .align_items = @backingInt(layout.Align.start),
+            .position_mode = @backingInt(layout.PositionMode.relative),
+            .role = @backingInt(layout.Role.switch_ctrl),
             .flags = protocol.Command.FLAG_FOCUSABLE,
             .label_len = 6,
             .label = "switch\x00".*,
@@ -344,10 +356,10 @@ test "kernel processes command stream and steps springs deterministically" {
 
     // Retarget fill_r via wire command and verify spring activates.
     var cmd_anim: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_spring_target), .seq = 3 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 3 },
         .payload = .{ .spring_target = .{
             .node_id = 2,
-            .field = @intFromEnum(protocol.SpringField.fill_r),
+            .field = @backingInt(protocol.SpringField.fill_r),
             .target = 0.9,
             .duration_s = 0.2,
             .bounce = 0.1,

@@ -159,6 +159,54 @@ static_assert(sizeof(BurinFrame) == 128, "BurinFrame must be 128 bytes");
 #endif
 
 /* =========================================================================
+ * 128-byte Binary DOM Patch Record (matches src/etch_dom_patch.zig)
+ * ========================================================================= */
+
+#define BURIN_DOM_PATCH_MAGIC          0xB0D7U
+#define BURIN_DOM_PATCH_BYTES          128U
+#define BURIN_DOM_PATCH_MAX_TEXT       92U
+
+#define BURIN_DOM_PATCH_FLAG_CHECKED   (1U << 0)
+#define BURIN_DOM_PATCH_FLAG_FOCUSABLE (1U << 1)
+#define BURIN_DOM_PATCH_FLAG_FOCUSED   (1U << 2)
+
+typedef enum BurinDomPatchOp {
+    BURIN_DOM_PATCH_OP_NOOP           = 0,
+    BURIN_DOM_PATCH_OP_SET_TEXT       = 1,
+    BURIN_DOM_PATCH_OP_SET_CHECKED    = 2,
+    BURIN_DOM_PATCH_OP_SET_FOCUS      = 3,
+    BURIN_DOM_PATCH_OP_SET_RECT       = 4,
+    BURIN_DOM_PATCH_OP_INSERT_NODE    = 5,
+    BURIN_DOM_PATCH_OP_REMOVE_NODE    = 6,
+    BURIN_DOM_PATCH_OP_SET_HREF       = 7,
+    BURIN_DOM_PATCH_OP_PUSH_ROUTE     = 8,
+    BURIN_DOM_PATCH_OP_REPLACE_ROUTE  = 9,
+    BURIN_DOM_PATCH_OP_MOUNT_ISLAND   = 10,
+    BURIN_DOM_PATCH_OP_RESYNC         = 11,
+    BURIN_DOM_PATCH_OP_REMOVE_SURFACE = 12
+} BurinDomPatchOp;
+
+typedef struct BurinDomPatch {
+    uint16_t magic;
+    uint8_t  op;
+    uint8_t  role;
+    uint32_t node_id;
+    uint32_t parent_id;
+    uint32_t surface_id;
+    float    rect[4];
+    uint8_t  flags;
+    uint8_t  text_len;
+    uint8_t  _pad[2];
+    uint8_t  text[BURIN_DOM_PATCH_MAX_TEXT];
+} BurinDomPatch;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BurinDomPatch) == 128, "BurinDomPatch must be 128 bytes");
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(BurinDomPatch) == 128, "BurinDomPatch must be 128 bytes");
+#endif
+
+/* =========================================================================
  * 128-byte GPU/CPU Draw Instance Record (matches src/instance.zig)
  * ========================================================================= */
 
@@ -336,6 +384,30 @@ uint32_t    burin_etch_semantic_json(EtchHandle *handle, uint8_t *out_buf, uint3
 /* Writes a semantic, accessible HTML5 pre-render of the Etch compositor tree into out_buf[0..out_cap].
  * Returns bytes written, or 0 on error. */
 uint32_t    burin_etch_semantic_html(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Drains up to (out_cap / 128) 128-byte binary BurinDomPatch frames into out_buf[0..out_cap].
+ * Returns total bytes written (always a multiple of 128).
+ * If a drained frame has op == BURIN_DOM_PATCH_OP_RESYNC (emitted after ring overflow,
+ * BURIN_OP_RESET_TREE, or BURIN_OP_REPLAY_SEEK), the host must re-synchronize its DOM tree
+ * from burin_etch_semantic_html() or burin_etch_semantic_json(). */
+uint32_t    burin_etch_drain_dom_patches(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Updates the deterministic URL route and emits a binary History patch.
+ * Routes are limited to BURIN_DOM_PATCH_MAX_TEXT (92) bytes and must begin with '/' (not '//').
+ * Returns 0 on success, -1 on null handle/ptr, -2 on invalid or overlong route path. */
+int32_t     burin_etch_navigate(EtchHandle *handle, const uint8_t *path_ptr, uint32_t path_len, uint8_t replace);
+
+/* Copies the current Etch URL route path into out_buf[0..out_cap]. Returns bytes written (0 on error). */
+uint32_t    burin_etch_route(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Associates a validated crawlable href URL with an existing Role.link node (must be upserted first)
+ * and emits a BURIN_DOM_PATCH_OP_SET_HREF patch.
+ * Hrefs are limited to BURIN_DOM_PATCH_MAX_TEXT (92) bytes and must begin with '/' (not '//'), '#',
+ * 'http://', or 'https://'.
+ * Returns 0 on success, -1 on null handle/ptr, -2 on invalid or overlong URL, -3 on table full,
+ * or -4 if node_id does not exist or does not have Role.link. */
+int32_t     burin_etch_set_node_href(EtchHandle *handle, uint32_t node_id, const uint8_t *href_ptr, uint32_t href_len);
+
 
 #ifdef __cplusplus
 }

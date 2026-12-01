@@ -34,6 +34,11 @@ pub const Role = enum(u8) {
     text = 3,
     badge = 4,
     panel = 5,
+    heading = 6,
+    nav = 7,
+    link = 8,
+    input = 9,
+    canvas_island = 10,
 
     pub fn name(self: Role) []const u8 {
         return switch (self) {
@@ -43,6 +48,11 @@ pub const Role = enum(u8) {
             .text => "text",
             .badge => "badge",
             .panel => "panel",
+            .heading => "heading",
+            .nav => "nav",
+            .link => "link",
+            .input => "input",
+            .canvas_island => "canvas_island",
         };
     }
 };
@@ -114,8 +124,10 @@ pub const Node = struct {
     anim_b: spring.SpringTrack = .{},
     anim_a: spring.SpringTrack = .{},
     has_laid_out: bool = false,
+    /// Bitmask of geometry tracks (bit 0=x, 1=y, 2=w, 3=h) controlled by client set_spring_target.
+    client_geom_mask: u8 = 0,
 
-    label: [32]u8 = @splat(0),
+    label: [64]u8 = @splat(0),
     label_len: u8 = 0,
 
     pub fn labelSlice(self: *const Node) []const u8 {
@@ -124,7 +136,10 @@ pub const Node = struct {
     }
 
     pub fn setLabel(self: *Node, text: []const u8) void {
-        const n: usize = @min(text.len, self.label.len);
+        var n: usize = @min(text.len, self.label.len);
+        if (text.len > self.label.len) {
+            while (n > 0 and (text[n] & 0xC0) == 0x80) : (n -= 1) {}
+        }
         @memcpy(self.label[0..n], text[0..n]);
         self.label_len = @intCast(n);
     }
@@ -170,6 +185,7 @@ pub const LayoutArena = struct {
             self.nodes[i].last_child = INVALID_INDEX;
             self.nodes[i].next_sibling = INVALID_INDEX;
             self.nodes[i].has_laid_out = false;
+            self.nodes[i].client_geom_mask = 0;
         }
         self.node_count = 0;
         self.root_idx = INVALID_INDEX;
@@ -278,6 +294,7 @@ pub const LayoutArena = struct {
                 self.linkToParent(existing_idx, parent_idx);
             }
             node.style = style;
+            node.client_geom_mask = 0;
             node.setLabel(label);
             // Smoothly retarget fill color if node already laid out.
             if (node.has_laid_out) {
@@ -360,6 +377,7 @@ pub const LayoutArena = struct {
                 self.nodes[cur].last_child = INVALID_INDEX;
                 self.nodes[cur].next_sibling = INVALID_INDEX;
                 self.nodes[cur].has_laid_out = false;
+                self.nodes[cur].client_geom_mask = 0;
                 assert(self.node_count > 0);
                 self.node_count -= 1;
             }
@@ -607,10 +625,10 @@ pub const LayoutArena = struct {
                 node.anim_h.snap(node.target_rect[3]);
                 node.has_laid_out = true;
             } else {
-                node.anim_x.retarget(node.target_rect[0], .SNAPPY);
-                node.anim_y.retarget(node.target_rect[1], .SNAPPY);
-                node.anim_w.retarget(node.target_rect[2], .SNAPPY);
-                node.anim_h.retarget(node.target_rect[3], .SNAPPY);
+                if ((node.client_geom_mask & (1 << 0)) == 0) node.anim_x.retarget(node.target_rect[0], .SNAPPY);
+                if ((node.client_geom_mask & (1 << 1)) == 0) node.anim_y.retarget(node.target_rect[1], .SNAPPY);
+                if ((node.client_geom_mask & (1 << 2)) == 0) node.anim_w.retarget(node.target_rect[2], .SNAPPY);
+                if ((node.client_geom_mask & (1 << 3)) == 0) node.anim_h.retarget(node.target_rect[3], .SNAPPY);
             }
         }
     }
