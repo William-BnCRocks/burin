@@ -30,6 +30,11 @@ pub const SpatialGrid = struct {
     viewport_h: u32 = 540,
     cols: u32 = GRID_COLS,
     rows: u32 = GRID_ROWS,
+    has_atlas_baseline: bool = false,
+    last_glyph_atlas_gen: u32 = 0,
+    last_image_atlas_gen: u32 = 0,
+    last_glyph_atlas_ptr: usize = 0,
+    last_image_atlas_ptr: usize = 0,
     cells: [MAX_CELLS]CellRange = @splat(.{}),
     counts: [MAX_CELLS]u16 = @splat(0),
     cursors: [MAX_CELLS]u32 = @splat(0),
@@ -188,7 +193,14 @@ pub const SpatialGrid = struct {
             i -= 1;
             const inst_idx = bucket[i];
             assert(inst_idx < instances.len);
-            const r = instances[inst_idx].rect;
+            const inst = &instances[inst_idx];
+            if (inst.clipEnabled()) {
+                const cr = inst.clip_rect;
+                if (px < cr[0] or px > cr[0] + cr[2] or py < cr[1] or py > cr[1] + cr[3]) {
+                    continue;
+                }
+            }
+            const r = inst.rect;
             if (px >= r[0] and px <= r[0] + r[2] and py >= r[1] and py <= r[1] + r[3]) {
                 return inst_idx;
             }
@@ -222,4 +234,20 @@ test "spatial grid two-pass prefix binning and reverse-painter hit test" {
 
     // Empty region returns null in O(1).
     try std.testing.expectEqual(@as(?u16, null), grid.hitTestTopmost(&insts, 850.0, 480.0));
+}
+
+test "spatial grid hitTestTopmost respects instance clip_rect" {
+    var insts: [2]Instance = @splat(.{});
+    insts[0] = .{ .node_id = 10, .rect = .{ 0, 0, 64, 64 }, .fill_rgba = .{ 1, 0, 0, 1 } };
+    insts[1] = .{
+        .node_id = 20,
+        .rect = .{ 0, 0, 64, 64 },
+        .clip_rect = .{ 0, 0, 8, 8 },
+        .flags = Instance.FLAG_CLIP_ENABLED,
+        .fill_rgba = .{ 0, 1, 0, 1 },
+    };
+    var grid = SpatialGrid.init(128, 128);
+    try grid.build(&insts);
+    try std.testing.expectEqual(@as(?u16, 1), grid.hitTestTopmost(&insts, 4.0, 4.0));
+    try std.testing.expectEqual(@as(?u16, 0), grid.hitTestTopmost(&insts, 24.0, 24.0));
 }

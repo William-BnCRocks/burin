@@ -423,7 +423,12 @@ pub const DrawBuilder = struct {
                 if (lw > widest) widest = lw;
             }
             pos = best_end;
-            if (pos < text.len and (text[pos] == '\n' or text[pos] == ' ')) pos += 1;
+            if (pos < text.len and text[pos] == '\n') {
+                pos += 1;
+            } else if (pos < text.len and text[pos] == ' ') {
+                while (pos < text.len and text[pos] == ' ') pos += 1;
+                if (pos < text.len and text[pos] == '\n') pos += 1;
+            }
             cur_y += line_h;
             line_idx += 1;
         }

@@ -196,7 +196,7 @@ pub const EtchHub = struct {
                     const sid = self.compositor.surfaces[i].surface_id;
                     var destroy_cmd: protocol.Command = .{
                         .header = .{
-                            .opcode = @intFromEnum(protocol.Opcode.destroy_surface),
+                            .opcode = @backingInt(protocol.Opcode.destroy_surface),
                             .seq = 0,
                         },
                         .payload = .{ .destroy_surface = .{ .surface_id = sid } },
@@ -301,11 +301,11 @@ pub const EtchHub = struct {
             if (self.clients[cidx].tx.available() < 1) return error.ClientQueueFull;
             var err_resp: protocol.Response = .{
                 .header = .{
-                    .kind = @intFromEnum(protocol.ResponseKind.err),
+                    .kind = @backingInt(protocol.ResponseKind.err),
                     .seq = cmd.header.seq,
                 },
                 .payload = .{ .err = .{
-                    .code = @intFromEnum(protocol.ErrorCode.out_of_range),
+                    .code = @backingInt(protocol.ErrorCode.out_of_range),
                     .detail_id = self.client_count,
                 } },
             };
@@ -321,6 +321,28 @@ pub const EtchHub = struct {
             else => 1,
         };
         if (self.clients[cidx].tx.available() < min_tx_slots) return error.ClientQueueFull;
+
+        // Reject create_surface if another live client already owns that surface_id.
+        if (opcode == .create_surface) {
+            const sid = cmd.payload.create_surface.surface_id;
+            const owner = self.ownerOfSurface(sid);
+            if (owner != 0 and owner != client_id) {
+                var err_resp: protocol.Response = .{
+                    .header = .{
+                        .kind = @backingInt(protocol.ResponseKind.err),
+                        .seq = cmd.header.seq,
+                    },
+                    .payload = .{ .err = .{
+                        .code = @backingInt(protocol.ErrorCode.invalid_frame),
+                        .detail_id = sid,
+                    } },
+                };
+                err_resp.finalize();
+                try self.clients[cidx].tx.push(err_resp);
+                self.clients[cidx].frames_in += 1;
+                return;
+            }
+        }
 
         // Pre-check cross-client target owner's TX ring before mutating compositor state.
         if (opcode == .forward_input) {
@@ -417,14 +439,14 @@ test "command log encodes and decodes binary wire streams with integrity checks"
     log.reset();
 
     var c1: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_viewport), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.set_viewport), .seq = 1 },
         .payload = .{ .viewport = .{ .width = 800, .height = 600, .scale_factor = 1.0 } },
     };
     c1.finalize();
     try log.record(c1);
 
     var c2: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.commit_frame), .seq = 2 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = 2 },
         .payload = .{ .commit = .{ .dt_ns = 8_333_333 } },
     };
     c2.finalize();
@@ -453,7 +475,7 @@ test "etch session streams fragmented remote byte chunks and drains verified res
     var title: [31]u8 = @splat(0);
     @memcpy(title[0..6], "remote");
     var c1: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
         .payload = .{ .create_surface = .{
             .surface_id = 7,
             .root_node_id = 70,
@@ -465,7 +487,7 @@ test "etch session streams fragmented remote byte chunks and drains verified res
     c1.finalize();
 
     var c2: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = 2 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = 2 },
         .payload = .{ .query_tree = .{ .surface_id = 7 } },
     };
     c2.finalize();
@@ -495,7 +517,7 @@ test "etch session streams fragmented remote byte chunks and drains verified res
         last_hash: u64 = 0,
         fn onResp(self: *@This(), r: *const protocol.Response) anyerror!void {
             self.count += 1;
-            if (r.header.kind == @intFromEnum(protocol.ResponseKind.ack)) {
+            if (r.header.kind == @backingInt(protocol.ResponseKind.ack)) {
                 self.last_hash = r.payload.ack.state_hash;
             }
         }
@@ -530,7 +552,7 @@ test "etch hub routes cross-client events to surface owners and cleans up on dis
     var title: [31]u8 = @splat(0);
     @memcpy(title[0..3], "app");
     var c_surf: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
         .payload = .{ .create_surface = .{
             .surface_id = 10,
             .root_node_id = 100,
@@ -549,10 +571,10 @@ test "etch hub routes cross-client events to surface owners and cleans up on dis
 
     // Agent client forwards a pointer click to surface 10.
     var c_fwd: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = 2 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 2 },
         .payload = .{ .forward_input = .{
             .surface_id = 10,
-            .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
             .x = 75.0,
             .y = 45.0,
         } },
@@ -565,7 +587,7 @@ test "etch hub routes cross-client events to surface owners and cleans up on dis
     const app_bytes = hub.drainClientBytes(app_client, &drain_buf);
     try std.testing.expectEqual(@as(usize, 128), app_bytes.len);
     const app_ev = try protocol.Response.fromBytes(@ptrCast(app_bytes[0..128]));
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.input_forwarded), app_ev.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), app_ev.header.kind);
     try std.testing.expectEqual(@as(f32, 25.0), app_ev.payload.input_forwarded.local_x);
     try std.testing.expectEqual(@as(f32, 20.0), app_ev.payload.input_forwarded.local_y);
 
@@ -573,11 +595,69 @@ test "etch hub routes cross-client events to surface owners and cleans up on dis
     const agent_bytes = hub.drainClientBytes(agent_client, &drain_buf);
     try std.testing.expectEqual(@as(usize, 128), agent_bytes.len);
     const agent_ack = try protocol.Response.fromBytes(@ptrCast(agent_bytes[0..128]));
-    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), agent_ack.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), agent_ack.header.kind);
 
     // App client disconnects -> surface 10 is automatically torn down (crash isolation).
     hub.disconnect(app_client);
     hub.assertInvariants();
     try std.testing.expectEqual(@as(u32, 1), hub.client_count);
     try std.testing.expectEqual(@as(u32, 0), comp.surface_count);
+}
+
+test "EtchHub rejects duplicate create_surface from a different client without deleting owner subtree" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(800, 600);
+
+    const hub = try gpa.create(EtchHub);
+    defer gpa.destroy(hub);
+    hub.* = EtchHub.init(comp);
+
+    const client_a = try hub.connect();
+    const client_b = try hub.connect();
+
+    var title: [31]u8 = @splat(0);
+    @memcpy(title[0..3], "app");
+    var c_surf_a: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 1,
+            .root_node_id = 10,
+            .bounds = .{ 0, 0, 400, 300 },
+            .title_len = 3,
+            .title = title,
+        } },
+    };
+    c_surf_a.finalize();
+    const bytes_a = c_surf_a.toBytes();
+    _ = try hub.feedClientBytes(client_a, &bytes_a);
+
+    var drain_buf: [1024]u8 = undefined;
+    _ = hub.drainClientBytes(client_a, &drain_buf);
+    try std.testing.expectEqual(client_a, hub.ownerOfSurface(1));
+    try std.testing.expect(comp.kernel.arena.findIndexById(10) != null);
+
+    // Client B attempts to hijack surface 1 with root 20 -> must receive ResponseKind.err and leave root 10 intact.
+    var c_surf_b: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 2 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 1,
+            .root_node_id = 20,
+            .bounds = .{ 0, 0, 400, 300 },
+            .title_len = 3,
+            .title = title,
+        } },
+    };
+    c_surf_b.finalize();
+    const bytes_b = c_surf_b.toBytes();
+    _ = try hub.feedClientBytes(client_b, &bytes_b);
+
+    const b_out = hub.drainClientBytes(client_b, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), b_out.len);
+    const b_resp = try protocol.Response.fromBytes(@ptrCast(b_out[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), b_resp.header.kind);
+    try std.testing.expectEqual(client_a, hub.ownerOfSurface(1));
+    try std.testing.expect(comp.kernel.arena.findIndexById(10) != null);
+    try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(20));
 }

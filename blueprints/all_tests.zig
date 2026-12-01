@@ -10,4 +10,6 @@ test {
     _ = @import("slider.zig");
     _ = @import("dropdown.zig");
     _ = @import("overlays.zig");
+    _ = @import("toggles.zig");
+    _ = @import("feedback.zig");
 }

@@ -5,7 +5,7 @@ const instance = @import("instance.zig");
 const theme = @import("theme.zig");
 
 pub const MAX_NODES: u32 = 1024;
-pub const MAX_DEPTH: u32 = 32;
+pub const MAX_DEPTH: u32 = MAX_NODES;
 pub const INVALID_INDEX: u32 = std.math.maxInt(u32);
 pub const ROOT_PARENT_ID: u32 = 0;
 
@@ -81,6 +81,22 @@ pub const NodeStyle = struct {
     clip_children: bool = false,
     focusable: bool = false,
     checked: bool = false,
+
+    pub fn isValid(self: *const NodeStyle) bool {
+        if (!std.math.isFinite(self.width) or self.width < 0.0) return false;
+        if (!std.math.isFinite(self.height) or self.height < 0.0) return false;
+        if (!std.math.isFinite(self.pos_x) or !std.math.isFinite(self.pos_y)) return false;
+        if (!std.math.isFinite(self.padding) or self.padding < 0.0) return false;
+        if (!std.math.isFinite(self.gap) or self.gap < 0.0) return false;
+        if (!std.math.isFinite(self.radius) or self.radius < 0.0) return false;
+        if (!std.math.isFinite(self.border_width) or self.border_width < 0.0) return false;
+        if (!std.math.isFinite(self.shadow_blur) or self.shadow_blur < 0.0) return false;
+        if (!std.math.isFinite(self.shadow_offset_y)) return false;
+        for (self.fill) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
+        for (self.border) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
+        for (self.shadow) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
+        return true;
+    }
 
     pub fn assertValid(self: *const NodeStyle) void {
         assert(std.math.isFinite(self.width) and self.width >= 0.0);
@@ -277,6 +293,7 @@ pub const LayoutArena = struct {
     ) !u32 {
         if (node_id == 0) return error.InvalidNodeId;
         if (node_id == parent_id) return error.CycleDetected;
+        if (!style.isValid()) return error.InvalidStyle;
         style.assertValid();
 
         const parent_idx: u32 = if (parent_id == ROOT_PARENT_ID)
@@ -287,6 +304,9 @@ pub const LayoutArena = struct {
         if (self.findIndexById(node_id)) |existing_idx| {
             const node = &self.nodes[existing_idx];
             if (node.parent_idx != parent_idx) {
+                if (parent_idx == INVALID_INDEX and self.root_idx != INVALID_INDEX and self.root_idx != existing_idx) {
+                    return error.RootAlreadyExists;
+                }
                 if (parent_idx != INVALID_INDEX and self.isDescendant(parent_idx, existing_idx)) {
                     return error.CycleDetected;
                 }
@@ -619,10 +639,10 @@ pub const LayoutArena = struct {
         for (order) |idx| {
             const node = &self.nodes[idx];
             if (!node.has_laid_out) {
-                node.anim_x.snap(node.target_rect[0]);
-                node.anim_y.snap(node.target_rect[1]);
-                node.anim_w.snap(node.target_rect[2]);
-                node.anim_h.snap(node.target_rect[3]);
+                if ((node.client_geom_mask & (1 << 0)) == 0) node.anim_x.snap(node.target_rect[0]);
+                if ((node.client_geom_mask & (1 << 1)) == 0) node.anim_y.snap(node.target_rect[1]);
+                if ((node.client_geom_mask & (1 << 2)) == 0) node.anim_w.snap(node.target_rect[2]);
+                if ((node.client_geom_mask & (1 << 3)) == 0) node.anim_h.snap(node.target_rect[3]);
                 node.has_laid_out = true;
             } else {
                 if ((node.client_geom_mask & (1 << 0)) == 0) node.anim_x.retarget(node.target_rect[0], .SNAPPY);
@@ -631,6 +651,29 @@ pub const LayoutArena = struct {
                 if ((node.client_geom_mask & (1 << 3)) == 0) node.anim_h.retarget(node.target_rect[3], .SNAPPY);
             }
         }
+    }
+
+    /// Computes the effective inherited clip rectangle for node `idx` from its ancestors' current presented bounds.
+    pub fn presentedClipRect(self: *const LayoutArena, idx: u32) ?[4]f32 {
+        assert(idx < MAX_NODES);
+        var has_clip = false;
+        var clip: [4]f32 = .{ 0, 0, 0, 0 };
+        var cur = self.nodes[idx].parent_idx;
+        var guard: u32 = 0;
+        while (cur != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
+            const p = &self.nodes[cur];
+            if (p.style.clip_children) {
+                const pr = p.presentedRect();
+                if (has_clip) {
+                    clip = intersectRect(clip, pr);
+                } else {
+                    clip = pr;
+                    has_clip = true;
+                }
+            }
+            cur = p.parent_idx;
+        }
+        return if (has_clip) clip else null;
     }
 
     /// Hit-tests a point in reverse paint order (topmost node first).
@@ -643,8 +686,7 @@ pub const LayoutArena = struct {
             const node = &self.nodes[idx];
             if (!node.alive) continue;
             const r = node.presentedRect();
-            if (node.has_clip) {
-                const c = node.clip_rect;
+            if (self.presentedClipRect(idx)) |c| {
                 if (px < c[0] or py < c[1] or px >= c[0] + c[2] or py >= c[1] + c[3]) {
                     continue;
                 }

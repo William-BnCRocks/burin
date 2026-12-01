@@ -36,6 +36,9 @@ pub const DamageTracker = struct {
     rects: [MAX_DAMAGE_RECTS]RectF = @splat(.{ .x = 0, .y = 0, .w = 0, .h = 0 }),
     count: u32 = 0,
     full_damage: bool = false,
+    has_atlas_baseline: bool = false,
+    last_glyph_atlas_gen: u32 = 0,
+    last_image_atlas_gen: u32 = 0,
 
     pub fn reset(self: *DamageTracker) void {
         self.count = 0;
@@ -103,6 +106,33 @@ pub const DamageTracker = struct {
         }
     }
 
+    /// Computes damaged rects between previous and current draw lists, and also invalidates
+    /// `Kind.glyph` / `Kind.image` instances when the corresponding atlas generation changes.
+    pub fn diffInstancesWithAtlases(
+        self: *DamageTracker,
+        prev: []const instance.Instance,
+        curr: []const instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+        glyph_atlas_gen: u32,
+        image_atlas_gen: u32,
+    ) void {
+        self.diffInstances(prev, curr, viewport_w, viewport_h);
+        const glyph_changed = self.has_atlas_baseline and self.last_glyph_atlas_gen != glyph_atlas_gen;
+        const image_changed = self.has_atlas_baseline and self.last_image_atlas_gen != image_atlas_gen;
+        self.has_atlas_baseline = true;
+        self.last_glyph_atlas_gen = glyph_atlas_gen;
+        self.last_image_atlas_gen = image_atlas_gen;
+        if (glyph_changed or image_changed) {
+            for (curr) |*inst| {
+                const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+                if ((glyph_changed and k == .glyph) or (image_changed and k == .image)) {
+                    self.addRect(instanceBounds(inst), viewport_w, viewport_h);
+                }
+            }
+        }
+    }
+
     pub fn damageRatio(self: *const DamageTracker, viewport_w: f32, viewport_h: f32) f32 {
         const vp_area = viewport_w * viewport_h;
         if (vp_area <= 0.0) return 0.0;
@@ -116,12 +146,27 @@ pub const DamageTracker = struct {
 };
 
 fn instanceBounds(inst: *const instance.Instance) RectF {
-    const pad = inst.shadow_blur * 2.5 + @max(@abs(inst.shadow_offset_x), @abs(inst.shadow_offset_y)) + 2.0;
-    return .{
-        .x = inst.rect[0] - pad,
-        .y = inst.rect[1] - pad,
-        .w = inst.rect[2] + pad * 2.0,
-        .h = inst.rect[3] + pad * 2.0,
+    const k = std.enums.fromInt(instance.Kind, inst.kind) orelse .rect;
+    const pad = inst.border_width + inst.shadow_blur * 2.5 + @max(@abs(inst.shadow_offset_x), @abs(inst.shadow_offset_y)) + 2.0;
+    return switch (k) {
+        .segment => blk: {
+            const seg_pad = @max(0.5, inst.border_width * 0.5) + inst.shadow_blur + 2.0;
+            const min_x = @min(inst.rect[0], inst.rect[2]) - seg_pad;
+            const min_y = @min(inst.rect[1], inst.rect[3]) - seg_pad;
+            const max_x = @max(inst.rect[0], inst.rect[2]) + seg_pad;
+            const max_y = @max(inst.rect[1], inst.rect[3]) + seg_pad;
+            break :blk .{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y };
+        },
+        .arc => blk: {
+            const r = inst.rect[2] + @max(0.5, inst.rect[3] * 0.5) + inst.radii[2] + pad;
+            break :blk .{ .x = inst.rect[0] - r, .y = inst.rect[1] - r, .w = r * 2.0, .h = r * 2.0 };
+        },
+        else => .{
+            .x = inst.rect[0] - pad,
+            .y = inst.rect[1] - pad,
+            .w = inst.rect[2] + pad * 2.0,
+            .h = inst.rect[3] + pad * 2.0,
+        },
     };
 }
 

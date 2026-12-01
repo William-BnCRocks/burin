@@ -232,6 +232,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(etch_demo);
 
+    const ssr_demo = b.addExecutable(.{
+        .name = "burin-ssr-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/etch_ssr_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(ssr_demo);
+
     const bench = b.addExecutable(.{
         .name = "burin-bench",
         .root_module = b.createModule(.{
