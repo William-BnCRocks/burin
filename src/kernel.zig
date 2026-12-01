@@ -263,11 +263,13 @@ pub const Kernel = struct {
             const r = node.presentedRect();
             if (i > 0) try writer.writeByte(',');
             try writer.print(
-                "{{\"id\":{d},\"role\":\"{s}\",\"label\":\"{s}\",\"focusable\":{},\"checked\":{},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                "{{\"id\":{d},\"role\":\"{s}\",\"label\":",
+                .{ node.id, node.style.role.name() },
+            );
+            try writeJsonString(writer, node.labelSlice());
+            try writer.print(
+                ",\"focusable\":{},\"checked\":{},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
                 .{
-                    node.id,
-                    node.style.role.name(),
-                    node.labelSlice(),
                     node.style.focusable,
                     node.style.checked,
                     r[0],
@@ -370,4 +372,70 @@ test "kernel processes command stream and steps springs deterministically" {
 
     const s2 = k.step(8_333_333);
     try std.testing.expect(s2.active_springs >= 1);
+}
+
+fn writeJsonString(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const ch = s[i];
+        switch (ch) {
+            '"' => {
+                try writer.writeAll("\\\"");
+                i += 1;
+            },
+            '\\' => {
+                try writer.writeAll("\\\\");
+                i += 1;
+            },
+            '\n' => {
+                try writer.writeAll("\\n");
+                i += 1;
+            },
+            '\r' => {
+                try writer.writeAll("\\r");
+                i += 1;
+            },
+            '\t' => {
+                try writer.writeAll("\\t");
+                i += 1;
+            },
+            else => {
+                if (ch < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{ch});
+                    i += 1;
+                } else if (ch < 0x80) {
+                    try writer.writeByte(ch);
+                    i += 1;
+                } else {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch 0;
+                    if (seq_len >= 2 and i + seq_len <= s.len and (std.unicode.utf8Decode(s[i .. i + seq_len]) catch null) != null) {
+                        try writer.writeAll(s[i .. i + seq_len]);
+                        i += seq_len;
+                    } else {
+                        try writer.writeAll("\\ufffd");
+                        i += 1;
+                    }
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
+
+test "kernel writeA11yJson escapes quotes, backslashes, newlines, and invalid UTF-8 cleanly" {
+    const gpa = std.testing.allocator;
+    const k = try gpa.create(Kernel);
+    defer gpa.destroy(k);
+    k.initInPlace(320, 200);
+
+    _ = try k.arena.upsertNode(1, 0, .{ .width = 320, .height = 200 }, "root \"quoted\" \\path\nline2");
+    _ = k.step(16_666_667);
+
+    var out_buf: [1024]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&out_buf);
+    try k.writeA11yJson(&fbs);
+    const json_slice = fbs.buffered();
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_slice, .{});
+    defer parsed.deinit();
 }

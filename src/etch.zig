@@ -525,6 +525,33 @@ pub const EtchCompositor = struct {
                 }
 
                 const is_new = !self.surfaces[slot].alive;
+                const prev_root_id: u32 = if (is_new) 0 else self.surfaces[slot].root_node_id;
+                if (!is_new and prev_root_id != 0 and prev_root_id != c.root_node_id) {
+                    // If the new root already exists inside the old root's subtree, reparent it to the stage root first.
+                    if (c.root_node_id != 0) {
+                        if (self.kernel.arena.findIndexById(c.root_node_id)) |new_idx| {
+                            const new_node = &self.kernel.arena.nodes[new_idx];
+                            var lbl_copy: [64]u8 = @splat(0);
+                            const l_len = new_node.label_len;
+                            @memcpy(lbl_copy[0..l_len], new_node.label[0..l_len]);
+                            _ = self.kernel.arena.upsertNode(
+                                c.root_node_id,
+                                COMPOSITOR_ROOT_NODE_ID,
+                                new_node.style,
+                                lbl_copy[0..l_len],
+                            ) catch {};
+                        }
+                    }
+                    _ = self.kernel.arena.removeSubtree(prev_root_id);
+                    self.pruneOrphanHrefs();
+                    if (emit_responses) {
+                        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.remove_node, prev_root_id, 0, c.surface_id, 0, 0, .{ 0, 0, 0, 0 }, ""));
+                    }
+                    if (self.focused_node != 0 and self.kernel.arena.findIndexById(self.focused_node) == null) {
+                        self.focused_node = c.root_node_id;
+                    }
+                    self.kernel.layout_dirty = true;
+                }
                 var z_val: i32 = c.z_layer;
                 if (z_val == 0) {
                     if (self.next_z_layer >= std.math.maxInt(i32) - 1) self.compactZLayers();
@@ -1830,18 +1857,46 @@ fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
 
 fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
     try writer.writeByte('"');
-    for (text) |ch| {
+    var i: usize = 0;
+    while (i < text.len) {
+        const ch = text[i];
         switch (ch) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
+            '"' => {
+                try writer.writeAll("\\\"");
+                i += 1;
+            },
+            '\\' => {
+                try writer.writeAll("\\\\");
+                i += 1;
+            },
+            '\n' => {
+                try writer.writeAll("\\n");
+                i += 1;
+            },
+            '\r' => {
+                try writer.writeAll("\\r");
+                i += 1;
+            },
+            '\t' => {
+                try writer.writeAll("\\t");
+                i += 1;
+            },
             else => {
                 if (ch < 0x20) {
                     try writer.print("\\u{x:0>4}", .{ch});
-                } else {
+                    i += 1;
+                } else if (ch < 0x80) {
                     try writer.writeByte(ch);
+                    i += 1;
+                } else {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch 0;
+                    if (seq_len >= 2 and i + seq_len <= text.len and (std.unicode.utf8Decode(text[i .. i + seq_len]) catch null) != null) {
+                        try writer.writeAll(text[i .. i + seq_len]);
+                        i += seq_len;
+                    } else {
+                        try writer.writeAll("\\ufffd");
+                        i += 1;
+                    }
                 }
             },
         }
@@ -2960,4 +3015,39 @@ test "etch web hardening: replay preserves route/href, subtree removal prunes hr
     step_cmd.finalize();
     _ = try comp_a.dispatch(&step_cmd);
     try std.testing.expect(comp_a.dom_patches.len() >= 1);
+}
+
+test "surface root replacement retires previous root subtree and leaves zero orphans on destroy_surface" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(400, 300);
+
+    var c1 = makeCreateSurface(1, 1, 10, "first");
+    c1.payload.create_surface.bounds = .{ 0, 0, 100, 100 };
+    c1.finalize();
+    _ = try comp.dispatch(&c1);
+    try std.testing.expect(comp.kernel.arena.findIndexById(10) != null);
+
+    var c2 = makeCreateSurface(2, 1, 20, "second");
+    c2.payload.create_surface.bounds = .{ 0, 0, 100, 100 };
+    c2.finalize();
+    _ = try comp.dispatch(&c2);
+    // Old root 10 must be retired immediately when surface 1 switches its root to 20.
+    try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(10));
+    try std.testing.expect(comp.kernel.arena.findIndexById(20) != null);
+    try std.testing.expectEqual(@as(?u32, 20), comp.kernel.arena.hitTest(2.0, 2.0));
+
+    var c3: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = 3 },
+        .payload = .{ .destroy_surface = .{ .surface_id = 1 } },
+    };
+    c3.finalize();
+    _ = try comp.dispatch(&c3);
+
+    try std.testing.expectEqual(@as(u32, 0), comp.surface_count);
+    try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(10));
+    try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(20));
+    try std.testing.expect(comp.kernel.arena.hitTest(2.0, 2.0) != @as(?u32, 100));
+    try std.testing.expect(comp.kernel.arena.hitTest(2.0, 2.0) != @as(?u32, 200));
 }
