@@ -34,6 +34,11 @@ pub const Role = enum(u8) {
     text = 3,
     badge = 4,
     panel = 5,
+    heading = 6,
+    nav = 7,
+    link = 8,
+    input = 9,
+    canvas_island = 10,
 
     pub fn name(self: Role) []const u8 {
         return switch (self) {
@@ -43,6 +48,11 @@ pub const Role = enum(u8) {
             .text => "text",
             .badge => "badge",
             .panel => "panel",
+            .heading => "heading",
+            .nav => "nav",
+            .link => "link",
+            .input => "input",
+            .canvas_island => "canvas_island",
         };
     }
 };
@@ -124,7 +134,10 @@ pub const Node = struct {
     }
 
     pub fn setLabel(self: *Node, text: []const u8) void {
-        const n: usize = @min(text.len, self.label.len);
+        var n: usize = @min(text.len, self.label.len);
+        if (text.len > self.label.len) {
+            while (n > 0 and (text[n] & 0xC0) == 0x80) : (n -= 1) {}
+        }
         @memcpy(self.label[0..n], text[0..n]);
         self.label_len = @intCast(n);
     }

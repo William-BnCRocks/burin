@@ -337,6 +337,22 @@ uint32_t    burin_etch_semantic_json(EtchHandle *handle, uint8_t *out_buf, uint3
  * Returns bytes written, or 0 on error. */
 uint32_t    burin_etch_semantic_html(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
 
+/* Drains up to (out_cap / 128) 128-byte binary DomPatch frames into out_buf[0..out_cap].
+ * Returns total bytes written (always a multiple of 128). */
+uint32_t    burin_etch_drain_dom_patches(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Updates the deterministic URL route and emits a binary History patch.
+ * Returns 0 on success, -1 on null handle, -2 on invalid route path. */
+int32_t     burin_etch_navigate(EtchHandle *handle, const uint8_t *path_ptr, uint32_t path_len, uint8_t replace);
+
+/* Copies the current Etch URL route path into out_buf[0..out_cap]. Returns bytes written (0 on error). */
+uint32_t    burin_etch_route(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Associates a validated crawlable href URL with a Role.link node and emits a set_href DOM patch.
+ * Returns 0 on success, -1 on null handle, -2 on invalid URL, -3 on table full. */
+int32_t     burin_etch_set_node_href(EtchHandle *handle, uint32_t node_id, const uint8_t *href_ptr, uint32_t href_len);
+
+
 #ifdef __cplusplus
 }
 #endif

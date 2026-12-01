@@ -370,6 +370,49 @@ pub export fn burin_etch_semantic_html(handle: ?*EtchHandle, out_buf: [*]u8, out
     return @intCast(w.pos);
 }
 
+/// Returns bytes written (multiple of 128).
+pub export fn burin_etch_drain_dom_patches(handle: ?*EtchHandle, out_buf: ?[*]u8, out_cap: u32) u32 {
+    const h = handle orelse return 0;
+    const dst = out_buf orelse return 0;
+    if (out_cap < 128) return 0;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    return @intCast(c.dom_patches.drainBytes(dst[0..out_cap]));
+}
+
+/// Returns 0 on success, -1 null handle/ptr, -2 invalid route.
+pub export fn burin_etch_navigate(handle: ?*EtchHandle, path_ptr: ?[*]const u8, path_len: u32, replace: u8) i32 {
+    const h = handle orelse return -1;
+    const ptr = path_ptr orelse return -1;
+    if (path_len == 0 or path_len > 128) return -2;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    c.navigate(ptr[0..path_len], replace != 0) catch return -2;
+    return 0;
+}
+
+/// Returns bytes written (0 on error).
+pub export fn burin_etch_route(handle: ?*EtchHandle, out_buf: ?[*]u8, out_cap: u32) u32 {
+    const h = handle orelse return 0;
+    const dst = out_buf orelse return 0;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    const route = c.route.pathSlice();
+    if (route.len > out_cap) return 0;
+    @memcpy(dst[0..route.len], route);
+    return @intCast(route.len);
+}
+
+/// Returns 0 on success, -1 null handle/ptr, -2 invalid URL, -3 table full.
+pub export fn burin_etch_set_node_href(handle: ?*EtchHandle, node_id: u32, href_ptr: ?[*]const u8, href_len: u32) i32 {
+    const h = handle orelse return -1;
+    const ptr = href_ptr orelse return -1;
+    if (href_len == 0 or href_len > 128) return -2;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    c.setNodeHref(node_id, ptr[0..href_len]) catch |err| return switch (err) {
+        error.InvalidUrl => -2,
+        error.TableFull => -3,
+    };
+    return 0;
+}
+
 test "c abi lifecycle ingests wire frame, steps, and rasterizes cleanly" {
     const h = burin_kernel_create(128, 96) orelse return error.TestUnexpectedResult;
     defer burin_kernel_destroy(h);
@@ -430,6 +473,21 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     try std.testing.expect(hn > 0);
     try std.testing.expect(std.mem.indexOf(u8, html_buf[0..hn], "<!DOCTYPE html>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html_buf[0..hn], "aria-label=\"main\"") != null);
+
+    const route_path = "/docs/overview";
+    try std.testing.expectEqual(@as(i32, 0), burin_etch_navigate(h, route_path.ptr, route_path.len, 0));
+    var rbuf: [64]u8 = undefined;
+    const rlen = burin_etch_route(h, &rbuf, rbuf.len);
+    try std.testing.expectEqualStrings(route_path, rbuf[0..rlen]);
+
+    const link_href = "/docs/api";
+    try std.testing.expectEqual(@as(i32, 0), burin_etch_set_node_href(h, 10, link_href.ptr, link_href.len));
+    const bad_href = "javascript:alert(1)";
+    try std.testing.expectEqual(@as(i32, -2), burin_etch_set_node_href(h, 10, bad_href.ptr, bad_href.len));
+
+    var pbuf: [512]u8 = undefined;
+    const pbytes = burin_etch_drain_dom_patches(h, &pbuf, pbuf.len);
+    try std.testing.expectEqual(@as(u32, 384), pbytes);
 }
 
 test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and rasterizes bgra" {
