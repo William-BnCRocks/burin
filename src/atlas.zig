@@ -217,7 +217,7 @@ pub const GlyphAtlas = struct {
             }
         }
 
-        if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
+        if (old_idx == null and self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
         var cur_x = self.shelf_x;
         var cur_y = self.shelf_y;
@@ -231,10 +231,7 @@ pub const GlyphAtlas = struct {
             return error.AtlasPixelsFull;
         }
 
-        // Capacity verified: now safely commit shelf cursor and retire any replaced entry.
-        if (old_idx) |oi| {
-            self.entries[oi].occupied = false;
-        }
+        // Capacity verified: now safely commit shelf cursor and reuse any replaced entry slot.
         const ax = cur_x;
         const ay = cur_y;
         self.shelf_x = cur_x + width + ATLAS_PADDING;
@@ -243,7 +240,11 @@ pub const GlyphAtlas = struct {
 
         copyR8Rect(&self.pixels, ATLAS_W, ax, ay, width, height, pixels_r8, stride);
 
-        const idx = self.entry_count;
+        const idx = if (old_idx) |oi| oi else blk: {
+            const fresh = self.entry_count;
+            self.entry_count += 1;
+            break :blk fresh;
+        };
         self.entries[idx] = .{
             .occupied = true,
             .key = key,
@@ -253,7 +254,6 @@ pub const GlyphAtlas = struct {
             .height = height,
             .advance = advance,
         };
-        self.entry_count += 1;
         self.generation = nextGeneration();
         return &self.entries[idx];
     }
@@ -808,4 +808,23 @@ test "measureTextStyled matches emitted advance for display_serif, fractional sc
     try ga.emitTextStyled(&insts, &cnt, "WW", 0, 0, mono_style, null);
     try std.testing.expectEqual(@as(u32, 2), cnt);
     try std.testing.expect(insts[0].rect[0] + insts[0].rect[2] <= insts[1].rect[0] + 0.01);
+}
+
+test "uploadGlyphR8 reuses entry slot across size changes past MAX_GLYPHS" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const bmp2 = [_]u8{ 255, 128 };
+    var step: u32 = 0;
+    while (step < MAX_GLYPHS + 16) : (step += 1) {
+        const w: u16 = if ((step & 1) == 0) 1 else 2;
+        _ = try ga.uploadGlyphR8('A', 12, .regular, w, 1, 7.0, bmp2[0..w], w);
+    }
+    try std.testing.expectEqual(@as(u32, 1), ga.entry_count);
+    const a_entry = ga.lookup(.{ .codepoint = 'A', .px_height = 12, .weight = .regular });
+    try std.testing.expect(a_entry != null);
+    _ = try ga.uploadGlyphR8('Z', 12, .regular, 1, 1, 7.0, bmp2[0..1], 1);
+    try std.testing.expectEqual(@as(u32, 2), ga.entry_count);
 }

@@ -336,10 +336,23 @@ pub fn sampleCompositedBg(
         if (px >= inst.rect[0] and px <= inst.rect[0] + inst.rect[2] and
             py >= inst.rect[1] and py <= inst.rect[1] + inst.rect[3])
         {
-            const a = inst.fill_rgba[3];
-            col[0] = inst.fill_rgba[0] * a + col[0] * (1.0 - a);
-            col[1] = inst.fill_rgba[1] * a + col[1] * (1.0 - a);
-            col[2] = inst.fill_rgba[2] * a + col[2] * (1.0 - a);
+            const fill = if (k == .rect and inst.gradientEnabled()) blk: {
+                const nx = (px - inst.rect[0]) / @max(1.0, inst.rect[2]);
+                const ny = (py - inst.rect[1]) / @max(1.0, inst.rect[3]);
+                const cos_a = @cos(inst.shadow_offset_x);
+                const sin_a = @sin(inst.shadow_offset_x);
+                const t = std.math.clamp((nx - 0.5) * cos_a + (ny - 0.5) * sin_a + 0.5, 0.0, 1.0);
+                break :blk theme.Color{
+                    inst.fill_rgba[0] + (inst.border_rgba[0] - inst.fill_rgba[0]) * t,
+                    inst.fill_rgba[1] + (inst.border_rgba[1] - inst.fill_rgba[1]) * t,
+                    inst.fill_rgba[2] + (inst.border_rgba[2] - inst.fill_rgba[2]) * t,
+                    inst.fill_rgba[3] + (inst.border_rgba[3] - inst.fill_rgba[3]) * t,
+                };
+            } else inst.fill_rgba;
+            const a = fill[3];
+            col[0] = fill[0] * a + col[0] * (1.0 - a);
+            col[1] = fill[1] * a + col[1] * (1.0 - a);
+            col[2] = fill[2] * a + col[2] * (1.0 - a);
         }
     }
     return col;
@@ -749,4 +762,24 @@ test "ui verifier randomized fuzz across all 5 overflow modes, nested clips, and
             cpu_raster.rasterizeWithAtlas(&fb, ui.slice(), dark.bg, ga, null);
         }
     }
+}
+
+test "ui_verifier flags low-contrast white text over white end of gradient rect" {
+    const insts = [_]instance.Instance{
+        .{
+            .rect = .{ 0, 0, 200, 40 },
+            .fill_rgba = .{ 0, 0, 0, 1 },
+            .border_rgba = .{ 1, 1, 1, 1 },
+            .shadow_offset_x = 0.0,
+            .flags = instance.Instance.FLAG_GRADIENT,
+            .kind = @backingInt(instance.Kind.rect),
+        },
+        .{
+            .rect = .{ 180, 10, 12, 16 },
+            .fill_rgba = .{ 1, 1, 1, 1 },
+            .kind = @backingInt(instance.Kind.glyph),
+        },
+    };
+    const rep = verifyInstances(&insts, 200, 40, .{ 0, 0, 0, 1 }, 4.5);
+    try std.testing.expect(rep.contrast_violations > 0);
 }

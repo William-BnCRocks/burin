@@ -146,12 +146,27 @@ pub const DamageTracker = struct {
 };
 
 fn instanceBounds(inst: *const instance.Instance) RectF {
-    const pad = inst.shadow_blur * 2.5 + @max(@abs(inst.shadow_offset_x), @abs(inst.shadow_offset_y)) + 2.0;
-    return .{
-        .x = inst.rect[0] - pad,
-        .y = inst.rect[1] - pad,
-        .w = inst.rect[2] + pad * 2.0,
-        .h = inst.rect[3] + pad * 2.0,
+    const k = std.enums.fromInt(instance.Kind, inst.kind) orelse .rect;
+    const pad = inst.border_width + inst.shadow_blur * 2.5 + @max(@abs(inst.shadow_offset_x), @abs(inst.shadow_offset_y)) + 2.0;
+    return switch (k) {
+        .segment => blk: {
+            const seg_pad = @max(0.5, inst.border_width * 0.5) + inst.shadow_blur + 2.0;
+            const min_x = @min(inst.rect[0], inst.rect[2]) - seg_pad;
+            const min_y = @min(inst.rect[1], inst.rect[3]) - seg_pad;
+            const max_x = @max(inst.rect[0], inst.rect[2]) + seg_pad;
+            const max_y = @max(inst.rect[1], inst.rect[3]) + seg_pad;
+            break :blk .{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y };
+        },
+        .arc => blk: {
+            const r = inst.rect[2] + @max(0.5, inst.rect[3] * 0.5) + inst.radii[2] + pad;
+            break :blk .{ .x = inst.rect[0] - r, .y = inst.rect[1] - r, .w = r * 2.0, .h = r * 2.0 };
+        },
+        else => .{
+            .x = inst.rect[0] - pad,
+            .y = inst.rect[1] - pad,
+            .w = inst.rect[2] + pad * 2.0,
+            .h = inst.rect[3] + pad * 2.0,
+        },
     };
 }
 
