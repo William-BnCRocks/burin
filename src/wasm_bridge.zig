@@ -247,7 +247,14 @@ pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 =
     \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
     \\        if (cov <= 0.001) discard;
     \\        vec4 col = v_fill_rgba;
-    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\        bool is_grad = (v_flags & 2u) != 0u;
+    \\        if (is_grad) {
+    \\            vec2 uv = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1.0));
+    \\            float ang = v_params.z;
+    \\            float gt = clamp((uv.x - 0.5) * cos(ang) + (uv.y - 0.5) * sin(ang) + 0.5, 0.0, 1.0);
+    \\            col = mix(v_fill_rgba, v_border_rgba, gt);
+    \\        }
+    \\        if (!is_grad && v_params.x > 0.01 && v_border_rgba.a > 0.01) {
     \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
     \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
     \\            col = mix(col, v_border_rgba, ring);
@@ -399,11 +406,17 @@ pub const WEBGPU_UBER_WGSL: []const u8 =
     \\    let cov = clamp(0.5 - sd, 0.0, 1.0);
     \\    if (cov <= 0.001) { discard; }
     \\    var col = inst.fill_rgba;
+    \\    let is_grad = (flags & 2u) != 0u;
     \\    if (kind == KIND_BACKDROP) {
     \\        let ty = clamp((in.pixel_pos.y - inst.rect.y) / max(inst.rect.w, 1.0), 0.0, 1.0);
     \\        col = mix(inst.fill_rgba, vec4<f32>(inst.fill_rgba.rgb * 0.92 + inst.shadow_rgba.rgb * 0.08, inst.fill_rgba.a), ty);
+    \\    } else if (is_grad) {
+    \\        let uv = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0));
+    \\        let ang = inst.params.z;
+    \\        let gt = clamp((uv.x - 0.5) * cos(ang) + (uv.y - 0.5) * sin(ang) + 0.5, 0.0, 1.0);
+    \\        col = mix(inst.fill_rgba, inst.border_rgba, gt);
     \\    }
-    \\    if (inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
+    \\    if ((!is_grad || kind == KIND_BACKDROP) && inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
     \\        let inner = clamp(0.5 - (sd + inst.params.x), 0.0, 1.0);
     \\        let ring = max(0.0, cov - inner) / max(cov, 1e-4);
     \\        col = mix(col, inst.border_rgba, ring);
@@ -806,7 +819,9 @@ test "wasm_bridge exports compact Instance[] stream, WebGL2/WebGPU shader source
     // Verify WebGL2 & WebGPU shader constants and atlas descriptor.
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_VERTEX_GLSL, "#version 300 es") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_FRAGMENT_GLSL, "u_image_atlas") != null);
+    try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_FRAGMENT_GLSL, "is_grad") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "struct Instance") != null);
+    try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "is_grad") != null);
     const ga_desc = describeGlyphAtlas(ga);
     try std.testing.expectEqual(@as(u32, 1024), ga_desc.width);
     try std.testing.expect(ga_desc.generation >= 1);

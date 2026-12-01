@@ -26,9 +26,7 @@ struct Instance {
     uint z_order;
 };
 
-constant uint KIND_RECT     = 0u;
 constant uint KIND_GLYPH    = 1u;
-constant uint KIND_BACKDROP = 2u;
 constant uint KIND_GLOW     = 3u;
 constant uint KIND_SEGMENT  = 4u;
 constant uint KIND_ARC      = 5u;
@@ -36,7 +34,6 @@ constant uint KIND_IMAGE    = 6u;
 
 constant uint FLAG_CLIP_ENABLED = 1u;
 constant uint FLAG_GRADIENT     = 2u;
-constant uint FLAG_SPECULAR_RIM = 4u;
 
 struct VsOut {
     float4 clip_pos [[position]];
@@ -150,6 +147,26 @@ fragment float4 fs_main(
         float r = max(0.5, inst.border_width * 0.5);
         float d = sd_segment(in.pixel_pos, inst.rect.xy, inst.rect.zw);
         float cov = clamp(0.5 + (r - d), 0.0, 1.0);
+        return float4(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    }
+
+    if (inst.kind == KIND_ARC) {
+        float radius = inst.rect.z;
+        float sweep = clamp(inst.radii.y, 0.0, 6.2831853);
+        if (radius <= 0.5 || sweep <= 0.001) { discard_fragment(); }
+        float2 d = in.pixel_pos - inst.rect.xy;
+        float half_t = max(0.5, inst.rect.w * 0.5);
+        float raw_rel = atan2(d.y, d.x) - inst.radii.x;
+        float rel = raw_rel - floor(raw_rel / 6.2831853) * 6.2831853;
+        float arc_d = abs(length(d) - radius);
+        if (rel > sweep) {
+            float2 c0 = float2(cos(inst.radii.x), sin(inst.radii.x)) * radius;
+            float end_a = inst.radii.x + sweep;
+            float2 c1 = float2(cos(end_a), sin(end_a)) * radius;
+            arc_d = min(length(d - c0), length(d - c1));
+        }
+        float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
+        if (cov <= 0.001) { discard_fragment(); }
         return float4(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
     }
 

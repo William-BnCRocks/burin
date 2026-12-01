@@ -46,9 +46,7 @@ struct GpuBandHeader {
 @group(0) @binding(5) var<storage, read> bezier_bands: array<GpuBandHeader>;
 @group(0) @binding(6) var image_atlas: texture_2d<f32>;
 
-const KIND_RECT: u32 = 0u;
 const KIND_GLYPH: u32 = 1u;
-const KIND_BACKDROP: u32 = 2u;
 const KIND_GLOW: u32 = 3u;
 const KIND_SEGMENT: u32 = 4u;
 const KIND_ARC: u32 = 5u;
@@ -57,7 +55,6 @@ const KIND_BEZIER_GLYPH: u32 = 7u;
 
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
-const FLAG_SPECULAR_RIM: u32 = 4u;
 const NUM_BANDS: u32 = 8u;
 
 struct VsOut {
@@ -243,6 +240,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let r = max(0.5, inst.border_width * 0.5);
         let d = sd_segment(in.pixel_pos, inst.rect.xy, inst.rect.zw);
         let cov = clamp(0.5 + (r - d), 0.0, 1.0);
+        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    }
+
+    if (inst.kind == KIND_ARC) {
+        let radius = inst.rect.z;
+        let sweep = clamp(inst.radii.y, 0.0, 6.2831853);
+        if (radius <= 0.5 || sweep <= 0.001) { discard; }
+        let d = in.pixel_pos - inst.rect.xy;
+        let half_t = max(0.5, inst.rect.w * 0.5);
+        let raw_rel = atan2(d.y, d.x) - inst.radii.x;
+        let rel = raw_rel - floor(raw_rel / 6.2831853) * 6.2831853;
+        var arc_d = abs(length(d) - radius);
+        if (rel > sweep) {
+            let c0 = vec2<f32>(cos(inst.radii.x), sin(inst.radii.x)) * radius;
+            let end_a = inst.radii.x + sweep;
+            let c1 = vec2<f32>(cos(end_a), sin(end_a)) * radius;
+            arc_d = min(length(d - c0), length(d - c1));
+        }
+        let cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
+        if (cov <= 0.001) { discard; }
         return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
     }
 
