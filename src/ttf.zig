@@ -153,6 +153,7 @@ pub const TtfLoadError = error{
 /// immediately after `loadFromSlice` returns.
 pub const TtfFace = struct {
     loaded: bool = false,
+    revision: u64 = 0,
     units_per_em: i16 = font_data.UNITS_PER_EM,
     ascender: i16 = font_data.ASCENDER,
     descender: i16 = font_data.DESCENDER,
@@ -367,6 +368,7 @@ pub const TtfFace = struct {
             @memcpy(self.kern_pairs[0..temp_kern_count], temp_kern[0..temp_kern_count]);
         }
         self.kern_count = temp_kern_count;
+        self.revision = if (self.revision == std.math.maxInt(u64)) 1 else self.revision + 1;
         self.loaded = true;
     }
 };
@@ -429,7 +431,7 @@ fn lookupCmapGlyphId(cmap: []const u8, cp: u21) u16 {
         const encoding_id = readU16Be(cmap, rec_off + 2) orelse break;
         const sub_off_u32 = readU32Be(cmap, rec_off + 4) orelse break;
         const sub_off: usize = @intCast(sub_off_u32);
-        if (sub_off + 2 > cmap.len) continue;
+        if (sub_off > cmap.len or cmap.len - sub_off < 2) continue;
         const fmt = readU16Be(cmap, sub_off) orelse continue;
 
         const is_unicode = (platform_id == 0) or (platform_id == 3 and (encoding_id == 1 or encoding_id == 10));
@@ -439,11 +441,23 @@ fn lookupCmapGlyphId(cmap: []const u8, cp: u21) u16 {
     }
 
     if (best_fmt12) |sub| {
-        const gid = lookupCmapFormat12(cmap[sub..], cp);
-        if (gid != 0) return gid;
+        if (cmap.len - sub >= 16) {
+            const decl_len = readU32Be(cmap, sub + 4) orelse 0;
+            const end_off = sub + @min(cmap.len - sub, @as(usize, decl_len));
+            if (end_off >= sub + 16) {
+                const gid = lookupCmapFormat12(cmap[sub..end_off], cp);
+                if (gid != 0) return gid;
+            }
+        }
     }
     if (best_fmt4) |sub| {
-        return lookupCmapFormat4(cmap[sub..], cp);
+        if (cmap.len - sub >= 14) {
+            const decl_len = readU16Be(cmap, sub + 2) orelse 0;
+            const end_off = sub + @min(cmap.len - sub, @as(usize, decl_len));
+            if (end_off >= sub + 14) {
+                return lookupCmapFormat4(cmap[sub..end_off], cp);
+            }
+        }
     }
     return 0;
 }
@@ -571,8 +585,8 @@ fn extractGlyphCurves(
         var pos: usize = 10;
         var comp_idx: usize = 0;
         while (comp_idx < MAX_COMPOUND_COMPONENTS) : (comp_idx += 1) {
-            const flags = readU16Be(g, pos) orelse break;
-            const comp_gid = readU16Be(g, pos + 2) orelse break;
+            const flags = readU16Be(g, pos) orelse return error.InvalidTableBounds;
+            const comp_gid = readU16Be(g, pos + 2) orelse return error.InvalidTableBounds;
             pos += 4;
 
             var arg1: i32 = 0;
@@ -580,11 +594,11 @@ fn extractGlyphCurves(
             const args_are_words = (flags & 0x0001) != 0;
             const args_are_xy = (flags & 0x0002) != 0;
             if (args_are_words) {
-                arg1 = readI16Be(g, pos) orelse break;
-                arg2 = readI16Be(g, pos + 2) orelse break;
+                arg1 = readI16Be(g, pos) orelse return error.InvalidTableBounds;
+                arg2 = readI16Be(g, pos + 2) orelse return error.InvalidTableBounds;
                 pos += 4;
             } else {
-                if (pos + 2 > g.len) break;
+                if (pos + 2 > g.len) return error.InvalidTableBounds;
                 arg1 = @as(i8, @bitCast(g[pos]));
                 arg2 = @as(i8, @bitCast(g[pos + 1]));
                 pos += 2;
@@ -598,7 +612,7 @@ fn extractGlyphCurves(
             } else if ((flags & 0x0080) != 0) {
                 pos += 8;
             }
-            if (pos > g.len) break;
+            if (pos > g.len) return error.InvalidTableBounds;
 
             if (args_are_xy and comp_gid < num_glyphs) {
                 var dummy: i16 = 0;
@@ -645,7 +659,7 @@ fn extractSimpleGlyph(
     var ci: usize = 0;
     while (ci < num_contours) : (ci += 1) {
         const ep = readU16Be(g, 10 + ci * 2) orelse return error.InvalidTableBounds;
-        if (@as(i32, ep) < prev_end) return error.InvalidTableBounds;
+        if (@as(i32, ep) <= prev_end) return error.InvalidTableBounds;
         end_pts[ci] = ep;
         prev_end = ep;
     }
@@ -1186,9 +1200,13 @@ pub const BandedGlyph = struct {
 /// Static-capacity cache of band-indexed TrueType glyphs for printable ASCII + common typographic punctuation.
 pub const BandedFontCache = struct {
     glyphs: [FACE_GLYPH_COUNT]BandedGlyph = @splat(.{}),
+    bound_face_ptr: usize = 0,
+    bound_face_rev: u64 = 0,
 
     pub fn reset(self: *BandedFontCache) void {
         for (&self.glyphs) |*g| g.ready = false;
+        self.bound_face_ptr = 0;
+        self.bound_face_rev = 0;
     }
 
     pub fn getOrBuild(self: *BandedFontCache, codepoint: u8) *const BandedGlyph {
@@ -1200,6 +1218,14 @@ pub const BandedFontCache = struct {
     }
 
     pub fn getOrBuildFromFaceCodepoint(self: *BandedFontCache, face_opt: ?*const TtfFace, codepoint: u21) *const BandedGlyph {
+        const use_face = face_opt != null and face_opt.?.loaded;
+        const fptr: usize = if (use_face) @intFromPtr(face_opt.?) else 0;
+        const frev: u64 = if (use_face) face_opt.?.revision else 0;
+        if (self.bound_face_ptr != fptr or self.bound_face_rev != frev) {
+            for (&self.glyphs) |*g| g.ready = false;
+            self.bound_face_ptr = fptr;
+            self.bound_face_rev = frev;
+        }
         const idx = codepointToFaceIndex(codepoint) orelse @as(usize, '?' - font_data.FIRST_CODEPOINT);
         if (!self.glyphs[idx].ready) {
             self.glyphs[idx].buildFromFaceCodepoint(face_opt, codepoint);
@@ -1271,7 +1297,7 @@ pub const BandedFontCache = struct {
         const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
         const em_per_px: f32 = 1.0 / scale;
         const asc_f: f32 = if (use_face)
-            @max(@as(f32, @floatFromInt(upem_i)) * 0.82, bg.y_max + em_per_px * 0.5)
+            @max(@as(f32, @floatFromInt(upem_i)) * 0.82, @as(f32, @floatFromInt(asc_i)))
         else
             @floatFromInt(asc_i);
         const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
