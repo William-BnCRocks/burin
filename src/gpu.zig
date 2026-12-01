@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const instance = @import("instance.zig");
 const atlas_mod = @import("atlas.zig");
+const image_atlas_mod = @import("image_atlas.zig");
 const cpu_raster = @import("cpu_raster.zig");
 const theme = @import("theme.zig");
 
@@ -47,6 +48,7 @@ pub const FrameUpload = struct {
     dirty_atlas_count: u32 = 0,
     clear_color: theme.Color = theme.DARK.bg,
     frame_index: u64 = 0,
+    image_atlas: ?*const image_atlas_mod.ImageAtlas = null,
 
     pub fn reset(self: *FrameUpload, width: u32, height: u32, clear: theme.Color, frame_index: u64) void {
         assert(width > 0 and height > 0);

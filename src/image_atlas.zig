@@ -163,13 +163,27 @@ pub const ImageAtlas = struct {
         return null;
     }
 
+    pub fn lookupByHashAndSize(self: *const ImageAtlas, hash: u64, width: u16, height: u16) ?*const ImageEntry {
+        var i: u32 = 0;
+        while (i < self.entry_count) : (i += 1) {
+            const e = &self.entries[i];
+            if (e.occupied and e.content_hash == hash and e.w == width and e.h == height) {
+                return e;
+            }
+        }
+        return null;
+    }
+
     pub fn uploadRgba(self: *ImageAtlas, width: u16, height: u16, rgba: []const u8) !*const ImageEntry {
         assert(width > 0 and height > 0);
+        if (@as(u32, width) + IMG_PADDING * 2 > IMG_ATLAS_W or @as(u32, height) + IMG_PADDING * 2 > IMG_ATLAS_H) {
+            return error.ImageTooLarge;
+        }
         const expected: usize = @as(usize, width) * @as(usize, height) * 4;
         assert(rgba.len >= expected);
 
         const hash = hashBytes(rgba[0..expected]);
-        if (self.lookupByHash(hash)) |existing| return existing;
+        if (self.lookupByHashAndSize(hash, width, height)) |existing| return existing;
         if (self.entry_count >= MAX_IMAGES) return error.ImageAtlasEntriesFull;
 
         if (self.shelf_x + width + IMG_PADDING > IMG_ATLAS_W) {

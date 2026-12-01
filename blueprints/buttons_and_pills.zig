@@ -56,7 +56,7 @@ pub fn autoButton(
     var content_x = x + pad_x;
     const content_y = y + (h - icon_s) * 0.5;
     if (icon_opt) |ic| {
-        try icons.emitIcon(ui.buf, &ui.len, ic, content_x, content_y, icon_s, style.color, ui.currentClip(), 0);
+        try icons.emitIcon(ui.buf, &ui.len, ic, content_x, content_y, icon_s, style.color, ui.currentClip(), node_id);
         content_x += icon_s + 6.0;
     }
     if (label.len > 0) {
@@ -104,7 +104,7 @@ pub fn statefulButton(
     var cx = x + @max(8.0, (w - total_w) * 0.5);
     const cy = y + (h - icon_s) * 0.5;
     if (icon_opt) |ic| {
-        try icons.emitIcon(ui.buf, &ui.len, ic, cx, cy, icon_s, fg, ui.currentClip(), 0);
+        try icons.emitIcon(ui.buf, &ui.len, ic, cx, cy, icon_s, fg, ui.currentClip(), node_id);
         cx += icon_s + 6.0;
     }
     if (label.len > 0 and w > 12.0) {

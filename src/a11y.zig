@@ -91,7 +91,7 @@ pub const A11ySnapshot = struct {
     /// Writes a hidden, screen-reader and keyboard-focusable ARIA DOM mirror (`<div class="burin-aria-mirror">`)
     /// with positioned `<button>`, `<input>`, and `role="..."` elements matching the canvas geometry.
     pub fn writeAriaDomMirrorHtml(self: *const A11ySnapshot, focused_id: u32, writer: anytype) !void {
-        try writer.writeAll("<div class=\"burin-aria-mirror\" role=\"region\" aria-label=\"Application Canvas\">");
+        try writer.writeAll("<div class=\"burin-aria-mirror\" role=\"region\" aria-label=\"Application Canvas\" style=\"position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap\">");
         var i: u32 = 0;
         while (i < self.count) : (i += 1) {
             const n = &self.nodes[i];
@@ -122,7 +122,7 @@ pub const A11ySnapshot = struct {
                 .text => {
                     if (n.focusable) {
                         try writer.print(
-                            "<input type=\"text\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} value=\"",
+                            "<input type=\"text\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
                             .{ n.id, tabindex, focused_attr },
                         );
                         try writeHtmlEscaped(writer, lbl);

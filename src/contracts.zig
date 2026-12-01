@@ -198,6 +198,7 @@ pub const DropdownContract = struct {
 
 /// Headless modal dialog focus-trap and Escape dismissal contract.
 pub const ModalContract = struct {
+    pub const SCRIM_NODE_ID: u32 = 0xFFFF_FFE0;
     open: bool = false,
     focusable_count: usize = 0,
     focused_slot: usize = 0,

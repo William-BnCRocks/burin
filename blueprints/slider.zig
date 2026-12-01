@@ -24,7 +24,7 @@ pub fn slider(
     const track_y = y + (h - track_h) * 0.5;
     try ui.rectId(x, track_y, w, track_h, ui.tokens.surface_elevated, ui.tokens.border, 1.0, 3.0, node_id);
     const fill_w = @max(track_h, w * v);
-    try ui.rect(x, track_y, fill_w, track_h, accent, .{ 0, 0, 0, 0 }, 0.0, 3.0);
+    try ui.rectId(x, track_y, fill_w, track_h, accent, .{ 0, 0, 0, 0 }, 0.0, 3.0, node_id);
 
     const knob_r: f32 = if (state.hovered or state.pressed) 8.0 else 7.0;
     const knob_x = std.math.clamp(x + w * v - knob_r, x, x + @max(0.0, w - knob_r * 2.0));

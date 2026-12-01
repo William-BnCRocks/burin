@@ -66,7 +66,7 @@ pub fn modalDialog(
     node_id: u32,
 ) !?[4]f32 {
     if (!contract.open) return null;
-    try ui.rect(0, 0, viewport_w, viewport_h, .{ 0.0, 0.0, 0.0, 0.55 }, .{ 0, 0, 0, 0 }, 0.0, 0.0);
+    try ui.rectId(0, 0, viewport_w, viewport_h, .{ 0.0, 0.0, 0.0, 0.55 }, .{ 0, 0, 0, 0 }, 0.0, 0.0, burin.contracts.ModalContract.SCRIM_NODE_ID);
     const dx = @max(12.0, (viewport_w - dialog_w) * 0.5);
     const dy = @max(12.0, (viewport_h - dialog_h) * 0.5);
     try ui.push(.{
@@ -104,6 +104,7 @@ test "blueprint overlays pass ui_verifier" {
     const body = (try modalDialog(&ui, 640, 480, 320, 180, "Export Project", &modal, 600)).?;
     try std.testing.expect(body[2] > 200.0 and body[3] > 100.0);
 
+    try std.testing.expectEqual(@as(?u32, burin.contracts.ModalContract.SCRIM_NODE_ID), burin.hit_test.hitTestWidgetId(ui.slice(), 5.0, 5.0));
     const rep = burin.ui_verifier.verifyInstances(ui.slice(), 640.0, 480.0, dark.bg, 4.5);
     try std.testing.expect(rep.ok());
 }

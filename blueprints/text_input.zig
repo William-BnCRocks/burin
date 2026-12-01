@@ -33,12 +33,17 @@ pub fn textInput(
     else
         [4]f32{ x + 4.0, y + 2.0, @max(0.0, w - 8.0), @max(0.0, h - 4.0) };
 
+    const visible_w = @max(1.0, w - pad_x * 2.0 - 4.0);
+    const cb = @min(caret_byte, text.len);
+    const caret_adv = if (text.len > 0) ui.atlas.measureWidthWeighted(text[0..cb], px_h, .regular) else 0.0;
+    const scroll_x = if (state.focused and caret_adv > visible_w) caret_adv - visible_w else 0.0;
+
     if (text.len > 0) {
         const s0 = @min(@min(sel_start, sel_end), text.len);
         const s1 = @min(@max(sel_start, sel_end), text.len);
         if (s1 > s0) {
-            const sx0 = x + pad_x + ui.atlas.measureWidthWeighted(text[0..s0], px_h, .regular);
-            const sx1 = x + pad_x + ui.atlas.measureWidthWeighted(text[0..s1], px_h, .regular);
+            const sx0 = x + pad_x + ui.atlas.measureWidthWeighted(text[0..s0], px_h, .regular) - scroll_x;
+            const sx1 = x + pad_x + ui.atlas.measureWidthWeighted(text[0..s1], px_h, .regular) - scroll_x;
             try ui.push(.{
                 .rect = .{ sx0, ty - 2.0, @max(2.0, sx1 - sx0), @as(f32, @floatFromInt(px_h)) + 4.0 },
                 .radii = .{ 3, 3, 3, 3 },
@@ -47,14 +52,13 @@ pub fn textInput(
                 .flags = burin.instance.Instance.FLAG_CLIP_ENABLED,
             });
         }
-        try ui.atlas.emitTextWeighted(ui.buf, &ui.len, text, x + pad_x, ty, px_h, .regular, ui.tokens.text_primary, inner_clip);
+        try ui.atlas.emitTextWeighted(ui.buf, &ui.len, text, x + pad_x - scroll_x, ty, px_h, .regular, ui.tokens.text_primary, inner_clip);
     } else if (placeholder.len > 0) {
         try ui.atlas.emitTextWeighted(ui.buf, &ui.len, placeholder, x + pad_x, ty, px_h, .regular, ui.tokens.text_muted, inner_clip);
     }
 
     if (state.focused and !state.disabled) {
-        const cb = @min(caret_byte, text.len);
-        const cx = x + pad_x + ui.atlas.measureWidthWeighted(text[0..cb], px_h, .regular);
+        const cx = x + pad_x + caret_adv - scroll_x;
         try ui.push(.{
             .rect = .{ cx, ty - 1.0, 1.8, @as(f32, @floatFromInt(px_h)) + 2.0 },
             .fill_rgba = ui.tokens.accent,

@@ -32,6 +32,7 @@ constant uint KIND_BACKDROP = 2u;
 constant uint KIND_GLOW     = 3u;
 constant uint KIND_SEGMENT  = 4u;
 constant uint KIND_ARC      = 5u;
+constant uint KIND_IMAGE    = 6u;
 
 constant uint FLAG_CLIP_ENABLED = 1u;
 constant uint FLAG_GRADIENT     = 2u;
@@ -93,6 +94,7 @@ fragment float4 fs_main(
     constant ViewportUniform& viewport [[buffer(0)]],
     device const Instance* instances [[buffer(1)]],
     texture2d<float> glyph_atlas [[texture(0)]],
+    texture2d<float> image_atlas [[texture(1)]],
     sampler glyph_sampler [[sampler(0)]]
 ) {
     Instance inst = instances[in.inst_idx];
@@ -110,6 +112,25 @@ fragment float4 fs_main(
         float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / viewport.atlas_size;
         float cov = glyph_atlas.sample(glyph_sampler, uv).r;
         return float4(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    }
+
+    if (inst.kind == KIND_IMAGE) {
+        float2 half = inst.rect.zw * 0.5;
+        float2 center = inst.rect.xy + half;
+        float r = clamp(inst.shadow_offset_x, 0.0, min(half.x, half.y));
+        float sd = sd_rounded_box(in.pixel_pos - center, half, r);
+        float cov = clamp(0.5 - sd, 0.0, 1.0);
+        if (cov <= 0.001) { discard_fragment(); }
+        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0)), float2(0.0), float2(1.0));
+        float2 tex_dims = float2(image_atlas.get_width(), image_atlas.get_height());
+        float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, float2(1.0));
+        float4 col = image_atlas.sample(glyph_sampler, uv) * inst.fill_rgba;
+        if (inst.border_width > 0.01 && inst.border_rgba.a > 0.01) {
+            float inner = clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
+            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+            col = mix(col, inst.border_rgba, ring);
+        }
+        return float4(col.rgb, col.a * cov);
     }
 
     if (inst.kind == KIND_GLOW) {
