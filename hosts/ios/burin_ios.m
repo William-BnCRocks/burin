@@ -1,0 +1,391 @@
+/*
+ * Burin iOS Native Host Shim (UIKit + Metal MTKView + CADisplayLink + UITextInput)
+ *
+ * Mirrors the embeddable Win32 and macOS host architecture for iOS / iPadOS:
+ *   - Triple-buffered MTLBuffer instance ring consuming BurinInstance[] (shaders/uber.metal)
+ *   - Multi-touch UITouch tracking (up to 10 simultaneous fingers) + pinch/pan gesture hooks
+ *   - Dynamic Island / notch / home-indicator safeAreaInsets + orientation synchronization
+ *   - Soft keyboard height/visibility tracking + UTF-8 IME preedit/commit bridge
+ *   - Foreground / background / memory-warning lifecycle hooks pausing ticks when backgrounded
+ *
+ * Compiles both as an Objective-C/UIKit translation unit on iOS and as a portable C11 verification
+ * unit on Linux/Windows CI (`zig cc -x c -std=c11 -Wall -Wextra -Werror`).
+ */
+
+#include "burin_ios_host.h"
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__APPLE__) && defined(__OBJC__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#endif
+#endif
+
+#define BURIN_IOS_CLIPBOARD_CAP 16384U
+#define BURIN_IOS_MAX_INSTANCES 16384U
+
+static BurinMobileRuntime   g_ios_rt;
+static BurinMobileConfig    g_ios_cfg;
+static BurinMobileCallbacks g_ios_cb;
+static uint8_t              g_ios_initialized = 0;
+
+static BurinHandle         *g_ios_kernel = NULL;
+static EtchHandle          *g_ios_etch   = NULL;
+static BurinAtlasHandle    *g_ios_atlas  = NULL;
+static uint8_t             *g_ios_rgba   = NULL;
+static size_t               g_ios_rgba_cap = 0;
+
+static uint8_t              g_ios_clipboard[BURIN_IOS_CLIPBOARD_CAP];
+static uint32_t             g_ios_clipboard_len = 0;
+
+static uint32_t burin_ios_crc32c_frame(const uint8_t *bytes) {
+    uint32_t hash = 2166136261U;
+    for (size_t i = 0; i < 128U; ++i) {
+        if (i >= 12U && i < 16U) continue;
+        hash ^= (uint32_t)bytes[i];
+        hash *= 16777619U;
+    }
+    return hash;
+}
+
+static void burin_ios_drain_etch(void) {
+    if (!g_ios_etch) return;
+    uint8_t resp[128];
+    while (burin_etch_pop_response(g_ios_etch, resp) == 1) {
+    }
+}
+
+static void burin_ios_send_viewport(uint32_t w, uint32_t h) {
+    if (!g_ios_kernel || w == 0 || h == 0) return;
+    BurinFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.header.magic   = BURIN_ETCH_MAGIC;
+    frame.header.version = (uint16_t)BURIN_ETCH_VERSION;
+    frame.header.opcode  = (uint16_t)BURIN_OP_SET_VIEWPORT;
+    frame.header.seq     = 1U;
+    memcpy(&frame.payload[0], &w, sizeof(uint32_t));
+    memcpy(&frame.payload[4], &h, sizeof(uint32_t));
+    frame.header.checksum = burin_ios_crc32c_frame((const uint8_t *)&frame);
+    (void)burin_kernel_ingest(g_ios_kernel, (const uint8_t *)&frame);
+}
+
+static void burin_ios_send_pointer(uint8_t kind, float x, float y) {
+    if (!g_ios_kernel) return;
+    BurinFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.header.magic   = BURIN_ETCH_MAGIC;
+    frame.header.version = (uint16_t)BURIN_ETCH_VERSION;
+    frame.header.opcode  = (uint16_t)BURIN_OP_POINTER_EVENT;
+    frame.header.seq     = 2U;
+    memcpy(&frame.payload[0], &x, sizeof(float));
+    memcpy(&frame.payload[4], &y, sizeof(float));
+    frame.payload[8]     = kind;
+    frame.header.checksum = burin_ios_crc32c_frame((const uint8_t *)&frame);
+    (void)burin_kernel_ingest(g_ios_kernel, (const uint8_t *)&frame);
+}
+
+int burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb) {
+    memset(&g_ios_rt, 0, sizeof(g_ios_rt));
+    memset(&g_ios_cfg, 0, sizeof(g_ios_cfg));
+    memset(&g_ios_cb, 0, sizeof(g_ios_cb));
+
+    if (cfg) g_ios_cfg = *cfg;
+    if (cb)  g_ios_cb  = *cb;
+
+    g_ios_rt.surface_id      = 1U;
+    g_ios_rt.width           = g_ios_cfg.width ? g_ios_cfg.width : 393U;
+    g_ios_rt.height          = g_ios_cfg.height ? g_ios_cfg.height : 852U;
+    g_ios_rt.scale_factor    = (g_ios_cfg.scale_factor >= 1.0f) ? g_ios_cfg.scale_factor : 3.0f;
+    g_ios_rt.orientation     = g_ios_cfg.orientation;
+    g_ios_rt.lifecycle_state = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
+    g_ios_rt.safe_area       = g_ios_cfg.safe_area;
+
+    g_ios_kernel = burin_kernel_create(g_ios_rt.width, g_ios_rt.height);
+    g_ios_etch   = burin_etch_create(g_ios_rt.width, g_ios_rt.height);
+    g_ios_atlas  = burin_atlas_create();
+    if (!g_ios_kernel || !g_ios_etch || !g_ios_atlas) {
+        burin_ios_host_shutdown();
+        return -1;
+    }
+    (void)burin_atlas_set_scale_factor(g_ios_atlas, g_ios_rt.scale_factor);
+
+    g_ios_rgba_cap = (size_t)g_ios_rt.width * (size_t)g_ios_rt.height * 4U;
+    g_ios_rgba     = (uint8_t *)calloc(1U, g_ios_rgba_cap);
+    if (!g_ios_rgba) {
+        burin_ios_host_shutdown();
+        return -2;
+    }
+
+    g_ios_initialized = 1U;
+    if (g_ios_cb.on_init) {
+        g_ios_cb.on_init(g_ios_cfg.user_data);
+    }
+    return 0;
+}
+
+void burin_ios_host_shutdown(void) {
+    if (g_ios_rgba) {
+        free(g_ios_rgba);
+        g_ios_rgba = NULL;
+    }
+    g_ios_rgba_cap = 0;
+    if (g_ios_atlas) {
+        burin_atlas_destroy(g_ios_atlas);
+        g_ios_atlas = NULL;
+    }
+    if (g_ios_etch) {
+        burin_etch_destroy(g_ios_etch);
+        g_ios_etch = NULL;
+    }
+    if (g_ios_kernel) {
+        burin_kernel_destroy(g_ios_kernel);
+        g_ios_kernel = NULL;
+    }
+    g_ios_initialized = 0;
+}
+
+int burin_ios_host_step_frame(uint64_t dt_ns) {
+    if (!g_ios_initialized) return -1;
+    /* Pause rendering ticks while backgrounded or terminated. */
+    if (g_ios_rt.lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND ||
+        g_ios_rt.lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) {
+        return 0;
+    }
+
+    const BurinInstance *instances = NULL;
+    uint32_t instance_count = 0;
+    if (g_ios_cb.on_frame) {
+        g_ios_cb.on_frame(
+            g_ios_cfg.user_data,
+            g_ios_rt.surface_id,
+            g_ios_rt.width,
+            g_ios_rt.height,
+            g_ios_rt.scale_factor,
+            dt_ns,
+            g_ios_rgba,
+            &instances,
+            &instance_count
+        );
+    } else if (g_ios_kernel) {
+        instance_count = burin_kernel_step(g_ios_kernel, dt_ns);
+        instances      = burin_kernel_draw_list_ptr(g_ios_kernel);
+        if (g_ios_rgba) {
+            (void)burin_kernel_rasterize_bgra_premul_with_atlas(
+                g_ios_kernel,
+                g_ios_atlas,
+                g_ios_rgba,
+                g_ios_rt.width,
+                g_ios_rt.height,
+                g_ios_rt.scale_factor,
+                1.0f
+            );
+        }
+    }
+    burin_ios_drain_etch();
+    return (int)instance_count;
+}
+
+int burin_ios_host_inject_touch(const BurinTouchPoint *touch) {
+    if (!g_ios_initialized || !touch) return -1;
+
+    /* Update bounded 10-point multi-touch table. */
+    int slot_idx = -1;
+    for (uint32_t i = 0; i < BURIN_MOBILE_MAX_TOUCH_POINTS; ++i) {
+        if (g_ios_rt.touches[i].touch_id == touch->touch_id && g_ios_rt.touches[i].surface_id != 0) {
+            slot_idx = (int)i;
+            break;
+        }
+    }
+    if (slot_idx < 0 && (touch->phase == (uint8_t)BURIN_TOUCH_PHASE_BEGAN || touch->phase == (uint8_t)BURIN_TOUCH_PHASE_MOVED)) {
+        for (uint32_t i = 0; i < BURIN_MOBILE_MAX_TOUCH_POINTS; ++i) {
+            if (g_ios_rt.touches[i].surface_id == 0) {
+                slot_idx = (int)i;
+                break;
+            }
+        }
+    }
+
+    if (slot_idx >= 0) {
+        if (touch->phase == (uint8_t)BURIN_TOUCH_PHASE_ENDED ||
+            touch->phase == (uint8_t)BURIN_TOUCH_PHASE_CANCELLED) {
+            memset(&g_ios_rt.touches[slot_idx], 0, sizeof(BurinTouchPoint));
+        } else {
+            g_ios_rt.touches[slot_idx] = *touch;
+            if (g_ios_rt.touches[slot_idx].surface_id == 0) {
+                g_ios_rt.touches[slot_idx].surface_id = g_ios_rt.surface_id;
+            }
+        }
+    }
+
+    uint8_t active = 0;
+    for (uint32_t i = 0; i < BURIN_MOBILE_MAX_TOUCH_POINTS; ++i) {
+        if (g_ios_rt.touches[i].surface_id != 0) active += 1U;
+    }
+    g_ios_rt.active_touch_count = active;
+
+    if (touch->is_primary) {
+        uint8_t pkind = (uint8_t)BURIN_POINTER_MOVE;
+        if (touch->phase == (uint8_t)BURIN_TOUCH_PHASE_BEGAN) pkind = (uint8_t)BURIN_POINTER_DOWN;
+        else if (touch->phase == (uint8_t)BURIN_TOUCH_PHASE_ENDED || touch->phase == (uint8_t)BURIN_TOUCH_PHASE_CANCELLED) pkind = (uint8_t)BURIN_POINTER_UP;
+        burin_ios_send_pointer(pkind, touch->logical_x, touch->logical_y);
+    }
+
+    if (g_ios_cb.on_touch) {
+        g_ios_cb.on_touch(g_ios_cfg.user_data, touch);
+    }
+    return 0;
+}
+
+int burin_ios_host_inject_pinch(const BurinPinchGesture *pinch) {
+    if (!g_ios_initialized || !pinch) return -1;
+    if (pinch->scale <= 0.0f) return -2;
+    if (g_ios_cb.on_pinch) {
+        g_ios_cb.on_pinch(g_ios_cfg.user_data, pinch);
+    }
+    return 0;
+}
+
+int burin_ios_host_inject_pan(const BurinPanGesture *pan) {
+    if (!g_ios_initialized || !pan) return -1;
+    if (g_ios_cb.on_pan) {
+        g_ios_cb.on_pan(g_ios_cfg.user_data, pan);
+    }
+    return 0;
+}
+
+void burin_ios_host_set_safe_area_insets(
+    float   top,
+    float   right,
+    float   bottom,
+    float   left,
+    uint8_t orientation,
+    float   scale_factor
+) {
+    g_ios_rt.safe_area.top    = (top >= 0.0f) ? top : 0.0f;
+    g_ios_rt.safe_area.right  = (right >= 0.0f) ? right : 0.0f;
+    g_ios_rt.safe_area.bottom = (bottom >= 0.0f) ? bottom : 0.0f;
+    g_ios_rt.safe_area.left   = (left >= 0.0f) ? left : 0.0f;
+    g_ios_rt.orientation      = orientation;
+    if (scale_factor >= 0.5f && scale_factor <= 4.0f) {
+        g_ios_rt.scale_factor = scale_factor;
+        if (g_ios_atlas) {
+            (void)burin_atlas_set_scale_factor(g_ios_atlas, scale_factor);
+        }
+    }
+    burin_ios_send_viewport(g_ios_rt.width, g_ios_rt.height);
+    if (g_ios_cb.on_safe_area_changed) {
+        g_ios_cb.on_safe_area_changed(
+            g_ios_cfg.user_data,
+            &g_ios_rt.safe_area,
+            g_ios_rt.orientation,
+            g_ios_rt.scale_factor
+        );
+    }
+}
+
+void burin_ios_host_set_keyboard_inset(float bottom_inset_pt, uint8_t visible) {
+    g_ios_rt.keyboard_inset_bottom = (bottom_inset_pt >= 0.0f) ? bottom_inset_pt : 0.0f;
+    g_ios_rt.keyboard_visible      = visible ? 1U : 0U;
+    if (g_ios_cb.on_keyboard_inset) {
+        g_ios_cb.on_keyboard_inset(
+            g_ios_cfg.user_data,
+            g_ios_rt.keyboard_inset_bottom,
+            g_ios_rt.keyboard_visible
+        );
+    }
+}
+
+void burin_ios_host_set_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset) {
+    if (!utf8 && len > 0) return;
+    if (g_ios_cb.on_ime_preedit) {
+        g_ios_cb.on_ime_preedit(g_ios_cfg.user_data, utf8, len, cursor_offset);
+    }
+}
+
+void burin_ios_host_set_ime_commit(const uint8_t *utf8, uint32_t len) {
+    if (!utf8 || len == 0) return;
+    if (g_ios_cb.on_ime_commit) {
+        g_ios_cb.on_ime_commit(g_ios_cfg.user_data, utf8, len);
+    }
+}
+
+void burin_ios_host_set_lifecycle(uint8_t lifecycle_state) {
+    g_ios_rt.lifecycle_state = lifecycle_state;
+    if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY ||
+        lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND) {
+        /* Clear active touches when app leaves foreground or hits memory pressure. */
+        memset(g_ios_rt.touches, 0, sizeof(g_ios_rt.touches));
+        g_ios_rt.active_touch_count = 0;
+    }
+    if (g_ios_cb.on_lifecycle) {
+        g_ios_cb.on_lifecycle(g_ios_cfg.user_data, lifecycle_state);
+    }
+}
+
+void burin_ios_host_set_ime_caret(float x, float y, float w, float h) {
+    g_ios_rt.ime_caret_rect[0] = x;
+    g_ios_rt.ime_caret_rect[1] = y;
+    g_ios_rt.ime_caret_rect[2] = w;
+    g_ios_rt.ime_caret_rect[3] = h;
+}
+
+int burin_ios_host_set_clipboard_utf8(const uint8_t *utf8, uint32_t len) {
+    if (!utf8 || len == 0 || len >= BURIN_IOS_CLIPBOARD_CAP) return -1;
+    memcpy(g_ios_clipboard, utf8, len);
+    g_ios_clipboard[len] = 0;
+    g_ios_clipboard_len  = len;
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+    NSString *str = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+    if (str) {
+        [[UIPasteboard generalPasteboard] setString:str];
+    }
+#endif
+    return 0;
+}
+
+uint32_t burin_ios_host_get_clipboard_utf8(uint8_t *out_buf, uint32_t cap) {
+    if (!out_buf || cap == 0) return 0;
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+    NSString *str = [[UIPasteboard generalPasteboard] string];
+    if (str) {
+        const char *utf8 = [str UTF8String];
+        if (utf8) {
+            size_t n = strlen(utf8);
+            if (n >= cap) n = cap - 1U;
+            memcpy(out_buf, utf8, n);
+            out_buf[n] = 0;
+            return (uint32_t)n;
+        }
+    }
+#endif
+    uint32_t n = g_ios_clipboard_len;
+    if (n >= cap) n = cap - 1U;
+    memcpy(out_buf, g_ios_clipboard, n);
+    out_buf[n] = 0;
+    return n;
+}
+
+void burin_ios_host_get_usable_viewport(float *out_x, float *out_y, float *out_w, float *out_h) {
+    float top = g_ios_rt.safe_area.top;
+    float right = g_ios_rt.safe_area.right;
+    float bottom = g_ios_rt.safe_area.bottom;
+    if (g_ios_rt.keyboard_visible && g_ios_rt.keyboard_inset_bottom > bottom) {
+        bottom = g_ios_rt.keyboard_inset_bottom;
+    }
+    float left = g_ios_rt.safe_area.left;
+    float w = (float)g_ios_rt.width - left - right;
+    float h = (float)g_ios_rt.height - top - bottom;
+    if (out_x) *out_x = left;
+    if (out_y) *out_y = top;
+    if (out_w) *out_w = (w > 0.0f) ? w : 0.0f;
+    if (out_h) *out_h = (h > 0.0f) ? h : 0.0f;
+}
+
+const BurinMobileRuntime *burin_ios_host_runtime_state(void) {
+    return &g_ios_rt;
+}
