@@ -22,7 +22,7 @@ pub const DesktopEvent = union(enum) {
     key_chord: struct {
         mods: u8,
         key: platform.ShortcutKey,
-        clipboard_text: []const u8 = "",
+        clipboard_text: ?[]const u8 = null,
     },
     text_input: []const u8,
     ime_composition: []const u8,
@@ -245,7 +245,7 @@ pub const DesktopRuntime = struct {
                         .copy => try self.dispatch(k, .clipboard_copy),
                         .cut => try self.dispatch(k, .clipboard_cut),
                         .paste => {
-                            const src = if (kc.clipboard_text.len > 0) kc.clipboard_text else self.clipboardSlice();
+                            const src = kc.clipboard_text orelse self.clipboardSlice();
                             try self.dispatch(k, .{ .clipboard_paste = src });
                         },
                         .undo => try self.dispatch(k, .undo),

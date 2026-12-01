@@ -36,6 +36,7 @@ typedef struct {
     BurinWindowDelegate      *delegate;
     int                       is_focused;
     int                       using_solid_fallback;
+    int                       force_solid_fallback;
     float                     ime_caret_rect[3];
 } MacSurfaceSlot;
 
@@ -57,6 +58,7 @@ static id                        g_power_observer = nil;
 static MacHotkeySlot             g_hotkeys[16];
 static uint8_t                   g_ime_preedit[256];
 static size_t                    g_ime_preedit_len = 0;
+static int                       g_host_running = 0;
 
 /* Returns the largest prefix of `buf[0..len]` <= `max_bytes` that ends on a UTF-8 codepoint boundary. */
 static size_t utf8_safe_prefix_len(const uint8_t *buf, size_t len, size_t max_bytes) {
@@ -118,6 +120,24 @@ static int any_surface_alive(void) {
     return 0;
 }
 
+static void stop_app_if_no_surfaces_alive(void) {
+    if (g_host_running && !any_surface_alive()) {
+        [NSApp stop:nil];
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                           location:NSMakePoint(0, 0)
+                                      modifierFlags:0
+                                          timestamp:0
+                                       windowNumber:0
+                                            context:nil
+                                            subtype:0
+                                              data1:0
+                                              data2:0];
+        if (wake) {
+            [NSApp postEvent:wake atStart:YES];
+        }
+    }
+}
+
 static void clear_surface_slot(MacSurfaceSlot *slot, int close_window) {
     if (!slot) return;
     NSWindow *win = slot->window;
@@ -168,7 +188,7 @@ static void refresh_all_surface_backdrops(void) {
                 g_surfaces[i].cfg.backdrop_material,
                 g_surfaces[i].cfg.dark_mode,
                 g_surfaces[i].cfg.solid_tint_abgr,
-                0
+                g_surfaces[i].force_solid_fallback
             );
         }
     }
@@ -186,8 +206,8 @@ static int dispatch_matching_hotkey(NSEvent *event) {
         {
             if (g_callbacks.on_hotkey) {
                 g_callbacks.on_hotkey(g_user_data, g_hotkeys[i].id);
+                fired = 1;
             }
-            fired = 1;
         }
     }
     return fired;
@@ -287,7 +307,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         slot->cfg.backdrop_material,
         slot->cfg.dark_mode,
         slot->cfg.solid_tint_abgr,
-        0
+        slot->force_solid_fallback
     );
 }
 
@@ -304,7 +324,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         slot->cfg.backdrop_material,
         slot->cfg.dark_mode,
         slot->cfg.solid_tint_abgr,
-        0
+        slot->force_solid_fallback
     );
 }
 
@@ -314,25 +334,26 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     if (slot) {
         clear_surface_slot(slot, 0);
     }
-    if (!any_surface_alive()) {
-        [NSApp stop:nil];
-    }
+    stop_app_if_no_surfaces_alive();
 }
 @end
 
 @interface BurinMetalView : MTKView <MTKViewDelegate, NSTextInputClient> {
-    id<MTLBuffer> _instanceBufs[BURIN_MACOS_FRAME_RING];
-    uint32_t      _frameSlot;
-    uint8_t      *_cpuBgra;
-    size_t        _cpuBgraCap;
-    NSRange       _markedRange;
-    NSRange       _selectedRange;
+    id<MTLBuffer>    _instanceBufs[BURIN_MACOS_FRAME_RING];
+    uint32_t         _frameSlot;
+    uint8_t         *_cpuBgra;
+    size_t           _cpuBgraCap;
+    NSMutableString *_markedText;
+    NSRange          _markedRange;
+    NSRange          _selectedRange;
 }
 @property (nonatomic, assign) uint32_t surfaceId;
 @property (nonatomic, assign) BurinHandle *kernel;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
 @property (nonatomic, strong) id<MTLTexture> atlasTex;
+@property (nonatomic, strong) id<MTLTexture> imageTex;
+@property (nonatomic, strong) id<MTLTexture> cpuFrameTex;
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
 @end
 
@@ -351,6 +372,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     _frameSlot = 0;
     _cpuBgra = NULL;
     _cpuBgraCap = 0;
+    _markedText = [[NSMutableString alloc] init];
     _markedRange = NSMakeRange(NSNotFound, 0);
     _selectedRange = NSMakeRange(0, 0);
 
@@ -370,6 +392,12 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                                                                                      height:512
                                                                                   mipmapped:NO];
         self.atlasTex = [device newTextureWithDescriptor:td];
+
+        MTLTextureDescriptor *itd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                       width:512
+                                                                                      height:512
+                                                                                   mipmapped:NO];
+        self.imageTex = [device newTextureWithDescriptor:itd];
 
         MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
         sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -437,6 +465,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     MacSurfaceSlot *slot = find_surface_slot(self.surfaceId);
     int focused = slot ? slot->is_focused : 1;
     int low_power = burin_macos_is_low_power_mode_active();
+    int has_cpu_frame = 0;
 
     if (g_callbacks.on_frame) {
         size_t needed = (size_t)lw * (size_t)lh * 4U;
@@ -448,8 +477,25 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                 _cpuBgraCap = needed;
             }
         }
-        if (_cpuBgra) {
+        if (_cpuBgra && _cpuBgraCap >= needed) {
             g_callbacks.on_frame(g_user_data, self.surfaceId, _cpuBgra, lw, lh, scale, focused, low_power);
+            if (self.device) {
+                if (!self.cpuFrameTex || self.cpuFrameTex.width != lw || self.cpuFrameTex.height != lh) {
+                    MTLTextureDescriptor *ftd = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                     width:lw
+                                                    height:lh
+                                                 mipmapped:NO];
+                    self.cpuFrameTex = [self.device newTextureWithDescriptor:ftd];
+                }
+                if (self.cpuFrameTex) {
+                    [self.cpuFrameTex replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+                                        mipmapLevel:0
+                                          withBytes:_cpuBgra
+                                        bytesPerRow:(NSUInteger)lw * 4U];
+                    has_cpu_frame = 1;
+                }
+            }
         }
     }
 
@@ -462,30 +508,56 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     if (!rpd || !drawable) return;
 
     const BurinInstance *insts = burin_kernel_draw_list_ptr(self.kernel);
-    if (count > 4096) count = 4096;
+    uint32_t max_kernel_insts = has_cpu_frame ? 4095U : 4096U;
+    if (count > max_kernel_insts) count = max_kernel_insts;
 
     id<MTLBuffer> curBuf = _instanceBufs[_frameSlot % BURIN_MACOS_FRAME_RING];
     _frameSlot = (_frameSlot + 1U) % BURIN_MACOS_FRAME_RING;
     if (!curBuf || !curBuf.contents) return;
 
+    BurinInstance *dst = (BurinInstance *)curBuf.contents;
+    uint32_t total_count = 0;
+    if (has_cpu_frame) {
+        BurinInstance bg;
+        memset(&bg, 0, sizeof(bg));
+        bg.rect[0] = 0.0f;
+        bg.rect[1] = 0.0f;
+        bg.rect[2] = (float)lw;
+        bg.rect[3] = (float)lh;
+        bg.radii[0] = 0.0f;
+        bg.radii[1] = 0.0f;
+        bg.radii[2] = (float)lw;
+        bg.radii[3] = (float)lh;
+        bg.fill_rgba[0] = 1.0f;
+        bg.fill_rgba[1] = 1.0f;
+        bg.fill_rgba[2] = 1.0f;
+        bg.fill_rgba[3] = 1.0f;
+        bg.kind = 6U; /* KIND_IMAGE in shaders/uber.metal */
+        dst[0] = bg;
+        total_count = 1U;
+    }
     if (count > 0 && insts) {
-        memcpy(curBuf.contents, insts, (size_t)count * sizeof(BurinInstance));
+        memcpy(dst + total_count, insts, (size_t)count * sizeof(BurinInstance));
+        total_count += count;
     }
 
     id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    if (self.pipeline && count > 0) {
-        /* Use logical point dimensions matching kernel layout coordinates. */
+    if (self.pipeline && total_count > 0) {
         ViewportUniform vp = {
             .size = { (float)lw, (float)lh },
             .atlas_size = { 512.0f, 512.0f },
         };
+        id<MTLTexture> activeImageTex = (has_cpu_frame && self.cpuFrameTex) ? self.cpuFrameTex : self.imageTex;
         [enc setRenderPipelineState:self.pipeline];
-        [enc setVertexBuffer:curBuf offset:0 atIndex:0];
-        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:1];
+        [enc setVertexBytes:&vp length:sizeof(vp) atIndex:0];
+        [enc setVertexBuffer:curBuf offset:0 atIndex:1];
+        [enc setFragmentBytes:&vp length:sizeof(vp) atIndex:0];
+        [enc setFragmentBuffer:curBuf offset:0 atIndex:1];
         [enc setFragmentTexture:self.atlasTex atIndex:0];
+        [enc setFragmentTexture:activeImageTex atIndex:1];
         [enc setFragmentSamplerState:self.sampler atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:total_count];
     }
     [enc endEncoding];
     [cmd presentDrawable:drawable];
@@ -591,6 +663,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     NSString *str = [string isKindOfClass:[NSAttributedString class]]
                         ? [(NSAttributedString *)string string]
                         : (NSString *)string;
+    if (_markedText) [_markedText setString:@""];
     g_ime_preedit_len = 0;
     _markedRange = NSMakeRange(NSNotFound, 0);
     if (!str || !g_callbacks.on_input) return;
@@ -612,17 +685,26 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 }
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
-    (void)replacementRange;
     NSString *str = [string isKindOfClass:[NSAttributedString class]]
                         ? [(NSAttributedString *)string string]
                         : (NSString *)string;
+    if (!str) str = @"";
+    if (!_markedText) _markedText = [[NSMutableString alloc] init];
+    if (replacementRange.location != NSNotFound &&
+        replacementRange.location <= _markedText.length &&
+        replacementRange.length <= (_markedText.length - replacementRange.location))
+    {
+        [_markedText replaceCharactersInRange:replacementRange withString:str];
+    } else {
+        [_markedText setString:str];
+    }
     _selectedRange = selectedRange;
-    if (!str || str.length == 0) {
+    if (_markedText.length == 0) {
         g_ime_preedit_len = 0;
         _markedRange = NSMakeRange(NSNotFound, 0);
         return;
     }
-    NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = [_markedText dataUsingEncoding:NSUTF8StringEncoding];
     if (!data || data.length == 0) {
         g_ime_preedit_len = 0;
         _markedRange = NSMakeRange(NSNotFound, 0);
@@ -631,10 +713,11 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     size_t n = utf8_safe_prefix_len((const uint8_t *)data.bytes, data.length, sizeof(g_ime_preedit));
     if (n > 0) memcpy(g_ime_preedit, data.bytes, n);
     g_ime_preedit_len = n;
-    _markedRange = NSMakeRange(0, str.length);
+    _markedRange = NSMakeRange(0, _markedText.length);
 }
 
 - (void)unmarkText {
+    if (_markedText) [_markedText setString:@""];
     g_ime_preedit_len = 0;
     _markedRange = NSMakeRange(NSNotFound, 0);
 }
@@ -684,6 +767,7 @@ void burin_macos_set_dark_mode(uint32_t surface_id, int dark_mode) {
     if (![NSThread isMainThread]) return;
     MacSurfaceSlot *slot = find_surface_slot(surface_id);
     if (!slot || !slot->window) return;
+    slot->cfg.dark_mode = dark_mode ? 1 : 0;
     NSAppearanceName name = dark_mode ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
     slot->window.appearance = [NSAppearance appearanceNamed:name];
 }
@@ -695,17 +779,36 @@ void burin_macos_apply_vibrancy_backdrop(
     uint32_t              solid_tint_abgr,
     int                   force_solid_fallback
 ) {
-    (void)solid_tint_abgr;
     if (![NSThread isMainThread]) return;
     MacSurfaceSlot *slot = find_surface_slot(surface_id);
     if (!slot || !slot->window) return;
+    slot->cfg.backdrop_material = material;
+    slot->cfg.dark_mode = dark_mode ? 1 : 0;
+    slot->cfg.solid_tint_abgr = solid_tint_abgr;
+    slot->force_solid_fallback = force_solid_fallback ? 1 : 0;
     int low_power = burin_macos_is_low_power_mode_active();
-    int use_solid = force_solid_fallback || low_power || !slot->is_focused ||
+    int use_solid = (slot->force_solid_fallback != 0) || low_power || !slot->is_focused ||
                     (material == BURIN_MATERIAL_SOLID_SURFACE);
     slot->using_solid_fallback = use_solid;
     burin_macos_set_dark_mode(surface_id, dark_mode);
-    if (slot->effect_view) {
-        slot->effect_view.state = use_solid ? NSVisualEffectStateInactive : NSVisualEffectStateActive;
+    if (use_solid) {
+        uint32_t abgr = solid_tint_abgr ? solid_tint_abgr : (dark_mode ? 0xFF14100CU : 0xFFF7F5F2U);
+        CGFloat r = (CGFloat)(abgr & 0xFFU) / 255.0;
+        CGFloat g = (CGFloat)((abgr >> 8) & 0xFFU) / 255.0;
+        CGFloat b = (CGFloat)((abgr >> 16) & 0xFFU) / 255.0;
+        CGFloat a = (CGFloat)((abgr >> 24) & 0xFFU) / 255.0;
+        if (a <= 0.0) a = 1.0;
+        slot->window.opaque = YES;
+        slot->window.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+        if (slot->effect_view) {
+            slot->effect_view.state = NSVisualEffectStateInactive;
+        }
+    } else {
+        slot->window.opaque = NO;
+        slot->window.backgroundColor = [NSColor clearColor];
+        if (slot->effect_view) {
+            slot->effect_view.state = NSVisualEffectStateActive;
+        }
     }
     if (g_callbacks.on_backdrop_state) {
         g_callbacks.on_backdrop_state(g_user_data, surface_id, slot->is_focused, low_power, use_solid);
@@ -767,6 +870,7 @@ int burin_macos_create_surface_window(uint32_t surface_id, const BurinDesktopSur
     slot->window = win;
     slot->effect_view = fx;
     slot->delegate = del;
+    slot->is_focused = [win isKeyWindow] ? 1 : 0;
 
     burin_macos_apply_vibrancy_backdrop(
         surface_id,
@@ -795,6 +899,7 @@ int burin_macos_destroy_surface_window(uint32_t surface_id) {
     MacSurfaceSlot *slot = find_surface_slot(surface_id);
     if (!slot) return -1;
     clear_surface_slot(slot, 1);
+    stop_app_if_no_surfaces_alive();
     return 0;
 }
 
@@ -857,6 +962,7 @@ void burin_macos_status_item_destroy(void) {
 }
 
 int burin_macos_register_hotkey(int32_t id, uint32_t modifiers, uint32_t key_code) {
+    if (![NSThread isMainThread]) return -4;
     for (size_t i = 0; i < 16; ++i) {
         if (g_hotkeys[i].active && g_hotkeys[i].id == id) {
             g_hotkeys[i].modifiers = modifiers;
@@ -879,6 +985,7 @@ int burin_macos_register_hotkey(int32_t id, uint32_t modifiers, uint32_t key_cod
 }
 
 int burin_macos_unregister_hotkey(int32_t id) {
+    if (![NSThread isMainThread]) return -4;
     int found = 0;
     for (size_t i = 0; i < 16; ++i) {
         if (g_hotkeys[i].active && g_hotkeys[i].id == id) {
@@ -953,6 +1060,8 @@ int burin_macos_host_run(
 ) {
     @autoreleasepool {
         if (![NSThread isMainThread]) return -4;
+        if (g_host_running) return -5;
+        g_host_running = 1;
         if (cb) {
             g_callbacks = *cb;
         } else {
@@ -989,6 +1098,7 @@ int burin_macos_host_run(
         if (burin_macos_create_surface_window(1, active_cfg) != 0) {
             memset(&g_callbacks, 0, sizeof(g_callbacks));
             g_user_data = NULL;
+            g_host_running = 0;
             return -1;
         }
         MacSurfaceSlot *slot = find_surface_slot(1);
@@ -1013,6 +1123,7 @@ int burin_macos_host_run(
         }
         memset(&g_callbacks, 0, sizeof(g_callbacks));
         g_user_data = NULL;
+        g_host_running = 0;
     }
     return 0;
 }

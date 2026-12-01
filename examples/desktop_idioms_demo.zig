@@ -109,6 +109,16 @@ fn renderIdiomWorkspace(
     // 5. Verify Tier 3 power-mode backdrop solid-tint fallback.
     _ = rt.drainActions();
     try rt.dispatch(k, .{ .power_mode_changed = .{ .low_power_mode = true } });
+    const actions = rt.drainActions();
+    var backdrop_updated = false;
+    for (actions) |a| {
+        switch (a) {
+            .update_backdrop => |ub| {
+                if (ub.solid_fallback) backdrop_updated = true;
+            },
+            else => {},
+        }
+    }
 
     return .{
         .idiom = idiom,
@@ -122,7 +132,7 @@ fn renderIdiomWorkspace(
         .redo_resolved = redo_ok,
         .edited_text_matches = (after_undo and after_redo),
         .active_material = rt.backdrop_material,
-        .low_power_solid_fallback = rt.usingSolidBackdropFallback(),
+        .low_power_solid_fallback = (rt.usingSolidBackdropFallback() and backdrop_updated),
     };
 }
 
