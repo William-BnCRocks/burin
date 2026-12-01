@@ -68,6 +68,18 @@ pub const TextBlock = struct {
     total_height: f32 = 0.0,
     px_height: u16 = 14,
     line_height: f32 = 20.0,
+    atlas: ?*const atlas_mod.GlyphAtlas = null,
+    default_weight: atlas_mod.FontWeight = .regular,
+
+    pub fn measureRangeWidth(self: *const TextBlock, text: []const u8, start_b: usize, end_b: usize) f32 {
+        if (end_b <= start_b or start_b >= text.len) return 0.0;
+        const hi = @min(end_b, text.len);
+        const slice = text[start_b..hi];
+        return if (self.atlas) |ga|
+            ga.measureWidthWeighted(slice, self.px_height, self.default_weight)
+        else
+            measureSliceDefault(slice, self.px_height);
+    }
 
     pub fn layoutText(
         self: *TextBlock,
@@ -98,6 +110,8 @@ pub const TextBlock = struct {
         self.max_line_width = 0.0;
         self.px_height = px_height;
         self.line_height = @as(f32, @floatFromInt(px_height)) * line_height_mult;
+        self.atlas = ga_opt;
+        self.default_weight = weight;
 
         var pos: usize = 0;
         while (pos < text.len and self.line_count < MAX_LINES) {
@@ -106,16 +120,14 @@ pub const TextBlock = struct {
             var width_at_space: f32 = 0.0;
             var line_w: f32 = 0.0;
             var cp_count: u32 = 0;
+            var prev_cp: ?u21 = null;
 
             while (pos < text.len) {
                 const step = atlas_mod.decodeOneUtf8(text[pos..]);
                 if (step.len == 0) break;
                 if (step.cp == '\n') break;
 
-                const cw = if (ga_opt) |ga|
-                    ga.measureWidthWeighted(text[pos .. pos + step.len], px_height, weight)
-                else
-                    atlas_mod.GlyphAtlas.measureCodepoint(step.cp, px_height);
+                const cw = measurePairAdvance(ga_opt, prev_cp, step.cp, px_height, weight);
 
                 if (step.cp == ' ') {
                     last_space = pos;
@@ -133,6 +145,7 @@ pub const TextBlock = struct {
                 }
 
                 line_w += cw;
+                prev_cp = step.cp;
                 pos += step.len;
                 cp_count += 1;
             }
@@ -190,6 +203,8 @@ pub const TextBlock = struct {
         self.max_line_width = 0.0;
         self.px_height = px_height;
         self.line_height = @as(f32, @floatFromInt(px_height)) * line_height_mult;
+        self.atlas = ga_opt;
+        self.default_weight = .regular;
 
         var pos: usize = 0;
         while (pos < text.len and self.line_count < MAX_LINES) {
@@ -198,6 +213,7 @@ pub const TextBlock = struct {
             var width_at_break: f32 = 0.0;
             var line_w: f32 = 0.0;
             var token_count: u32 = 0;
+            var prev_cp: ?u21 = null;
 
             while (pos < text.len) {
                 const pos_u32: u32 = @intCast(pos);
@@ -223,6 +239,7 @@ pub const TextBlock = struct {
                         }
                         line_w += pill_w;
                         pos = pill_end;
+                        prev_cp = null;
                         token_count += 1;
                         last_break_pos = pos;
                         width_at_break = line_w;
@@ -234,11 +251,12 @@ pub const TextBlock = struct {
                 if (step.len == 0) break;
                 if (step.cp == '\n') break;
 
-                const weight = if (findSpanAtByte(spans, pos_u32)) |s_idx| spans[s_idx].weight else .regular;
-                const cw = if (ga_opt) |ga|
-                    ga.measureWidthWeighted(text[pos .. pos + step.len], px_height, weight)
-                else
-                    atlas_mod.GlyphAtlas.measureCodepoint(step.cp, px_height);
+                const s_idx_opt = findSpanAtByte(spans, pos_u32);
+                const weight = if (s_idx_opt) |s_idx| spans[s_idx].weight else .regular;
+                if (s_idx_opt) |s_idx| {
+                    if (pos_u32 == spans[s_idx].start_byte) prev_cp = null;
+                }
+                const cw = measurePairAdvance(ga_opt, prev_cp, step.cp, px_height, weight);
 
                 if (step.cp == ' ') {
                     last_break_pos = pos;
@@ -256,6 +274,10 @@ pub const TextBlock = struct {
                 }
 
                 line_w += cw;
+                prev_cp = step.cp;
+                if (s_idx_opt) |s_idx| {
+                    if (@as(u32, @intCast(pos + step.len)) == spans[s_idx].end_byte) prev_cp = null;
+                }
                 pos += step.len;
                 token_count += 1;
             }
@@ -345,14 +367,18 @@ pub const TextBlock = struct {
                 }
                 cur_b = seg_end;
             } else {
-                const step = atlas_mod.decodeOneUtf8(text[cur_b..line_end]);
-                if (step.len == 0) break;
-                const cw = if (ga_opt) |ga|
-                    ga.measureWidthWeighted(text[cur_b .. cur_b + step.len], self.px_height, .regular)
+                var plain_end = cur_b;
+                while (plain_end < line_end and findSpanAtByte(spans, @intCast(plain_end)) == null) {
+                    const step = atlas_mod.decodeOneUtf8(text[plain_end..line_end]);
+                    if (step.len == 0) break;
+                    plain_end += step.len;
+                }
+                const plain_w = if (ga_opt) |ga|
+                    ga.measureWidthWeighted(text[cur_b..plain_end], self.px_height, .regular)
                 else
-                    atlas_mod.GlyphAtlas.measureCodepoint(step.cp, self.px_height);
-                cur_x += cw;
-                cur_b += step.len;
+                    measureSliceDefault(text[cur_b..plain_end], self.px_height);
+                cur_x += plain_w;
+                cur_b = plain_end;
             }
         }
     }
@@ -403,12 +429,14 @@ pub const TextBlock = struct {
         const end_b: usize = @min(@as(usize, line.end_byte), text.len);
         var pos: usize = @min(@as(usize, line.start_byte), end_b);
         var acc: f32 = 0.0;
+        var prev_cp: ?u21 = null;
         while (pos < end_b) {
             const step = atlas_mod.decodeOneUtf8(text[pos..end_b]);
             if (step.len == 0) break;
-            const cw = atlas_mod.GlyphAtlas.measureCodepoint(step.cp, self.px_height);
+            const cw = measurePairAdvance(self.atlas, prev_cp, step.cp, self.px_height, self.default_weight);
             if (x < acc + cw * 0.5) return @intCast(pos);
             acc += cw;
+            prev_cp = step.cp;
             pos += step.len;
         }
         return @intCast(end_b);
@@ -416,7 +444,29 @@ pub const TextBlock = struct {
 
     /// Returns the visual line index and local `(x, y)` offset for `byte_offset` inside `text`.
     pub fn visualPosForByte(self: *const TextBlock, text: []const u8, byte_offset: u32) struct { line_index: u32, x: f32, y: f32 } {
+        return self.visualPosForByteWithAffinity(text, byte_offset, null);
+    }
+
+    /// Returns the visual line index and local `(x, y)` offset for `byte_offset`, honoring `prefer_line`
+    /// when `byte_offset` sits on a soft-wrap boundary shared between `line.end_byte` and `next_line.start_byte`.
+    pub fn visualPosForByteWithAffinity(
+        self: *const TextBlock,
+        text: []const u8,
+        byte_offset: u32,
+        prefer_line: ?u32,
+    ) struct { line_index: u32, x: f32, y: f32 } {
         if (self.line_count == 0) return .{ .line_index = 0, .x = 0.0, .y = 0.0 };
+        if (prefer_line) |pl| {
+            if (pl < self.line_count) {
+                const pline = self.lines[pl];
+                if (byte_offset >= pline.start_byte and byte_offset <= pline.end_byte) {
+                    const start_b: usize = @min(@as(usize, pline.start_byte), text.len);
+                    const target_b: usize = @min(@as(usize, @min(byte_offset, pline.end_byte)), text.len);
+                    const x = self.measureRangeWidth(text, start_b, target_b);
+                    return .{ .line_index = pl, .x = x, .y = pline.y_offset };
+                }
+            }
+        }
         var chosen_line: u32 = self.line_count - 1;
         var li: u32 = 0;
         while (li < self.line_count) : (li += 1) {
@@ -437,7 +487,7 @@ pub const TextBlock = struct {
         const line = self.lines[chosen_line];
         const start_b: usize = @min(@as(usize, line.start_byte), text.len);
         const target_b: usize = @min(@as(usize, @min(byte_offset, line.end_byte)), text.len);
-        const x = if (target_b > start_b) measureSliceDefault(text[start_b..target_b], self.px_height) else 0.0;
+        const x = self.measureRangeWidth(text, start_b, target_b);
         return .{ .line_index = chosen_line, .x = x, .y = line.y_offset };
     }
 
@@ -583,16 +633,21 @@ pub const TextBlock = struct {
     }
 };
 
+pub fn measurePairAdvance(
+    ga_opt: ?*const atlas_mod.GlyphAtlas,
+    prev_cp: ?u21,
+    cp: u21,
+    px_height: u16,
+    weight: atlas_mod.FontWeight,
+) f32 {
+    return if (ga_opt) |ga|
+        ga.measurePairAdvanceWeighted(prev_cp, cp, px_height, weight)
+    else
+        atlas_mod.GlyphAtlas.measurePairAdvanceDefault(prev_cp, cp, px_height);
+}
+
 pub fn measureSliceDefault(text: []const u8, px_height: u16) f32 {
-    var pos: usize = 0;
-    var w: f32 = 0.0;
-    while (pos < text.len) {
-        const step = atlas_mod.decodeOneUtf8(text[pos..]);
-        if (step.len == 0) break;
-        w += atlas_mod.GlyphAtlas.measureCodepoint(step.cp, px_height);
-        pos += step.len;
-    }
-    return w;
+    return atlas_mod.GlyphAtlas.measureWidth(text, px_height);
 }
 
 test "text block wraps UTF-8 paragraphs proportionally without splitting multi-byte codepoints" {

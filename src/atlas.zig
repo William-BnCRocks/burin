@@ -117,7 +117,7 @@ pub const GlyphAtlas = struct {
 
     fn physicalPxHeight(self: *const GlyphAtlas, logical_px_height: u16) u16 {
         const scaled = @round(@as(f32, @floatFromInt(logical_px_height)) * self.scale_factor);
-        const clamped = std.math.clamp(scaled, 6.0, @as(f32, @floatFromInt(ATLAS_H - ATLAS_PADDING * 2)));
+        const clamped = std.math.clamp(scaled, 3.0, @as(f32, @floatFromInt(ATLAS_H - ATLAS_PADDING * 2)));
         return @intFromFloat(clamped);
     }
 
@@ -154,7 +154,8 @@ pub const GlyphAtlas = struct {
         }
         if (stride < width) return error.InvalidGlyphParams;
         if (!std.math.isFinite(advance) or advance < 0.0) return error.InvalidGlyphParams;
-        const needed: usize = @as(usize, height - 1) * @as(usize, stride) + @as(usize, width);
+        const row_bytes = std.math.mul(usize, @as(usize, height - 1), @as(usize, stride)) catch return error.InvalidGlyphParams;
+        const needed = std.math.add(usize, row_bytes, @as(usize, width)) catch return error.InvalidGlyphParams;
         if (pixels_r8.len < needed) return error.InvalidGlyphParams;
 
         const phys_px = self.physicalPxHeight(logical_px_height);
@@ -256,11 +257,12 @@ pub const GlyphAtlas = struct {
         if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, codepoint, phys_px)) |box| {
             w = box.width;
             h = box.height;
-            logical_adv = box.advance / self.scale_factor;
+            logical_adv = ttf.glyphAdvanceForFaceCodepoint(face_opt, codepoint, @floatFromInt(logical_px_height)) orelse
+                (box.advance / self.scale_factor);
         } else if (self.symbol_font.findGlyph(codepoint)) |vg| {
             sym_glyph = vg;
             const phys_adv = vg.advance_em * @as(f32, @floatFromInt(phys_px));
-            logical_adv = phys_adv / self.scale_factor;
+            logical_adv = vg.advance_em * @as(f32, @floatFromInt(logical_px_height));
             w = @max(4, @min(256, @as(u32, @intFromFloat(@ceil(phys_adv) + 2.0))));
             h = phys_px;
         } else {
@@ -340,6 +342,51 @@ pub const GlyphAtlas = struct {
 
     pub fn measureCodepoint(cp: u21, px_height: u16) f32 {
         return measureCodepointForFace(null, cp, px_height);
+    }
+
+    /// Measures the advance of `cp` plus any pair kerning from `prev_cp` using the default bundled face.
+    pub fn measurePairAdvanceDefault(prev_cp: ?u21, cp: u21, px_height: u16) f32 {
+        var adv = measureCodepoint(cp, px_height);
+        if (prev_cp) |p| {
+            if (ttf.normalizeKernAscii(p)) |l_ch| {
+                if (ttf.normalizeKernAscii(cp)) |r_ch| {
+                    adv += ttf.kernAdvanceForFace(null, l_ch, r_ch, @floatFromInt(px_height));
+                }
+            }
+        }
+        return adv;
+    }
+
+    /// Measures the advance of `cp` plus any pair kerning from `prev_cp` using this atlas's loaded face and weight.
+    pub fn measurePairAdvanceWeighted(
+        self: *const GlyphAtlas,
+        prev_cp: ?u21,
+        cp: u21,
+        px_height: u16,
+        weight: ttf.FontWeight,
+    ) f32 {
+        const face_opt = self.facePtr(weight);
+        var adv: f32 = 0.0;
+        if (self.kerning_enabled) {
+            if (prev_cp) |p| {
+                if (ttf.normalizeKernAscii(p)) |l_ch| {
+                    if (ttf.normalizeKernAscii(cp)) |r_ch| {
+                        adv += ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(px_height));
+                    }
+                }
+            }
+        }
+        const lookup_key: GlyphKey = .{
+            .codepoint = cp,
+            .px_height = self.physicalPxHeight(px_height),
+            .weight = weight,
+        };
+        if (self.lookup(lookup_key)) |entry| {
+            adv += entry.advance;
+        } else {
+            adv += measureCodepointForFace(face_opt, cp, px_height);
+        }
+        return adv;
     }
 
     fn measureCodepointForFace(face_opt: ?*const ttf.TtfFace, cp: u21, px_height: u16) f32 {

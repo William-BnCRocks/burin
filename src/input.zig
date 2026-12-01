@@ -150,6 +150,7 @@ pub const TextEdit = struct {
     caret: u32 = 0,
     anchor: u32 = 0,
     preferred_x: ?f32 = null,
+    caret_line: ?u32 = null,
 
     ime_comp_buf: [MAX_IME_COMP_BYTES]u8 = @splat(0),
     ime_comp_len: u32 = 0,
@@ -163,6 +164,7 @@ pub const TextEdit = struct {
         self.caret = 0;
         self.anchor = 0;
         self.preferred_x = null;
+        self.caret_line = null;
         self.ime_comp_len = 0;
         self.undo_len = 0;
         self.undo_cursor = 0;
@@ -265,6 +267,7 @@ pub const TextEdit = struct {
         }
         self.deleteSelectionRaw();
         self.preferred_x = null;
+        self.caret_line = null;
         if (text.len == 0) return;
 
         const n: u32 = @intCast(text.len);
@@ -300,12 +303,14 @@ pub const TextEdit = struct {
         }
         self.deleteSelectionRaw();
         self.preferred_x = null;
+        self.caret_line = null;
         self.pushSnapshot();
     }
 
     /// Deletes the active selection or the previous full UTF-8 codepoint before the caret.
     pub fn backspace(self: *TextEdit) void {
         self.preferred_x = null;
+        self.caret_line = null;
         if (self.hasSelection()) {
             self.deleteSelectionRaw();
             self.pushSnapshot();
@@ -347,6 +352,7 @@ pub const TextEdit = struct {
     /// Moves the caret one UTF-8 codepoint to the left (collapsing selection unless `extend_selection` is true).
     pub fn moveLeft(self: *TextEdit, extend_selection: bool) void {
         self.preferred_x = null;
+        self.caret_line = null;
         if (!extend_selection and self.hasSelection()) {
             const b = self.selectionBounds();
             self.caret = b.lo;
@@ -360,6 +366,7 @@ pub const TextEdit = struct {
     /// Moves the caret one UTF-8 codepoint to the right (collapsing selection unless `extend_selection` is true).
     pub fn moveRight(self: *TextEdit, extend_selection: bool) void {
         self.preferred_x = null;
+        self.caret_line = null;
         if (!extend_selection and self.hasSelection()) {
             const b = self.selectionBounds();
             self.caret = b.hi;
@@ -375,9 +382,11 @@ pub const TextEdit = struct {
         self.preferred_x = null;
         if (block.line_count == 0) {
             self.caret = 0;
+            self.caret_line = null;
         } else {
-            const vp = block.visualPosForByte(self.slice(), self.caret);
+            const vp = block.visualPosForByteWithAffinity(self.slice(), self.caret, self.caret_line);
             self.caret = block.lines[vp.line_index].start_byte;
+            self.caret_line = vp.line_index;
         }
         if (!extend_selection) self.anchor = self.caret;
     }
@@ -387,9 +396,11 @@ pub const TextEdit = struct {
         self.preferred_x = null;
         if (block.line_count == 0) {
             self.caret = self.len;
+            self.caret_line = null;
         } else {
-            const vp = block.visualPosForByte(self.slice(), self.caret);
+            const vp = block.visualPosForByteWithAffinity(self.slice(), self.caret, self.caret_line);
             self.caret = block.lines[vp.line_index].end_byte;
+            self.caret_line = vp.line_index;
         }
         if (!extend_selection) self.anchor = self.caret;
     }
@@ -397,6 +408,7 @@ pub const TextEdit = struct {
     /// Moves the caret to the start of the document (`Ctrl+Home`).
     pub fn moveDocHome(self: *TextEdit, extend_selection: bool) void {
         self.preferred_x = null;
+        self.caret_line = null;
         self.caret = 0;
         if (!extend_selection) self.anchor = 0;
     }
@@ -404,6 +416,7 @@ pub const TextEdit = struct {
     /// Moves the caret to the end of the document (`Ctrl+End`).
     pub fn moveDocEnd(self: *TextEdit, extend_selection: bool) void {
         self.preferred_x = null;
+        self.caret_line = null;
         self.caret = self.len;
         if (!extend_selection) self.anchor = self.len;
     }
@@ -417,7 +430,7 @@ pub const TextEdit = struct {
         extend_selection: bool,
     ) void {
         if (block.line_count == 0 or delta_lines == 0) return;
-        const vp = block.visualPosForByte(self.slice(), self.caret);
+        const vp = block.visualPosForByteWithAffinity(self.slice(), self.caret, self.caret_line);
         const target_x = self.preferred_x orelse vp.x;
         self.preferred_x = target_x;
 
@@ -425,11 +438,14 @@ pub const TextEdit = struct {
         const next_i = cur_i + @as(i64, delta_lines);
         if (next_i < 0) {
             self.caret = 0;
+            self.caret_line = 0;
         } else if (next_i >= @as(i64, block.line_count)) {
             self.caret = self.len;
+            self.caret_line = block.line_count - 1;
         } else {
             const target_line: u32 = @intCast(next_i);
             self.caret = block.byteOffsetFromXOnLine(self.slice(), target_line, target_x) orelse block.lines[target_line].end_byte;
+            self.caret_line = target_line;
         }
         if (!extend_selection) self.anchor = self.caret;
     }
@@ -437,6 +453,7 @@ pub const TextEdit = struct {
     /// Selects the contiguous word token containing `byte_offset` (double-click word selection).
     pub fn selectWordAtByte(self: *TextEdit, byte_offset: u32) void {
         self.preferred_x = null;
+        self.caret_line = null;
         if (self.len == 0) return;
         const clamped = @min(byte_offset, self.len - 1);
         if (!isWordByte(self.buf[clamped])) {
@@ -465,7 +482,15 @@ pub const TextEdit = struct {
         extend_selection: bool,
     ) void {
         self.preferred_x = null;
-        self.caret = block.caretFromPointInText(self.slice(), local_x, local_y);
+        if (block.line_count == 0) {
+            self.caret = 0;
+            self.caret_line = null;
+        } else {
+            const line_i_f = @floor(@max(0.0, local_y) / @max(1.0, block.line_height));
+            const line_idx: u32 = @min(block.line_count - 1, @as(u32, @intFromFloat(line_i_f)));
+            self.caret = block.byteOffsetFromXOnLine(self.slice(), line_idx, local_x) orelse block.lines[line_idx].start_byte;
+            self.caret_line = line_idx;
+        }
         if (!extend_selection) self.anchor = self.caret;
     }
 
@@ -477,12 +502,20 @@ pub const TextEdit = struct {
         local_y: f32,
     ) void {
         self.preferred_x = null;
-        self.caret = block.caretFromPointInText(self.slice(), local_x, local_y);
+        if (block.line_count == 0) {
+            self.caret = 0;
+            self.caret_line = null;
+        } else {
+            const line_i_f = @floor(@max(0.0, local_y) / @max(1.0, block.line_height));
+            const line_idx: u32 = @min(block.line_count - 1, @as(u32, @intFromFloat(line_i_f)));
+            self.caret = block.byteOffsetFromXOnLine(self.slice(), line_idx, local_x) orelse block.lines[line_idx].start_byte;
+            self.caret_line = line_idx;
+        }
     }
 
     /// Computes the current visual `(x, y, height, line_index)` caret geometry for rendering and `burin_win32_set_ime_caret`.
     pub fn caretGeometry(self: *const TextEdit, block: *const text_layout.TextBlock) CaretGeometry {
-        const vp = block.visualPosForByte(self.slice(), self.caret);
+        const vp = block.visualPosForByteWithAffinity(self.slice(), self.caret, self.caret_line);
         return .{
             .x = vp.x,
             .y = vp.y,
@@ -511,8 +544,9 @@ pub const TextEdit = struct {
             const seg_hi: usize = @min(text.len, @as(usize, @min(b.hi, line.end_byte)));
             const line_start: usize = @min(text.len, @as(usize, line.start_byte));
 
-            const x0 = if (seg_lo > line_start) text_layout.measureSliceDefault(text[line_start..seg_lo], block.px_height) else 0.0;
-            var w = if (seg_hi > seg_lo) text_layout.measureSliceDefault(text[seg_lo..seg_hi], block.px_height) else 0.0;
+            const x0 = if (seg_lo > line_start) block.measureRangeWidth(text, line_start, seg_lo) else 0.0;
+            const x1 = if (seg_hi > line_start) block.measureRangeWidth(text, line_start, seg_hi) else x0;
+            var w = @max(0.0, x1 - x0);
             if (w < 4.0 and b.hi > line.end_byte) w = 4.0; // newline selection indicator
             if (w <= 0.0) continue;
 
@@ -524,6 +558,7 @@ pub const TextEdit = struct {
 
     pub fn selectAll(self: *TextEdit) void {
         self.preferred_x = null;
+        self.caret_line = null;
         self.anchor = 0;
         self.caret = self.len;
     }
@@ -531,6 +566,7 @@ pub const TextEdit = struct {
     pub fn undo(self: *TextEdit) bool {
         if (self.undo_cursor <= 1) return false;
         self.preferred_x = null;
+        self.caret_line = null;
         self.undo_cursor -= 1;
         const snap = &self.undo_stack[self.undo_cursor - 1];
         @memcpy(self.buf[0..snap.len], snap.buf[0..snap.len]);
@@ -543,6 +579,7 @@ pub const TextEdit = struct {
     pub fn redo(self: *TextEdit) bool {
         if (self.undo_cursor >= self.undo_len) return false;
         self.preferred_x = null;
+        self.caret_line = null;
         const snap = &self.undo_stack[self.undo_cursor];
         self.undo_cursor += 1;
         @memcpy(self.buf[0..snap.len], snap.buf[0..snap.len]);

@@ -245,10 +245,12 @@ fn isOccludedBetween(instances: []const instance.Instance, lo_idx: usize, hi_idx
         const ok = std.enums.fromInt(instance.Kind, occ.kind) orelse continue;
         if (ok != .rect or occ.fill_rgba[3] < 0.99) continue;
         const eff = if (occ.clipEnabled()) kit.intersectRects(occ.rect, occ.clip_rect) else occ.rect;
-        if (eff[0] <= box[0] + 0.01 and
-            eff[1] <= box[1] + 0.01 and
-            eff[0] + eff[2] >= box[0] + box[2] - 0.01 and
-            eff[1] + eff[3] >= box[1] + box[3] - 0.01)
+        const max_r = @max(@max(occ.radii[0], occ.radii[1]), @max(occ.radii[2], occ.radii[3]));
+        const corner_inset = @max(0.0, max_r * 0.293); // 1 - 1/sqrt(2)
+        if (eff[0] + corner_inset <= box[0] + 0.01 and
+            eff[1] + corner_inset <= box[1] + 0.01 and
+            eff[0] + eff[2] - corner_inset >= box[0] + box[2] - 0.01 and
+            eff[1] + eff[3] - corner_inset >= box[1] + box[3] - 0.01)
         {
             return true;
         }
@@ -370,12 +372,13 @@ fn computeViewportCoverage(instances: []const instance.Instance, viewport_w: f32
                         const diff = @abs(inst.fill_rgba[0] - clear_color[0]) +
                             @abs(inst.fill_rgba[1] - clear_color[1]) +
                             @abs(inst.fill_rgba[2] - clear_color[2]);
-                        if ((inst.fill_rgba[3] > 0.05 and diff > 0.03) or
+                        if (k == .rect and inst.fill_rgba[3] >= 0.99 and diff <= 0.03 and inst.border_width <= 0.1) {
+                            cell_hit = false;
+                        } else if ((inst.fill_rgba[3] > 0.05 and diff > 0.03) or
                             (inst.border_width > 0.1 and inst.border_rgba[3] > 0.05) or
                             k == .glyph)
                         {
                             cell_hit = true;
-                            break;
                         }
                     }
                 }
@@ -420,6 +423,7 @@ pub fn verifyInstancesWithPolicy(
     assert(min_aa_ratio >= 1.0 and min_aa_ratio <= 21.0);
 
     var rep: VerifyReport = .{};
+    var visible_glyphs: u32 = 0;
     for (instances, 0..) |*inst, idx| {
         inst.assertValid();
         rep.checked_instances += 1;
@@ -455,6 +459,13 @@ pub fn verifyInstancesWithPolicy(
         if (k == .glyph) {
             rep.checked_glyphs += 1;
             const gbox = effectiveGlyphBox(inst) orelse continue;
+            if (inst.fill_rgba[3] > 0.05 and
+                gbox[0] + gbox[2] > 0.0 and gbox[0] < viewport_w and
+                gbox[1] + gbox[3] > 0.0 and gbox[1] < viewport_h and
+                !isOccludedBetween(instances, idx, instances.len, gbox))
+            {
+                visible_glyphs += 1;
+            }
 
             // 1. Viewport containment check (no unclipped glyph spilling off-screen).
             if (gbox[0] < -0.5 or gbox[1] < -0.5 or gbox[0] + gbox[2] > viewport_w + 0.5 or gbox[1] + gbox[3] > viewport_h + 0.5) {
@@ -571,11 +582,11 @@ pub fn verifyInstancesWithPolicy(
     rep.covered_area_ratio = computeViewportCoverage(instances, viewport_w, viewport_h, clear_color);
     rep.empty_area_ratio = 1.0 - rep.covered_area_ratio;
 
-    if (policy.min_glyphs > 0 and rep.checked_glyphs < policy.min_glyphs) {
+    if (policy.min_glyphs > 0 and visible_glyphs < policy.min_glyphs) {
         rep.density_violations += 1;
         rep.recordDiagnostic(.{
             .kind = .low_glyph_count,
-            .measured = @floatFromInt(rep.checked_glyphs),
+            .measured = @floatFromInt(visible_glyphs),
             .required = @floatFromInt(policy.min_glyphs),
         });
     }
