@@ -170,7 +170,7 @@ pub const EtchCompositor = struct {
                     }
                     return err;
                 };
-                if (opcode == .upsert_node and self.focused_node != 0 and cmd.payload.upsert_node.node_id == self.focused_node) {
+                if (opcode == .upsert_node and self.focused_node != 0) {
                     if (self.focused_surface != 0) {
                         const new_owner = self.findSurfaceForNode(self.focused_node);
                         if (new_owner != self.focused_surface) {
@@ -1209,7 +1209,7 @@ pub const EtchCompositor = struct {
         try writer.writeAll("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"generator\" content=\"burin-etch-ssr\"><title>");
         try writeHtmlEscaped(writer, doc_title);
         try writer.writeAll("</title><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"WebApplication\",\"name\":");
-        try writeJsonEscaped(writer, doc_title);
+        try writeJsonScriptSafe(writer, doc_title);
         try writer.print(
             ",\"softwareVersion\":\"{d}\",\"identifier\":\"{x:0>16}\"}}</script></head><body><main data-etch-state-hash=\"{x:0>16}\" data-etch-frame=\"{d}\" data-focused-surface=\"{d}\" data-focused-node=\"{d}\">",
             .{ protocol.WIRE_VERSION, hash, hash, self.kernel.frame_index, self.focused_surface, self.focused_node },
@@ -1286,6 +1286,30 @@ pub const EtchCompositor = struct {
         }
     }
 };
+
+fn writeJsonScriptSafe(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            '<' => try writer.writeAll("\\u003c"),
+            '>' => try writer.writeAll("\\u003e"),
+            '&' => try writer.writeAll("\\u0026"),
+            else => {
+                if (ch < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{ch});
+                } else {
+                    try writer.writeByte(ch);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
 
 fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
     for (text) |ch| {
@@ -2186,4 +2210,18 @@ test "etch compositor projects deterministic SEO semantic HTML5 with escaping an
     try std.testing.expect(std.mem.indexOf(u8, html, "aria-label=\"Docs &amp; &lt;API&gt;\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "role=\"switch\" aria-checked=\"false\">dark</button>") != null);
     try std.testing.expect(std.mem.endsWith(u8, html, "</body></html>"));
+}
+
+test "etch writeSemanticHtml escapes </script> in JSON-LD doc_title" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(640, 480);
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try comp.writeSemanticHtml(&w, "Title </script><script>alert(1)</script>");
+    const html = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<script>alert(1)</script>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e") != null);
 }
