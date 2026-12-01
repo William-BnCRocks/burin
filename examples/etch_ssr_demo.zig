@@ -23,6 +23,15 @@ fn padLabel(comptime text: []const u8) [7]u8 {
     return buf;
 }
 
+fn dispatchChecked(comp: *burin.etch.EtchCompositor, cmd: *const burin.protocol.Command) !void {
+    const emitted = try comp.dispatch(cmd);
+    if (emitted == 0) return error.NoCompositorResponse;
+    while (comp.popResponse()) |resp| {
+        const kind = try resp.verify();
+        if (kind == .err) return error.CompositorCommandRejected;
+    }
+}
+
 fn buildDemoScene(comp: *burin.etch.EtchCompositor) !void {
     var title_app: [31]u8 = @splat(0);
     @memcpy(title_app[0..10], "burin-docs");
@@ -53,7 +62,7 @@ fn buildDemoScene(comp: *burin.etch.EtchCompositor) !void {
             .shadow_rgba = .{ 0, 0, 0, 0 },
             .dir = @backingInt(burin.layout.LayoutDir.row),
             .align_items = @backingInt(burin.layout.Align.center),
-            .position_mode = @backingInt(burin.layout.PositionMode.relative),
+            .position_mode = @backingInt(burin.layout.PositionMode.absolute),
             .role = @backingInt(burin.layout.Role.heading),
             .flags = 0,
             .label_len = 5,
@@ -77,7 +86,7 @@ fn buildDemoScene(comp: *burin.etch.EtchCompositor) !void {
             .shadow_rgba = .{ 0, 0, 0, 0.35 },
             .dir = @backingInt(burin.layout.LayoutDir.row),
             .align_items = @backingInt(burin.layout.Align.center),
-            .position_mode = @backingInt(burin.layout.PositionMode.relative),
+            .position_mode = @backingInt(burin.layout.PositionMode.absolute),
             .role = @backingInt(burin.layout.Role.link),
             .flags = burin.protocol.Command.FLAG_FOCUSABLE,
             .label_len = 5,
@@ -101,7 +110,7 @@ fn buildDemoScene(comp: *burin.etch.EtchCompositor) !void {
             .shadow_rgba = .{ 0, 0, 0, 0 },
             .dir = @backingInt(burin.layout.LayoutDir.row),
             .align_items = @backingInt(burin.layout.Align.center),
-            .position_mode = @backingInt(burin.layout.PositionMode.relative),
+            .position_mode = @backingInt(burin.layout.PositionMode.absolute),
             .role = @backingInt(burin.layout.Role.switch_ctrl),
             .flags = burin.protocol.Command.FLAG_FOCUSABLE,
             .label_len = 4,
@@ -111,7 +120,7 @@ fn buildDemoScene(comp: *burin.etch.EtchCompositor) !void {
     };
 
     for (&cmds) |*cmd| {
-        _ = try comp.dispatch(cmd);
+        try dispatchChecked(comp, cmd);
     }
     try comp.setNodeHref(12, "/docs/getting-started");
     try comp.navigate("/docs", false);
@@ -141,13 +150,15 @@ pub fn main(init: std.process.Init) !void {
         .dark_mode = true,
         .include_base_css = true,
     });
+    // Clear pre-SSR setup patches so the incremental ring only yields post-SSR mutations.
+    comp.dom_patches.clear();
 
     // 2. Mutate interactive state (toggle switch + push route) and drain binary DomPatch frames.
     const toggle_cmd = makeCmd(.invoke_node, 6, .{ .invoke_node = .{
         .node_id = 13,
         .action = @backingInt(burin.protocol.ActionKind.toggle),
     } });
-    _ = try comp.dispatch(&toggle_cmd);
+    try dispatchChecked(comp, &toggle_cmd);
     try comp.navigate("/docs/getting-started", false);
 
     var wire_buf: [16 * @sizeOf(burin.etch_dom_patch.DomPatch)]u8 = @splat(0);
