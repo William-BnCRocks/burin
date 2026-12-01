@@ -46,9 +46,7 @@ struct GpuBandHeader {
 @group(0) @binding(5) var<storage, read> bezier_bands: array<GpuBandHeader>;
 @group(0) @binding(6) var image_atlas: texture_2d<f32>;
 
-const KIND_RECT: u32 = 0u;
 const KIND_GLYPH: u32 = 1u;
-const KIND_BACKDROP: u32 = 2u;
 const KIND_GLOW: u32 = 3u;
 const KIND_SEGMENT: u32 = 4u;
 const KIND_ARC: u32 = 5u;
@@ -57,7 +55,6 @@ const KIND_BEZIER_GLYPH: u32 = 7u;
 
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
-const FLAG_SPECULAR_RIM: u32 = 4u;
 const NUM_BANDS: u32 = 8u;
 
 struct VsOut {
@@ -78,7 +75,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         min_p = min(inst.rect.xy, inst.rect.zw) - vec2<f32>(sp, sp);
         max_p = max(inst.rect.xy, inst.rect.zw) + vec2<f32>(sp, sp);
     } else if (inst.kind == KIND_ARC) {
-        let ap = inst.rect.z + inst.rect.w * 0.5 + inst.radii.z + 2.0;
+        let ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
         min_p = inst.rect.xy - vec2<f32>(ap, ap);
         max_p = inst.rect.xy + vec2<f32>(ap, ap);
     }
@@ -244,6 +241,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let d = sd_segment(in.pixel_pos, inst.rect.xy, inst.rect.zw);
         let cov = clamp(0.5 + (r - d), 0.0, 1.0);
         return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    }
+
+    if (inst.kind == KIND_ARC) {
+        let radius = inst.rect.z;
+        let sweep = clamp(inst.radii.y, 0.0, 6.2831853);
+        if (radius <= 0.5 || sweep <= 0.001) { discard; }
+        let d = in.pixel_pos - inst.rect.xy;
+        let half_t = max(0.5, inst.rect.w * 0.5);
+        let raw_rel = atan2(d.y, d.x) - inst.radii.x;
+        let rel = raw_rel - floor(raw_rel / 6.2831853) * 6.2831853;
+        var arc_d = abs(length(d) - radius);
+        if (rel > sweep) {
+            let c0 = vec2<f32>(cos(inst.radii.x), sin(inst.radii.x)) * radius;
+            let end_a = inst.radii.x + sweep;
+            let c1 = vec2<f32>(cos(end_a), sin(end_a)) * radius;
+            arc_d = min(length(d - c0), length(d - c1));
+        }
+        let cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
+        let glow = inst.radii.z;
+        var glow_a: f32 = 0.0;
+        if (glow > 0.1 && inst.shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
+            let gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
+            glow_a = inst.shadow_rgba.a * gt * gt;
+        }
+        let stroke_a = inst.fill_rgba.a * cov;
+        let out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
+        if (out_a <= 0.001) { discard; }
+        let out_rgb = (inst.fill_rgba.rgb * stroke_a + inst.shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
+        return vec4<f32>(out_rgb, out_a);
     }
 
     let half_ext = inst.rect.zw * 0.5;
