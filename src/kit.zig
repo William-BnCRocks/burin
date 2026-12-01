@@ -4,11 +4,13 @@ const instance = @import("instance.zig");
 const theme = @import("theme.zig");
 const atlas_mod = @import("atlas.zig");
 const image_atlas_mod = @import("image_atlas.zig");
-const icons_mod = @import("icons.zig");
+const contracts = @import("contracts.zig");
 
 pub const MAX_CLIP_DEPTH: usize = 16;
 pub const MAX_LAYOUT_DEPTH: usize = 16;
 pub const MAX_CURSOR_REGIONS: usize = 256;
+
+pub const WidgetState = contracts.WidgetState;
 
 /// Engine-level text/content overflow modes.
 pub const Overflow = enum(u8) {
@@ -59,16 +61,6 @@ pub const LayoutFrame = struct {
     row_h: f32 = 0.0,
 };
 
-/// Interactive widget visual state flags for hover, focus ring, active/pressed, and disabled states.
-pub const WidgetState = packed struct(u8) {
-    hovered: bool = false,
-    focused: bool = false,
-    pressed: bool = false,
-    active: bool = false,
-    disabled: bool = false,
-    _pad: u3 = 0,
-};
-
 pub fn intersectRects(a: [4]f32, b: [4]f32) [4]f32 {
     const x0 = @max(a[0], b[0]);
     const y0 = @max(a[1], b[1]);
@@ -77,9 +69,10 @@ pub fn intersectRects(a: [4]f32, b: [4]f32) [4]f32 {
     return .{ x0, y0, @max(0.0, x1 - x0), @max(0.0, y1 - y0) };
 }
 
-/// Zero-allocation composable UI component kit emitting 128-byte `Instance` records,
+/// Zero-allocation composable UI drawing builder emitting 128-byte `Instance` records,
 /// with a 16-deep scissor clip stack, 16-deep declarative VStack/HStack/Grid layout stack,
-/// 5 overflow modes, multi-line word wrapping, vector icons, textured images, and stateful widgets.
+/// 5 overflow modes, multi-line word wrapping, textured `Kind.image` quads, and cursor picking.
+/// Opinionated higher-level widgets live in copyable, `ui_verifier`-checked `blueprints/`.
 pub const DrawBuilder = struct {
     buf: []instance.Instance,
     len: u32 = 0,
@@ -432,24 +425,6 @@ pub const DrawBuilder = struct {
         return .{ widest, cur_y - y };
     }
 
-    // -------------------------------------------------------------------------
-    // Vector Icons, Textured Image Quads, & Auto-Sized Containers
-    // -------------------------------------------------------------------------
-
-    /// Emits a crisp procedural vector icon from `icons.IconKind` at `(x, y)` with box size `size`.
-    pub fn icon(
-        self: *DrawBuilder,
-        kind: icons_mod.IconKind,
-        x: f32,
-        y: f32,
-        size: f32,
-        color: theme.Color,
-        stroke_width: f32,
-    ) !void {
-        _ = stroke_width;
-        try icons_mod.emitIcon(self.buf, &self.len, kind, x, y, size, color, self.currentClip(), 0);
-    }
-
     /// Emits a `Kind.image` textured quad with aspect-correct `fit` (`.stretch`, `.cover`, `.contain`),
     /// rounded-corner SDF clipping (`corner_radius`), tint color, and optional border ring.
     pub fn imageQuad(
@@ -471,65 +446,15 @@ pub const DrawBuilder = struct {
         try self.push(fitted.toInstance(corner_radius, tint, border_color, border_width, self.currentClip(), node_id, self.len));
     }
 
-    /// Emits an auto-sized pill/tag container measuring `label` under `style` + `(pad_x, pad_y)`.
-    /// Returns the emitted `[x, y, w, h]` bounding box.
-    pub fn autoPill(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        label: []const u8,
-        style: atlas_mod.TextStyle,
-        pad_x: f32,
-        pad_y: f32,
-        fill: theme.Color,
-        border: theme.Color,
-        node_id: u32,
-    ) ![4]f32 {
-        const tw = self.atlas.measureTextStyled(label, style);
-        const w = @ceil(tw + pad_x * 2.0);
-        const h = @ceil(@as(f32, @floatFromInt(style.px_height)) + pad_y * 2.0);
-        const r = h * 0.5;
-        try self.rectId(x, y, w, h, fill, border, if (border[3] > 0.01) 1.0 else 0.0, r, node_id);
-        const tx = x + (w - tw) * 0.5;
-        const ty = y + (h - @as(f32, @floatFromInt(style.px_height))) * 0.5;
-        try self.atlas.emitTextStyled(self.buf, &self.len, label, tx, ty, style, self.currentClip());
-        return .{ x, y, w, h };
-    }
-
-    /// Emits an auto-sized button with optional leading vector icon, measured text width,
-    /// pointer cursor registration, and hit-test `node_id`. Returns `[x, y, w, h]`.
-    pub fn autoButton(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        label: []const u8,
-        icon_opt: ?icons_mod.IconKind,
-        style: atlas_mod.TextStyle,
-        pad_x: f32,
-        pad_y: f32,
-        fill: theme.Color,
-        border: theme.Color,
-        radius: f32,
-        node_id: u32,
-    ) ![4]f32 {
-        const tw = self.atlas.measureTextStyled(label, style);
-        const icon_s: f32 = @floatFromInt(style.px_height);
-        const icon_extra: f32 = if (icon_opt != null) (if (label.len > 0) icon_s + 6.0 else icon_s) else 0.0;
-        const w = @ceil(tw + icon_extra + pad_x * 2.0);
-        const h = @ceil(@as(f32, @floatFromInt(style.px_height)) + pad_y * 2.0);
-        self.registerCursor(x, y, w, h, .pointer);
-        try self.rectId(x, y, w, h, fill, border, if (border[3] > 0.01) 1.0 else 0.0, radius, node_id);
-
-        var content_x = x + pad_x;
-        const content_y = y + (h - icon_s) * 0.5;
-        if (icon_opt) |ic| {
-            try self.icon(ic, content_x, content_y, icon_s, style.color, 1.6);
-            content_x += icon_s + 6.0;
-        }
-        if (label.len > 0) {
-            try self.atlas.emitTextStyled(self.buf, &self.len, label, content_x, content_y, style, self.currentClip());
-        }
-        return .{ x, y, w, h };
+    /// Emits an outer keyboard-navigation focus ring around `(x, y, w, h)`.
+    pub fn focusRing(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32, color: theme.Color) !void {
+        try self.push(.{
+            .rect = .{ x - 2.0, y - 2.0, w + 4.0, h + 4.0 },
+            .radii = .{ radius + 2.0, radius + 2.0, radius + 2.0, radius + 2.0 },
+            .fill_rgba = .{ 0.0, 0.0, 0.0, 0.0 },
+            .border_rgba = .{ color[0], color[1], color[2], 0.85 },
+            .border_width = 2.0,
+        });
     }
 
     /// Emits a simple rounded rectangle with fill, optional border, and corner radius.
@@ -596,350 +521,6 @@ pub const DrawBuilder = struct {
             const ty = y + (h - @as(f32, @floatFromInt(px_height))) * 0.5;
             try self.textBox(tx, ty, avail_w, @floatFromInt(px_height), label, px_height, text_color, .ellipsis, 0.0);
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // Stateful Interactive Widget Kit (Focus Rings, Button, Tabs, Input, Slider, Dropdown, ScrollBar, Tooltip, Modal)
-    // -------------------------------------------------------------------------
-
-    /// Emits an outer keyboard-navigation focus ring around `(x, y, w, h)`.
-    pub fn focusRing(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32, color: theme.Color) !void {
-        try self.push(.{
-            .rect = .{ x - 2.0, y - 2.0, w + 4.0, h + 4.0 },
-            .radii = .{ radius + 2.0, radius + 2.0, radius + 2.0, radius + 2.0 },
-            .fill_rgba = .{ 0.0, 0.0, 0.0, 0.0 },
-            .border_rgba = .{ color[0], color[1], color[2], 0.85 },
-            .border_width = 2.0,
-        });
-    }
-
-    /// Emits a stateful button with hover elevation, pressed tint, disabled muting, optional icon, and focus ring.
-    pub fn statefulButton(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        label: []const u8,
-        icon_opt: ?icons_mod.IconKind,
-        px_height: u16,
-        state: WidgetState,
-        radius: f32,
-        node_id: u32,
-    ) !void {
-        self.registerCursor(x, y, w, h, if (state.disabled) .not_allowed else .pointer);
-        const base_fill = if (state.active) self.tokens.accent else self.tokens.surface_elevated;
-        const fill: theme.Color = if (state.disabled)
-            .{ base_fill[0] * 0.5, base_fill[1] * 0.5, base_fill[2] * 0.5, 0.5 }
-        else if (state.pressed)
-            .{ @max(0.0, base_fill[0] - 0.06), @max(0.0, base_fill[1] - 0.06), @max(0.0, base_fill[2] - 0.06), base_fill[3] }
-        else if (state.hovered)
-            .{ @min(1.0, base_fill[0] + 0.06), @min(1.0, base_fill[1] + 0.06), @min(1.0, base_fill[2] + 0.06), base_fill[3] }
-        else
-            base_fill;
-
-        const border = if (state.hovered or state.active) self.tokens.accent else self.tokens.border;
-        const fg = if (state.disabled) self.tokens.text_muted else self.tokens.text_primary;
-
-        if (state.focused and !state.disabled) {
-            try self.focusRing(x, y, w, h, radius, self.tokens.accent);
-        }
-        try self.rectId(x, y, w, h, fill, border, 1.0, radius, node_id);
-
-        const icon_s: f32 = @floatFromInt(px_height);
-        const tw = self.atlas.measureWidthWeighted(label, px_height, .medium);
-        const total_w = tw + (if (icon_opt != null) (if (label.len > 0) icon_s + 6.0 else icon_s) else 0.0);
-        var cx = x + @max(8.0, (w - total_w) * 0.5);
-        const cy = y + (h - icon_s) * 0.5;
-        if (icon_opt) |ic| {
-            try self.icon(ic, cx, cy, icon_s, fg, 1.6);
-            cx += icon_s + 6.0;
-        }
-        if (label.len > 0 and w > 12.0) {
-            try self.atlas.emitTextWeighted(self.buf, &self.len, label, cx, cy, px_height, .medium, fg, self.currentClip());
-        }
-    }
-
-    /// Emits a horizontal segmented tab bar with active pill indicator, hover feedback, and per-tab `base_node_id + idx`.
-    pub fn tabBar(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        labels: []const []const u8,
-        active_idx: usize,
-        hovered_idx: ?usize,
-        focused_idx: ?usize,
-        base_node_id: u32,
-    ) !void {
-        if (labels.len == 0 or w <= 8.0 or h <= 8.0) return;
-        try self.rect(x, y, w, h, self.tokens.surface, self.tokens.border, 1.0, 8.0);
-        const pad: f32 = 3.0;
-        const tab_w = @max(12.0, (w - pad * 2.0) / @as(f32, @floatFromInt(labels.len)));
-        const tab_h = @max(8.0, h - pad * 2.0);
-        for (labels, 0..) |lbl, idx| {
-            const tx = x + pad + @as(f32, @floatFromInt(idx)) * tab_w;
-            const ty = y + pad;
-            const is_active = idx == active_idx;
-            const is_hovered = if (hovered_idx) |hi| hi == idx else false;
-            const is_focused = if (focused_idx) |fi| fi == idx else false;
-            self.registerCursor(tx, ty, tab_w, tab_h, .pointer);
-            if (is_active or is_hovered) {
-                const fill: theme.Color = if (is_active) self.tokens.surface_elevated else .{ self.tokens.surface_elevated[0], self.tokens.surface_elevated[1], self.tokens.surface_elevated[2], 0.5 };
-                const border: theme.Color = if (is_active) self.tokens.accent else .{ 0, 0, 0, 0 };
-                try self.rectId(tx, ty, tab_w, tab_h, fill, border, if (is_active) 1.0 else 0.0, 6.0, base_node_id + @as(u32, @intCast(idx)));
-            } else {
-                try self.rectId(tx, ty, tab_w, tab_h, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, 0.0, 6.0, base_node_id + @as(u32, @intCast(idx)));
-            }
-            if (is_focused) {
-                try self.focusRing(tx, ty, tab_w, tab_h, 6.0, self.tokens.accent);
-            }
-            const fg = if (is_active) self.tokens.text_primary else self.tokens.text_muted;
-            const tw = self.atlas.measureWidthWeighted(lbl, 12, if (is_active) .semibold else .regular);
-            const lx = tx + @max(4.0, (tab_w - tw) * 0.5);
-            const ly = ty + (tab_h - 12.0) * 0.5;
-            try self.atlas.emitTextWeighted(self.buf, &self.len, lbl, lx, ly, 12, if (is_active) .semibold else .regular, fg, self.currentClip());
-        }
-    }
-
-    /// Emits a single-line text input box with placeholder fallback, selection highlight rect, I-beam caret, and focus ring.
-    pub fn textInput(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        text: []const u8,
-        placeholder: []const u8,
-        caret_byte: usize,
-        sel_start: usize,
-        sel_end: usize,
-        state: WidgetState,
-        node_id: u32,
-    ) !void {
-        self.registerCursor(x, y, w, h, if (state.disabled) .not_allowed else .text);
-        if (state.focused and !state.disabled) {
-            try self.focusRing(x, y, w, h, 7.0, self.tokens.accent);
-        }
-        const border = if (state.focused) self.tokens.accent else self.tokens.border;
-        try self.rectId(x, y, w, h, self.tokens.surface, border, 1.0, 7.0, node_id);
-
-        const pad_x: f32 = 10.0;
-        const px_h: u16 = 13;
-        const ty = y + (h - @as(f32, @floatFromInt(px_h))) * 0.5;
-        const inner_clip = if (self.currentClip()) |cr|
-            intersectRects(cr, .{ x + 4.0, y + 2.0, @max(0.0, w - 8.0), @max(0.0, h - 4.0) })
-        else
-            [4]f32{ x + 4.0, y + 2.0, @max(0.0, w - 8.0), @max(0.0, h - 4.0) };
-
-        if (text.len > 0) {
-            const s0 = @min(@min(sel_start, sel_end), text.len);
-            const s1 = @min(@max(sel_start, sel_end), text.len);
-            if (s1 > s0) {
-                const sx0 = x + pad_x + self.atlas.measureWidthWeighted(text[0..s0], px_h, .regular);
-                const sx1 = x + pad_x + self.atlas.measureWidthWeighted(text[0..s1], px_h, .regular);
-                try self.push(.{
-                    .rect = .{ sx0, ty - 2.0, @max(2.0, sx1 - sx0), @as(f32, @floatFromInt(px_h)) + 4.0 },
-                    .radii = .{ 3, 3, 3, 3 },
-                    .fill_rgba = .{ self.tokens.accent[0], self.tokens.accent[1], self.tokens.accent[2], 0.32 },
-                    .clip_rect = inner_clip,
-                    .flags = instance.Instance.FLAG_CLIP_ENABLED,
-                });
-            }
-            try self.atlas.emitTextWeighted(self.buf, &self.len, text, x + pad_x, ty, px_h, .regular, self.tokens.text_primary, inner_clip);
-        } else if (placeholder.len > 0) {
-            try self.atlas.emitTextWeighted(self.buf, &self.len, placeholder, x + pad_x, ty, px_h, .regular, self.tokens.text_muted, inner_clip);
-        }
-
-        if (state.focused and !state.disabled) {
-            const cb = @min(caret_byte, text.len);
-            const cx = x + pad_x + self.atlas.measureWidthWeighted(text[0..cb], px_h, .regular);
-            try self.push(.{
-                .rect = .{ cx, ty - 1.0, 1.8, @as(f32, @floatFromInt(px_h)) + 2.0 },
-                .fill_rgba = self.tokens.accent,
-                .clip_rect = inner_clip,
-                .flags = instance.Instance.FLAG_CLIP_ENABLED,
-            });
-        }
-    }
-
-    /// Emits a continuous horizontal slider with filled track, elevated thumb knob, and focus ring.
-    pub fn slider(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        value_01: f32,
-        state: WidgetState,
-        accent: theme.Color,
-        node_id: u32,
-    ) !void {
-        const v = std.math.clamp(value_01, 0.0, 1.0);
-        self.registerCursor(x, y, w, h, if (state.disabled) .not_allowed else .ew_resize);
-        if (state.focused and !state.disabled) {
-            try self.focusRing(x, y, w, h, h * 0.5, accent);
-        }
-        const track_h: f32 = 6.0;
-        const track_y = y + (h - track_h) * 0.5;
-        try self.rectId(x, track_y, w, track_h, self.tokens.surface_elevated, self.tokens.border, 1.0, 3.0, node_id);
-        const fill_w = @max(track_h, w * v);
-        try self.rect(x, track_y, fill_w, track_h, accent, .{ 0, 0, 0, 0 }, 0.0, 3.0);
-
-        const knob_r: f32 = if (state.hovered or state.pressed) 8.0 else 7.0;
-        const knob_x = std.math.clamp(x + w * v - knob_r, x, x + @max(0.0, w - knob_r * 2.0));
-        const knob_y = y + h * 0.5 - knob_r;
-        try self.push(.{
-            .rect = .{ knob_x, knob_y, knob_r * 2.0, knob_r * 2.0 },
-            .radii = .{ knob_r, knob_r, knob_r, knob_r },
-            .fill_rgba = self.tokens.knob,
-            .border_rgba = accent,
-            .border_width = 1.5,
-            .shadow_rgba = self.tokens.shadow,
-            .shadow_blur = 4.0,
-            .shadow_offset_y = 1.5,
-            .node_id = node_id,
-        });
-    }
-
-    /// Emits a dropdown trigger button with chevron icon and optional expanded popup menu.
-    pub fn dropdown(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        selected_label: []const u8,
-        open: bool,
-        options: []const []const u8,
-        hovered_opt: ?usize,
-        state: WidgetState,
-        base_node_id: u32,
-    ) !void {
-        self.registerCursor(x, y, w, h, .pointer);
-        if (state.focused) {
-            try self.focusRing(x, y, w, h, 7.0, self.tokens.accent);
-        }
-        const border = if (open or state.focused or state.hovered) self.tokens.accent else self.tokens.border;
-        try self.rectId(x, y, w, h, self.tokens.surface_elevated, border, 1.0, 7.0, base_node_id);
-        const ty = y + (h - 13.0) * 0.5;
-        try self.textBox(x + 10.0, ty, @max(8.0, w - 32.0), 15.0, selected_label, 13, self.tokens.text_primary, .ellipsis, 0.0);
-        try self.icon(.chevron_down, x + w - 22.0, y + (h - 12.0) * 0.5, 12.0, self.tokens.text_muted, 1.6);
-
-        if (open and options.len > 0) {
-            const row_h: f32 = 28.0;
-            const menu_h = @as(f32, @floatFromInt(options.len)) * row_h + 8.0;
-            const menu_y = y + h + 4.0;
-            try self.push(.{
-                .rect = .{ x, menu_y, w, menu_h },
-                .radii = .{ 8, 8, 8, 8 },
-                .fill_rgba = .{ self.tokens.surface_elevated[0], self.tokens.surface_elevated[1], self.tokens.surface_elevated[2], 1.0 },
-                .border_rgba = self.tokens.border,
-                .border_width = 1.0,
-                .shadow_rgba = self.tokens.shadow,
-                .shadow_blur = 10.0,
-                .shadow_offset_y = 4.0,
-            });
-            for (options, 0..) |opt, idx| {
-                const ry = menu_y + 4.0 + @as(f32, @floatFromInt(idx)) * row_h;
-                const is_hov = if (hovered_opt) |ho| ho == idx else false;
-                self.registerCursor(x + 4.0, ry, w - 8.0, row_h, .pointer);
-                if (is_hov) {
-                    try self.rectId(x + 4.0, ry, w - 8.0, row_h, .{ self.tokens.accent[0], self.tokens.accent[1], self.tokens.accent[2], 0.22 }, .{ 0, 0, 0, 0 }, 0.0, 5.0, base_node_id + 1 + @as(u32, @intCast(idx)));
-                } else {
-                    try self.rectId(x + 4.0, ry, w - 8.0, row_h, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, 0.0, 5.0, base_node_id + 1 + @as(u32, @intCast(idx)));
-                }
-                try self.textBox(x + 12.0, ry + (row_h - 13.0) * 0.5, @max(8.0, w - 24.0), 15.0, opt, 13, self.tokens.text_primary, .ellipsis, 0.0);
-            }
-        }
-    }
-
-    /// Emits a vertical scrollbar track + proportional thumb for scroll containers.
-    pub fn scrollBar(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        scroll_y: f32,
-        content_h: f32,
-        viewport_h: f32,
-        thumb_hovered: bool,
-        node_id: u32,
-    ) !void {
-        if (content_h <= viewport_h or h <= 8.0) return;
-        const r = w * 0.5;
-        try self.rect(x, y, w, h, .{ self.tokens.surface[0], self.tokens.surface[1], self.tokens.surface[2], 0.45 }, .{ 0, 0, 0, 0 }, 0.0, r);
-        const ratio = std.math.clamp(viewport_h / content_h, 0.08, 1.0);
-        const thumb_h = @max(18.0, h * ratio);
-        const max_scroll = @max(1.0, content_h - viewport_h);
-        const t = std.math.clamp(scroll_y / max_scroll, 0.0, 1.0);
-        const thumb_y = y + (h - thumb_h) * t;
-        self.registerCursor(x, thumb_y, w, thumb_h, .grab);
-        const thumb_col = if (thumb_hovered) self.tokens.accent else self.tokens.text_muted;
-        try self.rectId(x, thumb_y, w, thumb_h, thumb_col, .{ 0, 0, 0, 0 }, 0.0, r, node_id);
-    }
-
-    /// Emits a viewport-clamped floating tooltip near `(anchor_x, anchor_y)`.
-    pub fn tooltip(
-        self: *DrawBuilder,
-        anchor_x: f32,
-        anchor_y: f32,
-        viewport_w: f32,
-        viewport_h: f32,
-        text: []const u8,
-    ) !void {
-        if (text.len == 0) return;
-        const tw = self.atlas.measureWidthWeighted(text, 12, .medium);
-        const box_w = tw + 16.0;
-        const box_h: f32 = 24.0;
-        const tx = std.math.clamp(anchor_x, 6.0, @max(6.0, viewport_w - box_w - 6.0));
-        const ty = if (anchor_y - box_h - 6.0 >= 4.0)
-            anchor_y - box_h - 6.0
-        else
-            @min(@max(4.0, viewport_h - box_h - 4.0), anchor_y + 18.0);
-        try self.push(.{
-            .rect = .{ tx, ty, box_w, box_h },
-            .radii = .{ 6, 6, 6, 6 },
-            .fill_rgba = .{ self.tokens.surface_elevated[0], self.tokens.surface_elevated[1], self.tokens.surface_elevated[2], 1.0 },
-            .border_rgba = self.tokens.border,
-            .border_width = 1.0,
-            .shadow_rgba = self.tokens.shadow,
-            .shadow_blur = 8.0,
-            .shadow_offset_y = 2.0,
-        });
-        try self.atlas.emitTextWeighted(self.buf, &self.len, text, tx + 8.0, ty + 6.0, 12, .medium, self.tokens.text_primary, self.currentClip());
-    }
-
-    /// Emits a dimmed backdrop scrim and centered opaque modal dialog card, returning the dialog's `[x, y, w, h]` body rect.
-    pub fn modalDialog(
-        self: *DrawBuilder,
-        viewport_w: f32,
-        viewport_h: f32,
-        dialog_w: f32,
-        dialog_h: f32,
-        title: []const u8,
-        node_id: u32,
-    ) ![4]f32 {
-        try self.rect(0, 0, viewport_w, viewport_h, .{ 0.0, 0.0, 0.0, 0.55 }, .{ 0, 0, 0, 0 }, 0.0, 0.0);
-        const dx = @max(12.0, (viewport_w - dialog_w) * 0.5);
-        const dy = @max(12.0, (viewport_h - dialog_h) * 0.5);
-        try self.push(.{
-            .rect = .{ dx, dy, dialog_w, dialog_h },
-            .radii = .{ 12, 12, 12, 12 },
-            .fill_rgba = .{ self.tokens.surface[0], self.tokens.surface[1], self.tokens.surface[2], 1.0 },
-            .border_rgba = self.tokens.border,
-            .border_width = 1.2,
-            .shadow_rgba = self.tokens.shadow,
-            .shadow_blur = 18.0,
-            .shadow_offset_y = 6.0,
-            .node_id = node_id,
-        });
-        if (title.len > 0) {
-            try self.atlas.emitTextWeighted(self.buf, &self.len, title, dx + 18.0, dy + 16.0, 15, .semibold, self.tokens.text_primary, self.currentClip());
-        }
-        return .{ dx + 18.0, dy + 44.0, @max(0.0, dialog_w - 36.0), @max(0.0, dialog_h - 60.0) };
     }
 
     pub fn card(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32, glass: bool) !void {
@@ -1101,7 +682,7 @@ test "kit draw builder composes card, badge, toggle, clip stack, overflow modes,
     try std.testing.expectEqual(CursorKind.default, ui.resolveCursor(5, 5));
 }
 
-test "kit declarative VStack/HStack/Grid layout, auto-sized containers, paragraph wrapping, and stateful widget kit" {
+test "kit declarative VStack/HStack/Grid layout stacks and paragraph wrapping" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
@@ -1113,15 +694,15 @@ test "kit declarative VStack/HStack/Grid layout, auto-sized containers, paragrap
 
     ui.beginVStack(16, 16, 420, 320, 12, 10);
     const header_slot = ui.nextSlot(0, 32);
-    const tabs = [_][]const u8{ "Canvas", "Layers", "Export" };
-    try ui.tabBar(header_slot[0], header_slot[1], header_slot[2], header_slot[3], &tabs, 0, 1, 0, 100);
+    try ui.rectId(header_slot[0], header_slot[1], header_slot[2], header_slot[3], dark.surface, dark.border, 1.0, 8.0, 100);
 
-    const input_slot = ui.nextSlot(0, 32);
-    try ui.textInput(input_slot[0], input_slot[1], input_slot[2], input_slot[3], "burin_studio.zig", "Search...", 5, 0, 5, .{ .focused = true }, 200);
+    ui.beginHStack(header_slot[0], header_slot[1] + 42.0, header_slot[2], 32, 0, 8);
+    const left_btn = ui.nextSlot(120, 0);
+    const right_btn = ui.nextSlot(120, 0);
+    try std.testing.expect(right_btn[0] > left_btn[0] + left_btn[2]);
+    ui.endStack();
 
-    const slider_slot = ui.nextSlot(0, 24);
-    try ui.slider(slider_slot[0], slider_slot[1], slider_slot[2], slider_slot[3], 0.72, .{ .hovered = true }, dark.accent, 300);
-
+    ui.spacer(42.0);
     const para_slot = ui.nextSlot(0, 56);
     const para_dim = try ui.paragraph(
         para_slot[0],
@@ -1133,24 +714,18 @@ test "kit declarative VStack/HStack/Grid layout, auto-sized containers, paragrap
         3,
     );
     try std.testing.expect(para_dim[0] > 40.0 and para_dim[1] >= 16.0);
+    try ui.focusRing(para_slot[0], para_slot[1], para_slot[2], para_slot[3], 6.0, dark.accent);
 
-    const btn_box = try ui.autoButton(
-        para_slot[0],
-        para_slot[1] + 64.0,
-        "Render",
-        .play,
-        .{ .family = .ui_sans, .weight = .semibold, .px_height = 13, .color = dark.text_primary },
-        12.0,
-        7.0,
-        dark.accent,
-        dark.border,
-        8.0,
-        400,
-    );
-    try std.testing.expect(btn_box[2] > 50.0 and btn_box[3] >= 25.0);
-
-    try ui.scrollBar(444, 16, 8, 240, 60.0, 720.0, 240.0, true, 500);
+    ui.beginGrid(16, 200, 420, 120, 3, 8, 8);
+    const g0 = ui.nextSlot(0, 40);
+    const g1 = ui.nextSlot(0, 40);
+    const g2 = ui.nextSlot(0, 40);
+    const g3 = ui.nextSlot(0, 40);
+    try std.testing.expect(g1[0] > g0[0]);
+    try std.testing.expect(g2[0] > g1[0]);
+    try std.testing.expect(g3[1] > g0[1]);
     ui.endStack();
 
-    try std.testing.expect(ui.len > 25);
+    ui.endStack();
+    try std.testing.expect(ui.len > 15);
 }

@@ -370,6 +370,19 @@ pub fn build(b: *std.Build) void {
     });
     const run_wasm_tests = b.addRunArtifact(wasm_tests);
 
+    const blueprint_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("blueprints/all_tests.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    const run_blueprint_tests = b.addRunArtifact(blueprint_tests);
+    const blueprint_step = b.step("test-blueprints", "Compile and ui_verifier-check all copyable UI blueprints");
+    blueprint_step.dependOn(&run_blueprint_tests.step);
+
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
@@ -416,6 +429,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
+    audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&win32_embed_check.step);
 }
