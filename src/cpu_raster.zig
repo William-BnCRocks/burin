@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const instance = @import("instance.zig");
 const theme = @import("theme.zig");
 const atlas_mod = @import("atlas.zig");
+const image_atlas_mod = @import("image_atlas.zig");
 const spatial_grid = @import("spatial_grid.zig");
 const damage_mod = @import("damage.zig");
 
@@ -125,7 +126,7 @@ pub fn rasterize(
 }
 
 /// Full CPU reference rasterizer supporting rects, gradients, frosted-glass backdrop blur,
-/// ambient glows, capsule segments, radial arcs, and R8 glyph atlas text.
+/// ambient glows, capsule segments, radial arcs, R8 glyph atlas text, and RGBA8 textured images.
 /// If `scratch_pixels` is provided (same size as `fb.pixels`), `backdrop_blur` performs
 /// a true two-pass separable blur of the underlying framebuffer.
 /// Composites `instances` over an existing framebuffer without clearing it,
@@ -134,6 +135,16 @@ pub fn rasterizeOverlayWithAtlas(
     fb: *Framebuffer,
     instances: []const instance.Instance,
     glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    scratch_pixels: ?[]u8,
+) void {
+    rasterizeOverlayWithAtlases(fb, instances, glyph_atlas, null, scratch_pixels);
+}
+
+pub fn rasterizeOverlayWithAtlases(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    image_atlas: ?*const image_atlas_mod.ImageAtlas,
     scratch_pixels: ?[]u8,
 ) void {
     for (instances) |*raw_inst| {
@@ -148,6 +159,7 @@ pub fn rasterizeOverlayWithAtlas(
             .glow => drawGlow(fb, inst),
             .segment => drawSegment(fb, inst),
             .arc => drawArc(fb, inst),
+            .image => drawImage(fb, inst, image_atlas),
         }
     }
 }
@@ -233,6 +245,7 @@ pub fn rasterizeTiledDamageWithAtlas(
                     .glow => drawGlow(fb, &clipped),
                     .segment => drawSegment(fb, &clipped),
                     .arc => drawArc(fb, &clipped),
+                    .image => drawImage(fb, &clipped, null),
                 }
             }
         }
@@ -259,22 +272,19 @@ pub fn rasterizeWithAtlas(
     glyph_atlas: ?*const atlas_mod.GlyphAtlas,
     scratch_pixels: ?[]u8,
 ) void {
-    fb.clear(clear_color);
+    rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, null, scratch_pixels);
+}
 
-    for (instances) |*raw_inst| {
-        raw_inst.assertValid();
-        const scaled = scaleInstanceForFb(raw_inst, fb.scale_factor);
-        const inst = &scaled;
-        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
-        switch (k) {
-            .rect => drawRect(fb, inst),
-            .glyph => if (glyph_atlas) |ga| drawGlyph(fb, inst, ga),
-            .backdrop_blur => drawBackdropBlur(fb, inst, scratch_pixels),
-            .glow => drawGlow(fb, inst),
-            .segment => drawSegment(fb, inst),
-            .arc => drawArc(fb, inst),
-        }
-    }
+pub fn rasterizeWithAtlases(
+    fb: *Framebuffer,
+    instances: []const instance.Instance,
+    clear_color: theme.Color,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    image_atlas: ?*const image_atlas_mod.ImageAtlas,
+    scratch_pixels: ?[]u8,
+) void {
+    fb.clear(clear_color);
+    rasterizeOverlayWithAtlases(fb, instances, glyph_atlas, image_atlas, scratch_pixels);
 }
 
 fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
@@ -282,7 +292,7 @@ fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Insta
     var out = inst.*;
     const k = std.enums.fromInt(instance.Kind, out.kind) orelse unreachable;
     switch (k) {
-        .glyph => {
+        .glyph, .image => {
             // Scale logical screen rect into physical framebuffer pixels; preserve physical atlas UVs in `radii`.
             out.rect[0] *= scale;
             out.rect[1] *= scale;
@@ -792,6 +802,78 @@ fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_
     }
 }
 
+/// Renders an RGBA8 textured image quad (`Kind.image`) with rounded-corner SDF clipping
+/// (`inst.shadow_offset_x` stores the corner radius) and optional border ring (`inst.border_width`).
+fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const image_atlas_mod.ImageAtlas) void {
+    if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) return;
+    const b = computeClippedBounds(fb, inst, inst.rect[0], inst.rect[1], inst.rect[0] + inst.rect[2], inst.rect[1] + inst.rect[3]);
+    const x0 = b[0];
+    const y0 = b[1];
+    const x1 = b[2];
+    const y1 = b[3];
+    if (x0 >= x1 or y0 >= y1) return;
+
+    const uv_x0 = inst.radii[0];
+    const uv_y0 = inst.radii[1];
+    const uw = inst.radii[2] - uv_x0;
+    const vh = inst.radii[3] - uv_y0;
+    if (uw <= 0.0 or vh <= 0.0) return;
+
+    const half_w = inst.rect[2] * 0.5;
+    const half_h = inst.rect[3] * 0.5;
+    const cx = inst.rect[0] + half_w;
+    const cy = inst.rect[1] + half_h;
+    const corner_r = std.math.clamp(inst.shadow_offset_x, 0.0, @min(half_w, half_h));
+    const has_border = inst.border_width > 0.001 and inst.border_rgba[3] > 0.001;
+
+    const inv_rw = 1.0 / inst.rect[2];
+    const inv_rh = 1.0 / inst.rect[3];
+    const max_u_f: f32 = @floatFromInt(image_atlas_mod.IMAGE_ATLAS_W - 1);
+    const max_v_f: f32 = @floatFromInt(image_atlas_mod.IMAGE_ATLAS_H - 1);
+
+    var py: u32 = y0;
+    while (py < y1) : (py += 1) {
+        const sample_y: f32 = @as(f32, @floatFromInt(py)) + 0.5;
+        const ty = std.math.clamp((sample_y - inst.rect[1]) * inv_rh, 0.0, 0.9999);
+        const av: u32 = @intFromFloat(std.math.clamp(uv_y0 + ty * vh, 0.0, max_v_f));
+        const a_row: usize = @as(usize, av) * @as(usize, image_atlas_mod.IMAGE_ATLAS_W) * 4;
+        const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+
+        var px: u32 = x0;
+        while (px < x1) : (px += 1) {
+            const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+            const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, corner_r);
+            const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
+            if (cov <= 0.001) continue;
+
+            const tx = std.math.clamp((sample_x - inst.rect[0]) * inv_rw, 0.0, 0.9999);
+            const au: u32 = @intFromFloat(std.math.clamp(uv_x0 + tx * uw, 0.0, max_u_f));
+
+            const tex_col: theme.Color = if (ia_opt) |ia| blk: {
+                const tex_off = a_row + @as(usize, au) * 4;
+                break :blk .{
+                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 0])) / 255.0) * inst.fill_rgba[0],
+                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 1])) / 255.0) * inst.fill_rgba[1],
+                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 2])) / 255.0) * inst.fill_rgba[2],
+                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 3])) / 255.0) * inst.fill_rgba[3],
+                };
+            } else inst.fill_rgba;
+
+            const pix_off = row_off + @as(usize, px) * 4;
+            if (tex_col[3] > 0.001) {
+                blendPixel(fb.pixels[pix_off..][0..4], tex_col, cov);
+            }
+            if (has_border) {
+                const inner_cov = std.math.clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
+                const ring_cov = @max(0.0, cov - inner_cov);
+                if (ring_cov > 0.001) {
+                    blendPixel(fb.pixels[pix_off..][0..4], inst.border_rgba, ring_cov);
+                }
+            }
+        }
+    }
+}
+
 /// Signed distance to an axis-aligned rounded box centered at the origin.
 pub fn sdRoundedBox(px: f32, py: f32, bx: f32, by: f32, r: f32) f32 {
     const qx = @abs(px) - bx + r;
@@ -889,8 +971,12 @@ fn floatToU8(v: f32) u8 {
 pub fn pngBufferSize(width: u32, height: u32) usize {
     const raw_scanlines: usize = @as(usize, height) * (@as(usize, width) * 4 + 1);
     const block_count: usize = (raw_scanlines + 65534) / 65535;
-    const zlib_size: usize = 2 + raw_scanlines + block_count * 5 + 4;
+    const zlib_size: usize = 2 + raw_len_calc(width, height) + block_count * 5 + 4;
     return 8 + 25 + 12 + zlib_size + 12;
+}
+
+inline fn raw_len_calc(width: u32, height: u32) usize {
+    return @as(usize, height) * (@as(usize, width) * 4 + 1);
 }
 
 /// Encodes `fb` into a valid, uncompressed RGBA8 PNG inside caller-provided `out`.
@@ -996,7 +1082,7 @@ fn writeChunk(out: []u8, start_pos: usize, chunk_type: *const [4]u8, data: []con
     return pos;
 }
 
-test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, and glyph" {
+test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, glyph, and textured image quad" {
     const gpa = std.testing.allocator;
     var pixels: [64 * 64 * 4]u8 = undefined;
     var scratch: [64 * 64 * 4]u8 = undefined;
@@ -1005,6 +1091,19 @@ test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, and gly
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
     ga.reset();
+
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    ia.reset();
+    var img_tex: [4 * 4 * 4]u8 = undefined;
+    var ti: usize = 0;
+    while (ti < img_tex.len) : (ti += 4) {
+        img_tex[ti + 0] = 240;
+        img_tex[ti + 1] = 80;
+        img_tex[ti + 2] = 160;
+        img_tex[ti + 3] = 255;
+    }
+    const img_entry = try ia.uploadRgba(4, 4, &img_tex);
 
     var insts: [16]instance.Instance = @splat(.{});
     var n: u32 = 0;
@@ -1034,11 +1133,21 @@ test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, and gly
         .kind = @backingInt(instance.Kind.arc),
     };
     n += 1;
+    insts[n] = image_atlas_mod.computeFittedImageQuad(.{ 42, 42, 16, 16 }, img_entry, .cover).toInstance(
+        4.0,
+        .{ 1.0, 1.0, 1.0, 1.0 },
+        .{ 1.0, 1.0, 1.0, 0.5 },
+        1.0,
+        null,
+        99,
+        n,
+    );
+    n += 1;
     try ga.emitText(&insts, &n, "HI", 22, 24, 14, theme.DARK.text_primary, null);
 
-    rasterizeWithAtlas(&fb, insts[0..n], theme.DARK.bg, ga, &scratch);
+    rasterizeWithAtlases(&fb, insts[0..n], theme.DARK.bg, ga, ia, &scratch);
     const h1 = fb.hash64();
-    rasterizeWithAtlas(&fb, insts[0..n], theme.DARK.bg, ga, &scratch);
+    rasterizeWithAtlases(&fb, insts[0..n], theme.DARK.bg, ga, ia, &scratch);
     try std.testing.expectEqual(h1, fb.hash64());
 
     var png_buf: [32768]u8 = undefined;
