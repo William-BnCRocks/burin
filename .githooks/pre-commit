@@ -8,13 +8,14 @@ cd "$repo_root"
 git diff --cached --check
 
 # 2. Block secrets and local build caches
-staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+staged_files="$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR)"
 [ -z "$staged_files" ] && exit 0
 
 zig_list=""
 OLD_IFS="$IFS"
 IFS='
 '
+set -f
 for path in $staged_files; do
   case "$path" in
     .env|.env.*|*.pem|*.key|*.p12|.zig-cache/*|zig-out/*|zig-pkg/*)
@@ -32,13 +33,17 @@ done
 zig_bin="${ZIG_BIN:-zig}"
 if [ -n "$zig_list" ] && command -v "$zig_bin" >/dev/null 2>&1; then
   for zf in $zig_list; do
-    [ -n "$zf" ] && "$zig_bin" fmt --check "$zf"
+    [ -n "$zf" ] && "$zig_bin" fmt --check -- "$zf"
   done
 fi
+set +f
 IFS="$OLD_IFS"
 
-# 4. Block workaround/rationalization comments in added lines
-if git diff --cached -U0 -- ':!.githooks/*' | grep -Ei '^\+.*((^|[[:space:]])//|/\*)[[:space:]]*(hack|workaround|release later|temporary([[:space:]]+(fix|hack|workaround)|:|!|$))' >/dev/null 2>&1; then
+# 4. Block workaround/rationalization comments in added lines (ignoring quoted string literals)
+if git diff --cached -U0 -- ':!.githooks/*' \
+  | grep -E '^\+[^+]' \
+  | sed -E 's/"([^"\\]|\\.)*"/""/g; s/'\''([^'\''\\]|\\.)*'\''/'\'''\''/g' \
+  | grep -Ei '^\+([[:space:]]*|.*[[:space:]])(//|/\*)[[:space:]]*(hack|workaround|release later|temporary([[:space:]]+(fix|hack|workaround)|:|!|$))' >/dev/null 2>&1; then
   echo "pre-commit: blocked workaround comment (fix root cause or document a real invariant)" >&2
   exit 1
 fi

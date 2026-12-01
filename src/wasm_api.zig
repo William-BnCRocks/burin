@@ -17,6 +17,7 @@ const games3d = @import("games3d.zig");
 const apps_classic = @import("apps_classic.zig");
 const apps_studio = @import("apps_studio.zig");
 const apps_etch = @import("apps_etch.zig");
+const dom_patch = @import("etch_dom_patch.zig");
 
 const MAX_WASM_W: u32 = 960;
 const MAX_WASM_H: u32 = 540;
@@ -362,6 +363,10 @@ pub export fn burin_wasm_cmd_ptr() [*]u8 {
 
 pub export fn burin_wasm_ingest() i32 {
     const cmd = protocol.Command.fromBytes(&g_cmd_scratch) catch return -2;
+    if (cmd.header.opcode == @backingInt(protocol.Opcode.set_viewport)) {
+        const vp = cmd.payload.viewport;
+        if (vp.width == 0 or vp.height == 0 or vp.width > MAX_WASM_W or vp.height > MAX_WASM_H) return -3;
+    }
     g_kernel.ingest(&cmd) catch return -3;
     return 0;
 }
@@ -573,9 +578,42 @@ pub export fn burin_wasm_etch_set_node_href(node_id: u32, ptr: [*]const u8, len:
 }
 
 pub export fn burin_wasm_etch_invoke_node(node_id: u32) i32 {
+    const action_kind: protocol.ActionKind = blk: {
+        if (g_etch.comp.kernel.arena.findIndexById(node_id)) |idx| {
+            if (g_etch.comp.kernel.arena.nodes[idx].style.role == .switch_ctrl) {
+                break :blk .toggle;
+            }
+        }
+        break :blk .click;
+    };
     var cmd: protocol.Command = .{
         .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = g_etch.seq },
-        .payload = .{ .invoke_node = .{ .node_id = node_id, .action = @backingInt(protocol.ActionKind.toggle) } },
+        .payload = .{ .invoke_node = .{ .node_id = node_id, .action = @backingInt(action_kind) } },
+    };
+    g_etch.seq +%= 1;
+    cmd.finalize();
+    const emitted = g_etch.comp.dispatch(&cmd) catch return -2;
+    var saw_err = false;
+    var i: u32 = 0;
+    while (i < emitted) : (i += 1) {
+        if (g_etch.comp.outbox.popBack()) |resp| {
+            if (resp.header.kind == @backingInt(protocol.ResponseKind.err)) saw_err = true;
+        }
+    }
+    return if (saw_err) -4 else 0;
+}
+
+pub export fn burin_wasm_etch_focus_node(node_id: u32) i32 {
+    if (node_id == 0) {
+        g_etch.comp.focused_node = 0;
+        _ = g_etch.comp.dom_patches.push(
+            dom_patch.DomPatch.initText(.set_focus, 0, 0, g_etch.comp.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, ""),
+        );
+        return 0;
+    }
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = g_etch.seq },
+        .payload = .{ .invoke_node = .{ .node_id = node_id, .action = @backingInt(protocol.ActionKind.focus) } },
     };
     g_etch.seq +%= 1;
     cmd.finalize();
@@ -627,7 +665,9 @@ pub export fn burin_wasm_etch_island_step(width: f32, height: f32, dt_ns: u64) u
     g_island_phase += dt_s * 1.8;
 
     const hash_bits = g_etch.comp.stateHash64();
-    const route = g_etch.comp.route.pathSlice();
+    const full_route = g_etch.comp.route.pathSlice();
+    const route_end = std.mem.indexOfAny(u8, full_route, "?#") orelse full_route.len;
+    const route = full_route[0..route_end];
     const is_telemetry = std.mem.eql(u8, route, "/telemetry");
     const is_canvas = std.mem.eql(u8, route, "/canvas");
 
@@ -1066,8 +1106,8 @@ inline fn drawFastEdge(pixels: []u8, w: u32, h: u32, x0: f32, y0: f32, x1: f32, 
 }
 
 pub export fn burin_wasm_render_rgba() [*]const u8 {
-    const w = g_kernel.viewport_w;
-    const h = g_kernel.viewport_h;
+    const w = @min(g_kernel.viewport_w, MAX_WASM_W);
+    const h = @min(g_kernel.viewport_h, MAX_WASM_H);
     const len: usize = @as(usize, w) * @as(usize, h) * 4;
     var fb = cpu_raster.Framebuffer.init(w, h, g_pixels[0..len]);
     const tok = theme.resolve(g_dark_mode);

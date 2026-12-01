@@ -85,11 +85,20 @@ function makeFakeDom() {
       this.tagName = tagName.toUpperCase();
       this.attrs = new Map();
       this.children = [];
+      this.style = {};
       this.parent = null;
       this.nodeValue = "";
       this.value = "";
       this.width = 0;
       this.height = 0;
+    }
+    focus() {
+      if (globalThis.document) globalThis.document.activeElement = this;
+    }
+    blur() {
+      if (globalThis.document && globalThis.document.activeElement === this) {
+        globalThis.document.activeElement = null;
+      }
     }
     get childElementCount() {
       return this.children.filter((c) => c.nodeType === 1).length;
@@ -134,8 +143,11 @@ function makeFakeDom() {
     }
     remove() {
       if (!this.parent) return;
-      const idx = this.parent.children.indexOf(this);
-      if (idx >= 0) this.parent.children.splice(idx, 1);
+      const list = Array.isArray(this.parent.children) ? this.parent.children : this.parent._rawChildren;
+      if (Array.isArray(list)) {
+        const idx = list.indexOf(this);
+        if (idx >= 0) list.splice(idx, 1);
+      }
       this.parent = null;
     }
     querySelectorAll(sel) {
@@ -298,26 +310,73 @@ async function checkWasmAndDomHostParity() {
   assert.equal(host.nodes.has(9002), false, "OP_REMOVE_NODE must recursively remove descendant node");
   assert.equal(host.islands.has(9002), false, "OP_REMOVE_NODE must recursively clean up descendant islands");
 
-  // Verify OP_RESYNC stops applying stale trailing patches in the same batch, and corrupt frames trigger OP_RESYNC.
+  // Verify container role-changing upsert preserves child elements even when el.children is a non-Array HTMLCollection.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 9301, parentId: 0, text: "Box" }));
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9302, parentId: 9301, text: "Inner" }));
+  const boxEl = host.nodes.get(9301);
+  const rawChildren = boxEl.children;
+  boxEl._rawChildren = rawChildren;
+  Object.defineProperty(boxEl, "children", {
+    get() {
+      return {
+        length: rawChildren.length,
+        [Symbol.iterator]: function* () {
+          for (const item of rawChildren) yield item;
+        },
+      };
+    },
+  });
+  assert.equal(Array.isArray(boxEl.children), false, "Simulated HTMLCollection must not be an Array");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 6, nodeId: 9301, parentId: 0, text: "HeadingBox" }));
+  assert.equal(host.nodes.get(9301).tagName, "H2", "Container 9301 must become H2");
+  assert.equal(host.nodes.get(9302).parent, host.nodes.get(9301), "Child 9302 must remain attached to replacement H2");
+
+  // Verify OP_SET_RECT updates both data-rect and inline CSS width/height.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_RECT, nodeId: 14, rect: [0, 132, 73, 51] }));
+  assert.equal(host.nodes.get(14).getAttribute("data-rect"), "0.0,132.0,73.0,51.0");
+  assert.equal(host.nodes.get(14).style.width, "73px");
+  assert.equal(host.nodes.get(14).style.height, "51px");
+
+  // Verify OP_SET_FOCUS sets and clears focus (nodeId === 0).
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_FOCUS, nodeId: 14, flags: 4 }));
+  assert.equal(globalThis.document.activeElement, host.nodes.get(14), "OP_SET_FOCUS must focus node 14");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_FOCUS, nodeId: 0, flags: 0 }));
+  assert.equal(globalThis.document.activeElement, null, "OP_SET_FOCUS with nodeId 0 must clear focus");
+
+  // Verify deep-link query/hash routes in burin_wasm_etch_island_step select the matching view palette.
+  const teleQuery = new TextEncoder().encode("/telemetry?tab=2#chart");
+  mem().set(teleQuery, cmdPtr);
+  assert.equal(ex.burin_wasm_etch_navigate(cmdPtr, teleQuery.length), 0);
+  while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
+  const instCount = ex.burin_wasm_etch_island_step(640, 360, 16_000_000n);
+  assert.ok(instCount > 0);
+  const instPtr = ex.burin_wasm_etch_island_instances_ptr();
+  const firstFillR = new DataView(ex.memory.buffer, instPtr, 128).getFloat32(32, true);
+  assert.ok(Math.abs(firstFillR - 0.98) < 0.02, `Expected telemetry fill R~0.98 for /telemetry?tab=2#chart, got ${firstFillR}`);
+
+  // Verify hosts/web/index.html ships pre-rendered semantic [data-node-id] markup before JavaScript executes.
+  const indexHtmlSrc = fs.readFileSync(path.join(repoRoot, "hosts/web/index.html"), "utf8");
+  assert.ok(indexHtmlSrc.includes('data-node-id="10"') && indexHtmlSrc.includes('data-node-id="17"'), "hosts/web/index.html must ship pre-rendered semantic node IDs in #ssr-mount");
+
+  // Verify OP_RESYNC stops applying stale trailing structural patches while preserving trailing route patches, and corrupt frames trigger OP_RESYNC.
   const batchWithResync = new Uint8Array(dom.PATCH_SIZE * 2);
   batchWithResync.set(encodePatch({ op: dom.OP_RESYNC }), 0);
   batchWithResync.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9999, parentId: 0, text: "StaleAfterResync" }), dom.PATCH_SIZE);
   host.applyPatchBuffer(batchWithResync);
   assert.equal(resyncCount, 1, "OP_RESYNC must invoke onResync callback");
-  assert.equal(host.nodes.has(9999), false, "OP_RESYNC must stop applying trailing patches in the same batch");
+  assert.equal(host.nodes.has(9999), false, "OP_RESYNC must stop applying trailing structural patches in the same batch");
 
   const corruptFrame = new Uint8Array(dom.PATCH_SIZE);
   corruptFrame[0] = 0xFF;
   host.applyPatchBuffer(corruptFrame);
   assert.equal(resyncCount, 2, "Corrupt patch frame must trigger OP_RESYNC");
 
-  const sec10 = globalThis.document.createElement("section");
-  sec10.setAttribute("data-surface-id", "10");
-  root.appendChild(sec10);
+  // Verify OP_INSERT_NODE for a new surface automatically creates section[data-surface-id] and OP_REMOVE_SURFACE removes it.
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9010, parentId: 0, surfaceId: 10, text: "SurfBtn" }));
-  assert.equal(host.nodes.get(9010).parent, sec10, "OP_INSERT_NODE with surfaceId must mount inside matching surface section");
+  const autoSec10 = host.nodes.get(9010)?.parent;
+  assert.ok(autoSec10 && autoSec10.getAttribute("data-surface-id") === "10", "OP_INSERT_NODE with surfaceId must auto-create surface section");
   host.applyPatchBuffer(encodePatch({ op: dom.OP_REMOVE_SURFACE, surfaceId: 10 }));
-  assert.equal(root.children.includes(sec10), false, "OP_REMOVE_SURFACE must remove surface section");
+  assert.equal(root.children.includes(autoSec10), false, "OP_REMOVE_SURFACE must remove surface section");
   assert.equal(host.nodes.has(9010), false, "OP_REMOVE_SURFACE must unindex nodes inside removed surface");
 
   unmountedIslands = [];

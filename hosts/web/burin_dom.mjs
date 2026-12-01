@@ -150,8 +150,8 @@ void main() {
     box_min = a_rect.xy - vec2(pad);
     box_max = a_rect.xy + vec2(pad);
   } else {
-    float has_grad = (a_meta.y & 4u) != 0u ? 1.0 : 0.0;
-    float has_spec = (a_meta.y & 2u) != 0u ? 1.0 : 0.0;
+    float has_grad = (a_meta.y & 2u) != 0u ? 1.0 : 0.0;
+    float has_spec = (a_meta.y & 4u) != 0u ? 1.0 : 0.0;
     float sox = has_grad > 0.5 ? 0.0 : abs(a_params.z);
     float soy = has_spec > 0.5 ? 0.0 : abs(a_params.w);
     float pad = a_params.y * 2.5 + max(sox, soy) + 2.0;
@@ -254,7 +254,7 @@ void main() {
     fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
   } else if (v_kind == 5u) {
     float sweep = clamp(v_radii.y, 0.0, 6.2831853);
-    if (sweep <= 1e-4) discard;
+    if (v_rect.z <= 0.5 || sweep <= 1e-4) discard;
     vec2 d = v_logical_pos - v_rect.xy;
     float radius = v_rect.z;
     float half_t = max(0.5, v_rect.w * 0.5);
@@ -267,8 +267,17 @@ void main() {
       arc_d = min(length(d - c0), length(d - c1));
     }
     float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
-    if (cov <= 0.001) discard;
-    fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    float glow = v_radii.z;
+    float glow_a = 0.0;
+    if (glow > 0.1 && v_shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
+      float gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
+      glow_a = v_shadow_rgba.a * gt * gt;
+    }
+    float stroke_a = v_fill_rgba.a * cov;
+    float out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
+    if (out_a <= 0.001) discard;
+    vec3 out_rgb = (v_fill_rgba.rgb * stroke_a + v_shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
+    fragColor = vec4(out_rgb, out_a);
   } else if (v_kind == 6u) {
     vec2 half_ext = v_rect.zw * 0.5;
     vec2 center = v_rect.xy + half_ext;
@@ -291,7 +300,7 @@ void main() {
     float sd = sdRoundedBox4(v_logical_pos - center, half_ext, v_radii);
     float cov = clamp(0.5 - sd, 0.0, 1.0);
     if (cov <= 0.001) discard;
-    bool has_grad = (v_flags & 4u) != 0u;
+    bool has_grad = (v_flags & 2u) != 0u;
     vec4 col = v_fill_rgba;
     if (has_grad) {
       float nx = (v_logical_pos.x - v_rect.x) / max(v_rect.z, 1.0);
@@ -455,7 +464,11 @@ export class BurinWebGL2Island {
     if (count === 0) return;
 
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    if (typeof gl.blendFuncSeparate === "function") {
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
     gl.useProgram(this.program);
     gl.uniform2f(this.uViewport, logicalW, logicalH);
     gl.uniform1i(this.uGlyphAtlas, 0);
@@ -494,6 +507,8 @@ export class BurinDomHost {
     this.nodes = new Map();
     this.islands = new Map();
     this.resizeObserver = null;
+    this.focusedNodeId = 0;
+    this._applyingFocus = false;
     this._indexExistingDom();
     this._bindEvents();
   }
@@ -503,6 +518,13 @@ export class BurinDomHost {
   }
 
   _indexExistingDom() {
+    if (typeof this.root?.querySelector === "function") {
+      const mainEl = this.root.querySelector("main[data-focused-node]");
+      if (mainEl) {
+        const fid = Number(mainEl.getAttribute("data-focused-node"));
+        if (Number.isFinite(fid) && fid > 0) this.focusedNodeId = fid;
+      }
+    }
     for (const r of this._allRoots()) {
       if (typeof r.querySelectorAll !== "function") continue;
       const els = r.querySelectorAll("[data-node-id]");
@@ -510,6 +532,16 @@ export class BurinDomHost {
         const id = Number(el.getAttribute("data-node-id"));
         if (Number.isFinite(id) && id > 0) {
           this.nodes.set(id, el);
+          const rectAttr = el.getAttribute?.("data-rect");
+          const dataRole = el.getAttribute?.("data-role");
+          if (rectAttr && el.style && dataRole !== "panel" && dataRole !== "canvas_island") {
+            const parts = rectAttr.split(",").map(Number);
+            if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+              el.style.boxSizing = "border-box";
+              el.style.width = `${parts[2]}px`;
+              el.style.height = `${parts[3]}px`;
+            }
+          }
           if (el.tagName === "CANVAS" || el.hasAttribute("data-burin-island-id")) {
             this._registerIsland(id, el);
           }
@@ -547,14 +579,27 @@ export class BurinDomHost {
       this.callbacks.onKeyDown?.(id, ev.key, ev);
     };
 
-    this._onPopState = () => {
-      const fullPath = `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
+    this._onFocusIn = (ev) => {
+      if (this._applyingFocus) return;
+      const target = ev.target?.closest?.("[data-node-id]");
+      if (!target || !this.root.contains(target)) return;
+      const id = Number(target.getAttribute("data-node-id"));
+      if (Number.isFinite(id) && id > 0) {
+        this.focusedNodeId = id;
+        this.callbacks.onFocus?.(id, target);
+      }
+    };
+
+    this._onPopState = (ev) => {
+      const stateRoute = typeof ev?.state?.route === "string" ? ev.state.route : null;
+      const fullPath = stateRoute || `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
       this.callbacks.onRouteChange?.(fullPath, 0, true);
     };
 
     this.root.addEventListener("click", this._onClick);
     this.root.addEventListener("input", this._onInput);
     this.root.addEventListener("keydown", this._onKeyDown);
+    this.root.addEventListener("focusin", this._onFocusIn);
     if (typeof window !== "undefined") {
       window.addEventListener("popstate", this._onPopState);
     }
@@ -659,14 +704,52 @@ export class BurinDomHost {
     else if (typeof el.removeAttribute === "function") el.removeAttribute("data-burin-island-id");
   }
 
+  _findOrCreateSurfaceSection(surfaceId, rootNodeId = 0) {
+    if (!(surfaceId > 0)) return null;
+    let sec = typeof this.root.querySelector === "function"
+      ? this.root.querySelector(`section[data-surface-id="${surfaceId}"]`) || this.root.querySelector(`[data-surface-id="${surfaceId}"]`)
+      : null;
+    if (!sec && this.root.children) {
+      for (const c of Array.from(this.root.children)) {
+        if (c.getAttribute?.("data-surface-id") === String(surfaceId)) {
+          sec = c;
+          break;
+        }
+        if (c.tagName === "MAIN" && c.children) {
+          const found = Array.from(c.children).find((mc) => mc.getAttribute?.("data-surface-id") === String(surfaceId));
+          if (found) {
+            sec = found;
+            break;
+          }
+        }
+      }
+    }
+    if (!sec && typeof document !== "undefined" && typeof document.createElement === "function") {
+      sec = document.createElement("section");
+      sec.setAttribute("data-surface-id", String(surfaceId));
+      if (rootNodeId > 0) sec.setAttribute("data-root-node-id", String(rootNodeId));
+      const mainContainer =
+        (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
+        (this.root.children ? Array.from(this.root.children).find((c) => c.tagName === "MAIN") : null) ||
+        this.root;
+      mainContainer.appendChild(sec);
+    }
+    return sec;
+  }
+
   applyPatchBuffer(bytes, opts = {}) {
     const patches = decodePatchBuffer(bytes);
     let applied = 0;
+    let resynced = false;
     for (const p of patches) {
       applied += 1;
       if (p.op === OP_RESYNC) {
+        resynced = true;
         this.callbacks.onResync?.();
-        break;
+        continue;
+      }
+      if (resynced && p.op !== OP_PUSH_ROUTE && p.op !== OP_REPLACE_ROUTE) {
+        continue;
       }
       this._applyOne(p, opts);
     }
@@ -678,10 +761,9 @@ export class BurinDomHost {
       case OP_INSERT_NODE: {
         let el = this.nodes.get(nodeId);
         const targetParent =
-          this.nodes.get(parentId) ||
-          (surfaceId > 0 && typeof this.root.querySelector === "function"
-            ? this.root.querySelector(`section[data-surface-id="${surfaceId}"]`) || this.root.querySelector("main")
-            : null) ||
+          (parentId > 0 ? this.nodes.get(parentId) : null) ||
+          (surfaceId > 0 ? this._findOrCreateSurfaceSection(surfaceId, parentId === 0 ? nodeId : 0) : null) ||
+          (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
           this.root;
         const desiredTag = (ROLE_TAG[role] || "div").toUpperCase();
         if (el && (el.tagName !== desiredTag || el.getAttribute("data-role") !== (ROLE_NAME[role] || null))) {
@@ -692,9 +774,15 @@ export class BurinDomHost {
           }
           const replacement = document.createElement(ROLE_TAG[role] || "div");
           this._configureElementForRole(replacement, nodeId, role);
-          if (role !== 9 && role !== 10 && Array.isArray(el.children)) {
-            for (const child of [...el.children]) {
-              if (child.nodeType === 1) replacement.appendChild(child);
+          const prevChildren = el.children ? Array.from(el.children) : [];
+          if (role !== 9 && role !== 10) {
+            for (const child of prevChildren) {
+              if (child && child.nodeType === 1) replacement.appendChild(child);
+            }
+          } else {
+            for (const child of prevChildren) {
+              const cid = Number(child?.getAttribute?.("data-node-id"));
+              if (Number.isFinite(cid) && cid > 0) this._cleanupSubtree(cid, child);
             }
           }
           const parent = el.parent || el.parentNode || targetParent;
@@ -703,6 +791,9 @@ export class BurinDomHost {
           } else if (parent) {
             if (typeof parent.insertBefore === "function") parent.insertBefore(replacement, el);
             el.remove?.();
+          }
+          if (parentId > 0 && this.nodes.has(parentId) && (replacement.parent || replacement.parentNode) !== targetParent) {
+            targetParent.appendChild(replacement);
           }
           el = replacement;
           this.nodes.set(nodeId, el);
@@ -714,7 +805,7 @@ export class BurinDomHost {
         } else {
           this._configureElementForRole(el, nodeId, role);
           const curParent = el.parent || el.parentNode;
-          if (curParent && curParent !== targetParent && parentId > 0 && this.nodes.has(parentId)) {
+          if (curParent && curParent !== targetParent && ((parentId > 0 && this.nodes.has(parentId)) || (parentId === 0 && surfaceId > 0))) {
             targetParent.appendChild(el);
           }
         }
@@ -730,6 +821,11 @@ export class BurinDomHost {
         }
         if (rect[2] > 0 && rect[3] > 0) {
           el.setAttribute("data-rect", `${rect[0].toFixed(1)},${rect[1].toFixed(1)},${rect[2].toFixed(1)},${rect[3].toFixed(1)}`);
+          if (el.style && role !== 0 && role !== 10) {
+            el.style.boxSizing = "border-box";
+            el.style.width = `${rect[2]}px`;
+            el.style.height = `${rect[3]}px`;
+          }
         }
         if (role === 10) this._registerIsland(nodeId, el);
         break;
@@ -756,9 +852,24 @@ export class BurinDomHost {
         break;
       }
       case OP_SET_FOCUS: {
-        const el = this.nodes.get(nodeId);
-        if (el && typeof document !== "undefined" && document.activeElement !== el) {
-          el.focus?.({ preventScroll: false });
+        this._applyingFocus = true;
+        try {
+          if (nodeId === 0) {
+            const prevEl = this.focusedNodeId ? this.nodes.get(this.focusedNodeId) : null;
+            prevEl?.blur?.();
+            if (typeof document !== "undefined" && document.activeElement && (typeof this.root.contains !== "function" || this.root.contains(document.activeElement))) {
+              document.activeElement.blur?.();
+            }
+            this.focusedNodeId = 0;
+          } else {
+            const el = this.nodes.get(nodeId);
+            this.focusedNodeId = nodeId;
+            if (el && (typeof document === "undefined" || document.activeElement !== el)) {
+              el.focus?.({ preventScroll: false });
+            }
+          }
+        } finally {
+          this._applyingFocus = false;
         }
         break;
       }
@@ -766,6 +877,11 @@ export class BurinDomHost {
         const el = this.nodes.get(nodeId);
         if (el) {
           el.setAttribute("data-rect", `${rect[0].toFixed(1)},${rect[1].toFixed(1)},${rect[2].toFixed(1)},${rect[3].toFixed(1)}`);
+          if (el.style && rect[2] > 0 && rect[3] > 0) {
+            el.style.boxSizing = "border-box";
+            el.style.width = `${rect[2]}px`;
+            el.style.height = `${rect[3]}px`;
+          }
         }
         break;
       }
@@ -781,7 +897,7 @@ export class BurinDomHost {
           const cur = `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
           if (cur !== text) {
             try {
-              window.history.pushState({ burin: true }, "", text);
+              window.history.pushState({ burin: true, route: text }, "", text);
             } catch (_) {}
           }
         }
@@ -792,7 +908,7 @@ export class BurinDomHost {
           const cur = `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
           if (cur !== text) {
             try {
-              window.history.replaceState({ burin: true }, "", text);
+              window.history.replaceState({ burin: true, route: text }, "", text);
             } catch (_) {}
           }
         }
@@ -811,12 +927,29 @@ export class BurinDomHost {
         let sec = typeof this.root.querySelector === "function"
           ? this.root.querySelector(`[data-surface-id="${surfaceId}"]`)
           : null;
-        if (!sec && Array.isArray(this.root.children)) {
-          sec = this.root.children.find((c) => c.getAttribute?.("data-surface-id") === String(surfaceId)) || null;
+        if (!sec && this.root.children) {
+          for (const c of Array.from(this.root.children)) {
+            if (c.getAttribute?.("data-surface-id") === String(surfaceId)) {
+              sec = c;
+              break;
+            }
+            if (c.tagName === "MAIN" && c.children) {
+              const found = Array.from(c.children).find((mc) => mc.getAttribute?.("data-surface-id") === String(surfaceId));
+              if (found) {
+                sec = found;
+                break;
+              }
+            }
+          }
         }
         if (sec) {
           this._cleanupSubtree(0, sec);
           sec.remove();
+        }
+        if (nodeId > 0 && this.nodes.has(nodeId)) {
+          const rootEl = this.nodes.get(nodeId);
+          this._cleanupSubtree(nodeId, rootEl);
+          rootEl?.remove?.();
         }
         break;
       }
@@ -827,6 +960,7 @@ export class BurinDomHost {
     this.root.removeEventListener("click", this._onClick);
     this.root.removeEventListener("input", this._onInput);
     this.root.removeEventListener("keydown", this._onKeyDown);
+    this.root.removeEventListener("focusin", this._onFocusIn);
     if (typeof window !== "undefined") {
       window.removeEventListener("popstate", this._onPopState);
     }

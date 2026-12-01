@@ -189,7 +189,7 @@
     <div class="grid">
       <section class="card">
         <h2>Hydrated Semantic DOM (Zig SSR)</h2>
-        <div id="ssr-mount"></div>
+        <div id="ssr-mount"><main data-etch-state-hash="44658c485a644cb2" data-etch-frame="0" data-etch-route="/overview" data-focused-surface="1" data-focused-node="10"><section data-surface-id="1" data-z="1" aria-label="web"><div data-node-id="10" data-role="panel" data-rect="0.0,0.0,960.0,540.0">web<h2 data-node-id="11" data-role="heading" data-rect="0.0,0.0,280.0,44.0">burin</h2><a data-node-id="12" data-role="link" data-rect="0.0,44.0,280.0,44.0" href="/overview">docs</a><a data-node-id="13" data-role="link" data-rect="0.0,88.0,280.0,44.0" href="/canvas">canvas</a><button data-node-id="14" data-role="switch" data-rect="0.0,132.0,280.0,44.0" role="switch" aria-checked="true">determ</button><button data-node-id="15" data-role="switch" data-rect="0.0,176.0,280.0,44.0" role="switch" aria-checked="false">hdr</button><canvas data-node-id="16" data-burin-island-id="16" data-role="canvas_island" data-rect="0.0,220.0,280.0,44.0" width="280" height="44"></canvas><input type="text" data-node-id="17" data-role="input" data-rect="0.0,264.0,280.0,44.0" value="filter"></div></section></main></div>
         <div class="nav-row" id="route-bar">
           <button class="nav-btn active" data-route="/overview">/overview</button>
           <button class="nav-btn" data-route="/telemetry">/telemetry</button>
@@ -263,8 +263,15 @@
       }
 
       let canvas = null;
-      function mountSsrProjection() {
-        while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
+      function mountSsrProjection(isInitial = false) {
+        if (isInitial) {
+          while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
+        }
+        const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+        const savedFocusId = activeEl && ssrMount.contains(activeEl) ? activeEl.getAttribute("data-node-id") : null;
+        const savedSelStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+        const savedSelEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+
         const ssrHtml = readFullSsrHtml();
         ssrSource.textContent = ssrHtml;
 
@@ -275,9 +282,24 @@
         if (nextCanvas) {
           islandSlot.replaceChildren(nextCanvas);
           canvas = nextCanvas;
+        } else {
+          islandSlot.replaceChildren();
+          canvas = null;
+        }
+
+        if (savedFocusId) {
+          const restoredEl = ssrMount.querySelector(`[data-node-id="${savedFocusId}"]`);
+          if (restoredEl) {
+            restoredEl.focus?.({ preventScroll: true });
+            if (savedSelStart !== null && savedSelEnd !== null && typeof restoredEl.setSelectionRange === "function") {
+              try {
+                restoredEl.setSelectionRange(savedSelStart, savedSelEnd);
+              } catch (_) {}
+            }
+          }
         }
       }
-      mountSsrProjection();
+      mountSsrProjection(true);
 
       function syncTelemetry() {
         const h = BigInt.asUintN(64, ex.burin_wasm_etch_state_hash());
@@ -362,6 +384,12 @@
             ex.burin_wasm_etch_set_value(nodeId, ptr, len);
             drainAndApply();
           },
+          onFocus(nodeId) {
+            if (typeof ex.burin_wasm_etch_focus_node === "function") {
+              ex.burin_wasm_etch_focus_node(nodeId);
+              drainAndApply();
+            }
+          },
           onRouteChange(path, _nodeId, fromPopState) {
             navigate(path, Boolean(fromPopState));
           },
@@ -372,7 +400,7 @@
             }
           },
           onResync() {
-            mountSsrProjection();
+            mountSsrProjection(false);
             host.reindex();
             remountIsland();
           },
@@ -386,6 +414,9 @@
       const initialPathname = knownRoutes.has(window.location.pathname) ? window.location.pathname : "/overview";
       const fullCandidate = `${initialPathname}${window.location.search || ""}${window.location.hash || ""}`;
       const initialRoute = enc.encode(fullCandidate).length <= 92 ? fullCandidate : initialPathname;
+      try {
+        window.history.replaceState({ burin: true, route: initialRoute }, "", initialRoute);
+      } catch (_) {}
       if (initialRoute !== "/overview") {
         navigate(initialRoute, true);
       } else {

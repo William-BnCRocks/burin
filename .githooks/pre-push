@@ -19,14 +19,16 @@ if ! command -v "$zig_bin" >/dev/null 2>&1; then
 fi
 
 base_ref="$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)"
-changed_zig="$( { git diff --name-only --diff-filter=ACMR "$base_ref"...HEAD -- '*.zig'; git diff --name-only --diff-filter=ACMR HEAD -- '*.zig'; } 2>/dev/null | sort -u || true)"
+changed_zig="$( { git -c core.quotePath=false diff --name-only --diff-filter=ACMR "$base_ref"...HEAD -- '*.zig'; git -c core.quotePath=false diff --name-only --diff-filter=ACMR HEAD -- '*.zig'; } 2>/dev/null | sort -u || true)"
 if [ -n "$changed_zig" ]; then
   OLD_IFS="$IFS"
   IFS='
 '
+  set -f
   for zf in $changed_zig; do
-    [ -n "$zf" ] && "$zig_bin" fmt --check "$zf"
+    [ -n "$zf" ] && "$zig_bin" fmt --check -- "$zf"
   done
+  set +f
   IFS="$OLD_IFS"
 fi
 
