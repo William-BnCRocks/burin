@@ -363,7 +363,7 @@ fn computeViewportCoverage(instances: []const instance.Instance, viewport_w: f32
                         continue;
                     }
                 }
-                if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow) {
+                if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow or k == .image) {
                     if (px >= inst.rect[0] and px <= inst.rect[0] + inst.rect[2] and
                         py >= inst.rect[1] and py <= inst.rect[1] + inst.rect[3])
                     {
@@ -372,7 +372,7 @@ fn computeViewportCoverage(instances: []const instance.Instance, viewport_w: f32
                             @abs(inst.fill_rgba[2] - clear_color[2]);
                         if ((inst.fill_rgba[3] > 0.05 and diff > 0.03) or
                             (inst.border_width > 0.1 and inst.border_rgba[3] > 0.05) or
-                            k == .glyph)
+                            k == .glyph or k == .image)
                         {
                             cell_hit = true;
                             break;
@@ -426,7 +426,7 @@ pub fn verifyInstancesWithPolicy(
         const idx_u32: u32 = @intCast(idx);
 
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
-        if (k == .rect or k == .backdrop_blur or k == .glyph) {
+        if (k == .rect or k == .backdrop_blur or k == .glyph or k == .image) {
             if (inst.rect[2] < 0.0 or inst.rect[3] < 0.0) {
                 rep.bounds_violations += 1;
                 rep.recordDiagnostic(.{
