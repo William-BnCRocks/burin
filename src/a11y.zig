@@ -140,6 +140,44 @@ pub const A11ySnapshot = struct {
                         try writer.writeAll("</div>");
                     }
                 },
+                .input => {
+                    try writer.print(
+                        "<input type=\"text\" role=\"textbox\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+                        .{ n.id, tabindex, focused_attr },
+                    );
+                    try writeHtmlEscaped(writer, lbl);
+                    try writer.print(
+                        "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\"/>",
+                        .{ r[0], r[1], r[2], r[3] },
+                    );
+                },
+                .link => {
+                    try writer.print(
+                        "<a role=\"link\" href=\"#\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                        .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                    );
+                    try writeHtmlEscaped(writer, lbl);
+                    try writer.writeAll("</a>");
+                },
+                .heading => {
+                    try writer.print(
+                        "<h2 role=\"heading\" aria-level=\"2\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                        .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                    );
+                    try writeHtmlEscaped(writer, lbl);
+                    try writer.writeAll("</h2>");
+                },
+                .nav => {
+                    try writer.print(
+                        "<nav role=\"navigation\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+                        .{ n.id, tabindex, focused_attr },
+                    );
+                    try writeHtmlEscaped(writer, lbl);
+                    try writer.print(
+                        "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\"></nav>",
+                        .{ r[0], r[1], r[2], r[3] },
+                    );
+                },
                 else => {
                     try writer.print(
                         "<div role=\"group\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
@@ -207,4 +245,31 @@ test "a11y snapshot detects added, updated, and removed nodes cleanly and emits 
     s2.capture(arena);
     const n4 = s2.findById(4) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(long_lbl, n4.labelSlice());
+}
+
+test "a11y ARIA DOM mirror preserves input, link, heading, and navigation roles" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(layout.LayoutArena);
+    defer gpa.destroy(arena);
+    arena.* = .{};
+
+    const snap = try gpa.create(A11ySnapshot);
+    defer gpa.destroy(snap);
+
+    _ = try arena.upsertNode(1, 0, .{ .fill_w = true, .fill_h = true }, "root");
+    _ = try arena.upsertNode(2, 1, .{ .width = 180, .height = 36, .role = .nav }, "Main Nav");
+    _ = try arena.upsertNode(3, 1, .{ .width = 180, .height = 28, .role = .heading }, "Settings");
+    _ = try arena.upsertNode(4, 1, .{ .width = 180, .height = 32, .focusable = true, .role = .input }, "Search");
+    _ = try arena.upsertNode(5, 1, .{ .width = 120, .height = 20, .focusable = true, .role = .link }, "Docs");
+    arena.computeLayout(400, 300);
+    snap.capture(arena);
+
+    var html_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&html_buf);
+    try snap.writeAriaDomMirrorHtml(4, &fbs);
+    const html = fbs.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<nav role=\"navigation\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h2 role=\"heading\" aria-level=\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<input type=\"text\" role=\"textbox\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<a role=\"link\" href=\"#\"") != null);
 }

@@ -109,10 +109,12 @@ pub const ParticleField = struct {
             const r = p.radius * (1.0 - 0.35 * u);
 
             // Soft additive halo + crisp core dot.
+            const halo_r = r * 3.8;
             try ui.push(.{
-                .rect = .{ p.x, p.y, r * 3.8, 0.0 },
+                .rect = .{ p.x - halo_r, p.y - halo_r, halo_r * 2.0, halo_r * 2.0 },
+                .radii = .{ r * 0.9, r * 2.4, 0.0, 0.0 },
                 .fill_rgba = .{ p.color[0], p.color[1], p.color[2], alpha * 0.34 },
-                .kind = @intFromEnum(instance.Kind.glow),
+                .kind = @backingInt(instance.Kind.glow),
             });
             try ui.push(.{
                 .rect = .{ p.x - r, p.y - r, r * 2.0, r * 2.0 },
@@ -166,4 +168,32 @@ test "particle field spawns deterministic bursts, steps kinematics, and expires 
 
     pf1.step(2.0);
     try std.testing.expectEqual(@as(u32, 0), pf1.active_count);
+}
+
+test "particle field halo glow instances carry centered non-zero rectangle bounds" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const dark = theme.resolve(true);
+    const pal = [_]theme.Color{dark.accent};
+    var pf: ParticleField = .{};
+    pf.reset(77);
+    _ = pf.spawnBurst(100, 100, 4, 10.0, 20.0, 4.0, 1.0, &pal);
+    pf.step(0.25);
+
+    var buf: [32]instance.Instance = @splat(.{});
+    var ui = kit.DrawBuilder.init(&buf, dark, ga);
+    try pf.emit(&ui);
+
+    var glow_count: usize = 0;
+    for (ui.slice()) |inst| {
+        if (inst.kind == @backingInt(instance.Kind.glow)) {
+            glow_count += 1;
+            try std.testing.expect(inst.rect[2] > 0.0);
+            try std.testing.expect(inst.rect[3] > 0.0);
+        }
+    }
+    try std.testing.expect(glow_count == 4);
 }

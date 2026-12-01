@@ -111,7 +111,29 @@ pub fn writeSvg(
                     );
                 }
             },
-            .glyph => {},
+            .glyph => {
+                if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0 or inst.fill_rgba[3] <= 0.001) continue;
+                var gx = inst.rect[0];
+                var gy = inst.rect[1];
+                var gw = inst.rect[2];
+                var gh = inst.rect[3];
+                if (inst.clipEnabled()) {
+                    const cx0 = @max(gx, inst.clip_rect[0]);
+                    const cy0 = @max(gy, inst.clip_rect[1]);
+                    const cx1 = @min(gx + gw, inst.clip_rect[0] + inst.clip_rect[2]);
+                    const cy1 = @min(gy + gh, inst.clip_rect[1] + inst.clip_rect[3]);
+                    if (cx1 <= cx0 or cy1 <= cy0) continue;
+                    gx = cx0;
+                    gy = cy0;
+                    gw = cx1 - cx0;
+                    gh = cy1 - cy0;
+                }
+                const c = colorHex(inst.fill_rgba);
+                try writer.print(
+                    "<rect data-kind=\"glyph\" x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\" rx=\"1.2\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/>\n",
+                    .{ gx, gy, gw, gh, c, inst.fill_rgba[3] * 0.85 },
+                );
+            },
         }
     }
 
@@ -146,4 +168,20 @@ test "svg exporter produces valid vector svg from instance list" {
     const s = fbs.buffered();
     try std.testing.expect(std.mem.startsWith(u8, s, "<svg "));
     try std.testing.expect(std.mem.endsWith(u8, s, "</svg>\n"));
+}
+
+test "svg exporter emits visible glyph geometry for atlas-rendered text instances" {
+    var out_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&out_buf);
+    const insts = [_]instance.Instance{
+        .{
+            .rect = .{ 24, 36, 9, 14 },
+            .clip_rect = .{ 20, 30, 100, 40 },
+            .fill_rgba = theme.DARK.accent,
+            .kind = @backingInt(instance.Kind.glyph),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+    };
+    try writeSvg(&fbs, 160, 80, theme.DARK.bg, &insts);
+    try std.testing.expect(std.mem.indexOf(u8, fbs.buffered(), "data-kind=\"glyph\"") != null);
 }
