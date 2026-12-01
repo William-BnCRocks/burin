@@ -32,6 +32,22 @@ function checkWireContractParity() {
     `PATCH_FLAG_CHECKED mismatch between etch_dom_patch.zig and burin_dom.mjs`
   );
 
+  const resyncBeginMatch = zigSrc.match(/pub const FLAG_RESYNC_BEGIN\s*:\s*u8\s*=\s*1\s*<<\s*(\d+)/);
+  assert.ok(resyncBeginMatch, "src/etch_dom_patch.zig must define pub const FLAG_RESYNC_BEGIN: u8 = 1 << N");
+  assert.equal(
+    dom.PATCH_FLAG_RESYNC_BEGIN,
+    1 << Number(resyncBeginMatch[1]),
+    `PATCH_FLAG_RESYNC_BEGIN mismatch between etch_dom_patch.zig and burin_dom.mjs`
+  );
+
+  const resyncEndMatch = zigSrc.match(/pub const FLAG_RESYNC_END\s*:\s*u8\s*=\s*1\s*<<\s*(\d+)/);
+  assert.ok(resyncEndMatch, "src/etch_dom_patch.zig must define pub const FLAG_RESYNC_END: u8 = 1 << N");
+  assert.equal(
+    dom.PATCH_FLAG_RESYNC_END,
+    1 << Number(resyncEndMatch[1]),
+    `PATCH_FLAG_RESYNC_END mismatch between etch_dom_patch.zig and burin_dom.mjs`
+  );
+
   const enumBlock = zigSrc.match(/pub const PatchOp\s*=\s*enum\(u8\)\s*\{([\s\S]*?)\};/);
   assert.ok(enumBlock, "src/etch_dom_patch.zig must define pub const PatchOp = enum(u8)");
   const opRegex = /^\s*([a-z0-9_]+)\s*=\s*(\d+)\s*,/gm;
@@ -222,7 +238,12 @@ async function checkWasmAndDomHostParity() {
     "burin_wasm_etch_ssr_html_chunk",
     "burin_wasm_html_buf_ptr",
     "burin_wasm_etch_drain_dom_patches",
+    "burin_wasm_etch_resync_dom",
     "burin_wasm_dom_patch_buf_ptr",
+    "burin_wasm_webgl2_vert_glsl_ptr",
+    "burin_wasm_webgl2_vert_glsl_len",
+    "burin_wasm_webgl2_frag_glsl_ptr",
+    "burin_wasm_webgl2_frag_glsl_len",
     "burin_wasm_etch_navigate",
     "burin_wasm_etch_invoke_node",
     "burin_wasm_etch_set_value",
@@ -246,6 +267,19 @@ async function checkWasmAndDomHostParity() {
   assert.equal(chunkLen, htmlLen, "Chunked SSR reader at offset 0 must match full SSR length");
   const chunkHtml = new TextDecoder().decode(mem().subarray(htmlPtr, htmlPtr + chunkLen));
   assert.equal(chunkHtml, ssrHtml, "Chunked SSR HTML output must match single-shot SSR HTML");
+
+  // Verify single-source WebGL2 GLSL shaders exported from WASM match burin_dom.mjs byte-for-byte.
+  const wasmShaders = dom.readWasmWebGL2Shaders(ex);
+  assert.equal(wasmShaders.vertexGlsl, dom.WEBGL2_UBER_VERTEX_GLSL, "WASM vertex GLSL must match burin_dom.mjs WEBGL2_UBER_VERTEX_GLSL");
+  assert.equal(wasmShaders.fragmentGlsl, dom.WEBGL2_UBER_FRAGMENT_GLSL, "WASM fragment GLSL must match burin_dom.mjs WEBGL2_UBER_FRAGMENT_GLSL");
+  assert.ok(wasmShaders.fragmentGlsl.includes("KIND_IMAGE = 6u"), "Canonical fragment GLSL must include KIND_IMAGE");
+
+  // Verify hosts/web/index.html pre-rendered <main> inside #ssr-mount matches burin_wasm_etch_ssr_html() byte-for-byte.
+  const indexHtmlBoot = fs.readFileSync(path.join(repoRoot, "hosts/web/index.html"), "utf8");
+  const ssrMainMatch = ssrHtml.match(/<main\b[\s\S]*?<\/main>/);
+  const indexMainMatch = indexHtmlBoot.match(/<main\b[\s\S]*?<\/main>/);
+  assert.ok(ssrMainMatch && indexMainMatch, "Both burin_wasm_etch_ssr_html() and hosts/web/index.html must contain <main>...</main>");
+  assert.equal(indexMainMatch[0], ssrMainMatch[0], "hosts/web/index.html #ssr-mount <main> must match burin_wasm_etch_ssr_html() byte-for-byte");
 
   // Drain all initial patches and feed into BurinDomHost against fake DOM.
   const root = makeFakeDom();
@@ -378,6 +412,31 @@ async function checkWasmAndDomHostParity() {
   host.applyPatchBuffer(encodePatch({ op: dom.OP_REMOVE_SURFACE, surfaceId: 10 }));
   assert.equal(root.children.includes(autoSec10), false, "OP_REMOVE_SURFACE must remove surface section");
   assert.equal(host.nodes.has(9010), false, "OP_REMOVE_SURFACE must unindex nodes inside removed surface");
+
+  // Verify paginated binary resync (burin_wasm_etch_resync_dom) reconciles existing nodes and canvas islands in place
+  // while sweeping stale nodes without DOMParser or reindex().
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 8765, parentId: 10, surfaceId: 1, text: "StaleGhost" }));
+  assert.ok(host.nodes.has(8765), "Pre-resync stale node 8765 must exist");
+  const prevIslandCanvas = host.islands.get(16);
+  assert.ok(prevIslandCanvas, "Island 16 canvas must exist before binary resync");
+  let binaryResyncNotified = false;
+  const prevOnResync = host.callbacks.onResync;
+  host.callbacks.onResync = (info) => {
+    if (info && info.binary) binaryResyncNotified = true;
+    prevOnResync?.(info);
+  };
+  let resyncBytes = ex.burin_wasm_etch_resync_dom();
+  assert.ok(resyncBytes > 0, "burin_wasm_etch_resync_dom must emit binary resync stream");
+  while (resyncBytes > 0) {
+    const ptr = ex.burin_wasm_dom_patch_buf_ptr();
+    host.applyPatchBuffer(mem().subarray(ptr, ptr + resyncBytes));
+    resyncBytes = ex.burin_wasm_etch_drain_dom_patches();
+  }
+  assert.equal(binaryResyncNotified, true, "Binary resync must notify onResync({ binary: true }) on FLAG_RESYNC_END");
+  assert.equal(host.nodes.has(8765), false, "Binary resync mark-and-sweep must remove stale node 8765");
+  assert.equal(host.islands.get(16), prevIslandCanvas, "Binary resync must preserve live WebGL2 <canvas> element reference in place");
+  assert.equal(host.nodes.get(15)?.getAttribute("aria-checked"), "true", "Binary resync must preserve toggled switch state");
+  assert.equal(host.nodes.get(17)?.value, "shader-sdf", "Binary resync must preserve updated input value");
 
   unmountedIslands = [];
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");

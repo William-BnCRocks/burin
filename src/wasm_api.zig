@@ -18,6 +18,7 @@ const apps_classic = @import("apps_classic.zig");
 const apps_studio = @import("apps_studio.zig");
 const apps_etch = @import("apps_etch.zig");
 const dom_patch = @import("etch_dom_patch.zig");
+const wasm_bridge = @import("wasm_bridge.zig");
 
 const MAX_WASM_W: u32 = 960;
 const MAX_WASM_H: u32 = 540;
@@ -432,6 +433,7 @@ pub export fn burin_wasm_dom_patch_buf_ptr() [*]const u8 {
 
 pub export fn burin_wasm_etch_init_web_demo() i32 {
     g_etch.comp.initInPlace(960, 540);
+    g_dom_resync = .{};
     g_island_phase = 0.0;
 
     var t1: [31]u8 = @splat(0);
@@ -557,8 +559,389 @@ pub export fn burin_wasm_etch_ssr_html_chunk(offset: u32) u32 {
     return @intCast(w.pos);
 }
 
+pub const WEBGL2_CANONICAL_VERTEX_GLSL: []const u8 = wasm_bridge.WEBGL2_UBER_VERTEX_GLSL;
+
+pub const WEBGL2_CANONICAL_FRAGMENT_GLSL: []const u8 =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_logical_pos;
+    \\flat in vec4 v_rect;
+    \\flat in vec4 v_radii;
+    \\flat in vec4 v_fill_rgba;
+    \\flat in vec4 v_border_rgba;
+    \\flat in vec4 v_shadow_rgba;
+    \\flat in vec4 v_clip_rect;
+    \\flat in vec4 v_params;
+    \\flat in uint v_kind;
+    \\flat in uint v_flags;
+    \\uniform sampler2D u_glyph_atlas;
+    \\uniform sampler2D u_image_atlas;
+    \\uniform vec2 u_glyph_atlas_size;
+    \\uniform vec2 u_image_atlas_size;
+    \\out vec4 fragColor;
+    \\const uint KIND_BOX = 0u;
+    \\const uint KIND_GLYPH = 1u;
+    \\const uint KIND_BLUR = 2u;
+    \\const uint KIND_GLOW = 3u;
+    \\const uint KIND_SEGMENT = 4u;
+    \\const uint KIND_ARC = 5u;
+    \\const uint KIND_IMAGE = 6u;
+    \\const uint FLAG_CLIP = 1u;
+    \\const uint FLAG_GRADIENT = 2u;
+    \\const uint FLAG_SPECULAR = 4u;
+    \\float sdRoundedBox(vec2 p, vec2 b, float r) {
+    \\    vec2 q = abs(p) - b + r;
+    \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    \\}
+    \\float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
+    \\    r.xy = (p.x > 0.0) ? r.yz : r.xw;
+    \\    float rad = (p.y > 0.0) ? r.y : r.x;
+    \\    vec2 q = abs(p) - b + rad;
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+    \\}
+    \\float sdSegment(vec2 p, vec2 a, vec2 b) {
+    \\    vec2 pa = p - a, ba = b - a;
+    \\    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    \\    return length(pa - ba * h);
+    \\}
+    \\void main() {
+    \\    if ((v_flags & FLAG_CLIP) != 0u) {
+    \\        if (v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||
+    \\            v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {
+    \\            discard;
+    \\        }
+    \\    }
+    \\    if (v_kind == KIND_GLYPH) {
+    \\        vec2 t = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4));
+    \\        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;
+    \\        vec2 atlas_sz = max(u_glyph_atlas_size, vec2(1.0));
+    \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / atlas_sz;
+    \\        float cov = texture(u_glyph_atlas, uv).r;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\    } else if (v_kind == KIND_BLUR) {
+    \\        vec2 half_ext = v_rect.zw * 0.5;
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(min(half_ext.x, half_ext.y)));
+    \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
+    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
+    \\        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
+    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            col = mix(col, v_border_rgba, ring);
+    \\        }
+    \\        fragColor = vec4(col.rgb, col.a * cov);
+    \\    } else if (v_kind == KIND_GLOW) {
+    \\        vec2 half_ext = max(v_rect.zw * 0.5, vec2(1.0));
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        float d = length((v_logical_pos - center) / half_ext);
+    \\        float t = clamp(1.0 - d, 0.0, 1.0);
+    \\        float falloff = t * t * (3.0 - 2.0 * t);
+    \\        if (falloff <= 0.001) discard;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
+    \\    } else if (v_kind == KIND_ARC) {
+    \\        float sweep = clamp(v_radii.y, 0.0, 6.2831853);
+    \\        if (sweep <= 1e-4) discard;
+    \\        vec2 d = v_logical_pos - v_rect.xy;
+    \\        float radius = v_rect.z;
+    \\        float half_t = max(0.5, v_rect.w * 0.5);
+    \\        float rel = mod(atan(d.y, d.x) - v_radii.x, 6.2831853);
+    \\        float arc_d = abs(length(d) - radius);
+    \\        if (rel > sweep) {
+    \\            vec2 c0 = vec2(cos(v_radii.x), sin(v_radii.x)) * radius;
+    \\            float end_a = v_radii.x + sweep;
+    \\            vec2 c1 = vec2(cos(end_a), sin(end_a)) * radius;
+    \\            arc_d = min(length(d - c0), length(d - c1));
+    \\        }
+    \\        float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
+    \\        vec4 out_col = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\        float glow_r = max(v_radii.z, v_params.y);
+    \\        if (glow_r > 0.5 && v_shadow_rgba.a > 0.001) {
+    \\            float gt = clamp(1.0 - max(0.0, arc_d - half_t) / glow_r, 0.0, 1.0);
+    \\            float ga = v_shadow_rgba.a * gt * gt * (1.0 - cov);
+    \\            out_col = vec4(mix(v_shadow_rgba.rgb, out_col.rgb, clamp(out_col.a / max(out_col.a + ga, 1e-4), 0.0, 1.0)), min(1.0, out_col.a + ga));
+    \\        }
+    \\        if (out_col.a <= 0.001) discard;
+    \\        fragColor = out_col;
+    \\    } else if (v_kind == KIND_IMAGE) {
+    \\        vec2 half_ext = v_rect.zw * 0.5;
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));
+    \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
+    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        vec2 t = clamp((v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4)), 0.0, 1.0);
+    \\        vec2 img_sz = max(u_image_atlas_size, vec2(1.0));
+    \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / img_sz;
+    \\        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;
+    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            float ba = clamp(v_border_rgba.a * ring, 0.0, 1.0);
+    \\            float out_a = ba + tex.a * (1.0 - ba);
+    \\            vec3 out_rgb = (v_border_rgba.rgb * ba + tex.rgb * tex.a * (1.0 - ba)) / max(out_a, 1e-4);
+    \\            tex = vec4(out_rgb, out_a);
+    \\        }
+    \\        fragColor = vec4(tex.rgb, tex.a * cov);
+    \\    } else if (v_kind == KIND_SEGMENT) {
+    \\        float r = max(0.5, v_params.x * 0.5);
+    \\        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);
+    \\        float cov = clamp(0.5 + (r - d), 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\    } else {
+    \\        vec2 half_ext = v_rect.zw * 0.5;
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(min(half_ext.x, half_ext.y)));
+    \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
+    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        bool has_grad = (v_flags & FLAG_GRADIENT) != 0u;
+    \\        bool has_spec = (v_flags & FLAG_SPECULAR) != 0u;
+    \\        float sh_blur = v_params.y;
+    \\        vec2 sh_off = (!has_grad && !has_spec) ? v_params.zw : vec2(0.0);
+    \\        float sh_a = 0.0;
+    \\        if (sh_blur > 0.5 && v_shadow_rgba.a > 0.001) {
+    \\            float sh_d = sdRoundedBox4((v_logical_pos - center) - sh_off, half_ext, r4);
+    \\            float st = clamp(1.0 - max(0.0, sh_d) / (sh_blur * 1.6), 0.0, 1.0);
+    \\            sh_a = v_shadow_rgba.a * st * st * (1.0 - cov);
+    \\        }
+    \\        vec4 col = v_fill_rgba;
+    \\        if (has_grad) {
+    \\            float gy = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
+    \\            col = mix(v_fill_rgba, v_border_rgba, gy);
+    \\        }
+    \\        if (!has_grad && v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            col = mix(col, v_border_rgba, ring);
+    \\        }
+    \\        if (has_spec && (v_logical_pos.y - v_rect.y) < 3.0 && v_params.w > 0.001) {
+    \\            float spec = clamp(1.0 - (v_logical_pos.y - v_rect.y) / 3.0, 0.0, 1.0) * clamp(v_params.w, 0.0, 1.0) * 0.35;
+    \\            col.rgb = min(vec3(1.0), col.rgb + vec3(spec));
+    \\        }
+    \\        float box_a = col.a * cov;
+    \\        float total_a = min(1.0, box_a + sh_a);
+    \\        if (total_a <= 0.001) discard;
+    \\        vec3 rgb = (col.rgb * box_a + v_shadow_rgba.rgb * sh_a) / max(total_a, 1e-4);
+    \\        fragColor = vec4(rgb, total_a);
+    \\    }
+    \\}
+;
+
+const DomResyncCursor = struct {
+    active: bool = false,
+    emitted_begin: bool = false,
+    order_pos: u32 = 0,
+    href_pos: u32 = 0,
+    emitted_focus: bool = false,
+};
+
+var g_dom_resync: DomResyncCursor = .{};
+
+fn findSurfaceIdForNode(comp: *const @TypeOf(g_etch.comp), node_id: u32) u32 {
+    if (node_id == 0) return 0;
+    var cur = comp.kernel.arena.findIndexById(node_id) orelse return 0;
+    var guard: u32 = 0;
+    while (cur != layout.INVALID_INDEX and guard < layout.MAX_NODES) : (guard += 1) {
+        const n = &comp.kernel.arena.nodes[cur];
+        if (!n.alive) break;
+        for (&comp.surfaces) |*s| {
+            if (s.alive and s.root_node_id == n.id) return s.surface_id;
+        }
+        cur = n.parent_idx;
+    }
+    return comp.focused_surface;
+}
+
+fn beginWasmDomResync() void {
+    if (g_etch.comp.kernel.layout_dirty) {
+        g_etch.comp.kernel.arena.computeLayout(
+            @floatFromInt(g_etch.comp.kernel.viewport_w),
+            @floatFromInt(g_etch.comp.kernel.viewport_h),
+        );
+        g_etch.comp.kernel.layout_dirty = false;
+    }
+    g_etch.comp.dom_patches.overflowed = false;
+    g_dom_resync = .{
+        .active = true,
+        .emitted_begin = false,
+        .order_pos = 0,
+        .href_pos = 0,
+        .emitted_focus = false,
+    };
+}
+
+fn drainWasmDomPatchesPaginated(out_bytes: []u8) usize {
+    var written: usize = 0;
+    if (g_etch.comp.dom_patches.overflowed) {
+        while (g_etch.comp.dom_patches.count > 0 and written + 128 <= out_bytes.len) {
+            const p = g_etch.comp.dom_patches.pop().?;
+            if (p.op == @backingInt(dom_patch.PatchOp.resync) and p.flags == 0) continue;
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+        }
+        if (g_etch.comp.dom_patches.count == 0) {
+            beginWasmDomResync();
+        } else {
+            return written;
+        }
+    } else if (!g_dom_resync.active) {
+        return g_etch.comp.dom_patches.drainBytes(out_bytes);
+    }
+
+    if (g_dom_resync.order_pos > g_etch.comp.kernel.arena.order_len) {
+        g_dom_resync.order_pos = g_etch.comp.kernel.arena.order_len;
+    }
+    const comp_root_id: u32 = 0xFFFF_FFFE;
+    while (g_dom_resync.active and written + 128 <= out_bytes.len) {
+        if (!g_dom_resync.emitted_begin) {
+            const p = dom_patch.DomPatch.initText(
+                .resync,
+                0,
+                0,
+                g_etch.comp.focused_surface,
+                0,
+                dom_patch.DomPatch.FLAG_RESYNC_BEGIN,
+                .{ 0, 0, 0, 0 },
+                g_etch.comp.route.pathSlice(),
+            );
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            g_dom_resync.emitted_begin = true;
+            continue;
+        }
+
+        var emitted_node = false;
+        while (g_dom_resync.order_pos < g_etch.comp.kernel.arena.order_len) {
+            const idx = g_etch.comp.kernel.arena.order_buf[g_dom_resync.order_pos];
+            g_dom_resync.order_pos += 1;
+            const nd = &g_etch.comp.kernel.arena.nodes[idx];
+            if (!nd.alive or nd.id == comp_root_id) continue;
+            const parent_id: u32 = if (nd.parent_idx == layout.INVALID_INDEX) 0 else blk: {
+                const pid = g_etch.comp.kernel.arena.nodes[nd.parent_idx].id;
+                break :blk if (pid == comp_root_id) 0 else pid;
+            };
+            const sid = findSurfaceIdForNode(&g_etch.comp, nd.id);
+            var pflags: u8 = 0;
+            if (nd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+            if (nd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+            if (g_etch.comp.focused_node == nd.id) pflags |= dom_patch.DomPatch.FLAG_FOCUSED;
+            const p = dom_patch.DomPatch.initText(
+                .insert_node,
+                nd.id,
+                parent_id,
+                sid,
+                @backingInt(nd.style.role),
+                pflags,
+                nd.presentedRect(),
+                nd.labelSlice(),
+            );
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            emitted_node = true;
+            break;
+        }
+        if (emitted_node) continue;
+
+        var emitted_href = false;
+        while (g_dom_resync.href_pos < g_etch.comp.hrefs.entries.len) {
+            const h_idx = g_dom_resync.href_pos;
+            g_dom_resync.href_pos += 1;
+            const entry = &g_etch.comp.hrefs.entries[h_idx];
+            if (!entry.occupied) continue;
+            const sid = findSurfaceIdForNode(&g_etch.comp, entry.node_id);
+            const p = dom_patch.DomPatch.initText(
+                .set_href,
+                entry.node_id,
+                0,
+                sid,
+                @backingInt(layout.Role.link),
+                0,
+                .{ 0, 0, 0, 0 },
+                entry.slice(),
+            );
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            emitted_href = true;
+            break;
+        }
+        if (emitted_href) continue;
+
+        if (!g_dom_resync.emitted_focus) {
+            g_dom_resync.emitted_focus = true;
+            var p: dom_patch.DomPatch = undefined;
+            if (g_etch.comp.focused_node != 0) {
+                if (g_etch.comp.kernel.arena.findIndexById(g_etch.comp.focused_node)) |fidx| {
+                    const fnd = &g_etch.comp.kernel.arena.nodes[fidx];
+                    const sid = findSurfaceIdForNode(&g_etch.comp, fnd.id);
+                    var pflags: u8 = dom_patch.DomPatch.FLAG_FOCUSED;
+                    if (fnd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                    if (fnd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+                    p = dom_patch.DomPatch.initText(
+                        .set_focus,
+                        fnd.id,
+                        0,
+                        sid,
+                        @backingInt(fnd.style.role),
+                        pflags,
+                        fnd.presentedRect(),
+                        "",
+                    );
+                } else {
+                    p = dom_patch.DomPatch.initText(.set_focus, 0, 0, g_etch.comp.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, "");
+                }
+            } else {
+                p = dom_patch.DomPatch.initText(.set_focus, 0, 0, g_etch.comp.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, "");
+            }
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            continue;
+        }
+
+        const end_p = dom_patch.DomPatch.initText(
+            .resync,
+            0,
+            0,
+            g_etch.comp.focused_surface,
+            0,
+            dom_patch.DomPatch.FLAG_RESYNC_END,
+            .{ 0, 0, 0, 0 },
+            g_etch.comp.route.pathSlice(),
+        );
+        @memcpy(out_bytes[written .. written + 128], end_p.asBytes());
+        written += 128;
+        g_dom_resync = .{};
+        g_etch.comp.dom_patches.clear();
+        break;
+    }
+    return written;
+}
+
 pub export fn burin_wasm_etch_drain_dom_patches() u32 {
-    return @intCast(g_etch.comp.dom_patches.drainBytes(&g_dom_patch_buf));
+    return @intCast(drainWasmDomPatchesPaginated(&g_dom_patch_buf));
+}
+
+pub export fn burin_wasm_etch_resync_dom() u32 {
+    beginWasmDomResync();
+    return @intCast(drainWasmDomPatchesPaginated(&g_dom_patch_buf));
+}
+
+pub export fn burin_wasm_webgl2_vert_glsl_ptr() [*]const u8 {
+    return WEBGL2_CANONICAL_VERTEX_GLSL.ptr;
+}
+
+pub export fn burin_wasm_webgl2_vert_glsl_len() u32 {
+    return @intCast(WEBGL2_CANONICAL_VERTEX_GLSL.len);
+}
+
+pub export fn burin_wasm_webgl2_frag_glsl_ptr() [*]const u8 {
+    return WEBGL2_CANONICAL_FRAGMENT_GLSL.ptr;
+}
+
+pub export fn burin_wasm_webgl2_frag_glsl_len() u32 {
+    return @intCast(WEBGL2_CANONICAL_FRAGMENT_GLSL.len);
 }
 
 pub export fn burin_wasm_etch_navigate(ptr: [*]const u8, len: u32) i32 {
