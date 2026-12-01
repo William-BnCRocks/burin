@@ -259,8 +259,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             arc_d = min(length(d - c0), length(d - c1));
         }
         let cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
-        if (cov <= 0.001) { discard; }
-        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+        let glow = inst.radii.z;
+        var glow_a: f32 = 0.0;
+        if (glow > 0.1 && inst.shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
+            let gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
+            glow_a = inst.shadow_rgba.a * gt * gt;
+        }
+        let stroke_a = inst.fill_rgba.a * cov;
+        let out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
+        if (out_a <= 0.001) { discard; }
+        let out_rgb = (inst.fill_rgba.rgb * stroke_a + inst.shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
+        return vec4<f32>(out_rgb, out_a);
     }
 
     let half_ext = inst.rect.zw * 0.5;

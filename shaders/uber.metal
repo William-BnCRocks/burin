@@ -166,8 +166,17 @@ fragment float4 fs_main(
             arc_d = min(length(d - c0), length(d - c1));
         }
         float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
-        if (cov <= 0.001) { discard_fragment(); }
-        return float4(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+        float glow = inst.radii.z;
+        float glow_a = 0.0;
+        if (glow > 0.1 && inst.shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
+            float gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
+            glow_a = inst.shadow_rgba.a * gt * gt;
+        }
+        float stroke_a = inst.fill_rgba.a * cov;
+        float out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
+        if (out_a <= 0.001) { discard_fragment(); }
+        float3 out_rgb = (inst.fill_rgba.rgb * stroke_a + inst.shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4f);
+        return float4(out_rgb, out_a);
     }
 
     float2 half_ext = inst.rect.zw * 0.5;

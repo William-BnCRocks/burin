@@ -212,8 +212,17 @@ pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 =
     \\            arc_d = min(length(d - c0), length(d - c1));
     \\        }
     \\        float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
-    \\        if (cov <= 0.001) discard;
-    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\        float glow = v_radii.z;
+    \\        float glow_a = 0.0;
+    \\        if (glow > 0.1 && v_shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
+    \\            float gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
+    \\            glow_a = v_shadow_rgba.a * gt * gt;
+    \\        }
+    \\        float stroke_a = v_fill_rgba.a * cov;
+    \\        float out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
+    \\        if (out_a <= 0.001) discard;
+    \\        vec3 out_rgb = (v_fill_rgba.rgb * stroke_a + v_shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
+    \\        fragColor = vec4(out_rgb, out_a);
     \\    } else if (v_kind == 6u) {
     \\        vec2 half_ext = v_rect.zw * 0.5;
     \\        vec2 center = v_rect.xy + half_ext;
@@ -396,8 +405,17 @@ pub const WEBGPU_UBER_WGSL: []const u8 =
     \\            arc_d = min(length(d - c0), length(d - c1));
     \\        }
     \\        let cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
-    \\        if (cov <= 0.001) { discard; }
-    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    \\        let glow = inst.radii.z;
+    \\        var glow_a: f32 = 0.0;
+    \\        if (glow > 0.1 && inst.shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
+    \\            let gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
+    \\            glow_a = inst.shadow_rgba.a * gt * gt;
+    \\        }
+    \\        let stroke_a = inst.fill_rgba.a * cov;
+    \\        let out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
+    \\        if (out_a <= 0.001) { discard; }
+    \\        let out_rgb = (inst.fill_rgba.rgb * stroke_a + inst.shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
+    \\        return vec4<f32>(out_rgb, out_a);
     \\    }
     \\    let half_ext = inst.rect.zw * 0.5;
     \\    let center = inst.rect.xy + half_ext;
@@ -903,4 +921,26 @@ test "wasm_bridge rejects non-finite scroll inputs, keeps onKey state-only, supp
     try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "textureSampleLevel(") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_VERTEX_GLSL, "flat out vec4 v_shadow_rgba;") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_FRAGMENT_GLSL, "flat in vec4 v_shadow_rgba;") != null);
+}
+
+test "arc stroke and halo glow pixel parity at (50,32) and (54,32)" {
+    var pixels: [64 * 64 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(64, 64, &pixels);
+    const arc_inst = instance.Instance{
+        .rect = .{ 32.0, 32.0, 18.0, 4.0 },
+        .radii = .{ 0.0, std.math.pi * 2.0, 6.0, 0.0 },
+        .fill_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+        .shadow_rgba = .{ 1.0, 0.0, 0.0, 0.45 },
+        .kind = @backingInt(instance.Kind.arc),
+    };
+    cpu_raster.rasterize(&fb, &.{arc_inst}, .{ 0.0, 0.0, 0.0, 1.0 });
+
+    const stroke_off: usize = (32 * 64 + 50) * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, pixels[stroke_off..][0..4]);
+
+    const halo_off: usize = (32 * 64 + 54) * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 39, 0, 0, 255 }, pixels[halo_off..][0..4]);
+
+    const bg_off: usize = (2 * 64 + 2) * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[bg_off..][0..4]);
 }
