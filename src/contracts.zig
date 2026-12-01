@@ -255,7 +255,7 @@ pub const ScrollBarContract = struct {
         }
         const ratio = std.math.clamp(viewport_h / content_h, 0.08, 1.0);
         const thumb_h = @min(track_h, @max(18.0, track_h * ratio));
-        const max_scroll = @max(1.0, content_h - viewport_h);
+        const max_scroll = content_h - viewport_h;
         const t = std.math.clamp(scroll_y / max_scroll, 0.0, 1.0);
         return .{
             .y = track_y + (track_h - thumb_h) * t,
@@ -278,10 +278,12 @@ pub const TooltipContract = struct {
     pub fn computeOrigin(anchor_x: f32, anchor_y: f32, box_w: f32, box_h: f32, viewport_w: f32, viewport_h: f32) [2]f32 {
         assert(box_w >= 0.0 and box_h >= 0.0);
         const tx = std.math.clamp(anchor_x, 6.0, @max(6.0, viewport_w - box_w - 6.0));
-        const ty = if (anchor_y - box_h - 6.0 >= 4.0)
+        const max_y = @max(4.0, viewport_h - box_h - 4.0);
+        const raw_ty = if (anchor_y - box_h - 6.0 >= 4.0)
             anchor_y - box_h - 6.0
         else
-            @min(@max(4.0, viewport_h - box_h - 4.0), anchor_y + 18.0);
+            anchor_y + 18.0;
+        const ty = std.math.clamp(raw_ty, 4.0, max_y);
         return .{ tx, ty };
     }
 };

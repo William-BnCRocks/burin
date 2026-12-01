@@ -35,9 +35,10 @@ pub fn tooltip(
     viewport_h: f32,
     text: []const u8,
 ) !void {
-    if (text.len == 0) return;
+    if (text.len == 0 or viewport_w <= 28.0 or viewport_h <= 28.0) return;
     const tw = ui.atlas.measureWidthWeighted(text, 12, .medium);
-    const box_w = tw + 16.0;
+    const max_w = viewport_w - 12.0;
+    const box_w = @min(tw + 16.0, max_w);
     const box_h: f32 = 24.0;
     const pos = burin.contracts.TooltipContract.computeOrigin(anchor_x, anchor_y, box_w, box_h, viewport_w, viewport_h);
     try ui.push(.{
@@ -50,7 +51,7 @@ pub fn tooltip(
         .shadow_blur = 8.0,
         .shadow_offset_y = 2.0,
     });
-    try ui.atlas.emitTextWeighted(ui.buf, &ui.len, text, pos[0] + 8.0, pos[1] + 6.0, 12, .medium, ui.tokens.text_primary, ui.currentClip());
+    try ui.textBox(pos[0] + 8.0, pos[1] + 6.0, @max(4.0, box_w - 16.0), 14.0, text, 12, ui.tokens.text_primary, .ellipsis, 0.0);
 }
 
 /// Emits a dimmed backdrop scrim and centered opaque modal dialog card when `contract.open` is true,

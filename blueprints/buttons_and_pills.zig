@@ -103,12 +103,14 @@ pub fn statefulButton(
     const total_w = tw + (if (icon_opt != null) (if (label.len > 0) icon_s + 6.0 else icon_s) else 0.0);
     var cx = x + @max(8.0, (w - total_w) * 0.5);
     const cy = y + (h - icon_s) * 0.5;
+    ui.pushClip(.{ x + 4.0, y + 2.0, @max(0.0, w - 8.0), @max(0.0, h - 4.0) });
+    defer ui.popClip();
     if (icon_opt) |ic| {
         try icons.emitIcon(ui.buf, &ui.len, ic, cx, cy, icon_s, fg, ui.currentClip(), node_id);
         cx += icon_s + 6.0;
     }
-    if (label.len > 0 and w > 12.0) {
-        try ui.atlas.emitTextWeighted(ui.buf, &ui.len, label, cx, cy, px_height, .medium, fg, ui.currentClip());
+    if (label.len > 0 and w > 16.0) {
+        try ui.textBox(cx, cy, @max(4.0, (x + w - 8.0) - cx), icon_s + 2.0, label, px_height, fg, .ellipsis, 0.0);
     }
 }
 

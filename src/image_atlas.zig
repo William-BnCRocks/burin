@@ -247,6 +247,7 @@ test "image atlas deduplicates identical RGBA uploads and computes cover/contain
     const gpa = std.testing.allocator;
     const ia = try gpa.create(ImageAtlas);
     defer gpa.destroy(ia);
+    ia.* = .{};
     ia.reset();
 
     var img_a: [16 * 8 * 4]u8 = @splat(0xAA); // 2:1 aspect ratio

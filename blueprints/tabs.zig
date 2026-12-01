@@ -18,8 +18,8 @@ pub fn tabBar(
     if (labels.len == 0 or w <= 8.0 or h <= 8.0) return;
     try ui.rect(x, y, w, h, ui.tokens.surface, ui.tokens.border, 1.0, 8.0);
     const pad: f32 = 3.0;
-    const tab_w = @max(12.0, (w - pad * 2.0) / @as(f32, @floatFromInt(labels.len)));
-    const tab_h = @max(8.0, h - pad * 2.0);
+    const tab_w = @max(1.0, (w - pad * 2.0) / @as(f32, @floatFromInt(labels.len)));
+    const tab_h = @max(1.0, h - pad * 2.0);
     for (labels, 0..) |lbl, idx| {
         const tx = x + pad + @as(f32, @floatFromInt(idx)) * tab_w;
         const ty = y + pad;

@@ -347,7 +347,8 @@ pub const WEBGPU_UBER_WGSL: []const u8 =
     \\        let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
     \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
     \\        if (cov <= 0.001) { discard; }
-    \\        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
+    \\        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0), vec2<f32>(1.0));
     \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(vec2<f32>(textureDimensions(image_tex)), vec2<f32>(1.0));
     \\        var col = textureSampleLevel(image_tex, linear_samp, uv, 0.0) * inst.fill_rgba;
     \\        if (inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
@@ -398,6 +399,10 @@ pub const WEBGPU_UBER_WGSL: []const u8 =
     \\    let cov = clamp(0.5 - sd, 0.0, 1.0);
     \\    if (cov <= 0.001) { discard; }
     \\    var col = inst.fill_rgba;
+    \\    if (kind == KIND_BACKDROP) {
+    \\        let ty = clamp((in.pixel_pos.y - inst.rect.y) / max(inst.rect.w, 1.0), 0.0, 1.0);
+    \\        col = mix(inst.fill_rgba, vec4<f32>(inst.fill_rgba.rgb * 0.92 + inst.shadow_rgba.rgb * 0.08, inst.fill_rgba.a), ty);
+    \\    }
     \\    if (inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
     \\        let inner = clamp(0.5 - (sd + inst.params.x), 0.0, 1.0);
     \\        let ring = max(0.0, cov - inner) / max(cov, 1e-4);
@@ -496,11 +501,15 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
         }
 
         pub fn physicalWidth(self: *const Self) u32 {
-            return @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(self.width)) * self.scale_factor))));
+            const scaled = @round(@as(f64, @floatFromInt(self.width)) * @as(f64, self.scale_factor));
+            const clamped = std.math.clamp(scaled, 1.0, @as(f64, @floatFromInt(std.math.maxInt(u32))));
+            return @intFromFloat(clamped);
         }
 
         pub fn physicalHeight(self: *const Self) u32 {
-            return @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(self.height)) * self.scale_factor))));
+            const scaled = @round(@as(f64, @floatFromInt(self.height)) * @as(f64, self.scale_factor));
+            const clamped = std.math.clamp(scaled, 1.0, @as(f64, @floatFromInt(std.math.maxInt(u32))));
+            return @intFromFloat(clamped);
         }
 
         pub fn onPointerMove(self: *Self, x: f32, y: f32) void {
@@ -511,6 +520,7 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
         }
 
         pub fn onPointerButton(self: *Self, x: f32, y: f32, button: u8, down: bool) u32 {
+            if (!std.math.isFinite(x) or !std.math.isFinite(y)) return 0;
             self.onPointerMove(x, y);
             self.pointer_button = button;
             self.pointer_down = down;
