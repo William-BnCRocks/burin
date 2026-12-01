@@ -90,12 +90,10 @@ pub const PlatformIdiom = enum(u8) {
     /// following the active platform idiom (e.g., `Cmd+Z` / `Opt+Arrow` on macOS vs `Ctrl+Z` / `Ctrl+Arrow` on Windows/Linux).
     pub fn resolveShortcut(self: PlatformIdiom, mods: u8, key: ShortcutKey) ?ShortcutAction {
         const s = self.spec();
-        const has_primary = (mods & s.primary_shortcut_mod) != 0;
-        const has_word = (mods & s.word_jump_mod) != 0;
+        const non_shift = mods & ~MOD_SHIFT;
         const has_shift = (mods & MOD_SHIFT) != 0;
-        const has_alt = (mods & MOD_ALT) != 0;
 
-        if (has_primary and !has_alt) {
+        if (non_shift == s.primary_shortcut_mod) {
             switch (key) {
                 .c => if (!has_shift) return .copy,
                 .x => if (!has_shift) return .cut,
@@ -107,8 +105,10 @@ pub const PlatformIdiom = enum(u8) {
                 .q => if (!has_shift) return .quit_app,
                 .comma => if (!has_shift) return .open_preferences,
                 .i => if (has_shift) return .toggle_inspector,
-                .backspace => if (s.line_jump_uses_primary_mod) return .delete_line_backward else return .delete_word_backward,
-                .delete_forward => if (!s.line_jump_uses_primary_mod) return .delete_word_forward,
+                .backspace => if (!has_shift) {
+                    return if (s.line_jump_uses_primary_mod) .delete_line_backward else .delete_word_backward;
+                },
+                .delete_forward => if (!has_shift and !s.line_jump_uses_primary_mod) return .delete_word_forward,
                 .arrow_left => if (s.line_jump_uses_primary_mod) {
                     return if (has_shift) .select_line_start else .move_line_start;
                 },
@@ -119,17 +119,17 @@ pub const PlatformIdiom = enum(u8) {
             }
         }
 
-        if (has_word) {
+        if (non_shift == s.word_jump_mod) {
             switch (key) {
                 .arrow_left => return if (has_shift) .select_word_left else .move_word_left,
                 .arrow_right => return if (has_shift) .select_word_right else .move_word_right,
-                .backspace => return .delete_word_backward,
-                .delete_forward => return .delete_word_forward,
+                .backspace => if (!has_shift) return .delete_word_backward,
+                .delete_forward => if (!has_shift) return .delete_word_forward,
                 else => {},
             }
         }
 
-        if (mods == 0 or mods == MOD_SHIFT) {
+        if (non_shift == 0) {
             switch (key) {
                 .home => return if (has_shift) .select_line_start else .move_line_start,
                 .end => return if (has_shift) .select_line_end else .move_line_end,
@@ -140,11 +140,11 @@ pub const PlatformIdiom = enum(u8) {
         return null;
     }
 
-    /// Computes platform-native window chrome geometry and titlebar traffic-light / caption-button safe insets.
+    /// Computes platform-native window chrome geometry and titlebar traffic-light / caption-button safe insets,
+    /// scaled by `scale_factor` (clamped to `[0.5, 4.0]`).
     pub fn chromeMetrics(self: PlatformIdiom, role: DesktopSurfaceRole, scale_factor: f32) WindowChromeMetrics {
         const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
-        _ = scale;
-        return switch (self) {
+        const base: WindowChromeMetrics = switch (self) {
             .macos_aqua => switch (role) {
                 .primary_window, .inspector_utility => .{
                     .titlebar_height_px = 38.0,
@@ -200,6 +200,13 @@ pub const PlatformIdiom = enum(u8) {
                 .corner_radius_px = 0.0,
                 .resize_border_px = 0.0,
             },
+        };
+        return .{
+            .titlebar_height_px = base.titlebar_height_px * scale,
+            .leading_controls_inset_px = base.leading_controls_inset_px * scale,
+            .trailing_controls_inset_px = base.trailing_controls_inset_px * scale,
+            .corner_radius_px = base.corner_radius_px * scale,
+            .resize_border_px = base.resize_border_px * scale,
         };
     }
 
@@ -444,9 +451,20 @@ test "platform idioms resolve macOS Aqua vs Windows Fluent shortcuts, dialog ord
     try std.testing.expect(!lin_dlg.leading_is_confirm);
     try std.testing.expect(lin_dlg.trailing_is_confirm);
 
-    // Chrome safe insets: macOS reserves leading left inset for traffic lights; Windows reserves trailing right for caption buttons.
-    const mac_chrome = mac.chromeMetrics(.primary_window, 2.0);
+    // Extra modifiers must not falsely match single-modifier chords.
+    try std.testing.expectEqual(@as(?ShortcutAction, null), mac.resolveShortcut(MOD_SUPER | MOD_CTRL, .c));
+    try std.testing.expectEqual(@as(?ShortcutAction, null), mac.resolveShortcut(MOD_SUPER | MOD_ALT, .arrow_left));
+    try std.testing.expectEqual(@as(?ShortcutAction, null), win.resolveShortcut(MOD_CTRL | MOD_ALT, .arrow_left));
+    try std.testing.expectEqual(@as(?ShortcutAction, null), win.resolveShortcut(MOD_CTRL | MOD_SUPER, .c));
+
+    // Chrome safe insets: macOS reserves leading left inset for traffic lights; Windows reserves trailing right for caption buttons,
+    // and scale_factor scales physical pixel metrics proportionally.
+    const mac_1x = mac.chromeMetrics(.primary_window, 1.0);
+    const mac_2x = mac.chromeMetrics(.primary_window, 2.0);
     const win_chrome = win.chromeMetrics(.primary_window, 1.5);
-    try std.testing.expect(mac_chrome.leading_controls_inset_px > mac_chrome.trailing_controls_inset_px);
+    try std.testing.expectApproxEqAbs(@as(f32, 38.0), mac_1x.titlebar_height_px, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 76.0), mac_2x.titlebar_height_px, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 144.0), mac_2x.leading_controls_inset_px, 0.001);
+    try std.testing.expect(mac_2x.leading_controls_inset_px > mac_2x.trailing_controls_inset_px);
     try std.testing.expect(win_chrome.trailing_controls_inset_px > win_chrome.leading_controls_inset_px);
 }

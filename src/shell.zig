@@ -58,6 +58,7 @@ pub const DesktopAction = union(enum) {
     toggle_inspector: void,
     status_command_invoked: u32,
     hotkey_invoked: i32,
+    close_surface: u32,
     close_window: void,
 };
 
@@ -253,54 +254,52 @@ pub const DesktopRuntime = struct {
                             self.text_edit.selectAll();
                             self.emitAction(.request_redraw);
                         },
-                        .delete_word_backward, .delete_line_backward => {
-                            if (self.text_edit.hasSelection()) {
-                                self.text_edit.deleteSelection();
-                            } else if (act == .delete_line_backward) {
-                                self.text_edit.moveDocHome(true);
-                                self.text_edit.deleteSelection();
-                            } else {
-                                self.text_edit.backspace();
-                            }
+                        .delete_word_backward => {
+                            self.text_edit.deleteWordBackward();
+                            self.emitAction(.request_redraw);
+                        },
+                        .delete_line_backward => {
+                            self.text_edit.deleteLineBackward();
                             self.emitAction(.request_redraw);
                         },
                         .delete_word_forward => {
-                            self.text_edit.deleteForward();
+                            self.text_edit.deleteWordForward();
                             self.emitAction(.request_redraw);
                         },
                         .move_word_left => {
-                            self.text_edit.moveLeft(false);
+                            self.text_edit.moveWordLeft(false);
                             self.emitAction(.request_redraw);
                         },
                         .move_word_right => {
-                            self.text_edit.moveRight(false);
+                            self.text_edit.moveWordRight(false);
                             self.emitAction(.request_redraw);
                         },
                         .select_word_left => {
-                            self.text_edit.moveLeft(true);
+                            self.text_edit.moveWordLeft(true);
                             self.emitAction(.request_redraw);
                         },
                         .select_word_right => {
-                            self.text_edit.moveRight(true);
+                            self.text_edit.moveWordRight(true);
                             self.emitAction(.request_redraw);
                         },
                         .move_line_start => {
-                            self.text_edit.moveDocHome(false);
+                            self.text_edit.moveHardLineStart(false);
                             self.emitAction(.request_redraw);
                         },
                         .move_line_end => {
-                            self.text_edit.moveDocEnd(false);
+                            self.text_edit.moveHardLineEnd(false);
                             self.emitAction(.request_redraw);
                         },
                         .select_line_start => {
-                            self.text_edit.moveDocHome(true);
+                            self.text_edit.moveHardLineStart(true);
                             self.emitAction(.request_redraw);
                         },
                         .select_line_end => {
-                            self.text_edit.moveDocEnd(true);
+                            self.text_edit.moveHardLineEnd(true);
                             self.emitAction(.request_redraw);
                         },
-                        .close_surface, .quit_app => try self.dispatch(k, .close_requested),
+                        .close_surface => self.emitAction(.{ .close_surface = self.active_surface_id }),
+                        .quit_app => try self.dispatch(k, .close_requested),
                         .open_preferences => self.emitAction(.open_preferences),
                         .toggle_inspector => self.emitAction(.toggle_inspector),
                     }
@@ -471,6 +470,40 @@ test "desktop runtime executes macOS Aqua vs Windows Fluent key chords, backdrop
     try std.testing.expectEqual(@as(?u32, 42), rt.last_status_command_id);
     try rt.dispatch(k, .{ .hotkey_triggered = .{ .hotkey_id = 7 } });
     try std.testing.expectEqual(@as(?i32, 7), rt.last_hotkey_id);
+
+    // Multi-line line shortcuts (Cmd+Backspace, Cmd+Left/Right) operate on the current line, not the whole document.
+    rt.text_edit.init();
+    try rt.dispatch(k, .{ .text_input = "line one\nline two\nline three" });
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .backspace } });
+    try std.testing.expectEqualStrings("line one\nline two\n", rt.text_edit.slice());
+    rt.text_edit.backspace(); // remove trailing '\n' so caret is at end of "line two"
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .arrow_left } });
+    try std.testing.expectEqual(@as(u32, 9), rt.text_edit.caret);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER | platform.MOD_SHIFT, .key = .arrow_right } });
+    try std.testing.expectEqualStrings("line two", rt.text_edit.copySlice());
+
+    // Multi-word shortcuts (Ctrl+ArrowLeft, Ctrl+Backspace, Ctrl+Delete) on Windows Fluent move/delete full words.
+    rt.initWithIdiom(.windows_fluent);
+    try rt.dispatch(k, .{ .text_input = "hello world" });
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .arrow_left } });
+    try std.testing.expectEqual(@as(u32, 6), rt.text_edit.caret);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .arrow_right } });
+    try std.testing.expectEqual(@as(u32, 11), rt.text_edit.caret);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .backspace } });
+    try std.testing.expectEqualStrings("hello ", rt.text_edit.slice());
+    rt.text_edit.moveDocHome(false);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .delete_forward } });
+    try std.testing.expectEqualStrings(" ", rt.text_edit.slice());
+
+    // Cmd+W (.close_surface) on a secondary surface emits surface-scoped .close_surface without setting should_close.
+    rt.initWithIdiom(.macos_aqua);
+    try rt.dispatch(k, .{ .focus_changed = .{ .surface_id = 2, .focused = true } });
+    _ = rt.drainActions();
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .w } });
+    try std.testing.expect(!rt.should_close);
+    const acts = rt.drainActions();
+    try std.testing.expectEqual(@as(usize, 1), acts.len);
+    try std.testing.expectEqual(@as(u32, 2), acts[0].close_surface);
 }
 
 /// Win32 Desktop Window Manager (DWM) composition accent state for translucent / acrylic / blur-behind windows.

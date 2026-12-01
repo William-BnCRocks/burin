@@ -623,6 +623,28 @@ pub export fn burin_platform_chrome_metrics(
     return 0;
 }
 
+comptime {
+    std.debug.assert(platform.MOD_SHIFT == (1 << 0));
+    std.debug.assert(platform.MOD_CTRL == (1 << 1));
+    std.debug.assert(platform.MOD_ALT == (1 << 2));
+    std.debug.assert(platform.MOD_SUPER == (1 << 3));
+    std.debug.assert(@backingInt(platform.PlatformIdiom.macos_aqua) == 0);
+    std.debug.assert(@backingInt(platform.PlatformIdiom.windows_fluent) == 1);
+    std.debug.assert(@backingInt(platform.PlatformIdiom.linux_freedesktop) == 2);
+    std.debug.assert(@backingInt(platform.PlatformIdiom.web_dom) == 3);
+    std.debug.assert(@backingInt(platform.DesktopSurfaceRole.primary_window) == 0);
+    std.debug.assert(@backingInt(platform.DesktopSurfaceRole.inspector_utility) == 4);
+    std.debug.assert(@backingInt(platform.ShortcutKey.none) == 0);
+    std.debug.assert(@backingInt(platform.ShortcutKey.a) == 1);
+    std.debug.assert(@backingInt(platform.ShortcutKey.z) == 5);
+    std.debug.assert(@backingInt(platform.ShortcutKey.y) == 6);
+    std.debug.assert(@backingInt(platform.ShortcutKey.end) == 16);
+    std.debug.assert(@backingInt(platform.ShortcutAction.copy) == 0);
+    std.debug.assert(@backingInt(platform.ShortcutAction.undo) == 3);
+    std.debug.assert(@backingInt(platform.ShortcutAction.redo) == 4);
+    std.debug.assert(@backingInt(platform.ShortcutAction.toggle_inspector) == 20);
+}
+
 test "c abi platform idiom queries resolve macOS Aqua and Windows Fluent conventions" {
     try std.testing.expect(burin_platform_native_idiom() <= 3);
     // macOS Cmd+Z (mods=MOD_SUPER=8, key=z=5) -> undo (3)
@@ -632,7 +654,11 @@ test "c abi platform idiom queries resolve macOS Aqua and Windows Fluent convent
     try std.testing.expectEqual(@as(i32, 0), burin_platform_dialog_confirm_first(0));
     try std.testing.expectEqual(@as(i32, 1), burin_platform_dialog_confirm_first(1));
 
-    var metrics: [5]f32 = @splat(0.0);
-    try std.testing.expectEqual(@as(i32, 0), burin_platform_chrome_metrics(0, 0, 2.0, &metrics));
-    try std.testing.expect(metrics[1] > metrics[2]);
+    var metrics_1x: [5]f32 = @splat(0.0);
+    var metrics_2x: [5]f32 = @splat(0.0);
+    try std.testing.expectEqual(@as(i32, 0), burin_platform_chrome_metrics(0, 0, 1.0, &metrics_1x));
+    try std.testing.expectEqual(@as(i32, 0), burin_platform_chrome_metrics(0, 0, 2.0, &metrics_2x));
+    try std.testing.expect(metrics_2x[1] > metrics_2x[2]);
+    try std.testing.expectApproxEqAbs(metrics_1x[0] * 2.0, metrics_2x[0], 0.001);
+    try std.testing.expectApproxEqAbs(metrics_1x[1] * 2.0, metrics_2x[1], 0.001);
 }

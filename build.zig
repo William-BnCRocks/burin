@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/c_api.zig"),
             .target = target,
             .optimize = optimize,
+            .pic = true,
         }),
     });
     b.installArtifact(lib);
