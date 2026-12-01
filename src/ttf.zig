@@ -9,7 +9,7 @@ const font_data = @import("font_data.zig");
 const theme = @import("theme.zig");
 
 pub const NUM_BANDS: usize = 8;
-pub const MAX_CURVES_PER_BAND: usize = 48;
+pub const MAX_CURVES_PER_BAND: usize = 128;
 pub const MAX_GLYPH_CURVES: usize = 128;
 
 pub const MAX_FACE_CURVES: usize = 4096;
@@ -182,6 +182,7 @@ pub const TtfFace = struct {
 
     pub fn reset(self: *TtfFace) void {
         self.loaded = false;
+        self.revision = 0;
         self.units_per_em = font_data.UNITS_PER_EM;
         self.ascender = font_data.ASCENDER;
         self.descender = font_data.DESCENDER;
@@ -292,6 +293,7 @@ pub const TtfFace = struct {
 
         // Map ASCII 0x20..0x7E -> glyph IDs (also saved for kern lookup).
         var ascii_gids: [font_data.GLYPH_COUNT]u16 = @splat(0);
+        var slot_gids: [FACE_GLYPH_COUNT]u16 = @splat(0xFFFF);
 
         var gi: usize = 0;
         while (gi < FACE_GLYPH_COUNT) : (gi += 1) {
@@ -307,8 +309,31 @@ pub const TtfFace = struct {
                 // Extra typographic punctuation not present in this TTF's cmap; leave slot empty so VectorFont fallback renders it.
                 continue;
             }
+            slot_gids[gi] = clamped_gid;
 
             const hm = readHMetrics(hmtx, num_hmetrics, clamped_gid) orelse return error.InvalidTableBounds;
+
+            var reused = false;
+            var pj: usize = 0;
+            while (pj < gi) : (pj += 1) {
+                if (slot_gids[pj] == clamped_gid) {
+                    const prev = temp_glyphs[pj];
+                    temp_glyphs[gi] = .{
+                        .advance = hm.advance,
+                        .lsb = hm.lsb,
+                        .x_min = prev.x_min,
+                        .y_min = prev.y_min,
+                        .x_max = prev.x_max,
+                        .y_max = prev.y_max,
+                        .curve_start = prev.curve_start,
+                        .curve_len = prev.curve_len,
+                    };
+                    reused = true;
+                    break;
+                }
+            }
+            if (reused) continue;
+
             const curve_start: u16 = @intCast(temp_curve_count);
 
             var g_xmin: i16 = 0;
@@ -324,6 +349,7 @@ pub const TtfFace = struct {
                 clamped_gid,
                 0,
                 0,
+                .{ 16384, 0, 0, 16384 },
                 &temp_curves,
                 &temp_curve_count,
                 &g_xmin,
@@ -541,6 +567,16 @@ fn clampI16(v: i32) i16 {
     return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
 }
 
+fn mulF2Dot14(a: i32, b: i32) i32 {
+    return @intCast(@divTrunc(@as(i64, a) * @as(i64, b) + 8192, 16384));
+}
+
+fn transformPointF2Dot14(x: i32, y: i32, mat: [4]i32, dx: i32, dy: i32) [2]i32 {
+    const tx = @as(i32, @intCast(@divTrunc(@as(i64, x) * @as(i64, mat[0]) + @as(i64, y) * @as(i64, mat[2]) + 8192, 16384))) + dx;
+    const ty = @as(i32, @intCast(@divTrunc(@as(i64, x) * @as(i64, mat[1]) + @as(i64, y) * @as(i64, mat[3]) + 8192, 16384))) + dy;
+    return .{ tx, ty };
+}
+
 fn extractGlyphCurves(
     loca: []const u8,
     glyf: []const u8,
@@ -549,6 +585,7 @@ fn extractGlyphCurves(
     gid: u16,
     dx: i32,
     dy: i32,
+    mat: [4]i32,
     out_curves: *[MAX_FACE_CURVES]font_data.QuadCurve,
     out_count: *u32,
     out_xmin: *i16,
@@ -576,12 +613,12 @@ fn extractGlyphCurves(
     }
 
     if (num_contours > 0) {
-        try extractSimpleGlyph(g, @intCast(num_contours), dx, dy, out_curves, out_count);
+        try extractSimpleGlyph(g, @intCast(num_contours), dx, dy, mat, out_curves, out_count);
         return;
     }
 
-    // Compound glyph (single-level expansion, bounded iterations).
-    if (num_contours < 0 and depth == 0) {
+    // Compound glyph (bounded depth up to 4 levels, with 2x2 F2Dot14 transform matrix).
+    if (num_contours < 0 and depth < 4) {
         var pos: usize = 10;
         var comp_idx: usize = 0;
         while (comp_idx < MAX_COMPOUND_COMPONENTS) : (comp_idx += 1) {
@@ -604,17 +641,34 @@ fn extractGlyphCurves(
                 pos += 2;
             }
 
-            // Skip optional scale / 2x2 matrix fields.
+            var c_mat: [4]i32 = .{ 16384, 0, 0, 16384 };
             if ((flags & 0x0008) != 0) {
+                const s = readI16Be(g, pos) orelse return error.InvalidTableBounds;
                 pos += 2;
+                c_mat = .{ s, 0, 0, s };
             } else if ((flags & 0x0040) != 0) {
+                const sx = readI16Be(g, pos) orelse return error.InvalidTableBounds;
+                const sy = readI16Be(g, pos + 2) orelse return error.InvalidTableBounds;
                 pos += 4;
+                c_mat = .{ sx, 0, 0, sy };
             } else if ((flags & 0x0080) != 0) {
+                const m00 = readI16Be(g, pos) orelse return error.InvalidTableBounds;
+                const m01 = readI16Be(g, pos + 2) orelse return error.InvalidTableBounds;
+                const m10 = readI16Be(g, pos + 4) orelse return error.InvalidTableBounds;
+                const m11 = readI16Be(g, pos + 6) orelse return error.InvalidTableBounds;
                 pos += 8;
+                c_mat = .{ m00, m01, m10, m11 };
             }
             if (pos > g.len) return error.InvalidTableBounds;
 
             if (args_are_xy and comp_gid < num_glyphs) {
+                const off = transformPointF2Dot14(arg1, arg2, mat, dx, dy);
+                const combined_mat: [4]i32 = .{
+                    mulF2Dot14(c_mat[0], mat[0]) + mulF2Dot14(c_mat[1], mat[2]),
+                    mulF2Dot14(c_mat[0], mat[1]) + mulF2Dot14(c_mat[1], mat[3]),
+                    mulF2Dot14(c_mat[2], mat[0]) + mulF2Dot14(c_mat[3], mat[2]),
+                    mulF2Dot14(c_mat[2], mat[1]) + mulF2Dot14(c_mat[3], mat[3]),
+                };
                 var dummy: i16 = 0;
                 extractGlyphCurves(
                     loca,
@@ -622,15 +676,16 @@ fn extractGlyphCurves(
                     long_loca,
                     num_glyphs,
                     comp_gid,
-                    dx + arg1,
-                    dy + arg2,
+                    off[0],
+                    off[1],
+                    combined_mat,
                     out_curves,
                     out_count,
                     &dummy,
                     &dummy,
                     &dummy,
                     &dummy,
-                    1,
+                    depth + 1,
                 ) catch |err| switch (err) {
                     error.CurveBufferFull => return error.CurveBufferFull,
                     else => {},
@@ -647,6 +702,7 @@ fn extractSimpleGlyph(
     num_contours: usize,
     dx: i32,
     dy: i32,
+    mat: [4]i32,
     out_curves: *[MAX_FACE_CURVES]font_data.QuadCurve,
     out_count: *u32,
 ) TtfLoadError!void {
@@ -694,8 +750,8 @@ fn extractSimpleGlyph(
     }
 
     // Decode X coordinates.
-    var xs: [MAX_SIMPLE_POINTS]i32 = undefined;
-    var cur_x: i32 = dx;
+    var raw_xs: [MAX_SIMPLE_POINTS]i32 = undefined;
+    var cur_x: i32 = 0;
     pi = 0;
     while (pi < num_points) : (pi += 1) {
         const f = flags[pi];
@@ -709,12 +765,13 @@ fn extractSimpleGlyph(
             pos += 2;
             cur_x += delta;
         }
-        xs[pi] = cur_x;
+        raw_xs[pi] = cur_x;
     }
 
-    // Decode Y coordinates.
+    // Decode Y coordinates and apply 2x2 F2Dot14 transform + translation.
+    var xs: [MAX_SIMPLE_POINTS]i32 = undefined;
     var ys: [MAX_SIMPLE_POINTS]i32 = undefined;
-    var cur_y: i32 = dy;
+    var cur_y: i32 = 0;
     pi = 0;
     while (pi < num_points) : (pi += 1) {
         const f = flags[pi];
@@ -728,7 +785,9 @@ fn extractSimpleGlyph(
             pos += 2;
             cur_y += delta;
         }
-        ys[pi] = cur_y;
+        const pt = transformPointF2Dot14(raw_xs[pi], cur_y, mat, dx, dy);
+        xs[pi] = pt[0];
+        ys[pi] = pt[1];
     }
 
     // Emit quadratic Bezier segments per contour.
@@ -1281,7 +1340,7 @@ pub const BandedFontCache = struct {
         stem_darkening: bool,
         weight_bias_px: f32,
     ) void {
-        assert(px_height >= 6);
+        assert(px_height >= 3);
         const bg = self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
         if (bg.curve_len == 0 or w == 0 or h == 0) return;
 
@@ -1291,13 +1350,14 @@ pub const BandedFontCache = struct {
         const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
         const curves: []const font_data.QuadCurve = if (use_face) face_opt.?.curveSlice() else &font_data.CURVES;
 
-        // Scale by CSS/DirectWrite standard `px_height / unitsPerEm` when a TTF is loaded
-        // (and center the 1-UPEM vertical box around the typographic cap/ascent-descent box so glyphs never clip).
+        // Scale by CSS/DirectWrite standard `px_height / unitsPerEm` when a TTF is loaded,
+        // placing the baseline at ~0.78 * UPEM from the top so normal cap+descender glyphs fit in `px_height`
+        // without clipping the baseline even when WinAscent/OS2 ascender exceeds unitsPerEm.
         const em_denom: f32 = if (use_face) @floatFromInt(upem_i) else @floatFromInt(asc_i - desc_i);
         const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
         const em_per_px: f32 = 1.0 / scale;
         const asc_f: f32 = if (use_face)
-            @max(@as(f32, @floatFromInt(upem_i)) * 0.82, @as(f32, @floatFromInt(asc_i)))
+            faceBaselineTopEm(upem_i, asc_i)
         else
             @floatFromInt(asc_i);
         const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
@@ -1509,7 +1569,21 @@ pub fn glyphPixelBoxForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, 
     const max_x: f32 = @max(@as(f32, @floatFromInt(g.advance)), @as(f32, @floatFromInt(g.x_max)));
     const w_f = @ceil((max_x - min_x) * scale) + 2.0;
     const w: u16 = @intCast(@max(4, @min(256, @as(u32, @intFromFloat(w_f)))));
-    return .{ .width = w, .height = px_height, .advance = adv };
+    var h: u16 = px_height;
+    if (use_face) {
+        const base_top = faceBaselineTopEm(face_opt.?.units_per_em, face_opt.?.ascender);
+        const ymin_f: f32 = @floatFromInt(g.y_min);
+        const req_h_f = @ceil((base_top - ymin_f) * scale) + 1.0;
+        if (req_h_f > @as(f32, @floatFromInt(px_height))) {
+            h = @intCast(@min(256, @as(u32, @intFromFloat(req_h_f))));
+        }
+    }
+    return .{ .width = w, .height = h, .advance = adv };
+}
+
+fn faceBaselineTopEm(upem_i: i32, asc_i: i32) f32 {
+    const upem_f: f32 = @floatFromInt(upem_i);
+    return std.math.clamp(@as(f32, @floatFromInt(asc_i)), upem_f * 0.72, upem_f * 0.80);
 }
 
 /// Bitmask encoding which quadratic roots (root 1 = bit 0, root 2 = bit 1) cross the ray.

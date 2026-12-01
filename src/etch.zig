@@ -145,7 +145,9 @@ pub const EtchCompositor = struct {
             => {
                 if (opcode == .upsert_node) {
                     const un = cmd.payload.upsert_node;
-                    if (un.node_id == COMPOSITOR_ROOT_NODE_ID or self.upsertCreatesSurfaceOverlap(un.node_id, un.parent_id)) {
+                    const stage_exists = self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) != null;
+                    const steals_root = un.parent_id == layout.ROOT_PARENT_ID and (stage_exists or self.isLiveSurfaceRoot(un.node_id));
+                    if (un.node_id == COMPOSITOR_ROOT_NODE_ID or steals_root or self.upsertCreatesSurfaceOverlap(un.node_id, un.parent_id)) {
                         if (emit_responses) {
                             try self.pushError(cmd.header.seq, .invalid_frame, un.node_id);
                             return 1;
@@ -964,14 +966,12 @@ pub const EtchCompositor = struct {
                 const lslice = self.kernel.arena.nodes[idx].labelSlice();
                 const llen = lslice.len;
                 @memcpy(lbl_buf[0..llen], lslice);
-                if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID)) |stage_idx| {
-                    if (self.kernel.arena.nodes[idx].parent_idx != stage_idx) {
-                        _ = self.kernel.arena.upsertNode(root_id, COMPOSITOR_ROOT_NODE_ID, st, lbl_buf[0..llen]) catch {
-                            self.kernel.arena.nodes[idx].style = st;
-                        };
-                    } else {
+                if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) != null and
+                    self.kernel.arena.nodes[idx].parent_idx == layout.INVALID_INDEX)
+                {
+                    _ = self.kernel.arena.upsertNode(root_id, COMPOSITOR_ROOT_NODE_ID, st, lbl_buf[0..llen]) catch {
                         self.kernel.arena.nodes[idx].style = st;
-                    }
+                    };
                 } else {
                     self.kernel.arena.nodes[idx].style = st;
                 }
