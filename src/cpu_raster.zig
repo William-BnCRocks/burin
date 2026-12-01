@@ -277,7 +277,7 @@ pub fn rasterizeWithAtlas(
     }
 }
 
-fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
+pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
     if (@abs(scale - 1.0) <= 1e-4) return inst.*;
     var out = inst.*;
     const k = std.enums.fromInt(instance.Kind, out.kind) orelse unreachable;
@@ -401,8 +401,11 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
         const ny = (sample_y - inst.rect[1]) / @max(1.0, inst.rect[3]);
         if (fast_opaque and sample_y >= inner_y0 and sample_y <= inner_y1 and inner_x0 < inner_x1) {
-            const fx0: u32 = @max(x0, @as(u32, @intFromFloat(@ceil(inner_x0))));
-            const fx1: u32 = @min(x1, @as(u32, @intFromFloat(@floor(inner_x1))));
+            const fb_w_f: f32 = @floatFromInt(fb.width);
+            const clamped_x0 = std.math.clamp(inner_x0, 0.0, fb_w_f);
+            const clamped_x1 = std.math.clamp(inner_x1, 0.0, fb_w_f);
+            const fx0: u32 = @max(x0, @as(u32, @intFromFloat(@ceil(clamped_x0))));
+            const fx1: u32 = @min(x1, @as(u32, @intFromFloat(@floor(clamped_x1))));
             if (fx0 < fx1) {
                 var px_in: u32 = fx0;
                 while (px_in < fx1) : (px_in += 1) {
@@ -820,7 +823,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
 }
 
 fn blendPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
-    const sa = src[3] * coverage;
+    const sa = std.math.clamp(src[3] * coverage, 0.0, 1.0);
     if (sa <= 0.0) return;
     const inv_sa = 1.0 - sa;
 
@@ -829,10 +832,17 @@ fn blendPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     const db = @as(f32, @floatFromInt(dst[2])) / 255.0;
     const da = @as(f32, @floatFromInt(dst[3])) / 255.0;
 
-    dst[0] = floatToU8(src[0] * sa + dr * inv_sa);
-    dst[1] = floatToU8(src[1] * sa + dg * inv_sa);
-    dst[2] = floatToU8(src[2] * sa + db * inv_sa);
-    dst[3] = floatToU8(sa + da * inv_sa);
+    const out_a = sa + da * inv_sa;
+    if (out_a <= 1e-6) {
+        dst.* = .{ 0, 0, 0, 0 };
+        return;
+    }
+    const dst_w = da * inv_sa;
+    const inv_out_a = 1.0 / out_a;
+    dst[0] = floatToU8((src[0] * sa + dr * dst_w) * inv_out_a);
+    dst[1] = floatToU8((src[1] * sa + dg * dst_w) * inv_out_a);
+    dst[2] = floatToU8((src[2] * sa + db * dst_w) * inv_out_a);
+    dst[3] = floatToU8(out_a);
 }
 
 inline fn srgbToLinear(c: f32) f32 {
@@ -849,7 +859,7 @@ inline fn linearToSrgb(c: f32) f32 {
 
 /// Gamma-correct (linear-light sRGB) alpha blending for crisp anti-aliased glyph edges.
 fn blendGlyphPixelLinear(dst: *[4]u8, src: theme.Color, coverage: f32) void {
-    const sa = src[3] * coverage;
+    const sa = std.math.clamp(src[3] * coverage, 0.0, 1.0);
     if (sa <= 0.0) return;
     const inv_sa = 1.0 - sa;
 
@@ -862,10 +872,17 @@ fn blendGlyphPixelLinear(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     const db = srgbToLinear(@as(f32, @floatFromInt(dst[2])) / 255.0);
     const da = @as(f32, @floatFromInt(dst[3])) / 255.0;
 
-    dst[0] = floatToU8(linearToSrgb(sr * sa + dr * inv_sa));
-    dst[1] = floatToU8(linearToSrgb(sg * sa + dg * inv_sa));
-    dst[2] = floatToU8(linearToSrgb(sb * sa + db * inv_sa));
-    dst[3] = floatToU8(sa + da * inv_sa);
+    const out_a = sa + da * inv_sa;
+    if (out_a <= 1e-6) {
+        dst.* = .{ 0, 0, 0, 0 };
+        return;
+    }
+    const dst_w = da * inv_sa;
+    const inv_out_a = 1.0 / out_a;
+    dst[0] = floatToU8(linearToSrgb((sr * sa + dr * dst_w) * inv_out_a));
+    dst[1] = floatToU8(linearToSrgb((sg * sa + dg * dst_w) * inv_out_a));
+    dst[2] = floatToU8(linearToSrgb((sb * sa + db * dst_w) * inv_out_a));
+    dst[3] = floatToU8(out_a);
 }
 
 fn blendAdditive(dst: *[4]u8, src: theme.Color, coverage: f32) void {

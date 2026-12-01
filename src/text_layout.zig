@@ -155,6 +155,16 @@ pub const TextBlock = struct {
             }
         }
 
+        if (text.len > 0 and text[text.len - 1] == '\n' and self.line_count < MAX_LINES) {
+            self.lines[self.line_count] = .{
+                .start_byte = @intCast(text.len),
+                .end_byte = @intCast(text.len),
+                .width = 0.0,
+                .y_offset = @as(f32, @floatFromInt(self.line_count)) * self.line_height,
+            };
+            self.line_count += 1;
+        }
+
         self.total_height = @as(f32, @floatFromInt(self.line_count)) * self.line_height;
     }
 
@@ -412,7 +422,11 @@ pub const TextBlock = struct {
         while (li < self.line_count) : (li += 1) {
             const line = self.lines[li];
             if (byte_offset >= line.start_byte and byte_offset <= line.end_byte) {
-                chosen_line = li;
+                if (byte_offset == line.end_byte and li + 1 < self.line_count and self.lines[li + 1].start_byte == byte_offset) {
+                    chosen_line = li + 1;
+                } else {
+                    chosen_line = li;
+                }
                 break;
             }
             if (byte_offset < line.start_byte) {
