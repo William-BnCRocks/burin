@@ -58,7 +58,7 @@ vertex VsOut vs_main(
         min_p = min(inst.rect.xy, inst.rect.zw) - float2(sp, sp);
         max_p = max(inst.rect.xy, inst.rect.zw) + float2(sp, sp);
     } else if (inst.kind == KIND_ARC) {
-        float ap = inst.rect.z + inst.rect.w * 0.5 + inst.radii.z + 2.0;
+        float ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
         min_p = inst.rect.xy - float2(ap, ap);
         max_p = inst.rect.xy + float2(ap, ap);
     }

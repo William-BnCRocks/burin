@@ -75,7 +75,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         min_p = min(inst.rect.xy, inst.rect.zw) - vec2<f32>(sp, sp);
         max_p = max(inst.rect.xy, inst.rect.zw) + vec2<f32>(sp, sp);
     } else if (inst.kind == KIND_ARC) {
-        let ap = inst.rect.z + inst.rect.w * 0.5 + inst.radii.z + 2.0;
+        let ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
         min_p = inst.rect.xy - vec2<f32>(ap, ap);
         max_p = inst.rect.xy + vec2<f32>(ap, ap);
     }

@@ -111,10 +111,10 @@ pub const WEBGL2_UBER_VERTEX_GLSL: []const u8 =
     \\    vec2 uv = corners[gl_VertexID % 6];
     \\    float pad = (i_meta.x == 0u) ? (i_params.y * 2.5 + 2.0) : 2.0;
     \\    vec2 box_min = (i_meta.x == 4u) ? (min(i_rect.xy, i_rect.zw) - vec2(i_params.x + pad))
-    \\                 : (i_meta.x == 5u) ? (i_rect.xy - vec2(i_rect.z + i_rect.w + pad))
+    \\                 : (i_meta.x == 5u) ? (i_rect.xy - vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + pad))
     \\                 : (i_rect.xy - vec2(pad));
     \\    vec2 box_max = (i_meta.x == 4u) ? (max(i_rect.xy, i_rect.zw) + vec2(i_params.x + pad))
-    \\                 : (i_meta.x == 5u) ? (i_rect.xy + vec2(i_rect.z + i_rect.w + pad))
+    \\                 : (i_meta.x == 5u) ? (i_rect.xy + vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + pad))
     \\                 : (i_rect.xy + i_rect.zw + vec2(pad));
     \\    vec2 p = mix(box_min, box_max, uv);
     \\    vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
@@ -249,6 +249,7 @@ pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 =
     \\        if (cov <= 0.001) discard;
     \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
     \\    } else {
+    \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
     \\        vec2 half_ext = v_rect.zw * 0.5;
     \\        vec2 center = v_rect.xy + half_ext;
     \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
@@ -324,7 +325,7 @@ pub const WEBGPU_UBER_WGSL: []const u8 =
     \\        min_p = min(inst.rect.xy, inst.rect.zw) - vec2<f32>(sp, sp);
     \\        max_p = max(inst.rect.xy, inst.rect.zw) + vec2<f32>(sp, sp);
     \\    } else if (kind == KIND_ARC) {
-    \\        let ap = inst.rect.z + inst.rect.w * 0.5 + inst.radii.z + 2.0;
+    \\        let ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
     \\        min_p = inst.rect.xy - vec2<f32>(ap, ap);
     \\        max_p = inst.rect.xy + vec2<f32>(ap, ap);
     \\    }
@@ -417,6 +418,7 @@ pub const WEBGPU_UBER_WGSL: []const u8 =
     \\        let out_rgb = (inst.fill_rgba.rgb * stroke_a + inst.shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
     \\        return vec4<f32>(out_rgb, out_a);
     \\    }
+    \\    if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
     \\    let half_ext = inst.rect.zw * 0.5;
     \\    let center = inst.rect.xy + half_ext;
     \\    let r = min(inst.radii.x, min(half_ext.x, half_ext.y));
