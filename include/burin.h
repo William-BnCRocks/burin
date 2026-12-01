@@ -409,6 +409,36 @@ uint32_t    burin_etch_route(EtchHandle *handle, uint8_t *out_buf, uint32_t out_
 int32_t     burin_etch_set_node_href(EtchHandle *handle, uint32_t node_id, const uint8_t *href_ptr, uint32_t href_len);
 
 
+
+/* =========================================================================
+ * Platform Idiom & Desktop Ergonomics C-ABI (matches src/platform.zig)
+ * ========================================================================= */
+
+typedef enum BurinPlatformIdiom {
+    BURIN_IDIOM_MACOS_AQUA        = 0,
+    BURIN_IDIOM_WINDOWS_FLUENT    = 1,
+    BURIN_IDIOM_LINUX_FREEDESKTOP = 2,
+    BURIN_IDIOM_WEB_DOM           = 3
+} BurinPlatformIdiom;
+
+typedef enum BurinDesktopSurfaceRole {
+    BURIN_SURFACE_ROLE_PRIMARY_WINDOW     = 0,
+    BURIN_SURFACE_ROLE_HUD_PANEL          = 1,
+    BURIN_SURFACE_ROLE_POPOVER_FLYOUT     = 2,
+    BURIN_SURFACE_ROLE_STATUS_MENU_POPUP  = 3,
+    BURIN_SURFACE_ROLE_INSPECTOR_UTILITY  = 4
+} BurinDesktopSurfaceRole;
+
+uint8_t burin_platform_native_idiom(void);
+int32_t burin_platform_resolve_shortcut(uint8_t idiom_ordinal, uint8_t mods, uint8_t key_ordinal);
+int32_t burin_platform_dialog_confirm_first(uint8_t idiom_ordinal);
+int32_t burin_platform_chrome_metrics(
+    uint8_t idiom_ordinal,
+    uint8_t surface_role_ordinal,
+    float   scale_factor,
+    float  *out_metrics_5
+);
+
 #ifdef __cplusplus
 }
 #endif
