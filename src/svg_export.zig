@@ -264,15 +264,26 @@ pub fn writeSvgWithAtlas(
                         const gi: usize = @intCast(cp - font_data.FIRST_CODEPOINT);
                         const rec = font_data.GLYPHS[gi];
                         if (rec.curve_len == 0) continue;
+                        const em_span: f32 = @floatFromInt(font_data.ASCENDER - font_data.DESCENDER);
+                        const x_min_em: f32 = @min(0.0, @as(f32, @floatFromInt(rec.x_min)));
+                        const gx0 = inst.rect[0] + ((@as(f32, @floatFromInt(rec.x_min)) - x_min_em) / em_span) * inst.rect[3];
+                        const gx1 = inst.rect[0] + ((@as(f32, @floatFromInt(rec.x_max)) - x_min_em) / em_span) * inst.rect[3];
+                        const gy0 = inst.rect[1] + ((@as(f32, @floatFromInt(font_data.ASCENDER)) - @as(f32, @floatFromInt(rec.y_max))) / em_span) * inst.rect[3];
+                        const gy1 = inst.rect[1] + ((@as(f32, @floatFromInt(font_data.ASCENDER)) - @as(f32, @floatFromInt(rec.y_min))) / em_span) * inst.rect[3];
                         if (inst.clipEnabled()) {
+                            const ix0 = @max(gx0, inst.clip_rect[0]);
+                            const iy0 = @max(gy0, inst.clip_rect[1]);
+                            const ix1 = @min(gx1, inst.clip_rect[0] + inst.clip_rect[2]);
+                            const iy1 = @min(gy1, inst.clip_rect[1] + inst.clip_rect[3]);
+                            if (ix1 <= ix0 or iy1 <= iy0) continue;
                             try writer.print(
                                 "<g clip-path=\"url(#c{d})\"><use data-kind=\"glyph\" href=\"#gc{d}\" transform=\"translate({d:.1},{d:.1}) scale({d:.2},{d:.2})\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/></g>\n",
-                                .{ idx, gi, inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], c, inst.fill_rgba[3] },
+                                .{ idx, gi, inst.rect[0], inst.rect[1], inst.rect[3], inst.rect[3], c, inst.fill_rgba[3] },
                             );
                         } else {
                             try writer.print(
                                 "<use data-kind=\"glyph\" href=\"#gc{d}\" transform=\"translate({d:.1},{d:.1}) scale({d:.2},{d:.2})\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/>\n",
-                                .{ gi, inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], c, inst.fill_rgba[3] },
+                                .{ gi, inst.rect[0], inst.rect[1], inst.rect[3], inst.rect[3], c, inst.fill_rgba[3] },
                             );
                         }
                         continue;
@@ -326,10 +337,9 @@ fn findAtlasDef(defs: []const AtlasGlyphDef, u_start: u32, v_start: u32, u_end: 
 fn writeFontDataGlyphDef(writer: anytype, glyph_idx: usize) !void {
     const rec = font_data.GLYPHS[glyph_idx];
     if (rec.curve_len == 0) return;
-    const span_x: f32 = @floatFromInt(@max(@as(i32, 1), @as(i32, rec.x_max) - @as(i32, rec.x_min)));
-    const span_y: f32 = @floatFromInt(@max(@as(i32, 1), @as(i32, rec.y_max) - @as(i32, rec.y_min)));
-    const x_min_f: f32 = @floatFromInt(rec.x_min);
-    const y_max_f: f32 = @floatFromInt(rec.y_max);
+    const em_span: f32 = @floatFromInt(@max(@as(i32, 1), font_data.ASCENDER - font_data.DESCENDER));
+    const x_origin_f: f32 = @min(0.0, @as(f32, @floatFromInt(rec.x_min)));
+    const asc_f: f32 = @floatFromInt(font_data.ASCENDER);
     const curves = font_data.CURVES[rec.curve_start .. rec.curve_start + rec.curve_len];
 
     try writer.print("  <path id=\"gc{d}\" d=\"", .{glyph_idx});
@@ -337,12 +347,12 @@ fn writeFontDataGlyphDef(writer: anytype, glyph_idx: usize) !void {
     var cur_x: i16 = 0;
     var cur_y: i16 = 0;
     for (curves) |c| {
-        const x0 = (@as(f32, @floatFromInt(c.x0)) - x_min_f) / span_x;
-        const y0 = (y_max_f - @as(f32, @floatFromInt(c.y0))) / span_y;
-        const cx = (@as(f32, @floatFromInt(c.cx)) - x_min_f) / span_x;
-        const cy = (y_max_f - @as(f32, @floatFromInt(c.cy))) / span_y;
-        const x1 = (@as(f32, @floatFromInt(c.x1)) - x_min_f) / span_x;
-        const y1 = (y_max_f - @as(f32, @floatFromInt(c.y1))) / span_y;
+        const x0 = (@as(f32, @floatFromInt(c.x0)) - x_origin_f) / em_span;
+        const y0 = (asc_f - @as(f32, @floatFromInt(c.y0))) / em_span;
+        const cx = (@as(f32, @floatFromInt(c.cx)) - x_origin_f) / em_span;
+        const cy = (asc_f - @as(f32, @floatFromInt(c.cy))) / em_span;
+        const x1 = (@as(f32, @floatFromInt(c.x1)) - x_origin_f) / em_span;
+        const y1 = (asc_f - @as(f32, @floatFromInt(c.y1))) / em_span;
         if (!have_cur or c.x0 != cur_x or c.y0 != cur_y) {
             if (have_cur) try writer.writeByte('Z');
             try writer.print("M{d:.3} {d:.3}", .{ x0, y0 });
@@ -749,4 +759,38 @@ test "svg exporter skips blank clipped glyphs without fallback boxes and flushes
     try writeSvgWithAtlas(&w2, 64, 64, theme.DARK.bg, insts[0..len], ga);
     // Row 0 segment at x=32..33 must be flushed (M32 0) even when row 1 fills all 16 slots first.
     try std.testing.expect(std.mem.indexOf(u8, w2.buffered(), "M32 0") != null);
+}
+
+test "svg exporter normalizes standalone Bezier glyphs to shared em height and uniform inst.rect[3] scale" {
+    const insts = [_]instance.Instance{
+        .{
+            .rect = .{ 12, 24, 6, 16 },
+            .radii = .{ 0, 0, 0, 0 },
+            .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+            .kind = @backingInt(instance.Kind.glyph),
+            .flags = instance.Instance.packGlyphCodepoint('.'),
+        },
+        .{
+            .rect = .{ 20, 24, 10, 16 },
+            .radii = .{ 0, 0, 0, 0 },
+            .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+            .kind = @backingInt(instance.Kind.glyph),
+            .flags = instance.Instance.packGlyphCodepoint('A'),
+        },
+    };
+    var out_buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&out_buf);
+    try writeSvg(&w, 64, 64, .{ 0.05, 0.06, 0.09, 1.0 }, &insts);
+    const svg = w.buffered();
+    // Both '.' (width 6, height 16) and 'A' (width 10, height 16) scale uniformly by inst.rect[3] = 16.00.
+    try std.testing.expect(std.mem.indexOf(u8, svg, "scale(16.00,16.00)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, svg, "scale(6.00,16.00)") == null);
+    // Period '.' top edge is well below cap height (not stretched to y=0.000).
+    const gc_dot_id = "id=\"gc14\" d=\"M";
+    const m_pos = std.mem.indexOf(u8, svg, gc_dot_id) orelse return error.TestUnexpectedResult;
+    const coords_start = m_pos + gc_dot_id.len;
+    const sp_pos = std.mem.indexOfPos(u8, svg, coords_start, " ") orelse return error.TestUnexpectedResult;
+    const q_pos = std.mem.indexOfPos(u8, svg, sp_pos + 1, "Q") orelse return error.TestUnexpectedResult;
+    const y0 = try std.fmt.parseFloat(f32, svg[sp_pos + 1 .. q_pos]);
+    try std.testing.expect(y0 > 0.5);
 }
