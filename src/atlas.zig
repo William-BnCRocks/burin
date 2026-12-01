@@ -40,7 +40,7 @@ pub const TextStyle = struct {
 
 pub const GlyphKey = struct {
     codepoint: u21,
-    /// Physical rasterized pixel height in the atlas (`round(logical_px * scale_factor)`).
+    /// Logical CSS pixel height used as the lookup key (physical rasterized texel dimensions live on `GlyphEntry`).
     px_height: u16,
     weight: ttf.FontWeight = .regular,
 };
@@ -84,6 +84,13 @@ pub const GlyphAtlas = struct {
     weight_caches: [ttf.WEIGHT_COUNT - 1]ttf.BandedFontCache = @splat(.{}),
     symbol_font: vector_font.VectorFont = .{},
 
+    var next_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+
+    fn nextGeneration() u32 {
+        const g = next_atlas_gen.fetchAdd(1, .monotonic);
+        return if (g == 0) next_atlas_gen.fetchAdd(1, .monotonic) else g;
+    }
+
     pub fn reset(self: *GlyphAtlas) void {
         self.clearShelf();
         self.scale_factor = 1.0;
@@ -104,8 +111,7 @@ pub const GlyphAtlas = struct {
         self.shelf_x = ATLAS_PADDING;
         self.shelf_y = ATLAS_PADDING;
         self.shelf_h = 0;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
     }
 
     /// Sets HiDPI scale factor (clamped to `[0.5, 4.0]`). Clears the packed shelf if the scale changes
@@ -188,8 +194,7 @@ pub const GlyphAtlas = struct {
         const needed = std.math.add(usize, row_bytes, @as(usize, width)) catch return error.InvalidGlyphParams;
         if (pixels_r8.len < needed) return error.InvalidGlyphParams;
 
-        const phys_px = self.physicalPxHeight(logical_px_height);
-        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
+        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = logical_px_height, .weight = weight };
 
         // If an entry already exists with identical dimensions, overwrite its pixels in place.
         var old_idx: ?u32 = null;
@@ -204,8 +209,7 @@ pub const GlyphAtlas = struct {
                 if (e.width == width and e.height == height) {
                     copyR8Rect(&self.pixels, ATLAS_W, e.atlas_x, e.atlas_y, width, height, pixels_r8, stride);
                     e.advance = advance;
-                    self.generation +%= 1;
-                    if (self.generation == 0) self.generation = 1;
+                    self.generation = nextGeneration();
                     return e;
                 }
                 old_idx = i;
@@ -213,7 +217,7 @@ pub const GlyphAtlas = struct {
             }
         }
 
-        if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
+        if (old_idx == null and self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
         var cur_x = self.shelf_x;
         var cur_y = self.shelf_y;
@@ -227,10 +231,7 @@ pub const GlyphAtlas = struct {
             return error.AtlasPixelsFull;
         }
 
-        // Capacity verified: now safely commit shelf cursor and retire any replaced entry.
-        if (old_idx) |oi| {
-            self.entries[oi].occupied = false;
-        }
+        // Capacity verified: now safely commit shelf cursor and reuse any replaced entry slot.
         const ax = cur_x;
         const ay = cur_y;
         self.shelf_x = cur_x + width + ATLAS_PADDING;
@@ -239,7 +240,11 @@ pub const GlyphAtlas = struct {
 
         copyR8Rect(&self.pixels, ATLAS_W, ax, ay, width, height, pixels_r8, stride);
 
-        const idx = self.entry_count;
+        const idx = if (old_idx) |oi| oi else blk: {
+            const fresh = self.entry_count;
+            self.entry_count += 1;
+            break :blk fresh;
+        };
         self.entries[idx] = .{
             .occupied = true,
             .key = key,
@@ -249,9 +254,7 @@ pub const GlyphAtlas = struct {
             .height = height,
             .advance = advance,
         };
-        self.entry_count += 1;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
         return &self.entries[idx];
     }
 
@@ -277,7 +280,7 @@ pub const GlyphAtlas = struct {
             self.symbol_font.populateCommonUiSymbols();
         }
         const phys_px = self.physicalPxHeight(logical_px_height);
-        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
+        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = logical_px_height, .weight = weight };
         if (self.lookup(key)) |existing| return existing;
         if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
@@ -291,11 +294,11 @@ pub const GlyphAtlas = struct {
         if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, codepoint, phys_px)) |box| {
             w = box.width;
             h = box.height;
-            logical_adv = box.advance / self.scale_factor;
+            logical_adv = ttf.glyphAdvanceForFaceCodepoint(face_opt, codepoint, @floatFromInt(logical_px_height)) orelse (box.advance / self.scale_factor);
         } else if (self.symbol_font.findGlyph(codepoint)) |vg| {
             sym_glyph = vg;
             const phys_adv = vg.advance_em * @as(f32, @floatFromInt(phys_px));
-            logical_adv = phys_adv / self.scale_factor;
+            logical_adv = vg.advance_em * @as(f32, @floatFromInt(logical_px_height));
             w = @max(4, @min(256, @as(u32, @intFromFloat(@ceil(phys_adv) + 2.0))));
             h = phys_px;
         } else {
@@ -353,8 +356,7 @@ pub const GlyphAtlas = struct {
             .advance = logical_adv,
         };
         self.entry_count += 1;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
         return &self.entries[idx];
     }
 
@@ -474,21 +476,20 @@ pub const GlyphAtlas = struct {
         if (style.family == .tabular_mono) {
             return delta + style.tabularCellWidth();
         }
-        const phys_px = self.physicalPxHeight(style.px_height);
         const lookup_key: GlyphKey = .{
             .codepoint = cp,
-            .px_height = phys_px,
+            .px_height = style.px_height,
             .weight = eff_weight,
         };
         if (self.lookup(lookup_key)) |entry| {
             return delta + entry.advance * family_scale;
         }
-        const logical_adv: f32 = if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, cp, phys_px)) |box|
-            box.advance / self.scale_factor
+        const logical_adv: f32 = if (ttf.glyphAdvanceForFaceCodepoint(face_opt, cp, @floatFromInt(style.px_height))) |adv|
+            adv
         else if (symbolAdvanceEm(cp)) |em|
-            (em * @as(f32, @floatFromInt(phys_px))) / self.scale_factor
+            em * @as(f32, @floatFromInt(style.px_height))
         else
-            (ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(phys_px))) / self.scale_factor;
+            ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(style.px_height));
         return delta + logical_adv * family_scale;
     }
 
@@ -788,10 +789,13 @@ test "measureTextStyled matches emitted advance for display_serif, fractional sc
     const ga = try gpa.create(GlyphAtlas);
     defer gpa.destroy(ga);
     ga.reset();
-    try ga.setScaleFactor(1.25);
-
+    try std.testing.expect(ga.generation >= 1);
     const serif_style: TextStyle = .{ .family = .display_serif, .weight = .regular, .px_height = 20, .color = theme.DARK.text_primary };
+    try ga.setScaleFactor(1.0);
+    const w_at_1x = ga.measureTextStyled("Burin 120fps", serif_style);
+    try ga.setScaleFactor(1.25);
     const before_w = ga.measureTextStyled("Burin 120fps", serif_style);
+    try std.testing.expectApproxEqAbs(w_at_1x, before_w, 0.01);
     var insts: [64]instance.Instance = @splat(.{});
     var cnt: u32 = 0;
     try ga.emitTextStyled(&insts, &cnt, "Burin 120fps", 0, 0, serif_style, null);
@@ -804,4 +808,23 @@ test "measureTextStyled matches emitted advance for display_serif, fractional sc
     try ga.emitTextStyled(&insts, &cnt, "WW", 0, 0, mono_style, null);
     try std.testing.expectEqual(@as(u32, 2), cnt);
     try std.testing.expect(insts[0].rect[0] + insts[0].rect[2] <= insts[1].rect[0] + 0.01);
+}
+
+test "uploadGlyphR8 reuses entry slot across size changes past MAX_GLYPHS" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const bmp2 = [_]u8{ 255, 128 };
+    var step: u32 = 0;
+    while (step < MAX_GLYPHS + 16) : (step += 1) {
+        const w: u16 = if ((step & 1) == 0) 1 else 2;
+        _ = try ga.uploadGlyphR8('A', 12, .regular, w, 1, 7.0, bmp2[0..w], w);
+    }
+    try std.testing.expectEqual(@as(u32, 1), ga.entry_count);
+    const a_entry = ga.lookup(.{ .codepoint = 'A', .px_height = 12, .weight = .regular });
+    try std.testing.expect(a_entry != null);
+    _ = try ga.uploadGlyphR8('Z', 12, .regular, 1, 1, 7.0, bmp2[0..1], 1);
+    try std.testing.expectEqual(@as(u32, 2), ga.entry_count);
 }

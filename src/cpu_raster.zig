@@ -191,8 +191,40 @@ pub fn rasterizeTiledDamageWithAtlases(
     grid: *spatial_grid.SpatialGrid,
     damage: *const damage_mod.DamageTracker,
 ) u32 {
-    if (damage.count == 0 and !damage.full_damage) return 0;
-    if (@abs(fb.scale_factor - 1.0) > 1e-4) {
+    const cur_glyph_gen: u32 = if (glyph_atlas) |ga| ga.generation else 0;
+    const cur_image_gen: u32 = if (image_atlas) |ia| ia.generation else 0;
+    const cur_glyph_ptr: usize = if (glyph_atlas) |ga| @intFromPtr(ga) else 0;
+    const cur_image_ptr: usize = if (image_atlas) |ia| @intFromPtr(ia) else 0;
+    const glyph_gen_changed = grid.has_atlas_baseline and
+        (grid.last_glyph_atlas_gen != cur_glyph_gen or grid.last_glyph_atlas_ptr != cur_glyph_ptr);
+    const image_gen_changed = grid.has_atlas_baseline and
+        (grid.last_image_atlas_gen != cur_image_gen or grid.last_image_atlas_ptr != cur_image_ptr);
+    grid.has_atlas_baseline = true;
+    grid.last_glyph_atlas_gen = cur_glyph_gen;
+    grid.last_image_atlas_gen = cur_image_gen;
+    grid.last_glyph_atlas_ptr = cur_glyph_ptr;
+    grid.last_image_atlas_ptr = cur_image_ptr;
+
+    const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed;
+    if (damage.count == 0 and !force_full) return 0;
+
+    var has_backdrop_blur = false;
+    if (scratch_pixels != null) {
+        for (instances) |*inst| {
+            const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+            if (k == .backdrop_blur) {
+                has_backdrop_blur = true;
+                break;
+            }
+        }
+    }
+    const grid_max_w = grid.cols * spatial_grid.TILE_SIZE;
+    const grid_max_h = grid.rows * spatial_grid.TILE_SIZE;
+    if (@abs(fb.scale_factor - 1.0) > 1e-4 or
+        fb.width > grid_max_w or
+        fb.height > grid_max_h or
+        has_backdrop_blur)
+    {
         rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
         return grid.cols * grid.rows;
     }
@@ -222,7 +254,7 @@ pub fn rasterizeTiledDamageWithAtlases(
                 .h = tile_rect_h,
             };
 
-            var is_dirty = damage.full_damage;
+            var is_dirty = force_full;
             if (!is_dirty) {
                 var di: u32 = 0;
                 while (di < damage.count) : (di += 1) {
@@ -363,6 +395,7 @@ fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, 
     y0_f = std.math.clamp(y0_f, 0.0, fb_h_f);
     x1_f = std.math.clamp(x1_f, 0.0, fb_w_f);
     y1_f = std.math.clamp(y1_f, 0.0, fb_h_f);
+    if (x1_f <= x0_f or y1_f <= y0_f) return .{ 0, 0, 0, 0 };
 
     const x0: u32 = @intFromFloat(@floor(x0_f));
     const y0: u32 = @intFromFloat(@floor(y0_f));
@@ -423,6 +456,8 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
         const sample_y: f32 = @as(f32, @floatFromInt(py)) + 0.5;
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
         const ny = (sample_y - inst.rect[1]) / @max(1.0, inst.rect[3]);
+        var fast_fx0: u32 = 0;
+        var fast_fx1: u32 = 0;
         if (fast_opaque and sample_y >= inner_y0 and sample_y <= inner_y1 and inner_x0 < inner_x1) {
             const fb_w_f: f32 = @floatFromInt(fb.width);
             const clamped_x0 = std.math.clamp(inner_x0, 0.0, fb_w_f);
@@ -430,6 +465,8 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
             const fx0: u32 = @max(x0, @as(u32, @intFromFloat(@ceil(clamped_x0))));
             const fx1: u32 = @min(x1, @as(u32, @intFromFloat(@floor(clamped_x1))));
             if (fx0 < fx1) {
+                fast_fx0 = fx0;
+                fast_fx1 = fx1;
                 var px_in: u32 = fx0;
                 while (px_in < fx1) : (px_in += 1) {
                     const off = row_off + @as(usize, px_in) * 4;
@@ -443,8 +480,8 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
 
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
+            if (fast_fx0 < fast_fx1 and px >= fast_fx0 and px < fast_fx1) continue;
             const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
-            if (fast_opaque and sample_y >= inner_y0 and sample_y <= inner_y1 and sample_x >= inner_x0 and sample_x <= inner_x1) continue;
             const pix_off = row_off + @as(usize, px) * 4;
 
             if (has_shadow) {
@@ -1323,4 +1360,41 @@ test "tiled damage rasterizer matches full-frame pixel parity for Kind.image wit
     _ = rasterizeTiledDamageWithAtlases(&fb_tiled, &insts, theme.DARK.bg, null, ia, null, grid, &dmg);
 
     try std.testing.expectEqualSlices(u8, &px_full, &px_tiled);
+
+    // Mutate ImageAtlas (new generation) with identical Instance[] bytes: tiled rasterizer must detect generation bump.
+    ia.reset();
+    var blue_tex: [4 * 4 * 4]u8 = undefined;
+    var bi: usize = 0;
+    while (bi < blue_tex.len) : (bi += 4) {
+        blue_tex[bi + 0] = 20;
+        blue_tex[bi + 1] = 80;
+        blue_tex[bi + 2] = 255;
+        blue_tex[bi + 3] = 255;
+    }
+    _ = try ia.uploadRgba(4, 4, &blue_tex);
+    dmg.diffInstances(&insts, &insts, 64, 64);
+    try std.testing.expectEqual(@as(u32, 0), dmg.count);
+    const redrawn = rasterizeTiledDamageWithAtlases(&fb_tiled, &insts, theme.DARK.bg, null, ia, null, grid, &dmg);
+    try std.testing.expect(redrawn > 0);
+    rasterizeWithAtlases(&fb_full, &insts, theme.DARK.bg, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &px_full, &px_tiled);
+}
+
+test "opaque rect fast path leaves zero interior pixel holes on 10x10 square" {
+    var pixels: [10 * 10 * 4]u8 = @splat(0);
+    var fb = Framebuffer.init(10, 10, &pixels);
+    const rect_inst = instance.Instance{
+        .rect = .{ 0, 0, 10, 10 },
+        .fill_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+        .kind = @backingInt(instance.Kind.rect),
+    };
+    rasterize(&fb, &.{rect_inst}, .{ 0, 0, 0, 1 });
+    var y: u32 = 0;
+    while (y < 10) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 10) : (x += 1) {
+            const off: usize = (y * 10 + x) * 4;
+            try std.testing.expectEqual(@as(u8, 255), pixels[off + 0]);
+        }
+    }
 }
