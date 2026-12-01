@@ -63,6 +63,7 @@ pub const FrameUpload = struct {
         self.dirty_atlas_count = 0;
         self.clear_color = clear;
         self.frame_index = frame_index;
+        self.image_atlas = null;
     }
 
     pub fn pushInstances(self: *FrameUpload, src: []const instance.Instance) error{UploadBufferFull}!void {
@@ -133,11 +134,12 @@ pub const CpuOracleBackend = struct {
         out_fb: *cpu_raster.Framebuffer,
     ) void {
         const self: *CpuOracleBackend = @ptrCast(@alignCast(ctx));
-        cpu_raster.rasterizeWithAtlas(
+        cpu_raster.rasterizeWithAtlases(
             out_fb,
             upload.instances[0..upload.instance_count],
             upload.clear_color,
             atlas,
+            upload.image_atlas,
             self.scratch,
         );
     }
@@ -161,9 +163,38 @@ test "gpu frame upload batches instances and submits through RenderBackend vtabl
     try std.testing.expectEqual(@as(usize, 128), upload.instanceBytes().len);
     try std.testing.expectEqual(@as(u32, 1), upload.dirty_atlas_count);
 
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    ia.reset();
+    var img_px: [2 * 2 * 4]u8 = .{
+        220, 40, 80, 255,
+        220, 40, 80, 255,
+        220, 40, 80, 255,
+        220, 40, 80, 255,
+    };
+    const entry = try ia.uploadRgba(2, 2, &img_px);
+    upload.image_atlas = ia;
+    const img_inst = [_]instance.Instance{.{
+        .rect = .{ 2, 2, 4, 4 },
+        .radii = .{
+            @floatFromInt(entry.x),
+            @floatFromInt(entry.y),
+            @floatFromInt(entry.x + entry.w),
+            @floatFromInt(entry.y + entry.h),
+        },
+        .fill_rgba = .{ 1, 1, 1, 1 },
+        .kind = @backingInt(instance.Kind.image),
+    }};
+    try upload.pushInstances(&img_inst);
+
     var pixels: [64 * 64 * 4]u8 = undefined;
     var fb = cpu_raster.Framebuffer.init(64, 64, &pixels);
     var oracle: CpuOracleBackend = .{};
     oracle.backend().submit(upload, null, &fb);
     try std.testing.expect(fb.hash64() != 0);
+    const sample_off: usize = (3 * 64 + 3) * 4;
+    try std.testing.expectEqual(@as(u8, 220), pixels[sample_off + 0]);
+
+    upload.reset(64, 64, theme.DARK.bg, 2);
+    try std.testing.expect(upload.image_atlas == null);
 }

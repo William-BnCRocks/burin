@@ -182,7 +182,7 @@ pub const ImageAtlas = struct {
         const expected: usize = @as(usize, width) * @as(usize, height) * 4;
         assert(rgba.len >= expected);
 
-        const hash = hashBytes(rgba[0..expected]);
+        const hash = hashImage(width, height, rgba[0..expected]);
         if (self.lookupByHashAndSize(hash, width, height)) |existing| return existing;
         if (self.entry_count >= MAX_IMAGES) return error.ImageAtlasEntriesFull;
 
@@ -224,8 +224,18 @@ pub const ImageAtlas = struct {
     }
 };
 
-fn hashBytes(bytes: []const u8) u64 {
+pub fn hashImage(width: u16, height: u16, bytes: []const u8) u64 {
     var h: u64 = 14695981039346656037;
+    const dims = [4]u8{
+        @truncate(width),
+        @truncate(width >> 8),
+        @truncate(height),
+        @truncate(height >> 8),
+    };
+    for (dims) |b| {
+        h ^= b;
+        h *%= 1099511628211;
+    }
     for (bytes) |b| {
         h ^= b;
         h *%= 1099511628211;
@@ -262,4 +272,13 @@ test "image atlas deduplicates identical RGBA uploads and computes cover/contain
     try std.testing.expectApproxEqAbs(@as(f32, 100.0), covered.rect[2], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 100.0), covered.rect[3], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 8.0), covered.uv[2] - covered.uv[0], 0.01);
+
+    // Same raw byte slice uploaded with different dimensions (2x3 vs 3x2) produces distinct content hashes.
+    var raw24: [24]u8 = @splat(0x7F);
+    const e_2x3 = try ia.uploadRgba(2, 3, &raw24);
+    const e_3x2 = try ia.uploadRgba(3, 2, &raw24);
+    try std.testing.expect(e_2x3.content_hash != e_3x2.content_hash);
+    const found_3x2 = ia.lookupByHash(e_3x2.content_hash) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 3), found_3x2.w);
+    try std.testing.expectEqual(@as(u16, 2), found_3x2.h);
 }
