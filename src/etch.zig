@@ -143,19 +143,16 @@ pub const EtchCompositor = struct {
             .commit_frame,
             .reset_tree,
             => {
-                if (opcode == .upsert_node) {
-                    const un = cmd.payload.upsert_node;
-                    if (un.node_id == COMPOSITOR_ROOT_NODE_ID or self.upsertCreatesSurfaceOverlap(un.node_id, un.parent_id)) {
-                        if (emit_responses) {
-                            try self.pushError(cmd.header.seq, .invalid_frame, un.node_id);
-                            return 1;
-                        }
-                        return error.ReservedNodeId;
+                if (opcode == .upsert_node and cmd.payload.upsert_node.node_id == COMPOSITOR_ROOT_NODE_ID) {
+                    if (emit_responses) {
+                        try self.pushError(cmd.header.seq, .invalid_frame, COMPOSITOR_ROOT_NODE_ID);
+                        return 1;
                     }
+                    return error.ReservedNodeId;
                 }
                 if (opcode == .remove_node) {
                     const target_id = cmd.payload.remove_node.node_id;
-                    if (target_id == COMPOSITOR_ROOT_NODE_ID or self.subtreeContainsLiveSurfaceRoot(target_id)) {
+                    if (target_id == COMPOSITOR_ROOT_NODE_ID or self.isLiveSurfaceRoot(target_id)) {
                         if (emit_responses) {
                             try self.pushError(cmd.header.seq, .invalid_frame, target_id);
                             return 1;
@@ -170,18 +167,6 @@ pub const EtchCompositor = struct {
                     }
                     return err;
                 };
-                if (opcode == .upsert_node and self.focused_node != 0 and cmd.payload.upsert_node.node_id == self.focused_node) {
-                    if (self.focused_surface != 0) {
-                        const new_owner = self.findSurfaceForNode(self.focused_node);
-                        if (new_owner != self.focused_surface) {
-                            if (self.findSurfaceIndex(self.focused_surface)) |fslot| {
-                                self.focused_node = self.surfaces[fslot].root_node_id;
-                            } else {
-                                self.focused_node = 0;
-                            }
-                        }
-                    }
-                }
                 if (opcode == .remove_node and self.focused_node != 0) {
                     if (self.kernel.arena.findIndexById(self.focused_node) == null) {
                         self.focused_node = 0;
@@ -461,7 +446,7 @@ pub const EtchCompositor = struct {
 
                     var resp: protocol.Response = .{
                         .header = .{
-                            .kind = @backingInt(protocol.ResponseKind.input_forwarded),
+                            .kind = @intFromEnum(protocol.ResponseKind.input_forwarded),
                             .seq = cmd.header.seq,
                         },
                         .payload = .{ .input_forwarded = .{
@@ -504,7 +489,7 @@ pub const EtchCompositor = struct {
 
                         const surf_id = self.findSurfaceForNode(node.id);
                         if (q.surface_id != 0 and surf_id != q.surface_id) continue;
-                        if (q.role_filter != 0xFF and @backingInt(node.style.role) != q.role_filter) continue;
+                        if (q.role_filter != 0xFF and @intFromEnum(node.style.role) != q.role_filter) continue;
 
                         if (matched < q.cursor_offset) {
                             matched += 1;
@@ -529,14 +514,14 @@ pub const EtchCompositor = struct {
 
                         var resp: protocol.Response = .{
                             .header = .{
-                                .kind = @backingInt(protocol.ResponseKind.node_info),
+                                .kind = @intFromEnum(protocol.ResponseKind.node_info),
                                 .seq = cmd.header.seq,
                             },
                             .payload = .{ .node_info = .{
                                 .node_id = node.id,
                                 .parent_id = parent_id,
                                 .surface_id = surf_id,
-                                .role = @backingInt(node.style.role),
+                                .role = @intFromEnum(node.style.role),
                                 .flags = flags,
                                 .label_len = sl_len,
                                 .rect = node.presentedRect(),
@@ -606,7 +591,7 @@ pub const EtchCompositor = struct {
 
                     var ev: protocol.Response = .{
                         .header = .{
-                            .kind = @backingInt(protocol.ResponseKind.action_event),
+                            .kind = @intFromEnum(protocol.ResponseKind.action_event),
                             .seq = cmd.header.seq,
                         },
                         .payload = .{ .action_event = .{
@@ -843,37 +828,6 @@ pub const EtchCompositor = struct {
         return false;
     }
 
-    fn subtreeContainsLiveSurfaceRoot(self: *const EtchCompositor, node_id: u32) bool {
-        if (node_id == 0) return false;
-        for (&self.surfaces) |*s| {
-            if (!s.alive or s.root_node_id == 0) continue;
-            if (s.root_node_id == node_id or self.isNodeDescendantOf(s.root_node_id, node_id)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    fn upsertCreatesSurfaceOverlap(self: *const EtchCompositor, node_id: u32, parent_id: u32) bool {
-        if (node_id == 0 or parent_id == 0) return false;
-        var owned_sid: u32 = 0;
-        for (&self.surfaces) |*s| {
-            if (!s.alive or s.root_node_id == 0) continue;
-            if (s.root_node_id == node_id or self.isNodeDescendantOf(s.root_node_id, node_id)) {
-                owned_sid = s.surface_id;
-                break;
-            }
-        }
-        if (owned_sid == 0) return false;
-        for (&self.surfaces) |*s| {
-            if (!s.alive or s.surface_id == owned_sid or s.root_node_id == 0) continue;
-            if (s.root_node_id == parent_id or self.isNodeDescendantOf(parent_id, s.root_node_id)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     fn isRootOwnedByOtherSurface(self: *const EtchCompositor, root_node_id: u32, surface_id: u32) bool {
         if (root_node_id == 0) return false;
         for (&self.surfaces) |*s| {
@@ -954,27 +908,10 @@ pub const EtchCompositor = struct {
         const root_id = self.surfaces[slot].root_node_id;
         if (root_id != 0) {
             if (self.kernel.arena.findIndexById(root_id)) |idx| {
-                var st = self.kernel.arena.nodes[idx].style;
-                st.pos_x = bounds[0];
-                st.pos_y = bounds[1];
-                st.width = @max(1.0, bounds[2]);
-                st.height = @max(1.0, bounds[3]);
-                st.position = .absolute;
-                var lbl_buf: [32]u8 = undefined;
-                const lslice = self.kernel.arena.nodes[idx].labelSlice();
-                const llen = lslice.len;
-                @memcpy(lbl_buf[0..llen], lslice);
-                if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID)) |stage_idx| {
-                    if (self.kernel.arena.nodes[idx].parent_idx != stage_idx) {
-                        _ = self.kernel.arena.upsertNode(root_id, COMPOSITOR_ROOT_NODE_ID, st, lbl_buf[0..llen]) catch {
-                            self.kernel.arena.nodes[idx].style = st;
-                        };
-                    } else {
-                        self.kernel.arena.nodes[idx].style = st;
-                    }
-                } else {
-                    self.kernel.arena.nodes[idx].style = st;
-                }
+                self.kernel.arena.nodes[idx].style.pos_x = bounds[0];
+                self.kernel.arena.nodes[idx].style.pos_y = bounds[1];
+                self.kernel.arena.nodes[idx].style.width = @max(1.0, bounds[2]);
+                self.kernel.arena.nodes[idx].style.height = @max(1.0, bounds[3]);
             }
         }
         self.kernel.layout_dirty = true;
@@ -1036,7 +973,7 @@ pub const EtchCompositor = struct {
     fn pushAck(self: *EtchCompositor, seq: u32) !void {
         var resp: protocol.Response = .{
             .header = .{
-                .kind = @backingInt(protocol.ResponseKind.ack),
+                .kind = @intFromEnum(protocol.ResponseKind.ack),
                 .seq = seq,
             },
             .payload = .{ .ack = .{
@@ -1056,11 +993,11 @@ pub const EtchCompositor = struct {
     fn pushError(self: *EtchCompositor, seq: u32, code: protocol.ErrorCode, detail_id: u32) !void {
         var resp: protocol.Response = .{
             .header = .{
-                .kind = @backingInt(protocol.ResponseKind.err),
+                .kind = @intFromEnum(protocol.ResponseKind.err),
                 .seq = seq,
             },
             .payload = .{ .err = .{
-                .code = @backingInt(code),
+                .code = @intFromEnum(code),
                 .detail_id = detail_id,
             } },
         };
@@ -1071,7 +1008,7 @@ pub const EtchCompositor = struct {
     fn pushSurfaceInfo(self: *EtchCompositor, seq: u32, s: *const Surface) !void {
         var resp: protocol.Response = .{
             .header = .{
-                .kind = @backingInt(protocol.ResponseKind.surface_info),
+                .kind = @intFromEnum(protocol.ResponseKind.surface_info),
                 .seq = seq,
             },
             .payload = .{ .surface_info = .{
@@ -1086,7 +1023,7 @@ pub const EtchCompositor = struct {
                 .external_pid = s.external_pid,
                 .tex_width = s.tex_width,
                 .tex_height = s.tex_height,
-                .kind = @backingInt(s.kind),
+                .kind = @intFromEnum(s.kind),
             } },
         };
         resp.finalize();
@@ -1110,7 +1047,7 @@ pub const EtchCompositor = struct {
             hashU32(&h, s.root_node_id);
             hashU32(&h, @bitCast(s.z_layer));
             hashU32(&h, s.flags);
-            hashU32(&h, @backingInt(s.kind));
+            hashU32(&h, @intFromEnum(s.kind));
             hashU64(&h, s.external_handle);
             hashU32(&h, s.external_pid);
             hashU32(&h, s.tex_width);
@@ -1125,7 +1062,7 @@ pub const EtchCompositor = struct {
             if (!node.alive) continue;
             hashU32(&h, node.id);
             hashU32(&h, node.parent_idx);
-            hashU32(&h, @backingInt(node.style.role));
+            hashU32(&h, @intFromEnum(node.style.role));
             hashU32(&h, @as(u32, if (node.style.focusable) 1 else 0) |
                 (@as(u32, if (node.style.checked) 2 else 0)));
             for (node.presentedRect()) |v| hashU32(&h, @bitCast(v));
@@ -1201,60 +1138,6 @@ pub const EtchCompositor = struct {
         try writer.writeAll("]}");
     }
 
-    /// Writes a self-contained, zero-JS semantic HTML5 document projected directly from the
-    /// live Etch surface/node tree (for build-time or edge WASI SSR + SEO without headless browsers).
-    /// Embeds JSON-LD state metadata and semantic ARIA roles matching `stateHash64()`.
-    pub fn writeSemanticHtml(self: *const EtchCompositor, writer: anytype, doc_title: []const u8) !void {
-        const hash = self.stateHash64();
-        try writer.writeAll("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"generator\" content=\"burin-etch-ssr\"><title>");
-        try writeHtmlEscaped(writer, doc_title);
-        try writer.writeAll("</title><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\",\"@type\":\"WebApplication\",\"name\":");
-        try writeJsonEscaped(writer, doc_title);
-        try writer.print(
-            ",\"softwareVersion\":\"{d}\",\"identifier\":\"{x:0>16}\"}}</script></head><body><main data-etch-state-hash=\"{x:0>16}\" data-etch-frame=\"{d}\" data-focused-surface=\"{d}\" data-focused-node=\"{d}\">",
-            .{ protocol.WIRE_VERSION, hash, hash, self.kernel.frame_index, self.focused_surface, self.focused_node },
-        );
-
-        for (&self.surfaces) |*s| {
-            if (!s.alive) continue;
-            try writer.print(
-                "<section data-surface-id=\"{d}\" data-z=\"{d}\" aria-label=\"",
-                .{ s.surface_id, s.z_layer },
-            );
-            try writeHtmlEscaped(writer, s.titleSlice());
-            try writer.writeAll("\">");
-
-            var i: u32 = 0;
-            while (i < layout.MAX_NODES) : (i += 1) {
-                const node = &self.kernel.arena.nodes[i];
-                if (!node.alive or node.id == COMPOSITOR_ROOT_NODE_ID) continue;
-                if (self.findSurfaceForNode(node.id) != s.surface_id) continue;
-                const tag = switch (node.style.role) {
-                    .button, .switch_ctrl => "button",
-                    .text => "p",
-                    .badge => "span",
-                    .panel, .container => "div",
-                };
-                const r = node.presentedRect();
-                try writer.print(
-                    "<{s} data-node-id=\"{d}\" data-role=\"{s}\" data-rect=\"{d:.1},{d:.1},{d:.1},{d:.1}\"",
-                    .{ tag, node.id, node.style.role.name(), r[0], r[1], r[2], r[3] },
-                );
-                if (node.style.role == .switch_ctrl) {
-                    try writer.print(" role=\"switch\" aria-checked=\"{s}\"", .{if (node.style.checked) "true" else "false"});
-                }
-                try writer.writeByte('>');
-                try writeHtmlEscaped(writer, node.labelSlice());
-                try writer.print("</{s}>", .{tag});
-            }
-            try writer.writeAll("</section>");
-        }
-        try writer.print(
-            "</main><script type=\"application/x-etch-meta\" data-history-len=\"{d}\" data-state-hash=\"{x:0>16}\"></script></body></html>",
-            .{ self.history_len, hash },
-        );
-    }
-
     /// Verifies structural compositor invariants: surface_count parity, finite positive bounds,
     /// single compositor-owned SURFACE_FLAG_FOCUSED bit, and focused_node belonging to focused_surface.
     pub fn assertInvariants(self: *const EtchCompositor) void {
@@ -1286,19 +1169,6 @@ pub const EtchCompositor = struct {
         }
     }
 };
-
-fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
-    for (text) |ch| {
-        switch (ch) {
-            '&' => try writer.writeAll("&amp;"),
-            '<' => try writer.writeAll("&lt;"),
-            '>' => try writer.writeAll("&gt;"),
-            '"' => try writer.writeAll("&quot;"),
-            '\'' => try writer.writeAll("&#39;"),
-            else => try writer.writeByte(ch),
-        }
-    }
-}
 
 fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
     try writer.writeByte('"');
@@ -1341,7 +1211,7 @@ fn makeCreateSurface(seq: u32, surface_id: u32, root_node_id: u32, title: []cons
     const tlen: u8 = @intCast(@min(title.len, title_buf.len));
     if (tlen > 0) @memcpy(title_buf[0..tlen], title[0..tlen]);
     var cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = seq },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = seq },
         .payload = .{ .create_surface = .{
             .surface_id = surface_id,
             .root_node_id = root_node_id,
@@ -1359,7 +1229,7 @@ fn makeUpsertSwitch(seq: u32, node_id: u32, parent_id: u32, label: []const u8) p
     const llen: u8 = @intCast(@min(label.len, lbl.len));
     if (llen > 0) @memcpy(lbl[0..llen], label[0..llen]);
     var cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = seq },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
         .payload = .{ .upsert_node = .{
             .node_id = node_id,
             .parent_id = parent_id,
@@ -1376,10 +1246,10 @@ fn makeUpsertSwitch(seq: u32, node_id: u32, parent_id: u32, label: []const u8) p
             .fill_rgba = .{ 0.2, 0.2, 0.25, 1.0 },
             .border_rgba = .{ 0.4, 0.4, 0.5, 1.0 },
             .shadow_rgba = .{ 0, 0, 0, 0 },
-            .dir = @backingInt(layout.LayoutDir.stack),
-            .align_items = @backingInt(layout.Align.start),
-            .position_mode = @backingInt(layout.PositionMode.relative),
-            .role = @backingInt(layout.Role.switch_ctrl),
+            .dir = @intFromEnum(layout.LayoutDir.stack),
+            .align_items = @intFromEnum(layout.Align.start),
+            .position_mode = @intFromEnum(layout.PositionMode.relative),
+            .role = @intFromEnum(layout.Role.switch_ctrl),
             .flags = protocol.Command.FLAG_FOCUSABLE,
             .label_len = llen,
             .label = lbl,
@@ -1415,30 +1285,30 @@ test "etch compositor multi-surface lifecycle, semantic query_tree, and invoke_n
 
     // 3. Focus surface 20 and verify z-layer promotion.
     var focus_cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.focus_surface), .seq = 4 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.focus_surface), .seq = 4 },
         .payload = .{ .focus_surface = .{ .surface_id = 20 } },
     };
     focus_cmd.finalize();
     try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&focus_cmd));
     const sinfo = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.surface_info), sinfo.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), sinfo.header.kind);
     try std.testing.expectEqual(@as(u32, 20), sinfo.payload.surface_info.surface_id);
     const ack_focus = comp.popResponse() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 20), ack_focus.payload.ack.focused_surface);
 
     // 4. Agent queries semantic tree filtered to surface 10 and role switch_ctrl.
     var q_cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = 5 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = 5 },
         .payload = .{ .query_tree = .{
             .surface_id = 10,
-            .role_filter = @backingInt(layout.Role.switch_ctrl),
+            .role_filter = @intFromEnum(layout.Role.switch_ctrl),
         } },
     };
     q_cmd.finalize();
     const q_emitted = try comp.dispatch(&q_cmd);
     try std.testing.expectEqual(@as(u32, 2), q_emitted); // 1 node_info + 1 ack
     const ninfo = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.node_info), ninfo.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.node_info), ninfo.header.kind);
     try std.testing.expectEqual(@as(u32, 101), ninfo.payload.node_info.node_id);
     try std.testing.expectEqual(@as(u32, 10), ninfo.payload.node_info.surface_id);
     try std.testing.expectEqual(@as(u8, 0), ninfo.payload.node_info.flags & NODE_INFO_FLAG_CHECKED);
@@ -1446,22 +1316,22 @@ test "etch compositor multi-surface lifecycle, semantic query_tree, and invoke_n
 
     // 5. Agent invokes semantic toggle on node 101 without pixel hit-testing.
     var inv_cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 6 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 6 },
         .payload = .{ .invoke_node = .{
             .node_id = 101,
-            .action = @backingInt(protocol.ActionKind.toggle),
+            .action = @intFromEnum(protocol.ActionKind.toggle),
         } },
     };
     inv_cmd.finalize();
     try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&inv_cmd));
     const aev = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.action_event), aev.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.action_event), aev.header.kind);
     try std.testing.expectEqual(@as(u8, 1), aev.payload.action_event.checked);
     _ = comp.popResponse(); // ack
 
     // 6. Destroy surface 20 and verify focus falls back to surface 10.
     var destroy_cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = 7 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.destroy_surface), .seq = 7 },
         .payload = .{ .destroy_surface = .{ .surface_id = 20 } },
     };
     destroy_cmd.finalize();
@@ -1481,7 +1351,7 @@ test "etch external surface attachment and surface-local input forwarding" {
     var title: [31]u8 = @splat(0);
     @memcpy(title[0..7], "webview");
     var s_cmd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = 1 },
         .payload = .{ .create_surface = .{
             .surface_id = 30,
             .root_node_id = 300,
@@ -1496,10 +1366,10 @@ test "etch external surface attachment and surface-local input forwarding" {
 
     // Attach external GPU texture handle + owning PID.
     var attach: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.attach_external_surface), .seq = 2 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.attach_external_surface), .seq = 2 },
         .payload = .{ .attach_external_surface = .{
             .surface_id = 30,
-            .kind = @backingInt(protocol.SurfaceKind.external_texture),
+            .kind = @intFromEnum(protocol.SurfaceKind.external_texture),
             .external_handle = 0x1050_FACE_CAFE,
             .external_pid = 4242,
             .tex_width = 1600,
@@ -1509,18 +1379,18 @@ test "etch external surface attachment and surface-local input forwarding" {
     attach.finalize();
     try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&attach));
     const sinfo = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.surface_info), sinfo.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.surface_info), sinfo.header.kind);
     try std.testing.expectEqual(@as(u64, 0x1050_FACE_CAFE), sinfo.payload.surface_info.external_handle);
     try std.testing.expectEqual(@as(u32, 4242), sinfo.payload.surface_info.external_pid);
-    try std.testing.expectEqual(@backingInt(protocol.SurfaceKind.external_texture), sinfo.payload.surface_info.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.SurfaceKind.external_texture), sinfo.payload.surface_info.kind);
     _ = comp.popResponse(); // ack
 
     // Forward global pointer click at (145, 90) -> must translate to surface-local (45, 40).
     var fwd: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 3 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = 3 },
         .payload = .{ .forward_input = .{
             .surface_id = 30,
-            .input_kind = @backingInt(protocol.InputKind.pointer_down),
+            .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
             .button_or_mods = 1,
             .x = 145.0,
             .y = 90.0,
@@ -1529,7 +1399,7 @@ test "etch external surface attachment and surface-local input forwarding" {
     fwd.finalize();
     try std.testing.expectEqual(@as(u32, 2), try comp.dispatch(&fwd));
     const ev = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), ev.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.input_forwarded), ev.header.kind);
     try std.testing.expectEqual(@as(u64, 0x1050_FACE_CAFE), ev.payload.input_forwarded.external_handle);
     try std.testing.expectEqual(@as(f32, 45.0), ev.payload.input_forwarded.local_x);
     try std.testing.expectEqual(@as(f32, 40.0), ev.payload.input_forwarded.local_y);
@@ -1564,27 +1434,27 @@ test "etch DST: replay_seek produces bit-exact zero-diff stateHash64 across rewi
         const op_pick = rng.uintLessThan(u8, 3);
         if (op_pick == 0) {
             var inv: protocol.Command = .{
-                .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 100 + step_idx },
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 100 + step_idx },
                 .payload = .{ .invoke_node = .{
                     .node_id = 11 + rng.uintLessThan(u32, 4),
-                    .action = @backingInt(protocol.ActionKind.toggle),
+                    .action = @intFromEnum(protocol.ActionKind.toggle),
                 } },
             };
             inv.finalize();
             _ = try comp.dispatch(&inv);
         } else if (op_pick == 1) {
             var inv: protocol.Command = .{
-                .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 100 + step_idx },
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 100 + step_idx },
                 .payload = .{ .invoke_node = .{
                     .node_id = 11 + rng.uintLessThan(u32, 4),
-                    .action = @backingInt(protocol.ActionKind.focus),
+                    .action = @intFromEnum(protocol.ActionKind.focus),
                 } },
             };
             inv.finalize();
             _ = try comp.dispatch(&inv);
         } else {
             var commit: protocol.Command = .{
-                .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = 100 + step_idx },
+                .header = .{ .opcode = @intFromEnum(protocol.Opcode.commit_frame), .seq = 100 + step_idx },
                 .payload = .{ .commit = .{ .dt_ns = 16_666_667 } },
             };
             commit.finalize();
@@ -1601,13 +1471,13 @@ test "etch DST: replay_seek produces bit-exact zero-diff stateHash64 across rewi
     const checkpoints = [_]u32{ 5, 17, 32, 45, 10, 45 };
     for (checkpoints, 0..) |target, ci| {
         var seek_cmd: protocol.Command = .{
-            .header = .{ .opcode = @backingInt(protocol.Opcode.replay_seek), .seq = 500 + @as(u32, @intCast(ci)) },
+            .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = 500 + @as(u32, @intCast(ci)) },
             .payload = .{ .replay_seek = .{ .target_len = target } },
         };
         seek_cmd.finalize();
         try std.testing.expectEqual(@as(u32, 1), try comp.dispatch(&seek_cmd));
         const ack = comp.popResponse() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), ack.header.kind);
+        try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.ack), ack.header.kind);
         if (target > 5) {
             try std.testing.expectEqual(hashes[target - 6], ack.payload.ack.state_hash);
         }
@@ -1630,7 +1500,7 @@ test "etch set_surface_bounds and tile_surfaces arrange native and external surf
 
     // Explicit move/resize on surface 2.
     var mv: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.set_surface_bounds), .seq = 4 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_surface_bounds), .seq = 4 },
         .payload = .{ .set_surface_bounds = .{
             .surface_id = 2,
             .bounds = .{ 100, 80, 500, 400 },
@@ -1645,9 +1515,9 @@ test "etch set_surface_bounds and tile_surfaces arrange native and external surf
 
     // Tile in master_stack mode (focused surface 1 gets 60% left, 2 & 3 stack on right).
     var tile_ms: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.tile_surfaces), .seq = 5 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = 5 },
         .payload = .{ .tile_surfaces = .{
-            .mode = @backingInt(protocol.TileMode.master_stack),
+            .mode = @intFromEnum(protocol.TileMode.master_stack),
             .padding = 20.0,
             .gap = 20.0,
             .master_ratio = 0.6,
@@ -1668,9 +1538,9 @@ test "etch set_surface_bounds and tile_surfaces arrange native and external surf
 
     // Tile in grid mode and verify replay_seek back to master_stack matches bit-for-bit.
     var tile_grid: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.tile_surfaces), .seq = 6 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = 6 },
         .payload = .{ .tile_surfaces = .{
-            .mode = @backingInt(protocol.TileMode.grid),
+            .mode = @intFromEnum(protocol.TileMode.grid),
             .padding = 16.0,
             .gap = 16.0,
         } },
@@ -1699,7 +1569,7 @@ test "etch hardening: outbox pre-check, root ownership, focus sync, query_tree h
     const bad_s2 = makeCreateSurface(2, 20, 100, "dup");
     try std.testing.expectEqual(@as(u32, 1), try comp.dispatch(&bad_s2));
     const err_resp = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), err_resp.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.err), err_resp.header.kind);
 
     // 3. Create valid surface 20 with root 200 and verify focus_surface updates focused_node to 200.
     const s2 = makeCreateSurface(3, 20, 200, "two");
@@ -1707,7 +1577,7 @@ test "etch hardening: outbox pre-check, root ownership, focus sync, query_tree h
     comp.outbox.clear();
 
     var focus20: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.focus_surface), .seq = 4 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.focus_surface), .seq = 4 },
         .payload = .{ .focus_surface = .{ .surface_id = 20 } },
     };
     focus20.finalize();
@@ -1719,7 +1589,7 @@ test "etch hardening: outbox pre-check, root ownership, focus sync, query_tree h
     // 4. Read-only query_tree must not change stateHash64.
     const h_before_q = comp.stateHash64();
     var q: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = 5 },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = 5 },
         .payload = .{ .query_tree = .{} },
     };
     q.finalize();
@@ -1734,8 +1604,8 @@ test "etch hardening: outbox pre-check, root ownership, focus sync, query_tree h
     const h_base_len = comp.history_len;
 
     var tog: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 7 },
-        .payload = .{ .invoke_node = .{ .node_id = 101, .action = @backingInt(protocol.ActionKind.toggle) } },
+        .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 7 },
+        .payload = .{ .invoke_node = .{ .node_id = 101, .action = @intFromEnum(protocol.ActionKind.toggle) } },
     };
     tog.finalize();
     _ = try comp.dispatch(&tog);
@@ -1827,7 +1697,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
         const s_fail = makeCreateSurface(2, 10, 100, "blocked");
         _ = try comp.dispatch(&s_fail);
         const resp = comp.popResponse() orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), resp.header.kind);
+        try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.err), resp.header.kind);
         try std.testing.expectEqual(@as(u32, 0), comp.surface_count);
         try std.testing.expectEqual(before_hash, comp.stateHash64());
         comp.assertInvariants();
@@ -1874,7 +1744,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
                     hostile_floats[rng.uintLessThan(usize, hostile_floats.len)],
                 } else .{ 16, 16, 400, 300 };
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.create_surface), .seq = seq },
                     .payload = .{ .create_surface = .{
                         .surface_id = sid,
                         .root_node_id = rid,
@@ -1897,7 +1767,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
                         else => root_id + 1 + rng.uintLessThan(u32, 4),
                     };
                     cmd = .{
-                        .header = .{ .opcode = @backingInt(protocol.Opcode.remove_node), .seq = seq },
+                        .header = .{ .opcode = @intFromEnum(protocol.Opcode.remove_node), .seq = seq },
                         .payload = .{ .remove_node = .{ .node_id = rem_id } },
                     };
                 } else {
@@ -1913,7 +1783,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
                 const sid = 1 + rng.uintLessThan(u32, 5);
                 const nid = 100 + sid * 10 + 1 + rng.uintLessThan(u32, 4);
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = seq },
                     .payload = .{ .invoke_node = .{
                         .node_id = nid,
                         .action = rng.uintLessThan(u8, 6),
@@ -1924,7 +1794,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
                 // tile_surfaces with valid and extreme 2e38 / NaN regions & padding
                 const use_hostile = rng.uintLessThan(u8, 3) == 0;
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.tile_surfaces), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.tile_surfaces), .seq = seq },
                     .payload = .{ .tile_surfaces = .{
                         .mode = rng.uintLessThan(u8, 5),
                         .padding = if (use_hostile) hostile_floats[rng.uintLessThan(usize, hostile_floats.len)] else 12.0,
@@ -1942,7 +1812,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
             4 => {
                 // attach_external_surface attempting to spoof SURFACE_FLAG_FOCUSED
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.attach_external_surface), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.attach_external_surface), .seq = seq },
                     .payload = .{ .attach_external_surface = .{
                         .surface_id = 1 + rng.uintLessThan(u32, 5),
                         .kind = rng.uintLessThan(u8, 4),
@@ -1953,20 +1823,20 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
             },
             5 => {
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.focus_surface), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.focus_surface), .seq = seq },
                     .payload = .{ .focus_surface = .{ .surface_id = 1 + rng.uintLessThan(u32, 5) } },
                 };
             },
             6 => {
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.destroy_surface), .seq = seq },
                     .payload = .{ .destroy_surface = .{ .surface_id = 1 + rng.uintLessThan(u32, 5) } },
                 };
             },
             7 => {
                 // Read-only query_tree must NEVER change stateHash64
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.query_tree), .seq = seq },
                     .payload = .{ .query_tree = .{ .max_results = rng.uintLessThan(u32, 8) } },
                 };
             },
@@ -1974,7 +1844,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
                 // set_surface_bounds (mix of valid and hostile)
                 const use_hostile = rng.uintLessThan(u8, 3) == 0;
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.set_surface_bounds), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_surface_bounds), .seq = seq },
                     .payload = .{ .set_surface_bounds = .{
                         .surface_id = 1 + rng.uintLessThan(u32, 5),
                         .bounds = if (use_hostile) .{
@@ -1993,7 +1863,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
                 else
                     comp.history_len + 5;
                 cmd = .{
-                    .header = .{ .opcode = @backingInt(protocol.Opcode.replay_seek), .seq = seq },
+                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.replay_seek), .seq = seq },
                     .payload = .{ .replay_seek = .{ .target_len = target } },
                 };
             },
@@ -2004,7 +1874,7 @@ test "etch adversarial chaos oracle: hostile inputs, fault injection, invariants
         if (res) |_| {
             var saw_err = false;
             while (comp.popResponse()) |resp| {
-                if (resp.header.kind == @backingInt(protocol.ResponseKind.err)) {
+                if (resp.header.kind == @intFromEnum(protocol.ResponseKind.err)) {
                     saw_err = true;
                 }
             }
@@ -2051,15 +1921,15 @@ test "etch compositor rejects overlapping subtrees, reconciles focus on root swa
     const s20_overlap = makeCreateSurface(3, 20, 101, "overlap");
     _ = try comp.dispatch(&s20_overlap);
     const resp_ov = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), resp_ov.header.kind);
+    try std.testing.expectEqual(@intFromEnum(protocol.ResponseKind.err), resp_ov.header.kind);
     try std.testing.expectEqual(@as(u32, 1), comp.surface_count);
 
     // 2. Updating focused surface's root reconciles focused_node even without FOCUSED bit.
     try std.testing.expectEqual(@as(u32, 10), comp.focused_surface);
     const focus_101: protocol.Command = blk: {
         var c: protocol.Command = .{
-            .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 4 },
-            .payload = .{ .invoke_node = .{ .node_id = 101, .action = @backingInt(protocol.ActionKind.focus) } },
+            .header = .{ .opcode = @intFromEnum(protocol.Opcode.invoke_node), .seq = 4 },
+            .payload = .{ .invoke_node = .{ .node_id = 101, .action = @intFromEnum(protocol.ActionKind.focus) } },
         };
         c.finalize();
         break :blk c;
@@ -2086,57 +1956,6 @@ test "etch compositor rejects overlapping subtrees, reconciles focus on root swa
     try std.testing.expectEqual(@as(f32, 88), comp.kernel.arena.nodes[idx300].style.pos_y);
     try std.testing.expectEqual(@as(f32, 333), comp.kernel.arena.nodes[idx300].style.width);
     try std.testing.expectEqual(@as(f32, 222), comp.kernel.arena.nodes[idx300].style.height);
-    try std.testing.expectEqual(layout.PositionMode.absolute, comp.kernel.arena.nodes[idx300].style.position);
-    try std.testing.expectEqual(@as(f32, 77), comp.kernel.arena.nodes[idx300].target_rect[0]);
-    try std.testing.expectEqual(@as(f32, 88), comp.kernel.arena.nodes[idx300].target_rect[1]);
-    comp.outbox.clear();
-
-    // 3b. Cross-surface reparenting of a live surface root via upsert_node is rejected;
-    // reparenting focused_node into another surface reconciles focus;
-    // removing an ancestor of a live surface root is rejected.
-    const child201 = makeUpsertSwitch(8, 201, 200, "c201");
-    _ = try comp.dispatch(&child201);
-    comp.outbox.clear();
-
-    // Reject reparenting surface 30's root (300) under surface 10's child (201).
-    const bad_reparent = makeUpsertSwitch(9, 300, 201, "hijack");
-    _ = try comp.dispatch(&bad_reparent);
-    const rep_err = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), rep_err.header.kind);
-    comp.outbox.clear();
-
-    // Focus child 201 on surface 10, then reparent 201 under surface 30 (root 300): focused_node must reconcile to 200.
-    var foc201: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 13 },
-        .payload = .{ .invoke_node = .{ .node_id = 201, .action = @backingInt(protocol.ActionKind.focus) } },
-    };
-    foc201.finalize();
-    _ = try comp.dispatch(&foc201);
-    try std.testing.expectEqual(@as(u32, 10), comp.focused_surface);
-    try std.testing.expectEqual(@as(u32, 201), comp.focused_node);
-    comp.outbox.clear();
-
-    const move201 = makeUpsertSwitch(14, 201, 300, "moved");
-    _ = try comp.dispatch(&move201);
-    try std.testing.expectEqual(@as(u32, 10), comp.focused_surface);
-    try std.testing.expectEqual(@as(u32, 200), comp.focused_node);
-    comp.outbox.clear();
-
-    // Reparent surface 30's root (300) under an unowned wrapper node (399), then attempt to remove ancestor 399 -> must reject.
-    const wrap399 = makeUpsertSwitch(15, 399, COMPOSITOR_ROOT_NODE_ID, "wrap");
-    _ = try comp.dispatch(&wrap399);
-    const nest300 = makeUpsertSwitch(16, 300, 399, "nested");
-    _ = try comp.dispatch(&nest300);
-    comp.outbox.clear();
-
-    var rem399: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.remove_node), .seq = 17 },
-        .payload = .{ .remove_node = .{ .node_id = 399 } },
-    };
-    rem399.finalize();
-    _ = try comp.dispatch(&rem399);
-    const rem_err = comp.popResponse() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), rem_err.header.kind);
     comp.outbox.clear();
 
     // 4. Explicit z_layer compaction preserves requested relative order.
@@ -2162,28 +1981,4 @@ test "etch compositor rejects overlapping subtrees, reconciles focus on root swa
     try std.testing.expect(comp.surfaces[idx3].z_layer < comp.surfaces[idx1].z_layer);
     try std.testing.expect(comp.surfaces[idx1].z_layer < comp.surfaces[idx2].z_layer);
     comp.assertInvariants();
-}
-
-test "etch compositor projects deterministic SEO semantic HTML5 with escaping and stateHash64" {
-    const gpa = std.testing.allocator;
-    const comp = try gpa.create(EtchCompositor);
-    defer gpa.destroy(comp);
-    comp.initInPlace(1280, 720);
-
-    const s1 = makeCreateSurface(1, 10, 100, "Docs & <API>");
-    _ = try comp.dispatch(&s1);
-    const sw = makeUpsertSwitch(2, 101, 100, "dark");
-    _ = try comp.dispatch(&sw);
-    comp.outbox.clear();
-
-    var out_buf: [4096]u8 = undefined;
-    var fbs = std.Io.Writer.fixed(&out_buf);
-    try comp.writeSemanticHtml(&fbs, "Burin <SSR>");
-    const html = fbs.buffered();
-
-    try std.testing.expect(std.mem.startsWith(u8, html, "<!DOCTYPE html>"));
-    try std.testing.expect(std.mem.indexOf(u8, html, "<title>Burin &lt;SSR&gt;</title>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "aria-label=\"Docs &amp; &lt;API&gt;\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "role=\"switch\" aria-checked=\"false\">dark</button>") != null);
-    try std.testing.expect(std.mem.endsWith(u8, html, "</body></html>"));
 }
