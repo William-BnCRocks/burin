@@ -307,6 +307,34 @@ pub const TextEdit = struct {
         self.pushSnapshot();
     }
 
+    /// Deletes only the active selection (no-op if no selection) and records an undo snapshot.
+    pub fn deleteSelection(self: *TextEdit) void {
+        if (!self.hasSelection()) return;
+        self.preferred_x = null;
+        self.deleteSelectionRaw();
+        self.pushSnapshot();
+    }
+
+    /// Deletes the active selection or the next full UTF-8 codepoint after the caret.
+    pub fn deleteForward(self: *TextEdit) void {
+        self.preferred_x = null;
+        if (self.hasSelection()) {
+            self.deleteSelectionRaw();
+            self.pushSnapshot();
+            return;
+        }
+        if (self.caret >= self.len) return;
+        const next_cp: u32 = self.nextCodepointBoundary(self.caret);
+        const del_len = next_cp - self.caret;
+        const tail_len = self.len - next_cp;
+        if (tail_len > 0) {
+            std.mem.copyForwards(u8, self.buf[self.caret..][0..tail_len], self.buf[next_cp..][0..tail_len]);
+        }
+        self.len -= del_len;
+        self.anchor = self.caret;
+        self.pushSnapshot();
+    }
+
     /// Deletes the active selection or the previous full UTF-8 codepoint before the caret.
     pub fn backspace(self: *TextEdit) void {
         self.preferred_x = null;
@@ -711,4 +739,31 @@ test "text edit supports multi-line soft-wrap, Up/Down preferred column preserva
     const cg = ed.caretGeometry(&block);
     try std.testing.expectEqual(@as(u32, 0), cg.line_index);
     try std.testing.expect(cg.x > 50.0);
+}
+
+test "text edit deleteForward handles UTF-8 codepoints and end-of-buffer cleanly" {
+    const gpa = std.testing.allocator;
+    const ed = try gpa.create(TextEdit);
+    defer gpa.destroy(ed);
+    ed.init();
+
+    try ed.insert("ab日本語");
+    ed.moveDocHome(false);
+    ed.deleteForward();
+    try std.testing.expectEqualStrings("b日本語", ed.slice());
+    ed.moveRight(false);
+    ed.deleteForward();
+    try std.testing.expectEqualStrings("b本語", ed.slice());
+    ed.moveDocEnd(false);
+    ed.deleteForward();
+    try std.testing.expectEqualStrings("b本語", ed.slice());
+    try std.testing.expect(ed.undo());
+    try std.testing.expectEqualStrings("b日本語", ed.slice());
+
+    // Malformed UTF-8 lead byte must only delete 1 byte on deleteForward, matching moveRight.
+    ed.init();
+    try ed.insert("\xE6ab");
+    ed.moveDocHome(false);
+    ed.deleteForward();
+    try std.testing.expectEqualStrings("ab", ed.slice());
 }

@@ -1,10 +1,60 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const instance = @import("instance.zig");
+const theme = @import("theme.zig");
 
 pub const IMG_ATLAS_W: u32 = 512;
 pub const IMG_ATLAS_H: u32 = 512;
+pub const IMAGE_ATLAS_W: u32 = IMG_ATLAS_W;
+pub const IMAGE_ATLAS_H: u32 = IMG_ATLAS_H;
 pub const MAX_IMAGES: u32 = 128;
 pub const IMG_PADDING: u32 = 2;
+
+/// Aspect-ratio fitting mode for `Kind.image` textured quads.
+pub const ImageFit = enum(u8) {
+    /// Stretches the source image UV box to fill `dst_rect` directly.
+    stretch = 0,
+    /// Fills `dst_rect` completely while preserving aspect ratio by center-cropping the source UV box.
+    cover = 1,
+    /// Fits the entire source image inside `dst_rect` while preserving aspect ratio (letterboxed/pillarboxed).
+    contain = 2,
+};
+
+pub const FittedImageQuad = struct {
+    rect: [4]f32,
+    uv: [4]f32,
+
+    pub fn toInstance(
+        self: FittedImageQuad,
+        corner_radius: f32,
+        tint: theme.Color,
+        border_color: theme.Color,
+        border_width: f32,
+        clip_rect: ?[4]f32,
+        node_id: u32,
+        z_order: u32,
+    ) instance.Instance {
+        var flags: u32 = 0;
+        var clip: [4]f32 = .{ 0, 0, 0, 0 };
+        if (clip_rect) |cr| {
+            flags |= instance.Instance.FLAG_CLIP_ENABLED;
+            clip = cr;
+        }
+        return .{
+            .rect = self.rect,
+            .radii = self.uv,
+            .fill_rgba = tint,
+            .border_rgba = border_color,
+            .border_width = border_width,
+            .shadow_offset_x = @max(0.0, corner_radius),
+            .clip_rect = clip,
+            .kind = @backingInt(instance.Kind.image),
+            .flags = flags,
+            .node_id = node_id,
+            .z_order = z_order,
+        };
+    }
+};
 
 pub const ImageEntry = struct {
     occupied: bool = false,
@@ -15,6 +65,72 @@ pub const ImageEntry = struct {
     h: u16 = 0,
 };
 
+/// Computes the destination screen quad `[x, y, w, h]` and atlas UV box `[u_min, v_min, u_max, v_max]`
+/// for rendering `entry` inside `dst_rect` using `fit` (`.stretch`, `.cover`, or `.contain`).
+pub fn computeFittedImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) FittedImageQuad {
+    const dx = dst_rect[0];
+    const dy = dst_rect[1];
+    const dw = @max(0.0, dst_rect[2]);
+    const dh = @max(0.0, dst_rect[3]);
+
+    const u_min: f32 = @floatFromInt(entry.x);
+    const v_min: f32 = @floatFromInt(entry.y);
+    const sw: f32 = @max(1.0, @as(f32, @floatFromInt(entry.w)));
+    const sh: f32 = @max(1.0, @as(f32, @floatFromInt(entry.h)));
+
+    if (dw <= 0.0 or dh <= 0.0 or fit == .stretch) {
+        return .{
+            .rect = .{ dx, dy, dw, dh },
+            .uv = .{ u_min, v_min, u_min + sw, v_min + sh },
+        };
+    }
+
+    const dst_aspect = dw / dh;
+    const src_aspect = sw / sh;
+
+    switch (fit) {
+        .stretch => unreachable,
+        .cover => {
+            if (dst_aspect > src_aspect) {
+                // Destination is wider than source: crop top/bottom of source UV.
+                const crop_h = sw / dst_aspect;
+                const y_inset = (sh - crop_h) * 0.5;
+                return .{
+                    .rect = .{ dx, dy, dw, dh },
+                    .uv = .{ u_min, v_min + y_inset, u_min + sw, v_min + y_inset + crop_h },
+                };
+            } else {
+                // Destination is taller than source: crop left/right of source UV.
+                const crop_w = sh * dst_aspect;
+                const x_inset = (sw - crop_w) * 0.5;
+                return .{
+                    .rect = .{ dx, dy, dw, dh },
+                    .uv = .{ u_min + x_inset, v_min, u_min + x_inset + crop_w, v_min + sh },
+                };
+            }
+        },
+        .contain => {
+            if (dst_aspect > src_aspect) {
+                // Destination is wider than source: pillarbox X.
+                const fit_w = dh * src_aspect;
+                const x_off = (dw - fit_w) * 0.5;
+                return .{
+                    .rect = .{ dx + x_off, dy, fit_w, dh },
+                    .uv = .{ u_min, v_min, u_min + sw, v_min + sh },
+                };
+            } else {
+                // Destination is taller than source: letterbox Y.
+                const fit_h = dw / src_aspect;
+                const y_off = (dh - fit_h) * 0.5;
+                return .{
+                    .rect = .{ dx, dy + y_off, dw, fit_h },
+                    .uv = .{ u_min, v_min, u_min + sw, v_min + sh },
+                };
+            }
+        },
+    }
+}
+
 /// Static-capacity content-addressed RGBA8 shelf texture atlas.
 /// Duplicate image uploads deduplicate by 64-bit FNV-1a content hash with zero heap allocations.
 pub const ImageAtlas = struct {
@@ -24,6 +140,7 @@ pub const ImageAtlas = struct {
     shelf_x: u32 = IMG_PADDING,
     shelf_y: u32 = IMG_PADDING,
     shelf_h: u32 = 0,
+    generation: u32 = 1,
 
     pub fn reset(self: *ImageAtlas) void {
         @memset(&self.pixels, 0);
@@ -32,6 +149,8 @@ pub const ImageAtlas = struct {
         self.shelf_x = IMG_PADDING;
         self.shelf_y = IMG_PADDING;
         self.shelf_h = 0;
+        self.generation +%= 1;
+        if (self.generation == 0) self.generation = 1;
     }
 
     pub fn lookupByHash(self: *const ImageAtlas, hash: u64) ?*const ImageEntry {
@@ -44,13 +163,27 @@ pub const ImageAtlas = struct {
         return null;
     }
 
+    pub fn lookupByHashAndSize(self: *const ImageAtlas, hash: u64, width: u16, height: u16) ?*const ImageEntry {
+        var i: u32 = 0;
+        while (i < self.entry_count) : (i += 1) {
+            const e = &self.entries[i];
+            if (e.occupied and e.content_hash == hash and e.w == width and e.h == height) {
+                return e;
+            }
+        }
+        return null;
+    }
+
     pub fn uploadRgba(self: *ImageAtlas, width: u16, height: u16, rgba: []const u8) !*const ImageEntry {
         assert(width > 0 and height > 0);
+        if (@as(u32, width) + IMG_PADDING * 2 > IMG_ATLAS_W or @as(u32, height) + IMG_PADDING * 2 > IMG_ATLAS_H) {
+            return error.ImageTooLarge;
+        }
         const expected: usize = @as(usize, width) * @as(usize, height) * 4;
         assert(rgba.len >= expected);
 
-        const hash = hashBytes(rgba[0..expected]);
-        if (self.lookupByHash(hash)) |existing| return existing;
+        const hash = hashImage(width, height, rgba[0..expected]);
+        if (self.lookupByHashAndSize(hash, width, height)) |existing| return existing;
         if (self.entry_count >= MAX_IMAGES) return error.ImageAtlasEntriesFull;
 
         if (self.shelf_x + width + IMG_PADDING > IMG_ATLAS_W) {
@@ -85,12 +218,24 @@ pub const ImageAtlas = struct {
             .h = height,
         };
         self.entry_count += 1;
+        self.generation +%= 1;
+        if (self.generation == 0) self.generation = 1;
         return &self.entries[idx];
     }
 };
 
-fn hashBytes(bytes: []const u8) u64 {
+pub fn hashImage(width: u16, height: u16, bytes: []const u8) u64 {
     var h: u64 = 14695981039346656037;
+    const dims = [4]u8{
+        @truncate(width),
+        @truncate(width >> 8),
+        @truncate(height),
+        @truncate(height >> 8),
+    };
+    for (dims) |b| {
+        h ^= b;
+        h *%= 1099511628211;
+    }
     for (bytes) |b| {
         h ^= b;
         h *%= 1099511628211;
@@ -98,20 +243,43 @@ fn hashBytes(bytes: []const u8) u64 {
     return h;
 }
 
-test "image atlas deduplicates identical RGBA uploads by content hash" {
+test "image atlas deduplicates identical RGBA uploads and computes cover/contain aspect-ratio fits" {
     const gpa = std.testing.allocator;
     const ia = try gpa.create(ImageAtlas);
     defer gpa.destroy(ia);
+    ia.* = .{};
     ia.reset();
 
-    var img_a: [16 * 16 * 4]u8 = @splat(0xAA);
+    var img_a: [16 * 8 * 4]u8 = @splat(0xAA); // 2:1 aspect ratio
     var img_b: [16 * 16 * 4]u8 = @splat(0x55);
 
-    const e1 = try ia.uploadRgba(16, 16, &img_a);
-    const e2 = try ia.uploadRgba(16, 16, &img_a);
+    const e1 = try ia.uploadRgba(16, 8, &img_a);
+    const e2 = try ia.uploadRgba(16, 8, &img_a);
     const e3 = try ia.uploadRgba(16, 16, &img_b);
 
     try std.testing.expectEqual(e1.x, e2.x);
     try std.testing.expectEqual(@as(u32, 2), ia.entry_count);
     try std.testing.expect(e3.x > e1.x);
+
+    // Fitting a 2:1 image (16x8) into a 1:1 square destination (100x100):
+    // - contain: letterboxes Y to (0, 25, 100, 50)
+    const contained = computeFittedImageQuad(.{ 0, 0, 100, 100 }, e1, .contain);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), contained.rect[2], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), contained.rect[3], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), contained.rect[1], 0.01);
+
+    // - cover: fills (0, 0, 100, 100) and crops UV width from 16 down to 8 (centered at +4..+12)
+    const covered = computeFittedImageQuad(.{ 0, 0, 100, 100 }, e1, .cover);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), covered.rect[2], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), covered.rect[3], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), covered.uv[2] - covered.uv[0], 0.01);
+
+    // Same raw byte slice uploaded with different dimensions (2x3 vs 3x2) produces distinct content hashes.
+    var raw24: [24]u8 = @splat(0x7F);
+    const e_2x3 = try ia.uploadRgba(2, 3, &raw24);
+    const e_3x2 = try ia.uploadRgba(3, 2, &raw24);
+    try std.testing.expect(e_2x3.content_hash != e_3x2.content_hash);
+    const found_3x2 = ia.lookupByHash(e_3x2.content_hash) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 3), found_3x2.w);
+    try std.testing.expectEqual(@as(u16, 2), found_3x2.h);
 }

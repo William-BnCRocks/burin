@@ -44,6 +44,7 @@ struct GpuBandHeader {
 @group(0) @binding(3) var glyph_sampler: sampler;
 @group(0) @binding(4) var<storage, read> bezier_curves: array<GpuCurve>;
 @group(0) @binding(5) var<storage, read> bezier_bands: array<GpuBandHeader>;
+@group(0) @binding(6) var image_atlas: texture_2d<f32>;
 
 const KIND_RECT: u32 = 0u;
 const KIND_GLYPH: u32 = 1u;
@@ -51,7 +52,8 @@ const KIND_BACKDROP: u32 = 2u;
 const KIND_GLOW: u32 = 3u;
 const KIND_SEGMENT: u32 = 4u;
 const KIND_ARC: u32 = 5u;
-const KIND_BEZIER_GLYPH: u32 = 6u;
+const KIND_IMAGE: u32 = 6u;
+const KIND_BEZIER_GLYPH: u32 = 7u;
 
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
@@ -190,10 +192,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_GLYPH) {
-        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
-        let uv = mix(inst.radii.xy, inst.radii.zw, t) / viewport.atlas_size;
-        let cov = textureSample(glyph_atlas, glyph_sampler, uv).r;
+        let raw_t = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1e-4));
+        if (raw_t.x < 0.0 || raw_t.y < 0.0 || raw_t.x > 1.0 || raw_t.y > 1.0) { discard; }
+        let uv = mix(inst.radii.xy, inst.radii.zw, raw_t) / viewport.atlas_size;
+        let cov = textureSampleLevel(glyph_atlas, glyph_sampler, uv, 0.0).r;
         return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
+    }
+
+    if (inst.kind == KIND_IMAGE) {
+        let half_ext = inst.rect.zw * 0.5;
+        let center = inst.rect.xy + half_ext;
+        let r = clamp(inst.shadow_offset_x, 0.0, min(half_ext.x, half_ext.y));
+        let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
+        let cov = clamp(0.5 - sd, 0.0, 1.0);
+        if (cov <= 0.001) { discard; }
+        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+        let tex_dims = vec2<f32>(textureDimensions(image_atlas));
+        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, vec2<f32>(1.0));
+        var col = textureSampleLevel(image_atlas, glyph_sampler, uv, 0.0) * inst.fill_rgba;
+        if (inst.border_width > 0.01 && inst.border_rgba.a > 0.01) {
+            let inner = clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
+            let ring = max(0.0, cov - inner) / max(cov, 1e-4);
+            let ba = clamp(inst.border_rgba.a * ring, 0.0, 1.0);
+            let out_a = ba + col.a * (1.0 - ba);
+            let out_rgb = (inst.border_rgba.rgb * ba + col.rgb * col.a * (1.0 - ba)) / max(out_a, 1e-4);
+            col = vec4<f32>(out_rgb, out_a);
+        }
+        return vec4<f32>(col.rgb, col.a * cov);
     }
 
     if (inst.kind == KIND_BEZIER_GLYPH) {
@@ -206,9 +231,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_GLOW) {
-        let half = inst.rect.zw * 0.5;
-        let center = inst.rect.xy + half;
-        let d = length((in.pixel_pos - center) / max(half, vec2<f32>(1.0)));
+        let half_ext = inst.rect.zw * 0.5;
+        let center = inst.rect.xy + half_ext;
+        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1.0)));
         let t = clamp(1.0 - d, 0.0, 1.0);
         let falloff = t * t * (3.0 - 2.0 * t);
         return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * falloff);
@@ -221,10 +246,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
     }
 
-    let half = inst.rect.zw * 0.5;
-    let center = inst.rect.xy + half;
-    let radius = min(inst.radii.x, min(half.x, half.y));
-    let sd = sd_rounded_box(in.pixel_pos - center, half, radius);
+    let half_ext = inst.rect.zw * 0.5;
+    let center = inst.rect.xy + half_ext;
+    let radius = min(inst.radii.x, min(half_ext.x, half_ext.y));
+    let sd = sd_rounded_box(in.pixel_pos - center, half_ext, radius);
     let fill_cov = clamp(0.5 - sd, 0.0, 1.0);
 
     var col = inst.fill_rgba;

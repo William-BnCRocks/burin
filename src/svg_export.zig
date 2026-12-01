@@ -53,12 +53,13 @@ pub fn writeSvg(
                     .{ cx, cy, rx, ry, c, inst.fill_rgba[3] * 0.65 },
                 );
             },
-            .rect, .backdrop_blur => {
+            .rect, .backdrop_blur, .image => {
                 if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) continue;
-                const r = @min(inst.radii[0], @min(inst.rect[2], inst.rect[3]) * 0.5);
+                const rad_src = if (k == .image) @max(0.0, inst.shadow_offset_x) else inst.radii[0];
+                const r = @min(rad_src, @min(inst.rect[2], inst.rect[3]) * 0.5);
                 const c = colorHex(inst.fill_rgba);
                 const bc = colorHex(inst.border_rgba);
-                if (inst.gradientEnabled()) {
+                if (k == .rect and inst.gradientEnabled()) {
                     try writer.print(
                         "<rect x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\" rx=\"{d:.1}\" fill=\"url(#g{d})\"/>\n",
                         .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], r, idx },

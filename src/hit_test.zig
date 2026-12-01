@@ -49,7 +49,7 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
         i -= 1;
         const inst = &instances[i];
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
-        if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow) continue;
+        if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow and k != .image) continue;
         if (inst.clipEnabled()) {
             const cr = inst.clip_rect;
             if (x < cr[0] or x > cr[0] + cr[2] or y < cr[1] or y > cr[1] + cr[3]) continue;
