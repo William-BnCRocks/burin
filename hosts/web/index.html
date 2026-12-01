@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Burin Web — SSR HTML5 + Binary DOM Patches + WebGL2 Island</title>
+  <style>
+    :root {
+      --bg: #0f1216;
+      --panel: #161b22;
+      --border: #2a323d;
+      --fg: #e6edf3;
+      --muted: #8b949e;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --radius: 10px;
+      --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font);
+      line-height: 1.5;
+    }
+    .shell {
+      max-width: 1080px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .brand {
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      font-size: 16px;
+    }
+    .telemetry {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #0d1117;
+      border: 1px solid var(--border);
+      color: var(--fg);
+    }
+    .pill strong { color: var(--accent); font-weight: 600; }
+    .grid {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 820px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    #ssr-mount {
+      display: grid;
+      gap: 10px;
+    }
+    #ssr-mount h1, #ssr-mount h2, #ssr-mount p { margin: 0; }
+    #ssr-mount a {
+      color: var(--accent);
+      text-decoration: none;
+      padding: 6px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #0d1117;
+      display: inline-block;
+      margin-right: 6px;
+      font-size: 13px;
+    }
+    #ssr-mount a:hover { border-color: var(--accent); }
+    #ssr-mount button, #ssr-mount label {
+      font-family: inherit;
+      font-size: 13px;
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #1f2630;
+      color: var(--fg);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    #ssr-mount input {
+      font-family: var(--mono);
+      font-size: 13px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: var(--fg);
+      width: 100%;
+    }
+    #ssr-mount button[aria-pressed="true"],
+    #ssr-mount [aria-checked="true"] {
+      border-color: var(--ok);
+      background: rgba(52, 211, 153, 0.12);
+    }
+    #ssr-mount canvas[data-burin-island-id] {
+      width: 100%;
+      height: 360px;
+      display: block;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0b0e13;
+    }
+    .nav-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .nav-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: var(--fg);
+      cursor: pointer;
+    }
+    .nav-btn.active { border-color: var(--accent); color: var(--accent); }
+    pre {
+      margin: 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #0b0e13;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #a5d6ff;
+      overflow-x: auto;
+      max-height: 170px;
+    }
+    #status { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">Burin Web — SSR HTML5 + 128B Binary DOM Patches + WebGL2 Island</div>
+      <div class="telemetry">
+        <span class="pill">status: <strong id="status">loading</strong></span>
+        <span class="pill">route: <strong id="route-val">/</strong></span>
+        <span class="pill">hash: <strong id="hash-val">0x0</strong></span>
+        <span class="pill">patches: <strong id="patch-count">0</strong></span>
+        <span class="pill">instances: <strong id="inst-count">0</strong></span>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>Hydrated Semantic DOM (Zig SSR)</h2>
+        <div id="ssr-mount"></div>
+        <div class="nav-row" id="route-bar">
+          <button class="nav-btn active" data-route="/overview">/overview</button>
+          <button class="nav-btn" data-route="/telemetry">/telemetry</button>
+          <button class="nav-btn" data-route="/canvas">/canvas</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Embedded WebGL2 Uber-Quad Island (Zig Instance[])</h2>
+        <div id="island-slot"></div>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Live Zig SSR HTML5 + SEO Projection Output</h2>
+      <pre id="ssr-source"></pre>
+    </section>
+  </div>
+
+  <script type="module">
+    import { BurinDomHost, BurinWebGL2Island } from "./burin_dom.mjs";
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+
+    const statusEl = document.getElementById("status");
+    const routeEl = document.getElementById("route-val");
+    const hashEl = document.getElementById("hash-val");
+    const patchEl = document.getElementById("patch-count");
+    const instEl = document.getElementById("inst-count");
+    const ssrMount = document.getElementById("ssr-mount");
+    const islandSlot = document.getElementById("island-slot");
+    const ssrSource = document.getElementById("ssr-source");
+
+    let totalPatches = 0;
+
+    async function boot() {
+      const wasmUrl = new URL("../../zig-out/bin/burin.wasm", import.meta.url);
+      const resp = await fetch(wasmUrl);
+      if (!resp.ok) throw new Error(`Failed to fetch ${wasmUrl}: ${resp.status}`);
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const ex = instance.exports;
+      const mem = () => new Uint8Array(ex.memory.buffer);
+
+      if (ex.burin_wasm_init(960, 540) !== 0) throw new Error("burin_wasm_init failed");
+      if (ex.burin_wasm_etch_init_web_demo() !== 0) throw new Error("burin_wasm_etch_init_web_demo failed");
+
+      const htmlLen = ex.burin_wasm_etch_ssr_html();
+      const htmlPtr = ex.burin_wasm_html_buf_ptr();
+      const ssrHtml = dec.decode(mem().subarray(htmlPtr, htmlPtr + htmlLen));
+      ssrSource.textContent = ssrHtml;
+
+      const parsed = new DOMParser().parseFromString(ssrHtml, "text/html");
+      ssrMount.replaceChildren(...Array.from(parsed.body.children));
+
+      const canvas = ssrMount.querySelector("canvas[data-burin-island-id]");
+      if (canvas) {
+        islandSlot.appendChild(canvas);
+      }
+
+      function syncTelemetry() {
+        const h = BigInt.asUintN(64, ex.burin_wasm_etch_state_hash());
+        hashEl.textContent = "0x" + h.toString(16).padStart(16, "0");
+        patchEl.textContent = String(totalPatches);
+      }
+
+      let host = null;
+      function drainAndApply() {
+        const nbytes = ex.burin_wasm_etch_drain_dom_patches();
+        if (nbytes > 0) {
+          const ptr = ex.burin_wasm_dom_patch_buf_ptr();
+          const slice = mem().subarray(ptr, ptr + nbytes);
+          totalPatches += Math.floor(nbytes / 128);
+          host.applyPatchBuffer(slice);
+        }
+        syncTelemetry();
+      }
+
+      function writeScratchString(str) {
+        const encoded = enc.encode(str);
+        const ptr = ex.burin_wasm_cmd_ptr();
+        mem().set(encoded.subarray(0, 92), ptr);
+        return { ptr, len: Math.min(encoded.length, 92) };
+      }
+
+      function navigate(path) {
+        const { ptr, len } = writeScratchString(path);
+        const rc = ex.burin_wasm_etch_navigate(ptr, len);
+        if (rc === 0) {
+          routeEl.textContent = path;
+          for (const btn of document.querySelectorAll(".nav-btn")) {
+            btn.classList.toggle("active", btn.dataset.route === path);
+          }
+          drainAndApply();
+        }
+      }
+
+      host = new BurinDomHost({
+        root: document.body,
+        callbacks: {
+          onClick(nodeId) {
+            ex.burin_wasm_etch_invoke_node(nodeId);
+            drainAndApply();
+          },
+          onInput(nodeId, value) {
+            const { ptr, len } = writeScratchString(value.slice(0, 63));
+            ex.burin_wasm_etch_set_value(nodeId, ptr, len);
+            drainAndApply();
+          },
+          onRouteChange(path) {
+            navigate(path);
+          },
+        },
+      });
+      for (const btn of document.querySelectorAll(".nav-btn")) {
+        btn.addEventListener("click", () => navigate(btn.dataset.route));
+      }
+
+      drainAndApply();
+      routeEl.textContent = "/overview";
+
+      let island = null;
+      if (canvas) {
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+        canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+        try {
+          island = new BurinWebGL2Island(canvas);
+        } catch {
+          island = null;
+        }
+      }
+
+      const snapshotMode = new URLSearchParams(window.location.search).has("snapshot");
+      let frameCount = 0;
+      let lastTs = performance.now();
+      function frame(ts) {
+        const dtMs = Math.min(50, Math.max(1, ts - lastTs));
+        lastTs = ts;
+        if (canvas && island) {
+          const w = canvas.clientWidth || 640;
+          const h = canvas.clientHeight || 360;
+          const count = ex.burin_wasm_etch_island_step(w, h, BigInt(Math.round(dtMs * 1e6)));
+          instEl.textContent = String(count);
+          const ptr = ex.burin_wasm_etch_island_instances_ptr();
+          const instBytes = mem().subarray(ptr, ptr + count * 128);
+          island.drawInstances(w, h, instBytes, [0.05, 0.07, 0.10, 1.0]);
+        }
+        frameCount += 1;
+        if (!snapshotMode || frameCount < 3) requestAnimationFrame(frame);
+      }
+
+      statusEl.textContent = island ? "ready (wasm + webgl2)" : "ready (wasm dom)";
+      requestAnimationFrame(frame);
+    }
+
+    boot().catch((err) => {
+      statusEl.textContent = "error: " + err.message;
+      throw err;
+    });
+  </script>
+</body>
+</html>

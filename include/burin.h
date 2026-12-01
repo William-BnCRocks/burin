@@ -231,6 +231,19 @@ uint64_t     burin_kernel_rasterize_bgra_premul_with_atlas(
     float                   scale_factor,
     float                   clear_a
 );
+uint64_t     burin_rasterize_instances_bgra_premul(
+    const BurinInstance    *instances_ptr,
+    uint32_t                instance_count,
+    const BurinAtlasHandle *atlas,
+    uint8_t                *out_bgra,
+    uint32_t                width,
+    uint32_t                height,
+    float                   scale_factor,
+    float                   clear_r,
+    float                   clear_g,
+    float                   clear_b,
+    float                   clear_a
+);
 
 /* =========================================================================
  * Multi-Weight HiDPI Glyph Atlas C-ABI (Host Font & Glyph Injection Seam)
@@ -293,6 +306,22 @@ uint32_t    burin_etch_semantic_json(EtchHandle *handle, uint8_t *out_buf, uint3
 /* Writes a semantic, accessible HTML5 pre-render of the Etch compositor tree into out_buf[0..out_cap].
  * Returns bytes written, or 0 on error. */
 uint32_t    burin_etch_semantic_html(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Drains up to (out_cap / 128) 128-byte binary DomPatch frames into out_buf[0..out_cap].
+ * Returns total bytes written (always a multiple of 128). */
+uint32_t    burin_etch_drain_dom_patches(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Updates the deterministic URL route and emits a binary History patch.
+ * Returns 0 on success, -1 on null handle, -2 on invalid route path. */
+int32_t     burin_etch_navigate(EtchHandle *handle, const uint8_t *path_ptr, uint32_t path_len, uint8_t replace);
+
+/* Copies the current Etch URL route path into out_buf[0..out_cap]. Returns bytes written (0 on error). */
+uint32_t    burin_etch_route(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
+
+/* Associates a validated crawlable href URL with a Role.link node and emits a set_href DOM patch.
+ * Returns 0 on success, -1 on null handle, -2 on invalid URL, -3 on table full. */
+int32_t     burin_etch_set_node_href(EtchHandle *handle, uint32_t node_id, const uint8_t *href_ptr, uint32_t href_len);
+
 
 #ifdef __cplusplus
 }

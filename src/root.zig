@@ -45,6 +45,7 @@ pub const shell = @import("shell.zig");
 pub const c_api = @import("c_api.zig");
 pub const kernel = @import("kernel.zig");
 pub const etch = @import("etch.zig");
+pub const etch_dom_patch = @import("etch_dom_patch.zig");
 pub const etch_server = @import("etch_server.zig");
 pub const event_inbox = @import("event_inbox.zig");
 pub const wasm_bridge = @import("wasm_bridge.zig");
@@ -98,6 +99,7 @@ test {
     _ = c_api;
     _ = kernel;
     _ = etch;
+    _ = etch_dom_patch;
     _ = etch_server;
     _ = event_inbox;
     _ = wasm_bridge;

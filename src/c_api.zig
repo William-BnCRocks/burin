@@ -118,6 +118,39 @@ pub export fn burin_kernel_rasterize_bgra_premul_with_atlas(
     return fb.hash64();
 }
 
+/// Rasterizes a caller-supplied slice of 128-byte `Instance` records directly into
+/// premultiplied BGRA8 using an optional `GlyphAtlas` and HiDPI `scale_factor`.
+pub export fn burin_rasterize_instances_bgra_premul(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    atlas_handle: ?*const BurinAtlasHandle,
+    out_bgra: [*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) u64 {
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    if (instance_count > 0 and instances_ptr == null) return 0;
+    const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
+    var fb = cpu_raster.Framebuffer.initScaled(width, height, scale, out_bgra[0..byte_len]);
+    const clear: theme.Color = .{
+        if (std.math.isFinite(clear_r)) std.math.clamp(clear_r, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_g)) std.math.clamp(clear_g, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_b)) std.math.clamp(clear_b, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0,
+    };
+    const slice: []const instance.Instance = if (instance_count > 0) instances_ptr.?[0..instance_count] else &.{};
+    cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
+    fb.toBgraPremulInPlace();
+    return fb.hash64();
+}
+
 pub export fn burin_atlas_create() ?*BurinAtlasHandle {
     const a = std.heap.page_allocator.create(atlas_mod.GlyphAtlas) catch return null;
     a.reset();
@@ -263,6 +296,55 @@ pub export fn burin_etch_semantic_json(handle: ?*EtchHandle, out_buf: [*]u8, out
     return @intCast(w.pos);
 }
 
+/// Writes the Etch semantic HTML5 snapshot into out_buf[0..out_cap] and returns bytes written (0 on error).
+pub export fn burin_etch_semantic_html(handle: ?*EtchHandle, out_buf: [*]u8, out_cap: u32) u32 {
+    const h = handle orelse return 0;
+    if (out_cap == 0) return 0;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    var w: FixedBufWriter = .{ .buf = out_buf[0..out_cap] };
+    c.writeSemanticHtml(&w, "Burin") catch return 0;
+    return @intCast(w.pos);
+}
+
+/// Returns bytes written (multiple of 128).
+pub export fn burin_etch_drain_dom_patches(handle: ?*EtchHandle, out_buf: [*]u8, out_cap: u32) u32 {
+    const h = handle orelse return 0;
+    if (out_cap < 128) return 0;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    return @intCast(c.dom_patches.drainBytes(out_buf[0..out_cap]));
+}
+
+/// Returns 0 on success, -1 null handle, -2 invalid route.
+pub export fn burin_etch_navigate(handle: ?*EtchHandle, path_ptr: [*]const u8, path_len: u32, replace: u8) i32 {
+    const h = handle orelse return -1;
+    if (path_len == 0 or path_len > 128) return -2;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    c.navigate(path_ptr[0..path_len], replace != 0) catch return -2;
+    return 0;
+}
+
+/// Returns bytes written (0 on error).
+pub export fn burin_etch_route(handle: ?*EtchHandle, out_buf: [*]u8, out_cap: u32) u32 {
+    const h = handle orelse return 0;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    const route = c.route.pathSlice();
+    if (route.len > out_cap) return 0;
+    @memcpy(out_buf[0..route.len], route);
+    return @intCast(route.len);
+}
+
+/// Returns 0 on success, -1 null handle, -2 invalid URL, -3 table full.
+pub export fn burin_etch_set_node_href(handle: ?*EtchHandle, node_id: u32, href_ptr: [*]const u8, href_len: u32) i32 {
+    const h = handle orelse return -1;
+    if (href_len == 0 or href_len > 128) return -2;
+    const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
+    c.setNodeHref(node_id, href_ptr[0..href_len]) catch |err| return switch (err) {
+        error.InvalidUrl => -2,
+        error.TableFull => -3,
+    };
+    return 0;
+}
+
 test "c abi lifecycle ingests wire frame, steps, and rasterizes cleanly" {
     const h = burin_kernel_create(128, 96) orelse return error.TestUnexpectedResult;
     defer burin_kernel_destroy(h);
@@ -317,6 +399,27 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     try std.testing.expect(n > 0);
     try std.testing.expect(std.mem.indexOf(u8, json_buf[0..n], "\"protocol\":\"etch\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json_buf[0..n], "\"title\":\"main\"") != null);
+
+    var html_buf: [2048]u8 = undefined;
+    const hn = burin_etch_semantic_html(h, &html_buf, html_buf.len);
+    try std.testing.expect(hn > 0);
+    try std.testing.expect(std.mem.indexOf(u8, html_buf[0..hn], "<!DOCTYPE html>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html_buf[0..hn], "aria-label=\"main\"") != null);
+
+    const route_path = "/docs/overview";
+    try std.testing.expectEqual(@as(i32, 0), burin_etch_navigate(h, route_path.ptr, route_path.len, 0));
+    var rbuf: [64]u8 = undefined;
+    const rlen = burin_etch_route(h, &rbuf, rbuf.len);
+    try std.testing.expectEqualStrings(route_path, rbuf[0..rlen]);
+
+    const link_href = "/docs/api";
+    try std.testing.expectEqual(@as(i32, 0), burin_etch_set_node_href(h, 10, link_href.ptr, link_href.len));
+    const bad_href = "javascript:alert(1)";
+    try std.testing.expectEqual(@as(i32, -2), burin_etch_set_node_href(h, 10, bad_href.ptr, bad_href.len));
+
+    var pbuf: [512]u8 = undefined;
+    const pbytes = burin_etch_drain_dom_patches(h, &pbuf, pbuf.len);
+    try std.testing.expectEqual(@as(u32, 256), pbytes);
 }
 
 test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and rasterizes bgra" {
@@ -339,4 +442,25 @@ test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and ras
     var bgra: [64 * 64 * 4]u8 = undefined;
     const h = burin_kernel_rasterize_bgra_premul_with_atlas(k, a, &bgra, 64, 64, 2.0, 0.9);
     try std.testing.expect(h != 0);
+
+    // Verify direct instance-list BGRA rasterization renders the uploaded glyph pixel with non-zero alpha.
+    const ga: *const atlas_mod.GlyphAtlas = @ptrCast(@alignCast(a));
+    const entry = ga.lookup(.{ .codepoint = 'A', .px_height = 24, .weight = .bold }) orelse return error.TestUnexpectedResult;
+    const glyph_inst = [_]instance.Instance{.{
+        .rect = .{ 4.0, 4.0, 2.0, 2.0 },
+        .radii = .{
+            @floatFromInt(entry.atlas_x),
+            @floatFromInt(entry.atlas_y),
+            @floatFromInt(entry.atlas_x + entry.width),
+            @floatFromInt(entry.atlas_y + entry.height),
+        },
+        .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+        .kind = @backingInt(instance.Kind.glyph),
+    }};
+    const gh = burin_rasterize_instances_bgra_premul(&glyph_inst, 1, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0);
+    try std.testing.expect(gh != 0);
+    // Physical pixel (8, 8) corresponds to top-left of logical (4, 4) at scale 2.0.
+    const px_off: usize = (8 * 64 + 8) * 4;
+    try std.testing.expect(bgra[px_off + 3] > 200);
+    try std.testing.expect(bgra[px_off + 0] > 200);
 }

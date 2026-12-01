@@ -34,6 +34,11 @@ pub const Role = enum(u8) {
     text = 3,
     badge = 4,
     panel = 5,
+    heading = 6,
+    nav = 7,
+    link = 8,
+    input = 9,
+    canvas_island = 10,
 
     pub fn name(self: Role) []const u8 {
         return switch (self) {
@@ -43,6 +48,11 @@ pub const Role = enum(u8) {
             .text => "text",
             .badge => "badge",
             .panel => "panel",
+            .heading => "heading",
+            .nav => "nav",
+            .link => "link",
+            .input => "input",
+            .canvas_island => "canvas_island",
         };
     }
 };
