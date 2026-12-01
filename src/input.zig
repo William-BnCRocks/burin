@@ -256,10 +256,16 @@ pub const TextEdit = struct {
     }
 
     pub fn insert(self: *TextEdit, text: []const u8) error{BufferFull}!void {
+        const sel_len: usize = if (self.caret != self.anchor) blk: {
+            const b = self.selectionBounds();
+            break :blk b.hi - b.lo;
+        } else 0;
+        if (text.len > 0 and (@as(usize, self.len) - sel_len) + text.len > MAX_TEXT_BYTES) {
+            return error.BufferFull;
+        }
         self.deleteSelectionRaw();
         self.preferred_x = null;
         if (text.len == 0) return;
-        if (self.len + text.len > MAX_TEXT_BYTES) return error.BufferFull;
 
         const n: u32 = @intCast(text.len);
         const tail_len = self.len - self.caret;

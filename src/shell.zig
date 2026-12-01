@@ -46,6 +46,8 @@ pub const ShellHost = struct {
 
     clipboard_buf: [MAX_CLIPBOARD_BYTES]u8 = @splat(0),
     clipboard_len: u32 = 0,
+    clipboard_action_bufs: [4][MAX_CLIPBOARD_BYTES]u8 = @splat(@splat(0)),
+    clipboard_action_cursor: usize = 0,
 
     actions: [MAX_SHELL_ACTIONS]ShellAction = undefined,
     action_count: u32 = 0,
@@ -58,6 +60,7 @@ pub const ShellHost = struct {
         self.hover = .{};
         self.text_edit.init();
         self.clipboard_len = 0;
+        self.clipboard_action_cursor = 0;
         self.action_count = 0;
         self.should_close = false;
         self.seq = 1;
@@ -89,11 +92,21 @@ pub const ShellHost = struct {
         return self.clipboard_buf[0..n];
     }
 
+    fn snapshotClipboardAction(self: *ShellHost, src: []const u8) []const u8 {
+        const stashed = self.stashClipboard(src);
+        const slot = self.clipboard_action_cursor & 3;
+        self.clipboard_action_cursor +%= 1;
+        if (stashed.len > 0) {
+            @memcpy(self.clipboard_action_bufs[slot][0..stashed.len], stashed);
+        }
+        return self.clipboard_action_bufs[slot][0..stashed.len];
+    }
+
     pub fn dispatch(self: *ShellHost, k: *kernel_mod.Kernel, ev: ShellEvent) !void {
         switch (ev) {
             .resize => |r| {
                 var cmd: protocol.Command = .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_viewport), .seq = self.nextSeq() },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.set_viewport), .seq = self.nextSeq() },
                     .payload = .{ .viewport = .{
                         .width = r.width,
                         .height = r.height,
@@ -106,9 +119,9 @@ pub const ShellHost = struct {
             },
             .pointer_move => |p| {
                 var cmd: protocol.Command = .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.pointer_event), .seq = self.nextSeq() },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.pointer_event), .seq = self.nextSeq() },
                     .payload = .{ .pointer = .{
-                        .kind = @intFromEnum(protocol.PointerKind.move),
+                        .kind = @backingInt(protocol.PointerKind.move),
                         .button = 0,
                         .x = p.x,
                         .y = p.y,
@@ -126,9 +139,9 @@ pub const ShellHost = struct {
             },
             .pointer_down => |p| {
                 var cmd: protocol.Command = .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.pointer_event), .seq = self.nextSeq() },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.pointer_event), .seq = self.nextSeq() },
                     .payload = .{ .pointer = .{
-                        .kind = @intFromEnum(protocol.PointerKind.down),
+                        .kind = @backingInt(protocol.PointerKind.down),
                         .button = p.button,
                         .x = p.x,
                         .y = p.y,
@@ -143,9 +156,9 @@ pub const ShellHost = struct {
             },
             .pointer_up => |p| {
                 var cmd: protocol.Command = .{
-                    .header = .{ .opcode = @intFromEnum(protocol.Opcode.pointer_event), .seq = self.nextSeq() },
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.pointer_event), .seq = self.nextSeq() },
                     .payload = .{ .pointer = .{
-                        .kind = @intFromEnum(protocol.PointerKind.up),
+                        .kind = @backingInt(protocol.PointerKind.up),
                         .button = p.button,
                         .x = p.x,
                         .y = p.y,
@@ -177,18 +190,18 @@ pub const ShellHost = struct {
                 self.emitAction(.request_redraw);
             },
             .clipboard_copy => {
-                const clip = self.stashClipboard(self.text_edit.copySlice());
+                const clip = self.snapshotClipboardAction(self.text_edit.copySlice());
                 self.emitAction(.{ .set_clipboard = clip });
             },
             .clipboard_cut => {
-                const clip = self.stashClipboard(self.text_edit.copySlice());
+                const clip = self.snapshotClipboardAction(self.text_edit.copySlice());
                 self.text_edit.cutSelectionOrAll();
                 self.emitAction(.{ .set_clipboard = clip });
                 self.emitAction(.request_redraw);
             },
             .clipboard_paste => |clip_txt| {
-                _ = self.stashClipboard(clip_txt);
-                try self.text_edit.insert(clip_txt);
+                const clip = self.stashClipboard(clip_txt);
+                try self.text_edit.insert(clip);
                 self.emitAction(.request_redraw);
             },
             .backspace => {
@@ -277,7 +290,7 @@ pub const Win32AccentState = enum(u32) {
 
 /// Packed `ACCENT_POLICY` record passed to `SetWindowCompositionAttribute` (`WCA_ACCENT_POLICY = 19`).
 pub const Win32AccentPolicy = extern struct {
-    accent_state: u32 = @intFromEnum(Win32AccentState.enable_blurbehind),
+    accent_state: u32 = @backingInt(Win32AccentState.enable_blurbehind),
     accent_flags: u32 = 2,
     gradient_color: u32 = 0x9914100C, // AABBGGRR premultiplied tint
     animation_id: u32 = 0,
@@ -400,7 +413,7 @@ pub fn utf8ChunkBoundary(utf8: []const u8, max_chunk: usize) usize {
     while (end > 0 and (utf8[end] & 0xC0) == 0x80) {
         end -= 1;
     }
-    return if (end == 0) max_chunk else end;
+    return end;
 }
 
 /// Maps engine `CursorKind` ordinal (0..8) to standard Win32 `IDC_*` integer resource IDs.
@@ -445,6 +458,7 @@ test "win32 UTF-16 surrogate pair encoder, slice converters, chunk boundary, and
 
     // Chunk boundary never splits a 3-byte CJK character
     const cjk = "日本語"; // 9 bytes (3 bytes each)
+    try std.testing.expectEqual(@as(usize, 0), utf8ChunkBoundary(cjk, 2));
     try std.testing.expectEqual(@as(usize, 6), utf8ChunkBoundary(cjk, 7));
     try std.testing.expectEqual(@as(usize, 6), utf8ChunkBoundary(cjk, 8));
     try std.testing.expectEqual(@as(usize, 9), utf8ChunkBoundary(cjk, 9));

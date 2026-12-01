@@ -161,6 +161,7 @@ pub const GlyphAtlas = struct {
         const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
 
         // If an entry already exists with identical dimensions, overwrite its pixels in place.
+        var old_idx: ?u32 = null;
         var i: u32 = 0;
         while (i < self.entry_count) : (i += 1) {
             const e = &self.entries[i];
@@ -174,27 +175,34 @@ pub const GlyphAtlas = struct {
                     e.advance = advance;
                     return e;
                 }
-                // Mark old entry unoccupied and allocate a fresh shelf slot.
-                e.occupied = false;
+                old_idx = i;
                 break;
             }
         }
 
         if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
-        if (self.shelf_x + width + ATLAS_PADDING > ATLAS_W) {
-            self.shelf_x = ATLAS_PADDING;
-            self.shelf_y += self.shelf_h + ATLAS_PADDING;
-            self.shelf_h = 0;
+        var cur_x = self.shelf_x;
+        var cur_y = self.shelf_y;
+        var cur_h = self.shelf_h;
+        if (cur_x + width + ATLAS_PADDING > ATLAS_W) {
+            cur_x = ATLAS_PADDING;
+            cur_y += cur_h + ATLAS_PADDING;
+            cur_h = 0;
         }
-        if (self.shelf_y + height + ATLAS_PADDING > ATLAS_H) {
+        if (cur_y + height + ATLAS_PADDING > ATLAS_H) {
             return error.AtlasPixelsFull;
         }
 
-        const ax = self.shelf_x;
-        const ay = self.shelf_y;
-        self.shelf_x += width + ATLAS_PADDING;
-        if (height > self.shelf_h) self.shelf_h = height;
+        // Capacity verified: now safely commit shelf cursor and retire any replaced entry.
+        if (old_idx) |oi| {
+            self.entries[oi].occupied = false;
+        }
+        const ax = cur_x;
+        const ay = cur_y;
+        self.shelf_x = cur_x + width + ATLAS_PADDING;
+        self.shelf_y = cur_y;
+        self.shelf_h = @max(cur_h, height);
 
         copyR8Rect(&self.pixels, ATLAS_W, ax, ay, width, height, pixels_r8, stride);
 
@@ -382,7 +390,16 @@ pub const GlyphAtlas = struct {
                     }
                 }
             }
-            total += measureCodepointForFace(face_opt, step.cp, px_height);
+            const lookup_key: GlyphKey = .{
+                .codepoint = step.cp,
+                .px_height = self.physicalPxHeight(px_height),
+                .weight = weight,
+            };
+            if (self.lookup(lookup_key)) |entry| {
+                total += entry.advance;
+            } else {
+                total += measureCodepointForFace(face_opt, step.cp, px_height);
+            }
             prev_cp = step.cp;
             i += step.len;
         }
