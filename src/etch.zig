@@ -959,7 +959,7 @@ pub const EtchCompositor = struct {
                         return 1;
                     }
                     return error.InvalidBounds;
-                };
+                }
                 var was_alive: [layout.MAX_NODES]bool = undefined;
                 var prev_rects: [layout.MAX_NODES][4]f32 = undefined;
                 if (emit_responses) {
@@ -1155,10 +1155,10 @@ pub const EtchCompositor = struct {
             const order = self.kernel.arena.order_buf[0..self.kernel.arena.order_len];
             for (order) |idx| {
                 const node = &self.kernel.arena.nodes[idx];
-                node.anim_x.snap(node.target_rect[0]);
-                node.anim_y.snap(node.target_rect[1]);
-                node.anim_w.snap(node.target_rect[2]);
-                node.anim_h.snap(node.target_rect[3]);
+                if ((node.client_geom_mask & (1 << 0)) == 0) node.anim_x.snap(node.target_rect[0]);
+                if ((node.client_geom_mask & (1 << 1)) == 0) node.anim_y.snap(node.target_rect[1]);
+                if ((node.client_geom_mask & (1 << 2)) == 0) node.anim_w.snap(node.target_rect[2]);
+                if ((node.client_geom_mask & (1 << 3)) == 0) node.anim_h.snap(node.target_rect[3]);
             }
             self.kernel.layout_dirty = false;
         }
@@ -1327,6 +1327,7 @@ pub const EtchCompositor = struct {
                     };
                 } else {
                     self.kernel.arena.nodes[idx].style = st;
+                    self.kernel.arena.nodes[idx].client_geom_mask = 0;
                 }
             }
         }
@@ -2831,10 +2832,11 @@ test "etch web hardening: replay preserves route/href, subtree removal prunes hr
     _ = try comp.dispatch(&inp_cmd);
 
     // Reject children under .input node 103.
+    comp.outbox.clear();
     const bad_child = makeUpsertSwitch(5, 199, 103, "bad");
     _ = try comp.dispatch(&bad_child);
-    const bad_resp = comp.popResponse();
-    _ = bad_resp;
+    const bad_resp = comp.popResponse() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), bad_resp.header.kind);
     try std.testing.expect(comp.kernel.arena.findIndexById(199) == null);
     comp.outbox.clear();
 
@@ -2931,4 +2933,31 @@ test "etch web hardening: replay preserves route/href, subtree removal prunes hr
     try comp_b.setNodeHref(202, "/b");
     try comp_b.setNodeHref(201, "/a");
     try std.testing.expectEqual(comp_a.stateHash64(), comp_b.stateHash64());
+
+    // Client geometry spring (set_spring_target on pos_x) survives subsequent layout sync and emits set_rect on commit_frame.
+    var spring_cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 20 },
+        .payload = .{ .spring_target = .{
+            .node_id = 201,
+            .field = @backingInt(protocol.SpringField.pos_x),
+            .target = 240.0,
+            .duration_s = 0.15,
+            .bounce = 0.0,
+        } },
+    };
+    spring_cmd.finalize();
+    _ = try comp_a.dispatch(&spring_cmd);
+    // Trigger a layout sync via toggle on sibling or adding a node; node 201's spring target must remain 240.0.
+    var link_203 = makeUpsertSwitch(21, 203, 100, "C");
+    _ = try comp_a.dispatch(&link_203);
+    const idx_201 = comp_a.kernel.arena.findIndexById(201).?;
+    try std.testing.expectEqual(@as(f32, 240.0), comp_a.kernel.arena.nodes[idx_201].anim_x.target);
+    comp_a.dom_patches.clear();
+    var step_cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = 22 },
+        .payload = .{ .commit = .{ .dt_ns = 50_000_000 } },
+    };
+    step_cmd.finalize();
+    _ = try comp_a.dispatch(&step_cmd);
+    try std.testing.expect(comp_a.dom_patches.len() >= 1);
 }

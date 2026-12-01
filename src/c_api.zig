@@ -8,6 +8,7 @@ const atlas_mod = @import("atlas.zig");
 const ttf = @import("ttf.zig");
 const theme = @import("theme.zig");
 const layout = @import("layout.zig");
+const dom_patch = @import("etch_dom_patch.zig");
 
 /// Stable C-ABI handle for embedding Burin inside thin native OS shells
 /// (macOS Metal/Cocoa, Win32, Wayland, or external language hosts).
@@ -384,7 +385,7 @@ pub export fn burin_etch_drain_dom_patches(handle: ?*EtchHandle, out_buf: ?[*]u8
 pub export fn burin_etch_navigate(handle: ?*EtchHandle, path_ptr: ?[*]const u8, path_len: u32, replace: u8) i32 {
     const h = handle orelse return -1;
     const ptr = path_ptr orelse return -1;
-    if (path_len == 0 or path_len > 128) return -2;
+    if (path_len == 0 or path_len > dom_patch.MAX_ROUTE_LEN) return -2;
     const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
     c.navigate(ptr[0..path_len], replace != 0) catch return -2;
     return 0;
@@ -405,7 +406,7 @@ pub export fn burin_etch_route(handle: ?*EtchHandle, out_buf: ?[*]u8, out_cap: u
 pub export fn burin_etch_set_node_href(handle: ?*EtchHandle, node_id: u32, href_ptr: ?[*]const u8, href_len: u32) i32 {
     const h = handle orelse return -1;
     const ptr = href_ptr orelse return -1;
-    if (href_len == 0 or href_len > 128) return -2;
+    if (href_len == 0 or href_len > dom_patch.MAX_ROUTE_LEN) return -2;
     const c: *etch_mod.EtchCompositor = @ptrCast(@alignCast(h));
     c.setNodeHref(node_id, ptr[0..href_len]) catch |err| return switch (err) {
         error.InvalidUrl => -2,

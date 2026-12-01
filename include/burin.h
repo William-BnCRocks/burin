@@ -393,7 +393,8 @@ uint32_t    burin_etch_semantic_html(EtchHandle *handle, uint8_t *out_buf, uint3
 uint32_t    burin_etch_drain_dom_patches(EtchHandle *handle, uint8_t *out_buf, uint32_t out_cap);
 
 /* Updates the deterministic URL route and emits a binary History patch.
- * Returns 0 on success, -1 on null handle, -2 on invalid route path. */
+ * Routes are limited to BURIN_DOM_PATCH_MAX_TEXT (92) bytes and must begin with '/' (not '//').
+ * Returns 0 on success, -1 on null handle/ptr, -2 on invalid or overlong route path. */
 int32_t     burin_etch_navigate(EtchHandle *handle, const uint8_t *path_ptr, uint32_t path_len, uint8_t replace);
 
 /* Copies the current Etch URL route path into out_buf[0..out_cap]. Returns bytes written (0 on error). */
@@ -401,7 +402,9 @@ uint32_t    burin_etch_route(EtchHandle *handle, uint8_t *out_buf, uint32_t out_
 
 /* Associates a validated crawlable href URL with an existing Role.link node (must be upserted first)
  * and emits a BURIN_DOM_PATCH_OP_SET_HREF patch.
- * Returns 0 on success, -1 on null handle/ptr, -2 on invalid URL, -3 on table full,
+ * Hrefs are limited to BURIN_DOM_PATCH_MAX_TEXT (92) bytes and must begin with '/' (not '//'), '#',
+ * 'http://', or 'https://'.
+ * Returns 0 on success, -1 on null handle/ptr, -2 on invalid or overlong URL, -3 on table full,
  * or -4 if node_id does not exist or does not have Role.link. */
 int32_t     burin_etch_set_node_href(EtchHandle *handle, uint32_t node_id, const uint8_t *href_ptr, uint32_t href_len);
 

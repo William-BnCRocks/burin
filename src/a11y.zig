@@ -8,7 +8,7 @@ pub const A11ySnapshotNode = struct {
     focusable: bool = false,
     checked: bool = false,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
-    label: [32]u8 = @splat(0),
+    label: [64]u8 = @splat(0),
     label_len: u8 = 0,
 
     pub fn labelSlice(self: *const A11ySnapshotNode) []const u8 {
@@ -54,9 +54,10 @@ pub const A11ySnapshot = struct {
                 .focusable = n.style.focusable,
                 .checked = n.style.checked,
                 .rect = n.presentedRect(),
-                .label_len = n.label_len,
+                .label_len = @intCast(@min(@as(usize, n.label_len), 64)),
             };
-            @memcpy(sn.label[0..n.label_len], n.label[0..n.label_len]);
+            const copy_len: usize = sn.label_len;
+            @memcpy(sn.label[0..copy_len], n.label[0..copy_len]);
             self.nodes[self.count] = sn;
             self.count += 1;
         }
@@ -198,4 +199,12 @@ test "a11y snapshot detects added, updated, and removed nodes cleanly and emits 
     const html = fbs.buffered();
     try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" data-node-id=\"2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<input type=\"text\" data-node-id=\"3\"") != null);
+
+    // 47-byte label (> 32 bytes) must capture without truncation or panic.
+    const long_lbl = "https://example.com/telemetry/live-stream-47byt";
+    _ = try arena.upsertNode(4, 1, .{ .width = 160, .height = 30, .focusable = true, .role = .input }, long_lbl);
+    arena.computeLayout(400, 300);
+    s2.capture(arena);
+    const n4 = s2.findById(4) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(long_lbl, n4.labelSlice());
 }

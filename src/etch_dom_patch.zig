@@ -197,7 +197,8 @@ pub fn DomPatchRing(comptime capacity: usize) type {
             self.overflowed = false;
         }
 
-        fn compactForResync(self: *Self) void {
+        fn compactForResync(self: *Self, reserve_for_incoming_route: usize) void {
+            const max_kept: usize = capacity - 1 - reserve_for_incoming_route;
             var kept: [capacity]DomPatch = undefined;
             var kept_count: usize = 0;
             while (self.count > 0) {
@@ -205,15 +206,15 @@ pub fn DomPatchRing(comptime capacity: usize) type {
                 self.head = (self.head + 1) % capacity;
                 self.count -= 1;
                 if (p.op == @backingInt(PatchOp.push_route) or p.op == @backingInt(PatchOp.replace_route)) {
-                    if (kept_count + 1 < capacity) {
+                    if (kept_count < max_kept) {
                         kept[kept_count] = p;
                         kept_count += 1;
-                    } else {
+                    } else if (max_kept > 0) {
                         var shift: usize = 1;
                         while (shift < kept_count) : (shift += 1) {
                             kept[shift - 1] = kept[shift];
                         }
-                        if (kept_count > 0) kept[kept_count - 1] = p;
+                        kept[kept_count - 1] = p;
                     }
                 }
             }
@@ -234,7 +235,7 @@ pub fn DomPatchRing(comptime capacity: usize) type {
         }
 
         pub fn markResync(self: *Self) void {
-            self.compactForResync();
+            self.compactForResync(0);
         }
 
         pub fn len(self: *const Self) usize {
@@ -243,14 +244,14 @@ pub fn DomPatchRing(comptime capacity: usize) type {
 
         pub fn push(self: *Self, patch: DomPatch) bool {
             if (self.count >= capacity) {
+                const is_route = (patch.op == @backingInt(PatchOp.push_route) or patch.op == @backingInt(PatchOp.replace_route));
                 self.dropped += 1;
-                self.compactForResync();
-                if (patch.op == @backingInt(PatchOp.push_route) or patch.op == @backingInt(PatchOp.replace_route)) {
-                    if (self.count < capacity) {
-                        self.items[self.tail] = patch;
-                        self.tail = (self.tail + 1) % capacity;
-                        self.count += 1;
-                    }
+                self.compactForResync(if (is_route) 1 else 0);
+                if (is_route) {
+                    assert(self.count < capacity);
+                    self.items[self.tail] = patch;
+                    self.tail = (self.tail + 1) % capacity;
+                    self.count += 1;
                 }
                 return false;
             }
@@ -395,4 +396,19 @@ test "dom patch ring preserves 128-byte wire layout, FIFO order, drainBytes, saf
     const rpatch = std.mem.bytesToValue(DomPatch, resync_wire[0..128]);
     try std.testing.expectEqual(@backingInt(PatchOp.resync), rpatch.op);
     try std.testing.expect(!small_ring.overflowed);
+
+    // Overflowing a ring full of route patches must preserve the newest incoming route patch.
+    var route_ring: DomPatchRing(8) = .{};
+    var r_idx: u32 = 0;
+    while (r_idx < 9) : (r_idx += 1) {
+        var rbuf: [16]u8 = undefined;
+        const rpath = try std.fmt.bufPrint(&rbuf, "/r/{d}", .{r_idx});
+        _ = route_ring.push(DomPatch.initText(.push_route, 0, 0, 0, 0, 0, .{ 0, 0, 0, 0 }, rpath));
+    }
+    var route_wire: [1024]u8 = @splat(0);
+    const rr_bytes = route_ring.drainBytes(&route_wire);
+    try std.testing.expectEqual(@as(usize, 8 * 128), rr_bytes);
+    const last_patch = std.mem.bytesToValue(DomPatch, route_wire[7 * 128 .. 8 * 128]);
+    try std.testing.expectEqual(@backingInt(PatchOp.push_route), last_patch.op);
+    try std.testing.expectEqualStrings("/r/8", last_patch.textSlice());
 }
