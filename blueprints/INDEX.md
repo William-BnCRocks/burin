@@ -19,3 +19,5 @@ Copyable, self-contained Zig UI widget and icon blueprints built on top of `buri
 | `slider.zig` | Continuous horizontal `slider` with filled track, elevated thumb knob, and focus ring | `burin.contracts.SliderContract`, `burin.kit.DrawBuilder` |
 | `dropdown.zig` | Trigger button + elevated popup listbox `dropdown` with chevron and hover row highlight | `burin.contracts.DropdownContract`, `burin.kit.DrawBuilder` |
 | `overlays.zig` | Proportional `scrollBar`, viewport-clamped `tooltip`, and dimmed-scrim `modalDialog` | `ScrollBarContract`, `TooltipContract`, `ModalContract` |
+| `toggles.zig` | `checkbox`, `toggleSwitch`, and `radioGroup` with focus rings, hover/disabled states, and vector check icon | `burin.contracts.WidgetState`, `burin.contracts.TabsContract`, `burin.kit.DrawBuilder` |
+| `feedback.zig` | Determinate `progressBar`, `statusBadge`, and dismissible `alertBanner` with severity tones | `burin.kit.DrawBuilder`, `burin.theme.ThemeTokens` |
