@@ -146,6 +146,9 @@ pub export fn burin_rasterize_instances_bgra_premul(
         if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0,
     };
     const slice: []const instance.Instance = if (instance_count > 0) instances_ptr.?[0..instance_count] else &.{};
+    for (slice) |*inst| {
+        if (!inst.isValid()) return 0;
+    }
     cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
     fb.toBgraPremulInPlace();
     return fb.hash64();
@@ -209,10 +212,71 @@ pub export fn burin_atlas_upload_glyph(
     if (codepoint > 0x10FFFF) return -2;
     const w = std.enums.fromInt(ttf.FontWeight, weight) orelse return -2;
     if (width == 0 or height == 0 or width > 256 or height > 256 or stride < width or stride > 4096) return -3;
-    const needed: usize = @as(usize, height - 1) * @as(usize, stride) + @as(usize, width);
+    const row_bytes = std.math.mul(usize, @as(usize, height - 1), @as(usize, stride)) catch return -3;
+    const needed = std.math.add(usize, row_bytes, @as(usize, width)) catch return -3;
     const a: *atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
     _ = a.uploadGlyphR8(@intCast(codepoint), px_height, w, width, height, advance, ptr[0..needed], stride) catch |err| switch (err) {
         error.InvalidGlyphParams => return -3,
+        error.AtlasEntriesFull, error.AtlasPixelsFull => return -4,
+    };
+    return 0;
+}
+
+/// Measures the logical pixel width of UTF-8 `text_utf8[0..text_len]` at `px_height` and `weight`.
+/// Returns 0.0 on null handle, empty text, or invalid weight/size.
+pub export fn burin_atlas_measure_text(
+    handle: ?*const BurinAtlasHandle,
+    text_utf8: ?[*]const u8,
+    text_len: u32,
+    px_height: u16,
+    weight: u8,
+) f32 {
+    const h = handle orelse return 0.0;
+    const ptr = text_utf8 orelse return 0.0;
+    if (text_len == 0 or px_height < 6 or px_height > 252) return 0.0;
+    const w = std.enums.fromInt(ttf.FontWeight, weight) orelse return 0.0;
+    const a: *const atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
+    return a.measureWidthWeighted(ptr[0..text_len], px_height, w);
+}
+
+/// Appends glyph `BurinInstance` records for UTF-8 `text_utf8[0..text_len]` into
+/// `out_instances[io_count.* .. max_instances]`, advancing `io_count.*`.
+/// Returns 0 on success, -1 on null input, -2 on invalid weight/size/color,
+/// -3 on instance buffer full, or -4 on atlas capacity full.
+pub export fn burin_atlas_emit_text(
+    handle: ?*BurinAtlasHandle,
+    out_instances: ?[*]instance.Instance,
+    max_instances: u32,
+    io_count: ?*u32,
+    text_utf8: ?[*]const u8,
+    text_len: u32,
+    x: f32,
+    y: f32,
+    px_height: u16,
+    weight: u8,
+    r: f32,
+    g: f32,
+    b: f32,
+    a_col: f32,
+) i32 {
+    const h = handle orelse return -1;
+    const out_ptr = out_instances orelse return -1;
+    const count_ptr = io_count orelse return -1;
+    if (text_len == 0) return 0;
+    const text_ptr = text_utf8 orelse return -1;
+    if (px_height < 6 or px_height > 252) return -2;
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return -2;
+    const w = std.enums.fromInt(ttf.FontWeight, weight) orelse return -2;
+    const col: theme.Color = .{
+        if (std.math.isFinite(r)) std.math.clamp(r, 0.0, 1.0) else return -2,
+        if (std.math.isFinite(g)) std.math.clamp(g, 0.0, 1.0) else return -2,
+        if (std.math.isFinite(b)) std.math.clamp(b, 0.0, 1.0) else return -2,
+        if (std.math.isFinite(a_col)) std.math.clamp(a_col, 0.0, 1.0) else return -2,
+    };
+    if (count_ptr.* > max_instances) return -3;
+    const ga: *atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
+    ga.emitTextWeighted(out_ptr[0..max_instances], count_ptr, text_ptr[0..text_len], x, y, px_height, w, col, null) catch |err| switch (err) {
+        error.InstanceBufferFull => return -3,
         error.AtlasEntriesFull, error.AtlasPixelsFull => return -4,
     };
     return 0;
@@ -389,24 +453,30 @@ test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and ras
     const h = burin_kernel_rasterize_bgra_premul_with_atlas(k, a, &bgra, 64, 64, 2.0, 0.9);
     try std.testing.expect(h != 0);
 
-    // Verify direct instance-list BGRA rasterization renders the uploaded glyph pixel with non-zero alpha.
-    const ga: *const atlas_mod.GlyphAtlas = @ptrCast(@alignCast(a));
-    const entry = ga.lookup(.{ .codepoint = 'A', .px_height = 24, .weight = .bold }) orelse return error.TestUnexpectedResult;
-    const glyph_inst = [_]instance.Instance{.{
-        .rect = .{ 4.0, 4.0, 2.0, 2.0 },
-        .radii = .{
-            @floatFromInt(entry.atlas_x),
-            @floatFromInt(entry.atlas_y),
-            @floatFromInt(entry.atlas_x + entry.width),
-            @floatFromInt(entry.atlas_y + entry.height),
-        },
-        .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
-        .kind = @backingInt(instance.Kind.glyph),
-    }};
-    const gh = burin_rasterize_instances_bgra_premul(&glyph_inst, 1, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0);
+    // Verify public C-ABI text measurement + glyph instance emission + BGRA rasterization.
+    const measured = burin_atlas_measure_text(a, "A", 1, 12, 3);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), measured, 0.01);
+
+    var glyph_insts: [4]instance.Instance = undefined;
+    var inst_count: u32 = 0;
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        burin_atlas_emit_text(a, &glyph_insts, 4, &inst_count, "A", 1, 4.0, 4.0, 12, 3, 1.0, 1.0, 1.0, 1.0),
+    );
+    try std.testing.expectEqual(@as(u32, 1), inst_count);
+
+    const gh = burin_rasterize_instances_bgra_premul(&glyph_insts, inst_count, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0);
     try std.testing.expect(gh != 0);
     // Physical pixel (8, 8) corresponds to top-left of logical (4, 4) at scale 2.0.
     const px_off: usize = (8 * 64 + 8) * 4;
     try std.testing.expect(bgra[px_off + 3] > 200);
     try std.testing.expect(bgra[px_off + 0] > 200);
+
+    // Invalid instance kind must be rejected safely with 0 rather than panicking.
+    var bad_insts = [1]instance.Instance{glyph_insts[0]};
+    bad_insts[0].kind = 99;
+    try std.testing.expectEqual(
+        @as(u64, 0),
+        burin_rasterize_instances_bgra_premul(&bad_insts, 1, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0),
+    );
 }

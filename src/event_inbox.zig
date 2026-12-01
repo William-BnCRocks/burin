@@ -157,11 +157,13 @@ pub fn EventLog(comptime max_events: usize) type {
         const Self = @This();
 
         entries: [max_events]AsyncEvent = @splat(.{}),
+        delivered: [max_events]bool = @splat(false),
         count: usize = 0,
         cursor: usize = 0,
         truncated: bool = false,
 
         pub fn reset(self: *Self) void {
+            @memset(&self.delivered, false);
             self.count = 0;
             self.cursor = 0;
             self.truncated = false;
@@ -172,8 +174,10 @@ pub fn EventLog(comptime max_events: usize) type {
                 var idx = self.count;
                 while (idx > 0 and self.entries[idx - 1].timestamp_ns > ev.timestamp_ns) : (idx -= 1) {
                     self.entries[idx] = self.entries[idx - 1];
+                    self.delivered[idx] = self.delivered[idx - 1];
                 }
                 self.entries[idx] = ev;
+                self.delivered[idx] = false;
                 self.count += 1;
             } else {
                 self.truncated = true;
@@ -181,17 +185,21 @@ pub fn EventLog(comptime max_events: usize) type {
         }
 
         pub fn rewind(self: *Self) void {
+            @memset(&self.delivered, false);
             self.cursor = 0;
         }
 
         /// Replays all recorded events with `timestamp_ns <= up_to_ns` into `inbox`.
         pub fn replayUpTo(self: *Self, inbox: anytype, up_to_ns: u64) usize {
             var pushed: usize = 0;
-            while (self.cursor < self.count) {
-                const ev = self.entries[self.cursor];
+            var i: usize = 0;
+            while (i < self.count) : (i += 1) {
+                if (self.delivered[i]) continue;
+                const ev = self.entries[i];
                 if (ev.timestamp_ns > up_to_ns) break;
                 inbox.push(ev) catch break;
-                self.cursor += 1;
+                self.delivered[i] = true;
+                self.cursor = i + 1;
                 pushed += 1;
             }
             return pushed;

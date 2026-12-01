@@ -157,7 +157,7 @@ pub const DrawBuilder = struct {
                 try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
             },
             .scroll => {
-                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, px_height);
+                const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
                 const max_scroll = @max(0.0, full_w - w);
                 const clamped_scroll = std.math.clamp(scroll_x, 0.0, max_scroll);
                 try self.atlas.emitText(self.buf, &self.len, text, x - clamped_scroll, y, px_height, color, base_clip);
@@ -166,12 +166,12 @@ pub const DrawBuilder = struct {
                 var fitted_px: u16 = px_height;
                 const h_cap: u16 = @max(6, @as(u16, @intFromFloat(@floor(@max(6.0, h)))));
                 if (fitted_px > h_cap) fitted_px = h_cap;
-                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, fitted_px);
+                const full_w = self.atlas.measureWidthWeighted(text, fitted_px, .regular);
                 if (full_w > w and w > 4.0) {
                     const ratio = w / full_w;
                     const est: u16 = @max(6, @as(u16, @intFromFloat(@floor(@as(f32, @floatFromInt(fitted_px)) * ratio))));
                     fitted_px = est;
-                    while (fitted_px > 6 and atlas_mod.GlyphAtlas.measureWidth(text, fitted_px) > w) {
+                    while (fitted_px > 6 and self.atlas.measureWidthWeighted(text, fitted_px, .regular) > w) {
                         fitted_px -= 1;
                     }
                 }
@@ -179,24 +179,26 @@ pub const DrawBuilder = struct {
                 try self.atlas.emitText(self.buf, &self.len, text, x, y + y_off, fitted_px, color, base_clip);
             },
             .ellipsis => {
-                const full_w = atlas_mod.GlyphAtlas.measureWidth(text, px_height);
+                const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
                 if (full_w <= w) {
                     try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
                     return;
                 }
                 const dots = "...";
-                const dots_w = atlas_mod.GlyphAtlas.measureWidth(dots, px_height);
+                const dots_w = self.atlas.measureWidthWeighted(dots, px_height, .regular);
                 if (dots_w >= w) {
                     try self.atlas.emitText(self.buf, &self.len, dots, x, y, px_height, color, base_clip);
                     return;
                 }
                 var acc: f32 = 0.0;
                 var keep: usize = 0;
+                var prev_cp: ?u21 = null;
                 while (keep < text.len) {
                     const step = atlas_mod.decodeOneUtf8(text[keep..]);
-                    const cw = atlas_mod.GlyphAtlas.measureCodepoint(step.cp, px_height);
+                    const cw = self.atlas.measurePairAdvanceWeighted(prev_cp, step.cp, px_height, .regular);
                     if (acc + cw + dots_w > w) break;
                     acc += cw;
+                    prev_cp = step.cp;
                     keep += step.len;
                 }
                 try self.atlas.emitText(self.buf, &self.len, text[0..keep], x, y, px_height, color, base_clip);
@@ -259,8 +261,8 @@ pub const DrawBuilder = struct {
         radius: f32,
         node_id: u32,
     ) !void {
-        self.registerCursor(x, y, w, h, .pointer);
         try self.rectId(x, y, w, h, fill, border, if (border[3] > 0.01) 1.0 else 0.0, radius, node_id);
+        self.registerCursor(x, y, w, h, .pointer);
         if (label.len > 0 and w > 8.0 and h >= @as(f32, @floatFromInt(px_height))) {
             const pad_x: f32 = 8.0;
             const avail_w = @max(0.0, w - pad_x * 2.0);

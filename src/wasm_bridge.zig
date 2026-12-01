@@ -170,6 +170,7 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             out_rgba: []u8,
         ) error{TileBufferTooSmall}!void {
             if (tile_w == 0 or tile_h == 0) return;
+            if (tile_w > cpu_raster.MAX_FB_DIM or tile_h > cpu_raster.MAX_FB_DIM) return error.TileBufferTooSmall;
             const px_count = std.math.mul(usize, @as(usize, tile_w), @as(usize, tile_h)) catch return error.TileBufferTooSmall;
             const needed = std.math.mul(usize, px_count, 4) catch return error.TileBufferTooSmall;
             if (out_rgba.len < needed) return error.TileBufferTooSmall;

@@ -279,6 +279,36 @@ int32_t           burin_atlas_upload_glyph(
     uint32_t          stride
 );
 
+/* Measures the logical pixel width of UTF-8 text_utf8[0..text_len] at px_height and weight. */
+float             burin_atlas_measure_text(
+    const BurinAtlasHandle *atlas,
+    const uint8_t          *text_utf8,
+    uint32_t                text_len,
+    uint16_t                px_height,
+    uint8_t                 weight
+);
+
+/* Appends glyph BurinInstance records for UTF-8 text_utf8[0..text_len] into
+ * out_instances[*io_count .. max_instances], advancing *io_count.
+ * Returns 0 on success, -1 on null input, -2 on invalid weight/size/color,
+ * -3 on instance buffer full, or -4 on atlas capacity full. */
+int32_t           burin_atlas_emit_text(
+    BurinAtlasHandle *atlas,
+    BurinInstance    *out_instances,
+    uint32_t          max_instances,
+    uint32_t         *io_count,
+    const uint8_t    *text_utf8,
+    uint32_t          text_len,
+    float             x,
+    float             y,
+    uint16_t          px_height,
+    uint8_t           weight,
+    float             r,
+    float             g,
+    float             b,
+    float             a
+);
+
 /* =========================================================================
  * Etch v1 Semantic Compositor C-ABI
  * ========================================================================= */

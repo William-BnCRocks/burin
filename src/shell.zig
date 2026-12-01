@@ -46,7 +46,7 @@ pub const ShellHost = struct {
 
     clipboard_buf: [MAX_CLIPBOARD_BYTES]u8 = @splat(0),
     clipboard_len: u32 = 0,
-    clipboard_action_bufs: [4][MAX_CLIPBOARD_BYTES]u8 = @splat(@splat(0)),
+    clipboard_action_bufs: [MAX_SHELL_ACTIONS][MAX_CLIPBOARD_BYTES]u8 = @splat(@splat(0)),
     clipboard_action_cursor: usize = 0,
 
     actions: [MAX_SHELL_ACTIONS]ShellAction = undefined,
@@ -83,8 +83,17 @@ pub const ShellHost = struct {
         }
     }
 
+    fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
+        if (slice.len <= max_bytes) return slice.len;
+        var end = max_bytes;
+        while (end > 0 and (slice[end] & 0xC0) == 0x80) {
+            end -= 1;
+        }
+        return end;
+    }
+
     fn stashClipboard(self: *ShellHost, src: []const u8) []const u8 {
-        const n: usize = @min(src.len, MAX_CLIPBOARD_BYTES);
+        const n: usize = utf8SafePrefixLen(src, MAX_CLIPBOARD_BYTES);
         if (n > 0 and self.clipboard_buf[0..n].ptr != src.ptr) {
             std.mem.copyForwards(u8, self.clipboard_buf[0..n], src[0..n]);
         }
@@ -94,7 +103,7 @@ pub const ShellHost = struct {
 
     fn snapshotClipboardAction(self: *ShellHost, src: []const u8) []const u8 {
         const stashed = self.stashClipboard(src);
-        const slot = self.clipboard_action_cursor & 3;
+        const slot = self.clipboard_action_cursor % MAX_SHELL_ACTIONS;
         self.clipboard_action_cursor +%= 1;
         if (stashed.len > 0) {
             @memcpy(self.clipboard_action_bufs[slot][0..stashed.len], stashed);

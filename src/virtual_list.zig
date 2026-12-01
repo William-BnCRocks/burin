@@ -288,6 +288,7 @@ pub const VirtualScrollContainer = struct {
     px_height: u16 = 14,
     overscan_items: u32 = 2,
     selection: VirtualSelection = .{},
+    atlas: ?*const atlas_mod.GlyphAtlas = null,
 
     pub fn initUniform(
         self: *VirtualScrollContainer,
@@ -308,6 +309,13 @@ pub const VirtualScrollContainer = struct {
         self.px_height = 14;
         self.overscan_items = 2;
         self.selection.clear();
+        self.atlas = null;
+    }
+
+    /// Updates the height of row `index` in O(log N) and clamps `scroll_y` to the updated content bounds.
+    pub fn setRowHeight(self: *VirtualScrollContainer, index: u32, new_height: f32) void {
+        self.index.setHeight(index, new_height);
+        self.scroll_y = std.math.clamp(self.scroll_y, 0.0, self.maxScrollY());
     }
 
     pub fn maxScrollY(self: *const VirtualScrollContainer) f32 {
@@ -347,6 +355,17 @@ pub const VirtualScrollContainer = struct {
         px: f32,
         py: f32,
     ) ?VirtualCursor {
+        return self.hitTestCursorWithAtlas(self.atlas, item_texts, px, py);
+    }
+
+    /// Maps a viewport-space pointer coordinate `(px, py)` to a `VirtualCursor` using `ga_opt` (or the default face).
+    pub fn hitTestCursorWithAtlas(
+        self: *const VirtualScrollContainer,
+        ga_opt: ?*const atlas_mod.GlyphAtlas,
+        item_texts: []const []const u8,
+        px: f32,
+        py: f32,
+    ) ?VirtualCursor {
         if (self.index.item_count == 0 or item_texts.len == 0) return null;
         const content_y = @max(0.0, (py - self.viewport_y) + self.scroll_y);
         const item_idx = @min(self.index.findIndexAtY(content_y), @as(u32, @intCast(item_texts.len - 1)));
@@ -356,12 +375,17 @@ pub const VirtualScrollContainer = struct {
 
         var pos: usize = 0;
         var acc: f32 = 0.0;
+        var prev_cp: ?u21 = null;
         while (pos < row_text.len) {
             const step = atlas_mod.decodeOneUtf8(row_text[pos..]);
             if (step.len == 0) break;
-            const cw = atlas_mod.GlyphAtlas.measureCodepoint(step.cp, self.px_height);
+            const cw = if (ga_opt) |ga|
+                ga.measurePairAdvanceWeighted(prev_cp, step.cp, self.px_height, .regular)
+            else
+                atlas_mod.GlyphAtlas.measurePairAdvanceDefault(prev_cp, step.cp, self.px_height);
             if (local_x < acc + cw * 0.5) return .{ .item_index = item_idx, .byte_offset = @intCast(pos) };
             acc += cw;
+            prev_cp = step.cp;
             pos += step.len;
         }
         return .{ .item_index = item_idx, .byte_offset = @intCast(row_text.len) };
@@ -389,7 +413,7 @@ pub const VirtualScrollContainer = struct {
         while (idx < last_clamped) : (idx += 1) {
             const row_top = self.viewport_y + (self.index.offsetOf(idx) - self.scroll_y);
             const row_h = self.index.heights[idx];
-            if (row_top + row_h < self.viewport_y or row_top > self.viewport_y + self.viewport_h) continue;
+            if (row_top + row_h <= self.viewport_y or row_top >= self.viewport_y + self.viewport_h) continue;
 
             const row_text = item_texts[idx];
             const text_x = self.viewport_x + self.padding_x;
@@ -427,14 +451,28 @@ pub const VirtualScrollContainer = struct {
                 try ga.emitText(out_instances, out_count, row_text, text_x, text_y, self.px_height, tokens.text_primary, clip);
             } else {
                 var cur_x = text_x;
+                var prev_end: usize = 0;
                 for (row_spans) |sp| {
-                    const s_lo: usize = @min(row_text.len, @as(usize, sp.start_byte));
+                    const s_lo: usize = @max(prev_end, @min(row_text.len, @as(usize, sp.start_byte)));
                     const s_hi: usize = @min(row_text.len, @as(usize, sp.end_byte));
-                    if (s_hi <= s_lo) continue;
+                    if (s_lo > prev_end) {
+                        const gap_seg = row_text[prev_end..s_lo];
+                        try ga.emitTextWeighted(out_instances, out_count, gap_seg, cur_x, text_y, self.px_height, .regular, tokens.text_primary, clip);
+                        cur_x += ga.measureWidthWeighted(gap_seg, self.px_height, .regular);
+                    }
+                    if (s_hi <= s_lo) {
+                        prev_end = @max(prev_end, s_hi);
+                        continue;
+                    }
                     const seg = row_text[s_lo..s_hi];
                     const col = sp.kind.resolveColor(tokens);
                     try ga.emitTextWeighted(out_instances, out_count, seg, cur_x, text_y, self.px_height, sp.weight, col, clip);
                     cur_x += ga.measureWidthWeighted(seg, self.px_height, sp.weight);
+                    prev_end = s_hi;
+                }
+                if (prev_end < row_text.len) {
+                    const tail_seg = row_text[prev_end..row_text.len];
+                    try ga.emitTextWeighted(out_instances, out_count, tail_seg, cur_x, text_y, self.px_height, .regular, tokens.text_primary, clip);
                 }
             }
         }
