@@ -29,11 +29,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(lib);
-    const lib_step = b.step("lib", "Build only the C-ABI static library (libburin.a) for native or mobile cross-compilation");
-    lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
 
     const exe = b.addExecutable(.{
-        .name = "burin-demo",
+        .name = "burin",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -155,7 +153,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/synth_cockpit.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "burin", .module = mod }},
+            .imports = &.{ .{ .name = "burin", .module = mod } },
         }),
     });
     b.installArtifact(synth_exe);
@@ -166,7 +164,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/orbital_mission.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "burin", .module = mod }},
+            .imports = &.{ .{ .name = "burin", .module = mod } },
         }),
     });
     b.installArtifact(orbital_exe);
@@ -177,7 +175,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/spring_net_57k.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "burin", .module = mod }},
+            .imports = &.{ .{ .name = "burin", .module = mod } },
         }),
     });
     b.installArtifact(cosmic_exe);
@@ -188,7 +186,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("examples/fluid_physics_lab.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "burin", .module = mod }},
+            .imports = &.{ .{ .name = "burin", .module = mod } },
         }),
     });
     b.installArtifact(physics_exe);
@@ -370,66 +368,8 @@ pub fn build(b: *std.Build) void {
     });
     const run_wasm_tests = b.addRunArtifact(wasm_tests);
 
-    const blueprint_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("blueprints/all_tests.zig"),
-            .target = target,
-            .imports = &.{
-                .{ .name = "burin", .module = mod },
-            },
-        }),
-    });
-    const run_blueprint_tests = b.addRunArtifact(blueprint_tests);
-    const blueprint_step = b.step("test-blueprints", "Compile and ui_verifier-check all copyable UI blueprints");
-    blueprint_step.dependOn(&run_blueprint_tests.step);
-
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
-
-    // Pre-push audit step: runs full test suite (including EtchCompositor + EtchPumpServer chaos oracles)
-    // and cross-checks the Win32 C11 host shim against include/burin.h with -Wall -Wextra -Werror.
-    const win32_target = b.resolveTargetQuery(.{
-        .cpu_arch = .x86_64,
-        .os_tag = .windows,
-        .abi = .gnu,
-    });
-    const win32_host_mod = b.createModule(.{
-        .target = win32_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    win32_host_mod.addIncludePath(b.path("include"));
-    win32_host_mod.addCSourceFile(.{
-        .file = b.path("hosts/windows/burin_win32.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
-    });
-    const win32_host_check = b.addObject(.{
-        .name = "burin-win32-host-audit",
-        .root_module = win32_host_mod,
-    });
-
-    const win32_embed_mod = b.createModule(.{
-        .target = win32_target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    win32_embed_mod.addIncludePath(b.path("include"));
-    win32_embed_mod.addCSourceFile(.{
-        .file = b.path("hosts/windows/burin_win32_host.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
-    });
-    const win32_embed_check = b.addObject(.{
-        .name = "burin-win32-embed-audit",
-        .root_module = win32_embed_mod,
-    });
-
-    const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
-    audit_step.dependOn(&run_mod_tests.step);
-    audit_step.dependOn(&run_exe_tests.step);
-    audit_step.dependOn(&run_wasm_tests.step);
-    audit_step.dependOn(&run_blueprint_tests.step);
-    audit_step.dependOn(&win32_host_check.step);
-    audit_step.dependOn(&win32_embed_check.step);
 }

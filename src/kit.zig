@@ -3,14 +3,9 @@ const assert = std.debug.assert;
 const instance = @import("instance.zig");
 const theme = @import("theme.zig");
 const atlas_mod = @import("atlas.zig");
-const image_atlas_mod = @import("image_atlas.zig");
-const contracts = @import("contracts.zig");
 
 pub const MAX_CLIP_DEPTH: usize = 16;
-pub const MAX_LAYOUT_DEPTH: usize = 16;
 pub const MAX_CURSOR_REGIONS: usize = 256;
-
-pub const WidgetState = contracts.WidgetState;
 
 /// Engine-level text/content overflow modes.
 pub const Overflow = enum(u8) {
@@ -39,28 +34,6 @@ pub const CursorRegion = struct {
     cursor: CursorKind = .default,
 };
 
-pub const LayoutKind = enum(u8) {
-    vstack = 0,
-    hstack = 1,
-    grid = 2,
-};
-
-pub const LayoutFrame = struct {
-    kind: LayoutKind = .vstack,
-    x: f32 = 0.0,
-    y: f32 = 0.0,
-    w: f32 = 0.0,
-    h: f32 = 0.0,
-    padding: f32 = 0.0,
-    gap: f32 = 0.0,
-    cursor_x: f32 = 0.0,
-    cursor_y: f32 = 0.0,
-    cols: u16 = 1,
-    col_idx: u16 = 0,
-    cell_w: f32 = 0.0,
-    row_h: f32 = 0.0,
-};
-
 pub fn intersectRects(a: [4]f32, b: [4]f32) [4]f32 {
     const x0 = @max(a[0], b[0]);
     const y0 = @max(a[1], b[1]);
@@ -69,10 +42,8 @@ pub fn intersectRects(a: [4]f32, b: [4]f32) [4]f32 {
     return .{ x0, y0, @max(0.0, x1 - x0), @max(0.0, y1 - y0) };
 }
 
-/// Zero-allocation composable UI drawing builder emitting 128-byte `Instance` records,
-/// with a 16-deep scissor clip stack, 16-deep declarative VStack/HStack/Grid layout stack,
-/// 5 overflow modes, multi-line word wrapping, textured `Kind.image` quads, and cursor picking.
-/// Opinionated higher-level widgets live in copyable, `ui_verifier`-checked `blueprints/`.
+/// Zero-allocation composable UI component kit emitting 128-byte `Instance` records,
+/// with a 16-deep scissor clip stack, 5 overflow modes, and semantic cursor hit-testing.
 pub const DrawBuilder = struct {
     buf: []instance.Instance,
     len: u32 = 0,
@@ -80,8 +51,6 @@ pub const DrawBuilder = struct {
     atlas: *atlas_mod.GlyphAtlas,
     clip_stack: [MAX_CLIP_DEPTH][4]f32 = @splat(.{ 0, 0, 0, 0 }),
     clip_depth: u8 = 0,
-    layout_stack: [MAX_LAYOUT_DEPTH]LayoutFrame = @splat(.{}),
-    layout_depth: u8 = 0,
     cursor_regions: [MAX_CURSOR_REGIONS]CursorRegion = @splat(.{}),
     cursor_count: u16 = 0,
 
@@ -98,13 +67,13 @@ pub const DrawBuilder = struct {
         return self.buf[0..self.len];
     }
 
-    pub fn pushClip(self: *DrawBuilder, clip_rect: [4]f32) void {
+    pub fn pushClip(self: *DrawBuilder, rect: [4]f32) void {
         assert(self.clip_depth < MAX_CLIP_DEPTH);
-        assert(clip_rect[2] >= 0.0 and clip_rect[3] >= 0.0);
+        assert(rect[2] >= 0.0 and rect[3] >= 0.0);
         const eff = if (self.clip_depth > 0)
-            intersectRects(self.clip_stack[self.clip_depth - 1], clip_rect)
+            intersectRects(self.clip_stack[self.clip_depth - 1], rect)
         else
-            clip_rect;
+            rect;
         self.clip_stack[self.clip_depth] = eff;
         self.clip_depth += 1;
     }
@@ -117,121 +86,6 @@ pub const DrawBuilder = struct {
     pub fn currentClip(self: *const DrawBuilder) ?[4]f32 {
         if (self.clip_depth == 0) return null;
         return self.clip_stack[self.clip_depth - 1];
-    }
-
-    // -------------------------------------------------------------------------
-    // Declarative Flex / Grid / Stack Layout Engine
-    // -------------------------------------------------------------------------
-
-    pub fn beginVStack(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
-        assert(self.layout_depth < MAX_LAYOUT_DEPTH);
-        self.layout_stack[self.layout_depth] = .{
-            .kind = .vstack,
-            .x = x,
-            .y = y,
-            .w = w,
-            .h = h,
-            .padding = padding,
-            .gap = gap,
-            .cursor_x = x + padding,
-            .cursor_y = y + padding,
-            .cell_w = @max(0.0, w - padding * 2.0),
-        };
-        self.layout_depth += 1;
-    }
-
-    pub fn beginHStack(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
-        assert(self.layout_depth < MAX_LAYOUT_DEPTH);
-        self.layout_stack[self.layout_depth] = .{
-            .kind = .hstack,
-            .x = x,
-            .y = y,
-            .w = w,
-            .h = h,
-            .padding = padding,
-            .gap = gap,
-            .cursor_x = x + padding,
-            .cursor_y = y + padding,
-            .row_h = @max(0.0, h - padding * 2.0),
-        };
-        self.layout_depth += 1;
-    }
-
-    pub fn beginGrid(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, cols: u16, padding: f32, gap: f32) void {
-        assert(self.layout_depth < MAX_LAYOUT_DEPTH);
-        const eff_cols: u16 = @max(1, cols);
-        const inner_w = @max(0.0, w - padding * 2.0);
-        const total_gaps = @as(f32, @floatFromInt(eff_cols - 1)) * gap;
-        const cell_w = @max(1.0, (inner_w - total_gaps) / @as(f32, @floatFromInt(eff_cols)));
-        self.layout_stack[self.layout_depth] = .{
-            .kind = .grid,
-            .x = x,
-            .y = y,
-            .w = w,
-            .h = h,
-            .padding = padding,
-            .gap = gap,
-            .cursor_x = x + padding,
-            .cursor_y = y + padding,
-            .cols = eff_cols,
-            .col_idx = 0,
-            .cell_w = cell_w,
-            .row_h = 0.0,
-        };
-        self.layout_depth += 1;
-    }
-
-    pub fn endStack(self: *DrawBuilder) void {
-        assert(self.layout_depth > 0);
-        self.layout_depth -= 1;
-    }
-
-    /// Allocates the next `[x, y, w, h]` slot from the active VStack, HStack, or Grid frame.
-    /// Passing `item_w == 0` in a VStack or Grid uses the full column width; passing `item_h == 0`
-    /// in an HStack uses the full row height.
-    pub fn nextSlot(self: *DrawBuilder, item_w: f32, item_h: f32) [4]f32 {
-        assert(self.layout_depth > 0);
-        const f = &self.layout_stack[self.layout_depth - 1];
-        switch (f.kind) {
-            .vstack => {
-                const w = if (item_w > 0.0) @min(item_w, f.cell_w) else f.cell_w;
-                const h = @max(1.0, item_h);
-                const out: [4]f32 = .{ f.cursor_x, f.cursor_y, w, h };
-                f.cursor_y += h + f.gap;
-                return out;
-            },
-            .hstack => {
-                const w = @max(1.0, item_w);
-                const h = if (item_h > 0.0) @min(item_h, f.row_h) else f.row_h;
-                const out: [4]f32 = .{ f.cursor_x, f.cursor_y, w, h };
-                f.cursor_x += w + f.gap;
-                return out;
-            },
-            .grid => {
-                const w = if (item_w > 0.0) @min(item_w, f.cell_w) else f.cell_w;
-                const h = @max(1.0, item_h);
-                const cx = f.x + f.padding + @as(f32, @floatFromInt(f.col_idx)) * (f.cell_w + f.gap);
-                const cy = f.cursor_y;
-                if (h > f.row_h) f.row_h = h;
-                f.col_idx += 1;
-                if (f.col_idx >= f.cols) {
-                    f.col_idx = 0;
-                    f.cursor_y += f.row_h + f.gap;
-                    f.row_h = 0.0;
-                }
-                return .{ cx, cy, w, h };
-            },
-        }
-    }
-
-    /// Advances the active layout stack cursor by `size` pixels.
-    pub fn spacer(self: *DrawBuilder, size: f32) void {
-        if (self.layout_depth == 0 or size <= 0.0) return;
-        const f = &self.layout_stack[self.layout_depth - 1];
-        switch (f.kind) {
-            .vstack, .grid => f.cursor_y += size,
-            .hstack => f.cursor_x += size,
-        }
     }
 
     pub fn registerCursor(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, cursor: CursorKind) void {
@@ -338,191 +192,14 @@ pub const DrawBuilder = struct {
                 }
                 var acc: f32 = 0.0;
                 var keep: usize = 0;
-                while (keep < text.len) {
-                    const step = atlas_mod.decodeOneUtf8(text[keep..]);
-                    const cw = atlas_mod.GlyphAtlas.measureCodepoint(step.cp, px_height);
+                while (keep < text.len) : (keep += 1) {
+                    const cw = atlas_mod.GlyphAtlas.measureChar(text[keep], px_height);
                     if (acc + cw + dots_w > w) break;
                     acc += cw;
-                    keep += step.len;
                 }
                 try self.atlas.emitText(self.buf, &self.len, text[0..keep], x, y, px_height, color, base_clip);
                 try self.atlas.emitText(self.buf, &self.len, dots, x + acc, y, px_height, color, base_clip);
             },
-        }
-    }
-
-    /// Emits styled single-line text at `(x, y)` using `style` (`FontFamily`, `FontWeight`, `px_height`, `tracking_px`).
-    pub fn textStyled(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        text: []const u8,
-        style: atlas_mod.TextStyle,
-    ) !f32 {
-        try self.atlas.emitTextStyled(self.buf, &self.len, text, x, y, style, self.currentClip());
-        return self.atlas.measureTextStyled(text, style);
-    }
-
-    /// Word-wraps `text` across multiple lines within `(max_w, max_h)` using `style`,
-    /// guaranteeing zero vertical glyph overlap and returning `[measured_w, measured_h]`.
-    pub fn paragraph(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        max_w: f32,
-        max_h: f32,
-        text: []const u8,
-        style: atlas_mod.TextStyle,
-        max_lines: u16,
-    ) ![2]f32 {
-        if (text.len == 0 or max_w <= 4.0 or max_h <= 4.0 or max_lines == 0) return .{ 0.0, 0.0 };
-        const line_h = @max(@as(f32, @floatFromInt(style.px_height)) + 4.0, style.lineHeightPx());
-        const clip = if (self.currentClip()) |cr|
-            intersectRects(cr, .{ x, y, max_w, max_h })
-        else
-            [4]f32{ x, y, max_w, max_h };
-
-        var pos: usize = 0;
-        var line_idx: u16 = 0;
-        var cur_y: f32 = y;
-        var widest: f32 = 0.0;
-
-        while (pos < text.len and line_idx < max_lines) {
-            if (cur_y + @as(f32, @floatFromInt(style.px_height)) > y + max_h + 0.5) break;
-            while (pos < text.len and text[pos] == ' ') pos += 1;
-            if (pos >= text.len) break;
-
-            var best_end: usize = pos;
-            var scan: usize = pos;
-            var last_word_end: usize = pos;
-            var run_w: f32 = 0.0;
-            var prev_cp: ?u21 = null;
-            while (scan < text.len) {
-                if (text[scan] == '\n') {
-                    best_end = scan;
-                    break;
-                }
-                const step = atlas_mod.decodeOneUtf8(text[scan..]);
-                const next_scan = scan + step.len;
-                run_w += self.atlas.measureCodepointStep(prev_cp, step.cp, style);
-                if (run_w > max_w and next_scan > pos + step.len) {
-                    best_end = if (last_word_end > pos) last_word_end else scan;
-                    break;
-                }
-                best_end = next_scan;
-                if (text[scan] == ' ') last_word_end = scan;
-                prev_cp = step.cp;
-                scan = next_scan;
-            }
-            const line_slice = std.mem.trimEnd(u8, text[pos..best_end], " ");
-            if (line_slice.len > 0) {
-                try self.atlas.emitTextStyled(self.buf, &self.len, line_slice, x, cur_y, style, clip);
-                const lw = self.atlas.measureTextStyled(line_slice, style);
-                if (lw > widest) widest = lw;
-            }
-            pos = best_end;
-            if (pos < text.len and (text[pos] == '\n' or text[pos] == ' ')) pos += 1;
-            cur_y += line_h;
-            line_idx += 1;
-        }
-        return .{ widest, cur_y - y };
-    }
-
-    /// Emits a `Kind.image` textured quad with aspect-correct `fit` (`.stretch`, `.cover`, `.contain`),
-    /// rounded-corner SDF clipping (`corner_radius`), tint color, and optional border ring.
-    pub fn imageQuad(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        entry: *const image_atlas_mod.ImageEntry,
-        fit: image_atlas_mod.ImageFit,
-        corner_radius: f32,
-        tint: theme.Color,
-        border_color: theme.Color,
-        border_width: f32,
-        node_id: u32,
-    ) !void {
-        const fitted = image_atlas_mod.computeFittedImageQuad(.{ x, y, w, h }, entry, fit);
-        if (fitted.rect[2] <= 0.0 or fitted.rect[3] <= 0.0) return;
-        try self.push(fitted.toInstance(corner_radius, tint, border_color, border_width, self.currentClip(), node_id, self.len));
-    }
-
-    /// Emits an outer keyboard-navigation focus ring around `(x, y, w, h)`.
-    pub fn focusRing(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32, color: theme.Color) !void {
-        try self.push(.{
-            .rect = .{ x - 2.0, y - 2.0, w + 4.0, h + 4.0 },
-            .radii = .{ radius + 2.0, radius + 2.0, radius + 2.0, radius + 2.0 },
-            .fill_rgba = .{ 0.0, 0.0, 0.0, 0.0 },
-            .border_rgba = .{ color[0], color[1], color[2], 0.85 },
-            .border_width = 2.0,
-        });
-    }
-
-    /// Emits a simple rounded rectangle with fill, optional border, and corner radius.
-    pub fn rect(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        fill: theme.Color,
-        border: theme.Color,
-        border_w: f32,
-        radius: f32,
-    ) !void {
-        try self.rectId(x, y, w, h, fill, border, border_w, radius, 0);
-    }
-
-    /// Emits a rounded rectangle tagged with `node_id` for `hit_test.hitTestInstances` picking.
-    pub fn rectId(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        fill: theme.Color,
-        border: theme.Color,
-        border_w: f32,
-        radius: f32,
-        node_id: u32,
-    ) !void {
-        try self.push(.{
-            .rect = .{ x, y, w, h },
-            .radii = .{ radius, radius, radius, radius },
-            .fill_rgba = fill,
-            .border_rgba = border,
-            .border_width = border_w,
-            .node_id = node_id,
-        });
-    }
-
-    /// Emits an interactive button with pointer cursor registration, hit-test `node_id`,
-    /// rounded background/border, and centered label text with ellipsis overflow.
-    pub fn button(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        label: []const u8,
-        px_height: u16,
-        fill: theme.Color,
-        border: theme.Color,
-        text_color: theme.Color,
-        radius: f32,
-        node_id: u32,
-    ) !void {
-        self.registerCursor(x, y, w, h, .pointer);
-        try self.rectId(x, y, w, h, fill, border, if (border[3] > 0.01) 1.0 else 0.0, radius, node_id);
-        if (label.len > 0 and w > 8.0 and h >= @as(f32, @floatFromInt(px_height))) {
-            const pad_x: f32 = 8.0;
-            const avail_w = @max(0.0, w - pad_x * 2.0);
-            const tw = self.atlas.measureWidthWeighted(label, px_height, .regular);
-            const tx = if (tw < avail_w) x + (w - tw) * 0.5 else x + pad_x;
-            const ty = y + (h - @as(f32, @floatFromInt(px_height))) * 0.5;
-            try self.textBox(tx, ty, avail_w, @floatFromInt(px_height), label, px_height, text_color, .ellipsis, 0.0);
         }
     }
 
@@ -536,7 +213,7 @@ pub const DrawBuilder = struct {
             .border_width = 1.2,
             .shadow_blur = if (glass) 12.0 else 8.0,
             .shadow_offset_y = if (glass) 0.0 else 3.0,
-            .kind = @backingInt(if (glass) instance.Kind.backdrop_blur else instance.Kind.rect),
+            .kind = @intFromEnum(if (glass) instance.Kind.backdrop_blur else instance.Kind.rect),
             .flags = if (glass) instance.Instance.FLAG_SPECULAR_RIM else 0,
         });
     }
@@ -636,7 +313,7 @@ pub const DrawBuilder = struct {
             .rect = .{ cx, cy, radius, thickness },
             .radii = .{ 0.0, std.math.pi * 2.0, 0.0, 0.0 },
             .fill_rgba = .{ 1.0, 1.0, 1.0, 0.10 },
-            .kind = @backingInt(instance.Kind.arc),
+            .kind = @intFromEnum(instance.Kind.arc),
         });
         if (clamped > 0.001) {
             try self.push(.{
@@ -644,7 +321,7 @@ pub const DrawBuilder = struct {
                 .radii = .{ -std.math.pi * 0.5, clamped * std.math.pi * 2.0, 6.0, 0.0 },
                 .fill_rgba = color,
                 .shadow_rgba = .{ color[0], color[1], color[2], 0.45 },
-                .kind = @backingInt(instance.Kind.arc),
+                .kind = @intFromEnum(instance.Kind.arc),
             });
         }
     }
@@ -661,8 +338,6 @@ test "kit draw builder composes card, badge, toggle, clip stack, overflow modes,
     var ui = DrawBuilder.init(&buf, dark, ga);
 
     try ui.card(10, 10, 260, 160, 16, true);
-    try ui.rect(16, 178, 120, 28, dark.surface, dark.border, 1.0, 6.0);
-    try ui.button(144, 178, 96, 28, "Apply", 12, dark.accent, dark.border, dark.text_primary, 6.0, 77);
     try ui.badge(24, 24, "LIVE", dark.success);
     try ui.toggleSwitch(200, 24, 0.85, dark.accent);
     try ui.progressBar(24, 72, 220, 10, 0.65, dark.accent, dark.success);
@@ -683,52 +358,4 @@ test "kit draw builder composes card, badge, toggle, clip stack, overflow modes,
     // Semantic cursor resolution.
     try std.testing.expectEqual(CursorKind.pointer, ui.resolveCursor(215, 34));
     try std.testing.expectEqual(CursorKind.default, ui.resolveCursor(5, 5));
-}
-
-test "kit declarative VStack/HStack/Grid layout stacks and paragraph wrapping" {
-    const gpa = std.testing.allocator;
-    const ga = try gpa.create(atlas_mod.GlyphAtlas);
-    defer gpa.destroy(ga);
-    ga.reset();
-
-    var buf: [512]instance.Instance = @splat(.{});
-    const dark = theme.resolve(true);
-    var ui = DrawBuilder.init(&buf, dark, ga);
-
-    ui.beginVStack(16, 16, 420, 320, 12, 10);
-    const header_slot = ui.nextSlot(0, 32);
-    try ui.rectId(header_slot[0], header_slot[1], header_slot[2], header_slot[3], dark.surface, dark.border, 1.0, 8.0, 100);
-
-    ui.beginHStack(header_slot[0], header_slot[1] + 42.0, header_slot[2], 32, 0, 8);
-    const left_btn = ui.nextSlot(120, 0);
-    const right_btn = ui.nextSlot(120, 0);
-    try std.testing.expect(right_btn[0] > left_btn[0] + left_btn[2]);
-    ui.endStack();
-
-    ui.spacer(42.0);
-    const para_slot = ui.nextSlot(0, 56);
-    const para_dim = try ui.paragraph(
-        para_slot[0],
-        para_slot[1],
-        para_slot[2],
-        para_slot[3],
-        "Declarative layout stacks eliminate manual pixel offset math while keeping zero-allocation determinism.",
-        .{ .family = .ui_sans, .weight = .regular, .px_height = 12, .color = dark.text_primary },
-        3,
-    );
-    try std.testing.expect(para_dim[0] > 40.0 and para_dim[1] >= 16.0);
-    try ui.focusRing(para_slot[0], para_slot[1], para_slot[2], para_slot[3], 6.0, dark.accent);
-
-    ui.beginGrid(16, 200, 420, 120, 3, 8, 8);
-    const g0 = ui.nextSlot(0, 40);
-    const g1 = ui.nextSlot(0, 40);
-    const g2 = ui.nextSlot(0, 40);
-    const g3 = ui.nextSlot(0, 40);
-    try std.testing.expect(g1[0] > g0[0]);
-    try std.testing.expect(g2[0] > g1[0]);
-    try std.testing.expect(g3[1] > g0[1]);
-    ui.endStack();
-
-    ui.endStack();
-    try std.testing.expect(ui.len > 15);
 }
