@@ -113,6 +113,8 @@ typedef struct BurinWin32SurfaceSlot {
     int                    using_solid_fallback;
     int                    in_frame_callback;
     int                    pending_destroy;
+    uint32_t               pending_width;
+    uint32_t               pending_height;
 } BurinWin32SurfaceSlot;
 
 typedef struct BurinWin32TrayMenuSlot {
@@ -140,6 +142,8 @@ static float             g_clear_alpha = 0.86f;
 static uint32_t          g_seq    = 1;
 static uint16_t          g_hi_surrogate = 0;
 static HCURSOR           g_active_cursor = NULL;
+static LARGE_INTEGER     g_qpc_freq = {0};
+static LARGE_INTEGER     g_qpc_last = {0};
 
 /* Host clipboard and IME composition buffers */
 static uint8_t g_clipboard_utf8[BURIN_CLIPBOARD_MAX_UTF8];
@@ -275,15 +279,64 @@ static void burin_finalize_frame(BurinFrame *f, uint16_t opcode) {
     f->header.checksum = burin_fnv1a32((const uint8_t *)f);
 }
 
-static void burin_send_viewport(uint32_t w, uint32_t h, float scale) {
-    if (!g_kernel || w == 0 || h == 0) return;
+static uint32_t burin_phys_to_logical_dim(uint32_t phys, float scale) {
+    if (scale <= 0.01f) return phys > 0 ? phys : 1U;
+    uint32_t log_d = (uint32_t)((float)phys / scale + 0.5f);
+    return log_d > 0 ? log_d : 1U;
+}
+
+static float burin_phys_to_logical_coord(float phys, float scale) {
+    return scale > 0.01f ? (phys / scale) : phys;
+}
+
+static void burin_send_viewport(uint32_t phys_w, uint32_t phys_h, float scale) {
+    if (!g_kernel || phys_w == 0 || phys_h == 0) return;
+    uint32_t log_w = burin_phys_to_logical_dim(phys_w, scale);
+    uint32_t log_h = burin_phys_to_logical_dim(phys_h, scale);
     BurinFrame f;
     memset(&f, 0, sizeof(f));
-    memcpy(&f.payload[0], &w, 4);
-    memcpy(&f.payload[4], &h, 4);
+    memcpy(&f.payload[0], &log_w, 4);
+    memcpy(&f.payload[4], &log_h, 4);
     memcpy(&f.payload[8], &scale, 4);
     burin_finalize_frame(&f, BURIN_OP_SET_VIEWPORT);
     burin_kernel_ingest(g_kernel, (const uint8_t *)&f);
+}
+
+static void burin_send_etch_create_surface(uint32_t surface_id, uint32_t phys_w, uint32_t phys_h, float scale) {
+    if (!g_etch || surface_id == 0) return;
+    BurinFrame f;
+    memset(&f, 0, sizeof(f));
+    uint32_t root_id = surface_id * 100U;
+    int32_t z_layer = (int32_t)surface_id;
+    uint32_t flags = 1U; /* visible */
+    float bounds[4] = {
+        0.0f,
+        0.0f,
+        (float)burin_phys_to_logical_dim(phys_w, scale),
+        (float)burin_phys_to_logical_dim(phys_h, scale)
+    };
+    memcpy(&f.payload[0],  &surface_id, 4);
+    memcpy(&f.payload[4],  &root_id, 4);
+    memcpy(&f.payload[8],  &z_layer, 4);
+    memcpy(&f.payload[12], &flags, 4);
+    memcpy(&f.payload[16], bounds, 16);
+    f.payload[32] = 5;
+    memcpy(&f.payload[33], "win32", 5);
+    burin_finalize_frame(&f, BURIN_OP_CREATE_SURFACE);
+    burin_etch_dispatch(g_etch, (const uint8_t *)&f);
+    uint8_t resp[128];
+    while (burin_etch_pop_response(g_etch, resp) > 0) {}
+}
+
+static void burin_send_etch_focus_surface(uint32_t surface_id) {
+    if (!g_etch || surface_id == 0) return;
+    BurinFrame f;
+    memset(&f, 0, sizeof(f));
+    memcpy(&f.payload[0], &surface_id, 4);
+    burin_finalize_frame(&f, BURIN_OP_FOCUS_SURFACE);
+    burin_etch_dispatch(g_etch, (const uint8_t *)&f);
+    uint8_t resp[128];
+    while (burin_etch_pop_response(g_etch, resp) > 0) {}
 }
 
 static void burin_send_pointer(uint8_t kind, uint8_t button, float x, float y) {
@@ -328,7 +381,7 @@ static void burin_forward_etch_input(
     if (!g_etch) return;
     BurinFrame f;
     memset(&f, 0, sizeof(f));
-    uint32_t target_surf = 0; /* 0 = currently focused surface */
+    uint32_t target_surf = surface_id;
     memcpy(&f.payload[0], &target_surf, 4);
     f.payload[4] = input_kind;
     f.payload[5] = button_or_mods;
@@ -914,6 +967,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int active = (LOWORD(wp) != WA_INACTIVE) ? 1 : 0;
             if (slot) {
                 slot->is_focused = active;
+                if (active) {
+                    burin_send_etch_focus_surface(slot->surface_id);
+                }
                 burin_refresh_surface_backdrop(slot);
                 if (!active && slot->light_dismiss) {
                     ShowWindow(hwnd, SW_HIDE);
@@ -963,13 +1019,19 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (slot && nw > 0 && nh > 0 && nw <= 8192U && nh <= 8192U &&
                 (nw != slot->width || nh != slot->height))
             {
-                uint8_t *nbuf = (uint8_t *)realloc(slot->bgra, (size_t)nw * (size_t)nh * 4);
-                if (nbuf) {
-                    slot->bgra = nbuf;
-                    slot->width = nw;
-                    slot->height = nh;
-                    burin_send_viewport(nw, nh, slot->scale);
-                    InvalidateRect(hwnd, NULL, FALSE);
+                if (slot->in_frame_callback) {
+                    slot->pending_width = nw;
+                    slot->pending_height = nh;
+                } else {
+                    uint8_t *nbuf = (uint8_t *)realloc(slot->bgra, (size_t)nw * (size_t)nh * 4);
+                    if (nbuf) {
+                        slot->bgra = nbuf;
+                        slot->width = nw;
+                        slot->height = nh;
+                        burin_send_viewport(nw, nh, slot->scale);
+                        burin_send_etch_create_surface(slot->surface_id, nw, nh, slot->scale);
+                        InvalidateRect(hwnd, NULL, FALSE);
+                    }
                 }
             }
             return 0;
@@ -996,6 +1058,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (slot) {
                 burin_send_viewport(slot->width, slot->height, slot->scale);
+                burin_send_etch_create_surface(slot->surface_id, slot->width, slot->height, slot->scale);
             }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
@@ -1010,8 +1073,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_MOUSEMOVE: {
-            float x = (float)GET_X_LPARAM(lp);
-            float y = (float)GET_Y_LPARAM(lp);
+            float sc = slot ? slot->scale : 1.0f;
+            float x = burin_phys_to_logical_coord((float)GET_X_LPARAM(lp), sc);
+            float y = burin_phys_to_logical_coord((float)GET_Y_LPARAM(lp), sc);
             burin_send_pointer(BURIN_POINTER_MOVE, 0, x, y);
             burin_forward_etch_input(surf_id, BURIN_INPUT_POINTER_MOVE, 0, x, y, 0.0f, 0.0f, 0, NULL, 0);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1027,8 +1091,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             LONG iy = GET_Y_LPARAM(lp);
             g_ime_caret_x = ix;
             g_ime_caret_y = iy;
-            float x = (float)ix;
-            float y = (float)iy;
+            float sc = slot ? slot->scale : 1.0f;
+            float x = burin_phys_to_logical_coord((float)ix, sc);
+            float y = burin_phys_to_logical_coord((float)iy, sc);
             burin_send_pointer(BURIN_POINTER_DOWN, btn, x, y);
             burin_forward_etch_input(surf_id, BURIN_INPUT_POINTER_DOWN, btn, x, y, 0.0f, 0.0f, 0, NULL, 0);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1042,8 +1107,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ReleaseCapture();
             }
             uint8_t btn = (msg == WM_LBUTTONUP) ? 1 : (msg == WM_RBUTTONUP ? 2 : 3);
-            float x = (float)GET_X_LPARAM(lp);
-            float y = (float)GET_Y_LPARAM(lp);
+            float sc = slot ? slot->scale : 1.0f;
+            float x = burin_phys_to_logical_coord((float)GET_X_LPARAM(lp), sc);
+            float y = burin_phys_to_logical_coord((float)GET_Y_LPARAM(lp), sc);
             burin_send_pointer(BURIN_POINTER_UP, btn, x, y);
             burin_forward_etch_input(surf_id, BURIN_INPUT_POINTER_UP, btn, x, y, 0.0f, 0.0f, 0, NULL, 0);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1054,7 +1120,10 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             float dy = (float)GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
             POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             ScreenToClient(hwnd, &pt);
-            burin_forward_etch_input(surf_id, BURIN_INPUT_SCROLL, 0, (float)pt.x, (float)pt.y, 0.0f, dy, 0, NULL, 0);
+            float sc = slot ? slot->scale : 1.0f;
+            float x = burin_phys_to_logical_coord((float)pt.x, sc);
+            float y = burin_phys_to_logical_coord((float)pt.y, sc);
+            burin_forward_etch_input(surf_id, BURIN_INPUT_SCROLL, 0, x, y, 0.0f, dy, 0, NULL, 0);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
@@ -1230,7 +1299,22 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         g_battery_saver_active
                     );
                 } else if (g_kernel) {
-                    burin_kernel_step(g_kernel, 16666666ULL);
+                    uint64_t dt_ns = 16666666ULL;
+                    LARGE_INTEGER now_qpc;
+                    if (g_qpc_freq.QuadPart == 0) {
+                        QueryPerformanceFrequency(&g_qpc_freq);
+                    }
+                    if (g_qpc_freq.QuadPart > 0 && QueryPerformanceCounter(&now_qpc)) {
+                        if (g_qpc_last.QuadPart > 0 && now_qpc.QuadPart > g_qpc_last.QuadPart) {
+                            uint64_t ticks = (uint64_t)(now_qpc.QuadPart - g_qpc_last.QuadPart);
+                            uint64_t freq = (uint64_t)g_qpc_freq.QuadPart;
+                            dt_ns = (ticks * 1000000000ULL) / freq;
+                            if (dt_ns < 100000ULL) dt_ns = 100000ULL;
+                            if (dt_ns > 100000000ULL) dt_ns = 100000000ULL;
+                        }
+                        g_qpc_last = now_qpc;
+                    }
+                    burin_kernel_step(g_kernel, dt_ns);
                     burin_kernel_rasterize_bgra_premul_with_atlas(
                         g_kernel,
                         g_atlas,
@@ -1245,7 +1329,23 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (slot->pending_destroy) {
                     free(slot->bgra);
                     memset(slot, 0, sizeof(*slot));
-                } else if (slot->bgra && slot->width > 0 && slot->height > 0) {
+                } else {
+                    if (slot->pending_width > 0 && slot->pending_height > 0) {
+                        uint32_t pw = slot->pending_width;
+                        uint32_t ph = slot->pending_height;
+                        slot->pending_width = 0;
+                        slot->pending_height = 0;
+                        uint8_t *nbuf = (uint8_t *)realloc(slot->bgra, (size_t)pw * (size_t)ph * 4);
+                        if (nbuf) {
+                            slot->bgra = nbuf;
+                            slot->width = pw;
+                            slot->height = ph;
+                            burin_send_viewport(pw, ph, slot->scale);
+                            burin_send_etch_create_surface(slot->surface_id, pw, ph, slot->scale);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
+                    }
+                    if (slot->bgra && slot->width > 0 && slot->height > 0) {
                     BITMAPINFO bmi;
                     memset(&bmi, 0, sizeof(bmi));
                     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
@@ -1254,12 +1354,13 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     bmi.bmiHeader.biPlanes      = 1;
                     bmi.bmiHeader.biBitCount    = 32;
                     bmi.bmiHeader.biCompression = BI_RGB;
-                    StretchDIBits(
-                        hdc,
-                        0, 0, (int)slot->width, (int)slot->height,
-                        0, 0, (int)slot->width, (int)slot->height,
-                        slot->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
-                    );
+                        StretchDIBits(
+                            hdc,
+                            0, 0, (int)slot->width, (int)slot->height,
+                            0, 0, (int)slot->width, (int)slot->height,
+                            slot->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
+                        );
+                    }
                 }
             }
             EndPaint(hwnd, &ps);
@@ -1322,7 +1423,7 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
 
     BurinWin32SurfaceSlot *slot = NULL;
     for (size_t i = 0; i < BURIN_WIN32_MAX_SURFACES; ++i) {
-        if (!g_surfaces[i].active) {
+        if (!g_surfaces[i].active && !g_surfaces[i].pending_destroy && !g_surfaces[i].in_frame_callback) {
             slot = &g_surfaces[i];
             break;
         }
@@ -1381,6 +1482,8 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
     if (g_atlas && surface_id == 1U) {
         (void)burin_atlas_set_scale_factor(g_atlas, slot->scale);
     }
+    burin_send_viewport(slot->width, slot->height, slot->scale);
+    burin_send_etch_create_surface(surface_id, slot->width, slot->height, slot->scale);
 
     g_battery_saver_active = burin_win32_is_battery_saver_active();
     burin_refresh_surface_backdrop(slot);
@@ -1442,6 +1545,10 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
             g_atlas = NULL;
             g_etch = NULL;
             g_kernel = NULL;
+            memset(&g_callbacks, 0, sizeof(g_callbacks));
+            g_has_custom_callbacks = 0;
+            g_user_data = NULL;
+            g_run_active = 0;
             return 1;
         }
         burin_atlas_set_scale_factor(g_atlas, 1.0f);
@@ -1456,6 +1563,9 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
             g_atlas = NULL;
             g_etch = NULL;
             g_kernel = NULL;
+            memset(&g_callbacks, 0, sizeof(g_callbacks));
+            g_has_custom_callbacks = 0;
+            g_user_data = NULL;
             g_run_active = 0;
             return 1;
         }
@@ -1494,6 +1604,10 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         g_shell32_probed = FALSE;
         g_pfn_Shell_NotifyIconW = NULL;
     }
+    memset(&g_callbacks, 0, sizeof(g_callbacks));
+    g_has_custom_callbacks = 0;
+    g_user_data = NULL;
+    g_qpc_last.QuadPart = 0;
     g_run_active = 0;
     g_shutting_down = 0;
     if (g_atlas) {

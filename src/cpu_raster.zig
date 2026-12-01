@@ -732,9 +732,9 @@ fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
             const min_rad = @max(0.0, radius - half_t - glow - 1.5);
             if (dist2 > max_rad * max_rad or dist2 < min_rad * min_rad) continue;
             const dist = @sqrt(dist2);
-            var ang = std.math.atan2(dy, dx) - start_a;
-            while (ang < 0.0) ang += std.math.pi * 2.0;
-            while (ang >= std.math.pi * 2.0) ang -= std.math.pi * 2.0;
+            const two_pi: f32 = std.math.pi * 2.0;
+            var ang = @mod(std.math.atan2(dy, dx) - start_a, two_pi);
+            if (ang < 0.0) ang += two_pi;
 
             const d: f32 = if (ang <= sweep_a)
                 @abs(dist - radius)
