@@ -69,7 +69,7 @@ pub fn main() !void {
     try ui.card(24, 24, 360, 160, 12, false);
     try ui.badge(40, 40, "READY", dark.success);
     try ui.textBox(40, 76, 320, 24, "Deterministic CPU/GPU UI Kernel", 16, dark.text_primary, .ellipsis, 0.0);
-    try ui.button(40, 124, 120, 34, "Launch", 14, dark.accent, dark.border, dark.text_primary, 8.0, 101);
+    try ui.button(40, 124, 120, 34, "Launch", 14, dark.accent, dark.border, dark.bg, 8.0, 101);
 
     // 3. Hit-test pointer coordinates directly against the emitted Instance[] list.
     const clicked_id = burin.hit_test.hitTestWidgetId(ui.slice(), 80.0, 140.0);
@@ -97,6 +97,7 @@ pub fn main() !void {
     defer gpa.free(pixels);
     var fb = burin.cpu_raster.Framebuffer.init(640, 360, pixels);
     burin.cpu_raster.rasterizeWithAtlas(&fb, ui.slice(), dark.bg, ga, null);
+    // For Win32 StretchDIBits, convert in-place: fb.toBgraPremulInPlace();
 }
 ```
 
@@ -111,6 +112,9 @@ pub fn main() !void {
 | `shadow_rgba` | `[4]f32` | Drop-shadow / glow RGBA color. |
 | `clip_rect` | `[4]f32` | Scissor clip box `[x, y, w, h]` active when `FLAG_CLIP_ENABLED` is set in `flags`. |
 | `border_width` | `f32` | Border thickness in pixels (or line width for `.segment`). |
+| `shadow_blur` | `f32` | Drop-shadow blur radius in pixels. |
+| `shadow_offset_x` | `f32` | Drop-shadow horizontal offset in pixels (or gradient angle in radians when `FLAG_GRADIENT` is set). |
+| `shadow_offset_y` | `f32` | Drop-shadow vertical offset in pixels. |
 | `kind` | `u32` | `@intFromEnum(instance.Kind)` (`rect`, `glyph`, `backdrop_blur`, `glow`, `segment`, `arc`). |
 | `flags` | `u32` | Bitmask of `FLAG_CLIP_ENABLED`, `FLAG_GRADIENT`, `FLAG_SPECULAR_RIM`, `FLAG_ADDITIVE`. |
 | `node_id` | `u32` | Widget/node identifier returned by `hit_test.hitTestInstances` / `hitTestWidgetId`. |

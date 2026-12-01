@@ -231,6 +231,19 @@ uint64_t     burin_kernel_rasterize_bgra_premul_with_atlas(
     float                   scale_factor,
     float                   clear_a
 );
+uint64_t     burin_rasterize_instances_bgra_premul(
+    const BurinInstance    *instances_ptr,
+    uint32_t                instance_count,
+    const BurinAtlasHandle *atlas,
+    uint8_t                *out_bgra,
+    uint32_t                width,
+    uint32_t                height,
+    float                   scale_factor,
+    float                   clear_r,
+    float                   clear_g,
+    float                   clear_b,
+    float                   clear_a
+);
 
 /* =========================================================================
  * Multi-Weight HiDPI Glyph Atlas C-ABI (Host Font & Glyph Injection Seam)

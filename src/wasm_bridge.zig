@@ -170,7 +170,8 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             out_rgba: []u8,
         ) error{TileBufferTooSmall}!void {
             if (tile_w == 0 or tile_h == 0) return;
-            const needed = @as(usize, tile_w) * @as(usize, tile_h) * 4;
+            const px_count = std.math.mul(usize, @as(usize, tile_w), @as(usize, tile_h)) catch return error.TileBufferTooSmall;
+            const needed = std.math.mul(usize, px_count, 4) catch return error.TileBufferTooSmall;
             if (out_rgba.len < needed) return error.TileBufferTooSmall;
 
             // Translate instances into tile-local coordinates on the stack in chunks of 64.
@@ -186,13 +187,13 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             var batch_len: usize = 0;
 
             for (self.instanceSlice()) |inst| {
-                var shifted = inst;
+                var shifted = cpu_raster.scaleInstanceForFb(&inst, self.scale_factor);
                 const k = std.enums.fromInt(instance.Kind, shifted.kind) orelse continue;
                 switch (k) {
                     .rect, .glyph, .backdrop_blur, .glow => {
                         shifted.rect[0] -= tx_f;
                         shifted.rect[1] -= ty_f;
-                        const pad = shifted.shadow_blur * 2.0 + shifted.border_width + 4.0;
+                        const pad = shifted.shadow_blur * 2.5 + @max(@abs(shifted.shadow_offset_x), @abs(shifted.shadow_offset_y)) + shifted.border_width + 4.0;
                         if (shifted.rect[0] + shifted.rect[2] + pad < 0.0 or
                             shifted.rect[1] + shifted.rect[3] + pad < 0.0 or
                             shifted.rect[0] - pad > tw_f or
@@ -254,9 +255,10 @@ test "wasm_bridge exports compact Instance[] stream, resolves hit-testing/cursor
     try std.testing.expectEqual(@as(u32, 505), bridge.hovered_node_id);
     try std.testing.expectEqual(@as(u32, 505), bridge.onPointerButton(75.0, 65.0, 0, true));
 
-    // Render a 64x64 tile covering the button at (32, 32) using only 16 KiB of pixel memory.
+    // At scale_factor = 2.0, logical button (40, 50, 120, 36) maps to physical (80, 100, 240, 72).
+    // Render a 64x64 physical tile at (80, 96) using only 16 KiB of pixel memory.
     var tile_rgba: [64 * 64 * 4]u8 = @splat(0);
-    try bridge.rasterizeTileRgba(ga, dark.bg, 32, 32, 64, 64, &tile_rgba);
+    try bridge.rasterizeTileRgba(ga, dark.bg, 80, 96, 64, 64, &tile_rgba);
     var non_bg_pixels: u32 = 0;
     const bg_r: u8 = @intFromFloat(@round(dark.bg[0] * 255.0));
     var px: usize = 0;

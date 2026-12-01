@@ -86,9 +86,20 @@ pub fn EventInbox(comptime capacity: usize) type {
         }
 
         pub fn len(self: *const Self) usize {
-            const h = self.head.load(.acquire);
+            var attempts: usize = 0;
+            while (attempts < 4) : (attempts += 1) {
+                const t1 = self.tail.load(.acquire);
+                const h = self.head.load(.acquire);
+                const t2 = self.tail.load(.acquire);
+                if (t1 == t2) {
+                    const diff = h -% t1;
+                    return @min(diff, capacity);
+                }
+            }
             const t = self.tail.load(.acquire);
-            return h -% t;
+            const h = self.head.load(.acquire);
+            const diff = h -% t;
+            return if (diff > capacity) 0 else diff;
         }
 
         pub fn available(self: *const Self) usize {
@@ -158,7 +169,11 @@ pub fn EventLog(comptime max_events: usize) type {
 
         pub fn record(self: *Self, ev: AsyncEvent) void {
             if (self.count < max_events) {
-                self.entries[self.count] = ev;
+                var idx = self.count;
+                while (idx > 0 and self.entries[idx - 1].timestamp_ns > ev.timestamp_ns) : (idx -= 1) {
+                    self.entries[idx] = self.entries[idx - 1];
+                }
+                self.entries[idx] = ev;
                 self.count += 1;
             } else {
                 self.truncated = true;
@@ -226,4 +241,15 @@ test "event inbox enforces bounded SPSC capacity, invokes wake hook, and replays
     try std.testing.expectEqual(@as(u64, 1), inbox.pop().?.seq);
     try std.testing.expectEqual(@as(u64, 2), inbox.pop().?.seq);
     try std.testing.expect(inbox.pop() == null);
+    try std.testing.expectEqual(@as(usize, 4), inbox.available());
+
+    // Out-of-order timestamps recorded into EventLog still replay in chronological order.
+    log.reset();
+    log.record(e3);
+    log.record(e1);
+    log.record(e2);
+    log.rewind();
+    try std.testing.expectEqual(@as(usize, 2), log.replayUpTo(&inbox, 2500));
+    try std.testing.expectEqual(@as(u64, 1), inbox.pop().?.seq);
+    try std.testing.expectEqual(@as(u64, 2), inbox.pop().?.seq);
 }
