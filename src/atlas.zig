@@ -419,48 +419,60 @@ pub const GlyphAtlas = struct {
         });
     }
 
-    /// Measures UTF-8 text width under a complete `TextStyle` (`family`, `weight`, `px_height`, `tracking_px`).
-    pub fn measureTextStyled(self: *const GlyphAtlas, text: []const u8, style: TextStyle) f32 {
-        if (text.len == 0) return 0.0;
-        const face_opt = self.facePtr(style.weight);
-        const mono_adv = style.tabularCellWidth();
-        const family_scale: f32 = if (style.family == .display_serif) 1.04 else 1.0;
+    pub fn effectiveWeight(style: TextStyle) ttf.FontWeight {
+        return if (style.family == .display_serif and style.weight == .regular)
+            .medium
+        else
+            style.weight;
+    }
 
-        var total: f32 = 0.0;
-        var prev_cp: ?u21 = null;
-        var cp_count: u32 = 0;
-        var i: usize = 0;
-        while (i < text.len) {
-            const step = decodeOneUtf8(text[i..]);
+    pub fn measureCodepointStep(self: *const GlyphAtlas, prev_cp: ?u21, cp: u21, style: TextStyle) f32 {
+        const eff_weight = effectiveWeight(style);
+        const face_opt = self.facePtr(eff_weight);
+        const family_scale: f32 = if (style.family == .display_serif) 1.04 else 1.0;
+        var delta: f32 = 0.0;
+        if (prev_cp != null) {
+            delta += style.tracking_px;
             if (style.family != .tabular_mono and self.kerning_enabled) {
-                if (prev_cp) |p| {
-                    if (ttf.normalizeKernAscii(p)) |l_ch| {
-                        if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
-                            total += ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
-                        }
+                if (ttf.normalizeKernAscii(prev_cp.?)) |l_ch| {
+                    if (ttf.normalizeKernAscii(cp)) |r_ch| {
+                        delta += ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
                     }
                 }
             }
-            if (style.family == .tabular_mono) {
-                total += mono_adv;
-            } else {
-                const lookup_key: GlyphKey = .{
-                    .codepoint = step.cp,
-                    .px_height = self.physicalPxHeight(style.px_height),
-                    .weight = style.weight,
-                };
-                if (self.lookup(lookup_key)) |entry| {
-                    total += entry.advance * family_scale;
-                } else {
-                    total += measureCodepointForFace(face_opt, step.cp, style.px_height) * family_scale;
-                }
-            }
-            prev_cp = step.cp;
-            cp_count += 1;
-            i += step.len;
         }
-        if (cp_count > 1) {
-            total += @as(f32, @floatFromInt(cp_count - 1)) * style.tracking_px;
+        if (style.family == .tabular_mono) {
+            return delta + style.tabularCellWidth();
+        }
+        const phys_px = self.physicalPxHeight(style.px_height);
+        const lookup_key: GlyphKey = .{
+            .codepoint = cp,
+            .px_height = phys_px,
+            .weight = eff_weight,
+        };
+        if (self.lookup(lookup_key)) |entry| {
+            return delta + entry.advance * family_scale;
+        }
+        const logical_adv: f32 = if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, cp, phys_px)) |box|
+            box.advance / self.scale_factor
+        else if (symbolAdvanceEm(cp)) |em|
+            (em * @as(f32, @floatFromInt(phys_px))) / self.scale_factor
+        else
+            (ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(phys_px))) / self.scale_factor;
+        return delta + logical_adv * family_scale;
+    }
+
+    /// Measures UTF-8 text width under a complete `TextStyle` (`family`, `weight`, `px_height`, `tracking_px`).
+    pub fn measureTextStyled(self: *const GlyphAtlas, text: []const u8, style: TextStyle) f32 {
+        if (text.len == 0) return 0.0;
+        var total: f32 = 0.0;
+        var prev_cp: ?u21 = null;
+        var i: usize = 0;
+        while (i < text.len) {
+            const step = decodeOneUtf8(text[i..]);
+            total += self.measureCodepointStep(prev_cp, step.cp, style);
+            prev_cp = step.cp;
+            i += step.len;
         }
         return @max(0.0, total);
     }
@@ -520,10 +532,7 @@ pub const GlyphAtlas = struct {
         clip_rect: ?[4]f32,
     ) !void {
         theme.assertValidColor(style.color);
-        const eff_weight: ttf.FontWeight = if (style.family == .display_serif and style.weight == .regular)
-            .medium
-        else
-            style.weight;
+        const eff_weight = effectiveWeight(style);
         const face_opt = self.facePtr(eff_weight);
         const inv_scale = 1.0 / self.scale_factor;
         const mono_adv = style.tabularCellWidth();
@@ -546,7 +555,8 @@ pub const GlyphAtlas = struct {
                 }
             }
             const g = try self.getOrRasterizeCodepointWeighted(step.cp, style.px_height, eff_weight);
-            const quad_w = @as(f32, @floatFromInt(g.width)) * inv_scale;
+            const raw_quad_w = @as(f32, @floatFromInt(g.width)) * inv_scale;
+            const quad_w = if (style.family == .tabular_mono and raw_quad_w > mono_adv) mono_adv else raw_quad_w;
             const quad_h = @as(f32, @floatFromInt(g.height)) * inv_scale;
             const x_offset: f32 = if (style.family == .tabular_mono and mono_adv > quad_w)
                 (mono_adv - quad_w) * 0.5
@@ -741,4 +751,27 @@ test "glyph atlas supports 4 weights, 3 font families, letter tracking, external
         const gp = try atlas.getOrRasterizeCodepointWeighted(pcp, 16, .regular);
         try std.testing.expect(gp.atlas_x != g_qmark.atlas_x or gp.atlas_y != g_qmark.atlas_y);
     }
+}
+
+test "measureTextStyled matches emitted advance for display_serif, fractional scale, and tabular_mono bounds" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+    try ga.setScaleFactor(1.25);
+
+    const serif_style: TextStyle = .{ .family = .display_serif, .weight = .regular, .px_height = 20, .color = theme.DARK.text_primary };
+    const before_w = ga.measureTextStyled("Burin 120fps", serif_style);
+    var insts: [64]instance.Instance = @splat(.{});
+    var cnt: u32 = 0;
+    try ga.emitTextStyled(&insts, &cnt, "Burin 120fps", 0, 0, serif_style, null);
+    const after_w = ga.measureTextStyled("Burin 120fps", serif_style);
+    try std.testing.expectApproxEqAbs(before_w, after_w, 0.01);
+
+    // Wide glyphs in tabular_mono never exceed their cell width.
+    const mono_style: TextStyle = .{ .family = .tabular_mono, .weight = .regular, .px_height = 14, .color = theme.DARK.text_primary };
+    cnt = 0;
+    try ga.emitTextStyled(&insts, &cnt, "WW", 0, 0, mono_style, null);
+    try std.testing.expectEqual(@as(u32, 2), cnt);
+    try std.testing.expect(insts[0].rect[0] + insts[0].rect[2] <= insts[1].rect[0] + 0.01);
 }

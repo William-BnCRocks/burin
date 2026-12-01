@@ -256,10 +256,16 @@ pub const TextEdit = struct {
     }
 
     pub fn insert(self: *TextEdit, text: []const u8) error{BufferFull}!void {
+        const sel_len: usize = if (self.caret != self.anchor) blk: {
+            const b = self.selectionBounds();
+            break :blk b.hi - b.lo;
+        } else 0;
+        if (text.len > 0 and (@as(usize, self.len) - sel_len) + text.len > MAX_TEXT_BYTES) {
+            return error.BufferFull;
+        }
         self.deleteSelectionRaw();
         self.preferred_x = null;
         if (text.len == 0) return;
-        if (self.len + text.len > MAX_TEXT_BYTES) return error.BufferFull;
 
         const n: u32 = @intCast(text.len);
         const tail_len = self.len - self.caret;
@@ -294,6 +300,35 @@ pub const TextEdit = struct {
         }
         self.deleteSelectionRaw();
         self.preferred_x = null;
+        self.pushSnapshot();
+    }
+
+    /// Deletes only the active selection (no-op if no selection) and records an undo snapshot.
+    pub fn deleteSelection(self: *TextEdit) void {
+        if (!self.hasSelection()) return;
+        self.preferred_x = null;
+        self.deleteSelectionRaw();
+        self.pushSnapshot();
+    }
+
+    /// Deletes the active selection or the next full UTF-8 codepoint after the caret.
+    pub fn deleteForward(self: *TextEdit) void {
+        self.preferred_x = null;
+        if (self.hasSelection()) {
+            self.deleteSelectionRaw();
+            self.pushSnapshot();
+            return;
+        }
+        if (self.caret >= self.len) return;
+        const step_len: u32 = @intCast(std.unicode.utf8ByteSequenceLength(self.buf[self.caret]) catch 1);
+        const next_cp: u32 = @min(self.len, self.caret + step_len);
+        const del_len = next_cp - self.caret;
+        const tail_len = self.len - next_cp;
+        if (tail_len > 0) {
+            std.mem.copyForwards(u8, self.buf[self.caret..][0..tail_len], self.buf[next_cp..][0..tail_len]);
+        }
+        self.len -= del_len;
+        self.anchor = self.caret;
         self.pushSnapshot();
     }
 
@@ -668,4 +703,24 @@ test "text edit supports multi-line soft-wrap, Up/Down preferred column preserva
     const cg = ed.caretGeometry(&block);
     try std.testing.expectEqual(@as(u32, 0), cg.line_index);
     try std.testing.expect(cg.x > 50.0);
+}
+
+test "text edit deleteForward handles UTF-8 codepoints and end-of-buffer cleanly" {
+    const gpa = std.testing.allocator;
+    const ed = try gpa.create(TextEdit);
+    defer gpa.destroy(ed);
+    ed.init();
+
+    try ed.insert("ab日本語");
+    ed.moveDocHome(false);
+    ed.deleteForward();
+    try std.testing.expectEqualStrings("b日本語", ed.slice());
+    ed.moveRight(false);
+    ed.deleteForward();
+    try std.testing.expectEqualStrings("b本語", ed.slice());
+    ed.moveDocEnd(false);
+    ed.deleteForward();
+    try std.testing.expectEqualStrings("b本語", ed.slice());
+    try std.testing.expect(ed.undo());
+    try std.testing.expectEqualStrings("b日本語", ed.slice());
 }

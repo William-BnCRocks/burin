@@ -395,6 +395,8 @@ pub const DrawBuilder = struct {
             var best_end: usize = pos;
             var scan: usize = pos;
             var last_word_end: usize = pos;
+            var run_w: f32 = 0.0;
+            var prev_cp: ?u21 = null;
             while (scan < text.len) {
                 if (text[scan] == '\n') {
                     best_end = scan;
@@ -402,13 +404,14 @@ pub const DrawBuilder = struct {
                 }
                 const step = atlas_mod.decodeOneUtf8(text[scan..]);
                 const next_scan = scan + step.len;
-                const cand_w = self.atlas.measureTextStyled(text[pos..next_scan], style);
-                if (cand_w > max_w and next_scan > pos + step.len) {
+                run_w += self.atlas.measureCodepointStep(prev_cp, step.cp, style);
+                if (run_w > max_w and next_scan > pos + step.len) {
                     best_end = if (last_word_end > pos) last_word_end else scan;
                     break;
                 }
                 best_end = next_scan;
                 if (text[scan] == ' ') last_word_end = scan;
+                prev_cp = step.cp;
                 scan = next_scan;
             }
             const line_slice = std.mem.trimEnd(u8, text[pos..best_end], " ");
