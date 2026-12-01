@@ -87,9 +87,7 @@ pub const GlyphAtlas = struct {
     symbol_font: vector_font.VectorFont = .{},
 
     pub fn reset(self: *GlyphAtlas) void {
-        self.generation = 1;
         self.clearShelf();
-        last_active_atlas = self;
         self.scale_factor = 1.0;
         self.kerning_enabled = true;
         self.stem_darkening_enabled = true;
@@ -184,6 +182,7 @@ pub const GlyphAtlas = struct {
         pixels_r8: []const u8,
         stride: u32,
     ) error{ InvalidGlyphParams, AtlasEntriesFull, AtlasPixelsFull }!*const GlyphEntry {
+        last_active_atlas = self;
         if (logical_px_height < 6 or width == 0 or height == 0 or width > 256 or height > 256) {
             return error.InvalidGlyphParams;
         }
@@ -193,7 +192,6 @@ pub const GlyphAtlas = struct {
         const needed = std.math.add(usize, row_bytes, @as(usize, width)) catch return error.InvalidGlyphParams;
         if (pixels_r8.len < needed) return error.InvalidGlyphParams;
 
-        last_active_atlas = self;
         const phys_px = self.physicalPxHeight(logical_px_height);
         const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
 
