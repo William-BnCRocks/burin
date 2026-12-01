@@ -4,11 +4,33 @@ set -eu
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-# Run Burin's standalone mechanical audit target (unit/DST/chaos-oracle tests + Win32 C11 check)
+# 1. Reject tracked build cache or vendored package directories.
+bad_tracked="$(git ls-files -- .zig-cache zig-out zig-pkg | head -n 1 || true)"
+if [ -n "$bad_tracked" ]; then
+  echo "pre-push: tracked cache/package artifact found: $bad_tracked" >&2
+  exit 1
+fi
+
+# 2. Verify Zig formatting on modified/branch Zig files, full audit suite, and freestanding WASM build.
 zig_bin="${ZIG_BIN:-zig}"
-if [ -f "build.zig" ] && command -v "$zig_bin" >/dev/null 2>&1; then
-  "$zig_bin" build audit -j2 --summary all
-else
+if ! command -v "$zig_bin" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
   exit 1
+fi
+
+base_ref="$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)"
+changed_zig="$( { git diff --name-only --diff-filter=ACMR "$base_ref"...HEAD -- '*.zig'; git diff --name-only --diff-filter=ACMR HEAD -- '*.zig'; } 2>/dev/null | sort -u || true)"
+if [ -n "$changed_zig" ]; then
+  # shellcheck disable=SC2086
+  "$zig_bin" fmt --check $changed_zig
+fi
+
+if [ -f "build.zig" ]; then
+  "$zig_bin" build audit -j2 --summary all
+  "$zig_bin" build wasm
+fi
+
+# 3. Run cross-layer Zig <-> WASM <-> JS contract & parity test when present.
+if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
+  node tests/web_parity.mjs
 fi
