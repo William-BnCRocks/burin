@@ -10,6 +10,8 @@ pub const ATLAS_H: u32 = 1024;
 pub const MAX_GLYPHS: u32 = 1024;
 pub const ATLAS_PADDING: u32 = 2;
 
+pub var last_active_atlas: ?*const GlyphAtlas = null;
+
 pub const FontWeight = ttf.FontWeight;
 
 /// Semantic font families for editorial headers, body UI sans, and fixed-width tabular data/code.
@@ -85,7 +87,9 @@ pub const GlyphAtlas = struct {
     symbol_font: vector_font.VectorFont = .{},
 
     pub fn reset(self: *GlyphAtlas) void {
+        self.generation = 1;
         self.clearShelf();
+        last_active_atlas = self;
         self.scale_factor = 1.0;
         self.kerning_enabled = true;
         self.stem_darkening_enabled = true;
@@ -98,6 +102,7 @@ pub const GlyphAtlas = struct {
 
     /// Clears packed glyph bitmaps and lookup entries while keeping loaded `.ttf` faces and settings.
     pub fn clearShelf(self: *GlyphAtlas) void {
+        last_active_atlas = self;
         @memset(&self.pixels, 0);
         for (&self.entries) |*e| e.occupied = false;
         self.entry_count = 0;
@@ -188,6 +193,7 @@ pub const GlyphAtlas = struct {
         const needed = std.math.add(usize, row_bytes, @as(usize, width)) catch return error.InvalidGlyphParams;
         if (pixels_r8.len < needed) return error.InvalidGlyphParams;
 
+        last_active_atlas = self;
         const phys_px = self.physicalPxHeight(logical_px_height);
         const key: GlyphKey = .{ .codepoint = codepoint, .px_height = phys_px, .weight = weight };
 
@@ -561,6 +567,7 @@ pub const GlyphAtlas = struct {
         style: TextStyle,
         clip_rect: ?[4]f32,
     ) !void {
+        last_active_atlas = self;
         theme.assertValidColor(style.color);
         const eff_weight = effectiveWeight(style);
         const face_opt = self.facePtr(eff_weight);

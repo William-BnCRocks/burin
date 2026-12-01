@@ -218,8 +218,8 @@ pub const TextEdit = struct {
     /// Commits a finalized IME composition string (`WM_IME_COMPOSITION` / `GCS_RESULTSTR`)
     /// into the text buffer (replacing any active selection) and clears the preedit state.
     pub fn commitComposition(self: *TextEdit, result: []const u8) error{BufferFull}!void {
+        defer self.ime_comp_len = 0;
         try self.insert(result);
-        self.ime_comp_len = 0;
     }
 
     fn pushSnapshot(self: *TextEdit) void {
@@ -772,7 +772,7 @@ test "text edit deleteForward handles UTF-8 codepoints and end-of-buffer cleanly
     try std.testing.expectEqualStrings("ab", ed.slice());
 }
 
-test "text edit insert empty over selection pushes undo snapshot and commitComposition preserves preedit on BufferFull" {
+test "text edit insert empty over selection pushes undo snapshot and commitComposition clears preedit on BufferFull" {
     const gpa = std.testing.allocator;
     const ed = try gpa.create(TextEdit);
     defer gpa.destroy(ed);
@@ -789,5 +789,5 @@ test "text edit insert empty over selection pushes undo snapshot and commitCompo
     try ed.insert(&filler);
     try ed.setComposition("preedit");
     try std.testing.expectError(error.BufferFull, ed.commitComposition("overflow"));
-    try std.testing.expectEqualStrings("preedit", ed.compositionSlice());
+    try std.testing.expectEqualStrings("", ed.compositionSlice());
 }

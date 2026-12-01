@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const instance = @import("instance.zig");
 const theme = @import("theme.zig");
+const atlas_mod = @import("atlas.zig");
 
 /// Exports a Burin `Instance` draw list into a self-contained, scalable SVG document.
 /// Useful for lightweight repo previews, vector inspection, and headless CI diffs.
@@ -11,6 +12,17 @@ pub fn writeSvg(
     height: u32,
     clear_color: theme.Color,
     instances: []const instance.Instance,
+) !void {
+    return writeSvgWithAtlas(writer, width, height, clear_color, instances, atlas_mod.last_active_atlas);
+}
+
+pub fn writeSvgWithAtlas(
+    writer: anytype,
+    width: u32,
+    height: u32,
+    clear_color: theme.Color,
+    instances: []const instance.Instance,
+    atlas_opt: ?*const atlas_mod.GlyphAtlas,
 ) !void {
     assert(width > 0 and height > 0);
     theme.assertValidColor(clear_color);
@@ -33,6 +45,14 @@ pub fn writeSvg(
                 .{ idx, c0, inst.fill_rgba[3], c1, inst.border_rgba[3] },
             );
         }
+        if (k == .glow and inst.clipEnabled()) {
+            const cw = @max(0.0, inst.clip_rect[2]);
+            const ch = @max(0.0, inst.clip_rect[3]);
+            try writer.print(
+                "  <clipPath id=\"c{d}\"><rect x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\"/></clipPath>\n",
+                .{ idx, inst.clip_rect[0], inst.clip_rect[1], cw, ch },
+            );
+        }
     }
     try writer.writeAll("</defs>\n");
 
@@ -43,15 +63,30 @@ pub fn writeSvg(
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         switch (k) {
             .glow => {
+                if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0 or inst.fill_rgba[3] <= 0.001) continue;
+                if (inst.clipEnabled()) {
+                    const cx0 = @max(inst.rect[0], inst.clip_rect[0]);
+                    const cy0 = @max(inst.rect[1], inst.clip_rect[1]);
+                    const cx1 = @min(inst.rect[0] + inst.rect[2], inst.clip_rect[0] + inst.clip_rect[2]);
+                    const cy1 = @min(inst.rect[1] + inst.rect[3], inst.clip_rect[1] + inst.clip_rect[3]);
+                    if (cx1 <= cx0 or cy1 <= cy0) continue;
+                }
                 const cx = inst.rect[0] + inst.rect[2] * 0.5;
                 const cy = inst.rect[1] + inst.rect[3] * 0.5;
                 const rx = inst.rect[2] * 0.35;
                 const ry = inst.rect[3] * 0.35;
                 const c = colorHex(inst.fill_rgba);
-                try writer.print(
-                    "<ellipse cx=\"{d:.1}\" cy=\"{d:.1}\" rx=\"{d:.1}\" ry=\"{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" filter=\"url(#b-glow)\"/>\n",
-                    .{ cx, cy, rx, ry, c, inst.fill_rgba[3] * 0.65 },
-                );
+                if (inst.clipEnabled()) {
+                    try writer.print(
+                        "<ellipse cx=\"{d:.1}\" cy=\"{d:.1}\" rx=\"{d:.1}\" ry=\"{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" filter=\"url(#b-glow)\" clip-path=\"url(#c{d})\"/>\n",
+                        .{ cx, cy, rx, ry, c, inst.fill_rgba[3] * 0.65, idx },
+                    );
+                } else {
+                    try writer.print(
+                        "<ellipse cx=\"{d:.1}\" cy=\"{d:.1}\" rx=\"{d:.1}\" ry=\"{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" filter=\"url(#b-glow)\"/>\n",
+                        .{ cx, cy, rx, ry, c, inst.fill_rgba[3] * 0.65 },
+                    );
+                }
             },
             .rect, .backdrop_blur, .image => {
                 if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) continue;
@@ -129,6 +164,21 @@ pub fn writeSvg(
                     gh = cy1 - cy0;
                 }
                 const c = colorHex(inst.fill_rgba);
+                const u0_f = inst.radii[0];
+                const v0_f = inst.radii[1];
+                const u1_f = inst.radii[2];
+                const v1_f = inst.radii[3];
+                if (atlas_opt != null and u1_f > u0_f and v1_f > v0_f and u0_f >= 0.0 and v0_f >= 0.0) {
+                    const ga = atlas_opt.?;
+                    const u_start: u32 = @intFromFloat(@floor(u0_f));
+                    const v_start: u32 = @intFromFloat(@floor(v0_f));
+                    const u_end: u32 = @min(atlas_mod.ATLAS_W, @as(u32, @intFromFloat(@ceil(u1_f))));
+                    const v_end: u32 = @min(atlas_mod.ATLAS_H, @as(u32, @intFromFloat(@ceil(v1_f))));
+                    if (u_end > u_start and v_end > v_start) {
+                        const emitted = try writeAtlasGlyphPath(writer, inst, ga, u_start, v_start, u_end, v_end, c);
+                        if (emitted) continue;
+                    }
+                }
                 try writer.print(
                     "<rect data-kind=\"glyph\" x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\" rx=\"1.2\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/>\n",
                     .{ gx, gy, gw, gh, c, inst.fill_rgba[3] * 0.85 },
@@ -138,6 +188,137 @@ pub fn writeSvg(
     }
 
     try writer.writeAll("</svg>\n");
+}
+
+const ActiveGlyphRun = struct {
+    tx0: u32 = 0,
+    tx1: u32 = 0,
+    ty0: u32 = 0,
+    ty1: u32 = 0,
+    matched: bool = false,
+};
+
+fn emitClippedGlyphRun(
+    writer: anytype,
+    inst: *const instance.Instance,
+    uw: f32,
+    vh: f32,
+    run: ActiveGlyphRun,
+    opened: *bool,
+    color_hex: [6]u8,
+) !void {
+    var rx0 = inst.rect[0] + (@as(f32, @floatFromInt(run.tx0)) / uw) * inst.rect[2];
+    var rx1 = inst.rect[0] + (@as(f32, @floatFromInt(run.tx1)) / uw) * inst.rect[2];
+    var ry0 = inst.rect[1] + (@as(f32, @floatFromInt(run.ty0)) / vh) * inst.rect[3];
+    var ry1 = inst.rect[1] + (@as(f32, @floatFromInt(run.ty1)) / vh) * inst.rect[3];
+    if (inst.clipEnabled()) {
+        rx0 = @max(rx0, inst.clip_rect[0]);
+        ry0 = @max(ry0, inst.clip_rect[1]);
+        rx1 = @min(rx1, inst.clip_rect[0] + inst.clip_rect[2]);
+        ry1 = @min(ry1, inst.clip_rect[1] + inst.clip_rect[3]);
+    }
+    if (rx1 <= rx0 or ry1 <= ry0) return;
+    if (!opened.*) {
+        try writer.print(
+            "<path data-kind=\"glyph\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" d=\"",
+            .{ color_hex, inst.fill_rgba[3] },
+        );
+        opened.* = true;
+    }
+    try writer.print(
+        "M{d:.1} {d:.1}h{d:.1}v{d:.1}h-{d:.1}z",
+        .{ rx0, ry0, rx1 - rx0, ry1 - ry0, rx1 - rx0 },
+    );
+}
+
+fn writeAtlasGlyphPath(
+    writer: anytype,
+    inst: *const instance.Instance,
+    ga: *const atlas_mod.GlyphAtlas,
+    u_start: u32,
+    v_start: u32,
+    u_end: u32,
+    v_end: u32,
+    color_hex: [6]u8,
+) !bool {
+    const gw_tex = u_end - u_start;
+    const gh_tex = v_end - v_start;
+    const uw: f32 = @floatFromInt(gw_tex);
+    const vh: f32 = @floatFromInt(gh_tex);
+
+    var active: [16]ActiveGlyphRun = @splat(.{});
+    var active_len: usize = 0;
+    var opened = false;
+
+    var ty: u32 = 0;
+    while (ty < gh_tex) : (ty += 1) {
+        for (active[0..active_len]) |*ar| ar.matched = false;
+        var next_runs: [16]ActiveGlyphRun = @splat(.{});
+        var next_len: usize = 0;
+
+        const row_base: usize = @as(usize, v_start + ty) * @as(usize, atlas_mod.ATLAS_W) + @as(usize, u_start);
+        var tx: u32 = 0;
+        while (tx < gw_tex) {
+            while (tx < gw_tex and ga.pixels[row_base + tx] < 48) : (tx += 1) {}
+            if (tx >= gw_tex) break;
+            const tx0 = tx;
+            while (tx < gw_tex and ga.pixels[row_base + tx] >= 48) : (tx += 1) {}
+            const tx1 = tx;
+
+            var extended = false;
+            for (active[0..active_len]) |*ar| {
+                if (!ar.matched and ar.tx0 == tx0 and ar.tx1 == tx1 and ar.ty1 == ty) {
+                    ar.matched = true;
+                    if (next_len < next_runs.len) {
+                        next_runs[next_len] = .{
+                            .tx0 = tx0,
+                            .tx1 = tx1,
+                            .ty0 = ar.ty0,
+                            .ty1 = ty + 1,
+                        };
+                        next_len += 1;
+                        extended = true;
+                    }
+                    break;
+                }
+            }
+            if (!extended) {
+                if (next_len < next_runs.len) {
+                    next_runs[next_len] = .{
+                        .tx0 = tx0,
+                        .tx1 = tx1,
+                        .ty0 = ty,
+                        .ty1 = ty + 1,
+                    };
+                    next_len += 1;
+                } else {
+                    try emitClippedGlyphRun(writer, inst, uw, vh, .{
+                        .tx0 = tx0,
+                        .tx1 = tx1,
+                        .ty0 = ty,
+                        .ty1 = ty + 1,
+                    }, &opened, color_hex);
+                }
+            }
+        }
+
+        for (active[0..active_len]) |ar| {
+            if (!ar.matched) {
+                try emitClippedGlyphRun(writer, inst, uw, vh, ar, &opened, color_hex);
+            }
+        }
+        active = next_runs;
+        active_len = next_len;
+    }
+
+    for (active[0..active_len]) |ar| {
+        try emitClippedGlyphRun(writer, inst, uw, vh, ar, &opened, color_hex);
+    }
+
+    if (opened) {
+        try writer.writeAll("\"/>\n");
+    }
+    return opened;
 }
 
 fn colorHex(c: theme.Color) [6]u8 {
@@ -170,18 +351,51 @@ test "svg exporter produces valid vector svg from instance list" {
     try std.testing.expect(std.mem.endsWith(u8, s, "</svg>\n"));
 }
 
-test "svg exporter emits visible glyph geometry for atlas-rendered text instances" {
-    var out_buf: [2048]u8 = undefined;
-    var fbs = std.Io.Writer.fixed(&out_buf);
-    const insts = [_]instance.Instance{
-        .{
-            .rect = .{ 24, 36, 9, 14 },
-            .clip_rect = .{ 20, 30, 100, 40 },
-            .fill_rgba = theme.DARK.accent,
-            .kind = @backingInt(instance.Kind.glyph),
-            .flags = instance.Instance.FLAG_CLIP_ENABLED,
-        },
+test "svg exporter emits distinct atlas coverage glyph paths and clips glow ellipses" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.* = .{};
+    ga.reset();
+
+    var solid_bmp: [64]u8 = @splat(255);
+    var ring_bmp: [64]u8 = @splat(255);
+    var y: usize = 1;
+    while (y < 7) : (y += 1) {
+        var x: usize = 1;
+        while (x < 7) : (x += 1) {
+            ring_bmp[y * 8 + x] = 0;
+        }
+    }
+
+    _ = try ga.uploadGlyphR8('A', 8, .regular, 8, 8, 8.0, &solid_bmp, 8);
+    var insts_a: [2]instance.Instance = @splat(.{});
+    var len_a: u32 = 0;
+    try ga.emitText(&insts_a, &len_a, "A", 24, 36, 8, theme.DARK.accent, .{ 20, 30, 100, 40 });
+    insts_a[len_a] = .{
+        .rect = .{ 10, 10, 40, 40 },
+        .clip_rect = .{ 15, 15, 20, 20 },
+        .fill_rgba = theme.DARK.accent,
+        .kind = @backingInt(instance.Kind.glow),
+        .flags = instance.Instance.FLAG_CLIP_ENABLED,
     };
-    try writeSvg(&fbs, 160, 80, theme.DARK.bg, &insts);
-    try std.testing.expect(std.mem.indexOf(u8, fbs.buffered(), "data-kind=\"glyph\"") != null);
+    len_a += 1;
+
+    var buf_a: [2048]u8 = undefined;
+    var w_a = std.Io.Writer.fixed(&buf_a);
+    try writeSvg(&w_a, 160, 80, theme.DARK.bg, insts_a[0..len_a]);
+
+    _ = try ga.uploadGlyphR8('A', 8, .regular, 8, 8, 8.0, &ring_bmp, 8);
+    var insts_b: [2]instance.Instance = @splat(.{});
+    var len_b: u32 = 0;
+    try ga.emitText(&insts_b, &len_b, "A", 24, 36, 8, theme.DARK.accent, .{ 20, 30, 100, 40 });
+
+    var buf_b: [2048]u8 = undefined;
+    var w_b = std.Io.Writer.fixed(&buf_b);
+    try writeSvg(&w_b, 160, 80, theme.DARK.bg, insts_b[0..len_b]);
+
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "<path data-kind=\"glyph\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "clip-path=\"url(#c1)\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_b.buffered(), "<path data-kind=\"glyph\"") != null);
+    try std.testing.expect(!std.mem.eql(u8, w_a.buffered(), w_b.buffered()));
 }

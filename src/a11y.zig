@@ -1,9 +1,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const layout = @import("layout.zig");
+const dom_patch = @import("etch_dom_patch.zig");
 
 pub const A11ySnapshotNode = struct {
     id: u32 = 0,
+    parent_id: u32 = 0,
     role: layout.Role = .container,
     focusable: bool = false,
     checked: bool = false,
@@ -16,7 +18,7 @@ pub const A11ySnapshotNode = struct {
     }
 
     pub fn eql(self: *const A11ySnapshotNode, other: *const A11ySnapshotNode) bool {
-        if (self.id != other.id or self.role != other.role or
+        if (self.id != other.id or self.parent_id != other.parent_id or self.role != other.role or
             self.focusable != other.focusable or self.checked != other.checked or
             self.label_len != other.label_len)
         {
@@ -48,8 +50,13 @@ pub const A11ySnapshot = struct {
         for (order) |idx| {
             const n = &arena.nodes[idx];
             if (!n.alive) continue;
+            const parent_id: u32 = if (n.parent_idx != layout.INVALID_INDEX and arena.nodes[n.parent_idx].alive)
+                arena.nodes[n.parent_idx].id
+            else
+                0;
             var sn: A11ySnapshotNode = .{
                 .id = n.id,
+                .parent_id = parent_id,
                 .role = n.style.role,
                 .focusable = n.style.focusable,
                 .checked = n.style.checked,
@@ -89,60 +96,50 @@ pub const A11ySnapshot = struct {
         return out;
     }
 
-    /// Writes a hidden, screen-reader and keyboard-focusable ARIA DOM mirror (`<div class="burin-aria-mirror">`)
-    /// with positioned `<button>`, `<input>`, and `role="..."` elements matching the canvas geometry.
-    pub fn writeAriaDomMirrorHtml(self: *const A11ySnapshot, focused_id: u32, writer: anytype) !void {
-        try writer.writeAll("<div class=\"burin-aria-mirror\" role=\"region\" aria-label=\"Application Canvas\" style=\"position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap\">");
-        var i: u32 = 0;
-        while (i < self.count) : (i += 1) {
-            const n = &self.nodes[i];
-            if (!n.focusable and n.label_len == 0 and n.role == .container) continue;
-            const r = n.rect;
-            const tabindex: i32 = if (n.focusable) 0 else -1;
-            const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
-            const lbl = n.labelSlice();
+    fn enclosingNavId(self: *const A11ySnapshot, start_node: *const A11ySnapshotNode) u32 {
+        var pid = start_node.parent_id;
+        var depth: u32 = 0;
+        while (pid != 0 and depth < layout.MAX_DEPTH) : (depth += 1) {
+            const p = self.findById(pid) orelse return 0;
+            if (p.role == .nav) return p.id;
+            pid = p.parent_id;
+        }
+        return 0;
+    }
 
-            switch (n.role) {
-                .button => {
+    fn writeMirrorLeafOrGroup(
+        n: *const A11ySnapshotNode,
+        focused_id: u32,
+        hrefs_opt: ?*const dom_patch.NodeHrefTable,
+        writer: anytype,
+    ) !void {
+        const r = n.rect;
+        const tabindex: i32 = if (n.focusable) 0 else -1;
+        const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
+        const lbl = n.labelSlice();
+
+        switch (n.role) {
+            .button => {
+                try writer.print(
+                    "<button type=\"button\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.writeAll("</button>");
+            },
+            .switch_ctrl => {
+                const checked_str = if (n.checked) "true" else "false";
+                try writer.print(
+                    "<div role=\"switch\" aria-checked=\"{s}\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ checked_str, n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.writeAll("</div>");
+            },
+            .text => {
+                if (n.focusable) {
                     try writer.print(
-                        "<button type=\"button\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
-                        .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
-                    );
-                    try writeHtmlEscaped(writer, lbl);
-                    try writer.writeAll("</button>");
-                },
-                .switch_ctrl => {
-                    const checked_str = if (n.checked) "true" else "false";
-                    try writer.print(
-                        "<div role=\"switch\" aria-checked=\"{s}\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
-                        .{ checked_str, n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
-                    );
-                    try writeHtmlEscaped(writer, lbl);
-                    try writer.writeAll("</div>");
-                },
-                .text => {
-                    if (n.focusable) {
-                        try writer.print(
-                            "<input type=\"text\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
-                            .{ n.id, tabindex, focused_attr },
-                        );
-                        try writeHtmlEscaped(writer, lbl);
-                        try writer.print(
-                            "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\"/>",
-                            .{ r[0], r[1], r[2], r[3] },
-                        );
-                    } else {
-                        try writer.print(
-                            "<div role=\"note\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
-                            .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
-                        );
-                        try writeHtmlEscaped(writer, lbl);
-                        try writer.writeAll("</div>");
-                    }
-                },
-                .input => {
-                    try writer.print(
-                        "<input type=\"text\" role=\"textbox\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+                        "<input type=\"text\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
                         .{ n.id, tabindex, focused_attr },
                     );
                     try writeHtmlEscaped(writer, lbl);
@@ -150,42 +147,108 @@ pub const A11ySnapshot = struct {
                         "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\"/>",
                         .{ r[0], r[1], r[2], r[3] },
                     );
-                },
-                .link => {
+                } else {
                     try writer.print(
-                        "<a role=\"link\" href=\"#\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
-                        .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
-                    );
-                    try writeHtmlEscaped(writer, lbl);
-                    try writer.writeAll("</a>");
-                },
-                .heading => {
-                    try writer.print(
-                        "<h2 role=\"heading\" aria-level=\"2\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
-                        .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
-                    );
-                    try writeHtmlEscaped(writer, lbl);
-                    try writer.writeAll("</h2>");
-                },
-                .nav => {
-                    try writer.print(
-                        "<nav role=\"navigation\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
-                        .{ n.id, tabindex, focused_attr },
-                    );
-                    try writeHtmlEscaped(writer, lbl);
-                    try writer.print(
-                        "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\"></nav>",
-                        .{ r[0], r[1], r[2], r[3] },
-                    );
-                },
-                else => {
-                    try writer.print(
-                        "<div role=\"group\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                        "<div role=\"note\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
                         .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
                     );
                     try writeHtmlEscaped(writer, lbl);
                     try writer.writeAll("</div>");
-                },
+                }
+            },
+            .input => {
+                try writer.print(
+                    "<input type=\"text\" role=\"textbox\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+                    .{ n.id, tabindex, focused_attr },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.print(
+                    "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\"/>",
+                    .{ r[0], r[1], r[2], r[3] },
+                );
+            },
+            .link => {
+                try writer.print(
+                    "<a role=\"link\" data-node-id=\"{d}\" tabindex=\"{d}\"{s}",
+                    .{ n.id, tabindex, focused_attr },
+                );
+                if (hrefs_opt) |ht| {
+                    if (ht.get(n.id)) |href| {
+                        try writer.writeAll(" href=\"");
+                        try writeHtmlEscaped(writer, href);
+                        try writer.writeByte('"');
+                    }
+                }
+                try writer.print(
+                    " style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ r[0], r[1], r[2], r[3] },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.writeAll("</a>");
+            },
+            .heading => {
+                try writer.print(
+                    "<h2 role=\"heading\" aria-level=\"2\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.writeAll("</h2>");
+            },
+            else => {
+                try writer.print(
+                    "<div role=\"group\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.writeAll("</div>");
+            },
+        }
+    }
+
+    /// Writes a hidden, screen-reader and keyboard-focusable ARIA DOM mirror (`<div class="burin-aria-mirror">`)
+    /// with positioned `<button>`, `<input>`, and `role="..."` elements matching the canvas geometry.
+    pub fn writeAriaDomMirrorHtml(self: *const A11ySnapshot, focused_id: u32, writer: anytype) !void {
+        return self.writeAriaDomMirrorHtmlWithHrefs(focused_id, null, writer);
+    }
+
+    pub fn writeAriaDomMirrorHtmlWithHrefs(
+        self: *const A11ySnapshot,
+        focused_id: u32,
+        hrefs_opt: ?*const dom_patch.NodeHrefTable,
+        writer: anytype,
+    ) !void {
+        try writer.writeAll("<div class=\"burin-aria-mirror\" role=\"region\" aria-label=\"Application Canvas\" style=\"position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap\">");
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            const n = &self.nodes[i];
+            if (!n.focusable and n.label_len == 0 and n.role == .container) continue;
+            if (n.role == .nav) {
+                const r = n.rect;
+                const tabindex: i32 = if (n.focusable) 0 else -1;
+                const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
+                const lbl = n.labelSlice();
+                try writer.print(
+                    "<nav role=\"navigation\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+                    .{ n.id, tabindex, focused_attr },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.print(
+                    "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ r[0], r[1], r[2], r[3] },
+                );
+                var j: u32 = 0;
+                while (j < self.count) : (j += 1) {
+                    const child = &self.nodes[j];
+                    if (child.role == .nav) continue;
+                    if (!child.focusable and child.label_len == 0 and child.role == .container) continue;
+                    if (self.enclosingNavId(child) == n.id) {
+                        try writeMirrorLeafOrGroup(child, focused_id, hrefs_opt, writer);
+                    }
+                }
+                try writer.writeAll("</nav>");
+            } else {
+                if (self.enclosingNavId(n) != 0) continue;
+                try writeMirrorLeafOrGroup(n, focused_id, hrefs_opt, writer);
             }
         }
         try writer.writeAll("</div>");
@@ -247,7 +310,7 @@ test "a11y snapshot detects added, updated, and removed nodes cleanly and emits 
     try std.testing.expectEqualStrings(long_lbl, n4.labelSlice());
 }
 
-test "a11y ARIA DOM mirror preserves input, link, heading, and navigation roles" {
+test "a11y ARIA DOM mirror preserves input, link, heading, and nested navigation roles" {
     const gpa = std.testing.allocator;
     const arena = try gpa.create(layout.LayoutArena);
     defer gpa.destroy(arena);
@@ -260,7 +323,7 @@ test "a11y ARIA DOM mirror preserves input, link, heading, and navigation roles"
     _ = try arena.upsertNode(2, 1, .{ .width = 180, .height = 36, .role = .nav }, "Main Nav");
     _ = try arena.upsertNode(3, 1, .{ .width = 180, .height = 28, .role = .heading }, "Settings");
     _ = try arena.upsertNode(4, 1, .{ .width = 180, .height = 32, .focusable = true, .role = .input }, "Search");
-    _ = try arena.upsertNode(5, 1, .{ .width = 120, .height = 20, .focusable = true, .role = .link }, "Docs");
+    _ = try arena.upsertNode(5, 2, .{ .width = 120, .height = 20, .focusable = true, .role = .link }, "Docs");
     arena.computeLayout(400, 300);
     snap.capture(arena);
 
@@ -268,8 +331,11 @@ test "a11y ARIA DOM mirror preserves input, link, heading, and navigation roles"
     var fbs = std.Io.Writer.fixed(&html_buf);
     try snap.writeAriaDomMirrorHtml(4, &fbs);
     const html = fbs.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, html, "<nav role=\"navigation\"") != null);
+    const nav_open = std.mem.indexOf(u8, html, "<nav role=\"navigation\"") orelse return error.TestUnexpectedResult;
+    const link_pos = std.mem.indexOf(u8, html, "<a role=\"link\" data-node-id=\"5\"") orelse return error.TestUnexpectedResult;
+    const nav_close = std.mem.indexOf(u8, html, "</nav>") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(nav_open < link_pos and link_pos < nav_close);
+    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"#\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<h2 role=\"heading\" aria-level=\"2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<input type=\"text\" role=\"textbox\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "<a role=\"link\" href=\"#\"") != null);
 }

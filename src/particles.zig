@@ -142,6 +142,7 @@ test "particle field spawns deterministic bursts, steps kinematics, and expires 
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
+    ga.* = .{};
     ga.reset();
 
     const dark = theme.resolve(true);
@@ -174,6 +175,7 @@ test "particle field halo glow instances carry centered non-zero rectangle bound
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
+    ga.* = .{};
     ga.reset();
 
     const dark = theme.resolve(true);
