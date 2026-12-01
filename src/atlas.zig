@@ -40,7 +40,7 @@ pub const TextStyle = struct {
 
 pub const GlyphKey = struct {
     codepoint: u21,
-    /// Physical rasterized pixel height in the atlas (`round(logical_px * scale_factor)`).
+    /// Logical CSS pixel height used as the lookup key (physical rasterized texel dimensions live on `GlyphEntry`).
     px_height: u16,
     weight: ttf.FontWeight = .regular,
 };
@@ -84,11 +84,14 @@ pub const GlyphAtlas = struct {
     weight_caches: [ttf.WEIGHT_COUNT - 1]ttf.BandedFontCache = @splat(.{}),
     symbol_font: vector_font.VectorFont = .{},
 
-    var next_reset_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+    var next_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+
+    fn nextGeneration() u32 {
+        const g = next_atlas_gen.fetchAdd(1, .monotonic);
+        return if (g == 0) next_atlas_gen.fetchAdd(1, .monotonic) else g;
+    }
 
     pub fn reset(self: *GlyphAtlas) void {
-        const g = next_reset_gen.fetchAdd(1, .monotonic);
-        self.generation = if (g == 0) 1 else g;
         self.clearShelf();
         self.scale_factor = 1.0;
         self.kerning_enabled = true;
@@ -108,8 +111,7 @@ pub const GlyphAtlas = struct {
         self.shelf_x = ATLAS_PADDING;
         self.shelf_y = ATLAS_PADDING;
         self.shelf_h = 0;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
     }
 
     /// Sets HiDPI scale factor (clamped to `[0.5, 4.0]`). Clears the packed shelf if the scale changes
@@ -207,8 +209,7 @@ pub const GlyphAtlas = struct {
                 if (e.width == width and e.height == height) {
                     copyR8Rect(&self.pixels, ATLAS_W, e.atlas_x, e.atlas_y, width, height, pixels_r8, stride);
                     e.advance = advance;
-                    self.generation +%= 1;
-                    if (self.generation == 0) self.generation = 1;
+                    self.generation = nextGeneration();
                     return e;
                 }
                 old_idx = i;
@@ -253,8 +254,7 @@ pub const GlyphAtlas = struct {
             .advance = advance,
         };
         self.entry_count += 1;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
         return &self.entries[idx];
     }
 
@@ -356,8 +356,7 @@ pub const GlyphAtlas = struct {
             .advance = logical_adv,
         };
         self.entry_count += 1;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
         return &self.entries[idx];
     }
 

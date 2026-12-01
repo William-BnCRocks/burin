@@ -201,7 +201,7 @@ pub fn rasterizeTiledDamageWithAtlases(
 
     const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed;
     if (damage.count == 0 and !force_full) return 0;
-    if (@abs(fb.scale_factor - 1.0) > 1e-4) {
+    if (@abs(fb.scale_factor - 1.0) > 1e-4 or (force_full and scratch_pixels != null)) {
         rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
         return grid.cols * grid.rows;
     }

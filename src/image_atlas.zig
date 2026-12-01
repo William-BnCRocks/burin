@@ -142,6 +142,13 @@ pub const ImageAtlas = struct {
     shelf_h: u32 = 0,
     generation: u32 = 1,
 
+    var next_img_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+
+    fn nextGeneration() u32 {
+        const g = next_img_atlas_gen.fetchAdd(1, .monotonic);
+        return if (g == 0) next_img_atlas_gen.fetchAdd(1, .monotonic) else g;
+    }
+
     pub fn reset(self: *ImageAtlas) void {
         @memset(&self.pixels, 0);
         for (&self.entries) |*e| e.occupied = false;
@@ -149,8 +156,7 @@ pub const ImageAtlas = struct {
         self.shelf_x = IMG_PADDING;
         self.shelf_y = IMG_PADDING;
         self.shelf_h = 0;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
     }
 
     pub fn lookupByHash(self: *const ImageAtlas, hash: u64) ?*const ImageEntry {
@@ -250,8 +256,7 @@ pub const ImageAtlas = struct {
             .h = height,
         };
         self.entry_count += 1;
-        self.generation +%= 1;
-        if (self.generation == 0) self.generation = 1;
+        self.generation = nextGeneration();
         return &self.entries[idx];
     }
 };
