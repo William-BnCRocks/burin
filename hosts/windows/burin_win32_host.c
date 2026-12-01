@@ -91,6 +91,10 @@ typedef BOOL (WINAPI *PFN_ImmReleaseContext)(HWND, HIMC);
 typedef LONG (WINAPI *PFN_ImmGetCompositionStringW)(HIMC, DWORD, LPVOID, DWORD);
 typedef BOOL (WINAPI *PFN_ImmSetCompositionWindow)(HIMC, LPCOMPOSITIONFORM);
 typedef BOOL (WINAPI *PFN_Shell_NotifyIconW)(DWORD, PNOTIFYICONDATAW);
+typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+
+#define BURIN_MAX_SURFACE_DIM 8192U
 
 typedef struct BurinWin32SurfaceSlot {
     int                    active;
@@ -107,6 +111,8 @@ typedef struct BurinWin32SurfaceSlot {
     uint32_t               acrylic_tint_abgr;
     int                    is_focused;
     int                    using_solid_fallback;
+    int                    in_frame_callback;
+    int                    pending_destroy;
 } BurinWin32SurfaceSlot;
 
 typedef struct BurinWin32TrayMenuSlot {
@@ -122,6 +128,8 @@ static BurinWin32Callbacks   g_callbacks;
 static void                 *g_user_data = NULL;
 static int                   g_has_custom_callbacks = 0;
 static int                   g_battery_saver_active = 0;
+static int                   g_run_active = 0;
+static int                   g_shutting_down = 0;
 static ATOM                  g_wndclass_atom = 0;
 
 /* Default standalone kernel/etch handles when running without custom callbacks */
@@ -159,6 +167,32 @@ static PFN_ImmSetCompositionWindow  g_pfn_ImmSetCompositionWindow = NULL;
 static HMODULE                      g_shell32_mod = NULL;
 static BOOL                         g_shell32_probed = FALSE;
 static PFN_Shell_NotifyIconW        g_pfn_Shell_NotifyIconW = NULL;
+
+static float burin_query_window_dpi_scale(HWND hwnd) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        PFN_GetDpiForWindow pfn =
+            (PFN_GetDpiForWindow)(void *)GetProcAddress(user32, "GetDpiForWindow");
+        if (pfn && hwnd) {
+            UINT dpi = pfn(hwnd);
+            if (dpi >= 48U && dpi <= 384U) {
+                return (float)dpi / 96.0f;
+            }
+        }
+    }
+    return 1.0f;
+}
+
+static void burin_enable_per_monitor_dpi_v2(void) {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (!user32) return;
+    PFN_SetProcessDpiAwarenessContext pfn =
+        (PFN_SetProcessDpiAwarenessContext)(void *)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+    if (pfn) {
+        /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 */
+        (void)pfn((HANDLE)(intptr_t)-4);
+    }
+}
 
 static void burin_ensure_imm32(void) {
     if (g_imm32_probed) return;
@@ -1045,9 +1079,6 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
                 } else if (wp == 'C' || wp == 'X') {
-                    if (g_clipboard_utf8_len > 0) {
-                        burin_win32_set_clipboard_utf8(hwnd, g_clipboard_utf8, g_clipboard_utf8_len);
-                    }
                     burin_forward_etch_input(surf_id, BURIN_INPUT_KEY_DOWN, mods, 0.0f, 0.0f, 0.0f, 0.0f, (uint32_t)wp, NULL, 0);
                     InvalidateRect(hwnd, NULL, FALSE);
                     return 0;
@@ -1101,33 +1132,55 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         }
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
+                    int handled_result = 0;
                     if ((lp & GCS_RESULTSTR) != 0) {
                         LONG res_bytes = g_pfn_ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0);
                         if (res_bytes > 0) {
-                            WCHAR wres[BURIN_IME_MAX_WCHARS];
-                            DWORD max_b = (DWORD)((BURIN_IME_MAX_WCHARS - 1) * sizeof(WCHAR));
-                            DWORD fetch_b = (DWORD)res_bytes < max_b ? (DWORD)res_bytes : max_b;
-                            LONG got_b = g_pfn_ImmGetCompositionStringW(himc, GCS_RESULTSTR, wres, fetch_b);
-                            if (got_b > 0) {
-                                size_t wlen = (size_t)got_b / sizeof(WCHAR);
-                                uint8_t res_utf8[BURIN_IME_MAX_UTF8];
-                                size_t u8_len = burin_utf16_slice_to_utf8(
-                                    wres,
-                                    wlen,
-                                    res_utf8,
-                                    sizeof(res_utf8)
-                                );
-                                if (u8_len > 0) {
-                                    burin_forward_etch_utf8_stream(surf_id, 0, res_utf8, u8_len);
-                                    burin_append_local_clipboard_cache(res_utf8, u8_len);
+                            WCHAR stack_wres[BURIN_IME_MAX_WCHARS];
+                            WCHAR *heap_wres = NULL;
+                            WCHAR *wres = stack_wres;
+                            DWORD fetch_b = (DWORD)res_bytes;
+                            if (fetch_b > (DWORD)(BURIN_IME_MAX_WCHARS * sizeof(WCHAR))) {
+                                heap_wres = (WCHAR *)malloc((size_t)fetch_b);
+                                if (heap_wres) {
+                                    wres = heap_wres;
+                                } else {
+                                    fetch_b = 0;
                                 }
                             }
+                            LONG got_b = fetch_b > 0
+                                ? g_pfn_ImmGetCompositionStringW(himc, GCS_RESULTSTR, wres, fetch_b)
+                                : 0;
+                            if (got_b > 0) {
+                                size_t wlen = (size_t)got_b / sizeof(WCHAR);
+                                size_t u8_cap = wlen * 4U + 1U;
+                                uint8_t stack_u8[BURIN_IME_MAX_UTF8];
+                                uint8_t *heap_u8 = NULL;
+                                uint8_t *res_utf8 = stack_u8;
+                                if (u8_cap > sizeof(stack_u8)) {
+                                    heap_u8 = (uint8_t *)malloc(u8_cap);
+                                    if (heap_u8) {
+                                        res_utf8 = heap_u8;
+                                    } else {
+                                        u8_cap = 0;
+                                    }
+                                }
+                                if (u8_cap > 0) {
+                                    size_t u8_len = burin_utf16_slice_to_utf8(wres, wlen, res_utf8, u8_cap);
+                                    if (u8_len > 0) {
+                                        burin_forward_etch_utf8_stream(surf_id, 0, res_utf8, u8_len);
+                                        handled_result = 1;
+                                    }
+                                }
+                                free(heap_u8);
+                            }
+                            free(heap_wres);
                         }
                         g_ime_comp_utf8_len = 0;
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
                     g_pfn_ImmReleaseContext(hwnd, himc);
-                    if ((lp & GCS_RESULTSTR) != 0) {
+                    if (handled_result) {
                         LPARAM filtered_lp = lp & ~(LPARAM)GCS_RESULTSTR;
                         if (filtered_lp == 0) return 0;
                         return DefWindowProcW(hwnd, msg, wp, filtered_lp);
@@ -1164,6 +1217,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);
             if (slot && slot->bgra && slot->width > 0 && slot->height > 0) {
+                slot->in_frame_callback = 1;
                 if (g_has_custom_callbacks && g_callbacks.on_frame) {
                     g_callbacks.on_frame(
                         g_user_data,
@@ -1187,20 +1241,26 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         g_clear_alpha
                     );
                 }
-                BITMAPINFO bmi;
-                memset(&bmi, 0, sizeof(bmi));
-                bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-                bmi.bmiHeader.biWidth       = (LONG)slot->width;
-                bmi.bmiHeader.biHeight      = -(LONG)slot->height; /* top-down premultiplied BGRA8 DIB */
-                bmi.bmiHeader.biPlanes      = 1;
-                bmi.bmiHeader.biBitCount    = 32;
-                bmi.bmiHeader.biCompression = BI_RGB;
-                StretchDIBits(
-                    hdc,
-                    0, 0, (int)slot->width, (int)slot->height,
-                    0, 0, (int)slot->width, (int)slot->height,
-                    slot->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
-                );
+                slot->in_frame_callback = 0;
+                if (slot->pending_destroy) {
+                    free(slot->bgra);
+                    memset(slot, 0, sizeof(*slot));
+                } else if (slot->bgra && slot->width > 0 && slot->height > 0) {
+                    BITMAPINFO bmi;
+                    memset(&bmi, 0, sizeof(bmi));
+                    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+                    bmi.bmiHeader.biWidth       = (LONG)slot->width;
+                    bmi.bmiHeader.biHeight      = -(LONG)slot->height; /* top-down premultiplied BGRA8 DIB */
+                    bmi.bmiHeader.biPlanes      = 1;
+                    bmi.bmiHeader.biBitCount    = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+                    StretchDIBits(
+                        hdc,
+                        0, 0, (int)slot->width, (int)slot->height,
+                        0, 0, (int)slot->width, (int)slot->height,
+                        slot->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
+                    );
+                }
             }
             EndPaint(hwnd, &ps);
             return 0;
@@ -1220,10 +1280,16 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_DESTROY:
             if (slot) {
-                free(slot->bgra);
-                memset(slot, 0, sizeof(*slot));
+                if (slot->in_frame_callback) {
+                    slot->pending_destroy = 1;
+                    slot->hwnd = NULL;
+                    slot->active = 0;
+                } else {
+                    free(slot->bgra);
+                    memset(slot, 0, sizeof(*slot));
+                }
             }
-            if (burin_active_surface_count() == 0) {
+            if (!g_shutting_down && burin_active_surface_count() == 0) {
                 burin_win32_tray_destroy();
                 PostQuitMessage(0);
             }
@@ -1265,6 +1331,7 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
 
     uint32_t w = (cfg && cfg->width > 0) ? cfg->width : 960U;
     uint32_t h = (cfg && cfg->height > 0) ? cfg->height : 540U;
+    if (w > BURIN_MAX_SURFACE_DIM || h > BURIN_MAX_SURFACE_DIM) return 0;
     uint8_t *bgra = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
     if (!bgra) return 0;
     memset(bgra, 0, (size_t)w * (size_t)h * 4);
@@ -1310,6 +1377,10 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
         return 0;
     }
     slot->hwnd = hwnd;
+    slot->scale = burin_query_window_dpi_scale(hwnd);
+    if (g_atlas && surface_id == 1U) {
+        (void)burin_atlas_set_scale_factor(g_atlas, slot->scale);
+    }
 
     g_battery_saver_active = burin_win32_is_battery_saver_active();
     burin_refresh_surface_backdrop(slot);
@@ -1343,7 +1414,14 @@ HWND burin_win32_get_surface_hwnd(uint32_t surface_id) {
 }
 
 int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) {
-    memset(g_surfaces, 0, sizeof(g_surfaces));
+    if (g_run_active) return 1;
+    uint32_t init_w = (cfg && cfg->width > 0) ? cfg->width : 960U;
+    uint32_t init_h = (cfg && cfg->height > 0) ? cfg->height : 540U;
+    if (init_w > BURIN_MAX_SURFACE_DIM || init_h > BURIN_MAX_SURFACE_DIM) return 1;
+
+    g_run_active = 1;
+    g_shutting_down = 0;
+    burin_enable_per_monitor_dpi_v2();
     memset(&g_callbacks, 0, sizeof(g_callbacks));
     if (cb) {
         g_callbacks = *cb;
@@ -1352,9 +1430,6 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         g_has_custom_callbacks = 0;
     }
     g_user_data = cfg ? cfg->user_data : NULL;
-
-    uint32_t init_w = (cfg && cfg->width > 0) ? cfg->width : 960U;
-    uint32_t init_h = (cfg && cfg->height > 0) ? cfg->height : 540U;
 
     if (!g_has_custom_callbacks || !g_callbacks.on_frame) {
         g_kernel = burin_kernel_create(init_w, init_h);
@@ -1373,14 +1448,17 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         (void)burin_win32_load_system_fonts(g_atlas);
     }
 
-    if (!burin_win32_create_surface_window(1U, cfg)) {
-        if (g_atlas) burin_atlas_destroy(g_atlas);
-        if (g_etch) burin_etch_destroy(g_etch);
-        if (g_kernel) burin_kernel_destroy(g_kernel);
-        g_atlas = NULL;
-        g_etch = NULL;
-        g_kernel = NULL;
-        return 1;
+    if (burin_find_surface_by_id(1U) == NULL) {
+        if (!burin_win32_create_surface_window(1U, cfg)) {
+            if (g_atlas) burin_atlas_destroy(g_atlas);
+            if (g_etch) burin_etch_destroy(g_etch);
+            if (g_kernel) burin_kernel_destroy(g_kernel);
+            g_atlas = NULL;
+            g_etch = NULL;
+            g_kernel = NULL;
+            g_run_active = 0;
+            return 1;
+        }
     }
     burin_win32_show_surface_window(1U, 1);
 
@@ -1390,23 +1468,34 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         DispatchMessageW(&msg);
     }
 
+    g_shutting_down = 1;
     burin_win32_tray_destroy();
     for (size_t i = 0; i < BURIN_WIN32_MAX_SURFACES; ++i) {
-        if (g_surfaces[i].active) {
-            free(g_surfaces[i].bgra);
-            memset(&g_surfaces[i], 0, sizeof(g_surfaces[i]));
+        if (g_surfaces[i].hwnd) {
+            DestroyWindow(g_surfaces[i].hwnd);
         }
+        if (g_surfaces[i].bgra) {
+            free(g_surfaces[i].bgra);
+        }
+        memset(&g_surfaces[i], 0, sizeof(g_surfaces[i]));
     }
     if (g_imm32_mod) {
         FreeLibrary(g_imm32_mod);
         g_imm32_mod = NULL;
         g_imm32_probed = FALSE;
+        g_pfn_ImmGetContext = NULL;
+        g_pfn_ImmReleaseContext = NULL;
+        g_pfn_ImmGetCompositionStringW = NULL;
+        g_pfn_ImmSetCompositionWindow = NULL;
     }
     if (g_shell32_mod) {
         FreeLibrary(g_shell32_mod);
         g_shell32_mod = NULL;
         g_shell32_probed = FALSE;
+        g_pfn_Shell_NotifyIconW = NULL;
     }
+    g_run_active = 0;
+    g_shutting_down = 0;
     if (g_atlas) {
         burin_atlas_destroy(g_atlas);
         g_atlas = NULL;
