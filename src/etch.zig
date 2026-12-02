@@ -935,6 +935,7 @@ pub const EtchCompositor = struct {
                     },
                     .toggle => {
                         node.style.checked = !node.style.checked;
+                        node.style.toggled = true;
                         self.kernel.layout_dirty = true;
                     },
                     .focus => {
@@ -1770,6 +1771,8 @@ pub const EtchCompositor = struct {
                             if (node.style.role == .button) {
                                 if (node.style.checked) {
                                     try writer.writeAll(" aria-pressed=\"true\"");
+                                } else if (node.style.toggled) {
+                                    try writer.writeAll(" aria-pressed=\"false\"");
                                 }
                             } else if (node.style.role == .switch_ctrl) {
                                 try writer.print(" role=\"switch\" aria-checked=\"{s}\"", .{if (node.style.checked) "true" else "false"});
@@ -2909,6 +2912,11 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     btn_cmd.finalize();
     _ = try comp.dispatch(&btn_cmd);
 
+    var cmd_btn = makeUpsertSwitch(9, 108, 100, "Run");
+    cmd_btn.payload.upsert_node.role = @backingInt(layout.Role.button);
+    cmd_btn.finalize();
+    _ = try comp.dispatch(&cmd_btn);
+
     var w2 = std.Io.Writer.fixed(&html_buf);
     try comp.writeSemanticHtml(&w2, "Burin Web Studio");
     const html2 = w2.buffered();
@@ -2917,6 +2925,23 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     try std.testing.expect(std.mem.indexOf(u8, html2, "role=\"tab\" aria-selected=\"true\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html2, "data-role=\"button\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html2, "aria-pressed=\"true\">Pin</button>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html2, ">Run</button>") != null);
+
+    // Toggling button 107 to unchecked preserves aria-pressed="false" while command button 108 omits aria-pressed.
+    var unpin_cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 10 },
+        .payload = .{ .invoke_node = .{
+            .node_id = 107,
+            .action = @backingInt(protocol.ActionKind.toggle),
+        } },
+    };
+    unpin_cmd.finalize();
+    _ = try comp.dispatch(&unpin_cmd);
+    var w3 = std.Io.Writer.fixed(&html_buf);
+    try comp.writeSemanticHtml(&w3, "Burin Web Studio");
+    const html3 = w3.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html3, "aria-pressed=\"false\">Pin</button>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html3, "aria-pressed=\"false\">Run</button>") == null);
     try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/docs/quickstart\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<canvas data-node-id=\"103\" data-burin-island-id=\"103\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<script type=\"module\" src=\"/hosts/web/burin_dom.mjs\"></script>") != null);
