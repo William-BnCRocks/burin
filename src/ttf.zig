@@ -363,15 +363,15 @@ pub const TtfFace = struct {
                 &g_xmax,
                 &g_ymax,
                 0,
-            ) catch |err| switch (err) {
-                error.GlyphComplexityExceeded, error.CurveBufferFull => {
-                    if (gi >= font_data.GLYPH_COUNT) {
-                        temp_curve_count = @as(u32, curve_start);
-                        continue;
-                    }
-                    return if (err == error.CurveBufferFull) error.CurveBufferFull else error.InvalidTableBounds;
-                },
-                else => |e| return e,
+            ) catch |err| {
+                if (gi >= font_data.GLYPH_COUNT) {
+                    temp_curve_count = @as(u32, curve_start);
+                    continue;
+                }
+                return switch (err) {
+                    error.GlyphComplexityExceeded => error.InvalidTableBounds,
+                    else => |e| e,
+                };
             };
 
             const added = temp_curve_count - @as(u32, curve_start);
@@ -656,7 +656,6 @@ fn extractGlyphCurves(
     out_ymax: *i16,
     depth: u8,
 ) ExtractError!void {
-    if (depth >= 4) return error.GlyphComplexityExceeded;
     const span = glyphLocaSpan(loca, glyf.len, long_loca, num_glyphs, gid) orelse return error.InvalidTableBounds;
     if (span.len == 0) return;
     if (span.len < 10) return error.InvalidTableBounds;
@@ -682,6 +681,7 @@ fn extractGlyphCurves(
 
     // Compound glyph (bounded depth up to 4 levels, with 2x2 F2Dot14 transform matrix).
     if (num_contours < 0) {
+        if (depth >= 4) return;
         var pos: usize = 10;
         var comp_idx: usize = 0;
         while (comp_idx < MAX_COMPOUND_COMPONENTS) : (comp_idx += 1) {
@@ -724,7 +724,11 @@ fn extractGlyphCurves(
             }
             if (pos > g.len) return error.InvalidTableBounds;
 
-            if (!args_are_xy or comp_gid >= num_glyphs) return error.InvalidTableBounds;
+            if (comp_gid >= num_glyphs) return error.InvalidTableBounds;
+            if (!args_are_xy) {
+                if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
+                continue;
+            }
             const off = try transformPointF2Dot14(arg1, arg2, mat, dx, dy);
             const m0 = @as(i64, try mulF2Dot14(c_mat[0], mat[0])) + @as(i64, try mulF2Dot14(c_mat[1], mat[2]));
             const m1 = @as(i64, try mulF2Dot14(c_mat[0], mat[1])) + @as(i64, try mulF2Dot14(c_mat[1], mat[3]));
@@ -1955,4 +1959,94 @@ test "TTF: midpointI32 and transformPointF2Dot14 guard against i32 overflow and 
     try std.testing.expectError(error.InvalidTableBounds, transformPointF2Dot14(20000, 0, .{ 16384, 0, 0, 16384 }, 20000, 0));
     const box: GlyphPixelBox = glyphPixelBox('A', 16);
     try std.testing.expect(box.width > 0 and box.height > 0);
+}
+
+test "TTF: 4-level composite leaf and point-matched compound components do not fail extraction" {
+    const gpa = std.testing.allocator;
+    const curves = try gpa.alloc(font_data.QuadCurve, MAX_FACE_CURVES);
+    defer gpa.free(curves);
+
+    // Build glyf with:
+    // gid 0: simple 4-point square (34 bytes)
+    // gid 1: compound referencing gid 0 (depth 3 -> leaf at depth 4) (18 bytes)
+    // gid 2: compound referencing gid 1 (depth 2) (18 bytes)
+    // gid 3: compound referencing gid 2 (depth 1) (18 bytes)
+    // gid 4: compound referencing gid 3 (depth 0) (18 bytes)
+    // gid 5: compound with 1 point-matched (!args_are_xy) component + 1 xy component referencing gid 0 (26 bytes)
+    var glyf: [256]u8 = @splat(0);
+    var loca: [14]u8 = @splat(0); // 7 short entries (num_glyphs = 6)
+
+    // gid 0 at 0..34
+    std.mem.writeInt(i16, glyf[0..2], 1, .big); // numContours = 1
+    std.mem.writeInt(i16, glyf[2..4], 0, .big);
+    std.mem.writeInt(i16, glyf[4..6], 0, .big);
+    std.mem.writeInt(i16, glyf[6..8], 500, .big);
+    std.mem.writeInt(i16, glyf[8..10], 700, .big);
+    std.mem.writeInt(u16, glyf[10..12], 3, .big); // endPtsOfContours[0] = 3
+    std.mem.writeInt(u16, glyf[12..14], 0, .big); // instructionLength = 0
+    glyf[14] = 0x01;
+    glyf[15] = 0x01;
+    glyf[16] = 0x01;
+    glyf[17] = 0x01;
+    std.mem.writeInt(i16, glyf[18..20], 0, .big);
+    std.mem.writeInt(i16, glyf[20..22], 500, .big);
+    std.mem.writeInt(i16, glyf[22..24], 0, .big);
+    std.mem.writeInt(i16, glyf[24..26], -500, .big);
+    std.mem.writeInt(i16, glyf[26..28], 0, .big);
+    std.mem.writeInt(i16, glyf[28..30], 0, .big);
+    std.mem.writeInt(i16, glyf[30..32], 700, .big);
+    std.mem.writeInt(i16, glyf[32..34], 0, .big);
+
+    var off: usize = 34;
+    var offs: [7]usize = undefined;
+    offs[0] = 0;
+    offs[1] = off;
+
+    // gid 1..4: each 18 bytes (10-byte header + 2-byte flags + 2-byte gid + 4-byte i16 xy)
+    var ref_gid: u16 = 0;
+    while (ref_gid < 4) : (ref_gid += 1) {
+        std.mem.writeInt(i16, glyf[off..][0..2], -1, .big);
+        std.mem.writeInt(i16, glyf[off + 6 ..][0..2], 500, .big);
+        std.mem.writeInt(i16, glyf[off + 8 ..][0..2], 700, .big);
+        std.mem.writeInt(u16, glyf[off + 10 ..][0..2], 0x0003, .big); // ARGS_ARE_WORDS | ARGS_ARE_XY
+        std.mem.writeInt(u16, glyf[off + 12 ..][0..2], ref_gid, .big);
+        std.mem.writeInt(i16, glyf[off + 14 ..][0..2], 10, .big);
+        std.mem.writeInt(i16, glyf[off + 16 ..][0..2], 0, .big);
+        off += 18;
+        offs[ref_gid + 2] = off;
+    }
+
+    // gid 5: point-matched component (flags=0x0020 MORE_COMPONENTS, !args_are_xy, byte args) + xy component (flags=0x0003)
+    std.mem.writeInt(i16, glyf[off..][0..2], -1, .big);
+    std.mem.writeInt(i16, glyf[off + 6 ..][0..2], 500, .big);
+    std.mem.writeInt(i16, glyf[off + 8 ..][0..2], 700, .big);
+    std.mem.writeInt(u16, glyf[off + 10 ..][0..2], 0x0020, .big); // MORE_COMPONENTS, !args_are_xy
+    std.mem.writeInt(u16, glyf[off + 12 ..][0..2], 0, .big);
+    glyf[off + 14] = 0;
+    glyf[off + 15] = 0;
+    std.mem.writeInt(u16, glyf[off + 16 ..][0..2], 0x0003, .big); // ARGS_ARE_WORDS | ARGS_ARE_XY
+    std.mem.writeInt(u16, glyf[off + 18 ..][0..2], 0, .big);
+    std.mem.writeInt(i16, glyf[off + 20 ..][0..2], 0, .big);
+    std.mem.writeInt(i16, glyf[off + 22 ..][0..2], 0, .big);
+    off += 24;
+    offs[6] = off;
+
+    for (offs, 0..) |o, idx| {
+        std.mem.writeInt(u16, loca[idx * 2 ..][0..2], @intCast(o / 2), .big);
+    }
+
+    var count: u32 = 0;
+    var xmin: i16 = 0;
+    var ymin: i16 = 0;
+    var xmax: i16 = 0;
+    var ymax: i16 = 0;
+
+    // 4-level composite (gid 4 -> 3 -> 2 -> 1 -> leaf gid 0 at depth 4) must succeed.
+    try extractGlyphCurves(&loca, glyf[0..off], false, 6, 4, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
+    try std.testing.expectEqual(@as(u32, 4), count);
+
+    // Point-matched component in gid 5 is skipped cleanly while the xy component still extracts.
+    count = 0;
+    try extractGlyphCurves(&loca, glyf[0..off], false, 6, 5, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
+    try std.testing.expectEqual(@as(u32, 4), count);
 }

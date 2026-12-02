@@ -649,11 +649,12 @@ pub const GlyphAtlas = struct {
             const raw_quad_w = @as(f32, @floatFromInt(metrics.width)) * inv_scale;
             const quad_w = if (style.family == .tabular_mono and raw_quad_w > mono_adv) mono_adv else raw_quad_w;
             const quad_h = @as(f32, @floatFromInt(metrics.height)) * inv_scale;
+            const pre_tracking: f32 = if (prev_cp != null) style.tracking_px else 0.0;
             const x_offset: f32 = if (style.family == .tabular_mono and mono_adv > quad_w)
                 (mono_adv - quad_w) * 0.5
             else
                 0.0;
-            const gx = x + (run_x + pre_kern + x_offset);
+            const gx = x + (run_x + pre_kern + pre_tracking + x_offset);
             const gy = y;
             const is_visible = if (clip_rect) |cr|
                 (cr[2] > 0.0 and cr[3] > 0.0 and
@@ -1159,4 +1160,49 @@ test "GlyphAtlas: emitTextStyled and measureTextStyled have zero float drift at 
     const last_zero = insts_zero[count_zero - 1].rect[0];
     const last_off = insts_off[count_off - 1].rect[0];
     try std.testing.expectEqual(base_x + last_zero, last_off);
+}
+
+test "GlyphAtlas: emitTextStyled applies tracking_px matching measureTextStyled" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(atlas);
+    atlas.reset();
+
+    var insts: [16]instance.Instance = undefined;
+    var count: u32 = 0;
+    const style: TextStyle = .{
+        .family = .ui_sans,
+        .weight = .regular,
+        .px_height = 14,
+        .tracking_px = 4.0,
+        .color = .{ 1.0, 1.0, 1.0, 1.0 },
+    };
+    try atlas.emitTextStyled(&insts, &count, "ABC", 10.0, 20.0, style, null);
+    try std.testing.expectEqual(@as(u32, 3), count);
+
+    const w_a = atlas.measureTextStyled("A", style);
+    const w_ab = atlas.measureTextStyled("AB", style);
+    const w_b = atlas.measureCodepointStep('A', 'B', style) - style.tracking_px;
+    const w_c = atlas.measureCodepointStep('B', 'C', style) - style.tracking_px;
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), insts[0].rect[0], 0.01);
+    try std.testing.expectApproxEqAbs(10.0 + w_a + style.tracking_px + (w_b - atlas.measureCodepointStep(null, 'B', style)), insts[1].rect[0], 0.01);
+    try std.testing.expectApproxEqAbs(10.0 + w_ab + style.tracking_px + (w_c - atlas.measureCodepointStep(null, 'C', style)), insts[2].rect[0], 0.01);
+
+    // Also verify tabular_mono tracking parity.
+    var mono_insts: [16]instance.Instance = undefined;
+    var mono_count: u32 = 0;
+    const mono_style: TextStyle = .{
+        .family = .tabular_mono,
+        .weight = .regular,
+        .px_height = 14,
+        .tracking_px = 4.0,
+        .color = .{ 1.0, 1.0, 1.0, 1.0 },
+    };
+    try atlas.emitTextStyled(&mono_insts, &mono_count, "123", 10.0, 20.0, mono_style, null);
+    try std.testing.expectEqual(@as(u32, 3), mono_count);
+    const cell = mono_style.tabularCellWidth();
+    const dx01 = (mono_insts[1].rect[0] + mono_insts[1].rect[2] * 0.5) - (mono_insts[0].rect[0] + mono_insts[0].rect[2] * 0.5);
+    const dx12 = (mono_insts[2].rect[0] + mono_insts[2].rect[2] * 0.5) - (mono_insts[1].rect[0] + mono_insts[1].rect[2] * 0.5);
+    try std.testing.expectApproxEqAbs(cell + 4.0, dx01, 0.05);
+    try std.testing.expectApproxEqAbs(cell + 4.0, dx12, 0.05);
 }
