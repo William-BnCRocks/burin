@@ -775,7 +775,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        float2 d = in.pixel_pos - inst.rect.xy;
         \\        float half_t = max(0.5f, inst.rect.w * 0.5f);
         \\        float raw_rel = atan2(d.y, d.x) - inst.radii.x;
-        \\        float rel = raw_rel - floor(raw_rel / 6.2831853f) * 6.2831853f;
+        \\        let rel = raw_rel - floor(raw_rel / 6.2831853f) * 6.2831853f;
         \\        float arc_d = abs(length(d) - radius);
         \\        if (rel > sweep) {{
         \\            float2 c0 = float2(cos(inst.radii.x), sin(inst.radii.x)) * radius;
@@ -1001,9 +1001,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;
         \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_glyph_atlas_size, vec2(1.0));
         \\        float cov = texture(u_glyph_atlas, uv).r;
-        \\        float ga = v_fill_rgba.a * cov;
-        \\        if (ga <= 0.001) discard;
-        \\        fragColor = vec4(v_fill_rgba.rgb * ga, ga);
+        \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
         \\    }} else if (v_kind == KIND_BACKDROP) {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
@@ -1023,7 +1021,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
         \\        }}
         \\        if (out_col.a <= 0.001) discard;
-        \\        fragColor = vec4(out_col.rgb * out_col.a, out_col.a);
+        \\        fragColor = out_col;
         \\    }} else if (v_kind == KIND_GLOW) {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
@@ -1032,9 +1030,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float t = clamp(1.0 - d, 0.0, 1.0);
         \\        float falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) discard;
-        \\        float ga = v_fill_rgba.a * falloff;
-        \\        if (ga <= 0.001) discard;
-        \\        fragColor = vec4(v_fill_rgba.rgb * ga, ga);
+        \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
         \\    }} else if (v_kind == KIND_SEGMENT) {{
         \\        float r = max(0.5, v_params.x * 0.5);
         \\        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);
@@ -1046,7 +1042,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float cov = clamp(0.5 + (r - d), 0.0, 1.0);
         \\        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);
         \\        if (out_col.a <= 0.001) discard;
-        \\        fragColor = vec4(out_col.rgb * out_col.a, out_col.a);
+        \\        fragColor = out_col;
         \\    }} else if (v_kind == KIND_ARC) {{
         \\        float sweep = clamp(v_radii.y, 0.0, 6.2831853);
         \\        if (v_rect.z <= 0.5 || sweep <= 0.001) discard;
@@ -1070,7 +1066,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float cov = clamp(0.5 + (half_t - arc_d), 0.0, 1.0);
         \\        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);
         \\        if (out_col.a <= 0.001) discard;
-        \\        fragColor = vec4(out_col.rgb * out_col.a, out_col.a);
+        \\        fragColor = out_col;
         \\    }} else if (v_kind == KIND_IMAGE) {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
@@ -1089,7 +1085,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
         \\        }}
         \\        if (out_col.a <= 0.001) discard;
-        \\        fragColor = vec4(out_col.rgb * out_col.a, out_col.a);
+        \\        fragColor = out_col;
         \\    }} else {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
@@ -1132,7 +1128,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            if (rim > 0.001) out_col = porterDuffOver(out_col, vec4(1.0, 1.0, 1.0, 0.45 * top_bias), rim);
         \\        }}
         \\        if (out_col.a <= 0.001) discard;
-        \\        fragColor = vec4(out_col.rgb * out_col.a, out_col.a);
+        \\        fragColor = out_col;
         \\    }}
         \\}}
         \\
