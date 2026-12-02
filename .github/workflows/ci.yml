@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches:
@@ -58,3 +61,7 @@ jobs:
         run: zig build lib -Dtarget=aarch64-ios
       - name: Cross-compile static library for iOS Simulator (aarch64)
         run: zig build lib -Dtarget=aarch64-ios-simulator
+      - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
+        run: |
+          xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m

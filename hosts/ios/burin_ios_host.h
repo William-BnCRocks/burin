@@ -9,6 +9,7 @@ extern "C" {
 
 int      burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
 void     burin_ios_host_shutdown(void);
+int      burin_ios_host_resize(uint32_t width, uint32_t height, float scale_factor, uint8_t orientation);
 int      burin_ios_host_step_frame(uint64_t dt_ns);
 int      burin_ios_host_inject_touch(const BurinTouchPoint *touch);
 int      burin_ios_host_inject_pinch(const BurinPinchGesture *pinch);

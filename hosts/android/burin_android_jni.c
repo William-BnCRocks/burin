@@ -3,8 +3,8 @@
  *
  * Bridges Android SurfaceView + Choreographer frame ticks, multi-touch MotionEvent pointers,
  * ScaleGestureDetector pinch-zoom, WindowInsetsCompat (display cutouts + system gesture bars + IME),
- * InputConnection UTF-8 composing/commit text, and Activity/Fragment lifecycle transitions directly
- * to libburin.a (`include/burin.h` and `include/burin_mobile.h`).
+ * InputConnection UTF-8 composing/commit/delete text, and Activity/Fragment lifecycle transitions
+ * directly to libburin.a (`include/burin.h` and `include/burin_mobile.h`).
  */
 
 #include "burin_android_host.h"
@@ -22,10 +22,12 @@ static BurinMobileRuntime   g_and_rt;
 static BurinMobileConfig    g_and_cfg;
 static BurinMobileCallbacks g_and_cb;
 static uint8_t              g_and_initialized = 0;
+static uint8_t              g_and_low_memory = 0;
 
 static BurinHandle         *g_and_kernel = NULL;
 static EtchHandle          *g_and_etch   = NULL;
 static BurinAtlasHandle    *g_and_atlas  = NULL;
+static BurinMobileHandle   *g_and_mobile = NULL;
 static uint8_t             *g_and_rgba   = NULL;
 static size_t               g_and_rgba_cap = 0;
 static const BurinInstance *g_and_last_instances = NULL;
@@ -52,8 +54,13 @@ static void burin_android_drain_etch(void) {
     }
 }
 
-static void burin_android_send_viewport(uint32_t w, uint32_t h) {
-    if (!g_and_kernel || w == 0 || h == 0 || w > BURIN_ANDROID_MAX_DIM || h > BURIN_ANDROID_MAX_DIM) return;
+static int burin_android_send_viewport(uint32_t w, uint32_t h, float scale_factor) {
+    if (!g_and_kernel || w == 0 || h == 0 || w > BURIN_ANDROID_MAX_DIM || h > BURIN_ANDROID_MAX_DIM) {
+        return -1;
+    }
+    float safe_scale = (burin_android_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f)
+                           ? scale_factor
+                           : 1.0f;
     BurinFrame frame;
     memset(&frame, 0, sizeof(frame));
     frame.header.magic   = BURIN_ETCH_MAGIC;
@@ -62,8 +69,9 @@ static void burin_android_send_viewport(uint32_t w, uint32_t h) {
     frame.header.seq     = 1U;
     memcpy(&frame.payload[0], &w, sizeof(uint32_t));
     memcpy(&frame.payload[4], &h, sizeof(uint32_t));
+    memcpy(&frame.payload[8], &safe_scale, sizeof(float));
     frame.header.checksum = burin_android_crc32c_frame((const uint8_t *)&frame);
-    (void)burin_kernel_ingest(g_and_kernel, (const uint8_t *)&frame);
+    return burin_kernel_ingest(g_and_kernel, (const uint8_t *)&frame);
 }
 
 static void burin_android_send_pointer(uint8_t kind, float x, float y) {
@@ -74,9 +82,11 @@ static void burin_android_send_pointer(uint8_t kind, float x, float y) {
     frame.header.version = (uint16_t)BURIN_ETCH_VERSION;
     frame.header.opcode  = (uint16_t)BURIN_OP_POINTER_EVENT;
     frame.header.seq     = 2U;
-    memcpy(&frame.payload[0], &x, sizeof(float));
-    memcpy(&frame.payload[4], &y, sizeof(float));
-    frame.payload[8]     = kind;
+    /* Protocol PointerPayload: offset 0 = kind, offset 1 = button, offset 4 = x, offset 8 = y. */
+    frame.payload[0]     = kind;
+    frame.payload[1]     = 0U;
+    memcpy(&frame.payload[4], &x, sizeof(float));
+    memcpy(&frame.payload[8], &y, sizeof(float));
     frame.header.checksum = burin_android_crc32c_frame((const uint8_t *)&frame);
     (void)burin_kernel_ingest(g_and_kernel, (const uint8_t *)&frame);
 }
@@ -89,6 +99,7 @@ int burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallb
     memset(&g_and_rt, 0, sizeof(g_and_rt));
     memset(&g_and_cfg, 0, sizeof(g_and_cfg));
     memset(&g_and_cb, 0, sizeof(g_and_cb));
+    g_and_low_memory = 0;
 
     if (cfg) g_and_cfg = *cfg;
     if (cb)  g_and_cb  = *cb;
@@ -130,11 +141,19 @@ int burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallb
     g_and_kernel = burin_kernel_create(g_and_rt.width, g_and_rt.height);
     g_and_etch   = burin_etch_create(g_and_rt.width, g_and_rt.height);
     g_and_atlas  = burin_atlas_create();
-    if (!g_and_kernel || !g_and_etch || !g_and_atlas) {
+    g_and_mobile = burin_mobile_create(g_and_rt.width, g_and_rt.height, g_and_rt.scale_factor);
+    if (!g_and_kernel || !g_and_etch || !g_and_atlas || !g_and_mobile) {
         burin_android_host_shutdown();
         return -1;
     }
     (void)burin_atlas_set_scale_factor(g_and_atlas, g_and_rt.scale_factor);
+    (void)burin_mobile_set_safe_area_insets(
+        g_and_mobile,
+        &g_and_rt.safe_area,
+        g_and_rt.orientation,
+        g_and_rt.scale_factor
+    );
+    (void)burin_android_send_viewport(g_and_rt.width, g_and_rt.height, g_and_rt.scale_factor);
 
     g_and_rgba_cap = (size_t)g_and_rt.width * (size_t)g_and_rt.height * 4U;
     g_and_rgba     = (uint8_t *)calloc(1U, g_and_rgba_cap);
@@ -158,6 +177,10 @@ void burin_android_host_shutdown(void) {
     g_and_rgba_cap = 0;
     g_and_last_instances = NULL;
     g_and_last_instance_count = 0;
+    if (g_and_mobile) {
+        burin_mobile_destroy(g_and_mobile);
+        g_and_mobile = NULL;
+    }
     if (g_and_atlas) {
         burin_atlas_destroy(g_and_atlas);
         g_and_atlas = NULL;
@@ -170,6 +193,7 @@ void burin_android_host_shutdown(void) {
         burin_kernel_destroy(g_and_kernel);
         g_and_kernel = NULL;
     }
+    g_and_low_memory = 0;
     g_and_initialized = 0;
 }
 
@@ -178,7 +202,7 @@ int burin_android_host_resize(uint32_t width, uint32_t height, float scale_facto
         width > BURIN_ANDROID_MAX_DIM || height > BURIN_ANDROID_MAX_DIM) {
         return -1;
     }
-    if (!burin_android_is_finite(scale_factor)) {
+    if (!burin_android_is_finite(scale_factor) || orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
         return -1;
     }
     size_t needed = (size_t)width * (size_t)height * 4U;
@@ -188,16 +212,27 @@ int burin_android_host_resize(uint32_t width, uint32_t height, float scale_facto
         g_and_rgba     = next_buf;
         g_and_rgba_cap = needed;
     }
-    g_and_rt.width       = width;
-    g_and_rt.height      = height;
-    g_and_rt.orientation = orientation;
-    if (scale_factor >= 0.5f && scale_factor <= 4.0f) {
-        g_and_rt.scale_factor = scale_factor;
-        if (g_and_atlas) {
-            (void)burin_atlas_set_scale_factor(g_and_atlas, scale_factor);
-        }
+    float next_scale = (scale_factor >= 0.5f && scale_factor <= 4.0f)
+                           ? scale_factor
+                           : g_and_rt.scale_factor;
+    if (burin_android_send_viewport(width, height, next_scale) != 0) {
+        return -3;
     }
-    burin_android_send_viewport(width, height);
+    g_and_rt.width        = width;
+    g_and_rt.height       = height;
+    g_and_rt.orientation  = orientation;
+    g_and_rt.scale_factor = next_scale;
+    if (g_and_atlas) {
+        (void)burin_atlas_set_scale_factor(g_and_atlas, next_scale);
+    }
+    if (g_and_mobile) {
+        (void)burin_mobile_set_safe_area_insets(
+            g_and_mobile,
+            &g_and_rt.safe_area,
+            g_and_rt.orientation,
+            g_and_rt.scale_factor
+        );
+    }
     return 0;
 }
 
@@ -297,6 +332,10 @@ int burin_android_host_on_touch(
     }
     g_and_rt.active_touch_count = active;
 
+    if (g_and_mobile) {
+        (void)burin_mobile_inject_touch(g_and_mobile, &pt);
+    }
+
     if (is_primary) {
         uint8_t pkind = (uint8_t)BURIN_POINTER_MOVE;
         if (phase == (uint8_t)BURIN_TOUCH_PHASE_BEGAN) pkind = (uint8_t)BURIN_POINTER_DOWN;
@@ -325,6 +364,9 @@ int burin_android_host_on_pinch(uint8_t phase, float focal_x, float focal_y, flo
     pinch.focal_y    = focal_y;
     pinch.scale      = scale;
     pinch.velocity   = velocity;
+    if (g_and_mobile) {
+        (void)burin_mobile_inject_pinch(g_and_mobile, &pinch);
+    }
     if (g_and_cb.on_pinch) {
         g_and_cb.on_pinch(g_and_cfg.user_data, &pinch);
     }
@@ -353,6 +395,9 @@ int burin_android_host_on_pan(
     pan.translation_y = ty;
     pan.velocity_x    = vx;
     pan.velocity_y    = vy;
+    if (g_and_mobile) {
+        (void)burin_mobile_inject_pan(g_and_mobile, &pan);
+    }
     if (g_and_cb.on_pan) {
         g_and_cb.on_pan(g_and_cfg.user_data, &pan);
     }
@@ -379,6 +424,20 @@ void burin_android_host_set_window_insets(
         (burin_android_is_finite(ime_bottom) && ime_bottom >= 0.0f) ? ime_bottom : 0.0f;
     g_and_rt.keyboard_visible = ime_visible ? 1U : 0U;
 
+    if (g_and_mobile) {
+        (void)burin_mobile_set_safe_area_insets(
+            g_and_mobile,
+            &g_and_rt.safe_area,
+            g_and_rt.orientation,
+            g_and_rt.scale_factor
+        );
+        (void)burin_mobile_set_keyboard_inset(
+            g_and_mobile,
+            g_and_rt.keyboard_inset_bottom,
+            g_and_rt.keyboard_visible
+        );
+    }
+
     if (g_and_cb.on_safe_area_changed) {
         g_and_cb.on_safe_area_changed(
             g_and_cfg.user_data,
@@ -398,6 +457,9 @@ void burin_android_host_set_window_insets(
 
 void burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset) {
     if (!utf8 && len > 0) return;
+    if (g_and_mobile) {
+        (void)burin_mobile_set_ime_preedit(g_and_mobile, utf8, len, cursor_offset);
+    }
     if (g_and_cb.on_ime_preedit) {
         g_and_cb.on_ime_preedit(g_and_cfg.user_data, utf8, len, cursor_offset);
     }
@@ -405,19 +467,54 @@ void burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32
 
 void burin_android_host_on_ime_commit(const uint8_t *utf8, uint32_t len) {
     if (!utf8 || len == 0) return;
+    if (g_and_mobile) {
+        (void)burin_mobile_commit_ime(g_and_mobile, utf8, len);
+    }
     if (g_and_cb.on_ime_commit) {
         g_and_cb.on_ime_commit(g_and_cfg.user_data, utf8, len);
     }
 }
 
+void burin_android_host_on_ime_delete(uint32_t before_count, uint32_t after_count, uint8_t is_code_points) {
+    (void)is_code_points;
+    if (before_count == 0 && after_count == 0) return;
+    /* Clear active preedit and forward ASCII backspace (0x08) to native IME commit consumers. */
+    if (g_and_mobile) {
+        (void)burin_mobile_set_ime_preedit(g_and_mobile, NULL, 0U, 0U);
+    }
+    uint32_t n = before_count > 64U ? 64U : before_count;
+    uint8_t bs = 0x08U;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (g_and_cb.on_ime_commit) {
+            g_and_cb.on_ime_commit(g_and_cfg.user_data, &bs, 1U);
+        }
+    }
+}
+
 void burin_android_host_on_lifecycle(uint8_t lifecycle_state) {
     if (lifecycle_state > (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) return;
-    g_and_rt.lifecycle_state = lifecycle_state;
+    if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY) {
+        g_and_low_memory = 1U;
+        /* Preserve BACKGROUND state so ticks do not resume while backgrounded. */
+        if (g_and_rt.lifecycle_state != (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND &&
+            g_and_rt.lifecycle_state != (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) {
+            g_and_rt.lifecycle_state = lifecycle_state;
+        }
+    } else {
+        if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND) {
+            g_and_low_memory = 0U;
+        }
+        g_and_rt.lifecycle_state = lifecycle_state;
+    }
+
     if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY ||
         lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND ||
         lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) {
         memset(g_and_rt.touches, 0, sizeof(g_and_rt.touches));
         g_and_rt.active_touch_count = 0;
+    }
+    if (g_and_mobile) {
+        (void)burin_mobile_set_lifecycle(g_and_mobile, g_and_rt.lifecycle_state);
     }
     if (g_and_cb.on_lifecycle) {
         g_and_cb.on_lifecycle(g_and_cfg.user_data, lifecycle_state);
@@ -438,6 +535,26 @@ void burin_android_host_get_usable_viewport(float *out_x, float *out_y, float *o
     if (out_y) *out_y = top;
     if (out_w) *out_w = (w > 0.0f) ? w : 0.0f;
     if (out_h) *out_h = (h > 0.0f) ? h : 0.0f;
+}
+
+int burin_android_host_copy_argb8888(uint32_t *out_argb, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h) {
+    if (!g_and_initialized || !g_and_rgba || !out_argb) return -1;
+    uint32_t w = g_and_rt.width;
+    uint32_t h = g_and_rt.height;
+    size_t pixel_count = (size_t)w * (size_t)h;
+    if (pixel_count == 0 || pixel_count > (size_t)max_pixels || pixel_count * 4U > g_and_rgba_cap) {
+        return -2;
+    }
+    for (size_t i = 0; i < pixel_count; ++i) {
+        uint32_t r = (uint32_t)g_and_rgba[i * 4U + 0U];
+        uint32_t g = (uint32_t)g_and_rgba[i * 4U + 1U];
+        uint32_t b = (uint32_t)g_and_rgba[i * 4U + 2U];
+        uint32_t a = (uint32_t)g_and_rgba[i * 4U + 3U];
+        out_argb[i] = (a << 24U) | (r << 16U) | (g << 8U) | b;
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    return (int)pixel_count;
 }
 
 const uint8_t *burin_android_host_framebuffer_rgba(uint32_t *out_byte_len) {
@@ -511,6 +628,28 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeStepFrame(
     (void)thiz;
     uint64_t safe_dt = (dt_ns > 0) ? (uint64_t)dt_ns : 0U;
     return (jint)burin_android_host_step_frame(safe_dt);
+}
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyFramebufferArgb(
+    JNIEnv *env,
+    jobject thiz,
+    jintArray out_pixels,
+    jintArray out_dims
+) {
+    (void)thiz;
+    if (!env || !out_pixels) return -1;
+    jsize cap = (*env)->GetArrayLength(env, out_pixels);
+    if (cap <= 0) return -1;
+    jint *dst = (*env)->GetIntArrayElements(env, out_pixels, NULL);
+    if (!dst) return -1;
+    uint32_t w = 0, h = 0;
+    int copied = burin_android_host_copy_argb8888((uint32_t *)dst, (uint32_t)cap, &w, &h);
+    (*env)->ReleaseIntArrayElements(env, out_pixels, dst, (copied > 0) ? 0 : JNI_ABORT);
+    if (copied > 0 && out_dims && (*env)->GetArrayLength(env, out_dims) >= 2) {
+        jint dims[2] = { (jint)w, (jint)h };
+        (*env)->SetIntArrayRegion(env, out_dims, 0, 2, dims);
+    }
+    return (jint)copied;
 }
 
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeOnTouch(
@@ -611,6 +750,20 @@ JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnImeCommit(
     if (!bytes) return;
     burin_android_host_on_ime_commit((const uint8_t *)bytes, (uint32_t)len);
     (*env)->ReleaseByteArrayElements(env, utf8, bytes, JNI_ABORT);
+}
+
+JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnImeDelete(
+    JNIEnv *env,
+    jobject thiz,
+    jint before_count,
+    jint after_count,
+    jint is_code_points
+) {
+    (void)env;
+    (void)thiz;
+    uint32_t b = (before_count > 0) ? (uint32_t)before_count : 0U;
+    uint32_t a = (after_count > 0) ? (uint32_t)after_count : 0U;
+    burin_android_host_on_ime_delete(b, a, is_code_points ? 1U : 0U);
 }
 
 #endif /* BURIN_ANDROID_HAS_JNI */

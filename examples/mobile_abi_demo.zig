@@ -8,12 +8,21 @@
 const std = @import("std");
 const burin = @import("burin");
 
+fn assertApproxEq(actual: f32, expected: f32) !void {
+    if (@abs(actual - expected) > 0.001) return error.UnexpectedSafeAreaViewport;
+}
+
 fn verifyMobileLayout(
     label: []const u8,
     st: *const burin.mobile.MobileState,
+    expected_vp: burin.mobile.UsableViewport,
     atlas: *burin.atlas.GlyphAtlas,
 ) !usize {
     const vp = st.usableViewport();
+    try assertApproxEq(vp.x, expected_vp.x);
+    try assertApproxEq(vp.y, expected_vp.y);
+    try assertApproxEq(vp.w, expected_vp.w);
+    try assertApproxEq(vp.h, expected_vp.h);
     if (vp.w <= 0 or vp.h <= 0) return error.EmptyUsableViewport;
 
     var buf: [2048]burin.instance.Instance = undefined;
@@ -121,24 +130,39 @@ pub fn main() !void {
     defer std.heap.page_allocator.destroy(atlas);
     atlas.reset();
 
-    // 1. Portrait with Dynamic Island + Home Indicator safe areas
+    // 1. Portrait with Dynamic Island (59pt top) + Home Indicator (34pt bottom)
     var portrait = burin.mobile.MobileState.init(393, 852, 3.0) orelse return error.InvalidMobileConfig;
     if (!portrait.setSafeAreaInsets(.{ .top = 59.0, .right = 0.0, .bottom = 34.0, .left = 0.0 }, 0, 3.0)) {
         return error.InvalidSafeArea;
     }
-    const n_portrait = try verifyMobileLayout("Portrait Safe Area", &portrait, atlas);
+    const n_portrait = try verifyMobileLayout(
+        "Portrait Safe Area",
+        &portrait,
+        .{ .x = 0.0, .y = 59.0, .w = 393.0, .h = 759.0 },
+        atlas,
+    );
 
-    // 2. Landscape with side display cutout + bottom home bar
+    // 2. Landscape with side display cutouts (59pt left/right) + home bar (21pt bottom)
     var landscape = burin.mobile.MobileState.init(852, 393, 3.0) orelse return error.InvalidMobileConfig;
     if (!landscape.setSafeAreaInsets(.{ .top = 0.0, .right = 59.0, .bottom = 21.0, .left = 59.0 }, 1, 3.0)) {
         return error.InvalidSafeArea;
     }
-    const n_landscape = try verifyMobileLayout("Landscape Cutout", &landscape, atlas);
+    const n_landscape = try verifyMobileLayout(
+        "Landscape Cutout",
+        &landscape,
+        .{ .x = 59.0, .y = 0.0, .w = 734.0, .h = 372.0 },
+        atlas,
+    );
 
-    // 3. Portrait with Soft Keyboard Open (336pt IME inset)
+    // 3. Portrait with Soft Keyboard Open (336pt IME inset overrides 34pt home indicator)
     var keyboard_open = portrait;
     if (!keyboard_open.setKeyboardInset(336.0, true)) return error.InvalidKeyboardInset;
-    const n_keyboard = try verifyMobileLayout("Soft Keyboard Open", &keyboard_open, atlas);
+    const n_keyboard = try verifyMobileLayout(
+        "Soft Keyboard Open",
+        &keyboard_open,
+        .{ .x = 0.0, .y = 59.0, .w = 393.0, .h = 457.0 },
+        atlas,
+    );
 
     // 4. Deterministic event replay hash parity
     const h1 = try runDeterministicReplay();

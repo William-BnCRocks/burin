@@ -39,8 +39,10 @@ void     burin_android_host_set_window_insets(
 );
 void     burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset);
 void     burin_android_host_on_ime_commit(const uint8_t *utf8, uint32_t len);
+void     burin_android_host_on_ime_delete(uint32_t before_count, uint32_t after_count, uint8_t is_code_points);
 void     burin_android_host_on_lifecycle(uint8_t lifecycle_state);
 void     burin_android_host_get_usable_viewport(float *out_x, float *out_y, float *out_w, float *out_h);
+int      burin_android_host_copy_argb8888(uint32_t *out_argb, uint32_t max_pixels, uint32_t *out_w, uint32_t *out_h);
 const uint8_t            *burin_android_host_framebuffer_rgba(uint32_t *out_byte_len);
 const BurinInstance      *burin_android_host_instances(uint32_t *out_count);
 const BurinMobileRuntime *burin_android_host_runtime_state(void);

@@ -1,6 +1,8 @@
 package dev.burin.host
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Rect
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -16,7 +18,7 @@ import android.view.inputmethod.InputConnection
  * Thin Kotlin/JNI Android host view binding `SurfaceView` + `Choreographer` frame ticks,
  * multi-touch `MotionEvent` pointers, `ScaleGestureDetector` pinch-zoom, `WindowInsets`
  * (display cutouts, gesture bars, and soft-keyboard IME insets), and `InputConnection`
- * UTF-8 composition/commit to `burin_android_jni.c` (`libburin.a`).
+ * UTF-8 composition/commit/delete to `burin_android_jni.c` (`libburin.a`).
  */
 class BurinHostView(context: Context) : SurfaceView(context),
     SurfaceHolder.Callback,
@@ -24,22 +26,44 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     private var lastFrameNs: Long = 0L
     private var running: Boolean = false
+    private var cumulativePinchScale: Float = 1.0f
+
+    private var hasCachedInsets: Boolean = false
+    private var cachedSafeTop: Float = 0f
+    private var cachedSafeRight: Float = 0f
+    private var cachedSafeBottom: Float = 0f
+    private var cachedSafeLeft: Float = 0f
+    private var cachedImeBottom: Float = 0f
+    private var cachedImeVisible: Int = 0
+
+    private var presentPixels: IntArray = IntArray(0)
+    private var presentBitmap: Bitmap? = null
+    private val presentDims = IntArray(2)
+    private val dstRect = Rect()
 
     private val scaleDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                nativeOnPinch(0, detector.focusX, detector.focusY, detector.scaleFactor, 0f)
+                val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
+                cumulativePinchScale = 1.0f
+                nativeOnPinch(0, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                nativeOnPinch(1, detector.focusX, detector.focusY, detector.scaleFactor, 0f)
+                val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
+                val step = detector.scaleFactor
+                if (step.isFinite() && step > 0f) {
+                    cumulativePinchScale = (cumulativePinchScale * step).coerceIn(0.1f, 20.0f)
+                }
+                nativeOnPinch(1, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
                 return true
             }
 
             override fun onScaleEnd(detector: ScaleGestureDetector) {
-                nativeOnPinch(2, detector.focusX, detector.focusY, detector.scaleFactor, 0f)
+                val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
+                nativeOnPinch(2, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
             }
         }
     )
@@ -52,14 +76,23 @@ class BurinHostView(context: Context) : SurfaceView(context),
             val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
             val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             val ime = insets.getInsets(WindowInsets.Type.ime())
-            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+            val imeVisible = if (insets.isVisible(WindowInsets.Type.ime())) 1 else 0
+
+            cachedSafeTop = sys.top / dpr
+            cachedSafeRight = sys.right / dpr
+            cachedSafeBottom = sys.bottom / dpr
+            cachedSafeLeft = sys.left / dpr
+            cachedImeBottom = ime.bottom / dpr
+            cachedImeVisible = imeVisible
+            hasCachedInsets = true
+
             nativeSetWindowInsets(
-                sys.top / dpr,
-                sys.right / dpr,
-                sys.bottom / dpr,
-                sys.left / dpr,
-                ime.bottom / dpr,
-                if (imeVisible) 1 else 0
+                cachedSafeTop,
+                cachedSafeRight,
+                cachedSafeBottom,
+                cachedSafeLeft,
+                cachedImeBottom,
+                cachedImeVisible
             )
             insets
         }
@@ -67,7 +100,19 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
-        nativeInit((width / dpr).toInt().coerceAtLeast(1), (height / dpr).toInt().coerceAtLeast(1), dpr)
+        val logicalW = (width / dpr).toInt().coerceAtLeast(1)
+        val logicalH = (height / dpr).toInt().coerceAtLeast(1)
+        nativeInit(logicalW, logicalH, dpr)
+        if (hasCachedInsets) {
+            nativeSetWindowInsets(
+                cachedSafeTop,
+                cachedSafeRight,
+                cachedSafeBottom,
+                cachedSafeLeft,
+                cachedImeBottom,
+                cachedImeVisible
+            )
+        }
         running = true
         lastFrameNs = System.nanoTime()
         Choreographer.getInstance().postFrameCallback(this)
@@ -82,6 +127,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         running = false
         Choreographer.getInstance().removeFrameCallback(this)
+        presentBitmap?.recycle()
+        presentBitmap = null
         nativeShutdown()
     }
 
@@ -89,8 +136,41 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (!running) return
         val dtNs = (frameTimeNanos - lastFrameNs).coerceIn(0L, 100_000_000L)
         lastFrameNs = frameTimeNanos
-        nativeStepFrame(dtNs)
+        val stepped = nativeStepFrame(dtNs)
+        if (stepped >= 0 && holder.surface?.isValid == true) {
+            presentCurrentFramebuffer()
+        }
         Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    private fun presentCurrentFramebuffer() {
+        val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
+        val logicalW = (width / dpr).toInt().coerceAtLeast(1)
+        val logicalH = (height / dpr).toInt().coerceAtLeast(1)
+        val needed = logicalW * logicalH
+        if (presentPixels.size < needed) {
+            presentPixels = IntArray(needed)
+        }
+        val copied = nativeCopyFramebufferArgb(presentPixels, presentDims)
+        if (copied <= 0) return
+        val fw = presentDims[0]
+        val fh = presentDims[1]
+        if (fw <= 0 || fh <= 0) return
+
+        var bmp = presentBitmap
+        if (bmp == null || bmp.width != fw || bmp.height != fh) {
+            bmp?.recycle()
+            bmp = Bitmap.createBitmap(fw, fh, Bitmap.Config.ARGB_8888)
+            presentBitmap = bmp
+        }
+        bmp.setPixels(presentPixels, 0, fw, 0, 0, fw, fh)
+        val canvas = holder.lockCanvas() ?: return
+        try {
+            dstRect.set(0, 0, canvas.width, canvas.height)
+            canvas.drawBitmap(bmp, null, dstRect, null)
+        } finally {
+            holder.unlockCanvasAndPost(canvas)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -138,6 +218,16 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 nativeOnImeCommit(utf8)
                 return super.commitText(text, newCursorPosition)
             }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                nativeOnImeDelete(beforeLength, afterLength, 0)
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                nativeOnImeDelete(beforeLength, afterLength, 1)
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
         }
     }
 
@@ -145,6 +235,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     external fun nativeShutdown()
     external fun nativeResize(width: Int, height: Int, scaleFactor: Float, orientation: Int): Int
     external fun nativeStepFrame(dtNs: Long): Int
+    external fun nativeCopyFramebufferArgb(outPixels: IntArray, outDims: IntArray): Int
     external fun nativeOnTouch(
         touchId: Int,
         phase: Int,
@@ -165,4 +256,5 @@ class BurinHostView(context: Context) : SurfaceView(context),
     )
     external fun nativeOnImePreedit(utf8: ByteArray, cursorByteOffset: Int)
     external fun nativeOnImeCommit(utf8: ByteArray)
+    external fun nativeOnImeDelete(beforeCount: Int, afterCount: Int, isCodePoints: Int)
 }
