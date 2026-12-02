@@ -380,6 +380,7 @@ pub fn build(b: *std.Build) void {
 
     const shader_parity_step = b.step("shader-parity", "Verify single-source shaders and run CPU WGSL pixel parity demo");
     const run_shader_parity = b.addRunArtifact(shader_parity_exe);
+    run_shader_parity.setCwd(b.path("."));
     shader_parity_step.dependOn(&run_shader_parity.step);
     run_shader_parity.addPassthruArgs();
 
@@ -464,5 +465,6 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&win32_embed_check.step);
     const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
+    run_shader_parity_audit.setCwd(b.path("."));
     audit_step.dependOn(&run_shader_parity_audit.step);
 }

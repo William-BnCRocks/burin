@@ -42,7 +42,6 @@ struct GpuBandHeader {
 };
 
 constant uint KIND_GLYPH        = 1u;
-constant uint KIND_BACKDROP     = 2u;
 constant uint KIND_GLOW         = 3u;
 constant uint KIND_SEGMENT      = 4u;
 constant uint KIND_ARC          = 5u;
@@ -52,6 +51,8 @@ constant uint KIND_BEZIER_GLYPH = 7u;
 constant uint FLAG_CLIP_ENABLED = 1u;
 constant uint FLAG_GRADIENT     = 2u;
 constant uint FLAG_SPECULAR_RIM = 4u;
+// GPU hosts bind an additive blend state (SRC_ALPHA, ONE) for FLAG_ADDITIVE glow instances.
+constant uint FLAG_ADDITIVE     = 8u;
 constant uint NUM_BANDS         = 8u;
 
 struct VsOut {
@@ -218,7 +219,7 @@ fragment float4 fs_main(
     if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {
         float2 c0 = inst.clip_rect.xy;
         float2 c1 = c0 + inst.clip_rect.zw;
-        if (in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {
+        if (inst.clip_rect.z <= 0.0f || inst.clip_rect.w <= 0.0f || in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {
             discard_fragment();
         }
     }
@@ -232,14 +233,13 @@ fragment float4 fs_main(
     }
 
     if (inst.kind == KIND_IMAGE) {
-        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) { discard_fragment(); }
         float2 half_ext = inst.rect.zw * 0.5f;
         float2 center = inst.rect.xy + half_ext;
         float r = clamp(inst.shadow_offset_x, 0.0f, min(half_ext.x, half_ext.y));
         float sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         float cov = clamp(0.5f - sd, 0.0f, 1.0f);
         if (cov <= 0.001f) { discard_fragment(); }
-        float2 t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, float2(0.0f), float2(1.0f));
+        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0f)), float2(0.0f), float2(1.0f));
         float2 tex_dims = float2(image_atlas.get_width(), image_atlas.get_height());
         float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, float2(1.0f));
         float4 col = image_atlas.sample(glyph_sampler, uv) * inst.fill_rgba;
@@ -255,8 +255,7 @@ fragment float4 fs_main(
     }
 
     if (inst.kind == KIND_BEZIER_GLYPH) {
-        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) { discard_fragment(); }
-        float2 t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
+        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0f)), float2(0.0f), float2(1.0f));
         float4 em_bounds = inst.radii;
         float2 em_pos = float2(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));
         float inv_em_px = inst.rect.w / max(1.0f, em_bounds.w - em_bounds.y);
@@ -265,6 +264,7 @@ fragment float4 fs_main(
     }
 
     if (inst.kind == KIND_GLOW) {
+        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) { discard_fragment(); }
         float2 half_ext = inst.rect.zw * 0.5f;
         float2 center = inst.rect.xy + half_ext;
         float d = length((in.pixel_pos - center) / max(half_ext, float2(1.0f)));
@@ -329,7 +329,7 @@ fragment float4 fs_main(
     float shadow_oy = spec ? 0.0f : inst.shadow_offset_y;
 
     float4 out_col = float4(0.0f);
-    if (inst.kind != KIND_BACKDROP && inst.shadow_rgba.a > 0.001f && inst.shadow_blur > 0.001f) {
+    if (inst.shadow_rgba.a > 0.001f && inst.shadow_blur > 0.001f) {
         float sd_shadow = sd_rounded_box(in.pixel_pos - (center + float2(shadow_ox, shadow_oy)), half_ext, radius);
         float sigma = max(0.5f, inst.shadow_blur * 0.5f);
         float s_cov = 1.0f - smoothstep(-sigma * 0.5f, sigma * 2.0f, sd_shadow);

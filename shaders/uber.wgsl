@@ -47,7 +47,6 @@ struct GpuBandHeader {
 @group(0) @binding(6) var image_atlas: texture_2d<f32>;
 
 const KIND_GLYPH: u32 = 1u;
-const KIND_BACKDROP: u32 = 2u;
 const KIND_GLOW: u32 = 3u;
 const KIND_SEGMENT: u32 = 4u;
 const KIND_ARC: u32 = 5u;
@@ -57,6 +56,8 @@ const KIND_BEZIER_GLYPH: u32 = 7u;
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
 const FLAG_SPECULAR_RIM: u32 = 4u;
+// GPU hosts bind an additive blend state (SRC_ALPHA, ONE) for FLAG_ADDITIVE glow instances.
+const FLAG_ADDITIVE: u32 = 8u;
 const NUM_BANDS: u32 = 8u;
 
 struct VsOut {
@@ -203,7 +204,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {
         let c0 = inst.clip_rect.xy;
         let c1 = c0 + inst.clip_rect.zw;
-        if (in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {
+        if (inst.clip_rect.z <= 0.0 || inst.clip_rect.w <= 0.0 || in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {
             discard;
         }
     }
@@ -217,14 +218,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_IMAGE) {
-        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
         let half_ext = inst.rect.zw * 0.5;
         let center = inst.rect.xy + half_ext;
         let r = clamp(inst.shadow_offset_x, 0.0, min(half_ext.x, half_ext.y));
         let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         let cov = clamp(0.5 - sd, 0.0, 1.0);
         if (cov <= 0.001) { discard; }
-        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         let tex_dims = vec2<f32>(textureDimensions(image_atlas));
         let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, vec2<f32>(1.0, 1.0));
         let col = textureSampleLevel(image_atlas, glyph_sampler, uv, 0.0) * inst.fill_rgba;
@@ -240,8 +240,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_BEZIER_GLYPH) {
-        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
-        let t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
+        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         let em_bounds = inst.radii;
         let em_pos = vec2<f32>(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));
         let inv_em_px = inst.rect.w / max(1.0, em_bounds.w - em_bounds.y);
@@ -250,6 +249,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_GLOW) {
+        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
         let half_ext = inst.rect.zw * 0.5;
         let center = inst.rect.xy + half_ext;
         let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1.0, 1.0)));
@@ -314,7 +314,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let shadow_oy = select(inst.shadow_offset_y, 0.0, spec);
 
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    if (inst.kind != KIND_BACKDROP && inst.shadow_rgba.a > 0.001 && inst.shadow_blur > 0.001) {
+    if (inst.shadow_rgba.a > 0.001 && inst.shadow_blur > 0.001) {
         let sd_shadow = sd_rounded_box(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, radius);
         let sigma = max(0.5, inst.shadow_blur * 0.5);
         let s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);

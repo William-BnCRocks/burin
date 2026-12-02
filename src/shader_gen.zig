@@ -3,8 +3,6 @@
 //! browser WebGL2 GLSL ES 3.00, and browser WebGPU WGSL from shared `instance.Kind`
 //! and `instance.Instance` constants so every GPU target stays mathematically locked
 //! to `src/cpu_raster.zig` without hand-copied drift.
-//! Note: `KIND_BEZIER_GLYPH` is emitted for GPU targets only; CPU parity verifies the
-//! rasterized `KIND_GLYPH` atlas path against `src/cpu_raster.zig`.
 
 const std = @import("std");
 const instance = @import("instance.zig");
@@ -21,6 +19,7 @@ pub const KIND_BEZIER_GLYPH: u32 = 7;
 pub const FLAG_CLIP_ENABLED: u32 = instance.Instance.FLAG_CLIP_ENABLED;
 pub const FLAG_GRADIENT: u32 = instance.Instance.FLAG_GRADIENT;
 pub const FLAG_SPECULAR_RIM: u32 = instance.Instance.FLAG_SPECULAR_RIM;
+pub const FLAG_ADDITIVE: u32 = instance.Instance.FLAG_ADDITIVE;
 pub const NUM_BANDS: u32 = 8;
 
 pub const Target = enum {
@@ -65,6 +64,18 @@ pub fn emitToBuf(target: Target, buf: []u8) error{NoSpaceLeft}![]const u8 {
     var w: FixedWriter = .{ .buf = buf };
     try emit(target, &w);
     return w.slice();
+}
+
+/// Emits a shader target into a comptime-known string slice so embedded browser
+/// shader constants stay byte-for-byte identical to the single-source generator.
+pub fn comptimeEmit(comptime target: Target) []const u8 {
+    comptime {
+        @setEvalBranchQuota(500_000);
+        var buf: [24 * 1024]u8 = undefined;
+        const out = emitToBuf(target, &buf) catch @compileError("shader_gen comptimeEmit buffer overflow");
+        const final: [out.len]u8 = out[0..out.len].*;
+        return &final;
+    }
 }
 
 /// Emits the standalone native WGSL uber-shader (`shaders/uber.wgsl`).
@@ -119,7 +130,6 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\@group(0) @binding(6) var image_atlas: texture_2d<f32>;
         \\
         \\const KIND_GLYPH: u32 = {d}u;
-        \\const KIND_BACKDROP: u32 = {d}u;
         \\const KIND_GLOW: u32 = {d}u;
         \\const KIND_SEGMENT: u32 = {d}u;
         \\const KIND_ARC: u32 = {d}u;
@@ -129,6 +139,8 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
+        \\// GPU hosts bind an additive blend state (SRC_ALPHA, ONE) for FLAG_ADDITIVE glow instances.
+        \\const FLAG_ADDITIVE: u32 = {d}u;
         \\const NUM_BANDS: u32 = {d}u;
         \\
         \\struct VsOut {{
@@ -275,7 +287,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {{
         \\        let c0 = inst.clip_rect.xy;
         \\        let c1 = c0 + inst.clip_rect.zw;
-        \\        if (in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {{
+        \\        if (inst.clip_rect.z <= 0.0 || inst.clip_rect.w <= 0.0 || in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {{
         \\            discard;
         \\        }}
         \\    }}
@@ -289,14 +301,13 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_IMAGE) {{
-        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
         \\        let r = clamp(inst.shadow_offset_x, 0.0, min(half_ext.x, half_ext.y));
         \\        let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) {{ discard; }}
-        \\        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+        \\        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         \\        let tex_dims = vec2<f32>(textureDimensions(image_atlas));
         \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, vec2<f32>(1.0, 1.0));
         \\        let col = textureSampleLevel(image_atlas, glyph_sampler, uv, 0.0) * inst.fill_rgba;
@@ -312,8 +323,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_BEZIER_GLYPH) {{
-        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
-        \\        let t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
+        \\        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         \\        let em_bounds = inst.radii;
         \\        let em_pos = vec2<f32>(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));
         \\        let inv_em_px = inst.rect.w / max(1.0, em_bounds.w - em_bounds.y);
@@ -322,6 +332,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_GLOW) {{
+        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
         \\        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1.0, 1.0)));
@@ -386,7 +397,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    let shadow_oy = select(inst.shadow_offset_y, 0.0, spec);
         \\
         \\    var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        \\    if (inst.kind != KIND_BACKDROP && inst.shadow_rgba.a > 0.001 && inst.shadow_blur > 0.001) {{
+        \\    if (inst.shadow_rgba.a > 0.001 && inst.shadow_blur > 0.001) {{
         \\        let sd_shadow = sd_rounded_box(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, radius);
         \\        let sigma = max(0.5, inst.shadow_blur * 0.5);
         \\        let s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);
@@ -434,7 +445,6 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\
     , .{
         KIND_GLYPH,
-        KIND_BACKDROP,
         KIND_GLOW,
         KIND_SEGMENT,
         KIND_ARC,
@@ -443,6 +453,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_ADDITIVE,
         NUM_BANDS,
     });
 }
@@ -494,7 +505,6 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\}};
         \\
         \\constant uint KIND_GLYPH        = {d}u;
-        \\constant uint KIND_BACKDROP     = {d}u;
         \\constant uint KIND_GLOW         = {d}u;
         \\constant uint KIND_SEGMENT      = {d}u;
         \\constant uint KIND_ARC          = {d}u;
@@ -504,6 +514,8 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\constant uint FLAG_CLIP_ENABLED = {d}u;
         \\constant uint FLAG_GRADIENT     = {d}u;
         \\constant uint FLAG_SPECULAR_RIM = {d}u;
+        \\// GPU hosts bind an additive blend state (SRC_ALPHA, ONE) for FLAG_ADDITIVE glow instances.
+        \\constant uint FLAG_ADDITIVE     = {d}u;
         \\constant uint NUM_BANDS         = {d}u;
         \\
         \\struct VsOut {{
@@ -670,7 +682,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {{
         \\        float2 c0 = inst.clip_rect.xy;
         \\        float2 c1 = c0 + inst.clip_rect.zw;
-        \\        if (in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {{
+        \\        if (inst.clip_rect.z <= 0.0f || inst.clip_rect.w <= 0.0f || in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {{
         \\            discard_fragment();
         \\        }}
         \\    }}
@@ -684,14 +696,13 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_IMAGE) {{
-        \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
         \\        float2 half_ext = inst.rect.zw * 0.5f;
         \\        float2 center = inst.rect.xy + half_ext;
         \\        float r = clamp(inst.shadow_offset_x, 0.0f, min(half_ext.x, half_ext.y));
         \\        float sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         \\        float cov = clamp(0.5f - sd, 0.0f, 1.0f);
         \\        if (cov <= 0.001f) {{ discard_fragment(); }}
-        \\        float2 t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, float2(0.0f), float2(1.0f));
+        \\        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0f)), float2(0.0f), float2(1.0f));
         \\        float2 tex_dims = float2(image_atlas.get_width(), image_atlas.get_height());
         \\        float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, float2(1.0f));
         \\        float4 col = image_atlas.sample(glyph_sampler, uv) * inst.fill_rgba;
@@ -707,8 +718,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_BEZIER_GLYPH) {{
-        \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
-        \\        float2 t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
+        \\        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0f)), float2(0.0f), float2(1.0f));
         \\        float4 em_bounds = inst.radii;
         \\        float2 em_pos = float2(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));
         \\        float inv_em_px = inst.rect.w / max(1.0f, em_bounds.w - em_bounds.y);
@@ -717,6 +727,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_GLOW) {{
+        \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
         \\        float2 half_ext = inst.rect.zw * 0.5f;
         \\        float2 center = inst.rect.xy + half_ext;
         \\        float d = length((in.pixel_pos - center) / max(half_ext, float2(1.0f)));
@@ -781,7 +792,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    float shadow_oy = spec ? 0.0f : inst.shadow_offset_y;
         \\
         \\    float4 out_col = float4(0.0f);
-        \\    if (inst.kind != KIND_BACKDROP && inst.shadow_rgba.a > 0.001f && inst.shadow_blur > 0.001f) {{
+        \\    if (inst.shadow_rgba.a > 0.001f && inst.shadow_blur > 0.001f) {{
         \\        float sd_shadow = sd_rounded_box(in.pixel_pos - (center + float2(shadow_ox, shadow_oy)), half_ext, radius);
         \\        float sigma = max(0.5f, inst.shadow_blur * 0.5f);
         \\        float s_cov = 1.0f - smoothstep(-sigma * 0.5f, sigma * 2.0f, sd_shadow);
@@ -829,7 +840,6 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\
     , .{
         KIND_GLYPH,
-        KIND_BACKDROP,
         KIND_GLOW,
         KIND_SEGMENT,
         KIND_ARC,
@@ -838,6 +848,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_ADDITIVE,
         NUM_BANDS,
     });
 }
@@ -970,17 +981,17 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (cov <= 0.001) discard;
         \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
         \\        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
-        \\        vec4 out_col = porterDuffOver(vec4(0.0), col, cov);
         \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {{
         \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
-        \\            float ring = max(0.0, cov - inner);
-        \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
+        \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+        \\            col = porterDuffOver(col, v_border_rgba, ring);
         \\        }}
-        \\        fragColor = out_col;
+        \\        fragColor = vec4(col.rgb, col.a * cov);
         \\    }} else if (v_kind == {d}u) {{
-        \\        vec2 half_ext = max(v_rect.zw * 0.5, vec2(1.0));
+        \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
+        \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
-        \\        float d = length((v_logical_pos - center) / half_ext);
+        \\        float d = length((v_logical_pos - center) / max(half_ext, vec2(1.0)));
         \\        float t = clamp(1.0 - d, 0.0, 1.0);
         \\        float falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) discard;
@@ -1022,6 +1033,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (out_col.a <= 0.001) discard;
         \\        fragColor = out_col;
         \\    }} else if (v_kind == {d}u) {{
+        \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
         \\        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));
@@ -1043,9 +1055,9 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
         \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
-        \\        bool grad = (v_flags & {d}u) != 0u;
+        \\        bool is_grad = (v_flags & {d}u) != 0u;
         \\        bool spec = (v_flags & {d}u) != 0u;
-        \\        float shadow_ox = grad ? 0.0 : v_params.z;
+        \\        float shadow_ox = is_grad ? 0.0 : v_params.z;
         \\        float shadow_oy = spec ? 0.0 : v_params.w;
         \\        vec4 out_col = vec4(0.0);
         \\        if (v_shadow_rgba.a > 0.001 && v_params.y > 0.001) {{
@@ -1059,7 +1071,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);
         \\        if (fill_cov > 0.001) {{
         \\            vec4 col = v_fill_rgba;
-        \\            if (grad) {{
+        \\            if (is_grad) {{
         \\                float nx = (v_logical_pos.x - v_rect.x) / max(1.0, v_rect.z);
         \\                float ang = v_params.z;
         \\                float gt = clamp((nx - 0.5) * cos(ang) + (ny - 0.5) * sin(ang) + 0.5, 0.0, 1.0);
@@ -1067,7 +1079,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            }}
         \\            if (col.a > 0.001) out_col = porterDuffOver(out_col, col, fill_cov);
         \\        }}
-        \\        if (!grad && v_params.x > 0.001 && v_border_rgba.a > 0.001 && fill_cov > 0.001) {{
+        \\        if (!is_grad && v_params.x > 0.001 && v_border_rgba.a > 0.001 && fill_cov > 0.001) {{
         \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
         \\            float ring = max(0.0, fill_cov - inner);
         \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
@@ -1128,6 +1140,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
+        \\const FLAG_ADDITIVE: u32 = {d}u;
         \\fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {{
         \\    let q = abs(p) - b + vec2<f32>(r, r);
         \\    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
@@ -1197,13 +1210,13 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
         \\    }}
         \\    if (kind == KIND_IMAGE) {{
+        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
         \\        let r = clamp(inst.params.z, 0.0, min(half_ext.x, half_ext.y));
         \\        let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) {{ discard; }}
-        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(vec2<f32>(textureDimensions(image_tex)), vec2<f32>(1.0, 1.0));
         \\        let col = textureSampleLevel(image_tex, linear_samp, uv, 0.0) * inst.fill_rgba;
@@ -1216,9 +1229,10 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        return out_col;
         \\    }}
         \\    if (kind == KIND_GLOW) {{
-        \\        let half_ext = max(inst.rect.zw * 0.5, vec2<f32>(1.0, 1.0));
+        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
+        \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
-        \\        let d = length((in.pixel_pos - center) / half_ext);
+        \\        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1.0, 1.0)));
         \\        let t = clamp(1.0 - d, 0.0, 1.0);
         \\        let falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) {{ discard; }}
@@ -1267,9 +1281,9 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\    let half_ext = inst.rect.zw * 0.5;
         \\    let center = inst.rect.xy + half_ext;
         \\    let r = min(inst.radii.x, min(half_ext.x, half_ext.y));
-        \\    let grad = (flags & FLAG_GRADIENT) != 0u;
+        \\    let is_grad = (flags & FLAG_GRADIENT) != 0u;
         \\    let spec = (flags & FLAG_SPECULAR_RIM) != 0u;
-        \\    let shadow_ox = select(inst.params.z, 0.0, grad);
+        \\    let shadow_ox = select(inst.params.z, 0.0, is_grad);
         \\    let shadow_oy = select(inst.params.w, 0.0, spec);
         \\    var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         \\    if (kind != KIND_BACKDROP && inst.shadow_rgba.a > 0.001 && inst.params.y > 0.001) {{
@@ -1286,7 +1300,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        if (kind == KIND_BACKDROP) {{
         \\            let ty = clamp(ny, 0.0, 1.0);
         \\            col = mix(inst.fill_rgba, vec4<f32>(inst.fill_rgba.rgb * 0.92 + inst.shadow_rgba.rgb * 0.08, inst.fill_rgba.a), ty);
-        \\        }} else if (grad) {{
+        \\        }} else if (is_grad) {{
         \\            let nx = (in.pixel_pos.x - inst.rect.x) / max(1.0, inst.rect.z);
         \\            let ang = inst.params.z;
         \\            let gt = clamp((nx - 0.5) * cos(ang) + (ny - 0.5) * sin(ang) + 0.5, 0.0, 1.0);
@@ -1294,7 +1308,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        }}
         \\        if (col.a > 0.001) {{ out_col = porter_duff_over(out_col, col, fill_cov); }}
         \\    }}
-        \\    if ((!grad || kind == KIND_BACKDROP) && inst.params.x > 0.001 && inst.border_rgba.a > 0.001 && fill_cov > 0.001) {{
+        \\    if ((!is_grad || kind == KIND_BACKDROP) && inst.params.x > 0.001 && inst.border_rgba.a > 0.001 && fill_cov > 0.001) {{
         \\        let inner = clamp(0.5 - (sd + inst.params.x), 0.0, 1.0);
         \\        let ring = max(0.0, fill_cov - inner);
         \\        if (ring > 0.001) {{ out_col = porter_duff_over(out_col, inst.border_rgba, ring); }}
@@ -1319,6 +1333,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_ADDITIVE,
     });
 }
 
