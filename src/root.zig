@@ -39,6 +39,8 @@ pub const spatial_grid = @import("spatial_grid.zig");
 pub const svg_export = @import("svg_export.zig");
 pub const cpu_raster = @import("cpu_raster.zig");
 pub const gpu = @import("gpu.zig");
+pub const shader_gen = @import("shader_gen.zig");
+pub const wgsl_eval = @import("wgsl_eval.zig");
 pub const parity = @import("parity.zig");
 pub const transport = @import("transport.zig");
 pub const shell = @import("shell.zig");
@@ -93,6 +95,8 @@ test {
     _ = svg_export;
     _ = cpu_raster;
     _ = gpu;
+    _ = shader_gen;
+    _ = wgsl_eval;
     _ = parity;
     _ = transport;
     _ = shell;
