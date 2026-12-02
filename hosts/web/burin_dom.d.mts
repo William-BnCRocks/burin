@@ -141,6 +141,10 @@ export declare function isSafeHref(url: string): boolean;
 export declare function decodePatchBuffer(bytes: Uint8Array): BurinDecodedPatch[];
 export declare function readWasmWebGL2Shaders(wasmExports?: BurinWasmShaderExports | null): BurinWebGL2Shaders;
 
+export interface BurinWebGL2SuspendOptions {
+  releaseContext?: boolean;
+}
+
 export declare class BurinWebGL2Island {
   canvas: HTMLCanvasElement;
   gl: WebGL2RenderingContext;
@@ -148,6 +152,7 @@ export declare class BurinWebGL2Island {
   fragmentGlsl: string;
   premultipliedFragmentOutput: boolean;
   contextLost: boolean;
+  suspended: boolean;
   glyphSize: [number, number];
   imageSize: [number, number];
 
@@ -157,6 +162,8 @@ export declare class BurinWebGL2Island {
     fragmentGlsl?: string,
   );
 
+  suspend(opts?: BurinWebGL2SuspendOptions): boolean;
+  resume(): boolean;
   uploadGlyphAtlasR8(width: number, height: number, r8Bytes: Uint8Array | null): void;
   uploadImageAtlasRgba(width: number, height: number, rgbaBytes: Uint8Array | null): void;
   drawInstances(
@@ -181,5 +188,122 @@ export declare class BurinDomHost {
 
   reindex(): void;
   applyPatchBuffer(bytes: Uint8Array, opts?: BurinApplyPatchOptions): number;
+  destroy(): void;
+}
+
+export declare const GLB_MAGIC = 0x46546C67;
+export declare const GLB_VERSION_2 = 2;
+export declare const GLB_CHUNK_JSON = 0x4E4F534A;
+export declare const GLB_CHUNK_BIN = 0x004E4942;
+
+export interface BurinGlbParseOptions {
+  maxBytes?: number;
+  maxVertices?: number;
+}
+
+export interface BurinGlbSummary {
+  meshCount: number;
+  nodeCount: number;
+  materialCount: number;
+  animationCount: number;
+  accessorCount: number;
+  bufferViewCount: number;
+  totalPrimitives: number;
+  bufferByteLength: number;
+}
+
+export interface BurinParsedGlb {
+  version: 2;
+  byteLength: number;
+  json: Record<string, unknown>;
+  binChunk: Uint8Array;
+  summary: BurinGlbSummary;
+}
+
+export declare function parseGlbContainer(
+  input: Uint8Array | ArrayBuffer | ArrayBufferView,
+  options?: BurinGlbParseOptions,
+): BurinParsedGlb;
+
+export declare function buildGlbContainer(
+  jsonObj: Record<string, unknown>,
+  binBytes?: Uint8Array | ArrayBuffer,
+): Uint8Array;
+
+export interface BurinSurfaceMessageTarget {
+  postMessage: (message: unknown, transfer?: Transferable[]) => void;
+  addEventListener?: (type: string, listener: (ev: MessageEvent) => void) => void;
+  removeEventListener?: (type: string, listener: (ev: MessageEvent) => void) => void;
+  start?: () => void;
+}
+
+export interface BurinAssetRegistrationSpec {
+  bytes: Uint8Array | ArrayBuffer | ArrayBufferView;
+  mimeType?: string;
+  kind?: string;
+  parseGlb?: boolean;
+  maxVertices?: number;
+  oneShot?: boolean;
+}
+
+export interface BurinRegisteredAssetInfo {
+  assetId: string;
+  byteLength: number;
+  mimeType: string;
+  glbSummary: BurinGlbSummary | null;
+}
+
+export interface BurinAttachSurfaceConfig {
+  target?: BurinSurfaceMessageTarget | null;
+  allowedAssets?: string[];
+  usesWebGL2?: boolean;
+  island?: BurinWebGL2Island | null;
+  initiallySuspended?: boolean;
+  releaseContextOnSuspend?: boolean;
+  enforceSuspendAck?: boolean;
+}
+
+export interface BurinScenePoseEvent {
+  surfaceId: number | string;
+  leaseId: number;
+  assetId: string;
+  glbSummary: BurinGlbSummary | null;
+  camera: Record<string, unknown> | null;
+  animationTime: number;
+}
+
+export interface BurinSurfaceAssetLeaseHostOptions {
+  maxActiveWebGL2Contexts?: number;
+  maxSingleAssetBytes?: number;
+  maxTotalAssetBytes?: number;
+  evictionTimeoutMs?: number;
+  onScenePose?: (event: BurinScenePoseEvent) => void;
+  onEvictSurface?: (surfaceId: number | string, reason: string) => void;
+  onLifecycleChange?: (
+    surfaceId: number | string,
+    state: "suspended" | "resumed",
+    reason: string,
+    activeContexts: number,
+  ) => void;
+}
+
+export declare class BurinSurfaceAssetLeaseHost {
+  maxActiveWebGL2Contexts: number;
+  maxSingleAssetBytes: number;
+  maxTotalAssetBytes: number;
+  evictionTimeoutMs: number;
+  totalAssetBytes: number;
+
+  constructor(options?: BurinSurfaceAssetLeaseHostOptions);
+
+  registerAsset(assetId: string, spec: BurinAssetRegistrationSpec): BurinRegisteredAssetInfo;
+  unregisterAsset(assetId: string): boolean;
+  attachSurface(surfaceId: number | string, config?: BurinAttachSurfaceConfig): unknown;
+  detachSurface(surfaceId: number | string): boolean;
+  activeWebGL2ContextCount(): number;
+  suspendSurface(surfaceId: number | string, reason?: string): boolean;
+  resumeSurface(surfaceId: number | string): boolean;
+  activateSurface(surfaceId: number | string): boolean;
+  handleSurfaceMessage(boundSurfaceId: number | string, msg: Record<string, unknown>): Record<string, unknown> | null;
   destroy(): void;
 }

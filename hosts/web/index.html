@@ -213,7 +213,7 @@
   </div>
 
   <script type="module">
-    import { BurinDomHost, BurinWebGL2Island, readWasmWebGL2Shaders } from "./burin_dom.mjs";
+    import { BurinDomHost, BurinSurfaceAssetLeaseHost, BurinWebGL2Island, buildGlbContainer, readWasmWebGL2Shaders } from "./burin_dom.mjs";
 
     const enc = new TextEncoder();
     const dec = new TextDecoder();
@@ -308,6 +308,25 @@
       }
 
       let island = null;
+      const surfaceLeaseHost = new BurinSurfaceAssetLeaseHost({
+        maxActiveWebGL2Contexts: 2,
+      });
+      surfaceLeaseHost.registerAsset("studio_rig.glb", {
+        bytes: buildGlbContainer(
+          {
+            asset: { version: "2.0", generator: "burin-web" },
+            scenes: [{ nodes: [0] }],
+            nodes: [{ mesh: 0 }],
+            meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+            accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3" }],
+            bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }],
+            buffers: [{ byteLength: 36 }],
+          },
+          new Uint8Array(36),
+        ),
+        mimeType: "model/gltf-binary",
+      });
+
       function remountIsland() {
         if (island) {
           island.destroy();
@@ -320,6 +339,11 @@
           try {
             const shaders = readWasmWebGL2Shaders(ex);
             island = new BurinWebGL2Island(canvas, shaders.vertexGlsl, shaders.fragmentGlsl);
+            surfaceLeaseHost.attachSurface("/overview", {
+              island,
+              allowedAssets: ["studio_rig.glb"],
+              usesWebGL2: true,
+            });
           } catch (err) {
             console.warn("BurinWebGL2Island unavailable:", err);
             island = null;
