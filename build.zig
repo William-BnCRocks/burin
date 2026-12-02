@@ -232,19 +232,6 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(etch_demo);
 
-    const mobile_demo = b.addExecutable(.{
-        .name = "burin-mobile-demo",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/mobile_abi_demo.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "burin", .module = mod },
-            },
-        }),
-    });
-    b.installArtifact(mobile_demo);
-
     const bench = b.addExecutable(.{
         .name = "burin-bench",
         .root_module = b.createModule(.{
@@ -257,6 +244,19 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(bench);
+
+    const mobile_demo = b.addExecutable(.{
+        .name = "burin-mobile-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/mobile_abi_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(mobile_demo);
 
     // Freestanding WebAssembly module for browser hosts (ReleaseFast + SIMD128).
     const wasm_target = b.resolveTargetQuery(.{

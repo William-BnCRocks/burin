@@ -9,7 +9,6 @@ const ttf = @import("ttf.zig");
 const theme = @import("theme.zig");
 const layout = @import("layout.zig");
 const dom_patch = @import("etch_dom_patch.zig");
-const mobile_mod = @import("mobile.zig");
 
 /// Stable C-ABI handle for embedding Burin inside thin native OS shells
 /// (macOS Metal/Cocoa, Win32, Wayland, or external language hosts).
@@ -20,6 +19,8 @@ pub const EtchHandle = opaque {};
 
 /// Stable C-ABI handle for a multi-weight HiDPI glyph atlas (zero-I/O TTF slice + host glyph upload seam).
 pub const BurinAtlasHandle = opaque {};
+
+const mobile_mod = @import("mobile.zig");
 
 /// Stable C-ABI handle for a zero-allocation mobile runtime state container (iOS/Android).
 pub const BurinMobileHandle = opaque {};
@@ -536,55 +537,6 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     try std.testing.expectEqual(@as(u32, 640), pbytes);
 }
 
-test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and rasterizes bgra" {
-    const k = burin_kernel_create(64, 64) orelse return error.TestUnexpectedResult;
-    defer burin_kernel_destroy(k);
-    const a = burin_atlas_create() orelse return error.TestUnexpectedResult;
-    defer burin_atlas_destroy(a);
-
-    try std.testing.expectEqual(@as(i32, 0), burin_atlas_set_scale_factor(a, 2.0));
-    try std.testing.expectEqual(@as(i32, -2), burin_atlas_set_scale_factor(a, 0.1));
-
-    var ttf_buf: [512]u8 = undefined;
-    const ttf_len = ttf.buildSyntheticTestTtf(&ttf_buf);
-    try std.testing.expectEqual(@as(i32, 0), burin_atlas_load_ttf_slice(a, 0, &ttf_buf, @intCast(ttf_len)));
-    try std.testing.expectEqual(@as(i32, -2), burin_atlas_load_ttf_slice(a, 9, &ttf_buf, @intCast(ttf_len)));
-
-    const host_bmp = [_]u8{ 255, 128, 128, 255 };
-    try std.testing.expectEqual(@as(i32, 0), burin_atlas_upload_glyph(a, 'A', 12, 3, 2, 2, 6.0, &host_bmp, 2));
-
-    var bgra: [64 * 64 * 4]u8 = undefined;
-    const h = burin_kernel_rasterize_bgra_premul_with_atlas(k, a, &bgra, 64, 64, 2.0, 0.9);
-    try std.testing.expect(h != 0);
-
-    // Verify public C-ABI text measurement + glyph instance emission + BGRA rasterization.
-    const measured = burin_atlas_measure_text(a, "A", 1, 12, 3);
-    try std.testing.expectApproxEqAbs(@as(f32, 6.0), measured, 0.01);
-
-    var glyph_insts: [4]instance.Instance = undefined;
-    var inst_count: u32 = 0;
-    try std.testing.expectEqual(
-        @as(i32, 0),
-        burin_atlas_emit_text(a, &glyph_insts, 4, &inst_count, "A", 1, 4.0, 4.0, 12, 3, 1.0, 1.0, 1.0, 1.0),
-    );
-    try std.testing.expectEqual(@as(u32, 1), inst_count);
-
-    const gh = burin_rasterize_instances_bgra_premul(&glyph_insts, inst_count, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0);
-    try std.testing.expect(gh != 0);
-    // Physical pixel (8, 8) corresponds to top-left of logical (4, 4) at scale 2.0.
-    const px_off: usize = (8 * 64 + 8) * 4;
-    try std.testing.expect(bgra[px_off + 3] > 200);
-    try std.testing.expect(bgra[px_off + 0] > 200);
-
-    // Invalid instance kind must be rejected safely with 0 rather than panicking.
-    var bad_insts = [1]instance.Instance{glyph_insts[0]};
-    bad_insts[0].kind = 99;
-    try std.testing.expectEqual(
-        @as(u64, 0),
-        burin_rasterize_instances_bgra_premul(&bad_insts, 1, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0),
-    );
-}
-
 pub export fn burin_mobile_create(width: u32, height: u32, scale_factor: f32) ?*BurinMobileHandle {
     const init_state = mobile_mod.MobileState.init(width, height, scale_factor) orelse return null;
     const m = std.heap.page_allocator.create(mobile_mod.MobileState) catch return null;
@@ -596,6 +548,18 @@ pub export fn burin_mobile_destroy(handle: ?*BurinMobileHandle) void {
     const h = handle orelse return;
     const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
     std.heap.page_allocator.destroy(m);
+}
+
+pub export fn burin_mobile_resize(
+    handle: ?*BurinMobileHandle,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    orientation: u8,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.resize(width, height, scale_factor, orientation)) 0 else -2;
 }
 
 pub export fn burin_mobile_set_safe_area_insets(
@@ -676,6 +640,30 @@ pub export fn burin_mobile_commit_ime(
     return if (m.commitIme(ptr[0..utf8_len])) 0 else -2;
 }
 
+pub export fn burin_mobile_consume_committed_ime(
+    handle: ?*BurinMobileHandle,
+    out_utf8: ?[*]u8,
+    out_cap: u32,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    if (out_utf8) |dst| {
+        if (out_cap == 0) return 0;
+        return @intCast(m.consumeCommittedIme(dst[0..out_cap]));
+    }
+    return @intCast(m.consumeCommittedIme(null));
+}
+
+pub export fn burin_mobile_delete_committed_ime(
+    handle: ?*BurinMobileHandle,
+    before_count: u32,
+    is_code_points: u8,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return @intCast(m.deleteCommittedTrailing(before_count, is_code_points != 0));
+}
+
 pub export fn burin_mobile_set_lifecycle(
     handle: ?*BurinMobileHandle,
     lifecycle_state: u8,
@@ -732,6 +720,11 @@ test "c abi mobile handle validates inputs, computes usable viewport, and replay
             try std.testing.expectApproxEqAbs(@as(f32, 393.0), vw, 0.001);
             try std.testing.expectApproxEqAbs(@as(f32, 457.0), vh, 0.001);
 
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_resize(m, 852, 393, 3.0, 1));
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_get_usable_viewport(m, &vx, &vy, &vw, &vh));
+            try std.testing.expectApproxEqAbs(@as(f32, 852.0), vw, 0.001);
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_resize(m, 393, 852, 3.0, 0));
+
             const touch = mobile_mod.TouchPoint{
                 .touch_id = 1,
                 .surface_id = 1,
@@ -779,6 +772,8 @@ test "c abi mobile handle validates inputs, computes usable viewport, and replay
             try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_ime_preedit(m, preedit.ptr, preedit.len, 2));
             const commit = "abc";
             try std.testing.expectEqual(@as(i32, 0), burin_mobile_commit_ime(m, commit.ptr, commit.len));
+            try std.testing.expectEqual(@as(i32, 1), burin_mobile_delete_committed_ime(m, 1, 1));
+            try std.testing.expectEqual(@as(i32, 2), burin_mobile_consume_committed_ime(m, null, 0));
             try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_lifecycle(m, 1));
             return burin_mobile_state_hash(m);
         }
@@ -788,4 +783,53 @@ test "c abi mobile handle validates inputs, computes usable viewport, and replay
     const h2 = try run.exec();
     try std.testing.expect(h1 != 0);
     try std.testing.expectEqual(h1, h2);
+}
+
+test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and rasterizes bgra" {
+    const k = burin_kernel_create(64, 64) orelse return error.TestUnexpectedResult;
+    defer burin_kernel_destroy(k);
+    const a = burin_atlas_create() orelse return error.TestUnexpectedResult;
+    defer burin_atlas_destroy(a);
+
+    try std.testing.expectEqual(@as(i32, 0), burin_atlas_set_scale_factor(a, 2.0));
+    try std.testing.expectEqual(@as(i32, -2), burin_atlas_set_scale_factor(a, 0.1));
+
+    var ttf_buf: [512]u8 = undefined;
+    const ttf_len = ttf.buildSyntheticTestTtf(&ttf_buf);
+    try std.testing.expectEqual(@as(i32, 0), burin_atlas_load_ttf_slice(a, 0, &ttf_buf, @intCast(ttf_len)));
+    try std.testing.expectEqual(@as(i32, -2), burin_atlas_load_ttf_slice(a, 9, &ttf_buf, @intCast(ttf_len)));
+
+    const host_bmp = [_]u8{ 255, 128, 128, 255 };
+    try std.testing.expectEqual(@as(i32, 0), burin_atlas_upload_glyph(a, 'A', 12, 3, 2, 2, 6.0, &host_bmp, 2));
+
+    var bgra: [64 * 64 * 4]u8 = undefined;
+    const h = burin_kernel_rasterize_bgra_premul_with_atlas(k, a, &bgra, 64, 64, 2.0, 0.9);
+    try std.testing.expect(h != 0);
+
+    // Verify public C-ABI text measurement + glyph instance emission + BGRA rasterization.
+    const measured = burin_atlas_measure_text(a, "A", 1, 12, 3);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), measured, 0.01);
+
+    var glyph_insts: [4]instance.Instance = undefined;
+    var inst_count: u32 = 0;
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        burin_atlas_emit_text(a, &glyph_insts, 4, &inst_count, "A", 1, 4.0, 4.0, 12, 3, 1.0, 1.0, 1.0, 1.0),
+    );
+    try std.testing.expectEqual(@as(u32, 1), inst_count);
+
+    const gh = burin_rasterize_instances_bgra_premul(&glyph_insts, inst_count, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0);
+    try std.testing.expect(gh != 0);
+    // Physical pixel (8, 8) corresponds to top-left of logical (4, 4) at scale 2.0.
+    const px_off: usize = (8 * 64 + 8) * 4;
+    try std.testing.expect(bgra[px_off + 3] > 200);
+    try std.testing.expect(bgra[px_off + 0] > 200);
+
+    // Invalid instance kind must be rejected safely with 0 rather than panicking.
+    var bad_insts = [1]instance.Instance{glyph_insts[0]};
+    bad_insts[0].kind = 99;
+    try std.testing.expectEqual(
+        @as(u64, 0),
+        burin_rasterize_instances_bgra_premul(&bad_insts, 1, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0),
+    );
 }

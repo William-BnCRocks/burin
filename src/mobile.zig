@@ -347,6 +347,57 @@ pub const MobileState = struct {
         return true;
     }
 
+    /// Consumes up to `out_buf.len` bytes (or all bytes if `out_buf == null`) from the committed
+    /// IME buffer, shifting any remaining unread bytes to the front so new commits can proceed.
+    pub fn consumeCommittedIme(self: *MobileState, out_buf: ?[]u8) u32 {
+        const cur: usize = self.ime_committed_len;
+        if (cur == 0) return 0;
+        if (out_buf) |dst| {
+            if (dst.len == 0) return 0;
+            const n = @min(cur, dst.len);
+            @memcpy(dst[0..n], self.ime_committed[0..n]);
+            const rem = cur - n;
+            if (rem > 0) {
+                std.mem.copyForwards(u8, self.ime_committed[0..rem], self.ime_committed[n..cur]);
+            }
+            @memset(self.ime_committed[rem..], 0);
+            self.ime_committed_len = @intCast(rem);
+            self.event_count += 1;
+            return @intCast(n);
+        }
+        @memset(&self.ime_committed, 0);
+        self.ime_committed_len = 0;
+        self.event_count += 1;
+        return @intCast(cur);
+    }
+
+    /// Deletes up to `before_count` trailing Unicode code points (`is_code_points == true`) or
+    /// UTF-16 code units (`is_code_points == false`) from `ime_committed` without clearing `ime_preedit`.
+    pub fn deleteCommittedTrailing(self: *MobileState, before_count: u32, is_code_points: bool) u32 {
+        if (before_count == 0 or self.ime_committed_len == 0) return 0;
+        const old_len: usize = self.ime_committed_len;
+        var end: usize = old_len;
+        var rem: u32 = before_count;
+        while (end > 0 and rem > 0) {
+            var cp_start = end - 1;
+            while (cp_start > 0 and (self.ime_committed[cp_start] & 0xC0) == 0x80) {
+                cp_start -= 1;
+            }
+            const cp_slice = self.ime_committed[cp_start..end];
+            const cp = std.unicode.utf8Decode(cp_slice) catch 0xFFFD;
+            const units: u32 = if (!is_code_points and cp > 0xFFFF) 2 else 1;
+            rem = if (rem > units) rem - units else 0;
+            end = cp_start;
+        }
+        const deleted: u32 = @intCast(old_len - end);
+        if (deleted > 0) {
+            @memset(self.ime_committed[end..old_len], 0);
+            self.ime_committed_len = @intCast(end);
+            self.event_count += 1;
+        }
+        return deleted;
+    }
+
     pub fn imePreeditSlice(self: *const MobileState) []const u8 {
         return self.ime_preedit[0..self.ime_preedit_len];
     }
@@ -568,4 +619,21 @@ test "mobile state deterministic event replay produces bit-exact hash parity" {
     const h2 = try replay.run();
     try std.testing.expect(h1 != 0);
     try std.testing.expectEqual(h1, h2);
+}
+
+test "mobile state consumes committed IME capacity and deletes trailing committed text without clearing preedit" {
+    var st = MobileState.init(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+    const chunk: [512]u8 = @splat('a');
+    try std.testing.expect(st.commitIme(&chunk));
+    try std.testing.expect(!st.commitIme("b"));
+
+    const drained = st.consumeCommittedIme(null);
+    try std.testing.expectEqual(@as(u32, 512), drained);
+    try std.testing.expectEqual(@as(u32, 0), st.ime_committed_len);
+    try std.testing.expect(st.commitIme("ab"));
+
+    try std.testing.expect(st.setImePreedit("cat", 3));
+    try std.testing.expectEqual(@as(u32, 1), st.deleteCommittedTrailing(1, true));
+    try std.testing.expectEqualStrings("a", st.imeCommittedSlice());
+    try std.testing.expectEqualStrings("cat", st.imePreeditSlice());
 }

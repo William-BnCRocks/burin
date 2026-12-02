@@ -176,6 +176,13 @@ typedef struct BurinMobileHandle BurinMobileHandle;
 BurinMobileHandle *burin_mobile_create(uint32_t width, uint32_t height, float scale_factor);
 void               burin_mobile_destroy(BurinMobileHandle *handle);
 
+int32_t burin_mobile_resize(
+    BurinMobileHandle *handle,
+    uint32_t           width,
+    uint32_t           height,
+    float              scale_factor,
+    uint8_t            orientation
+);
 int32_t burin_mobile_set_safe_area_insets(
     BurinMobileHandle         *handle,
     const BurinSafeAreaInsets *insets,
@@ -209,6 +216,16 @@ int32_t burin_mobile_commit_ime(
     BurinMobileHandle *handle,
     const uint8_t     *utf8_bytes,
     uint32_t           utf8_len
+);
+int32_t burin_mobile_consume_committed_ime(
+    BurinMobileHandle *handle,
+    uint8_t           *out_utf8,
+    uint32_t           out_cap
+);
+int32_t burin_mobile_delete_committed_ime(
+    BurinMobileHandle *handle,
+    uint32_t           before_count,
+    uint8_t            is_code_points
 );
 int32_t burin_mobile_set_lifecycle(
     BurinMobileHandle *handle,
