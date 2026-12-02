@@ -4,11 +4,54 @@ set -eu
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-# Run Burin's standalone mechanical audit target (unit/DST/chaos-oracle tests + Win32 C11 check)
+# 1. Reject tracked build cache or vendored package directories.
+bad_tracked="$(git ls-files -- .zig-cache zig-out zig-pkg | head -n 1 || true)"
+if [ -n "$bad_tracked" ]; then
+  echo "pre-push: tracked cache/package artifact found: $bad_tracked" >&2
+  exit 1
+fi
+
+# 2. Verify Zig formatting on committed snapshots being pushed, full audit suite, and freestanding WASM build.
 zig_bin="${ZIG_BIN:-zig}"
-if [ -f "build.zig" ] && command -v "$zig_bin" >/dev/null 2>&1; then
-  "$zig_bin" build audit -j2 --summary all
-else
+if ! command -v "$zig_bin" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
   exit 1
+fi
+
+zero_oid="0000000000000000000000000000000000000000"
+targets=""
+if [ ! -t 0 ]; then
+  while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -z "${local_sha:-}" ] && continue
+    [ "$local_sha" = "$zero_oid" ] && continue
+    targets="$targets $local_sha:$remote_sha"
+  done
+fi
+if [ -z "$targets" ]; then
+  targets="HEAD:$zero_oid"
+fi
+
+for pair in $targets; do
+  local_sha="${pair%%:*}"
+  remote_sha="${pair#*:}"
+  if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_oid" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    base_ref="$remote_sha"
+  else
+    base_ref="$(git merge-base "$local_sha" origin/main 2>/dev/null || echo "$local_sha")"
+  fi
+  git -c core.quotePath=false diff --name-only -z --diff-filter=ACMR "$base_ref" "$local_sha" -- '*.zig' \
+    | while IFS= read -r -d '' zf; do
+        [ -z "$zf" ] && continue
+        git cat-file blob "$local_sha:$zf" | "$zig_bin" fmt --stdin --check >/dev/null
+      done
+done
+
+if [ -f "build.zig" ]; then
+  "$zig_bin" build audit -j2 --summary all
+  "$zig_bin" build wasm
+fi
+
+# 3. Run cross-layer Zig <-> WASM <-> JS contract & parity test when present.
+if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
+  node tests/web_parity.mjs
 fi

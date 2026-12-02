@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/c_api.zig"),
             .target = target,
             .optimize = optimize,
+            .pic = true,
         }),
     });
     b.installArtifact(lib);
@@ -57,6 +58,19 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(showcase);
+
+    const desktop_idioms = b.addExecutable(.{
+        .name = "burin-desktop-idioms",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/desktop_idioms_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(desktop_idioms);
 
     const console = b.addExecutable(.{
         .name = "burin-console",

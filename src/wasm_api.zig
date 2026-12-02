@@ -2,6 +2,7 @@ const std = @import("std");
 const instance = @import("instance.zig");
 const kernel_mod = @import("kernel.zig");
 const protocol = @import("protocol.zig");
+const layout = @import("layout.zig");
 const cpu_raster = @import("cpu_raster.zig");
 const atlas_mod = @import("atlas.zig");
 const theme = @import("theme.zig");
@@ -16,6 +17,8 @@ const games3d = @import("games3d.zig");
 const apps_classic = @import("apps_classic.zig");
 const apps_studio = @import("apps_studio.zig");
 const apps_etch = @import("apps_etch.zig");
+const dom_patch = @import("etch_dom_patch.zig");
+const wasm_bridge = @import("wasm_bridge.zig");
 
 const MAX_WASM_W: u32 = 960;
 const MAX_WASM_H: u32 = 540;
@@ -52,6 +55,10 @@ var g_scratch: [MAX_WASM_W * MAX_WASM_H * 4]u8 = undefined;
 var g_cmd_scratch: [128]u8 = @splat(0);
 var g_resp_scratch: [128]u8 = @splat(0);
 var g_json_buf: [4096]u8 = @splat(0);
+var g_html_buf: [16384]u8 = @splat(0);
+var g_dom_patch_buf: [128 * 64]u8 = @splat(0);
+var g_island_instances: [256]instance.Instance = undefined;
+var g_island_phase: f32 = 0.0;
 var g_etch: apps_etch.EtchStudioState = undefined;
 var g_atlas: atlas_mod.GlyphAtlas = undefined;
 var g_instances: [MAX_WASM_INSTANCES]instance.Instance = undefined;
@@ -357,6 +364,10 @@ pub export fn burin_wasm_cmd_ptr() [*]u8 {
 
 pub export fn burin_wasm_ingest() i32 {
     const cmd = protocol.Command.fromBytes(&g_cmd_scratch) catch return -2;
+    if (cmd.header.opcode == @backingInt(protocol.Opcode.set_viewport)) {
+        const vp = cmd.payload.viewport;
+        if (vp.width == 0 or vp.height == 0 or vp.width > MAX_WASM_W or vp.height > MAX_WASM_H) return -3;
+    }
     g_kernel.ingest(&cmd) catch return -3;
     return 0;
 }
@@ -412,6 +423,713 @@ pub export fn burin_wasm_etch_semantic_json() u32 {
     return @intCast(w.pos);
 }
 
+pub export fn burin_wasm_html_buf_ptr() [*]const u8 {
+    return &g_html_buf;
+}
+
+pub export fn burin_wasm_dom_patch_buf_ptr() [*]const u8 {
+    return &g_dom_patch_buf;
+}
+
+pub export fn burin_wasm_etch_init_web_demo() i32 {
+    g_etch.comp.initInPlace(960, 540);
+    g_dom_resync = .{};
+    g_island_phase = 0.0;
+
+    var t1: [31]u8 = @splat(0);
+    @memcpy(t1[0..3], "web");
+    var seq: u32 = 1;
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = seq },
+        .payload = .{ .create_surface = .{
+            .surface_id = 1,
+            .root_node_id = 10,
+            .bounds = .{ 0, 0, 960, 540 },
+            .title_len = 3,
+            .title = t1,
+        } },
+    };
+    cmd.finalize();
+    _ = g_etch.comp.dispatch(&cmd) catch return -1;
+    seq += 1;
+
+    const specs = [_]struct { id: u32, role: layout.Role, text: []const u8, checked: bool }{
+        .{ .id = 11, .role = .heading, .text = "burin", .checked = false },
+        .{ .id = 12, .role = .link, .text = "docs", .checked = false },
+        .{ .id = 13, .role = .link, .text = "canvas", .checked = false },
+        .{ .id = 14, .role = .switch_ctrl, .text = "determ", .checked = true },
+        .{ .id = 15, .role = .switch_ctrl, .text = "hdr", .checked = false },
+        .{ .id = 16, .role = .canvas_island, .text = "webgl2", .checked = false },
+        .{ .id = 18, .role = .text, .text = "filter", .checked = false },
+        .{ .id = 17, .role = .input, .text = "filter", .checked = false },
+    };
+    for (specs) |sp| {
+        var lbl: [7]u8 = @splat(0);
+        const llen: u8 = @intCast(@min(sp.text.len, lbl.len));
+        @memcpy(lbl[0..llen], sp.text[0..llen]);
+        const flags: u32 = protocol.Command.FLAG_FOCUSABLE | (if (sp.checked) protocol.Command.FLAG_CHECKED else 0);
+        var u: protocol.Command = .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = seq },
+            .payload = .{ .upsert_node = .{
+                .node_id = sp.id,
+                .parent_id = 10,
+                .width = 280,
+                .height = 44,
+                .pos_x = 0,
+                .pos_y = 0,
+                .padding = 8,
+                .gap = 6,
+                .radius = 8,
+                .border_width = 1,
+                .shadow_blur = 0,
+                .shadow_offset_y = 0,
+                .fill_rgba = .{ 0.12, 0.15, 0.22, 1.0 },
+                .border_rgba = .{ 0.28, 0.36, 0.50, 1.0 },
+                .shadow_rgba = .{ 0, 0, 0, 0 },
+                .dir = 0,
+                .align_items = 1,
+                .position_mode = 0,
+                .role = @backingInt(sp.role),
+                .flags = flags,
+                .label_len = llen,
+                .label = lbl,
+            } },
+        };
+        u.finalize();
+        _ = g_etch.comp.dispatch(&u) catch return -2;
+        seq += 1;
+    }
+
+    g_etch.seq = seq;
+    while (g_etch.comp.popResponse() != null) {}
+    g_etch.comp.setNodeHref(12, "/overview") catch return -3;
+    g_etch.comp.setNodeHref(13, "/canvas") catch return -3;
+    g_etch.comp.navigate("/overview", false) catch return -4;
+    return 0;
+}
+
+const WasmChunkedWriter = struct {
+    buf: []u8,
+    skip: usize = 0,
+    seen: usize = 0,
+    pos: usize = 0,
+
+    pub fn writeAll(self: *WasmChunkedWriter, bytes: []const u8) error{NoSpaceLeft}!void {
+        const start = self.seen;
+        const end = start + bytes.len;
+        self.seen = end;
+        if (end <= self.skip) return;
+        const src_off = if (self.skip > start) self.skip - start else 0;
+        const avail = self.buf.len - self.pos;
+        if (avail == 0) return;
+        const copy_len = @min(avail, bytes.len - src_off);
+        @memcpy(self.buf[self.pos .. self.pos + copy_len], bytes[src_off .. src_off + copy_len]);
+        self.pos += copy_len;
+    }
+
+    pub fn writeByte(self: *WasmChunkedWriter, b: u8) error{NoSpaceLeft}!void {
+        return self.writeAll(&.{b});
+    }
+
+    pub fn print(self: *WasmChunkedWriter, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}!void {
+        var tmp: [512]u8 = undefined;
+        const written = std.fmt.bufPrint(&tmp, fmt, args) catch return error.NoSpaceLeft;
+        return self.writeAll(written);
+    }
+};
+
+pub export fn burin_wasm_etch_ssr_html() u32 {
+    var w: WasmJsonWriter = .{ .buf = &g_html_buf };
+    g_etch.comp.writeSemanticHtmlWithOptions(&w, .{
+        .title = "Burin Web Demo",
+        .description = "Zero-VDOM Zig WASM SSR HTML5 with 128-byte binary DOM patches and WebGL2 canvas islands.",
+        .canonical_url = "https://burin.dev/demo",
+        .hydration_script_src = "./burin_dom.mjs",
+    }) catch return 0xFFFF_FFFF;
+    return @intCast(w.pos);
+}
+
+pub export fn burin_wasm_etch_ssr_html_chunk(offset: u32) u32 {
+    var w: WasmChunkedWriter = .{ .buf = &g_html_buf, .skip = offset };
+    g_etch.comp.writeSemanticHtmlWithOptions(&w, .{
+        .title = "Burin Web Demo",
+        .description = "Zero-VDOM Zig WASM SSR HTML5 with 128-byte binary DOM patches and WebGL2 canvas islands.",
+        .canonical_url = "https://burin.dev/demo",
+        .hydration_script_src = "./burin_dom.mjs",
+    }) catch return 0;
+    return @intCast(w.pos);
+}
+
+pub const WEBGL2_CANONICAL_VERTEX_GLSL: []const u8 = wasm_bridge.WEBGL2_UBER_VERTEX_GLSL;
+
+pub const WEBGL2_CANONICAL_FRAGMENT_GLSL: []const u8 =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_logical_pos;
+    \\flat in vec4 v_rect;
+    \\flat in vec4 v_radii;
+    \\flat in vec4 v_fill_rgba;
+    \\flat in vec4 v_border_rgba;
+    \\flat in vec4 v_shadow_rgba;
+    \\flat in vec4 v_clip_rect;
+    \\flat in vec4 v_params;
+    \\flat in uint v_kind;
+    \\flat in uint v_flags;
+    \\uniform sampler2D u_glyph_atlas;
+    \\uniform sampler2D u_image_atlas;
+    \\uniform vec2 u_glyph_atlas_size;
+    \\uniform vec2 u_image_atlas_size;
+    \\out vec4 fragColor;
+    \\const uint KIND_BOX = 0u;
+    \\const uint KIND_GLYPH = 1u;
+    \\const uint KIND_BLUR = 2u;
+    \\const uint KIND_GLOW = 3u;
+    \\const uint KIND_SEGMENT = 4u;
+    \\const uint KIND_ARC = 5u;
+    \\const uint KIND_IMAGE = 6u;
+    \\const uint FLAG_CLIP = 1u;
+    \\const uint FLAG_GRADIENT = 2u;
+    \\const uint FLAG_SPECULAR = 4u;
+    \\float sdRoundedBox(vec2 p, vec2 b, float r) {
+    \\    vec2 q = abs(p) - b + r;
+    \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    \\}
+    \\float sdRoundedBox4(vec2 p, vec2 b, vec4 r) {
+    \\    r.xy = (p.x > 0.0) ? r.yz : r.xw;
+    \\    float rad = (p.y > 0.0) ? r.y : r.x;
+    \\    vec2 q = abs(p) - b + rad;
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+    \\}
+    \\float sdSegment(vec2 p, vec2 a, vec2 b) {
+    \\    vec2 pa = p - a, ba = b - a;
+    \\    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    \\    return length(pa - ba * h);
+    \\}
+    \\void main() {
+    \\    if ((v_flags & FLAG_CLIP) != 0u) {
+    \\        if (v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||
+    \\            v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {
+    \\            discard;
+    \\        }
+    \\    }
+    \\    if (v_kind == KIND_GLYPH) {
+    \\        vec2 t = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4));
+    \\        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;
+    \\        vec2 atlas_sz = max(u_glyph_atlas_size, vec2(1.0));
+    \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / atlas_sz;
+    \\        float cov = texture(u_glyph_atlas, uv).r;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\    } else if (v_kind == KIND_BLUR) {
+    \\        vec2 half_ext = v_rect.zw * 0.5;
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(min(half_ext.x, half_ext.y)));
+    \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
+    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
+    \\        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
+    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            col = mix(col, v_border_rgba, ring);
+    \\        }
+    \\        fragColor = vec4(col.rgb, col.a * cov);
+    \\    } else if (v_kind == KIND_GLOW) {
+    \\        vec2 half_ext = max(v_rect.zw * 0.5, vec2(1.0));
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        float d = length((v_logical_pos - center) / half_ext);
+    \\        float t = clamp(1.0 - d, 0.0, 1.0);
+    \\        float falloff = t * t * (3.0 - 2.0 * t);
+    \\        if (falloff <= 0.001) discard;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
+    \\    } else if (v_kind == KIND_ARC) {
+    \\        float sweep = clamp(v_radii.y, 0.0, 6.2831853);
+    \\        if (sweep <= 1e-4) discard;
+    \\        vec2 d = v_logical_pos - v_rect.xy;
+    \\        float radius = v_rect.z;
+    \\        float half_t = max(0.5, v_rect.w * 0.5);
+    \\        float rel = mod(atan(d.y, d.x) - v_radii.x, 6.2831853);
+    \\        float arc_d = abs(length(d) - radius);
+    \\        if (rel > sweep) {
+    \\            vec2 c0 = vec2(cos(v_radii.x), sin(v_radii.x)) * radius;
+    \\            float end_a = v_radii.x + sweep;
+    \\            vec2 c1 = vec2(cos(end_a), sin(end_a)) * radius;
+    \\            arc_d = min(length(d - c0), length(d - c1));
+    \\        }
+    \\        float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
+    \\        vec4 out_col = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\        float glow_r = max(v_radii.z, v_params.y);
+    \\        if (glow_r > 0.5 && v_shadow_rgba.a > 0.001) {
+    \\            float gt = clamp(1.0 - max(0.0, arc_d - half_t) / glow_r, 0.0, 1.0);
+    \\            float ga = v_shadow_rgba.a * gt * gt * (1.0 - cov);
+    \\            out_col = vec4(mix(v_shadow_rgba.rgb, out_col.rgb, clamp(out_col.a / max(out_col.a + ga, 1e-4), 0.0, 1.0)), min(1.0, out_col.a + ga));
+    \\        }
+    \\        if (out_col.a <= 0.001) discard;
+    \\        fragColor = out_col;
+    \\    } else if (v_kind == KIND_IMAGE) {
+    \\        vec2 half_ext = v_rect.zw * 0.5;
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));
+    \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
+    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        vec2 t = clamp((v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4)), 0.0, 1.0);
+    \\        vec2 img_sz = max(u_image_atlas_size, vec2(1.0));
+    \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / img_sz;
+    \\        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;
+    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            float ba = clamp(v_border_rgba.a * ring, 0.0, 1.0);
+    \\            float out_a = ba + tex.a * (1.0 - ba);
+    \\            vec3 out_rgb = (v_border_rgba.rgb * ba + tex.rgb * tex.a * (1.0 - ba)) / max(out_a, 1e-4);
+    \\            tex = vec4(out_rgb, out_a);
+    \\        }
+    \\        fragColor = vec4(tex.rgb, tex.a * cov);
+    \\    } else if (v_kind == KIND_SEGMENT) {
+    \\        float r = max(0.5, v_params.x * 0.5);
+    \\        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);
+    \\        float cov = clamp(0.5 + (r - d), 0.0, 1.0);
+    \\        if (cov <= 0.001) discard;
+    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
+    \\    } else {
+    \\        vec2 half_ext = v_rect.zw * 0.5;
+    \\        vec2 center = v_rect.xy + half_ext;
+    \\        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(min(half_ext.x, half_ext.y)));
+    \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
+    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
+    \\        bool has_grad = (v_flags & FLAG_GRADIENT) != 0u;
+    \\        bool has_spec = (v_flags & FLAG_SPECULAR) != 0u;
+    \\        float sh_blur = v_params.y;
+    \\        vec2 sh_off = (!has_grad && !has_spec) ? v_params.zw : vec2(0.0);
+    \\        float sh_a = 0.0;
+    \\        if (sh_blur > 0.5 && v_shadow_rgba.a > 0.001) {
+    \\            float sh_d = sdRoundedBox4((v_logical_pos - center) - sh_off, half_ext, r4);
+    \\            float st = clamp(1.0 - max(0.0, sh_d) / (sh_blur * 1.6), 0.0, 1.0);
+    \\            sh_a = v_shadow_rgba.a * st * st * (1.0 - cov);
+    \\        }
+    \\        vec4 col = v_fill_rgba;
+    \\        if (has_grad) {
+    \\            float gy = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
+    \\            col = mix(v_fill_rgba, v_border_rgba, gy);
+    \\        }
+    \\        if (!has_grad && v_params.x > 0.01 && v_border_rgba.a > 0.01) {
+    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
+    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
+    \\            col = mix(col, v_border_rgba, ring);
+    \\        }
+    \\        if (has_spec && (v_logical_pos.y - v_rect.y) < 3.0 && v_params.w > 0.001) {
+    \\            float spec = clamp(1.0 - (v_logical_pos.y - v_rect.y) / 3.0, 0.0, 1.0) * clamp(v_params.w, 0.0, 1.0) * 0.35;
+    \\            col.rgb = min(vec3(1.0), col.rgb + vec3(spec));
+    \\        }
+    \\        float box_a = col.a * cov;
+    \\        float total_a = min(1.0, box_a + sh_a);
+    \\        if (total_a <= 0.001) discard;
+    \\        vec3 rgb = (col.rgb * box_a + v_shadow_rgba.rgb * sh_a) / max(total_a, 1e-4);
+    \\        fragColor = vec4(rgb, total_a);
+    \\    }
+    \\}
+;
+
+const DomResyncCursor = struct {
+    active: bool = false,
+    emitted_begin: bool = false,
+    order_pos: u32 = 0,
+    href_pos: u32 = 0,
+    emitted_focus: bool = false,
+    pending_routes: [32]dom_patch.DomPatch = undefined,
+    pending_route_len: u8 = 0,
+    pending_route_pos: u8 = 0,
+};
+
+var g_dom_resync: DomResyncCursor = .{};
+
+fn findSurfaceIdForNode(comp: *const @TypeOf(g_etch.comp), node_id: u32) u32 {
+    if (node_id == 0) return 0;
+    var cur = comp.kernel.arena.findIndexById(node_id) orelse return 0;
+    var guard: u32 = 0;
+    while (cur != layout.INVALID_INDEX and guard < layout.MAX_NODES) : (guard += 1) {
+        const n = &comp.kernel.arena.nodes[cur];
+        if (!n.alive) break;
+        for (&comp.surfaces) |*s| {
+            if (s.alive and s.root_node_id == n.id) return s.surface_id;
+        }
+        cur = n.parent_idx;
+    }
+    return comp.focused_surface;
+}
+
+fn beginWasmDomResync() void {
+    if (g_etch.comp.kernel.layout_dirty) {
+        g_etch.comp.kernel.arena.computeLayout(
+            @floatFromInt(g_etch.comp.kernel.viewport_w),
+            @floatFromInt(g_etch.comp.kernel.viewport_h),
+        );
+        g_etch.comp.kernel.layout_dirty = false;
+    }
+    var preserved_routes: [32]dom_patch.DomPatch = undefined;
+    var preserved_len: u8 = 0;
+    while (g_dom_resync.pending_route_pos < g_dom_resync.pending_route_len) : (g_dom_resync.pending_route_pos += 1) {
+        if (preserved_len < preserved_routes.len) {
+            preserved_routes[preserved_len] = g_dom_resync.pending_routes[g_dom_resync.pending_route_pos];
+            preserved_len += 1;
+        }
+    }
+    while (g_etch.comp.dom_patches.pop()) |p| {
+        if (p.op == @backingInt(dom_patch.PatchOp.push_route) or p.op == @backingInt(dom_patch.PatchOp.replace_route)) {
+            if (preserved_len < preserved_routes.len) {
+                preserved_routes[preserved_len] = p;
+                preserved_len += 1;
+            }
+        }
+    }
+    g_etch.comp.dom_patches.clear();
+    g_dom_resync = .{
+        .active = true,
+        .emitted_begin = false,
+        .order_pos = 0,
+        .href_pos = 0,
+        .emitted_focus = false,
+        .pending_routes = preserved_routes,
+        .pending_route_len = preserved_len,
+        .pending_route_pos = 0,
+    };
+}
+
+fn drainWasmDomPatchesPaginated(out_bytes: []u8) usize {
+    var written: usize = 0;
+    if (g_etch.comp.dom_patches.overflowed) {
+        beginWasmDomResync();
+    } else if (g_dom_resync.active and g_etch.comp.dom_patches.count > 0) {
+        // A mutation arrived between resync pages; restart the snapshot while preserving queued route operations.
+        beginWasmDomResync();
+    } else if (!g_dom_resync.active) {
+        return g_etch.comp.dom_patches.drainBytes(out_bytes);
+    }
+
+    if (g_dom_resync.order_pos > g_etch.comp.kernel.arena.order_len) {
+        g_dom_resync.order_pos = g_etch.comp.kernel.arena.order_len;
+    }
+    const comp_root_id: u32 = 0xFFFF_FFFE;
+    while (g_dom_resync.active and written + 128 <= out_bytes.len) {
+        if (g_dom_resync.pending_route_pos < g_dom_resync.pending_route_len) {
+            const rp = g_dom_resync.pending_routes[g_dom_resync.pending_route_pos];
+            g_dom_resync.pending_route_pos += 1;
+            @memcpy(out_bytes[written .. written + 128], rp.asBytes());
+            written += 128;
+            continue;
+        }
+        if (!g_dom_resync.emitted_begin) {
+            const p = dom_patch.DomPatch.initText(
+                .resync,
+                0,
+                0,
+                g_etch.comp.focused_surface,
+                0,
+                dom_patch.DomPatch.FLAG_RESYNC_BEGIN,
+                .{ 0, 0, 0, 0 },
+                g_etch.comp.route.pathSlice(),
+            );
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            g_dom_resync.emitted_begin = true;
+            continue;
+        }
+
+        var emitted_node = false;
+        while (g_dom_resync.order_pos < g_etch.comp.kernel.arena.order_len) {
+            const idx = g_etch.comp.kernel.arena.order_buf[g_dom_resync.order_pos];
+            g_dom_resync.order_pos += 1;
+            const nd = &g_etch.comp.kernel.arena.nodes[idx];
+            if (!nd.alive or nd.id == comp_root_id) continue;
+            const parent_id: u32 = if (nd.parent_idx == layout.INVALID_INDEX) 0 else blk: {
+                const pid = g_etch.comp.kernel.arena.nodes[nd.parent_idx].id;
+                break :blk if (pid == comp_root_id) 0 else pid;
+            };
+            const sid = findSurfaceIdForNode(&g_etch.comp, nd.id);
+            var pflags: u8 = 0;
+            if (nd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+            if (nd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+            if (g_etch.comp.focused_node == nd.id) pflags |= dom_patch.DomPatch.FLAG_FOCUSED;
+            const p = dom_patch.DomPatch.initText(
+                .insert_node,
+                nd.id,
+                parent_id,
+                sid,
+                @backingInt(nd.style.role),
+                pflags,
+                nd.presentedRect(),
+                nd.labelSlice(),
+            );
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            emitted_node = true;
+            break;
+        }
+        if (emitted_node) continue;
+
+        var emitted_href = false;
+        while (g_dom_resync.href_pos < g_etch.comp.hrefs.entries.len) {
+            const h_idx = g_dom_resync.href_pos;
+            g_dom_resync.href_pos += 1;
+            const entry = &g_etch.comp.hrefs.entries[h_idx];
+            if (!entry.occupied) continue;
+            const sid = findSurfaceIdForNode(&g_etch.comp, entry.node_id);
+            const p = dom_patch.DomPatch.initText(
+                .set_href,
+                entry.node_id,
+                0,
+                sid,
+                @backingInt(layout.Role.link),
+                0,
+                .{ 0, 0, 0, 0 },
+                entry.slice(),
+            );
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            emitted_href = true;
+            break;
+        }
+        if (emitted_href) continue;
+
+        if (!g_dom_resync.emitted_focus) {
+            g_dom_resync.emitted_focus = true;
+            var p: dom_patch.DomPatch = undefined;
+            if (g_etch.comp.focused_node != 0) {
+                if (g_etch.comp.kernel.arena.findIndexById(g_etch.comp.focused_node)) |fidx| {
+                    const fnd = &g_etch.comp.kernel.arena.nodes[fidx];
+                    const sid = findSurfaceIdForNode(&g_etch.comp, fnd.id);
+                    var pflags: u8 = dom_patch.DomPatch.FLAG_FOCUSED;
+                    if (fnd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                    if (fnd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
+                    p = dom_patch.DomPatch.initText(
+                        .set_focus,
+                        fnd.id,
+                        0,
+                        sid,
+                        @backingInt(fnd.style.role),
+                        pflags,
+                        fnd.presentedRect(),
+                        "",
+                    );
+                } else {
+                    p = dom_patch.DomPatch.initText(.set_focus, 0, 0, g_etch.comp.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, "");
+                }
+            } else {
+                p = dom_patch.DomPatch.initText(.set_focus, 0, 0, g_etch.comp.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, "");
+            }
+            @memcpy(out_bytes[written .. written + 128], p.asBytes());
+            written += 128;
+            continue;
+        }
+
+        const end_p = dom_patch.DomPatch.initText(
+            .resync,
+            0,
+            0,
+            g_etch.comp.focused_surface,
+            0,
+            dom_patch.DomPatch.FLAG_RESYNC_END,
+            .{ 0, 0, 0, 0 },
+            g_etch.comp.route.pathSlice(),
+        );
+        @memcpy(out_bytes[written .. written + 128], end_p.asBytes());
+        written += 128;
+        g_dom_resync = .{};
+        break;
+    }
+    return written;
+}
+
+pub export fn burin_wasm_etch_drain_dom_patches() u32 {
+    return @intCast(drainWasmDomPatchesPaginated(&g_dom_patch_buf));
+}
+
+pub export fn burin_wasm_etch_resync_dom() u32 {
+    beginWasmDomResync();
+    return @intCast(drainWasmDomPatchesPaginated(&g_dom_patch_buf));
+}
+
+pub export fn burin_wasm_webgl2_vert_glsl_ptr() [*]const u8 {
+    return WEBGL2_CANONICAL_VERTEX_GLSL.ptr;
+}
+
+pub export fn burin_wasm_webgl2_vert_glsl_len() u32 {
+    return @intCast(WEBGL2_CANONICAL_VERTEX_GLSL.len);
+}
+
+pub export fn burin_wasm_webgl2_frag_glsl_ptr() [*]const u8 {
+    return WEBGL2_CANONICAL_FRAGMENT_GLSL.ptr;
+}
+
+pub export fn burin_wasm_webgl2_frag_glsl_len() u32 {
+    return @intCast(WEBGL2_CANONICAL_FRAGMENT_GLSL.len);
+}
+
+pub export fn burin_wasm_etch_navigate(ptr: [*]const u8, len: u32) i32 {
+    if (len == 0 or len > 92) return -2;
+    g_etch.comp.navigate(ptr[0..len], false) catch return -2;
+    return 0;
+}
+
+pub export fn burin_wasm_etch_set_node_href(node_id: u32, ptr: [*]const u8, len: u32) i32 {
+    if (len == 0 or len > 92) return -2;
+    g_etch.comp.setNodeHref(node_id, ptr[0..len]) catch |err| switch (err) {
+        error.InvalidUrl => return -2,
+        error.TableFull => return -3,
+        error.InvalidNode => return -4,
+    };
+    return 0;
+}
+
+pub export fn burin_wasm_etch_invoke_node(node_id: u32) i32 {
+    const action_kind: protocol.ActionKind = blk: {
+        if (g_etch.comp.kernel.arena.findIndexById(node_id)) |idx| {
+            if (g_etch.comp.kernel.arena.nodes[idx].style.role == .switch_ctrl) {
+                break :blk .toggle;
+            }
+        }
+        break :blk .click;
+    };
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = g_etch.seq },
+        .payload = .{ .invoke_node = .{ .node_id = node_id, .action = @backingInt(action_kind) } },
+    };
+    g_etch.seq +%= 1;
+    cmd.finalize();
+    const emitted = g_etch.comp.dispatch(&cmd) catch return -2;
+    var saw_err = false;
+    var i: u32 = 0;
+    while (i < emitted) : (i += 1) {
+        if (g_etch.comp.outbox.popBack()) |resp| {
+            if (resp.header.kind == @backingInt(protocol.ResponseKind.err)) saw_err = true;
+        }
+    }
+    return if (saw_err) -4 else 0;
+}
+
+pub export fn burin_wasm_etch_focus_node(node_id: u32) i32 {
+    if (node_id == 0) {
+        g_etch.comp.focused_node = 0;
+        _ = g_etch.comp.dom_patches.push(
+            dom_patch.DomPatch.initText(.set_focus, 0, 0, g_etch.comp.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, ""),
+        );
+        return 0;
+    }
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = g_etch.seq },
+        .payload = .{ .invoke_node = .{ .node_id = node_id, .action = @backingInt(protocol.ActionKind.focus) } },
+    };
+    g_etch.seq +%= 1;
+    cmd.finalize();
+    const emitted = g_etch.comp.dispatch(&cmd) catch return -2;
+    var saw_err = false;
+    var i: u32 = 0;
+    while (i < emitted) : (i += 1) {
+        if (g_etch.comp.outbox.popBack()) |resp| {
+            if (resp.header.kind == @backingInt(protocol.ResponseKind.err)) saw_err = true;
+        }
+    }
+    return if (saw_err) -4 else 0;
+}
+
+pub export fn burin_wasm_etch_set_value(node_id: u32, ptr: [*]const u8, len: u32) i32 {
+    if (len > 63) return -2;
+    var txt: [63]u8 = @splat(0);
+    if (len > 0) @memcpy(txt[0..len], ptr[0..len]);
+    var cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = g_etch.seq },
+        .payload = .{ .invoke_node = .{
+            .node_id = node_id,
+            .action = @backingInt(protocol.ActionKind.set_value),
+            .text_len = @intCast(len),
+            .text = txt,
+        } },
+    };
+    g_etch.seq +%= 1;
+    cmd.finalize();
+    const emitted = g_etch.comp.dispatch(&cmd) catch return -2;
+    var saw_err = false;
+    var i: u32 = 0;
+    while (i < emitted) : (i += 1) {
+        if (g_etch.comp.outbox.popBack()) |resp| {
+            if (resp.header.kind == @backingInt(protocol.ResponseKind.err)) saw_err = true;
+        }
+    }
+    return if (saw_err) -4 else 0;
+}
+
+pub export fn burin_wasm_etch_island_instances_ptr() [*]const u8 {
+    return @ptrCast(&g_island_instances);
+}
+
+pub export fn burin_wasm_etch_island_step(width: f32, height: f32, dt_ns: u64) u32 {
+    const w = if (std.math.isFinite(width) and width > 16.0) width else 640.0;
+    const h = if (std.math.isFinite(height) and height > 16.0) height else 360.0;
+    const dt_s: f32 = @floatCast(@min(@as(f64, @floatFromInt(dt_ns)) / 1_000_000_000.0, 0.05));
+    g_island_phase += dt_s * 1.8;
+
+    const hash_bits = g_etch.comp.stateHash64();
+    const full_route = g_etch.comp.route.pathSlice();
+    const route_end = std.mem.indexOfAny(u8, full_route, "?#") orelse full_route.len;
+    const route = full_route[0..route_end];
+    const is_telemetry = std.mem.eql(u8, route, "/telemetry");
+    const is_canvas = std.mem.eql(u8, route, "/canvas");
+
+    var count: u32 = 0;
+    const bars: u32 = 24;
+    const pad: f32 = 24.0;
+    const gap: f32 = 6.0;
+    const bar_w = @max(6.0, (w - pad * 2.0 - gap * @as(f32, @floatFromInt(bars - 1))) / @as(f32, @floatFromInt(bars)));
+
+    var i: u32 = 0;
+    while (i < bars) : (i += 1) {
+        const fi: f32 = @floatFromInt(i);
+        const seed_shift: f32 = @floatFromInt((hash_bits >> @intCast(i % 48)) & 0x7);
+        const wave = 0.5 + 0.45 * @sin(g_island_phase + fi * (if (is_telemetry) @as(f32, 0.45) else @as(f32, 0.28)) + seed_shift * 0.25);
+        const bar_h = @max(14.0, (h - 96.0) * wave);
+        const x = pad + fi * (bar_w + gap);
+        const y = h - pad - bar_h;
+        const fill: [4]f32 = if (is_canvas)
+            .{ 0.20, 0.83, 0.60, 0.92 }
+        else if (is_telemetry)
+            .{ 0.98, 0.65, 0.24, 0.92 }
+        else
+            .{ 0.22, 0.74, 0.97, 0.92 };
+
+        g_island_instances[count] = .{
+            .rect = .{ x, y, bar_w, bar_h },
+            .radii = .{ 5, 5, 2, 2 },
+            .fill_rgba = fill,
+            .border_rgba = .{ 1.0, 1.0, 1.0, 0.14 },
+            .border_width = 1.0,
+            .node_id = 1000 + i,
+            .z_order = count,
+        };
+        count += 1;
+    }
+
+    const cx = w * 0.5;
+    const cy = h * 0.34;
+    var orb: u32 = 0;
+    while (orb < 8) : (orb += 1) {
+        const ang = g_island_phase * 0.9 + @as(f32, @floatFromInt(orb)) * (std.math.pi * 2.0 / 8.0);
+        const rx = cx + @cos(ang) * (w * 0.26) - 9.0;
+        const ry = cy + @sin(ang) * (h * 0.20) - 9.0;
+        g_island_instances[count] = .{
+            .rect = .{ rx, ry, 18.0, 18.0 },
+            .radii = .{ 9, 9, 9, 9 },
+            .fill_rgba = .{ 0.96, 0.98, 1.0, 0.85 },
+            .border_rgba = .{ 0.22, 0.74, 0.97, 0.95 },
+            .border_width = 2.0,
+            .node_id = 2000 + orb,
+            .z_order = count,
+        };
+        count += 1;
+    }
+    return count;
+}
+
 pub export fn burin_wasm_set_mode(mode: u32) void {
     g_mode = if (mode < MODE_COUNT) mode else MODE_ATELIER;
     g_dragging_split = false;
@@ -431,7 +1149,7 @@ pub export fn burin_wasm_get_mode() u32 {
 }
 
 pub export fn burin_wasm_cursor_kind() u32 {
-    return @intFromEnum(g_last_cursor);
+    return @backingInt(g_last_cursor);
 }
 
 pub export fn burin_wasm_game_state_ptr() [*]const f32 {
@@ -476,16 +1194,18 @@ pub export fn burin_wasm_pointer_down(x: f32, y: f32) void {
     switch (g_mode) {
         MODE_ATELIER => {
             if (x >= 718.0 and x <= 926.0) {
-                if (y >= 212.0 and y <= 246.0) g_classic.atelier_show_bands = !g_classic.atelier_show_bands
-                else if (y >= 256.0 and y <= 290.0) g_classic.atelier_show_pts = !g_classic.atelier_show_pts
-                else if (y >= 324.0 and y <= 354.0) g_classic.atelier_px = 48.0 + std.math.clamp((x - 718.0) / 208.0, 0.0, 1.0) * 1152.0
-                else if (y >= 464.0 and y <= 500.0) g_classic.atelier_overflow_fit = !g_classic.atelier_overflow_fit;
+                if (y >= 212.0 and y <= 246.0) g_classic.atelier_show_bands = !g_classic.atelier_show_bands else if (y >= 256.0 and y <= 290.0) g_classic.atelier_show_pts = !g_classic.atelier_show_pts else if (y >= 324.0 and y <= 354.0) g_classic.atelier_px = 48.0 + std.math.clamp((x - 718.0) / 208.0, 0.0, 1.0) * 1152.0 else if (y >= 464.0 and y <= 500.0) g_classic.atelier_overflow_fit = !g_classic.atelier_overflow_fit;
             }
         },
         MODE_APEX => {
             if (y >= 462.0 and y <= 504.0) {
-                if (x >= 716.0 and x <= 818.0) { g_classic.apex_pos_btc += 0.25; g_classic.apex_price += 18.4; }
-                else if (x >= 826.0 and x <= 928.0) { g_classic.apex_pos_btc -= 0.25; g_classic.apex_price -= 16.2; }
+                if (x >= 716.0 and x <= 818.0) {
+                    g_classic.apex_pos_btc += 0.25;
+                    g_classic.apex_price += 18.4;
+                } else if (x >= 826.0 and x <= 928.0) {
+                    g_classic.apex_pos_btc -= 0.25;
+                    g_classic.apex_price -= 16.2;
+                }
             }
         },
         MODE_PRISM => {
@@ -528,22 +1248,30 @@ pub export fn burin_wasm_pointer_down(x: f32, y: f32) void {
                 g_classic.orb_drag_y = y;
             } else if (y >= 390.0 and y <= 490.0 and x >= 620.0 and x <= 930.0) {
                 const ki: usize = @min(2, @as(usize, @intFromFloat(@max(0.0, (x - 620.0) / 106.0))));
-                if (ki == 0) g_classic.knob_freq = @mod(g_classic.knob_freq + 0.2, 1.0)
-                else if (ki == 1) g_classic.knob_phase = @mod(g_classic.knob_phase + 0.2, 1.0)
-                else g_classic.knob_orbit = @mod(g_classic.knob_orbit + 0.2, 1.0);
+                if (ki == 0) g_classic.knob_freq = @mod(g_classic.knob_freq + 0.2, 1.0) else if (ki == 1) g_classic.knob_phase = @mod(g_classic.knob_phase + 0.2, 1.0) else g_classic.knob_orbit = @mod(g_classic.knob_orbit + 0.2, 1.0);
             }
         },
         MODE_POP => {
             if (y >= 464.0 and y <= 516.0) {
                 const bi: usize = @min(3, @as(usize, @intFromFloat(@max(0.0, (x - 22.0) / 234.0))));
-                if (bi == 0) { g_classic.pop_gravity = -g_classic.pop_gravity; g_classic.pop_zero_g = false; g_classic.pop_score += 8; }
-                else if (bi == 1) {
-                    for (&g_classic.balls) |*b| { b.vx += (b.x - 480.0) * 1.4; b.vy -= 360.0; }
+                if (bi == 0) {
+                    g_classic.pop_gravity = -g_classic.pop_gravity;
+                    g_classic.pop_zero_g = false;
+                    g_classic.pop_score += 8;
+                } else if (bi == 1) {
+                    for (&g_classic.balls) |*b| {
+                        b.vx += (b.x - 480.0) * 1.4;
+                        b.vy -= 360.0;
+                    }
                     g_classic.pop_score += 12;
                 } else if (bi == 2) {
-                    for (&g_classic.balls) |*b| { b.col_idx = (b.col_idx + 1) % 5; }
+                    for (&g_classic.balls) |*b| {
+                        b.col_idx = (b.col_idx + 1) % 5;
+                    }
                     g_classic.pop_score += 5;
-                } else { g_classic.pop_zero_g = !g_classic.pop_zero_g; }
+                } else {
+                    g_classic.pop_zero_g = !g_classic.pop_zero_g;
+                }
             } else if (x >= 22.0 and x <= 938.0 and y >= 76.0 and y <= 444.0) {
                 for (&g_classic.balls) |*b| {
                     const dx = b.x - x;
@@ -718,14 +1446,14 @@ fn stepMyceliumCloth(dt_s: f32) void {
             const y = g_pos_y[idx];
             var fx = (g_rest_x[idx] - x) * 24.0 +
                 ((g_pos_x[idx - 1] + WCELL_WORLD - x) +
-                (g_pos_x[idx + 1] - WCELL_WORLD - x) +
-                (g_pos_x[idx - WNET_COLS] - x) +
-                (g_pos_x[idx + WNET_COLS] - x)) * 16.0;
+                    (g_pos_x[idx + 1] - WCELL_WORLD - x) +
+                    (g_pos_x[idx - WNET_COLS] - x) +
+                    (g_pos_x[idx + WNET_COLS] - x)) * 16.0;
             var fy = (g_rest_y[idx] - y) * 24.0 +
                 ((g_pos_y[idx - 1] - y) +
-                (g_pos_y[idx + 1] - y) +
-                (g_pos_y[idx - WNET_COLS] + WCELL_WORLD - y) +
-                (g_pos_y[idx + WNET_COLS] - WCELL_WORLD - y)) * 16.0;
+                    (g_pos_y[idx + 1] - y) +
+                    (g_pos_y[idx - WNET_COLS] + WCELL_WORLD - y) +
+                    (g_pos_y[idx + WNET_COLS] - WCELL_WORLD - y)) * 16.0;
 
             const d1x = x - o1x;
             const d1y = y - o1y;
@@ -783,8 +1511,8 @@ inline fn drawFastEdge(pixels: []u8, w: u32, h: u32, x0: f32, y0: f32, x1: f32, 
 }
 
 pub export fn burin_wasm_render_rgba() [*]const u8 {
-    const w = g_kernel.viewport_w;
-    const h = g_kernel.viewport_h;
+    const w = @min(g_kernel.viewport_w, MAX_WASM_W);
+    const h = @min(g_kernel.viewport_h, MAX_WASM_H);
     const len: usize = @as(usize, w) * @as(usize, h) * 4;
     var fb = cpu_raster.Framebuffer.init(w, h, g_pixels[0..len]);
     const tok = theme.resolve(g_dark_mode);
@@ -914,10 +1642,10 @@ fn renderMyceliumPetri(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, w: u32
     const text_mid: theme.Color = .{ 0.52, 0.74, 0.68, 1.0 };
     const ink: theme.Color = .{ 0.04, 0.06, 0.05, 1.0 };
     const species_cols = [4]theme.Color{
-        .{ 0.64, 1.0, 0.07, 1.0 },   // Bioluminescent Lime (Physarum)
-        .{ 0.24, 0.94, 0.84, 1.0 },  // Abyssal Cyan (Mycena)
-        .{ 0.98, 0.78, 0.22, 1.0 },  // Golden Amber (Cordyceps)
-        .{ 0.84, 0.56, 1.0, 1.0 },   // Ultraviolet Spore (Panellus)
+        .{ 0.64, 1.0, 0.07, 1.0 }, // Bioluminescent Lime (Physarum)
+        .{ 0.24, 0.94, 0.84, 1.0 }, // Abyssal Cyan (Mycena)
+        .{ 0.98, 0.78, 0.22, 1.0 }, // Golden Amber (Cordyceps)
+        .{ 0.84, 0.56, 1.0, 1.0 }, // Ultraviolet Spore (Panellus)
     };
     const species_names = [4][]const u8{
         "PHYSARUM POLYCEPHALUM",
@@ -952,7 +1680,7 @@ fn renderMyceliumPetri(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, w: u32
                 .rect = .{ px, py, nx, ny },
                 .fill_rgba = bio,
                 .border_width = if (seg < 2) 2.0 else 1.5,
-                .kind = @intFromEnum(instance.Kind.segment),
+                .kind = @backingInt(instance.Kind.segment),
             }) catch {};
             ui.push(.{
                 .rect = .{ nx - 2.5, ny - 2.5, 5.0, 5.0 },
@@ -1059,10 +1787,10 @@ fn renderSpringNet(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, w: u32, h:
     }
 
     ui.registerCursor(0, 0, @floatFromInt(w), @floatFromInt(h), .grab);
-    ui.push(.{ .rect = .{ 18, 14, @floatFromInt(w - 36), 44 }, .radii = .{ 12, 12, 12, 12 }, .fill_rgba = .{ 0.04, 0.10, 0.07, 0.80 }, .border_rgba = .{ 0.45, 0.82, 0.55, 0.45 }, .border_width = 1.2, .shadow_blur = 10.0, .kind = @intFromEnum(instance.Kind.backdrop_blur) }) catch {};
+    ui.push(.{ .rect = .{ 18, 14, @floatFromInt(w - 36), 44 }, .radii = .{ 12, 12, 12, 12 }, .fill_rgba = .{ 0.04, 0.10, 0.07, 0.80 }, .border_rgba = .{ 0.45, 0.82, 0.55, 0.45 }, .border_width = 1.2, .shadow_blur = 10.0, .kind = @backingInt(instance.Kind.backdrop_blur) }) catch {};
     ui.textBox(34, 28, 720, 18, "SPRING NET // 8,160-NODE COUPLED SPRING-CLOTH (MOVE + SCROLL)", 13, .{ 0.92, 0.98, 0.92, 1.0 }, .clip, 0) catch {};
 
-    ui.push(.{ .rect = .{ @as(f32, @floatFromInt(w)) - 336.0, @as(f32, @floatFromInt(h)) - 114.0, 318.0, 96.0 }, .radii = .{ 14, 14, 14, 14 }, .fill_rgba = .{ 0.04, 0.10, 0.07, 0.82 }, .border_rgba = .{ 0.88, 0.72, 0.30, 0.55 }, .border_width = 1.2, .shadow_blur = 10.0, .kind = @intFromEnum(instance.Kind.backdrop_blur) }) catch {};
+    ui.push(.{ .rect = .{ @as(f32, @floatFromInt(w)) - 336.0, @as(f32, @floatFromInt(h)) - 114.0, 318.0, 96.0 }, .radii = .{ 14, 14, 14, 14 }, .fill_rgba = .{ 0.04, 0.10, 0.07, 0.82 }, .border_rgba = .{ 0.88, 0.72, 0.30, 0.55 }, .border_width = 1.2, .shadow_blur = 10.0, .kind = @backingInt(instance.Kind.backdrop_blur) }) catch {};
     var cbuf: [48]u8 = undefined;
     const cstr = std.fmt.bufPrint(&cbuf, "{d} / 8,160 NODES", .{on_screen}) catch "NODES";
     ui.textBox(@as(f32, @floatFromInt(w)) - 318.0, @as(f32, @floatFromInt(h)) - 96.0, 280.0, 22.0, cstr, 17, .{ 0.96, 0.84, 0.44, 1.0 }, .clip, 0) catch {};
@@ -1112,7 +1840,7 @@ test "all 11 studio apps render cleanly, phantasm supports 0-char backspace and 
     burin_wasm_set_mode(MODE_ATELIER);
     burin_wasm_pointer_move(760, 336);
     _ = burin_wasm_render_rgba();
-    try std.testing.expectEqual(@as(u32, @intFromEnum(kit.CursorKind.ew_resize)), burin_wasm_cursor_kind());
+    try std.testing.expectEqual(@as(u32, @backingInt(kit.CursorKind.ew_resize)), burin_wasm_cursor_kind());
 
     // Verify interactive MODE_ETCH toggles, forwards external input, rewinds, and exports semantic JSON.
     burin_wasm_set_mode(MODE_ETCH);
@@ -1128,4 +1856,32 @@ test "all 11 studio apps render cleanly, phantasm supports 0-char backspace and 
     try std.testing.expect(std.mem.indexOf(u8, g_json_buf[0..jlen], "\"protocol\":\"etch\"") != null);
     _ = burin_wasm_render_rgba();
     try std.testing.expectEqual(@as(u32, 0), burin_wasm_verify_current_frame());
+}
+
+test "wasm web demo exports emit SSR HTML5, binary DomPatchRing frames, and WebGL2 island instances" {
+    try std.testing.expectEqual(@as(i32, 0), burin_wasm_init(960, 540));
+    try std.testing.expectEqual(@as(i32, 0), burin_wasm_etch_init_web_demo());
+
+    const hlen = burin_wasm_etch_ssr_html();
+    try std.testing.expect(hlen > 0);
+    const html = g_html_buf[0..hlen];
+    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/overview\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-burin-island-id=") != null);
+
+    const pbytes = burin_wasm_etch_drain_dom_patches();
+    try std.testing.expect(pbytes > 0 and pbytes % 128 == 0);
+
+    const h0 = burin_wasm_etch_state_hash();
+    try std.testing.expectEqual(@as(i32, 0), burin_wasm_etch_invoke_node(14));
+    try std.testing.expect(burin_wasm_etch_state_hash() != h0);
+    try std.testing.expect(burin_wasm_etch_drain_dom_patches() >= 128);
+
+    const val = "gpu-60fps";
+    try std.testing.expectEqual(@as(i32, 0), burin_wasm_etch_set_value(17, val.ptr, val.len));
+    try std.testing.expect(burin_wasm_etch_drain_dom_patches() >= 128);
+
+    const route = "/telemetry";
+    try std.testing.expectEqual(@as(i32, 0), burin_wasm_etch_navigate(route.ptr, route.len));
+    const n_inst = burin_wasm_etch_island_step(640.0, 360.0, 16_666_667);
+    try std.testing.expectEqual(@as(u32, 32), n_inst);
 }

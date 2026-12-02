@@ -409,6 +409,104 @@ uint32_t    burin_etch_route(EtchHandle *handle, uint8_t *out_buf, uint32_t out_
 int32_t     burin_etch_set_node_href(EtchHandle *handle, uint32_t node_id, const uint8_t *href_ptr, uint32_t href_len);
 
 
+
+/* =========================================================================
+ * Platform Idiom & Desktop Ergonomics C-ABI (matches src/platform.zig)
+ * ========================================================================= */
+
+#ifndef BURIN_MOD_SHIFT
+#define BURIN_MOD_SHIFT (1U << 0)
+#define BURIN_MOD_CTRL  (1U << 1)
+#define BURIN_MOD_ALT   (1U << 2)
+#define BURIN_MOD_SUPER (1U << 3)
+#endif
+
+typedef enum BurinPlatformIdiom {
+    BURIN_IDIOM_MACOS_AQUA        = 0,
+    BURIN_IDIOM_WINDOWS_FLUENT    = 1,
+    BURIN_IDIOM_LINUX_FREEDESKTOP = 2,
+    BURIN_IDIOM_WEB_DOM           = 3
+} BurinPlatformIdiom;
+
+typedef enum BurinDesktopSurfaceRole {
+    BURIN_SURFACE_ROLE_PRIMARY_WINDOW     = 0,
+    BURIN_SURFACE_ROLE_HUD_PANEL          = 1,
+    BURIN_SURFACE_ROLE_POPOVER_FLYOUT     = 2,
+    BURIN_SURFACE_ROLE_STATUS_MENU_POPUP  = 3,
+    BURIN_SURFACE_ROLE_INSPECTOR_UTILITY  = 4
+} BurinDesktopSurfaceRole;
+
+typedef enum BurinShortcutKey {
+    BURIN_KEY_NONE           = 0,
+    BURIN_KEY_A              = 1,
+    BURIN_KEY_C              = 2,
+    BURIN_KEY_V              = 3,
+    BURIN_KEY_X              = 4,
+    BURIN_KEY_Z              = 5,
+    BURIN_KEY_Y              = 6,
+    BURIN_KEY_W              = 7,
+    BURIN_KEY_Q              = 8,
+    BURIN_KEY_I              = 9,
+    BURIN_KEY_COMMA          = 10,
+    BURIN_KEY_BACKSPACE      = 11,
+    BURIN_KEY_DELETE_FORWARD = 12,
+    BURIN_KEY_ARROW_LEFT     = 13,
+    BURIN_KEY_ARROW_RIGHT    = 14,
+    BURIN_KEY_HOME           = 15,
+    BURIN_KEY_END            = 16
+} BurinShortcutKey;
+
+typedef enum BurinShortcutAction {
+    BURIN_SHORTCUT_COPY                 = 0,
+    BURIN_SHORTCUT_CUT                  = 1,
+    BURIN_SHORTCUT_PASTE                = 2,
+    BURIN_SHORTCUT_UNDO                 = 3,
+    BURIN_SHORTCUT_REDO                 = 4,
+    BURIN_SHORTCUT_SELECT_ALL           = 5,
+    BURIN_SHORTCUT_DELETE_WORD_BACKWARD = 6,
+    BURIN_SHORTCUT_DELETE_WORD_FORWARD  = 7,
+    BURIN_SHORTCUT_DELETE_LINE_BACKWARD = 8,
+    BURIN_SHORTCUT_MOVE_WORD_LEFT       = 9,
+    BURIN_SHORTCUT_MOVE_WORD_RIGHT      = 10,
+    BURIN_SHORTCUT_SELECT_WORD_LEFT     = 11,
+    BURIN_SHORTCUT_SELECT_WORD_RIGHT    = 12,
+    BURIN_SHORTCUT_MOVE_LINE_START      = 13,
+    BURIN_SHORTCUT_MOVE_LINE_END        = 14,
+    BURIN_SHORTCUT_SELECT_LINE_START    = 15,
+    BURIN_SHORTCUT_SELECT_LINE_END      = 16,
+    BURIN_SHORTCUT_CLOSE_SURFACE        = 17,
+    BURIN_SHORTCUT_QUIT_APP             = 18,
+    BURIN_SHORTCUT_OPEN_PREFERENCES     = 19,
+    BURIN_SHORTCUT_TOGGLE_INSPECTOR     = 20
+} BurinShortcutAction;
+
+typedef enum BurinChromeMetricIndex {
+    BURIN_CHROME_TITLEBAR_HEIGHT_PX         = 0,
+    BURIN_CHROME_LEADING_CONTROLS_INSET_PX  = 1,
+    BURIN_CHROME_TRAILING_CONTROLS_INSET_PX = 2,
+    BURIN_CHROME_CORNER_RADIUS_PX           = 3,
+    BURIN_CHROME_RESIZE_BORDER_PX           = 4
+} BurinChromeMetricIndex;
+
+uint8_t burin_platform_native_idiom(void);
+int32_t burin_platform_resolve_shortcut(uint8_t idiom_ordinal, uint8_t mods, uint8_t key_ordinal);
+int32_t burin_platform_dialog_confirm_first(uint8_t idiom_ordinal);
+
+/* Writes 5 physical-pixel floats scaled by scale_factor (clamped to [0.5, 4.0]) into out_metrics_5[0..5]
+ * indexed by BurinChromeMetricIndex:
+ *   [0] = titlebar_height_px
+ *   [1] = leading_controls_inset_px
+ *   [2] = trailing_controls_inset_px
+ *   [3] = corner_radius_px
+ *   [4] = resize_border_px
+ * Returns 0 on success, -1 if out_metrics_5 is NULL, -2 on invalid idiom_ordinal, -3 on invalid surface_role_ordinal. */
+int32_t burin_platform_chrome_metrics(
+    uint8_t idiom_ordinal,
+    uint8_t surface_role_ordinal,
+    float   scale_factor,
+    float  *out_metrics_5
+);
+
 #ifdef __cplusplus
 }
 #endif

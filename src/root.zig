@@ -41,6 +41,7 @@ pub const cpu_raster = @import("cpu_raster.zig");
 pub const gpu = @import("gpu.zig");
 pub const parity = @import("parity.zig");
 pub const transport = @import("transport.zig");
+pub const platform = @import("platform.zig");
 pub const shell = @import("shell.zig");
 pub const c_api = @import("c_api.zig");
 pub const kernel = @import("kernel.zig");
@@ -97,6 +98,7 @@ test {
     _ = gpu;
     _ = parity;
     _ = transport;
+    _ = platform;
     _ = shell;
     _ = c_api;
     _ = kernel;

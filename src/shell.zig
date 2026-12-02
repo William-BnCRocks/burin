@@ -4,18 +4,26 @@ const kernel_mod = @import("kernel.zig");
 const protocol = @import("protocol.zig");
 const scroll_mod = @import("scroll.zig");
 const input_mod = @import("input.zig");
+const platform = @import("platform.zig");
 
-pub const MAX_SHELL_ACTIONS: u32 = 64;
+pub const MAX_DESKTOP_ACTIONS: u32 = 64;
+pub const MAX_SHELL_ACTIONS: u32 = MAX_DESKTOP_ACTIONS;
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
-/// Normalized OS window events produced by thin native shells (macOS Cocoa, Win32, Wayland, Headless).
-pub const ShellEvent = union(enum) {
+/// Normalized OS window, input, shortcut, power/backdrop, status-bar, and hotkey events
+/// produced by thin native desktop hosts (macOS AppKit/Metal, Win32, Linux Wayland, Headless).
+pub const DesktopEvent = union(enum) {
     resize: struct { width: u32, height: u32, scale_factor: f32 },
     pointer_move: struct { x: f32, y: f32 },
     pointer_down: struct { x: f32, y: f32, button: u8 },
     pointer_up: struct { x: f32, y: f32, button: u8 },
     scroll_wheel: struct { node_id: u32, dx: f32, dy: f32, vx: f32, vy: f32 },
     tab_key: struct { shift: bool },
+    key_chord: struct {
+        mods: u8,
+        key: platform.ShortcutKey,
+        clipboard_text: ?[]const u8 = null,
+    },
     text_input: []const u8,
     ime_composition: []const u8,
     ime_commit: []const u8,
@@ -25,20 +33,50 @@ pub const ShellEvent = union(enum) {
     backspace: void,
     undo: void,
     redo: void,
+    focus_changed: struct { surface_id: u32 = 1, focused: bool },
+    power_mode_changed: struct { low_power_mode: bool },
+    status_item_command: struct { command_id: u32 },
+    hotkey_triggered: struct { hotkey_id: i32 },
     close_requested: void,
 };
 
-/// Outbound actions returned by the shell host for the OS window adapter to execute.
-pub const ShellAction = union(enum) {
+/// Backward-compatible alias for `DesktopEvent`.
+pub const ShellEvent = DesktopEvent;
+
+/// Outbound actions returned by `DesktopRuntime` for the native OS window adapter to execute.
+pub const DesktopAction = union(enum) {
     request_redraw: void,
     set_title: []const u8,
     set_clipboard: []const u8,
+    set_cursor: platform.CursorShape,
+    update_backdrop: struct {
+        surface_id: u32,
+        material: platform.BackdropMaterial,
+        solid_fallback: bool,
+    },
+    open_preferences: void,
+    toggle_inspector: void,
+    status_command_invoked: u32,
+    hotkey_invoked: i32,
+    close_surface: u32,
     close_window: void,
 };
 
-/// Platform-agnostic headless/OS shell coordinator uniting Kernel, ScrollTable,
-/// FocusMachine, HoverDelayMachine, and TextEdit with zero heap allocations per frame.
-pub const ShellHost = struct {
+/// Backward-compatible alias for `DesktopAction`.
+pub const ShellAction = DesktopAction;
+
+/// Idiom-aware desktop and headless runtime coordinator uniting `PlatformIdiom`, `Kernel`,
+/// `ScrollTable`, `FocusMachine`, `HoverDelayMachine`, `TextEdit`, backdrop power/focus fallback,
+/// status-item menu commands, and global hotkeys with zero heap allocations per frame.
+pub const DesktopRuntime = struct {
+    idiom: platform.PlatformIdiom = platform.PlatformIdiom.nativeTarget(),
+    backdrop_material: platform.BackdropMaterial = platform.PlatformIdiom.nativeTarget().spec().default_backdrop,
+    active_surface_id: u32 = 1,
+    window_focused: bool = true,
+    low_power_mode: bool = false,
+    last_status_command_id: ?u32 = null,
+    last_hotkey_id: ?i32 = null,
+
     scroll_table: scroll_mod.ScrollTable = .{},
     focus: input_mod.FocusMachine = .{},
     hover: input_mod.HoverDelayMachine = .{},
@@ -46,15 +84,26 @@ pub const ShellHost = struct {
 
     clipboard_buf: [MAX_CLIPBOARD_BYTES]u8 = @splat(0),
     clipboard_len: u32 = 0,
-    clipboard_action_bufs: [MAX_SHELL_ACTIONS][MAX_CLIPBOARD_BYTES]u8 = @splat(@splat(0)),
+    clipboard_action_bufs: [MAX_DESKTOP_ACTIONS][MAX_CLIPBOARD_BYTES]u8 = @splat(@splat(0)),
     clipboard_action_cursor: usize = 0,
 
-    actions: [MAX_SHELL_ACTIONS]ShellAction = undefined,
+    actions: [MAX_DESKTOP_ACTIONS]DesktopAction = undefined,
     action_count: u32 = 0,
     should_close: bool = false,
     seq: u32 = 1,
 
-    pub fn initInPlace(self: *ShellHost) void {
+    pub fn initInPlace(self: *DesktopRuntime) void {
+        self.initWithIdiom(platform.PlatformIdiom.nativeTarget());
+    }
+
+    pub fn initWithIdiom(self: *DesktopRuntime, idiom: platform.PlatformIdiom) void {
+        self.idiom = idiom;
+        self.backdrop_material = idiom.spec().default_backdrop;
+        self.active_surface_id = 1;
+        self.window_focused = true;
+        self.low_power_mode = false;
+        self.last_status_command_id = null;
+        self.last_hotkey_id = null;
         self.scroll_table.reset();
         self.focus.reset();
         self.hover = .{};
@@ -66,18 +115,22 @@ pub const ShellHost = struct {
         self.seq = 1;
     }
 
-    pub fn clipboardSlice(self: *const ShellHost) []const u8 {
+    pub fn usingSolidBackdropFallback(self: *const DesktopRuntime) bool {
+        return !self.window_focused or self.low_power_mode or self.backdrop_material == .solid_surface;
+    }
+
+    pub fn clipboardSlice(self: *const DesktopRuntime) []const u8 {
         return self.clipboard_buf[0..self.clipboard_len];
     }
 
-    pub fn drainActions(self: *ShellHost) []const ShellAction {
+    pub fn drainActions(self: *DesktopRuntime) []const DesktopAction {
         const out = self.actions[0..self.action_count];
         self.action_count = 0;
         return out;
     }
 
-    fn emitAction(self: *ShellHost, action: ShellAction) void {
-        if (self.action_count < MAX_SHELL_ACTIONS) {
+    fn emitAction(self: *DesktopRuntime, action: DesktopAction) void {
+        if (self.action_count < MAX_DESKTOP_ACTIONS) {
             self.actions[self.action_count] = action;
             self.action_count += 1;
         }
@@ -92,7 +145,7 @@ pub const ShellHost = struct {
         return end;
     }
 
-    fn stashClipboard(self: *ShellHost, src: []const u8) []const u8 {
+    fn stashClipboard(self: *DesktopRuntime, src: []const u8) []const u8 {
         const n: usize = utf8SafePrefixLen(src, MAX_CLIPBOARD_BYTES);
         if (n > 0 and self.clipboard_buf[0..n].ptr != src.ptr) {
             std.mem.copyForwards(u8, self.clipboard_buf[0..n], src[0..n]);
@@ -101,9 +154,9 @@ pub const ShellHost = struct {
         return self.clipboard_buf[0..n];
     }
 
-    fn snapshotClipboardAction(self: *ShellHost, src: []const u8) []const u8 {
+    fn snapshotClipboardAction(self: *DesktopRuntime, src: []const u8) []const u8 {
         const stashed = self.stashClipboard(src);
-        const slot = self.clipboard_action_cursor % MAX_SHELL_ACTIONS;
+        const slot = self.clipboard_action_cursor % MAX_DESKTOP_ACTIONS;
         self.clipboard_action_cursor +%= 1;
         if (stashed.len > 0) {
             @memcpy(self.clipboard_action_bufs[slot][0..stashed.len], stashed);
@@ -111,7 +164,7 @@ pub const ShellHost = struct {
         return self.clipboard_action_bufs[slot][0..stashed.len];
     }
 
-    pub fn dispatch(self: *ShellHost, k: *kernel_mod.Kernel, ev: ShellEvent) !void {
+    pub fn dispatch(self: *DesktopRuntime, k: *kernel_mod.Kernel, ev: DesktopEvent) !void {
         switch (ev) {
             .resize => |r| {
                 var cmd: protocol.Command = .{
@@ -186,6 +239,72 @@ pub const ShellHost = struct {
                 _ = self.focus.cycle(&k.arena, !tk.shift);
                 self.emitAction(.request_redraw);
             },
+            .key_chord => |kc| {
+                if (self.idiom.resolveShortcut(kc.mods, kc.key)) |act| {
+                    switch (act) {
+                        .copy => try self.dispatch(k, .clipboard_copy),
+                        .cut => try self.dispatch(k, .clipboard_cut),
+                        .paste => {
+                            const src = kc.clipboard_text orelse self.clipboardSlice();
+                            try self.dispatch(k, .{ .clipboard_paste = src });
+                        },
+                        .undo => try self.dispatch(k, .undo),
+                        .redo => try self.dispatch(k, .redo),
+                        .select_all => {
+                            self.text_edit.selectAll();
+                            self.emitAction(.request_redraw);
+                        },
+                        .delete_word_backward => {
+                            self.text_edit.deleteWordBackward();
+                            self.emitAction(.request_redraw);
+                        },
+                        .delete_line_backward => {
+                            self.text_edit.deleteLineBackward();
+                            self.emitAction(.request_redraw);
+                        },
+                        .delete_word_forward => {
+                            self.text_edit.deleteWordForward();
+                            self.emitAction(.request_redraw);
+                        },
+                        .move_word_left => {
+                            self.text_edit.moveWordLeft(false);
+                            self.emitAction(.request_redraw);
+                        },
+                        .move_word_right => {
+                            self.text_edit.moveWordRight(false);
+                            self.emitAction(.request_redraw);
+                        },
+                        .select_word_left => {
+                            self.text_edit.moveWordLeft(true);
+                            self.emitAction(.request_redraw);
+                        },
+                        .select_word_right => {
+                            self.text_edit.moveWordRight(true);
+                            self.emitAction(.request_redraw);
+                        },
+                        .move_line_start => {
+                            self.text_edit.moveHardLineStart(false);
+                            self.emitAction(.request_redraw);
+                        },
+                        .move_line_end => {
+                            self.text_edit.moveHardLineEnd(false);
+                            self.emitAction(.request_redraw);
+                        },
+                        .select_line_start => {
+                            self.text_edit.moveHardLineStart(true);
+                            self.emitAction(.request_redraw);
+                        },
+                        .select_line_end => {
+                            self.text_edit.moveHardLineEnd(true);
+                            self.emitAction(.request_redraw);
+                        },
+                        .close_surface => self.emitAction(.{ .close_surface = self.active_surface_id }),
+                        .quit_app => try self.dispatch(k, .close_requested),
+                        .open_preferences => self.emitAction(.open_preferences),
+                        .toggle_inspector => self.emitAction(.toggle_inspector),
+                    }
+                }
+            },
             .text_input => |txt| {
                 try self.text_edit.insert(txt);
                 self.emitAction(.request_redraw);
@@ -225,6 +344,33 @@ pub const ShellHost = struct {
                 _ = self.text_edit.redo();
                 self.emitAction(.request_redraw);
             },
+            .focus_changed => |fc| {
+                self.active_surface_id = if (fc.surface_id == 0) 1 else fc.surface_id;
+                self.window_focused = fc.focused;
+                self.emitAction(.{ .update_backdrop = .{
+                    .surface_id = self.active_surface_id,
+                    .material = self.backdrop_material,
+                    .solid_fallback = self.usingSolidBackdropFallback(),
+                } });
+                self.emitAction(.request_redraw);
+            },
+            .power_mode_changed => |pm| {
+                self.low_power_mode = pm.low_power_mode;
+                self.emitAction(.{ .update_backdrop = .{
+                    .surface_id = self.active_surface_id,
+                    .material = self.backdrop_material,
+                    .solid_fallback = self.usingSolidBackdropFallback(),
+                } });
+                self.emitAction(.request_redraw);
+            },
+            .status_item_command => |sc| {
+                self.last_status_command_id = sc.command_id;
+                self.emitAction(.{ .status_command_invoked = sc.command_id });
+            },
+            .hotkey_triggered => |hk| {
+                self.last_hotkey_id = hk.hotkey_id;
+                self.emitAction(.{ .hotkey_invoked = hk.hotkey_id });
+            },
             .close_requested => {
                 self.should_close = true;
                 self.emitAction(.close_window);
@@ -232,7 +378,7 @@ pub const ShellHost = struct {
         }
     }
 
-    pub fn tick(self: *ShellHost, k: *kernel_mod.Kernel, dt_ns: u64) kernel_mod.FrameSummary {
+    pub fn tick(self: *DesktopRuntime, k: *kernel_mod.Kernel, dt_ns: u64) kernel_mod.FrameSummary {
         const active_scrolls = self.scroll_table.stepAll(dt_ns);
         const summary = k.step(dt_ns);
         if (active_scrolls > 0 or summary.active_springs > 0) {
@@ -241,12 +387,15 @@ pub const ShellHost = struct {
         return summary;
     }
 
-    fn nextSeq(self: *ShellHost) u32 {
+    fn nextSeq(self: *DesktopRuntime) u32 {
         const s = self.seq;
         self.seq +%= 1;
         return s;
     }
 };
+
+/// Backward-compatible alias for `DesktopRuntime`.
+pub const ShellHost = DesktopRuntime;
 
 test "shell host routes resize, pointer, scroll, tab focus, IME, clipboard, and text edit cleanly" {
     const gpa = std.testing.allocator;
@@ -285,6 +434,76 @@ test "shell host routes resize, pointer, scroll, tab focus, IME, clipboard, and 
 
     try host.dispatch(k, .close_requested);
     try std.testing.expect(host.should_close);
+}
+
+test "desktop runtime executes macOS Aqua vs Windows Fluent key chords, backdrop fallback, status commands, and hotkeys" {
+    const gpa = std.testing.allocator;
+    const k = try gpa.create(kernel_mod.Kernel);
+    defer gpa.destroy(k);
+    k.initInPlace(400, 300);
+
+    const rt = try gpa.create(DesktopRuntime);
+    defer gpa.destroy(rt);
+    rt.initWithIdiom(.macos_aqua);
+
+    try rt.dispatch(k, .{ .text_input = "aqua citizen" });
+    // On macOS, Cmd+A selects all, Cmd+X cuts, Cmd+Z undoes, Cmd+Shift+Z redoes.
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .a } });
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .x } });
+    try std.testing.expectEqualStrings("", rt.text_edit.slice());
+    try std.testing.expectEqualStrings("aqua citizen", rt.clipboardSlice());
+
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .z } });
+    try std.testing.expectEqualStrings("aqua citizen", rt.text_edit.slice());
+
+    // Backdrop solid fallback triggers on focus loss or Low Power Mode.
+    try std.testing.expect(!rt.usingSolidBackdropFallback());
+    try rt.dispatch(k, .{ .focus_changed = .{ .surface_id = 2, .focused = false } });
+    try std.testing.expect(rt.usingSolidBackdropFallback());
+    try rt.dispatch(k, .{ .focus_changed = .{ .surface_id = 2, .focused = true } });
+    try std.testing.expect(!rt.usingSolidBackdropFallback());
+    try rt.dispatch(k, .{ .power_mode_changed = .{ .low_power_mode = true } });
+    try std.testing.expect(rt.usingSolidBackdropFallback());
+
+    // Status item command and global hotkey tracking.
+    try rt.dispatch(k, .{ .status_item_command = .{ .command_id = 42 } });
+    try std.testing.expectEqual(@as(?u32, 42), rt.last_status_command_id);
+    try rt.dispatch(k, .{ .hotkey_triggered = .{ .hotkey_id = 7 } });
+    try std.testing.expectEqual(@as(?i32, 7), rt.last_hotkey_id);
+
+    // Multi-line line shortcuts (Cmd+Backspace, Cmd+Left/Right) operate on the current line, not the whole document.
+    rt.text_edit.init();
+    try rt.dispatch(k, .{ .text_input = "line one\nline two\nline three" });
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .backspace } });
+    try std.testing.expectEqualStrings("line one\nline two\n", rt.text_edit.slice());
+    rt.text_edit.backspace(); // remove trailing '\n' so caret is at end of "line two"
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .arrow_left } });
+    try std.testing.expectEqual(@as(u32, 9), rt.text_edit.caret);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER | platform.MOD_SHIFT, .key = .arrow_right } });
+    try std.testing.expectEqualStrings("line two", rt.text_edit.copySlice());
+
+    // Multi-word shortcuts (Ctrl+ArrowLeft, Ctrl+Backspace, Ctrl+Delete) on Windows Fluent move/delete full words.
+    rt.initWithIdiom(.windows_fluent);
+    try rt.dispatch(k, .{ .text_input = "hello world" });
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .arrow_left } });
+    try std.testing.expectEqual(@as(u32, 6), rt.text_edit.caret);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .arrow_right } });
+    try std.testing.expectEqual(@as(u32, 11), rt.text_edit.caret);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .backspace } });
+    try std.testing.expectEqualStrings("hello ", rt.text_edit.slice());
+    rt.text_edit.moveDocHome(false);
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_CTRL, .key = .delete_forward } });
+    try std.testing.expectEqualStrings(" ", rt.text_edit.slice());
+
+    // Cmd+W (.close_surface) on a secondary surface emits surface-scoped .close_surface without setting should_close.
+    rt.initWithIdiom(.macos_aqua);
+    try rt.dispatch(k, .{ .focus_changed = .{ .surface_id = 2, .focused = true } });
+    _ = rt.drainActions();
+    try rt.dispatch(k, .{ .key_chord = .{ .mods = platform.MOD_SUPER, .key = .w } });
+    try std.testing.expect(!rt.should_close);
+    const acts = rt.drainActions();
+    try std.testing.expectEqual(@as(usize, 1), acts.len);
+    try std.testing.expectEqual(@as(u32, 2), acts[0].close_surface);
 }
 
 /// Win32 Desktop Window Manager (DWM) composition accent state for translucent / acrylic / blur-behind windows.
@@ -425,18 +644,10 @@ pub fn utf8ChunkBoundary(utf8: []const u8, max_chunk: usize) usize {
     return end;
 }
 
-/// Maps engine `CursorKind` ordinal (0..8) to standard Win32 `IDC_*` integer resource IDs.
+/// Maps engine `CursorKind` / `CursorShape` ordinal (0..8) to standard Win32 `IDC_*` integer resource IDs.
 pub fn win32CursorResourceId(cursor_kind_ordinal: u32) u16 {
-    return switch (cursor_kind_ordinal) {
-        1 => 32649, // IDC_HAND (pointer)
-        2 => 32513, // IDC_IBEAM (text)
-        3 => 32644, // IDC_SIZEWE (ew_resize)
-        4 => 32645, // IDC_SIZENS (ns_resize)
-        5, 6 => 32646, // IDC_SIZEALL (grab / grabbing)
-        7 => 32515, // IDC_CROSS (crosshair)
-        8 => 32648, // IDC_NO (not_allowed)
-        else => 32512, // IDC_ARROW (default)
-    };
+    const shape = std.enums.fromInt(platform.CursorShape, cursor_kind_ordinal) orelse .arrow;
+    return shape.win32ResourceId();
 }
 
 test "win32 UTF-16 surrogate pair encoder, slice converters, chunk boundary, and cursor resource mapping" {
