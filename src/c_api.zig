@@ -162,6 +162,41 @@ pub export fn burin_rasterize_instances_bgra_premul(
     return fb.hash64();
 }
 
+/// Rasterizes a caller-supplied slice of 128-byte `Instance` records directly into
+/// RGBA8 using an optional `GlyphAtlas` and HiDPI `scale_factor`.
+pub export fn burin_rasterize_instances_rgba(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    atlas_handle: ?*const BurinAtlasHandle,
+    out_rgba: [*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) u64 {
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    if (instance_count > 0 and instances_ptr == null) return 0;
+    const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
+    var fb = cpu_raster.Framebuffer.initScaled(width, height, scale, out_rgba[0..byte_len]);
+    const clear: theme.Color = .{
+        if (std.math.isFinite(clear_r)) std.math.clamp(clear_r, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_g)) std.math.clamp(clear_g, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_b)) std.math.clamp(clear_b, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0,
+    };
+    const slice: []const instance.Instance = if (instance_count > 0) instances_ptr.?[0..instance_count] else &.{};
+    for (slice) |*inst| {
+        if (!inst.isValid()) return 0;
+    }
+    cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
+    return fb.hash64();
+}
+
 pub export fn burin_atlas_create() ?*BurinAtlasHandle {
     const a = std.heap.page_allocator.create(atlas_mod.GlyphAtlas) catch return null;
     a.reset();
