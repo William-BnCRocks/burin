@@ -265,7 +265,11 @@ export class BurinWebGL2Island {
 
   uploadGlyphAtlasR8(width, height, r8Bytes) {
     this.glyphSize = [width, height];
-    this._lastGlyphBytes = r8Bytes ? new Uint8Array(r8Bytes) : null;
+    this._lastGlyphBytes = r8Bytes
+      ? (ArrayBuffer.isView(r8Bytes)
+          ? new Uint8Array(r8Bytes.buffer, r8Bytes.byteOffset, r8Bytes.byteLength).slice()
+          : new Uint8Array(r8Bytes))
+      : null;
     if (this.contextLost || !this.gl || !this._lastGlyphBytes) return;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
@@ -276,7 +280,11 @@ export class BurinWebGL2Island {
 
   uploadImageAtlasRgba(width, height, rgbaBytes) {
     this.imageSize = [width, height];
-    this._lastImageBytes = rgbaBytes ? new Uint8Array(rgbaBytes) : null;
+    this._lastImageBytes = rgbaBytes
+      ? (ArrayBuffer.isView(rgbaBytes)
+          ? new Uint8Array(rgbaBytes.buffer, rgbaBytes.byteOffset, rgbaBytes.byteLength).slice()
+          : new Uint8Array(rgbaBytes))
+      : null;
     if (this.contextLost || !this.gl || !this._lastImageBytes) return;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE1);

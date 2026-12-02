@@ -1,4 +1,9 @@
 const builtin = @import("builtin");
+const build_options = @import("burin_build_options");
+
+pub const has_sluice = build_options.enable_sluice and
+    builtin.os.tag != .freestanding and
+    !builtin.cpu.arch.isWasm();
 
 pub const instance = @import("instance.zig");
 pub const spring = @import("spring.zig");
@@ -106,7 +111,7 @@ test {
     _ = kernel;
     _ = etch;
     _ = etch_dom_patch;
-    if (builtin.os.tag != .freestanding and !builtin.cpu.arch.isWasm()) {
+    if (has_sluice) {
         _ = etch_server;
     }
     _ = event_inbox;
