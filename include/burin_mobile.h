@@ -149,6 +149,12 @@ typedef struct BurinMobileCallbacks {
         void   *user_data,
         uint8_t lifecycle_state /* BurinMobileLifecycleState */
     );
+    void (*on_ime_delete)(
+        void    *user_data,
+        uint32_t before_count,
+        uint32_t after_count,
+        uint8_t  is_code_points
+    );
 } BurinMobileCallbacks;
 
 /* Bounded zero-allocation mobile state container shared by iOS and Android host shims. */

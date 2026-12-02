@@ -29,12 +29,38 @@ jobs:
         run: zig build audit -j2 --summary all
       - name: Build freestanding wasm32 module
         run: zig build wasm
-      - name: Cross-compile static library for Android (aarch64-linux-android)
-        run: zig build lib -Dtarget=aarch64-linux-android
-      - name: Verify mobile C11 host shims compile with -Werror
+      - name: Build native static library and Android cross-compile (aarch64-linux-android)
         run: |
-          zig cc -Wall -Wextra -Werror -std=c11 -Iinclude -Ihosts/android -c hosts/android/burin_android_jni.c -o /tmp/burin_android_jni.o
+          zig build lib -Dtarget=aarch64-linux-android
+          zig build lib
+      - name: Verify mobile C11 & JNI host shims compile, export JNI symbols, and link against libburin.a
+        run: |
+          JDK_INC=""
+          if [ -n "${JAVA_HOME:-}" ] && [ -f "$JAVA_HOME/include/jni.h" ]; then
+            JDK_INC="$JAVA_HOME/include"
+          else
+            JNI_H=$(find /usr/lib/jvm -name jni.h 2>/dev/null | head -n 1 || true)
+            if [ -n "$JNI_H" ]; then
+              JDK_INC=$(dirname "$JNI_H")
+            fi
+          fi
+          test -n "$JDK_INC" && test -f "$JDK_INC/jni.h"
+          cc -Wall -Wextra -Werror -std=c11 -Iinclude -Ihosts/android \
+            -I"$JDK_INC" -I"$JDK_INC/linux" \
+            -c hosts/android/burin_android_jni.c -o /tmp/burin_android_jni.o
+          nm -g --defined-only /tmp/burin_android_jni.o | grep 'Java_dev_burin_host_BurinHostView_'
+          # Verify every external fun declared in BurinHostView.kt matches an exported JNI symbol.
+          for fn in $(grep -Eo 'external fun [A-Za-z0-9_]+' hosts/android/BurinHostView.kt | awk '{print $3}'); do
+            nm -g --defined-only /tmp/burin_android_jni.o | grep -q "Java_dev_burin_host_BurinHostView_${fn}$" \
+              || { echo "Missing JNI symbol for external fun: $fn"; exit 1; }
+          done
+          printf 'int main(void) { return 0; }\n' > /tmp/burin_link_main.c
+          cc -std=c11 -Wall -Wextra -Werror /tmp/burin_link_main.c /tmp/burin_android_jni.o \
+            zig-out/lib/libburin.a -lm -lpthread -o /tmp/burin_android_link_test
           zig cc -x c -Wall -Wextra -Werror -std=c11 -Iinclude -Ihosts/ios -c hosts/ios/burin_ios.m -o /tmp/burin_ios.o
+          if command -v kotlinc >/dev/null 2>&1; then
+            kotlinc -version
+          fi
 
   test-windows:
     name: Windows Tests

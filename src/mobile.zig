@@ -321,6 +321,7 @@ pub const MobileState = struct {
         if (utf8.len > max_ime_bytes) return false;
         if (cursor_byte_offset > utf8.len) return false;
         if (!std.unicode.utf8ValidateSlice(utf8)) return false;
+        if (cursor_byte_offset < utf8.len and (utf8[cursor_byte_offset] & 0xC0) == 0x80) return false;
 
         @memset(&self.ime_preedit, 0);
         if (utf8.len > 0) {
@@ -354,7 +355,13 @@ pub const MobileState = struct {
         if (cur == 0) return 0;
         if (out_buf) |dst| {
             if (dst.len == 0) return 0;
-            const n = @min(cur, dst.len);
+            var n = @min(cur, dst.len);
+            if (n < cur) {
+                while (n > 0 and (self.ime_committed[n] & 0xC0) == 0x80) {
+                    n -= 1;
+                }
+                if (n == 0) return 0;
+            }
             @memcpy(dst[0..n], self.ime_committed[0..n]);
             const rem = cur - n;
             if (rem > 0) {
@@ -408,7 +415,15 @@ pub const MobileState = struct {
 
     pub fn setLifecycle(self: *MobileState, state: u8) bool {
         if (state > @backingInt(LifecycleState.terminated)) return false;
-        self.lifecycle_state = state;
+        if (state == @backingInt(LifecycleState.low_memory)) {
+            if (self.lifecycle_state != @backingInt(LifecycleState.background) and
+                self.lifecycle_state != @backingInt(LifecycleState.terminated))
+            {
+                self.lifecycle_state = state;
+            }
+        } else {
+            self.lifecycle_state = state;
+        }
         if (state == @backingInt(LifecycleState.background) or
             state == @backingInt(LifecycleState.low_memory) or
             state == @backingInt(LifecycleState.terminated))
@@ -636,4 +651,43 @@ test "mobile state consumes committed IME capacity and deletes trailing committe
     try std.testing.expectEqual(@as(u32, 1), st.deleteCommittedTrailing(1, true));
     try std.testing.expectEqualStrings("a", st.imeCommittedSlice());
     try std.testing.expectEqualStrings("cat", st.imePreeditSlice());
+}
+
+test "mobile state enforces UTF-8 preedit cursor boundary, safe partial consume, and low_memory lifecycle preservation" {
+    var st = MobileState.init(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+
+    // Finding 9: Reject mid-codepoint cursor offset inside multi-byte UTF-8.
+    try std.testing.expect(!st.setImePreedit("にほん", 1));
+    try std.testing.expect(!st.setImePreedit("にほん", 2));
+    try std.testing.expect(st.setImePreedit("にほん", 3));
+    try std.testing.expectEqual(@as(u32, 3), st.ime_preedit_cursor);
+    try std.testing.expect(st.setImePreedit("にほん", 9));
+
+    // Finding 10: Partial consume backs up to UTF-8 code-point boundary.
+    try std.testing.expect(st.commitIme("日本"));
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectEqual(@as(u32, 0), st.consumeCommittedIme(&tiny));
+    try std.testing.expectEqualStrings("日本", st.imeCommittedSlice());
+
+    var partial: [4]u8 = undefined;
+    const n1 = st.consumeCommittedIme(&partial);
+    try std.testing.expectEqual(@as(u32, 3), n1);
+    try std.testing.expectEqualStrings("日", partial[0..n1]);
+    try std.testing.expectEqualStrings("本", st.imeCommittedSlice());
+    const n2 = st.consumeCommittedIme(&partial);
+    try std.testing.expectEqual(@as(u32, 3), n2);
+    try std.testing.expectEqualStrings("本", partial[0..n2]);
+    try std.testing.expectEqual(@as(u32, 0), st.ime_committed_len);
+
+    // Finding 11: low_memory preserves background and terminated states so shouldTick stays false.
+    try std.testing.expect(st.setLifecycle(@backingInt(LifecycleState.background)));
+    try std.testing.expect(!st.shouldTick());
+    try std.testing.expect(st.setLifecycle(@backingInt(LifecycleState.low_memory)));
+    try std.testing.expectEqual(@backingInt(LifecycleState.background), st.lifecycle_state);
+    try std.testing.expect(!st.shouldTick());
+
+    try std.testing.expect(st.setLifecycle(@backingInt(LifecycleState.terminated)));
+    try std.testing.expect(st.setLifecycle(@backingInt(LifecycleState.low_memory)));
+    try std.testing.expectEqual(@backingInt(LifecycleState.terminated), st.lifecycle_state);
+    try std.testing.expect(!st.shouldTick());
 }
