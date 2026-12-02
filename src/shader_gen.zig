@@ -292,7 +292,8 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_GLYPH) {{
-        \\        let raw_t = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1e-4, 1e-4));
+        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
+        \\        let raw_t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
         \\        if (raw_t.x < 0.0 || raw_t.y < 0.0 || raw_t.x > 1.0 || raw_t.y > 1.0) {{ discard; }}
         \\        let uv = mix(inst.radii.xy, inst.radii.zw, raw_t) / viewport.atlas_size;
         \\        let cov = textureSampleLevel(glyph_atlas, glyph_sampler, uv, 0.0).r;
@@ -307,7 +308,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\        let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) {{ discard; }}
-        \\        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+        \\        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         \\        let tex_dims = vec2<f32>(textureDimensions(image_atlas));
         \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, vec2<f32>(1.0, 1.0));
         \\        let col = textureSampleLevel(image_atlas, glyph_sampler, uv, 0.0) * inst.fill_rgba;
@@ -686,7 +687,8 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_GLYPH) {{
-        \\        float2 raw_t = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1e-4f));
+        \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
+        \\        float2 raw_t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
         \\        if (raw_t.x < 0.0f || raw_t.y < 0.0f || raw_t.x > 1.0f || raw_t.y > 1.0f) {{ discard_fragment(); }}
         \\        float2 uv = mix(inst.radii.xy, inst.radii.zw, raw_t) / viewport.atlas_size;
         \\        float cov = glyph_atlas.sample(glyph_sampler, uv).r;
@@ -701,7 +703,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        float sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         \\        float cov = clamp(0.5f - sd, 0.0f, 1.0f);
         \\        if (cov <= 0.001f) {{ discard_fragment(); }}
-        \\        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0f)), float2(0.0f), float2(1.0f));
+        \\        float2 t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, float2(0.0f), float2(1.0f));
         \\        float2 tex_dims = float2(image_atlas.get_width(), image_atlas.get_height());
         \\        float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, float2(1.0f));
         \\        float4 col = image_atlas.sample(glyph_sampler, uv) * inst.fill_rgba;
@@ -939,6 +941,15 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\uniform vec2 u_glyph_atlas_size;
         \\uniform vec2 u_image_atlas_size;
         \\out vec4 fragColor;
+        \\const uint KIND_GLYPH = {d}u;
+        \\const uint KIND_BACKDROP = {d}u;
+        \\const uint KIND_GLOW = {d}u;
+        \\const uint KIND_SEGMENT = {d}u;
+        \\const uint KIND_ARC = {d}u;
+        \\const uint KIND_IMAGE = {d}u;
+        \\const uint FLAG_CLIP_ENABLED = {d}u;
+        \\const uint FLAG_GRADIENT = {d}u;
+        \\const uint FLAG_SPECULAR_RIM = {d}u;
         \\float sdRoundedBox(vec2 p, vec2 b, float r) {{
         \\    vec2 q = abs(p) - b + r;
         \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
@@ -958,20 +969,22 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\    return vec4(out_rgb, out_a);
         \\}}
         \\void main() {{
-        \\    if ((v_flags & {d}u) != 0u) {{
+        \\    if ((v_flags & FLAG_CLIP_ENABLED) != 0u) {{
         \\        if (v_clip_rect.z <= 0.0 || v_clip_rect.w <= 0.0 ||
         \\            v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||
         \\            v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {{
         \\            discard;
         \\        }}
         \\    }}
-        \\    if (v_kind == {d}u) {{
-        \\        vec2 t = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4));
+        \\    if (v_kind == KIND_GLYPH) {{
+        \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
+        \\        vec2 t = (v_logical_pos - v_rect.xy) / v_rect.zw;
         \\        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;
         \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_glyph_atlas_size, vec2(1.0));
         \\        float cov = texture(u_glyph_atlas, uv).r;
         \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
-        \\    }} else if (v_kind == {d}u) {{
+        \\    }} else if (v_kind == KIND_BACKDROP) {{
+        \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
         \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
@@ -980,13 +993,16 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (cov <= 0.001) discard;
         \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
         \\        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
-        \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {{
+        \\        vec4 out_col = vec4(0.0);
+        \\        if (col.a > 0.001) out_col = porterDuffOver(out_col, col, cov);
+        \\        if (v_params.x > 0.001 && v_border_rgba.a > 0.001) {{
         \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
-        \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
-        \\            col = porterDuffOver(col, v_border_rgba, ring);
+        \\            float ring = max(0.0, cov - inner);
+        \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
         \\        }}
-        \\        fragColor = vec4(col.rgb, col.a * cov);
-        \\    }} else if (v_kind == {d}u) {{
+        \\        if (out_col.a <= 0.001) discard;
+        \\        fragColor = out_col;
+        \\    }} else if (v_kind == KIND_GLOW) {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
@@ -995,7 +1011,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) discard;
         \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
-        \\    }} else if (v_kind == {d}u) {{
+        \\    }} else if (v_kind == KIND_SEGMENT) {{
         \\        float r = max(0.5, v_params.x * 0.5);
         \\        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);
         \\        vec4 out_col = vec4(0.0);
@@ -1007,7 +1023,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);
         \\        if (out_col.a <= 0.001) discard;
         \\        fragColor = out_col;
-        \\    }} else if (v_kind == {d}u) {{
+        \\    }} else if (v_kind == KIND_ARC) {{
         \\        float sweep = clamp(v_radii.y, 0.0, 6.2831853);
         \\        if (v_rect.z <= 0.5 || sweep <= 0.001) discard;
         \\        vec2 d = v_logical_pos - v_rect.xy;
@@ -1031,7 +1047,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);
         \\        if (out_col.a <= 0.001) discard;
         \\        fragColor = out_col;
-        \\    }} else if (v_kind == {d}u) {{
+        \\    }} else if (v_kind == KIND_IMAGE) {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
@@ -1039,7 +1055,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
         \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) discard;
-        \\        vec2 t = clamp((v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4)), 0.0, 1.0);
+        \\        vec2 t = clamp((v_logical_pos - v_rect.xy) / v_rect.zw, 0.0, 1.0);
         \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_image_atlas_size, vec2(1.0));
         \\        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;
         \\        vec4 out_col = porterDuffOver(vec4(0.0), tex, cov);
@@ -1054,8 +1070,8 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
         \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
-        \\        bool is_grad = (v_flags & {d}u) != 0u;
-        \\        bool spec = (v_flags & {d}u) != 0u;
+        \\        bool is_grad = (v_flags & FLAG_GRADIENT) != 0u;
+        \\        bool spec = (v_flags & FLAG_SPECULAR_RIM) != 0u;
         \\        float shadow_ox = is_grad ? 0.0 : v_params.z;
         \\        float shadow_oy = spec ? 0.0 : v_params.w;
         \\        vec4 out_col = vec4(0.0);
@@ -1095,13 +1111,13 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\}}
         \\
     , .{
-        FLAG_CLIP_ENABLED,
         KIND_GLYPH,
         KIND_BACKDROP,
         KIND_GLOW,
         KIND_SEGMENT,
         KIND_ARC,
         KIND_IMAGE,
+        FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
     });
@@ -1201,7 +1217,8 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        }}
         \\    }}
         \\    if (kind == KIND_GLYPH) {{
-        \\        let raw_t = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1e-4, 1e-4));
+        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
+        \\        let raw_t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
         \\        if (raw_t.x < 0.0 || raw_t.y < 0.0 || raw_t.x > 1.0 || raw_t.y > 1.0) {{ discard; }}
         \\        let uv = mix(inst.radii.xy, inst.radii.zw, raw_t) / max(vec2<f32>(textureDimensions(glyph_tex)), vec2<f32>(1.0, 1.0));
         \\        let cov = textureSampleLevel(glyph_tex, linear_samp, uv, 0.0).r;
