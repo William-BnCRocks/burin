@@ -542,6 +542,12 @@ pub const GlyphAtlas = struct {
             adv
         else if (symbolAdvanceEm(cp)) |em|
             em * @as(f32, @floatFromInt(style.px_height))
+        else if (self.lookup(.{
+            .codepoint = '?',
+            .px_height = style.px_height,
+            .weight = eff_weight,
+        })) |q_entry|
+            q_entry.advance
         else
             ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(style.px_height));
         return delta + logical_adv * family_scale;
@@ -623,17 +629,18 @@ pub const GlyphAtlas = struct {
         const mono_adv = style.tabularCellWidth();
         const family_scale: f32 = if (style.family == .display_serif) 1.04 else 1.0;
 
-        var cursor_x = x;
+        var run_x: f32 = 0.0;
         var prev_cp: ?u21 = null;
         var i: usize = 0;
         while (i < text.len) {
             const step = decodeOneUtf8(text[i..]);
             i += step.len;
+            var pre_kern: f32 = 0.0;
             if (style.family != .tabular_mono and self.kerning_enabled) {
                 if (prev_cp) |p| {
                     if (ttf.normalizeKernAscii(p)) |l_ch| {
                         if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
-                            cursor_x += ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
+                            pre_kern = ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
                         }
                     }
                 }
@@ -646,7 +653,7 @@ pub const GlyphAtlas = struct {
                 (mono_adv - quad_w) * 0.5
             else
                 0.0;
-            const gx = cursor_x + x_offset;
+            const gx = x + (run_x + pre_kern + x_offset);
             const gy = y;
             const is_visible = if (clip_rect) |cr|
                 (cr[2] > 0.0 and cr[3] > 0.0 and
@@ -686,11 +693,7 @@ pub const GlyphAtlas = struct {
                 out_instances[out_count.*] = inst;
                 out_count.* += 1;
             }
-            if (style.family == .tabular_mono) {
-                cursor_x += mono_adv + style.tracking_px;
-            } else {
-                cursor_x += metrics.advance * family_scale + style.tracking_px;
-            }
+            run_x += self.measureCodepointStep(prev_cp, step.cp, style);
             prev_cp = step.cp;
         }
     }
@@ -1132,4 +1135,28 @@ test "clipped and scrolled 8 KiB mixed-width UTF-8 text culls offscreen glyphs a
             }
         }
     }
+}
+
+test "GlyphAtlas: emitTextStyled and measureTextStyled have zero float drift at large x offsets" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(atlas);
+    atlas.* = .{};
+    const style = TextStyle{ .px_height = 13 };
+    const sample = "AVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAV";
+    const base_x: f32 = 8192.0;
+
+    var insts_zero: [256]instance.Instance = undefined;
+    var count_zero: u32 = 0;
+    try atlas.emitTextStyled(&insts_zero, &count_zero, sample, 0.0, 20.0, style, null);
+
+    var insts_off: [256]instance.Instance = undefined;
+    var count_off: u32 = 0;
+    try atlas.emitTextStyled(&insts_off, &count_off, sample, base_x, 20.0, style, null);
+
+    try std.testing.expectEqual(count_zero, count_off);
+    try std.testing.expect(count_zero > 0);
+    const last_zero = insts_zero[count_zero - 1].rect[0];
+    const last_off = insts_off[count_off - 1].rect[0];
+    try std.testing.expectEqual(base_x + last_zero, last_off);
 }
