@@ -84,6 +84,10 @@ fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
         if ((b & 0x80) == 0) {
             return src[0..end];
         }
+        if ((b & 0xC0) == 0x80) {
+            end = lead;
+            continue;
+        }
         const expected_len = std.unicode.utf8ByteSequenceLength(b) catch {
             end = lead;
             continue;
@@ -516,6 +520,7 @@ pub fn WasmDomBridge(comptime patch_capacity: usize) type {
                 self.resume_local_first = self.patches.len() > 0;
             }
 
+            self.resume_local_first = self.patches.len() > 0;
             self.last_drained_bytes = @intCast(written);
             self.last_drain_needs_resync = hit_bare_resync or ext_was_overflowed;
             return self.last_drained_bytes;

@@ -443,7 +443,13 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
     const cx = inst.rect[0] + half_w;
     const cy = inst.rect[1] + half_h;
     const max_r = @min(half_w, half_h);
-    const radius = @min(inst.radii[0], max_r);
+    const r4 = [4]f32{
+        std.math.clamp(inst.radii[0], 0.0, max_r),
+        std.math.clamp(inst.radii[1], 0.0, max_r),
+        std.math.clamp(inst.radii[2], 0.0, max_r),
+        std.math.clamp(inst.radii[3], 0.0, max_r),
+    };
+    const radius = @max(@max(r4[0], r4[1]), @max(r4[2], r4[3]));
 
     const has_shadow = inst.shadow_rgba[3] > 0.001 and inst.shadow_blur > 0.001;
     const has_fill = inst.fill_rgba[3] > 0.001 or (grad and inst.border_rgba[3] > 0.001);
@@ -501,12 +507,12 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
             const pix_off = row_off + @as(usize, px) * 4;
 
             if (has_shadow) {
-                const sd_shadow = sdRoundedBox(
+                const sd_shadow = sdRoundedBox4(
                     sample_x - (cx + shadow_ox),
                     sample_y - (cy + shadow_oy),
                     half_w,
                     half_h,
-                    radius,
+                    r4,
                 );
                 const sigma = @max(0.5, inst.shadow_blur * 0.5);
                 const s_cov = smoothstep(sigma * 2.0, -sigma * 0.5, sd_shadow);
@@ -515,7 +521,7 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
                 }
             }
 
-            const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, radius);
+            const sd = sdRoundedBox4(sample_x - cx, sample_y - cy, half_w, half_h, r4);
             const fill_cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
             if (has_fill and fill_cov > 0.001) {
                 const col = if (grad) blk: {
@@ -568,7 +574,13 @@ fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_op
     const half_h = inst.rect[3] * 0.5;
     const cx = inst.rect[0] + half_w;
     const cy = inst.rect[1] + half_h;
-    const radius = @min(inst.radii[0], @min(half_w, half_h));
+    const max_r = @min(half_w, half_h);
+    const r4 = [4]f32{
+        std.math.clamp(inst.radii[0], 0.0, max_r),
+        std.math.clamp(inst.radii[1], 0.0, max_r),
+        std.math.clamp(inst.radii[2], 0.0, max_r),
+        std.math.clamp(inst.radii[3], 0.0, max_r),
+    };
 
     // Two-pass separable box blur (2 iterations approximates Gaussian smoothly).
     if (scratch_opt) |scratch| {
@@ -619,7 +631,7 @@ fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_op
             while (px < x1) : (px += 1) {
                 const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
                 if (pixelClipped(inst, sample_x, sample_y)) continue;
-                const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, radius);
+                const sd = sdRoundedBox4(sample_x - cx, sample_y - cy, half_w, half_h, r4);
                 const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
                 if (cov <= 0.001) continue;
 
@@ -955,6 +967,15 @@ pub fn sdRoundedBox(px: f32, py: f32, bx: f32, by: f32, r: f32) f32 {
     const outside = @sqrt(ox * ox + oy * oy);
     const inside = @min(@max(qx, qy), 0.0);
     return outside + inside - r;
+}
+
+/// Signed distance to an axis-aligned rounded box centered at the origin with per-corner radii `[tl, tr, br, bl]`.
+pub fn sdRoundedBox4(px: f32, py: f32, bx: f32, by: f32, radii: [4]f32) f32 {
+    const r = if (px > 0.0)
+        (if (py > 0.0) radii[2] else radii[1])
+    else
+        (if (py > 0.0) radii[3] else radii[0]);
+    return sdRoundedBox(px, py, bx, by, r);
 }
 
 fn lerpColor(a: theme.Color, b: theme.Color, t: f32) theme.Color {
