@@ -1013,7 +1013,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
         \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) discard;
-        \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);\
+        \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
         \\        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
         \\        vec4 out_col = vec4(0.0);
         \\        if (col.a > 0.001) out_col = porterDuffOver(out_col, col, cov);
