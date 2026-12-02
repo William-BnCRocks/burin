@@ -11,26 +11,40 @@ if [ -n "$bad_tracked" ]; then
   exit 1
 fi
 
-# 2. Verify Zig formatting on modified/branch Zig files, full audit suite, and freestanding WASM build.
+# 2. Verify Zig formatting on committed snapshots being pushed, full audit suite, and freestanding WASM build.
 zig_bin="${ZIG_BIN:-zig}"
 if ! command -v "$zig_bin" >/dev/null 2>&1; then
   echo "pre-push: zig toolchain not found (set ZIG_BIN or add zig to PATH)" >&2
   exit 1
 fi
 
-base_ref="$(git merge-base HEAD origin/main 2>/dev/null || echo HEAD)"
-changed_zig="$( { git -c core.quotePath=false diff --name-only --diff-filter=ACMR "$base_ref"...HEAD -- '*.zig'; git -c core.quotePath=false diff --name-only --diff-filter=ACMR HEAD -- '*.zig'; } 2>/dev/null | sort -u || true)"
-if [ -n "$changed_zig" ]; then
-  OLD_IFS="$IFS"
-  IFS='
-'
-  set -f
-  for zf in $changed_zig; do
-    [ -n "$zf" ] && "$zig_bin" fmt --check -- "$zf"
+zero_oid="0000000000000000000000000000000000000000"
+targets=""
+if [ ! -t 0 ]; then
+  while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -z "${local_sha:-}" ] && continue
+    [ "$local_sha" = "$zero_oid" ] && continue
+    targets="$targets $local_sha:$remote_sha"
   done
-  set +f
-  IFS="$OLD_IFS"
 fi
+if [ -z "$targets" ]; then
+  targets="HEAD:$zero_oid"
+fi
+
+for pair in $targets; do
+  local_sha="${pair%%:*}"
+  remote_sha="${pair#*:}"
+  if [ -n "$remote_sha" ] && [ "$remote_sha" != "$zero_oid" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    base_ref="$remote_sha"
+  else
+    base_ref="$(git merge-base "$local_sha" origin/main 2>/dev/null || echo "$local_sha")"
+  fi
+  git -c core.quotePath=false diff --name-only -z --diff-filter=ACMR "$base_ref" "$local_sha" -- '*.zig' \
+    | while IFS= read -r -d '' zf; do
+        [ -z "$zf" ] && continue
+        git cat-file blob "$local_sha:$zf" | "$zig_bin" fmt --stdin --check >/dev/null
+      done
+done
 
 if [ -f "build.zig" ]; then
   "$zig_bin" build audit -j2 --summary all

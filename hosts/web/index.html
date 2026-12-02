@@ -189,8 +189,9 @@
     <div class="grid">
       <section class="card">
         <h2>Hydrated Semantic DOM (Zig SSR)</h2>
+        <label id="burin-label-17" for="burin-node-17" class="pill" style="display:inline-block;margin-bottom:8px">Filter nodes</label>
         <div id="ssr-mount">
-          <main data-etch-state-hash="44658c485a644cb2" data-etch-frame="0" data-etch-route="/overview" data-focused-surface="1" data-focused-node="10"><section data-surface-id="1" data-z="1" aria-label="web"><div data-node-id="10" data-role="panel" data-rect="0.0,0.0,960.0,540.0">web<h2 data-node-id="11" data-role="heading" data-rect="0.0,0.0,280.0,44.0">burin</h2><a data-node-id="12" data-role="link" data-rect="0.0,44.0,280.0,44.0" href="/overview">docs</a><a data-node-id="13" data-role="link" data-rect="0.0,88.0,280.0,44.0" href="/canvas">canvas</a><button data-node-id="14" data-role="switch" data-rect="0.0,132.0,280.0,44.0" role="switch" aria-checked="true">determ</button><button data-node-id="15" data-role="switch" data-rect="0.0,176.0,280.0,44.0" role="switch" aria-checked="false">hdr</button><canvas data-node-id="16" data-burin-island-id="16" data-role="canvas_island" data-rect="0.0,220.0,280.0,44.0" width="280" height="44"></canvas><input type="text" data-node-id="17" data-role="input" data-rect="0.0,264.0,280.0,44.0" value="filter"></div></section></main>
+          <main data-etch-state-hash="4a4d98650d95fb2b" data-etch-frame="0" data-etch-route="/overview" data-focused-surface="1" data-focused-node="10"><section data-surface-id="1" data-z="1" aria-label="web"><div data-node-id="10" data-role="panel" data-rect="0.0,0.0,960.0,540.0">web<h2 data-node-id="11" data-role="heading" data-rect="0.0,0.0,280.0,44.0">burin</h2><a data-node-id="12" data-role="link" data-rect="0.0,44.0,280.0,44.0" href="/overview">docs</a><a data-node-id="13" data-role="link" data-rect="0.0,88.0,280.0,44.0" href="/canvas">canvas</a><button data-node-id="14" data-role="switch" data-rect="0.0,132.0,280.0,44.0" role="switch" aria-checked="true">determ</button><button data-node-id="15" data-role="switch" data-rect="0.0,176.0,280.0,44.0" role="switch" aria-checked="false">hdr</button><canvas data-node-id="16" data-burin-island-id="16" data-role="canvas_island" data-rect="0.0,220.0,280.0,44.0" width="280" height="44"></canvas><p data-node-id="18" data-role="text" data-rect="0.0,264.0,280.0,44.0">filter</p><input type="text" data-node-id="17" data-role="input" data-rect="0.0,308.0,280.0,44.0" value="filter"></div></section></main>
         </div>
         <div class="nav-row" id="route-bar">
           <button class="nav-btn active" data-route="/overview">/overview</button>
@@ -279,12 +280,18 @@
 
       let host = null;
       function drainAndApply(opts = {}) {
+        let batchApplied = 0;
         for (let iter = 0; iter < 64; iter++) {
           const nbytes = ex.burin_wasm_etch_drain_dom_patches();
           if (nbytes <= 0) break;
           const ptr = ex.burin_wasm_dom_patch_buf_ptr();
           const slice = mem().subarray(ptr, ptr + nbytes);
-          totalPatches += host.applyPatchBuffer(slice, opts);
+          const count = host.applyPatchBuffer(slice, opts);
+          totalPatches += count;
+          batchApplied += count;
+        }
+        if (batchApplied > 0) {
+          ssrSource.textContent = readFullSsrHtml();
         }
         syncTelemetry();
       }
@@ -390,15 +397,20 @@
       const knownRoutes = new Set(["/overview", "/telemetry", "/canvas"]);
       const initialPathname = knownRoutes.has(window.location.pathname) ? window.location.pathname : "/overview";
       const fullCandidate = `${initialPathname}${window.location.search || ""}${window.location.hash || ""}`;
-      const initialRoute = enc.encode(fullCandidate).length <= 92 ? fullCandidate : initialPathname;
-      try {
-        window.history.replaceState({ burin: true, route: initialRoute }, "", initialRoute);
-      } catch (_) {}
-      if (initialRoute !== "/overview") {
-        navigate(initialRoute, true);
+      const candidateRoute = enc.encode(fullCandidate).length <= 92 ? fullCandidate : initialPathname;
+      let acceptedRoute = "/overview";
+      if (candidateRoute === "/overview") {
+        routeEl.textContent = "/overview";
+      } else if (navigate(candidateRoute, true)) {
+        acceptedRoute = candidateRoute;
+      } else if (initialPathname !== "/overview" && navigate(initialPathname, true)) {
+        acceptedRoute = initialPathname;
       } else {
         routeEl.textContent = "/overview";
       }
+      try {
+        window.history.replaceState({ burin: true, route: acceptedRoute }, "", acceptedRoute);
+      } catch (_) {}
       syncTelemetry();
       remountIsland();
 

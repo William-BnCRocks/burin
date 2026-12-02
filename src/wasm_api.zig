@@ -460,6 +460,7 @@ pub export fn burin_wasm_etch_init_web_demo() i32 {
         .{ .id = 14, .role = .switch_ctrl, .text = "determ", .checked = true },
         .{ .id = 15, .role = .switch_ctrl, .text = "hdr", .checked = false },
         .{ .id = 16, .role = .canvas_island, .text = "webgl2", .checked = false },
+        .{ .id = 18, .role = .text, .text = "filter", .checked = false },
         .{ .id = 17, .role = .input, .text = "filter", .checked = false },
     };
     for (specs) |sp| {
@@ -736,6 +737,9 @@ const DomResyncCursor = struct {
     order_pos: u32 = 0,
     href_pos: u32 = 0,
     emitted_focus: bool = false,
+    pending_routes: [32]dom_patch.DomPatch = undefined,
+    pending_route_len: u8 = 0,
+    pending_route_pos: u8 = 0,
 };
 
 var g_dom_resync: DomResyncCursor = .{};
@@ -763,30 +767,42 @@ fn beginWasmDomResync() void {
         );
         g_etch.comp.kernel.layout_dirty = false;
     }
-    g_etch.comp.dom_patches.overflowed = false;
+    var preserved_routes: [32]dom_patch.DomPatch = undefined;
+    var preserved_len: u8 = 0;
+    while (g_dom_resync.pending_route_pos < g_dom_resync.pending_route_len) : (g_dom_resync.pending_route_pos += 1) {
+        if (preserved_len < preserved_routes.len) {
+            preserved_routes[preserved_len] = g_dom_resync.pending_routes[g_dom_resync.pending_route_pos];
+            preserved_len += 1;
+        }
+    }
+    while (g_etch.comp.dom_patches.pop()) |p| {
+        if (p.op == @backingInt(dom_patch.PatchOp.push_route) or p.op == @backingInt(dom_patch.PatchOp.replace_route)) {
+            if (preserved_len < preserved_routes.len) {
+                preserved_routes[preserved_len] = p;
+                preserved_len += 1;
+            }
+        }
+    }
+    g_etch.comp.dom_patches.clear();
     g_dom_resync = .{
         .active = true,
         .emitted_begin = false,
         .order_pos = 0,
         .href_pos = 0,
         .emitted_focus = false,
+        .pending_routes = preserved_routes,
+        .pending_route_len = preserved_len,
+        .pending_route_pos = 0,
     };
 }
 
 fn drainWasmDomPatchesPaginated(out_bytes: []u8) usize {
     var written: usize = 0;
     if (g_etch.comp.dom_patches.overflowed) {
-        while (g_etch.comp.dom_patches.count > 0 and written + 128 <= out_bytes.len) {
-            const p = g_etch.comp.dom_patches.pop().?;
-            if (p.op == @backingInt(dom_patch.PatchOp.resync) and p.flags == 0) continue;
-            @memcpy(out_bytes[written .. written + 128], p.asBytes());
-            written += 128;
-        }
-        if (g_etch.comp.dom_patches.count == 0) {
-            beginWasmDomResync();
-        } else {
-            return written;
-        }
+        beginWasmDomResync();
+    } else if (g_dom_resync.active and g_etch.comp.dom_patches.count > 0) {
+        // A mutation arrived between resync pages; restart the snapshot while preserving queued route operations.
+        beginWasmDomResync();
     } else if (!g_dom_resync.active) {
         return g_etch.comp.dom_patches.drainBytes(out_bytes);
     }
@@ -796,6 +812,13 @@ fn drainWasmDomPatchesPaginated(out_bytes: []u8) usize {
     }
     const comp_root_id: u32 = 0xFFFF_FFFE;
     while (g_dom_resync.active and written + 128 <= out_bytes.len) {
+        if (g_dom_resync.pending_route_pos < g_dom_resync.pending_route_len) {
+            const rp = g_dom_resync.pending_routes[g_dom_resync.pending_route_pos];
+            g_dom_resync.pending_route_pos += 1;
+            @memcpy(out_bytes[written .. written + 128], rp.asBytes());
+            written += 128;
+            continue;
+        }
         if (!g_dom_resync.emitted_begin) {
             const p = dom_patch.DomPatch.initText(
                 .resync,
@@ -913,7 +936,6 @@ fn drainWasmDomPatchesPaginated(out_bytes: []u8) usize {
         @memcpy(out_bytes[written .. written + 128], end_p.asBytes());
         written += 128;
         g_dom_resync = .{};
-        g_etch.comp.dom_patches.clear();
         break;
     }
     return written;

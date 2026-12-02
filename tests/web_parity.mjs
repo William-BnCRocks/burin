@@ -72,6 +72,19 @@ function checkWireContractParity() {
   assert.ok(roleBlock, "src/layout.zig must define pub const Role = enum(u8)");
   const roleRegex = /^\s*([a-z0-9_]+)\s*=\s*(\d+)\s*,/gm;
   let roleMatch;
+  const EXPECTED_ROLE_TAG = {
+    container: "div",
+    button: "button",
+    switch_ctrl: "button",
+    text: "p",
+    badge: "span",
+    panel: "div",
+    heading: "h2",
+    nav: "nav",
+    link: "a",
+    input: "input",
+    canvas_island: "canvas",
+  };
   let roleCount = 0;
   while ((roleMatch = roleRegex.exec(roleBlock[1])) !== null) {
     const [, rName, rNumStr] = roleMatch;
@@ -81,7 +94,11 @@ function checkWireContractParity() {
       rName,
       `Role enum drift at ${rNum}: layout.zig Role.${rName} vs burin_dom.mjs ROLE_NAME[${rNum}]=${dom.ROLE_NAME[rNum]}`
     );
-    assert.equal(typeof dom.ROLE_TAG[rNum], "string", `Missing ROLE_TAG[${rNum}] for Role.${rName}`);
+    assert.equal(
+      dom.ROLE_TAG[rNum],
+      EXPECTED_ROLE_TAG[rName],
+      `ROLE_TAG[${rNum}] drift for Role.${rName}: expected ${EXPECTED_ROLE_TAG[rName]}, got ${dom.ROLE_TAG[rNum]}`
+    );
     roleCount += 1;
   }
   assert.equal(roleCount, 11, `Expected 11 Role variants in src/layout.zig, found ${roleCount}`);
@@ -277,8 +294,10 @@ async function checkWasmAndDomHostParity() {
   // Verify hosts/web/index.html pre-rendered <main> inside #ssr-mount matches burin_wasm_etch_ssr_html() byte-for-byte.
   const indexHtmlBoot = fs.readFileSync(path.join(repoRoot, "hosts/web/index.html"), "utf8");
   const ssrMainMatch = ssrHtml.match(/<main\b[\s\S]*?<\/main>/);
-  const indexMainMatch = indexHtmlBoot.match(/<main\b[\s\S]*?<\/main>/);
-  assert.ok(ssrMainMatch && indexMainMatch, "Both burin_wasm_etch_ssr_html() and hosts/web/index.html must contain <main>...</main>");
+  const ssrMountBlock = indexHtmlBoot.match(/<div\s+id="ssr-mount"[^>]*>\s*(<main\b[\s\S]*?<\/main>)\s*<\/div>/);
+  assert.ok(ssrMountBlock, "hosts/web/index.html must contain #ssr-mount container");
+  const indexMainMatch = ssrMountBlock[1].match(/<main\b[\s\S]*?<\/main>/);
+  assert.ok(ssrMainMatch && indexMainMatch, "Both burin_wasm_etch_ssr_html() and #ssr-mount must contain <main>...</main>");
   assert.equal(indexMainMatch[0], ssrMainMatch[0], "hosts/web/index.html #ssr-mount <main> must match burin_wasm_etch_ssr_html() byte-for-byte");
 
   // Drain all initial patches and feed into BurinDomHost against fake DOM.
@@ -307,6 +326,8 @@ async function checkWasmAndDomHostParity() {
   assert.equal(host.nodes.get(14)?.getAttribute("aria-checked"), "true", "Switch node 14 must hydrate aria-checked=true");
   assert.equal(host.nodes.get(15)?.getAttribute("aria-checked"), "false", "Switch node 15 must hydrate aria-checked=false");
   assert.ok(host.nodes.get(11)?.getAttribute("data-rect"), "Inserted node 11 must carry layout data-rect");
+  assert.equal(host.nodes.get(16)?.tagName, "CANVAS", "Real WASM patch stream island node 16 must have tagName CANVAS");
+  assert.equal(host.nodes.get(17)?.getAttribute("aria-label"), "filter", "Filter input node 17 must have accessible aria-label");
 
   // Exercise real WASM toggle + text input -> binary patch -> BurinDomHost state update.
   assert.equal(ex.burin_wasm_etch_invoke_node(15), 0);
@@ -437,6 +458,40 @@ async function checkWasmAndDomHostParity() {
   assert.equal(host.islands.get(16), prevIslandCanvas, "Binary resync must preserve live WebGL2 <canvas> element reference in place");
   assert.equal(host.nodes.get(15)?.getAttribute("aria-checked"), "true", "Binary resync must preserve toggled switch state");
   assert.equal(host.nodes.get(17)?.value, "shader-sdf", "Binary resync must preserve updated input value");
+
+  // Verify binary resync sweeps stale surface sections and preserves promoted top-level nodes (parentId=0, surfaceId=0) when their unseen parent container is swept.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9020, parentId: 0, surfaceId: 20, text: "StaleSurfBtn" }));
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 9400, parentId: 0, surfaceId: 0, text: "UnseenParent" }));
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9401, parentId: 9400, surfaceId: 0, text: "PromotedChild" }));
+  const promotedBatch = new Uint8Array(dom.PATCH_SIZE * 4);
+  promotedBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1, text: "/overview" }), 0);
+  promotedBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 5, nodeId: 10, parentId: 0, surfaceId: 1, text: "web" }), dom.PATCH_SIZE);
+  promotedBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9401, parentId: 0, surfaceId: 0, text: "PromotedChild" }), dom.PATCH_SIZE * 2);
+  promotedBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END, surfaceId: 1, text: "/overview" }), dom.PATCH_SIZE * 3);
+  host.applyPatchBuffer(promotedBatch);
+  assert.equal(host.nodes.has(9400), false, "Unseen parent container 9400 must be swept");
+  assert.equal(host.nodes.has(9401), true, "Promoted child 9401 with parentId=0, surfaceId=0 must remain indexed after RESYNC_END");
+  assert.equal(host._collectSurfaceSections().some((s) => s.getAttribute("data-surface-id") === "20"), false, "Unseen surface section 20 must be swept on RESYNC_END");
+
+  // Verify explicit burin_wasm_etch_resync_dom() preserves pending route operations before FLAG_RESYNC_BEGIN.
+  resyncBytes = ex.burin_wasm_etch_resync_dom();
+  while (resyncBytes > 0) {
+    const ptr = ex.burin_wasm_dom_patch_buf_ptr();
+    host.applyPatchBuffer(mem().subarray(ptr, ptr + resyncBytes));
+    resyncBytes = ex.burin_wasm_etch_drain_dom_patches();
+  }
+  const navCanvas = new TextEncoder().encode("/canvas");
+  mem().set(navCanvas, cmdPtr);
+  assert.equal(ex.burin_wasm_etch_navigate(cmdPtr, navCanvas.length), 0);
+  const explicitResyncBytes = ex.burin_wasm_etch_resync_dom();
+  assert.ok(explicitResyncBytes >= dom.PATCH_SIZE * 2);
+  const explicitPatches = dom.decodePatchBuffer(mem().subarray(ex.burin_wasm_dom_patch_buf_ptr(), ex.burin_wasm_dom_patch_buf_ptr() + explicitResyncBytes));
+  assert.equal(explicitPatches[0].op, dom.OP_PUSH_ROUTE, "Explicit resync must emit pending OP_PUSH_ROUTE before FLAG_RESYNC_BEGIN");
+  assert.equal(explicitPatches[0].text, "/canvas");
+  assert.equal(explicitPatches[1].op, dom.OP_RESYNC);
+  assert.ok((explicitPatches[1].flags & dom.PATCH_FLAG_RESYNC_BEGIN) !== 0);
+  host.applyPatchBuffer(mem().subarray(ex.burin_wasm_dom_patch_buf_ptr(), ex.burin_wasm_dom_patch_buf_ptr() + explicitResyncBytes));
+  while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
 
   unmountedIslands = [];
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");

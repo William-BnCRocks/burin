@@ -144,7 +144,7 @@ export function readWasmWebGL2Shaders(wasmExports) {
 
 export class BurinWebGL2Island {
   constructor(canvas, vertexGlsl = DEFAULT_VERT_GLSL, fragmentGlsl = DEFAULT_FRAG_GLSL) {
-    const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: false });
+    const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
     if (!gl) throw new Error("WebGL2 unavailable");
     this.canvas = canvas;
     this.gl = gl;
@@ -265,24 +265,24 @@ export class BurinWebGL2Island {
 
   uploadGlyphAtlasR8(width, height, r8Bytes) {
     this.glyphSize = [width, height];
-    this._lastGlyphBytes = r8Bytes;
-    if (this.contextLost) return;
+    this._lastGlyphBytes = r8Bytes ? new Uint8Array(r8Bytes) : null;
+    if (this.contextLost || !this.gl || !this._lastGlyphBytes) return;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.glyphTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, r8Bytes);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, this._lastGlyphBytes);
   }
 
   uploadImageAtlasRgba(width, height, rgbaBytes) {
     this.imageSize = [width, height];
-    this._lastImageBytes = rgbaBytes;
-    if (this.contextLost) return;
+    this._lastImageBytes = rgbaBytes ? new Uint8Array(rgbaBytes) : null;
+    if (this.contextLost || !this.gl || !this._lastImageBytes) return;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgbaBytes);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, this._lastImageBytes);
   }
 
   drawInstances(logicalW, logicalH, instanceBytes, clearRgba = [0.07, 0.08, 0.09, 1.0]) {
@@ -291,7 +291,8 @@ export class BurinWebGL2Island {
     if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
     const count = Math.floor(instanceBytes.byteLength / 128);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.clearColor(clearRgba[0], clearRgba[1], clearRgba[2], clearRgba[3]);
+    const ca = clearRgba[3] ?? 1.0;
+    gl.clearColor((clearRgba[0] ?? 0.0) * ca, (clearRgba[1] ?? 0.0) * ca, (clearRgba[2] ?? 0.0) * ca, ca);
     gl.clear(gl.COLOR_BUFFER_BIT);
     if (count === 0) return;
 
@@ -352,6 +353,21 @@ export class BurinDomHost {
     return [this.root, ...this.externalRoots].filter(Boolean);
   }
 
+  _shouldApplyInlineBoxSize(roleOrEl) {
+    if (typeof roleOrEl === "number") {
+      return roleOrEl !== 0 && roleOrEl !== 5 && roleOrEl !== 10;
+    }
+    if (typeof roleOrEl === "string") {
+      return roleOrEl !== "container" && roleOrEl !== "panel" && roleOrEl !== "canvas_island";
+    }
+    if (roleOrEl && typeof roleOrEl === "object") {
+      if (roleOrEl.tagName === "CANVAS" || roleOrEl.hasAttribute?.("data-burin-island-id")) return false;
+      const rName = roleOrEl.getAttribute?.("data-role") || "";
+      return rName !== "container" && rName !== "panel" && rName !== "canvas_island";
+    }
+    return true;
+  }
+
   _indexExistingDom() {
     if (typeof this.root?.querySelector === "function") {
       const mainEl = this.root.querySelector("main[data-focused-node]");
@@ -368,8 +384,7 @@ export class BurinDomHost {
         if (Number.isFinite(id) && id > 0) {
           this.nodes.set(id, el);
           const rectAttr = el.getAttribute?.("data-rect");
-          const dataRole = el.getAttribute?.("data-role");
-          if (rectAttr && el.style && dataRole !== "panel" && dataRole !== "canvas_island") {
+          if (rectAttr && el.style && this._shouldApplyInlineBoxSize(el)) {
             const parts = rectAttr.split(",").map(Number);
             if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
               el.style.boxSizing = "border-box";
@@ -377,10 +392,28 @@ export class BurinDomHost {
               el.style.height = `${parts[3]}px`;
             }
           }
+          if (el.tagName === "INPUT" || el.getAttribute?.("data-role") === "input") {
+            this._ensureInputAccessibleName(el, id);
+          }
           if (el.tagName === "CANVAS" || el.hasAttribute("data-burin-island-id")) {
             this._registerIsland(id, el);
           }
         }
+      }
+    }
+  }
+
+  _ensureInputAccessibleName(el, nodeId) {
+    if (!el || typeof el.setAttribute !== "function") return;
+    el.setAttribute("id", `burin-node-${nodeId}`);
+    if (!el.getAttribute("aria-label")) {
+      const fallbackName = el.getAttribute("value") || el.value || "filter";
+      el.setAttribute("aria-label", fallbackName);
+    }
+    if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+      const extLbl = document.getElementById(`burin-label-${nodeId}`);
+      if (extLbl && !el.getAttribute("aria-labelledby")) {
+        el.setAttribute("aria-labelledby", `burin-label-${nodeId}`);
       }
     }
   }
@@ -501,11 +534,20 @@ export class BurinDomHost {
     }
   }
 
-  _cleanupSubtree(rootId, el) {
+  _cleanupSubtree(rootId, el, keepSeenSet = null) {
     if (typeof el.querySelectorAll === "function") {
-      for (const desc of el.querySelectorAll("[data-node-id]")) {
+      const fallbackRoot =
+        (typeof this.root?.querySelector === "function" ? this.root.querySelector("main") : null) ||
+        this.root;
+      for (const desc of Array.from(el.querySelectorAll("[data-node-id]"))) {
         const did = Number(desc.getAttribute("data-node-id"));
         if (Number.isFinite(did) && did > 0) {
+          if (keepSeenSet && keepSeenSet.has(did)) {
+            if (fallbackRoot && (desc.parent || desc.parentNode) === el) {
+              fallbackRoot.appendChild(desc);
+            }
+            continue;
+          }
           if (this.islands.has(did)) {
             this.resizeObserver?.unobserve(desc);
             this.islands.delete(did);
@@ -515,12 +557,14 @@ export class BurinDomHost {
         }
       }
     }
-    if (this.islands.has(rootId)) {
-      this.resizeObserver?.unobserve(el);
-      this.islands.delete(rootId);
-      this.callbacks.onUnmountIsland?.(rootId);
+    if (rootId > 0 && (!keepSeenSet || !keepSeenSet.has(rootId))) {
+      if (this.islands.has(rootId)) {
+        this.resizeObserver?.unobserve(el);
+        this.islands.delete(rootId);
+        this.callbacks.onUnmountIsland?.(rootId);
+      }
+      this.nodes.delete(rootId);
     }
-    this.nodes.delete(rootId);
   }
 
   _configureElementForRole(el, nodeId, role) {
@@ -533,10 +577,44 @@ export class BurinDomHost {
     } else if (typeof el.removeAttribute === "function") {
       el.removeAttribute("href");
     }
-    if (role === 9) el.setAttribute("type", "text");
-    else if (typeof el.removeAttribute === "function") el.removeAttribute("type");
+    if (role === 9) {
+      el.setAttribute("type", "text");
+      this._ensureInputAccessibleName(el, nodeId);
+    } else if (typeof el.removeAttribute === "function") {
+      el.removeAttribute("type");
+    }
     if (role === 10) el.setAttribute("data-burin-island-id", String(nodeId));
     else if (typeof el.removeAttribute === "function") el.removeAttribute("data-burin-island-id");
+  }
+
+  _collectSurfaceSections() {
+    const sections = [];
+    const seen = new Set();
+    if (typeof this.root?.querySelectorAll === "function") {
+      for (const sec of this.root.querySelectorAll("[data-surface-id]")) {
+        if (!seen.has(sec)) {
+          seen.add(sec);
+          sections.push(sec);
+        }
+      }
+    }
+    if (this.root?.children) {
+      for (const c of Array.from(this.root.children)) {
+        if (c.getAttribute?.("data-surface-id") && !seen.has(c)) {
+          seen.add(c);
+          sections.push(c);
+        }
+        if (c.tagName === "MAIN" && c.children) {
+          for (const mc of Array.from(c.children)) {
+            if (mc.getAttribute?.("data-surface-id") && !seen.has(mc)) {
+              seen.add(mc);
+              sections.push(mc);
+            }
+          }
+        }
+      }
+    }
+    return sections;
   }
 
   _findOrCreateSurfaceSection(surfaceId, rootNodeId = 0) {
@@ -596,8 +674,17 @@ export class BurinDomHost {
           if (this._resyncActive) {
             for (const [id, el] of Array.from(this.nodes.entries())) {
               if (!this._resyncSeenNodes.has(id) && this.nodes.has(id)) {
-                this._cleanupSubtree(id, el);
+                this._cleanupSubtree(id, el, this._resyncSeenNodes);
                 el.remove?.();
+              }
+            }
+            if (this._resyncSeenSurfaces) {
+              for (const sec of this._collectSurfaceSections()) {
+                const sid = Number(sec.getAttribute?.("data-surface-id"));
+                if (Number.isFinite(sid) && sid > 0 && !this._resyncSeenSurfaces.has(sid)) {
+                  this._cleanupSubtree(0, sec, this._resyncSeenNodes);
+                  sec.remove?.();
+                }
               }
             }
             this._resyncActive = false;
@@ -659,7 +746,7 @@ export class BurinDomHost {
             if (typeof parent.insertBefore === "function") parent.insertBefore(replacement, el);
             el.remove?.();
           }
-          if (parentId > 0 && this.nodes.has(parentId) && (replacement.parent || replacement.parentNode) !== targetParent) {
+          if (((parentId > 0 && this.nodes.has(parentId)) || parentId === 0) && (replacement.parent || replacement.parentNode) !== targetParent) {
             targetParent.appendChild(replacement);
           }
           el = replacement;
@@ -675,12 +762,13 @@ export class BurinDomHost {
           const inExternalRoot = this.externalRoots.some(
             (r) => r && (r === curParent || (typeof r.contains === "function" && r.contains(el)))
           );
-          if (!inExternalRoot && curParent && curParent !== targetParent && ((parentId > 0 && this.nodes.has(parentId)) || (parentId === 0 && surfaceId > 0))) {
+          if (!inExternalRoot && curParent && curParent !== targetParent && ((parentId > 0 && this.nodes.has(parentId)) || parentId === 0)) {
             targetParent.appendChild(el);
           }
         }
         if (role === 9) {
           if (el.value !== text) el.value = text;
+          this._ensureInputAccessibleName(el, nodeId);
         } else if (role !== 10) {
           this._setNodeText(el, text);
         }
@@ -691,7 +779,7 @@ export class BurinDomHost {
         }
         if (rect[2] > 0 && rect[3] > 0) {
           el.setAttribute("data-rect", `${rect[0].toFixed(1)},${rect[1].toFixed(1)},${rect[2].toFixed(1)},${rect[3].toFixed(1)}`);
-          if (el.style && role !== 0 && role !== 10) {
+          if (el.style && this._shouldApplyInlineBoxSize(role)) {
             el.style.boxSizing = "border-box";
             el.style.width = `${rect[2]}px`;
             el.style.height = `${rect[3]}px`;
@@ -747,7 +835,7 @@ export class BurinDomHost {
         const el = this.nodes.get(nodeId);
         if (el) {
           el.setAttribute("data-rect", `${rect[0].toFixed(1)},${rect[1].toFixed(1)},${rect[2].toFixed(1)},${rect[3].toFixed(1)}`);
-          if (el.style && rect[2] > 0 && rect[3] > 0) {
+          if (el.style && rect[2] > 0 && rect[3] > 0 && this._shouldApplyInlineBoxSize(el)) {
             el.style.boxSizing = "border-box";
             el.style.width = `${rect[2]}px`;
             el.style.height = `${rect[3]}px`;
