@@ -82,11 +82,11 @@ fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
         }) {}
         const b = src[lead];
         if ((b & 0x80) == 0) {
+            if (lead + 1 < end) {
+                end = lead + 1;
+                continue;
+            }
             return src[0..end];
-        }
-        if ((b & 0xC0) == 0x80) {
-            end = lead;
-            continue;
         }
         const expected_len = std.unicode.utf8ByteSequenceLength(b) catch {
             end = lead;
@@ -94,9 +94,14 @@ fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
         };
         const actual_len = end - lead;
         if (actual_len < expected_len) {
-            return src[0..lead];
+            end = lead;
+            continue;
         }
         if (std.unicode.utf8Decode(src[lead .. lead + expected_len])) |_| {
+            if (actual_len > expected_len) {
+                end = lead + expected_len;
+                continue;
+            }
             return src[0..end];
         } else |_| {
             end = lead;
@@ -520,7 +525,6 @@ pub fn WasmDomBridge(comptime patch_capacity: usize) type {
                 self.resume_local_first = self.patches.len() > 0;
             }
 
-            self.resume_local_first = self.patches.len() > 0;
             self.last_drained_bytes = @intCast(written);
             self.last_drain_needs_resync = hit_bare_resync or ext_was_overflowed;
             return self.last_drained_bytes;
@@ -1052,6 +1056,16 @@ test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 1
     @memset(dom_bridge.inputScratchPtr()[0..91], 'b');
     dom_bridge.inputScratchPtr()[91] = 0xE2;
     try std.testing.expectEqual(@as(usize, 91), dom_bridge.inputScratchSlice(92).len);
+
+    // Stray trailing continuation bytes after ASCII ('a' + 0x80) or after a complete character ('€' + 0x80) are trimmed.
+    dom_bridge.inputScratchPtr()[0] = 'a';
+    dom_bridge.inputScratchPtr()[1] = 0x80;
+    try std.testing.expectEqualStrings("a", dom_bridge.inputScratchSlice(2));
+    dom_bridge.inputScratchPtr()[0] = 0xE2;
+    dom_bridge.inputScratchPtr()[1] = 0x82;
+    dom_bridge.inputScratchPtr()[2] = 0xAC;
+    dom_bridge.inputScratchPtr()[3] = 0x80;
+    try std.testing.expectEqualStrings("€", dom_bridge.inputScratchSlice(4));
 
     // Overflow & bare OP_RESYNC handling: route enqueued on full ring returns .queued_with_resync,
     // and drain() stops after the resync + retained route so a subsequent setText waits for the following drain().

@@ -146,16 +146,28 @@ export function readWasmWebGL2Shaders(wasmExports) {
   };
 }
 
+/**
+ * Instanced WebGL2 renderer for `<canvas>` islands.
+ * By default (`premultipliedFragmentOutput = true`), `drawInstances` blends with
+ * `gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)` over a
+ * `premultipliedAlpha: true` WebGL2 context, so custom `fragmentGlsl` shaders must output
+ * premultiplied RGBA (`fragColor = vec4(rgb * a, a)`). Pass `{ premultipliedFragmentOutput: false }`
+ * to use straight-alpha (`gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA`) blending for legacy custom shaders.
+ */
 export class BurinWebGL2Island {
   constructor(canvas, vertexGlsl = DEFAULT_VERT_GLSL, fragmentGlsl = DEFAULT_FRAG_GLSL) {
     const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
     if (!gl) throw new Error("WebGL2 unavailable");
     this.canvas = canvas;
     this.gl = gl;
+    this.premultipliedFragmentOutput = true;
     if (vertexGlsl && typeof vertexGlsl === "object") {
       const resolved = readWasmWebGL2Shaders(vertexGlsl.wasmExports || vertexGlsl);
       this.vertexGlsl = vertexGlsl.vertexGlsl || resolved.vertexGlsl;
       this.fragmentGlsl = vertexGlsl.fragmentGlsl || resolved.fragmentGlsl;
+      if (typeof vertexGlsl.premultipliedFragmentOutput === "boolean") {
+        this.premultipliedFragmentOutput = vertexGlsl.premultipliedFragmentOutput;
+      }
     } else {
       this.vertexGlsl = vertexGlsl;
       this.fragmentGlsl = fragmentGlsl;
@@ -309,10 +321,11 @@ export class BurinWebGL2Island {
     if (count === 0) return;
 
     gl.enable(gl.BLEND);
+    const srcRgbFactor = this.premultipliedFragmentOutput ? gl.ONE : gl.SRC_ALPHA;
     if (typeof gl.blendFuncSeparate === "function") {
-      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFuncSeparate(srcRgbFactor, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     } else {
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.blendFunc(srcRgbFactor, gl.ONE_MINUS_SRC_ALPHA);
     }
     gl.useProgram(this.program);
     gl.uniform2f(this.uViewport, logicalW, logicalH);
@@ -811,6 +824,8 @@ export class BurinDomHost {
         if (role === 1) {
           if ((flags & PATCH_FLAG_CHECKED) !== 0) {
             this._applyCheckedAttributes(el, role, true);
+          } else if (typeof el.hasAttribute === "function" && el.hasAttribute("aria-pressed")) {
+            this._applyCheckedAttributes(el, role, false);
           } else {
             this._applyCheckedAttributes(el, 0, false);
           }

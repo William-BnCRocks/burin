@@ -53,6 +53,9 @@ export declare const ROLE_NAME: Readonly<{
 }>;
 
 export declare const WEBGL2_UBER_VERTEX_GLSL: string;
+/**
+ * Default WebGL2 GLSL ES 3.00 fragment shader emitting premultiplied RGBA (`vec4(rgb * a, a)`).
+ */
 export declare const WEBGL2_UBER_FRAGMENT_GLSL: string;
 
 export interface BurinDecodedPatch {
@@ -68,6 +71,10 @@ export interface BurinDecodedPatch {
 
 export interface BurinWebGL2Shaders {
   vertexGlsl: string;
+  /**
+   * Fragment shader source. Must output premultiplied RGBA (`fragColor = vec4(rgb * a, a)`)
+   * unless `premultipliedFragmentOutput: false` is configured on `BurinWebGL2Island`.
+   */
   fragmentGlsl: string;
 }
 
@@ -82,7 +89,19 @@ export interface BurinWasmShaderExports {
 export interface BurinWebGL2IslandOptions {
   wasmExports?: BurinWasmShaderExports;
   vertexGlsl?: string;
+  /**
+   * Custom WebGL2 fragment shader source. By default, `BurinWebGL2Island` configures premultiplied
+   * blending (`gl.ONE, gl.ONE_MINUS_SRC_ALPHA`), so custom shaders must output premultiplied RGBA
+   * (`fragColor = vec4(rgb * a, a)`). Set `premultipliedFragmentOutput: false` to preserve
+   * straight-alpha (`gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA`) blending for legacy custom shaders.
+   */
   fragmentGlsl?: string;
+  /**
+   * When `true` (the default), `drawInstances` blends with `gl.ONE, gl.ONE_MINUS_SRC_ALPHA`
+   * expecting premultiplied RGBA fragment output. Set to `false` for custom `fragmentGlsl`
+   * shaders that output straight-alpha RGBA.
+   */
+  premultipliedFragmentOutput?: boolean;
 }
 
 export interface BurinResyncEvent {
@@ -125,6 +144,7 @@ export declare class BurinWebGL2Island {
   gl: WebGL2RenderingContext;
   vertexGlsl: string;
   fragmentGlsl: string;
+  premultipliedFragmentOutput: boolean;
   contextLost: boolean;
   glyphSize: [number, number];
   imageSize: [number, number];

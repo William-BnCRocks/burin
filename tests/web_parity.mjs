@@ -495,12 +495,16 @@ async function checkWasmAndDomHostParity() {
   host.applyPatchBuffer(mem().subarray(ex.burin_wasm_dom_patch_buf_ptr(), ex.burin_wasm_dom_patch_buf_ptr() + explicitResyncBytes));
   while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
 
-  // Verify button aria-pressed, switch aria-checked, tablist role="tablist", and tab role="tab" + aria-selected semantics.
+  // Verify button aria-pressed (including preserving aria-pressed=false on same-role upsert), switch aria-checked, tablist role="tablist", and tab role="tab" + aria-selected semantics.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9600, parentId: 0, flags: 0, text: "CommandBtn" }));
+  assert.equal(host.nodes.get(9600)?.getAttribute("aria-pressed"), null, "Ordinary command button (role=1, flags=0) must omit aria-pressed");
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9601, parentId: 0, flags: dom.PATCH_FLAG_CHECKED, text: "ToggleBtn" }));
   assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "true", "Checked button (role=1) must set aria-pressed=true");
   assert.equal(host.nodes.get(9601)?.getAttribute("aria-checked"), null, "Button (role=1) must not set aria-checked");
   host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 1, nodeId: 9601, flags: 0 }));
   assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "false", "OP_SET_CHECKED on button (role=1) must update aria-pressed=false");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9601, parentId: 0, flags: 0, text: "ToggleBtnRefreshed" }));
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "false", "Same-role upsert on already identified toggle button must preserve aria-pressed=false");
 
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 11, nodeId: 9602, parentId: 0, text: "Sections" }));
   assert.equal(host.nodes.get(9602)?.tagName, "DIV", "tablist (role=11) must create DIV");
@@ -522,7 +526,8 @@ async function checkWasmAndDomHostParity() {
   assert.equal(host.nodes.get(9604)?.getAttribute("aria-pressed"), null, "Role change from tab to switch must clear aria-pressed");
 
   // Verify WebGL2 uber fragment shader includes per-corner sdRoundedBox4 and premultiplied alpha output,
-  // and BurinWebGL2Island configures gl.ONE, gl.ONE_MINUS_SRC_ALPHA for transparent canvas islands.
+  // and BurinWebGL2Island configures gl.ONE, gl.ONE_MINUS_SRC_ALPHA for transparent canvas islands
+  // (or gl.SRC_ALPHA when premultipliedFragmentOutput: false is requested for straight-alpha custom shaders).
   assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("float sdRoundedBox4("), "WEBGL2_UBER_FRAGMENT_GLSL must define per-corner sdRoundedBox4");
   assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("vec4(out_col.rgb * out_col.a, out_col.a)"), "WEBGL2_UBER_FRAGMENT_GLSL must output premultiplied alpha");
   const blendCalls = [];
@@ -554,6 +559,11 @@ async function checkWasmAndDomHostParity() {
   assert.deepEqual(clearColorCalls[0], [0.1, 0.2, 0.4, 0.5], "drawInstances must premultiply clearColor by alpha");
   assert.deepEqual(blendCalls[0], [100, 102, 100, 102], "drawInstances must use premultiplied blendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
   glIsland.destroy();
+
+  const straightIsland = new dom.BurinWebGL2Island(fakeCanvas, { wasmExports: ex, premultipliedFragmentOutput: false });
+  straightIsland.drawInstances(120, 80, new Uint8Array(128), [0.2, 0.4, 0.8, 0.5]);
+  assert.deepEqual(blendCalls[1], [101, 102, 100, 102], "premultipliedFragmentOutput: false must select straight-alpha blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
+  straightIsland.destroy();
 
   unmountedIslands = [];
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");

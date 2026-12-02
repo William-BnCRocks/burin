@@ -9,6 +9,7 @@ pub const A11ySnapshotNode = struct {
     role: layout.Role = .container,
     focusable: bool = false,
     checked: bool = false,
+    toggled: bool = false,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     label: [64]u8 = @splat(0),
     label_len: u8 = 0,
@@ -20,7 +21,7 @@ pub const A11ySnapshotNode = struct {
     pub fn eql(self: *const A11ySnapshotNode, other: *const A11ySnapshotNode) bool {
         if (self.id != other.id or self.parent_id != other.parent_id or self.role != other.role or
             self.focusable != other.focusable or self.checked != other.checked or
-            self.label_len != other.label_len)
+            self.toggled != other.toggled or self.label_len != other.label_len)
         {
             return false;
         }
@@ -60,6 +61,7 @@ pub const A11ySnapshot = struct {
                 .role = n.style.role,
                 .focusable = n.style.focusable,
                 .checked = n.style.checked,
+                .toggled = n.style.toggled or n.style.checked,
                 .rect = n.presentedRect(),
                 .label_len = @intCast(@min(@as(usize, n.label_len), 64)),
             };
@@ -96,12 +98,12 @@ pub const A11ySnapshot = struct {
         return out;
     }
 
-    fn enclosingNavId(self: *const A11ySnapshot, start_node: *const A11ySnapshotNode) u32 {
+    fn enclosingContainerId(self: *const A11ySnapshot, start_node: *const A11ySnapshotNode) u32 {
         var pid = start_node.parent_id;
         var depth: u32 = 0;
         while (pid != 0 and depth < layout.MAX_DEPTH) : (depth += 1) {
             const p = self.findById(pid) orelse return 0;
-            if (p.role == .nav) return p.id;
+            if (p.role == .nav or p.role == .tablist) return p.id;
             pid = p.parent_id;
         }
         return 0;
@@ -122,7 +124,12 @@ pub const A11ySnapshot = struct {
 
         switch (n.role) {
             .button => {
-                const pressed_attr = if (n.checked) " aria-pressed=\"true\"" else "";
+                const pressed_attr = if (n.checked)
+                    " aria-pressed=\"true\""
+                else if (n.toggled)
+                    " aria-pressed=\"false\""
+                else
+                    "";
                 try writer.print(
                     "<button type=\"button\" data-node-id=\"{d}\"{s} tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
                     .{ n.id, pressed_attr, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
@@ -231,7 +238,7 @@ pub const A11ySnapshot = struct {
         return self.writeAriaDomMirrorHtmlWithHrefs(focused_id, null, writer);
     }
 
-    fn writeNavOpenTag(
+    fn writeContainerOpenTag(
         n: *const A11ySnapshotNode,
         focused_id: u32,
         origin_x: f32,
@@ -242,10 +249,17 @@ pub const A11ySnapshot = struct {
         const tabindex: i32 = if (n.focusable) 0 else -1;
         const focused_attr = if (n.id == focused_id and focused_id != 0) " data-focused=\"true\"" else "";
         const lbl = n.labelSlice();
-        try writer.print(
-            "<nav role=\"navigation\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
-            .{ n.id, tabindex, focused_attr },
-        );
+        if (n.role == .tablist) {
+            try writer.print(
+                "<div role=\"tablist\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+                .{ n.id, tabindex, focused_attr },
+            );
+        } else {
+            try writer.print(
+                "<nav role=\"navigation\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} aria-label=\"",
+                .{ n.id, tabindex, focused_attr },
+            );
+        }
         try writeHtmlEscaped(writer, lbl);
         try writer.print(
             "\" style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
@@ -259,50 +273,54 @@ pub const A11ySnapshot = struct {
         hrefs_opt: ?*const dom_patch.NodeHrefTable,
         writer: anytype,
     ) !void {
-        var enclosing_nav_ids: [layout.MAX_NODES]u32 = @splat(0);
+        var enclosing_container_ids: [layout.MAX_NODES]u32 = @splat(0);
         var k: u32 = 0;
         while (k < self.count) : (k += 1) {
-            enclosing_nav_ids[k] = self.enclosingNavId(&self.nodes[k]);
+            enclosing_container_ids[k] = self.enclosingContainerId(&self.nodes[k]);
         }
 
-        const NavFrame = struct {
-            nav_idx: u32 = 0,
+        const ContainerFrame = struct {
+            container_idx: u32 = 0,
             child_cursor: u32 = 0,
         };
-        var nav_stack: [layout.MAX_DEPTH]NavFrame = @splat(.{});
+        var container_stack: [layout.MAX_DEPTH]ContainerFrame = @splat(.{});
 
         try writer.writeAll("<div class=\"burin-aria-mirror\" role=\"region\" aria-label=\"Application Canvas\" style=\"position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap\">");
         var i: u32 = 0;
         while (i < self.count) : (i += 1) {
             const n = &self.nodes[i];
             if (!n.focusable and n.label_len == 0 and n.role == .container) continue;
-            if (enclosing_nav_ids[i] != 0) continue;
-            if (n.role == .nav) {
-                try writeNavOpenTag(n, focused_id, 0.0, 0.0, writer);
+            if (enclosing_container_ids[i] != 0) continue;
+            if (n.role == .nav or n.role == .tablist) {
+                try writeContainerOpenTag(n, focused_id, 0.0, 0.0, writer);
                 var stack_len: usize = 1;
-                nav_stack[0] = .{ .nav_idx = i, .child_cursor = 0 };
+                container_stack[0] = .{ .container_idx = i, .child_cursor = 0 };
                 while (stack_len > 0) {
-                    const top = &nav_stack[stack_len - 1];
-                    const nav_node = &self.nodes[top.nav_idx];
-                    var pushed_child_nav = false;
+                    const top = &container_stack[stack_len - 1];
+                    const container_node = &self.nodes[top.container_idx];
+                    var pushed_child_container = false;
                     while (top.child_cursor < self.count) {
                         const j = top.child_cursor;
                         top.child_cursor += 1;
-                        if (enclosing_nav_ids[j] != nav_node.id) continue;
+                        if (enclosing_container_ids[j] != container_node.id) continue;
                         const child = &self.nodes[j];
                         if (!child.focusable and child.label_len == 0 and child.role == .container) continue;
-                        if (child.role == .nav and stack_len < layout.MAX_DEPTH) {
-                            try writeNavOpenTag(child, focused_id, nav_node.rect[0], nav_node.rect[1], writer);
-                            nav_stack[stack_len] = .{ .nav_idx = j, .child_cursor = 0 };
+                        if ((child.role == .nav or child.role == .tablist) and stack_len < layout.MAX_DEPTH) {
+                            try writeContainerOpenTag(child, focused_id, container_node.rect[0], container_node.rect[1], writer);
+                            container_stack[stack_len] = .{ .container_idx = j, .child_cursor = 0 };
                             stack_len += 1;
-                            pushed_child_nav = true;
+                            pushed_child_container = true;
                             break;
                         } else {
-                            try writeMirrorLeafOrGroup(child, focused_id, hrefs_opt, nav_node.rect[0], nav_node.rect[1], writer);
+                            try writeMirrorLeafOrGroup(child, focused_id, hrefs_opt, container_node.rect[0], container_node.rect[1], writer);
                         }
                     }
-                    if (!pushed_child_nav) {
-                        try writer.writeAll("</nav>");
+                    if (!pushed_child_container) {
+                        if (container_node.role == .tablist) {
+                            try writer.writeAll("</div>");
+                        } else {
+                            try writer.writeAll("</nav>");
+                        }
                         stack_len -= 1;
                     }
                 }
@@ -452,7 +470,7 @@ test "nested inner nav inside outer nav preserves traversal order and relative c
     try std.testing.expect(pos_outer < pos_inner and pos_inner < pos_a and pos_a < pos_b);
 }
 
-test "a11y ARIA DOM mirror emits tablist, tab aria-selected, and button aria-pressed" {
+test "a11y ARIA DOM mirror nests tabs inside tablist (including inside nav) and preserves toggle button aria-pressed" {
     const gpa = std.testing.allocator;
     const arena = try gpa.create(layout.LayoutArena);
     defer gpa.destroy(arena);
@@ -462,10 +480,12 @@ test "a11y ARIA DOM mirror emits tablist, tab aria-selected, and button aria-pre
     defer gpa.destroy(snap);
 
     _ = try arena.upsertNode(1, 0, .{ .fill_w = true, .fill_h = true }, "root");
-    _ = try arena.upsertNode(2, 1, .{ .width = 240, .height = 36, .role = .tablist }, "Views");
-    _ = try arena.upsertNode(3, 2, .{ .width = 100, .height = 32, .focusable = true, .checked = true, .role = .tab }, "Overview");
-    _ = try arena.upsertNode(4, 2, .{ .width = 100, .height = 32, .focusable = true, .checked = false, .role = .tab }, "Metrics");
+    _ = try arena.upsertNode(10, 1, .{ .position = .absolute, .pos_x = 8, .pos_y = 6, .width = 280, .height = 50, .role = .nav }, "Header Nav");
+    _ = try arena.upsertNode(2, 10, .{ .position = .absolute, .pos_x = 12, .pos_y = 4, .width = 240, .height = 36, .role = .tablist }, "Views");
+    _ = try arena.upsertNode(3, 2, .{ .position = .absolute, .pos_x = 10, .pos_y = 2, .width = 100, .height = 32, .focusable = true, .checked = true, .role = .tab }, "Overview");
+    _ = try arena.upsertNode(4, 2, .{ .position = .absolute, .pos_x = 120, .pos_y = 2, .width = 100, .height = 32, .focusable = true, .checked = false, .role = .tab }, "Metrics");
     _ = try arena.upsertNode(5, 1, .{ .width = 90, .height = 32, .focusable = true, .checked = true, .role = .button }, "Pinned");
+    _ = try arena.upsertNode(6, 1, .{ .width = 90, .height = 32, .focusable = true, .checked = false, .role = .button }, "Action");
     arena.computeLayout(400, 300);
     snap.capture(arena);
 
@@ -473,8 +493,23 @@ test "a11y ARIA DOM mirror emits tablist, tab aria-selected, and button aria-pre
     var fbs = std.Io.Writer.fixed(&html_buf);
     try snap.writeAriaDomMirrorHtml(0, &fbs);
     const html = fbs.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, html, "<div role=\"tablist\" data-node-id=\"2\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" role=\"tab\" aria-selected=\"true\" data-node-id=\"3\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" role=\"tab\" aria-selected=\"false\" data-node-id=\"4\"") != null);
+    const nav_open = std.mem.indexOf(u8, html, "<nav role=\"navigation\" data-node-id=\"10\"") orelse return error.TestUnexpectedResult;
+    const tl_open = std.mem.indexOf(u8, html, "<div role=\"tablist\" data-node-id=\"2\"") orelse return error.TestUnexpectedResult;
+    const tab3_pos = std.mem.indexOf(u8, html, "<button type=\"button\" role=\"tab\" aria-selected=\"true\" data-node-id=\"3\" tabindex=\"0\" style=\"position:absolute;left:10px;top:2px;width:100px;height:32px\">Overview</button>") orelse return error.TestUnexpectedResult;
+    const tab4_pos = std.mem.indexOf(u8, html, "<button type=\"button\" role=\"tab\" aria-selected=\"false\" data-node-id=\"4\" tabindex=\"0\" style=\"position:absolute;left:120px;top:2px;width:100px;height:32px\">Metrics</button>") orelse return error.TestUnexpectedResult;
+    const tl_close = std.mem.indexOfPos(u8, html, tab4_pos, "</div>") orelse return error.TestUnexpectedResult;
+    const nav_close = std.mem.indexOfPos(u8, html, tl_close, "</nav>") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(nav_open < tl_open and tl_open < tab3_pos and tab3_pos < tab4_pos and tab4_pos < tl_close and tl_close < nav_close);
     try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" data-node-id=\"5\" aria-pressed=\"true\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" data-node-id=\"6\" tabindex=\"0\"") != null);
+
+    // Upserting toggle button 5 back to checked=false preserves its aria-pressed="false" toggle semantics.
+    _ = try arena.upsertNode(5, 1, .{ .width = 90, .height = 32, .focusable = true, .checked = false, .role = .button }, "Pinned");
+    arena.computeLayout(400, 300);
+    snap.capture(arena);
+    var fbs2 = std.Io.Writer.fixed(&html_buf);
+    try snap.writeAriaDomMirrorHtml(0, &fbs2);
+    const html2 = fbs2.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html2, "<button type=\"button\" data-node-id=\"5\" aria-pressed=\"false\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html2, "<button type=\"button\" data-node-id=\"6\" tabindex=\"0\"") != null);
 }

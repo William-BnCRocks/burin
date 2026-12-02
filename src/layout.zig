@@ -85,6 +85,7 @@ pub const NodeStyle = struct {
     clip_children: bool = false,
     focusable: bool = false,
     checked: bool = false,
+    toggled: bool = false,
 
     pub fn isValid(self: *const NodeStyle) bool {
         if (!std.math.isFinite(self.width) or self.width < 0.0) return false;
@@ -317,7 +318,11 @@ pub const LayoutArena = struct {
                 self.unlinkFromParent(existing_idx);
                 self.linkToParent(existing_idx, parent_idx);
             }
+            const preserve_toggle = (node.style.role == .button and style.role == .button and (node.style.toggled or node.style.checked));
             node.style = style;
+            if (style.checked or preserve_toggle) {
+                node.style.toggled = true;
+            }
             node.client_geom_mask = 0;
             node.setLabel(label);
             // Smoothly retarget fill color if node already laid out.
@@ -346,6 +351,9 @@ pub const LayoutArena = struct {
             .id = node_id,
             .style = style,
         };
+        if (n.style.checked) {
+            n.style.toggled = true;
+        }
         n.setLabel(label);
         n.anim_r.snap(style.fill[0]);
         n.anim_g.snap(style.fill[1]);
