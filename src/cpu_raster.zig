@@ -452,14 +452,19 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
     const cos_a = if (grad) @cos(inst.shadow_offset_x) else 1.0;
     const sin_a = if (grad) @sin(inst.shadow_offset_x) else 0.0;
 
-    const fast_opaque = !inst.clipEnabled() and !has_shadow and !grad and !spec and !has_border and inst.fill_rgba[3] >= 0.999;
+    const clip_valid = !inst.clipEnabled() or (inst.clip_rect[2] > 0.0 and inst.clip_rect[3] > 0.0);
+    const fast_opaque = clip_valid and !has_shadow and !grad and !spec and !has_border and inst.fill_rgba[3] >= 1.0;
     const fast_r = floatToU8(inst.fill_rgba[0]);
     const fast_g = floatToU8(inst.fill_rgba[1]);
     const fast_b = floatToU8(inst.fill_rgba[2]);
-    const inner_x0 = inst.rect[0] + radius + 1.5;
-    const inner_x1 = inst.rect[0] + inst.rect[2] - radius - 1.5;
-    const inner_y0 = inst.rect[1] + radius + 1.5;
-    const inner_y1 = inst.rect[1] + inst.rect[3] - radius - 1.5;
+    const raw_inner_x0 = inst.rect[0] + radius + 1.5;
+    const raw_inner_x1 = inst.rect[0] + inst.rect[2] - radius - 1.5;
+    const raw_inner_y0 = inst.rect[1] + radius + 1.5;
+    const raw_inner_y1 = inst.rect[1] + inst.rect[3] - radius - 1.5;
+    const inner_x0 = if (inst.clipEnabled()) @max(raw_inner_x0, inst.clip_rect[0]) else raw_inner_x0;
+    const inner_x1 = if (inst.clipEnabled()) @min(raw_inner_x1, inst.clip_rect[0] + inst.clip_rect[2]) else raw_inner_x1;
+    const inner_y0 = if (inst.clipEnabled()) @max(raw_inner_y0, inst.clip_rect[1]) else raw_inner_y0;
+    const inner_y1 = if (inst.clipEnabled()) @min(raw_inner_y1, inst.clip_rect[1] + inst.clip_rect[3]) else raw_inner_y1;
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
@@ -690,8 +695,8 @@ fn drawGlow(fb: *Framebuffer, inst: *const instance.Instance) void {
     const half_h = inst.rect[3] * 0.5;
     const cx = inst.rect[0] + half_w;
     const cy = inst.rect[1] + half_h;
-    const inv_w = 1.0 / @max(1.0, half_w);
-    const inv_h = 1.0 / @max(1.0, half_h);
+    const inv_w = 1.0 / @max(1e-4, half_w);
+    const inv_h = 1.0 / @max(1e-4, half_h);
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
@@ -1027,18 +1032,6 @@ fn blendGlyphPixelLinear(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     dst[3] = floatToU8(out_a);
 }
 
-fn blendAdditive(dst: *[4]u8, src: theme.Color, coverage: f32) void {
-    const sa = src[3] * coverage;
-    if (sa <= 0.0) return;
-    const dr = @as(f32, @floatFromInt(dst[0])) / 255.0;
-    const dg = @as(f32, @floatFromInt(dst[1])) / 255.0;
-    const db = @as(f32, @floatFromInt(dst[2])) / 255.0;
-    dst[0] = floatToU8(@min(1.0, dr + src[0] * sa));
-    dst[1] = floatToU8(@min(1.0, dg + src[1] * sa));
-    dst[2] = floatToU8(@min(1.0, db + src[2] * sa));
-    dst[3] = 255;
-}
-
 fn floatToU8(v: f32) u8 {
     const clamped = std.math.clamp(v, 0.0, 1.0);
     return @intFromFloat(@round(clamped * 255.0));
@@ -1188,7 +1181,6 @@ test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, glyph, 
         .rect = .{ 0, 0, 64, 64 },
         .fill_rgba = .{ 0.2, 0.5, 1.0, 0.8 },
         .kind = @backingInt(instance.Kind.glow),
-        .flags = instance.Instance.FLAG_ADDITIVE,
     };
     n += 1;
     insts[n] = .{
