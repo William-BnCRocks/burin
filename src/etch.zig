@@ -532,7 +532,7 @@ pub const EtchCompositor = struct {
                                 _ = self.dom_patches.push(dom_patch.DomPatch.initText(
                                     .insert_node,
                                     rnd.id,
-                                    COMPOSITOR_ROOT_NODE_ID,
+                                    0,
                                     c.surface_id,
                                     @backingInt(rnd.style.role),
                                     pflags,
@@ -1626,10 +1626,11 @@ pub const EtchCompositor = struct {
             );
             try writeJsonEscaped(writer, node.labelSlice());
             try writer.print(
-                ",\"focusable\":{},\"checked\":{},\"focused\":{},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
+                ",\"focusable\":{},\"checked\":{},\"toggled\":{},\"focused\":{},\"rect\":[{d:.1},{d:.1},{d:.1},{d:.1}]}}",
                 .{
                     node.style.focusable,
                     node.style.checked,
+                    node.style.role == .button and node.style.toggled,
                     self.focused_node == node.id,
                     r[0],
                     r[1],
@@ -1790,6 +1791,7 @@ pub const EtchCompositor = struct {
                                 }
                             } else if (node.style.role == .tab) {
                                 try writer.print(" role=\"tab\" aria-selected=\"{s}\"", .{if (node.style.checked) "true" else "false"});
+                                if (!node.style.focusable) try writer.writeAll(" tabindex=\"-1\"");
                             } else if (node.style.role == .link) {
                                 const href = self.hrefs.get(node.id) orelse "#";
                                 try writer.writeAll(" href=\"");
