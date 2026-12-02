@@ -326,9 +326,19 @@ pub const WgslProgram = struct {
             }
             if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
                 i += 2;
-                while (i + 1 < s.len and !(s[i] == '*' and s[i + 1] == '/')) : (i += 1) {}
-                if (i + 1 >= s.len) return error.UnexpectedToken;
-                i += 2;
+                var comment_depth: u32 = 1;
+                while (i + 1 < s.len and comment_depth > 0) {
+                    if (s[i] == '/' and s[i + 1] == '*') {
+                        comment_depth += 1;
+                        i += 2;
+                    } else if (s[i] == '*' and s[i + 1] == '/') {
+                        comment_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if (comment_depth != 0) return error.UnexpectedToken;
                 continue;
             }
             if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_') {
@@ -537,8 +547,8 @@ pub const WgslProgram = struct {
             const idx = self.func_len;
             self.funcs[idx] = fd;
             self.func_len += 1;
-            if (stage == .vertex) self.vs_idx = idx;
-            if (stage == .fragment) self.fs_idx = idx;
+            if (stage == .vertex and std.mem.eql(u8, fname, "vs_main")) self.vs_idx = idx;
+            if (stage == .fragment and std.mem.eql(u8, fname, "fs_main")) self.fs_idx = idx;
             return;
         }
         return error.UnexpectedToken;
@@ -941,35 +951,36 @@ pub const WgslProgram = struct {
         }
     };
 
-    fn evalFunc(self: *const WgslProgram, func_idx: usize, args: []const Value, ctx: *const EvalContext, depth: usize, steps: *u32) EvalError!Flow {
-        if (depth >= MAX_CALL_DEPTH) return error.CallDepthExceeded;
+    fn evalFunc(self: *const WgslProgram, func_idx: usize, args: []const Value, ctx: *const EvalContext, call_depth: usize, steps: *u32) EvalError!Flow {
+        if (call_depth >= MAX_CALL_DEPTH) return error.CallDepthExceeded;
         const fd = &self.funcs[func_idx];
         var env: Env = .{};
         for (0..fd.param_count) |pi| {
             try env.push(fd.params[pi], if (pi < args.len) args[pi] else .{ .void = {} });
         }
-        return self.evalBlock(fd.body_start, fd.body_len, &env, ctx, depth, steps);
+        return self.evalBlock(fd.body_start, fd.body_len, &env, ctx, call_depth, 0, steps);
     }
 
-    fn evalBlock(self: *const WgslProgram, start: u16, len: u16, env: *Env, ctx: *const EvalContext, depth: usize, steps: *u32) EvalError!Flow {
-        if (depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
+    fn evalBlock(self: *const WgslProgram, start: u16, len: u16, env: *Env, ctx: *const EvalContext, call_depth: usize, block_depth: usize, steps: *u32) EvalError!Flow {
+        if (block_depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
         const saved_len = env.len;
         defer env.len = saved_len;
         var i: u16 = 0;
         while (i < len) : (i += 1) {
             if (steps.* == 0) return error.StepLimitExceeded;
             steps.* -= 1;
-            const fl = try self.evalStmt(self.stmt_list[start + i], env, ctx, depth, steps);
+            const fl = try self.evalStmt(self.stmt_list[start + i], env, ctx, call_depth, block_depth + 1, steps);
             if (fl != .none) return fl;
         }
         return .none;
     }
 
-    fn evalStmt(self: *const WgslProgram, stmt_idx: u16, env: *Env, ctx: *const EvalContext, depth: usize, steps: *u32) EvalError!Flow {
+    fn evalStmt(self: *const WgslProgram, stmt_idx: u16, env: *Env, ctx: *const EvalContext, call_depth: usize, block_depth: usize, steps: *u32) EvalError!Flow {
+        if (block_depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
         switch (self.stmts[stmt_idx]) {
             .var_decl => |vd| {
                 const val: Value = if (vd.init_expr) |ie|
-                    try self.evalExpr(ie, env, ctx, depth, steps)
+                    try self.evalExpr(ie, env, ctx, call_depth, 0, steps)
                 else if (vd.is_vs_out)
                     .{ .vs_out = .{} }
                 else
@@ -978,7 +989,7 @@ pub const WgslProgram = struct {
                 return .none;
             },
             .assign => |as| {
-                const rhs = try self.evalExpr(as.expr, env, ctx, depth, steps);
+                const rhs = try self.evalExpr(as.expr, env, ctx, call_depth, 0, steps);
                 const ptr = env.getPtr(as.target) orelse return error.UnknownIdentifier;
                 if (as.field) |fld| {
                     if (ptr.* == .vs_out) {
@@ -1003,35 +1014,35 @@ pub const WgslProgram = struct {
                 return .none;
             },
             .if_stmt => |ifs| {
-                const cval = try (try self.evalExpr(ifs.cond, env, ctx, depth, steps)).asBool();
+                const cval = try (try self.evalExpr(ifs.cond, env, ctx, call_depth, 0, steps)).asBool();
                 if (cval) {
-                    return self.evalBlock(ifs.then_start, ifs.then_len, env, ctx, depth, steps);
+                    return self.evalBlock(ifs.then_start, ifs.then_len, env, ctx, call_depth, block_depth + 1, steps);
                 } else if (ifs.else_len > 0) {
-                    return self.evalBlock(ifs.else_start, ifs.else_len, env, ctx, depth, steps);
+                    return self.evalBlock(ifs.else_start, ifs.else_len, env, ctx, call_depth, block_depth + 1, steps);
                 }
                 return .none;
             },
             .for_stmt => |fs| {
                 const saved_len = env.len;
                 defer env.len = saved_len;
-                _ = try self.evalStmt(fs.init_stmt, env, ctx, depth, steps);
+                _ = try self.evalStmt(fs.init_stmt, env, ctx, call_depth, block_depth + 1, steps);
                 while (true) {
                     if (steps.* == 0) return error.StepLimitExceeded;
                     steps.* -= 1;
-                    const cond = try (try self.evalExpr(fs.cond, env, ctx, depth, steps)).asBool();
+                    const cond = try (try self.evalExpr(fs.cond, env, ctx, call_depth, 0, steps)).asBool();
                     if (!cond) break;
-                    const fl = try self.evalBlock(fs.body_start, fs.body_len, env, ctx, depth, steps);
+                    const fl = try self.evalBlock(fs.body_start, fs.body_len, env, ctx, call_depth, block_depth + 1, steps);
                     switch (fl) {
                         .none, .cont => {},
                         .brk => break,
                         .returned, .discarded => return fl,
                     }
-                    _ = try self.evalStmt(fs.step_stmt, env, ctx, depth, steps);
+                    _ = try self.evalStmt(fs.step_stmt, env, ctx, call_depth, block_depth + 1, steps);
                 }
                 return .none;
             },
             .ret => |rv| {
-                const val: Value = if (rv) |e| try self.evalExpr(e, env, ctx, depth, steps) else .{ .void = {} };
+                const val: Value = if (rv) |e| try self.evalExpr(e, env, ctx, call_depth, 0, steps) else .{ .void = {} };
                 return .{ .returned = val };
             },
             .discard => return .discarded,
@@ -1040,9 +1051,9 @@ pub const WgslProgram = struct {
         }
     }
 
-    fn evalExpr(self: *const WgslProgram, expr_idx: u16, env: *Env, ctx: *const EvalContext, depth: usize, steps: *u32) EvalError!Value {
-        if (depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
-        const next_depth = depth + 1;
+    fn evalExpr(self: *const WgslProgram, expr_idx: u16, env: *Env, ctx: *const EvalContext, call_depth: usize, expr_depth: usize, steps: *u32) EvalError!Value {
+        if (expr_depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
+        const next_depth = expr_depth + 1;
         switch (self.exprs[expr_idx]) {
             .float_lit => |f| return .{ .f32 = f },
             .uint_lit => |u| return .{ .u32 = u },
@@ -1059,7 +1070,7 @@ pub const WgslProgram = struct {
                 return error.UnknownIdentifier;
             },
             .unary => |u| {
-                const v = try self.evalExpr(u.expr, env, ctx, next_depth, steps);
+                const v = try self.evalExpr(u.expr, env, ctx, call_depth, next_depth, steps);
                 return switch (u.op) {
                     .neg => switch (v) {
                         .f32 => |f| .{ .f32 = -f },
@@ -1073,21 +1084,21 @@ pub const WgslProgram = struct {
             },
             .binary => |b| {
                 if (b.op == .log_and) {
-                    const lv = try (try self.evalExpr(b.lhs, env, ctx, next_depth, steps)).asBool();
+                    const lv = try (try self.evalExpr(b.lhs, env, ctx, call_depth, next_depth, steps)).asBool();
                     if (!lv) return .{ .bool = false };
-                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, next_depth, steps)).asBool() };
+                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, call_depth, next_depth, steps)).asBool() };
                 }
                 if (b.op == .log_or) {
-                    const lv = try (try self.evalExpr(b.lhs, env, ctx, next_depth, steps)).asBool();
+                    const lv = try (try self.evalExpr(b.lhs, env, ctx, call_depth, next_depth, steps)).asBool();
                     if (lv) return .{ .bool = true };
-                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, next_depth, steps)).asBool() };
+                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, call_depth, next_depth, steps)).asBool() };
                 }
-                const lv = try self.evalExpr(b.lhs, env, ctx, next_depth, steps);
-                const rv = try self.evalExpr(b.rhs, env, ctx, next_depth, steps);
+                const lv = try self.evalExpr(b.lhs, env, ctx, call_depth, next_depth, steps);
+                const rv = try self.evalExpr(b.rhs, env, ctx, call_depth, next_depth, steps);
                 return evalBinaryVal(b.op, lv, rv);
             },
             .index => |ix| {
-                const idx_val = try (try self.evalExpr(ix.idx, env, ctx, next_depth, steps)).asU32();
+                const idx_val = try (try self.evalExpr(ix.idx, env, ctx, call_depth, next_depth, steps)).asU32();
                 if (self.exprs[ix.obj] == .ident and std.mem.eql(u8, self.exprs[ix.obj].ident, "instances")) {
                     if (idx_val >= ctx.instances.len) return error.InvalidIndex;
                     return .{ .inst_ref = idx_val };
@@ -1095,19 +1106,19 @@ pub const WgslProgram = struct {
                 return error.InvalidIndex;
             },
             .member => |m| {
-                const ov = try self.evalExpr(m.obj, env, ctx, next_depth, steps);
+                const ov = try self.evalExpr(m.obj, env, ctx, call_depth, next_depth, steps);
                 return evalMemberVal(ov, m.field, ctx);
             },
             .call => |c| {
                 var argv: [8]Value = undefined;
                 for (0..c.arg_count) |ai| {
-                    argv[ai] = try self.evalExpr(self.args[c.arg_start + ai], env, ctx, next_depth, steps);
+                    argv[ai] = try self.evalExpr(self.args[c.arg_start + ai], env, ctx, call_depth, next_depth, steps);
                 }
                 const sl = argv[0..c.arg_count];
                 if (try evalBuiltin(c.name, sl, ctx)) |res| return res;
                 for (self.funcs[0..self.func_len], 0..) |fd, fi| {
                     if (std.mem.eql(u8, fd.name, c.name)) {
-                        const fl = try self.evalFunc(fi, sl, ctx, depth + 1, steps);
+                        const fl = try self.evalFunc(fi, sl, ctx, call_depth + 1, steps);
                         return switch (fl) {
                             .returned => |v| v,
                             .none => .{ .void = {} },
@@ -1183,6 +1194,11 @@ pub const WgslProgram = struct {
                 const ndc_y = vs_out.clip_pos[1] / cw;
                 const vx = (ndc_x * 0.5 + 0.5) * fb_w_f;
                 const vy = (0.5 - ndc_y * 0.5) * fb_h_f;
+                if (!std.math.isFinite(vs_out.pixel_pos[0]) or !std.math.isFinite(vs_out.pixel_pos[1]) or
+                    @abs(vs_out.pixel_pos[0] - vx) > 1e-2 or @abs(vs_out.pixel_pos[1] - vy) > 1e-2)
+                {
+                    return error.TypeMismatch;
+                }
                 min_x = @min(min_x, vx);
                 min_y = @min(min_y, vy);
                 max_x = @max(max_x, vx);
@@ -1556,8 +1572,10 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         return .{ .vec2 = .{ @floatFromInt(atlas_mod.ATLAS_W), @floatFromInt(atlas_mod.ATLAS_H) } };
     }
     if (std.mem.eql(u8, name, "textureSampleLevel")) {
-        if (args.len < 3) return error.InvalidCall;
-        if (args[2] != .vec2) return error.TypeMismatch;
+        if (args.len != 4) return error.InvalidCall;
+        if (args[1] != .sampler_ref or args[2] != .vec2) return error.TypeMismatch;
+        const mip_level = try args[3].asF32();
+        if (!std.math.isFinite(mip_level) or @abs(mip_level) > 1e-5) return error.InvalidCall;
         const uv = args[2].vec2;
         if (args[0] == .tex_glyph) {
             if (ctx.glyph_atlas) |ga| {
