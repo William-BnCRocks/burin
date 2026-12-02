@@ -807,7 +807,11 @@ fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
             const pix_off = row_off + @as(usize, px) * 4;
             if (has_glow and d < half_t + glow) {
                 const gt = std.math.clamp(1.0 - (d - half_t) / glow, 0.0, 1.0);
-                blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
+                if (inst.additiveEnabled()) {
+                    blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
+                } else {
+                    blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
+                }
             }
             const cov = std.math.clamp(0.5 + (half_t - d), 0.0, 1.0);
             if (cov > 0.001) {
