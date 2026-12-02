@@ -5,6 +5,7 @@ export declare const PATCH_FLAG_FOCUSABLE: number;
 export declare const PATCH_FLAG_FOCUSED: number;
 export declare const PATCH_FLAG_RESYNC_BEGIN: number;
 export declare const PATCH_FLAG_RESYNC_END: number;
+export declare const PATCH_FLAG_TOGGLED: number;
 
 export declare const OP_SET_TEXT = 1;
 export declare const OP_SET_CHECKED = 2;
@@ -19,10 +20,43 @@ export declare const OP_MOUNT_ISLAND = 10;
 export declare const OP_RESYNC = 11;
 export declare const OP_REMOVE_SURFACE = 12;
 
-export declare const ROLE_TAG: Readonly<Partial<Record<number, string>>>;
-export declare const ROLE_NAME: Readonly<Partial<Record<number, string>>>;
+export declare const ROLE_TAG: Readonly<{
+  0: "div";
+  1: "button";
+  2: "button";
+  3: "p";
+  4: "span";
+  5: "div";
+  6: "h2";
+  7: "nav";
+  8: "a";
+  9: "input";
+  10: "canvas";
+  11: "div";
+  12: "button";
+  [role: number]: string | undefined;
+}>;
+export declare const ROLE_NAME: Readonly<{
+  0: "container";
+  1: "button";
+  2: "switch_ctrl";
+  3: "text";
+  4: "badge";
+  5: "panel";
+  6: "heading";
+  7: "nav";
+  8: "link";
+  9: "input";
+  10: "canvas_island";
+  11: "tablist";
+  12: "tab";
+  [role: number]: string | undefined;
+}>;
 
 export declare const WEBGL2_UBER_VERTEX_GLSL: string;
+/**
+ * Default WebGL2 GLSL ES 3.00 fragment shader emitting straight RGBA (`vec4(rgb, a)`).
+ */
 export declare const WEBGL2_UBER_FRAGMENT_GLSL: string;
 
 export interface BurinDecodedPatch {
@@ -38,6 +72,11 @@ export interface BurinDecodedPatch {
 
 export interface BurinWebGL2Shaders {
   vertexGlsl: string;
+  /**
+   * Fragment shader source. Outputs straight RGBA (`fragColor = vec4(rgb, a)`) by default,
+   * or premultiplied RGBA (`fragColor = vec4(rgb * a, a)`) when `premultipliedFragmentOutput: true`
+   * is configured on `BurinWebGL2Island`.
+   */
   fragmentGlsl: string;
 }
 
@@ -52,7 +91,19 @@ export interface BurinWasmShaderExports {
 export interface BurinWebGL2IslandOptions {
   wasmExports?: BurinWasmShaderExports;
   vertexGlsl?: string;
+  /**
+   * Custom WebGL2 fragment shader source. By default (`premultipliedFragmentOutput = false`),
+   * `BurinWebGL2Island` blends straight-alpha fragment output (`fragColor = vec4(rgb, a)`) using
+   * `gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)`.
+   * Set `premultipliedFragmentOutput: true` for custom shaders that already output premultiplied RGBA.
+   */
   fragmentGlsl?: string;
+  /**
+   * When `false` (the default), `drawInstances` blends with `gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA`
+   * expecting straight-alpha RGBA fragment output. Set to `true` for custom `fragmentGlsl`
+   * shaders that output premultiplied RGBA (`fragColor = vec4(rgb * a, a)`).
+   */
+  premultipliedFragmentOutput?: boolean;
 }
 
 export interface BurinResyncEvent {
@@ -95,6 +146,7 @@ export declare class BurinWebGL2Island {
   gl: WebGL2RenderingContext;
   vertexGlsl: string;
   fragmentGlsl: string;
+  premultipliedFragmentOutput: boolean;
   contextLost: boolean;
   glyphSize: [number, number];
   imageSize: [number, number];

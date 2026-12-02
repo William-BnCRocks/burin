@@ -316,3 +316,63 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
     try std.testing.expect(!bad_rep.passed);
     try std.testing.expect(bad_rep.mismatched_pixels > 100);
 }
+
+test "per-corner asymmetric radii match CPU oracle and emitted native WGSL pixel-for-pixel" {
+    const alloc = std.testing.allocator;
+    const wgsl_buf = try alloc.alloc(u8, 24 * 1024);
+    defer alloc.free(wgsl_buf);
+    const wgsl_src = try shader_gen.emitToBuf(.native_wgsl, wgsl_buf);
+
+    const prog = try alloc.create(wgsl_eval.WgslProgram);
+    defer alloc.destroy(prog);
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const ref_px = try alloc.alloc(u8, W * H * 4);
+    defer alloc.free(ref_px);
+    const cand_px = try alloc.alloc(u8, W * H * 4);
+    defer alloc.free(cand_px);
+
+    const bg: theme.Color = .{ 0.05, 0.07, 0.11, 1.0 };
+    const scene = [_]instance.Instance{
+        .{
+            .rect = .{ 8, 8, 48, 48 },
+            .radii = .{ 16, 0, 16, 0 },
+            .fill_rgba = .{ 0.90, 0.35, 0.20, 1.0 },
+            .border_rgba = .{ 0.98, 0.85, 0.40, 0.85 },
+            .border_width = 2.0,
+            .shadow_rgba = .{ 0.0, 0.0, 0.0, 0.45 },
+            .shadow_blur = 4.0,
+            .shadow_offset_x = 1.0,
+            .shadow_offset_y = 2.0,
+            .kind = @backingInt(instance.Kind.rect),
+        },
+    };
+
+    const rep = try verifyWgslSourceParity(
+        prog,
+        wgsl_src,
+        W,
+        H,
+        ref_px,
+        cand_px,
+        &scene,
+        bg,
+        null,
+        null,
+        1,
+        0.0,
+    );
+    try std.testing.expect(rep.passed);
+    try std.testing.expectEqual(@as(u32, 0), rep.mismatched_pixels);
+
+    // TL (9,9) & BR (54,54) are rounded away (radius=16), while TR (54,9) & BL (9,54) are sharp (radius=0).
+    const tl_off = (9 * W + 9) * 4;
+    const tr_off = (9 * W + 54) * 4;
+    const br_off = (54 * W + 54) * 4;
+    const bl_off = (54 * W + 9) * 4;
+    try std.testing.expect(ref_px[tr_off + 0] > 200);
+    try std.testing.expect(ref_px[bl_off + 0] > 200);
+    try std.testing.expect(ref_px[tl_off + 0] < 40);
+    try std.testing.expect(ref_px[br_off + 0] < 40);
+}

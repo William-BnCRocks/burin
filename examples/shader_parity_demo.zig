@@ -99,7 +99,7 @@ pub fn main(init: std.process.Init) !void {
         // Card with drop shadow + border.
         .{
             .rect = .{ 10, 10, 62, 34 },
-            .radii = .{ 7, 7, 7, 7 },
+            .radii = .{ 10, 2, 12, 4 },
             .fill_rgba = .{ 0.12, 0.17, 0.28, 1.0 },
             .border_rgba = .{ 0.34, 0.78, 1.0, 0.80 },
             .border_width = 2.0,

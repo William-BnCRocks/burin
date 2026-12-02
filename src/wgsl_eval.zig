@@ -1593,6 +1593,7 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         if (args[0] == .u32 and args[1] == .u32) return .{ .u32 = @min(args[0].u32, args[1].u32) };
         if (args[0] == .f32 and args[1] == .f32) return .{ .f32 = @min(args[0].f32, args[1].f32) };
         if (args[0] == .vec2 and args[1] == .vec2) return .{ .vec2 = .{ @min(args[0].vec2[0], args[1].vec2[0]), @min(args[0].vec2[1], args[1].vec2[1]) } };
+        if (args[0] == .vec4 and args[1] == .vec4) return .{ .vec4 = .{ @min(args[0].vec4[0], args[1].vec4[0]), @min(args[0].vec4[1], args[1].vec4[1]), @min(args[0].vec4[2], args[1].vec4[2]), @min(args[0].vec4[3], args[1].vec4[3]) } };
         return error.TypeMismatch;
     }
     if (std.mem.eql(u8, name, "max")) {
@@ -1600,6 +1601,7 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         if (args[0] == .u32 and args[1] == .u32) return .{ .u32 = @max(args[0].u32, args[1].u32) };
         if (args[0] == .f32 and args[1] == .f32) return .{ .f32 = @max(args[0].f32, args[1].f32) };
         if (args[0] == .vec2 and args[1] == .vec2) return .{ .vec2 = .{ @max(args[0].vec2[0], args[1].vec2[0]), @max(args[0].vec2[1], args[1].vec2[1]) } };
+        if (args[0] == .vec4 and args[1] == .vec4) return .{ .vec4 = .{ @max(args[0].vec4[0], args[1].vec4[0]), @max(args[0].vec4[1], args[1].vec4[1]), @max(args[0].vec4[2], args[1].vec4[2]), @max(args[0].vec4[3], args[1].vec4[3]) } };
         return error.TypeMismatch;
     }
     if (std.mem.eql(u8, name, "clamp")) {
@@ -1608,6 +1610,12 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         if (args[0] == .vec2 and args[1] == .vec2 and args[2] == .vec2) return .{ .vec2 = .{
             safeClampF32(args[0].vec2[0], args[1].vec2[0], args[2].vec2[0]),
             safeClampF32(args[0].vec2[1], args[1].vec2[1], args[2].vec2[1]),
+        } };
+        if (args[0] == .vec4 and args[1] == .vec4 and args[2] == .vec4) return .{ .vec4 = .{
+            safeClampF32(args[0].vec4[0], args[1].vec4[0], args[2].vec4[0]),
+            safeClampF32(args[0].vec4[1], args[1].vec4[1], args[2].vec4[1]),
+            safeClampF32(args[0].vec4[2], args[1].vec4[2], args[2].vec4[2]),
+            safeClampF32(args[0].vec4[3], args[1].vec4[3], args[2].vec4[3]),
         } };
         return error.TypeMismatch;
     }

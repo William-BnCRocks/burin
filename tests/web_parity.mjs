@@ -48,6 +48,14 @@ function checkWireContractParity() {
     `PATCH_FLAG_RESYNC_END mismatch between etch_dom_patch.zig and burin_dom.mjs`
   );
 
+  const toggledFlagMatch = zigSrc.match(/pub const FLAG_TOGGLED\s*:\s*u8\s*=\s*1\s*<<\s*(\d+)/);
+  assert.ok(toggledFlagMatch, "src/etch_dom_patch.zig must define pub const FLAG_TOGGLED: u8 = 1 << N");
+  assert.equal(
+    dom.PATCH_FLAG_TOGGLED,
+    1 << Number(toggledFlagMatch[1]),
+    `PATCH_FLAG_TOGGLED mismatch between etch_dom_patch.zig and burin_dom.mjs`
+  );
+
   const enumBlock = zigSrc.match(/pub const PatchOp\s*=\s*enum\(u8\)\s*\{([\s\S]*?)\};/);
   assert.ok(enumBlock, "src/etch_dom_patch.zig must define pub const PatchOp = enum(u8)");
   const opRegex = /^\s*([a-z0-9_]+)\s*=\s*(\d+)\s*,/gm;
@@ -84,6 +92,8 @@ function checkWireContractParity() {
     link: "a",
     input: "input",
     canvas_island: "canvas",
+    tablist: "div",
+    tab: "button",
   };
   let roleCount = 0;
   while ((roleMatch = roleRegex.exec(roleBlock[1])) !== null) {
@@ -101,7 +111,7 @@ function checkWireContractParity() {
     );
     roleCount += 1;
   }
-  assert.equal(roleCount, 11, `Expected 11 Role variants in src/layout.zig, found ${roleCount}`);
+  assert.equal(roleCount, 13, `Expected 13 Role variants in src/layout.zig, found ${roleCount}`);
 
   for (const bad of ["javascript:alert(1)", "data:text/html,x", "//evil.example/x", "/\\evil.example", "/ok\nSet-Cookie:x", ""]) {
     assert.equal(dom.isSafeHref(bad), false, `isSafeHref must reject unsafe URL: ${JSON.stringify(bad)}`);
@@ -492,6 +502,107 @@ async function checkWasmAndDomHostParity() {
   assert.ok((explicitPatches[1].flags & dom.PATCH_FLAG_RESYNC_BEGIN) !== 0);
   host.applyPatchBuffer(mem().subarray(ex.burin_wasm_dom_patch_buf_ptr(), ex.burin_wasm_dom_patch_buf_ptr() + explicitResyncBytes));
   while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
+
+  // Verify button aria-pressed (including preserving aria-pressed=false on same-role upsert and fresh-host resync),
+  // switch aria-checked, tablist role="tablist", and tab role="tab" + aria-selected semantics.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9600, parentId: 0, flags: 0, text: "CommandBtn" }));
+  assert.equal(host.nodes.get(9600)?.getAttribute("aria-pressed"), null, "Ordinary command button (role=1, flags=0) must omit aria-pressed");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9601, parentId: 0, flags: dom.PATCH_FLAG_CHECKED, text: "ToggleBtn" }));
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "true", "Checked button (role=1) must set aria-pressed=true");
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-checked"), null, "Button (role=1) must not set aria-checked");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 1, nodeId: 9601, flags: 0 }));
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "false", "OP_SET_CHECKED on button (role=1) must update aria-pressed=false");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9601, parentId: 0, flags: 0, text: "ToggleBtnRefreshed" }));
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "false", "Same-role upsert on already identified toggle button must preserve aria-pressed=false");
+
+  // Fresh host receiving a binary resync with an unchecked toggle button (PATCH_FLAG_TOGGLED) must emit aria-pressed="false".
+  const freshRoot = makeFakeDom();
+  const freshHost = new dom.BurinDomHost({ root: freshRoot });
+  const freshResyncBatch = new Uint8Array(dom.PATCH_SIZE * 4);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1, text: "/overview" }), 0);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9701, parentId: 0, surfaceId: 1, flags: dom.PATCH_FLAG_TOGGLED, text: "UncheckedToggle" }), dom.PATCH_SIZE);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9702, parentId: 0, surfaceId: 1, flags: 0, text: "CommandOnly" }), dom.PATCH_SIZE * 2);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END, surfaceId: 1, text: "/overview" }), dom.PATCH_SIZE * 3);
+  freshHost.applyPatchBuffer(freshResyncBatch);
+  assert.equal(freshHost.nodes.get(9701)?.getAttribute("aria-pressed"), "false", "Fresh host binary resync must set aria-pressed=false on unchecked toggle button");
+  assert.equal(freshHost.nodes.get(9702)?.getAttribute("aria-pressed"), null, "Fresh host binary resync must omit aria-pressed on ordinary command button");
+  // Resync snapshot without PATCH_FLAG_CHECKED or PATCH_FLAG_TOGGLED must clear stale aria-pressed.
+  const clearResyncBatch = new Uint8Array(dom.PATCH_SIZE * 3);
+  clearResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1, text: "/overview" }), 0);
+  clearResyncBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9701, parentId: 0, surfaceId: 1, flags: 0, text: "NowCommandOnly" }), dom.PATCH_SIZE);
+  clearResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END, surfaceId: 1, text: "/overview" }), dom.PATCH_SIZE * 2);
+  freshHost.applyPatchBuffer(clearResyncBatch);
+  assert.equal(freshHost.nodes.get(9701)?.getAttribute("aria-pressed"), null, "Binary resync with flags=0 must clear stale aria-pressed classification");
+  freshHost.destroy();
+  makeFakeDom();
+
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 11, nodeId: 9602, parentId: 0, text: "Sections" }));
+  assert.equal(host.nodes.get(9602)?.tagName, "DIV", "tablist (role=11) must create DIV");
+  assert.equal(host.nodes.get(9602)?.getAttribute("role"), "tablist", "tablist (role=11) must set role=tablist");
+  assert.equal(host.nodes.get(9602)?.getAttribute("aria-label"), "Sections", "tablist (role=11) must set aria-label");
+  assert.equal(host.nodes.get(9602)?.textContent || "", "", "tablist (role=11) must not write label as child text");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_TEXT, role: 11, nodeId: 9602, text: "UpdatedSections" }));
+  assert.equal(host.nodes.get(9602)?.getAttribute("aria-label"), "UpdatedSections", "OP_SET_TEXT on tablist must update aria-label");
+
+  // OP_SET_CHECKED with role 0 (container) must not set aria-checked.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 9609, parentId: 0, text: "" }));
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 0, nodeId: 9609, flags: dom.PATCH_FLAG_CHECKED }));
+  assert.equal(host.nodes.get(9609)?.getAttribute("aria-checked"), null, "OP_SET_CHECKED on container (role=0) must not set aria-checked");
+
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 12, nodeId: 9603, parentId: 9602, flags: dom.PATCH_FLAG_CHECKED, text: "Overview" }));
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 12, nodeId: 9604, parentId: 9602, flags: 0, text: "Metrics" }));
+  assert.equal(host.nodes.get(9603)?.tagName, "BUTTON", "tab (role=12) must create BUTTON");
+  assert.equal(host.nodes.get(9603)?.getAttribute("role"), "tab", "tab (role=12) must set role=tab");
+  assert.equal(host.nodes.get(9603)?.getAttribute("aria-selected"), "true", "Checked tab (role=12) must set aria-selected=true");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), "false", "Unchecked tab (role=12) must set aria-selected=false");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 12, nodeId: 9604, flags: dom.PATCH_FLAG_CHECKED }));
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), "true", "OP_SET_CHECKED on tab (role=12) must update aria-selected=true");
+  // Role change must clear inapplicable ARIA state attributes.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 2, nodeId: 9604, parentId: 9602, flags: dom.PATCH_FLAG_CHECKED, text: "Switched" }));
+  assert.equal(host.nodes.get(9604)?.getAttribute("role"), "switch");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-checked"), "true");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), null, "Role change from tab to switch must clear aria-selected");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-pressed"), null, "Role change from tab to switch must clear aria-pressed");
+
+  // Verify WebGL2 uber fragment shader includes per-corner sdRoundedBox4 and straight-alpha output matching WGSL/Metal,
+  // and BurinWebGL2Island configures gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA by default
+  // (or gl.ONE when premultipliedFragmentOutput: true is requested for premultiplied custom shaders).
+  assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("float sdRoundedBox4("), "WEBGL2_UBER_FRAGMENT_GLSL must define per-corner sdRoundedBox4");
+  assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("fragColor = out_col;"), "WEBGL2_UBER_FRAGMENT_GLSL must output straight-alpha out_col");
+  const blendCalls = [];
+  const clearColorCalls = [];
+  const fakeGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    TEXTURE0: 5, TEXTURE1: 6, TEXTURE_2D: 7, TEXTURE_MIN_FILTER: 8, TEXTURE_MAG_FILTER: 9,
+    TEXTURE_WRAP_S: 10, TEXTURE_WRAP_T: 11, LINEAR: 12, CLAMP_TO_EDGE: 13,
+    UNPACK_ALIGNMENT: 14, RGBA8: 15, RGBA: 16, R8: 17, RED: 18, UNSIGNED_BYTE: 19,
+    ARRAY_BUFFER: 20, FLOAT: 21, UNSIGNED_INT: 22, COLOR_BUFFER_BIT: 23, BLEND: 24,
+    ONE: 100, SRC_ALPHA: 101, ONE_MINUS_SRC_ALPHA: 102, STREAM_DRAW: 25, TRIANGLES: 26,
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
+    getShaderParameter: () => true, deleteShader: () => {},
+    createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {},
+    getProgramParameter: () => true, deleteProgram: () => {},
+    createVertexArray: () => ({}), bindVertexArray: () => {}, deleteVertexArray: () => {},
+    createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, deleteBuffer: () => {},
+    createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
+    texParameteri: () => {}, pixelStorei: () => {}, texImage2D: () => {}, deleteTexture: () => {},
+    getUniformLocation: () => ({}), enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {}, vertexAttribIPointer: () => {}, vertexAttribDivisor: () => {},
+    viewport: () => {}, clearColor: (...args) => { clearColorCalls.push(args); }, clear: () => {},
+    enable: () => {}, blendFuncSeparate: (...args) => { blendCalls.push(args); },
+    useProgram: () => {}, uniform2f: () => {}, uniform1i: () => {}, drawArraysInstanced: () => {},
+  };
+  const fakeCanvas = { width: 120, height: 80, getContext: () => fakeGl };
+  const glIsland = new dom.BurinWebGL2Island(fakeCanvas, { wasmExports: ex });
+  glIsland.drawInstances(120, 80, new Uint8Array(128), [0.2, 0.4, 0.8, 0.5]);
+  assert.deepEqual(clearColorCalls[0], [0.1, 0.2, 0.4, 0.5], "drawInstances must premultiply clearColor by alpha");
+  assert.deepEqual(blendCalls[0], [101, 102, 100, 102], "drawInstances must default to straight-alpha blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
+  glIsland.destroy();
+
+  const premultIsland = new dom.BurinWebGL2Island(fakeCanvas, { wasmExports: ex, premultipliedFragmentOutput: true });
+  premultIsland.drawInstances(120, 80, new Uint8Array(128), [0.2, 0.4, 0.8, 0.5]);
+  assert.deepEqual(blendCalls[1], [100, 102, 100, 102], "premultipliedFragmentOutput: true must select premultiplied blendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
+  premultIsland.destroy();
 
   unmountedIslands = [];
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");

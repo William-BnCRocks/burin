@@ -101,6 +101,12 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+fn sd_rounded_box4(p: vec2<f32>, b: vec2<f32>, radii: vec4<f32>) -> f32 {
+    let rx = select(radii.xw, radii.yz, p.x > 0.0);
+    let r = select(rx.x, rx.y, p.y > 0.0);
+    return sd_rounded_box(p, b, r);
+}
+
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     let pa = p - a;
     let ba = b - a;
@@ -308,7 +314,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
     let half_ext = inst.rect.zw * 0.5;
     let center = inst.rect.xy + half_ext;
-    let radius = min(inst.radii.x, min(half_ext.x, half_ext.y));
+    let max_r = min(half_ext.x, half_ext.y);
+    let r4 = clamp(inst.radii, vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(max_r, max_r, max_r, max_r));
     let grad = (inst.flags & FLAG_GRADIENT) != 0u;
     let spec = (inst.flags & FLAG_SPECULAR_RIM) != 0u;
     let shadow_ox = select(inst.shadow_offset_x, 0.0, grad);
@@ -316,7 +323,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if (inst.shadow_rgba.a > 0.001 && inst.shadow_blur > 0.001) {
-        let sd_shadow = sd_rounded_box(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, radius);
+        let sd_shadow = sd_rounded_box4(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, r4);
         let sigma = max(0.5, inst.shadow_blur * 0.5);
         let s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);
         if (s_cov > 0.001) {
@@ -324,7 +331,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let sd = sd_rounded_box(in.pixel_pos - center, half_ext, radius);
+    let sd = sd_rounded_box4(in.pixel_pos - center, half_ext, r4);
     let fill_cov = clamp(0.5 - sd, 0.0, 1.0);
     let ny = (in.pixel_pos.y - inst.rect.y) / max(1.0, inst.rect.w);
     if (fill_cov > 0.001) {

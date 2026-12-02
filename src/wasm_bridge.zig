@@ -1,36 +1,41 @@
-//! Reusable, zero-allocation WebAssembly host bridge for Burin applications.
-//! Decouples downstream `wasm32-freestanding` apps from the multi-demo showcase (`wasm_api.zig`)
-//! and exports:
-//! 1. Compact 128-byte `Instance[]` draw buffers + R8 `GlyphAtlas` and RGBA8 `ImageAtlas` descriptors
-//!    with monotonic `generation` counters for 120fps WebGL2/WebGPU instanced rendering at HiDPI DPR,
-//! 2. Ready-to-compile WebGL2 GLSL ES 3.00 (`WEBGL2_UBER_VERTEX_GLSL`, `WEBGL2_UBER_FRAGMENT_GLSL`)
-//!    and WebGPU WGSL (`WEBGPU_UBER_WGSL`) instanced uber-quad shaders covering all 7 `instance.Kind` primitives,
-//! 3. Browser/OS native ergonomics bridge: smooth wheel scroll physics, stateful text editing,
-//!    clipboard copy/cut/paste, IME UTF-8 text commit, keyboard shortcuts, and hidden ARIA DOM mirror HTML,
-//! 4. Reusable `WasmDomBridge` helper wrapping `DomPatchRing` and 128-byte binary wire buffers for `BurinDomHost`,
-//! 5. Optional tiled CPU fallback rasterizer (`rasterizeTileRgba`).
+//! Reusable WebAssembly / Browser Host Bridge (`wasm_bridge.zig`)
+//!
+//! Provides a parameterized, zero-allocation bridge that downstream Zig applications targeting
+//! `wasm32-freestanding` can embed to drive WebGL2 / WebGPU canvases and HTML ARIA DOM mirrors
+//! without writing custom pointer-offset glue or duplicating shader strings:
+//!
+//!   1. **Compact 128-byte `Instance[]` Stream**: Exposes direct pointer + byte length accessors
+//!      for zero-copy upload to WebGL2 `gl.bufferSubData` or WebGPU `queue.writeBuffer`.
+//!   2. **Zero-Copy Atlas Descriptors**: `AtlasTextureDescriptor` with pointer, dimensions, channels,
+//!      and `generation` counter so JS hosts only call `gl.texSubImage2D` / `queue.writeTexture`
+//!      when glyph or image atlases mutate.
+//!   3. **Canonical WebGL2 & WebGPU Uber-Shaders**: `WEBGL2_UBER_VERTEX_GLSL`,
+//!      `WEBGL2_UBER_FRAGMENT_GLSL`, and `WEBGPU_UBER_WGSL` matching the 128-byte `Instance` ABI.
+//!   4. **Browser Ergonomics (Clipboard, IME, Keyboard Shortcuts, Smooth Wheel, DPI, Cursors)**:
+//!      `setViewport(width, height, devicePixelRatio)`, `onPointerMove`, `onPointerButton`,
+//!      `onWheelSmooth` (feeding `scroll.zig` momentum/rubber-band physics), `onKeyShortcut`
+//!      (routing `Ctrl/Cmd+A/C/V/X/Z` and navigation keys into `input.zig` `TextEdit`),
+//!      `onClipboardPaste`, `onClipboardCopy`, `onClipboardCut`, `onImeCommit`, and semantic
+//!      CSS cursor resolution (`default`, `pointer`, `text`, `grab`, `ew-resize`, `ns-resize`, `crosshair`).
+//!   5. **Tiled CPU Software Fallback**: `rasterizeTileRgba` renders arbitrary viewport regions
+//!      in bounded tile memory (e.g. `256x256x4 = 256 KiB`) when WebGL2/WebGPU is unavailable,
+//!      avoiding multi-megabyte full-screen static buffers at 4K/HiDPI resolutions.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const instance = @import("instance.zig");
-const theme = @import("theme.zig");
 const atlas_mod = @import("atlas.zig");
 const image_atlas_mod = @import("image_atlas.zig");
+const theme = @import("theme.zig");
 const kit = @import("kit.zig");
 const hit_test = @import("hit_test.zig");
 const cpu_raster = @import("cpu_raster.zig");
-const shader_gen = @import("shader_gen.zig");
-const scroll_mod = @import("scroll.zig");
-const input_mod = @import("input.zig");
 const a11y_mod = @import("a11y.zig");
+const input_mod = @import("input.zig");
+const scroll_mod = @import("scroll.zig");
 const layout_mod = @import("layout.zig");
 const dom_patch = @import("etch_dom_patch.zig");
-
-pub const PointerButton = enum(u8) {
-    left = 0,
-    middle = 1,
-    right = 2,
-};
+const shader_gen = @import("shader_gen.zig");
 
 pub const MOD_SHIFT: u8 = 1 << 0;
 pub const MOD_CTRL: u8 = 1 << 1;
@@ -49,14 +54,16 @@ pub const KEY_RIGHT: u32 = 39;
 pub const KEY_DOWN: u32 = 40;
 pub const KEY_DELETE: u32 = 46;
 pub const KEY_A: u32 = 65;
+pub const KEY_C: u32 = 67;
+pub const KEY_V: u32 = 86;
+pub const KEY_X: u32 = 88;
 pub const KEY_Z: u32 = 90;
 
-/// Maximum inline label bytes stored directly inside `protocol.Command.upsert_node` (7 bytes).
-/// For longer DOM text labels, input values, link `href`s, and History API routes (up to 92 UTF-8 bytes),
-/// emit `etch_dom_patch.DomPatch` records via `WasmDomBridge` (`MAX_DOM_PATCH_TEXT = 92`).
+/// Maximum UTF-8 byte length carried inline inside a 128-byte `protocol.Command.upsert_node` frame.
 pub const MAX_COMMAND_INLINE_LABEL: usize = 7;
 
-/// Maximum UTF-8 byte length carried in a single 128-byte `etch_dom_patch.DomPatch` record (`92` bytes).
+/// Maximum UTF-8 byte length carried inside a 128-byte `etch_dom_patch.DomPatch` record (`text[92]`).
+/// When labels, routes, or text inputs exceed 7 bytes, push or update via `WasmDomBridge` / `DomPatch`.
 pub const MAX_DOM_PATCH_TEXT: usize = dom_patch.MAX_PATCH_TEXT;
 
 /// Outcome of `WasmDomBridge.pushRoute` / `replaceRoute`, distinguishing invalid route paths
@@ -75,13 +82,13 @@ fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
     var end: usize = src.len;
     while (end > 0) {
         var lead: usize = end - 1;
-        var cont_steps: usize = 0;
-        while (lead > 0 and (src[lead] & 0xC0) == 0x80 and cont_steps < 3) : ({
-            lead -= 1;
-            cont_steps += 1;
-        }) {}
+        while (lead > 0 and (src[lead] & 0xC0) == 0x80) : (lead -= 1) {}
         const b = src[lead];
         if ((b & 0x80) == 0) {
+            if (lead + 1 < end) {
+                end = lead + 1;
+                continue;
+            }
             return src[0..end];
         }
         const expected_len = std.unicode.utf8ByteSequenceLength(b) catch {
@@ -90,9 +97,14 @@ fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
         };
         const actual_len = end - lead;
         if (actual_len < expected_len) {
-            return src[0..lead];
+            end = lead;
+            continue;
         }
         if (std.unicode.utf8Decode(src[lead .. lead + expected_len])) |_| {
+            if (actual_len > expected_len) {
+                end = lead + expected_len;
+                continue;
+            }
             return src[0..end];
         } else |_| {
             end = lead;
@@ -1047,6 +1059,22 @@ test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 1
     @memset(dom_bridge.inputScratchPtr()[0..91], 'b');
     dom_bridge.inputScratchPtr()[91] = 0xE2;
     try std.testing.expectEqual(@as(usize, 91), dom_bridge.inputScratchSlice(92).len);
+
+    // Stray trailing continuation bytes after ASCII ('a' + 0x80), 3-byte ('€' + 0x80), or 4-byte ('😀' + 0x80) are trimmed.
+    dom_bridge.inputScratchPtr()[0] = 'a';
+    dom_bridge.inputScratchPtr()[1] = 0x80;
+    try std.testing.expectEqualStrings("a", dom_bridge.inputScratchSlice(2));
+    dom_bridge.inputScratchPtr()[0] = 0xE2;
+    dom_bridge.inputScratchPtr()[1] = 0x82;
+    dom_bridge.inputScratchPtr()[2] = 0xAC;
+    dom_bridge.inputScratchPtr()[3] = 0x80;
+    try std.testing.expectEqualStrings("€", dom_bridge.inputScratchSlice(4));
+    dom_bridge.inputScratchPtr()[0] = 0xF0;
+    dom_bridge.inputScratchPtr()[1] = 0x9F;
+    dom_bridge.inputScratchPtr()[2] = 0x98;
+    dom_bridge.inputScratchPtr()[3] = 0x80;
+    dom_bridge.inputScratchPtr()[4] = 0x80;
+    try std.testing.expectEqualStrings("😀", dom_bridge.inputScratchSlice(5));
 
     // Overflow & bare OP_RESYNC handling: route enqueued on full ring returns .queued_with_resync,
     // and drain() stops after the resync + retained route so a subsequent setText waits for the following drain().

@@ -38,7 +38,7 @@ pub const DomPatch = extern struct {
     parent_id: u32 = 0,
     surface_id: u32 = 0,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
-    /// Flags bit 0 = checked, bit 1 = focusable, bit 2 = focused.
+    /// Flags bit 0 = checked, bit 1 = focusable, bit 2 = focused, bit 5 = toggled.
     flags: u8 = 0,
     text_len: u8 = 0,
     _pad: [2]u8 = .{ 0, 0 },
@@ -49,6 +49,7 @@ pub const DomPatch = extern struct {
     pub const FLAG_FOCUSED: u8 = 1 << 2;
     pub const FLAG_RESYNC_BEGIN: u8 = 1 << 3;
     pub const FLAG_RESYNC_END: u8 = 1 << 4;
+    pub const FLAG_TOGGLED: u8 = 1 << 5;
 
     pub fn initText(op: PatchOp, node_id: u32, parent_id: u32, surface_id: u32, role: u8, flags: u8, rect: [4]f32, text: []const u8) DomPatch {
         var p: DomPatch = .{

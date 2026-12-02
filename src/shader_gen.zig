@@ -185,6 +185,12 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
         \\}}
         \\
+        \\fn sd_rounded_box4(p: vec2<f32>, b: vec2<f32>, radii: vec4<f32>) -> f32 {{
+        \\    let rx = select(radii.xw, radii.yz, p.x > 0.0);
+        \\    let r = select(rx.x, rx.y, p.y > 0.0);
+        \\    return sd_rounded_box(p, b, r);
+        \\}}
+        \\
         \\fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {{
         \\    let pa = p - a;
         \\    let ba = b - a;
@@ -392,7 +398,8 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\    let half_ext = inst.rect.zw * 0.5;
         \\    let center = inst.rect.xy + half_ext;
-        \\    let radius = min(inst.radii.x, min(half_ext.x, half_ext.y));
+        \\    let max_r = min(half_ext.x, half_ext.y);
+        \\    let r4 = clamp(inst.radii, vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(max_r, max_r, max_r, max_r));
         \\    let grad = (inst.flags & FLAG_GRADIENT) != 0u;
         \\    let spec = (inst.flags & FLAG_SPECULAR_RIM) != 0u;
         \\    let shadow_ox = select(inst.shadow_offset_x, 0.0, grad);
@@ -400,7 +407,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\
         \\    var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         \\    if (inst.shadow_rgba.a > 0.001 && inst.shadow_blur > 0.001) {{
-        \\        let sd_shadow = sd_rounded_box(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, radius);
+        \\        let sd_shadow = sd_rounded_box4(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, r4);
         \\        let sigma = max(0.5, inst.shadow_blur * 0.5);
         \\        let s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);
         \\        if (s_cov > 0.001) {{
@@ -408,7 +415,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\        }}
         \\    }}
         \\
-        \\    let sd = sd_rounded_box(in.pixel_pos - center, half_ext, radius);
+        \\    let sd = sd_rounded_box4(in.pixel_pos - center, half_ext, r4);
         \\    let fill_cov = clamp(0.5 - sd, 0.0, 1.0);
         \\    let ny = (in.pixel_pos.y - inst.rect.y) / max(1.0, inst.rect.w);
         \\    if (fill_cov > 0.001) {{
@@ -563,6 +570,12 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\static inline float sd_rounded_box(float2 p, float2 b, float r) {{
         \\    float2 q = abs(p) - b + float2(r, r);
         \\    return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
+        \\}}
+        \\
+        \\static inline float sd_rounded_box4(float2 p, float2 b, float4 radii) {{
+        \\    float2 rx = (p.x > 0.0f) ? radii.yz : radii.xw;
+        \\    float r = (p.y > 0.0f) ? rx.y : rx.x;
+        \\    return sd_rounded_box(p, b, r);
         \\}}
         \\
         \\static inline float sd_segment(float2 p, float2 a, float2 b) {{
@@ -787,7 +800,8 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
         \\    float2 half_ext = inst.rect.zw * 0.5f;
         \\    float2 center = inst.rect.xy + half_ext;
-        \\    float radius = min(inst.radii.x, min(half_ext.x, half_ext.y));
+        \\    float max_r = min(half_ext.x, half_ext.y);
+        \\    float4 r4 = clamp(inst.radii, float4(0.0f), float4(max_r));
         \\    bool grad = (inst.flags & FLAG_GRADIENT) != 0u;
         \\    bool spec = (inst.flags & FLAG_SPECULAR_RIM) != 0u;
         \\    float shadow_ox = grad ? 0.0f : inst.shadow_offset_x;
@@ -795,7 +809,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\
         \\    float4 out_col = float4(0.0f);
         \\    if (inst.shadow_rgba.a > 0.001f && inst.shadow_blur > 0.001f) {{
-        \\        float sd_shadow = sd_rounded_box(in.pixel_pos - (center + float2(shadow_ox, shadow_oy)), half_ext, radius);
+        \\        float sd_shadow = sd_rounded_box4(in.pixel_pos - (center + float2(shadow_ox, shadow_oy)), half_ext, r4);
         \\        float sigma = max(0.5f, inst.shadow_blur * 0.5f);
         \\        float s_cov = 1.0f - smoothstep(-sigma * 0.5f, sigma * 2.0f, sd_shadow);
         \\        if (s_cov > 0.001f) {{
@@ -803,7 +817,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        }}
         \\    }}
         \\
-        \\    float sd = sd_rounded_box(in.pixel_pos - center, half_ext, radius);
+        \\    float sd = sd_rounded_box4(in.pixel_pos - center, half_ext, r4);
         \\    float fill_cov = clamp(0.5f - sd, 0.0f, 1.0f);
         \\    float ny = (in.pixel_pos.y - inst.rect.y) / max(1.0f, inst.rect.w);
         \\    if (fill_cov > 0.001f) {{
@@ -954,6 +968,11 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\    vec2 q = abs(p) - b + r;
         \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
         \\}}
+        \\float sdRoundedBox4(vec2 p, vec2 b, vec4 radii) {{
+        \\    vec2 rx = (p.x > 0.0) ? radii.yz : radii.xw;
+        \\    float r = (p.y > 0.0) ? rx.y : rx.x;
+        \\    return sdRoundedBox(p, b, r);
+        \\}}
         \\float sdSegment(vec2 p, vec2 a, vec2 b) {{
         \\    vec2 pa = p - a, ba = b - a;
         \\    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
@@ -987,8 +1006,9 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
-        \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
-        \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
+        \\        float max_r = min(half_ext.x, half_ext.y);
+        \\        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(max_r));
+        \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
         \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) discard;
         \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
@@ -1064,24 +1084,26 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            float ring = max(0.0, cov - inner);
         \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
         \\        }}
+        \\        if (out_col.a <= 0.001) discard;
         \\        fragColor = out_col;
         \\    }} else {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
-        \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
+        \\        float max_r = min(half_ext.x, half_ext.y);
+        \\        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(max_r));
         \\        bool is_grad = (v_flags & FLAG_GRADIENT) != 0u;
         \\        bool spec = (v_flags & FLAG_SPECULAR_RIM) != 0u;
         \\        float shadow_ox = is_grad ? 0.0 : v_params.z;
         \\        float shadow_oy = spec ? 0.0 : v_params.w;
         \\        vec4 out_col = vec4(0.0);
         \\        if (v_shadow_rgba.a > 0.001 && v_params.y > 0.001) {{
-        \\            float sd_shadow = sdRoundedBox(v_logical_pos - (center + vec2(shadow_ox, shadow_oy)), half_ext, r);
+        \\            float sd_shadow = sdRoundedBox4(v_logical_pos - (center + vec2(shadow_ox, shadow_oy)), half_ext, r4);
         \\            float sigma = max(0.5, v_params.y * 0.5);
         \\            float s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);
         \\            if (s_cov > 0.001) out_col = porterDuffOver(out_col, v_shadow_rgba, s_cov);
         \\        }}
-        \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
+        \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
         \\        float fill_cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);
         \\        if (fill_cov > 0.001) {{
@@ -1158,6 +1180,11 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {{
         \\    let q = abs(p) - b + vec2<f32>(r, r);
         \\    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
+        \\}}
+        \\fn sd_rounded_box4(p: vec2<f32>, b: vec2<f32>, radii: vec4<f32>) -> f32 {{
+        \\    let rx = select(radii.xw, radii.yz, p.x > 0.0);
+        \\    let r = select(rx.x, rx.y, p.y > 0.0);
+        \\    return sd_rounded_box(p, b, r);
         \\}}
         \\fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {{
         \\    let pa = p - a;
@@ -1295,19 +1322,20 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\    if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\    let half_ext = inst.rect.zw * 0.5;
         \\    let center = inst.rect.xy + half_ext;
-        \\    let r = min(inst.radii.x, min(half_ext.x, half_ext.y));
+        \\    let max_r = min(half_ext.x, half_ext.y);
+        \\    let r4 = clamp(inst.radii, vec4<f32>(0.0, 0.0, 0.0, 0.0), vec4<f32>(max_r, max_r, max_r, max_r));
         \\    let is_grad = (flags & FLAG_GRADIENT) != 0u;
         \\    let spec = (flags & FLAG_SPECULAR_RIM) != 0u;
         \\    let shadow_ox = select(inst.params.z, 0.0, is_grad);
         \\    let shadow_oy = select(inst.params.w, 0.0, spec);
         \\    var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         \\    if (kind != KIND_BACKDROP && inst.shadow_rgba.a > 0.001 && inst.params.y > 0.001) {{
-        \\        let sd_shadow = sd_rounded_box(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, r);
+        \\        let sd_shadow = sd_rounded_box4(in.pixel_pos - (center + vec2<f32>(shadow_ox, shadow_oy)), half_ext, r4);
         \\        let sigma = max(0.5, inst.params.y * 0.5);
         \\        let s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);
         \\        if (s_cov > 0.001) {{ out_col = porter_duff_over(out_col, inst.shadow_rgba, s_cov); }}
         \\    }}
-        \\    let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
+        \\    let sd = sd_rounded_box4(in.pixel_pos - center, half_ext, r4);
         \\    let fill_cov = clamp(0.5 - sd, 0.0, 1.0);
         \\    let ny = (in.pixel_pos.y - inst.rect.y) / max(1.0, inst.rect.w);
         \\    if (fill_cov > 0.001) {{

@@ -147,26 +147,66 @@ pub fn writeSvgWithAtlas(
             },
             .rect, .backdrop_blur, .image => {
                 if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) continue;
-                const rad_src = if (k == .image) @max(0.0, inst.shadow_offset_x) else inst.radii[0];
-                const r = @min(rad_src, @min(inst.rect[2], inst.rect[3]) * 0.5);
+                const max_r = @min(inst.rect[2], inst.rect[3]) * 0.5;
+                const r0 = if (k == .image) @min(@max(0.0, inst.shadow_offset_x), max_r) else std.math.clamp(inst.radii[0], 0.0, max_r);
+                const r1 = if (k == .image) r0 else std.math.clamp(inst.radii[1], 0.0, max_r);
+                const r2 = if (k == .image) r0 else std.math.clamp(inst.radii[2], 0.0, max_r);
+                const r3 = if (k == .image) r0 else std.math.clamp(inst.radii[3], 0.0, max_r);
+                const uniform_radii = (@abs(r0 - r1) <= 0.01 and @abs(r0 - r2) <= 0.01 and @abs(r0 - r3) <= 0.01);
                 const c = colorHex(inst.fill_rgba);
                 const bc = colorHex(inst.border_rgba);
-                if (k == .rect and inst.gradientEnabled()) {
-                    try writer.print(
-                        "<rect x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\" rx=\"{d:.1}\" fill=\"url(#g{d})\"/>\n",
-                        .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], r, idx },
-                    );
-                } else {
-                    const has_stroke = inst.border_width > 0.01 and inst.border_rgba[3] > 0.01;
-                    if (has_stroke) {
+                const has_stroke = inst.border_width > 0.01 and inst.border_rgba[3] > 0.01;
+                if (uniform_radii) {
+                    if (k == .rect and inst.gradientEnabled()) {
+                        try writer.print(
+                            "<rect x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\" rx=\"{d:.1}\" fill=\"url(#g{d})\"/>\n",
+                            .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], r0, idx },
+                        );
+                    } else if (has_stroke) {
                         try writer.print(
                             "<rect x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\" rx=\"{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" stroke=\"#{s}\" stroke-opacity=\"{d:.2}\" stroke-width=\"{d:.1}\"/>\n",
-                            .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], r, c, inst.fill_rgba[3], bc, inst.border_rgba[3], inst.border_width },
+                            .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], r0, c, inst.fill_rgba[3], bc, inst.border_rgba[3], inst.border_width },
                         );
                     } else {
                         try writer.print(
                             "<rect x=\"{d:.1}\" y=\"{d:.1}\" width=\"{d:.1}\" height=\"{d:.1}\" rx=\"{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/>\n",
-                            .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], r, c, inst.fill_rgba[3] },
+                            .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], r0, c, inst.fill_rgba[3] },
+                        );
+                    }
+                } else {
+                    const x0 = inst.rect[0];
+                    const y0 = inst.rect[1];
+                    const x1 = x0 + inst.rect[2];
+                    const y1 = y0 + inst.rect[3];
+                    try writer.print(
+                        "<path d=\"M {d:.1} {d:.1} L {d:.1} {d:.1} A {d:.1} {d:.1} 0 0 1 {d:.1} {d:.1} L {d:.1} {d:.1} A {d:.1} {d:.1} 0 0 1 {d:.1} {d:.1} L {d:.1} {d:.1} A {d:.1} {d:.1} 0 0 1 {d:.1} {d:.1} L {d:.1} {d:.1} A {d:.1} {d:.1} 0 0 1 {d:.1} {d:.1} Z\" ",
+                        .{
+                            x0 + r0, y0,
+                            x1 - r1, y0,
+                            r1,      r1,
+                            x1,      y0 + r1,
+                            x1,      y1 - r2,
+                            r2,      r2,
+                            x1 - r2, y1,
+                            x0 + r3, y1,
+                            r3,      r3,
+                            x0,      y1 - r3,
+                            x0,      y0 + r0,
+                            r0,      r0,
+                            x0 + r0, y0,
+                        },
+                    );
+                    if (k == .rect and inst.gradientEnabled()) {
+                        try writer.print("fill=\"url(#g{d})\"/>\n", .{idx});
+                    } else if (has_stroke) {
+                        try writer.print(
+                            "fill=\"#{s}\" fill-opacity=\"{d:.2}\" stroke=\"#{s}\" stroke-opacity=\"{d:.2}\" stroke-width=\"{d:.1}\"/>\n",
+                            .{ c, inst.fill_rgba[3], bc, inst.border_rgba[3], inst.border_width },
+                        );
+                    } else {
+                        try writer.print(
+                            "fill=\"#{s}\" fill-opacity=\"{d:.2}\"/>\n",
+                            .{ c, inst.fill_rgba[3] },
                         );
                     }
                 }
@@ -794,4 +834,27 @@ test "svg exporter normalizes standalone Bezier glyphs to shared em height and u
     const q_pos = std.mem.indexOfPos(u8, svg, sp_pos + 1, "Q") orelse return error.TestUnexpectedResult;
     const y0 = try std.fmt.parseFloat(f32, svg[sp_pos + 1 .. q_pos]);
     try std.testing.expect(y0 > 0.5);
+}
+
+test "svg exporter emits <path> with per-corner arcs for asymmetric radii and <rect> for uniform radii" {
+    const insts = [_]instance.Instance{
+        .{
+            .rect = .{ 10, 20, 100, 40 },
+            .radii = .{ 8, 8, 8, 8 },
+            .fill_rgba = .{ 0.2, 0.4, 0.8, 1.0 },
+            .kind = @backingInt(instance.Kind.rect),
+        },
+        .{
+            .rect = .{ 10, 80, 100, 40 },
+            .radii = .{ 12, 4, 0, 8 },
+            .fill_rgba = .{ 0.8, 0.4, 0.2, 1.0 },
+            .kind = @backingInt(instance.Kind.rect),
+        },
+    };
+    var out_buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&out_buf);
+    try writeSvg(&w, 160, 160, .{ 0.05, 0.06, 0.09, 1.0 }, &insts);
+    const out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, out, "<rect x=\"10.0\" y=\"20.0\" width=\"100.0\" height=\"40.0\" rx=\"8.0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<path d=\"M 22.0 80.0 L 106.0 80.0 A 4.0 4.0 0 0 1 110.0 84.0") != null);
 }
