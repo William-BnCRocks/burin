@@ -33,6 +33,7 @@ typedef struct {
     BurinDesktopSurfaceConfig cfg;
     NSWindow                 *window;
     NSVisualEffectView       *effect_view;
+    MTKView                  *metal_view;
     BurinWindowDelegate      *delegate;
     int                       is_focused;
     int                       using_solid_fallback;
@@ -143,6 +144,7 @@ static void clear_surface_slot(MacSurfaceSlot *slot, int close_window) {
     NSWindow *win = slot->window;
     slot->window = nil;
     slot->effect_view = nil;
+    slot->metal_view = nil;
     slot->delegate = nil;
     *slot = (MacSurfaceSlot){0};
     if (win) {
@@ -898,6 +900,7 @@ int burin_macos_create_surface_window(uint32_t surface_id, const BurinDesktopSur
 
     slot->window = win;
     slot->effect_view = fx;
+    slot->metal_view = view;
     slot->delegate = del;
     slot->is_focused = [win isKeyWindow] ? 1 : 0;
 
