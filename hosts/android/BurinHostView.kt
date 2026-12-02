@@ -55,7 +55,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
                 val step = detector.scaleFactor
                 if (step.isFinite() && step > 0f) {
-                    cumulativePinchScale = (cumulativePinchScale * step).coerceIn(0.1f, 20.0f)
+                    cumulativePinchScale *= step
                 }
                 nativeOnPinch(1, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
                 return true
@@ -215,7 +215,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
             override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
                 val utf8 = text.toString().toByteArray(Charsets.UTF_8)
-                nativeOnImeCommit(utf8)
+                if (utf8.isNotEmpty() && nativeOnImeCommit(utf8) < 0) {
+                    return false
+                }
                 return super.commitText(text, newCursorPosition)
             }
 
@@ -255,6 +257,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
         imeVisible: Int
     )
     external fun nativeOnImePreedit(utf8: ByteArray, cursorByteOffset: Int)
-    external fun nativeOnImeCommit(utf8: ByteArray)
+    external fun nativeOnImeCommit(utf8: ByteArray): Int
     external fun nativeOnImeDelete(beforeCount: Int, afterCount: Int, isCodePoints: Int)
 }

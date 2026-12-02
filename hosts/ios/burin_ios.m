@@ -42,6 +42,9 @@ static BurinAtlasHandle    *g_ios_atlas  = NULL;
 static BurinMobileHandle   *g_ios_mobile = NULL;
 static uint8_t             *g_ios_rgba   = NULL;
 static size_t               g_ios_rgba_cap = 0;
+static uint32_t             g_ios_fb_w   = 0;
+static uint32_t             g_ios_fb_h   = 0;
+static uint8_t              g_ios_used_instance_mode = 0;
 
 #if !(defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE)
 static uint8_t              g_ios_clipboard[BURIN_IOS_CLIPBOARD_CAP];
@@ -50,6 +53,24 @@ static uint32_t             g_ios_clipboard_len = 0;
 
 static int burin_ios_is_finite(float v) {
     return (v == v) && ((v - v) == 0.0f);
+}
+
+static void burin_ios_physical_dims(
+    uint32_t  logical_w,
+    uint32_t  logical_h,
+    float     scale_factor,
+    uint32_t *out_pw,
+    uint32_t *out_ph
+) {
+    float s = (burin_ios_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f)
+                  ? scale_factor
+                  : 1.0f;
+    uint32_t pw = (uint32_t)((float)logical_w * s + 0.5f);
+    uint32_t ph = (uint32_t)((float)logical_h * s + 0.5f);
+    if (pw == 0U) pw = 1U;
+    if (ph == 0U) ph = 1U;
+    *out_pw = pw;
+    *out_ph = ph;
 }
 
 static uint32_t burin_ios_crc32c_frame(const uint8_t *bytes) {
@@ -169,13 +190,18 @@ int burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks
     );
     (void)burin_ios_send_viewport(g_ios_rt.width, g_ios_rt.height, g_ios_rt.scale_factor);
 
-    g_ios_rgba_cap = (size_t)g_ios_rt.width * (size_t)g_ios_rt.height * 4U;
+    uint32_t pw = 0, ph = 0;
+    burin_ios_physical_dims(g_ios_rt.width, g_ios_rt.height, g_ios_rt.scale_factor, &pw, &ph);
+    g_ios_fb_w     = pw;
+    g_ios_fb_h     = ph;
+    g_ios_rgba_cap = (size_t)pw * (size_t)ph * 4U;
     g_ios_rgba     = (uint8_t *)calloc(1U, g_ios_rgba_cap);
     if (!g_ios_rgba) {
         burin_ios_host_shutdown();
         return -2;
     }
 
+    g_ios_used_instance_mode = 0;
     g_ios_initialized = 1U;
     if (g_ios_cb.on_init) {
         g_ios_cb.on_init(g_ios_cfg.user_data);
@@ -189,6 +215,9 @@ void burin_ios_host_shutdown(void) {
         g_ios_rgba = NULL;
     }
     g_ios_rgba_cap = 0;
+    g_ios_fb_w = 0;
+    g_ios_fb_h = 0;
+    g_ios_used_instance_mode = 0;
     if (g_ios_mobile) {
         burin_mobile_destroy(g_ios_mobile);
         g_ios_mobile = NULL;
@@ -216,16 +245,18 @@ int burin_ios_host_resize(uint32_t width, uint32_t height, float scale_factor, u
     if (!burin_ios_is_finite(scale_factor) || orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
         return -1;
     }
-    size_t needed = (size_t)width * (size_t)height * 4U;
+    float next_scale = (scale_factor >= 0.5f && scale_factor <= 4.0f)
+                           ? scale_factor
+                           : g_ios_rt.scale_factor;
+    uint32_t pw = 0, ph = 0;
+    burin_ios_physical_dims(width, height, next_scale, &pw, &ph);
+    size_t needed = (size_t)pw * (size_t)ph * 4U;
     if (needed > g_ios_rgba_cap) {
         uint8_t *next_buf = (uint8_t *)realloc(g_ios_rgba, needed);
         if (!next_buf) return -2;
         g_ios_rgba     = next_buf;
         g_ios_rgba_cap = needed;
     }
-    float next_scale = (scale_factor >= 0.5f && scale_factor <= 4.0f)
-                           ? scale_factor
-                           : g_ios_rt.scale_factor;
     if (burin_ios_send_viewport(width, height, next_scale) != 0) {
         return -3;
     }
@@ -233,10 +264,19 @@ int burin_ios_host_resize(uint32_t width, uint32_t height, float scale_factor, u
     g_ios_rt.height       = height;
     g_ios_rt.orientation  = orientation;
     g_ios_rt.scale_factor = next_scale;
+    g_ios_fb_w            = pw;
+    g_ios_fb_h            = ph;
     if (g_ios_atlas) {
         (void)burin_atlas_set_scale_factor(g_ios_atlas, next_scale);
     }
     if (g_ios_mobile) {
+        (void)burin_mobile_resize(
+            g_ios_mobile,
+            g_ios_rt.width,
+            g_ios_rt.height,
+            g_ios_rt.scale_factor,
+            g_ios_rt.orientation
+        );
         (void)burin_mobile_set_safe_area_insets(
             g_ios_mobile,
             &g_ios_rt.safe_area,
@@ -255,6 +295,8 @@ int burin_ios_host_step_frame(uint64_t dt_ns) {
         return 0;
     }
 
+    uint32_t fb_w = g_ios_fb_w ? g_ios_fb_w : g_ios_rt.width;
+    uint32_t fb_h = g_ios_fb_h ? g_ios_fb_h : g_ios_rt.height;
     const BurinInstance *instances = NULL;
     uint32_t instance_count = 0;
     if (g_ios_cb.on_frame) {
@@ -269,17 +311,31 @@ int burin_ios_host_step_frame(uint64_t dt_ns) {
             &instances,
             &instance_count
         );
-        if (instances && instance_count > 0 && g_ios_rgba) {
-            (void)burin_rasterize_instances_bgra_premul(
-                instances,
-                instance_count,
-                g_ios_atlas,
-                g_ios_rgba,
-                g_ios_rt.width,
-                g_ios_rt.height,
-                g_ios_rt.scale_factor,
-                0.067f, 0.075f, 0.090f, 1.0f
-            );
+        if (g_ios_rgba) {
+            if (instances && instance_count > 0) {
+                g_ios_used_instance_mode = 1U;
+                (void)burin_rasterize_instances_bgra_premul(
+                    instances,
+                    instance_count,
+                    g_ios_atlas,
+                    g_ios_rgba,
+                    fb_w,
+                    fb_h,
+                    g_ios_rt.scale_factor,
+                    0.067f, 0.075f, 0.090f, 1.0f
+                );
+            } else if (instance_count == 0 && (instances != NULL || g_ios_used_instance_mode != 0U)) {
+                (void)burin_rasterize_instances_bgra_premul(
+                    NULL,
+                    0U,
+                    g_ios_atlas,
+                    g_ios_rgba,
+                    fb_w,
+                    fb_h,
+                    g_ios_rt.scale_factor,
+                    0.067f, 0.075f, 0.090f, 1.0f
+                );
+            }
         }
     } else if (g_ios_kernel) {
         instance_count = burin_kernel_step(g_ios_kernel, dt_ns);
@@ -288,8 +344,8 @@ int burin_ios_host_step_frame(uint64_t dt_ns) {
                 g_ios_kernel,
                 g_ios_atlas,
                 g_ios_rgba,
-                g_ios_rt.width,
-                g_ios_rt.height,
+                fb_w,
+                fb_h,
                 g_ios_rt.scale_factor,
                 1.0f
             );
@@ -415,9 +471,26 @@ void burin_ios_host_set_safe_area_insets(
         g_ios_rt.orientation = orientation;
     }
     if (burin_ios_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f) {
-        g_ios_rt.scale_factor = scale_factor;
-        if (g_ios_atlas) {
-            (void)burin_atlas_set_scale_factor(g_ios_atlas, scale_factor);
+        uint32_t pw = 0, ph = 0;
+        burin_ios_physical_dims(g_ios_rt.width, g_ios_rt.height, scale_factor, &pw, &ph);
+        size_t needed = (size_t)pw * (size_t)ph * 4U;
+        int buf_ok = 1;
+        if (needed > g_ios_rgba_cap) {
+            uint8_t *next_buf = (uint8_t *)realloc(g_ios_rgba, needed);
+            if (next_buf) {
+                g_ios_rgba     = next_buf;
+                g_ios_rgba_cap = needed;
+            } else {
+                buf_ok = 0;
+            }
+        }
+        if (buf_ok) {
+            g_ios_rt.scale_factor = scale_factor;
+            g_ios_fb_w            = pw;
+            g_ios_fb_h            = ph;
+            if (g_ios_atlas) {
+                (void)burin_atlas_set_scale_factor(g_ios_atlas, scale_factor);
+            }
         }
     }
     if (g_ios_mobile) {
@@ -472,10 +545,16 @@ void burin_ios_host_set_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t 
 void burin_ios_host_set_ime_commit(const uint8_t *utf8, uint32_t len) {
     if (!utf8 || len == 0) return;
     if (g_ios_mobile) {
-        (void)burin_mobile_commit_ime(g_ios_mobile, utf8, len);
+        if (burin_mobile_commit_ime(g_ios_mobile, utf8, len) < 0) {
+            (void)burin_mobile_consume_committed_ime(g_ios_mobile, NULL, 0U);
+            (void)burin_mobile_commit_ime(g_ios_mobile, utf8, len);
+        }
     }
     if (g_ios_cb.on_ime_commit) {
         g_ios_cb.on_ime_commit(g_ios_cfg.user_data, utf8, len);
+        if (g_ios_mobile) {
+            (void)burin_mobile_consume_committed_ime(g_ios_mobile, NULL, 0U);
+        }
     }
 }
 
@@ -590,13 +669,16 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     }
 }
 
-@interface BurinIOSMetalView : MTKView <MTKViewDelegate, UIKeyInput>
+@interface BurinIOSMetalView : MTKView <MTKViewDelegate, UIKeyInput> {
+    id<MTLTexture> _uploadTextures[3];
+    uint32_t _uploadTexW[3];
+    uint32_t _uploadTexH[3];
+    uint32_t _frameRingIdx;
+    dispatch_semaphore_t _frameSema;
+}
 @property (nonatomic, assign) CFTimeInterval lastFrameTime;
 @property (nonatomic, assign) uintptr_t primaryTouchPtr;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
-@property (nonatomic, strong) id<MTLTexture> uploadTexture;
-@property (nonatomic, assign) uint32_t uploadTexW;
-@property (nonatomic, assign) uint32_t uploadTexH;
 @end
 
 @implementation BurinIOSMetalView
@@ -610,6 +692,8 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
         self.delegate = self;
         self.lastFrameTime = CACurrentMediaTime();
         self.primaryTouchPtr = 0;
+        _frameRingIdx = 0;
+        _frameSema = dispatch_semaphore_create(3);
         if (device) {
             self.commandQueue = [device newCommandQueue];
         }
@@ -756,7 +840,19 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 - (uint8_t)burinCurrentOrientation {
     UIWindowScene *scene = self.window.windowScene;
     if (scene) {
-        switch (scene.interfaceOrientation) {
+        UIInterfaceOrientation orient = UIInterfaceOrientationUnknown;
+#if defined(__IPHONE_16_0)
+        if (@available(iOS 16.0, *)) {
+            orient = scene.effectiveGeometry.interfaceOrientation;
+        } else
+#endif
+        {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            orient = scene.interfaceOrientation;
+#pragma clang diagnostic pop
+        }
+        switch (orient) {
             case UIInterfaceOrientationPortrait:
                 return (uint8_t)BURIN_ORIENTATION_PORTRAIT;
             case UIInterfaceOrientationLandscapeLeft:
@@ -821,8 +917,8 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
     (void)view;
     CGFloat scale = self.contentScaleFactor > 0.0 ? self.contentScaleFactor : 1.0;
-    uint32_t lw = (uint32_t)(size.width / scale);
-    uint32_t lh = (uint32_t)(size.height / scale);
+    uint32_t lw = (uint32_t)(size.width / scale + 0.5);
+    uint32_t lh = (uint32_t)(size.height / scale + 0.5);
     if (lw > 0 && lh > 0 && lw <= BURIN_IOS_MAX_DIM && lh <= BURIN_IOS_MAX_DIM) {
         (void)burin_ios_host_resize(lw, lh, (float)scale, [self burinCurrentOrientation]);
     }
@@ -840,36 +936,50 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     id<CAMetalDrawable> drawable = view.currentDrawable;
     if (!drawable || !self.commandQueue || !self.device || !g_ios_rgba) return;
 
-    uint32_t fw = g_ios_rt.width;
-    uint32_t fh = g_ios_rt.height;
+    uint32_t fw = g_ios_fb_w ? g_ios_fb_w : g_ios_rt.width;
+    uint32_t fh = g_ios_fb_h ? g_ios_fb_h : g_ios_rt.height;
     if (fw == 0 || fh == 0 || (size_t)fw * (size_t)fh * 4U > g_ios_rgba_cap) return;
 
-    if (!self.uploadTexture || self.uploadTexW != fw || self.uploadTexH != fh) {
+    dispatch_semaphore_t sema = _frameSema;
+    if (sema) {
+        dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
+    }
+    uint32_t ringSlot = _frameRingIdx % 3U;
+    _frameRingIdx += 1U;
+
+    if (!_uploadTextures[ringSlot] || _uploadTexW[ringSlot] != fw || _uploadTexH[ringSlot] != fh) {
         MTLTextureDescriptor *desc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                width:fw
                                                               height:fh
                                                            mipmapped:NO];
         desc.usage = MTLTextureUsageShaderRead;
-        self.uploadTexture = [self.device newTextureWithDescriptor:desc];
-        self.uploadTexW = fw;
-        self.uploadTexH = fh;
+        _uploadTextures[ringSlot] = [self.device newTextureWithDescriptor:desc];
+        _uploadTexW[ringSlot] = fw;
+        _uploadTexH[ringSlot] = fh;
     }
-    if (!self.uploadTexture) return;
+    id<MTLTexture> tex = _uploadTextures[ringSlot];
+    if (!tex) {
+        if (sema) dispatch_semaphore_signal(sema);
+        return;
+    }
 
-    [self.uploadTexture replaceRegion:MTLRegionMake2D(0, 0, fw, fh)
-                          mipmapLevel:0
-                            withBytes:g_ios_rgba
-                          bytesPerRow:(NSUInteger)fw * 4U];
+    [tex replaceRegion:MTLRegionMake2D(0, 0, fw, fh)
+           mipmapLevel:0
+             withBytes:g_ios_rgba
+           bytesPerRow:(NSUInteger)fw * 4U];
 
     id<MTLCommandBuffer> cmdBuf = [self.commandQueue commandBuffer];
-    if (!cmdBuf) return;
+    if (!cmdBuf) {
+        if (sema) dispatch_semaphore_signal(sema);
+        return;
+    }
 
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
     if (blit) {
         NSUInteger copyW = (NSUInteger)fw < drawable.texture.width ? (NSUInteger)fw : drawable.texture.width;
         NSUInteger copyH = (NSUInteger)fh < drawable.texture.height ? (NSUInteger)fh : drawable.texture.height;
-        [blit copyFromTexture:self.uploadTexture
+        [blit copyFromTexture:tex
                   sourceSlice:0
                   sourceLevel:0
                  sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -879,6 +989,12 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
              destinationLevel:0
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
+    }
+    if (sema) {
+        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+            (void)cb;
+            dispatch_semaphore_signal(sema);
+        }];
     }
     [cmdBuf presentDrawable:drawable];
     [cmdBuf commit];

@@ -226,6 +226,13 @@ int burin_android_host_resize(uint32_t width, uint32_t height, float scale_facto
         (void)burin_atlas_set_scale_factor(g_and_atlas, next_scale);
     }
     if (g_and_mobile) {
+        (void)burin_mobile_resize(
+            g_and_mobile,
+            g_and_rt.width,
+            g_and_rt.height,
+            g_and_rt.scale_factor,
+            g_and_rt.orientation
+        );
         (void)burin_mobile_set_safe_area_insets(
             g_and_mobile,
             &g_and_rt.safe_area,
@@ -465,28 +472,40 @@ void burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32
     }
 }
 
-void burin_android_host_on_ime_commit(const uint8_t *utf8, uint32_t len) {
-    if (!utf8 || len == 0) return;
+int burin_android_host_on_ime_commit(const uint8_t *utf8, uint32_t len) {
+    if (!g_and_initialized || !utf8 || len == 0) return -1;
     if (g_and_mobile) {
-        (void)burin_mobile_commit_ime(g_and_mobile, utf8, len);
+        int32_t rc = burin_mobile_commit_ime(g_and_mobile, utf8, len);
+        if (rc < 0) {
+            /* Release previously accepted committed capacity and retry once. */
+            (void)burin_mobile_consume_committed_ime(g_and_mobile, NULL, 0U);
+            rc = burin_mobile_commit_ime(g_and_mobile, utf8, len);
+            if (rc < 0) return (int)rc;
+        }
     }
     if (g_and_cb.on_ime_commit) {
         g_and_cb.on_ime_commit(g_and_cfg.user_data, utf8, len);
+        if (g_and_mobile) {
+            (void)burin_mobile_consume_committed_ime(g_and_mobile, NULL, 0U);
+        }
     }
+    return 0;
 }
 
 void burin_android_host_on_ime_delete(uint32_t before_count, uint32_t after_count, uint8_t is_code_points) {
-    (void)is_code_points;
     if (before_count == 0 && after_count == 0) return;
-    /* Clear active preedit and forward ASCII backspace (0x08) to native IME commit consumers. */
-    if (g_and_mobile) {
-        (void)burin_mobile_set_ime_preedit(g_and_mobile, NULL, 0U, 0U);
+    /* Delete trailing committed text without clearing active composing preedit. */
+    if (g_and_mobile && before_count > 0) {
+        (void)burin_mobile_delete_committed_ime(g_and_mobile, before_count, is_code_points ? 1U : 0U);
     }
-    uint32_t n = before_count > 64U ? 64U : before_count;
-    uint8_t bs = 0x08U;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (g_and_cb.on_ime_commit) {
+    if (g_and_cb.on_ime_commit) {
+        uint8_t bs = 0x08U;
+        for (uint32_t i = 0; i < before_count; ++i) {
             g_and_cb.on_ime_commit(g_and_cfg.user_data, &bs, 1U);
+        }
+        uint8_t del = 0x7FU;
+        for (uint32_t i = 0; i < after_count; ++i) {
+            g_and_cb.on_ime_commit(g_and_cfg.user_data, &del, 1U);
         }
     }
 }
@@ -737,19 +756,20 @@ JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnImePreedit(
     (*env)->ReleaseByteArrayElements(env, utf8, bytes, JNI_ABORT);
 }
 
-JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnImeCommit(
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeOnImeCommit(
     JNIEnv *env,
     jobject thiz,
     jbyteArray utf8
 ) {
     (void)thiz;
-    if (!env || !utf8) return;
+    if (!env || !utf8) return -1;
     jsize len = (*env)->GetArrayLength(env, utf8);
-    if (len <= 0) return;
+    if (len <= 0) return 0;
     jbyte *bytes = (*env)->GetByteArrayElements(env, utf8, NULL);
-    if (!bytes) return;
-    burin_android_host_on_ime_commit((const uint8_t *)bytes, (uint32_t)len);
+    if (!bytes) return -1;
+    int rc = burin_android_host_on_ime_commit((const uint8_t *)bytes, (uint32_t)len);
     (*env)->ReleaseByteArrayElements(env, utf8, bytes, JNI_ABORT);
+    return (jint)rc;
 }
 
 JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnImeDelete(
