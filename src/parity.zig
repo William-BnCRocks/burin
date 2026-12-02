@@ -133,6 +133,11 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
     const prog = try alloc.create(wgsl_eval.WgslProgram);
     defer alloc.destroy(prog);
 
+    const ga = try alloc.create(atlas_mod.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.reset();
+    const glyph_a = try ga.getOrRasterize('A', 16);
+
     const ia = try alloc.create(image_atlas_mod.ImageAtlas);
     defer alloc.destroy(ia);
     ia.reset();
@@ -208,6 +213,42 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
             .shadow_offset_x = 3.0,
             .kind = @backingInt(instance.Kind.image),
         },
+        // 6. Rasterized glyph from GlyphAtlas (linear-light sRGB compositing parity).
+        .{
+            .rect = .{ 12, 12, @floatFromInt(glyph_a.width), @floatFromInt(glyph_a.height) },
+            .radii = .{
+                @floatFromInt(glyph_a.atlas_x),
+                @floatFromInt(glyph_a.atlas_y),
+                @floatFromInt(glyph_a.atlas_x + glyph_a.width),
+                @floatFromInt(glyph_a.atlas_y + glyph_a.height),
+            },
+            .fill_rgba = .{ 0.96, 0.97, 1.0, 1.0 },
+            .kind = @backingInt(instance.Kind.glyph),
+        },
+        // 7. Additive radial glow (FLAG_ADDITIVE parity).
+        .{
+            .rect = .{ 44, 34, 18, 18 },
+            .fill_rgba = .{ 0.30, 0.85, 1.0, 0.65 },
+            .kind = @backingInt(instance.Kind.glow),
+            .flags = instance.Instance.FLAG_ADDITIVE,
+        },
+        // 8. Fractional clip rect parity.
+        .{
+            .rect = .{ 8, 8, 40, 28 },
+            .radii = .{ 3, 3, 3, 3 },
+            .fill_rgba = .{ 0.18, 0.72, 0.56, 0.55 },
+            .clip_rect = .{ 10.7, 10.7, 30.6, 20.6 },
+            .kind = @backingInt(instance.Kind.rect),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+        // 9. Zero-size clip rect must discard all pixels.
+        .{
+            .rect = .{ 2, 2, 20, 20 },
+            .fill_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+            .clip_rect = .{ 4.0, 4.0, 0.0, 10.0 },
+            .kind = @backingInt(instance.Kind.rect),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
     };
 
     const rep = try verifyWgslSourceParity(
@@ -219,7 +260,7 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
         cand_px,
         &scene,
         theme.DARK.bg,
-        null,
+        ga,
         ia,
         2,
         0.005,
@@ -243,7 +284,7 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
         cand_px,
         &scene,
         theme.DARK.bg,
-        null,
+        ga,
         ia,
         2,
         0.005,

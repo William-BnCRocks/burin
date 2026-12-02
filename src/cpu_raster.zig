@@ -385,6 +385,7 @@ fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, 
     var y1_f = max_y;
 
     if (inst.clipEnabled()) {
+        if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0) return .{ 0, 0, 0, 0 };
         x0_f = @max(x0_f, inst.clip_rect[0]);
         y0_f = @max(y0_f, inst.clip_rect[1]);
         x1_f = @min(x1_f, inst.clip_rect[0] + inst.clip_rect[2]);
@@ -402,6 +403,13 @@ fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, 
     const x1: u32 = @intFromFloat(@ceil(x1_f));
     const y1: u32 = @intFromFloat(@ceil(y1_f));
     return .{ x0, y0, x1, y1 };
+}
+
+inline fn pixelClipped(inst: *const instance.Instance, sx: f32, sy: f32) bool {
+    if (!inst.clipEnabled()) return false;
+    if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0) return true;
+    return sx < inst.clip_rect[0] or sy < inst.clip_rect[1] or
+        sx > inst.clip_rect[0] + inst.clip_rect[2] or sy > inst.clip_rect[1] + inst.clip_rect[3];
 }
 
 fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
@@ -442,7 +450,7 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
     const cos_a = if (grad) @cos(inst.shadow_offset_x) else 1.0;
     const sin_a = if (grad) @sin(inst.shadow_offset_x) else 0.0;
 
-    const fast_opaque = !has_shadow and !grad and !spec and !has_border and inst.fill_rgba[3] >= 0.999;
+    const fast_opaque = !inst.clipEnabled() and !has_shadow and !grad and !spec and !has_border and inst.fill_rgba[3] >= 0.999;
     const fast_r = floatToU8(inst.fill_rgba[0]);
     const fast_g = floatToU8(inst.fill_rgba[1]);
     const fast_b = floatToU8(inst.fill_rgba[2]);
@@ -482,6 +490,7 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
         while (px < x1) : (px += 1) {
             if (fast_fx0 < fast_fx1 and px >= fast_fx0 and px < fast_fx1) continue;
             const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sample_x, sample_y)) continue;
             const pix_off = row_off + @as(usize, px) * 4;
 
             if (has_shadow) {
@@ -602,6 +611,7 @@ fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_op
             var px: u32 = x0;
             while (px < x1) : (px += 1) {
                 const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+                if (pixelClipped(inst, sample_x, sample_y)) continue;
                 const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, radius);
                 const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
                 if (cov <= 0.001) continue;
@@ -684,12 +694,15 @@ fn drawGlow(fb: *Framebuffer, inst: *const instance.Instance) void {
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
-        const dy = (@as(f32, @floatFromInt(py)) + 0.5 - cy) * inv_h;
+        const sy = @as(f32, @floatFromInt(py)) + 0.5;
+        const dy = (sy - cy) * inv_h;
         const dy2 = dy * dy;
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
-            const dx = (@as(f32, @floatFromInt(px)) + 0.5 - cx) * inv_w;
+            const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
+            const dx = (sx - cx) * inv_w;
             const d2 = dx * dx + dy2;
             if (d2 >= 1.0) continue;
             const t = 1.0 - @sqrt(d2);
@@ -730,6 +743,7 @@ fn drawSegment(fb: *Framebuffer, inst: *const instance.Instance) void {
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
             const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
             const d = atlas_mod.sdSegment(sx, sy, ax, ay, bx, by);
             const pix_off = row_off + @as(usize, px) * 4;
             if (has_glow and d < r + glow) {
@@ -786,6 +800,7 @@ fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
             const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
             const dx = sx - cx;
             const dist2 = dx * dx + dy * dy;
             const max_rad = radius + half_t + glow + 1.5;
@@ -841,14 +856,17 @@ fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
-        const ty = std.math.clamp((@as(f32, @floatFromInt(py)) + 0.5 - inst.rect[1]) * inv_rh, 0.0, 0.9999);
+        const sy = @as(f32, @floatFromInt(py)) + 0.5;
+        const ty = std.math.clamp((sy - inst.rect[1]) * inv_rh, 0.0, 0.9999);
         const av: u32 = @intFromFloat(std.math.clamp(uv_y0 + ty * vh, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_H - 1))));
         const a_row: usize = @as(usize, av) * @as(usize, atlas_mod.ATLAS_W);
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
 
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
-            const tx = std.math.clamp((@as(f32, @floatFromInt(px)) + 0.5 - inst.rect[0]) * inv_rw, 0.0, 0.9999);
+            const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
+            const tx = std.math.clamp((sx - inst.rect[0]) * inv_rw, 0.0, 0.9999);
             const au: u32 = @intFromFloat(std.math.clamp(uv_x0 + tx * uw, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_W - 1))));
             const cov_u8 = ga.pixels[a_row + au];
             if (cov_u8 == 0) continue;
@@ -899,6 +917,7 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
             const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sample_x, sample_y)) continue;
             const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, corner_r);
             const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
             if (cov <= 0.001) continue;

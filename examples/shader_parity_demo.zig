@@ -41,6 +41,19 @@ pub fn main(init: std.process.Init) !void {
     const emitted_wgsl = try burin.shader_gen.emitToBuf(.native_wgsl, wgsl_buf);
     const emitted_metal = try burin.shader_gen.emitToBuf(.native_metal, metal_buf);
 
+    // Verify embedded browser shader constants match the single-source emitter byte-for-byte.
+    const browser_buf = try alloc.alloc(u8, 24 * 1024);
+    defer alloc.free(browser_buf);
+    if (!std.mem.eql(u8, burin.wasm_bridge.WEBGL2_UBER_VERTEX_GLSL, try burin.shader_gen.emitToBuf(.webgl2_vertex, browser_buf))) {
+        return error.ShaderOutOfSync;
+    }
+    if (!std.mem.eql(u8, burin.wasm_bridge.WEBGL2_UBER_FRAGMENT_GLSL, try burin.shader_gen.emitToBuf(.webgl2_fragment, browser_buf))) {
+        return error.ShaderOutOfSync;
+    }
+    if (!std.mem.eql(u8, burin.wasm_bridge.WEBGPU_UBER_WGSL, try burin.shader_gen.emitToBuf(.webgpu_wgsl, browser_buf))) {
+        return error.ShaderOutOfSync;
+    }
+
     if (sync_files) {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.wgsl", .data = emitted_wgsl });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.metal", .data = emitted_metal });
@@ -65,6 +78,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Build a multi-primitive showcase scene (UI cards + 2D/3D game HUD primitives).
+    const ga = try alloc.create(burin.atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.reset();
+    const glyph_b = try ga.getOrRasterize('B', 16);
+
     const ia = try alloc.create(burin.image_atlas.ImageAtlas);
     defer alloc.destroy(ia);
     ia.reset();
@@ -111,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
             .fill_rgba = .{ 0.22, 0.80, 0.55, 0.90 },
             .border_rgba = .{ 0.85, 0.98, 0.92, 0.70 },
             .border_width = 1.5,
-            .clip_rect = .{ 20, 60, 28, 16 },
+            .clip_rect = .{ 19.7, 59.7, 28.6, 16.6 },
             .kind = @backingInt(burin.instance.Kind.rect),
             .flags = burin.instance.Instance.FLAG_CLIP_ENABLED,
         },
@@ -132,11 +150,24 @@ pub fn main(init: std.process.Init) !void {
             .shadow_blur = 4.0,
             .kind = @backingInt(burin.instance.Kind.segment),
         },
-        // Particle radial glow.
+        // Particle additive radial glow.
         .{
             .rect = .{ 102, 48, 16, 16 },
             .fill_rgba = .{ 0.50, 0.88, 1.0, 0.55 },
             .kind = @backingInt(burin.instance.Kind.glow),
+            .flags = burin.instance.Instance.FLAG_ADDITIVE,
+        },
+        // Rasterized glyph from GlyphAtlas.
+        .{
+            .rect = .{ 18, 18, @floatFromInt(glyph_b.width), @floatFromInt(glyph_b.height) },
+            .radii = .{
+                @floatFromInt(glyph_b.atlas_x),
+                @floatFromInt(glyph_b.atlas_y),
+                @floatFromInt(glyph_b.atlas_x + glyph_b.width),
+                @floatFromInt(glyph_b.atlas_y + glyph_b.height),
+            },
+            .fill_rgba = .{ 0.95, 0.96, 1.0, 1.0 },
+            .kind = @backingInt(burin.instance.Kind.glyph),
         },
         // Textured rounded sprite with border.
         .{
@@ -172,7 +203,7 @@ pub fn main(init: std.process.Init) !void {
         cand_px,
         &scene,
         burin.theme.DARK.bg,
-        null,
+        ga,
         ia,
         2,
         0.005,
