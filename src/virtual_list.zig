@@ -348,6 +348,98 @@ pub const VirtualScrollContainer = struct {
         return self.index.visibleRange(self.scroll_y, self.viewport_h, self.overscan_items);
     }
 
+    fn measureSegmentWidth(
+        ga_opt: ?*const atlas_mod.GlyphAtlas,
+        seg: []const u8,
+        px_height: u16,
+        weight: atlas_mod.FontWeight,
+    ) f32 {
+        if (seg.len == 0) return 0.0;
+        if (ga_opt) |ga| return ga.measureWidthWeighted(seg, px_height, weight);
+        var pos: usize = 0;
+        var acc: f32 = 0.0;
+        var prev_cp: ?u21 = null;
+        while (pos < seg.len) {
+            const step = atlas_mod.decodeOneUtf8(seg[pos..]);
+            if (step.len == 0) break;
+            acc += atlas_mod.GlyphAtlas.measurePairAdvanceDefault(prev_cp, step.cp, px_height);
+            prev_cp = step.cp;
+            pos += step.len;
+        }
+        return acc;
+    }
+
+    /// Computes the horizontal pixel offset of `target_byte` in `row_text` using the exact same
+    /// run boundaries, font weights, and per-run advances used when drawing `row_spans`.
+    pub fn measureRowByteOffsetX(
+        self: *const VirtualScrollContainer,
+        ga_opt: ?*const atlas_mod.GlyphAtlas,
+        row_text: []const u8,
+        row_spans: []const RichTextSpan,
+        target_byte: u32,
+    ) f32 {
+        const clamped_target: usize = @min(row_text.len, @as(usize, target_byte));
+        if (clamped_target == 0 or row_text.len == 0) return 0.0;
+        if (row_spans.len == 0) {
+            return measureSegmentWidth(ga_opt, row_text[0..clamped_target], self.px_height, .regular);
+        }
+
+        var acc: f32 = 0.0;
+        var prev_end: usize = 0;
+        for (row_spans) |sp| {
+            const s_lo: usize = @max(prev_end, @min(row_text.len, @as(usize, sp.start_byte)));
+            const s_hi: usize = @min(row_text.len, @as(usize, sp.end_byte));
+            if (s_lo > prev_end) {
+                const gap_hi = @min(clamped_target, s_lo);
+                if (gap_hi > prev_end) {
+                    acc += measureSegmentWidth(ga_opt, row_text[prev_end..gap_hi], self.px_height, .regular);
+                }
+                if (clamped_target <= s_lo) return acc;
+            }
+            if (s_hi <= s_lo) {
+                prev_end = @max(prev_end, s_hi);
+                continue;
+            }
+            const seg_hi = @min(clamped_target, s_hi);
+            if (seg_hi > s_lo) {
+                acc += measureSegmentWidth(ga_opt, row_text[s_lo..seg_hi], self.px_height, sp.weight);
+            }
+            if (clamped_target <= s_hi) return acc;
+            prev_end = s_hi;
+        }
+        if (clamped_target > prev_end) {
+            acc += measureSegmentWidth(ga_opt, row_text[prev_end..clamped_target], self.px_height, .regular);
+        }
+        return acc;
+    }
+
+    fn hitTestSegmentAtX(
+        ga_opt: ?*const atlas_mod.GlyphAtlas,
+        row_text: []const u8,
+        seg_lo: usize,
+        seg_hi: usize,
+        weight: atlas_mod.FontWeight,
+        px_height: u16,
+        local_x: f32,
+        acc_in: *f32,
+    ) ?u32 {
+        var pos: usize = seg_lo;
+        var prev_cp: ?u21 = null;
+        while (pos < seg_hi) {
+            const step = atlas_mod.decodeOneUtf8(row_text[pos..seg_hi]);
+            if (step.len == 0) break;
+            const cw = if (ga_opt) |ga|
+                ga.measurePairAdvanceWeighted(prev_cp, step.cp, px_height, weight)
+            else
+                atlas_mod.GlyphAtlas.measurePairAdvanceDefault(prev_cp, step.cp, px_height);
+            if (local_x < acc_in.* + cw * 0.5) return @intCast(pos);
+            acc_in.* += cw;
+            prev_cp = step.cp;
+            pos += step.len;
+        }
+        return null;
+    }
+
     /// Maps a viewport-space pointer coordinate `(px, py)` to a `VirtualCursor` (`item_index`, `byte_offset`).
     pub fn hitTestCursor(
         self: *const VirtualScrollContainer,
@@ -355,7 +447,18 @@ pub const VirtualScrollContainer = struct {
         px: f32,
         py: f32,
     ) ?VirtualCursor {
-        return self.hitTestCursorWithAtlas(self.atlas, item_texts, px, py);
+        return self.hitTestCursorWithAtlasAndSpans(self.atlas, item_texts, null, px, py);
+    }
+
+    /// Maps a viewport-space pointer coordinate `(px, py)` to a `VirtualCursor` respecting styled row spans.
+    pub fn hitTestCursorWithSpans(
+        self: *const VirtualScrollContainer,
+        item_texts: []const []const u8,
+        item_spans: ?[]const []const RichTextSpan,
+        px: f32,
+        py: f32,
+    ) ?VirtualCursor {
+        return self.hitTestCursorWithAtlasAndSpans(self.atlas, item_texts, item_spans, px, py);
     }
 
     /// Maps a viewport-space pointer coordinate `(px, py)` to a `VirtualCursor` using `ga_opt` (or the default face).
@@ -366,6 +469,19 @@ pub const VirtualScrollContainer = struct {
         px: f32,
         py: f32,
     ) ?VirtualCursor {
+        return self.hitTestCursorWithAtlasAndSpans(ga_opt, item_texts, null, px, py);
+    }
+
+    /// Maps a viewport-space pointer coordinate `(px, py)` to a `VirtualCursor` using the exact same
+    /// run boundaries, font weights, and advances as `emitVisibleRowInstances`.
+    pub fn hitTestCursorWithAtlasAndSpans(
+        self: *const VirtualScrollContainer,
+        ga_opt: ?*const atlas_mod.GlyphAtlas,
+        item_texts: []const []const u8,
+        item_spans: ?[]const []const RichTextSpan,
+        px: f32,
+        py: f32,
+    ) ?VirtualCursor {
         if (self.index.item_count == 0 or item_texts.len == 0) return null;
         const content_y = @max(0.0, (py - self.viewport_y) + self.scroll_y);
         const item_idx = @min(self.index.findIndexAtY(content_y), @as(u32, @intCast(item_texts.len - 1)));
@@ -373,20 +489,41 @@ pub const VirtualScrollContainer = struct {
         const local_x = (px - self.viewport_x) - self.padding_x;
         if (local_x <= 0.0) return .{ .item_index = item_idx, .byte_offset = 0 };
 
-        var pos: usize = 0;
+        const row_spans: []const RichTextSpan = if (item_spans) |all_spans|
+            (if (item_idx < all_spans.len) all_spans[item_idx] else &.{})
+        else
+            &.{};
+
         var acc: f32 = 0.0;
-        var prev_cp: ?u21 = null;
-        while (pos < row_text.len) {
-            const step = atlas_mod.decodeOneUtf8(row_text[pos..]);
-            if (step.len == 0) break;
-            const cw = if (ga_opt) |ga|
-                ga.measurePairAdvanceWeighted(prev_cp, step.cp, self.px_height, .regular)
-            else
-                atlas_mod.GlyphAtlas.measurePairAdvanceDefault(prev_cp, step.cp, self.px_height);
-            if (local_x < acc + cw * 0.5) return .{ .item_index = item_idx, .byte_offset = @intCast(pos) };
-            acc += cw;
-            prev_cp = step.cp;
-            pos += step.len;
+        if (row_spans.len == 0) {
+            if (hitTestSegmentAtX(ga_opt, row_text, 0, row_text.len, .regular, self.px_height, local_x, &acc)) |b| {
+                return .{ .item_index = item_idx, .byte_offset = b };
+            }
+            return .{ .item_index = item_idx, .byte_offset = @intCast(row_text.len) };
+        }
+
+        var prev_end: usize = 0;
+        for (row_spans) |sp| {
+            const s_lo: usize = @max(prev_end, @min(row_text.len, @as(usize, sp.start_byte)));
+            const s_hi: usize = @min(row_text.len, @as(usize, sp.end_byte));
+            if (s_lo > prev_end) {
+                if (hitTestSegmentAtX(ga_opt, row_text, prev_end, s_lo, .regular, self.px_height, local_x, &acc)) |b| {
+                    return .{ .item_index = item_idx, .byte_offset = b };
+                }
+            }
+            if (s_hi <= s_lo) {
+                prev_end = @max(prev_end, s_hi);
+                continue;
+            }
+            if (hitTestSegmentAtX(ga_opt, row_text, s_lo, s_hi, sp.weight, self.px_height, local_x, &acc)) |b| {
+                return .{ .item_index = item_idx, .byte_offset = b };
+            }
+            prev_end = s_hi;
+        }
+        if (prev_end < row_text.len) {
+            if (hitTestSegmentAtX(ga_opt, row_text, prev_end, row_text.len, .regular, self.px_height, local_x, &acc)) |b| {
+                return .{ .item_index = item_idx, .byte_offset = b };
+            }
         }
         return .{ .item_index = item_idx, .byte_offset = @intCast(row_text.len) };
     }
@@ -418,12 +555,18 @@ pub const VirtualScrollContainer = struct {
             const row_text = item_texts[idx];
             const text_x = self.viewport_x + self.padding_x;
             const text_y = row_top + (row_h - px_f) * 0.5;
+            const row_spans: []const RichTextSpan = if (item_spans) |all_spans|
+                (if (idx < all_spans.len) all_spans[idx] else &.{})
+            else
+                &.{};
 
-            // 1. Emit selection highlight rect if this row is selected.
+            // 1. Emit selection highlight rect if this row is selected, measuring both endpoints
+            // with the row's styled span boundaries/weights and taking sw = x1 - x0.
             if (self.selection.itemSelectedByteRange(idx, @intCast(row_text.len))) |sel| {
                 if (sel[1] > sel[0]) {
-                    const x0 = if (sel[0] > 0) ga.measureWidthWeighted(row_text[0..sel[0]], self.px_height, .regular) else 0.0;
-                    const sw = ga.measureWidthWeighted(row_text[sel[0]..sel[1]], self.px_height, .regular);
+                    const x0 = self.measureRowByteOffsetX(ga, row_text, row_spans, sel[0]);
+                    const x1 = self.measureRowByteOffsetX(ga, row_text, row_spans, sel[1]);
+                    const sw = @max(0.0, x1 - x0);
                     if (sw > 0.0) {
                         if (out_count.* >= out_instances.len) return error.OutOfInstanceCapacity;
                         out_instances[out_count.*] = .{
@@ -442,11 +585,6 @@ pub const VirtualScrollContainer = struct {
             }
 
             // 2. Emit rich/monospace spans (or plain row text if no spans provided for this row).
-            const row_spans: []const RichTextSpan = if (item_spans) |all_spans|
-                (if (idx < all_spans.len) all_spans[idx] else &.{})
-            else
-                &.{};
-
             if (row_spans.len == 0) {
                 try ga.emitText(out_instances, out_count, row_text, text_x, text_y, self.px_height, tokens.text_primary, clip);
             } else {
@@ -552,4 +690,76 @@ test "virtual scroll container renders bounded visible window, hit-tests 2D curs
     try std.testing.expectEqual(@as(u32, 0), vis.first_index);
     try std.testing.expectEqual(@as(u32, 4), vis.last_index);
     try std.testing.expect(inst_count > 30);
+}
+
+test "virtual scroll container aligns hit-testing and selection highlights with mixed regular and bold UTF-8 spans" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    // Upload wider bold glyph overrides so .bold and .regular advances differ significantly.
+    const dummy_bmp: [16]u8 = @splat(255);
+    for ([_]u21{ '[', 'A', 'L', 'E', 'R', 'T', 0x2192, ']', ' ' }) |cp| {
+        const reg_adv = atlas_mod.GlyphAtlas.measureCodepoint(cp, 14);
+        _ = try ga.uploadGlyphR8(cp, 14, .bold, 4, 4, reg_adv + 4.0, &dummy_bmp, 4);
+    }
+
+    const vsc = try gpa.create(VirtualScrollContainer);
+    defer gpa.destroy(vsc);
+    vsc.initUniform(1, 24.0, 10.0, 20.0, 480.0, 48.0);
+    vsc.overscan_items = 0;
+    vsc.atlas = ga;
+
+    // Mixed bold + regular UTF-8 row with multi-byte symbol "→" across a span boundary:
+    // Bytes 0..10: "[ALERT→] " (bold, 11 bytes: '['=1, 'A'=1, 'L'=1, 'E'=1, 'R'=1, 'T'=1, '→'=3, ']'=1, ' '=1)
+    // Bytes 11..23: "AV token ok" (regular, 11 bytes)
+    const row0 = "[ALERT→] AV token ok";
+    const rows = [_][]const u8{row0};
+    const row0_spans = [_]RichTextSpan{
+        .{ .start_byte = 0, .end_byte = 11, .kind = .finding_p0, .weight = .bold },
+        .{ .start_byte = 11, .end_byte = @intCast(row0.len), .kind = .monospace, .weight = .regular },
+    };
+    const all_spans = [_][]const RichTextSpan{&row0_spans};
+
+    const text_x = vsc.viewport_x + vsc.padding_x;
+    // Measure exact endpoint positions across the bold->regular boundary (from "ERT→] " into "AV"):
+    // "E" starts at byte 3; "V" ends at byte 13 ("AV" is bytes 11..13).
+    const x_byte3 = vsc.measureRowByteOffsetX(ga, row0, &row0_spans, 3);
+    const x_byte11 = vsc.measureRowByteOffsetX(ga, row0, &row0_spans, 11);
+    const x_byte13 = vsc.measureRowByteOffsetX(ga, row0, &row0_spans, 13);
+
+    // Bold width for 0..11 must be strictly larger than regular width for 0..11.
+    const reg_byte11 = ga.measureWidthWeighted(row0[0..11], vsc.px_height, .regular);
+    try std.testing.expect(x_byte11 > reg_byte11 + 5.0);
+
+    // Click/drag hit-testing at the exact rendered positions must resolve to byte 3 and byte 13.
+    const hit_start = vsc.hitTestCursorWithSpans(&rows, &all_spans, text_x + x_byte3 + 1.0, 30.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 0), hit_start.item_index);
+    try std.testing.expectEqual(@as(u32, 3), hit_start.byte_offset);
+
+    const hit_end = vsc.hitTestCursorWithSpans(&rows, &all_spans, text_x + x_byte13 + 1.0, 30.0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 0), hit_end.item_index);
+    try std.testing.expectEqual(@as(u32, 13), hit_end.byte_offset);
+
+    // Select via the hit-tested click/drag byte offsets across the bold/regular span boundary.
+    vsc.selection.begin(hit_start.item_index, hit_start.byte_offset);
+    vsc.selection.update(hit_end.item_index, hit_end.byte_offset);
+
+    var clip_out: [128]u8 = undefined;
+    const copied_len = vsc.selection.extractSelectedUtf8(&rows, &clip_out);
+    try std.testing.expectEqualStrings("ERT→] AV", clip_out[0..copied_len]);
+
+    // Emit instances and verify the selection highlight rect (instance 0) matches x0 and x1 - x0,
+    // and aligns with the drawn glyph positions of 'E' and the glyph following 'V' (' ').
+    const dark = theme.resolve(true);
+    var instances: [128]instance.Instance = @splat(.{});
+    var inst_count: u32 = 0;
+    _ = try vsc.emitVisibleRowInstances(ga, dark, &rows, &all_spans, &instances, &inst_count);
+    try std.testing.expect(inst_count > 5);
+
+    const sel_inst = instances[0];
+    try std.testing.expectEqual(@backingInt(instance.Kind.rect), sel_inst.kind);
+    try std.testing.expectApproxEqAbs(text_x + x_byte3, sel_inst.rect[0], 0.01);
+    try std.testing.expectApproxEqAbs(x_byte13 - x_byte3, sel_inst.rect[2], 0.01);
 }
