@@ -232,6 +232,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(etch_demo);
 
+    const mobile_demo = b.addExecutable(.{
+        .name = "burin-mobile-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/mobile_abi_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(mobile_demo);
+
     const bench = b.addExecutable(.{
         .name = "burin-bench",
         .root_module = b.createModule(.{
@@ -342,6 +355,10 @@ pub fn build(b: *std.Build) void {
     replay_step.dependOn(&run_replay.step);
     run_replay.step.dependOn(b.getInstallStep());
 
+    const mobile_demo_step = b.step("mobile-demo", "Run the mobile C-ABI safe-area, keyboard, and deterministic replay demo");
+    const run_mobile_demo = b.addRunArtifact(mobile_demo);
+    mobile_demo_step.dependOn(&run_mobile_demo.step);
+
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
     etch_step.dependOn(&run_etch.step);
@@ -431,5 +448,6 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_wasm_tests.step);
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
+    audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
 }

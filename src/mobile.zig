@@ -1,0 +1,571 @@
+const std = @import("std");
+
+/// Maximum simultaneous touch contacts tracked in the fixed-size mobile state table.
+pub const max_touch_points: usize = 10;
+
+/// Maximum UTF-8 byte length for IME preedit or committed text buffers.
+pub const max_ime_bytes: usize = 512;
+
+/// Upper bound for mobile logical viewport dimensions (matches desktop host caps).
+pub const max_viewport_dim: u32 = 8192;
+
+pub const TouchPhase = enum(u8) {
+    began = 0,
+    moved = 1,
+    ended = 2,
+    cancelled = 3,
+};
+
+pub const GesturePhase = enum(u8) {
+    began = 0,
+    changed = 1,
+    ended = 2,
+    cancelled = 3,
+};
+
+pub const ScreenOrientation = enum(u8) {
+    portrait = 0,
+    landscape_left = 1,
+    landscape_right = 2,
+    portrait_upside_down = 3,
+};
+
+pub const LifecycleState = enum(u8) {
+    foreground = 0,
+    background = 1,
+    low_memory = 2,
+    terminated = 3,
+};
+
+/// C-ABI compatible touch point matching `BurinTouchPoint` in `include/burin_mobile.h` (28 bytes).
+pub const TouchPoint = extern struct {
+    touch_id: u32 = 0,
+    surface_id: u32 = 0,
+    phase: u8 = 0,
+    is_primary: u8 = 0,
+    _pad: u16 = 0,
+    logical_x: f32 = 0,
+    logical_y: f32 = 0,
+    pressure: f32 = 0,
+    radius_px: f32 = 0,
+};
+
+/// C-ABI compatible pinch gesture matching `BurinPinchGesture` in `include/burin_mobile.h` (24 bytes).
+pub const PinchGesture = extern struct {
+    surface_id: u32 = 0,
+    phase: u8 = 0,
+    _pad: [3]u8 = .{ 0, 0, 0 },
+    focal_x: f32 = 0,
+    focal_y: f32 = 0,
+    scale: f32 = 1.0,
+    velocity: f32 = 0,
+};
+
+/// C-ABI compatible pan gesture matching `BurinPanGesture` in `include/burin_mobile.h` (24 bytes).
+pub const PanGesture = extern struct {
+    surface_id: u32 = 0,
+    phase: u8 = 0,
+    finger_count: u8 = 0,
+    _pad: u16 = 0,
+    translation_x: f32 = 0,
+    translation_y: f32 = 0,
+    velocity_x: f32 = 0,
+    velocity_y: f32 = 0,
+};
+
+/// C-ABI compatible safe-area insets matching `BurinSafeAreaInsets` in `include/burin_mobile.h` (16 bytes).
+pub const SafeAreaInsets = extern struct {
+    top: f32 = 0,
+    right: f32 = 0,
+    bottom: f32 = 0,
+    left: f32 = 0,
+};
+
+comptime {
+    if (@sizeOf(TouchPoint) != 28) @compileError("TouchPoint must be exactly 28 bytes");
+    if (@sizeOf(PinchGesture) != 24) @compileError("PinchGesture must be exactly 24 bytes");
+    if (@sizeOf(PanGesture) != 24) @compileError("PanGesture must be exactly 24 bytes");
+    if (@sizeOf(SafeAreaInsets) != 16) @compileError("SafeAreaInsets must be exactly 16 bytes");
+
+    if (@offsetOf(TouchPoint, "logical_x") != 12) @compileError("TouchPoint.logical_x offset mismatch");
+    if (@offsetOf(PinchGesture, "focal_x") != 8) @compileError("PinchGesture.focal_x offset mismatch");
+    if (@offsetOf(PanGesture, "translation_x") != 8) @compileError("PanGesture.translation_x offset mismatch");
+    if (@offsetOf(SafeAreaInsets, "left") != 12) @compileError("SafeAreaInsets.left offset mismatch");
+}
+
+pub const UsableViewport = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+};
+
+fn isFinite(v: f32) bool {
+    return std.math.isFinite(v);
+}
+
+fn canonicalFloatBits(v: f32) u32 {
+    const norm: f32 = if (v == 0.0) 0.0 else v;
+    return @bitCast(norm);
+}
+
+fn fnvMixBytes(hash: *u64, bytes: []const u8) void {
+    var h = hash.*;
+    for (bytes) |b| {
+        h ^= b;
+        h *%= 1099511628211;
+    }
+    hash.* = h;
+}
+
+fn fnvMixU32(hash: *u64, v: u32) void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, v, .little);
+    fnvMixBytes(hash, &buf);
+}
+
+fn fnvMixU64(hash: *u64, v: u64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, v, .little);
+    fnvMixBytes(hash, &buf);
+}
+
+fn fnvMixF32(hash: *u64, v: f32) void {
+    fnvMixU32(hash, canonicalFloatBits(v));
+}
+
+/// Zero-allocation deterministic mobile runtime state machine shared across iOS/Android hosts.
+pub const MobileState = struct {
+    surface_id: u32 = 1,
+    width: u32 = 393,
+    height: u32 = 852,
+    scale_factor: f32 = 3.0,
+    orientation: u8 = @backingInt(ScreenOrientation.portrait),
+    lifecycle_state: u8 = @backingInt(LifecycleState.foreground),
+    keyboard_visible: bool = false,
+    keyboard_inset_bottom: f32 = 0,
+    safe_area: SafeAreaInsets = .{},
+    touches: [max_touch_points]TouchPoint = @splat(TouchPoint{}),
+    active_touch_count: u8 = 0,
+    last_pinch: PinchGesture = .{},
+    pinch_active: bool = false,
+    last_pan: PanGesture = .{},
+    pan_active: bool = false,
+    ime_preedit: [max_ime_bytes]u8 = @splat(0),
+    ime_preedit_len: u32 = 0,
+    ime_preedit_cursor: u32 = 0,
+    ime_committed: [max_ime_bytes]u8 = @splat(0),
+    ime_committed_len: u32 = 0,
+    event_count: u64 = 0,
+
+    pub fn init(width: u32, height: u32, scale_factor: f32) ?MobileState {
+        if (width == 0 or height == 0 or width > max_viewport_dim or height > max_viewport_dim) {
+            return null;
+        }
+        if (!isFinite(scale_factor) or scale_factor < 0.5 or scale_factor > 4.0) {
+            return null;
+        }
+        return .{
+            .width = width,
+            .height = height,
+            .scale_factor = scale_factor,
+        };
+    }
+
+    pub fn resize(self: *MobileState, width: u32, height: u32, scale_factor: f32, orientation: u8) bool {
+        if (width == 0 or height == 0 or width > max_viewport_dim or height > max_viewport_dim) {
+            return false;
+        }
+        if (!isFinite(scale_factor) or scale_factor < 0.5 or scale_factor > 4.0) {
+            return false;
+        }
+        if (orientation > @backingInt(ScreenOrientation.portrait_upside_down)) {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.scale_factor = scale_factor;
+        self.orientation = orientation;
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn setSafeAreaInsets(
+        self: *MobileState,
+        insets: SafeAreaInsets,
+        orientation: u8,
+        scale_factor: f32,
+    ) bool {
+        if (!isFinite(insets.top) or !isFinite(insets.right) or !isFinite(insets.bottom) or !isFinite(insets.left)) {
+            return false;
+        }
+        if (insets.top < 0 or insets.right < 0 or insets.bottom < 0 or insets.left < 0) {
+            return false;
+        }
+        if (orientation > @backingInt(ScreenOrientation.portrait_upside_down)) {
+            return false;
+        }
+        if (!isFinite(scale_factor) or scale_factor < 0.5 or scale_factor > 4.0) {
+            return false;
+        }
+        self.safe_area = insets;
+        self.orientation = orientation;
+        self.scale_factor = scale_factor;
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn setKeyboardInset(self: *MobileState, bottom_pt: f32, visible: bool) bool {
+        if (!isFinite(bottom_pt) or bottom_pt < 0.0) {
+            return false;
+        }
+        self.keyboard_inset_bottom = bottom_pt;
+        self.keyboard_visible = visible;
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn injectTouch(self: *MobileState, touch: TouchPoint) bool {
+        if (touch.phase > @backingInt(TouchPhase.cancelled)) return false;
+        if (!isFinite(touch.logical_x) or !isFinite(touch.logical_y) or
+            !isFinite(touch.pressure) or !isFinite(touch.radius_px))
+        {
+            return false;
+        }
+        if (touch.pressure < 0.0 or touch.pressure > 1.0 or touch.radius_px < 0.0) {
+            return false;
+        }
+
+        var slot_idx: ?usize = null;
+        for (self.touches, 0..) |slot, i| {
+            if (slot.surface_id != 0 and slot.touch_id == touch.touch_id) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx == null and (touch.phase == @backingInt(TouchPhase.began) or
+            touch.phase == @backingInt(TouchPhase.moved)))
+        {
+            for (self.touches, 0..) |slot, i| {
+                if (slot.surface_id == 0) {
+                    slot_idx = i;
+                    break;
+                }
+            }
+        }
+
+        if (slot_idx) |idx| {
+            if (touch.phase == @backingInt(TouchPhase.ended) or
+                touch.phase == @backingInt(TouchPhase.cancelled))
+            {
+                self.touches[idx] = .{};
+            } else {
+                var stored = touch;
+                if (stored.surface_id == 0) stored.surface_id = self.surface_id;
+                stored._pad = 0;
+                self.touches[idx] = stored;
+            }
+        } else if (touch.phase == @backingInt(TouchPhase.began) or
+            touch.phase == @backingInt(TouchPhase.moved))
+        {
+            return false;
+        }
+
+        var active: u8 = 0;
+        for (self.touches) |slot| {
+            if (slot.surface_id != 0) active += 1;
+        }
+        self.active_touch_count = active;
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn injectPinch(self: *MobileState, pinch: PinchGesture) bool {
+        if (pinch.phase > @backingInt(GesturePhase.cancelled)) return false;
+        if (!isFinite(pinch.focal_x) or !isFinite(pinch.focal_y) or
+            !isFinite(pinch.scale) or !isFinite(pinch.velocity))
+        {
+            return false;
+        }
+        if (pinch.scale <= 0.0) return false;
+
+        var stored = pinch;
+        if (stored.surface_id == 0) stored.surface_id = self.surface_id;
+        stored._pad = .{ 0, 0, 0 };
+        self.last_pinch = stored;
+        self.pinch_active = (pinch.phase == @backingInt(GesturePhase.began) or
+            pinch.phase == @backingInt(GesturePhase.changed));
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn injectPan(self: *MobileState, pan: PanGesture) bool {
+        if (pan.phase > @backingInt(GesturePhase.cancelled)) return false;
+        if (!isFinite(pan.translation_x) or !isFinite(pan.translation_y) or
+            !isFinite(pan.velocity_x) or !isFinite(pan.velocity_y))
+        {
+            return false;
+        }
+
+        var stored = pan;
+        if (stored.surface_id == 0) stored.surface_id = self.surface_id;
+        stored._pad = 0;
+        self.last_pan = stored;
+        self.pan_active = (pan.phase == @backingInt(GesturePhase.began) or
+            pan.phase == @backingInt(GesturePhase.changed));
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn setImePreedit(self: *MobileState, utf8: []const u8, cursor_byte_offset: u32) bool {
+        if (utf8.len > max_ime_bytes) return false;
+        if (cursor_byte_offset > utf8.len) return false;
+        if (!std.unicode.utf8ValidateSlice(utf8)) return false;
+
+        @memset(&self.ime_preedit, 0);
+        if (utf8.len > 0) {
+            @memcpy(self.ime_preedit[0..utf8.len], utf8);
+        }
+        self.ime_preedit_len = @intCast(utf8.len);
+        self.ime_preedit_cursor = cursor_byte_offset;
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn commitIme(self: *MobileState, utf8: []const u8) bool {
+        if (utf8.len == 0 or utf8.len > max_ime_bytes) return false;
+        if (!std.unicode.utf8ValidateSlice(utf8)) return false;
+        const cur: usize = self.ime_committed_len;
+        if (cur + utf8.len > max_ime_bytes) return false;
+
+        @memcpy(self.ime_committed[cur .. cur + utf8.len], utf8);
+        self.ime_committed_len = @intCast(cur + utf8.len);
+        @memset(&self.ime_preedit, 0);
+        self.ime_preedit_len = 0;
+        self.ime_preedit_cursor = 0;
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn imePreeditSlice(self: *const MobileState) []const u8 {
+        return self.ime_preedit[0..self.ime_preedit_len];
+    }
+
+    pub fn imeCommittedSlice(self: *const MobileState) []const u8 {
+        return self.ime_committed[0..self.ime_committed_len];
+    }
+
+    pub fn setLifecycle(self: *MobileState, state: u8) bool {
+        if (state > @backingInt(LifecycleState.terminated)) return false;
+        self.lifecycle_state = state;
+        if (state == @backingInt(LifecycleState.background) or
+            state == @backingInt(LifecycleState.low_memory) or
+            state == @backingInt(LifecycleState.terminated))
+        {
+            self.touches = @splat(TouchPoint{});
+            self.active_touch_count = 0;
+            self.pinch_active = false;
+            self.pan_active = false;
+        }
+        self.event_count += 1;
+        return true;
+    }
+
+    pub fn shouldTick(self: *const MobileState) bool {
+        return self.lifecycle_state != @backingInt(LifecycleState.background) and
+            self.lifecycle_state != @backingInt(LifecycleState.terminated);
+    }
+
+    pub fn usableViewport(self: *const MobileState) UsableViewport {
+        const top = self.safe_area.top;
+        const right = self.safe_area.right;
+        var bottom = self.safe_area.bottom;
+        if (self.keyboard_visible and self.keyboard_inset_bottom > bottom) {
+            bottom = self.keyboard_inset_bottom;
+        }
+        const left = self.safe_area.left;
+        const w = @as(f32, @floatFromInt(self.width)) - left - right;
+        const h = @as(f32, @floatFromInt(self.height)) - top - bottom;
+        return .{
+            .x = left,
+            .y = top,
+            .w = if (w > 0.0) w else 0.0,
+            .h = if (h > 0.0) h else 0.0,
+        };
+    }
+
+    pub fn stateHash64(self: *const MobileState) u64 {
+        var h: u64 = 14695981039346656037;
+        fnvMixU32(&h, self.surface_id);
+        fnvMixU32(&h, self.width);
+        fnvMixU32(&h, self.height);
+        fnvMixF32(&h, self.scale_factor);
+        fnvMixBytes(&h, &.{
+            self.orientation,
+            self.lifecycle_state,
+            @intFromBool(self.keyboard_visible),
+            self.active_touch_count,
+            @intFromBool(self.pinch_active),
+            @intFromBool(self.pan_active),
+        });
+        fnvMixF32(&h, self.keyboard_inset_bottom);
+        fnvMixF32(&h, self.safe_area.top);
+        fnvMixF32(&h, self.safe_area.right);
+        fnvMixF32(&h, self.safe_area.bottom);
+        fnvMixF32(&h, self.safe_area.left);
+
+        for (self.touches) |pt| {
+            fnvMixU32(&h, pt.touch_id);
+            fnvMixU32(&h, pt.surface_id);
+            fnvMixBytes(&h, &.{ pt.phase, pt.is_primary });
+            fnvMixF32(&h, pt.logical_x);
+            fnvMixF32(&h, pt.logical_y);
+            fnvMixF32(&h, pt.pressure);
+            fnvMixF32(&h, pt.radius_px);
+        }
+
+        fnvMixU32(&h, self.last_pinch.surface_id);
+        fnvMixBytes(&h, &.{self.last_pinch.phase});
+        fnvMixF32(&h, self.last_pinch.focal_x);
+        fnvMixF32(&h, self.last_pinch.focal_y);
+        fnvMixF32(&h, self.last_pinch.scale);
+        fnvMixF32(&h, self.last_pinch.velocity);
+
+        fnvMixU32(&h, self.last_pan.surface_id);
+        fnvMixBytes(&h, &.{ self.last_pan.phase, self.last_pan.finger_count });
+        fnvMixF32(&h, self.last_pan.translation_x);
+        fnvMixF32(&h, self.last_pan.translation_y);
+        fnvMixF32(&h, self.last_pan.velocity_x);
+        fnvMixF32(&h, self.last_pan.velocity_y);
+
+        fnvMixU32(&h, self.ime_preedit_len);
+        fnvMixU32(&h, self.ime_preedit_cursor);
+        fnvMixBytes(&h, self.imePreeditSlice());
+        fnvMixU32(&h, self.ime_committed_len);
+        fnvMixBytes(&h, self.imeCommittedSlice());
+        fnvMixU64(&h, self.event_count);
+        return h;
+    }
+};
+
+test "mobile ABI struct layouts match include/burin_mobile.h" {
+    try std.testing.expectEqual(@as(usize, 28), @sizeOf(TouchPoint));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(PinchGesture));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(PanGesture));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(SafeAreaInsets));
+}
+
+test "mobile state enforces 10-point touch capacity, gesture validation, and lifecycle clearing" {
+    var st = MobileState.init(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+
+    // Fill all 10 touch slots.
+    var i: u32 = 0;
+    while (i < max_touch_points) : (i += 1) {
+        try std.testing.expect(st.injectTouch(.{
+            .touch_id = i + 1,
+            .surface_id = 1,
+            .phase = @backingInt(TouchPhase.began),
+            .is_primary = if (i == 0) 1 else 0,
+            .logical_x = 40.0 + @as(f32, @floatFromInt(i)) * 10.0,
+            .logical_y = 120.0,
+            .pressure = 0.75,
+            .radius_px = 14.0,
+        }));
+    }
+    try std.testing.expectEqual(@as(u8, 10), st.active_touch_count);
+
+    // 11th simultaneous finger is rejected cleanly without overflow.
+    try std.testing.expect(!st.injectTouch(.{
+        .touch_id = 99,
+        .surface_id = 1,
+        .phase = @backingInt(TouchPhase.began),
+        .logical_x = 10.0,
+        .logical_y = 10.0,
+        .pressure = 0.5,
+        .radius_px = 10.0,
+    }));
+
+    // Invalid floats and non-positive pinch scale are rejected.
+    try std.testing.expect(!st.injectPinch(.{
+        .surface_id = 1,
+        .phase = @backingInt(GesturePhase.changed),
+        .focal_x = 100.0,
+        .focal_y = 200.0,
+        .scale = 0.0,
+        .velocity = 0.0,
+    }));
+    try std.testing.expect(!st.injectPinch(.{
+        .surface_id = 1,
+        .phase = @backingInt(GesturePhase.changed),
+        .focal_x = std.math.nan(f32),
+        .focal_y = 200.0,
+        .scale = 1.5,
+        .velocity = 0.1,
+    }));
+    try std.testing.expect(!st.injectPan(.{
+        .surface_id = 1,
+        .phase = @backingInt(GesturePhase.changed),
+        .finger_count = 2,
+        .translation_x = std.math.inf(f32),
+        .translation_y = 0.0,
+        .velocity_x = 0.0,
+        .velocity_y = 0.0,
+    }));
+
+    // Backgrounding clears active touches and pauses ticks.
+    try std.testing.expect(st.shouldTick());
+    try std.testing.expect(st.setLifecycle(@backingInt(LifecycleState.background)));
+    try std.testing.expectEqual(@as(u8, 0), st.active_touch_count);
+    try std.testing.expect(!st.shouldTick());
+}
+
+test "mobile state safe-area + keyboard viewport math and UTF-8 IME validation" {
+    var st = MobileState.init(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(st.setSafeAreaInsets(
+        .{ .top = 59.0, .right = 0.0, .bottom = 34.0, .left = 0.0 },
+        @backingInt(ScreenOrientation.portrait),
+        3.0,
+    ));
+    const vp_portrait = st.usableViewport();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), vp_portrait.x, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 59.0), vp_portrait.y, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 393.0), vp_portrait.w, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 759.0), vp_portrait.h, 0.001);
+
+    // Open soft keyboard (336pt > 34pt home indicator).
+    try std.testing.expect(st.setKeyboardInset(336.0, true));
+    const vp_kbd = st.usableViewport();
+    try std.testing.expectApproxEqAbs(@as(f32, 457.0), vp_kbd.h, 0.001);
+
+    // Valid UTF-8 IME preedit + commit; reject invalid UTF-8.
+    const invalid_utf8 = [_]u8{ 0xFF, 0xFE };
+    try std.testing.expect(!st.setImePreedit(&invalid_utf8, 0));
+    try std.testing.expect(st.setImePreedit("にほん", 9));
+    try std.testing.expectEqualStrings("にほん", st.imePreeditSlice());
+    try std.testing.expect(st.commitIme("日本"));
+    try std.testing.expectEqual(@as(u32, 0), st.ime_preedit_len);
+    try std.testing.expectEqualStrings("日本", st.imeCommittedSlice());
+}
+
+test "mobile state deterministic event replay produces bit-exact hash parity" {
+    const replay = struct {
+        fn run() !u64 {
+            var st = MobileState.init(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+            if (!st.setSafeAreaInsets(.{ .top = 59, .right = 0, .bottom = 34, .left = 0 }, 0, 3.0)) return error.TestUnexpectedResult;
+            if (!st.injectTouch(.{ .touch_id = 1, .surface_id = 1, .phase = 0, .is_primary = 1, .logical_x = 120.5, .logical_y = 420.25, .pressure = 0.8, .radius_px = 16.0 })) return error.TestUnexpectedResult;
+            if (!st.injectPinch(.{ .surface_id = 1, .phase = 1, .focal_x = 196.5, .focal_y = 426.0, .scale = 1.45, .velocity = 0.35 })) return error.TestUnexpectedResult;
+            if (!st.injectPan(.{ .surface_id = 1, .phase = 1, .finger_count = 2, .translation_x = -12.0, .translation_y = 24.5, .velocity_x = -80.0, .velocity_y = 110.0 })) return error.TestUnexpectedResult;
+            if (!st.setKeyboardInset(312.0, true)) return error.TestUnexpectedResult;
+            if (!st.setImePreedit("bur", 3)) return error.TestUnexpectedResult;
+            if (!st.commitIme("burin")) return error.TestUnexpectedResult;
+            if (!st.setLifecycle(@backingInt(LifecycleState.low_memory))) return error.TestUnexpectedResult;
+            return st.stateHash64();
+        }
+    };
+
+    const h1 = try replay.run();
+    const h2 = try replay.run();
+    try std.testing.expect(h1 != 0);
+    try std.testing.expectEqual(h1, h2);
+}

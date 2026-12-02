@@ -167,6 +167,62 @@ typedef struct BurinMobileRuntime {
     float               ime_caret_rect[4];
 } BurinMobileRuntime;
 
+/* =========================================================================
+ * Exported Zig Core Mobile State C-ABI (`libburin.a`)
+ * ========================================================================= */
+
+typedef struct BurinMobileHandle BurinMobileHandle;
+
+BurinMobileHandle *burin_mobile_create(uint32_t width, uint32_t height, float scale_factor);
+void               burin_mobile_destroy(BurinMobileHandle *handle);
+
+int32_t burin_mobile_set_safe_area_insets(
+    BurinMobileHandle         *handle,
+    const BurinSafeAreaInsets *insets,
+    uint8_t                    orientation,
+    float                      scale_factor
+);
+int32_t burin_mobile_set_keyboard_inset(
+    BurinMobileHandle *handle,
+    float              bottom_pt,
+    uint8_t            visible
+);
+int32_t burin_mobile_inject_touch(
+    BurinMobileHandle     *handle,
+    const BurinTouchPoint *touch
+);
+int32_t burin_mobile_inject_pinch(
+    BurinMobileHandle       *handle,
+    const BurinPinchGesture *pinch
+);
+int32_t burin_mobile_inject_pan(
+    BurinMobileHandle     *handle,
+    const BurinPanGesture *pan
+);
+int32_t burin_mobile_set_ime_preedit(
+    BurinMobileHandle *handle,
+    const uint8_t     *utf8_bytes,
+    uint32_t           utf8_len,
+    uint32_t           cursor_byte_offset
+);
+int32_t burin_mobile_commit_ime(
+    BurinMobileHandle *handle,
+    const uint8_t     *utf8_bytes,
+    uint32_t           utf8_len
+);
+int32_t burin_mobile_set_lifecycle(
+    BurinMobileHandle *handle,
+    uint8_t            lifecycle_state
+);
+int32_t burin_mobile_get_usable_viewport(
+    const BurinMobileHandle *handle,
+    float                   *out_x,
+    float                   *out_y,
+    float                   *out_w,
+    float                   *out_h
+);
+uint64_t burin_mobile_state_hash(const BurinMobileHandle *handle);
+
 #ifdef __cplusplus
 }
 #endif

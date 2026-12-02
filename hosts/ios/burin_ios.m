@@ -22,12 +22,14 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
 #endif
 #endif
 
 #define BURIN_IOS_CLIPBOARD_CAP 16384U
 #define BURIN_IOS_MAX_INSTANCES 16384U
+#define BURIN_IOS_MAX_DIM       8192U
 
 static BurinMobileRuntime   g_ios_rt;
 static BurinMobileConfig    g_ios_cfg;
@@ -42,6 +44,10 @@ static size_t               g_ios_rgba_cap = 0;
 
 static uint8_t              g_ios_clipboard[BURIN_IOS_CLIPBOARD_CAP];
 static uint32_t             g_ios_clipboard_len = 0;
+
+static int burin_ios_is_finite(float v) {
+    return (v == v) && ((v - v) == 0.0f);
+}
 
 static uint32_t burin_ios_crc32c_frame(const uint8_t *bytes) {
     uint32_t hash = 2166136261U;
@@ -61,7 +67,7 @@ static void burin_ios_drain_etch(void) {
 }
 
 static void burin_ios_send_viewport(uint32_t w, uint32_t h) {
-    if (!g_ios_kernel || w == 0 || h == 0) return;
+    if (!g_ios_kernel || w == 0 || h == 0 || w > BURIN_IOS_MAX_DIM || h > BURIN_IOS_MAX_DIM) return;
     BurinFrame frame;
     memset(&frame, 0, sizeof(frame));
     frame.header.magic   = BURIN_ETCH_MAGIC;
@@ -75,7 +81,7 @@ static void burin_ios_send_viewport(uint32_t w, uint32_t h) {
 }
 
 static void burin_ios_send_pointer(uint8_t kind, float x, float y) {
-    if (!g_ios_kernel) return;
+    if (!g_ios_kernel || !burin_ios_is_finite(x) || !burin_ios_is_finite(y)) return;
     BurinFrame frame;
     memset(&frame, 0, sizeof(frame));
     frame.header.magic   = BURIN_ETCH_MAGIC;
@@ -90,6 +96,10 @@ static void burin_ios_send_pointer(uint8_t kind, float x, float y) {
 }
 
 int burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb) {
+    if (g_ios_initialized) {
+        burin_ios_host_shutdown();
+    }
+
     memset(&g_ios_rt, 0, sizeof(g_ios_rt));
     memset(&g_ios_cfg, 0, sizeof(g_ios_cfg));
     memset(&g_ios_cb, 0, sizeof(g_ios_cb));
@@ -97,13 +107,39 @@ int burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks
     if (cfg) g_ios_cfg = *cfg;
     if (cb)  g_ios_cb  = *cb;
 
+    uint32_t width  = g_ios_cfg.width ? g_ios_cfg.width : 393U;
+    uint32_t height = g_ios_cfg.height ? g_ios_cfg.height : 852U;
+    if (width > BURIN_IOS_MAX_DIM || height > BURIN_IOS_MAX_DIM) {
+        return -1;
+    }
+
+    float scale = (burin_ios_is_finite(g_ios_cfg.scale_factor) &&
+                   g_ios_cfg.scale_factor >= 0.5f && g_ios_cfg.scale_factor <= 4.0f)
+                      ? g_ios_cfg.scale_factor
+                      : 3.0f;
+
     g_ios_rt.surface_id      = 1U;
-    g_ios_rt.width           = g_ios_cfg.width ? g_ios_cfg.width : 393U;
-    g_ios_rt.height          = g_ios_cfg.height ? g_ios_cfg.height : 852U;
-    g_ios_rt.scale_factor    = (g_ios_cfg.scale_factor >= 1.0f) ? g_ios_cfg.scale_factor : 3.0f;
+    g_ios_rt.width           = width;
+    g_ios_rt.height          = height;
+    g_ios_rt.scale_factor    = scale;
     g_ios_rt.orientation     = g_ios_cfg.orientation;
     g_ios_rt.lifecycle_state = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
-    g_ios_rt.safe_area       = g_ios_cfg.safe_area;
+    g_ios_rt.safe_area.top =
+        (burin_ios_is_finite(g_ios_cfg.safe_area.top) && g_ios_cfg.safe_area.top >= 0.0f)
+            ? g_ios_cfg.safe_area.top
+            : 0.0f;
+    g_ios_rt.safe_area.right =
+        (burin_ios_is_finite(g_ios_cfg.safe_area.right) && g_ios_cfg.safe_area.right >= 0.0f)
+            ? g_ios_cfg.safe_area.right
+            : 0.0f;
+    g_ios_rt.safe_area.bottom =
+        (burin_ios_is_finite(g_ios_cfg.safe_area.bottom) && g_ios_cfg.safe_area.bottom >= 0.0f)
+            ? g_ios_cfg.safe_area.bottom
+            : 0.0f;
+    g_ios_rt.safe_area.left =
+        (burin_ios_is_finite(g_ios_cfg.safe_area.left) && g_ios_cfg.safe_area.left >= 0.0f)
+            ? g_ios_cfg.safe_area.left
+            : 0.0f;
 
     g_ios_kernel = burin_kernel_create(g_ios_rt.width, g_ios_rt.height);
     g_ios_etch   = burin_etch_create(g_ios_rt.width, g_ios_rt.height);
@@ -192,6 +228,14 @@ int burin_ios_host_step_frame(uint64_t dt_ns) {
 
 int burin_ios_host_inject_touch(const BurinTouchPoint *touch) {
     if (!g_ios_initialized || !touch) return -1;
+    if (touch->phase > (uint8_t)BURIN_TOUCH_PHASE_CANCELLED) return -1;
+    if (!burin_ios_is_finite(touch->logical_x) || !burin_ios_is_finite(touch->logical_y) ||
+        !burin_ios_is_finite(touch->pressure) || !burin_ios_is_finite(touch->radius_px)) {
+        return -1;
+    }
+    if (touch->pressure < 0.0f || touch->pressure > 1.0f || touch->radius_px < 0.0f) {
+        return -1;
+    }
 
     /* Update bounded 10-point multi-touch table. */
     int slot_idx = -1;
@@ -243,6 +287,11 @@ int burin_ios_host_inject_touch(const BurinTouchPoint *touch) {
 
 int burin_ios_host_inject_pinch(const BurinPinchGesture *pinch) {
     if (!g_ios_initialized || !pinch) return -1;
+    if (pinch->phase > (uint8_t)BURIN_GESTURE_PHASE_CANCELLED) return -1;
+    if (!burin_ios_is_finite(pinch->focal_x) || !burin_ios_is_finite(pinch->focal_y) ||
+        !burin_ios_is_finite(pinch->scale) || !burin_ios_is_finite(pinch->velocity)) {
+        return -2;
+    }
     if (pinch->scale <= 0.0f) return -2;
     if (g_ios_cb.on_pinch) {
         g_ios_cb.on_pinch(g_ios_cfg.user_data, pinch);
@@ -252,6 +301,11 @@ int burin_ios_host_inject_pinch(const BurinPinchGesture *pinch) {
 
 int burin_ios_host_inject_pan(const BurinPanGesture *pan) {
     if (!g_ios_initialized || !pan) return -1;
+    if (pan->phase > (uint8_t)BURIN_GESTURE_PHASE_CANCELLED) return -1;
+    if (!burin_ios_is_finite(pan->translation_x) || !burin_ios_is_finite(pan->translation_y) ||
+        !burin_ios_is_finite(pan->velocity_x) || !burin_ios_is_finite(pan->velocity_y)) {
+        return -2;
+    }
     if (g_ios_cb.on_pan) {
         g_ios_cb.on_pan(g_ios_cfg.user_data, pan);
     }
@@ -266,12 +320,18 @@ void burin_ios_host_set_safe_area_insets(
     uint8_t orientation,
     float   scale_factor
 ) {
-    g_ios_rt.safe_area.top    = (top >= 0.0f) ? top : 0.0f;
-    g_ios_rt.safe_area.right  = (right >= 0.0f) ? right : 0.0f;
-    g_ios_rt.safe_area.bottom = (bottom >= 0.0f) ? bottom : 0.0f;
-    g_ios_rt.safe_area.left   = (left >= 0.0f) ? left : 0.0f;
-    g_ios_rt.orientation      = orientation;
-    if (scale_factor >= 0.5f && scale_factor <= 4.0f) {
+    g_ios_rt.safe_area.top =
+        (burin_ios_is_finite(top) && top >= 0.0f) ? top : 0.0f;
+    g_ios_rt.safe_area.right =
+        (burin_ios_is_finite(right) && right >= 0.0f) ? right : 0.0f;
+    g_ios_rt.safe_area.bottom =
+        (burin_ios_is_finite(bottom) && bottom >= 0.0f) ? bottom : 0.0f;
+    g_ios_rt.safe_area.left =
+        (burin_ios_is_finite(left) && left >= 0.0f) ? left : 0.0f;
+    if (orientation <= (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
+        g_ios_rt.orientation = orientation;
+    }
+    if (burin_ios_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f) {
         g_ios_rt.scale_factor = scale_factor;
         if (g_ios_atlas) {
             (void)burin_atlas_set_scale_factor(g_ios_atlas, scale_factor);
@@ -289,8 +349,9 @@ void burin_ios_host_set_safe_area_insets(
 }
 
 void burin_ios_host_set_keyboard_inset(float bottom_inset_pt, uint8_t visible) {
-    g_ios_rt.keyboard_inset_bottom = (bottom_inset_pt >= 0.0f) ? bottom_inset_pt : 0.0f;
-    g_ios_rt.keyboard_visible      = visible ? 1U : 0U;
+    g_ios_rt.keyboard_inset_bottom =
+        (burin_ios_is_finite(bottom_inset_pt) && bottom_inset_pt >= 0.0f) ? bottom_inset_pt : 0.0f;
+    g_ios_rt.keyboard_visible = visible ? 1U : 0U;
     if (g_ios_cb.on_keyboard_inset) {
         g_ios_cb.on_keyboard_inset(
             g_ios_cfg.user_data,
@@ -315,9 +376,11 @@ void burin_ios_host_set_ime_commit(const uint8_t *utf8, uint32_t len) {
 }
 
 void burin_ios_host_set_lifecycle(uint8_t lifecycle_state) {
+    if (lifecycle_state > (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) return;
     g_ios_rt.lifecycle_state = lifecycle_state;
     if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY ||
-        lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND) {
+        lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND ||
+        lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) {
         /* Clear active touches when app leaves foreground or hits memory pressure. */
         memset(g_ios_rt.touches, 0, sizeof(g_ios_rt.touches));
         g_ios_rt.active_touch_count = 0;
@@ -328,6 +391,10 @@ void burin_ios_host_set_lifecycle(uint8_t lifecycle_state) {
 }
 
 void burin_ios_host_set_ime_caret(float x, float y, float w, float h) {
+    if (!burin_ios_is_finite(x) || !burin_ios_is_finite(y) ||
+        !burin_ios_is_finite(w) || !burin_ios_is_finite(h)) {
+        return;
+    }
     g_ios_rt.ime_caret_rect[0] = x;
     g_ios_rt.ime_caret_rect[1] = y;
     g_ios_rt.ime_caret_rect[2] = w;
@@ -389,3 +456,158 @@ void burin_ios_host_get_usable_viewport(float *out_x, float *out_y, float *out_w
 const BurinMobileRuntime *burin_ios_host_runtime_state(void) {
     return &g_ios_rt;
 }
+
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+
+@interface BurinIOSMetalView : MTKView <MTKViewDelegate>
+@property (nonatomic, assign) CFTimeInterval lastFrameTime;
+@end
+
+@implementation BurinIOSMetalView
+
+- (instancetype)initWithFrame:(CGRect)frameRect device:(id<MTLDevice>)device {
+    self = [super initWithFrame:frameRect device:device];
+    if (self) {
+        self.multipleTouchEnabled = YES;
+        self.delegate = self;
+        self.lastFrameTime = CACurrentMediaTime();
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self
+               selector:@selector(burinKeyboardWillChange:)
+                   name:UIKeyboardWillChangeFrameNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(burinKeyboardWillHide:)
+                   name:UIKeyboardWillHideNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(burinDidEnterBackground:)
+                   name:UIApplicationDidEnterBackgroundNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(burinWillEnterForeground:)
+                   name:UIApplicationWillEnterForegroundNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(burinDidReceiveMemoryWarning:)
+                   name:UIApplicationDidReceiveMemoryWarningNotification
+                 object:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)burinDispatchTouches:(NSSet<UITouch *> *)touches phase:(BurinTouchPhase)phase {
+    BOOL primaryAssigned = NO;
+    for (UITouch *touch in touches) {
+        CGPoint loc = [touch locationInView:self];
+        BurinTouchPoint pt;
+        memset(&pt, 0, sizeof(pt));
+        pt.touch_id   = (uint32_t)((uintptr_t)touch & 0xFFFFFFFFU);
+        pt.surface_id = g_ios_rt.surface_id ? g_ios_rt.surface_id : 1U;
+        pt.phase      = (uint8_t)phase;
+        pt.is_primary = primaryAssigned ? 0U : 1U;
+        primaryAssigned = YES;
+        pt.logical_x  = (float)loc.x;
+        pt.logical_y  = (float)loc.y;
+        pt.pressure   = (touch.maximumPossibleForce > 0.0)
+                            ? (float)(touch.force / touch.maximumPossibleForce)
+                            : 1.0f;
+        pt.radius_px  = (float)touch.majorRadius;
+        (void)burin_ios_host_inject_touch(&pt);
+    }
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self burinDispatchTouches:touches phase:BURIN_TOUCH_PHASE_BEGAN];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self burinDispatchTouches:touches phase:BURIN_TOUCH_PHASE_MOVED];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self burinDispatchTouches:touches phase:BURIN_TOUCH_PHASE_ENDED];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self burinDispatchTouches:touches phase:BURIN_TOUCH_PHASE_CANCELLED];
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    UIEdgeInsets insets = self.safeAreaInsets;
+    uint8_t orient = (self.bounds.size.width > self.bounds.size.height)
+                         ? (uint8_t)BURIN_ORIENTATION_LANDSCAPE_LEFT
+                         : (uint8_t)BURIN_ORIENTATION_PORTRAIT;
+    burin_ios_host_set_safe_area_insets(
+        (float)insets.top,
+        (float)insets.right,
+        (float)insets.bottom,
+        (float)insets.left,
+        orient,
+        (float)self.contentScaleFactor
+    );
+}
+
+- (void)burinKeyboardWillChange:(NSNotification *)note {
+    NSValue *rectVal = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+    if (!rectVal) return;
+    CGRect kbRect = [self convertRect:[rectVal CGRectValue] fromView:nil];
+    CGFloat overlap = CGRectGetMaxY(self.bounds) - CGRectGetMinY(kbRect);
+    if (overlap < 0.0) overlap = 0.0;
+    burin_ios_host_set_keyboard_inset((float)overlap, overlap > 0.0 ? 1U : 0U);
+}
+
+- (void)burinKeyboardWillHide:(NSNotification *)note {
+    (void)note;
+    burin_ios_host_set_keyboard_inset(0.0f, 0U);
+}
+
+- (void)burinDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    burin_ios_host_set_lifecycle((uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND);
+}
+
+- (void)burinWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    burin_ios_host_set_lifecycle((uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND);
+}
+
+- (void)burinDidReceiveMemoryWarning:(NSNotification *)note {
+    (void)note;
+    burin_ios_host_set_lifecycle((uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY);
+}
+
+- (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
+    (void)view;
+    CGFloat scale = self.contentScaleFactor > 0.0 ? self.contentScaleFactor : 1.0;
+    uint32_t lw = (uint32_t)(size.width / scale);
+    uint32_t lh = (uint32_t)(size.height / scale);
+    if (lw > 0 && lh > 0 && lw <= BURIN_IOS_MAX_DIM && lh <= BURIN_IOS_MAX_DIM) {
+        g_ios_rt.width  = lw;
+        g_ios_rt.height = lh;
+        burin_ios_send_viewport(lw, lh);
+    }
+}
+
+- (void)drawInMTKView:(MTKView *)view {
+    (void)view;
+    CFTimeInterval now = CACurrentMediaTime();
+    CFTimeInterval dt = now - self.lastFrameTime;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.1) dt = 0.1;
+    self.lastFrameTime = now;
+    (void)burin_ios_host_step_frame((uint64_t)(dt * 1e9));
+}
+
+@end
+
+#endif /* defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE */
