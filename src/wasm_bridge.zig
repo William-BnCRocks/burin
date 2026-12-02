@@ -7,7 +7,8 @@
 //!    and WebGPU WGSL (`WEBGPU_UBER_WGSL`) instanced uber-quad shaders covering all 7 `instance.Kind` primitives,
 //! 3. Browser/OS native ergonomics bridge: smooth wheel scroll physics, stateful text editing,
 //!    clipboard copy/cut/paste, IME UTF-8 text commit, keyboard shortcuts, and hidden ARIA DOM mirror HTML,
-//! 4. Optional tiled CPU fallback rasterizer (`rasterizeTileRgba`).
+//! 4. Reusable `WasmDomBridge` helper wrapping `DomPatchRing` and 128-byte binary wire buffers for `BurinDomHost`,
+//! 5. Optional tiled CPU fallback rasterizer (`rasterizeTileRgba`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,6 +23,8 @@ const shader_gen = @import("shader_gen.zig");
 const scroll_mod = @import("scroll.zig");
 const input_mod = @import("input.zig");
 const a11y_mod = @import("a11y.zig");
+const layout_mod = @import("layout.zig");
+const dom_patch = @import("etch_dom_patch.zig");
 
 pub const PointerButton = enum(u8) {
     left = 0,
@@ -47,6 +50,67 @@ pub const KEY_DOWN: u32 = 40;
 pub const KEY_DELETE: u32 = 46;
 pub const KEY_A: u32 = 65;
 pub const KEY_Z: u32 = 90;
+
+/// Maximum inline label bytes stored directly inside `protocol.Command.upsert_node` (7 bytes).
+/// For longer DOM text labels, input values, link `href`s, and History API routes (up to 92 UTF-8 bytes),
+/// emit `etch_dom_patch.DomPatch` records via `WasmDomBridge` (`MAX_DOM_PATCH_TEXT = 92`).
+pub const MAX_COMMAND_INLINE_LABEL: usize = 7;
+
+/// Maximum UTF-8 byte length carried in a single 128-byte `etch_dom_patch.DomPatch` record (`92` bytes).
+pub const MAX_DOM_PATCH_TEXT: usize = dom_patch.MAX_PATCH_TEXT;
+
+/// Outcome of `WasmDomBridge.pushRoute` / `replaceRoute`, distinguishing invalid route paths
+/// from routes retained across ring overflow compaction (`queued_with_resync`).
+pub const RouteEnqueueStatus = enum(u8) {
+    invalid_route = 0,
+    queued = 1,
+    queued_with_resync = 2,
+
+    pub fn isQueued(self: RouteEnqueueStatus) bool {
+        return self != .invalid_route;
+    }
+};
+
+fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
+    var end: usize = src.len;
+    while (end > 0) {
+        var lead: usize = end - 1;
+        var cont_steps: usize = 0;
+        while (lead > 0 and (src[lead] & 0xC0) == 0x80 and cont_steps < 3) : ({
+            lead -= 1;
+            cont_steps += 1;
+        }) {}
+        const b = src[lead];
+        if ((b & 0x80) == 0) {
+            return src[0..end];
+        }
+        const expected_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            end = lead;
+            continue;
+        };
+        const actual_len = end - lead;
+        if (actual_len < expected_len) {
+            return src[0..lead];
+        }
+        if (std.unicode.utf8Decode(src[lead .. lead + expected_len])) |_| {
+            return src[0..end];
+        } else |_| {
+            end = lead;
+            continue;
+        }
+    }
+    return src[0..0];
+}
+
+fn isBareResyncPatch(p: *const dom_patch.DomPatch) bool {
+    return p.op == @backingInt(dom_patch.PatchOp.resync) and
+        (p.flags & (dom_patch.DomPatch.FLAG_RESYNC_BEGIN | dom_patch.DomPatch.FLAG_RESYNC_END)) == 0;
+}
+
+fn isRoutePatch(p: *const dom_patch.DomPatch) bool {
+    return p.op == @backingInt(dom_patch.PatchOp.push_route) or
+        p.op == @backingInt(dom_patch.PatchOp.replace_route);
+}
 
 /// Zero-copy texture upload descriptor for WebGL2 `gl.texSubImage2D` / WebGPU `queue.writeTexture`.
 pub const AtlasTextureDescriptor = extern struct {
@@ -89,6 +153,375 @@ pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 = shader_gen.comptimeEmit(.webgl
 
 /// WebGPU WGSL instanced shader generated from `src/shader_gen.zig`.
 pub const WEBGPU_UBER_WGSL: []const u8 = shader_gen.comptimeEmit(.webgpu_wgsl);
+
+/// Reusable zero-heap DOM patch bridge for downstream `wasm32-freestanding` applications
+/// driving `BurinDomHost` (`hosts/web/burin_dom.mjs`).
+///
+/// ### Wire text capacity guide (`protocol.Command` vs `DomPatch`)
+/// - `protocol.Command.upsert_node` packs layout geometry, colors, and style flags into 112 payload bytes,
+///   leaving a 7-byte inline `label` field (`MAX_COMMAND_INLINE_LABEL = 7`) for short tags/IDs.
+/// - `etch_dom_patch.DomPatch` dedicates 92 bytes (`MAX_DOM_PATCH_TEXT = 92`) to UTF-8 text payloads
+///   (truncating safely on UTF-8 code-point boundaries via `etch_dom_patch.utf8SafePrefix`).
+/// - Downstream WASM apps with longer button/heading/tab labels, input values, or routes can push
+///   92-byte UTF-8 `DomPatch` records directly through `WasmDomBridge` (or drain an `EtchCompositor`'s
+///   `dom_patches` ring via `drainFromRing` and follow up with `setText` for full labels).
+pub fn WasmDomBridge(comptime patch_capacity: usize) type {
+    comptime {
+        assert(patch_capacity >= 8 and patch_capacity <= 4096);
+    }
+
+    return struct {
+        const Self = @This();
+
+        patches: dom_patch.DomPatchRing(patch_capacity) = .{},
+        wire_buf: [patch_capacity * @sizeOf(dom_patch.DomPatch)]u8 align(128) = @splat(0),
+        last_drained_bytes: u32 = 0,
+        last_drain_needs_resync: bool = false,
+        resume_local_first: bool = false,
+        input_scratch: [dom_patch.MAX_PATCH_TEXT]u8 = @splat(0),
+
+        pub fn reset(self: *Self) void {
+            self.patches.clear();
+            self.last_drained_bytes = 0;
+            self.last_drain_needs_resync = false;
+            self.resume_local_first = false;
+        }
+
+        /// Pointer to the contiguous 128-byte-aligned patch buffer in WASM linear memory.
+        pub fn patchBufPtr(self: *const Self) [*]align(128) const u8 {
+            return &self.wire_buf;
+        }
+
+        /// Capacity in bytes of the contiguous patch buffer (`patch_capacity * 128`).
+        pub fn patchBufCap(self: *const Self) u32 {
+            return @intCast(self.wire_buf.len);
+        }
+
+        /// Byte length written by the most recent `drain()` or `drainFromRing()` call.
+        pub fn lastDrainedByteLen(self: *const Self) u32 {
+            return self.last_drained_bytes;
+        }
+
+        /// Returns `true` if the most recent `drain()` or `drainFromRing()` batch ended on a bare
+        /// `OP_RESYNC` marker or encountered an overflowed ring requiring host resynchronization.
+        pub fn lastDrainNeedsResync(self: *const Self) bool {
+            return self.last_drain_needs_resync;
+        }
+
+        /// Returns `true` when additional local patches remain queued in `self.patches`.
+        pub fn hasLocalPending(self: *const Self) bool {
+            return self.patches.len() > 0;
+        }
+
+        /// Returns `true` when either `external_ring` or `self.patches` still has queued patches.
+        pub fn hasPendingPatches(self: *const Self, external_ring: anytype) bool {
+            return external_ring.len() > 0 or self.patches.len() > 0;
+        }
+
+        /// Slice of the wire buffer populated by the most recent `drain()` or `drainFromRing()` call.
+        pub fn drainedSlice(self: *const Self) []const u8 {
+            return self.wire_buf[0..self.last_drained_bytes];
+        }
+
+        /// Mutable 92-byte scratch buffer pointer in WASM linear memory so JS hosts can copy
+        /// input values or route strings before invoking a WASM handler.
+        pub fn inputScratchPtr(self: *Self) [*]u8 {
+            return &self.input_scratch;
+        }
+
+        pub fn inputScratchCap(self: *const Self) u32 {
+            return @intCast(self.input_scratch.len);
+        }
+
+        /// Returns the valid UTF-8 prefix of `self.input_scratch[0..@min(byte_len, 92)]`,
+        /// trimming any incomplete trailing multi-byte UTF-8 sequence while keeping a complete
+        /// 92-byte UTF-8 string intact.
+        pub fn inputScratchSlice(self: *const Self, byte_len: u32) []const u8 {
+            const n: usize = @min(@as(usize, byte_len), self.input_scratch.len);
+            const prefix = dom_patch.utf8SafePrefix(self.input_scratch[0..n], self.input_scratch.len);
+            return trimIncompleteUtf8Tail(prefix);
+        }
+
+        pub fn push(self: *Self, patch: dom_patch.DomPatch) bool {
+            return self.patches.push(patch);
+        }
+
+        pub fn insertNode(
+            self: *Self,
+            node_id: u32,
+            parent_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            flags: u8,
+            rect: [4]f32,
+            text: []const u8,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .insert_node,
+                node_id,
+                parent_id,
+                surface_id,
+                @backingInt(role),
+                flags,
+                rect,
+                text,
+            ));
+        }
+
+        pub fn setText(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            text: []const u8,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_text,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                0,
+                .{ 0, 0, 0, 0 },
+                text,
+            ));
+        }
+
+        pub fn setChecked(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            checked: bool,
+        ) bool {
+            const flags: u8 = if (checked) dom_patch.DomPatch.FLAG_CHECKED else 0;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_checked,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                flags,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn setFocus(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+        ) bool {
+            const flags: u8 = if (node_id != 0) dom_patch.DomPatch.FLAG_FOCUSED else 0;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_focus,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                flags,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn setRect(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            rect: [4]f32,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_rect,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                0,
+                rect,
+                "",
+            ));
+        }
+
+        pub fn setHref(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            href: []const u8,
+        ) bool {
+            if (!dom_patch.isSafeUrl(href)) return false;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_href,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(layout_mod.Role.link),
+                0,
+                .{ 0, 0, 0, 0 },
+                href,
+            ));
+        }
+
+        pub fn pushRoute(self: *Self, surface_id: u32, route_path: []const u8) RouteEnqueueStatus {
+            if (!dom_patch.isSafeUrl(route_path) or route_path[0] != '/') return .invalid_route;
+            const ok = self.patches.push(dom_patch.DomPatch.initText(
+                .push_route,
+                0,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                route_path,
+            ));
+            return if (ok) .queued else .queued_with_resync;
+        }
+
+        pub fn replaceRoute(self: *Self, surface_id: u32, route_path: []const u8) RouteEnqueueStatus {
+            if (!dom_patch.isSafeUrl(route_path) or route_path[0] != '/') return .invalid_route;
+            const ok = self.patches.push(dom_patch.DomPatch.initText(
+                .replace_route,
+                0,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                route_path,
+            ));
+            return if (ok) .queued else .queued_with_resync;
+        }
+
+        /// Emits `OP_MOUNT_ISLAND` to register an existing `<canvas>` DOM element (already inserted
+        /// or server-rendered for `node_id`) with `BurinDomHost`'s island `ResizeObserver`.
+        pub fn mountIsland(self: *Self, node_id: u32, surface_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .mount_island,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(layout_mod.Role.canvas_island),
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn removeNode(self: *Self, node_id: u32, surface_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .remove_node,
+                node_id,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn removeSurface(self: *Self, surface_id: u32, root_node_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .remove_surface,
+                root_node_id,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        fn drainRingStopAtBareResync(ring: anytype, out_buf: []u8, preserve_overflow: bool) struct {
+            written: usize,
+            hit_bare_resync: bool,
+        } {
+            const was_overflowed = ring.overflowed;
+            var written: usize = 0;
+            var hit_bare_resync = false;
+            while (written + 128 <= out_buf.len) {
+                if (hit_bare_resync) {
+                    if (ring.count == 0) break;
+                    const next_p = &ring.items[ring.head];
+                    if (!isRoutePatch(next_p)) break;
+                }
+                const p = ring.pop() orelse break;
+                @memcpy(out_buf[written .. written + 128], p.asBytes());
+                written += 128;
+                if (isBareResyncPatch(&p)) {
+                    hit_bare_resync = true;
+                }
+            }
+            if (preserve_overflow and was_overflowed) {
+                ring.overflowed = true;
+            } else if (!hit_bare_resync and ring.len() == 0) {
+                ring.overflowed = false;
+            }
+            return .{
+                .written = written,
+                .hit_bare_resync = hit_bare_resync,
+            };
+        }
+
+        /// Drains queued patches into `self.wire_buf` and returns the byte count (a multiple of 128).
+        /// Stops the batch after a bare `OP_RESYNC` marker (plus any preserved route patches immediately
+        /// following it) so subsequent DOM mutations wait for the next `drain()` call after resync.
+        pub fn drain(self: *Self) u32 {
+            const res = drainRingStopAtBareResync(&self.patches, &self.wire_buf, false);
+            self.last_drained_bytes = @intCast(res.written);
+            self.last_drain_needs_resync = res.hit_bare_resync;
+            self.resume_local_first = self.patches.len() > 0;
+            return self.last_drained_bytes;
+        }
+
+        /// Drains an external `DomPatchRing` (such as `comp.dom_patches`) followed by any locally
+        /// queued patches in `self.patches` into `self.wire_buf`, returning the total byte count.
+        ///
+        /// - Preserves `external_ring.overflowed` and stops the batch when `external_ring` emits a bare
+        ///   `OP_RESYNC` marker (leaving queued local patches intact for delivery after resync).
+        /// - If a prior `drainFromRing` left older local patches pending in `self.patches` after filling
+        ///   `self.wire_buf`, drains those older local patches before newer patches from `external_ring`.
+        pub fn drainFromRing(self: *Self, external_ring: anytype) u32 {
+            comptime {
+                assert(patch_capacity * 128 >= @sizeOf(@TypeOf(external_ring.items)));
+            }
+            var written: usize = 0;
+            var hit_bare_resync = false;
+            const ext_was_overflowed = external_ring.overflowed;
+
+            if (self.resume_local_first and self.patches.len() > 0) {
+                const local_first = drainRingStopAtBareResync(&self.patches, &self.wire_buf, false);
+                written += local_first.written;
+                hit_bare_resync = local_first.hit_bare_resync;
+                self.resume_local_first = self.patches.len() > 0;
+            }
+
+            if (!hit_bare_resync and written < self.wire_buf.len and external_ring.len() > 0) {
+                const ext_res = drainRingStopAtBareResync(external_ring, self.wire_buf[written..], true);
+                written += ext_res.written;
+                if (ext_res.hit_bare_resync or ext_was_overflowed) {
+                    hit_bare_resync = true;
+                }
+            }
+
+            if (!hit_bare_resync and written < self.wire_buf.len and self.patches.len() > 0) {
+                const local_tail = drainRingStopAtBareResync(&self.patches, self.wire_buf[written..], false);
+                written += local_tail.written;
+                if (local_tail.hit_bare_resync) {
+                    hit_bare_resync = true;
+                }
+                self.resume_local_first = self.patches.len() > 0;
+            }
+
+            self.last_drained_bytes = @intCast(written);
+            self.last_drain_needs_resync = hit_bare_resync or ext_was_overflowed;
+            return self.last_drained_bytes;
+        }
+    };
+}
 
 /// Parameterized zero-heap WebAssembly bridge holding the frame's `Instance[]` command stream,
 /// viewport/HiDPI state, pointer/keyboard input state, smooth scroll physics, stateful text editor
@@ -568,6 +1001,87 @@ test "wasm_bridge rejects non-finite scroll inputs, keeps onKey state-only, supp
     try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "textureSampleLevel(") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_VERTEX_GLSL, "flat out vec4 v_shadow_rgba;") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_FRAGMENT_GLSL, "flat in vec4 v_shadow_rgba;") != null);
+}
+
+test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 128 bytes, trims incomplete UTF-8 tails, and preserves updates across resync" {
+    var dom_bridge: WasmDomBridge(16) = .{};
+    dom_bridge.reset();
+    try std.testing.expectEqual(@as(usize, 7), MAX_COMMAND_INLINE_LABEL);
+    try std.testing.expectEqual(@as(usize, 92), MAX_DOM_PATCH_TEXT);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(dom_bridge.patchBufPtr()) % 128);
+
+    const long_label = "Telemetry & Waveform Studio — 120fps WebGL2 Island";
+    try std.testing.expect(long_label.len > MAX_COMMAND_INLINE_LABEL);
+    try std.testing.expect(dom_bridge.insertNode(
+        10,
+        0,
+        1,
+        .heading,
+        0,
+        .{ 16.0, 16.0, 480.0, 36.0 },
+        long_label,
+    ));
+    try std.testing.expect(dom_bridge.setChecked(11, 1, .switch_ctrl, true));
+    try std.testing.expect(dom_bridge.setHref(12, 1, "/telemetry"));
+    try std.testing.expectEqual(RouteEnqueueStatus.queued, dom_bridge.pushRoute(1, "/telemetry"));
+    try std.testing.expectEqual(RouteEnqueueStatus.invalid_route, dom_bridge.pushRoute(1, "javascript:alert(1)"));
+    try std.testing.expect(!dom_bridge.setHref(12, 1, "javascript:alert(1)"));
+
+    const drained_bytes = dom_bridge.drain();
+    try std.testing.expectEqual(@as(u32, 4 * 128), drained_bytes);
+    try std.testing.expectEqual(@as(usize, 4 * 128), dom_bridge.drainedSlice().len);
+    try std.testing.expect(!dom_bridge.lastDrainNeedsResync());
+
+    const first_patch: *const dom_patch.DomPatch = @ptrCast(dom_bridge.patchBufPtr());
+    try std.testing.expectEqual(dom_patch.DOM_PATCH_WIRE_MAGIC, first_patch.magic);
+    try std.testing.expectEqualStrings(long_label, first_patch.textSlice());
+
+    // Complete 92-byte UTF-8 input ending with 3-byte '€' (0xE2 0x82 0xAC) at bytes 89..92 remains 92 bytes.
+    @memset(dom_bridge.inputScratchPtr()[0..89], 'a');
+    dom_bridge.inputScratchPtr()[89] = 0xE2;
+    dom_bridge.inputScratchPtr()[90] = 0x82;
+    dom_bridge.inputScratchPtr()[91] = 0xAC;
+    try std.testing.expectEqual(@as(usize, 92), dom_bridge.inputScratchSlice(92).len);
+
+    // Truncated 3-byte '€' lead byte (0xE2) at byte 91 is trimmed to 91 valid UTF-8 bytes.
+    @memset(dom_bridge.inputScratchPtr()[0..91], 'b');
+    dom_bridge.inputScratchPtr()[91] = 0xE2;
+    try std.testing.expectEqual(@as(usize, 91), dom_bridge.inputScratchSlice(92).len);
+
+    // Overflow & bare OP_RESYNC handling: route enqueued on full ring returns .queued_with_resync,
+    // and drain() stops after the resync + retained route so a subsequent setText waits for the following drain().
+    var small_bridge: WasmDomBridge(8) = .{};
+    small_bridge.reset();
+    var idx: u32 = 0;
+    while (idx < 8) : (idx += 1) {
+        try std.testing.expect(small_bridge.setText(100 + idx, 1, .text, "fill"));
+    }
+    try std.testing.expectEqual(RouteEnqueueStatus.queued_with_resync, small_bridge.pushRoute(1, "/overflow-route"));
+    try std.testing.expect(small_bridge.setText(42, 1, .heading, "Post-Resync Heading"));
+    const first_batch = small_bridge.drain();
+    // Batch contains bare OP_RESYNC + preserved /overflow-route patch (2 * 128 bytes) and stops before setText.
+    try std.testing.expectEqual(@as(u32, 2 * 128), first_batch);
+    try std.testing.expect(small_bridge.lastDrainNeedsResync());
+    try std.testing.expect(small_bridge.hasLocalPending());
+    const second_batch = small_bridge.drain();
+    try std.testing.expectEqual(@as(u32, 128), second_batch);
+    try std.testing.expect(!small_bridge.lastDrainNeedsResync());
+    try std.testing.expect(!small_bridge.hasLocalPending());
+
+    // drainFromRing preserves local patches when external ring has a bare OP_RESYNC (e.g. after seekToCommand).
+    var ext_ring: dom_patch.DomPatchRing(16) = .{};
+    ext_ring.markResync();
+    try std.testing.expect(dom_bridge.setText(77, 1, .heading, "Preserved Across External Resync"));
+    const ext_resync_bytes = dom_bridge.drainFromRing(&ext_ring);
+    try std.testing.expectEqual(@as(u32, 128), ext_resync_bytes);
+    try std.testing.expect(dom_bridge.lastDrainNeedsResync());
+    try std.testing.expect(ext_ring.overflowed);
+    try std.testing.expect(dom_bridge.hasLocalPending());
+    ext_ring.overflowed = false;
+    const post_resync_bytes = dom_bridge.drainFromRing(&ext_ring);
+    try std.testing.expectEqual(@as(u32, 128), post_resync_bytes);
+    try std.testing.expect(!dom_bridge.lastDrainNeedsResync());
+    try std.testing.expect(!dom_bridge.hasLocalPending());
 }
 
 test "arc stroke and halo glow pixel parity at (50,32) and (54,32)" {

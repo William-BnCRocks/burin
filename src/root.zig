@@ -1,3 +1,10 @@
+const builtin = @import("builtin");
+const build_options = @import("burin_build_options");
+
+pub const has_sluice = build_options.enable_sluice and
+    builtin.os.tag != .freestanding and
+    !builtin.cpu.arch.isWasm();
+
 pub const instance = @import("instance.zig");
 pub const spring = @import("spring.zig");
 pub const theme = @import("theme.zig");
@@ -104,7 +111,9 @@ test {
     _ = kernel;
     _ = etch;
     _ = etch_dom_patch;
-    _ = etch_server;
+    if (has_sluice) {
+        _ = etch_server;
+    }
     _ = event_inbox;
     _ = wasm_bridge;
     _ = sim;
