@@ -153,6 +153,7 @@ export declare class BurinWebGL2Island {
   premultipliedFragmentOutput: boolean;
   contextLost: boolean;
   suspended: boolean;
+  destroyed: boolean;
   glyphSize: [number, number];
   imageSize: [number, number];
 
@@ -227,7 +228,7 @@ export declare function parseGlbContainer(
 
 export declare function buildGlbContainer(
   jsonObj: Record<string, unknown>,
-  binBytes?: Uint8Array | ArrayBuffer,
+  binBytes?: Uint8Array | ArrayBuffer | ArrayBufferView | null,
 ): Uint8Array;
 
 export interface BurinSurfaceMessageTarget {
@@ -274,6 +275,7 @@ export interface BurinScenePoseEvent {
 
 export interface BurinSurfaceAssetLeaseHostOptions {
   maxActiveWebGL2Contexts?: number;
+  maxLeasesPerSurface?: number;
   maxSingleAssetBytes?: number;
   maxTotalAssetBytes?: number;
   evictionTimeoutMs?: number;
@@ -289,6 +291,7 @@ export interface BurinSurfaceAssetLeaseHostOptions {
 
 export declare class BurinSurfaceAssetLeaseHost {
   maxActiveWebGL2Contexts: number;
+  maxLeasesPerSurface: number;
   maxSingleAssetBytes: number;
   maxTotalAssetBytes: number;
   evictionTimeoutMs: number;

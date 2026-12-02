@@ -175,9 +175,11 @@ export class BurinWebGL2Island {
     }
     this.contextLost = false;
     this.suspended = false;
+    this.destroyed = false;
     this._glResourcesAllocated = false;
     this._loseContextExt = null;
     this._lostViaExtension = false;
+    this._restorePending = false;
     this.glyphSize = [1024, 1024];
     this.imageSize = [512, 512];
     this._lastGlyphBytes = null;
@@ -187,9 +189,12 @@ export class BurinWebGL2Island {
     this._onContextLost = (ev) => {
       ev.preventDefault?.();
       this.contextLost = true;
+      this._glResourcesAllocated = false;
     };
     this._onContextRestored = () => {
       this.contextLost = false;
+      this._restorePending = false;
+      if (this.destroyed || this.suspended || !this.gl) return;
       this._initGlResources();
       if (this._lastGlyphBytes) {
         this.uploadGlyphAtlasR8(this.glyphSize[0], this.glyphSize[1], this._lastGlyphBytes);
@@ -252,6 +257,7 @@ export class BurinWebGL2Island {
   }
 
   suspend(opts = {}) {
+    if (this.destroyed) return false;
     if (this.suspended) return true;
     this.suspended = true;
     this._releaseGlResources();
@@ -268,14 +274,19 @@ export class BurinWebGL2Island {
   }
 
   resume() {
+    if (this.destroyed || !this.gl) return false;
     if (!this.suspended && this._glResourcesAllocated && !this.contextLost) return true;
     this.suspended = false;
     if (this._lostViaExtension && this._loseContextExt && typeof this._loseContextExt.restoreContext === "function") {
       this._lostViaExtension = false;
-      this.contextLost = false;
+      this._restorePending = true;
       this._loseContextExt.restoreContext();
     }
-    if (!this.contextLost && !this._glResourcesAllocated && this.gl) {
+    const glLost = this.contextLost || (typeof this.gl.isContextLost === "function" && this.gl.isContextLost());
+    if (glLost || this._restorePending) {
+      return false;
+    }
+    if (!this._glResourcesAllocated) {
       this._initGlResources();
       if (this._lastGlyphBytes) {
         this.uploadGlyphAtlasR8(this.glyphSize[0], this.glyphSize[1], this._lastGlyphBytes);
@@ -284,7 +295,7 @@ export class BurinWebGL2Island {
         this.uploadImageAtlasRgba(this.imageSize[0], this.imageSize[1], this._lastImageBytes);
       }
     }
-    return !this.contextLost;
+    return true;
   }
 
   _compileProgram(gl, vsSrc, fsSrc) {
@@ -403,12 +414,15 @@ export class BurinWebGL2Island {
   }
 
   destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
     if (typeof this.canvas?.removeEventListener === "function") {
       this.canvas.removeEventListener("webglcontextlost", this._onContextLost);
       this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored);
     }
     this._releaseGlResources();
     this.suspended = true;
+    this.gl = null;
   }
 }
 
@@ -1066,10 +1080,29 @@ export const GLB_VERSION_2 = 2;
 export const GLB_CHUNK_JSON = 0x4E4F534A; // "JSON"
 export const GLB_CHUNK_BIN = 0x004E4942; // "BIN\0"
 
+const GLB_COMPONENT_BYTES = {
+  5120: 1, // BYTE
+  5121: 1, // UNSIGNED_BYTE
+  5122: 2, // SHORT
+  5123: 2, // UNSIGNED_SHORT
+  5125: 4, // UNSIGNED_INT
+  5126: 4, // FLOAT
+};
+
+const GLB_TYPE_COMPONENTS = {
+  SCALAR: 1,
+  VEC2: 2,
+  VEC3: 3,
+  VEC4: 4,
+  MAT2: 4,
+  MAT3: 9,
+  MAT4: 16,
+};
+
 /**
  * Validates and parses a binary glTF 2.0 (`.glb`) container without `eval` or unbounded allocations.
- * Enforces header magic (`0x46546C67`), version (`2`), chunk alignment, `bufferView` byte bounds,
- * and maximum vertex/byte budgets before returning the parsed JSON metadata and binary payload slice.
+ * Enforces header magic (`0x46546C67`), version (`2`), chunk alignment, optional extension chunks,
+ * `bufferView` / `accessor` byte bounds, mesh primitive references, and maximum vertex/byte budgets.
  */
 export function parseGlbContainer(input, options = {}) {
   const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0
@@ -1125,40 +1158,88 @@ export function parseGlbContainer(input, options = {}) {
   } catch (_) {
     throw new Error("ERR_GLB_MALFORMED_JSON");
   }
-  if (!json || typeof json !== "object" || !json.asset || json.asset.version !== "2.0") {
+  if (!json || typeof json !== "object" || Array.isArray(json) || !json.asset || json.asset.version !== "2.0") {
     throw new Error("ERR_GLB_INVALID_ASSET_HEADER");
   }
 
+  // Remaining chunks: optional BIN chunk (must be chunk 1 if present per glTF 2.0) + skip unknown extension chunks.
   let binChunk = new Uint8Array(0);
+  let hasBinChunk = false;
   let offset = 20 + c0Len;
-  if (offset < totalLength) {
+  let chunkIndex = 1;
+  while (offset < totalLength) {
     if (offset + 8 > totalLength) {
-      throw new Error("ERR_GLB_TRUNCATED_BIN_HEADER");
+      throw new Error("ERR_GLB_TRUNCATED_CHUNK_HEADER");
     }
-    const c1Len = dv.getUint32(offset, true);
-    const c1Type = dv.getUint32(offset + 4, true);
-    if (c1Type !== GLB_CHUNK_BIN || (c1Len & 3) !== 0 || offset + 8 + c1Len > totalLength) {
-      throw new Error("ERR_GLB_INVALID_BIN_CHUNK");
+    const cLen = dv.getUint32(offset, true);
+    const cType = dv.getUint32(offset + 4, true);
+    if ((cLen & 3) !== 0 || offset + 8 + cLen > totalLength) {
+      throw new Error("ERR_GLB_INVALID_CHUNK_BOUNDS");
     }
-    binChunk = bytes.subarray(offset + 8, offset + 8 + c1Len);
-    offset += 8 + c1Len;
+    if (cType === GLB_CHUNK_BIN) {
+      if (chunkIndex !== 1 || hasBinChunk) {
+        throw new Error("ERR_GLB_INVALID_BIN_CHUNK");
+      }
+      binChunk = bytes.subarray(offset + 8, offset + 8 + cLen);
+      hasBinChunk = true;
+    }
+    offset += 8 + cLen;
+    chunkIndex += 1;
   }
-  if (offset !== totalLength) {
-    throw new Error("ERR_GLB_TRAILING_CHUNKS");
+
+  const buffers = Array.isArray(json.buffers) ? json.buffers : [];
+  if (json.buffers !== undefined && !Array.isArray(json.buffers)) {
+    throw new Error("ERR_GLB_INVALID_BUFFERS");
+  }
+  for (let i = 0; i < buffers.length; i++) {
+    const buf = buffers[i];
+    if (!buf || typeof buf !== "object" || !Number.isInteger(buf.byteLength) || buf.byteLength < 0) {
+      throw new Error("ERR_GLB_INVALID_BUFFER");
+    }
+    if (i === 0 && buf.uri === undefined && buf.byteLength > binChunk.byteLength) {
+      throw new Error("ERR_GLB_BUFFER_OUT_OF_BOUNDS");
+    }
   }
 
   const bufferViews = Array.isArray(json.bufferViews) ? json.bufferViews : [];
+  if (json.bufferViews !== undefined && !Array.isArray(json.bufferViews)) {
+    throw new Error("ERR_GLB_INVALID_BUFFERVIEW");
+  }
   for (let i = 0; i < bufferViews.length; i++) {
     const bv = bufferViews[i];
     if (!bv || typeof bv !== "object") throw new Error("ERR_GLB_INVALID_BUFFERVIEW");
-    const byteOffset = Number.isInteger(bv.byteOffset) && bv.byteOffset >= 0 ? bv.byteOffset : 0;
-    const byteLength = Number.isInteger(bv.byteLength) && bv.byteLength >= 0 ? bv.byteLength : -1;
-    if (byteLength < 0 || byteOffset + byteLength > binChunk.byteLength) {
+    if (bv.buffer !== undefined) {
+      if (!Number.isInteger(bv.buffer) || bv.buffer < 0 || (buffers.length > 0 && bv.buffer >= buffers.length)) {
+        throw new Error("ERR_GLB_INVALID_BUFFER_INDEX");
+      }
+    }
+    let byteOffset = 0;
+    if (bv.byteOffset !== undefined) {
+      if (!Number.isInteger(bv.byteOffset) || bv.byteOffset < 0) {
+        throw new Error("ERR_GLB_INVALID_BUFFERVIEW_OFFSET");
+      }
+      byteOffset = bv.byteOffset;
+    }
+    if (!Number.isInteger(bv.byteLength) || bv.byteLength < 0) {
+      throw new Error("ERR_GLB_INVALID_BUFFERVIEW");
+    }
+    if (bv.byteStride !== undefined) {
+      if (!Number.isInteger(bv.byteStride) || bv.byteStride < 4 || bv.byteStride > 252 || (bv.byteStride & 3) !== 0) {
+        throw new Error("ERR_GLB_INVALID_BYTESTRIDE");
+      }
+    }
+    const backingLen = (bv.buffer === undefined || bv.buffer === 0)
+      ? binChunk.byteLength
+      : (buffers[bv.buffer]?.byteLength ?? 0);
+    if (byteOffset + bv.byteLength > backingLen) {
       throw new Error("ERR_GLB_BUFFERVIEW_OUT_OF_BOUNDS");
     }
   }
 
   const accessors = Array.isArray(json.accessors) ? json.accessors : [];
+  if (json.accessors !== undefined && !Array.isArray(json.accessors)) {
+    throw new Error("ERR_GLB_INVALID_ACCESSOR");
+  }
   let totalAccessorCount = 0;
   for (let i = 0; i < accessors.length; i++) {
     const acc = accessors[i];
@@ -1167,9 +1248,31 @@ export function parseGlbContainer(input, options = {}) {
     if (count < 0 || count > maxVertices) {
       throw new Error("ERR_GLB_ACCESSOR_COUNT_EXCEEDED");
     }
+    let accByteOffset = 0;
+    if (acc.byteOffset !== undefined) {
+      if (!Number.isInteger(acc.byteOffset) || acc.byteOffset < 0) {
+        throw new Error("ERR_GLB_INVALID_ACCESSOR_OFFSET");
+      }
+      accByteOffset = acc.byteOffset;
+    }
     if (acc.bufferView !== undefined) {
       if (!Number.isInteger(acc.bufferView) || acc.bufferView < 0 || acc.bufferView >= bufferViews.length) {
         throw new Error("ERR_GLB_ACCESSOR_BUFFERVIEW_INDEX");
+      }
+      const bv = bufferViews[acc.bufferView];
+      const compSize = acc.componentType !== undefined ? (GLB_COMPONENT_BYTES[acc.componentType] || 0) : 4;
+      const numComps = acc.type !== undefined ? (GLB_TYPE_COMPONENTS[acc.type] || 0) : 1;
+      if (compSize === 0 || numComps === 0) {
+        throw new Error("ERR_GLB_INVALID_ACCESSOR_TYPE");
+      }
+      const elemSize = compSize * numComps;
+      const stride = bv.byteStride !== undefined ? bv.byteStride : elemSize;
+      if (stride < elemSize) {
+        throw new Error("ERR_GLB_INVALID_BYTESTRIDE");
+      }
+      const span = count > 0 ? ((count - 1) * stride + elemSize) : 0;
+      if (accByteOffset + span > bv.byteLength) {
+        throw new Error("ERR_GLB_ACCESSOR_OUT_OF_BOUNDS");
       }
     }
     totalAccessorCount += count;
@@ -1179,10 +1282,33 @@ export function parseGlbContainer(input, options = {}) {
   }
 
   const meshes = Array.isArray(json.meshes) ? json.meshes : [];
+  if (json.meshes !== undefined && !Array.isArray(json.meshes)) {
+    throw new Error("ERR_GLB_INVALID_MESHES");
+  }
   let totalPrimitives = 0;
   for (const m of meshes) {
-    if (m && Array.isArray(m.primitives)) {
-      totalPrimitives += m.primitives.length;
+    if (!m || typeof m !== "object") throw new Error("ERR_GLB_INVALID_MESH");
+    if (m.primitives !== undefined) {
+      if (!Array.isArray(m.primitives)) throw new Error("ERR_GLB_INVALID_PRIMITIVES");
+      for (const prim of m.primitives) {
+        if (!prim || typeof prim !== "object") throw new Error("ERR_GLB_INVALID_PRIMITIVE");
+        if (prim.indices !== undefined) {
+          if (!Number.isInteger(prim.indices) || prim.indices < 0 || prim.indices >= accessors.length) {
+            throw new Error("ERR_GLB_INVALID_PRIMITIVE_INDICES");
+          }
+        }
+        if (prim.attributes !== undefined) {
+          if (!prim.attributes || typeof prim.attributes !== "object" || Array.isArray(prim.attributes)) {
+            throw new Error("ERR_GLB_INVALID_PRIMITIVE_ATTRIBUTES");
+          }
+          for (const accIdx of Object.values(prim.attributes)) {
+            if (!Number.isInteger(accIdx) || accIdx < 0 || accIdx >= accessors.length) {
+              throw new Error("ERR_GLB_INVALID_PRIMITIVE_ATTRIBUTE");
+            }
+          }
+        }
+        totalPrimitives += 1;
+      }
     }
   }
 
@@ -1215,9 +1341,19 @@ export function buildGlbContainer(jsonObj, binBytes = new Uint8Array(0)) {
   const jsonPad = (4 - (rawJson.byteLength & 3)) & 3;
   const jsonChunkLen = rawJson.byteLength + jsonPad;
 
-  const rawBin = binBytes instanceof Uint8Array
-    ? binBytes
-    : (binBytes instanceof ArrayBuffer ? new Uint8Array(binBytes) : new Uint8Array(0));
+  let rawBin = new Uint8Array(0);
+  if (binBytes === undefined || binBytes === null) {
+    rawBin = new Uint8Array(0);
+  } else if (binBytes instanceof Uint8Array) {
+    rawBin = binBytes;
+  } else if (binBytes instanceof ArrayBuffer) {
+    rawBin = new Uint8Array(binBytes);
+  } else if (ArrayBuffer.isView(binBytes)) {
+    rawBin = new Uint8Array(binBytes.buffer, binBytes.byteOffset, binBytes.byteLength);
+  } else {
+    throw new Error("ERR_GLB_INVALID_BIN_INPUT");
+  }
+
   const hasBin = rawBin.byteLength > 0;
   const binPad = (4 - (rawBin.byteLength & 3)) & 3;
   const binChunkLen = hasBin ? (rawBin.byteLength + binPad) : 0;
@@ -1249,25 +1385,15 @@ export function buildGlbContainer(jsonObj, binBytes = new Uint8Array(0)) {
 /**
  * Capability-leased binary asset broker, `.glb` rig validator, and WebGL2 surface lifecycle manager
  * for sandboxed (`sandbox="allow-scripts"`) surfaces.
- *
- * Implements a capability-leased handle + transferable ArrayBuffer hybrid architecture:
- *   1. Host-Leased Handle Mode (`surface:lease_req` -> `host:lease_res` & `surface:scene_pose` -> `host:frame_ack`):
- *      Sandboxed surfaces lease opaque `leaseId` handles backed by pre-validated host `.glb`/media assets and
- *      send lightweight declarative camera/pose frames to the host's pooled WebGL2 compositor with zero raw
- *      bytes crossing the sandbox boundary and zero iframe-owned WebGL2 contexts.
- *   2. Transferable `ArrayBuffer` Escape Hatch (`surface:asset_req` -> `host:asset_res`):
- *      Custom-shader surfaces that require raw bytes receive an isolated, transferable `ArrayBuffer` slice via
- *      `postMessage(msg, [buffer])` gated by per-surface `allowedAssets` capability checks.
- *   3. WebGL2 Context Budget & `host:suspend` / `host:resume` Lifecycle:
- *      Caps concurrent active WebGL2 surfaces to `maxActiveWebGL2Contexts` (default `2`), automatically
- *      suspending the least-recently-active background surface(s) (`host:suspend` + `island.suspend()`)
- *      and evicting non-cooperative untrusted surfaces past `evictionTimeoutMs`.
  */
 export class BurinSurfaceAssetLeaseHost {
   constructor(options = {}) {
     this.maxActiveWebGL2Contexts = Number.isInteger(options.maxActiveWebGL2Contexts) && options.maxActiveWebGL2Contexts > 0
       ? options.maxActiveWebGL2Contexts
       : 2;
+    this.maxLeasesPerSurface = Number.isInteger(options.maxLeasesPerSurface) && options.maxLeasesPerSurface > 0
+      ? options.maxLeasesPerSurface
+      : 64;
     this.maxSingleAssetBytes = Number.isFinite(options.maxSingleAssetBytes) && options.maxSingleAssetBytes > 0
       ? options.maxSingleAssetBytes
       : 64 * 1024 * 1024;
@@ -1294,24 +1420,29 @@ export class BurinSurfaceAssetLeaseHost {
       throw new Error("ERR_INVALID_ASSET_ID");
     }
     const raw = spec.bytes;
+    let srcByteLength = -1;
+    if (raw instanceof Uint8Array || raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+      srcByteLength = raw.byteLength;
+    } else {
+      throw new Error("ERR_INVALID_ASSET_BYTES");
+    }
+
+    if (srcByteLength > this.maxSingleAssetBytes) {
+      throw new Error("ERR_ASSET_TOO_LARGE");
+    }
+    const prev = this.assets.get(assetId);
+    const prevBytes = prev ? prev.bytes.byteLength : 0;
+    if (this.totalAssetBytes - prevBytes + srcByteLength > this.maxTotalAssetBytes) {
+      throw new Error("ERR_ASSET_BUDGET_EXCEEDED");
+    }
+
     let view = null;
     if (raw instanceof Uint8Array) {
       view = raw.slice();
     } else if (raw instanceof ArrayBuffer) {
       view = new Uint8Array(raw.slice(0));
-    } else if (ArrayBuffer.isView(raw)) {
-      view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
     } else {
-      throw new Error("ERR_INVALID_ASSET_BYTES");
-    }
-
-    if (view.byteLength > this.maxSingleAssetBytes) {
-      throw new Error("ERR_ASSET_TOO_LARGE");
-    }
-    const prev = this.assets.get(assetId);
-    const prevBytes = prev ? prev.bytes.byteLength : 0;
-    if (this.totalAssetBytes - prevBytes + view.byteLength > this.maxTotalAssetBytes) {
-      throw new Error("ERR_ASSET_BUDGET_EXCEEDED");
+      view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice();
     }
 
     const mimeType = typeof spec.mimeType === "string" && spec.mimeType.length > 0
@@ -1382,14 +1513,14 @@ export class BurinSurfaceAssetLeaseHost {
       suspended: Boolean(config.initiallySuspended),
       evicted: false,
       lastActiveTick: this._touchSeq++,
+      releaseContextOnSuspend: Boolean(config.releaseContextOnSuspend),
       _evictTimer: null,
       _onMessage: null,
     };
 
     if (record.suspended && record.island && typeof record.island.suspend === "function") {
-      record.island.suspend({ releaseContext: Boolean(config.releaseContextOnSuspend) });
+      record.island.suspend({ releaseContext: record.releaseContextOnSuspend });
     }
-    record.releaseContextOnSuspend = Boolean(config.releaseContextOnSuspend);
 
     if (target && typeof target.addEventListener === "function") {
       record._onMessage = (ev) => {
@@ -1490,6 +1621,7 @@ export class BurinSurfaceAssetLeaseHost {
         rec._evictTimer = null;
         if (rec.suspended && !rec.evicted) {
           rec.evicted = true;
+          this.detachSurface(rec.surfaceId);
           this.onEvictSurface?.(rec.surfaceId, "suspend_ack_timeout");
         }
       }, this.evictionTimeoutMs);
@@ -1510,8 +1642,14 @@ export class BurinSurfaceAssetLeaseHost {
     if (rec.usesWebGL2) {
       this._enforceContextBudget(rec.surfaceId);
     }
+    let islandResumed = true;
     if (rec.island && typeof rec.island.resume === "function") {
-      rec.island.resume();
+      try {
+        islandResumed = Boolean(rec.island.resume());
+      } catch (_) {
+        rec.suspended = true;
+        return false;
+      }
     }
     if (wasSuspended) {
       const activeContexts = this.activeWebGL2ContextCount();
@@ -1520,6 +1658,7 @@ export class BurinSurfaceAssetLeaseHost {
         surfaceId: rec.surfaceId,
         activeContexts,
         maxContexts: this.maxActiveWebGL2Contexts,
+        contextPendingRestore: !islandResumed,
       };
       this._postToSurface(rec, msg);
       this.onLifecycleChange?.(rec.surfaceId, "resumed", "activate", activeContexts);
@@ -1531,13 +1670,38 @@ export class BurinSurfaceAssetLeaseHost {
     return this.resumeSurface(surfaceId);
   }
 
+  _countSurfaceLeases(surfaceId) {
+    let count = 0;
+    for (const lease of this.leases.values()) {
+      if (lease.surfaceId === surfaceId) count += 1;
+    }
+    return count;
+  }
+
+  _findSurfaceLease(surfaceId, assetId) {
+    for (const lease of this.leases.values()) {
+      if (lease.surfaceId === surfaceId && lease.assetId === assetId) return lease;
+    }
+    return null;
+  }
+
   handleSurfaceMessage(boundSurfaceId, msg) {
     const rec = this.surfaces.get(boundSurfaceId);
     if (!rec || rec.evicted || !msg || typeof msg !== "object") return null;
 
+    const replyTypeFor = {
+      "surface:lease_req": "host:lease_res",
+      "surface:lease_release": "host:lease_released",
+      "surface:scene_pose": "host:frame_ack",
+      "surface:asset_req": "host:asset_res",
+      "surface:suspend_ack": "host:suspend_ack_ok",
+    };
+    const knownReplyType = replyTypeFor[msg.type];
+    if (!knownReplyType) return null;
+
     if (msg.surfaceId !== undefined && msg.surfaceId !== boundSurfaceId) {
       const errMsg = {
-        type: msg.type === "surface:lease_req" ? "host:lease_res" : "host:asset_res",
+        type: knownReplyType,
         reqId: msg.reqId ?? null,
         surfaceId: boundSurfaceId,
         assetId: msg.assetId ?? null,
@@ -1554,11 +1718,23 @@ export class BurinSurfaceAssetLeaseHost {
           clearTimeout(rec._evictTimer);
           rec._evictTimer = null;
         }
-        return { type: "host:suspend_ack_ok", surfaceId: boundSurfaceId };
+        return { type: "host:suspend_ack_ok", surfaceId: boundSurfaceId, ok: true };
       }
 
       case "surface:lease_req": {
         const assetId = typeof msg.assetId === "string" ? msg.assetId : "";
+        if (rec.suspended) {
+          const res = {
+            type: "host:lease_res",
+            reqId: msg.reqId ?? null,
+            surfaceId: boundSurfaceId,
+            assetId,
+            ok: false,
+            error: "ERR_SURFACE_SUSPENDED",
+          };
+          this._postToSurface(rec, res);
+          return res;
+        }
         if (!rec.allowedAssets.has(assetId)) {
           const res = {
             type: "host:lease_res",
@@ -1584,12 +1760,28 @@ export class BurinSurfaceAssetLeaseHost {
           this._postToSurface(rec, res);
           return res;
         }
-        const leaseId = this._leaseSeq++;
-        this.leases.set(leaseId, {
-          leaseId,
-          surfaceId: boundSurfaceId,
-          assetId,
-        });
+        const existing = this._findSurfaceLease(boundSurfaceId, assetId);
+        let leaseId = existing ? existing.leaseId : 0;
+        if (!existing) {
+          if (this._countSurfaceLeases(boundSurfaceId) >= this.maxLeasesPerSurface) {
+            const res = {
+              type: "host:lease_res",
+              reqId: msg.reqId ?? null,
+              surfaceId: boundSurfaceId,
+              assetId,
+              ok: false,
+              error: "ERR_LEASE_LIMIT_EXCEEDED",
+            };
+            this._postToSurface(rec, res);
+            return res;
+          }
+          leaseId = this._leaseSeq++;
+          this.leases.set(leaseId, {
+            leaseId,
+            surfaceId: boundSurfaceId,
+            assetId,
+          });
+        }
         const res = {
           type: "host:lease_res",
           reqId: msg.reqId ?? null,
@@ -1600,6 +1792,32 @@ export class BurinSurfaceAssetLeaseHost {
           mimeType: asset.mimeType,
           byteLength: asset.bytes.byteLength,
           glbSummary: asset.glbSummary,
+        };
+        this._postToSurface(rec, res);
+        return res;
+      }
+
+      case "surface:lease_release": {
+        const lease = this.leases.get(msg.leaseId);
+        if (!lease || lease.surfaceId !== boundSurfaceId) {
+          const res = {
+            type: "host:lease_released",
+            reqId: msg.reqId ?? null,
+            surfaceId: boundSurfaceId,
+            leaseId: msg.leaseId ?? null,
+            ok: false,
+            error: "ERR_INVALID_LEASE",
+          };
+          this._postToSurface(rec, res);
+          return res;
+        }
+        this.leases.delete(lease.leaseId);
+        const res = {
+          type: "host:lease_released",
+          reqId: msg.reqId ?? null,
+          surfaceId: boundSurfaceId,
+          leaseId: lease.leaseId,
+          ok: true,
         };
         this._postToSurface(rec, res);
         return res;
@@ -1630,12 +1848,15 @@ export class BurinSurfaceAssetLeaseHost {
           return res;
         }
         const asset = this.assets.get(lease.assetId) || null;
+        const safeCamera = (msg.camera !== null && typeof msg.camera === "object" && !Array.isArray(msg.camera))
+          ? msg.camera
+          : null;
         this.onScenePose?.({
           surfaceId: boundSurfaceId,
           leaseId: lease.leaseId,
           assetId: lease.assetId,
           glbSummary: asset ? asset.glbSummary : null,
-          camera: msg.camera || null,
+          camera: safeCamera,
           animationTime: Number.isFinite(msg.animationTime) ? msg.animationTime : 0,
         });
         const res = {
@@ -1651,6 +1872,18 @@ export class BurinSurfaceAssetLeaseHost {
 
       case "surface:asset_req": {
         const assetId = typeof msg.assetId === "string" ? msg.assetId : "";
+        if (rec.suspended) {
+          const res = {
+            type: "host:asset_res",
+            reqId: msg.reqId ?? null,
+            surfaceId: boundSurfaceId,
+            assetId,
+            ok: false,
+            error: "ERR_SURFACE_SUSPENDED",
+          };
+          this._postToSurface(rec, res);
+          return res;
+        }
         if (!rec.allowedAssets.has(assetId)) {
           const res = {
             type: "host:asset_res",
@@ -1676,8 +1909,6 @@ export class BurinSurfaceAssetLeaseHost {
           this._postToSurface(rec, res);
           return res;
         }
-        // Slice an isolated ArrayBuffer copy for transfer so an untrusted sandboxed iframe
-        // receives a zero-base64 transferred ArrayBuffer without mutating the host master cache.
         const transferredBuffer = asset.bytes.buffer.slice(
           asset.bytes.byteOffset,
           asset.bytes.byteOffset + asset.bytes.byteLength,
