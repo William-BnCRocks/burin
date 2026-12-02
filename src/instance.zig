@@ -10,6 +10,7 @@ pub const Kind = enum(u32) {
     segment = 4,
     arc = 5,
     image = 6,
+    bezier_glyph = 7,
 };
 
 /// 128-byte fixed-layout draw record shared verbatim between the deterministic CPU
@@ -78,7 +79,7 @@ pub const Instance = extern struct {
         if (!std.math.isFinite(self.shadow_offset_x)) return false;
         if (!std.math.isFinite(self.shadow_offset_y)) return false;
         const k = std.enums.fromInt(Kind, self.kind) orelse return false;
-        if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow or k == .image) {
+        if (k == .rect or k == .backdrop_blur or k == .glyph or k == .glow or k == .image or k == .bezier_glyph) {
             if (self.rect[2] < 0.0 or self.rect[3] < 0.0) return false;
         }
         return true;

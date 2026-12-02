@@ -56,8 +56,6 @@ const KIND_BEZIER_GLYPH: u32 = 7u;
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
 const FLAG_SPECULAR_RIM: u32 = 4u;
-// GPU hosts bind an additive blend state (SRC_ALPHA, ONE) for FLAG_ADDITIVE glow instances.
-const FLAG_ADDITIVE: u32 = 8u;
 const NUM_BANDS: u32 = 8u;
 
 struct VsOut {
@@ -218,6 +216,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_IMAGE) {
+        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
         let half_ext = inst.rect.zw * 0.5;
         let center = inst.rect.xy + half_ext;
         let r = clamp(inst.shadow_offset_x, 0.0, min(half_ext.x, half_ext.y));
@@ -240,6 +239,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_BEZIER_GLYPH) {
+        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
         let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         let em_bounds = inst.radii;
         let em_pos = vec2<f32>(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));

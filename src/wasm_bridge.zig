@@ -419,7 +419,7 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
                 var shifted = cpu_raster.scaleInstanceForFb(&inst, self.scale_factor);
                 const k = std.enums.fromInt(instance.Kind, shifted.kind) orelse continue;
                 switch (k) {
-                    .rect, .glyph, .backdrop_blur, .glow, .image => {
+                    .rect, .glyph, .backdrop_blur, .glow, .image, .bezier_glyph => {
                         shifted.rect[0] -= tx_f;
                         shifted.rect[1] -= ty_f;
                         const pad = shifted.shadow_blur * 2.5 + @max(@abs(shifted.shadow_offset_x), @abs(shifted.shadow_offset_y)) + shifted.border_width + 4.0;

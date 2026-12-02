@@ -181,15 +181,16 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
             .kind = @backingInt(instance.Kind.rect),
             .flags = instance.Instance.FLAG_GRADIENT | instance.Instance.FLAG_SPECULAR_RIM,
         },
-        // 3. Radial arc with halo glow.
+        // 3. Radial arc with halo glow (with FLAG_ADDITIVE set).
         .{
             .rect = .{ 24, 48, 10, 3.0 },
             .radii = .{ 0.2, 4.2, 4.0, 0.0 },
             .fill_rgba = .{ 0.20, 0.90, 0.62, 1.0 },
             .shadow_rgba = .{ 0.20, 0.90, 0.62, 0.45 },
             .kind = @backingInt(instance.Kind.arc),
+            .flags = instance.Instance.FLAG_ADDITIVE,
         },
-        // 4. Line segment with glow.
+        // 4. Line segment with glow (with FLAG_ADDITIVE set).
         .{
             .rect = .{ 44, 54, 68, 38 },
             .fill_rgba = .{ 0.98, 0.78, 0.24, 1.0 },
@@ -197,6 +198,7 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
             .border_width = 2.5,
             .shadow_blur = 3.0,
             .kind = @backingInt(instance.Kind.segment),
+            .flags = instance.Instance.FLAG_ADDITIVE,
         },
         // 5. Rounded RGBA8 image with border.
         .{
@@ -248,6 +250,13 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
             .clip_rect = .{ 4.0, 4.0, 0.0, 10.0 },
             .kind = @backingInt(instance.Kind.rect),
             .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+        // 10. Zero-size image rect must discard all pixels.
+        .{
+            .rect = .{ 10.5, 10.5, 0.0, 0.0 },
+            .radii = .{ 0.0, 0.0, 4.0, 4.0 },
+            .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+            .kind = @backingInt(instance.Kind.image),
         },
     };
 
