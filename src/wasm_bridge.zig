@@ -25,7 +25,6 @@ const input_mod = @import("input.zig");
 const a11y_mod = @import("a11y.zig");
 const layout_mod = @import("layout.zig");
 const dom_patch = @import("etch_dom_patch.zig");
-const etch_mod = @import("etch.zig");
 
 pub const PointerButton = enum(u8) {
     left = 0,
@@ -106,6 +105,11 @@ fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
 fn isBareResyncPatch(p: *const dom_patch.DomPatch) bool {
     return p.op == @backingInt(dom_patch.PatchOp.resync) and
         (p.flags & (dom_patch.DomPatch.FLAG_RESYNC_BEGIN | dom_patch.DomPatch.FLAG_RESYNC_END)) == 0;
+}
+
+fn isRoutePatch(p: *const dom_patch.DomPatch) bool {
+    return p.op == @backingInt(dom_patch.PatchOp.push_route) or
+        p.op == @backingInt(dom_patch.PatchOp.replace_route);
 }
 
 /// Zero-copy texture upload descriptor for WebGL2 `gl.texSubImage2D` / WebGPU `queue.writeTexture`.
@@ -439,12 +443,16 @@ pub fn WasmDomBridge(comptime patch_capacity: usize) type {
             var written: usize = 0;
             var hit_bare_resync = false;
             while (written + 128 <= out_buf.len) {
+                if (hit_bare_resync) {
+                    if (ring.count == 0) break;
+                    const next_p = &ring.items[ring.head];
+                    if (!isRoutePatch(next_p)) break;
+                }
                 const p = ring.pop() orelse break;
                 @memcpy(out_buf[written .. written + 128], p.asBytes());
                 written += 128;
                 if (isBareResyncPatch(&p)) {
                     hit_bare_resync = true;
-                    break;
                 }
             }
             if (preserve_overflow and was_overflowed) {
@@ -459,8 +467,8 @@ pub fn WasmDomBridge(comptime patch_capacity: usize) type {
         }
 
         /// Drains queued patches into `self.wire_buf` and returns the byte count (a multiple of 128).
-        /// Stops the batch immediately at a bare `OP_RESYNC` marker so any subsequent updates wait
-        /// for the next `drain()` call after the host processes the resync.
+        /// Stops the batch after a bare `OP_RESYNC` marker (plus any preserved route patches immediately
+        /// following it) so subsequent DOM mutations wait for the next `drain()` call after resync.
         pub fn drain(self: *Self) u32 {
             const res = drainRingStopAtBareResync(&self.patches, &self.wire_buf, false);
             self.last_drained_bytes = @intCast(res.written);
@@ -472,8 +480,8 @@ pub fn WasmDomBridge(comptime patch_capacity: usize) type {
         /// Drains an external `DomPatchRing` (such as `comp.dom_patches`) followed by any locally
         /// queued patches in `self.patches` into `self.wire_buf`, returning the total byte count.
         ///
-        /// - Preserves `external_ring.overflowed` and stops the batch immediately when `external_ring`
-        ///   emits a bare `OP_RESYNC` marker (leaving queued local patches intact for delivery after resync).
+        /// - Preserves `external_ring.overflowed` and stops the batch when `external_ring` emits a bare
+        ///   `OP_RESYNC` marker (leaving queued local patches intact for delivery after resync).
         /// - If a prior `drainFromRing` left older local patches pending in `self.patches` after filling
         ///   `self.wire_buf`, drains those older local patches before newer patches from `external_ring`.
         pub fn drainFromRing(self: *Self, external_ring: anytype) u32 {
@@ -996,7 +1004,7 @@ test "wasm_bridge rejects non-finite scroll inputs, keeps onKey state-only, supp
 }
 
 test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 128 bytes, trims incomplete UTF-8 tails, and preserves updates across resync" {
-    var dom_bridge: WasmDomBridge(256) = .{};
+    var dom_bridge: WasmDomBridge(16) = .{};
     dom_bridge.reset();
     try std.testing.expectEqual(@as(usize, 7), MAX_COMMAND_INLINE_LABEL);
     try std.testing.expectEqual(@as(usize, 92), MAX_DOM_PATCH_TEXT);
@@ -1041,7 +1049,7 @@ test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 1
     try std.testing.expectEqual(@as(usize, 91), dom_bridge.inputScratchSlice(92).len);
 
     // Overflow & bare OP_RESYNC handling: route enqueued on full ring returns .queued_with_resync,
-    // and drain() stops at bare OP_RESYNC so a subsequent setText waits for the following drain().
+    // and drain() stops after the resync + retained route so a subsequent setText waits for the following drain().
     var small_bridge: WasmDomBridge(8) = .{};
     small_bridge.reset();
     var idx: u32 = 0;
@@ -1051,7 +1059,7 @@ test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 1
     try std.testing.expectEqual(RouteEnqueueStatus.queued_with_resync, small_bridge.pushRoute(1, "/overflow-route"));
     try std.testing.expect(small_bridge.setText(42, 1, .heading, "Post-Resync Heading"));
     const first_batch = small_bridge.drain();
-    // Batch contains the preserved /overflow-route patch + bare OP_RESYNC (2 * 128 bytes) and stops there.
+    // Batch contains bare OP_RESYNC + preserved /overflow-route patch (2 * 128 bytes) and stops before setText.
     try std.testing.expectEqual(@as(u32, 2 * 128), first_batch);
     try std.testing.expect(small_bridge.lastDrainNeedsResync());
     try std.testing.expect(small_bridge.hasLocalPending());
@@ -1061,7 +1069,7 @@ test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 1
     try std.testing.expect(!small_bridge.hasLocalPending());
 
     // drainFromRing preserves local patches when external ring has a bare OP_RESYNC (e.g. after seekToCommand).
-    var ext_ring: dom_patch.DomPatchRing(256) = .{};
+    var ext_ring: dom_patch.DomPatchRing(16) = .{};
     ext_ring.markResync();
     try std.testing.expect(dom_bridge.setText(77, 1, .heading, "Preserved Across External Resync"));
     const ext_resync_bytes = dom_bridge.drainFromRing(&ext_ring);
@@ -1074,7 +1082,6 @@ test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 1
     try std.testing.expectEqual(@as(u32, 128), post_resync_bytes);
     try std.testing.expect(!dom_bridge.lastDrainNeedsResync());
     try std.testing.expect(!dom_bridge.hasLocalPending());
-    _ = etch_mod;
 }
 
 test "arc stroke and halo glow pixel parity at (50,32) and (54,32)" {
