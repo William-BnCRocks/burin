@@ -30,7 +30,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmd, int nShow) {
         0xFF141210U,
         0xCC16120EU,
         16U,
-        NULL
+        NULL,
+        0,
+        BURIN_ANCHOR_DEFAULT,
+        0U
     };
     return burin_win32_run(&cfg, NULL);
 }
