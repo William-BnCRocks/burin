@@ -208,7 +208,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.kind == KIND_GLYPH) {
-        let raw_t = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1e-4, 1e-4));
+        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
+        let raw_t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
         if (raw_t.x < 0.0 || raw_t.y < 0.0 || raw_t.x > 1.0 || raw_t.y > 1.0) { discard; }
         let uv = mix(inst.radii.xy, inst.radii.zw, raw_t) / viewport.atlas_size;
         let cov = textureSampleLevel(glyph_atlas, glyph_sampler, uv, 0.0).r;
@@ -223,7 +224,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         let cov = clamp(0.5 - sd, 0.0, 1.0);
         if (cov <= 0.001) { discard; }
-        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         let tex_dims = vec2<f32>(textureDimensions(image_atlas));
         let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, vec2<f32>(1.0, 1.0));
         let col = textureSampleLevel(image_atlas, glyph_sampler, uv, 0.0) * inst.fill_rgba;

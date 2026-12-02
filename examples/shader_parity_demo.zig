@@ -29,7 +29,11 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--sync")) {
             sync_files = true;
         } else if (std.mem.eql(u8, arg, "--export-dir")) {
-            export_dir = args_it.next() orelse return error.MissingExportDir;
+            const dir = args_it.next() orelse return error.MissingExportDir;
+            if (std.mem.eql(u8, dir, "--sync") or std.mem.eql(u8, dir, "--export-dir")) {
+                return error.MissingExportDir;
+            }
+            export_dir = dir;
         }
     }
 
@@ -54,14 +58,7 @@ pub fn main(init: std.process.Init) !void {
         return error.ShaderOutOfSync;
     }
 
-    if (sync_files) {
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.wgsl", .data = emitted_wgsl });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.metal", .data = emitted_metal });
-        std.debug.print("shader-parity: synced shaders/uber.wgsl ({d} B) and shaders/uber.metal ({d} B)\n", .{
-            emitted_wgsl.len,
-            emitted_metal.len,
-        });
-    } else {
+    if (!sync_files) {
         const disk_wgsl = try std.Io.Dir.cwd().readFileAlloc(io, "shaders/uber.wgsl", alloc, .limited(64 * 1024));
         defer alloc.free(disk_wgsl);
         const disk_metal = try std.Io.Dir.cwd().readFileAlloc(io, "shaders/uber.metal", alloc, .limited(64 * 1024));
@@ -230,4 +227,13 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (!rep.passed) return error.ShaderParityFailed;
+
+    if (sync_files) {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.wgsl", .data = emitted_wgsl });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.metal", .data = emitted_metal });
+        std.debug.print("shader-parity: synced shaders/uber.wgsl ({d} B) and shaders/uber.metal ({d} B)\n", .{
+            emitted_wgsl.len,
+            emitted_metal.len,
+        });
+    }
 }

@@ -394,8 +394,14 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         }
         _emptyCurveBuf = [device newBufferWithLength:64
                                              options:MTLResourceStorageModeShared];
+        if (_emptyCurveBuf && _emptyCurveBuf.contents) {
+            memset(_emptyCurveBuf.contents, 0, 64);
+        }
         _emptyBandBuf = [device newBufferWithLength:256
                                             options:MTLResourceStorageModeShared];
+        if (_emptyBandBuf && _emptyBandBuf.contents) {
+            memset(_emptyBandBuf.contents, 0, 256);
+        }
 
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                       width:512

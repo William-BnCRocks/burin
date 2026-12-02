@@ -86,12 +86,29 @@ pub fn verifyWgslSourceParity(
     max_channel_delta_allowed: u8,
     max_mismatch_ratio: f64,
 ) !ParityReport {
+    const needed_bytes: usize = @as(usize, width) * @as(usize, height) * 4;
+    const ref_len = @max(ref_pixels.len, needed_bytes);
+    const cand_len = @max(cand_pixels.len, needed_bytes);
     if (ref_pixels.len > 0 and cand_pixels.len > 0) {
         const ref_start = @intFromPtr(ref_pixels.ptr);
-        const ref_end = ref_start + ref_pixels.len;
+        const ref_end = ref_start + ref_len;
         const cand_start = @intFromPtr(cand_pixels.ptr);
-        const cand_end = cand_start + cand_pixels.len;
+        const cand_end = cand_start + cand_len;
         if (ref_start < cand_end and cand_start < ref_end) return error.OverlappingBuffers;
+    }
+    if (wgsl_src.len > 0) {
+        const src_start = @intFromPtr(wgsl_src.ptr);
+        const src_end = src_start + wgsl_src.len;
+        if (ref_pixels.len > 0) {
+            const ref_start = @intFromPtr(ref_pixels.ptr);
+            const ref_end = ref_start + ref_len;
+            if (src_start < ref_end and ref_start < src_end) return error.OverlappingBuffers;
+        }
+        if (cand_pixels.len > 0) {
+            const cand_start = @intFromPtr(cand_pixels.ptr);
+            const cand_end = cand_start + cand_len;
+            if (src_start < cand_end and cand_start < src_end) return error.OverlappingBuffers;
+        }
     }
     try prog.parseInto(wgsl_src);
     var ref_fb = cpu_raster.Framebuffer.init(width, height, ref_pixels);

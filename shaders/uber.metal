@@ -223,7 +223,8 @@ fragment float4 fs_main(
     }
 
     if (inst.kind == KIND_GLYPH) {
-        float2 raw_t = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1e-4f));
+        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) { discard_fragment(); }
+        float2 raw_t = (in.pixel_pos - inst.rect.xy) / inst.rect.zw;
         if (raw_t.x < 0.0f || raw_t.y < 0.0f || raw_t.x > 1.0f || raw_t.y > 1.0f) { discard_fragment(); }
         float2 uv = mix(inst.radii.xy, inst.radii.zw, raw_t) / viewport.atlas_size;
         float cov = glyph_atlas.sample(glyph_sampler, uv).r;
@@ -238,7 +239,7 @@ fragment float4 fs_main(
         float sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
         float cov = clamp(0.5f - sd, 0.0f, 1.0f);
         if (cov <= 0.001f) { discard_fragment(); }
-        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0f)), float2(0.0f), float2(1.0f));
+        float2 t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, float2(0.0f), float2(1.0f));
         float2 tex_dims = float2(image_atlas.get_width(), image_atlas.get_height());
         float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, float2(1.0f));
         float4 col = image_atlas.sample(glyph_sampler, uv) * inst.fill_rgba;
