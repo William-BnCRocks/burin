@@ -532,6 +532,15 @@ async function checkWasmAndDomHostParity() {
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 11, nodeId: 9602, parentId: 0, text: "Sections" }));
   assert.equal(host.nodes.get(9602)?.tagName, "DIV", "tablist (role=11) must create DIV");
   assert.equal(host.nodes.get(9602)?.getAttribute("role"), "tablist", "tablist (role=11) must set role=tablist");
+  assert.equal(host.nodes.get(9602)?.getAttribute("aria-label"), "Sections", "tablist (role=11) must set aria-label");
+  assert.equal(host.nodes.get(9602)?.textContent || "", "", "tablist (role=11) must not write label as child text");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_TEXT, role: 11, nodeId: 9602, text: "UpdatedSections" }));
+  assert.equal(host.nodes.get(9602)?.getAttribute("aria-label"), "UpdatedSections", "OP_SET_TEXT on tablist must update aria-label");
+
+  // OP_SET_CHECKED with role 0 (container) must not set aria-checked.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 9609, parentId: 0, text: "" }));
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 0, nodeId: 9609, flags: dom.PATCH_FLAG_CHECKED }));
+  assert.equal(host.nodes.get(9609)?.getAttribute("aria-checked"), null, "OP_SET_CHECKED on container (role=0) must not set aria-checked");
 
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 12, nodeId: 9603, parentId: 9602, flags: dom.PATCH_FLAG_CHECKED, text: "Overview" }));
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 12, nodeId: 9604, parentId: 9602, flags: 0, text: "Metrics" }));
@@ -548,11 +557,11 @@ async function checkWasmAndDomHostParity() {
   assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), null, "Role change from tab to switch must clear aria-selected");
   assert.equal(host.nodes.get(9604)?.getAttribute("aria-pressed"), null, "Role change from tab to switch must clear aria-pressed");
 
-  // Verify WebGL2 uber fragment shader includes per-corner sdRoundedBox4 and premultiplied alpha output,
-  // and BurinWebGL2Island configures gl.ONE, gl.ONE_MINUS_SRC_ALPHA for transparent canvas islands
-  // (or gl.SRC_ALPHA when premultipliedFragmentOutput: false is requested for straight-alpha custom shaders).
+  // Verify WebGL2 uber fragment shader includes per-corner sdRoundedBox4 and straight-alpha output matching WGSL/Metal,
+  // and BurinWebGL2Island configures gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA by default
+  // (or gl.ONE when premultipliedFragmentOutput: true is requested for premultiplied custom shaders).
   assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("float sdRoundedBox4("), "WEBGL2_UBER_FRAGMENT_GLSL must define per-corner sdRoundedBox4");
-  assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("vec4(out_col.rgb * out_col.a, out_col.a)"), "WEBGL2_UBER_FRAGMENT_GLSL must output premultiplied alpha");
+  assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("fragColor = out_col;"), "WEBGL2_UBER_FRAGMENT_GLSL must output straight-alpha out_col");
   const blendCalls = [];
   const clearColorCalls = [];
   const fakeGl = {
@@ -580,13 +589,13 @@ async function checkWasmAndDomHostParity() {
   const glIsland = new dom.BurinWebGL2Island(fakeCanvas, { wasmExports: ex });
   glIsland.drawInstances(120, 80, new Uint8Array(128), [0.2, 0.4, 0.8, 0.5]);
   assert.deepEqual(clearColorCalls[0], [0.1, 0.2, 0.4, 0.5], "drawInstances must premultiply clearColor by alpha");
-  assert.deepEqual(blendCalls[0], [100, 102, 100, 102], "drawInstances must use premultiplied blendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
+  assert.deepEqual(blendCalls[0], [101, 102, 100, 102], "drawInstances must default to straight-alpha blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
   glIsland.destroy();
 
-  const straightIsland = new dom.BurinWebGL2Island(fakeCanvas, { wasmExports: ex, premultipliedFragmentOutput: false });
-  straightIsland.drawInstances(120, 80, new Uint8Array(128), [0.2, 0.4, 0.8, 0.5]);
-  assert.deepEqual(blendCalls[1], [101, 102, 100, 102], "premultipliedFragmentOutput: false must select straight-alpha blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
-  straightIsland.destroy();
+  const premultIsland = new dom.BurinWebGL2Island(fakeCanvas, { wasmExports: ex, premultipliedFragmentOutput: true });
+  premultIsland.drawInstances(120, 80, new Uint8Array(128), [0.2, 0.4, 0.8, 0.5]);
+  assert.deepEqual(blendCalls[1], [100, 102, 100, 102], "premultipliedFragmentOutput: true must select premultiplied blendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
+  premultIsland.destroy();
 
   unmountedIslands = [];
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");
