@@ -1567,7 +1567,8 @@ pub const EtchCompositor = struct {
             hashU32(&h, next_sibling_id);
             hashU32(&h, @backingInt(node.style.role));
             hashU32(&h, @as(u32, if (node.style.focusable) 1 else 0) |
-                (@as(u32, if (node.style.checked) 2 else 0)));
+                (@as(u32, if (node.style.checked) 2 else 0)) |
+                (@as(u32, if (node.style.role == .button and node.style.toggled) 4 else 0)));
             for (node.presentedRect()) |v| hashU32(&h, @bitCast(v));
             hashBytes(&h, node.labelSlice());
         }
