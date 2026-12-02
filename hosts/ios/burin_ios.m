@@ -35,7 +35,6 @@ static BurinMobileRuntime   g_ios_rt;
 static BurinMobileConfig    g_ios_cfg;
 static BurinMobileCallbacks g_ios_cb;
 static uint8_t              g_ios_initialized = 0;
-static uint8_t              g_ios_low_memory = 0;
 
 static BurinHandle         *g_ios_kernel = NULL;
 static EtchHandle          *g_ios_etch   = NULL;
@@ -44,8 +43,10 @@ static BurinMobileHandle   *g_ios_mobile = NULL;
 static uint8_t             *g_ios_rgba   = NULL;
 static size_t               g_ios_rgba_cap = 0;
 
+#if !(defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE)
 static uint8_t              g_ios_clipboard[BURIN_IOS_CLIPBOARD_CAP];
 static uint32_t             g_ios_clipboard_len = 0;
+#endif
 
 static int burin_ios_is_finite(float v) {
     return (v == v) && ((v - v) == 0.0f);
@@ -113,7 +114,6 @@ int burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks
     memset(&g_ios_rt, 0, sizeof(g_ios_rt));
     memset(&g_ios_cfg, 0, sizeof(g_ios_cfg));
     memset(&g_ios_cb, 0, sizeof(g_ios_cb));
-    g_ios_low_memory = 0;
 
     if (cfg) g_ios_cfg = *cfg;
     if (cb)  g_ios_cb  = *cb;
@@ -205,7 +205,6 @@ void burin_ios_host_shutdown(void) {
         burin_kernel_destroy(g_ios_kernel);
         g_ios_kernel = NULL;
     }
-    g_ios_low_memory = 0;
     g_ios_initialized = 0;
 }
 
@@ -284,7 +283,6 @@ int burin_ios_host_step_frame(uint64_t dt_ns) {
         }
     } else if (g_ios_kernel) {
         instance_count = burin_kernel_step(g_ios_kernel, dt_ns);
-        instances      = burin_kernel_draw_list_ptr(g_ios_kernel);
         if (g_ios_rgba) {
             (void)burin_kernel_rasterize_bgra_premul_with_atlas(
                 g_ios_kernel,
@@ -484,16 +482,12 @@ void burin_ios_host_set_ime_commit(const uint8_t *utf8, uint32_t len) {
 void burin_ios_host_set_lifecycle(uint8_t lifecycle_state) {
     if (lifecycle_state > (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) return;
     if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY) {
-        g_ios_low_memory = 1U;
         /* Preserve BACKGROUND/TERMINATED state so background ticks do not resume on memory pressure. */
         if (g_ios_rt.lifecycle_state != (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND &&
             g_ios_rt.lifecycle_state != (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) {
             g_ios_rt.lifecycle_state = lifecycle_state;
         }
     } else {
-        if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND) {
-            g_ios_low_memory = 0U;
-        }
         g_ios_rt.lifecycle_state = lifecycle_state;
     }
 
@@ -525,14 +519,15 @@ void burin_ios_host_set_ime_caret(float x, float y, float w, float h) {
 
 int burin_ios_host_set_clipboard_utf8(const uint8_t *utf8, uint32_t len) {
     if (!utf8 || len == 0 || len >= BURIN_IOS_CLIPBOARD_CAP) return -1;
-    memcpy(g_ios_clipboard, utf8, len);
-    g_ios_clipboard[len] = 0;
-    g_ios_clipboard_len  = len;
 #if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
     NSString *str = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
     if (str) {
         [[UIPasteboard generalPasteboard] setString:str];
     }
+#else
+    memcpy(g_ios_clipboard, utf8, len);
+    g_ios_clipboard[len] = 0;
+    g_ios_clipboard_len  = len;
 #endif
     return 0;
 }
@@ -872,8 +867,8 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
     if (blit) {
-        NSUInteger copyW = fw < drawable.texture.width ? fw : drawable.texture.width;
-        NSUInteger copyH = fh < drawable.texture.height ? fh : drawable.texture.height;
+        NSUInteger copyW = (NSUInteger)fw < drawable.texture.width ? (NSUInteger)fw : drawable.texture.width;
+        NSUInteger copyH = (NSUInteger)fh < drawable.texture.height ? (NSUInteger)fh : drawable.texture.height;
         [blit copyFromTexture:self.uploadTexture
                   sourceSlice:0
                   sourceLevel:0
