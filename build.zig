@@ -381,7 +381,6 @@ pub fn build(b: *std.Build) void {
     const shader_parity_step = b.step("shader-parity", "Verify single-source shaders and run CPU WGSL pixel parity demo");
     const run_shader_parity = b.addRunArtifact(shader_parity_exe);
     shader_parity_step.dependOn(&run_shader_parity.step);
-    run_shader_parity.step.dependOn(b.getInstallStep());
     run_shader_parity.addPassthruArgs();
 
     const mod_tests = b.addTest(.{

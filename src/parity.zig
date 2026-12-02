@@ -86,6 +86,13 @@ pub fn verifyWgslSourceParity(
     max_channel_delta_allowed: u8,
     max_mismatch_ratio: f64,
 ) !ParityReport {
+    if (ref_pixels.len > 0 and cand_pixels.len > 0) {
+        const ref_start = @intFromPtr(ref_pixels.ptr);
+        const ref_end = ref_start + ref_pixels.len;
+        const cand_start = @intFromPtr(cand_pixels.ptr);
+        const cand_end = cand_start + cand_pixels.len;
+        if (ref_start < cand_end and cand_start < ref_end) return error.OverlappingBuffers;
+    }
     try prog.parseInto(wgsl_src);
     var ref_fb = cpu_raster.Framebuffer.init(width, height, ref_pixels);
     var cand_fb = cpu_raster.Framebuffer.init(width, height, cand_pixels);

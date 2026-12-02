@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--sync")) {
             sync_files = true;
         } else if (std.mem.eql(u8, arg, "--export-dir")) {
-            export_dir = args_it.next();
+            export_dir = args_it.next() orelse return error.MissingExportDir;
         }
     }
 
@@ -184,20 +184,18 @@ pub fn main(init: std.process.Init) !void {
     );
 
     if (export_dir) |dir_path| {
-        try std.Io.Dir.cwd().createDirPath(io, dir_path);
+        var out_dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir_path, .{});
+        defer out_dir.close(io);
         const png_buf = try alloc.alloc(u8, burin.cpu_raster.pngBufferSize(W, H));
         defer alloc.free(png_buf);
-        var path_buf: [256]u8 = undefined;
 
-        const p_ref = try std.fmt.bufPrint(&path_buf, "{s}/cpu_oracle.png", .{dir_path});
         const ref_fb = burin.cpu_raster.Framebuffer.init(W, H, ref_px);
         const ref_png = try burin.cpu_raster.encodePng(&ref_fb, png_buf);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p_ref, .data = ref_png });
+        try out_dir.writeFile(io, .{ .sub_path = "cpu_oracle.png", .data = ref_png });
 
-        const p_cand = try std.fmt.bufPrint(&path_buf, "{s}/wgsl_eval.png", .{dir_path});
         const cand_fb = burin.cpu_raster.Framebuffer.init(W, H, cand_px);
         const cand_png = try burin.cpu_raster.encodePng(&cand_fb, png_buf);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p_cand, .data = cand_png });
+        try out_dir.writeFile(io, .{ .sub_path = "wgsl_eval.png", .data = cand_png });
         std.debug.print("shader-parity: exported {s}/cpu_oracle.png and {s}/wgsl_eval.png\n", .{ dir_path, dir_path });
     }
 

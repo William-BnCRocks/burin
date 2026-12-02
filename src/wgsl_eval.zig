@@ -180,7 +180,10 @@ pub const Value = union(enum) {
     fn asU32(self: Value) EvalError!u32 {
         return switch (self) {
             .u32 => |v| v,
-            .f32 => |v| @intFromFloat(@max(0.0, v)),
+            .f32 => |v| {
+                if (!std.math.isFinite(v)) return error.TypeMismatch;
+                return @intFromFloat(std.math.clamp(v, 0.0, 4294967040.0));
+            },
             .bool => |b| if (b) 1 else 0,
             else => error.TypeMismatch,
         };
@@ -293,6 +296,7 @@ pub const WgslProgram = struct {
 
     fn pushTok(self: *WgslProgram, kind: TokKind, start: usize, len: usize) ParseError!void {
         if (self.token_len >= MAX_TOKENS) return error.TokenOverflow;
+        if (start > std.math.maxInt(u32) or len > std.math.maxInt(u16)) return error.TokenOverflow;
         self.tokens[self.token_len] = .{
             .kind = kind,
             .start = @intCast(start),
@@ -419,9 +423,18 @@ pub const WgslProgram = struct {
         try self.pushTok(.eof, s.len, 0);
     }
 
-    fn skipAttributes(self: *WgslProgram) ParseError!void {
+    const StageAttr = enum { none, vertex, fragment };
+
+    fn skipAttributes(self: *WgslProgram) ParseError!StageAttr {
+        var stage: StageAttr = .none;
         while (self.matchKind(.at)) {
-            _ = try self.expect(.ident);
+            const attr_tok = try self.expect(.ident);
+            const attr_name = self.tokText(attr_tok);
+            if (std.mem.eql(u8, attr_name, "vertex")) {
+                stage = .vertex;
+            } else if (std.mem.eql(u8, attr_name, "fragment")) {
+                stage = .fragment;
+            }
             if (self.matchKind(.lparen)) {
                 var depth: u32 = 1;
                 while (depth > 0 and self.peek().kind != .eof) {
@@ -430,6 +443,7 @@ pub const WgslProgram = struct {
                 }
             }
         }
+        return stage;
     }
 
     fn skipTypeSpec(self: *WgslProgram) ParseError![]const u8 {
@@ -446,7 +460,7 @@ pub const WgslProgram = struct {
     }
 
     fn parseTopLevel(self: *WgslProgram) ParseError!void {
-        try self.skipAttributes();
+        const stage = try self.skipAttributes();
         if (self.matchIdent("struct")) {
             _ = try self.expect(.ident);
             _ = try self.expect(.lbrace);
@@ -496,7 +510,7 @@ pub const WgslProgram = struct {
             var fd: FuncDecl = .{ .name = fname };
             _ = try self.expect(.lparen);
             while (self.peek().kind != .rparen and self.peek().kind != .eof) {
-                try self.skipAttributes();
+                _ = try self.skipAttributes();
                 const p_tok = try self.expect(.ident);
                 _ = try self.expect(.colon);
                 _ = try self.skipTypeSpec();
@@ -508,7 +522,7 @@ pub const WgslProgram = struct {
             }
             _ = try self.expect(.rparen);
             if (self.matchKind(.arrow)) {
-                try self.skipAttributes();
+                _ = try self.skipAttributes();
                 _ = try self.skipTypeSpec();
             }
             const blk = try self.parseBlock();
@@ -517,8 +531,8 @@ pub const WgslProgram = struct {
             const idx = self.func_len;
             self.funcs[idx] = fd;
             self.func_len += 1;
-            if (std.mem.eql(u8, fname, "vs_main")) self.vs_idx = idx;
-            if (std.mem.eql(u8, fname, "fs_main")) self.fs_idx = idx;
+            if (stage == .vertex) self.vs_idx = idx;
+            if (stage == .fragment) self.fs_idx = idx;
             return;
         }
         return error.UnexpectedToken;
@@ -949,7 +963,15 @@ pub const WgslProgram = struct {
                 const ptr = env.getPtr(as.target) orelse return error.UnknownIdentifier;
                 if (as.field) |fld| {
                     if (ptr.* == .vs_out) {
-                        if (std.mem.eql(u8, fld, "clip_pos")) ptr.vs_out.clip_pos = rhs.vec4 else if (std.mem.eql(u8, fld, "pixel_pos")) ptr.vs_out.pixel_pos = rhs.vec2 else if (std.mem.eql(u8, fld, "inst_idx")) ptr.vs_out.inst_idx = try rhs.asU32() else return error.InvalidMember;
+                        if (std.mem.eql(u8, fld, "clip_pos")) {
+                            if (rhs != .vec4) return error.TypeMismatch;
+                            ptr.vs_out.clip_pos = rhs.vec4;
+                        } else if (std.mem.eql(u8, fld, "pixel_pos")) {
+                            if (rhs != .vec2) return error.TypeMismatch;
+                            ptr.vs_out.pixel_pos = rhs.vec2;
+                        } else if (std.mem.eql(u8, fld, "inst_idx")) {
+                            ptr.vs_out.inst_idx = try rhs.asU32();
+                        } else return error.InvalidMember;
                         return .none;
                     }
                     return error.InvalidMember;
@@ -1111,19 +1133,39 @@ pub const WgslProgram = struct {
             var max_x: f32 = 0.0;
             var max_y: f32 = 0.0;
 
+            var quad_inst_idx: ?u32 = null;
+            var clipped_out = false;
             var vid: u32 = 0;
             while (vid < 4) : (vid += 1) {
                 var steps: u32 = 4096;
                 const fl = try self.evalFunc(vs_i, &.{ .{ .u32 = vid }, .{ .u32 = iid } }, &ctx, 0, &steps);
                 const vs_out = switch (fl) {
-                    .returned => |v| v.vs_out,
+                    .returned => |v| switch (v) {
+                        .vs_out => |vo| vo,
+                        else => return error.TypeMismatch,
+                    },
                     else => return error.InvalidCall,
                 };
-                min_x = @min(min_x, vs_out.pixel_pos[0]);
-                min_y = @min(min_y, vs_out.pixel_pos[1]);
-                max_x = @max(max_x, vs_out.pixel_pos[0]);
-                max_y = @max(max_y, vs_out.pixel_pos[1]);
+                if (quad_inst_idx) |prev| {
+                    if (prev != vs_out.inst_idx) return error.TypeMismatch;
+                } else {
+                    quad_inst_idx = vs_out.inst_idx;
+                }
+                const cw = vs_out.clip_pos[3];
+                if (!std.math.isFinite(cw) or cw <= 0.0) {
+                    clipped_out = true;
+                    break;
+                }
+                const ndc_x = vs_out.clip_pos[0] / cw;
+                const ndc_y = vs_out.clip_pos[1] / cw;
+                const vx = (ndc_x * 0.5 + 0.5) * fb_w_f;
+                const vy = (0.5 - ndc_y * 0.5) * fb_h_f;
+                min_x = @min(min_x, vx);
+                min_y = @min(min_y, vy);
+                max_x = @max(max_x, vx);
+                max_y = @max(max_y, vy);
             }
+            if (clipped_out) continue;
 
             min_x = std.math.clamp(min_x, 0.0, fb_w_f);
             min_y = std.math.clamp(min_y, 0.0, fb_h_f);
@@ -1135,22 +1177,26 @@ pub const WgslProgram = struct {
             const y0: u32 = @intFromFloat(@floor(min_y));
             const x1: u32 = @intFromFloat(@ceil(max_x));
             const y1: u32 = @intFromFloat(@ceil(max_y));
+            const fs_inst_idx = quad_inst_idx orelse iid;
 
             var py: u32 = y0;
             while (py < y1) : (py += 1) {
                 const sy: f32 = @as(f32, @floatFromInt(py)) + 0.5;
+                if (sy < min_y or sy > max_y) continue;
                 const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
                 var px: u32 = x0;
                 while (px < x1) : (px += 1) {
                     const sx: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+                    if (sx < min_x or sx > max_x) continue;
                     var steps: u32 = 4096;
                     const fl = try self.evalFunc(fs_i, &.{.{ .vs_out = .{
                         .pixel_pos = .{ sx, sy },
-                        .inst_idx = iid,
+                        .inst_idx = fs_inst_idx,
                     } }}, &ctx, 0, &steps);
                     switch (fl) {
                         .discarded => continue,
                         .returned => |val| {
+                            if (val != .vec4) return error.TypeMismatch;
                             const src = val.vec4;
                             const sa = std.math.clamp(src[3], 0.0, 1.0);
                             if (sa <= 0.0001) continue;
@@ -1323,14 +1369,21 @@ fn evalBinaryVal(op: BinOp, lv: Value, rv: Value) EvalError!Value {
 }
 
 fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) EvalError!?Value {
-    if (std.mem.eql(u8, name, "f32")) return .{ .f32 = try args[0].asF32() };
-    if (std.mem.eql(u8, name, "u32")) return .{ .u32 = try args[0].asU32() };
+    if (std.mem.eql(u8, name, "f32")) {
+        if (args.len != 1) return error.InvalidCall;
+        return .{ .f32 = try args[0].asF32() };
+    }
+    if (std.mem.eql(u8, name, "u32")) {
+        if (args.len != 1) return error.InvalidCall;
+        return .{ .u32 = try args[0].asU32() };
+    }
     if (std.mem.eql(u8, name, "vec2")) {
         if (args.len == 1) {
             if (args[0] == .vec2) return args[0];
             const f = try args[0].asF32();
             return .{ .vec2 = .{ f, f } };
         }
+        if (args.len != 2) return error.InvalidCall;
         return .{ .vec2 = .{ try args[0].asF32(), try args[1].asF32() } };
     }
     if (std.mem.eql(u8, name, "vec3")) {
@@ -1338,6 +1391,7 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
             const f = try args[0].asF32();
             return .{ .vec3 = .{ f, f, f } };
         }
+        if (args.len != 3) return error.InvalidCall;
         return .{ .vec3 = .{ try args[0].asF32(), try args[1].asF32(), try args[2].asF32() } };
     }
     if (std.mem.eql(u8, name, "vec4")) {
@@ -1371,10 +1425,12 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         return .{ .vec4 = out };
     }
     if (std.mem.eql(u8, name, "select")) {
+        if (args.len != 3) return error.InvalidCall;
         const cond = try args[2].asBool();
         return if (cond) args[1] else args[0];
     }
     if (std.mem.eql(u8, name, "abs")) {
+        if (args.len != 1) return error.InvalidCall;
         return switch (args[0]) {
             .f32 => |f| .{ .f32 = @abs(f) },
             .vec2 => |v| .{ .vec2 = .{ @abs(v[0]), @abs(v[1]) } },
@@ -1382,26 +1438,30 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         };
     }
     if (std.mem.eql(u8, name, "min")) {
+        if (args.len != 2) return error.InvalidCall;
         if (args[0] == .u32 and args[1] == .u32) return .{ .u32 = @min(args[0].u32, args[1].u32) };
         if (args[0] == .f32 and args[1] == .f32) return .{ .f32 = @min(args[0].f32, args[1].f32) };
         if (args[0] == .vec2 and args[1] == .vec2) return .{ .vec2 = .{ @min(args[0].vec2[0], args[1].vec2[0]), @min(args[0].vec2[1], args[1].vec2[1]) } };
         return error.TypeMismatch;
     }
     if (std.mem.eql(u8, name, "max")) {
+        if (args.len != 2) return error.InvalidCall;
         if (args[0] == .u32 and args[1] == .u32) return .{ .u32 = @max(args[0].u32, args[1].u32) };
         if (args[0] == .f32 and args[1] == .f32) return .{ .f32 = @max(args[0].f32, args[1].f32) };
         if (args[0] == .vec2 and args[1] == .vec2) return .{ .vec2 = .{ @max(args[0].vec2[0], args[1].vec2[0]), @max(args[0].vec2[1], args[1].vec2[1]) } };
         return error.TypeMismatch;
     }
     if (std.mem.eql(u8, name, "clamp")) {
+        if (args.len != 3) return error.InvalidCall;
         if (args[0] == .f32) return .{ .f32 = std.math.clamp(args[0].f32, try args[1].asF32(), try args[2].asF32()) };
-        if (args[0] == .vec2) return .{ .vec2 = .{
+        if (args[0] == .vec2 and args[1] == .vec2 and args[2] == .vec2) return .{ .vec2 = .{
             std.math.clamp(args[0].vec2[0], args[1].vec2[0], args[2].vec2[0]),
             std.math.clamp(args[0].vec2[1], args[1].vec2[1], args[2].vec2[1]),
         } };
         return error.TypeMismatch;
     }
     if (std.mem.eql(u8, name, "mix")) {
+        if (args.len != 3) return error.InvalidCall;
         if (args[0] == .f32 and args[1] == .f32) {
             const t = try args[2].asF32();
             return .{ .f32 = args[0].f32 + (args[1].f32 - args[0].f32) * t };
@@ -1425,6 +1485,7 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         return error.TypeMismatch;
     }
     if (std.mem.eql(u8, name, "smoothstep")) {
+        if (args.len != 3) return error.InvalidCall;
         const e0 = try args[0].asF32();
         const e1 = try args[1].asF32();
         const x = try args[2].asF32();
@@ -1432,26 +1493,48 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         return .{ .f32 = t * t * (3.0 - 2.0 * t) };
     }
     if (std.mem.eql(u8, name, "length")) {
+        if (args.len != 1) return error.InvalidCall;
+        if (args[0] != .vec2) return error.TypeMismatch;
         const v = args[0].vec2;
         return .{ .f32 = @sqrt(v[0] * v[0] + v[1] * v[1]) };
     }
     if (std.mem.eql(u8, name, "dot")) {
+        if (args.len != 2) return error.InvalidCall;
+        if (args[0] != .vec2 or args[1] != .vec2) return error.TypeMismatch;
         const a = args[0].vec2;
         const b = args[1].vec2;
         return .{ .f32 = a[0] * b[0] + a[1] * b[1] };
     }
-    if (std.mem.eql(u8, name, "sqrt")) return .{ .f32 = @sqrt(try args[0].asF32()) };
-    if (std.mem.eql(u8, name, "floor")) return .{ .f32 = @floor(try args[0].asF32()) };
-    if (std.mem.eql(u8, name, "cos")) return .{ .f32 = @cos(try args[0].asF32()) };
-    if (std.mem.eql(u8, name, "sin")) return .{ .f32 = @sin(try args[0].asF32()) };
-    if (std.mem.eql(u8, name, "atan2")) return .{ .f32 = std.math.atan2(try args[0].asF32(), try args[1].asF32()) };
+    if (std.mem.eql(u8, name, "sqrt")) {
+        if (args.len != 1) return error.InvalidCall;
+        return .{ .f32 = @sqrt(try args[0].asF32()) };
+    }
+    if (std.mem.eql(u8, name, "floor")) {
+        if (args.len != 1) return error.InvalidCall;
+        return .{ .f32 = @floor(try args[0].asF32()) };
+    }
+    if (std.mem.eql(u8, name, "cos")) {
+        if (args.len != 1) return error.InvalidCall;
+        return .{ .f32 = @cos(try args[0].asF32()) };
+    }
+    if (std.mem.eql(u8, name, "sin")) {
+        if (args.len != 1) return error.InvalidCall;
+        return .{ .f32 = @sin(try args[0].asF32()) };
+    }
+    if (std.mem.eql(u8, name, "atan2")) {
+        if (args.len != 2) return error.InvalidCall;
+        return .{ .f32 = std.math.atan2(try args[0].asF32(), try args[1].asF32()) };
+    }
     if (std.mem.eql(u8, name, "textureDimensions")) {
+        if (args.len != 1) return error.InvalidCall;
         if (args[0] == .tex_image) {
             return .{ .vec2 = .{ @floatFromInt(image_atlas_mod.IMG_ATLAS_W), @floatFromInt(image_atlas_mod.IMG_ATLAS_H) } };
         }
         return .{ .vec2 = .{ @floatFromInt(atlas_mod.ATLAS_W), @floatFromInt(atlas_mod.ATLAS_H) } };
     }
     if (std.mem.eql(u8, name, "textureSampleLevel")) {
+        if (args.len < 3) return error.InvalidCall;
+        if (args[2] != .vec2) return error.TypeMismatch;
         const uv = args[2].vec2;
         if (args[0] == .tex_glyph) {
             if (ctx.glyph_atlas) |ga| {
