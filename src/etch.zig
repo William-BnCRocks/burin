@@ -1730,10 +1730,10 @@ pub const EtchCompositor = struct {
                     if (!node.alive or node.id == COMPOSITOR_ROOT_NODE_ID) continue;
 
                     const tag = switch (node.style.role) {
-                        .button, .switch_ctrl => "button",
+                        .button, .switch_ctrl, .tab => "button",
                         .text => "p",
                         .badge => "span",
-                        .panel, .container => "div",
+                        .panel, .container, .tablist => "div",
                         .heading => "h2",
                         .nav => "nav",
                         .link => "a",
@@ -1767,8 +1767,16 @@ pub const EtchCompositor = struct {
                                 "<{s} data-node-id=\"{d}\" data-role=\"{s}\" data-rect=\"{d:.1},{d:.1},{d:.1},{d:.1}\"",
                                 .{ tag, node.id, node.style.role.name(), r[0], r[1], r[2], r[3] },
                             );
-                            if (node.style.role == .switch_ctrl) {
+                            if (node.style.role == .button) {
+                                if (node.style.checked) {
+                                    try writer.writeAll(" aria-pressed=\"true\"");
+                                }
+                            } else if (node.style.role == .switch_ctrl) {
                                 try writer.print(" role=\"switch\" aria-checked=\"{s}\"", .{if (node.style.checked) "true" else "false"});
+                            } else if (node.style.role == .tablist) {
+                                try writer.writeAll(" role=\"tablist\"");
+                            } else if (node.style.role == .tab) {
+                                try writer.print(" role=\"tab\" aria-selected=\"{s}\"", .{if (node.style.checked) "true" else "false"});
                             } else if (node.style.role == .link) {
                                 const href = self.hrefs.get(node.id) orelse "#";
                                 try writer.writeAll(" href=\"");
@@ -2883,6 +2891,32 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     try std.testing.expect(std.mem.indexOf(u8, html, "<h2 data-node-id=\"101\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<input type=\"text\" data-node-id=\"102\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<a data-node-id=\"104\" data-role=\"link\"") != null);
+
+    var tl_cmd = makeUpsertSwitch(6, 105, 100, "Tabs");
+    tl_cmd.payload.upsert_node.role = @backingInt(layout.Role.tablist);
+    tl_cmd.finalize();
+    _ = try comp.dispatch(&tl_cmd);
+
+    var tab_cmd = makeUpsertSwitch(7, 106, 105, "Tab A");
+    tab_cmd.payload.upsert_node.role = @backingInt(layout.Role.tab);
+    tab_cmd.payload.upsert_node.flags |= protocol.Command.FLAG_CHECKED;
+    tab_cmd.finalize();
+    _ = try comp.dispatch(&tab_cmd);
+
+    var btn_cmd = makeUpsertSwitch(8, 107, 100, "Pin");
+    btn_cmd.payload.upsert_node.role = @backingInt(layout.Role.button);
+    btn_cmd.payload.upsert_node.flags |= protocol.Command.FLAG_CHECKED;
+    btn_cmd.finalize();
+    _ = try comp.dispatch(&btn_cmd);
+
+    var w2 = std.Io.Writer.fixed(&html_buf);
+    try comp.writeSemanticHtml(&w2, "Burin Web Studio");
+    const html2 = w2.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html2, "data-role=\"tablist\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html2, "role=\"tablist\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html2, "role=\"tab\" aria-selected=\"true\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html2, "data-role=\"button\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html2, "aria-pressed=\"true\">Pin</button>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/docs/quickstart\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<canvas data-node-id=\"103\" data-burin-island-id=\"103\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<script type=\"module\" src=\"/hosts/web/burin_dom.mjs\"></script>") != null);
