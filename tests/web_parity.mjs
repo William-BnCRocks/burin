@@ -526,6 +526,13 @@ async function checkWasmAndDomHostParity() {
   freshHost.applyPatchBuffer(freshResyncBatch);
   assert.equal(freshHost.nodes.get(9701)?.getAttribute("aria-pressed"), "false", "Fresh host binary resync must set aria-pressed=false on unchecked toggle button");
   assert.equal(freshHost.nodes.get(9702)?.getAttribute("aria-pressed"), null, "Fresh host binary resync must omit aria-pressed on ordinary command button");
+  // Resync snapshot without PATCH_FLAG_CHECKED or PATCH_FLAG_TOGGLED must clear stale aria-pressed.
+  const clearResyncBatch = new Uint8Array(dom.PATCH_SIZE * 3);
+  clearResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1, text: "/overview" }), 0);
+  clearResyncBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9701, parentId: 0, surfaceId: 1, flags: 0, text: "NowCommandOnly" }), dom.PATCH_SIZE);
+  clearResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END, surfaceId: 1, text: "/overview" }), dom.PATCH_SIZE * 2);
+  freshHost.applyPatchBuffer(clearResyncBatch);
+  assert.equal(freshHost.nodes.get(9701)?.getAttribute("aria-pressed"), null, "Binary resync with flags=0 must clear stale aria-pressed classification");
   freshHost.destroy();
   makeFakeDom();
 

@@ -829,7 +829,7 @@ export class BurinDomHost {
         if (role === 1) {
           if ((flags & PATCH_FLAG_CHECKED) !== 0) {
             this._applyCheckedAttributes(el, role, true);
-          } else if ((flags & PATCH_FLAG_TOGGLED) !== 0 || (typeof el.hasAttribute === "function" && el.hasAttribute("aria-pressed"))) {
+          } else if ((flags & PATCH_FLAG_TOGGLED) !== 0 || (!this._resyncActive && typeof el.hasAttribute === "function" && el.hasAttribute("aria-pressed"))) {
             this._applyCheckedAttributes(el, role, false);
           } else {
             this._applyCheckedAttributes(el, 0, false);

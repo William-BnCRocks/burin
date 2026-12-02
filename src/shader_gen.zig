@@ -775,7 +775,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        float2 d = in.pixel_pos - inst.rect.xy;
         \\        float half_t = max(0.5f, inst.rect.w * 0.5f);
         \\        float raw_rel = atan2(d.y, d.x) - inst.radii.x;
-        \\        let rel = raw_rel - floor(raw_rel / 6.2831853f) * 6.2831853f;
+        \\        float rel = raw_rel - floor(raw_rel / 6.2831853f) * 6.2831853f;
         \\        float arc_d = abs(length(d) - radius);
         \\        if (rel > sweep) {{
         \\            float2 c0 = float2(cos(inst.radii.x), sin(inst.radii.x)) * radius;
@@ -1103,9 +1103,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            float s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);
         \\            if (s_cov > 0.001) out_col = porterDuffOver(out_col, v_shadow_rgba, s_cov);
         \\        }}
-        \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
-        \\        float fill_cov = clamp(0.5 - sd, 0.0, 1.0);
-        \\        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);
+        \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float fill_cov = clamp(0.5 - sd, 0.0, 1.0);\n        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);
         \\        if (fill_cov > 0.001) {{
         \\            vec4 col = v_fill_rgba;
         \\            if (is_grad) {{

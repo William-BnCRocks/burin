@@ -1006,6 +1006,14 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
         }
     }
     try std.testing.expect(found_live_toggled);
+
+    // stateHash64() must distinguish an unpressed toggle button (toggled=true, checked=false)
+    // from an ordinary command button (toggled=false, checked=false).
+    const hash_with_toggled = comp.stateHash64();
+    if (comp.kernel.arena.findIndexById(107)) |idx107| {
+        comp.kernel.arena.nodes[idx107].style.toggled = false;
+    }
+    try std.testing.expect(comp.stateHash64() != hash_with_toggled);
 }
 
 test "etch web hardening: replay preserves route/href, subtree removal prunes hrefs, 47-byte set_value persists, leaf roles reject children, and sibling order hashes" {
