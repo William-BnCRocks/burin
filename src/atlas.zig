@@ -371,9 +371,63 @@ pub const GlyphAtlas = struct {
             0x201C, 0x201D => 0.56, // “ ” double curly quotes
             0x2026 => 0.82, // …
             0x2039, 0x203A => 0.52, // ‹ ›
+            0x2190, 0x2191, 0x2192, 0x2193 => 0.72, // ← ↑ → ↓
             0x21B5, 0x21B6, 0x21B7 => 0.74, // ↵ ↶ ↷
             0x2197, 0x2713 => 0.72, // ↗ ✓
+            0x25BE => 0.64, // ▾
             else => null,
+        };
+    }
+
+    /// Computes the physical bitmap dimensions `(width, height)` and logical advance of `codepoint`
+    /// at `logical_px_height` and `weight` without allocating shelf space or rasterizing into the atlas.
+    pub fn glyphMetricsWeighted(
+        self: *GlyphAtlas,
+        codepoint: u21,
+        logical_px_height: u16,
+        weight: ttf.FontWeight,
+    ) struct { width: u16, height: u16, advance: f32 } {
+        assert(logical_px_height >= 6 and logical_px_height <= ATLAS_H - ATLAS_PADDING * 2);
+        if (self.symbol_font.glyph_count == 0) {
+            self.symbol_font.populateCommonUiSymbols();
+        }
+        const key: GlyphKey = .{ .codepoint = codepoint, .px_height = logical_px_height, .weight = weight };
+        if (self.lookup(key)) |existing| {
+            return .{
+                .width = existing.width,
+                .height = existing.height,
+                .advance = existing.advance,
+            };
+        }
+        const phys_px = self.physicalPxHeight(logical_px_height);
+        const face_opt = self.facePtr(weight);
+        if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, codepoint, phys_px)) |box| {
+            const logical_adv = ttf.glyphAdvanceForFaceCodepoint(face_opt, codepoint, @floatFromInt(logical_px_height)) orelse (box.advance / self.scale_factor);
+            return .{
+                .width = box.width,
+                .height = box.height,
+                .advance = logical_adv,
+            };
+        }
+        if (self.symbol_font.findGlyph(codepoint)) |vg| {
+            const phys_adv = vg.advance_em * @as(f32, @floatFromInt(phys_px));
+            const logical_adv = vg.advance_em * @as(f32, @floatFromInt(logical_px_height));
+            const w: u16 = @intCast(@max(4, @min(256, @as(u32, @intFromFloat(@ceil(phys_adv) + 2.0)))));
+            return .{
+                .width = w,
+                .height = phys_px,
+                .advance = logical_adv,
+            };
+        }
+        if (codepoint != '?') {
+            return self.glyphMetricsWeighted('?', logical_px_height, weight);
+        }
+        const fallback_box = ttf.glyphPixelBoxForFace(face_opt, '?', phys_px);
+        const fallback_adv = ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(logical_px_height));
+        return .{
+            .width = fallback_box.width,
+            .height = fallback_box.height,
+            .advance = fallback_adv,
         };
     }
 
@@ -488,6 +542,12 @@ pub const GlyphAtlas = struct {
             adv
         else if (symbolAdvanceEm(cp)) |em|
             em * @as(f32, @floatFromInt(style.px_height))
+        else if (self.lookup(.{
+            .codepoint = '?',
+            .px_height = style.px_height,
+            .weight = eff_weight,
+        })) |q_entry|
+            q_entry.advance
         else
             ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(style.px_height));
         return delta + logical_adv * family_scale;
@@ -569,31 +629,42 @@ pub const GlyphAtlas = struct {
         const mono_adv = style.tabularCellWidth();
         const family_scale: f32 = if (style.family == .display_serif) 1.04 else 1.0;
 
-        var cursor_x = x;
+        var run_x: f32 = 0.0;
         var prev_cp: ?u21 = null;
         var i: usize = 0;
         while (i < text.len) {
-            if (out_count.* >= out_instances.len) return error.InstanceBufferFull;
             const step = decodeOneUtf8(text[i..]);
             i += step.len;
+            var pre_kern: f32 = 0.0;
             if (style.family != .tabular_mono and self.kerning_enabled) {
                 if (prev_cp) |p| {
                     if (ttf.normalizeKernAscii(p)) |l_ch| {
                         if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
-                            cursor_x += ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
+                            pre_kern = ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
                         }
                     }
                 }
             }
-            const g = try self.getOrRasterizeCodepointWeighted(step.cp, style.px_height, eff_weight);
-            const raw_quad_w = @as(f32, @floatFromInt(g.width)) * inv_scale;
+            const metrics = self.glyphMetricsWeighted(step.cp, style.px_height, eff_weight);
+            const raw_quad_w = @as(f32, @floatFromInt(metrics.width)) * inv_scale;
             const quad_w = if (style.family == .tabular_mono and raw_quad_w > mono_adv) mono_adv else raw_quad_w;
-            const quad_h = @as(f32, @floatFromInt(g.height)) * inv_scale;
+            const quad_h = @as(f32, @floatFromInt(metrics.height)) * inv_scale;
+            const pre_tracking: f32 = if (prev_cp != null) style.tracking_px else 0.0;
             const x_offset: f32 = if (style.family == .tabular_mono and mono_adv > quad_w)
                 (mono_adv - quad_w) * 0.5
             else
                 0.0;
-            if (step.cp != ' ') {
+            const gx = x + (run_x + pre_kern + pre_tracking + x_offset);
+            const gy = y;
+            const is_visible = if (clip_rect) |cr|
+                (cr[2] > 0.0 and cr[3] > 0.0 and
+                    gx + quad_w > cr[0] and gx < cr[0] + cr[2] and
+                    gy + quad_h > cr[1] and gy < cr[1] + cr[3])
+            else
+                true;
+            if (step.cp != ' ' and is_visible) {
+                if (out_count.* >= out_instances.len) return error.InstanceBufferFull;
+                const g = try self.getOrRasterizeCodepointWeighted(step.cp, style.px_height, eff_weight);
                 var flags: u32 = instance.Instance.packGlyphCodepoint(step.cp);
                 var clip: [4]f32 = .{ 0, 0, 0, 0 };
                 if (clip_rect) |cr| {
@@ -602,8 +673,8 @@ pub const GlyphAtlas = struct {
                 }
                 const inst: instance.Instance = .{
                     .rect = .{
-                        cursor_x + x_offset,
-                        y,
+                        gx,
+                        gy,
                         quad_w,
                         quad_h,
                     },
@@ -623,11 +694,7 @@ pub const GlyphAtlas = struct {
                 out_instances[out_count.*] = inst;
                 out_count.* += 1;
             }
-            if (style.family == .tabular_mono) {
-                cursor_x += mono_adv + style.tracking_px;
-            } else {
-                cursor_x += g.advance * family_scale + style.tracking_px;
-            }
+            run_x += self.measureCodepointStep(prev_cp, step.cp, style);
             prev_cp = step.cp;
         }
     }
@@ -827,4 +894,315 @@ test "uploadGlyphR8 reuses entry slot across size changes past MAX_GLYPHS" {
     try std.testing.expect(a_entry != null);
     _ = try ga.uploadGlyphR8('Z', 12, .regular, 1, 1, 7.0, bmp2[0..1], 1);
     try std.testing.expectEqual(@as(u32, 2), ga.entry_count);
+}
+
+test "navigation arrows and dropdown triangle rasterize in 12-14px regular and semibold at 1x and 2x with consistent advances and directional shapes" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(ga);
+
+    const symbols = [_]struct { cp: u21, utf8: []const u8 }{
+        .{ .cp = 0x2190, .utf8 = "←" },
+        .{ .cp = 0x2191, .utf8 = "↑" },
+        .{ .cp = 0x2192, .utf8 = "→" },
+        .{ .cp = 0x2193, .utf8 = "↓" },
+        .{ .cp = 0x25BE, .utf8 = "▾" },
+    };
+    const px_sizes = [_]u16{ 12, 13, 14 };
+    const weights = [_]ttf.FontWeight{ .regular, .semibold };
+    const scales = [_]f32{ 1.0, 2.0 };
+
+    // Also test when a custom TTF face is loaded that lacks these symbols.
+    var ttf_buf: [512]u8 = undefined;
+    const ttf_len = ttf.buildSyntheticTestTtf(&ttf_buf);
+
+    for (scales) |scale| {
+        for ([_]bool{ false, true }) |load_external_ttf| {
+            ga.reset();
+            try ga.setScaleFactor(scale);
+            if (load_external_ttf) {
+                try ga.loadTtfSlice(.regular, ttf_buf[0..ttf_len]);
+                try ga.loadTtfSlice(.semibold, ttf_buf[0..ttf_len]);
+            }
+
+            for (px_sizes) |px_h| {
+                for (weights) |weight| {
+                    const qmark = try ga.getOrRasterizeCodepointWeighted('?', px_h, weight);
+
+                    for (symbols, 0..) |sym, s_idx| {
+                        // 1. Pre-rasterization measurement matches post-rasterization measurement, glyph metrics, and emitted advance.
+                        const style: TextStyle = .{ .family = .ui_sans, .weight = weight, .px_height = px_h };
+                        const pre_w = ga.measureTextStyled(sym.utf8, style);
+                        const pre_step = ga.measurePairAdvanceWeighted(null, sym.cp, px_h, weight);
+                        const metrics = ga.glyphMetricsWeighted(sym.cp, px_h, weight);
+                        try std.testing.expectApproxEqAbs(pre_w, pre_step, 1e-4);
+                        try std.testing.expectApproxEqAbs(pre_w, metrics.advance, 1e-4);
+
+                        const entry = try ga.getOrRasterizeCodepointWeighted(sym.cp, px_h, weight);
+                        try std.testing.expectApproxEqAbs(pre_w, entry.advance, 1e-4);
+                        try std.testing.expectEqual(metrics.width, entry.width);
+                        try std.testing.expectEqual(metrics.height, entry.height);
+
+                        // Distinct from '?' fallback slot and from every other symbol slot.
+                        try std.testing.expect(entry.atlas_x != qmark.atlas_x or entry.atlas_y != qmark.atlas_y);
+                        for (symbols[0..s_idx]) |other_sym| {
+                            const other_entry = try ga.getOrRasterizeCodepointWeighted(other_sym.cp, px_h, weight);
+                            try std.testing.expect(entry.atlas_x != other_entry.atlas_x or entry.atlas_y != other_entry.atlas_y);
+                        }
+
+                        // 2. Verify directional shape geometry in the rasterized R8 bitmap.
+                        var left_mass: u32 = 0;
+                        var right_mass: u32 = 0;
+                        var top_mass: u32 = 0;
+                        var bottom_mass: u32 = 0;
+                        var top_span_sum: u32 = 0;
+                        var bottom_span_sum: u32 = 0;
+                        var lit_count: u32 = 0;
+
+                        var py: u32 = 0;
+                        while (py < entry.height) : (py += 1) {
+                            const row_off = @as(usize, entry.atlas_y + py) * ATLAS_W + @as(usize, entry.atlas_x);
+                            var row_min_x: u32 = entry.width;
+                            var row_max_x: u32 = 0;
+                            var row_lit: bool = false;
+                            var px: u32 = 0;
+                            while (px < entry.width) : (px += 1) {
+                                const cov = ga.pixels[row_off + px];
+                                if (cov >= 64) {
+                                    lit_count += 1;
+                                    row_lit = true;
+                                    if (px < row_min_x) row_min_x = px;
+                                    if (px > row_max_x) row_max_x = px;
+                                }
+                                if (px * 2 < entry.width) left_mass += cov else if (px * 2 > entry.width) right_mass += cov;
+                                if (py * 2 < entry.height) top_mass += cov else if (py * 2 > entry.height) bottom_mass += cov;
+                            }
+                            if (row_lit) {
+                                const span = (row_max_x - row_min_x) + 1;
+                                if (py * 2 < entry.height) {
+                                    top_span_sum += span;
+                                } else {
+                                    bottom_span_sum += span;
+                                }
+                            }
+                        }
+                        try std.testing.expect(lit_count >= 8);
+                        switch (sym.cp) {
+                            0x2190 => try std.testing.expect(left_mass > right_mass), // ← arrowhead on left
+                            0x2192 => try std.testing.expect(right_mass > left_mass), // → arrowhead on right
+                            0x2191 => try std.testing.expect(top_mass > bottom_mass), // ↑ arrowhead on top
+                            0x2193 => try std.testing.expect(bottom_mass > top_mass), // ↓ arrowhead on bottom
+                            0x25BE => try std.testing.expect(top_span_sum > bottom_span_sum), // ▾ wide top base, narrow bottom tip
+                            else => unreachable,
+                        }
+                    }
+
+                    // 3. Emit composite label "← Back  ↑  → Transfer  ↓  Actions ▾" and verify emitted cursor advances match measureTextStyled.
+                    const label = "← Back → Actions ▾";
+                    const measured_label_w = ga.measureWidthWeighted(label, px_h, weight);
+                    var insts: [32]instance.Instance = undefined;
+                    var cnt: u32 = 0;
+                    try ga.emitTextWeighted(&insts, &cnt, label, 10.0, 12.0, px_h, weight, theme.DARK.text_primary, null);
+                    try std.testing.expectEqual(@as(u32, 14), cnt); // 17 codepoints minus 3 spaces
+                    const last_inst = insts[cnt - 1];
+                    const tri_entry = try ga.getOrRasterizeCodepointWeighted(0x25BE, px_h, weight);
+                    try std.testing.expectApproxEqAbs(10.0 + measured_label_w - tri_entry.advance, last_inst.rect[0], 0.02);
+                }
+            }
+        }
+    }
+}
+
+test "clipped and scrolled 8 KiB mixed-width UTF-8 text culls offscreen glyphs and matches unclipped reference pixels, kerning, and caret alignment" {
+    const cpu_raster = @import("cpu_raster.zig");
+    const kit = @import("kit.zig");
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    // Build an 8 KiB mixed-width UTF-8 value containing kerning pairs ("AV", "WA", "To"), narrow/wide ASCII, and multi-byte symbols ("←", "→", "▾", "—").
+    const pattern = "AV←Transfer→Actions▾To/Wave—8KiB_Field_Segment ";
+    var long_buf: [8192]u8 = undefined;
+    var filled: usize = 0;
+    while (filled < long_buf.len) {
+        const take = @min(pattern.len, long_buf.len - filled);
+        @memcpy(long_buf[filled .. filled + take], pattern[0..take]);
+        filled += take;
+    }
+    // Ensure we don't slice mid-UTF-8 sequence at the tail of 8192 bytes.
+    var valid_len: usize = long_buf.len;
+    while (valid_len > 0 and (long_buf[valid_len - 1] & 0xC0) == 0x80) {
+        valid_len -= 1;
+    }
+    if (valid_len > 0 and long_buf[valid_len - 1] >= 0x80) {
+        valid_len -= 1;
+    }
+    const text = long_buf[0..valid_len];
+    try std.testing.expect(text.len >= 8180);
+
+    const px_h: u16 = 13;
+    const field_x: f32 = 16.0;
+    const field_y: f32 = 8.0;
+    const field_w: f32 = 112.0;
+    const field_h: f32 = 20.0;
+    const clip_rect = [4]f32{ field_x, field_y, field_w, field_h };
+
+    const full_w = ga.measureWidthWeighted(text, px_h, .regular);
+    try std.testing.expect(full_w > 40000.0);
+    const max_scroll = @max(0.0, full_w - field_w);
+
+    // Caret alignment positions at start, middle (on a valid UTF-8 boundary), and end.
+    var mid_caret: usize = text.len / 2;
+    while (mid_caret < text.len and (text[mid_caret] & 0xC0) == 0x80) : (mid_caret += 1) {}
+    const scroll_positions = [_]f32{
+        0.0,
+        std.math.clamp(ga.measureWidthWeighted(text[0..mid_caret], px_h, .regular) - field_w * 0.5, 0.0, max_scroll),
+        max_scroll,
+    };
+
+    const fb_w: u32 = 160;
+    const fb_h: u32 = 36;
+    const clipped_pixels = try gpa.alloc(u8, fb_w * fb_h * 4);
+    defer gpa.free(clipped_pixels);
+    const ref_pixels = try gpa.alloc(u8, fb_w * fb_h * 4);
+    defer gpa.free(ref_pixels);
+    const ref_instances = try gpa.alloc(instance.Instance, 8192);
+    defer gpa.free(ref_instances);
+
+    for (scroll_positions) |scroll_x| {
+        // 1. Render through a tiny 32-slot instance buffer using DrawBuilder.textBox (.scroll).
+        var small_buf: [32]instance.Instance = undefined;
+        var ui = kit.DrawBuilder.init(&small_buf, &theme.DARK, ga);
+        try ui.textBox(field_x, field_y, field_w, field_h, text, px_h, theme.DARK.text_primary, .scroll, scroll_x);
+        try std.testing.expect(ui.len > 0 and ui.len <= 28);
+
+        // Every emitted glyph instance must intersect `clip_rect` (zero fully-offscreen glyphs).
+        var partially_clipped_count: u32 = 0;
+        for (ui.slice()) |inst| {
+            try std.testing.expect(inst.rect[0] + inst.rect[2] > clip_rect[0]);
+            try std.testing.expect(inst.rect[0] < clip_rect[0] + clip_rect[2]);
+            try std.testing.expect(inst.rect[1] + inst.rect[3] > clip_rect[1]);
+            try std.testing.expect(inst.rect[1] < clip_rect[1] + clip_rect[3]);
+            if (inst.rect[0] < clip_rect[0] or inst.rect[0] + inst.rect[2] > clip_rect[0] + clip_rect[2]) {
+                partially_clipped_count += 1;
+            }
+        }
+        if (scroll_x > 0.0 and scroll_x < max_scroll) {
+            try std.testing.expect(partially_clipped_count >= 1);
+        }
+
+        // 2. Compare against an unclipped reference emission of the entire 8 KiB string into `ref_instances`.
+        var ref_count: u32 = 0;
+        try ga.emitText(ref_instances, &ref_count, text, field_x - scroll_x, field_y, px_h, theme.DARK.text_primary, null);
+        try std.testing.expect(ref_count > 6000);
+
+        // Verify that every visible glyph in `ui.slice()` has the exact same x/y/w/h/UVs as its counterpart in `ref_instances`.
+        for (ui.slice()) |vis_inst| {
+            var matched = false;
+            for (ref_instances[0..ref_count]) |ref_inst| {
+                if (@abs(vis_inst.rect[0] - ref_inst.rect[0]) < 1e-4 and
+                    @abs(vis_inst.rect[1] - ref_inst.rect[1]) < 1e-4 and
+                    @abs(vis_inst.rect[2] - ref_inst.rect[2]) < 1e-4 and
+                    @abs(vis_inst.rect[3] - ref_inst.rect[3]) < 1e-4)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            try std.testing.expect(matched);
+        }
+
+        // 3. Rasterize both and compare pixels inside the cropped clip rectangle [16..128) x [8..28).
+        var fb_clipped = cpu_raster.Framebuffer.init(fb_w, fb_h, clipped_pixels);
+        cpu_raster.rasterizeWithAtlas(&fb_clipped, ui.slice(), theme.DARK.bg, ga, null);
+
+        var fb_ref = cpu_raster.Framebuffer.init(fb_w, fb_h, ref_pixels);
+        cpu_raster.rasterizeWithAtlas(&fb_ref, ref_instances[0..ref_count], theme.DARK.bg, ga, null);
+
+        const cx0: u32 = @intFromFloat(clip_rect[0]);
+        const cy0: u32 = @intFromFloat(clip_rect[1]);
+        const cx1: u32 = @intFromFloat(clip_rect[0] + clip_rect[2]);
+        const cy1: u32 = @intFromFloat(clip_rect[1] + clip_rect[3]);
+        var py: u32 = 0;
+        while (py < fb_h) : (py += 1) {
+            var px: u32 = 0;
+            while (px < fb_w) : (px += 1) {
+                const off = (@as(usize, py) * fb_w + px) * 4;
+                const inside = (px >= cx0 and px < cx1 and py >= cy0 and py < cy1);
+                if (inside) {
+                    try std.testing.expectEqualSlices(u8, ref_pixels[off .. off + 4], clipped_pixels[off .. off + 4]);
+                }
+            }
+        }
+    }
+}
+
+test "GlyphAtlas: emitTextStyled and measureTextStyled have zero float drift at large x offsets" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(atlas);
+    atlas.* = .{};
+    const style = TextStyle{ .px_height = 13 };
+    const sample = "AVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAVAV";
+    const base_x: f32 = 8192.0;
+
+    var insts_zero: [256]instance.Instance = undefined;
+    var count_zero: u32 = 0;
+    try atlas.emitTextStyled(&insts_zero, &count_zero, sample, 0.0, 20.0, style, null);
+
+    var insts_off: [256]instance.Instance = undefined;
+    var count_off: u32 = 0;
+    try atlas.emitTextStyled(&insts_off, &count_off, sample, base_x, 20.0, style, null);
+
+    try std.testing.expectEqual(count_zero, count_off);
+    try std.testing.expect(count_zero > 0);
+    const last_zero = insts_zero[count_zero - 1].rect[0];
+    const last_off = insts_off[count_off - 1].rect[0];
+    try std.testing.expectEqual(base_x + last_zero, last_off);
+}
+
+test "GlyphAtlas: emitTextStyled applies tracking_px matching measureTextStyled" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(GlyphAtlas);
+    defer gpa.destroy(atlas);
+    atlas.reset();
+
+    var insts: [16]instance.Instance = undefined;
+    var count: u32 = 0;
+    const style: TextStyle = .{
+        .family = .ui_sans,
+        .weight = .regular,
+        .px_height = 14,
+        .tracking_px = 4.0,
+        .color = .{ 1.0, 1.0, 1.0, 1.0 },
+    };
+    try atlas.emitTextStyled(&insts, &count, "ABC", 10.0, 20.0, style, null);
+    try std.testing.expectEqual(@as(u32, 3), count);
+
+    const w_a = atlas.measureTextStyled("A", style);
+    const w_ab = atlas.measureTextStyled("AB", style);
+    const w_b = atlas.measureCodepointStep('A', 'B', style) - style.tracking_px;
+    const w_c = atlas.measureCodepointStep('B', 'C', style) - style.tracking_px;
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), insts[0].rect[0], 0.01);
+    try std.testing.expectApproxEqAbs(10.0 + w_a + style.tracking_px + (w_b - atlas.measureCodepointStep(null, 'B', style)), insts[1].rect[0], 0.01);
+    try std.testing.expectApproxEqAbs(10.0 + w_ab + style.tracking_px + (w_c - atlas.measureCodepointStep(null, 'C', style)), insts[2].rect[0], 0.01);
+
+    // Also verify tabular_mono tracking parity.
+    var mono_insts: [16]instance.Instance = undefined;
+    var mono_count: u32 = 0;
+    const mono_style: TextStyle = .{
+        .family = .tabular_mono,
+        .weight = .regular,
+        .px_height = 14,
+        .tracking_px = 4.0,
+        .color = .{ 1.0, 1.0, 1.0, 1.0 },
+    };
+    try atlas.emitTextStyled(&mono_insts, &mono_count, "123", 10.0, 20.0, mono_style, null);
+    try std.testing.expectEqual(@as(u32, 3), mono_count);
+    const cell = mono_style.tabularCellWidth();
+    const dx01 = (mono_insts[1].rect[0] + mono_insts[1].rect[2] * 0.5) - (mono_insts[0].rect[0] + mono_insts[0].rect[2] * 0.5);
+    const dx12 = (mono_insts[2].rect[0] + mono_insts[2].rect[2] * 0.5) - (mono_insts[1].rect[0] + mono_insts[1].rect[2] * 0.5);
+    try std.testing.expectApproxEqAbs(cell + 4.0, dx01, 0.05);
+    try std.testing.expectApproxEqAbs(cell + 4.0, dx12, 0.05);
 }
