@@ -1,0 +1,932 @@
+export const DOM_PATCH_MAGIC = 0xB0D7;
+export const PATCH_SIZE = 128;
+export const PATCH_FLAG_CHECKED = 1 << 0;
+export const PATCH_FLAG_FOCUSABLE = 1 << 1;
+export const PATCH_FLAG_FOCUSED = 1 << 2;
+export const PATCH_FLAG_RESYNC_BEGIN = 1 << 3;
+export const PATCH_FLAG_RESYNC_END = 1 << 4;
+
+export const OP_SET_TEXT = 1;
+export const OP_SET_CHECKED = 2;
+export const OP_SET_FOCUS = 3;
+export const OP_SET_RECT = 4;
+export const OP_INSERT_NODE = 5;
+export const OP_REMOVE_NODE = 6;
+export const OP_SET_HREF = 7;
+export const OP_PUSH_ROUTE = 8;
+export const OP_REPLACE_ROUTE = 9;
+export const OP_MOUNT_ISLAND = 10;
+export const OP_RESYNC = 11;
+export const OP_REMOVE_SURFACE = 12;
+
+export const ROLE_TAG = {
+  0: "div",      // container
+  1: "button",   // button
+  2: "button",   // switch_ctrl
+  3: "p",        // text
+  4: "span",     // badge
+  5: "div",      // panel
+  6: "h2",       // heading
+  7: "nav",      // nav
+  8: "a",        // link
+  9: "input",    // input
+  10: "canvas",  // canvas_island
+};
+
+export const ROLE_NAME = {
+  0: "container",
+  1: "button",
+  2: "switch_ctrl",
+  3: "text",
+  4: "badge",
+  5: "panel",
+  6: "heading",
+  7: "nav",
+  8: "link",
+  9: "input",
+  10: "canvas_island",
+};
+
+const decoder = new TextDecoder("utf-8");
+
+export function isSafeHref(url) {
+  if (typeof url !== "string" || url.length === 0) return false;
+  for (let i = 0; i < url.length; i++) {
+    const c = url.charCodeAt(i);
+    if (c <= 0x20 || c >= 0x7f || c === 0x5c || c === 0x3c || c === 0x3e || c === 0x22 || c === 0x27) {
+      return false;
+    }
+  }
+  if (url.startsWith("/") && !url.startsWith("//")) return true;
+  if (url.startsWith("#")) return true;
+  return url.startsWith("https://") || url.startsWith("http://");
+}
+
+function makeResyncPatch() {
+  return {
+    op: OP_RESYNC,
+    role: 0,
+    nodeId: 0,
+    parentId: 0,
+    surfaceId: 0,
+    rect: [0, 0, 0, 0],
+    flags: 0,
+    text: "",
+  };
+}
+
+export function decodePatchBuffer(bytes) {
+  if (!bytes || bytes.byteLength === 0) return [];
+  if (bytes.byteLength % PATCH_SIZE !== 0) {
+    return [makeResyncPatch()];
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = bytes.byteLength / PATCH_SIZE;
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const base = i * PATCH_SIZE;
+    const magic = view.getUint16(base + 0, true);
+    const op = view.getUint8(base + 2);
+    if (magic !== DOM_PATCH_MAGIC || op < OP_SET_TEXT || op > OP_REMOVE_SURFACE) {
+      out.push(makeResyncPatch());
+      break;
+    }
+    const role = view.getUint8(base + 3);
+    const nodeId = view.getUint32(base + 4, true);
+    const parentId = view.getUint32(base + 8, true);
+    const surfaceId = view.getUint32(base + 12, true);
+    const rect = [
+      view.getFloat32(base + 16, true),
+      view.getFloat32(base + 20, true),
+      view.getFloat32(base + 24, true),
+      view.getFloat32(base + 28, true),
+    ];
+    const flags = view.getUint8(base + 32);
+    const rawTextLen = view.getUint8(base + 33);
+    if (rawTextLen > 92) {
+      out.push(makeResyncPatch());
+      break;
+    }
+    const text = rawTextLen > 0 ? decoder.decode(bytes.subarray(base + 36, base + 36 + rawTextLen)) : "";
+    out.push({ op, role, nodeId, parentId, surfaceId, rect, flags, text });
+  }
+  return out;
+}
+
+export const WEBGL2_UBER_VERTEX_GLSL = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec4 i_rect;        // x, y, w, h (or x0, y0, x1, y1 for segment)\nlayout(location = 1) in vec4 i_radii;       // r_tl, r_tr, r_br, r_bl (or atlas UVs for glyph/image)\nlayout(location = 2) in vec4 i_fill_rgba;\nlayout(location = 3) in vec4 i_border_rgba;\nlayout(location = 4) in vec4 i_shadow_rgba;\nlayout(location = 5) in vec4 i_clip_rect;\nlayout(location = 6) in vec4 i_params;      // border_w, shadow_blur, shadow_ox (or image corner_r), shadow_oy\nlayout(location = 7) in uvec4 i_meta;       // kind, flags, z_order, node_id\nuniform vec2 u_viewport;                    // logical CSS viewport (width, height)\nout vec2 v_logical_pos;\nflat out vec4 v_rect;\nflat out vec4 v_radii;\nflat out vec4 v_fill_rgba;\nflat out vec4 v_border_rgba;\nflat out vec4 v_shadow_rgba;\nflat out vec4 v_clip_rect;\nflat out vec4 v_params;\nflat out uint v_kind;\nflat out uint v_flags;\nvoid main() {\n    vec2 corners[6] = vec2[6](\n        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),\n        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)\n    );\n    vec2 uv = corners[gl_VertexID % 6];\n    float pad = (i_meta.x == 0u) ? (i_params.y * 2.5 + 2.0) : 2.0;\n    vec2 box_min = (i_meta.x == 4u) ? (min(i_rect.xy, i_rect.zw) - vec2(i_params.x + pad))\n                 : (i_meta.x == 5u) ? (i_rect.xy - vec2(i_rect.z + i_rect.w + pad))\n                 : (i_rect.xy - vec2(pad));\n    vec2 box_max = (i_meta.x == 4u) ? (max(i_rect.xy, i_rect.zw) + vec2(i_params.x + pad))\n                 : (i_meta.x == 5u) ? (i_rect.xy + vec2(i_rect.z + i_rect.w + pad))\n                 : (i_rect.xy + i_rect.zw + vec2(pad));\n    vec2 p = mix(box_min, box_max, uv);\n    vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);\n    gl_Position = vec4(ndc, 0.0, 1.0);\n    v_logical_pos = p;\n    v_rect = i_rect;\n    v_radii = i_radii;\n    v_fill_rgba = i_fill_rgba;\n    v_border_rgba = i_border_rgba;\n    v_shadow_rgba = i_shadow_rgba;\n    v_clip_rect = i_clip_rect;\n    v_params = i_params;\n    v_kind = i_meta.x;\n    v_flags = i_meta.y;\n}";
+export const WEBGL2_UBER_FRAGMENT_GLSL = "#version 300 es\nprecision highp float;\nin vec2 v_logical_pos;\nflat in vec4 v_rect;\nflat in vec4 v_radii;\nflat in vec4 v_fill_rgba;\nflat in vec4 v_border_rgba;\nflat in vec4 v_shadow_rgba;\nflat in vec4 v_clip_rect;\nflat in vec4 v_params;\nflat in uint v_kind;\nflat in uint v_flags;\nuniform sampler2D u_glyph_atlas;\nuniform sampler2D u_image_atlas;\nuniform vec2 u_glyph_atlas_size;\nuniform vec2 u_image_atlas_size;\nout vec4 fragColor;\nconst uint KIND_BOX = 0u;\nconst uint KIND_GLYPH = 1u;\nconst uint KIND_BLUR = 2u;\nconst uint KIND_GLOW = 3u;\nconst uint KIND_SEGMENT = 4u;\nconst uint KIND_ARC = 5u;\nconst uint KIND_IMAGE = 6u;\nconst uint FLAG_CLIP = 1u;\nconst uint FLAG_GRADIENT = 2u;\nconst uint FLAG_SPECULAR = 4u;\nfloat sdRoundedBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + r;\n    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n}\nfloat sdRoundedBox4(vec2 p, vec2 b, vec4 r) {\n    r.xy = (p.x > 0.0) ? r.yz : r.xw;\n    float rad = (p.y > 0.0) ? r.y : r.x;\n    vec2 q = abs(p) - b + rad;\n    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;\n}\nfloat sdSegment(vec2 p, vec2 a, vec2 b) {\n    vec2 pa = p - a, ba = b - a;\n    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);\n    return length(pa - ba * h);\n}\nvoid main() {\n    if ((v_flags & FLAG_CLIP) != 0u) {\n        if (v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||\n            v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {\n            discard;\n        }\n    }\n    if (v_kind == KIND_GLYPH) {\n        vec2 t = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4));\n        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;\n        vec2 atlas_sz = max(u_glyph_atlas_size, vec2(1.0));\n        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / atlas_sz;\n        float cov = texture(u_glyph_atlas, uv).r;\n        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);\n    } else if (v_kind == KIND_BLUR) {\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(min(half_ext.x, half_ext.y)));\n        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float cov = clamp(0.5 - sd, 0.0, 1.0);\n        if (cov <= 0.001) discard;\n        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);\n        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);\n        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, cov - inner) / max(cov, 1e-4);\n            col = mix(col, v_border_rgba, ring);\n        }\n        fragColor = vec4(col.rgb, col.a * cov);\n    } else if (v_kind == KIND_GLOW) {\n        vec2 half_ext = max(v_rect.zw * 0.5, vec2(1.0));\n        vec2 center = v_rect.xy + half_ext;\n        float d = length((v_logical_pos - center) / half_ext);\n        float t = clamp(1.0 - d, 0.0, 1.0);\n        float falloff = t * t * (3.0 - 2.0 * t);\n        if (falloff <= 0.001) discard;\n        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);\n    } else if (v_kind == KIND_ARC) {\n        float sweep = clamp(v_radii.y, 0.0, 6.2831853);\n        if (sweep <= 1e-4) discard;\n        vec2 d = v_logical_pos - v_rect.xy;\n        float radius = v_rect.z;\n        float half_t = max(0.5, v_rect.w * 0.5);\n        float rel = mod(atan(d.y, d.x) - v_radii.x, 6.2831853);\n        float arc_d = abs(length(d) - radius);\n        if (rel > sweep) {\n            vec2 c0 = vec2(cos(v_radii.x), sin(v_radii.x)) * radius;\n            float end_a = v_radii.x + sweep;\n            vec2 c1 = vec2(cos(end_a), sin(end_a)) * radius;\n            arc_d = min(length(d - c0), length(d - c1));\n        }\n        float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);\n        vec4 out_col = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);\n        float glow_r = max(v_radii.z, v_params.y);\n        if (glow_r > 0.5 && v_shadow_rgba.a > 0.001) {\n            float gt = clamp(1.0 - max(0.0, arc_d - half_t) / glow_r, 0.0, 1.0);\n            float ga = v_shadow_rgba.a * gt * gt * (1.0 - cov);\n            out_col = vec4(mix(v_shadow_rgba.rgb, out_col.rgb, clamp(out_col.a / max(out_col.a + ga, 1e-4), 0.0, 1.0)), min(1.0, out_col.a + ga));\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_IMAGE) {\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));\n        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);\n        float cov = clamp(0.5 - sd, 0.0, 1.0);\n        if (cov <= 0.001) discard;\n        vec2 t = clamp((v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4)), 0.0, 1.0);\n        vec2 img_sz = max(u_image_atlas_size, vec2(1.0));\n        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / img_sz;\n        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;\n        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, cov - inner) / max(cov, 1e-4);\n            float ba = clamp(v_border_rgba.a * ring, 0.0, 1.0);\n            float out_a = ba + tex.a * (1.0 - ba);\n            vec3 out_rgb = (v_border_rgba.rgb * ba + tex.rgb * tex.a * (1.0 - ba)) / max(out_a, 1e-4);\n            tex = vec4(out_rgb, out_a);\n        }\n        fragColor = vec4(tex.rgb, tex.a * cov);\n    } else if (v_kind == KIND_SEGMENT) {\n        float r = max(0.5, v_params.x * 0.5);\n        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);\n        float cov = clamp(0.5 + (r - d), 0.0, 1.0);\n        if (cov <= 0.001) discard;\n        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);\n    } else {\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(min(half_ext.x, half_ext.y)));\n        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float cov = clamp(0.5 - sd, 0.0, 1.0);\n        bool has_grad = (v_flags & FLAG_GRADIENT) != 0u;\n        bool has_spec = (v_flags & FLAG_SPECULAR) != 0u;\n        float sh_blur = v_params.y;\n        vec2 sh_off = (!has_grad && !has_spec) ? v_params.zw : vec2(0.0);\n        float sh_a = 0.0;\n        if (sh_blur > 0.5 && v_shadow_rgba.a > 0.001) {\n            float sh_d = sdRoundedBox4((v_logical_pos - center) - sh_off, half_ext, r4);\n            float st = clamp(1.0 - max(0.0, sh_d) / (sh_blur * 1.6), 0.0, 1.0);\n            sh_a = v_shadow_rgba.a * st * st * (1.0 - cov);\n        }\n        vec4 col = v_fill_rgba;\n        if (has_grad) {\n            float gy = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);\n            col = mix(v_fill_rgba, v_border_rgba, gy);\n        }\n        if (!has_grad && v_params.x > 0.01 && v_border_rgba.a > 0.01) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, cov - inner) / max(cov, 1e-4);\n            col = mix(col, v_border_rgba, ring);\n        }\n        if (has_spec && (v_logical_pos.y - v_rect.y) < 3.0 && v_params.w > 0.001) {\n            float spec = clamp(1.0 - (v_logical_pos.y - v_rect.y) / 3.0, 0.0, 1.0) * clamp(v_params.w, 0.0, 1.0) * 0.35;\n            col.rgb = min(vec3(1.0), col.rgb + vec3(spec));\n        }\n        float box_a = col.a * cov;\n        float total_a = min(1.0, box_a + sh_a);\n        if (total_a <= 0.001) discard;\n        vec3 rgb = (col.rgb * box_a + v_shadow_rgba.rgb * sh_a) / max(total_a, 1e-4);\n        fragColor = vec4(rgb, total_a);\n    }\n}";
+const DEFAULT_VERT_GLSL = WEBGL2_UBER_VERTEX_GLSL;
+const DEFAULT_FRAG_GLSL = WEBGL2_UBER_FRAGMENT_GLSL;
+
+export function readWasmWebGL2Shaders(wasmExports) {
+  if (
+    !wasmExports ||
+    !wasmExports.memory ||
+    typeof wasmExports.burin_wasm_webgl2_vert_glsl_ptr !== "function" ||
+    typeof wasmExports.burin_wasm_webgl2_vert_glsl_len !== "function" ||
+    typeof wasmExports.burin_wasm_webgl2_frag_glsl_ptr !== "function" ||
+    typeof wasmExports.burin_wasm_webgl2_frag_glsl_len !== "function"
+  ) {
+    return {
+      vertexGlsl: WEBGL2_UBER_VERTEX_GLSL,
+      fragmentGlsl: WEBGL2_UBER_FRAGMENT_GLSL,
+    };
+  }
+  const vPtr = wasmExports.burin_wasm_webgl2_vert_glsl_ptr();
+  const vLen = wasmExports.burin_wasm_webgl2_vert_glsl_len();
+  const fPtr = wasmExports.burin_wasm_webgl2_frag_glsl_ptr();
+  const fLen = wasmExports.burin_wasm_webgl2_frag_glsl_len();
+  return {
+    vertexGlsl: decoder.decode(new Uint8Array(wasmExports.memory.buffer, vPtr, vLen)),
+    fragmentGlsl: decoder.decode(new Uint8Array(wasmExports.memory.buffer, fPtr, fLen)),
+  };
+}
+
+export class BurinWebGL2Island {
+  constructor(canvas, vertexGlsl = DEFAULT_VERT_GLSL, fragmentGlsl = DEFAULT_FRAG_GLSL) {
+    const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
+    if (!gl) throw new Error("WebGL2 unavailable");
+    this.canvas = canvas;
+    this.gl = gl;
+    if (vertexGlsl && typeof vertexGlsl === "object") {
+      const resolved = readWasmWebGL2Shaders(vertexGlsl.wasmExports || vertexGlsl);
+      this.vertexGlsl = vertexGlsl.vertexGlsl || resolved.vertexGlsl;
+      this.fragmentGlsl = vertexGlsl.fragmentGlsl || resolved.fragmentGlsl;
+    } else {
+      this.vertexGlsl = vertexGlsl;
+      this.fragmentGlsl = fragmentGlsl;
+    }
+    this.contextLost = false;
+    this.glyphSize = [1024, 1024];
+    this.imageSize = [512, 512];
+    this._lastGlyphBytes = null;
+    this._lastImageBytes = null;
+    this._initGlResources();
+
+    this._onContextLost = (ev) => {
+      ev.preventDefault?.();
+      this.contextLost = true;
+    };
+    this._onContextRestored = () => {
+      this.contextLost = false;
+      this._initGlResources();
+      if (this._lastGlyphBytes) {
+        this.uploadGlyphAtlasR8(this.glyphSize[0], this.glyphSize[1], this._lastGlyphBytes);
+      }
+      if (this._lastImageBytes) {
+        this.uploadImageAtlasRgba(this.imageSize[0], this.imageSize[1], this._lastImageBytes);
+      }
+    };
+    if (typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("webglcontextlost", this._onContextLost);
+      canvas.addEventListener("webglcontextrestored", this._onContextRestored);
+    }
+  }
+
+  _initGlResources() {
+    const gl = this.gl;
+    this.program = this._compileProgram(gl, this.vertexGlsl, this.fragmentGlsl);
+    this.vao = gl.createVertexArray();
+    this.instanceBuf = gl.createBuffer();
+    this.glyphTex = this._createTexture(gl, gl.TEXTURE0, false);
+    this.imageTex = this._createTexture(gl, gl.TEXTURE1, true);
+    this.uViewport = gl.getUniformLocation(this.program, "u_viewport");
+    this.uGlyphAtlas = gl.getUniformLocation(this.program, "u_glyph_atlas");
+    this.uImageAtlas = gl.getUniformLocation(this.program, "u_image_atlas");
+    this.uGlyphSize = gl.getUniformLocation(this.program, "u_glyph_atlas_size");
+    this.uImageSize = gl.getUniformLocation(this.program, "u_image_atlas_size");
+
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf);
+    const stride = 128;
+    for (let loc = 0; loc < 7; loc++) {
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, loc * 16);
+      gl.vertexAttribDivisor(loc, 1);
+    }
+    gl.enableVertexAttribArray(7);
+    gl.vertexAttribIPointer(7, 4, gl.UNSIGNED_INT, stride, 112);
+    gl.vertexAttribDivisor(7, 1);
+    gl.bindVertexArray(null);
+  }
+
+  _compileProgram(gl, vsSrc, fsSrc) {
+    const compile = (type, src) => {
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        const log = gl.getShaderInfoLog(sh);
+        gl.deleteShader(sh);
+        throw new Error(`Shader compile error: ${log}`);
+      }
+      return sh;
+    };
+    let vs = null;
+    let fs = null;
+    let prog = null;
+    try {
+      vs = compile(gl.VERTEX_SHADER, vsSrc);
+      fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        const log = gl.getProgramInfoLog(prog);
+        gl.deleteProgram(prog);
+        prog = null;
+        throw new Error(`Program link error: ${log}`);
+      }
+      return prog;
+    } finally {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+    }
+  }
+
+  _createTexture(gl, unit, isRgba) {
+    gl.activeTexture(unit);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    if (isRgba) {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+    } else {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+    }
+    return tex;
+  }
+
+  uploadGlyphAtlasR8(width, height, r8Bytes) {
+    this.glyphSize = [width, height];
+    this._lastGlyphBytes = r8Bytes ? new Uint8Array(r8Bytes) : null;
+    if (this.contextLost || !this.gl || !this._lastGlyphBytes) return;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.glyphTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, this._lastGlyphBytes);
+  }
+
+  uploadImageAtlasRgba(width, height, rgbaBytes) {
+    this.imageSize = [width, height];
+    this._lastImageBytes = rgbaBytes ? new Uint8Array(rgbaBytes) : null;
+    if (this.contextLost || !this.gl || !this._lastImageBytes) return;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, this._lastImageBytes);
+  }
+
+  drawInstances(logicalW, logicalH, instanceBytes, clearRgba = [0.07, 0.08, 0.09, 1.0]) {
+    if (this.contextLost) return;
+    const gl = this.gl;
+    if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
+    const count = Math.floor(instanceBytes.byteLength / 128);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    const ca = clearRgba[3] ?? 1.0;
+    gl.clearColor((clearRgba[0] ?? 0.0) * ca, (clearRgba[1] ?? 0.0) * ca, (clearRgba[2] ?? 0.0) * ca, ca);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (count === 0) return;
+
+    gl.enable(gl.BLEND);
+    if (typeof gl.blendFuncSeparate === "function") {
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    }
+    gl.useProgram(this.program);
+    gl.uniform2f(this.uViewport, logicalW, logicalH);
+    gl.uniform1i(this.uGlyphAtlas, 0);
+    gl.uniform1i(this.uImageAtlas, 1);
+    gl.uniform2f(this.uGlyphSize, this.glyphSize[0], this.glyphSize[1]);
+    gl.uniform2f(this.uImageSize, this.imageSize[0], this.imageSize[1]);
+
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, instanceBytes, gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+    gl.bindVertexArray(null);
+  }
+
+  destroy() {
+    if (typeof this.canvas?.removeEventListener === "function") {
+      this.canvas.removeEventListener("webglcontextlost", this._onContextLost);
+      this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored);
+    }
+    const gl = this.gl;
+    if (!this.contextLost) {
+      gl.deleteTexture(this.glyphTex);
+      gl.deleteTexture(this.imageTex);
+      gl.deleteBuffer(this.instanceBuf);
+      gl.deleteVertexArray(this.vao);
+      gl.deleteProgram(this.program);
+    }
+  }
+}
+
+export class BurinDomHost {
+  constructor({ root, externalRoots = [], callbacks = {} }) {
+    this.root = root;
+    this.externalRoots = Array.isArray(externalRoots) ? externalRoots : [];
+    this.callbacks = callbacks;
+    this.nodes = new Map();
+    this.islands = new Map();
+    this.resizeObserver = null;
+    this.focusedNodeId = 0;
+    this._applyingFocus = false;
+    this._resyncActive = false;
+    this._resyncSeenNodes = null;
+    this._resyncSeenSurfaces = null;
+    this._indexExistingDom();
+    this._bindEvents();
+  }
+
+  _allRoots() {
+    return [this.root, ...this.externalRoots].filter(Boolean);
+  }
+
+  _shouldApplyInlineBoxSize(roleOrEl) {
+    if (typeof roleOrEl === "number") {
+      return roleOrEl !== 0 && roleOrEl !== 5 && roleOrEl !== 10;
+    }
+    if (typeof roleOrEl === "string") {
+      return roleOrEl !== "container" && roleOrEl !== "panel" && roleOrEl !== "canvas_island";
+    }
+    if (roleOrEl && typeof roleOrEl === "object") {
+      if (roleOrEl.tagName === "CANVAS" || roleOrEl.hasAttribute?.("data-burin-island-id")) return false;
+      const rName = roleOrEl.getAttribute?.("data-role") || "";
+      return rName !== "container" && rName !== "panel" && rName !== "canvas_island";
+    }
+    return true;
+  }
+
+  _indexExistingDom() {
+    if (typeof this.root?.querySelector === "function") {
+      const mainEl = this.root.querySelector("main[data-focused-node]");
+      if (mainEl) {
+        const fid = Number(mainEl.getAttribute("data-focused-node"));
+        if (Number.isFinite(fid) && fid > 0) this.focusedNodeId = fid;
+      }
+    }
+    for (const r of this._allRoots()) {
+      if (typeof r.querySelectorAll !== "function") continue;
+      const els = r.querySelectorAll("[data-node-id]");
+      for (const el of els) {
+        const id = Number(el.getAttribute("data-node-id"));
+        if (Number.isFinite(id) && id > 0) {
+          this.nodes.set(id, el);
+          const rectAttr = el.getAttribute?.("data-rect");
+          if (rectAttr && el.style && this._shouldApplyInlineBoxSize(el)) {
+            const parts = rectAttr.split(",").map(Number);
+            if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+              el.style.boxSizing = "border-box";
+              el.style.width = `${parts[2]}px`;
+              el.style.height = `${parts[3]}px`;
+            }
+          }
+          if (el.tagName === "INPUT" || el.getAttribute?.("data-role") === "input") {
+            this._ensureInputAccessibleName(el, id);
+          }
+          if (el.tagName === "CANVAS" || el.hasAttribute("data-burin-island-id")) {
+            this._registerIsland(id, el);
+          }
+        }
+      }
+    }
+  }
+
+  _ensureInputAccessibleName(el, nodeId) {
+    if (!el || typeof el.setAttribute !== "function") return;
+    el.setAttribute("id", `burin-node-${nodeId}`);
+    if (!el.getAttribute("aria-label")) {
+      const fallbackName = el.getAttribute("value") || el.value || "filter";
+      el.setAttribute("aria-label", fallbackName);
+    }
+    if (typeof document !== "undefined" && typeof document.getElementById === "function") {
+      const extLbl = document.getElementById(`burin-label-${nodeId}`);
+      if (extLbl && !el.getAttribute("aria-labelledby")) {
+        el.setAttribute("aria-labelledby", `burin-label-${nodeId}`);
+      }
+    }
+  }
+
+  _bindEvents() {
+    this._onClick = (ev) => {
+      const target = ev.target?.closest?.("[data-node-id]");
+      if (!target || !this.root.contains(target)) return;
+      const id = Number(target.getAttribute("data-node-id"));
+      const href = target.getAttribute("href");
+      if (target.tagName === "A" && href && isSafeHref(href) && href.startsWith("/")) {
+        if (!ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+          ev.preventDefault();
+          this.callbacks.onRouteChange?.(href, id, false);
+          return;
+        }
+      }
+      this.callbacks.onClick?.(id, target);
+    };
+
+    this._onInput = (ev) => {
+      const target = ev.target?.closest?.("[data-node-id]");
+      if (!target || !this.root.contains(target)) return;
+      const id = Number(target.getAttribute("data-node-id"));
+      this.callbacks.onInput?.(id, target.value ?? "");
+    };
+
+    this._onKeyDown = (ev) => {
+      const target = ev.target?.closest?.("[data-node-id]");
+      const id = target && this.root.contains(target) ? Number(target.getAttribute("data-node-id")) : 0;
+      this.callbacks.onKeyDown?.(id, ev.key, ev);
+    };
+
+    this._onFocusIn = (ev) => {
+      if (this._applyingFocus) return;
+      const target = ev.target?.closest?.("[data-node-id]");
+      if (!target || !this.root.contains(target)) return;
+      const id = Number(target.getAttribute("data-node-id"));
+      if (Number.isFinite(id) && id > 0) {
+        this.focusedNodeId = id;
+        this.callbacks.onFocus?.(id, target);
+      }
+    };
+
+    this._onPopState = (ev) => {
+      const stateRoute = typeof ev?.state?.route === "string" ? ev.state.route : null;
+      const fullPath = stateRoute || `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
+      this.callbacks.onRouteChange?.(fullPath, 0, true);
+    };
+
+    this.root.addEventListener("click", this._onClick);
+    this.root.addEventListener("input", this._onInput);
+    this.root.addEventListener("keydown", this._onKeyDown);
+    this.root.addEventListener("focusin", this._onFocusIn);
+    if (typeof window !== "undefined") {
+      window.addEventListener("popstate", this._onPopState);
+    }
+  }
+
+  _registerIsland(nodeId, canvas) {
+    if (this.islands.has(nodeId)) return;
+    this.islands.set(nodeId, canvas);
+    const syncSize = () => {
+      const dpr = Math.max(1, Math.min(4, (typeof window !== "undefined" ? window.devicePixelRatio : 1) || 1));
+      const rect = canvas.getBoundingClientRect ? canvas.getBoundingClientRect() : { width: canvas.width || 300, height: canvas.height || 150 };
+      const w = Math.max(1, Math.round(rect.width * dpr));
+      const h = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      this.callbacks.onMountIsland?.(nodeId, canvas, rect.width, rect.height, dpr);
+    };
+    if (typeof ResizeObserver !== "undefined") {
+      if (!this.resizeObserver) {
+        this.resizeObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const id = Number(entry.target.getAttribute("data-node-id"));
+            if (id > 0) {
+              const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
+              const r = entry.contentRect;
+              const w = Math.max(1, Math.round(r.width * dpr));
+              const h = Math.max(1, Math.round(r.height * dpr));
+              if (entry.target.width !== w || entry.target.height !== h) {
+                entry.target.width = w;
+                entry.target.height = h;
+              }
+              this.callbacks.onMountIsland?.(id, entry.target, r.width, r.height, dpr);
+            }
+          }
+        });
+      }
+      this.resizeObserver.observe(canvas);
+    }
+    syncSize();
+  }
+
+  reindex() {
+    for (const id of this.islands.keys()) {
+      this.callbacks.onUnmountIsland?.(id);
+    }
+    this.resizeObserver?.disconnect();
+    this.islands.clear();
+    this.nodes.clear();
+    this._indexExistingDom();
+  }
+
+  _setNodeText(el, text) {
+    if (!el.childElementCount) {
+      el.textContent = text;
+      return;
+    }
+    const first = el.firstChild;
+    if (first && first.nodeType === 3) {
+      first.nodeValue = text;
+    } else if (typeof document !== "undefined" && typeof document.createTextNode === "function") {
+      el.insertBefore(document.createTextNode(text), first || null);
+    }
+  }
+
+  _cleanupSubtree(rootId, el, keepSeenSet = null) {
+    if (typeof el.querySelectorAll === "function") {
+      const fallbackRoot =
+        (typeof this.root?.querySelector === "function" ? this.root.querySelector("main") : null) ||
+        this.root;
+      for (const desc of Array.from(el.querySelectorAll("[data-node-id]"))) {
+        const did = Number(desc.getAttribute("data-node-id"));
+        if (Number.isFinite(did) && did > 0) {
+          if (keepSeenSet && keepSeenSet.has(did)) {
+            if (fallbackRoot && (desc.parent || desc.parentNode) === el) {
+              fallbackRoot.appendChild(desc);
+            }
+            continue;
+          }
+          if (this.islands.has(did)) {
+            this.resizeObserver?.unobserve(desc);
+            this.islands.delete(did);
+            this.callbacks.onUnmountIsland?.(did);
+          }
+          this.nodes.delete(did);
+        }
+      }
+    }
+    if (rootId > 0 && (!keepSeenSet || !keepSeenSet.has(rootId))) {
+      if (this.islands.has(rootId)) {
+        this.resizeObserver?.unobserve(el);
+        this.islands.delete(rootId);
+        this.callbacks.onUnmountIsland?.(rootId);
+      }
+      this.nodes.delete(rootId);
+    }
+  }
+
+  _configureElementForRole(el, nodeId, role) {
+    el.setAttribute("data-node-id", String(nodeId));
+    if (ROLE_NAME[role]) el.setAttribute("data-role", ROLE_NAME[role]);
+    if (role === 2) el.setAttribute("role", "switch");
+    else if (typeof el.removeAttribute === "function") el.removeAttribute("role");
+    if (role === 8) {
+      if (!el.hasAttribute("href")) el.setAttribute("href", "#");
+    } else if (typeof el.removeAttribute === "function") {
+      el.removeAttribute("href");
+    }
+    if (role === 9) {
+      el.setAttribute("type", "text");
+      this._ensureInputAccessibleName(el, nodeId);
+    } else if (typeof el.removeAttribute === "function") {
+      el.removeAttribute("type");
+    }
+    if (role === 10) el.setAttribute("data-burin-island-id", String(nodeId));
+    else if (typeof el.removeAttribute === "function") el.removeAttribute("data-burin-island-id");
+  }
+
+  _collectSurfaceSections() {
+    const sections = [];
+    const seen = new Set();
+    if (typeof this.root?.querySelectorAll === "function") {
+      for (const sec of this.root.querySelectorAll("[data-surface-id]")) {
+        if (!seen.has(sec)) {
+          seen.add(sec);
+          sections.push(sec);
+        }
+      }
+    }
+    if (this.root?.children) {
+      for (const c of Array.from(this.root.children)) {
+        if (c.getAttribute?.("data-surface-id") && !seen.has(c)) {
+          seen.add(c);
+          sections.push(c);
+        }
+        if (c.tagName === "MAIN" && c.children) {
+          for (const mc of Array.from(c.children)) {
+            if (mc.getAttribute?.("data-surface-id") && !seen.has(mc)) {
+              seen.add(mc);
+              sections.push(mc);
+            }
+          }
+        }
+      }
+    }
+    return sections;
+  }
+
+  _findOrCreateSurfaceSection(surfaceId, rootNodeId = 0) {
+    if (!(surfaceId > 0)) return null;
+    let sec = typeof this.root.querySelector === "function"
+      ? this.root.querySelector(`section[data-surface-id="${surfaceId}"]`) || this.root.querySelector(`[data-surface-id="${surfaceId}"]`)
+      : null;
+    if (!sec && this.root.children) {
+      for (const c of Array.from(this.root.children)) {
+        if (c.getAttribute?.("data-surface-id") === String(surfaceId)) {
+          sec = c;
+          break;
+        }
+        if (c.tagName === "MAIN" && c.children) {
+          const found = Array.from(c.children).find((mc) => mc.getAttribute?.("data-surface-id") === String(surfaceId));
+          if (found) {
+            sec = found;
+            break;
+          }
+        }
+      }
+    }
+    if (!sec && typeof document !== "undefined" && typeof document.createElement === "function") {
+      sec = document.createElement("section");
+      sec.setAttribute("data-surface-id", String(surfaceId));
+      if (rootNodeId > 0) sec.setAttribute("data-root-node-id", String(rootNodeId));
+      const mainContainer =
+        (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
+        (this.root.children ? Array.from(this.root.children).find((c) => c.tagName === "MAIN") : null) ||
+        this.root;
+      mainContainer.appendChild(sec);
+    }
+    return sec;
+  }
+
+  applyPatchBuffer(bytes, opts = {}) {
+    const patches = decodePatchBuffer(bytes);
+    let applied = 0;
+    let resynced = false;
+    for (const p of patches) {
+      applied += 1;
+      if (p.op === OP_RESYNC) {
+        if ((p.flags & PATCH_FLAG_RESYNC_BEGIN) !== 0) {
+          this._resyncActive = true;
+          this._resyncSeenNodes = new Set();
+          this._resyncSeenSurfaces = new Set();
+          resynced = false;
+          if (p.surfaceId > 0) this._resyncSeenSurfaces.add(p.surfaceId);
+          const mainEl = typeof this.root?.querySelector === "function" ? this.root.querySelector("main") : null;
+          if (mainEl) {
+            if (p.text) mainEl.setAttribute("data-etch-route", p.text);
+            if (p.surfaceId > 0) mainEl.setAttribute("data-focused-surface", String(p.surfaceId));
+          }
+          continue;
+        }
+        if ((p.flags & PATCH_FLAG_RESYNC_END) !== 0) {
+          if (this._resyncActive) {
+            for (const [id, el] of Array.from(this.nodes.entries())) {
+              if (!this._resyncSeenNodes.has(id) && this.nodes.has(id)) {
+                this._cleanupSubtree(id, el, this._resyncSeenNodes);
+                el.remove?.();
+              }
+            }
+            if (this._resyncSeenSurfaces) {
+              for (const sec of this._collectSurfaceSections()) {
+                const sid = Number(sec.getAttribute?.("data-surface-id"));
+                if (Number.isFinite(sid) && sid > 0 && !this._resyncSeenSurfaces.has(sid)) {
+                  this._cleanupSubtree(0, sec, this._resyncSeenNodes);
+                  sec.remove?.();
+                }
+              }
+            }
+            this._resyncActive = false;
+            this._resyncSeenNodes = null;
+            this._resyncSeenSurfaces = null;
+          }
+          this.callbacks.onResync?.({ binary: true });
+          continue;
+        }
+        resynced = true;
+        this.callbacks.onResync?.({ binary: false });
+        continue;
+      }
+      if (resynced && p.op !== OP_PUSH_ROUTE && p.op !== OP_REPLACE_ROUTE) {
+        continue;
+      }
+      if (this._resyncActive) {
+        if (p.nodeId > 0 && this._resyncSeenNodes) this._resyncSeenNodes.add(p.nodeId);
+        if (p.surfaceId > 0 && this._resyncSeenSurfaces) this._resyncSeenSurfaces.add(p.surfaceId);
+      }
+      this._applyOne(p, opts);
+    }
+    return applied;
+  }
+
+  _applyOne({ op, role, nodeId, parentId, surfaceId, rect, flags, text }, opts = {}) {
+    switch (op) {
+      case OP_INSERT_NODE: {
+        let el = this.nodes.get(nodeId);
+        const targetParent =
+          (parentId > 0 ? this.nodes.get(parentId) : null) ||
+          (surfaceId > 0 ? this._findOrCreateSurfaceSection(surfaceId, parentId === 0 ? nodeId : 0) : null) ||
+          (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
+          this.root;
+        const desiredTag = (ROLE_TAG[role] || "div").toUpperCase();
+        if (el && (el.tagName !== desiredTag || el.getAttribute("data-role") !== (ROLE_NAME[role] || null))) {
+          if (this.islands.has(nodeId)) {
+            this.resizeObserver?.unobserve(el);
+            this.islands.delete(nodeId);
+            this.callbacks.onUnmountIsland?.(nodeId);
+          }
+          const replacement = document.createElement(ROLE_TAG[role] || "div");
+          this._configureElementForRole(replacement, nodeId, role);
+          const prevChildren = el.children ? Array.from(el.children) : [];
+          if (role !== 9 && role !== 10) {
+            for (const child of prevChildren) {
+              if (child && child.nodeType === 1) replacement.appendChild(child);
+            }
+          } else {
+            for (const child of prevChildren) {
+              const cid = Number(child?.getAttribute?.("data-node-id"));
+              if (Number.isFinite(cid) && cid > 0) this._cleanupSubtree(cid, child);
+            }
+          }
+          const parent = el.parent || el.parentNode || targetParent;
+          if (typeof el.replaceWith === "function") {
+            el.replaceWith(replacement);
+          } else if (parent) {
+            if (typeof parent.insertBefore === "function") parent.insertBefore(replacement, el);
+            el.remove?.();
+          }
+          if (((parentId > 0 && this.nodes.has(parentId)) || parentId === 0) && (replacement.parent || replacement.parentNode) !== targetParent) {
+            targetParent.appendChild(replacement);
+          }
+          el = replacement;
+          this.nodes.set(nodeId, el);
+        } else if (!el) {
+          el = document.createElement(ROLE_TAG[role] || "div");
+          this._configureElementForRole(el, nodeId, role);
+          targetParent.appendChild(el);
+          this.nodes.set(nodeId, el);
+        } else {
+          this._configureElementForRole(el, nodeId, role);
+          const curParent = el.parent || el.parentNode;
+          const inExternalRoot = this.externalRoots.some(
+            (r) => r && (r === curParent || (typeof r.contains === "function" && r.contains(el)))
+          );
+          if (!inExternalRoot && curParent && curParent !== targetParent && ((parentId > 0 && this.nodes.has(parentId)) || parentId === 0)) {
+            targetParent.appendChild(el);
+          }
+        }
+        if (role === 9) {
+          if (el.value !== text) el.value = text;
+          this._ensureInputAccessibleName(el, nodeId);
+        } else if (role !== 10) {
+          this._setNodeText(el, text);
+        }
+        if (role === 2) {
+          el.setAttribute("aria-checked", (flags & PATCH_FLAG_CHECKED) ? "true" : "false");
+        } else if (typeof el.removeAttribute === "function") {
+          el.removeAttribute("aria-checked");
+        }
+        if (rect[2] > 0 && rect[3] > 0) {
+          el.setAttribute("data-rect", `${rect[0].toFixed(1)},${rect[1].toFixed(1)},${rect[2].toFixed(1)},${rect[3].toFixed(1)}`);
+          if (el.style && this._shouldApplyInlineBoxSize(role)) {
+            el.style.boxSizing = "border-box";
+            el.style.width = `${rect[2]}px`;
+            el.style.height = `${rect[3]}px`;
+          }
+        }
+        if (role === 10) this._registerIsland(nodeId, el);
+        break;
+      }
+      case OP_REMOVE_NODE: {
+        const el = this.nodes.get(nodeId);
+        if (el) {
+          this._cleanupSubtree(nodeId, el);
+          el.remove();
+        }
+        break;
+      }
+      case OP_SET_TEXT: {
+        const el = this.nodes.get(nodeId);
+        if (el) {
+          if (el.tagName === "INPUT") { if (el.value !== text) el.value = text; }
+          else this._setNodeText(el, text);
+        }
+        break;
+      }
+      case OP_SET_CHECKED: {
+        const el = this.nodes.get(nodeId);
+        if (el) el.setAttribute("aria-checked", (flags & PATCH_FLAG_CHECKED) ? "true" : "false");
+        break;
+      }
+      case OP_SET_FOCUS: {
+        this._applyingFocus = true;
+        try {
+          if (nodeId === 0) {
+            const prevEl = this.focusedNodeId ? this.nodes.get(this.focusedNodeId) : null;
+            prevEl?.blur?.();
+            if (typeof document !== "undefined" && document.activeElement && (typeof this.root.contains !== "function" || this.root.contains(document.activeElement))) {
+              document.activeElement.blur?.();
+            }
+            this.focusedNodeId = 0;
+          } else {
+            const el = this.nodes.get(nodeId);
+            this.focusedNodeId = nodeId;
+            if (el && (typeof document === "undefined" || document.activeElement !== el)) {
+              el.focus?.({ preventScroll: false });
+            }
+          }
+        } finally {
+          this._applyingFocus = false;
+        }
+        break;
+      }
+      case OP_SET_RECT: {
+        const el = this.nodes.get(nodeId);
+        if (el) {
+          el.setAttribute("data-rect", `${rect[0].toFixed(1)},${rect[1].toFixed(1)},${rect[2].toFixed(1)},${rect[3].toFixed(1)}`);
+          if (el.style && rect[2] > 0 && rect[3] > 0 && this._shouldApplyInlineBoxSize(el)) {
+            el.style.boxSizing = "border-box";
+            el.style.width = `${rect[2]}px`;
+            el.style.height = `${rect[3]}px`;
+          }
+        }
+        break;
+      }
+      case OP_SET_HREF: {
+        const el = this.nodes.get(nodeId);
+        if (el && isSafeHref(text)) {
+          el.setAttribute("href", text);
+        }
+        break;
+      }
+      case OP_PUSH_ROUTE: {
+        if (!opts.suppressRouteHistory && typeof window !== "undefined" && isSafeHref(text) && text.startsWith("/")) {
+          const cur = `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
+          if (cur !== text) {
+            try {
+              window.history.pushState({ burin: true, route: text }, "", text);
+            } catch (_) {}
+          }
+        }
+        break;
+      }
+      case OP_REPLACE_ROUTE: {
+        if (!opts.suppressRouteHistory && typeof window !== "undefined" && isSafeHref(text) && text.startsWith("/")) {
+          const cur = `${window.location.pathname || "/"}${window.location.search || ""}${window.location.hash || ""}`;
+          if (cur !== text) {
+            try {
+              window.history.replaceState({ burin: true, route: text }, "", text);
+            } catch (_) {}
+          }
+        }
+        break;
+      }
+      case OP_MOUNT_ISLAND: {
+        const el = this.nodes.get(nodeId);
+        if (el) this._registerIsland(nodeId, el);
+        break;
+      }
+      case OP_RESYNC: {
+        this.callbacks.onResync?.();
+        break;
+      }
+      case OP_REMOVE_SURFACE: {
+        let sec = typeof this.root.querySelector === "function"
+          ? this.root.querySelector(`[data-surface-id="${surfaceId}"]`)
+          : null;
+        if (!sec && this.root.children) {
+          for (const c of Array.from(this.root.children)) {
+            if (c.getAttribute?.("data-surface-id") === String(surfaceId)) {
+              sec = c;
+              break;
+            }
+            if (c.tagName === "MAIN" && c.children) {
+              const found = Array.from(c.children).find((mc) => mc.getAttribute?.("data-surface-id") === String(surfaceId));
+              if (found) {
+                sec = found;
+                break;
+              }
+            }
+          }
+        }
+        if (sec) {
+          this._cleanupSubtree(0, sec);
+          sec.remove();
+        }
+        if (nodeId > 0 && this.nodes.has(nodeId)) {
+          const rootEl = this.nodes.get(nodeId);
+          this._cleanupSubtree(nodeId, rootEl);
+          rootEl?.remove?.();
+        }
+        break;
+      }
+    }
+  }
+
+  destroy() {
+    this.root.removeEventListener("click", this._onClick);
+    this.root.removeEventListener("input", this._onInput);
+    this.root.removeEventListener("keydown", this._onKeyDown);
+    this.root.removeEventListener("focusin", this._onFocusIn);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("popstate", this._onPopState);
+    }
+    for (const id of this.islands.keys()) {
+      this.callbacks.onUnmountIsland?.(id);
+    }
+    this.resizeObserver?.disconnect();
+    this.islands.clear();
+    this.nodes.clear();
+  }
+}
