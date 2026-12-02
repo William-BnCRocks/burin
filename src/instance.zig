@@ -23,6 +23,7 @@ pub const Instance = extern struct {
     /// Per-corner radii: [top_left, top_right, bottom_right, bottom_left].
     /// For `glyph` and `image`: [u0, v0, u1, v1] in atlas pixel coordinates.
     /// For `arc`: [start_angle_rad, sweep_angle_rad, glow_radius, 0].
+    /// For `bezier_glyph`: [em_min_x, em_min_y, em_max_x, em_max_y] in em-space coordinates.
     radii: [4]f32 = .{ 0, 0, 0, 0 },
     /// Primary fill color in straight RGBA [0.0, 1.0] (or tint multiplier for `image`).
     fill_rgba: [4]f32 = .{ 0, 0, 0, 0 },
@@ -45,6 +46,8 @@ pub const Instance = extern struct {
     /// Bitflags.
     flags: u32 = 0,
     /// Stable retained node identifier for inspection and picking.
+    /// For `bezier_glyph`: base index into the GPU `bezier_bands` header buffer (not a widget ID;
+    /// `isValid()` does not verify buffer bounds against GPU storage buffers).
     node_id: u32 = 0,
     /// Monotonic paint order index.
     z_order: u32 = 0,
@@ -52,6 +55,7 @@ pub const Instance = extern struct {
     pub const FLAG_CLIP_ENABLED: u32 = 1 << 0;
     pub const FLAG_GRADIENT: u32 = 1 << 1;
     pub const FLAG_SPECULAR_RIM: u32 = 1 << 2;
+    /// Reserved legacy bitflag (ignored by the single-pass Porter-Duff source-over CPU and GPU pipelines).
     pub const FLAG_ADDITIVE: u32 = 1 << 3;
     /// Upper bits [8..28] of `flags` carry an optional 21-bit Unicode codepoint tag
     /// on `.glyph` instances so vector/SVG exporters and diagnostics can identify text
@@ -101,6 +105,7 @@ pub const Instance = extern struct {
         return (self.flags & FLAG_SPECULAR_RIM) != 0;
     }
 
+    /// Returns whether the reserved `FLAG_ADDITIVE` bit is set (ignored by single-pass source-over rendering).
     pub fn additiveEnabled(self: *const Instance) bool {
         return (self.flags & FLAG_ADDITIVE) != 0;
     }

@@ -116,7 +116,7 @@ pub fn main() !void {
 | `shadow_offset_x` | `f32` | Drop-shadow horizontal offset in pixels (or gradient angle in radians when `FLAG_GRADIENT` is set). |
 | `shadow_offset_y` | `f32` | Drop-shadow vertical offset in pixels (should be `0.0` when `FLAG_SPECULAR_RIM` is set on `.backdrop_blur` glass surfaces). |
 | `kind` | `u32` | `@intFromEnum(instance.Kind)` (`rect`, `glyph`, `backdrop_blur`, `glow`, `segment`, `arc`). |
-| `flags` | `u32` | Bitmask of `FLAG_CLIP_ENABLED`, `FLAG_GRADIENT`, `FLAG_SPECULAR_RIM`, `FLAG_ADDITIVE`. |
+| `flags` | `u32` | Bitmask of `FLAG_CLIP_ENABLED`, `FLAG_GRADIENT`, `FLAG_SPECULAR_RIM` (`FLAG_ADDITIVE` is reserved/ignored by single-pass source-over rendering). |
 | `node_id` | `u32` | Widget/node identifier returned by `hit_test.hitTestInstances` / `hitTestWidgetId`. |
 | `z_order` | `u32` | Monotonic painter's-order index assigned automatically by `DrawBuilder.push`. |
 

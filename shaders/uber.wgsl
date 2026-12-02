@@ -252,7 +252,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
         let half_ext = inst.rect.zw * 0.5;
         let center = inst.rect.xy + half_ext;
-        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1.0, 1.0)));
+        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1e-4, 1e-4)));
         let t = clamp(1.0 - d, 0.0, 1.0);
         let falloff = t * t * (3.0 - 2.0 * t);
         if (falloff <= 0.001) { discard; }

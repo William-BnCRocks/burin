@@ -150,12 +150,11 @@ pub fn main(init: std.process.Init) !void {
             .shadow_blur = 4.0,
             .kind = @backingInt(burin.instance.Kind.segment),
         },
-        // Particle additive radial glow.
+        // Particle radial glow (source-over compositing).
         .{
             .rect = .{ 102, 48, 16, 16 },
             .fill_rgba = .{ 0.50, 0.88, 1.0, 0.55 },
             .kind = @backingInt(burin.instance.Kind.glow),
-            .flags = burin.instance.Instance.FLAG_ADDITIVE,
         },
         // Rasterized glyph from GlyphAtlas.
         .{

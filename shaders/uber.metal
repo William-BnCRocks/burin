@@ -267,7 +267,7 @@ fragment float4 fs_main(
         if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) { discard_fragment(); }
         float2 half_ext = inst.rect.zw * 0.5f;
         float2 center = inst.rect.xy + half_ext;
-        float d = length((in.pixel_pos - center) / max(half_ext, float2(1.0f)));
+        float d = length((in.pixel_pos - center) / max(half_ext, float2(1e-4f)));
         float t = clamp(1.0f - d, 0.0f, 1.0f);
         float falloff = t * t * (3.0f - 2.0f * t);
         if (falloff <= 0.001f) { discard_fragment(); }
