@@ -1149,7 +1149,7 @@ pub const WgslProgram = struct {
 
         for (instances, 0..) |inst_rec, iid_usize| {
             // GPU-only Bezier glyph outlines rely on band/curve storage buffers not present in CPU parity.
-            if (inst_rec.kind == 7) continue;
+            if (inst_rec.kind == @backingInt(instance.Kind.bezier_glyph)) continue;
             const iid: u32 = @intCast(iid_usize);
             var min_x: f32 = fb_w_f;
             var min_y: f32 = fb_h_f;
@@ -1228,32 +1228,9 @@ pub const WgslProgram = struct {
                             const dg = @as(f32, @floatFromInt(fb.pixels[off + 1])) / 255.0;
                             const db = @as(f32, @floatFromInt(fb.pixels[off + 2])) / 255.0;
                             const da = @as(f32, @floatFromInt(fb.pixels[off + 3])) / 255.0;
-                            if (inst_rec.kind == @backingInt(instance.Kind.glow) and inst_rec.additiveEnabled()) {
-                                fb.pixels[off + 0] = @intFromFloat(@round(safeClampF32(@min(1.0, dr + src[0] * sa), 0.0, 1.0) * 255.0));
-                                fb.pixels[off + 1] = @intFromFloat(@round(safeClampF32(@min(1.0, dg + src[1] * sa), 0.0, 1.0) * 255.0));
-                                fb.pixels[off + 2] = @intFromFloat(@round(safeClampF32(@min(1.0, db + src[2] * sa), 0.0, 1.0) * 255.0));
-                                fb.pixels[off + 3] = 255;
-                                continue;
-                            }
                             const inv_sa = 1.0 - sa;
                             const out_a = sa + da * inv_sa;
                             if (out_a <= 0.0001) continue;
-                            if (inst_rec.kind == @backingInt(instance.Kind.glyph)) {
-                                const sr_l = srgbToLinear(src[0]);
-                                const sg_l = srgbToLinear(src[1]);
-                                const sb_l = srgbToLinear(src[2]);
-                                const dr_l = srgbToLinear(dr);
-                                const dg_l = srgbToLinear(dg);
-                                const db_l = srgbToLinear(db);
-                                const out_r = linearToSrgb((sr_l * sa + dr_l * da * inv_sa) / out_a);
-                                const out_g = linearToSrgb((sg_l * sa + dg_l * da * inv_sa) / out_a);
-                                const out_b = linearToSrgb((sb_l * sa + db_l * da * inv_sa) / out_a);
-                                fb.pixels[off + 0] = @intFromFloat(@round(safeClampF32(out_r, 0.0, 1.0) * 255.0));
-                                fb.pixels[off + 1] = @intFromFloat(@round(safeClampF32(out_g, 0.0, 1.0) * 255.0));
-                                fb.pixels[off + 2] = @intFromFloat(@round(safeClampF32(out_b, 0.0, 1.0) * 255.0));
-                                fb.pixels[off + 3] = @intFromFloat(@round(safeClampF32(out_a, 0.0, 1.0) * 255.0));
-                                continue;
-                            }
                             const out_r = (src[0] * sa + dr * da * inv_sa) / out_a;
                             const out_g = (src[1] * sa + dg * da * inv_sa) / out_a;
                             const out_b = (src[2] * sa + db * da * inv_sa) / out_a;

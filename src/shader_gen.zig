@@ -14,7 +14,7 @@ pub const KIND_GLOW: u32 = @backingInt(instance.Kind.glow);
 pub const KIND_SEGMENT: u32 = @backingInt(instance.Kind.segment);
 pub const KIND_ARC: u32 = @backingInt(instance.Kind.arc);
 pub const KIND_IMAGE: u32 = @backingInt(instance.Kind.image);
-pub const KIND_BEZIER_GLYPH: u32 = 7;
+pub const KIND_BEZIER_GLYPH: u32 = @backingInt(instance.Kind.bezier_glyph);
 
 pub const FLAG_CLIP_ENABLED: u32 = instance.Instance.FLAG_CLIP_ENABLED;
 pub const FLAG_GRADIENT: u32 = instance.Instance.FLAG_GRADIENT;
@@ -139,8 +139,6 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
-        \\// GPU hosts bind an additive blend state (SRC_ALPHA, ONE) for FLAG_ADDITIVE glow instances.
-        \\const FLAG_ADDITIVE: u32 = {d}u;
         \\const NUM_BANDS: u32 = {d}u;
         \\
         \\struct VsOut {{
@@ -301,6 +299,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_IMAGE) {{
+        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
         \\        let r = clamp(inst.shadow_offset_x, 0.0, min(half_ext.x, half_ext.y));
@@ -323,6 +322,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_BEZIER_GLYPH) {{
+        \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0, 1.0)), vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
         \\        let em_bounds = inst.radii;
         \\        let em_pos = vec2<f32>(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));
@@ -453,7 +453,6 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
-        FLAG_ADDITIVE,
         NUM_BANDS,
     });
 }
@@ -514,8 +513,6 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\constant uint FLAG_CLIP_ENABLED = {d}u;
         \\constant uint FLAG_GRADIENT     = {d}u;
         \\constant uint FLAG_SPECULAR_RIM = {d}u;
-        \\// GPU hosts bind an additive blend state (SRC_ALPHA, ONE) for FLAG_ADDITIVE glow instances.
-        \\constant uint FLAG_ADDITIVE     = {d}u;
         \\constant uint NUM_BANDS         = {d}u;
         \\
         \\struct VsOut {{
@@ -696,6 +693,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_IMAGE) {{
+        \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
         \\        float2 half_ext = inst.rect.zw * 0.5f;
         \\        float2 center = inst.rect.xy + half_ext;
         \\        float r = clamp(inst.shadow_offset_x, 0.0f, min(half_ext.x, half_ext.y));
@@ -718,6 +716,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    }}
         \\
         \\    if (inst.kind == KIND_BEZIER_GLYPH) {{
+        \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
         \\        float2 t = clamp((in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, float2(1.0f)), float2(0.0f), float2(1.0f));
         \\        float4 em_bounds = inst.radii;
         \\        float2 em_pos = float2(mix(em_bounds.x, em_bounds.z, t.x), mix(em_bounds.w, em_bounds.y, t.y));
@@ -848,7 +847,6 @@ pub fn emitNativeMetal(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
-        FLAG_ADDITIVE,
         NUM_BANDS,
     });
 }
@@ -1140,7 +1138,6 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
-        \\const FLAG_ADDITIVE: u32 = {d}u;
         \\fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {{
         \\    let q = abs(p) - b + vec2<f32>(r, r);
         \\    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
@@ -1333,7 +1330,6 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
-        FLAG_ADDITIVE,
     });
 }
 

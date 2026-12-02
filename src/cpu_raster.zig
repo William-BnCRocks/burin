@@ -160,6 +160,7 @@ pub fn rasterizeOverlayWithAtlases(
             .segment => drawSegment(fb, inst),
             .arc => drawArc(fb, inst),
             .image => drawImage(fb, inst, image_atlas),
+            .bezier_glyph => {},
         }
     }
 }
@@ -291,6 +292,7 @@ pub fn rasterizeTiledDamageWithAtlases(
                     .segment => drawSegment(fb, &clipped),
                     .arc => drawArc(fb, &clipped),
                     .image => drawImage(fb, &clipped, image_atlas),
+                    .bezier_glyph => {},
                 }
             }
         }
@@ -337,7 +339,7 @@ pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.I
     var out = inst.*;
     const k = std.enums.fromInt(instance.Kind, out.kind) orelse unreachable;
     switch (k) {
-        .glyph, .image => {
+        .glyph, .image, .bezier_glyph => {
             // Scale logical screen rect into physical framebuffer pixels; preserve physical atlas UVs in `radii`.
             out.rect[0] *= scale;
             out.rect[1] *= scale;
@@ -690,7 +692,6 @@ fn drawGlow(fb: *Framebuffer, inst: *const instance.Instance) void {
     const cy = inst.rect[1] + half_h;
     const inv_w = 1.0 / @max(1.0, half_w);
     const inv_h = 1.0 / @max(1.0, half_h);
-    const additive = inst.additiveEnabled();
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
@@ -708,11 +709,7 @@ fn drawGlow(fb: *Framebuffer, inst: *const instance.Instance) void {
             const t = 1.0 - @sqrt(d2);
             const falloff = t * t * (3.0 - 2.0 * t);
             const pix_off = row_off + @as(usize, px) * 4;
-            if (additive) {
-                blendAdditive(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
-            } else {
-                blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
-            }
+            blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
         }
     }
 }
@@ -734,7 +731,6 @@ fn drawSegment(fb: *Framebuffer, inst: *const instance.Instance) void {
     if (x0 >= x1 or y0 >= y1) return;
 
     const has_glow = glow > 0.1 and inst.shadow_rgba[3] > 0.001;
-    const additive = inst.additiveEnabled();
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
@@ -748,12 +744,7 @@ fn drawSegment(fb: *Framebuffer, inst: *const instance.Instance) void {
             const pix_off = row_off + @as(usize, px) * 4;
             if (has_glow and d < r + glow) {
                 const gt = std.math.clamp(1.0 - (d - r) / glow, 0.0, 1.0);
-                const g_cov = gt * gt;
-                if (additive) {
-                    blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, g_cov);
-                } else {
-                    blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, g_cov);
-                }
+                blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
             }
             const cov = std.math.clamp(0.5 + (r - d), 0.0, 1.0);
             if (cov > 0.001) {
@@ -822,11 +813,7 @@ fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
             const pix_off = row_off + @as(usize, px) * 4;
             if (has_glow and d < half_t + glow) {
                 const gt = std.math.clamp(1.0 - (d - half_t) / glow, 0.0, 1.0);
-                if (inst.additiveEnabled()) {
-                    blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
-                } else {
-                    blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
-                }
+                blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
             }
             const cov = std.math.clamp(0.5 + (half_t - d), 0.0, 1.0);
             if (cov > 0.001) {
@@ -872,7 +859,7 @@ fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_
             if (cov_u8 == 0) continue;
             const cov = @as(f32, @floatFromInt(cov_u8)) / 255.0;
             const pix_off = row_off + @as(usize, px) * 4;
-            blendGlyphPixelLinear(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+            blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
         }
     }
 }
@@ -1316,14 +1303,14 @@ test "framebuffer converts RGBA8 to premultiplied BGRA8 in-place and out-of-plac
     try std.testing.expectEqualSlices(u8, &out, fb.pixels);
 }
 
-test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with gamma-correct linear blending" {
+test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with sRGB Porter-Duff blending" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
     ga.reset();
     try ga.setScaleFactor(2.0);
 
-    // Upload a 4x4 physical glyph with 50% coverage (128/255) to verify both 1:1 HiDPI mapping and linear sRGB blend.
+    // Upload a 4x4 physical glyph with 50% coverage (128/255) to verify both 1:1 HiDPI mapping and sRGB Porter-Duff blend.
     const half_cov: [16]u8 = @splat(128);
     _ = try ga.uploadGlyphR8('X', 12, .regular, 4, 4, 2.0, &half_cov, 4);
 
@@ -1336,9 +1323,9 @@ test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with gamma-correct linea
     var fb = Framebuffer.initScaled(32, 32, 2.0, &pixels);
     rasterizeWithAtlas(&fb, insts[0..count], .{ 0.0, 0.0, 0.0, 1.0 }, ga, null);
 
-    // Center pixel at physical (9, 11) must reflect linear-light 50% white on black (~188 sRGB, > 175).
+    // Center pixel at physical (9, 11) must reflect sRGB 50% white on black (128).
     const off: usize = (11 * 32 + 9) * 4;
-    try std.testing.expect(fb.pixels[off + 0] > 175);
+    try std.testing.expectEqual(@as(u8, 128), fb.pixels[off + 0]);
     try std.testing.expectEqual(fb.pixels[off + 0], fb.pixels[off + 1]);
     try std.testing.expectEqual(fb.pixels[off + 0], fb.pixels[off + 2]);
     // Outside physical rect at (7, 11) remains black.
