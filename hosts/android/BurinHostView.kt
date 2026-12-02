@@ -16,17 +16,22 @@ import android.view.inputmethod.InputConnection
 
 /**
  * Thin Kotlin/JNI Android host view binding `SurfaceView` + `Choreographer` frame ticks,
- * multi-touch `MotionEvent` pointers, `ScaleGestureDetector` pinch-zoom, `WindowInsets`
- * (display cutouts, gesture bars, and soft-keyboard IME insets), and `InputConnection`
- * UTF-8 composition/commit/delete to `burin_android_jni.c` (`libburin.a`).
+ * multi-touch `MotionEvent` pointers, `ScaleGestureDetector` pinch-zoom, pan gestures,
+ * `WindowInsets` (display cutouts, gesture bars, and soft-keyboard IME insets),
+ * `InputConnection` UTF-8 composition/commit/delete, and Activity/View lifecycle transitions
+ * to per-view native sessions in `burin_android_jni.c` (`libburin.a`).
  */
 class BurinHostView(context: Context) : SurfaceView(context),
     SurfaceHolder.Callback,
     Choreographer.FrameCallback {
 
+    private var nativeHandle: Long = 0L
     private var lastFrameNs: Long = 0L
     private var running: Boolean = false
     private var cumulativePinchScale: Float = 1.0f
+
+    private var fbWidth: Int = 1
+    private var fbHeight: Int = 1
 
     private var hasCachedInsets: Boolean = false
     private var cachedSafeTop: Float = 0f
@@ -45,25 +50,31 @@ class BurinHostView(context: Context) : SurfaceView(context),
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                val handle = nativeHandle
+                if (handle == 0L) return false
                 val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
                 cumulativePinchScale = 1.0f
-                nativeOnPinch(0, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
+                nativeOnPinch(handle, 0, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val handle = nativeHandle
+                if (handle == 0L) return false
                 val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
                 val step = detector.scaleFactor
                 if (step.isFinite() && step > 0f) {
                     cumulativePinchScale *= step
                 }
-                nativeOnPinch(1, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
+                nativeOnPinch(handle, 1, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
                 return true
             }
 
             override fun onScaleEnd(detector: ScaleGestureDetector) {
+                val handle = nativeHandle
+                if (handle == 0L) return
                 val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
-                nativeOnPinch(2, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
+                nativeOnPinch(handle, 2, detector.focusX / dpr, detector.focusY / dpr, cumulativePinchScale, 0f)
             }
         }
     )
@@ -86,25 +97,43 @@ class BurinHostView(context: Context) : SurfaceView(context),
             cachedImeVisible = imeVisible
             hasCachedInsets = true
 
-            nativeSetWindowInsets(
-                cachedSafeTop,
-                cachedSafeRight,
-                cachedSafeBottom,
-                cachedSafeLeft,
-                cachedImeBottom,
-                cachedImeVisible
-            )
+            val handle = nativeHandle
+            if (handle != 0L) {
+                nativeSetWindowInsets(
+                    handle,
+                    cachedSafeTop,
+                    cachedSafeRight,
+                    cachedSafeBottom,
+                    cachedSafeLeft,
+                    cachedImeBottom,
+                    cachedImeVisible
+                )
+            }
             insets
         }
+    }
+
+    private fun ensureNativeSession(logicalW: Int, logicalH: Int, dpr: Float): Long {
+        if (nativeHandle == 0L) {
+            nativeHandle = nativeCreate(logicalW, logicalH, dpr)
+        }
+        return nativeHandle
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         val logicalW = (width / dpr).toInt().coerceAtLeast(1)
         val logicalH = (height / dpr).toInt().coerceAtLeast(1)
-        nativeInit(logicalW, logicalH, dpr)
+        val handle = ensureNativeSession(logicalW, logicalH, dpr)
+        if (handle == 0L) return
+
+        fbWidth = logicalW
+        fbHeight = logicalH
+        nativeSurfaceAttach(handle, logicalW, logicalH, dpr)
+
         if (hasCachedInsets) {
             nativeSetWindowInsets(
+                handle,
                 cachedSafeTop,
                 cachedSafeRight,
                 cachedSafeBottom,
@@ -119,9 +148,16 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val handle = nativeHandle
+        if (handle == 0L) return
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
+        val logicalW = (width / dpr).toInt().coerceAtLeast(1)
+        val logicalH = (height / dpr).toInt().coerceAtLeast(1)
         val orientation = if (width > height) 1 else 0
-        nativeResize((width / dpr).toInt().coerceAtLeast(1), (height / dpr).toInt().coerceAtLeast(1), dpr, orientation)
+        if (nativeResize(handle, logicalW, logicalH, dpr, orientation) == 0) {
+            fbWidth = logicalW
+            fbHeight = logicalH
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -129,29 +165,75 @@ class BurinHostView(context: Context) : SurfaceView(context),
         Choreographer.getInstance().removeFrameCallback(this)
         presentBitmap?.recycle()
         presentBitmap = null
-        nativeShutdown()
+        val handle = nativeHandle
+        if (handle != 0L) {
+            nativeSurfaceDetach(handle)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        destroy()
+        super.onDetachedFromWindow()
+    }
+
+    fun destroy() {
+        running = false
+        Choreographer.getInstance().removeFrameCallback(this)
+        presentBitmap?.recycle()
+        presentBitmap = null
+        val handle = nativeHandle
+        if (handle != 0L) {
+            nativeHandle = 0L
+            nativeDestroy(handle)
+        }
+    }
+
+    fun onLifecycle(lifecycleState: Int) {
+        val handle = nativeHandle
+        if (handle != 0L) {
+            nativeOnLifecycle(handle, lifecycleState)
+        }
+        if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) {
+            running = false
+            Choreographer.getInstance().removeFrameCallback(this)
+        } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && holder.surface?.isValid == true && handle != 0L) {
+            running = true
+            lastFrameNs = System.nanoTime()
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    fun onPan(
+        phase: Int,
+        fingerCount: Int,
+        translationX: Float,
+        translationY: Float,
+        velocityX: Float,
+        velocityY: Float
+    ): Int {
+        val handle = nativeHandle
+        if (handle == 0L) return -1
+        return nativeOnPan(handle, phase, fingerCount, translationX, translationY, velocityX, velocityY)
     }
 
     override fun doFrame(frameTimeNanos: Long) {
-        if (!running) return
+        val handle = nativeHandle
+        if (!running || handle == 0L) return
         val dtNs = (frameTimeNanos - lastFrameNs).coerceIn(0L, 100_000_000L)
         lastFrameNs = frameTimeNanos
-        val stepped = nativeStepFrame(dtNs)
+        val stepped = nativeStepFrame(handle, dtNs)
         if (stepped >= 0 && holder.surface?.isValid == true) {
-            presentCurrentFramebuffer()
+            presentCurrentFramebuffer(handle)
         }
         Choreographer.getInstance().postFrameCallback(this)
     }
 
-    private fun presentCurrentFramebuffer() {
-        val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
-        val logicalW = (width / dpr).toInt().coerceAtLeast(1)
-        val logicalH = (height / dpr).toInt().coerceAtLeast(1)
-        val needed = logicalW * logicalH
+    private fun presentCurrentFramebuffer(handle: Long) {
+        val needed = fbWidth.coerceAtLeast(1) * fbHeight.coerceAtLeast(1)
         if (presentPixels.size < needed) {
             presentPixels = IntArray(needed)
         }
-        val copied = nativeCopyFramebufferArgb(presentPixels, presentDims)
+        val copied = nativeCopyFramebufferArgb(handle, presentPixels, presentDims)
         if (copied <= 0) return
         val fw = presentDims[0]
         val fh = presentDims[1]
@@ -174,6 +256,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        val handle = nativeHandle
+        if (handle == 0L) return false
         scaleDetector.onTouchEvent(event)
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         val action = event.actionMasked
@@ -191,6 +275,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 else -> 1
             }
             nativeOnTouch(
+                handle,
                 id,
                 phase,
                 if (i == 0) 1 else 0,
@@ -203,42 +288,67 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return true
     }
 
+    private fun composingCursorByteOffset(text: String, newCursorPosition: Int): Int {
+        if (text.isEmpty() || newCursorPosition <= 0) return 0
+        // Android InputConnection.setComposingText: newCursorPosition > 0 is relative to text end (1 = end).
+        var utf16Index = text.length
+        if (utf16Index > 0 && utf16Index < text.length && Character.isLowSurrogate(text[utf16Index])) {
+            utf16Index -= 1
+        }
+        return text.substring(0, utf16Index).toByteArray(Charsets.UTF_8).size
+    }
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, true) {
             override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
-                val utf8 = text.toString().toByteArray(Charsets.UTF_8)
-                nativeOnImePreedit(utf8, utf8.size)
+                val handle = nativeHandle
+                if (handle != 0L) {
+                    val str = text.toString()
+                    val utf8 = str.toByteArray(Charsets.UTF_8)
+                    val cursorByteOffset = composingCursorByteOffset(str, newCursorPosition)
+                    nativeOnImePreedit(handle, utf8, cursorByteOffset)
+                }
                 return super.setComposingText(text, newCursorPosition)
             }
 
             override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+                val handle = nativeHandle
                 val utf8 = text.toString().toByteArray(Charsets.UTF_8)
-                if (utf8.isNotEmpty() && nativeOnImeCommit(utf8) < 0) {
+                if (handle != 0L && utf8.isNotEmpty() && nativeOnImeCommit(handle, utf8) < 0) {
                     return false
                 }
                 return super.commitText(text, newCursorPosition)
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                nativeOnImeDelete(beforeLength, afterLength, 0)
+                val handle = nativeHandle
+                if (handle != 0L) {
+                    nativeOnImeDelete(handle, beforeLength, afterLength, 0)
+                }
                 return super.deleteSurroundingText(beforeLength, afterLength)
             }
 
             override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
-                nativeOnImeDelete(beforeLength, afterLength, 1)
+                val handle = nativeHandle
+                if (handle != 0L) {
+                    nativeOnImeDelete(handle, beforeLength, afterLength, 1)
+                }
                 return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
             }
         }
     }
 
-    external fun nativeInit(width: Int, height: Int, scaleFactor: Float): Int
-    external fun nativeShutdown()
-    external fun nativeResize(width: Int, height: Int, scaleFactor: Float, orientation: Int): Int
-    external fun nativeStepFrame(dtNs: Long): Int
-    external fun nativeCopyFramebufferArgb(outPixels: IntArray, outDims: IntArray): Int
+    external fun nativeCreate(width: Int, height: Int, scaleFactor: Float): Long
+    external fun nativeDestroy(handle: Long)
+    external fun nativeSurfaceAttach(handle: Long, width: Int, height: Int, scaleFactor: Float): Int
+    external fun nativeSurfaceDetach(handle: Long)
+    external fun nativeResize(handle: Long, width: Int, height: Int, scaleFactor: Float, orientation: Int): Int
+    external fun nativeStepFrame(handle: Long, dtNs: Long): Int
+    external fun nativeCopyFramebufferArgb(handle: Long, outPixels: IntArray, outDims: IntArray): Int
     external fun nativeOnTouch(
+        handle: Long,
         touchId: Int,
         phase: Int,
         isPrimary: Int,
@@ -247,8 +357,25 @@ class BurinHostView(context: Context) : SurfaceView(context),
         pressure: Float,
         radiusPx: Float
     ): Int
-    external fun nativeOnPinch(phase: Int, focalX: Float, focalY: Float, scale: Float, velocity: Float): Int
+    external fun nativeOnPinch(
+        handle: Long,
+        phase: Int,
+        focalX: Float,
+        focalY: Float,
+        scale: Float,
+        velocity: Float
+    ): Int
+    external fun nativeOnPan(
+        handle: Long,
+        phase: Int,
+        fingerCount: Int,
+        translationX: Float,
+        translationY: Float,
+        velocityX: Float,
+        velocityY: Float
+    ): Int
     external fun nativeSetWindowInsets(
+        handle: Long,
         safeTop: Float,
         safeRight: Float,
         safeBottom: Float,
@@ -256,7 +383,15 @@ class BurinHostView(context: Context) : SurfaceView(context),
         imeBottom: Float,
         imeVisible: Int
     )
-    external fun nativeOnImePreedit(utf8: ByteArray, cursorByteOffset: Int)
-    external fun nativeOnImeCommit(utf8: ByteArray): Int
-    external fun nativeOnImeDelete(beforeCount: Int, afterCount: Int, isCodePoints: Int)
+    external fun nativeOnImePreedit(handle: Long, utf8: ByteArray, cursorByteOffset: Int)
+    external fun nativeOnImeCommit(handle: Long, utf8: ByteArray): Int
+    external fun nativeOnImeDelete(handle: Long, beforeCount: Int, afterCount: Int, isCodePoints: Int)
+    external fun nativeOnLifecycle(handle: Long, lifecycleState: Int)
+
+    companion object {
+        const val LIFECYCLE_FOREGROUND = 0
+        const val LIFECYCLE_BACKGROUND = 1
+        const val LIFECYCLE_LOW_MEMORY = 2
+        const val LIFECYCLE_TERMINATED = 3
+    }
 }

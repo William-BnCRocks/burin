@@ -7,6 +7,108 @@
 extern "C" {
 #endif
 
+typedef struct BurinAndroidSession BurinAndroidSession;
+
+/* Per-view session lifecycle API (survives SurfaceView surface recreation). */
+BurinAndroidSession *burin_android_session_create(
+    const BurinMobileConfig    *cfg,
+    const BurinMobileCallbacks *cb
+);
+void burin_android_session_destroy(BurinAndroidSession *session);
+int  burin_android_session_attach_surface(
+    BurinAndroidSession *session,
+    uint32_t             width,
+    uint32_t             height,
+    float                scale_factor
+);
+void burin_android_session_detach_surface(BurinAndroidSession *session);
+int  burin_android_session_resize(
+    BurinAndroidSession *session,
+    uint32_t             width,
+    uint32_t             height,
+    float                scale_factor,
+    uint8_t              orientation
+);
+int  burin_android_session_step_frame(BurinAndroidSession *session, uint64_t dt_ns);
+int  burin_android_session_on_touch(
+    BurinAndroidSession *session,
+    uint32_t             touch_id,
+    uint8_t              phase,
+    uint8_t              is_primary,
+    float                logical_x,
+    float                logical_y,
+    float                pressure,
+    float                radius_px
+);
+int  burin_android_session_on_pinch(
+    BurinAndroidSession *session,
+    uint8_t              phase,
+    float                focal_x,
+    float                focal_y,
+    float                scale,
+    float                velocity
+);
+int  burin_android_session_on_pan(
+    BurinAndroidSession *session,
+    uint8_t              phase,
+    uint8_t              finger_count,
+    float                tx,
+    float                ty,
+    float                vx,
+    float                vy
+);
+void burin_android_session_set_window_insets(
+    BurinAndroidSession *session,
+    float                safe_top,
+    float                safe_right,
+    float                safe_bottom,
+    float                safe_left,
+    float                ime_bottom,
+    uint8_t              ime_visible
+);
+void burin_android_session_on_ime_preedit(
+    BurinAndroidSession *session,
+    const uint8_t       *utf8,
+    uint32_t             len,
+    uint32_t             cursor_offset
+);
+int  burin_android_session_on_ime_commit(
+    BurinAndroidSession *session,
+    const uint8_t       *utf8,
+    uint32_t             len
+);
+void burin_android_session_on_ime_delete(
+    BurinAndroidSession *session,
+    uint32_t             before_count,
+    uint32_t             after_count,
+    uint8_t              is_code_points
+);
+void burin_android_session_on_lifecycle(BurinAndroidSession *session, uint8_t lifecycle_state);
+void burin_android_session_get_usable_viewport(
+    const BurinAndroidSession *session,
+    float                     *out_x,
+    float                     *out_y,
+    float                     *out_w,
+    float                     *out_h
+);
+int  burin_android_session_copy_argb8888(
+    const BurinAndroidSession *session,
+    uint32_t                  *out_argb,
+    uint32_t                   max_pixels,
+    uint32_t                  *out_w,
+    uint32_t                  *out_h
+);
+const uint8_t *burin_android_session_framebuffer_rgba(
+    const BurinAndroidSession *session,
+    uint32_t                  *out_byte_len
+);
+const BurinInstance *burin_android_session_instances(
+    const BurinAndroidSession *session,
+    uint32_t                  *out_count
+);
+const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroidSession *session);
+
+/* Default single-host C shim API (backed by a default BurinAndroidSession). */
 int      burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
 void     burin_android_host_shutdown(void);
 int      burin_android_host_resize(uint32_t width, uint32_t height, float scale_factor, uint8_t orientation);
