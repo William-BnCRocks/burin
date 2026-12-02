@@ -849,7 +849,9 @@ fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
         const sy = @as(f32, @floatFromInt(py)) + 0.5;
-        const ty = std.math.clamp((sy - inst.rect[1]) * inv_rh, 0.0, 0.9999);
+        const raw_ty = (sy - inst.rect[1]) * inv_rh;
+        if (raw_ty < 0.0 or raw_ty > 1.0) continue;
+        const ty = std.math.clamp(raw_ty, 0.0, 0.9999);
         const av: u32 = @intFromFloat(std.math.clamp(uv_y0 + ty * vh, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_H - 1))));
         const a_row: usize = @as(usize, av) * @as(usize, atlas_mod.ATLAS_W);
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
@@ -858,7 +860,9 @@ fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_
         while (px < x1) : (px += 1) {
             const sx = @as(f32, @floatFromInt(px)) + 0.5;
             if (pixelClipped(inst, sx, sy)) continue;
-            const tx = std.math.clamp((sx - inst.rect[0]) * inv_rw, 0.0, 0.9999);
+            const raw_tx = (sx - inst.rect[0]) * inv_rw;
+            if (raw_tx < 0.0 or raw_tx > 1.0) continue;
+            const tx = std.math.clamp(raw_tx, 0.0, 0.9999);
             const au: u32 = @intFromFloat(std.math.clamp(uv_x0 + tx * uw, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_W - 1))));
             const cov_u8 = ga.pixels[a_row + au];
             if (cov_u8 == 0) continue;
