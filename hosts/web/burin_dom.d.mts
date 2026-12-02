@@ -5,6 +5,7 @@ export declare const PATCH_FLAG_FOCUSABLE: number;
 export declare const PATCH_FLAG_FOCUSED: number;
 export declare const PATCH_FLAG_RESYNC_BEGIN: number;
 export declare const PATCH_FLAG_RESYNC_END: number;
+export declare const PATCH_FLAG_TOGGLED: number;
 
 export declare const OP_SET_TEXT = 1;
 export declare const OP_SET_CHECKED = 2;

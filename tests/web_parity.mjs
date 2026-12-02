@@ -48,6 +48,14 @@ function checkWireContractParity() {
     `PATCH_FLAG_RESYNC_END mismatch between etch_dom_patch.zig and burin_dom.mjs`
   );
 
+  const toggledFlagMatch = zigSrc.match(/pub const FLAG_TOGGLED\s*:\s*u8\s*=\s*1\s*<<\s*(\d+)/);
+  assert.ok(toggledFlagMatch, "src/etch_dom_patch.zig must define pub const FLAG_TOGGLED: u8 = 1 << N");
+  assert.equal(
+    dom.PATCH_FLAG_TOGGLED,
+    1 << Number(toggledFlagMatch[1]),
+    `PATCH_FLAG_TOGGLED mismatch between etch_dom_patch.zig and burin_dom.mjs`
+  );
+
   const enumBlock = zigSrc.match(/pub const PatchOp\s*=\s*enum\(u8\)\s*\{([\s\S]*?)\};/);
   assert.ok(enumBlock, "src/etch_dom_patch.zig must define pub const PatchOp = enum(u8)");
   const opRegex = /^\s*([a-z0-9_]+)\s*=\s*(\d+)\s*,/gm;
@@ -495,7 +503,8 @@ async function checkWasmAndDomHostParity() {
   host.applyPatchBuffer(mem().subarray(ex.burin_wasm_dom_patch_buf_ptr(), ex.burin_wasm_dom_patch_buf_ptr() + explicitResyncBytes));
   while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
 
-  // Verify button aria-pressed (including preserving aria-pressed=false on same-role upsert), switch aria-checked, tablist role="tablist", and tab role="tab" + aria-selected semantics.
+  // Verify button aria-pressed (including preserving aria-pressed=false on same-role upsert and fresh-host resync),
+  // switch aria-checked, tablist role="tablist", and tab role="tab" + aria-selected semantics.
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9600, parentId: 0, flags: 0, text: "CommandBtn" }));
   assert.equal(host.nodes.get(9600)?.getAttribute("aria-pressed"), null, "Ordinary command button (role=1, flags=0) must omit aria-pressed");
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9601, parentId: 0, flags: dom.PATCH_FLAG_CHECKED, text: "ToggleBtn" }));
@@ -505,6 +514,20 @@ async function checkWasmAndDomHostParity() {
   assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "false", "OP_SET_CHECKED on button (role=1) must update aria-pressed=false");
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9601, parentId: 0, flags: 0, text: "ToggleBtnRefreshed" }));
   assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "false", "Same-role upsert on already identified toggle button must preserve aria-pressed=false");
+
+  // Fresh host receiving a binary resync with an unchecked toggle button (PATCH_FLAG_TOGGLED) must emit aria-pressed="false".
+  const freshRoot = makeFakeDom();
+  const freshHost = new dom.BurinDomHost({ root: freshRoot });
+  const freshResyncBatch = new Uint8Array(dom.PATCH_SIZE * 4);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1, text: "/overview" }), 0);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9701, parentId: 0, surfaceId: 1, flags: dom.PATCH_FLAG_TOGGLED, text: "UncheckedToggle" }), dom.PATCH_SIZE);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9702, parentId: 0, surfaceId: 1, flags: 0, text: "CommandOnly" }), dom.PATCH_SIZE * 2);
+  freshResyncBatch.set(encodePatch({ op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END, surfaceId: 1, text: "/overview" }), dom.PATCH_SIZE * 3);
+  freshHost.applyPatchBuffer(freshResyncBatch);
+  assert.equal(freshHost.nodes.get(9701)?.getAttribute("aria-pressed"), "false", "Fresh host binary resync must set aria-pressed=false on unchecked toggle button");
+  assert.equal(freshHost.nodes.get(9702)?.getAttribute("aria-pressed"), null, "Fresh host binary resync must omit aria-pressed on ordinary command button");
+  freshHost.destroy();
+  makeFakeDom();
 
   host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 11, nodeId: 9602, parentId: 0, text: "Sections" }));
   assert.equal(host.nodes.get(9602)?.tagName, "DIV", "tablist (role=11) must create DIV");

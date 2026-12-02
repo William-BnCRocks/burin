@@ -682,6 +682,7 @@ fn drainWasmDomPatchesPaginated(out_bytes: []u8) usize {
             const sid = findSurfaceIdForNode(&g_etch.comp, nd.id);
             var pflags: u8 = 0;
             if (nd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+            if (nd.style.toggled) pflags |= dom_patch.DomPatch.FLAG_TOGGLED;
             if (nd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
             if (g_etch.comp.focused_node == nd.id) pflags |= dom_patch.DomPatch.FLAG_FOCUSED;
             const p = dom_patch.DomPatch.initText(
@@ -734,6 +735,7 @@ fn drainWasmDomPatchesPaginated(out_bytes: []u8) usize {
                     const sid = findSurfaceIdForNode(&g_etch.comp, fnd.id);
                     var pflags: u8 = dom_patch.DomPatch.FLAG_FOCUSED;
                     if (fnd.style.checked) pflags |= dom_patch.DomPatch.FLAG_CHECKED;
+                    if (fnd.style.toggled) pflags |= dom_patch.DomPatch.FLAG_TOGGLED;
                     if (fnd.style.focusable) pflags |= dom_patch.DomPatch.FLAG_FOCUSABLE;
                     p = dom_patch.DomPatch.initText(
                         .set_focus,

@@ -5,6 +5,7 @@ export const PATCH_FLAG_FOCUSABLE = 1 << 1;
 export const PATCH_FLAG_FOCUSED = 1 << 2;
 export const PATCH_FLAG_RESYNC_BEGIN = 1 << 3;
 export const PATCH_FLAG_RESYNC_END = 1 << 4;
+export const PATCH_FLAG_TOGGLED = 1 << 5;
 
 export const OP_SET_TEXT = 1;
 export const OP_SET_CHECKED = 2;
@@ -824,7 +825,7 @@ export class BurinDomHost {
         if (role === 1) {
           if ((flags & PATCH_FLAG_CHECKED) !== 0) {
             this._applyCheckedAttributes(el, role, true);
-          } else if (typeof el.hasAttribute === "function" && el.hasAttribute("aria-pressed")) {
+          } else if ((flags & PATCH_FLAG_TOGGLED) !== 0 || (typeof el.hasAttribute === "function" && el.hasAttribute("aria-pressed"))) {
             this._applyCheckedAttributes(el, role, false);
           } else {
             this._applyCheckedAttributes(el, 0, false);
