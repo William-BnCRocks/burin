@@ -18,6 +18,7 @@ void     burin_ios_host_set_safe_area_insets(float top, float right, float botto
 void     burin_ios_host_set_keyboard_inset(float bottom_inset_pt, uint8_t visible);
 void     burin_ios_host_set_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset);
 void     burin_ios_host_set_ime_commit(const uint8_t *utf8, uint32_t len);
+void     burin_ios_host_delete_committed_ime(uint32_t before_count, uint8_t is_code_points);
 void     burin_ios_host_set_lifecycle(uint8_t lifecycle_state);
 void     burin_ios_host_set_ime_caret(float x, float y, float w, float h);
 int      burin_ios_host_set_clipboard_utf8(const uint8_t *utf8, uint32_t len);

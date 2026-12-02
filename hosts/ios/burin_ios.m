@@ -1,11 +1,11 @@
 /*
- * Burin iOS Native Host Shim (UIKit + Metal MTKView + CADisplayLink + UIKeyInput)
+ * Burin iOS Native Host Shim (UIKit + Metal MTKView + CADisplayLink + UITextInput)
  *
  * Mirrors the embeddable Win32 and macOS host architecture for iOS / iPadOS:
  *   - Metal drawable presentation consuming rendered BGRA frames / BurinInstance[]
  *   - Multi-touch UITouch tracking (up to 10 simultaneous fingers) + UIPinch/UIPan gesture recognizers
  *   - Dynamic Island / notch / home-indicator safeAreaInsets + windowScene orientation synchronization
- *   - Soft keyboard height/visibility tracking + UTF-8 IME preedit/commit bridge
+ *   - Soft keyboard height/visibility tracking (docked bottom-edge intersection) + UTF-8 UITextInput IME bridge
  *   - Foreground / background / memory-warning lifecycle hooks pausing ticks when backgrounded
  *
  * Compiles both as an Objective-C/UIKit translation unit on iOS and as a portable C11 verification
@@ -142,6 +142,7 @@ int burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks
     uint32_t width  = g_ios_cfg.width ? g_ios_cfg.width : 393U;
     uint32_t height = g_ios_cfg.height ? g_ios_cfg.height : 852U;
     if (width > BURIN_IOS_MAX_DIM || height > BURIN_IOS_MAX_DIM) {
+        burin_ios_host_shutdown();
         return -1;
     }
 
@@ -154,7 +155,9 @@ int burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks
     g_ios_rt.width           = width;
     g_ios_rt.height          = height;
     g_ios_rt.scale_factor    = scale;
-    g_ios_rt.orientation     = g_ios_cfg.orientation;
+    g_ios_rt.orientation     = (g_ios_cfg.orientation <= (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN)
+                                   ? g_ios_cfg.orientation
+                                   : (uint8_t)BURIN_ORIENTATION_PORTRAIT;
     g_ios_rt.lifecycle_state = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
     g_ios_rt.safe_area.top =
         (burin_ios_is_finite(g_ios_cfg.safe_area.top) && g_ios_cfg.safe_area.top >= 0.0f)
@@ -234,6 +237,9 @@ void burin_ios_host_shutdown(void) {
         burin_kernel_destroy(g_ios_kernel);
         g_ios_kernel = NULL;
     }
+    memset(&g_ios_rt, 0, sizeof(g_ios_rt));
+    memset(&g_ios_cfg, 0, sizeof(g_ios_cfg));
+    memset(&g_ios_cb, 0, sizeof(g_ios_cb));
     g_ios_initialized = 0;
 }
 
@@ -459,6 +465,7 @@ void burin_ios_host_set_safe_area_insets(
     uint8_t orientation,
     float   scale_factor
 ) {
+    if (!g_ios_initialized) return;
     g_ios_rt.safe_area.top =
         (burin_ios_is_finite(top) && top >= 0.0f) ? top : 0.0f;
     g_ios_rt.safe_area.right =
@@ -513,6 +520,7 @@ void burin_ios_host_set_safe_area_insets(
 }
 
 void burin_ios_host_set_keyboard_inset(float bottom_inset_pt, uint8_t visible) {
+    if (!g_ios_initialized) return;
     g_ios_rt.keyboard_inset_bottom =
         (burin_ios_is_finite(bottom_inset_pt) && bottom_inset_pt >= 0.0f) ? bottom_inset_pt : 0.0f;
     g_ios_rt.keyboard_visible = visible ? 1U : 0U;
@@ -533,9 +541,12 @@ void burin_ios_host_set_keyboard_inset(float bottom_inset_pt, uint8_t visible) {
 }
 
 void burin_ios_host_set_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset) {
+    if (!g_ios_initialized) return;
     if (!utf8 && len > 0) return;
     if (g_ios_mobile) {
-        (void)burin_mobile_set_ime_preedit(g_ios_mobile, utf8, len, cursor_offset);
+        if (burin_mobile_set_ime_preedit(g_ios_mobile, utf8, len, cursor_offset) != 0) {
+            return;
+        }
     }
     if (g_ios_cb.on_ime_preedit) {
         g_ios_cb.on_ime_preedit(g_ios_cfg.user_data, utf8, len, cursor_offset);
@@ -543,11 +554,13 @@ void burin_ios_host_set_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t 
 }
 
 void burin_ios_host_set_ime_commit(const uint8_t *utf8, uint32_t len) {
-    if (!utf8 || len == 0) return;
+    if (!g_ios_initialized || !utf8 || len == 0) return;
     if (g_ios_mobile) {
-        if (burin_mobile_commit_ime(g_ios_mobile, utf8, len) < 0) {
+        int32_t rc = burin_mobile_commit_ime(g_ios_mobile, utf8, len);
+        if (rc < 0) {
             (void)burin_mobile_consume_committed_ime(g_ios_mobile, NULL, 0U);
-            (void)burin_mobile_commit_ime(g_ios_mobile, utf8, len);
+            rc = burin_mobile_commit_ime(g_ios_mobile, utf8, len);
+            if (rc < 0) return;
         }
     }
     if (g_ios_cb.on_ime_commit) {
@@ -558,7 +571,19 @@ void burin_ios_host_set_ime_commit(const uint8_t *utf8, uint32_t len) {
     }
 }
 
+void burin_ios_host_delete_committed_ime(uint32_t before_count, uint8_t is_code_points) {
+    if (!g_ios_initialized || before_count == 0) return;
+    uint8_t cp_flag = is_code_points ? 1U : 0U;
+    if (g_ios_mobile) {
+        (void)burin_mobile_delete_committed_ime(g_ios_mobile, before_count, cp_flag);
+    }
+    if (g_ios_cb.on_ime_delete) {
+        g_ios_cb.on_ime_delete(g_ios_cfg.user_data, before_count, 0U, cp_flag);
+    }
+}
+
 void burin_ios_host_set_lifecycle(uint8_t lifecycle_state) {
+    if (!g_ios_initialized) return;
     if (lifecycle_state > (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) return;
     if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY) {
         /* Preserve BACKGROUND/TERMINATED state so background ticks do not resume on memory pressure. */
@@ -578,7 +603,7 @@ void burin_ios_host_set_lifecycle(uint8_t lifecycle_state) {
         g_ios_rt.active_touch_count = 0;
     }
     if (g_ios_mobile) {
-        (void)burin_mobile_set_lifecycle(g_ios_mobile, g_ios_rt.lifecycle_state);
+        (void)burin_mobile_set_lifecycle(g_ios_mobile, lifecycle_state);
     }
     if (g_ios_cb.on_lifecycle) {
         g_ios_cb.on_lifecycle(g_ios_cfg.user_data, lifecycle_state);
@@ -586,6 +611,7 @@ void burin_ios_host_set_lifecycle(uint8_t lifecycle_state) {
 }
 
 void burin_ios_host_set_ime_caret(float x, float y, float w, float h) {
+    if (!g_ios_initialized) return;
     if (!burin_ios_is_finite(x) || !burin_ios_is_finite(y) ||
         !burin_ios_is_finite(w) || !burin_ios_is_finite(h)) {
         return;
@@ -597,12 +623,13 @@ void burin_ios_host_set_ime_caret(float x, float y, float w, float h) {
 }
 
 int burin_ios_host_set_clipboard_utf8(const uint8_t *utf8, uint32_t len) {
-    if (!utf8 || len == 0 || len >= BURIN_IOS_CLIPBOARD_CAP) return -1;
+    if (!g_ios_initialized || !utf8 || len == 0 || len >= BURIN_IOS_CLIPBOARD_CAP) return -1;
 #if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
     NSString *str = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
-    if (str) {
-        [[UIPasteboard generalPasteboard] setString:str];
+    if (!str) {
+        return -2;
     }
+    [[UIPasteboard generalPasteboard] setString:str];
 #else
     memcpy(g_ios_clipboard, utf8, len);
     g_ios_clipboard[len] = 0;
@@ -612,33 +639,48 @@ int burin_ios_host_set_clipboard_utf8(const uint8_t *utf8, uint32_t len) {
 }
 
 uint32_t burin_ios_host_get_clipboard_utf8(uint8_t *out_buf, uint32_t cap) {
-    if (!out_buf || cap == 0) return 0;
+    if (!g_ios_initialized || !out_buf || cap == 0) return 0;
 #if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
     NSString *str = [[UIPasteboard generalPasteboard] string];
-    if (!str) {
+    if (!str || str.length == 0) {
         out_buf[0] = 0;
         return 0;
     }
-    const char *utf8 = [str UTF8String];
-    if (!utf8) {
-        out_buf[0] = 0;
-        return 0;
-    }
-    size_t n = strlen(utf8);
-    if (n >= cap) n = cap - 1U;
-    memcpy(out_buf, utf8, n);
-    out_buf[n] = 0;
-    return (uint32_t)n;
+    NSUInteger used = 0;
+    NSRange remaining = NSMakeRange(0, 0);
+    [str getBytes:out_buf
+        maxLength:(NSUInteger)(cap - 1U)
+       usedLength:&used
+         encoding:NSUTF8StringEncoding
+          options:0
+            range:NSMakeRange(0, str.length)
+   remainingRange:&remaining];
+    out_buf[used] = 0;
+    return (uint32_t)used;
 #else
     uint32_t n = g_ios_clipboard_len;
-    if (n >= cap) n = cap - 1U;
-    memcpy(out_buf, g_ios_clipboard, n);
+    if (n >= cap) {
+        n = cap - 1U;
+        while (n > 0 && (g_ios_clipboard[n] & 0xC0U) == 0x80U) {
+            n -= 1U;
+        }
+    }
+    if (n > 0) {
+        memcpy(out_buf, g_ios_clipboard, n);
+    }
     out_buf[n] = 0;
     return n;
 #endif
 }
 
 void burin_ios_host_get_usable_viewport(float *out_x, float *out_y, float *out_w, float *out_h) {
+    if (!g_ios_initialized) {
+        if (out_x) *out_x = 0.0f;
+        if (out_y) *out_y = 0.0f;
+        if (out_w) *out_w = 0.0f;
+        if (out_h) *out_h = 0.0f;
+        return;
+    }
     float top = g_ios_rt.safe_area.top;
     float right = g_ios_rt.safe_area.right;
     float bottom = g_ios_rt.safe_area.bottom;
@@ -669,19 +711,63 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     }
 }
 
-@interface BurinIOSMetalView : MTKView <MTKViewDelegate, UIKeyInput> {
+@interface BurinTextPosition : UITextPosition
+@property (nonatomic, assign) NSUInteger index;
++ (instancetype)positionWithIndex:(NSUInteger)index;
+@end
+
+@implementation BurinTextPosition
++ (instancetype)positionWithIndex:(NSUInteger)index {
+    BurinTextPosition *pos = [[BurinTextPosition alloc] init];
+    pos.index = index;
+    return pos;
+}
+@end
+
+@interface BurinTextRange : UITextRange
+@property (nonatomic, assign) NSRange range;
++ (instancetype)rangeWithNSRange:(NSRange)range;
+@end
+
+@implementation BurinTextRange
++ (instancetype)rangeWithNSRange:(NSRange)range {
+    BurinTextRange *r = [[BurinTextRange alloc] init];
+    r.range = range;
+    return r;
+}
+- (UITextPosition *)start {
+    return [BurinTextPosition positionWithIndex:self.range.location];
+}
+- (UITextPosition *)end {
+    return [BurinTextPosition positionWithIndex:(self.range.location + self.range.length)];
+}
+- (BOOL)isEmpty {
+    return self.range.length == 0;
+}
+@end
+
+@interface BurinIOSMetalView : MTKView <MTKViewDelegate, UITextInput> {
     id<MTLTexture> _uploadTextures[3];
     uint32_t _uploadTexW[3];
     uint32_t _uploadTexH[3];
     uint32_t _frameRingIdx;
     dispatch_semaphore_t _frameSema;
+    NSString *_markedText;
+    NSRange _markedRange;
+    NSRange _selectedRange;
+    UITextInputStringTokenizer *_tokenizer;
 }
 @property (nonatomic, assign) CFTimeInterval lastFrameTime;
 @property (nonatomic, assign) uintptr_t primaryTouchPtr;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
+@property (nullable, nonatomic, weak) id<UITextInputDelegate> inputDelegate;
+@property (nullable, nonatomic, copy) NSDictionary<NSAttributedStringKey, id> *markedTextStyle;
 @end
 
 @implementation BurinIOSMetalView
+
+@synthesize inputDelegate = _inputDelegate;
+@synthesize markedTextStyle = _markedTextStyle;
 
 - (instancetype)initWithFrame:(CGRect)frameRect device:(id<MTLDevice>)device {
     self = [super initWithFrame:frameRect device:device];
@@ -694,6 +780,10 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
         self.primaryTouchPtr = 0;
         _frameRingIdx = 0;
         _frameSema = dispatch_semaphore_create(3);
+        _markedText = nil;
+        _markedRange = NSMakeRange(NSNotFound, 0);
+        _selectedRange = NSMakeRange(0, 0);
+        _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
         if (device) {
             self.commandQueue = [device newCommandQueue];
         }
@@ -747,6 +837,8 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 
 - (void)insertText:(NSString *)text {
     if (!text || text.length == 0) return;
+    _markedText = nil;
+    _markedRange = NSMakeRange(NSNotFound, 0);
     NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
     if (utf8 && utf8.length > 0) {
         burin_ios_host_set_ime_commit((const uint8_t *)utf8.bytes, (uint32_t)utf8.length);
@@ -754,9 +846,218 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 }
 
 - (void)deleteBackward {
-    const uint8_t bs = 0x08U;
-    burin_ios_host_set_ime_preedit(NULL, 0U, 0U);
-    burin_ios_host_set_ime_commit(&bs, 1U);
+    burin_ios_host_delete_committed_ime(1U, 1U);
+}
+
+/* =========================================================================
+ * UITextInput Conformance (CJK / Dead-Key Preedit & Caret Positioning)
+ * ========================================================================= */
+
+- (nullable NSString *)textInRange:(UITextRange *)range {
+    if (!_markedText || ![range isKindOfClass:[BurinTextRange class]]) return @"";
+    NSRange r = ((BurinTextRange *)range).range;
+    if (r.location >= _markedText.length) return @"";
+    NSUInteger len = r.length;
+    if (r.location + len > _markedText.length) {
+        len = _markedText.length - r.location;
+    }
+    return [_markedText substringWithRange:NSMakeRange(r.location, len)];
+}
+
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text {
+    (void)range;
+    [self insertText:text];
+}
+
+- (nullable UITextRange *)selectedTextRange {
+    return [BurinTextRange rangeWithNSRange:_selectedRange];
+}
+
+- (void)setSelectedTextRange:(nullable UITextRange *)selectedTextRange {
+    if ([selectedTextRange isKindOfClass:[BurinTextRange class]]) {
+        _selectedRange = ((BurinTextRange *)selectedTextRange).range;
+    } else {
+        _selectedRange = NSMakeRange(0, 0);
+    }
+}
+
+- (nullable UITextRange *)markedTextRange {
+    if (!_markedText || _markedRange.location == NSNotFound || _markedRange.length == 0) {
+        return nil;
+    }
+    return [BurinTextRange rangeWithNSRange:_markedRange];
+}
+
+- (void)setMarkedText:(nullable NSString *)markedText selectedRange:(NSRange)selectedRange {
+    if (!markedText || markedText.length == 0) {
+        _markedText = nil;
+        _markedRange = NSMakeRange(NSNotFound, 0);
+        _selectedRange = NSMakeRange(0, 0);
+        burin_ios_host_set_ime_preedit(NULL, 0U, 0U);
+        return;
+    }
+    _markedText = [markedText copy];
+    _markedRange = NSMakeRange(0, _markedText.length);
+    NSUInteger loc = selectedRange.location <= _markedText.length ? selectedRange.location : _markedText.length;
+    if (loc > 0 && loc < _markedText.length) {
+        unichar ch = [_markedText characterAtIndex:loc];
+        if (ch >= 0xDC00 && ch <= 0xDFFF) {
+            loc -= 1;
+        }
+    }
+    NSUInteger len = (loc + selectedRange.length <= _markedText.length)
+                         ? selectedRange.length
+                         : (_markedText.length - loc);
+    _selectedRange = NSMakeRange(loc, len);
+
+    NSData *utf8 = [_markedText dataUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger cursorBytes = [[_markedText substringToIndex:loc] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (utf8) {
+        burin_ios_host_set_ime_preedit(
+            (const uint8_t *)utf8.bytes,
+            (uint32_t)utf8.length,
+            (uint32_t)cursorBytes
+        );
+    }
+}
+
+- (void)unmarkText {
+    if (_markedText && _markedText.length > 0) {
+        NSData *utf8 = [_markedText dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8 && utf8.length > 0) {
+            burin_ios_host_set_ime_commit((const uint8_t *)utf8.bytes, (uint32_t)utf8.length);
+        }
+    } else {
+        burin_ios_host_set_ime_preedit(NULL, 0U, 0U);
+    }
+    _markedText = nil;
+    _markedRange = NSMakeRange(NSNotFound, 0);
+    _selectedRange = NSMakeRange(0, 0);
+}
+
+- (UITextPosition *)beginningOfDocument {
+    return [BurinTextPosition positionWithIndex:0];
+}
+
+- (UITextPosition *)endOfDocument {
+    return [BurinTextPosition positionWithIndex:(_markedText ? _markedText.length : 0)];
+}
+
+- (nullable UITextRange *)textRangeFromPosition:(UITextPosition *)fromPosition
+                                     toPosition:(UITextPosition *)toPosition {
+    if (![fromPosition isKindOfClass:[BurinTextPosition class]] ||
+        ![toPosition isKindOfClass:[BurinTextPosition class]]) {
+        return nil;
+    }
+    NSUInteger a = ((BurinTextPosition *)fromPosition).index;
+    NSUInteger b = ((BurinTextPosition *)toPosition).index;
+    NSUInteger lo = a < b ? a : b;
+    NSUInteger hi = a < b ? b : a;
+    return [BurinTextRange rangeWithNSRange:NSMakeRange(lo, hi - lo)];
+}
+
+- (nullable UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset {
+    if (![position isKindOfClass:[BurinTextPosition class]]) return nil;
+    NSInteger cur = (NSInteger)((BurinTextPosition *)position).index;
+    NSInteger maxIdx = (NSInteger)(_markedText ? _markedText.length : 0);
+    NSInteger next = cur + offset;
+    if (next < 0 || next > maxIdx) return nil;
+    return [BurinTextPosition positionWithIndex:(NSUInteger)next];
+}
+
+- (nullable UITextPosition *)positionFromPosition:(UITextPosition *)position
+                                      inDirection:(UITextLayoutDirection)direction
+                                           offset:(NSInteger)offset {
+    NSInteger signedOffset = (direction == UITextLayoutDirectionLeft || direction == UITextLayoutDirectionUp)
+                                 ? -offset
+                                 : offset;
+    return [self positionFromPosition:position offset:signedOffset];
+}
+
+- (NSComparisonResult)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other {
+    NSUInteger a = [position isKindOfClass:[BurinTextPosition class]] ? ((BurinTextPosition *)position).index : 0;
+    NSUInteger b = [other isKindOfClass:[BurinTextPosition class]] ? ((BurinTextPosition *)other).index : 0;
+    if (a < b) return NSOrderedAscending;
+    if (a > b) return NSOrderedDescending;
+    return NSOrderedSame;
+}
+
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)toPosition {
+    NSUInteger a = [from isKindOfClass:[BurinTextPosition class]] ? ((BurinTextPosition *)from).index : 0;
+    NSUInteger b = [toPosition isKindOfClass:[BurinTextPosition class]] ? ((BurinTextPosition *)toPosition).index : 0;
+    return (NSInteger)b - (NSInteger)a;
+}
+
+- (id<UITextInputTokenizer>)tokenizer {
+    return _tokenizer;
+}
+
+- (nullable UITextPosition *)positionWithinRange:(UITextRange *)range
+                             farthestInDirection:(UITextLayoutDirection)direction {
+    if (direction == UITextLayoutDirectionLeft || direction == UITextLayoutDirectionUp) {
+        return range.start;
+    }
+    return range.end;
+}
+
+- (nullable UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position
+                                                inDirection:(UITextLayoutDirection)direction {
+    (void)direction;
+    if (![position isKindOfClass:[BurinTextPosition class]]) return nil;
+    NSUInteger idx = ((BurinTextPosition *)position).index;
+    return [BurinTextRange rangeWithNSRange:NSMakeRange(idx, 0)];
+}
+
+- (NSWritingDirection)baseWritingDirectionForPosition:(UITextPosition *)position
+                                          inDirection:(UITextStorageDirection)direction {
+    (void)position;
+    (void)direction;
+    return NSWritingDirectionLeftToRight;
+}
+
+- (void)setBaseWritingDirection:(NSWritingDirection)writingDirection forRange:(UITextRange *)range {
+    (void)writingDirection;
+    (void)range;
+}
+
+- (CGRect)firstRectForRange:(UITextRange *)range {
+    (void)range;
+    return CGRectMake(
+        (CGFloat)g_ios_rt.ime_caret_rect[0],
+        (CGFloat)g_ios_rt.ime_caret_rect[1],
+        (CGFloat)g_ios_rt.ime_caret_rect[2],
+        (CGFloat)g_ios_rt.ime_caret_rect[3]
+    );
+}
+
+- (CGRect)caretRectForPosition:(UITextPosition *)position {
+    (void)position;
+    return CGRectMake(
+        (CGFloat)g_ios_rt.ime_caret_rect[0],
+        (CGFloat)g_ios_rt.ime_caret_rect[1],
+        (CGFloat)g_ios_rt.ime_caret_rect[2],
+        (CGFloat)g_ios_rt.ime_caret_rect[3]
+    );
+}
+
+- (NSArray<UITextSelectionRect *> *)selectionRectsForRange:(UITextRange *)range {
+    (void)range;
+    return @[];
+}
+
+- (nullable UITextPosition *)closestPositionToPoint:(CGPoint)point {
+    (void)point;
+    return [BurinTextPosition positionWithIndex:0];
+}
+
+- (nullable UITextPosition *)closestPositionToPoint:(CGPoint)point withinRange:(UITextRange *)range {
+    (void)point;
+    return range.start;
+}
+
+- (nullable UITextRange *)characterRangeAtPoint:(CGPoint)point {
+    (void)point;
+    return [BurinTextRange rangeWithNSRange:NSMakeRange(0, 0)];
 }
 
 - (void)burinHandlePinch:(UIPinchGestureRecognizer *)rec {
@@ -885,10 +1186,19 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 
 - (void)burinKeyboardWillChange:(NSNotification *)note {
     NSValue *rectVal = note.userInfo[UIKeyboardFrameEndUserInfoKey];
-    if (!rectVal) return;
-    CGRect kbRect = [self convertRect:[rectVal CGRectValue] fromView:nil];
-    CGFloat overlap = CGRectGetMaxY(self.bounds) - CGRectGetMinY(kbRect);
-    if (overlap < 0.0) overlap = 0.0;
+    if (!rectVal || !self.window) return;
+    CGRect screenRect = [rectVal CGRectValue];
+    CGRect windowRect = [self.window convertRect:screenRect fromWindow:nil];
+    CGRect kbRect = [self convertRect:windowRect fromView:self.window];
+    CGRect intersection = CGRectIntersection(self.bounds, kbRect);
+    CGFloat overlap = 0.0;
+    if (!CGRectIsNull(intersection) && !CGRectIsEmpty(intersection)) {
+        CGFloat distFromBottom = CGRectGetMaxY(self.bounds) - CGRectGetMaxY(intersection);
+        if (distFromBottom < 0.0) distFromBottom = -distFromBottom;
+        if (distFromBottom <= 1.0) {
+            overlap = intersection.size.height;
+        }
+    }
     burin_ios_host_set_keyboard_inset((float)overlap, overlap > 0.0 ? 1U : 0U);
 }
 
