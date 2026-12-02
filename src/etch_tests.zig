@@ -990,9 +990,33 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     try comp.writeSemanticHtml(&w3, "Burin Web Studio");
     const html3 = w3.buffered();
     try std.testing.expect(std.mem.indexOf(u8, html3, "aria-pressed=\"false\">Pin</button>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html3, "aria-pressed=\"false\">Run</button>") == null);
+    const run_open_idx = std.mem.indexOf(u8, html3, "<button data-node-id=\"108\"") orelse return error.TestUnexpectedResult;
+    const run_close_rel = std.mem.indexOfScalar(u8, html3[run_open_idx..], '>') orelse return error.TestUnexpectedResult;
+    const run_open_tag = html3[run_open_idx .. run_open_idx + run_close_rel + 1];
+    try std.testing.expect(std.mem.indexOf(u8, run_open_tag, "aria-pressed") == null);
 
-    // Live .insert_node patch after upserting an unpressed toggle button must include DomPatch.FLAG_TOGGLED.
+    // Non-focusable tab must emit tabindex="-1" in SSR while keeping aria-selected independent.
+    if (comp.kernel.arena.findIndexById(106)) |idx106| {
+        comp.kernel.arena.nodes[idx106].style.focusable = false;
+        var w_tab = std.Io.Writer.fixed(&html_buf);
+        try comp.writeSemanticHtml(&w_tab, "Burin Web Studio");
+        const tab_html = w_tab.buffered();
+        const tab_open_idx = std.mem.indexOf(u8, tab_html, "<button data-node-id=\"106\"") orelse return error.TestUnexpectedResult;
+        const tab_close_rel = std.mem.indexOfScalar(u8, tab_html[tab_open_idx..], '>') orelse return error.TestUnexpectedResult;
+        const tab_open_tag = tab_html[tab_open_idx .. tab_open_idx + tab_close_rel + 1];
+        try std.testing.expect(std.mem.indexOf(u8, tab_open_tag, "tabindex=\"-1\"") != null);
+        comp.kernel.arena.nodes[idx106].style.focusable = true;
+    }
+
+    // Semantic JSON snapshot must expose toggled=true on unpressed toggle buttons and toggled=false on command buttons.
+    var jbuf: [8192]u8 = undefined;
+    var jw = std.Io.Writer.fixed(&jbuf);
+    try comp.writeSemanticJson(&jw);
+    const jstr = jw.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, jstr, "\"label\":\"Pin\",\"focusable\":true,\"checked\":false,\"toggled\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, jstr, "\"label\":\"Run\",\"focusable\":true,\"checked\":false,\"toggled\":false") != null);
+
+    // Live .insert_node patch after upserting an unpressed toggle button must set FLAG_TOGGLED and clear FLAG_CHECKED.
     comp.dom_patches.clear();
     var refresh_unpinned = makeUpsertSwitch(11, 107, 100, "Pin");
     refresh_unpinned.payload.upsert_node.role = @backingInt(layout.Role.button);
@@ -1002,6 +1026,7 @@ test "etch web SSR SEO metadata, crawlable links, embedded canvas_island, 128-by
     while (comp.dom_patches.pop()) |p| {
         if (p.op == @backingInt(dom_patch.PatchOp.insert_node) and p.node_id == 107) {
             try std.testing.expect((p.flags & dom_patch.DomPatch.FLAG_TOGGLED) != 0);
+            try std.testing.expect((p.flags & dom_patch.DomPatch.FLAG_CHECKED) == 0);
             found_live_toggled = true;
         }
     }
