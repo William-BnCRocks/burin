@@ -1,3 +1,5 @@
+const builtin = @import("builtin");
+
 pub const instance = @import("instance.zig");
 pub const spring = @import("spring.zig");
 pub const theme = @import("theme.zig");
@@ -104,7 +106,9 @@ test {
     _ = kernel;
     _ = etch;
     _ = etch_dom_patch;
-    _ = etch_server;
+    if (builtin.os.tag != .freestanding and !builtin.cpu.arch.isWasm()) {
+        _ = etch_server;
+    }
     _ = event_inbox;
     _ = wasm_bridge;
     _ = sim;

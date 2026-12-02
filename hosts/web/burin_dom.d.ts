@@ -1,0 +1,133 @@
+export declare const DOM_PATCH_MAGIC = 0xB0D7;
+export declare const PATCH_SIZE = 128;
+export declare const PATCH_FLAG_CHECKED: number;
+export declare const PATCH_FLAG_FOCUSABLE: number;
+export declare const PATCH_FLAG_FOCUSED: number;
+export declare const PATCH_FLAG_RESYNC_BEGIN: number;
+export declare const PATCH_FLAG_RESYNC_END: number;
+
+export declare const OP_SET_TEXT = 1;
+export declare const OP_SET_CHECKED = 2;
+export declare const OP_SET_FOCUS = 3;
+export declare const OP_SET_RECT = 4;
+export declare const OP_INSERT_NODE = 5;
+export declare const OP_REMOVE_NODE = 6;
+export declare const OP_SET_HREF = 7;
+export declare const OP_PUSH_ROUTE = 8;
+export declare const OP_REPLACE_ROUTE = 9;
+export declare const OP_MOUNT_ISLAND = 10;
+export declare const OP_RESYNC = 11;
+export declare const OP_REMOVE_SURFACE = 12;
+
+export declare const ROLE_TAG: Readonly<Record<number, string>>;
+export declare const ROLE_NAME: Readonly<Record<number, string>>;
+
+export declare const WEBGL2_UBER_VERTEX_GLSL: string;
+export declare const WEBGL2_UBER_FRAGMENT_GLSL: string;
+
+export interface BurinDecodedPatch {
+  op: number;
+  role: number;
+  nodeId: number;
+  parentId: number;
+  surfaceId: number;
+  rect: [number, number, number, number];
+  flags: number;
+  text: string;
+}
+
+export interface BurinWebGL2Shaders {
+  vertexGlsl: string;
+  fragmentGlsl: string;
+}
+
+export interface BurinWasmShaderExports {
+  memory?: WebAssembly.Memory;
+  burin_wasm_webgl2_vert_glsl_ptr?: () => number;
+  burin_wasm_webgl2_vert_glsl_len?: () => number;
+  burin_wasm_webgl2_frag_glsl_ptr?: () => number;
+  burin_wasm_webgl2_frag_glsl_len?: () => number;
+}
+
+export interface BurinWebGL2IslandOptions {
+  wasmExports?: BurinWasmShaderExports;
+  vertexGlsl?: string;
+  fragmentGlsl?: string;
+}
+
+export interface BurinResyncEvent {
+  binary?: boolean;
+}
+
+export interface BurinDomHostCallbacks {
+  onClick?: (nodeId: number, target: Element) => void;
+  onInput?: (nodeId: number, value: string) => void;
+  onKeyDown?: (nodeId: number, key: string, event: KeyboardEvent) => void;
+  onFocus?: (nodeId: number, target: Element) => void;
+  onRouteChange?: (path: string, nodeId: number, fromPopState: boolean) => void;
+  onMountIsland?: (
+    nodeId: number,
+    canvas: HTMLCanvasElement,
+    logicalWidth: number,
+    logicalHeight: number,
+    devicePixelRatio: number,
+  ) => void;
+  onUnmountIsland?: (nodeId: number) => void;
+  onResync?: (event?: BurinResyncEvent) => void;
+}
+
+export interface BurinDomHostOptions {
+  root: HTMLElement | DocumentFragment | Element;
+  externalRoots?: Array<HTMLElement | DocumentFragment | Element>;
+  callbacks?: BurinDomHostCallbacks;
+}
+
+export interface BurinApplyPatchOptions {
+  suppressRouteHistory?: boolean;
+}
+
+export declare function isSafeHref(url: string): boolean;
+export declare function decodePatchBuffer(bytes: Uint8Array): BurinDecodedPatch[];
+export declare function readWasmWebGL2Shaders(wasmExports?: BurinWasmShaderExports | null): BurinWebGL2Shaders;
+
+export declare class BurinWebGL2Island {
+  canvas: HTMLCanvasElement;
+  gl: WebGL2RenderingContext;
+  vertexGlsl: string;
+  fragmentGlsl: string;
+  contextLost: boolean;
+  glyphSize: [number, number];
+  imageSize: [number, number];
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    vertexGlslOrOptions?: string | BurinWebGL2IslandOptions | BurinWasmShaderExports,
+    fragmentGlsl?: string,
+  );
+
+  uploadGlyphAtlasR8(width: number, height: number, r8Bytes: Uint8Array | ArrayBufferView | null): void;
+  uploadImageAtlasRgba(width: number, height: number, rgbaBytes: Uint8Array | ArrayBufferView | null): void;
+  drawInstances(
+    logicalW: number,
+    logicalH: number,
+    instanceBytes: Uint8Array | ArrayBufferView,
+    clearRgba?: [number, number, number, number],
+  ): void;
+  destroy(): void;
+}
+
+export declare class BurinDomHost {
+  root: HTMLElement | DocumentFragment | Element;
+  externalRoots: Array<HTMLElement | DocumentFragment | Element>;
+  callbacks: BurinDomHostCallbacks;
+  nodes: Map<number, HTMLElement>;
+  islands: Map<number, HTMLCanvasElement>;
+  resizeObserver: ResizeObserver | null;
+  focusedNodeId: number;
+
+  constructor(options: BurinDomHostOptions);
+
+  reindex(): void;
+  applyPatchBuffer(bytes: Uint8Array, opts?: BurinApplyPatchOptions): number;
+  destroy(): void;
+}

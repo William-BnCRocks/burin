@@ -7,7 +7,8 @@
 //!    and WebGPU WGSL (`WEBGPU_UBER_WGSL`) instanced uber-quad shaders covering all 7 `instance.Kind` primitives,
 //! 3. Browser/OS native ergonomics bridge: smooth wheel scroll physics, stateful text editing,
 //!    clipboard copy/cut/paste, IME UTF-8 text commit, keyboard shortcuts, and hidden ARIA DOM mirror HTML,
-//! 4. Optional tiled CPU fallback rasterizer (`rasterizeTileRgba`).
+//! 4. Reusable `WasmDomBridge` helper wrapping `DomPatchRing` and 128-byte binary wire buffers for `BurinDomHost`,
+//! 5. Optional tiled CPU fallback rasterizer (`rasterizeTileRgba`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -22,6 +23,8 @@ const shader_gen = @import("shader_gen.zig");
 const scroll_mod = @import("scroll.zig");
 const input_mod = @import("input.zig");
 const a11y_mod = @import("a11y.zig");
+const layout_mod = @import("layout.zig");
+const dom_patch = @import("etch_dom_patch.zig");
 
 pub const PointerButton = enum(u8) {
     left = 0,
@@ -47,6 +50,14 @@ pub const KEY_DOWN: u32 = 40;
 pub const KEY_DELETE: u32 = 46;
 pub const KEY_A: u32 = 65;
 pub const KEY_Z: u32 = 90;
+
+/// Maximum inline label bytes stored directly inside `protocol.Command.upsert_node` (7 bytes).
+/// For longer DOM text labels, input values, link `href`s, and History API routes (up to 92 UTF-8 bytes),
+/// emit `etch_dom_patch.DomPatch` records via `WasmDomBridge` (`MAX_DOM_PATCH_TEXT = 92`).
+pub const MAX_COMMAND_INLINE_LABEL: usize = 7;
+
+/// Maximum UTF-8 byte length carried in a single 128-byte `etch_dom_patch.DomPatch` record (`92` bytes).
+pub const MAX_DOM_PATCH_TEXT: usize = dom_patch.MAX_PATCH_TEXT;
 
 /// Zero-copy texture upload descriptor for WebGL2 `gl.texSubImage2D` / WebGPU `queue.writeTexture`.
 pub const AtlasTextureDescriptor = extern struct {
@@ -89,6 +100,279 @@ pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 = shader_gen.comptimeEmit(.webgl
 
 /// WebGPU WGSL instanced shader generated from `src/shader_gen.zig`.
 pub const WEBGPU_UBER_WGSL: []const u8 = shader_gen.comptimeEmit(.webgpu_wgsl);
+
+/// Reusable zero-heap DOM patch bridge for downstream `wasm32-freestanding` applications
+/// driving `BurinDomHost` (`hosts/web/burin_dom.mjs`).
+///
+/// ### Wire text capacity guide (`protocol.Command` vs `DomPatch`)
+/// - `protocol.Command.upsert_node` packs layout geometry, colors, and style flags into 112 payload bytes,
+///   leaving a 7-byte inline `label` field (`MAX_COMMAND_INLINE_LABEL = 7`) for short tags/IDs.
+/// - `etch_dom_patch.DomPatch` dedicates 92 bytes (`MAX_DOM_PATCH_TEXT = 92`) to UTF-8 text payloads
+///   (truncating safely on UTF-8 code-point boundaries via `etch_dom_patch.utf8SafePrefix`).
+/// - Downstream WASM apps with longer button/heading/tab labels, input values, or routes can push
+///   92-byte UTF-8 `DomPatch` records directly through `WasmDomBridge` (or drain an `EtchCompositor`'s
+///   `dom_patches` ring via `drainFromRing` and follow up with `setText` for full labels).
+pub fn WasmDomBridge(comptime patch_capacity: usize) type {
+    comptime {
+        assert(patch_capacity >= 8 and patch_capacity <= 4096);
+    }
+
+    return struct {
+        const Self = @This();
+
+        patches: dom_patch.DomPatchRing(patch_capacity) = .{},
+        wire_buf: [patch_capacity * @sizeOf(dom_patch.DomPatch)]u8 = @splat(0),
+        last_drained_bytes: u32 = 0,
+        input_scratch: [dom_patch.MAX_PATCH_TEXT]u8 = @splat(0),
+
+        pub fn reset(self: *Self) void {
+            self.patches.clear();
+            self.last_drained_bytes = 0;
+        }
+
+        /// Pointer to the contiguous 128-byte-aligned patch buffer in WASM linear memory.
+        pub fn patchBufPtr(self: *const Self) [*]const u8 {
+            return &self.wire_buf;
+        }
+
+        /// Capacity in bytes of the contiguous patch buffer (`patch_capacity * 128`).
+        pub fn patchBufCap(self: *const Self) u32 {
+            return @intCast(self.wire_buf.len);
+        }
+
+        /// Byte length written by the most recent `drain()` or `drainFromRing()` call.
+        pub fn lastDrainedByteLen(self: *const Self) u32 {
+            return self.last_drained_bytes;
+        }
+
+        /// Slice of the wire buffer populated by the most recent `drain()` or `drainFromRing()` call.
+        pub fn drainedSlice(self: *const Self) []const u8 {
+            return self.wire_buf[0..self.last_drained_bytes];
+        }
+
+        /// Mutable 92-byte scratch buffer pointer in WASM linear memory so JS hosts can copy
+        /// input values or route strings before invoking a WASM handler.
+        pub fn inputScratchPtr(self: *Self) [*]u8 {
+            return &self.input_scratch;
+        }
+
+        pub fn inputScratchCap(self: *const Self) u32 {
+            return @intCast(self.input_scratch.len);
+        }
+
+        pub fn inputScratchSlice(self: *const Self, byte_len: u32) []const u8 {
+            const n: usize = @min(@as(usize, byte_len), self.input_scratch.len);
+            return dom_patch.utf8SafePrefix(self.input_scratch[0..n], self.input_scratch.len);
+        }
+
+        pub fn push(self: *Self, patch: dom_patch.DomPatch) bool {
+            return self.patches.push(patch);
+        }
+
+        pub fn insertNode(
+            self: *Self,
+            node_id: u32,
+            parent_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            flags: u8,
+            rect: [4]f32,
+            text: []const u8,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .insert_node,
+                node_id,
+                parent_id,
+                surface_id,
+                @backingInt(role),
+                flags,
+                rect,
+                text,
+            ));
+        }
+
+        pub fn setText(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            text: []const u8,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_text,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                0,
+                .{ 0, 0, 0, 0 },
+                text,
+            ));
+        }
+
+        pub fn setChecked(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            checked: bool,
+        ) bool {
+            const flags: u8 = if (checked) dom_patch.DomPatch.FLAG_CHECKED else 0;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_checked,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                flags,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn setFocus(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+        ) bool {
+            const flags: u8 = if (node_id != 0) dom_patch.DomPatch.FLAG_FOCUSED else 0;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_focus,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                flags,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn setRect(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            rect: [4]f32,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_rect,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                0,
+                rect,
+                "",
+            ));
+        }
+
+        pub fn setHref(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            href: []const u8,
+        ) bool {
+            if (!dom_patch.isSafeUrl(href)) return false;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_href,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(layout_mod.Role.link),
+                0,
+                .{ 0, 0, 0, 0 },
+                href,
+            ));
+        }
+
+        pub fn pushRoute(self: *Self, surface_id: u32, route_path: []const u8) bool {
+            if (!dom_patch.isSafeUrl(route_path) or route_path[0] != '/') return false;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .push_route,
+                0,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                route_path,
+            ));
+        }
+
+        pub fn replaceRoute(self: *Self, surface_id: u32, route_path: []const u8) bool {
+            if (!dom_patch.isSafeUrl(route_path) or route_path[0] != '/') return false;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .replace_route,
+                0,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                route_path,
+            ));
+        }
+
+        pub fn mountIsland(self: *Self, node_id: u32, surface_id: u32, rect: [4]f32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .mount_island,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(layout_mod.Role.canvas_island),
+                0,
+                rect,
+                "",
+            ));
+        }
+
+        pub fn removeNode(self: *Self, node_id: u32, surface_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .remove_node,
+                node_id,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn removeSurface(self: *Self, surface_id: u32, root_node_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .remove_surface,
+                root_node_id,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        /// Drains queued patches into `self.wire_buf` and returns the byte count (a multiple of 128).
+        pub fn drain(self: *Self) u32 {
+            const written = self.patches.drainBytes(&self.wire_buf);
+            self.last_drained_bytes = @intCast(written);
+            return self.last_drained_bytes;
+        }
+
+        /// Drains an external `DomPatchRing` (such as `comp.dom_patches`) followed by any locally
+        /// queued patches in `self.patches` into `self.wire_buf`, returning the total byte count.
+        pub fn drainFromRing(self: *Self, external_ring: anytype) u32 {
+            var written = external_ring.drainBytes(&self.wire_buf);
+            if (written < self.wire_buf.len and self.patches.len() > 0) {
+                written += self.patches.drainBytes(self.wire_buf[written..]);
+            }
+            self.last_drained_bytes = @intCast(written);
+            return self.last_drained_bytes;
+        }
+    };
+}
 
 /// Parameterized zero-heap WebAssembly bridge holding the frame's `Instance[]` command stream,
 /// viewport/HiDPI state, pointer/keyboard input state, smooth scroll physics, stateful text editor
@@ -568,6 +852,41 @@ test "wasm_bridge rejects non-finite scroll inputs, keeps onKey state-only, supp
     try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "textureSampleLevel(") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_VERTEX_GLSL, "flat out vec4 v_shadow_rgba;") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_FRAGMENT_GLSL, "flat in vec4 v_shadow_rgba;") != null);
+}
+
+test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records and drains 128-byte wire buffers" {
+    var dom_bridge: WasmDomBridge(16) = .{};
+    dom_bridge.reset();
+    try std.testing.expectEqual(@as(usize, 7), MAX_COMMAND_INLINE_LABEL);
+    try std.testing.expectEqual(@as(usize, 92), MAX_DOM_PATCH_TEXT);
+
+    const long_label = "Telemetry & Waveform Studio — 120fps WebGL2 Island";
+    try std.testing.expect(long_label.len > MAX_COMMAND_INLINE_LABEL);
+    try std.testing.expect(dom_bridge.insertNode(
+        10,
+        0,
+        1,
+        .heading,
+        0,
+        .{ 16.0, 16.0, 480.0, 36.0 },
+        long_label,
+    ));
+    try std.testing.expect(dom_bridge.setChecked(11, 1, .switch_ctrl, true));
+    try std.testing.expect(dom_bridge.setHref(12, 1, "/telemetry"));
+    try std.testing.expect(dom_bridge.pushRoute(1, "/telemetry"));
+    try std.testing.expect(!dom_bridge.setHref(12, 1, "javascript:alert(1)"));
+
+    const drained_bytes = dom_bridge.drain();
+    try std.testing.expectEqual(@as(u32, 4 * 128), drained_bytes);
+    try std.testing.expectEqual(@as(usize, 4 * 128), dom_bridge.drainedSlice().len);
+
+    const first_patch: *const dom_patch.DomPatch = @ptrCast(@alignCast(dom_bridge.patchBufPtr()));
+    try std.testing.expectEqual(dom_patch.DOM_PATCH_WIRE_MAGIC, first_patch.magic);
+    try std.testing.expectEqualStrings(long_label, first_patch.textSlice());
+
+    const scratch_msg = "filter:active";
+    @memcpy(dom_bridge.inputScratchPtr()[0..scratch_msg.len], scratch_msg);
+    try std.testing.expectEqualStrings(scratch_msg, dom_bridge.inputScratchSlice(@intCast(scratch_msg.len)));
 }
 
 test "arc stroke and halo glow pixel parity at (50,32) and (54,32)" {

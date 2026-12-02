@@ -4,20 +4,49 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const sluice_dep = b.dependency("sluice", .{
-        .target = target,
-        .optimize = optimize,
-        .profile = .core,
-    });
+    const is_freestanding = target.result.os.tag == .freestanding or target.result.cpu.arch.isWasm();
+    const enable_sluice = b.option(
+        bool,
+        "sluice",
+        "Enable Sluice transport/server integration (default: true on native targets, false on wasm/freestanding)",
+    ) orelse !is_freestanding;
 
     const mod = b.addModule("burin", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .imports = &.{
-            .{ .name = "core_io", .module = sluice_dep.module("core_io") },
-            .{ .name = "realtime", .module = sluice_dep.module("realtime") },
-        },
     });
+
+    if (enable_sluice) {
+        if (b.lazyDependency("sluice", .{
+            .target = target,
+            .optimize = optimize,
+            .profile = .core,
+        })) |sluice_dep| {
+            mod.addImport("core_io", sluice_dep.module("core_io"));
+            mod.addImport("realtime", sluice_dep.module("realtime"));
+        }
+    }
+
+    const web_files = b.addNamedWriteFiles("burin-web");
+    _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.mjs"), "burin_dom.mjs");
+    _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.d.ts"), "burin_dom.d.ts");
+
+    const install_web_mjs = b.addInstallFileWithDir(
+        b.path("hosts/web/burin_dom.mjs"),
+        .{ .custom = "web" },
+        "burin_dom.mjs",
+    );
+    const install_web_dts = b.addInstallFileWithDir(
+        b.path("hosts/web/burin_dom.d.ts"),
+        .{ .custom = "web" },
+        "burin_dom.d.ts",
+    );
+    b.getInstallStep().dependOn(&install_web_mjs.step);
+    b.getInstallStep().dependOn(&install_web_dts.step);
+
+    const web_host_step = b.step("web-host", "Install burin_dom.mjs and burin_dom.d.ts to zig-out/web/");
+    web_host_step.dependOn(&install_web_mjs.step);
+    web_host_step.dependOn(&install_web_dts.step);
 
     const lib = b.addLibrary(.{
         .linkage = .static,
@@ -305,6 +334,8 @@ pub fn build(b: *std.Build) void {
     const install_wasm = b.addInstallArtifact(wasm, .{});
     const wasm_step = b.step("wasm", "Build freestanding wasm32 module (zig-out/bin/burin.wasm)");
     wasm_step.dependOn(&install_wasm.step);
+    wasm_step.dependOn(&install_web_mjs.step);
+    wasm_step.dependOn(&install_web_dts.step);
 
     const run_step = b.step("run", "Run the headless Burin demo");
     const run_cmd = b.addRunArtifact(exe);
