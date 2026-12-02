@@ -665,6 +665,9 @@ pub export fn burin_mobile_set_ime_preedit(
     return if (m.setImePreedit(ptr[0..utf8_len], cursor_byte_offset)) 0 else -2;
 }
 
+/// Appends committed UTF-8 text into the mobile state's 512-byte committed queue.
+/// Returns 0 on success, -1 on null handle/ptr, -2 on invalid length (0 or > 512) or invalid UTF-8,
+/// or -3 when valid UTF-8 cannot fit in the remaining committed buffer capacity.
 pub export fn burin_mobile_commit_ime(
     handle: ?*BurinMobileHandle,
     utf8_bytes: ?[*]const u8,
@@ -673,7 +676,11 @@ pub export fn burin_mobile_commit_ime(
     const h = handle orelse return -1;
     const ptr = utf8_bytes orelse return -1;
     const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
-    return if (m.commitIme(ptr[0..utf8_len])) 0 else -2;
+    const slice = ptr[0..utf8_len];
+    if (slice.len == 0 or slice.len > mobile_mod.max_ime_bytes) return -2;
+    if (!std.unicode.utf8ValidateSlice(slice)) return -2;
+    if (@as(usize, m.ime_committed_len) + slice.len > mobile_mod.max_ime_bytes) return -3;
+    return if (m.commitIme(slice)) 0 else -2;
 }
 
 pub export fn burin_mobile_consume_committed_ime(
@@ -808,6 +815,10 @@ test "c abi mobile handle validates inputs, computes usable viewport, and replay
             try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_ime_preedit(m, preedit.ptr, preedit.len, 2));
             const commit = "abc";
             try std.testing.expectEqual(@as(i32, 0), burin_mobile_commit_ime(m, commit.ptr, commit.len));
+            const bad_utf8 = [_]u8{0xFF};
+            try std.testing.expectEqual(@as(i32, -2), burin_mobile_commit_ime(m, &bad_utf8, 1));
+            var fill_510: [510]u8 = @splat('x');
+            try std.testing.expectEqual(@as(i32, -3), burin_mobile_commit_ime(m, &fill_510, 510));
             try std.testing.expectEqual(@as(i32, 1), burin_mobile_delete_committed_ime(m, 1, 1));
             try std.testing.expectEqual(@as(i32, 2), burin_mobile_consume_committed_ime(m, null, 0));
             try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_lifecycle(m, 1));

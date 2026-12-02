@@ -33,7 +33,7 @@ jobs:
         run: |
           zig build lib -Dtarget=aarch64-linux-android
           zig build lib
-      - name: Verify mobile C11 & JNI host shims compile, export JNI symbols, and link against libburin.a
+      - name: Verify mobile C11, JNI, & Kotlin host shims compile, export JNI symbols, and link against libburin.a
         run: |
           JDK_INC=""
           if [ -n "${JAVA_HOME:-}" ] && [ -f "$JAVA_HOME/include/jni.h" ]; then
@@ -58,9 +58,9 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror /tmp/burin_link_main.c /tmp/burin_android_jni.o \
             zig-out/lib/libburin.a -lm -lpthread -o /tmp/burin_android_link_test
           zig cc -x c -Wall -Wextra -Werror -std=c11 -Iinclude -Ihosts/ios -c hosts/ios/burin_ios.m -o /tmp/burin_ios.o
-          if command -v kotlinc >/dev/null 2>&1; then
-            kotlinc -version
-          fi
+          ANDROID_JAR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/platforms" -name android.jar 2>/dev/null | sort -V | tail -n 1 || true)
+          test -n "$ANDROID_JAR" && test -f "$ANDROID_JAR"
+          kotlinc -classpath "$ANDROID_JAR" hosts/android/BurinHostView.kt -d /tmp/burin_host_view_kt.jar
 
   test-windows:
     name: Windows Tests

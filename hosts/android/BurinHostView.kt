@@ -26,6 +26,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     Choreographer.FrameCallback {
 
     private var nativeHandle: Long = 0L
+    private var ownsNativeSession: Boolean = true
     private var lastFrameNs: Long = 0L
     private var running: Boolean = false
     private var cumulativePinchScale: Float = 1.0f
@@ -113,9 +114,32 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
     }
 
+    /**
+     * Attaches an embedder-created `BurinAndroidSession*` native handle (created via
+     * `burin_android_session_create(&cfg, &cb)`) to this view before or during surface setup.
+     */
+    fun attachNativeSession(sessionHandle: Long, takeOwnership: Boolean = false) {
+        val prev = nativeHandle
+        if (prev != 0L && prev != sessionHandle) {
+            if (ownsNativeSession) {
+                nativeDestroy(prev)
+            } else {
+                nativeSurfaceDetach(prev)
+            }
+        }
+        nativeHandle = sessionHandle
+        ownsNativeSession = takeOwnership
+    }
+
+    /**
+     * Returns the current per-view `BurinAndroidSession*` native pointer (or `0L` if not yet created).
+     */
+    fun getNativeSessionHandle(): Long = nativeHandle
+
     private fun ensureNativeSession(logicalW: Int, logicalH: Int, dpr: Float): Long {
         if (nativeHandle == 0L) {
             nativeHandle = nativeCreate(logicalW, logicalH, dpr)
+            ownsNativeSession = true
         }
         return nativeHandle
     }
@@ -127,9 +151,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val handle = ensureNativeSession(logicalW, logicalH, dpr)
         if (handle == 0L) return
 
+        if (nativeSurfaceAttach(handle, logicalW, logicalH, dpr) < 0) {
+            return
+        }
         fbWidth = logicalW
         fbHeight = logicalH
-        nativeSurfaceAttach(handle, logicalW, logicalH, dpr)
 
         if (hasCachedInsets) {
             nativeSetWindowInsets(
@@ -184,7 +210,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val handle = nativeHandle
         if (handle != 0L) {
             nativeHandle = 0L
-            nativeDestroy(handle)
+            if (ownsNativeSession) {
+                nativeDestroy(handle)
+            } else {
+                nativeSurfaceDetach(handle)
+            }
         }
     }
 
@@ -302,15 +332,33 @@ class BurinHostView(context: Context) : SurfaceView(context),
         outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, true) {
+            private var activeComposingText: String = ""
+
             override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
                 val handle = nativeHandle
+                val str = text.toString()
                 if (handle != 0L) {
-                    val str = text.toString()
                     val utf8 = str.toByteArray(Charsets.UTF_8)
                     val cursorByteOffset = composingCursorByteOffset(str, newCursorPosition)
-                    nativeOnImePreedit(handle, utf8, cursorByteOffset)
+                    if (nativeOnImePreedit(handle, utf8, cursorByteOffset) < 0) {
+                        return false
+                    }
                 }
+                activeComposingText = str
                 return super.setComposingText(text, newCursorPosition)
+            }
+
+            override fun finishComposingText(): Boolean {
+                val handle = nativeHandle
+                val pending = activeComposingText
+                activeComposingText = ""
+                if (handle != 0L && pending.isNotEmpty()) {
+                    val utf8 = pending.toByteArray(Charsets.UTF_8)
+                    if (nativeOnImeCommit(handle, utf8) < 0) {
+                        return false
+                    }
+                }
+                return super.finishComposingText()
             }
 
             override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
@@ -319,6 +367,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 if (handle != 0L && utf8.isNotEmpty() && nativeOnImeCommit(handle, utf8) < 0) {
                     return false
                 }
+                activeComposingText = ""
                 return super.commitText(text, newCursorPosition)
             }
 
@@ -383,7 +432,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         imeBottom: Float,
         imeVisible: Int
     )
-    external fun nativeOnImePreedit(handle: Long, utf8: ByteArray, cursorByteOffset: Int)
+    external fun nativeOnImePreedit(handle: Long, utf8: ByteArray, cursorByteOffset: Int): Int
     external fun nativeOnImeCommit(handle: Long, utf8: ByteArray): Int
     external fun nativeOnImeDelete(handle: Long, beforeCount: Int, afterCount: Int, isCodePoints: Int)
     external fun nativeOnLifecycle(handle: Long, lifecycleState: Int)

@@ -15,6 +15,11 @@ BurinAndroidSession *burin_android_session_create(
     const BurinMobileCallbacks *cb
 );
 void burin_android_session_destroy(BurinAndroidSession *session);
+void burin_android_session_set_callbacks(
+    BurinAndroidSession        *session,
+    const BurinMobileCallbacks *cb,
+    void                       *user_data
+);
 int  burin_android_session_attach_surface(
     BurinAndroidSession *session,
     uint32_t             width,
@@ -66,7 +71,7 @@ void burin_android_session_set_window_insets(
     float                ime_bottom,
     uint8_t              ime_visible
 );
-void burin_android_session_on_ime_preedit(
+int  burin_android_session_on_ime_preedit(
     BurinAndroidSession *session,
     const uint8_t       *utf8,
     uint32_t             len,
@@ -110,6 +115,7 @@ const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroid
 
 /* Default single-host C shim API (backed by a default BurinAndroidSession). */
 int      burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
+void     burin_android_host_set_default_callbacks(const BurinMobileCallbacks *cb, void *user_data);
 void     burin_android_host_shutdown(void);
 int      burin_android_host_resize(uint32_t width, uint32_t height, float scale_factor, uint8_t orientation);
 int      burin_android_host_step_frame(uint64_t dt_ns);
@@ -139,7 +145,7 @@ void     burin_android_host_set_window_insets(
     float   ime_bottom,
     uint8_t ime_visible
 );
-void     burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset);
+int      burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset);
 int      burin_android_host_on_ime_commit(const uint8_t *utf8, uint32_t len);
 void     burin_android_host_on_ime_delete(uint32_t before_count, uint32_t after_count, uint8_t is_code_points);
 void     burin_android_host_on_lifecycle(uint8_t lifecycle_state);

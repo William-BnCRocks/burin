@@ -26,7 +26,6 @@ struct BurinAndroidSession {
     uint8_t              initialized;
     uint8_t              low_memory;
     uint8_t              surface_attached;
-    uint8_t              used_instance_mode;
 
     BurinHandle         *kernel;
     EtchHandle          *etch;
@@ -38,7 +37,10 @@ struct BurinAndroidSession {
     uint32_t             last_instance_count;
 };
 
-static BurinAndroidSession g_and_default_session;
+static BurinAndroidSession  g_and_default_session;
+static BurinMobileCallbacks g_and_default_cb;
+static void                *g_and_default_user_data = NULL;
+static uint8_t              g_and_has_default_cb    = 0;
 
 static int burin_android_is_finite(float v) {
     return (v == v) && ((v - v) == 0.0f);
@@ -133,7 +135,6 @@ static void burin_android_session_reset_fields(BurinAndroidSession *s) {
     memset(&s->cb, 0, sizeof(s->cb));
     s->low_memory = 0;
     s->surface_attached = 0;
-    s->used_instance_mode = 0;
     s->initialized = 0;
 }
 
@@ -152,7 +153,6 @@ static int burin_android_session_init_in_place(
     memset(&s->cb, 0, sizeof(s->cb));
     s->low_memory = 0;
     s->surface_attached = 0;
-    s->used_instance_mode = 0;
 
     if (cfg) s->cfg = *cfg;
     if (cb)  s->cb  = *cb;
@@ -245,6 +245,20 @@ void burin_android_session_destroy(BurinAndroidSession *session) {
     free(session);
 }
 
+void burin_android_session_set_callbacks(
+    BurinAndroidSession        *session,
+    const BurinMobileCallbacks *cb,
+    void                       *user_data
+) {
+    if (!session || !session->initialized) return;
+    if (cb) {
+        session->cb = *cb;
+    } else {
+        memset(&session->cb, 0, sizeof(session->cb));
+    }
+    session->cfg.user_data = user_data;
+}
+
 int burin_android_session_attach_surface(
     BurinAndroidSession *session,
     uint32_t             width,
@@ -330,6 +344,18 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
     const BurinInstance *instances = NULL;
     uint32_t instance_count = 0;
     if (s->cb.on_frame) {
+        if (s->rgba) {
+            (void)burin_rasterize_instances_rgba(
+                NULL,
+                0U,
+                s->atlas,
+                s->rgba,
+                s->rt.width,
+                s->rt.height,
+                1.0f,
+                0.067f, 0.075f, 0.090f, 1.0f
+            );
+        }
         s->cb.on_frame(
             s->cfg.user_data,
             s->rt.surface_id,
@@ -341,31 +367,17 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
             &instances,
             &instance_count
         );
-        if (s->rgba) {
-            if (instances && instance_count > 0) {
-                s->used_instance_mode = 1U;
-                (void)burin_rasterize_instances_rgba(
-                    instances,
-                    instance_count,
-                    s->atlas,
-                    s->rgba,
-                    s->rt.width,
-                    s->rt.height,
-                    1.0f,
-                    0.067f, 0.075f, 0.090f, 1.0f
-                );
-            } else if (instance_count == 0 && (instances != NULL || s->used_instance_mode != 0U)) {
-                (void)burin_rasterize_instances_rgba(
-                    NULL,
-                    0U,
-                    s->atlas,
-                    s->rgba,
-                    s->rt.width,
-                    s->rt.height,
-                    1.0f,
-                    0.067f, 0.075f, 0.090f, 1.0f
-                );
-            }
+        if (s->rgba && instances && instance_count > 0) {
+            (void)burin_rasterize_instances_rgba(
+                instances,
+                instance_count,
+                s->atlas,
+                s->rgba,
+                s->rt.width,
+                s->rt.height,
+                1.0f,
+                0.067f, 0.075f, 0.090f, 1.0f
+            );
         }
     } else if (s->kernel) {
         instance_count = burin_kernel_step(s->kernel, dt_ns);
@@ -576,22 +588,24 @@ void burin_android_session_set_window_insets(
     }
 }
 
-void burin_android_session_on_ime_preedit(
+int burin_android_session_on_ime_preedit(
     BurinAndroidSession *s,
     const uint8_t       *utf8,
     uint32_t             len,
     uint32_t             cursor_offset
 ) {
-    if (!s || !s->initialized) return;
-    if (!utf8 && len > 0) return;
+    if (!s || !s->initialized) return -1;
+    if (!utf8 && len > 0) return -1;
     if (s->mobile) {
-        if (burin_mobile_set_ime_preedit(s->mobile, utf8, len, cursor_offset) != 0) {
-            return;
+        int32_t rc = burin_mobile_set_ime_preedit(s->mobile, utf8, len, cursor_offset);
+        if (rc != 0) {
+            return (int)rc;
         }
     }
     if (s->cb.on_ime_preedit) {
         s->cb.on_ime_preedit(s->cfg.user_data, utf8, len, cursor_offset);
     }
+    return 0;
 }
 
 int burin_android_session_on_ime_commit(
@@ -602,12 +616,18 @@ int burin_android_session_on_ime_commit(
     if (!s || !s->initialized || !utf8 || len == 0) return -1;
     if (s->mobile) {
         int32_t rc = burin_mobile_commit_ime(s->mobile, utf8, len);
-        if (rc < 0) {
-            /* Release previously accepted committed capacity and retry once. */
-            (void)burin_mobile_consume_committed_ime(s->mobile, NULL, 0U);
+        if (rc == -3) {
+            /* Only drain previously queued bytes when the new commit is valid UTF-8 and the queue is full. */
+            uint8_t discard_buf[BURIN_MOBILE_MAX_IME_BYTES];
+            uint32_t drain_n = (len <= BURIN_MOBILE_MAX_IME_BYTES) ? len : BURIN_MOBILE_MAX_IME_BYTES;
+            (void)burin_mobile_consume_committed_ime(s->mobile, discard_buf, drain_n);
             rc = burin_mobile_commit_ime(s->mobile, utf8, len);
-            if (rc < 0) return (int)rc;
+            if (rc == -3) {
+                (void)burin_mobile_consume_committed_ime(s->mobile, NULL, 0U);
+                rc = burin_mobile_commit_ime(s->mobile, utf8, len);
+            }
         }
+        if (rc < 0) return (int)rc;
     }
     if (s->cb.on_ime_commit) {
         s->cb.on_ime_commit(s->cfg.user_data, utf8, len);
@@ -758,10 +778,37 @@ const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroid
  * ========================================================================= */
 
 int burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb) {
+    if (cb) {
+        g_and_default_cb = *cb;
+        g_and_default_user_data = cfg ? cfg->user_data : NULL;
+        g_and_has_default_cb = 1U;
+    } else {
+        memset(&g_and_default_cb, 0, sizeof(g_and_default_cb));
+        g_and_default_user_data = NULL;
+        g_and_has_default_cb = 0U;
+    }
     return burin_android_session_init_in_place(&g_and_default_session, cfg, cb);
 }
 
+void burin_android_host_set_default_callbacks(const BurinMobileCallbacks *cb, void *user_data) {
+    if (cb) {
+        g_and_default_cb = *cb;
+        g_and_default_user_data = user_data;
+        g_and_has_default_cb = 1U;
+    } else {
+        memset(&g_and_default_cb, 0, sizeof(g_and_default_cb));
+        g_and_default_user_data = NULL;
+        g_and_has_default_cb = 0U;
+    }
+    if (g_and_default_session.initialized) {
+        burin_android_session_set_callbacks(&g_and_default_session, cb, user_data);
+    }
+}
+
 void burin_android_host_shutdown(void) {
+    memset(&g_and_default_cb, 0, sizeof(g_and_default_cb));
+    g_and_default_user_data = NULL;
+    g_and_has_default_cb = 0U;
     burin_android_session_reset_fields(&g_and_default_session);
 }
 
@@ -828,8 +875,8 @@ void burin_android_host_set_window_insets(
     );
 }
 
-void burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset) {
-    burin_android_session_on_ime_preedit(&g_and_default_session, utf8, len, cursor_offset);
+int burin_android_host_on_ime_preedit(const uint8_t *utf8, uint32_t len, uint32_t cursor_offset) {
+    return burin_android_session_on_ime_preedit(&g_and_default_session, utf8, len, cursor_offset);
 }
 
 int burin_android_host_on_ime_commit(const uint8_t *utf8, uint32_t len) {
@@ -886,7 +933,11 @@ JNIEXPORT jlong JNICALL Java_dev_burin_host_BurinHostView_nativeCreate(
     cfg.width        = (uint32_t)width;
     cfg.height       = (uint32_t)height;
     cfg.scale_factor = (float)scale_factor;
-    BurinAndroidSession *session = burin_android_session_create(&cfg, NULL);
+    if (g_and_has_default_cb) {
+        cfg.user_data = g_and_default_user_data;
+    }
+    const BurinMobileCallbacks *cb_ptr = g_and_has_default_cb ? &g_and_default_cb : NULL;
+    BurinAndroidSession *session = burin_android_session_create(&cfg, cb_ptr);
     return (jlong)(intptr_t)session;
 }
 
@@ -1090,7 +1141,7 @@ JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeSetWindowInsets(
     );
 }
 
-JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnImePreedit(
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeOnImePreedit(
     JNIEnv *env,
     jobject thiz,
     jlong handle,
@@ -1099,14 +1150,18 @@ JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnImePreedit(
 ) {
     (void)thiz;
     BurinAndroidSession *s = burin_android_from_jlong(handle);
-    if (!env || !s || !utf8) return;
+    if (!env || !s || !utf8) return -1;
     jsize len = (*env)->GetArrayLength(env, utf8);
-    if (len < 0) return;
-    jbyte *bytes = (*env)->GetByteArrayElements(env, utf8, NULL);
-    if (!bytes) return;
+    if (len < 0) return -1;
     uint32_t safe_cursor = (cursor_byte_offset > 0) ? (uint32_t)cursor_byte_offset : 0U;
-    burin_android_session_on_ime_preedit(s, (const uint8_t *)bytes, (uint32_t)len, safe_cursor);
+    if (len == 0) {
+        return (jint)burin_android_session_on_ime_preedit(s, NULL, 0U, safe_cursor);
+    }
+    jbyte *bytes = (*env)->GetByteArrayElements(env, utf8, NULL);
+    if (!bytes) return -1;
+    int rc = burin_android_session_on_ime_preedit(s, (const uint8_t *)bytes, (uint32_t)len, safe_cursor);
     (*env)->ReleaseByteArrayElements(env, utf8, bytes, JNI_ABORT);
+    return (jint)rc;
 }
 
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeOnImeCommit(
