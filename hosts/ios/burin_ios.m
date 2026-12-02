@@ -695,7 +695,7 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     memset(&pan, 0, sizeof(pan));
     pan.surface_id    = g_ios_rt.surface_id ? g_ios_rt.surface_id : 1U;
     pan.phase         = burin_ios_gesture_phase(rec.state);
-    pan.finger_count  = (uint8_t)(rec.numberOfTouches > 10 ? 10 : rec.numberOfTouches);
+    pan.finger_count  = (uint8_t)(rec.numberOfTouches > 10U ? 10U : rec.numberOfTouches);
     pan.translation_x = (float)tr.x;
     pan.translation_y = (float)tr.y;
     pan.velocity_x    = (float)vel.x;
@@ -705,7 +705,7 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 
 - (void)burinDispatchTouches:(NSSet<UITouch *> *)touches phase:(BurinTouchPhase)phase {
     for (UITouch *touch in touches) {
-        uintptr_t ptr = (uintptr_t)touch;
+        uintptr_t ptr = (uintptr_t)(__bridge const void *)touch;
         if (phase == BURIN_TOUCH_PHASE_BEGAN && self.primaryTouchPtr == 0) {
             self.primaryTouchPtr = ptr;
         }
