@@ -1103,7 +1103,9 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            float s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);
         \\            if (s_cov > 0.001) out_col = porterDuffOver(out_col, v_shadow_rgba, s_cov);
         \\        }}
-        \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float fill_cov = clamp(0.5 - sd, 0.0, 1.0);\n        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);
+        \\        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);
+        \\        float fill_cov = clamp(0.5 - sd, 0.0, 1.0);
+        \\        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);
         \\        if (fill_cov > 0.001) {{
         \\            vec4 col = v_fill_rgba;
         \\            if (is_grad) {{
