@@ -45,6 +45,7 @@ pub const EvalError = error{
     NestingTooDeep,
     LocalOverflow,
     StepLimitExceeded,
+    FragmentDiscarded,
 };
 
 const TokKind = enum {
@@ -137,9 +138,12 @@ const Stmt = union(enum) {
     cont: void,
 };
 
+const BuiltinAttr = enum { none, vertex_index, instance_index, position, other };
+
 const FuncDecl = struct {
     name: []const u8 = "",
     params: [8][]const u8 = @splat(""),
+    param_builtins: [8]BuiltinAttr = @splat(.none),
     param_count: u8 = 0,
     body_start: u16 = 0,
     body_len: u16 = 0,
@@ -233,6 +237,8 @@ pub const WgslProgram = struct {
     vs_idx: ?usize = null,
     fs_idx: ?usize = null,
     parse_depth: usize = 0,
+    resource_bindings: [16]u16 = @splat(0),
+    resource_binding_len: u8 = 0,
 
     pub fn parseInto(self: *WgslProgram, src: []const u8) ParseError!void {
         self.src = src;
@@ -247,6 +253,7 @@ pub const WgslProgram = struct {
         self.const_len = 0;
         self.vs_idx = null;
         self.fs_idx = null;
+        self.resource_binding_len = 0;
 
         try self.tokenize();
         while (self.peek().kind != .eof) {
@@ -440,16 +447,51 @@ pub const WgslProgram = struct {
     }
 
     const StageAttr = enum { none, vertex, fragment };
+    const AttrInfo = struct {
+        stage: StageAttr = .none,
+        builtin: BuiltinAttr = .none,
+        group: ?u8 = null,
+        binding: ?u8 = null,
+    };
 
-    fn skipAttributes(self: *WgslProgram) ParseError!StageAttr {
-        var stage: StageAttr = .none;
+    fn skipAttributes(self: *WgslProgram) ParseError!AttrInfo {
+        var info: AttrInfo = .{};
         while (self.matchKind(.at)) {
             const attr_tok = try self.expect(.ident);
             const attr_name = self.tokText(attr_tok);
             if (std.mem.eql(u8, attr_name, "vertex")) {
-                stage = .vertex;
+                info.stage = .vertex;
             } else if (std.mem.eql(u8, attr_name, "fragment")) {
-                stage = .fragment;
+                info.stage = .fragment;
+            } else if (std.mem.eql(u8, attr_name, "builtin")) {
+                _ = try self.expect(.lparen);
+                const b_tok = try self.expect(.ident);
+                const b_name = self.tokText(b_tok);
+                _ = try self.expect(.rparen);
+                info.builtin = if (std.mem.eql(u8, b_name, "vertex_index"))
+                    .vertex_index
+                else if (std.mem.eql(u8, b_name, "instance_index"))
+                    .instance_index
+                else if (std.mem.eql(u8, b_name, "position"))
+                    .position
+                else
+                    .other;
+                continue;
+            } else if (std.mem.eql(u8, attr_name, "group") or std.mem.eql(u8, attr_name, "binding")) {
+                _ = try self.expect(.lparen);
+                const n_tok = try self.expect(.int_lit);
+                _ = try self.expect(.rparen);
+                var txt = self.tokText(n_tok);
+                if (txt.len > 0 and txt[txt.len - 1] == 'u') txt = txt[0 .. txt.len - 1];
+                const num = std.fmt.parseInt(u8, txt, 10) catch return error.InvalidNumber;
+                if (std.mem.eql(u8, attr_name, "group")) {
+                    if (info.group != null) return error.UnexpectedToken;
+                    info.group = num;
+                } else {
+                    if (info.binding != null) return error.UnexpectedToken;
+                    info.binding = num;
+                }
+                continue;
             }
             if (self.matchKind(.lparen)) {
                 var depth: u32 = 1;
@@ -457,9 +499,10 @@ pub const WgslProgram = struct {
                     const t = self.advance();
                     if (t.kind == .lparen) depth += 1 else if (t.kind == .rparen) depth -= 1;
                 }
+                if (depth != 0) return error.UnexpectedToken;
             }
         }
-        return stage;
+        return info;
     }
 
     fn skipTypeSpec(self: *WgslProgram) ParseError![]const u8 {
@@ -471,12 +514,13 @@ pub const WgslProgram = struct {
                 const t = self.advance();
                 if (t.kind == .lt) depth += 1 else if (t.kind == .gt) depth -= 1;
             }
+            if (depth != 0) return error.UnexpectedToken;
         }
         return name;
     }
 
     fn parseTopLevel(self: *WgslProgram) ParseError!void {
-        const stage = try self.skipAttributes();
+        const attrs = try self.skipAttributes();
         if (self.matchIdent("struct")) {
             _ = try self.expect(.ident);
             _ = try self.expect(.lbrace);
@@ -485,6 +529,7 @@ pub const WgslProgram = struct {
                 const t = self.advance();
                 if (t.kind == .lbrace) depth += 1 else if (t.kind == .rbrace) depth -= 1;
             }
+            if (depth != 0) return error.UnexpectedToken;
             _ = self.matchKind(.semicolon);
             return;
         }
@@ -495,6 +540,28 @@ pub const WgslProgram = struct {
                     const t = self.advance();
                     if (t.kind == .lt) depth += 1 else if (t.kind == .gt) depth -= 1;
                 }
+                if (depth != 0) return error.UnexpectedToken;
+            }
+            const var_tok = try self.expect(.ident);
+            const var_name = self.tokText(var_tok);
+            if (attrs.group != null or attrs.binding != null) {
+                const g = attrs.group orelse return error.UnexpectedToken;
+                const b = attrs.binding orelse return error.UnexpectedToken;
+                const key: u16 = (@as(u16, g) << 8) | b;
+                for (self.resource_bindings[0..self.resource_binding_len]) |existing| {
+                    if (existing == key) return error.UnexpectedToken;
+                }
+                if (self.resource_binding_len >= self.resource_bindings.len) return error.ConstOverflow;
+                self.resource_bindings[self.resource_binding_len] = key;
+                self.resource_binding_len += 1;
+
+                if (std.mem.eql(u8, var_name, "viewport") and (g != 0 or b != 0)) return error.UnexpectedToken;
+                if (std.mem.eql(u8, var_name, "instances") and (g != 0 or b != 1)) return error.UnexpectedToken;
+                if (std.mem.eql(u8, var_name, "glyph_atlas") and (g != 0 or b != 2)) return error.UnexpectedToken;
+                if (std.mem.eql(u8, var_name, "glyph_sampler") and (g != 0 or b != 3)) return error.UnexpectedToken;
+                if (std.mem.eql(u8, var_name, "bezier_curves") and (g != 0 or b != 4)) return error.UnexpectedToken;
+                if (std.mem.eql(u8, var_name, "bezier_bands") and (g != 0 or b != 5)) return error.UnexpectedToken;
+                if (std.mem.eql(u8, var_name, "image_atlas") and (g != 0 or b != 6)) return error.UnexpectedToken;
             }
             while (self.peek().kind != .eof and self.peek().kind != .semicolon) {
                 _ = self.advance();
@@ -526,17 +593,24 @@ pub const WgslProgram = struct {
             var fd: FuncDecl = .{ .name = fname };
             _ = try self.expect(.lparen);
             while (self.peek().kind != .rparen and self.peek().kind != .eof) {
-                _ = try self.skipAttributes();
+                const p_attrs = try self.skipAttributes();
                 const p_tok = try self.expect(.ident);
                 _ = try self.expect(.colon);
                 _ = try self.skipTypeSpec();
                 if (fd.param_count < fd.params.len) {
                     fd.params[fd.param_count] = self.tokText(p_tok);
+                    fd.param_builtins[fd.param_count] = p_attrs.builtin;
                     fd.param_count += 1;
                 }
                 _ = self.matchKind(.comma);
             }
             _ = try self.expect(.rparen);
+            if (attrs.stage == .vertex) {
+                if (fd.param_count != 2) return error.UnexpectedToken;
+                const valid_order = (fd.param_builtins[0] == .vertex_index and fd.param_builtins[1] == .instance_index) or
+                    (fd.param_builtins[0] == .instance_index and fd.param_builtins[1] == .vertex_index);
+                if (!valid_order) return error.UnexpectedToken;
+            }
             if (self.matchKind(.arrow)) {
                 _ = try self.skipAttributes();
                 _ = try self.skipTypeSpec();
@@ -547,8 +621,8 @@ pub const WgslProgram = struct {
             const idx = self.func_len;
             self.funcs[idx] = fd;
             self.func_len += 1;
-            if (stage == .vertex and std.mem.eql(u8, fname, "vs_main")) self.vs_idx = idx;
-            if (stage == .fragment and std.mem.eql(u8, fname, "fs_main")) self.fs_idx = idx;
+            if (attrs.stage == .vertex and std.mem.eql(u8, fname, "vs_main")) self.vs_idx = idx;
+            if (attrs.stage == .fragment and std.mem.eql(u8, fname, "fs_main")) self.fs_idx = idx;
             return;
         }
         return error.UnexpectedToken;
@@ -958,7 +1032,10 @@ pub const WgslProgram = struct {
         for (0..fd.param_count) |pi| {
             try env.push(fd.params[pi], if (pi < args.len) args[pi] else .{ .void = {} });
         }
-        return self.evalBlock(fd.body_start, fd.body_len, &env, ctx, call_depth, 0, steps);
+        return self.evalBlock(fd.body_start, fd.body_len, &env, ctx, call_depth, 0, steps) catch |err| switch (err) {
+            error.FragmentDiscarded => if (call_depth == 0) .discarded else error.FragmentDiscarded,
+            else => err,
+        };
     }
 
     fn evalBlock(self: *const WgslProgram, start: u16, len: u16, env: *Env, ctx: *const EvalContext, call_depth: usize, block_depth: usize, steps: *u32) EvalError!Flow {
@@ -1122,6 +1199,7 @@ pub const WgslProgram = struct {
                         return switch (fl) {
                             .returned => |v| v,
                             .none => .{ .void = {} },
+                            .discarded => error.FragmentDiscarded,
                             else => error.InvalidCall,
                         };
                     }
@@ -1158,9 +1236,10 @@ pub const WgslProgram = struct {
         const fb_w_f: f32 = @floatFromInt(fb.width);
         const fb_h_f: f32 = @floatFromInt(fb.height);
 
+        const vs_fd = &self.funcs[vs_i];
         for (instances, 0..) |inst_rec, iid_usize| {
             // GPU-only Bezier glyph outlines rely on band/curve storage buffers not present in CPU parity.
-            if (inst_rec.kind == @backingInt(instance.Kind.bezier_glyph)) continue;
+            if (inst_rec.kind == @backingInt(instance.Kind.bezier_glyph)) return error.InvalidCall;
             const iid: u32 = @intCast(iid_usize);
             var min_x: f32 = fb_w_f;
             var min_y: f32 = fb_h_f;
@@ -1168,11 +1247,14 @@ pub const WgslProgram = struct {
             var max_y: f32 = 0.0;
 
             var quad_inst_idx: ?u32 = null;
+            var quad_w: ?f32 = null;
             var clipped_out = false;
             var vid: u32 = 0;
             while (vid < 4) : (vid += 1) {
                 var steps: u32 = 4096;
-                const fl = try self.evalFunc(vs_i, &.{ .{ .u32 = vid }, .{ .u32 = iid } }, &ctx, 0, &steps);
+                const arg0: Value = if (vs_fd.param_builtins[0] == .instance_index) .{ .u32 = iid } else .{ .u32 = vid };
+                const arg1: Value = if (vs_fd.param_builtins[1] == .vertex_index) .{ .u32 = vid } else .{ .u32 = iid };
+                const fl = try self.evalFunc(vs_i, &.{ arg0, arg1 }, &ctx, 0, &steps);
                 const vs_out = switch (fl) {
                     .returned => |v| switch (v) {
                         .vs_out => |vo| vo,
@@ -1189,6 +1271,11 @@ pub const WgslProgram = struct {
                 if (!std.math.isFinite(cw) or cw <= 0.0) {
                     clipped_out = true;
                     break;
+                }
+                if (quad_w) |qw| {
+                    if (@abs(cw - qw) > 1e-5) return error.TypeMismatch;
+                } else {
+                    quad_w = cw;
                 }
                 const ndc_x = vs_out.clip_pos[0] / cw;
                 const ndc_y = vs_out.clip_pos[1] / cw;
@@ -1426,41 +1513,66 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         return .{ .vec2 = .{ try args[0].asF32(), try args[1].asF32() } };
     }
     if (std.mem.eql(u8, name, "vec3")) {
+        if (args.len == 0) return .{ .vec3 = .{ 0.0, 0.0, 0.0 } };
         if (args.len == 1) {
+            if (args[0] == .vec3) return args[0];
             const f = try args[0].asF32();
             return .{ .vec3 = .{ f, f, f } };
         }
-        if (args.len != 3) return error.InvalidCall;
-        return .{ .vec3 = .{ try args[0].asF32(), try args[1].asF32(), try args[2].asF32() } };
+        var out: [3]f32 = .{ 0, 0, 0 };
+        var pos: usize = 0;
+        for (args) |a| {
+            switch (a) {
+                .f32, .u32, .bool => {
+                    if (pos + 1 > 3) return error.InvalidCall;
+                    out[pos] = try a.asF32();
+                    pos += 1;
+                },
+                .vec2 => |v| {
+                    if (pos + 2 > 3) return error.InvalidCall;
+                    out[pos] = v[0];
+                    out[pos + 1] = v[1];
+                    pos += 2;
+                },
+                else => return error.TypeMismatch,
+            }
+        }
+        if (pos != 3) return error.InvalidCall;
+        return .{ .vec3 = out };
     }
     if (std.mem.eql(u8, name, "vec4")) {
+        if (args.len == 0) return .{ .vec4 = .{ 0.0, 0.0, 0.0, 0.0 } };
+        if (args.len == 1) {
+            if (args[0] == .vec4) return args[0];
+            const f = try args[0].asF32();
+            return .{ .vec4 = .{ f, f, f, f } };
+        }
         var out: [4]f32 = .{ 0, 0, 0, 0 };
         var pos: usize = 0;
         for (args) |a| {
             switch (a) {
-                .f32 => |f| {
-                    if (args.len == 1) return .{ .vec4 = .{ f, f, f, f } };
-                    if (pos < 4) {
-                        out[pos] = f;
-                        pos += 1;
-                    }
+                .f32, .u32, .bool => {
+                    if (pos + 1 > 4) return error.InvalidCall;
+                    out[pos] = try a.asF32();
+                    pos += 1;
                 },
                 .vec2 => |v| {
-                    for (v) |f| if (pos < 4) {
-                        out[pos] = f;
-                        pos += 1;
-                    };
+                    if (pos + 2 > 4) return error.InvalidCall;
+                    out[pos] = v[0];
+                    out[pos + 1] = v[1];
+                    pos += 2;
                 },
                 .vec3 => |v| {
-                    for (v) |f| if (pos < 4) {
-                        out[pos] = f;
-                        pos += 1;
-                    };
+                    if (pos + 3 > 4) return error.InvalidCall;
+                    out[pos] = v[0];
+                    out[pos + 1] = v[1];
+                    out[pos + 2] = v[2];
+                    pos += 3;
                 },
-                .vec4 => |v| return .{ .vec4 = v },
                 else => return error.TypeMismatch,
             }
         }
+        if (pos != 4) return error.InvalidCall;
         return .{ .vec4 = out };
     }
     if (std.mem.eql(u8, name, "select")) {
@@ -1634,7 +1746,7 @@ test "wgsl_eval rejects unterminated block comment and deep nesting without over
 
     var deep_buf: [1024]u8 = undefined;
     var pos: usize = 0;
-    const prefix = "@vertex fn vs_main(v: u32, i: u32) -> VsOut { var o: VsOut; return o; } @fragment fn fs_main(in: VsOut) -> vec4<f32> { let x = ";
+    const prefix = "@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VsOut { var o: VsOut; return o; } @fragment fn fs_main(in: VsOut) -> vec4<f32> { let x = ";
     @memcpy(deep_buf[pos .. pos + prefix.len], prefix);
     pos += prefix.len;
     for (0..80) |_| {
@@ -1669,4 +1781,70 @@ test "wgsl_eval clamp handles inverted and NaN bounds without panicking" {
 
     const nan_res = (try evalBuiltin("clamp", &.{ .{ .f32 = std.math.nan(f32) }, .{ .f32 = 0.0 }, .{ .f32 = 1.0 } }, &ctx)).?;
     try std.testing.expect(std.math.isFinite(nan_res.f32));
+}
+
+test "wgsl_eval validates struct closure, resource bindings, vertex builtins, vec4 arity, and helper discard" {
+    const alloc = std.testing.allocator;
+    const prog = try alloc.create(WgslProgram);
+    defer alloc.destroy(prog);
+
+    // 1. Unclosed top-level struct
+    try std.testing.expectError(error.UnexpectedToken, prog.parseInto("struct Foo { a: f32,"));
+
+    // 2. Duplicate @group(0) @binding(2)
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        prog.parseInto(
+            "@group(0) @binding(2) var glyph_atlas: texture_2d<f32>; " ++
+                "@group(0) @binding(2) var image_atlas: texture_2d<f32>; " ++
+                "@vertex fn vs_main(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VsOut { var o: VsOut; return o; } " ++
+                "@fragment fn fs_main(in: VsOut) -> vec4<f32> { return vec4<f32>(1.0); }",
+        ),
+    );
+
+    // 3. Missing vertex @builtin attributes
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        prog.parseInto(
+            "@vertex fn vs_main(v: u32, i: u32) -> VsOut { var o: VsOut; return o; } " ++
+                "@fragment fn fs_main(in: VsOut) -> vec4<f32> { return vec4<f32>(1.0); }",
+        ),
+    );
+
+    // 4. Extra vec4 constructor components rejected
+    const ctx: EvalContext = .{
+        .viewport_w = 8.0,
+        .viewport_h = 8.0,
+        .atlas_w = 8.0,
+        .atlas_h = 8.0,
+        .instances = &.{},
+    };
+    try std.testing.expectError(
+        error.InvalidCall,
+        evalBuiltin("vec4", &.{ .{ .f32 = 1.0 }, .{ .f32 = 1.0 }, .{ .f32 = 1.0 }, .{ .f32 = 1.0 }, .{ .f32 = 1.0 } }, &ctx),
+    );
+
+    // 5. Swapped vertex @builtin order + helper discard propagation
+    try prog.parseInto(
+        "fn helper_clip(x: f32) -> f32 { if (x < 2.0) { discard; } return 1.0; } " ++
+            "@vertex fn vs_main(@builtin(instance_index) iid: u32, @builtin(vertex_index) vid: u32) -> VsOut { " ++
+            "var o: VsOut; " ++
+            "let cx = select(0.0, 4.0, (vid & 1u) != 0u); " ++
+            "let cy = select(0.0, 4.0, (vid & 2u) != 0u); " ++
+            "o.pixel_pos = vec2<f32>(cx, cy); " ++
+            "o.clip_pos = vec4<f32>((cx / 4.0) * 2.0 - 1.0, 1.0 - (cy / 4.0) * 2.0, 0.0, 1.0); " ++
+            "o.inst_idx = iid; " ++
+            "return o; } " ++
+            "@fragment fn fs_main(in: VsOut) -> vec4<f32> { let a = helper_clip(in.pixel_pos.x); return vec4<f32>(1.0, 0.0, 0.0, a); }",
+    );
+    var px: [4 * 4 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(4, 4, &px);
+    const inst = instance.Instance{ .kind = @backingInt(instance.Kind.rect), .rect = .{ 0, 0, 4, 4 } };
+    try prog.rasterize(&fb, &.{inst}, .{ 0, 0, 0, 1 }, null, null);
+    try std.testing.expectEqual(@as(u8, 0), px[0]); // x = 0.5 discarded by helper_clip
+    try std.testing.expectEqual(@as(u8, 255), px[2 * 4]); // x = 2.5 rendered by fs_main
+
+    // 6. Bezier glyph instance rejected in CPU parity rasterizer
+    const bez_inst = instance.Instance{ .kind = @backingInt(instance.Kind.bezier_glyph), .rect = .{ 0, 0, 4, 4 } };
+    try std.testing.expectError(error.InvalidCall, prog.rasterize(&fb, &.{bez_inst}, .{ 0, 0, 0, 1 }, null, null));
 }
