@@ -218,7 +218,7 @@ pub const TextEdit = struct {
     /// Commits a finalized IME composition string (`WM_IME_COMPOSITION` / `GCS_RESULTSTR`)
     /// into the text buffer (replacing any active selection) and clears the preedit state.
     pub fn commitComposition(self: *TextEdit, result: []const u8) error{BufferFull}!void {
-        self.ime_comp_len = 0;
+        defer self.ime_comp_len = 0;
         try self.insert(result);
     }
 
@@ -258,7 +258,8 @@ pub const TextEdit = struct {
     }
 
     pub fn insert(self: *TextEdit, text: []const u8) error{BufferFull}!void {
-        const sel_len: usize = if (self.caret != self.anchor) blk: {
+        const had_selection = self.caret != self.anchor;
+        const sel_len: usize = if (had_selection) blk: {
             const b = self.selectionBounds();
             break :blk b.hi - b.lo;
         } else 0;
@@ -268,7 +269,10 @@ pub const TextEdit = struct {
         self.deleteSelectionRaw();
         self.preferred_x = null;
         self.caret_line = null;
-        if (text.len == 0) return;
+        if (text.len == 0) {
+            if (had_selection) self.pushSnapshot();
+            return;
+        }
 
         const n: u32 = @intCast(text.len);
         const tail_len = self.len - self.caret;
@@ -766,4 +770,24 @@ test "text edit deleteForward handles UTF-8 codepoints and end-of-buffer cleanly
     ed.moveDocHome(false);
     ed.deleteForward();
     try std.testing.expectEqualStrings("ab", ed.slice());
+}
+
+test "text edit insert empty over selection pushes undo snapshot and commitComposition clears preedit on BufferFull" {
+    const gpa = std.testing.allocator;
+    const ed = try gpa.create(TextEdit);
+    defer gpa.destroy(ed);
+    ed.init();
+
+    try ed.insert("hello world");
+    ed.selectAll();
+    try ed.insert("");
+    try std.testing.expectEqualStrings("", ed.slice());
+    try std.testing.expect(ed.undo());
+    try std.testing.expectEqualStrings("hello world", ed.slice());
+
+    var filler: [MAX_TEXT_BYTES - 11]u8 = @splat('x');
+    try ed.insert(&filler);
+    try ed.setComposition("preedit");
+    try std.testing.expectError(error.BufferFull, ed.commitComposition("overflow"));
+    try std.testing.expectEqualStrings("", ed.compositionSlice());
 }

@@ -39,7 +39,7 @@ fn emitRotaryKnob(
         .rect = .{ cx, cy, r + 7.0, 4.0 },
         .radii = .{ start_ang, full_sweep, 0.0, 0.0 },
         .fill_rgba = col(255, 255, 255, 28),
-        .kind = @intFromEnum(Kind.arc),
+        .kind = @backingInt(Kind.arc),
     });
     if (v > 0.01) {
         try ui.push(.{
@@ -47,7 +47,7 @@ fn emitRotaryKnob(
             .radii = .{ start_ang, full_sweep * v, 6.0, 0.0 },
             .fill_rgba = accent,
             .shadow_rgba = .{ accent[0], accent[1], accent[2], 0.55 },
-            .kind = @intFromEnum(Kind.arc),
+            .kind = @backingInt(Kind.arc),
         });
     }
     // Metallic brushed dial body.
@@ -72,7 +72,7 @@ fn emitRotaryKnob(
         .rect = .{ nx0, ny0, nx1, ny1 },
         .radii = .{ 2.2, 0, 0, 0 },
         .fill_rgba = accent,
-        .kind = @intFromEnum(Kind.segment),
+        .kind = @backingInt(Kind.segment),
     });
     const lw = burin.atlas.GlyphAtlas.measureWidth(label, 10);
     try ga.emitText(ui.buf, &ui.len, label, cx - lw * 0.5, cy + r + 14.0, 10, col(180, 195, 215, 255), null);
@@ -103,23 +103,23 @@ fn emitSaggyCable(
             .rect = .{ a[0], a[1] + 5.0, b[0], b[1] + 5.0 },
             .radii = .{ 3.4, 0, 0, 0 },
             .fill_rgba = col(0, 0, 0, 110),
-            .kind = @intFromEnum(Kind.segment),
+            .kind = @backingInt(Kind.segment),
         });
         // Glowing colored cable sheath.
         try ui.push(.{
             .rect = .{ a[0], a[1], b[0], b[1] },
             .radii = .{ 2.6, 0, 0, 0 },
             .fill_rgba = color,
-            .kind = @intFromEnum(Kind.segment),
+            .kind = @backingInt(Kind.segment),
         });
     }
 
     // Animated CV/Audio pulse traveling through the patch cable.
     const pt = burin.node_graph.evalCubic(p0, p1, p2, p3, std.math.clamp(pulse_t, 0.0, 1.0));
     try ui.push(.{
-        .rect = .{ pt[0], pt[1], 18.0, 0.0 },
+        .rect = .{ pt[0] - 18.0, pt[1] - 18.0, 36.0, 36.0 },
         .fill_rgba = .{ color[0], color[1], color[2], 0.55 },
-        .kind = @intFromEnum(Kind.glow),
+        .kind = @backingInt(Kind.glow),
     });
     try ui.push(.{
         .rect = .{ pt[0] - 4.0, pt[1] - 4.0, 8.0, 8.0 },
@@ -151,6 +151,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     // Spring-physics FFT peak-hold bars!
@@ -180,14 +181,14 @@ pub fn main(init: std.process.Init) !void {
 
         // Ambient synth rack glow under-lighting.
         try ui.push(.{
-            .rect = .{ 250.0, 210.0, 310.0, 0.0 },
+            .rect = .{ 250.0 - 310.0, 210.0 - 310.0, 620.0, 620.0 },
             .fill_rgba = col(34, 211, 238, @intFromFloat(45.0 + beat_pulse * 40.0)),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 720.0, 210.0, 300.0, 0.0 },
+            .rect = .{ 720.0 - 300.0, 210.0 - 300.0, 600.0, 600.0 },
             .fill_rgba = col(244, 114, 182, @intFromFloat(40.0 + beat_pulse * 35.0)),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Top Rack Header.
@@ -241,13 +242,13 @@ pub fn main(init: std.process.Init) !void {
                 .rect = .{ x0, y0, x1, y1 },
                 .radii = .{ 2.3, 0, 0, 0 },
                 .fill_rgba = c_cyan,
-                .kind = @intFromEnum(Kind.segment),
+                .kind = @backingInt(Kind.segment),
             });
         }
         try ui.push(.{
-            .rect = .{ liss_cx, liss_cy, 120.0, 0.0 },
+            .rect = .{ liss_cx - 120.0, liss_cy - 120.0, 240.0, 240.0 },
             .fill_rgba = col(34, 211, 238, 42),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Dual FM waveform trace on right half of CRT.
@@ -266,7 +267,7 @@ pub fn main(init: std.process.Init) !void {
                 .rect = .{ wv_x0 + wu0 * wv_w, y0_a, wv_x0 + wu1 * wv_w, y1_a },
                 .radii = .{ 2.0, 0, 0, 0 },
                 .fill_rgba = c_emerald,
-                .kind = @intFromEnum(Kind.segment),
+                .kind = @backingInt(Kind.segment),
             });
 
             const y0_b = liss_cy + 44.0 + @cos(wu0 * 12.0 - phase * 2.0) * 28.0 * env0 * (0.7 + 0.5 * beat_pulse);
@@ -275,7 +276,7 @@ pub fn main(init: std.process.Init) !void {
                 .rect = .{ wv_x0 + wu0 * wv_w, y0_b, wv_x0 + wu1 * wv_w, y1_b },
                 .radii = .{ 2.0, 0, 0, 0 },
                 .fill_rgba = c_magenta,
-                .kind = @intFromEnum(Kind.segment),
+                .kind = @backingInt(Kind.segment),
             });
         }
 
@@ -369,9 +370,9 @@ pub fn main(init: std.process.Init) !void {
             });
             if (is_active) {
                 try ui.push(.{
-                    .rect = .{ px + pad_w * 0.5, seq_y + 32.0, 56.0, 0.0 },
+                    .rect = .{ px + pad_w * 0.5 - 56.0, seq_y + 32.0 - 56.0, 112.0, 112.0 },
                     .fill_rgba = .{ c_amber[0], c_amber[1], c_amber[2], 0.35 },
-                    .kind = @intFromEnum(Kind.glow),
+                    .kind = @backingInt(Kind.glow),
                 });
             }
             var nbuf: [8]u8 = undefined;
@@ -393,8 +394,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 44) {
             try cwd.writeFile(io, .{ .sub_path = "demo/synth_cockpit.png", .data = png_bytes });
-            var svg_buf: [131072]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/synth_cockpit.svg", .data = sw.buffered() });
         }

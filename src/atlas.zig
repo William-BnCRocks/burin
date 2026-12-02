@@ -594,7 +594,7 @@ pub const GlyphAtlas = struct {
             else
                 0.0;
             if (step.cp != ' ') {
-                var flags: u32 = 0;
+                var flags: u32 = instance.Instance.packGlyphCodepoint(step.cp);
                 var clip: [4]f32 = .{ 0, 0, 0, 0 };
                 if (clip_rect) |cr| {
                     flags |= instance.Instance.FLAG_CLIP_ENABLED;
