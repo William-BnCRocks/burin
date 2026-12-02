@@ -57,6 +57,7 @@ pub const etch_dom_patch = @import("etch_dom_patch.zig");
 pub const etch_server = @import("etch_server.zig");
 pub const event_inbox = @import("event_inbox.zig");
 pub const wasm_bridge = @import("wasm_bridge.zig");
+pub const mobile = @import("mobile.zig");
 pub const sim = @import("sim.zig");
 pub const shader_gen = @import("shader_gen.zig");
 pub const wgsl_eval = @import("wgsl_eval.zig");
@@ -116,6 +117,7 @@ test {
     }
     _ = event_inbox;
     _ = wasm_bridge;
+    _ = mobile;
     _ = sim;
     _ = shader_gen;
     _ = wgsl_eval;

@@ -21,6 +21,11 @@ pub const EtchHandle = opaque {};
 /// Stable C-ABI handle for a multi-weight HiDPI glyph atlas (zero-I/O TTF slice + host glyph upload seam).
 pub const BurinAtlasHandle = opaque {};
 
+const mobile_mod = @import("mobile.zig");
+
+/// Stable C-ABI handle for a zero-allocation mobile runtime state container (iOS/Android).
+pub const BurinMobileHandle = opaque {};
+
 pub export fn burin_kernel_create(width: u32, height: u32) ?*BurinHandle {
     if (width == 0 or height == 0) return null;
     const k = std.heap.page_allocator.create(kernel_mod.Kernel) catch return null;
@@ -154,6 +159,41 @@ pub export fn burin_rasterize_instances_bgra_premul(
     }
     cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
     fb.toBgraPremulInPlace();
+    return fb.hash64();
+}
+
+/// Rasterizes a caller-supplied slice of 128-byte `Instance` records directly into
+/// RGBA8 using an optional `GlyphAtlas` and HiDPI `scale_factor`.
+pub export fn burin_rasterize_instances_rgba(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    atlas_handle: ?*const BurinAtlasHandle,
+    out_rgba: [*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) u64 {
+    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    if (instance_count > 0 and instances_ptr == null) return 0;
+    const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
+    var fb = cpu_raster.Framebuffer.initScaled(width, height, scale, out_rgba[0..byte_len]);
+    const clear: theme.Color = .{
+        if (std.math.isFinite(clear_r)) std.math.clamp(clear_r, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_g)) std.math.clamp(clear_g, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_b)) std.math.clamp(clear_b, 0.0, 1.0) else 0.0,
+        if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0,
+    };
+    const slice: []const instance.Instance = if (instance_count > 0) instances_ptr.?[0..instance_count] else &.{};
+    for (slice) |*inst| {
+        if (!inst.isValid()) return 0;
+    }
+    cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
     return fb.hash64();
 }
 
@@ -531,6 +571,265 @@ test "c abi etch lifecycle dispatches frames, pops responses, and exports semant
     var pbuf: [1024]u8 = undefined;
     const pbytes = burin_etch_drain_dom_patches(h, &pbuf, pbuf.len);
     try std.testing.expectEqual(@as(u32, 640), pbytes);
+}
+
+pub export fn burin_mobile_create(width: u32, height: u32, scale_factor: f32) ?*BurinMobileHandle {
+    const init_state = mobile_mod.MobileState.init(width, height, scale_factor) orelse return null;
+    const m = std.heap.page_allocator.create(mobile_mod.MobileState) catch return null;
+    m.* = init_state;
+    return @ptrCast(m);
+}
+
+pub export fn burin_mobile_destroy(handle: ?*BurinMobileHandle) void {
+    const h = handle orelse return;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    std.heap.page_allocator.destroy(m);
+}
+
+pub export fn burin_mobile_resize(
+    handle: ?*BurinMobileHandle,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    orientation: u8,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.resize(width, height, scale_factor, orientation)) 0 else -2;
+}
+
+pub export fn burin_mobile_set_safe_area_insets(
+    handle: ?*BurinMobileHandle,
+    insets: ?*const mobile_mod.SafeAreaInsets,
+    orientation: u8,
+    scale_factor: f32,
+) i32 {
+    const h = handle orelse return -1;
+    const ins = insets orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.setSafeAreaInsets(ins.*, orientation, scale_factor)) 0 else -2;
+}
+
+pub export fn burin_mobile_set_keyboard_inset(
+    handle: ?*BurinMobileHandle,
+    bottom_pt: f32,
+    visible: u8,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.setKeyboardInset(bottom_pt, visible != 0)) 0 else -2;
+}
+
+pub export fn burin_mobile_inject_touch(
+    handle: ?*BurinMobileHandle,
+    touch: ?*const mobile_mod.TouchPoint,
+) i32 {
+    const h = handle orelse return -1;
+    const pt = touch orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.injectTouch(pt.*)) 0 else -2;
+}
+
+pub export fn burin_mobile_inject_pinch(
+    handle: ?*BurinMobileHandle,
+    pinch: ?*const mobile_mod.PinchGesture,
+) i32 {
+    const h = handle orelse return -1;
+    const p = pinch orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.injectPinch(p.*)) 0 else -2;
+}
+
+pub export fn burin_mobile_inject_pan(
+    handle: ?*BurinMobileHandle,
+    pan: ?*const mobile_mod.PanGesture,
+) i32 {
+    const h = handle orelse return -1;
+    const p = pan orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.injectPan(p.*)) 0 else -2;
+}
+
+pub export fn burin_mobile_set_ime_preedit(
+    handle: ?*BurinMobileHandle,
+    utf8_bytes: ?[*]const u8,
+    utf8_len: u32,
+    cursor_byte_offset: u32,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    if (utf8_len == 0) {
+        return if (m.setImePreedit(&.{}, cursor_byte_offset)) 0 else -2;
+    }
+    const ptr = utf8_bytes orelse return -1;
+    return if (m.setImePreedit(ptr[0..utf8_len], cursor_byte_offset)) 0 else -2;
+}
+
+/// Appends committed UTF-8 text into the mobile state's 512-byte committed queue.
+/// Returns 0 on success, -1 on null handle/ptr, -2 on invalid length (0 or > 512) or invalid UTF-8,
+/// or -3 when valid UTF-8 cannot fit in the remaining committed buffer capacity.
+pub export fn burin_mobile_commit_ime(
+    handle: ?*BurinMobileHandle,
+    utf8_bytes: ?[*]const u8,
+    utf8_len: u32,
+) i32 {
+    const h = handle orelse return -1;
+    const ptr = utf8_bytes orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    const slice = ptr[0..utf8_len];
+    if (slice.len == 0 or slice.len > mobile_mod.max_ime_bytes) return -2;
+    if (!std.unicode.utf8ValidateSlice(slice)) return -2;
+    if (@as(usize, m.ime_committed_len) + slice.len > mobile_mod.max_ime_bytes) return -3;
+    return if (m.commitIme(slice)) 0 else -2;
+}
+
+pub export fn burin_mobile_consume_committed_ime(
+    handle: ?*BurinMobileHandle,
+    out_utf8: ?[*]u8,
+    out_cap: u32,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    if (out_utf8) |dst| {
+        if (out_cap == 0) return 0;
+        return @intCast(m.consumeCommittedIme(dst[0..out_cap]));
+    }
+    return @intCast(m.consumeCommittedIme(null));
+}
+
+pub export fn burin_mobile_delete_committed_ime(
+    handle: ?*BurinMobileHandle,
+    before_count: u32,
+    is_code_points: u8,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return @intCast(m.deleteCommittedTrailing(before_count, is_code_points != 0));
+}
+
+pub export fn burin_mobile_set_lifecycle(
+    handle: ?*BurinMobileHandle,
+    lifecycle_state: u8,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return if (m.setLifecycle(lifecycle_state)) 0 else -2;
+}
+
+pub export fn burin_mobile_get_usable_viewport(
+    handle: ?*const BurinMobileHandle,
+    out_x: ?*f32,
+    out_y: ?*f32,
+    out_w: ?*f32,
+    out_h: ?*f32,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *const mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    const vp = m.usableViewport();
+    if (out_x) |p| p.* = vp.x;
+    if (out_y) |p| p.* = vp.y;
+    if (out_w) |p| p.* = vp.w;
+    if (out_h) |p| p.* = vp.h;
+    return 0;
+}
+
+pub export fn burin_mobile_state_hash(handle: ?*const BurinMobileHandle) u64 {
+    const h = handle orelse return 0;
+    const m: *const mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    return m.stateHash64();
+}
+
+test "c abi mobile handle validates inputs, computes usable viewport, and replays deterministically" {
+    try std.testing.expectEqual(@as(?*BurinMobileHandle, null), burin_mobile_create(0, 852, 3.0));
+    try std.testing.expectEqual(@as(?*BurinMobileHandle, null), burin_mobile_create(393, 9000, 3.0));
+    try std.testing.expectEqual(@as(?*BurinMobileHandle, null), burin_mobile_create(393, 852, 0.1));
+
+    const run = struct {
+        fn exec() !u64 {
+            const m = burin_mobile_create(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+            defer burin_mobile_destroy(m);
+
+            const insets = mobile_mod.SafeAreaInsets{ .top = 59.0, .right = 0.0, .bottom = 34.0, .left = 0.0 };
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_safe_area_insets(m, &insets, 0, 3.0));
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_keyboard_inset(m, 336.0, 1));
+
+            var vx: f32 = 0;
+            var vy: f32 = 0;
+            var vw: f32 = 0;
+            var vh: f32 = 0;
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_get_usable_viewport(m, &vx, &vy, &vw, &vh));
+            try std.testing.expectApproxEqAbs(@as(f32, 0.0), vx, 0.001);
+            try std.testing.expectApproxEqAbs(@as(f32, 59.0), vy, 0.001);
+            try std.testing.expectApproxEqAbs(@as(f32, 393.0), vw, 0.001);
+            try std.testing.expectApproxEqAbs(@as(f32, 457.0), vh, 0.001);
+
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_resize(m, 852, 393, 3.0, 1));
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_get_usable_viewport(m, &vx, &vy, &vw, &vh));
+            try std.testing.expectApproxEqAbs(@as(f32, 852.0), vw, 0.001);
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_resize(m, 393, 852, 3.0, 0));
+
+            const touch = mobile_mod.TouchPoint{
+                .touch_id = 1,
+                .surface_id = 1,
+                .phase = 0,
+                .is_primary = 1,
+                .logical_x = 120.0,
+                .logical_y = 300.0,
+                .pressure = 0.9,
+                .radius_px = 12.0,
+            };
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_inject_touch(m, &touch));
+
+            const bad_pinch = mobile_mod.PinchGesture{
+                .surface_id = 1,
+                .phase = 1,
+                .focal_x = 100.0,
+                .focal_y = 200.0,
+                .scale = -1.0,
+                .velocity = 0.0,
+            };
+            try std.testing.expectEqual(@as(i32, -2), burin_mobile_inject_pinch(m, &bad_pinch));
+
+            const good_pinch = mobile_mod.PinchGesture{
+                .surface_id = 1,
+                .phase = 1,
+                .focal_x = 100.0,
+                .focal_y = 200.0,
+                .scale = 1.25,
+                .velocity = 0.1,
+            };
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_inject_pinch(m, &good_pinch));
+
+            const pan = mobile_mod.PanGesture{
+                .surface_id = 1,
+                .phase = 1,
+                .finger_count = 2,
+                .translation_x = 10.0,
+                .translation_y = -20.0,
+                .velocity_x = 40.0,
+                .velocity_y = -80.0,
+            };
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_inject_pan(m, &pan));
+
+            const preedit = "ab";
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_ime_preedit(m, preedit.ptr, preedit.len, 2));
+            const commit = "abc";
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_commit_ime(m, commit.ptr, commit.len));
+            const bad_utf8 = [_]u8{0xFF};
+            try std.testing.expectEqual(@as(i32, -2), burin_mobile_commit_ime(m, &bad_utf8, 1));
+            var fill_510: [510]u8 = @splat('x');
+            try std.testing.expectEqual(@as(i32, -3), burin_mobile_commit_ime(m, &fill_510, 510));
+            try std.testing.expectEqual(@as(i32, 1), burin_mobile_delete_committed_ime(m, 1, 1));
+            try std.testing.expectEqual(@as(i32, 2), burin_mobile_consume_committed_ime(m, null, 0));
+            try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_lifecycle(m, 1));
+            return burin_mobile_state_hash(m);
+        }
+    };
+
+    const h1 = try run.exec();
+    const h2 = try run.exec();
+    try std.testing.expect(h1 != 0);
+    try std.testing.expectEqual(h1, h2);
 }
 
 test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and rasterizes bgra" {
