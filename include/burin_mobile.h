@@ -14,6 +14,7 @@ extern "C" {
  * ========================================================================= */
 
 #define BURIN_MOBILE_MAX_TOUCH_POINTS 10U
+#define BURIN_MOBILE_MAX_IME_BYTES    512U
 
 typedef enum BurinTouchPhase {
     BURIN_TOUCH_PHASE_BEGAN     = 0,
@@ -223,6 +224,10 @@ int32_t burin_mobile_commit_ime(
     const uint8_t     *utf8_bytes,
     uint32_t           utf8_len
 );
+/* Drains committed UTF-8 text from the 512-byte ring queue.
+ * Calling with out_utf8 == NULL and out_cap == 0 discards all pending text and returns
+ * the discarded byte count (it is not a size query). With a non-null out_utf8 buffer,
+ * a return value of 0 can also indicate that the next UTF-8 code point does not fit in out_cap. */
 int32_t burin_mobile_consume_committed_ime(
     BurinMobileHandle *handle,
     uint8_t           *out_utf8,

@@ -292,6 +292,10 @@ uint64_t     burin_rasterize_instances_bgra_premul(
     float                   clear_b,
     float                   clear_a
 );
+/* Rasterizes an explicit BurinInstance[] slice into out_rgba as 8-bit straight RGBA.
+ * out_rgba must reference at least width * height * 4 writable bytes (the function cannot
+ * verify the caller's allocation size). instances_ptr may be NULL when instance_count is 0.
+ * Returns the 64-bit FNV-1a framebuffer hash, or 0 on rejected input. */
 uint64_t     burin_rasterize_instances_rgba(
     const BurinInstance    *instances_ptr,
     uint32_t                instance_count,

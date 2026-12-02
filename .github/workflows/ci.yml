@@ -50,7 +50,9 @@ jobs:
             -c hosts/android/burin_android_jni.c -o /tmp/burin_android_jni.o
           nm -g --defined-only /tmp/burin_android_jni.o | grep 'Java_dev_burin_host_BurinHostView_'
           # Verify every external fun declared in BurinHostView.kt matches an exported JNI symbol.
-          for fn in $(grep -Eo 'external fun [A-Za-z0-9_]+' hosts/android/BurinHostView.kt | awk '{print $3}'); do
+          JNI_FNS=$(grep -Eo 'external fun [A-Za-z0-9_]+' hosts/android/BurinHostView.kt | awk '{print $3}')
+          test -n "$JNI_FNS"
+          for fn in $JNI_FNS; do
             nm -g --defined-only /tmp/burin_android_jni.o | grep -q "Java_dev_burin_host_BurinHostView_${fn}$" \
               || { echo "Missing JNI symbol for external fun: $fn"; exit 1; }
           done

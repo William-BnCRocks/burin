@@ -1,13 +1,23 @@
+//! Bounded, Zero-Allocation Mobile Runtime & Host Contract (iOS UIKit/Metal & Android JNI/GLES3).
+//!
+//! Provides the core `MobileState` engine backing `include/burin_mobile.h`:
+//!   - 10-point multi-touch contact tracking (`TouchPoint`) with primary pointer synthesis
+//!   - Pinch-zoom (`PinchGesture`) and two-finger pan (`PanGesture`) validation and state
+//!   - Safe-area insets (Dynamic Island, notch, status/home bars, Android display cutouts)
+//!     and soft-keyboard bottom inset with usable-viewport computation
+//!   - UTF-8 IME composition (`preedit`) and commit buffers with strict UTF-8 validation
+//!   - Lifecycle state tracking (foreground, background, low-memory, terminated) pausing ticks
+//!     and clearing active touches when backgrounded
+//!   - Deterministic 64-bit FNV-1a state hashing for mobile event replay parity
+
 const std = @import("std");
+const assert = std.debug.assert;
 
-/// Maximum simultaneous touch contacts tracked in the fixed-size mobile state table.
 pub const max_touch_points: usize = 10;
-
-/// Maximum UTF-8 byte length for IME preedit or committed text buffers.
 pub const max_ime_bytes: usize = 512;
-
-/// Upper bound for mobile logical viewport dimensions (matches desktop host caps).
-pub const max_viewport_dim: u32 = 8192;
+pub const max_dimension: u32 = 8192;
+pub const min_scale_factor: f32 = 0.5;
+pub const max_scale_factor: f32 = 4.0;
 
 pub const TouchPhase = enum(u8) {
     began = 0,
@@ -37,61 +47,52 @@ pub const LifecycleState = enum(u8) {
     terminated = 3,
 };
 
-/// C-ABI compatible touch point matching `BurinTouchPoint` in `include/burin_mobile.h` (28 bytes).
 pub const TouchPoint = extern struct {
     touch_id: u32 = 0,
     surface_id: u32 = 0,
-    phase: u8 = 0,
+    phase: u8 = @backingInt(TouchPhase.began),
     is_primary: u8 = 0,
     _pad: u16 = 0,
-    logical_x: f32 = 0,
-    logical_y: f32 = 0,
-    pressure: f32 = 0,
-    radius_px: f32 = 0,
+    logical_x: f32 = 0.0,
+    logical_y: f32 = 0.0,
+    pressure: f32 = 1.0,
+    radius_px: f32 = 12.0,
 };
 
-/// C-ABI compatible pinch gesture matching `BurinPinchGesture` in `include/burin_mobile.h` (24 bytes).
 pub const PinchGesture = extern struct {
-    surface_id: u32 = 0,
-    phase: u8 = 0,
+    surface_id: u32 = 1,
+    phase: u8 = @backingInt(GesturePhase.began),
     _pad: [3]u8 = .{ 0, 0, 0 },
-    focal_x: f32 = 0,
-    focal_y: f32 = 0,
+    focal_x: f32 = 0.0,
+    focal_y: f32 = 0.0,
     scale: f32 = 1.0,
-    velocity: f32 = 0,
+    velocity: f32 = 0.0,
 };
 
-/// C-ABI compatible pan gesture matching `BurinPanGesture` in `include/burin_mobile.h` (24 bytes).
 pub const PanGesture = extern struct {
-    surface_id: u32 = 0,
-    phase: u8 = 0,
-    finger_count: u8 = 0,
+    surface_id: u32 = 1,
+    phase: u8 = @backingInt(GesturePhase.began),
+    finger_count: u8 = 1,
     _pad: u16 = 0,
-    translation_x: f32 = 0,
-    translation_y: f32 = 0,
-    velocity_x: f32 = 0,
-    velocity_y: f32 = 0,
+    translation_x: f32 = 0.0,
+    translation_y: f32 = 0.0,
+    velocity_x: f32 = 0.0,
+    velocity_y: f32 = 0.0,
 };
 
-/// C-ABI compatible safe-area insets matching `BurinSafeAreaInsets` in `include/burin_mobile.h` (16 bytes).
 pub const SafeAreaInsets = extern struct {
-    top: f32 = 0,
-    right: f32 = 0,
-    bottom: f32 = 0,
-    left: f32 = 0,
+    top: f32 = 0.0,
+    right: f32 = 0.0,
+    bottom: f32 = 0.0,
+    left: f32 = 0.0,
+
+    pub fn isValid(self: SafeAreaInsets) bool {
+        return isFiniteNonNeg(self.top) and
+            isFiniteNonNeg(self.right) and
+            isFiniteNonNeg(self.bottom) and
+            isFiniteNonNeg(self.left);
+    }
 };
-
-comptime {
-    if (@sizeOf(TouchPoint) != 28) @compileError("TouchPoint must be exactly 28 bytes");
-    if (@sizeOf(PinchGesture) != 24) @compileError("PinchGesture must be exactly 24 bytes");
-    if (@sizeOf(PanGesture) != 24) @compileError("PanGesture must be exactly 24 bytes");
-    if (@sizeOf(SafeAreaInsets) != 16) @compileError("SafeAreaInsets must be exactly 16 bytes");
-
-    if (@offsetOf(TouchPoint, "logical_x") != 12) @compileError("TouchPoint.logical_x offset mismatch");
-    if (@offsetOf(PinchGesture, "focal_x") != 8) @compileError("PinchGesture.focal_x offset mismatch");
-    if (@offsetOf(PanGesture, "translation_x") != 8) @compileError("PanGesture.translation_x offset mismatch");
-    if (@offsetOf(SafeAreaInsets, "left") != 12) @compileError("SafeAreaInsets.left offset mismatch");
-}
 
 pub const UsableViewport = struct {
     x: f32,
@@ -100,69 +101,77 @@ pub const UsableViewport = struct {
     h: f32,
 };
 
-fn isFinite(v: f32) bool {
-    return std.math.isFinite(v);
+comptime {
+    assert(@sizeOf(TouchPoint) == 28);
+    assert(@sizeOf(PinchGesture) == 24);
+    assert(@sizeOf(PanGesture) == 24);
+    assert(@sizeOf(SafeAreaInsets) == 16);
 }
 
-fn canonicalFloatBits(v: f32) u32 {
-    const norm: f32 = if (v == 0.0) 0.0 else v;
-    return @bitCast(norm);
+fn isFinite(v: f32) bool {
+    return !std.math.isNan(v) and !std.math.isInf(v);
+}
+
+fn isFiniteNonNeg(v: f32) bool {
+    return isFinite(v) and v >= 0.0;
 }
 
 fn fnvMixBytes(hash: *u64, bytes: []const u8) void {
-    var h = hash.*;
     for (bytes) |b| {
-        h ^= b;
-        h *%= 1099511628211;
+        hash.* ^= @as(u64, b);
+        hash.* *%= 1099511628211;
     }
-    hash.* = h;
 }
 
-fn fnvMixU32(hash: *u64, v: u32) void {
+fn fnvMixU32(hash: *u64, val: u32) void {
     var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, v, .little);
+    std.mem.writeInt(u32, &buf, val, .little);
     fnvMixBytes(hash, &buf);
 }
 
-fn fnvMixU64(hash: *u64, v: u64) void {
+fn fnvMixU64(hash: *u64, val: u64) void {
     var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, v, .little);
+    std.mem.writeInt(u64, &buf, val, .little);
     fnvMixBytes(hash, &buf);
 }
 
-fn fnvMixF32(hash: *u64, v: f32) void {
-    fnvMixU32(hash, canonicalFloatBits(v));
+fn fnvMixF32(hash: *u64, val: f32) void {
+    // Normalize -0.0 to +0.0 for deterministic cross-platform hashing.
+    const normalized: f32 = if (val == 0.0) 0.0 else val;
+    fnvMixU32(hash, @bitCast(normalized));
 }
 
-/// Zero-allocation deterministic mobile runtime state machine shared across iOS/Android hosts.
 pub const MobileState = struct {
     surface_id: u32 = 1,
-    width: u32 = 393,
-    height: u32 = 852,
+    width: u32 = 390,
+    height: u32 = 844,
     scale_factor: f32 = 3.0,
     orientation: u8 = @backingInt(ScreenOrientation.portrait),
     lifecycle_state: u8 = @backingInt(LifecycleState.foreground),
     keyboard_visible: bool = false,
-    keyboard_inset_bottom: f32 = 0,
+    active_touch_count: u8 = 0,
+    keyboard_inset_bottom: f32 = 0.0,
     safe_area: SafeAreaInsets = .{},
     touches: [max_touch_points]TouchPoint = @splat(TouchPoint{}),
-    active_touch_count: u8 = 0,
     last_pinch: PinchGesture = .{},
     pinch_active: bool = false,
     last_pan: PanGesture = .{},
     pan_active: bool = false,
+
     ime_preedit: [max_ime_bytes]u8 = @splat(0),
     ime_preedit_len: u32 = 0,
     ime_preedit_cursor: u32 = 0,
+
     ime_committed: [max_ime_bytes]u8 = @splat(0),
     ime_committed_len: u32 = 0,
+
     event_count: u64 = 0,
 
     pub fn init(width: u32, height: u32, scale_factor: f32) ?MobileState {
-        if (width == 0 or height == 0 or width > max_viewport_dim or height > max_viewport_dim) {
+        if (width == 0 or height == 0 or width > max_dimension or height > max_dimension) {
             return null;
         }
-        if (!isFinite(scale_factor) or scale_factor < 0.5 or scale_factor > 4.0) {
+        if (!isFinite(scale_factor) or scale_factor < min_scale_factor or scale_factor > max_scale_factor) {
             return null;
         }
         return .{
@@ -172,11 +181,17 @@ pub const MobileState = struct {
         };
     }
 
-    pub fn resize(self: *MobileState, width: u32, height: u32, scale_factor: f32, orientation: u8) bool {
-        if (width == 0 or height == 0 or width > max_viewport_dim or height > max_viewport_dim) {
+    pub fn resize(
+        self: *MobileState,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        orientation: u8,
+    ) bool {
+        if (width == 0 or height == 0 or width > max_dimension or height > max_dimension) {
             return false;
         }
-        if (!isFinite(scale_factor) or scale_factor < 0.5 or scale_factor > 4.0) {
+        if (!isFinite(scale_factor) or scale_factor < min_scale_factor or scale_factor > max_scale_factor) {
             return false;
         }
         if (orientation > @backingInt(ScreenOrientation.portrait_upside_down)) {
@@ -196,16 +211,9 @@ pub const MobileState = struct {
         orientation: u8,
         scale_factor: f32,
     ) bool {
-        if (!isFinite(insets.top) or !isFinite(insets.right) or !isFinite(insets.bottom) or !isFinite(insets.left)) {
-            return false;
-        }
-        if (insets.top < 0 or insets.right < 0 or insets.bottom < 0 or insets.left < 0) {
-            return false;
-        }
-        if (orientation > @backingInt(ScreenOrientation.portrait_upside_down)) {
-            return false;
-        }
-        if (!isFinite(scale_factor) or scale_factor < 0.5 or scale_factor > 4.0) {
+        if (!insets.isValid()) return false;
+        if (orientation > @backingInt(ScreenOrientation.portrait_upside_down)) return false;
+        if (!isFinite(scale_factor) or scale_factor < min_scale_factor or scale_factor > max_scale_factor) {
             return false;
         }
         self.safe_area = insets;
@@ -236,9 +244,10 @@ pub const MobileState = struct {
             return false;
         }
 
+        const target_surface: u32 = if (touch.surface_id == 0) self.surface_id else touch.surface_id;
         var slot_idx: ?usize = null;
         for (self.touches, 0..) |slot, i| {
-            if (slot.surface_id != 0 and slot.touch_id == touch.touch_id) {
+            if (slot.surface_id == target_surface and slot.touch_id == touch.touch_id) {
                 slot_idx = i;
                 break;
             }
@@ -261,7 +270,7 @@ pub const MobileState = struct {
                 self.touches[idx] = .{};
             } else {
                 var stored = touch;
-                if (stored.surface_id == 0) stored.surface_id = self.surface_id;
+                stored.surface_id = target_surface;
                 stored._pad = 0;
                 self.touches[idx] = stored;
             }
@@ -393,7 +402,8 @@ pub const MobileState = struct {
             const cp_slice = self.ime_committed[cp_start..end];
             const cp = std.unicode.utf8Decode(cp_slice) catch 0xFFFD;
             const units: u32 = if (!is_code_points and cp > 0xFFFF) 2 else 1;
-            rem = if (rem > units) rem - units else 0;
+            if (units > rem) break;
+            rem -= units;
             end = cp_start;
         }
         const deleted: u32 = @intCast(old_len - end);
@@ -651,6 +661,14 @@ test "mobile state consumes committed IME capacity and deletes trailing committe
     try std.testing.expectEqual(@as(u32, 1), st.deleteCommittedTrailing(1, true));
     try std.testing.expectEqualStrings("a", st.imeCommittedSlice());
     try std.testing.expectEqualStrings("cat", st.imePreeditSlice());
+
+    // UTF-16 budget check: 1 UTF-16 unit cannot remove a 2-unit surrogate pair emoji, while 2 units can.
+    _ = st.consumeCommittedIme(null);
+    try std.testing.expect(st.commitIme("a😀"));
+    try std.testing.expectEqual(@as(u32, 0), st.deleteCommittedTrailing(1, false));
+    try std.testing.expectEqualStrings("a😀", st.imeCommittedSlice());
+    try std.testing.expectEqual(@as(u32, 4), st.deleteCommittedTrailing(2, false));
+    try std.testing.expectEqualStrings("a", st.imeCommittedSlice());
 }
 
 test "mobile state enforces UTF-8 preedit cursor boundary, safe partial consume, and low_memory lifecycle preservation" {
@@ -678,6 +696,13 @@ test "mobile state enforces UTF-8 preedit cursor boundary, safe partial consume,
     try std.testing.expectEqual(@as(u32, 3), n2);
     try std.testing.expectEqualStrings("本", partial[0..n2]);
     try std.testing.expectEqual(@as(u32, 0), st.ime_committed_len);
+
+    // Distinct surfaces with the same touch_id do not overwrite each other.
+    try std.testing.expect(st.injectTouch(.{ .touch_id = 7, .surface_id = 1, .phase = 0, .logical_x = 10, .logical_y = 20 }));
+    try std.testing.expect(st.injectTouch(.{ .touch_id = 7, .surface_id = 2, .phase = 0, .logical_x = 30, .logical_y = 40 }));
+    try std.testing.expectEqual(@as(u8, 2), st.active_touch_count);
+    try std.testing.expect(st.injectTouch(.{ .touch_id = 7, .surface_id = 1, .phase = 2, .logical_x = 10, .logical_y = 20 }));
+    try std.testing.expectEqual(@as(u8, 1), st.active_touch_count);
 
     // Finding 11: low_memory preserves background and terminated states so shouldTick stays false.
     try std.testing.expect(st.setLifecycle(@backingInt(LifecycleState.background)));

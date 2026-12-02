@@ -144,6 +144,15 @@ static int burin_android_session_init_in_place(
     const BurinMobileCallbacks *cb
 ) {
     if (!s) return -1;
+    if (cfg && cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
+        return -1;
+    }
+    uint32_t req_w = (cfg && cfg->width) ? cfg->width : 412U;
+    uint32_t req_h = (cfg && cfg->height) ? cfg->height : 915U;
+    if (req_w > BURIN_ANDROID_MAX_DIM || req_h > BURIN_ANDROID_MAX_DIM) {
+        return -1;
+    }
+
     if (s->initialized) {
         burin_android_session_reset_fields(s);
     }
@@ -155,14 +164,17 @@ static int burin_android_session_init_in_place(
     s->surface_attached = 0;
 
     if (cfg) s->cfg = *cfg;
-    if (cb)  s->cb  = *cb;
-
-    uint32_t width  = s->cfg.width ? s->cfg.width : 412U;
-    uint32_t height = s->cfg.height ? s->cfg.height : 915U;
-    if (width > BURIN_ANDROID_MAX_DIM || height > BURIN_ANDROID_MAX_DIM) {
-        burin_android_session_reset_fields(s);
-        return -1;
+    if (cb) {
+        s->cb = *cb;
+    } else if (g_and_has_default_cb) {
+        s->cb = g_and_default_cb;
+        if (!s->cfg.user_data) {
+            s->cfg.user_data = g_and_default_user_data;
+        }
     }
+
+    uint32_t width  = req_w;
+    uint32_t height = req_h;
 
     float scale = (burin_android_is_finite(s->cfg.scale_factor) &&
                    s->cfg.scale_factor >= 0.5f && s->cfg.scale_factor <= 4.0f)
@@ -173,9 +185,7 @@ static int burin_android_session_init_in_place(
     s->rt.width           = width;
     s->rt.height          = height;
     s->rt.scale_factor    = scale;
-    s->rt.orientation     = (s->cfg.orientation <= (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN)
-                                ? s->cfg.orientation
-                                : (uint8_t)BURIN_ORIENTATION_PORTRAIT;
+    s->rt.orientation     = s->cfg.orientation;
     s->rt.lifecycle_state = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
     s->rt.safe_area.top =
         (burin_android_is_finite(s->cfg.safe_area.top) && s->cfg.safe_area.top >= 0.0f)
@@ -439,6 +449,9 @@ int burin_android_session_on_touch(
                 break;
             }
         }
+    }
+    if (slot_idx < 0 && (phase == (uint8_t)BURIN_TOUCH_PHASE_BEGAN || phase == (uint8_t)BURIN_TOUCH_PHASE_MOVED)) {
+        return -1;
     }
 
     if (slot_idx >= 0) {

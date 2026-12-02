@@ -364,8 +364,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
             override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
                 val handle = nativeHandle
                 val utf8 = text.toString().toByteArray(Charsets.UTF_8)
-                if (handle != 0L && utf8.isNotEmpty() && nativeOnImeCommit(handle, utf8) < 0) {
-                    return false
+                if (handle != 0L) {
+                    if (utf8.isNotEmpty()) {
+                        if (nativeOnImeCommit(handle, utf8) < 0) {
+                            return false
+                        }
+                    } else if (activeComposingText.isNotEmpty()) {
+                        nativeOnImePreedit(handle, ByteArray(0), 0)
+                    }
                 }
                 activeComposingText = ""
                 return super.commitText(text, newCursorPosition)

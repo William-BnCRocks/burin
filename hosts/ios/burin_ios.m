@@ -171,6 +171,15 @@ static int burin_ios_session_init_in_place(
     const BurinMobileCallbacks *cb
 ) {
     if (!s) return -1;
+    if (cfg && cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
+        return -1;
+    }
+    uint32_t req_w = (cfg && cfg->width) ? cfg->width : 393U;
+    uint32_t req_h = (cfg && cfg->height) ? cfg->height : 852U;
+    if (req_w > BURIN_IOS_MAX_DIM || req_h > BURIN_IOS_MAX_DIM) {
+        return -1;
+    }
+
     if (s->initialized) {
         burin_ios_session_reset_fields(s);
     }
@@ -180,14 +189,17 @@ static int burin_ios_session_init_in_place(
     memset(&s->cb, 0, sizeof(s->cb));
 
     if (cfg) s->cfg = *cfg;
-    if (cb)  s->cb  = *cb;
-
-    uint32_t width  = s->cfg.width ? s->cfg.width : 393U;
-    uint32_t height = s->cfg.height ? s->cfg.height : 852U;
-    if (width > BURIN_IOS_MAX_DIM || height > BURIN_IOS_MAX_DIM) {
-        burin_ios_session_reset_fields(s);
-        return -1;
+    if (cb) {
+        s->cb = *cb;
+    } else if (g_ios_has_default_cb) {
+        s->cb = g_ios_default_cb;
+        if (!s->cfg.user_data) {
+            s->cfg.user_data = g_ios_default_user_data;
+        }
     }
+
+    uint32_t width  = req_w;
+    uint32_t height = req_h;
 
     float scale = (burin_ios_is_finite(s->cfg.scale_factor) &&
                    s->cfg.scale_factor >= 0.5f && s->cfg.scale_factor <= 4.0f)
@@ -198,9 +210,7 @@ static int burin_ios_session_init_in_place(
     s->rt.width           = width;
     s->rt.height          = height;
     s->rt.scale_factor    = scale;
-    s->rt.orientation     = (s->cfg.orientation <= (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN)
-                                ? s->cfg.orientation
-                                : (uint8_t)BURIN_ORIENTATION_PORTRAIT;
+    s->rt.orientation     = s->cfg.orientation;
     s->rt.lifecycle_state = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
     s->rt.safe_area.top =
         (burin_ios_is_finite(s->cfg.safe_area.top) && s->cfg.safe_area.top >= 0.0f)
@@ -437,6 +447,9 @@ int burin_ios_session_inject_touch(BurinIOSSession *s, const BurinTouchPoint *to
                 break;
             }
         }
+    }
+    if (slot_idx < 0 && (touch->phase == (uint8_t)BURIN_TOUCH_PHASE_BEGAN || touch->phase == (uint8_t)BURIN_TOUCH_PHASE_MOVED)) {
+        return -1;
     }
 
     if (slot_idx >= 0) {
@@ -1556,7 +1569,6 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
         dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
     }
     uint32_t ringSlot = _frameRingIdx % 3U;
-    _frameRingIdx += 1U;
 
     if (!_uploadTextures[ringSlot] || _uploadTexW[ringSlot] != fw || _uploadTexH[ringSlot] != fh) {
         MTLTextureDescriptor *desc =
@@ -1609,6 +1621,7 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     }
     [cmdBuf presentDrawable:drawable];
     [cmdBuf commit];
+    _frameRingIdx += 1U;
 }
 
 @end
