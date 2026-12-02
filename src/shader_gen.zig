@@ -19,6 +19,7 @@ pub const KIND_BEZIER_GLYPH: u32 = @backingInt(instance.Kind.bezier_glyph);
 pub const FLAG_CLIP_ENABLED: u32 = instance.Instance.FLAG_CLIP_ENABLED;
 pub const FLAG_GRADIENT: u32 = instance.Instance.FLAG_GRADIENT;
 pub const FLAG_SPECULAR_RIM: u32 = instance.Instance.FLAG_SPECULAR_RIM;
+/// Reserved legacy bitflag re-exported from `Instance` (ignored by single-pass source-over shaders).
 pub const FLAG_ADDITIVE: u32 = instance.Instance.FLAG_ADDITIVE;
 pub const NUM_BANDS: u32 = 8;
 
@@ -335,7 +336,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
-        \\        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1.0, 1.0)));
+        \\        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1e-4, 1e-4)));
         \\        let t = clamp(1.0 - d, 0.0, 1.0);
         \\        let falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) {{ discard; }}
@@ -729,7 +730,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
         \\        float2 half_ext = inst.rect.zw * 0.5f;
         \\        float2 center = inst.rect.xy + half_ext;
-        \\        float d = length((in.pixel_pos - center) / max(half_ext, float2(1.0f)));
+        \\        float d = length((in.pixel_pos - center) / max(half_ext, float2(1e-4f)));
         \\        float t = clamp(1.0f - d, 0.0f, 1.0f);
         \\        float falloff = t * t * (3.0f - 2.0f * t);
         \\        if (falloff <= 0.001f) {{ discard_fragment(); }}
@@ -989,7 +990,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
-        \\        float d = length((v_logical_pos - center) / max(half_ext, vec2(1.0)));
+        \\        float d = length((v_logical_pos - center) / max(half_ext, vec2(1e-4)));
         \\        float t = clamp(1.0 - d, 0.0, 1.0);
         \\        float falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) discard;
@@ -1229,7 +1230,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
-        \\        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1.0, 1.0)));
+        \\        let d = length((in.pixel_pos - center) / max(half_ext, vec2<f32>(1e-4, 1e-4)));
         \\        let t = clamp(1.0 - d, 0.0, 1.0);
         \\        let falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) {{ discard; }}
