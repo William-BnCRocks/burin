@@ -20,6 +20,7 @@ pub const MAX_FUNCS: usize = 24;
 pub const MAX_CONSTS: usize = 48;
 pub const MAX_LOCALS: usize = 48;
 pub const MAX_CALL_DEPTH: usize = 8;
+pub const MAX_NESTING_DEPTH: usize = 64;
 
 pub const ParseError = error{
     UnexpectedToken,
@@ -31,6 +32,7 @@ pub const ParseError = error{
     ConstOverflow,
     InvalidNumber,
     MissingEntryPoint,
+    NestingTooDeep,
 };
 
 pub const EvalError = error{
@@ -40,6 +42,7 @@ pub const EvalError = error{
     InvalidCall,
     InvalidIndex,
     CallDepthExceeded,
+    NestingTooDeep,
     LocalOverflow,
     StepLimitExceeded,
 };
@@ -229,11 +232,13 @@ pub const WgslProgram = struct {
 
     vs_idx: ?usize = null,
     fs_idx: ?usize = null,
+    parse_depth: usize = 0,
 
     pub fn parseInto(self: *WgslProgram, src: []const u8) ParseError!void {
         self.src = src;
         self.token_len = 0;
         self.pos = 0;
+        self.parse_depth = 0;
         self.expr_len = 0;
         self.stmt_len = 0;
         self.arg_len = 0;
@@ -322,7 +327,8 @@ pub const WgslProgram = struct {
             if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
                 i += 2;
                 while (i + 1 < s.len and !(s[i] == '*' and s[i + 1] == '/')) : (i += 1) {}
-                if (i + 1 < s.len) i += 2;
+                if (i + 1 >= s.len) return error.UnexpectedToken;
+                i += 2;
                 continue;
             }
             if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_') {
@@ -541,6 +547,9 @@ pub const WgslProgram = struct {
     const BlockSpan = struct { start: u16, len: u16 };
 
     fn parseBlock(self: *WgslProgram) ParseError!BlockSpan {
+        if (self.parse_depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
+        self.parse_depth += 1;
+        defer self.parse_depth -= 1;
         _ = try self.expect(.lbrace);
         var local_stmts: [128]u16 = undefined;
         var count: usize = 0;
@@ -577,6 +586,9 @@ pub const WgslProgram = struct {
     }
 
     fn parseStmt(self: *WgslProgram) ParseError!u16 {
+        if (self.parse_depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
+        self.parse_depth += 1;
+        defer self.parse_depth -= 1;
         if (self.matchIdent("let") or self.matchIdent("var")) {
             const name_tok = try self.expect(.ident);
             var is_vs_out = false;
@@ -681,6 +693,9 @@ pub const WgslProgram = struct {
     }
 
     fn parseExpr(self: *WgslProgram) ParseError!u16 {
+        if (self.parse_depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
+        self.parse_depth += 1;
+        defer self.parse_depth -= 1;
         return self.parseLogOr();
     }
 
@@ -794,6 +809,9 @@ pub const WgslProgram = struct {
     }
 
     fn parseUnary(self: *WgslProgram) ParseError!u16 {
+        if (self.parse_depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
+        self.parse_depth += 1;
+        defer self.parse_depth -= 1;
         if (self.matchKind(.minus)) {
             const sub = try self.parseUnary();
             return self.addExpr(.{ .unary = .{ .op = .neg, .expr = sub } });
@@ -934,6 +952,7 @@ pub const WgslProgram = struct {
     }
 
     fn evalBlock(self: *const WgslProgram, start: u16, len: u16, env: *Env, ctx: *const EvalContext, depth: usize, steps: *u32) EvalError!Flow {
+        if (depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
         const saved_len = env.len;
         defer env.len = saved_len;
         var i: u16 = 0;
@@ -1022,6 +1041,8 @@ pub const WgslProgram = struct {
     }
 
     fn evalExpr(self: *const WgslProgram, expr_idx: u16, env: *Env, ctx: *const EvalContext, depth: usize, steps: *u32) EvalError!Value {
+        if (depth >= MAX_NESTING_DEPTH) return error.NestingTooDeep;
+        const next_depth = depth + 1;
         switch (self.exprs[expr_idx]) {
             .float_lit => |f| return .{ .f32 = f },
             .uint_lit => |u| return .{ .u32 = u },
@@ -1038,7 +1059,7 @@ pub const WgslProgram = struct {
                 return error.UnknownIdentifier;
             },
             .unary => |u| {
-                const v = try self.evalExpr(u.expr, env, ctx, depth, steps);
+                const v = try self.evalExpr(u.expr, env, ctx, next_depth, steps);
                 return switch (u.op) {
                     .neg => switch (v) {
                         .f32 => |f| .{ .f32 = -f },
@@ -1052,21 +1073,21 @@ pub const WgslProgram = struct {
             },
             .binary => |b| {
                 if (b.op == .log_and) {
-                    const lv = try (try self.evalExpr(b.lhs, env, ctx, depth, steps)).asBool();
+                    const lv = try (try self.evalExpr(b.lhs, env, ctx, next_depth, steps)).asBool();
                     if (!lv) return .{ .bool = false };
-                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, depth, steps)).asBool() };
+                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, next_depth, steps)).asBool() };
                 }
                 if (b.op == .log_or) {
-                    const lv = try (try self.evalExpr(b.lhs, env, ctx, depth, steps)).asBool();
+                    const lv = try (try self.evalExpr(b.lhs, env, ctx, next_depth, steps)).asBool();
                     if (lv) return .{ .bool = true };
-                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, depth, steps)).asBool() };
+                    return .{ .bool = try (try self.evalExpr(b.rhs, env, ctx, next_depth, steps)).asBool() };
                 }
-                const lv = try self.evalExpr(b.lhs, env, ctx, depth, steps);
-                const rv = try self.evalExpr(b.rhs, env, ctx, depth, steps);
+                const lv = try self.evalExpr(b.lhs, env, ctx, next_depth, steps);
+                const rv = try self.evalExpr(b.rhs, env, ctx, next_depth, steps);
                 return evalBinaryVal(b.op, lv, rv);
             },
             .index => |ix| {
-                const idx_val = try (try self.evalExpr(ix.idx, env, ctx, depth, steps)).asU32();
+                const idx_val = try (try self.evalExpr(ix.idx, env, ctx, next_depth, steps)).asU32();
                 if (self.exprs[ix.obj] == .ident and std.mem.eql(u8, self.exprs[ix.obj].ident, "instances")) {
                     if (idx_val >= ctx.instances.len) return error.InvalidIndex;
                     return .{ .inst_ref = idx_val };
@@ -1074,13 +1095,13 @@ pub const WgslProgram = struct {
                 return error.InvalidIndex;
             },
             .member => |m| {
-                const ov = try self.evalExpr(m.obj, env, ctx, depth, steps);
+                const ov = try self.evalExpr(m.obj, env, ctx, next_depth, steps);
                 return evalMemberVal(ov, m.field, ctx);
             },
             .call => |c| {
                 var argv: [8]Value = undefined;
                 for (0..c.arg_count) |ai| {
-                    argv[ai] = try self.evalExpr(self.args[c.arg_start + ai], env, ctx, depth, steps);
+                    argv[ai] = try self.evalExpr(self.args[c.arg_start + ai], env, ctx, next_depth, steps);
                 }
                 const sl = argv[0..c.arg_count];
                 if (try evalBuiltin(c.name, sl, ctx)) |res| return res;
@@ -1126,7 +1147,9 @@ pub const WgslProgram = struct {
         const fb_w_f: f32 = @floatFromInt(fb.width);
         const fb_h_f: f32 = @floatFromInt(fb.height);
 
-        for (instances, 0..) |_, iid_usize| {
+        for (instances, 0..) |inst_rec, iid_usize| {
+            // GPU-only Bezier glyph outlines rely on band/curve storage buffers not present in CPU parity.
+            if (inst_rec.kind == 7) continue;
             const iid: u32 = @intCast(iid_usize);
             var min_x: f32 = fb_w_f;
             var min_y: f32 = fb_h_f;
@@ -1198,23 +1221,46 @@ pub const WgslProgram = struct {
                         .returned => |val| {
                             if (val != .vec4) return error.TypeMismatch;
                             const src = val.vec4;
-                            const sa = std.math.clamp(src[3], 0.0, 1.0);
+                            const sa = safeClampF32(src[3], 0.0, 1.0);
                             if (sa <= 0.0001) continue;
                             const off = row_off + @as(usize, px) * 4;
                             const dr = @as(f32, @floatFromInt(fb.pixels[off + 0])) / 255.0;
                             const dg = @as(f32, @floatFromInt(fb.pixels[off + 1])) / 255.0;
                             const db = @as(f32, @floatFromInt(fb.pixels[off + 2])) / 255.0;
                             const da = @as(f32, @floatFromInt(fb.pixels[off + 3])) / 255.0;
+                            if (inst_rec.kind == @backingInt(instance.Kind.glow) and inst_rec.additiveEnabled()) {
+                                fb.pixels[off + 0] = @intFromFloat(@round(safeClampF32(@min(1.0, dr + src[0] * sa), 0.0, 1.0) * 255.0));
+                                fb.pixels[off + 1] = @intFromFloat(@round(safeClampF32(@min(1.0, dg + src[1] * sa), 0.0, 1.0) * 255.0));
+                                fb.pixels[off + 2] = @intFromFloat(@round(safeClampF32(@min(1.0, db + src[2] * sa), 0.0, 1.0) * 255.0));
+                                fb.pixels[off + 3] = 255;
+                                continue;
+                            }
                             const inv_sa = 1.0 - sa;
                             const out_a = sa + da * inv_sa;
                             if (out_a <= 0.0001) continue;
+                            if (inst_rec.kind == @backingInt(instance.Kind.glyph)) {
+                                const sr_l = srgbToLinear(src[0]);
+                                const sg_l = srgbToLinear(src[1]);
+                                const sb_l = srgbToLinear(src[2]);
+                                const dr_l = srgbToLinear(dr);
+                                const dg_l = srgbToLinear(dg);
+                                const db_l = srgbToLinear(db);
+                                const out_r = linearToSrgb((sr_l * sa + dr_l * da * inv_sa) / out_a);
+                                const out_g = linearToSrgb((sg_l * sa + dg_l * da * inv_sa) / out_a);
+                                const out_b = linearToSrgb((sb_l * sa + db_l * da * inv_sa) / out_a);
+                                fb.pixels[off + 0] = @intFromFloat(@round(safeClampF32(out_r, 0.0, 1.0) * 255.0));
+                                fb.pixels[off + 1] = @intFromFloat(@round(safeClampF32(out_g, 0.0, 1.0) * 255.0));
+                                fb.pixels[off + 2] = @intFromFloat(@round(safeClampF32(out_b, 0.0, 1.0) * 255.0));
+                                fb.pixels[off + 3] = @intFromFloat(@round(safeClampF32(out_a, 0.0, 1.0) * 255.0));
+                                continue;
+                            }
                             const out_r = (src[0] * sa + dr * da * inv_sa) / out_a;
                             const out_g = (src[1] * sa + dg * da * inv_sa) / out_a;
                             const out_b = (src[2] * sa + db * da * inv_sa) / out_a;
-                            fb.pixels[off + 0] = @intFromFloat(std.math.clamp(out_r, 0.0, 1.0) * 255.0 + 0.5);
-                            fb.pixels[off + 1] = @intFromFloat(std.math.clamp(out_g, 0.0, 1.0) * 255.0 + 0.5);
-                            fb.pixels[off + 2] = @intFromFloat(std.math.clamp(out_b, 0.0, 1.0) * 255.0 + 0.5);
-                            fb.pixels[off + 3] = @intFromFloat(std.math.clamp(out_a, 0.0, 1.0) * 255.0 + 0.5);
+                            fb.pixels[off + 0] = @intFromFloat(safeClampF32(out_r, 0.0, 1.0) * 255.0 + 0.5);
+                            fb.pixels[off + 1] = @intFromFloat(safeClampF32(out_g, 0.0, 1.0) * 255.0 + 0.5);
+                            fb.pixels[off + 2] = @intFromFloat(safeClampF32(out_b, 0.0, 1.0) * 255.0 + 0.5);
+                            fb.pixels[off + 3] = @intFromFloat(safeClampF32(out_a, 0.0, 1.0) * 255.0 + 0.5);
                         },
                         else => return error.InvalidCall,
                     }
@@ -1453,10 +1499,10 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
     }
     if (std.mem.eql(u8, name, "clamp")) {
         if (args.len != 3) return error.InvalidCall;
-        if (args[0] == .f32) return .{ .f32 = std.math.clamp(args[0].f32, try args[1].asF32(), try args[2].asF32()) };
+        if (args[0] == .f32) return .{ .f32 = safeClampF32(args[0].f32, try args[1].asF32(), try args[2].asF32()) };
         if (args[0] == .vec2 and args[1] == .vec2 and args[2] == .vec2) return .{ .vec2 = .{
-            std.math.clamp(args[0].vec2[0], args[1].vec2[0], args[2].vec2[0]),
-            std.math.clamp(args[0].vec2[1], args[1].vec2[1], args[2].vec2[1]),
+            safeClampF32(args[0].vec2[0], args[1].vec2[0], args[2].vec2[0]),
+            safeClampF32(args[0].vec2[1], args[1].vec2[1], args[2].vec2[1]),
         } };
         return error.TypeMismatch;
     }
@@ -1489,7 +1535,7 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         const e0 = try args[0].asF32();
         const e1 = try args[1].asF32();
         const x = try args[2].asF32();
-        const t = std.math.clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+        const t = safeClampF32((x - e0) / (e1 - e0), 0.0, 1.0);
         return .{ .f32 = t * t * (3.0 - 2.0 * t) };
     }
     if (std.mem.eql(u8, name, "length")) {
@@ -1566,4 +1612,66 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
         return error.InvalidCall;
     }
     return null;
+}
+
+inline fn safeClampF32(x: f32, lo: f32, hi: f32) f32 {
+    return @min(@max(x, lo), hi);
+}
+
+inline fn srgbToLinear(c: f32) f32 {
+    const x = safeClampF32(c, 0.0, 1.0);
+    if (x <= 0.04045) return x / 12.92;
+    return std.math.pow(f32, (x + 0.055) / 1.055, 2.4);
+}
+
+inline fn linearToSrgb(c: f32) f32 {
+    const x = safeClampF32(c, 0.0, 1.0);
+    if (x <= 0.0031308) return x * 12.92;
+    return 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
+}
+
+test "wgsl_eval rejects unterminated block comment and deep nesting without overflowing stack" {
+    const alloc = std.testing.allocator;
+    const prog = try alloc.create(WgslProgram);
+    defer alloc.destroy(prog);
+
+    try std.testing.expectError(error.UnexpectedToken, prog.parseInto("/* unterminated comment"));
+
+    var deep_buf: [1024]u8 = undefined;
+    var pos: usize = 0;
+    const prefix = "@vertex fn vs_main(v: u32, i: u32) -> VsOut { var o: VsOut; return o; } @fragment fn fs_main(in: VsOut) -> vec4<f32> { let x = ";
+    @memcpy(deep_buf[pos .. pos + prefix.len], prefix);
+    pos += prefix.len;
+    for (0..80) |_| {
+        deep_buf[pos] = '(';
+        pos += 1;
+    }
+    deep_buf[pos] = '1';
+    pos += 1;
+    for (0..80) |_| {
+        deep_buf[pos] = ')';
+        pos += 1;
+    }
+    const suffix = "; return vec4<f32>(0.0, 0.0, 0.0, 1.0); }";
+    @memcpy(deep_buf[pos .. pos + suffix.len], suffix);
+    pos += suffix.len;
+
+    try std.testing.expectError(error.NestingTooDeep, prog.parseInto(deep_buf[0..pos]));
+}
+
+test "wgsl_eval clamp handles inverted and NaN bounds without panicking" {
+    const ctx: EvalContext = .{
+        .viewport_w = 16.0,
+        .viewport_h = 16.0,
+        .atlas_w = 16.0,
+        .atlas_h = 16.0,
+        .instances = &.{},
+        .glyph_atlas = null,
+        .image_atlas = null,
+    };
+    const inv = (try evalBuiltin("clamp", &.{ .{ .f32 = 0.5 }, .{ .f32 = 2.0 }, .{ .f32 = 1.0 } }, &ctx)).?;
+    try std.testing.expectEqual(@as(f32, 1.0), inv.f32);
+
+    const nan_res = (try evalBuiltin("clamp", &.{ .{ .f32 = std.math.nan(f32) }, .{ .f32 = 0.0 }, .{ .f32 = 1.0 } }, &ctx)).?;
+    try std.testing.expect(std.math.isFinite(nan_res.f32));
 }
