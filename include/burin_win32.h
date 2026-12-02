@@ -38,9 +38,17 @@ typedef enum BurinWin32BackdropMode {
 } BurinWin32BackdropMode;
 
 typedef enum BurinWin32SurfaceAnchor {
-    BURIN_ANCHOR_DEFAULT              = 0, /* Standard CW_USEDEFAULT placement */
+    BURIN_ANCHOR_DEFAULT              = 0, /* Standard CW_USEDEFAULT or centered placement */
     BURIN_ANCHOR_PRIMARY_WORK_AREA_BR = 1  /* Borderless popup anchored to bottom-right of primary monitor's work area */
 } BurinWin32SurfaceAnchor;
+
+/* Optional surface behavior bitflags that may be OR'd into BurinWin32Config.light_dismiss
+ * without changing sizeof(BurinWin32Config) (preserving the 48-byte binary ABI). */
+#define BURIN_SURFACE_LIGHT_DISMISS              (1 << 0)
+#define BURIN_SURFACE_BORDERLESS                 (1 << 1)
+#define BURIN_SURFACE_ANCHOR_PRIMARY_WORK_AREA   (1 << 2)
+#define BURIN_SURFACE_ENCODE_INSET_PX(px)        (((int)((uint32_t)(px) & 0x3FFFU)) << 16)
+#define BURIN_SURFACE_DECODE_INSET_PX(flags)     ((uint32_t)(((uint32_t)(flags) >> 16) & 0x3FFFU))
 
 typedef struct BurinWin32Rect {
     int32_t left;
@@ -68,6 +76,15 @@ typedef struct BurinWin32TrayPlacement {
     float    scale_factor;
 } BurinWin32TrayPlacement;
 
+/* Size-versioned extended surface placement options for burin_win32_create_surface_window_ex
+ * and burin_win32_configure_surface_anchor. Set struct_size = sizeof(BurinWin32SurfaceOptions). */
+typedef struct BurinWin32SurfaceOptions {
+    size_t                  struct_size;
+    int                     borderless;      /* 1 = borderless WS_POPUP frame */
+    BurinWin32SurfaceAnchor anchor;          /* Work-area placement policy on create/show/reopen/display-change */
+    uint32_t                anchor_inset_px; /* Logical (96-DPI) inset from work-area edges (0 defaults to 12px when anchored) */
+} BurinWin32SurfaceOptions;
+
 typedef struct BurinWin32TrayMenuItem {
     uint32_t    id;
     const char *label_utf8;
@@ -76,20 +93,18 @@ typedef struct BurinWin32TrayMenuItem {
     uint8_t     is_separator;
 } BurinWin32TrayMenuItem;
 
+/* Preserves the exact 48-byte binary layout on 64-bit Windows for ABI compatibility. */
 typedef struct BurinWin32Config {
-    const char             *title_utf8;
-    uint32_t                width;
-    uint32_t                height;
-    BurinWin32BackdropMode  backdrop_mode;
-    int                     dark_mode;
-    int                     light_dismiss;     /* Hide window on WA_INACTIVE or Esc */
-    uint32_t                solid_tint_abgr;   /* Fallback solid tint (AABBGGRR) on focus loss / Battery Saver */
-    uint32_t                acrylic_tint_abgr; /* Active translucent tint (AABBGGRR) */
-    uint32_t                timer_interval_ms; /* Frame tick timer in ms (0 defaults to 16ms / ~60Hz) */
-    void                   *user_data;
-    int                     borderless;        /* Force borderless WS_POPUP frame (automatic when light_dismiss or anchored) */
-    BurinWin32SurfaceAnchor anchor;            /* Work-area placement policy on create/show/reopen/display-change */
-    uint32_t                anchor_inset_px;   /* Logical (96-DPI) inset from work-area edges (0 defaults to 12px when anchored) */
+    const char            *title_utf8;
+    uint32_t               width;
+    uint32_t               height;
+    BurinWin32BackdropMode backdrop_mode;
+    int                    dark_mode;
+    int                    light_dismiss;     /* Hide window on WA_INACTIVE/Esc; also accepts BURIN_SURFACE_* bitflags */
+    uint32_t               solid_tint_abgr;   /* Fallback solid tint (AABBGGRR) on focus loss / Battery Saver */
+    uint32_t               acrylic_tint_abgr; /* Active translucent tint (AABBGGRR) */
+    uint32_t               timer_interval_ms; /* Frame tick timer in ms (0 defaults to 16ms / ~60Hz) */
+    void                  *user_data;
 } BurinWin32Config;
 
 typedef void (*BurinWin32FrameFn)(
@@ -149,14 +164,20 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb);
 
 /* Multi-window surface pool (up to BURIN_WIN32_MAX_SURFACES independent top-level HWNDs). */
 int  burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Config *cfg);
+int  burin_win32_create_surface_window_ex(
+    uint32_t                        surface_id,
+    const BurinWin32Config         *cfg,
+    const BurinWin32SurfaceOptions *opts
+);
+int  burin_win32_configure_surface_anchor(
+    uint32_t                        surface_id,
+    const BurinWin32SurfaceOptions *opts
+);
 int  burin_win32_show_surface_window(uint32_t surface_id, int show);
 int  burin_win32_reposition_anchored_surface(uint32_t surface_id);
 int  burin_win32_destroy_surface_window(uint32_t surface_id);
 HWND burin_win32_get_surface_hwnd(uint32_t surface_id);
 
-/* Deterministic primary-monitor work-area placement & multi-monitor selector helpers.
- * Always anchors to the primary monitor's work area with a DPI-scaled bottom-right inset,
- * clamping to the work area when shifted taskbars or smaller displays are active. */
 int burin_win32_compute_primary_work_area_placement(
     const BurinWin32Rect   *primary_work_area,
     float                   primary_scale,
@@ -210,6 +231,19 @@ int            burin_win32_load_system_fonts(BurinAtlasHandle *atlas);
 #define BURIN_WIN32_MAX_SURFACE_DIM       8192U
 #define BURIN_WIN32_DEFAULT_TRAY_INSET_PX 12U
 
+static inline int burin_win32_is_finite_f32(float v) {
+    return (v == v) && ((v - v) == 0.0f);
+}
+
+static inline float burin_win32_sanitize_scale(float raw_scale) {
+    if (!burin_win32_is_finite_f32(raw_scale) || raw_scale <= 0.0f) {
+        return 1.0f;
+    }
+    if (raw_scale < 0.5f) return 0.5f;
+    if (raw_scale > 5.0f) return 5.0f;
+    return raw_scale;
+}
+
 static inline void burin_win32_client_phys_to_logical(
     int32_t client_phys_x,
     int32_t client_phys_y,
@@ -217,7 +251,7 @@ static inline void burin_win32_client_phys_to_logical(
     float  *out_logical_x,
     float  *out_logical_y
 ) {
-    float sc = (scale_factor > 0.01f) ? scale_factor : 1.0f;
+    float sc = (burin_win32_is_finite_f32(scale_factor) && scale_factor > 0.01f) ? scale_factor : 1.0f;
     if (out_logical_x) *out_logical_x = (float)client_phys_x / sc;
     if (out_logical_y) *out_logical_y = (float)client_phys_y / sc;
 }
@@ -231,44 +265,61 @@ static inline int burin_win32_compute_primary_work_area_placement_inline(
     BurinWin32TrayPlacement *out_placement
 ) {
     if (!primary_work_area || !out_placement) return 0;
-    int32_t wa_w = primary_work_area->right - primary_work_area->left;
-    int32_t wa_h = primary_work_area->bottom - primary_work_area->top;
-    if (wa_w <= 0 || wa_h <= 0) return 0;
+    int64_t wa_w64 = (int64_t)primary_work_area->right - (int64_t)primary_work_area->left;
+    int64_t wa_h64 = (int64_t)primary_work_area->bottom - (int64_t)primary_work_area->top;
+    if (wa_w64 <= 0 || wa_h64 <= 0) return 0;
 
-    float sc = (primary_scale >= 0.5f && primary_scale <= 4.0f) ? primary_scale : 1.0f;
+    float sc = burin_win32_sanitize_scale(primary_scale);
     uint32_t log_w = (logical_width > 0U && logical_width <= BURIN_WIN32_MAX_SURFACE_DIM) ? logical_width : 360U;
     uint32_t log_h = (logical_height > 0U && logical_height <= BURIN_WIN32_MAX_SURFACE_DIM) ? logical_height : 480U;
     uint32_t log_inset = (logical_inset_px > 0U) ? logical_inset_px : BURIN_WIN32_DEFAULT_TRAY_INSET_PX;
 
-    uint32_t phys_w = (uint32_t)((float)log_w * sc + 0.5f);
-    uint32_t phys_h = (uint32_t)((float)log_h * sc + 0.5f);
-    if (phys_w == 0U) phys_w = 1U;
-    if (phys_h == 0U) phys_h = 1U;
-    if (phys_w > (uint32_t)wa_w) phys_w = (uint32_t)wa_w;
-    if (phys_h > (uint32_t)wa_h) phys_h = (uint32_t)wa_h;
+    uint64_t raw_phys_w = (uint64_t)((double)log_w * (double)sc + 0.5);
+    uint64_t raw_phys_h = (uint64_t)((double)log_h * (double)sc + 0.5);
+    if (raw_phys_w == 0ULL) raw_phys_w = 1ULL;
+    if (raw_phys_h == 0ULL) raw_phys_h = 1ULL;
+    if (raw_phys_w > (uint64_t)BURIN_WIN32_MAX_SURFACE_DIM) raw_phys_w = (uint64_t)BURIN_WIN32_MAX_SURFACE_DIM;
+    if (raw_phys_h > (uint64_t)BURIN_WIN32_MAX_SURFACE_DIM) raw_phys_h = (uint64_t)BURIN_WIN32_MAX_SURFACE_DIM;
+    if (raw_phys_w > (uint64_t)wa_w64) raw_phys_w = (uint64_t)wa_w64;
+    if (raw_phys_h > (uint64_t)wa_h64) raw_phys_h = (uint64_t)wa_h64;
+    uint32_t phys_w = (uint32_t)raw_phys_w;
+    uint32_t phys_h = (uint32_t)raw_phys_h;
 
-    int32_t inset_x = (int32_t)((float)log_inset * sc + 0.5f);
-    int32_t inset_y = (int32_t)((float)log_inset * sc + 0.5f);
-    int32_t max_inset_x = wa_w - (int32_t)phys_w;
-    int32_t max_inset_y = wa_h - (int32_t)phys_h;
-    if (inset_x > max_inset_x) inset_x = max_inset_x;
-    if (inset_y > max_inset_y) inset_y = max_inset_y;
-    if (inset_x < 0) inset_x = 0;
-    if (inset_y < 0) inset_y = 0;
+    int64_t max_inset_x64 = wa_w64 - (int64_t)phys_w;
+    int64_t max_inset_y64 = wa_h64 - (int64_t)phys_h;
+    if (max_inset_x64 < 0) max_inset_x64 = 0;
+    if (max_inset_y64 < 0) max_inset_y64 = 0;
 
-    int32_t x = primary_work_area->right - (int32_t)phys_w - inset_x;
-    int32_t y = primary_work_area->bottom - (int32_t)phys_h - inset_y;
-    if (x < primary_work_area->left) x = primary_work_area->left;
-    if (y < primary_work_area->top) y = primary_work_area->top;
-    if (x + (int32_t)phys_w > primary_work_area->right) {
-        x = primary_work_area->right - (int32_t)phys_w;
+    double scaled_inset_f = (double)log_inset * (double)sc + 0.5;
+    int64_t inset_x64 = 0;
+    int64_t inset_y64 = 0;
+    if (scaled_inset_f >= (double)max_inset_x64) {
+        inset_x64 = max_inset_x64;
+    } else if (scaled_inset_f > 0.0) {
+        inset_x64 = (int64_t)scaled_inset_f;
     }
-    if (y + (int32_t)phys_h > primary_work_area->bottom) {
-        y = primary_work_area->bottom - (int32_t)phys_h;
+    if (scaled_inset_f >= (double)max_inset_y64) {
+        inset_y64 = max_inset_y64;
+    } else if (scaled_inset_f > 0.0) {
+        inset_y64 = (int64_t)scaled_inset_f;
     }
 
-    out_placement->x              = x;
-    out_placement->y              = y;
+    int64_t min_x64 = (int64_t)primary_work_area->left;
+    int64_t max_x64 = (int64_t)primary_work_area->right - (int64_t)phys_w;
+    int64_t min_y64 = (int64_t)primary_work_area->top;
+    int64_t max_y64 = (int64_t)primary_work_area->bottom - (int64_t)phys_h;
+
+    int64_t x64 = max_x64 - inset_x64;
+    int64_t y64 = max_y64 - inset_y64;
+    int32_t inset_x = (inset_x64 > 2147483647LL) ? 2147483647 : (int32_t)inset_x64;
+    int32_t inset_y = (inset_y64 > 2147483647LL) ? 2147483647 : (int32_t)inset_y64;
+    if (x64 < min_x64) x64 = min_x64;
+    if (x64 > max_x64) x64 = max_x64;
+    if (y64 < min_y64) y64 = min_y64;
+    if (y64 > max_y64) y64 = max_y64;
+
+    out_placement->x              = (int32_t)x64;
+    out_placement->y              = (int32_t)y64;
     out_placement->phys_width     = phys_w;
     out_placement->phys_height    = phys_h;
     out_placement->logical_width  = log_w;

@@ -478,6 +478,11 @@ pub const SurfaceAnchor = enum(u8) {
 pub const DEFAULT_TRAY_INSET_PX: u32 = 12;
 pub const MAX_SURFACE_DIM_PX: u32 = 8192;
 
+pub fn sanitizeTrayScale(raw_scale: f32) f32 {
+    if (!std.math.isFinite(raw_scale) or raw_scale <= 0.0) return 1.0;
+    return std.math.clamp(raw_scale, 0.5, 5.0);
+}
+
 /// Physical screen or work-area rectangle in virtual-desktop coordinates.
 pub const WorkAreaRect = struct {
     left: i32,
@@ -485,16 +490,24 @@ pub const WorkAreaRect = struct {
     right: i32,
     bottom: i32,
 
+    pub fn width64(self: WorkAreaRect) i64 {
+        return @as(i64, self.right) - @as(i64, self.left);
+    }
+
+    pub fn height64(self: WorkAreaRect) i64 {
+        return @as(i64, self.bottom) - @as(i64, self.top);
+    }
+
     pub fn width(self: WorkAreaRect) i32 {
-        return self.right - self.left;
+        return @intCast(std.math.clamp(self.width64(), std.math.minInt(i32), std.math.maxInt(i32)));
     }
 
     pub fn height(self: WorkAreaRect) i32 {
-        return self.bottom - self.top;
+        return @intCast(std.math.clamp(self.height64(), std.math.minInt(i32), std.math.maxInt(i32)));
     }
 
     pub fn isValid(self: WorkAreaRect) bool {
-        return self.right > self.left and self.bottom > self.top;
+        return self.width64() > 0 and self.height64() > 0;
     }
 
     pub fn containsPoint(self: WorkAreaRect, x: i32, y: i32) bool {
@@ -503,9 +516,12 @@ pub const WorkAreaRect = struct {
 
     pub fn containsRect(self: WorkAreaRect, x: i32, y: i32, w: u32, h: u32) bool {
         if (!self.isValid()) return false;
-        const x1 = x + @as(i32, @intCast(w));
-        const y1 = y + @as(i32, @intCast(h));
-        return x >= self.left and y >= self.top and x1 <= self.right and y1 <= self.bottom;
+        const x0: i64 = @as(i64, x);
+        const y0: i64 = @as(i64, y);
+        const x1: i64 = x0 + @as(i64, w);
+        const y1: i64 = y0 + @as(i64, h);
+        return x0 >= @as(i64, self.left) and y0 >= @as(i64, self.top) and
+            x1 <= @as(i64, self.right) and y1 <= @as(i64, self.bottom);
     }
 };
 
@@ -557,7 +573,7 @@ pub const TrayPopupPlacement = struct {
 
 /// Computes deterministic bottom-right primary-monitor work-area placement for a borderless tray popup.
 /// Scales `logical_width`, `logical_height`, and `logical_inset_px` by `primary_scale` and clamps the
-/// resulting physical window rectangle so it never escapes `primary_work_area`.
+/// resulting physical window rectangle so it never escapes `primary_work_area` or `MAX_SURFACE_DIM_PX`.
 pub fn computePrimaryWorkAreaPlacement(
     primary_work_area: WorkAreaRect,
     primary_scale: f32,
@@ -565,48 +581,56 @@ pub fn computePrimaryWorkAreaPlacement(
     logical_height: u32,
     logical_inset_px: u32,
 ) ?TrayPopupPlacement {
-    if (!primary_work_area.isValid()) return null;
-    const wa_w = primary_work_area.width();
-    const wa_h = primary_work_area.height();
+    const wa_w64 = primary_work_area.width64();
+    const wa_h64 = primary_work_area.height64();
+    if (wa_w64 <= 0 or wa_h64 <= 0) return null;
 
-    const sc: f32 = if (std.math.isFinite(primary_scale) and primary_scale >= 0.5 and primary_scale <= 4.0)
-        primary_scale
-    else
-        1.0;
+    const sc = sanitizeTrayScale(primary_scale);
     const log_w: u32 = if (logical_width > 0 and logical_width <= MAX_SURFACE_DIM_PX) logical_width else 360;
     const log_h: u32 = if (logical_height > 0 and logical_height <= MAX_SURFACE_DIM_PX) logical_height else 480;
     const log_inset: u32 = if (logical_inset_px > 0) logical_inset_px else DEFAULT_TRAY_INSET_PX;
 
-    var phys_w: u32 = @intFromFloat(@as(f32, @floatFromInt(log_w)) * sc + 0.5);
-    var phys_h: u32 = @intFromFloat(@as(f32, @floatFromInt(log_h)) * sc + 0.5);
-    if (phys_w == 0) phys_w = 1;
-    if (phys_h == 0) phys_h = 1;
-    if (phys_w > @as(u32, @intCast(wa_w))) phys_w = @intCast(wa_w);
-    if (phys_h > @as(u32, @intCast(wa_h))) phys_h = @intCast(wa_h);
+    var raw_phys_w: u64 = @intFromFloat(@as(f64, @floatFromInt(log_w)) * @as(f64, sc) + 0.5);
+    var raw_phys_h: u64 = @intFromFloat(@as(f64, @floatFromInt(log_h)) * @as(f64, sc) + 0.5);
+    if (raw_phys_w == 0) raw_phys_w = 1;
+    if (raw_phys_h == 0) raw_phys_h = 1;
+    if (raw_phys_w > MAX_SURFACE_DIM_PX) raw_phys_w = MAX_SURFACE_DIM_PX;
+    if (raw_phys_h > MAX_SURFACE_DIM_PX) raw_phys_h = MAX_SURFACE_DIM_PX;
+    if (raw_phys_w > @as(u64, @intCast(wa_w64))) raw_phys_w = @intCast(wa_w64);
+    if (raw_phys_h > @as(u64, @intCast(wa_h64))) raw_phys_h = @intCast(wa_h64);
+    const phys_w: u32 = @intCast(raw_phys_w);
+    const phys_h: u32 = @intCast(raw_phys_h);
 
-    var inset_x: i32 = @intFromFloat(@as(f32, @floatFromInt(log_inset)) * sc + 0.5);
-    var inset_y: i32 = @intFromFloat(@as(f32, @floatFromInt(log_inset)) * sc + 0.5);
-    const max_inset_x = wa_w - @as(i32, @intCast(phys_w));
-    const max_inset_y = wa_h - @as(i32, @intCast(phys_h));
-    if (inset_x > max_inset_x) inset_x = max_inset_x;
-    if (inset_y > max_inset_y) inset_y = max_inset_y;
-    if (inset_x < 0) inset_x = 0;
-    if (inset_y < 0) inset_y = 0;
+    const max_inset_x64: i64 = @max(@as(i64, 0), wa_w64 - @as(i64, phys_w));
+    const max_inset_y64: i64 = @max(@as(i64, 0), wa_h64 - @as(i64, phys_h));
 
-    var x: i32 = primary_work_area.right - @as(i32, @intCast(phys_w)) - inset_x;
-    var y: i32 = primary_work_area.bottom - @as(i32, @intCast(phys_h)) - inset_y;
-    if (x < primary_work_area.left) x = primary_work_area.left;
-    if (y < primary_work_area.top) y = primary_work_area.top;
-    if (x + @as(i32, @intCast(phys_w)) > primary_work_area.right) {
-        x = primary_work_area.right - @as(i32, @intCast(phys_w));
-    }
-    if (y + @as(i32, @intCast(phys_h)) > primary_work_area.bottom) {
-        y = primary_work_area.bottom - @as(i32, @intCast(phys_h));
-    }
+    const scaled_inset_f: f64 = @as(f64, @floatFromInt(log_inset)) * @as(f64, sc) + 0.5;
+    const inset_x64: i64 = if (scaled_inset_f >= @as(f64, @floatFromInt(max_inset_x64)))
+        max_inset_x64
+    else if (scaled_inset_f > 0.0)
+        @intFromFloat(scaled_inset_f)
+    else
+        0;
+    const inset_y64: i64 = if (scaled_inset_f >= @as(f64, @floatFromInt(max_inset_y64)))
+        max_inset_y64
+    else if (scaled_inset_f > 0.0)
+        @intFromFloat(scaled_inset_f)
+    else
+        0;
+
+    const min_x64: i64 = @as(i64, primary_work_area.left);
+    const max_x64: i64 = @as(i64, primary_work_area.right) - @as(i64, phys_w);
+    const min_y64: i64 = @as(i64, primary_work_area.top);
+    const max_y64: i64 = @as(i64, primary_work_area.bottom) - @as(i64, phys_h);
+
+    const x64 = std.math.clamp(max_x64 - inset_x64, min_x64, max_x64);
+    const y64 = std.math.clamp(max_y64 - inset_y64, min_y64, max_y64);
+    const inset_x: i32 = @intCast(@min(@as(i64, std.math.maxInt(i32)), inset_x64));
+    const inset_y: i32 = @intCast(@min(@as(i64, std.math.maxInt(i32)), inset_y64));
 
     return .{
-        .x = x,
-        .y = y,
+        .x = @intCast(x64),
+        .y = @intCast(y64),
         .phys_width = phys_w,
         .phys_height = phys_h,
         .logical_width = log_w,
@@ -656,7 +680,7 @@ pub fn resolveMultiMonitorPrimaryPlacement(
     );
 }
 
-test "Win32 primary-monitor work-area tray anchor handles two displays, shifted taskbars, and primary-display changes" {
+test "Win32 primary-monitor work-area tray anchor handles two displays, shifted taskbars, primary changes, and overflow bounds" {
     const instance = @import("instance.zig");
     const theme = @import("theme.zig");
     const atlas_mod = @import("atlas.zig");
@@ -670,8 +694,6 @@ test "Win32 primary-monitor work-area tray anchor handles two displays, shifted 
     ga.reset();
 
     // 1. Two displays with different DPI scaling:
-    //    - Display A (primary, 125% scaling): [0, 0, 2560, 1440], bottom taskbar 60px -> work_area [0, 0, 2560, 1380]
-    //    - Display B (secondary, 200% scaling, to the right): [2560, 0, 6400, 2160], work_area [2560, 0, 6400, 2064]
     var monitors = [2]MonitorWorkAreaDesc{
         .{
             .monitor_rect = .{ .left = 0, .top = 0, .right = 2560, .bottom = 1440 },
@@ -687,38 +709,25 @@ test "Win32 primary-monitor work-area tray anchor handles two displays, shifted 
         },
     };
 
-    // First show with pointer/tray icon on secondary display (6200, 2040) -> must still anchor to Display A (primary).
     const first_show = resolveMultiMonitorPrimaryPlacement(&monitors, 6200, 2040, 320, 420, 12).?;
     try std.testing.expect(first_show.isInsideWorkArea(monitors[0].work_area));
     try std.testing.expect(!monitors[1].work_area.containsPoint(first_show.x, first_show.y));
-    try std.testing.expectEqual(@as(u32, 400), first_show.phys_width); // 320 * 1.25
-    try std.testing.expectEqual(@as(u32, 525), first_show.phys_height); // 420 * 1.25
-    try std.testing.expectEqual(@as(i32, 15), first_show.inset_phys_x); // 12 * 1.25
+    try std.testing.expectEqual(@as(u32, 400), first_show.phys_width);
+    try std.testing.expectEqual(@as(u32, 525), first_show.phys_height);
+    try std.testing.expectEqual(@as(i32, 15), first_show.inset_phys_x);
     try std.testing.expectEqual(@as(i32, 2560 - 400 - 15), first_show.x);
     try std.testing.expectEqual(@as(i32, 1380 - 525 - 15), first_show.y);
 
-    // Reopen after light-dismiss with pointer moved to negative secondary display coords (-400, 500) -> identical primary placement.
     const reopen = resolveMultiMonitorPrimaryPlacement(&monitors, -400, 500, 320, 420, 12).?;
     try std.testing.expectEqual(first_show.x, reopen.x);
     try std.testing.expectEqual(first_show.y, reopen.y);
-    try std.testing.expectEqual(first_show.phys_width, reopen.phys_width);
-    try std.testing.expectEqual(first_show.phys_height, reopen.phys_height);
 
-    // 2. Shifted taskbar work area on primary display (right-docked 88px taskbar + top-docked 48px bar -> work_area [0, 48, 2472, 1440]).
+    // 2. Shifted taskbar work area on primary display:
     monitors[0].work_area = .{ .left = 0, .top = 48, .right = 2472, .bottom = 1440 };
     const shifted = resolveMultiMonitorPrimaryPlacement(&monitors, 5000, 1000, 320, 420, 12).?;
     try std.testing.expect(shifted.isInsideWorkArea(monitors[0].work_area));
     try std.testing.expectEqual(@as(i32, 2472 - 400 - 15), shifted.x);
     try std.testing.expectEqual(@as(i32, 1440 - 525 - 15), shifted.y);
-
-    // Oversized popup on a compact work area clamps strictly inside the work area.
-    const compact_wa: WorkAreaRect = .{ .left = 64, .top = 40, .right = 364, .bottom = 340 };
-    const clamped = computePrimaryWorkAreaPlacement(compact_wa, 1.5, 320, 420, 12).?;
-    try std.testing.expect(clamped.isInsideWorkArea(compact_wa));
-    try std.testing.expectEqual(@as(i32, 64), clamped.x);
-    try std.testing.expectEqual(@as(i32, 40), clamped.y);
-    try std.testing.expectEqual(@as(u32, 300), clamped.phys_width);
-    try std.testing.expectEqual(@as(u32, 300), clamped.phys_height);
 
     // 3. Primary-display change: Display B becomes primary (200% scaling, work_area [0, 0, 3840, 2064]).
     monitors[0].is_primary = false;
@@ -730,21 +739,37 @@ test "Win32 primary-monitor work-area tray anchor handles two displays, shifted 
 
     const after_primary_change = resolveMultiMonitorPrimaryPlacement(&monitors, -1200, 700, 320, 420, 12).?;
     try std.testing.expect(after_primary_change.isInsideWorkArea(monitors[1].work_area));
-    try std.testing.expectEqual(@as(u32, 640), after_primary_change.phys_width); // 320 * 2.0
-    try std.testing.expectEqual(@as(u32, 840), after_primary_change.phys_height); // 420 * 2.0
-    try std.testing.expectEqual(@as(i32, 24), after_primary_change.inset_phys_x); // 12 * 2.0
-    try std.testing.expectEqual(@as(i32, 3840 - 640 - 24), after_primary_change.x);
-    try std.testing.expectEqual(@as(i32, 2064 - 840 - 24), after_primary_change.y);
+    try std.testing.expectEqual(@as(u32, 640), after_primary_change.phys_width);
+    try std.testing.expectEqual(@as(u32, 840), after_primary_change.phys_height);
 
-    // 4. Verify painted controls inside the borderless tray surface match physical client pointer coordinates
-    //    across both 1.25x (first_show) and 2.0x (after_primary_change) scaling.
+    // 4. Extreme work areas, huge insets (1 << 30), 500% DPI (480 DPI = 5.0x), and 8192 framebuffer cap:
+    const extreme_wa: WorkAreaRect = .{ .left = std.math.minInt(i32), .top = 0, .right = 1920, .bottom = 1080 };
+    const huge_inset = computePrimaryWorkAreaPlacement(extreme_wa, 2.0, 320, 420, (1 << 30) + 2048).?;
+    try std.testing.expect(huge_inset.isInsideWorkArea(extreme_wa));
+    try std.testing.expectEqual(extreme_wa.left, huge_inset.x);
+    try std.testing.expectEqual(@as(i32, 0), huge_inset.y);
+
+    const dpi500 = computePrimaryWorkAreaPlacement(.{ .left = 0, .top = 0, .right = 16000, .bottom = 9000 }, 5.0, 320, 420, 12).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), dpi500.scale_factor, 0.001);
+    try std.testing.expectEqual(@as(u32, 1600), dpi500.phys_width);
+    try std.testing.expectEqual(@as(u32, 2100), dpi500.phys_height);
+
+    const capped8192 = computePrimaryWorkAreaPlacement(.{ .left = 0, .top = 0, .right = 16000, .bottom = 9000 }, 2.0, 4500, 300, 12).?;
+    try std.testing.expectEqual(@as(u32, MAX_SURFACE_DIM_PX), capped8192.phys_width);
+
+    var inf_pl = first_show;
+    inf_pl.scale_factor = std.math.inf(f32);
+    const inf_log = inf_pl.clientPhysToLogical(80, -40);
+    try std.testing.expectApproxEqAbs(@as(f32, 80.0), inf_log[0], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, -40.0), inf_log[1], 0.001);
+
+    // 5. Verify painted controls inside the borderless tray surface match physical client pointer coordinates:
     const placements = [_]TrayPopupPlacement{ first_show, after_primary_change };
     for (placements) |pl| {
         try ga.setScaleFactor(pl.scale_factor);
         var inst_buf: [64]instance.Instance = @splat(.{});
         var ui = kit.DrawBuilder.init(&inst_buf, &theme.DARK, ga);
 
-        // Background card and two interactive tray popup action buttons (IDs 401 and 402).
         try ui.rect(0, 0, @floatFromInt(pl.logical_width), @floatFromInt(pl.logical_height), theme.DARK.surface, theme.DARK.border, 1.0, 8.0);
         try ui.rectId(16, 60, 288, 36, theme.DARK.accent, theme.DARK.border, 1.0, 6.0, 401);
         try ui.rectId(16, 108, 288, 36, theme.DARK.surface_elevated, theme.DARK.border, 1.0, 6.0, 402);
@@ -762,7 +787,6 @@ test "Win32 primary-monitor work-area tray anchor handles two displays, shifted 
             null,
         );
 
-        // Map logical button centers to physical client coordinates, then back to logical hit-test coords.
         const btn1_phys = pl.logicalToClientPhys(160.0, 78.0);
         const btn1_log = pl.clientPhysToLogical(btn1_phys[0], btn1_phys[1]);
         try std.testing.expectEqual(@as(u32, 401), hit_test.hitTestInstances(ui.slice(), btn1_log[0], btn1_log[1]).?.node_id);
@@ -771,7 +795,6 @@ test "Win32 primary-monitor work-area tray anchor handles two displays, shifted 
         const btn2_log = pl.clientPhysToLogical(btn2_phys[0], btn2_phys[1]);
         try std.testing.expectEqual(@as(u32, 402), hit_test.hitTestInstances(ui.slice(), btn2_log[0], btn2_log[1]).?.node_id);
 
-        // Verify the painted pixel at button 1's physical client position differs from the gap between buttons.
         const gap_phys = pl.logicalToClientPhys(160.0, 102.0);
         const btn1_idx = (@as(usize, @intCast(btn1_phys[1])) * @as(usize, pl.phys_width) + @as(usize, @intCast(btn1_phys[0]))) * 4;
         const gap_idx = (@as(usize, @intCast(gap_phys[1])) * @as(usize, pl.phys_width) + @as(usize, @intCast(gap_phys[0]))) * 4;

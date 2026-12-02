@@ -68,7 +68,8 @@ fn renderIdiomWorkspace(
     try ui.textBox(44, content_y + 20, 520, 24, "Shared Deterministic Canvas + Layout Kernel", 15, tokens.text_primary, .clip, 0);
     try ui.textBox(44, content_y + 56, 520, 24, "Same Zig scene graph and 128-byte Instance stream across all targets", 14, tokens.text_primary, .clip, 0);
     try ui.textBox(44, content_y + 90, 520, 24, "Automatic OS shortcut, chrome inset, and material adaptation", 13, tokens.text_muted, .clip, 0);
-    try ui.progressBar(44, content_y + 138, 520, 12, 0.82, tokens.accent, tokens.success);
+    try ui.textBox(44, content_y + 116, 520, 20, "← Back   ↑ Up   → Transfer   ↓ Queue   Actions ▾", 13, tokens.text_primary, .clip, 0);
+    try ui.progressBar(44, content_y + 146, 520, 12, 0.82, tokens.accent, tokens.success);
     try ui.radialGauge(140, content_y + 260, 48, 8, 0.88, tokens.accent);
     try ui.radialGauge(320, content_y + 260, 48, 8, 1.0, tokens.success);
 
@@ -178,6 +179,30 @@ pub fn main(init: std.process.Init) !void {
             },
         );
     }
+
+    // Verify 8 KiB scrolled UTF-8 field rendering in a bounded 32-instance buffer across start/mid/end scroll offsets.
+    const pattern = "AV←Transfer→Actions▾To/Wave—8KiB_Field_Segment ";
+    var long_buf: [8192]u8 = undefined;
+    var filled: usize = 0;
+    while (filled < long_buf.len) {
+        const take = @min(pattern.len, long_buf.len - filled);
+        @memcpy(long_buf[filled .. filled + take], pattern[0..take]);
+        filled += take;
+    }
+    var valid_len: usize = long_buf.len;
+    while (valid_len > 0 and (long_buf[valid_len - 1] & 0xC0) == 0x80) : (valid_len -= 1) {}
+    if (valid_len > 0 and long_buf[valid_len - 1] >= 0x80) valid_len -= 1;
+    const long_text = long_buf[0..valid_len];
+    const full_w = ga.measureWidthWeighted(long_text, 13, .regular);
+    const max_scroll = @max(0.0, full_w - 112.0);
+    const scroll_offsets = [_]f32{ 0.0, max_scroll * 0.5, max_scroll };
+    for (scroll_offsets) |sx| {
+        var small_insts: [32]burin.instance.Instance = @splat(.{});
+        var field_ui = burin.kit.DrawBuilder.init(&small_insts, &burin.theme.DARK, ga);
+        try field_ui.textBox(16.0, 8.0, 112.0, 20.0, long_text, 13, burin.theme.DARK.text_primary, .scroll, sx);
+        if (field_ui.len == 0 or field_ui.len > 28) return error.ScrolledFieldCullingFailed;
+    }
+    try out.print("  [text-atlas] 8KiB scrolled field culling + navigation symbols (← ↑ → ↓ ▾) verified\n", .{});
 
     // Verify Win32 primary-monitor work-area borderless tray placement across two displays, shifted taskbar, and primary switch.
     var monitors = [2]burin.platform.MonitorWorkAreaDesc{
