@@ -47,6 +47,8 @@ pub const DomPatch = extern struct {
     pub const FLAG_CHECKED: u8 = 1 << 0;
     pub const FLAG_FOCUSABLE: u8 = 1 << 1;
     pub const FLAG_FOCUSED: u8 = 1 << 2;
+    pub const FLAG_RESYNC_BEGIN: u8 = 1 << 3;
+    pub const FLAG_RESYNC_END: u8 = 1 << 4;
 
     pub fn initText(op: PatchOp, node_id: u32, parent_id: u32, surface_id: u32, role: u8, flags: u8, rect: [4]f32, text: []const u8) DomPatch {
         var p: DomPatch = .{

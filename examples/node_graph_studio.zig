@@ -47,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     var ng: burin.node_graph.NodeGraph = .{};
@@ -97,19 +98,19 @@ pub fn main(init: std.process.Init) !void {
 
         // Ambient cyber-grid glow orbs.
         try ui.push(.{
-            .rect = .{ 220.0 + @sin(phase) * 60.0, 210.0, 280.0, 0.0 },
+            .rect = .{ 220.0 + @sin(phase) * 60.0 - 280.0, 210.0 - 280.0, 560.0, 560.0 },
             .fill_rgba = col(56, 189, 248, 52),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 460.0, 320.0 + @cos(phase) * 40.0, 250.0, 0.0 },
+            .rect = .{ 460.0 - 250.0, 320.0 + @cos(phase) * 40.0 - 250.0, 500.0, 500.0 },
             .fill_rgba = col(192, 132, 252, 48),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 760.0, 240.0, 260.0, 0.0 },
+            .rect = .{ 760.0 - 260.0, 240.0 - 260.0, 520.0, 520.0 },
             .fill_rgba = col(52, 211, 153, 44),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Top Header Card.
@@ -189,8 +190,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 36) {
             try cwd.writeFile(io, .{ .sub_path = "demo/node_graph_studio.png", .data = png_bytes });
-            var svg_buf: [65536]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/node_graph_studio.svg", .data = sw.buffered() });
         }

@@ -9,6 +9,7 @@ const ttf = @import("ttf.zig");
 const theme = @import("theme.zig");
 const layout = @import("layout.zig");
 const dom_patch = @import("etch_dom_patch.zig");
+const platform = @import("platform.zig");
 
 /// Stable C-ABI handle for embedding Burin inside thin native OS shells
 /// (macOS Metal/Cocoa, Win32, Wayland, or external language hosts).
@@ -832,4 +833,85 @@ test "c abi atlas loads ttf slice, sets HiDPI scale, uploads host glyph, and ras
         @as(u64, 0),
         burin_rasterize_instances_bgra_premul(&bad_insts, 1, a, &bgra, 64, 64, 2.0, 0.0, 0.0, 0.0, 0.0),
     );
+}
+
+/// Returns the native `PlatformIdiom` ordinal (`0=macos_aqua`, `1=windows_fluent`, `2=linux_freedesktop`, `3=web_dom`).
+pub export fn burin_platform_native_idiom() u8 {
+    return @backingInt(platform.PlatformIdiom.nativeTarget());
+}
+
+/// Resolves a key chord (`mods` bitmask + `ShortcutKey` ordinal) under `idiom_ordinal` into a `ShortcutAction` ordinal,
+/// or returns `-1` if the chord is unbound or arguments are invalid.
+pub export fn burin_platform_resolve_shortcut(idiom_ordinal: u8, mods: u8, key_ordinal: u8) i32 {
+    const idiom = std.enums.fromInt(platform.PlatformIdiom, idiom_ordinal) orelse return -1;
+    const key = std.enums.fromInt(platform.ShortcutKey, key_ordinal) orelse return -1;
+    const action = idiom.resolveShortcut(mods, key) orelse return -1;
+    return @intCast(@backingInt(action));
+}
+
+/// Returns `1` when `idiom_ordinal` places the confirm button first (Windows Fluent), `0` when cancel comes first
+/// (macOS Aqua, Linux Freedesktop, Web DOM), or `-1` on invalid idiom ordinal.
+pub export fn burin_platform_dialog_confirm_first(idiom_ordinal: u8) i32 {
+    const idiom = std.enums.fromInt(platform.PlatformIdiom, idiom_ordinal) orelse return -1;
+    return if (idiom.spec().dialog_button_order == .confirm_then_cancel) 1 else 0;
+}
+
+/// Writes `[titlebar_height_px, leading_controls_inset_px, trailing_controls_inset_px, corner_radius_px, resize_border_px]`
+/// into `out_metrics[0..5]` for `(idiom_ordinal, surface_role_ordinal, scale_factor)`. Returns 0 on success, < 0 on error.
+pub export fn burin_platform_chrome_metrics(
+    idiom_ordinal: u8,
+    surface_role_ordinal: u8,
+    scale_factor: f32,
+    out_metrics: ?[*]f32,
+) i32 {
+    const dst = out_metrics orelse return -1;
+    const idiom = std.enums.fromInt(platform.PlatformIdiom, idiom_ordinal) orelse return -2;
+    const role = std.enums.fromInt(platform.DesktopSurfaceRole, surface_role_ordinal) orelse return -3;
+    const m = idiom.chromeMetrics(role, scale_factor);
+    dst[0] = m.titlebar_height_px;
+    dst[1] = m.leading_controls_inset_px;
+    dst[2] = m.trailing_controls_inset_px;
+    dst[3] = m.corner_radius_px;
+    dst[4] = m.resize_border_px;
+    return 0;
+}
+
+comptime {
+    std.debug.assert(platform.MOD_SHIFT == (1 << 0));
+    std.debug.assert(platform.MOD_CTRL == (1 << 1));
+    std.debug.assert(platform.MOD_ALT == (1 << 2));
+    std.debug.assert(platform.MOD_SUPER == (1 << 3));
+    std.debug.assert(@backingInt(platform.PlatformIdiom.macos_aqua) == 0);
+    std.debug.assert(@backingInt(platform.PlatformIdiom.windows_fluent) == 1);
+    std.debug.assert(@backingInt(platform.PlatformIdiom.linux_freedesktop) == 2);
+    std.debug.assert(@backingInt(platform.PlatformIdiom.web_dom) == 3);
+    std.debug.assert(@backingInt(platform.DesktopSurfaceRole.primary_window) == 0);
+    std.debug.assert(@backingInt(platform.DesktopSurfaceRole.inspector_utility) == 4);
+    std.debug.assert(@backingInt(platform.ShortcutKey.none) == 0);
+    std.debug.assert(@backingInt(platform.ShortcutKey.a) == 1);
+    std.debug.assert(@backingInt(platform.ShortcutKey.z) == 5);
+    std.debug.assert(@backingInt(platform.ShortcutKey.y) == 6);
+    std.debug.assert(@backingInt(platform.ShortcutKey.end) == 16);
+    std.debug.assert(@backingInt(platform.ShortcutAction.copy) == 0);
+    std.debug.assert(@backingInt(platform.ShortcutAction.undo) == 3);
+    std.debug.assert(@backingInt(platform.ShortcutAction.redo) == 4);
+    std.debug.assert(@backingInt(platform.ShortcutAction.toggle_inspector) == 20);
+}
+
+test "c abi platform idiom queries resolve macOS Aqua and Windows Fluent conventions" {
+    try std.testing.expect(burin_platform_native_idiom() <= 3);
+    // macOS Cmd+Z (mods=MOD_SUPER=8, key=z=5) -> undo (3)
+    try std.testing.expectEqual(@as(i32, 3), burin_platform_resolve_shortcut(0, 8, 5));
+    // Windows Ctrl+Y (mods=MOD_CTRL=2, key=y=6) -> redo (4)
+    try std.testing.expectEqual(@as(i32, 4), burin_platform_resolve_shortcut(1, 2, 6));
+    try std.testing.expectEqual(@as(i32, 0), burin_platform_dialog_confirm_first(0));
+    try std.testing.expectEqual(@as(i32, 1), burin_platform_dialog_confirm_first(1));
+
+    var metrics_1x: [5]f32 = @splat(0.0);
+    var metrics_2x: [5]f32 = @splat(0.0);
+    try std.testing.expectEqual(@as(i32, 0), burin_platform_chrome_metrics(0, 0, 1.0, &metrics_1x));
+    try std.testing.expectEqual(@as(i32, 0), burin_platform_chrome_metrics(0, 0, 2.0, &metrics_2x));
+    try std.testing.expect(metrics_2x[1] > metrics_2x[2]);
+    try std.testing.expectApproxEqAbs(metrics_1x[0] * 2.0, metrics_2x[0], 0.001);
+    try std.testing.expectApproxEqAbs(metrics_1x[1] * 2.0, metrics_2x[1], 0.001);
 }

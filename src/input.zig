@@ -218,7 +218,7 @@ pub const TextEdit = struct {
     /// Commits a finalized IME composition string (`WM_IME_COMPOSITION` / `GCS_RESULTSTR`)
     /// into the text buffer (replacing any active selection) and clears the preedit state.
     pub fn commitComposition(self: *TextEdit, result: []const u8) error{BufferFull}!void {
-        self.ime_comp_len = 0;
+        defer self.ime_comp_len = 0;
         try self.insert(result);
     }
 
@@ -258,7 +258,8 @@ pub const TextEdit = struct {
     }
 
     pub fn insert(self: *TextEdit, text: []const u8) error{BufferFull}!void {
-        const sel_len: usize = if (self.caret != self.anchor) blk: {
+        const had_selection = self.caret != self.anchor;
+        const sel_len: usize = if (had_selection) blk: {
             const b = self.selectionBounds();
             break :blk b.hi - b.lo;
         } else 0;
@@ -268,7 +269,10 @@ pub const TextEdit = struct {
         self.deleteSelectionRaw();
         self.preferred_x = null;
         self.caret_line = null;
-        if (text.len == 0) return;
+        if (text.len == 0) {
+            if (had_selection) self.pushSnapshot();
+            return;
+        }
 
         const n: u32 = @intCast(text.len);
         const tail_len = self.len - self.caret;
@@ -447,6 +451,138 @@ pub const TextEdit = struct {
         self.caret_line = null;
         self.caret = self.len;
         if (!extend_selection) self.anchor = self.len;
+    }
+
+    pub fn lineStartByte(self: *const TextEdit, pos: u32) u32 {
+        var i: u32 = @min(pos, self.len);
+        while (i > 0 and self.buf[i - 1] != '\n') : (i -= 1) {}
+        return i;
+    }
+
+    pub fn lineEndByte(self: *const TextEdit, pos: u32) u32 {
+        var i: u32 = @min(pos, self.len);
+        while (i < self.len and self.buf[i] != '\n') : (i += 1) {}
+        return i;
+    }
+
+    /// Moves the caret to the start of the current hard line (`Cmd+Left` on macOS, `Home` on Windows/Linux).
+    pub fn moveHardLineStart(self: *TextEdit, extend_selection: bool) void {
+        self.preferred_x = null;
+        self.caret_line = null;
+        const base = if (!extend_selection and self.hasSelection()) self.selectionBounds().lo else self.caret;
+        self.caret = self.lineStartByte(base);
+        if (!extend_selection) self.anchor = self.caret;
+    }
+
+    /// Moves the caret to the end of the current hard line (`Cmd+Right` on macOS, `End` on Windows/Linux).
+    pub fn moveHardLineEnd(self: *TextEdit, extend_selection: bool) void {
+        self.preferred_x = null;
+        self.caret_line = null;
+        const base = if (!extend_selection and self.hasSelection()) self.selectionBounds().hi else self.caret;
+        self.caret = self.lineEndByte(base);
+        if (!extend_selection) self.anchor = self.caret;
+    }
+
+    /// Deletes from the caret backward to the start of the current hard line (`Cmd+Backspace` on macOS),
+    /// or deletes the active selection if one exists.
+    pub fn deleteLineBackward(self: *TextEdit) void {
+        self.preferred_x = null;
+        self.caret_line = null;
+        if (self.hasSelection()) {
+            self.deleteSelection();
+            return;
+        }
+        const start = self.lineStartByte(self.caret);
+        if (start < self.caret) {
+            self.anchor = start;
+            self.deleteSelection();
+        }
+    }
+
+    pub fn prevWordBoundary(self: *const TextEdit, pos: u32) u32 {
+        var i: u32 = @min(pos, self.len);
+        while (i > 0) {
+            const p = self.prevCodepointBoundary(i);
+            if (isWordByte(self.buf[p])) break;
+            i = p;
+        }
+        while (i > 0) {
+            const p = self.prevCodepointBoundary(i);
+            if (!isWordByte(self.buf[p])) break;
+            i = p;
+        }
+        return i;
+    }
+
+    pub fn nextWordBoundary(self: *const TextEdit, pos: u32) u32 {
+        var i: u32 = @min(pos, self.len);
+        while (i < self.len and !isWordByte(self.buf[i])) {
+            i = self.nextCodepointBoundary(i);
+        }
+        while (i < self.len and isWordByte(self.buf[i])) {
+            i = self.nextCodepointBoundary(i);
+        }
+        return i;
+    }
+
+    /// Moves the caret one word to the left (`Opt+Left` on macOS, `Ctrl+Left` on Windows/Linux).
+    pub fn moveWordLeft(self: *TextEdit, extend_selection: bool) void {
+        self.preferred_x = null;
+        self.caret_line = null;
+        if (!extend_selection and self.hasSelection()) {
+            const b = self.selectionBounds();
+            self.caret = b.lo;
+            self.anchor = b.lo;
+            return;
+        }
+        self.caret = self.prevWordBoundary(self.caret);
+        if (!extend_selection) self.anchor = self.caret;
+    }
+
+    /// Moves the caret one word to the right (`Opt+Right` on macOS, `Ctrl+Right` on Windows/Linux).
+    pub fn moveWordRight(self: *TextEdit, extend_selection: bool) void {
+        self.preferred_x = null;
+        self.caret_line = null;
+        if (!extend_selection and self.hasSelection()) {
+            const b = self.selectionBounds();
+            self.caret = b.hi;
+            self.anchor = b.hi;
+            return;
+        }
+        self.caret = self.nextWordBoundary(self.caret);
+        if (!extend_selection) self.anchor = self.caret;
+    }
+
+    /// Deletes the word before the caret (`Opt+Backspace` on macOS, `Ctrl+Backspace` on Windows/Linux),
+    /// or deletes the active selection if one exists.
+    pub fn deleteWordBackward(self: *TextEdit) void {
+        self.preferred_x = null;
+        self.caret_line = null;
+        if (self.hasSelection()) {
+            self.deleteSelection();
+            return;
+        }
+        const target = self.prevWordBoundary(self.caret);
+        if (target < self.caret) {
+            self.anchor = target;
+            self.deleteSelection();
+        }
+    }
+
+    /// Deletes the word after the caret (`Opt+Delete` on macOS, `Ctrl+Delete` on Windows/Linux),
+    /// or deletes the active selection if one exists.
+    pub fn deleteWordForward(self: *TextEdit) void {
+        self.preferred_x = null;
+        self.caret_line = null;
+        if (self.hasSelection()) {
+            self.deleteSelection();
+            return;
+        }
+        const target = self.nextWordBoundary(self.caret);
+        if (target > self.caret) {
+            self.anchor = target;
+            self.deleteSelection();
+        }
     }
 
     /// Moves the caret vertically across soft-wrapped and hard lines (`delta_lines = -1` for Up, `+1` for Down),
@@ -766,4 +902,24 @@ test "text edit deleteForward handles UTF-8 codepoints and end-of-buffer cleanly
     ed.moveDocHome(false);
     ed.deleteForward();
     try std.testing.expectEqualStrings("ab", ed.slice());
+}
+
+test "text edit insert empty over selection pushes undo snapshot and commitComposition clears preedit on BufferFull" {
+    const gpa = std.testing.allocator;
+    const ed = try gpa.create(TextEdit);
+    defer gpa.destroy(ed);
+    ed.init();
+
+    try ed.insert("hello world");
+    ed.selectAll();
+    try ed.insert("");
+    try std.testing.expectEqualStrings("", ed.slice());
+    try std.testing.expect(ed.undo());
+    try std.testing.expectEqualStrings("hello world", ed.slice());
+
+    var filler: [MAX_TEXT_BYTES - 11]u8 = @splat('x');
+    try ed.insert(&filler);
+    try ed.setComposition("preedit");
+    try std.testing.expectError(error.BufferFull, ed.commitComposition("overflow"));
+    try std.testing.expectEqualStrings("", ed.compositionSlice());
 }

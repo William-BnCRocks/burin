@@ -55,6 +55,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     // Initialize 12x7 elastic spring-mass cloth mesh (84 nodes).
@@ -188,14 +189,14 @@ pub fn main(init: std.process.Init) !void {
 
         // Luminous orb halos behind the cloth.
         try ui.push(.{
-            .rect = .{ orb1_x, orb1_y, 210.0, 0.0 },
+            .rect = .{ orb1_x - 210.0, orb1_y - 210.0, 420.0, 420.0 },
             .fill_rgba = col(244, 114, 182, 85),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ orb2_x, orb2_y, 200.0, 0.0 },
+            .rect = .{ orb2_x - 200.0, orb2_y - 200.0, 400.0, 400.0 },
             .fill_rgba = col(34, 211, 238, 82),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // 1. Emit the 84-Node Elastic Spring-Cloth Mesh with Live Tension-Heatmap Colors!
@@ -213,7 +214,7 @@ pub fn main(init: std.process.Init) !void {
                         .rect = .{ a.x, a.y, b.x, b.y },
                         .radii = .{ 1.5 + std.math.clamp(strain, 0.0, 1.0) * 1.4, 0, 0, 0 },
                         .fill_rgba = .{ scol[0], scol[1], scol[2], 0.55 + std.math.clamp(strain, 0.0, 1.0) * 0.42 },
-                        .kind = @intFromEnum(Kind.segment),
+                        .kind = @backingInt(Kind.segment),
                     });
                 }
                 if (r + 1 < ROWS) {
@@ -225,7 +226,7 @@ pub fn main(init: std.process.Init) !void {
                         .rect = .{ a.x, a.y, b.x, b.y },
                         .radii = .{ 1.5 + std.math.clamp(strain, 0.0, 1.0) * 1.4, 0, 0, 0 },
                         .fill_rgba = .{ scol[0], scol[1], scol[2], 0.50 + std.math.clamp(strain, 0.0, 1.0) * 0.45 },
-                        .kind = @intFromEnum(Kind.segment),
+                        .kind = @backingInt(Kind.segment),
                     });
                 }
             }
@@ -272,7 +273,7 @@ pub fn main(init: std.process.Init) !void {
             .border_width = 1.4,
             .shadow_blur = 18.0,
             .shadow_offset_y = 6.0,
-            .kind = @intFromEnum(Kind.backdrop_blur),
+            .kind = @backingInt(Kind.backdrop_blur),
             .flags = Inst.FLAG_SPECULAR_RIM,
         });
         try ga.emitText(curr_buf, &ui.len, "KINETIC ENERGY + TENSION", 668, 400, 11, col(226, 232, 240, 255), null);
@@ -294,8 +295,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 64) {
             try cwd.writeFile(io, .{ .sub_path = "demo/fluid_physics_lab.png", .data = png_bytes });
-            var svg_buf: [131072]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/fluid_physics_lab.svg", .data = sw.buffered() });
         }

@@ -7,7 +7,8 @@
 //!    and WebGPU WGSL (`WEBGPU_UBER_WGSL`) instanced uber-quad shaders covering all 7 `instance.Kind` primitives,
 //! 3. Browser/OS native ergonomics bridge: smooth wheel scroll physics, stateful text editing,
 //!    clipboard copy/cut/paste, IME UTF-8 text commit, keyboard shortcuts, and hidden ARIA DOM mirror HTML,
-//! 4. Optional tiled CPU fallback rasterizer (`rasterizeTileRgba`).
+//! 4. Reusable `WasmDomBridge` helper wrapping `DomPatchRing` and 128-byte binary wire buffers for `BurinDomHost`,
+//! 5. Optional tiled CPU fallback rasterizer (`rasterizeTileRgba`).
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -18,9 +19,12 @@ const image_atlas_mod = @import("image_atlas.zig");
 const kit = @import("kit.zig");
 const hit_test = @import("hit_test.zig");
 const cpu_raster = @import("cpu_raster.zig");
+const shader_gen = @import("shader_gen.zig");
 const scroll_mod = @import("scroll.zig");
 const input_mod = @import("input.zig");
 const a11y_mod = @import("a11y.zig");
+const layout_mod = @import("layout.zig");
+const dom_patch = @import("etch_dom_patch.zig");
 
 pub const PointerButton = enum(u8) {
     left = 0,
@@ -46,6 +50,67 @@ pub const KEY_DOWN: u32 = 40;
 pub const KEY_DELETE: u32 = 46;
 pub const KEY_A: u32 = 65;
 pub const KEY_Z: u32 = 90;
+
+/// Maximum inline label bytes stored directly inside `protocol.Command.upsert_node` (7 bytes).
+/// For longer DOM text labels, input values, link `href`s, and History API routes (up to 92 UTF-8 bytes),
+/// emit `etch_dom_patch.DomPatch` records via `WasmDomBridge` (`MAX_DOM_PATCH_TEXT = 92`).
+pub const MAX_COMMAND_INLINE_LABEL: usize = 7;
+
+/// Maximum UTF-8 byte length carried in a single 128-byte `etch_dom_patch.DomPatch` record (`92` bytes).
+pub const MAX_DOM_PATCH_TEXT: usize = dom_patch.MAX_PATCH_TEXT;
+
+/// Outcome of `WasmDomBridge.pushRoute` / `replaceRoute`, distinguishing invalid route paths
+/// from routes retained across ring overflow compaction (`queued_with_resync`).
+pub const RouteEnqueueStatus = enum(u8) {
+    invalid_route = 0,
+    queued = 1,
+    queued_with_resync = 2,
+
+    pub fn isQueued(self: RouteEnqueueStatus) bool {
+        return self != .invalid_route;
+    }
+};
+
+fn trimIncompleteUtf8Tail(src: []const u8) []const u8 {
+    var end: usize = src.len;
+    while (end > 0) {
+        var lead: usize = end - 1;
+        var cont_steps: usize = 0;
+        while (lead > 0 and (src[lead] & 0xC0) == 0x80 and cont_steps < 3) : ({
+            lead -= 1;
+            cont_steps += 1;
+        }) {}
+        const b = src[lead];
+        if ((b & 0x80) == 0) {
+            return src[0..end];
+        }
+        const expected_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            end = lead;
+            continue;
+        };
+        const actual_len = end - lead;
+        if (actual_len < expected_len) {
+            return src[0..lead];
+        }
+        if (std.unicode.utf8Decode(src[lead .. lead + expected_len])) |_| {
+            return src[0..end];
+        } else |_| {
+            end = lead;
+            continue;
+        }
+    }
+    return src[0..0];
+}
+
+fn isBareResyncPatch(p: *const dom_patch.DomPatch) bool {
+    return p.op == @backingInt(dom_patch.PatchOp.resync) and
+        (p.flags & (dom_patch.DomPatch.FLAG_RESYNC_BEGIN | dom_patch.DomPatch.FLAG_RESYNC_END)) == 0;
+}
+
+fn isRoutePatch(p: *const dom_patch.DomPatch) bool {
+    return p.op == @backingInt(dom_patch.PatchOp.push_route) or
+        p.op == @backingInt(dom_patch.PatchOp.replace_route);
+}
 
 /// Zero-copy texture upload descriptor for WebGL2 `gl.texSubImage2D` / WebGPU `queue.writeTexture`.
 pub const AtlasTextureDescriptor = extern struct {
@@ -81,369 +146,382 @@ pub fn describeImageAtlas(ia: *const image_atlas_mod.ImageAtlas) AtlasTextureDes
 
 /// WebGL2 GLSL ES 3.00 instanced vertex shader consuming the 128-byte `Instance` layout
 /// (uploaded as 8 `vec4` per-instance attributes at locations 0..7 or fetched from an instance texture).
-pub const WEBGL2_UBER_VERTEX_GLSL: []const u8 =
-    \\#version 300 es
-    \\precision highp float;
-    \\layout(location = 0) in vec4 i_rect;        // x, y, w, h (or x0, y0, x1, y1 for segment)
-    \\layout(location = 1) in vec4 i_radii;       // r_tl, r_tr, r_br, r_bl (or atlas UVs for glyph/image)
-    \\layout(location = 2) in vec4 i_fill_rgba;
-    \\layout(location = 3) in vec4 i_border_rgba;
-    \\layout(location = 4) in vec4 i_shadow_rgba;
-    \\layout(location = 5) in vec4 i_clip_rect;
-    \\layout(location = 6) in vec4 i_params;      // border_w, shadow_blur, shadow_ox (or image corner_r), shadow_oy
-    \\layout(location = 7) in uvec4 i_meta;       // kind, flags, z_order, node_id
-    \\uniform vec2 u_viewport;                    // logical CSS viewport (width, height)
-    \\out vec2 v_logical_pos;
-    \\flat out vec4 v_rect;
-    \\flat out vec4 v_radii;
-    \\flat out vec4 v_fill_rgba;
-    \\flat out vec4 v_border_rgba;
-    \\flat out vec4 v_shadow_rgba;
-    \\flat out vec4 v_clip_rect;
-    \\flat out vec4 v_params;
-    \\flat out uint v_kind;
-    \\flat out uint v_flags;
-    \\void main() {
-    \\    vec2 corners[6] = vec2[6](
-    \\        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
-    \\        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
-    \\    );
-    \\    vec2 uv = corners[gl_VertexID % 6];
-    \\    float pad = (i_meta.x == 0u) ? (i_params.y * 2.5 + 2.0) : 2.0;
-    \\    vec2 box_min = (i_meta.x == 4u) ? (min(i_rect.xy, i_rect.zw) - vec2(i_params.x + pad))
-    \\                 : (i_meta.x == 5u) ? (i_rect.xy - vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + pad))
-    \\                 : (i_rect.xy - vec2(pad));
-    \\    vec2 box_max = (i_meta.x == 4u) ? (max(i_rect.xy, i_rect.zw) + vec2(i_params.x + pad))
-    \\                 : (i_meta.x == 5u) ? (i_rect.xy + vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + pad))
-    \\                 : (i_rect.xy + i_rect.zw + vec2(pad));
-    \\    vec2 p = mix(box_min, box_max, uv);
-    \\    vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
-    \\    gl_Position = vec4(ndc, 0.0, 1.0);
-    \\    v_logical_pos = p;
-    \\    v_rect = i_rect;
-    \\    v_radii = i_radii;
-    \\    v_fill_rgba = i_fill_rgba;
-    \\    v_border_rgba = i_border_rgba;
-    \\    v_shadow_rgba = i_shadow_rgba;
-    \\    v_clip_rect = i_clip_rect;
-    \\    v_params = i_params;
-    \\    v_kind = i_meta.x;
-    \\    v_flags = i_meta.y;
-    \\}
-;
+pub const WEBGL2_UBER_VERTEX_GLSL: []const u8 = shader_gen.comptimeEmit(.webgl2_vertex);
 
-/// WebGL2 GLSL ES 3.00 fragment shader evaluating analytic SDF rounded rects, R8 glyphs,
-/// frosted-glass surfaces, radial glows, capsule line segments, radial arcs, and rounded RGBA8 images.
-pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 =
-    \\#version 300 es
-    \\precision highp float;
-    \\in vec2 v_logical_pos;
-    \\flat in vec4 v_rect;
-    \\flat in vec4 v_radii;
-    \\flat in vec4 v_fill_rgba;
-    \\flat in vec4 v_border_rgba;
-    \\flat in vec4 v_shadow_rgba;
-    \\flat in vec4 v_clip_rect;
-    \\flat in vec4 v_params;
-    \\flat in uint v_kind;
-    \\flat in uint v_flags;
-    \\uniform sampler2D u_glyph_atlas;
-    \\uniform sampler2D u_image_atlas;
-    \\uniform vec2 u_glyph_atlas_size;
-    \\uniform vec2 u_image_atlas_size;
-    \\out vec4 fragColor;
-    \\float sdRoundedBox(vec2 p, vec2 b, float r) {
-    \\    vec2 q = abs(p) - b + r;
-    \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-    \\}
-    \\float sdSegment(vec2 p, vec2 a, vec2 b) {
-    \\    vec2 pa = p - a, ba = b - a;
-    \\    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
-    \\    return length(pa - ba * h);
-    \\}
-    \\void main() {
-    \\    if ((v_flags & 1u) != 0u) {
-    \\        if (v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||
-    \\            v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {
-    \\            discard;
-    \\        }
-    \\    }
-    \\    if (v_kind == 1u) {
-    \\        vec2 t = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4));
-    \\        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;
-    \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / u_glyph_atlas_size;
-    \\        float cov = texture(u_glyph_atlas, uv).r;
-    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
-    \\    } else if (v_kind == 2u) {
-    \\        vec2 half_ext = v_rect.zw * 0.5;
-    \\        vec2 center = v_rect.xy + half_ext;
-    \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
-    \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
-    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
-    \\        if (cov <= 0.001) discard;
-    \\        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);
-    \\        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);
-    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
-    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
-    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
-    \\            col = mix(col, v_border_rgba, ring);
-    \\        }
-    \\        fragColor = vec4(col.rgb, col.a * cov);
-    \\    } else if (v_kind == 3u) {
-    \\        vec2 half_ext = max(v_rect.zw * 0.5, vec2(1.0));
-    \\        vec2 center = v_rect.xy + half_ext;
-    \\        float d = length((v_logical_pos - center) / half_ext);
-    \\        float t = clamp(1.0 - d, 0.0, 1.0);
-    \\        float falloff = t * t * (3.0 - 2.0 * t);
-    \\        if (falloff <= 0.001) discard;
-    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
-    \\    } else if (v_kind == 5u) {
-    \\        float sweep = clamp(v_radii.y, 0.0, 6.2831853);
-    \\        if (sweep <= 1e-4) discard;
-    \\        vec2 d = v_logical_pos - v_rect.xy;
-    \\        float radius = v_rect.z;
-    \\        float half_t = max(0.5, v_rect.w * 0.5);
-    \\        float rel = mod(atan(d.y, d.x) - v_radii.x, 6.2831853);
-    \\        float arc_d = abs(length(d) - radius);
-    \\        if (rel > sweep) {
-    \\            vec2 c0 = vec2(cos(v_radii.x), sin(v_radii.x)) * radius;
-    \\            float end_a = v_radii.x + sweep;
-    \\            vec2 c1 = vec2(cos(end_a), sin(end_a)) * radius;
-    \\            arc_d = min(length(d - c0), length(d - c1));
-    \\        }
-    \\        float cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
-    \\        float glow = v_radii.z;
-    \\        float glow_a = 0.0;
-    \\        if (glow > 0.1 && v_shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
-    \\            float gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
-    \\            glow_a = v_shadow_rgba.a * gt * gt;
-    \\        }
-    \\        float stroke_a = v_fill_rgba.a * cov;
-    \\        float out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
-    \\        if (out_a <= 0.001) discard;
-    \\        vec3 out_rgb = (v_fill_rgba.rgb * stroke_a + v_shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
-    \\        fragColor = vec4(out_rgb, out_a);
-    \\    } else if (v_kind == 6u) {
-    \\        vec2 half_ext = v_rect.zw * 0.5;
-    \\        vec2 center = v_rect.xy + half_ext;
-    \\        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));
-    \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
-    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
-    \\        if (cov <= 0.001) discard;
-    \\        vec2 t = clamp((v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1e-4)), 0.0, 1.0);
-    \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / u_image_atlas_size;
-    \\        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;
-    \\        if (v_params.x > 0.01 && v_border_rgba.a > 0.01) {
-    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
-    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
-    \\            float ba = clamp(v_border_rgba.a * ring, 0.0, 1.0);
-    \\            float out_a = ba + tex.a * (1.0 - ba);
-    \\            vec3 out_rgb = (v_border_rgba.rgb * ba + tex.rgb * tex.a * (1.0 - ba)) / max(out_a, 1e-4);
-    \\            tex = vec4(out_rgb, out_a);
-    \\        }
-    \\        fragColor = vec4(tex.rgb, tex.a * cov);
-    \\    } else if (v_kind == 4u) {
-    \\        float r = max(0.5, v_params.x * 0.5);
-    \\        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);
-    \\        float cov = clamp(0.5 + (r - d), 0.0, 1.0);
-    \\        if (cov <= 0.001) discard;
-    \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);
-    \\    } else {
-    \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
-    \\        vec2 half_ext = v_rect.zw * 0.5;
-    \\        vec2 center = v_rect.xy + half_ext;
-    \\        float r = min(v_radii.x, min(half_ext.x, half_ext.y));
-    \\        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);
-    \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
-    \\        if (cov <= 0.001) discard;
-    \\        vec4 col = v_fill_rgba;
-    \\        bool is_grad = (v_flags & 2u) != 0u;
-    \\        if (is_grad) {
-    \\            vec2 uv = (v_logical_pos - v_rect.xy) / max(v_rect.zw, vec2(1.0));
-    \\            float ang = v_params.z;
-    \\            float gt = clamp((uv.x - 0.5) * cos(ang) + (uv.y - 0.5) * sin(ang) + 0.5, 0.0, 1.0);
-    \\            col = mix(v_fill_rgba, v_border_rgba, gt);
-    \\        }
-    \\        if (!is_grad && v_params.x > 0.01 && v_border_rgba.a > 0.01) {
-    \\            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);
-    \\            float ring = max(0.0, cov - inner) / max(cov, 1e-4);
-    \\            col = mix(col, v_border_rgba, ring);
-    \\        }
-    \\        fragColor = vec4(col.rgb, col.a * cov);
-    \\    }
-    \\}
-;
+/// WebGL2 GLSL ES 3.00 fragment shader generated from `src/shader_gen.zig`.
+pub const WEBGL2_UBER_FRAGMENT_GLSL: []const u8 = shader_gen.comptimeEmit(.webgl2_fragment);
 
-/// WebGPU WGSL instanced shader consuming a storage buffer of 128-byte `Instance` records (`array<Instance>`).
-pub const WEBGPU_UBER_WGSL: []const u8 =
-    \\struct Instance {
-    \\    rect: vec4<f32>,
-    \\    radii: vec4<f32>,
-    \\    fill_rgba: vec4<f32>,
-    \\    border_rgba: vec4<f32>,
-    \\    shadow_rgba: vec4<f32>,
-    \\    clip_rect: vec4<f32>,
-    \\    params: vec4<f32>,
-    \\    meta_packed: vec4<u32>,
-    \\};
-    \\struct VsOut {
-    \\    @builtin(position) clip_pos: vec4<f32>,
-    \\    @location(0) pixel_pos: vec2<f32>,
-    \\    @location(1) @interpolate(flat) iid: u32,
-    \\};
-    \\@group(0) @binding(0) var<uniform> u_viewport: vec4<f32>;
-    \\@group(0) @binding(1) var<storage, read> instances: array<Instance>;
-    \\@group(0) @binding(2) var glyph_tex: texture_2d<f32>;
-    \\@group(0) @binding(3) var image_tex: texture_2d<f32>;
-    \\@group(0) @binding(4) var linear_samp: sampler;
-    \\const KIND_RECT: u32 = 0u;
-    \\const KIND_GLYPH: u32 = 1u;
-    \\const KIND_BACKDROP: u32 = 2u;
-    \\const KIND_GLOW: u32 = 3u;
-    \\const KIND_SEGMENT: u32 = 4u;
-    \\const KIND_ARC: u32 = 5u;
-    \\const KIND_IMAGE: u32 = 6u;
-    \\fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
-    \\    let q = abs(p) - b + vec2<f32>(r, r);
-    \\    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
-    \\}
-    \\fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
-    \\    let pa = p - a;
-    \\    let ba = b - a;
-    \\    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
-    \\    return length(pa - ba * h);
-    \\}
-    \\@vertex
-    \\fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> VsOut {
-    \\    let inst = instances[iid];
-    \\    let kind = inst.meta_packed.x;
-    \\    let pad = inst.params.y * 2.5 + max(abs(inst.params.z), abs(inst.params.w)) + 2.0;
-    \\    var min_p = inst.rect.xy - vec2<f32>(pad, pad);
-    \\    var max_p = inst.rect.xy + inst.rect.zw + vec2<f32>(pad, pad);
-    \\    if (kind == KIND_SEGMENT) {
-    \\        let sp = inst.params.x * 0.5 + inst.params.y + 2.0;
-    \\        min_p = min(inst.rect.xy, inst.rect.zw) - vec2<f32>(sp, sp);
-    \\        max_p = max(inst.rect.xy, inst.rect.zw) + vec2<f32>(sp, sp);
-    \\    } else if (kind == KIND_ARC) {
-    \\        let ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
-    \\        min_p = inst.rect.xy - vec2<f32>(ap, ap);
-    \\        max_p = inst.rect.xy + vec2<f32>(ap, ap);
-    \\    }
-    \\    let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
-    \\    let px = mix(min_p, max_p, corner);
-    \\    let ndc = vec2<f32>((px.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (px.y / u_viewport.y) * 2.0);
-    \\    var out: VsOut;
-    \\    out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
-    \\    out.pixel_pos = px;
-    \\    out.iid = iid;
-    \\    return out;
-    \\}
-    \\@fragment
-    \\fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    \\    let inst = instances[in.iid];
-    \\    let kind = inst.meta_packed.x;
-    \\    let flags = inst.meta_packed.y;
-    \\    if ((flags & 1u) != 0u) {
-    \\        let c0 = inst.clip_rect.xy;
-    \\        let c1 = c0 + inst.clip_rect.zw;
-    \\        if (in.pixel_pos.x < c0.x || in.pixel_pos.y < c0.y || in.pixel_pos.x > c1.x || in.pixel_pos.y > c1.y) {
-    \\            discard;
-    \\        }
-    \\    }
-    \\    if (kind == KIND_GLYPH) {
-    \\        let raw_t = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1e-4));
-    \\        if (raw_t.x < 0.0 || raw_t.y < 0.0 || raw_t.x > 1.0 || raw_t.y > 1.0) { discard; }
-    \\        let uv = mix(inst.radii.xy, inst.radii.zw, raw_t) / max(vec2<f32>(textureDimensions(glyph_tex)), vec2<f32>(1.0));
-    \\        let cov = textureSampleLevel(glyph_tex, linear_samp, uv, 0.0).r;
-    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
-    \\    }
-    \\    if (kind == KIND_IMAGE) {
-    \\        let half_ext = inst.rect.zw * 0.5;
-    \\        let center = inst.rect.xy + half_ext;
-    \\        let r = clamp(inst.params.z, 0.0, min(half_ext.x, half_ext.y));
-    \\        let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
-    \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
-    \\        if (cov <= 0.001) { discard; }
-    \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
-    \\        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0), vec2<f32>(1.0));
-    \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(vec2<f32>(textureDimensions(image_tex)), vec2<f32>(1.0));
-    \\        var col = textureSampleLevel(image_tex, linear_samp, uv, 0.0) * inst.fill_rgba;
-    \\        if (inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
-    \\            let inner = clamp(0.5 - (sd + inst.params.x), 0.0, 1.0);
-    \\            let ring = max(0.0, cov - inner) / max(cov, 1e-4);
-    \\            let ba = clamp(inst.border_rgba.a * ring, 0.0, 1.0);
-    \\            let out_a = ba + col.a * (1.0 - ba);
-    \\            let out_rgb = (inst.border_rgba.rgb * ba + col.rgb * col.a * (1.0 - ba)) / max(out_a, 1e-4);
-    \\            col = vec4<f32>(out_rgb, out_a);
-    \\        }
-    \\        return vec4<f32>(col.rgb, col.a * cov);
-    \\    }
-    \\    if (kind == KIND_GLOW) {
-    \\        let half_ext = max(inst.rect.zw * 0.5, vec2<f32>(1.0));
-    \\        let center = inst.rect.xy + half_ext;
-    \\        let d = length((in.pixel_pos - center) / half_ext);
-    \\        let t = clamp(1.0 - d, 0.0, 1.0);
-    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * t * t * (3.0 - 2.0 * t));
-    \\    }
-    \\    if (kind == KIND_SEGMENT) {
-    \\        let r = max(0.5, inst.params.x * 0.5);
-    \\        let cov = clamp(0.5 + (r - sd_segment(in.pixel_pos, inst.rect.xy, inst.rect.zw)), 0.0, 1.0);
-    \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * cov);
-    \\    }
-    \\    if (kind == KIND_ARC) {
-    \\        let sweep = clamp(inst.radii.y, 0.0, 6.2831853);
-    \\        if (sweep <= 1e-4) { discard; }
-    \\        let d = in.pixel_pos - inst.rect.xy;
-    \\        let radius = inst.rect.z;
-    \\        let half_t = max(0.5, inst.rect.w * 0.5);
-    \\        let raw_rel = atan2(d.y, d.x) - inst.radii.x;
-    \\        let rel = raw_rel - floor(raw_rel / 6.2831853) * 6.2831853;
-    \\        var arc_d = abs(length(d) - radius);
-    \\        if (rel > sweep) {
-    \\            let c0 = vec2<f32>(cos(inst.radii.x), sin(inst.radii.x)) * radius;
-    \\            let end_a = inst.radii.x + sweep;
-    \\            let c1 = vec2<f32>(cos(end_a), sin(end_a)) * radius;
-    \\            arc_d = min(length(d - c0), length(d - c1));
-    \\        }
-    \\        let cov = clamp(0.5 - (arc_d - half_t), 0.0, 1.0);
-    \\        let glow = inst.radii.z;
-    \\        var glow_a: f32 = 0.0;
-    \\        if (glow > 0.1 && inst.shadow_rgba.a > 0.001 && arc_d < half_t + glow) {
-    \\            let gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);
-    \\            glow_a = inst.shadow_rgba.a * gt * gt;
-    \\        }
-    \\        let stroke_a = inst.fill_rgba.a * cov;
-    \\        let out_a = clamp(stroke_a + glow_a * (1.0 - stroke_a), 0.0, 1.0);
-    \\        if (out_a <= 0.001) { discard; }
-    \\        let out_rgb = (inst.fill_rgba.rgb * stroke_a + inst.shadow_rgba.rgb * glow_a * (1.0 - stroke_a)) / max(out_a, 1e-4);
-    \\        return vec4<f32>(out_rgb, out_a);
-    \\    }
-    \\    if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
-    \\    let half_ext = inst.rect.zw * 0.5;
-    \\    let center = inst.rect.xy + half_ext;
-    \\    let r = min(inst.radii.x, min(half_ext.x, half_ext.y));
-    \\    let sd = sd_rounded_box(in.pixel_pos - center, half_ext, r);
-    \\    let cov = clamp(0.5 - sd, 0.0, 1.0);
-    \\    if (cov <= 0.001) { discard; }
-    \\    var col = inst.fill_rgba;
-    \\    let is_grad = (flags & 2u) != 0u;
-    \\    if (kind == KIND_BACKDROP) {
-    \\        let ty = clamp((in.pixel_pos.y - inst.rect.y) / max(inst.rect.w, 1.0), 0.0, 1.0);
-    \\        col = mix(inst.fill_rgba, vec4<f32>(inst.fill_rgba.rgb * 0.92 + inst.shadow_rgba.rgb * 0.08, inst.fill_rgba.a), ty);
-    \\    } else if (is_grad) {
-    \\        let uv = (in.pixel_pos - inst.rect.xy) / max(inst.rect.zw, vec2<f32>(1.0));
-    \\        let ang = inst.params.z;
-    \\        let gt = clamp((uv.x - 0.5) * cos(ang) + (uv.y - 0.5) * sin(ang) + 0.5, 0.0, 1.0);
-    \\        col = mix(inst.fill_rgba, inst.border_rgba, gt);
-    \\    }
-    \\    if ((!is_grad || kind == KIND_BACKDROP) && inst.params.x > 0.01 && inst.border_rgba.a > 0.01) {
-    \\        let inner = clamp(0.5 - (sd + inst.params.x), 0.0, 1.0);
-    \\        let ring = max(0.0, cov - inner) / max(cov, 1e-4);
-    \\        col = mix(col, inst.border_rgba, ring);
-    \\    }
-    \\    return vec4<f32>(col.rgb, col.a * cov);
-    \\}
-;
+/// WebGPU WGSL instanced shader generated from `src/shader_gen.zig`.
+pub const WEBGPU_UBER_WGSL: []const u8 = shader_gen.comptimeEmit(.webgpu_wgsl);
+
+/// Reusable zero-heap DOM patch bridge for downstream `wasm32-freestanding` applications
+/// driving `BurinDomHost` (`hosts/web/burin_dom.mjs`).
+///
+/// ### Wire text capacity guide (`protocol.Command` vs `DomPatch`)
+/// - `protocol.Command.upsert_node` packs layout geometry, colors, and style flags into 112 payload bytes,
+///   leaving a 7-byte inline `label` field (`MAX_COMMAND_INLINE_LABEL = 7`) for short tags/IDs.
+/// - `etch_dom_patch.DomPatch` dedicates 92 bytes (`MAX_DOM_PATCH_TEXT = 92`) to UTF-8 text payloads
+///   (truncating safely on UTF-8 code-point boundaries via `etch_dom_patch.utf8SafePrefix`).
+/// - Downstream WASM apps with longer button/heading/tab labels, input values, or routes can push
+///   92-byte UTF-8 `DomPatch` records directly through `WasmDomBridge` (or drain an `EtchCompositor`'s
+///   `dom_patches` ring via `drainFromRing` and follow up with `setText` for full labels).
+pub fn WasmDomBridge(comptime patch_capacity: usize) type {
+    comptime {
+        assert(patch_capacity >= 8 and patch_capacity <= 4096);
+    }
+
+    return struct {
+        const Self = @This();
+
+        patches: dom_patch.DomPatchRing(patch_capacity) = .{},
+        wire_buf: [patch_capacity * @sizeOf(dom_patch.DomPatch)]u8 align(128) = @splat(0),
+        last_drained_bytes: u32 = 0,
+        last_drain_needs_resync: bool = false,
+        resume_local_first: bool = false,
+        input_scratch: [dom_patch.MAX_PATCH_TEXT]u8 = @splat(0),
+
+        pub fn reset(self: *Self) void {
+            self.patches.clear();
+            self.last_drained_bytes = 0;
+            self.last_drain_needs_resync = false;
+            self.resume_local_first = false;
+        }
+
+        /// Pointer to the contiguous 128-byte-aligned patch buffer in WASM linear memory.
+        pub fn patchBufPtr(self: *const Self) [*]align(128) const u8 {
+            return &self.wire_buf;
+        }
+
+        /// Capacity in bytes of the contiguous patch buffer (`patch_capacity * 128`).
+        pub fn patchBufCap(self: *const Self) u32 {
+            return @intCast(self.wire_buf.len);
+        }
+
+        /// Byte length written by the most recent `drain()` or `drainFromRing()` call.
+        pub fn lastDrainedByteLen(self: *const Self) u32 {
+            return self.last_drained_bytes;
+        }
+
+        /// Returns `true` if the most recent `drain()` or `drainFromRing()` batch ended on a bare
+        /// `OP_RESYNC` marker or encountered an overflowed ring requiring host resynchronization.
+        pub fn lastDrainNeedsResync(self: *const Self) bool {
+            return self.last_drain_needs_resync;
+        }
+
+        /// Returns `true` when additional local patches remain queued in `self.patches`.
+        pub fn hasLocalPending(self: *const Self) bool {
+            return self.patches.len() > 0;
+        }
+
+        /// Returns `true` when either `external_ring` or `self.patches` still has queued patches.
+        pub fn hasPendingPatches(self: *const Self, external_ring: anytype) bool {
+            return external_ring.len() > 0 or self.patches.len() > 0;
+        }
+
+        /// Slice of the wire buffer populated by the most recent `drain()` or `drainFromRing()` call.
+        pub fn drainedSlice(self: *const Self) []const u8 {
+            return self.wire_buf[0..self.last_drained_bytes];
+        }
+
+        /// Mutable 92-byte scratch buffer pointer in WASM linear memory so JS hosts can copy
+        /// input values or route strings before invoking a WASM handler.
+        pub fn inputScratchPtr(self: *Self) [*]u8 {
+            return &self.input_scratch;
+        }
+
+        pub fn inputScratchCap(self: *const Self) u32 {
+            return @intCast(self.input_scratch.len);
+        }
+
+        /// Returns the valid UTF-8 prefix of `self.input_scratch[0..@min(byte_len, 92)]`,
+        /// trimming any incomplete trailing multi-byte UTF-8 sequence while keeping a complete
+        /// 92-byte UTF-8 string intact.
+        pub fn inputScratchSlice(self: *const Self, byte_len: u32) []const u8 {
+            const n: usize = @min(@as(usize, byte_len), self.input_scratch.len);
+            const prefix = dom_patch.utf8SafePrefix(self.input_scratch[0..n], self.input_scratch.len);
+            return trimIncompleteUtf8Tail(prefix);
+        }
+
+        pub fn push(self: *Self, patch: dom_patch.DomPatch) bool {
+            return self.patches.push(patch);
+        }
+
+        pub fn insertNode(
+            self: *Self,
+            node_id: u32,
+            parent_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            flags: u8,
+            rect: [4]f32,
+            text: []const u8,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .insert_node,
+                node_id,
+                parent_id,
+                surface_id,
+                @backingInt(role),
+                flags,
+                rect,
+                text,
+            ));
+        }
+
+        pub fn setText(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            text: []const u8,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_text,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                0,
+                .{ 0, 0, 0, 0 },
+                text,
+            ));
+        }
+
+        pub fn setChecked(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            checked: bool,
+        ) bool {
+            const flags: u8 = if (checked) dom_patch.DomPatch.FLAG_CHECKED else 0;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_checked,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                flags,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn setFocus(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+        ) bool {
+            const flags: u8 = if (node_id != 0) dom_patch.DomPatch.FLAG_FOCUSED else 0;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_focus,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                flags,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn setRect(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            role: layout_mod.Role,
+            rect: [4]f32,
+        ) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_rect,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(role),
+                0,
+                rect,
+                "",
+            ));
+        }
+
+        pub fn setHref(
+            self: *Self,
+            node_id: u32,
+            surface_id: u32,
+            href: []const u8,
+        ) bool {
+            if (!dom_patch.isSafeUrl(href)) return false;
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .set_href,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(layout_mod.Role.link),
+                0,
+                .{ 0, 0, 0, 0 },
+                href,
+            ));
+        }
+
+        pub fn pushRoute(self: *Self, surface_id: u32, route_path: []const u8) RouteEnqueueStatus {
+            if (!dom_patch.isSafeUrl(route_path) or route_path[0] != '/') return .invalid_route;
+            const ok = self.patches.push(dom_patch.DomPatch.initText(
+                .push_route,
+                0,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                route_path,
+            ));
+            return if (ok) .queued else .queued_with_resync;
+        }
+
+        pub fn replaceRoute(self: *Self, surface_id: u32, route_path: []const u8) RouteEnqueueStatus {
+            if (!dom_patch.isSafeUrl(route_path) or route_path[0] != '/') return .invalid_route;
+            const ok = self.patches.push(dom_patch.DomPatch.initText(
+                .replace_route,
+                0,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                route_path,
+            ));
+            return if (ok) .queued else .queued_with_resync;
+        }
+
+        /// Emits `OP_MOUNT_ISLAND` to register an existing `<canvas>` DOM element (already inserted
+        /// or server-rendered for `node_id`) with `BurinDomHost`'s island `ResizeObserver`.
+        pub fn mountIsland(self: *Self, node_id: u32, surface_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .mount_island,
+                node_id,
+                0,
+                surface_id,
+                @backingInt(layout_mod.Role.canvas_island),
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn removeNode(self: *Self, node_id: u32, surface_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .remove_node,
+                node_id,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        pub fn removeSurface(self: *Self, surface_id: u32, root_node_id: u32) bool {
+            return self.patches.push(dom_patch.DomPatch.initText(
+                .remove_surface,
+                root_node_id,
+                0,
+                surface_id,
+                0,
+                0,
+                .{ 0, 0, 0, 0 },
+                "",
+            ));
+        }
+
+        fn drainRingStopAtBareResync(ring: anytype, out_buf: []u8, preserve_overflow: bool) struct {
+            written: usize,
+            hit_bare_resync: bool,
+        } {
+            const was_overflowed = ring.overflowed;
+            var written: usize = 0;
+            var hit_bare_resync = false;
+            while (written + 128 <= out_buf.len) {
+                if (hit_bare_resync) {
+                    if (ring.count == 0) break;
+                    const next_p = &ring.items[ring.head];
+                    if (!isRoutePatch(next_p)) break;
+                }
+                const p = ring.pop() orelse break;
+                @memcpy(out_buf[written .. written + 128], p.asBytes());
+                written += 128;
+                if (isBareResyncPatch(&p)) {
+                    hit_bare_resync = true;
+                }
+            }
+            if (preserve_overflow and was_overflowed) {
+                ring.overflowed = true;
+            } else if (!hit_bare_resync and ring.len() == 0) {
+                ring.overflowed = false;
+            }
+            return .{
+                .written = written,
+                .hit_bare_resync = hit_bare_resync,
+            };
+        }
+
+        /// Drains queued patches into `self.wire_buf` and returns the byte count (a multiple of 128).
+        /// Stops the batch after a bare `OP_RESYNC` marker (plus any preserved route patches immediately
+        /// following it) so subsequent DOM mutations wait for the next `drain()` call after resync.
+        pub fn drain(self: *Self) u32 {
+            const res = drainRingStopAtBareResync(&self.patches, &self.wire_buf, false);
+            self.last_drained_bytes = @intCast(res.written);
+            self.last_drain_needs_resync = res.hit_bare_resync;
+            self.resume_local_first = self.patches.len() > 0;
+            return self.last_drained_bytes;
+        }
+
+        /// Drains an external `DomPatchRing` (such as `comp.dom_patches`) followed by any locally
+        /// queued patches in `self.patches` into `self.wire_buf`, returning the total byte count.
+        ///
+        /// - Preserves `external_ring.overflowed` and stops the batch when `external_ring` emits a bare
+        ///   `OP_RESYNC` marker (leaving queued local patches intact for delivery after resync).
+        /// - If a prior `drainFromRing` left older local patches pending in `self.patches` after filling
+        ///   `self.wire_buf`, drains those older local patches before newer patches from `external_ring`.
+        pub fn drainFromRing(self: *Self, external_ring: anytype) u32 {
+            comptime {
+                assert(patch_capacity * 128 >= @sizeOf(@TypeOf(external_ring.items)));
+            }
+            var written: usize = 0;
+            var hit_bare_resync = false;
+            const ext_was_overflowed = external_ring.overflowed;
+
+            if (self.resume_local_first and self.patches.len() > 0) {
+                const local_first = drainRingStopAtBareResync(&self.patches, &self.wire_buf, false);
+                written += local_first.written;
+                hit_bare_resync = local_first.hit_bare_resync;
+                self.resume_local_first = self.patches.len() > 0;
+            }
+
+            if (!hit_bare_resync and written < self.wire_buf.len and external_ring.len() > 0) {
+                const ext_res = drainRingStopAtBareResync(external_ring, self.wire_buf[written..], true);
+                written += ext_res.written;
+                if (ext_res.hit_bare_resync or ext_was_overflowed) {
+                    hit_bare_resync = true;
+                }
+            }
+
+            if (!hit_bare_resync and written < self.wire_buf.len and self.patches.len() > 0) {
+                const local_tail = drainRingStopAtBareResync(&self.patches, self.wire_buf[written..], false);
+                written += local_tail.written;
+                if (local_tail.hit_bare_resync) {
+                    hit_bare_resync = true;
+                }
+                self.resume_local_first = self.patches.len() > 0;
+            }
+
+            self.last_drained_bytes = @intCast(written);
+            self.last_drain_needs_resync = hit_bare_resync or ext_was_overflowed;
+            return self.last_drained_bytes;
+        }
+    };
+}
 
 /// Parameterized zero-heap WebAssembly bridge holding the frame's `Instance[]` command stream,
 /// viewport/HiDPI state, pointer/keyboard input state, smooth scroll physics, stateful text editor
@@ -774,7 +852,7 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
                 var shifted = cpu_raster.scaleInstanceForFb(&inst, self.scale_factor);
                 const k = std.enums.fromInt(instance.Kind, shifted.kind) orelse continue;
                 switch (k) {
-                    .rect, .glyph, .backdrop_blur, .glow, .image => {
+                    .rect, .glyph, .backdrop_blur, .glow, .image, .bezier_glyph => {
                         shifted.rect[0] -= tx_f;
                         shifted.rect[1] -= ty_f;
                         const pad = shifted.shadow_blur * 2.5 + @max(@abs(shifted.shadow_offset_x), @abs(shifted.shadow_offset_y)) + shifted.border_width + 4.0;
@@ -923,6 +1001,87 @@ test "wasm_bridge rejects non-finite scroll inputs, keeps onKey state-only, supp
     try std.testing.expect(std.mem.indexOf(u8, WEBGPU_UBER_WGSL, "textureSampleLevel(") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_VERTEX_GLSL, "flat out vec4 v_shadow_rgba;") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEBGL2_UBER_FRAGMENT_GLSL, "flat in vec4 v_shadow_rgba;") != null);
+}
+
+test "WasmDomBridge encodes 92-byte UTF-8 DomPatch records, aligns wire_buf to 128 bytes, trims incomplete UTF-8 tails, and preserves updates across resync" {
+    var dom_bridge: WasmDomBridge(16) = .{};
+    dom_bridge.reset();
+    try std.testing.expectEqual(@as(usize, 7), MAX_COMMAND_INLINE_LABEL);
+    try std.testing.expectEqual(@as(usize, 92), MAX_DOM_PATCH_TEXT);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(dom_bridge.patchBufPtr()) % 128);
+
+    const long_label = "Telemetry & Waveform Studio — 120fps WebGL2 Island";
+    try std.testing.expect(long_label.len > MAX_COMMAND_INLINE_LABEL);
+    try std.testing.expect(dom_bridge.insertNode(
+        10,
+        0,
+        1,
+        .heading,
+        0,
+        .{ 16.0, 16.0, 480.0, 36.0 },
+        long_label,
+    ));
+    try std.testing.expect(dom_bridge.setChecked(11, 1, .switch_ctrl, true));
+    try std.testing.expect(dom_bridge.setHref(12, 1, "/telemetry"));
+    try std.testing.expectEqual(RouteEnqueueStatus.queued, dom_bridge.pushRoute(1, "/telemetry"));
+    try std.testing.expectEqual(RouteEnqueueStatus.invalid_route, dom_bridge.pushRoute(1, "javascript:alert(1)"));
+    try std.testing.expect(!dom_bridge.setHref(12, 1, "javascript:alert(1)"));
+
+    const drained_bytes = dom_bridge.drain();
+    try std.testing.expectEqual(@as(u32, 4 * 128), drained_bytes);
+    try std.testing.expectEqual(@as(usize, 4 * 128), dom_bridge.drainedSlice().len);
+    try std.testing.expect(!dom_bridge.lastDrainNeedsResync());
+
+    const first_patch: *const dom_patch.DomPatch = @ptrCast(dom_bridge.patchBufPtr());
+    try std.testing.expectEqual(dom_patch.DOM_PATCH_WIRE_MAGIC, first_patch.magic);
+    try std.testing.expectEqualStrings(long_label, first_patch.textSlice());
+
+    // Complete 92-byte UTF-8 input ending with 3-byte '€' (0xE2 0x82 0xAC) at bytes 89..92 remains 92 bytes.
+    @memset(dom_bridge.inputScratchPtr()[0..89], 'a');
+    dom_bridge.inputScratchPtr()[89] = 0xE2;
+    dom_bridge.inputScratchPtr()[90] = 0x82;
+    dom_bridge.inputScratchPtr()[91] = 0xAC;
+    try std.testing.expectEqual(@as(usize, 92), dom_bridge.inputScratchSlice(92).len);
+
+    // Truncated 3-byte '€' lead byte (0xE2) at byte 91 is trimmed to 91 valid UTF-8 bytes.
+    @memset(dom_bridge.inputScratchPtr()[0..91], 'b');
+    dom_bridge.inputScratchPtr()[91] = 0xE2;
+    try std.testing.expectEqual(@as(usize, 91), dom_bridge.inputScratchSlice(92).len);
+
+    // Overflow & bare OP_RESYNC handling: route enqueued on full ring returns .queued_with_resync,
+    // and drain() stops after the resync + retained route so a subsequent setText waits for the following drain().
+    var small_bridge: WasmDomBridge(8) = .{};
+    small_bridge.reset();
+    var idx: u32 = 0;
+    while (idx < 8) : (idx += 1) {
+        try std.testing.expect(small_bridge.setText(100 + idx, 1, .text, "fill"));
+    }
+    try std.testing.expectEqual(RouteEnqueueStatus.queued_with_resync, small_bridge.pushRoute(1, "/overflow-route"));
+    try std.testing.expect(small_bridge.setText(42, 1, .heading, "Post-Resync Heading"));
+    const first_batch = small_bridge.drain();
+    // Batch contains bare OP_RESYNC + preserved /overflow-route patch (2 * 128 bytes) and stops before setText.
+    try std.testing.expectEqual(@as(u32, 2 * 128), first_batch);
+    try std.testing.expect(small_bridge.lastDrainNeedsResync());
+    try std.testing.expect(small_bridge.hasLocalPending());
+    const second_batch = small_bridge.drain();
+    try std.testing.expectEqual(@as(u32, 128), second_batch);
+    try std.testing.expect(!small_bridge.lastDrainNeedsResync());
+    try std.testing.expect(!small_bridge.hasLocalPending());
+
+    // drainFromRing preserves local patches when external ring has a bare OP_RESYNC (e.g. after seekToCommand).
+    var ext_ring: dom_patch.DomPatchRing(16) = .{};
+    ext_ring.markResync();
+    try std.testing.expect(dom_bridge.setText(77, 1, .heading, "Preserved Across External Resync"));
+    const ext_resync_bytes = dom_bridge.drainFromRing(&ext_ring);
+    try std.testing.expectEqual(@as(u32, 128), ext_resync_bytes);
+    try std.testing.expect(dom_bridge.lastDrainNeedsResync());
+    try std.testing.expect(ext_ring.overflowed);
+    try std.testing.expect(dom_bridge.hasLocalPending());
+    ext_ring.overflowed = false;
+    const post_resync_bytes = dom_bridge.drainFromRing(&ext_ring);
+    try std.testing.expectEqual(@as(u32, 128), post_resync_bytes);
+    try std.testing.expect(!dom_bridge.lastDrainNeedsResync());
+    try std.testing.expect(!dom_bridge.hasLocalPending());
 }
 
 test "arc stroke and halo glow pixel parity at (50,32) and (54,32)" {

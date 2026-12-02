@@ -41,6 +41,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     // 1. Configure 2D GridSolver for background Bento cards.
@@ -92,19 +93,19 @@ pub fn main(init: std.process.Init) !void {
 
         // Ambient background aurora glows.
         try ui.push(.{
-            .rect = .{ 240.0 + @sin(phase) * 70.0, 160.0, 270.0, 0.0 },
+            .rect = .{ 240.0 + @sin(phase) * 70.0 - 270.0, 160.0 - 270.0, 540.0, 540.0 },
             .fill_rgba = col(56, 189, 248, 55),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 720.0 - @cos(phase) * 60.0, 380.0, 260.0, 0.0 },
+            .rect = .{ 720.0 - @cos(phase) * 60.0 - 260.0, 380.0 - 260.0, 520.0, 520.0 },
             .fill_rgba = col(168, 85, 247, 52),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 480.0, 270.0, 290.0, 0.0 },
+            .rect = .{ 480.0 - 290.0, 270.0 - 290.0, 580.0, 580.0 },
             .fill_rgba = col(16, 185, 129, 45),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Cell 1: Top Header.
@@ -229,7 +230,7 @@ pub fn main(init: std.process.Init) !void {
             .border_width = 1.5,
             .shadow_blur = 24.0,
             .shadow_offset_y = 8.0,
-            .kind = @intFromEnum(Kind.backdrop_blur),
+            .kind = @backingInt(Kind.backdrop_blur),
             .flags = Inst.FLAG_SPECULAR_RIM,
         });
 
@@ -292,8 +293,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 72) {
             try cwd.writeFile(io, .{ .sub_path = "demo/command_deck.png", .data = png_bytes });
-            var svg_buf: [65536]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/command_deck.svg", .data = sw.buffered() });
         }

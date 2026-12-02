@@ -32,6 +32,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     const c_sky = col(56, 189, 248, 255);
@@ -84,14 +85,14 @@ pub fn main(init: std.process.Init) !void {
 
         // Ambient cyber-aurora background glows.
         try ui.push(.{
-            .rect = .{ 250.0 + @sin(phase) * 60.0, 230.0, 270.0, 0.0 },
+            .rect = .{ 250.0 + @sin(phase) * 60.0 - 270.0, 230.0 - 270.0, 540.0, 540.0 },
             .fill_rgba = col(56, 189, 248, 50),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 720.0, 270.0 + @cos(phase) * 50.0, 260.0, 0.0 },
+            .rect = .{ 720.0 - 260.0, 270.0 + @cos(phase) * 50.0 - 260.0, 520.0, 520.0 },
             .fill_rgba = col(192, 132, 252, 48),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Top Header Bar.
@@ -170,8 +171,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 24) {
             try cwd.writeFile(io, .{ .sub_path = "demo/vector_font_drag_studio.png", .data = png_bytes });
-            var svg_buf: [65536]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/vector_font_drag_studio.svg", .data = sw.buffered() });
         }

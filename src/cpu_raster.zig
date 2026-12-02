@@ -160,6 +160,7 @@ pub fn rasterizeOverlayWithAtlases(
             .segment => drawSegment(fb, inst),
             .arc => drawArc(fb, inst),
             .image => drawImage(fb, inst, image_atlas),
+            .bezier_glyph => {},
         }
     }
 }
@@ -291,6 +292,7 @@ pub fn rasterizeTiledDamageWithAtlases(
                     .segment => drawSegment(fb, &clipped),
                     .arc => drawArc(fb, &clipped),
                     .image => drawImage(fb, &clipped, image_atlas),
+                    .bezier_glyph => {},
                 }
             }
         }
@@ -337,7 +339,7 @@ pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.I
     var out = inst.*;
     const k = std.enums.fromInt(instance.Kind, out.kind) orelse unreachable;
     switch (k) {
-        .glyph, .image => {
+        .glyph, .image, .bezier_glyph => {
             // Scale logical screen rect into physical framebuffer pixels; preserve physical atlas UVs in `radii`.
             out.rect[0] *= scale;
             out.rect[1] *= scale;
@@ -385,6 +387,7 @@ fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, 
     var y1_f = max_y;
 
     if (inst.clipEnabled()) {
+        if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0) return .{ 0, 0, 0, 0 };
         x0_f = @max(x0_f, inst.clip_rect[0]);
         y0_f = @max(y0_f, inst.clip_rect[1]);
         x1_f = @min(x1_f, inst.clip_rect[0] + inst.clip_rect[2]);
@@ -402,6 +405,13 @@ fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, 
     const x1: u32 = @intFromFloat(@ceil(x1_f));
     const y1: u32 = @intFromFloat(@ceil(y1_f));
     return .{ x0, y0, x1, y1 };
+}
+
+inline fn pixelClipped(inst: *const instance.Instance, sx: f32, sy: f32) bool {
+    if (!inst.clipEnabled()) return false;
+    if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0) return true;
+    return sx < inst.clip_rect[0] or sy < inst.clip_rect[1] or
+        sx > inst.clip_rect[0] + inst.clip_rect[2] or sy > inst.clip_rect[1] + inst.clip_rect[3];
 }
 
 fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
@@ -442,14 +452,19 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
     const cos_a = if (grad) @cos(inst.shadow_offset_x) else 1.0;
     const sin_a = if (grad) @sin(inst.shadow_offset_x) else 0.0;
 
-    const fast_opaque = !has_shadow and !grad and !spec and !has_border and inst.fill_rgba[3] >= 0.999;
+    const clip_valid = !inst.clipEnabled() or (inst.clip_rect[2] > 0.0 and inst.clip_rect[3] > 0.0);
+    const fast_opaque = clip_valid and !has_shadow and !grad and !spec and !has_border and inst.fill_rgba[3] >= 1.0;
     const fast_r = floatToU8(inst.fill_rgba[0]);
     const fast_g = floatToU8(inst.fill_rgba[1]);
     const fast_b = floatToU8(inst.fill_rgba[2]);
-    const inner_x0 = inst.rect[0] + radius + 1.5;
-    const inner_x1 = inst.rect[0] + inst.rect[2] - radius - 1.5;
-    const inner_y0 = inst.rect[1] + radius + 1.5;
-    const inner_y1 = inst.rect[1] + inst.rect[3] - radius - 1.5;
+    const raw_inner_x0 = inst.rect[0] + radius + 1.5;
+    const raw_inner_x1 = inst.rect[0] + inst.rect[2] - radius - 1.5;
+    const raw_inner_y0 = inst.rect[1] + radius + 1.5;
+    const raw_inner_y1 = inst.rect[1] + inst.rect[3] - radius - 1.5;
+    const inner_x0 = if (inst.clipEnabled()) @max(raw_inner_x0, inst.clip_rect[0]) else raw_inner_x0;
+    const inner_x1 = if (inst.clipEnabled()) @min(raw_inner_x1, inst.clip_rect[0] + inst.clip_rect[2]) else raw_inner_x1;
+    const inner_y0 = if (inst.clipEnabled()) @max(raw_inner_y0, inst.clip_rect[1]) else raw_inner_y0;
+    const inner_y1 = if (inst.clipEnabled()) @min(raw_inner_y1, inst.clip_rect[1] + inst.clip_rect[3]) else raw_inner_y1;
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
@@ -482,6 +497,7 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
         while (px < x1) : (px += 1) {
             if (fast_fx0 < fast_fx1 and px >= fast_fx0 and px < fast_fx1) continue;
             const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sample_x, sample_y)) continue;
             const pix_off = row_off + @as(usize, px) * 4;
 
             if (has_shadow) {
@@ -602,6 +618,7 @@ fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_op
             var px: u32 = x0;
             while (px < x1) : (px += 1) {
                 const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+                if (pixelClipped(inst, sample_x, sample_y)) continue;
                 const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, radius);
                 const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
                 if (cov <= 0.001) continue;
@@ -678,28 +695,26 @@ fn drawGlow(fb: *Framebuffer, inst: *const instance.Instance) void {
     const half_h = inst.rect[3] * 0.5;
     const cx = inst.rect[0] + half_w;
     const cy = inst.rect[1] + half_h;
-    const inv_w = 1.0 / @max(1.0, half_w);
-    const inv_h = 1.0 / @max(1.0, half_h);
-    const additive = inst.additiveEnabled();
+    const inv_w = 1.0 / @max(1e-4, half_w);
+    const inv_h = 1.0 / @max(1e-4, half_h);
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
-        const dy = (@as(f32, @floatFromInt(py)) + 0.5 - cy) * inv_h;
+        const sy = @as(f32, @floatFromInt(py)) + 0.5;
+        const dy = (sy - cy) * inv_h;
         const dy2 = dy * dy;
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
-            const dx = (@as(f32, @floatFromInt(px)) + 0.5 - cx) * inv_w;
+            const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
+            const dx = (sx - cx) * inv_w;
             const d2 = dx * dx + dy2;
             if (d2 >= 1.0) continue;
             const t = 1.0 - @sqrt(d2);
             const falloff = t * t * (3.0 - 2.0 * t);
             const pix_off = row_off + @as(usize, px) * 4;
-            if (additive) {
-                blendAdditive(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
-            } else {
-                blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
-            }
+            blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
         }
     }
 }
@@ -721,7 +736,6 @@ fn drawSegment(fb: *Framebuffer, inst: *const instance.Instance) void {
     if (x0 >= x1 or y0 >= y1) return;
 
     const has_glow = glow > 0.1 and inst.shadow_rgba[3] > 0.001;
-    const additive = inst.additiveEnabled();
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
@@ -730,16 +744,12 @@ fn drawSegment(fb: *Framebuffer, inst: *const instance.Instance) void {
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
             const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
             const d = atlas_mod.sdSegment(sx, sy, ax, ay, bx, by);
             const pix_off = row_off + @as(usize, px) * 4;
             if (has_glow and d < r + glow) {
                 const gt = std.math.clamp(1.0 - (d - r) / glow, 0.0, 1.0);
-                const g_cov = gt * gt;
-                if (additive) {
-                    blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, g_cov);
-                } else {
-                    blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, g_cov);
-                }
+                blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
             }
             const cov = std.math.clamp(0.5 + (r - d), 0.0, 1.0);
             if (cov > 0.001) {
@@ -786,6 +796,7 @@ fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
             const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
             const dx = sx - cx;
             const dist2 = dx * dx + dy * dy;
             const max_rad = radius + half_t + glow + 1.5;
@@ -807,7 +818,7 @@ fn drawArc(fb: *Framebuffer, inst: *const instance.Instance) void {
             const pix_off = row_off + @as(usize, px) * 4;
             if (has_glow and d < half_t + glow) {
                 const gt = std.math.clamp(1.0 - (d - half_t) / glow, 0.0, 1.0);
-                blendAdditive(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
+                blendPixel(fb.pixels[pix_off..][0..4], inst.shadow_rgba, gt * gt);
             }
             const cov = std.math.clamp(0.5 + (half_t - d), 0.0, 1.0);
             if (cov > 0.001) {
@@ -837,20 +848,27 @@ fn drawGlyph(fb: *Framebuffer, inst: *const instance.Instance, ga: *const atlas_
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
-        const ty = std.math.clamp((@as(f32, @floatFromInt(py)) + 0.5 - inst.rect[1]) * inv_rh, 0.0, 0.9999);
+        const sy = @as(f32, @floatFromInt(py)) + 0.5;
+        const raw_ty = (sy - inst.rect[1]) * inv_rh;
+        if (raw_ty < 0.0 or raw_ty > 1.0) continue;
+        const ty = std.math.clamp(raw_ty, 0.0, 0.9999);
         const av: u32 = @intFromFloat(std.math.clamp(uv_y0 + ty * vh, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_H - 1))));
         const a_row: usize = @as(usize, av) * @as(usize, atlas_mod.ATLAS_W);
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
 
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
-            const tx = std.math.clamp((@as(f32, @floatFromInt(px)) + 0.5 - inst.rect[0]) * inv_rw, 0.0, 0.9999);
+            const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
+            const raw_tx = (sx - inst.rect[0]) * inv_rw;
+            if (raw_tx < 0.0 or raw_tx > 1.0) continue;
+            const tx = std.math.clamp(raw_tx, 0.0, 0.9999);
             const au: u32 = @intFromFloat(std.math.clamp(uv_x0 + tx * uw, 0.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_W - 1))));
             const cov_u8 = ga.pixels[a_row + au];
             if (cov_u8 == 0) continue;
             const cov = @as(f32, @floatFromInt(cov_u8)) / 255.0;
             const pix_off = row_off + @as(usize, px) * 4;
-            blendGlyphPixelLinear(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+            blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
         }
     }
 }
@@ -895,6 +913,7 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
         var px: u32 = x0;
         while (px < x1) : (px += 1) {
             const sample_x: f32 = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sample_x, sample_y)) continue;
             const sd = sdRoundedBox(sample_x - cx, sample_y - cy, half_w, half_h, corner_r);
             const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
             if (cov <= 0.001) continue;
@@ -1015,18 +1034,6 @@ fn blendGlyphPixelLinear(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     dst[1] = floatToU8(linearToSrgb((sg * sa + dg * dst_w) * inv_out_a));
     dst[2] = floatToU8(linearToSrgb((sb * sa + db * dst_w) * inv_out_a));
     dst[3] = floatToU8(out_a);
-}
-
-fn blendAdditive(dst: *[4]u8, src: theme.Color, coverage: f32) void {
-    const sa = src[3] * coverage;
-    if (sa <= 0.0) return;
-    const dr = @as(f32, @floatFromInt(dst[0])) / 255.0;
-    const dg = @as(f32, @floatFromInt(dst[1])) / 255.0;
-    const db = @as(f32, @floatFromInt(dst[2])) / 255.0;
-    dst[0] = floatToU8(@min(1.0, dr + src[0] * sa));
-    dst[1] = floatToU8(@min(1.0, dg + src[1] * sa));
-    dst[2] = floatToU8(@min(1.0, db + src[2] * sa));
-    dst[3] = 255;
 }
 
 fn floatToU8(v: f32) u8 {
@@ -1178,7 +1185,6 @@ test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, glyph, 
         .rect = .{ 0, 0, 64, 64 },
         .fill_rgba = .{ 0.2, 0.5, 1.0, 0.8 },
         .kind = @backingInt(instance.Kind.glow),
-        .flags = instance.Instance.FLAG_ADDITIVE,
     };
     n += 1;
     insts[n] = .{
@@ -1293,14 +1299,14 @@ test "framebuffer converts RGBA8 to premultiplied BGRA8 in-place and out-of-plac
     try std.testing.expectEqualSlices(u8, &out, fb.pixels);
 }
 
-test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with gamma-correct linear blending" {
+test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with sRGB Porter-Duff blending" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
     ga.reset();
     try ga.setScaleFactor(2.0);
 
-    // Upload a 4x4 physical glyph with 50% coverage (128/255) to verify both 1:1 HiDPI mapping and linear sRGB blend.
+    // Upload a 4x4 physical glyph with 50% coverage (128/255) to verify both 1:1 HiDPI mapping and sRGB Porter-Duff blend.
     const half_cov: [16]u8 = @splat(128);
     _ = try ga.uploadGlyphR8('X', 12, .regular, 4, 4, 2.0, &half_cov, 4);
 
@@ -1313,9 +1319,9 @@ test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with gamma-correct linea
     var fb = Framebuffer.initScaled(32, 32, 2.0, &pixels);
     rasterizeWithAtlas(&fb, insts[0..count], .{ 0.0, 0.0, 0.0, 1.0 }, ga, null);
 
-    // Center pixel at physical (9, 11) must reflect linear-light 50% white on black (~188 sRGB, > 175).
+    // Center pixel at physical (9, 11) must reflect sRGB 50% white on black (128).
     const off: usize = (11 * 32 + 9) * 4;
-    try std.testing.expect(fb.pixels[off + 0] > 175);
+    try std.testing.expectEqual(@as(u8, 128), fb.pixels[off + 0]);
     try std.testing.expectEqual(fb.pixels[off + 0], fb.pixels[off + 1]);
     try std.testing.expectEqual(fb.pixels[off + 0], fb.pixels[off + 2]);
     // Outside physical rect at (7, 11) remains black.

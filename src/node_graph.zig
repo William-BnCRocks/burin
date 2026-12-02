@@ -206,16 +206,16 @@ pub const NodeGraph = struct {
                     .rect = .{ a[0], a[1], b[0], b[1] },
                     .radii = .{ 2.4, 0, 0, 0 },
                     .fill_rgba = c.color,
-                    .kind = @intFromEnum(instance.Kind.segment),
+                    .kind = @backingInt(instance.Kind.segment),
                 });
             }
 
             // Animated signal packet riding along the cubic Bezier cable.
             const pkt = evalCubic(p0, p1, p2, p3, std.math.clamp(c.pulse_t, 0.0, 1.0));
             try ui.push(.{
-                .rect = .{ pkt[0], pkt[1], 18.0, 0.0 },
+                .rect = .{ pkt[0] - 18.0, pkt[1] - 18.0, 36.0, 36.0 },
                 .fill_rgba = .{ c.color[0], c.color[1], c.color[2], 0.45 },
-                .kind = @intFromEnum(instance.Kind.glow),
+                .kind = @backingInt(instance.Kind.glow),
             });
             try ui.push(.{
                 .rect = .{ pkt[0] - 4.5, pkt[1] - 4.5, 9.0, 9.0 },

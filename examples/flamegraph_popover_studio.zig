@@ -32,6 +32,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     var fg: burin.flamegraph.Flamegraph = .{};
@@ -106,14 +107,14 @@ pub fn main(init: std.process.Init) !void {
 
         // Ambient cyber-aurora background glows.
         try ui.push(.{
-            .rect = .{ 260.0 + @sin(phase) * 70.0, 220.0, 280.0, 0.0 },
+            .rect = .{ 260.0 + @sin(phase) * 70.0 - 280.0, 220.0 - 280.0, 560.0, 560.0 },
             .fill_rgba = col(56, 189, 248, 50),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 700.0, 310.0 + @cos(phase) * 50.0, 260.0, 0.0 },
+            .rect = .{ 700.0 - 260.0, 310.0 + @cos(phase) * 50.0 - 260.0, 520.0, 520.0 },
             .fill_rgba = col(192, 132, 252, 48),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Top Header Bar.
@@ -164,8 +165,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 32) {
             try cwd.writeFile(io, .{ .sub_path = "demo/flamegraph_popover_studio.png", .data = png_bytes });
-            var svg_buf: [65536]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/flamegraph_popover_studio.svg", .data = sw.buffered() });
         }

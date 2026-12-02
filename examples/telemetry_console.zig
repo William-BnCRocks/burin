@@ -43,6 +43,7 @@ pub fn main(init: std.process.Init) !void {
     var fb = burin.cpu_raster.Framebuffer.init(WIDTH, HEIGHT, pixels);
 
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
+    ga.* = .{};
     ga.reset();
 
     const vlist = try gpa.create(burin.virtual_list.VirtualHeightIndex);
@@ -102,19 +103,19 @@ pub fn main(init: std.process.Init) !void {
 
         // Ambient aurora background glows.
         try ui.push(.{
-            .rect = .{ 160.0 + wave * 90.0, 120.0, 260.0, 0.0 },
+            .rect = .{ 160.0 + wave * 90.0 - 260.0, 120.0 - 260.0, 520.0, 520.0 },
             .fill_rgba = col(30, 144, 255, 58),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 780.0 - wave * 60.0, 420.0, 280.0, 0.0 },
+            .rect = .{ 780.0 - wave * 60.0 - 280.0, 420.0 - 280.0, 560.0, 560.0 },
             .fill_rgba = col(16, 210, 150, 52),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
         try ui.push(.{
-            .rect = .{ 480.0, 70.0, 220.0, 0.0 },
+            .rect = .{ 480.0 - 220.0, 70.0 - 220.0, 440.0, 440.0 },
             .fill_rgba = col(138, 92, 246, 44),
-            .kind = @intFromEnum(Kind.glow),
+            .kind = @backingInt(Kind.glow),
         });
 
         // Top glass header bar.
@@ -209,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
                     .rect = .{ x0, y0, x1, y1 },
                     .radii = .{ 2.2, 0, 0, 0 },
                     .fill_rgba = col(56, 189, 248, 255),
-                    .kind = @intFromEnum(Kind.segment),
+                    .kind = @backingInt(Kind.segment),
                 });
             }
         }
@@ -243,8 +244,8 @@ pub fn main(init: std.process.Init) !void {
 
         if (frame == 45) {
             try cwd.writeFile(io, .{ .sub_path = "demo/telemetry_console.png", .data = png_bytes });
-            var svg_buf: [65536]u8 = undefined;
-            var sw = Io.Writer.fixed(&svg_buf);
+            const svg_buf = try gpa.alloc(u8, 262144);
+            var sw = Io.Writer.fixed(svg_buf);
             try burin.svg_export.writeSvg(&sw, WIDTH, HEIGHT, bg, ui.slice());
             try cwd.writeFile(io, .{ .sub_path = "demo/telemetry_console.svg", .data = sw.buffered() });
         }
