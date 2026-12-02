@@ -122,9 +122,27 @@ pub const A11ySnapshot = struct {
 
         switch (n.role) {
             .button => {
+                const pressed_attr = if (n.checked) " aria-pressed=\"true\"" else "";
                 try writer.print(
-                    "<button type=\"button\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    "<button type=\"button\" data-node-id=\"{d}\"{s} tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ n.id, pressed_attr, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.writeAll("</button>");
+            },
+            .tablist => {
+                try writer.print(
+                    "<div role=\"tablist\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
                     .{ n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
+                );
+                try writeHtmlEscaped(writer, lbl);
+                try writer.writeAll("</div>");
+            },
+            .tab => {
+                const selected_str = if (n.checked) "true" else "false";
+                try writer.print(
+                    "<button type=\"button\" role=\"tab\" aria-selected=\"{s}\" data-node-id=\"{d}\" tabindex=\"{d}\"{s} style=\"position:absolute;left:{d:.0}px;top:{d:.0}px;width:{d:.0}px;height:{d:.0}px\">",
+                    .{ selected_str, n.id, tabindex, focused_attr, r[0], r[1], r[2], r[3] },
                 );
                 try writeHtmlEscaped(writer, lbl);
                 try writer.writeAll("</button>");

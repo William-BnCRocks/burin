@@ -84,6 +84,8 @@ function checkWireContractParity() {
     link: "a",
     input: "input",
     canvas_island: "canvas",
+    tablist: "div",
+    tab: "button",
   };
   let roleCount = 0;
   while ((roleMatch = roleRegex.exec(roleBlock[1])) !== null) {
@@ -101,7 +103,7 @@ function checkWireContractParity() {
     );
     roleCount += 1;
   }
-  assert.equal(roleCount, 11, `Expected 11 Role variants in src/layout.zig, found ${roleCount}`);
+  assert.equal(roleCount, 13, `Expected 13 Role variants in src/layout.zig, found ${roleCount}`);
 
   for (const bad of ["javascript:alert(1)", "data:text/html,x", "//evil.example/x", "/\\evil.example", "/ok\nSet-Cookie:x", ""]) {
     assert.equal(dom.isSafeHref(bad), false, `isSafeHref must reject unsafe URL: ${JSON.stringify(bad)}`);
@@ -492,6 +494,60 @@ async function checkWasmAndDomHostParity() {
   assert.ok((explicitPatches[1].flags & dom.PATCH_FLAG_RESYNC_BEGIN) !== 0);
   host.applyPatchBuffer(mem().subarray(ex.burin_wasm_dom_patch_buf_ptr(), ex.burin_wasm_dom_patch_buf_ptr() + explicitResyncBytes));
   while (ex.burin_wasm_etch_drain_dom_patches() > 0) {}
+
+  // Verify button aria-pressed, switch aria-checked, tablist role="tablist", and tab role="tab" + aria-selected semantics.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 9601, parentId: 0, flags: dom.PATCH_FLAG_CHECKED, text: "ToggleBtn" }));
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "true", "Checked button (role=1) must set aria-pressed=true");
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-checked"), null, "Button (role=1) must not set aria-checked");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 1, nodeId: 9601, flags: 0 }));
+  assert.equal(host.nodes.get(9601)?.getAttribute("aria-pressed"), "false", "OP_SET_CHECKED on button (role=1) must update aria-pressed=false");
+
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 11, nodeId: 9602, parentId: 0, text: "Sections" }));
+  assert.equal(host.nodes.get(9602)?.tagName, "DIV", "tablist (role=11) must create DIV");
+  assert.equal(host.nodes.get(9602)?.getAttribute("role"), "tablist", "tablist (role=11) must set role=tablist");
+
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 12, nodeId: 9603, parentId: 9602, flags: dom.PATCH_FLAG_CHECKED, text: "Overview" }));
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 12, nodeId: 9604, parentId: 9602, flags: 0, text: "Metrics" }));
+  assert.equal(host.nodes.get(9603)?.tagName, "BUTTON", "tab (role=12) must create BUTTON");
+  assert.equal(host.nodes.get(9603)?.getAttribute("role"), "tab", "tab (role=12) must set role=tab");
+  assert.equal(host.nodes.get(9603)?.getAttribute("aria-selected"), "true", "Checked tab (role=12) must set aria-selected=true");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), "false", "Unchecked tab (role=12) must set aria-selected=false");
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 12, nodeId: 9604, flags: dom.PATCH_FLAG_CHECKED }));
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), "true", "OP_SET_CHECKED on tab (role=12) must update aria-selected=true");
+
+  // Verify WebGL2 uber fragment shader includes per-corner sdRoundedBox4 and premultiplied alpha output,
+  // and BurinWebGL2Island configures gl.ONE, gl.ONE_MINUS_SRC_ALPHA for transparent canvas islands.
+  assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("float sdRoundedBox4("), "WEBGL2_UBER_FRAGMENT_GLSL must define per-corner sdRoundedBox4");
+  assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("vec4(out_col.rgb * out_col.a, out_col.a)"), "WEBGL2_UBER_FRAGMENT_GLSL must output premultiplied alpha");
+  const blendCalls = [];
+  const clearColorCalls = [];
+  const fakeGl = {
+    VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+    TEXTURE0: 5, TEXTURE1: 6, TEXTURE_2D: 7, TEXTURE_MIN_FILTER: 8, TEXTURE_MAG_FILTER: 9,
+    TEXTURE_WRAP_S: 10, TEXTURE_WRAP_T: 11, LINEAR: 12, CLAMP_TO_EDGE: 13,
+    UNPACK_ALIGNMENT: 14, RGBA8: 15, RGBA: 16, R8: 17, RED: 18, UNSIGNED_BYTE: 19,
+    ARRAY_BUFFER: 20, FLOAT: 21, UNSIGNED_INT: 22, COLOR_BUFFER_BIT: 23, BLEND: 24,
+    ONE: 100, SRC_ALPHA: 101, ONE_MINUS_SRC_ALPHA: 102, STREAM_DRAW: 25, TRIANGLES: 26,
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
+    getShaderParameter: () => true, deleteShader: () => {},
+    createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {},
+    getProgramParameter: () => true, deleteProgram: () => {},
+    createVertexArray: () => ({}), bindVertexArray: () => {}, deleteVertexArray: () => {},
+    createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, deleteBuffer: () => {},
+    createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
+    texParameteri: () => {}, pixelStorei: () => {}, texImage2D: () => {}, deleteTexture: () => {},
+    getUniformLocation: () => ({}), enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {}, vertexAttribIPointer: () => {}, vertexAttribDivisor: () => {},
+    viewport: () => {}, clearColor: (...args) => { clearColorCalls.push(args); }, clear: () => {},
+    enable: () => {}, blendFuncSeparate: (...args) => { blendCalls.push(args); },
+    useProgram: () => {}, uniform2f: () => {}, uniform1i: () => {}, drawArraysInstanced: () => {},
+  };
+  const fakeCanvas = { width: 120, height: 80, getContext: () => fakeGl };
+  const glIsland = new dom.BurinWebGL2Island(fakeCanvas, { wasmExports: ex });
+  glIsland.drawInstances(120, 80, new Uint8Array(128), [0.2, 0.4, 0.8, 0.5]);
+  assert.deepEqual(clearColorCalls[0], [0.1, 0.2, 0.4, 0.5], "drawInstances must premultiply clearColor by alpha");
+  assert.deepEqual(blendCalls[0], [100, 102, 100, 102], "drawInstances must use premultiplied blendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
+  glIsland.destroy();
 
   unmountedIslands = [];
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");

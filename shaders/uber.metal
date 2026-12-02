@@ -101,6 +101,12 @@ static inline float sd_rounded_box(float2 p, float2 b, float r) {
     return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - r;
 }
 
+static inline float sd_rounded_box4(float2 p, float2 b, float4 radii) {
+    float2 rx = (p.x > 0.0f) ? radii.yz : radii.xw;
+    float r = (p.y > 0.0f) ? rx.y : rx.x;
+    return sd_rounded_box(p, b, r);
+}
+
 static inline float sd_segment(float2 p, float2 a, float2 b) {
     float2 pa = p - a;
     float2 ba = b - a;
@@ -323,7 +329,8 @@ fragment float4 fs_main(
     if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) { discard_fragment(); }
     float2 half_ext = inst.rect.zw * 0.5f;
     float2 center = inst.rect.xy + half_ext;
-    float radius = min(inst.radii.x, min(half_ext.x, half_ext.y));
+    float max_r = min(half_ext.x, half_ext.y);
+    float4 r4 = clamp(inst.radii, float4(0.0f), float4(max_r));
     bool grad = (inst.flags & FLAG_GRADIENT) != 0u;
     bool spec = (inst.flags & FLAG_SPECULAR_RIM) != 0u;
     float shadow_ox = grad ? 0.0f : inst.shadow_offset_x;
@@ -331,7 +338,7 @@ fragment float4 fs_main(
 
     float4 out_col = float4(0.0f);
     if (inst.shadow_rgba.a > 0.001f && inst.shadow_blur > 0.001f) {
-        float sd_shadow = sd_rounded_box(in.pixel_pos - (center + float2(shadow_ox, shadow_oy)), half_ext, radius);
+        float sd_shadow = sd_rounded_box4(in.pixel_pos - (center + float2(shadow_ox, shadow_oy)), half_ext, r4);
         float sigma = max(0.5f, inst.shadow_blur * 0.5f);
         float s_cov = 1.0f - smoothstep(-sigma * 0.5f, sigma * 2.0f, sd_shadow);
         if (s_cov > 0.001f) {
@@ -339,7 +346,7 @@ fragment float4 fs_main(
         }
     }
 
-    float sd = sd_rounded_box(in.pixel_pos - center, half_ext, radius);
+    float sd = sd_rounded_box4(in.pixel_pos - center, half_ext, r4);
     float fill_cov = clamp(0.5f - sd, 0.0f, 1.0f);
     float ny = (in.pixel_pos.y - inst.rect.y) / max(1.0f, inst.rect.w);
     if (fill_cov > 0.001f) {
