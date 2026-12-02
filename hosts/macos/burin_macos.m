@@ -343,6 +343,8 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 @interface BurinMetalView : MTKView <MTKViewDelegate, NSTextInputClient> {
     id<MTLBuffer>        _instanceBufs[BURIN_MACOS_FRAME_RING];
     id<MTLTexture>       _cpuFrameTexs[BURIN_MACOS_FRAME_RING];
+    id<MTLBuffer>        _emptyCurveBuf;
+    id<MTLBuffer>        _emptyBandBuf;
     dispatch_semaphore_t _frameSema;
     uint32_t             _frameSlot;
     uint8_t             *_cpuBgra;
@@ -389,6 +391,16 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         for (uint32_t i = 0; i < BURIN_MACOS_FRAME_RING; ++i) {
             _instanceBufs[i] = [device newBufferWithLength:(4096 * sizeof(BurinInstance))
                                                    options:MTLResourceStorageModeShared];
+        }
+        _emptyCurveBuf = [device newBufferWithLength:64
+                                             options:MTLResourceStorageModeShared];
+        if (_emptyCurveBuf && _emptyCurveBuf.contents) {
+            memset(_emptyCurveBuf.contents, 0, 64);
+        }
+        _emptyBandBuf = [device newBufferWithLength:256
+                                            options:MTLResourceStorageModeShared];
+        if (_emptyBandBuf && _emptyBandBuf.contents) {
+            memset(_emptyBandBuf.contents, 0, 256);
         }
 
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
@@ -575,6 +587,8 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         [enc setVertexBuffer:curBuf offset:0 atIndex:1];
         [enc setFragmentBytes:&vp length:sizeof(vp) atIndex:0];
         [enc setFragmentBuffer:curBuf offset:0 atIndex:1];
+        [enc setFragmentBuffer:_emptyCurveBuf offset:0 atIndex:2];
+        [enc setFragmentBuffer:_emptyBandBuf offset:0 atIndex:3];
         [enc setFragmentTexture:self.atlasTex atIndex:0];
         [enc setFragmentTexture:activeImageTex atIndex:1];
         [enc setFragmentSamplerState:self.sampler atIndex:0];

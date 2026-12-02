@@ -147,20 +147,17 @@ fn renderLiquidGlass(
         sb.push(.{
             .rect = .{ o1x - 210, o1y - 210, 420, 420 },
             .fill_rgba = .{ cyan[0], cyan[1], cyan[2], 0.55 },
-            .kind = @intFromEnum(Kind.glow),
-            .flags = Inst.FLAG_ADDITIVE,
+            .kind = @backingInt(Kind.glow),
         });
         sb.push(.{
             .rect = .{ o2x - 230, o2y - 230, 460, 460 },
             .fill_rgba = .{ violet[0], violet[1], violet[2], 0.58 },
-            .kind = @intFromEnum(Kind.glow),
-            .flags = Inst.FLAG_ADDITIVE,
+            .kind = @backingInt(Kind.glow),
         });
         sb.push(.{
             .rect = .{ o3x - 200, o3y - 200, 400, 400 },
             .fill_rgba = .{ coral[0], coral[1], coral[2], 0.48 },
-            .kind = @intFromEnum(Kind.glow),
-            .flags = Inst.FLAG_ADDITIVE,
+            .kind = @backingInt(Kind.glow),
         });
 
         sb.push(.{
@@ -169,7 +166,7 @@ fn renderLiquidGlass(
             .fill_rgba = .{ 0.05, 0.07, 0.11, 0.35 },
             .border_rgba = .{ 1.0, 1.0, 1.0, 0.08 },
             .border_width = 1.0,
-            .kind = @intFromEnum(Kind.rect),
+            .kind = @backingInt(Kind.rect),
         });
 
         sb.push(.{
@@ -179,7 +176,7 @@ fn renderLiquidGlass(
             .border_rgba = .{ 0.85, 0.92, 1.0, 0.36 },
             .border_width = 1.5,
             .shadow_blur = 14.0,
-            .kind = @intFromEnum(Kind.backdrop_blur),
+            .kind = @backingInt(Kind.backdrop_blur),
             .flags = Inst.FLAG_SPECULAR_RIM,
         });
 
@@ -225,14 +222,14 @@ fn renderLiquidGlass(
                 .rect = .{ cx, cy, 38.0, 7.0 },
                 .radii = .{ 0.0, std.math.pi * 2.0, 0.0, 0.0 },
                 .fill_rgba = .{ 1.0, 1.0, 1.0, 0.10 },
-                .kind = @intFromEnum(Kind.arc),
+                .kind = @backingInt(Kind.arc),
             });
             sb.push(.{
                 .rect = .{ cx, cy, 38.0, 7.0 },
                 .radii = .{ -std.math.pi * 0.5, g_vals[gi] * std.math.pi * 2.0, 8.0, 0.0 },
                 .fill_rgba = g_cols[gi],
                 .shadow_rgba = .{ g_cols[gi][0], g_cols[gi][1], g_cols[gi][2], 0.45 },
-                .kind = @intFromEnum(Kind.arc),
+                .kind = @backingInt(Kind.arc),
             });
             sb.text(ga, g_nums[gi], cx - 15.0, cy - 8.0, 14, text_hi);
             sb.text(ga, g_labels[gi], cx - 18.0, cy + 46.0, 11, text_dim);
@@ -319,8 +316,7 @@ fn renderLiquidGlass(
                     .shadow_rgba = .{ coral[0], coral[1], coral[2], 0.55 },
                     .border_width = 2.6,
                     .shadow_blur = 8.0,
-                    .kind = @intFromEnum(Kind.segment),
-                    .flags = Inst.FLAG_ADDITIVE,
+                    .kind = @backingInt(Kind.segment),
                 });
             }
             prev_x = sx;
@@ -381,8 +377,7 @@ fn renderAgentStudio(
         sb.push(.{
             .rect = .{ 220, -140, 520, 280 },
             .fill_rgba = .{ accent[0], accent[1], accent[2], 0.22 },
-            .kind = @intFromEnum(Kind.glow),
-            .flags = Inst.FLAG_ADDITIVE,
+            .kind = @backingInt(Kind.glow),
         });
 
         sb.push(.{
@@ -527,8 +522,7 @@ fn renderAgentStudio(
                     .shadow_rgba = .{ accent[0], accent[1], accent[2], 0.55 },
                     .border_width = 2.2,
                     .shadow_blur = 6.0,
-                    .kind = @intFromEnum(Kind.segment),
-                    .flags = Inst.FLAG_ADDITIVE,
+                    .kind = @backingInt(Kind.segment),
                 });
             }
             spx = x;
@@ -554,7 +548,7 @@ fn renderAgentStudio(
                 .border_rgba = .{ 0.72, 0.85, 1.0, 0.45 },
                 .border_width = 1.6,
                 .shadow_blur = 14.0,
-                .kind = @intFromEnum(Kind.backdrop_blur),
+                .kind = @backingInt(Kind.backdrop_blur),
                 .flags = Inst.FLAG_SPECULAR_RIM,
             });
             sb.text(ga, "> RUN COMMAND...", 244, py + 20, 16, text_hi);
@@ -656,8 +650,7 @@ fn renderSpringBento(
         sb.push(.{
             .rect = .{ focus_x.value - 60, focus_y.value - 60, 400, 320 },
             .fill_rgba = .{ indigo[0], indigo[1], indigo[2], 0.45 },
-            .kind = @intFromEnum(Kind.glow),
-            .flags = Inst.FLAG_ADDITIVE,
+            .kind = @backingInt(Kind.glow),
         });
 
         sb.text(ga, "BURIN // 120 HZ MOTION BENTO", 44, 28, 22, text_hi);
@@ -677,7 +670,7 @@ fn renderSpringBento(
                 .border_rgba = .{ 1.0, 1.0, 1.0, 0.16 },
                 .border_width = 1.2,
                 .shadow_blur = 10.0,
-                .kind = @intFromEnum(Kind.backdrop_blur),
+                .kind = @backingInt(Kind.backdrop_blur),
                 .flags = Inst.FLAG_SPECULAR_RIM,
             });
 
@@ -704,7 +697,7 @@ fn renderSpringBento(
                 .radii = .{ -std.math.pi * 0.5, sweep, 6.0, 0.0 },
                 .fill_rgba = c,
                 .shadow_rgba = .{ c[0], c[1], c[2], 0.45 },
-                .kind = @intFromEnum(Kind.arc),
+                .kind = @backingInt(Kind.arc),
             });
         }
 

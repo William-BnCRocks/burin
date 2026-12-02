@@ -259,6 +259,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(ssr_demo);
 
+    const shader_parity_exe = b.addExecutable(.{
+        .name = "burin-shader-parity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/shader_parity_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(shader_parity_exe);
+
     const bench = b.addExecutable(.{
         .name = "burin-bench",
         .root_module = b.createModule(.{
@@ -379,6 +392,12 @@ pub fn build(b: *std.Build) void {
     bench_step.dependOn(&run_bench.step);
     run_bench.step.dependOn(b.getInstallStep());
 
+    const shader_parity_step = b.step("shader-parity", "Verify single-source shaders and run CPU WGSL pixel parity demo");
+    const run_shader_parity = b.addRunArtifact(shader_parity_exe);
+    run_shader_parity.setCwd(b.path("."));
+    shader_parity_step.dependOn(&run_shader_parity.step);
+    run_shader_parity.addPassthruArgs();
+
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
@@ -459,4 +478,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&win32_embed_check.step);
+    const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
+    run_shader_parity_audit.setCwd(b.path("."));
+    audit_step.dependOn(&run_shader_parity_audit.step);
 }

@@ -203,6 +203,7 @@ pub fn writeSvgWithAtlas(
                     );
                 }
             },
+            .bezier_glyph => {},
             .glyph => {
                 if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0 or inst.fill_rgba[3] <= 0.001) continue;
                 var gx = inst.rect[0];

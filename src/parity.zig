@@ -1,6 +1,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const cpu_raster = @import("cpu_raster.zig");
+const instance = @import("instance.zig");
+const atlas_mod = @import("atlas.zig");
+const image_atlas_mod = @import("image_atlas.zig");
+const shader_gen = @import("shader_gen.zig");
+const wgsl_eval = @import("wgsl_eval.zig");
 const theme = @import("theme.zig");
 
 pub const ParityReport = struct {
@@ -64,6 +69,55 @@ pub fn compareFramebuffers(
     };
 }
 
+/// Parses and executes a WGSL uber-shader source directly on CPU against `instances`,
+/// renders the same scene through `cpu_raster.rasterizeWithAtlases`, and returns
+/// the differential pixel parity report.
+pub fn verifyWgslSourceParity(
+    prog: *wgsl_eval.WgslProgram,
+    wgsl_src: []const u8,
+    width: u32,
+    height: u32,
+    ref_pixels: []u8,
+    cand_pixels: []u8,
+    instances: []const instance.Instance,
+    clear_color: theme.Color,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    image_atlas: ?*const image_atlas_mod.ImageAtlas,
+    max_channel_delta_allowed: u8,
+    max_mismatch_ratio: f64,
+) !ParityReport {
+    const needed_bytes: usize = @as(usize, width) * @as(usize, height) * 4;
+    const ref_len = @max(ref_pixels.len, needed_bytes);
+    const cand_len = @max(cand_pixels.len, needed_bytes);
+    if (ref_pixels.len > 0 and cand_pixels.len > 0) {
+        const ref_start = @intFromPtr(ref_pixels.ptr);
+        const ref_end = ref_start + ref_len;
+        const cand_start = @intFromPtr(cand_pixels.ptr);
+        const cand_end = cand_start + cand_len;
+        if (ref_start < cand_end and cand_start < ref_end) return error.OverlappingBuffers;
+    }
+    if (wgsl_src.len > 0) {
+        const src_start = @intFromPtr(wgsl_src.ptr);
+        const src_end = src_start + wgsl_src.len;
+        if (ref_pixels.len > 0) {
+            const ref_start = @intFromPtr(ref_pixels.ptr);
+            const ref_end = ref_start + ref_len;
+            if (src_start < ref_end and ref_start < src_end) return error.OverlappingBuffers;
+        }
+        if (cand_pixels.len > 0) {
+            const cand_start = @intFromPtr(cand_pixels.ptr);
+            const cand_end = cand_start + cand_len;
+            if (src_start < cand_end and cand_start < src_end) return error.OverlappingBuffers;
+        }
+    }
+    try prog.parseInto(wgsl_src);
+    var ref_fb = cpu_raster.Framebuffer.init(width, height, ref_pixels);
+    var cand_fb = cpu_raster.Framebuffer.init(width, height, cand_pixels);
+    cpu_raster.rasterizeWithAtlases(&ref_fb, instances, clear_color, glyph_atlas, image_atlas, null);
+    try prog.rasterize(&cand_fb, instances, clear_color, glyph_atlas, image_atlas);
+    return compareFramebuffers(&ref_fb, &cand_fb, max_channel_delta_allowed, max_mismatch_ratio);
+}
+
 test "differential parity check distinguishes exact match, small AA delta, and divergence" {
     var p1: [16 * 16 * 4]u8 = undefined;
     var p2: [16 * 16 * 4]u8 = undefined;
@@ -85,4 +139,180 @@ test "differential parity check distinguishes exact match, small AA delta, and d
     const failed = compareFramebuffers(&fb1, &fb2, 2, 0.0);
     try std.testing.expect(!failed.passed);
     try std.testing.expectEqual(@as(u32, 1), failed.mismatched_pixels);
+}
+
+test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gradients, specular rim, arcs, segments, glows, and images" {
+    const alloc = std.testing.allocator;
+    const wgsl_buf = try alloc.alloc(u8, 24 * 1024);
+    defer alloc.free(wgsl_buf);
+    const wgsl_src = try shader_gen.emitToBuf(.native_wgsl, wgsl_buf);
+
+    const prog = try alloc.create(wgsl_eval.WgslProgram);
+    defer alloc.destroy(prog);
+
+    const ga = try alloc.create(atlas_mod.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.reset();
+    const glyph_a = try ga.getOrRasterize('A', 16);
+
+    const ia = try alloc.create(image_atlas_mod.ImageAtlas);
+    defer alloc.destroy(ia);
+    ia.reset();
+    var tex_rgba: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |ti| {
+        tex_rgba[ti * 4 + 0] = @intCast(60 + (ti % 4) * 55);
+        tex_rgba[ti * 4 + 1] = @intCast(90 + (ti / 4) * 45);
+        tex_rgba[ti * 4 + 2] = 220;
+        tex_rgba[ti * 4 + 3] = 255;
+    }
+    const img_entry = try ia.uploadRgba(4, 4, &tex_rgba);
+
+    const W: u32 = 96;
+    const H: u32 = 64;
+    const ref_px = try alloc.alloc(u8, W * H * 4);
+    defer alloc.free(ref_px);
+    const cand_px = try alloc.alloc(u8, W * H * 4);
+    defer alloc.free(cand_px);
+
+    const scene = [_]instance.Instance{
+        // 1. Rounded card with drop shadow + Porter-Duff translucent border.
+        .{
+            .rect = .{ 8, 8, 34, 22 },
+            .radii = .{ 5, 5, 5, 5 },
+            .fill_rgba = .{ 0.14, 0.22, 0.38, 1.0 },
+            .border_rgba = .{ 0.35, 0.78, 1.0, 0.75 },
+            .border_width = 2.0,
+            .shadow_rgba = .{ 0.0, 0.0, 0.0, 0.55 },
+            .shadow_blur = 6.0,
+            .shadow_offset_x = 2.0,
+            .shadow_offset_y = 3.0,
+            .kind = @backingInt(instance.Kind.rect),
+        },
+        // 2. Angled linear gradient rect with specular rim.
+        .{
+            .rect = .{ 50, 8, 36, 20 },
+            .radii = .{ 6, 6, 6, 6 },
+            .fill_rgba = .{ 0.92, 0.28, 0.36, 1.0 },
+            .border_rgba = .{ 0.22, 0.58, 0.98, 1.0 },
+            .shadow_offset_x = 0.65,
+            .kind = @backingInt(instance.Kind.rect),
+            .flags = instance.Instance.FLAG_GRADIENT | instance.Instance.FLAG_SPECULAR_RIM,
+        },
+        // 3. Radial arc with halo glow (source-over compositing).
+        .{
+            .rect = .{ 24, 48, 10, 3.0 },
+            .radii = .{ 0.2, 4.2, 4.0, 0.0 },
+            .fill_rgba = .{ 0.20, 0.90, 0.62, 1.0 },
+            .shadow_rgba = .{ 0.20, 0.90, 0.62, 0.45 },
+            .kind = @backingInt(instance.Kind.arc),
+        },
+        // 4. Line segment with glow (source-over compositing).
+        .{
+            .rect = .{ 44, 54, 68, 38 },
+            .fill_rgba = .{ 0.98, 0.78, 0.24, 1.0 },
+            .shadow_rgba = .{ 0.98, 0.50, 0.15, 0.40 },
+            .border_width = 2.5,
+            .shadow_blur = 3.0,
+            .kind = @backingInt(instance.Kind.segment),
+        },
+        // 5. Rounded RGBA8 image with border.
+        .{
+            .rect = .{ 74, 38, 16, 16 },
+            .radii = .{
+                @floatFromInt(img_entry.x),
+                @floatFromInt(img_entry.y),
+                @floatFromInt(img_entry.x + img_entry.w),
+                @floatFromInt(img_entry.y + img_entry.h),
+            },
+            .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+            .border_rgba = .{ 1.0, 1.0, 1.0, 0.65 },
+            .border_width = 1.5,
+            .shadow_offset_x = 3.0,
+            .kind = @backingInt(instance.Kind.image),
+        },
+        // 6. Rasterized glyph from GlyphAtlas (linear-light sRGB compositing parity).
+        .{
+            .rect = .{ 12, 12, @floatFromInt(glyph_a.width), @floatFromInt(glyph_a.height) },
+            .radii = .{
+                @floatFromInt(glyph_a.atlas_x),
+                @floatFromInt(glyph_a.atlas_y),
+                @floatFromInt(glyph_a.atlas_x + glyph_a.width),
+                @floatFromInt(glyph_a.atlas_y + glyph_a.height),
+            },
+            .fill_rgba = .{ 0.96, 0.97, 1.0, 1.0 },
+            .kind = @backingInt(instance.Kind.glyph),
+        },
+        // 7. Radial glow (source-over compositing; reserved FLAG_ADDITIVE bit ignored identically).
+        .{
+            .rect = .{ 44, 34, 18, 18 },
+            .fill_rgba = .{ 0.30, 0.85, 1.0, 0.65 },
+            .kind = @backingInt(instance.Kind.glow),
+            .flags = instance.Instance.FLAG_ADDITIVE,
+        },
+        // 8. Fractional clip rect parity.
+        .{
+            .rect = .{ 8, 8, 40, 28 },
+            .radii = .{ 3, 3, 3, 3 },
+            .fill_rgba = .{ 0.18, 0.72, 0.56, 0.55 },
+            .clip_rect = .{ 10.7, 10.7, 30.6, 20.6 },
+            .kind = @backingInt(instance.Kind.rect),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+        // 9. Zero-size clip rect must discard all pixels.
+        .{
+            .rect = .{ 2, 2, 20, 20 },
+            .fill_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+            .clip_rect = .{ 4.0, 4.0, 0.0, 10.0 },
+            .kind = @backingInt(instance.Kind.rect),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+        // 10. Zero-size image rect must discard all pixels.
+        .{
+            .rect = .{ 10.5, 10.5, 0.0, 0.0 },
+            .radii = .{ 0.0, 0.0, 4.0, 4.0 },
+            .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+            .kind = @backingInt(instance.Kind.image),
+        },
+    };
+
+    const rep = try verifyWgslSourceParity(
+        prog,
+        wgsl_src,
+        W,
+        H,
+        ref_px,
+        cand_px,
+        &scene,
+        theme.DARK.bg,
+        ga,
+        ia,
+        2,
+        0.005,
+    );
+    try std.testing.expect(rep.passed);
+    try std.testing.expect(rep.max_channel_delta <= 2);
+
+    // Fault-injection check: corrupting FLAG_GRADIENT in WGSL must fail parity immediately.
+    const broken = try alloc.dupe(u8, wgsl_src);
+    defer alloc.free(broken);
+    const needle = "const FLAG_GRADIENT: u32 = 2u;";
+    const pos = std.mem.indexOf(u8, broken, needle) orelse return error.TestUnexpectedResult;
+    @memcpy(broken[pos .. pos + needle.len], "const FLAG_GRADIENT: u32 = 8u;");
+
+    const bad_rep = try verifyWgslSourceParity(
+        prog,
+        broken,
+        W,
+        H,
+        ref_px,
+        cand_px,
+        &scene,
+        theme.DARK.bg,
+        ga,
+        ia,
+        2,
+        0.005,
+    );
+    try std.testing.expect(!bad_rep.passed);
+    try std.testing.expect(bad_rep.mismatched_pixels > 100);
 }
