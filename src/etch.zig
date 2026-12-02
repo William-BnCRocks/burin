@@ -1351,7 +1351,7 @@ pub const EtchCompositor = struct {
         }
     }
 
-    fn findSurfaceIndex(self: *const EtchCompositor, surface_id: u32) ?u32 {
+    pub fn findSurfaceIndex(self: *const EtchCompositor, surface_id: u32) ?u32 {
         var i: u32 = 0;
         while (i < MAX_SURFACES) : (i += 1) {
             if (self.surfaces[i].alive and self.surfaces[i].surface_id == surface_id) {
@@ -1453,7 +1453,7 @@ pub const EtchCompositor = struct {
         return 0;
     }
 
-    fn pushAck(self: *EtchCompositor, seq: u32) !void {
+    pub fn pushAck(self: *EtchCompositor, seq: u32) !void {
         var resp: protocol.Response = .{
             .header = .{
                 .kind = @backingInt(protocol.ResponseKind.ack),
@@ -1903,11 +1903,79 @@ fn writeHtmlEscaped(writer: anytype, text: []const u8) !void {
     for (text) |ch| {
         switch (ch) {
             '&' => try writer.writeAll("&amp;"),
-            '<" => try writer.writeAll("&lt;"),
+            '<' => try writer.writeAll("&lt;"),
             '>' => try writer.writeAll("&gt;"),
             '"' => try writer.writeAll("&quot;"),
             '\'' => try writer.writeAll("&#39;"),
             else => try writer.writeByte(ch),
         }
     }
+}
+
+fn writeJsonEscaped(writer: anytype, text: []const u8) !void {
+    try writer.writeByte('"');
+    var i: usize = 0;
+    while (i < text.len) {
+        const ch = text[i];
+        switch (ch) {
+            '"' => {
+                try writer.writeAll("\\\"");
+                i += 1;
+            },
+            '\\' => {
+                try writer.writeAll("\\\\");
+                i += 1;
+            },
+            '\n' => {
+                try writer.writeAll("\\n");
+                i += 1;
+            },
+            '\r' => {
+                try writer.writeAll("\\r");
+                i += 1;
+            },
+            '\t' => {
+                try writer.writeAll("\\t");
+                i += 1;
+            },
+            else => {
+                if (ch < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{ch});
+                    i += 1;
+                } else if (ch < 0x80) {
+                    try writer.writeByte(ch);
+                    i += 1;
+                } else {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch 0;
+                    if (seq_len >= 2 and i + seq_len <= text.len and (std.unicode.utf8Decode(text[i .. i + seq_len]) catch null) != null) {
+                        try writer.writeAll(text[i .. i + seq_len]);
+                        i += seq_len;
+                    } else {
+                        try writer.writeAll("\\ufffd");
+                        i += 1;
+                    }
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
+
+fn hashBytes(h: *u64, bytes: []const u8) void {
+    for (bytes) |b| {
+        h.* ^= b;
+        h.* *%= 1099511628211;
+    }
+}
+
+fn hashU32(h: *u64, v: u32) void {
+    hashBytes(h, std.mem.asBytes(&v));
+}
+
+fn hashU64(h: *u64, v: u64) void {
+    hashBytes(h, std.mem.asBytes(&v));
+}
+
+test {
+    _ = @import("etch_tests.zig");
 }
