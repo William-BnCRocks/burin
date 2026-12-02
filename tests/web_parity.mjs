@@ -514,6 +514,12 @@ async function checkWasmAndDomHostParity() {
   assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), "false", "Unchecked tab (role=12) must set aria-selected=false");
   host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_CHECKED, role: 12, nodeId: 9604, flags: dom.PATCH_FLAG_CHECKED }));
   assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), "true", "OP_SET_CHECKED on tab (role=12) must update aria-selected=true");
+  // Role change must clear inapplicable ARIA state attributes.
+  host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 2, nodeId: 9604, parentId: 9602, flags: dom.PATCH_FLAG_CHECKED, text: "Switched" }));
+  assert.equal(host.nodes.get(9604)?.getAttribute("role"), "switch");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-checked"), "true");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-selected"), null, "Role change from tab to switch must clear aria-selected");
+  assert.equal(host.nodes.get(9604)?.getAttribute("aria-pressed"), null, "Role change from tab to switch must clear aria-pressed");
 
   // Verify WebGL2 uber fragment shader includes per-corner sdRoundedBox4 and premultiplied alpha output,
   // and BurinWebGL2Island configures gl.ONE, gl.ONE_MINUS_SRC_ALPHA for transparent canvas islands.

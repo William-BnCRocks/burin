@@ -19,8 +19,38 @@ export declare const OP_MOUNT_ISLAND = 10;
 export declare const OP_RESYNC = 11;
 export declare const OP_REMOVE_SURFACE = 12;
 
-export declare const ROLE_TAG: Readonly<Partial<Record<number, string>>>;
-export declare const ROLE_NAME: Readonly<Partial<Record<number, string>>>;
+export declare const ROLE_TAG: Readonly<{
+  0: "div";
+  1: "button";
+  2: "button";
+  3: "p";
+  4: "span";
+  5: "div";
+  6: "h2";
+  7: "nav";
+  8: "a";
+  9: "input";
+  10: "canvas";
+  11: "div";
+  12: "button";
+  [role: number]: string | undefined;
+}>;
+export declare const ROLE_NAME: Readonly<{
+  0: "container";
+  1: "button";
+  2: "switch_ctrl";
+  3: "text";
+  4: "badge";
+  5: "panel";
+  6: "heading";
+  7: "nav";
+  8: "link";
+  9: "input";
+  10: "canvas_island";
+  11: "tablist";
+  12: "tab";
+  [role: number]: string | undefined;
+}>;
 
 export declare const WEBGL2_UBER_VERTEX_GLSL: string;
 export declare const WEBGL2_UBER_FRAGMENT_GLSL: string;

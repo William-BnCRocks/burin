@@ -451,3 +451,30 @@ test "nested inner nav inside outer nav preserves traversal order and relative c
     const pos_b = std.mem.indexOf(u8, html, "data-node-id=\"5\"") orelse return error.TestUnexpectedResult;
     try std.testing.expect(pos_outer < pos_inner and pos_inner < pos_a and pos_a < pos_b);
 }
+
+test "a11y ARIA DOM mirror emits tablist, tab aria-selected, and button aria-pressed" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(layout.LayoutArena);
+    defer gpa.destroy(arena);
+    arena.* = .{};
+
+    const snap = try gpa.create(A11ySnapshot);
+    defer gpa.destroy(snap);
+
+    _ = try arena.upsertNode(1, 0, .{ .fill_w = true, .fill_h = true }, "root");
+    _ = try arena.upsertNode(2, 1, .{ .width = 240, .height = 36, .role = .tablist }, "Views");
+    _ = try arena.upsertNode(3, 2, .{ .width = 100, .height = 32, .focusable = true, .checked = true, .role = .tab }, "Overview");
+    _ = try arena.upsertNode(4, 2, .{ .width = 100, .height = 32, .focusable = true, .checked = false, .role = .tab }, "Metrics");
+    _ = try arena.upsertNode(5, 1, .{ .width = 90, .height = 32, .focusable = true, .checked = true, .role = .button }, "Pinned");
+    arena.computeLayout(400, 300);
+    snap.capture(arena);
+
+    var html_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&html_buf);
+    try snap.writeAriaDomMirrorHtml(0, &fbs);
+    const html = fbs.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, html, "<div role=\"tablist\" data-node-id=\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" role=\"tab\" aria-selected=\"true\" data-node-id=\"3\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" role=\"tab\" aria-selected=\"false\" data-node-id=\"4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<button type=\"button\" data-node-id=\"5\" aria-pressed=\"true\"") != null);
+}
