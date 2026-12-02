@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <limits.h>
 #include <stdint.h>
@@ -807,7 +808,7 @@ static void translate_evdev_fallback(
     };
 
     *out_utf8_len = 0;
-    *out_keysym = evdev_key;
+    *out_keysym = 0U;
 
     if (evdev_key < 64U) {
         char ch = (mods & BURIN_MOD_SHIFT) ? k_shifted[evdev_key] : k_unshifted[evdev_key];
@@ -875,7 +876,9 @@ static void translate_evdev_key(
 }
 
 static int hotkey_keysym_matches(uint32_t registered_sym, uint32_t translated_sym, uint32_t raw_evdev_key) {
-    if (registered_sym == translated_sym || registered_sym == raw_evdev_key) return 1;
+    (void)raw_evdev_key;
+    if (registered_sym == 0U || translated_sym == 0U) return 0;
+    if (registered_sym == translated_sym) return 1;
     if (registered_sym >= 'A' && registered_sym <= 'Z' && (registered_sym + 32U) == translated_sym) return 1;
     if (registered_sym >= 'a' && registered_sym <= 'z' && (registered_sym - 32U) == translated_sym) return 1;
     return 0;
@@ -1087,7 +1090,7 @@ static void seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
             }
         }
     } else if (g_wl.pointer) {
-        release_wayland_proxy_if_ver((struct wl_proxy *)g_wl.pointer, 0U, 3U);
+        release_wayland_proxy_if_ver((struct wl_proxy *)g_wl.pointer, 1U, 3U); /* WL_POINTER_RELEASE */
         g_wl.pointer = NULL;
     }
 
@@ -1134,12 +1137,18 @@ static void data_source_send(void *data, struct wl_data_source *src, const char 
     (void)mime;
     if (fd >= 0) {
         if (g_clipboard_len > 0) {
-            sigset_t pipe_set, old_set;
+            sigset_t pipe_set, old_set, pending_before;
             sigemptyset(&pipe_set);
             sigaddset(&pipe_set, SIGPIPE);
+            sigemptyset(&pending_before);
+            int had_pending = (sigpending(&pending_before) == 0 && sigismember(&pending_before, SIGPIPE) == 1);
             int blocked = (pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set) == 0);
+            if (blocked && !had_pending) {
+                sigemptyset(&pending_before);
+                had_pending = (sigpending(&pending_before) == 0 && sigismember(&pending_before, SIGPIPE) == 1);
+            }
             ssize_t wr = write(fd, g_clipboard_utf8, g_clipboard_len);
-            if (wr < 0 && errno == EPIPE && blocked) {
+            if (wr < 0 && errno == EPIPE && blocked && !had_pending) {
                 struct timespec ts = { 0, 0 };
                 (void)sigtimedwait(&pipe_set, NULL, &ts);
             }
@@ -1281,35 +1290,52 @@ static void data_device_selection(void *data, struct wl_data_device *dev, struct
         g_wl.selection_offer_has_text = 1;
     }
 
-    /* If another Wayland client owns the selection, pull the offered UTF-8 text into g_clipboard_utf8. */
-    if (!g_wl.data_src && (g_wl.selection_offer_has_utf8 || g_wl.selection_offer_has_text)) {
-        int fds[2];
-        if (pipe(fds) == 0) {
-            const char *mime = g_wl.selection_offer_has_utf8 ? "text/plain;charset=utf-8" : "text/plain";
-            g_wl_api.proxy_marshal_flags(
-                (struct wl_proxy *)id,
-                1U, /* WL_DATA_OFFER_RECEIVE */
-                NULL,
-                g_wl_api.proxy_get_version((struct wl_proxy *)id),
-                0U,
-                mime,
-                fds[1]
-            );
-            close(fds[1]);
-            if (g_wl_api.display_flush && g_wl.display) {
-                g_wl_api.display_flush(g_wl.display);
+    /* If another Wayland client owns the selection, invalidate stale cache and pull offered UTF-8 text. */
+    if (!g_wl.data_src) {
+        g_clipboard_len = 0;
+        g_clipboard_utf8[0] = 0;
+        if (g_wl.selection_offer_has_utf8 || g_wl.selection_offer_has_text) {
+            int fds[2];
+            if (pipe(fds) == 0) {
+                int fl = fcntl(fds[0], F_GETFL, 0);
+                if (fl >= 0) (void)fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+                const char *mime = g_wl.selection_offer_has_utf8 ? "text/plain;charset=utf-8" : "text/plain";
+                g_wl_api.proxy_marshal_flags(
+                    (struct wl_proxy *)id,
+                    1U, /* WL_DATA_OFFER_RECEIVE */
+                    NULL,
+                    g_wl_api.proxy_get_version((struct wl_proxy *)id),
+                    0U,
+                    mime,
+                    fds[1]
+                );
+                close(fds[1]);
+                if (g_wl_api.display_flush && g_wl.display) {
+                    g_wl_api.display_flush(g_wl.display);
+                }
+                uint8_t tmp[sizeof(g_clipboard_utf8)];
+                size_t total = 0;
+                while (total < sizeof(tmp)) {
+                    struct pollfd pfd;
+                    pfd.fd = fds[0];
+                    pfd.events = POLLIN;
+                    pfd.revents = 0;
+                    int pr = poll(&pfd, 1, 25);
+                    if (pr <= 0) break;
+                    ssize_t rd = read(fds[0], tmp + total, sizeof(tmp) - total);
+                    if (rd > 0) {
+                        total += (size_t)rd;
+                    } else if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                close(fds[0]);
+                size_t safe = utf8_safe_prefix_len(tmp, total, sizeof(g_clipboard_utf8));
+                if (safe > 0) memcpy(g_clipboard_utf8, tmp, safe);
+                g_clipboard_len = safe;
             }
-            uint8_t tmp[sizeof(g_clipboard_utf8)];
-            size_t total = 0;
-            while (total < sizeof(tmp)) {
-                ssize_t rd = read(fds[0], tmp + total, sizeof(tmp) - total);
-                if (rd <= 0) break;
-                total += (size_t)rd;
-            }
-            close(fds[0]);
-            size_t safe = utf8_safe_prefix_len(tmp, total, sizeof(g_clipboard_utf8));
-            if (safe > 0) memcpy(g_clipboard_utf8, tmp, safe);
-            g_clipboard_len = safe;
         }
     }
 }
@@ -1823,6 +1849,7 @@ void burin_linux_set_ime_caret(uint32_t surface_id, int32_t x, int32_t y, int32_
     slot->ime_caret[2] = height;
 }
 
+/* Returns the active IME composition UTF-8 buffer; reports *out_len = 0 until zwp_text_input_v3 is wired. */
 const uint8_t *burin_linux_get_ime_composition_utf8(size_t *out_len) {
     if (out_len) *out_len = g_ime_preedit_len;
     return g_ime_preedit_utf8;
@@ -1898,7 +1925,7 @@ static void teardown_wayland_runtime(void) {
         g_wl.data_mgr = NULL;
     }
     if (g_wl.pointer) {
-        release_wayland_proxy_if_ver((struct wl_proxy *)g_wl.pointer, 0U, 3U);
+        release_wayland_proxy_if_ver((struct wl_proxy *)g_wl.pointer, 1U, 3U); /* WL_POINTER_RELEASE */
         g_wl.pointer = NULL;
     }
     if (g_wl.keyboard) {

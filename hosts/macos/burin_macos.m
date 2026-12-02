@@ -339,13 +339,15 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 @end
 
 @interface BurinMetalView : MTKView <MTKViewDelegate, NSTextInputClient> {
-    id<MTLBuffer>    _instanceBufs[BURIN_MACOS_FRAME_RING];
-    uint32_t         _frameSlot;
-    uint8_t         *_cpuBgra;
-    size_t           _cpuBgraCap;
-    NSMutableString *_markedText;
-    NSRange          _markedRange;
-    NSRange          _selectedRange;
+    id<MTLBuffer>        _instanceBufs[BURIN_MACOS_FRAME_RING];
+    id<MTLTexture>       _cpuFrameTexs[BURIN_MACOS_FRAME_RING];
+    dispatch_semaphore_t _frameSema;
+    uint32_t             _frameSlot;
+    uint8_t             *_cpuBgra;
+    size_t               _cpuBgraCap;
+    NSMutableString     *_markedText;
+    NSRange              _markedRange;
+    NSRange              _selectedRange;
 }
 @property (nonatomic, assign) uint32_t surfaceId;
 @property (nonatomic, assign) BurinHandle *kernel;
@@ -353,7 +355,6 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
 @property (nonatomic, strong) id<MTLTexture> atlasTex;
 @property (nonatomic, strong) id<MTLTexture> imageTex;
-@property (nonatomic, strong) id<MTLTexture> cpuFrameTex;
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
 @end
 
@@ -369,6 +370,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     self.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
     self.clearColor = MTLClearColorMake(0.031, 0.039, 0.055, 0.0);
     self.layer.opaque = NO;
+    _frameSema = dispatch_semaphore_create(BURIN_MACOS_FRAME_RING);
     _frameSlot = 0;
     _cpuBgra = NULL;
     _cpuBgraCap = 0;
@@ -453,6 +455,12 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 }
 
 - (void)drawInMTKView:(MTKView *)view {
+    if (!self.kernel || !self.device || !self.pipeline || !self.queue) return;
+    if (_frameSema && dispatch_semaphore_wait(_frameSema, DISPATCH_TIME_NOW) != 0) {
+        return;
+    }
+    dispatch_semaphore_t sema = _frameSema;
+
     NSSize logical = self.bounds.size;
     uint32_t lw = (uint32_t)(logical.width > 1.0 ? logical.width : 960);
     uint32_t lh = (uint32_t)(logical.height > 1.0 ? logical.height : 540);
@@ -462,10 +470,20 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                       ? (float)self.window.backingScaleFactor
                       : 1.0f;
 
+    uint32_t ringIdx = _frameSlot % BURIN_MACOS_FRAME_RING;
+    id<MTLBuffer> curBuf = _instanceBufs[ringIdx];
+    MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (!rpd || !drawable || !curBuf || !curBuf.contents) {
+        if (sema) dispatch_semaphore_signal(sema);
+        return;
+    }
+
     MacSurfaceSlot *slot = find_surface_slot(self.surfaceId);
     int focused = slot ? slot->is_focused : 1;
     int low_power = burin_macos_is_low_power_mode_active();
     int has_cpu_frame = 0;
+    id<MTLTexture> curCpuTex = nil;
 
     if (g_callbacks.on_frame) {
         size_t needed = (size_t)lw * (size_t)lh * 4U;
@@ -479,41 +497,32 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         }
         if (_cpuBgra && _cpuBgraCap >= needed) {
             g_callbacks.on_frame(g_user_data, self.surfaceId, _cpuBgra, lw, lh, scale, focused, low_power);
-            if (self.device) {
-                if (!self.cpuFrameTex || self.cpuFrameTex.width != lw || self.cpuFrameTex.height != lh) {
-                    MTLTextureDescriptor *ftd = [MTLTextureDescriptor
-                        texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                     width:lw
-                                                    height:lh
-                                                 mipmapped:NO];
-                    self.cpuFrameTex = [self.device newTextureWithDescriptor:ftd];
-                }
-                if (self.cpuFrameTex) {
-                    [self.cpuFrameTex replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
-                                        mipmapLevel:0
-                                          withBytes:_cpuBgra
-                                        bytesPerRow:(NSUInteger)lw * 4U];
-                    has_cpu_frame = 1;
-                }
+            curCpuTex = _cpuFrameTexs[ringIdx];
+            if (!curCpuTex || curCpuTex.width != lw || curCpuTex.height != lh) {
+                MTLTextureDescriptor *ftd = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                 width:lw
+                                                height:lh
+                                             mipmapped:NO];
+                curCpuTex = [self.device newTextureWithDescriptor:ftd];
+                _cpuFrameTexs[ringIdx] = curCpuTex;
+            }
+            if (curCpuTex) {
+                [curCpuTex replaceRegion:MTLRegionMake2D(0, 0, lw, lh)
+                             mipmapLevel:0
+                               withBytes:_cpuBgra
+                             bytesPerRow:(NSUInteger)lw * 4U];
+                has_cpu_frame = 1;
             }
         }
     }
 
-    if (!self.kernel) return;
     uint32_t count = burin_kernel_step(self.kernel, 8333333ULL);
-
-    if (!self.device || !self.pipeline || !self.queue) return;
-    MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
-    id<CAMetalDrawable> drawable = view.currentDrawable;
-    if (!rpd || !drawable) return;
-
     const BurinInstance *insts = burin_kernel_draw_list_ptr(self.kernel);
     uint32_t max_kernel_insts = has_cpu_frame ? 4095U : 4096U;
     if (count > max_kernel_insts) count = max_kernel_insts;
 
-    id<MTLBuffer> curBuf = _instanceBufs[_frameSlot % BURIN_MACOS_FRAME_RING];
     _frameSlot = (_frameSlot + 1U) % BURIN_MACOS_FRAME_RING;
-    if (!curBuf || !curBuf.contents) return;
 
     BurinInstance *dst = (BurinInstance *)curBuf.contents;
     uint32_t total_count = 0;
@@ -542,13 +551,23 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     }
 
     id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
+    if (!cmd) {
+        if (sema) dispatch_semaphore_signal(sema);
+        return;
+    }
+    if (sema) {
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+            (void)cb;
+            dispatch_semaphore_signal(sema);
+        }];
+    }
     id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
     if (self.pipeline && total_count > 0) {
         ViewportUniform vp = {
             .size = { (float)lw, (float)lh },
             .atlas_size = { 512.0f, 512.0f },
         };
-        id<MTLTexture> activeImageTex = (has_cpu_frame && self.cpuFrameTex) ? self.cpuFrameTex : self.imageTex;
+        id<MTLTexture> activeImageTex = (has_cpu_frame && curCpuTex) ? curCpuTex : self.imageTex;
         [enc setRenderPipelineState:self.pipeline];
         [enc setVertexBytes:&vp length:sizeof(vp) atIndex:0];
         [enc setVertexBuffer:curBuf offset:0 atIndex:1];
@@ -802,12 +821,22 @@ void burin_macos_apply_vibrancy_backdrop(
         slot->window.backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
         if (slot->effect_view) {
             slot->effect_view.state = NSVisualEffectStateInactive;
+            slot->effect_view.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        }
+        if (slot->metal_view) {
+            slot->metal_view.clearColor = MTLClearColorMake((double)r, (double)g, (double)b, (double)a);
+            slot->metal_view.layer.opaque = YES;
         }
     } else {
         slot->window.opaque = NO;
         slot->window.backgroundColor = [NSColor clearColor];
         if (slot->effect_view) {
+            slot->effect_view.blendingMode = NSVisualEffectBlendingModeBehindWindow;
             slot->effect_view.state = NSVisualEffectStateActive;
+        }
+        if (slot->metal_view) {
+            slot->metal_view.clearColor = MTLClearColorMake(0.031, 0.039, 0.055, 0.0);
+            slot->metal_view.layer.opaque = NO;
         }
     }
     if (g_callbacks.on_backdrop_state) {

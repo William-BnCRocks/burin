@@ -51,7 +51,10 @@ void burin_linux_status_item_destroy(void);
 int  burin_linux_register_hotkey(int32_t id, uint32_t modifiers, uint32_t keysym);
 int  burin_linux_unregister_hotkey(int32_t id);
 
-/* Wayland UTF-8 clipboard, IME preedit/caret geometry, and system TTF font loader. */
+/* Wayland UTF-8 clipboard, IME preedit/caret geometry, and system TTF font loader.
+ * Note: zwp_text_input_v3 compositor IME integration is not wired in the minimal core Wayland host;
+ * burin_linux_set_ime_caret stores caret geometry locally on the surface slot and
+ * burin_linux_get_ime_composition_utf8 reports an empty composition (*out_len = 0). */
 int            burin_linux_set_clipboard_utf8(const uint8_t *utf8, size_t utf8_len);
 size_t         burin_linux_get_clipboard_utf8(uint8_t *out_utf8, size_t out_cap);
 void           burin_linux_set_ime_caret(uint32_t surface_id, int32_t x, int32_t y, int32_t height);
