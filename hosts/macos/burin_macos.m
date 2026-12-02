@@ -20,11 +20,6 @@ typedef struct {
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
 @property (nonatomic, strong) id<MTLBuffer> instanceBuf;
-@property (nonatomic, strong) id<MTLBuffer> emptyCurveBuf;
-@property (nonatomic, strong) id<MTLBuffer> emptyBandBuf;
-@property (nonatomic, strong) id<MTLTexture> emptyGlyphTex;
-@property (nonatomic, strong) id<MTLTexture> emptyImageTex;
-@property (nonatomic, strong) id<MTLSamplerState> linearSampler;
 @property (nonatomic, assign) CFTimeInterval lastTick;
 @end
 
@@ -43,26 +38,6 @@ typedef struct {
     self.queue = [device newCommandQueue];
     self.instanceBuf = [device newBufferWithLength:4096 * sizeof(BurinInstance)
                                            options:MTLResourceStorageModeShared];
-    self.emptyCurveBuf = [device newBufferWithLength:64
-                                             options:MTLResourceStorageModeShared];
-    self.emptyBandBuf = [device newBufferWithLength:256
-                                            options:MTLResourceStorageModeShared];
-    MTLTextureDescriptor *glyphDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                                           width:1
-                                                          height:1
-                                                       mipmapped:NO];
-    self.emptyGlyphTex = [device newTextureWithDescriptor:glyphDesc];
-    MTLTextureDescriptor *imgDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                           width:1
-                                                          height:1
-                                                       mipmapped:NO];
-    self.emptyImageTex = [device newTextureWithDescriptor:imgDesc];
-    MTLSamplerDescriptor *sampDesc = [MTLSamplerDescriptor new];
-    sampDesc.minFilter = MTLSamplerMinMagFilterLinear;
-    sampDesc.magFilter = MTLSamplerMinMagFilterLinear;
-    self.linearSampler = [device newSamplerStateWithDescriptor:sampDesc];
     self.lastTick = CACurrentMediaTime();
 
     NSError *err = nil;
@@ -120,11 +95,6 @@ typedef struct {
     [enc setFragmentBytes:&uni length:sizeof(uni) atIndex:0];
     [enc setVertexBuffer:self.instanceBuf offset:0 atIndex:1];
     [enc setFragmentBuffer:self.instanceBuf offset:0 atIndex:1];
-    [enc setFragmentBuffer:self.emptyCurveBuf offset:0 atIndex:2];
-    [enc setFragmentBuffer:self.emptyBandBuf offset:0 atIndex:3];
-    [enc setFragmentTexture:self.emptyGlyphTex atIndex:0];
-    [enc setFragmentTexture:self.emptyImageTex atIndex:1];
-    [enc setFragmentSamplerState:self.linearSampler atIndex:0];
     if (count > 0) {
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:count];
     }
