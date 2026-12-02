@@ -127,8 +127,8 @@ pub const VectorFont = struct {
     /// missing-glyph fallback boxes:
     /// `·` (U+00B7), `×` (U+00D7), `−` (U+2212), `–` (U+2013), `—` (U+2014),
     /// `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026),
-    /// `‹` (U+2039), `›` (U+203A), `↵` (U+21B5), `↗` (U+2197), `✓` (U+2713),
-    /// `↶` (U+21B6), `↷` (U+21B7).
+    /// `‹` (U+2039), `›` (U+203A), `←` (U+2190), `↑` (U+2191), `→` (U+2192), `↓` (U+2193),
+    /// `↵` (U+21B5), `↗` (U+2197), `▾` (U+25BE), `✓` (U+2713), `↶` (U+21B6), `↷` (U+21B7).
     pub fn populateCommonUiSymbols(self: *VectorFont) void {
         // U+00B7: Middle dot (·)
         if (self.registerGlyph(0x00B7, 0.44)) |g| {
@@ -230,6 +230,44 @@ pub const VectorFont = struct {
         if (self.registerGlyph(0x201D, 0.56)) |g| {
             g.addSegment(OutlineSegment.quad(0.32, 0.22, 0.48, 0.30, 0.28, 0.44)) catch {};
             g.addSegment(OutlineSegment.quad(0.64, 0.22, 0.80, 0.30, 0.60, 0.44)) catch {};
+        } else |_| {}
+
+        // U+2190: Leftwards arrow (←)
+        if (self.registerGlyph(0x2190, 0.72)) |g| {
+            g.addSegment(OutlineSegment.line(0.16, 0.52, 0.84, 0.52)) catch {};
+            g.addSegment(OutlineSegment.line(0.46, 0.24, 0.16, 0.52)) catch {};
+            g.addSegment(OutlineSegment.line(0.46, 0.80, 0.16, 0.52)) catch {};
+        } else |_| {}
+
+        // U+2191: Upwards arrow (↑)
+        if (self.registerGlyph(0x2191, 0.72)) |g| {
+            g.addSegment(OutlineSegment.line(0.50, 0.18, 0.50, 0.86)) catch {};
+            g.addSegment(OutlineSegment.line(0.22, 0.46, 0.50, 0.18)) catch {};
+            g.addSegment(OutlineSegment.line(0.78, 0.46, 0.50, 0.18)) catch {};
+        } else |_| {}
+
+        // U+2192: Rightwards arrow (→)
+        if (self.registerGlyph(0x2192, 0.72)) |g| {
+            g.addSegment(OutlineSegment.line(0.16, 0.52, 0.84, 0.52)) catch {};
+            g.addSegment(OutlineSegment.line(0.54, 0.24, 0.84, 0.52)) catch {};
+            g.addSegment(OutlineSegment.line(0.54, 0.80, 0.84, 0.52)) catch {};
+        } else |_| {}
+
+        // U+2193: Downwards arrow (↓)
+        if (self.registerGlyph(0x2193, 0.72)) |g| {
+            g.addSegment(OutlineSegment.line(0.50, 0.18, 0.50, 0.86)) catch {};
+            g.addSegment(OutlineSegment.line(0.22, 0.58, 0.50, 0.86)) catch {};
+            g.addSegment(OutlineSegment.line(0.78, 0.58, 0.50, 0.86)) catch {};
+        } else |_| {}
+
+        // U+25BE: Black down-pointing small triangle (▾)
+        if (self.registerGlyph(0x25BE, 0.64)) |g| {
+            g.addSegment(OutlineSegment.line(0.18, 0.36, 0.82, 0.36)) catch {};
+            g.addSegment(OutlineSegment.line(0.18, 0.36, 0.50, 0.76)) catch {};
+            g.addSegment(OutlineSegment.line(0.82, 0.36, 0.50, 0.76)) catch {};
+            g.addSegment(OutlineSegment.line(0.26, 0.46, 0.74, 0.46)) catch {};
+            g.addSegment(OutlineSegment.line(0.34, 0.56, 0.66, 0.56)) catch {};
+            g.addSegment(OutlineSegment.line(0.42, 0.66, 0.58, 0.66)) catch {};
         } else |_| {}
     }
 

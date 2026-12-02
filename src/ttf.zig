@@ -18,8 +18,9 @@ pub const MAX_SIMPLE_POINTS: usize = 256;
 pub const MAX_SIMPLE_CONTOURS: usize = 32;
 pub const MAX_COMPOUND_COMPONENTS: usize = 8;
 
-/// Common typographic punctuation codepoints indexed by `TtfFace` in addition to ASCII 0x20..0x7E:
-/// `–` (U+2013), `—` (U+2014), `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026).
+/// Common typographic punctuation and UI symbol codepoints indexed by `TtfFace` in addition to ASCII 0x20..0x7E:
+/// `–` (U+2013), `—` (U+2014), `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026),
+/// `←` (U+2190), `↑` (U+2191), `→` (U+2192), `↓` (U+2193), `▾` (U+25BE).
 pub const EXTRA_PUNCT_CPS = [_]u21{
     0x2013, // – en dash
     0x2014, // — em dash
@@ -28,6 +29,11 @@ pub const EXTRA_PUNCT_CPS = [_]u21{
     0x201C, // “ left double quote
     0x201D, // ” right double quote
     0x2026, // … horizontal ellipsis
+    0x2190, // ← leftwards arrow
+    0x2191, // ↑ upwards arrow
+    0x2192, // → rightwards arrow
+    0x2193, // ↓ downwards arrow
+    0x25BE, // ▾ black down-pointing small triangle
 };
 pub const FACE_GLYPH_COUNT: usize = font_data.GLYPH_COUNT + EXTRA_PUNCT_CPS.len;
 
@@ -199,7 +205,7 @@ pub const TtfFace = struct {
     pub fn glyphRecordCodepoint(self: *const TtfFace, cp: u21) ?font_data.GlyphRecord {
         const idx = codepointToFaceIndex(cp) orelse return null;
         const g = self.glyphs[idx];
-        if (idx >= font_data.GLYPH_COUNT and g.advance == 0 and g.curve_len == 0) return null;
+        if (idx >= font_data.GLYPH_COUNT and (g.advance == 0 or g.curve_len == 0)) return null;
         return g;
     }
 
@@ -1542,12 +1548,14 @@ pub fn glyphPixelBox(codepoint: u8, px_height: u16) struct { width: u16, height:
     return glyphPixelBoxForFace(null, codepoint, px_height);
 }
 
-pub fn glyphPixelBoxForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: u16) struct { width: u16, height: u16, advance: f32 } {
+pub const GlyphPixelBox = struct { width: u16, height: u16, advance: f32 };
+
+pub fn glyphPixelBoxForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: u16) GlyphPixelBox {
     return glyphPixelBoxForFaceCodepoint(face_opt, codepoint, px_height) orelse
         glyphPixelBoxForFaceCodepoint(face_opt, '?', px_height).?;
 }
 
-pub fn glyphPixelBoxForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: u16) ?struct { width: u16, height: u16, advance: f32 } {
+pub fn glyphPixelBoxForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: u16) ?GlyphPixelBox {
     const use_face = face_opt != null and face_opt.?.loaded;
     const g = if (use_face)
         (face_opt.?.glyphRecordCodepoint(codepoint) orelse return null)
