@@ -281,7 +281,10 @@ pub const TtfFace = struct {
         const desc = readI16Be(hhea, 6) orelse return error.InvalidMetrics;
         const lgap = readI16Be(hhea, 8) orelse return error.InvalidMetrics;
         const num_hmetrics = readU16Be(hhea, 34) orelse return error.InvalidMetrics;
-        if (asc <= desc or num_hmetrics == 0) return error.InvalidMetrics;
+        if (asc <= desc or num_hmetrics == 0 or num_hmetrics > num_glyphs) return error.InvalidMetrics;
+        const min_hmtx_len: usize = @as(usize, num_hmetrics) * 4 + @as(usize, num_glyphs - num_hmetrics) * 2;
+        if (hmtx.len < min_hmtx_len) return error.InvalidTableBounds;
+        try validateCmapTable(cmap);
 
         // Parse into a fresh temporary workspace state before committing to `self` (atomic on error).
         var temp_glyphs: [FACE_GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
@@ -364,10 +367,6 @@ pub const TtfFace = struct {
                 &g_ymax,
                 0,
             ) catch |err| {
-                if (gi >= font_data.GLYPH_COUNT) {
-                    temp_curve_count = @as(u32, curve_start);
-                    continue;
-                }
                 return switch (err) {
                     error.GlyphComplexityExceeded => error.InvalidTableBounds,
                     else => |e| e,
@@ -457,6 +456,38 @@ fn readHMetrics(hmtx: []const u8, num_hmetrics: u16, gid: u16) ?struct { advance
     const lsb_off: usize = @as(usize, num_hmetrics) * 4 + @as(usize, gid - num_hmetrics) * 2;
     const lsb = readI16Be(hmtx, lsb_off) orelse 0;
     return .{ .advance = adv, .lsb = lsb };
+}
+
+fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
+    if (cmap.len < 4) return error.InvalidTableBounds;
+    const num_tables = readU16Be(cmap, 2) orelse return error.InvalidTableBounds;
+    if (num_tables == 0) return error.InvalidTableBounds;
+    const records_end = 4 + @as(usize, num_tables) * 8;
+    if (records_end > cmap.len) return error.InvalidTableBounds;
+
+    var i: usize = 0;
+    while (i < num_tables) : (i += 1) {
+        const rec_off = 4 + i * 8;
+        const platform = readU16Be(cmap, rec_off) orelse return error.InvalidTableBounds;
+        const encoding = readU16Be(cmap, rec_off + 2) orelse return error.InvalidTableBounds;
+        const sub_off: usize = readU32Be(cmap, rec_off + 4) orelse return error.InvalidTableBounds;
+        if (sub_off >= cmap.len) return error.InvalidTableBounds;
+        const is_unicode = (platform == 3 and (encoding == 1 or encoding == 10)) or platform == 0;
+        if (!is_unicode) continue;
+        const fmt = readU16Be(cmap, sub_off) orelse return error.InvalidTableBounds;
+        if (fmt == 12) {
+            const decl_len = readU32Be(cmap, sub_off + 4) orelse return error.InvalidTableBounds;
+            if (decl_len < 16 or decl_len > cmap.len - sub_off) return error.InvalidTableBounds;
+            const n_groups = readU32Be(cmap, sub_off + 12) orelse return error.InvalidTableBounds;
+            if (@as(u64, 16) + @as(u64, n_groups) * 12 > decl_len) return error.InvalidTableBounds;
+        } else if (fmt == 4) {
+            const decl_len = readU16Be(cmap, sub_off + 2) orelse return error.InvalidTableBounds;
+            if (decl_len < 14 or decl_len > cmap.len - sub_off) return error.InvalidTableBounds;
+            const seg_count_x2 = readU16Be(cmap, sub_off + 6) orelse return error.InvalidTableBounds;
+            if (seg_count_x2 < 2 or (seg_count_x2 & 1) != 0) return error.InvalidTableBounds;
+            if (16 + @as(usize, seg_count_x2) * 4 > decl_len) return error.InvalidTableBounds;
+        }
+    }
 }
 
 fn lookupCmapGlyphId(cmap: []const u8, cp: u21) u16 {
@@ -681,7 +712,7 @@ fn extractGlyphCurves(
 
     // Compound glyph (bounded depth up to 4 levels, with 2x2 F2Dot14 transform matrix).
     if (num_contours < 0) {
-        if (depth >= 4) return;
+        if (depth >= 4) return error.GlyphComplexityExceeded;
         var pos: usize = 10;
         var comp_idx: usize = 0;
         while (comp_idx < MAX_COMPOUND_COMPONENTS) : (comp_idx += 1) {
@@ -727,6 +758,7 @@ fn extractGlyphCurves(
             if (comp_gid >= num_glyphs) return error.InvalidTableBounds;
             if (!args_are_xy) {
                 if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
+                if (comp_idx + 1 == MAX_COMPOUND_COMPONENTS) return error.GlyphComplexityExceeded;
                 continue;
             }
             const off = try transformPointF2Dot14(arg1, arg2, mat, dx, dy);
@@ -767,6 +799,7 @@ fn extractGlyphCurves(
             );
 
             if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
+            if (comp_idx + 1 == MAX_COMPOUND_COMPONENTS) return error.GlyphComplexityExceeded;
         }
     }
 }
