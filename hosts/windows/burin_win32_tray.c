@@ -501,3 +501,4 @@ int burin_win32_reposition_anchored_surface(uint32_t surface_id) {
     InvalidateRect(slot->hwnd, NULL, FALSE);
     return 1;
 }
+
