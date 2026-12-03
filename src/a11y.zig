@@ -674,6 +674,7 @@ pub const ActionSurface = struct {
     count: u32 = 0,
     next_seq: u64 = 1,
     next_node_incarnation: u64 = 1,
+    allocated_floor: u64 = 1,
 
     pub fn init(surface_id: u32) ActionSurface {
         return .{
@@ -684,6 +685,7 @@ pub const ActionSurface = struct {
             .count = 0,
             .next_seq = 1,
             .next_node_incarnation = 1,
+            .allocated_floor = 1,
         };
     }
 
@@ -757,26 +759,43 @@ pub const ActionSurface = struct {
             if (new_count >= MAX_SURFACE_ACTIONS) break;
             var item = raw;
             if (raw.node_incarnation != 0 and raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION) {
-                item.node_incarnation = raw.node_incarnation;
                 if (raw.node_incarnation >= self.next_node_incarnation) {
+                    item.node_incarnation = raw.node_incarnation;
                     self.next_node_incarnation = raw.node_incarnation + 1;
-                }
-            } else if (raw.node_incarnation > MAX_EXPLICIT_NODE_INCARNATION) {
-                var preserved_alloc_inc: u64 = 0;
-                if (raw.node_incarnation < self.next_node_incarnation) {
+                } else if (raw.node_incarnation >= self.allocated_floor) {
+                    item.node_incarnation = raw.node_incarnation;
+                } else {
+                    var preserved_inc: u64 = 0;
                     var old_idx: u32 = 0;
                     while (old_idx < self.count) : (old_idx += 1) {
                         const old = &self.items[old_idx];
                         if (old.action_id == item.action_id and old.node_incarnation == raw.node_incarnation) {
-                            preserved_alloc_inc = old.node_incarnation;
+                            preserved_inc = old.node_incarnation;
                             break;
                         }
                     }
+                    item.node_incarnation = if (preserved_inc != 0) preserved_inc else self.allocateNodeIncarnation();
                 }
-                if (preserved_alloc_inc != 0) {
-                    item.node_incarnation = preserved_alloc_inc;
+            } else if (raw.node_incarnation > MAX_EXPLICIT_NODE_INCARNATION) {
+                if (raw.node_incarnation >= self.allocated_floor and raw.node_incarnation < self.next_node_incarnation) {
+                    item.node_incarnation = raw.node_incarnation;
                 } else {
-                    item.node_incarnation = self.allocateNodeIncarnation();
+                    var preserved_alloc_inc: u64 = 0;
+                    if (raw.node_incarnation < self.next_node_incarnation) {
+                        var old_idx: u32 = 0;
+                        while (old_idx < self.count) : (old_idx += 1) {
+                            const old = &self.items[old_idx];
+                            if (old.action_id == item.action_id and old.node_incarnation == raw.node_incarnation) {
+                                preserved_alloc_inc = old.node_incarnation;
+                                break;
+                            }
+                        }
+                    }
+                    if (preserved_alloc_inc != 0) {
+                        item.node_incarnation = preserved_alloc_inc;
+                    } else {
+                        item.node_incarnation = self.allocateNodeIncarnation();
+                    }
                 }
             } else {
                 var reused_inc: u64 = 0;
@@ -854,6 +873,7 @@ pub const ActionSurface = struct {
             }
         }
         self.syncFocusFlags();
+        self.allocated_floor = self.next_node_incarnation;
     }
 
     /// Populates `ActionSurface` from an `A11ySnapshot` by extracting interactive action roles
