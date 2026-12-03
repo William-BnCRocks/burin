@@ -10,6 +10,7 @@ const theme = @import("theme.zig");
 const layout = @import("layout.zig");
 const dom_patch = @import("etch_dom_patch.zig");
 const platform = @import("platform.zig");
+const a11y = @import("a11y.zig");
 
 /// Stable C-ABI handle for embedding Burin inside thin native OS shells
 /// (macOS Metal/Cocoa, Win32, Wayland, or external language hosts).
@@ -25,6 +26,9 @@ const mobile_mod = @import("mobile.zig");
 
 /// Stable C-ABI handle for a zero-allocation mobile runtime state container (iOS/Android).
 pub const BurinMobileHandle = opaque {};
+
+/// Stable C-ABI handle for a generation-stamped per-surface ActionSurface + ActionInbox(64).
+pub const BurinActionSurfaceHandle = opaque {};
 
 pub export fn burin_kernel_create(width: u32, height: u32) ?*BurinHandle {
     if (width == 0 or height == 0) return null;
@@ -960,4 +964,388 @@ test "c abi platform idiom queries resolve macOS Aqua and Windows Fluent convent
     try std.testing.expect(metrics_2x[1] > metrics_2x[2]);
     try std.testing.expectApproxEqAbs(metrics_1x[0] * 2.0, metrics_2x[0], 0.001);
     try std.testing.expectApproxEqAbs(metrics_1x[1] * 2.0, metrics_2x[1], 0.001);
+}
+
+pub const BurinRectC = extern struct {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+};
+
+pub const BurinMonitorDescC = extern struct {
+    monitor_rect: BurinRectC,
+    work_area: BurinRectC,
+    scale_factor: f32,
+    is_primary: i32,
+};
+
+pub const BurinTrayPlacementC = extern struct {
+    x: i32,
+    y: i32,
+    phys_width: u32,
+    phys_height: u32,
+    logical_width: u32,
+    logical_height: u32,
+    inset_phys_x: i64,
+    inset_phys_y: i64,
+    scale_factor: f32,
+};
+
+pub const BurinActionDescC = extern struct {
+    action_id: u32,
+    label_utf8: ?[*:0]const u8,
+    enabled: u8,
+    focused: u8,
+    checked: u8,
+    reserved: u8,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+};
+
+pub const BurinActionItemC = extern struct {
+    action_id: u32,
+    enabled: u8,
+    focused: u8,
+    checked: u8,
+    label_len: u8,
+    label_utf8: [64]u8,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+};
+
+pub const BurinActionEventC = extern struct {
+    surface_id: u32,
+    action_id: u32,
+    generation: u64,
+    logical_x: f32,
+    logical_y: f32,
+    source: u8,
+    reserved: [3]u8,
+};
+
+const ActionSurfaceBox = struct {
+    surface: a11y.ActionSurface,
+    inbox: a11y.ActionInbox(64),
+};
+
+fn trayPlacementToC(p: platform.TrayPopupPlacement) BurinTrayPlacementC {
+    return .{
+        .x = p.x,
+        .y = p.y,
+        .phys_width = p.phys_width,
+        .phys_height = p.phys_height,
+        .logical_width = p.logical_width,
+        .logical_height = p.logical_height,
+        .inset_phys_x = p.inset_phys_x,
+        .inset_phys_y = p.inset_phys_y,
+        .scale_factor = p.scale_factor,
+    };
+}
+
+/// Computes deterministic bottom-right primary-monitor work-area placement for a borderless tray popup.
+/// Returns 1 on success, 0 on invalid arguments or degenerate work area.
+pub export fn burin_win32_compute_tray_placement(
+    primary_work_area: ?*const BurinRectC,
+    primary_scale: f32,
+    logical_width: u32,
+    logical_height: u32,
+    logical_inset_px: u32,
+    out_placement: ?*BurinTrayPlacementC,
+) i32 {
+    const wa = primary_work_area orelse return 0;
+    const dst = out_placement orelse return 0;
+    const placed = platform.computePrimaryWorkAreaPlacement(
+        .{ .left = wa.left, .top = wa.top, .right = wa.right, .bottom = wa.bottom },
+        primary_scale,
+        logical_width,
+        logical_height,
+        logical_inset_px,
+    ) orelse return 0;
+    dst.* = trayPlacementToC(placed);
+    return 1;
+}
+
+/// Resolves primary-monitor work-area placement across a multi-monitor topology (up to 32 monitors).
+/// Returns 1 on success, 0 on invalid arguments.
+pub export fn burin_win32_resolve_tray_placement(
+    monitors: ?[*]const BurinMonitorDescC,
+    monitor_count: usize,
+    pointer_x: i32,
+    pointer_y: i32,
+    logical_width: u32,
+    logical_height: u32,
+    logical_inset_px: u32,
+    out_placement: ?*BurinTrayPlacementC,
+) i32 {
+    const src = monitors orelse return 0;
+    const dst = out_placement orelse return 0;
+    if (monitor_count == 0) return 0;
+
+    const max_monitors = 32;
+    var buf: [max_monitors]platform.MonitorWorkAreaDesc = undefined;
+    const n = @min(monitor_count, max_monitors);
+    for (0..n) |i| {
+        const m = src[i];
+        buf[i] = .{
+            .monitor_rect = .{
+                .left = m.monitor_rect.left,
+                .top = m.monitor_rect.top,
+                .right = m.monitor_rect.right,
+                .bottom = m.monitor_rect.bottom,
+            },
+            .work_area = .{
+                .left = m.work_area.left,
+                .top = m.work_area.top,
+                .right = m.work_area.right,
+                .bottom = m.work_area.bottom,
+            },
+            .scale_factor = m.scale_factor,
+            .is_primary = m.is_primary != 0,
+        };
+    }
+
+    const placed = platform.resolveMultiMonitorPrimaryPlacement(
+        buf[0..n],
+        pointer_x,
+        pointer_y,
+        logical_width,
+        logical_height,
+        logical_inset_px,
+    ) orelse return 0;
+    dst.* = trayPlacementToC(placed);
+    return 1;
+}
+
+pub export fn burin_action_surface_create(surface_id: u32) ?*BurinActionSurfaceHandle {
+    const box = std.heap.page_allocator.create(ActionSurfaceBox) catch return null;
+    box.* = .{
+        .surface = a11y.ActionSurface.init(surface_id),
+        .inbox = .{},
+    };
+    return @ptrCast(box);
+}
+
+pub export fn burin_action_surface_destroy(handle: ?*BurinActionSurfaceHandle) void {
+    const h = handle orelse return;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    std.heap.page_allocator.destroy(box);
+}
+
+pub export fn burin_action_surface_publish(
+    handle: ?*BurinActionSurfaceHandle,
+    actions: ?[*]const BurinActionDescC,
+    action_count: usize,
+) i32 {
+    const h = handle orelse return 0;
+    if (action_count > 0 and actions == null) return 0;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+
+    var items: [a11y.MAX_SURFACE_ACTIONS]a11y.ActionItem = @splat(.{});
+    var n: usize = 0;
+    if (actions) |src| {
+        for (0..action_count) |i| {
+            const raw = src[i];
+            if (raw.action_id == 0) continue;
+            if (n >= a11y.MAX_SURFACE_ACTIONS) break;
+            const rx: f32 = if (std.math.isFinite(raw.x)) raw.x else 0.0;
+            const ry: f32 = if (std.math.isFinite(raw.y)) raw.y else 0.0;
+            const rw: f32 = if (std.math.isFinite(raw.width) and raw.width > 0.0) raw.width else 0.0;
+            const rh: f32 = if (std.math.isFinite(raw.height) and raw.height > 0.0) raw.height else 0.0;
+            const lbl: []const u8 = if (raw.label_utf8) |ptr| std.mem.span(ptr) else "";
+            var item = a11y.ActionItem.init(raw.action_id, lbl, raw.enabled != 0, .{ rx, ry, rw, rh });
+            item.focused = raw.focused != 0;
+            item.checked = raw.checked != 0;
+            items[n] = item;
+            n += 1;
+        }
+    }
+    box.surface.publish(items[0..n]);
+    return 1;
+}
+
+pub export fn burin_action_surface_generation(handle: ?*const BurinActionSurfaceHandle) u64 {
+    const h = handle orelse return 0;
+    const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
+    return box.surface.generation;
+}
+
+pub export fn burin_action_surface_structure_changed(handle: ?*const BurinActionSurfaceHandle) i32 {
+    const h = handle orelse return 0;
+    const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
+    return if (box.surface.structure_changed) 1 else 0;
+}
+
+pub export fn burin_action_surface_focused_id(handle: ?*const BurinActionSurfaceHandle) u32 {
+    const h = handle orelse return 0;
+    const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
+    return box.surface.focused_action_id;
+}
+
+pub export fn burin_action_surface_count(handle: ?*const BurinActionSurfaceHandle) usize {
+    const h = handle orelse return 0;
+    const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
+    return box.surface.count;
+}
+
+pub export fn burin_action_surface_get_item(
+    handle: ?*const BurinActionSurfaceHandle,
+    index: usize,
+    out_item: ?*BurinActionItemC,
+) i32 {
+    const h = handle orelse return 0;
+    const dst = out_item orelse return 0;
+    const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
+    if (index >= box.surface.count) return 0;
+    const src = &box.surface.items[index];
+    dst.* = .{
+        .action_id = src.action_id,
+        .enabled = if (src.enabled) 1 else 0,
+        .focused = if (src.focused) 1 else 0,
+        .checked = if (src.checked) 1 else 0,
+        .label_len = @min(src.label_len, 63),
+        .label_utf8 = @splat(0),
+        .x = src.rect[0],
+        .y = src.rect[1],
+        .width = src.rect[2],
+        .height = src.rect[3],
+    };
+    const copy_len: usize = @min(@as(usize, src.label_len), 63);
+    if (copy_len > 0) @memcpy(dst.label_utf8[0..copy_len], src.label[0..copy_len]);
+    dst.label_utf8[copy_len] = 0;
+    return 1;
+}
+
+pub export fn burin_action_surface_focus_by_id(handle: ?*BurinActionSurfaceHandle, action_id: u32) i32 {
+    const h = handle orelse return 0;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    box.surface.focusById(action_id) catch return 0;
+    return 1;
+}
+
+pub export fn burin_action_surface_navigate(handle: ?*BurinActionSurfaceHandle, delta: i32) u32 {
+    const h = handle orelse return 0;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    if (delta == 0) {
+        if (box.surface.focusedItem()) |it| return it.action_id;
+        return box.surface.navigate(.first);
+    }
+    return box.surface.navigate(if (delta > 0) .next else .prev);
+}
+
+pub export fn burin_action_surface_invoke_by_id(
+    handle: ?*BurinActionSurfaceHandle,
+    action_id: u32,
+    source: u8,
+) i32 {
+    const h = handle orelse return 0;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    const src_enum = std.enums.fromInt(a11y.ActionInvokeSource, source) orelse .uia_invoke;
+    _ = box.surface.invokeById(action_id, src_enum, &box.inbox) catch return 0;
+    return 1;
+}
+
+pub export fn burin_action_surface_invoke_focused(
+    handle: ?*BurinActionSurfaceHandle,
+    source: u8,
+) i32 {
+    const h = handle orelse return 0;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    const src_enum = std.enums.fromInt(a11y.ActionInvokeSource, source) orelse .keyboard;
+    _ = box.surface.invokeFocused(src_enum, &box.inbox) catch return 0;
+    return 1;
+}
+
+pub export fn burin_action_surface_invoke_at_point(
+    handle: ?*BurinActionSurfaceHandle,
+    logical_x: f32,
+    logical_y: f32,
+) i32 {
+    const h = handle orelse return 0;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    _ = box.surface.invokeAtPoint(logical_x, logical_y, &box.inbox) catch return 0;
+    return 1;
+}
+
+pub export fn burin_action_surface_poll_validated(
+    handle: ?*BurinActionSurfaceHandle,
+    out_event: ?*BurinActionEventC,
+) i32 {
+    const h = handle orelse return 0;
+    const dst = out_event orelse return 0;
+    const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    const ev = box.inbox.popValidated(&box.surface) orelse return 0;
+    dst.* = .{
+        .surface_id = ev.surface_id,
+        .action_id = ev.action_id,
+        .generation = ev.generation,
+        .logical_x = ev.logical_x,
+        .logical_y = ev.logical_y,
+        .source = @backingInt(ev.source),
+        .reserved = .{ 0, 0, 0 },
+    };
+    return 1;
+}
+
+pub export fn burin_action_surface_stale_rejected(handle: ?*const BurinActionSurfaceHandle) u64 {
+    const h = handle orelse return 0;
+    const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
+    return box.inbox.staleRejectedCount();
+}
+
+pub export fn burin_action_surface_dropped(handle: ?*const BurinActionSurfaceHandle) u64 {
+    const h = handle orelse return 0;
+    const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
+    return box.inbox.droppedCount();
+}
+
+test "c abi tray placement and action surface delegate to platform and a11y" {
+    const wa: BurinRectC = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1040 };
+    var placed: BurinTrayPlacementC = undefined;
+    try std.testing.expectEqual(@as(i32, 1), burin_win32_compute_tray_placement(&wa, 1.5, 360, 480, 12, &placed));
+    try std.testing.expectEqual(@as(u32, 540), placed.phys_width);
+    try std.testing.expectEqual(@as(u32, 720), placed.phys_height);
+    try std.testing.expectEqual(@as(i32, 1920 - 540 - 18), placed.x);
+    try std.testing.expectEqual(@as(i32, 1040 - 720 - 18), placed.y);
+
+    const monitors = [_]BurinMonitorDescC{
+        .{
+            .monitor_rect = .{ .left = -1920, .top = 0, .right = 0, .bottom = 1080 },
+            .work_area = .{ .left = -1920, .top = 0, .right = 0, .bottom = 1040 },
+            .scale_factor = 1.0,
+            .is_primary = 0,
+        },
+        .{
+            .monitor_rect = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 },
+            .work_area = wa,
+            .scale_factor = 1.5,
+            .is_primary = 1,
+        },
+    };
+    var resolved: BurinTrayPlacementC = undefined;
+    try std.testing.expectEqual(@as(i32, 1), burin_win32_resolve_tray_placement(&monitors, monitors.len, -500, 400, 360, 480, 12, &resolved));
+    try std.testing.expectEqual(placed.x, resolved.x);
+    try std.testing.expectEqual(placed.y, resolved.y);
+
+    const surf = burin_action_surface_create(7) orelse return error.OutOfMemory;
+    defer burin_action_surface_destroy(surf);
+
+    const descs = [_]BurinActionDescC{
+        .{ .action_id = 10, .label_utf8 = "First", .enabled = 1, .focused = 0, .checked = 0, .reserved = 0, .x = 10, .y = 20, .width = 100, .height = 30 },
+        .{ .action_id = 20, .label_utf8 = "Second", .enabled = 1, .focused = 0, .checked = 0, .reserved = 0, .x = 110, .y = 20, .width = 100, .height = 30 },
+    };
+    try std.testing.expectEqual(@as(i32, 1), burin_action_surface_publish(surf, &descs, descs.len));
+    try std.testing.expectEqual(@as(usize, 2), burin_action_surface_count(surf));
+    try std.testing.expectEqual(@as(u32, 10), burin_action_surface_focused_id(surf));
+    try std.testing.expectEqual(@as(u32, 20), burin_action_surface_navigate(surf, 1));
+    try std.testing.expectEqual(@as(i32, 1), burin_action_surface_invoke_at_point(surf, 110.0, 35.0));
+
+    var ev: BurinActionEventC = undefined;
+    try std.testing.expectEqual(@as(i32, 1), burin_action_surface_poll_validated(surf, &ev));
+    try std.testing.expectEqual(@as(u32, 20), ev.action_id);
+    try std.testing.expectEqual(@as(u32, 7), ev.surface_id);
 }
