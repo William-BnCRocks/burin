@@ -92,29 +92,47 @@ typedef LONG (WINAPI *PFN_ImmGetCompositionStringW)(HIMC, DWORD, LPVOID, DWORD);
 typedef BOOL (WINAPI *PFN_ImmSetCompositionWindow)(HIMC, LPCOMPOSITIONFORM);
 typedef BOOL (WINAPI *PFN_Shell_NotifyIconW)(DWORD, PNOTIFYICONDATAW);
 typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+typedef UINT (WINAPI *PFN_GetDpiForSystem)(void);
 typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+typedef HRESULT (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
 
-#define BURIN_MAX_SURFACE_DIM 8192U
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+#define BURIN_MAX_SURFACE_DIM       8192U
+#define BURIN_DEFAULT_TRAY_INSET_PX 12U
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && (defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__))
+_Static_assert(sizeof(BurinWin32Config) == 48, "BurinWin32Config ABI size must remain 48 bytes");
+#endif
 
 typedef struct BurinWin32SurfaceSlot {
-    int                    active;
-    uint32_t               surface_id;
-    HWND                   hwnd;
-    uint8_t               *bgra;
-    uint32_t               width;
-    uint32_t               height;
-    float                  scale;
-    BurinWin32BackdropMode backdrop_mode;
-    int                    dark_mode;
-    int                    light_dismiss;
-    uint32_t               solid_tint_abgr;
-    uint32_t               acrylic_tint_abgr;
-    int                    is_focused;
-    int                    using_solid_fallback;
-    int                    in_frame_callback;
-    int                    pending_destroy;
-    uint32_t               pending_width;
-    uint32_t               pending_height;
+    int                     active;
+    uint32_t                surface_id;
+    HWND                    hwnd;
+    uint8_t                *bgra;
+    uint32_t                width;
+    uint32_t                height;
+    uint32_t                logical_width;
+    uint32_t                logical_height;
+    float                   scale;
+    BurinWin32BackdropMode  backdrop_mode;
+    int                     dark_mode;
+    int                     light_dismiss;
+    int                     borderless;
+    BurinWin32SurfaceAnchor anchor;
+    uint32_t                anchor_inset_px;
+    uint32_t                solid_tint_abgr;
+    uint32_t                acrylic_tint_abgr;
+    int                     is_focused;
+    int                     using_solid_fallback;
+    int                     in_frame_callback;
+    int                     pending_destroy;
+    int                     pending_reposition;
+    int                     in_reposition;
+    uint32_t                pending_width;
+    uint32_t                pending_height;
 } BurinWin32SurfaceSlot;
 
 typedef struct BurinWin32TrayMenuSlot {
@@ -172,6 +190,19 @@ static HMODULE                      g_shell32_mod = NULL;
 static BOOL                         g_shell32_probed = FALSE;
 static PFN_Shell_NotifyIconW        g_pfn_Shell_NotifyIconW = NULL;
 
+static HMODULE               g_shcore_mod = NULL;
+static BOOL                  g_shcore_probed = FALSE;
+static PFN_GetDpiForMonitor  g_pfn_GetDpiForMonitor = NULL;
+
+static void burin_ensure_shcore(void) {
+    if (g_shcore_probed) return;
+    g_shcore_probed = TRUE;
+    g_shcore_mod = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!g_shcore_mod) return;
+    g_pfn_GetDpiForMonitor =
+        (PFN_GetDpiForMonitor)(void *)GetProcAddress(g_shcore_mod, "GetDpiForMonitor");
+}
+
 static float burin_query_window_dpi_scale(HWND hwnd) {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32) {
@@ -179,12 +210,119 @@ static float burin_query_window_dpi_scale(HWND hwnd) {
             (PFN_GetDpiForWindow)(void *)GetProcAddress(user32, "GetDpiForWindow");
         if (pfn && hwnd) {
             UINT dpi = pfn(hwnd);
-            if (dpi >= 48U && dpi <= 384U) {
-                return (float)dpi / 96.0f;
+            if (dpi >= 48U) {
+                return burin_win32_sanitize_scale((float)dpi / 96.0f);
             }
         }
     }
     return 1.0f;
+}
+
+static float burin_query_primary_monitor_dpi_scale(HMONITOR hmon, HWND fallback_hwnd) {
+    burin_ensure_shcore();
+    if (g_pfn_GetDpiForMonitor && hmon) {
+        UINT dpi_x = 96U;
+        UINT dpi_y = 96U;
+        /* MDT_EFFECTIVE_DPI = 0 */
+        if (g_pfn_GetDpiForMonitor(hmon, 0, &dpi_x, &dpi_y) == 0) {
+            if (dpi_x >= 48U) {
+                return burin_win32_sanitize_scale((float)dpi_x / 96.0f);
+            }
+        }
+    }
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        PFN_GetDpiForSystem pfn_sys =
+            (PFN_GetDpiForSystem)(void *)GetProcAddress(user32, "GetDpiForSystem");
+        if (pfn_sys) {
+            UINT sys_dpi = pfn_sys();
+            if (sys_dpi >= 48U) {
+                return burin_win32_sanitize_scale((float)sys_dpi / 96.0f);
+            }
+        }
+    }
+    return burin_query_window_dpi_scale(fallback_hwnd);
+}
+
+static void burin_query_primary_monitor_work_area_and_scale(
+    BurinWin32Rect *out_work_area,
+    float          *out_scale,
+    HWND            fallback_hwnd
+) {
+    POINT pt_zero;
+    pt_zero.x = 0;
+    pt_zero.y = 0;
+    HMONITOR hmon = MonitorFromPoint(pt_zero, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (hmon && GetMonitorInfoW(hmon, &mi) &&
+        mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top)
+    {
+        out_work_area->left   = (int32_t)mi.rcWork.left;
+        out_work_area->top    = (int32_t)mi.rcWork.top;
+        out_work_area->right  = (int32_t)mi.rcWork.right;
+        out_work_area->bottom = (int32_t)mi.rcWork.bottom;
+    } else {
+        RECT rc_work;
+        memset(&rc_work, 0, sizeof(rc_work));
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc_work, 0) &&
+            rc_work.right > rc_work.left && rc_work.bottom > rc_work.top)
+        {
+            out_work_area->left   = (int32_t)rc_work.left;
+            out_work_area->top    = (int32_t)rc_work.top;
+            out_work_area->right  = (int32_t)rc_work.right;
+            out_work_area->bottom = (int32_t)rc_work.bottom;
+        } else {
+            int cx = GetSystemMetrics(SM_CXSCREEN);
+            int cy = GetSystemMetrics(SM_CYSCREEN);
+            out_work_area->left   = 0;
+            out_work_area->top    = 0;
+            out_work_area->right  = (cx > 0) ? (int32_t)cx : 1920;
+            out_work_area->bottom = (cy > 0) ? (int32_t)cy : 1080;
+        }
+    }
+    *out_scale = burin_query_primary_monitor_dpi_scale(hmon, fallback_hwnd);
+}
+
+int burin_win32_compute_primary_work_area_placement(
+    const BurinWin32Rect   *primary_work_area,
+    float                   primary_scale,
+    uint32_t                logical_width,
+    uint32_t                logical_height,
+    uint32_t                logical_inset_px,
+    BurinWin32TrayPlacement *out_placement
+) {
+    return burin_win32_compute_primary_work_area_placement_inline(
+        primary_work_area,
+        primary_scale,
+        logical_width,
+        logical_height,
+        logical_inset_px,
+        out_placement
+    );
+}
+
+int burin_win32_resolve_multi_monitor_primary_placement(
+    const BurinWin32MonitorDesc *monitors,
+    size_t                       monitor_count,
+    int32_t                      pointer_x,
+    int32_t                      pointer_y,
+    uint32_t                     logical_width,
+    uint32_t                     logical_height,
+    uint32_t                     logical_inset_px,
+    BurinWin32TrayPlacement     *out_placement
+) {
+    return burin_win32_resolve_multi_monitor_primary_placement_inline(
+        monitors,
+        monitor_count,
+        pointer_x,
+        pointer_y,
+        logical_width,
+        logical_height,
+        logical_inset_px,
+        out_placement
+    );
 }
 
 static void burin_enable_per_monitor_dpi_v2(void) {
@@ -286,7 +424,7 @@ static uint32_t burin_phys_to_logical_dim(uint32_t phys, float scale) {
 }
 
 static float burin_phys_to_logical_coord(float phys, float scale) {
-    return scale > 0.01f ? (phys / scale) : phys;
+    return (burin_win32_is_finite_f32(scale) && scale > 0.01f) ? (phys / scale) : phys;
 }
 
 static void burin_send_viewport(uint32_t phys_w, uint32_t phys_h, float scale) {
@@ -1016,6 +1154,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_SIZE: {
             uint32_t nw = (uint32_t)LOWORD(lp);
             uint32_t nh = (uint32_t)HIWORD(lp);
+            if (slot && slot->in_reposition) {
+                return 0;
+            }
             if (slot && nw > 0 && nh > 0 && nw <= 8192U && nh <= 8192U &&
                 (nw != slot->width || nh != slot->height))
             {
@@ -1028,7 +1169,9 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         slot->bgra = nbuf;
                         slot->width = nw;
                         slot->height = nh;
-                        burin_send_viewport(nw, nh, slot->scale);
+                        if (slot->surface_id == 1U) {
+                            burin_send_viewport(nw, nh, slot->scale);
+                        }
                         burin_send_etch_create_surface(slot->surface_id, nw, nh, slot->scale);
                         InvalidateRect(hwnd, NULL, FALSE);
                     }
@@ -1037,9 +1180,23 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE: {
+            if ((msg == WM_DISPLAYCHANGE || wp == SPI_SETWORKAREA) &&
+                slot && slot->active && slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR)
+            {
+                (void)burin_win32_reposition_anchored_surface(slot->surface_id);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+
         case WM_DPICHANGED: {
+            if (slot && slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+                (void)burin_win32_reposition_anchored_surface(slot->surface_id);
+                return 0;
+            }
             UINT dpi_x = LOWORD(wp);
-            float nscale = (float)dpi_x / 96.0f;
+            float nscale = burin_win32_sanitize_scale((float)dpi_x / 96.0f);
             if (slot) slot->scale = nscale;
             const RECT *suggested = (const RECT *)lp;
             if (suggested) {
@@ -1053,11 +1210,13 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     SWP_NOZORDER | SWP_NOACTIVATE
                 );
             }
-            if (g_atlas) {
+            if (g_atlas && (!slot || slot->surface_id == 1U)) {
                 burin_atlas_set_scale_factor(g_atlas, nscale);
             }
             if (slot) {
-                burin_send_viewport(slot->width, slot->height, slot->scale);
+                if (slot->surface_id == 1U) {
+                    burin_send_viewport(slot->width, slot->height, slot->scale);
+                }
                 burin_send_etch_create_surface(slot->surface_id, slot->width, slot->height, slot->scale);
             }
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1330,36 +1489,52 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     free(slot->bgra);
                     memset(slot, 0, sizeof(*slot));
                 } else {
-                    if (slot->pending_width > 0 && slot->pending_height > 0) {
-                        uint32_t pw = slot->pending_width;
-                        uint32_t ph = slot->pending_height;
-                        slot->pending_width = 0;
-                        slot->pending_height = 0;
-                        uint8_t *nbuf = (uint8_t *)realloc(slot->bgra, (size_t)pw * (size_t)ph * 4);
-                        if (nbuf) {
-                            slot->bgra = nbuf;
-                            slot->width = pw;
-                            slot->height = ph;
-                            burin_send_viewport(pw, ph, slot->scale);
-                            burin_send_etch_create_surface(slot->surface_id, pw, ph, slot->scale);
-                            InvalidateRect(hwnd, NULL, FALSE);
-                        }
-                    }
                     if (slot->bgra && slot->width > 0 && slot->height > 0) {
-                    BITMAPINFO bmi;
-                    memset(&bmi, 0, sizeof(bmi));
-                    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-                    bmi.bmiHeader.biWidth       = (LONG)slot->width;
-                    bmi.bmiHeader.biHeight      = -(LONG)slot->height; /* top-down premultiplied BGRA8 DIB */
-                    bmi.bmiHeader.biPlanes      = 1;
-                    bmi.bmiHeader.biBitCount    = 32;
-                    bmi.bmiHeader.biCompression = BI_RGB;
+                        BITMAPINFO bmi;
+                        memset(&bmi, 0, sizeof(bmi));
+                        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+                        bmi.bmiHeader.biWidth       = (LONG)slot->width;
+                        bmi.bmiHeader.biHeight      = -(LONG)slot->height; /* top-down premultiplied BGRA8 DIB */
+                        bmi.bmiHeader.biPlanes      = 1;
+                        bmi.bmiHeader.biBitCount    = 32;
+                        bmi.bmiHeader.biCompression = BI_RGB;
                         StretchDIBits(
                             hdc,
                             0, 0, (int)slot->width, (int)slot->height,
                             0, 0, (int)slot->width, (int)slot->height,
                             slot->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
                         );
+                    }
+                    int reposition_done = 0;
+                    if (slot->pending_reposition) {
+                        slot->pending_reposition = 0;
+                        if (burin_win32_reposition_anchored_surface(slot->surface_id)) {
+                            slot->pending_width = 0;
+                            slot->pending_height = 0;
+                            reposition_done = 1;
+                        } else if (slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+                            slot->pending_reposition = 1;
+                        }
+                    }
+                    if (!reposition_done && slot->pending_width > 0 && slot->pending_height > 0) {
+                        uint32_t pw = slot->pending_width;
+                        uint32_t ph = slot->pending_height;
+                        slot->pending_width = 0;
+                        slot->pending_height = 0;
+                        if (pw <= BURIN_MAX_SURFACE_DIM && ph <= BURIN_MAX_SURFACE_DIM) {
+                            uint8_t *nbuf = (uint8_t *)realloc(slot->bgra, (size_t)pw * (size_t)ph * 4);
+                            if (nbuf) {
+                                memset(nbuf, 0, (size_t)pw * (size_t)ph * 4);
+                                slot->bgra = nbuf;
+                                slot->width = pw;
+                                slot->height = ph;
+                                if (slot->surface_id == 1U) {
+                                    burin_send_viewport(pw, ph, slot->scale);
+                                }
+                                burin_send_etch_create_surface(slot->surface_id, pw, ph, slot->scale);
+                                InvalidateRect(hwnd, NULL, FALSE);
+                            }
+                        }
                     }
                 }
             }
@@ -1417,7 +1592,52 @@ static int burin_ensure_window_class(void) {
     return g_wndclass_atom != 0 ? 1 : 0;
 }
 
+static void burin_decode_surface_options(
+    const BurinWin32Config         *cfg,
+    const BurinWin32SurfaceOptions *opts,
+    int                            *out_light_dismiss,
+    int                            *out_borderless,
+    BurinWin32SurfaceAnchor        *out_anchor,
+    uint32_t                       *out_inset_px
+) {
+    int raw_flags = cfg ? cfg->light_dismiss : 0;
+    int is_light_dismiss = (raw_flags != 0) ? 1 : 0;
+    int is_borderless = 0;
+    BurinWin32SurfaceAnchor anchor = BURIN_ANCHOR_DEFAULT;
+    uint32_t inset_px = BURIN_DEFAULT_TRAY_INSET_PX;
+
+    if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, borderless) + sizeof(opts->borderless)) {
+        if (opts->borderless) is_borderless = 1;
+    }
+    if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, anchor) + sizeof(opts->anchor)) {
+        if (opts->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+            anchor = BURIN_ANCHOR_PRIMARY_WORK_AREA_BR;
+        } else {
+            anchor = BURIN_ANCHOR_DEFAULT;
+        }
+    }
+    if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, anchor_inset_px) + sizeof(opts->anchor_inset_px)) {
+        inset_px = (opts->anchor_inset_px > 0U) ? opts->anchor_inset_px : BURIN_DEFAULT_TRAY_INSET_PX;
+    }
+
+    if (is_light_dismiss || anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+        is_borderless = 1;
+    }
+    *out_light_dismiss = is_light_dismiss;
+    *out_borderless    = is_borderless;
+    *out_anchor        = anchor;
+    *out_inset_px      = inset_px;
+}
+
 int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Config *cfg) {
+    return burin_win32_create_surface_window_ex(surface_id, cfg, NULL);
+}
+
+int burin_win32_create_surface_window_ex(
+    uint32_t                        surface_id,
+    const BurinWin32Config         *cfg,
+    const BurinWin32SurfaceOptions *opts
+) {
     if (surface_id == 0 || burin_find_surface_by_id(surface_id) != NULL) return 0;
     if (!burin_ensure_window_class()) return 0;
 
@@ -1430,8 +1650,48 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
     }
     if (!slot) return 0;
 
-    uint32_t w = (cfg && cfg->width > 0) ? cfg->width : 960U;
-    uint32_t h = (cfg && cfg->height > 0) ? cfg->height : 540U;
+    uint32_t log_w = (cfg && cfg->width > 0) ? cfg->width : 960U;
+    uint32_t log_h = (cfg && cfg->height > 0) ? cfg->height : 540U;
+    if (log_w > BURIN_MAX_SURFACE_DIM || log_h > BURIN_MAX_SURFACE_DIM) return 0;
+
+    int is_light_dismiss = 0;
+    int is_borderless = 0;
+    BurinWin32SurfaceAnchor anchor = BURIN_ANCHOR_DEFAULT;
+    uint32_t anchor_inset_px = BURIN_DEFAULT_TRAY_INSET_PX;
+    burin_decode_surface_options(cfg, opts, &is_light_dismiss, &is_borderless, &anchor, &anchor_inset_px);
+
+    int is_tray_popup = (is_light_dismiss || anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
+    int init_x = CW_USEDEFAULT;
+    int init_y = CW_USEDEFAULT;
+    uint32_t w = log_w;
+    uint32_t h = log_h;
+    float init_scale = 1.0f;
+
+    if (anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+        BurinWin32Rect wa;
+        float primary_scale = 1.0f;
+        BurinWin32TrayPlacement placement;
+        burin_query_primary_monitor_work_area_and_scale(&wa, &primary_scale, NULL);
+        if (burin_win32_compute_primary_work_area_placement(&wa, primary_scale, log_w, log_h, anchor_inset_px, &placement)) {
+            init_x     = (int)placement.x;
+            init_y     = (int)placement.y;
+            w          = placement.phys_width;
+            h          = placement.phys_height;
+            init_scale = placement.scale_factor;
+        }
+    } else if (is_borderless) {
+        /* Win32 ignores CW_USEDEFAULT for WS_POPUP windows; center unanchored popups in the primary work area. */
+        BurinWin32Rect wa;
+        float primary_scale = 1.0f;
+        burin_query_primary_monitor_work_area_and_scale(&wa, &primary_scale, NULL);
+        int64_t wa_w64 = (int64_t)wa.right - (int64_t)wa.left;
+        int64_t wa_h64 = (int64_t)wa.bottom - (int64_t)wa.top;
+        int64_t cx64 = (int64_t)wa.left + ((wa_w64 > (int64_t)w) ? ((wa_w64 - (int64_t)w) / 2) : 0);
+        int64_t cy64 = (int64_t)wa.top + ((wa_h64 > (int64_t)h) ? ((wa_h64 - (int64_t)h) / 2) : 0);
+        init_x = (int)cx64;
+        init_y = (int)cy64;
+    }
+
     if (w > BURIN_MAX_SURFACE_DIM || h > BURIN_MAX_SURFACE_DIM) return 0;
     uint8_t *bgra = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
     if (!bgra) return 0;
@@ -1446,18 +1706,23 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
         sizeof(title_w) / sizeof(WCHAR)
     );
 
-    DWORD ex_style = (cfg && cfg->light_dismiss) ? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) : WS_EX_APPWINDOW;
-    DWORD style = (cfg && cfg->light_dismiss) ? WS_POPUP : WS_OVERLAPPEDWINDOW;
+    DWORD ex_style = is_tray_popup ? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) : WS_EX_APPWINDOW;
+    DWORD style = is_borderless ? WS_POPUP : WS_OVERLAPPEDWINDOW;
 
     slot->active               = 1;
     slot->surface_id           = surface_id;
     slot->bgra                 = bgra;
     slot->width                = w;
     slot->height               = h;
-    slot->scale                = 1.0f;
+    slot->logical_width        = log_w;
+    slot->logical_height       = log_h;
+    slot->scale                = init_scale;
     slot->backdrop_mode        = cfg ? cfg->backdrop_mode : BURIN_BACKDROP_ACRYLIC;
     slot->dark_mode            = cfg ? cfg->dark_mode : 1;
-    slot->light_dismiss        = cfg ? cfg->light_dismiss : 0;
+    slot->light_dismiss        = is_light_dismiss;
+    slot->borderless           = is_borderless;
+    slot->anchor               = anchor;
+    slot->anchor_inset_px      = anchor_inset_px;
     slot->solid_tint_abgr      = (cfg && cfg->solid_tint_abgr != 0) ? cfg->solid_tint_abgr : 0xFF141210U;
     slot->acrylic_tint_abgr    = (cfg && cfg->acrylic_tint_abgr != 0) ? cfg->acrylic_tint_abgr : 0xCC16120EU;
     slot->is_focused           = 1;
@@ -1468,7 +1733,7 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
         L"BurinWin32Host",
         title_w,
         style,
-        CW_USEDEFAULT, CW_USEDEFAULT,
+        init_x, init_y,
         (int)w, (int)h,
         NULL, NULL, GetModuleHandleW(NULL), NULL
     );
@@ -1478,12 +1743,26 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
         return 0;
     }
     slot->hwnd = hwnd;
-    slot->scale = burin_query_window_dpi_scale(hwnd);
-    if (g_atlas && surface_id == 1U) {
-        (void)burin_atlas_set_scale_factor(g_atlas, slot->scale);
+    if (anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+        if (!burin_win32_reposition_anchored_surface(surface_id)) {
+            if (g_atlas && surface_id == 1U) {
+                (void)burin_atlas_set_scale_factor(g_atlas, slot->scale);
+            }
+            if (surface_id == 1U) {
+                burin_send_viewport(slot->width, slot->height, slot->scale);
+            }
+            burin_send_etch_create_surface(surface_id, slot->width, slot->height, slot->scale);
+        }
+    } else {
+        slot->scale = burin_query_window_dpi_scale(hwnd);
+        if (g_atlas && surface_id == 1U) {
+            (void)burin_atlas_set_scale_factor(g_atlas, slot->scale);
+        }
+        if (surface_id == 1U) {
+            burin_send_viewport(slot->width, slot->height, slot->scale);
+        }
+        burin_send_etch_create_surface(surface_id, slot->width, slot->height, slot->scale);
     }
-    burin_send_viewport(slot->width, slot->height, slot->scale);
-    burin_send_etch_create_surface(surface_id, slot->width, slot->height, slot->scale);
 
     g_battery_saver_active = burin_win32_is_battery_saver_active();
     burin_refresh_surface_backdrop(slot);
@@ -1493,9 +1772,201 @@ int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Confi
     return 1;
 }
 
+static void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags) {
+    if (!slot || !slot->hwnd) return;
+    int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
+    int want_borderless = (slot->borderless || is_tray_popup) ? 1 : 0;
+    int changed = 0;
+
+    LONG_PTR cur_style = GetWindowLongPtrW(slot->hwnd, GWL_STYLE);
+    LONG_PTR new_style = cur_style;
+    if (want_borderless) {
+        new_style = (cur_style & ~(LONG_PTR)WS_OVERLAPPEDWINDOW) | (LONG_PTR)WS_POPUP;
+    } else {
+        new_style = (cur_style & ~(LONG_PTR)WS_POPUP) | (LONG_PTR)WS_OVERLAPPEDWINDOW;
+    }
+    if (new_style != cur_style) {
+        SetWindowLongPtrW(slot->hwnd, GWL_STYLE, new_style);
+        changed = 1;
+    }
+
+    LONG_PTR cur_ex = GetWindowLongPtrW(slot->hwnd, GWL_EXSTYLE);
+    LONG_PTR new_ex = cur_ex;
+    if (is_tray_popup) {
+        new_ex = (cur_ex & ~(LONG_PTR)WS_EX_APPWINDOW) | (LONG_PTR)(WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+    } else {
+        new_ex = (cur_ex & ~(LONG_PTR)(WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) | (LONG_PTR)WS_EX_APPWINDOW;
+    }
+    if (new_ex != cur_ex) {
+        SetWindowLongPtrW(slot->hwnd, GWL_EXSTYLE, new_ex);
+        changed = 1;
+    }
+
+    if (changed && inout_swp_flags) {
+        *inout_swp_flags |= SWP_FRAMECHANGED;
+    }
+}
+
+int burin_win32_configure_surface_anchor(
+    uint32_t                        surface_id,
+    const BurinWin32SurfaceOptions *opts
+) {
+    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
+    if (!slot || !opts) return 0;
+    if (opts->struct_size < offsetof(BurinWin32SurfaceOptions, borderless) + sizeof(opts->borderless)) {
+        return 0;
+    }
+
+    int new_borderless = opts->borderless ? 1 : slot->light_dismiss;
+    BurinWin32SurfaceAnchor new_anchor = slot->anchor;
+    if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, anchor) + sizeof(opts->anchor)) {
+        new_anchor = (opts->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR)
+            ? BURIN_ANCHOR_PRIMARY_WORK_AREA_BR
+            : BURIN_ANCHOR_DEFAULT;
+    }
+    if (new_anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR || slot->light_dismiss) {
+        new_borderless = 1;
+    }
+    slot->borderless = new_borderless;
+    slot->anchor     = new_anchor;
+
+    if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, anchor_inset_px) + sizeof(opts->anchor_inset_px)) {
+        slot->anchor_inset_px = (opts->anchor_inset_px > 0U)
+            ? opts->anchor_inset_px
+            : BURIN_DEFAULT_TRAY_INSET_PX;
+    }
+    if (slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+        return burin_win32_reposition_anchored_surface(surface_id);
+    }
+    if (slot->hwnd) {
+        UINT swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        burin_win32_sync_hwnd_styles(slot, &swp_flags);
+        int is_tray_popup = slot->light_dismiss ? 1 : 0;
+        (void)SetWindowPos(
+            slot->hwnd,
+            is_tray_popup ? HWND_TOPMOST : HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            swp_flags
+        );
+        RECT rc_client;
+        if (GetClientRect(slot->hwnd, &rc_client)) {
+            int64_t cw64 = (int64_t)rc_client.right - (int64_t)rc_client.left;
+            int64_t ch64 = (int64_t)rc_client.bottom - (int64_t)rc_client.top;
+            if (cw64 > 0 && ch64 > 0 &&
+                cw64 <= (int64_t)BURIN_MAX_SURFACE_DIM &&
+                ch64 <= (int64_t)BURIN_MAX_SURFACE_DIM) {
+                uint32_t nw = (uint32_t)cw64;
+                uint32_t nh = (uint32_t)ch64;
+                if (slot->in_frame_callback) {
+                    if (nw != slot->width || nh != slot->height) {
+                        slot->pending_width = nw;
+                        slot->pending_height = nh;
+                    }
+                } else if (nw != slot->width || nh != slot->height) {
+                    uint8_t *nbuf = (uint8_t *)realloc(slot->bgra, (size_t)nw * (size_t)nh * 4);
+                    if (nbuf) {
+                        memset(nbuf, 0, (size_t)nw * (size_t)nh * 4);
+                        slot->bgra = nbuf;
+                        slot->width = nw;
+                        slot->height = nh;
+                        if (slot->surface_id == 1U) {
+                            burin_send_viewport(nw, nh, slot->scale);
+                        }
+                        burin_send_etch_create_surface(slot->surface_id, nw, nh, slot->scale);
+                        InvalidateRect(slot->hwnd, NULL, FALSE);
+                    }
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+int burin_win32_reposition_anchored_surface(uint32_t surface_id) {
+    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
+    if (!slot || !slot->hwnd || slot->anchor != BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) return 0;
+    if (slot->in_reposition) return 1;
+
+    if (slot->in_frame_callback) {
+        slot->pending_reposition = 1;
+        return 1;
+    }
+
+    BurinWin32Rect wa;
+    float primary_scale = 1.0f;
+    BurinWin32TrayPlacement placement;
+    burin_query_primary_monitor_work_area_and_scale(&wa, &primary_scale, slot->hwnd);
+    if (!burin_win32_compute_primary_work_area_placement(
+            &wa,
+            primary_scale,
+            slot->logical_width,
+            slot->logical_height,
+            slot->anchor_inset_px,
+            &placement))
+    {
+        return 0;
+    }
+    if (placement.phys_width == 0U || placement.phys_width > BURIN_MAX_SURFACE_DIM ||
+        placement.phys_height == 0U || placement.phys_height > BURIN_MAX_SURFACE_DIM)
+    {
+        return 0;
+    }
+
+    int dims_changed = (placement.phys_width != slot->width || placement.phys_height != slot->height) ? 1 : 0;
+    uint8_t *nbuf = NULL;
+    if (dims_changed) {
+        nbuf = (uint8_t *)malloc((size_t)placement.phys_width * (size_t)placement.phys_height * 4);
+        if (!nbuf) return 0;
+        memset(nbuf, 0, (size_t)placement.phys_width * (size_t)placement.phys_height * 4);
+    }
+
+    slot->in_reposition = 1;
+    UINT swp_flags = SWP_NOACTIVATE;
+    burin_win32_sync_hwnd_styles(slot, &swp_flags);
+    int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
+    if (!is_tray_popup) {
+        swp_flags |= SWP_NOZORDER;
+    }
+    BOOL pos_ok = SetWindowPos(
+        slot->hwnd,
+        is_tray_popup ? HWND_TOPMOST : NULL,
+        (int)placement.x,
+        (int)placement.y,
+        (int)placement.phys_width,
+        (int)placement.phys_height,
+        swp_flags
+    );
+    slot->in_reposition = 0;
+    if (!pos_ok) {
+        if (nbuf) free(nbuf);
+        return 0;
+    }
+
+    if (dims_changed && nbuf) {
+        free(slot->bgra);
+        slot->bgra   = nbuf;
+        slot->width  = placement.phys_width;
+        slot->height = placement.phys_height;
+    }
+    slot->scale = placement.scale_factor;
+
+    if (g_atlas && slot->surface_id == 1U) {
+        (void)burin_atlas_set_scale_factor(g_atlas, slot->scale);
+    }
+    if (slot->surface_id == 1U) {
+        burin_send_viewport(slot->width, slot->height, slot->scale);
+    }
+    burin_send_etch_create_surface(slot->surface_id, slot->width, slot->height, slot->scale);
+    InvalidateRect(slot->hwnd, NULL, FALSE);
+    return 1;
+}
+
 int burin_win32_show_surface_window(uint32_t surface_id, int show) {
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
     if (!slot || !slot->hwnd) return 0;
+    if (show && slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+        (void)burin_win32_reposition_anchored_surface(surface_id);
+    }
     ShowWindow(slot->hwnd, show ? SW_SHOW : SW_HIDE);
     if (show) {
         SetForegroundWindow(slot->hwnd);
@@ -1603,6 +2074,12 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         g_shell32_mod = NULL;
         g_shell32_probed = FALSE;
         g_pfn_Shell_NotifyIconW = NULL;
+    }
+    if (g_shcore_mod) {
+        FreeLibrary(g_shcore_mod);
+        g_shcore_mod = NULL;
+        g_shcore_probed = FALSE;
+        g_pfn_GetDpiForMonitor = NULL;
     }
     memset(&g_callbacks, 0, sizeof(g_callbacks));
     g_has_custom_callbacks = 0;
