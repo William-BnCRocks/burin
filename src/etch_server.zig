@@ -40,6 +40,50 @@ pub const EtchPumpServer = struct {
         self.pump.deinit();
     }
 
+    /// Returns true if `listener` is bound strictly to a host-local IPv4 or IPv6 loopback address.
+    pub fn isLoopbackListener(listener: *const core_io.os_driver.TcpListener) bool {
+        if (!EtchServer.isLoopbackAddress(listener.server.socket.address)) return false;
+        const bound_ip = core_io.os_driver.toIpAddress(listener.bound_addr);
+        return EtchServer.isLoopbackAddress(bound_ip);
+    }
+
+    /// Binds a live `core_io.os_driver.TcpListener` after verifying `addr` is strictly a host-local
+    /// loopback address (`127.0.0.1`..`127.255.255.254`). Refuses non-loopback addresses with
+    /// `error.NonLoopbackPlaintextRefused`.
+    pub fn bindListener(
+        io: Io,
+        addr: core_io.Address,
+        backlog: u31,
+    ) !core_io.os_driver.TcpListener {
+        const ip = core_io.os_driver.toIpAddress(addr);
+        if (!EtchServer.isLoopbackAddress(ip)) return error.NonLoopbackPlaintextRefused;
+        return core_io.os_driver.TcpListener.bind(io, addr, backlog);
+    }
+
+    /// Binds a live `core_io.os_driver.TcpListener` on IPv4 loopback (`127.0.0.1:port`).
+    pub fn bindLoopbackListener(
+        io: Io,
+        port: u16,
+        backlog: u31,
+    ) !core_io.os_driver.TcpListener {
+        return bindListener(io, .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = port }, backlog);
+    }
+
+    /// Runs one non-blocking POSIX `poll()` tick over `listener` and all active connections,
+    /// then processes and flushes all resulting Etch hub events. Refuses non-loopback listeners
+    /// with `error.NonLoopbackPlaintextRefused`.
+    pub fn stepPoll(
+        self: *EtchPumpServer,
+        io: Io,
+        listener: *core_io.os_driver.TcpListener,
+        poll_timeout_ms: i32,
+        now_ns: i64,
+    ) !u32 {
+        if (!isLoopbackListener(listener)) return error.NonLoopbackPlaintextRefused;
+        self.pump.stepPoll(io, listener, poll_timeout_ms, now_ns);
+        return self.processEvents();
+    }
+
     /// Processes all pending `TcpPump` events (connect, data, close), routes Etch frames
     /// through `EtchHub`, and flushes every client's queued responses back into `TcpPump`.
     pub fn processEvents(self: *EtchPumpServer) !u32 {
@@ -138,8 +182,10 @@ pub const EtchPumpServer = struct {
     }
 };
 
-/// Zero-allocation RFC 6455 WebSocket binary bridge for Etch v1 frames,
-/// powered by Sluice's `realtime` package.
+/// Zero-allocation sans-IO RFC 6455 WebSocket binary frame codec/bridge for Etch v1 frames,
+/// powered by Sluice's `realtime` package. Operates on caller-supplied byte buffers without
+/// owning network sockets; callers exposing WebSocket traffic beyond host loopback must terminate
+/// TLS 1.3 (`X25519MLKEM768`) in front of the underlying transport.
 pub const EtchWsBridge = struct {
     /// Decodes a single client-to-server masked RFC 6455 binary WebSocket frame
     /// containing one or more 128-byte Etch commands, feeds them into `hub`, and
@@ -189,10 +235,11 @@ pub const EtchWsBridge = struct {
 /// Lightweight stdlib plain-TCP loopback server for local testing and intra-host IPC.
 ///
 /// Security & Post-Quantum Policy:
-/// Plain-TCP Etch and WebSocket listeners (`EtchServer` / `EtchWsBridge`) MUST stay
-/// on host loopback (`127.0.0.0/8` or `::1`) or sit behind `sluice` TLS 1.3 terminating
-/// hybrid post-quantum key exchange (`X25519MLKEM768`, IANA `0x11EC`). `listenTcp`
-/// refuses any non-loopback bind address with `error.NonLoopbackPlaintextRefused`.
+/// Plain-TCP Etch listeners (`EtchServer` and live `EtchPumpServer.stepPoll`) MUST stay
+/// on host loopback (`127.0.0.0/8` or `::1`) or sit behind an external TLS 1.3 frontend
+/// terminating hybrid post-quantum key exchange (`X25519MLKEM768`, IANA `0x11EC`).
+/// `listenTcp`, `acceptOne`, and `serveStream` refuse any non-loopback socket with
+/// `error.NonLoopbackPlaintextRefused`.
 pub const EtchServer = struct {
     server: net.Server,
     compositor: *etch_mod.EtchCompositor,
@@ -252,12 +299,14 @@ pub const EtchServer = struct {
     }
 
     pub fn acceptOne(self: *EtchServer, io: Io) !u64 {
+        if (!isLoopbackAddress(self.server.socket.address)) return error.NonLoopbackPlaintextRefused;
         const stream = try self.server.accept(io);
         defer stream.close(io);
         return self.serveStream(io, stream);
     }
 
     pub fn serveStream(self: *EtchServer, io: Io, stream: net.Stream) !u64 {
+        if (!isLoopbackAddress(stream.socket.address)) return error.NonLoopbackPlaintextRefused;
         var tx_buf: [4096]u8 = undefined;
         var out_wire: [4096]u8 = undefined;
 
@@ -783,5 +832,58 @@ test "etch plain-tcp server and client enforce loopback-only bind and connect po
         try std.testing.expect(!EtchServer.isLoopbackAddress(addr));
         try std.testing.expectError(error.NonLoopbackPlaintextRefused, EtchServer.listenTcp(io, comp, addr));
         try std.testing.expectError(error.NonLoopbackPlaintextRefused, EtchClient.connectTcp(io, addr));
+    }
+
+    // Verify EtchServer.acceptOne and serveStream also reject caller-constructed non-loopback sockets.
+    var fake_srv: EtchServer = .{
+        .server = .{
+            .socket = .{
+                .handle = undefined,
+                .address = .{ .ip4 = net.Ip4Address.unspecified(9000) },
+            },
+            .options = if (@TypeOf(@as(net.Server, undefined).options) == void) {} else .{},
+        },
+        .compositor = comp,
+    };
+    try std.testing.expectError(error.NonLoopbackPlaintextRefused, fake_srv.acceptOne(io));
+
+    const fake_stream: net.Stream = .{
+        .socket = .{
+            .handle = undefined,
+            .address = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 20 }, .port = 9000 } },
+        },
+    };
+    try std.testing.expectError(error.NonLoopbackPlaintextRefused, fake_srv.serveStream(io, fake_stream));
+
+    // Verify EtchPumpServer.bindListener and stepPoll reject non-loopback listeners.
+    try std.testing.expectError(
+        error.NonLoopbackPlaintextRefused,
+        EtchPumpServer.bindListener(io, .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 9000 }, 8),
+    );
+    try std.testing.expectError(
+        error.NonLoopbackPlaintextRefused,
+        EtchPumpServer.bindListener(io, .{ .ip_v4 = .{ 192, 168, 1, 10 }, .port = 9000 }, 8),
+    );
+
+    if (comptime builtin.os.tag != .windows) {
+        const pump_srv = try gpa.create(EtchPumpServer);
+        defer gpa.destroy(pump_srv);
+        pump_srv.* = EtchPumpServer.init(comp, .{ .idle_timeout_ns = 1_000_000_000 });
+        defer pump_srv.deinit();
+
+        var forged_listener = core_io.os_driver.TcpListener.fromInheritedFd(
+            -1,
+            .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 9000 },
+        );
+        try std.testing.expect(!EtchPumpServer.isLoopbackListener(&forged_listener));
+        try std.testing.expectError(
+            error.NonLoopbackPlaintextRefused,
+            pump_srv.stepPoll(io, &forged_listener, 0, 1_000),
+        );
+
+        var lo_listener = try EtchPumpServer.bindLoopbackListener(io, 0, 8);
+        defer lo_listener.close(io);
+        try std.testing.expect(EtchPumpServer.isLoopbackListener(&lo_listener));
+        _ = try pump_srv.stepPoll(io, &lo_listener, 0, 2_000);
     }
 }

@@ -12,10 +12,15 @@ Burin is under active pre-1.0 development targeting Zig `0.17.1+`. Until the fir
 
 ## Transport & Post-Quantum Cryptography Policy
 
-Burin implements no custom cryptography. Its only network surface is the Etch TCP and RFC 6455 WebSocket transport (`src/etch_server.zig`):
+Burin ships no cryptography or TLS implementation of its own (`build.zig` compiles `sluice` with the sans-IO `.core` profile importing only `core_io` and `realtime`). Its built-in network surface in `src/etch_server.zig` splits into loopback-enforced socket entry points and caller-managed sans-IO byte/frame processors:
 
-- **Plain-TCP loopback enforcement:** `EtchServer.listenTcp` and `EtchClient.connectTcp` are strictly **loopback-only** (`127.0.0.1`..`127.255.255.254`, `::1`, and `::ffff:127.0.0.1`..`::ffff:127.255.255.254`) and refuse any non-loopback address (`0.0.0.0`, `::`, LAN, or public IPs) with `error.NonLoopbackPlaintextRefused` before opening a socket.
-- **Post-quantum TLS requirement for non-loopback listeners:** Any non-loopback or remote Etch / WebSocket deployment must terminate TLS 1.3 in front of the listener using `sluice` TLS offering and preferring post-quantum hybrid key exchange **`X25519MLKEM768`** (IANA group `0x11EC`). When exposing a remote-play server, bump the `sluice` pin in `build.zig.zon` to a revision with PQ-tested `X25519MLKEM768` TLS termination.
+- **Loopback-enforced socket entry points (`error.NonLoopbackPlaintextRefused`):**
+  - `EtchServer.listenTcp`, `EtchServer.listenLoopback`, `EtchServer.acceptOne`, and `EtchServer.serveStream`
+  - `EtchPumpServer.bindListener`, `EtchPumpServer.bindLoopbackListener`, and `EtchPumpServer.stepPoll`
+  - `EtchClient.connectTcp` and `EtchClient.connectLoopback`
+  Every socket entry point above validates `EtchServer.isLoopbackAddress` (or `EtchPumpServer.isLoopbackListener`) and refuses any non-loopback address (`0.0.0.0`, `::`, `127.0.0.0`, `127.255.255.255`, LAN/WAN IPs, IPv4-mapped non-loopback, or interface-scoped `::1`) with `error.NonLoopbackPlaintextRefused`.
+- **Caller-managed sans-IO processors:** `EtchPumpServer.pump.openConn` / `feedBytes` / `drainBytes`, `EtchWsBridge.handleClientWsFrame` / `drainClientWsFrame`, and `transport.EtchSession` / `EtchHub` operate on caller-supplied byte buffers without owning OS sockets.
+- **Post-quantum TLS requirement for non-loopback exposure:** Because Burin does not terminate TLS in-process, any deployment exposing Etch or WebSocket traffic beyond host loopback MUST place an external TLS 1.3 frontend or reverse proxy (such as `sluice` TLS) in front of the loopback listener—or tunnel the sans-IO `EtchWsBridge` / `EtchPumpServer` byte streams over an external TLS 1.3 transport—offering and preferring post-quantum hybrid key exchange **`X25519MLKEM768`** (IANA group `0x11EC`).
 
 ## Reporting a Vulnerability
 
