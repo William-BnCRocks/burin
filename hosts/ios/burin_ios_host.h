@@ -10,6 +10,21 @@ extern "C" {
 typedef struct BurinIOSSession BurinIOSSession;
 
 /* Per-view session lifecycle API (allows multiple independent BurinIOSMetalView instances). */
+/* Framebuffer allocation caps for iOS / iPadOS surfaces. */
+#define BURIN_IOS_MAX_PHYSICAL_DIM      8192U
+#define BURIN_IOS_MAX_FRAMEBUFFER_BYTES (64U * 1024U * 1024U)
+
+/* Validates scaled physical dimensions and total RGBA8 byte cost against iOS caps.
+ * Returns 0 on success and populates non-NULL output pointers, or -1 if out of budget. */
+int burin_ios_validate_framebuffer_budget(
+    uint32_t  logical_w,
+    uint32_t  logical_h,
+    float     scale_factor,
+    uint32_t *out_pw,
+    uint32_t *out_ph,
+    size_t   *out_bytes
+);
+
 BurinIOSSession *burin_ios_session_create(
     const BurinMobileConfig    *cfg,
     const BurinMobileCallbacks *cb

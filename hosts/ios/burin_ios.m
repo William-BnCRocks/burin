@@ -62,22 +62,45 @@ static int burin_ios_is_finite(float v) {
     return (v == v) && ((v - v) == 0.0f);
 }
 
-static void burin_ios_physical_dims(
+int burin_ios_validate_framebuffer_budget(
     uint32_t  logical_w,
     uint32_t  logical_h,
     float     scale_factor,
     uint32_t *out_pw,
-    uint32_t *out_ph
+    uint32_t *out_ph,
+    size_t   *out_bytes
 ) {
-    float s = (burin_ios_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f)
-                  ? scale_factor
-                  : 1.0f;
-    uint32_t pw = (uint32_t)((float)logical_w * s + 0.5f);
-    uint32_t ph = (uint32_t)((float)logical_h * s + 0.5f);
-    if (pw == 0U) pw = 1U;
-    if (ph == 0U) ph = 1U;
-    *out_pw = pw;
-    *out_ph = ph;
+    if (logical_w == 0U || logical_h == 0U ||
+        logical_w > BURIN_IOS_MAX_DIM || logical_h > BURIN_IOS_MAX_DIM) {
+        return -1;
+    }
+    if (!burin_ios_is_finite(scale_factor) || scale_factor < 0.5f || scale_factor > 4.0f) {
+        return -1;
+    }
+    double pw_d = (double)logical_w * (double)scale_factor + 0.5;
+    double ph_d = (double)logical_h * (double)scale_factor + 0.5;
+    if (pw_d < 1.0) pw_d = 1.0;
+    if (ph_d < 1.0) ph_d = 1.0;
+    if (pw_d > (double)BURIN_IOS_MAX_PHYSICAL_DIM || ph_d > (double)BURIN_IOS_MAX_PHYSICAL_DIM) {
+        return -1;
+    }
+    uint32_t pw = (uint32_t)pw_d;
+    uint32_t ph = (uint32_t)ph_d;
+    if (pw == 0U || ph == 0U || pw > BURIN_IOS_MAX_PHYSICAL_DIM || ph > BURIN_IOS_MAX_PHYSICAL_DIM) {
+        return -1;
+    }
+    size_t max_pixels = (size_t)BURIN_IOS_MAX_FRAMEBUFFER_BYTES / 4U;
+    if ((size_t)pw > max_pixels / (size_t)ph) {
+        return -1;
+    }
+    size_t bytes = (size_t)pw * (size_t)ph * 4U;
+    if (bytes == 0U || bytes > (size_t)BURIN_IOS_MAX_FRAMEBUFFER_BYTES) {
+        return -1;
+    }
+    if (out_pw) *out_pw = pw;
+    if (out_ph) *out_ph = ph;
+    if (out_bytes) *out_bytes = bytes;
+    return 0;
 }
 
 static uint32_t burin_ios_crc32c_frame(const uint8_t *bytes) {
@@ -247,10 +270,15 @@ static int burin_ios_session_init_in_place(
     (void)burin_ios_send_viewport(s, s->rt.width, s->rt.height, s->rt.scale_factor);
 
     uint32_t pw = 0, ph = 0;
-    burin_ios_physical_dims(s->rt.width, s->rt.height, s->rt.scale_factor, &pw, &ph);
+    size_t   needed_bytes = 0;
+    if (burin_ios_validate_framebuffer_budget(
+            s->rt.width, s->rt.height, s->rt.scale_factor, &pw, &ph, &needed_bytes) != 0) {
+        burin_ios_session_reset_fields(s);
+        return -1;
+    }
     s->fb_w     = pw;
     s->fb_h     = ph;
-    s->rgba_cap = (size_t)pw * (size_t)ph * 4U;
+    s->rgba_cap = needed_bytes;
     s->rgba     = (uint8_t *)calloc(1U, s->rgba_cap);
     if (!s->rgba) {
         burin_ios_session_reset_fields(s);
@@ -317,8 +345,10 @@ int burin_ios_session_resize(
                            ? scale_factor
                            : s->rt.scale_factor;
     uint32_t pw = 0, ph = 0;
-    burin_ios_physical_dims(width, height, next_scale, &pw, &ph);
-    size_t needed = (size_t)pw * (size_t)ph * 4U;
+    size_t   needed = 0;
+    if (burin_ios_validate_framebuffer_budget(width, height, next_scale, &pw, &ph, &needed) != 0) {
+        return -1;
+    }
     if (needed > s->rgba_cap) {
         uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
         if (!next_buf) return -2;
@@ -543,24 +573,26 @@ void burin_ios_session_set_safe_area_insets(
     }
     if (burin_ios_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f) {
         uint32_t pw = 0, ph = 0;
-        burin_ios_physical_dims(s->rt.width, s->rt.height, scale_factor, &pw, &ph);
-        size_t needed = (size_t)pw * (size_t)ph * 4U;
-        int buf_ok = 1;
-        if (needed > s->rgba_cap) {
-            uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
-            if (next_buf) {
-                s->rgba     = next_buf;
-                s->rgba_cap = needed;
-            } else {
-                buf_ok = 0;
+        size_t   needed = 0;
+        if (burin_ios_validate_framebuffer_budget(
+                s->rt.width, s->rt.height, scale_factor, &pw, &ph, &needed) == 0) {
+            int buf_ok = 1;
+            if (needed > s->rgba_cap) {
+                uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
+                if (next_buf) {
+                    s->rgba     = next_buf;
+                    s->rgba_cap = needed;
+                } else {
+                    buf_ok = 0;
+                }
             }
-        }
-        if (buf_ok) {
-            s->rt.scale_factor = scale_factor;
-            s->fb_w            = pw;
-            s->fb_h            = ph;
-            if (s->atlas) {
-                (void)burin_atlas_set_scale_factor(s->atlas, scale_factor);
+            if (buf_ok) {
+                s->rt.scale_factor = scale_factor;
+                s->fb_w            = pw;
+                s->fb_h            = ph;
+                if (s->atlas) {
+                    (void)burin_atlas_set_scale_factor(s->atlas, scale_factor);
+                }
             }
         }
     }
