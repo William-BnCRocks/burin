@@ -12,21 +12,23 @@ pub const RELIABLE_INPUT_CAP: usize = 64;
 pub const MAX_NODE_LABEL: usize = 64;
 pub const MAX_MULTIPLEX_PAYLOAD_LEN: usize = 16 * 1024 * 1024; // 16 MiB bounded frame payload cap
 
+pub const MAX_EXPLICIT_SURFACE_INCARNATION: u64 = std.math.maxInt(u64) - (1 << 32);
+
 var global_surface_incarnation: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
 
 pub fn nextSurfaceIncarnation() u64 {
     while (true) {
         const cur = global_surface_incarnation.load(.monotonic);
-        const SafeCur: u64 = if (cur == 0) 1 else cur;
-        const next_val: u64 = if (SafeCur == std.math.maxInt(u64)) 1 else SafeCur + 1;
+        const safe_cur: u64 = if (cur == 0) 1 else cur;
+        const next_val: u64 = safe_cur +| 1;
         if (global_surface_incarnation.cmpxchgWeak(cur, next_val, .monotonic, .monotonic) == null) {
-            return SafeCur;
+            return safe_cur;
         }
     }
 }
 
 fn advanceGlobalIncarnationPast(inc: u64) void {
-    const desired: u64 = if (inc >= std.math.maxInt(u64)) 1 else inc + 1;
+    const desired: u64 = inc +| 1;
     while (true) {
         const cur = global_surface_incarnation.load(.monotonic);
         if (cur >= desired) return;
@@ -416,6 +418,7 @@ pub const DualTrackSurface = struct {
     snapshot_write_cursor: usize = 0,
     last_retained_snapshot_slot: usize = 0,
     has_retained_snapshot: bool = false,
+    next_hit_test_snapshot_id: u64 = 1,
 
     // Latest-wins droppable media channel
     pending_media: MediaFrameSlot = .{},
@@ -431,18 +434,33 @@ pub const DualTrackSurface = struct {
     /// allocated outside the struct's lifetime so destroying and re-creating a surface for the
     /// same `surface_id` never restarts `surface_incarnation` at `1`.
     pub fn init(surface_id: u32, surface_capabilities: ActionCapabilities, mode: PresentationMode) DualTrackSurface {
-        return initWithIncarnation(surface_id, surface_capabilities, mode, nextSurfaceIncarnation());
+        const sid = if (surface_id != 0) surface_id else 1;
+        const inc = nextSurfaceIncarnation();
+        return .{
+            .surface_id = sid,
+            .surface_capabilities = surface_capabilities,
+            .presentation_mode = mode,
+            .action_surface = a11y.ActionSurface.init(sid),
+            .frame = .{
+                .surface_incarnation = inc,
+                .presentation_frame_id = 0,
+                .hit_test_snapshot_id = 0,
+                .action_gen = 0,
+            },
+        };
     }
 
     /// Initializes a `DualTrackSurface` with an explicit caller-supplied `surface_incarnation`
-    /// (allocating from the global monotonic counter if `0` is passed) and advances the global
-    /// counter past `surface_incarnation`.
+    /// (`1 <= surface_incarnation <= MAX_EXPLICIT_SURFACE_INCARNATION`, or `0` to allocate from
+    /// the global monotonic counter). Rejects values above `MAX_EXPLICIT_SURFACE_INCARNATION`
+    /// with `error.InvalidIncarnation` so the global counter can never be forced to wrap around.
     pub fn initWithIncarnation(
         surface_id: u32,
         surface_capabilities: ActionCapabilities,
         mode: PresentationMode,
         surface_incarnation: u64,
-    ) DualTrackSurface {
+    ) error{InvalidIncarnation}!DualTrackSurface {
+        if (surface_incarnation > MAX_EXPLICIT_SURFACE_INCARNATION) return error.InvalidIncarnation;
         const sid = if (surface_id != 0) surface_id else 1;
         const inc = if (surface_incarnation != 0) surface_incarnation else nextSurfaceIncarnation();
         advanceGlobalIncarnationPast(inc);
@@ -467,17 +485,12 @@ pub const DualTrackSurface = struct {
     /// input ring so queued `key_up` releases are never silently dropped.
     pub fn recreate(self: *DualTrackSurface) void {
         const allocated = nextSurfaceIncarnation();
-        var next_inc: u64 = if (self.frame.surface_incarnation == std.math.maxInt(u64))
-            (if (allocated != std.math.maxInt(u64)) allocated else 1)
-        else
-            @max(self.frame.surface_incarnation + 1, allocated);
-        if (next_inc == self.frame.surface_incarnation) {
-            next_inc = if (next_inc == std.math.maxInt(u64)) 1 else next_inc + 1;
-        }
+        const next_inc: u64 = @max(self.frame.surface_incarnation +| 1, allocated);
         advanceGlobalIncarnationPast(next_inc);
         self.frame.surface_incarnation = next_inc;
         self.frame.presentation_frame_id = 0;
         self.frame.hit_test_snapshot_id = 0;
+        self.next_hit_test_snapshot_id = 1;
         self.action_surface.reset();
         self.frame.action_gen = self.action_surface.generation;
         for (&self.snapshots) |*s| s.valid = false;
@@ -557,7 +570,8 @@ pub const DualTrackSurface = struct {
         self.frame.action_gen = self.action_surface.generation;
         self.frame.presentation_frame_id += 1;
         if (retain_hit_test_snapshot) {
-            self.frame.hit_test_snapshot_id += 1;
+            self.frame.hit_test_snapshot_id = self.next_hit_test_snapshot_id;
+            self.next_hit_test_snapshot_id +|= 1;
             const slot = self.snapshot_write_cursor;
             const snap = &self.snapshots[slot];
             snap.valid = true;
@@ -1017,9 +1031,18 @@ test "Reused node ID rejection on retained snapshots, monotonic DualTrackSurface
         .role = .link,
         .focusable = true,
     }, "Docs");
+    _ = try arena.upsertNode(43, 1, .{
+        .pos_x = 10,
+        .pos_y = 90,
+        .width = 160,
+        .height = 28,
+        .role = .input,
+        .focusable = true,
+    }, "Search query");
     arena.computeLayout(400, 300);
 
-    var surf3 = DualTrackSurface.init(10, all_caps, .native_patch);
+    const all_caps_with_input = ActionCapabilities.merge(all_caps, ActionCapabilities.uiInput());
+    var surf3 = DualTrackSurface.init(10, all_caps_with_input, .native_patch);
     surf3.captureFromArena(&arena);
     const f_cap = surf3.presentFrame(400, 300, 0x9003, true);
 
@@ -1027,9 +1050,19 @@ test "Reused node ID rejection on retained snapshots, monotonic DualTrackSurface
     try std.testing.expectEqual(ActionStatus.accepted, toggle_out.status);
     const nav_out = surf3.resolveActionById(f_cap.surface_incarnation, f_cap.action_gen, 42, .navigate, false);
     try std.testing.expectEqual(ActionStatus.accepted, nav_out.status);
+    const input_arena_out = surf3.resolveActionById(f_cap.surface_incarnation, f_cap.action_gen, 43, .set_value, false);
+    try std.testing.expectEqual(ActionStatus.accepted, input_arena_out.status);
 
-    // 4. Replacing a node's label in-place (even via direct action_surface.publish) bumps action_gen
-    // and invalidates both strict ID requests and retained spatial snapshots.
+    var a11y_snap: a11y.A11ySnapshot = .{};
+    a11y_snap.capture(&arena);
+    surf3.captureFromSnapshot(&a11y_snap);
+    const f_snap_cap = surf3.presentFrame(400, 300, 0x9004, true);
+    const input_snap_out = surf3.resolveActionById(f_snap_cap.surface_incarnation, f_snap_cap.action_gen, 43, .set_value, false);
+    try std.testing.expectEqual(ActionStatus.accepted, input_snap_out.status);
+
+    // 4. Replacing a node's label in-place (or supplying a new explicit node_incarnation via
+    // allocateNodeIncarnation() on direct action_surface.publish) bumps action_gen and invalidates
+    // both strict ID requests and retained spatial snapshots.
     const replaced_items = [_]a11y.ActionItem{
         a11y.ActionItem.init(27, "Delete Account", true, .{ 20, 20, 140, 36 }),
         a11y.ActionItem.init(28, "Keep Alive", true, .{ 20, 70, 140, 36 }),
@@ -1046,14 +1079,30 @@ test "Reused node ID rejection on retained snapshots, monotonic DualTrackSurface
     );
     try std.testing.expectEqual(ActionStatus.stale_generation, strict_id_after_replace.status);
 
-    // 5. Moving a target's geometry and calling presentFrame(..., false) does not extend the stale
-    // snapshot to the new frame ID.
+    // Same-label replacement via allocateNodeIncarnation() also invalidates retained spatial frame.
+    const same_label_replacement = [_]a11y.ActionItem{
+        a11y.ActionItem.init(27, "Delete Account", true, .{ 20, 20, 140, 36 }),
+        a11y.ActionItem.init(28, "Keep Alive", true, .{ 20, 70, 140, 36 })
+            .withIncarnation(surf1.action_surface.allocateNodeIncarnation()),
+    };
+    surf1.action_surface.publish(&same_label_replacement);
+    const spatial_after_same_label_replace = surf1.resolveSpatialAction(
+        f1.surface_incarnation,
+        f1.presentation_frame_id,
+        50,
+        80,
+        .invoke,
+    );
+    try std.testing.expectEqual(ActionStatus.stale_generation, spatial_after_same_label_replace.status);
+
+    // 5. Moving a target's geometry and calling presentFrame(..., false) sets hit_test_snapshot_id = 0
+    // without rewinding next_hit_test_snapshot_id for subsequent retained frames.
     const moved_items = [_]a11y.ActionItem{
         a11y.ActionItem.init(27, "Delete Account", true, .{ 200, 200, 140, 36 }),
         a11y.ActionItem.init(28, "Keep Alive", true, .{ 20, 70, 140, 36 }),
     };
     surf1.publishActionItems(&moved_items);
-    const f_moved_no_retain = surf1.presentFrame(800, 600, 0x9004, false);
+    const f_moved_no_retain = surf1.presentFrame(800, 600, 0x9005, false);
     try std.testing.expectEqual(@as(u64, 0), f_moved_no_retain.hit_test_snapshot_id);
     const click_moved_no_retain = surf1.resolveSpatialAction(
         f_moved_no_retain.surface_incarnation,
@@ -1063,10 +1112,16 @@ test "Reused node ID rejection on retained snapshots, monotonic DualTrackSurface
         .invoke,
     );
     try std.testing.expectEqual(ActionStatus.expired_frame, click_moved_no_retain.status);
+    const f_retained_after_zero = surf1.presentFrame(800, 600, 0x9006, true);
+    try std.testing.expectEqual(@as(u64, 3), f_retained_after_zero.hit_test_snapshot_id);
 
-    // 6. Recreating a surface initialized at maxInt(u64) wraps to a distinct nonzero surface_incarnation.
-    var max_surf = DualTrackSurface.initWithIncarnation(11, all_caps, .media_frame, std.math.maxInt(u64));
-    max_surf.recreate();
-    try std.testing.expect(max_surf.frame.surface_incarnation != 0);
-    try std.testing.expect(max_surf.frame.surface_incarnation != std.math.maxInt(u64));
+    // 6. initWithIncarnation rejects values near maxInt(u64) so global_surface_incarnation can never wrap to 1.
+    try std.testing.expectError(
+        error.InvalidIncarnation,
+        DualTrackSurface.initWithIncarnation(11, all_caps, .media_frame, std.math.maxInt(u64)),
+    );
+    try std.testing.expectError(
+        error.InvalidIncarnation,
+        DualTrackSurface.initWithIncarnation(11, all_caps, .media_frame, std.math.maxInt(u64) - 1),
+    );
 }

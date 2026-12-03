@@ -570,7 +570,7 @@ pub const ActionItem = struct {
     }
 
     action_id: u32 = 0,
-    node_incarnation: u64 = 1,
+    node_incarnation: u64 = 0,
     enabled: bool = true,
     focused: bool = false,
     checked: bool = false,
@@ -610,6 +610,12 @@ pub const ActionItem = struct {
         };
         item.setLabel(label_str);
         return item;
+    }
+
+    pub fn withIncarnation(self: ActionItem, node_incarnation: u64) ActionItem {
+        var out = self;
+        out.node_incarnation = node_incarnation;
+        return out;
     }
 
     pub fn setLabel(self: *ActionItem, label_str: []const u8) void {
@@ -690,6 +696,15 @@ pub const ActionSurface = struct {
         if (self.generation == 0) self.generation = 1;
     }
 
+    /// Allocates a fresh monotonic per-node incarnation for callers that replace a node in-place
+    /// while keeping the same `action_id` and label.
+    pub fn allocateNodeIncarnation(self: *ActionSurface) u64 {
+        const inc = if (self.next_node_incarnation == 0) 1 else self.next_node_incarnation;
+        self.next_node_incarnation = inc +| 1;
+        if (self.next_node_incarnation == 0) self.next_node_incarnation = 1;
+        return inc;
+    }
+
     pub fn slice(self: *const ActionSurface) []const ActionItem {
         return self.items[0..self.count];
     }
@@ -738,25 +753,31 @@ pub const ActionSurface = struct {
             if (exists) continue;
             if (new_count >= MAX_SURFACE_ACTIONS) break;
             var item = raw;
-            var reused_inc: u64 = 0;
-            var old_idx: u32 = 0;
-            while (old_idx < self.count) : (old_idx += 1) {
-                const old = &self.items[old_idx];
-                if (old.action_id == item.action_id) {
-                    if (std.mem.eql(u8, old.labelSlice(), item.labelSlice()) and
-                        old.node_incarnation != 0)
-                    {
-                        reused_inc = old.node_incarnation;
-                    }
-                    break;
+            if (raw.node_incarnation != 0) {
+                item.node_incarnation = raw.node_incarnation;
+                if (raw.node_incarnation >= self.next_node_incarnation) {
+                    self.next_node_incarnation = raw.node_incarnation +| 1;
+                    if (self.next_node_incarnation == 0) self.next_node_incarnation = 1;
                 }
-            }
-            if (reused_inc != 0) {
-                item.node_incarnation = reused_inc;
             } else {
-                item.node_incarnation = self.next_node_incarnation;
-                self.next_node_incarnation +|= 1;
-                if (self.next_node_incarnation == 0) self.next_node_incarnation = 1;
+                var reused_inc: u64 = 0;
+                var old_idx: u32 = 0;
+                while (old_idx < self.count) : (old_idx += 1) {
+                    const old = &self.items[old_idx];
+                    if (old.action_id == item.action_id) {
+                        if (std.mem.eql(u8, old.labelSlice(), item.labelSlice()) and
+                            old.node_incarnation != 0)
+                        {
+                            reused_inc = old.node_incarnation;
+                        }
+                        break;
+                    }
+                }
+                if (reused_inc != 0) {
+                    item.node_incarnation = reused_inc;
+                } else {
+                    item.node_incarnation = self.allocateNodeIncarnation();
+                }
             }
             deduped[new_count] = item;
             if (raw.focused and deduped[new_count].canFocus() and explicit_focus_id == 0) {
@@ -819,7 +840,7 @@ pub const ActionSurface = struct {
     }
 
     /// Populates `ActionSurface` from an `A11ySnapshot` by extracting interactive action roles
-    /// (`.button`, `.tab`, `.switch_ctrl`, `.link`), mapping `node.focusable` to `enabled`.
+    /// (`.button`, `.tab`, `.switch_ctrl`, `.link`, `.input`), mapping `node.focusable` to `enabled`.
     pub fn captureFromSnapshot(self: *ActionSurface, snap: *const A11ySnapshot) void {
         var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
         var n_items: usize = 0;
@@ -828,7 +849,7 @@ pub const ActionSurface = struct {
             const sn = &snap.nodes[i];
             if (sn.id == 0) continue;
             switch (sn.role) {
-                .button, .tab, .switch_ctrl, .link => {
+                .button, .tab, .switch_ctrl, .link, .input => {
                     var item = ActionItem.initWithCaps(
                         sn.id,
                         sn.labelSlice(),
@@ -856,7 +877,7 @@ pub const ActionSurface = struct {
             const n = &arena.nodes[idx];
             if (!n.alive or n.id == 0) continue;
             switch (n.style.role) {
-                .button, .tab, .switch_ctrl, .link => {
+                .button, .tab, .switch_ctrl, .link, .input => {
                     const lbl_len: usize = @min(@as(usize, n.label_len), 64);
                     var item = ActionItem.initWithCaps(
                         n.id,
@@ -1153,7 +1174,7 @@ pub fn ActionInbox(comptime capacity: usize) type {
                 ) orelse {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
-                }
+                };
                 inv.logical_x = pt[0];
                 inv.logical_y = pt[1];
                 return inv;
