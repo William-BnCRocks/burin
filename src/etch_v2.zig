@@ -1,13 +1,14 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("protocol.zig");
+const a11y = @import("a11y.zig");
 
 pub const MULTIPLEX_MAGIC: u32 = 0x45545632; // "ETV2"
 pub const MULTIPLEX_VERSION: u16 = 2;
-pub const MAX_SURFACE_NODES: usize = 64;
+pub const MAX_SURFACE_NODES: usize = a11y.MAX_SURFACE_ACTIONS;
 pub const MAX_RETAINED_SNAPSHOTS: usize = 8;
 pub const RELIABLE_INPUT_CAP: usize = 64;
-pub const MAX_NODE_LABEL: usize = 48;
+pub const MAX_NODE_LABEL: usize = 64;
 
 /// Explicit per-surface and per-node action capability bitmask.
 /// Distinguishes 2D UI / accessibility actions from 3D scene / interactive editing actions
@@ -201,10 +202,13 @@ pub const MultiplexHeader = extern struct {
     }
 };
 
+/// Semantic node wrapper unifying `etch_v2` capability-typed nodes with `src/a11y.zig`'s `ActionItem`.
 pub const SemanticNode = struct {
     node_id: u32 = 0,
     capabilities: ActionCapabilities = .{},
     enabled: bool = true,
+    focused: bool = false,
+    checked: bool = false,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     label_len: u8 = 0,
     label: [MAX_NODE_LABEL]u8 = @splat(0),
@@ -216,16 +220,34 @@ pub const SemanticNode = struct {
         enabled: bool,
         rect: [4]f32,
     ) SemanticNode {
-        var n: SemanticNode = .{
-            .node_id = node_id,
-            .capabilities = capabilities,
-            .enabled = enabled,
-            .rect = rect,
+        const item = a11y.ActionItem.initWithCaps(node_id, label_text, capabilities.toU16(), enabled, rect);
+        return fromActionItem(item);
+    }
+
+    pub fn toActionItem(self: SemanticNode) a11y.ActionItem {
+        var item = a11y.ActionItem.initWithCaps(
+            self.node_id,
+            self.label[0..@min(@as(usize, self.label_len), MAX_NODE_LABEL)],
+            self.capabilities.toU16(),
+            self.enabled,
+            self.rect,
+        );
+        item.focused = self.focused;
+        item.checked = self.checked;
+        return item;
+    }
+
+    pub fn fromActionItem(item: a11y.ActionItem) SemanticNode {
+        return .{
+            .node_id = item.action_id,
+            .capabilities = ActionCapabilities.fromU16(item.capabilities_mask),
+            .enabled = item.enabled,
+            .focused = item.focused,
+            .checked = item.checked,
+            .rect = item.rect,
+            .label_len = item.label_len,
+            .label = item.label,
         };
-        const copy_len = @min(label_text.len, MAX_NODE_LABEL);
-        @memcpy(n.label[0..copy_len], label_text[0..copy_len]);
-        n.label_len = @intCast(copy_len);
-        return n;
     }
 
     pub fn containsPoint(self: *const SemanticNode, x: f32, y: f32) bool {
@@ -235,18 +257,19 @@ pub const SemanticNode = struct {
     }
 };
 
+/// Retained hit-test snapshot backed directly by `a11y.ActionItem` entries from `a11y.ActionSurface`.
 pub const HitTestSnapshot = struct {
     valid: bool = false,
     frame: FrameIdentity = .{},
-    node_count: usize = 0,
-    nodes: [MAX_SURFACE_NODES]SemanticNode = @splat(.{}),
+    item_count: usize = 0,
+    items: [MAX_SURFACE_NODES]a11y.ActionItem = @splat(.{}),
 
-    pub fn hitTestTopmost(self: *const HitTestSnapshot, x: f32, y: f32) ?*const SemanticNode {
-        var i: usize = self.node_count;
+    pub fn hitTestTopmost(self: *const HitTestSnapshot, x: f32, y: f32) ?*const a11y.ActionItem {
+        var i: usize = self.item_count;
         while (i > 0) {
             i -= 1;
-            if (self.nodes[i].containsPoint(x, y)) {
-                return &self.nodes[i];
+            if (self.items[i].containsPoint(x, y)) {
+                return &self.items[i];
             }
         }
         return null;
@@ -277,7 +300,7 @@ pub const MediaFrameSlot = struct {
     payload_hash: u64 = 0,
 };
 
-/// Dual-Track Etch v2 surface coordinator.
+/// Dual-Track Etch v2 surface coordinator built directly on `src/a11y.zig`'s `ActionSurface`.
 /// Decouples ordered reliable input from droppable latest-wins media frames, retains bounded
 /// hit-test snapshots by `presentation_frame_id`, and enforces explicit capability and
 /// stale-generation / expired-frame checks with zero silent coordinate fallback.
@@ -287,8 +310,8 @@ pub const DualTrackSurface = struct {
     presentation_mode: PresentationMode = .media_frame,
     frame: FrameIdentity = .{},
 
-    node_count: usize = 0,
-    nodes: [MAX_SURFACE_NODES]SemanticNode = @splat(.{}),
+    /// Authoritative live semantic surface shared with Windows UIA, keyboard nav, and `src/c_api.zig`.
+    action_surface: a11y.ActionSurface = a11y.ActionSurface.init(1),
 
     snapshots: [MAX_RETAINED_SNAPSHOTS]HitTestSnapshot = @splat(.{}),
     snapshot_write_cursor: usize = 0,
@@ -304,10 +327,12 @@ pub const DualTrackSurface = struct {
     next_wire_seq: u64 = 1,
 
     pub fn init(surface_id: u32, surface_capabilities: ActionCapabilities, mode: PresentationMode) DualTrackSurface {
+        const sid = if (surface_id != 0) surface_id else 1;
         return .{
-            .surface_id = surface_id,
+            .surface_id = sid,
             .surface_capabilities = surface_capabilities,
             .presentation_mode = mode,
+            .action_surface = a11y.ActionSurface.init(sid),
             .frame = .{
                 .surface_incarnation = 1,
                 .presentation_frame_id = 0,
@@ -324,8 +349,8 @@ pub const DualTrackSurface = struct {
         self.frame.surface_incarnation += 1;
         self.frame.presentation_frame_id = 0;
         self.frame.hit_test_snapshot_id = 0;
-        self.frame.action_gen += 1;
-        self.node_count = 0;
+        self.action_surface.reset();
+        self.frame.action_gen = self.action_surface.generation;
         for (&self.snapshots) |*s| s.valid = false;
         self.snapshot_write_cursor = 0;
         self.pending_media.valid = false;
@@ -333,43 +358,31 @@ pub const DualTrackSurface = struct {
         self.input_tail = 0;
     }
 
-    pub fn findLiveNode(self: *const DualTrackSurface, node_id: u32) ?*const SemanticNode {
-        for (self.nodes[0..self.node_count]) |*n| {
-            if (n.node_id == node_id) return n;
-        }
-        return null;
+    pub fn findLiveItem(self: *const DualTrackSurface, node_id: u32) ?*const a11y.ActionItem {
+        return self.action_surface.findById(node_id);
     }
 
-    /// Publishes the live semantic node list. Advances `action_gen` only when the ordered
-    /// `(node_id, enabled, capabilities)` set changes; scrolling or panning geometry updates
-    /// keep `action_gen` stable.
+    /// Publishes live `a11y.ActionItem` descriptors directly into the underlying `ActionSurface`
+    /// and synchronizes `frame.action_gen` with `action_surface.generation`.
+    pub fn publishActionItems(self: *DualTrackSurface, items: []const a11y.ActionItem) void {
+        self.action_surface.publish(items);
+        self.frame.action_gen = self.action_surface.generation;
+    }
+
+    /// Publishes capability-typed `SemanticNode` descriptors into the underlying `ActionSurface`.
+    /// Advances `action_gen` only when the ordered `(node_id, enabled, capabilities)` set changes;
+    /// scrolling or panning geometry updates keep `action_gen` stable and preserve focus.
     pub fn publishSemantic(self: *DualTrackSurface, new_nodes: []const SemanticNode) void {
+        var items: [MAX_SURFACE_NODES]a11y.ActionItem = @splat(.{});
         const count = @min(new_nodes.len, MAX_SURFACE_NODES);
-        var structural_change = (count != self.node_count);
-        if (!structural_change) {
-            for (0..count) |i| {
-                const old_n = &self.nodes[i];
-                const new_n = &new_nodes[i];
-                if (old_n.node_id != new_n.node_id or
-                    old_n.enabled != new_n.enabled or
-                    old_n.capabilities.toU16() != new_n.capabilities.toU16())
-                {
-                    structural_change = true;
-                    break;
-                }
-            }
-        }
         for (0..count) |i| {
-            self.nodes[i] = new_nodes[i];
+            items[i] = new_nodes[i].toActionItem();
         }
-        self.node_count = count;
-        if (structural_change or self.frame.action_gen == 0) {
-            self.frame.action_gen += 1;
-        }
+        self.publishActionItems(items[0..count]);
     }
 
     /// Presents a new visual frame. Overwrites any unread media frame (counting it as dropped)
-    /// and optionally retains a hit-test snapshot bound to the new `presentation_frame_id`.
+    /// and optionally retains a hit-test snapshot of `action_surface` bound to the new `presentation_frame_id`.
     pub fn presentFrame(
         self: *DualTrackSurface,
         width: u32,
@@ -377,15 +390,17 @@ pub const DualTrackSurface = struct {
         payload_hash: u64,
         retain_hit_test_snapshot: bool,
     ) FrameIdentity {
+        self.frame.action_gen = self.action_surface.generation;
         self.frame.presentation_frame_id += 1;
         if (retain_hit_test_snapshot) {
             self.frame.hit_test_snapshot_id += 1;
             var snap = &self.snapshots[self.snapshot_write_cursor];
             snap.valid = true;
             snap.frame = self.frame;
-            snap.node_count = self.node_count;
-            for (0..self.node_count) |i| {
-                snap.nodes[i] = self.nodes[i];
+            const live_count: usize = @intCast(self.action_surface.count);
+            snap.item_count = live_count;
+            for (0..live_count) |i| {
+                snap.items[i] = self.action_surface.items[i];
             }
             self.snapshot_write_cursor = (self.snapshot_write_cursor + 1) % MAX_RETAINED_SNAPSHOTS;
         }
@@ -458,13 +473,14 @@ pub const DualTrackSurface = struct {
         if (expected_action_gen != self.frame.action_gen and !allow_revalidate) {
             return .{ .status = .stale_generation, .latest_frame = self.frame };
         }
-        const live = self.findLiveNode(node_id) orelse {
+        const live = self.findLiveItem(node_id) orelse {
             return .{ .status = .target_not_found, .latest_frame = self.frame };
-        };
+        } ;
         if (!live.enabled) {
             return .{ .status = .target_disabled, .resolved_node_id = node_id, .latest_frame = self.frame };
         }
-        if (!live.capabilities.supports(kind)) {
+        const live_caps = ActionCapabilities.fromU16(live.capabilities_mask);
+        if (!live_caps.supports(kind)) {
             return .{ .status = .unsupported_action, .resolved_node_id = node_id, .latest_frame = self.frame };
         }
         return .{ .status = .accepted, .resolved_node_id = node_id, .latest_frame = self.frame };
@@ -472,8 +488,8 @@ pub const DualTrackSurface = struct {
 
     /// Resolves a spatial click/pick `(x, y)` referencing the `presentation_frame_id` the viewer
     /// last displayed. Resolves against the retained hit-test snapshot for that frame (never
-    /// silently clicking a newer frame's occupant), then revalidates the resolved `node_id`
-    /// against live state. Returns `expired_frame` if the retained snapshot has aged out.
+    /// silently clicking a newer frame's occupant), then revalidates the resolved `action_id`
+    /// against live `action_surface` state. Returns `expired_frame` if the retained snapshot has aged out.
     pub fn resolveSpatialAction(
         self: *const DualTrackSurface,
         expected_incarnation: u64,
@@ -494,16 +510,17 @@ pub const DualTrackSurface = struct {
         const hit = snap.hitTestTopmost(x, y) orelse {
             return .{ .status = .target_not_found, .latest_frame = self.frame };
         };
-        const live = self.findLiveNode(hit.node_id) orelse {
+        const live = self.findLiveItem(hit.action_id) orelse {
             return .{ .status = .target_not_found, .latest_frame = self.frame };
         };
         if (!live.enabled) {
-            return .{ .status = .target_disabled, .resolved_node_id = live.node_id, .latest_frame = self.frame };
+            return .{ .status = .target_disabled, .resolved_node_id = live.action_id, .latest_frame = self.frame };
         }
-        if (!live.capabilities.supports(kind)) {
-            return .{ .status = .unsupported_action, .resolved_node_id = live.node_id, .latest_frame = self.frame };
+        const live_caps = ActionCapabilities.fromU16(live.capabilities_mask);
+        if (!live_caps.supports(kind)) {
+            return .{ .status = .unsupported_action, .resolved_node_id = live.action_id, .latest_frame = self.frame };
         }
-        return .{ .status = .accepted, .resolved_node_id = live.node_id, .latest_frame = self.frame };
+        return .{ .status = .accepted, .resolved_node_id = live.action_id, .latest_frame = self.frame };
     }
 };
 
@@ -511,6 +528,7 @@ comptime {
     assert(@sizeOf(ActionCapabilities) == 2);
     assert(@sizeOf(FrameIdentity) == 32);
     assert(@sizeOf(MultiplexHeader) == 64);
+    assert(ActionCapabilities.uiButton().toU16() == a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS);
 }
 
 test "MultiplexHeader 64-byte wire round-trip and CRC32 tamper detection" {
@@ -534,7 +552,7 @@ test "MultiplexHeader 64-byte wire round-trip and CRC32 tamper detection" {
     try std.testing.expectError(error.ChecksumMismatch, MultiplexHeader.fromBytes(&wire, "etch-dual-track-v2-tamperd"));
 }
 
-test "Portable 2-button scrolling acceptance test (retained frame, expired_frame, and disabled btn_a)" {
+test "Portable 2-button scrolling acceptance test (retained frame, expired_frame, disabled btn_a, and unified ActionSurface focus)" {
     var surf = DualTrackSurface.init(1, ActionCapabilities.uiButton(), .media_frame);
 
     // 1. Mount two enabled buttons (btn_a=101, btn_b=102) in a scrolling surface.
@@ -546,14 +564,19 @@ test "Portable 2-button scrolling acceptance test (retained frame, expired_frame
     const frame_a = surf.presentFrame(640, 360, 0xAAAA, true);
     _ = surf.consumeLatestMediaFrame();
 
+    // Verify underlying ActionSurface holds the published items and focus can navigate to 102.
+    try std.testing.expectEqual(@as(u32, 2), surf.action_surface.count);
+    try std.testing.expectEqual(@as(u32, 102), surf.action_surface.navigate(.next));
+
     // 2. Scroll so btn_b moves directly under btn_a's old coordinates (10, 20, 120, 32) in frame B.
     const frame_b_nodes = [_]SemanticNode{
         SemanticNode.init(101, "Button A", ActionCapabilities.uiButton(), true, .{ 10, -24, 120, 32 }),
         SemanticNode.init(102, "Button B", ActionCapabilities.uiButton(), true, .{ 10, 20, 120, 32 }),
     };
     surf.publishSemantic(&frame_b_nodes);
-    // Geometry shift alone must NOT bump action_gen.
+    // Geometry shift alone must NOT bump action_gen, and ActionSurface focus on 102 is preserved.
     try std.testing.expectEqual(frame_a.action_gen, surf.frame.action_gen);
+    try std.testing.expectEqual(@as(u32, 102), surf.action_surface.focused_action_id);
 
     // 3. Present frame B, then drop it by presenting frame C before viewer reads.
     _ = surf.presentFrame(640, 360, 0xBBBB, true);
@@ -621,6 +644,14 @@ test "3D scene prop capability enforcement and decoupled reliable input vs dropp
 
     const invoke_prop = surf.resolveActionById(f1.surface_incarnation, f1.action_gen, 301, .invoke, false);
     try std.testing.expectEqual(ActionStatus.unsupported_action, invoke_prop.status);
+
+    // Changing capability mask on an existing item advances action_surface.generation & frame.action_gen.
+    const nodes_upgraded = [_]SemanticNode{
+        SemanticNode.init(301, "H09_WB_Dining_Rug", caps, true, .{ 100, 100, 140, 90 }),
+        SemanticNode.init(302, "Save & play", ActionCapabilities.uiButton(), true, .{ 500, 12, 110, 32 }),
+    };
+    surf.publishSemantic(&nodes_upgraded);
+    try std.testing.expect(surf.frame.action_gen > f1.action_gen);
 
     // Reliable input (key_down + key_up) survives multiple dropped media frames in strict order.
     var key_down: protocol.Command = .{

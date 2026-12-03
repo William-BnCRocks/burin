@@ -533,10 +533,14 @@ pub const ActionNavKey = enum(u8) {
 /// Named, geometry-backed canvas action published by a surface for keyboard navigation
 /// and Windows UI Automation (`IRawElementProviderFragment` + `IInvokeProvider`).
 pub const ActionItem = struct {
+    /// Default capability bitmask for standard 2D UI buttons (`invoke = true`, `focus = true`).
+    pub const DEFAULT_UI_BUTTON_CAPS: u16 = 0x0005;
+
     action_id: u32 = 0,
     enabled: bool = true,
     focused: bool = false,
     checked: bool = false,
+    capabilities_mask: u16 = DEFAULT_UI_BUTTON_CAPS,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     label: [64]u8 = @splat(0),
     label_len: u8 = 0,
@@ -550,6 +554,24 @@ pub const ActionItem = struct {
         var item: ActionItem = .{
             .action_id = action_id,
             .enabled = enabled,
+            .capabilities_mask = DEFAULT_UI_BUTTON_CAPS,
+            .rect = rect,
+        };
+        item.setLabel(label_str);
+        return item;
+    }
+
+    pub fn initWithCaps(
+        action_id: u32,
+        label_str: []const u8,
+        capabilities_mask: u16,
+        enabled: bool,
+        rect: [4]f32,
+    ) ActionItem {
+        var item: ActionItem = .{
+            .action_id = action_id,
+            .enabled = enabled,
+            .capabilities_mask = capabilities_mask,
             .rect = rect,
         };
         item.setLabel(label_str);
@@ -691,7 +713,8 @@ pub const ActionSurface = struct {
             var i: u32 = 0;
             while (i < new_count) : (i += 1) {
                 if (self.items[i].action_id != deduped[i].action_id or
-                    self.items[i].enabled != deduped[i].enabled)
+                    self.items[i].enabled != deduped[i].enabled or
+                    self.items[i].capabilities_mask != deduped[i].capabilities_mask)
                 {
                     sig_changed = true;
                     break;
