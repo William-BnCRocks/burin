@@ -271,6 +271,7 @@ pub fn rasterizeTiledDamageWithAtlases(
 
             const bucket = grid.queryTile(tc, tr);
             for (bucket) |inst_idx| {
+                if (!isValidInstanceGeometry(&instances[inst_idx])) continue;
                 var clipped = instances[inst_idx];
                 if (clipped.clipEnabled()) {
                     const cx0 = @max(clipped.clip_rect[0], tile_rect.x);

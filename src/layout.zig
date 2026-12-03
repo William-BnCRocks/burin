@@ -744,11 +744,15 @@ fn mulLayoutDim(a: f32, b: f32) f32 {
 }
 
 fn intersectRect(a: [4]f32, b: [4]f32) [4]f32 {
-    const x0 = @max(a[0], b[0]);
-    const y0 = @max(a[1], b[1]);
-    const x1 = @min(addLayoutCoord(a[0], a[2]), addLayoutCoord(b[0], b[2]));
-    const y1 = @min(addLayoutCoord(a[1], a[3]), addLayoutCoord(b[1], b[3]));
-    return .{ x0, y0, clampLayoutDim(x1 - x0), clampLayoutDim(y1 - y0) };
+    const x0: f64 = @max(@as(f64, a[0]), @as(f64, b[0]));
+    const y0: f64 = @max(@as(f64, a[1]), @as(f64, b[1]));
+    const x1: f64 = @min(@as(f64, a[0]) + @as(f64, a[2]), @as(f64, b[0]) + @as(f64, b[2]));
+    const y1: f64 = @min(@as(f64, a[1]) + @as(f64, a[3]), @as(f64, b[1]) + @as(f64, b[3]));
+    const w_f64: f64 = if (std.math.isFinite(x1 - x0)) @max(0.0, x1 - x0) else 0.0;
+    const h_f64: f64 = if (std.math.isFinite(y1 - y0)) @max(0.0, y1 - y0) else 0.0;
+    const w: f32 = @floatCast(@min(w_f64, @as(f64, MAX_LAYOUT_COORD)));
+    const h: f32 = @floatCast(@min(h_f64, @as(f64, MAX_LAYOUT_COORD)));
+    return .{ @floatCast(x0), @floatCast(y0), w, h };
 }
 
 test "iterative column and absolute layout positions children accurately" {

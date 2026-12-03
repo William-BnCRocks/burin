@@ -482,8 +482,8 @@ pub const EtchCompositor = struct {
                 var created_stage = false;
                 if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) == null) {
                     const stage_style: layout.NodeStyle = .{
-                        .width = @floatFromInt(self.kernel.viewport_w),
-                        .height = @floatFromInt(self.kernel.viewport_h),
+                        .width = 0.0,
+                        .height = 0.0,
                         .dir = .stack,
                         .fill_w = true,
                         .fill_h = true,

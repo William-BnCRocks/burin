@@ -861,7 +861,7 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
             var batch_len: usize = 0;
 
             for (self.instanceSlice()) |inst| {
-                var shifted = cpu_raster.scaleInstanceForFb(&inst, self.scale_factor);
+                var shifted = cpu_raster.tryScaleInstanceForFb(&inst, self.scale_factor) orelse continue;
                 const k = std.enums.fromInt(instance.Kind, shifted.kind) orelse continue;
                 switch (k) {
                     .rect, .glyph, .backdrop_blur, .glow, .image, .bezier_glyph => {
