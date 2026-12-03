@@ -524,6 +524,119 @@ int32_t burin_platform_chrome_metrics(
     float  *out_metrics_5
 );
 
+/* =========================================================================
+ * Tray Placement & Generation-Stamped ActionSurface C-ABI (matches src/platform.zig & src/a11y.zig)
+ * ========================================================================= */
+
+typedef struct BurinActionSurfaceHandle BurinActionSurfaceHandle;
+
+typedef struct BurinRect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} BurinRect;
+
+typedef struct BurinMonitorDesc {
+    BurinRect monitor_rect;
+    BurinRect work_area;
+    float     scale_factor;
+    int32_t   is_primary;
+} BurinMonitorDesc;
+
+typedef struct BurinTrayPlacement {
+    int32_t  x;
+    int32_t  y;
+    uint32_t phys_width;
+    uint32_t phys_height;
+    uint32_t logical_width;
+    uint32_t logical_height;
+    int64_t  inset_phys_x;
+    int64_t  inset_phys_y;
+    float    scale_factor;
+} BurinTrayPlacement;
+
+typedef struct BurinActionDesc {
+    uint32_t    action_id;
+    const char *label_utf8;
+    uint8_t     enabled;
+    uint8_t     focused;
+    uint8_t     checked;
+    uint8_t     reserved;
+    float       x;
+    float       y;
+    float       width;
+    float       height;
+} BurinActionDesc;
+
+typedef struct BurinActionItem {
+    uint32_t action_id;
+    uint8_t  enabled;
+    uint8_t  focused;
+    uint8_t  checked;
+    uint8_t  label_len;
+    char     label_utf8[64];
+    float    x;
+    float    y;
+    float    width;
+    float    height;
+} BurinActionItem;
+
+typedef struct BurinActionEvent {
+    uint32_t surface_id;
+    uint32_t action_id;
+    uint64_t generation;
+    float    logical_x;
+    float    logical_y;
+    uint8_t  source;
+    uint8_t  reserved[3];
+} BurinActionEvent;
+
+int32_t burin_win32_compute_tray_placement(
+    const BurinRect    *primary_work_area,
+    float               primary_scale,
+    uint32_t            logical_width,
+    uint32_t            logical_height,
+    uint32_t            logical_inset_px,
+    BurinTrayPlacement *out_placement
+);
+
+int32_t burin_win32_resolve_tray_placement(
+    const BurinMonitorDesc *monitors,
+    size_t                  monitor_count,
+    int32_t                 pointer_x,
+    int32_t                 pointer_y,
+    uint32_t                logical_width,
+    uint32_t                logical_height,
+    uint32_t                logical_inset_px,
+    BurinTrayPlacement     *out_placement
+);
+
+BurinActionSurfaceHandle *burin_action_surface_create(uint32_t surface_id);
+void                      burin_action_surface_destroy(BurinActionSurfaceHandle *handle);
+int32_t                   burin_action_surface_publish(
+    BurinActionSurfaceHandle *handle,
+    const BurinActionDesc    *actions,
+    size_t                    action_count
+);
+uint64_t                  burin_action_surface_generation(const BurinActionSurfaceHandle *handle);
+int32_t                   burin_action_surface_structure_changed(const BurinActionSurfaceHandle *handle);
+uint32_t                  burin_action_surface_focused_id(const BurinActionSurfaceHandle *handle);
+size_t                    burin_action_surface_count(const BurinActionSurfaceHandle *handle);
+int32_t                   burin_action_surface_get_item(
+    const BurinActionSurfaceHandle *handle,
+    size_t                          index,
+    BurinActionItem                *out_item
+);
+int32_t                   burin_action_surface_focus_by_id(BurinActionSurfaceHandle *handle, uint32_t action_id);
+uint32_t                  burin_action_surface_navigate(BurinActionSurfaceHandle *handle, int32_t delta);
+int32_t                   burin_action_surface_invoke_by_id(BurinActionSurfaceHandle *handle, uint32_t action_id, uint8_t source);
+int32_t                   burin_action_surface_invoke_focused(BurinActionSurfaceHandle *handle, uint8_t source);
+int32_t                   burin_action_surface_invoke_at_point(BurinActionSurfaceHandle *handle, float logical_x, float logical_y);
+int32_t                   burin_action_surface_poll_validated(BurinActionSurfaceHandle *handle, BurinActionEvent *out_event);
+uint64_t                  burin_action_surface_stale_rejected(const BurinActionSurfaceHandle *handle);
+uint64_t                  burin_action_surface_dropped(const BurinActionSurfaceHandle *handle);
+
 #ifdef __cplusplus
 }
 #endif

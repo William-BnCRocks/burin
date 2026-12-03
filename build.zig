@@ -439,6 +439,7 @@ pub fn build(b: *std.Build) void {
     const mobile_demo_step = b.step("mobile-demo", "Run the mobile C-ABI safe-area, keyboard, and deterministic replay demo");
     const run_mobile_demo = b.addRunArtifact(mobile_demo);
     mobile_demo_step.dependOn(&run_mobile_demo.step);
+    run_mobile_demo.step.dependOn(b.getInstallStep());
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
@@ -487,10 +488,35 @@ pub fn build(b: *std.Build) void {
     const blueprint_step = b.step("test-blueprints", "Compile and ui_verifier-check all copyable UI blueprints");
     blueprint_step.dependOn(&run_blueprint_tests.step);
 
+    const win32_c_self_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_c_self_test_mod.addIncludePath(b.path("include"));
+    win32_c_self_test_mod.addIncludePath(b.path("hosts/windows"));
+    win32_c_self_test_mod.addCSourceFile(.{
+        .file = b.path("tests/win32_c_api_self_test.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_TRAY_HEADLESS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    win32_c_self_test_mod.addCSourceFile(.{
+        .file = b.path("hosts/windows/burin_win32_uia.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_TRAY_HEADLESS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    const win32_c_self_test = b.addExecutable(.{
+        .name = "burin-win32-c-self-test",
+        .root_module = win32_c_self_test_mod,
+    });
+    win32_c_self_test.root_module.linkLibrary(lib);
+    const run_win32_c_self_test = b.addRunArtifact(win32_c_self_test);
+
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
+    if (!is_freestanding) {
+        test_step.dependOn(&run_win32_c_self_test.step);
+    }
 
     // Pre-push audit step: runs full test suite (including EtchCompositor + EtchPumpServer chaos oracles)
     // and cross-checks the Win32 C11 host shim against include/burin.h with -Wall -Wextra -Werror.
@@ -537,6 +563,9 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
+    if (!is_freestanding) {
+        audit_step.dependOn(&run_win32_c_self_test.step);
+    }
     const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
     run_shader_parity_audit.setCwd(b.path("."));
     audit_step.dependOn(&run_shader_parity_audit.step);
