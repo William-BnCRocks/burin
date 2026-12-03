@@ -46,6 +46,38 @@ static int verify_tray_placement_c_api(void) {
         fprintf(stderr, "multi-monitor tray placement mismatch\n");
         return 0;
     }
+
+    /* Verify primary monitor selection beyond index 31 (33 monitors, primary at index 32). */
+    BurinWin32MonitorDesc many_monitors[33];
+    for (size_t i = 0U; i < 32U; ++i) {
+        int32_t left = -(int32_t)((i + 1U) * 1920U);
+        many_monitors[i].monitor_rect.left   = left;
+        many_monitors[i].monitor_rect.top    = 0;
+        many_monitors[i].monitor_rect.right  = left + 1920;
+        many_monitors[i].monitor_rect.bottom = 1080;
+        many_monitors[i].work_area.left      = left;
+        many_monitors[i].work_area.top       = 0;
+        many_monitors[i].work_area.right     = left + 1920;
+        many_monitors[i].work_area.bottom    = 1040;
+        many_monitors[i].scale_factor        = 1.0f;
+        many_monitors[i].is_primary          = 0;
+    }
+    many_monitors[32].monitor_rect.left   = 0;
+    many_monitors[32].monitor_rect.top    = 0;
+    many_monitors[32].monitor_rect.right  = 1920;
+    many_monitors[32].monitor_rect.bottom = 1080;
+    many_monitors[32].work_area           = wa;
+    many_monitors[32].scale_factor        = 1.5f;
+    many_monitors[32].is_primary          = 1;
+
+    BurinWin32TrayPlacement resolved33;
+    if (!burin_win32_resolve_multi_monitor_primary_placement_inline(
+            many_monitors, 33U, -640, 300, 360U, 480U, 12U, &resolved33) ||
+        resolved33.x != placed.x || resolved33.y != placed.y)
+    {
+        fprintf(stderr, "33-monitor primary tray placement mismatch\n");
+        return 0;
+    }
     return 1;
 }
 

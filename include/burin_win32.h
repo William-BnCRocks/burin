@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "burin.h"
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(BURIN_TRAY_HEADLESS)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -419,50 +419,19 @@ static inline int burin_win32_resolve_multi_monitor_primary_placement_inline(
     uint32_t                     logical_inset_px,
     BurinWin32TrayPlacement     *out_placement
 ) {
-#ifdef BURIN_WIN32_USE_ZIG_C_API
-    if (!monitors || monitor_count == 0U || !out_placement) return 0;
-    BurinMonitorDesc tmp[32];
-    size_t n = (monitor_count < 32U) ? monitor_count : 32U;
-    for (size_t i = 0U; i < n; ++i) {
-        tmp[i].monitor_rect.left   = monitors[i].monitor_rect.left;
-        tmp[i].monitor_rect.top    = monitors[i].monitor_rect.top;
-        tmp[i].monitor_rect.right  = monitors[i].monitor_rect.right;
-        tmp[i].monitor_rect.bottom = monitors[i].monitor_rect.bottom;
-        tmp[i].work_area.left      = monitors[i].work_area.left;
-        tmp[i].work_area.top       = monitors[i].work_area.top;
-        tmp[i].work_area.right     = monitors[i].work_area.right;
-        tmp[i].work_area.bottom    = monitors[i].work_area.bottom;
-        tmp[i].scale_factor        = monitors[i].scale_factor;
-        tmp[i].is_primary          = (int32_t)(monitors[i].is_primary ? 1 : 0);
-    }
-    BurinTrayPlacement tp;
-    if (!burin_win32_resolve_tray_placement(tmp, n, pointer_x, pointer_y, logical_width, logical_height, logical_inset_px, &tp)) {
-        return 0;
-    }
-    out_placement->x              = tp.x;
-    out_placement->y              = tp.y;
-    out_placement->phys_width     = tp.phys_width;
-    out_placement->phys_height    = tp.phys_height;
-    out_placement->logical_width  = tp.logical_width;
-    out_placement->logical_height = tp.logical_height;
-    out_placement->inset_phys_x   = tp.inset_phys_x;
-    out_placement->inset_phys_y   = tp.inset_phys_y;
-    out_placement->scale_factor   = tp.scale_factor;
-    return 1;
-#else
     (void)pointer_x;
     (void)pointer_y;
-    if (!monitors || monitor_count == 0 || !out_placement) return 0;
+    if (!monitors || monitor_count == 0U || !out_placement) return 0;
 
     const BurinWin32MonitorDesc *primary = NULL;
-    for (size_t i = 0; i < monitor_count; ++i) {
+    for (size_t i = 0U; i < monitor_count; ++i) {
         if (monitors[i].is_primary) {
             primary = &monitors[i];
             break;
         }
     }
     if (!primary) {
-        for (size_t i = 0; i < monitor_count; ++i) {
+        for (size_t i = 0U; i < monitor_count; ++i) {
             if (0 >= monitors[i].monitor_rect.left && 0 < monitors[i].monitor_rect.right &&
                 0 >= monitors[i].monitor_rect.top && 0 < monitors[i].monitor_rect.bottom)
             {
@@ -482,7 +451,6 @@ static inline int burin_win32_resolve_multi_monitor_primary_placement_inline(
         logical_inset_px,
         out_placement
     );
-#endif
 }
 
 
@@ -500,18 +468,69 @@ typedef struct BurinWin32ActionItemSlot {
 } BurinWin32ActionItemSlot;
 
 typedef struct BurinWin32ActionSurfaceState {
-    uint32_t                 surface_id;
-    uint64_t                 generation;
-    uint32_t                 focused_action_id;
-    int                      structure_changed;
-    size_t                   count;
-    BurinWin32ActionItemSlot items[BURIN_WIN32_MAX_SURFACE_ACTIONS];
-    BurinWin32ActionEvent    inbox[BURIN_WIN32_ACTION_INBOX_CAP];
-    size_t                   inbox_head;
-    size_t                   inbox_tail;
-    uint64_t                 inbox_dropped;
-    uint64_t                 inbox_stale_rejected;
+    uint32_t                  surface_id;
+    uint64_t                  generation;
+    uint32_t                  focused_action_id;
+    int                       structure_changed;
+    size_t                    count;
+    BurinWin32ActionItemSlot  items[BURIN_WIN32_MAX_SURFACE_ACTIONS];
+    BurinWin32ActionEvent     inbox[BURIN_WIN32_ACTION_INBOX_CAP];
+    size_t                    inbox_head;
+    size_t                    inbox_tail;
+    uint64_t                  inbox_dropped;
+    uint64_t                  inbox_stale_rejected;
+    BurinActionSurfaceHandle *zig_handle;
 } BurinWin32ActionSurfaceState;
+
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+static inline void burin_win32_action_surface_sync_from_zig(BurinWin32ActionSurfaceState *st) {
+    if (!st || !st->zig_handle) return;
+    st->generation           = burin_action_surface_generation(st->zig_handle);
+    st->structure_changed    = (int)burin_action_surface_structure_changed(st->zig_handle);
+    st->focused_action_id    = burin_action_surface_focused_id(st->zig_handle);
+    st->inbox_dropped        = burin_action_surface_dropped(st->zig_handle);
+    st->inbox_stale_rejected = burin_action_surface_stale_rejected(st->zig_handle);
+    size_t n = burin_action_surface_count(st->zig_handle);
+    if (n > BURIN_WIN32_MAX_SURFACE_ACTIONS) n = BURIN_WIN32_MAX_SURFACE_ACTIONS;
+    st->count = n;
+    for (size_t i = 0U; i < n; ++i) {
+        BurinActionItem zit;
+        for (size_t b = 0U; b < sizeof(zit); ++b) ((uint8_t *)&zit)[b] = 0U;
+        if (burin_action_surface_get_item(st->zig_handle, i, &zit)) {
+            st->items[i].action_id = zit.action_id;
+            st->items[i].enabled   = zit.enabled;
+            st->items[i].focused   = zit.focused;
+            st->items[i].checked   = zit.checked;
+            st->items[i].label_len = zit.label_len;
+            for (size_t c = 0U; c < sizeof(st->items[i].label_utf8); ++c) {
+                st->items[i].label_utf8[c] = zit.label_utf8[c];
+            }
+            st->items[i].x      = zit.x;
+            st->items[i].y      = zit.y;
+            st->items[i].width  = zit.width;
+            st->items[i].height = zit.height;
+        }
+    }
+}
+
+static inline BurinActionSurfaceHandle *burin_win32_action_surface_ensure_zig(BurinWin32ActionSurfaceState *st) {
+    if (!st) return NULL;
+    if (!st->zig_handle) {
+        st->zig_handle = burin_action_surface_create(st->surface_id != 0U ? st->surface_id : 1U);
+    }
+    return st->zig_handle;
+}
+#endif
+
+static inline void burin_win32_action_surface_deinit(BurinWin32ActionSurfaceState *st) {
+    if (!st) return;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    if (st->zig_handle) {
+        burin_action_surface_destroy(st->zig_handle);
+        st->zig_handle = NULL;
+    }
+#endif
+}
 
 static inline void burin_win32_action_surface_init(BurinWin32ActionSurfaceState *st, uint32_t surface_id) {
     if (!st) return;
@@ -519,6 +538,9 @@ static inline void burin_win32_action_surface_init(BurinWin32ActionSurfaceState 
         ((uint8_t *)st)[i] = 0;
     }
     st->surface_id = (surface_id != 0U) ? surface_id : 1U;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    st->zig_handle = burin_action_surface_create(st->surface_id);
+#endif
 }
 
 static inline const BurinWin32ActionItemSlot *burin_win32_action_surface_find(
@@ -536,6 +558,13 @@ static inline const BurinWin32ActionItemSlot *burin_win32_action_surface_find(
 
 static inline void burin_win32_action_surface_sync_focus_flags(BurinWin32ActionSurfaceState *st) {
     if (!st) return;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    if (st->zig_handle) {
+        (void)burin_action_surface_focus_by_id(st->zig_handle, st->focused_action_id);
+        burin_win32_action_surface_sync_from_zig(st);
+        return;
+    }
+#endif
     for (size_t i = 0; i < st->count; ++i) {
         st->items[i].focused = (st->items[i].action_id == st->focused_action_id && st->items[i].enabled) ? 1U : 0U;
     }
@@ -562,6 +591,15 @@ static inline int burin_win32_action_surface_publish(
     if (!st) return 0;
     if (action_count > 0U && !actions) return 0;
 
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
+    if (!zh) return 0;
+    if (!burin_action_surface_publish(zh, (const BurinActionDesc *)(const void *)actions, action_count)) {
+        return 0;
+    }
+    burin_win32_action_surface_sync_from_zig(st);
+    return 1;
+#else
     BurinWin32ActionItemSlot deduped[BURIN_WIN32_MAX_SURFACE_ACTIONS];
     size_t new_count = 0U;
     uint32_t explicit_focus_id = 0U;
@@ -649,18 +687,27 @@ static inline int burin_win32_action_surface_publish(
     }
     burin_win32_action_surface_sync_focus_flags(st);
     return 1;
+#endif
 }
 
 static inline int burin_win32_action_surface_focus_by_id(
     BurinWin32ActionSurfaceState *st,
     uint32_t                      action_id
 ) {
-    if (!st) return 0;
+    if (!st || action_id == 0U) return 0;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
+    if (!zh) return 0;
+    if (!burin_action_surface_focus_by_id(zh, action_id)) return 0;
+    burin_win32_action_surface_sync_from_zig(st);
+    return 1;
+#else
     const BurinWin32ActionItemSlot *item = burin_win32_action_surface_find(st, action_id);
     if (!item || !item->enabled) return 0;
     st->focused_action_id = action_id;
     burin_win32_action_surface_sync_focus_flags(st);
     return 1;
+#endif
 }
 
 static inline uint32_t burin_win32_action_surface_navigate(
@@ -671,6 +718,13 @@ static inline uint32_t burin_win32_action_surface_navigate(
         if (st) st->focused_action_id = 0U;
         return 0U;
     }
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
+    if (!zh) return 0U;
+    uint32_t next_id = burin_action_surface_navigate(zh, (int32_t)delta);
+    burin_win32_action_surface_sync_from_zig(st);
+    return next_id;
+#else
     size_t enabled_indices[BURIN_WIN32_MAX_SURFACE_ACTIONS];
     size_t enabled_count = 0U;
     size_t current_pos = 0U;
@@ -705,6 +759,7 @@ static inline uint32_t burin_win32_action_surface_navigate(
     st->focused_action_id = st->items[enabled_indices[target_pos]].action_id;
     burin_win32_action_surface_sync_focus_flags(st);
     return st->focused_action_id;
+#endif
 }
 
 static inline int burin_win32_action_surface_enqueue_event(
@@ -816,6 +871,14 @@ static inline int burin_win32_action_surface_invoke_by_id(
     uint8_t                       source
 ) {
     if (!st) return 0;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
+    if (!zh) return 0;
+    int ok = (int)burin_action_surface_invoke_by_id(zh, action_id, source);
+    burin_win32_action_surface_sync_from_zig(st);
+    if (ok) st->inbox_head += 1U;
+    return ok;
+#else
     const BurinWin32ActionItemSlot *item = burin_win32_action_surface_find(st, action_id);
     if (!item || !item->enabled) return 0;
     float cx = item->x + item->width * 0.5f;
@@ -826,6 +889,7 @@ static inline int burin_win32_action_surface_invoke_by_id(
     st->focused_action_id = action_id;
     burin_win32_action_surface_sync_focus_flags(st);
     return 1;
+#endif
 }
 
 static inline int burin_win32_action_surface_invoke_focused(
@@ -833,7 +897,16 @@ static inline int burin_win32_action_surface_invoke_focused(
     uint8_t                       source
 ) {
     if (!st || st->focused_action_id == 0U) return 0;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
+    if (!zh) return 0;
+    int ok = (int)burin_action_surface_invoke_focused(zh, source);
+    burin_win32_action_surface_sync_from_zig(st);
+    if (ok) st->inbox_head += 1U;
+    return ok;
+#else
     return burin_win32_action_surface_invoke_by_id(st, st->focused_action_id, source);
+#endif
 }
 
 static inline int burin_win32_action_surface_invoke_at_point(
@@ -842,6 +915,14 @@ static inline int burin_win32_action_surface_invoke_at_point(
     float                         logical_y
 ) {
     if (!st) return 0;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
+    if (!zh) return 0;
+    int ok = (int)burin_action_surface_invoke_at_point(zh, logical_x, logical_y);
+    burin_win32_action_surface_sync_from_zig(st);
+    if (ok) st->inbox_head += 1U;
+    return ok;
+#else
     size_t i = st->count;
     while (i > 0U) {
         --i;
@@ -863,6 +944,7 @@ static inline int burin_win32_action_surface_invoke_at_point(
         }
     }
     return 0;
+#endif
 }
 
 static inline int burin_win32_action_surface_poll_validated(
@@ -870,6 +952,28 @@ static inline int burin_win32_action_surface_poll_validated(
     BurinWin32ActionEvent        *out_event
 ) {
     if (!st || !out_event) return 0;
+#ifdef BURIN_WIN32_USE_ZIG_C_API
+    BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
+    if (!zh) return 0;
+    BurinActionEvent zev;
+    int got = (int)burin_action_surface_poll_validated(zh, &zev);
+    burin_win32_action_surface_sync_from_zig(st);
+    if (!got) {
+        st->inbox_tail = st->inbox_head;
+        return 0;
+    }
+    st->inbox_tail += 1U;
+    out_event->surface_id  = zev.surface_id;
+    out_event->action_id   = zev.action_id;
+    out_event->generation  = zev.generation;
+    out_event->logical_x   = zev.logical_x;
+    out_event->logical_y   = zev.logical_y;
+    out_event->source      = zev.source;
+    out_event->reserved[0] = 0U;
+    out_event->reserved[1] = 0U;
+    out_event->reserved[2] = 0U;
+    return 1;
+#else
     size_t scanned = 0U;
     while (st->inbox_tail != st->inbox_head && scanned < BURIN_WIN32_ACTION_INBOX_CAP) {
         BurinWin32ActionEvent ev = st->inbox[st->inbox_tail % BURIN_WIN32_ACTION_INBOX_CAP];
@@ -899,6 +1003,7 @@ static inline int burin_win32_action_surface_poll_validated(
         return 1;
     }
     return 0;
+#endif
 }
 
 /* Self-contained C11 unit test verifying BurinWin32ActionSurfaceState publish, focus preservation,
@@ -912,91 +1017,72 @@ static inline int burin_win32_action_surface_run_self_test(void) {
         { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
         { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 110.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
     };
-    if (!burin_win32_action_surface_publish(&st, s1, 2U)) return 0;
+    if (!burin_win32_action_surface_publish(&st, s1, 2U)) { burin_win32_action_surface_deinit(&st); return 0; }
     uint64_t gen1 = st.generation;
 
     /* Shared edge x = 110.0f resolves to higher-z item 20 in reverse painter's order. */
-    if (!burin_win32_action_surface_invoke_at_point(&st, 110.0f, 35.0f)) return 0;
+    if (!burin_win32_action_surface_invoke_at_point(&st, 110.0f, 35.0f)) { burin_win32_action_surface_deinit(&st); return 0; }
     BurinWin32ActionEvent ev;
-    if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 20U) return 0;
+    if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 20U) { burin_win32_action_surface_deinit(&st); return 0; }
 
     /* Reflow/shift before drain recomputes live geometry and preserves generation. */
-    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) return 0;
+    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) { burin_win32_action_surface_deinit(&st); return 0; }
     BurinWin32ActionDesc s1_shifted[2] = {
         { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 200.0f, .y = 200.0f, .width = 100.0f, .height = 30.0f },
         { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
     };
-    if (!burin_win32_action_surface_publish(&st, s1_shifted, 2U) || st.generation != gen1) return 0;
-    if (!burin_win32_action_surface_poll_validated(&st, &ev)) return 0;
-    if (ev.action_id != 10U || ev.logical_x != 250.0f || ev.logical_y != 215.0f) return 0;
+    if (!burin_win32_action_surface_publish(&st, s1_shifted, 2U) || st.generation != gen1) { burin_win32_action_surface_deinit(&st); return 0; }
+    if (!burin_win32_action_surface_poll_validated(&st, &ev)) { burin_win32_action_surface_deinit(&st); return 0; }
+    if (ev.action_id != 10U || ev.logical_x != 250.0f || ev.logical_y != 215.0f) { burin_win32_action_surface_deinit(&st); return 0; }
 
     /* Partial overlap picks an unoccluded sample point; full occlusion rejects safely. */
-    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) return 0;
+    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) { burin_win32_action_surface_deinit(&st); return 0; }
     BurinWin32ActionDesc partial_ov[2] = {
         { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
         { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 50.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
     };
-    if (!burin_win32_action_surface_publish(&st, partial_ov, 2U)) return 0;
-    if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 10U) return 0;
-    if (!burin_win32_action_surface_is_topmost_at_point(&st, 0U, ev.logical_x, ev.logical_y)) return 0;
+    if (!burin_win32_action_surface_publish(&st, partial_ov, 2U)) { burin_win32_action_surface_deinit(&st); return 0; }
+    if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 10U) { burin_win32_action_surface_deinit(&st); return 0; }
+    if (!burin_win32_action_surface_is_topmost_at_point(&st, 0U, ev.logical_x, ev.logical_y)) { burin_win32_action_surface_deinit(&st); return 0; }
 
-    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) return 0;
+    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) { burin_win32_action_surface_deinit(&st); return 0; }
     BurinWin32ActionDesc full_ov[2] = {
         { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
         { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
     };
-    if (!burin_win32_action_surface_publish(&st, full_ov, 2U)) return 0;
-    if (burin_win32_action_surface_poll_validated(&st, &ev) != 0 || st.inbox_stale_rejected != 1ULL) return 0;
+    if (!burin_win32_action_surface_publish(&st, full_ov, 2U)) { burin_win32_action_surface_deinit(&st); return 0; }
+    if (burin_win32_action_surface_poll_validated(&st, &ev) != 0 || st.inbox_stale_rejected != 1ULL) { burin_win32_action_surface_deinit(&st); return 0; }
 
-    /* SIZE_MAX wrap-around and focus preservation when inbox is full. */
-    if (!burin_win32_action_surface_publish(&st, s1, 2U)) return 0;
-    if (!burin_win32_action_surface_focus_by_id(&st, 20U)) return 0;
-    st.inbox_tail = (size_t)-1;
-    st.inbox_head = st.inbox_tail + BURIN_WIN32_ACTION_INBOX_CAP;
-    if (burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA) != 0) return 0;
-    if (st.focused_action_id != 20U) return 0;
-
+    /* Verify focus preservation when inbox is full across both Zig C-ABI and standalone C paths. */
+    if (!burin_win32_action_surface_publish(&st, s1, 2U)) { burin_win32_action_surface_deinit(&st); return 0; }
+    for (size_t k = 0U; k < BURIN_WIN32_ACTION_INBOX_CAP; ++k) {
+        if (!burin_win32_action_surface_invoke_by_id(&st, 20U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) {
+            burin_win32_action_surface_deinit(&st);
+            return 0;
+        }
+    }
+    if (burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA) != 0) {
+        burin_win32_action_surface_deinit(&st);
+        return 0;
+    }
+    if (st.focused_action_id != 20U || st.inbox_dropped != 1ULL) {
+        burin_win32_action_surface_deinit(&st);
+        return 0;
+    }
+    for (size_t k = 0U; k < BURIN_WIN32_ACTION_INBOX_CAP; ++k) {
+        if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 20U) {
+            burin_win32_action_surface_deinit(&st);
+            return 0;
+        }
+    }
+#ifndef BURIN_WIN32_USE_ZIG_C_API
     st.inbox_head = (size_t)-1;
     st.inbox_tail = (size_t)-1;
     if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_KEYBOARD)) return 0;
     if (st.inbox_head != 0U) return 0;
     if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 10U) return 0;
-
-#ifdef BURIN_WIN32_USE_ZIG_C_API
-    /* Verify libburin Zig C-ABI ActionSurface parity (src/a11y.zig via src/c_api.zig). */
-    {
-        BurinActionSurfaceHandle *zh = burin_action_surface_create(7U);
-        if (!zh) return 0;
-        BurinActionDesc zd1[2] = {
-            { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
-            { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 110.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
-        };
-        int ok = 1;
-        if (!burin_action_surface_publish(zh, zd1, 2U)) ok = 0;
-        uint64_t zgen1 = burin_action_surface_generation(zh);
-        if (ok && (!burin_action_surface_invoke_at_point(zh, 110.0f, 35.0f))) ok = 0;
-        BurinActionEvent zev;
-        if (ok && (!burin_action_surface_poll_validated(zh, &zev) || zev.action_id != 20U)) ok = 0;
-
-        if (ok && !burin_action_surface_invoke_by_id(zh, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) ok = 0;
-        BurinActionDesc zd1_shifted[2] = {
-            { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 200.0f, .y = 200.0f, .width = 100.0f, .height = 30.0f },
-            { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
-        };
-        if (ok && (!burin_action_surface_publish(zh, zd1_shifted, 2U) || burin_action_surface_generation(zh) != zgen1)) ok = 0;
-        if (ok && (!burin_action_surface_poll_validated(zh, &zev) || zev.action_id != 10U || zev.logical_x != 250.0f || zev.logical_y != 215.0f)) ok = 0;
-
-        if (ok && !burin_action_surface_invoke_by_id(zh, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) ok = 0;
-        BurinActionDesc zd_full_ov[2] = {
-            { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
-            { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
-        };
-        if (ok && !burin_action_surface_publish(zh, zd_full_ov, 2U)) ok = 0;
-        if (ok && (burin_action_surface_poll_validated(zh, &zev) != 0 || burin_action_surface_stale_rejected(zh) != 1ULL)) ok = 0;
-        burin_action_surface_destroy(zh);
-        if (!ok) return 0;
-    }
 #endif
+    burin_win32_action_surface_deinit(&st);
     return 1;
 }
 

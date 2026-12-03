@@ -1070,7 +1070,9 @@ pub export fn burin_win32_compute_tray_placement(
     return 1;
 }
 
-/// Resolves primary-monitor work-area placement across a multi-monitor topology (up to 32 monitors).
+/// Resolves primary-monitor work-area placement across an arbitrary-length multi-monitor topology.
+/// Selects the first monitor marked `is_primary != 0`, falling back to the monitor containing `(0, 0)`
+/// and then `monitors[0]`, without truncating topologies larger than 32 monitors.
 /// Returns 1 on success, 0 on invalid arguments.
 pub export fn burin_win32_resolve_tray_placement(
     monitors: ?[*]const BurinMonitorDescC,
@@ -1082,43 +1084,37 @@ pub export fn burin_win32_resolve_tray_placement(
     logical_inset_px: u32,
     out_placement: ?*BurinTrayPlacementC,
 ) i32 {
+    _ = pointer_x;
+    _ = pointer_y;
     const src = monitors orelse return 0;
     const dst = out_placement orelse return 0;
     if (monitor_count == 0) return 0;
 
-    const max_monitors = 32;
-    var buf: [max_monitors]platform.MonitorWorkAreaDesc = undefined;
-    const n = @min(monitor_count, max_monitors);
-    for (0..n) |i| {
-        const m = src[i];
-        buf[i] = .{
-            .monitor_rect = .{
-                .left = m.monitor_rect.left,
-                .top = m.monitor_rect.top,
-                .right = m.monitor_rect.right,
-                .bottom = m.monitor_rect.bottom,
-            },
-            .work_area = .{
-                .left = m.work_area.left,
-                .top = m.work_area.top,
-                .right = m.work_area.right,
-                .bottom = m.work_area.bottom,
-            },
-            .scale_factor = m.scale_factor,
-            .is_primary = m.is_primary != 0,
-        };
+    var chosen: ?BurinMonitorDescC = null;
+    for (0..monitor_count) |i| {
+        if (src[i].is_primary != 0) {
+            chosen = src[i];
+            break;
+        }
     }
-
-    const placed = platform.resolveMultiMonitorPrimaryPlacement(
-        buf[0..n],
-        pointer_x,
-        pointer_y,
+    if (chosen == null) {
+        for (0..monitor_count) |i| {
+            const mr = src[i].monitor_rect;
+            if (0 >= mr.left and 0 < mr.right and 0 >= mr.top and 0 < mr.bottom) {
+                chosen = src[i];
+                break;
+            }
+        }
+    }
+    const primary = chosen orelse src[0];
+    return burin_win32_compute_tray_placement(
+        &primary.work_area,
+        primary.scale_factor,
         logical_width,
         logical_height,
         logical_inset_px,
-    ) orelse return 0;
-    dst.* = trayPlacementToC(placed);
-    return 1;
+        dst,
+    );
 }
 
 pub export fn burin_action_surface_create(surface_id: u32) ?*BurinActionSurfaceHandle {
@@ -1151,6 +1147,14 @@ pub export fn burin_action_surface_publish(
         for (0..action_count) |i| {
             const raw = src[i];
             if (raw.action_id == 0) continue;
+            var dup = false;
+            for (items[0..n]) |existing| {
+                if (existing.action_id == raw.action_id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
             if (n >= a11y.MAX_SURFACE_ACTIONS) break;
             const rx: f32 = if (std.math.isFinite(raw.x)) raw.x else 0.0;
             const ry: f32 = if (std.math.isFinite(raw.y)) raw.y else 0.0;
@@ -1202,27 +1206,31 @@ pub export fn burin_action_surface_get_item(
     const box: *const ActionSurfaceBox = @ptrCast(@alignCast(h));
     if (index >= box.surface.count) return 0;
     const src = &box.surface.items[index];
+    const safe_len: usize = a11y.utf8SafePrefixLen(src.labelSlice(), 63);
     dst.* = .{
         .action_id = src.action_id,
         .enabled = if (src.enabled) 1 else 0,
         .focused = if (src.focused) 1 else 0,
         .checked = if (src.checked) 1 else 0,
-        .label_len = @min(src.label_len, 63),
+        .label_len = @intCast(safe_len),
         .label_utf8 = @splat(0),
         .x = src.rect[0],
         .y = src.rect[1],
         .width = src.rect[2],
         .height = src.rect[3],
     };
-    const copy_len: usize = @min(@as(usize, src.label_len), 63);
-    if (copy_len > 0) @memcpy(dst.label_utf8[0..copy_len], src.label[0..copy_len]);
-    dst.label_utf8[copy_len] = 0;
+    if (safe_len > 0) @memcpy(dst.label_utf8[0..safe_len], src.label[0..safe_len]);
+    dst.label_utf8[safe_len] = 0;
     return 1;
 }
 
 pub export fn burin_action_surface_focus_by_id(handle: ?*BurinActionSurfaceHandle, action_id: u32) i32 {
     const h = handle orelse return 0;
     const box: *ActionSurfaceBox = @ptrCast(@alignCast(h));
+    if (action_id == 0) {
+        box.surface.clearFocus();
+        return 0;
+    }
     box.surface.focusById(action_id) catch return 0;
     return 1;
 }
@@ -1312,22 +1320,25 @@ test "c abi tray placement and action surface delegate to platform and a11y" {
     try std.testing.expectEqual(@as(i32, 1920 - 540 - 18), placed.x);
     try std.testing.expectEqual(@as(i32, 1040 - 720 - 18), placed.y);
 
-    const monitors = [_]BurinMonitorDescC{
-        .{
-            .monitor_rect = .{ .left = -1920, .top = 0, .right = 0, .bottom = 1080 },
-            .work_area = .{ .left = -1920, .top = 0, .right = 0, .bottom = 1040 },
+    // Verify 33-monitor topology where the primary monitor is at index 32 (past index 31).
+    var many_monitors: [33]BurinMonitorDescC = undefined;
+    for (0..32) |idx| {
+        const left: i32 = -@as(i32, @intCast((idx + 1) * 1920));
+        many_monitors[idx] = .{
+            .monitor_rect = .{ .left = left, .top = 0, .right = left + 1920, .bottom = 1080 },
+            .work_area = .{ .left = left, .top = 0, .right = left + 1920, .bottom = 1040 },
             .scale_factor = 1.0,
             .is_primary = 0,
-        },
-        .{
-            .monitor_rect = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 },
-            .work_area = wa,
-            .scale_factor = 1.5,
-            .is_primary = 1,
-        },
+        };
+    }
+    many_monitors[32] = .{
+        .monitor_rect = .{ .left = 0, .top = 0, .right = 1920, .bottom = 1080 },
+        .work_area = wa,
+        .scale_factor = 1.5,
+        .is_primary = 1,
     };
     var resolved: BurinTrayPlacementC = undefined;
-    try std.testing.expectEqual(@as(i32, 1), burin_win32_resolve_tray_placement(&monitors, monitors.len, -500, 400, 360, 480, 12, &resolved));
+    try std.testing.expectEqual(@as(i32, 1), burin_win32_resolve_tray_placement(&many_monitors, many_monitors.len, -500, 400, 360, 480, 12, &resolved));
     try std.testing.expectEqual(placed.x, resolved.x);
     try std.testing.expectEqual(placed.y, resolved.y);
 
@@ -1348,4 +1359,33 @@ test "c abi tray placement and action surface delegate to platform and a11y" {
     try std.testing.expectEqual(@as(i32, 1), burin_action_surface_poll_validated(surf, &ev));
     try std.testing.expectEqual(@as(u32, 20), ev.action_id);
     try std.testing.expectEqual(@as(u32, 7), ev.surface_id);
+
+    // Verify duplicate action_ids are deduplicated before enforcing the 32-item capacity limit,
+    // and 64-byte labels ending in a multi-byte UTF-8 character are truncated on a codepoint boundary.
+    const utf8_boundary_label: [*:0]const u8 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\xC3\xA9";
+    var dup_descs: [33]BurinActionDescC = undefined;
+    dup_descs[0] = .{ .action_id = 1, .label_utf8 = utf8_boundary_label, .enabled = 1, .focused = 0, .checked = 0, .reserved = 0, .x = 0, .y = 0, .width = 20, .height = 20 };
+    dup_descs[1] = .{ .action_id = 1, .label_utf8 = "Duplicate", .enabled = 1, .focused = 0, .checked = 0, .reserved = 0, .x = 0, .y = 0, .width = 20, .height = 20 };
+    for (2..33) |idx| {
+        dup_descs[idx] = .{
+            .action_id = @intCast(idx),
+            .label_utf8 = "Item",
+            .enabled = 1,
+            .focused = 0,
+            .checked = 0,
+            .reserved = 0,
+            .x = 0,
+            .y = 0,
+            .width = 20,
+            .height = 20,
+        };
+    }
+    try std.testing.expectEqual(@as(i32, 1), burin_action_surface_publish(surf, &dup_descs, dup_descs.len));
+    try std.testing.expectEqual(@as(usize, 32), burin_action_surface_count(surf));
+
+    var item0: BurinActionItemC = undefined;
+    try std.testing.expectEqual(@as(i32, 1), burin_action_surface_get_item(surf, 0, &item0));
+    try std.testing.expectEqual(@as(u8, 62), item0.label_len);
+    try std.testing.expectEqual(@as(u8, 0), item0.label_utf8[62]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(item0.label_utf8[0..item0.label_len]));
 }

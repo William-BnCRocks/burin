@@ -524,6 +524,7 @@ int32_t burin_platform_chrome_metrics(
     float  *out_metrics_5
 );
 
+
 /* =========================================================================
  * Tray Placement & Generation-Stamped ActionSurface C-ABI (matches src/platform.zig & src/a11y.zig)
  * ========================================================================= */
@@ -612,6 +613,18 @@ int32_t burin_win32_resolve_tray_placement(
     BurinTrayPlacement     *out_placement
 );
 
+/* Creates a Zig-backed ActionSurface + SPSC ActionInbox handle for `surface_id` (0 defaults to 1).
+ * Concurrency contract: `BurinActionSurfaceHandle` holds mutable surface state and a single-producer /
+ * single-consumer invocation ring. Callers sharing a handle across threads (such as UIA COM threads
+ * and the window/render thread) MUST externally serialize calls on the same handle (e.g., under an SRWLOCK).
+ *
+ * Return & source conventions:
+ * - `burin_action_surface_publish`, `burin_action_surface_get_item`, `burin_action_surface_focus_by_id`,
+ *   `burin_action_surface_invoke_*`, and `burin_action_surface_poll_validated` return `1` on success and `0` on failure.
+ * - Passing `action_id == 0` to `burin_action_surface_focus_by_id` clears active focus and returns `0`.
+ * - `source` values for `burin_action_surface_invoke_by_id`, `burin_action_surface_invoke_focused`, and
+ *   `BurinActionEvent.source`: `0` = pointer (`BURIN_ACTION_SOURCE_POINTER`), `1` = keyboard
+ *   (`BURIN_ACTION_SOURCE_KEYBOARD`), `2` = UIA Invoke (`BURIN_ACTION_SOURCE_UIA`). */
 BurinActionSurfaceHandle *burin_action_surface_create(uint32_t surface_id);
 void                      burin_action_surface_destroy(BurinActionSurfaceHandle *handle);
 int32_t                   burin_action_surface_publish(
