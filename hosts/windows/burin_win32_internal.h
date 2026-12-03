@@ -1,7 +1,7 @@
 #ifndef BURIN_WIN32_INTERNAL_H
 #define BURIN_WIN32_INTERNAL_H
 
-#if defined(BURIN_TRAY_HEADLESS) && !defined(_WIN32)
+#if defined(BURIN_TRAY_HEADLESS)
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -62,7 +62,7 @@ typedef uintptr_t          UINT_PTR;
 #define E_NOINTERFACE  ((HRESULT)0x80004002L)
 #endif
 #ifndef E_FAIL
-#define E_FAIL         ((HRESULT)0x80004005L)
+#define E_FAIL         ((HRESULT)0x80000005L)
 #endif
 #ifndef HRESULT_FROM_WIN32
 #define HRESULT_FROM_WIN32(x) ((HRESULT)((x) <= 0 ? (x) : (((x) & 0x0000FFFFU) | (7U << 16) | 0x80000000U)))
@@ -191,7 +191,7 @@ static inline BOOL InvalidateRect(HWND hwnd, const RECT *rc, BOOL erase) {
 #include <string.h>
 #include "burin_win32.h"
 
-#endif /* BURIN_TRAY_HEADLESS && !_WIN32 */
+#endif /* BURIN_TRAY_HEADLESS */
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
@@ -241,7 +241,7 @@ static inline BOOL InvalidateRect(HWND hwnd, const RECT *rc, BOOL erase) {
 #define BURIN_IME_MAX_UTF8       768U
 
 
-#if !defined(BURIN_TRAY_HEADLESS) || defined(_WIN32)
+#if !defined(BURIN_TRAY_HEADLESS)
 typedef enum BurinWin32AccentState {
     BURIN_ACCENT_DISABLED                   = 0,
     BURIN_ACCENT_ENABLE_GRADIENT            = 1,
@@ -382,7 +382,7 @@ typedef enum BurinUiaNavigateDirection {
     BURIN_UIA_NAV_NEXT_SIBLING     = 1,
     BURIN_UIA_NAV_PREVIOUS_SIBLING = 2,
     BURIN_UIA_NAV_FIRST_CHILD      = 3,
-    BURIN_UIA_NAV_LAST_CHILD       = 4
+    BURIN_UIA_NAV_LAST_CHILD      = 4
 } BurinUiaNavigateDirection;
 
 typedef struct BurinUiaRect {
@@ -472,18 +472,78 @@ typedef struct BurinUiaSlotProviders {
 } BurinUiaSlotProviders;
 
 
-/* Internal cross-unit forward declarations (unity TU by default). */
-#if !defined(BURIN_TRAY_HEADLESS) || defined(_WIN32)
-static void burin_ensure_shcore(void);
-static void burin_ensure_shell32(void);
-static float burin_query_window_dpi_scale(HWND hwnd);
-static float burin_query_primary_monitor_dpi_scale(HMONITOR hmon, HWND fallback_hwnd);
-static void burin_query_primary_monitor_work_area_and_scale(
+/* Internal cross-unit linkage macros & declarations (unity TU by default; external linkage under BURIN_WIN32_SEPARATE_TUS). */
+#ifdef BURIN_WIN32_SEPARATE_TUS
+#define BURIN_WIN32_INTERNAL
+#define BURIN_WIN32_INTERNAL_DECL extern
+#else
+#define BURIN_WIN32_INTERNAL static
+#define BURIN_WIN32_INTERNAL_DECL static
+#endif
+
+#if !defined(BURIN_TRAY_HEADLESS)
+#ifdef BURIN_WIN32_SEPARATE_TUS
+extern BurinWin32SurfaceSlot               g_surfaces[BURIN_WIN32_MAX_SURFACES];
+extern BurinWin32Callbacks                 g_callbacks;
+extern void                               *g_user_data;
+extern int                                 g_has_custom_callbacks;
+extern BurinAtlasHandle                   *g_atlas;
+extern int                                 g_tray_active;
+extern NOTIFYICONDATAW                     g_tray_nid;
+extern UINT                                g_msg_taskbar_created;
+extern BurinWin32TrayMenuSlot              g_tray_menu[BURIN_WIN32_MAX_TRAY_ITEMS];
+extern size_t                              g_tray_menu_count;
+extern HMODULE                             g_shell32_mod;
+extern BOOL                                g_shell32_probed;
+extern PFN_Shell_NotifyIconW               g_pfn_Shell_NotifyIconW;
+extern HMODULE                             g_shcore_mod;
+extern BOOL                                g_shcore_probed;
+extern PFN_GetDpiForMonitor                g_pfn_GetDpiForMonitor;
+extern SRWLOCK                             g_uia_lock;
+extern uint64_t                            g_next_surface_epoch;
+extern volatile LONG                       g_uia_live_refs;
+extern HMODULE                             g_uia_mod;
+extern BOOL                                g_uia_probed;
+extern PFN_UiaReturnRawElementProvider     g_pfn_UiaReturnRawElementProvider;
+extern PFN_UiaHostProviderFromHwnd         g_pfn_UiaHostProviderFromHwnd;
+extern PFN_UiaRaiseAutomationEvent         g_pfn_UiaRaiseAutomationEvent;
+extern PFN_UiaRaiseStructureChangedEvent   g_pfn_UiaRaiseStructureChangedEvent;
+extern PFN_UiaClientsAreListening          g_pfn_UiaClientsAreListening;
+extern PFN_UiaDisconnectAllProviders       g_pfn_UiaDisconnectAllProviders;
+extern HMODULE                             g_oleaut32_mod;
+extern BOOL                                g_oleaut32_probed;
+extern PFN_SysAllocString                  g_pfn_SysAllocString;
+extern PFN_SafeArrayCreateVector           g_pfn_SafeArrayCreateVector;
+extern PFN_SafeArrayPutElement             g_pfn_SafeArrayPutElement;
+#endif
+
+BURIN_WIN32_INTERNAL_DECL BurinWin32SurfaceSlot *burin_find_surface_by_id(uint32_t surface_id);
+BURIN_WIN32_INTERNAL_DECL void burin_send_viewport(uint32_t phys_w, uint32_t phys_h, float scale);
+BURIN_WIN32_INTERNAL_DECL void burin_send_etch_create_surface(uint32_t surface_id, uint32_t phys_w, uint32_t phys_h, float scale);
+BURIN_WIN32_INTERNAL_DECL void burin_send_pointer(uint8_t kind, uint8_t button, float x, float y);
+BURIN_WIN32_INTERNAL_DECL void burin_forward_etch_input(
+    uint32_t       surface_id,
+    uint8_t        input_kind,
+    uint8_t        button_or_mods,
+    float          x,
+    float          y,
+    float          dx,
+    float          dy,
+    uint32_t       key_code,
+    const uint8_t *utf8,
+    uint8_t        utf8_len
+);
+
+BURIN_WIN32_INTERNAL_DECL void burin_ensure_shcore(void);
+BURIN_WIN32_INTERNAL_DECL void burin_ensure_shell32(void);
+BURIN_WIN32_INTERNAL_DECL float burin_query_window_dpi_scale(HWND hwnd);
+BURIN_WIN32_INTERNAL_DECL float burin_query_primary_monitor_dpi_scale(HMONITOR hmon, HWND fallback_hwnd);
+BURIN_WIN32_INTERNAL_DECL void burin_query_primary_monitor_work_area_and_scale(
     BurinWin32Rect *out_work_area,
     float          *out_scale,
     HWND            fallback_hwnd
 );
-static void burin_decode_surface_options(
+BURIN_WIN32_INTERNAL_DECL void burin_decode_surface_options(
     const BurinWin32Config         *cfg,
     const BurinWin32SurfaceOptions *opts,
     int                            *out_light_dismiss,
@@ -491,15 +551,21 @@ static void burin_decode_surface_options(
     BurinWin32SurfaceAnchor        *out_anchor,
     uint32_t                       *out_inset_px
 );
-static void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags);
-static void burin_show_tray_context_menu(HWND hwnd);
+BURIN_WIN32_INTERNAL_DECL void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags);
+BURIN_WIN32_INTERNAL_DECL void burin_show_tray_context_menu(HWND hwnd);
 #endif
 
-static void burin_ensure_uia(void);
-static void burin_retire_slot_uia_providers_locked(size_t slot_index);
-static void burin_uia_retire_surface_providers(uint32_t surface_id, int lock_already_held);
-static void burin_raise_uia_focus_if_listening(uint32_t surface_id);
-static void burin_raise_uia_invoked_if_listening(uint32_t surface_id, uint32_t action_id);
+BURIN_WIN32_INTERNAL_DECL void burin_ensure_uia(void);
+BURIN_WIN32_INTERNAL_DECL void burin_retire_slot_uia_providers_locked(size_t slot_index);
+BURIN_WIN32_INTERNAL_DECL void burin_uia_retire_surface_providers(uint32_t surface_id, int lock_already_held);
+BURIN_WIN32_INTERNAL_DECL void burin_raise_uia_focus_if_listening(uint32_t surface_id);
+BURIN_WIN32_INTERNAL_DECL void burin_raise_uia_invoked_if_listening(uint32_t surface_id, uint32_t action_id);
+BURIN_WIN32_INTERNAL_DECL int  burin_consume_uia_focus_message(
+    BurinWin32SurfaceSlot *slot,
+    WPARAM                 wp,
+    LPARAM                 lp,
+    int                    call_win32_set_focus
+);
 
 
 static inline size_t burin_utf16_unit_to_utf8(uint16_t unit, uint16_t *hi_state, uint8_t out[4]) {

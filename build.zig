@@ -439,7 +439,6 @@ pub fn build(b: *std.Build) void {
     const mobile_demo_step = b.step("mobile-demo", "Run the mobile C-ABI safe-area, keyboard, and deterministic replay demo");
     const run_mobile_demo = b.addRunArtifact(mobile_demo);
     mobile_demo_step.dependOn(&run_mobile_demo.step);
-    run_mobile_demo.step.dependOn(b.getInstallStep());
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
@@ -555,6 +554,65 @@ pub fn build(b: *std.Build) void {
         .root_module = win32_embed_mod,
     });
 
+    // Separate-translation-unit Win32 compile & link check (-DBURIN_WIN32_SEPARATE_TUS).
+    const win32_sep_tu_mod = b.createModule(.{
+        .target = win32_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_sep_tu_mod.addIncludePath(b.path("include"));
+    win32_sep_tu_mod.addIncludePath(b.path("hosts/windows"));
+    win32_sep_tu_mod.addCSourceFiles(.{
+        .files = &.{
+            "hosts/windows/burin_win32_host.c",
+            "hosts/windows/burin_win32_tray.c",
+            "hosts/windows/burin_win32_uia.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_WIN32_SEPARATE_TUS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    const win32_sep_tu_check = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-win32-sep-tu-audit",
+        .root_module = win32_sep_tu_mod,
+    });
+
+    // Cross-compile check for burin-win32-c-self-test targeting x86_64-windows-gnu.
+    const win32_c_self_test_cross_mod = b.createModule(.{
+        .target = win32_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_c_self_test_cross_mod.addIncludePath(b.path("include"));
+    win32_c_self_test_cross_mod.addIncludePath(b.path("hosts/windows"));
+    win32_c_self_test_cross_mod.addCSourceFiles(.{
+        .files = &.{
+            "tests/win32_c_api_self_test.c",
+            "hosts/windows/burin_win32_uia.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_TRAY_HEADLESS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    const win32_c_self_test_cross_check = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-win32-c-self-test-cross-audit",
+        .root_module = win32_c_self_test_cross_mod,
+    });
+
+    // 32-bit Windows (x86-windows-gnu) C-ABI static library compile check.
+    const win32_x86_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86,
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+    const win32_x86_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-x86-win32-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = win32_x86_target,
+            .optimize = optimize,
+        }),
+    });
+
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
@@ -563,6 +621,9 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
+    audit_step.dependOn(&win32_sep_tu_check.step);
+    audit_step.dependOn(&win32_c_self_test_cross_check.step);
+    audit_step.dependOn(&win32_x86_lib.step);
     if (!is_freestanding) {
         audit_step.dependOn(&run_win32_c_self_test.step);
     }

@@ -3,7 +3,7 @@
 
 #include "burin_win32_internal.h"
 
-static void burin_ensure_shcore(void) {
+BURIN_WIN32_INTERNAL void burin_ensure_shcore(void) {
     if (g_shcore_probed) return;
     g_shcore_probed = TRUE;
     g_shcore_mod = LoadLibraryExW(L"shcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -13,7 +13,7 @@ static void burin_ensure_shcore(void) {
 }
 
 
-static void burin_ensure_shell32(void) {
+BURIN_WIN32_INTERNAL void burin_ensure_shell32(void) {
     if (g_shell32_probed) return;
     g_shell32_probed = TRUE;
     g_shell32_mod = LoadLibraryW(L"shell32.dll");
@@ -23,7 +23,7 @@ static void burin_ensure_shell32(void) {
 }
 
 
-static float burin_query_window_dpi_scale(HWND hwnd) {
+BURIN_WIN32_INTERNAL float burin_query_window_dpi_scale(HWND hwnd) {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32) {
         PFN_GetDpiForWindow pfn =
@@ -38,7 +38,7 @@ static float burin_query_window_dpi_scale(HWND hwnd) {
     return 1.0f;
 }
 
-static float burin_query_primary_monitor_dpi_scale(HMONITOR hmon, HWND fallback_hwnd) {
+BURIN_WIN32_INTERNAL float burin_query_primary_monitor_dpi_scale(HMONITOR hmon, HWND fallback_hwnd) {
     burin_ensure_shcore();
     if (g_pfn_GetDpiForMonitor && hmon) {
         UINT dpi_x = 96U;
@@ -64,7 +64,7 @@ static float burin_query_primary_monitor_dpi_scale(HMONITOR hmon, HWND fallback_
     return burin_query_window_dpi_scale(fallback_hwnd);
 }
 
-static void burin_query_primary_monitor_work_area_and_scale(
+BURIN_WIN32_INTERNAL void burin_query_primary_monitor_work_area_and_scale(
     BurinWin32Rect *out_work_area,
     float          *out_scale,
     HWND            fallback_hwnd
@@ -226,7 +226,7 @@ void burin_win32_tray_destroy(void) {
     g_tray_active = 0;
 }
 
-static void burin_show_tray_context_menu(HWND hwnd) {
+BURIN_WIN32_INTERNAL void burin_show_tray_context_menu(HWND hwnd) {
     if (g_tray_menu_count == 0) return;
     HMENU hmenu = CreatePopupMenu();
     if (!hmenu) return;
@@ -265,7 +265,7 @@ static void burin_show_tray_context_menu(HWND hwnd) {
 }
 
 
-static void burin_decode_surface_options(
+BURIN_WIN32_INTERNAL void burin_decode_surface_options(
     const BurinWin32Config         *cfg,
     const BurinWin32SurfaceOptions *opts,
     int                            *out_light_dismiss,
@@ -303,7 +303,7 @@ static void burin_decode_surface_options(
 }
 
 
-static void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags) {
+BURIN_WIN32_INTERNAL void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags) {
     if (!slot || !slot->hwnd) return;
     int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
     int want_borderless = (slot->borderless || is_tray_popup) ? 1 : 0;
@@ -501,4 +501,3 @@ int burin_win32_reposition_anchored_surface(uint32_t surface_id) {
     InvalidateRect(slot->hwnd, NULL, FALSE);
     return 1;
 }
-

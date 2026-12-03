@@ -14,28 +14,30 @@
 //   IMM32 IME composition (`WM_IME_COMPOSITION`), and `CF_UNICODETEXT` UTF-8 clipboard.
 
 
+#ifndef BURIN_WIN32_SEPARATE_TUS
 #define BURIN_WIN32_HOST_UNITY 1
+#endif
 #include "burin_win32_internal.h"
 
-static BurinWin32SurfaceSlot g_surfaces[BURIN_WIN32_MAX_SURFACES];
-static BurinWin32Callbacks   g_callbacks;
-static void                 *g_user_data = NULL;
-static int                   g_has_custom_callbacks = 0;
-static int                   g_battery_saver_active = 0;
-static int                   g_run_active = 0;
-static int                   g_shutting_down = 0;
-static ATOM                  g_wndclass_atom = 0;
+BURIN_WIN32_INTERNAL BurinWin32SurfaceSlot g_surfaces[BURIN_WIN32_MAX_SURFACES];
+BURIN_WIN32_INTERNAL BurinWin32Callbacks   g_callbacks;
+BURIN_WIN32_INTERNAL void                 *g_user_data = NULL;
+BURIN_WIN32_INTERNAL int                   g_has_custom_callbacks = 0;
+static int                                 g_battery_saver_active = 0;
+static int                                 g_run_active = 0;
+static int                                 g_shutting_down = 0;
+static ATOM                                g_wndclass_atom = 0;
 
 /* Default standalone kernel/etch handles when running without custom callbacks */
-static BurinHandle      *g_kernel = NULL;
-static EtchHandle       *g_etch   = NULL;
-static BurinAtlasHandle *g_atlas  = NULL;
-static float             g_clear_alpha = 0.86f;
-static uint32_t          g_seq    = 1;
-static uint16_t          g_hi_surrogate = 0;
-static HCURSOR           g_active_cursor = NULL;
-static LARGE_INTEGER     g_qpc_freq = {0};
-static LARGE_INTEGER     g_qpc_last = {0};
+static BurinHandle                        *g_kernel = NULL;
+static EtchHandle                         *g_etch   = NULL;
+BURIN_WIN32_INTERNAL BurinAtlasHandle     *g_atlas  = NULL;
+static float                               g_clear_alpha = 0.86f;
+static uint32_t                            g_seq    = 1;
+static uint16_t                            g_hi_surrogate = 0;
+static HCURSOR                             g_active_cursor = NULL;
+static LARGE_INTEGER                       g_qpc_freq = {0};
+static LARGE_INTEGER                       g_qpc_last = {0};
 
 /* Host clipboard and IME composition buffers */
 static uint8_t g_clipboard_utf8[BURIN_CLIPBOARD_MAX_UTF8];
@@ -46,11 +48,11 @@ static LONG    g_ime_caret_x = 24;
 static LONG    g_ime_caret_y = 24;
 
 /* System tray state */
-static int                    g_tray_active = 0;
-static NOTIFYICONDATAW        g_tray_nid;
-static UINT                   g_msg_taskbar_created = 0;
-static BurinWin32TrayMenuSlot g_tray_menu[BURIN_WIN32_MAX_TRAY_ITEMS];
-static size_t                 g_tray_menu_count = 0;
+BURIN_WIN32_INTERNAL int                    g_tray_active = 0;
+BURIN_WIN32_INTERNAL NOTIFYICONDATAW        g_tray_nid;
+BURIN_WIN32_INTERNAL UINT                   g_msg_taskbar_created = 0;
+BURIN_WIN32_INTERNAL BurinWin32TrayMenuSlot g_tray_menu[BURIN_WIN32_MAX_TRAY_ITEMS];
+BURIN_WIN32_INTERNAL size_t                 g_tray_menu_count = 0;
 
 /* Dynamically resolved IMM32 and Shell32 entry points */
 static HMODULE                      g_imm32_mod = NULL;
@@ -60,33 +62,33 @@ static PFN_ImmReleaseContext        g_pfn_ImmReleaseContext = NULL;
 static PFN_ImmGetCompositionStringW g_pfn_ImmGetCompositionStringW = NULL;
 static PFN_ImmSetCompositionWindow  g_pfn_ImmSetCompositionWindow = NULL;
 
-static HMODULE                      g_shell32_mod = NULL;
-static BOOL                         g_shell32_probed = FALSE;
-static PFN_Shell_NotifyIconW        g_pfn_Shell_NotifyIconW = NULL;
+BURIN_WIN32_INTERNAL HMODULE                g_shell32_mod = NULL;
+BURIN_WIN32_INTERNAL BOOL                   g_shell32_probed = FALSE;
+BURIN_WIN32_INTERNAL PFN_Shell_NotifyIconW  g_pfn_Shell_NotifyIconW = NULL;
 
-static HMODULE               g_shcore_mod = NULL;
-static BOOL                  g_shcore_probed = FALSE;
-static PFN_GetDpiForMonitor  g_pfn_GetDpiForMonitor = NULL;
+BURIN_WIN32_INTERNAL HMODULE                g_shcore_mod = NULL;
+BURIN_WIN32_INTERNAL BOOL                   g_shcore_probed = FALSE;
+BURIN_WIN32_INTERNAL PFN_GetDpiForMonitor   g_pfn_GetDpiForMonitor = NULL;
 
 
-static SRWLOCK                            g_uia_lock = SRWLOCK_INIT;
-static uint64_t                           g_next_surface_epoch = 1ULL;
-static volatile LONG                      g_uia_live_refs = 0L;
+BURIN_WIN32_INTERNAL SRWLOCK                            g_uia_lock = SRWLOCK_INIT;
+BURIN_WIN32_INTERNAL uint64_t                           g_next_surface_epoch = 1ULL;
+BURIN_WIN32_INTERNAL volatile LONG                      g_uia_live_refs = 0L;
 
-static HMODULE                            g_uia_mod = NULL;
-static BOOL                               g_uia_probed = FALSE;
-static PFN_UiaReturnRawElementProvider    g_pfn_UiaReturnRawElementProvider = NULL;
-static PFN_UiaHostProviderFromHwnd        g_pfn_UiaHostProviderFromHwnd = NULL;
-static PFN_UiaRaiseAutomationEvent        g_pfn_UiaRaiseAutomationEvent = NULL;
-static PFN_UiaRaiseStructureChangedEvent  g_pfn_UiaRaiseStructureChangedEvent = NULL;
-static PFN_UiaClientsAreListening         g_pfn_UiaClientsAreListening = NULL;
-static PFN_UiaDisconnectAllProviders      g_pfn_UiaDisconnectAllProviders = NULL;
+BURIN_WIN32_INTERNAL HMODULE                            g_uia_mod = NULL;
+BURIN_WIN32_INTERNAL BOOL                               g_uia_probed = FALSE;
+BURIN_WIN32_INTERNAL PFN_UiaReturnRawElementProvider    g_pfn_UiaReturnRawElementProvider = NULL;
+BURIN_WIN32_INTERNAL PFN_UiaHostProviderFromHwnd        g_pfn_UiaHostProviderFromHwnd = NULL;
+BURIN_WIN32_INTERNAL PFN_UiaRaiseAutomationEvent        g_pfn_UiaRaiseAutomationEvent = NULL;
+BURIN_WIN32_INTERNAL PFN_UiaRaiseStructureChangedEvent  g_pfn_UiaRaiseStructureChangedEvent = NULL;
+BURIN_WIN32_INTERNAL PFN_UiaClientsAreListening         g_pfn_UiaClientsAreListening = NULL;
+BURIN_WIN32_INTERNAL PFN_UiaDisconnectAllProviders      g_pfn_UiaDisconnectAllProviders = NULL;
 
-static HMODULE                            g_oleaut32_mod = NULL;
-static BOOL                               g_oleaut32_probed = FALSE;
-static PFN_SysAllocString                 g_pfn_SysAllocString = NULL;
-static PFN_SafeArrayCreateVector          g_pfn_SafeArrayCreateVector = NULL;
-static PFN_SafeArrayPutElement            g_pfn_SafeArrayPutElement = NULL;
+BURIN_WIN32_INTERNAL HMODULE                            g_oleaut32_mod = NULL;
+BURIN_WIN32_INTERNAL BOOL                               g_oleaut32_probed = FALSE;
+BURIN_WIN32_INTERNAL PFN_SysAllocString                 g_pfn_SysAllocString = NULL;
+BURIN_WIN32_INTERNAL PFN_SafeArrayCreateVector          g_pfn_SafeArrayCreateVector = NULL;
+BURIN_WIN32_INTERNAL PFN_SafeArrayPutElement            g_pfn_SafeArrayPutElement = NULL;
 
 
 static void burin_enable_per_monitor_dpi_v2(void) {
@@ -125,7 +127,7 @@ static BurinWin32SurfaceSlot *burin_find_surface_by_hwnd(HWND hwnd) {
     return NULL;
 }
 
-static BurinWin32SurfaceSlot *burin_find_surface_by_id(uint32_t surface_id) {
+BURIN_WIN32_INTERNAL BurinWin32SurfaceSlot *burin_find_surface_by_id(uint32_t surface_id) {
     for (size_t i = 0; i < BURIN_WIN32_MAX_SURFACES; ++i) {
         if (g_surfaces[i].active && g_surfaces[i].surface_id == surface_id) {
             return &g_surfaces[i];
@@ -183,7 +185,7 @@ static float burin_phys_to_logical_coord(float phys, float scale) {
     return (burin_win32_is_finite_f32(scale) && scale > 0.01f) ? (phys / scale) : phys;
 }
 
-static void burin_send_viewport(uint32_t phys_w, uint32_t phys_h, float scale) {
+BURIN_WIN32_INTERNAL void burin_send_viewport(uint32_t phys_w, uint32_t phys_h, float scale) {
     if (!g_kernel || phys_w == 0 || phys_h == 0) return;
     uint32_t log_w = burin_phys_to_logical_dim(phys_w, scale);
     uint32_t log_h = burin_phys_to_logical_dim(phys_h, scale);
@@ -196,7 +198,7 @@ static void burin_send_viewport(uint32_t phys_w, uint32_t phys_h, float scale) {
     burin_kernel_ingest(g_kernel, (const uint8_t *)&f);
 }
 
-static void burin_send_etch_create_surface(uint32_t surface_id, uint32_t phys_w, uint32_t phys_h, float scale) {
+BURIN_WIN32_INTERNAL void burin_send_etch_create_surface(uint32_t surface_id, uint32_t phys_w, uint32_t phys_h, float scale) {
     if (!g_etch || surface_id == 0) return;
     BurinFrame f;
     memset(&f, 0, sizeof(f));
@@ -233,7 +235,7 @@ static void burin_send_etch_focus_surface(uint32_t surface_id) {
     while (burin_etch_pop_response(g_etch, resp) > 0) {}
 }
 
-static void burin_send_pointer(uint8_t kind, uint8_t button, float x, float y) {
+BURIN_WIN32_INTERNAL void burin_send_pointer(uint8_t kind, uint8_t button, float x, float y) {
     if (!g_kernel) return;
     BurinFrame f;
     memset(&f, 0, sizeof(f));
@@ -245,7 +247,7 @@ static void burin_send_pointer(uint8_t kind, uint8_t button, float x, float y) {
     burin_kernel_ingest(g_kernel, (const uint8_t *)&f);
 }
 
-static void burin_forward_etch_input(
+BURIN_WIN32_INTERNAL void burin_forward_etch_input(
     uint32_t surface_id,
     uint8_t input_kind,
     uint8_t button_or_mods,
@@ -708,41 +710,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case BURIN_WM_UIA_SET_FOCUS: {
             if (slot) {
-                int valid = 0;
-                uint32_t aid = 0U;
-                uint32_t sid = 0U;
-                AcquireSRWLockExclusive(&g_uia_lock);
-                if (slot->active && !slot->pending_destroy && slot->has_pending_uia_focus &&
-                    (WPARAM)slot->pending_uia_focus_seq == wp)
-                {
-                    uint64_t req_epoch = slot->pending_uia_focus_epoch;
-                    uint64_t req_gen = slot->pending_uia_focus_gen;
-                    aid = slot->pending_uia_focus_action_id;
-                    slot->has_pending_uia_focus = 0;
-                    if (slot->surface_epoch == req_epoch &&
-                        slot->action_surface.generation == req_gen &&
-                        (LPARAM)req_gen == lp)
-                    {
-                        if (aid == 0U) {
-                            valid = 1;
-                            sid = slot->surface_id;
-                        } else {
-                            const BurinWin32ActionItemSlot *item =
-                                burin_win32_action_surface_find(&slot->action_surface, aid);
-                            if (item && item->enabled) {
-                                valid = 1;
-                                sid = slot->surface_id;
-                            }
-                        }
-                    }
-                }
-                ReleaseSRWLockExclusive(&g_uia_lock);
-                if (valid) {
-                    if (hwnd) SetFocus(hwnd);
-                    if (aid != 0U) {
-                        (void)burin_win32_focus_surface_action(sid, aid);
-                    }
-                }
+                (void)burin_consume_uia_focus_message(slot, wp, lp, 1);
             }
             return 0;
         }
@@ -1205,6 +1173,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     AcquireSRWLockExclusive(&g_uia_lock);
                     slot->surface_epoch = g_next_surface_epoch++;
                     burin_retire_slot_uia_providers_locked(sidx);
+                    burin_win32_action_surface_deinit(&slot->action_surface);
                     uint8_t *bgra_to_free = slot->bgra;
                     memset(slot, 0, sizeof(*slot));
                     ReleaseSRWLockExclusive(&g_uia_lock);
@@ -1283,8 +1252,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             AcquireSRWLockExclusive(&g_uia_lock);
                             if (slot->active && !slot->pending_destroy &&
                                 !slot->client_polls_actions &&
-                                slot->surface_epoch == paint_epoch &&
-                                slot->action_surface.inbox_tail != slot->action_surface.inbox_head)
+                                slot->surface_epoch == paint_epoch)
                             {
                                 got = burin_win32_action_surface_poll_validated(&slot->action_surface, &aev);
                             }
@@ -1293,16 +1261,10 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             burin_raise_uia_invoked_if_listening(aev.surface_id, aev.action_id);
                             if (!burin_win32_forward_action_to_input(&aev)) break;
                             dispatched_any = 1;
+                            if (step + 1U == BURIN_WIN32_ACTION_INBOX_CAP) {
+                                more_remaining = 1;
+                            }
                         }
-                        AcquireSRWLockExclusive(&g_uia_lock);
-                        if (slot->active && !slot->pending_destroy &&
-                            !slot->client_polls_actions &&
-                            slot->surface_epoch == paint_epoch &&
-                            slot->action_surface.inbox_tail != slot->action_surface.inbox_head)
-                        {
-                            more_remaining = 1;
-                        }
-                        ReleaseSRWLockExclusive(&g_uia_lock);
                         if ((dispatched_any || more_remaining) && IsWindow(hwnd)) {
                             InvalidateRect(hwnd, NULL, FALSE);
                         }
@@ -1340,6 +1302,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     slot->active = 0;
                     ReleaseSRWLockExclusive(&g_uia_lock);
                 } else {
+                    burin_win32_action_surface_deinit(&slot->action_surface);
                     uint8_t *bgra_to_free = slot->bgra;
                     memset(slot, 0, sizeof(*slot));
                     ReleaseSRWLockExclusive(&g_uia_lock);
@@ -1500,6 +1463,7 @@ int burin_win32_create_surface_window_ex(
     );
     if (!hwnd) {
         AcquireSRWLockExclusive(&g_uia_lock);
+        burin_win32_action_surface_deinit(&slot->action_surface);
         memset(slot, 0, sizeof(*slot));
         ReleaseSRWLockExclusive(&g_uia_lock);
         free(bgra);
