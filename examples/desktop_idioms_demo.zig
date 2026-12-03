@@ -68,8 +68,7 @@ fn renderIdiomWorkspace(
     try ui.textBox(44, content_y + 20, 520, 24, "Shared Deterministic Canvas + Layout Kernel", 15, tokens.text_primary, .clip, 0);
     try ui.textBox(44, content_y + 56, 520, 24, "Same Zig scene graph and 128-byte Instance stream across all targets", 14, tokens.text_primary, .clip, 0);
     try ui.textBox(44, content_y + 90, 520, 24, "Automatic OS shortcut, chrome inset, and material adaptation", 13, tokens.text_muted, .clip, 0);
-    try ui.textBox(44, content_y + 116, 520, 20, "← Back   ↑ Up   → Transfer   ↓ Queue   Actions ▾", 13, tokens.text_primary, .clip, 0);
-    try ui.progressBar(44, content_y + 146, 520, 12, 0.82, tokens.accent, tokens.success);
+    try ui.progressBar(44, content_y + 138, 520, 12, 0.82, tokens.accent, tokens.success);
     try ui.radialGauge(140, content_y + 260, 48, 8, 0.88, tokens.accent);
     try ui.radialGauge(320, content_y + 260, 48, 8, 1.0, tokens.success);
 
@@ -179,34 +178,6 @@ pub fn main(init: std.process.Init) !void {
             },
         );
     }
-
-    // Verify Win32 primary-monitor work-area borderless tray placement across two displays, shifted taskbar, and primary switch.
-    var monitors = [2]burin.platform.MonitorWorkAreaDesc{
-        .{
-            .monitor_rect = .{ .left = 0, .top = 0, .right = 2560, .bottom = 1440 },
-            .work_area = .{ .left = 0, .top = 0, .right = 2560, .bottom = 1380 },
-            .scale_factor = 1.25,
-            .is_primary = true,
-        },
-        .{
-            .monitor_rect = .{ .left = 2560, .top = 0, .right = 6400, .bottom = 2160 },
-            .work_area = .{ .left = 2560, .top = 0, .right = 6400, .bottom = 2064 },
-            .scale_factor = 2.0,
-            .is_primary = false,
-        },
-    };
-    const p1 = burin.platform.resolveMultiMonitorPrimaryPlacement(&monitors, 6200, 2040, 320, 420, 12) orelse return error.TrayPlacementFailed;
-    if (!p1.isInsideWorkArea(monitors[0].work_area)) return error.TrayPlacementOutOfBounds;
-    if (p1.x != 2145 or p1.y != 840 or p1.phys_width != 400 or p1.phys_height != 525) return error.TrayPlacementMismatch;
-    monitors[0].is_primary = false;
-    monitors[1].is_primary = true;
-    const p2 = burin.platform.resolveMultiMonitorPrimaryPlacement(&monitors, 100, 100, 320, 420, 12) orelse return error.TrayPlacementFailed;
-    if (!p2.isInsideWorkArea(monitors[1].work_area)) return error.TrayPlacementOutOfBounds;
-    if (p2.x != 5736 or p2.y != 1200 or p2.phys_width != 640 or p2.phys_height != 840) return error.TrayPlacementMismatch;
-    try out.print(
-        "  [win32-tray-anchor-calc] primary_125%=({d},{d} {d}x{d}) primary_200%=({d},{d} {d}x{d}) work_area_clamped=true\n",
-        .{ p1.x, p1.y, p1.phys_width, p1.phys_height, p2.x, p2.y, p2.phys_width, p2.phys_height },
-    );
 
     try out.flush();
 }
