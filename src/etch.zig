@@ -336,7 +336,13 @@ pub const EtchCompositor = struct {
                 }
                 self.kernel.ingest(cmd) catch |err| {
                     if (emit_responses) {
-                        try self.pushError(cmd.header.seq, .kernel_error, 0);
+                        const err_code: protocol.ErrorCode = switch (err) {
+                            error.InvalidSpringTarget, error.InvalidStyle => .out_of_range,
+                            error.NodeNotFound => .node_not_found,
+                            error.InvalidEnum => .invalid_enum,
+                            else => .kernel_error,
+                        };
+                        try self.pushError(cmd.header.seq, err_code, 0);
                         return 1;
                     }
                     return err;
@@ -1209,7 +1215,9 @@ pub const EtchCompositor = struct {
     fn boundsAreValid(b: [4]f32) bool {
         return std.math.isFinite(b[0]) and std.math.isFinite(b[1]) and
             std.math.isFinite(b[2]) and std.math.isFinite(b[3]) and
-            b[2] > 0.0 and b[3] > 0.0;
+            @abs(b[0]) <= layout.MAX_COORD and @abs(b[1]) <= layout.MAX_COORD and
+            b[2] > 0.0 and b[2] <= layout.MAX_DIMENSION and
+            b[3] > 0.0 and b[3] <= layout.MAX_DIMENSION;
     }
 
     fn syncLayoutIfDirty(self: *EtchCompositor) void {
