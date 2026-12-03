@@ -7,6 +7,7 @@ const event_inbox = @import("event_inbox.zig");
 pub const A11ySnapshotNode = struct {
     id: u32 = 0,
     parent_id: u32 = 0,
+    node_incarnation: u64 = 0,
     role: layout.Role = .container,
     focusable: bool = false,
     checked: bool = false,
@@ -59,6 +60,7 @@ pub const A11ySnapshot = struct {
             var sn: A11ySnapshotNode = .{
                 .id = n.id,
                 .parent_id = parent_id,
+                .node_incarnation = n.incarnation,
                 .role = n.style.role,
                 .focusable = n.style.focusable,
                 .checked = n.style.checked,
@@ -700,7 +702,7 @@ pub const ActionSurface = struct {
     /// Allocates a fresh monotonic per-node incarnation for callers that replace a node in-place
     /// while keeping the same `action_id`.
     pub fn allocateNodeIncarnation(self: *ActionSurface) u64 {
-        assert(self.next_node_incarnation < std.math.maxInt(u64));
+        if (self.next_node_incarnation >= std.math.maxInt(u64)) @panic("node incarnation exhausted");
         const inc = if (self.next_node_incarnation == 0) 1 else self.next_node_incarnation;
         self.next_node_incarnation = inc + 1;
         return inc;
@@ -760,7 +762,22 @@ pub const ActionSurface = struct {
                     self.next_node_incarnation = raw.node_incarnation + 1;
                 }
             } else if (raw.node_incarnation > MAX_EXPLICIT_NODE_INCARNATION) {
-                item.node_incarnation = self.allocateNodeIncarnation();
+                var preserved_alloc_inc: u64 = 0;
+                if (raw.node_incarnation < self.next_node_incarnation) {
+                    var old_idx: u32 = 0;
+                    while (old_idx < self.count) : (old_idx += 1) {
+                        const old = &self.items[old_idx];
+                        if (old.action_id == item.action_id and old.node_incarnation == raw.node_incarnation) {
+                            preserved_alloc_inc = old.node_incarnation;
+                            break;
+                        }
+                    }
+                }
+                if (preserved_alloc_inc != 0) {
+                    item.node_incarnation = preserved_alloc_inc;
+                } else {
+                    item.node_incarnation = self.allocateNodeIncarnation();
+                }
             } else {
                 var reused_inc: u64 = 0;
                 var old_idx: u32 = 0;
@@ -858,6 +875,7 @@ pub const ActionSurface = struct {
                         sn.rect,
                     );
                     item.checked = sn.checked;
+                    item.node_incarnation = sn.node_incarnation;
                     temp[n_items] = item;
                     n_items += 1;
                 },
@@ -871,6 +889,7 @@ pub const ActionSurface = struct {
                         sn.rect,
                     );
                     item.checked = sn.checked;
+                    item.node_incarnation = sn.node_incarnation;
                     temp[n_items] = item;
                     n_items += 1;
                 },
@@ -900,6 +919,7 @@ pub const ActionSurface = struct {
                         n.presentedRect(),
                     );
                     item.checked = n.style.checked;
+                    item.node_incarnation = n.incarnation;
                     temp[n_items] = item;
                     n_items += 1;
                 },
@@ -914,6 +934,7 @@ pub const ActionSurface = struct {
                         n.presentedRect(),
                     );
                     item.checked = n.style.checked;
+                    item.node_incarnation = n.incarnation;
                     temp[n_items] = item;
                     n_items += 1;
                 },
@@ -1372,4 +1393,75 @@ test "ActionSurface exposes canvas actions by stable ID, rejects disabled/stale 
     try std.testing.expectEqual(@as(u32, 502), valid_screen2.action_id);
     try std.testing.expectEqual(@as(u64, 1), inbox.staleRejectedCount());
     try std.testing.expect(inbox.popValidated(&surface) == null);
+}
+
+test "captureFromArena and captureFromSnapshot detect same-id remove+re-upsert replacement and preserve allocator-issued high incarnations" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(layout.LayoutArena);
+    defer gpa.destroy(arena);
+    arena.reset();
+
+    _ = try arena.upsertNode(1, layout.ROOT_PARENT_ID, .{ .width = 400, .height = 300, .role = .panel }, "Root");
+    _ = try arena.upsertNode(10, 1, .{ .width = 120, .height = 36, .role = .button, .focusable = true }, "Action");
+    arena.computeLayout(400, 300);
+
+    var surf: ActionSurface = .{};
+    surf.captureFromArena(arena);
+    const gen1 = surf.generation;
+    const inc1 = surf.findById(10).?.node_incarnation;
+    try std.testing.expect(inc1 != 0);
+
+    // Updating the existing live node in place (e.g. label or geometry repaint) preserves node.incarnation and ActionSurface.generation.
+    _ = try arena.upsertNode(10, 1, .{ .width = 140, .height = 36, .role = .button, .focusable = true }, "Action (2)");
+    arena.computeLayout(400, 300);
+    surf.captureFromArena(arena);
+    try std.testing.expectEqual(gen1, surf.generation);
+    try std.testing.expectEqual(inc1, surf.findById(10).?.node_incarnation);
+
+    // Removing and re-upserting node 10 with the same id and label mints a new node.incarnation and bumps ActionSurface.generation.
+    try std.testing.expect(arena.removeSubtree(10));
+    _ = try arena.upsertNode(10, 1, .{ .width = 140, .height = 36, .role = .button, .focusable = true }, "Action (2)");
+    arena.computeLayout(400, 300);
+    surf.captureFromArena(arena);
+    const gen2 = surf.generation;
+    const inc2 = surf.findById(10).?.node_incarnation;
+    try std.testing.expect(gen2 > gen1);
+    try std.testing.expect(inc2 > inc1);
+
+    // Same guarantee via A11ySnapshot + captureFromSnapshot.
+    const snap = try gpa.create(A11ySnapshot);
+    defer gpa.destroy(snap);
+    snap.* = .{};
+    snap.capture(arena);
+    surf.captureFromSnapshot(snap);
+    try std.testing.expectEqual(gen2, surf.generation);
+
+    try std.testing.expect(arena.removeSubtree(10));
+    _ = try arena.upsertNode(10, 1, .{ .width = 140, .height = 36, .role = .button, .focusable = true }, "Action (2)");
+    arena.computeLayout(400, 300);
+    snap.capture(arena);
+    surf.captureFromSnapshot(snap);
+    try std.testing.expect(surf.generation > gen2);
+
+    // Republishing an item that already holds an allocator-issued incarnation above MAX_EXPLICIT_NODE_INCARNATION preserves its incarnation and generation.
+    var hi_surf: ActionSurface = .{};
+    const at_limit = [_]ActionItem{
+        ActionItem.init(1, "Limit", true, .{ 0, 0, 80, 30 }).withIncarnation(MAX_EXPLICIT_NODE_INCARNATION),
+    };
+    hi_surf.publish(&at_limit);
+    const auto_after = [_]ActionItem{
+        ActionItem.init(1, "Limit", true, .{ 0, 0, 80, 30 }).withIncarnation(MAX_EXPLICIT_NODE_INCARNATION),
+        ActionItem.init(2, "AutoHigh", true, .{ 0, 40, 80, 30 }),
+    };
+    hi_surf.publish(&auto_after);
+    const hi_gen = hi_surf.generation;
+    const hi_item = hi_surf.findById(2).?.*;
+    try std.testing.expectEqual(MAX_EXPLICIT_NODE_INCARNATION + 1, hi_item.node_incarnation);
+    const republished = [_]ActionItem{
+        hi_surf.findById(1).?.*,
+        hi_item,
+    };
+    hi_surf.publish(&republished);
+    try std.testing.expectEqual(hi_gen, hi_surf.generation);
+    try std.testing.expectEqual(MAX_EXPLICIT_NODE_INCARNATION + 1, hi_surf.findById(2).?.node_incarnation);
 }

@@ -19,7 +19,7 @@ var global_surface_incarnation: std.atomic.Value(u64) = std.atomic.Value(u64).in
 pub fn nextSurfaceIncarnation() u64 {
     while (true) {
         const cur = global_surface_incarnation.load(.monotonic);
-        assert(cur < std.math.maxInt(u64));
+        if (cur >= std.math.maxInt(u64)) @panic("surface incarnation exhausted");
         const safe_cur: u64 = if (cur == 0) 1 else cur;
         const next_val: u64 = safe_cur + 1;
         if (global_surface_incarnation.cmpxchgWeak(cur, next_val, .monotonic, .monotonic) == null) {
@@ -42,7 +42,7 @@ fn claimExplicitSurfaceIncarnation(inc: u64) error{InvalidIncarnation}!void {
 }
 
 fn advanceGlobalIncarnationPast(inc: u64) void {
-    assert(inc < std.math.maxInt(u64));
+    if (inc >= std.math.maxInt(u64)) @panic("surface incarnation exhausted");
     const desired: u64 = inc + 1;
     while (true) {
         const cur = global_surface_incarnation.load(.monotonic);
@@ -511,7 +511,7 @@ pub const DualTrackSurface = struct {
     /// incarnation can never match, while preserving any unread commands in the ordered reliable
     /// input ring so queued `key_up` releases are never silently dropped.
     pub fn recreate(self: *DualTrackSurface) void {
-        assert(self.frame.surface_incarnation < std.math.maxInt(u64));
+        if (self.frame.surface_incarnation >= std.math.maxInt(u64)) @panic("surface incarnation exhausted");
         const allocated = nextSurfaceIncarnation();
         const min_next: u64 = self.frame.surface_incarnation + 1;
         const next_inc: u64 = @max(min_next, allocated);
