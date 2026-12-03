@@ -782,6 +782,11 @@ pub const ActionSurface = struct {
         self.publish(temp[0..n_items]);
     }
 
+    pub fn clearFocus(self: *ActionSurface) void {
+        self.focused_action_id = 0;
+        self.syncFocusFlags();
+    }
+
     pub fn focusById(self: *ActionSurface, action_id: u32) error{ ActionNotFound, ActionDisabled }!void {
         const item = self.findById(action_id) orelse return error.ActionNotFound;
         if (!item.enabled) return error.ActionDisabled;
@@ -975,8 +980,8 @@ pub fn ActionInbox(comptime capacity: usize) type {
         slots: [capacity]ActionInvocation = @splat(.{}),
         head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         tail: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-        stale_rejected: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        dropped: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        stale_rejected: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
         wake_hook: event_inbox.WakeHook = .{},
 
         pub fn reset(self: *Self) void {
@@ -998,11 +1003,11 @@ pub fn ActionInbox(comptime capacity: usize) type {
         }
 
         pub fn droppedCount(self: *const Self) u64 {
-            return self.dropped.load(.acquire);
+            return @intCast(self.dropped.load(.acquire));
         }
 
         pub fn staleRejectedCount(self: *const Self) u64 {
-            return self.stale_rejected.load(.acquire);
+            return @intCast(self.stale_rejected.load(.acquire));
         }
 
         pub fn push(self: *Self, inv: ActionInvocation) error{InboxFull}!void {
@@ -1107,7 +1112,7 @@ pub fn ActionLog(comptime max_events: usize) type {
     };
 }
 
-fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
+pub fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
     if (slice.len <= max_bytes) return slice.len;
     var end = max_bytes;
     while (end > 0 and (slice[end] & 0xC0) == 0x80) {
