@@ -343,8 +343,9 @@ pub const DualTrackSurface = struct {
     }
 
     /// Simulates destroying and recreating a surface reusing the same `surface_id`.
-    /// Bumps `surface_incarnation` and clears retained snapshots so stale frames from the
-    /// previous incarnation can never match.
+    /// Bumps `surface_incarnation` and clears retained snapshots and unread media frames so stale
+    /// frames from the previous incarnation can never match, while preserving any unread commands
+    /// in the ordered reliable input ring so queued `key_up` releases are never silently dropped.
     pub fn recreate(self: *DualTrackSurface) void {
         self.frame.surface_incarnation += 1;
         self.frame.presentation_frame_id = 0;
@@ -354,8 +355,6 @@ pub const DualTrackSurface = struct {
         for (&self.snapshots) |*s| s.valid = false;
         self.snapshot_write_cursor = 0;
         self.pending_media.valid = false;
-        self.input_head = 0;
-        self.input_tail = 0;
     }
 
     pub fn findLiveItem(self: *const DualTrackSurface, node_id: u32) ?*const a11y.ActionItem {
@@ -374,9 +373,20 @@ pub const DualTrackSurface = struct {
     /// scrolling or panning geometry updates keep `action_gen` stable and preserve focus.
     pub fn publishSemantic(self: *DualTrackSurface, new_nodes: []const SemanticNode) void {
         var items: [MAX_SURFACE_NODES]a11y.ActionItem = @splat(.{});
-        const count = @min(new_nodes.len, MAX_SURFACE_NODES);
-        for (0..count) |i| {
-            items[i] = new_nodes[i].toActionItem();
+        var count: usize = 0;
+        for (new_nodes) |raw| {
+            if (raw.node_id == 0) continue;
+            var dup = false;
+            for (items[0..count]) |existing| {
+                if (existing.action_id == raw.node_id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (count >= MAX_SURFACE_NODES) break;
+            items[count] = raw.toActionItem();
+            count += 1;
         }
         self.publishActionItems(items[0..count]);
     }
@@ -394,7 +404,7 @@ pub const DualTrackSurface = struct {
         self.frame.presentation_frame_id += 1;
         if (retain_hit_test_snapshot) {
             self.frame.hit_test_snapshot_id += 1;
-            var snap = &self.snapshots[self.snapshot_write_cursor];
+            const snap = &self.snapshots[self.snapshot_write_cursor];
             snap.valid = true;
             snap.frame = self.frame;
             const live_count: usize = @intCast(self.action_surface.count);
@@ -677,8 +687,31 @@ test "3D scene prop capability enforcement and decoupled reliable input vs dropp
     try std.testing.expectEqual(@as(u8, @backingInt(protocol.InputKind.key_up)), c2.payload.forward_input.input_kind);
     try std.testing.expect(surf.popReliableInput() == null);
 
-    // Surface recreation bumps surface_incarnation and rejects stale actions.
+    // Direct ActionSurface.invokeById on a 3D scene prop without CAP_INVOKE must also reject.
+    var inbox: a11y.ActionInbox(16) = .{};
+    const nodes_prop_only = [_]SemanticNode{
+        SemanticNode.init(301, "H09_WB_Dining_Rug", ActionCapabilities.sceneProp(), true, .{ 100, 100, 140, 90 }),
+        SemanticNode.init(302, "Save & play", ActionCapabilities.uiButton(), true, .{ 500, 12, 110, 32 }),
+    };
+    surf.publishSemantic(&nodes_prop_only);
+    try std.testing.expectError(error.ActionDisabled, surf.action_surface.invokeById(301, .uia_invoke, &inbox));
+    try std.testing.expectError(error.ActionDisabled, surf.action_surface.invokeAtPoint(150.0, 140.0, &inbox));
+
+    // Deduplication before capacity limit in publishSemantic: 32 copies of 301 followed by 302 retains both.
+    var dup_nodes: [33]SemanticNode = undefined;
+    for (0..32) |i| {
+        dup_nodes[i] = nodes_prop_only[0];
+    }
+    dup_nodes[32] = nodes_prop_only[1];
+    surf.publishSemantic(&dup_nodes);
+    try std.testing.expectEqual(@as(u32, 2), surf.action_surface.count);
+    try std.testing.expect(surf.findLiveItem(302) != null);
+
+    // Surface recreation bumps surface_incarnation and rejects stale actions while preserving queued reliable input.
+    try surf.enqueueReliableInput(key_up);
     surf.recreate();
     const stale_inc = surf.resolveActionById(f1.surface_incarnation, f1.action_gen, 302, .invoke, true);
     try std.testing.expectEqual(ActionStatus.stale_incarnation, stale_inc.status);
+    const preserved_release = surf.popReliableInput() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, @backingInt(protocol.InputKind.key_up)), preserved_release.payload.forward_input.input_kind);
 }

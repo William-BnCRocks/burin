@@ -3,6 +3,7 @@ const burin = @import("burin");
 
 pub fn main(init: std.process.Init) !void {
     const v2 = burin.etch_v2;
+    const protocol = burin.protocol;
     const caps = v2.ActionCapabilities.merge(v2.ActionCapabilities.uiButton(), v2.ActionCapabilities.sceneProp());
     var surf = v2.DualTrackSurface.init(1, caps, .media_frame);
 
@@ -22,8 +23,33 @@ pub fn main(init: std.process.Init) !void {
         v2.SemanticNode.init(301, "Editable Prop", v2.ActionCapabilities.sceneProp(), true, .{ 200, 120, 140, 90 }),
     };
     surf.publishSemantic(&frame_b_nodes);
+
+    // Enqueue ordered reliable input events before and during media frame drops.
+    var key_down: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 1 },
+        .payload = .{ .forward_input = .{ .surface_id = 1, .input_kind = @backingInt(protocol.InputKind.key_down), .key_code = 'W' } },
+    };
+    key_down.finalize();
+    var key_up: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 2 },
+        .payload = .{ .forward_input = .{ .surface_id = 1, .input_kind = @backingInt(protocol.InputKind.key_up), .key_code = 'W' } },
+    };
+    key_up.finalize();
+    try surf.enqueueReliableInput(key_down);
     _ = surf.presentFrame(1280, 720, 0xB002, true);
+    try surf.enqueueReliableInput(key_up);
     _ = surf.presentFrame(1280, 720, 0xC003, true); // drops frame B
+
+    const popped_down = surf.popReliableInput() orelse return error.ReliableInputDropped;
+    const popped_up = surf.popReliableInput() orelse return error.ReliableInputDropped;
+    if (popped_down.header.seq != 1 or
+        popped_down.payload.forward_input.input_kind != @backingInt(protocol.InputKind.key_down) or
+        popped_up.header.seq != 2 or
+        popped_up.payload.forward_input.input_kind != @backingInt(protocol.InputKind.key_up) or
+        surf.popReliableInput() != null)
+    {
+        return error.ReliableInputOrderFailed;
+    }
 
     const click_a = surf.resolveSpatialAction(frame_a.surface_incarnation, frame_a.presentation_frame_id, 50, 36, .invoke);
     if (click_a.status != .accepted or click_a.resolved_node_id != 101) {

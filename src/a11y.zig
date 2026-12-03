@@ -533,8 +533,11 @@ pub const ActionNavKey = enum(u8) {
 /// Named, geometry-backed canvas action published by a surface for keyboard navigation
 /// and Windows UI Automation (`IRawElementProviderFragment` + `IInvokeProvider`).
 pub const ActionItem = struct {
+    pub const CAP_INVOKE: u16 = 1 << 0;
+    pub const CAP_TOGGLE: u16 = 1 << 1;
+    pub const CAP_FOCUS: u16 = 1 << 2;
     /// Default capability bitmask for standard 2D UI buttons (`invoke = true`, `focus = true`).
-    pub const DEFAULT_UI_BUTTON_CAPS: u16 = 0x0005;
+    pub const DEFAULT_UI_BUTTON_CAPS: u16 = CAP_INVOKE | CAP_FOCUS;
 
     action_id: u32 = 0,
     enabled: bool = true,
@@ -812,7 +815,7 @@ pub const ActionSurface = struct {
 
     pub fn focusById(self: *ActionSurface, action_id: u32) error{ ActionNotFound, ActionDisabled }!void {
         const item = self.findById(action_id) orelse return error.ActionNotFound;
-        if (!item.enabled) return error.ActionDisabled;
+        if (!item.enabled or (item.capabilities_mask & ActionItem.CAP_FOCUS) == 0) return error.ActionDisabled;
         self.focused_action_id = action_id;
         self.syncFocusFlags();
     }
@@ -831,7 +834,7 @@ pub const ActionSurface = struct {
 
         var i: u32 = 0;
         while (i < self.count) : (i += 1) {
-            if (self.items[i].enabled) {
+            if (self.items[i].enabled and (self.items[i].capabilities_mask & ActionItem.CAP_FOCUS) != 0) {
                 if (self.items[i].action_id == self.focused_action_id) {
                     current_pos = enabled_count;
                 }
@@ -921,7 +924,7 @@ pub const ActionSurface = struct {
         inbox: anytype,
     ) error{ ActionNotFound, ActionDisabled, InboxFull }!ActionInvocation {
         const item = self.findById(action_id) orelse return error.ActionNotFound;
-        if (!item.enabled) return error.ActionDisabled;
+        if (!item.enabled or (item.capabilities_mask & ActionItem.CAP_INVOKE) == 0) return error.ActionDisabled;
 
         const center = item.centerLogical();
         const seq = self.next_seq;
@@ -965,7 +968,7 @@ pub const ActionSurface = struct {
             i -= 1;
             const item = &self.items[i];
             if (item.containsPoint(logical_x, logical_y)) {
-                if (!item.enabled) return error.ActionDisabled;
+                if (!item.enabled or (item.capabilities_mask & ActionItem.CAP_INVOKE) == 0) return error.ActionDisabled;
                 const seq = self.next_seq;
                 const inv: ActionInvocation = .{
                     .surface_id = self.surface_id,
@@ -1064,6 +1067,12 @@ pub fn ActionInbox(comptime capacity: usize) type {
                 if (inv.surface_id != surface.surface_id or inv.generation != surface.generation) {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
+                }
+                if (surface.findById(inv.action_id)) |live_item| {
+                    if ((live_item.capabilities_mask & ActionItem.CAP_INVOKE) == 0) {
+                        _ = self.stale_rejected.fetchAdd(1, .monotonic);
+                        continue;
+                    }
                 }
                 const pt = surface.resolveUnhiddenPoint(
                     inv.action_id,
