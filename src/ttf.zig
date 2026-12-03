@@ -1413,6 +1413,77 @@ pub const BandedFontCache = struct {
         self.rasterizeCodepointR8WithOptions(face_opt, codepoint, px_height, out_pixels, stride, ax, ay, w, h, stem_darkening, weight_bias_px);
     }
 
+    pub const RasterizeError = error{
+        InvalidDestinationBuffer,
+        InvalidFontSize,
+    };
+
+    pub fn validateR8Destination(
+        out_pixels: []const u8,
+        stride: u32,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+    ) RasterizeError!void {
+        if (w == 0 or h == 0) return;
+        const x_end = std.math.add(usize, @as(usize, ax), @as(usize, w)) catch return error.InvalidDestinationBuffer;
+        if (x_end > @as(usize, stride)) return error.InvalidDestinationBuffer;
+        const last_row = std.math.add(usize, @as(usize, ay), @as(usize, h - 1)) catch return error.InvalidDestinationBuffer;
+        const last_row_off = std.math.mul(usize, last_row, @as(usize, stride)) catch return error.InvalidDestinationBuffer;
+        const needed_end = std.math.add(usize, last_row_off, x_end) catch return error.InvalidDestinationBuffer;
+        if (needed_end > out_pixels.len) return error.InvalidDestinationBuffer;
+    }
+
+    pub fn tryRasterizeCodepointR8WithOptions(
+        self: *BandedFontCache,
+        face_opt: ?*const TtfFace,
+        codepoint: u21,
+        px_height: u16,
+        out_pixels: []u8,
+        stride: u32,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+        stem_darkening: bool,
+        weight_bias_px: f32,
+    ) RasterizeError!void {
+        if (px_height < 3) return error.InvalidFontSize;
+        try validateR8Destination(out_pixels, stride, ax, ay, w, h);
+        if (w == 0 or h == 0) return;
+        const bg = self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
+        if (bg.curve_len == 0) return;
+
+        const use_face = face_opt != null and face_opt.?.loaded;
+        const upem_i: i32 = if (use_face) face_opt.?.units_per_em else font_data.UNITS_PER_EM;
+        const asc_i: i32 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
+        const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
+        const curves: []const font_data.QuadCurve = if (use_face) face_opt.?.curveSlice() else &font_data.CURVES;
+
+        const em_denom: f32 = if (use_face) @floatFromInt(upem_i) else @floatFromInt(asc_i - desc_i);
+        const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
+        const em_per_px: f32 = 1.0 / scale;
+        const asc_f: f32 = if (use_face)
+            faceBaselineTopEm(upem_i, asc_i)
+        else
+            @floatFromInt(asc_i);
+        const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
+
+        var py: u32 = 0;
+        while (py < h) : (py += 1) {
+            const em_y = asc_f - (@as(f32, @floatFromInt(py)) + 0.5) * em_per_px;
+            const row_off: usize = (@as(usize, ay) + @as(usize, py)) * @as(usize, stride) + @as(usize, ax);
+            var px: u32 = 0;
+            while (px < w) : (px += 1) {
+                const em_x = x_origin + (@as(f32, @floatFromInt(px)) + 0.5) * em_per_px;
+                const raw_cov = bg.evalCoverageFromCurves(curves, em_x, em_y, em_per_px);
+                const cov = BandedGlyph.applyStemDarkening(raw_cov, px_height, stem_darkening, weight_bias_px);
+                out_pixels[row_off + @as(usize, px)] = @intFromFloat(@round(cov * 255.0));
+            }
+        }
+    }
+
     pub fn rasterizeCodepointR8WithOptions(
         self: *BandedFontCache,
         face_opt: ?*const TtfFace,
@@ -1427,40 +1498,19 @@ pub const BandedFontCache = struct {
         stem_darkening: bool,
         weight_bias_px: f32,
     ) void {
-        assert(px_height >= 3);
-        const bg = self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
-        if (bg.curve_len == 0 or w == 0 or h == 0) return;
-
-        const use_face = face_opt != null and face_opt.?.loaded;
-        const upem_i: i32 = if (use_face) face_opt.?.units_per_em else font_data.UNITS_PER_EM;
-        const asc_i: i32 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
-        const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
-        const curves: []const font_data.QuadCurve = if (use_face) face_opt.?.curveSlice() else &font_data.CURVES;
-
-        // Scale by CSS/DirectWrite standard `px_height / unitsPerEm` when a TTF is loaded,
-        // placing the baseline at ~0.78 * UPEM from the top so normal cap+descender glyphs fit in `px_height`
-        // without clipping the baseline even when WinAscent/OS2 ascender exceeds unitsPerEm.
-        const em_denom: f32 = if (use_face) @floatFromInt(upem_i) else @floatFromInt(asc_i - desc_i);
-        const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
-        const em_per_px: f32 = 1.0 / scale;
-        const asc_f: f32 = if (use_face)
-            faceBaselineTopEm(upem_i, asc_i)
-        else
-            @floatFromInt(asc_i);
-        const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
-
-        var py: u32 = 0;
-        while (py < h) : (py += 1) {
-            const em_y = asc_f - (@as(f32, @floatFromInt(py)) + 0.5) * em_per_px;
-            const row_off: usize = @as(usize, ay + py) * @as(usize, stride) + @as(usize, ax);
-            var px: u32 = 0;
-            while (px < w) : (px += 1) {
-                const em_x = x_origin + (@as(f32, @floatFromInt(px)) + 0.5) * em_per_px;
-                const raw_cov = bg.evalCoverageFromCurves(curves, em_x, em_y, em_per_px);
-                const cov = BandedGlyph.applyStemDarkening(raw_cov, px_height, stem_darkening, weight_bias_px);
-                out_pixels[row_off + px] = @intFromFloat(@round(cov * 255.0));
-            }
-        }
+        self.tryRasterizeCodepointR8WithOptions(
+            face_opt,
+            codepoint,
+            px_height,
+            out_pixels,
+            stride,
+            ax,
+            ay,
+            w,
+            h,
+            stem_darkening,
+            weight_bias_px,
+        ) catch return;
     }
 
     /// Renders resolution-independent band-indexed quadratic Bezier text directly onto an RGBA8 framebuffer
@@ -2049,4 +2099,33 @@ test "TTF: 4-level composite leaf and point-matched compound components do not f
     count = 0;
     try extractGlyphCurves(&loca, glyf[0..off], false, 6, 5, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
     try std.testing.expectEqual(@as(u32, 4), count);
+}
+
+test "BandedFontCache validates R8 destination buffer bounds before writing" {
+    const gpa = std.testing.allocator;
+    const cache = try gpa.create(BandedFontCache);
+    defer gpa.destroy(cache);
+    cache.reset();
+
+    var sentinel_buf: [64]u8 = @splat(0xAA);
+    // Stride smaller than ax + w
+    try std.testing.expectError(
+        error.InvalidDestinationBuffer,
+        cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 8, 4, 0, 8, 4, true, 0.0),
+    );
+    // Destination slice too small for (ay + h) * stride
+    try std.testing.expectError(
+        error.InvalidDestinationBuffer,
+        cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 16, 0, 2, 8, 4, true, 0.0),
+    );
+    // Integer overflow in ay + h
+    try std.testing.expectError(
+        error.InvalidDestinationBuffer,
+        cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 16, 0, std.math.maxInt(u32), 4, 4, true, 0.0),
+    );
+    // Buffer must be completely untouched on rejected calls.
+    for (sentinel_buf) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
+
+    // Valid bounded call succeeds.
+    try cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 8, 0, 0, 8, 8, true, 0.0);
 }

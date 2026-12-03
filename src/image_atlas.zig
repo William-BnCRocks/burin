@@ -181,40 +181,60 @@ pub const ImageAtlas = struct {
     }
 
     pub fn uploadRgba(self: *ImageAtlas, width: u16, height: u16, rgba: []const u8) !*const ImageEntry {
-        assert(width > 0 and height > 0);
-        if (@as(u32, width) + IMG_PADDING * 2 > IMG_ATLAS_W or @as(u32, height) + IMG_PADDING * 2 > IMG_ATLAS_H) {
+        const row_bytes = std.math.mul(usize, @as(usize, width), 4) catch return error.InvalidImageDimensions;
+        return self.uploadRgbaStrided(width, height, rgba, row_bytes);
+    }
+
+    pub fn uploadRgbaStrided(
+        self: *ImageAtlas,
+        width: u16,
+        height: u16,
+        rgba: []const u8,
+        src_stride_bytes: usize,
+    ) !*const ImageEntry {
+        if (width == 0 or height == 0) return error.InvalidImageDimensions;
+        const w_u32: u32 = width;
+        const h_u32: u32 = height;
+        if (w_u32 + IMG_PADDING * 2 > IMG_ATLAS_W or h_u32 + IMG_PADDING * 2 > IMG_ATLAS_H) {
             return error.ImageTooLarge;
         }
-        const expected: usize = @as(usize, width) * @as(usize, height) * 4;
-        assert(rgba.len >= expected);
+        const row_bytes = std.math.mul(usize, @as(usize, width), 4) catch return error.InvalidImageDimensions;
+        if (src_stride_bytes < row_bytes) return error.InvalidImageStride;
+        const last_row_off = std.math.mul(usize, @as(usize, height - 1), src_stride_bytes) catch return error.InvalidImageBuffer;
+        const min_src_len = std.math.add(usize, last_row_off, row_bytes) catch return error.InvalidImageBuffer;
+        if (rgba.len < min_src_len) return error.InvalidImageBuffer;
 
-        const hash = hashImage(width, height, rgba[0..expected]);
+        const hash = hashImageStrided(width, height, rgba, src_stride_bytes);
         if (self.lookupByHashAndSize(hash, width, height)) |existing| return existing;
         if (self.entry_count >= MAX_IMAGES) return error.ImageAtlasEntriesFull;
 
         var cur_x = self.shelf_x;
         var cur_y = self.shelf_y;
         var cur_h = self.shelf_h;
-        if (cur_x + width + IMG_PADDING > IMG_ATLAS_W) {
+        if (@as(u64, cur_x) + @as(u64, w_u32) + @as(u64, IMG_PADDING) > IMG_ATLAS_W) {
             cur_x = IMG_PADDING;
-            cur_y += cur_h + IMG_PADDING;
+            cur_y = std.math.add(u32, cur_y, std.math.add(u32, cur_h, IMG_PADDING) catch return error.ImageAtlasPixelsFull) catch return error.ImageAtlasPixelsFull;
             cur_h = 0;
         }
-        if (cur_y + height + IMG_PADDING > IMG_ATLAS_H) {
+        if (@as(u64, cur_y) + @as(u64, h_u32) + @as(u64, IMG_PADDING) > IMG_ATLAS_H) {
             return error.ImageAtlasPixelsFull;
         }
 
         const ax = cur_x;
         const ay = cur_y;
-        self.shelf_x = cur_x + width + IMG_PADDING;
-        self.shelf_y = cur_y;
-        self.shelf_h = if (height > cur_h) height else cur_h;
+        const dst_last_row = std.math.add(usize, @as(usize, ay), @as(usize, height - 1)) catch return error.ImageAtlasPixelsFull;
+        const dst_last_px = std.math.add(usize, std.math.mul(usize, dst_last_row, @as(usize, IMG_ATLAS_W)) catch return error.ImageAtlasPixelsFull, @as(usize, ax) + @as(usize, width)) catch return error.ImageAtlasPixelsFull;
+        const dst_end_bytes = std.math.mul(usize, dst_last_px, 4) catch return error.ImageAtlasPixelsFull;
+        if (dst_end_bytes > self.pixels.len) return error.ImageAtlasPixelsFull;
 
-        const row_bytes: usize = @as(usize, width) * 4;
+        self.shelf_x = cur_x + w_u32 + IMG_PADDING;
+        self.shelf_y = cur_y;
+        self.shelf_h = if (h_u32 > cur_h) h_u32 else cur_h;
+
         var row: u32 = 0;
         while (row < height) : (row += 1) {
             const dst_off: usize = (@as(usize, ay + row) * @as(usize, IMG_ATLAS_W) + @as(usize, ax)) * 4;
-            const src_off: usize = @as(usize, row) * @as(usize, width) * 4;
+            const src_off: usize = @as(usize, row) * src_stride_bytes;
             @memcpy(self.pixels[dst_off..][0..row_bytes], rgba[src_off..][0..row_bytes]);
         }
 
@@ -260,6 +280,30 @@ pub const ImageAtlas = struct {
         return &self.entries[idx];
     }
 };
+
+pub fn hashImageStrided(width: u16, height: u16, bytes: []const u8, stride_bytes: usize) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    const hdr = [_]u8{
+        @truncate(width),
+        @truncate(width >> 8),
+        @truncate(height),
+        @truncate(height >> 8),
+    };
+    for (hdr) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    const row_bytes: usize = @as(usize, width) * 4;
+    var row: usize = 0;
+    while (row < height) : (row += 1) {
+        const off = row * stride_bytes;
+        for (bytes[off .. off + row_bytes]) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+    }
+    return h;
+}
 
 pub fn hashImage(width: u16, height: u16, bytes: []const u8) u64 {
     var h: u64 = 14695981039346656037;
@@ -325,4 +369,37 @@ test "image atlas deduplicates identical RGBA uploads and computes cover/contain
     const bot_corner = (@as(usize, e1.y + e1.h) * @as(usize, IMG_ATLAS_W) + @as(usize, e1.x + e1.w)) * 4;
     try std.testing.expectEqual(@as(u8, 0xAA), ia.pixels[top_corner]);
     try std.testing.expectEqual(@as(u8, 0xAA), ia.pixels[bot_corner]);
+}
+
+test "ImageAtlas rejects invalid dimensions, stride, and truncated buffers without mutating state" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    atlas.reset();
+
+    const before_gen = atlas.generation;
+    const before_entries = atlas.entry_count;
+    const before_x = atlas.shelf_x;
+    const before_y = atlas.shelf_y;
+
+    var small_buf: [12]u8 = @splat(0xFF);
+    try std.testing.expectError(error.InvalidImageDimensions, atlas.uploadRgba(0, 4, &small_buf));
+    try std.testing.expectError(error.InvalidImageDimensions, atlas.uploadRgba(4, 0, &small_buf));
+    try std.testing.expectError(error.ImageTooLarge, atlas.uploadRgba(IMG_ATLAS_W, 2, &small_buf));
+    try std.testing.expectError(error.InvalidImageBuffer, atlas.uploadRgba(2, 2, &small_buf));
+    try std.testing.expectError(error.InvalidImageStride, atlas.uploadRgbaStrided(2, 2, &small_buf, 4));
+    try std.testing.expectError(error.InvalidImageBuffer, atlas.uploadRgbaStrided(2, 2, &small_buf, 16));
+
+    // Atlas state must remain unchanged after all rejected uploads.
+    try std.testing.expectEqual(before_gen, atlas.generation);
+    try std.testing.expectEqual(before_entries, atlas.entry_count);
+    try std.testing.expectEqual(before_x, atlas.shelf_x);
+    try std.testing.expectEqual(before_y, atlas.shelf_y);
+
+    // Valid strided upload succeeds.
+    var strided_buf: [24]u8 = @splat(0x7F);
+    const entry = try atlas.uploadRgbaStrided(2, 2, &strided_buf, 12);
+    try std.testing.expectEqual(@as(u16, 2), entry.w);
+    try std.testing.expectEqual(@as(u16, 2), entry.h);
+    try std.testing.expectEqual(@as(u32, 1), atlas.entry_count);
 }
