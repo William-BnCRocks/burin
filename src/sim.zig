@@ -61,7 +61,7 @@ pub fn runSimulationRecorded(
     var commands_ingested: u32 = 0;
 
     var root_cmd: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = seq },
         .payload = .{ .upsert_node = .{
             .node_id = 1,
             .parent_id = 0,
@@ -78,10 +78,10 @@ pub fn runSimulationRecorded(
             .fill_rgba = dark.bg,
             .border_rgba = .{ 0, 0, 0, 0 },
             .shadow_rgba = .{ 0, 0, 0, 0 },
-            .dir = @intFromEnum(layout.LayoutDir.column),
-            .align_items = @intFromEnum(layout.Align.center),
-            .position_mode = @intFromEnum(layout.PositionMode.relative),
-            .role = @intFromEnum(layout.Role.container),
+            .dir = @backingInt(layout.LayoutDir.column),
+            .align_items = @backingInt(layout.Align.center),
+            .position_mode = @backingInt(layout.PositionMode.relative),
+            .role = @backingInt(layout.Role.container),
             .flags = protocol.Command.FLAG_FILL_W | protocol.Command.FLAG_FILL_H | protocol.Command.FLAG_CLIP_CHILDREN,
             .label_len = 4,
             .label = "root\x00\x00\x00".*,
@@ -99,7 +99,7 @@ pub fn runSimulationRecorded(
         if (op_roll < 4) {
             const node_id: u32 = 2 + rng.uintLessThan(u32, 24);
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = seq },
                 .payload = .{ .upsert_node = .{
                     .node_id = node_id,
                     .parent_id = 1,
@@ -116,10 +116,10 @@ pub fn runSimulationRecorded(
                     .fill_rgba = if (rng.boolean()) dark.accent else dark.surface_elevated,
                     .border_rgba = dark.border,
                     .shadow_rgba = dark.shadow,
-                    .dir = @intFromEnum(layout.LayoutDir.row),
-                    .align_items = @intFromEnum(layout.Align.center),
-                    .position_mode = @intFromEnum(layout.PositionMode.relative),
-                    .role = @intFromEnum(layout.Role.button),
+                    .dir = @backingInt(layout.LayoutDir.row),
+                    .align_items = @backingInt(layout.Align.center),
+                    .position_mode = @backingInt(layout.PositionMode.relative),
+                    .role = @backingInt(layout.Role.button),
                     .flags = protocol.Command.FLAG_FOCUSABLE,
                     .label_len = 3,
                     .label = "btn\x00\x00\x00\x00".*,
@@ -134,7 +134,7 @@ pub fn runSimulationRecorded(
         } else if (op_roll < 6) {
             const node_id: u32 = 2 + rng.uintLessThan(u32, 24);
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_spring_target), .seq = seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = seq },
                 .payload = .{ .spring_target = .{
                     .node_id = node_id,
                     .field = rng.uintLessThan(u8, 4),
@@ -151,9 +151,9 @@ pub fn runSimulationRecorded(
             commands_ingested += 1;
         } else if (op_roll < 8) {
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.pointer_event), .seq = seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.pointer_event), .seq = seq },
                 .payload = .{ .pointer = .{
-                    .kind = @intFromEnum(protocol.PointerKind.move),
+                    .kind = @backingInt(protocol.PointerKind.move),
                     .button = 0,
                     .x = @floatFromInt(rng.uintLessThan(u32, cfg.width)),
                     .y = @floatFromInt(rng.uintLessThan(u32, cfg.height)),
@@ -167,7 +167,7 @@ pub fn runSimulationRecorded(
         } else {
             const node_id: u32 = 2 + rng.uintLessThan(u32, 24);
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.remove_node), .seq = seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.remove_node), .seq = seq },
                 .payload = .{ .remove_node = .{ .node_id = node_id } },
             };
             cmd.finalize();
@@ -178,7 +178,7 @@ pub fn runSimulationRecorded(
         }
 
         var commit_cmd: protocol.Command = .{
-            .header = .{ .opcode = @intFromEnum(protocol.Opcode.commit_frame), .seq = seq },
+            .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = seq },
             .payload = .{ .commit = .{ .dt_ns = 8_333_333 } },
         };
         commit_cmd.finalize();
@@ -297,7 +297,7 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
     var seq: u32 = 1;
 
     var root_cmd: protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = seq },
         .payload = .{ .upsert_node = .{
             .node_id = 1,
             .parent_id = 0,
@@ -314,10 +314,10 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
             .fill_rgba = dark.bg,
             .border_rgba = .{ 0, 0, 0, 0 },
             .shadow_rgba = .{ 0, 0, 0, 0 },
-            .dir = @intFromEnum(layout.LayoutDir.column),
-            .align_items = @intFromEnum(layout.Align.center),
-            .position_mode = @intFromEnum(layout.PositionMode.relative),
-            .role = @intFromEnum(layout.Role.container),
+            .dir = @backingInt(layout.LayoutDir.column),
+            .align_items = @backingInt(layout.Align.center),
+            .position_mode = @backingInt(layout.PositionMode.relative),
+            .role = @backingInt(layout.Role.container),
             .flags = protocol.Command.FLAG_FILL_W | protocol.Command.FLAG_FILL_H,
             .label_len = 4,
             .label = "root\x00\x00\x00".*,
@@ -334,7 +334,7 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
         const node_id: u32 = 2 + rng.uintLessThan(u32, 16);
         if (op_roll < 5) {
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.upsert_node), .seq = seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = seq },
                 .payload = .{ .upsert_node = .{
                     .node_id = node_id,
                     .parent_id = 1,
@@ -351,10 +351,10 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
                     .fill_rgba = if (rng.boolean()) dark.accent else dark.surface_elevated,
                     .border_rgba = dark.border,
                     .shadow_rgba = .{ 0, 0, 0, 0 },
-                    .dir = @intFromEnum(layout.LayoutDir.row),
-                    .align_items = @intFromEnum(layout.Align.center),
-                    .position_mode = @intFromEnum(layout.PositionMode.relative),
-                    .role = @intFromEnum(layout.Role.button),
+                    .dir = @backingInt(layout.LayoutDir.row),
+                    .align_items = @backingInt(layout.Align.center),
+                    .position_mode = @backingInt(layout.PositionMode.relative),
+                    .role = @backingInt(layout.Role.button),
                     .flags = protocol.Command.FLAG_FOCUSABLE,
                     .label_len = 3,
                     .label = "btn\x00\x00\x00\x00".*,
@@ -365,7 +365,7 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
             seq += 1;
         } else if (op_roll < 8) {
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.set_spring_target), .seq = seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = seq },
                 .payload = .{ .spring_target = .{
                     .node_id = node_id,
                     .field = rng.uintLessThan(u8, 4),
@@ -379,7 +379,7 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
             seq += 1;
         } else {
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.remove_node), .seq = seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.remove_node), .seq = seq },
                 .payload = .{ .remove_node = .{ .node_id = node_id } },
             };
             cmd.finalize();
@@ -388,7 +388,7 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
         }
 
         var commit_cmd: protocol.Command = .{
-            .header = .{ .opcode = @intFromEnum(protocol.Opcode.commit_frame), .seq = seq },
+            .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = seq },
             .payload = .{ .commit = .{ .dt_ns = 16_666_667 } },
         };
         commit_cmd.finalize();
@@ -438,28 +438,71 @@ test "ActionSurface and ActionLog deterministic replay across screen transitions
         a11y.ActionItem.init(102, "Start", true, .{ 12, 80, 120, 32 }),
         a11y.ActionItem.init(103, "Options", true, .{ 12, 120, 120, 32 }),
     };
+    // Progress repaint: same action IDs/enabled states, shifted geometry (reflow/scroll).
+    const s1_shifted = [_]a11y.ActionItem{
+        a11y.ActionItem.init(101, "Cancel", false, .{ 12, 40, 120, 32 }),
+        a11y.ActionItem.init(102, "Start", true, .{ 20, 160, 120, 32 }),
+        a11y.ActionItem.init(103, "Options", true, .{ 20, 200, 120, 32 }),
+    };
+    // Screen transition: command set changes, advancing generation.
+    const s2 = [_]a11y.ActionItem{
+        a11y.ActionItem.init(201, "Done", true, .{ 16, 80, 120, 32 }),
+    };
+
     surf_live.publish(&s1);
+    const gen1 = surf_live.generation;
     _ = surf_live.navigate(.next); // 102 -> 103
     const inv1 = try surf_live.invokeFocused(.keyboard, &inbox_live);
     log.record(inv1);
     const inv2 = try surf_live.invokeById(102, .uia_invoke, &inbox_live);
     log.record(inv2);
 
+    // Repaint with shifted coordinates before drain; generation stays stable and live geometry is recomputed.
+    surf_live.publish(&s1_shifted);
+    try std.testing.expectEqual(gen1, surf_live.generation);
+
+    var live_delivered: [4]a11y.ActionInvocation = undefined;
+    const live_n = inbox_live.drainValidated(&surf_live, &live_delivered);
+    try std.testing.expectEqual(@as(usize, 2), live_n);
+    try std.testing.expectEqual(@as(u32, 103), live_delivered[0].action_id);
+    try std.testing.expectEqual(@as(f32, 216.0), live_delivered[0].logical_y);
+    try std.testing.expectEqual(@as(u32, 102), live_delivered[1].action_id);
+    try std.testing.expectEqual(@as(f32, 176.0), live_delivered[1].logical_y);
+
+    // Queue an s1 invocation, then transition to s2 before drain: must be rejected as stale.
+    const stale_inv = try surf_live.invokeById(102, .uia_invoke, &inbox_live);
+    log.record(stale_inv);
+    surf_live.publish(&s2);
+    try std.testing.expect(surf_live.generation > gen1);
+    try std.testing.expect(inbox_live.popValidated(&surf_live) == null);
+    try std.testing.expectEqual(@as(u64, 1), inbox_live.staleRejectedCount());
+
     var live_hash: u64 = 0xcbf29ce484222325;
-    while (inbox_live.popValidated(&surf_live)) |ev| {
+    for (live_delivered[0..live_n]) |ev| {
         live_hash = (live_hash ^ ev.action_id) *% 0x100000001b3;
         live_hash = (live_hash ^ ev.generation) *% 0x100000001b3;
     }
 
-    // Replay into a fresh surface and inbox and confirm identical state hash.
+    // Replay into a fresh surface and inbox across the exact same repaint + screen transition.
     var surf_replay = a11y.ActionSurface.init(1);
     var inbox_replay: a11y.ActionInbox(16) = .{};
     surf_replay.publish(&s1);
     log.rewind();
-    while (try log.replayNext(&inbox_replay)) {}
+    try std.testing.expect(try log.replayNext(&inbox_replay));
+    try std.testing.expect(try log.replayNext(&inbox_replay));
+    surf_replay.publish(&s1_shifted);
+
+    var replay_delivered: [4]a11y.ActionInvocation = undefined;
+    const replay_n = inbox_replay.drainValidated(&surf_replay, &replay_delivered);
+    try std.testing.expectEqual(live_n, replay_n);
+
+    try std.testing.expect(try log.replayNext(&inbox_replay));
+    surf_replay.publish(&s2);
+    try std.testing.expect(inbox_replay.popValidated(&surf_replay) == null);
+    try std.testing.expectEqual(@as(u64, 1), inbox_replay.staleRejectedCount());
 
     var replay_hash: u64 = 0xcbf29ce484222325;
-    while (inbox_replay.popValidated(&surf_replay)) |ev| {
+    for (replay_delivered[0..replay_n]) |ev| {
         replay_hash = (replay_hash ^ ev.action_id) *% 0x100000001b3;
         replay_hash = (replay_hash ^ ev.generation) *% 0x100000001b3;
     }

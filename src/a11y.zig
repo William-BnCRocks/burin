@@ -979,7 +979,9 @@ pub fn ActionInbox(comptime capacity: usize) type {
         /// and a currently live, enabled `ActionItem`. Automatically discards stale invocations
         /// queued before a screen transition or command disablement.
         pub fn popValidated(self: *Self, surface: *const ActionSurface) ?ActionInvocation {
-            while (self.popRaw()) |inv| {
+            var scanned: usize = 0;
+            while (scanned < capacity) : (scanned += 1) {
+                var inv = self.popRaw() orelse break;
                 if (inv.surface_id != surface.surface_id or inv.generation != surface.generation) {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
@@ -991,6 +993,13 @@ pub fn ActionInbox(comptime capacity: usize) type {
                 if (!item.enabled) {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
+                }
+                // Recompute live geometry at drain time so layout shifts/reflows never
+                // dispatch stale enqueue-time coordinates onto another target.
+                if (inv.source != .pointer or !item.containsPoint(inv.logical_x, inv.logical_y)) {
+                    const center = item.centerLogical();
+                    inv.logical_x = center[0];
+                    inv.logical_y = center[1];
                 }
                 return inv;
             }

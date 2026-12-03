@@ -275,6 +275,7 @@ int      burin_win32_focus_surface_action(uint32_t surface_id, uint32_t action_i
 int      burin_win32_invoke_surface_action(uint32_t surface_id, uint32_t action_id, uint8_t source);
 int      burin_win32_invoke_focused_surface_action(uint32_t surface_id, uint8_t source);
 int      burin_win32_invoke_surface_action_at_point(uint32_t surface_id, float logical_x, float logical_y);
+void     burin_win32_set_surface_keyboard_actions_enabled(uint32_t surface_id, int enabled);
 int      burin_win32_poll_surface_action(uint32_t surface_id, BurinWin32ActionEvent *out_event);
 int      burin_win32_forward_action_to_input(const BurinWin32ActionEvent *ev);
 void    *burin_win32_get_surface_uia_root_provider(uint32_t surface_id);
@@ -731,9 +732,11 @@ static inline int burin_win32_action_surface_poll_validated(
     BurinWin32ActionEvent        *out_event
 ) {
     if (!st || !out_event) return 0;
-    while (st->inbox_tail < st->inbox_head) {
+    size_t scanned = 0U;
+    while (st->inbox_tail != st->inbox_head && scanned < BURIN_WIN32_ACTION_INBOX_CAP) {
         BurinWin32ActionEvent ev = st->inbox[st->inbox_tail % BURIN_WIN32_ACTION_INBOX_CAP];
         st->inbox_tail += 1U;
+        scanned += 1U;
         if (ev.surface_id != st->surface_id || ev.generation != st->generation) {
             st->inbox_stale_rejected += 1ULL;
             continue;
@@ -742,6 +745,13 @@ static inline int burin_win32_action_surface_poll_validated(
         if (!item || !item->enabled) {
             st->inbox_stale_rejected += 1ULL;
             continue;
+        }
+        int inside = (item->width > 0.0f && item->height > 0.0f &&
+                      ev.logical_x >= item->x && ev.logical_x < (item->x + item->width) &&
+                      ev.logical_y >= item->y && ev.logical_y < (item->y + item->height));
+        if (ev.source != (uint8_t)BURIN_ACTION_SOURCE_POINTER || !inside) {
+            ev.logical_x = item->x + item->width * 0.5f;
+            ev.logical_y = item->y + item->height * 0.5f;
         }
         *out_event = ev;
         return 1;

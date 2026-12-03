@@ -61,6 +61,8 @@
 
 #define BURIN_WM_TRAYICON       (WM_USER + 0x42U)
 #define BURIN_WM_ACTION_WAKE    (WM_APP + 2U)
+#define BURIN_WM_UIA_SET_FOCUS  (WM_APP + 3U)
+#define BURIN_WM_UIA_INVOKE     (WM_APP + 4U)
 #ifndef WM_GETOBJECT
 #define WM_GETOBJECT            0x003DU
 #endif
@@ -142,6 +144,9 @@ typedef struct BurinWin32SurfaceSlot {
     uint32_t                     pending_height;
     WCHAR                        title_w[128];
     int                          client_polls_actions;
+    int                          keyboard_actions_enabled;
+    int                          suppress_next_char;
+    uint64_t                     surface_epoch;
     BurinWin32ActionSurfaceState action_surface;
 } BurinWin32SurfaceSlot;
 
@@ -224,9 +229,14 @@ typedef HRESULT (WINAPI *PFN_UiaHostProviderFromHwnd)(HWND, void **);
 typedef HRESULT (WINAPI *PFN_UiaRaiseAutomationEvent)(void *, int);
 typedef HRESULT (WINAPI *PFN_UiaRaiseStructureChangedEvent)(void *, int, int *, int);
 typedef BOOL    (WINAPI *PFN_UiaClientsAreListening)(void);
+typedef HRESULT (WINAPI *PFN_UiaDisconnectAllProviders)(void);
 typedef BSTR    (WINAPI *PFN_SysAllocString)(const OLECHAR *);
 typedef SAFEARRAY *(WINAPI *PFN_SafeArrayCreateVector)(VARTYPE, LONG, ULONG);
 typedef HRESULT (WINAPI *PFN_SafeArrayPutElement)(SAFEARRAY *, LONG *, void *);
+
+static SRWLOCK                            g_uia_lock = SRWLOCK_INIT;
+static uint64_t                           g_next_surface_epoch = 1ULL;
+static volatile LONG                      g_uia_live_refs = 0L;
 
 static HMODULE                            g_uia_mod = NULL;
 static BOOL                               g_uia_probed = FALSE;
@@ -235,6 +245,7 @@ static PFN_UiaHostProviderFromHwnd        g_pfn_UiaHostProviderFromHwnd = NULL;
 static PFN_UiaRaiseAutomationEvent        g_pfn_UiaRaiseAutomationEvent = NULL;
 static PFN_UiaRaiseStructureChangedEvent  g_pfn_UiaRaiseStructureChangedEvent = NULL;
 static PFN_UiaClientsAreListening         g_pfn_UiaClientsAreListening = NULL;
+static PFN_UiaDisconnectAllProviders      g_pfn_UiaDisconnectAllProviders = NULL;
 
 static HMODULE                            g_oleaut32_mod = NULL;
 static BOOL                               g_oleaut32_probed = FALSE;
@@ -243,62 +254,68 @@ static PFN_SafeArrayCreateVector          g_pfn_SafeArrayCreateVector = NULL;
 static PFN_SafeArrayPutElement            g_pfn_SafeArrayPutElement = NULL;
 
 static void burin_ensure_uia(void) {
+    AcquireSRWLockExclusive(&g_uia_lock);
     if (!g_uia_probed) {
-        g_uia_probed = TRUE;
-        g_uia_mod = LoadLibraryExW(L"uiautomationcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (g_uia_mod) {
+        HMODULE mod = LoadLibraryExW(L"uiautomationcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        g_uia_mod = mod;
+        if (mod) {
             g_pfn_UiaReturnRawElementProvider =
-                (PFN_UiaReturnRawElementProvider)(void *)GetProcAddress(g_uia_mod, "UiaReturnRawElementProvider");
+                (PFN_UiaReturnRawElementProvider)(void *)GetProcAddress(mod, "UiaReturnRawElementProvider");
             g_pfn_UiaHostProviderFromHwnd =
-                (PFN_UiaHostProviderFromHwnd)(void *)GetProcAddress(g_uia_mod, "UiaHostProviderFromHwnd");
+                (PFN_UiaHostProviderFromHwnd)(void *)GetProcAddress(mod, "UiaHostProviderFromHwnd");
             g_pfn_UiaRaiseAutomationEvent =
-                (PFN_UiaRaiseAutomationEvent)(void *)GetProcAddress(g_uia_mod, "UiaRaiseAutomationEvent");
+                (PFN_UiaRaiseAutomationEvent)(void *)GetProcAddress(mod, "UiaRaiseAutomationEvent");
             g_pfn_UiaRaiseStructureChangedEvent =
-                (PFN_UiaRaiseStructureChangedEvent)(void *)GetProcAddress(g_uia_mod, "UiaRaiseStructureChangedEvent");
+                (PFN_UiaRaiseStructureChangedEvent)(void *)GetProcAddress(mod, "UiaRaiseStructureChangedEvent");
             g_pfn_UiaClientsAreListening =
-                (PFN_UiaClientsAreListening)(void *)GetProcAddress(g_uia_mod, "UiaClientsAreListening");
+                (PFN_UiaClientsAreListening)(void *)GetProcAddress(mod, "UiaClientsAreListening");
+            g_pfn_UiaDisconnectAllProviders =
+                (PFN_UiaDisconnectAllProviders)(void *)GetProcAddress(mod, "UiaDisconnectAllProviders");
         }
+        g_uia_probed = TRUE;
     }
     if (!g_oleaut32_probed) {
-        g_oleaut32_probed = TRUE;
-        g_oleaut32_mod = LoadLibraryExW(L"oleaut32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (g_oleaut32_mod) {
+        HMODULE mod = LoadLibraryExW(L"oleaut32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        g_oleaut32_mod = mod;
+        if (mod) {
             g_pfn_SysAllocString =
-                (PFN_SysAllocString)(void *)GetProcAddress(g_oleaut32_mod, "SysAllocString");
+                (PFN_SysAllocString)(void *)GetProcAddress(mod, "SysAllocString");
             g_pfn_SafeArrayCreateVector =
-                (PFN_SafeArrayCreateVector)(void *)GetProcAddress(g_oleaut32_mod, "SafeArrayCreateVector");
+                (PFN_SafeArrayCreateVector)(void *)GetProcAddress(mod, "SafeArrayCreateVector");
             g_pfn_SafeArrayPutElement =
-                (PFN_SafeArrayPutElement)(void *)GetProcAddress(g_oleaut32_mod, "SafeArrayPutElement");
+                (PFN_SafeArrayPutElement)(void *)GetProcAddress(mod, "SafeArrayPutElement");
         }
+        g_oleaut32_probed = TRUE;
     }
+    ReleaseSRWLockExclusive(&g_uia_lock);
 }
 
-#define BURIN_UIA_PROVIDER_OPTIONS_SERVER_SIDE 0x0022 /* ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading */
-#define BURIN_UIA_INVOKE_PATTERN_ID            10000
-#define BURIN_UIA_FOCUS_CHANGED_EVENT_ID       20005
-#define BURIN_UIA_INVOKE_INVOKED_EVENT_ID      20009
-#define BURIN_UIA_RUNTIME_ID_PROP_ID           30000
-#define BURIN_UIA_CONTROL_TYPE_PROP_ID         30003
-#define BURIN_UIA_NAME_PROP_ID                 30005
-#define BURIN_UIA_HAS_KEYBOARD_FOCUS_PROP_ID   30008
+#define BURIN_UIA_PROVIDER_OPTIONS_SERVER_SIDE  0x0002 /* ProviderOptions_ServerSideProvider */
+#define BURIN_UIA_INVOKE_PATTERN_ID             10000
+#define BURIN_UIA_FOCUS_CHANGED_EVENT_ID        20005
+#define BURIN_UIA_INVOKE_INVOKED_EVENT_ID       20009
+#define BURIN_UIA_RUNTIME_ID_PROP_ID            30000
+#define BURIN_UIA_CONTROL_TYPE_PROP_ID          30003
+#define BURIN_UIA_NAME_PROP_ID                  30005
+#define BURIN_UIA_HAS_KEYBOARD_FOCUS_PROP_ID    30008
 #define BURIN_UIA_IS_KEYBOARD_FOCUSABLE_PROP_ID 30009
-#define BURIN_UIA_IS_ENABLED_PROP_ID           30010
-#define BURIN_UIA_AUTOMATION_ID_PROP_ID        30011
-#define BURIN_UIA_IS_CONTROL_ELEMENT_PROP_ID   30016
-#define BURIN_UIA_IS_CONTENT_ELEMENT_PROP_ID   30017
-#define BURIN_UIA_BUTTON_CONTROL_TYPE_ID       50000
-#define BURIN_UIA_PANE_CONTROL_TYPE_ID         50033
-#define BURIN_UIA_APPEND_RUNTIME_ID            3
-#define BURIN_UIA_STRUCTURE_CHILDREN_REORDERED 4
-#define BURIN_UIA_E_ELEMENTNOTENABLED          ((HRESULT)0x80040200L)
-#define BURIN_UIA_E_ELEMENTNOTAVAILABLE        ((HRESULT)0x80040201L)
+#define BURIN_UIA_IS_ENABLED_PROP_ID            30010
+#define BURIN_UIA_AUTOMATION_ID_PROP_ID         30011
+#define BURIN_UIA_IS_CONTROL_ELEMENT_PROP_ID    30016
+#define BURIN_UIA_IS_CONTENT_ELEMENT_PROP_ID    30017
+#define BURIN_UIA_BUTTON_CONTROL_TYPE_ID        50000
+#define BURIN_UIA_PANE_CONTROL_TYPE_ID          50033
+#define BURIN_UIA_APPEND_RUNTIME_ID             3
+#define BURIN_UIA_STRUCTURE_CHILDREN_INVALIDATED 2
+#define BURIN_UIA_E_ELEMENTNOTENABLED           ((HRESULT)0x80040200L)
+#define BURIN_UIA_E_ELEMENTNOTAVAILABLE         ((HRESULT)0x80040201L)
 
 typedef enum BurinUiaNavigateDirection {
     BURIN_UIA_NAV_PARENT           = 0,
-    BURIN_UIA_NAV_FIRST_CHILD      = 1,
-    BURIN_UIA_NAV_LAST_CHILD       = 2,
-    BURIN_UIA_NAV_NEXT_SIBLING     = 3,
-    BURIN_UIA_NAV_PREVIOUS_SIBLING = 4
+    BURIN_UIA_NAV_NEXT_SIBLING     = 1,
+    BURIN_UIA_NAV_PREVIOUS_SIBLING = 2,
+    BURIN_UIA_NAV_FIRST_CHILD      = 3,
+    BURIN_UIA_NAV_LAST_CHILD       = 4
 } BurinUiaNavigateDirection;
 
 typedef struct BurinUiaRect {
@@ -378,7 +395,11 @@ typedef struct BurinUiaRootNode {
     BurinUiaRootSubIface simple_iface;
     BurinUiaRootSubIface frag_iface;
     BurinUiaRootSubIface root_iface;
+    volatile LONG        ref_count;
     size_t               slot_index;
+    uint32_t             surface_id;
+    uint64_t             surface_epoch;
+    int                  retired;
 } BurinUiaRootNode;
 
 typedef struct BurinUiaItemSubIface {
@@ -390,18 +411,16 @@ typedef struct BurinUiaItemNode {
     BurinUiaItemSubIface simple_iface;
     BurinUiaItemSubIface frag_iface;
     BurinUiaItemSubIface invoke_iface;
+    volatile LONG        ref_count;
     size_t               slot_index;
-    size_t               item_index;
+    uint32_t             surface_id;
+    uint64_t             surface_epoch;
     uint32_t             action_id;
+    int                  retired;
 } BurinUiaItemNode;
 
-#define BURIN_WIN32_UIA_PROVIDER_POOL_CAP (BURIN_WIN32_MAX_SURFACE_ACTIONS * 4U)
-
 typedef struct BurinUiaSlotProviders {
-    int              initialized;
-    size_t           next_cursor;
-    BurinUiaRootNode root;
-    BurinUiaItemNode pool[BURIN_WIN32_UIA_PROVIDER_POOL_CAP];
+    BurinUiaRootNode *root;
     BurinUiaItemNode *active_items[BURIN_WIN32_MAX_SURFACE_ACTIONS];
 } BurinUiaSlotProviders;
 
@@ -1289,6 +1308,8 @@ int burin_win32_load_system_fonts(BurinAtlasHandle *atlas) {
     return loaded;
 }
 
+static void burin_retire_slot_uia_providers_locked(size_t slot_index);
+
 static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_msg_taskbar_created != 0 && msg == g_msg_taskbar_created) {
         if (g_tray_active && g_pfn_Shell_NotifyIconW) {
@@ -1348,12 +1369,42 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
+        case BURIN_WM_UIA_SET_FOCUS: {
+            if (slot && slot->active && !slot->pending_destroy) {
+                uint32_t aid = (uint32_t)lp;
+                if (hwnd) SetFocus(hwnd);
+                if (aid != 0U) {
+                    (void)burin_win32_focus_surface_action(slot->surface_id, aid);
+                }
+            }
+            return 0;
+        }
+
+        case BURIN_WM_UIA_INVOKE: {
+            if (slot && slot->active && !slot->pending_destroy) {
+                uint32_t aid = (uint32_t)lp;
+                if (aid != 0U) {
+                    (void)burin_win32_invoke_surface_action(
+                        slot->surface_id,
+                        aid,
+                        (uint8_t)BURIN_ACTION_SOURCE_UIA
+                    );
+                }
+            }
+            return 0;
+        }
+
         case WM_GETOBJECT: {
             if (slot && slot->active && (LONG)lp == (LONG)BURIN_UIA_ROOT_OBJECT_ID) {
                 burin_ensure_uia();
                 void *root_prov = burin_win32_get_surface_uia_root_provider(slot->surface_id);
-                if (g_pfn_UiaReturnRawElementProvider && root_prov) {
-                    return g_pfn_UiaReturnRawElementProvider(hwnd, wp, lp, root_prov);
+                if (root_prov) {
+                    LRESULT res = 0;
+                    if (g_pfn_UiaReturnRawElementProvider) {
+                        res = g_pfn_UiaReturnRawElementProvider(hwnd, wp, lp, root_prov);
+                    }
+                    ((const BurinUiaSimpleVtbl *)((BurinUiaRootSubIface *)root_prov)->lpVtbl)->Release(root_prov);
+                    if (g_pfn_UiaReturnRawElementProvider) return res;
                 }
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1548,21 +1599,33 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
             }
-            if (msg == WM_KEYDOWN && slot && slot->action_surface.count > 0U &&
+            if (msg == WM_KEYDOWN && slot && slot->keyboard_actions_enabled &&
+                slot->action_surface.count > 0U &&
                 (mods & (BURIN_MOD_CTRL | BURIN_MOD_ALT | BURIN_MOD_SUPER)) == 0)
             {
+                int consumed_action_key = 0;
                 if (wp == VK_TAB) {
                     int delta = ((mods & BURIN_MOD_SHIFT) != 0) ? -1 : 1;
                     (void)burin_win32_navigate_surface_action(slot->surface_id, delta);
+                    slot->suppress_next_char = 1;
+                    consumed_action_key = 1;
                 } else if (wp == VK_DOWN || wp == VK_RIGHT) {
                     (void)burin_win32_navigate_surface_action(slot->surface_id, 1);
+                    consumed_action_key = 1;
                 } else if (wp == VK_UP || wp == VK_LEFT) {
                     (void)burin_win32_navigate_surface_action(slot->surface_id, -1);
+                    consumed_action_key = 1;
                 } else if (wp == VK_RETURN || wp == VK_SPACE) {
                     (void)burin_win32_invoke_focused_surface_action(
                         slot->surface_id,
                         (uint8_t)BURIN_ACTION_SOURCE_KEYBOARD
                     );
+                    slot->suppress_next_char = 1;
+                    consumed_action_key = 1;
+                }
+                if (consumed_action_key) {
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
                 }
             }
             burin_forward_etch_input(surf_id, BURIN_INPUT_KEY_DOWN, mods, 0.0f, 0.0f, 0.0f, 0.0f, (uint32_t)wp, NULL, 0);
@@ -1678,6 +1741,10 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_CHAR: {
+            if (slot && slot->suppress_next_char) {
+                slot->suppress_next_char = 0;
+                return 0;
+            }
             uint16_t unit = (uint16_t)wp;
             /* Filter ASCII control characters (Ctrl+C/V/X, Backspace, Escape) while keeping BMP + surrogates */
             if ((unit < 0x20U && unit != (uint16_t)'\t' && unit != (uint16_t)'\n') || unit == 0x7FU) {
@@ -1789,18 +1856,27 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             }
                         }
                     }
-                    if (!slot->client_polls_actions &&
-                        slot->action_surface.inbox_tail < slot->action_surface.inbox_head)
-                    {
+                    if (!slot->client_polls_actions) {
                         BurinWin32ActionEvent aev;
                         int dispatched_any = 0;
-                        while (burin_win32_action_surface_poll_validated(&slot->action_surface, &aev)) {
-                            if (aev.source != (uint8_t)BURIN_ACTION_SOURCE_POINTER) {
-                                (void)burin_win32_forward_action_to_input(&aev);
-                                dispatched_any = 1;
+                        int more_remaining = 0;
+                        for (size_t step = 0U; step < BURIN_WIN32_ACTION_INBOX_CAP; ++step) {
+                            int got = 0;
+                            AcquireSRWLockExclusive(&g_uia_lock);
+                            if (slot->action_surface.inbox_tail != slot->action_surface.inbox_head) {
+                                got = burin_win32_action_surface_poll_validated(&slot->action_surface, &aev);
                             }
+                            ReleaseSRWLockExclusive(&g_uia_lock);
+                            if (!got) break;
+                            (void)burin_win32_forward_action_to_input(&aev);
+                            dispatched_any = 1;
                         }
-                        if (dispatched_any) {
+                        AcquireSRWLockExclusive(&g_uia_lock);
+                        if (slot->action_surface.inbox_tail != slot->action_surface.inbox_head) {
+                            more_remaining = 1;
+                        }
+                        ReleaseSRWLockExclusive(&g_uia_lock);
+                        if (dispatched_any || more_remaining) {
                             InvalidateRect(hwnd, NULL, FALSE);
                         }
                     }
@@ -1827,13 +1903,20 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 (void)g_pfn_UiaReturnRawElementProvider(hwnd, 0, 0, NULL);
             }
             if (slot) {
+                size_t sidx = (size_t)(slot - &g_surfaces[0]);
+                AcquireSRWLockExclusive(&g_uia_lock);
+                slot->surface_epoch = g_next_surface_epoch++;
+                burin_retire_slot_uia_providers_locked(sidx);
                 if (slot->in_frame_callback) {
                     slot->pending_destroy = 1;
                     slot->hwnd = NULL;
                     slot->active = 0;
+                    ReleaseSRWLockExclusive(&g_uia_lock);
                 } else {
-                    free(slot->bgra);
+                    uint8_t *bgra_to_free = slot->bgra;
                     memset(slot, 0, sizeof(*slot));
+                    ReleaseSRWLockExclusive(&g_uia_lock);
+                    free(bgra_to_free);
                 }
             }
             if (!g_shutting_down && burin_active_surface_count() == 0) {
@@ -1998,9 +2081,14 @@ int burin_win32_create_surface_window_ex(
     slot->acrylic_tint_abgr    = (cfg && cfg->acrylic_tint_abgr != 0) ? cfg->acrylic_tint_abgr : 0xCC16120EU;
     slot->is_focused           = 1;
     slot->using_solid_fallback = 0;
-    slot->client_polls_actions = 0;
+    slot->client_polls_actions     = 0;
+    slot->keyboard_actions_enabled = 0;
+    slot->suppress_next_char       = 0;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    slot->surface_epoch = g_next_surface_epoch++;
     memcpy(slot->title_w, title_w, sizeof(title_w));
     burin_win32_action_surface_init(&slot->action_surface, surface_id);
+    ReleaseSRWLockExclusive(&g_uia_lock);
 
     HWND hwnd = CreateWindowExW(
         ex_style,
@@ -2355,7 +2443,11 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         g_shcore_probed = FALSE;
         g_pfn_GetDpiForMonitor = NULL;
     }
-    if (g_uia_mod) {
+    if (g_pfn_UiaDisconnectAllProviders) {
+        (void)g_pfn_UiaDisconnectAllProviders();
+    }
+    if (g_uia_mod && InterlockedCompareExchange(&g_uia_live_refs, 0L, 0L) == 0L) {
+        AcquireSRWLockExclusive(&g_uia_lock);
         FreeLibrary(g_uia_mod);
         g_uia_mod = NULL;
         g_uia_probed = FALSE;
@@ -2364,6 +2456,8 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         g_pfn_UiaRaiseAutomationEvent = NULL;
         g_pfn_UiaRaiseStructureChangedEvent = NULL;
         g_pfn_UiaClientsAreListening = NULL;
+        g_pfn_UiaDisconnectAllProviders = NULL;
+        ReleaseSRWLockExclusive(&g_uia_lock);
     }
     if (g_oleaut32_mod) {
         FreeLibrary(g_oleaut32_mod);
@@ -2398,7 +2492,7 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
  * UIA COM Vtable Implementations & Surface Action Publication APIs
  * ========================================================================= */
 
-static void burin_ensure_slot_uia_providers(size_t slot_index);
+static void burin_ensure_slot_uia_providers_locked(size_t slot_index);
 
 static BSTR burin_alloc_bstr(const WCHAR *wstr) {
     burin_ensure_uia();
@@ -2406,21 +2500,32 @@ static BSTR burin_alloc_bstr(const WCHAR *wstr) {
     return g_pfn_SysAllocString(wstr);
 }
 
-static BurinWin32SurfaceSlot *burin_active_slot_at(size_t slot_index) {
+static BurinWin32SurfaceSlot *burin_active_slot_locked(size_t slot_index) {
     if (slot_index >= BURIN_WIN32_MAX_SURFACES) return NULL;
     BurinWin32SurfaceSlot *slot = &g_surfaces[slot_index];
     if (!slot->active || slot->pending_destroy) return NULL;
     return slot;
 }
 
-static const BurinWin32ActionItemSlot *burin_live_item_for_node(
+static BurinWin32SurfaceSlot *burin_live_slot_for_root_locked(const BurinUiaRootNode *root) {
+    if (!root || root->retired) return NULL;
+    BurinWin32SurfaceSlot *slot = burin_active_slot_locked(root->slot_index);
+    if (!slot || slot->surface_id != root->surface_id || slot->surface_epoch != root->surface_epoch) {
+        return NULL;
+    }
+    return slot;
+}
+
+static const BurinWin32ActionItemSlot *burin_live_item_for_node_locked(
     const BurinUiaItemNode *node,
     BurinWin32SurfaceSlot **out_slot,
     size_t                 *out_live_index
 ) {
-    if (!node) return NULL;
-    BurinWin32SurfaceSlot *slot = burin_active_slot_at(node->slot_index);
-    if (!slot || node->action_id == 0U) return NULL;
+    if (!node || node->retired || node->action_id == 0U) return NULL;
+    BurinWin32SurfaceSlot *slot = burin_active_slot_locked(node->slot_index);
+    if (!slot || slot->surface_id != node->surface_id || slot->surface_epoch != node->surface_epoch) {
+        return NULL;
+    }
     for (size_t i = 0; i < slot->action_surface.count; ++i) {
         if (slot->action_surface.items[i].action_id == node->action_id) {
             if (out_slot) *out_slot = slot;
@@ -2431,37 +2536,68 @@ static const BurinWin32ActionItemSlot *burin_live_item_for_node(
     return NULL;
 }
 
+static ULONG STDMETHODCALLTYPE burin_uia_root_addref(void *This) {
+    if (!This) return 0U;
+    BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
+    if (!root) return 0U;
+    (void)InterlockedIncrement(&g_uia_live_refs);
+    return (ULONG)InterlockedIncrement(&root->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE burin_uia_root_release(void *This) {
+    if (!This) return 0U;
+    BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
+    if (!root) return 0U;
+    (void)InterlockedDecrement(&g_uia_live_refs);
+    LONG rem = InterlockedDecrement(&root->ref_count);
+    if (rem <= 0L) {
+        free(root);
+        return 0U;
+    }
+    return (ULONG)rem;
+}
+
+static ULONG STDMETHODCALLTYPE burin_uia_item_addref(void *This) {
+    if (!This) return 0U;
+    BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
+    if (!node) return 0U;
+    (void)InterlockedIncrement(&g_uia_live_refs);
+    return (ULONG)InterlockedIncrement(&node->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE burin_uia_item_release(void *This) {
+    if (!This) return 0U;
+    BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
+    if (!node) return 0U;
+    (void)InterlockedDecrement(&g_uia_live_refs);
+    LONG rem = InterlockedDecrement(&node->ref_count);
+    if (rem <= 0L) {
+        free(node);
+        return 0U;
+    }
+    return (ULONG)rem;
+}
+
 static HRESULT STDMETHODCALLTYPE burin_uia_root_qi(void *This, REFIID riid, void **ppvObject) {
     if (!ppvObject) return E_POINTER;
     *ppvObject = NULL;
     if (!This || !riid) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
     if (!root) return E_NOINTERFACE;
+    void *iface = NULL;
     if (burin_guid_eq(riid, &BURIN_IID_IUnknown) ||
         burin_guid_eq(riid, &BURIN_IID_IRawElementProviderSimple))
     {
-        *ppvObject = &root->simple_iface;
-        return S_OK;
+        iface = &root->simple_iface;
+    } else if (burin_guid_eq(riid, &BURIN_IID_IRawElementProviderFragment)) {
+        iface = &root->frag_iface;
+    } else if (burin_guid_eq(riid, &BURIN_IID_IRawElementProviderFragmentRoot)) {
+        iface = &root->root_iface;
     }
-    if (burin_guid_eq(riid, &BURIN_IID_IRawElementProviderFragment)) {
-        *ppvObject = &root->frag_iface;
-        return S_OK;
-    }
-    if (burin_guid_eq(riid, &BURIN_IID_IRawElementProviderFragmentRoot)) {
-        *ppvObject = &root->root_iface;
-        return S_OK;
-    }
-    return E_NOINTERFACE;
-}
-
-static ULONG STDMETHODCALLTYPE burin_uia_static_addref(void *This) {
-    (void)This;
-    return 2U;
-}
-
-static ULONG STDMETHODCALLTYPE burin_uia_static_release(void *This) {
-    (void)This;
-    return 1U;
+    if (!iface) return E_NOINTERFACE;
+    burin_uia_root_addref(iface);
+    *ppvObject = iface;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE burin_uia_root_get_options(void *This, int *pRetVal) {
@@ -2485,14 +2621,24 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_get_prop(void *This, int propert
     pRetVal->vt = VT_EMPTY;
     if (!This) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = root ? burin_active_slot_at(root->slot_index) : NULL;
-    if (!slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+
+    WCHAR title_copy[128];
+    uint32_t sid = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_live_slot_for_root_locked(root);
+    if (!slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    memcpy(title_copy, slot->title_w, sizeof(title_copy));
+    sid = slot->surface_id;
+    ReleaseSRWLockExclusive(&g_uia_lock);
 
     if (propertyId == BURIN_UIA_CONTROL_TYPE_PROP_ID) {
         pRetVal->vt   = VT_I4;
         pRetVal->lVal = BURIN_UIA_PANE_CONTROL_TYPE_ID;
     } else if (propertyId == BURIN_UIA_NAME_PROP_ID) {
-        BSTR b = burin_alloc_bstr(slot->title_w[0] ? slot->title_w : L"Burin Surface");
+        BSTR b = burin_alloc_bstr(title_copy[0] ? title_copy : L"Burin Surface");
         if (b) {
             pRetVal->vt      = VT_BSTR;
             pRetVal->bstrVal = b;
@@ -2500,7 +2646,7 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_get_prop(void *This, int propert
     } else if (propertyId == BURIN_UIA_AUTOMATION_ID_PROP_ID) {
         WCHAR id_w[32];
         char id_u8[32];
-        int n = snprintf(id_u8, sizeof(id_u8), "burin.surface.%u", (unsigned)slot->surface_id);
+        int n = snprintf(id_u8, sizeof(id_u8), "burin.surface.%u", (unsigned)sid);
         if (n < 0) n = 0;
         burin_utf8_to_utf16_slice((const uint8_t *)id_u8, (size_t)n, id_w, sizeof(id_w) / sizeof(WCHAR));
         BSTR b = burin_alloc_bstr(id_w);
@@ -2523,11 +2669,17 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_get_host(void *This, void **pRet
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = root ? burin_active_slot_at(root->slot_index) : NULL;
-    if (!slot || !slot->hwnd) return S_OK;
+
+    HWND hwnd = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_live_slot_for_root_locked(root);
+    if (slot) hwnd = slot->hwnd;
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (!hwnd) return S_OK;
     burin_ensure_uia();
     if (g_pfn_UiaHostProviderFromHwnd) {
-        return g_pfn_UiaHostProviderFromHwnd(slot->hwnd, pRetVal);
+        return g_pfn_UiaHostProviderFromHwnd(hwnd, pRetVal);
     }
     return S_OK;
 }
@@ -2537,15 +2689,24 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_navigate(void *This, int directi
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = root ? burin_active_slot_at(root->slot_index) : NULL;
-    if (!slot || slot->action_surface.count == 0U) return S_OK;
 
-    if (direction == BURIN_UIA_NAV_FIRST_CHILD) {
-        if (g_uia_providers[root->slot_index].active_items[0]) *pRetVal = &g_uia_providers[root->slot_index].active_items[0]->frag_iface;
-    } else if (direction == BURIN_UIA_NAV_LAST_CHILD) {
-        size_t last = slot->action_surface.count - 1U;
-        if (g_uia_providers[root->slot_index].active_items[last]) *pRetVal = &g_uia_providers[root->slot_index].active_items[last]->frag_iface;
+    BurinUiaItemNode *target = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_live_slot_for_root_locked(root);
+    if (slot && slot->action_surface.count > 0U) {
+        if (direction == BURIN_UIA_NAV_FIRST_CHILD) {
+            target = g_uia_providers[root->slot_index].active_items[0];
+        } else if (direction == BURIN_UIA_NAV_LAST_CHILD) {
+            size_t last = slot->action_surface.count - 1U;
+            target = g_uia_providers[root->slot_index].active_items[last];
+        }
+        if (target) {
+            burin_uia_item_addref(&target->frag_iface);
+        }
     }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (target) *pRetVal = &target->frag_iface;
     return S_OK;
 }
 
@@ -2561,17 +2722,29 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_get_bounds(void *This, BurinUiaR
     memset(pRetVal, 0, sizeof(*pRetVal));
     if (!This) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = root ? burin_active_slot_at(root->slot_index) : NULL;
-    if (!slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+
+    HWND hwnd = NULL;
+    uint32_t w = 0U;
+    uint32_t h = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_live_slot_for_root_locked(root);
+    if (!slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    hwnd = slot->hwnd;
+    w = slot->width;
+    h = slot->height;
+    ReleaseSRWLockExclusive(&g_uia_lock);
 
     POINT origin = { 0, 0 };
-    if (slot->hwnd) {
-        ClientToScreen(slot->hwnd, &origin);
+    if (hwnd) {
+        ClientToScreen(hwnd, &origin);
     }
     pRetVal->left   = (double)origin.x;
     pRetVal->top    = (double)origin.y;
-    pRetVal->width  = (double)slot->width;
-    pRetVal->height = (double)slot->height;
+    pRetVal->width  = (double)w;
+    pRetVal->height = (double)h;
     return S_OK;
 }
 
@@ -2585,9 +2758,22 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_get_embedded_roots(void *This, S
 static HRESULT STDMETHODCALLTYPE burin_uia_root_set_focus(void *This) {
     if (!This) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = root ? burin_active_slot_at(root->slot_index) : NULL;
-    if (!slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
-    if (slot->hwnd) SetFocus(slot->hwnd);
+
+    HWND hwnd = NULL;
+    uint32_t sid = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_live_slot_for_root_locked(root);
+    if (!slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    hwnd = slot->hwnd;
+    sid = slot->surface_id;
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (hwnd) {
+        (void)PostMessageW(hwnd, BURIN_WM_UIA_SET_FOCUS, (WPARAM)sid, (LPARAM)0);
+    }
     return S_OK;
 }
 
@@ -2597,6 +2783,7 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_get_frag_root(void *This, void *
     if (!This) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
     if (!root) return E_INVALIDARG;
+    burin_uia_root_addref(&root->root_iface);
     *pRetVal = &root->root_iface;
     return S_OK;
 }
@@ -2605,30 +2792,53 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_from_point(void *This, double x,
     if (!pRetVal) return E_POINTER;
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
-    BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = root ? burin_active_slot_at(root->slot_index) : NULL;
-    if (!slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
-
-    POINT pt = { (LONG)x, (LONG)y };
-    if (slot->hwnd) {
-        ScreenToClient(slot->hwnd, &pt);
+    if (!(x == x && y == y && x >= -16777216.0 && x <= 16777216.0 && y >= -16777216.0 && y <= 16777216.0)) {
+        return E_INVALIDARG;
     }
-    float log_x = 0.0f;
-    float log_y = 0.0f;
-    burin_win32_client_phys_to_logical((int32_t)pt.x, (int32_t)pt.y, slot->scale, &log_x, &log_y);
+    BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
 
-    size_t i = slot->action_surface.count;
-    while (i > 0U) {
-        --i;
-        const BurinWin32ActionItemSlot *item = &slot->action_surface.items[i];
-        if (item->width > 0.0f && item->height > 0.0f &&
-            log_x >= item->x && log_x < (item->x + item->width) &&
-            log_y >= item->y && log_y < (item->y + item->height))
-        {
-            if (g_uia_providers[root->slot_index].active_items[i]) *pRetVal = &g_uia_providers[root->slot_index].active_items[i]->frag_iface;
-            return S_OK;
+    HWND hwnd = NULL;
+    double scale = 1.0;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_live_slot_for_root_locked(root);
+    if (!slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    hwnd = slot->hwnd;
+    scale = (double)burin_win32_sanitize_scale(slot->scale);
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    POINT origin = { 0, 0 };
+    if (hwnd) {
+        ClientToScreen(hwnd, &origin);
+    }
+    double log_x = (x - (double)origin.x) / scale;
+    double log_y = (y - (double)origin.y) / scale;
+
+    BurinUiaItemNode *target = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    slot = burin_live_slot_for_root_locked(root);
+    if (slot) {
+        size_t i = slot->action_surface.count;
+        while (i > 0U) {
+            --i;
+            const BurinWin32ActionItemSlot *item = &slot->action_surface.items[i];
+            if (item->width > 0.0f && item->height > 0.0f &&
+                log_x >= (double)item->x && log_x < ((double)item->x + (double)item->width) &&
+                log_y >= (double)item->y && log_y < ((double)item->y + (double)item->height))
+            {
+                target = g_uia_providers[root->slot_index].active_items[i];
+                if (target) {
+                    burin_uia_item_addref(&target->frag_iface);
+                }
+                break;
+            }
         }
     }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (target) *pRetVal = &target->frag_iface;
     return S_OK;
 }
 
@@ -2637,17 +2847,26 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_get_focus(void *This, void **pRe
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
     BurinUiaRootNode *root = ((BurinUiaRootSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = root ? burin_active_slot_at(root->slot_index) : NULL;
-    if (!slot || slot->action_surface.focused_action_id == 0U) return S_OK;
 
-    for (size_t i = 0; i < slot->action_surface.count; ++i) {
-        if (slot->action_surface.items[i].action_id == slot->action_surface.focused_action_id &&
-            slot->action_surface.items[i].enabled)
-        {
-            if (g_uia_providers[root->slot_index].active_items[i]) *pRetVal = &g_uia_providers[root->slot_index].active_items[i]->frag_iface;
-            return S_OK;
+    BurinUiaItemNode *target = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_live_slot_for_root_locked(root);
+    if (slot && slot->is_focused && slot->action_surface.focused_action_id != 0U) {
+        for (size_t i = 0; i < slot->action_surface.count; ++i) {
+            if (slot->action_surface.items[i].action_id == slot->action_surface.focused_action_id &&
+                slot->action_surface.items[i].enabled)
+            {
+                target = g_uia_providers[root->slot_index].active_items[i];
+                if (target) {
+                    burin_uia_item_addref(&target->frag_iface);
+                }
+                break;
+            }
         }
     }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (target) *pRetVal = &target->frag_iface;
     return S_OK;
 }
 
@@ -2658,21 +2877,20 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_qi(void *This, REFIID riid, void
     if (!This || !riid) return E_INVALIDARG;
     BurinUiaItemNode *item = ((BurinUiaItemSubIface *)This)->owner;
     if (!item) return E_NOINTERFACE;
+    void *iface = NULL;
     if (burin_guid_eq(riid, &BURIN_IID_IUnknown) ||
         burin_guid_eq(riid, &BURIN_IID_IRawElementProviderSimple))
     {
-        *ppvObject = &item->simple_iface;
-        return S_OK;
+        iface = &item->simple_iface;
+    } else if (burin_guid_eq(riid, &BURIN_IID_IRawElementProviderFragment)) {
+        iface = &item->frag_iface;
+    } else if (burin_guid_eq(riid, &BURIN_IID_IInvokeProvider)) {
+        iface = &item->invoke_iface;
     }
-    if (burin_guid_eq(riid, &BURIN_IID_IRawElementProviderFragment)) {
-        *ppvObject = &item->frag_iface;
-        return S_OK;
-    }
-    if (burin_guid_eq(riid, &BURIN_IID_IInvokeProvider)) {
-        *ppvObject = &item->invoke_iface;
-        return S_OK;
-    }
-    return E_NOINTERFACE;
+    if (!iface) return E_NOINTERFACE;
+    burin_uia_item_addref(iface);
+    *ppvObject = iface;
+    return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE burin_uia_item_get_options(void *This, int *pRetVal) {
@@ -2687,12 +2905,18 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_pattern(void *This, int patt
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
-    if (!burin_live_item_for_node(node, NULL, NULL)) {
+
+    AcquireSRWLockExclusive(&g_uia_lock);
+    const BurinWin32ActionItemSlot *item = burin_live_item_for_node_locked(node, NULL, NULL);
+    if (!item) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
         return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
     }
     if (patternId == BURIN_UIA_INVOKE_PATTERN_ID) {
+        burin_uia_item_addref(&node->invoke_iface);
         *pRetVal = &node->invoke_iface;
     }
+    ReleaseSRWLockExclusive(&g_uia_lock);
     return S_OK;
 }
 
@@ -2702,9 +2926,21 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_prop(void *This, int propert
     pRetVal->vt = VT_EMPTY;
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
+
+    BurinWin32ActionItemSlot item_copy;
+    int surface_focused = 0;
+    uint32_t focused_id = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = NULL;
-    const BurinWin32ActionItemSlot *item = burin_live_item_for_node(node, &slot, NULL);
-    if (!item || !slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    const BurinWin32ActionItemSlot *item = burin_live_item_for_node_locked(node, &slot, NULL);
+    if (!item || !slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    item_copy = *item;
+    surface_focused = slot->is_focused;
+    focused_id = slot->action_surface.focused_action_id;
+    ReleaseSRWLockExclusive(&g_uia_lock);
 
     if (propertyId == BURIN_UIA_CONTROL_TYPE_PROP_ID) {
         pRetVal->vt   = VT_I4;
@@ -2712,8 +2948,8 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_prop(void *This, int propert
     } else if (propertyId == BURIN_UIA_NAME_PROP_ID) {
         WCHAR label_w[64];
         burin_utf8_to_utf16_slice(
-            (const uint8_t *)item->label_utf8,
-            (size_t)item->label_len,
+            (const uint8_t *)item_copy.label_utf8,
+            (size_t)item_copy.label_len,
             label_w,
             sizeof(label_w) / sizeof(WCHAR)
         );
@@ -2725,7 +2961,7 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_prop(void *This, int propert
     } else if (propertyId == BURIN_UIA_AUTOMATION_ID_PROP_ID) {
         char id_u8[32];
         WCHAR id_w[32];
-        int n = snprintf(id_u8, sizeof(id_u8), "%u", (unsigned)item->action_id);
+        int n = snprintf(id_u8, sizeof(id_u8), "%u", (unsigned)item_copy.action_id);
         if (n < 0) n = 0;
         burin_utf8_to_utf16_slice((const uint8_t *)id_u8, (size_t)n, id_w, sizeof(id_w) / sizeof(WCHAR));
         BSTR b = burin_alloc_bstr(id_w);
@@ -2737,9 +2973,9 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_prop(void *This, int propert
                propertyId == BURIN_UIA_IS_KEYBOARD_FOCUSABLE_PROP_ID)
     {
         pRetVal->vt      = VT_BOOL;
-        pRetVal->boolVal = item->enabled ? VARIANT_TRUE : VARIANT_FALSE;
+        pRetVal->boolVal = item_copy.enabled ? VARIANT_TRUE : VARIANT_FALSE;
     } else if (propertyId == BURIN_UIA_HAS_KEYBOARD_FOCUS_PROP_ID) {
-        int focused = (item->enabled && slot->action_surface.focused_action_id == item->action_id) ? 1 : 0;
+        int focused = (surface_focused && item_copy.enabled && focused_id == item_copy.action_id) ? 1 : 0;
         pRetVal->vt      = VT_BOOL;
         pRetVal->boolVal = focused ? VARIANT_TRUE : VARIANT_FALSE;
     } else if (propertyId == BURIN_UIA_IS_CONTROL_ELEMENT_PROP_ID ||
@@ -2763,22 +2999,43 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_navigate(void *This, int directi
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
+
+    void *result_iface = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = NULL;
     size_t live_idx = 0U;
-    const BurinWin32ActionItemSlot *item = burin_live_item_for_node(node, &slot, &live_idx);
-    if (!item || !slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
-
+    const BurinWin32ActionItemSlot *item = burin_live_item_for_node_locked(node, &slot, &live_idx);
+    if (!item || !slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    BurinUiaSlotProviders *sp = &g_uia_providers[node->slot_index];
     if (direction == BURIN_UIA_NAV_PARENT) {
-        *pRetVal = &g_uia_providers[node->slot_index].root.frag_iface;
+        BurinUiaRootNode *r = sp->root;
+        if (r && !r->retired) {
+            burin_uia_root_addref(&r->frag_iface);
+            result_iface = &r->frag_iface;
+        }
     } else if (direction == BURIN_UIA_NAV_NEXT_SIBLING) {
         if (live_idx + 1U < slot->action_surface.count) {
-            if (g_uia_providers[node->slot_index].active_items[live_idx + 1U]) *pRetVal = &g_uia_providers[node->slot_index].active_items[live_idx + 1U]->frag_iface;
+            BurinUiaItemNode *sib = sp->active_items[live_idx + 1U];
+            if (sib && !sib->retired) {
+                burin_uia_item_addref(&sib->frag_iface);
+                result_iface = &sib->frag_iface;
+            }
         }
     } else if (direction == BURIN_UIA_NAV_PREVIOUS_SIBLING) {
         if (live_idx > 0U) {
-            if (g_uia_providers[node->slot_index].active_items[live_idx - 1U]) *pRetVal = &g_uia_providers[node->slot_index].active_items[live_idx - 1U]->frag_iface;
+            BurinUiaItemNode *sib = sp->active_items[live_idx - 1U];
+            if (sib && !sib->retired) {
+                burin_uia_item_addref(&sib->frag_iface);
+                result_iface = &sib->frag_iface;
+            }
         }
     }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    *pRetVal = result_iface;
     return S_OK;
 }
 
@@ -2787,9 +3044,19 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_runtime_id(void *This, SAFEA
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
+
+    uint32_t sid = 0U;
+    uint32_t aid = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = NULL;
-    const BurinWin32ActionItemSlot *item = burin_live_item_for_node(node, &slot, NULL);
-    if (!item || !slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    const BurinWin32ActionItemSlot *item = burin_live_item_for_node_locked(node, &slot, NULL);
+    if (!item || !slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    sid = slot->surface_id;
+    aid = item->action_id;
+    ReleaseSRWLockExclusive(&g_uia_lock);
 
     burin_ensure_uia();
     if (!g_pfn_SafeArrayCreateVector || !g_pfn_SafeArrayPutElement) return S_OK;
@@ -2797,8 +3064,8 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_runtime_id(void *This, SAFEA
     if (!psa) return S_OK;
     int ids[3] = {
         BURIN_UIA_APPEND_RUNTIME_ID,
-        (int)slot->surface_id,
-        (int)item->action_id
+        (int)sid,
+        (int)aid
     };
     for (LONG i = 0; i < 3; ++i) {
         (void)g_pfn_SafeArrayPutElement(psa, &i, &ids[i]);
@@ -2812,31 +3079,58 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_bounds(void *This, BurinUiaR
     memset(pRetVal, 0, sizeof(*pRetVal));
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
+
+    HWND hwnd = NULL;
+    double sc = 1.0;
+    float ix = 0.0f, iy = 0.0f, iw = 0.0f, ih = 0.0f;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = NULL;
-    const BurinWin32ActionItemSlot *item = burin_live_item_for_node(node, &slot, NULL);
-    if (!item || !slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    const BurinWin32ActionItemSlot *item = burin_live_item_for_node_locked(node, &slot, NULL);
+    if (!item || !slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    hwnd = slot->hwnd;
+    sc = (double)burin_win32_sanitize_scale(slot->scale);
+    ix = item->x; iy = item->y; iw = item->width; ih = item->height;
+    ReleaseSRWLockExclusive(&g_uia_lock);
 
     POINT origin = { 0, 0 };
-    if (slot->hwnd) {
-        ClientToScreen(slot->hwnd, &origin);
+    if (hwnd) {
+        ClientToScreen(hwnd, &origin);
     }
-    double sc = (double)burin_win32_sanitize_scale(slot->scale);
-    pRetVal->left   = (double)origin.x + (double)item->x * sc;
-    pRetVal->top    = (double)origin.y + (double)item->y * sc;
-    pRetVal->width  = (double)item->width * sc;
-    pRetVal->height = (double)item->height * sc;
+    pRetVal->left   = (double)origin.x + (double)ix * sc;
+    pRetVal->top    = (double)origin.y + (double)iy * sc;
+    pRetVal->width  = (double)iw * sc;
+    pRetVal->height = (double)ih * sc;
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE burin_uia_item_set_focus(void *This) {
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
+
+    HWND hwnd = NULL;
+    uint32_t sid = 0U;
+    uint32_t aid = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = NULL;
-    const BurinWin32ActionItemSlot *item = burin_live_item_for_node(node, &slot, NULL);
-    if (!item || !slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
-    if (!item->enabled) return BURIN_UIA_E_ELEMENTNOTENABLED;
-    if (!burin_win32_focus_surface_action(slot->surface_id, item->action_id)) {
+    const BurinWin32ActionItemSlot *item = burin_live_item_for_node_locked(node, &slot, NULL);
+    if (!item || !slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    if (!item->enabled) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
         return BURIN_UIA_E_ELEMENTNOTENABLED;
+    }
+    hwnd = slot->hwnd;
+    sid = slot->surface_id;
+    aid = item->action_id;
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (hwnd) {
+        (void)PostMessageW(hwnd, BURIN_WM_UIA_SET_FOCUS, (WPARAM)sid, (LPARAM)aid);
     }
     return S_OK;
 }
@@ -2846,24 +3140,53 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_get_frag_root(void *This, void *
     *pRetVal = NULL;
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
-    if (!node || node->slot_index >= BURIN_WIN32_MAX_SURFACES) return E_INVALIDARG;
-    *pRetVal = &g_uia_providers[node->slot_index].root.root_iface;
+
+    BurinUiaRootNode *r = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = NULL;
+    if (burin_live_item_for_node_locked(node, &slot, NULL) && slot) {
+        r = g_uia_providers[node->slot_index].root;
+        if (r && !r->retired) {
+            burin_uia_root_addref(&r->root_iface);
+        } else {
+            r = NULL;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (!r) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    *pRetVal = &r->root_iface;
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE burin_uia_item_invoke(void *This) {
     if (!This) return E_INVALIDARG;
     BurinUiaItemNode *node = ((BurinUiaItemSubIface *)This)->owner;
-    BurinWin32SurfaceSlot *slot = NULL;
-    const BurinWin32ActionItemSlot *item = burin_live_item_for_node(node, &slot, NULL);
-    if (!item || !slot) return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
-    if (!item->enabled) return BURIN_UIA_E_ELEMENTNOTENABLED;
 
-    if (!burin_win32_invoke_surface_action(
-            slot->surface_id,
-            item->action_id,
-            (uint8_t)BURIN_ACTION_SOURCE_UIA))
-    {
+    HWND hwnd = NULL;
+    uint32_t sid = 0U;
+    uint32_t aid = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = NULL;
+    const BurinWin32ActionItemSlot *item = burin_live_item_for_node_locked(node, &slot, NULL);
+    if (!item || !slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
+    }
+    if (!item->enabled) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return BURIN_UIA_E_ELEMENTNOTENABLED;
+    }
+    hwnd = slot->hwnd;
+    sid = slot->surface_id;
+    aid = item->action_id;
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (hwnd) {
+        (void)PostMessageW(hwnd, BURIN_WM_UIA_INVOKE, (WPARAM)sid, (LPARAM)aid);
+        return S_OK;
+    }
+    if (!burin_win32_invoke_surface_action(sid, aid, (uint8_t)BURIN_ACTION_SOURCE_UIA)) {
         return BURIN_UIA_E_ELEMENTNOTENABLED;
     }
     return S_OK;
@@ -2871,8 +3194,8 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_invoke(void *This) {
 
 static const BurinUiaSimpleVtbl g_uia_root_simple_vtbl = {
     burin_uia_root_qi,
-    burin_uia_static_addref,
-    burin_uia_static_release,
+    burin_uia_root_addref,
+    burin_uia_root_release,
     burin_uia_root_get_options,
     burin_uia_root_get_pattern,
     burin_uia_root_get_prop,
@@ -2881,8 +3204,8 @@ static const BurinUiaSimpleVtbl g_uia_root_simple_vtbl = {
 
 static const BurinUiaFragmentVtbl g_uia_root_frag_vtbl = {
     burin_uia_root_qi,
-    burin_uia_static_addref,
-    burin_uia_static_release,
+    burin_uia_root_addref,
+    burin_uia_root_release,
     burin_uia_root_navigate,
     burin_uia_root_get_runtime_id,
     burin_uia_root_get_bounds,
@@ -2893,16 +3216,16 @@ static const BurinUiaFragmentVtbl g_uia_root_frag_vtbl = {
 
 static const BurinUiaFragmentRootVtbl g_uia_root_frag_root_vtbl = {
     burin_uia_root_qi,
-    burin_uia_static_addref,
-    burin_uia_static_release,
+    burin_uia_root_addref,
+    burin_uia_root_release,
     burin_uia_root_from_point,
     burin_uia_root_get_focus
 };
 
 static const BurinUiaSimpleVtbl g_uia_item_simple_vtbl = {
     burin_uia_item_qi,
-    burin_uia_static_addref,
-    burin_uia_static_release,
+    burin_uia_item_addref,
+    burin_uia_item_release,
     burin_uia_item_get_options,
     burin_uia_item_get_pattern,
     burin_uia_item_get_prop,
@@ -2911,8 +3234,8 @@ static const BurinUiaSimpleVtbl g_uia_item_simple_vtbl = {
 
 static const BurinUiaFragmentVtbl g_uia_item_frag_vtbl = {
     burin_uia_item_qi,
-    burin_uia_static_addref,
-    burin_uia_static_release,
+    burin_uia_item_addref,
+    burin_uia_item_release,
     burin_uia_item_navigate,
     burin_uia_item_get_runtime_id,
     burin_uia_item_get_bounds,
@@ -2923,88 +3246,108 @@ static const BurinUiaFragmentVtbl g_uia_item_frag_vtbl = {
 
 static const BurinUiaInvokeVtbl g_uia_item_invoke_vtbl = {
     burin_uia_item_qi,
-    burin_uia_static_addref,
-    burin_uia_static_release,
+    burin_uia_item_addref,
+    burin_uia_item_release,
     burin_uia_item_invoke
 };
 
-static void burin_ensure_slot_uia_providers(size_t slot_index) {
+static void burin_retire_slot_uia_providers_locked(size_t slot_index) {
     if (slot_index >= BURIN_WIN32_MAX_SURFACES) return;
     BurinUiaSlotProviders *sp = &g_uia_providers[slot_index];
-    if (!sp->initialized) {
-        sp->root.simple_iface.lpVtbl = &g_uia_root_simple_vtbl;
-        sp->root.simple_iface.owner  = &sp->root;
-        sp->root.frag_iface.lpVtbl   = &g_uia_root_frag_vtbl;
-        sp->root.frag_iface.owner    = &sp->root;
-        sp->root.root_iface.lpVtbl   = &g_uia_root_frag_root_vtbl;
-        sp->root.root_iface.owner    = &sp->root;
-        sp->root.slot_index          = slot_index;
-        sp->next_cursor              = 0U;
-
-        for (size_t i = 0; i < BURIN_WIN32_UIA_PROVIDER_POOL_CAP; ++i) {
-            sp->pool[i].simple_iface.lpVtbl = &g_uia_item_simple_vtbl;
-            sp->pool[i].simple_iface.owner  = &sp->pool[i];
-            sp->pool[i].frag_iface.lpVtbl   = &g_uia_item_frag_vtbl;
-            sp->pool[i].frag_iface.owner    = &sp->pool[i];
-            sp->pool[i].invoke_iface.lpVtbl = &g_uia_item_invoke_vtbl;
-            sp->pool[i].invoke_iface.owner  = &sp->pool[i];
-            sp->pool[i].slot_index          = slot_index;
-            sp->pool[i].item_index          = i;
-            sp->pool[i].action_id           = 0U;
-        }
-        for (size_t i = 0; i < BURIN_WIN32_MAX_SURFACE_ACTIONS; ++i) {
-            sp->active_items[i] = NULL;
-        }
-        sp->initialized = 1;
+    if (sp->root) {
+        BurinUiaRootNode *r = sp->root;
+        sp->root = NULL;
+        r->retired = 1;
+        burin_uia_root_release(&r->simple_iface);
     }
-
-    BurinWin32SurfaceSlot *slot = &g_surfaces[slot_index];
-    /* 1. Retire any pool node whose action_id is no longer in slot->action_surface.items */
-    for (size_t p = 0; p < BURIN_WIN32_UIA_PROVIDER_POOL_CAP; ++p) {
-        uint32_t paid = sp->pool[p].action_id;
-        if (paid == 0U) continue;
-        int still_live = 0;
-        if (slot->active && !slot->pending_destroy) {
-            for (size_t i = 0; i < slot->action_surface.count; ++i) {
-                if (slot->action_surface.items[i].action_id == paid) {
-                    still_live = 1;
-                    break;
-                }
-            }
-        }
-        if (!still_live) {
-            sp->pool[p].action_id = 0U;
-        }
-    }
-
-    /* 2. Bind each live action to its existing pool node (preserving COM identity across repaints)
-     *    or allocate a fresh pool node from next_cursor. */
     for (size_t i = 0; i < BURIN_WIN32_MAX_SURFACE_ACTIONS; ++i) {
+        BurinUiaItemNode *n = sp->active_items[i];
+        if (n) {
+            sp->active_items[i] = NULL;
+            n->retired = 1;
+            burin_uia_item_release(&n->simple_iface);
+        }
+    }
+}
+
+static void burin_ensure_slot_uia_providers_locked(size_t slot_index) {
+    if (slot_index >= BURIN_WIN32_MAX_SURFACES) return;
+    BurinUiaSlotProviders *sp = &g_uia_providers[slot_index];
+    BurinWin32SurfaceSlot *slot = &g_surfaces[slot_index];
+
+    if (!slot->active || slot->pending_destroy) {
+        burin_retire_slot_uia_providers_locked(slot_index);
+        return;
+    }
+
+    if (!sp->root || sp->root->surface_epoch != slot->surface_epoch || sp->root->surface_id != slot->surface_id) {
+        burin_retire_slot_uia_providers_locked(slot_index);
+        BurinUiaRootNode *r = (BurinUiaRootNode *)calloc(1U, sizeof(BurinUiaRootNode));
+        if (r) {
+            r->simple_iface.lpVtbl = &g_uia_root_simple_vtbl;
+            r->simple_iface.owner  = r;
+            r->frag_iface.lpVtbl   = &g_uia_root_frag_vtbl;
+            r->frag_iface.owner    = r;
+            r->root_iface.lpVtbl   = &g_uia_root_frag_root_vtbl;
+            r->root_iface.owner    = r;
+            r->ref_count           = 1L;
+            r->slot_index          = slot_index;
+            r->surface_id          = slot->surface_id;
+            r->surface_epoch       = slot->surface_epoch;
+            r->retired             = 0;
+            (void)InterlockedIncrement(&g_uia_live_refs);
+            sp->root = r;
+        }
+    }
+
+    BurinUiaItemNode *prev_items[BURIN_WIN32_MAX_SURFACE_ACTIONS];
+    int reused[BURIN_WIN32_MAX_SURFACE_ACTIONS];
+    for (size_t i = 0; i < BURIN_WIN32_MAX_SURFACE_ACTIONS; ++i) {
+        prev_items[i] = sp->active_items[i];
+        reused[i] = 0;
         sp->active_items[i] = NULL;
     }
-    if (!slot->active || slot->pending_destroy) return;
 
     for (size_t i = 0; i < slot->action_surface.count; ++i) {
         uint32_t aid = slot->action_surface.items[i].action_id;
         BurinUiaItemNode *bound = NULL;
-        for (size_t p = 0; p < BURIN_WIN32_UIA_PROVIDER_POOL_CAP; ++p) {
-            if (sp->pool[p].action_id == aid) {
-                bound = &sp->pool[p];
+        for (size_t j = 0; j < BURIN_WIN32_MAX_SURFACE_ACTIONS; ++j) {
+            if (prev_items[j] && !reused[j] &&
+                prev_items[j]->action_id == aid &&
+                prev_items[j]->surface_epoch == slot->surface_epoch)
+            {
+                bound = prev_items[j];
+                reused[j] = 1;
                 break;
             }
         }
         if (!bound) {
-            for (size_t step = 0; step < BURIN_WIN32_UIA_PROVIDER_POOL_CAP; ++step) {
-                size_t idx = (sp->next_cursor + step) % BURIN_WIN32_UIA_PROVIDER_POOL_CAP;
-                if (sp->pool[idx].action_id == 0U) {
-                    sp->pool[idx].action_id = aid;
-                    bound = &sp->pool[idx];
-                    sp->next_cursor = (idx + 1U) % BURIN_WIN32_UIA_PROVIDER_POOL_CAP;
-                    break;
-                }
+            BurinUiaItemNode *n = (BurinUiaItemNode *)calloc(1U, sizeof(BurinUiaItemNode));
+            if (n) {
+                n->simple_iface.lpVtbl = &g_uia_item_simple_vtbl;
+                n->simple_iface.owner  = n;
+                n->frag_iface.lpVtbl   = &g_uia_item_frag_vtbl;
+                n->frag_iface.owner    = n;
+                n->invoke_iface.lpVtbl = &g_uia_item_invoke_vtbl;
+                n->invoke_iface.owner  = n;
+                n->ref_count           = 1L;
+                n->slot_index          = slot_index;
+                n->surface_id          = slot->surface_id;
+                n->surface_epoch       = slot->surface_epoch;
+                n->action_id           = aid;
+                n->retired             = 0;
+                (void)InterlockedIncrement(&g_uia_live_refs);
+                bound = n;
             }
         }
         sp->active_items[i] = bound;
+    }
+
+    for (size_t j = 0; j < BURIN_WIN32_MAX_SURFACE_ACTIONS; ++j) {
+        if (prev_items[j] && !reused[j]) {
+            prev_items[j]->retired = 1;
+            burin_uia_item_release(&prev_items[j]->simple_iface);
+        }
     }
 }
 
@@ -3012,22 +3355,30 @@ static size_t burin_slot_index_of(const BurinWin32SurfaceSlot *slot) {
     return (size_t)(slot - &g_surfaces[0]);
 }
 
-static void burin_raise_uia_focus_if_listening(BurinWin32SurfaceSlot *slot) {
-    if (!slot || slot->action_surface.focused_action_id == 0U) return;
-    size_t sidx = burin_slot_index_of(slot);
-    burin_ensure_slot_uia_providers(sidx);
-    if (g_pfn_UiaClientsAreListening && g_pfn_UiaClientsAreListening() && g_pfn_UiaRaiseAutomationEvent) {
+static void burin_raise_uia_focus_if_listening(uint32_t surface_id) {
+    BurinUiaItemNode *focus_node = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
+    if (slot && slot->is_focused && slot->action_surface.focused_action_id != 0U) {
+        size_t sidx = burin_slot_index_of(slot);
+        burin_ensure_slot_uia_providers_locked(sidx);
         for (size_t i = 0; i < slot->action_surface.count; ++i) {
             if (slot->action_surface.items[i].action_id == slot->action_surface.focused_action_id &&
                 slot->action_surface.items[i].enabled)
             {
-                (void)g_pfn_UiaRaiseAutomationEvent(
-                    &g_uia_providers[sidx].active_items[i]->simple_iface,
-                    BURIN_UIA_FOCUS_CHANGED_EVENT_ID
-                );
+                focus_node = g_uia_providers[sidx].active_items[i];
+                if (focus_node) burin_uia_item_addref(&focus_node->simple_iface);
                 break;
             }
         }
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (focus_node) {
+        if (g_pfn_UiaClientsAreListening && g_pfn_UiaClientsAreListening() && g_pfn_UiaRaiseAutomationEvent) {
+            (void)g_pfn_UiaRaiseAutomationEvent(&focus_node->simple_iface, BURIN_UIA_FOCUS_CHANGED_EVENT_ID);
+        }
+        burin_uia_item_release(&focus_node->simple_iface);
     }
 }
 
@@ -3036,131 +3387,197 @@ int burin_win32_publish_surface_actions(
     const BurinWin32ActionDesc *actions,
     size_t                      action_count
 ) {
+    int structure_changed = 0;
+    int focus_changed = 0;
+    BurinUiaRootNode *root_ref = NULL;
+
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return 0;
+    if (!slot) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return 0;
+    }
     uint32_t prev_focus = slot->action_surface.focused_action_id;
     slot->action_surface.surface_id = surface_id;
     if (!burin_win32_action_surface_publish(&slot->action_surface, actions, action_count)) {
+        ReleaseSRWLockExclusive(&g_uia_lock);
         return 0;
     }
     size_t sidx = burin_slot_index_of(slot);
-    burin_ensure_slot_uia_providers(sidx);
-
-    if (slot->action_surface.structure_changed &&
-        g_pfn_UiaClientsAreListening && g_pfn_UiaClientsAreListening() &&
-        g_pfn_UiaRaiseStructureChangedEvent)
-    {
-        int rt[2] = { BURIN_UIA_APPEND_RUNTIME_ID, (int)surface_id };
-        (void)g_pfn_UiaRaiseStructureChangedEvent(
-            &g_uia_providers[sidx].root.simple_iface,
-            BURIN_UIA_STRUCTURE_CHILDREN_REORDERED,
-            rt,
-            2
-        );
+    burin_ensure_slot_uia_providers_locked(sidx);
+    structure_changed = slot->action_surface.structure_changed;
+    focus_changed = (slot->is_focused && slot->action_surface.focused_action_id != prev_focus) ? 1 : 0;
+    if (structure_changed && g_uia_providers[sidx].root) {
+        root_ref = g_uia_providers[sidx].root;
+        burin_uia_root_addref(&root_ref->simple_iface);
     }
-    if (slot->action_surface.focused_action_id != prev_focus) {
-        burin_raise_uia_focus_if_listening(slot);
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (root_ref) {
+        if (g_pfn_UiaClientsAreListening && g_pfn_UiaClientsAreListening() &&
+            g_pfn_UiaRaiseStructureChangedEvent)
+        {
+            int rt[2] = { BURIN_UIA_APPEND_RUNTIME_ID, (int)surface_id };
+            (void)g_pfn_UiaRaiseStructureChangedEvent(
+                &root_ref->simple_iface,
+                BURIN_UIA_STRUCTURE_CHILDREN_INVALIDATED,
+                rt,
+                2
+            );
+        }
+        burin_uia_root_release(&root_ref->simple_iface);
+    }
+    if (focus_changed) {
+        burin_raise_uia_focus_if_listening(surface_id);
     }
     return 1;
 }
 
 uint32_t burin_win32_get_focused_surface_action(uint32_t surface_id) {
+    uint32_t focused = 0U;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return 0U;
-    return slot->action_surface.focused_action_id;
+    if (slot) focused = slot->action_surface.focused_action_id;
+    ReleaseSRWLockExclusive(&g_uia_lock);
+    return focused;
 }
 
 uint64_t burin_win32_get_surface_action_generation(uint32_t surface_id) {
+    uint64_t gen = 0ULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return 0ULL;
-    return slot->action_surface.generation;
+    if (slot) gen = slot->action_surface.generation;
+    ReleaseSRWLockExclusive(&g_uia_lock);
+    return gen;
 }
 
 uint32_t burin_win32_navigate_surface_action(uint32_t surface_id, int delta) {
+    uint32_t next_id = 0U;
+    int changed = 0;
+    HWND hwnd = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return 0U;
-    uint32_t prev = slot->action_surface.focused_action_id;
-    uint32_t next_id = burin_win32_action_surface_navigate(&slot->action_surface, delta);
-    if (next_id != prev) {
-        burin_raise_uia_focus_if_listening(slot);
-        if (slot->hwnd) InvalidateRect(slot->hwnd, NULL, FALSE);
+    if (slot) {
+        uint32_t prev = slot->action_surface.focused_action_id;
+        next_id = burin_win32_action_surface_navigate(&slot->action_surface, delta);
+        changed = (next_id != prev) ? 1 : 0;
+        hwnd = slot->hwnd;
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (changed) {
+        burin_raise_uia_focus_if_listening(surface_id);
+        if (hwnd) InvalidateRect(hwnd, NULL, FALSE);
     }
     return next_id;
 }
 
 int burin_win32_focus_surface_action(uint32_t surface_id, uint32_t action_id) {
+    int ok = 0;
+    int changed = 0;
+    HWND hwnd = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return 0;
-    uint32_t prev = slot->action_surface.focused_action_id;
-    if (!burin_win32_action_surface_focus_by_id(&slot->action_surface, action_id)) {
-        return 0;
+    if (slot) {
+        uint32_t prev = slot->action_surface.focused_action_id;
+        ok = burin_win32_action_surface_focus_by_id(&slot->action_surface, action_id);
+        changed = (ok && action_id != prev) ? 1 : 0;
+        hwnd = slot->hwnd;
     }
-    if (action_id != prev) {
-        burin_raise_uia_focus_if_listening(slot);
-        if (slot->hwnd) InvalidateRect(slot->hwnd, NULL, FALSE);
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (changed) {
+        burin_raise_uia_focus_if_listening(surface_id);
+        if (hwnd) InvalidateRect(hwnd, NULL, FALSE);
     }
-    return 1;
+    return ok;
 }
 
 int burin_win32_invoke_surface_action(uint32_t surface_id, uint32_t action_id, uint8_t source) {
+    int ok = 0;
+    HWND hwnd = NULL;
+    BurinUiaItemNode *inv_node = NULL;
+
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return 0;
-    if (!burin_win32_action_surface_invoke_by_id(&slot->action_surface, action_id, source)) {
-        return 0;
-    }
-    size_t sidx = burin_slot_index_of(slot);
-    burin_ensure_slot_uia_providers(sidx);
-    if (g_pfn_UiaClientsAreListening && g_pfn_UiaClientsAreListening() && g_pfn_UiaRaiseAutomationEvent) {
+    if (slot && burin_win32_action_surface_invoke_by_id(&slot->action_surface, action_id, source)) {
+        ok = 1;
+        hwnd = slot->hwnd;
+        size_t sidx = burin_slot_index_of(slot);
+        burin_ensure_slot_uia_providers_locked(sidx);
         for (size_t i = 0; i < slot->action_surface.count; ++i) {
             if (slot->action_surface.items[i].action_id == action_id) {
-                (void)g_pfn_UiaRaiseAutomationEvent(
-                    &g_uia_providers[sidx].active_items[i]->simple_iface,
-                    BURIN_UIA_INVOKE_INVOKED_EVENT_ID
-                );
+                inv_node = g_uia_providers[sidx].active_items[i];
+                if (inv_node) burin_uia_item_addref(&inv_node->simple_iface);
                 break;
             }
         }
     }
-    if (slot->hwnd) {
-        (void)PostMessageW(slot->hwnd, BURIN_WM_ACTION_WAKE, (WPARAM)surface_id, (LPARAM)action_id);
-        InvalidateRect(slot->hwnd, NULL, FALSE);
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (!ok) return 0;
+    if (inv_node) {
+        if (g_pfn_UiaClientsAreListening && g_pfn_UiaClientsAreListening() && g_pfn_UiaRaiseAutomationEvent) {
+            (void)g_pfn_UiaRaiseAutomationEvent(&inv_node->simple_iface, BURIN_UIA_INVOKE_INVOKED_EVENT_ID);
+        }
+        burin_uia_item_release(&inv_node->simple_iface);
+    }
+    if (hwnd) {
+        (void)PostMessageW(hwnd, BURIN_WM_ACTION_WAKE, (WPARAM)surface_id, (LPARAM)action_id);
+        InvalidateRect(hwnd, NULL, FALSE);
     }
     return 1;
 }
 
 int burin_win32_invoke_focused_surface_action(uint32_t surface_id, uint8_t source) {
-    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot || slot->action_surface.focused_action_id == 0U) return 0;
-    return burin_win32_invoke_surface_action(
-        surface_id,
-        slot->action_surface.focused_action_id,
-        source
-    );
+    uint32_t focused = burin_win32_get_focused_surface_action(surface_id);
+    if (focused == 0U) return 0;
+    return burin_win32_invoke_surface_action(surface_id, focused, source);
 }
 
 int burin_win32_invoke_surface_action_at_point(uint32_t surface_id, float logical_x, float logical_y) {
+    int ok = 0;
+    HWND hwnd = NULL;
+    uint32_t aid = 0U;
+
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return 0;
-    if (!burin_win32_action_surface_invoke_at_point(&slot->action_surface, logical_x, logical_y)) {
-        return 0;
+    if (slot && burin_win32_action_surface_invoke_at_point(&slot->action_surface, logical_x, logical_y)) {
+        ok = 1;
+        hwnd = slot->hwnd;
+        aid = slot->action_surface.focused_action_id;
     }
-    if (slot->hwnd) {
-        (void)PostMessageW(
-            slot->hwnd,
-            BURIN_WM_ACTION_WAKE,
-            (WPARAM)surface_id,
-            (LPARAM)slot->action_surface.focused_action_id
-        );
-        InvalidateRect(slot->hwnd, NULL, FALSE);
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (!ok) return 0;
+    if (hwnd) {
+        (void)PostMessageW(hwnd, BURIN_WM_ACTION_WAKE, (WPARAM)surface_id, (LPARAM)aid);
+        InvalidateRect(hwnd, NULL, FALSE);
     }
     return 1;
 }
 
-int burin_win32_poll_surface_action(uint32_t surface_id, BurinWin32ActionEvent *out_event) {
+void burin_win32_set_surface_keyboard_actions_enabled(uint32_t surface_id, int enabled) {
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot || !out_event) return 0;
-    slot->client_polls_actions = 1;
-    return burin_win32_action_surface_poll_validated(&slot->action_surface, out_event);
+    if (slot) {
+        slot->keyboard_actions_enabled = enabled ? 1 : 0;
+        slot->suppress_next_char = 0;
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+}
+
+int burin_win32_poll_surface_action(uint32_t surface_id, BurinWin32ActionEvent *out_event) {
+    if (!out_event) return 0;
+    int got = 0;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
+    if (slot) {
+        slot->client_polls_actions = 1;
+        got = burin_win32_action_surface_poll_validated(&slot->action_surface, out_event);
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+    return got;
 }
 
 int burin_win32_forward_action_to_input(const BurinWin32ActionEvent *ev) {
@@ -3210,24 +3627,39 @@ int burin_win32_forward_action_to_input(const BurinWin32ActionEvent *ev) {
 }
 
 void *burin_win32_get_surface_uia_root_provider(uint32_t surface_id) {
+    void *prov = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot) return NULL;
-    size_t sidx = burin_slot_index_of(slot);
-    burin_ensure_slot_uia_providers(sidx);
-    return &g_uia_providers[sidx].root.simple_iface;
+    if (slot) {
+        size_t sidx = burin_slot_index_of(slot);
+        burin_ensure_slot_uia_providers_locked(sidx);
+        if (g_uia_providers[sidx].root) {
+            burin_uia_root_addref(&g_uia_providers[sidx].root->simple_iface);
+            prov = &g_uia_providers[sidx].root->simple_iface;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+    return prov;
 }
 
 void *burin_win32_get_surface_uia_action_provider(uint32_t surface_id, uint32_t action_id) {
+    if (action_id == 0U) return NULL;
+    void *prov = NULL;
+    AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
-    if (!slot || action_id == 0U) return NULL;
-    size_t sidx = burin_slot_index_of(slot);
-    burin_ensure_slot_uia_providers(sidx);
-    for (size_t i = 0; i < slot->action_surface.count; ++i) {
-        if (slot->action_surface.items[i].action_id == action_id &&
-            g_uia_providers[sidx].active_items[i] != NULL)
-        {
-            return &g_uia_providers[sidx].active_items[i]->simple_iface;
+    if (slot) {
+        size_t sidx = burin_slot_index_of(slot);
+        burin_ensure_slot_uia_providers_locked(sidx);
+        for (size_t i = 0; i < slot->action_surface.count; ++i) {
+            if (slot->action_surface.items[i].action_id == action_id &&
+                g_uia_providers[sidx].active_items[i] != NULL)
+            {
+                burin_uia_item_addref(&g_uia_providers[sidx].active_items[i]->simple_iface);
+                prov = &g_uia_providers[sidx].active_items[i]->simple_iface;
+                break;
+            }
         }
     }
-    return NULL;
+    ReleaseSRWLockExclusive(&g_uia_lock);
+    return prov;
 }
