@@ -62,7 +62,7 @@ pub const Kernel = struct {
             .noop => {},
             .set_viewport => {
                 const vp = cmd.payload.viewport;
-                if (vp.width == 0 or vp.height == 0) return error.InvalidViewport;
+                if (vp.width == 0 or vp.height == 0 or vp.width > @as(u32, @intFromFloat(layout.MAX_DIMENSION)) or vp.height > @as(u32, @intFromFloat(layout.MAX_DIMENSION))) return error.InvalidViewport;
                 if (!std.math.isFinite(vp.scale_factor) or vp.scale_factor <= 0.0) return error.InvalidScale;
                 self.viewport_w = vp.width;
                 self.viewport_h = vp.height;
@@ -546,4 +546,17 @@ test "kernel rejects non-finite and out-of-range spring targets without mutating
     const summary = k.step(16_666_667);
     try std.testing.expect(summary.active_springs >= 1);
     try std.testing.expectEqual(@as(f32, 240.0), k.arena.nodes[idx].anim_x.target);
+}
+
+test "kernel rejects oversized viewport dimensions" {
+    var k: Kernel = undefined;
+    k.initInPlace(100, 100);
+    var bad: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.set_viewport), .seq = 1 },
+        .payload = .{ .viewport = .{ .width = @as(u32, @intFromFloat(layout.MAX_DIMENSION)) + 1, .height = 100, .scale_factor = 1.0 } },
+    };
+    bad.finalize();
+    try std.testing.expectError(error.InvalidViewport, k.ingest(&bad));
+    try std.testing.expectEqual(@as(u32, 100), k.viewport_w);
+    try std.testing.expectEqual(@as(u32, 100), k.viewport_h);
 }

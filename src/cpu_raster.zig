@@ -410,8 +410,8 @@ pub fn tryScaleInstanceForFb(inst: *const instance.Instance, scale: f32) ?instan
     return out;
 }
 
-pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
-    return tryScaleInstanceForFb(inst, scale) orelse inst.*;
+pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) ?instance.Instance {
+    return tryScaleInstanceForFb(inst, scale);
 }
 
 fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, min_x: f32, min_y: f32, max_x: f32, max_y: f32) [4]u32 {
