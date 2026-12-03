@@ -516,6 +516,7 @@ test "a11y ARIA DOM mirror nests tabs inside tablist (including inside nav) and 
 }
 
 pub const MAX_SURFACE_ACTIONS: usize = 32;
+pub const MAX_EXPLICIT_NODE_INCARNATION: u64 = std.math.maxInt(u64) - (1 << 32);
 
 pub const ActionInvokeSource = enum(u8) {
     pointer = 0,
@@ -697,11 +698,11 @@ pub const ActionSurface = struct {
     }
 
     /// Allocates a fresh monotonic per-node incarnation for callers that replace a node in-place
-    /// while keeping the same `action_id` and label.
+    /// while keeping the same `action_id`.
     pub fn allocateNodeIncarnation(self: *ActionSurface) u64 {
+        assert(self.next_node_incarnation < std.math.maxInt(u64));
         const inc = if (self.next_node_incarnation == 0) 1 else self.next_node_incarnation;
-        self.next_node_incarnation = inc +| 1;
-        if (self.next_node_incarnation == 0) self.next_node_incarnation = 1;
+        self.next_node_incarnation = inc + 1;
         return inc;
     }
 
@@ -753,21 +754,20 @@ pub const ActionSurface = struct {
             if (exists) continue;
             if (new_count >= MAX_SURFACE_ACTIONS) break;
             var item = raw;
-            if (raw.node_incarnation != 0) {
+            if (raw.node_incarnation != 0 and raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION) {
                 item.node_incarnation = raw.node_incarnation;
                 if (raw.node_incarnation >= self.next_node_incarnation) {
-                    self.next_node_incarnation = raw.node_incarnation +| 1;
-                    if (self.next_node_incarnation == 0) self.next_node_incarnation = 1;
+                    self.next_node_incarnation = raw.node_incarnation + 1;
                 }
+            } else if (raw.node_incarnation > MAX_EXPLICIT_NODE_INCARNATION) {
+                item.node_incarnation = self.allocateNodeIncarnation();
             } else {
                 var reused_inc: u64 = 0;
                 var old_idx: u32 = 0;
                 while (old_idx < self.count) : (old_idx += 1) {
                     const old = &self.items[old_idx];
                     if (old.action_id == item.action_id) {
-                        if (std.mem.eql(u8, old.labelSlice(), item.labelSlice()) and
-                            old.node_incarnation != 0)
-                        {
+                        if (old.node_incarnation != 0) {
                             reused_inc = old.node_incarnation;
                         }
                         break;
@@ -849,12 +849,25 @@ pub const ActionSurface = struct {
             const sn = &snap.nodes[i];
             if (sn.id == 0) continue;
             switch (sn.role) {
-                .button, .tab, .switch_ctrl, .link, .input => {
+                .button, .tab, .switch_ctrl, .link => {
                     var item = ActionItem.initWithCaps(
                         sn.id,
                         sn.labelSlice(),
                         ActionItem.capabilitiesForRole(sn.role),
                         sn.focusable,
+                        sn.rect,
+                    );
+                    item.checked = sn.checked;
+                    temp[n_items] = item;
+                    n_items += 1;
+                },
+                .input => {
+                    if (!sn.focusable) continue;
+                    var item = ActionItem.initWithCaps(
+                        sn.id,
+                        sn.labelSlice(),
+                        ActionItem.capabilitiesForRole(sn.role),
+                        true,
                         sn.rect,
                     );
                     item.checked = sn.checked;
@@ -877,13 +890,27 @@ pub const ActionSurface = struct {
             const n = &arena.nodes[idx];
             if (!n.alive or n.id == 0) continue;
             switch (n.style.role) {
-                .button, .tab, .switch_ctrl, .link, .input => {
+                .button, .tab, .switch_ctrl, .link => {
                     const lbl_len: usize = @min(@as(usize, n.label_len), 64);
                     var item = ActionItem.initWithCaps(
                         n.id,
                         n.label[0..lbl_len],
                         ActionItem.capabilitiesForRole(n.style.role),
                         n.style.focusable,
+                        n.presentedRect(),
+                    );
+                    item.checked = n.style.checked;
+                    temp[n_items] = item;
+                    n_items += 1;
+                },
+                .input => {
+                    if (!n.style.focusable) continue;
+                    const lbl_len: usize = @min(@as(usize, n.label_len), 64);
+                    var item = ActionItem.initWithCaps(
+                        n.id,
+                        n.label[0..lbl_len],
+                        ActionItem.capabilitiesForRole(n.style.role),
+                        true,
                         n.presentedRect(),
                     );
                     item.checked = n.style.checked;
