@@ -543,8 +543,8 @@ pub const TrayPopupPlacement = struct {
     phys_height: u32,
     logical_width: u32,
     logical_height: u32,
-    inset_phys_x: i32,
-    inset_phys_y: i32,
+    inset_phys_x: i64,
+    inset_phys_y: i64,
     scale_factor: f32,
 
     /// Maps physical client-area pointer coordinates `(client_phys_x, client_phys_y)` into
@@ -625,8 +625,8 @@ pub fn computePrimaryWorkAreaPlacement(
 
     const x64 = std.math.clamp(max_x64 - inset_x64, min_x64, max_x64);
     const y64 = std.math.clamp(max_y64 - inset_y64, min_y64, max_y64);
-    const inset_x: i32 = @intCast(@min(@as(i64, std.math.maxInt(i32)), inset_x64));
-    const inset_y: i32 = @intCast(@min(@as(i64, std.math.maxInt(i32)), inset_y64));
+    const inset_x: i64 = max_x64 - x64;
+    const inset_y: i64 = max_y64 - y64;
 
     return .{
         .x = @intCast(x64),
@@ -714,7 +714,7 @@ test "Win32 primary-monitor work-area tray anchor handles two displays, shifted 
     try std.testing.expect(!monitors[1].work_area.containsPoint(first_show.x, first_show.y));
     try std.testing.expectEqual(@as(u32, 400), first_show.phys_width);
     try std.testing.expectEqual(@as(u32, 525), first_show.phys_height);
-    try std.testing.expectEqual(@as(i32, 15), first_show.inset_phys_x);
+    try std.testing.expectEqual(@as(i64, 15), first_show.inset_phys_x);
     try std.testing.expectEqual(@as(i32, 2560 - 400 - 15), first_show.x);
     try std.testing.expectEqual(@as(i32, 1380 - 525 - 15), first_show.y);
 
@@ -748,6 +748,7 @@ test "Win32 primary-monitor work-area tray anchor handles two displays, shifted 
     try std.testing.expect(huge_inset.isInsideWorkArea(extreme_wa));
     try std.testing.expectEqual(extreme_wa.left, huge_inset.x);
     try std.testing.expectEqual(@as(i32, 0), huge_inset.y);
+    try std.testing.expectEqual(@as(i64, 1920) - @as(i64, 640) - @as(i64, extreme_wa.left), huge_inset.inset_phys_x);
 
     const dpi500 = computePrimaryWorkAreaPlacement(.{ .left = 0, .top = 0, .right = 16000, .bottom = 9000 }, 5.0, 320, 420, 12).?;
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), dpi500.scale_factor, 0.001);

@@ -221,12 +221,14 @@ pub fn main(init: std.process.Init) !void {
     };
     const p1 = burin.platform.resolveMultiMonitorPrimaryPlacement(&monitors, 6200, 2040, 320, 420, 12) orelse return error.TrayPlacementFailed;
     if (!p1.isInsideWorkArea(monitors[0].work_area)) return error.TrayPlacementOutOfBounds;
+    if (p1.x != 2145 or p1.y != 840 or p1.phys_width != 400 or p1.phys_height != 525) return error.TrayPlacementMismatch;
     monitors[0].is_primary = false;
     monitors[1].is_primary = true;
     const p2 = burin.platform.resolveMultiMonitorPrimaryPlacement(&monitors, 100, 100, 320, 420, 12) orelse return error.TrayPlacementFailed;
     if (!p2.isInsideWorkArea(monitors[1].work_area)) return error.TrayPlacementOutOfBounds;
+    if (p2.x != 5736 or p2.y != 1200 or p2.phys_width != 640 or p2.phys_height != 840) return error.TrayPlacementMismatch;
     try out.print(
-        "  [win32-tray-anchor] primary_125%=({d},{d} {d}x{d}) primary_200%=({d},{d} {d}x{d}) work_area_clamped=true\n",
+        "  [win32-tray-anchor-calc] primary_125%=({d},{d} {d}x{d}) primary_200%=({d},{d} {d}x{d}) work_area_clamped=true\n",
         .{ p1.x, p1.y, p1.phys_width, p1.phys_height, p2.x, p2.y, p2.phys_width, p2.phys_height },
     );
 

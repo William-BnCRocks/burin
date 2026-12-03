@@ -43,11 +43,13 @@ typedef enum BurinWin32SurfaceAnchor {
 } BurinWin32SurfaceAnchor;
 
 /* Optional surface behavior bitflags that may be OR'd into BurinWin32Config.light_dismiss
- * without changing sizeof(BurinWin32Config) (preserving the 48-byte binary ABI). */
+ * alongside BURIN_SURFACE_FLAGS_MAGIC without changing sizeof(BurinWin32Config) (48-byte binary ABI).
+ * Any nonzero value without BURIN_SURFACE_FLAGS_MAGIC is treated as legacy light_dismiss = 1. */
+#define BURIN_SURFACE_FLAGS_MAGIC                (1 << 15)
 #define BURIN_SURFACE_LIGHT_DISMISS              (1 << 0)
 #define BURIN_SURFACE_BORDERLESS                 (1 << 1)
 #define BURIN_SURFACE_ANCHOR_PRIMARY_WORK_AREA   (1 << 2)
-#define BURIN_SURFACE_ENCODE_INSET_PX(px)        (((int)((uint32_t)(px) & 0x3FFFU)) << 16)
+#define BURIN_SURFACE_ENCODE_INSET_PX(px)        ((int)(((uint32_t)(px) & 0x3FFFU) << 16))
 #define BURIN_SURFACE_DECODE_INSET_PX(flags)     ((uint32_t)(((uint32_t)(flags) >> 16) & 0x3FFFU))
 
 typedef struct BurinWin32Rect {
@@ -71,8 +73,8 @@ typedef struct BurinWin32TrayPlacement {
     uint32_t phys_height;
     uint32_t logical_width;
     uint32_t logical_height;
-    int32_t  inset_phys_x;
-    int32_t  inset_phys_y;
+    int64_t  inset_phys_x;
+    int64_t  inset_phys_y;
     float    scale_factor;
 } BurinWin32TrayPlacement;
 
@@ -311,8 +313,6 @@ static inline int burin_win32_compute_primary_work_area_placement_inline(
 
     int64_t x64 = max_x64 - inset_x64;
     int64_t y64 = max_y64 - inset_y64;
-    int32_t inset_x = (inset_x64 > 2147483647LL) ? 2147483647 : (int32_t)inset_x64;
-    int32_t inset_y = (inset_y64 > 2147483647LL) ? 2147483647 : (int32_t)inset_y64;
     if (x64 < min_x64) x64 = min_x64;
     if (x64 > max_x64) x64 = max_x64;
     if (y64 < min_y64) y64 = min_y64;
@@ -324,8 +324,8 @@ static inline int burin_win32_compute_primary_work_area_placement_inline(
     out_placement->phys_height    = phys_h;
     out_placement->logical_width  = log_w;
     out_placement->logical_height = log_h;
-    out_placement->inset_phys_x   = inset_x;
-    out_placement->inset_phys_y   = inset_y;
+    out_placement->inset_phys_x   = max_x64 - x64;
+    out_placement->inset_phys_y   = max_y64 - y64;
     out_placement->scale_factor   = sc;
     return 1;
 }
