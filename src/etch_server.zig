@@ -28,6 +28,7 @@ pub const EtchPumpServer = struct {
     pump: Pump,
     hub: transport.EtchHub,
     conns: [transport.MAX_HUB_CLIENTS]ConnMapping = @splat(.{}),
+    admitted_live_conns: [transport.MAX_HUB_CLIENTS]ConnId = @splat(0),
 
     pub fn init(compositor: *etch_mod.EtchCompositor, cfg: core_io.tcp_pump.TcpPumpConfig) EtchPumpServer {
         return .{
@@ -40,11 +41,76 @@ pub const EtchPumpServer = struct {
         self.pump.deinit();
     }
 
+    /// Opens a sans-IO connection slot (`fd = -1`) in the underlying `TcpPump`.
+    pub fn openConn(self: *EtchPumpServer, now_ns: i64) !ConnId {
+        return self.pump.openConn(now_ns);
+    }
+
+    /// Closes a connection slot in the underlying `TcpPump`.
+    pub fn closeConn(self: *EtchPumpServer, conn_id: ConnId) void {
+        self.pump.closeConn(conn_id);
+    }
+
+    /// Feeds inbound sans-IO bytes into `conn_id`.
+    pub fn feedBytes(self: *EtchPumpServer, conn_id: ConnId, bytes: []const u8, now_ns: i64) !usize {
+        return self.pump.feedBytes(conn_id, bytes, now_ns);
+    }
+
+    /// Drains outbound sans-IO bytes queued for `conn_id`.
+    pub fn drainBytes(self: *EtchPumpServer, conn_id: ConnId, out_buf: []u8) usize {
+        return self.pump.drainBytes(conn_id, out_buf);
+    }
+
+    /// Evicts connections idle longer than `idle_timeout_ns`.
+    pub fn tick(self: *EtchPumpServer, now_ns: i64) u32 {
+        return self.pump.tick(now_ns);
+    }
+
     /// Returns true if `listener` is bound strictly to a host-local IPv4 or IPv6 loopback address.
     pub fn isLoopbackListener(listener: *const core_io.os_driver.TcpListener) bool {
         if (!EtchServer.isLoopbackAddress(listener.server.socket.address)) return false;
         const bound_ip = core_io.os_driver.toIpAddress(listener.bound_addr);
         return EtchServer.isLoopbackAddress(bound_ip);
+    }
+
+    fn sockaddrIsLoopback(storage: *const std.posix.sockaddr.storage) bool {
+        if (builtin.os.tag == .windows) return false;
+        switch (storage.family) {
+            std.posix.AF.INET => {
+                const sin: *const std.posix.sockaddr.in = @ptrCast(@alignCast(storage));
+                const bytes: [4]u8 = @bitCast(sin.addr);
+                return EtchServer.isLoopbackAddress(.{ .ip4 = .{ .bytes = bytes, .port = 0 } });
+            },
+            std.posix.AF.INET6 => {
+                const sin6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(storage));
+                return EtchServer.isLoopbackAddress(.{
+                    .ip6 = .{
+                        .bytes = sin6.addr,
+                        .port = 0,
+                        .interface = .{ .index = sin6.scope_id },
+                    },
+                });
+            },
+            else => return false,
+        }
+    }
+
+    /// Verifies that a live OS socket file descriptor is bound and connected strictly on host loopback.
+    pub fn isLiveSocketLoopback(fd: std.posix.fd_t) bool {
+        if (builtin.os.tag == .windows) return false;
+        if (fd < 0) return false;
+
+        var local_storage: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
+        var local_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+        if (std.posix.errno(std.posix.system.getsockname(fd, @ptrCast(&local_storage), &local_len)) != .SUCCESS) {
+            return false;
+        }
+        if (!sockaddrIsLoopback(&local_storage)) return false;
+
+        var peer_storage: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
+        var peer_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+        std.posix.getpeername(fd, @ptrCast(&peer_storage), &peer_len) catch return false;
+        return sockaddrIsLoopback(&peer_storage);
     }
 
     /// Binds a live `core_io.os_driver.TcpListener` after verifying `addr` is strictly a host-local
@@ -81,12 +147,46 @@ pub const EtchPumpServer = struct {
     ) !u32 {
         if (!isLoopbackListener(listener)) return error.NonLoopbackPlaintextRefused;
         self.pump.stepPoll(io, listener, poll_timeout_ms, now_ns);
+        for (&self.pump.slots, 0..) |*slot, idx| {
+            if (slot.active and slot.fd >= 0 and isLiveSocketLoopback(slot.fd)) {
+                self.admitted_live_conns[idx] = slot.conn_id;
+            }
+        }
         return self.processEvents();
+    }
+
+    fn isPumpConnAllowed(self: *const EtchPumpServer, conn_id: ConnId) bool {
+        for (&self.pump.slots, 0..) |*slot, idx| {
+            if (slot.active and slot.conn_id == conn_id) {
+                if (slot.fd < 0) return true;
+                return self.admitted_live_conns[idx] == conn_id and isLiveSocketLoopback(slot.fd);
+            }
+        }
+        return false;
     }
 
     /// Processes all pending `TcpPump` events (connect, data, close), routes Etch frames
     /// through `EtchHub`, and flushes every client's queued responses back into `TcpPump`.
+    /// Rejects and closes any live socket slot (`fd >= 0`) that was not admitted through
+    /// `EtchPumpServer.stepPoll` or whose socket address fails `EtchServer.isLoopbackAddress`.
     pub fn processEvents(self: *EtchPumpServer) !u32 {
+        var saw_rejected_live_socket = false;
+        for (&self.pump.slots, 0..) |*slot, idx| {
+            if (!slot.active or slot.fd < 0) {
+                self.admitted_live_conns[idx] = 0;
+                continue;
+            }
+            if (self.admitted_live_conns[idx] != slot.conn_id or !isLiveSocketLoopback(slot.fd)) {
+                const rejected_conn_id = slot.conn_id;
+                self.admitted_live_conns[idx] = 0;
+                self.pump.closeConn(rejected_conn_id);
+                if (self.unbindConn(rejected_conn_id)) |cid| {
+                    self.hub.disconnect(cid);
+                }
+                saw_rejected_live_socket = true;
+            }
+        }
+
         var processed: u32 = 0;
         var out_buf: [4096]u8 = undefined;
 
@@ -94,6 +194,10 @@ pub const EtchPumpServer = struct {
             processed += 1;
             switch (ev) {
                 .connected => |c| {
+                    if (!self.isPumpConnAllowed(c.conn_id)) {
+                        self.pump.closeConn(c.conn_id);
+                        continue;
+                    }
                     const cid = self.hub.connect() catch {
                         self.pump.closeConn(c.conn_id);
                         continue;
@@ -101,6 +205,10 @@ pub const EtchPumpServer = struct {
                     self.bindConn(c.conn_id, cid);
                 },
                 .data => |d| {
+                    if (!self.isPumpConnAllowed(d.conn_id)) {
+                        self.pump.closeConn(d.conn_id);
+                        continue;
+                    }
                     const cid = self.lookupClientId(d.conn_id) orelse continue;
                     _ = self.hub.feedClientBytes(cid, d.slice()) catch {
                         self.pump.closeConn(d.conn_id);
@@ -118,6 +226,7 @@ pub const EtchPumpServer = struct {
         // Retry flushing any backlogged responses (e.g., after an earlier TxBufferFull)
         // even on ticks where no new .data events arrived.
         self.flushAllClients(&out_buf);
+        if (saw_rejected_live_socket) return error.NonLoopbackPlaintextRefused;
         return processed;
     }
 
@@ -835,24 +944,16 @@ test "etch plain-tcp server and client enforce loopback-only bind and connect po
     }
 
     // Verify EtchServer.acceptOne and serveStream also reject caller-constructed non-loopback sockets.
-    var fake_srv: EtchServer = .{
-        .server = .{
-            .socket = .{
-                .handle = undefined,
-                .address = .{ .ip4 = net.Ip4Address.unspecified(9000) },
-            },
-            .options = if (@TypeOf(@as(net.Server, undefined).options) == void) {} else .{},
-        },
-        .compositor = comp,
-    };
+    var fake_srv: EtchServer = undefined;
+    fake_srv.compositor = comp;
+    fake_srv.server.socket.address = .{ .ip4 = net.Ip4Address.unspecified(9000) };
+    fake_srv.server.options = if (builtin.os.tag == .windows)
+        .{ .mode = .stream, .protocol = null }
+    else if (@TypeOf(@as(net.Server, undefined).options) == void) {} else .{};
     try std.testing.expectError(error.NonLoopbackPlaintextRefused, fake_srv.acceptOne(io));
 
-    const fake_stream: net.Stream = .{
-        .socket = .{
-            .handle = undefined,
-            .address = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 20 }, .port = 9000 } },
-        },
-    };
+    var fake_stream: net.Stream = undefined;
+    fake_stream.socket.address = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 20 }, .port = 9000 } };
     try std.testing.expectError(error.NonLoopbackPlaintextRefused, fake_srv.serveStream(io, fake_stream));
 
     // Verify EtchPumpServer.bindListener and stepPoll reject non-loopback listeners.
@@ -880,6 +981,24 @@ test "etch plain-tcp server and client enforce loopback-only bind and connect po
             error.NonLoopbackPlaintextRefused,
             pump_srv.stepPoll(io, &forged_listener, 0, 1_000),
         );
+
+        // Verify bypassing EtchPumpServer.stepPoll via direct pump_srv.pump.stepPoll is rejected
+        // and closed by processEvents().
+        var wildcard_listener = try core_io.os_driver.TcpListener.bind(
+            io,
+            .{ .ip_v4 = .{ 0, 0, 0, 0 }, .port = 0 },
+            8,
+        );
+        defer wildcard_listener.close(io);
+        var raw_client = try core_io.os_driver.TcpStream.connect(
+            io,
+            .{ .ip_v4 = .{ 127, 0, 0, 1 }, .port = wildcard_listener.bound_addr.port },
+        );
+        defer raw_client.close(io);
+        pump_srv.pump.stepPoll(io, &wildcard_listener, 20, 1_500);
+        try std.testing.expectError(error.NonLoopbackPlaintextRefused, pump_srv.processEvents());
+        try std.testing.expectEqual(@as(u32, 0), pump_srv.pump.activeCount());
+        try std.testing.expectEqual(@as(u32, 0), pump_srv.hub.client_count);
 
         var lo_listener = try EtchPumpServer.bindLoopbackListener(io, 0, 8);
         defer lo_listener.close(io);
