@@ -18,8 +18,9 @@ pub const MAX_SIMPLE_POINTS: usize = 256;
 pub const MAX_SIMPLE_CONTOURS: usize = 32;
 pub const MAX_COMPOUND_COMPONENTS: usize = 8;
 
-/// Common typographic punctuation codepoints indexed by `TtfFace` in addition to ASCII 0x20..0x7E:
-/// `–` (U+2013), `—` (U+2014), `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026).
+/// Common typographic punctuation and UI symbol codepoints indexed by `TtfFace` in addition to ASCII 0x20..0x7E:
+/// `–` (U+2013), `—` (U+2014), `‘` (U+2018), `’` (U+2019), `“` (U+201C), `”` (U+201D), `…` (U+2026),
+/// `←` (U+2190), `↑` (U+2191), `→` (U+2192), `↓` (U+2193), `▾` (U+25BE).
 pub const EXTRA_PUNCT_CPS = [_]u21{
     0x2013, // – en dash
     0x2014, // — em dash
@@ -28,6 +29,11 @@ pub const EXTRA_PUNCT_CPS = [_]u21{
     0x201C, // “ left double quote
     0x201D, // ” right double quote
     0x2026, // … horizontal ellipsis
+    0x2190, // ← leftwards arrow
+    0x2191, // ↑ upwards arrow
+    0x2192, // → rightwards arrow
+    0x2193, // ↓ downwards arrow
+    0x25BE, // ▾ black down-pointing small triangle
 };
 pub const FACE_GLYPH_COUNT: usize = font_data.GLYPH_COUNT + EXTRA_PUNCT_CPS.len;
 
@@ -199,7 +205,7 @@ pub const TtfFace = struct {
     pub fn glyphRecordCodepoint(self: *const TtfFace, cp: u21) ?font_data.GlyphRecord {
         const idx = codepointToFaceIndex(cp) orelse return null;
         const g = self.glyphs[idx];
-        if (idx >= font_data.GLYPH_COUNT and g.advance == 0 and g.curve_len == 0) return null;
+        if (idx >= font_data.GLYPH_COUNT and g.curve_len == 0) return null;
         return g;
     }
 
@@ -341,7 +347,7 @@ pub const TtfFace = struct {
             var g_xmax: i16 = 0;
             var g_ymax: i16 = 0;
 
-            try extractGlyphCurves(
+            extractGlyphCurves(
                 loca,
                 glyf,
                 index_to_loc_fmt == 1,
@@ -357,9 +363,21 @@ pub const TtfFace = struct {
                 &g_xmax,
                 &g_ymax,
                 0,
-            );
+            ) catch |err| {
+                if (gi >= font_data.GLYPH_COUNT) {
+                    temp_curve_count = @as(u32, curve_start);
+                    continue;
+                }
+                return switch (err) {
+                    error.GlyphComplexityExceeded => error.InvalidTableBounds,
+                    else => |e| e,
+                };
+            };
 
             const added = temp_curve_count - @as(u32, curve_start);
+            if (added > 0) {
+                expandBoundsFromCurves(temp_curves[curve_start .. curve_start + added], &g_xmin, &g_ymin, &g_xmax, &g_ymax);
+            }
             temp_glyphs[gi] = .{
                 .advance = hm.advance,
                 .lsb = hm.lsb,
@@ -567,14 +585,58 @@ fn clampI16(v: i32) i16 {
     return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
 }
 
-fn mulF2Dot14(a: i32, b: i32) i32 {
-    return @intCast(@divTrunc(@as(i64, a) * @as(i64, b) + 8192, 16384));
+const ExtractError = TtfLoadError || error{GlyphComplexityExceeded};
+
+fn midpointI32(a: i32, b: i32) i32 {
+    return @intCast(@divTrunc(@as(i64, a) + @as(i64, b), 2));
 }
 
-fn transformPointF2Dot14(x: i32, y: i32, mat: [4]i32, dx: i32, dy: i32) [2]i32 {
-    const tx = @as(i32, @intCast(@divTrunc(@as(i64, x) * @as(i64, mat[0]) + @as(i64, y) * @as(i64, mat[2]) + 8192, 16384))) + dx;
-    const ty = @as(i32, @intCast(@divTrunc(@as(i64, x) * @as(i64, mat[1]) + @as(i64, y) * @as(i64, mat[3]) + 8192, 16384))) + dy;
-    return .{ tx, ty };
+fn validateCoordI16(v: i64) ExtractError!i32 {
+    if (v < std.math.minInt(i16) or v > std.math.maxInt(i16)) {
+        return error.InvalidTableBounds;
+    }
+    return @intCast(v);
+}
+
+fn expandBoundsFromCurves(curves: []const font_data.QuadCurve, x_min: *i16, y_min: *i16, x_max: *i16, y_max: *i16) void {
+    var min_x: i16 = curves[0].x0;
+    var min_y: i16 = curves[0].y0;
+    var max_x: i16 = curves[0].x0;
+    var max_y: i16 = curves[0].y0;
+    for (curves) |c| {
+        min_x = @min(min_x, @min(c.x0, @min(c.cx, c.x1)));
+        min_y = @min(min_y, @min(c.y0, @min(c.cy, c.y1)));
+        max_x = @max(max_x, @max(c.x0, @max(c.cx, c.x1)));
+        max_y = @max(max_y, @max(c.y0, @max(c.cy, c.y1)));
+    }
+    if (x_min.* == 0 and y_min.* == 0 and x_max.* == 0 and y_max.* == 0) {
+        x_min.* = min_x;
+        y_min.* = min_y;
+        x_max.* = max_x;
+        y_max.* = max_y;
+    } else {
+        x_min.* = @min(x_min.*, min_x);
+        y_min.* = @min(y_min.*, min_y);
+        x_max.* = @max(x_max.*, max_x);
+        y_max.* = @max(y_max.*, max_y);
+    }
+}
+
+fn mulF2Dot14(a: i32, b: i32) ExtractError!i32 {
+    const prod = @divTrunc(@as(i64, a) * @as(i64, b) + 8192, 16384);
+    if (prod < std.math.minInt(i32) or prod > std.math.maxInt(i32)) {
+        return error.InvalidTableBounds;
+    }
+    return @intCast(prod);
+}
+
+fn transformPointF2Dot14(x: i32, y: i32, mat: [4]i32, dx: i32, dy: i32) ExtractError![2]i32 {
+    const tx = @divTrunc(@as(i64, x) * @as(i64, mat[0]) + @as(i64, y) * @as(i64, mat[2]) + 8192, 16384) + @as(i64, dx);
+    const ty = @divTrunc(@as(i64, x) * @as(i64, mat[1]) + @as(i64, y) * @as(i64, mat[3]) + 8192, 16384) + @as(i64, dy);
+    return .{
+        try validateCoordI16(tx),
+        try validateCoordI16(ty),
+    };
 }
 
 fn extractGlyphCurves(
@@ -593,7 +655,7 @@ fn extractGlyphCurves(
     out_xmax: *i16,
     out_ymax: *i16,
     depth: u8,
-) TtfLoadError!void {
+) ExtractError!void {
     const span = glyphLocaSpan(loca, glyf.len, long_loca, num_glyphs, gid) orelse return error.InvalidTableBounds;
     if (span.len == 0) return;
     if (span.len < 10) return error.InvalidTableBounds;
@@ -618,7 +680,8 @@ fn extractGlyphCurves(
     }
 
     // Compound glyph (bounded depth up to 4 levels, with 2x2 F2Dot14 transform matrix).
-    if (num_contours < 0 and depth < 4) {
+    if (num_contours < 0) {
+        if (depth >= 4) return;
         var pos: usize = 10;
         var comp_idx: usize = 0;
         while (comp_idx < MAX_COMPOUND_COMPONENTS) : (comp_idx += 1) {
@@ -661,36 +724,47 @@ fn extractGlyphCurves(
             }
             if (pos > g.len) return error.InvalidTableBounds;
 
-            if (args_are_xy and comp_gid < num_glyphs) {
-                const off = transformPointF2Dot14(arg1, arg2, mat, dx, dy);
-                const combined_mat: [4]i32 = .{
-                    mulF2Dot14(c_mat[0], mat[0]) + mulF2Dot14(c_mat[1], mat[2]),
-                    mulF2Dot14(c_mat[0], mat[1]) + mulF2Dot14(c_mat[1], mat[3]),
-                    mulF2Dot14(c_mat[2], mat[0]) + mulF2Dot14(c_mat[3], mat[2]),
-                    mulF2Dot14(c_mat[2], mat[1]) + mulF2Dot14(c_mat[3], mat[3]),
-                };
-                var dummy: i16 = 0;
-                extractGlyphCurves(
-                    loca,
-                    glyf,
-                    long_loca,
-                    num_glyphs,
-                    comp_gid,
-                    off[0],
-                    off[1],
-                    combined_mat,
-                    out_curves,
-                    out_count,
-                    &dummy,
-                    &dummy,
-                    &dummy,
-                    &dummy,
-                    depth + 1,
-                ) catch |err| switch (err) {
-                    error.CurveBufferFull => return error.CurveBufferFull,
-                    else => {},
-                };
+            if (comp_gid >= num_glyphs) return error.InvalidTableBounds;
+            if (!args_are_xy) {
+                if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
+                continue;
             }
+            const off = try transformPointF2Dot14(arg1, arg2, mat, dx, dy);
+            const m0 = @as(i64, try mulF2Dot14(c_mat[0], mat[0])) + @as(i64, try mulF2Dot14(c_mat[1], mat[2]));
+            const m1 = @as(i64, try mulF2Dot14(c_mat[0], mat[1])) + @as(i64, try mulF2Dot14(c_mat[1], mat[3]));
+            const m2 = @as(i64, try mulF2Dot14(c_mat[2], mat[0])) + @as(i64, try mulF2Dot14(c_mat[3], mat[2]));
+            const m3 = @as(i64, try mulF2Dot14(c_mat[2], mat[1])) + @as(i64, try mulF2Dot14(c_mat[3], mat[3]));
+            if (m0 < std.math.minInt(i32) or m0 > std.math.maxInt(i32) or
+                m1 < std.math.minInt(i32) or m1 > std.math.maxInt(i32) or
+                m2 < std.math.minInt(i32) or m2 > std.math.maxInt(i32) or
+                m3 < std.math.minInt(i32) or m3 > std.math.maxInt(i32))
+            {
+                return error.InvalidTableBounds;
+            }
+            const combined_mat: [4]i32 = .{
+                @intCast(m0),
+                @intCast(m1),
+                @intCast(m2),
+                @intCast(m3),
+            };
+            var dummy: i16 = 0;
+            try extractGlyphCurves(
+                loca,
+                glyf,
+                long_loca,
+                num_glyphs,
+                comp_gid,
+                off[0],
+                off[1],
+                combined_mat,
+                out_curves,
+                out_count,
+                &dummy,
+                &dummy,
+                &dummy,
+                &dummy,
+                depth + 1,
+            );
 
             if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
         }
@@ -705,8 +779,8 @@ fn extractSimpleGlyph(
     mat: [4]i32,
     out_curves: *[MAX_FACE_CURVES]font_data.QuadCurve,
     out_count: *u32,
-) TtfLoadError!void {
-    if (num_contours > MAX_SIMPLE_CONTOURS) return error.InvalidTableBounds;
+) ExtractError!void {
+    if (num_contours > MAX_SIMPLE_CONTOURS) return error.GlyphComplexityExceeded;
     const end_pts_bytes = num_contours * 2;
     if (10 + end_pts_bytes + 2 > g.len) return error.InvalidTableBounds;
 
@@ -721,7 +795,8 @@ fn extractSimpleGlyph(
     }
 
     const num_points: usize = @as(usize, end_pts[num_contours - 1]) + 1;
-    if (num_points == 0 or num_points > MAX_SIMPLE_POINTS) return error.InvalidTableBounds;
+    if (num_points == 0) return error.InvalidTableBounds;
+    if (num_points > MAX_SIMPLE_POINTS) return error.GlyphComplexityExceeded;
 
     const instr_len = readU16Be(g, 10 + end_pts_bytes) orelse return error.InvalidTableBounds;
     var pos: usize = 10 + end_pts_bytes + 2 + @as(usize, instr_len);
@@ -785,7 +860,7 @@ fn extractSimpleGlyph(
             pos += 2;
             cur_y += delta;
         }
-        const pt = transformPointF2Dot14(raw_xs[pi], cur_y, mat, dx, dy);
+        const pt = try transformPointF2Dot14(raw_xs[pi], cur_y, mat, dx, dy);
         xs[pi] = pt[0];
         ys[pi] = pt[1];
     }
@@ -816,8 +891,8 @@ fn extractSimpleGlyph(
                 iter_start = start_pt;
                 iter_count = count - 1;
             } else {
-                sx = @divTrunc(xs[start_pt] + xs[end_pt], 2);
-                sy = @divTrunc(ys[start_pt] + ys[end_pt], 2);
+                sx = midpointI32(xs[start_pt], xs[end_pt]);
+                sy = midpointI32(ys[start_pt], ys[end_pt]);
                 iter_start = start_pt;
                 iter_count = count;
             }
@@ -840,16 +915,16 @@ fn extractSimpleGlyph(
                         try appendCurve(out_curves, out_count, prev_x, prev_y, ctrl_x, ctrl_y, px, py);
                         has_ctrl = false;
                     } else {
-                        const mx = @divTrunc(prev_x + px, 2);
-                        const my = @divTrunc(prev_y + py, 2);
+                        const mx = midpointI32(prev_x, px);
+                        const my = midpointI32(prev_y, py);
                         try appendCurve(out_curves, out_count, prev_x, prev_y, mx, my, px, py);
                     }
                     prev_x = px;
                     prev_y = py;
                 } else {
                     if (has_ctrl) {
-                        const mx = @divTrunc(ctrl_x + px, 2);
-                        const my = @divTrunc(ctrl_y + py, 2);
+                        const mx = midpointI32(ctrl_x, px);
+                        const my = midpointI32(ctrl_y, py);
                         try appendCurve(out_curves, out_count, prev_x, prev_y, ctrl_x, ctrl_y, mx, my);
                         prev_x = mx;
                         prev_y = my;
@@ -864,8 +939,8 @@ fn extractSimpleGlyph(
             if (has_ctrl) {
                 try appendCurve(out_curves, out_count, prev_x, prev_y, ctrl_x, ctrl_y, sx, sy);
             } else if (prev_x != sx or prev_y != sy) {
-                const mx = @divTrunc(prev_x + sx, 2);
-                const my = @divTrunc(prev_y + sy, 2);
+                const mx = midpointI32(prev_x, sx);
+                const my = midpointI32(prev_y, sy);
                 try appendCurve(out_curves, out_count, prev_x, prev_y, mx, my, sx, sy);
             }
         }
@@ -1065,6 +1140,16 @@ pub const BandedGlyph = struct {
             return;
         }
 
+        var bx_min: i16 = g.x_min;
+        var by_min: i16 = g.y_min;
+        var bx_max: i16 = g.x_max;
+        var by_max: i16 = g.y_max;
+        expandBoundsFromCurves(curves[g.curve_start .. g.curve_start + g.curve_len], &bx_min, &by_min, &bx_max, &by_max);
+        self.x_min = @floatFromInt(bx_min);
+        self.y_min = @floatFromInt(by_min);
+        self.x_max = @floatFromInt(bx_max);
+        self.y_max = @floatFromInt(by_max);
+
         const span_x = @max(1.0, self.x_max - self.x_min);
         const span_y = @max(1.0, self.y_max - self.y_min);
         const nb_f: f32 = @floatFromInt(NUM_BANDS);
@@ -1149,7 +1234,9 @@ pub const BandedGlyph = struct {
         const inv_em_px = 1.0 / @max(1.0, em_per_px);
         const h_cov = self.evalHorizontalBand(curves, em_x, em_y, inv_em_px);
         const v_cov = self.evalVerticalBand(curves, em_x, em_y, inv_em_px);
-        return std.math.clamp((h_cov + v_cov) * 0.5, 0.0, 1.0);
+        const eff_v = if (h_cov == 0.0 and v_cov >= 0.5) @as(f32, 0.0) else v_cov;
+        const eff_h = if (v_cov == 0.0 and h_cov >= 0.5) @as(f32, 0.0) else h_cov;
+        return std.math.clamp((eff_h + eff_v) * 0.5, 0.0, 1.0);
     }
 
     /// Analytical small-size stem darkening + optional synthetic weight bias.
@@ -1203,12 +1290,12 @@ pub const BandedGlyph = struct {
 
             const roots = solveQuadraticRoots(p0y, p1y, p2y);
             if ((code & 1) != 0) {
-                const t = roots[0];
+                const t = std.math.clamp(roots[0], 0.0, 1.0);
                 const ax = (1.0 - t) * (1.0 - t) * p0x + 2.0 * (1.0 - t) * t * p1x + t * t * p2x;
                 xcov += std.math.clamp(ax * inv_em_px + 0.5, 0.0, 1.0);
             }
             if ((code & 2) != 0) {
-                const t = roots[1];
+                const t = std.math.clamp(roots[1], 0.0, 1.0);
                 const ax = (1.0 - t) * (1.0 - t) * p0x + 2.0 * (1.0 - t) * t * p1x + t * t * p2x;
                 xcov -= std.math.clamp(ax * inv_em_px + 0.5, 0.0, 1.0);
             }
@@ -1242,12 +1329,12 @@ pub const BandedGlyph = struct {
 
             const roots = solveQuadraticRoots(p0x, p1x, p2x);
             if ((code & 1) != 0) {
-                const t = roots[0];
+                const t = std.math.clamp(roots[0], 0.0, 1.0);
                 const ay = (1.0 - t) * (1.0 - t) * p0y + 2.0 * (1.0 - t) * t * p1y + t * t * p2y;
                 ycov -= std.math.clamp(ay * inv_em_px + 0.5, 0.0, 1.0);
             }
             if ((code & 2) != 0) {
-                const t = roots[1];
+                const t = std.math.clamp(roots[1], 0.0, 1.0);
                 const ay = (1.0 - t) * (1.0 - t) * p0y + 2.0 * (1.0 - t) * t * p1y + t * t * p2y;
                 ycov += std.math.clamp(ay * inv_em_px + 0.5, 0.0, 1.0);
             }
@@ -1538,16 +1625,18 @@ pub fn measureTextForFace(face_opt: ?*const TtfFace, text: []const u8, px_height
 }
 
 /// Computes the exact pixel bounding box (width, height) for rasterizing `codepoint` into an R8 atlas.
-pub fn glyphPixelBox(codepoint: u8, px_height: u16) struct { width: u16, height: u16, advance: f32 } {
+pub fn glyphPixelBox(codepoint: u8, px_height: u16) GlyphPixelBox {
     return glyphPixelBoxForFace(null, codepoint, px_height);
 }
 
-pub fn glyphPixelBoxForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: u16) struct { width: u16, height: u16, advance: f32 } {
+pub const GlyphPixelBox = struct { width: u16, height: u16, advance: f32 };
+
+pub fn glyphPixelBoxForFace(face_opt: ?*const TtfFace, codepoint: u8, px_height: u16) GlyphPixelBox {
     return glyphPixelBoxForFaceCodepoint(face_opt, codepoint, px_height) orelse
         glyphPixelBoxForFaceCodepoint(face_opt, '?', px_height).?;
 }
 
-pub fn glyphPixelBoxForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: u16) ?struct { width: u16, height: u16, advance: f32 } {
+pub fn glyphPixelBoxForFaceCodepoint(face_opt: ?*const TtfFace, codepoint: u21, px_height: u16) ?GlyphPixelBox {
     const use_face = face_opt != null and face_opt.?.loaded;
     const g = if (use_face)
         (face_opt.?.glyphRecordCodepoint(codepoint) orelse return null)
@@ -1862,4 +1951,102 @@ test "zero-io ttf slice parser loads cmap, glyf, hmtx, kern and rejects malforme
     try std.testing.expectError(error.InvalidHeader, face.loadFromSlice("short"));
     try std.testing.expectError(error.UnsupportedFormat, face.loadFromSlice("OTTO\x00\x01\x00\x00\x00\x00\x00\x00"));
     try std.testing.expect(face.loaded);
+}
+
+test "TTF: midpointI32 and transformPointF2Dot14 guard against i32 overflow and out-of-i16 coordinates" {
+    try std.testing.expectEqual(@as(i32, 20000), midpointI32(20000, 20000));
+    try std.testing.expectEqual(@as(i32, -20000), midpointI32(-20000, -20000));
+    try std.testing.expectError(error.InvalidTableBounds, transformPointF2Dot14(20000, 0, .{ 16384, 0, 0, 16384 }, 20000, 0));
+    const box: GlyphPixelBox = glyphPixelBox('A', 16);
+    try std.testing.expect(box.width > 0 and box.height > 0);
+}
+
+test "TTF: 4-level composite leaf and point-matched compound components do not fail extraction" {
+    const gpa = std.testing.allocator;
+    const curves = try gpa.alloc(font_data.QuadCurve, MAX_FACE_CURVES);
+    defer gpa.free(curves);
+
+    // Build glyf with:
+    // gid 0: simple 4-point square (34 bytes)
+    // gid 1: compound referencing gid 0 (depth 3 -> leaf at depth 4) (18 bytes)
+    // gid 2: compound referencing gid 1 (depth 2) (18 bytes)
+    // gid 3: compound referencing gid 2 (depth 1) (18 bytes)
+    // gid 4: compound referencing gid 3 (depth 0) (18 bytes)
+    // gid 5: compound with 1 point-matched (!args_are_xy) component + 1 xy component referencing gid 0 (26 bytes)
+    var glyf: [256]u8 = @splat(0);
+    var loca: [14]u8 = @splat(0); // 7 short entries (num_glyphs = 6)
+
+    // gid 0 at 0..34
+    std.mem.writeInt(i16, glyf[0..2], 1, .big); // numContours = 1
+    std.mem.writeInt(i16, glyf[2..4], 0, .big);
+    std.mem.writeInt(i16, glyf[4..6], 0, .big);
+    std.mem.writeInt(i16, glyf[6..8], 500, .big);
+    std.mem.writeInt(i16, glyf[8..10], 700, .big);
+    std.mem.writeInt(u16, glyf[10..12], 3, .big); // endPtsOfContours[0] = 3
+    std.mem.writeInt(u16, glyf[12..14], 0, .big); // instructionLength = 0
+    glyf[14] = 0x01;
+    glyf[15] = 0x01;
+    glyf[16] = 0x01;
+    glyf[17] = 0x01;
+    std.mem.writeInt(i16, glyf[18..20], 0, .big);
+    std.mem.writeInt(i16, glyf[20..22], 500, .big);
+    std.mem.writeInt(i16, glyf[22..24], 0, .big);
+    std.mem.writeInt(i16, glyf[24..26], -500, .big);
+    std.mem.writeInt(i16, glyf[26..28], 0, .big);
+    std.mem.writeInt(i16, glyf[28..30], 0, .big);
+    std.mem.writeInt(i16, glyf[30..32], 700, .big);
+    std.mem.writeInt(i16, glyf[32..34], 0, .big);
+
+    var off: usize = 34;
+    var offs: [7]usize = undefined;
+    offs[0] = 0;
+    offs[1] = off;
+
+    // gid 1..4: each 18 bytes (10-byte header + 2-byte flags + 2-byte gid + 4-byte i16 xy)
+    var ref_gid: u16 = 0;
+    while (ref_gid < 4) : (ref_gid += 1) {
+        std.mem.writeInt(i16, glyf[off..][0..2], -1, .big);
+        std.mem.writeInt(i16, glyf[off + 6 ..][0..2], 500, .big);
+        std.mem.writeInt(i16, glyf[off + 8 ..][0..2], 700, .big);
+        std.mem.writeInt(u16, glyf[off + 10 ..][0..2], 0x0003, .big); // ARGS_ARE_WORDS | ARGS_ARE_XY
+        std.mem.writeInt(u16, glyf[off + 12 ..][0..2], ref_gid, .big);
+        std.mem.writeInt(i16, glyf[off + 14 ..][0..2], 10, .big);
+        std.mem.writeInt(i16, glyf[off + 16 ..][0..2], 0, .big);
+        off += 18;
+        offs[ref_gid + 2] = off;
+    }
+
+    // gid 5: point-matched component (flags=0x0020 MORE_COMPONENTS, !args_are_xy, byte args) + xy component (flags=0x0003)
+    std.mem.writeInt(i16, glyf[off..][0..2], -1, .big);
+    std.mem.writeInt(i16, glyf[off + 6 ..][0..2], 500, .big);
+    std.mem.writeInt(i16, glyf[off + 8 ..][0..2], 700, .big);
+    std.mem.writeInt(u16, glyf[off + 10 ..][0..2], 0x0020, .big); // MORE_COMPONENTS, !args_are_xy
+    std.mem.writeInt(u16, glyf[off + 12 ..][0..2], 0, .big);
+    glyf[off + 14] = 0;
+    glyf[off + 15] = 0;
+    std.mem.writeInt(u16, glyf[off + 16 ..][0..2], 0x0003, .big); // ARGS_ARE_WORDS | ARGS_ARE_XY
+    std.mem.writeInt(u16, glyf[off + 18 ..][0..2], 0, .big);
+    std.mem.writeInt(i16, glyf[off + 20 ..][0..2], 0, .big);
+    std.mem.writeInt(i16, glyf[off + 22 ..][0..2], 0, .big);
+    off += 24;
+    offs[6] = off;
+
+    for (offs, 0..) |o, idx| {
+        std.mem.writeInt(u16, loca[idx * 2 ..][0..2], @intCast(o / 2), .big);
+    }
+
+    var count: u32 = 0;
+    var xmin: i16 = 0;
+    var ymin: i16 = 0;
+    var xmax: i16 = 0;
+    var ymax: i16 = 0;
+
+    // 4-level composite (gid 4 -> 3 -> 2 -> 1 -> leaf gid 0 at depth 4) must succeed.
+    try extractGlyphCurves(&loca, glyf[0..off], false, 6, 4, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
+    try std.testing.expectEqual(@as(u32, 4), count);
+
+    // Point-matched component in gid 5 is skipped cleanly while the xy component still extracts.
+    count = 0;
+    try extractGlyphCurves(&loca, glyf[0..off], false, 6, 5, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
+    try std.testing.expectEqual(@as(u32, 4), count);
 }
