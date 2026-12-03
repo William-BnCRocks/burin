@@ -1161,7 +1161,15 @@ pub export fn burin_action_surface_publish(
             const rw: f32 = if (std.math.isFinite(raw.width) and raw.width > 0.0) raw.width else 0.0;
             const rh: f32 = if (std.math.isFinite(raw.height) and raw.height > 0.0) raw.height else 0.0;
             const lbl: []const u8 = if (raw.label_utf8) |ptr| std.mem.span(ptr) else "";
-            var item = a11y.ActionItem.init(raw.action_id, lbl, raw.enabled != 0, .{ rx, ry, rw, rh });
+            const caps: u16 = if (raw.reserved == 0xFF)
+                0
+            else if (raw.reserved != 0)
+                @as(u16, raw.reserved)
+            else if (raw.checked != 0)
+                a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS
+            else
+                a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS;
+            var item = a11y.ActionItem.initWithCaps(raw.action_id, lbl, caps, raw.enabled != 0, .{ rx, ry, rw, rh });
             item.focused = raw.focused != 0;
             item.checked = raw.checked != 0;
             items[n] = item;

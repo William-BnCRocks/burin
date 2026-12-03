@@ -536,8 +536,38 @@ pub const ActionItem = struct {
     pub const CAP_INVOKE: u16 = 1 << 0;
     pub const CAP_TOGGLE: u16 = 1 << 1;
     pub const CAP_FOCUS: u16 = 1 << 2;
+    pub const CAP_SET_VALUE: u16 = 1 << 3;
+    pub const CAP_SCROLL: u16 = 1 << 4;
+    pub const CAP_NAVIGATE: u16 = 1 << 5;
+    pub const CAP_PICK: u16 = 1 << 6;
+    pub const CAP_SELECT: u16 = 1 << 7;
+    pub const CAP_INSPECT: u16 = 1 << 8;
+    pub const CAP_TRANSFORM: u16 = 1 << 9;
     /// Default capability bitmask for standard 2D UI buttons (`invoke = true`, `focus = true`).
     pub const DEFAULT_UI_BUTTON_CAPS: u16 = CAP_INVOKE | CAP_FOCUS;
+    /// Default capability bitmask for 2D toggle controls (`invoke = true`, `toggle = true`, `focus = true`).
+    pub const DEFAULT_UI_TOGGLE_CAPS: u16 = CAP_INVOKE | CAP_TOGGLE | CAP_FOCUS;
+    /// Default capability bitmask for 2D hyperlink controls (`invoke = true`, `navigate = true`, `focus = true`).
+    pub const DEFAULT_UI_LINK_CAPS: u16 = CAP_INVOKE | CAP_NAVIGATE | CAP_FOCUS;
+    /// Default capability bitmask for 2D text inputs (`focus = true`, `set_value = true`).
+    pub const DEFAULT_UI_INPUT_CAPS: u16 = CAP_FOCUS | CAP_SET_VALUE;
+
+    pub fn capabilitiesForRole(role: layout.Role) u16 {
+        return switch (role) {
+            .switch_ctrl => DEFAULT_UI_TOGGLE_CAPS,
+            .link => DEFAULT_UI_LINK_CAPS,
+            .input => DEFAULT_UI_INPUT_CAPS,
+            else => DEFAULT_UI_BUTTON_CAPS,
+        };
+    }
+
+    pub fn canFocus(self: *const ActionItem) bool {
+        return self.enabled and (self.capabilities_mask & CAP_FOCUS) != 0;
+    }
+
+    pub fn canInvoke(self: *const ActionItem) bool {
+        return self.enabled and (self.capabilities_mask & CAP_INVOKE) != 0;
+    }
 
     action_id: u32 = 0,
     enabled: bool = true,
@@ -673,14 +703,14 @@ pub const ActionSurface = struct {
     pub fn focusedItem(self: *const ActionSurface) ?*const ActionItem {
         if (self.focused_action_id == 0) return null;
         const item = self.findById(self.focused_action_id) orelse return null;
-        if (!item.enabled) return null;
+        if (!item.canFocus()) return null;
         return item;
     }
 
     fn syncFocusFlags(self: *ActionSurface) void {
         var i: u32 = 0;
         while (i < self.count) : (i += 1) {
-            self.items[i].focused = (self.items[i].action_id == self.focused_action_id and self.items[i].enabled);
+            self.items[i].focused = (self.items[i].action_id == self.focused_action_id and self.items[i].canFocus());
         }
     }
 
@@ -705,7 +735,7 @@ pub const ActionSurface = struct {
             if (exists) continue;
             if (new_count >= MAX_SURFACE_ACTIONS) break;
             deduped[new_count] = raw;
-            if (raw.focused and raw.enabled and explicit_focus_id == 0) {
+            if (raw.focused and deduped[new_count].canFocus() and explicit_focus_id == 0) {
                 explicit_focus_id = raw.action_id;
             }
             new_count += 1;
@@ -738,11 +768,11 @@ pub const ActionSurface = struct {
             self.structure_changed = false;
         }
 
-        // Preserve existing focus across repaints whenever the focused action is still present and enabled.
+        // Preserve existing focus across repaints whenever the focused action is still present and focusable.
         var keep_focus = false;
         if (self.focused_action_id != 0) {
             if (self.findById(self.focused_action_id)) |existing| {
-                if (existing.enabled) keep_focus = true;
+                if (existing.canFocus()) keep_focus = true;
             }
         }
 
@@ -753,7 +783,7 @@ pub const ActionSurface = struct {
                 self.focused_action_id = 0;
                 var k: u32 = 0;
                 while (k < self.count) : (k += 1) {
-                    if (self.items[k].enabled) {
+                    if (self.items[k].canFocus()) {
                         self.focused_action_id = self.items[k].action_id;
                         break;
                     }
@@ -774,7 +804,13 @@ pub const ActionSurface = struct {
             if (sn.id == 0) continue;
             switch (sn.role) {
                 .button, .tab, .switch_ctrl, .link => {
-                    var item = ActionItem.init(sn.id, sn.labelSlice(), sn.focusable, sn.rect);
+                    var item = ActionItem.initWithCaps(
+                        sn.id,
+                        sn.labelSlice(),
+                        ActionItem.capabilitiesForRole(sn.role),
+                        sn.focusable,
+                        sn.rect,
+                    );
                     item.checked = sn.checked;
                     temp[n_items] = item;
                     n_items += 1;
@@ -797,7 +833,13 @@ pub const ActionSurface = struct {
             switch (n.style.role) {
                 .button, .tab, .switch_ctrl, .link => {
                     const lbl_len: usize = @min(@as(usize, n.label_len), 64);
-                    var item = ActionItem.init(n.id, n.label[0..lbl_len], n.style.focusable, n.presentedRect());
+                    var item = ActionItem.initWithCaps(
+                        n.id,
+                        n.label[0..lbl_len],
+                        ActionItem.capabilitiesForRole(n.style.role),
+                        n.style.focusable,
+                        n.presentedRect(),
+                    );
                     item.checked = n.style.checked;
                     temp[n_items] = item;
                     n_items += 1;
@@ -940,7 +982,9 @@ pub const ActionSurface = struct {
         };
         try inbox.push(inv);
         self.next_seq +%= 1;
-        self.focused_action_id = action_id;
+        if (item.canFocus()) {
+            self.focused_action_id = action_id;
+        }
         self.syncFocusFlags();
         return inv;
     }
@@ -982,7 +1026,9 @@ pub const ActionSurface = struct {
                 };
                 try inbox.push(inv);
                 self.next_seq +%= 1;
-                self.focused_action_id = item.action_id;
+                if (item.canFocus()) {
+                    self.focused_action_id = item.action_id;
+                }
                 self.syncFocusFlags();
                 return inv;
             }
@@ -1082,7 +1128,8 @@ pub fn ActionInbox(comptime capacity: usize) type {
                 ) orelse {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
-                };
+                }
+                ;
                 inv.logical_x = pt[0];
                 inv.logical_y = pt[1];
                 return inv;
