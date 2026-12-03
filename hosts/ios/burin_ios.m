@@ -81,7 +81,7 @@ int burin_ios_validate_framebuffer_budget(
     double ph_d = (double)logical_h * (double)scale_factor + 0.5;
     if (pw_d < 1.0) pw_d = 1.0;
     if (ph_d < 1.0) ph_d = 1.0;
-    if (pw_d > (double)BURIN_IOS_MAX_PHYSICAL_DIM || ph_d > (double)BURIN_IOS_MAX_PHYSICAL_DIM) {
+    if (pw_d >= (double)BURIN_IOS_MAX_PHYSICAL_DIM + 1.0 || ph_d >= (double)BURIN_IOS_MAX_PHYSICAL_DIM + 1.0) {
         return -1;
     }
     uint32_t pw = (uint32_t)pw_d;
@@ -202,6 +202,13 @@ static int burin_ios_session_init_in_place(
     if (req_w > BURIN_IOS_MAX_DIM || req_h > BURIN_IOS_MAX_DIM) {
         return -1;
     }
+    float req_scale = (cfg && burin_ios_is_finite(cfg->scale_factor) &&
+                       cfg->scale_factor >= 0.5f && cfg->scale_factor <= 4.0f)
+                          ? cfg->scale_factor
+                          : 3.0f;
+    if (burin_ios_validate_framebuffer_budget(req_w, req_h, req_scale, NULL, NULL, NULL) != 0) {
+        return -1;
+    }
 
     if (s->initialized) {
         burin_ios_session_reset_fields(s);
@@ -223,11 +230,7 @@ static int burin_ios_session_init_in_place(
 
     uint32_t width  = req_w;
     uint32_t height = req_h;
-
-    float scale = (burin_ios_is_finite(s->cfg.scale_factor) &&
-                   s->cfg.scale_factor >= 0.5f && s->cfg.scale_factor <= 4.0f)
-                      ? s->cfg.scale_factor
-                      : 3.0f;
+    float scale     = req_scale;
 
     s->rt.surface_id      = 1U;
     s->rt.width           = width;
@@ -1015,6 +1018,9 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     NSRange _markedRange;
     NSRange _selectedRange;
     UITextInputStringTokenizer *_tokenizer;
+    uint32_t _lastFailedW;
+    uint32_t _lastFailedH;
+    float _lastFailedScale;
 }
 @property (nonatomic, assign) CFTimeInterval lastFrameTime;
 @property (nonatomic, assign) uintptr_t primaryTouchPtr;
@@ -1041,12 +1047,24 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     cfg.width = (bsz.width > 1.0) ? (uint32_t)(bsz.width + 0.5) : 393U;
     cfg.height = (bsz.height > 1.0) ? (uint32_t)(bsz.height + 0.5) : 852U;
     cfg.scale_factor = (self.contentScaleFactor > 0.0) ? (float)self.contentScaleFactor : 3.0f;
+    if (_lastFailedW == cfg.width && _lastFailedH == cfg.height && _lastFailedScale == cfg.scale_factor) {
+        return NULL;
+    }
     if (g_ios_has_default_cb) {
         cfg.user_data = g_ios_default_user_data;
     }
     const BurinMobileCallbacks *cb_ptr = g_ios_has_default_cb ? &g_ios_default_cb : NULL;
     _session = burin_ios_session_create(&cfg, cb_ptr);
     _ownsSession = (_session != NULL);
+    if (_session) {
+        _lastFailedW = 0U;
+        _lastFailedH = 0U;
+        _lastFailedScale = 0.0f;
+    } else {
+        _lastFailedW = cfg.width;
+        _lastFailedH = cfg.height;
+        _lastFailedScale = cfg.scale_factor;
+    }
     return _session;
 }
 
@@ -1056,6 +1074,9 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     }
     _session = session;
     _ownsSession = takeOwnership;
+    _lastFailedW = 0U;
+    _lastFailedH = 0U;
+    _lastFailedScale = 0.0f;
 }
 
 - (nullable BurinIOSSession *)session {
@@ -1567,14 +1588,19 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 }
 
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
-    (void)view;
     BurinIOSSession *s = [self burinEnsureSession];
     if (!s) return;
     CGFloat scale = self.contentScaleFactor > 0.0 ? self.contentScaleFactor : 1.0;
     uint32_t lw = (uint32_t)(size.width / scale + 0.5);
     uint32_t lh = (uint32_t)(size.height / scale + 0.5);
-    if (lw > 0 && lh > 0 && lw <= BURIN_IOS_MAX_DIM && lh <= BURIN_IOS_MAX_DIM) {
-        (void)burin_ios_session_resize(s, lw, lh, (float)scale, [self burinCurrentOrientation]);
+    if (lw == 0 || lh == 0 || lw > BURIN_IOS_MAX_DIM || lh > BURIN_IOS_MAX_DIM ||
+        burin_ios_session_resize(s, lw, lh, (float)scale, [self burinCurrentOrientation]) < 0) {
+        if (s->fb_w > 0 && s->fb_h > 0) {
+            CGSize clamped = CGSizeMake((CGFloat)s->fb_w, (CGFloat)s->fb_h);
+            if (view.drawableSize.width != clamped.width || view.drawableSize.height != clamped.height) {
+                view.drawableSize = clamped;
+            }
+        }
     }
 }
 
@@ -1592,9 +1618,14 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     uint32_t fw = 0, fh = 0;
     size_t rgba_cap = 0;
     const uint8_t *rgba = burin_ios_session_framebuffer_bgra(s, &fw, &fh, &rgba_cap);
-    id<CAMetalDrawable> drawable = view.currentDrawable;
-    if (!drawable || !self.commandQueue || !self.device || !rgba) return;
+    if (!self.commandQueue || !self.device || !rgba) return;
     if (fw == 0 || fh == 0 || (size_t)fw * (size_t)fh * 4U > rgba_cap) return;
+    if (view.drawableSize.width != (CGFloat)fw || view.drawableSize.height != (CGFloat)fh) {
+        view.drawableSize = CGSizeMake((CGFloat)fw, (CGFloat)fh);
+    }
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (!drawable) return;
+    if (drawable.texture.width != (NSUInteger)fw || drawable.texture.height != (NSUInteger)fh) return;
 
     dispatch_semaphore_t sema = _frameSema;
     if (sema) {
