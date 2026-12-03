@@ -389,6 +389,8 @@ pub const HitTestSnapshot = struct {
             const b = &surface.items[i];
             if (a.action_id != b.action_id or
                 a.node_incarnation != b.node_incarnation or
+                a.enabled != b.enabled or
+                a.capabilities_mask != b.capabilities_mask or
                 a.rect[0] != b.rect[0] or
                 a.rect[1] != b.rect[1] or
                 a.rect[2] != b.rect[2] or
@@ -746,6 +748,13 @@ pub const DualTrackSurface = struct {
             return .{ .status = .target_not_found, .latest_frame = latest };
         };
         const hit = &snap.items[hit_idx];
+        if (!hit.enabled) {
+            return .{ .status = .target_disabled, .resolved_node_id = hit.action_id, .latest_frame = latest };
+        }
+        const hit_caps = ActionCapabilities.fromU16(hit.capabilities_mask);
+        if (!hit_caps.supports(kind)) {
+            return .{ .status = .unsupported_action, .resolved_node_id = hit.action_id, .latest_frame = latest };
+        }
         const hit_node_inc = snap.node_incarnations[hit_idx];
         const live = self.findLiveItem(hit.action_id) orelse {
             return .{ .status = .target_not_found, .latest_frame = latest };
@@ -928,6 +937,12 @@ test "3D scene prop capability enforcement, focus skips non-focusable props, and
     surf.publishSemantic(&nodes_upgraded);
     try std.testing.expect(surf.frame.action_gen > f1.action_gen);
 
+    // Capability mutation invalidates f1's snapshot until a fresh retained frame is presented.
+    const invalidated_non_retained = surf.presentFrame(1280, 720, 0x1FFE, false);
+    try std.testing.expectEqual(@as(u64, 0), invalidated_non_retained.hit_test_snapshot_id);
+    const f2 = surf.presentFrame(1280, 720, 0x1FFF, true);
+    try std.testing.expect(f2.hit_test_snapshot_id > f1.hit_test_snapshot_id);
+
     // Reliable input (key_down + key_up) survives multiple dropped media frames in strict order.
     var key_down: protocol.Command = .{
         .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 1 },
@@ -948,7 +963,7 @@ test "3D scene prop capability enforcement, focus skips non-focusable props, and
     try std.testing.expect(surf.dropped_media_frames >= 5);
 
     // Non-retained frames resolve spatial clicks through their active hit_test_snapshot_id while it remains in the ring.
-    try std.testing.expectEqual(f1.hit_test_snapshot_id, non_retained_frame.hit_test_snapshot_id);
+    try std.testing.expectEqual(f2.hit_test_snapshot_id, non_retained_frame.hit_test_snapshot_id);
     const click_non_retained = surf.resolveSpatialAction(
         non_retained_frame.surface_incarnation,
         non_retained_frame.presentation_frame_id,
@@ -1199,4 +1214,39 @@ test "Reused node ID rejection on retained snapshots, monotonic DualTrackSurface
         error.InvalidIncarnation,
         DualTrackSurface.initWithIncarnation(11, all_caps, .media_frame, f1.surface_incarnation),
     );
+}
+
+test "DualTrackSurface rejects snapshot-disabled clicks, retired explicit incarnations, and delayed clicks after recreate" {
+    var surf = DualTrackSurface.init(11, ActionCapabilities.uiButton(), .media_frame);
+    const btn_disabled = a11y.ActionItem.init(101, "Submit", false, .{ 10, 10, 80, 32 }).withIncarnation(5);
+    surf.action_surface.publish(&.{btn_disabled});
+    const f1 = surf.presentFrame(800, 600, 1, true);
+
+    // Re-enable the same node in live surface; a delayed spatial click against f1 must still be rejected as target_disabled.
+    const btn_enabled = a11y.ActionItem.init(101, "Submit", true, .{ 10, 10, 80, 32 }).withIncarnation(5);
+    surf.action_surface.publish(&.{btn_enabled});
+    const disabled_click = surf.resolveSpatialAction(f1.surface_incarnation, f1.presentation_frame_id, 20, 20, .invoke);
+    try std.testing.expectEqual(ActionStatus.target_disabled, disabled_click.status);
+
+    // Replace node 101 with incarnation 8, then attempt to replay retired explicit incarnation 5.
+    const btn_v2 = a11y.ActionItem.init(101, "Submit", true, .{ 10, 10, 80, 32 }).withIncarnation(8);
+    surf.action_surface.publish(&.{btn_v2});
+    const btn_replay = a11y.ActionItem.init(101, "Submit", true, .{ 10, 10, 80, 32 }).withIncarnation(5);
+    surf.action_surface.publish(&.{btn_replay});
+    const live_after_replay = surf.findLiveItem(101) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(live_after_replay.node_incarnation > 8);
+
+    // Delayed spatial click after surface recreate() must be rejected as stale_incarnation.
+    const f_before_recreate = surf.presentFrame(800, 600, 1, true);
+    surf.recreate();
+    surf.action_surface.publish(&.{btn_enabled});
+    _ = surf.presentFrame(800, 600, 1, true);
+    const after_recreate = surf.resolveSpatialAction(
+        f_before_recreate.surface_incarnation,
+        f_before_recreate.presentation_frame_id,
+        20,
+        20,
+        .invoke,
+    );
+    try std.testing.expectEqual(ActionStatus.stale_incarnation, after_recreate.status);
 }
