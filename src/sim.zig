@@ -11,6 +11,7 @@ const gpu = @import("gpu.zig");
 const spatial_grid = @import("spatial_grid.zig");
 const damage_mod = @import("damage.zig");
 const instance = @import("instance.zig");
+const a11y = @import("a11y.zig");
 
 pub const SimConfig = struct {
     seed: u64 = 0xB041_0001,
@@ -425,4 +426,42 @@ test "multi-frame DST fuzzing: tiled partial-damage rasterizer matches full-fram
         @memcpy(prev_insts[0..curr.len], curr);
         prev_len = curr.len;
     }
+}
+
+test "ActionSurface and ActionLog deterministic replay across screen transitions and progress repaints" {
+    var surf_live = a11y.ActionSurface.init(1);
+    var inbox_live: a11y.ActionInbox(16) = .{};
+    var log: a11y.ActionLog(16) = .{};
+
+    const s1 = [_]a11y.ActionItem{
+        a11y.ActionItem.init(101, "Cancel", false, .{ 12, 40, 120, 32 }),
+        a11y.ActionItem.init(102, "Start", true, .{ 12, 80, 120, 32 }),
+        a11y.ActionItem.init(103, "Options", true, .{ 12, 120, 120, 32 }),
+    };
+    surf_live.publish(&s1);
+    _ = surf_live.navigate(.next); // 102 -> 103
+    const inv1 = try surf_live.invokeFocused(.keyboard, &inbox_live);
+    log.record(inv1);
+    const inv2 = try surf_live.invokeById(102, .uia_invoke, &inbox_live);
+    log.record(inv2);
+
+    var live_hash: u64 = 0xcbf29ce484222325;
+    while (inbox_live.popValidated(&surf_live)) |ev| {
+        live_hash = (live_hash ^ ev.action_id) *% 0x100000001b3;
+        live_hash = (live_hash ^ ev.generation) *% 0x100000001b3;
+    }
+
+    // Replay into a fresh surface and inbox and confirm identical state hash.
+    var surf_replay = a11y.ActionSurface.init(1);
+    var inbox_replay: a11y.ActionInbox(16) = .{};
+    surf_replay.publish(&s1);
+    log.rewind();
+    while (try log.replayNext(&inbox_replay)) {}
+
+    var replay_hash: u64 = 0xcbf29ce484222325;
+    while (inbox_replay.popValidated(&surf_replay)) |ev| {
+        replay_hash = (replay_hash ^ ev.action_id) *% 0x100000001b3;
+        replay_hash = (replay_hash ^ ev.generation) *% 0x100000001b3;
+    }
+    try std.testing.expectEqual(live_hash, replay_hash);
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const layout = @import("layout.zig");
 const dom_patch = @import("etch_dom_patch.zig");
+const event_inbox = @import("event_inbox.zig");
 
 pub const A11ySnapshotNode = struct {
     id: u32 = 0,
@@ -512,4 +513,649 @@ test "a11y ARIA DOM mirror nests tabs inside tablist (including inside nav) and 
     const html2 = fbs2.buffered();
     try std.testing.expect(std.mem.indexOf(u8, html2, "<button type=\"button\" data-node-id=\"5\" aria-pressed=\"false\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, html2, "<button type=\"button\" data-node-id=\"6\" tabindex=\"0\"") != null);
+}
+
+pub const MAX_SURFACE_ACTIONS: usize = 32;
+
+pub const ActionInvokeSource = enum(u8) {
+    pointer = 0,
+    keyboard = 1,
+    uia_invoke = 2,
+};
+
+pub const ActionNavKey = enum(u8) {
+    next = 0,
+    prev = 1,
+    first = 2,
+    last = 3,
+};
+
+/// Named, geometry-backed canvas action published by a surface for keyboard navigation
+/// and Windows UI Automation (`IRawElementProviderFragment` + `IInvokeProvider`).
+pub const ActionItem = struct {
+    action_id: u32 = 0,
+    enabled: bool = true,
+    focused: bool = false,
+    checked: bool = false,
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+    label: [64]u8 = @splat(0),
+    label_len: u8 = 0,
+
+    pub fn init(
+        action_id: u32,
+        label_str: []const u8,
+        enabled: bool,
+        rect: [4]f32,
+    ) ActionItem {
+        var item: ActionItem = .{
+            .action_id = action_id,
+            .enabled = enabled,
+            .rect = rect,
+        };
+        item.setLabel(label_str);
+        return item;
+    }
+
+    pub fn setLabel(self: *ActionItem, label_str: []const u8) void {
+        const n = utf8SafePrefixLen(label_str, self.label.len);
+        @memset(&self.label, 0);
+        if (n > 0) @memcpy(self.label[0..n], label_str[0..n]);
+        self.label_len = @intCast(n);
+    }
+
+    pub fn labelSlice(self: *const ActionItem) []const u8 {
+        const n: usize = @min(@as(usize, self.label_len), self.label.len);
+        return self.label[0..n];
+    }
+
+    /// Returns the logical center `(cx, cy)` of the action's bounding box so non-pointer
+    /// invocations (keyboard/UIA) route to the exact same coordinates as pointer clicks.
+    pub fn centerLogical(self: *const ActionItem) [2]f32 {
+        return .{
+            self.rect[0] + self.rect[2] * 0.5,
+            self.rect[1] + self.rect[3] * 0.5,
+        };
+    }
+
+    pub fn containsPoint(self: *const ActionItem, x: f32, y: f32) bool {
+        if (self.rect[2] <= 0.0 or self.rect[3] <= 0.0) return false;
+        return x >= self.rect[0] and x < (self.rect[0] + self.rect[2]) and
+            y >= self.rect[1] and y < (self.rect[1] + self.rect[3]);
+    }
+};
+
+/// Generation-stamped action invocation record enqueued by pointer, keyboard, or UIA
+/// and validated at the start of the frame against the active `ActionSurface`.
+pub const ActionInvocation = struct {
+    surface_id: u32 = 1,
+    action_id: u32 = 0,
+    generation: u64 = 0,
+    logical_x: f32 = 0,
+    logical_y: f32 = 0,
+    source: ActionInvokeSource = .pointer,
+    seq: u64 = 0,
+    timestamp_ns: u64 = 0,
+};
+
+/// Generation-stamped per-surface action snapshot that exposes named canvas actions
+/// by stable `action_id`, preserves keyboard/UIA focus across progress repaints, and
+/// bumps `generation` whenever structural command availability changes.
+pub const ActionSurface = struct {
+    surface_id: u32 = 1,
+    generation: u64 = 0,
+    focused_action_id: u32 = 0,
+    structure_changed: bool = false,
+    items: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{}),
+    count: u32 = 0,
+    next_seq: u64 = 1,
+
+    pub fn init(surface_id: u32) ActionSurface {
+        return .{
+            .surface_id = if (surface_id != 0) surface_id else 1,
+            .generation = 0,
+            .focused_action_id = 0,
+            .structure_changed = false,
+            .count = 0,
+            .next_seq = 1,
+        };
+    }
+
+    pub fn reset(self: *ActionSurface) void {
+        self.count = 0;
+        self.focused_action_id = 0;
+        self.structure_changed = true;
+        self.bumpGeneration();
+    }
+
+    fn bumpGeneration(self: *ActionSurface) void {
+        self.generation +%= 1;
+        if (self.generation == 0) self.generation = 1;
+    }
+
+    pub fn slice(self: *const ActionSurface) []const ActionItem {
+        return self.items[0..self.count];
+    }
+
+    pub fn findById(self: *const ActionSurface, action_id: u32) ?*const ActionItem {
+        if (action_id == 0) return null;
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            if (self.items[i].action_id == action_id) return &self.items[i];
+        }
+        return null;
+    }
+
+    pub fn focusedItem(self: *const ActionSurface) ?*const ActionItem {
+        if (self.focused_action_id == 0) return null;
+        const item = self.findById(self.focused_action_id) orelse return null;
+        if (!item.enabled) return null;
+        return item;
+    }
+
+    fn syncFocusFlags(self: *ActionSurface) void {
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            self.items[i].focused = (self.items[i].action_id == self.focused_action_id and self.items[i].enabled);
+        }
+    }
+
+    /// Publishes the current frame's canvas actions for this surface.
+    /// - Preserves `focused_action_id` across progress repaints if the focused action remains present and enabled.
+    /// - Advances `generation` only when the ordered `(action_id, enabled)` command set changes.
+    pub fn publish(self: *ActionSurface, new_items: []const ActionItem) void {
+        var deduped: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
+        var new_count: u32 = 0;
+        var explicit_focus_id: u32 = 0;
+
+        for (new_items) |raw| {
+            if (raw.action_id == 0) continue;
+            var exists = false;
+            var j: u32 = 0;
+            while (j < new_count) : (j += 1) {
+                if (deduped[j].action_id == raw.action_id) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (exists) continue;
+            if (new_count >= MAX_SURFACE_ACTIONS) break;
+            deduped[new_count] = raw;
+            if (raw.focused and raw.enabled and explicit_focus_id == 0) {
+                explicit_focus_id = raw.action_id;
+            }
+            new_count += 1;
+        }
+
+        var sig_changed = (self.generation == 0) or (new_count != self.count);
+        if (!sig_changed) {
+            var i: u32 = 0;
+            while (i < new_count) : (i += 1) {
+                if (self.items[i].action_id != deduped[i].action_id or
+                    self.items[i].enabled != deduped[i].enabled)
+                {
+                    sig_changed = true;
+                    break;
+                }
+            }
+        }
+
+        self.count = new_count;
+        var i: u32 = 0;
+        while (i < new_count) : (i += 1) {
+            self.items[i] = deduped[i];
+        }
+
+        if (sig_changed) {
+            self.bumpGeneration();
+            self.structure_changed = true;
+        } else {
+            self.structure_changed = false;
+        }
+
+        // Preserve existing focus across repaints whenever the focused action is still present and enabled.
+        var keep_focus = false;
+        if (self.focused_action_id != 0) {
+            if (self.findById(self.focused_action_id)) |existing| {
+                if (existing.enabled) keep_focus = true;
+            }
+        }
+
+        if (!keep_focus) {
+            if (explicit_focus_id != 0) {
+                self.focused_action_id = explicit_focus_id;
+            } else {
+                self.focused_action_id = 0;
+                var k: u32 = 0;
+                while (k < self.count) : (k += 1) {
+                    if (self.items[k].enabled) {
+                        self.focused_action_id = self.items[k].action_id;
+                        break;
+                    }
+                }
+            }
+        }
+        self.syncFocusFlags();
+    }
+
+    /// Populates `ActionSurface` from an `A11ySnapshot` by extracting interactive action roles
+    /// (`.button`, `.tab`, `.switch_ctrl`, `.link`), mapping `node.focusable` to `enabled`.
+    pub fn captureFromSnapshot(self: *ActionSurface, snap: *const A11ySnapshot) void {
+        var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
+        var n_items: usize = 0;
+        var i: u32 = 0;
+        while (i < snap.count and n_items < MAX_SURFACE_ACTIONS) : (i += 1) {
+            const sn = &snap.nodes[i];
+            if (sn.id == 0) continue;
+            switch (sn.role) {
+                .button, .tab, .switch_ctrl, .link => {
+                    var item = ActionItem.init(sn.id, sn.labelSlice(), sn.focusable, sn.rect);
+                    item.checked = sn.checked;
+                    temp[n_items] = item;
+                    n_items += 1;
+                },
+                else => {},
+            }
+        }
+        self.publish(temp[0..n_items]);
+    }
+
+    /// Populates `ActionSurface` directly from a laid-out `LayoutArena`.
+    pub fn captureFromArena(self: *ActionSurface, arena: *const layout.LayoutArena) void {
+        var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
+        var n_items: usize = 0;
+        const order = arena.order_buf[0..arena.order_len];
+        for (order) |idx| {
+            if (n_items >= MAX_SURFACE_ACTIONS) break;
+            const n = &arena.nodes[idx];
+            if (!n.alive or n.id == 0) continue;
+            switch (n.style.role) {
+                .button, .tab, .switch_ctrl, .link => {
+                    const lbl_len: usize = @min(@as(usize, n.label_len), 64);
+                    var item = ActionItem.init(n.id, n.label[0..lbl_len], n.style.focusable, n.presentedRect());
+                    item.checked = n.style.checked;
+                    temp[n_items] = item;
+                    n_items += 1;
+                },
+                else => {},
+            }
+        }
+        self.publish(temp[0..n_items]);
+    }
+
+    pub fn focusById(self: *ActionSurface, action_id: u32) error{ ActionNotFound, ActionDisabled }!void {
+        const item = self.findById(action_id) orelse return error.ActionNotFound;
+        if (!item.enabled) return error.ActionDisabled;
+        self.focused_action_id = action_id;
+        self.syncFocusFlags();
+    }
+
+    /// Navigates focus across enabled actions without a pointer (`next`, `prev`, `first`, `last`).
+    /// Disabled actions are skipped automatically. Returns the newly focused `action_id` (or `0` if none).
+    pub fn navigate(self: *ActionSurface, key: ActionNavKey) u32 {
+        if (self.count == 0) {
+            self.focused_action_id = 0;
+            return 0;
+        }
+
+        var enabled_indices: [MAX_SURFACE_ACTIONS]u32 = @splat(0);
+        var enabled_count: usize = 0;
+        var current_pos: ?usize = null;
+
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            if (self.items[i].enabled) {
+                if (self.items[i].action_id == self.focused_action_id) {
+                    current_pos = enabled_count;
+                }
+                enabled_indices[enabled_count] = i;
+                enabled_count += 1;
+            }
+        }
+
+        if (enabled_count == 0) {
+            self.focused_action_id = 0;
+            self.syncFocusFlags();
+            return 0;
+        }
+
+        const target_pos: usize = switch (key) {
+            .first => 0,
+            .last => enabled_count - 1,
+            .next => if (current_pos) |pos| (pos + 1) % enabled_count else 0,
+            .prev => if (current_pos) |pos| (pos + enabled_count - 1) % enabled_count else enabled_count - 1,
+        };
+
+        const chosen_idx = enabled_indices[target_pos];
+        self.focused_action_id = self.items[chosen_idx].action_id;
+        self.syncFocusFlags();
+        return self.focused_action_id;
+    }
+
+    /// Invokes a published action by its stable `action_id` (used by Windows UIA `IInvokeProvider::Invoke`
+    /// and programmatic automation). Rejects removed (`error.ActionNotFound`) and disabled (`error.ActionDisabled`)
+    /// commands before enqueuing into `inbox`.
+    pub fn invokeById(
+        self: *ActionSurface,
+        action_id: u32,
+        source: ActionInvokeSource,
+        inbox: anytype,
+    ) error{ ActionNotFound, ActionDisabled, InboxFull }!ActionInvocation {
+        const item = self.findById(action_id) orelse return error.ActionNotFound;
+        if (!item.enabled) return error.ActionDisabled;
+
+        self.focused_action_id = action_id;
+        self.syncFocusFlags();
+
+        const center = item.centerLogical();
+        const seq = self.next_seq;
+        self.next_seq +%= 1;
+        const inv: ActionInvocation = .{
+            .surface_id = self.surface_id,
+            .action_id = item.action_id,
+            .generation = self.generation,
+            .logical_x = center[0],
+            .logical_y = center[1],
+            .source = source,
+            .seq = seq,
+            .timestamp_ns = seq * 1000,
+        };
+        try inbox.push(inv);
+        return inv;
+    }
+
+    /// Invokes the currently focused action (`Enter` / `Space` keyboard activation).
+    pub fn invokeFocused(
+        self: *ActionSurface,
+        source: ActionInvokeSource,
+        inbox: anytype,
+    ) error{ ActionNotFound, ActionDisabled, InboxFull }!ActionInvocation {
+        if (self.focused_action_id == 0) return error.ActionNotFound;
+        return self.invokeById(self.focused_action_id, source, inbox);
+    }
+
+    /// Hit-tests a logical pointer coordinate `(logical_x, logical_y)` in reverse painter's order
+    /// and routes the click into the exact same `ActionInvocation` pipeline as keyboard and UIA.
+    pub fn invokeAtPoint(
+        self: *ActionSurface,
+        logical_x: f32,
+        logical_y: f32,
+        inbox: anytype,
+    ) error{ ActionNotFound, ActionDisabled, InboxFull }!ActionInvocation {
+        var i: usize = self.count;
+        while (i > 0) {
+            i -= 1;
+            const item = &self.items[i];
+            if (item.containsPoint(logical_x, logical_y)) {
+                if (!item.enabled) return error.ActionDisabled;
+                self.focused_action_id = item.action_id;
+                self.syncFocusFlags();
+                const seq = self.next_seq;
+                self.next_seq +%= 1;
+                const inv: ActionInvocation = .{
+                    .surface_id = self.surface_id,
+                    .action_id = item.action_id,
+                    .generation = self.generation,
+                    .logical_x = logical_x,
+                    .logical_y = logical_y,
+                    .source = .pointer,
+                    .seq = seq,
+                    .timestamp_ns = seq * 1000,
+                };
+                try inbox.push(inv);
+                return inv;
+            }
+        }
+        return error.ActionNotFound;
+    }
+};
+
+/// Static-capacity, lock-free SPSC ring buffer for canvas action invocations from UIA COM threads,
+/// keyboard navigation, and pointer input, with frame-boundary generation validation.
+pub fn ActionInbox(comptime capacity: usize) type {
+    comptime {
+        assert(capacity >= 2);
+        assert((capacity & (capacity - 1)) == 0);
+    }
+
+    return struct {
+        const Self = @This();
+        const MASK: usize = capacity - 1;
+
+        slots: [capacity]ActionInvocation = @splat(.{}),
+        head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        tail: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        stale_rejected: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        wake_hook: event_inbox.WakeHook = .{},
+
+        pub fn reset(self: *Self) void {
+            self.head.store(0, .release);
+            self.tail.store(0, .release);
+            self.dropped.store(0, .release);
+            self.stale_rejected.store(0, .release);
+        }
+
+        pub fn setWakeHook(self: *Self, hook: event_inbox.WakeHook) void {
+            self.wake_hook = hook;
+        }
+
+        pub fn len(self: *const Self) usize {
+            const t = self.tail.load(.acquire);
+            const h = self.head.load(.acquire);
+            const diff = h -% t;
+            return if (diff > capacity) 0 else diff;
+        }
+
+        pub fn droppedCount(self: *const Self) u64 {
+            return self.dropped.load(.acquire);
+        }
+
+        pub fn staleRejectedCount(self: *const Self) u64 {
+            return self.stale_rejected.load(.acquire);
+        }
+
+        pub fn push(self: *Self, inv: ActionInvocation) error{InboxFull}!void {
+            const h = self.head.load(.monotonic);
+            const t = self.tail.load(.acquire);
+            if ((h -% t) >= capacity) {
+                _ = self.dropped.fetchAdd(1, .monotonic);
+                return error.InboxFull;
+            }
+            self.slots[h & MASK] = inv;
+            self.head.store(h +% 1, .release);
+            self.wake_hook.signal();
+        }
+
+        pub fn popRaw(self: *Self) ?ActionInvocation {
+            const t = self.tail.load(.monotonic);
+            const h = self.head.load(.acquire);
+            if (t == h) return null;
+            const inv = self.slots[t & MASK];
+            self.tail.store(t +% 1, .release);
+            return inv;
+        }
+
+        /// Pops the next queued invocation that matches `surface.surface_id`, `surface.generation`,
+        /// and a currently live, enabled `ActionItem`. Automatically discards stale invocations
+        /// queued before a screen transition or command disablement.
+        pub fn popValidated(self: *Self, surface: *const ActionSurface) ?ActionInvocation {
+            while (self.popRaw()) |inv| {
+                if (inv.surface_id != surface.surface_id or inv.generation != surface.generation) {
+                    _ = self.stale_rejected.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                const item = surface.findById(inv.action_id) orelse {
+                    _ = self.stale_rejected.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                if (!item.enabled) {
+                    _ = self.stale_rejected.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                return inv;
+            }
+            return null;
+        }
+
+        pub fn drainValidated(self: *Self, surface: *const ActionSurface, out: []ActionInvocation) usize {
+            var n: usize = 0;
+            while (n < out.len) {
+                const inv = self.popValidated(surface) orelse break;
+                out[n] = inv;
+                n += 1;
+            }
+            return n;
+        }
+    };
+}
+
+/// Deterministic bounded action log for recording and replaying accessibility/keyboard/pointer
+/// action invocations in headless simulation tests (`src/sim.zig`).
+pub fn ActionLog(comptime max_events: usize) type {
+    comptime {
+        assert(max_events > 0);
+    }
+
+    return struct {
+        const Self = @This();
+
+        entries: [max_events]ActionInvocation = @splat(.{}),
+        count: usize = 0,
+        cursor: usize = 0,
+
+        pub fn reset(self: *Self) void {
+            self.count = 0;
+            self.cursor = 0;
+        }
+
+        pub fn record(self: *Self, inv: ActionInvocation) void {
+            if (self.count < max_events) {
+                self.entries[self.count] = inv;
+                self.count += 1;
+            }
+        }
+
+        pub fn rewind(self: *Self) void {
+            self.cursor = 0;
+        }
+
+        pub fn replayNext(self: *Self, inbox: anytype) !bool {
+            if (self.cursor >= self.count) return false;
+            const inv = self.entries[self.cursor];
+            try inbox.push(inv);
+            self.cursor += 1;
+            return true;
+        }
+    };
+}
+
+fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
+    if (slice.len <= max_bytes) return slice.len;
+    var end = max_bytes;
+    while (end > 0 and (slice[end] & 0xC0) == 0x80) {
+        end -= 1;
+    }
+    return end;
+}
+
+test "ActionSurface exposes canvas actions by stable ID, rejects disabled/stale commands, preserves focus across progress repaints, and routes pointer and non-pointer invocations identically" {
+    const kit = @import("kit.zig");
+    const theme = @import("theme.zig");
+    const atlas_mod = @import("atlas.zig");
+    const instance = @import("instance.zig");
+    const hit_test = @import("hit_test.zig");
+
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    var surface = ActionSurface.init(2);
+    var inbox: ActionInbox(16) = .{};
+
+    // Screen 1: Popup with 3 actions (401 disabled, 402 enabled, 403 enabled).
+    const screen1_actions = [_]ActionItem{
+        ActionItem.init(401, "Pause Transfer", false, .{ 16, 60, 288, 36 }),
+        ActionItem.init(402, "Send File", true, .{ 16, 108, 288, 36 }),
+        ActionItem.init(403, "Open Settings", true, .{ 16, 156, 288, 36 }),
+    };
+    surface.publish(&screen1_actions);
+    const gen1 = surface.generation;
+    try std.testing.expectEqual(@as(u64, 1), gen1);
+    // Initial focus skips disabled 401 and lands on 402.
+    try std.testing.expectEqual(@as(u32, 402), surface.focused_action_id);
+
+    // 1. Disabled command cannot be focused or run (via UIA ID or pointer).
+    try std.testing.expectError(error.ActionDisabled, surface.focusById(401));
+    try std.testing.expectError(error.ActionDisabled, surface.invokeById(401, .uia_invoke, &inbox));
+    try std.testing.expectError(error.ActionDisabled, surface.invokeAtPoint(160.0, 78.0, &inbox));
+    try std.testing.expectEqual(@as(usize, 0), inbox.len());
+
+    // 2. Navigate without a pointer: Tab moves 402 -> 403 -> wraps to 402 (skipping disabled 401).
+    try std.testing.expectEqual(@as(u32, 403), surface.navigate(.next));
+    try std.testing.expectEqual(@as(u32, 402), surface.navigate(.next));
+    try std.testing.expectEqual(@as(u32, 403), surface.navigate(.prev));
+
+    // 3. Progress repaints preserve focus and do not churn generation.
+    const progress_steps = [_]f32{ 0.15, 0.45, 0.75, 1.0 };
+    var inst_buf: [256]instance.Instance = @splat(.{});
+    for (progress_steps) |prog| {
+        var ui = kit.DrawBuilder.init(&inst_buf, &theme.DARK, ga);
+        try ui.rect(0, 0, 320, 240, theme.DARK.surface, theme.DARK.border, 1.0, 8.0);
+        try ui.progressBar(16, 24, 288, 12, prog, theme.DARK.accent, theme.DARK.success);
+        for (screen1_actions) |act| {
+            const fill = if (!act.enabled)
+                theme.DARK.surface
+            else if (act.action_id == surface.focused_action_id)
+                theme.DARK.accent
+            else
+                theme.DARK.surface_elevated;
+            try ui.rectId(act.rect[0], act.rect[1], act.rect[2], act.rect[3], fill, theme.DARK.border, 1.0, 6.0, act.action_id);
+        }
+        surface.publish(&screen1_actions);
+        try std.testing.expectEqual(gen1, surface.generation);
+        try std.testing.expect(!surface.structure_changed);
+        try std.testing.expectEqual(@as(u32, 403), surface.focused_action_id);
+    }
+
+    // 4. Invoke focused action via keyboard and invoke 402 via UIA; verify both route to the exact same
+    // application action ID and hit-test coordinates as pointer input.
+    const kb_inv = try surface.invokeFocused(.keyboard, &inbox);
+    try std.testing.expectEqual(@as(u32, 403), kb_inv.action_id);
+    const uia_inv = try surface.invokeById(402, .uia_invoke, &inbox);
+    try std.testing.expectEqual(@as(u32, 402), uia_inv.action_id);
+    const ptr_inv = try surface.invokeAtPoint(160.0, 126.0, &inbox);
+    try std.testing.expectEqual(@as(u32, 402), ptr_inv.action_id);
+
+    var ui_check = kit.DrawBuilder.init(&inst_buf, &theme.DARK, ga);
+    for (screen1_actions) |act| {
+        try ui_check.rectId(act.rect[0], act.rect[1], act.rect[2], act.rect[3], theme.DARK.surface_elevated, theme.DARK.border, 1.0, 6.0, act.action_id);
+    }
+    const popped1 = inbox.popValidated(&surface).?;
+    const popped2 = inbox.popValidated(&surface).?;
+    const popped3 = inbox.popValidated(&surface).?;
+    try std.testing.expectEqual(@as(u32, 403), hit_test.hitTestInstances(ui_check.slice(), popped1.logical_x, popped1.logical_y).?.node_id);
+    try std.testing.expectEqual(@as(u32, 402), hit_test.hitTestInstances(ui_check.slice(), popped2.logical_x, popped2.logical_y).?.node_id);
+    try std.testing.expectEqual(popped2.action_id, popped3.action_id);
+
+    // 5. Queue a Screen-1 invocation right before a screen transition, then switch to Screen 2:
+    // stale Screen-1 commands must be removed and any queued pre-transition invocation rejected.
+    _ = try surface.invokeById(402, .uia_invoke, &inbox);
+    const screen2_actions = [_]ActionItem{
+        ActionItem.init(501, "Copy Share Link", true, .{ 16, 84, 288, 36 }),
+        ActionItem.init(502, "Done", true, .{ 16, 132, 288, 36 }),
+    };
+    surface.publish(&screen2_actions);
+    try std.testing.expect(surface.generation > gen1);
+    try std.testing.expect(surface.structure_changed);
+    try std.testing.expect(surface.findById(402) == null);
+    try std.testing.expectError(error.ActionNotFound, surface.invokeById(402, .uia_invoke, &inbox));
+    try std.testing.expectEqual(@as(u32, 501), surface.focused_action_id);
+
+    // Enqueue a valid Screen-2 action after the stale Screen-1 action.
+    _ = try surface.invokeById(502, .keyboard, &inbox);
+    const valid_screen2 = inbox.popValidated(&surface).?;
+    try std.testing.expectEqual(@as(u32, 502), valid_screen2.action_id);
+    try std.testing.expectEqual(@as(u64, 1), inbox.staleRejectedCount());
+    try std.testing.expect(inbox.popValidated(&surface) == null);
 }

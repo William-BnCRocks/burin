@@ -232,5 +232,77 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.print("  [text-atlas] 8KiB scrolled field culling + navigation symbols (← ↑ → ↓ ▾) verified\n", .{});
 
+    // Verify popup canvas action exposure by stable ID: non-pointer navigation and invocation,
+    // disabled command rejection, progress-repaint focus preservation, and stale command removal on screen change.
+    var popup_actions = burin.a11y.ActionSurface.init(2);
+    var action_inbox: burin.a11y.ActionInbox(16) = .{};
+    const popup_screen1 = [_]burin.a11y.ActionItem{
+        burin.a11y.ActionItem.init(401, "Pause Transfer", false, .{ 16, 68, 288, 36 }),
+        burin.a11y.ActionItem.init(402, "Send File", true, .{ 16, 116, 288, 36 }),
+        burin.a11y.ActionItem.init(403, "Open Settings", true, .{ 16, 164, 288, 36 }),
+    };
+    popup_actions.publish(&popup_screen1);
+    const gen_screen1 = popup_actions.generation;
+    if (popup_actions.focused_action_id != 402) return error.PopupInitialFocusMismatch;
+
+    // 1. Disabled command (401) cannot run.
+    if (popup_actions.invokeById(401, .uia_invoke, &action_inbox)) |_| {
+        return error.DisabledCommandShouldNotRun;
+    } else |err| switch (err) {
+        error.ActionDisabled => {},
+        else => return err,
+    }
+
+    // 2. Navigate without a pointer (402 -> 403) and verify progress repaints preserve focus.
+    if (popup_actions.navigate(.next) != 403) return error.PopupKeyNavigationFailed;
+    const prog_frames = [_]f32{ 0.25, 0.50, 0.75, 1.00 };
+    var popup_insts: [256]burin.instance.Instance = @splat(.{});
+    for (prog_frames) |pf| {
+        var pui = burin.kit.DrawBuilder.init(&popup_insts, &burin.theme.DARK, ga);
+        try pui.rect(0, 0, 320, 240, burin.theme.DARK.surface, burin.theme.DARK.border, 1.0, 8.0);
+        try pui.progressBar(16, 28, 288, 12, pf, burin.theme.DARK.accent, burin.theme.DARK.success);
+        for (popup_screen1) |act| {
+            try pui.rectId(act.rect[0], act.rect[1], act.rect[2], act.rect[3], burin.theme.DARK.surface_elevated, burin.theme.DARK.border, 1.0, 6.0, act.action_id);
+        }
+        popup_actions.publish(&popup_screen1);
+        if (popup_actions.focused_action_id != 403 or popup_actions.generation != gen_screen1) {
+            return error.ProgressRepaintLostFocus;
+        }
+    }
+
+    // 3. Invoke without a pointer and route through the exact same hit-test action handler as pointer input.
+    _ = try popup_actions.invokeFocused(.keyboard, &action_inbox);
+    const invoked = action_inbox.popValidated(&popup_actions) orelse return error.PopupActionNotDelivered;
+    var pui_hit = burin.kit.DrawBuilder.init(&popup_insts, &burin.theme.DARK, ga);
+    for (popup_screen1) |act| {
+        try pui_hit.rectId(act.rect[0], act.rect[1], act.rect[2], act.rect[3], burin.theme.DARK.surface_elevated, burin.theme.DARK.border, 1.0, 6.0, act.action_id);
+    }
+    const hit_node = burin.hit_test.hitTestInstances(pui_hit.slice(), invoked.logical_x, invoked.logical_y) orelse return error.PopupHitRouteFailed;
+    if (hit_node.node_id != 403 or invoked.action_id != 403) return error.PopupActionRouteMismatch;
+
+    // 4. Screen change removes stale commands and rejects queued pre-transition invocations.
+    _ = try popup_actions.invokeById(402, .uia_invoke, &action_inbox);
+    const popup_screen2 = [_]burin.a11y.ActionItem{
+        burin.a11y.ActionItem.init(501, "Copy Link", true, .{ 16, 92, 288, 36 }),
+        burin.a11y.ActionItem.init(502, "Close Popup", true, .{ 16, 140, 288, 36 }),
+    };
+    popup_actions.publish(&popup_screen2);
+    if (popup_actions.findById(402) != null) return error.StaleCommandStillPresent;
+    if (popup_actions.invokeById(402, .uia_invoke, &action_inbox)) |_| {
+        return error.StaleCommandShouldNotRun;
+    } else |err| switch (err) {
+        error.ActionNotFound => {},
+        else => return err,
+    }
+    _ = try popup_actions.invokeById(501, .uia_invoke, &action_inbox);
+    const screen2_inv = action_inbox.popValidated(&popup_actions) orelse return error.Screen2ActionMissing;
+    if (screen2_inv.action_id != 501 or action_inbox.staleRejectedCount() != 1) {
+        return error.StaleGenerationNotRejected;
+    }
+    try out.print(
+        "  [win32-uia-actions] invoked_no_pointer={d} disabled_blocked=true focus_preserved_across_repaints=true stale_rejected={d}\n",
+        .{ invoked.action_id, action_inbox.staleRejectedCount() },
+    );
+
     try out.flush();
 }
