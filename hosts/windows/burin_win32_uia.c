@@ -428,7 +428,8 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_set_focus(void *This) {
         ReleaseSRWLockExclusive(&g_uia_lock);
         return BURIN_UIA_E_ELEMENTNOTAVAILABLE;
     }
-    uint32_t next_seq = slot->uia_focus_seq + 1U;
+    uint32_t prev_counter_seq = slot->uia_focus_seq;
+    uint32_t next_seq = prev_counter_seq + 1U;
     if (next_seq == 0U) next_seq = 1U;
     int      prev_has   = slot->has_pending_uia_focus;
     uint32_t prev_seq   = slot->pending_uia_focus_seq;
@@ -449,6 +450,7 @@ static HRESULT STDMETHODCALLTYPE burin_uia_root_set_focus(void *This) {
         (LPARAM)slot->action_surface.generation
     );
     if (!posted) {
+        slot->uia_focus_seq               = prev_counter_seq;
         slot->has_pending_uia_focus       = prev_has;
         slot->pending_uia_focus_seq       = prev_seq;
         slot->pending_uia_focus_epoch     = prev_epoch;
@@ -815,7 +817,8 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_set_focus(void *This) {
         ReleaseSRWLockExclusive(&g_uia_lock);
         return S_OK;
     }
-    uint32_t next_seq = slot->uia_focus_seq + 1U;
+    uint32_t prev_counter_seq = slot->uia_focus_seq;
+    uint32_t next_seq = prev_counter_seq + 1U;
     if (next_seq == 0U) next_seq = 1U;
     int      prev_has   = slot->has_pending_uia_focus;
     uint32_t prev_seq   = slot->pending_uia_focus_seq;
@@ -836,6 +839,7 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_set_focus(void *This) {
         (LPARAM)slot->action_surface.generation
     );
     if (!posted) {
+        slot->uia_focus_seq               = prev_counter_seq;
         slot->has_pending_uia_focus       = prev_has;
         slot->pending_uia_focus_seq       = prev_seq;
         slot->pending_uia_focus_epoch     = prev_epoch;

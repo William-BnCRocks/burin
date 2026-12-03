@@ -955,6 +955,7 @@ static inline int burin_win32_action_surface_poll_validated(
 #ifdef BURIN_WIN32_USE_ZIG_C_API
     BurinActionSurfaceHandle *zh = burin_win32_action_surface_ensure_zig(st);
     if (!zh) return 0;
+    uint64_t prev_stale = st->inbox_stale_rejected;
     BurinActionEvent zev;
     int got = (int)burin_action_surface_poll_validated(zh, &zev);
     burin_win32_action_surface_sync_from_zig(st);
@@ -962,7 +963,12 @@ static inline int burin_win32_action_surface_poll_validated(
         st->inbox_tail = st->inbox_head;
         return 0;
     }
-    st->inbox_tail += 1U;
+    uint64_t skipped_stale = (st->inbox_stale_rejected >= prev_stale)
+        ? (st->inbox_stale_rejected - prev_stale)
+        : 0ULL;
+    size_t consumed = (size_t)skipped_stale + 1U;
+    size_t avail = st->inbox_head - st->inbox_tail;
+    st->inbox_tail += (consumed <= avail) ? consumed : avail;
     out_event->surface_id  = zev.surface_id;
     out_event->action_id   = zev.action_id;
     out_event->generation  = zev.generation;
