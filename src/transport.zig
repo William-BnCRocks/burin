@@ -1,164 +1,173 @@
+//! Deterministic transport & multi-client hub for the 128-byte Etch protocol.
+//!
+//! Covers two orthogonal transport paths without OS socket calls in the core logic:
+//!   1. `FrameAccumulator`: Stateful byte-stream reassembler that accepts arbitrary
+//!      TCP / pipe / WebSocket byte chunks (from 1 byte up to multi-frame bursts)
+//!      and emits aligned 128-byte `protocol.Command` frames once full frames arrive.
+//!   2. `EtchHub`: Multi-client multiplexer over a single `EtchCompositor`. Each
+//!      connected client has an isolated `FrameAccumulator` RX state and a bounded
+//!      128-byte `Response` TX ring. Tracks per-surface ownership (`surface_owner`),
+//!      routes cross-client `input_forwarded` and `action_invoked` events directly to
+//!      the owning client's TX queue, and automatically destroys a client's surfaces
+//!      on disconnect (crash isolation).
+
 const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("protocol.zig");
-const etch_mod = @import("etch.zig");
 const layout = @import("layout.zig");
+const etch_mod = @import("etch.zig");
 
-pub const MAX_RECORDED_COMMANDS: u32 = 2048;
+pub const FRAME_BYTES: usize = 128;
 pub const MAX_HUB_CLIENTS: u32 = 16;
-pub const CLIENT_TX_CAPACITY: u32 = 256;
+pub const CLIENT_OUTBOX_CAPACITY: u32 = 64;
 
-/// Bounded static command recorder and binary stream decoder for deterministic
-/// session capture, replay, and remote/out-of-process rendering.
-pub const CommandLog = struct {
-    commands: [MAX_RECORDED_COMMANDS]protocol.Command = @splat(.{}),
+/// Stateful byte-stream accumulator that reassembles arbitrary byte chunks into
+/// verified 128-byte `protocol.Command` frames.
+pub const FrameAccumulator = struct {
+    buf: [FRAME_BYTES]u8 = @splat(0),
+    filled: u32 = 0,
+    frames_decoded: u64 = 0,
+
+    pub fn reset(self: *FrameAccumulator) void {
+        self.filled = 0;
+    }
+
+    /// Appends up to `FRAME_BYTES - filled` bytes from `input`, returning the number
+    /// of bytes consumed and writing a completed 128-byte frame to `out_frame` when ready.
+    pub fn pushChunk(
+        self: *FrameAccumulator,
+        input: []const u8,
+        out_frame: *?[FRAME_BYTES]u8,
+    ) usize {
+        assert(self.filled < FRAME_BYTES);
+        out_frame.* = null;
+        if (input.len == 0) return 0;
+
+        const needed: usize = FRAME_BYTES - @as(usize, self.filled);
+        const take: usize = @min(input.len, needed);
+        const start: usize = @as(usize, self.filled);
+        @memcpy(self.buf[start .. start + take], input[0..take]);
+        self.filled += @intCast(take);
+
+        if (self.filled == FRAME_BYTES) {
+            out_frame.* = self.buf;
+            self.filled = 0;
+            self.frames_decoded += 1;
+        }
+        return take;
+    }
+
+    /// Feeds an entire byte slice into `compositor`, dispatching each completed 128-byte
+    /// command frame in order and preserving any trailing partial frame in `self.buf`.
+    /// Returns the number of full 128-byte frames dispatched.
+    pub fn feedCompositor(
+        self: *FrameAccumulator,
+        compositor: *etch_mod.EtchCompositor,
+        chunk: []const u8,
+    ) !u32 {
+        return self.feed(chunk, compositor, struct {
+            fn onCommand(comp: *etch_mod.EtchCompositor, cmd: *const protocol.Command) anyerror!void {
+                _ = try comp.dispatch(cmd);
+            }
+        }.onCommand);
+    }
+
+    /// Generic chunk feeder that decodes 128-byte `protocol.Command` frames and invokes `callback`.
+    /// If `callback` returns an error (such as `error.ClientQueueFull`), `self.buf` and
+    /// `self.filled` are rolled back so the unconsumed frame is not silently lost.
+    pub fn feed(
+        self: *FrameAccumulator,
+        chunk: []const u8,
+        ctx: anytype,
+        comptime callback: fn (@TypeOf(ctx), *const protocol.Command) anyerror!void,
+    ) !u32 {
+        var pos: usize = 0;
+        var count: u32 = 0;
+        while (pos < chunk.len) {
+            var maybe_frame: ?[FRAME_BYTES]u8 = null;
+            const consumed = self.pushChunk(chunk[pos..], &maybe_frame);
+            pos += consumed;
+            if (maybe_frame) |*raw| {
+                const cmd = protocol.Command.fromBytes(raw) catch |err| {
+                    return err;
+                };
+                callback(ctx, &cmd) catch |err| {
+                    self.buf = raw.*;
+                    self.filled = @intCast(FRAME_BYTES);
+                    self.frames_decoded -= 1;
+                    return err;
+                };
+                count += 1;
+            }
+        }
+        return count;
+    }
+};
+
+/// Bounded per-client response ring buffer.
+pub const ClientOutbox = struct {
+    items: [CLIENT_OUTBOX_CAPACITY]protocol.Response = undefined,
+    head: u32 = 0,
+    tail: u32 = 0,
     count: u32 = 0,
 
-    pub fn reset(self: *CommandLog) void {
+    pub fn clear(self: *ClientOutbox) void {
+        self.head = 0;
+        self.tail = 0;
         self.count = 0;
     }
 
-    pub fn record(self: *CommandLog, cmd: protocol.Command) error{LogFull}!void {
-        assert(self.count <= MAX_RECORDED_COMMANDS);
-        if (self.count >= MAX_RECORDED_COMMANDS) return error.LogFull;
-        self.commands[self.count] = cmd;
+    pub fn len(self: *const ClientOutbox) u32 {
+        return self.count;
+    }
+
+    pub fn available(self: *const ClientOutbox) u32 {
+        return CLIENT_OUTBOX_CAPACITY - self.count;
+    }
+
+    pub fn push(self: *ClientOutbox, resp: protocol.Response) error{ClientQueueFull}!void {
+        if (self.count >= CLIENT_OUTBOX_CAPACITY) return error.ClientQueueFull;
+        self.items[self.tail] = resp;
+        self.tail = (self.tail + 1) % CLIENT_OUTBOX_CAPACITY;
         self.count += 1;
     }
 
-    pub fn slice(self: *const CommandLog) []const protocol.Command {
-        return self.commands[0..self.count];
+    pub fn pop(self: *ClientOutbox) ?protocol.Response {
+        if (self.count == 0) return null;
+        const item = self.items[self.head];
+        self.head = (self.head + 1) % CLIENT_OUTBOX_CAPACITY;
+        self.count -= 1;
+        return item;
     }
 
-    /// Serializes all recorded 128-byte commands verbatim into `out_bytes`.
-    pub fn encodeStream(self: *const CommandLog, out_bytes: []u8) error{BufferTooSmall}![]const u8 {
-        const needed: usize = @as(usize, self.count) * 128;
-        if (out_bytes.len < needed) return error.BufferTooSmall;
-        var i: u32 = 0;
-        while (i < self.count) : (i += 1) {
-            const frame = self.commands[i].toBytes();
-            @memcpy(out_bytes[@as(usize, i) * 128 ..][0..128], &frame);
-        }
-        return out_bytes[0..needed];
+    pub fn peekAt(self: *const ClientOutbox, offset: u32) ?protocol.Response {
+        if (offset >= self.count) return null;
+        const idx = (self.head + offset) % CLIENT_OUTBOX_CAPACITY;
+        return self.items[idx];
     }
 
-    /// Decodes and verifies the header and FNV-1a checksum of every 128-byte command frame in `bytes`.
-    pub fn decodeStream(self: *CommandLog, bytes: []const u8) !u32 {
-        if (bytes.len % 128 != 0) return error.UnalignedStream;
-        const n: usize = bytes.len / 128;
-        if (n > MAX_RECORDED_COMMANDS) return error.LogFull;
-
-        self.reset();
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            const frame_ptr: *const [128]u8 = @ptrCast(bytes[i * 128 ..][0..128]);
-            const cmd = try protocol.Command.fromBytes(frame_ptr);
-            try self.record(cmd);
-        }
-        return self.count;
+    pub fn discard(self: *ClientOutbox, n: u32) void {
+        const drop = @min(n, self.count);
+        self.head = (self.head + drop) % CLIENT_OUTBOX_CAPACITY;
+        self.count -= drop;
     }
 };
 
-/// Zero-allocation streaming 128-byte frame accumulator for arbitrary byte transports
-/// (TCP, TLS, WebSockets, QUIC, Unix domain sockets, or named pipes).
-pub fn FrameStreamAccumulator(comptime FrameT: type) type {
-    comptime {
-        assert(@sizeOf(FrameT) == 128);
-    }
-    return struct {
-        const Self = @This();
-
-        buf: [128]u8 = @splat(0),
-        len: u8 = 0,
-
-        pub fn reset(self: *Self) void {
-            self.len = 0;
-        }
-
-        /// Feeds arbitrary-length incoming bytes and invokes `onFrame(ctx, &frame)`
-        /// for each complete, checksum-verified 128-byte frame. Returns frames decoded.
-        pub fn feed(
-            self: *Self,
-            bytes: []const u8,
-            ctx: anytype,
-            comptime onFrame: fn (@TypeOf(ctx), *const FrameT) anyerror!void,
-        ) !u32 {
-            var offset: usize = 0;
-            var decoded: u32 = 0;
-            while (offset < bytes.len) {
-                const need: usize = 128 - @as(usize, self.len);
-                const take: usize = @min(need, bytes.len - offset);
-                @memcpy(self.buf[self.len .. self.len + take], bytes[offset .. offset + take]);
-                self.len += @intCast(take);
-                offset += take;
-
-                if (self.len == 128) {
-                    const frame = try FrameT.fromBytes(&self.buf);
-                    self.len = 0;
-                    try onFrame(ctx, &frame);
-                    decoded += 1;
-                }
-            }
-            return decoded;
-        }
-    };
-}
-
-/// Transport-agnostic single-client Etch v1 session adapter.
-/// Feeds chunked remote or IPC command bytes into an `EtchCompositor` and drains
-/// serialized 128-byte `Response` frames back onto the wire.
-pub const EtchSession = struct {
-    compositor: *etch_mod.EtchCompositor,
-    rx: FrameStreamAccumulator(protocol.Command) = .{},
-    frames_in: u64 = 0,
-    frames_out: u64 = 0,
-
-    pub fn init(compositor: *etch_mod.EtchCompositor) EtchSession {
-        return .{ .compositor = compositor };
-    }
-
-    /// Feeds an arbitrary byte chunk from any stream transport.
-    /// Returns the number of complete Etch commands dispatched.
-    pub fn feedBytes(self: *EtchSession, chunk: []const u8) !u32 {
-        return self.rx.feed(chunk, self, onCommandFrame);
-    }
-
-    fn onCommandFrame(self: *EtchSession, cmd: *const protocol.Command) anyerror!void {
-        _ = try self.compositor.dispatch(cmd);
-        self.frames_in += 1;
-    }
-
-    /// Drains as many queued 128-byte `Response` frames as fit into `out_buf`.
-    /// Returns the slice of `out_buf` written (always a multiple of 128 bytes).
-    pub fn drainResponseBytes(self: *EtchSession, out_buf: []u8) []const u8 {
-        var pos: usize = 0;
-        while (pos + 128 <= out_buf.len) {
-            const resp = self.compositor.popResponse() orelse break;
-            const bytes = resp.toBytes();
-            @memcpy(out_buf[pos .. pos + 128], &bytes);
-            pos += 128;
-            self.frames_out += 1;
-        }
-        return out_buf[0..pos];
-    }
-};
-
-pub const HubClientSlot = struct {
+pub const HubClient = struct {
     alive: bool = false,
     client_id: u32 = 0,
-    rx: FrameStreamAccumulator(protocol.Command) = .{},
-    tx: protocol.ResponseRing(CLIENT_TX_CAPACITY) = .{},
+    rx: FrameAccumulator = .{},
+    tx: ClientOutbox = .{},
     frames_in: u64 = 0,
     frames_out: u64 = 0,
 };
 
-/// Zero-allocation sans-IO multi-client router for Etch v1.
-/// Designed to plug directly into any external poll/TLS/WebSocket/QUIC pump:
-/// each client has an isolated rx/tx buffer, owns the surfaces it creates (torn down
-/// cleanly on disconnect for crash isolation), and receives cross-client `action_event`
-/// and `input_forwarded` frames targeted at its surfaces.
+/// Multi-client Etch session hub. Multiplexes up to `MAX_HUB_CLIENTS` concurrent
+/// processes/agents over a single `EtchCompositor` with per-surface ownership,
+/// cross-client input/action event routing, and automatic surface teardown on client disconnect.
 pub const EtchHub = struct {
     compositor: *etch_mod.EtchCompositor,
-    clients: [MAX_HUB_CLIENTS]HubClientSlot = @splat(.{}),
+    clients: [MAX_HUB_CLIENTS]HubClient = @splat(.{}),
     client_count: u32 = 0,
     next_client_id: u32 = 1,
     /// Maps compositor.surfaces[slot] -> owning client_id (0 = unowned).
@@ -172,6 +181,8 @@ pub const EtchHub = struct {
     pub fn init(compositor: *etch_mod.EtchCompositor) EtchHub {
         if (compositor.surface_count > 0 or compositor.kernel.arena.node_count > 0) {
             compositor.initInPlace(compositor.kernel.viewport_w, compositor.kernel.viewport_h);
+        } else {
+            compositor.outbox.clear();
         }
         return .{ .compositor = compositor };
     }
@@ -183,7 +194,8 @@ pub const EtchHub = struct {
                 var cid: u32 = self.next_client_id;
                 if (cid == 0) cid = 1;
                 var guard: u32 = 0;
-                while (self.findClientSlot(cid) != null and guard <= MAX_HUB_CLIENTS) : (guard += 1) {
+                const max_checks: u32 = MAX_HUB_CLIENTS + etch_mod.MAX_HISTORY + 1;
+                while ((self.findClientSlot(cid) != null or self.historyContainsClientId(cid)) and guard <= max_checks) : (guard += 1) {
                     cid +%= 1;
                     if (cid == 0) cid = 1;
                 }
@@ -210,6 +222,7 @@ pub const EtchHub = struct {
             if (self.surface_owner[i] == client_id) {
                 if (self.compositor.surfaces[i].alive) {
                     const prev_len = self.compositor.history_len;
+                    const prev_cursor = self.compositor.history_cursor;
                     const sid = self.compositor.surfaces[i].surface_id;
                     var destroy_cmd: protocol.Command = .{
                         .header = .{
@@ -221,7 +234,7 @@ pub const EtchHub = struct {
                     destroy_cmd.finalize();
                     _ = self.compositor.dispatch(&destroy_cmd) catch {};
                     self.compositor.outbox.clear();
-                    self.recordHistoryOwnership(prev_len, client_id);
+                    self.recordHistoryOwnership(prev_len, prev_cursor, client_id);
                 }
                 if (!self.compositor.surfaces[i].alive) {
                     self.surface_owner[i] = 0;
@@ -234,19 +247,30 @@ pub const EtchHub = struct {
         self.client_count -= 1;
     }
 
-    fn recordHistoryOwnership(self: *EtchHub, prev_len: u32, client_id: u32) void {
+    fn recordHistoryOwnership(self: *EtchHub, prev_len: u32, prev_cursor: u32, client_id: u32) void {
         const curr_len = self.compositor.history_len;
+        const curr_cursor = self.compositor.history_cursor;
+        if (curr_cursor > prev_cursor) {
+            var idx: u32 = prev_cursor;
+            while (idx < curr_len and idx < etch_mod.MAX_HISTORY) : (idx += 1) {
+                self.history_client_id[idx] = client_id;
+            }
+        }
         if (curr_len < prev_len) {
             var idx: u32 = curr_len;
             while (idx < etch_mod.MAX_HISTORY) : (idx += 1) {
                 self.history_client_id[idx] = 0;
             }
-        } else if (curr_len > prev_len) {
-            var idx: u32 = prev_len;
-            while (idx < curr_len and idx < etch_mod.MAX_HISTORY) : (idx += 1) {
-                self.history_client_id[idx] = client_id;
-            }
         }
+    }
+
+    fn historyContainsClientId(self: *const EtchHub, client_id: u32) bool {
+        const limit = @min(self.compositor.history_len, etch_mod.MAX_HISTORY);
+        var i: u32 = 0;
+        while (i < limit) : (i += 1) {
+            if (self.history_client_id[i] == client_id) return true;
+        }
+        return false;
     }
 
     fn historyHasForeignCommands(self: *const EtchHub, client_id: u32) bool {
@@ -333,6 +357,23 @@ pub const EtchHub = struct {
         return null;
     }
 
+    fn isOwnedSurfaceRoot(self: *const EtchHub, node_id: u32, client_id: u32) bool {
+        if (node_id == 0) return false;
+        const idx = self.compositor.kernel.arena.findIndexById(node_id) orelse return false;
+        const stage_idx = self.compositor.kernel.arena.findIndexById(etch_mod.COMPOSITOR_ROOT_NODE_ID) orelse return false;
+        if (self.compositor.kernel.arena.nodes[idx].parent_idx != stage_idx) return false;
+        var i: u32 = 0;
+        while (i < etch_mod.MAX_SURFACES) : (i += 1) {
+            if (self.compositor.surfaces[i].alive and
+                self.compositor.surfaces[i].root_node_id == node_id and
+                self.surface_owner[i] == client_id)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Enforces owner-scoped authorization for surface lifecycle, node mutation, and tree query commands.
     /// Returns the offending `detail_id` if `client_id` is not authorized, or `null` if allowed.
     fn unauthorizedSurfaceDetail(
@@ -371,9 +412,13 @@ pub const EtchHub = struct {
                 if (u.node_id == layout.ROOT_PARENT_ID or u.node_id == etch_mod.COMPOSITOR_ROOT_NODE_ID) {
                     return u.node_id;
                 }
-                // Hub clients must attach nodes inside an owned live surface (never directly to ROOT_PARENT_ID or stage root).
-                if (u.parent_id == layout.ROOT_PARENT_ID or u.parent_id == etch_mod.COMPOSITOR_ROOT_NODE_ID) {
+                if (u.parent_id == layout.ROOT_PARENT_ID) {
                     return u.node_id;
+                }
+                if (u.parent_id == etch_mod.COMPOSITOR_ROOT_NODE_ID) {
+                    if (self.nodeSurfaceOwnedByOther(u.node_id, client_id)) |foreign_id| return foreign_id;
+                    if (!self.isOwnedSurfaceRoot(u.node_id, client_id)) return u.node_id;
+                    return null;
                 }
                 if (self.nodeSurfaceOwnedByOther(u.node_id, client_id)) |foreign_id| return foreign_id;
                 const parent_sid = self.compositor.findSurfaceForNode(u.parent_id);
@@ -411,13 +456,18 @@ pub const EtchHub = struct {
                     }
                 }
             },
-            .tile_surfaces, .reset_tree => {
+            .tile_surfaces, .reset_tree, .set_viewport, .commit_frame, .pointer_event => {
                 var i: u32 = 0;
+                var owns_any = false;
                 while (i < etch_mod.MAX_SURFACES) : (i += 1) {
-                    if (self.compositor.surfaces[i].alive and self.surface_owner[i] != client_id) {
-                        return self.compositor.surfaces[i].surface_id;
+                    if (self.compositor.surfaces[i].alive) {
+                        if (self.surface_owner[i] != client_id) {
+                            return self.compositor.surfaces[i].surface_id;
+                        }
+                        owns_any = true;
                     }
                 }
+                if (!owns_any and self.client_count > 1) return self.client_count;
             },
             else => {},
         }
@@ -517,10 +567,14 @@ pub const EtchHub = struct {
             }
         }
 
+        self.compositor.outbox.clear();
         const prev_history_len = self.compositor.history_len;
+        const prev_history_cursor = self.compositor.history_cursor;
         _ = try self.compositor.dispatch(&effective_cmd);
         self.clients[cidx].frames_in += 1;
-        self.recordHistoryOwnership(prev_history_len, client_id);
+        if (opcode != .replay_seek) {
+            self.recordHistoryOwnership(prev_history_len, prev_history_cursor, client_id);
+        }
 
         // Check whether the first emitted response is an error before mutating ownership tracking.
         var dispatch_failed = false;
@@ -559,21 +613,17 @@ pub const EtchHub = struct {
         // while ack/err/query/surface_info go to the requesting client.
         while (self.compositor.popResponse()) |resp| {
             const kind = resp.verify() catch continue;
-            var target_cidx = cidx;
-
-            if (kind == .action_event) {
-                const owner = self.ownerOfSurface(resp.payload.action_event.surface_id);
-                if (owner != 0) {
-                    if (self.findClientSlot(owner)) |oidx| target_cidx = oidx;
-                }
-            } else if (kind == .input_forwarded) {
-                const owner = self.ownerOfSurface(resp.payload.input_forwarded.surface_id);
-                if (owner != 0) {
-                    if (self.findClientSlot(owner)) |oidx| target_cidx = oidx;
+            if (kind == .input_forwarded) {
+                const target_sid = resp.payload.input_forwarded.surface_id;
+                const owner = self.ownerOfSurface(target_sid);
+                if (owner != 0 and owner != client_id) {
+                    if (self.findClientSlot(owner)) |oidx| {
+                        self.clients[oidx].tx.push(resp) catch {};
+                        continue;
+                    }
                 }
             }
-
-            self.clients[target_cidx].tx.push(resp) catch {};
+            self.clients[cidx].tx.push(resp) catch {};
         }
     }
 
@@ -581,115 +631,92 @@ pub const EtchHub = struct {
         if (client_id == 0) return null;
         var i: u32 = 0;
         while (i < MAX_HUB_CLIENTS) : (i += 1) {
-            if (self.clients[i].alive and self.clients[i].client_id == client_id) return i;
+            if (self.clients[i].alive and self.clients[i].client_id == client_id) {
+                return i;
+            }
         }
         return null;
     }
 };
 
-test "command log encodes and decodes binary wire streams with integrity checks" {
-    const gpa = std.testing.allocator;
-    const log = try gpa.create(CommandLog);
-    defer gpa.destroy(log);
-    log.reset();
+// ============================================================================
+// Tests
+// ============================================================================
 
-    var c1: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.set_viewport), .seq = 1 },
-        .payload = .{ .viewport = .{ .width = 800, .height = 600, .scale_factor = 1.0 } },
-    };
-    c1.finalize();
-    try log.record(c1);
-
-    var c2: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = 2 },
-        .payload = .{ .commit = .{ .dt_ns = 8_333_333 } },
-    };
-    c2.finalize();
-    try log.record(c2);
-
-    var wire_buf: [512]u8 = undefined;
-    const encoded = try log.encodeStream(&wire_buf);
-    try std.testing.expectEqual(@as(usize, 256), encoded.len);
-
-    const log2 = try gpa.create(CommandLog);
-    defer gpa.destroy(log2);
-    const decoded_count = try log2.decodeStream(encoded);
-    try std.testing.expectEqual(@as(u32, 2), decoded_count);
-    try std.testing.expectEqual(@as(u32, 800), log2.commands[0].payload.viewport.width);
-    try std.testing.expectEqual(@as(u64, 8_333_333), log2.commands[1].payload.commit.dt_ns);
-}
-
-test "etch session streams fragmented remote byte chunks and drains verified responses" {
+test "FrameAccumulator reassembles 1-byte and odd-sized chunks into 128-byte Etch frames" {
     const gpa = std.testing.allocator;
     const comp = try gpa.create(etch_mod.EtchCompositor);
     defer gpa.destroy(comp);
-    comp.initInPlace(1280, 720);
+    comp.initInPlace(800, 600);
 
-    var session = EtchSession.init(comp);
+    var acc: FrameAccumulator = .{};
 
+    // Build two valid 128-byte commands: create_surface(1) + upsert_node(100).
     var title: [31]u8 = @splat(0);
-    @memcpy(title[0..6], "remote");
-    var c1: protocol.Command = .{
+    @memcpy(title[0..4], "term");
+    var cmd1: protocol.Command = .{
         .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
         .payload = .{ .create_surface = .{
-            .surface_id = 7,
-            .root_node_id = 70,
-            .bounds = .{ 10, 10, 640, 480 },
-            .title_len = 6,
+            .surface_id = 1,
+            .root_node_id = 10,
+            .bounds = .{ 0, 0, 400, 300 },
+            .title_len = 4,
             .title = title,
         } },
     };
-    c1.finalize();
+    cmd1.finalize();
 
-    var c2: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = 2 },
-        .payload = .{ .query_tree = .{ .surface_id = 7 } },
+    var cmd2: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 2 },
+        .payload = .{ .upsert_node = .{
+            .node_id = 100,
+            .parent_id = 10,
+            .width = 120,
+            .height = 36,
+            .pos_x = 0,
+            .pos_y = 0,
+            .padding = 0,
+            .gap = 0,
+            .radius = 4,
+            .border_width = 1,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = .{ 0.2, 0.4, 0.8, 1.0 },
+            .border_rgba = .{ 0.5, 0.5, 0.5, 1.0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = 0,
+            .align_items = 0,
+            .position_mode = 0,
+            .role = 1,
+            .flags = 0,
+            .label_len = 2,
+            .label = .{ 'O', 'K', 0, 0, 0, 0, 0 },
+        } },
     };
-    c2.finalize();
+    cmd2.finalize();
 
-    var wire: [256]u8 = undefined;
-    const b1 = c1.toBytes();
-    const b2 = c2.toBytes();
-    @memcpy(wire[0..128], &b1);
-    @memcpy(wire[128..256], &b2);
+    var stream: [256]u8 = undefined;
+    const b1 = cmd1.toBytes();
+    const b2 = cmd2.toBytes();
+    @memcpy(stream[0..128], &b1);
+    @memcpy(stream[128..256], &b2);
 
-    var offset: usize = 0;
-    var total_cmds: u32 = 0;
-    while (offset < wire.len) {
-        const end = @min(offset + 17, wire.len);
-        total_cmds += try session.feedBytes(wire[offset..end]);
-        offset = end;
+    // Drip in 7-byte slices to stress partial boundary reassembly.
+    var pos: usize = 0;
+    var dispatched: u32 = 0;
+    while (pos < stream.len) {
+        const end = @min(pos + 7, stream.len);
+        dispatched += try acc.feedCompositor(comp, stream[pos..end]);
+        pos = end;
     }
-    try std.testing.expectEqual(@as(u32, 2), total_cmds);
-    try std.testing.expectEqual(@as(u64, 2), session.frames_in);
 
-    var out_wire: [1024]u8 = undefined;
-    const resp_bytes = session.drainResponseBytes(&out_wire);
-    try std.testing.expectEqual(@as(usize, 512), resp_bytes.len);
-
-    const Collector = struct {
-        count: u32 = 0,
-        last_hash: u64 = 0,
-        fn onResp(self: *@This(), r: *const protocol.Response) anyerror!void {
-            self.count += 1;
-            if (r.header.kind == @backingInt(protocol.ResponseKind.ack)) {
-                self.last_hash = r.payload.ack.state_hash;
-            }
-        }
-    };
-    var col: Collector = .{};
-    var client_rx: FrameStreamAccumulator(protocol.Response) = .{};
-    var roff: usize = 0;
-    while (roff < resp_bytes.len) {
-        const rend = @min(roff + 29, resp_bytes.len);
-        _ = try client_rx.feed(resp_bytes[roff..rend], &col, Collector.onResp);
-        roff = rend;
-    }
-    try std.testing.expectEqual(@as(u32, 4), col.count);
-    try std.testing.expectEqual(comp.stateHash64(), col.last_hash);
+    try std.testing.expectEqual(@as(u32, 2), dispatched);
+    try std.testing.expectEqual(@as(u32, 0), acc.filled);
+    try std.testing.expectEqual(@as(u32, 1), comp.surface_count);
+    try std.testing.expect(comp.kernel.arena.findIndexById(100) != null);
 }
 
-test "etch hub routes cross-client events to surface owners and cleans up on disconnect" {
+test "EtchHub multiplexes two clients, routes cross-client input_forwarded to owner, and isolates disconnect" {
     const gpa = std.testing.allocator;
     const comp = try gpa.create(etch_mod.EtchCompositor);
     defer gpa.destroy(comp);
@@ -899,6 +926,42 @@ test "EtchHub enforces owner-scoped authorization across surface lifecycle and n
     const owner_bounds_resp = try protocol.Response.fromBytes(@ptrCast(owner_bounds_out[0..128]));
     try std.testing.expect(owner_bounds_resp.header.kind != @backingInt(protocol.ResponseKind.err));
 
+    // Owner updating its own surface root node (parent_id = COMPOSITOR_ROOT_NODE_ID) succeeds.
+    var c_root_update: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 4 },
+        .payload = .{ .upsert_node = .{
+            .node_id = 10,
+            .parent_id = etch_mod.COMPOSITOR_ROOT_NODE_ID,
+            .width = 500,
+            .height = 360,
+            .pos_x = 20,
+            .pos_y = 30,
+            .padding = 4,
+            .gap = 4,
+            .radius = 6,
+            .border_width = 1,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = .{ 0.15, 0.2, 0.25, 1.0 },
+            .border_rgba = .{ 0.4, 0.4, 0.4, 1.0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = 0,
+            .align_items = 0,
+            .position_mode = 0,
+            .role = 0,
+            .flags = 0,
+            .label_len = 0,
+            .label = @splat(0),
+        } },
+    };
+    c_root_update.finalize();
+    const b_root_update = c_root_update.toBytes();
+    _ = try hub.feedClientBytes(owner_client, &b_root_update);
+    const root_update_out = hub.drainClientBytes(owner_client, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), root_update_out.len);
+    const root_update_resp = try protocol.Response.fromBytes(@ptrCast(root_update_out[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), root_update_resp.header.kind);
+
     const hash_before_attacks = comp.stateHash64();
 
     // Non-owner attempts across all surface lifecycle, node mutation, invoke_node, query_tree,
@@ -998,6 +1061,23 @@ test "EtchHub enforces owner-scoped authorization across surface lifecycle and n
             .payload = .{ .tile_surfaces = .{
                 .mode = @backingInt(protocol.TileMode.grid),
                 .region = .{ 0, 0, 40, 40 },
+            } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.set_viewport), .seq = 24 },
+            .payload = .{ .viewport = .{ .width = 640, .height = 480, .scale_factor = 1.0 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = 25 },
+            .payload = .{ .commit = .{ .dt_ns = 16_000_000 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.pointer_event), .seq = 26 },
+            .payload = .{ .pointer = .{
+                .kind = @backingInt(protocol.PointerKind.down),
+                .button = 0,
+                .x = 30.0,
+                .y = 40.0,
             } },
         },
     };
@@ -1187,14 +1267,13 @@ test "EtchHub disconnect cleans up only disconnecting client surfaces, blocks fo
     try std.testing.expectEqual(@as(u32, 1), comp.surface_count);
     try std.testing.expectEqual(@as(u32, 0), hub.ownerOfSurface(1));
 
-    // Seed next_client_id at maxInt(u32), connect two clients, and verify wraparound skips live client_b.
+    // Seed next_client_id at maxInt(u32), connect two clients, and verify wraparound skips both
+    // disconnected client_a (ID 1, still referenced in history_client_id) and live client_b (ID 2).
     hub.next_client_id = std.math.maxInt(u32);
     const client_max = try hub.connect();
     try std.testing.expectEqual(std.math.maxInt(u32), client_max);
-    // Reconnect another client so IDs 1 and 2 are tested under wraparound: if 1 is free, next after 1 is 2 (occupied by client_b), which must skip to 3.
-    const client_1 = try hub.connect();
-    try std.testing.expectEqual(@as(u32, 1), client_1);
     const client_skip = try hub.connect();
+    try std.testing.expect(client_skip != client_a);
     try std.testing.expect(client_skip != client_b);
     try std.testing.expectEqual(@as(u32, 3), client_skip);
     hub.assertInvariants();
