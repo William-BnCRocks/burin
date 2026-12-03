@@ -186,16 +186,47 @@ pub const EtchWsBridge = struct {
     }
 };
 
-/// Lightweight stdlib TCP loopback server for quick local testing.
+/// Lightweight stdlib plain-TCP loopback server for local testing and intra-host IPC.
+///
+/// Security & Post-Quantum Policy:
+/// Plain-TCP Etch and WebSocket listeners (`EtchServer` / `EtchWsBridge`) MUST stay
+/// on host loopback (`127.0.0.0/8` or `::1`) or sit behind `sluice` TLS 1.3 terminating
+/// hybrid post-quantum key exchange (`X25519MLKEM768`, IANA `0x11EC`). `listenTcp`
+/// refuses any non-loopback bind address with `error.NonLoopbackPlaintextRefused`.
 pub const EtchServer = struct {
     server: net.Server,
     compositor: *etch_mod.EtchCompositor,
+
+    pub const PlaintextBindError = error{NonLoopbackPlaintextRefused};
+
+    /// Returns true if `addr` is strictly a host-local loopback address:
+    /// - IPv4 `127.0.0.1`..`127.255.255.254` (excluding network `.0.0.0` and broadcast `.255.255.255`)
+    /// - IPv6 `::1` (with default `.none` interface scope)
+    /// - IPv4-mapped IPv6 `::ffff:127.0.0.1`..`::ffff:127.255.255.254` (with default `.none` interface scope)
+    pub fn isLoopbackAddress(addr: net.IpAddress) bool {
+        switch (addr) {
+            .ip4 => |ip4| {
+                if (ip4.bytes[0] != 127) return false;
+                if (std.mem.eql(u8, &ip4.bytes, &.{ 127, 0, 0, 0 })) return false;
+                if (std.mem.eql(u8, &ip4.bytes, &.{ 127, 255, 255, 255 })) return false;
+                return true;
+            },
+            .ip6 => |ip6| {
+                if (!ip6.interface.isNone()) return false;
+                if (net.Ip4Address.fromIp6(ip6)) |mapped_v4| {
+                    return isLoopbackAddress(.{ .ip4 = mapped_v4 });
+                }
+                return std.mem.eql(u8, &ip6.bytes, &net.Ip6Address.loopback(0).bytes);
+            },
+        }
+    }
 
     pub fn listenTcp(
         io: Io,
         compositor: *etch_mod.EtchCompositor,
         addr: net.IpAddress,
     ) !EtchServer {
+        if (!isLoopbackAddress(addr)) return error.NonLoopbackPlaintextRefused;
         const srv = try addr.listen(io, .{ .reuse_address = true });
         return .{
             .server = srv,
@@ -254,13 +285,16 @@ pub const EtchServer = struct {
     }
 };
 
-/// Native TCP client for sending verified 128-byte Etch v1 commands and reading responses.
+/// Native plain-TCP loopback client for sending verified 128-byte Etch v1 commands and reading responses.
+/// Refuses non-loopback plain-TCP destinations with `error.NonLoopbackPlaintextRefused`; remote
+/// connections must tunnel over `sluice` TLS 1.3 (`X25519MLKEM768`).
 pub const EtchClient = struct {
     stream: net.Stream,
     io: Io,
     tx_buf: [2048]u8 = undefined,
 
     pub fn connectTcp(io: Io, addr: net.IpAddress) !EtchClient {
+        if (!EtchServer.isLoopbackAddress(addr)) return error.NonLoopbackPlaintextRefused;
         const stream = try addr.connect(io, .{ .mode = .stream });
         return .{
             .stream = stream,
@@ -712,5 +746,42 @@ test "etch pump server + hub + ws bridge adversarial chaos oracle: backpressure,
         }
 
         srv.assertInvariants();
+    }
+}
+
+test "etch plain-tcp server and client enforce loopback-only bind and connect policy" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(800, 600);
+
+    // Valid loopback addresses: 127.0.0.1, 127.0.1.1, ::1, and ::ffff:127.0.0.1.
+    try std.testing.expect(EtchServer.isLoopbackAddress(.{ .ip4 = net.Ip4Address.loopback(0) }));
+    try std.testing.expect(EtchServer.isLoopbackAddress(.{ .ip4 = .{ .bytes = .{ 127, 0, 1, 1 }, .port = 9000 } }));
+    try std.testing.expect(EtchServer.isLoopbackAddress(.{ .ip6 = net.Ip6Address.loopback(0) }));
+    try std.testing.expect(EtchServer.isLoopbackAddress(.{ .ip6 = net.Ip6Address.fromIp4(net.Ip4Address.loopback(9000)) }));
+
+    // Rejected non-loopback or non-host addresses: 0.0.0.0, ::, 127.0.0.0, 127.255.255.255, LAN/WAN, ::ffff:0.0.0.0, scoped ::1.
+    const bad_addrs = [_]net.IpAddress{
+        .{ .ip4 = net.Ip4Address.unspecified(9000) },
+        .{ .ip6 = net.Ip6Address.unspecified(9000) },
+        .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 0 }, .port = 9000 } },
+        .{ .ip4 = .{ .bytes = .{ 127, 255, 255, 255 }, .port = 9000 } },
+        .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 10 }, .port = 9000 } },
+        .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 1 }, .port = 9000 } },
+        .{ .ip6 = net.Ip6Address.fromIp4(.{ .bytes = .{ 192, 168, 1, 10 }, .port = 9000 }) },
+        .{ .ip6 = .{
+            .bytes = net.Ip6Address.loopback(0).bytes,
+            .port = 9000,
+            .interface = .{ .index = 1 },
+        } },
+    };
+
+    for (bad_addrs) |addr| {
+        try std.testing.expect(!EtchServer.isLoopbackAddress(addr));
+        try std.testing.expectError(error.NonLoopbackPlaintextRefused, EtchServer.listenTcp(io, comp, addr));
+        try std.testing.expectError(error.NonLoopbackPlaintextRefused, EtchClient.connectTcp(io, addr));
     }
 }
