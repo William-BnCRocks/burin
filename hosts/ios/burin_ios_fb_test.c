@@ -77,12 +77,36 @@ int main(void) {
 
     burin_ios_session_destroy(s);
 
-    /* Default singleton session preserves active state when re-init is called with over-budget config */
-    BURIN_CHECK(burin_ios_host_init(&ok_cfg, NULL) == 0);
-    BURIN_CHECK(burin_ios_host_init(&bad_cfg, NULL) == -1);
-    const BurinMobileRuntime *def_rt = burin_ios_host_runtime_state();
-    BURIN_CHECK(def_rt != NULL && def_rt->width == 390U && def_rt->height == 844U);
-    burin_ios_host_shutdown();
+    /* Budget clamping keeps over-budget Metal views within 64 MiB and 8192px physical bounds */
+    {
+        uint32_t cw = 0, ch = 0;
+        float cscale = 0.0f;
+        burin_ios_clamp_view_budget(3008, 1692, 2.0f, &cw, &ch, &cscale);
+        BURIN_CHECK(burin_ios_validate_framebuffer_budget(cw, ch, cscale, &pw, &ph, &bytes) == 0);
+        BURIN_CHECK(bytes <= BURIN_IOS_MAX_FRAMEBUFFER_BYTES && pw <= BURIN_IOS_MAX_PHYSICAL_DIM && ph <= BURIN_IOS_MAX_PHYSICAL_DIM);
+
+        burin_ios_clamp_view_budget(6016, 3384, 1.0f, &cw, &ch, &cscale);
+        BURIN_CHECK(burin_ios_validate_framebuffer_budget(cw, ch, cscale, &pw, &ph, &bytes) == 0);
+        BURIN_CHECK(bytes <= BURIN_IOS_MAX_FRAMEBUFFER_BYTES && pw <= BURIN_IOS_MAX_PHYSICAL_DIM && ph <= BURIN_IOS_MAX_PHYSICAL_DIM);
+
+        burin_ios_clamp_view_budget(16384, 16384, 3.0f, &cw, &ch, &cscale);
+        BURIN_CHECK(burin_ios_validate_framebuffer_budget(cw, ch, cscale, &pw, &ph, &bytes) == 0);
+        BURIN_CHECK(bytes <= BURIN_IOS_MAX_FRAMEBUFFER_BYTES && pw <= BURIN_IOS_MAX_PHYSICAL_DIM && ph <= BURIN_IOS_MAX_PHYSICAL_DIM);
+    }
+
+    /* Default singleton session preserves active state and callbacks when re-init is called with over-budget config */
+    {
+        int sentinel = 42;
+        BurinMobileCallbacks dummy_cb = {0};
+        ok_cfg.user_data = &sentinel;
+        BURIN_CHECK(burin_ios_host_init(&ok_cfg, &dummy_cb) == 0);
+        BURIN_CHECK(g_ios_has_default_cb == 1U && g_ios_default_user_data == &sentinel);
+        BURIN_CHECK(burin_ios_host_init(&bad_cfg, NULL) == -1);
+        BURIN_CHECK(g_ios_has_default_cb == 1U && g_ios_default_user_data == &sentinel);
+        const BurinMobileRuntime *def_rt = burin_ios_host_runtime_state();
+        BURIN_CHECK(def_rt != NULL && def_rt->width == 390U && def_rt->height == 844U);
+        burin_ios_host_shutdown();
+    }
 
     printf("iOS framebuffer cap boundary tests PASSED\n");
     return 0;
