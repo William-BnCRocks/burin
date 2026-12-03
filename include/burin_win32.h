@@ -25,7 +25,9 @@ extern "C" {
 #define BURIN_WIN32_MAX_TRAY_ITEMS       16U
 /* Maximum named canvas actions exposed per surface to keyboard navigation and Windows UI Automation. */
 #define BURIN_WIN32_MAX_SURFACE_ACTIONS  32U
-/* Bounded SPSC ring capacity for queued canvas action invocations per surface. */
+/* Bounded ring capacity for queued canvas action invocations per surface.
+ * Note: Callers must externally synchronize concurrent access to BurinWin32ActionSurfaceState
+ * and its inbox head/tail/slots (hosts/windows/burin_win32_host.c guards all access with g_uia_lock). */
 #define BURIN_WIN32_ACTION_INBOX_CAP     64U
 
 /* Keyboard modifier bitmask forwarded in BURIN_OP_FORWARD_INPUT button_or_mods */
@@ -280,6 +282,7 @@ int      burin_win32_poll_surface_action(uint32_t surface_id, BurinWin32ActionEv
 int      burin_win32_forward_action_to_input(const BurinWin32ActionEvent *ev);
 void    *burin_win32_get_surface_uia_root_provider(uint32_t surface_id);
 void    *burin_win32_get_surface_uia_action_provider(uint32_t surface_id, uint32_t action_id);
+int      burin_win32_uia_provider_run_self_test(void);
 
 
 #define BURIN_WIN32_MAX_SURFACE_DIM       8192U
@@ -675,6 +678,82 @@ static inline int burin_win32_action_surface_enqueue_event(
     return 1;
 }
 
+static inline int burin_win32_action_item_contains_point(
+    const BurinWin32ActionItemSlot *item,
+    float                           logical_x,
+    float                           logical_y
+) {
+    if (!item || item->width <= 0.0f || item->height <= 0.0f) return 0;
+    return (logical_x >= item->x && logical_x <= (item->x + item->width) &&
+            logical_y >= item->y && logical_y <= (item->y + item->height)) ? 1 : 0;
+}
+
+static inline int burin_win32_action_surface_is_topmost_at_point(
+    const BurinWin32ActionSurfaceState *st,
+    size_t                              target_index,
+    float                               logical_x,
+    float                               logical_y
+) {
+    if (!st || target_index >= st->count) return 0;
+    if (!burin_win32_action_item_contains_point(&st->items[target_index], logical_x, logical_y)) {
+        return 0;
+    }
+    for (size_t j = target_index + 1U; j < st->count; ++j) {
+        if (burin_win32_action_item_contains_point(&st->items[j], logical_x, logical_y)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int burin_win32_action_surface_resolve_unhidden_point(
+    const BurinWin32ActionSurfaceState *st,
+    uint32_t                            action_id,
+    float                               pref_x,
+    float                               pref_y,
+    int                                 use_pref,
+    float                              *out_x,
+    float                              *out_y
+) {
+    if (!st || action_id == 0U || !out_x || !out_y) return 0;
+    size_t target_idx = st->count;
+    for (size_t i = 0U; i < st->count; ++i) {
+        if (st->items[i].action_id == action_id) {
+            target_idx = i;
+            break;
+        }
+    }
+    if (target_idx >= st->count) return 0;
+    const BurinWin32ActionItemSlot *item = &st->items[target_idx];
+    if (!item->enabled || item->width <= 0.0f || item->height <= 0.0f) return 0;
+
+    if (use_pref && burin_win32_action_surface_is_topmost_at_point(st, target_idx, pref_x, pref_y)) {
+        *out_x = pref_x;
+        *out_y = pref_y;
+        return 1;
+    }
+    float cx = item->x + item->width * 0.5f;
+    float cy = item->y + item->height * 0.5f;
+    if (burin_win32_action_surface_is_topmost_at_point(st, target_idx, cx, cy)) {
+        *out_x = cx;
+        *out_y = cy;
+        return 1;
+    }
+    static const float ratios[5] = { 0.5f, 0.2f, 0.8f, 0.1f, 0.9f };
+    for (size_t ry = 0U; ry < 5U; ++ry) {
+        for (size_t rx = 0U; rx < 5U; ++rx) {
+            float sx = item->x + item->width * ratios[rx];
+            float sy = item->y + item->height * ratios[ry];
+            if (burin_win32_action_surface_is_topmost_at_point(st, target_idx, sx, sy)) {
+                *out_x = sx;
+                *out_y = sy;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static inline int burin_win32_action_surface_invoke_by_id(
     BurinWin32ActionSurfaceState *st,
     uint32_t                      action_id,
@@ -683,11 +762,14 @@ static inline int burin_win32_action_surface_invoke_by_id(
     if (!st) return 0;
     const BurinWin32ActionItemSlot *item = burin_win32_action_surface_find(st, action_id);
     if (!item || !item->enabled) return 0;
-    st->focused_action_id = action_id;
-    burin_win32_action_surface_sync_focus_flags(st);
     float cx = item->x + item->width * 0.5f;
     float cy = item->y + item->height * 0.5f;
-    return burin_win32_action_surface_enqueue_event(st, action_id, cx, cy, source);
+    if (!burin_win32_action_surface_enqueue_event(st, action_id, cx, cy, source)) {
+        return 0;
+    }
+    st->focused_action_id = action_id;
+    burin_win32_action_surface_sync_focus_flags(st);
+    return 1;
 }
 
 static inline int burin_win32_action_surface_invoke_focused(
@@ -708,20 +790,20 @@ static inline int burin_win32_action_surface_invoke_at_point(
     while (i > 0U) {
         --i;
         const BurinWin32ActionItemSlot *item = &st->items[i];
-        if (item->width > 0.0f && item->height > 0.0f &&
-            logical_x >= item->x && logical_x < (item->x + item->width) &&
-            logical_y >= item->y && logical_y < (item->y + item->height))
-        {
+        if (burin_win32_action_item_contains_point(item, logical_x, logical_y)) {
             if (!item->enabled) return 0;
+            if (!burin_win32_action_surface_enqueue_event(
+                    st,
+                    item->action_id,
+                    logical_x,
+                    logical_y,
+                    (uint8_t)BURIN_ACTION_SOURCE_POINTER))
+            {
+                return 0;
+            }
             st->focused_action_id = item->action_id;
             burin_win32_action_surface_sync_focus_flags(st);
-            return burin_win32_action_surface_enqueue_event(
-                st,
-                item->action_id,
-                logical_x,
-                logical_y,
-                (uint8_t)BURIN_ACTION_SOURCE_POINTER
-            );
+            return 1;
         }
     }
     return 0;
@@ -741,22 +823,89 @@ static inline int burin_win32_action_surface_poll_validated(
             st->inbox_stale_rejected += 1ULL;
             continue;
         }
-        const BurinWin32ActionItemSlot *item = burin_win32_action_surface_find(st, ev.action_id);
-        if (!item || !item->enabled) {
+        float rx = 0.0f;
+        float ry = 0.0f;
+        if (!burin_win32_action_surface_resolve_unhidden_point(
+                st,
+                ev.action_id,
+                ev.logical_x,
+                ev.logical_y,
+                ev.source == (uint8_t)BURIN_ACTION_SOURCE_POINTER ? 1 : 0,
+                &rx,
+                &ry))
+        {
             st->inbox_stale_rejected += 1ULL;
             continue;
         }
-        int inside = (item->width > 0.0f && item->height > 0.0f &&
-                      ev.logical_x >= item->x && ev.logical_x < (item->x + item->width) &&
-                      ev.logical_y >= item->y && ev.logical_y < (item->y + item->height));
-        if (ev.source != (uint8_t)BURIN_ACTION_SOURCE_POINTER || !inside) {
-            ev.logical_x = item->x + item->width * 0.5f;
-            ev.logical_y = item->y + item->height * 0.5f;
-        }
+        ev.logical_x = rx;
+        ev.logical_y = ry;
         *out_event = ev;
         return 1;
     }
     return 0;
+}
+
+/* Self-contained C11 unit test verifying BurinWin32ActionSurfaceState publish, focus preservation,
+ * reflow geometry recomputation, overlapping higher-z occlusion, shared-edge hit-testing,
+ * SIZE_MAX wrap-around, and focus preservation on full inbox. Returns 1 on pass, 0 on failure. */
+static inline int burin_win32_action_surface_run_self_test(void) {
+    BurinWin32ActionSurfaceState st;
+    burin_win32_action_surface_init(&st, 7U);
+
+    BurinWin32ActionDesc s1[2] = {
+        { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
+        { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 110.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
+    };
+    if (!burin_win32_action_surface_publish(&st, s1, 2U)) return 0;
+    uint64_t gen1 = st.generation;
+
+    /* Shared edge x = 110.0f resolves to higher-z item 20 in reverse painter's order. */
+    if (!burin_win32_action_surface_invoke_at_point(&st, 110.0f, 35.0f)) return 0;
+    BurinWin32ActionEvent ev;
+    if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 20U) return 0;
+
+    /* Reflow/shift before drain recomputes live geometry and preserves generation. */
+    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) return 0;
+    BurinWin32ActionDesc s1_shifted[2] = {
+        { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 200.0f, .y = 200.0f, .width = 100.0f, .height = 30.0f },
+        { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 30.0f },
+    };
+    if (!burin_win32_action_surface_publish(&st, s1_shifted, 2U) || st.generation != gen1) return 0;
+    if (!burin_win32_action_surface_poll_validated(&st, &ev)) return 0;
+    if (ev.action_id != 10U || ev.logical_x != 250.0f || ev.logical_y != 215.0f) return 0;
+
+    /* Partial overlap picks an unoccluded sample point; full occlusion rejects safely. */
+    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) return 0;
+    BurinWin32ActionDesc partial_ov[2] = {
+        { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
+        { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 50.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
+    };
+    if (!burin_win32_action_surface_publish(&st, partial_ov, 2U)) return 0;
+    if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 10U) return 0;
+    if (!burin_win32_action_surface_is_topmost_at_point(&st, 0U, ev.logical_x, ev.logical_y)) return 0;
+
+    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA)) return 0;
+    BurinWin32ActionDesc full_ov[2] = {
+        { .action_id = 10U, .label_utf8 = "First", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
+        { .action_id = 20U, .label_utf8 = "Second", .enabled = 1U, .x = 10.0f, .y = 20.0f, .width = 100.0f, .height = 40.0f },
+    };
+    if (!burin_win32_action_surface_publish(&st, full_ov, 2U)) return 0;
+    if (burin_win32_action_surface_poll_validated(&st, &ev) != 0 || st.inbox_stale_rejected != 1ULL) return 0;
+
+    /* SIZE_MAX wrap-around and focus preservation when inbox is full. */
+    if (!burin_win32_action_surface_publish(&st, s1, 2U)) return 0;
+    if (!burin_win32_action_surface_focus_by_id(&st, 20U)) return 0;
+    st.inbox_tail = (size_t)-1;
+    st.inbox_head = st.inbox_tail + BURIN_WIN32_ACTION_INBOX_CAP;
+    if (burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_UIA) != 0) return 0;
+    if (st.focused_action_id != 20U) return 0;
+
+    st.inbox_head = (size_t)-1;
+    st.inbox_tail = (size_t)-1;
+    if (!burin_win32_action_surface_invoke_by_id(&st, 10U, (uint8_t)BURIN_ACTION_SOURCE_KEYBOARD)) return 0;
+    if (st.inbox_head != 0U) return 0;
+    if (!burin_win32_action_surface_poll_validated(&st, &ev) || ev.action_id != 10U) return 0;
+    return 1;
 }
 
 #ifdef __cplusplus

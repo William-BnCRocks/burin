@@ -481,6 +481,8 @@ test "ActionSurface and ActionLog deterministic replay across screen transitions
     for (live_delivered[0..live_n]) |ev| {
         live_hash = (live_hash ^ ev.action_id) *% 0x100000001b3;
         live_hash = (live_hash ^ ev.generation) *% 0x100000001b3;
+        live_hash = (live_hash ^ @as(u32, @bitCast(ev.logical_x))) *% 0x100000001b3;
+        live_hash = (live_hash ^ @as(u32, @bitCast(ev.logical_y))) *% 0x100000001b3;
     }
 
     // Replay into a fresh surface and inbox across the exact same repaint + screen transition.
@@ -495,6 +497,13 @@ test "ActionSurface and ActionLog deterministic replay across screen transitions
     var replay_delivered: [4]a11y.ActionInvocation = undefined;
     const replay_n = inbox_replay.drainValidated(&surf_replay, &replay_delivered);
     try std.testing.expectEqual(live_n, replay_n);
+    for (0..live_n) |idx| {
+        try std.testing.expectEqual(live_delivered[idx].action_id, replay_delivered[idx].action_id);
+        try std.testing.expectEqual(live_delivered[idx].generation, replay_delivered[idx].generation);
+        try std.testing.expectEqual(live_delivered[idx].logical_x, replay_delivered[idx].logical_x);
+        try std.testing.expectEqual(live_delivered[idx].logical_y, replay_delivered[idx].logical_y);
+        try std.testing.expectEqual(live_delivered[idx].source, replay_delivered[idx].source);
+    }
 
     try std.testing.expect(try log.replayNext(&inbox_replay));
     surf_replay.publish(&s2);
@@ -505,6 +514,70 @@ test "ActionSurface and ActionLog deterministic replay across screen transitions
     for (replay_delivered[0..replay_n]) |ev| {
         replay_hash = (replay_hash ^ ev.action_id) *% 0x100000001b3;
         replay_hash = (replay_hash ^ ev.generation) *% 0x100000001b3;
+        replay_hash = (replay_hash ^ @as(u32, @bitCast(ev.logical_x))) *% 0x100000001b3;
+        replay_hash = (replay_hash ^ @as(u32, @bitCast(ev.logical_y))) *% 0x100000001b3;
     }
     try std.testing.expectEqual(live_hash, replay_hash);
+}
+
+test "ActionSurface shared-edge hit parity, InboxFull focus preservation, and overlapping occlusion defense" {
+    var surf = a11y.ActionSurface.init(1);
+    var tiny_inbox: a11y.ActionInbox(2) = .{};
+
+    // 1. Shared edge x=110 between [10..110] and [110..210] matches hitTestInstances reverse painter's order.
+    const order_ab = [_]a11y.ActionItem{
+        a11y.ActionItem.init(10, "Left", true, .{ 10, 20, 100, 30 }),
+        a11y.ActionItem.init(20, "Right", true, .{ 110, 20, 100, 30 }),
+    };
+    surf.publish(&order_ab);
+    const hit_ab = try surf.invokeAtPoint(110.0, 35.0, &tiny_inbox);
+    try std.testing.expectEqual(@as(u32, 20), hit_ab.action_id);
+    _ = tiny_inbox.popValidated(&surf);
+
+    const order_ba = [_]a11y.ActionItem{
+        a11y.ActionItem.init(20, "Right", true, .{ 110, 20, 100, 30 }),
+        a11y.ActionItem.init(10, "Left", true, .{ 10, 20, 100, 30 }),
+    };
+    surf.publish(&order_ba);
+    const hit_ba = try surf.invokeAtPoint(110.0, 35.0, &tiny_inbox);
+    try std.testing.expectEqual(@as(u32, 10), hit_ba.action_id);
+    _ = tiny_inbox.popValidated(&surf);
+
+    // 2. When inbox is full, failed invokeById / invokeAtPoint must NOT mutate focused_action_id.
+    _ = try surf.focusById(20);
+    _ = try surf.invokeById(20, .keyboard, &tiny_inbox);
+    _ = try surf.invokeById(20, .keyboard, &tiny_inbox);
+    try std.testing.expectError(error.InboxFull, surf.invokeById(10, .uia_invoke, &tiny_inbox));
+    try std.testing.expectEqual(@as(u32, 20), surf.focused_action_id);
+    try std.testing.expectError(error.InboxFull, surf.invokeAtPoint(25.0, 35.0, &tiny_inbox));
+    try std.testing.expectEqual(@as(u32, 20), surf.focused_action_id);
+    tiny_inbox.reset();
+
+    // 3. Partial overlap shifts drained coordinate away from higher-z covering action; full cover rejects safely.
+    const before_overlap = [_]a11y.ActionItem{
+        a11y.ActionItem.init(10, "Under", true, .{ 10, 20, 100, 40 }),
+        a11y.ActionItem.init(20, "Over", true, .{ 200, 20, 100, 40 }),
+    };
+    surf.publish(&before_overlap);
+    _ = try surf.invokeById(10, .uia_invoke, &tiny_inbox);
+
+    // Move action 20 over the center (60, 40) of action 10, leaving left side [10..50) uncovered.
+    const partial_overlap = [_]a11y.ActionItem{
+        a11y.ActionItem.init(10, "Under", true, .{ 10, 20, 100, 40 }),
+        a11y.ActionItem.init(20, "Over", true, .{ 50, 20, 100, 40 }),
+    };
+    surf.publish(&partial_overlap);
+    const partial_ev = tiny_inbox.popValidated(&surf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 10), partial_ev.action_id);
+    try std.testing.expect(surf.isTopmostAtPoint(0, partial_ev.logical_x, partial_ev.logical_y));
+
+    // Full occlusion of action 10 by higher-z action 20 rejects on drain rather than clicking action 20.
+    _ = try surf.invokeById(10, .uia_invoke, &tiny_inbox);
+    const full_overlap = [_]a11y.ActionItem{
+        a11y.ActionItem.init(10, "Under", true, .{ 10, 20, 100, 40 }),
+        a11y.ActionItem.init(20, "Over", true, .{ 10, 20, 100, 40 }),
+    };
+    surf.publish(&full_overlap);
+    try std.testing.expect(tiny_inbox.popValidated(&surf) == null);
+    try std.testing.expectEqual(@as(u64, 1), tiny_inbox.staleRejectedCount());
 }

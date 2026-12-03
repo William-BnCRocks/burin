@@ -279,6 +279,9 @@ pub fn main(init: std.process.Init) !void {
     }
     const hit_node = burin.hit_test.hitTestInstances(pui_hit.slice(), invoked.logical_x, invoked.logical_y) orelse return error.PopupHitRouteFailed;
     if (hit_node.node_id != 403 or invoked.action_id != 403) return error.PopupActionRouteMismatch;
+    _ = try popup_actions.invokeAtPoint(invoked.logical_x, invoked.logical_y, &action_inbox);
+    const ptr_invoked = action_inbox.popValidated(&popup_actions) orelse return error.PopupPointerActionNotDelivered;
+    if (ptr_invoked.action_id != 403 or ptr_invoked.source != .pointer) return error.PopupPointerActionRouteMismatch;
 
     // 4. Screen change removes stale commands and rejects queued pre-transition invocations.
     _ = try popup_actions.invokeById(402, .uia_invoke, &action_inbox);

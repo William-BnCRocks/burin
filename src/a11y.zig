@@ -579,8 +579,8 @@ pub const ActionItem = struct {
 
     pub fn containsPoint(self: *const ActionItem, x: f32, y: f32) bool {
         if (self.rect[2] <= 0.0 or self.rect[3] <= 0.0) return false;
-        return x >= self.rect[0] and x < (self.rect[0] + self.rect[2]) and
-            y >= self.rect[1] and y < (self.rect[1] + self.rect[3]);
+        return x >= self.rect[0] and x <= (self.rect[0] + self.rect[2]) and
+            y >= self.rect[1] and y <= (self.rect[1] + self.rect[3]);
     }
 };
 
@@ -831,9 +831,61 @@ pub const ActionSurface = struct {
         return self.focused_action_id;
     }
 
+    pub fn isTopmostAtPoint(self: *const ActionSurface, target_index: usize, x: f32, y: f32) bool {
+        if (target_index >= self.count) return false;
+        const target = &self.items[target_index];
+        if (!target.containsPoint(x, y)) return false;
+        var j: usize = target_index + 1;
+        while (j < self.count) : (j += 1) {
+            if (self.items[j].containsPoint(x, y)) return false;
+        }
+        return true;
+    }
+
+    /// Resolves a live logical coordinate inside `action_id` that is not occluded by any higher-z
+    /// action item in reverse painter's order, returning `null` if the action is missing, disabled,
+    /// or completely covered by higher-z actions.
+    pub fn resolveUnhiddenPoint(
+        self: *const ActionSurface,
+        action_id: u32,
+        pref_x: f32,
+        pref_y: f32,
+        use_pref: bool,
+    ) ?[2]f32 {
+        var idx: ?usize = null;
+        for (0..self.count) |i| {
+            if (self.items[i].action_id == action_id) {
+                idx = i;
+                break;
+            }
+        }
+        const target_idx = idx orelse return null;
+        const item = &self.items[target_idx];
+        if (!item.enabled or item.rect[2] <= 0.0 or item.rect[3] <= 0.0) return null;
+
+        if (use_pref and self.isTopmostAtPoint(target_idx, pref_x, pref_y)) {
+            return .{ pref_x, pref_y };
+        }
+        const center = item.centerLogical();
+        if (self.isTopmostAtPoint(target_idx, center[0], center[1])) {
+            return center;
+        }
+        const ratios = [_]f32{ 0.5, 0.2, 0.8, 0.1, 0.9 };
+        for (ratios) |ry| {
+            for (ratios) |rx| {
+                const sx = item.rect[0] + item.rect[2] * rx;
+                const sy = item.rect[1] + item.rect[3] * ry;
+                if (self.isTopmostAtPoint(target_idx, sx, sy)) {
+                    return .{ sx, sy };
+                }
+            }
+        }
+        return null;
+    }
+
     /// Invokes a published action by its stable `action_id` (used by Windows UIA `IInvokeProvider::Invoke`
     /// and programmatic automation). Rejects removed (`error.ActionNotFound`) and disabled (`error.ActionDisabled`)
-    /// commands before enqueuing into `inbox`.
+    /// commands before enqueuing into `inbox`, preserving existing focus if `inbox.push` returns `error.InboxFull`.
     pub fn invokeById(
         self: *ActionSurface,
         action_id: u32,
@@ -843,12 +895,8 @@ pub const ActionSurface = struct {
         const item = self.findById(action_id) orelse return error.ActionNotFound;
         if (!item.enabled) return error.ActionDisabled;
 
-        self.focused_action_id = action_id;
-        self.syncFocusFlags();
-
         const center = item.centerLogical();
         const seq = self.next_seq;
-        self.next_seq +%= 1;
         const inv: ActionInvocation = .{
             .surface_id = self.surface_id,
             .action_id = item.action_id,
@@ -860,6 +908,9 @@ pub const ActionSurface = struct {
             .timestamp_ns = seq * 1000,
         };
         try inbox.push(inv);
+        self.next_seq +%= 1;
+        self.focused_action_id = action_id;
+        self.syncFocusFlags();
         return inv;
     }
 
@@ -887,10 +938,7 @@ pub const ActionSurface = struct {
             const item = &self.items[i];
             if (item.containsPoint(logical_x, logical_y)) {
                 if (!item.enabled) return error.ActionDisabled;
-                self.focused_action_id = item.action_id;
-                self.syncFocusFlags();
                 const seq = self.next_seq;
-                self.next_seq +%= 1;
                 const inv: ActionInvocation = .{
                     .surface_id = self.surface_id,
                     .action_id = item.action_id,
@@ -902,6 +950,9 @@ pub const ActionSurface = struct {
                     .timestamp_ns = seq * 1000,
                 };
                 try inbox.push(inv);
+                self.next_seq +%= 1;
+                self.focused_action_id = item.action_id;
+                self.syncFocusFlags();
                 return inv;
             }
         }
@@ -986,21 +1037,17 @@ pub fn ActionInbox(comptime capacity: usize) type {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
                 }
-                const item = surface.findById(inv.action_id) orelse {
+                const pt = surface.resolveUnhiddenPoint(
+                    inv.action_id,
+                    inv.logical_x,
+                    inv.logical_y,
+                    inv.source == .pointer,
+                ) orelse {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
                 };
-                if (!item.enabled) {
-                    _ = self.stale_rejected.fetchAdd(1, .monotonic);
-                    continue;
-                }
-                // Recompute live geometry at drain time so layout shifts/reflows never
-                // dispatch stale enqueue-time coordinates onto another target.
-                if (inv.source != .pointer or !item.containsPoint(inv.logical_x, inv.logical_y)) {
-                    const center = item.centerLogical();
-                    inv.logical_x = center[0];
-                    inv.logical_y = center[1];
-                }
+                inv.logical_x = pt[0];
+                inv.logical_y = pt[1];
                 return inv;
             }
             return null;
@@ -1008,10 +1055,12 @@ pub fn ActionInbox(comptime capacity: usize) type {
 
         pub fn drainValidated(self: *Self, surface: *const ActionSurface, out: []ActionInvocation) usize {
             var n: usize = 0;
-            while (n < out.len) {
-                const inv = self.popValidated(surface) orelse break;
-                out[n] = inv;
-                n += 1;
+            var passes: usize = 0;
+            while (n < out.len and self.len() > 0 and passes < capacity) : (passes += 1) {
+                if (self.popValidated(surface)) |inv| {
+                    out[n] = inv;
+                    n += 1;
+                }
             }
             return n;
         }
