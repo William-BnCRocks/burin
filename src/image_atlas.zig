@@ -281,7 +281,14 @@ pub const ImageAtlas = struct {
     }
 };
 
-pub fn hashImageStrided(width: u16, height: u16, bytes: []const u8, stride_bytes: usize) u64 {
+fn hashImageStrided(width: u16, height: u16, bytes: []const u8, stride_bytes: usize) u64 {
+    if (width == 0 or height == 0) return 0;
+    const row_bytes: usize = @as(usize, width) * 4;
+    if (stride_bytes < row_bytes) return 0;
+    const last_off = std.math.mul(usize, @as(usize, height - 1), stride_bytes) catch return 0;
+    const needed = std.math.add(usize, last_off, row_bytes) catch return 0;
+    if (needed > bytes.len) return 0;
+
     var h: u64 = 0xcbf29ce484222325;
     const hdr = [_]u8{
         @truncate(width),
@@ -293,7 +300,6 @@ pub fn hashImageStrided(width: u16, height: u16, bytes: []const u8, stride_bytes
         h ^= b;
         h *%= 0x100000001b3;
     }
-    const row_bytes: usize = @as(usize, width) * 4;
     var row: usize = 0;
     while (row < height) : (row += 1) {
         const off = row * stride_bytes;

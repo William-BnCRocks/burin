@@ -582,6 +582,7 @@ pub const TextBlock = struct {
         var i: u32 = 0;
         while (i < self.line_count) : (i += 1) {
             const line = self.lines[i];
+            if (line.start_byte > line.end_byte or line.end_byte > text.len) continue;
             try ga.emitText(
                 out_instances,
                 out_count,
@@ -613,6 +614,7 @@ pub const TextBlock = struct {
         // 1. First pass: emit all inline pill background/border rects so glyphs paint cleanly on top.
         for (self.spanRectSlice()) |sr| {
             if (!sr.is_pill) continue;
+            if (sr.span_index >= spans.len) continue;
             const sp = spans[sr.span_index];
             if (out_count.* >= out_instances.len) return error.OutOfInstanceCapacity;
             var flags: u32 = 0;
@@ -644,6 +646,7 @@ pub const TextBlock = struct {
         var li: u32 = 0;
         while (li < self.line_count) : (li += 1) {
             const line = self.lines[li];
+            if (line.start_byte > line.end_byte or line.end_byte > text.len) continue;
             const glyph_y = origin_y + line.y_offset + (self.line_height - px_f) * 0.5;
             var cur_b: usize = line.start_byte;
             var cur_x: f32 = origin_x;
