@@ -475,7 +475,7 @@ pub const DualTrackSurface = struct {
         }
         const live = self.findLiveItem(node_id) orelse {
             return .{ .status = .target_not_found, .latest_frame = self.frame };
-        } ;
+        };
         if (!live.enabled) {
             return .{ .status = .target_disabled, .resolved_node_id = node_id, .latest_frame = self.frame };
         }
