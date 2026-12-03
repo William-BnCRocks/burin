@@ -503,10 +503,35 @@ pub fn build(b: *std.Build) void {
     const blueprint_step = b.step("test-blueprints", "Compile and ui_verifier-check all copyable UI blueprints");
     blueprint_step.dependOn(&run_blueprint_tests.step);
 
+    const win32_c_self_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_c_self_test_mod.addIncludePath(b.path("include"));
+    win32_c_self_test_mod.addIncludePath(b.path("hosts/windows"));
+    win32_c_self_test_mod.addCSourceFile(.{
+        .file = b.path("tests/win32_c_api_self_test.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_TRAY_HEADLESS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    win32_c_self_test_mod.addCSourceFile(.{
+        .file = b.path("hosts/windows/burin_win32_uia.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_TRAY_HEADLESS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    const win32_c_self_test = b.addExecutable(.{
+        .name = "burin-win32-c-self-test",
+        .root_module = win32_c_self_test_mod,
+    });
+    win32_c_self_test.root_module.linkLibrary(lib);
+    const run_win32_c_self_test = b.addRunArtifact(win32_c_self_test);
+
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
+    if (!is_freestanding) {
+        test_step.dependOn(&run_win32_c_self_test.step);
+    }
 
     // Pre-push audit step: runs full test suite (including EtchCompositor + EtchPumpServer chaos oracles)
     // and cross-checks the Win32 C11 host shim against include/burin.h with -Wall -Wextra -Werror.
@@ -545,6 +570,65 @@ pub fn build(b: *std.Build) void {
         .root_module = win32_embed_mod,
     });
 
+    // Separate-translation-unit Win32 compile & link check (-DBURIN_WIN32_SEPARATE_TUS).
+    const win32_sep_tu_mod = b.createModule(.{
+        .target = win32_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_sep_tu_mod.addIncludePath(b.path("include"));
+    win32_sep_tu_mod.addIncludePath(b.path("hosts/windows"));
+    win32_sep_tu_mod.addCSourceFiles(.{
+        .files = &.{
+            "hosts/windows/burin_win32_host.c",
+            "hosts/windows/burin_win32_tray.c",
+            "hosts/windows/burin_win32_uia.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_WIN32_SEPARATE_TUS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    const win32_sep_tu_check = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-win32-sep-tu-audit",
+        .root_module = win32_sep_tu_mod,
+    });
+
+    // Cross-compile check for burin-win32-c-self-test targeting x86_64-windows-gnu.
+    const win32_c_self_test_cross_mod = b.createModule(.{
+        .target = win32_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_c_self_test_cross_mod.addIncludePath(b.path("include"));
+    win32_c_self_test_cross_mod.addIncludePath(b.path("hosts/windows"));
+    win32_c_self_test_cross_mod.addCSourceFiles(.{
+        .files = &.{
+            "tests/win32_c_api_self_test.c",
+            "hosts/windows/burin_win32_uia.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_TRAY_HEADLESS", "-DBURIN_WIN32_USE_ZIG_C_API" },
+    });
+    const win32_c_self_test_cross_check = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-win32-c-self-test-cross-audit",
+        .root_module = win32_c_self_test_cross_mod,
+    });
+
+    // 32-bit Windows (x86-windows-gnu) C-ABI static library compile check.
+    const win32_x86_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86,
+        .os_tag = .windows,
+        .abi = .gnu,
+    });
+    const win32_x86_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-x86-win32-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = win32_x86_target,
+            .optimize = optimize,
+        }),
+    });
+
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
@@ -554,6 +638,12 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
+    audit_step.dependOn(&win32_sep_tu_check.step);
+    audit_step.dependOn(&win32_c_self_test_cross_check.step);
+    audit_step.dependOn(&win32_x86_lib.step);
+    if (!is_freestanding) {
+        audit_step.dependOn(&run_win32_c_self_test.step);
+    }
     const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
     run_shader_parity_audit.setCwd(b.path("."));
     audit_step.dependOn(&run_shader_parity_audit.step);
