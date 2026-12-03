@@ -570,6 +570,7 @@ pub const ActionItem = struct {
     }
 
     action_id: u32 = 0,
+    node_incarnation: u64 = 1,
     enabled: bool = true,
     focused: bool = false,
     checked: bool = false,
@@ -663,6 +664,7 @@ pub const ActionSurface = struct {
     items: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{}),
     count: u32 = 0,
     next_seq: u64 = 1,
+    next_node_incarnation: u64 = 1,
 
     pub fn init(surface_id: u32) ActionSurface {
         return .{
@@ -672,6 +674,7 @@ pub const ActionSurface = struct {
             .structure_changed = false,
             .count = 0,
             .next_seq = 1,
+            .next_node_incarnation = 1,
         };
     }
 
@@ -734,7 +737,28 @@ pub const ActionSurface = struct {
             }
             if (exists) continue;
             if (new_count >= MAX_SURFACE_ACTIONS) break;
-            deduped[new_count] = raw;
+            var item = raw;
+            var reused_inc: u64 = 0;
+            var old_idx: u32 = 0;
+            while (old_idx < self.count) : (old_idx += 1) {
+                const old = &self.items[old_idx];
+                if (old.action_id == item.action_id) {
+                    if (std.mem.eql(u8, old.labelSlice(), item.labelSlice()) and
+                        old.node_incarnation != 0)
+                    {
+                        reused_inc = old.node_incarnation;
+                    }
+                    break;
+                }
+            }
+            if (reused_inc != 0) {
+                item.node_incarnation = reused_inc;
+            } else {
+                item.node_incarnation = self.next_node_incarnation;
+                self.next_node_incarnation +|= 1;
+                if (self.next_node_incarnation == 0) self.next_node_incarnation = 1;
+            }
+            deduped[new_count] = item;
             if (raw.focused and deduped[new_count].canFocus() and explicit_focus_id == 0) {
                 explicit_focus_id = raw.action_id;
             }
@@ -747,7 +771,8 @@ pub const ActionSurface = struct {
             while (i < new_count) : (i += 1) {
                 if (self.items[i].action_id != deduped[i].action_id or
                     self.items[i].enabled != deduped[i].enabled or
-                    self.items[i].capabilities_mask != deduped[i].capabilities_mask)
+                    self.items[i].capabilities_mask != deduped[i].capabilities_mask or
+                    self.items[i].node_incarnation != deduped[i].node_incarnation)
                 {
                     sig_changed = true;
                     break;
@@ -1129,7 +1154,6 @@ pub fn ActionInbox(comptime capacity: usize) type {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
                 }
-                ;
                 inv.logical_x = pt[0];
                 inv.logical_y = pt[1];
                 return inv;

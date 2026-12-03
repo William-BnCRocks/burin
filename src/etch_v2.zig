@@ -4,7 +4,7 @@ const protocol = @import("protocol.zig");
 const a11y = @import("a11y.zig");
 const layout = @import("layout.zig");
 
-pub const MULTIPLEX_MAGIC: u32 = 0x45545632; // "ETV2"
+pub const MULTIPLEX_MAGIC: u32 = 0x32565445; // "ETV2" in little-endian wire order
 pub const MULTIPLEX_VERSION: u16 = 2;
 pub const MAX_SURFACE_NODES: usize = a11y.MAX_SURFACE_ACTIONS;
 pub const MAX_RETAINED_SNAPSHOTS: usize = 8;
@@ -354,6 +354,25 @@ pub const HitTestSnapshot = struct {
         const idx = self.hitTestTopmostIndex(x, y) orelse return null;
         return &self.items[idx];
     }
+
+    pub fn matchesLiveSurface(self: *const HitTestSnapshot, surface: *const a11y.ActionSurface) bool {
+        const live_count: usize = @intCast(surface.count);
+        if (!self.valid or self.item_count != live_count) return false;
+        for (0..live_count) |i| {
+            const a = &self.items[i];
+            const b = &surface.items[i];
+            if (a.action_id != b.action_id or
+                a.node_incarnation != b.node_incarnation or
+                a.rect[0] != b.rect[0] or
+                a.rect[1] != b.rect[1] or
+                a.rect[2] != b.rect[2] or
+                a.rect[3] != b.rect[3])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 };
 
 pub const ActionStatus = enum(u8) {
@@ -392,8 +411,6 @@ pub const DualTrackSurface = struct {
 
     /// Authoritative live semantic surface shared with Windows UIA, keyboard nav, and `src/c_api.zig`.
     action_surface: a11y.ActionSurface = a11y.ActionSurface.init(1),
-    live_node_incarnations: [MAX_SURFACE_NODES]u64 = @splat(0),
-    next_node_incarnation: u64 = 1,
 
     snapshots: [MAX_RETAINED_SNAPSHOTS]HitTestSnapshot = @splat(.{}),
     snapshot_write_cursor: usize = 0,
@@ -449,13 +466,19 @@ pub const DualTrackSurface = struct {
     /// incarnation can never match, while preserving any unread commands in the ordered reliable
     /// input ring so queued `key_up` releases are never silently dropped.
     pub fn recreate(self: *DualTrackSurface) void {
-        const next_inc = @max(self.frame.surface_incarnation +| 1, nextSurfaceIncarnation());
+        const allocated = nextSurfaceIncarnation();
+        var next_inc: u64 = if (self.frame.surface_incarnation == std.math.maxInt(u64))
+            (if (allocated != std.math.maxInt(u64)) allocated else 1)
+        else
+            @max(self.frame.surface_incarnation + 1, allocated);
+        if (next_inc == self.frame.surface_incarnation) {
+            next_inc = if (next_inc == std.math.maxInt(u64)) 1 else next_inc + 1;
+        }
         advanceGlobalIncarnationPast(next_inc);
         self.frame.surface_incarnation = next_inc;
         self.frame.presentation_frame_id = 0;
         self.frame.hit_test_snapshot_id = 0;
         self.action_surface.reset();
-        self.live_node_incarnations = @splat(0);
         self.frame.action_gen = self.action_surface.generation;
         for (&self.snapshots) |*s| s.valid = false;
         self.snapshot_write_cursor = 0;
@@ -464,83 +487,36 @@ pub const DualTrackSurface = struct {
         self.pending_media.valid = false;
     }
 
+    fn currentFrame(self: *const DualTrackSurface) FrameIdentity {
+        var f = self.frame;
+        f.action_gen = self.action_surface.generation;
+        return f;
+    }
+
     pub fn findLiveItem(self: *const DualTrackSurface, node_id: u32) ?*const a11y.ActionItem {
         return self.action_surface.findById(node_id);
     }
 
-    fn findLiveItemIndex(self: *const DualTrackSurface, node_id: u32) ?usize {
-        if (node_id == 0) return null;
-        const n: usize = @intCast(self.action_surface.count);
-        for (0..n) |i| {
-            if (self.action_surface.items[i].action_id == node_id) return i;
-        }
-        return null;
-    }
-
-    /// Synchronizes `live_node_incarnations` and `frame.action_gen` after `action_surface` is updated
-    /// (for example via `captureFromSnapshot` or `captureFromArena`), comparing against `prev_items`.
-    fn updateNodeIncarnations(
-        self: *DualTrackSurface,
-        prev_items: *const [MAX_SURFACE_NODES]a11y.ActionItem,
-        prev_incarnations: *const [MAX_SURFACE_NODES]u64,
-        prev_count: usize,
-    ) void {
-        var new_incs: [MAX_SURFACE_NODES]u64 = @splat(0);
-        const new_count: usize = @intCast(self.action_surface.count);
-        for (0..new_count) |i| {
-            const item = &self.action_surface.items[i];
-            var reused_inc: u64 = 0;
-            for (0..prev_count) |j| {
-                const old = &prev_items[j];
-                if (old.action_id == item.action_id) {
-                    if (old.capabilities_mask == item.capabilities_mask and
-                        std.mem.eql(u8, old.labelSlice(), item.labelSlice()))
-                    {
-                        reused_inc = prev_incarnations[j];
-                    }
-                    break;
-                }
-            }
-            if (reused_inc != 0) {
-                new_incs[i] = reused_inc;
-            } else {
-                new_incs[i] = self.next_node_incarnation;
-                self.next_node_incarnation +|= 1;
-                if (self.next_node_incarnation == 0) self.next_node_incarnation = 1;
-            }
-        }
-        self.live_node_incarnations = new_incs;
+    /// Publishes live `a11y.ActionItem` descriptors directly into the underlying `ActionSurface`
+    /// (which tracks per-node incarnations and bumps `generation` on structural/node-replacement changes)
+    /// and synchronizes `frame.action_gen`.
+    pub fn publishActionItems(self: *DualTrackSurface, items: []const a11y.ActionItem) void {
+        self.action_surface.publish(items);
         self.frame.action_gen = self.action_surface.generation;
     }
 
-    /// Publishes live `a11y.ActionItem` descriptors directly into the underlying `ActionSurface`,
-    /// updates per-node incarnations, and synchronizes `frame.action_gen`.
-    pub fn publishActionItems(self: *DualTrackSurface, items: []const a11y.ActionItem) void {
-        const prev_count: usize = @intCast(self.action_surface.count);
-        const prev_items = self.action_surface.items;
-        const prev_incarnations = self.live_node_incarnations;
-        self.action_surface.publish(items);
-        self.updateNodeIncarnations(&prev_items, &prev_incarnations, prev_count);
-    }
-
     /// Populates the underlying `ActionSurface` from an `A11ySnapshot` (preserving role-specific
-    /// toggle/navigate/focus capabilities) and synchronizes per-node incarnations and `frame.action_gen`.
+    /// toggle/navigate/focus capabilities) and synchronizes `frame.action_gen`.
     pub fn captureFromSnapshot(self: *DualTrackSurface, snap: *const a11y.A11ySnapshot) void {
-        const prev_count: usize = @intCast(self.action_surface.count);
-        const prev_items = self.action_surface.items;
-        const prev_incarnations = self.live_node_incarnations;
         self.action_surface.captureFromSnapshot(snap);
-        self.updateNodeIncarnations(&prev_items, &prev_incarnations, prev_count);
+        self.frame.action_gen = self.action_surface.generation;
     }
 
     /// Populates the underlying `ActionSurface` from a `LayoutArena` (preserving role-specific
-    /// toggle/navigate/focus capabilities) and synchronizes per-node incarnations and `frame.action_gen`.
+    /// toggle/navigate/focus capabilities) and synchronizes `frame.action_gen`.
     pub fn captureFromArena(self: *DualTrackSurface, arena: *const layout.LayoutArena) void {
-        const prev_count: usize = @intCast(self.action_surface.count);
-        const prev_items = self.action_surface.items;
-        const prev_incarnations = self.live_node_incarnations;
         self.action_surface.captureFromArena(arena);
-        self.updateNodeIncarnations(&prev_items, &prev_incarnations, prev_count);
+        self.frame.action_gen = self.action_surface.generation;
     }
 
     /// Publishes capability-typed `SemanticNode` descriptors into the underlying `ActionSurface`.
@@ -591,7 +567,7 @@ pub const DualTrackSurface = struct {
             snap.item_count = live_count;
             for (0..live_count) |i| {
                 snap.items[i] = self.action_surface.items[i];
-                snap.node_incarnations[i] = self.live_node_incarnations[i];
+                snap.node_incarnations[i] = self.action_surface.items[i].node_incarnation;
             }
             self.last_retained_snapshot_slot = slot;
             self.has_retained_snapshot = true;
@@ -600,7 +576,8 @@ pub const DualTrackSurface = struct {
             const snap = &self.snapshots[self.last_retained_snapshot_slot];
             if (snap.valid and
                 snap.frame.surface_incarnation == self.frame.surface_incarnation and
-                snap.frame.hit_test_snapshot_id == self.frame.hit_test_snapshot_id)
+                snap.frame.hit_test_snapshot_id == self.frame.hit_test_snapshot_id and
+                snap.matchesLiveSurface(&self.action_surface))
             {
                 snap.last_presentation_frame_id = self.frame.presentation_frame_id;
             } else {
@@ -671,33 +648,34 @@ pub const DualTrackSurface = struct {
         kind: SemanticActionKind,
         allow_revalidate: bool,
     ) ActionOutcome {
-        if (expected_incarnation != self.frame.surface_incarnation) {
-            return .{ .status = .stale_incarnation, .latest_frame = self.frame };
+        const latest = self.currentFrame();
+        if (expected_incarnation != latest.surface_incarnation) {
+            return .{ .status = .stale_incarnation, .latest_frame = latest };
         }
         if (!self.surface_capabilities.supports(kind)) {
-            return .{ .status = .unsupported_action, .latest_frame = self.frame };
+            return .{ .status = .unsupported_action, .latest_frame = latest };
         }
-        if (expected_action_gen != self.frame.action_gen and !allow_revalidate) {
-            return .{ .status = .stale_generation, .latest_frame = self.frame };
+        if (expected_action_gen != latest.action_gen and !allow_revalidate) {
+            return .{ .status = .stale_generation, .latest_frame = latest };
         }
         const live = self.findLiveItem(node_id) orelse {
-            return .{ .status = .target_not_found, .latest_frame = self.frame };
+            return .{ .status = .target_not_found, .latest_frame = latest };
         };
         if (!live.enabled) {
-            return .{ .status = .target_disabled, .resolved_node_id = node_id, .latest_frame = self.frame };
+            return .{ .status = .target_disabled, .resolved_node_id = node_id, .latest_frame = latest };
         }
         const live_caps = ActionCapabilities.fromU16(live.capabilities_mask);
         if (!live_caps.supports(kind)) {
-            return .{ .status = .unsupported_action, .resolved_node_id = node_id, .latest_frame = self.frame };
+            return .{ .status = .unsupported_action, .resolved_node_id = node_id, .latest_frame = latest };
         }
-        return .{ .status = .accepted, .resolved_node_id = node_id, .latest_frame = self.frame };
+        return .{ .status = .accepted, .resolved_node_id = node_id, .latest_frame = latest };
     }
 
     /// Resolves a spatial click/pick `(x, y)` referencing the `presentation_frame_id` the viewer
     /// last displayed. Resolves against the retained hit-test snapshot for that frame (never
     /// silently clicking a newer frame's occupant), then revalidates the resolved `action_id`
     /// and its per-node incarnation against live `action_surface` state so a replacement node
-    /// that reused the same ID is rejected as `stale_generation`.
+    /// that reused the same ID (even via direct `action_surface.publish`) is rejected as `stale_generation`.
     /// Returns `expired_frame` if the retained snapshot has aged out.
     pub fn resolveSpatialAction(
         self: *const DualTrackSurface,
@@ -707,35 +685,35 @@ pub const DualTrackSurface = struct {
         y: f32,
         kind: SemanticActionKind,
     ) ActionOutcome {
-        if (expected_incarnation != self.frame.surface_incarnation) {
-            return .{ .status = .stale_incarnation, .latest_frame = self.frame };
+        const latest = self.currentFrame();
+        if (expected_incarnation != latest.surface_incarnation) {
+            return .{ .status = .stale_incarnation, .latest_frame = latest };
         }
         if (!self.surface_capabilities.supports(kind)) {
-            return .{ .status = .unsupported_action, .latest_frame = self.frame };
+            return .{ .status = .unsupported_action, .latest_frame = latest };
         }
         const snap = self.findRetainedSnapshot(expected_frame_id) orelse {
-            return .{ .status = .expired_frame, .latest_frame = self.frame };
+            return .{ .status = .expired_frame, .latest_frame = latest };
         };
         const hit_idx = snap.hitTestTopmostIndex(x, y) orelse {
-            return .{ .status = .target_not_found, .latest_frame = self.frame };
+            return .{ .status = .target_not_found, .latest_frame = latest };
         };
         const hit = &snap.items[hit_idx];
         const hit_node_inc = snap.node_incarnations[hit_idx];
-        const live_idx = self.findLiveItemIndex(hit.action_id) orelse {
-            return .{ .status = .target_not_found, .latest_frame = self.frame };
+        const live = self.findLiveItem(hit.action_id) orelse {
+            return .{ .status = .target_not_found, .latest_frame = latest };
         };
-        if (self.live_node_incarnations[live_idx] != hit_node_inc) {
-            return .{ .status = .stale_generation, .resolved_node_id = hit.action_id, .latest_frame = self.frame };
+        if (live.node_incarnation != hit_node_inc) {
+            return .{ .status = .stale_generation, .resolved_node_id = hit.action_id, .latest_frame = latest };
         }
-        const live = &self.action_surface.items[live_idx];
         if (!live.enabled) {
-            return .{ .status = .target_disabled, .resolved_node_id = live.action_id, .latest_frame = self.frame };
+            return .{ .status = .target_disabled, .resolved_node_id = live.action_id, .latest_frame = latest };
         }
         const live_caps = ActionCapabilities.fromU16(live.capabilities_mask);
         if (!live_caps.supports(kind)) {
-            return .{ .status = .unsupported_action, .resolved_node_id = live.action_id, .latest_frame = self.frame };
+            return .{ .status = .unsupported_action, .resolved_node_id = live.action_id, .latest_frame = latest };
         }
-        return .{ .status = .accepted, .resolved_node_id = live.action_id, .latest_frame = self.frame };
+        return .{ .status = .accepted, .resolved_node_id = live.action_id, .latest_frame = latest };
     }
 };
 
@@ -759,6 +737,7 @@ test "MultiplexHeader 64-byte wire round-trip, header/frame-identity CRC32 tampe
     };
     const hdr = try MultiplexHeader.init(.semantic_snapshot, 5, fid, 99, payload);
     const wire = hdr.toBytes();
+    try std.testing.expectEqualSlices(u8, "ETV2", wire[0..4]);
     const decoded = try MultiplexHeader.fromBytes(&wire, payload);
     try std.testing.expectEqual(hdr.surface_id, decoded.surface_id);
     try std.testing.expectEqual(hdr.frame.surface_incarnation, decoded.frame.surface_incarnation);
@@ -1048,4 +1027,46 @@ test "Reused node ID rejection on retained snapshots, monotonic DualTrackSurface
     try std.testing.expectEqual(ActionStatus.accepted, toggle_out.status);
     const nav_out = surf3.resolveActionById(f_cap.surface_incarnation, f_cap.action_gen, 42, .navigate, false);
     try std.testing.expectEqual(ActionStatus.accepted, nav_out.status);
+
+    // 4. Replacing a node's label in-place (even via direct action_surface.publish) bumps action_gen
+    // and invalidates both strict ID requests and retained spatial snapshots.
+    const replaced_items = [_]a11y.ActionItem{
+        a11y.ActionItem.init(27, "Delete Account", true, .{ 20, 20, 140, 36 }),
+        a11y.ActionItem.init(28, "Keep Alive", true, .{ 20, 70, 140, 36 }),
+    };
+    const gen_before_replace = surf1.action_surface.generation;
+    surf1.action_surface.publish(&replaced_items);
+    try std.testing.expect(surf1.action_surface.generation > gen_before_replace);
+    const strict_id_after_replace = surf1.resolveActionById(
+        surf1.frame.surface_incarnation,
+        gen_before_replace,
+        27,
+        .invoke,
+        false,
+    );
+    try std.testing.expectEqual(ActionStatus.stale_generation, strict_id_after_replace.status);
+
+    // 5. Moving a target's geometry and calling presentFrame(..., false) does not extend the stale
+    // snapshot to the new frame ID.
+    const moved_items = [_]a11y.ActionItem{
+        a11y.ActionItem.init(27, "Delete Account", true, .{ 200, 200, 140, 36 }),
+        a11y.ActionItem.init(28, "Keep Alive", true, .{ 20, 70, 140, 36 }),
+    };
+    surf1.publishActionItems(&moved_items);
+    const f_moved_no_retain = surf1.presentFrame(800, 600, 0x9004, false);
+    try std.testing.expectEqual(@as(u64, 0), f_moved_no_retain.hit_test_snapshot_id);
+    const click_moved_no_retain = surf1.resolveSpatialAction(
+        f_moved_no_retain.surface_incarnation,
+        f_moved_no_retain.presentation_frame_id,
+        50,
+        30,
+        .invoke,
+    );
+    try std.testing.expectEqual(ActionStatus.expired_frame, click_moved_no_retain.status);
+
+    // 6. Recreating a surface initialized at maxInt(u64) wraps to a distinct nonzero surface_incarnation.
+    var max_surf = DualTrackSurface.initWithIncarnation(11, all_caps, .media_frame, std.math.maxInt(u64));
+    max_surf.recreate();
+    try std.testing.expect(max_surf.frame.surface_incarnation != 0);
+    try std.testing.expect(max_surf.frame.surface_incarnation != std.math.maxInt(u64));
 }
