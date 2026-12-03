@@ -1512,6 +1512,8 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                             slot->pending_width = 0;
                             slot->pending_height = 0;
                             reposition_done = 1;
+                        } else if (slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+                            slot->pending_reposition = 1;
                         }
                     }
                     if (!reposition_done && slot->pending_width > 0 && slot->pending_height > 0) {
@@ -1599,31 +1601,10 @@ static void burin_decode_surface_options(
     uint32_t                       *out_inset_px
 ) {
     int raw_flags = cfg ? cfg->light_dismiss : 0;
-    int is_light_dismiss = 0;
+    int is_light_dismiss = (raw_flags != 0) ? 1 : 0;
     int is_borderless = 0;
     BurinWin32SurfaceAnchor anchor = BURIN_ANCHOR_DEFAULT;
     uint32_t inset_px = BURIN_DEFAULT_TRAY_INSET_PX;
-
-    if (raw_flags != 0) {
-        /* Only decode BURIN_SURFACE_* bitflags when BURIN_SURFACE_FLAGS_MAGIC is explicitly set;
-         * otherwise any nonzero legacy `light_dismiss` value (1, 4, TRUE, etc.) means light_dismiss = 1. */
-        const int allowed_mask = BURIN_SURFACE_FLAGS_MAGIC |
-                                 BURIN_SURFACE_LIGHT_DISMISS |
-                                 BURIN_SURFACE_BORDERLESS |
-                                 BURIN_SURFACE_ANCHOR_PRIMARY_WORK_AREA |
-                                 0x3FFF0000;
-        if ((raw_flags & BURIN_SURFACE_FLAGS_MAGIC) != 0 && (raw_flags & ~allowed_mask) == 0) {
-            is_light_dismiss = (raw_flags & BURIN_SURFACE_LIGHT_DISMISS) ? 1 : 0;
-            is_borderless    = (raw_flags & BURIN_SURFACE_BORDERLESS) ? 1 : 0;
-            if ((raw_flags & BURIN_SURFACE_ANCHOR_PRIMARY_WORK_AREA) != 0) {
-                anchor = BURIN_ANCHOR_PRIMARY_WORK_AREA_BR;
-            }
-            uint32_t decoded_inset = BURIN_SURFACE_DECODE_INSET_PX(raw_flags);
-            if (decoded_inset > 0U) inset_px = decoded_inset;
-        } else {
-            is_light_dismiss = 1;
-        }
-    }
 
     if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, borderless) + sizeof(opts->borderless)) {
         if (opts->borderless) is_borderless = 1;
@@ -1861,14 +1842,42 @@ int burin_win32_configure_surface_anchor(
         UINT swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         burin_win32_sync_hwnd_styles(slot, &swp_flags);
         int is_tray_popup = slot->light_dismiss ? 1 : 0;
-        slot->in_reposition = 1;
         (void)SetWindowPos(
             slot->hwnd,
             is_tray_popup ? HWND_TOPMOST : HWND_NOTOPMOST,
             0, 0, 0, 0,
             swp_flags
         );
-        slot->in_reposition = 0;
+        RECT rc_client;
+        if (GetClientRect(slot->hwnd, &rc_client)) {
+            int64_t cw64 = (int64_t)rc_client.right - (int64_t)rc_client.left;
+            int64_t ch64 = (int64_t)rc_client.bottom - (int64_t)rc_client.top;
+            if (cw64 > 0 && ch64 > 0 &&
+                cw64 <= (int64_t)BURIN_MAX_SURFACE_DIM &&
+                ch64 <= (int64_t)BURIN_MAX_SURFACE_DIM) {
+                uint32_t nw = (uint32_t)cw64;
+                uint32_t nh = (uint32_t)ch64;
+                if (slot->in_frame_callback) {
+                    if (nw != slot->width || nh != slot->height) {
+                        slot->pending_width = nw;
+                        slot->pending_height = nh;
+                    }
+                } else if (nw != slot->width || nh != slot->height) {
+                    uint8_t *nbuf = (uint8_t *)realloc(slot->bgra, (size_t)nw * (size_t)nh * 4);
+                    if (nbuf) {
+                        memset(nbuf, 0, (size_t)nw * (size_t)nh * 4);
+                        slot->bgra = nbuf;
+                        slot->width = nw;
+                        slot->height = nh;
+                        if (slot->surface_id == 1U) {
+                            burin_send_viewport(nw, nh, slot->scale);
+                        }
+                        burin_send_etch_create_surface(slot->surface_id, nw, nh, slot->scale);
+                        InvalidateRect(slot->hwnd, NULL, FALSE);
+                    }
+                }
+            }
+        }
     }
     return 1;
 }

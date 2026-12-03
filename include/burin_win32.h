@@ -42,9 +42,9 @@ typedef enum BurinWin32SurfaceAnchor {
     BURIN_ANCHOR_PRIMARY_WORK_AREA_BR = 1  /* Borderless popup anchored to bottom-right of primary monitor's work area */
 } BurinWin32SurfaceAnchor;
 
-/* Optional surface behavior bitflags that may be OR'd into BurinWin32Config.light_dismiss
- * alongside BURIN_SURFACE_FLAGS_MAGIC without changing sizeof(BurinWin32Config) (48-byte binary ABI).
- * Any nonzero value without BURIN_SURFACE_FLAGS_MAGIC is treated as legacy light_dismiss = 1. */
+/* Surface option bitflag constants retained for source compatibility; configure borderless,
+ * anchor, and anchor_inset_px via BurinWin32SurfaceOptions (burin_win32_create_surface_window_ex
+ * and burin_win32_configure_surface_anchor). BurinWin32Config.light_dismiss is treated as boolean. */
 #define BURIN_SURFACE_FLAGS_MAGIC                (1 << 15)
 #define BURIN_SURFACE_LIGHT_DISMISS              (1 << 0)
 #define BURIN_SURFACE_BORDERLESS                 (1 << 1)
@@ -102,7 +102,7 @@ typedef struct BurinWin32Config {
     uint32_t               height;
     BurinWin32BackdropMode backdrop_mode;
     int                    dark_mode;
-    int                    light_dismiss;     /* Hide window on WA_INACTIVE/Esc; also accepts BURIN_SURFACE_* bitflags */
+    int                    light_dismiss;     /* Nonzero = hide window on WA_INACTIVE/Esc (borderless popup) */
     uint32_t               solid_tint_abgr;   /* Fallback solid tint (AABBGGRR) on focus loss / Battery Saver */
     uint32_t               acrylic_tint_abgr; /* Active translucent tint (AABBGGRR) */
     uint32_t               timer_interval_ms; /* Frame tick timer in ms (0 defaults to 16ms / ~60Hz) */
