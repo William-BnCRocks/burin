@@ -67,8 +67,8 @@ static void burin_send_pointer(uint8_t kind, uint8_t button, float x, float y) {
 
 #endif /* BURIN_TRAY_HEADLESS && !BURIN_WIN32_HOST_UNITY */
 
-#if defined(BURIN_TRAY_HEADLESS) && !defined(_WIN32)
-static void burin_ensure_uia(void) {
+#if defined(BURIN_TRAY_HEADLESS)
+BURIN_WIN32_INTERNAL void burin_ensure_uia(void) {
     g_uia_probed = TRUE;
     g_oleaut32_probed = TRUE;
     (void)g_uia_mod;
@@ -77,7 +77,7 @@ static void burin_ensure_uia(void) {
     (void)g_pfn_UiaDisconnectAllProviders;
 }
 #else
-static void burin_ensure_uia(void) {
+BURIN_WIN32_INTERNAL void burin_ensure_uia(void) {
     AcquireSRWLockExclusive(&g_uia_lock);
     if (!g_uia_probed) {
         HMODULE mod = LoadLibraryExW(L"uiautomationcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -888,9 +888,28 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_invoke(void *This) {
         ReleaseSRWLockExclusive(&g_uia_lock);
         return BURIN_UIA_E_ELEMENTNOTENABLED;
     }
-    uint32_t prev_focus = slot->action_surface.focused_action_id;
-    /* Enqueue directly under g_uia_lock so the event carries the exact generation
-     * the UIA client acted on and rejects immediately if the inbox is full. */
+    if ((slot->action_surface.inbox_head - slot->action_surface.inbox_tail) >= BURIN_WIN32_ACTION_INBOX_CAP) {
+        (void)burin_win32_action_surface_invoke_by_id(
+            &slot->action_surface,
+            item->action_id,
+            (uint8_t)BURIN_ACTION_SOURCE_UIA
+        );
+        ReleaseSRWLockExclusive(&g_uia_lock);
+        return E_FAIL;
+    }
+    if (slot->hwnd) {
+        BOOL posted = PostMessageW(
+            slot->hwnd,
+            BURIN_WM_UIA_INVOKE,
+            (WPARAM)slot->surface_epoch,
+            (LPARAM)slot->action_surface.generation
+        );
+        if (!posted) {
+            DWORD err = GetLastError();
+            ReleaseSRWLockExclusive(&g_uia_lock);
+            return err ? HRESULT_FROM_WIN32(err) : E_FAIL;
+        }
+    }
     if (!burin_win32_action_surface_invoke_by_id(
             &slot->action_surface,
             item->action_id,
@@ -900,22 +919,6 @@ static HRESULT STDMETHODCALLTYPE burin_uia_item_invoke(void *This) {
         return E_FAIL;
     }
     slot->action_focus_explicit = 1;
-    if (slot->hwnd) {
-        BOOL posted = PostMessageW(
-            slot->hwnd,
-            BURIN_WM_UIA_INVOKE,
-            (WPARAM)slot->surface_epoch,
-            (LPARAM)slot->action_surface.generation
-        );
-        if (!posted) {
-            slot->action_surface.inbox_head -= 1U;
-            slot->action_surface.focused_action_id = prev_focus;
-            burin_win32_action_surface_sync_focus_flags(&slot->action_surface);
-            DWORD err = GetLastError();
-            ReleaseSRWLockExclusive(&g_uia_lock);
-            return err ? HRESULT_FROM_WIN32(err) : E_FAIL;
-        }
-    }
     ReleaseSRWLockExclusive(&g_uia_lock);
     return S_OK;
 }
@@ -979,7 +982,7 @@ static const BurinUiaInvokeVtbl g_uia_item_invoke_vtbl = {
     burin_uia_item_invoke
 };
 
-static void burin_retire_slot_uia_providers_locked(size_t slot_index) {
+BURIN_WIN32_INTERNAL void burin_retire_slot_uia_providers_locked(size_t slot_index) {
     if (slot_index >= BURIN_WIN32_MAX_SURFACES) return;
     BurinUiaSlotProviders *sp = &g_uia_providers[slot_index];
     if (sp->root) {
@@ -998,7 +1001,7 @@ static void burin_retire_slot_uia_providers_locked(size_t slot_index) {
     }
 }
 
-static void burin_uia_retire_surface_providers(uint32_t surface_id, int lock_already_held) {
+BURIN_WIN32_INTERNAL void burin_uia_retire_surface_providers(uint32_t surface_id, int lock_already_held) {
     if (!lock_already_held) {
         AcquireSRWLockExclusive(&g_uia_lock);
     }
@@ -1097,7 +1100,7 @@ static size_t burin_slot_index_of(const BurinWin32SurfaceSlot *slot) {
     return (size_t)(slot - &g_surfaces[0]);
 }
 
-static void burin_raise_uia_focus_if_listening(uint32_t surface_id) {
+BURIN_WIN32_INTERNAL void burin_raise_uia_focus_if_listening(uint32_t surface_id) {
     BurinUiaItemNode *focus_node = NULL;
     AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
@@ -1124,7 +1127,7 @@ static void burin_raise_uia_focus_if_listening(uint32_t surface_id) {
     }
 }
 
-static void burin_raise_uia_invoked_if_listening(uint32_t surface_id, uint32_t action_id) {
+BURIN_WIN32_INTERNAL void burin_raise_uia_invoked_if_listening(uint32_t surface_id, uint32_t action_id) {
     BurinUiaItemNode *inv_node = NULL;
     AcquireSRWLockExclusive(&g_uia_lock);
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
@@ -1570,8 +1573,97 @@ int burin_win32_uia_provider_run_self_test(void) {
     AcquireSRWLockExclusive(&g_uia_lock);
     slot->surface_epoch = g_next_surface_epoch++;
     burin_retire_slot_uia_providers_locked(sidx);
+    burin_win32_action_surface_deinit(&slot->action_surface);
     memset(slot, 0, sizeof(*slot));
     ReleaseSRWLockExclusive(&g_uia_lock);
+    return 1;
+}
+
+/* Consumes a posted `BURIN_WM_UIA_SET_FOCUS` message (`wp` = sequence, `lp` = generation).
+ * Rejects stale sequences without clearing a newer pending request, and revalidates after
+ * `SetFocus(hwnd)` returns so a nested message dispatch during `SetFocus` cannot be overwritten
+ * by an older request resuming afterward. Returns 1 if focus was applied, 0 if rejected/stale. */
+BURIN_WIN32_INTERNAL int burin_consume_uia_focus_message(
+    BurinWin32SurfaceSlot *slot,
+    WPARAM                 wp,
+    LPARAM                 lp,
+    int                    call_win32_set_focus
+) {
+    if (!slot) return 0;
+    int valid = 0;
+    uint32_t req_seq = (uint32_t)wp;
+    uint64_t req_epoch = 0ULL;
+    uint64_t req_gen = 0ULL;
+    uint32_t aid = 0U;
+    uint32_t sid = 0U;
+    HWND hwnd = NULL;
+
+    AcquireSRWLockExclusive(&g_uia_lock);
+    if (slot->active && !slot->pending_destroy && slot->has_pending_uia_focus &&
+        slot->pending_uia_focus_seq == req_seq)
+    {
+        req_epoch = slot->pending_uia_focus_epoch;
+        req_gen   = slot->pending_uia_focus_gen;
+        aid       = slot->pending_uia_focus_action_id;
+        sid       = slot->surface_id;
+        hwnd      = slot->hwnd;
+        if (slot->surface_epoch == req_epoch &&
+            slot->action_surface.generation == req_gen &&
+            (LPARAM)req_gen == lp)
+        {
+            if (aid == 0U) {
+                valid = 1;
+            } else {
+                const BurinWin32ActionItemSlot *item =
+                    burin_win32_action_surface_find(&slot->action_surface, aid);
+                if (item && item->enabled) {
+                    valid = 1;
+                }
+            }
+        }
+        if (!valid) {
+            slot->has_pending_uia_focus = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (!valid) return 0;
+
+#if !defined(BURIN_TRAY_HEADLESS)
+    if (call_win32_set_focus && hwnd) {
+        SetFocus(hwnd);
+    }
+#else
+    (void)call_win32_set_focus;
+    (void)hwnd;
+#endif
+
+    int still_current = 0;
+    AcquireSRWLockExclusive(&g_uia_lock);
+    if (slot->active && !slot->pending_destroy &&
+        slot->has_pending_uia_focus &&
+        slot->pending_uia_focus_seq == req_seq &&
+        slot->uia_focus_seq == req_seq &&
+        slot->surface_epoch == req_epoch &&
+        slot->action_surface.generation == req_gen)
+    {
+        slot->has_pending_uia_focus = 0;
+        if (aid == 0U) {
+            still_current = 1;
+        } else {
+            const BurinWin32ActionItemSlot *item =
+                burin_win32_action_surface_find(&slot->action_surface, aid);
+            if (item && item->enabled) {
+                still_current = 1;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_uia_lock);
+
+    if (!still_current) return 0;
+    if (aid != 0U) {
+        (void)burin_win32_focus_surface_action(sid, aid);
+    }
     return 1;
 }
 
@@ -1606,6 +1698,7 @@ int burin_win32_uia_run_self_test(void) {
         { .action_id = 202U, .label_utf8 = "Two", .enabled = 1U, .x = 10.0f, .y = 44.0f, .width = 80.0f, .height = 24.0f },
     };
     if (!burin_win32_publish_surface_actions(test_sid, acts, 2U)) return 0;
+    uint64_t gen1 = burin_win32_get_surface_action_generation(test_sid);
 
     BurinUiaItemSubIface *item1_simple =
         (BurinUiaItemSubIface *)burin_win32_get_surface_uia_action_provider(test_sid, 201U);
@@ -1630,6 +1723,19 @@ int burin_win32_uia_run_self_test(void) {
         return 0;
     }
 
+    /* Deliver stale message seq1 while seq2 is pending: must be discarded without clearing seq2 or focusing 201. */
+    if (burin_consume_uia_focus_message(slot, (WPARAM)seq1, (LPARAM)gen1, 0) != 0) return 0;
+    if (!slot->has_pending_uia_focus || slot->pending_uia_focus_seq != seq2 || slot->pending_uia_focus_action_id != 202U) {
+        return 0;
+    }
+    if (burin_win32_get_focused_surface_action(test_sid) != 0U) return 0;
+
+    /* Deliver current message seq2: must consume pending request and focus action 202. */
+    if (burin_consume_uia_focus_message(slot, (WPARAM)seq2, (LPARAM)gen1, 0) != 1) return 0;
+    if (slot->has_pending_uia_focus || burin_win32_get_focused_surface_action(test_sid) != 202U) {
+        return 0;
+    }
+
     fv2->Release(frag2);
     fv1->Release(frag1);
     sv2->Release(item2_simple);
@@ -1638,6 +1744,7 @@ int burin_win32_uia_run_self_test(void) {
     AcquireSRWLockExclusive(&g_uia_lock);
     slot->surface_epoch = g_next_surface_epoch++;
     burin_uia_retire_surface_providers(slot->surface_id, 1);
+    burin_win32_action_surface_deinit(&slot->action_surface);
     memset(slot, 0, sizeof(*slot));
     ReleaseSRWLockExclusive(&g_uia_lock);
     return 1;
