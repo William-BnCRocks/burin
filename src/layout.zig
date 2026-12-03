@@ -186,7 +186,19 @@ pub const Node = struct {
 };
 
 /// Flat, static-capacity retained node arena and iterative (zero-recursion) layout solver.
-var global_arena_node_incarnation: std.atomic.Value(u64) = .init(1);
+var global_arena_node_incarnation_lock: std.atomic.Value(u32) = .init(0);
+var global_arena_node_incarnation: u64 = 1;
+
+fn nextArenaNodeIncarnation() u64 {
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    const inc = global_arena_node_incarnation;
+    if (inc == 0 or inc >= std.math.maxInt(u64) - (1 << 32)) @panic("arena node incarnation exhausted");
+    global_arena_node_incarnation = inc + 1;
+    return inc;
+}
 
 pub const LayoutArena = struct {
     nodes: [MAX_NODES]Node = @splat(.{}),
@@ -350,8 +362,7 @@ pub const LayoutArena = struct {
         }
 
         const idx = try self.allocSlot();
-        const inc = global_arena_node_incarnation.fetchAdd(1, .monotonic);
-        if (inc == 0 or inc >= std.math.maxInt(u64) - (1 << 32)) @panic("arena node incarnation exhausted");
+        const inc = nextArenaNodeIncarnation();
         var n: Node = .{
             .alive = true,
             .id = node_id,
