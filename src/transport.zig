@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("protocol.zig");
 const etch_mod = @import("etch.zig");
+const layout = @import("layout.zig");
 
 pub const MAX_RECORDED_COMMANDS: u32 = 2048;
 pub const MAX_HUB_CLIENTS: u32 = 16;
@@ -162,8 +163,16 @@ pub const EtchHub = struct {
     next_client_id: u32 = 1,
     /// Maps compositor.surfaces[slot] -> owning client_id (0 = unowned).
     surface_owner: [etch_mod.MAX_SURFACES]u32 = @splat(0),
+    /// Maps compositor.history[idx] -> client_id that recorded that command (0 = pre-hub / unowned).
+    history_client_id: [etch_mod.MAX_HISTORY]u32 = @splat(0),
 
+    /// Initializes an `EtchHub` over `compositor`. Tears down any pre-existing unowned surfaces
+    /// or non-stage nodes on `compositor` so every live surface in the hub is strictly owned
+    /// by a connected client (`owner != 0`).
     pub fn init(compositor: *etch_mod.EtchCompositor) EtchHub {
+        if (compositor.surface_count > 0 or compositor.kernel.arena.node_count > 0) {
+            compositor.initInPlace(compositor.kernel.viewport_w, compositor.kernel.viewport_h);
+        }
         return .{ .compositor = compositor };
     }
 
@@ -171,8 +180,14 @@ pub const EtchHub = struct {
         assert(self.client_count <= MAX_HUB_CLIENTS);
         for (&self.clients) |*slot| {
             if (!slot.alive) {
-                const cid = self.next_client_id;
-                self.next_client_id +%= 1;
+                var cid: u32 = self.next_client_id;
+                if (cid == 0) cid = 1;
+                var guard: u32 = 0;
+                while (self.findClientSlot(cid) != null and guard <= MAX_HUB_CLIENTS) : (guard += 1) {
+                    cid +%= 1;
+                    if (cid == 0) cid = 1;
+                }
+                self.next_client_id = cid +% 1;
                 if (self.next_client_id == 0) self.next_client_id = 1;
                 slot.* = .{
                     .alive = true,
@@ -194,6 +209,7 @@ pub const EtchHub = struct {
         while (i < etch_mod.MAX_SURFACES) : (i += 1) {
             if (self.surface_owner[i] == client_id) {
                 if (self.compositor.surfaces[i].alive) {
+                    const prev_len = self.compositor.history_len;
                     const sid = self.compositor.surfaces[i].surface_id;
                     var destroy_cmd: protocol.Command = .{
                         .header = .{
@@ -205,14 +221,41 @@ pub const EtchHub = struct {
                     destroy_cmd.finalize();
                     _ = self.compositor.dispatch(&destroy_cmd) catch {};
                     self.compositor.outbox.clear();
+                    self.recordHistoryOwnership(prev_len, client_id);
                 }
-                self.surface_owner[i] = 0;
+                if (!self.compositor.surfaces[i].alive) {
+                    self.surface_owner[i] = 0;
+                }
             }
         }
 
         self.clients[cidx] = .{};
         assert(self.client_count > 0);
         self.client_count -= 1;
+    }
+
+    fn recordHistoryOwnership(self: *EtchHub, prev_len: u32, client_id: u32) void {
+        const curr_len = self.compositor.history_len;
+        if (curr_len < prev_len) {
+            var idx: u32 = curr_len;
+            while (idx < etch_mod.MAX_HISTORY) : (idx += 1) {
+                self.history_client_id[idx] = 0;
+            }
+        } else if (curr_len > prev_len) {
+            var idx: u32 = prev_len;
+            while (idx < curr_len and idx < etch_mod.MAX_HISTORY) : (idx += 1) {
+                self.history_client_id[idx] = client_id;
+            }
+        }
+    }
+
+    fn historyHasForeignCommands(self: *const EtchHub, client_id: u32) bool {
+        const limit = @min(self.compositor.history_len, etch_mod.MAX_HISTORY);
+        var i: u32 = 0;
+        while (i < limit) : (i += 1) {
+            if (self.history_client_id[i] != client_id) return true;
+        }
+        return false;
     }
 
     /// Feeds arbitrary transport bytes for `client_id` and routes all emitted responses.
@@ -283,13 +326,14 @@ pub const EtchHub = struct {
 
     fn nodeSurfaceOwnedByOther(self: *const EtchHub, node_id: u32, client_id: u32) ?u32 {
         if (node_id == 0) return null;
+        if (self.compositor.kernel.arena.findIndexById(node_id) == null) return null;
         const sid = self.compositor.findSurfaceForNode(node_id);
-        if (sid == 0) return null;
+        if (sid == 0) return node_id;
         if (self.surfaceOwnedByOther(sid, client_id)) return sid;
         return null;
     }
 
-    /// Enforces owner-scoped authorization for surface lifecycle and node mutation commands.
+    /// Enforces owner-scoped authorization for surface lifecycle, node mutation, and tree query commands.
     /// Returns the offending `detail_id` if `client_id` is not authorized, or `null` if allowed.
     fn unauthorizedSurfaceDetail(
         self: *const EtchHub,
@@ -301,8 +345,9 @@ pub const EtchHub = struct {
             .create_surface => {
                 const sid = cmd.payload.create_surface.surface_id;
                 if (self.surfaceOwnedByOther(sid, client_id)) return sid;
-                if (self.nodeSurfaceOwnedByOther(cmd.payload.create_surface.root_node_id, client_id)) |foreign_sid| {
-                    return foreign_sid;
+                const root_id = cmd.payload.create_surface.root_node_id;
+                if (self.nodeSurfaceOwnedByOther(root_id, client_id)) |foreign_id| {
+                    return foreign_id;
                 }
             },
             .destroy_surface => {
@@ -323,20 +368,50 @@ pub const EtchHub = struct {
             },
             .upsert_node => {
                 const u = cmd.payload.upsert_node;
-                if (self.nodeSurfaceOwnedByOther(u.node_id, client_id)) |foreign_sid| return foreign_sid;
-                if (self.nodeSurfaceOwnedByOther(u.parent_id, client_id)) |foreign_sid| return foreign_sid;
+                if (u.node_id == layout.ROOT_PARENT_ID or u.node_id == etch_mod.COMPOSITOR_ROOT_NODE_ID) {
+                    return u.node_id;
+                }
+                // Hub clients must attach nodes inside an owned live surface (never directly to ROOT_PARENT_ID or stage root).
+                if (u.parent_id == layout.ROOT_PARENT_ID or u.parent_id == etch_mod.COMPOSITOR_ROOT_NODE_ID) {
+                    return u.node_id;
+                }
+                if (self.nodeSurfaceOwnedByOther(u.node_id, client_id)) |foreign_id| return foreign_id;
+                const parent_sid = self.compositor.findSurfaceForNode(u.parent_id);
+                if (parent_sid == 0) {
+                    if (self.compositor.kernel.arena.findIndexById(u.parent_id) != null) return u.parent_id;
+                    return null;
+                }
+                if (self.surfaceOwnedByOther(parent_sid, client_id)) return parent_sid;
             },
             .remove_node => {
-                if (self.nodeSurfaceOwnedByOther(cmd.payload.remove_node.node_id, client_id)) |foreign_sid| {
-                    return foreign_sid;
+                if (self.nodeSurfaceOwnedByOther(cmd.payload.remove_node.node_id, client_id)) |foreign_id| {
+                    return foreign_id;
                 }
             },
             .set_spring_target => {
-                if (self.nodeSurfaceOwnedByOther(cmd.payload.spring_target.node_id, client_id)) |foreign_sid| {
-                    return foreign_sid;
+                if (self.nodeSurfaceOwnedByOther(cmd.payload.spring_target.node_id, client_id)) |foreign_id| {
+                    return foreign_id;
                 }
             },
-            .reset_tree => {
+            .invoke_node => {
+                if (self.nodeSurfaceOwnedByOther(cmd.payload.invoke_node.node_id, client_id)) |foreign_id| {
+                    return foreign_id;
+                }
+            },
+            .query_tree => {
+                const sid = cmd.payload.query_tree.surface_id;
+                if (sid != 0) {
+                    if (self.surfaceOwnedByOther(sid, client_id)) return sid;
+                } else {
+                    var i: u32 = 0;
+                    while (i < etch_mod.MAX_SURFACES) : (i += 1) {
+                        if (self.compositor.surfaces[i].alive and self.surface_owner[i] != client_id) {
+                            return self.compositor.surfaces[i].surface_id;
+                        }
+                    }
+                }
+            },
+            .tile_surfaces, .reset_tree => {
                 var i: u32 = 0;
                 while (i < etch_mod.MAX_SURFACES) : (i += 1) {
                     if (self.compositor.surfaces[i].alive and self.surface_owner[i] != client_id) {
@@ -350,7 +425,7 @@ pub const EtchHub = struct {
     }
 
     /// Verifies structural hub invariants: compositor invariants, empty compositor outbox,
-    /// client_count parity, and zero orphaned surface ownership references.
+    /// client_count parity, and zero orphaned or unowned live surfaces.
     pub fn assertInvariants(self: *const EtchHub) void {
         self.compositor.assertInvariants();
         assert(self.compositor.outbox.len() == 0);
@@ -368,7 +443,8 @@ pub const EtchHub = struct {
             const owner = self.surface_owner[i];
             if (!self.compositor.surfaces[i].alive) {
                 assert(owner == 0);
-            } else if (owner != 0) {
+            } else {
+                assert(owner != 0);
                 assert(self.findClientSlot(owner) != null);
             }
         }
@@ -376,7 +452,7 @@ pub const EtchHub = struct {
 
     fn dispatchForClient(self: *EtchHub, client_id: u32, cidx: u32, cmd: *const protocol.Command) !void {
         const opcode = try cmd.verify();
-        if (opcode == .replay_seek and self.client_count > 1) {
+        if (opcode == .replay_seek and (self.client_count > 1 or self.historyHasForeignCommands(client_id))) {
             if (self.clients[cidx].tx.available() < 1) return error.ClientQueueFull;
             var err_resp: protocol.Response = .{
                 .header = .{
@@ -401,7 +477,7 @@ pub const EtchHub = struct {
         };
         if (self.clients[cidx].tx.available() < min_tx_slots) return error.ClientQueueFull;
 
-        // Enforce owner-scoped authorization for surface lifecycle and node mutation operations.
+        // Enforce owner-scoped authorization for surface lifecycle, node mutation, and tree query operations.
         if (self.unauthorizedSurfaceDetail(client_id, opcode, cmd)) |detail_id| {
             var err_resp: protocol.Response = .{
                 .header = .{
@@ -429,14 +505,6 @@ pub const EtchHub = struct {
                     if (self.clients[oidx].tx.available() < 1) return error.ClientQueueFull;
                 }
             }
-        } else if (opcode == .invoke_node) {
-            const surf_id = self.compositor.findSurfaceForNode(cmd.payload.invoke_node.node_id);
-            const owner = self.ownerOfSurface(surf_id);
-            if (owner != 0 and owner != client_id) {
-                if (self.findClientSlot(owner)) |oidx| {
-                    if (self.clients[oidx].tx.available() < 1) return error.ClientQueueFull;
-                }
-            }
         }
 
         // Cap query_tree max_results against remaining client TX capacity (reserving 1 slot for ack).
@@ -449,28 +517,40 @@ pub const EtchHub = struct {
             }
         }
 
+        const prev_history_len = self.compositor.history_len;
         _ = try self.compositor.dispatch(&effective_cmd);
         self.clients[cidx].frames_in += 1;
+        self.recordHistoryOwnership(prev_history_len, client_id);
 
-        // Track surface ownership on create_surface / destroy_surface / replay_seek.
-        if (opcode == .create_surface) {
-            const sid = cmd.payload.create_surface.surface_id;
-            var i: u32 = 0;
-            while (i < etch_mod.MAX_SURFACES) : (i += 1) {
-                if (self.compositor.surfaces[i].alive and self.compositor.surfaces[i].surface_id == sid) {
-                    if (self.surface_owner[i] == 0) {
+        // Check whether the first emitted response is an error before mutating ownership tracking.
+        var dispatch_failed = false;
+        if (self.compositor.outbox.peekAt(0)) |first_resp| {
+            if ((first_resp.verify() catch .err) == .err) {
+                dispatch_failed = true;
+            }
+        }
+
+        // Track surface ownership on create_surface / destroy_surface / reset_tree / replay_seek.
+        if (!dispatch_failed) {
+            if (opcode == .create_surface) {
+                const sid = cmd.payload.create_surface.surface_id;
+                var i: u32 = 0;
+                while (i < etch_mod.MAX_SURFACES) : (i += 1) {
+                    if (self.compositor.surfaces[i].alive and self.compositor.surfaces[i].surface_id == sid) {
+                        if (self.surface_owner[i] == 0) {
+                            self.surface_owner[i] = client_id;
+                        }
+                        break;
+                    }
+                }
+            } else if (opcode == .destroy_surface or opcode == .reset_tree or opcode == .replay_seek) {
+                var i: u32 = 0;
+                while (i < etch_mod.MAX_SURFACES) : (i += 1) {
+                    if (!self.compositor.surfaces[i].alive) {
+                        self.surface_owner[i] = 0;
+                    } else if (opcode == .replay_seek) {
                         self.surface_owner[i] = client_id;
                     }
-                    break;
-                }
-            }
-        } else if (opcode == .destroy_surface or opcode == .reset_tree or opcode == .replay_seek) {
-            var i: u32 = 0;
-            while (i < etch_mod.MAX_SURFACES) : (i += 1) {
-                if (!self.compositor.surfaces[i].alive) {
-                    self.surface_owner[i] = 0;
-                } else if (opcode == .replay_seek) {
-                    self.surface_owner[i] = client_id;
                 }
             }
         }
@@ -821,8 +901,8 @@ test "EtchHub enforces owner-scoped authorization across surface lifecycle and n
 
     const hash_before_attacks = comp.stateHash64();
 
-    // Non-owner attempts across all surface lifecycle & node mutation commands must be rejected
-    // with ResponseKind.err and leave compositor state unchanged.
+    // Non-owner attempts across all surface lifecycle, node mutation, invoke_node, query_tree,
+    // and tile_surfaces commands must be rejected with ResponseKind.err and leave compositor state unchanged.
     const attack_cmds = [_]protocol.Command{
         .{
             .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = 10 },
@@ -898,6 +978,28 @@ test "EtchHub enforces owner-scoped authorization across surface lifecycle and n
                 .bounds = .{ 0, 0, 200, 200 },
             } },
         },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 19 },
+            .payload = .{ .invoke_node = .{
+                .node_id = 11,
+                .action = @backingInt(protocol.ActionKind.toggle),
+            } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = 21 },
+            .payload = .{ .query_tree = .{ .surface_id = 1 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.query_tree), .seq = 22 },
+            .payload = .{ .query_tree = .{ .surface_id = 0 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.tile_surfaces), .seq = 23 },
+            .payload = .{ .tile_surfaces = .{
+                .mode = @backingInt(protocol.TileMode.grid),
+                .region = .{ 0, 0, 40, 40 },
+            } },
+        },
     };
 
     for (attack_cmds) |raw_cmd| {
@@ -917,9 +1019,100 @@ test "EtchHub enforces owner-scoped authorization across surface lifecycle and n
     try std.testing.expect(comp.kernel.arena.findIndexById(11) != null);
     try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(12));
 
+    // Unowned stage node planting under ROOT_PARENT_ID or COMPOSITOR_ROOT_NODE_ID is rejected,
+    // and reparenting an existing foreign node (11) under a requester-owned surface root (20) is rejected.
+    var c_plant_stage: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 24 },
+        .payload = .{ .upsert_node = .{
+            .node_id = 500,
+            .parent_id = etch_mod.COMPOSITOR_ROOT_NODE_ID,
+            .width = 40,
+            .height = 40,
+            .pos_x = 0,
+            .pos_y = 0,
+            .padding = 0,
+            .gap = 0,
+            .radius = 0,
+            .border_width = 0,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = .{ 0, 0, 0, 1 },
+            .border_rgba = .{ 0, 0, 0, 0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = 0,
+            .align_items = 0,
+            .position_mode = 0,
+            .role = 0,
+            .flags = 0,
+            .label_len = 0,
+            .label = @splat(0),
+        } },
+    };
+    c_plant_stage.finalize();
+    const b_plant_stage = c_plant_stage.toBytes();
+    _ = try hub.feedClientBytes(other_client, &b_plant_stage);
+    const plant_out = hub.drainClientBytes(other_client, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), plant_out.len);
+    const plant_resp = try protocol.Response.fromBytes(@ptrCast(plant_out[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), plant_resp.header.kind);
+    try std.testing.expectEqual(@as(?u32, null), comp.kernel.arena.findIndexById(500));
+
+    var c_other_surf: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 25 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 2,
+            .root_node_id = 20,
+            .bounds = .{ 0, 0, 200, 200 },
+        } },
+    };
+    c_other_surf.finalize();
+    const b_other_surf = c_other_surf.toBytes();
+    _ = try hub.feedClientBytes(other_client, &b_other_surf);
+    _ = hub.drainClientBytes(other_client, &drain_buf);
+    try std.testing.expectEqual(other_client, hub.ownerOfSurface(2));
+
+    var c_steal_leaf: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 26 },
+        .payload = .{ .upsert_node = .{
+            .node_id = 11,
+            .parent_id = 20,
+            .width = 40,
+            .height = 40,
+            .pos_x = 0,
+            .pos_y = 0,
+            .padding = 0,
+            .gap = 0,
+            .radius = 0,
+            .border_width = 0,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = .{ 0, 0, 0, 1 },
+            .border_rgba = .{ 0, 0, 0, 0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = 0,
+            .align_items = 0,
+            .position_mode = 0,
+            .role = 5,
+            .flags = 0,
+            .label_len = 0,
+            .label = @splat(0),
+        } },
+    };
+    c_steal_leaf.finalize();
+    const b_steal_leaf = c_steal_leaf.toBytes();
+    _ = try hub.feedClientBytes(other_client, &b_steal_leaf);
+    const steal_out = hub.drainClientBytes(other_client, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), steal_out.len);
+    const steal_resp = try protocol.Response.fromBytes(@ptrCast(steal_out[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), steal_resp.header.kind);
+    try std.testing.expectEqual(@as(u32, 1), steal_resp.payload.err.detail_id);
+    try std.testing.expectEqual(@as(u32, 1), comp.findSurfaceForNode(11));
+
+    hub.disconnect(other_client);
+
     // Owner can still destroy its own surface cleanly.
     var c_owner_destroy: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = 20 },
+        .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = 30 },
         .payload = .{ .destroy_surface = .{ .surface_id = 1 } },
     };
     c_owner_destroy.finalize();
@@ -934,7 +1127,7 @@ test "EtchHub enforces owner-scoped authorization across surface lifecycle and n
     hub.assertInvariants();
 }
 
-test "EtchHub disconnect cleans up only disconnecting client surfaces and preserves other sessions" {
+test "EtchHub disconnect cleans up only disconnecting client surfaces, blocks foreign replay_seek resurrection, and skips live IDs on next_client_id wraparound" {
     const gpa = std.testing.allocator;
     const comp = try gpa.create(etch_mod.EtchCompositor);
     defer gpa.destroy(comp);
@@ -978,20 +1171,31 @@ test "EtchHub disconnect cleans up only disconnecting client surfaces and preser
     try std.testing.expectEqual(client_b, hub.ownerOfSurface(3));
     try std.testing.expect(comp.kernel.arena.findIndexById(300) != null);
 
-    // A newly connected client_c gets a distinct ID and cannot destroy client_b's surface 3.
-    const client_c = try hub.connect();
-    try std.testing.expect(client_c != client_a);
-    var c_attack: protocol.Command = .{
-        .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = 1 },
-        .payload = .{ .destroy_surface = .{ .surface_id = 3 } },
+    // Even when client_b is the sole remaining client (client_count == 1), replay_seek cannot
+    // resurrect client_a's disconnected surfaces because history contains foreign commands.
+    var c_seek: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.replay_seek), .seq = 9 },
+        .payload = .{ .replay_seek = .{ .target_len = 2 } },
     };
-    c_attack.finalize();
-    const b_attack = c_attack.toBytes();
-    _ = try hub.feedClientBytes(client_c, &b_attack);
-    const out_c = hub.drainClientBytes(client_c, &drain_buf);
-    try std.testing.expectEqual(@as(usize, 128), out_c.len);
-    const resp_c = try protocol.Response.fromBytes(@ptrCast(out_c[0..128]));
-    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), resp_c.header.kind);
-    try std.testing.expectEqual(client_b, hub.ownerOfSurface(3));
+    c_seek.finalize();
+    const b_seek = c_seek.toBytes();
+    _ = try hub.feedClientBytes(client_b, &b_seek);
+    const out_seek = hub.drainClientBytes(client_b, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), out_seek.len);
+    const resp_seek = try protocol.Response.fromBytes(@ptrCast(out_seek[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), resp_seek.header.kind);
+    try std.testing.expectEqual(@as(u32, 1), comp.surface_count);
+    try std.testing.expectEqual(@as(u32, 0), hub.ownerOfSurface(1));
+
+    // Seed next_client_id at maxInt(u32), connect two clients, and verify wraparound skips live client_b.
+    hub.next_client_id = std.math.maxInt(u32);
+    const client_max = try hub.connect();
+    try std.testing.expectEqual(std.math.maxInt(u32), client_max);
+    // Reconnect another client so IDs 1 and 2 are tested under wraparound: if 1 is free, next after 1 is 2 (occupied by client_b), which must skip to 3.
+    const client_1 = try hub.connect();
+    try std.testing.expectEqual(@as(u32, 1), client_1);
+    const client_skip = try hub.connect();
+    try std.testing.expect(client_skip != client_b);
+    try std.testing.expectEqual(@as(u32, 3), client_skip);
     hub.assertInvariants();
 }
