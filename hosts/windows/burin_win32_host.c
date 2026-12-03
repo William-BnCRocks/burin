@@ -1791,24 +1791,64 @@ int burin_win32_create_surface_window_ex(
     return 1;
 }
 
+static void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags) {
+    if (!slot || !slot->hwnd) return;
+    int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
+    int want_borderless = (slot->borderless || is_tray_popup) ? 1 : 0;
+    int changed = 0;
+
+    LONG_PTR cur_style = GetWindowLongPtrW(slot->hwnd, GWL_STYLE);
+    LONG_PTR new_style = cur_style;
+    if (want_borderless) {
+        new_style = (cur_style & ~(LONG_PTR)WS_OVERLAPPEDWINDOW) | (LONG_PTR)WS_POPUP;
+    } else {
+        new_style = (cur_style & ~(LONG_PTR)WS_POPUP) | (LONG_PTR)WS_OVERLAPPEDWINDOW;
+    }
+    if (new_style != cur_style) {
+        SetWindowLongPtrW(slot->hwnd, GWL_STYLE, new_style);
+        changed = 1;
+    }
+
+    LONG_PTR cur_ex = GetWindowLongPtrW(slot->hwnd, GWL_EXSTYLE);
+    LONG_PTR new_ex = cur_ex;
+    if (is_tray_popup) {
+        new_ex = (cur_ex & ~(LONG_PTR)WS_EX_APPWINDOW) | (LONG_PTR)(WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+    } else {
+        new_ex = (cur_ex & ~(LONG_PTR)(WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) | (LONG_PTR)WS_EX_APPWINDOW;
+    }
+    if (new_ex != cur_ex) {
+        SetWindowLongPtrW(slot->hwnd, GWL_EXSTYLE, new_ex);
+        changed = 1;
+    }
+
+    if (changed && inout_swp_flags) {
+        *inout_swp_flags |= SWP_FRAMECHANGED;
+    }
+}
+
 int burin_win32_configure_surface_anchor(
     uint32_t                        surface_id,
     const BurinWin32SurfaceOptions *opts
 ) {
     BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
     if (!slot || !opts) return 0;
-
-    if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, borderless) + sizeof(opts->borderless)) {
-        slot->borderless = opts->borderless ? 1 : slot->light_dismiss;
+    if (opts->struct_size < offsetof(BurinWin32SurfaceOptions, borderless) + sizeof(opts->borderless)) {
+        return 0;
     }
+
+    int new_borderless = opts->borderless ? 1 : slot->light_dismiss;
+    BurinWin32SurfaceAnchor new_anchor = slot->anchor;
     if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, anchor) + sizeof(opts->anchor)) {
-        slot->anchor = (opts->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR)
+        new_anchor = (opts->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR)
             ? BURIN_ANCHOR_PRIMARY_WORK_AREA_BR
             : BURIN_ANCHOR_DEFAULT;
-        if (slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
-            slot->borderless = 1;
-        }
     }
+    if (new_anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR || slot->light_dismiss) {
+        new_borderless = 1;
+    }
+    slot->borderless = new_borderless;
+    slot->anchor     = new_anchor;
+
     if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, anchor_inset_px) + sizeof(opts->anchor_inset_px)) {
         slot->anchor_inset_px = (opts->anchor_inset_px > 0U)
             ? opts->anchor_inset_px
@@ -1816,6 +1856,19 @@ int burin_win32_configure_surface_anchor(
     }
     if (slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
         return burin_win32_reposition_anchored_surface(surface_id);
+    }
+    if (slot->hwnd) {
+        UINT swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        burin_win32_sync_hwnd_styles(slot, &swp_flags);
+        int is_tray_popup = slot->light_dismiss ? 1 : 0;
+        slot->in_reposition = 1;
+        (void)SetWindowPos(
+            slot->hwnd,
+            is_tray_popup ? HWND_TOPMOST : HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            swp_flags
+        );
+        slot->in_reposition = 0;
     }
     return 1;
 }
@@ -1860,12 +1913,7 @@ int burin_win32_reposition_anchored_surface(uint32_t surface_id) {
 
     slot->in_reposition = 1;
     UINT swp_flags = SWP_NOACTIVATE;
-    LONG_PTR cur_style = GetWindowLongPtrW(slot->hwnd, GWL_STYLE);
-    if ((cur_style & WS_OVERLAPPEDWINDOW) != 0) {
-        LONG_PTR new_style = (cur_style & ~(LONG_PTR)WS_OVERLAPPEDWINDOW) | (LONG_PTR)WS_POPUP;
-        SetWindowLongPtrW(slot->hwnd, GWL_STYLE, new_style);
-        swp_flags |= SWP_FRAMECHANGED;
-    }
+    burin_win32_sync_hwnd_styles(slot, &swp_flags);
     int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
     if (!is_tray_popup) {
         swp_flags |= SWP_NOZORDER;
