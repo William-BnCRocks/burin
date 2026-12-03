@@ -337,7 +337,7 @@ pub const EtchCompositor = struct {
                 self.kernel.ingest(cmd) catch |err| {
                     if (emit_responses) {
                         const err_code: protocol.ErrorCode = switch (err) {
-                            error.InvalidSpringTarget, error.InvalidStyle => .out_of_range,
+                            error.InvalidSpringTarget, error.InvalidStyle, error.InvalidViewport, error.InvalidScale => .out_of_range,
                             error.NodeNotFound => .node_not_found,
                             error.InvalidEnum => .invalid_enum,
                             else => .kernel_error,
