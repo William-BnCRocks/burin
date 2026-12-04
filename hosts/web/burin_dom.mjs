@@ -1090,16 +1090,16 @@ export const GLB_VERSION_2 = 2;
 export const GLB_CHUNK_JSON = 0x4E4F534A; // "JSON"
 export const GLB_CHUNK_BIN = 0x004E4942; // "BIN\0"
 
-const GLB_COMPONENT_BYTES = {
+const GLB_COMPONENT_BYTES = Object.assign(Object.create(null), {
   5120: 1, // BYTE
   5121: 1, // UNSIGNED_BYTE
   5122: 2, // SHORT
   5123: 2, // UNSIGNED_SHORT
   5125: 4, // UNSIGNED_INT
   5126: 4, // FLOAT
-};
+});
 
-const GLB_TYPE_COMPONENTS = {
+const GLB_TYPE_COMPONENTS = Object.assign(Object.create(null), {
   SCALAR: 1,
   VEC2: 2,
   VEC3: 3,
@@ -1107,7 +1107,7 @@ const GLB_TYPE_COMPONENTS = {
   MAT2: 4,
   MAT3: 9,
   MAT4: 16,
-};
+});
 
 /**
  * Validates and parses a binary glTF 2.0 (`.glb`) container without `eval` or unbounded allocations.
@@ -1262,7 +1262,7 @@ export function parseGlbContainer(input, options = {}) {
     const numComps = GLB_TYPE_COMPONENTS[accType] || 0;
     return numComps * compSize;
   };
-  const SPARSE_INDEX_COMPONENT_BYTES = { 5121: 1, 5123: 2, 5125: 4 };
+  const SPARSE_INDEX_COMPONENT_BYTES = Object.assign(Object.create(null), { 5121: 1, 5123: 2, 5125: 4 });
 
   const accessors = Array.isArray(json.accessors) ? json.accessors : [];
   if (json.accessors !== undefined && !Array.isArray(json.accessors)) {
@@ -1763,15 +1763,15 @@ export class BurinSurfaceAssetLeaseHost {
     const rec = this.surfaces.get(boundSurfaceId);
     if (!rec || rec.evicted || !msg || typeof msg !== "object") return null;
 
-    const replyTypeFor = {
+    const replyTypeFor = Object.assign(Object.create(null), {
       "surface:lease_req": "host:lease_res",
       "surface:lease_release": "host:lease_released",
       "surface:scene_pose": "host:frame_ack",
       "surface:asset_req": "host:asset_res",
       "surface:suspend_ack": "host:suspend_ack_ok",
-    };
-    const knownReplyType = replyTypeFor[msg.type];
-    if (!knownReplyType) return null;
+    });
+    const knownReplyType = typeof msg.type === "string" ? replyTypeFor[msg.type] : undefined;
+    if (typeof knownReplyType !== "string") return null;
 
     if (msg.surfaceId !== undefined && msg.surfaceId !== boundSurfaceId) {
       const errMsg = {
