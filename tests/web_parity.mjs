@@ -1316,6 +1316,20 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     })),
     /ERR_GLB_INVALID_ACCESSOR_TYPE/,
   );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      accessors: [{ count: 1, componentType: "5126", type: "SCALAR" }],
+    })),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      accessors: [{ count: 1, type: "SCALAR" }],
+    })),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
 
   // 7) Echoed reqId / assetId / leaseId sanitize non-primitive objects to null so MessagePort replies never throw DataCloneError.
   const objReq = { nonCloneable: () => {} };
