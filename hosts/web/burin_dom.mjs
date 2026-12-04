@@ -196,11 +196,17 @@ export class BurinWebGL2Island {
       this._lossEventPending = false;
       if (this._restoreQueued && !this.destroyed && !this.suspended && this._loseContextExt && typeof this._loseContextExt.restoreContext === "function") {
         this._restoreQueued = false;
-        this._lostViaExtension = false;
         this._restorePending = true;
         Promise.resolve().then(() => {
-          if (this.destroyed || this.suspended || !this.gl) return;
-          if (typeof this.gl.isContextLost === "function" && !this.gl.isContextLost()) return;
+          if (this.destroyed || this.suspended || !this.gl) {
+            this._restorePending = false;
+            return;
+          }
+          if (typeof this.gl.isContextLost === "function" && !this.gl.isContextLost()) {
+            this._restorePending = false;
+            return;
+          }
+          this._lostViaExtension = false;
           this._loseContextExt?.restoreContext?.();
         });
       }
@@ -1349,6 +1355,7 @@ export function parseGlbContainer(input, options = {}) {
     }
     const accType = acc.type !== undefined ? acc.type : "SCALAR";
     const compSize = acc.componentType !== undefined ? (GLB_COMPONENT_BYTES[acc.componentType] || 0) : 4;
+    const isMatrixType = accType === "MAT2" || accType === "MAT3" || accType === "MAT4";
     const { elemStride, elemSpan } = compSize > 0 ? glbElementLayout(accType, compSize) : { elemStride: 0, elemSpan: 0 };
     if (acc.bufferView !== undefined) {
       if (!Number.isInteger(acc.bufferView) || acc.bufferView < 0 || acc.bufferView >= bufferViews.length) {
@@ -1357,6 +1364,10 @@ export function parseGlbContainer(input, options = {}) {
       const bv = bufferViews[acc.bufferView];
       if (compSize === 0 || elemStride === 0) {
         throw new Error("ERR_GLB_INVALID_ACCESSOR_TYPE");
+      }
+      const bvOff = bv.byteOffset === undefined ? 0 : bv.byteOffset;
+      if (isMatrixType && ((bvOff + accByteOffset) % 4) !== 0) {
+        throw new Error("ERR_GLB_INVALID_ACCESSOR_OFFSET");
       }
       const stride = bv.byteStride !== undefined ? bv.byteStride : elemStride;
       if (stride < elemStride) {
@@ -1406,6 +1417,10 @@ export function parseGlbContainer(input, options = {}) {
         throw new Error("ERR_GLB_INVALID_ACCESSOR_OFFSET");
       }
       const valBv = bufferViews[spVal.bufferView];
+      const valBvOff = valBv.byteOffset === undefined ? 0 : valBv.byteOffset;
+      if (isMatrixType && ((valBvOff + valOff) % 4) !== 0) {
+        throw new Error("ERR_GLB_INVALID_ACCESSOR_OFFSET");
+      }
       const valSpan = (sp.count - 1) * elemStride + elemSpan;
       if (valOff + valSpan > valBv.byteLength) {
         throw new Error("ERR_GLB_ACCESSOR_OUT_OF_BOUNDS");
@@ -1748,6 +1763,17 @@ export class BurinSurfaceAssetLeaseHost {
     if (rec.island && typeof rec.island.suspend === "function") {
       rec.island.suspend({ releaseContext: rec.releaseContextOnSuspend });
     }
+    if (rec.enforceSuspendAck && this.evictionTimeoutMs >= 0) {
+      if (rec._evictTimer) clearTimeout(rec._evictTimer);
+      rec._evictTimer = setTimeout(() => {
+        rec._evictTimer = null;
+        if (this.surfaces.get(rec.surfaceId) === rec && rec.suspended && !rec.evicted && rec.suspendId === suspendId) {
+          rec.evicted = true;
+          this.detachSurface(rec.surfaceId);
+          this.onEvictSurface?.(rec.surfaceId, "suspend_ack_timeout");
+        }
+      }, this.evictionTimeoutMs);
+    }
     const activeContexts = this.activeWebGL2ContextCount();
     const msg = {
       type: "host:suspend",
@@ -1759,18 +1785,6 @@ export class BurinSurfaceAssetLeaseHost {
     };
     this._postToSurface(rec, msg);
     this.onLifecycleChange?.(rec.surfaceId, "suspended", reason, activeContexts);
-
-    if (rec.enforceSuspendAck && this.evictionTimeoutMs >= 0) {
-      if (rec._evictTimer) clearTimeout(rec._evictTimer);
-      rec._evictTimer = setTimeout(() => {
-        rec._evictTimer = null;
-        if (rec.suspended && !rec.evicted && rec.suspendId === suspendId) {
-          rec.evicted = true;
-          this.detachSurface(rec.surfaceId);
-          this.onEvictSurface?.(rec.surfaceId, "suspend_ack_timeout");
-        }
-      }, this.evictionTimeoutMs);
-    }
     return true;
   }
 
@@ -1799,7 +1813,7 @@ export class BurinSurfaceAssetLeaseHost {
     if (rec.usesWebGL2) {
       this._enforceContextBudget(rec.surfaceId);
     }
-    if (rec.suspended || rec.evicted) {
+    if (this.surfaces.get(surfaceId) !== rec || rec.suspended || rec.evicted) {
       return false;
     }
     if (wasSuspended) {
@@ -2092,7 +2106,9 @@ export class BurinSurfaceAssetLeaseHost {
             asset._consuming = false;
             throw err;
           }
-          this.unregisterAsset(assetId);
+          if (this.assets.get(assetId) === asset) {
+            this.unregisterAsset(assetId);
+          }
         } else {
           this._postToSurface(rec, res, [transferredBuffer]);
         }
