@@ -641,8 +641,8 @@ export class BurinDomHost {
               while (anc && anc !== el) {
                 const aidAttr = anc.getAttribute?.("data-node-id");
                 const aid = aidAttr ? Number(aidAttr) : 0;
-                if (Number.isFinite(aid) && aid > 0 && keepSeenSet.has(aid)) {
-                  hasKeptAncestor = true;
+                if (Number.isFinite(aid) && aid > 0) {
+                  hasKeptAncestor = keepSeenSet.has(aid);
                   break;
                 }
                 anc = anc.parent || anc.parentNode || null;
@@ -659,6 +659,7 @@ export class BurinDomHost {
             this.callbacks.onUnmountIsland?.(did);
           }
           this.nodes.delete(did);
+          desc.remove?.();
         }
       }
     }
@@ -1360,7 +1361,7 @@ export class BurinDomHost {
       } else if (p.op === OP_MOUNT_ISLAND) {
         const targetMeta = shadowNodes.get(p.nodeId);
         if (targetMeta) {
-          if (targetMeta.role !== 10 && targetMeta.tagName !== "CANVAS") {
+          if (targetMeta.tagName !== "CANVAS") {
             return {
               ok: false,
               error: new BurinDomPatchError(
@@ -1524,8 +1525,9 @@ export class BurinDomHost {
             }
           } else {
             for (const child of prevChildren) {
-              const cid = Number(child?.getAttribute?.("data-node-id"));
-              if (Number.isFinite(cid) && cid > 0) this._cleanupSubtree(cid, child);
+              if (!child || child.nodeType !== 1) continue;
+              const cid = Number(child.getAttribute?.("data-node-id"));
+              this._cleanupSubtree(Number.isFinite(cid) && cid > 0 ? cid : 0, child);
             }
           }
           const parent = curParent || targetParent;

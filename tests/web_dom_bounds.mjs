@@ -637,6 +637,80 @@ function run() {
   assert.equal(host11.nodes.size, 1);
   assert.equal(host11.nodes.has(1101), true);
 
+  // 4o. Resync sweep removes unseen indexed descendants inside a kept ancestor and promotes kept descendants under an unseen indexed middle ancestor.
+  const root12 = document.createElement("div");
+  const main12 = document.createElement("main");
+  root12.appendChild(main12);
+  const host12 = new dom.BurinDomHost({ root: root12 });
+  assert.equal(
+    host12.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1200, parentId: 0, text: "UnseenRoot" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1201, parentId: 1200, text: "KeptOuter" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1202, parentId: 1201, text: "UnseenMiddle" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1203, parentId: 1202, text: "KeptInner" },
+    ])),
+    4,
+  );
+  assert.equal(
+    host12.applyPatchBuffer(concatPatches([
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN },
+      { op: dom.OP_SET_TEXT, nodeId: 1201, text: "KeptOuterAlive" },
+      { op: dom.OP_SET_TEXT, nodeId: 1203, text: "KeptInnerAlive" },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END },
+    ])),
+    4,
+  );
+  assert.equal(host12.nodes.has(1200), false);
+  assert.equal(host12.nodes.has(1202), false);
+  assert.equal(host12.nodes.has(1201), true);
+  assert.equal(host12.nodes.has(1203), true);
+  assert.equal(host12.nodes.get(1201)?.parent, main12);
+  assert.equal(host12.nodes.get(1203)?.parent, main12);
+  assert.equal(host12.nodes.get(1201)?.querySelectorAll("[data-node-id]").length, 0);
+
+  // 4p. OP_MOUNT_ISLAND rejects non-canvas elements even if pre-existing DOM carries data-role="canvas_island".
+  const root13 = document.createElement("div");
+  const main13 = document.createElement("main");
+  const fakeIsland = document.createElement("div");
+  fakeIsland.setAttribute("data-node-id", "1300");
+  fakeIsland.setAttribute("data-role", "canvas_island");
+  main13.appendChild(fakeIsland);
+  root13.appendChild(main13);
+  const host13 = new dom.BurinDomHost({ root: root13 });
+  assert.equal(
+    host13.applyPatchBuffer(encodePatch({ op: dom.OP_MOUNT_ISLAND, nodeId: 1300 })),
+    0,
+  );
+  assert.equal(host13.lastError?.code, "INVALID_ROLE");
+  assert.equal(host13.islands.size, 0);
+
+  // 4q. Replacing a container with a leaf role cleans up indexed descendants nested inside unmapped wrapper elements.
+  const root14 = document.createElement("div");
+  const main14 = document.createElement("main");
+  root14.appendChild(main14);
+  const host14 = new dom.BurinDomHost({ root: root14 });
+  assert.equal(
+    host14.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1400, parentId: 0, text: "HostContainer" },
+      { op: dom.OP_INSERT_NODE, role: 10, nodeId: 1401, parentId: 1400 },
+      { op: dom.OP_MOUNT_ISLAND, nodeId: 1401 },
+    ])),
+    3,
+  );
+  const wrapper14 = document.createElement("div");
+  const islandEl14 = host14.nodes.get(1401);
+  wrapper14.appendChild(islandEl14);
+  host14.nodes.get(1400).appendChild(wrapper14);
+  assert.equal(
+    host14.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 9, nodeId: 1400, parentId: 0 })),
+    1,
+  );
+  assert.equal(host14.nodes.has(1401), false);
+  assert.equal(host14.islands.has(1401), false);
+
+  host12.destroy();
+  host13.destroy();
+  host14.destroy();
   host2.destroy();
   host3.destroy();
   host4.destroy();
