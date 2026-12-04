@@ -142,10 +142,11 @@ fn isZigTestStart(trimmed: []const u8) bool {
     return next == ' ' or next == '\t' or next == '{' or next == '"';
 }
 
-fn updateBraceDepthForLine(line: []const u8, depth: *usize) void {
+fn updateBraceDepthForLine(line: []const u8, depth: *usize) bool {
     var i: usize = 0;
     var in_string = false;
     var in_char = false;
+    var saw_open = false;
     while (i < line.len) : (i += 1) {
         const c = line[i];
         if (!in_string and !in_char and c == '/' and i + 1 < line.len and line[i + 1] == '/') {
@@ -173,10 +174,12 @@ fn updateBraceDepthForLine(line: []const u8, depth: *usize) void {
             in_char = true;
         } else if (c == '{') {
             depth.* += 1;
+            saw_open = true;
         } else if (c == '}') {
             if (depth.* > 0) depth.* -= 1;
         }
     }
+    return saw_open;
 }
 
 pub fn countLines(rel_path: []const u8, source: []const u8) LineCounts {
@@ -206,10 +209,9 @@ pub fn countLines(rel_path: []const u8, source: []const u8) LineCounts {
             counts.non_test += 1;
         }
 
-        const prev_depth = depth;
-        updateBraceDepthForLine(line, &depth);
+        const saw_open = updateBraceDepthForLine(line, &depth);
         if (in_test_block) {
-            if (waiting_test_brace and depth > prev_depth) {
+            if (waiting_test_brace and saw_open) {
                 waiting_test_brace = false;
             }
             if (!waiting_test_brace and depth == 0) {
@@ -240,11 +242,15 @@ fn isOsBoundaryFile(rel_path: []const u8) bool {
         std.mem.eql(u8, rel_path, "src/repo_audit.zig");
 }
 
-fn stripLineComment(line: []const u8) []const u8 {
+fn containsOutsideStringsAndComments(line: []const u8, needle: []const u8) bool {
     var i: usize = 0;
     var in_string = false;
+    var in_char = false;
     while (i < line.len) : (i += 1) {
         const c = line[i];
+        if (!in_string and !in_char and c == '/' and i + 1 < line.len and line[i + 1] == '/') {
+            return false;
+        }
         if (in_string) {
             if (c == '\\' and i + 1 < line.len) {
                 i += 1;
@@ -253,13 +259,120 @@ fn stripLineComment(line: []const u8) []const u8 {
             }
             continue;
         }
+        if (in_char) {
+            if (c == '\\' and i + 1 < line.len) {
+                i += 1;
+            } else if (c == '\'') {
+                in_char = false;
+            }
+            continue;
+        }
         if (c == '"') {
             in_string = true;
-        } else if (c == '/' and i + 1 < line.len and line[i + 1] == '/') {
-            return line[0..i];
+        } else if (c == '\'') {
+            in_char = true;
+        } else if (std.mem.startsWith(u8, line[i..], needle)) {
+            return true;
         }
     }
-    return line;
+    return false;
+}
+
+fn skipWsAndComments(source: []const u8, pos: *usize) void {
+    while (pos.* < source.len) {
+        const c = source[pos.*];
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            pos.* += 1;
+        } else if (c == '/' and pos.* + 1 < source.len and source[pos.* + 1] == '/') {
+            pos.* += 2;
+            while (pos.* < source.len and source[pos.*] != '\n') : (pos.* += 1) {}
+        } else {
+            break;
+        }
+    }
+}
+
+fn checkTransportImports(
+    alloc: std.mem.Allocator,
+    rel_path: []const u8,
+    source: []const u8,
+    violations: *std.ArrayList(BoundaryViolation),
+) !void {
+    const blocked_modules = [_][]const u8{ "core_io", "realtime" };
+    var i: usize = 0;
+    var line_no: usize = 1;
+    var in_string = false;
+    var in_char = false;
+    while (i < source.len) {
+        const c = source[i];
+        if (c == '\n') {
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+        if (!in_string and !in_char and c == '/' and i + 1 < source.len and source[i + 1] == '/') {
+            while (i < source.len and source[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (in_string) {
+            if (c == '\\' and i + 1 < source.len) {
+                if (source[i + 1] == '\n') line_no += 1;
+                i += 2;
+                continue;
+            }
+            if (c == '"') in_string = false;
+            i += 1;
+            continue;
+        }
+        if (in_char) {
+            if (c == '\\' and i + 1 < source.len) {
+                if (source[i + 1] == '\n') line_no += 1;
+                i += 2;
+                continue;
+            }
+            if (c == '\'') in_char = false;
+            i += 1;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if (c == '\'') {
+            in_char = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, source[i..], "@import")) {
+            var p = i + "@import".len;
+            skipWsAndComments(source, &p);
+            if (p < source.len and source[p] == '(') {
+                p += 1;
+                skipWsAndComments(source, &p);
+                if (p < source.len and source[p] == '"') {
+                    p += 1;
+                    const name_start = p;
+                    while (p < source.len and source[p] != '"' and source[p] != '\n') : (p += 1) {
+                        if (source[p] == '\\' and p + 1 < source.len) p += 1;
+                    }
+                    if (p < source.len and source[p] == '"') {
+                        const mod_name = source[name_start..p];
+                        for (blocked_modules) |blocked| {
+                            if (std.mem.eql(u8, mod_name, blocked)) {
+                                try violations.append(alloc, .{
+                                    .path = rel_path,
+                                    .line = line_no,
+                                    .rule = "transport dependency import must stay sealed in src/etch_server.zig",
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 pub fn checkSourceBoundaries(
@@ -268,16 +381,19 @@ pub fn checkSourceBoundaries(
     source: []const u8,
     violations: *std.ArrayList(BoundaryViolation),
 ) !void {
-    if (!std.mem.startsWith(u8, rel_path, "src/") or !std.mem.endsWith(u8, rel_path, ".zig")) {
+    if (!std.mem.endsWith(u8, rel_path, ".zig")) {
         return;
     }
     const allow_sluice = isSluiceBoundaryFile(rel_path);
+    const in_src = std.mem.startsWith(u8, rel_path, "src/");
     const allow_os = isOsBoundaryFile(rel_path);
 
-    const sluice_tokens = [_][]const u8{
-        "@import(\"core_io\")",
-        "@import(\"realtime\")",
-    };
+    if (!allow_sluice) {
+        try checkTransportImports(alloc, rel_path, source, violations);
+    }
+
+    if (!in_src or allow_os) return;
+
     const os_tokens = [_][]const u8{
         "std.posix",
         "std.process",
@@ -291,27 +407,13 @@ pub fn checkSourceBoundaries(
     var it = std.mem.splitScalar(u8, source, '\n');
     while (it.next()) |raw_line| {
         line_no += 1;
-        const code = stripLineComment(raw_line);
-        if (!allow_sluice) {
-            for (sluice_tokens) |tok| {
-                if (std.mem.indexOf(u8, code, tok) != null) {
-                    try violations.append(alloc, .{
-                        .path = rel_path,
-                        .line = line_no,
-                        .rule = "transport dependency import must stay sealed in src/etch_server.zig",
-                    });
-                }
-            }
-        }
-        if (!allow_os) {
-            for (os_tokens) |tok| {
-                if (std.mem.indexOf(u8, code, tok) != null) {
-                    try violations.append(alloc, .{
-                        .path = rel_path,
-                        .line = line_no,
-                        .rule = "raw OS/process/network API must stay sealed in boundary files",
-                    });
-                }
+        for (os_tokens) |tok| {
+            if (containsOutsideStringsAndComments(raw_line, tok)) {
+                try violations.append(alloc, .{
+                    .path = rel_path,
+                    .line = line_no,
+                    .rule = "raw OS/process/network API must stay sealed in boundary files",
+                });
             }
         }
     }
@@ -337,7 +439,12 @@ fn collectFiles(
     }
 
     var cursor: usize = 0;
-    while (cursor < queue.items.len and out_entries.items.len < MAX_SCAN_ENTRIES) : (cursor += 1) {
+    var scan_truncated = false;
+    while (cursor < queue.items.len) : (cursor += 1) {
+        if (out_entries.items.len >= MAX_SCAN_ENTRIES) {
+            scan_truncated = true;
+            break;
+        }
         const cur = queue.items[cursor];
         var dir = Io.Dir.cwd().openDir(io, cur.rel_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => continue,
@@ -347,13 +454,22 @@ fn collectFiles(
 
         var iter = dir.iterate();
         while (try iter.next(io)) |entry| {
-            if (out_entries.items.len >= MAX_SCAN_ENTRIES) break;
             if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            if (out_entries.items.len >= MAX_SCAN_ENTRIES) {
+                scan_truncated = true;
+                break;
+            }
             const child_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cur.rel_path, entry.name });
             switch (entry.kind) {
                 .directory => {
                     if (cur.depth + 1 < MAX_SCAN_DEPTH) {
                         try queue.append(alloc, .{ .rel_path = child_path, .depth = cur.depth + 1 });
+                    } else {
+                        try violations.append(alloc, .{
+                            .path = child_path,
+                            .line = 1,
+                            .rule = "scan incomplete: directory depth exceeded MAX_SCAN_DEPTH",
+                        });
                     }
                 },
                 .file => {
@@ -378,6 +494,14 @@ fn collectFiles(
                 else => {},
             }
         }
+    }
+
+    if (scan_truncated) {
+        try violations.append(alloc, .{
+            .path = "src/repo_audit.zig",
+            .line = 1,
+            .rule = "scan incomplete: file count exceeded MAX_SCAN_ENTRIES",
+        });
     }
 
     std.mem.sort(FileEntry, out_entries.items, {}, struct {
@@ -498,4 +622,39 @@ test "mapPathToTarget covers Zig, hosts, shaders, and blueprints" {
     try std.testing.expectEqualStrings("zig build shader-parity", mapPathToTarget("shaders/uber.wgsl").?);
     try std.testing.expectEqualStrings("zig build test-blueprints", mapPathToTarget("blueprints/all_tests.zig").?);
     try std.testing.expect(mapPathToTarget("src/unregistered_new_file.zig") == null);
+}
+
+test "countLines handles single-line empty test blocks" {
+    const sample =
+        \\pub fn a() void {}
+        \\test "empty" {}
+        \\pub fn b() void {}
+        \\
+    ;
+    const counts = countLines("src/example.zig", sample);
+    try std.testing.expectEqual(@as(usize, 2), counts.non_test);
+    try std.testing.expectEqual(@as(usize, 1), counts.test_lines);
+}
+
+test "checkSourceBoundaries detects multiline transport imports, outside-src Zig files, and ignores string literals" {
+    const alloc = std.testing.allocator;
+    var violations: std.ArrayList(BoundaryViolation) = .empty;
+    defer violations.deinit(alloc);
+
+    const multiline_import =
+        \\const io_mod = @import(
+        \\    "core_io"
+        \\);
+        \\
+    ;
+    try checkSourceBoundaries(alloc, "blueprints/demo.zig", multiline_import, &violations);
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+
+    violations.clearRetainingCapacity();
+    const string_only =
+        \\pub const msg = "do not call std.posix directly";
+        \\
+    ;
+    try checkSourceBoundaries(alloc, "src/kernel.zig", string_only, &violations);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
 }
