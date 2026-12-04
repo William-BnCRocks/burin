@@ -782,30 +782,25 @@ pub fn build(b: *std.Build) void {
     audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
 
-    // Web host Node test step (builds wasm + runs Node parity & DOM bounds tests when node and tests/ exist).
+    // Web host Node test step (resolves `node` lazily at run time; never poisons build config cache).
+    const enable_web_tests = b.option(
+        bool,
+        "web-tests",
+        "Run Node web host parity and DOM bounds tests during audit (default: true)",
+    ) orelse true;
     const test_web_step = b.step("test-web", "Build wasm32 module and run Node web host parity and DOM bounds tests");
     test_web_step.dependOn(wasm_step);
-    const has_web_tests = blk: {
-        std.Io.Dir.cwd().access(b.graph.io, "tests/web_parity.mjs", .{}) catch break :blk false;
-        break :blk true;
-    };
-    const maybe_node = if (has_web_tests) b.findProgram(.{ .names = &.{"node"} }) else null;
-    if (maybe_node) |node_path| {
-        const run_web_parity = b.addSystemCommand(&.{ node_path, "tests/web_parity.mjs" });
-        run_web_parity.setCwd(b.path("."));
-        run_web_parity.step.dependOn(wasm_step);
-        test_web_step.dependOn(&run_web_parity.step);
 
-        const has_dom_bounds = blk: {
-            std.Io.Dir.cwd().access(b.graph.io, "tests/web_dom_bounds.mjs", .{}) catch break :blk false;
-            break :blk true;
-        };
-        if (has_dom_bounds) {
-            const run_dom_bounds = b.addSystemCommand(&.{ node_path, "tests/web_dom_bounds.mjs" });
-            run_dom_bounds.setCwd(b.path("."));
-            test_web_step.dependOn(&run_dom_bounds.step);
-        }
-    }
+    const run_web_parity = b.addSystemCommand(&.{"node"});
+    run_web_parity.addFileArg(b.path("tests/web_parity.mjs"));
+    run_web_parity.addArtifactArg(wasm);
+    run_web_parity.setCwd(b.path("."));
+    test_web_step.dependOn(&run_web_parity.step);
+
+    const run_dom_bounds = b.addSystemCommand(&.{"node"});
+    run_dom_bounds.addFileArg(b.path("tests/web_dom_bounds.mjs"));
+    run_dom_bounds.setCwd(b.path("."));
+    test_web_step.dependOn(&run_dom_bounds.step);
 
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
@@ -828,7 +823,7 @@ pub fn build(b: *std.Build) void {
     run_shader_parity_audit.setCwd(b.path("."));
     audit_step.dependOn(&run_shader_parity_audit.step);
     audit_step.dependOn(audit_boundaries_step);
-    if (maybe_node != null) {
+    if (enable_web_tests) {
         audit_step.dependOn(test_web_step);
     }
 }
