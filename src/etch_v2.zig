@@ -14,40 +14,42 @@ pub const MAX_MULTIPLEX_PAYLOAD_LEN: usize = 16 * 1024 * 1024; // 16 MiB bounded
 
 pub const MAX_EXPLICIT_SURFACE_INCARNATION: u64 = std.math.maxInt(u64) - (1 << 32);
 
-var global_surface_incarnation: std.atomic.Value(u64) = std.atomic.Value(u64).init(1);
+var global_surface_incarnation_lock: std.atomic.Value(u32) = .init(0);
+var global_surface_incarnation: u64 = 1;
 
 pub fn nextSurfaceIncarnation() u64 {
-    while (true) {
-        const cur = global_surface_incarnation.load(.monotonic);
-        if (cur >= std.math.maxInt(u64)) @panic("surface incarnation exhausted");
-        const safe_cur: u64 = if (cur == 0) 1 else cur;
-        const next_val: u64 = safe_cur + 1;
-        if (global_surface_incarnation.cmpxchgWeak(cur, next_val, .monotonic, .monotonic) == null) {
-            return safe_cur;
-        }
+    while (global_surface_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
     }
+    defer global_surface_incarnation_lock.store(0, .release);
+    const cur = global_surface_incarnation;
+    if (cur >= std.math.maxInt(u64)) @panic("surface incarnation exhausted");
+    const safe_cur: u64 = if (cur == 0) 1 else cur;
+    global_surface_incarnation = safe_cur + 1;
+    return safe_cur;
 }
 
 fn claimExplicitSurfaceIncarnation(inc: u64) error{InvalidIncarnation}!void {
     if (inc == 0 or inc > MAX_EXPLICIT_SURFACE_INCARNATION) return error.InvalidIncarnation;
-    while (true) {
-        const cur = global_surface_incarnation.load(.monotonic);
-        const safe_cur: u64 = if (cur == 0) 1 else cur;
-        if (inc < safe_cur) return error.InvalidIncarnation;
-        const desired: u64 = inc + 1;
-        if (global_surface_incarnation.cmpxchgWeak(cur, desired, .monotonic, .monotonic) == null) {
-            return;
-        }
+    while (global_surface_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
     }
+    defer global_surface_incarnation_lock.store(0, .release);
+    const cur = global_surface_incarnation;
+    const safe_cur: u64 = if (cur == 0) 1 else cur;
+    if (inc < safe_cur) return error.InvalidIncarnation;
+    global_surface_incarnation = inc + 1;
 }
 
 fn advanceGlobalIncarnationPast(inc: u64) void {
     if (inc >= std.math.maxInt(u64)) @panic("surface incarnation exhausted");
     const desired: u64 = inc + 1;
-    while (true) {
-        const cur = global_surface_incarnation.load(.monotonic);
-        if (cur >= desired) return;
-        if (global_surface_incarnation.cmpxchgWeak(cur, desired, .monotonic, .monotonic) == null) return;
+    while (global_surface_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_surface_incarnation_lock.store(0, .release);
+    if (global_surface_incarnation < desired) {
+        global_surface_incarnation = desired;
     }
 }
 
@@ -688,12 +690,32 @@ pub const DualTrackSurface = struct {
 
     /// Resolves an ID-addressed action (`invokeById`, `pickById`, `setValueById`, etc.).
     /// Strictly validates `surface_incarnation`, `action_gen` (unless `allow_revalidate` is true
-    /// and the node still exists, is enabled, and supports `kind`), and capability bitmasks.
+    /// and the target node still has the same identity/incarnation and capability/enabled state
+    /// that was already live at `expected_action_gen`), and capability bitmasks.
     pub fn resolveActionById(
         self: *const DualTrackSurface,
         expected_incarnation: u64,
         expected_action_gen: u64,
         node_id: u32,
+        kind: SemanticActionKind,
+        allow_revalidate: bool,
+    ) ActionOutcome {
+        return self.resolveActionByIdWithIncarnation(
+            expected_incarnation,
+            expected_action_gen,
+            node_id,
+            0,
+            kind,
+            allow_revalidate,
+        );
+    }
+
+    pub fn resolveActionByIdWithIncarnation(
+        self: *const DualTrackSurface,
+        expected_incarnation: u64,
+        expected_action_gen: u64,
+        node_id: u32,
+        expected_node_incarnation: u64,
         kind: SemanticActionKind,
         allow_revalidate: bool,
     ) ActionOutcome {
@@ -704,12 +726,20 @@ pub const DualTrackSurface = struct {
         if (!self.surface_capabilities.supports(kind)) {
             return .{ .status = .unsupported_action, .latest_frame = latest };
         }
-        if (expected_action_gen != latest.action_gen and !allow_revalidate) {
-            return .{ .status = .stale_generation, .latest_frame = latest };
+        if (expected_action_gen != latest.action_gen) {
+            if (!allow_revalidate or expected_action_gen == 0 or expected_action_gen > latest.action_gen) {
+                return .{ .status = .stale_generation, .latest_frame = latest };
+            }
         }
         const live = self.findLiveItem(node_id) orelse {
             return .{ .status = .target_not_found, .latest_frame = latest };
         };
+        if (expected_node_incarnation != 0 and live.node_incarnation != expected_node_incarnation) {
+            return .{ .status = .stale_generation, .resolved_node_id = node_id, .latest_frame = latest };
+        }
+        if (expected_action_gen != latest.action_gen and live.origin_generation > expected_action_gen) {
+            return .{ .status = .stale_generation, .resolved_node_id = node_id, .latest_frame = latest };
+        }
         if (!live.enabled) {
             return .{ .status = .target_disabled, .resolved_node_id = node_id, .latest_frame = latest };
         }
@@ -781,6 +811,9 @@ comptime {
     assert(ActionCapabilities.uiToggle().toU16() == a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS);
     assert(ActionCapabilities.uiLink().toU16() == a11y.ActionItem.DEFAULT_UI_LINK_CAPS);
     assert(ActionCapabilities.uiInput().toU16() == a11y.ActionItem.DEFAULT_UI_INPUT_CAPS);
+    _ = &DualTrackSurface.init;
+    _ = &DualTrackSurface.initWithIncarnation;
+    _ = &DualTrackSurface.recreate;
 }
 
 test "MultiplexHeader 64-byte wire round-trip, header/frame-identity CRC32 tamper detection, and strict header validation" {
@@ -1249,4 +1282,50 @@ test "DualTrackSurface rejects snapshot-disabled clicks, retired explicit incarn
         .invoke,
     );
     try std.testing.expectEqual(ActionStatus.stale_incarnation, after_recreate.status);
+
+    // Revalidated by-ID actions (allow_revalidate = true) accept unchanged nodes across generation
+    // bumps caused by sibling changes, but reject replacement nodes reusing the same numeric ID.
+    var surf_reval = DualTrackSurface.init(12, ActionCapabilities.uiButton(), .media_frame);
+    surf_reval.publishSemantic(&.{
+        SemanticNode.init(9, "Original Action", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 32 }),
+        SemanticNode.init(10, "Sibling", ActionCapabilities.uiButton(), true, .{ 10, 50, 80, 32 }),
+    });
+    const gen1 = surf_reval.currentFrame().action_gen;
+    const inc_reval = surf_reval.currentFrame().surface_incarnation;
+
+    // Sibling 10 disabled -> generation bumps to gen2, but node 9 identity is unchanged -> allow_revalidate succeeds.
+    surf_reval.publishSemantic(&.{
+        SemanticNode.init(9, "Original Action", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 32 }),
+        SemanticNode.init(10, "Sibling", ActionCapabilities.uiButton(), false, .{ 10, 50, 80, 32 }),
+    });
+    const gen2 = surf_reval.currentFrame().action_gen;
+    try std.testing.expect(gen2 > gen1);
+    const reval_ok = surf_reval.resolveActionById(inc_reval, gen1, 9, .invoke, true);
+    try std.testing.expectEqual(ActionStatus.accepted, reval_ok.status);
+
+    // Remove node 9 and re-publish a replacement node with ID 9 -> allow_revalidate from gen1 or gen2 must reject!
+    surf_reval.publishSemantic(&.{
+        SemanticNode.init(10, "Sibling", ActionCapabilities.uiButton(), false, .{ 10, 50, 80, 32 }),
+    });
+    surf_reval.publishSemantic(&.{
+        SemanticNode.init(9, "Replacement Action", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 32 }),
+        SemanticNode.init(10, "Sibling", ActionCapabilities.uiButton(), false, .{ 10, 50, 80, 32 }),
+    });
+    const reval_replaced = surf_reval.resolveActionById(inc_reval, gen1, 9, .invoke, true);
+    try std.testing.expectEqual(ActionStatus.stale_generation, reval_replaced.status);
+
+    // Pre-allocating a replacement incarnation before an intervening publish preserves the allocated
+    // incarnation and does not churn generation across subsequent repaints.
+    const pre_alloc_inc = surf_reval.action_surface.allocateNodeIncarnation();
+    surf_reval.publishSemantic(&.{
+        SemanticNode.init(9, "Replacement Action", ActionCapabilities.uiButton(), true, .{ 12, 12, 80, 32 }),
+        SemanticNode.init(10, "Sibling", ActionCapabilities.uiButton(), false, .{ 10, 50, 80, 32 }),
+    });
+    const replacement_pre_alloc = SemanticNode.init(9, "Pre-Allocated Replacement", ActionCapabilities.uiButton(), true, .{ 12, 12, 80, 32 })
+        .withIncarnation(pre_alloc_inc);
+    surf_reval.publishSemantic(&.{replacement_pre_alloc});
+    const gen_after_pre_alloc = surf_reval.action_surface.generation;
+    try std.testing.expectEqual(pre_alloc_inc, surf_reval.findLiveItem(9).?.node_incarnation);
+    surf_reval.publishSemantic(&.{replacement_pre_alloc});
+    try std.testing.expectEqual(gen_after_pre_alloc, surf_reval.action_surface.generation);
 }

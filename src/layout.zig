@@ -189,7 +189,7 @@ pub const Node = struct {
 var global_arena_node_incarnation_lock: std.atomic.Value(u32) = .init(0);
 var global_arena_node_incarnation: u64 = 1;
 
-fn nextArenaNodeIncarnation() u64 {
+pub fn nextArenaNodeIncarnation() u64 {
     while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
         std.atomic.spinLoopHint();
     }
@@ -198,6 +198,18 @@ fn nextArenaNodeIncarnation() u64 {
     if (inc == 0 or inc >= std.math.maxInt(u64) - (1 << 32)) @panic("arena node incarnation exhausted");
     global_arena_node_incarnation = inc + 1;
     return inc;
+}
+
+pub fn advanceArenaNodeIncarnationPast(inc: u64) void {
+    if (inc == 0 or inc >= std.math.maxInt(u64) - (1 << 32)) return;
+    const desired = inc + 1;
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    if (global_arena_node_incarnation < desired) {
+        global_arena_node_incarnation = desired;
+    }
 }
 
 pub const LayoutArena = struct {
