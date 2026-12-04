@@ -308,10 +308,20 @@ pub const TextBlock = struct {
             var token_count: u32 = 0;
             var prev_cp: ?u21 = null;
             var prev_span_idx: ?u16 = null;
+            var cached_span_opt: ?u16 = null;
+            var cached_span_end: usize = 0;
 
             while (pos < text_len_u32) {
                 const pos_u32 = std.math.cast(u32, pos) orelse break;
-                const s_idx_opt = span_table.findAt(&wrap_cursor, pos_u32);
+                if (pos >= cached_span_end) {
+                    cached_span_opt = span_table.findAt(&wrap_cursor, pos_u32);
+                    if (cached_span_opt) |s_idx| {
+                        cached_span_end = span_table.activeSegmentEnd(wrap_cursor, pos_u32, s_idx, spans[s_idx].end_byte, text_len_u32);
+                    } else {
+                        cached_span_end = @intCast(span_table.nextSpanStartAfter(wrap_cursor, pos_u32, text_len_u32));
+                    }
+                }
+                const s_idx_opt = cached_span_opt;
                 if (s_idx_opt != prev_span_idx) {
                     prev_cp = null;
                     prev_span_idx = s_idx_opt;
@@ -319,7 +329,7 @@ pub const TextBlock = struct {
                 if (s_idx_opt) |s_idx| {
                     const sp = spans[s_idx];
                     if (sp.is_pill) {
-                        var pill_end: usize = span_table.activeSegmentEnd(wrap_cursor, pos_u32, s_idx, sp.end_byte, text_len_u32);
+                        var pill_end: usize = cached_span_end;
                         if (std.mem.indexOfScalar(u8, text[pos..pill_end], '\n')) |nl_off| {
                             pill_end = pos + nl_off;
                         }
