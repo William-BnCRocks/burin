@@ -77,9 +77,10 @@ pub const EtchCompositor = struct {
     hrefs: dom_patch.NodeHrefTable = .{},
 
     pub fn initInPlace(self: *EtchCompositor, width: u32, height: u32) void {
-        assert(width > 0 and height > 0);
-        self.init_w = width;
-        self.init_h = height;
+        const max_dim: u32 = @intFromFloat(layout.MAX_DIMENSION);
+        assert(width > 0 and height > 0 and width <= max_dim and height <= max_dim);
+        self.init_w = @min(width, max_dim);
+        self.init_h = @min(height, max_dim);
         self.history_len = 0;
         self.history_cursor = 0;
         self.history_truncated = false;
@@ -336,7 +337,13 @@ pub const EtchCompositor = struct {
                 }
                 self.kernel.ingest(cmd) catch |err| {
                     if (emit_responses) {
-                        try self.pushError(cmd.header.seq, .kernel_error, 0);
+                        const err_code: protocol.ErrorCode = switch (err) {
+                            error.InvalidSpringTarget, error.InvalidStyle, error.InvalidViewport, error.InvalidScale => .out_of_range,
+                            error.NodeNotFound => .node_not_found,
+                            error.InvalidEnum => .invalid_enum,
+                            else => .kernel_error,
+                        };
+                        try self.pushError(cmd.header.seq, err_code, 0);
                         return 1;
                     }
                     return err;
@@ -476,8 +483,8 @@ pub const EtchCompositor = struct {
                 var created_stage = false;
                 if (self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) == null) {
                     const stage_style: layout.NodeStyle = .{
-                        .width = @floatFromInt(self.kernel.viewport_w),
-                        .height = @floatFromInt(self.kernel.viewport_h),
+                        .width = 0.0,
+                        .height = 0.0,
                         .dir = .stack,
                         .fill_w = true,
                         .fill_h = true,
@@ -1209,7 +1216,9 @@ pub const EtchCompositor = struct {
     fn boundsAreValid(b: [4]f32) bool {
         return std.math.isFinite(b[0]) and std.math.isFinite(b[1]) and
             std.math.isFinite(b[2]) and std.math.isFinite(b[3]) and
-            b[2] > 0.0 and b[3] > 0.0;
+            @abs(b[0]) <= layout.MAX_COORD and @abs(b[1]) <= layout.MAX_COORD and
+            b[2] > 0.0 and b[2] <= layout.MAX_DIMENSION and
+            b[3] > 0.0 and b[3] <= layout.MAX_DIMENSION;
     }
 
     fn syncLayoutIfDirty(self: *EtchCompositor) void {

@@ -30,8 +30,10 @@ pub const BurinMobileHandle = opaque {};
 /// Stable C-ABI handle for a generation-stamped per-surface ActionSurface + ActionInbox(64).
 pub const BurinActionSurfaceHandle = opaque {};
 
+const MAX_VIEWPORT_DIM: u32 = @intFromFloat(layout.MAX_DIMENSION);
+
 pub export fn burin_kernel_create(width: u32, height: u32) ?*BurinHandle {
-    if (width == 0 or height == 0) return null;
+    if (width == 0 or height == 0 or width > MAX_VIEWPORT_DIM or height > MAX_VIEWPORT_DIM) return null;
     const k = std.heap.page_allocator.create(kernel_mod.Kernel) catch return null;
     k.initInPlace(width, height);
     return @ptrCast(k);
@@ -330,7 +332,7 @@ pub export fn burin_atlas_emit_text(
 }
 
 pub export fn burin_etch_create(width: u32, height: u32) ?*EtchHandle {
-    if (width == 0 or height == 0) return null;
+    if (width == 0 or height == 0 or width > MAX_VIEWPORT_DIM or height > MAX_VIEWPORT_DIM) return null;
     const c = std.heap.page_allocator.create(etch_mod.EtchCompositor) catch return null;
     c.initInPlace(width, height);
     return @ptrCast(c);
@@ -1388,4 +1390,10 @@ test "c abi tray placement and action surface delegate to platform and a11y" {
     try std.testing.expectEqual(@as(u8, 62), item0.label_len);
     try std.testing.expectEqual(@as(u8, 0), item0.label_utf8[62]);
     try std.testing.expect(std.unicode.utf8ValidateSlice(item0.label_utf8[0..item0.label_len]));
+
+    // Oversized viewport dimensions above layout.MAX_DIMENSION are rejected before allocation.
+    try std.testing.expectEqual(@as(?*BurinHandle, null), burin_kernel_create(1_000_001, 600));
+    try std.testing.expectEqual(@as(?*BurinHandle, null), burin_kernel_create(800, 1_000_001));
+    try std.testing.expectEqual(@as(?*EtchHandle, null), burin_etch_create(1_000_001, 600));
+    try std.testing.expectEqual(@as(?*EtchHandle, null), burin_etch_create(800, 1_000_001));
 }

@@ -8,6 +8,14 @@ pub const MAX_NODES: u32 = 1024;
 pub const MAX_DEPTH: u32 = MAX_NODES;
 pub const INVALID_INDEX: u32 = std.math.maxInt(u32);
 pub const ROOT_PARENT_ID: u32 = 0;
+/// Maximum supported logical coordinate magnitude at ingress.
+pub const MAX_COORD: f32 = 1_000_000.0;
+/// Maximum supported logical width/height dimension at ingress.
+pub const MAX_DIMENSION: f32 = 1_000_000.0;
+/// Maximum supported style metric (padding, gap, radius, border, shadow) at ingress.
+pub const MAX_STYLE_METRIC: f32 = 16_384.0;
+/// Exact-integer f32 ceiling (2^24) for cumulative layout arithmetic.
+pub const MAX_LAYOUT_COORD: f32 = 16_777_216.0;
 
 pub const LayoutDir = enum(u8) {
     column = 0,
@@ -88,15 +96,16 @@ pub const NodeStyle = struct {
     toggled: bool = false,
 
     pub fn isValid(self: *const NodeStyle) bool {
-        if (!std.math.isFinite(self.width) or self.width < 0.0) return false;
-        if (!std.math.isFinite(self.height) or self.height < 0.0) return false;
-        if (!std.math.isFinite(self.pos_x) or !std.math.isFinite(self.pos_y)) return false;
-        if (!std.math.isFinite(self.padding) or self.padding < 0.0) return false;
-        if (!std.math.isFinite(self.gap) or self.gap < 0.0) return false;
-        if (!std.math.isFinite(self.radius) or self.radius < 0.0) return false;
-        if (!std.math.isFinite(self.border_width) or self.border_width < 0.0) return false;
-        if (!std.math.isFinite(self.shadow_blur) or self.shadow_blur < 0.0) return false;
-        if (!std.math.isFinite(self.shadow_offset_y)) return false;
+        if (!std.math.isFinite(self.width) or self.width < 0.0 or self.width > MAX_DIMENSION) return false;
+        if (!std.math.isFinite(self.height) or self.height < 0.0 or self.height > MAX_DIMENSION) return false;
+        if (!std.math.isFinite(self.pos_x) or @abs(self.pos_x) > MAX_COORD) return false;
+        if (!std.math.isFinite(self.pos_y) or @abs(self.pos_y) > MAX_COORD) return false;
+        if (!std.math.isFinite(self.padding) or self.padding < 0.0 or self.padding > MAX_STYLE_METRIC) return false;
+        if (!std.math.isFinite(self.gap) or self.gap < 0.0 or self.gap > MAX_STYLE_METRIC) return false;
+        if (!std.math.isFinite(self.radius) or self.radius < 0.0 or self.radius > MAX_STYLE_METRIC) return false;
+        if (!std.math.isFinite(self.border_width) or self.border_width < 0.0 or self.border_width > MAX_STYLE_METRIC) return false;
+        if (!std.math.isFinite(self.shadow_blur) or self.shadow_blur < 0.0 or self.shadow_blur > MAX_STYLE_METRIC) return false;
+        if (!std.math.isFinite(self.shadow_offset_y) or @abs(self.shadow_offset_y) > MAX_STYLE_METRIC) return false;
         for (self.fill) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
         for (self.border) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
         for (self.shadow) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
@@ -104,16 +113,7 @@ pub const NodeStyle = struct {
     }
 
     pub fn assertValid(self: *const NodeStyle) void {
-        assert(std.math.isFinite(self.width) and self.width >= 0.0);
-        assert(std.math.isFinite(self.height) and self.height >= 0.0);
-        assert(std.math.isFinite(self.pos_x));
-        assert(std.math.isFinite(self.pos_y));
-        assert(std.math.isFinite(self.padding) and self.padding >= 0.0);
-        assert(std.math.isFinite(self.gap) and self.gap >= 0.0);
-        assert(std.math.isFinite(self.radius) and self.radius >= 0.0);
-        assert(std.math.isFinite(self.border_width) and self.border_width >= 0.0);
-        assert(std.math.isFinite(self.shadow_blur) and self.shadow_blur >= 0.0);
-        assert(std.math.isFinite(self.shadow_offset_y));
+        assert(self.isValid());
         theme.assertValidColor(self.fill);
         theme.assertValidColor(self.border);
         theme.assertValidColor(self.shadow);
@@ -478,7 +478,10 @@ pub const LayoutArena = struct {
         const order = self.buildPaintOrder();
         if (order.len == 0) return;
 
-        // Pass 1: Bottom-up intrinsic sizing.
+        const clamped_vw = clampLayoutDim(viewport_w);
+        const clamped_vh = clampLayoutDim(viewport_h);
+
+        // Pass 1: Bottom-up intrinsic sizing with bounded finite arithmetic.
         var i: usize = order.len;
         while (i > 0) {
             i -= 1;
@@ -500,10 +503,10 @@ pub const LayoutArena = struct {
                     switch (st.dir) {
                         .column => {
                             content_w = @max(content_w, cw);
-                            content_h += ch;
+                            content_h = addLayoutDim(content_h, ch);
                         },
                         .row => {
-                            content_w += cw;
+                            content_w = addLayoutDim(content_w, cw);
                             content_h = @max(content_h, ch);
                         },
                         .stack => {
@@ -517,47 +520,48 @@ pub const LayoutArena = struct {
             }
 
             if (rel_count > 1) {
-                const total_gap = st.gap * @as(f32, @floatFromInt(rel_count - 1));
+                const total_gap = mulLayoutDim(st.gap, @floatFromInt(rel_count - 1));
                 switch (st.dir) {
-                    .column => content_h += total_gap,
-                    .row => content_w += total_gap,
+                    .column => content_h = addLayoutDim(content_h, total_gap),
+                    .row => content_w = addLayoutDim(content_w, total_gap),
                     .stack => {},
                 }
             }
 
-            const pad2 = st.padding * 2.0;
+            const pad2 = mulLayoutDim(st.padding, 2.0);
             const resolved_w: f32 = if (idx == self.root_idx and (st.fill_w or st.width == 0.0))
-                viewport_w
+                clamped_vw
             else if (st.width > 0.0)
-                st.width
+                clampLayoutDim(st.width)
             else
-                content_w + pad2;
+                addLayoutDim(content_w, pad2);
 
             const resolved_h: f32 = if (idx == self.root_idx and (st.fill_h or st.height == 0.0))
-                viewport_h
+                clamped_vh
             else if (st.height > 0.0)
-                st.height
+                clampLayoutDim(st.height)
             else
-                content_h + pad2;
+                addLayoutDim(content_h, pad2);
 
-            node.target_rect[2] = @max(0.0, resolved_w);
-            node.target_rect[3] = @max(0.0, resolved_h);
+            node.target_rect[2] = clampLayoutDim(resolved_w);
+            node.target_rect[3] = clampLayoutDim(resolved_h);
         }
 
         // Pass 2: Top-down placement and clip inheritance.
         const root = &self.nodes[self.root_idx];
-        root.target_rect[0] = root.style.pos_x;
-        root.target_rect[1] = root.style.pos_y;
+        root.target_rect[0] = clampLayoutCoord(root.style.pos_x);
+        root.target_rect[1] = clampLayoutCoord(root.style.pos_y);
         root.has_clip = false;
-        root.clip_rect = .{ 0, 0, viewport_w, viewport_h };
+        root.clip_rect = .{ 0, 0, clamped_vw, clamped_vh };
 
         for (order) |idx| {
             const node = &self.nodes[idx];
             const st = node.style;
-            const inner_x = node.target_rect[0] + st.padding;
-            const inner_y = node.target_rect[1] + st.padding;
-            const inner_w = @max(0.0, node.target_rect[2] - st.padding * 2.0);
-            const inner_h = @max(0.0, node.target_rect[3] - st.padding * 2.0);
+            const inner_x = addLayoutCoord(node.target_rect[0], st.padding);
+            const inner_y = addLayoutCoord(node.target_rect[1], st.padding);
+            const pad2 = mulLayoutDim(st.padding, 2.0);
+            const inner_w = clampLayoutDim(node.target_rect[2] - pad2);
+            const inner_h = clampLayoutDim(node.target_rect[3] - pad2);
 
             // Compute child clip rect.
             var child_has_clip = node.has_clip;
@@ -581,24 +585,24 @@ pub const LayoutArena = struct {
                 if (c.style.position == .relative) {
                     if (c.style.fill_w) c.target_rect[2] = inner_w;
                     if (c.style.fill_h) c.target_rect[3] = inner_h;
-                    total_main += switch (st.dir) {
+                    total_main = addLayoutDim(total_main, switch (st.dir) {
                         .column => c.target_rect[3],
                         .row => c.target_rect[2],
                         .stack => 0.0,
-                    };
+                    });
                     rel_count += 1;
                 }
                 c_scan = c.next_sibling;
             }
             if (rel_count > 1 and st.dir != .stack) {
-                total_main += st.gap * @as(f32, @floatFromInt(rel_count - 1));
+                total_main = addLayoutDim(total_main, mulLayoutDim(st.gap, @floatFromInt(rel_count - 1)));
             }
 
             var cursor: f32 = 0.0;
             if (st.justify_center) {
                 cursor = switch (st.dir) {
-                    .column => @max(0.0, (inner_h - total_main) * 0.5),
-                    .row => @max(0.0, (inner_w - total_main) * 0.5),
+                    .column => clampLayoutDim((inner_h - total_main) * 0.5),
+                    .row => clampLayoutDim((inner_w - total_main) * 0.5),
                     .stack => 0.0,
                 };
             }
@@ -611,31 +615,31 @@ pub const LayoutArena = struct {
                 c.clip_rect = child_clip;
 
                 if (c.style.position == .absolute) {
-                    c.target_rect[0] = node.target_rect[0] + c.style.pos_x;
-                    c.target_rect[1] = node.target_rect[1] + c.style.pos_y;
+                    c.target_rect[0] = addLayoutCoord(node.target_rect[0], c.style.pos_x);
+                    c.target_rect[1] = addLayoutCoord(node.target_rect[1], c.style.pos_y);
                 } else {
                     switch (st.dir) {
                         .column => {
                             if (st.align_items == .stretch) c.target_rect[2] = inner_w;
                             const cross_x: f32 = switch (st.align_items) {
                                 .start, .stretch => inner_x,
-                                .center => inner_x + (inner_w - c.target_rect[2]) * 0.5,
-                                .end => inner_x + (inner_w - c.target_rect[2]),
+                                .center => addLayoutCoord(inner_x, (inner_w - c.target_rect[2]) * 0.5),
+                                .end => addLayoutCoord(inner_x, inner_w - c.target_rect[2]),
                             };
                             c.target_rect[0] = cross_x;
-                            c.target_rect[1] = inner_y + cursor;
-                            cursor += c.target_rect[3] + st.gap;
+                            c.target_rect[1] = addLayoutCoord(inner_y, cursor);
+                            cursor = addLayoutDim(cursor, addLayoutDim(c.target_rect[3], st.gap));
                         },
                         .row => {
                             if (st.align_items == .stretch) c.target_rect[3] = inner_h;
                             const cross_y: f32 = switch (st.align_items) {
                                 .start, .stretch => inner_y,
-                                .center => inner_y + (inner_h - c.target_rect[3]) * 0.5,
-                                .end => inner_y + (inner_h - c.target_rect[3]),
+                                .center => addLayoutCoord(inner_y, (inner_h - c.target_rect[3]) * 0.5),
+                                .end => addLayoutCoord(inner_y, inner_h - c.target_rect[3]),
                             };
-                            c.target_rect[0] = inner_x + cursor;
+                            c.target_rect[0] = addLayoutCoord(inner_x, cursor);
                             c.target_rect[1] = cross_y;
-                            cursor += c.target_rect[2] + st.gap;
+                            cursor = addLayoutDim(cursor, addLayoutDim(c.target_rect[2], st.gap));
                         },
                         .stack => {
                             c.target_rect[0] = inner_x;
@@ -711,12 +715,44 @@ pub const LayoutArena = struct {
     }
 };
 
+fn clampLayoutCoord(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0.0;
+    return std.math.clamp(v, -MAX_LAYOUT_COORD, MAX_LAYOUT_COORD);
+}
+
+fn clampLayoutDim(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0.0;
+    return std.math.clamp(v, 0.0, MAX_LAYOUT_COORD);
+}
+
+fn addLayoutCoord(a: f32, b: f32) f32 {
+    const sum: f64 = @as(f64, a) + @as(f64, b);
+    if (!std.math.isFinite(sum)) return 0.0;
+    return @floatCast(std.math.clamp(sum, -@as(f64, MAX_LAYOUT_COORD), @as(f64, MAX_LAYOUT_COORD)));
+}
+
+fn addLayoutDim(a: f32, b: f32) f32 {
+    const sum: f64 = @as(f64, a) + @as(f64, b);
+    if (!std.math.isFinite(sum)) return 0.0;
+    return @floatCast(std.math.clamp(sum, 0.0, @as(f64, MAX_LAYOUT_COORD)));
+}
+
+fn mulLayoutDim(a: f32, b: f32) f32 {
+    const prod: f64 = @as(f64, a) * @as(f64, b);
+    if (!std.math.isFinite(prod)) return 0.0;
+    return @floatCast(std.math.clamp(prod, 0.0, @as(f64, MAX_LAYOUT_COORD)));
+}
+
 fn intersectRect(a: [4]f32, b: [4]f32) [4]f32 {
-    const x0 = @max(a[0], b[0]);
-    const y0 = @max(a[1], b[1]);
-    const x1 = @min(a[0] + a[2], b[0] + b[2]);
-    const y1 = @min(a[1] + a[3], b[1] + b[3]);
-    return .{ x0, y0, @max(0.0, x1 - x0), @max(0.0, y1 - y0) };
+    const x0: f64 = @max(@as(f64, a[0]), @as(f64, b[0]));
+    const y0: f64 = @max(@as(f64, a[1]), @as(f64, b[1]));
+    const x1: f64 = @min(@as(f64, a[0]) + @as(f64, a[2]), @as(f64, b[0]) + @as(f64, b[2]));
+    const y1: f64 = @min(@as(f64, a[1]) + @as(f64, a[3]), @as(f64, b[1]) + @as(f64, b[3]));
+    const w_f64: f64 = if (std.math.isFinite(x1 - x0)) @max(0.0, x1 - x0) else 0.0;
+    const h_f64: f64 = if (std.math.isFinite(y1 - y0)) @max(0.0, y1 - y0) else 0.0;
+    const w: f32 = @floatCast(@min(w_f64, @as(f64, MAX_LAYOUT_COORD)));
+    const h: f32 = @floatCast(@min(h_f64, @as(f64, MAX_LAYOUT_COORD)));
+    return .{ @floatCast(x0), @floatCast(y0), w, h };
 }
 
 test "iterative column and absolute layout positions children accurately" {
@@ -762,4 +798,47 @@ test "iterative column and absolute layout positions children accurately" {
     try std.testing.expectEqual(@as(?u32, 3), arena.hitTest(160.0, 95.0));
     // Hit test inside switch outside knob returns node 2.
     try std.testing.expectEqual(@as(?u32, 2), arena.hitTest(220.0, 95.0));
+}
+
+test "layout bounds reject out-of-range styles without corrupting state and keep cumulative arithmetic finite" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(LayoutArena);
+    defer gpa.destroy(arena);
+    arena.reset();
+
+    // Valid root and child at supported boundary limits.
+    _ = try arena.upsertNode(1, ROOT_PARENT_ID, .{ .width = 800, .height = 600, .dir = .column, .gap = 8 }, "root");
+    _ = try arena.upsertNode(2, 1, .{ .width = MAX_DIMENSION, .height = MAX_DIMENSION }, "max-child");
+
+    // Out-of-range styles must return error.InvalidStyle and preserve existing arena state.
+    const bad_styles = [_]NodeStyle{
+        .{ .width = MAX_DIMENSION + 1.0, .height = 10 },
+        .{ .width = 10, .height = std.math.inf(f32) },
+        .{ .pos_x = MAX_COORD + 1.0, .width = 10, .height = 10 },
+        .{ .pos_y = -MAX_COORD - 1.0, .width = 10, .height = 10 },
+        .{ .padding = MAX_STYLE_METRIC + 1.0, .width = 10, .height = 10 },
+        .{ .gap = MAX_STYLE_METRIC + 1.0, .width = 10, .height = 10 },
+        .{ .radius = MAX_STYLE_METRIC + 1.0, .width = 10, .height = 10 },
+        .{ .border_width = MAX_STYLE_METRIC + 1.0, .width = 10, .height = 10 },
+        .{ .shadow_blur = MAX_STYLE_METRIC + 1.0, .width = 10, .height = 10 },
+        .{ .shadow_offset_y = -MAX_STYLE_METRIC - 1.0, .width = 10, .height = 10 },
+    };
+    for (bad_styles) |bs| {
+        try std.testing.expectError(error.InvalidStyle, arena.upsertNode(2, 1, bs, "bad"));
+        try std.testing.expectError(error.InvalidStyle, arena.upsertNode(99, 1, bs, "bad-new"));
+    }
+    try std.testing.expectEqual(@as(u32, 2), arena.node_count);
+    try std.testing.expectEqual(@as(?u32, null), arena.findIndexById(99));
+
+    // Add many max-dimension siblings so cumulative sum exceeds MAX_LAYOUT_COORD; layout stays finite and clamped.
+    var id: u32 = 3;
+    while (id <= 25) : (id += 1) {
+        _ = try arena.upsertNode(id, 1, .{ .width = MAX_DIMENSION, .height = MAX_DIMENSION }, "big");
+    }
+    arena.computeLayout(800, 600);
+    for (arena.order_buf[0..arena.order_len]) |idx| {
+        const r = arena.nodes[idx].target_rect;
+        for (r) |v| try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(r[2] <= MAX_LAYOUT_COORD and r[3] <= MAX_LAYOUT_COORD);
+    }
 }

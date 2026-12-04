@@ -148,10 +148,9 @@ pub fn rasterizeOverlayWithAtlases(
     scratch_pixels: ?[]u8,
 ) void {
     for (instances) |*raw_inst| {
-        raw_inst.assertValid();
-        const scaled = scaleInstanceForFb(raw_inst, fb.scale_factor);
+        const scaled = tryScaleInstanceForFb(raw_inst, fb.scale_factor) orelse continue;
         const inst = &scaled;
-        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse unreachable;
+        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         switch (k) {
             .rect => drawRect(fb, inst),
             .glyph => if (glyph_atlas) |ga| drawGlyph(fb, inst, ga),
@@ -272,6 +271,7 @@ pub fn rasterizeTiledDamageWithAtlases(
 
             const bucket = grid.queryTile(tc, tr);
             for (bucket) |inst_idx| {
+                if (!isValidInstanceGeometry(&instances[inst_idx])) continue;
                 var clipped = instances[inst_idx];
                 if (clipped.clipEnabled()) {
                     const cx0 = @max(clipped.clip_rect[0], tile_rect.x);
@@ -334,10 +334,41 @@ pub fn rasterizeWithAtlases(
     rasterizeOverlayWithAtlases(fb, instances, glyph_atlas, image_atlas, scratch_pixels);
 }
 
-pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.Instance {
+pub fn isValidInstanceGeometry(inst: *const instance.Instance) bool {
+    const k = std.enums.fromInt(instance.Kind, inst.kind) orelse return false;
+    for (inst.rect) |v| if (!std.math.isFinite(v)) return false;
+    for (inst.radii) |v| if (!std.math.isFinite(v)) return false;
+    for (inst.fill_rgba) |v| if (!std.math.isFinite(v)) return false;
+    for (inst.border_rgba) |v| if (!std.math.isFinite(v)) return false;
+    for (inst.shadow_rgba) |v| if (!std.math.isFinite(v)) return false;
+    if (!std.math.isFinite(inst.border_width) or inst.border_width < 0.0) return false;
+    if (!std.math.isFinite(inst.shadow_blur) or inst.shadow_blur < 0.0) return false;
+    if (!std.math.isFinite(inst.shadow_offset_x) or !std.math.isFinite(inst.shadow_offset_y)) return false;
+    if (inst.clipEnabled()) {
+        for (inst.clip_rect) |v| if (!std.math.isFinite(v)) return false;
+        if (!std.math.isFinite(inst.clip_rect[0] + inst.clip_rect[2]) or
+            !std.math.isFinite(inst.clip_rect[1] + inst.clip_rect[3])) return false;
+    }
+    switch (k) {
+        .rect, .backdrop_blur, .glow, .glyph, .image, .bezier_glyph => {
+            if (inst.rect[2] < 0.0 or inst.rect[3] < 0.0) return false;
+            if (!std.math.isFinite(inst.rect[0] + inst.rect[2]) or
+                !std.math.isFinite(inst.rect[1] + inst.rect[3])) return false;
+        },
+        .arc => {
+            if (inst.rect[2] < 0.0 or inst.rect[3] < 0.0) return false;
+        },
+        .segment => {},
+    }
+    return true;
+}
+
+pub fn tryScaleInstanceForFb(inst: *const instance.Instance, scale: f32) ?instance.Instance {
+    if (!std.math.isFinite(scale) or scale <= 0.0) return null;
+    if (!isValidInstanceGeometry(inst)) return null;
     if (@abs(scale - 1.0) <= 1e-4) return inst.*;
     var out = inst.*;
-    const k = std.enums.fromInt(instance.Kind, out.kind) orelse unreachable;
+    const k = std.enums.fromInt(instance.Kind, out.kind) orelse return null;
     switch (k) {
         .glyph, .image, .bezier_glyph => {
             // Scale logical screen rect into physical framebuffer pixels; preserve physical atlas UVs in `radii`.
@@ -375,10 +406,20 @@ pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) instance.I
     out.shadow_blur *= scale;
     if (!out.gradientEnabled()) out.shadow_offset_x *= scale;
     if (!out.specularRimEnabled()) out.shadow_offset_y *= scale;
+    if (!isValidInstanceGeometry(&out)) return null;
     return out;
 }
 
+pub fn scaleInstanceForFb(inst: *const instance.Instance, scale: f32) ?instance.Instance {
+    return tryScaleInstanceForFb(inst, scale);
+}
+
 fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, min_x: f32, min_y: f32, max_x: f32, max_y: f32) [4]u32 {
+    if (!std.math.isFinite(min_x) or !std.math.isFinite(min_y) or
+        !std.math.isFinite(max_x) or !std.math.isFinite(max_y))
+    {
+        return .{ 0, 0, 0, 0 };
+    }
     const fb_w_f: f32 = @floatFromInt(fb.width);
     const fb_h_f: f32 = @floatFromInt(fb.height);
     var x0_f = min_x;
@@ -387,23 +428,37 @@ fn computeClippedBounds(fb: *const Framebuffer, inst: *const instance.Instance, 
     var y1_f = max_y;
 
     if (inst.clipEnabled()) {
-        if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0) return .{ 0, 0, 0, 0 };
+        if (!std.math.isFinite(inst.clip_rect[0]) or !std.math.isFinite(inst.clip_rect[1]) or
+            !std.math.isFinite(inst.clip_rect[2]) or !std.math.isFinite(inst.clip_rect[3]) or
+            inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0)
+        {
+            return .{ 0, 0, 0, 0 };
+        }
+        const clip_x1 = inst.clip_rect[0] + inst.clip_rect[2];
+        const clip_y1 = inst.clip_rect[1] + inst.clip_rect[3];
+        if (!std.math.isFinite(clip_x1) or !std.math.isFinite(clip_y1)) return .{ 0, 0, 0, 0 };
         x0_f = @max(x0_f, inst.clip_rect[0]);
         y0_f = @max(y0_f, inst.clip_rect[1]);
-        x1_f = @min(x1_f, inst.clip_rect[0] + inst.clip_rect[2]);
-        y1_f = @min(y1_f, inst.clip_rect[1] + inst.clip_rect[3]);
+        x1_f = @min(x1_f, clip_x1);
+        y1_f = @min(y1_f, clip_y1);
     }
 
     x0_f = std.math.clamp(x0_f, 0.0, fb_w_f);
     y0_f = std.math.clamp(y0_f, 0.0, fb_h_f);
     x1_f = std.math.clamp(x1_f, 0.0, fb_w_f);
     y1_f = std.math.clamp(y1_f, 0.0, fb_h_f);
-    if (x1_f <= x0_f or y1_f <= y0_f) return .{ 0, 0, 0, 0 };
+    if (!std.math.isFinite(x0_f) or !std.math.isFinite(y0_f) or
+        !std.math.isFinite(x1_f) or !std.math.isFinite(y1_f) or
+        x1_f <= x0_f or y1_f <= y0_f)
+    {
+        return .{ 0, 0, 0, 0 };
+    }
 
-    const x0: u32 = @intFromFloat(@floor(x0_f));
-    const y0: u32 = @intFromFloat(@floor(y0_f));
-    const x1: u32 = @intFromFloat(@ceil(x1_f));
-    const y1: u32 = @intFromFloat(@ceil(y1_f));
+    const x0: u32 = @min(fb.width, @as(u32, @intFromFloat(@floor(x0_f))));
+    const y0: u32 = @min(fb.height, @as(u32, @intFromFloat(@floor(y0_f))));
+    const x1: u32 = @min(fb.width, @as(u32, @intFromFloat(@ceil(x1_f))));
+    const y1: u32 = @min(fb.height, @as(u32, @intFromFloat(@ceil(y1_f))));
+    if (x0 >= x1 or y0 >= y1) return .{ 0, 0, 0, 0 };
     return .{ x0, y0, x1, y1 };
 }
 
@@ -1424,4 +1479,51 @@ test "opaque rect fast path leaves zero interior pixel holes on 10x10 square" {
             try std.testing.expectEqual(@as(u8, 255), pixels[off + 0]);
         }
     }
+}
+
+test "cpu rasterizer validates scaled instance geometry and renders normal high-DPI frames" {
+    var pixels: [64 * 64 * 4]u8 = @splat(0);
+    var fb = Framebuffer.initScaled(64, 64, 2.0, &pixels);
+
+    // Normal 2x high-DPI instance: logical (5, 5, 10, 10) -> physical (10, 10, 20, 20).
+    const valid_inst: instance.Instance = .{
+        .rect = .{ 5.0, 5.0, 10.0, 10.0 },
+        .fill_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+        .kind = @backingInt(instance.Kind.rect),
+    };
+    // Invalid / post-scale overflowing instances that must be rejected without crashing or drawing.
+    const bad_insts = [_]instance.Instance{
+        .{
+            .rect = .{ std.math.floatMax(f32) * 0.75, 0.0, 10.0, 10.0 },
+            .fill_rgba = .{ 0.0, 1.0, 0.0, 1.0 },
+            .kind = @backingInt(instance.Kind.rect),
+        },
+        .{
+            .rect = .{ 0.0, 0.0, std.math.nan(f32), 10.0 },
+            .fill_rgba = .{ 0.0, 1.0, 0.0, 1.0 },
+            .kind = @backingInt(instance.Kind.rect),
+        },
+        .{
+            .rect = .{ 0.0, 0.0, 20.0, 20.0 },
+            .clip_rect = .{ 0.0, 0.0, std.math.floatMax(f32) * 0.75, 20.0 },
+            .fill_rgba = .{ 0.0, 1.0, 0.0, 1.0 },
+            .kind = @backingInt(instance.Kind.rect),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+    };
+    try std.testing.expect(tryScaleInstanceForFb(&valid_inst, 2.0) != null);
+    for (&bad_insts) |*bi| {
+        try std.testing.expectEqual(@as(?instance.Instance, null), tryScaleInstanceForFb(bi, 2.0));
+    }
+
+    const stream = [_]instance.Instance{ valid_inst, bad_insts[0], bad_insts[1], bad_insts[2] };
+    rasterize(&fb, &stream, .{ 0.0, 0.0, 0.0, 1.0 });
+
+    // Inside scaled rect (15, 15) must be red; outside (2, 2) must remain black clear color.
+    const in_off: usize = (15 * 64 + 15) * 4;
+    try std.testing.expectEqual(@as(u8, 255), pixels[in_off + 0]);
+    try std.testing.expectEqual(@as(u8, 0), pixels[in_off + 1]);
+    const out_off: usize = (2 * 64 + 2) * 4;
+    try std.testing.expectEqual(@as(u8, 0), pixels[out_off + 0]);
+    try std.testing.expectEqual(@as(u8, 0), pixels[out_off + 1]);
 }

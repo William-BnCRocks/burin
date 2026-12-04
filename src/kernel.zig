@@ -35,11 +35,12 @@ pub const Kernel = struct {
     last_hit_node: ?u32 = null,
 
     pub fn initInPlace(self: *Kernel, width: u32, height: u32) void {
-        assert(width > 0 and height > 0);
+        const max_dim: u32 = @intFromFloat(layout.MAX_DIMENSION);
+        assert(width > 0 and height > 0 and width <= max_dim and height <= max_dim);
         self.arena.reset();
         self.instance_count = 0;
-        self.viewport_w = width;
-        self.viewport_h = height;
+        self.viewport_w = @min(width, max_dim);
+        self.viewport_h = @min(height, max_dim);
         self.scale_factor = 1.0;
         self.layout_dirty = true;
         self.frame_index = 0;
@@ -62,7 +63,7 @@ pub const Kernel = struct {
             .noop => {},
             .set_viewport => {
                 const vp = cmd.payload.viewport;
-                if (vp.width == 0 or vp.height == 0) return error.InvalidViewport;
+                if (vp.width == 0 or vp.height == 0 or vp.width > @as(u32, @intFromFloat(layout.MAX_DIMENSION)) or vp.height > @as(u32, @intFromFloat(layout.MAX_DIMENSION))) return error.InvalidViewport;
                 if (!std.math.isFinite(vp.scale_factor) or vp.scale_factor <= 0.0) return error.InvalidScale;
                 self.viewport_w = vp.width;
                 self.viewport_h = vp.height;
@@ -112,6 +113,18 @@ pub const Kernel = struct {
             .set_spring_target => {
                 const s = cmd.payload.spring_target;
                 const field = std.enums.fromInt(protocol.SpringField, s.field) orelse return error.InvalidEnum;
+                if (!std.math.isFinite(s.target) or !std.math.isFinite(s.duration_s) or !std.math.isFinite(s.bounce)) {
+                    return error.InvalidSpringTarget;
+                }
+                switch (field) {
+                    .pos_x, .pos_y => {
+                        if (@abs(s.target) > layout.MAX_COORD) return error.InvalidSpringTarget;
+                    },
+                    .width, .height => {
+                        if (s.target < 0.0 or s.target > layout.MAX_DIMENSION) return error.InvalidSpringTarget;
+                    },
+                    .fill_r, .fill_g, .fill_b, .fill_a => {},
+                }
                 const idx = self.arena.findIndexById(s.node_id) orelse return error.NodeNotFound;
                 const cfg: spring.SpringConfig = .{
                     .duration_s = std.math.clamp(s.duration_s, 0.01, 5.0),
@@ -129,11 +142,11 @@ pub const Kernel = struct {
                     },
                     .width => {
                         node.client_geom_mask |= (1 << 2);
-                        node.anim_w.retarget(@max(0.0, s.target), cfg);
+                        node.anim_w.retarget(s.target, cfg);
                     },
                     .height => {
                         node.client_geom_mask |= (1 << 3);
-                        node.anim_h.retarget(@max(0.0, s.target), cfg);
+                        node.anim_h.retarget(s.target, cfg);
                     },
                     .fill_r => node.anim_r.retarget(std.math.clamp(s.target, 0.0, 1.0), cfg),
                     .fill_g => node.anim_g.retarget(std.math.clamp(s.target, 0.0, 1.0), cfg),
@@ -444,4 +457,107 @@ test "kernel writeA11yJson escapes quotes, control bytes, valid multibyte, and m
     try std.testing.expectEqual(@as(usize, 1), nodes.items.len);
     const decoded_label = nodes.items[0].object.get("label").?.string;
     try std.testing.expectEqualStrings("root \"quoted\" \\path\n\r\t\x01 caf\xc3\xa9 \xef\xbf\xbd \xef\xbf\xbd\xef\xbf\xbd end", decoded_label);
+}
+
+test "kernel rejects non-finite and out-of-range spring targets without mutating animation state" {
+    const gpa = std.testing.allocator;
+    const k = try gpa.create(Kernel);
+    defer gpa.destroy(k);
+    k.initInPlace(800, 600);
+
+    var c_root: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = 1 },
+        .payload = .{ .upsert_node = .{
+            .node_id = 1,
+            .parent_id = 0,
+            .width = 120,
+            .height = 48,
+            .pos_x = 20,
+            .pos_y = 30,
+            .padding = 0,
+            .gap = 0,
+            .radius = 4,
+            .border_width = 0,
+            .shadow_blur = 0,
+            .shadow_offset_y = 0,
+            .fill_rgba = .{ 0.2, 0.4, 0.6, 1.0 },
+            .border_rgba = .{ 0, 0, 0, 0 },
+            .shadow_rgba = .{ 0, 0, 0, 0 },
+            .dir = 0,
+            .align_items = 0,
+            .position_mode = 1,
+            .role = 1,
+            .flags = 0,
+            .label_len = 0,
+            .label = @splat(0),
+        } },
+    };
+    c_root.finalize();
+    try k.ingest(&c_root);
+    _ = k.step(16_666_667);
+
+    const idx = k.arena.findIndexById(1).?;
+    const orig_x = k.arena.nodes[idx].anim_x;
+    const orig_w = k.arena.nodes[idx].anim_w;
+    const orig_mask = k.arena.nodes[idx].client_geom_mask;
+
+    const bad_springs = [_]protocol.Command{
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 2 },
+            .payload = .{ .spring_target = .{ .node_id = 1, .field = @backingInt(protocol.SpringField.pos_x), .target = std.math.nan(f32), .duration_s = 0.2, .bounce = 0.0 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 3 },
+            .payload = .{ .spring_target = .{ .node_id = 1, .field = @backingInt(protocol.SpringField.pos_x), .target = std.math.inf(f32), .duration_s = 0.2, .bounce = 0.0 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 4 },
+            .payload = .{ .spring_target = .{ .node_id = 1, .field = @backingInt(protocol.SpringField.pos_x), .target = 100.0, .duration_s = std.math.nan(f32), .bounce = 0.0 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 5 },
+            .payload = .{ .spring_target = .{ .node_id = 1, .field = @backingInt(protocol.SpringField.pos_x), .target = 100.0, .duration_s = 0.2, .bounce = -std.math.inf(f32) } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 6 },
+            .payload = .{ .spring_target = .{ .node_id = 1, .field = @backingInt(protocol.SpringField.pos_x), .target = layout.MAX_COORD + 10.0, .duration_s = 0.2, .bounce = 0.0 } },
+        },
+        .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 7 },
+            .payload = .{ .spring_target = .{ .node_id = 1, .field = @backingInt(protocol.SpringField.width), .target = -5.0, .duration_s = 0.2, .bounce = 0.0 } },
+        },
+    };
+    for (bad_springs) |raw| {
+        var cmd = raw;
+        cmd.finalize();
+        try std.testing.expectError(error.InvalidSpringTarget, k.ingest(&cmd));
+    }
+    try std.testing.expectEqual(orig_mask, k.arena.nodes[idx].client_geom_mask);
+    try std.testing.expectEqual(orig_x.value, k.arena.nodes[idx].anim_x.value);
+    try std.testing.expectEqual(orig_x.target, k.arena.nodes[idx].anim_x.target);
+    try std.testing.expectEqual(orig_w.target, k.arena.nodes[idx].anim_w.target);
+
+    // Valid spring target still animates cleanly.
+    var c_ok: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.set_spring_target), .seq = 8 },
+        .payload = .{ .spring_target = .{ .node_id = 1, .field = @backingInt(protocol.SpringField.pos_x), .target = 240.0, .duration_s = 0.25, .bounce = 0.1 } },
+    };
+    c_ok.finalize();
+    try k.ingest(&c_ok);
+    const summary = k.step(16_666_667);
+    try std.testing.expect(summary.active_springs >= 1);
+    try std.testing.expectEqual(@as(f32, 240.0), k.arena.nodes[idx].anim_x.target);
+}
+
+test "kernel rejects oversized viewport dimensions" {
+    var k: Kernel = undefined;
+    k.initInPlace(100, 100);
+    var bad: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.set_viewport), .seq = 1 },
+        .payload = .{ .viewport = .{ .width = @as(u32, @intFromFloat(layout.MAX_DIMENSION)) + 1, .height = 100, .scale_factor = 1.0 } },
+    };
+    bad.finalize();
+    try std.testing.expectError(error.InvalidViewport, k.ingest(&bad));
+    try std.testing.expectEqual(@as(u32, 100), k.viewport_w);
+    try std.testing.expectEqual(@as(u32, 100), k.viewport_h);
 }
