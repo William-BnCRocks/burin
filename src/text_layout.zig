@@ -97,11 +97,34 @@ const SpanTable = struct {
         while (cursor.* < self.len and self.entries[cursor.*].end_byte <= byte_pos) {
             cursor.* += 1;
         }
+        var best: ?u16 = null;
         var k = cursor.*;
         while (k < self.len and self.entries[k].start_byte <= byte_pos) : (k += 1) {
-            if (byte_pos < self.entries[k].end_byte) return self.entries[k].orig_index;
+            if (byte_pos < self.entries[k].end_byte) {
+                const idx = self.entries[k].orig_index;
+                if (best == null or idx < best.?) best = idx;
+            }
         }
-        return null;
+        return best;
+    }
+
+    fn activeSegmentEnd(
+        self: *const SpanTable,
+        cursor: usize,
+        byte_pos: u32,
+        active_orig_idx: u16,
+        span_end: u32,
+        line_end: u32,
+    ) usize {
+        var end_b: u32 = @min(line_end, span_end);
+        var k = cursor;
+        while (k < self.len and self.entries[k].start_byte < end_b) : (k += 1) {
+            const e = self.entries[k];
+            if (e.orig_index < active_orig_idx and e.start_byte > byte_pos) {
+                end_b = @min(end_b, e.start_byte);
+            }
+        }
+        return @intCast(end_b);
     }
 
     fn nextSpanStartAfter(self: *const SpanTable, cursor: usize, byte_pos: u32, line_end: u32) u32 {
@@ -404,7 +427,7 @@ pub const TextBlock = struct {
             const cur_u32 = std.math.cast(u32, cur_b) orelse break;
             if (span_table.findAt(rect_cursor, cur_u32)) |s_idx| {
                 const sp = spans[s_idx];
-                const seg_end: usize = @min(@as(usize, line_end), @as(usize, sp.end_byte));
+                const seg_end: usize = span_table.activeSegmentEnd(rect_cursor.*, cur_u32, s_idx, sp.end_byte, line_end);
                 if (seg_end <= cur_b) break;
                 const text_w = if (ga_opt) |ga|
                     ga.measureWidthWeighted(text[cur_b..seg_end], self.px_height, sp.weight)
@@ -655,7 +678,7 @@ pub const TextBlock = struct {
                 const cur_u32 = std.math.cast(u32, cur_b) orelse break;
                 if (span_table.findAt(&emit_cursor, cur_u32)) |s_idx| {
                     const sp = spans[s_idx];
-                    const seg_end: usize = @min(@as(usize, line.end_byte), @as(usize, sp.end_byte));
+                    const seg_end: usize = span_table.activeSegmentEnd(emit_cursor, cur_u32, s_idx, sp.end_byte, line.end_byte);
                     if (seg_end <= cur_b) break;
                     const seg_slice = text[cur_b..seg_end];
                     const text_w = ga.measureWidthWeighted(seg_slice, self.px_height, sp.weight);
@@ -862,4 +885,19 @@ test "TextBlock validates UTF-8 span boundaries and handles large span counts wi
     tb_big.layoutStyledRuns(null, &long_buf, 12, 1.2, 600.0, &many_spans);
     try std.testing.expect(tb_big.line_count > 0);
     try std.testing.expect(tb_big.span_rect_count <= MAX_SPAN_RECTS);
+
+    // Out-of-order overlapping spans preserve caller first-match precedence (pill [5,9) before plain [0,9)).
+    const overlap_text = "abcd\nEFGH";
+    const overlap_spans = [_]TextSpanStyle{
+        .{ .start_byte = 5, .end_byte = 9, .span_id = 77, .is_pill = true },
+        .{ .start_byte = 0, .end_byte = 9, .span_id = 88, .is_pill = false },
+    };
+    var tb_overlap: TextBlock = .{};
+    tb_overlap.layoutStyledRuns(null, overlap_text, 14, 1.3, 400.0, &overlap_spans);
+    try std.testing.expectEqual(@as(u32, 2), tb_overlap.line_count);
+    try std.testing.expectEqual(@as(u32, 2), tb_overlap.span_rect_count);
+    try std.testing.expectEqual(@as(u32, 88), tb_overlap.span_rects[0].span_id);
+    try std.testing.expect(!tb_overlap.span_rects[0].is_pill);
+    try std.testing.expectEqual(@as(u32, 77), tb_overlap.span_rects[1].span_id);
+    try std.testing.expect(tb_overlap.span_rects[1].is_pill);
 }

@@ -305,21 +305,7 @@ pub const VectorFont = struct {
         h: u32,
         stroke_em: f32,
     ) void {
-        assert(w > 0 and h > 0);
-        assert(out_r8.len >= @as(usize, w) * @as(usize, h));
-        const aa_em: f32 = 1.25 / @as(f32, @floatFromInt(@max(w, h)));
-
-        var py: u32 = 0;
-        while (py < h) : (py += 1) {
-            const ny = (@as(f32, @floatFromInt(py)) + 0.5) / @as(f32, @floatFromInt(h));
-            var px: u32 = 0;
-            while (px < w) : (px += 1) {
-                const nx = (@as(f32, @floatFromInt(px)) + 0.5) / @as(f32, @floatFromInt(w));
-                const d = glyph.minDistanceEm(nx, ny);
-                const cov = std.math.clamp(1.0 - (d - stroke_em) / aa_em, 0.0, 1.0);
-                out_r8[@as(usize, py) * @as(usize, w) + @as(usize, px)] = @intFromFloat(@round(cov * 255.0));
-            }
-        }
+        tryRasterizeGlyphR8Into(glyph, out_r8, w, 0, 0, w, h, stroke_em) catch return;
     }
 
     /// Emits a high-resolution interactive inspector preview of `glyph` showing its
@@ -555,6 +541,8 @@ test "VectorFont validates destination buffer bounds without writing out of rang
     try std.testing.expectError(error.InvalidDestinationBuffer, VectorFont.tryRasterizeGlyphR8Into(g, &buf, 4, 2, 0, 4, 4, 0.04));
     try std.testing.expectError(error.InvalidDestinationBuffer, VectorFont.tryRasterizeGlyphR8Into(g, &buf, 8, 0, 2, 8, 4, 0.04));
     try std.testing.expectError(error.InvalidDestinationBuffer, VectorFont.tryRasterizeGlyphR8Into(g, &buf, 8, 0, std.math.maxInt(u32), 4, 4, 0.04));
+    VectorFont.rasterizeGlyphR8(g, buf[0..12], 4, 4, 0.04);
+    VectorFont.rasterizeGlyphR8(g, &buf, 0, 4, 0.04);
     for (buf) |b| try std.testing.expectEqual(@as(u8, 0x55), b);
 
     try VectorFont.tryRasterizeGlyphR8Into(g, &buf, 8, 0, 0, 8, 4, 0.04);
