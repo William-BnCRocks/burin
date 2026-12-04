@@ -574,6 +574,7 @@ pub const ActionItem = struct {
 
     action_id: u32 = 0,
     node_incarnation: u64 = 0,
+    origin_generation: u64 = 0,
     enabled: bool = true,
     focused: bool = false,
     checked: bool = false,
@@ -675,6 +676,7 @@ pub const ActionSurface = struct {
     next_seq: u64 = 1,
     next_node_incarnation: u64 = 1,
     allocated_floor: u64 = 1,
+    max_published_incarnation: u64 = 0,
 
     pub fn init(surface_id: u32) ActionSurface {
         return .{
@@ -686,6 +688,7 @@ pub const ActionSurface = struct {
             .next_seq = 1,
             .next_node_incarnation = 1,
             .allocated_floor = 1,
+            .max_published_incarnation = 0,
         };
     }
 
@@ -705,8 +708,15 @@ pub const ActionSurface = struct {
     /// while keeping the same `action_id`.
     pub fn allocateNodeIncarnation(self: *ActionSurface) u64 {
         if (self.next_node_incarnation >= std.math.maxInt(u64)) @panic("node incarnation exhausted");
+        if (self.next_node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION) {
+            const arena_inc = layout.nextArenaNodeIncarnation();
+            if (arena_inc >= self.next_node_incarnation) {
+                self.next_node_incarnation = arena_inc;
+            }
+        }
         const inc = if (self.next_node_incarnation == 0) 1 else self.next_node_incarnation;
         self.next_node_incarnation = inc + 1;
+        layout.advanceArenaNodeIncarnationPast(inc);
         return inc;
     }
 
@@ -758,44 +768,40 @@ pub const ActionSurface = struct {
             if (exists) continue;
             if (new_count >= MAX_SURFACE_ACTIONS) break;
             var item = raw;
-            if (raw.node_incarnation != 0 and raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION) {
-                if (raw.node_incarnation >= self.next_node_incarnation) {
-                    item.node_incarnation = raw.node_incarnation;
-                    self.next_node_incarnation = raw.node_incarnation + 1;
-                } else if (raw.node_incarnation >= self.allocated_floor) {
-                    item.node_incarnation = raw.node_incarnation;
-                } else {
-                    var preserved_inc: u64 = 0;
-                    var old_idx: u32 = 0;
-                    while (old_idx < self.count) : (old_idx += 1) {
-                        const old = &self.items[old_idx];
-                        if (old.action_id == item.action_id and old.node_incarnation == raw.node_incarnation) {
-                            preserved_inc = old.node_incarnation;
-                            break;
-                        }
+            if (raw.node_incarnation != 0) {
+                var matches_live_old = false;
+                var old_idx: u32 = 0;
+                while (old_idx < self.count) : (old_idx += 1) {
+                    const old = &self.items[old_idx];
+                    if (old.action_id == item.action_id and old.node_incarnation == raw.node_incarnation) {
+                        matches_live_old = true;
+                        break;
                     }
-                    item.node_incarnation = if (preserved_inc != 0) preserved_inc else self.allocateNodeIncarnation();
                 }
-            } else if (raw.node_incarnation > MAX_EXPLICIT_NODE_INCARNATION) {
-                if (raw.node_incarnation >= self.allocated_floor and raw.node_incarnation < self.next_node_incarnation) {
-                    item.node_incarnation = raw.node_incarnation;
-                } else {
-                    var preserved_alloc_inc: u64 = 0;
-                    if (raw.node_incarnation < self.next_node_incarnation) {
-                        var old_idx: u32 = 0;
-                        while (old_idx < self.count) : (old_idx += 1) {
-                            const old = &self.items[old_idx];
-                            if (old.action_id == item.action_id and old.node_incarnation == raw.node_incarnation) {
-                                preserved_alloc_inc = old.node_incarnation;
-                                break;
-                            }
+                if (matches_live_old) {
+                    if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION or raw.node_incarnation < self.next_node_incarnation) {
+                        item.node_incarnation = raw.node_incarnation;
+                        if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION and raw.node_incarnation >= self.next_node_incarnation) {
+                            self.next_node_incarnation = raw.node_incarnation + 1;
+                            layout.advanceArenaNodeIncarnationPast(raw.node_incarnation);
                         }
-                    }
-                    if (preserved_alloc_inc != 0) {
-                        item.node_incarnation = preserved_alloc_inc;
                     } else {
                         item.node_incarnation = self.allocateNodeIncarnation();
                     }
+                } else if (raw.node_incarnation > self.max_published_incarnation) {
+                    if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION) {
+                        item.node_incarnation = raw.node_incarnation;
+                        if (raw.node_incarnation >= self.next_node_incarnation) {
+                            self.next_node_incarnation = raw.node_incarnation + 1;
+                        }
+                        layout.advanceArenaNodeIncarnationPast(raw.node_incarnation);
+                    } else if (raw.node_incarnation < self.next_node_incarnation) {
+                        item.node_incarnation = raw.node_incarnation;
+                    } else {
+                        item.node_incarnation = self.allocateNodeIncarnation();
+                    }
+                } else {
+                    item.node_incarnation = self.allocateNodeIncarnation();
                 }
             } else {
                 var reused_inc: u64 = 0;
@@ -815,6 +821,22 @@ pub const ActionSurface = struct {
                     item.node_incarnation = self.allocateNodeIncarnation();
                 }
             }
+            var preserved_origin_gen: u64 = 0;
+            {
+                var old_idx: u32 = 0;
+                while (old_idx < self.count) : (old_idx += 1) {
+                    const old = &self.items[old_idx];
+                    if (old.action_id == item.action_id and
+                        old.node_incarnation == item.node_incarnation and
+                        old.enabled == item.enabled and
+                        old.capabilities_mask == item.capabilities_mask)
+                    {
+                        preserved_origin_gen = old.origin_generation;
+                        break;
+                    }
+                }
+            }
+            item.origin_generation = preserved_origin_gen;
             deduped[new_count] = item;
             if (raw.focused and deduped[new_count].canFocus() and explicit_focus_id == 0) {
                 explicit_focus_id = raw.action_id;
@@ -872,8 +894,17 @@ pub const ActionSurface = struct {
                 }
             }
         }
+        var gi: u32 = 0;
+        while (gi < self.count) : (gi += 1) {
+            if (self.items[gi].origin_generation == 0) {
+                self.items[gi].origin_generation = self.generation;
+            }
+            if (self.items[gi].node_incarnation > self.max_published_incarnation) {
+                self.max_published_incarnation = self.items[gi].node_incarnation;
+            }
+        }
         self.syncFocusFlags();
-        self.allocated_floor = self.next_node_incarnation;
+        self.allocated_floor = self.max_published_incarnation +| 1;
     }
 
     /// Populates `ActionSurface` from an `A11ySnapshot` by extracting interactive action roles
