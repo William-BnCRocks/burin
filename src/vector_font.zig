@@ -93,6 +93,47 @@ pub const VectorFont = struct {
         return null;
     }
 
+    pub const RasterizeError = error{
+        InvalidDestinationBuffer,
+        InvalidParameters,
+    };
+
+    /// Checked variant of `rasterizeGlyphR8Into` that validates dimensions, stride, and destination
+    /// slice bounds before writing any pixels.
+    pub fn tryRasterizeGlyphR8Into(
+        glyph: *const VectorGlyph,
+        out_r8: []u8,
+        stride: u32,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+        stroke_em: f32,
+    ) RasterizeError!void {
+        if (w == 0 or h == 0 or !std.math.isFinite(stroke_em)) return error.InvalidParameters;
+        const x_end = std.math.add(usize, @as(usize, ax), @as(usize, w)) catch return error.InvalidDestinationBuffer;
+        if (x_end > @as(usize, stride)) return error.InvalidDestinationBuffer;
+        const last_row = std.math.add(usize, @as(usize, ay), @as(usize, h - 1)) catch return error.InvalidDestinationBuffer;
+        const last_row_off = std.math.mul(usize, last_row, @as(usize, stride)) catch return error.InvalidDestinationBuffer;
+        const needed_end = std.math.add(usize, last_row_off, x_end) catch return error.InvalidDestinationBuffer;
+        if (needed_end > out_r8.len) return error.InvalidDestinationBuffer;
+
+        const aa_em: f32 = 1.25 / @as(f32, @floatFromInt(@max(w, h)));
+
+        var py: u32 = 0;
+        while (py < h) : (py += 1) {
+            const ny = (@as(f32, @floatFromInt(py)) + 0.5) / @as(f32, @floatFromInt(h));
+            const row_off: usize = (@as(usize, ay) + @as(usize, py)) * @as(usize, stride) + @as(usize, ax);
+            var px: u32 = 0;
+            while (px < w) : (px += 1) {
+                const nx = (@as(f32, @floatFromInt(px)) + 0.5) / @as(f32, @floatFromInt(w));
+                const d = glyph.minDistanceEm(nx, ny);
+                const cov = std.math.clamp(1.0 - (d - stroke_em) / aa_em, 0.0, 1.0);
+                out_r8[row_off + @as(usize, px)] = @intFromFloat(@round(cov * 255.0));
+            }
+        }
+    }
+
     /// Rasterizes `glyph` into a sub-region `(ax, ay, w, h)` of an R8 atlas with row `stride`.
     pub fn rasterizeGlyphR8Into(
         glyph: *const VectorGlyph,
@@ -104,23 +145,7 @@ pub const VectorFont = struct {
         h: u32,
         stroke_em: f32,
     ) void {
-        assert(w > 0 and h > 0);
-        assert(ax + w <= stride);
-        assert(@as(usize, ay + h) * @as(usize, stride) <= out_r8.len);
-        const aa_em: f32 = 1.25 / @as(f32, @floatFromInt(@max(w, h)));
-
-        var py: u32 = 0;
-        while (py < h) : (py += 1) {
-            const ny = (@as(f32, @floatFromInt(py)) + 0.5) / @as(f32, @floatFromInt(h));
-            const row_off: usize = @as(usize, ay + py) * @as(usize, stride) + @as(usize, ax);
-            var px: u32 = 0;
-            while (px < w) : (px += 1) {
-                const nx = (@as(f32, @floatFromInt(px)) + 0.5) / @as(f32, @floatFromInt(w));
-                const d = glyph.minDistanceEm(nx, ny);
-                const cov = std.math.clamp(1.0 - (d - stroke_em) / aa_em, 0.0, 1.0);
-                out_r8[row_off + @as(usize, px)] = @intFromFloat(@round(cov * 255.0));
-            }
-        }
+        tryRasterizeGlyphR8Into(glyph, out_r8, stride, ax, ay, w, h, stroke_em) catch return;
     }
 
     /// Registers common typographic & UI control symbols so UTF-8 UI labels render crisply without
@@ -280,21 +305,7 @@ pub const VectorFont = struct {
         h: u32,
         stroke_em: f32,
     ) void {
-        assert(w > 0 and h > 0);
-        assert(out_r8.len >= @as(usize, w) * @as(usize, h));
-        const aa_em: f32 = 1.25 / @as(f32, @floatFromInt(@max(w, h)));
-
-        var py: u32 = 0;
-        while (py < h) : (py += 1) {
-            const ny = (@as(f32, @floatFromInt(py)) + 0.5) / @as(f32, @floatFromInt(h));
-            var px: u32 = 0;
-            while (px < w) : (px += 1) {
-                const nx = (@as(f32, @floatFromInt(px)) + 0.5) / @as(f32, @floatFromInt(w));
-                const d = glyph.minDistanceEm(nx, ny);
-                const cov = std.math.clamp(1.0 - (d - stroke_em) / aa_em, 0.0, 1.0);
-                out_r8[@as(usize, py) * @as(usize, w) + @as(usize, px)] = @intFromFloat(@round(cov * 255.0));
-            }
-        }
+        tryRasterizeGlyphR8Into(glyph, out_r8, w, 0, 0, w, h, stroke_em) catch return;
     }
 
     /// Emits a high-resolution interactive inspector preview of `glyph` showing its
@@ -518,4 +529,21 @@ test "vector font decodes UTF-8 codepoints and rasterizes quadratic bezier glyph
         if (px > 128) lit_pixels += 1;
     }
     try std.testing.expect(lit_pixels >= 20);
+}
+
+test "VectorFont validates destination buffer bounds without writing out of range" {
+    var vf: VectorFont = .{};
+    vf.populateCommonUiSymbols();
+    const g = vf.findGlyph(0x2713).?; // ✓
+
+    var buf: [32]u8 = @splat(0x55);
+    try std.testing.expectError(error.InvalidParameters, VectorFont.tryRasterizeGlyphR8Into(g, &buf, 8, 0, 0, 0, 4, 0.04));
+    try std.testing.expectError(error.InvalidDestinationBuffer, VectorFont.tryRasterizeGlyphR8Into(g, &buf, 4, 2, 0, 4, 4, 0.04));
+    try std.testing.expectError(error.InvalidDestinationBuffer, VectorFont.tryRasterizeGlyphR8Into(g, &buf, 8, 0, 2, 8, 4, 0.04));
+    try std.testing.expectError(error.InvalidDestinationBuffer, VectorFont.tryRasterizeGlyphR8Into(g, &buf, 8, 0, std.math.maxInt(u32), 4, 4, 0.04));
+    VectorFont.rasterizeGlyphR8(g, buf[0..12], 4, 4, 0.04);
+    VectorFont.rasterizeGlyphR8(g, &buf, 0, 4, 0.04);
+    for (buf) |b| try std.testing.expectEqual(@as(u8, 0x55), b);
+
+    try VectorFont.tryRasterizeGlyphR8Into(g, &buf, 8, 0, 0, 8, 4, 0.04);
 }

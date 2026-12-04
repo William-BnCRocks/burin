@@ -47,12 +47,96 @@ pub const LaidOutSpanRect = struct {
     is_pill: bool = false,
 };
 
-fn findSpanAtByte(spans: []const TextSpanStyle, byte_pos: u32) ?usize {
-    for (spans, 0..) |s, idx| {
-        if (byte_pos >= s.start_byte and byte_pos < s.end_byte) return idx;
-    }
-    return null;
+pub const MAX_STYLE_SPANS: usize = 1024;
+
+const ValidSpanEntry = struct {
+    orig_index: u16,
+    start_byte: u32,
+    end_byte: u32,
+};
+
+fn isUtf8Boundary(text: []const u8, offset: usize) bool {
+    if (offset == 0 or offset == text.len) return true;
+    if (offset > text.len) return false;
+    return (text[offset] & 0xC0) != 0x80;
 }
+
+/// Validates and sorts up to `MAX_STYLE_SPANS` spans once per layout pass, filtering out
+/// out-of-range, empty, inverted, or mid-UTF-8-codepoint spans, and exposes an O(1) amortized
+/// monotonic cursor so glyph loops never rescan all spans.
+const SpanTable = struct {
+    entries: [MAX_STYLE_SPANS]ValidSpanEntry = undefined,
+    len: usize = 0,
+
+    fn build(text: []const u8, spans: []const TextSpanStyle) SpanTable {
+        var out: SpanTable = .{};
+        const text_len_u32 = std.math.cast(u32, text.len) orelse return out;
+        const limit = @min(spans.len, MAX_STYLE_SPANS);
+        var i: usize = 0;
+        while (i < limit) : (i += 1) {
+            const orig_idx = std.math.cast(u16, i) orelse break;
+            const s = spans[i];
+            if (s.start_byte >= s.end_byte or s.end_byte > text_len_u32) continue;
+            if (!isUtf8Boundary(text, s.start_byte) or !isUtf8Boundary(text, s.end_byte)) continue;
+            // Insertion-sort by (start_byte, orig_index) so cursor scans are monotonic and preserve first-match precedence.
+            var j = out.len;
+            while (j > 0 and out.entries[j - 1].start_byte > s.start_byte) : (j -= 1) {
+                out.entries[j] = out.entries[j - 1];
+            }
+            out.entries[j] = .{
+                .orig_index = orig_idx,
+                .start_byte = s.start_byte,
+                .end_byte = s.end_byte,
+            };
+            out.len += 1;
+        }
+        return out;
+    }
+
+    fn findAt(self: *const SpanTable, cursor: *usize, byte_pos: u32) ?u16 {
+        while (cursor.* < self.len and self.entries[cursor.*].end_byte <= byte_pos) {
+            cursor.* += 1;
+        }
+        var best: ?u16 = null;
+        var k = cursor.*;
+        while (k < self.len and self.entries[k].start_byte <= byte_pos) : (k += 1) {
+            if (byte_pos < self.entries[k].end_byte) {
+                const idx = self.entries[k].orig_index;
+                if (best == null or idx < best.?) best = idx;
+            }
+        }
+        return best;
+    }
+
+    fn activeSegmentEnd(
+        self: *const SpanTable,
+        cursor: usize,
+        byte_pos: u32,
+        active_orig_idx: u16,
+        span_end: u32,
+        line_end: u32,
+    ) usize {
+        var end_b: u32 = @min(line_end, span_end);
+        var k = cursor;
+        while (k < self.len and self.entries[k].start_byte < end_b) : (k += 1) {
+            const e = self.entries[k];
+            if (e.orig_index < active_orig_idx and e.start_byte > byte_pos) {
+                end_b = @min(end_b, e.start_byte);
+            }
+        }
+        return @intCast(end_b);
+    }
+
+    fn nextSpanStartAfter(self: *const SpanTable, cursor: usize, byte_pos: u32, line_end: u32) u32 {
+        var k = cursor;
+        while (k < self.len) : (k += 1) {
+            if (self.entries[k].end_byte <= byte_pos) continue;
+            if (self.entries[k].start_byte <= byte_pos) return byte_pos;
+            return @min(line_end, self.entries[k].start_byte);
+        }
+        return line_end;
+    }
+};
 
 /// Static-capacity multi-line UTF-8 word-wrapping text layout engine with inline styled runs
 /// and interactive pill spans.
@@ -206,44 +290,77 @@ pub const TextBlock = struct {
         self.atlas = ga_opt;
         self.default_weight = .regular;
 
+        const text_len_u32 = std.math.cast(u32, text.len) orelse {
+            self.total_height = 0.0;
+            return;
+        };
+        const span_table = SpanTable.build(text, spans);
+        var wrap_cursor: usize = 0;
+        var rect_cursor: usize = 0;
+
         var pos: usize = 0;
-        while (pos < text.len and self.line_count < MAX_LINES) {
+        while (pos < text_len_u32 and self.line_count < MAX_LINES) {
             const line_start = pos;
             var last_break_pos: ?usize = null;
+            var last_break_cursor: usize = wrap_cursor;
             var width_at_break: f32 = 0.0;
             var line_w: f32 = 0.0;
             var token_count: u32 = 0;
             var prev_cp: ?u21 = null;
+            var prev_span_idx: ?u16 = null;
+            var cached_span_opt: ?u16 = null;
+            var cached_span_end: usize = 0;
 
-            while (pos < text.len) {
-                const pos_u32: u32 = @intCast(pos);
-                if (findSpanAtByte(spans, pos_u32)) |s_idx| {
+            while (pos < text_len_u32) {
+                const pos_u32 = std.math.cast(u32, pos) orelse break;
+                if (pos >= cached_span_end) {
+                    cached_span_opt = span_table.findAt(&wrap_cursor, pos_u32);
+                    if (cached_span_opt) |s_idx| {
+                        cached_span_end = span_table.activeSegmentEnd(wrap_cursor, pos_u32, s_idx, spans[s_idx].end_byte, text_len_u32);
+                    } else {
+                        cached_span_end = @intCast(span_table.nextSpanStartAfter(wrap_cursor, pos_u32, text_len_u32));
+                    }
+                }
+                const s_idx_opt = cached_span_opt;
+                if (s_idx_opt != prev_span_idx) {
+                    prev_cp = null;
+                    prev_span_idx = s_idx_opt;
+                }
+                if (s_idx_opt) |s_idx| {
                     const sp = spans[s_idx];
-                    if (sp.is_pill and pos_u32 == sp.start_byte) {
-                        const pill_end: usize = @min(text.len, @as(usize, sp.end_byte));
-                        const text_w = if (ga_opt) |ga|
-                            ga.measureWidthWeighted(text[pos..pill_end], px_height, sp.weight)
-                        else
-                            measureSliceDefault(text[pos..pill_end], px_height);
-                        const pad_total = (sp.pill_pad_x + sp.pill_border_width) * 2.0;
-                        const pill_w = text_w + pad_total;
-
-                        if (token_count > 0 and line_w + pill_w > max_width) {
-                            if (last_break_pos) |bp| {
-                                if (bp > line_start) {
-                                    pos = bp;
-                                    line_w = width_at_break;
-                                }
-                            }
-                            break;
+                    if (sp.is_pill) {
+                        var pill_end: usize = cached_span_end;
+                        if (std.mem.indexOfScalar(u8, text[pos..pill_end], '\n')) |nl_off| {
+                            pill_end = pos + nl_off;
                         }
-                        line_w += pill_w;
-                        pos = pill_end;
-                        prev_cp = null;
-                        token_count += 1;
-                        last_break_pos = pos;
-                        width_at_break = line_w;
-                        continue;
+                        if (pill_end > pos) {
+                            const text_w = if (ga_opt) |ga|
+                                ga.measureWidthWeighted(text[pos..pill_end], px_height, sp.weight)
+                            else
+                                measureSliceDefault(text[pos..pill_end], px_height);
+                            const pad_total = (sp.pill_pad_x + sp.pill_border_width) * 2.0;
+                            const pill_w = text_w + pad_total;
+
+                            if (token_count > 0 and line_w + pill_w > max_width) {
+                                if (last_break_pos) |bp| {
+                                    if (bp > line_start) {
+                                        pos = bp;
+                                        wrap_cursor = last_break_cursor;
+                                        line_w = width_at_break;
+                                    }
+                                }
+                                break;
+                            }
+                            line_w += pill_w;
+                            pos = pill_end;
+                            prev_cp = null;
+                            prev_span_idx = null;
+                            token_count += 1;
+                            last_break_pos = pos;
+                            last_break_cursor = wrap_cursor;
+                            width_at_break = line_w;
+                            continue;
+                        }
                     }
                 }
 
@@ -251,15 +368,12 @@ pub const TextBlock = struct {
                 if (step.len == 0) break;
                 if (step.cp == '\n') break;
 
-                const s_idx_opt = findSpanAtByte(spans, pos_u32);
                 const weight = if (s_idx_opt) |s_idx| spans[s_idx].weight else .regular;
-                if (s_idx_opt) |s_idx| {
-                    if (pos_u32 == spans[s_idx].start_byte) prev_cp = null;
-                }
                 const cw = measurePairAdvance(ga_opt, prev_cp, step.cp, px_height, weight);
 
                 if (step.cp == ' ') {
                     last_break_pos = pos;
+                    last_break_cursor = wrap_cursor;
                     width_at_break = line_w;
                 }
 
@@ -267,6 +381,7 @@ pub const TextBlock = struct {
                     if (last_break_pos) |bp| {
                         if (bp > line_start) {
                             pos = bp;
+                            wrap_cursor = last_break_cursor;
                             line_w = width_at_break;
                         }
                     }
@@ -275,30 +390,30 @@ pub const TextBlock = struct {
 
                 line_w += cw;
                 prev_cp = step.cp;
-                if (s_idx_opt) |s_idx| {
-                    if (@as(u32, @intCast(pos + step.len)) == spans[s_idx].end_byte) prev_cp = null;
-                }
                 pos += step.len;
                 token_count += 1;
             }
 
             const line_end = pos;
             const line_idx = self.line_count;
+            const line_idx_u16 = std.math.cast(u16, line_idx) orelse break;
+            const line_start_u32 = std.math.cast(u32, line_start) orelse break;
+            const line_end_u32 = std.math.cast(u32, line_end) orelse break;
             const y_off: f32 = @as(f32, @floatFromInt(line_idx)) * self.line_height;
 
             self.lines[line_idx] = .{
-                .start_byte = @intCast(line_start),
-                .end_byte = @intCast(line_end),
+                .start_byte = line_start_u32,
+                .end_byte = line_end_u32,
                 .width = line_w,
                 .y_offset = y_off,
             };
             self.line_count += 1;
             if (line_w > self.max_line_width) self.max_line_width = line_w;
 
-            // Compute per-span hit-test boxes along this visual line.
-            self.recordLineSpanRects(ga_opt, text, spans, @intCast(line_idx), @intCast(line_start), @intCast(line_end), y_off);
+            // Compute per-span hit-test boxes along this visual line using the monotonic span cursor.
+            self.recordLineSpanRects(ga_opt, text, spans, &span_table, &rect_cursor, line_idx_u16, line_start_u32, line_end_u32, y_off);
 
-            if (pos < text.len and (text[pos] == '\n' or text[pos] == ' ')) {
+            if (pos < text_len_u32 and (text[pos] == '\n' or text[pos] == ' ')) {
                 pos += 1;
             }
         }
@@ -311,6 +426,8 @@ pub const TextBlock = struct {
         ga_opt: ?*const atlas_mod.GlyphAtlas,
         text: []const u8,
         spans: []const TextSpanStyle,
+        span_table: *const SpanTable,
+        rect_cursor: *usize,
         line_idx: u16,
         line_start: u32,
         line_end: u32,
@@ -321,10 +438,11 @@ pub const TextBlock = struct {
         const px_f: f32 = @floatFromInt(self.px_height);
 
         while (cur_b < line_end) {
-            const cur_u32: u32 = @intCast(cur_b);
-            if (findSpanAtByte(spans, cur_u32)) |s_idx| {
+            const cur_u32 = std.math.cast(u32, cur_b) orelse break;
+            if (span_table.findAt(rect_cursor, cur_u32)) |s_idx| {
                 const sp = spans[s_idx];
-                const seg_end: usize = @min(@as(usize, line_end), @as(usize, sp.end_byte));
+                const seg_end: usize = span_table.activeSegmentEnd(rect_cursor.*, cur_u32, s_idx, sp.end_byte, line_end);
+                if (seg_end <= cur_b) break;
                 const text_w = if (ga_opt) |ga|
                     ga.measureWidthWeighted(text[cur_b..seg_end], self.px_height, sp.weight)
                 else
@@ -337,11 +455,11 @@ pub const TextBlock = struct {
                     const pill_y = y_off + (self.line_height - pill_h) * 0.5;
                     if (self.span_rect_count < MAX_SPAN_RECTS) {
                         self.span_rects[self.span_rect_count] = .{
-                            .span_index = @intCast(s_idx),
+                            .span_index = s_idx,
                             .span_id = sp.span_id,
                             .line_index = line_idx,
                             .start_byte = cur_u32,
-                            .end_byte = @intCast(seg_end),
+                            .end_byte = std.math.cast(u32, seg_end) orelse line_end,
                             .rect = .{ cur_x, pill_y, pill_w, pill_h },
                             .text_x = cur_x + inset_x,
                             .is_pill = true,
@@ -352,11 +470,11 @@ pub const TextBlock = struct {
                 } else {
                     if (self.span_rect_count < MAX_SPAN_RECTS) {
                         self.span_rects[self.span_rect_count] = .{
-                            .span_index = @intCast(s_idx),
+                            .span_index = s_idx,
                             .span_id = sp.span_id,
                             .line_index = line_idx,
                             .start_byte = cur_u32,
-                            .end_byte = @intCast(seg_end),
+                            .end_byte = std.math.cast(u32, seg_end) orelse line_end,
                             .rect = .{ cur_x, y_off, text_w, self.line_height },
                             .text_x = cur_x,
                             .is_pill = false,
@@ -367,12 +485,7 @@ pub const TextBlock = struct {
                 }
                 cur_b = seg_end;
             } else {
-                var plain_end = cur_b;
-                while (plain_end < line_end and findSpanAtByte(spans, @intCast(plain_end)) == null) {
-                    const step = atlas_mod.decodeOneUtf8(text[plain_end..line_end]);
-                    if (step.len == 0) break;
-                    plain_end += step.len;
-                }
+                const plain_end: usize = span_table.nextSpanStartAfter(rect_cursor.*, cur_u32, line_end);
                 const plain_w = if (ga_opt) |ga|
                     ga.measureWidthWeighted(text[cur_b..plain_end], self.px_height, .regular)
                 else
@@ -506,6 +619,7 @@ pub const TextBlock = struct {
         var i: u32 = 0;
         while (i < self.line_count) : (i += 1) {
             const line = self.lines[i];
+            if (line.start_byte > line.end_byte or line.end_byte > text.len) continue;
             try ga.emitText(
                 out_instances,
                 out_count,
@@ -537,6 +651,7 @@ pub const TextBlock = struct {
         // 1. First pass: emit all inline pill background/border rects so glyphs paint cleanly on top.
         for (self.spanRectSlice()) |sr| {
             if (!sr.is_pill) continue;
+            if (sr.span_index >= spans.len) continue;
             const sp = spans[sr.span_index];
             if (out_count.* >= out_instances.len) return error.OutOfInstanceCapacity;
             var flags: u32 = 0;
@@ -562,19 +677,23 @@ pub const TextBlock = struct {
         }
 
         // 2. Second pass: emit glyphs along each visual line, respecting span weights, colors, and pill insets.
+        const span_table = SpanTable.build(text, spans);
+        var emit_cursor: usize = 0;
         const px_f: f32 = @floatFromInt(self.px_height);
         var li: u32 = 0;
         while (li < self.line_count) : (li += 1) {
             const line = self.lines[li];
+            if (line.start_byte > line.end_byte or line.end_byte > text.len) continue;
             const glyph_y = origin_y + line.y_offset + (self.line_height - px_f) * 0.5;
             var cur_b: usize = line.start_byte;
             var cur_x: f32 = origin_x;
 
             while (cur_b < line.end_byte) {
-                const cur_u32: u32 = @intCast(cur_b);
-                if (findSpanAtByte(spans, cur_u32)) |s_idx| {
+                const cur_u32 = std.math.cast(u32, cur_b) orelse break;
+                if (span_table.findAt(&emit_cursor, cur_u32)) |s_idx| {
                     const sp = spans[s_idx];
-                    const seg_end: usize = @min(@as(usize, line.end_byte), @as(usize, sp.end_byte));
+                    const seg_end: usize = span_table.activeSegmentEnd(emit_cursor, cur_u32, s_idx, sp.end_byte, line.end_byte);
+                    if (seg_end <= cur_b) break;
                     const seg_slice = text[cur_b..seg_end];
                     const text_w = ga.measureWidthWeighted(seg_slice, self.px_height, sp.weight);
                     if (sp.is_pill) {
@@ -607,12 +726,8 @@ pub const TextBlock = struct {
                     }
                     cur_b = seg_end;
                 } else {
-                    var plain_end = cur_b;
-                    while (plain_end < line.end_byte and findSpanAtByte(spans, @intCast(plain_end)) == null) {
-                        const step = atlas_mod.decodeOneUtf8(text[plain_end..line.end_byte]);
-                        if (step.len == 0) break;
-                        plain_end += step.len;
-                    }
+                    const plain_end: usize = span_table.nextSpanStartAfter(emit_cursor, cur_u32, line.end_byte);
+                    if (plain_end <= cur_b) break;
                     const plain_slice = text[cur_b..plain_end];
                     try ga.emitTextWeighted(
                         out_instances,
@@ -743,4 +858,94 @@ test "text block lays out inline styled runs and interactive pill spans with hit
 
     const rep = ui_verifier.verifyInstances(instances[0..count], 400.0, 200.0, dark.bg, 4.5);
     try std.testing.expect(rep.ok());
+}
+
+test "TextBlock validates UTF-8 span boundaries and handles large span counts with bounded cursor lookup" {
+    // "é" is 2 bytes (0xC3 0xA9), followed by " ok" -> total 5 bytes.
+    const utf8_text = "\xC3\xA9 ok";
+    const spans = [_]TextSpanStyle{
+        // Invalid: starts on UTF-8 continuation byte 1
+        .{ .start_byte = 1, .end_byte = 5, .span_id = 10, .is_pill = true },
+        // Invalid: end_byte past text.len
+        .{ .start_byte = 0, .end_byte = 99, .span_id = 11 },
+        // Invalid: inverted range
+        .{ .start_byte = 4, .end_byte = 2, .span_id = 12 },
+        // Valid UTF-8 boundary span covering "ok" (bytes 3..5)
+        .{ .start_byte = 3, .end_byte = 5, .span_id = 42, .is_pill = true },
+    };
+
+    var tb: TextBlock = .{};
+    tb.layoutStyledRuns(null, utf8_text, 14, 1.3, 400.0, &spans);
+    try std.testing.expectEqual(@as(u32, 1), tb.line_count);
+    try std.testing.expectEqual(@as(u32, 1), tb.span_rect_count);
+    try std.testing.expectEqual(@as(u32, 42), tb.span_rects[0].span_id);
+    try std.testing.expectEqual(@as(u32, 3), tb.span_rects[0].start_byte);
+    try std.testing.expectEqual(@as(u32, 5), tb.span_rects[0].end_byte);
+
+    // Scaling test: 1200 spans (> MAX_STYLE_SPANS) over a multi-word string stays bounded and completes quickly.
+    var long_buf: [2400]u8 = undefined;
+    var many_spans: [1200]TextSpanStyle = undefined;
+    var i: usize = 0;
+    while (i < 1200) : (i += 1) {
+        long_buf[i * 2] = 'a';
+        long_buf[i * 2 + 1] = ' ';
+        many_spans[i] = .{
+            .start_byte = @intCast(i * 2),
+            .end_byte = @intCast(i * 2 + 1),
+            .span_id = @intCast(i + 1),
+        };
+    }
+    var tb_big: TextBlock = .{};
+    tb_big.layoutStyledRuns(null, &long_buf, 12, 1.2, 600.0, &many_spans);
+    try std.testing.expect(tb_big.line_count > 0);
+    try std.testing.expect(tb_big.span_rect_count <= MAX_SPAN_RECTS);
+
+    // Out-of-order overlapping spans preserve caller first-match precedence (pill [5,9) before plain [0,9)).
+    const overlap_text = "abcd\nEFGH";
+    const overlap_spans = [_]TextSpanStyle{
+        .{ .start_byte = 5, .end_byte = 9, .span_id = 77, .is_pill = true },
+        .{ .start_byte = 0, .end_byte = 9, .span_id = 88, .is_pill = false },
+    };
+    var tb_overlap: TextBlock = .{};
+    tb_overlap.layoutStyledRuns(null, overlap_text, 14, 1.3, 400.0, &overlap_spans);
+    try std.testing.expectEqual(@as(u32, 2), tb_overlap.line_count);
+    try std.testing.expectEqual(@as(u32, 2), tb_overlap.span_rect_count);
+    try std.testing.expectEqual(@as(u32, 88), tb_overlap.span_rects[0].span_id);
+    try std.testing.expect(!tb_overlap.span_rects[0].is_pill);
+    try std.testing.expectEqual(@as(u32, 77), tb_overlap.span_rects[1].span_id);
+    try std.testing.expect(tb_overlap.span_rects[1].is_pill);
+
+    // Split pill around a higher-priority inner span and pill whose start is covered by a higher-priority span
+    // both measure pill padding on every active pill fragment so line width and wrapping match span_rects.
+    const split_text = "abcd";
+    const split_spans = [_]TextSpanStyle{
+        .{ .start_byte = 2, .end_byte = 3, .span_id = 1, .is_pill = false },
+        .{ .start_byte = 0, .end_byte = 4, .span_id = 2, .is_pill = true },
+    };
+    var tb_split: TextBlock = .{};
+    tb_split.layoutStyledRuns(null, split_text, 14, 1.3, 400.0, &split_spans);
+    try std.testing.expectEqual(@as(u32, 1), tb_split.line_count);
+    try std.testing.expectEqual(@as(u32, 3), tb_split.span_rect_count);
+    const total_rect_w = tb_split.span_rects[0].rect[2] + tb_split.span_rects[1].rect[2] + tb_split.span_rects[2].rect[2];
+    try std.testing.expectApproxEqAbs(total_rect_w, tb_split.lines[0].width, 0.01);
+
+    // With a 50 px wrap limit, the second pill fragment wraps onto line 2 instead of overflowing 50 px.
+    var tb_split_wrap: TextBlock = .{};
+    tb_split_wrap.layoutStyledRuns(null, split_text, 14, 1.3, 50.0, &split_spans);
+    try std.testing.expect(tb_split_wrap.line_count >= 2);
+    for (tb_split_wrap.lines[0..tb_split_wrap.line_count]) |ln| {
+        try std.testing.expect(ln.width <= 50.01);
+    }
+
+    // Higher-priority plain span covering the pill's start [0, 2) still measures pill padding on [2, 4).
+    const prefix_spans = [_]TextSpanStyle{
+        .{ .start_byte = 0, .end_byte = 2, .span_id = 3, .is_pill = false },
+        .{ .start_byte = 0, .end_byte = 4, .span_id = 4, .is_pill = true },
+    };
+    var tb_prefix: TextBlock = .{};
+    tb_prefix.layoutStyledRuns(null, split_text, 14, 1.3, 400.0, &prefix_spans);
+    try std.testing.expectEqual(@as(u32, 1), tb_prefix.line_count);
+    try std.testing.expectEqual(@as(u32, 2), tb_prefix.span_rect_count);
+    const prefix_rect_w = tb_prefix.span_rects[0].rect[2] + tb_prefix.span_rects[1].rect[2];
+    try std.testing.expectApproxEqAbs(prefix_rect_w, tb_prefix.lines[0].width, 0.01);
 }

@@ -281,7 +281,17 @@ pub const TtfFace = struct {
         const desc = readI16Be(hhea, 6) orelse return error.InvalidMetrics;
         const lgap = readI16Be(hhea, 8) orelse return error.InvalidMetrics;
         const num_hmetrics = readU16Be(hhea, 34) orelse return error.InvalidMetrics;
-        if (asc <= desc or num_hmetrics == 0) return error.InvalidMetrics;
+        if (asc <= desc or num_hmetrics == 0 or num_hmetrics > num_glyphs) return error.InvalidMetrics;
+        const min_hmtx_len: usize = @as(usize, num_hmetrics) * 4 + @as(usize, num_glyphs - num_hmetrics) * 2;
+        if (hmtx.len < min_hmtx_len) return error.InvalidTableBounds;
+        const loca_entries: usize = @as(usize, num_glyphs) + 1;
+        const min_loca_len: usize = if (index_to_loc_fmt == 1) loca_entries * 4 else loca_entries * 2;
+        if (loca.len < min_loca_len) return error.InvalidTableBounds;
+        var check_gid: u16 = 0;
+        while (check_gid < num_glyphs) : (check_gid += 1) {
+            _ = glyphLocaSpan(loca, glyf.len, index_to_loc_fmt == 1, num_glyphs, check_gid) orelse return error.InvalidTableBounds;
+        }
+        try validateCmapTable(cmap);
 
         // Parse into a fresh temporary workspace state before committing to `self` (atomic on error).
         var temp_glyphs: [FACE_GLYPH_COUNT]font_data.GlyphRecord = @splat(.{
@@ -364,10 +374,6 @@ pub const TtfFace = struct {
                 &g_ymax,
                 0,
             ) catch |err| {
-                if (gi >= font_data.GLYPH_COUNT) {
-                    temp_curve_count = @as(u32, curve_start);
-                    continue;
-                }
                 return switch (err) {
                     error.GlyphComplexityExceeded => error.InvalidTableBounds,
                     else => |e| e,
@@ -457,6 +463,99 @@ fn readHMetrics(hmtx: []const u8, num_hmetrics: u16, gid: u16) ?struct { advance
     const lsb_off: usize = @as(usize, num_hmetrics) * 4 + @as(usize, gid - num_hmetrics) * 2;
     const lsb = readI16Be(hmtx, lsb_off) orelse 0;
     return .{ .advance = adv, .lsb = lsb };
+}
+
+const MAX_CMAP_UNIQUE_SUBTABLES: usize = 32;
+const MAX_CMAP_VALIDATE_ENTRIES: usize = 131_072;
+
+fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
+    if (cmap.len < 4) return error.InvalidTableBounds;
+    const num_tables = readU16Be(cmap, 2) orelse return error.InvalidTableBounds;
+    if (num_tables == 0) return error.InvalidTableBounds;
+    const records_end = 4 + @as(usize, num_tables) * 8;
+    if (records_end > cmap.len) return error.InvalidTableBounds;
+
+    var seen_subs: [MAX_CMAP_UNIQUE_SUBTABLES]usize = undefined;
+    var seen_sub_count: usize = 0;
+    var total_entries: usize = 0;
+
+    var i: usize = 0;
+    while (i < num_tables) : (i += 1) {
+        const rec_off = 4 + i * 8;
+        const platform = readU16Be(cmap, rec_off) orelse return error.InvalidTableBounds;
+        const encoding = readU16Be(cmap, rec_off + 2) orelse return error.InvalidTableBounds;
+        const sub_off: usize = readU32Be(cmap, rec_off + 4) orelse return error.InvalidTableBounds;
+        if (sub_off >= cmap.len) return error.InvalidTableBounds;
+        const is_unicode = (platform == 3 and (encoding == 1 or encoding == 10)) or platform == 0;
+        if (!is_unicode) continue;
+        var already_seen = false;
+        for (seen_subs[0..seen_sub_count]) |prev_off| {
+            if (prev_off == sub_off) {
+                already_seen = true;
+                break;
+            }
+        }
+        if (already_seen) continue;
+        if (seen_sub_count >= MAX_CMAP_UNIQUE_SUBTABLES) return error.InvalidTableBounds;
+        seen_subs[seen_sub_count] = sub_off;
+        seen_sub_count += 1;
+
+        const fmt = readU16Be(cmap, sub_off) orelse return error.InvalidTableBounds;
+        if (fmt == 12) {
+            const decl_len = readU32Be(cmap, sub_off + 4) orelse return error.InvalidTableBounds;
+            if (decl_len < 16 or decl_len > cmap.len - sub_off) return error.InvalidTableBounds;
+            const n_groups = readU32Be(cmap, sub_off + 12) orelse return error.InvalidTableBounds;
+            if (@as(u64, 16) + @as(u64, n_groups) * 12 > decl_len) return error.InvalidTableBounds;
+            if (n_groups > MAX_CMAP_VALIDATE_ENTRIES - total_entries) return error.InvalidTableBounds;
+            total_entries += @intCast(n_groups);
+            var gi: usize = 0;
+            var prev_end_cp: u32 = 0;
+            while (gi < @as(usize, n_groups)) : (gi += 1) {
+                const goff = sub_off + 16 + gi * 12;
+                const start_cp = readU32Be(cmap, goff) orelse return error.InvalidTableBounds;
+                const end_cp = readU32Be(cmap, goff + 4) orelse return error.InvalidTableBounds;
+                if (start_cp > end_cp) return error.InvalidTableBounds;
+                if (gi > 0 and start_cp <= prev_end_cp) return error.InvalidTableBounds;
+                prev_end_cp = end_cp;
+            }
+        } else if (fmt == 4) {
+            const decl_len = readU16Be(cmap, sub_off + 2) orelse return error.InvalidTableBounds;
+            if (decl_len < 14 or decl_len > cmap.len - sub_off) return error.InvalidTableBounds;
+            const seg_count_x2 = readU16Be(cmap, sub_off + 6) orelse return error.InvalidTableBounds;
+            if (seg_count_x2 < 2 or (seg_count_x2 & 1) != 0) return error.InvalidTableBounds;
+            const min_header_bytes: usize = 16 + @as(usize, seg_count_x2) * 4;
+            if (min_header_bytes > decl_len) return error.InvalidTableBounds;
+            const seg_count: usize = seg_count_x2 / 2;
+            if (seg_count > MAX_CMAP_VALIDATE_ENTRIES - total_entries) return error.InvalidTableBounds;
+            total_entries += seg_count;
+            const end_off: usize = sub_off + 14;
+            const start_off: usize = end_off + seg_count_x2 + 2;
+            const delta_off: usize = start_off + seg_count_x2;
+            const range_off: usize = delta_off + seg_count_x2;
+            var si: usize = 0;
+            var prev_end_code: u16 = 0;
+            while (si < seg_count) : (si += 1) {
+                const end_code = readU16Be(cmap, end_off + si * 2) orelse return error.InvalidTableBounds;
+                const start_code = readU16Be(cmap, start_off + si * 2) orelse return error.InvalidTableBounds;
+                if (start_code > end_code) return error.InvalidTableBounds;
+                if (si > 0 and start_code <= prev_end_code) return error.InvalidTableBounds;
+                prev_end_code = end_code;
+                const id_range_pos = range_off + si * 2;
+                const id_range = readU16Be(cmap, id_range_pos) orelse return error.InvalidTableBounds;
+                if (id_range != 0) {
+                    const rel_range_pos = id_range_pos - sub_off;
+                    const first_idx_off = rel_range_pos + @as(usize, id_range);
+                    const span_bytes = (@as(usize, end_code - start_code) + 1) * 2;
+                    if (first_idx_off < min_header_bytes or
+                        first_idx_off > decl_len or
+                        span_bytes > decl_len - first_idx_off)
+                    {
+                        return error.InvalidTableBounds;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn lookupCmapGlyphId(cmap: []const u8, cp: u21) u16 {
@@ -681,7 +780,7 @@ fn extractGlyphCurves(
 
     // Compound glyph (bounded depth up to 4 levels, with 2x2 F2Dot14 transform matrix).
     if (num_contours < 0) {
-        if (depth >= 4) return;
+        if (depth >= 4) return error.GlyphComplexityExceeded;
         var pos: usize = 10;
         var comp_idx: usize = 0;
         while (comp_idx < MAX_COMPOUND_COMPONENTS) : (comp_idx += 1) {
@@ -725,10 +824,7 @@ fn extractGlyphCurves(
             if (pos > g.len) return error.InvalidTableBounds;
 
             if (comp_gid >= num_glyphs) return error.InvalidTableBounds;
-            if (!args_are_xy) {
-                if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
-                continue;
-            }
+            if (!args_are_xy) return error.UnsupportedFormat;
             const off = try transformPointF2Dot14(arg1, arg2, mat, dx, dy);
             const m0 = @as(i64, try mulF2Dot14(c_mat[0], mat[0])) + @as(i64, try mulF2Dot14(c_mat[1], mat[2]));
             const m1 = @as(i64, try mulF2Dot14(c_mat[0], mat[1])) + @as(i64, try mulF2Dot14(c_mat[1], mat[3]));
@@ -767,6 +863,7 @@ fn extractGlyphCurves(
             );
 
             if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
+            if (comp_idx + 1 == MAX_COMPOUND_COMPONENTS) return error.GlyphComplexityExceeded;
         }
     }
 }
@@ -1413,6 +1510,77 @@ pub const BandedFontCache = struct {
         self.rasterizeCodepointR8WithOptions(face_opt, codepoint, px_height, out_pixels, stride, ax, ay, w, h, stem_darkening, weight_bias_px);
     }
 
+    pub const RasterizeError = error{
+        InvalidDestinationBuffer,
+        InvalidFontSize,
+    };
+
+    pub fn validateR8Destination(
+        out_pixels: []const u8,
+        stride: u32,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+    ) RasterizeError!void {
+        if (w == 0 or h == 0) return;
+        const x_end = std.math.add(usize, @as(usize, ax), @as(usize, w)) catch return error.InvalidDestinationBuffer;
+        if (x_end > @as(usize, stride)) return error.InvalidDestinationBuffer;
+        const last_row = std.math.add(usize, @as(usize, ay), @as(usize, h - 1)) catch return error.InvalidDestinationBuffer;
+        const last_row_off = std.math.mul(usize, last_row, @as(usize, stride)) catch return error.InvalidDestinationBuffer;
+        const needed_end = std.math.add(usize, last_row_off, x_end) catch return error.InvalidDestinationBuffer;
+        if (needed_end > out_pixels.len) return error.InvalidDestinationBuffer;
+    }
+
+    pub fn tryRasterizeCodepointR8WithOptions(
+        self: *BandedFontCache,
+        face_opt: ?*const TtfFace,
+        codepoint: u21,
+        px_height: u16,
+        out_pixels: []u8,
+        stride: u32,
+        ax: u32,
+        ay: u32,
+        w: u32,
+        h: u32,
+        stem_darkening: bool,
+        weight_bias_px: f32,
+    ) RasterizeError!void {
+        if (px_height < 3) return error.InvalidFontSize;
+        try validateR8Destination(out_pixels, stride, ax, ay, w, h);
+        if (w == 0 or h == 0) return;
+        const bg = self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
+        if (bg.curve_len == 0) return;
+
+        const use_face = face_opt != null and face_opt.?.loaded;
+        const upem_i: i32 = if (use_face) face_opt.?.units_per_em else font_data.UNITS_PER_EM;
+        const asc_i: i32 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
+        const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
+        const curves: []const font_data.QuadCurve = if (use_face) face_opt.?.curveSlice() else &font_data.CURVES;
+
+        const em_denom: f32 = if (use_face) @floatFromInt(upem_i) else @floatFromInt(asc_i - desc_i);
+        const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
+        const em_per_px: f32 = 1.0 / scale;
+        const asc_f: f32 = if (use_face)
+            faceBaselineTopEm(upem_i, asc_i)
+        else
+            @floatFromInt(asc_i);
+        const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
+
+        var py: u32 = 0;
+        while (py < h) : (py += 1) {
+            const em_y = asc_f - (@as(f32, @floatFromInt(py)) + 0.5) * em_per_px;
+            const row_off: usize = (@as(usize, ay) + @as(usize, py)) * @as(usize, stride) + @as(usize, ax);
+            var px: u32 = 0;
+            while (px < w) : (px += 1) {
+                const em_x = x_origin + (@as(f32, @floatFromInt(px)) + 0.5) * em_per_px;
+                const raw_cov = bg.evalCoverageFromCurves(curves, em_x, em_y, em_per_px);
+                const cov = BandedGlyph.applyStemDarkening(raw_cov, px_height, stem_darkening, weight_bias_px);
+                out_pixels[row_off + @as(usize, px)] = @intFromFloat(@round(cov * 255.0));
+            }
+        }
+    }
+
     pub fn rasterizeCodepointR8WithOptions(
         self: *BandedFontCache,
         face_opt: ?*const TtfFace,
@@ -1427,40 +1595,19 @@ pub const BandedFontCache = struct {
         stem_darkening: bool,
         weight_bias_px: f32,
     ) void {
-        assert(px_height >= 3);
-        const bg = self.getOrBuildFromFaceCodepoint(face_opt, codepoint);
-        if (bg.curve_len == 0 or w == 0 or h == 0) return;
-
-        const use_face = face_opt != null and face_opt.?.loaded;
-        const upem_i: i32 = if (use_face) face_opt.?.units_per_em else font_data.UNITS_PER_EM;
-        const asc_i: i32 = if (use_face) face_opt.?.ascender else font_data.ASCENDER;
-        const desc_i: i32 = if (use_face) face_opt.?.descender else font_data.DESCENDER;
-        const curves: []const font_data.QuadCurve = if (use_face) face_opt.?.curveSlice() else &font_data.CURVES;
-
-        // Scale by CSS/DirectWrite standard `px_height / unitsPerEm` when a TTF is loaded,
-        // placing the baseline at ~0.78 * UPEM from the top so normal cap+descender glyphs fit in `px_height`
-        // without clipping the baseline even when WinAscent/OS2 ascender exceeds unitsPerEm.
-        const em_denom: f32 = if (use_face) @floatFromInt(upem_i) else @floatFromInt(asc_i - desc_i);
-        const scale: f32 = @as(f32, @floatFromInt(px_height)) / @max(1.0, em_denom);
-        const em_per_px: f32 = 1.0 / scale;
-        const asc_f: f32 = if (use_face)
-            faceBaselineTopEm(upem_i, asc_i)
-        else
-            @floatFromInt(asc_i);
-        const x_origin: f32 = @min(0.0, bg.x_min) - em_per_px;
-
-        var py: u32 = 0;
-        while (py < h) : (py += 1) {
-            const em_y = asc_f - (@as(f32, @floatFromInt(py)) + 0.5) * em_per_px;
-            const row_off: usize = @as(usize, ay + py) * @as(usize, stride) + @as(usize, ax);
-            var px: u32 = 0;
-            while (px < w) : (px += 1) {
-                const em_x = x_origin + (@as(f32, @floatFromInt(px)) + 0.5) * em_per_px;
-                const raw_cov = bg.evalCoverageFromCurves(curves, em_x, em_y, em_per_px);
-                const cov = BandedGlyph.applyStemDarkening(raw_cov, px_height, stem_darkening, weight_bias_px);
-                out_pixels[row_off + px] = @intFromFloat(@round(cov * 255.0));
-            }
-        }
+        self.tryRasterizeCodepointR8WithOptions(
+            face_opt,
+            codepoint,
+            px_height,
+            out_pixels,
+            stride,
+            ax,
+            ay,
+            w,
+            h,
+            stem_darkening,
+            weight_bias_px,
+        ) catch return;
     }
 
     /// Renders resolution-independent band-indexed quadratic Bezier text directly onto an RGBA8 framebuffer
@@ -2045,8 +2192,107 @@ test "TTF: 4-level composite leaf and point-matched compound components do not f
     try extractGlyphCurves(&loca, glyf[0..off], false, 6, 4, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
     try std.testing.expectEqual(@as(u32, 4), count);
 
-    // Point-matched component in gid 5 is skipped cleanly while the xy component still extracts.
+    // Point-matched component in gid 5 (!args_are_xy) fails closed with error.UnsupportedFormat so point-matched cycles cannot bypass depth/cycle checks.
     count = 0;
-    try extractGlyphCurves(&loca, glyf[0..off], false, 6, 5, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
-    try std.testing.expectEqual(@as(u32, 4), count);
+    try std.testing.expectError(
+        error.UnsupportedFormat,
+        extractGlyphCurves(&loca, glyf[0..off], false, 6, 5, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0),
+    );
+}
+
+test "TTF: loadFromSlice rejects malformed cmap format-4 idRangeOffset and truncated loca table" {
+    const gpa = std.testing.allocator;
+    const face = try gpa.create(TtfFace);
+    defer gpa.destroy(face);
+    face.reset();
+
+    var base_ttf: [512]u8 = undefined;
+    const ttf_len = buildSyntheticTestTtf(&base_ttf);
+
+    // 1. Out-of-bounds format-4 idRangeOffset (0xFFFF) must fail up front.
+    var bad_cmap = base_ttf;
+    const cmap_dir_off = 12 + 4 * 16;
+    const cmap_off = std.mem.readInt(u32, bad_cmap[cmap_dir_off + 8 ..][0..4], .big);
+    const sub_off = cmap_off + 12;
+    const range_off = sub_off + 14 + 6 + 2 + 6 + 6; // first segment idRangeOffset
+    std.mem.writeInt(u16, bad_cmap[range_off..][0..2], 0xFFFF, .big);
+    try std.testing.expectError(error.InvalidTableBounds, face.loadFromSlice(bad_cmap[0..ttf_len]));
+    try std.testing.expect(!face.loaded);
+
+    // 2. Truncated short loca table (4 bytes instead of (3 + 1) * 2 = 8 bytes) must fail up front.
+    var bad_loca = base_ttf;
+    const loca_dir_off = 12 + 6 * 16;
+    std.mem.writeInt(u32, bad_loca[loca_dir_off + 12 ..][0..4], 4, .big);
+    try std.testing.expectError(error.InvalidTableBounds, face.loadFromSlice(bad_loca[0..ttf_len]));
+    try std.testing.expect(!face.loaded);
+
+    // 3. Unordered or overlapping format-4 cmap segments (segment 1 startCode <= segment 0 endCode) must fail up front.
+    var unordered_cmap = base_ttf;
+    const st_off = sub_off + 22;
+    std.mem.writeInt(u16, unordered_cmap[st_off + 2 ..][0..2], 'A', .big);
+    try std.testing.expectError(error.InvalidTableBounds, face.loadFromSlice(unordered_cmap[0..ttf_len]));
+    try std.testing.expect(!face.loaded);
+}
+
+test "BandedFontCache validates R8 destination buffer bounds before writing" {
+    const gpa = std.testing.allocator;
+    const cache = try gpa.create(BandedFontCache);
+    defer gpa.destroy(cache);
+    cache.reset();
+
+    var sentinel_buf: [64]u8 = @splat(0xAA);
+    // Stride smaller than ax + w
+    try std.testing.expectError(
+        error.InvalidDestinationBuffer,
+        cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 8, 4, 0, 8, 4, true, 0.0),
+    );
+    // Destination slice too small for (ay + h) * stride
+    try std.testing.expectError(
+        error.InvalidDestinationBuffer,
+        cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 16, 0, 2, 8, 4, true, 0.0),
+    );
+    // Integer overflow in ay + h
+    try std.testing.expectError(
+        error.InvalidDestinationBuffer,
+        cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 16, 0, std.math.maxInt(u32), 4, 4, true, 0.0),
+    );
+    // Buffer must be completely untouched on rejected calls.
+    for (sentinel_buf) |b| try std.testing.expectEqual(@as(u8, 0xAA), b);
+
+    // Valid bounded call succeeds.
+    try cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 8, 0, 0, 8, 8, true, 0.0);
+}
+
+test "validateCmapTable deduplicates shared subtables and bounds unique subtable count" {
+    var dup_buf: [4 + 40 * 8 + 24]u8 = @splat(0);
+    std.mem.writeInt(u16, dup_buf[2..4], 40, .big);
+    const shared_off: u32 = 4 + 40 * 8;
+    for (0..40) |idx| {
+        const roff = 4 + idx * 8;
+        std.mem.writeInt(u16, dup_buf[roff..][0..2], 3, .big);
+        std.mem.writeInt(u16, dup_buf[roff + 2 ..][0..2], 1, .big);
+        std.mem.writeInt(u32, dup_buf[roff + 4 ..][0..4], shared_off, .big);
+    }
+    std.mem.writeInt(u16, dup_buf[shared_off..][0..2], 4, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 2 ..][0..2], 24, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 6 ..][0..2], 2, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 14 ..][0..2], 0xFFFF, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 18 ..][0..2], 0xFFFF, .big);
+    try validateCmapTable(&dup_buf);
+
+    var uniq_buf: [4 + 33 * 8 + 33 * 24]u8 = @splat(0);
+    std.mem.writeInt(u16, uniq_buf[2..4], 33, .big);
+    for (0..33) |idx| {
+        const roff = 4 + idx * 8;
+        const soff: u32 = @intCast(4 + 33 * 8 + idx * 24);
+        std.mem.writeInt(u16, uniq_buf[roff..][0..2], 3, .big);
+        std.mem.writeInt(u16, uniq_buf[roff + 2 ..][0..2], 1, .big);
+        std.mem.writeInt(u32, uniq_buf[roff + 4 ..][0..4], soff, .big);
+        std.mem.writeInt(u16, uniq_buf[soff..][0..2], 4, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 2 ..][0..2], 24, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 6 ..][0..2], 2, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 14 ..][0..2], 0xFFFF, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 18 ..][0..2], 0xFFFF, .big);
+    }
+    try std.testing.expectError(error.InvalidTableBounds, validateCmapTable(&uniq_buf));
 }
