@@ -465,12 +465,19 @@ fn readHMetrics(hmtx: []const u8, num_hmetrics: u16, gid: u16) ?struct { advance
     return .{ .advance = adv, .lsb = lsb };
 }
 
+const MAX_CMAP_UNIQUE_SUBTABLES: usize = 32;
+const MAX_CMAP_VALIDATE_ENTRIES: usize = 131_072;
+
 fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
     if (cmap.len < 4) return error.InvalidTableBounds;
     const num_tables = readU16Be(cmap, 2) orelse return error.InvalidTableBounds;
     if (num_tables == 0) return error.InvalidTableBounds;
     const records_end = 4 + @as(usize, num_tables) * 8;
     if (records_end > cmap.len) return error.InvalidTableBounds;
+
+    var seen_subs: [MAX_CMAP_UNIQUE_SUBTABLES]usize = undefined;
+    var seen_sub_count: usize = 0;
+    var total_entries: usize = 0;
 
     var i: usize = 0;
     while (i < num_tables) : (i += 1) {
@@ -481,12 +488,26 @@ fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
         if (sub_off >= cmap.len) return error.InvalidTableBounds;
         const is_unicode = (platform == 3 and (encoding == 1 or encoding == 10)) or platform == 0;
         if (!is_unicode) continue;
+        var already_seen = false;
+        for (seen_subs[0..seen_sub_count]) |prev_off| {
+            if (prev_off == sub_off) {
+                already_seen = true;
+                break;
+            }
+        }
+        if (already_seen) continue;
+        if (seen_sub_count >= MAX_CMAP_UNIQUE_SUBTABLES) return error.InvalidTableBounds;
+        seen_subs[seen_sub_count] = sub_off;
+        seen_sub_count += 1;
+
         const fmt = readU16Be(cmap, sub_off) orelse return error.InvalidTableBounds;
         if (fmt == 12) {
             const decl_len = readU32Be(cmap, sub_off + 4) orelse return error.InvalidTableBounds;
             if (decl_len < 16 or decl_len > cmap.len - sub_off) return error.InvalidTableBounds;
             const n_groups = readU32Be(cmap, sub_off + 12) orelse return error.InvalidTableBounds;
             if (@as(u64, 16) + @as(u64, n_groups) * 12 > decl_len) return error.InvalidTableBounds;
+            if (n_groups > MAX_CMAP_VALIDATE_ENTRIES - total_entries) return error.InvalidTableBounds;
+            total_entries += @intCast(n_groups);
             var gi: usize = 0;
             var prev_end_cp: u32 = 0;
             while (gi < @as(usize, n_groups)) : (gi += 1) {
@@ -505,6 +526,8 @@ fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
             const min_header_bytes: usize = 16 + @as(usize, seg_count_x2) * 4;
             if (min_header_bytes > decl_len) return error.InvalidTableBounds;
             const seg_count: usize = seg_count_x2 / 2;
+            if (seg_count > MAX_CMAP_VALIDATE_ENTRIES - total_entries) return error.InvalidTableBounds;
+            total_entries += seg_count;
             const end_off: usize = sub_off + 14;
             const start_off: usize = end_off + seg_count_x2 + 2;
             const delta_off: usize = start_off + seg_count_x2;
@@ -2238,4 +2261,38 @@ test "BandedFontCache validates R8 destination buffer bounds before writing" {
 
     // Valid bounded call succeeds.
     try cache.tryRasterizeCodepointR8WithOptions(null, 'A', 16, &sentinel_buf, 8, 0, 0, 8, 8, true, 0.0);
+}
+
+test "validateCmapTable deduplicates shared subtables and bounds unique subtable count" {
+    var dup_buf: [4 + 40 * 8 + 24]u8 = @splat(0);
+    std.mem.writeInt(u16, dup_buf[2..4], 40, .big);
+    const shared_off: u32 = 4 + 40 * 8;
+    for (0..40) |idx| {
+        const roff = 4 + idx * 8;
+        std.mem.writeInt(u16, dup_buf[roff..][0..2], 3, .big);
+        std.mem.writeInt(u16, dup_buf[roff + 2 ..][0..2], 1, .big);
+        std.mem.writeInt(u32, dup_buf[roff + 4 ..][0..4], shared_off, .big);
+    }
+    std.mem.writeInt(u16, dup_buf[shared_off..][0..2], 4, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 2 ..][0..2], 24, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 6 ..][0..2], 2, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 14 ..][0..2], 0xFFFF, .big);
+    std.mem.writeInt(u16, dup_buf[shared_off + 18 ..][0..2], 0xFFFF, .big);
+    try validateCmapTable(&dup_buf);
+
+    var uniq_buf: [4 + 33 * 8 + 33 * 24]u8 = @splat(0);
+    std.mem.writeInt(u16, uniq_buf[2..4], 33, .big);
+    for (0..33) |idx| {
+        const roff = 4 + idx * 8;
+        const soff: u32 = @intCast(4 + 33 * 8 + idx * 24);
+        std.mem.writeInt(u16, uniq_buf[roff..][0..2], 3, .big);
+        std.mem.writeInt(u16, uniq_buf[roff + 2 ..][0..2], 1, .big);
+        std.mem.writeInt(u32, uniq_buf[roff + 4 ..][0..4], soff, .big);
+        std.mem.writeInt(u16, uniq_buf[soff..][0..2], 4, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 2 ..][0..2], 24, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 6 ..][0..2], 2, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 14 ..][0..2], 0xFFFF, .big);
+        std.mem.writeInt(u16, uniq_buf[soff + 18 ..][0..2], 0xFFFF, .big);
+    }
+    try std.testing.expectError(error.InvalidTableBounds, validateCmapTable(&uniq_buf));
 }
