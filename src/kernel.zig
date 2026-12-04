@@ -35,11 +35,12 @@ pub const Kernel = struct {
     last_hit_node: ?u32 = null,
 
     pub fn initInPlace(self: *Kernel, width: u32, height: u32) void {
-        assert(width > 0 and height > 0);
+        const max_dim: u32 = @intFromFloat(layout.MAX_DIMENSION);
+        assert(width > 0 and height > 0 and width <= max_dim and height <= max_dim);
         self.arena.reset();
         self.instance_count = 0;
-        self.viewport_w = width;
-        self.viewport_h = height;
+        self.viewport_w = @min(width, max_dim);
+        self.viewport_h = @min(height, max_dim);
         self.scale_factor = 1.0;
         self.layout_dirty = true;
         self.frame_index = 0;
