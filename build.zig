@@ -509,12 +509,31 @@ pub fn build(b: *std.Build) void {
     win32_c_self_test.root_module.linkLibrary(lib);
     const run_win32_c_self_test = b.addRunArtifact(win32_c_self_test);
 
+    const ios_fb_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    ios_fb_test_mod.addIncludePath(b.path("include"));
+    ios_fb_test_mod.addIncludePath(b.path("hosts/ios"));
+    ios_fb_test_mod.addCSourceFile(.{
+        .file = b.path("hosts/ios/burin_ios_fb_test.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const ios_fb_test = b.addExecutable(.{
+        .name = "burin-ios-fb-test",
+        .root_module = ios_fb_test_mod,
+    });
+    ios_fb_test.root_module.linkLibrary(lib);
+    const run_ios_fb_test = b.addRunArtifact(ios_fb_test);
+
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
     if (!is_freestanding) {
         test_step.dependOn(&run_win32_c_self_test.step);
+        test_step.dependOn(&run_ios_fb_test.step);
     }
 
     // Pre-push audit step: runs full test suite (including EtchCompositor + EtchPumpServer chaos oracles)
@@ -626,6 +645,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_x86_lib.step);
     if (!is_freestanding) {
         audit_step.dependOn(&run_win32_c_self_test.step);
+        audit_step.dependOn(&run_ios_fb_test.step);
     }
     const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
     run_shader_parity_audit.setCwd(b.path("."));
