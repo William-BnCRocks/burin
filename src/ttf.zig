@@ -284,6 +284,13 @@ pub const TtfFace = struct {
         if (asc <= desc or num_hmetrics == 0 or num_hmetrics > num_glyphs) return error.InvalidMetrics;
         const min_hmtx_len: usize = @as(usize, num_hmetrics) * 4 + @as(usize, num_glyphs - num_hmetrics) * 2;
         if (hmtx.len < min_hmtx_len) return error.InvalidTableBounds;
+        const loca_entries: usize = @as(usize, num_glyphs) + 1;
+        const min_loca_len: usize = if (index_to_loc_fmt == 1) loca_entries * 4 else loca_entries * 2;
+        if (loca.len < min_loca_len) return error.InvalidTableBounds;
+        var check_gid: u16 = 0;
+        while (check_gid < num_glyphs) : (check_gid += 1) {
+            _ = glyphLocaSpan(loca, glyf.len, index_to_loc_fmt == 1, num_glyphs, check_gid) orelse return error.InvalidTableBounds;
+        }
         try validateCmapTable(cmap);
 
         // Parse into a fresh temporary workspace state before committing to `self` (atomic on error).
@@ -480,12 +487,44 @@ fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
             if (decl_len < 16 or decl_len > cmap.len - sub_off) return error.InvalidTableBounds;
             const n_groups = readU32Be(cmap, sub_off + 12) orelse return error.InvalidTableBounds;
             if (@as(u64, 16) + @as(u64, n_groups) * 12 > decl_len) return error.InvalidTableBounds;
+            var gi: usize = 0;
+            while (gi < @as(usize, n_groups)) : (gi += 1) {
+                const goff = sub_off + 16 + gi * 12;
+                const start_cp = readU32Be(cmap, goff) orelse return error.InvalidTableBounds;
+                const end_cp = readU32Be(cmap, goff + 4) orelse return error.InvalidTableBounds;
+                if (start_cp > end_cp) return error.InvalidTableBounds;
+            }
         } else if (fmt == 4) {
             const decl_len = readU16Be(cmap, sub_off + 2) orelse return error.InvalidTableBounds;
             if (decl_len < 14 or decl_len > cmap.len - sub_off) return error.InvalidTableBounds;
             const seg_count_x2 = readU16Be(cmap, sub_off + 6) orelse return error.InvalidTableBounds;
             if (seg_count_x2 < 2 or (seg_count_x2 & 1) != 0) return error.InvalidTableBounds;
-            if (16 + @as(usize, seg_count_x2) * 4 > decl_len) return error.InvalidTableBounds;
+            const min_header_bytes: usize = 16 + @as(usize, seg_count_x2) * 4;
+            if (min_header_bytes > decl_len) return error.InvalidTableBounds;
+            const seg_count: usize = seg_count_x2 / 2;
+            const end_off: usize = sub_off + 14;
+            const start_off: usize = end_off + seg_count_x2 + 2;
+            const delta_off: usize = start_off + seg_count_x2;
+            const range_off: usize = delta_off + seg_count_x2;
+            var si: usize = 0;
+            while (si < seg_count) : (si += 1) {
+                const end_code = readU16Be(cmap, end_off + si * 2) orelse return error.InvalidTableBounds;
+                const start_code = readU16Be(cmap, start_off + si * 2) orelse return error.InvalidTableBounds;
+                if (start_code > end_code) return error.InvalidTableBounds;
+                const id_range_pos = range_off + si * 2;
+                const id_range = readU16Be(cmap, id_range_pos) orelse return error.InvalidTableBounds;
+                if (id_range != 0) {
+                    const rel_range_pos = id_range_pos - sub_off;
+                    const first_idx_off = rel_range_pos + @as(usize, id_range);
+                    const span_bytes = (@as(usize, end_code - start_code) + 1) * 2;
+                    if (first_idx_off < min_header_bytes or
+                        first_idx_off > decl_len or
+                        span_bytes > decl_len - first_idx_off)
+                    {
+                        return error.InvalidTableBounds;
+                    }
+                }
+            }
         }
     }
 }
@@ -756,11 +795,7 @@ fn extractGlyphCurves(
             if (pos > g.len) return error.InvalidTableBounds;
 
             if (comp_gid >= num_glyphs) return error.InvalidTableBounds;
-            if (!args_are_xy) {
-                if ((flags & 0x0020) == 0) break; // MORE_COMPONENTS
-                if (comp_idx + 1 == MAX_COMPOUND_COMPONENTS) return error.GlyphComplexityExceeded;
-                continue;
-            }
+            if (!args_are_xy) return error.UnsupportedFormat;
             const off = try transformPointF2Dot14(arg1, arg2, mat, dx, dy);
             const m0 = @as(i64, try mulF2Dot14(c_mat[0], mat[0])) + @as(i64, try mulF2Dot14(c_mat[1], mat[2]));
             const m1 = @as(i64, try mulF2Dot14(c_mat[0], mat[1])) + @as(i64, try mulF2Dot14(c_mat[1], mat[3]));
@@ -2128,10 +2163,39 @@ test "TTF: 4-level composite leaf and point-matched compound components do not f
     try extractGlyphCurves(&loca, glyf[0..off], false, 6, 4, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
     try std.testing.expectEqual(@as(u32, 4), count);
 
-    // Point-matched component in gid 5 is skipped cleanly while the xy component still extracts.
+    // Point-matched component in gid 5 (!args_are_xy) fails closed with error.UnsupportedFormat so point-matched cycles cannot bypass depth/cycle checks.
     count = 0;
-    try extractGlyphCurves(&loca, glyf[0..off], false, 6, 5, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0);
-    try std.testing.expectEqual(@as(u32, 4), count);
+    try std.testing.expectError(
+        error.UnsupportedFormat,
+        extractGlyphCurves(&loca, glyf[0..off], false, 6, 5, 0, 0, .{ 16384, 0, 0, 16384 }, curves[0..MAX_FACE_CURVES], &count, &xmin, &ymin, &xmax, &ymax, 0),
+    );
+}
+
+test "TTF: loadFromSlice rejects malformed cmap format-4 idRangeOffset and truncated loca table" {
+    const gpa = std.testing.allocator;
+    const face = try gpa.create(TtfFace);
+    defer gpa.destroy(face);
+    face.reset();
+
+    var base_ttf: [512]u8 = undefined;
+    const ttf_len = buildSyntheticTestTtf(&base_ttf);
+
+    // 1. Out-of-bounds format-4 idRangeOffset (0xFFFF) must fail up front.
+    var bad_cmap = base_ttf;
+    const cmap_dir_off = 12 + 4 * 16;
+    const cmap_off = std.mem.readInt(u32, bad_cmap[cmap_dir_off + 8 ..][0..4], .big);
+    const sub_off = cmap_off + 12;
+    const range_off = sub_off + 14 + 6 + 2 + 6 + 6; // first segment idRangeOffset
+    std.mem.writeInt(u16, bad_cmap[range_off..][0..2], 0xFFFF, .big);
+    try std.testing.expectError(error.InvalidTableBounds, face.loadFromSlice(bad_cmap[0..ttf_len]));
+    try std.testing.expect(!face.loaded);
+
+    // 2. Truncated short loca table (4 bytes instead of (3 + 1) * 2 = 8 bytes) must fail up front.
+    var bad_loca = base_ttf;
+    const loca_dir_off = 12 + 6 * 16;
+    std.mem.writeInt(u32, bad_loca[loca_dir_off + 12 ..][0..4], 4, .big);
+    try std.testing.expectError(error.InvalidTableBounds, face.loadFromSlice(bad_loca[0..ttf_len]));
+    try std.testing.expect(!face.loaded);
 }
 
 test "BandedFontCache validates R8 destination buffer bounds before writing" {
