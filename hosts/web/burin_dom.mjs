@@ -144,7 +144,7 @@ export function decodePatchBuffer(bytes, limits = null) {
     if (limits && limits.throwOnError) {
       throw new BurinDomPatchError(
         "PATCH_OP_LIMIT_EXCEEDED",
-        `Patch operation count (${count}) exceeds limit (${lim.maxPatchOps}))`,
+        `Patch operation count (${count}) exceeds limit (${lim.maxPatchOps})`,
         { limit: lim.maxPatchOps, actual: count },
       );
     }
@@ -635,8 +635,21 @@ export class BurinDomHost {
         const did = Number(desc.getAttribute("data-node-id"));
         if (Number.isFinite(did) && did > 0) {
           if (keepSeenSet && keepSeenSet.has(did)) {
-            if (fallbackRoot && (desc.parent || desc.parentNode) === el) {
-              fallbackRoot.appendChild(desc);
+            if (fallbackRoot) {
+              let anc = desc.parent || desc.parentNode || null;
+              let hasKeptAncestor = false;
+              while (anc && anc !== el) {
+                const aidAttr = anc.getAttribute?.("data-node-id");
+                const aid = aidAttr ? Number(aidAttr) : 0;
+                if (Number.isFinite(aid) && aid > 0 && keepSeenSet.has(aid)) {
+                  hasKeptAncestor = true;
+                  break;
+                }
+                anc = anc.parent || anc.parentNode || null;
+              }
+              if (!hasKeptAncestor) {
+                fallbackRoot.appendChild(desc);
+              }
             }
             continue;
           }
@@ -856,6 +869,9 @@ export class BurinDomHost {
       } else if (meta && (meta.parentId === nodeId || !keepSet.has(meta.parentId))) {
         this._unlinkShadowChild(shadowChildren, meta.parentId, cur);
         meta.parentId = 0;
+        meta.surfaceId = 0;
+        meta.inExternalRoot = false;
+        this._updateShadowDescendants(cur, shadowNodes, shadowChildren, 0, false);
       }
     }
   }
@@ -907,9 +923,19 @@ export class BurinDomHost {
     const shadowChildren = new Map();
     for (const [id, el] of this.nodes.entries()) {
       const pEl = el.parent || el.parentNode || null;
-      const pidAttr = pEl?.getAttribute?.("data-node-id");
-      const pid = pidAttr ? Number(pidAttr) : 0;
-      const parentId = Number.isFinite(pid) && pid > 0 && this.nodes.has(pid) ? pid : 0;
+      let parentId = 0;
+      let anc = pEl;
+      let steps = 0;
+      while (anc && steps < 256) {
+        const pidAttr = anc.getAttribute?.("data-node-id");
+        const pid = pidAttr ? Number(pidAttr) : 0;
+        if (Number.isFinite(pid) && pid > 0 && this.nodes.has(pid)) {
+          parentId = pid;
+          break;
+        }
+        anc = anc.parent || anc.parentNode || null;
+        steps += 1;
+      }
       const inExternalRoot = this.externalRoots.some(
         (r) => r && (r === pEl || (typeof r.contains === "function" && r.contains(el))),
       );
@@ -979,8 +1005,14 @@ export class BurinDomHost {
             for (const sid of Array.from(shadowSurfaces)) {
               if (!shadowSeenSurfaces.has(sid)) {
                 for (const [id, meta] of Array.from(shadowNodes.entries())) {
-                  if (meta.surfaceId === sid && !shadowSeenNodes.has(id)) {
-                    this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
+                  if (meta.surfaceId === sid) {
+                    if (!shadowSeenNodes.has(id)) {
+                      this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
+                    } else if (meta.parentId === 0) {
+                      meta.surfaceId = 0;
+                      meta.inExternalRoot = false;
+                      this._updateShadowDescendants(id, shadowNodes, shadowChildren, 0, false);
+                    }
                   }
                 }
                 shadowSurfaces.delete(sid);
@@ -1002,7 +1034,7 @@ export class BurinDomHost {
         continue;
       }
 
-      if (shadowResyncActive) {
+      if (shadowResyncActive && p.op !== OP_REMOVE_NODE && p.op !== OP_REMOVE_SURFACE) {
         if (p.nodeId > 0 && shadowSeenNodes) {
           shadowSeenNodes.add(p.nodeId);
           if (shadowSeenNodes.size > lim.maxResyncTrackedIds) {
@@ -1213,7 +1245,7 @@ export class BurinDomHost {
         }
 
         if (existing) {
-          if (roleChanged && existing.role === 10) {
+          if (roleChanged) {
             shadowIslands.delete(p.nodeId);
           }
           if (roleChanged && this._isLeafRole(p.role)) {
@@ -1326,18 +1358,31 @@ export class BurinDomHost {
           };
         }
       } else if (p.op === OP_MOUNT_ISLAND) {
-        if (shadowNodes.has(p.nodeId) && !shadowIslands.has(p.nodeId)) {
-          if (shadowIslands.size + 1 > lim.maxRetainedIslands) {
+        const targetMeta = shadowNodes.get(p.nodeId);
+        if (targetMeta) {
+          if (targetMeta.role !== 10 && targetMeta.tagName !== "CANVAS") {
             return {
               ok: false,
               error: new BurinDomPatchError(
-                "ISLAND_LIMIT_EXCEEDED",
-                `Retained canvas island count (${shadowIslands.size + 1}) exceeds limit (${lim.maxRetainedIslands})`,
-                { patchIndex: i, nodeId: p.nodeId, limit: lim.maxRetainedIslands, actual: shadowIslands.size + 1 },
+                "INVALID_ROLE",
+                `OP_MOUNT_ISLAND requires a canvas island node, got role ${targetMeta.role} for node ${p.nodeId}`,
+                { patchIndex: i, nodeId: p.nodeId },
               ),
             };
           }
-          shadowIslands.add(p.nodeId);
+          if (!shadowIslands.has(p.nodeId)) {
+            if (shadowIslands.size + 1 > lim.maxRetainedIslands) {
+              return {
+                ok: false,
+                error: new BurinDomPatchError(
+                  "ISLAND_LIMIT_EXCEEDED",
+                  `Retained canvas island count (${shadowIslands.size + 1}) exceeds limit (${lim.maxRetainedIslands})`,
+                  { patchIndex: i, nodeId: p.nodeId, limit: lim.maxRetainedIslands, actual: shadowIslands.size + 1 },
+                ),
+              };
+            }
+            shadowIslands.add(p.nodeId);
+          }
         }
       }
     }
@@ -1436,7 +1481,7 @@ export class BurinDomHost {
       if (resynced && p.op !== OP_PUSH_ROUTE && p.op !== OP_REPLACE_ROUTE) {
         continue;
       }
-      if (this._resyncActive) {
+      if (this._resyncActive && p.op !== OP_REMOVE_NODE && p.op !== OP_REMOVE_SURFACE) {
         if (p.nodeId > 0 && this._resyncSeenNodes) this._resyncSeenNodes.add(p.nodeId);
         if (p.surfaceId > 0 && this._resyncSeenSurfaces) this._resyncSeenSurfaces.add(p.surfaceId);
       }
@@ -1490,7 +1535,11 @@ export class BurinDomHost {
             if (typeof parent.insertBefore === "function") parent.insertBefore(replacement, el);
             el.remove?.();
           }
-          if (((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0) && (replacement.parent || replacement.parentNode) !== targetParent) {
+          if (
+            ((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0) &&
+            (replacement.parent || replacement.parentNode) !== targetParent &&
+            !(typeof replacement.contains === "function" && replacement.contains(targetParent))
+          ) {
             targetParent.appendChild(replacement);
           }
           el = replacement;
@@ -1502,7 +1551,13 @@ export class BurinDomHost {
           this.nodes.set(nodeId, el);
         } else {
           this._configureElementForRole(el, nodeId, role);
-          if (!staysInExternalRoot && curParent && curParent !== targetParent && ((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0)) {
+          if (
+            !staysInExternalRoot &&
+            curParent &&
+            curParent !== targetParent &&
+            ((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0) &&
+            !(typeof el.contains === "function" && el.contains(targetParent))
+          ) {
             targetParent.appendChild(el);
           }
         }
@@ -1640,7 +1695,7 @@ export class BurinDomHost {
       }
       case OP_MOUNT_ISLAND: {
         const el = this.nodes.get(nodeId);
-        if (el) this._registerIsland(nodeId, el);
+        if (el && el.tagName === "CANVAS") this._registerIsland(nodeId, el);
         break;
       }
       case OP_RESYNC: {

@@ -517,11 +517,136 @@ function run() {
   assert.equal(host6.lastError?.code, "SURFACE_LIMIT_EXCEEDED");
   assert.equal(root6.querySelectorAll("[data-surface-id]").length, 1);
 
+  // 4j. Retained node promoted to main when its unseen parent or surface is swept at RESYNC_END
+  // updates shadow surfaceId=0 and inExternalRoot=false so follow-up OP_REMOVE_SURFACE does not falsely drop its count.
+  const root7 = document.createElement("div");
+  const main7 = document.createElement("main");
+  root7.appendChild(main7);
+  const host7 = new dom.BurinDomHost({
+    root: root7,
+    limits: { maxRetainedNodes: 1 },
+  });
+  assert.equal(
+    host7.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 700, parentId: 0, surfaceId: 7, text: "Parent700" },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 701, parentId: 700, surfaceId: 7, text: "Child701" },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END },
+      { op: dom.OP_REMOVE_SURFACE, surfaceId: 7 },
+    ])),
+    5,
+  );
+  assert.equal(host7.nodes.size, 1);
+  assert.equal(host7.nodes.has(701), true);
+  assert.equal(
+    host7.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 702, parentId: 0, surfaceId: 8, text: "Exceeds1" })),
+    0,
+  );
+  assert.equal(host7.lastError?.code, "NODE_LIMIT_EXCEEDED");
+
+  // 4k. Indexed element with data-burin-island-id releases shadow island membership on any roleChanged replacement.
+  const root8 = document.createElement("div");
+  const main8 = document.createElement("main");
+  const preIsland = document.createElement("div");
+  preIsland.setAttribute("data-node-id", "800");
+  preIsland.setAttribute("data-role", "container");
+  preIsland.setAttribute("data-burin-island-id", "800");
+  main8.appendChild(preIsland);
+  root8.appendChild(main8);
+  const host8 = new dom.BurinDomHost({
+    root: root8,
+    limits: { maxRetainedIslands: 1 },
+  });
+  assert.equal(host8.islands.has(800), true);
+  assert.equal(
+    host8.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 800, parentId: 0, text: "Btn800" },
+      { op: dom.OP_INSERT_NODE, role: 10, nodeId: 801, parentId: 0 },
+    ])),
+    2,
+  );
+  assert.equal(host8.islands.has(800), false);
+  assert.equal(host8.islands.has(801), true);
+
+  // 4l. Cycle validation detects ancestry through unmapped intermediate DOM wrappers, and _cleanupSubtree promotes seen descendants at any depth.
+  const root9 = document.createElement("div");
+  const main9 = document.createElement("main");
+  const anc9 = document.createElement("div");
+  anc9.setAttribute("data-node-id", "900");
+  anc9.setAttribute("data-role", "container");
+  const unmapped9 = document.createElement("div");
+  const desc9 = document.createElement("div");
+  desc9.setAttribute("data-node-id", "901");
+  desc9.setAttribute("data-role", "container");
+  unmapped9.appendChild(desc9);
+  anc9.appendChild(unmapped9);
+  main9.appendChild(anc9);
+  root9.appendChild(main9);
+  const host9 = new dom.BurinDomHost({ root: root9 });
+  assert.equal(
+    host9.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 900, parentId: 901, text: "CycleThroughUnmapped" })),
+    0,
+  );
+  assert.equal(host9.lastError?.code, "INVALID_PARENT_CYCLE");
+  // Resync dropping anc9 must promote desc9 (nested inside unmapped9) directly to main9.
+  assert.equal(
+    host9.applyPatchBuffer(concatPatches([
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN },
+      { op: dom.OP_SET_TEXT, nodeId: 901, text: "PromotedDeep" },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END },
+    ])),
+    3,
+  );
+  assert.equal(host9.nodes.has(900), false);
+  assert.equal(host9.nodes.get(901)?.parent, main9);
+
+  // 4m. OP_MOUNT_ISLAND rejects non-canvas nodes with INVALID_ROLE and leaves this.islands clean.
+  const root10 = document.createElement("div");
+  const main10 = document.createElement("main");
+  root10.appendChild(main10);
+  const host10 = new dom.BurinDomHost({ root: root10 });
+  assert.equal(
+    host10.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1000, parentId: 0, text: "PlainDiv" },
+      { op: dom.OP_MOUNT_ISLAND, nodeId: 1000 },
+    ])),
+    0,
+  );
+  assert.equal(host10.lastError?.code, "INVALID_ROLE");
+  assert.equal(host10.islands.size, 0);
+
+  // 4n. OP_REMOVE_NODE and OP_REMOVE_SURFACE during an active resync do not falsely count toward live-seen caps.
+  const root11 = document.createElement("div");
+  const main11 = document.createElement("main");
+  root11.appendChild(main11);
+  const host11 = new dom.BurinDomHost({
+    root: root11,
+    limits: { maxRetainedNodes: 1, maxRetainedSurfaces: 1 },
+  });
+  assert.equal(host11.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 1100, parentId: 0, surfaceId: 1, text: "Old" })), 1);
+  assert.equal(
+    host11.applyPatchBuffer(concatPatches([
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 2 },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1101, parentId: 0, surfaceId: 2, text: "New" },
+      { op: dom.OP_REMOVE_NODE, nodeId: 1100 },
+      { op: dom.OP_REMOVE_SURFACE, surfaceId: 1 },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END },
+    ])),
+    5,
+  );
+  assert.equal(host11.nodes.size, 1);
+  assert.equal(host11.nodes.has(1101), true);
+
   host2.destroy();
   host3.destroy();
   host4.destroy();
   host5.destroy();
   host6.destroy();
+  host7.destroy();
+  host8.destroy();
+  host9.destroy();
+  host10.destroy();
+  host11.destroy();
 
   console.log("web_dom_bounds: PASS (resource bounds + pre-flight DOM tree mutation validation + recovery)");
 }
