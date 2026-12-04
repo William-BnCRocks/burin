@@ -6,6 +6,52 @@ export declare const PATCH_FLAG_FOCUSED: number;
 export declare const PATCH_FLAG_RESYNC_BEGIN: number;
 export declare const PATCH_FLAG_RESYNC_END: number;
 export declare const PATCH_FLAG_TOGGLED: number;
+export declare const ETCH_STAGE_ROOT_ID = 0xFFFFFFFE;
+
+export type BurinDomPatchErrorCode =
+  | "PATCH_BUFFER_TOO_LARGE"
+  | "PATCH_OP_LIMIT_EXCEEDED"
+  | "NODE_LIMIT_EXCEEDED"
+  | "SURFACE_LIMIT_EXCEEDED"
+  | "ISLAND_LIMIT_EXCEEDED"
+  | "RESYNC_STATE_LIMIT_EXCEEDED"
+  | "INVALID_NODE_ID"
+  | "INVALID_ROLE"
+  | "INVALID_RECT"
+  | "INVALID_PARENT_SELF"
+  | "INVALID_PARENT_MISSING"
+  | "INVALID_PARENT_LEAF"
+  | "INVALID_PARENT_CYCLE"
+  | "TREE_DEPTH_EXCEEDED";
+
+export interface BurinDomPatchLimits {
+  maxPatchBytes?: number;
+  maxPatchOps?: number;
+  maxRetainedNodes?: number;
+  maxRetainedSurfaces?: number;
+  maxRetainedIslands?: number;
+  maxResyncTrackedIds?: number;
+  maxTreeDepth?: number;
+}
+
+export declare const DEFAULT_DOM_PATCH_LIMITS: Readonly<Required<BurinDomPatchLimits>>;
+
+export declare class BurinDomPatchError extends Error {
+  code: BurinDomPatchErrorCode;
+  patchIndex: number;
+  nodeId: number;
+  parentId: number;
+  surfaceId: number;
+  limit: number | null;
+  actual: number | null;
+  constructor(code: BurinDomPatchErrorCode, message: string, details?: Record<string, unknown>);
+}
+
+export interface BurinPatchValidationResult {
+  ok: boolean;
+  patches?: BurinDecodedPatch[];
+  error?: BurinDomPatchError;
+}
 
 export declare const OP_SET_TEXT = 1;
 export declare const OP_SET_CHECKED = 2;
@@ -125,20 +171,24 @@ export interface BurinDomHostCallbacks {
   ) => void;
   onUnmountIsland?: (nodeId: number) => void;
   onResync?: (event?: BurinResyncEvent) => void;
+  onPatchError?: (error: BurinDomPatchError) => void;
 }
 
 export interface BurinDomHostOptions {
   root: HTMLElement | DocumentFragment | Element;
   externalRoots?: Array<HTMLElement | DocumentFragment | Element>;
   callbacks?: BurinDomHostCallbacks;
+  limits?: BurinDomPatchLimits | null;
 }
 
 export interface BurinApplyPatchOptions {
   suppressRouteHistory?: boolean;
+  throwOnError?: boolean;
 }
 
 export declare function isSafeHref(url: string): boolean;
-export declare function decodePatchBuffer(bytes: Uint8Array): BurinDecodedPatch[];
+export declare function normalizeDomPatchLimits(overrides?: BurinDomPatchLimits | null): Readonly<Required<BurinDomPatchLimits>>;
+export declare function decodePatchBuffer(bytes: Uint8Array, limits?: (BurinDomPatchLimits & { throwOnError?: boolean }) | null): BurinDecodedPatch[];
 export declare function readWasmWebGL2Shaders(wasmExports?: BurinWasmShaderExports | null): BurinWebGL2Shaders;
 
 export declare class BurinWebGL2Island {
@@ -176,10 +226,13 @@ export declare class BurinDomHost {
   islands: Map<number, HTMLCanvasElement>;
   resizeObserver: ResizeObserver | null;
   focusedNodeId: number;
+  limits: Readonly<Required<BurinDomPatchLimits>>;
+  lastError: BurinDomPatchError | null;
 
   constructor(options: BurinDomHostOptions);
 
   reindex(): void;
+  validatePatchBuffer(bytes: Uint8Array): BurinPatchValidationResult;
   applyPatchBuffer(bytes: Uint8Array, opts?: BurinApplyPatchOptions): number;
   destroy(): void;
 }

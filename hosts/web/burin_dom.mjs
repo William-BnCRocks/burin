@@ -6,6 +6,49 @@ export const PATCH_FLAG_FOCUSED = 1 << 2;
 export const PATCH_FLAG_RESYNC_BEGIN = 1 << 3;
 export const PATCH_FLAG_RESYNC_END = 1 << 4;
 export const PATCH_FLAG_TOGGLED = 1 << 5;
+export const ETCH_STAGE_ROOT_ID = 0xFFFFFFFE;
+
+export const DEFAULT_DOM_PATCH_LIMITS = Object.freeze({
+  maxPatchBytes: 256 * 1024,
+  maxPatchOps: 2048,
+  maxRetainedNodes: 2048,
+  maxRetainedSurfaces: 64,
+  maxRetainedIslands: 16,
+  maxResyncTrackedIds: 4096,
+  maxTreeDepth: 64,
+});
+
+export class BurinDomPatchError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = "BurinDomPatchError";
+    this.code = code;
+    this.patchIndex = details.patchIndex ?? -1;
+    this.nodeId = details.nodeId ?? 0;
+    this.parentId = details.parentId ?? 0;
+    this.surfaceId = details.surfaceId ?? 0;
+    this.limit = details.limit ?? null;
+    this.actual = details.actual ?? null;
+  }
+}
+
+export function normalizeDomPatchLimits(overrides = {}) {
+  const src = overrides && typeof overrides === "object" ? overrides : {};
+  const pick = (key) => {
+    const val = src[key];
+    if (typeof val === "number" && Number.isInteger(val) && val > 0) return val;
+    return DEFAULT_DOM_PATCH_LIMITS[key];
+  };
+  return Object.freeze({
+    maxPatchBytes: pick("maxPatchBytes"),
+    maxPatchOps: pick("maxPatchOps"),
+    maxRetainedNodes: pick("maxRetainedNodes"),
+    maxRetainedSurfaces: pick("maxRetainedSurfaces"),
+    maxRetainedIslands: pick("maxRetainedIslands"),
+    maxResyncTrackedIds: pick("maxResyncTrackedIds"),
+    maxTreeDepth: pick("maxTreeDepth"),
+  });
+}
 
 export const OP_SET_TEXT = 1;
 export const OP_SET_CHECKED = 2;
@@ -80,13 +123,34 @@ function makeResyncPatch() {
   };
 }
 
-export function decodePatchBuffer(bytes) {
+export function decodePatchBuffer(bytes, limits = null) {
   if (!bytes || bytes.byteLength === 0) return [];
+  const lim = limits ? normalizeDomPatchLimits(limits) : DEFAULT_DOM_PATCH_LIMITS;
+  if (bytes.byteLength > lim.maxPatchBytes) {
+    if (limits && limits.throwOnError) {
+      throw new BurinDomPatchError(
+        "PATCH_BUFFER_TOO_LARGE",
+        `Patch buffer (${bytes.byteLength} bytes) exceeds limit (${lim.maxPatchBytes} bytes)`,
+        { limit: lim.maxPatchBytes, actual: bytes.byteLength },
+      );
+    }
+    return [makeResyncPatch()];
+  }
   if (bytes.byteLength % PATCH_SIZE !== 0) {
     return [makeResyncPatch()];
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const count = bytes.byteLength / PATCH_SIZE;
+  if (count > lim.maxPatchOps) {
+    if (limits && limits.throwOnError) {
+      throw new BurinDomPatchError(
+        "PATCH_OP_LIMIT_EXCEEDED",
+        `Patch operation count (${count}) exceeds limit (${lim.maxPatchOps})`,
+        { limit: lim.maxPatchOps, actual: count },
+      );
+    }
+    return [makeResyncPatch()];
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const out = [];
   for (let i = 0; i < count; i++) {
     const base = i * PATCH_SIZE;
@@ -359,10 +423,12 @@ export class BurinWebGL2Island {
 }
 
 export class BurinDomHost {
-  constructor({ root, externalRoots = [], callbacks = {} }) {
+  constructor({ root, externalRoots = [], callbacks = {}, limits = null }) {
     this.root = root;
     this.externalRoots = Array.isArray(externalRoots) ? externalRoots : [];
     this.callbacks = callbacks;
+    this.limits = normalizeDomPatchLimits(limits);
+    this.lastError = null;
     this.nodes = new Map();
     this.islands = new Map();
     this.resizeObserver = null;
@@ -569,8 +635,21 @@ export class BurinDomHost {
         const did = Number(desc.getAttribute("data-node-id"));
         if (Number.isFinite(did) && did > 0) {
           if (keepSeenSet && keepSeenSet.has(did)) {
-            if (fallbackRoot && (desc.parent || desc.parentNode) === el) {
-              fallbackRoot.appendChild(desc);
+            if (fallbackRoot) {
+              let anc = desc.parent || desc.parentNode || null;
+              let hasKeptAncestor = false;
+              while (anc && anc !== el) {
+                const aidAttr = anc.getAttribute?.("data-node-id");
+                const aid = aidAttr ? Number(aidAttr) : 0;
+                if (Number.isFinite(aid) && aid > 0) {
+                  hasKeptAncestor = keepSeenSet.has(aid);
+                  break;
+                }
+                anc = anc.parent || anc.parentNode || null;
+              }
+              if (!hasKeptAncestor) {
+                fallbackRoot.appendChild(desc);
+              }
             }
             continue;
           }
@@ -580,6 +659,7 @@ export class BurinDomHost {
             this.callbacks.onUnmountIsland?.(did);
           }
           this.nodes.delete(did);
+          desc.remove?.();
         }
       }
     }
@@ -700,8 +780,659 @@ export class BurinDomHost {
     return sec;
   }
 
+  _inferElementRole(el) {
+    if (!el) return 0;
+    const dataRole = el.getAttribute?.("data-role");
+    if (dataRole) {
+      for (const [k, v] of Object.entries(ROLE_NAME)) {
+        if (v === dataRole) return Number(k);
+      }
+    }
+    if (el.tagName === "INPUT") return 9;
+    if (el.tagName === "CANVAS" || el.hasAttribute?.("data-burin-island-id")) return 10;
+    if (el.tagName === "A") return 8;
+    if (el.tagName === "NAV") return 7;
+    if (el.tagName === "H2") return 6;
+    if (el.tagName === "SPAN") return 4;
+    if (el.tagName === "P") return 3;
+    if (el.tagName === "BUTTON") {
+      const ariaRole = el.getAttribute?.("role");
+      if (ariaRole === "switch") return 2;
+      if (ariaRole === "tab") return 12;
+      return 1;
+    }
+    if (el.getAttribute?.("role") === "tablist") return 11;
+    return 0;
+  }
+
+  _inferElementSurfaceId(el) {
+    let cur = el;
+    let steps = 0;
+    while (cur && steps < 128) {
+      const sidAttr = cur.getAttribute?.("data-surface-id");
+      if (sidAttr) {
+        const sid = Number(sidAttr);
+        if (Number.isFinite(sid) && sid > 0) return sid;
+      }
+      cur = cur.parent || cur.parentNode || null;
+      steps += 1;
+    }
+    return 0;
+  }
+
+  _isLeafRole(role) {
+    return role === 9 || role === 10;
+  }
+
+  _linkShadowChild(shadowChildren, parentId, childId) {
+    if (parentId > 0) {
+      let set = shadowChildren.get(parentId);
+      if (!set) {
+        set = new Set();
+        shadowChildren.set(parentId, set);
+      }
+      set.add(childId);
+    }
+  }
+
+  _unlinkShadowChild(shadowChildren, parentId, childId) {
+    if (parentId > 0) {
+      const set = shadowChildren.get(parentId);
+      if (set) {
+        set.delete(childId);
+        if (set.size === 0) shadowChildren.delete(parentId);
+      }
+    }
+  }
+
+  _removeShadowSubtree(nodeId, shadowNodes, shadowChildren, shadowIslands, keepSet = null, shadowSeenLiveNodes = null) {
+    const queue = [nodeId];
+    const visited = new Set();
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const children = shadowChildren.get(cur);
+      if (children) {
+        for (const cid of Array.from(children)) {
+          if (!visited.has(cid)) queue.push(cid);
+        }
+      }
+      const meta = shadowNodes.get(cur);
+      if (!keepSet || !keepSet.has(cur)) {
+        if (meta && meta.parentId > 0) {
+          this._unlinkShadowChild(shadowChildren, meta.parentId, cur);
+        }
+        shadowChildren.delete(cur);
+        shadowNodes.delete(cur);
+        shadowIslands.delete(cur);
+        shadowSeenLiveNodes?.delete(cur);
+      } else if (meta && (meta.parentId === nodeId || !keepSet.has(meta.parentId))) {
+        this._unlinkShadowChild(shadowChildren, meta.parentId, cur);
+        meta.parentId = 0;
+        meta.surfaceId = 0;
+        meta.inExternalRoot = false;
+        this._updateShadowDescendants(cur, shadowNodes, shadowChildren, 0, false);
+      }
+    }
+  }
+
+  _shadowSubtreeHeight(rootId, shadowChildren, maxDepth) {
+    let maxH = 0;
+    const stack = [[rootId, 0]];
+    const visited = new Set([rootId]);
+    while (stack.length > 0) {
+      const [cur, h] = stack.pop();
+      if (h > maxH) maxH = h;
+      if (h > maxDepth) return h;
+      const children = shadowChildren.get(cur);
+      if (children) {
+        for (const cid of children) {
+          if (!visited.has(cid)) {
+            visited.add(cid);
+            stack.push([cid, h + 1]);
+          }
+        }
+      }
+    }
+    return maxH;
+  }
+
+  _updateShadowDescendants(rootId, shadowNodes, shadowChildren, surfaceId, inExternalRoot) {
+    const stack = [rootId];
+    const visited = new Set([rootId]);
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      const children = shadowChildren.get(cur);
+      if (!children) continue;
+      for (const cid of children) {
+        if (visited.has(cid)) continue;
+        visited.add(cid);
+        const cMeta = shadowNodes.get(cid);
+        if (cMeta) {
+          cMeta.surfaceId = surfaceId;
+          cMeta.inExternalRoot = inExternalRoot;
+          stack.push(cid);
+        }
+      }
+    }
+  }
+
+  _validatePatches(patches) {
+    const lim = this.limits;
+    const shadowNodes = new Map();
+    const shadowChildren = new Map();
+    for (const [id, el] of this.nodes.entries()) {
+      const pEl = el.parent || el.parentNode || null;
+      let parentId = 0;
+      let anc = pEl;
+      let steps = 0;
+      while (anc && steps < 256) {
+        const pidAttr = anc.getAttribute?.("data-node-id");
+        const pid = pidAttr ? Number(pidAttr) : 0;
+        if (Number.isFinite(pid) && pid > 0 && this.nodes.has(pid)) {
+          parentId = pid;
+          break;
+        }
+        anc = anc.parent || anc.parentNode || null;
+        steps += 1;
+      }
+      const inExternalRoot = this.externalRoots.some(
+        (r) => r && (r === pEl || (typeof r.contains === "function" && r.contains(el))),
+      );
+      shadowNodes.set(id, {
+        parentId,
+        role: this._inferElementRole(el),
+        tagName: el.tagName,
+        dataRole: el.getAttribute?.("data-role") || null,
+        surfaceId: inExternalRoot ? 0 : this._inferElementSurfaceId(el),
+        inExternalRoot,
+      });
+      this._linkShadowChild(shadowChildren, parentId, id);
+    }
+    const shadowIslands = new Set(this.islands.keys());
+    const shadowSurfaces = new Set();
+    for (const sec of this._collectSurfaceSections()) {
+      const sid = Number(sec.getAttribute?.("data-surface-id"));
+      if (Number.isFinite(sid) && sid > 0) shadowSurfaces.add(sid);
+    }
+
+    let shadowResyncActive = this._resyncActive;
+    let shadowSeenNodes = this._resyncSeenNodes ? new Set(this._resyncSeenNodes) : null;
+    let shadowSeenSurfaces = this._resyncSeenSurfaces ? new Set(this._resyncSeenSurfaces) : null;
+    let shadowSeenLiveNodes = shadowSeenNodes
+      ? new Set(Array.from(shadowSeenNodes).filter((id) => shadowNodes.has(id)))
+      : null;
+    let shadowSeenLiveSurfaces = shadowSeenSurfaces
+      ? new Set(Array.from(shadowSeenSurfaces).filter((sid) => shadowSurfaces.has(sid)))
+      : null;
+    let resynced = false;
+
+    for (let i = 0; i < patches.length; i++) {
+      const p = patches[i];
+      if (p.op === OP_RESYNC) {
+        if ((p.flags & PATCH_FLAG_RESYNC_BEGIN) !== 0) {
+          shadowResyncActive = true;
+          shadowSeenNodes = new Set();
+          shadowSeenSurfaces = new Set();
+          shadowSeenLiveNodes = new Set();
+          shadowSeenLiveSurfaces = new Set();
+          resynced = false;
+          if (p.surfaceId > 0) {
+            shadowSeenSurfaces.add(p.surfaceId);
+            if (shadowSurfaces.has(p.surfaceId)) {
+              shadowSeenLiveSurfaces.add(p.surfaceId);
+              if (shadowSeenLiveSurfaces.size > lim.maxRetainedSurfaces) {
+                return {
+                  ok: false,
+                  error: new BurinDomPatchError(
+                    "SURFACE_LIMIT_EXCEEDED",
+                    `Retained surface count (${shadowSeenLiveSurfaces.size}) exceeds limit (${lim.maxRetainedSurfaces})`,
+                    { patchIndex: i, surfaceId: p.surfaceId, limit: lim.maxRetainedSurfaces, actual: shadowSeenLiveSurfaces.size },
+                  ),
+                };
+              }
+            }
+          }
+          continue;
+        }
+        if ((p.flags & PATCH_FLAG_RESYNC_END) !== 0) {
+          if (shadowResyncActive) {
+            for (const id of Array.from(shadowNodes.keys())) {
+              if (!shadowSeenNodes.has(id) && shadowNodes.has(id)) {
+                this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
+              }
+            }
+            for (const sid of Array.from(shadowSurfaces)) {
+              if (!shadowSeenSurfaces.has(sid)) {
+                for (const [id, meta] of Array.from(shadowNodes.entries())) {
+                  if (meta.surfaceId === sid) {
+                    if (!shadowSeenNodes.has(id)) {
+                      this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, shadowSeenNodes, shadowSeenLiveNodes);
+                    } else if (meta.parentId === 0) {
+                      meta.surfaceId = 0;
+                      meta.inExternalRoot = false;
+                      this._updateShadowDescendants(id, shadowNodes, shadowChildren, 0, false);
+                    }
+                  }
+                }
+                shadowSurfaces.delete(sid);
+              }
+            }
+            shadowResyncActive = false;
+            shadowSeenNodes = null;
+            shadowSeenSurfaces = null;
+            shadowSeenLiveNodes = null;
+            shadowSeenLiveSurfaces = null;
+          }
+          continue;
+        }
+        resynced = true;
+        continue;
+      }
+
+      if (resynced && p.op !== OP_PUSH_ROUTE && p.op !== OP_REPLACE_ROUTE) {
+        continue;
+      }
+
+      if (shadowResyncActive && p.op !== OP_REMOVE_NODE && p.op !== OP_REMOVE_SURFACE) {
+        if (p.nodeId > 0 && shadowSeenNodes) {
+          shadowSeenNodes.add(p.nodeId);
+          if (shadowSeenNodes.size > lim.maxResyncTrackedIds) {
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "RESYNC_STATE_LIMIT_EXCEEDED",
+                `Resync tracked node count (${shadowSeenNodes.size}) exceeds limit (${lim.maxResyncTrackedIds})`,
+                { patchIndex: i, nodeId: p.nodeId, limit: lim.maxResyncTrackedIds, actual: shadowSeenNodes.size },
+              ),
+            };
+          }
+          if (shadowNodes.has(p.nodeId) && shadowSeenLiveNodes) {
+            shadowSeenLiveNodes.add(p.nodeId);
+            if (p.op !== OP_INSERT_NODE && shadowSeenLiveNodes.size > lim.maxRetainedNodes) {
+              return {
+                ok: false,
+                error: new BurinDomPatchError(
+                  "NODE_LIMIT_EXCEEDED",
+                  `Retained DOM node count (${shadowSeenLiveNodes.size}) exceeds limit (${lim.maxRetainedNodes})`,
+                  { patchIndex: i, nodeId: p.nodeId, limit: lim.maxRetainedNodes, actual: shadowSeenLiveNodes.size },
+                ),
+              };
+            }
+          }
+        }
+        if (p.surfaceId > 0 && shadowSeenSurfaces) {
+          shadowSeenSurfaces.add(p.surfaceId);
+          if (shadowSeenSurfaces.size > lim.maxResyncTrackedIds) {
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "RESYNC_STATE_LIMIT_EXCEEDED",
+                `Resync tracked surface count (${shadowSeenSurfaces.size}) exceeds limit (${lim.maxResyncTrackedIds})`,
+                { patchIndex: i, surfaceId: p.surfaceId, limit: lim.maxResyncTrackedIds, actual: shadowSeenSurfaces.size },
+              ),
+            };
+          }
+          if (shadowSurfaces.has(p.surfaceId) && shadowSeenLiveSurfaces) {
+            shadowSeenLiveSurfaces.add(p.surfaceId);
+            if (shadowSeenLiveSurfaces.size > lim.maxRetainedSurfaces) {
+              return {
+                ok: false,
+                error: new BurinDomPatchError(
+                  "SURFACE_LIMIT_EXCEEDED",
+                  `Retained surface count (${shadowSeenLiveSurfaces.size}) exceeds limit (${lim.maxRetainedSurfaces})`,
+                  { patchIndex: i, nodeId: p.nodeId, surfaceId: p.surfaceId, limit: lim.maxRetainedSurfaces, actual: shadowSeenLiveSurfaces.size },
+                ),
+              };
+            }
+          }
+        }
+      }
+
+      if (p.op === OP_INSERT_NODE) {
+        if (!(p.nodeId > 0)) {
+          return {
+            ok: false,
+            error: new BurinDomPatchError(
+              "INVALID_NODE_ID",
+              `OP_INSERT_NODE requires positive nodeId, got ${p.nodeId}`,
+              { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, surfaceId: p.surfaceId },
+            ),
+          };
+        }
+        if (!Object.prototype.hasOwnProperty.call(ROLE_TAG, p.role)) {
+          return {
+            ok: false,
+            error: new BurinDomPatchError(
+              "INVALID_ROLE",
+              `OP_INSERT_NODE has unsupported role ${p.role}`,
+              { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, surfaceId: p.surfaceId },
+            ),
+          };
+        }
+        if (
+          !Array.isArray(p.rect) ||
+          p.rect.length !== 4 ||
+          !Number.isFinite(p.rect[0]) ||
+          !Number.isFinite(p.rect[1]) ||
+          !Number.isFinite(p.rect[2]) ||
+          !Number.isFinite(p.rect[3]) ||
+          p.rect[2] < 0 ||
+          p.rect[3] < 0
+        ) {
+          return {
+            ok: false,
+            error: new BurinDomPatchError(
+              "INVALID_RECT",
+              `OP_INSERT_NODE has invalid rect geometry for node ${p.nodeId}`,
+              { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, surfaceId: p.surfaceId },
+            ),
+          };
+        }
+        if (p.parentId === p.nodeId) {
+          return {
+            ok: false,
+            error: new BurinDomPatchError(
+              "INVALID_PARENT_SELF",
+              `OP_INSERT_NODE cannot parent node ${p.nodeId} to itself`,
+              { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, surfaceId: p.surfaceId },
+            ),
+          };
+        }
+
+        let effectiveParentId = 0;
+        if (p.parentId > 0 && p.parentId !== ETCH_STAGE_ROOT_ID) {
+          const parentMeta = shadowNodes.get(p.parentId);
+          if (!parentMeta) {
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "INVALID_PARENT_MISSING",
+                `OP_INSERT_NODE references missing parent ${p.parentId} for node ${p.nodeId}`,
+                { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, surfaceId: p.surfaceId },
+              ),
+            };
+          }
+          if (this._isLeafRole(parentMeta.role)) {
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "INVALID_PARENT_LEAF",
+                `OP_INSERT_NODE cannot attach child ${p.nodeId} to leaf node ${p.parentId} (role=${parentMeta.role})`,
+                { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, surfaceId: p.surfaceId },
+              ),
+            };
+          }
+          // Walk ancestors to detect cycles and enforce maxTreeDepth.
+          let anc = p.parentId;
+          let depth = 1;
+          const seenAnc = new Set();
+          while (anc > 0) {
+            if (anc === p.nodeId) {
+              return {
+                ok: false,
+                error: new BurinDomPatchError(
+                  "INVALID_PARENT_CYCLE",
+                  `OP_INSERT_NODE would create ancestor cycle parenting ${p.nodeId} under ${p.parentId}`,
+                  { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, surfaceId: p.surfaceId },
+                ),
+              };
+            }
+            if (seenAnc.has(anc)) break;
+            seenAnc.add(anc);
+            const ancMeta = shadowNodes.get(anc);
+            if (!ancMeta) break;
+            anc = ancMeta.parentId;
+            if (anc > 0) depth += 1;
+            if (depth > lim.maxTreeDepth) {
+              return {
+                ok: false,
+                error: new BurinDomPatchError(
+                  "TREE_DEPTH_EXCEEDED",
+                  `DOM tree depth (${depth}) exceeds limit (${lim.maxTreeDepth})`,
+                  { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, limit: lim.maxTreeDepth, actual: depth },
+                ),
+              };
+            }
+          }
+          const subH = shadowNodes.has(p.nodeId) && !this._isLeafRole(p.role)
+            ? this._shadowSubtreeHeight(p.nodeId, shadowChildren, lim.maxTreeDepth)
+            : 0;
+          if (depth + subH > lim.maxTreeDepth) {
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "TREE_DEPTH_EXCEEDED",
+                `DOM tree depth (${depth + subH}) exceeds limit (${lim.maxTreeDepth})`,
+                { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, limit: lim.maxTreeDepth, actual: depth + subH },
+              ),
+            };
+          }
+          effectiveParentId = p.parentId;
+        }
+
+        const existing = shadowNodes.get(p.nodeId);
+        const desiredTag = (ROLE_TAG[p.role] || "div").toUpperCase();
+        const desiredDataRole = ROLE_NAME[p.role] || null;
+        const roleChanged = Boolean(
+          existing && (existing.tagName !== desiredTag || existing.dataRole !== desiredDataRole),
+        );
+        const staysInExternalRoot = Boolean(existing && !roleChanged && existing.inExternalRoot);
+        const finalParentId = staysInExternalRoot ? existing.parentId : effectiveParentId;
+
+        if (!staysInExternalRoot && effectiveParentId === 0 && p.surfaceId > 0) {
+          const isNewSurface = !shadowSurfaces.has(p.surfaceId);
+          const maxSurfInFlight = shadowResyncActive ? lim.maxRetainedSurfaces * 2 : lim.maxRetainedSurfaces;
+          const nextSeenLiveSurfaces =
+            shadowResyncActive && shadowSeenLiveSurfaces
+              ? (shadowSeenLiveSurfaces.has(p.surfaceId) ? shadowSeenLiveSurfaces.size : shadowSeenLiveSurfaces.size + 1)
+              : 0;
+          const resyncSurfExceeded = shadowResyncActive && nextSeenLiveSurfaces > lim.maxRetainedSurfaces;
+          const nextTotalSurfaces = isNewSurface ? shadowSurfaces.size + 1 : shadowSurfaces.size;
+          if (resyncSurfExceeded || nextTotalSurfaces > maxSurfInFlight) {
+            const actualCount = resyncSurfExceeded ? nextSeenLiveSurfaces : nextTotalSurfaces;
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "SURFACE_LIMIT_EXCEEDED",
+                `Retained surface count (${actualCount}) exceeds limit (${lim.maxRetainedSurfaces})`,
+                { patchIndex: i, nodeId: p.nodeId, surfaceId: p.surfaceId, limit: lim.maxRetainedSurfaces, actual: actualCount },
+              ),
+            };
+          }
+          if (isNewSurface) shadowSurfaces.add(p.surfaceId);
+          if (shadowResyncActive && shadowSeenLiveSurfaces) shadowSeenLiveSurfaces.add(p.surfaceId);
+        }
+
+        if (existing) {
+          if (roleChanged) {
+            shadowIslands.delete(p.nodeId);
+          }
+          if (roleChanged && this._isLeafRole(p.role)) {
+            const children = shadowChildren.get(p.nodeId);
+            if (children) {
+              for (const cid of Array.from(children)) {
+                this._removeShadowSubtree(cid, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
+              }
+            }
+          }
+        }
+
+        const maxNodesInFlight = shadowResyncActive ? lim.maxRetainedNodes * 2 : lim.maxRetainedNodes;
+        const nextTotalNodes = existing ? shadowNodes.size : shadowNodes.size + 1;
+        const nextSeenLiveNodes =
+          shadowResyncActive && shadowSeenLiveNodes
+            ? (shadowSeenLiveNodes.has(p.nodeId) ? shadowSeenLiveNodes.size : shadowSeenLiveNodes.size + 1)
+            : 0;
+        const resyncNodesExceeded = shadowResyncActive && nextSeenLiveNodes > lim.maxRetainedNodes;
+        if (resyncNodesExceeded || nextTotalNodes > maxNodesInFlight) {
+          const actualCount = resyncNodesExceeded ? nextSeenLiveNodes : nextTotalNodes;
+          return {
+            ok: false,
+            error: new BurinDomPatchError(
+              "NODE_LIMIT_EXCEEDED",
+              `Retained DOM node count (${actualCount}) exceeds limit (${lim.maxRetainedNodes})`,
+              { patchIndex: i, nodeId: p.nodeId, parentId: p.parentId, limit: lim.maxRetainedNodes, actual: actualCount },
+            ),
+          };
+        }
+
+        if (p.role === 10 && !shadowIslands.has(p.nodeId)) {
+          if (shadowIslands.size + 1 > lim.maxRetainedIslands) {
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "ISLAND_LIMIT_EXCEEDED",
+                `Retained canvas island count (${shadowIslands.size + 1}) exceeds limit (${lim.maxRetainedIslands})`,
+                { patchIndex: i, nodeId: p.nodeId, limit: lim.maxRetainedIslands, actual: shadowIslands.size + 1 },
+              ),
+            };
+          }
+          shadowIslands.add(p.nodeId);
+        }
+
+        const resolvedInExternalRoot = staysInExternalRoot
+          ? true
+          : (finalParentId > 0 ? Boolean(shadowNodes.get(finalParentId)?.inExternalRoot) : false);
+        const resolvedSurfaceId = resolvedInExternalRoot
+          ? 0
+          : (finalParentId > 0
+            ? (shadowNodes.get(finalParentId)?.surfaceId || 0)
+            : (p.surfaceId > 0 ? p.surfaceId : 0));
+
+        if (existing && existing.parentId !== finalParentId) {
+          this._unlinkShadowChild(shadowChildren, existing.parentId, p.nodeId);
+        }
+        if (!existing || existing.parentId !== finalParentId) {
+          this._linkShadowChild(shadowChildren, finalParentId, p.nodeId);
+        }
+        shadowNodes.set(p.nodeId, {
+          parentId: finalParentId,
+          role: p.role,
+          tagName: desiredTag,
+          dataRole: desiredDataRole,
+          surfaceId: resolvedSurfaceId,
+          inExternalRoot: resolvedInExternalRoot,
+        });
+        if (shadowResyncActive && shadowSeenLiveNodes) {
+          shadowSeenLiveNodes.add(p.nodeId);
+        }
+        if (existing && (existing.surfaceId !== resolvedSurfaceId || existing.inExternalRoot !== resolvedInExternalRoot)) {
+          this._updateShadowDescendants(p.nodeId, shadowNodes, shadowChildren, resolvedSurfaceId, resolvedInExternalRoot);
+        }
+      } else if (p.op === OP_REMOVE_NODE) {
+        if (shadowNodes.has(p.nodeId)) {
+          this._removeShadowSubtree(p.nodeId, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
+        }
+      } else if (p.op === OP_REMOVE_SURFACE) {
+        if (p.surfaceId > 0) {
+          for (const [id, meta] of Array.from(shadowNodes.entries())) {
+            if (meta.surfaceId === p.surfaceId && !meta.inExternalRoot) {
+              this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
+            }
+          }
+          shadowSurfaces.delete(p.surfaceId);
+          shadowSeenLiveSurfaces?.delete(p.surfaceId);
+        }
+        if (p.nodeId > 0 && shadowNodes.has(p.nodeId)) {
+          this._removeShadowSubtree(p.nodeId, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
+        }
+      } else if (p.op === OP_SET_RECT) {
+        if (
+          !Array.isArray(p.rect) ||
+          p.rect.length !== 4 ||
+          !Number.isFinite(p.rect[0]) ||
+          !Number.isFinite(p.rect[1]) ||
+          !Number.isFinite(p.rect[2]) ||
+          !Number.isFinite(p.rect[3]) ||
+          p.rect[2] < 0 ||
+          p.rect[3] < 0
+        ) {
+          return {
+            ok: false,
+            error: new BurinDomPatchError(
+              "INVALID_RECT",
+              `OP_SET_RECT has invalid rect geometry for node ${p.nodeId}`,
+              { patchIndex: i, nodeId: p.nodeId },
+            ),
+          };
+        }
+      } else if (p.op === OP_MOUNT_ISLAND) {
+        const targetMeta = shadowNodes.get(p.nodeId);
+        if (targetMeta) {
+          if (targetMeta.tagName !== "CANVAS") {
+            return {
+              ok: false,
+              error: new BurinDomPatchError(
+                "INVALID_ROLE",
+                `OP_MOUNT_ISLAND requires a canvas island node, got role ${targetMeta.role} for node ${p.nodeId}`,
+                { patchIndex: i, nodeId: p.nodeId },
+              ),
+            };
+          }
+          if (!shadowIslands.has(p.nodeId)) {
+            if (shadowIslands.size + 1 > lim.maxRetainedIslands) {
+              return {
+                ok: false,
+                error: new BurinDomPatchError(
+                  "ISLAND_LIMIT_EXCEEDED",
+                  `Retained canvas island count (${shadowIslands.size + 1}) exceeds limit (${lim.maxRetainedIslands})`,
+                  { patchIndex: i, nodeId: p.nodeId, limit: lim.maxRetainedIslands, actual: shadowIslands.size + 1 },
+                ),
+              };
+            }
+            shadowIslands.add(p.nodeId);
+          }
+        }
+      }
+    }
+
+    return { ok: true, patches };
+  }
+
+  validatePatchBuffer(bytes) {
+    if (!bytes || bytes.byteLength === 0) return { ok: true, patches: [] };
+    if (bytes.byteLength > this.limits.maxPatchBytes) {
+      return {
+        ok: false,
+        error: new BurinDomPatchError(
+          "PATCH_BUFFER_TOO_LARGE",
+          `Patch buffer (${bytes.byteLength} bytes) exceeds limit (${this.limits.maxPatchBytes} bytes)`,
+          { limit: this.limits.maxPatchBytes, actual: bytes.byteLength },
+        ),
+      };
+    }
+    if (bytes.byteLength % PATCH_SIZE === 0) {
+      const count = bytes.byteLength / PATCH_SIZE;
+      if (count > this.limits.maxPatchOps) {
+        return {
+          ok: false,
+          error: new BurinDomPatchError(
+            "PATCH_OP_LIMIT_EXCEEDED",
+            `Patch operation count (${count}) exceeds limit (${this.limits.maxPatchOps})`,
+            { limit: this.limits.maxPatchOps, actual: count },
+          ),
+        };
+      }
+    }
+    const patches = decodePatchBuffer(bytes, this.limits);
+    return this._validatePatches(patches);
+  }
+
   applyPatchBuffer(bytes, opts = {}) {
-    const patches = decodePatchBuffer(bytes);
+    this.lastError = null;
+    if (!bytes || bytes.byteLength === 0) return 0;
+    const validation = this.validatePatchBuffer(bytes);
+    if (!validation.ok) {
+      this.lastError = validation.error;
+      this.callbacks.onPatchError?.(validation.error);
+      if (opts && opts.throwOnError) {
+        throw validation.error;
+      }
+      return 0;
+    }
+    const patches = validation.patches;
     let applied = 0;
     let resynced = false;
     for (const p of patches) {
@@ -751,7 +1482,7 @@ export class BurinDomHost {
       if (resynced && p.op !== OP_PUSH_ROUTE && p.op !== OP_REPLACE_ROUTE) {
         continue;
       }
-      if (this._resyncActive) {
+      if (this._resyncActive && p.op !== OP_REMOVE_NODE && p.op !== OP_REMOVE_SURFACE) {
         if (p.nodeId > 0 && this._resyncSeenNodes) this._resyncSeenNodes.add(p.nodeId);
         if (p.surfaceId > 0 && this._resyncSeenSurfaces) this._resyncSeenSurfaces.add(p.surfaceId);
       }
@@ -764,13 +1495,22 @@ export class BurinDomHost {
     switch (op) {
       case OP_INSERT_NODE: {
         let el = this.nodes.get(nodeId);
-        const targetParent =
-          (parentId > 0 ? this.nodes.get(parentId) : null) ||
-          (surfaceId > 0 ? this._findOrCreateSurfaceSection(surfaceId, parentId === 0 ? nodeId : 0) : null) ||
-          (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
-          this.root;
+        const effectiveParentId = parentId === ETCH_STAGE_ROOT_ID ? 0 : parentId;
         const desiredTag = (ROLE_TAG[role] || "div").toUpperCase();
-        if (el && (el.tagName !== desiredTag || el.getAttribute("data-role") !== (ROLE_NAME[role] || null))) {
+        const roleChanged = Boolean(el && (el.tagName !== desiredTag || el.getAttribute("data-role") !== (ROLE_NAME[role] || null)));
+        const curParent = el ? (el.parent || el.parentNode) : null;
+        const inExternalRoot = Boolean(
+          el &&
+          this.externalRoots.some((r) => r && (r === curParent || (typeof r.contains === "function" && r.contains(el)))),
+        );
+        const staysInExternalRoot = Boolean(el && !roleChanged && inExternalRoot);
+        const targetParent = staysInExternalRoot
+          ? curParent
+          : ((effectiveParentId > 0 ? this.nodes.get(effectiveParentId) : null) ||
+            (surfaceId > 0 ? this._findOrCreateSurfaceSection(surfaceId, effectiveParentId === 0 ? nodeId : 0) : null) ||
+            (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
+            this.root);
+        if (el && roleChanged) {
           if (this.islands.has(nodeId)) {
             this.resizeObserver?.unobserve(el);
             this.islands.delete(nodeId);
@@ -785,18 +1525,23 @@ export class BurinDomHost {
             }
           } else {
             for (const child of prevChildren) {
-              const cid = Number(child?.getAttribute?.("data-node-id"));
-              if (Number.isFinite(cid) && cid > 0) this._cleanupSubtree(cid, child);
+              if (!child || child.nodeType !== 1) continue;
+              const cid = Number(child.getAttribute?.("data-node-id"));
+              this._cleanupSubtree(Number.isFinite(cid) && cid > 0 ? cid : 0, child);
             }
           }
-          const parent = el.parent || el.parentNode || targetParent;
+          const parent = curParent || targetParent;
           if (typeof el.replaceWith === "function") {
             el.replaceWith(replacement);
           } else if (parent) {
             if (typeof parent.insertBefore === "function") parent.insertBefore(replacement, el);
             el.remove?.();
           }
-          if (((parentId > 0 && this.nodes.has(parentId)) || parentId === 0) && (replacement.parent || replacement.parentNode) !== targetParent) {
+          if (
+            ((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0) &&
+            (replacement.parent || replacement.parentNode) !== targetParent &&
+            !(typeof replacement.contains === "function" && replacement.contains(targetParent))
+          ) {
             targetParent.appendChild(replacement);
           }
           el = replacement;
@@ -808,11 +1553,13 @@ export class BurinDomHost {
           this.nodes.set(nodeId, el);
         } else {
           this._configureElementForRole(el, nodeId, role);
-          const curParent = el.parent || el.parentNode;
-          const inExternalRoot = this.externalRoots.some(
-            (r) => r && (r === curParent || (typeof r.contains === "function" && r.contains(el)))
-          );
-          if (!inExternalRoot && curParent && curParent !== targetParent && ((parentId > 0 && this.nodes.has(parentId)) || parentId === 0)) {
+          if (
+            !staysInExternalRoot &&
+            curParent &&
+            curParent !== targetParent &&
+            ((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0) &&
+            !(typeof el.contains === "function" && el.contains(targetParent))
+          ) {
             targetParent.appendChild(el);
           }
         }
@@ -950,7 +1697,7 @@ export class BurinDomHost {
       }
       case OP_MOUNT_ISLAND: {
         const el = this.nodes.get(nodeId);
-        if (el) this._registerIsland(nodeId, el);
+        if (el && el.tagName === "CANVAS") this._registerIsland(nodeId, el);
         break;
       }
       case OP_RESYNC: {
