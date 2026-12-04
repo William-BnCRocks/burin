@@ -155,7 +155,7 @@ function makeMockPort() {
       if (type === "message") listeners.add(fn);
     },
     removeEventListener(type, fn) {
-      listeners.get(type)?.delete(fn);
+      if (type === "message") listeners.delete(fn);
     },
   };
 }
@@ -292,6 +292,7 @@ async function runSeed(seed, steps) {
           usesWebGL2: true,
           allowedAssets: allowed,
           enforceSuspendAck: rng() < 0.5,
+          releaseContextOnSuspend: rng() < 0.5,
         });
         break;
       }
@@ -300,7 +301,7 @@ async function runSeed(seed, steps) {
         break;
       }
       case 4: {
-        host.suspendSurface(sid, { releaseContext: rng() < 0.5, reason: "adversary" });
+        host.suspendSurface(sid, "adversary");
         break;
       }
       case 5: {
@@ -384,6 +385,15 @@ async function runSeed(seed, steps) {
   assert.equal(host.leases.size, 0, "host.destroy() must revoke all leases");
   assert.equal(host.assets.size, 0, "host.destroy() must clear all assets");
   assert.equal(host.totalAssetBytes, 0, "host.destroy() must zero totalAssetBytes");
+}
+
+// Verify same-seed PRNG determinism for reproducible debugging.
+{
+  const a = makePrng(0xb0120001);
+  const b = makePrng(0xb0120001);
+  for (let i = 0; i < 16; i++) {
+    assert.equal(a(), b(), `makePrng determinism mismatch at step ${i}`);
+  }
 }
 
 const seeds = [0xb0120001, 0xb0120002, 0xb0120003, 0xb0120004];
