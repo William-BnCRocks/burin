@@ -147,7 +147,7 @@ export interface BurinWebGL2SuspendOptions {
 
 export declare class BurinWebGL2Island {
   canvas: HTMLCanvasElement;
-  gl: WebGL2RenderingContext;
+  gl: WebGL2RenderingContext | null;
   vertexGlsl: string;
   fragmentGlsl: string;
   premultipliedFragmentOutput: boolean;
