@@ -100,7 +100,14 @@ function makeFakeDom() {
     }
     addEventListener() {}
     removeEventListener() {}
-    contains() { return true; }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parent || null;
+      }
+      return false;
+    }
   }
 
   const root = new FakeNode(1, "div");
@@ -312,8 +319,130 @@ function run() {
   assert.equal(host.lastError, null);
   assert.equal(host.nodes.get(100).textContent.startsWith("RecoveredRoot"), true);
   assert.ok(errors.length >= 10);
-
   host.destroy();
+
+  // 4. Regression tests for stage-root reparenting, subtree surface migration, external roots, and resync seen-cap checks.
+  const root2 = document.createElement("div");
+  const main2 = document.createElement("main");
+  const extRoot = document.createElement("div");
+  root2.appendChild(main2);
+  const host2 = new dom.BurinDomHost({
+    root: root2,
+    externalRoots: [extRoot],
+    limits: {
+      maxRetainedNodes: 4,
+      maxRetainedSurfaces: 2,
+      maxTreeDepth: 4,
+    },
+  });
+
+  // 4a. ETCH_STAGE_ROOT_ID (0xffffffff) reparenting detaches child B from parent A to root, so A can be parented under B.
+  assert.equal(
+    host2.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1, parentId: 0, surfaceId: 1, text: "A" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 1, surfaceId: 1, text: "B" },
+    ])),
+    2,
+  );
+  assert.equal(host2.nodes.get(2).parent, host2.nodes.get(1));
+  assert.equal(
+    host2.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: dom.ETCH_STAGE_ROOT_ID, surfaceId: 1, text: "BRoot" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1, parentId: 2, surfaceId: 1, text: "AUnderB" },
+    ])),
+    2,
+  );
+  assert.equal(host2.nodes.get(1).parent, host2.nodes.get(2));
+
+  // 4b. Subtree surface migration updates descendant surface membership before subsequent OP_REMOVE_SURFACE.
+  assert.equal(
+    host2.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 0, surfaceId: 2, text: "BOnSurf2" },
+      { op: dom.OP_REMOVE_SURFACE, surfaceId: 1 },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 2, surfaceId: 2, text: "C" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 4, parentId: 2, surfaceId: 2, text: "D" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 5, parentId: 2, surfaceId: 2, text: "Exceeds4" },
+    ])),
+    0,
+  );
+  assert.equal(host2.lastError?.code, "NODE_LIMIT_EXCEEDED");
+
+  // 4c. Resync node cap enforced when existing nodes become seen after inserting a new node first.
+  assert.equal(
+    host2.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 2, surfaceId: 2, text: "C" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 4, parentId: 2, surfaceId: 2, text: "D" },
+    ])),
+    2,
+  );
+  assert.equal(host2.nodes.size, 4);
+  assert.equal(
+    host2.applyPatchBuffer(concatPatches([
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1 },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 5, parentId: 0, surfaceId: 1, text: "NewFifth" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 0, surfaceId: 1, text: "B" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1, parentId: 2, surfaceId: 1, text: "A" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 2, surfaceId: 1, text: "C" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 4, parentId: 2, surfaceId: 1, text: "D" },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END },
+    ])),
+    0,
+  );
+  assert.equal(host2.lastError?.code, "NODE_LIMIT_EXCEEDED");
+
+  // 4d. Resync surface cap enforced when existing surfaces become seen after a new surface is inserted first.
+  assert.equal(
+    host2.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 0, surfaceId: 2, text: "BOn2" },
+    ])),
+    1,
+  );
+  assert.equal(
+    host2.applyPatchBuffer(concatPatches([
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 3 },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 5, parentId: 0, surfaceId: 3, text: "Surf3Root" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 1, parentId: 0, surfaceId: 1, text: "Surf1Root" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 2, parentId: 0, surfaceId: 2, text: "Surf2Root" },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END },
+    ])),
+    0,
+  );
+  assert.equal(host2.lastError?.code, "SURFACE_LIMIT_EXCEEDED");
+
+  // 4e. External-root node placement preserved in shadow state when unchanged-role insert targets another parent.
+  const extA = document.createElement("div");
+  extA.setAttribute("data-node-id", "200");
+  extA.setAttribute("data-role", "container");
+  const extB = document.createElement("button");
+  extB.setAttribute("data-node-id", "201");
+  extB.setAttribute("data-role", "button");
+  extA.appendChild(extB);
+  extRoot.appendChild(extA);
+
+  const root3 = document.createElement("div");
+  const main3 = document.createElement("main");
+  root3.appendChild(main3);
+  const host3 = new dom.BurinDomHost({
+    root: root3,
+    externalRoots: [extRoot],
+    limits: { maxRetainedNodes: 3 },
+  });
+  assert.equal(host3.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 202, parentId: 0, surfaceId: 1, text: "C" })), 1);
+  assert.equal(host3.nodes.size, 3);
+  assert.equal(
+    host3.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 201, parentId: 202, surfaceId: 1, text: "StayInExt" },
+      { op: dom.OP_REMOVE_NODE, nodeId: 202 },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 203, parentId: 0, surfaceId: 1, text: "D" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 204, parentId: 0, surfaceId: 1, text: "EExceeds3" },
+    ])),
+    0,
+  );
+  assert.equal(host3.lastError?.code, "NODE_LIMIT_EXCEEDED");
+  assert.equal(host3.nodes.size, 3);
+  host2.destroy();
+  host3.destroy();
+
   console.log("web_dom_bounds: PASS (resource bounds + pre-flight DOM tree mutation validation + recovery)");
 }
 
