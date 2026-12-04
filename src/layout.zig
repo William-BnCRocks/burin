@@ -123,6 +123,7 @@ pub const NodeStyle = struct {
 pub const Node = struct {
     alive: bool = false,
     id: u32 = 0,
+    incarnation: u64 = 0,
     parent_idx: u32 = INVALID_INDEX,
     first_child: u32 = INVALID_INDEX,
     last_child: u32 = INVALID_INDEX,
@@ -185,6 +186,49 @@ pub const Node = struct {
 };
 
 /// Flat, static-capacity retained node arena and iterative (zero-recursion) layout solver.
+var global_arena_node_incarnation_lock: std.atomic.Value(u32) = .init(0);
+var global_arena_node_incarnation: u64 = 1;
+
+pub fn nextArenaNodeIncarnation() u64 {
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    const inc = global_arena_node_incarnation;
+    if (inc == 0 or inc >= std.math.maxInt(u64)) @panic("arena node incarnation exhausted");
+    global_arena_node_incarnation = inc + 1;
+    return inc;
+}
+
+pub fn currentArenaNodeIncarnationWatermark() u64 {
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    return global_arena_node_incarnation;
+}
+
+pub fn resetArenaNodeIncarnationForTest(val: u64) void {
+    if (!@import("builtin").is_test) @compileError("resetArenaNodeIncarnationForTest is test-only");
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    global_arena_node_incarnation = if (val == 0) 1 else val;
+}
+
+pub fn advanceArenaNodeIncarnationPast(inc: u64) void {
+    if (inc == 0 or inc >= std.math.maxInt(u64)) return;
+    const desired = inc + 1;
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    if (global_arena_node_incarnation < desired) {
+        global_arena_node_incarnation = desired;
+    }
+}
+
 pub const LayoutArena = struct {
     nodes: [MAX_NODES]Node = @splat(.{}),
     node_count: u32 = 0,
@@ -201,6 +245,7 @@ pub const LayoutArena = struct {
         while (i < MAX_NODES) : (i += 1) {
             self.nodes[i].alive = false;
             self.nodes[i].id = 0;
+            self.nodes[i].incarnation = 0;
             self.nodes[i].parent_idx = INVALID_INDEX;
             self.nodes[i].first_child = INVALID_INDEX;
             self.nodes[i].last_child = INVALID_INDEX;
@@ -346,9 +391,11 @@ pub const LayoutArena = struct {
         }
 
         const idx = try self.allocSlot();
+        const inc = nextArenaNodeIncarnation();
         var n: Node = .{
             .alive = true,
             .id = node_id,
+            .incarnation = inc,
             .style = style,
         };
         if (n.style.checked) {
@@ -404,6 +451,7 @@ pub const LayoutArena = struct {
             if (self.nodes[cur].alive) {
                 self.nodes[cur].alive = false;
                 self.nodes[cur].id = 0;
+                self.nodes[cur].incarnation = 0;
                 self.nodes[cur].parent_idx = INVALID_INDEX;
                 self.nodes[cur].first_child = INVALID_INDEX;
                 self.nodes[cur].last_child = INVALID_INDEX;

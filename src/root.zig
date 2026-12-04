@@ -54,6 +54,7 @@ pub const c_api = @import("c_api.zig");
 pub const kernel = @import("kernel.zig");
 pub const etch = @import("etch.zig");
 pub const etch_dom_patch = @import("etch_dom_patch.zig");
+pub const etch_v2 = @import("etch_v2.zig");
 pub const etch_server = @import("etch_server.zig");
 pub const event_inbox = @import("event_inbox.zig");
 pub const wasm_bridge = @import("wasm_bridge.zig");
@@ -112,6 +113,7 @@ test {
     _ = kernel;
     _ = etch;
     _ = etch_dom_patch;
+    _ = etch_v2;
     if (has_sluice) {
         _ = etch_server;
     }

@@ -436,6 +436,22 @@ pub fn build(b: *std.Build) void {
     replay_step.dependOn(&run_replay.step);
     run_replay.step.dependOn(b.getInstallStep());
 
+    const etch_v2_demo = b.addExecutable(.{
+        .name = "burin-etch-v2-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/etch_dual_track_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(etch_v2_demo);
+    const etch_v2_demo_step = b.step("etch-v2-demo", "Run the Etch Dual-Track v2 capability, frame identity, and scrolling acceptance demo");
+    const run_etch_v2_demo = b.addRunArtifact(etch_v2_demo);
+    etch_v2_demo_step.dependOn(&run_etch_v2_demo.step);
+
     const mobile_demo_step = b.step("mobile-demo", "Run the mobile C-ABI safe-area, keyboard, and deterministic replay demo");
     const run_mobile_demo = b.addRunArtifact(mobile_demo);
     mobile_demo_step.dependOn(&run_mobile_demo.step);
@@ -631,6 +647,15 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const win32_x86_etch_v2_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-x86-win32-etch-v2-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/etch_v2.zig"),
+            .target = win32_x86_target,
+            .optimize = optimize,
+        }),
+    });
 
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
@@ -639,10 +664,12 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
+    audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
     audit_step.dependOn(&win32_sep_tu_check.step);
     audit_step.dependOn(&win32_c_self_test_cross_check.step);
     audit_step.dependOn(&win32_x86_lib.step);
+    audit_step.dependOn(&win32_x86_etch_v2_lib.step);
     if (!is_freestanding) {
         audit_step.dependOn(&run_win32_c_self_test.step);
         audit_step.dependOn(&run_ios_fb_test.step);

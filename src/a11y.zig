@@ -7,6 +7,7 @@ const event_inbox = @import("event_inbox.zig");
 pub const A11ySnapshotNode = struct {
     id: u32 = 0,
     parent_id: u32 = 0,
+    node_incarnation: u64 = 0,
     role: layout.Role = .container,
     focusable: bool = false,
     checked: bool = false,
@@ -59,6 +60,7 @@ pub const A11ySnapshot = struct {
             var sn: A11ySnapshotNode = .{
                 .id = n.id,
                 .parent_id = parent_id,
+                .node_incarnation = n.incarnation,
                 .role = n.style.role,
                 .focusable = n.style.focusable,
                 .checked = n.style.checked,
@@ -516,6 +518,7 @@ test "a11y ARIA DOM mirror nests tabs inside tablist (including inside nav) and 
 }
 
 pub const MAX_SURFACE_ACTIONS: usize = 32;
+pub const MAX_EXPLICIT_NODE_INCARNATION: u64 = std.math.maxInt(u64) - (1 << 32);
 
 pub const ActionInvokeSource = enum(u8) {
     pointer = 0,
@@ -533,10 +536,50 @@ pub const ActionNavKey = enum(u8) {
 /// Named, geometry-backed canvas action published by a surface for keyboard navigation
 /// and Windows UI Automation (`IRawElementProviderFragment` + `IInvokeProvider`).
 pub const ActionItem = struct {
+    pub const CAP_INVOKE: u16 = 1 << 0;
+    pub const CAP_TOGGLE: u16 = 1 << 1;
+    pub const CAP_FOCUS: u16 = 1 << 2;
+    pub const CAP_SET_VALUE: u16 = 1 << 3;
+    pub const CAP_SCROLL: u16 = 1 << 4;
+    pub const CAP_NAVIGATE: u16 = 1 << 5;
+    pub const CAP_PICK: u16 = 1 << 6;
+    pub const CAP_SELECT: u16 = 1 << 7;
+    pub const CAP_INSPECT: u16 = 1 << 8;
+    pub const CAP_TRANSFORM: u16 = 1 << 9;
+    /// Default capability bitmask for standard 2D UI buttons (`invoke = true`, `focus = true`).
+    pub const DEFAULT_UI_BUTTON_CAPS: u16 = CAP_INVOKE | CAP_FOCUS;
+    /// Default capability bitmask for 2D toggle controls (`invoke = true`, `toggle = true`, `focus = true`).
+    pub const DEFAULT_UI_TOGGLE_CAPS: u16 = CAP_INVOKE | CAP_TOGGLE | CAP_FOCUS;
+    /// Default capability bitmask for 2D hyperlink controls (`invoke = true`, `navigate = true`, `focus = true`).
+    pub const DEFAULT_UI_LINK_CAPS: u16 = CAP_INVOKE | CAP_NAVIGATE | CAP_FOCUS;
+    /// Default capability bitmask for 2D text inputs (`focus = true`, `set_value = true`).
+    pub const DEFAULT_UI_INPUT_CAPS: u16 = CAP_FOCUS | CAP_SET_VALUE;
+
+    pub fn capabilitiesForRole(role: layout.Role) u16 {
+        return switch (role) {
+            .switch_ctrl => DEFAULT_UI_TOGGLE_CAPS,
+            .link => DEFAULT_UI_LINK_CAPS,
+            .input => DEFAULT_UI_INPUT_CAPS,
+            else => DEFAULT_UI_BUTTON_CAPS,
+        };
+    }
+
+    pub fn canFocus(self: *const ActionItem) bool {
+        return self.enabled and (self.capabilities_mask & CAP_FOCUS) != 0;
+    }
+
+    pub fn canInvoke(self: *const ActionItem) bool {
+        return self.enabled and (self.capabilities_mask & CAP_INVOKE) != 0;
+    }
+
     action_id: u32 = 0,
+    node_incarnation: u64 = 0,
+    source_incarnation: u64 = 0,
+    origin_generation: u64 = 0,
     enabled: bool = true,
     focused: bool = false,
     checked: bool = false,
+    capabilities_mask: u16 = DEFAULT_UI_BUTTON_CAPS,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     label: [64]u8 = @splat(0),
     label_len: u8 = 0,
@@ -550,10 +593,34 @@ pub const ActionItem = struct {
         var item: ActionItem = .{
             .action_id = action_id,
             .enabled = enabled,
+            .capabilities_mask = DEFAULT_UI_BUTTON_CAPS,
             .rect = rect,
         };
         item.setLabel(label_str);
         return item;
+    }
+
+    pub fn initWithCaps(
+        action_id: u32,
+        label_str: []const u8,
+        capabilities_mask: u16,
+        enabled: bool,
+        rect: [4]f32,
+    ) ActionItem {
+        var item: ActionItem = .{
+            .action_id = action_id,
+            .enabled = enabled,
+            .capabilities_mask = capabilities_mask,
+            .rect = rect,
+        };
+        item.setLabel(label_str);
+        return item;
+    }
+
+    pub fn withIncarnation(self: ActionItem, node_incarnation: u64) ActionItem {
+        var out = self;
+        out.node_incarnation = node_incarnation;
+        return out;
     }
 
     pub fn setLabel(self: *ActionItem, label_str: []const u8) void {
@@ -601,6 +668,9 @@ pub const ActionInvocation = struct {
 /// by stable `action_id`, preserves keyboard/UIA focus across progress repaints, and
 /// bumps `generation` whenever structural command availability changes.
 pub const ActionSurface = struct {
+    pub const MAX_RETIRED_INCARNATIONS: usize = 64;
+    pub const MAX_PENDING_RESERVATIONS: usize = 64;
+
     surface_id: u32 = 1,
     generation: u64 = 0,
     focused_action_id: u32 = 0,
@@ -608,6 +678,15 @@ pub const ActionSurface = struct {
     items: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{}),
     count: u32 = 0,
     next_seq: u64 = 1,
+    next_node_incarnation: u64 = 1,
+    allocated_floor: u64 = 1,
+    max_published_incarnation: u64 = 0,
+    retired_incarnations: [MAX_RETIRED_INCARNATIONS]u64 = @splat(0),
+    retired_count: u32 = 0,
+    retired_cursor: u32 = 0,
+    evicted_retired_max: u64 = 0,
+    pending_reservations: [MAX_PENDING_RESERVATIONS]u64 = @splat(0),
+    pending_reservation_cursor: u32 = 0,
 
     pub fn init(surface_id: u32) ActionSurface {
         return .{
@@ -617,10 +696,76 @@ pub const ActionSurface = struct {
             .structure_changed = false,
             .count = 0,
             .next_seq = 1,
+            .next_node_incarnation = 1,
+            .allocated_floor = 1,
+            .max_published_incarnation = 0,
         };
     }
 
+    fn recordReservation(self: *ActionSurface, inc: u64) void {
+        if (inc == 0) return;
+        for (&self.pending_reservations) |*slot| {
+            if (slot.* == inc) return;
+        }
+        for (&self.pending_reservations) |*slot| {
+            if (slot.* == 0) {
+                slot.* = inc;
+                return;
+            }
+        }
+        self.pending_reservations[self.pending_reservation_cursor] = inc;
+        self.pending_reservation_cursor = @intCast((@as(usize, self.pending_reservation_cursor) + 1) % MAX_PENDING_RESERVATIONS);
+    }
+
+    fn consumeReservation(self: *ActionSurface, inc: u64) bool {
+        if (inc == 0) return false;
+        for (&self.pending_reservations) |*slot| {
+            if (slot.* == inc) {
+                slot.* = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn retireIncarnation(self: *ActionSurface, inc: u64) void {
+        if (inc == 0) return;
+        _ = self.consumeReservation(inc);
+        var i: u32 = 0;
+        while (i < self.retired_count) : (i += 1) {
+            if (self.retired_incarnations[i] == inc) return;
+        }
+        if (self.retired_count < MAX_RETIRED_INCARNATIONS) {
+            self.retired_incarnations[self.retired_count] = inc;
+            self.retired_count += 1;
+            self.retired_cursor = @intCast(@as(usize, self.retired_count) % MAX_RETIRED_INCARNATIONS);
+            return;
+        }
+        const evicted = self.retired_incarnations[self.retired_cursor];
+        if (evicted > self.evicted_retired_max) {
+            self.evicted_retired_max = evicted;
+        }
+        self.retired_incarnations[self.retired_cursor] = inc;
+        self.retired_cursor = @intCast((@as(usize, self.retired_cursor) + 1) % MAX_RETIRED_INCARNATIONS);
+    }
+
+    fn isRetiredIncarnation(self: *const ActionSurface, inc: u64) bool {
+        if (inc == 0) return true;
+        var i: u32 = 0;
+        while (i < self.retired_count) : (i += 1) {
+            if (self.retired_incarnations[i] == inc) return true;
+        }
+        return inc <= self.evicted_retired_max;
+    }
+
     pub fn reset(self: *ActionSurface) void {
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            self.retireIncarnation(self.items[i].node_incarnation);
+            if (self.items[i].source_incarnation != 0 and self.items[i].source_incarnation != self.items[i].node_incarnation) {
+                self.retireIncarnation(self.items[i].source_incarnation);
+            }
+        }
         self.count = 0;
         self.focused_action_id = 0;
         self.structure_changed = true;
@@ -630,6 +775,22 @@ pub const ActionSurface = struct {
     fn bumpGeneration(self: *ActionSurface) void {
         self.generation +%= 1;
         if (self.generation == 0) self.generation = 1;
+    }
+
+    /// Allocates a fresh monotonic per-node incarnation for callers that replace a node in-place
+    /// while keeping the same `action_id`.
+    pub fn allocateNodeIncarnation(self: *ActionSurface) u64 {
+        if (self.next_node_incarnation >= std.math.maxInt(u64)) @panic("node incarnation exhausted");
+        const arena_inc = layout.nextArenaNodeIncarnation();
+        if (arena_inc >= self.next_node_incarnation) {
+            self.next_node_incarnation = arena_inc;
+        }
+        const inc = if (self.next_node_incarnation == 0) 1 else self.next_node_incarnation;
+        if (inc >= std.math.maxInt(u64)) @panic("node incarnation exhausted");
+        self.next_node_incarnation = inc + 1;
+        layout.advanceArenaNodeIncarnationPast(inc);
+        self.recordReservation(inc);
+        return inc;
     }
 
     pub fn slice(self: *const ActionSurface) []const ActionItem {
@@ -648,14 +809,14 @@ pub const ActionSurface = struct {
     pub fn focusedItem(self: *const ActionSurface) ?*const ActionItem {
         if (self.focused_action_id == 0) return null;
         const item = self.findById(self.focused_action_id) orelse return null;
-        if (!item.enabled) return null;
+        if (!item.canFocus()) return null;
         return item;
     }
 
     fn syncFocusFlags(self: *ActionSurface) void {
         var i: u32 = 0;
         while (i < self.count) : (i += 1) {
-            self.items[i].focused = (self.items[i].action_id == self.focused_action_id and self.items[i].enabled);
+            self.items[i].focused = (self.items[i].action_id == self.focused_action_id and self.items[i].canFocus());
         }
     }
 
@@ -679,8 +840,112 @@ pub const ActionSurface = struct {
             }
             if (exists) continue;
             if (new_count >= MAX_SURFACE_ACTIONS) break;
-            deduped[new_count] = raw;
-            if (raw.focused and raw.enabled and explicit_focus_id == 0) {
+            var item = raw;
+            if (raw.node_incarnation != 0) {
+                var matched_live_inc: u64 = 0;
+                var old_idx: u32 = 0;
+                while (old_idx < self.count) : (old_idx += 1) {
+                    const old = &self.items[old_idx];
+                    if (old.action_id == item.action_id and
+                        (old.node_incarnation == raw.node_incarnation or
+                            (old.source_incarnation != 0 and old.source_incarnation == raw.node_incarnation)))
+                    {
+                        matched_live_inc = old.node_incarnation;
+                        break;
+                    }
+                }
+                const arena_watermark = layout.currentArenaNodeIncarnationWatermark();
+                const in_allocated_upper = raw.node_incarnation < self.next_node_incarnation or raw.node_incarnation < arena_watermark;
+                if (matched_live_inc != 0 and (matched_live_inc <= MAX_EXPLICIT_NODE_INCARNATION or matched_live_inc < self.next_node_incarnation or matched_live_inc < arena_watermark)) {
+                    _ = self.consumeReservation(raw.node_incarnation);
+                    item.node_incarnation = matched_live_inc;
+                    item.source_incarnation = raw.node_incarnation;
+                    if (matched_live_inc <= MAX_EXPLICIT_NODE_INCARNATION and matched_live_inc >= self.next_node_incarnation) {
+                        self.next_node_incarnation = matched_live_inc + 1;
+                        layout.advanceArenaNodeIncarnationPast(matched_live_inc);
+                    }
+                } else {
+                    var used_by_other = false;
+                    var k: u32 = 0;
+                    while (k < new_count) : (k += 1) {
+                        if (deduped[k].node_incarnation == raw.node_incarnation or
+                            (deduped[k].source_incarnation != 0 and deduped[k].source_incarnation == raw.node_incarnation))
+                        {
+                            used_by_other = true;
+                            break;
+                        }
+                    }
+                    if (!used_by_other) {
+                        var oi: u32 = 0;
+                        while (oi < self.count) : (oi += 1) {
+                            if (self.items[oi].action_id != item.action_id and
+                                (self.items[oi].node_incarnation == raw.node_incarnation or
+                                    (self.items[oi].source_incarnation != 0 and self.items[oi].source_incarnation == raw.node_incarnation)))
+                            {
+                                used_by_other = true;
+                                break;
+                            }
+                        }
+                    }
+                    const was_reserved = self.consumeReservation(raw.node_incarnation);
+                    if (!used_by_other and (was_reserved or (!self.isRetiredIncarnation(raw.node_incarnation) and (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION or in_allocated_upper)))) {
+                        item.node_incarnation = raw.node_incarnation;
+                        item.source_incarnation = raw.node_incarnation;
+                        if (raw.node_incarnation >= self.next_node_incarnation and raw.node_incarnation < std.math.maxInt(u64)) {
+                            self.next_node_incarnation = raw.node_incarnation + 1;
+                        }
+                        if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION or in_allocated_upper) {
+                            layout.advanceArenaNodeIncarnationPast(raw.node_incarnation);
+                        }
+                    } else {
+                        const fresh = self.allocateNodeIncarnation();
+                        _ = self.consumeReservation(fresh);
+                        item.node_incarnation = fresh;
+                        item.source_incarnation = raw.node_incarnation;
+                    }
+                }
+            } else {
+                var reused_inc: u64 = 0;
+                var reused_src: u64 = 0;
+                var old_idx: u32 = 0;
+                while (old_idx < self.count) : (old_idx += 1) {
+                    const old = &self.items[old_idx];
+                    if (old.action_id == item.action_id) {
+                        if (old.node_incarnation != 0) {
+                            reused_inc = old.node_incarnation;
+                            reused_src = old.source_incarnation;
+                        }
+                        break;
+                    }
+                }
+                if (reused_inc != 0) {
+                    item.node_incarnation = reused_inc;
+                    item.source_incarnation = reused_src;
+                } else {
+                    const fresh = self.allocateNodeIncarnation();
+                    _ = self.consumeReservation(fresh);
+                    item.node_incarnation = fresh;
+                    item.source_incarnation = 0;
+                }
+            }
+            var preserved_origin_gen: u64 = 0;
+            {
+                var old_idx: u32 = 0;
+                while (old_idx < self.count) : (old_idx += 1) {
+                    const old = &self.items[old_idx];
+                    if (old.action_id == item.action_id and
+                        old.node_incarnation == item.node_incarnation and
+                        old.enabled == item.enabled and
+                        old.capabilities_mask == item.capabilities_mask)
+                    {
+                        preserved_origin_gen = old.origin_generation;
+                        break;
+                    }
+                }
+            }
+            item.origin_generation = preserved_origin_gen;
+            deduped[new_count] = item;
+            if (raw.focused and deduped[new_count].canFocus() and explicit_focus_id == 0) {
                 explicit_focus_id = raw.action_id;
             }
             new_count += 1;
@@ -691,10 +956,31 @@ pub const ActionSurface = struct {
             var i: u32 = 0;
             while (i < new_count) : (i += 1) {
                 if (self.items[i].action_id != deduped[i].action_id or
-                    self.items[i].enabled != deduped[i].enabled)
+                    self.items[i].enabled != deduped[i].enabled or
+                    self.items[i].capabilities_mask != deduped[i].capabilities_mask or
+                    self.items[i].node_incarnation != deduped[i].node_incarnation)
                 {
                     sig_changed = true;
                     break;
+                }
+            }
+        }
+
+        var old_i: u32 = 0;
+        while (old_i < self.count) : (old_i += 1) {
+            const old = &self.items[old_i];
+            var kept = false;
+            var new_i: u32 = 0;
+            while (new_i < new_count) : (new_i += 1) {
+                if (deduped[new_i].action_id == old.action_id and deduped[new_i].node_incarnation == old.node_incarnation) {
+                    kept = true;
+                    break;
+                }
+            }
+            if (!kept) {
+                self.retireIncarnation(old.node_incarnation);
+                if (old.source_incarnation != 0 and old.source_incarnation != old.node_incarnation) {
+                    self.retireIncarnation(old.source_incarnation);
                 }
             }
         }
@@ -712,11 +998,11 @@ pub const ActionSurface = struct {
             self.structure_changed = false;
         }
 
-        // Preserve existing focus across repaints whenever the focused action is still present and enabled.
+        // Preserve existing focus across repaints whenever the focused action is still present and focusable.
         var keep_focus = false;
         if (self.focused_action_id != 0) {
             if (self.findById(self.focused_action_id)) |existing| {
-                if (existing.enabled) keep_focus = true;
+                if (existing.canFocus()) keep_focus = true;
             }
         }
 
@@ -727,18 +1013,28 @@ pub const ActionSurface = struct {
                 self.focused_action_id = 0;
                 var k: u32 = 0;
                 while (k < self.count) : (k += 1) {
-                    if (self.items[k].enabled) {
+                    if (self.items[k].canFocus()) {
                         self.focused_action_id = self.items[k].action_id;
                         break;
                     }
                 }
             }
         }
+        var gi: u32 = 0;
+        while (gi < self.count) : (gi += 1) {
+            if (self.items[gi].origin_generation == 0) {
+                self.items[gi].origin_generation = self.generation;
+            }
+            if (self.items[gi].node_incarnation > self.max_published_incarnation) {
+                self.max_published_incarnation = self.items[gi].node_incarnation;
+            }
+        }
         self.syncFocusFlags();
+        self.allocated_floor = self.max_published_incarnation +| 1;
     }
 
     /// Populates `ActionSurface` from an `A11ySnapshot` by extracting interactive action roles
-    /// (`.button`, `.tab`, `.switch_ctrl`, `.link`), mapping `node.focusable` to `enabled`.
+    /// (`.button`, `.tab`, `.switch_ctrl`, `.link`, `.input`), mapping `node.focusable` to `enabled`.
     pub fn captureFromSnapshot(self: *ActionSurface, snap: *const A11ySnapshot) void {
         var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
         var n_items: usize = 0;
@@ -748,8 +1044,29 @@ pub const ActionSurface = struct {
             if (sn.id == 0) continue;
             switch (sn.role) {
                 .button, .tab, .switch_ctrl, .link => {
-                    var item = ActionItem.init(sn.id, sn.labelSlice(), sn.focusable, sn.rect);
+                    var item = ActionItem.initWithCaps(
+                        sn.id,
+                        sn.labelSlice(),
+                        ActionItem.capabilitiesForRole(sn.role),
+                        sn.focusable,
+                        sn.rect,
+                    );
                     item.checked = sn.checked;
+                    item.node_incarnation = sn.node_incarnation;
+                    temp[n_items] = item;
+                    n_items += 1;
+                },
+                .input => {
+                    if (!sn.focusable) continue;
+                    var item = ActionItem.initWithCaps(
+                        sn.id,
+                        sn.labelSlice(),
+                        ActionItem.capabilitiesForRole(sn.role),
+                        true,
+                        sn.rect,
+                    );
+                    item.checked = sn.checked;
+                    item.node_incarnation = sn.node_incarnation;
                     temp[n_items] = item;
                     n_items += 1;
                 },
@@ -771,8 +1088,30 @@ pub const ActionSurface = struct {
             switch (n.style.role) {
                 .button, .tab, .switch_ctrl, .link => {
                     const lbl_len: usize = @min(@as(usize, n.label_len), 64);
-                    var item = ActionItem.init(n.id, n.label[0..lbl_len], n.style.focusable, n.presentedRect());
+                    var item = ActionItem.initWithCaps(
+                        n.id,
+                        n.label[0..lbl_len],
+                        ActionItem.capabilitiesForRole(n.style.role),
+                        n.style.focusable,
+                        n.presentedRect(),
+                    );
                     item.checked = n.style.checked;
+                    item.node_incarnation = n.incarnation;
+                    temp[n_items] = item;
+                    n_items += 1;
+                },
+                .input => {
+                    if (!n.style.focusable) continue;
+                    const lbl_len: usize = @min(@as(usize, n.label_len), 64);
+                    var item = ActionItem.initWithCaps(
+                        n.id,
+                        n.label[0..lbl_len],
+                        ActionItem.capabilitiesForRole(n.style.role),
+                        true,
+                        n.presentedRect(),
+                    );
+                    item.checked = n.style.checked;
+                    item.node_incarnation = n.incarnation;
                     temp[n_items] = item;
                     n_items += 1;
                 },
@@ -789,7 +1128,7 @@ pub const ActionSurface = struct {
 
     pub fn focusById(self: *ActionSurface, action_id: u32) error{ ActionNotFound, ActionDisabled }!void {
         const item = self.findById(action_id) orelse return error.ActionNotFound;
-        if (!item.enabled) return error.ActionDisabled;
+        if (!item.enabled or (item.capabilities_mask & ActionItem.CAP_FOCUS) == 0) return error.ActionDisabled;
         self.focused_action_id = action_id;
         self.syncFocusFlags();
     }
@@ -808,7 +1147,7 @@ pub const ActionSurface = struct {
 
         var i: u32 = 0;
         while (i < self.count) : (i += 1) {
-            if (self.items[i].enabled) {
+            if (self.items[i].enabled and (self.items[i].capabilities_mask & ActionItem.CAP_FOCUS) != 0) {
                 if (self.items[i].action_id == self.focused_action_id) {
                     current_pos = enabled_count;
                 }
@@ -898,7 +1237,7 @@ pub const ActionSurface = struct {
         inbox: anytype,
     ) error{ ActionNotFound, ActionDisabled, InboxFull }!ActionInvocation {
         const item = self.findById(action_id) orelse return error.ActionNotFound;
-        if (!item.enabled) return error.ActionDisabled;
+        if (!item.enabled or (item.capabilities_mask & ActionItem.CAP_INVOKE) == 0) return error.ActionDisabled;
 
         const center = item.centerLogical();
         const seq = self.next_seq;
@@ -914,7 +1253,9 @@ pub const ActionSurface = struct {
         };
         try inbox.push(inv);
         self.next_seq +%= 1;
-        self.focused_action_id = action_id;
+        if (item.canFocus()) {
+            self.focused_action_id = action_id;
+        }
         self.syncFocusFlags();
         return inv;
     }
@@ -942,7 +1283,7 @@ pub const ActionSurface = struct {
             i -= 1;
             const item = &self.items[i];
             if (item.containsPoint(logical_x, logical_y)) {
-                if (!item.enabled) return error.ActionDisabled;
+                if (!item.enabled or (item.capabilities_mask & ActionItem.CAP_INVOKE) == 0) return error.ActionDisabled;
                 const seq = self.next_seq;
                 const inv: ActionInvocation = .{
                     .surface_id = self.surface_id,
@@ -956,7 +1297,9 @@ pub const ActionSurface = struct {
                 };
                 try inbox.push(inv);
                 self.next_seq +%= 1;
-                self.focused_action_id = item.action_id;
+                if (item.canFocus()) {
+                    self.focused_action_id = item.action_id;
+                }
                 self.syncFocusFlags();
                 return inv;
             }
@@ -1041,6 +1384,12 @@ pub fn ActionInbox(comptime capacity: usize) type {
                 if (inv.surface_id != surface.surface_id or inv.generation != surface.generation) {
                     _ = self.stale_rejected.fetchAdd(1, .monotonic);
                     continue;
+                }
+                if (surface.findById(inv.action_id)) |live_item| {
+                    if ((live_item.capabilities_mask & ActionItem.CAP_INVOKE) == 0) {
+                        _ = self.stale_rejected.fetchAdd(1, .monotonic);
+                        continue;
+                    }
                 }
                 const pt = surface.resolveUnhiddenPoint(
                     inv.action_id,
@@ -1221,4 +1570,75 @@ test "ActionSurface exposes canvas actions by stable ID, rejects disabled/stale 
     try std.testing.expectEqual(@as(u32, 502), valid_screen2.action_id);
     try std.testing.expectEqual(@as(u64, 1), inbox.staleRejectedCount());
     try std.testing.expect(inbox.popValidated(&surface) == null);
+}
+
+test "captureFromArena and captureFromSnapshot detect same-id remove+re-upsert replacement and preserve allocator-issued high incarnations" {
+    const gpa = std.testing.allocator;
+    const arena = try gpa.create(layout.LayoutArena);
+    defer gpa.destroy(arena);
+    arena.reset();
+
+    _ = try arena.upsertNode(1, layout.ROOT_PARENT_ID, .{ .width = 400, .height = 300, .role = .panel }, "Root");
+    _ = try arena.upsertNode(10, 1, .{ .width = 120, .height = 36, .role = .button, .focusable = true }, "Action");
+    arena.computeLayout(400, 300);
+
+    var surf: ActionSurface = .{};
+    surf.captureFromArena(arena);
+    const gen1 = surf.generation;
+    const inc1 = surf.findById(10).?.node_incarnation;
+    try std.testing.expect(inc1 != 0);
+
+    // Updating the existing live node in place (e.g. label or geometry repaint) preserves node.incarnation and ActionSurface.generation.
+    _ = try arena.upsertNode(10, 1, .{ .width = 140, .height = 36, .role = .button, .focusable = true }, "Action (2)");
+    arena.computeLayout(400, 300);
+    surf.captureFromArena(arena);
+    try std.testing.expectEqual(gen1, surf.generation);
+    try std.testing.expectEqual(inc1, surf.findById(10).?.node_incarnation);
+
+    // Removing and re-upserting node 10 with the same id and label mints a new node.incarnation and bumps ActionSurface.generation.
+    try std.testing.expect(arena.removeSubtree(10));
+    _ = try arena.upsertNode(10, 1, .{ .width = 140, .height = 36, .role = .button, .focusable = true }, "Action (2)");
+    arena.computeLayout(400, 300);
+    surf.captureFromArena(arena);
+    const gen2 = surf.generation;
+    const inc2 = surf.findById(10).?.node_incarnation;
+    try std.testing.expect(gen2 > gen1);
+    try std.testing.expect(inc2 > inc1);
+
+    // Same guarantee via A11ySnapshot + captureFromSnapshot.
+    const snap = try gpa.create(A11ySnapshot);
+    defer gpa.destroy(snap);
+    snap.* = .{};
+    snap.capture(arena);
+    surf.captureFromSnapshot(snap);
+    try std.testing.expectEqual(gen2, surf.generation);
+
+    try std.testing.expect(arena.removeSubtree(10));
+    _ = try arena.upsertNode(10, 1, .{ .width = 140, .height = 36, .role = .button, .focusable = true }, "Action (2)");
+    arena.computeLayout(400, 300);
+    snap.capture(arena);
+    surf.captureFromSnapshot(snap);
+    try std.testing.expect(surf.generation > gen2);
+
+    // Republishing an item that already holds an allocator-issued incarnation above MAX_EXPLICIT_NODE_INCARNATION preserves its incarnation and generation.
+    var hi_surf: ActionSurface = .{};
+    const at_limit = [_]ActionItem{
+        ActionItem.init(1, "Limit", true, .{ 0, 0, 80, 30 }).withIncarnation(MAX_EXPLICIT_NODE_INCARNATION),
+    };
+    hi_surf.publish(&at_limit);
+    const auto_after = [_]ActionItem{
+        ActionItem.init(1, "Limit", true, .{ 0, 0, 80, 30 }).withIncarnation(MAX_EXPLICIT_NODE_INCARNATION),
+        ActionItem.init(2, "AutoHigh", true, .{ 0, 40, 80, 30 }),
+    };
+    hi_surf.publish(&auto_after);
+    const hi_gen = hi_surf.generation;
+    const hi_item = hi_surf.findById(2).?.*;
+    try std.testing.expectEqual(MAX_EXPLICIT_NODE_INCARNATION + 1, hi_item.node_incarnation);
+    const republished = [_]ActionItem{
+        hi_surf.findById(1).?.*,
+        hi_item,
+    };
+    hi_surf.publish(&republished);
+    try std.testing.expectEqual(hi_gen, hi_surf.generation);
+    try std.testing.expectEqual(MAX_EXPLICIT_NODE_INCARNATION + 1, hi_surf.findById(2).?.node_incarnation);
 }
