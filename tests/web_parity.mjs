@@ -921,6 +921,150 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   assert.equal(port3.listeners.length, 0, "Evicted surface message listener must be removed");
   assert.equal(leaseHost.surfaces.has("surf-3"), false, "Evicted surface record must be detached");
 
+  // Regression 1: valid surface:suspend_ack must post host:suspend_ack_ok back to surface with reqId
+  port1.emitFromSurface({ type: "surface:suspend_ack", reqId: "ACK-42" });
+  const ackMsg = port1.outbox.at(-1);
+  assert.equal(ackMsg?.type, "host:suspend_ack_ok");
+  assert.equal(ackMsg?.surfaceId, "surf-1");
+  assert.equal(ackMsg?.reqId, "ACK-42");
+  assert.equal(ackMsg?.ok, true);
+
+  // Regression 2: resumeSurface on a destroyed island must return false and must NOT displace active contexts
+  const destroyedIsland = new dom.BurinWebGL2Island(makeAsyncFakeCanvas());
+  const port4 = makeMockPort();
+  leaseHost.attachSurface("surf-4", {
+    target: port4,
+    island: destroyedIsland,
+    allowedAssets: ["hero_rig.glb"],
+    usesWebGL2: true,
+  });
+  leaseHost.suspendSurface("surf-4", "test");
+  destroyedIsland.destroy();
+  const activeBefore = leaseHost.activeWebGL2ContextCount();
+  assert.equal(leaseHost.resumeSurface("surf-4"), false, "Destroyed island must fail resumeSurface");
+  assert.equal(leaseHost.surfaces.get("surf-4")?.suspended, true, "Destroyed island surface must remain suspended");
+  assert.equal(leaseHost.activeWebGL2ContextCount(), activeBefore, "Destroyed island must not displace active contexts");
+
+  // Regression 3: rapid suspend/resume while async restoreContext is pending must not wedge restore
+  const asyncCanvas = makeAsyncFakeCanvas();
+  const asyncIsland = new dom.BurinWebGL2Island(asyncCanvas);
+  let loseCalls = 0;
+  let restoreCalls = 0;
+  let glLostFlag = false;
+  asyncIsland.gl.isContextLost = () => glLostFlag;
+  asyncIsland.gl.getExtension = (name) => {
+    if (name !== "WEBGL_lose_context") return null;
+    return {
+      loseContext() {
+        loseCalls += 1;
+        glLostFlag = true;
+      },
+      restoreContext() {
+        restoreCalls += 1;
+      },
+    };
+  };
+  assert.equal(asyncIsland.suspend({ releaseContext: true }), true);
+  assert.equal(loseCalls, 1);
+  assert.equal(asyncIsland.resume(), false, "Async restore must return false until webglcontextrestored fires");
+  assert.equal(restoreCalls, 1);
+  // Rapidly re-suspend BEFORE webglcontextrestored arrives
+  assert.equal(asyncIsland.suspend({ releaseContext: true }), true);
+  assert.equal(loseCalls, 1, "Must not call loseContext again while already lost/restoring");
+  // Now async restore completes while suspended
+  glLostFlag = false;
+  asyncIsland._onContextRestored();
+  // Next resume must succeed immediately without calling restoreContext on a live context
+  assert.equal(asyncIsland.resume(), true, "Subsequent resume must succeed without wedging _restorePending");
+  assert.equal(restoreCalls, 1, "Must not call restoreContext on already-live context");
+  asyncIsland.destroy();
+
+  // Regression 4: parseGlbContainer bounds buffer[0].byteLength, empty buffers, MAT2/MAT3 alignment, and acc.sparse
+  const buildGlb = (jsonObj, binBytes) => {
+    const enc = new TextEncoder();
+    const rawJson = enc.encode(JSON.stringify(jsonObj));
+    const jsonPad = (4 - (rawJson.byteLength & 3)) & 3;
+    const jsonLen = rawJson.byteLength + jsonPad;
+    const binPad = binBytes ? ((4 - (binBytes.byteLength & 3)) & 3) : 0;
+    const binLen = binBytes ? (binBytes.byteLength + binPad) : 0;
+    const totalLen = 12 + 8 + jsonLen + (binBytes ? (8 + binLen) : 0);
+    const out = new Uint8Array(totalLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x46546c67, true);
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, totalLen, true);
+    dv.setUint32(12, jsonLen, true);
+    dv.setUint32(16, 0x4e4f534a, true);
+    out.set(rawJson, 20);
+    for (let i = 0; i < jsonPad; i++) out[20 + rawJson.byteLength + i] = 0x20;
+    if (binBytes) {
+      const binOff = 20 + jsonLen;
+      dv.setUint32(binOff, binLen, true);
+      dv.setUint32(binOff + 4, 0x004e4942, true);
+      out.set(binBytes, binOff + 8);
+    }
+    return out;
+  };
+  // 4a: bufferView exceeding buffers[0].byteLength (even if <= padded binChunk.byteLength) must fail
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 5 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 8 }],
+    }, new Uint8Array(5))),
+    /ERR_GLB_BUFFERVIEW_OUT_OF_BOUNDS/,
+  );
+  // 4b: bufferView referencing buffer index when buffers array is empty must fail
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+    }, new Uint8Array(8))),
+    /ERR_GLB_INVALID_BUFFER_INDEX/,
+  );
+  // 4c: MAT2 of UNSIGNED_BYTE requires 8 bytes per element (4-byte column alignment), not 4
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 4 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+      accessors: [{ bufferView: 0, componentType: 5121, count: 1, type: "MAT2" }],
+    }, new Uint8Array(4))),
+    /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/,
+  );
+  // 4d: MAT3 of UNSIGNED_SHORT requires 24 bytes per element, not 18
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 18 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 18 }],
+      accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+    }, new Uint8Array(18))),
+    /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/,
+  );
+  // 4e: sparse accessor with out-of-bounds values bufferView must fail
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 12 }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 4 },
+        { buffer: 0, byteOffset: 4, byteLength: 8 },
+      ],
+      accessors: [{
+        componentType: 5126,
+        count: 4,
+        type: "VEC3",
+        sparse: {
+          count: 1,
+          indices: { bufferView: 0, componentType: 5123 },
+          values: { bufferView: 1 },
+        },
+      }],
+    }, new Uint8Array(12))),
+    /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/,
+  );
+
   leaseHost.destroy();
   island1.destroy();
   island2.destroy();
