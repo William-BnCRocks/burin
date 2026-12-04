@@ -1201,6 +1201,98 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   assert.ok(leaseHost.surfaces.get("flaky-surf")?._evictTimer, "Stale suspend_ack must not clear newer watchdog timer");
   leaseHost.detachSurface("flaky-surf");
 
+  // Regression tests for CodeRabbit #6189675825:
+  // 1) Synchronous surface:suspend_ack during host:suspend clears watchdog cleanly.
+  let syncAckEvicted = false;
+  const syncAckHost = new dom.BurinSurfaceAssetLeaseHost({
+    evictionTimeoutMs: 15,
+    onEvictSurface: () => { syncAckEvicted = true; },
+  });
+  const syncAckPort = {
+    postMessage(msg) {
+      if (msg?.type === "host:suspend") {
+        syncAckHost.handleSurfaceMessage("sync-ack-surf", {
+          type: "surface:suspend_ack",
+          suspendId: msg.suspendId,
+        });
+      }
+    },
+  };
+  syncAckHost.attachSurface("sync-ack-surf", { target: syncAckPort, usesWebGL2: false, enforceSuspendAck: true });
+  syncAckHost.suspendSurface("sync-ack-surf", "sync_test");
+  assert.equal(syncAckHost.surfaces.get("sync-ack-surf")?._evictTimer, null, "Sync suspend_ack must clear armed watchdog timer");
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(syncAckEvicted, false, "Sync-acked surface must not be evicted");
+  syncAckHost.destroy();
+
+  // 2) Reentrant oneShot asset replacement during postMessage is preserved.
+  const replacePort = {
+    postMessage(msg) {
+      if (msg?.type === "host:asset_res" && msg.assetId === "swap.bin") {
+        leaseHost.registerAsset("swap.bin", { bytes: new Uint8Array([42, 43]), oneShot: true });
+      }
+    },
+  };
+  leaseHost.registerAsset("swap.bin", { bytes: new Uint8Array([1, 2]), oneShot: true });
+  leaseHost.attachSurface("swap-surf", { target: replacePort, allowedAssets: ["swap.bin"], usesWebGL2: false });
+  const swapRes = leaseHost.handleSurfaceMessage("swap-surf", { type: "surface:asset_req", reqId: "SW1", assetId: "swap.bin" });
+  assert.equal(swapRes?.ok, true);
+  assert.equal(leaseHost.assets.has("swap.bin"), true, "Replacement oneShot asset registered during postMessage must survive");
+  assert.equal(leaseHost.assets.get("swap.bin").bytes[0], 42);
+  leaseHost.detachSurface("swap-surf");
+  leaseHost.unregisterAsset("swap.bin");
+
+  // 3) Unaligned UNSIGNED_SHORT MAT3 (offset 2) rejected by glTF 4-byte column alignment.
+  const unalignedMat3Json = JSON.stringify({
+    asset: { version: "2.0" },
+    buffers: [{ byteLength: 32 }],
+    bufferViews: [{ buffer: 0, byteOffset: 2, byteLength: 24 }],
+    accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+  });
+  const umPad = (4 - (unalignedMat3Json.length % 4)) % 4;
+  const umJsonBytes = Buffer.from(unalignedMat3Json + " ".repeat(umPad), "utf8");
+  const umBinBytes = Buffer.alloc(32);
+  const umTotal = 12 + 8 + umJsonBytes.length + 8 + umBinBytes.length;
+  const umGlb = new Uint8Array(umTotal);
+  const umDv = new DataView(umGlb.buffer);
+  umDv.setUint32(0, 0x46546c67, true);
+  umDv.setUint32(4, 2, true);
+  umDv.setUint32(8, umTotal, true);
+  umDv.setUint32(12, umJsonBytes.length, true);
+  umDv.setUint32(16, 0x4e4f534a, true);
+  umGlb.set(umJsonBytes, 20);
+  const umBinOff = 20 + umJsonBytes.length;
+  umDv.setUint32(umBinOff, umBinBytes.length, true);
+  umDv.setUint32(umBinOff + 4, 0x004e4942, true);
+  umGlb.set(umBinBytes, umBinOff + 8);
+  assert.throws(
+    () => leaseHost.registerAsset("unaligned_mat3.glb", { bytes: umGlb, mimeType: "model/gltf-binary" }),
+    /ERR_GLB_INVALID_ACCESSOR_OFFSET/,
+  );
+
+  // 4) _onContextLost microtask canceled by re-suspend preserves _lostViaExtension for later resume().
+  let cancelRestoreCalls = 0;
+  let cancelLost = false;
+  const cancelCanvas = makeAsyncFakeCanvas();
+  const cancelIsland = new dom.BurinWebGL2Island(cancelCanvas);
+  cancelIsland.gl.isContextLost = () => cancelLost;
+  cancelIsland.gl.getExtension = (name) => name === "WEBGL_lose_context" ? {
+    loseContext() { cancelLost = true; },
+    restoreContext() { cancelRestoreCalls += 1; cancelLost = false; },
+  } : null;
+  cancelIsland.suspend({ releaseContext: true });
+  cancelIsland.resume(); // queues restore on webglcontextlost
+  cancelCanvas.triggerContextLost();
+  // Re-suspend before the scheduled microtask runs:
+  cancelIsland.suspend({ releaseContext: true });
+  await Promise.resolve();
+  assert.equal(cancelRestoreCalls, 0, "Canceled restore microtask must not invoke restoreContext");
+  assert.equal(cancelIsland._restorePending, false, "Canceled restore microtask must reset _restorePending");
+  assert.equal(cancelIsland._lostViaExtension, true, "Canceled restore microtask must preserve _lostViaExtension");
+  cancelIsland.resume();
+  assert.equal(cancelRestoreCalls, 1, "Subsequent resume() must still call restoreContext()");
+  cancelIsland.destroy();
+
   leaseHost.destroy();
   island1.destroy();
   island2.destroy();
