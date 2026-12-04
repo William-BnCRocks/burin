@@ -1254,9 +1254,9 @@ export class BurinDomHost {
 
         const resolvedSurfaceId = staysInExternalRoot
           ? existing.surfaceId
-          : (p.surfaceId > 0
-            ? p.surfaceId
-            : (finalParentId > 0 ? shadowNodes.get(finalParentId)?.surfaceId || 0 : existing?.surfaceId || 0));
+          : (finalParentId > 0
+            ? (shadowNodes.get(finalParentId)?.surfaceId || 0)
+            : (p.surfaceId > 0 ? p.surfaceId : 0));
         const resolvedInExternalRoot = staysInExternalRoot
           ? true
           : (finalParentId > 0 ? Boolean(shadowNodes.get(finalParentId)?.inExternalRoot) : false);
@@ -1441,13 +1441,21 @@ export class BurinDomHost {
       case OP_INSERT_NODE: {
         let el = this.nodes.get(nodeId);
         const effectiveParentId = parentId === ETCH_STAGE_ROOT_ID ? 0 : parentId;
-        const targetParent =
-          (effectiveParentId > 0 ? this.nodes.get(effectiveParentId) : null) ||
-          (surfaceId > 0 ? this._findOrCreateSurfaceSection(surfaceId, effectiveParentId === 0 ? nodeId : 0) : null) ||
-          (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
-          this.root;
         const desiredTag = (ROLE_TAG[role] || "div").toUpperCase();
-        if (el && (el.tagName !== desiredTag || el.getAttribute("data-role") !== (ROLE_NAME[role] || null))) {
+        const roleChanged = Boolean(el && (el.tagName !== desiredTag || el.getAttribute("data-role") !== (ROLE_NAME[role] || null)));
+        const curParent = el ? (el.parent || el.parentNode) : null;
+        const inExternalRoot = Boolean(
+          el &&
+          this.externalRoots.some((r) => r && (r === curParent || (typeof r.contains === "function" && r.contains(el)))),
+        );
+        const staysInExternalRoot = Boolean(el && !roleChanged && inExternalRoot);
+        const targetParent = staysInExternalRoot
+          ? curParent
+          : ((effectiveParentId > 0 ? this.nodes.get(effectiveParentId) : null) ||
+            (surfaceId > 0 ? this._findOrCreateSurfaceSection(surfaceId, effectiveParentId === 0 ? nodeId : 0) : null) ||
+            (typeof this.root.querySelector === "function" ? this.root.querySelector("main") : null) ||
+            this.root);
+        if (el && roleChanged) {
           if (this.islands.has(nodeId)) {
             this.resizeObserver?.unobserve(el);
             this.islands.delete(nodeId);
@@ -1466,7 +1474,7 @@ export class BurinDomHost {
               if (Number.isFinite(cid) && cid > 0) this._cleanupSubtree(cid, child);
             }
           }
-          const parent = el.parent || el.parentNode || targetParent;
+          const parent = curParent || targetParent;
           if (typeof el.replaceWith === "function") {
             el.replaceWith(replacement);
           } else if (parent) {
@@ -1485,11 +1493,7 @@ export class BurinDomHost {
           this.nodes.set(nodeId, el);
         } else {
           this._configureElementForRole(el, nodeId, role);
-          const curParent = el.parent || el.parentNode;
-          const inExternalRoot = this.externalRoots.some(
-            (r) => r && (r === curParent || (typeof r.contains === "function" && r.contains(el)))
-          );
-          if (!inExternalRoot && curParent && curParent !== targetParent && ((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0)) {
+          if (!staysInExternalRoot && curParent && curParent !== targetParent && ((effectiveParentId > 0 && this.nodes.has(effectiveParentId)) || effectiveParentId === 0)) {
             targetParent.appendChild(el);
           }
         }

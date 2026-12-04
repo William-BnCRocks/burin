@@ -440,8 +440,37 @@ function run() {
   );
   assert.equal(host3.lastError?.code, "NODE_LIMIT_EXCEEDED");
   assert.equal(host3.nodes.size, 3);
+
+  // 4f. External-root unchanged-role reinsert with a new surfaceId does not create an uncounted surface section.
+  assert.equal(
+    host3.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 201, parentId: 0, surfaceId: 99, text: "StillExt" })),
+    1,
+  );
+  assert.equal(root3.querySelectorAll("[data-surface-id]").length, 1);
+
+  // 4g. Moving a node from a surface to the main root (surfaceId=0, parentId=ETCH_STAGE_ROOT_ID) clears its surface membership.
+  const root4 = document.createElement("div");
+  const main4 = document.createElement("main");
+  root4.appendChild(main4);
+  const host4 = new dom.BurinDomHost({
+    root: root4,
+    limits: { maxRetainedNodes: 1 },
+  });
+  assert.equal(host4.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 300, parentId: 0, surfaceId: 1, text: "A" })), 1);
+  assert.equal(
+    host4.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 300, parentId: dom.ETCH_STAGE_ROOT_ID, surfaceId: 0, text: "AMain" },
+      { op: dom.OP_REMOVE_SURFACE, surfaceId: 1 },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 301, parentId: 0, surfaceId: 2, text: "BExceeds1" },
+    ])),
+    0,
+  );
+  assert.equal(host4.lastError?.code, "NODE_LIMIT_EXCEEDED");
+  assert.equal(host4.nodes.size, 1);
+
   host2.destroy();
   host3.destroy();
+  host4.destroy();
 
   console.log("web_dom_bounds: PASS (resource bounds + pre-flight DOM tree mutation validation + recovery)");
 }
