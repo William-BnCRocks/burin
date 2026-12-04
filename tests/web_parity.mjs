@@ -1100,9 +1100,7 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   islDef.suspend({ releaseContext: true });
   assert.equal(islDef.resume(), false, "Immediate resume before webglcontextlost must defer restore");
   assert.equal(cDef.stats().restoreCalls, 0, "restoreContext must not be invoked before webglcontextlost completes");
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 10));
   assert.equal(cDef.stats().restoreCalls, 1, "Deferred restoreContext must run after webglcontextlost");
   assert.equal(islDef.contextLost, false, "Deferred restore must complete and clear contextLost");
   islDef.destroy();
@@ -1283,15 +1281,59 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   cancelIsland.suspend({ releaseContext: true });
   cancelIsland.resume(); // queues restore on webglcontextlost
   cancelCanvas.triggerContextLost();
-  // Re-suspend before the scheduled microtask runs:
+  // Re-suspend before the scheduled restore task runs:
   cancelIsland.suspend({ releaseContext: true });
-  await Promise.resolve();
-  assert.equal(cancelRestoreCalls, 0, "Canceled restore microtask must not invoke restoreContext");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cancelRestoreCalls, 0, "Canceled restore task must not invoke restoreContext");
   assert.equal(cancelIsland._restorePending, false, "Canceled restore microtask must reset _restorePending");
   assert.equal(cancelIsland._lostViaExtension, true, "Canceled restore microtask must preserve _lostViaExtension");
   cancelIsland.resume();
   assert.equal(cancelRestoreCalls, 1, "Subsequent resume() must still call restoreContext()");
   cancelIsland.destroy();
+
+  // Regression tests for getouroboros[bot] #6190585608:
+  // 5) Invalid or missing buffer URIs on unbacked GLB buffers must be rejected.
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 64, uri: null }],
+    })),
+    /ERR_GLB_INVALID_BUFFER/,
+  );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 0 }, { byteLength: 64 }],
+    })),
+    /ERR_GLB_INVALID_BUFFER/,
+  );
+
+  // 6) Storage-less GLB accessors must still validate componentType and type.
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      accessors: [{ count: 1, componentType: "toString", type: "constructor" }],
+    })),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+
+  // 7) Echoed reqId / assetId / leaseId sanitize non-primitive objects to null so MessagePort replies never throw DataCloneError.
+  const objReq = { nonCloneable: () => {} };
+  const mismatchReply = leaseHost.handleSurfaceMessage("surf-1", {
+    type: "surface:asset_req",
+    surfaceId: "other-surf",
+    reqId: objReq,
+    assetId: objReq,
+  });
+  assert.equal(mismatchReply?.reqId, null, "Non-primitive reqId must be sanitized to null");
+  assert.equal(mismatchReply?.assetId, null, "Non-primitive assetId must be sanitized to null");
+  const badLeaseReply = leaseHost.handleSurfaceMessage("surf-1", {
+    type: "surface:lease_release",
+    reqId: objReq,
+    leaseId: objReq,
+  });
+  assert.equal(badLeaseReply?.reqId, null, "Non-primitive reqId on lease_release must be sanitized to null");
+  assert.equal(badLeaseReply?.leaseId, null, "Non-primitive leaseId on lease_release must be sanitized to null");
 
   leaseHost.destroy();
   island1.destroy();
