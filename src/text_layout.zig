@@ -307,39 +307,50 @@ pub const TextBlock = struct {
             var line_w: f32 = 0.0;
             var token_count: u32 = 0;
             var prev_cp: ?u21 = null;
+            var prev_span_idx: ?u16 = null;
 
             while (pos < text_len_u32) {
                 const pos_u32 = std.math.cast(u32, pos) orelse break;
                 const s_idx_opt = span_table.findAt(&wrap_cursor, pos_u32);
+                if (s_idx_opt != prev_span_idx) {
+                    prev_cp = null;
+                    prev_span_idx = s_idx_opt;
+                }
                 if (s_idx_opt) |s_idx| {
                     const sp = spans[s_idx];
-                    if (sp.is_pill and pos_u32 == sp.start_byte) {
-                        const pill_end: usize = @min(@as(usize, text_len_u32), @as(usize, sp.end_byte));
-                        const text_w = if (ga_opt) |ga|
-                            ga.measureWidthWeighted(text[pos..pill_end], px_height, sp.weight)
-                        else
-                            measureSliceDefault(text[pos..pill_end], px_height);
-                        const pad_total = (sp.pill_pad_x + sp.pill_border_width) * 2.0;
-                        const pill_w = text_w + pad_total;
-
-                        if (token_count > 0 and line_w + pill_w > max_width) {
-                            if (last_break_pos) |bp| {
-                                if (bp > line_start) {
-                                    pos = bp;
-                                    wrap_cursor = last_break_cursor;
-                                    line_w = width_at_break;
-                                }
-                            }
-                            break;
+                    if (sp.is_pill) {
+                        var pill_end: usize = span_table.activeSegmentEnd(wrap_cursor, pos_u32, s_idx, sp.end_byte, text_len_u32);
+                        if (std.mem.indexOfScalar(u8, text[pos..pill_end], '\n')) |nl_off| {
+                            pill_end = pos + nl_off;
                         }
-                        line_w += pill_w;
-                        pos = pill_end;
-                        prev_cp = null;
-                        token_count += 1;
-                        last_break_pos = pos;
-                        last_break_cursor = wrap_cursor;
-                        width_at_break = line_w;
-                        continue;
+                        if (pill_end > pos) {
+                            const text_w = if (ga_opt) |ga|
+                                ga.measureWidthWeighted(text[pos..pill_end], px_height, sp.weight)
+                            else
+                                measureSliceDefault(text[pos..pill_end], px_height);
+                            const pad_total = (sp.pill_pad_x + sp.pill_border_width) * 2.0;
+                            const pill_w = text_w + pad_total;
+
+                            if (token_count > 0 and line_w + pill_w > max_width) {
+                                if (last_break_pos) |bp| {
+                                    if (bp > line_start) {
+                                        pos = bp;
+                                        wrap_cursor = last_break_cursor;
+                                        line_w = width_at_break;
+                                    }
+                                }
+                                break;
+                            }
+                            line_w += pill_w;
+                            pos = pill_end;
+                            prev_cp = null;
+                            prev_span_idx = null;
+                            token_count += 1;
+                            last_break_pos = pos;
+                            last_break_cursor = wrap_cursor;
+                            width_at_break = line_w;
+                            continue;
+                        }
                     }
                 }
 
@@ -348,9 +359,6 @@ pub const TextBlock = struct {
                 if (step.cp == '\n') break;
 
                 const weight = if (s_idx_opt) |s_idx| spans[s_idx].weight else .regular;
-                if (s_idx_opt) |s_idx| {
-                    if (pos_u32 == spans[s_idx].start_byte) prev_cp = null;
-                }
                 const cw = measurePairAdvance(ga_opt, prev_cp, step.cp, px_height, weight);
 
                 if (step.cp == ' ') {
@@ -372,11 +380,7 @@ pub const TextBlock = struct {
 
                 line_w += cw;
                 prev_cp = step.cp;
-                const next_pos = pos + step.len;
-                if (s_idx_opt) |s_idx| {
-                    if ((std.math.cast(u32, next_pos) orelse text_len_u32) == spans[s_idx].end_byte) prev_cp = null;
-                }
-                pos = next_pos;
+                pos += step.len;
                 token_count += 1;
             }
 
@@ -900,4 +904,38 @@ test "TextBlock validates UTF-8 span boundaries and handles large span counts wi
     try std.testing.expect(!tb_overlap.span_rects[0].is_pill);
     try std.testing.expectEqual(@as(u32, 77), tb_overlap.span_rects[1].span_id);
     try std.testing.expect(tb_overlap.span_rects[1].is_pill);
+
+    // Split pill around a higher-priority inner span and pill whose start is covered by a higher-priority span
+    // both measure pill padding on every active pill fragment so line width and wrapping match span_rects.
+    const split_text = "abcd";
+    const split_spans = [_]TextSpanStyle{
+        .{ .start_byte = 2, .end_byte = 3, .span_id = 1, .is_pill = false },
+        .{ .start_byte = 0, .end_byte = 4, .span_id = 2, .is_pill = true },
+    };
+    var tb_split: TextBlock = .{};
+    tb_split.layoutStyledRuns(null, split_text, 14, 1.3, 400.0, &split_spans);
+    try std.testing.expectEqual(@as(u32, 1), tb_split.line_count);
+    try std.testing.expectEqual(@as(u32, 3), tb_split.span_rect_count);
+    const total_rect_w = tb_split.span_rects[0].rect[2] + tb_split.span_rects[1].rect[2] + tb_split.span_rects[2].rect[2];
+    try std.testing.expectApproxEqAbs(total_rect_w, tb_split.lines[0].width, 0.01);
+
+    // With a 50 px wrap limit, the second pill fragment wraps onto line 2 instead of overflowing 50 px.
+    var tb_split_wrap: TextBlock = .{};
+    tb_split_wrap.layoutStyledRuns(null, split_text, 14, 1.3, 50.0, &split_spans);
+    try std.testing.expect(tb_split_wrap.line_count >= 2);
+    for (tb_split_wrap.lines[0..tb_split_wrap.line_count]) |ln| {
+        try std.testing.expect(ln.width <= 50.01);
+    }
+
+    // Higher-priority plain span covering the pill's start [0, 2) still measures pill padding on [2, 4).
+    const prefix_spans = [_]TextSpanStyle{
+        .{ .start_byte = 0, .end_byte = 2, .span_id = 3, .is_pill = false },
+        .{ .start_byte = 0, .end_byte = 4, .span_id = 4, .is_pill = true },
+    };
+    var tb_prefix: TextBlock = .{};
+    tb_prefix.layoutStyledRuns(null, split_text, 14, 1.3, 400.0, &prefix_spans);
+    try std.testing.expectEqual(@as(u32, 1), tb_prefix.line_count);
+    try std.testing.expectEqual(@as(u32, 2), tb_prefix.span_rect_count);
+    const prefix_rect_w = tb_prefix.span_rects[0].rect[2] + tb_prefix.span_rects[1].rect[2];
+    try std.testing.expectApproxEqAbs(prefix_rect_w, tb_prefix.lines[0].width, 0.01);
 }

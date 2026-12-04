@@ -488,11 +488,14 @@ fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
             const n_groups = readU32Be(cmap, sub_off + 12) orelse return error.InvalidTableBounds;
             if (@as(u64, 16) + @as(u64, n_groups) * 12 > decl_len) return error.InvalidTableBounds;
             var gi: usize = 0;
+            var prev_end_cp: u32 = 0;
             while (gi < @as(usize, n_groups)) : (gi += 1) {
                 const goff = sub_off + 16 + gi * 12;
                 const start_cp = readU32Be(cmap, goff) orelse return error.InvalidTableBounds;
                 const end_cp = readU32Be(cmap, goff + 4) orelse return error.InvalidTableBounds;
                 if (start_cp > end_cp) return error.InvalidTableBounds;
+                if (gi > 0 and start_cp <= prev_end_cp) return error.InvalidTableBounds;
+                prev_end_cp = end_cp;
             }
         } else if (fmt == 4) {
             const decl_len = readU16Be(cmap, sub_off + 2) orelse return error.InvalidTableBounds;
@@ -507,10 +510,13 @@ fn validateCmapTable(cmap: []const u8) TtfLoadError!void {
             const delta_off: usize = start_off + seg_count_x2;
             const range_off: usize = delta_off + seg_count_x2;
             var si: usize = 0;
+            var prev_end_code: u16 = 0;
             while (si < seg_count) : (si += 1) {
                 const end_code = readU16Be(cmap, end_off + si * 2) orelse return error.InvalidTableBounds;
                 const start_code = readU16Be(cmap, start_off + si * 2) orelse return error.InvalidTableBounds;
                 if (start_code > end_code) return error.InvalidTableBounds;
+                if (si > 0 and start_code <= prev_end_code) return error.InvalidTableBounds;
+                prev_end_code = end_code;
                 const id_range_pos = range_off + si * 2;
                 const id_range = readU16Be(cmap, id_range_pos) orelse return error.InvalidTableBounds;
                 if (id_range != 0) {
@@ -2195,6 +2201,13 @@ test "TTF: loadFromSlice rejects malformed cmap format-4 idRangeOffset and trunc
     const loca_dir_off = 12 + 6 * 16;
     std.mem.writeInt(u32, bad_loca[loca_dir_off + 12 ..][0..4], 4, .big);
     try std.testing.expectError(error.InvalidTableBounds, face.loadFromSlice(bad_loca[0..ttf_len]));
+    try std.testing.expect(!face.loaded);
+
+    // 3. Unordered or overlapping format-4 cmap segments (segment 1 startCode <= segment 0 endCode) must fail up front.
+    var unordered_cmap = base_ttf;
+    const st_off = sub_off + 22;
+    std.mem.writeInt(u16, unordered_cmap[st_off + 2 ..][0..2], 'A', .big);
+    try std.testing.expectError(error.InvalidTableBounds, face.loadFromSlice(unordered_cmap[0..ttf_len]));
     try std.testing.expect(!face.loaded);
 }
 
