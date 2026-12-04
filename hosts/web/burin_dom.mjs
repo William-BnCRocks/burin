@@ -197,7 +197,7 @@ export class BurinWebGL2Island {
       if (this._restoreQueued && !this.destroyed && !this.suspended && this._loseContextExt && typeof this._loseContextExt.restoreContext === "function") {
         this._restoreQueued = false;
         this._restorePending = true;
-        Promise.resolve().then(() => {
+        setTimeout(() => {
           if (this.destroyed || this.suspended || !this.gl) {
             this._restorePending = false;
             return;
@@ -208,7 +208,7 @@ export class BurinWebGL2Island {
           }
           this._lostViaExtension = false;
           this._loseContextExt?.restoreContext?.();
-        });
+        }, 0);
       }
     };
     this._onContextRestored = () => {
@@ -1280,8 +1280,17 @@ export function parseGlbContainer(input, options = {}) {
     if (!buf || typeof buf !== "object" || !Number.isInteger(buf.byteLength) || buf.byteLength < 0) {
       throw new Error("ERR_GLB_INVALID_BUFFER");
     }
-    if (i === 0 && buf.uri === undefined && buf.byteLength > binChunk.byteLength) {
-      throw new Error("ERR_GLB_BUFFER_OUT_OF_BOUNDS");
+    if (buf.uri !== undefined) {
+      if (typeof buf.uri !== "string" || buf.uri.length === 0) {
+        throw new Error("ERR_GLB_INVALID_BUFFER");
+      }
+    } else {
+      if (i !== 0) {
+        throw new Error("ERR_GLB_INVALID_BUFFER");
+      }
+      if (buf.byteLength > binChunk.byteLength) {
+        throw new Error("ERR_GLB_BUFFER_OUT_OF_BOUNDS");
+      }
     }
   }
 
@@ -1356,7 +1365,12 @@ export function parseGlbContainer(input, options = {}) {
     const accType = acc.type !== undefined ? acc.type : "SCALAR";
     const compSize = acc.componentType !== undefined ? (GLB_COMPONENT_BYTES[acc.componentType] || 0) : 4;
     const isMatrixType = accType === "MAT2" || accType === "MAT3" || accType === "MAT4";
-    const { elemStride, elemSpan } = compSize > 0 ? glbElementLayout(accType, compSize) : { elemStride: 0, elemSpan: 0 };
+    const { elemStride, elemSpan } = (typeof accType === "string" && compSize > 0)
+      ? glbElementLayout(accType, compSize)
+      : { elemStride: 0, elemSpan: 0 };
+    if (compSize === 0 || elemStride === 0) {
+      throw new Error("ERR_GLB_INVALID_ACCESSOR_TYPE");
+    }
     if (acc.bufferView !== undefined) {
       if (!Number.isInteger(acc.bufferView) || acc.bufferView < 0 || acc.bufferView >= bufferViews.length) {
         throw new Error("ERR_GLB_ACCESSOR_BUFFERVIEW_INDEX");
@@ -1864,12 +1878,15 @@ export class BurinSurfaceAssetLeaseHost {
     const knownReplyType = typeof msg.type === "string" ? replyTypeFor[msg.type] : undefined;
     if (typeof knownReplyType !== "string") return null;
 
+    const safeId = (v) => (typeof v === "string" || (typeof v === "number" && Number.isFinite(v))) ? v : null;
+    const safeReqId = safeId(msg.reqId);
+
     if (msg.surfaceId !== undefined && msg.surfaceId !== boundSurfaceId) {
       const errMsg = {
         type: knownReplyType,
-        reqId: msg.reqId ?? null,
+        reqId: safeReqId,
         surfaceId: boundSurfaceId,
-        assetId: msg.assetId ?? null,
+        assetId: safeId(msg.assetId),
         ok: false,
         error: "ERR_SURFACE_MISMATCH",
       };
@@ -1888,7 +1905,7 @@ export class BurinSurfaceAssetLeaseHost {
           type: "host:suspend_ack_ok",
           surfaceId: boundSurfaceId,
           suspendId: rec.suspendId,
-          reqId: msg.reqId ?? null,
+          reqId: safeReqId,
           ok: ackMatches,
         };
         this._postToSurface(rec, res);
@@ -1900,7 +1917,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (rec.suspended) {
           const res = {
             type: "host:lease_res",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             assetId,
             ok: false,
@@ -1912,7 +1929,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (!rec.allowedAssets.has(assetId)) {
           const res = {
             type: "host:lease_res",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             assetId,
             ok: false,
@@ -1925,7 +1942,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (!asset) {
           const res = {
             type: "host:lease_res",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             assetId,
             ok: false,
@@ -1940,7 +1957,7 @@ export class BurinSurfaceAssetLeaseHost {
           if (this._countSurfaceLeases(boundSurfaceId) >= this.maxLeasesPerSurface) {
             const res = {
               type: "host:lease_res",
-              reqId: msg.reqId ?? null,
+              reqId: safeReqId,
               surfaceId: boundSurfaceId,
               assetId,
               ok: false,
@@ -1958,7 +1975,7 @@ export class BurinSurfaceAssetLeaseHost {
         }
         const res = {
           type: "host:lease_res",
-          reqId: msg.reqId ?? null,
+          reqId: safeReqId,
           surfaceId: boundSurfaceId,
           assetId,
           ok: true,
@@ -1976,9 +1993,9 @@ export class BurinSurfaceAssetLeaseHost {
         if (!lease || lease.surfaceId !== boundSurfaceId) {
           const res = {
             type: "host:lease_released",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
-            leaseId: msg.leaseId ?? null,
+            leaseId: safeId(msg.leaseId),
             ok: false,
             error: "ERR_INVALID_LEASE",
           };
@@ -1988,7 +2005,7 @@ export class BurinSurfaceAssetLeaseHost {
         this.leases.delete(lease.leaseId);
         const res = {
           type: "host:lease_released",
-          reqId: msg.reqId ?? null,
+          reqId: safeReqId,
           surfaceId: boundSurfaceId,
           leaseId: lease.leaseId,
           ok: true,
@@ -2001,7 +2018,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (rec.suspended) {
           const res = {
             type: "host:frame_ack",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             ok: false,
             error: "ERR_SURFACE_SUSPENDED",
@@ -2013,7 +2030,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (!lease || lease.surfaceId !== boundSurfaceId) {
           const res = {
             type: "host:frame_ack",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             ok: false,
             error: "ERR_INVALID_LEASE",
@@ -2035,7 +2052,7 @@ export class BurinSurfaceAssetLeaseHost {
         });
         const res = {
           type: "host:frame_ack",
-          reqId: msg.reqId ?? null,
+          reqId: safeReqId,
           surfaceId: boundSurfaceId,
           leaseId: lease.leaseId,
           ok: true,
@@ -2049,7 +2066,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (rec.suspended) {
           const res = {
             type: "host:asset_res",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             assetId,
             ok: false,
@@ -2061,7 +2078,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (!rec.allowedAssets.has(assetId)) {
           const res = {
             type: "host:asset_res",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             assetId,
             ok: false,
@@ -2074,7 +2091,7 @@ export class BurinSurfaceAssetLeaseHost {
         if (!asset || asset._consuming) {
           const res = {
             type: "host:asset_res",
-            reqId: msg.reqId ?? null,
+            reqId: safeReqId,
             surfaceId: boundSurfaceId,
             assetId,
             ok: false,
@@ -2089,7 +2106,7 @@ export class BurinSurfaceAssetLeaseHost {
         );
         const res = {
           type: "host:asset_res",
-          reqId: msg.reqId ?? null,
+          reqId: safeReqId,
           surfaceId: boundSurfaceId,
           assetId,
           ok: true,
