@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const HOSTILE_STACK_BYTES: u64 = 1024 * 1024;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -24,6 +26,7 @@ pub fn build(b: *std.Build) void {
         .name = "consumer-smoke",
         .root_module = root_module,
     });
+    exe.stack_size = HOSTILE_STACK_BYTES;
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
@@ -33,6 +36,7 @@ pub fn build(b: *std.Build) void {
     const unit_tests = b.addTest(.{
         .root_module = root_module,
     });
+    unit_tests.stack_size = HOSTILE_STACK_BYTES;
     const run_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run the hostile consumer smoke test suite");
     test_step.dependOn(&run_tests.step);
