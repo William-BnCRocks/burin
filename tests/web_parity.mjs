@@ -610,10 +610,756 @@ async function checkWasmAndDomHostParity() {
   assert.ok(unmountedIslands.includes(16), "destroy() must invoke onUnmountIsland for mounted islands");
 }
 
+
+async function checkSurfaceAssetLeaseAndLifecycleParity() {
+  // 1. Binary glTF 2.0 (.glb) container builder (including Float32Array views) & strict bounds parser
+  const floatVerts = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const validGlb = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0", generator: "burin-test" },
+      scenes: [{ nodes: [0] }],
+      nodes: [{ name: "RootRig", mesh: 0 }],
+      materials: [{ name: "Mat0" }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3" }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }],
+      buffers: [{ byteLength: 36 }],
+    },
+    floatVerts,
+  );
+  const parsed = dom.parseGlbContainer(validGlb);
+  assert.equal(parsed.version, 2, "parseGlbContainer must report glTF version 2");
+  assert.equal(parsed.summary.meshCount, 1, "parseGlbContainer must count meshes");
+  assert.equal(parsed.summary.bufferByteLength, 36, "buildGlbContainer must accept Float32Array typed array views");
+
+  // Valid GLB with an unknown trailing extension chunk must be accepted (unknown chunks skipped per glTF 2.0)
+  const extChunk = new Uint8Array(12);
+  const extDv = new DataView(extChunk.buffer);
+  extDv.setUint32(0, 4, true);
+  extDv.setUint32(4, 0x54534554, true); // "TEST"
+  const glbWithExt = new Uint8Array(validGlb.byteLength + extChunk.byteLength);
+  glbWithExt.set(validGlb, 0);
+  glbWithExt.set(extChunk, validGlb.byteLength);
+  new DataView(glbWithExt.buffer).setUint32(8, glbWithExt.byteLength, true);
+  const parsedExt = dom.parseGlbContainer(glbWithExt);
+  assert.equal(parsedExt.summary.meshCount, 1, "parseGlbContainer must skip unknown 4-byte-aligned extension chunks");
+
+  // Reject malformed .glb inputs: bad magic, negative byteOffset, out-of-bounds accessor span, bad mesh primitive index, excessive vertices
+  const badMagic = validGlb.slice();
+  badMagic[0] = 0x00;
+  assert.throws(() => dom.parseGlbContainer(badMagic), /ERR_GLB_BAD_MAGIC/, "Must reject invalid GLB magic");
+
+  const negOffsetGlb = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      bufferViews: [{ buffer: 0, byteOffset: -4, byteLength: 16 }],
+      buffers: [{ byteLength: 36 }],
+    },
+    floatVerts,
+  );
+  assert.throws(() => dom.parseGlbContainer(negOffsetGlb), /ERR_GLB_INVALID_BUFFERVIEW_OFFSET/, "Must reject negative bufferView.byteOffset");
+
+  const oobAccGlb = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }],
+      accessors: [{ bufferView: 0, byteOffset: 24, componentType: 5126, count: 3, type: "VEC3" }],
+      buffers: [{ byteLength: 36 }],
+    },
+    floatVerts,
+  );
+  assert.throws(() => dom.parseGlbContainer(oobAccGlb), /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/, "Must reject accessor exceeding bufferView.byteLength");
+
+  const badMeshRefGlb = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: "VEC3" }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 9 } }] }],
+      buffers: [{ byteLength: 36 }],
+    },
+    floatVerts,
+  );
+  assert.throws(() => dom.parseGlbContainer(badMeshRefGlb), /ERR_GLB_INVALID_PRIMITIVE_ATTRIBUTE/, "Must reject out-of-range mesh attribute accessor index");
+
+  // 2. Async WebGL2 context loss/restore, suspended restore atlas preservation, and destroyed island no-op
+  const makeAsyncFakeCanvas = () => {
+    let lost = false;
+    let drawCalls = 0;
+    let texUploads = 0;
+    let loseCalls = 0;
+    let restoreCalls = 0;
+    const uploadedTextures = [];
+    const listeners = { webglcontextlost: [], webglcontextrestored: [] };
+    const dispatch = (type) => {
+      for (const fn of (listeners[type] || []).slice()) {
+        fn({ preventDefault() {} });
+      }
+    };
+    const loseExt = {
+      loseContext: () => {
+        loseCalls += 1;
+        lost = true;
+        queueMicrotask(() => dispatch("webglcontextlost"));
+      },
+      restoreContext: () => {
+        restoreCalls += 1;
+        queueMicrotask(() => {
+          lost = false;
+          dispatch("webglcontextrestored");
+        });
+      },
+    };
+    const gl = {
+      VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+      TEXTURE0: 5, TEXTURE1: 6, TEXTURE_2D: 7, TEXTURE_MIN_FILTER: 8, TEXTURE_MAG_FILTER: 9,
+      TEXTURE_WRAP_S: 10, TEXTURE_WRAP_T: 11, LINEAR: 12, CLAMP_TO_EDGE: 13,
+      UNPACK_ALIGNMENT: 14, RGBA8: 15, RGBA: 16, R8: 17, RED: 18, UNSIGNED_BYTE: 19,
+      ARRAY_BUFFER: 20, FLOAT: 21, UNSIGNED_INT: 22, COLOR_BUFFER_BIT: 23, BLEND: 24,
+      ONE: 100, SRC_ALPHA: 101, ONE_MINUS_SRC_ALPHA: 102, STREAM_DRAW: 25, TRIANGLES: 26,
+      isContextLost: () => lost,
+      createShader: () => (lost ? null : {}),
+      shaderSource: (sh) => { if (!sh) throw new Error("shaderSource(null)"); },
+      compileShader: (sh) => { if (!sh) throw new Error("compileShader(null)"); },
+      getShaderParameter: (sh) => Boolean(sh),
+      getShaderInfoLog: () => "lost",
+      deleteShader: () => {},
+      createProgram: () => (lost ? null : {}),
+      attachShader: () => {}, linkProgram: () => {},
+      getProgramParameter: (p) => Boolean(p),
+      getProgramInfoLog: () => "lost",
+      deleteProgram: () => {},
+      createVertexArray: () => ({}), bindVertexArray: () => {}, deleteVertexArray: () => {},
+      createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, deleteBuffer: () => {},
+      createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
+      texParameteri: () => {}, pixelStorei: () => {},
+      texImage2D: (_t, _l, _ifmt, w, h, _b, _f, _ty, data) => { texUploads += 1; uploadedTextures.push({ w, h, bytes: data ? Uint8Array.from(data) : null }); },
+      deleteTexture: () => {},
+      getUniformLocation: () => ({}), enableVertexAttribArray: () => {},
+      vertexAttribPointer: () => {}, vertexAttribIPointer: () => {}, vertexAttribDivisor: () => {},
+      viewport: () => {}, clearColor: () => {}, clear: () => {},
+      enable: () => {}, blendFuncSeparate: () => {},
+      useProgram: () => {}, uniform2f: () => {}, uniform1i: () => {},
+      drawArraysInstanced: () => { drawCalls += 1; },
+      getExtension: (name) => (name === "WEBGL_lose_context" ? loseExt : null),
+    };
+    return {
+      width: 120,
+      height: 80,
+      getContext: () => gl,
+      addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+      removeEventListener: (t, fn) => {
+        const arr = listeners[t] || [];
+        const i = arr.indexOf(fn);
+        if (i >= 0) arr.splice(i, 1);
+      },
+      triggerContextLost: () => { lost = true; dispatch("webglcontextlost"); },
+      triggerContextRestored: () => { lost = false; dispatch("webglcontextrestored"); },
+      stats: () => ({ drawCalls, texUploads, loseCalls, restoreCalls, lost, uploadedTextures }),
+    };
+  };
+
+  const c1 = makeAsyncFakeCanvas();
+  const c2 = makeAsyncFakeCanvas();
+  const c3 = makeAsyncFakeCanvas();
+  const island1 = new dom.BurinWebGL2Island(c1);
+  const island2 = new dom.BurinWebGL2Island(c2);
+  const island3 = new dom.BurinWebGL2Island(c3);
+  island1.uploadGlyphAtlasR8(16, 16, new Uint8Array(256).fill(0x7f));
+  island1.drawInstances(120, 80, new Uint8Array(128));
+  assert.equal(c1.stats().drawCalls, 1);
+
+  // Release context asynchronously, then resume() — must NOT crash while context is still lost
+  island1.suspend({ releaseContext: true });
+  await Promise.resolve();
+  assert.equal(island1.contextLost, true);
+  assert.equal(island1.resume(), false, "resume() must defer resource init while async context restore is pending");
+  await Promise.resolve();
+  assert.equal(island1.contextLost, false, "webglcontextrestored must complete async restore");
+  island1.drawInstances(120, 80, new Uint8Array(128));
+  assert.equal(c1.stats().drawCalls, 2, "Restored island must draw instances after async webglcontextrestored");
+
+  // Context restore occurring while suspended must NOT leave atlases blank when resumed later
+  island1.suspend();
+  c1.triggerContextLost();
+  c1.triggerContextRestored();
+  const uploadsBeforeResume = c1.stats().uploadedTextures.length;
+  assert.equal(island1.resume(), true);
+  const newUploads = c1.stats().uploadedTextures.slice(uploadsBeforeResume);
+  const glyphUpload = newUploads.find((u) => u.w === 16 && u.h === 16 && u.bytes && u.bytes.length === 256 && u.bytes[0] === 0x7f && u.bytes[255] === 0x7f);
+  assert.ok(glyphUpload, "resume() after suspended context restore must re-upload cached 16x16 0x7f glyph atlas");
+
+  // Destroyed island must remain dead on resume()
+  const cDead = makeAsyncFakeCanvas();
+  const deadIsland = new dom.BurinWebGL2Island(cDead);
+  deadIsland.destroy();
+  assert.equal(deadIsland.destroyed, true);
+  assert.equal(deadIsland.resume(), false, "resume() on destroyed island must return false and stay dead");
+  assert.equal(deadIsland.suspend(), false, "suspend() on destroyed island must return false");
+
+  // 3. BurinSurfaceAssetLeaseHost security, lease limits, release, revocation, and eviction cleanup
+  const makeMockPort = () => {
+    const outbox = [];
+    const transfers = [];
+    const listeners = [];
+    return {
+      outbox,
+      transfers,
+      listeners,
+      postMessage(msg, transferList = []) {
+        outbox.push(msg);
+        transfers.push(transferList);
+      },
+      addEventListener(type, fn) {
+        if (type === "message") listeners.push(fn);
+      },
+      removeEventListener(type, fn) {
+        const i = listeners.indexOf(fn);
+        if (i >= 0) listeners.splice(i, 1);
+      },
+      emitFromSurface(data) {
+        for (const fn of listeners.slice()) fn({ data });
+      },
+    };
+  };
+
+  const poseEvents = [];
+  const evictedSurfaces = [];
+  const leaseHost = new dom.BurinSurfaceAssetLeaseHost({
+    maxActiveWebGL2Contexts: 2,
+    maxLeasesPerSurface: 2,
+    maxSingleAssetBytes: 1024,
+    evictionTimeoutMs: 25,
+    onScenePose: (ev) => poseEvents.push(ev),
+    onEvictSurface: (surfaceId, reason) => evictedSurfaces.push({ surfaceId, reason }),
+  });
+
+  // Oversized asset rejected before copy
+  assert.throws(
+    () => leaseHost.registerAsset("huge.bin", { bytes: new Uint8Array(2048) }),
+    /ERR_ASSET_TOO_LARGE/,
+    "registerAsset must reject oversized buffers before copying",
+  );
+
+  leaseHost.registerAsset("hero_rig.glb", { bytes: validGlb, mimeType: "model/gltf-binary" });
+  const mp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+  leaseHost.registerAsset("intro_cut.mp4", { bytes: mp4Bytes, mimeType: "video/mp4" });
+  leaseHost.registerAsset("oneshot.bin", { bytes: new Uint8Array([1, 2, 3, 4]), oneShot: true });
+
+  const port1 = makeMockPort();
+  const port2 = makeMockPort();
+  const port3 = makeMockPort();
+
+  leaseHost.attachSurface("surf-1", {
+    target: port1,
+    island: island1,
+    allowedAssets: ["hero_rig.glb", "intro_cut.mp4", "oneshot.bin"],
+    usesWebGL2: true,
+    enforceSuspendAck: true,
+  });
+  leaseHost.attachSurface("surf-2", {
+    target: port2,
+    island: island2,
+    allowedAssets: ["intro_cut.mp4"],
+    usesWebGL2: true,
+  });
+
+  // Lease deduplication per (surfaceId, assetId)
+  port1.emitFromSurface({ type: "surface:lease_req", reqId: "L-1", assetId: "hero_rig.glb" });
+  const lease1 = port1.outbox.at(-1);
+  assert.equal(lease1?.ok, true);
+  port1.emitFromSurface({ type: "surface:lease_req", reqId: "L-1B", assetId: "hero_rig.glb" });
+  assert.equal(port1.outbox.at(-1)?.leaseId, lease1.leaseId, "Repeated lease_req for same asset must deduplicate leaseId");
+
+  // Cross-surface leaseId reuse must fail with ERR_INVALID_LEASE
+  port2.emitFromSurface({ type: "surface:scene_pose", reqId: "X-1", leaseId: lease1.leaseId, camera: { fov: 45 } });
+  assert.equal(port2.outbox.at(-1)?.type, "host:frame_ack");
+  assert.equal(port2.outbox.at(-1)?.error, "ERR_INVALID_LEASE");
+
+  // Mismatched surfaceId on scene_pose must reply with host:frame_ack, and unknown message types must be ignored
+  port2.emitFromSurface({ type: "surface:scene_pose", reqId: "M-1", surfaceId: "surf-1", leaseId: lease1.leaseId });
+  assert.equal(port2.outbox.at(-1)?.type, "host:frame_ack", "Mismatched surfaceId on scene_pose must reply with host:frame_ack");
+  assert.equal(port2.outbox.at(-1)?.error, "ERR_SURFACE_MISMATCH");
+  const outLenBeforeUnknown = port2.outbox.length;
+  port2.emitFromSurface({ type: "surface:unknown_op", surfaceId: "surf-1" });
+  assert.equal(port2.outbox.length, outLenBeforeUnknown, "Unknown message types must be ignored");
+
+  // Non-object camera in scene_pose must be sanitized to null
+  port1.emitFromSurface({ type: "surface:scene_pose", reqId: "P-BADCAM", leaseId: lease1.leaseId, camera: "not-an-object" });
+  assert.equal(poseEvents.at(-1)?.camera, null, "Non-object camera must be sanitized to null");
+
+  // Explicit lease release
+  port1.emitFromSurface({ type: "surface:lease_release", reqId: "REL-1", leaseId: lease1.leaseId });
+  assert.equal(port1.outbox.at(-1)?.type, "host:lease_released");
+  assert.equal(port1.outbox.at(-1)?.ok, true);
+
+  // oneShot asset transfer revokes asset after first fetch
+  port1.emitFromSurface({ type: "surface:asset_req", reqId: "OS-1", assetId: "oneshot.bin" });
+  assert.equal(port1.outbox.at(-1)?.ok, true);
+  port1.emitFromSurface({ type: "surface:asset_req", reqId: "OS-2", assetId: "oneshot.bin" });
+  assert.equal(port1.outbox.at(-1)?.error, "ERR_ASSET_NOT_FOUND", "oneShot asset must be unregistered after first transfer");
+
+  // Suspending surf-1 rejects both lease_req and asset_req, and surface:suspend_ack cancels eviction watchdog
+  leaseHost.attachSurface("surf-3", {
+    target: port3,
+    island: island3,
+    allowedAssets: ["hero_rig.glb"],
+    usesWebGL2: true,
+    enforceSuspendAck: true,
+  });
+  const surf1SuspendMsg = port1.outbox.at(-1);
+  assert.equal(surf1SuspendMsg?.type, "host:suspend");
+  assert.ok(Number.isInteger(surf1SuspendMsg?.suspendId) && surf1SuspendMsg.suspendId > 0);
+  port1.emitFromSurface({ type: "surface:suspend_ack", suspendId: surf1SuspendMsg.suspendId });
+  port1.emitFromSurface({ type: "surface:lease_req", reqId: "S-L", assetId: "hero_rig.glb" });
+  assert.equal(port1.outbox.at(-1)?.error, "ERR_SURFACE_SUSPENDED");
+  port1.emitFromSurface({ type: "surface:asset_req", reqId: "S-A", assetId: "intro_cut.mp4" });
+  assert.equal(port1.outbox.at(-1)?.error, "ERR_SURFACE_SUSPENDED");
+
+  // Evicting surf-3 on missing suspend_ack must clean up listener, leases, and surface entry
+  port3.emitFromSurface({ type: "surface:lease_req", reqId: "L-3", assetId: "hero_rig.glb" });
+  assert.equal(port3.outbox.at(-1)?.ok, true);
+  leaseHost.suspendSurface("surf-3", "tab_hidden");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(evictedSurfaces.length, 1, "Only uncooperative surf-3 (not acked surf-1) must be evicted");
+  assert.equal(evictedSurfaces[0].surfaceId, "surf-3");
+  assert.equal(port3.listeners.length, 0, "Evicted surface message listener must be removed");
+  assert.equal(leaseHost.surfaces.has("surf-3"), false, "Evicted surface record must be detached");
+
+  // Regression 1: valid surface:suspend_ack must post host:suspend_ack_ok back to surface with reqId
+  port1.emitFromSurface({ type: "surface:suspend_ack", reqId: "ACK-42", suspendId: surf1SuspendMsg.suspendId });
+  const ackMsg = port1.outbox.at(-1);
+  assert.equal(ackMsg?.type, "host:suspend_ack_ok");
+  assert.equal(ackMsg?.surfaceId, "surf-1");
+  assert.equal(ackMsg?.reqId, "ACK-42");
+  assert.equal(ackMsg?.ok, true);
+
+  // Regression 2: resumeSurface on a destroyed island must return false and must NOT displace active contexts
+  const destroyedIsland = new dom.BurinWebGL2Island(makeAsyncFakeCanvas());
+  const port4 = makeMockPort();
+  leaseHost.attachSurface("surf-4", {
+    target: port4,
+    island: destroyedIsland,
+    allowedAssets: ["hero_rig.glb"],
+    usesWebGL2: true,
+  });
+  leaseHost.suspendSurface("surf-4", "test");
+  destroyedIsland.destroy();
+  const activeBefore = leaseHost.activeWebGL2ContextCount();
+  assert.equal(leaseHost.resumeSurface("surf-4"), false, "Destroyed island must fail resumeSurface");
+  assert.equal(leaseHost.surfaces.get("surf-4")?.suspended, true, "Destroyed island surface must remain suspended");
+  assert.equal(leaseHost.activeWebGL2ContextCount(), activeBefore, "Destroyed island must not displace active contexts");
+
+  // Regression 3: rapid suspend/resume while async restoreContext is pending must not wedge restore
+  const asyncCanvas = makeAsyncFakeCanvas();
+  const asyncIsland = new dom.BurinWebGL2Island(asyncCanvas);
+  let loseCalls = 0;
+  let restoreCalls = 0;
+  let glLostFlag = false;
+  asyncIsland.gl.isContextLost = () => glLostFlag;
+  asyncIsland.gl.getExtension = (name) => {
+    if (name !== "WEBGL_lose_context") return null;
+    return {
+      loseContext() {
+        loseCalls += 1;
+        glLostFlag = true;
+      },
+      restoreContext() {
+        restoreCalls += 1;
+      },
+    };
+  };
+  assert.equal(asyncIsland.suspend({ releaseContext: true }), true);
+  assert.equal(loseCalls, 1);
+  asyncIsland._onContextLost({ preventDefault() {} });
+  assert.equal(asyncIsland.resume(), false, "Async restore must return false until webglcontextrestored fires");
+  assert.equal(restoreCalls, 1);
+  // Rapidly re-suspend (without releaseContext) BEFORE webglcontextrestored arrives
+  assert.equal(asyncIsland.suspend(), true);
+  assert.equal(loseCalls, 1, "Must not call loseContext again while already lost/restoring");
+  // Now async restore completes while suspended
+  glLostFlag = false;
+  asyncIsland._onContextRestored();
+  // Next resume must succeed immediately without calling restoreContext on a live context
+  assert.equal(asyncIsland.resume(), true, "Subsequent resume must succeed without wedging _restorePending");
+  assert.equal(restoreCalls, 1, "Must not call restoreContext on already-live context");
+  asyncIsland.destroy();
+
+  // Regression 4: parseGlbContainer bounds buffer[0].byteLength, empty buffers, MAT2/MAT3 alignment, and acc.sparse
+  const buildGlb = (jsonObj, binBytes) => {
+    const enc = new TextEncoder();
+    const rawJson = enc.encode(JSON.stringify(jsonObj));
+    const jsonPad = (4 - (rawJson.byteLength & 3)) & 3;
+    const jsonLen = rawJson.byteLength + jsonPad;
+    const binPad = binBytes ? ((4 - (binBytes.byteLength & 3)) & 3) : 0;
+    const binLen = binBytes ? (binBytes.byteLength + binPad) : 0;
+    const totalLen = 12 + 8 + jsonLen + (binBytes ? (8 + binLen) : 0);
+    const out = new Uint8Array(totalLen);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x46546c67, true);
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, totalLen, true);
+    dv.setUint32(12, jsonLen, true);
+    dv.setUint32(16, 0x4e4f534a, true);
+    out.set(rawJson, 20);
+    for (let i = 0; i < jsonPad; i++) out[20 + rawJson.byteLength + i] = 0x20;
+    if (binBytes) {
+      const binOff = 20 + jsonLen;
+      dv.setUint32(binOff, binLen, true);
+      dv.setUint32(binOff + 4, 0x004e4942, true);
+      out.set(binBytes, binOff + 8);
+    }
+    return out;
+  };
+  // 4a: bufferView exceeding buffers[0].byteLength (even if <= padded binChunk.byteLength) must fail
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 5 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 8 }],
+    }, new Uint8Array(5))),
+    /ERR_GLB_BUFFERVIEW_OUT_OF_BOUNDS/,
+  );
+  // 4b: bufferView referencing buffer index when buffers array is empty must fail
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+    }, new Uint8Array(8))),
+    /ERR_GLB_INVALID_BUFFER_INDEX/,
+  );
+  // 4c: MAT2 of UNSIGNED_BYTE requires 8 bytes per element (4-byte column alignment), not 4
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 4 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+      accessors: [{ bufferView: 0, componentType: 5121, count: 1, type: "MAT2" }],
+    }, new Uint8Array(4))),
+    /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/,
+  );
+  // 4d: MAT3 of UNSIGNED_SHORT requires 24 bytes per element, not 18
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 18 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 18 }],
+      accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+    }, new Uint8Array(18))),
+    /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/,
+  );
+  // 4e: sparse accessor with out-of-bounds values bufferView must fail
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 12 }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: 4 },
+        { buffer: 0, byteOffset: 4, byteLength: 8 },
+      ],
+      accessors: [{
+        componentType: 5126,
+        count: 4,
+        type: "VEC3",
+        sparse: {
+          count: 1,
+          indices: { bufferView: 0, componentType: 5123 },
+          values: { bufferView: 1 },
+        },
+      }],
+    }, new Uint8Array(12))),
+    /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/,
+  );
+  // 4f: prototype property names on GLB accessor type/componentType/sparse must be rejected
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 4 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 1000, type: "constructor" }],
+    }, new Uint8Array(4))),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 4 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+      accessors: [{ bufferView: 0, componentType: "toString", count: 1, type: "SCALAR" }],
+    }, new Uint8Array(4))),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+  // 4g: prototype property name as msg.type in handleSurfaceMessage must be ignored without throwing
+  const outLenBeforeProto = port1.outbox.length;
+  assert.equal(leaseHost.handleSurfaceMessage("surf-1", { type: "toString", surfaceId: "other" }), null);
+  assert.equal(port1.outbox.length, outLenBeforeProto, "Prototype msg.type must be ignored without posting");
+
+  // 4h. Immediate resume() before webglcontextlost defers restoreContext() until after the loss event completes
+  const cDef = makeAsyncFakeCanvas();
+  const islDef = new dom.BurinWebGL2Island(cDef);
+  islDef.suspend({ releaseContext: true });
+  assert.equal(islDef.resume(), false, "Immediate resume before webglcontextlost must defer restore");
+  assert.equal(cDef.stats().restoreCalls, 0, "restoreContext must not be invoked before webglcontextlost completes");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cDef.stats().restoreCalls, 1, "Deferred restoreContext must run after webglcontextlost");
+  assert.equal(islDef.contextLost, false, "Deferred restore must complete and clear contextLost");
+  islDef.destroy();
+
+  // 4i. suspend({ releaseContext: true }) during pending restore honors release intent after webglcontextrestored
+  const cRel = makeAsyncFakeCanvas();
+  const islRel = new dom.BurinWebGL2Island(cRel);
+  islRel.suspend({ releaseContext: true });
+  await Promise.resolve();
+  assert.equal(islRel.resume(), false);
+  islRel.suspend({ releaseContext: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(islRel.suspended, true);
+  assert.equal(islRel.contextLost, true, "Release intent during pending restore must re-lose context when still suspended");
+  islRel.destroy();
+
+  // 4j. GLB MAT3 UNSIGNED_SHORT fits in 22 bytes (no trailing padding after final column) and rejects 18 bytes; bufferView requires buffer index
+  const mat3_22 = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 22 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 22 }],
+      accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+    },
+    new Uint8Array(22),
+  );
+  assert.equal(dom.parseGlbContainer(mat3_22).summary.accessorCount, 1);
+  const mat3_18 = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 18 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 18 }],
+      accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+    },
+    new Uint8Array(18),
+  );
+  assert.throws(() => dom.parseGlbContainer(mat3_18), /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/);
+  const noBufIdx = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      bufferViews: [{ byteOffset: 0, byteLength: 4 }],
+    },
+    new Uint8Array(4),
+  );
+  assert.throws(() => dom.parseGlbContainer(noBufIdx), /ERR_GLB_INVALID_BUFFER_INDEX/);
+
+  // 4k. registerAsset isolates Buffer copies from subsequent caller mutation
+  const nodeBuf = Buffer.from([1, 2, 3, 4]);
+  leaseHost.registerAsset("buf_copy.bin", { bytes: nodeBuf });
+  nodeBuf[0] = 99;
+  assert.equal(leaseHost.assets.get("buf_copy.bin").bytes[0], 1, "registerAsset must deep-copy Node Buffer inputs");
+
+  // 4l. attachSurface rejects NaN surfaceId
+  assert.throws(() => leaseHost.attachSurface(Number.NaN, {}), /ERR_INVALID_SURFACE_ID/);
+
+  // 4m. Stale listener from detached target without removeEventListener cannot control replacement attachment
+  const stickyListeners = [];
+  const stickyPort = {
+    outbox: [],
+    postMessage(m) { this.outbox.push(m); },
+    addEventListener(t, fn) { if (t === "message") stickyListeners.push(fn); },
+  };
+  const freshPort = makeMockPort();
+  leaseHost.attachSurface("sticky-surf", { target: stickyPort, allowedAssets: ["buf_copy.bin"], usesWebGL2: false });
+  leaseHost.attachSurface("sticky-surf", { target: freshPort, allowedAssets: ["buf_copy.bin"], usesWebGL2: false });
+  stickyListeners[0]({ data: { type: "surface:lease_req", reqId: "STALE", assetId: "buf_copy.bin" } });
+  assert.equal(freshPort.outbox.length, 0, "Stale attachment listener must be ignored after replacement");
+  leaseHost.detachSurface("sticky-surf");
+
+  // 4n. Stale suspend_ack with old suspendId does not clear newer suspension watchdog; oneShot preserved on postMessage throw
+  let failPostOnce = true;
+  const flakyPort = {
+    outbox: [],
+    postMessage(m) {
+      if (failPostOnce && m.type === "host:asset_res") {
+        failPostOnce = false;
+        throw new Error("TRANSIENT_POST_FAIL");
+      }
+      this.outbox.push(m);
+    },
+  };
+  leaseHost.registerAsset("retry_oneshot.bin", { bytes: new Uint8Array([7, 8, 9]), oneShot: true });
+  leaseHost.attachSurface("flaky-surf", { target: flakyPort, allowedAssets: ["retry_oneshot.bin"], usesWebGL2: false, enforceSuspendAck: true });
+  assert.throws(() => leaseHost.handleSurfaceMessage("flaky-surf", { type: "surface:asset_req", reqId: "R1", assetId: "retry_oneshot.bin" }), /TRANSIENT_POST_FAIL/);
+  assert.equal(leaseHost.assets.has("retry_oneshot.bin"), true, "oneShot asset must survive failed postMessage");
+  const retryRes = leaseHost.handleSurfaceMessage("flaky-surf", { type: "surface:asset_req", reqId: "R2", assetId: "retry_oneshot.bin" });
+  assert.equal(retryRes?.ok, true);
+  assert.equal(leaseHost.assets.has("retry_oneshot.bin"), false, "oneShot asset must be removed after successful postMessage");
+  leaseHost.suspendSurface("flaky-surf", "s1");
+  const s1Id = flakyPort.outbox.at(-1).suspendId;
+  leaseHost.resumeSurface("flaky-surf");
+  leaseHost.suspendSurface("flaky-surf", "s2");
+  const staleAck = leaseHost.handleSurfaceMessage("flaky-surf", { type: "surface:suspend_ack", suspendId: s1Id });
+  assert.equal(staleAck?.ok, false, "Stale suspend_ack must not match newer suspension");
+  assert.ok(leaseHost.surfaces.get("flaky-surf")?._evictTimer, "Stale suspend_ack must not clear newer watchdog timer");
+  leaseHost.detachSurface("flaky-surf");
+
+  // Regression tests for CodeRabbit #6189675825:
+  // 1) Synchronous surface:suspend_ack during host:suspend clears watchdog cleanly.
+  let syncAckEvicted = false;
+  const syncAckHost = new dom.BurinSurfaceAssetLeaseHost({
+    evictionTimeoutMs: 15,
+    onEvictSurface: () => { syncAckEvicted = true; },
+  });
+  const syncAckPort = {
+    postMessage(msg) {
+      if (msg?.type === "host:suspend") {
+        syncAckHost.handleSurfaceMessage("sync-ack-surf", {
+          type: "surface:suspend_ack",
+          suspendId: msg.suspendId,
+        });
+      }
+    },
+  };
+  syncAckHost.attachSurface("sync-ack-surf", { target: syncAckPort, usesWebGL2: false, enforceSuspendAck: true });
+  syncAckHost.suspendSurface("sync-ack-surf", "sync_test");
+  assert.equal(syncAckHost.surfaces.get("sync-ack-surf")?._evictTimer, null, "Sync suspend_ack must clear armed watchdog timer");
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(syncAckEvicted, false, "Sync-acked surface must not be evicted");
+  syncAckHost.destroy();
+
+  // 2) Reentrant oneShot asset replacement during postMessage is preserved.
+  const replacePort = {
+    postMessage(msg) {
+      if (msg?.type === "host:asset_res" && msg.assetId === "swap.bin") {
+        leaseHost.registerAsset("swap.bin", { bytes: new Uint8Array([42, 43]), oneShot: true });
+      }
+    },
+  };
+  leaseHost.registerAsset("swap.bin", { bytes: new Uint8Array([1, 2]), oneShot: true });
+  leaseHost.attachSurface("swap-surf", { target: replacePort, allowedAssets: ["swap.bin"], usesWebGL2: false });
+  const swapRes = leaseHost.handleSurfaceMessage("swap-surf", { type: "surface:asset_req", reqId: "SW1", assetId: "swap.bin" });
+  assert.equal(swapRes?.ok, true);
+  assert.equal(leaseHost.assets.has("swap.bin"), true, "Replacement oneShot asset registered during postMessage must survive");
+  assert.equal(leaseHost.assets.get("swap.bin").bytes[0], 42);
+  leaseHost.detachSurface("swap-surf");
+  leaseHost.unregisterAsset("swap.bin");
+
+  // 3) Unaligned UNSIGNED_SHORT MAT3 (offset 2) rejected by glTF 4-byte column alignment.
+  const unalignedMat3Json = JSON.stringify({
+    asset: { version: "2.0" },
+    buffers: [{ byteLength: 32 }],
+    bufferViews: [{ buffer: 0, byteOffset: 2, byteLength: 24 }],
+    accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+  });
+  const umPad = (4 - (unalignedMat3Json.length % 4)) % 4;
+  const umJsonBytes = Buffer.from(unalignedMat3Json + " ".repeat(umPad), "utf8");
+  const umBinBytes = Buffer.alloc(32);
+  const umTotal = 12 + 8 + umJsonBytes.length + 8 + umBinBytes.length;
+  const umGlb = new Uint8Array(umTotal);
+  const umDv = new DataView(umGlb.buffer);
+  umDv.setUint32(0, 0x46546c67, true);
+  umDv.setUint32(4, 2, true);
+  umDv.setUint32(8, umTotal, true);
+  umDv.setUint32(12, umJsonBytes.length, true);
+  umDv.setUint32(16, 0x4e4f534a, true);
+  umGlb.set(umJsonBytes, 20);
+  const umBinOff = 20 + umJsonBytes.length;
+  umDv.setUint32(umBinOff, umBinBytes.length, true);
+  umDv.setUint32(umBinOff + 4, 0x004e4942, true);
+  umGlb.set(umBinBytes, umBinOff + 8);
+  assert.throws(
+    () => leaseHost.registerAsset("unaligned_mat3.glb", { bytes: umGlb, mimeType: "model/gltf-binary" }),
+    /ERR_GLB_INVALID_ACCESSOR_OFFSET/,
+  );
+
+  // 4) _onContextLost microtask canceled by re-suspend preserves _lostViaExtension for later resume().
+  let cancelRestoreCalls = 0;
+  let cancelLost = false;
+  const cancelCanvas = makeAsyncFakeCanvas();
+  const cancelIsland = new dom.BurinWebGL2Island(cancelCanvas);
+  cancelIsland.gl.isContextLost = () => cancelLost;
+  cancelIsland.gl.getExtension = (name) => name === "WEBGL_lose_context" ? {
+    loseContext() { cancelLost = true; },
+    restoreContext() { cancelRestoreCalls += 1; cancelLost = false; },
+  } : null;
+  cancelIsland.suspend({ releaseContext: true });
+  cancelIsland.resume(); // queues restore on webglcontextlost
+  cancelCanvas.triggerContextLost();
+  // Re-suspend before the scheduled restore task runs:
+  cancelIsland.suspend({ releaseContext: true });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(cancelRestoreCalls, 0, "Canceled restore task must not invoke restoreContext");
+  assert.equal(cancelIsland._restorePending, false, "Canceled restore microtask must reset _restorePending");
+  assert.equal(cancelIsland._lostViaExtension, true, "Canceled restore microtask must preserve _lostViaExtension");
+  cancelIsland.resume();
+  assert.equal(cancelRestoreCalls, 1, "Subsequent resume() must still call restoreContext()");
+  cancelIsland.destroy();
+
+  // Regression tests for getouroboros[bot] #6190585608:
+  // 5) Invalid or missing buffer URIs on unbacked GLB buffers must be rejected.
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 64, uri: null }],
+    })),
+    /ERR_GLB_INVALID_BUFFER/,
+  );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 0 }, { byteLength: 64 }],
+    })),
+    /ERR_GLB_INVALID_BUFFER/,
+  );
+
+  // 6) Storage-less GLB accessors must still validate componentType and type.
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      accessors: [{ count: 1, componentType: "toString", type: "constructor" }],
+    })),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      accessors: [{ count: 1, componentType: "5126", type: "SCALAR" }],
+    })),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      accessors: [{ count: 1, type: "SCALAR" }],
+    })),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+
+  // 7) Echoed reqId / assetId / leaseId sanitize non-primitive objects to null so MessagePort replies never throw DataCloneError.
+  const objReq = { nonCloneable: () => {} };
+  const mismatchReply = leaseHost.handleSurfaceMessage("surf-1", {
+    type: "surface:asset_req",
+    surfaceId: "other-surf",
+    reqId: objReq,
+    assetId: objReq,
+  });
+  assert.equal(mismatchReply?.reqId, null, "Non-primitive reqId must be sanitized to null");
+  assert.equal(mismatchReply?.assetId, null, "Non-primitive assetId must be sanitized to null");
+  const badLeaseReply = leaseHost.handleSurfaceMessage("surf-1", {
+    type: "surface:lease_release",
+    reqId: objReq,
+    leaseId: objReq,
+  });
+  assert.equal(badLeaseReply?.reqId, null, "Non-primitive reqId on lease_release must be sanitized to null");
+  assert.equal(badLeaseReply?.leaseId, null, "Non-primitive leaseId on lease_release must be sanitized to null");
+
+  leaseHost.destroy();
+  island1.destroy();
+  island2.destroy();
+  island3.destroy();
+}
+
 async function main() {
   checkWireContractParity();
   await checkWasmAndDomHostParity();
-  console.log("web_parity: PASS (wire contract + WASM exports + BurinDomHost parity)");
+  await checkSurfaceAssetLeaseAndLifecycleParity();
+  console.log("web_parity: PASS (wire contract + WASM exports + BurinDomHost + SurfaceAssetLeaseHost parity)");
 }
 
 main().catch((err) => {
