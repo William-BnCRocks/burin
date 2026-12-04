@@ -1363,7 +1363,7 @@ export function parseGlbContainer(input, options = {}) {
       accByteOffset = acc.byteOffset;
     }
     const accType = acc.type !== undefined ? acc.type : "SCALAR";
-    const compSize = acc.componentType !== undefined ? (GLB_COMPONENT_BYTES[acc.componentType] || 0) : 4;
+    const compSize = Number.isInteger(acc.componentType) ? (GLB_COMPONENT_BYTES[acc.componentType] || 0) : 0;
     const isMatrixType = accType === "MAT2" || accType === "MAT3" || accType === "MAT4";
     const { elemStride, elemSpan } = (typeof accType === "string" && compSize > 0)
       ? glbElementLayout(accType, compSize)
@@ -1415,7 +1415,7 @@ export function parseGlbContainer(input, options = {}) {
       if (!Number.isInteger(idxOff) || idxOff < 0) {
         throw new Error("ERR_GLB_INVALID_ACCESSOR_OFFSET");
       }
-      const idxCompSize = SPARSE_INDEX_COMPONENT_BYTES[spIdx.componentType] || 0;
+      const idxCompSize = Number.isInteger(spIdx.componentType) ? (SPARSE_INDEX_COMPONENT_BYTES[spIdx.componentType] || 0) : 0;
       if (idxCompSize === 0) {
         throw new Error("ERR_GLB_INVALID_ACCESSOR_TYPE");
       }
