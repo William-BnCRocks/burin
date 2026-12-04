@@ -144,7 +144,7 @@ export function decodePatchBuffer(bytes, limits = null) {
     if (limits && limits.throwOnError) {
       throw new BurinDomPatchError(
         "PATCH_OP_LIMIT_EXCEEDED",
-        `Patch operation count (${count}) exceeds limit (${lim.maxPatchOps})`,
+        `Patch operation count (${count}) exceeds limit (${lim.maxPatchOps}))`,
         { limit: lim.maxPatchOps, actual: count },
       );
     }
@@ -916,7 +916,9 @@ export class BurinDomHost {
       shadowNodes.set(id, {
         parentId,
         role: this._inferElementRole(el),
-        surfaceId: this._inferElementSurfaceId(el),
+        tagName: el.tagName,
+        dataRole: el.getAttribute?.("data-role") || null,
+        surfaceId: inExternalRoot ? 0 : this._inferElementSurfaceId(el),
         inExternalRoot,
       });
       this._linkShadowChild(shadowChildren, parentId, id);
@@ -1178,7 +1180,12 @@ export class BurinDomHost {
         }
 
         const existing = shadowNodes.get(p.nodeId);
-        const staysInExternalRoot = Boolean(existing && existing.role === p.role && existing.inExternalRoot);
+        const desiredTag = (ROLE_TAG[p.role] || "div").toUpperCase();
+        const desiredDataRole = ROLE_NAME[p.role] || null;
+        const roleChanged = Boolean(
+          existing && (existing.tagName !== desiredTag || existing.dataRole !== desiredDataRole),
+        );
+        const staysInExternalRoot = Boolean(existing && !roleChanged && existing.inExternalRoot);
         const finalParentId = staysInExternalRoot ? existing.parentId : effectiveParentId;
 
         if (!staysInExternalRoot && effectiveParentId === 0 && p.surfaceId > 0) {
@@ -1206,10 +1213,10 @@ export class BurinDomHost {
         }
 
         if (existing) {
-          if (existing.role !== p.role && existing.role === 10) {
+          if (roleChanged && existing.role === 10) {
             shadowIslands.delete(p.nodeId);
           }
-          if (existing.role !== p.role && this._isLeafRole(p.role)) {
+          if (roleChanged && this._isLeafRole(p.role)) {
             const children = shadowChildren.get(p.nodeId);
             if (children) {
               for (const cid of Array.from(children)) {
@@ -1252,14 +1259,14 @@ export class BurinDomHost {
           shadowIslands.add(p.nodeId);
         }
 
-        const resolvedSurfaceId = staysInExternalRoot
-          ? existing.surfaceId
-          : (finalParentId > 0
-            ? (shadowNodes.get(finalParentId)?.surfaceId || 0)
-            : (p.surfaceId > 0 ? p.surfaceId : 0));
         const resolvedInExternalRoot = staysInExternalRoot
           ? true
           : (finalParentId > 0 ? Boolean(shadowNodes.get(finalParentId)?.inExternalRoot) : false);
+        const resolvedSurfaceId = resolvedInExternalRoot
+          ? 0
+          : (finalParentId > 0
+            ? (shadowNodes.get(finalParentId)?.surfaceId || 0)
+            : (p.surfaceId > 0 ? p.surfaceId : 0));
 
         if (existing && existing.parentId !== finalParentId) {
           this._unlinkShadowChild(shadowChildren, existing.parentId, p.nodeId);
@@ -1270,6 +1277,8 @@ export class BurinDomHost {
         shadowNodes.set(p.nodeId, {
           parentId: finalParentId,
           role: p.role,
+          tagName: desiredTag,
+          dataRole: desiredDataRole,
           surfaceId: resolvedSurfaceId,
           inExternalRoot: resolvedInExternalRoot,
         });
@@ -1286,7 +1295,7 @@ export class BurinDomHost {
       } else if (p.op === OP_REMOVE_SURFACE) {
         if (p.surfaceId > 0) {
           for (const [id, meta] of Array.from(shadowNodes.entries())) {
-            if (meta.surfaceId === p.surfaceId) {
+            if (meta.surfaceId === p.surfaceId && !meta.inExternalRoot) {
               this._removeShadowSubtree(id, shadowNodes, shadowChildren, shadowIslands, null, shadowSeenLiveNodes);
             }
           }

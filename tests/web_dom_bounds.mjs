@@ -468,9 +468,60 @@ function run() {
   assert.equal(host4.lastError?.code, "NODE_LIMIT_EXCEEDED");
   assert.equal(host4.nodes.size, 1);
 
+  // 4h. External-root node under a data-surface-id attribute is not uncounted when OP_REMOVE_SURFACE removes that surface in main root.
+  const extSurfRoot = document.createElement("div");
+  extSurfRoot.setAttribute("data-surface-id", "1");
+  const extSurfNode = document.createElement("button");
+  extSurfNode.setAttribute("data-node-id", "400");
+  extSurfNode.setAttribute("data-role", "button");
+  extSurfRoot.appendChild(extSurfNode);
+  const root5 = document.createElement("div");
+  const main5 = document.createElement("main");
+  root5.appendChild(main5);
+  const host5 = new dom.BurinDomHost({
+    root: root5,
+    externalRoots: [extSurfRoot],
+    limits: { maxRetainedNodes: 2 },
+  });
+  assert.equal(host5.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 401, parentId: 0, surfaceId: 1, text: "MainS1" })), 1);
+  assert.equal(host5.nodes.size, 2);
+  assert.equal(
+    host5.applyPatchBuffer(concatPatches([
+      { op: dom.OP_REMOVE_SURFACE, surfaceId: 1 },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 402, parentId: 0, surfaceId: 2, text: "MainS2A" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 403, parentId: 0, surfaceId: 2, text: "MainS2BExceeds2" },
+    ])),
+    0,
+  );
+  assert.equal(host5.lastError?.code, "NODE_LIMIT_EXCEEDED");
+  assert.equal(host5.nodes.size, 2);
+
+  // 4i. Indexed external node without data-role undergoes role replacement in _applyOne, so preflight must enforce maxRetainedSurfaces.
+  const extNoRoleRoot = document.createElement("div");
+  const extNoRoleBtn = document.createElement("button");
+  extNoRoleBtn.setAttribute("data-node-id", "501");
+  extNoRoleRoot.appendChild(extNoRoleBtn);
+  const root6 = document.createElement("div");
+  const main6 = document.createElement("main");
+  root6.appendChild(main6);
+  const host6 = new dom.BurinDomHost({
+    root: root6,
+    externalRoots: [extNoRoleRoot],
+    limits: { maxRetainedSurfaces: 1 },
+  });
+  assert.equal(host6.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 500, parentId: 0, surfaceId: 1, text: "Surf1" })), 1);
+  assert.equal(
+    host6.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 501, parentId: 0, surfaceId: 2, text: "MoveToSurf2" })),
+    0,
+  );
+  assert.equal(host6.lastError?.code, "SURFACE_LIMIT_EXCEEDED");
+  assert.equal(root6.querySelectorAll("[data-surface-id]").length, 1);
+
   host2.destroy();
   host3.destroy();
   host4.destroy();
+  host5.destroy();
+  host6.destroy();
 
   console.log("web_dom_bounds: PASS (resource bounds + pre-flight DOM tree mutation validation + recovery)");
 }
