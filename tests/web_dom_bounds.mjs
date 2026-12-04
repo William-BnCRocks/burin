@@ -1,0 +1,320 @@
+#!/usr/bin/env node
+// Unit tests for BurinDomHost resource bounds and pre-flight DOM tree mutation validation.
+// Zero external dependencies; runs under Node.js 18+.
+
+import assert from "node:assert/strict";
+import * as dom from "../hosts/web/burin_dom.mjs";
+
+function makeFakeDom() {
+  class FakeNode {
+    constructor(nodeType, tagName = "") {
+      this.nodeType = nodeType;
+      this.tagName = tagName.toUpperCase();
+      this.attrs = new Map();
+      this.children = [];
+      this.style = {};
+      this.parent = null;
+      this.nodeValue = "";
+      this.value = "";
+      this.width = 0;
+      this.height = 0;
+    }
+    focus() {
+      if (globalThis.document) globalThis.document.activeElement = this;
+    }
+    blur() {
+      if (globalThis.document && globalThis.document.activeElement === this) {
+        globalThis.document.activeElement = null;
+      }
+    }
+    get childElementCount() {
+      return this.children.filter((c) => c.nodeType === 1).length;
+    }
+    get firstChild() {
+      return this.children[0] || null;
+    }
+    set textContent(v) {
+      this.children = [Object.assign(new FakeNode(3), { nodeValue: String(v), parent: this })];
+    }
+    get textContent() {
+      return this.children.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join("");
+    }
+    setAttribute(k, v) { this.attrs.set(k, String(v)); }
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+    hasAttribute(k) { return this.attrs.has(k); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    appendChild(child) {
+      if (child.parent) child.remove();
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child, ref) {
+      if (child.parent) child.remove();
+      child.parent = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    }
+    replaceWith(replacement) {
+      if (!this.parent) return;
+      const p = this.parent;
+      const idx = p.children.indexOf(this);
+      if (idx >= 0) {
+        if (replacement.parent) replacement.remove();
+        replacement.parent = p;
+        p.children[idx] = replacement;
+      }
+      this.parent = null;
+    }
+    remove() {
+      if (!this.parent) return;
+      const idx = this.parent.children.indexOf(this);
+      if (idx >= 0) this.parent.children.splice(idx, 1);
+      this.parent = null;
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (c.nodeType === 1) {
+            if (sel === "[data-node-id]" && c.hasAttribute("data-node-id")) out.push(c);
+            if (sel === "[data-surface-id]" && c.hasAttribute("data-surface-id")) out.push(c);
+            walk(c);
+          }
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) {
+      const m = sel.match(/\[data-surface-id="(\d+)"\]/);
+      if (m) {
+        return this.children.find((c) => c.nodeType === 1 && c.getAttribute("data-surface-id") === m[1]) || null;
+      }
+      if (sel === "main") {
+        return this.children.find((c) => c.nodeType === 1 && c.tagName === "MAIN") || null;
+      }
+      return null;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    contains() { return true; }
+  }
+
+  const root = new FakeNode(1, "div");
+  globalThis.document = {
+    createElement: (tag) => new FakeNode(1, tag),
+    createTextNode: (txt) => Object.assign(new FakeNode(3), { nodeValue: String(txt) }),
+    activeElement: null,
+  };
+  return root;
+}
+
+function encodePatch({ op, role = 0, nodeId = 0, parentId = 0, surfaceId = 0, rect = [0, 0, 0, 0], flags = 0, text = "" }) {
+  const buf = new Uint8Array(dom.PATCH_SIZE);
+  const view = new DataView(buf.buffer);
+  const enc = new TextEncoder().encode(text).subarray(0, 92);
+  view.setUint16(0, dom.DOM_PATCH_MAGIC, true);
+  view.setUint8(2, op);
+  view.setUint8(3, role);
+  view.setUint32(4, nodeId, true);
+  view.setUint32(8, parentId, true);
+  view.setUint32(12, surfaceId, true);
+  view.setFloat32(16, rect[0] || 0, true);
+  view.setFloat32(20, rect[1] || 0, true);
+  view.setFloat32(24, rect[2] || 0, true);
+  view.setFloat32(28, rect[3] || 0, true);
+  view.setUint8(32, flags);
+  view.setUint8(33, enc.length);
+  buf.set(enc, 36);
+  return buf;
+}
+
+function concatPatches(list) {
+  const out = new Uint8Array(dom.PATCH_SIZE * list.length);
+  list.forEach((p, idx) => out.set(encodePatch(p), idx * dom.PATCH_SIZE));
+  return out;
+}
+
+function run() {
+  // 1. Patch buffer byte-size and op-count bounds in decodePatchBuffer.
+  const oversizeBytes = concatPatches([
+    { op: dom.OP_INSERT_NODE, role: 1, nodeId: 1, parentId: 0, text: "A" },
+    { op: dom.OP_INSERT_NODE, role: 1, nodeId: 2, parentId: 0, text: "B" },
+    { op: dom.OP_INSERT_NODE, role: 1, nodeId: 3, parentId: 0, text: "C" },
+  ]);
+  const resyncFallback = dom.decodePatchBuffer(oversizeBytes, { maxPatchBytes: dom.PATCH_SIZE * 2 });
+  assert.equal(resyncFallback.length, 1);
+  assert.equal(resyncFallback[0].op, dom.OP_RESYNC, "Oversize decodePatchBuffer must fall back to OP_RESYNC by default");
+  assert.throws(
+    () => dom.decodePatchBuffer(oversizeBytes, { maxPatchBytes: dom.PATCH_SIZE * 2, throwOnError: true }),
+    (err) => err instanceof dom.BurinDomPatchError && err.code === "PATCH_BUFFER_TOO_LARGE",
+  );
+  assert.throws(
+    () => dom.decodePatchBuffer(oversizeBytes, { maxPatchOps: 2, throwOnError: true }),
+    (err) => err instanceof dom.BurinDomPatchError && err.code === "PATCH_OP_LIMIT_EXCEEDED",
+  );
+
+  // 2. Host resource limits: maxPatchBytes, maxPatchOps, maxRetainedNodes, maxRetainedSurfaces, maxRetainedIslands, maxResyncTrackedIds, maxTreeDepth.
+  const errors = [];
+  const root = makeFakeDom();
+  const host = new dom.BurinDomHost({
+    root,
+    limits: {
+      maxPatchBytes: dom.PATCH_SIZE * 4,
+      maxPatchOps: 3,
+      maxRetainedNodes: 4,
+      maxRetainedSurfaces: 2,
+      maxRetainedIslands: 1,
+      maxResyncTrackedIds: 4,
+      maxTreeDepth: 3,
+    },
+    callbacks: {
+      onPatchError: (err) => errors.push(err),
+    },
+  });
+
+  const fivePatches = concatPatches([1, 2, 3, 4, 5].map((id) => ({ op: dom.OP_INSERT_NODE, role: 1, nodeId: id, text: `B${id}` })));
+  assert.equal(host.applyPatchBuffer(fivePatches), 0);
+  assert.equal(host.lastError?.code, "PATCH_BUFFER_TOO_LARGE");
+  assert.equal(host.nodes.size, 0);
+
+  const fourPatches = concatPatches([1, 2, 3, 4].map((id) => ({ op: dom.OP_INSERT_NODE, role: 1, nodeId: id, text: `B${id}` })));
+  assert.equal(host.applyPatchBuffer(fourPatches), 0);
+  assert.equal(host.lastError?.code, "PATCH_OP_LIMIT_EXCEEDED");
+  assert.equal(host.nodes.size, 0);
+
+  // Valid paginated updates within maxPatchOps (2 pages of 2 ops = 4 retained nodes).
+  assert.equal(
+    host.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 10, parentId: 0, surfaceId: 1, text: "Root10" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 11, parentId: 10, surfaceId: 1, text: "Btn11" },
+    ])),
+    2,
+  );
+  assert.equal(host.lastError, null);
+  assert.equal(
+    host.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 12, parentId: 10, surfaceId: 1, text: "Box12" },
+      { op: dom.OP_INSERT_NODE, role: 10, nodeId: 13, parentId: 12, surfaceId: 1, text: "Island13" },
+    ])),
+    2,
+  );
+  assert.equal(host.nodes.size, 4);
+  assert.equal(host.islands.size, 1);
+
+  // Atomic rejection on NODE_LIMIT_EXCEEDED preserves earlier ops untouched.
+  const preLimitBatch = concatPatches([
+    { op: dom.OP_SET_TEXT, nodeId: 11, text: "ShouldNotApply" },
+    { op: dom.OP_INSERT_NODE, role: 1, nodeId: 14, parentId: 10, surfaceId: 1, text: "Overflow14" },
+  ]);
+  assert.equal(host.applyPatchBuffer(preLimitBatch), 0);
+  assert.equal(host.lastError?.code, "NODE_LIMIT_EXCEEDED");
+  assert.equal(host.nodes.size, 4);
+  assert.equal(host.nodes.get(11).textContent, "Btn11");
+
+  // Removing a node frees capacity; island limit (1) and surface limit (2) are enforced.
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_REMOVE_NODE, nodeId: 11 })), 1);
+  assert.equal(host.nodes.size, 3);
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 10, nodeId: 15, parentId: 10, surfaceId: 1 })), 0);
+  assert.equal(host.lastError?.code, "ISLAND_LIMIT_EXCEEDED");
+  assert.equal(host.islands.size, 1);
+
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 20, parentId: 0, surfaceId: 2, text: "Surf2" })), 1);
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_REMOVE_NODE, nodeId: 13 })), 1);
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 30, parentId: 0, surfaceId: 3, text: "Surf3" })), 0);
+  assert.equal(host.lastError?.code, "SURFACE_LIMIT_EXCEEDED");
+  assert.equal(host.nodes.has(30), false);
+
+  // Paginated binary resync replacing existing nodes with 4 new IDs stays usable within maxRetainedNodes=4.
+  assert.equal(
+    host.applyPatchBuffer(concatPatches([
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_BEGIN, surfaceId: 1, text: "/page2" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 100, parentId: 0, surfaceId: 1, text: "NewRoot" },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 101, parentId: 100, surfaceId: 1, text: "NewChild1" },
+    ])),
+    3,
+  );
+  assert.equal(
+    host.applyPatchBuffer(concatPatches([
+      { op: dom.OP_INSERT_NODE, role: 9, nodeId: 102, parentId: 101, surfaceId: 1, text: "InputLeaf" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 103, parentId: 100, surfaceId: 1, text: "Btn103" },
+      { op: dom.OP_RESYNC, flags: dom.PATCH_FLAG_RESYNC_END, surfaceId: 1, text: "/page2" },
+    ])),
+    3,
+  );
+  assert.equal(host.nodes.size, 4);
+  assert.equal(host.nodes.has(10), false);
+  assert.equal(host.nodes.has(100) && host.nodes.has(102) && host.nodes.has(103), true);
+
+  // 3. Pre-flight DOM tree mutation validation & recovery.
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 0, parentId: 0, text: "Zero" })), 0);
+  assert.equal(host.lastError?.code, "INVALID_NODE_ID");
+
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 99, nodeId: 104, parentId: 100 })), 0);
+  assert.equal(host.lastError?.code, "INVALID_ROLE");
+
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_RECT, nodeId: 103, rect: [0, 0, -5, 10] })), 0);
+  assert.equal(host.lastError?.code, "INVALID_RECT");
+  const nanRectPatch = encodePatch({ op: dom.OP_SET_RECT, nodeId: 103, rect: [0, 0, 10, 10] });
+  new DataView(nanRectPatch.buffer).setFloat32(16, Number.NaN, true);
+  assert.equal(host.applyPatchBuffer(nanRectPatch), 0);
+  assert.equal(host.lastError?.code, "INVALID_RECT");
+
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 100, parentId: 100, text: "Self" })), 0);
+  assert.equal(host.lastError?.code, "INVALID_PARENT_SELF");
+
+  // Direct and ancestor-descendant cycles.
+  const cycleResult = host.validatePatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 100, parentId: 101, text: "Cycle" }));
+  assert.equal(cycleResult.ok, false);
+  assert.equal(cycleResult.error?.code, "INVALID_PARENT_CYCLE");
+  assert.throws(
+    () => host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 100, parentId: 101, text: "Cycle" }), { throwOnError: true }),
+    (err) => err instanceof dom.BurinDomPatchError && err.code === "INVALID_PARENT_CYCLE",
+  );
+  assert.equal(host.nodes.get(101).parent, host.nodes.get(100));
+
+  // Multi-op intra-batch cycle.
+  const intraCycleBatch = concatPatches([
+    { op: dom.OP_INSERT_NODE, role: 0, nodeId: 103, parentId: 101, surfaceId: 1, text: "Moved103" },
+    { op: dom.OP_INSERT_NODE, role: 0, nodeId: 100, parentId: 103, surfaceId: 1, text: "Cycle100" },
+  ]);
+  assert.equal(host.applyPatchBuffer(intraCycleBatch), 0);
+  assert.equal(host.lastError?.code, "INVALID_PARENT_CYCLE");
+  assert.equal(host.nodes.get(103).parent, host.nodes.get(100));
+
+  // Leaf parent (<input>) and missing parent.
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 103, parentId: 102, text: "InInput" })), 0);
+  assert.equal(host.lastError?.code, "INVALID_PARENT_LEAF");
+  assert.equal(host.nodes.get(102).childElementCount, 0);
+
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 1, nodeId: 103, parentId: 99999, text: "Orphan" })), 0);
+  assert.equal(host.lastError?.code, "INVALID_PARENT_MISSING");
+
+  // Tree depth bound (maxTreeDepth = 3).
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_REMOVE_NODE, nodeId: 102 })), 1);
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 103, parentId: 101, surfaceId: 1, text: "D2" })), 1);
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_INSERT_NODE, role: 0, nodeId: 104, parentId: 103, surfaceId: 1, text: "D3" })), 1);
+  assert.equal(
+    host.applyPatchBuffer(concatPatches([
+      { op: dom.OP_REMOVE_NODE, nodeId: 104 },
+      { op: dom.OP_INSERT_NODE, role: 0, nodeId: 104, parentId: 103, surfaceId: 1, text: "D3" },
+      { op: dom.OP_INSERT_NODE, role: 1, nodeId: 105, parentId: 104, surfaceId: 1, text: "D4TooDeep" },
+    ])),
+    0,
+  );
+  assert.equal(host.lastError?.code, "TREE_DEPTH_EXCEEDED");
+
+  // Recovery after rejected batches.
+  assert.equal(host.applyPatchBuffer(encodePatch({ op: dom.OP_SET_TEXT, nodeId: 100, text: "RecoveredRoot" })), 1);
+  assert.equal(host.lastError, null);
+  assert.equal(host.nodes.get(100).textContent.startsWith("RecoveredRoot"), true);
+  assert.ok(errors.length >= 10);
+
+  host.destroy();
+  console.log("web_dom_bounds: PASS (resource bounds + pre-flight DOM tree mutation validation + recovery)");
+}
+
+run();
