@@ -195,13 +195,30 @@ pub fn nextArenaNodeIncarnation() u64 {
     }
     defer global_arena_node_incarnation_lock.store(0, .release);
     const inc = global_arena_node_incarnation;
-    if (inc == 0 or inc >= std.math.maxInt(u64) - (1 << 32)) @panic("arena node incarnation exhausted");
+    if (inc == 0 or inc >= std.math.maxInt(u64)) @panic("arena node incarnation exhausted");
     global_arena_node_incarnation = inc + 1;
     return inc;
 }
 
+pub fn currentArenaNodeIncarnationWatermark() u64 {
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    return global_arena_node_incarnation;
+}
+
+pub fn resetArenaNodeIncarnationForTest(val: u64) void {
+    if (!@import("builtin").is_test) @compileError("resetArenaNodeIncarnationForTest is test-only");
+    while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer global_arena_node_incarnation_lock.store(0, .release);
+    global_arena_node_incarnation = if (val == 0) 1 else val;
+}
+
 pub fn advanceArenaNodeIncarnationPast(inc: u64) void {
-    if (inc == 0 or inc >= std.math.maxInt(u64) - (1 << 32)) return;
+    if (inc == 0 or inc >= std.math.maxInt(u64)) return;
     const desired = inc + 1;
     while (global_arena_node_incarnation_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
         std.atomic.spinLoopHint();

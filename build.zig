@@ -628,6 +628,15 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    const win32_x86_etch_v2_lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-x86-win32-etch-v2-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/etch_v2.zig"),
+            .target = win32_x86_target,
+            .optimize = optimize,
+        }),
+    });
 
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
@@ -641,6 +650,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_sep_tu_check.step);
     audit_step.dependOn(&win32_c_self_test_cross_check.step);
     audit_step.dependOn(&win32_x86_lib.step);
+    audit_step.dependOn(&win32_x86_etch_v2_lib.step);
     if (!is_freestanding) {
         audit_step.dependOn(&run_win32_c_self_test.step);
     }

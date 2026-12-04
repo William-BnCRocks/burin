@@ -574,6 +574,7 @@ pub const ActionItem = struct {
 
     action_id: u32 = 0,
     node_incarnation: u64 = 0,
+    source_incarnation: u64 = 0,
     origin_generation: u64 = 0,
     enabled: bool = true,
     focused: bool = false,
@@ -667,6 +668,9 @@ pub const ActionInvocation = struct {
 /// by stable `action_id`, preserves keyboard/UIA focus across progress repaints, and
 /// bumps `generation` whenever structural command availability changes.
 pub const ActionSurface = struct {
+    pub const MAX_RETIRED_INCARNATIONS: usize = 64;
+    pub const MAX_PENDING_RESERVATIONS: usize = 64;
+
     surface_id: u32 = 1,
     generation: u64 = 0,
     focused_action_id: u32 = 0,
@@ -677,6 +681,12 @@ pub const ActionSurface = struct {
     next_node_incarnation: u64 = 1,
     allocated_floor: u64 = 1,
     max_published_incarnation: u64 = 0,
+    retired_incarnations: [MAX_RETIRED_INCARNATIONS]u64 = @splat(0),
+    retired_count: u32 = 0,
+    retired_cursor: u32 = 0,
+    evicted_retired_max: u64 = 0,
+    pending_reservations: [MAX_PENDING_RESERVATIONS]u64 = @splat(0),
+    pending_reservation_cursor: u32 = 0,
 
     pub fn init(surface_id: u32) ActionSurface {
         return .{
@@ -692,7 +702,70 @@ pub const ActionSurface = struct {
         };
     }
 
+    fn recordReservation(self: *ActionSurface, inc: u64) void {
+        if (inc == 0) return;
+        for (&self.pending_reservations) |*slot| {
+            if (slot.* == inc) return;
+        }
+        for (&self.pending_reservations) |*slot| {
+            if (slot.* == 0) {
+                slot.* = inc;
+                return;
+            }
+        }
+        self.pending_reservations[self.pending_reservation_cursor] = inc;
+        self.pending_reservation_cursor = @intCast((@as(usize, self.pending_reservation_cursor) + 1) % MAX_PENDING_RESERVATIONS);
+    }
+
+    fn consumeReservation(self: *ActionSurface, inc: u64) bool {
+        if (inc == 0) return false;
+        for (&self.pending_reservations) |*slot| {
+            if (slot.* == inc) {
+                slot.* = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn retireIncarnation(self: *ActionSurface, inc: u64) void {
+        if (inc == 0) return;
+        _ = self.consumeReservation(inc);
+        var i: u32 = 0;
+        while (i < self.retired_count) : (i += 1) {
+            if (self.retired_incarnations[i] == inc) return;
+        }
+        if (self.retired_count < MAX_RETIRED_INCARNATIONS) {
+            self.retired_incarnations[self.retired_count] = inc;
+            self.retired_count += 1;
+            self.retired_cursor = @intCast(@as(usize, self.retired_count) % MAX_RETIRED_INCARNATIONS);
+            return;
+        }
+        const evicted = self.retired_incarnations[self.retired_cursor];
+        if (evicted > self.evicted_retired_max) {
+            self.evicted_retired_max = evicted;
+        }
+        self.retired_incarnations[self.retired_cursor] = inc;
+        self.retired_cursor = @intCast((@as(usize, self.retired_cursor) + 1) % MAX_RETIRED_INCARNATIONS);
+    }
+
+    fn isRetiredIncarnation(self: *const ActionSurface, inc: u64) bool {
+        if (inc == 0) return true;
+        var i: u32 = 0;
+        while (i < self.retired_count) : (i += 1) {
+            if (self.retired_incarnations[i] == inc) return true;
+        }
+        return inc <= self.evicted_retired_max;
+    }
+
     pub fn reset(self: *ActionSurface) void {
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            self.retireIncarnation(self.items[i].node_incarnation);
+            if (self.items[i].source_incarnation != 0 and self.items[i].source_incarnation != self.items[i].node_incarnation) {
+                self.retireIncarnation(self.items[i].source_incarnation);
+            }
+        }
         self.count = 0;
         self.focused_action_id = 0;
         self.structure_changed = true;
@@ -708,15 +781,15 @@ pub const ActionSurface = struct {
     /// while keeping the same `action_id`.
     pub fn allocateNodeIncarnation(self: *ActionSurface) u64 {
         if (self.next_node_incarnation >= std.math.maxInt(u64)) @panic("node incarnation exhausted");
-        if (self.next_node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION) {
-            const arena_inc = layout.nextArenaNodeIncarnation();
-            if (arena_inc >= self.next_node_incarnation) {
-                self.next_node_incarnation = arena_inc;
-            }
+        const arena_inc = layout.nextArenaNodeIncarnation();
+        if (arena_inc >= self.next_node_incarnation) {
+            self.next_node_incarnation = arena_inc;
         }
         const inc = if (self.next_node_incarnation == 0) 1 else self.next_node_incarnation;
+        if (inc >= std.math.maxInt(u64)) @panic("node incarnation exhausted");
         self.next_node_incarnation = inc + 1;
         layout.advanceArenaNodeIncarnationPast(inc);
+        self.recordReservation(inc);
         return inc;
     }
 
@@ -769,56 +842,90 @@ pub const ActionSurface = struct {
             if (new_count >= MAX_SURFACE_ACTIONS) break;
             var item = raw;
             if (raw.node_incarnation != 0) {
-                var matches_live_old = false;
+                var matched_live_inc: u64 = 0;
                 var old_idx: u32 = 0;
                 while (old_idx < self.count) : (old_idx += 1) {
                     const old = &self.items[old_idx];
-                    if (old.action_id == item.action_id and old.node_incarnation == raw.node_incarnation) {
-                        matches_live_old = true;
+                    if (old.action_id == item.action_id and
+                        (old.node_incarnation == raw.node_incarnation or
+                            (old.source_incarnation != 0 and old.source_incarnation == raw.node_incarnation)))
+                    {
+                        matched_live_inc = old.node_incarnation;
                         break;
                     }
                 }
-                if (matches_live_old) {
-                    if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION or raw.node_incarnation < self.next_node_incarnation) {
+                const arena_watermark = layout.currentArenaNodeIncarnationWatermark();
+                const in_allocated_upper = raw.node_incarnation < self.next_node_incarnation or raw.node_incarnation < arena_watermark;
+                if (matched_live_inc != 0 and (matched_live_inc <= MAX_EXPLICIT_NODE_INCARNATION or matched_live_inc < self.next_node_incarnation or matched_live_inc < arena_watermark)) {
+                    _ = self.consumeReservation(raw.node_incarnation);
+                    item.node_incarnation = matched_live_inc;
+                    item.source_incarnation = raw.node_incarnation;
+                    if (matched_live_inc <= MAX_EXPLICIT_NODE_INCARNATION and matched_live_inc >= self.next_node_incarnation) {
+                        self.next_node_incarnation = matched_live_inc + 1;
+                        layout.advanceArenaNodeIncarnationPast(matched_live_inc);
+                    }
+                } else {
+                    var used_by_other = false;
+                    var k: u32 = 0;
+                    while (k < new_count) : (k += 1) {
+                        if (deduped[k].node_incarnation == raw.node_incarnation or
+                            (deduped[k].source_incarnation != 0 and deduped[k].source_incarnation == raw.node_incarnation))
+                        {
+                            used_by_other = true;
+                            break;
+                        }
+                    }
+                    if (!used_by_other) {
+                        var oi: u32 = 0;
+                        while (oi < self.count) : (oi += 1) {
+                            if (self.items[oi].action_id != item.action_id and
+                                (self.items[oi].node_incarnation == raw.node_incarnation or
+                                    (self.items[oi].source_incarnation != 0 and self.items[oi].source_incarnation == raw.node_incarnation)))
+                            {
+                                used_by_other = true;
+                                break;
+                            }
+                        }
+                    }
+                    const was_reserved = self.consumeReservation(raw.node_incarnation);
+                    if (!used_by_other and (was_reserved or (!self.isRetiredIncarnation(raw.node_incarnation) and (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION or in_allocated_upper)))) {
                         item.node_incarnation = raw.node_incarnation;
-                        if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION and raw.node_incarnation >= self.next_node_incarnation) {
+                        item.source_incarnation = raw.node_incarnation;
+                        if (raw.node_incarnation >= self.next_node_incarnation and raw.node_incarnation < std.math.maxInt(u64)) {
                             self.next_node_incarnation = raw.node_incarnation + 1;
+                        }
+                        if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION or in_allocated_upper) {
                             layout.advanceArenaNodeIncarnationPast(raw.node_incarnation);
                         }
                     } else {
-                        item.node_incarnation = self.allocateNodeIncarnation();
+                        const fresh = self.allocateNodeIncarnation();
+                        _ = self.consumeReservation(fresh);
+                        item.node_incarnation = fresh;
+                        item.source_incarnation = raw.node_incarnation;
                     }
-                } else if (raw.node_incarnation > self.max_published_incarnation) {
-                    if (raw.node_incarnation <= MAX_EXPLICIT_NODE_INCARNATION) {
-                        item.node_incarnation = raw.node_incarnation;
-                        if (raw.node_incarnation >= self.next_node_incarnation) {
-                            self.next_node_incarnation = raw.node_incarnation + 1;
-                        }
-                        layout.advanceArenaNodeIncarnationPast(raw.node_incarnation);
-                    } else if (raw.node_incarnation < self.next_node_incarnation) {
-                        item.node_incarnation = raw.node_incarnation;
-                    } else {
-                        item.node_incarnation = self.allocateNodeIncarnation();
-                    }
-                } else {
-                    item.node_incarnation = self.allocateNodeIncarnation();
                 }
             } else {
                 var reused_inc: u64 = 0;
+                var reused_src: u64 = 0;
                 var old_idx: u32 = 0;
                 while (old_idx < self.count) : (old_idx += 1) {
                     const old = &self.items[old_idx];
                     if (old.action_id == item.action_id) {
                         if (old.node_incarnation != 0) {
                             reused_inc = old.node_incarnation;
+                            reused_src = old.source_incarnation;
                         }
                         break;
                     }
                 }
                 if (reused_inc != 0) {
                     item.node_incarnation = reused_inc;
+                    item.source_incarnation = reused_src;
                 } else {
-                    item.node_incarnation = self.allocateNodeIncarnation();
+                    const fresh = self.allocateNodeIncarnation();
+                    _ = self.consumeReservation(fresh);
+                    item.node_incarnation = fresh;
+                    item.source_incarnation = 0;
                 }
             }
             var preserved_origin_gen: u64 = 0;
@@ -855,6 +962,25 @@ pub const ActionSurface = struct {
                 {
                     sig_changed = true;
                     break;
+                }
+            }
+        }
+
+        var old_i: u32 = 0;
+        while (old_i < self.count) : (old_i += 1) {
+            const old = &self.items[old_i];
+            var kept = false;
+            var new_i: u32 = 0;
+            while (new_i < new_count) : (new_i += 1) {
+                if (deduped[new_i].action_id == old.action_id and deduped[new_i].node_incarnation == old.node_incarnation) {
+                    kept = true;
+                    break;
+                }
+            }
+            if (!kept) {
+                self.retireIncarnation(old.node_incarnation);
+                if (old.source_incarnation != 0 and old.source_incarnation != old.node_incarnation) {
+                    self.retireIncarnation(old.source_incarnation);
                 }
             }
         }

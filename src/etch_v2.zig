@@ -773,7 +773,8 @@ pub const DualTrackSurface = struct {
         }
         const snap = self.findRetainedSnapshot(expected_frame_id) orelse {
             return .{ .status = .expired_frame, .latest_frame = latest };
-        };
+        }
+        ;
         const hit_idx = snap.hitTestTopmostIndex(x, y) orelse {
             return .{ .status = .target_not_found, .latest_frame = latest };
         };
@@ -1328,4 +1329,126 @@ test "DualTrackSurface rejects snapshot-disabled clicks, retired explicit incarn
     try std.testing.expectEqual(pre_alloc_inc, surf_reval.findLiveItem(9).?.node_incarnation);
     surf_reval.publishSemantic(&.{replacement_pre_alloc});
     try std.testing.expectEqual(gen_after_pre_alloc, surf_reval.action_surface.generation);
+}
+
+test "DualTrackSurface handles near-limit explicit incarnations, pre-allocated reservations across sibling publishes, and out-of-order arena role promotions" {
+    const saved_watermark = layout.currentArenaNodeIncarnationWatermark();
+    defer layout.resetArenaNodeIncarnationForTest(saved_watermark);
+
+    // 1. Pre-allocated incarnation survives an intervening publish that adds a new sibling node.
+    var surf_pre = DualTrackSurface.init(21, ActionCapabilities.uiButton(), .media_frame);
+    surf_pre.publishSemantic(&.{
+        SemanticNode.init(1, "Existing", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 32 }),
+    });
+    const reserved_inc = surf_pre.action_surface.allocateNodeIncarnation();
+    // Intervening publish adds sibling node 2 (allocating an incarnation > reserved_inc).
+    surf_pre.publishSemantic(&.{
+        SemanticNode.init(1, "Existing", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 32 }),
+        SemanticNode.init(2, "NewSibling", ActionCapabilities.uiButton(), true, .{ 10, 50, 80, 32 }),
+    });
+    const sib_inc = surf_pre.findLiveItem(2).?.node_incarnation;
+    try std.testing.expect(sib_inc > reserved_inc);
+
+    // Now publish the replacement for node 1 using reserved_inc and retain a frame.
+    const replaced_item = SemanticNode.init(1, "ReplacedWithReserved", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 32 })
+        .withIncarnation(reserved_inc);
+    surf_pre.publishSemantic(&.{
+        replaced_item,
+        SemanticNode.init(2, "NewSibling", ActionCapabilities.uiButton(), true, .{ 10, 50, 80, 32 }),
+    });
+    try std.testing.expectEqual(reserved_inc, surf_pre.findLiveItem(1).?.node_incarnation);
+    const gen_after_replace = surf_pre.action_surface.generation;
+    const f_pre = surf_pre.presentFrame(800, 600, 0x1001, true);
+
+    // Geometry-only repaint of the replacement item keeps reserved_inc and does not churn generation.
+    const repainted_item = SemanticNode.init(1, "ReplacedWithReserved", ActionCapabilities.uiButton(), true, .{ 14, 14, 80, 32 })
+        .withIncarnation(reserved_inc);
+    surf_pre.publishSemantic(&.{
+        repainted_item,
+        SemanticNode.init(2, "NewSibling", ActionCapabilities.uiButton(), true, .{ 10, 50, 80, 32 }),
+    });
+    try std.testing.expectEqual(reserved_inc, surf_pre.findLiveItem(1).?.node_incarnation);
+    try std.testing.expectEqual(gen_after_replace, surf_pre.action_surface.generation);
+    const pre_click = surf_pre.resolveSpatialAction(f_pre.surface_incarnation, f_pre.presentation_frame_id, 20, 20, .invoke);
+    try std.testing.expectEqual(ActionStatus.accepted, pre_click.status);
+
+    // 2. Out-of-order arena role promotion (Panel A created before Button B, B captured first, then A promoted to button)
+    // across both captureFromArena and captureFromSnapshot without identity churn.
+    var arena: layout.LayoutArena = .{};
+    arena.reset();
+    _ = try arena.upsertNode(1, 0, .{ .width = 400, .height = 300, .role = .container }, "root");
+    _ = try arena.upsertNode(10, 1, .{ .pos_x = 0, .pos_y = 0, .width = 80, .height = 32, .role = .panel, .focusable = true }, "Action A");
+    _ = try arena.upsertNode(11, 1, .{ .pos_x = 0, .pos_y = 40, .width = 80, .height = 32, .role = .button, .focusable = true }, "Action B");
+    arena.computeLayout(800, 600);
+
+    var surf_arena = DualTrackSurface.init(22, ActionCapabilities.uiButton(), .media_frame);
+    var surf_snap = DualTrackSurface.init(23, ActionCapabilities.uiButton(), .media_frame);
+    var snap: a11y.A11ySnapshot = .{};
+
+    // Frame 1: capture only Button B.
+    surf_arena.captureFromArena(&arena);
+    snap.capture(&arena);
+    surf_snap.captureFromSnapshot(&snap);
+    try std.testing.expect(surf_arena.findLiveItem(10) == null);
+    try std.testing.expect(surf_snap.findLiveItem(10) == null);
+
+    // Frame 2: promote Panel A to .button and capture both A and B.
+    _ = try arena.upsertNode(10, 1, .{ .pos_x = 0, .pos_y = 0, .width = 80, .height = 32, .role = .button, .focusable = true }, "Action A");
+    arena.computeLayout(800, 600);
+    surf_arena.captureFromArena(&arena);
+    snap.capture(&arena);
+    surf_snap.captureFromSnapshot(&snap);
+    const f_arena = surf_arena.presentFrame(800, 600, 0x2001, true);
+    const f_snap = surf_snap.presentFrame(800, 600, 0x2001, true);
+    const gen_arena_promoted = surf_arena.action_surface.generation;
+    const gen_snap_promoted = surf_snap.action_surface.generation;
+    const inc_a_arena = surf_arena.findLiveItem(10).?.node_incarnation;
+    const inc_a_snap = surf_snap.findLiveItem(10).?.node_incarnation;
+
+    // Frame 3: geometry-only repaint of A and B preserves incarnation and generation and accepts retained clicks.
+    _ = try arena.upsertNode(10, 1, .{ .pos_x = 0, .pos_y = 0, .width = 96, .height = 36, .role = .button, .focusable = true }, "Action A");
+    arena.computeLayout(800, 600);
+    surf_arena.captureFromArena(&arena);
+    snap.capture(&arena);
+    surf_snap.captureFromSnapshot(&snap);
+    try std.testing.expectEqual(inc_a_arena, surf_arena.findLiveItem(10).?.node_incarnation);
+    try std.testing.expectEqual(inc_a_snap, surf_snap.findLiveItem(10).?.node_incarnation);
+    try std.testing.expectEqual(gen_arena_promoted, surf_arena.action_surface.generation);
+    try std.testing.expectEqual(gen_snap_promoted, surf_snap.action_surface.generation);
+    const hit_a_arena = surf_arena.resolveSpatialAction(f_arena.surface_incarnation, f_arena.presentation_frame_id, 10, 10, .invoke);
+    const hit_a_snap = surf_snap.resolveSpatialAction(f_snap.surface_incarnation, f_snap.presentation_frame_id, 10, 10, .invoke);
+    try std.testing.expectEqual(ActionStatus.accepted, hit_a_arena.status);
+    try std.testing.expectEqual(ActionStatus.accepted, hit_a_snap.status);
+
+    // Same-ID replacement of node 10 via removeSubtree + upsertNode invalidates retained spatial clicks on both paths.
+    _ = arena.removeSubtree(10);
+    _ = try arena.upsertNode(10, 1, .{ .pos_x = 0, .pos_y = 0, .width = 80, .height = 32, .role = .button, .focusable = true }, "Action A");
+    arena.computeLayout(800, 600);
+    surf_arena.captureFromArena(&arena);
+    snap.capture(&arena);
+    surf_snap.captureFromSnapshot(&snap);
+    const stale_a_arena = surf_arena.resolveSpatialAction(f_arena.surface_incarnation, f_arena.presentation_frame_id, 10, 10, .invoke);
+    const stale_a_snap = surf_snap.resolveSpatialAction(f_snap.surface_incarnation, f_snap.presentation_frame_id, 10, 10, .invoke);
+    try std.testing.expectEqual(ActionStatus.stale_generation, stale_a_arena.status);
+    try std.testing.expectEqual(ActionStatus.stale_generation, stale_a_snap.status);
+
+    // 3. Near-limit explicit node incarnation (MAX_EXPLICIT_NODE_INCARNATION - 1 and MAX_EXPLICIT_NODE_INCARNATION)
+    // leaves the upper 2^32 reserve range allocatable for both ActionSurface.allocateNodeIncarnation and LayoutArena.upsertNode.
+    var surf_limit = DualTrackSurface.init(24, ActionCapabilities.uiButton(), .media_frame);
+    const near_limit = a11y.MAX_EXPLICIT_NODE_INCARNATION - 1;
+    const item_near = a11y.ActionItem.init(77, "NearLimit", true, .{ 10, 10, 80, 32 }).withIncarnation(near_limit);
+    surf_limit.action_surface.publish(&.{item_near});
+    try std.testing.expectEqual(near_limit, surf_limit.findLiveItem(77).?.node_incarnation);
+
+    const alloc_after_near = surf_limit.action_surface.allocateNodeIncarnation();
+    try std.testing.expect(alloc_after_near >= a11y.MAX_EXPLICIT_NODE_INCARNATION);
+    const item_after_near = a11y.ActionItem.init(77, "AfterNearLimit", true, .{ 10, 10, 80, 32 }).withIncarnation(alloc_after_near);
+    surf_limit.action_surface.publish(&.{item_after_near});
+    try std.testing.expectEqual(alloc_after_near, surf_limit.findLiveItem(77).?.node_incarnation);
+    const gen_after_near = surf_limit.action_surface.generation;
+    surf_limit.action_surface.publish(&.{item_after_near});
+    try std.testing.expectEqual(gen_after_near, surf_limit.action_surface.generation);
+
+    const node_78_idx = try arena.upsertNode(78, 1, .{ .width = 40, .height = 20, .role = .button, .focusable = true }, "UpperReserve");
+    try std.testing.expect(arena.nodes[node_78_idx].incarnation > alloc_after_near);
 }
