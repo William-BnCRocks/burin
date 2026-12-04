@@ -1064,6 +1064,29 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     }, new Uint8Array(12))),
     /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/,
   );
+  // 4f: prototype property names on GLB accessor type/componentType/sparse must be rejected
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 4 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+      accessors: [{ bufferView: 0, componentType: 5126, count: 1000, type: "constructor" }],
+    }, new Uint8Array(4))),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+  assert.throws(
+    () => dom.parseGlbContainer(buildGlb({
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 4 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 4 }],
+      accessors: [{ bufferView: 0, componentType: "toString", count: 1, type: "SCALAR" }],
+    }, new Uint8Array(4))),
+    /ERR_GLB_INVALID_ACCESSOR_TYPE/,
+  );
+  // 4g: prototype property name as msg.type in handleSurfaceMessage must be ignored without throwing
+  const outLenBeforeProto = port1.outbox.length;
+  assert.equal(leaseHost.handleSurfaceMessage("surf-1", { type: "toString", surfaceId: "other" }), null);
+  assert.equal(port1.outbox.length, outLenBeforeProto, "Prototype msg.type must be ignored without posting");
 
   leaseHost.destroy();
   island1.destroy();
