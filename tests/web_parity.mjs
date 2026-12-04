@@ -689,6 +689,7 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     let texUploads = 0;
     let loseCalls = 0;
     let restoreCalls = 0;
+    const uploadedTextures = [];
     const listeners = { webglcontextlost: [], webglcontextrestored: [] };
     const dispatch = (type) => {
       for (const fn of (listeners[type] || []).slice()) {
@@ -732,7 +733,7 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
       createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, deleteBuffer: () => {},
       createTexture: () => ({}), activeTexture: () => {}, bindTexture: () => {},
       texParameteri: () => {}, pixelStorei: () => {},
-      texImage2D: () => { texUploads += 1; },
+      texImage2D: (_t, _l, _ifmt, w, h, _b, _f, _ty, data) => { texUploads += 1; uploadedTextures.push({ w, h, bytes: data ? Uint8Array.from(data) : null }); },
       deleteTexture: () => {},
       getUniformLocation: () => ({}), enableVertexAttribArray: () => {},
       vertexAttribPointer: () => {}, vertexAttribIPointer: () => {}, vertexAttribDivisor: () => {},
@@ -754,7 +755,7 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
       },
       triggerContextLost: () => { lost = true; dispatch("webglcontextlost"); },
       triggerContextRestored: () => { lost = false; dispatch("webglcontextrestored"); },
-      stats: () => ({ drawCalls, texUploads, loseCalls, restoreCalls, lost }),
+      stats: () => ({ drawCalls, texUploads, loseCalls, restoreCalls, lost, uploadedTextures }),
     };
   };
 
@@ -782,9 +783,11 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   island1.suspend();
   c1.triggerContextLost();
   c1.triggerContextRestored();
-  const uploadsBeforeResume = c1.stats().texUploads;
+  const uploadsBeforeResume = c1.stats().uploadedTextures.length;
   assert.equal(island1.resume(), true);
-  assert.ok(c1.stats().texUploads > uploadsBeforeResume, "resume() after suspended context restore must re-upload cached atlases");
+  const newUploads = c1.stats().uploadedTextures.slice(uploadsBeforeResume);
+  const glyphUpload = newUploads.find((u) => u.w === 16 && u.h === 16 && u.bytes && u.bytes.length === 256 && u.bytes[0] === 0x7f && u.bytes[255] === 0x7f);
+  assert.ok(glyphUpload, "resume() after suspended context restore must re-upload cached 16x16 0x7f glyph atlas");
 
   // Destroyed island must remain dead on resume()
   const cDead = makeAsyncFakeCanvas();
@@ -904,8 +907,10 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     usesWebGL2: true,
     enforceSuspendAck: true,
   });
-  assert.equal(port1.outbox.at(-1)?.type, "host:suspend");
-  port1.emitFromSurface({ type: "surface:suspend_ack" });
+  const surf1SuspendMsg = port1.outbox.at(-1);
+  assert.equal(surf1SuspendMsg?.type, "host:suspend");
+  assert.ok(Number.isInteger(surf1SuspendMsg?.suspendId) && surf1SuspendMsg.suspendId > 0);
+  port1.emitFromSurface({ type: "surface:suspend_ack", suspendId: surf1SuspendMsg.suspendId });
   port1.emitFromSurface({ type: "surface:lease_req", reqId: "S-L", assetId: "hero_rig.glb" });
   assert.equal(port1.outbox.at(-1)?.error, "ERR_SURFACE_SUSPENDED");
   port1.emitFromSurface({ type: "surface:asset_req", reqId: "S-A", assetId: "intro_cut.mp4" });
@@ -922,7 +927,7 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   assert.equal(leaseHost.surfaces.has("surf-3"), false, "Evicted surface record must be detached");
 
   // Regression 1: valid surface:suspend_ack must post host:suspend_ack_ok back to surface with reqId
-  port1.emitFromSurface({ type: "surface:suspend_ack", reqId: "ACK-42" });
+  port1.emitFromSurface({ type: "surface:suspend_ack", reqId: "ACK-42", suspendId: surf1SuspendMsg.suspendId });
   const ackMsg = port1.outbox.at(-1);
   assert.equal(ackMsg?.type, "host:suspend_ack_ok");
   assert.equal(ackMsg?.surfaceId, "surf-1");
@@ -966,10 +971,11 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   };
   assert.equal(asyncIsland.suspend({ releaseContext: true }), true);
   assert.equal(loseCalls, 1);
+  asyncIsland._onContextLost({ preventDefault() {} });
   assert.equal(asyncIsland.resume(), false, "Async restore must return false until webglcontextrestored fires");
   assert.equal(restoreCalls, 1);
-  // Rapidly re-suspend BEFORE webglcontextrestored arrives
-  assert.equal(asyncIsland.suspend({ releaseContext: true }), true);
+  // Rapidly re-suspend (without releaseContext) BEFORE webglcontextrestored arrives
+  assert.equal(asyncIsland.suspend(), true);
   assert.equal(loseCalls, 1, "Must not call loseContext again while already lost/restoring");
   // Now async restore completes while suspended
   glLostFlag = false;
@@ -1087,6 +1093,113 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   const outLenBeforeProto = port1.outbox.length;
   assert.equal(leaseHost.handleSurfaceMessage("surf-1", { type: "toString", surfaceId: "other" }), null);
   assert.equal(port1.outbox.length, outLenBeforeProto, "Prototype msg.type must be ignored without posting");
+
+  // 4h. Immediate resume() before webglcontextlost defers restoreContext() until after the loss event completes
+  const cDef = makeAsyncFakeCanvas();
+  const islDef = new dom.BurinWebGL2Island(cDef);
+  islDef.suspend({ releaseContext: true });
+  assert.equal(islDef.resume(), false, "Immediate resume before webglcontextlost must defer restore");
+  assert.equal(cDef.stats().restoreCalls, 0, "restoreContext must not be invoked before webglcontextlost completes");
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(cDef.stats().restoreCalls, 1, "Deferred restoreContext must run after webglcontextlost");
+  assert.equal(islDef.contextLost, false, "Deferred restore must complete and clear contextLost");
+  islDef.destroy();
+
+  // 4i. suspend({ releaseContext: true }) during pending restore honors release intent after webglcontextrestored
+  const cRel = makeAsyncFakeCanvas();
+  const islRel = new dom.BurinWebGL2Island(cRel);
+  islRel.suspend({ releaseContext: true });
+  await Promise.resolve();
+  assert.equal(islRel.resume(), false);
+  islRel.suspend({ releaseContext: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(islRel.suspended, true);
+  assert.equal(islRel.contextLost, true, "Release intent during pending restore must re-lose context when still suspended");
+  islRel.destroy();
+
+  // 4j. GLB MAT3 UNSIGNED_SHORT fits in 22 bytes (no trailing padding after final column) and rejects 18 bytes; bufferView requires buffer index
+  const mat3_22 = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 22 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 22 }],
+      accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+    },
+    new Uint8Array(22),
+  );
+  assert.equal(dom.parseGlbContainer(mat3_22).summary.accessorCount, 1);
+  const mat3_18 = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      buffers: [{ byteLength: 18 }],
+      bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 18 }],
+      accessors: [{ bufferView: 0, componentType: 5123, count: 1, type: "MAT3" }],
+    },
+    new Uint8Array(18),
+  );
+  assert.throws(() => dom.parseGlbContainer(mat3_18), /ERR_GLB_ACCESSOR_OUT_OF_BOUNDS/);
+  const noBufIdx = dom.buildGlbContainer(
+    {
+      asset: { version: "2.0" },
+      bufferViews: [{ byteOffset: 0, byteLength: 4 }],
+    },
+    new Uint8Array(4),
+  );
+  assert.throws(() => dom.parseGlbContainer(noBufIdx), /ERR_GLB_INVALID_BUFFER_INDEX/);
+
+  // 4k. registerAsset isolates Buffer copies from subsequent caller mutation
+  const nodeBuf = Buffer.from([1, 2, 3, 4]);
+  leaseHost.registerAsset("buf_copy.bin", { bytes: nodeBuf });
+  nodeBuf[0] = 99;
+  assert.equal(leaseHost.assets.get("buf_copy.bin").bytes[0], 1, "registerAsset must deep-copy Node Buffer inputs");
+
+  // 4l. attachSurface rejects NaN surfaceId
+  assert.throws(() => leaseHost.attachSurface(Number.NaN, {}), /ERR_INVALID_SURFACE_ID/);
+
+  // 4m. Stale listener from detached target without removeEventListener cannot control replacement attachment
+  const stickyListeners = [];
+  const stickyPort = {
+    outbox: [],
+    postMessage(m) { this.outbox.push(m); },
+    addEventListener(t, fn) { if (t === "message") stickyListeners.push(fn); },
+  };
+  const freshPort = makeMockPort();
+  leaseHost.attachSurface("sticky-surf", { target: stickyPort, allowedAssets: ["buf_copy.bin"], usesWebGL2: false });
+  leaseHost.attachSurface("sticky-surf", { target: freshPort, allowedAssets: ["buf_copy.bin"], usesWebGL2: false });
+  stickyListeners[0]({ data: { type: "surface:lease_req", reqId: "STALE", assetId: "buf_copy.bin" } });
+  assert.equal(freshPort.outbox.length, 0, "Stale attachment listener must be ignored after replacement");
+  leaseHost.detachSurface("sticky-surf");
+
+  // 4n. Stale suspend_ack with old suspendId does not clear newer suspension watchdog; oneShot preserved on postMessage throw
+  let failPostOnce = true;
+  const flakyPort = {
+    outbox: [],
+    postMessage(m) {
+      if (failPostOnce && m.type === "host:asset_res") {
+        failPostOnce = false;
+        throw new Error("TRANSIENT_POST_FAIL");
+      }
+      this.outbox.push(m);
+    },
+  };
+  leaseHost.registerAsset("retry_oneshot.bin", { bytes: new Uint8Array([7, 8, 9]), oneShot: true });
+  leaseHost.attachSurface("flaky-surf", { target: flakyPort, allowedAssets: ["retry_oneshot.bin"], usesWebGL2: false, enforceSuspendAck: true });
+  assert.throws(() => leaseHost.handleSurfaceMessage("flaky-surf", { type: "surface:asset_req", reqId: "R1", assetId: "retry_oneshot.bin" }), /TRANSIENT_POST_FAIL/);
+  assert.equal(leaseHost.assets.has("retry_oneshot.bin"), true, "oneShot asset must survive failed postMessage");
+  const retryRes = leaseHost.handleSurfaceMessage("flaky-surf", { type: "surface:asset_req", reqId: "R2", assetId: "retry_oneshot.bin" });
+  assert.equal(retryRes?.ok, true);
+  assert.equal(leaseHost.assets.has("retry_oneshot.bin"), false, "oneShot asset must be removed after successful postMessage");
+  leaseHost.suspendSurface("flaky-surf", "s1");
+  const s1Id = flakyPort.outbox.at(-1).suspendId;
+  leaseHost.resumeSurface("flaky-surf");
+  leaseHost.suspendSurface("flaky-surf", "s2");
+  const staleAck = leaseHost.handleSurfaceMessage("flaky-surf", { type: "surface:suspend_ack", suspendId: s1Id });
+  assert.equal(staleAck?.ok, false, "Stale suspend_ack must not match newer suspension");
+  assert.ok(leaseHost.surfaces.get("flaky-surf")?._evictTimer, "Stale suspend_ack must not clear newer watchdog timer");
+  leaseHost.detachSurface("flaky-surf");
 
   leaseHost.destroy();
   island1.destroy();
