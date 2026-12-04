@@ -77,9 +77,10 @@ pub const EtchCompositor = struct {
     hrefs: dom_patch.NodeHrefTable = .{},
 
     pub fn initInPlace(self: *EtchCompositor, width: u32, height: u32) void {
-        assert(width > 0 and height > 0);
-        self.init_w = width;
-        self.init_h = height;
+        const max_dim: u32 = @intFromFloat(layout.MAX_DIMENSION);
+        assert(width > 0 and height > 0 and width <= max_dim and height <= max_dim);
+        self.init_w = @min(width, max_dim);
+        self.init_h = @min(height, max_dim);
         self.history_len = 0;
         self.history_cursor = 0;
         self.history_truncated = false;
