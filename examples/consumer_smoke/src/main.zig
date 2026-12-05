@@ -165,3 +165,51 @@ test "hostile consumer smoke passes on 1MB stack thread" {
     try std.testing.expect(res.clamped_label_len >= 2 and res.clamped_label_len <= 64);
     try std.testing.expectEqual(EXPECTED_REJECTED_COUNT, res.rejected_invalid_inputs);
 }
+
+test "full UI context initInPlace passes on 512KB stack thread" {
+    const Worker = struct {
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runInner(_: *@This()) !void {
+            const alloc = std.testing.allocator;
+            const arena = try alloc.create(burin.layout.LayoutArena);
+            defer alloc.destroy(arena);
+            arena.initInPlace();
+
+            const atlas = try alloc.create(burin.atlas.GlyphAtlas);
+            defer alloc.destroy(atlas);
+            atlas.initInPlace();
+
+            const snap = try alloc.create(burin.a11y.A11ySnapshot);
+            defer alloc.destroy(snap);
+            snap.initInPlace();
+
+            _ = try arena.upsertNode(
+                1,
+                burin.layout.ROOT_PARENT_ID,
+                .{ .role = .button, .focusable = true, .width = 160, .height = 48 },
+                "Launch",
+            );
+            arena.computeLayout(320, 240);
+
+            const glyph = try atlas.getOrRasterize('L', 16);
+            if (!glyph.occupied) return error.GlyphNotOccupied;
+
+            snap.capture(arena);
+            if (snap.count != 1) return error.UnexpectedA11yCount;
+            const node = snap.findById(1) orelse return error.MissingA11yNode;
+            if (!std.mem.eql(u8, node.labelSlice(), "Launch")) return error.UnexpectedA11yLabel;
+        }
+    };
+
+    var worker: Worker = .{};
+    const thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Worker.run, .{&worker});
+    thread.join();
+    if (worker.err) |e| return e;
+}

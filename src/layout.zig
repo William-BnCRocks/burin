@@ -240,6 +240,18 @@ pub const LayoutArena = struct {
     stack_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
     depth_buf: [MAX_NODES]u8 = @splat(0),
 
+    /// Initializes a caller-allocated (possibly undefined) LayoutArena in place
+    /// without materializing the full node arena on the stack.
+    pub fn initInPlace(self: *LayoutArena) void {
+        for (&self.nodes) |*n| n.* = .{};
+        self.node_count = 0;
+        self.root_idx = INVALID_INDEX;
+        @memset(&self.order_buf, INVALID_INDEX);
+        self.order_len = 0;
+        @memset(&self.stack_buf, INVALID_INDEX);
+        @memset(&self.depth_buf, 0);
+    }
+
     pub fn reset(self: *LayoutArena) void {
         var i: u32 = 0;
         while (i < MAX_NODES) : (i += 1) {
@@ -889,4 +901,23 @@ test "layout bounds reject out-of-range styles without corrupting state and keep
         for (r) |v| try std.testing.expect(std.math.isFinite(v));
         try std.testing.expect(r[2] <= MAX_LAYOUT_COORD and r[3] <= MAX_LAYOUT_COORD);
     }
+}
+
+test "LayoutArena.initInPlace works on a bounded 512KB stack thread" {
+    const Worker = struct {
+        fn run() void {
+            const alloc = std.testing.allocator;
+            const arena = alloc.create(LayoutArena) catch @panic("OOM");
+            defer alloc.destroy(arena);
+            arena.initInPlace();
+            std.debug.assert(arena.node_count == 0);
+            std.debug.assert(arena.root_idx == INVALID_INDEX);
+            const idx = arena.upsertNode(1, ROOT_PARENT_ID, .{ .width = 320, .height = 240 }, "root") catch @panic("upsert failed");
+            std.debug.assert(arena.root_idx == idx);
+            arena.computeLayout(320, 240);
+            std.debug.assert(arena.order_len == 1);
+        }
+    };
+    const t = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Worker.run, .{});
+    t.join();
 }
