@@ -91,6 +91,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "minimap.zig") or
             std.mem.eql(u8, name, "node_graph.zig") or
             std.mem.eql(u8, name, "particles.zig") or
+            std.mem.eql(u8, name, "shatter.zig") or
             std.mem.eql(u8, name, "popover.zig") or
             std.mem.eql(u8, name, "toast.zig") or
             std.mem.eql(u8, name, "anim_timeline.zig") or

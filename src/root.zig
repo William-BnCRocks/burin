@@ -32,6 +32,7 @@ pub const kit = @import("kit.zig");
 pub const ui_verifier = @import("ui_verifier.zig");
 pub const games3d = @import("games3d.zig");
 pub const chart = @import("chart.zig");
+pub const shatter = @import("shatter.zig");
 pub const fuzzy = @import("fuzzy.zig");
 pub const node_graph = @import("node_graph.zig");
 pub const syntax = @import("syntax.zig");
@@ -91,6 +92,7 @@ test {
     _ = ui_verifier;
     _ = games3d;
     _ = chart;
+    _ = shatter;
     _ = fuzzy;
     _ = node_graph;
     _ = syntax;

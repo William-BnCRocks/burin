@@ -15,6 +15,7 @@ pub const KIND_SEGMENT: u32 = @backingInt(instance.Kind.segment);
 pub const KIND_ARC: u32 = @backingInt(instance.Kind.arc);
 pub const KIND_IMAGE: u32 = @backingInt(instance.Kind.image);
 pub const KIND_BEZIER_GLYPH: u32 = @backingInt(instance.Kind.bezier_glyph);
+pub const KIND_SHARD: u32 = @backingInt(instance.Kind.shard);
 
 pub const FLAG_CLIP_ENABLED: u32 = instance.Instance.FLAG_CLIP_ENABLED;
 pub const FLAG_GRADIENT: u32 = instance.Instance.FLAG_GRADIENT;
@@ -136,6 +137,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\const KIND_ARC: u32 = {d}u;
         \\const KIND_IMAGE: u32 = {d}u;
         \\const KIND_BEZIER_GLYPH: u32 = {d}u;
+        \\const KIND_SHARD: u32 = {d}u;
         \\
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
@@ -167,6 +169,20 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\        let ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
         \\        min_p = inst.rect.xy - vec2<f32>(ap, ap);
         \\        max_p = inst.rect.xy + vec2<f32>(ap, ap);
+        \\    }} else if (inst.kind == KIND_SHARD) {{
+        \\        let shp = max(0.5, inst.border_width * 0.5) + 2.0;
+        \\        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - vec2<f32>(shp, shp);
+        \\        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + vec2<f32>(shp, shp);
+        \\        if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {{
+        \\            if (inst.clip_rect.z <= 0.0 || inst.clip_rect.w <= 0.0) {{
+        \\                max_p = min_p;
+        \\            }} else {{
+        \\                let c0 = inst.clip_rect.xy;
+        \\                let c1 = c0 + inst.clip_rect.zw;
+        \\                min_p = max(min_p, c0);
+        \\                max_p = max(min_p, min(max_p, c1));
+        \\            }}
+        \\        }}
         \\    }}
         \\
         \\    let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
@@ -189,6 +205,24 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\    let rx = select(radii.xw, radii.yz, p.x > 0.0);
         \\    let r = select(rx.x, rx.y, p.y > 0.0);
         \\    return sd_rounded_box(p, b, r);
+        \\}}
+        \\
+        \\fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {{
+        \\    let e0 = p1 - p0;
+        \\    let e1 = p2 - p1;
+        \\    let e2 = p0 - p2;
+        \\    let v0 = p - p0;
+        \\    let v1 = p - p1;
+        \\    let v2 = p - p2;
+        \\    let pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);
+        \\    let pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);
+        \\    let pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);
+        \\    let s = select(-1.0, 1.0, (e0.x * e2.y - e0.y * e2.x) >= 0.0);
+        \\    let d0 = vec2<f32>(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+        \\    let d1 = vec2<f32>(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+        \\    let d2 = vec2<f32>(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+        \\    let d = min(min(d0, d1), d2);
+        \\    return -sqrt(d.x) * select(-1.0, 1.0, d.y >= 0.0);
         \\}}
         \\
         \\fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {{
@@ -350,6 +384,29 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * falloff);
         \\    }}
         \\
+        \\    if (inst.kind == KIND_SHARD) {{
+        \\        let p0 = inst.rect.xy;
+        \\        let p1 = inst.rect.zw;
+        \\        let p2 = inst.radii.xy;
+        \\        let e0 = p1 - p0;
+        \\        let e2 = p0 - p2;
+        \\        if (abs(e0.x * e2.y - e0.y * e2.x) <= 1e-4) {{ discard; }}
+        \\        let d = sd_triangle(in.pixel_pos, p0, p1, p2);
+        \\        var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        \\        let cov = clamp(0.5 - d, 0.0, 1.0);
+        \\        if (cov > 0.001) {{
+        \\            out_col = porter_duff_over(out_col, inst.fill_rgba, cov);
+        \\        }}
+        \\        if (inst.border_width > 0.05 && inst.border_rgba.a > 0.001) {{
+        \\            let bcov = clamp(0.5 - (abs(d) - inst.border_width * 0.5), 0.0, 1.0);
+        \\            if (bcov > 0.001) {{
+        \\                out_col = porter_duff_over(out_col, inst.border_rgba, bcov);
+        \\            }}
+        \\        }}
+        \\        if (out_col.a <= 0.001) {{ discard; }}
+        \\        return out_col;
+        \\    }}
+        \\
         \\    if (inst.kind == KIND_SEGMENT) {{
         \\        let r = max(0.5, inst.border_width * 0.5);
         \\        let d = sd_segment(in.pixel_pos, inst.rect.xy, inst.rect.zw);
@@ -459,6 +516,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         KIND_ARC,
         KIND_IMAGE,
         KIND_BEZIER_GLYPH,
+        KIND_SHARD,
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
@@ -518,6 +576,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\constant uint KIND_ARC          = {d}u;
         \\constant uint KIND_IMAGE        = {d}u;
         \\constant uint KIND_BEZIER_GLYPH = {d}u;
+        \\constant uint KIND_SHARD        = {d}u;
         \\
         \\constant uint FLAG_CLIP_ENABLED = {d}u;
         \\constant uint FLAG_GRADIENT     = {d}u;
@@ -554,6 +613,20 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        float ap = inst.rect.z + max(0.5f, inst.rect.w * 0.5f) + inst.radii.z + 2.0f;
         \\        min_p = inst.rect.xy - float2(ap, ap);
         \\        max_p = inst.rect.xy + float2(ap, ap);
+        \\    }} else if (inst.kind == KIND_SHARD) {{
+        \\        float shp = max(0.5f, inst.border_width * 0.5f) + 2.0f;
+        \\        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - float2(shp, shp);
+        \\        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + float2(shp, shp);
+        \\        if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {{
+        \\            if (inst.clip_rect.z <= 0.0f || inst.clip_rect.w <= 0.0f) {{
+        \\                max_p = min_p;
+        \\            }} else {{
+        \\                float2 c0 = inst.clip_rect.xy;
+        \\                float2 c1 = c0 + inst.clip_rect.zw;
+        \\                min_p = max(min_p, c0);
+        \\                max_p = max(min_p, min(max_p, c1));
+        \\            }}
+        \\        }}
         \\    }}
         \\
         \\    float2 corner = float2(float((vid == 1u) || (vid == 3u)), float(vid >= 2u));
@@ -576,6 +649,24 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\    float2 rx = (p.x > 0.0f) ? radii.yz : radii.xw;
         \\    float r = (p.y > 0.0f) ? rx.y : rx.x;
         \\    return sd_rounded_box(p, b, r);
+        \\}}
+        \\
+        \\static inline float sd_triangle(float2 p, float2 p0, float2 p1, float2 p2) {{
+        \\    float2 e0 = p1 - p0;
+        \\    float2 e1 = p2 - p1;
+        \\    float2 e2 = p0 - p2;
+        \\    float2 v0 = p - p0;
+        \\    float2 v1 = p - p1;
+        \\    float2 v2 = p - p2;
+        \\    float2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6f), 0.0f, 1.0f);
+        \\    float2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6f), 0.0f, 1.0f);
+        \\    float2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6f), 0.0f, 1.0f);
+        \\    float s = ((e0.x * e2.y - e0.y * e2.x) >= 0.0f) ? 1.0f : -1.0f;
+        \\    float2 d0 = float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+        \\    float2 d1 = float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+        \\    float2 d2 = float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+        \\    float2 d = min(min(d0, d1), d2);
+        \\    return -sqrt(d.x) * ((d.y >= 0.0f) ? 1.0f : -1.0f);
         \\}}
         \\
         \\static inline float sd_segment(float2 p, float2 a, float2 b) {{
@@ -752,6 +843,29 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        return float4(inst.fill_rgba.rgb, inst.fill_rgba.a * falloff);
         \\    }}
         \\
+        \\    if (inst.kind == KIND_SHARD) {{
+        \\        float2 p0 = inst.rect.xy;
+        \\        float2 p1 = inst.rect.zw;
+        \\        float2 p2 = inst.radii.xy;
+        \\        float2 e0 = p1 - p0;
+        \\        float2 e2 = p0 - p2;
+        \\        if (fabs(e0.x * e2.y - e0.y * e2.x) <= 1e-4f) {{ discard_fragment(); }}
+        \\        float d = sd_triangle(in.pixel_pos, p0, p1, p2);
+        \\        float4 out_col = float4(0.0f);
+        \\        float cov = clamp(0.5f - d, 0.0f, 1.0f);
+        \\        if (cov > 0.001f) {{
+        \\            out_col = porter_duff_over(out_col, inst.fill_rgba, cov);
+        \\        }}
+        \\        if (inst.border_width > 0.05f && inst.border_rgba.a > 0.001f) {{
+        \\            float bcov = clamp(0.5f - (fabs(d) - inst.border_width * 0.5f), 0.0f, 1.0f);
+        \\            if (bcov > 0.001f) {{
+        \\                out_col = porter_duff_over(out_col, inst.border_rgba, bcov);
+        \\            }}
+        \\        }}
+        \\        if (out_col.a <= 0.001f) {{ discard_fragment(); }}
+        \\        return out_col;
+        \\    }}
+        \\
         \\    if (inst.kind == KIND_SEGMENT) {{
         \\        float r = max(0.5f, inst.border_width * 0.5f);
         \\        float d = sd_segment(in.pixel_pos, inst.rect.xy, inst.rect.zw);
@@ -861,6 +975,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         KIND_ARC,
         KIND_IMAGE,
         KIND_BEZIER_GLYPH,
+        KIND_SHARD,
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
@@ -905,10 +1020,22 @@ pub fn emitWebGl2Vertex(writer: anytype) !void {
         \\    float pad = (i_meta.x == {d}u) ? (i_params.y * 2.5 + max(abs(shadow_ox), abs(shadow_oy)) + 2.0) : 2.0;
         \\    vec2 box_min = (i_meta.x == {d}u) ? (min(i_rect.xy, i_rect.zw) - vec2(max(0.5, i_params.x * 0.5) + i_params.y + 2.0))
         \\                 : (i_meta.x == {d}u) ? (i_rect.xy - vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + 2.0))
+        \\                 : (i_meta.x == {d}u) ? (min(min(i_rect.xy, i_rect.zw), i_radii.xy) - vec2(max(0.5, i_params.x * 0.5) + 2.0))
         \\                 : (i_rect.xy - vec2(pad));
         \\    vec2 box_max = (i_meta.x == {d}u) ? (max(i_rect.xy, i_rect.zw) + vec2(max(0.5, i_params.x * 0.5) + i_params.y + 2.0))
         \\                 : (i_meta.x == {d}u) ? (i_rect.xy + vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + 2.0))
+        \\                 : (i_meta.x == {d}u) ? (max(max(i_rect.xy, i_rect.zw), i_radii.xy) + vec2(max(0.5, i_params.x * 0.5) + 2.0))
         \\                 : (i_rect.xy + i_rect.zw + vec2(pad));
+        \\    if (i_meta.x == {d}u && (i_meta.y & {d}u) != 0u) {{
+        \\        if (i_clip_rect.z <= 0.0 || i_clip_rect.w <= 0.0) {{
+        \\            box_max = box_min;
+        \\        }} else {{
+        \\            vec2 c0 = i_clip_rect.xy;
+        \\            vec2 c1 = c0 + i_clip_rect.zw;
+        \\            box_min = max(box_min, c0);
+        \\            box_max = max(box_min, min(box_max, c1));
+        \\        }}
+        \\    }}
         \\    vec2 p = mix(box_min, box_max, uv);
         \\    vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
         \\    gl_Position = vec4(ndc, 0.0, 1.0);
@@ -930,8 +1057,12 @@ pub fn emitWebGl2Vertex(writer: anytype) !void {
         KIND_RECT,
         KIND_SEGMENT,
         KIND_ARC,
+        KIND_SHARD,
         KIND_SEGMENT,
         KIND_ARC,
+        KIND_SHARD,
+        KIND_SHARD,
+        FLAG_CLIP_ENABLED,
     });
 }
 
@@ -961,6 +1092,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\const uint KIND_SEGMENT = {d}u;
         \\const uint KIND_ARC = {d}u;
         \\const uint KIND_IMAGE = {d}u;
+        \\const uint KIND_SHARD = {d}u;
         \\const uint FLAG_CLIP_ENABLED = {d}u;
         \\const uint FLAG_GRADIENT = {d}u;
         \\const uint FLAG_SPECULAR_RIM = {d}u;
@@ -972,6 +1104,23 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\    vec2 rx = (p.x > 0.0) ? radii.yz : radii.xw;
         \\    float r = (p.y > 0.0) ? rx.y : rx.x;
         \\    return sdRoundedBox(p, b, r);
+        \\}}
+        \\float sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {{
+        \\    vec2 e0 = p1 - p0;
+        \\    vec2 e1 = p2 - p1;
+        \\    vec2 e2 = p0 - p2;
+        \\    vec2 v0 = p - p0;
+        \\    vec2 v1 = p - p1;
+        \\    vec2 v2 = p - p2;
+        \\    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);
+        \\    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);
+        \\    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);
+        \\    float s = ((e0.x * e2.y - e0.y * e2.x) >= 0.0) ? 1.0 : -1.0;
+        \\    vec2 d0 = vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+        \\    vec2 d1 = vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+        \\    vec2 d2 = vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+        \\    vec2 d = min(min(d0, d1), d2);
+        \\    return -sqrt(d.x) * ((d.y >= 0.0) ? 1.0 : -1.0);
         \\}}
         \\float sdSegment(vec2 p, vec2 a, vec2 b) {{
         \\    vec2 pa = p - a, ba = b - a;
@@ -1031,6 +1180,23 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) discard;
         \\        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);
+        \\    }} else if (v_kind == KIND_SHARD) {{
+        \\        vec2 p0 = v_rect.xy;
+        \\        vec2 p1 = v_rect.zw;
+        \\        vec2 p2 = v_radii.xy;
+        \\        vec2 e0 = p1 - p0;
+        \\        vec2 e2 = p0 - p2;
+        \\        if (abs(e0.x * e2.y - e0.y * e2.x) <= 1e-4) discard;
+        \\        float d = sdTriangle(v_logical_pos, p0, p1, p2);
+        \\        vec4 out_col = vec4(0.0);
+        \\        float cov = clamp(0.5 - d, 0.0, 1.0);
+        \\        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);
+        \\        if (v_params.x > 0.05 && v_border_rgba.a > 0.001) {{
+        \\            float bcov = clamp(0.5 - (abs(d) - v_params.x * 0.5), 0.0, 1.0);
+        \\            if (bcov > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, bcov);
+        \\        }}
+        \\        if (out_col.a <= 0.001) discard;
+        \\        fragColor = out_col;
         \\    }} else if (v_kind == KIND_SEGMENT) {{
         \\        float r = max(0.5, v_params.x * 0.5);
         \\        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);
@@ -1139,6 +1305,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         KIND_SEGMENT,
         KIND_ARC,
         KIND_IMAGE,
+        KIND_SHARD,
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
@@ -1174,6 +1341,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\const KIND_SEGMENT: u32 = {d}u;
         \\const KIND_ARC: u32 = {d}u;
         \\const KIND_IMAGE: u32 = {d}u;
+        \\const KIND_SHARD: u32 = {d}u;
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
@@ -1186,6 +1354,24 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\    let r = select(rx.x, rx.y, p.y > 0.0);
         \\    return sd_rounded_box(p, b, r);
         \\}}
+        \\fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {{
+        \\    let e0 = p1 - p0;
+        \\    let e1 = p2 - p1;
+        \\    let e2 = p0 - p2;
+        \\    let v0 = p - p0;
+        \\    let v1 = p - p1;
+        \\    let v2 = p - p2;
+        \\    let pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);
+        \\    let pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);
+        \\    let pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);
+        \\    let s = select(-1.0, 1.0, (e0.x * e2.y - e0.y * e2.x) >= 0.0);
+        \\    let d0 = vec2<f32>(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+        \\    let d1 = vec2<f32>(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+        \\    let d2 = vec2<f32>(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+        \\    let d = min(min(d0, d1), d2);
+        \\    return -sqrt(d.x) * select(-1.0, 1.0, d.y >= 0.0);
+        \\}}
+        \\
         \\fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {{
         \\    let pa = p - a;
         \\    let ba = b - a;
@@ -1221,6 +1407,20 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        let ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
         \\        min_p = inst.rect.xy - vec2<f32>(ap, ap);
         \\        max_p = inst.rect.xy + vec2<f32>(ap, ap);
+        \\    }} else if (kind == KIND_SHARD) {{
+        \\        let shp = max(0.5, inst.params.x * 0.5) + 2.0;
+        \\        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - vec2<f32>(shp, shp);
+        \\        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + vec2<f32>(shp, shp);
+        \\        if ((flags & FLAG_CLIP_ENABLED) != 0u) {{
+        \\            if (inst.clip_rect.z <= 0.0 || inst.clip_rect.w <= 0.0) {{
+        \\                max_p = min_p;
+        \\            }} else {{
+        \\                let c0 = inst.clip_rect.xy;
+        \\                let c1 = c0 + inst.clip_rect.zw;
+        \\                min_p = max(min_p, c0);
+        \\                max_p = max(min_p, min(max_p, c1));
+        \\            }}
+        \\        }}
         \\    }}
         \\    let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
         \\    let px = mix(min_p, max_p, corner);
@@ -1279,6 +1479,24 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        let falloff = t * t * (3.0 - 2.0 * t);
         \\        if (falloff <= 0.001) {{ discard; }}
         \\        return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * falloff);
+        \\    }}
+        \\    if (kind == KIND_SHARD) {{
+        \\        let p0 = inst.rect.xy;
+        \\        let p1 = inst.rect.zw;
+        \\        let p2 = inst.radii.xy;
+        \\        let e0 = p1 - p0;
+        \\        let e2 = p0 - p2;
+        \\        if (abs(e0.x * e2.y - e0.y * e2.x) <= 1e-4) {{ discard; }}
+        \\        let d = sd_triangle(in.pixel_pos, p0, p1, p2);
+        \\        var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        \\        let cov = clamp(0.5 - d, 0.0, 1.0);
+        \\        if (cov > 0.001) {{ out_col = porter_duff_over(out_col, inst.fill_rgba, cov); }}
+        \\        if (inst.params.x > 0.05 && inst.border_rgba.a > 0.001) {{
+        \\            let bcov = clamp(0.5 - (abs(d) - inst.params.x * 0.5), 0.0, 1.0);
+        \\            if (bcov > 0.001) {{ out_col = porter_duff_over(out_col, inst.border_rgba, bcov); }}
+        \\        }}
+        \\        if (out_col.a <= 0.001) {{ discard; }}
+        \\        return out_col;
         \\    }}
         \\    if (kind == KIND_SEGMENT) {{
         \\        let r = max(0.5, inst.params.x * 0.5);
@@ -1373,6 +1591,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         KIND_SEGMENT,
         KIND_ARC,
         KIND_IMAGE,
+        KIND_SHARD,
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,

@@ -882,6 +882,14 @@ pub fn WasmHostBridge(comptime max_instances: usize) type {
                         shifted.rect[2] -= tx_f;
                         shifted.rect[3] -= ty_f;
                     },
+                    .shard => {
+                        shifted.rect[0] -= tx_f;
+                        shifted.rect[1] -= ty_f;
+                        shifted.rect[2] -= tx_f;
+                        shifted.rect[3] -= ty_f;
+                        shifted.radii[0] -= tx_f;
+                        shifted.radii[1] -= ty_f;
+                    },
                     .arc => {
                         shifted.rect[0] -= tx_f;
                         shifted.rect[1] -= ty_f;
