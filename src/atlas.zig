@@ -91,6 +91,13 @@ pub const GlyphAtlas = struct {
         return if (g == 0) next_atlas_gen.fetchAdd(1, .monotonic) else g;
     }
 
+    /// Initializes a caller-allocated (possibly undefined) GlyphAtlas in place
+    /// without materializing a multi-megabyte struct value on the stack.
+    pub fn initInPlace(self: *GlyphAtlas) void {
+        @memset(std.mem.asBytes(self), 0);
+        self.reset();
+    }
+
     pub fn reset(self: *GlyphAtlas) void {
         self.clearShelf();
         self.scale_factor = 1.0;
@@ -106,7 +113,7 @@ pub const GlyphAtlas = struct {
     /// Clears packed glyph bitmaps and lookup entries while keeping loaded `.ttf` faces and settings.
     pub fn clearShelf(self: *GlyphAtlas) void {
         @memset(&self.pixels, 0);
-        for (&self.entries) |*e| e.occupied = false;
+        for (&self.entries) |*e| e.* = .{};
         self.entry_count = 0;
         self.shelf_x = ATLAS_PADDING;
         self.shelf_y = ATLAS_PADDING;
@@ -1205,4 +1212,22 @@ test "GlyphAtlas: emitTextStyled applies tracking_px matching measureTextStyled"
     const dx12 = (mono_insts[2].rect[0] + mono_insts[2].rect[2] * 0.5) - (mono_insts[1].rect[0] + mono_insts[1].rect[2] * 0.5);
     try std.testing.expectApproxEqAbs(cell + 4.0, dx01, 0.05);
     try std.testing.expectApproxEqAbs(cell + 4.0, dx12, 0.05);
+}
+
+test "GlyphAtlas.initInPlace works on a bounded 512KB stack thread" {
+    const Worker = struct {
+        fn run() void {
+            const alloc = std.testing.allocator;
+            const atlas = alloc.create(GlyphAtlas) catch @panic("OOM");
+            defer alloc.destroy(atlas);
+            atlas.initInPlace();
+            std.debug.assert(atlas.entry_count == 0);
+            std.debug.assert(atlas.scale_factor == 1.0);
+            const g = atlas.getOrRasterize('A', 16) catch @panic("rasterize failed");
+            std.debug.assert(g.occupied);
+            std.debug.assert(atlas.entry_count == 1);
+        }
+    };
+    const t = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Worker.run, .{});
+    t.join();
 }
