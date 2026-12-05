@@ -517,6 +517,7 @@ pub fn evalRegion(
                     },
                     .box_blur => {
                         const r = @max(1.0, op.p0);
+                        const use_chroma = @abs(chroma) > 0.01;
                         const taps = [_][2]f32{
                             .{ -r, -r },  .{ 0.0, -r },  .{ r, -r },
                             .{ -r, 0.0 }, .{ 0.0, 0.0 }, .{ r, 0.0 },
@@ -524,12 +525,19 @@ pub fn evalRegion(
                         };
                         var acc: [3]f32 = .{ 0.0, 0.0, 0.0 };
                         for (taps) |t| {
-                            const sr = sampleNearest(backdrop, uv_x + t[0] - chroma, uv_y + t[1]);
-                            const sg = sampleNearest(backdrop, uv_x + t[0], uv_y + t[1]);
-                            const sb = sampleNearest(backdrop, uv_x + t[0] + chroma, uv_y + t[1]);
-                            acc[0] += sr[0];
-                            acc[1] += sg[1];
-                            acc[2] += sb[2];
+                            if (use_chroma) {
+                                const sr = sampleNearest(backdrop, uv_x + t[0] - chroma, uv_y + t[1]);
+                                const sg = sampleNearest(backdrop, uv_x + t[0], uv_y + t[1]);
+                                const sb = sampleNearest(backdrop, uv_x + t[0] + chroma, uv_y + t[1]);
+                                acc[0] += sr[0];
+                                acc[1] += sg[1];
+                                acc[2] += sb[2];
+                            } else {
+                                const s = sampleNearest(backdrop, uv_x + t[0], uv_y + t[1]);
+                                acc[0] += s[0];
+                                acc[1] += s[1];
+                                acc[2] += s[2];
+                            }
                         }
                         col = .{ acc[0] / 9.0, acc[1] / 9.0, acc[2] / 9.0, 1.0 };
                     },
@@ -900,4 +908,46 @@ test "evalCpu composites straight-alpha RGB accurately onto transparent and tran
     try std.testing.expectEqual(@as(u8, 0), out_pix[off_semi + 1]);
     try std.testing.expectEqual(@as(u8, 170), out_pix[off_semi + 2]);
     try std.testing.expectEqual(@as(u8, 192), out_pix[off_semi + 3]);
+}
+
+test "evalCpu box_blur ignores chroma offsets <= 0.01 to match emitted shaders" {
+    var bg_pix: [8 * 8 * 4]u8 = @splat(0);
+    var y: u32 = 0;
+    while (y < 8) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 8) : (x += 1) {
+            const off: usize = (y * 8 + x) * 4;
+            const v: u8 = if (x < 5) 255 else 0;
+            bg_pix[off + 0] = v;
+            bg_pix[off + 1] = v;
+            bg_pix[off + 2] = v;
+            bg_pix[off + 3] = 255;
+        }
+    }
+    const bg_fb = cpu_raster.Framebuffer.init(8, 8, &bg_pix);
+    const off_4_4: usize = (4 * 8 + 4) * 4;
+
+    // Tiny chroma (0.005 <= 0.01) must match zero chroma and shaders: (85, 85, 85, 255).
+    var tiny_out: [8 * 8 * 4]u8 = @splat(0);
+    var tiny_fb = cpu_raster.Framebuffer.init(8, 8, &tiny_out);
+    var tiny_recipe: EffectRecipe = .{ .region = .{ 0, 0, 8, 8 } };
+    try tiny_recipe.push(.{ .kind = .offset_uv, .p0 = 4.0, .p1 = 0.005 });
+    try tiny_recipe.push(.{ .kind = .box_blur, .p0 = 1.0 });
+    evalCpu(&tiny_recipe, &bg_fb, &tiny_fb);
+    try std.testing.expectEqual(@as(u8, 85), tiny_out[off_4_4 + 0]);
+    try std.testing.expectEqual(@as(u8, 85), tiny_out[off_4_4 + 1]);
+    try std.testing.expectEqual(@as(u8, 85), tiny_out[off_4_4 + 2]);
+    try std.testing.expectEqual(@as(u8, 255), tiny_out[off_4_4 + 3]);
+
+    // Chroma above threshold (0.02 > 0.01) splits red onto the white side: (170, 85, 85, 255).
+    var split_out: [8 * 8 * 4]u8 = @splat(0);
+    var split_fb = cpu_raster.Framebuffer.init(8, 8, &split_out);
+    var split_recipe: EffectRecipe = .{ .region = .{ 0, 0, 8, 8 } };
+    try split_recipe.push(.{ .kind = .offset_uv, .p0 = 4.0, .p1 = 0.02 });
+    try split_recipe.push(.{ .kind = .box_blur, .p0 = 1.0 });
+    evalCpu(&split_recipe, &bg_fb, &split_fb);
+    try std.testing.expectEqual(@as(u8, 170), split_out[off_4_4 + 0]);
+    try std.testing.expectEqual(@as(u8, 85), split_out[off_4_4 + 1]);
+    try std.testing.expectEqual(@as(u8, 85), split_out[off_4_4 + 2]);
+    try std.testing.expectEqual(@as(u8, 255), split_out[off_4_4 + 3]);
 }

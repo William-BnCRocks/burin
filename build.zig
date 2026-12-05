@@ -488,6 +488,7 @@ pub fn build(b: *std.Build) void {
 
     const refraction_postfx_demo_step = b.step("refraction-postfx-demo", "Run the bounded z-order EffectPass refraction and post-FX verification demo");
     const run_refraction_postfx_demo = b.addRunArtifact(refraction_postfx_demo);
+    run_refraction_postfx_demo.addPassthruArgs();
     refraction_postfx_demo_step.dependOn(&run_refraction_postfx_demo.step);
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
@@ -870,7 +871,8 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&linux_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_glass_scroll_demo.step);
-    audit_step.dependOn(&run_refraction_postfx_demo.step);
+    const run_refraction_postfx_demo_audit = b.addRunArtifact(refraction_postfx_demo);
+    audit_step.dependOn(&run_refraction_postfx_demo_audit.step);
     audit_step.dependOn(test_effect_ir_step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
