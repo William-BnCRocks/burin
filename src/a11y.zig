@@ -47,6 +47,17 @@ pub const A11ySnapshot = struct {
     nodes: [layout.MAX_NODES]A11ySnapshotNode = @splat(.{}),
     count: u32 = 0,
 
+    /// Initializes a caller-allocated (possibly undefined) A11ySnapshot in place
+    /// without materializing the full snapshot array on the stack.
+    pub fn initInPlace(self: *A11ySnapshot) void {
+        for (&self.nodes) |*n| n.* = .{};
+        self.count = 0;
+    }
+
+    pub fn reset(self: *A11ySnapshot) void {
+        self.count = 0;
+    }
+
     pub fn capture(self: *A11ySnapshot, arena: *const layout.LayoutArena) void {
         self.count = 0;
         const order = arena.order_buf[0..arena.order_len];
@@ -1641,4 +1652,28 @@ test "captureFromArena and captureFromSnapshot detect same-id remove+re-upsert r
     hi_surf.publish(&republished);
     try std.testing.expectEqual(hi_gen, hi_surf.generation);
     try std.testing.expectEqual(MAX_EXPLICIT_NODE_INCARNATION + 1, hi_surf.findById(2).?.node_incarnation);
+}
+
+test "A11ySnapshot.initInPlace works on a bounded 512KB stack thread" {
+    const Worker = struct {
+        fn run() void {
+            const alloc = std.testing.allocator;
+            const arena = alloc.create(layout.LayoutArena) catch @panic("OOM");
+            defer alloc.destroy(arena);
+            arena.initInPlace();
+            _ = arena.upsertNode(1, layout.ROOT_PARENT_ID, .{ .role = .button, .focusable = true, .width = 100, .height = 40 }, "OK") catch @panic("upsert failed");
+            arena.computeLayout(320, 240);
+
+            const snap = alloc.create(A11ySnapshot) catch @panic("OOM");
+            defer alloc.destroy(snap);
+            snap.initInPlace();
+            std.debug.assert(snap.count == 0);
+            snap.capture(arena);
+            std.debug.assert(snap.count == 1);
+            const node = snap.findById(1) orelse @panic("missing node");
+            std.debug.assert(std.mem.eql(u8, node.labelSlice(), "OK"));
+        }
+    };
+    const t = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Worker.run, .{});
+    t.join();
 }
