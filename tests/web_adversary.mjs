@@ -23,12 +23,24 @@ function makeFakeCanvas() {
   const listeners = new Map();
   const pendingEvents = [];
   let lost = false;
+  let lossDelivered = false;
+  let lossCanceled = false;
+  let restoreQueued = false;
   let drawCalls = 0;
   let texUploads = 0;
 
   const dispatchNow = (type, ev) => {
+    if (type === "webglcontextrestored") {
+      lost = false;
+      lossDelivered = false;
+      lossCanceled = false;
+      restoreQueued = false;
+    }
     for (const fn of [...(listeners.get(type) || [])]) {
       fn(ev);
+    }
+    if (type === "webglcontextlost") {
+      lossDelivered = true;
     }
   };
 
@@ -40,11 +52,18 @@ function makeFakeCanvas() {
     loseContext() {
       if (lost) return;
       lost = true;
-      enqueue("webglcontextlost", { preventDefault() {} });
+      lossDelivered = false;
+      lossCanceled = false;
+      restoreQueued = false;
+      enqueue("webglcontextlost", {
+        preventDefault() {
+          lossCanceled = true;
+        },
+      });
     },
     restoreContext() {
-      if (!lost) return;
-      lost = false;
+      if (!lost || !lossDelivered || !lossCanceled || restoreQueued) return;
+      restoreQueued = true;
       enqueue("webglcontextrestored", {});
     },
   };
@@ -329,25 +348,31 @@ async function runSeed(seed, steps, metrics) {
           const prevBytes = prev ? prev.bytes.byteLength : 0;
           const expectTooLarge = bytes.byteLength > host.maxSingleAssetBytes;
           const expectBudget = !expectTooLarge && (host.totalAssetBytes - prevBytes + bytes.byteLength > host.maxTotalAssetBytes);
-          try {
-            host.registerAsset(aid, {
-              bytes,
-              mimeType: isGlb ? "model/gltf-binary" : "application/octet-stream",
-              oneShot: rng() < 0.35,
-            });
-            assert.equal(expectTooLarge, false, `${ctx}: oversized asset should have thrown ERR_ASSET_TOO_LARGE`);
-            assert.equal(expectBudget, false, `${ctx}: over-budget asset should have thrown ERR_ASSET_BUDGET_EXCEEDED`);
+          const spec = {
+            bytes,
+            mimeType: isGlb ? "model/gltf-binary" : "application/octet-stream",
+            oneShot: rng() < 0.35,
+          };
+          if (expectTooLarge) {
+            assert.throws(
+              () => host.registerAsset(aid, spec),
+              /ERR_ASSET_TOO_LARGE/,
+              `${ctx}: oversized asset should throw ERR_ASSET_TOO_LARGE`,
+            );
+            metrics.tooLargeRejects += 1;
+          } else if (expectBudget) {
+            assert.throws(
+              () => host.registerAsset(aid, spec),
+              /ERR_ASSET_BUDGET_EXCEEDED/,
+              `${ctx}: over-budget asset should throw ERR_ASSET_BUDGET_EXCEEDED`,
+            );
+            metrics.budgetRejects += 1;
+          } else {
+            host.registerAsset(aid, spec);
+            const stored = host.assets.get(aid);
+            assert.ok(stored, `${ctx}: registered asset must exist in host.assets`);
+            assert.deepEqual(stored.bytes, bytes, `${ctx}: stored asset bytes must match registered bytes`);
             metrics.assetRegistrations += 1;
-          } catch (err) {
-            if (expectTooLarge) {
-              assert.match(String(err.message), /ERR_ASSET_TOO_LARGE/, ctx);
-              metrics.tooLargeRejects += 1;
-            } else if (expectBudget) {
-              assert.match(String(err.message), /ERR_ASSET_BUDGET_EXCEEDED/, ctx);
-              metrics.budgetRejects += 1;
-            } else {
-              throw err;
-            }
           }
           break;
         }
@@ -427,13 +452,29 @@ async function runSeed(seed, steps, metrics) {
           const entry = islands.get(sid);
           if (entry) {
             const before = entry.canvas.stats();
-            const canUpload = Boolean(
+            const readyToRender = Boolean(
               !entry.island.suspended &&
               !entry.island.destroyed &&
               !entry.island.contextLost &&
-              entry.island._glResourcesAllocated,
+              !entry.island._restorePending &&
+              !entry.island._restoreQueued &&
+              !before.lost,
             );
-            const canDraw = Boolean(canUpload && !before.lost);
+            if (readyToRender) {
+              assert.equal(
+                entry.island._glResourcesAllocated,
+                true,
+                `${ctx}: live, unsuspended, restored island must have GL resources allocated`,
+              );
+            }
+            const canUpload = Boolean(
+              readyToRender ||
+              (!entry.island.suspended &&
+                !entry.island.destroyed &&
+                !entry.island.contextLost &&
+                entry.island._glResourcesAllocated),
+            );
+            const canDraw = readyToRender;
             const glyphs = new Uint8Array(16).fill(0x5a);
             entry.island.uploadGlyphAtlasR8(4, 4, glyphs);
             entry.island.drawInstances(120, 80, new Uint8Array(128));
@@ -475,7 +516,8 @@ async function runSeed(seed, steps, metrics) {
               const unleasedReg = regIds.filter((id) => ![...host.leases.values()].some((l) => l.surfaceId === sid && l.assetId === id));
               const targetAid = (unleasedReg.length > 0 && rng() < 0.85) ? unleasedReg[randInt(rng, unleasedReg.length)] : (regIds.length > 0 && rng() < 0.5 ? regIds[randInt(rng, regIds.length)] : aid);
               const existedBefore = host.assets.has(targetAid);
-              const hadLeaseBefore = [...host.leases.values()].some((l) => l.surfaceId === sid && l.assetId === targetAid);
+              const existingLeaseBefore = [...host.leases.values()].find((l) => l.surfaceId === sid && l.assetId === targetAid) || null;
+              const hadLeaseBefore = Boolean(existingLeaseBefore);
               const surfaceLeaseCountBefore = [...host.leases.values()].filter((l) => l.surfaceId === sid).length;
               port.deliver({
                 type: "surface:lease_req",
@@ -504,6 +546,17 @@ async function runSeed(seed, steps, metrics) {
               } else {
                 assert.equal(reply.ok, true, ctx);
                 assert.ok(Number.isInteger(reply.leaseId) && reply.leaseId > 0, ctx);
+                const storedLease = host.leases.get(reply.leaseId);
+                assert.ok(storedLease, `${ctx}: reply.leaseId ${reply.leaseId} must exist in host.leases`);
+                assert.equal(storedLease.surfaceId, sid, `${ctx}: stored lease surfaceId mismatch`);
+                assert.equal(storedLease.assetId, targetAid, `${ctx}: stored lease assetId mismatch`);
+                if (existingLeaseBefore) {
+                  assert.equal(
+                    reply.leaseId,
+                    existingLeaseBefore.leaseId,
+                    `${ctx}: repeat lease request must reuse original leaseId`,
+                  );
+                }
                 metrics.leaseGrants += 1;
               }
             }
@@ -519,6 +572,7 @@ async function runSeed(seed, steps, metrics) {
             const assetBefore = host.assets.get(aid);
             const wasOneShot = Boolean(assetBefore && assetBefore.oneShot);
             const expectedLen = assetBefore ? assetBefore.bytes.byteLength : 0;
+            const expectedBytes = assetBefore ? assetBefore.bytes.slice() : null;
             port.deliver({
               type: "surface:asset_req",
               surfaceId: sid,
@@ -542,6 +596,11 @@ async function runSeed(seed, steps, metrics) {
               assert.equal(reply.ok, true, ctx);
               assert.equal(reply.byteLength, expectedLen, ctx);
               assert.ok(reply.buffer instanceof ArrayBuffer && reply.buffer.byteLength === expectedLen, ctx);
+              assert.deepEqual(
+                new Uint8Array(reply.buffer),
+                expectedBytes,
+                `${ctx}: delivered asset bytes must match registered bytes`,
+              );
               metrics.assetFetches += 1;
               if (wasOneShot) {
                 assert.equal(host.assets.has(aid), false, `${ctx}: one-shot asset must be consumed after delivery`);
@@ -568,6 +627,7 @@ async function runSeed(seed, steps, metrics) {
           if (rec && port && rec.suspended) {
             const sendValid = rng() < 0.5;
             const outBefore = port.outbox.length;
+            const timerBefore = rec._evictTimer;
             port.deliver({
               type: "surface:suspend_ack",
               surfaceId: sid,
@@ -583,7 +643,14 @@ async function runSeed(seed, steps, metrics) {
               metrics.validSuspendAcks += 1;
             } else {
               assert.equal(reply.ok, false, `${ctx}: stale suspend_ack must be rejected`);
-              metrics.staleSuspendAcks += 1;
+              assert.equal(
+                rec._evictTimer,
+                timerBefore,
+                `${ctx}: stale suspend_ack must leave eviction watchdog unchanged`,
+              );
+              if (timerBefore !== null) {
+                metrics.staleSuspendAcks += 1;
+              }
             }
           }
           break;
@@ -625,9 +692,38 @@ async function runSeed(seed, steps, metrics) {
     }
 
     // Drain any pending async restore/loss events and verify invariants hold at rest.
-    await new Promise((r) => setTimeout(r, 15));
-    for (const entry of islands.values()) {
-      entry.canvas.flushEvents(16);
+    const maxDrainPasses = 8;
+    for (let pass = 0; pass < maxDrainPasses; pass++) {
+      for (const entry of islands.values()) {
+        entry.canvas.flushEvents(16);
+      }
+      const hasPending = [...islands.values()].some(
+        (entry) =>
+          entry.canvas.pendingCount() > 0 ||
+          (!entry.island.destroyed && (entry.island._restoreQueued || entry.island._restorePending)),
+      );
+      const hasTimers = [...host.surfaces.values()].some((rec) => rec._evictTimer !== null);
+      if (!hasPending && !hasTimers) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    for (const [sid, entry] of islands.entries()) {
+      assert.equal(
+        entry.canvas.pendingCount(),
+        0,
+        `seed=0x${seed.toString(16)} post-drain: pending canvas events remain for ${sid}`,
+      );
+      if (!entry.island.destroyed) {
+        assert.equal(
+          entry.island._restoreQueued,
+          false,
+          `seed=0x${seed.toString(16)} post-drain: _restoreQueued remains true for ${sid}`,
+        );
+        assert.equal(
+          entry.island._restorePending,
+          false,
+          `seed=0x${seed.toString(16)} post-drain: _restorePending remains true for ${sid}`,
+        );
+      }
     }
     assertHostInvariants(host, islands, `seed=0x${seed.toString(16)} post-drain`);
   } finally {
