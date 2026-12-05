@@ -27,6 +27,12 @@ jobs:
           version: 0.17.1
       - name: Run full audit suite
         run: zig build audit -j2 --summary all
+      - name: Run hostile consumer smoke tests (1MB stack)
+        working-directory: examples/consumer_smoke
+        run: zig build test --summary all
+      - name: Run hostile consumer smoke binary (1MB stack)
+        working-directory: examples/consumer_smoke
+        run: zig build run --summary all
       - name: Build freestanding wasm32 module
         run: zig build wasm
       - name: Build native static library and Android cross-compile (aarch64-linux-android)
@@ -74,6 +80,12 @@ jobs:
           version: 0.17.1
       - name: Run test suite
         run: zig build test -j2 --summary all
+      - name: Run hostile consumer smoke tests (1MB stack)
+        working-directory: examples/consumer_smoke
+        run: zig build test --summary all
+      - name: Run hostile consumer smoke binary (1MB stack)
+        working-directory: examples/consumer_smoke
+        run: zig build run --summary all
 
   test-macos-ios:
     name: macOS Tests & iOS Simulator Cross-Compile
@@ -85,6 +97,12 @@ jobs:
           version: 0.17.1
       - name: Run test suite
         run: zig build test -j2 --summary all
+      - name: Run hostile consumer smoke tests (1MB stack)
+        working-directory: examples/consumer_smoke
+        run: zig build test --summary all
+      - name: Run hostile consumer smoke binary (1MB stack)
+        working-directory: examples/consumer_smoke
+        run: zig build run --summary all
       - name: Cross-compile static library for iOS (aarch64-ios)
         run: zig build lib -Dtarget=aarch64-ios
       - name: Cross-compile static library for iOS Simulator (aarch64)
