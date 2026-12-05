@@ -579,10 +579,20 @@ pub fn evalRegion(
             const dst_g = @as(f32, @floatFromInt(out_fb.pixels[off + 1])) / 255.0;
             const dst_b = @as(f32, @floatFromInt(out_fb.pixels[off + 2])) / 255.0;
             const dst_a = @as(f32, @floatFromInt(out_fb.pixels[off + 3])) / 255.0;
-            const out_r = col[0] * eff_a + dst_r * (1.0 - eff_a);
-            const out_g = col[1] * eff_a + dst_g * (1.0 - eff_a);
-            const out_b = col[2] * eff_a + dst_b * (1.0 - eff_a);
-            const out_a = eff_a + dst_a * (1.0 - eff_a);
+            const inv_eff_a = 1.0 - eff_a;
+            const dst_w = dst_a * inv_eff_a;
+            const out_a = eff_a + dst_w;
+            if (out_a <= 1e-6) {
+                out_fb.pixels[off] = 0;
+                out_fb.pixels[off + 1] = 0;
+                out_fb.pixels[off + 2] = 0;
+                out_fb.pixels[off + 3] = 0;
+                continue;
+            }
+            const inv_out_a = 1.0 / out_a;
+            const out_r = (col[0] * eff_a + dst_r * dst_w) * inv_out_a;
+            const out_g = (col[1] * eff_a + dst_g * dst_w) * inv_out_a;
+            const out_b = (col[2] * eff_a + dst_b * dst_w) * inv_out_a;
             out_fb.pixels[off] = @intFromFloat(std.math.clamp(@round(out_r * 255.0), 0.0, 255.0));
             out_fb.pixels[off + 1] = @intFromFloat(std.math.clamp(@round(out_g * 255.0), 0.0, 255.0));
             out_fb.pixels[off + 2] = @intFromFloat(std.math.clamp(@round(out_b * 255.0), 0.0, 255.0));
@@ -848,4 +858,46 @@ test "evalCpu matches shader center on sub-2px regions, honors sampled alpha and
     w = std.Io.Writer.fixed(&buf);
     try emitWebGl2(&sharp_mix, &w);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "+ min(max(q.x, q.y), 0.0)") != null);
+}
+
+test "evalCpu composites straight-alpha RGB accurately onto transparent and translucent destinations" {
+    var bg_pix: [8 * 8 * 4]u8 = @splat(0);
+    var out_pix: [8 * 8 * 4]u8 = @splat(0);
+
+    // Case 1: Translucent red backdrop (255, 0, 0, 128) over transparent destination (0, 0, 0, 0)
+    // must preserve straight RGB as (255, 0, 0, 128), not premultiplied (128, 0, 0, 128).
+    const off_trans: usize = (2 * 8 + 2) * 4;
+    bg_pix[off_trans + 0] = 255;
+    bg_pix[off_trans + 1] = 0;
+    bg_pix[off_trans + 2] = 0;
+    bg_pix[off_trans + 3] = 128;
+
+    // Case 2: Translucent blue backdrop (0, 0, 255, 128) over translucent red destination (255, 0, 0, 128)
+    // must produce Porter-Duff straight-alpha source-over (85, 0, 170, 192).
+    const off_semi: usize = (5 * 8 + 5) * 4;
+    bg_pix[off_semi + 0] = 0;
+    bg_pix[off_semi + 1] = 0;
+    bg_pix[off_semi + 2] = 255;
+    bg_pix[off_semi + 3] = 128;
+    out_pix[off_semi + 0] = 255;
+    out_pix[off_semi + 1] = 0;
+    out_pix[off_semi + 2] = 0;
+    out_pix[off_semi + 3] = 128;
+
+    const bg_fb = cpu_raster.Framebuffer.init(8, 8, &bg_pix);
+    var out_fb = cpu_raster.Framebuffer.init(8, 8, &out_pix);
+
+    var recipe: EffectRecipe = .{ .region = .{ 0, 0, 8, 8 } };
+    try recipe.push(.{ .kind = .sample_backdrop });
+    evalCpu(&recipe, &bg_fb, &out_fb);
+
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_trans + 0]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_trans + 1]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_trans + 2]);
+    try std.testing.expectEqual(@as(u8, 128), out_pix[off_trans + 3]);
+
+    try std.testing.expectEqual(@as(u8, 85), out_pix[off_semi + 0]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_semi + 1]);
+    try std.testing.expectEqual(@as(u8, 170), out_pix[off_semi + 2]);
+    try std.testing.expectEqual(@as(u8, 192), out_pix[off_semi + 3]);
 }
