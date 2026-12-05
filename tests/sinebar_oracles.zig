@@ -12,6 +12,16 @@ const damage_mod = burin.damage;
 const spatial_grid = burin.spatial_grid;
 const theme = burin.theme;
 
+/// Derives independent 64-bit seeds for seeded oracle runs without stepping by
+/// `SplitMix64`'s internal state increment (`0x9e37_79b9_7f4a_7c15`), which would
+/// otherwise cause consecutive `SplitMix64.init(seed)` streams to overlap by 1 step.
+fn deriveSeed(base_seed: u64, seed_idx: usize) u64 {
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], base_seed, .little);
+    std.mem.writeInt(u64, buf[8..16], @as(u64, @intCast(seed_idx)), .little);
+    return std.hash.Wyhash.hash(base_seed, &buf);
+}
+
 // ============================================================================
 // Oracle 1: EtchHub ownership & history-rewind (BfsModelChecker + ShadowRunner + shrinkTrace)
 // ============================================================================
@@ -415,7 +425,7 @@ test "sinebar oracle: EtchHub ownership & history-rewind BFS + ShadowRunner + sh
     const steps_per_seed: usize = if (profile == .deep) 64 else 32;
 
     for (0..seeds) |seed_idx| {
-        const seed: u64 = 0x4554_4348_0000_0001 +% @as(u64, seed_idx) *% 0x9e37_79b9_7f4a_7c15;
+        const seed: u64 = deriveSeed(0x4554_4348_0000_0001, seed_idx);
         var res = try Runner.runSeeded(gpa, seed, steps_per_seed, .{ .seed = seed }, {}, nextEtchHubStep);
         defer res.deinit(gpa);
         try std.testing.expect(res.summary.passed);
@@ -541,7 +551,7 @@ const DualTrackModel = struct {
                 state.saved_old_incarnation = true;
                 state.incarnation_delta += 1;
                 state.presentation_frame_id = 0;
-                state.action_gen = 0;
+                state.action_gen += 1;
                 state.has_btn_a = false;
                 state.has_retained_snapshot = false;
                 state.saved_old_btn_epoch = 0;
@@ -596,6 +606,9 @@ const DualTrackModel = struct {
         if (after.incarnation_delta < before.incarnation_delta) {
             return "surface_incarnation_regressed";
         }
+        if (after.action_gen < before.action_gen) {
+            return "action_gen_regressed";
+        }
         switch (action) {
             .recreate_surface => {
                 if (after.incarnation_delta != before.incarnation_delta + 1) {
@@ -603,6 +616,9 @@ const DualTrackModel = struct {
                 }
                 if (after.presentation_frame_id != 0) {
                     return "recreate_did_not_reset_frame_id";
+                }
+                if (after.action_gen != before.action_gen + 1) {
+                    return "recreate_did_not_advance_action_gen";
                 }
                 if (after.has_retained_snapshot) {
                     return "recreate_leaked_retained_snapshot";
@@ -767,7 +783,7 @@ const DualTrackSut = struct {
     }
 };
 
-fn nextDualTrackStep(_: void, prng: *std.Random.SplitMix64, _: usize) sinebar.TraceStep(DualTrackAction) {
+fn nextDualTrackStep(recreate_hits: *usize, prng: *std.Random.SplitMix64, _: usize) sinebar.TraceStep(DualTrackAction) {
     const all = [_]DualTrackAction{
         .publish_btn_a,
         .remove_all_nodes,
@@ -780,7 +796,11 @@ fn nextDualTrackStep(_: void, prng: *std.Random.SplitMix64, _: usize) sinebar.Tr
         .probe_stale_node_incarnation,
     };
     const idx = @as(usize, @truncate(prng.next())) % all.len;
-    return .{ .action = all[idx] };
+    const action = all[idx];
+    if (action == .recreate_surface) {
+        recreate_hits.* += 1;
+    }
+    return .{ .action = action };
 }
 
 test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + ShadowRunner" {
@@ -797,18 +817,42 @@ test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + 
     try std.testing.expect(bfs_res.status == .completed or bfs_res.status == .budget_exhausted);
     try bfs_res.expectExploredAtLeast(64, 3);
 
-    // 2. ShadowRunner verifying real DualTrackSurface matches model across seeded traces.
+    // 2. Deterministic regression trace exercising recreate_surface, monotonic action_gen, and stale probes.
     const Runner = sinebar.ShadowRunner(DualTrackModel, DualTrackSut, DualTrackAction);
+    const recreate_regression_trace = [_]sinebar.TraceStep(DualTrackAction){
+        .{ .action = .publish_btn_a },
+        .{ .action = .present_retained },
+        .{ .action = .enqueue_reliable_input },
+        .{ .action = .recreate_surface },
+        .{ .action = .probe_stale_surface_id },
+        .{ .action = .probe_stale_surface_spatial },
+        .{ .action = .publish_btn_a },
+        .{ .action = .remove_all_nodes },
+        .{ .action = .publish_btn_a },
+        .{ .action = .probe_stale_node_incarnation },
+        .{ .action = .recreate_surface },
+    };
+    const recreate_summary = Runner.runTrace(&recreate_regression_trace, .{});
+    try std.testing.expect(recreate_summary.passed);
+
+    // 3. ShadowRunner verifying real DualTrackSurface matches model across independent seeded traces.
     const profile = sinebar.activeAuditProfile();
     const seeds: usize = if (profile == .deep) 32 else 8;
     const steps_per_seed: usize = if (profile == .deep) 64 else 32;
 
+    var recreate_hits: usize = 0;
+    var prev_seed: u64 = 0;
     for (0..seeds) |seed_idx| {
-        const seed: u64 = 0x4454_5346_0000_0001 +% @as(u64, seed_idx) *% 0x9e37_79b9_7f4a_7c15;
-        var res = try Runner.runSeeded(gpa, seed, steps_per_seed, .{ .seed = seed }, {}, nextDualTrackStep);
+        const seed: u64 = deriveSeed(0x4454_5346_0000_0001, seed_idx);
+        if (seed_idx > 0) {
+            try std.testing.expect(seed -% prev_seed != 0x9e37_79b9_7f4a_7c15);
+        }
+        prev_seed = seed;
+        var res = try Runner.runSeeded(gpa, seed, steps_per_seed, .{ .seed = seed }, &recreate_hits, nextDualTrackStep);
         defer res.deinit(gpa);
         try std.testing.expect(res.summary.passed);
     }
+    try std.testing.expect(recreate_hits > 0);
 }
 
 // ============================================================================
@@ -940,7 +984,7 @@ test "sinebar oracle: cpu_raster full-vs-tiled bit-exact DifferentialOracle + Po
     const int_poisons = sinebar.poisons.intPoisons(u64);
     for (0..batch_len) |i| {
         const poison_mix = int_poisons[i % int_poisons.len];
-        const seed = 0x5241_5354_0000_0001 +% (@as(u64, i) *% 0x9e37_79b9_7f4a_7c15) ^ poison_mix;
+        const seed = deriveSeed(0x5241_5354_0000_0001, i) ^ poison_mix;
         scenes[i] = buildPoisonScene(seed);
     }
 
