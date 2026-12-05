@@ -160,6 +160,7 @@ pub fn rasterizeOverlayWithAtlases(
             .arc => drawArc(fb, inst),
             .image => drawImage(fb, inst, image_atlas),
             .bezier_glyph => {},
+            .shard => drawShard(fb, inst),
         }
     }
 }
@@ -293,6 +294,7 @@ pub fn rasterizeTiledDamageWithAtlases(
                     .arc => drawArc(fb, &clipped),
                     .image => drawImage(fb, &clipped, image_atlas),
                     .bezier_glyph => {},
+                    .shard => drawShard(fb, &clipped),
                 }
             }
         }
@@ -358,7 +360,7 @@ pub fn isValidInstanceGeometry(inst: *const instance.Instance) bool {
         .arc => {
             if (inst.rect[2] < 0.0 or inst.rect[3] < 0.0) return false;
         },
-        .segment => {},
+        .segment, .shard => {},
     }
     return true;
 }
@@ -782,6 +784,95 @@ fn drawGlow(fb: *Framebuffer, inst: *const instance.Instance) void {
             const falloff = t * t * (3.0 - 2.0 * t);
             const pix_off = row_off + @as(usize, px) * 4;
             blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, falloff);
+        }
+    }
+}
+
+fn sdTriangle(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32) f32 {
+    const e0x = x1 - x0;
+    const e0y = y1 - y0;
+    const e1x = x2 - x1;
+    const e1y = y2 - y1;
+    const e2x = x0 - x2;
+    const e2y = y0 - y2;
+
+    const v0x = px - x0;
+    const v0y = py - y0;
+    const v1x = px - x1;
+    const v1y = py - y1;
+    const v2x = px - x2;
+    const v2y = py - y2;
+
+    const t0 = std.math.clamp((v0x * e0x + v0y * e0y) / @max(e0x * e0x + e0y * e0y, 1e-6), 0.0, 1.0);
+    const t1 = std.math.clamp((v1x * e1x + v1y * e1y) / @max(e1x * e1x + e1y * e1y, 1e-6), 0.0, 1.0);
+    const t2 = std.math.clamp((v2x * e2x + v2y * e2y) / @max(e2x * e2x + e2y * e2y, 1e-6), 0.0, 1.0);
+
+    const pq0x = v0x - e0x * t0;
+    const pq0y = v0y - e0y * t0;
+    const pq1x = v1x - e1x * t1;
+    const pq1y = v1y - e1y * t1;
+    const pq2x = v2x - e2x * t2;
+    const pq2y = v2y - e2y * t2;
+
+    const s: f32 = if ((e0x * e2y - e0y * e2x) >= 0.0) 1.0 else -1.0;
+    const d0x = pq0x * pq0x + pq0y * pq0y;
+    const d0y = s * (v0x * e0y - v0y * e0x);
+    const d1x = pq1x * pq1x + pq1y * pq1y;
+    const d1y = s * (v1x * e1y - v1y * e1x);
+    const d2x = pq2x * pq2x + pq2y * pq2y;
+    const d2y = s * (v2x * e2y - v2y * e2x);
+
+    const min_dx = @min(@min(d0x, d1x), d2x);
+    const min_dy = @min(@min(d0y, d1y), d2y);
+    return -@sqrt(min_dx) * (if (min_dy >= 0.0) @as(f32, 1.0) else @as(f32, -1.0));
+}
+
+fn drawShard(fb: *Framebuffer, inst: *const instance.Instance) void {
+    const x0 = inst.rect[0];
+    const y0 = inst.rect[1];
+    const x1 = inst.rect[2];
+    const y1 = inst.rect[3];
+    const x2 = inst.radii[0];
+    const y2 = inst.radii[1];
+
+    const e0x = x1 - x0;
+    const e0y = y1 - y0;
+    const e2x = x0 - x2;
+    const e2y = y0 - y2;
+    if (@abs(e0x * e2y - e0y * e2x) <= 1e-4) return;
+
+    const half_bw = inst.border_width * 0.5;
+    const pad = @max(0.5, half_bw) + 2.0;
+    const min_x = @min(@min(x0, x1), x2) - pad;
+    const min_y = @min(@min(y0, y1), y2) - pad;
+    const max_x = @max(@max(x0, x1), x2) + pad;
+    const max_y = @max(@max(y0, y1), y2) + pad;
+
+    const b = computeClippedBounds(fb, inst, min_x, min_y, max_x, max_y);
+    if (b[0] >= b[2] or b[1] >= b[3]) return;
+
+    const has_border = inst.border_width > 0.05 and inst.border_rgba[3] > 0.001;
+
+    var py: u32 = b[1];
+    while (py < b[3]) : (py += 1) {
+        const sy = @as(f32, @floatFromInt(py)) + 0.5;
+        const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
+        var px: u32 = b[0];
+        while (px < b[2]) : (px += 1) {
+            const sx = @as(f32, @floatFromInt(px)) + 0.5;
+            if (pixelClipped(inst, sx, sy)) continue;
+            const d = sdTriangle(sx, sy, x0, y0, x1, y1, x2, y2);
+            const pix_off = row_off + @as(usize, px) * 4;
+            const cov = std.math.clamp(0.5 - d, 0.0, 1.0);
+            if (cov > 0.001) {
+                blendPixel(fb.pixels[pix_off..][0..4], inst.fill_rgba, cov);
+            }
+            if (has_border) {
+                const bcov = std.math.clamp(0.5 - (@abs(d) - half_bw), 0.0, 1.0);
+                if (bcov > 0.001) {
+                    blendPixel(fb.pixels[pix_off..][0..4], inst.border_rgba, bcov);
+                }
+            }
         }
     }
 }

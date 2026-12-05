@@ -68,7 +68,7 @@ pub fn writeSvgWithAtlas(
                 .{ idx, c0, inst.fill_rgba[3], c1, inst.border_rgba[3] },
             );
         }
-        if ((k == .glow or k == .glyph) and inst.clipEnabled()) {
+        if ((k == .glow or k == .glyph or k == .shard) and inst.clipEnabled()) {
             const cw = @max(0.0, inst.clip_rect[2]);
             const ch = @max(0.0, inst.clip_rect[3]);
             try writer.print(
@@ -244,6 +244,48 @@ pub fn writeSvgWithAtlas(
                 }
             },
             .bezier_glyph => {},
+            .shard => {
+                if (inst.fill_rgba[3] <= 0.001 and inst.border_rgba[3] <= 0.001) continue;
+                const x0 = inst.rect[0];
+                const y0 = inst.rect[1];
+                const x1 = inst.rect[2];
+                const y1 = inst.rect[3];
+                const x2 = inst.radii[0];
+                const y2 = inst.radii[1];
+                const e0x = x1 - x0;
+                const e0y = y1 - y0;
+                const e2x = x0 - x2;
+                const e2y = y0 - y2;
+                if (@abs(e0x * e2y - e0y * e2x) <= 1e-4) continue;
+                if (inst.clipEnabled()) {
+                    const pad = @max(0.5, inst.border_width * 0.5) + 2.0;
+                    const min_x = @min(@min(x0, x1), x2) - pad;
+                    const min_y = @min(@min(y0, y1), y2) - pad;
+                    const max_x = @max(@max(x0, x1), x2) + pad;
+                    const max_y = @max(@max(y0, y1), y2) + pad;
+                    const cx0 = @max(min_x, inst.clip_rect[0]);
+                    const cy0 = @max(min_y, inst.clip_rect[1]);
+                    const cx1 = @min(max_x, inst.clip_rect[0] + inst.clip_rect[2]);
+                    const cy1 = @min(max_y, inst.clip_rect[1] + inst.clip_rect[3]);
+                    if (cx1 <= cx0 or cy1 <= cy0) continue;
+                }
+                const fill_hex = colorHex(inst.fill_rgba);
+                try writer.print(
+                    "<polygon points=\"{d:.1},{d:.1} {d:.1},{d:.1} {d:.1},{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"",
+                    .{ x0, y0, x1, y1, x2, y2, fill_hex, inst.fill_rgba[3] },
+                );
+                if (inst.border_width > 0.05 and inst.border_rgba[3] > 0.001) {
+                    const stroke_hex = colorHex(inst.border_rgba);
+                    try writer.print(
+                        " stroke=\"#{s}\" stroke-opacity=\"{d:.2}\" stroke-width=\"{d:.1}\"",
+                        .{ stroke_hex, inst.border_rgba[3], inst.border_width },
+                    );
+                }
+                if (inst.clipEnabled()) {
+                    try writer.print(" clip-path=\"url(#c{d})\"", .{idx});
+                }
+                try writer.writeAll("/>\n");
+            },
             .glyph => {
                 if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0 or inst.fill_rgba[3] <= 0.001) continue;
                 var gx = inst.rect[0];
@@ -857,4 +899,45 @@ test "svg exporter emits <path> with per-corner arcs for asymmetric radii and <r
     const out = w.buffered();
     try std.testing.expect(std.mem.indexOf(u8, out, "<rect x=\"10.0\" y=\"20.0\" width=\"100.0\" height=\"40.0\" rx=\"8.0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "<path d=\"M 22.0 80.0 L 106.0 80.0 A 4.0 4.0 0 0 1 110.0 84.0") != null);
+}
+
+test "svg exporter clips shard polygons and skips degenerate collinear shards" {
+    const insts = [_]instance.Instance{
+        // Valid clipped shard (idx 0)
+        .{
+            .rect = .{ 10, 10, 50, 10 },
+            .radii = .{ 30, 40, 0, 0 },
+            .fill_rgba = .{ 0.2, 0.7, 0.9, 1.0 },
+            .border_rgba = .{ 1.0, 1.0, 1.0, 0.8 },
+            .border_width = 1.5,
+            .clip_rect = .{ 0, 0, 40, 40 },
+            .kind = @backingInt(instance.Kind.shard),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+        // Degenerate collinear shard (idx 1) — must be skipped
+        .{
+            .rect = .{ 10, 10, 20, 20 },
+            .radii = .{ 30, 30, 0, 0 },
+            .fill_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+            .kind = @backingInt(instance.Kind.shard),
+        },
+        // Completely clipped-out shard (idx 2) — must be skipped
+        .{
+            .rect = .{ 100, 100, 120, 100 },
+            .radii = .{ 110, 120, 0, 0 },
+            .fill_rgba = .{ 0.0, 1.0, 0.0, 1.0 },
+            .clip_rect = .{ 0, 0, 40, 40 },
+            .kind = @backingInt(instance.Kind.shard),
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+        },
+    };
+    var out_buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&out_buf);
+    try writeSvg(&w, 160, 160, .{ 0.05, 0.06, 0.09, 1.0 }, &insts);
+    const out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, out, "<clipPath id=\"c0\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "<polygon points=\"10.0,10.0 50.0,10.0 30.0,40.0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "clip-path=\"url(#c0)\"/>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "10.0,10.0 20.0,20.0 30.0,30.0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "100.0,100.0") == null);
 }
