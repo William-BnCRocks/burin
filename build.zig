@@ -574,6 +574,28 @@ pub fn build(b: *std.Build) void {
         .root_module = win32_host_mod,
     });
 
+    // Cross-compile check for Linux Wayland C11 host shim targeting x86_64-linux-gnu.
+    const linux_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    const linux_host_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    linux_host_mod.addIncludePath(b.path("include"));
+    linux_host_mod.addIncludePath(b.path("hosts/linux"));
+    linux_host_mod.addCSourceFile(.{
+        .file = b.path("hosts/linux/burin_wayland.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const linux_host_check = b.addObject(.{
+        .name = "burin-linux-host-audit",
+        .root_module = linux_host_mod,
+    });
+
     const win32_embed_mod = b.createModule(.{
         .target = win32_target,
         .optimize = optimize,
@@ -657,12 +679,158 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    // Per-package focused test targets (`zig build test-<pkg>`) for fast, scoped verification.
+    _ = addPackageTestStep(b, target, "test-kernel", "Run kernel, protocol, spring, sim, event_inbox, and transport tests", &.{
+        "src/kernel.zig",
+        "src/protocol.zig",
+        "src/spring.zig",
+        "src/sim.zig",
+        "src/event_inbox.zig",
+        "src/transport.zig",
+    });
+    _ = addPackageTestStep(b, target, "test-layout", "Run layout, grid, dock, hit_test, spatial_grid, scroll, drag_drop, a11y, and mobile tests", &.{
+        "src/layout.zig",
+        "src/grid.zig",
+        "src/dock.zig",
+        "src/hit_test.zig",
+        "src/spatial_grid.zig",
+        "src/scroll.zig",
+        "src/drag_drop.zig",
+        "src/a11y.zig",
+        "src/mobile.zig",
+    });
+    const test_etch_step = addPackageTestStep(b, target, "test-etch", "Run Etch compositor, DOM patch, and v2 tests", &.{
+        "src/etch.zig",
+        "src/etch_dom_patch.zig",
+        "src/etch_v2.zig",
+    });
+    if (enable_sluice) {
+        if (b.lazyDependency("sluice", .{
+            .target = target,
+            .optimize = optimize,
+            .profile = .core,
+        })) |sluice_dep| {
+            const etch_server_mod = b.createModule(.{
+                .root_source_file = b.path("src/etch_server.zig"),
+                .target = target,
+            });
+            etch_server_mod.addImport("core_io", sluice_dep.module("core_io"));
+            etch_server_mod.addImport("realtime", sluice_dep.module("realtime"));
+            test_etch_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = etch_server_mod })).step);
+        }
+    }
+    _ = addPackageTestStep(b, target, "test-raster", "Run CPU rasterizer, instance, damage, GPU, parity, image_atlas, SVG, verifier, and shader tests", &.{
+        "src/cpu_raster.zig",
+        "src/instance.zig",
+        "src/damage.zig",
+        "src/gpu.zig",
+        "src/parity.zig",
+        "src/image_atlas.zig",
+        "src/svg_export.zig",
+        "src/ui_verifier.zig",
+        "src/shader_gen.zig",
+        "src/wgsl_eval.zig",
+    });
+    _ = addPackageTestStep(b, target, "test-text", "Run glyph atlas, TTF, vector font, text layout, input, virtual list, syntax, diff, and fuzzy tests", &.{
+        "src/atlas.zig",
+        "src/ttf.zig",
+        "src/vector_font.zig",
+        "src/text_layout.zig",
+        "src/input.zig",
+        "src/virtual_list.zig",
+        "src/syntax.zig",
+        "src/diff_view.zig",
+        "src/fuzzy.zig",
+    });
+    _ = addPackageTestStep(b, target, "test-kit", "Run widget kit, theme, charts, data grid, flamegraph, minimap, node graph, particles, and overlays tests", &.{
+        "src/kit.zig",
+        "src/theme.zig",
+        "src/chart.zig",
+        "src/data_grid.zig",
+        "src/flamegraph.zig",
+        "src/minimap.zig",
+        "src/node_graph.zig",
+        "src/particles.zig",
+        "src/popover.zig",
+        "src/toast.zig",
+        "src/anim_timeline.zig",
+        "src/contracts.zig",
+        "src/games3d.zig",
+        "src/profiler.zig",
+    });
+    _ = addPackageTestStep(b, target, "test-c-api", "Run C-ABI, shell, and platform tests", &.{
+        "src/c_api.zig",
+        "src/shell.zig",
+        "src/platform.zig",
+    });
+    _ = addPackageTestStep(b, target, "test-wasm", "Run WASM API and WASM bridge tests", &.{
+        "src/wasm_api.zig",
+        "src/wasm_bridge.zig",
+    });
+
+    // Live file-to-test map and real-invariant boundary audit (pure Zig, zero external deps).
+    const repo_audit_mod = b.createModule(.{
+        .root_source_file = b.path("src/repo_audit.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const repo_audit_exe = b.addExecutable(.{
+        .name = "burin-repo-audit",
+        .root_module = repo_audit_mod,
+    });
+    const repo_audit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/repo_audit.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const run_repo_audit_tests = b.addRunArtifact(repo_audit_tests);
+
+    const run_audit_map = b.addRunArtifact(repo_audit_exe);
+    run_audit_map.setCwd(b.path("."));
+    run_audit_map.addArg("--mode=map");
+    const audit_map_step = b.step("audit-map", "Print live file-to-test-target map across src/, hosts/, shaders/, and blueprints/ (informational line counts)");
+    audit_map_step.dependOn(&run_audit_map.step);
+
+    const fmt_check = b.addFmt(.{
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src/repo_audit.zig") },
+        .check = true,
+    });
+    const run_audit_boundaries = b.addRunArtifact(repo_audit_exe);
+    run_audit_boundaries.setCwd(b.path("."));
+    run_audit_boundaries.addArg("--mode=boundaries");
+    const audit_boundaries_step = b.step("audit-boundaries", "Enforce real safety/layer boundaries, mapping completeness, and zig fmt --check");
+    audit_boundaries_step.dependOn(&fmt_check.step);
+    audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
+    audit_boundaries_step.dependOn(&run_audit_boundaries.step);
+
+    // Web host Node test step (resolves `node` lazily at run time; never poisons build config cache).
+    const enable_web_tests = b.option(
+        bool,
+        "web-tests",
+        "Run Node web host parity and DOM bounds tests during audit (default: true)",
+    ) orelse true;
+    const test_web_step = b.step("test-web", "Build wasm32 module and run Node web host parity and DOM bounds tests");
+    test_web_step.dependOn(wasm_step);
+
+    const run_web_parity = b.addSystemCommand(&.{"node"});
+    run_web_parity.addFileArg(b.path("tests/web_parity.mjs"));
+    run_web_parity.addArtifactArg(wasm);
+    run_web_parity.setCwd(b.path("."));
+    test_web_step.dependOn(&run_web_parity.step);
+
+    const run_dom_bounds = b.addSystemCommand(&.{"node"});
+    run_dom_bounds.addFileArg(b.path("tests/web_dom_bounds.mjs"));
+    run_dom_bounds.setCwd(b.path("."));
+    test_web_step.dependOn(&run_dom_bounds.step);
+
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
+    audit_step.dependOn(&linux_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
@@ -677,4 +845,28 @@ pub fn build(b: *std.Build) void {
     const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
     run_shader_parity_audit.setCwd(b.path("."));
     audit_step.dependOn(&run_shader_parity_audit.step);
+    audit_step.dependOn(audit_boundaries_step);
+    if (enable_web_tests) {
+        audit_step.dependOn(test_web_step);
+    }
+}
+
+fn addPackageTestStep(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    step_name: []const u8,
+    description: []const u8,
+    files: []const []const u8,
+) *std.Build.Step {
+    const step = b.step(step_name, description);
+    for (files) |file_path| {
+        const t = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(file_path),
+                .target = target,
+            }),
+        });
+        step.dependOn(&b.addRunArtifact(t).step);
+    }
+    return step;
 }

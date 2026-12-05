@@ -93,3 +93,7 @@ jobs:
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
             -Iinclude -Ihosts/ios hosts/ios/burin_ios.m
+      - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -fsyntax-only \
+            -Iinclude -Ihosts/macos hosts/macos/burin_macos.m
