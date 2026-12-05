@@ -4,6 +4,9 @@ const spring = @import("spring.zig");
 
 pub const MAX_SCROLL_VIEWPORTS: u32 = 64;
 const DEFAULT_DECEL_RATE: f32 = 5.5;
+const MIN_DECEL_RATE: f32 = 0.05;
+const DEFAULT_STOP_VEL_EPS: f32 = 4.0;
+const MIN_STOP_VEL_EPS: f32 = 1e-3;
 
 pub const AxisLock = enum(u8) {
     unlocked = 0,
@@ -13,12 +16,12 @@ pub const AxisLock = enum(u8) {
 
 fn effectiveDecelRate(decel_rate: f32) f32 {
     if (!std.math.isFinite(decel_rate) or decel_rate <= 0.0) return DEFAULT_DECEL_RATE;
-    return decel_rate;
+    return @max(decel_rate, MIN_DECEL_RATE);
 }
 
 fn effectiveStopEps(stop_vel_eps: f32) f32 {
-    if (!std.math.isFinite(stop_vel_eps) or stop_vel_eps < 0.0) return 0.0;
-    return stop_vel_eps;
+    if (!std.math.isFinite(stop_vel_eps) or stop_vel_eps <= 0.0) return DEFAULT_STOP_VEL_EPS;
+    return @max(stop_vel_eps, MIN_STOP_VEL_EPS);
 }
 
 /// Pure hyperbolic rubber-band curve: maps arbitrary signed overscroll `raw_overscroll`
@@ -48,7 +51,7 @@ pub fn inverseRubberBandOffset(displayed_overscroll: f32, dimension: f32, coeff:
 pub fn projectRestOffset(offset: f32, vel: f32, decel_rate: f32, stop_vel_eps: f32) f32 {
     if (!std.math.isFinite(offset) or !std.math.isFinite(vel)) return 0.0;
     if (!std.math.isFinite(decel_rate) or decel_rate <= 0.0) return offset;
-    const eps: f64 = @as(f64, effectiveStopEps(stop_vel_eps));
+    const eps: f64 = if (std.math.isFinite(stop_vel_eps) and stop_vel_eps >= 0.0) @as(f64, stop_vel_eps) else @as(f64, DEFAULT_STOP_VEL_EPS);
     const mag: f64 = @abs(@as(f64, vel));
     if (mag <= eps) return offset;
     const sign: f64 = if (vel < 0.0) -1.0 else 1.0;
@@ -240,6 +243,10 @@ pub const ScrollViewport = struct {
             self.spring_x.velocity = self.vel_x * 0.4;
             self.spring_x.retarget(clamped_x, .{ .duration_s = 0.28, .bounce = 0.0 });
             self.rubber_x = self.spring_x.active;
+            if (!self.rubber_x) {
+                self.offset_x = self.spring_x.value;
+                self.vel_x = 0.0;
+            }
         }
         if (self.offset_y < 0.0 or self.offset_y > max_y) {
             const clamped_y = std.math.clamp(self.offset_y, 0.0, max_y);
@@ -247,6 +254,10 @@ pub const ScrollViewport = struct {
             self.spring_y.velocity = self.vel_y * 0.4;
             self.spring_y.retarget(clamped_y, .{ .duration_s = 0.28, .bounce = 0.0 });
             self.rubber_y = self.spring_y.active;
+            if (!self.rubber_y) {
+                self.offset_y = self.spring_y.value;
+                self.vel_y = 0.0;
+            }
         }
         if (!self.isAnimating()) self.axis_lock = .unlocked;
         self.assertValid();
@@ -338,6 +349,7 @@ pub const ScrollViewport = struct {
         self.rubber_x = false;
         self.rubber_y = false;
         self.dragging = false;
+        if (!self.isAnimating()) self.axis_lock = .unlocked;
         self.assertValid();
     }
 
@@ -350,11 +362,21 @@ pub const ScrollViewport = struct {
         self.spring_x.velocity = self.vel_x;
         self.spring_x.retarget(cx, .SMOOTH);
         self.rubber_x = self.spring_x.active;
+        if (!self.rubber_x) {
+            self.offset_x = self.spring_x.value;
+            self.vel_x = 0.0;
+        }
 
         self.spring_y = spring.SpringTrack.initSettled(self.offset_y, .SMOOTH);
         self.spring_y.velocity = self.vel_y;
         self.spring_y.retarget(cy, .SMOOTH);
         self.rubber_y = self.spring_y.active;
+        if (!self.rubber_y) {
+            self.offset_y = self.spring_y.value;
+            self.vel_y = 0.0;
+        }
+        if (!self.isAnimating()) self.axis_lock = .unlocked;
+        self.assertValid();
     }
 
     /// Steps scroll momentum and rubber-band springs by dt_ns nanoseconds.
@@ -447,9 +469,12 @@ fn stepAxis(
             return;
         }
     } else if (@abs(vel.*) > stop_eps) {
-        const decay = @exp(-decel_rate * dt);
-        offset.* += vel.* * ((1.0 - decay) / decel_rate);
-        vel.* *= decay;
+        const decel64: f64 = @as(f64, decel_rate);
+        const dt64: f64 = @as(f64, dt);
+        const decay: f64 = @exp(-decel64 * dt64);
+        const vel64: f64 = @as(f64, vel.*);
+        offset.* = @floatCast(@as(f64, offset.*) + vel64 * ((1.0 - decay) / decel64));
+        vel.* = @floatCast(vel64 * decay);
         if (@abs(vel.*) <= stop_eps) vel.* = 0.0;
     }
 
@@ -496,11 +521,15 @@ pub const ScrollTable = struct {
     ) !*ScrollViewport {
         assert(node_id != 0);
         if (self.find(node_id)) |vp| {
+            const changed = vp.viewport_w != viewport_w or
+                vp.viewport_h != viewport_h or
+                vp.content_w != content_w or
+                vp.content_h != content_h;
             vp.viewport_w = viewport_w;
             vp.viewport_h = viewport_h;
             vp.content_w = content_w;
             vp.content_h = content_h;
-            vp.reclampAfterResize();
+            if (changed) vp.reclampAfterResize();
             return vp;
         }
         if (self.count >= MAX_SCROLL_VIEWPORTS) return error.ScrollTableFull;
@@ -655,17 +684,38 @@ test "snap projection reaches non-multiple bounds, handles large offsets, resize
     try std.testing.expect(!vp_resize.isAnimating());
     try std.testing.expectApproxEqAbs(@as(f32, 200.0), vp_resize.offset_y, 0.2);
 
-    // Zero decel_rate and negative stop_vel_eps never produce NaN or stuck isAnimating().
+    // Non-positive decel_rate/stop_vel_eps and tiny positive decel_rate settle naturally without stalling.
     const vp_bad = try table.upsert(52, 320, 400, 320, 1200);
     vp_bad.decel_rate = 0.0;
     vp_bad.stop_vel_eps = -1.0;
-    vp_bad.endDrag(0.0, 100.0);
-    _ = vp_bad.step(16_666_666);
+    vp_bad.endDrag(0.0, 1000.0);
+    i = 0;
+    while (i < 400) : (i += 1) {
+        _ = vp_bad.step(16_666_666);
+    }
     try std.testing.expect(std.math.isFinite(vp_bad.offset_y));
-    vp_bad.vel_y = 0.0;
     try std.testing.expect(!vp_bad.isAnimating());
 
-    // Slow finely batched drag locks axis identically to single-call drag, and idle release clears lock.
+    const vp_tiny = try table.upsert(54, 320, 400, 320, 50_000);
+    vp_tiny.decel_rate = 1e-6;
+    vp_tiny.stop_vel_eps = 4.0;
+    vp_tiny.endDrag(0.0, 1000.0);
+    _ = vp_tiny.step(16_666_666);
+    try std.testing.expect(vp_tiny.offset_y > 10.0);
+    try std.testing.expect(vp_tiny.vel_y < 1000.0);
+
+    // Sub-epsilon overscroll endDrag and scrollTo immediately publish clamped offsets.
+    const vp_sub = try table.upsert(55, 320, 400, 320, 1200);
+    vp_sub.beginDrag();
+    vp_sub.dragBy(0.0, -0.03);
+    vp_sub.endDrag(0.0, 0.0);
+    try std.testing.expect(!vp_sub.isAnimating());
+    try std.testing.expectEqual(@as(f32, 0.0), vp_sub.offset_y);
+    vp_sub.scrollTo(0.0, 0.0005);
+    try std.testing.expect(!vp_sub.isAnimating());
+    try std.testing.expectEqual(@as(f32, 0.0005), vp_sub.offset_y);
+
+    // Idle applyImpulse and scrollTo clear stale axis locks, and unchanged upsert preserves bounce.
     const vp_slow = try table.upsert(53, 320, 400, 800, 1200);
     vp_slow.beginDrag();
     i = 0;
@@ -677,4 +727,17 @@ test "snap projection reaches non-multiple bounds, handles large offsets, resize
     try std.testing.expectApproxEqAbs(@as(f32, 24.0), vp_slow.offset_y, 0.01);
     vp_slow.endDrag(0.0, 0.0);
     try std.testing.expectEqual(AxisLock.unlocked, vp_slow.axis_lock);
+
+    vp_slow.applyImpulse(0.0, 50.0, 0.0, 0.0);
+    try std.testing.expectEqual(AxisLock.unlocked, vp_slow.axis_lock);
+    vp_slow.applyImpulse(50.0, 0.0, 200.0, 0.0);
+    try std.testing.expect(vp_slow.offset_x > 0.0);
+    vp_slow.vel_x = 0.0;
+    vp_slow.scrollTo(vp_slow.offset_x, vp_slow.offset_y);
+    try std.testing.expectEqual(AxisLock.unlocked, vp_slow.axis_lock);
+
+    const vp_unchanged = try table.upsert(56, 320, 400, 320, 1200);
+    vp_unchanged.applyImpulse(0.0, -40.0, 0.0, 0.0);
+    _ = try table.upsert(56, 320, 400, 320, 1200);
+    try std.testing.expectEqual(@as(f32, -40.0), vp_unchanged.offset_y);
 }
