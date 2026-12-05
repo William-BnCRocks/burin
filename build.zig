@@ -347,6 +347,32 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(glass_scroll_demo);
 
+    const shard_burst_demo = b.addExecutable(.{
+        .name = "burin-shard-burst-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/shard_burst_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(shard_burst_demo);
+
+    const audio_cockpit_demo = b.addExecutable(.{
+        .name = "burin-audio-cockpit-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/audio_cockpit_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(audio_cockpit_demo);
+
     // Freestanding WebAssembly module for browser hosts (ReleaseFast + SIMD128).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -472,6 +498,14 @@ pub fn build(b: *std.Build) void {
     const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
     const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);
     glass_scroll_demo_step.dependOn(&run_glass_scroll_demo.step);
+
+    const shard_burst_demo_step = b.step("shard-burst-demo", "Run the deterministic Kind.shard polygonal shatter burst demo");
+    const run_shard_burst_demo = b.addRunArtifact(shard_burst_demo);
+    shard_burst_demo_step.dependOn(&run_shard_burst_demo.step);
+
+    const audio_cockpit_demo_step = b.step("audio-cockpit-demo", "Run the 7-module audio telemetry cockpit demo with Kind.shard spectrum and waterfall");
+    const run_audio_cockpit_demo = b.addRunArtifact(audio_cockpit_demo);
+    audio_cockpit_demo_step.dependOn(&run_audio_cockpit_demo.step);
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
@@ -763,6 +797,7 @@ pub fn build(b: *std.Build) void {
         "src/kit.zig",
         "src/theme.zig",
         "src/chart.zig",
+        "src/shatter.zig",
         "src/data_grid.zig",
         "src/flamegraph.zig",
         "src/minimap.zig",
@@ -850,6 +885,8 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&linux_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_glass_scroll_demo.step);
+    audit_step.dependOn(&run_shard_burst_demo.step);
+    audit_step.dependOn(&run_audio_cockpit_demo.step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
     audit_step.dependOn(&win32_sep_tu_check.step);

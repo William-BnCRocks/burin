@@ -147,6 +147,14 @@ pub fn main(init: std.process.Init) !void {
             .shadow_blur = 4.0,
             .kind = @backingInt(burin.instance.Kind.segment),
         },
+        .{
+            .rect = .{ 118.0, 16.0, 152.0, 26.0 },
+            .radii = .{ 132.0, 58.0, 0.0, 0.0 },
+            .fill_rgba = .{ 0.96, 0.45, 0.28, 0.92 },
+            .border_rgba = .{ 1.0, 0.92, 0.72, 0.95 },
+            .border_width = 1.4,
+            .kind = @backingInt(burin.instance.Kind.shard),
+        },
         // Particle radial glow (source-over compositing).
         .{
             .rect = .{ 102, 48, 16, 16 },
