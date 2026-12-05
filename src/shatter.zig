@@ -128,7 +128,18 @@ pub const ShatterBurst = struct {
                 const idx01 = (r + 1) * stride + c;
                 const idx11 = (r + 1) * stride + (c + 1);
 
-                const diag_flip = (rng.nextU64() & 1) != 0;
+                const rand_diag = (rng.nextU64() & 1) != 0;
+                const diag_flip = chooseQuadDiagonal(
+                    gx[idx00],
+                    gy[idx00],
+                    gx[idx10],
+                    gy[idx10],
+                    gx[idx11],
+                    gy[idx11],
+                    gx[idx01],
+                    gy[idx01],
+                    rand_diag,
+                );
                 const tris: [2][3]u32 = if (diag_flip)
                     .{ .{ idx00, idx10, idx11 }, .{ idx00, idx11, idx01 } }
                 else
@@ -273,6 +284,32 @@ pub const ShatterBurst = struct {
     }
 };
 
+fn triCross2D(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) f32 {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+/// Picks the interior diagonal for concave jittered quads while preserving `rand_diag`
+/// when both diagonals produce positively oriented screen-space triangles (convex quads).
+fn chooseQuadDiagonal(
+    x00: f32,
+    y00: f32,
+    x10: f32,
+    y10: f32,
+    x11: f32,
+    y11: f32,
+    x01: f32,
+    y01: f32,
+    rand_diag: bool,
+) bool {
+    const diag_a_valid = triCross2D(x00, y00, x10, y10, x11, y11) > 0.0 and
+        triCross2D(x00, y00, x11, y11, x01, y01) > 0.0;
+    const diag_b_valid = triCross2D(x00, y00, x10, y10, x01, y01) > 0.0 and
+        triCross2D(x10, y10, x11, y11, x01, y01) > 0.0;
+    if (diag_a_valid and !diag_b_valid) return true;
+    if (diag_b_valid and !diag_a_valid) return false;
+    return rand_diag;
+}
+
 test "ShatterBurst is bit-deterministic for identical seeds and settles cleanly" {
     var a: ShatterBurst = .{};
     var b: ShatterBurst = .{};
@@ -303,4 +340,18 @@ test "ShatterBurst is bit-deterministic for identical seeds and settles cleanly"
     }
     try std.testing.expectEqual(@as(u32, 0), a.activeCount());
     try std.testing.expect(!a.step(16_666_666));
+}
+
+test "chooseQuadDiagonal picks interior diagonal for concave quads and preserves rand_diag for convex" {
+    // Convex unit square: preserves seeded random choice.
+    try std.testing.expect(chooseQuadDiagonal(0, 0, 1, 0, 1, 1, 0, 1, true));
+    try std.testing.expect(!chooseQuadDiagonal(0, 0, 1, 0, 1, 1, 0, 1, false));
+
+    // Concave quad with reflex corner at p11=(0.2, 0.2): must split along p00-p11 (true).
+    try std.testing.expect(chooseQuadDiagonal(0, 0, 1, 0, 0.2, 0.2, 0, 1, false));
+    try std.testing.expect(chooseQuadDiagonal(0, 0, 1, 0, 0.2, 0.2, 0, 1, true));
+
+    // Concave quad with reflex corner at p10=(0.2, 0.8): must split along p10-p01 (false).
+    try std.testing.expect(!chooseQuadDiagonal(0, 0, 0.2, 0.8, 1, 1, 0, 1, true));
+    try std.testing.expect(!chooseQuadDiagonal(0, 0, 0.2, 0.8, 1, 1, 0, 1, false));
 }
