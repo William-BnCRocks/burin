@@ -810,7 +810,7 @@ pub fn build(b: *std.Build) void {
     audit_map_step.dependOn(&run_audit_map.step);
 
     const fmt_check = b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src/repo_audit.zig") },
+        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src/repo_audit.zig"), b.path("tests/sinebar_oracles.zig") },
         .check = true,
     });
     const run_audit_boundaries = b.addRunArtifact(repo_audit_exe);
@@ -863,6 +863,45 @@ pub fn build(b: *std.Build) void {
     const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
     run_shader_parity_audit.setCwd(b.path("."));
     audit_step.dependOn(&run_shader_parity_audit.step);
+    const enable_audit = b.option(
+        bool,
+        "enable-audit",
+        "Enable opt-in Sinebar verification oracle matrix across Debug/ReleaseSafe/ReleaseFast (default: false; omitting keeps builds zero-fetch offline)",
+    ) orelse false;
+    const audit_sinebar_step = b.step(
+        "audit-sinebar",
+        "Run Sinebar verification oracles for EtchHub, DualTrackSurface, and cpu_raster (requires -Denable-audit=true)",
+    );
+    if (enable_audit) {
+        if (b.lazyImport(@This(), "sinebar")) |sinebar_build| {
+            if (b.lazyDependency("sinebar", .{})) |sinebar_dep| {
+                const oracle_build_options = b.addOptions();
+                oracle_build_options.addOption(bool, "enable_sluice", false);
+
+                const burin_oracle_mod = b.createModule(.{
+                    .root_source_file = b.path("src/root.zig"),
+                });
+                burin_oracle_mod.addOptions("burin_build_options", oracle_build_options);
+
+                sinebar_build.addAuditMatrix(b, audit_sinebar_step, .{
+                    .name = "burin-sinebar-oracles",
+                    .root_source_file = b.path("tests/sinebar_oracles.zig"),
+                    .target = target,
+                    .imports = &.{
+                        .{ .name = "burin", .module = burin_oracle_mod },
+                        .{ .name = "sinebar", .module = sinebar_dep.module("sinebar") },
+                    },
+                    .fmt_paths = &.{
+                        b.path("tests/sinebar_oracles.zig"),
+                    },
+                });
+            }
+        }
+        audit_step.dependOn(audit_sinebar_step);
+    } else {
+        audit_sinebar_step.dependOn(&b.addFail("audit-sinebar requires -Denable-audit=true (Sinebar is a lazy, test-only dependency)").step);
+    }
+
     audit_step.dependOn(audit_boundaries_step);
     if (enable_web_tests) {
         audit_step.dependOn(test_web_step);
