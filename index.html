@@ -1,1088 +1,227 @@
-<!doctype html>
-<html lang="en">
+<!DOCTYPE html>
+<html lang="en" data-theme="tungsten">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Burin — Zig GPU UI &amp; 3D SDF Studio</title>
-<style>
-  :root {
-    --bg: #0b0d12;
-    --panel: #131722;
-    --border: #252c3f;
-    --text: #eef1f7;
-    --muted: #93a0b8;
-    --accent: #d4a64a;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font: 500 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    min-height: 100vh;
-    padding: 14px 16px 24px;
-  }
-  header {
-    width: 100%;
-    max-width: 960px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 10px;
-    flex-wrap: wrap;
-  }
-  .brand { font-weight: 700; letter-spacing: 0.06em; font-size: 14px; color: var(--text); }
-  .brand span { color: var(--accent); }
-  .hdr-right { display: flex; align-items: center; gap: 8px; }
-  .stats { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
-  .act-btn {
-    background: var(--panel);
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 4px 10px;
-    font: 600 11px/1.2 inherit;
-    cursor: pointer;
-    display: none;
-  }
-  .act-btn:hover { border-color: var(--accent); color: var(--accent); }
-  .act-btn.on { background: #262015; border-color: var(--accent); color: var(--accent); }
-  nav {
-    width: 100%;
-    max-width: 960px;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 12px;
-  }
-  nav button {
-    background: var(--panel);
-    color: var(--muted);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 6px 11px;
-    font: 600 12px/1 inherit;
-    cursor: pointer;
-    transition: border-color .12s, color .12s, background .12s;
-  }
-  nav button:hover { color: var(--text); border-color: #465375; }
-  nav button.active { background: #1d2436; color: #fff; border-color: var(--accent); }
-  .stage {
-    position: relative;
-    width: 960px;
-    max-width: 100%;
-    aspect-ratio: 16 / 9;
-    border-radius: 12px;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
-    background: #080a0f;
-  }
-  .stage:fullscreen {
-    width: 100vw;
-    height: 100vh;
-    max-width: none;
-    border-radius: 0;
-    border: none;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: #000;
-  }
-  .stage:fullscreen canvas {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-  }
-  canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    display: block;
-    outline: none;
-  }
-  #glCanvas { z-index: 1; pointer-events: none; }
-  #uiCanvas { z-index: 2; }
-  .hint {
-    width: 100%;
-    max-width: 960px;
-    margin-top: 10px;
-    font-size: 12px;
-    color: var(--muted);
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .keypill {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
-    color: var(--accent);
-    white-space: nowrap;
-  }
-</style>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>BURIN // Adversarial Reality Compiler</title>
+<meta name="description" content="Deterministic UI compiler and live 4-reality adversarial verifier: stress-test layout geometry, WCAG 2.1 contrast, RTL/German localization, and constraint auto-healing in real time." />
+<meta property="og:title" content="BURIN // Adversarial Reality Compiler" />
+<meta property="og:description" content="4 synchronized realities, live geometric AABB collision detection, WCAG 2.1 contrast verification, and deterministic constraint auto-healing." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://william-bncrocks.github.io/burin/" />
+<link rel="canonical" href="https://william-bncrocks.github.io/burin/" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:url" content="https://william-bncrocks.github.io/burin/" />
+<meta name="twitter:title" content="BURIN // Adversarial Reality Compiler" />
+<meta name="twitter:description" content="Crush widths, bomb fonts, drain contrast, drag cards, and watch 4 UI realities verify and auto-heal in real time." />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-<header>
-  <div class="brand">BURIN <span>//</span> ZIG 0.17 WASM32 SIMD128 + WEBGL2 SDF STUDIO</div>
-  <div class="hdr-right">
-    <button class="act-btn" id="pauseBtn">Pause (P)</button>
-    <button class="act-btn" id="fsBtn">Fullscreen (F)</button>
-    <div class="stats" id="stats">Loading WASM...</div>
+<div class="shell">
+  <!-- TOP TELEMETRY BAR -->
+  <header class="telemetry-bar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <path d="M2 13L8 2L14 13H2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+          <path d="M8 6V10.5" stroke="var(--verify)" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="brand-title">BURIN <span class="brand-sep">//</span> <span class="brand-full">ADVERSARIAL REALITY COMPILER</span><span class="brand-short">ARC</span></div>
+      <button id="statusPill" class="status-pill" type="button" title="Toggle violation inspector">
+        <span class="status-dot"></span>
+        <span id="statusText">PASS // 0 FAULTS</span>
+      </button>
+    </div>
+
+    <div class="metrics-strip">
+      <button id="mOverlaps" type="button" class="metric-cell is-ok" title="Pairwise AABB card collisions (click to inspect)">
+        <span class="metric-label">OVERLAPS</span>
+        <span class="metric-val" id="valOverlaps">0</span>
+      </button>
+      <button id="mClipped" type="button" class="metric-cell is-ok" title="Container & text clipping faults (click to inspect)">
+        <span class="metric-label">CLIPPED</span>
+        <span class="metric-val" id="valClipped">0</span>
+      </button>
+      <button id="mContrast" type="button" class="metric-cell is-ok" title="WCAG 2.1 contrast < 4.5:1 failures (click to inspect)">
+        <span class="metric-label">CONTRAST</span>
+        <span class="metric-val" id="valContrast">0</span>
+      </button>
+      <div id="mTarget" class="metric-cell is-ok" title="Smallest interactive button/switch hit target dimension">
+        <span class="metric-label">MIN TARGET</span>
+        <span class="metric-val" id="valTarget">24px</span>
+      </div>
+      <div id="mHash" class="metric-cell is-accent" title="Deterministic 32-bit FNV-1a hash of shared state">
+        <span class="metric-label">STATE HASH</span>
+        <span class="metric-val" id="valHash">0x00000000</span>
+      </div>
+      <div id="mSolve" class="metric-cell" title="Measured synchronous layout + verifier pass time">
+        <span class="metric-label">SOLVE TIME</span>
+        <span class="metric-val" id="valSolve">0.00 ms</span>
+      </div>
+    </div>
+
+    <div class="top-actions">
+      <button id="btnTheme" class="theme-pill" type="button" title="Switch palette: Tungsten & Vermilion / Alabaster & Signal (T)" aria-label="Toggle theme palette">
+        <span class="theme-opt active" data-theme-opt="tungsten">TUNGSTEN</span>
+        <span class="theme-opt" data-theme-opt="alabaster">ALABASTER</span>
+      </button>
+      <button id="btnXray" class="hw-btn" type="button" title="Toggle geometric bounding boxes & spacing vectors (X)">
+        X-RAY <span class="kbd">X</span>
+      </button>
+      <button id="btnInspect" class="hw-btn" type="button" title="Inspect violation log">
+        LOG
+      </button>
+      <button id="btnReset" class="hw-btn" type="button" title="Reset all realities and state (R)">
+        RESET <span class="kbd">R</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- MOBILE REALITY SWITCHER (VISIBLE <= 1020px) -->
+  <nav class="mobile-tabs" role="tablist" aria-label="Reality selector">
+    <button type="button" class="mobile-tab active" role="tab" aria-selected="true" data-mobile-tab="r1"><span class="tab-dot"></span>R01 DESKTOP</button>
+    <button type="button" class="mobile-tab" role="tab" aria-selected="false" data-mobile-tab="r2"><span class="tab-dot"></span>R02 A11Y</button>
+    <button type="button" class="mobile-tab" role="tab" aria-selected="false" data-mobile-tab="r3"><span class="tab-dot"></span>R03 MOBILE</button>
+    <button type="button" class="mobile-tab" role="tab" aria-selected="false" data-mobile-tab="r4"><span class="tab-dot"></span>R04 CHAOS</button>
+  </nav>
+
+  <!-- CENTER 2x2 MULTIVERSE QUAD-VIEWPORT -->
+  <main class="quad-grid" id="quadGrid">
+    <section class="reality-pane reality-desktop mobile-active" data-reality="r1" id="pane-r1">
+      <div class="pane-header">
+        <div class="pane-title"><span class="pane-index">REALITY 01</span> // <span id="r1ThemeLabel">DESKTOP TUNGSTEN</span></div>
+        <div class="pane-meta">
+          <span class="pane-tag" id="width-r1">--px</span>
+          <span class="pane-tag ok" id="badge-r1">0 FAULTS</span>
+        </div>
+      </div>
+      <div class="pane-stage" data-stage="r1">
+        <div class="app-frame" id="frame-r1"></div>
+        <svg class="overlay-svg" id="overlay-r1"></svg>
+        <div class="ghost-cursor" id="cursor-r1"></div>
+        <div class="scan-line" id="scan-r1"></div>
+      </div>
+    </section>
+
+    <section class="reality-pane reality-a11y" data-reality="r2" id="pane-r2">
+      <div class="pane-header">
+        <div class="pane-title"><span class="pane-index">REALITY 02</span> // HIGH-CONTRAST A11Y</div>
+        <div class="pane-meta">
+          <span class="pane-tag ok" id="a11y-ratio">21.0:1 AAA</span>
+          <span class="pane-tag ok" id="badge-r2">0 FAULTS</span>
+        </div>
+      </div>
+      <div class="pane-stage" data-stage="r2">
+        <div class="app-frame" id="frame-r2"></div>
+        <svg class="overlay-svg" id="overlay-r2"></svg>
+        <div class="ghost-cursor" id="cursor-r2"></div>
+        <div class="scan-line" id="scan-r2"></div>
+      </div>
+    </section>
+
+    <section class="reality-pane reality-mobile" data-reality="r3" id="pane-r3">
+      <div class="pane-header">
+        <div class="pane-title"><span class="pane-index">REALITY 03</span> // NARROW MOBILE STRESS</div>
+        <div class="pane-meta">
+          <button type="button" id="btnRotateR3" class="pane-btn" aria-pressed="false" title="Toggle Reality 03 orientation: Portrait / Landscape (O)">
+            <span id="rotateR3Label">⟳ PORTRAIT</span> <span class="kbd">O</span>
+          </button>
+          <span class="pane-tag" id="width-r3">316×256</span>
+          <span class="pane-tag ok" id="badge-r3">0 FAULTS</span>
+        </div>
+      </div>
+      <div class="pane-stage" data-stage="r3">
+        <div class="app-frame" id="frame-r3"></div>
+        <svg class="overlay-svg" id="overlay-r3"></svg>
+        <div class="ghost-cursor" id="cursor-r3"></div>
+        <div class="scan-line" id="scan-r3"></div>
+      </div>
+    </section>
+
+    <section class="reality-pane reality-chaos" data-reality="r4" id="pane-r4">
+      <div class="pane-header">
+        <div class="pane-title"><span class="pane-index">REALITY 04</span> // CHAOS HARNESS</div>
+        <div class="pane-meta">
+          <span class="pane-tag" id="drag-hint">DRAG ANY CARD</span>
+          <span class="pane-tag ok" id="badge-r4">0 FAULTS</span>
+        </div>
+      </div>
+      <div class="pane-stage" data-stage="r4">
+        <div class="app-frame" id="frame-r4"></div>
+        <svg class="overlay-svg" id="overlay-r4"></svg>
+        <div class="ghost-cursor" id="cursor-r4"></div>
+        <div class="scan-line" id="scan-r4"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- BOTTOM HARDWARE CHAOS TOOLBAR -->
+  <footer class="chaos-toolbar">
+    <div class="chaos-controls">
+      <div class="hw-module">
+        <div class="hw-mod-head">
+          <span>CRUSH WIDTH</span>
+          <span class="hw-mod-val" id="lblCrush">100%</span>
+        </div>
+        <input id="slCrush" class="hw-slider" type="range" min="35" max="100" step="1" value="100" aria-label="Crush viewport width" />
+      </div>
+
+      <div class="hw-module">
+        <div class="hw-mod-head">
+          <span>FONT BOMB</span>
+          <span class="hw-mod-val" id="lblFont">1.00x</span>
+        </div>
+        <input id="slFont" class="hw-slider" type="range" min="100" max="240" step="5" value="100" aria-label="Font scale multiplier" />
+      </div>
+
+      <div class="hw-module module-locale">
+        <div class="hw-mod-head">
+          <span>STRESS LOCALE</span>
+          <span class="hw-mod-val" id="lblLocale">EN</span>
+        </div>
+        <div class="locale-switch" role="group" aria-label="Stress locale selector">
+          <button class="locale-btn active" data-locale="EN" type="button">EN</button>
+          <button class="locale-btn" data-locale="DE-LONG" type="button">DE-LONG</button>
+          <button class="locale-btn" data-locale="AR-RTL" type="button">AR-RTL</button>
+        </div>
+      </div>
+
+      <div class="hw-module">
+        <div class="hw-mod-head">
+          <span>CONTRAST DRAIN</span>
+          <span class="hw-mod-val" id="lblDrain">0%</span>
+        </div>
+        <input id="slDrain" class="hw-slider" type="range" min="0" max="85" step="1" value="0" aria-label="Contrast drain percentage" />
+      </div>
+    </div>
+
+    <div class="chaos-actions">
+      <button id="btnCorrupt" class="hw-btn btn-corrupt" type="button" title="Inject deterministic seeded spatial perturbation in Reality 04 (C)">
+        CORRUPT <span class="kbd">C</span>
+      </button>
+      <button id="btnVerify" class="hw-btn btn-verify" type="button" title="Run optical laser sweep & geometric verifier (Space)">
+        VERIFY <span class="kbd">SPACE</span>
+      </button>
+      <button id="btnHeal" class="hw-btn btn-heal" type="button" title="Run deterministic constraint-repair pass (H)">
+        AUTO-HEAL <span class="kbd">H</span>
+      </button>
+    </div>
+  </footer>
+</div>
+
+<!-- VIOLATION INSPECTOR DRAWER -->
+<aside class="inspector-drawer" id="inspectorDrawer" aria-label="Violation Inspector">
+  <div class="inspector-head">
+    <span id="inspectorTitle">VERIFIER LOG // 0 VIOLATIONS</span>
+    <button id="btnCloseInspector" class="hw-btn" style="height:22px;padding:0 7px;" type="button">CLOSE</button>
   </div>
-</header>
-<nav id="tabs"></nav>
-<div class="stage" id="stage">
-  <canvas id="glCanvas" width="480" height="270"></canvas>
-  <canvas id="uiCanvas" width="960" height="540" tabindex="0"></canvas>
-</div>
-<div class="hint">
-  <span id="modeHint">Click any tab to switch apps.</span>
-  <span class="keypill" id="keyHint">Zero-alloc Zig · 1,477 TrueType Beziers</span>
-</div>
+  <div class="inspector-body" id="inspectorBody"></div>
+</aside>
 
-<script>
-const WASM_CHUNKS = ["wasm_0.b64","wasm_1.b64","wasm_2.b64","wasm_3.b64"];
-const APPS = [
-  { id: 0,  name: "01. Atelier",        is3d: false, hint: "Type any word, scroll to zoom TrueType Beziers up to 1,200 px/em, or toggle 8x8 Bands / Control Pts / Overflow." },
-  { id: 1,  name: "02. Atelier Lab",    is3d: false, hint: "Editorial 5-mode Overflow Lab (VISIBLE, CLIP, ELLIPSIS, FIT, SCROLL) with live width slider." },
-  { id: 2,  name: "03. Apex",           is3d: false, hint: "BTC-USD Perp OHLC candles with live crosshair, order book depth, and BUY +0.25 / SELL -0.25." },
-  { id: 3,  name: "04. Prism",          is3d: false, hint: "Drag anywhere to paint symmetric additive kaleidoscope light. Switch swatches, SYMMETRY, LOTUS, or CLEAR." },
-  { id: 4,  name: "05. Lumen",          is3d: false, hint: "Drag across the photograph for live RAW vs GRADED wipe, pick 4 film looks, adjust sliders, or switch scenes." },
-  { id: 5,  name: "06. Orbital",        is3d: false, hint: "Drag the 3D wireframe planet to orbit, scroll to zoom, and click the 3 hardware rotary knobs (FREQ, PHASE, ORBIT)." },
-  { id: 6,  name: "07. Pop!",           is3d: false, hint: "Click/hold inside the Neo-Brutalist arena to blast balls, or press GRAVITY FLIP, SHOCKWAVE!, RAINBOW POP, ZERO-G." },
-  { id: 7,  name: "08. Spring Net",     is3d: false, hint: "8,160-node 4-neighbor coupled Hookean spring-cloth network (move cursor to warp, scroll to zoom)." },
-  { id: 8,  name: "09. Mycelium",       is3d: false, hint: "Click anywhere in the Petri dish to drop nutrient spores and watch the chemotaxis organism hunt! Click MUTATE SPECIES." },
-  { id: 9,  name: "10. Phantasm",       is3d: false, hint: "Type multi-line text (Enter=NL, Backspace to 0), stack 10 Optical Mirror FX x 6 Kinetic Text FX (60 combos), click to pulse!" },
-  { id: 10, name: "11. Aether Ball 3D", is3d: true,  hint: "YOU ARE P1 (BLUE with glowing ring & diamond): WASD/Arrows to roll, Space/Shift for Turbo Slam! P=Pause, F=Fullscreen." },
-  { id: 11, name: "12. Pixel Chase 3D", is3d: true,  hint: "NEON CITY CAR PAC-MAN: W/S or Up/Down to drive, A/D or Left/Right to steer, Space=Nitro! Grab corner Power Orbs to ram voxel ghosts!" },
-  { id: 12, name: "13. Sanctum Arena",  is3d: true,  hint: "48x56m SUNLIT ARENA FPS vs 3 AI BOTS: Move mouse to aim, WASD to move, Space to jump, LMB to fire, Esc=Pause, F=Fullscreen!" },
-];
-const CURSORS = ["default","pointer","text","ew-resize","ns-resize","grab","grabbing","crosshair","not-allowed"];
-
-const VERT_SRC = `#version 300 es
-precision highp float;
-const vec2 POS[3] = vec2[3](vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0));
-void main() { gl_Position = vec4(POS[gl_VertexID], 0.0, 1.0); }`;
-
-// 1. AETHER BALL 3D — Unrolled vec4 uniforms, analytic ground shadows, zero ANGLE stalls
-const FS_AETHER = `#version 300 es
-precision highp float;
-out vec4 fragColor;
-uniform vec2 uRes;
-uniform vec4 uS[8];
-
-vec3 evalSky(vec3 rd) {
-  float t = clamp(rd.y * 1.35 + 0.35, 0.0, 1.0);
-  vec3 col = mix(vec3(0.95, 0.92, 0.86), vec3(0.24, 0.56, 0.88), t);
-  vec3 sun = normalize(vec3(0.48, 0.76, 0.42));
-  col += vec3(0.45, 0.38, 0.22) * pow(max(dot(rd, sun), 0.0), 16.0);
-  return col;
-}
-float sdIsland(vec3 p) {
-  vec2 d = vec2(length(p.xz) - uS[0].z, abs(p.y + 0.45) - 0.45);
-  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - 0.08;
-}
-vec2 mapScene(vec3 p) {
-  vec2 best = vec2(sdIsland(p), 0.0);
-  float d0 = length(p - uS[2].xyz) - abs(uS[2].w); if (d0 < best.x) best = vec2(d0, 1.0);
-  float d1 = length(p - uS[3].xyz) - abs(uS[3].w); if (d1 < best.x) best = vec2(d1, 2.0);
-  float d2 = length(p - uS[4].xyz) - abs(uS[4].w); if (d2 < best.x) best = vec2(d2, 3.0);
-  float d3 = length(p - uS[5].xyz) - abs(uS[5].w); if (d3 < best.x) best = vec2(d3, 4.0);
-  vec3 p1m = vec3(uS[2].x, uS[2].y + 1.25 + 0.12 * sin(uS[0].y * 4.5), uS[2].z);
-  vec3 q = abs(p - p1m);
-  float marker = (q.x + q.y * 0.7 + q.z) * 0.577 - 0.17;
-  if (marker < best.x) best = vec2(marker, 6.0);
-  float orb = length(p - uS[1].xyz) - 0.44;
-  if (orb < best.x) best = vec2(orb, 5.0);
-  return best;
-}
-vec3 calcNormal(vec3 p) {
-  vec2 e = vec2(0.006, -0.006);
-  return normalize(e.xyy*mapScene(p+e.xyy).x + e.yyx*mapScene(p+e.yyx).x + e.yxy*mapScene(p+e.yxy).x + e.xxx*mapScene(p+e.xxx).x);
-}
-void main() {
-  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
-  float tm = uS[0].y;
-  vec3 ro = vec3(sin(tm * 0.12) * 1.4, 9.8, 12.2);
-  vec3 fwd = normalize(vec3(0.0, 0.2, 0.0) - ro);
-  vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
-  vec3 up = cross(right, fwd);
-  vec3 rd = normalize(fwd * 1.48 + right * uv.x + up * uv.y);
-
-  float t = 0.0, mat = -1.0;
-  for (int i = 0; i < 36; i++) {
-    vec2 r = mapScene(ro + rd * t);
-    if (r.x < 0.008) { mat = r.y; break; }
-    t += r.x;
-    if (t > 36.0) break;
-  }
-  vec3 col = evalSky(rd);
-  if (mat >= 0.0) {
-    vec3 p = ro + rd * t;
-    vec3 n = (mat > 0.5 && mat < 1.5) ? normalize(p - uS[2].xyz)
-           : (mat > 1.5 && mat < 2.5) ? normalize(p - uS[3].xyz)
-           : (mat > 2.5 && mat < 3.5) ? normalize(p - uS[4].xyz)
-           : (mat > 3.5 && mat < 4.5) ? normalize(p - uS[5].xyz)
-           : (mat > 4.5 && mat < 5.5) ? normalize(p - uS[1].xyz)
-           : calcNormal(p);
-    vec3 ldir = normalize(vec3(0.48, 0.76, 0.42));
-    float ndl = max(dot(n, ldir), 0.0);
-    vec3 refd = reflect(rd, n);
-    vec3 refSky = evalSky(refd);
-    float fr = pow(clamp(1.0 + dot(rd, n), 0.0, 1.0), 3.0);
-    if (mat < 0.5) {
-      float chk = mod(floor(p.x * 0.6) + floor(p.z * 0.6), 2.0);
-      vec3 b = (chk < 0.5) ? vec3(0.95, 0.92, 0.86) : vec3(0.84, 0.78, 0.70);
-      if (length(p.xz) > uS[0].z - 0.58 && p.y > -0.1) b = vec3(0.78, 0.34, 0.20);
-      float sh = 1.0;
-      sh *= smoothstep(0.25, 0.95, length(p.xz - (uS[2].xz - vec2(0.28, 0.22))));
-      sh *= smoothstep(0.25, 0.95, length(p.xz - (uS[3].xz - vec2(0.28, 0.22))));
-      sh *= smoothstep(0.25, 0.95, length(p.xz - (uS[4].xz - vec2(0.28, 0.22))));
-      sh *= smoothstep(0.25, 0.95, length(p.xz - (uS[5].xz - vec2(0.28, 0.22))));
-      sh = 0.45 + 0.55 * sh;
-      float dP1 = length(p.xz - uS[2].xz);
-      float p1Ring = smoothstep(0.16, 0.02, abs(dP1 - 0.94));
-      b = mix(b, vec3(0.12, 0.46, 0.98), p1Ring * 0.9);
-      col = b * (0.36 + 0.64 * ndl * sh) + refSky * (0.14 + 0.22 * fr);
-    } else if (mat < 4.5) {
-      vec3 baseC = (mat < 1.5) ? vec3(0.10,0.40,0.92)
-                 : (mat < 2.5) ? vec3(0.84,0.32,0.20)
-                 : (mat < 3.5) ? vec3(0.16,0.56,0.44)
-                 : vec3(0.84,0.62,0.18);
-      float wVal = (mat < 1.5) ? uS[2].w : (mat < 2.5) ? uS[3].w : (mat < 3.5) ? uS[4].w : uS[5].w;
-      float spec = pow(max(dot(refd, ldir), 0.0), 28.0);
-      float slamGlow = (wVal < 0.0) ? 0.45 : 0.0;
-      col = baseC * (0.28 + 0.72 * ndl) + refSky * (0.30 + 0.48 * fr) + vec3(spec + slamGlow);
-    } else if (mat < 5.5) {
-      col = vec3(1.0, 0.84, 0.26) * (0.55 + 0.45 * ndl) + vec3(0.35) * fr;
-    } else {
-      col = vec3(0.16, 0.56, 1.0) * (0.65 + 0.35 * ndl) + vec3(0.35, 0.25, 0.08);
-    }
-  }
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-}`;
-
-// 2. PIXEL CHASE 3D — Neon City-Block Pac-Man Car Chase with Camera Occlusion Cutaway & Finished Rooftops!
-const FS_PIXEL_CHASE = `#version 300 es
-precision highp float;
-out vec4 fragColor;
-uniform vec2 uRes;
-uniform vec4 uS[8];
-
-mat2 rot2(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
-float sdBox(vec3 p, vec3 b) { vec3 q = abs(p) - b; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0); }
-
-float sdCar(vec3 p, vec3 pos, float ang) {
-  vec3 q = p - pos;
-  q.xz *= rot2(ang);
-  float chassis = sdBox(q - vec3(0.0, 0.05, 0.0), vec3(0.48, 0.20, 0.82)) - 0.06;
-  float cabin = sdBox(q - vec3(0.0, 0.32, -0.06), vec3(0.36, 0.16, 0.40)) - 0.05;
-  return min(chassis, cabin);
-}
-
-float sdGhost(vec3 p, vec3 pos, float t) {
-  vec3 q = p - pos;
-  float body = sdBox(q - vec3(0.0, 0.05, 0.0), vec3(0.56, 0.62, 0.56)) - 0.06;
-  float crown = sdBox(q - vec3(0.0, 0.72, 0.0), vec3(0.40, 0.16, 0.40));
-  float skirt = sdBox(vec3(abs(q.x) - 0.30, q.y + 0.62, abs(q.z) - 0.30), vec3(0.18, 0.14 + 0.05 * sin(t * 8.0), 0.18));
-  return min(min(body, crown), skirt);
-}
-
-bool pelletAlive(int ix, int iz) {
-  if (ix < 0 || ix > 4 || iz < 0 || iz > 4) return false;
-  int bit = iz * 5 + ix;
-  int lo = int(uS[7].x + 0.5);
-  int hi = int(uS[7].y + 0.5);
-  if (bit < 16) return ((lo >> bit) & 1) != 0;
-  return ((hi >> (bit - 16)) & 1) != 0;
-}
-
-// Compute camera-to-car sightline occlusion factor for a building center bc (0 = cutaway, 1 = full height)
-float sightlineClear(vec2 bc) {
-  vec2 camXZ = uS[5].xz;
-  vec2 carXZ = uS[1].xz;
-  vec2 ab = carXZ - camXZ;
-  float t = clamp(dot(bc - camXZ, ab) / max(dot(ab, ab), 0.001), 0.0, 1.0);
-  float distToRay = length(bc - (camXZ + ab * t));
-  float nearCar = length(bc - carXZ);
-  return smoothstep(1.8, 3.6, min(distToRay, nearCar));
-}
-
-vec2 mapCity(vec3 p) {
-  vec2 res = vec2(p.y, 1.0);
-
-  // Low glowing neon perimeter curb (1.1m tall so it never blocks camera!)
-  float wall = min(14.5 - abs(p.x), 14.5 - abs(p.z));
-  if (wall < res.x && p.y < 1.15) res = vec2(max(wall, p.y - 1.15), 2.5);
-
-  // 16 Neon City Blocks on 4x4 lattice — height capped below camera (1.8..3.1m) + automatic sightline cutaway!
-  if (abs(p.x) < 12.8 && abs(p.z) < 12.8) {
-    vec2 cell = floor((p.xz + 12.8) / 6.4);
-    vec2 local = mod(p.xz + 12.8, 6.4) - 3.2;
-    vec2 bCenter = (cell - 1.5) * 6.4;
-    float baseH = 1.65 + mod(cell.x * 1.1 + cell.y * 1.7, 1.45);
-    float h = mix(0.65, baseH, sightlineClear(bCenter));
-    float bldg = sdBox(vec3(local.x, p.y - h * 0.5, local.y), vec3(1.76, h * 0.5, 1.76)) - 0.06;
-    if (bldg < res.x) res = vec2(bldg, 2.0);
-  }
-
-  // Domain-repeated 5x5 Street Pellets & giant pulsing Corner Power Pellets!
-  vec2 pid = clamp(floor((p.xz + 16.0) / 6.4), 0.0, 4.0);
-  int ix = int(pid.x + 0.5);
-  int iz = int(pid.y + 0.5);
-  if (pelletAlive(ix, iz)) {
-    vec2 pc = (pid - 2.0) * 6.4;
-    bool isPower = (ix == 0 || ix == 4) && (iz == 0 || iz == 4);
-    float pr = isPower ? (0.48 + 0.08 * sin(uS[0].y * 6.0)) : 0.28;
-    float py = isPower ? 0.72 : 0.48;
-    float dp = length(p - vec3(pc.x, py, pc.y)) - pr;
-    if (dp < res.x) res = vec2(dp, isPower ? 4.0 : 3.0);
-  }
-
-  float car = sdCar(p, uS[1].xyz, uS[1].w);
-  if (car < res.x) res = vec2(car, 5.0);
-
-  float g0 = sdGhost(p, uS[2].xyz, uS[0].y);       if (g0 < res.x) res = vec2(g0, 6.0);
-  float g1 = sdGhost(p, uS[3].xyz, uS[0].y + 1.0); if (g1 < res.x) res = vec2(g1, 7.0);
-  float g2 = sdGhost(p, uS[4].xyz, uS[0].y + 2.0); if (g2 < res.x) res = vec2(g2, 8.0);
-  return res;
-}
-
-vec3 normCity(vec3 p) {
-  vec2 e = vec2(0.01, 0.0);
-  return normalize(vec3(mapCity(p+e.xyy).x-mapCity(p-e.xyy).x, mapCity(p+e.yxy).x-mapCity(p-e.yxy).x, mapCity(p+e.yyx).x-mapCity(p-e.yyx).x));
-}
-
-void main() {
-  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
-  float tm = uS[0].y;
-  float powerT = uS[0].z;
-  vec3 carPos = uS[1].xyz;
-  float carAng = uS[1].w;
-
-  // Elevated 3/4 arcade chase camera (y=6.8, always above skyline!)
-  vec3 ro = uS[5].xyz;
-  vec3 target = carPos + vec3(sin(carAng) * 2.2, 0.45, cos(carAng) * 2.2);
-  vec3 fwd = normalize(target - ro);
-  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
-  vec3 up = cross(fwd, right);
-  vec3 rd = normalize(fwd * 1.32 + right * uv.x + up * uv.y);
-
-  vec3 skyCol = mix(vec3(0.06, 0.04, 0.14), vec3(0.02, 0.02, 0.06), clamp(rd.y * 2.0, 0.0, 1.0));
-  vec3 col = skyCol;
-
-  float t = 0.0, mat = -1.0;
-  for (int i = 0; i < 40; i++) {
-    vec2 h = mapCity(ro + rd * t);
-    if (h.x < 0.012) { mat = h.y; break; }
-    t += clamp(h.x, 0.06, 1.4);
-    if (t > 44.0) break;
-  }
-
-  if (mat > 0.0) {
-    vec3 p = ro + rd * t;
-    vec3 n = (mat < 1.5) ? vec3(0.0, 1.0, 0.0) : normCity(p);
-    vec3 ldir = normalize(vec3(0.35, 0.85, 0.40));
-    float diff = max(dot(n, ldir), 0.0);
-    float spec = pow(max(dot(reflect(-ldir, n), -rd), 0.0), 28.0);
-    float fres = pow(1.0 - max(dot(n, -rd), 0.0), 3.0);
-
-    if (mat < 1.5) {
-      vec2 grid = abs(mod(p.xz + 3.2, 6.4) - 3.2);
-      float dash = step(0.45, fract((p.x + p.z) * 0.45));
-      float lane = (smoothstep(0.10, 0.02, grid.x) + smoothstep(0.10, 0.02, grid.y)) * dash;
-      float curb = smoothstep(0.14, 0.02, abs(grid.x - 1.36)) + smoothstep(0.14, 0.02, abs(grid.y - 1.36));
-      col = vec3(0.04, 0.05, 0.08) + vec3(0.18, 0.78, 1.0) * lane * 0.65 + vec3(0.92, 0.24, 0.62) * curb * 0.35;
-      vec2 toP = p.xz - carPos.xz;
-      vec2 carF = vec2(sin(carAng), cos(carAng));
-      float ahead = dot(toP, carF);
-      float side = abs(toP.x * carF.y - toP.y * carF.x);
-      if (ahead > 0.4 && ahead < 7.5) {
-        col += vec3(0.55, 0.85, 1.0) * exp(-side * 1.4) * smoothstep(7.5, 0.8, ahead) * 0.45;
-      }
-    } else if (mat < 2.2) {
-      vec2 local = mod(p.xz + 12.8, 6.4) - 3.2;
-      if (n.y > 0.55) {
-        // Finished Architectural Neon Rooftop: slate deck + bright cyan parapet + inner helipad/skylight frame!
-        float edge = max(abs(local.x), abs(local.y));
-        float parapet = smoothstep(1.52, 1.72, edge);
-        float innerPad = smoothstep(0.96, 0.90, edge) * smoothstep(0.68, 0.74, edge);
-        float centerRing = smoothstep(0.12, 0.03, abs(length(local) - 0.42));
-        vec3 roofBase = vec3(0.09, 0.11, 0.17) * (0.55 + 0.45 * diff);
-        col = roofBase + vec3(0.18, 0.88, 1.0) * parapet * 0.95 + vec3(0.98, 0.28, 0.68) * (innerPad * 0.55 + centerRing * 0.75);
-      } else {
-        // Crisp 4-sided aligned skyscraper windows + neon ground trim
-        float sideU = (abs(n.x) > 0.5) ? local.y : local.x;
-        vec2 win = fract(vec2(sideU * 1.35 + 4.0, p.y * 1.45));
-        float lit = step(0.20, win.x) * step(win.x, 0.80) * step(0.24, win.y) * step(win.y, 0.78);
-        float wHash = fract(sin(floor(sideU * 1.35 + 4.0) * 12.98 + floor(p.y * 1.45) * 78.23) * 43758.5);
-        vec3 winCol = (wHash > 0.55) ? vec3(0.15, 0.85, 1.0) : (wHash > 0.22) ? vec3(1.0, 0.80, 0.30) : vec3(0.08, 0.10, 0.16);
-        float baseGlow = smoothstep(0.22, 0.0, abs(p.y - 0.14));
-        col = vec3(0.07, 0.08, 0.13) * (0.45 + 0.55 * diff) + winCol * lit * 0.80 + vec3(0.95, 0.24, 0.68) * baseGlow * 0.75;
-      }
-    } else if (mat < 2.8) {
-      // Low glowing outer city barrier
-      col = vec3(0.08, 0.10, 0.16) * (0.5 + 0.5 * diff) + vec3(0.18, 0.84, 1.0) * smoothstep(0.90, 1.12, p.y) * 0.9;
-    } else if (mat < 3.5) {
-      col = vec3(1.0, 0.84, 0.22) * (0.75 + 0.35 * diff) + vec3(0.45) * fres;
-    } else if (mat < 4.5) {
-      col = vec3(1.0, 0.36, 0.76) * (0.85 + 0.35 * sin(tm * 8.0)) + vec3(1.0, 0.92, 0.6) * fres;
-    } else if (mat < 5.5) {
-      vec3 q = p - carPos; q.xz *= rot2(carAng);
-      vec3 bodyC = (q.y > 0.24) ? vec3(0.08, 0.14, 0.24) : vec3(0.10, 0.68, 1.0);
-      col = bodyC * (0.35 + 0.75 * diff) + vec3(1.0) * spec * 0.9 + vec3(0.2, 0.8, 1.0) * fres * 0.5;
-      if (q.z < -0.76 && abs(q.x) > 0.20) col += vec3(1.8, 0.12, 0.10);
-      if (q.z > 0.76 && abs(q.x) > 0.20) col += vec3(1.5, 1.8, 2.0);
-      if (uS[0].w > 0.5 && q.z < -0.72) col += vec3(1.4, 0.65, 0.10);
-    } else {
-      vec3 gPos = (mat < 6.5) ? uS[2].xyz : (mat < 7.5) ? uS[3].xyz : uS[4].xyz;
-      vec3 gCol = (mat < 6.5) ? vec3(1.0, 0.18, 0.20) : (mat < 7.5) ? vec3(1.0, 0.34, 0.78) : vec3(0.14, 0.92, 0.96);
-      if (powerT > 0.0) {
-        float flash = (powerT < 2.2) ? step(0.5, fract(tm * 6.0)) : 0.0;
-        gCol = mix(vec3(0.14, 0.34, 1.0), vec3(0.95, 0.96, 1.0), flash);
-      }
-      vec3 gq = p - gPos;
-      float eye = smoothstep(0.16, 0.10, length(vec2(abs(gq.x) - 0.20, gq.y - 0.22)));
-      col = gCol * (0.58 + 0.45 * diff) + vec3(0.4) * fres;
-      col = mix(col, vec3(1.0, 1.0, 1.0), eye * 0.95);
-    }
-    col = mix(col, skyCol, 1.0 - exp(-t * t * 0.00095));
-  }
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-}`;
-
-// 3. SANCTUM ARENA FPS — 48x56m Open-Air Sunlit Grand Temple Courtyard (Multi-Level, Arches, Ramps, 2-Tap AO, PBR!)
-const FS_FPS = `#version 300 es
-precision highp float;
-out vec4 fragColor;
-uniform vec2 uRes;
-uniform vec4 uS[8];
-
-mat2 rot2(float a) { float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
-float sdBox(vec3 p, vec3 b) { vec3 q = abs(p) - b; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0); }
-float sdCylY(vec3 p, float h, float r) {
-  vec2 d = abs(vec2(length(p.xz), p.y)) - vec2(r, h);
-  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
-}
-float sdTorus(vec3 p, vec2 t) { vec2 q = vec2(length(p.xz) - t.x, p.y); return length(q) - t.y; }
-vec3 aces(vec3 x) { return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14), 0.0, 1.0); }
-
-// Sunlit golden-hour Mediterranean sky with sun disc & soft drifting clouds
-vec3 evalSky(vec3 rd, float tm) {
-  vec3 sunDir = normalize(vec3(0.46, 0.48, 0.74));
-  float up = clamp(rd.y, 0.0, 1.0);
-  vec3 sky = mix(vec3(0.96, 0.80, 0.56), vec3(0.18, 0.44, 0.82), pow(up, 0.52));
-  sky = mix(sky, vec3(0.10, 0.24, 0.56), smoothstep(0.45, 0.95, up));
-  float sunAmt = max(dot(rd, sunDir), 0.0);
-  sky += vec3(1.1, 0.78, 0.36) * pow(sunAmt, 10.0) * 0.55;
-  sky += vec3(1.8, 1.55, 1.10) * smoothstep(0.996, 0.9992, sunAmt);
-  if (rd.y > 0.04) {
-    vec2 cp = rd.xz / (rd.y + 0.14) * 0.65 + vec2(tm * 0.015, tm * 0.008);
-    float cl = sin(cp.x * 2.1 + sin(cp.y * 1.7)) * cos(cp.y * 1.9 - sin(cp.x * 1.3));
-    float cloudMask = smoothstep(0.28, 0.88, cl) * smoothstep(0.04, 0.28, rd.y);
-    sky = mix(sky, vec3(1.0, 0.94, 0.84), cloudMask * 0.38);
-  }
-  return sky;
-}
-
-// Detailed 3D Armored Arena Combatant + Floating Target Diamond Marker
-float sdBot(vec3 p, vec3 pos, float ang, float t) {
-  vec3 q = p - pos;
-  if (dot(q, q) > 12.0) return length(q) - 1.9; // Fast bounding-sphere early-out!
-  q.xz *= rot2(-ang);
-  float head = length(q - vec3(0.0, 1.70, 0.0)) - 0.23;
-  float torso = sdBox(q - vec3(0.0, 1.15, 0.0), vec3(0.30, 0.33, 0.19)) - 0.05;
-  float pauldrons = sdBox(vec3(abs(q.x) - 0.38, q.y - 1.38, q.z), vec3(0.11, 0.11, 0.15)) - 0.03;
-  float stride = sin(t * 8.0) * 0.16;
-  float legL = sdBox(q - vec3(-0.14, 0.42,  stride), vec3(0.11, 0.38, 0.12)) - 0.03;
-  float legR = sdBox(q - vec3( 0.14, 0.42, -stride), vec3(0.11, 0.38, 0.12)) - 0.03;
-  float gun = sdBox(q - vec3(0.35, 1.16, 0.30), vec3(0.06, 0.07, 0.36));
-  // Floating neon diamond beacon above head for crisp long-range visibility
-  vec3 mq = abs(q - vec3(0.0, 2.38 + 0.08 * sin(t * 4.5), 0.0));
-  float marker = (mq.x + mq.y * 0.75 + mq.z) * 0.577 - 0.14;
-  return min(min(min(head, torso), min(pauldrons, gun)), min(min(legL, legR), marker));
-}
-
-vec2 mapArena(vec3 p) {
-  // Ground courtyard marble floor at y = 0
-  vec2 res = vec2(p.y, 1.0);
-  vec3 ap = abs(p);
-
-  // Central Elevated Sanctum Terrace (|x|<=5.2, |z|<=5.2, height=2.4m) + Gilded Trim
-  float plat = sdBox(p - vec3(0.0, 1.2, 0.0), vec3(5.2, 1.2, 5.2)) - 0.04;
-  float platTrim = sdBox(p - vec3(0.0, 2.34, 0.0), vec3(5.32, 0.12, 5.32));
-  if (plat < res.x) res = vec2(plat, 1.0);
-  if (platTrim < res.x) res = vec2(platTrim, 3.0);
-
-  // 4 Walkable Sloped Ramps (N/S & E/W from 5.2m out to 10.6m)
-  if (ap.x < 2.5 && ap.z > 5.0 && ap.z < 10.8) {
-    float rh = clamp(2.4 * (1.0 - (ap.z - 5.2) / 5.4), 0.0, 2.4);
-    float dR = max(p.y - rh, ap.x - 2.25);
-    if (dR < res.x) res = vec2(dR, 1.0);
-  }
-  if (ap.z < 2.5 && ap.x > 5.0 && ap.x < 10.8) {
-    float rh = clamp(2.4 * (1.0 - (ap.x - 5.2) / 5.4), 0.0, 2.4);
-    float dR = max(p.y - rh, ap.z - 2.25);
-    if (dR < res.x) res = vec2(dR, 1.0);
-  }
-
-  // Rotating Golden Solar Halo floating high above the central Sanctum!
-  vec3 hp = p - vec3(0.0, 7.8, 0.0);
-  hp.xz *= rot2(uS[0].y * 0.45);
-  hp.xy *= rot2(0.35);
-  float halo = sdTorus(hp, vec2(3.6, 0.16));
-  if (halo < res.x) res = vec2(halo, 3.0);
-
-  // 8 Monumental Fluted Colonnade Pillars (x=+-12, z in {-16.5,-5.5,5.5,16.5}) + Overhead Architrave
-  if (ap.x > 9.5 && ap.x < 14.5 && ap.z < 22.0) {
-    vec3 pp = vec3(ap.x - 12.0, p.y - 4.5, mod(p.z + 22.0, 11.0) - 5.5);
-    float flute = 0.04 * sin(atan(pp.z, pp.x) * 14.0);
-    float colP = sdCylY(pp, 4.5, 0.88 + flute);
-    float colCap = min(sdCylY(pp - vec3(0, -4.15, 0), 0.32, 1.12), sdCylY(pp - vec3(0, 4.15, 0), 0.32, 1.12));
-    if (colP < res.x) res = vec2(colP, 2.0);
-    if (colCap < res.x) res = vec2(colCap, 3.0);
-  }
-  // Overhead stone lintel beams tying each colonnade row together
-  float lintel = sdBox(vec3(ap.x - 12.0, p.y - 9.3, p.z), vec3(1.15, 0.48, 21.0));
-  if (lintel < res.x) res = vec2(lintel, 2.0);
-
-  // 4 Corner Healing Brazier Pedestals (+-15.5, +-15.5) with Floating Glowing Emerald Crystals!
-  vec3 bp = vec3(ap.x - 15.5, p.y, ap.z - 15.5);
-  if (dot(bp.xz, bp.xz) < 9.0) {
-    float ped = sdCylY(bp - vec3(0.0, 0.45, 0.0), 0.45, 1.15);
-    vec3 cq = abs(bp - vec3(0.0, 1.55 + 0.16 * sin(uS[0].y * 3.5), 0.0));
-    float crys = (cq.x + cq.y * 0.65 + cq.z) * 0.577 - 0.30;
-    if (ped < res.x) res = vec2(ped, 3.0);
-    if (crys < res.x) res = vec2(crys, 7.0);
-  }
-
-  // Open-Air Arched Grand Temple Perimeter Walls (x=+-24, z=+-28, height 10.5m) with sunlit archways!
-  float wallDist = min(24.0 - ap.x, 28.0 - ap.z);
-  float wallShell = max(wallDist, p.y - 10.5);
-  // Carve sunlit arches along the upper perimeter wall (y from 3.2 to 8.4)
-  float archRep = mod((24.0 - ap.x < 28.0 - ap.z ? p.z : p.x) + 4.0, 8.0) - 4.0;
-  float archHole = length(vec2(archRep, max(p.y - 6.2, 0.0))) - 2.1;
-  archHole = max(archHole, 3.4 - p.y);
-  float carvedWall = max(wallShell, -archHole);
-  if (carvedWall < res.x) res = vec2(carvedWall, 2.0);
-  // Gilded perimeter cornice at y=10.5
-  float cornice = max(abs(wallDist), abs(p.y - 10.5) - 0.35);
-  if (cornice < res.x) res = vec2(cornice, 3.0);
-
-  // 3 Active AI Arena Combatants (VEX, KORA, NIX)
-  float tm = uS[0].y;
-  float b0 = sdBot(p, uS[2].xyz, uS[5].x, tm);       if (b0 < res.x) res = vec2(b0, 4.0);
-  float b1 = sdBot(p, uS[3].xyz, uS[5].y, tm + 1.1); if (b1 < res.x) res = vec2(b1, 5.0);
-  float b2 = sdBot(p, uS[4].xyz, uS[5].z, tm + 2.2); if (b2 < res.x) res = vec2(b2, 6.0);
-  return res;
-}
-
-vec3 normArena(vec3 p) {
-  vec2 e = vec2(0.008, 0.0);
-  return normalize(vec3(mapArena(p+e.xyy).x-mapArena(p-e.xyy).x, mapArena(p+e.yxy).x-mapArena(p-e.yxy).x, mapArena(p+e.yyx).x-mapArena(p-e.yyx).x));
-}
-
-// Sculpted 3D First-Person Carbon & Brushed-Gold Rail-Carbine
-vec2 mapWeapon(vec3 p, float recoil, float bob) {
-  vec3 wp = p - vec3(0.34, -0.28 + sin(bob) * 0.011, 0.66 - recoil * 0.13);
-  wp.yz *= rot2(-recoil * 0.11);
-  float body = sdBox(wp, vec3(0.068, 0.078, 0.35)) - 0.014;
-  float rails = min(
-    sdBox(wp - vec3(-0.058, 0.036, 0.24), vec3(0.016, 0.020, 0.36)) - 0.005,
-    sdBox(wp - vec3( 0.058, 0.036, 0.24), vec3(0.016, 0.020, 0.36)) - 0.005
-  );
-  float sight = sdBox(wp - vec3(0.0, 0.095, -0.02), vec3(0.036, 0.014, 0.06));
-  float coil = sdBox(wp - vec3(0.0, 0.040, 0.22), vec3(0.030, 0.016, 0.26));
-  vec2 res = vec2(body, 1.0);
-  float goldPart = min(rails, sight);
-  if (goldPart < res.x) res = vec2(goldPart, 2.0);
-  if (coil < res.x) res = vec2(coil, 3.0);
-  return res;
-}
-
-void main() {
-  vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
-  float tm = uS[0].y, pitch = uS[0].z, jumpY = uS[0].w;
-  float fx = uS[1].x, fz = uS[1].y, yaw = uS[1].z, recoil = uS[1].w;
-  float muzzle = uS[7].x, bob = uS[7].y, hurt = uS[5].w;
-
-  vec3 ro = vec3(fx, 1.65 + jumpY + sin(bob) * 0.032, fz);
-  float cp = cos(pitch), sp = sin(pitch);
-  vec3 fwd = vec3(sin(yaw) * cp, sp, cos(yaw) * cp);
-  vec3 right = normalize(cross(vec3(0.0, 1.0, 0.0), fwd));
-  vec3 up = cross(fwd, right);
-  vec3 rd = normalize(fwd * 1.24 + right * uv.x + up * uv.y);
-
-  vec3 skyCol = evalSky(rd, tm);
-  vec3 col = skyCol;
-
-  float t = 0.0, mat = -1.0;
-  for (int i = 0; i < 52; i++) {
-    vec2 h = mapArena(ro + rd * t);
-    if (h.x < 0.012) { mat = h.y; break; }
-    t += clamp(h.x, 0.05, 1.85);
-    if (t > 72.0) break;
-  }
-
-  if (mat > 0.0) {
-    vec3 pos = ro + rd * t;
-    vec3 nor = (mat < 1.5 && pos.y < 0.02) ? vec3(0.0, 1.0, 0.0) : normArena(pos);
-    vec3 sunDir = normalize(vec3(0.46, 0.48, 0.74));
-    // Fast 2-tap SDF Ambient Occlusion for rich architectural contact shadows!
-    float ao = clamp((mapArena(pos + nor * 0.35).x * 1.6 + mapArena(pos + nor * 1.1).x * 0.65), 0.28, 1.0);
-    float diff = max(dot(nor, sunDir), 0.0);
-    float skyFill = 0.5 + 0.5 * nor.y;
-    float spec = pow(max(dot(reflect(-sunDir, nor), -rd), 0.0), 36.0);
-    float fres = pow(1.0 - max(dot(nor, -rd), 0.0), 3.4);
-    vec3 light = vec3(1.18, 1.02, 0.80) * diff + vec3(0.32, 0.44, 0.64) * skyFill * ao;
-
-    if (mat < 1.5) {
-      // Veined Travertine & Obsidian Marble Courtyard Tiles + Gold Geometric Inlays
-      vec2 tile = fract(pos.xz * 0.25);
-      float grout = smoothstep(0.02, 0.045, min(tile.x, tile.y)) * smoothstep(0.02, 0.045, min(1.0 - tile.x, 1.0 - tile.y));
-      float chk = mod(floor(pos.x * 0.25) + floor(pos.z * 0.25), 2.0);
-      float vein = 0.5 + 0.5 * sin(pos.x * 0.9 + sin(pos.z * 0.75) * 1.8);
-      vec3 lightM = mix(vec3(0.88, 0.83, 0.74), vec3(0.76, 0.70, 0.61), vein * 0.35);
-      vec3 darkM  = mix(vec3(0.14, 0.16, 0.20), vec3(0.24, 0.25, 0.29), vein * 0.45);
-      vec3 alb = mix(darkM, lightM, chk) * (0.82 + 0.18 * grout);
-      // Gold architectural walkway strips along main axes
-      float goldStrip = smoothstep(0.12, 0.02, abs(abs(pos.x) - 2.3)) + smoothstep(0.12, 0.02, abs(abs(pos.z) - 2.3));
-      alb = mix(alb, vec3(0.92, 0.74, 0.32), clamp(goldStrip, 0.0, 1.0) * 0.85);
-      vec3 skyRefl = evalSky(reflect(rd, nor), tm);
-      col = alb * light + skyRefl * (0.12 + 0.24 * fres) * ao + vec3(1.0, 0.92, 0.72) * spec * 0.55;
-    } else if (mat < 2.5) {
-      // Warm Carved Mediterranean Travertine Limestone Columns & Arched Walls
-      float stoneCourse = smoothstep(0.03, 0.07, abs(fract(pos.y * 0.65) - 0.5));
-      float grain = 0.5 + 0.5 * sin(pos.x * 1.4 + pos.z * 1.4 + sin(pos.y * 2.2));
-      vec3 alb = mix(vec3(0.84, 0.77, 0.66), vec3(0.68, 0.60, 0.49), grain * 0.4) * (0.86 + 0.14 * stoneCourse);
-      col = alb * light + vec3(1.0, 0.90, 0.72) * spec * 0.22;
-    } else if (mat < 3.5) {
-      // Brushed Architectural Gold Trim, Capitals, Cornices & Solar Halo
-      vec3 skyRefl = evalSky(reflect(rd, nor), tm);
-      col = vec3(0.92, 0.72, 0.28) * light + skyRefl * (0.28 + 0.42 * fres) + vec3(1.0, 0.95, 0.75) * spec * 1.35;
-    } else if (mat < 6.5) {
-      // 3 Detailed Armored Arena Combatants: VEX (Crimson), KORA (Emerald), NIX (Cobalt)
-      vec4 sc = (mat < 4.5) ? uS[2] : (mat < 5.5) ? uS[3] : uS[4];
-      vec3 accent = (mat < 4.5) ? vec3(0.98, 0.20, 0.18) : (mat < 5.5) ? vec3(0.14, 0.90, 0.50) : vec3(0.18, 0.54, 1.0);
-      vec3 bp = pos - sc.xyz;
-      if (bp.y > 2.08) {
-        // Floating glowing target diamond above bot!
-        col = accent * 1.85 + vec3(0.45);
-      } else {
-        bool isVisor = (bp.y > 1.62 && bp.y < 1.80);
-        vec3 alb = mix(vec3(0.14, 0.16, 0.20), accent, bp.y > 0.85 ? 0.72 : 0.30);
-        col = alb * light + vec3(1.0, 0.94, 0.80) * (spec * 1.2 + fres * 0.55);
-        if (isVisor) col += accent * 1.8;
-        if (sc.w > 0.0) col += vec3(1.8, 1.35, 0.45) * sc.w;
-        if (sc.w < 0.0) col += vec3(1.9, 0.50, 0.16) * (-sc.w);
-      }
-    } else {
-      // Glowing Floating Sanctuary Healing Crystal (Emerald-Cyan)
-      col = vec3(0.14, 1.15, 0.78) * (0.75 + 0.45 * diff) + vec3(0.7, 1.4, 1.1) * fres;
-    }
-
-    // Crisp sunlit atmospheric perspective blending smoothly into the golden horizon
-    vec3 hazeCol = mix(vec3(0.92, 0.80, 0.62), vec3(0.55, 0.68, 0.88), clamp(rd.y * 2.0, 0.0, 1.0));
-    col = mix(col, hazeCol, 1.0 - exp(-t * t * 0.00028));
-  }
-
-  // Blazing golden Rail-Carbine shot beam!
-  if (muzzle > 0.02) {
-    vec2 beamDir = normalize(vec2(-0.32, 0.26));
-    float proj = clamp(dot(uv - vec2(0.32, -0.26), beamDir), 0.0, 0.45);
-    float bd = length((uv - vec2(0.32, -0.26)) - beamDir * proj);
-    col += vec3(1.9, 1.35, 0.45) * exp(-bd * 55.0) * muzzle;
-  }
-
-  // Sculpted 3D First-Person Carbon & Brushed-Gold Rail-Carbine Viewmodel
-  if (uv.x > -0.04 && uv.y < 0.14) {
-    vec3 wrd = normalize(vec3(uv.x, uv.y, 1.24));
-    float wt = 0.0, wmat = -1.0;
-    for (int i = 0; i < 24; i++) {
-      vec2 wh = mapWeapon(wrd * wt, recoil, bob);
-      if (wh.x < 0.003) { wmat = wh.y; break; }
-      wt += wh.x;
-      if (wt > 1.7) break;
-    }
-    if (wmat > 0.0) {
-      vec3 wp = wrd * wt;
-      vec2 e = vec2(0.003, 0.0);
-      vec3 wn = normalize(vec3(
-        mapWeapon(wp+e.xyy, recoil, bob).x - mapWeapon(wp-e.xyy, recoil, bob).x,
-        mapWeapon(wp+e.yxy, recoil, bob).x - mapWeapon(wp-e.yxy, recoil, bob).x,
-        mapWeapon(wp+e.yyx, recoil, bob).x - mapWeapon(wp-e.yyx, recoil, bob).x
-      ));
-      vec3 wl = normalize(vec3(0.45, 0.85, -0.30));
-      float wd = max(dot(wn, wl), 0.0);
-      float ws = pow(max(dot(reflect(-wl, wn), -wrd), 0.0), 36.0);
-      if (wmat < 1.5) col = vec3(0.09, 0.10, 0.12) * (0.42 + wd) + vec3(1.0, 0.92, 0.74) * ws * 0.75;
-      else if (wmat < 2.5) col = vec3(0.92, 0.74, 0.30) * (0.45 + wd * 1.15) + vec3(1.0, 0.96, 0.78) * ws * 1.45;
-      else col = vec3(0.25, 1.15, 1.55) * (0.85 + muzzle * 1.8) + vec3(1.2, 0.8, 0.2) * muzzle;
-    }
-  }
-
-  if (hurt > 0.01) {
-    col = mix(col, vec3(0.95, 0.10, 0.08), hurt * smoothstep(0.25, 0.85, length(uv)) * 0.65);
-  }
-
-  col = pow(aces(col), vec3(1.0 / 2.2));
-  fragColor = vec4(col, 1.0);
-}`;
-
-async function gunzipBase64(b64) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  const ds = new DecompressionStream("gzip");
-  const stream = new Response(bytes).body.pipeThrough(ds);
-  return new Uint8Array(await new Response(stream).arrayBuffer());
-}
-
-function initWebGL(canvas) {
-  const gl = canvas.getContext("webgl2", {
-    antialias: false, alpha: false, depth: false, stencil: false,
-    preserveDrawingBuffer: false, powerPreference: "low-power"
-  });
-  if (!gl) return null;
-  let lost = false;
-  canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); lost = true; });
-  canvas.addEventListener("webglcontextrestored", () => { lost = false; });
-  function compile(type, src) {
-    const s = gl.createShader(type);
-    gl.shaderSource(s, src);
-    gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { console.error(gl.getShaderInfoLog(s)); return null; }
-    return s;
-  }
-  const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
-  if (!vs) return null;
-  const progs = {};
-  for (const [m, fsrc] of [[10, FS_AETHER], [11, FS_PIXEL_CHASE], [12, FS_FPS]]) {
-    const fs = compile(gl.FRAGMENT_SHADER, fsrc);
-    if (!fs) continue;
-    const p = gl.createProgram();
-    gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(p)); continue; }
-    progs[m] = { p, uRes: gl.getUniformLocation(p, "uRes"), uS: gl.getUniformLocation(p, "uS[0]") };
-  }
-  return {
-    progs,
-    draw(mode, state32) {
-      if (lost) return;
-      const pr = progs[mode];
-      if (!pr) return;
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.useProgram(pr.p);
-      gl.uniform2f(pr.uRes, canvas.width, canvas.height);
-      gl.uniform4fv(pr.uS, state32);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    }
-  };
-}
-
-(async () => {
-  const stageEl = document.getElementById("stage");
-  const uiCanvas = document.getElementById("uiCanvas");
-  const glCanvas = document.getElementById("glCanvas");
-  const ctx = uiCanvas.getContext("2d");
-  const glCtx = initWebGL(glCanvas);
-  const statsEl = document.getElementById("stats");
-  const tabsEl = document.getElementById("tabs");
-  const hintEl = document.getElementById("modeHint");
-  const keyHintEl = document.getElementById("keyHint");
-  const pauseBtn = document.getElementById("pauseBtn");
-  const fsBtn = document.getElementById("fsBtn");
-
-  const wasmB64 = (await Promise.all(WASM_CHUNKS.map(u => fetch(u).then(r => { if (!r.ok) throw new Error("fetch " + u + " " + r.status); return r.text(); })))).join("");
-  const wasmBytes = await gunzipBase64(wasmB64);
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-  const ex = instance.exports;
-  ex.burin_wasm_init(960, 540);
-
-  let activeMode = 0;
-  let manual3d = false;
-  let paused = false;
-  const keys = { left:0, right:0, up:0, down:0, action:0, tl:0, tr:0, jump:0 };
-
-  function clearKeys() {
-    keys.left = keys.right = keys.up = keys.down = keys.action = keys.tl = keys.tr = keys.jump = 0;
-    ex.burin_wasm_set_game_keys(0, manual3d ? 1 : 0);
-    updateKeyHint();
-  }
-  function setPaused(p) {
-    paused = !!p;
-    ex.burin_wasm_set_paused(paused ? 1 : 0);
-    pauseBtn.textContent = paused ? "Resume (P)" : "Pause (P)";
-    pauseBtn.classList.toggle("on", paused);
-    if (paused) {
-      clearKeys();
-      if (document.pointerLockElement === uiCanvas) document.exitPointerLock();
-    }
-    updateKeyHint();
-  }
-  function toggleFullscreen() {
-    if (!document.fullscreenElement) {
-      stageEl.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
-    }
-  }
-  pauseBtn.addEventListener("click", () => { pauseBtn.blur(); setPaused(!paused); uiCanvas.focus({ preventScroll: true }); });
-  fsBtn.addEventListener("click", () => { fsBtn.blur(); toggleFullscreen(); uiCanvas.focus({ preventScroll: true }); });
-
-  document.addEventListener("pointerlockchange", () => {
-    if (activeMode === 12 && document.pointerLockElement !== uiCanvas) {
-      // Esc exited pointer lock -> cleanly pause the arena shooter so user has free mouse!
-      setPaused(true);
-    }
-    updateKeyHint();
-  });
-
-  function updateKeyHint() {
-    if (!APPS[activeMode].is3d) {
-      keyHintEl.textContent = "Zero-alloc Zig · 1,477 TrueType Beziers";
-      return;
-    }
-    if (paused) {
-      keyHintEl.textContent = "PAUSED · Click arena or press P to resume";
-      return;
-    }
-    const active = [];
-    if (keys.up) active.push("W");
-    if (keys.left) active.push("A");
-    if (keys.down) active.push("S");
-    if (keys.right) active.push("D");
-    if (keys.jump) active.push("JUMP");
-    if (keys.action) active.push(activeMode === 12 ? "FIRE" : activeMode === 11 ? "NITRO" : "SLAM");
-    const locked = (activeMode === 12 && document.pointerLockElement === uiCanvas) ? "MOUSE LOCKED · " : "";
-    keyHintEl.textContent = manual3d
-      ? (locked + (active.length ? active.join("+") : "MANUAL Ready"))
-      : (activeMode === 12 ? "Click arena to lock mouse & fight bots" : "AUTO AI · Press WASD / Arrows to drive");
-  }
-  function syncKeys(manual) {
-    if (manual) manual3d = true;
-    const mask = (keys.left) | (keys.right<<1) | (keys.up<<2) | (keys.down<<3) | (keys.action<<4) | (keys.tl<<5) | (keys.tr<<6) | (keys.jump<<7);
-    ex.burin_wasm_set_game_keys(mask, manual3d ? 1 : 0);
-    updateKeyHint();
-  }
-
-  const buttons = [];
-  for (const app of APPS) {
-    const btn = document.createElement("button");
-    btn.textContent = app.name;
-    btn.addEventListener("click", () => {
-      btn.blur();
-      selectMode(app.id);
-      uiCanvas.focus({ preventScroll: true });
-    });
-    tabsEl.appendChild(btn);
-    buttons.push(btn);
-  }
-
-  function selectMode(id) {
-    if (document.pointerLockElement === uiCanvas) document.exitPointerLock();
-    activeMode = id;
-    manual3d = false;
-    paused = false;
-    keys.left = keys.right = keys.up = keys.down = keys.action = keys.tl = keys.tr = keys.jump = 0;
-    ex.burin_wasm_set_mode(id);
-    ex.burin_wasm_set_paused(0);
-    buttons.forEach((b, i) => b.classList.toggle("active", i === id));
-    const is3d = APPS[id].is3d;
-    glCanvas.style.display = is3d ? "block" : "none";
-    if (id === 12) { glCanvas.width = 640; glCanvas.height = 360; }
-    else { glCanvas.width = 480; glCanvas.height = 270; }
-    pauseBtn.style.display = is3d ? "inline-block" : "none";
-    fsBtn.style.display = is3d ? "inline-block" : "none";
-    pauseBtn.textContent = "Pause (P)";
-    pauseBtn.classList.remove("on");
-    hintEl.textContent = APPS[id].hint;
-    updateKeyHint();
-  }
-  selectMode(0);
-
-  const imgData = ctx.createImageData(960, 540);
-  let lastTs = performance.now();
-  let fpsAvg = 60.0;
-
-  function renderOneFrame(dtNs) {
-    if (activeMode === 12 && !paused && hoverEdgeTurn !== 0 && document.pointerLockElement !== uiCanvas) ex.burin_wasm_fps_look(hoverEdgeTurn * 0.055, 0);
-    ex.burin_wasm_step(BigInt(dtNs));
-    const ptr = ex.burin_wasm_render_rgba();
-    imgData.data.set(new Uint8ClampedArray(ex.memory.buffer, ptr, 960 * 540 * 4));
-    ctx.putImageData(imgData, 0, 0);
-    if (APPS[activeMode].is3d && glCtx) {
-      const sptr = ex.burin_wasm_game_state_ptr();
-      glCtx.draw(activeMode, new Float32Array(ex.memory.buffer, sptr, 32));
-    }
-  }
-
-  window.__burinReady = true;
-  window.__burinEx = ex;
-  window.__burinShadersOk = glCtx ? Object.keys(glCtx.progs).length : 0;
-
-  function canvasCoords(e) {
-    const r = uiCanvas.getBoundingClientRect();
-    return [((e.clientX - r.left) / r.width) * 960, ((e.clientY - r.top) / r.height) * 540];
-  }
-  let hasHoverMouse = false, lastMouseX = 0, lastMouseY = 0, hoverEdgeTurn = 0;
-  uiCanvas.addEventListener("pointerdown", (e) => {
-    uiCanvas.focus({ preventScroll: true });
-    if (APPS[activeMode].is3d) {
-      if (paused) {
-        setPaused(false);
-      }
-      if (activeMode === 12) {
-        manual3d = true;
-        if (document.pointerLockElement !== uiCanvas) {
-          try { uiCanvas.requestPointerLock?.(); } catch (_) {}
-        }
-        keys.action = 1;
-        syncKeys(true);
-        return;
-      }
-      keys.action = 1;
-      syncKeys(true);
-      return;
-    }
-    const [x,y] = canvasCoords(e);
-    ex.burin_wasm_pointer_down(x, y);
-  });
-  window.addEventListener("mousemove", (e) => {
-    if (activeMode === 12 && !paused && document.pointerLockElement === uiCanvas) {
-      manual3d = true;
-      ex.burin_wasm_fps_look(e.movementX * 0.0032, -e.movementY * 0.0026);
-      syncKeys(true);
-    }
-  });
-  uiCanvas.addEventListener("pointerenter", (e) => {
-    lastMouseX = e.clientX;
-    lastMouseY = e.clientY;
-    hasHoverMouse = true;
-  });
-  uiCanvas.addEventListener("pointerleave", () => {
-    hasHoverMouse = false;
-    hoverEdgeTurn = 0;
-  });
-  uiCanvas.addEventListener("pointermove", (e) => {
-    if (activeMode === 12) {
-      uiCanvas.style.cursor = paused ? "pointer" : "none";
-      if (!paused && document.pointerLockElement !== uiCanvas) {
-        manual3d = true;
-        if (hasHoverMouse) {
-          const dx = e.clientX - lastMouseX;
-          const dy = e.clientY - lastMouseY;
-          if (Math.abs(dx) < 180 && Math.abs(dy) < 180) {
-            ex.burin_wasm_fps_look(dx * 0.0052, -dy * 0.0036);
-          }
-        }
-        lastMouseX = e.clientX;
-        lastMouseY = e.clientY;
-        hasHoverMouse = true;
-        // Smooth 360 edge-turn when cursor is in outer 14% of arena (for iframes without Pointer Lock)
-        const r = uiCanvas.getBoundingClientRect();
-        const nx = (e.clientX - r.left) / Math.max(1, r.width);
-        hoverEdgeTurn = (nx < 0.14) ? -((0.14 - nx) / 0.14) : (nx > 0.86) ? ((nx - 0.86) / 0.14) : 0;
-        syncKeys(true);
-      }
-      return;
-    }
-    const [x,y] = canvasCoords(e);
-    ex.burin_wasm_pointer_move(x, y);
-    uiCanvas.style.cursor = CURSORS[ex.burin_wasm_cursor_kind()] || "default";
-  });
-  window.addEventListener("pointerup", () => {
-    if (APPS[activeMode].is3d && keys.action) { keys.action = 0; syncKeys(true); }
-    ex.burin_wasm_pointer_up();
-  });
-  uiCanvas.addEventListener("wheel", (e) => { e.preventDefault(); ex.burin_wasm_wheel(e.deltaY); }, { passive: false });
-
-  function applyKey(e, isDown) {
-    const c = e.code || "";
-    const k = e.key || "";
-    if (!APPS[activeMode].is3d) return false;
-    if (isDown && (c === "KeyP" || k === "p" || k === "P")) {
-      e.preventDefault();
-      setPaused(!paused);
-      return true;
-    }
-    if (isDown && (c === "KeyF" || k === "f" || k === "F")) {
-      e.preventDefault();
-      toggleFullscreen();
-      return true;
-    }
-    if (isDown && (c === "Escape" || k === "Escape")) {
-      setPaused(true);
-      return true;
-    }
-    if (paused) return true;
-
-    if (["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Space"].includes(c) || ["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"," "].includes(k)) {
-      e.preventDefault();
-    }
-    let matched = false;
-    if (activeMode === 12) {
-      if (c === "KeyA" || k === "a" || k === "A") { keys.left = isDown; matched = true; }
-      if (c === "KeyD" || k === "d" || k === "D") { keys.right = isDown; matched = true; }
-      if (c === "KeyW" || k === "w" || k === "W" || c === "ArrowUp" || k === "ArrowUp") { keys.up = isDown; matched = true; }
-      if (c === "KeyS" || k === "s" || k === "S" || c === "ArrowDown" || k === "ArrowDown") { keys.down = isDown; matched = true; }
-      if (c === "ArrowLeft" || k === "ArrowLeft" || c === "KeyQ" || k === "q" || k === "Q") { keys.tl = isDown; matched = true; }
-      if (c === "ArrowRight" || k === "ArrowRight" || c === "KeyE" || k === "e" || k === "E") { keys.tr = isDown; matched = true; }
-      if (c === "Space" || k === " ") { keys.jump = isDown; matched = true; }
-      if (c === "ShiftLeft" || c === "ShiftRight" || k === "Shift") { keys.action = isDown; matched = true; }
-    } else {
-      if (c === "KeyA" || k === "a" || k === "A" || c === "ArrowLeft" || k === "ArrowLeft") { keys.left = isDown; matched = true; }
-      if (c === "KeyD" || k === "d" || k === "D" || c === "ArrowRight" || k === "ArrowRight") { keys.right = isDown; matched = true; }
-      if (c === "KeyW" || k === "w" || k === "W" || c === "ArrowUp" || k === "ArrowUp") { keys.up = isDown; matched = true; }
-      if (c === "KeyS" || k === "s" || k === "S" || c === "ArrowDown" || k === "ArrowDown") { keys.down = isDown; matched = true; }
-      if (c === "Space" || k === " " || c === "ShiftLeft" || c === "ShiftRight" || k === "Shift") { keys.action = isDown; matched = true; }
-    }
-    if (matched) syncKeys(true);
-    return true;
-  }
-
-  window.addEventListener("keydown", (e) => {
-    if (applyKey(e, 1)) return;
-    if (e.key === "Backspace") { e.preventDefault(); ex.burin_wasm_key_backspace(); }
-    else if (e.key === "Enter") { e.preventDefault(); ex.burin_wasm_key_enter(); }
-    else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
-      const code = e.key.charCodeAt(0);
-      if (code >= 32 && code <= 126) ex.burin_wasm_key_char(code);
-    }
-  });
-  window.addEventListener("keyup", (e) => { applyKey(e, 0); });
-  window.addEventListener("blur", () => { hasHoverMouse = false; hoverEdgeTurn = 0; clearKeys(); });
-
-  let timerId = null;
-  function scheduleNext(is3d, spent) {
-    if (document.hidden) return;
-    const delay = is3d ? Math.max(18, Math.min(60, Math.round(spent))) : (spent > 24 ? 8 : 0);
-    if (delay > 0) timerId = setTimeout(() => requestAnimationFrame(loop), delay);
-    else requestAnimationFrame(loop);
-  }
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) { lastTs = performance.now(); requestAnimationFrame(loop); }
-    else { if (timerId) { clearTimeout(timerId); timerId = null; } clearKeys(); }
-  });
-
-  function loop(ts) {
-    if (document.hidden) return;
-    const t0 = performance.now();
-    const dtMs = Math.min(50, Math.max(1, ts - lastTs));
-    lastTs = ts;
-    renderOneFrame(Math.round(dtMs * 1e6));
-    const spent = performance.now() - t0;
-    fpsAvg = fpsAvg * 0.88 + (1000 / Math.max(1, dtMs)) * 0.12;
-    statsEl.textContent = `${APPS[activeMode].name} · ${fpsAvg.toFixed(0)} FPS · ${spent.toFixed(1)} ms`;
-    scheduleNext(APPS[activeMode].is3d, spent);
-  }
-  requestAnimationFrame(loop);
-})();
-</script>
+<script src="./app.js" defer></script>
 </body>
 </html>
