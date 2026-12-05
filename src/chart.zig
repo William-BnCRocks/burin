@@ -12,6 +12,69 @@ pub const MAX_SERIES_POINTS: u32 = 64;
 /// - `barChart`: multi-column rounded bars with peak accent highlighting
 /// - `ringChart`: multi-segment concentric radial progress rings
 pub const ChartPainter = struct {
+    /// Emits a single clip-bounded `Kind.shard` triangle covering the trapezoid
+    /// `[clip_x0, clip_x1] x [top_line(x), base_y]` with analytical SDF anti-aliasing
+    /// along the sloped top ridge `(x0, y0) -> (x1, y1)` and zero internal seam blending.
+    fn emitTrapezoidFill(
+        ui: *kit.DrawBuilder,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        base_y: f32,
+        clip_x0: f32,
+        clip_x1: f32,
+        fill_color: theme.Color,
+    ) !void {
+        const clip_w = clip_x1 - clip_x0;
+        if (clip_w <= 0.0) return;
+        if (y0 >= base_y - 1e-4 and y1 >= base_y - 1e-4) return;
+
+        const seg_dx = x1 - x0;
+        const seg_dy = y1 - y0;
+        const seg_len = @sqrt(seg_dx * seg_dx + seg_dy * seg_dy);
+        if (seg_len <= 1e-4 or seg_dx <= 1e-4) return;
+
+        // Unit tangent along the top edge and unit downward normal into the fill.
+        const tx = seg_dx / seg_len;
+        const ty = seg_dy / seg_len;
+        const nx = -ty;
+        const ny = tx;
+
+        const slope = seg_dy / seg_dx;
+        const y_at_c0 = y0 + (clip_x0 - x0) * slope;
+        const y_at_c1 = y0 + (clip_x1 - x0) * slope;
+        const top_y = @min(@min(y0, y1), @min(y_at_c0, y_at_c1)) - 1.5;
+        const clip_h = base_y - top_y;
+        if (clip_h <= 0.0) return;
+
+        // Right-isosceles triangle whose top edge is collinear with (x0, y0)->(x1, y1)
+        // and whose other two edges lie >3px outside the clip rectangle on every side.
+        const mid_x = (x0 + x1) * 0.5;
+        const mid_y = (y0 + y1) * 0.5;
+        const span = @max(clip_w, seg_dx) + clip_h + 8.0;
+        const half_base = span * 2.0;
+
+        ui.pushClip(.{ clip_x0, top_y, clip_w, clip_h });
+        defer ui.popClip();
+        try ui.push(.{
+            .rect = .{
+                mid_x - tx * half_base,
+                mid_y - ty * half_base,
+                mid_x + tx * half_base,
+                mid_y + ty * half_base,
+            },
+            .radii = .{
+                mid_x + nx * half_base,
+                mid_y + ny * half_base,
+                0,
+                0,
+            },
+            .fill_rgba = fill_color,
+            .kind = @backingInt(instance.Kind.shard),
+        });
+    }
+
     pub fn areaSparkline(
         ui: *kit.DrawBuilder,
         x: f32,
@@ -108,8 +171,8 @@ pub const ChartPainter = struct {
         }
     }
 
-    /// Emits a smooth diagonal-triangulated filled area spectrum using `Kind.shard`
-    /// topped with anti-aliased `Kind.segment` ridge lines.
+    /// Emits a smooth seamless filled area spectrum using clip-bounded `Kind.shard`
+    /// trapezoids topped with anti-aliased `Kind.segment` ridge lines.
     pub fn filledSpectrum(
         ui: *kit.DrawBuilder,
         x: f32,
@@ -125,6 +188,7 @@ pub const ChartPainter = struct {
 
         const n_f = @as(f32, @floatFromInt(values.len - 1));
         const base_y = y + h;
+        const x_end = x + w;
 
         var i: usize = 0;
         while (i + 1 < values.len) : (i += 1) {
@@ -135,19 +199,12 @@ pub const ChartPainter = struct {
             const y0 = base_y - v0 * h;
             const y1 = base_y - v1 * h;
 
-            // Lower-left and upper-right triangles covering the trapezoid under [x0, x1].
-            try ui.push(.{
-                .rect = .{ x0, base_y, x1, base_y },
-                .radii = .{ x0, y0, 0, 0 },
-                .fill_rgba = fill_color,
-                .kind = @backingInt(instance.Kind.shard),
-            });
-            try ui.push(.{
-                .rect = .{ x1, base_y, x1, y1 },
-                .radii = .{ x0, y0, 0, 0 },
-                .fill_rgba = fill_color,
-                .kind = @backingInt(instance.Kind.shard),
-            });
+            // Snap internal vertical clip boundaries to integer coordinates so half-integer
+            // pixel centers belong to exactly one trapezoid with zero gap and zero overlap.
+            const clip_x0 = if (i == 0) x0 else std.math.clamp(@round(x0), x, x_end);
+            const clip_x1 = if (i + 2 == values.len) x1 else std.math.clamp(@round(x1), x, x_end);
+            try emitTrapezoidFill(ui, x0, y0, x1, y1, base_y, clip_x0, clip_x1, fill_color);
+
             try ui.push(.{
                 .rect = .{ x0, y0, x1, y1 },
                 .fill_rgba = stroke_color,
@@ -157,7 +214,7 @@ pub const ChartPainter = struct {
         }
     }
 
-    /// Emits back-to-front occluded 3D perspective waterfall ridges using `Kind.shard`
+    /// Emits back-to-front occluded 3D perspective waterfall ridges using clip-bounded `Kind.shard`
     /// opaque/translucent occluder bodies and `Kind.segment` bright ridge highlights.
     pub fn waterfallHistory(
         ui: *kit.DrawBuilder,
@@ -185,6 +242,7 @@ pub const ChartPainter = struct {
             if (slice.len < 2 or slice.len > MAX_SERIES_POINTS) continue;
             const depth_f = @as(f32, @floatFromInt(r_idx));
             const rx = x + depth_f * depth_tilt_x;
+            const rx_end = rx + span_w;
             const base_y = y + ridge_h + depth_f * depth_step_y;
             const n_f = @as(f32, @floatFromInt(slice.len - 1));
             const alpha_fade = 0.35 + 0.65 * ((depth_f + 1.0) / row_count_f);
@@ -204,18 +262,10 @@ pub const ChartPainter = struct {
                 const y0 = base_y - v0 * ridge_h;
                 const y1 = base_y - v1 * ridge_h;
 
-                try ui.push(.{
-                    .rect = .{ x0, base_y, x1, base_y },
-                    .radii = .{ x0, y0, 0, 0 },
-                    .fill_rgba = occluder_color,
-                    .kind = @backingInt(instance.Kind.shard),
-                });
-                try ui.push(.{
-                    .rect = .{ x1, base_y, x1, y1 },
-                    .radii = .{ x0, y0, 0, 0 },
-                    .fill_rgba = occluder_color,
-                    .kind = @backingInt(instance.Kind.shard),
-                });
+                const clip_x0 = if (i == 0) x0 else std.math.clamp(@round(x0), rx, rx_end);
+                const clip_x1 = if (i + 2 == slice.len) x1 else std.math.clamp(@round(x1), rx, rx_end);
+                try emitTrapezoidFill(ui, x0, y0, x1, y1, base_y, clip_x0, clip_x1, occluder_color);
+
                 try ui.push(.{
                     .rect = .{ x0, y0, x1, y1 },
                     .fill_rgba = rcol,
@@ -293,5 +343,102 @@ test "chart painter emits Kind.shard filledSpectrum and occluded waterfallHistor
     for (ui.slice()) |inst| {
         if (inst.kind == @backingInt(instance.Kind.shard)) shards += 1;
     }
-    try std.testing.expectEqual(@as(usize, 20), shards);
+    try std.testing.expectEqual(@as(usize, 10), shards);
+}
+
+test "filledSpectrum and waterfallHistory render seamless interiors with zero diagonal or vertical AA seams" {
+    const cpu_raster = @import("cpu_raster.zig");
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const w: u32 = 48;
+    const h: u32 = 48;
+    const pixels = try gpa.alloc(u8, w * h * 4);
+    defer gpa.free(pixels);
+    var fb = cpu_raster.Framebuffer{ .width = w, .height = h, .pixels = pixels };
+
+    var buf: [128]instance.Instance = @splat(.{});
+    const dark = theme.resolve(true);
+
+    // 1. Opaque white filledSpectrum over black with half-integer internal boundary (x1 = 20.5).
+    var ui = kit.DrawBuilder.init(&buf, dark, ga);
+    try ChartPainter.filledSpectrum(
+        &ui,
+        10,
+        10,
+        21,
+        20,
+        &.{ 1.0, 1.0, 1.0 },
+        .{ 1.0, 1.0, 1.0, 1.0 },
+        .{ 0.0, 0.0, 0.0, 0.0 },
+    );
+    cpu_raster.rasterize(&fb, ui.slice(), .{ 0.0, 0.0, 0.0, 1.0 });
+
+    var py: u32 = 12;
+    while (py < 29) : (py += 1) {
+        var px: u32 = 11;
+        while (px < 30) : (px += 1) {
+            const off = (@as(usize, py) * w + px) * 4;
+            try std.testing.expectEqual(@as(u8, 255), pixels[off + 0]);
+            try std.testing.expectEqual(@as(u8, 255), pixels[off + 1]);
+            try std.testing.expectEqual(@as(u8, 255), pixels[off + 2]);
+            try std.testing.expectEqual(@as(u8, 255), pixels[off + 3]);
+        }
+    }
+
+    // 2. Translucent filledSpectrum over black: uniform interior without double-blend stripes.
+    ui = kit.DrawBuilder.init(&buf, dark, ga);
+    try ChartPainter.filledSpectrum(
+        &ui,
+        10,
+        10,
+        21,
+        20,
+        &.{ 1.0, 1.0, 1.0 },
+        .{ 1.0, 1.0, 1.0, 0.5 },
+        .{ 0.0, 0.0, 0.0, 0.0 },
+    );
+    cpu_raster.rasterize(&fb, ui.slice(), .{ 0.0, 0.0, 0.0, 1.0 });
+
+    const ref_r = pixels[(20 * w + 15) * 4];
+    try std.testing.expect(ref_r >= 126 and ref_r <= 129);
+    py = 12;
+    while (py < 29) : (py += 1) {
+        var px: u32 = 11;
+        while (px < 30) : (px += 1) {
+            const off = (@as(usize, py) * w + px) * 4;
+            try std.testing.expectEqual(ref_r, pixels[off]);
+        }
+    }
+
+    // 3. Opaque waterfallHistory occluder body: solid occlusion with zero internal seams.
+    ui = kit.DrawBuilder.init(&buf, dark, ga);
+    const r0 = [_]f32{ 1.0, 1.0, 1.0 };
+    const rows = [_][]const f32{&r0};
+    try ChartPainter.waterfallHistory(
+        &ui,
+        10,
+        10,
+        21,
+        20,
+        &rows,
+        .{ 0.0, 0.0, 1.0, 1.0 },
+        .{ 0.0, 0.0, 0.0, 0.0 },
+        0.0,
+        0.0,
+    );
+    cpu_raster.rasterize(&fb, ui.slice(), .{ 1.0, 0.0, 0.0, 1.0 });
+
+    py = 12;
+    while (py < 29) : (py += 1) {
+        var px: u32 = 11;
+        while (px < 30) : (px += 1) {
+            const off = (@as(usize, py) * w + px) * 4;
+            try std.testing.expectEqual(@as(u8, 0), pixels[off + 0]);
+            try std.testing.expectEqual(@as(u8, 0), pixels[off + 1]);
+            try std.testing.expectEqual(@as(u8, 255), pixels[off + 2]);
+        }
+    }
 }
