@@ -61,7 +61,7 @@ pub const ChartPainter = struct {
                 .rect = .{ x0, y0, x1, y1 },
                 .radii = .{ 2.2, 0, 0, 0 },
                 .fill_rgba = stroke_color,
-                .kind = @intFromEnum(instance.Kind.segment),
+                .kind = @backingInt(instance.Kind.segment),
             });
         }
 
@@ -108,6 +108,124 @@ pub const ChartPainter = struct {
         }
     }
 
+    /// Emits a smooth diagonal-triangulated filled area spectrum using `Kind.shard`
+    /// topped with anti-aliased `Kind.segment` ridge lines.
+    pub fn filledSpectrum(
+        ui: *kit.DrawBuilder,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        values: []const f32,
+        fill_color: theme.Color,
+        stroke_color: theme.Color,
+    ) !void {
+        assert(values.len >= 2 and values.len <= MAX_SERIES_POINTS);
+        assert(w > 4.0 and h > 4.0);
+
+        const n_f = @as(f32, @floatFromInt(values.len - 1));
+        const base_y = y + h;
+
+        var i: usize = 0;
+        while (i + 1 < values.len) : (i += 1) {
+            const v0 = std.math.clamp(values[i], 0.0, 1.0);
+            const v1 = std.math.clamp(values[i + 1], 0.0, 1.0);
+            const x0 = x + (@as(f32, @floatFromInt(i)) / n_f) * w;
+            const x1 = x + (@as(f32, @floatFromInt(i + 1)) / n_f) * w;
+            const y0 = base_y - v0 * h;
+            const y1 = base_y - v1 * h;
+
+            // Lower-left and upper-right triangles covering the trapezoid under [x0, x1].
+            try ui.push(.{
+                .rect = .{ x0, base_y, x1, base_y },
+                .radii = .{ x0, y0, 0, 0 },
+                .fill_rgba = fill_color,
+                .kind = @backingInt(instance.Kind.shard),
+            });
+            try ui.push(.{
+                .rect = .{ x1, base_y, x1, y1 },
+                .radii = .{ x0, y0, 0, 0 },
+                .fill_rgba = fill_color,
+                .kind = @backingInt(instance.Kind.shard),
+            });
+            try ui.push(.{
+                .rect = .{ x0, y0, x1, y1 },
+                .fill_rgba = stroke_color,
+                .border_width = 1.6,
+                .kind = @backingInt(instance.Kind.segment),
+            });
+        }
+    }
+
+    /// Emits back-to-front occluded 3D perspective waterfall ridges using `Kind.shard`
+    /// opaque/translucent occluder bodies and `Kind.segment` bright ridge highlights.
+    pub fn waterfallHistory(
+        ui: *kit.DrawBuilder,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rows: []const []const f32,
+        occluder_color: theme.Color,
+        ridge_color: theme.Color,
+        depth_tilt_x: f32,
+        depth_step_y: f32,
+    ) !void {
+        assert(rows.len >= 1 and rows.len <= 16);
+        assert(w > 8.0 and h > 8.0);
+
+        const row_count_f = @as(f32, @floatFromInt(rows.len));
+        const max_tilt = @abs(depth_tilt_x) * (row_count_f - 1.0);
+        const span_w = @max(8.0, w - max_tilt);
+        const total_depth_y = depth_step_y * (row_count_f - 1.0);
+        const ridge_h = @max(8.0, h - total_depth_y);
+
+        // Paint back-to-front (index 0 = farthest back, rows.len - 1 = nearest foreground).
+        for (rows, 0..) |slice, r_idx| {
+            if (slice.len < 2 or slice.len > MAX_SERIES_POINTS) continue;
+            const depth_f = @as(f32, @floatFromInt(r_idx));
+            const rx = x + depth_f * depth_tilt_x;
+            const base_y = y + ridge_h + depth_f * depth_step_y;
+            const n_f = @as(f32, @floatFromInt(slice.len - 1));
+            const alpha_fade = 0.35 + 0.65 * ((depth_f + 1.0) / row_count_f);
+            const rcol: theme.Color = .{
+                ridge_color[0],
+                ridge_color[1],
+                ridge_color[2],
+                std.math.clamp(ridge_color[3] * alpha_fade, 0.0, 1.0),
+            };
+
+            var i: usize = 0;
+            while (i + 1 < slice.len) : (i += 1) {
+                const v0 = std.math.clamp(slice[i], 0.0, 1.0);
+                const v1 = std.math.clamp(slice[i + 1], 0.0, 1.0);
+                const x0 = rx + (@as(f32, @floatFromInt(i)) / n_f) * span_w;
+                const x1 = rx + (@as(f32, @floatFromInt(i + 1)) / n_f) * span_w;
+                const y0 = base_y - v0 * ridge_h;
+                const y1 = base_y - v1 * ridge_h;
+
+                try ui.push(.{
+                    .rect = .{ x0, base_y, x1, base_y },
+                    .radii = .{ x0, y0, 0, 0 },
+                    .fill_rgba = occluder_color,
+                    .kind = @backingInt(instance.Kind.shard),
+                });
+                try ui.push(.{
+                    .rect = .{ x1, base_y, x1, y1 },
+                    .radii = .{ x0, y0, 0, 0 },
+                    .fill_rgba = occluder_color,
+                    .kind = @backingInt(instance.Kind.shard),
+                });
+                try ui.push(.{
+                    .rect = .{ x0, y0, x1, y1 },
+                    .fill_rgba = rcol,
+                    .border_width = 1.4,
+                    .kind = @backingInt(instance.Kind.segment),
+                });
+            }
+        }
+    }
+
     pub fn concentricRings(
         ui: *kit.DrawBuilder,
         cx: f32,
@@ -151,4 +269,29 @@ test "chart painter emits area sparkline, bar chart, and concentric radial rings
     );
 
     try std.testing.expect(ui.slice().len >= 22);
+}
+
+test "chart painter emits Kind.shard filledSpectrum and occluded waterfallHistory" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    var buf: [512]instance.Instance = @splat(.{});
+    const dark = theme.resolve(true);
+    var ui = kit.DrawBuilder.init(&buf, dark, ga);
+
+    const spec = [_]f32{ 0.1, 0.45, 0.82, 0.60, 0.25 };
+    try ChartPainter.filledSpectrum(&ui, 10, 10, 200, 80, &spec, .{ 0.9, 0.5, 0.2, 0.25 }, dark.accent);
+
+    const r0 = [_]f32{ 0.2, 0.6, 0.4, 0.2 };
+    const r1 = [_]f32{ 0.1, 0.3, 0.9, 0.5 };
+    const rows = [_][]const f32{ &r0, &r1 };
+    try ChartPainter.waterfallHistory(&ui, 10, 100, 200, 90, &rows, .{ 0.08, 0.09, 0.11, 1.0 }, dark.text_primary, 6.0, 10.0);
+
+    var shards: usize = 0;
+    for (ui.slice()) |inst| {
+        if (inst.kind == @backingInt(instance.Kind.shard)) shards += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), shards);
 }

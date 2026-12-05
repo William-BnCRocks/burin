@@ -1,0 +1,306 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const instance = @import("instance.zig");
+
+pub const MAX_SHARDS: u32 = 256;
+pub const MAX_GRID_DIM: u32 = 11; // 11 * 11 * 2 = 242 <= MAX_SHARDS
+
+/// Deterministic SplitMix64 PRNG for reproducible shatter geometry and kinematics.
+pub const SplitMix64 = struct {
+    state: u64,
+
+    pub fn init(seed: u64) SplitMix64 {
+        return .{ .state = seed };
+    }
+
+    pub fn nextU64(self: *SplitMix64) u64 {
+        self.state +%= 0x9e3779b97f4a7c15;
+        var z = self.state;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+
+    /// Returns a deterministic float uniformly distributed in [0.0, 1.0).
+    pub fn nextF32(self: *SplitMix64) f32 {
+        const bits: u32 = @truncate(self.nextU64() >> 40); // 24-bit mantissa precision
+        return @as(f32, @floatFromInt(bits)) / 16_777_216.0;
+    }
+
+    /// Returns a deterministic float in [min_val, max_val).
+    pub fn rangeF32(self: *SplitMix64, min_val: f32, max_val: f32) f32 {
+        return min_val + (max_val - min_val) * self.nextF32();
+    }
+};
+
+/// Single triangular shatter fragment with local vertices relative to its centroid.
+pub const Shard = struct {
+    alive: bool = false,
+    cx: f32 = 0.0,
+    cy: f32 = 0.0,
+    vx: f32 = 0.0,
+    vy: f32 = 0.0,
+    angle: f32 = 0.0,
+    ang_vel: f32 = 0.0,
+    /// Local triangle vertices relative to `(cx, cy)`.
+    lx: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    ly: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    age_s: f32 = 0.0,
+    lifetime_s: f32 = 0.65,
+    fill_rgba: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
+    border_rgba: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 },
+    border_width: f32 = 0.0,
+    node_id: u32 = 0,
+};
+
+/// Static-capacity deterministic 2D polygonal shatter solver emitting `Kind.shard` instances.
+pub const ShatterBurst = struct {
+    shards: [MAX_SHARDS]Shard = @splat(.{}),
+    count: u32 = 0,
+    gravity: f32 = 920.0,
+    drag: f32 = 1.8,
+
+    pub fn reset(self: *ShatterBurst) void {
+        for (&self.shards) |*s| s.alive = false;
+        self.count = 0;
+    }
+
+    /// Subdivides a rectangle into a jittered triangular mesh and launches fragments radially
+    /// from the impact point `(impact_x, impact_y)` using `SplitMix64(seed)`.
+    pub fn spawnRect(
+        self: *ShatterBurst,
+        rect_x: f32,
+        rect_y: f32,
+        rect_w: f32,
+        rect_h: f32,
+        cols: u32,
+        rows: u32,
+        impact_x: f32,
+        impact_y: f32,
+        seed: u64,
+        fill_rgba: [4]f32,
+        border_rgba: [4]f32,
+        border_width: f32,
+    ) u32 {
+        assert(std.math.isFinite(rect_x) and std.math.isFinite(rect_y));
+        assert(std.math.isFinite(rect_w) and rect_w > 1.0);
+        assert(std.math.isFinite(rect_h) and rect_h > 1.0);
+        assert(cols >= 1 and cols <= MAX_GRID_DIM);
+        assert(rows >= 1 and rows <= MAX_GRID_DIM);
+        assert(cols * rows * 2 <= MAX_SHARDS);
+
+        self.reset();
+        var rng = SplitMix64.init(seed);
+
+        // Build jittered interior lattice points on the stack (max 12x12 = 144 points).
+        var gx: [(MAX_GRID_DIM + 1) * (MAX_GRID_DIM + 1)]f32 = @splat(0.0);
+        var gy: [(MAX_GRID_DIM + 1) * (MAX_GRID_DIM + 1)]f32 = @splat(0.0);
+        const stride: u32 = cols + 1;
+        const cell_w = rect_w / @as(f32, @floatFromInt(cols));
+        const cell_h = rect_h / @as(f32, @floatFromInt(rows));
+
+        var r: u32 = 0;
+        while (r <= rows) : (r += 1) {
+            var c: u32 = 0;
+            while (c <= cols) : (c += 1) {
+                var px = rect_x + @as(f32, @floatFromInt(c)) * cell_w;
+                var py = rect_y + @as(f32, @floatFromInt(r)) * cell_h;
+                if (c > 0 and c < cols) {
+                    px += rng.rangeF32(-cell_w * 0.28, cell_w * 0.28);
+                }
+                if (r > 0 and r < rows) {
+                    py += rng.rangeF32(-cell_h * 0.28, cell_h * 0.28);
+                }
+                const idx = r * stride + c;
+                gx[idx] = px;
+                gy[idx] = py;
+            }
+        }
+
+        const radius_ref = @max(12.0, @sqrt(rect_w * rect_w + rect_h * rect_h) * 0.5);
+
+        r = 0;
+        while (r < rows) : (r += 1) {
+            var c: u32 = 0;
+            while (c < cols) : (c += 1) {
+                const idx00 = r * stride + c;
+                const idx10 = r * stride + (c + 1);
+                const idx01 = (r + 1) * stride + c;
+                const idx11 = (r + 1) * stride + (c + 1);
+
+                const diag_flip = (rng.nextU64() & 1) != 0;
+                const tris: [2][3]u32 = if (diag_flip)
+                    .{ .{ idx00, idx10, idx11 }, .{ idx00, idx11, idx01 } }
+                else
+                    .{ .{ idx00, idx10, idx01 }, .{ idx10, idx11, idx01 } };
+
+                for (tris) |tri| {
+                    if (self.count >= MAX_SHARDS) break;
+                    const x0 = gx[tri[0]];
+                    const y0 = gy[tri[0]];
+                    const x1 = gx[tri[1]];
+                    const y1 = gy[tri[1]];
+                    const x2 = gx[tri[2]];
+                    const y2 = gy[tri[2]];
+
+                    const cx = (x0 + x1 + x2) / 3.0;
+                    const cy = (y0 + y1 + y2) / 3.0;
+
+                    const dx = cx - impact_x;
+                    const dy = cy - impact_y;
+                    const dist = @sqrt(dx * dx + dy * dy);
+                    const inv_d: f32 = if (dist > 1e-3) 1.0 / dist else 0.0;
+                    const dir_x = if (dist > 1e-3) dx * inv_d else rng.rangeF32(-1.0, 1.0);
+                    const dir_y = if (dist > 1e-3) dy * inv_d else rng.rangeF32(-1.0, 1.0);
+                    const proximity = std.math.clamp(1.25 - (dist / radius_ref) * 0.65, 0.35, 1.25);
+                    const speed = rng.rangeF32(160.0, 420.0) * proximity;
+
+                    // Subtle deterministic tint variation per shard for faceted sparkle.
+                    const lum_delta = rng.rangeF32(-0.08, 0.08);
+                    const shard_fill: [4]f32 = .{
+                        std.math.clamp(fill_rgba[0] + lum_delta, 0.0, 1.0),
+                        std.math.clamp(fill_rgba[1] + lum_delta, 0.0, 1.0),
+                        std.math.clamp(fill_rgba[2] + lum_delta, 0.0, 1.0),
+                        std.math.clamp(fill_rgba[3], 0.0, 1.0),
+                    };
+
+                    self.shards[self.count] = .{
+                        .alive = true,
+                        .cx = cx,
+                        .cy = cy,
+                        .vx = dir_x * speed + rng.rangeF32(-45.0, 45.0),
+                        .vy = dir_y * speed - rng.rangeF32(60.0, 170.0),
+                        .angle = 0.0,
+                        .ang_vel = rng.rangeF32(-11.0, 11.0),
+                        .lx = .{ x0 - cx, x1 - cx, x2 - cx },
+                        .ly = .{ y0 - cy, y1 - cy, y2 - cy },
+                        .age_s = 0.0,
+                        .lifetime_s = rng.rangeF32(0.48, 0.88),
+                        .fill_rgba = shard_fill,
+                        .border_rgba = border_rgba,
+                        .border_width = border_width,
+                        .node_id = self.count + 1,
+                    };
+                    self.count += 1;
+                }
+            }
+        }
+        return self.count;
+    }
+
+    /// Advances all alive shards deterministically by `dt_ns` nanoseconds.
+    /// Returns `true` if at least one shard remains active.
+    pub fn step(self: *ShatterBurst, dt_ns: u64) bool {
+        if (self.count == 0) return false;
+        const clamped_ns: u64 = @min(dt_ns, 100_000_000);
+        const dt: f32 = @as(f32, @floatFromInt(clamped_ns)) / 1_000_000_000.0;
+        const damp: f32 = if (dt > 0.0) @exp(-@max(0.0, self.drag) * dt) else 1.0;
+
+        var any_alive = false;
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            const s = &self.shards[i];
+            if (!s.alive) continue;
+            s.age_s += dt;
+            if (s.age_s >= s.lifetime_s) {
+                s.alive = false;
+                continue;
+            }
+            s.vx *= damp;
+            s.vy = s.vy * damp + self.gravity * dt;
+            s.cx += s.vx * dt;
+            s.cy += s.vy * dt;
+            s.angle += s.ang_vel * dt;
+            any_alive = true;
+        }
+        return any_alive;
+    }
+
+    pub fn activeCount(self: *const ShatterBurst) u32 {
+        var n: u32 = 0;
+        var i: u32 = 0;
+        while (i < self.count) : (i += 1) {
+            if (self.shards[i].alive) n += 1;
+        }
+        return n;
+    }
+
+    /// Emits `Kind.shard` instances for all currently alive shards into `out`.
+    pub fn emitInstances(self: *const ShatterBurst, out: []instance.Instance, z_base: u32) usize {
+        var written: usize = 0;
+        var i: u32 = 0;
+        while (i < self.count and written < out.len) : (i += 1) {
+            const s = &self.shards[i];
+            if (!s.alive) continue;
+
+            const t = std.math.clamp(s.age_s / @max(0.01, s.lifetime_s), 0.0, 1.0);
+            const alpha_scale = (1.0 - t) * (1.0 - t);
+            if (alpha_scale <= 0.002) continue;
+
+            const ca = @cos(s.angle);
+            const sa = @sin(s.angle);
+            const x0 = s.cx + s.lx[0] * ca - s.ly[0] * sa;
+            const y0 = s.cy + s.lx[0] * sa + s.ly[0] * ca;
+            const x1 = s.cx + s.lx[1] * ca - s.ly[1] * sa;
+            const y1 = s.cy + s.lx[1] * sa + s.ly[1] * ca;
+            const x2 = s.cx + s.lx[2] * ca - s.ly[2] * sa;
+            const y2 = s.cy + s.lx[2] * sa + s.ly[2] * ca;
+
+            out[written] = .{
+                .rect = .{ x0, y0, x1, y1 },
+                .radii = .{ x2, y2, 0.0, 0.0 },
+                .fill_rgba = .{
+                    s.fill_rgba[0],
+                    s.fill_rgba[1],
+                    s.fill_rgba[2],
+                    std.math.clamp(s.fill_rgba[3] * alpha_scale, 0.0, 1.0),
+                },
+                .border_rgba = .{
+                    s.border_rgba[0],
+                    s.border_rgba[1],
+                    s.border_rgba[2],
+                    std.math.clamp(s.border_rgba[3] * alpha_scale, 0.0, 1.0),
+                },
+                .border_width = s.border_width,
+                .kind = @backingInt(instance.Kind.shard),
+                .node_id = s.node_id,
+                .z_order = z_base + @as(u32, @intCast(written)),
+            };
+            out[written].assertValid();
+            written += 1;
+        }
+        return written;
+    }
+};
+
+test "ShatterBurst is bit-deterministic for identical seeds and settles cleanly" {
+    var a: ShatterBurst = .{};
+    var b: ShatterBurst = .{};
+
+    const na = a.spawnRect(40, 40, 80, 80, 4, 4, 80, 80, 0xCAFE_BABE_1234_5678, .{ 0.9, 0.4, 0.2, 1.0 }, .{ 1.0, 0.9, 0.7, 0.8 }, 1.0);
+    const nb = b.spawnRect(40, 40, 80, 80, 4, 4, 80, 80, 0xCAFE_BABE_1234_5678, .{ 0.9, 0.4, 0.2, 1.0 }, .{ 1.0, 0.9, 0.7, 0.8 }, 1.0);
+    try std.testing.expectEqual(@as(u32, 32), na);
+    try std.testing.expectEqual(na, nb);
+
+    var frame: u32 = 0;
+    while (frame < 12) : (frame += 1) {
+        try std.testing.expect(a.step(16_666_666));
+        try std.testing.expect(b.step(16_666_666));
+    }
+
+    var inst_a: [64]instance.Instance = @splat(.{});
+    var inst_b: [64]instance.Instance = @splat(.{});
+    const ca = a.emitInstances(&inst_a, 10);
+    const cb = b.emitInstances(&inst_b, 10);
+    try std.testing.expectEqual(ca, cb);
+    try std.testing.expect(ca == 32);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(inst_a[0..ca]), std.mem.sliceAsBytes(inst_b[0..cb]));
+
+    // Advance past max lifetime (0.88s) and verify clean idle termination.
+    var tail: u32 = 0;
+    while (tail < 80) : (tail += 1) {
+        _ = a.step(16_666_666);
+    }
+    try std.testing.expectEqual(@as(u32, 0), a.activeCount());
+    try std.testing.expect(!a.step(16_666_666));
+}

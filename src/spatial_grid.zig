@@ -83,6 +83,12 @@ pub const SpatialGrid = struct {
                 bx1 = @max(inst.rect[0], inst.rect[2]) + pad;
                 by1 = @max(inst.rect[1], inst.rect[3]) + pad;
             },
+            .shard => {
+                bx0 = @min(@min(inst.rect[0], inst.rect[2]), inst.radii[0]) - pad;
+                by0 = @min(@min(inst.rect[1], inst.rect[3]), inst.radii[1]) - pad;
+                bx1 = @max(@max(inst.rect[0], inst.rect[2]), inst.radii[0]) + pad;
+                by1 = @max(@max(inst.rect[1], inst.rect[3]), inst.radii[1]) + pad;
+            },
             .arc => {
                 const r = inst.rect[2] + inst.rect[3] + inst.radii[2] + pad;
                 bx0 = inst.rect[0] - r;

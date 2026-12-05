@@ -11,6 +11,7 @@ pub const Kind = enum(u32) {
     arc = 5,
     image = 6,
     bezier_glyph = 7,
+    shard = 8,
 };
 
 /// 128-byte fixed-layout draw record shared verbatim between the deterministic CPU
@@ -19,11 +20,13 @@ pub const Instance = extern struct {
     /// Device-pixel bounding box: [x, y, width, height].
     /// For `segment`: [x0, y0, x1, y1].
     /// For `arc`: [cx, cy, radius, thickness].
+    /// For `shard`: [x0, y0, x1, y1] (first two 2D triangle vertices).
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     /// Per-corner radii: [top_left, top_right, bottom_right, bottom_left].
     /// For `glyph` and `image`: [u0, v0, u1, v1] in atlas pixel coordinates.
     /// For `arc`: [start_angle_rad, sweep_angle_rad, glow_radius, 0].
     /// For `bezier_glyph`: [em_min_x, em_min_y, em_max_x, em_max_y] in em-space coordinates.
+    /// For `shard`: [x2, y2, 0, 0] (third 2D triangle vertex).
     radii: [4]f32 = .{ 0, 0, 0, 0 },
     /// Primary fill color in straight RGBA [0.0, 1.0] (or tint multiplier for `image`).
     fill_rgba: [4]f32 = .{ 0, 0, 0, 0 },
