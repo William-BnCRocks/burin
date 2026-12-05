@@ -45,6 +45,7 @@ pub const SpringTrack = struct {
     target: f32 = 0.0,
     config: SpringConfig = .SNAPPY,
     active: bool = false,
+    rel_pos: f64 = 0.0,
 
     pub fn initSettled(initial: f32, config: SpringConfig) SpringTrack {
         assert(std.math.isFinite(initial));
@@ -64,6 +65,7 @@ pub const SpringTrack = struct {
         self.target = value;
         self.velocity = 0.0;
         self.active = false;
+        self.rel_pos = 0.0;
     }
 
     /// Retargets the spring while preserving current value and velocity.
@@ -72,11 +74,14 @@ pub const SpringTrack = struct {
         config.assertValid();
         self.target = new_target;
         self.config = config;
-        if (@abs(self.value - new_target) <= config.settle_pos_eps and
+        const pos_eps = @max(config.settle_pos_eps, @abs(new_target) * std.math.floatEps(f32));
+        self.rel_pos = @as(f64, self.value) - @as(f64, new_target);
+        if (@abs(self.rel_pos) <= @as(f64, pos_eps) and
             @abs(self.velocity) <= config.settle_vel_eps)
         {
             self.value = new_target;
             self.velocity = 0.0;
+            self.rel_pos = 0.0;
             self.active = false;
         } else {
             self.active = true;
@@ -109,7 +114,10 @@ pub const SpringTrack = struct {
         else
             1.0 / @max(0.05, 1.0 + bounce);
 
-        const x0: f64 = @as(f64, self.value) - @as(f64, self.target);
+        if (@as(f32, @floatCast(@as(f64, self.target) + self.rel_pos)) != self.value) {
+            self.rel_pos = @as(f64, self.value) - @as(f64, self.target);
+        }
+        const x0: f64 = self.rel_pos;
         const v0: f64 = @as(f64, self.velocity);
 
         var x1: f64 = 0.0;
@@ -151,15 +159,19 @@ pub const SpringTrack = struct {
         assert(std.math.isFinite(next_val));
         assert(std.math.isFinite(next_vel));
 
-        if (@abs(next_val - self.target) <= self.config.settle_pos_eps and
-            @abs(next_vel) <= self.config.settle_vel_eps)
-        {
+        const pos_eps: f64 = @max(
+            @as(f64, self.config.settle_pos_eps),
+            @abs(@as(f64, self.target)) * @as(f64, std.math.floatEps(f32)),
+        );
+        if (@abs(x1) <= pos_eps and @abs(v1) <= @as(f64, self.config.settle_vel_eps)) {
             self.value = self.target;
             self.velocity = 0.0;
+            self.rel_pos = 0.0;
             self.active = false;
             return true;
         }
 
+        self.rel_pos = x1;
         self.value = next_val;
         self.velocity = next_vel;
         return false;
@@ -204,4 +216,22 @@ test "spring retarget preserves velocity" {
     track.retarget(20.0, .SNAPPY);
     try std.testing.expectEqual(vel_before, track.velocity);
     try std.testing.expect(track.active);
+}
+
+test "spring settles cleanly at large offsets above 65536 without f32 ULP stalling" {
+    var track = SpringTrack.initSettled(80_001.0, .SMOOTH);
+    track.retarget(80_000.0, .SMOOTH);
+    try std.testing.expect(track.active);
+
+    var settled = false;
+    var i: u32 = 0;
+    while (i < 300) : (i += 1) {
+        if (track.step(16_666_666)) {
+            settled = true;
+            break;
+        }
+    }
+    try std.testing.expect(settled);
+    try std.testing.expectEqual(@as(f32, 80_000.0), track.value);
+    try std.testing.expect(!track.active);
 }

@@ -251,7 +251,7 @@ function encodePatch({ op, role = 0, nodeId = 0, parentId = 0, surfaceId = 0, re
 }
 
 async function checkWasmAndDomHostParity() {
-  const wasmPath = path.join(repoRoot, "zig-out/bin/burin.wasm");
+  const wasmPath = process.argv[2] ? path.resolve(process.argv[2]) : path.join(repoRoot, "zig-out/bin/burin.wasm");
   assert.ok(fs.existsSync(wasmPath), `Missing ${wasmPath}; run 'zig build wasm' first.`);
 
   const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
