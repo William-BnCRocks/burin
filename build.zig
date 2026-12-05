@@ -347,6 +347,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(glass_scroll_demo);
 
+    const refraction_postfx_demo = b.addExecutable(.{
+        .name = "burin-refraction-postfx-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/refraction_postfx_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(refraction_postfx_demo);
+
     // Freestanding WebAssembly module for browser hosts (ReleaseFast + SIMD128).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -472,6 +485,10 @@ pub fn build(b: *std.Build) void {
     const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
     const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);
     glass_scroll_demo_step.dependOn(&run_glass_scroll_demo.step);
+
+    const refraction_postfx_demo_step = b.step("refraction-postfx-demo", "Run the bounded z-order EffectPass refraction and post-FX verification demo");
+    const run_refraction_postfx_demo = b.addRunArtifact(refraction_postfx_demo);
+    refraction_postfx_demo_step.dependOn(&run_refraction_postfx_demo.step);
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
@@ -748,6 +765,9 @@ pub fn build(b: *std.Build) void {
         "src/shader_gen.zig",
         "src/wgsl_eval.zig",
     });
+    const test_effect_ir_step = addPackageTestStep(b, target, "test-effect-ir", "Run bounded Effect IR shader emitter and CPU oracle tests", &.{
+        "src/effect_ir.zig",
+    });
     _ = addPackageTestStep(b, target, "test-text", "Run glyph atlas, TTF, vector font, text layout, input, virtual list, syntax, diff, and fuzzy tests", &.{
         "src/atlas.zig",
         "src/ttf.zig",
@@ -850,6 +870,8 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&linux_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_glass_scroll_demo.step);
+    audit_step.dependOn(&run_refraction_postfx_demo.step);
+    audit_step.dependOn(test_effect_ir_step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
     audit_step.dependOn(&win32_sep_tu_check.step);
