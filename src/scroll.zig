@@ -10,7 +10,39 @@ pub const AxisLock = enum(u8) {
     vertical = 2,
 };
 
-/// Single retained scroll viewport with momentum decay and spring rubber-banding.
+/// Pure hyperbolic rubber-band curve: maps arbitrary signed overscroll `raw_overscroll`
+/// asymptotically into `(-dimension, +dimension)` with initial slope `coeff` at 0.
+pub fn rubberBandOffset(raw_overscroll: f32, dimension: f32, coeff: f32) f32 {
+    if (!std.math.isFinite(raw_overscroll) or raw_overscroll == 0.0) return 0.0;
+    const d = @max(1.0, if (std.math.isFinite(dimension)) dimension else 1.0);
+    const c = std.math.clamp(if (std.math.isFinite(coeff)) coeff else 0.55, 0.05, 1.0);
+    const x = @abs(raw_overscroll);
+    const mag = (1.0 - (1.0 / ((x * c / d) + 1.0))) * d;
+    return if (raw_overscroll < 0.0) -mag else mag;
+}
+
+/// Closed-form resting-position projection for exponential inertial glide (`v(t) = v0 * exp(-decel_rate * t)`)
+/// terminating when `|v(t)| <= stop_vel_eps`.
+pub fn projectRestOffset(offset: f32, vel: f32, decel_rate: f32, stop_vel_eps: f32) f32 {
+    if (!std.math.isFinite(offset) or !std.math.isFinite(vel)) return 0.0;
+    if (!std.math.isFinite(decel_rate) or decel_rate <= 0.0) return offset;
+    const eps = @max(0.0, if (std.math.isFinite(stop_vel_eps)) stop_vel_eps else 0.0);
+    const mag = @abs(vel);
+    if (mag <= eps) return offset;
+    const sign: f32 = if (vel < 0.0) -1.0 else 1.0;
+    return offset + sign * ((mag - eps) / decel_rate);
+}
+
+/// Rounds a projected offset to the nearest multiple of `snap_step` clamped to `[0, max_offset]`.
+pub fn nearestSnapOffset(projected: f32, snap_step: f32, max_offset: f32) f32 {
+    const clamped_max = @max(0.0, if (std.math.isFinite(max_offset)) max_offset else 0.0);
+    const base = std.math.clamp(if (std.math.isFinite(projected)) projected else 0.0, 0.0, clamped_max);
+    if (!std.math.isFinite(snap_step) or snap_step <= 0.0) return base;
+    const snapped = @round(base / snap_step) * snap_step;
+    return std.math.clamp(snapped, 0.0, clamped_max);
+}
+
+/// Single retained scroll viewport with momentum decay, asymptotic rubber-banding, and snap projection.
 pub const ScrollViewport = struct {
     occupied: bool = false,
     node_id: u32 = 0,
@@ -28,12 +60,17 @@ pub const ScrollViewport = struct {
     spring_y: spring.SpringTrack = .{},
     rubber_x: bool = false,
     rubber_y: bool = false,
+    dragging: bool = false,
+    drag_raw_x: f32 = 0.0,
+    drag_raw_y: f32 = 0.0,
     axis_lock: AxisLock = .unlocked,
 
     /// Exponential decay rate (1/s) during inertial glide.
     decel_rate: f32 = 5.5,
     /// Minimum velocity (px/s) before snapping to rest.
     stop_vel_eps: f32 = 4.0,
+    /// Hyperbolic overscroll resistance coefficient (initial slope at boundary).
+    rubber_coeff: f32 = 0.55,
 
     pub fn maxOffsetX(self: *const ScrollViewport) f32 {
         return @max(0.0, self.content_w - self.viewport_w);
@@ -52,6 +89,116 @@ pub const ScrollViewport = struct {
         assert(std.math.isFinite(self.offset_y));
         assert(std.math.isFinite(self.vel_x));
         assert(std.math.isFinite(self.vel_y));
+    }
+
+    /// Starts an interactive pointer/touch drag, capturing current offsets and cancelling active glides.
+    pub fn beginDrag(self: *ScrollViewport) void {
+        self.dragging = true;
+        self.drag_raw_x = self.offset_x;
+        self.drag_raw_y = self.offset_y;
+        self.vel_x = 0.0;
+        self.vel_y = 0.0;
+        self.rubber_x = false;
+        self.rubber_y = false;
+        self.axis_lock = .unlocked;
+        self.assertValid();
+    }
+
+    /// Applies an incremental pointer/touch drag delta with asymptotic hyperbolic overscroll resistance.
+    pub fn dragBy(self: *ScrollViewport, dx: f32, dy: f32) void {
+        assert(std.math.isFinite(dx) and std.math.isFinite(dy));
+        if (!self.dragging) self.beginDrag();
+
+        if (self.axis_lock == .unlocked) {
+            if (@abs(dy) > @abs(dx) * 1.5 and @abs(dy) > 1.0) {
+                self.axis_lock = .vertical;
+            } else if (@abs(dx) > @abs(dy) * 1.5 and @abs(dx) > 1.0) {
+                self.axis_lock = .horizontal;
+            }
+        }
+
+        const eff_dx = if (self.axis_lock == .vertical) 0.0 else dx;
+        const eff_dy = if (self.axis_lock == .horizontal) 0.0 else dy;
+
+        self.drag_raw_x += eff_dx;
+        self.drag_raw_y += eff_dy;
+
+        self.offset_x = mapDragWithRubberBand(self.drag_raw_x, self.maxOffsetX(), self.viewport_w, self.rubber_coeff);
+        self.offset_y = mapDragWithRubberBand(self.drag_raw_y, self.maxOffsetY(), self.viewport_h, self.rubber_coeff);
+        self.assertValid();
+    }
+
+    /// Ends an active drag with velocity-preserving handoff into inertial glide or bounce-back spring.
+    pub fn endDrag(self: *ScrollViewport, release_vx: f32, release_vy: f32) void {
+        assert(std.math.isFinite(release_vx) and std.math.isFinite(release_vy));
+        self.dragging = false;
+        const eff_vx = if (self.axis_lock == .vertical) 0.0 else release_vx;
+        const eff_vy = if (self.axis_lock == .horizontal) 0.0 else release_vy;
+        self.vel_x = eff_vx;
+        self.vel_y = eff_vy;
+
+        const max_x = self.maxOffsetX();
+        const max_y = self.maxOffsetY();
+        if (self.offset_x < 0.0 or self.offset_x > max_x) {
+            const clamped_x = std.math.clamp(self.offset_x, 0.0, max_x);
+            self.spring_x = spring.SpringTrack.initSettled(self.offset_x, .SNAPPY);
+            self.spring_x.velocity = self.vel_x * 0.4;
+            self.spring_x.retarget(clamped_x, .{ .duration_s = 0.28, .bounce = 0.0 });
+            self.rubber_x = true;
+        }
+        if (self.offset_y < 0.0 or self.offset_y > max_y) {
+            const clamped_y = std.math.clamp(self.offset_y, 0.0, max_y);
+            self.spring_y = spring.SpringTrack.initSettled(self.offset_y, .SNAPPY);
+            self.spring_y.velocity = self.vel_y * 0.4;
+            self.spring_y.retarget(clamped_y, .{ .duration_s = 0.28, .bounce = 0.0 });
+            self.rubber_y = true;
+        }
+        self.assertValid();
+    }
+
+    /// Ends an active drag and projects the resting position onto the nearest snap grid interval,
+    /// smoothly retargeting via velocity-preserving analytic springs without mid-flight braking.
+    pub fn endDragWithSnap(
+        self: *ScrollViewport,
+        release_vx: f32,
+        release_vy: f32,
+        snap_step_x: f32,
+        snap_step_y: f32,
+    ) void {
+        assert(std.math.isFinite(release_vx) and std.math.isFinite(release_vy));
+        assert(std.math.isFinite(snap_step_x) and std.math.isFinite(snap_step_y));
+        self.dragging = false;
+
+        const eff_vx = if (self.axis_lock == .vertical) 0.0 else release_vx;
+        const eff_vy = if (self.axis_lock == .horizontal) 0.0 else release_vy;
+        self.vel_x = eff_vx;
+        self.vel_y = eff_vy;
+
+        const proj_x = projectRestOffset(self.offset_x, eff_vx, self.decel_rate, self.stop_vel_eps);
+        const proj_y = projectRestOffset(self.offset_y, eff_vy, self.decel_rate, self.stop_vel_eps);
+
+        const target_x = if (snap_step_x > 0.0)
+            nearestSnapOffset(proj_x, snap_step_x, self.maxOffsetX())
+        else
+            std.math.clamp(self.offset_x, 0.0, self.maxOffsetX());
+        const target_y = if (snap_step_y > 0.0)
+            nearestSnapOffset(proj_y, snap_step_y, self.maxOffsetY())
+        else
+            std.math.clamp(self.offset_y, 0.0, self.maxOffsetY());
+
+        if (snap_step_x > 0.0 or self.offset_x < 0.0 or self.offset_x > self.maxOffsetX()) {
+            self.spring_x = spring.SpringTrack.initSettled(self.offset_x, .SMOOTH);
+            self.spring_x.velocity = self.vel_x;
+            self.spring_x.retarget(target_x, .SMOOTH);
+            self.rubber_x = true;
+        }
+        if (snap_step_y > 0.0 or self.offset_y < 0.0 or self.offset_y > self.maxOffsetY()) {
+            self.spring_y = spring.SpringTrack.initSettled(self.offset_y, .SMOOTH);
+            self.spring_y.velocity = self.vel_y;
+            self.spring_y.retarget(target_y, .SMOOTH);
+            self.rubber_y = true;
+        }
+        self.assertValid();
     }
 
     /// Applies a wheel or trackpad scroll delta + optional momentum impulse.
@@ -83,6 +230,7 @@ pub const ScrollViewport = struct {
         self.vel_y += eff_vy;
         self.rubber_x = false;
         self.rubber_y = false;
+        self.dragging = false;
         self.assertValid();
     }
 
@@ -90,6 +238,7 @@ pub const ScrollViewport = struct {
     pub fn scrollTo(self: *ScrollViewport, target_x: f32, target_y: f32) void {
         const cx = std.math.clamp(target_x, 0.0, self.maxOffsetX());
         const cy = std.math.clamp(target_y, 0.0, self.maxOffsetY());
+        self.dragging = false;
         self.spring_x = spring.SpringTrack.initSettled(self.offset_x, .SMOOTH);
         self.spring_x.velocity = self.vel_x;
         self.spring_x.retarget(cx, .SMOOTH);
@@ -104,6 +253,7 @@ pub const ScrollViewport = struct {
     /// Steps scroll momentum and rubber-band springs by dt_ns nanoseconds.
     pub fn step(self: *ScrollViewport, dt_ns: u64) bool {
         if (!self.occupied) return false;
+        if (self.dragging) return false;
         if (dt_ns == 0) return self.isAnimating();
 
         const clamped_ns: u64 = @min(dt_ns, 250_000_000);
@@ -144,6 +294,16 @@ pub const ScrollViewport = struct {
             @abs(self.vel_y) > self.stop_vel_eps;
     }
 };
+
+fn mapDragWithRubberBand(raw: f32, max_offset: f32, dimension: f32, coeff: f32) f32 {
+    if (raw < 0.0) {
+        return rubberBandOffset(raw, dimension, coeff);
+    }
+    if (raw > max_offset) {
+        return max_offset + rubberBandOffset(raw - max_offset, dimension, coeff);
+    }
+    return raw;
+}
 
 fn stepAxis(
     offset: *f32,
@@ -264,4 +424,62 @@ test "scroll viewport glides with momentum and rubber-bands back to bounds" {
     try std.testing.expect(!vp.isAnimating());
     try std.testing.expectApproxEqAbs(@as(f32, 600.0), vp.offset_y, 0.2);
     try std.testing.expectEqual(AxisLock.unlocked, vp.axis_lock);
+}
+
+test "asymptotic rubber-band drag stays strictly bounded and snaps back on release" {
+    var table: ScrollTable = .{};
+    const vp = try table.upsert(20, 320, 400, 320, 1600);
+
+    vp.beginDrag();
+    vp.dragBy(0, -100);
+    const small_pull = vp.offset_y;
+    try std.testing.expect(small_pull < 0.0 and small_pull > -60.0);
+
+    vp.dragBy(0, -4000);
+    const huge_pull = vp.offset_y;
+    try std.testing.expect(huge_pull < small_pull);
+    try std.testing.expect(huge_pull > -vp.viewport_h);
+
+    // Stepping while actively dragging must not fight the pointer.
+    try std.testing.expect(!vp.step(16_666_666));
+    try std.testing.expectEqual(huge_pull, vp.offset_y);
+
+    vp.endDrag(0, 0);
+    try std.testing.expect(vp.rubber_y);
+    var i: u32 = 0;
+    while (i < 300) : (i += 1) {
+        _ = vp.step(8_333_333);
+    }
+    try std.testing.expect(!vp.isAnimating());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), vp.offset_y, 0.2);
+}
+
+test "projectRestOffset matches simulated inertial glide and endDragWithSnap targets card slots" {
+    var table: ScrollTable = .{};
+    const vp_glide = try table.upsert(30, 320, 400, 320, 2000);
+    const predicted = projectRestOffset(100.0, 1100.0, vp_glide.decel_rate, vp_glide.stop_vel_eps);
+    vp_glide.offset_y = 100.0;
+    vp_glide.vel_y = 1100.0;
+    var i: u32 = 0;
+    while (i < 500) : (i += 1) {
+        _ = vp_glide.step(4_000_000);
+    }
+    try std.testing.expectApproxEqAbs(predicted, vp_glide.offset_y, 1.0);
+
+    const vp_snap = try table.upsert(31, 320, 400, 320, 2000);
+    vp_snap.offset_y = 100.0;
+    vp_snap.beginDrag();
+    vp_snap.dragBy(0, 20.0);
+    const expected_snap = nearestSnapOffset(
+        projectRestOffset(vp_snap.offset_y, 1200.0, vp_snap.decel_rate, vp_snap.stop_vel_eps),
+        160.0,
+        vp_snap.maxOffsetY(),
+    );
+    vp_snap.endDragWithSnap(0, 1200.0, 0.0, 160.0);
+    i = 0;
+    while (i < 500) : (i += 1) {
+        _ = vp_snap.step(8_333_333);
+    }
+    try std.testing.expect(!vp_snap.isAnimating());
+    try std.testing.expectApproxEqAbs(expected_snap, vp_snap.offset_y, 0.2);
 }
