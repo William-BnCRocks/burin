@@ -244,6 +244,22 @@ pub fn writeSvgWithAtlas(
                 }
             },
             .bezier_glyph => {},
+            .shard => {
+                if (inst.fill_rgba[3] <= 0.001 and inst.border_rgba[3] <= 0.001) continue;
+                const fill_hex = colorHex(inst.fill_rgba);
+                if (inst.border_width > 0.05 and inst.border_rgba[3] > 0.001) {
+                    const stroke_hex = colorHex(inst.border_rgba);
+                    try writer.print(
+                        "<polygon points=\"{d:.1},{d:.1} {d:.1},{d:.1} {d:.1},{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\" stroke=\"#{s}\" stroke-opacity=\"{d:.2}\" stroke-width=\"{d:.1}\"/>\n",
+                        .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], inst.radii[0], inst.radii[1], fill_hex, inst.fill_rgba[3], stroke_hex, inst.border_rgba[3], inst.border_width },
+                    );
+                } else {
+                    try writer.print(
+                        "<polygon points=\"{d:.1},{d:.1} {d:.1},{d:.1} {d:.1},{d:.1}\" fill=\"#{s}\" fill-opacity=\"{d:.2}\"/>\n",
+                        .{ inst.rect[0], inst.rect[1], inst.rect[2], inst.rect[3], inst.radii[0], inst.radii[1], fill_hex, inst.fill_rgba[3] },
+                    );
+                }
+            },
             .glyph => {
                 if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0 or inst.fill_rgba[3] <= 0.001) continue;
                 var gx = inst.rect[0];
