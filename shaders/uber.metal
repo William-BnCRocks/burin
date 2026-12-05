@@ -88,6 +88,16 @@ vertex VsOut vs_main(
         float shp = max(0.5f, inst.border_width * 0.5f) + 2.0f;
         min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - float2(shp, shp);
         max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + float2(shp, shp);
+        if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {
+            if (inst.clip_rect.z <= 0.0f || inst.clip_rect.w <= 0.0f) {
+                max_p = min_p;
+            } else {
+                float2 c0 = inst.clip_rect.xy;
+                float2 c1 = c0 + inst.clip_rect.zw;
+                min_p = max(min_p, c0);
+                max_p = max(min_p, min(max_p, c1));
+            }
+        }
     }
 
     float2 corner = float2(float((vid == 1u) || (vid == 3u)), float(vid >= 2u));

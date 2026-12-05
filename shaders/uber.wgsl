@@ -88,6 +88,16 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         let shp = max(0.5, inst.border_width * 0.5) + 2.0;
         min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - vec2<f32>(shp, shp);
         max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + vec2<f32>(shp, shp);
+        if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {
+            if (inst.clip_rect.z <= 0.0 || inst.clip_rect.w <= 0.0) {
+                max_p = min_p;
+            } else {
+                let c0 = inst.clip_rect.xy;
+                let c1 = c0 + inst.clip_rect.zw;
+                min_p = max(min_p, c0);
+                max_p = max(min_p, min(max_p, c1));
+            }
+        }
     }
 
     let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
