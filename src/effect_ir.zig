@@ -14,14 +14,12 @@ pub const OpKind = enum(u8) {
     offset_uv = 2,
     quantize_uv = 3,
     sdf_superellipse = 4,
-    sdf_triangle = 5,
-    box_blur = 6,
-    rim_specular = 7,
-    mix = 8,
-    camera_xform = 9,
-    gradient_stop = 10,
-    blend_multiply = 11,
-    grain = 12,
+    box_blur = 5,
+    rim_specular = 6,
+    mix = 7,
+    gradient_stop = 8,
+    blend_multiply = 9,
+    grain = 10,
 };
 
 pub const EffectOp = struct {
@@ -45,6 +43,22 @@ pub const EffectOp = struct {
     }
 };
 
+fn isFiniteRect(rect: [4]f32) bool {
+    for (rect) |v| {
+        if (!std.math.isFinite(v)) return false;
+    }
+    if (rect[2] < 0.0 or rect[3] < 0.0) return false;
+    if (!std.math.isFinite(rect[0] + rect[2]) or !std.math.isFinite(rect[1] + rect[3])) return false;
+    return true;
+}
+
+fn isFiniteColor(c: [4]f32) bool {
+    for (c) |v| {
+        if (!std.math.isFinite(v)) return false;
+    }
+    return true;
+}
+
 /// Pure-data bounded effect recipe anchored to a `z_order` barrier and screen region.
 pub const EffectRecipe = struct {
     ops: [MAX_EFFECT_OPS]EffectOp = @splat(.{}),
@@ -55,9 +69,9 @@ pub const EffectRecipe = struct {
     /// Corner radius (px) for masked glass/post-FX regions.
     corner_radius: f32 = 0.0,
 
-    pub fn push(self: *EffectRecipe, op: EffectOp) error{RecipeFull}!void {
+    pub fn push(self: *EffectRecipe, op: EffectOp) error{ RecipeFull, InvalidEffectOp }!void {
+        if (!op.isValid()) return error.InvalidEffectOp;
         if (self.len >= MAX_EFFECT_OPS) return error.RecipeFull;
-        assert(op.isValid());
         self.ops[self.len] = op;
         self.len += 1;
     }
@@ -70,10 +84,7 @@ pub const EffectRecipe = struct {
     pub fn isValid(self: *const EffectRecipe) bool {
         if (self.len > MAX_EFFECT_OPS) return false;
         if (!std.math.isFinite(self.corner_radius) or self.corner_radius < 0.0) return false;
-        for (self.region) |v| {
-            if (!std.math.isFinite(v)) return false;
-        }
-        if (self.region[2] < 0.0 or self.region[3] < 0.0) return false;
+        if (!isFiniteRect(self.region)) return false;
         for (self.ops[0..self.len]) |*op| {
             if (!op.isValid()) return false;
         }
@@ -89,16 +100,24 @@ pub const EffectRecipe = struct {
         chroma_px: f32,
         tint_rgba: [4]f32,
         rim_strength: f32,
-    ) EffectRecipe {
+    ) error{InvalidEffectRecipe}!EffectRecipe {
+        if (!isFiniteRect(region) or !isFiniteColor(tint_rgba)) return error.InvalidEffectRecipe;
+        if (!std.math.isFinite(corner_radius) or !std.math.isFinite(blur_px) or
+            !std.math.isFinite(refract_px) or !std.math.isFinite(chroma_px) or
+            !std.math.isFinite(rim_strength))
+        {
+            return error.InvalidEffectRecipe;
+        }
         var r: EffectRecipe = .{
             .region = region,
             .corner_radius = @max(0.0, corner_radius),
         };
-        r.push(.{ .kind = .sdf_superellipse, .p0 = @max(0.0, corner_radius), .p1 = 4.0 }) catch unreachable;
-        r.push(.{ .kind = .offset_uv, .p0 = refract_px, .p1 = chroma_px }) catch unreachable;
-        r.push(.{ .kind = .box_blur, .p0 = @max(0.0, blur_px) }) catch unreachable;
-        r.push(.{ .kind = .mix, .p0 = std.math.clamp(tint_rgba[3], 0.0, 1.0), .color = tint_rgba }) catch unreachable;
-        r.push(.{ .kind = .rim_specular, .p0 = std.math.clamp(rim_strength, 0.0, 1.0), .color = .{ 1.0, 1.0, 1.0, 1.0 } }) catch unreachable;
+        r.push(.{ .kind = .sdf_superellipse, .p0 = @max(0.0, corner_radius), .p1 = 4.0 }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .offset_uv, .p0 = refract_px, .p1 = chroma_px }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .box_blur, .p0 = @max(0.0, blur_px) }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .mix, .p0 = std.math.clamp(tint_rgba[3], 0.0, 1.0), .color = tint_rgba }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .rim_specular, .p0 = std.math.clamp(rim_strength, 0.0, 1.0), .color = .{ 1.0, 1.0, 1.0, 1.0 } }) catch return error.InvalidEffectRecipe;
+        if (!r.isValid()) return error.InvalidEffectRecipe;
         return r;
     }
 
@@ -109,25 +128,57 @@ pub const EffectRecipe = struct {
         shear_px: f32,
         chroma_px: f32,
         tint_rgba: [4]f32,
-    ) EffectRecipe {
+    ) error{InvalidEffectRecipe}!EffectRecipe {
+        if (!isFiniteRect(region) or !isFiniteColor(tint_rgba)) return error.InvalidEffectRecipe;
+        if (!std.math.isFinite(cell_px) or !std.math.isFinite(shear_px) or !std.math.isFinite(chroma_px)) {
+            return error.InvalidEffectRecipe;
+        }
         var r: EffectRecipe = .{
             .region = region,
             .corner_radius = 0.0,
         };
-        r.push(.{ .kind = .quantize_uv, .p0 = @max(1.0, cell_px), .p1 = shear_px }) catch unreachable;
-        r.push(.{ .kind = .sample_backdrop, .p0 = chroma_px }) catch unreachable;
-        r.push(.{ .kind = .mix, .p0 = std.math.clamp(tint_rgba[3], 0.0, 1.0), .color = tint_rgba }) catch unreachable;
-        r.push(.{ .kind = .grain, .p0 = 0.03 }) catch unreachable;
+        r.push(.{ .kind = .quantize_uv, .p0 = @max(1.0, cell_px), .p1 = shear_px }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .sample_backdrop, .p0 = chroma_px }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .mix, .p0 = std.math.clamp(tint_rgba[3], 0.0, 1.0), .color = tint_rgba }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .grain, .p0 = 0.03 }) catch return error.InvalidEffectRecipe;
+        if (!r.isValid()) return error.InvalidEffectRecipe;
         return r;
     }
 };
 
-/// Emits a standalone WGSL fragment function for `recipe`.
+/// Emits a WGSL fragment shader snippet (including backdrop sampling helpers and
+/// `eval_effect_recipe`) for `recipe`. Expects host bindings `backdrop_tex: texture_2d<f32>`
+/// and `backdrop_sampler: sampler` in the enclosing shader module.
 pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
+    if (!recipe.isValid()) return error.InvalidEffectRecipe;
     try writer.writeAll(
+        \\fn sample_backdrop_chroma(uv: vec2<f32>, vp: vec2<f32>, chroma: f32) -> vec4<f32> {
+        \\    let inv_vp = vec2<f32>(1.0) / max(vp, vec2<f32>(1.0));
+        \\    if (abs(chroma) > 0.01) {
+        \\        let sr = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp((uv - vec2<f32>(chroma, 0.0)) * inv_vp, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        \\        let sg = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(uv * inv_vp, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        \\        let sb = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp((uv + vec2<f32>(chroma, 0.0)) * inv_vp, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        \\        return vec4<f32>(sr.r, sg.g, sb.b, 1.0);
+        \\    }
+        \\    return textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(uv * inv_vp, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        \\}
+        \\
+        \\fn sample_backdrop_blur(uv: vec2<f32>, vp: vec2<f32>, radius: f32, chroma: f32) -> vec4<f32> {
+        \\    let r = max(1.0, radius);
+        \\    var acc = vec3<f32>(0.0);
+        \\    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        \\        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+        \\            let tap = uv + vec2<f32>(f32(dx) * r, f32(dy) * r);
+        \\            acc = acc + sample_backdrop_chroma(tap, vp, chroma).rgb;
+        \\        }
+        \\    }
+        \\    return vec4<f32>(acc / 9.0, 1.0);
+        \\}
+        \\
         \\fn eval_effect_recipe(px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>) -> vec4<f32> {
         \\    var uv = px;
         \\    var mask = 1.0;
+        \\    var chroma = 0.0;
         \\    var col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         \\    let half_sz = rect.zw * 0.5;
         \\    let center = rect.xy + half_sz;
@@ -142,19 +193,20 @@ pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
                 .{ op.p0, op.p0 },
             ),
             .offset_uv => try writer.print(
-                "    {{ let n = local / max(half_sz, vec2<f32>(1.0)); uv = uv + n * {d:.3}; }}\n",
-                .{op.p0},
+                "    {{ let n = local / max(half_sz, vec2<f32>(1.0)); uv = uv + n * {d:.3}; chroma = {d:.3}; }}\n",
+                .{ op.p0, op.p1 },
             ),
             .quantize_uv => try writer.print(
                 "    {{ let cell = {d:.3}; uv = floor(uv / cell) * cell + vec2<f32>(sin(floor(uv.y / cell)) * {d:.3}, 0.0); }}\n",
                 .{ op.p0, op.p1 },
             ),
-            .sample_backdrop => try writer.print(
-                "    col = sample_backdrop_chroma(uv, vp, {d:.3});\n",
-                .{op.p0},
-            ),
+            .sample_backdrop => if (op.p0 != 0.0) {
+                try writer.print("    col = sample_backdrop_chroma(uv, vp, {d:.3});\n", .{op.p0});
+            } else {
+                try writer.writeAll("    col = sample_backdrop_chroma(uv, vp, chroma);\n");
+            },
             .box_blur => try writer.print(
-                "    col = sample_backdrop_blur(uv, vp, {d:.3});\n",
+                "    col = sample_backdrop_blur(uv, vp, {d:.3}, chroma);\n",
                 .{op.p0},
             ),
             .mix => try writer.print(
@@ -177,18 +229,43 @@ pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
                 "    col = mix(col, vec4<f32>({d:.4}, {d:.4}, {d:.4}, 1.0), clamp((px.y - rect.y) / max(rect.w, 1.0), 0.0, 1.0));\n",
                 .{ op.color[0], op.color[1], op.color[2] },
             ),
-            .sdf_triangle, .camera_xform => {},
         }
     }
     try writer.writeAll("    return vec4<f32>(col.rgb, col.a * mask);\n}\n");
 }
 
-/// Emits a standalone Metal MSL fragment helper for `recipe`.
+/// Emits a Metal MSL fragment shader snippet (including backdrop sampling helpers and
+/// `eval_effect_recipe`) for `recipe`. The caller supplies `backdrop_tex` and `backdrop_sampler`.
 pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
+    if (!recipe.isValid()) return error.InvalidEffectRecipe;
     try writer.writeAll(
-        \\static inline float4 eval_effect_recipe(float2 px, float4 rect, float2 vp) {
+        \\static inline float4 sample_backdrop_chroma(texture2d<float> backdrop_tex, sampler backdrop_sampler, float2 uv, float2 vp, float chroma) {
+        \\    float2 inv_vp = float2(1.0f) / max(vp, float2(1.0f));
+        \\    if (abs(chroma) > 0.01f) {
+        \\        float4 sr = backdrop_tex.sample(backdrop_sampler, clamp((uv - float2(chroma, 0.0f)) * inv_vp, float2(0.0f), float2(1.0f)));
+        \\        float4 sg = backdrop_tex.sample(backdrop_sampler, clamp(uv * inv_vp, float2(0.0f), float2(1.0f)));
+        \\        float4 sb = backdrop_tex.sample(backdrop_sampler, clamp((uv + float2(chroma, 0.0f)) * inv_vp, float2(0.0f), float2(1.0f)));
+        \\        return float4(sr.r, sg.g, sb.b, 1.0f);
+        \\    }
+        \\    return backdrop_tex.sample(backdrop_sampler, clamp(uv * inv_vp, float2(0.0f), float2(1.0f)));
+        \\}
+        \\
+        \\static inline float4 sample_backdrop_blur(texture2d<float> backdrop_tex, sampler backdrop_sampler, float2 uv, float2 vp, float radius, float chroma) {
+        \\    float r = max(1.0f, radius);
+        \\    float3 acc = float3(0.0f);
+        \\    for (int dy = -1; dy <= 1; ++dy) {
+        \\        for (int dx = -1; dx <= 1; ++dx) {
+        \\            float2 tap = uv + float2(float(dx) * r, float(dy) * r);
+        \\            acc += sample_backdrop_chroma(backdrop_tex, backdrop_sampler, tap, vp, chroma).rgb;
+        \\        }
+        \\    }
+        \\    return float4(acc / 9.0f, 1.0f);
+        \\}
+        \\
+        \\static inline float4 eval_effect_recipe(texture2d<float> backdrop_tex, sampler backdrop_sampler, float2 px, float4 rect, float2 vp) {
         \\    float2 uv = px;
         \\    float mask = 1.0f;
+        \\    float chroma = 0.0f;
         \\    float4 col = float4(0.0f);
         \\    float2 half_sz = rect.zw * 0.5f;
         \\    float2 local = px - (rect.xy + half_sz);
@@ -202,15 +279,22 @@ pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
                 .{ op.p0, op.p0 },
             ),
             .offset_uv => try writer.print(
-                "    {{ float2 n = local / max(half_sz, float2(1.0f)); uv += n * {d:.3}f; }}\n",
-                .{op.p0},
+                "    {{ float2 n = local / max(half_sz, float2(1.0f)); uv += n * {d:.3}f; chroma = {d:.3}f; }}\n",
+                .{ op.p0, op.p1 },
             ),
             .quantize_uv => try writer.print(
                 "    {{ float cell = {d:.3}f; uv = floor(uv / cell) * cell + float2(sin(floor(uv.y / cell)) * {d:.3}f, 0.0f); }}\n",
                 .{ op.p0, op.p1 },
             ),
-            .sample_backdrop => try writer.print("    col = sample_backdrop_chroma(uv, vp, {d:.3}f);\n", .{op.p0}),
-            .box_blur => try writer.print("    col = sample_backdrop_blur(uv, vp, {d:.3}f);\n", .{op.p0}),
+            .sample_backdrop => if (op.p0 != 0.0) {
+                try writer.print("    col = sample_backdrop_chroma(backdrop_tex, backdrop_sampler, uv, vp, {d:.3}f);\n", .{op.p0});
+            } else {
+                try writer.writeAll("    col = sample_backdrop_chroma(backdrop_tex, backdrop_sampler, uv, vp, chroma);\n");
+            },
+            .box_blur => try writer.print(
+                "    col = sample_backdrop_blur(backdrop_tex, backdrop_sampler, uv, vp, {d:.3}f, chroma);\n",
+                .{op.p0},
+            ),
             .mix => try writer.print(
                 "    col = mix(col, float4({d:.4}f, {d:.4}f, {d:.4}f, 1.0f), {d:.4}f);\n",
                 .{ op.color[0], op.color[1], op.color[2], op.p0 },
@@ -231,18 +315,43 @@ pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
                 "    col = mix(col, float4({d:.4}f, {d:.4}f, {d:.4}f, 1.0f), clamp((px.y - rect.y) / max(rect.w, 1.0f), 0.0f, 1.0f));\n",
                 .{ op.color[0], op.color[1], op.color[2] },
             ),
-            .sdf_triangle, .camera_xform => {},
         }
     }
     try writer.writeAll("    return float4(col.rgb, col.a * mask);\n}\n");
 }
 
-/// Emits a standalone WebGL2 GLSL ES 3.00 fragment helper for `recipe`.
+/// Emits a WebGL2 GLSL ES 3.00 fragment shader snippet (including backdrop sampling helpers and
+/// `evalEffectRecipe`) for `recipe`. The caller supplies `sampler2D backdrop_tex`.
 pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
+    if (!recipe.isValid()) return error.InvalidEffectRecipe;
     try writer.writeAll(
-        \\vec4 evalEffectRecipe(vec2 px, vec4 rect, vec2 vp) {
+        \\vec4 sampleBackdropChroma(sampler2D backdrop_tex, vec2 uv, vec2 vp, float chroma) {
+        \\    vec2 inv_vp = vec2(1.0) / max(vp, vec2(1.0));
+        \\    if (abs(chroma) > 0.01) {
+        \\        vec4 sr = texture(backdrop_tex, clamp((uv - vec2(chroma, 0.0)) * inv_vp, vec2(0.0), vec2(1.0)));
+        \\        vec4 sg = texture(backdrop_tex, clamp(uv * inv_vp, vec2(0.0), vec2(1.0)));
+        \\        vec4 sb = texture(backdrop_tex, clamp((uv + vec2(chroma, 0.0)) * inv_vp, vec2(0.0), vec2(1.0)));
+        \\        return vec4(sr.r, sg.g, sb.b, 1.0);
+        \\    }
+        \\    return texture(backdrop_tex, clamp(uv * inv_vp, vec2(0.0), vec2(1.0)));
+        \\}
+        \\
+        \\vec4 sampleBackdropBlur(sampler2D backdrop_tex, vec2 uv, vec2 vp, float radius, float chroma) {
+        \\    float r = max(1.0, radius);
+        \\    vec3 acc = vec3(0.0);
+        \\    for (int dy = -1; dy <= 1; ++dy) {
+        \\        for (int dx = -1; dx <= 1; ++dx) {
+        \\            vec2 tap = uv + vec2(float(dx) * r, float(dy) * r);
+        \\            acc += sampleBackdropChroma(backdrop_tex, tap, vp, chroma).rgb;
+        \\        }
+        \\    }
+        \\    return vec4(acc / 9.0, 1.0);
+        \\}
+        \\
+        \\vec4 evalEffectRecipe(sampler2D backdrop_tex, vec2 px, vec4 rect, vec2 vp) {
         \\    vec2 uv = px;
         \\    float mask = 1.0;
+        \\    float chroma = 0.0;
         \\    vec4 col = vec4(0.0);
         \\    vec2 half_sz = rect.zw * 0.5;
         \\    vec2 local = px - (rect.xy + half_sz);
@@ -256,15 +365,22 @@ pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
                 .{ op.p0, op.p0 },
             ),
             .offset_uv => try writer.print(
-                "    {{ vec2 n = local / max(half_sz, vec2(1.0)); uv += n * {d:.3}; }}\n",
-                .{op.p0},
+                "    {{ vec2 n = local / max(half_sz, vec2(1.0)); uv += n * {d:.3}; chroma = {d:.3}; }}\n",
+                .{ op.p0, op.p1 },
             ),
             .quantize_uv => try writer.print(
                 "    {{ float cell = {d:.3}; uv = floor(uv / cell) * cell + vec2(sin(floor(uv.y / cell)) * {d:.3}, 0.0); }}\n",
                 .{ op.p0, op.p1 },
             ),
-            .sample_backdrop => try writer.print("    col = sampleBackdropChroma(uv, vp, {d:.3});\n", .{op.p0}),
-            .box_blur => try writer.print("    col = sampleBackdropBlur(uv, vp, {d:.3});\n", .{op.p0}),
+            .sample_backdrop => if (op.p0 != 0.0) {
+                try writer.print("    col = sampleBackdropChroma(backdrop_tex, uv, vp, {d:.3});\n", .{op.p0});
+            } else {
+                try writer.writeAll("    col = sampleBackdropChroma(backdrop_tex, uv, vp, chroma);\n");
+            },
+            .box_blur => try writer.print(
+                "    col = sampleBackdropBlur(backdrop_tex, uv, vp, {d:.3}, chroma);\n",
+                .{op.p0},
+            ),
             .mix => try writer.print(
                 "    col = mix(col, vec4({d:.4}, {d:.4}, {d:.4}, 1.0), {d:.4});\n",
                 .{ op.color[0], op.color[1], op.color[2], op.p0 },
@@ -285,7 +401,6 @@ pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
                 "    col = mix(col, vec4({d:.4}, {d:.4}, {d:.4}, 1.0), clamp((px.y - rect.y) / max(rect.w, 1.0), 0.0, 1.0));\n",
                 .{ op.color[0], op.color[1], op.color[2] },
             ),
-            .sdf_triangle, .camera_xform => {},
         }
     }
     try writer.writeAll("    return vec4(col.rgb, col.a * mask);\n}\n");
@@ -436,7 +551,6 @@ pub fn evalRegion(
                         col[1] = col[1] * (1.0 - gt) + op.color[1] * gt;
                         col[2] = col[2] * (1.0 - gt) + op.color[2] * gt;
                     },
-                    .sdf_triangle, .camera_xform => {},
                 }
             }
 
@@ -456,23 +570,47 @@ pub fn evalRegion(
     }
 }
 
-test "EffectRecipe emits WGSL/Metal/WebGL2 and evaluates 160x96 refraction + post-FX deterministically" {
+test "EffectRecipe emits WGSL/Metal/WebGL2 with helpers and chroma dispersion and evaluates deterministically" {
     const gpa = std.testing.allocator;
-    const glass = EffectRecipe.backdropBlurRefract(.{ 16, 16, 128, 64 }, 14.0, 2.5, 4.0, 1.5, .{ 0.85, 0.92, 1.0, 0.18 }, 0.28);
-    const fx = EffectRecipe.pixelateChromaFx(.{ 0, 0, 160, 96 }, 4.0, 2.0, 2.0, .{ 0.2, 0.8, 1.0, 0.08 });
+    const glass = try EffectRecipe.backdropBlurRefract(.{ 16, 16, 128, 64 }, 14.0, 2.5, 4.0, 1.5, .{ 0.85, 0.92, 1.0, 0.18 }, 0.28);
+    const glass_no_chroma = try EffectRecipe.backdropBlurRefract(.{ 16, 16, 128, 64 }, 14.0, 2.5, 4.0, 0.0, .{ 0.85, 0.92, 1.0, 0.18 }, 0.28);
+    const fx = try EffectRecipe.pixelateChromaFx(.{ 0, 0, 160, 96 }, 4.0, 2.0, 2.0, .{ 0.2, 0.8, 1.0, 0.08 });
 
-    var buf: [4096]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try emitWgsl(&glass, &w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "sample_backdrop_blur") != null);
+    var buf_a: [4096]u8 = undefined;
+    var buf_b: [4096]u8 = undefined;
 
-    w = std.Io.Writer.fixed(&buf);
-    try emitMetal(&fx, &w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "sample_backdrop_chroma") != null);
+    var w_a = std.Io.Writer.fixed(&buf_a);
+    try emitWgsl(&glass, &w_a);
+    var w_b = std.Io.Writer.fixed(&buf_b);
+    try emitWgsl(&glass_no_chroma, &w_b);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "fn sample_backdrop_chroma(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "fn sample_backdrop_blur(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "chroma = 1.500;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "sample_backdrop_blur(uv, vp, 2.500, chroma)") != null);
+    try std.testing.expect(!std.mem.eql(u8, w_a.buffered(), w_b.buffered()));
 
-    w = std.Io.Writer.fixed(&buf);
-    try emitWebGl2(&glass, &w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "evalEffectRecipe") != null);
+    w_a = std.Io.Writer.fixed(&buf_a);
+    try emitMetal(&glass, &w_a);
+    w_b = std.Io.Writer.fixed(&buf_b);
+    try emitMetal(&glass_no_chroma, &w_b);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "static inline float4 sample_backdrop_chroma(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "static inline float4 sample_backdrop_blur(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "chroma = 1.500f;") != null);
+    try std.testing.expect(!std.mem.eql(u8, w_a.buffered(), w_b.buffered()));
+
+    w_a = std.Io.Writer.fixed(&buf_a);
+    try emitMetal(&fx, &w_a);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "sample_backdrop_chroma(") != null);
+
+    w_a = std.Io.Writer.fixed(&buf_a);
+    try emitWebGl2(&glass, &w_a);
+    w_b = std.Io.Writer.fixed(&buf_b);
+    try emitWebGl2(&glass_no_chroma, &w_b);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "vec4 sampleBackdropChroma(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "vec4 sampleBackdropBlur(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "evalEffectRecipe(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w_a.buffered(), "chroma = 1.500;") != null);
+    try std.testing.expect(!std.mem.eql(u8, w_a.buffered(), w_b.buffered()));
 
     const w_px: u32 = 160;
     const h_px: u32 = 96;
@@ -513,8 +651,16 @@ test "EffectRecipe emits WGSL/Metal/WebGL2 and evaluates 160x96 refraction + pos
     try std.testing.expect(fb_a.hash64() != bg_fb.hash64());
 }
 
-test "EffectRecipe enforces MAX_EFFECT_OPS bound and ignores empty or non-finite regions" {
+test "EffectRecipe rejects non-finite inputs, enforces MAX_EFFECT_OPS, and refuses invalid shader emission" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+
     var recipe: EffectRecipe = .{ .region = .{ 0, 0, 16, 16 } };
+    try std.testing.expectError(error.InvalidEffectOp, recipe.push(.{ .kind = .offset_uv, .p0 = nan }));
+    try std.testing.expectError(error.InvalidEffectOp, recipe.push(.{ .kind = .box_blur, .p0 = inf }));
+    try std.testing.expectError(error.InvalidEffectOp, recipe.push(.{ .kind = .mix, .color = .{ 1, nan, 0, 1 } }));
+    try std.testing.expectEqual(@as(u8, 0), recipe.len);
+
     var i: usize = 0;
     while (i < MAX_EFFECT_OPS) : (i += 1) {
         try recipe.push(.{ .kind = .nop });
@@ -522,18 +668,46 @@ test "EffectRecipe enforces MAX_EFFECT_OPS bound and ignores empty or non-finite
     try std.testing.expectError(error.RecipeFull, recipe.push(.{ .kind = .nop }));
     try std.testing.expectEqual(@as(u8, MAX_EFFECT_OPS), recipe.len);
 
+    try std.testing.expectError(
+        error.InvalidEffectRecipe,
+        EffectRecipe.backdropBlurRefract(.{ 0, 0, 16, 16 }, 4.0, inf, 2.0, 1.0, .{ 1, 1, 1, 0.2 }, 0.2),
+    );
+    try std.testing.expectError(
+        error.InvalidEffectRecipe,
+        EffectRecipe.backdropBlurRefract(.{ 0, 0, 16, 16 }, 4.0, 2.0, nan, 1.0, .{ 1, 1, 1, 0.2 }, 0.2),
+    );
+    try std.testing.expectError(
+        error.InvalidEffectRecipe,
+        EffectRecipe.pixelateChromaFx(.{ nan, 0, 8, 8 }, 2.0, 0.0, 1.0, .{ 1, 0, 0, 0.5 }),
+    );
+    try std.testing.expectError(
+        error.InvalidEffectRecipe,
+        EffectRecipe.pixelateChromaFx(.{ 0, 0, 8, 8 }, 2.0, inf, 1.0, .{ 1, 0, 0, 0.5 }),
+    );
+
+    // Manually constructed invalid recipes must be rejected by all emitters and ignored by evalCpu.
+    var bad_recipe: EffectRecipe = .{ .region = .{ nan, 0, 8, 8 }, .len = 1 };
+    bad_recipe.ops[0] = .{ .kind = .box_blur, .p0 = nan };
+    try std.testing.expect(!bad_recipe.isValid());
+
+    var buf: [2048]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidEffectRecipe, emitWgsl(&bad_recipe, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidEffectRecipe, emitMetal(&bad_recipe, &w));
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expectError(error.InvalidEffectRecipe, emitWebGl2(&bad_recipe, &w));
+
     var bg_pix: [8 * 8 * 4]u8 = @splat(128);
     var out_pix: [8 * 8 * 4]u8 = @splat(128);
     const bg_fb = cpu_raster.Framebuffer.init(8, 8, &bg_pix);
     var out_fb = cpu_raster.Framebuffer.init(8, 8, &out_pix);
     const before_hash = out_fb.hash64();
 
-    var bad_recipe = EffectRecipe.pixelateChromaFx(.{ std.math.nan(f32), 0, 8, 8 }, 2.0, 0.0, 1.0, .{ 1, 0, 0, 0.5 });
-    try std.testing.expect(!bad_recipe.isValid());
     evalCpu(&bad_recipe, &bg_fb, &out_fb);
     try std.testing.expectEqual(before_hash, out_fb.hash64());
 
-    var empty_recipe = EffectRecipe.pixelateChromaFx(.{ 0, 0, 0, 8 }, 2.0, 0.0, 1.0, .{ 1, 0, 0, 0.5 });
+    const empty_recipe = try EffectRecipe.pixelateChromaFx(.{ 0, 0, 0, 8 }, 2.0, 0.0, 1.0, .{ 1, 0, 0, 0.5 });
     evalCpu(&empty_recipe, &bg_fb, &out_fb);
     try std.testing.expectEqual(before_hash, out_fb.hash64());
 }

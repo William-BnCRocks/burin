@@ -5,9 +5,10 @@
 //! post-FX (`pixelateChromaFx`) scheduled through `burin.gpu.FrameUpload.effects`.
 //! Verifies WGSL/Metal/WebGL2 shader emission, deterministic frame hash parity across
 //! independent runs, z-order foreground preservation, and `< 50 ms` CPU oracle execution
-//! on a 160x96 frame.
+//! on a 160x96 frame in optimized builds.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const burin = @import("burin");
 
 const VIEW_W: u32 = 160;
@@ -59,7 +60,7 @@ fn populateScene(
     try upload.pushInstances(bg_insts[0..n]);
 
     // z_order = 20: Capture live scene backdrop and apply optical refractive frosted glass lens.
-    const glass = burin.effect_ir.EffectRecipe.backdropBlurRefract(
+    const glass = try burin.effect_ir.EffectRecipe.backdropBlurRefract(
         .{ 20.0, 14.0, 120.0, 68.0 },
         14.0,
         2.5,
@@ -72,7 +73,7 @@ fn populateScene(
     try upload.pushEffectRecipe(20, glass);
 
     // z_order = 40: Optional region-scoped mosaic pixelation + scanline shear + RGB chroma post-FX.
-    const fx = burin.effect_ir.EffectRecipe.pixelateChromaFx(
+    const fx = try burin.effect_ir.EffectRecipe.pixelateChromaFx(
         .{ 96.0, 8.0, 56.0, 80.0 },
         4.0,
         2.0,
@@ -95,15 +96,17 @@ fn verifyShaderEmitters(
 
     var w = std.Io.Writer.fixed(&buf);
     try burin.effect_ir.emitWgsl(glass, &w);
-    if (std.mem.indexOf(u8, w.buffered(), "sample_backdrop_blur") == null) return error.MissingWgslBlur;
+    if (std.mem.indexOf(u8, w.buffered(), "fn sample_backdrop_blur(") == null) return error.MissingWgslBlur;
+    if (std.mem.indexOf(u8, w.buffered(), "chroma = 1.500;") == null) return error.MissingWgslChroma;
 
     w = std.Io.Writer.fixed(&buf);
     try burin.effect_ir.emitMetal(fx, &w);
-    if (std.mem.indexOf(u8, w.buffered(), "sample_backdrop_chroma") == null) return error.MissingMetalChroma;
+    if (std.mem.indexOf(u8, w.buffered(), "static inline float4 sample_backdrop_chroma(") == null) return error.MissingMetalChroma;
 
     w = std.Io.Writer.fixed(&buf);
     try burin.effect_ir.emitWebGl2(glass, &w);
-    if (std.mem.indexOf(u8, w.buffered(), "evalEffectRecipe") == null) return error.MissingWebGl2Entry;
+    if (std.mem.indexOf(u8, w.buffered(), "vec4 sampleBackdropBlur(") == null) return error.MissingWebGl2Blur;
+    if (std.mem.indexOf(u8, w.buffered(), "evalEffectRecipe(") == null) return error.MissingWebGl2Entry;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -140,7 +143,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (hash_a != hash_b) return error.NonDeterministicEffectPass;
     if (hash_a == glass_only_hash) return error.PostFxHadNoEffect;
-    if (elapsed_ns >= MAX_ORACLE_BUDGET_NS) return error.OracleBudgetExceeded;
+    if (builtin.mode != .debug and elapsed_ns >= MAX_ORACLE_BUDGET_NS) return error.OracleBudgetExceeded;
 
     // Verify dynamic content motion produces a distinct refracted frame hash.
     _ = try populateScene(upload, 2, true);
