@@ -68,6 +68,9 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-raster";
         }
+        if (std.mem.eql(u8, name, "effect_ir.zig")) {
+            return "zig build test-effect-ir";
+        }
         if (std.mem.eql(u8, name, "atlas.zig") or
             std.mem.eql(u8, name, "ttf.zig") or
             std.mem.eql(u8, name, "vector_font.zig") or
@@ -714,6 +717,7 @@ test "checkSourceBoundaries flags forbidden OS and transport imports outside bou
 
 test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     try std.testing.expectEqualStrings("zig build test-etch", mapPathToTarget("src/etch.zig").?);
+    try std.testing.expectEqualStrings("zig build test-effect-ir", mapPathToTarget("src/effect_ir.zig").?);
     try std.testing.expectEqualStrings("zig build test-wasm", mapPathToTarget("src/apps_classic.zig").?);
     try std.testing.expectEqualStrings("zig build bench", mapPathToTarget("src/bench.zig").?);
     try std.testing.expectEqualStrings("zig build test-web", mapPathToTarget("hosts/web/burin_dom.mjs").?);
