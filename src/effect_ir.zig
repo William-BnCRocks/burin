@@ -189,7 +189,7 @@ pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
         switch (op.kind) {
             .nop => {},
             .sdf_superellipse => try writer.print(
-                "    {{ let d = length(max(abs(local) - (half_sz - vec2<f32>({d:.3})), vec2<f32>(0.0))) - {d:.3}; mask = clamp(0.5 - d, 0.0, 1.0); }}\n",
+                "    {{ let q = abs(local) - (half_sz - vec2<f32>({d:.3})); let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - {d:.3}; mask = clamp(0.5 - d, 0.0, 1.0); }}\n",
                 .{ op.p0, op.p0 },
             ),
             .offset_uv => try writer.print(
@@ -275,7 +275,7 @@ pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
         switch (op.kind) {
             .nop => {},
             .sdf_superellipse => try writer.print(
-                "    {{ float d = length(max(abs(local) - (half_sz - float2({d:.3}f)), float2(0.0f))) - {d:.3}f; mask = clamp(0.5f - d, 0.0f, 1.0f); }}\n",
+                "    {{ float2 q = abs(local) - (half_sz - float2({d:.3}f)); float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - {d:.3}f; mask = clamp(0.5f - d, 0.0f, 1.0f); }}\n",
                 .{ op.p0, op.p0 },
             ),
             .offset_uv => try writer.print(
@@ -361,7 +361,7 @@ pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
         switch (op.kind) {
             .nop => {},
             .sdf_superellipse => try writer.print(
-                "    {{ float d = length(max(abs(local) - (half_sz - vec2({d:.3})), vec2(0.0))) - {d:.3}; mask = clamp(0.5 - d, 0.0, 1.0); }}\n",
+                "    {{ vec2 q = abs(local) - (half_sz - vec2({d:.3})); float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - {d:.3}; mask = clamp(0.5 - d, 0.0, 1.0); }}\n",
                 .{ op.p0, op.p0 },
             ),
             .offset_uv => try writer.print(
@@ -420,7 +420,17 @@ fn sampleNearest(fb: *const cpu_raster.Framebuffer, fx: f32, fy: f32) [4]f32 {
     };
 }
 
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
+
 /// Deterministic CPU reference evaluator for `EffectRecipe` over a captured backdrop snapshot.
+/// `backdrop` and `out_fb` must not share overlapping pixel storage.
 pub fn evalCpu(
     recipe: *const EffectRecipe,
     backdrop: *const cpu_raster.Framebuffer,
@@ -430,12 +440,14 @@ pub fn evalCpu(
 }
 
 /// Evaluates `recipe` over its bounded screen `region` against `backdrop`, compositing into `out_fb`.
+/// `backdrop` and `out_fb` must not share overlapping pixel storage.
 pub fn evalRegion(
     recipe: *const EffectRecipe,
     backdrop: *const cpu_raster.Framebuffer,
     out_fb: *cpu_raster.Framebuffer,
 ) void {
     assert(backdrop.width == out_fb.width and backdrop.height == out_fb.height);
+    assert(!slicesOverlap(backdrop.pixels, out_fb.pixels));
     if (backdrop.width == 0 or backdrop.height == 0) return;
     if (!recipe.isValid()) return;
     if (recipe.len == 0 or recipe.region[2] <= 0.0 or recipe.region[3] <= 0.0) return;
@@ -446,8 +458,10 @@ pub fn evalRegion(
     const ry1: u32 = @intFromFloat(std.math.clamp(@ceil(recipe.region[1] + recipe.region[3]), 0.0, @as(f32, @floatFromInt(backdrop.height))));
     if (rx0 >= rx1 or ry0 >= ry1) return;
 
-    const half_w = @max(1.0, recipe.region[2] * 0.5);
-    const half_h = @max(1.0, recipe.region[3] * 0.5);
+    const half_w = recipe.region[2] * 0.5;
+    const half_h = recipe.region[3] * 0.5;
+    const safe_half_w = @max(half_w, 1.0);
+    const safe_half_h = @max(half_h, 1.0);
     const cx = recipe.region[0] + half_w;
     const cy = recipe.region[1] + half_h;
 
@@ -465,21 +479,23 @@ pub fn evalRegion(
             var uv_y = sy;
             var mask: f32 = 1.0;
             var chroma: f32 = 0.0;
-            var col: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 };
+            var col: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 };
 
             for (recipe.slice()) |op| {
                 switch (op.kind) {
                     .nop => {},
                     .sdf_superellipse => {
                         const rad = op.p0;
-                        const qx = @max(@abs(lx) - (half_w - rad), 0.0);
-                        const qy = @max(@abs(ly) - (half_h - rad), 0.0);
-                        const d = @sqrt(qx * qx + qy * qy) - rad;
+                        const qx = @abs(lx) - (half_w - rad);
+                        const qy = @abs(ly) - (half_h - rad);
+                        const ox = @max(qx, 0.0);
+                        const oy = @max(qy, 0.0);
+                        const d = @sqrt(ox * ox + oy * oy) + @min(@max(qx, qy), 0.0) - rad;
                         mask = std.math.clamp(0.5 - d, 0.0, 1.0);
                     },
                     .offset_uv => {
-                        uv_x += (lx / half_w) * op.p0;
-                        uv_y += (ly / half_h) * op.p0;
+                        uv_x += (lx / safe_half_w) * op.p0;
+                        uv_y += (ly / safe_half_h) * op.p0;
                         chroma = op.p1;
                     },
                     .quantize_uv => {
@@ -522,10 +538,11 @@ pub fn evalRegion(
                         col[0] = col[0] * (1.0 - a) + op.color[0] * a;
                         col[1] = col[1] * (1.0 - a) + op.color[1] * a;
                         col[2] = col[2] * (1.0 - a) + op.color[2] * a;
+                        col[3] = col[3] * (1.0 - a) + a;
                     },
                     .rim_specular => {
-                        const nx = lx / half_w;
-                        const ny = ly / half_h;
+                        const nx = lx / safe_half_w;
+                        const ny = ly / safe_half_h;
                         const dist = @sqrt(nx * nx + ny * ny);
                         const t = std.math.clamp((dist - 0.7) / 0.3, 0.0, 1.0);
                         const rim = t * t * (3.0 - 2.0 * t) * op.p0;
@@ -550,22 +567,26 @@ pub fn evalRegion(
                         col[0] = col[0] * (1.0 - gt) + op.color[0] * gt;
                         col[1] = col[1] * (1.0 - gt) + op.color[1] * gt;
                         col[2] = col[2] * (1.0 - gt) + op.color[2] * gt;
+                        col[3] = col[3] * (1.0 - gt) + gt;
                     },
                 }
             }
 
-            if (mask <= 0.001) continue;
+            const eff_a = std.math.clamp(col[3] * mask, 0.0, 1.0);
+            if (eff_a <= 0.001) continue;
             const off = row_off + @as(usize, px) * 4;
             const dst_r = @as(f32, @floatFromInt(out_fb.pixels[off])) / 255.0;
             const dst_g = @as(f32, @floatFromInt(out_fb.pixels[off + 1])) / 255.0;
             const dst_b = @as(f32, @floatFromInt(out_fb.pixels[off + 2])) / 255.0;
-            const out_r = col[0] * mask + dst_r * (1.0 - mask);
-            const out_g = col[1] * mask + dst_g * (1.0 - mask);
-            const out_b = col[2] * mask + dst_b * (1.0 - mask);
+            const dst_a = @as(f32, @floatFromInt(out_fb.pixels[off + 3])) / 255.0;
+            const out_r = col[0] * eff_a + dst_r * (1.0 - eff_a);
+            const out_g = col[1] * eff_a + dst_g * (1.0 - eff_a);
+            const out_b = col[2] * eff_a + dst_b * (1.0 - eff_a);
+            const out_a = eff_a + dst_a * (1.0 - eff_a);
             out_fb.pixels[off] = @intFromFloat(std.math.clamp(@round(out_r * 255.0), 0.0, 255.0));
             out_fb.pixels[off + 1] = @intFromFloat(std.math.clamp(@round(out_g * 255.0), 0.0, 255.0));
             out_fb.pixels[off + 2] = @intFromFloat(std.math.clamp(@round(out_b * 255.0), 0.0, 255.0));
-            out_fb.pixels[off + 3] = 255;
+            out_fb.pixels[off + 3] = @intFromFloat(std.math.clamp(@round(out_a * 255.0), 0.0, 255.0));
         }
     }
 }
@@ -753,4 +774,78 @@ test "Shader emitters clamp hand-authored quantize_uv cell and mix weights to ma
     try std.testing.expect(std.mem.indexOf(u8, webgl2, "vec4(0.1000, 0.2000, 0.3000, 1.0), 0.0000);") != null);
     try std.testing.expect(std.mem.indexOf(u8, webgl2, "1.5000") == null);
     try std.testing.expect(std.mem.indexOf(u8, webgl2, "-0.2500") == null);
+}
+
+test "evalCpu matches shader center on sub-2px regions, honors sampled alpha and nop, and gives full radius-0 SDF coverage" {
+    // 1. Sub-2px region (1x1 at (10, 10)) with offset_uv must sample (10, 10) with zero center shift.
+    var bg_pix: [16 * 16 * 4]u8 = @splat(0);
+    var out_pix: [16 * 16 * 4]u8 = @splat(0);
+    // Paint (8, 8) red and (10, 10) blue in backdrop.
+    const off_8_8: usize = (8 * 16 + 8) * 4;
+    bg_pix[off_8_8 + 0] = 255;
+    bg_pix[off_8_8 + 3] = 255;
+    const off_10_10: usize = (10 * 16 + 10) * 4;
+    bg_pix[off_10_10 + 2] = 255;
+    bg_pix[off_10_10 + 3] = 255;
+
+    const bg_fb = cpu_raster.Framebuffer.init(16, 16, &bg_pix);
+    var out_fb = cpu_raster.Framebuffer.init(16, 16, &out_pix);
+
+    var sub2_recipe: EffectRecipe = .{ .region = .{ 10, 10, 1, 1 } };
+    try sub2_recipe.push(.{ .kind = .offset_uv, .p0 = 4.0, .p1 = 0.0 });
+    try sub2_recipe.push(.{ .kind = .sample_backdrop });
+    evalCpu(&sub2_recipe, &bg_fb, &out_fb);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_10_10 + 0]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_10_10 + 1]);
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_10_10 + 2]);
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_10_10 + 3]);
+
+    // 2. Transparent backdrop texel sampled without chroma must not overwrite opaque green destination.
+    // Paint destination green at (4, 4); backdrop at (4, 4) is (0, 0, 0, 0).
+    const off_4_4: usize = (4 * 16 + 4) * 4;
+    out_pix[off_4_4 + 0] = 0;
+    out_pix[off_4_4 + 1] = 255;
+    out_pix[off_4_4 + 2] = 0;
+    out_pix[off_4_4 + 3] = 255;
+
+    var sample_only: EffectRecipe = .{ .region = .{ 4, 4, 2, 2 } };
+    try sample_only.push(.{ .kind = .sample_backdrop });
+    evalCpu(&sample_only, &bg_fb, &out_fb);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_4_4 + 0]);
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_4_4 + 1]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_4_4 + 2]);
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_4_4 + 3]);
+
+    // 3. `.nop`-only recipe leaves destination untouched.
+    var nop_recipe: EffectRecipe = .{ .region = .{ 4, 4, 2, 2 } };
+    try nop_recipe.push(.{ .kind = .nop });
+    evalCpu(&nop_recipe, &bg_fb, &out_fb);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_4_4 + 0]);
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_4_4 + 1]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_4_4 + 2]);
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_4_4 + 3]);
+
+    // 4. `sdf_superellipse` with radius 0 gives full 1.0 interior coverage (not 0.5),
+    // and `.mix` without a backdrop sample still produces opaque tinted color.
+    var sharp_mix: EffectRecipe = .{ .region = .{ 0, 0, 12, 12 } };
+    try sharp_mix.push(.{ .kind = .sdf_superellipse, .p0 = 0.0, .p1 = 4.0 });
+    try sharp_mix.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ 1.0, 0.0, 0.0, 1.0 } });
+    evalCpu(&sharp_mix, &bg_fb, &out_fb);
+    const off_6_6: usize = (6 * 16 + 6) * 4;
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_6_6 + 0]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_6_6 + 1]);
+    try std.testing.expectEqual(@as(u8, 0), out_pix[off_6_6 + 2]);
+    try std.testing.expectEqual(@as(u8, 255), out_pix[off_6_6 + 3]);
+
+    // Verify all three shader emitters include the signed interior distance term.
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try emitWgsl(&sharp_mix, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "+ min(max(q.x, q.y), 0.0)") != null);
+    w = std.Io.Writer.fixed(&buf);
+    try emitMetal(&sharp_mix, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "+ min(max(q.x, q.y), 0.0f)") != null);
+    w = std.Io.Writer.fixed(&buf);
+    try emitWebGl2(&sharp_mix, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "+ min(max(q.x, q.y), 0.0)") != null);
 }

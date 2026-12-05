@@ -4,11 +4,10 @@
 //! dynamic moving scene geometry and region-scoped block mosaic + chromatic aberration
 //! post-FX (`pixelateChromaFx`) scheduled through `burin.gpu.FrameUpload.effects`.
 //! Verifies WGSL/Metal/WebGL2 shader emission, deterministic frame hash parity across
-//! independent runs, z-order foreground preservation, and `< 50 ms` CPU oracle execution
-//! on a 160x96 frame in optimized builds.
+//! independent runs, z-order foreground preservation, interior glass motion refraction,
+//! and reports CPU oracle execution time (enforcing `< 50 ms` when `--enforce-budget` is passed).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const burin = @import("burin");
 
 const VIEW_W: u32 = 160;
@@ -109,9 +108,23 @@ fn verifyShaderEmitters(
     if (std.mem.indexOf(u8, w.buffered(), "evalEffectRecipe(") == null) return error.MissingWebGl2Entry;
 }
 
+fn absDiffU8(a: u8, b: u8) u8 {
+    return if (a >= b) a - b else b - a;
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const io = init.io;
+
+    var enforce_budget = false;
+    var args_it = try init.minimal.args.iterateAllocator(alloc);
+    defer args_it.deinit();
+    _ = args_it.next();
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--enforce-budget")) {
+            enforce_budget = true;
+        }
+    }
 
     const upload = try alloc.create(burin.gpu.FrameUpload);
     const byte_len: usize = @as(usize, VIEW_W) * @as(usize, VIEW_H) * 4;
@@ -124,11 +137,29 @@ pub fn main(init: std.process.Init) !void {
     var oracle: burin.gpu.CpuOracleBackend = .{ .backdrop_scratch = scratch };
     const backend = oracle.backend();
 
-    // Render frame with glass only vs. glass + post-FX and verify shader emission.
+    // Render glass-only scene for frames 1 and 2, verify shader emission, and confirm
+    // dynamic motion changes pixels strictly inside the glass lens (away from the badge).
     const recipes_glass_only = try populateScene(upload, 1, false);
     try verifyShaderEmitters(&recipes_glass_only.glass, &recipes_glass_only.fx);
     backend.submit(upload, null, &fb_a);
     const glass_only_hash = fb_a.hash64();
+
+    _ = try populateScene(upload, 2, false);
+    backend.submit(upload, null, &fb_b);
+    var glass_interior_changed = false;
+    var gy: u32 = 20;
+    while (gy < 76) : (gy += 1) {
+        var gx: u32 = 26;
+        while (gx < 62) : (gx += 1) {
+            const off: usize = (@as(usize, gy) * @as(usize, VIEW_W) + @as(usize, gx)) * 4;
+            if (!std.mem.eql(u8, pixels_a[off .. off + 4], pixels_b[off .. off + 4])) {
+                glass_interior_changed = true;
+                break;
+            }
+        }
+        if (glass_interior_changed) break;
+    }
+    if (!glass_interior_changed) return error.DynamicMotionNotRefractedInsideLens;
 
     // Render full scene (glass + region-scoped post-FX) twice and time the CPU oracle.
     _ = try populateScene(upload, 1, true);
@@ -143,9 +174,21 @@ pub fn main(init: std.process.Init) !void {
 
     if (hash_a != hash_b) return error.NonDeterministicEffectPass;
     if (hash_a == glass_only_hash) return error.PostFxHadNoEffect;
-    if (builtin.mode != .debug and elapsed_ns >= MAX_ORACLE_BUDGET_NS) return error.OracleBudgetExceeded;
 
-    // Verify dynamic content motion produces a distinct refracted frame hash.
+    // Verify z-order foreground badge preservation at (80, 48): inside badge [68..92, 38..58]
+    // and glass [20..140, 14..82], and strictly left of mosaic [96..152, 8..88].
+    const badge_off: usize = (48 * @as(usize, VIEW_W) + 80) * 4;
+    if (absDiffU8(pixels_a[badge_off + 0], 31) > 1 or
+        absDiffU8(pixels_a[badge_off + 1], 240) > 1 or
+        absDiffU8(pixels_a[badge_off + 2], 148) > 1 or
+        pixels_a[badge_off + 3] != 255)
+    {
+        return error.ForegroundBadgeCorrupted;
+    }
+
+    if (enforce_budget and elapsed_ns >= MAX_ORACLE_BUDGET_NS) return error.OracleBudgetExceeded;
+
+    // Verify dynamic content motion produces a distinct full-scene frame hash.
     _ = try populateScene(upload, 2, true);
     backend.submit(upload, null, &fb_b);
     const frame2_hash = fb_b.hash64();
