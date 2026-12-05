@@ -4,7 +4,7 @@ const Io = std.Io;
 const MAX_SCAN_DEPTH: usize = 4;
 const MAX_SCAN_ENTRIES: usize = 512;
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_STD_ALIASES: usize = 16;
+const MAX_ALIASES: usize = 32;
 
 pub const LineCounts = struct {
     non_test: usize = 0,
@@ -129,9 +129,10 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
     }
     if (std.mem.startsWith(u8, rel_path, "hosts/web/")) return "zig build test-web";
     if (std.mem.startsWith(u8, rel_path, "hosts/windows/")) return "zig build audit (win32-c11)";
+    if (std.mem.eql(u8, rel_path, "hosts/ios/burin_ios_fb_test.c")) return "zig build audit (ios-fb-test)";
     if (std.mem.startsWith(u8, rel_path, "hosts/ios/")) return "ci: ios-simulator-objc";
-    if (std.mem.startsWith(u8, rel_path, "hosts/macos/")) return "host: macos-native";
-    if (std.mem.startsWith(u8, rel_path, "hosts/linux/")) return "host: linux-native";
+    if (std.mem.startsWith(u8, rel_path, "hosts/macos/")) return "ci: macos-objc";
+    if (std.mem.startsWith(u8, rel_path, "hosts/linux/")) return "zig build audit (linux-wayland-c11)";
     if (std.mem.startsWith(u8, rel_path, "hosts/android/")) return "ci: android-jni-kotlin";
     if (std.mem.startsWith(u8, rel_path, "shaders/")) return "zig build shader-parity";
     if (std.mem.startsWith(u8, rel_path, "blueprints/")) return "zig build test-blueprints";
@@ -264,11 +265,68 @@ fn stripQuotes(lit: []const u8) []const u8 {
     return lit;
 }
 
-fn isStdAlias(aliases: []const []const u8, name: []const u8) bool {
+fn isAlias(aliases: []const []const u8, name: []const u8) bool {
     for (aliases) |a| {
         if (std.mem.eql(u8, a, name)) return true;
     }
     return false;
+}
+
+fn addAlias(buf: *[MAX_ALIASES][]const u8, count: *usize, name: []const u8) bool {
+    if (isAlias(buf[0..count.*], name) or count.* >= MAX_ALIASES) return false;
+    buf[count.*] = name;
+    count.* += 1;
+    return true;
+}
+
+fn matchImportMod(source_z: [:0]const u8, items: []const std.zig.Token, idx: usize) ?[]const u8 {
+    if (idx + 3 >= items.len) return null;
+    if (items[idx].tag != .builtin) return null;
+    if (!std.mem.eql(u8, source_z[items[idx].loc.start..items[idx].loc.end], "@import")) return null;
+    if (items[idx + 1].tag != .l_paren or items[idx + 2].tag != .string_literal or items[idx + 3].tag != .r_paren) return null;
+    return stripQuotes(source_z[items[idx + 2].loc.start..items[idx + 2].loc.end]);
+}
+
+fn isRestrictedStdAccess(source_z: [:0]const u8, items: []const std.zig.Token, dot_idx: usize) bool {
+    if (dot_idx + 1 >= items.len) return false;
+    if (items[dot_idx].tag != .period or items[dot_idx + 1].tag != .identifier) return false;
+    const m1 = source_z[items[dot_idx + 1].loc.start..items[dot_idx + 1].loc.end];
+    if (std.mem.eql(u8, m1, "posix") or
+        std.mem.eql(u8, m1, "process") or
+        std.mem.eql(u8, m1, "c"))
+    {
+        return true;
+    }
+    if (dot_idx + 3 < items.len and items[dot_idx + 2].tag == .period and items[dot_idx + 3].tag == .identifier) {
+        const m2 = source_z[items[dot_idx + 3].loc.start..items[dot_idx + 3].loc.end];
+        if (std.mem.eql(u8, m1, "os") and (std.mem.eql(u8, m2, "linux") or std.mem.eql(u8, m2, "windows"))) {
+            return true;
+        }
+        if (std.mem.eql(u8, m1, "Io") and std.mem.eql(u8, m2, "net")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn findConstRhs(items: []const std.zig.Token, const_idx: usize) ?struct { alias_idx: usize, rhs_idx: usize } {
+    if (const_idx + 3 >= items.len) return null;
+    if (items[const_idx].tag != .keyword_const or items[const_idx + 1].tag != .identifier) return null;
+    var j: usize = const_idx + 2;
+    const limit = @min(items.len, const_idx + 34);
+    while (j < limit) : (j += 1) {
+        switch (items[j].tag) {
+            .equal => {
+                if (j + 1 < items.len) {
+                    return .{ .alias_idx = const_idx + 1, .rhs_idx = j + 1 };
+                }
+                return null;
+            },
+            .semicolon, .l_brace, .r_brace => return null,
+            else => {},
+        }
+    }
+    return null;
 }
 
 pub fn checkSourceBoundaries(
@@ -298,61 +356,20 @@ pub fn checkSourceBoundaries(
         try tokens.append(alloc, tok);
     }
 
-    var std_aliases: [MAX_STD_ALIASES][]const u8 = undefined;
-    var std_alias_count: usize = 1;
-    std_aliases[0] = "std";
-
     const items = tokens.items;
-    var i: usize = 0;
-    while (i < items.len) : (i += 1) {
-        const tok = items[i];
-        const slice = source_z[tok.loc.start..tok.loc.end];
 
-        // 1. Detect `@import("...")` (tracks aliases of "std" and flags blocked transport imports).
-        if (tok.tag == .builtin and std.mem.eql(u8, slice, "@import")) {
-            if (i + 3 < items.len and
-                items[i + 1].tag == .l_paren and
-                items[i + 2].tag == .string_literal and
-                items[i + 3].tag == .r_paren)
-            {
-                const mod_name = stripQuotes(source_z[items[i + 2].loc.start..items[i + 2].loc.end]);
-                if (!allow_sluice and (std.mem.eql(u8, mod_name, "core_io") or std.mem.eql(u8, mod_name, "realtime"))) {
-                    try violations.append(alloc, .{
-                        .path = rel_path,
-                        .line = lineNumberAt(source, tok.loc.start),
-                        .rule = "transport dependency import must stay sealed in src/etch_server.zig",
-                    });
-                }
-                if (std.mem.eql(u8, mod_name, "std") and i >= 2 and
-                    items[i - 1].tag == .equal and items[i - 2].tag == .identifier)
-                {
-                    const alias = source_z[items[i - 2].loc.start..items[i - 2].loc.end];
-                    if (!isStdAlias(std_aliases[0..std_alias_count], alias) and std_alias_count < MAX_STD_ALIASES) {
-                        std_aliases[std_alias_count] = alias;
-                        std_alias_count += 1;
-                    }
-                }
+    // Pass 1a: Flag blocked transport imports and direct `@import("std").<restricted>` member accesses.
+    for (items, 0..) |tok, i| {
+        if (matchImportMod(source_z, items, i)) |mod_name| {
+            if (!allow_sluice and (std.mem.eql(u8, mod_name, "core_io") or std.mem.eql(u8, mod_name, "realtime"))) {
+                try violations.append(alloc, .{
+                    .path = rel_path,
+                    .line = lineNumberAt(source, tok.loc.start),
+                    .rule = "transport dependency import must stay sealed in src/etch_server.zig",
+                });
             }
-        }
-
-        // 2. Detect restricted OS/network/C-ABI member accesses under `std` or any local alias of `@import("std")`.
-        if (in_src and !allow_os and tok.tag == .identifier and isStdAlias(std_aliases[0..std_alias_count], slice)) {
-            if (i + 2 < items.len and items[i + 1].tag == .period and items[i + 2].tag == .identifier) {
-                const m1 = source_z[items[i + 2].loc.start..items[i + 2].loc.end];
-                var is_os_violation = std.mem.eql(u8, m1, "posix") or
-                    std.mem.eql(u8, m1, "process") or
-                    std.mem.eql(u8, m1, "c");
-
-                if (!is_os_violation and i + 4 < items.len and items[i + 3].tag == .period and items[i + 4].tag == .identifier) {
-                    const m2 = source_z[items[i + 4].loc.start..items[i + 4].loc.end];
-                    if (std.mem.eql(u8, m1, "os") and (std.mem.eql(u8, m2, "linux") or std.mem.eql(u8, m2, "windows"))) {
-                        is_os_violation = true;
-                    } else if (std.mem.eql(u8, m1, "Io") and std.mem.eql(u8, m2, "net")) {
-                        is_os_violation = true;
-                    }
-                }
-
-                if (is_os_violation) {
+            if (in_src and !allow_os and std.mem.eql(u8, mod_name, "std")) {
+                if (isRestrictedStdAccess(source_z, items, i + 4)) {
                     try violations.append(alloc, .{
                         .path = rel_path,
                         .line = lineNumberAt(source, tok.loc.start),
@@ -360,6 +377,108 @@ pub fn checkSourceBoundaries(
                     });
                 }
             }
+        }
+    }
+
+    if (!in_src or allow_os) {
+        return;
+    }
+
+    // Pass 1b: Collect container/local aliases of `@import("std")`, `std.os`, and `std.Io` across the
+    // full token stream (including type-annotated bindings, re-exports, and uses before declaration).
+    var std_aliases: [MAX_ALIASES][]const u8 = undefined;
+    var std_alias_count: usize = 1;
+    std_aliases[0] = "std";
+
+    var os_aliases: [MAX_ALIASES][]const u8 = undefined;
+    var os_alias_count: usize = 0;
+
+    var io_aliases: [MAX_ALIASES][]const u8 = undefined;
+    var io_alias_count: usize = 0;
+
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        var changed = false;
+        for (items, 0..) |_, i| {
+            const binding = findConstRhs(items, i) orelse continue;
+            const alias = source_z[items[binding.alias_idx].loc.start..items[binding.alias_idx].loc.end];
+            const rhs = binding.rhs_idx;
+
+            if (matchImportMod(source_z, items, rhs)) |mod_name| {
+                if (std.mem.eql(u8, mod_name, "std")) {
+                    const after = rhs + 4;
+                    if (after < items.len and items[after].tag == .period) {
+                        if (after + 1 < items.len and items[after + 1].tag == .identifier) {
+                            const sub = source_z[items[after + 1].loc.start..items[after + 1].loc.end];
+                            const has_more = after + 2 < items.len and items[after + 2].tag == .period;
+                            if (!has_more and std.mem.eql(u8, sub, "os")) {
+                                if (addAlias(&os_aliases, &os_alias_count, alias)) changed = true;
+                            } else if (!has_more and std.mem.eql(u8, sub, "Io")) {
+                                if (addAlias(&io_aliases, &io_alias_count, alias)) changed = true;
+                            }
+                        }
+                    } else {
+                        if (addAlias(&std_aliases, &std_alias_count, alias)) changed = true;
+                    }
+                }
+            } else if (items[rhs].tag == .identifier) {
+                const rhs_name = source_z[items[rhs].loc.start..items[rhs].loc.end];
+                const has_dot = rhs + 1 < items.len and items[rhs + 1].tag == .period;
+                if (!has_dot) {
+                    if (isAlias(std_aliases[0..std_alias_count], rhs_name)) {
+                        if (addAlias(&std_aliases, &std_alias_count, alias)) changed = true;
+                    } else if (isAlias(os_aliases[0..os_alias_count], rhs_name)) {
+                        if (addAlias(&os_aliases, &os_alias_count, alias)) changed = true;
+                    } else if (isAlias(io_aliases[0..io_alias_count], rhs_name)) {
+                        if (addAlias(&io_aliases, &io_alias_count, alias)) changed = true;
+                    }
+                } else if (rhs + 2 < items.len and items[rhs + 2].tag == .identifier) {
+                    const sub = source_z[items[rhs + 2].loc.start..items[rhs + 2].loc.end];
+                    const has_more = rhs + 3 < items.len and items[rhs + 3].tag == .period;
+                    if (!has_more and isAlias(std_aliases[0..std_alias_count], rhs_name)) {
+                        if (std.mem.eql(u8, sub, "os")) {
+                            if (addAlias(&os_aliases, &os_alias_count, alias)) changed = true;
+                        } else if (std.mem.eql(u8, sub, "Io")) {
+                            if (addAlias(&io_aliases, &io_alias_count, alias)) changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    // Pass 2: Check all uses of `std`, `std.os`, and `std.Io` aliases across the file.
+    for (items, 0..) |tok, i| {
+        if (tok.tag != .identifier) continue;
+        if (i > 0 and items[i - 1].tag == .period) continue;
+        const slice = source_z[tok.loc.start..tok.loc.end];
+
+        var is_os_violation = false;
+        if (isAlias(std_aliases[0..std_alias_count], slice)) {
+            is_os_violation = isRestrictedStdAccess(source_z, items, i + 1);
+        } else if (isAlias(os_aliases[0..os_alias_count], slice)) {
+            if (i + 2 < items.len and items[i + 1].tag == .period and items[i + 2].tag == .identifier) {
+                const m = source_z[items[i + 2].loc.start..items[i + 2].loc.end];
+                if (std.mem.eql(u8, m, "linux") or std.mem.eql(u8, m, "windows")) {
+                    is_os_violation = true;
+                }
+            }
+        } else if (isAlias(io_aliases[0..io_alias_count], slice)) {
+            if (i + 2 < items.len and items[i + 1].tag == .period and items[i + 2].tag == .identifier) {
+                const m = source_z[items[i + 2].loc.start..items[i + 2].loc.end];
+                if (std.mem.eql(u8, m, "net")) {
+                    is_os_violation = true;
+                }
+            }
+        }
+
+        if (is_os_violation) {
+            try violations.append(alloc, .{
+                .path = rel_path,
+                .line = lineNumberAt(source, tok.loc.start),
+                .rule = "raw OS/process/network API must stay sealed in boundary files",
+            });
         }
     }
 }
@@ -640,4 +759,32 @@ test "checkSourceBoundaries handles multiline strings, aliases, and spaced membe
     ;
     try checkSourceBoundaries(alloc, "src/layout.zig", tricky_bad, &violations);
     try std.testing.expectEqual(@as(usize, 2), violations.items.len);
+}
+
+test "checkSourceBoundaries catches direct std access, submodule aliases, typed aliases, and forward refs" {
+    const alloc = std.testing.allocator;
+    var violations: std.ArrayList(BoundaryViolation) = .empty;
+    defer violations.deinit(alloc);
+
+    const tricky =
+        \\pub fn beforeDecl() void { _ = late_std.posix.AF.INET; }
+        \\const direct = @import("std").posix;
+        \\const typed_std: type = @import("std");
+        \\pub fn typedLeak() void { _ = typed_std.process; }
+        \\const os_mod = @import("std").os;
+        \\pub fn osLeak() void { _ = os_mod.linux; }
+        \\const io_mod = late_std.Io;
+        \\pub fn ioLeak() void { _ = io_mod.net; }
+        \\const late_std = @import("std");
+        \\
+    ;
+    try checkSourceBoundaries(alloc, "src/layout.zig", tricky, &violations);
+    try std.testing.expectEqual(@as(usize, 5), violations.items.len);
+}
+
+test "mapPathToTarget maps ios fb test, linux wayland, and macos host shims accurately" {
+    try std.testing.expectEqualStrings("zig build audit (ios-fb-test)", mapPathToTarget("hosts/ios/burin_ios_fb_test.c").?);
+    try std.testing.expectEqualStrings("ci: ios-simulator-objc", mapPathToTarget("hosts/ios/burin_ios.m").?);
+    try std.testing.expectEqualStrings("ci: macos-objc", mapPathToTarget("hosts/macos/burin_macos.m").?);
+    try std.testing.expectEqualStrings("zig build audit (linux-wayland-c11)", mapPathToTarget("hosts/linux/burin_wayland.c").?);
 }

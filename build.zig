@@ -574,6 +574,28 @@ pub fn build(b: *std.Build) void {
         .root_module = win32_host_mod,
     });
 
+    // Cross-compile check for Linux Wayland C11 host shim targeting x86_64-linux-gnu.
+    const linux_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    const linux_host_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    linux_host_mod.addIncludePath(b.path("include"));
+    linux_host_mod.addIncludePath(b.path("hosts/linux"));
+    linux_host_mod.addCSourceFile(.{
+        .file = b.path("hosts/linux/burin_wayland.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const linux_host_check = b.addObject(.{
+        .name = "burin-linux-host-audit",
+        .root_module = linux_host_mod,
+    });
+
     const win32_embed_mod = b.createModule(.{
         .target = win32_target,
         .optimize = optimize,
@@ -808,6 +830,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_wasm_tests.step);
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
+    audit_step.dependOn(&linux_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
