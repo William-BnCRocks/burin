@@ -50,12 +50,12 @@ pub fn inverseRubberBandOffset(displayed_overscroll: f32, dimension: f32, coeff:
 /// terminating when `|v(t)| <= stop_vel_eps`. Computed in f64 to avoid f32 division overflow.
 pub fn projectRestOffset(offset: f32, vel: f32, decel_rate: f32, stop_vel_eps: f32) f32 {
     if (!std.math.isFinite(offset) or !std.math.isFinite(vel)) return 0.0;
-    if (!std.math.isFinite(decel_rate) or decel_rate <= 0.0) return offset;
-    const eps: f64 = if (std.math.isFinite(stop_vel_eps) and stop_vel_eps >= 0.0) @as(f64, stop_vel_eps) else @as(f64, DEFAULT_STOP_VEL_EPS);
+    const decel: f64 = @as(f64, effectiveDecelRate(decel_rate));
+    const eps: f64 = @as(f64, effectiveStopEps(stop_vel_eps));
     const mag: f64 = @abs(@as(f64, vel));
     if (mag <= eps) return offset;
     const sign: f64 = if (vel < 0.0) -1.0 else 1.0;
-    const proj: f64 = @as(f64, offset) + sign * ((mag - eps) / @as(f64, decel_rate));
+    const proj: f64 = @as(f64, offset) + sign * ((mag - eps) / decel);
     if (proj > std.math.floatMax(f32)) return std.math.inf(f32);
     if (proj < -std.math.floatMax(f32)) return -std.math.inf(f32);
     return @floatCast(proj);
@@ -349,6 +349,28 @@ pub const ScrollViewport = struct {
         self.rubber_x = false;
         self.rubber_y = false;
         self.dragging = false;
+        if (self.offset_x < 0.0 or self.offset_x > max_x) {
+            const clamped_x = std.math.clamp(self.offset_x, 0.0, max_x);
+            self.spring_x = spring.SpringTrack.initSettled(self.offset_x, .SNAPPY);
+            self.spring_x.velocity = self.vel_x * 0.4;
+            self.spring_x.retarget(clamped_x, .{ .duration_s = 0.28, .bounce = 0.0 });
+            self.rubber_x = self.spring_x.active;
+            if (!self.rubber_x) {
+                self.offset_x = self.spring_x.value;
+                self.vel_x = 0.0;
+            }
+        }
+        if (self.offset_y < 0.0 or self.offset_y > max_y) {
+            const clamped_y = std.math.clamp(self.offset_y, 0.0, max_y);
+            self.spring_y = spring.SpringTrack.initSettled(self.offset_y, .SNAPPY);
+            self.spring_y.velocity = self.vel_y * 0.4;
+            self.spring_y.retarget(clamped_y, .{ .duration_s = 0.28, .bounce = 0.0 });
+            self.rubber_y = self.spring_y.active;
+            if (!self.rubber_y) {
+                self.offset_y = self.spring_y.value;
+                self.vel_y = 0.0;
+            }
+        }
         if (!self.isAnimating()) self.axis_lock = .unlocked;
         self.assertValid();
     }
@@ -652,10 +674,13 @@ test "snap projection reaches non-multiple bounds, handles large offsets, resize
     // Non-multiple max_offset (240 with step 100): flick past end must land on 240, not bounce to 200.
     try std.testing.expectEqual(@as(f32, 240.0), nearestSnapOffset(340.0, 100.0, 240.0));
     try std.testing.expectEqual(@as(f32, 900.0), nearestSnapOffset(900.0, 80.0, 900.0));
-    // Extreme finite overflow saturates cleanly to max_offset instead of 0.
-    const huge_proj = projectRestOffset(50.0, 1000.0, 1e-37, 4.0);
-    try std.testing.expectEqual(@as(f32, 240.0), nearestSnapOffset(huge_proj, 100.0, 240.0));
+    // Infinite projections saturate by sign and projectRestOffset honors the same decay/stop floors.
+    try std.testing.expectEqual(@as(f32, 240.0), nearestSnapOffset(std.math.inf(f32), 100.0, 240.0));
+    try std.testing.expectEqual(@as(f32, 0.0), nearestSnapOffset(-std.math.inf(f32), 100.0, 240.0));
     try std.testing.expectEqual(@as(f32, 50.0), nearestSnapOffset(50.0, 1e-38, 100.0));
+    try std.testing.expectApproxEqAbs(@as(f32, 19_920.0), projectRestOffset(0.0, 1000.0, 1e-6, 4.0), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 181.09), projectRestOffset(0.0, 1000.0, 0.0, 4.0), 0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), projectRestOffset(0.0, 3.0, 5.5, 0.0));
 
     var table: ScrollTable = .{};
 
@@ -738,6 +763,15 @@ test "snap projection reaches non-multiple bounds, handles large offsets, resize
 
     const vp_unchanged = try table.upsert(56, 320, 400, 320, 1200);
     vp_unchanged.applyImpulse(0.0, -40.0, 0.0, 0.0);
+    try std.testing.expect(vp_unchanged.isAnimating());
+    try std.testing.expect(vp_unchanged.rubber_y);
     _ = try table.upsert(56, 320, 400, 320, 1200);
     try std.testing.expectEqual(@as(f32, -40.0), vp_unchanged.offset_y);
+    try std.testing.expect(vp_unchanged.rubber_y);
+    i = 0;
+    while (i < 300) : (i += 1) {
+        _ = vp_unchanged.step(8_333_333);
+    }
+    try std.testing.expect(!vp_unchanged.isAnimating());
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), vp_unchanged.offset_y, 0.2);
 }
