@@ -334,6 +334,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(mobile_demo);
 
+    const glass_scroll_demo = b.addExecutable(.{
+        .name = "burin-glass-scroll-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/glass_scroll_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(glass_scroll_demo);
+
     // Freestanding WebAssembly module for browser hosts (ReleaseFast + SIMD128).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -455,6 +468,10 @@ pub fn build(b: *std.Build) void {
     const mobile_demo_step = b.step("mobile-demo", "Run the mobile C-ABI safe-area, keyboard, and deterministic replay demo");
     const run_mobile_demo = b.addRunArtifact(mobile_demo);
     mobile_demo_step.dependOn(&run_mobile_demo.step);
+
+    const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
+    const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);
+    glass_scroll_demo_step.dependOn(&run_glass_scroll_demo.step);
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
@@ -832,6 +849,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&linux_host_check.step);
     audit_step.dependOn(&run_mobile_demo.step);
+    audit_step.dependOn(&run_glass_scroll_demo.step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);
     audit_step.dependOn(&win32_sep_tu_check.step);
