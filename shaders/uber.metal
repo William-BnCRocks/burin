@@ -47,6 +47,7 @@ constant uint KIND_SEGMENT      = 4u;
 constant uint KIND_ARC          = 5u;
 constant uint KIND_IMAGE        = 6u;
 constant uint KIND_BEZIER_GLYPH = 7u;
+constant uint KIND_SHARD        = 8u;
 
 constant uint FLAG_CLIP_ENABLED = 1u;
 constant uint FLAG_GRADIENT     = 2u;
@@ -83,6 +84,10 @@ vertex VsOut vs_main(
         float ap = inst.rect.z + max(0.5f, inst.rect.w * 0.5f) + inst.radii.z + 2.0f;
         min_p = inst.rect.xy - float2(ap, ap);
         max_p = inst.rect.xy + float2(ap, ap);
+    } else if (inst.kind == KIND_SHARD) {
+        float shp = max(0.5f, inst.border_width * 0.5f) + 2.0f;
+        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - float2(shp, shp);
+        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + float2(shp, shp);
     }
 
     float2 corner = float2(float((vid == 1u) || (vid == 3u)), float(vid >= 2u));
@@ -105,6 +110,24 @@ static inline float sd_rounded_box4(float2 p, float2 b, float4 radii) {
     float2 rx = (p.x > 0.0f) ? radii.yz : radii.xw;
     float r = (p.y > 0.0f) ? rx.y : rx.x;
     return sd_rounded_box(p, b, r);
+}
+
+static inline float sd_triangle(float2 p, float2 p0, float2 p1, float2 p2) {
+    float2 e0 = p1 - p0;
+    float2 e1 = p2 - p1;
+    float2 e2 = p0 - p2;
+    float2 v0 = p - p0;
+    float2 v1 = p - p1;
+    float2 v2 = p - p2;
+    float2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6f), 0.0f, 1.0f);
+    float2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6f), 0.0f, 1.0f);
+    float2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6f), 0.0f, 1.0f);
+    float s = ((e0.x * e2.y - e0.y * e2.x) >= 0.0f) ? 1.0f : -1.0f;
+    float2 d0 = float2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+    float2 d1 = float2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+    float2 d2 = float2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+    float2 d = min(min(d0, d1), d2);
+    return -sqrt(d.x) * ((d.y >= 0.0f) ? 1.0f : -1.0f);
 }
 
 static inline float sd_segment(float2 p, float2 a, float2 b) {
@@ -279,6 +302,29 @@ fragment float4 fs_main(
         float falloff = t * t * (3.0f - 2.0f * t);
         if (falloff <= 0.001f) { discard_fragment(); }
         return float4(inst.fill_rgba.rgb, inst.fill_rgba.a * falloff);
+    }
+
+    if (inst.kind == KIND_SHARD) {
+        float2 p0 = inst.rect.xy;
+        float2 p1 = inst.rect.zw;
+        float2 p2 = inst.radii.xy;
+        float2 e0 = p1 - p0;
+        float2 e2 = p0 - p2;
+        if (fabs(e0.x * e2.y - e0.y * e2.x) <= 1e-4f) { discard_fragment(); }
+        float d = sd_triangle(in.pixel_pos, p0, p1, p2);
+        float4 out_col = float4(0.0f);
+        float cov = clamp(0.5f - d, 0.0f, 1.0f);
+        if (cov > 0.001f) {
+            out_col = porter_duff_over(out_col, inst.fill_rgba, cov);
+        }
+        if (inst.border_width > 0.05f && inst.border_rgba.a > 0.001f) {
+            float bcov = clamp(0.5f - (fabs(d) - inst.border_width * 0.5f), 0.0f, 1.0f);
+            if (bcov > 0.001f) {
+                out_col = porter_duff_over(out_col, inst.border_rgba, bcov);
+            }
+        }
+        if (out_col.a <= 0.001f) { discard_fragment(); }
+        return out_col;
     }
 
     if (inst.kind == KIND_SEGMENT) {

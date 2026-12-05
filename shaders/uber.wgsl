@@ -52,6 +52,7 @@ const KIND_SEGMENT: u32 = 4u;
 const KIND_ARC: u32 = 5u;
 const KIND_IMAGE: u32 = 6u;
 const KIND_BEZIER_GLYPH: u32 = 7u;
+const KIND_SHARD: u32 = 8u;
 
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
@@ -83,6 +84,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
         let ap = inst.rect.z + max(0.5, inst.rect.w * 0.5) + inst.radii.z + 2.0;
         min_p = inst.rect.xy - vec2<f32>(ap, ap);
         max_p = inst.rect.xy + vec2<f32>(ap, ap);
+    } else if (inst.kind == KIND_SHARD) {
+        let shp = max(0.5, inst.border_width * 0.5) + 2.0;
+        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - vec2<f32>(shp, shp);
+        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + vec2<f32>(shp, shp);
     }
 
     let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
@@ -105,6 +110,24 @@ fn sd_rounded_box4(p: vec2<f32>, b: vec2<f32>, radii: vec4<f32>) -> f32 {
     let rx = select(radii.xw, radii.yz, p.x > 0.0);
     let r = select(rx.x, rx.y, p.y > 0.0);
     return sd_rounded_box(p, b, r);
+}
+
+fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
+    let e0 = p1 - p0;
+    let e1 = p2 - p1;
+    let e2 = p0 - p2;
+    let v0 = p - p0;
+    let v1 = p - p1;
+    let v2 = p - p2;
+    let pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);
+    let pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);
+    let pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);
+    let s = select(-1.0, 1.0, (e0.x * e2.y - e0.y * e2.x) >= 0.0);
+    let d0 = vec2<f32>(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+    let d1 = vec2<f32>(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+    let d2 = vec2<f32>(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+    let d = min(min(d0, d1), d2);
+    return -sqrt(d.x) * select(-1.0, 1.0, d.y >= 0.0);
 }
 
 fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
@@ -264,6 +287,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let falloff = t * t * (3.0 - 2.0 * t);
         if (falloff <= 0.001) { discard; }
         return vec4<f32>(inst.fill_rgba.rgb, inst.fill_rgba.a * falloff);
+    }
+
+    if (inst.kind == KIND_SHARD) {
+        let p0 = inst.rect.xy;
+        let p1 = inst.rect.zw;
+        let p2 = inst.radii.xy;
+        let e0 = p1 - p0;
+        let e2 = p0 - p2;
+        if (abs(e0.x * e2.y - e0.y * e2.x) <= 1e-4) { discard; }
+        let d = sd_triangle(in.pixel_pos, p0, p1, p2);
+        var out_col = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        let cov = clamp(0.5 - d, 0.0, 1.0);
+        if (cov > 0.001) {
+            out_col = porter_duff_over(out_col, inst.fill_rgba, cov);
+        }
+        if (inst.border_width > 0.05 && inst.border_rgba.a > 0.001) {
+            let bcov = clamp(0.5 - (abs(d) - inst.border_width * 0.5), 0.0, 1.0);
+            if (bcov > 0.001) {
+                out_col = porter_duff_over(out_col, inst.border_rgba, bcov);
+            }
+        }
+        if (out_col.a <= 0.001) { discard; }
+        return out_col;
     }
 
     if (inst.kind == KIND_SEGMENT) {
