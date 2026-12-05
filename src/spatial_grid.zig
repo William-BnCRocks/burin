@@ -88,6 +88,13 @@ pub const SpatialGrid = struct {
                 by0 = @min(@min(inst.rect[1], inst.rect[3]), inst.radii[1]) - pad;
                 bx1 = @max(@max(inst.rect[0], inst.rect[2]), inst.radii[0]) + pad;
                 by1 = @max(@max(inst.rect[1], inst.rect[3]), inst.radii[1]) + pad;
+                if (inst.clipEnabled()) {
+                    if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0) return null;
+                    bx0 = @max(bx0, inst.clip_rect[0]);
+                    by0 = @max(by0, inst.clip_rect[1]);
+                    bx1 = @min(bx1, inst.clip_rect[0] + inst.clip_rect[2]);
+                    by1 = @min(by1, inst.clip_rect[1] + inst.clip_rect[3]);
+                }
             },
             .arc => {
                 const r = inst.rect[2] + inst.rect[3] + inst.radii[2] + pad;

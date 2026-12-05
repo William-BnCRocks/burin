@@ -159,10 +159,22 @@ fn instanceBounds(inst: *const instance.Instance) RectF {
         },
         .shard => blk: {
             const sh_pad = @max(0.5, inst.border_width * 0.5) + 2.0;
-            const min_x = @min(@min(inst.rect[0], inst.rect[2]), inst.radii[0]) - sh_pad;
-            const min_y = @min(@min(inst.rect[1], inst.rect[3]), inst.radii[1]) - sh_pad;
-            const max_x = @max(@max(inst.rect[0], inst.rect[2]), inst.radii[0]) + sh_pad;
-            const max_y = @max(@max(inst.rect[1], inst.rect[3]), inst.radii[1]) + sh_pad;
+            var min_x = @min(@min(inst.rect[0], inst.rect[2]), inst.radii[0]) - sh_pad;
+            var min_y = @min(@min(inst.rect[1], inst.rect[3]), inst.radii[1]) - sh_pad;
+            var max_x = @max(@max(inst.rect[0], inst.rect[2]), inst.radii[0]) + sh_pad;
+            var max_y = @max(@max(inst.rect[1], inst.rect[3]), inst.radii[1]) + sh_pad;
+            if (inst.clipEnabled()) {
+                if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0) {
+                    break :blk .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 };
+                }
+                min_x = @max(min_x, inst.clip_rect[0]);
+                min_y = @max(min_y, inst.clip_rect[1]);
+                max_x = @min(max_x, inst.clip_rect[0] + inst.clip_rect[2]);
+                max_y = @min(max_y, inst.clip_rect[1] + inst.clip_rect[3]);
+                if (max_x <= min_x or max_y <= min_y) {
+                    break :blk .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 };
+                }
+            }
             break :blk .{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y };
         },
         .arc => blk: {

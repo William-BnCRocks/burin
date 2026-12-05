@@ -442,3 +442,75 @@ test "filledSpectrum and waterfallHistory render seamless interiors with zero di
         }
     }
 }
+
+test "64-point filledSpectrum clips shard bounds in spatial grid, damage tracker, and WGSL vertex shader" {
+    const spatial_grid = @import("spatial_grid.zig");
+    const damage = @import("damage.zig");
+    const shader_gen = @import("shader_gen.zig");
+    const wgsl_eval = @import("wgsl_eval.zig");
+
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    var values_a: [MAX_SERIES_POINTS]f32 = undefined;
+    var values_b: [MAX_SERIES_POINTS]f32 = undefined;
+    for (0..MAX_SERIES_POINTS) |i| {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(MAX_SERIES_POINTS - 1));
+        values_a[i] = 0.25 + 0.55 * @sin(t * std.math.pi);
+        values_b[i] = values_a[i];
+    }
+    // Single-point edit in the middle of the spectrum.
+    values_b[32] = 0.95;
+
+    const dark = theme.resolve(true);
+    var buf_a: [256]instance.Instance = @splat(.{});
+    var ui_a = kit.DrawBuilder.init(&buf_a, dark, ga);
+    try ChartPainter.filledSpectrum(&ui_a, 80, 80, 600, 300, &values_a, .{ 0.2, 0.7, 1.0, 0.5 }, dark.accent);
+
+    var buf_b: [256]instance.Instance = @splat(.{});
+    var ui_b = kit.DrawBuilder.init(&buf_b, dark, ga);
+    try ChartPainter.filledSpectrum(&ui_b, 80, 80, 600, 300, &values_b, .{ 0.2, 0.7, 1.0, 0.5 }, dark.accent);
+
+    // 1. SpatialGrid.build must succeed without BinOverflow on a 960x544 viewport.
+    var grid = spatial_grid.SpatialGrid.init(960, 544);
+    try grid.build(ui_a.slice());
+    try std.testing.expect(grid.entry_count < 2048);
+
+    // 2. Single-point edit must localize damage instead of marking the entire viewport dirty.
+    var dt: damage.DamageTracker = .{};
+    dt.diffInstances(ui_a.slice(), ui_b.slice(), 960.0, 544.0);
+    try std.testing.expect(dt.damageRatio(960.0, 544.0) < 0.15);
+
+    // 3. Emitted WGSL vertex shader must clamp clipped shard quads to clip_rect and match CPU raster.
+    const cpu_raster = @import("cpu_raster.zig");
+    const wgsl_buf = try gpa.alloc(u8, 32 * 1024);
+    defer gpa.free(wgsl_buf);
+    const wgsl_src = try shader_gen.emitToBuf(.native_wgsl, wgsl_buf);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl_src, "min_p = max(min_p, c0);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl_src, "max_p = max(min_p, min(max_p, c1));") != null);
+
+    const prog = try gpa.create(wgsl_eval.WgslProgram);
+    defer gpa.destroy(prog);
+    try prog.parseInto(wgsl_src);
+
+    var small_buf: [64]instance.Instance = @splat(.{});
+    var small_ui = kit.DrawBuilder.init(&small_buf, dark, ga);
+    try ChartPainter.filledSpectrum(&small_ui, 4, 4, 40, 24, &.{ 0.2, 0.9, 0.4, 0.7 }, .{ 0.2, 0.7, 1.0, 1.0 }, .{ 0, 0, 0, 0 });
+
+    const rw: u32 = 48;
+    const rh: u32 = 32;
+    const cpu_px = try gpa.alloc(u8, rw * rh * 4);
+    defer gpa.free(cpu_px);
+    const gpu_px = try gpa.alloc(u8, rw * rh * 4);
+    defer gpa.free(gpu_px);
+    var cpu_fb = cpu_raster.Framebuffer{ .width = rw, .height = rh, .pixels = cpu_px };
+    var gpu_fb = cpu_raster.Framebuffer{ .width = rw, .height = rh, .pixels = gpu_px };
+    cpu_raster.rasterize(&cpu_fb, small_ui.slice(), .{ 0, 0, 0, 1 });
+    try prog.rasterize(&gpu_fb, small_ui.slice(), .{ 0, 0, 0, 1 }, null, null);
+    for (cpu_px, gpu_px) |c, g| {
+        const diff = if (c > g) c - g else g - c;
+        try std.testing.expect(diff <= 1);
+    }
+}

@@ -94,8 +94,11 @@ pub const ShatterBurst = struct {
         border_width: f32,
     ) u32 {
         self.reset();
+        const rect_x1 = rect_x + rect_w;
+        const rect_y1 = rect_y + rect_h;
         if (!std.math.isFinite(rect_x) or !std.math.isFinite(rect_y) or
             !std.math.isFinite(rect_w) or !std.math.isFinite(rect_h) or
+            !std.math.isFinite(rect_x1) or !std.math.isFinite(rect_y1) or
             rect_w <= 1.0 or rect_h <= 1.0)
         {
             return 0;
@@ -132,8 +135,8 @@ pub const ShatterBurst = struct {
         while (r <= safe_rows) : (r += 1) {
             var c: u32 = 0;
             while (c <= safe_cols) : (c += 1) {
-                var px = rect_x + @as(f32, @floatFromInt(c)) * cell_w;
-                var py = rect_y + @as(f32, @floatFromInt(r)) * cell_h;
+                var px = if (c == safe_cols) rect_x1 else rect_x + @as(f32, @floatFromInt(c)) * cell_w;
+                var py = if (r == safe_rows) rect_y1 else rect_y + @as(f32, @floatFromInt(r)) * cell_h;
                 if (c > 0 and c < safe_cols) {
                     px += rng.rangeF32(-cell_w * 0.28, cell_w * 0.28);
                 }
@@ -184,8 +187,9 @@ pub const ShatterBurst = struct {
                     const x2 = gx[tri[2]];
                     const y2 = gy[tri[2]];
 
-                    const cx = (x0 + x1 + x2) / 3.0;
-                    const cy = (y0 + y1 + y2) / 3.0;
+                    const cx = x0 / 3.0 + x1 / 3.0 + x2 / 3.0;
+                    const cy = y0 / 3.0 + y1 / 3.0 + y2 / 3.0;
+                    if (!std.math.isFinite(cx) or !std.math.isFinite(cy)) continue;
 
                     const dx = cx - safe_impact_x;
                     const dy = cy - safe_impact_y;
@@ -294,6 +298,12 @@ pub const ShatterBurst = struct {
             const y1 = s.cy + s.lx[1] * sa + s.ly[1] * ca;
             const x2 = s.cx + s.lx[2] * ca - s.ly[2] * sa;
             const y2 = s.cy + s.lx[2] * sa + s.ly[2] * ca;
+            if (!std.math.isFinite(x0) or !std.math.isFinite(y0) or
+                !std.math.isFinite(x1) or !std.math.isFinite(y1) or
+                !std.math.isFinite(x2) or !std.math.isFinite(y2))
+            {
+                continue;
+            }
 
             out[written] = .{
                 .rect = .{ x0, y0, x1, y1 },
@@ -447,4 +457,41 @@ test "chooseQuadDiagonal picks interior diagonal for concave quads and preserves
     // Concave quad with reflex corner at p10=(0.2, 0.8): must split along p10-p01 (false).
     try std.testing.expect(!chooseQuadDiagonal(0, 0, 0.2, 0.8, 1, 1, 0, 1, true));
     try std.testing.expect(!chooseQuadDiagonal(0, 0, 0.2, 0.8, 1, 1, 0, 1, false));
+}
+
+test "ShatterBurst rejects overflowing rectangle extents and guards huge-coordinate centroids" {
+    var burst: ShatterBurst = .{};
+    var out: [32]instance.Instance = @splat(.{});
+
+    // Individually finite extents whose sum overflows f32 must return 0 cleanly.
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        burst.spawnRect(1.0e38, 10.0, 3.0e38, 80.0, 3, 3, 50.0, 50.0, 1, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        burst.spawnRect(10.0, 1.0e38, 80.0, 3.0e38, 3, 3, 50.0, 50.0, 2, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0),
+    );
+
+    // Large finite extents where x0 + x1 + x2 would overflow f32 must still emit only valid finite shards.
+    const count = burst.spawnRect(
+        2.0e38,
+        2.0e38,
+        1.0e38,
+        1.0e38,
+        2,
+        2,
+        2.5e38,
+        2.5e38,
+        0x1234_5678,
+        .{ 0.8, 0.5, 0.2, 1.0 },
+        .{ 1.0, 1.0, 1.0, 0.5 },
+        1.0,
+    );
+    try std.testing.expectEqual(@as(u32, 8), count);
+    try std.testing.expect(burst.step(16_666_666));
+    const emitted = burst.emitInstances(&out, 0);
+    for (out[0..emitted]) |inst| {
+        try std.testing.expect(inst.isValid());
+    }
 }
