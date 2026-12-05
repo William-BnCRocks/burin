@@ -88,11 +88,8 @@ fn runScenario(pixels: []u8, scratch: []u8) !struct { overscroll: f32, snap_y: f
     // Phase 3: Drag + flick with closed-form snap-point projection onto CARD_STEP boundaries.
     vp.beginDrag();
     vp.dragBy(0.0, 24.0);
-    const expected_snap = burin.scroll.nearestSnapOffset(
-        burin.scroll.projectRestOffset(vp.offset_y, 920.0, vp.decel_rate, vp.stop_vel_eps),
-        CARD_STEP,
-        vp.maxOffsetY(),
-    );
+    // 24.0 + (920.0 - 4.0) / 5.5 = 190.545... -> nearest 40.0 card boundary is 200.0.
+    const expected_snap: f32 = 200.0;
     vp.endDragWithSnap(0.0, 920.0, 0.0, CARD_STEP);
     step_i = 0;
     while (step_i < 360) : (step_i += 1) {
