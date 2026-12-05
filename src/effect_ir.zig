@@ -198,7 +198,7 @@ pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
             ),
             .quantize_uv => try writer.print(
                 "    {{ let cell = {d:.3}; uv = floor(uv / cell) * cell + vec2<f32>(sin(floor(uv.y / cell)) * {d:.3}, 0.0); }}\n",
-                .{ op.p0, op.p1 },
+                .{ @max(1.0, op.p0), op.p1 },
             ),
             .sample_backdrop => if (op.p0 != 0.0) {
                 try writer.print("    col = sample_backdrop_chroma(uv, vp, {d:.3});\n", .{op.p0});
@@ -211,7 +211,7 @@ pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
             ),
             .mix => try writer.print(
                 "    col = mix(col, vec4<f32>({d:.4}, {d:.4}, {d:.4}, 1.0), {d:.4});\n",
-                .{ op.color[0], op.color[1], op.color[2], op.p0 },
+                .{ op.color[0], op.color[1], op.color[2], std.math.clamp(op.p0, 0.0, 1.0) },
             ),
             .rim_specular => try writer.print(
                 "    {{ let rim = smoothstep(0.7, 1.0, length(local / max(half_sz, vec2<f32>(1.0)))); col = vec4<f32>(clamp(col.rgb + vec3<f32>(rim * {d:.4}), vec3<f32>(0.0), vec3<f32>(1.0)), col.a); }}\n",
@@ -284,7 +284,7 @@ pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
             ),
             .quantize_uv => try writer.print(
                 "    {{ float cell = {d:.3}f; uv = floor(uv / cell) * cell + float2(sin(floor(uv.y / cell)) * {d:.3}f, 0.0f); }}\n",
-                .{ op.p0, op.p1 },
+                .{ @max(1.0, op.p0), op.p1 },
             ),
             .sample_backdrop => if (op.p0 != 0.0) {
                 try writer.print("    col = sample_backdrop_chroma(backdrop_tex, backdrop_sampler, uv, vp, {d:.3}f);\n", .{op.p0});
@@ -297,7 +297,7 @@ pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
             ),
             .mix => try writer.print(
                 "    col = mix(col, float4({d:.4}f, {d:.4}f, {d:.4}f, 1.0f), {d:.4}f);\n",
-                .{ op.color[0], op.color[1], op.color[2], op.p0 },
+                .{ op.color[0], op.color[1], op.color[2], std.math.clamp(op.p0, 0.0, 1.0) },
             ),
             .rim_specular => try writer.print(
                 "    {{ float rim = smoothstep(0.7f, 1.0f, length(local / max(half_sz, float2(1.0f)))); col.rgb = clamp(col.rgb + float3(rim * {d:.4}f), 0.0f, 1.0f); }}\n",
@@ -370,7 +370,7 @@ pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
             ),
             .quantize_uv => try writer.print(
                 "    {{ float cell = {d:.3}; uv = floor(uv / cell) * cell + vec2(sin(floor(uv.y / cell)) * {d:.3}, 0.0); }}\n",
-                .{ op.p0, op.p1 },
+                .{ @max(1.0, op.p0), op.p1 },
             ),
             .sample_backdrop => if (op.p0 != 0.0) {
                 try writer.print("    col = sampleBackdropChroma(backdrop_tex, uv, vp, {d:.3});\n", .{op.p0});
@@ -383,7 +383,7 @@ pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
             ),
             .mix => try writer.print(
                 "    col = mix(col, vec4({d:.4}, {d:.4}, {d:.4}, 1.0), {d:.4});\n",
-                .{ op.color[0], op.color[1], op.color[2], op.p0 },
+                .{ op.color[0], op.color[1], op.color[2], std.math.clamp(op.p0, 0.0, 1.0) },
             ),
             .rim_specular => try writer.print(
                 "    {{ float rim = smoothstep(0.7, 1.0, length(local / max(half_sz, vec2(1.0)))); col.rgb = clamp(col.rgb + vec3(rim * {d:.4}), 0.0, 1.0); }}\n",
@@ -710,4 +710,47 @@ test "EffectRecipe rejects non-finite inputs, enforces MAX_EFFECT_OPS, and refus
     const empty_recipe = try EffectRecipe.pixelateChromaFx(.{ 0, 0, 0, 8 }, 2.0, 0.0, 1.0, .{ 1, 0, 0, 0.5 });
     evalCpu(&empty_recipe, &bg_fb, &out_fb);
     try std.testing.expectEqual(before_hash, out_fb.hash64());
+}
+
+test "Shader emitters clamp hand-authored quantize_uv cell and mix weights to match evalCpu" {
+    var recipe: EffectRecipe = .{ .region = .{ 0, 0, 16, 16 } };
+    try recipe.push(.{ .kind = .quantize_uv, .p0 = 0.0, .p1 = 2.0 });
+    try recipe.push(.{ .kind = .quantize_uv, .p0 = -4.0, .p1 = 1.0 });
+    try recipe.push(.{ .kind = .mix, .p0 = 1.5, .color = .{ 0.25, 0.5, 0.75, 1.0 } });
+    try recipe.push(.{ .kind = .mix, .p0 = -0.25, .color = .{ 0.1, 0.2, 0.3, 1.0 } });
+
+    var buf: [4096]u8 = undefined;
+
+    var w = std.Io.Writer.fixed(&buf);
+    try emitWgsl(&recipe, &w);
+    const wgsl = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "let cell = 1.000;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "let cell = 0.000;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "let cell = -4.000;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "vec4<f32>(0.2500, 0.5000, 0.7500, 1.0), 1.0000);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "vec4<f32>(0.1000, 0.2000, 0.3000, 1.0), 0.0000);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "1.5000") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "-0.2500") == null);
+
+    w = std.Io.Writer.fixed(&buf);
+    try emitMetal(&recipe, &w);
+    const metal = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, metal, "float cell = 1.000f;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "float cell = 0.000f;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "float cell = -4.000f;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "float4(0.2500f, 0.5000f, 0.7500f, 1.0f), 1.0000f);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "float4(0.1000f, 0.2000f, 0.3000f, 1.0f), 0.0000f);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "1.5000f") == null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "-0.2500f") == null);
+
+    w = std.Io.Writer.fixed(&buf);
+    try emitWebGl2(&recipe, &w);
+    const webgl2 = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, webgl2, "float cell = 1.000;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, webgl2, "float cell = 0.000;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, webgl2, "float cell = -4.000;") == null);
+    try std.testing.expect(std.mem.indexOf(u8, webgl2, "vec4(0.2500, 0.5000, 0.7500, 1.0), 1.0000);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, webgl2, "vec4(0.1000, 0.2000, 0.3000, 1.0), 0.0000);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, webgl2, "1.5000") == null);
+    try std.testing.expect(std.mem.indexOf(u8, webgl2, "-0.2500") == null);
 }
