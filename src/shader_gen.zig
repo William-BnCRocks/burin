@@ -173,6 +173,16 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\        let shp = max(0.5, inst.border_width * 0.5) + 2.0;
         \\        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - vec2<f32>(shp, shp);
         \\        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + vec2<f32>(shp, shp);
+        \\        if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {{
+        \\            if (inst.clip_rect.z <= 0.0 || inst.clip_rect.w <= 0.0) {{
+        \\                max_p = min_p;
+        \\            }} else {{
+        \\                let c0 = inst.clip_rect.xy;
+        \\                let c1 = c0 + inst.clip_rect.zw;
+        \\                min_p = max(min_p, c0);
+        \\                max_p = max(min_p, min(max_p, c1));
+        \\            }}
+        \\        }}
         \\    }}
         \\
         \\    let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
@@ -607,6 +617,16 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        float shp = max(0.5f, inst.border_width * 0.5f) + 2.0f;
         \\        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - float2(shp, shp);
         \\        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + float2(shp, shp);
+        \\        if ((inst.flags & FLAG_CLIP_ENABLED) != 0u) {{
+        \\            if (inst.clip_rect.z <= 0.0f || inst.clip_rect.w <= 0.0f) {{
+        \\                max_p = min_p;
+        \\            }} else {{
+        \\                float2 c0 = inst.clip_rect.xy;
+        \\                float2 c1 = c0 + inst.clip_rect.zw;
+        \\                min_p = max(min_p, c0);
+        \\                max_p = max(min_p, min(max_p, c1));
+        \\            }}
+        \\        }}
         \\    }}
         \\
         \\    float2 corner = float2(float((vid == 1u) || (vid == 3u)), float(vid >= 2u));
@@ -1006,6 +1026,16 @@ pub fn emitWebGl2Vertex(writer: anytype) !void {
         \\                 : (i_meta.x == {d}u) ? (i_rect.xy + vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + 2.0))
         \\                 : (i_meta.x == {d}u) ? (max(max(i_rect.xy, i_rect.zw), i_radii.xy) + vec2(max(0.5, i_params.x * 0.5) + 2.0))
         \\                 : (i_rect.xy + i_rect.zw + vec2(pad));
+        \\    if (i_meta.x == {d}u && (i_meta.y & {d}u) != 0u) {{
+        \\        if (i_clip_rect.z <= 0.0 || i_clip_rect.w <= 0.0) {{
+        \\            box_max = box_min;
+        \\        }} else {{
+        \\            vec2 c0 = i_clip_rect.xy;
+        \\            vec2 c1 = c0 + i_clip_rect.zw;
+        \\            box_min = max(box_min, c0);
+        \\            box_max = max(box_min, min(box_max, c1));
+        \\        }}
+        \\    }}
         \\    vec2 p = mix(box_min, box_max, uv);
         \\    vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);
         \\    gl_Position = vec4(ndc, 0.0, 1.0);
@@ -1031,6 +1061,8 @@ pub fn emitWebGl2Vertex(writer: anytype) !void {
         KIND_SEGMENT,
         KIND_ARC,
         KIND_SHARD,
+        KIND_SHARD,
+        FLAG_CLIP_ENABLED,
     });
 }
 
@@ -1379,6 +1411,16 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        let shp = max(0.5, inst.params.x * 0.5) + 2.0;
         \\        min_p = min(min(inst.rect.xy, inst.rect.zw), inst.radii.xy) - vec2<f32>(shp, shp);
         \\        max_p = max(max(inst.rect.xy, inst.rect.zw), inst.radii.xy) + vec2<f32>(shp, shp);
+        \\        if ((flags & FLAG_CLIP_ENABLED) != 0u) {{
+        \\            if (inst.clip_rect.z <= 0.0 || inst.clip_rect.w <= 0.0) {{
+        \\                max_p = min_p;
+        \\            }} else {{
+        \\                let c0 = inst.clip_rect.xy;
+        \\                let c1 = c0 + inst.clip_rect.zw;
+        \\                min_p = max(min_p, c0);
+        \\                max_p = max(min_p, min(max_p, c1));
+        \\            }}
+        \\        }}
         \\    }}
         \\    let corner = vec2<f32>(f32((vid == 1u) || (vid == 3u)), f32(vid >= 2u));
         \\    let px = mix(min_p, max_p, corner);
