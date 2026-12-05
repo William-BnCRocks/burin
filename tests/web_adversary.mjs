@@ -21,26 +21,31 @@ function randInt(rng, max) {
 
 function makeFakeCanvas() {
   const listeners = new Map();
+  const pendingEvents = [];
   let lost = false;
   let drawCalls = 0;
   let texUploads = 0;
 
-  const dispatch = (type, ev) => {
+  const dispatchNow = (type, ev) => {
     for (const fn of [...(listeners.get(type) || [])]) {
       fn(ev);
     }
+  };
+
+  const enqueue = (type, ev) => {
+    pendingEvents.push({ type, ev });
   };
 
   const loseExt = {
     loseContext() {
       if (lost) return;
       lost = true;
-      dispatch("webglcontextlost", { preventDefault() {} });
+      enqueue("webglcontextlost", { preventDefault() {} });
     },
     restoreContext() {
       if (!lost) return;
       lost = false;
-      dispatch("webglcontextrestored", {});
+      enqueue("webglcontextrestored", {});
     },
   };
 
@@ -139,6 +144,16 @@ function makeFakeCanvas() {
     triggerRestore() {
       loseExt.restoreContext();
     },
+    flushEvents(maxCount = 8) {
+      let delivered = 0;
+      while (pendingEvents.length > 0 && delivered < maxCount) {
+        const next = pendingEvents.shift();
+        dispatchNow(next.type, next.ev);
+        delivered += 1;
+      }
+      return delivered;
+    },
+    pendingCount: () => pendingEvents.length,
     stats: () => ({ drawCalls, texUploads, lost }),
   };
 }
@@ -156,6 +171,11 @@ function makeMockPort() {
     },
     removeEventListener(type, fn) {
       if (type === "message") listeners.delete(fn);
+    },
+    deliver(msg) {
+      for (const fn of [...listeners]) {
+        fn({ data: msg });
+      }
     },
   };
 }
@@ -194,14 +214,29 @@ function assertIslandInvariants(island, ctx) {
 }
 
 function assertHostInvariants(host, islands, ctx) {
-  const active = host.activeWebGL2ContextCount();
+  // Independent active WebGL2 surface count (never self-referential to host.activeWebGL2ContextCount()).
+  let independentActive = 0;
+  for (const rec of host.surfaces.values()) {
+    if (rec.usesWebGL2 && !rec.suspended && !rec.evicted) {
+      independentActive += 1;
+    }
+  }
+  assert.equal(
+    independentActive,
+    host.activeWebGL2ContextCount(),
+    `${ctx}: host.activeWebGL2ContextCount() (${host.activeWebGL2ContextCount()}) drifted from independent count (${independentActive})`,
+  );
   assert.ok(
-    active <= host.maxActiveWebGL2Contexts,
-    `${ctx}: active WebGL2 contexts (${active}) exceeded budget (${host.maxActiveWebGL2Contexts})`,
+    independentActive <= host.maxActiveWebGL2Contexts,
+    `${ctx}: active WebGL2 contexts (${independentActive}) exceeded budget (${host.maxActiveWebGL2Contexts})`,
   );
 
   let expectedBytes = 0;
-  for (const asset of host.assets.values()) {
+  for (const [aid, asset] of host.assets.entries()) {
+    assert.ok(
+      asset.bytes.byteLength <= host.maxSingleAssetBytes,
+      `${ctx}: asset ${aid} (${asset.bytes.byteLength} B) exceeded maxSingleAssetBytes (${host.maxSingleAssetBytes})`,
+    );
     expectedBytes += asset.bytes.byteLength;
   }
   assert.equal(
@@ -209,7 +244,12 @@ function assertHostInvariants(host, islands, ctx) {
     expectedBytes,
     `${ctx}: totalAssetBytes (${host.totalAssetBytes}) drifted from sum (${expectedBytes})`,
   );
+  assert.ok(
+    host.totalAssetBytes <= host.maxTotalAssetBytes,
+    `${ctx}: totalAssetBytes (${host.totalAssetBytes}) exceeded maxTotalAssetBytes (${host.maxTotalAssetBytes})`,
+  );
 
+  const leasesPerSurface = new Map();
   for (const [leaseId, lease] of host.leases.entries()) {
     assert.ok(
       host.surfaces.has(lease.surfaceId),
@@ -219,11 +259,23 @@ function assertHostInvariants(host, islands, ctx) {
       host.assets.has(lease.assetId),
       `${ctx}: dangling lease ${leaseId} references unregistered asset ${lease.assetId}`,
     );
+    leasesPerSurface.set(lease.surfaceId, (leasesPerSurface.get(lease.surfaceId) || 0) + 1);
+  }
+  for (const [sid, count] of leasesPerSurface.entries()) {
+    assert.ok(
+      count <= host.maxLeasesPerSurface,
+      `${ctx}: surface ${sid} lease count (${count}) exceeded maxLeasesPerSurface (${host.maxLeasesPerSurface})`,
+    );
   }
 
   for (const [sid, rec] of host.surfaces.entries()) {
     if (rec.island) {
       assertIslandInvariants(rec.island, `${ctx}:surface=${sid}`);
+      if (rec.suspended) {
+        assert.equal(rec.island.suspended, true, `${ctx}: suspended surface ${sid} must have suspended island`);
+      } else if (!rec.evicted) {
+        assert.equal(rec.island.suspended, false, `${ctx}: active surface ${sid} must not hold suspended island`);
+      }
     }
   }
   for (const [sid, entry] of islands.entries()) {
@@ -231,156 +283,357 @@ function assertHostInvariants(host, islands, ctx) {
   }
 }
 
-async function runSeed(seed, steps) {
+async function runSeed(seed, steps, metrics) {
   const rng = makePrng(seed);
   const host = new BurinSurfaceAssetLeaseHost({
     maxActiveWebGL2Contexts: 2,
-    maxLeasesPerSurface: 4,
-    maxSingleAssetBytes: 4096,
-    maxTotalAssetBytes: 8192,
-    evictionTimeoutMs: 60_000,
+    maxLeasesPerSurface: 2,
+    maxSingleAssetBytes: 1024,
+    maxTotalAssetBytes: 1800,
+    evictionTimeoutMs: 5,
+    onEvictSurface: () => {
+      metrics.evictions += 1;
+    },
   });
 
   const surfaceIds = ["/s0", "/s1", "/s2", "/s3"];
-  const assetIds = ["rig_a.glb", "rig_b.glb", "tex_c.bin"];
+  const assetIds = ["rig_a.glb", "rig_b.glb", "rig_c.glb", "tex_c.bin", "tex_d.bin", "huge_e.bin"];
   const validGlb = makeValidGlbBytes();
+  const payloadFor = (aid, step) => {
+    if (aid.endsWith(".glb")) return validGlb;
+    if (aid === "huge_e.bin") return new Uint8Array(1200).fill(step & 0xff);
+    return new Uint8Array(700).fill(step & 0xff);
+  };
   const islands = new Map();
+  const ports = new Map();
 
-  const ensureIsland = (sid) => {
-    let entry = islands.get(sid);
-    if (!entry || entry.island.destroyed) {
-      const canvas = makeFakeCanvas();
-      entry = { canvas, island: new BurinWebGL2Island(canvas) };
-      islands.set(sid, entry);
-    }
+  const createFreshIsland = (sid) => {
+    const canvas = makeFakeCanvas();
+    const entry = { canvas, island: new BurinWebGL2Island(canvas) };
+    islands.set(sid, entry);
     return entry;
   };
 
-  for (let step = 0; step < steps; step++) {
-    const sid = surfaceIds[randInt(rng, surfaceIds.length)];
-    const aid = assetIds[randInt(rng, assetIds.length)];
-    const op = randInt(rng, 12);
-    const ctx = `seed=0x${seed.toString(16)} step=${step} op=${op}`;
+  try {
+    for (let step = 0; step < steps; step++) {
+      const sid = surfaceIds[randInt(rng, surfaceIds.length)];
+      const aid = assetIds[randInt(rng, assetIds.length)];
+      const op = randInt(rng, 14);
+      const ctx = `seed=0x${seed.toString(16)} step=${step} op=${op}`;
 
-    switch (op) {
-      case 0: {
-        // Register valid GLB or raw binary asset (some oneShot).
-        const isGlb = aid.endsWith(".glb");
-        const bytes = isGlb ? validGlb : new Uint8Array([1, 2, 3, 4, step & 0xff]);
-        try {
-          host.registerAsset(aid, {
-            bytes,
-            mimeType: isGlb ? "model/gltf-binary" : "application/octet-stream",
-            oneShot: rng() < 0.25,
+      switch (op) {
+        case 0: {
+          const isGlb = aid.endsWith(".glb");
+          const bytes = payloadFor(aid, step);
+          const prev = host.assets.get(aid);
+          const prevBytes = prev ? prev.bytes.byteLength : 0;
+          const expectTooLarge = bytes.byteLength > host.maxSingleAssetBytes;
+          const expectBudget = !expectTooLarge && (host.totalAssetBytes - prevBytes + bytes.byteLength > host.maxTotalAssetBytes);
+          try {
+            host.registerAsset(aid, {
+              bytes,
+              mimeType: isGlb ? "model/gltf-binary" : "application/octet-stream",
+              oneShot: rng() < 0.35,
+            });
+            assert.equal(expectTooLarge, false, `${ctx}: oversized asset should have thrown ERR_ASSET_TOO_LARGE`);
+            assert.equal(expectBudget, false, `${ctx}: over-budget asset should have thrown ERR_ASSET_BUDGET_EXCEEDED`);
+            metrics.assetRegistrations += 1;
+          } catch (err) {
+            if (expectTooLarge) {
+              assert.match(String(err.message), /ERR_ASSET_TOO_LARGE/, ctx);
+              metrics.tooLargeRejects += 1;
+            } else if (expectBudget) {
+              assert.match(String(err.message), /ERR_ASSET_BUDGET_EXCEEDED/, ctx);
+              metrics.budgetRejects += 1;
+            } else {
+              throw err;
+            }
+          }
+          break;
+        }
+        case 1: {
+          host.unregisterAsset(aid);
+          break;
+        }
+        case 2: {
+          // Always attach a fresh non-suspended island so host record and island start synchronized.
+          const entry = createFreshIsland(sid);
+          const port = makeMockPort();
+          ports.set(sid, port);
+          const allowed = rng() < 0.85 ? assetIds : assetIds.slice(0, 1);
+          host.attachSurface(sid, {
+            target: port,
+            island: entry.island,
+            usesWebGL2: true,
+            allowedAssets: allowed,
+            enforceSuspendAck: rng() < 0.6,
+            releaseContextOnSuspend: rng() < 0.6,
           });
-        } catch (err) {
-          assert.match(String(err.message), /ERR_ASSET_BUDGET_EXCEEDED/, ctx);
+          break;
         }
-        break;
-      }
-      case 1: {
-        host.unregisterAsset(aid);
-        break;
-      }
-      case 2: {
-        const entry = ensureIsland(sid);
-        const port = makeMockPort();
-        const allowed = rng() < 0.8 ? assetIds.slice(0, 1 + randInt(rng, assetIds.length)) : [];
-        host.attachSurface(sid, {
-          target: port,
-          island: entry.island,
-          usesWebGL2: true,
-          allowedAssets: allowed,
-          enforceSuspendAck: rng() < 0.5,
-          releaseContextOnSuspend: rng() < 0.5,
-        });
-        break;
-      }
-      case 3: {
-        host.detachSurface(sid);
-        break;
-      }
-      case 4: {
-        host.suspendSurface(sid, "adversary");
-        break;
-      }
-      case 5: {
-        host.resumeSurface(sid);
-        break;
-      }
-      case 6: {
-        const entry = islands.get(sid);
-        if (entry) {
-          if (rng() < 0.5) entry.canvas.triggerLoss();
-          else entry.canvas.triggerRestore();
+        case 3: {
+          host.detachSurface(sid);
+          ports.delete(sid);
+          break;
         }
-        break;
-      }
-      case 7: {
-        const entry = islands.get(sid);
-        if (entry) {
-          const glyphs = new Uint8Array(16).fill(0x5a);
-          entry.island.uploadGlyphAtlasR8(4, 4, glyphs);
-          entry.island.drawInstances(120, 80, new Uint8Array(64));
+        case 4: {
+          host.suspendSurface(sid, "adversary");
+          break;
         }
-        break;
-      }
-      case 8: {
-        const entry = islands.get(sid);
-        if (entry && rng() < 0.35) {
-          entry.island.destroy();
-          assert.equal(entry.island.resume(), false, `${ctx}: destroyed resume must return false`);
-          assert.equal(entry.island.suspend(), false, `${ctx}: destroyed suspend must return false`);
+        case 5: {
+          const recBefore = host.surfaces.get(sid);
+          const wasSuspended = Boolean(recBefore && recBefore.suspended);
+          const port = ports.get(sid);
+          const outBefore = port ? port.outbox.length : 0;
+          const resumed = host.resumeSurface(sid);
+          const recAfter = host.surfaces.get(sid);
+          if (!recBefore || recBefore.evicted || (recBefore.island && (recBefore.island.destroyed || !recBefore.island.gl))) {
+            assert.equal(resumed, false, `${ctx}: resumeSurface must fail on missing/evicted/destroyed surface`);
+          } else {
+            assert.equal(resumed, true, `${ctx}: resumeSurface must succeed on valid surface`);
+            assert.equal(recAfter.suspended, false, `${ctx}: resumed surface record must not be suspended`);
+            assert.equal(recAfter.island.suspended, false, `${ctx}: resumed island must not be suspended`);
+            if (recAfter.island._restoreQueued) {
+              metrics.deferredRestores += 1;
+            }
+            if (wasSuspended && port) {
+              assert.ok(port.outbox.length > outBefore, `${ctx}: resumeSurface must emit host:resume`);
+              const resumeMsg = port.outbox[port.outbox.length - 1];
+              assert.equal(resumeMsg.type, "host:resume", ctx);
+              const expectedPending = Boolean(
+                recAfter.island.contextLost ||
+                (recAfter.island.gl && recAfter.island.gl.isContextLost()) ||
+                recAfter.island._restorePending ||
+                recAfter.island._restoreQueued,
+              );
+              assert.equal(
+                resumeMsg.contextPendingRestore,
+                expectedPending,
+                `${ctx}: host:resume contextPendingRestore mismatch`,
+              );
+            }
+          }
+          break;
         }
-        break;
-      }
-      case 9: {
-        const rec = host.surfaces.get(sid);
-        const res = host.handleSurfaceMessage(sid, {
-          type: "surface:lease_req",
-          surfaceId: sid,
-          assetId: aid,
-          reqId: `req-${step}`,
-        });
-        if (rec && rec.suspended && res) {
-          assert.equal(res.ok, false, `${ctx}: suspended surface must not acquire lease`);
+        case 6: {
+          const entry = islands.get(sid);
+          if (entry) {
+            if (rng() < 0.5) entry.canvas.triggerLoss();
+            else entry.canvas.triggerRestore();
+          }
+          break;
         }
-        break;
-      }
-      case 10: {
-        const rec = host.surfaces.get(sid);
-        const res = host.handleSurfaceMessage(sid, {
-          type: "surface:asset_req",
-          surfaceId: sid,
-          assetId: aid,
-          reqId: `asset-${step}`,
-        });
-        if (rec && rec.suspended && res) {
-          assert.equal(res.ok, false, `${ctx}: suspended surface must not fetch asset`);
+        case 7: {
+          const entry = islands.get(sid);
+          if (entry) {
+            const before = entry.canvas.stats();
+            const canUpload = Boolean(
+              !entry.island.suspended &&
+              !entry.island.destroyed &&
+              !entry.island.contextLost &&
+              entry.island._glResourcesAllocated,
+            );
+            const canDraw = Boolean(canUpload && !before.lost);
+            const glyphs = new Uint8Array(16).fill(0x5a);
+            entry.island.uploadGlyphAtlasR8(4, 4, glyphs);
+            entry.island.drawInstances(120, 80, new Uint8Array(128));
+            const after = entry.canvas.stats();
+            if (canUpload) {
+              assert.equal(after.texUploads, before.texUploads + 1, `${ctx}: active island must upload glyph atlas`);
+              metrics.texUploadIncrements += 1;
+            } else {
+              assert.equal(after.texUploads, before.texUploads, `${ctx}: suspended/lost island must skip texImage2D`);
+            }
+            if (canDraw) {
+              assert.equal(after.drawCalls, before.drawCalls + 1, `${ctx}: active island must issue drawArraysInstanced`);
+              metrics.drawIncrements += 1;
+            } else {
+              assert.equal(after.drawCalls, before.drawCalls, `${ctx}: inactive/lost island must skip drawArraysInstanced`);
+            }
+          }
+          break;
         }
-        break;
+        case 8: {
+          const entry = islands.get(sid);
+          const rec = host.surfaces.get(sid);
+          if (entry && (!rec || rec.suspended) && rng() < 0.35) {
+            entry.island.destroy();
+            assert.equal(entry.island.resume(), false, `${ctx}: destroyed resume must return false`);
+            assert.equal(entry.island.suspend(), false, `${ctx}: destroyed suspend must return false`);
+          }
+          break;
+        }
+        case 9: {
+          const rec = host.surfaces.get(sid);
+          const port = ports.get(sid);
+          if (rec && port) {
+            const burst = (!rec.suspended && rng() < 0.5) ? 3 : 1;
+            for (let b = 0; b < burst; b++) {
+              const reqId = `req-${step}-${b}`;
+              const outBefore = port.outbox.length;
+              const regIds = [...host.assets.keys()];
+              const unleasedReg = regIds.filter((id) => ![...host.leases.values()].some((l) => l.surfaceId === sid && l.assetId === id));
+              const targetAid = (unleasedReg.length > 0 && rng() < 0.85) ? unleasedReg[randInt(rng, unleasedReg.length)] : (regIds.length > 0 && rng() < 0.5 ? regIds[randInt(rng, regIds.length)] : aid);
+              const existedBefore = host.assets.has(targetAid);
+              const hadLeaseBefore = [...host.leases.values()].some((l) => l.surfaceId === sid && l.assetId === targetAid);
+              const surfaceLeaseCountBefore = [...host.leases.values()].filter((l) => l.surfaceId === sid).length;
+              port.deliver({
+                type: "surface:lease_req",
+                surfaceId: sid,
+                assetId: targetAid,
+                reqId,
+              });
+              assert.equal(port.outbox.length, outBefore + 1, `${ctx}: surface:lease_req must emit exactly one reply`);
+              const reply = port.outbox[outBefore];
+              assert.equal(reply.type, "host:lease_res", ctx);
+              assert.equal(reply.reqId, reqId, ctx);
+              assert.equal(reply.surfaceId, sid, ctx);
+              if (rec.suspended) {
+                assert.equal(reply.ok, false, ctx);
+                assert.equal(reply.error, "ERR_SURFACE_SUSPENDED", ctx);
+              } else if (!rec.allowedAssets.has(targetAid)) {
+                assert.equal(reply.ok, false, ctx);
+                assert.equal(reply.error, "ERR_ASSET_FORBIDDEN", ctx);
+              } else if (!existedBefore) {
+                assert.equal(reply.ok, false, ctx);
+                assert.equal(reply.error, "ERR_ASSET_NOT_FOUND", ctx);
+              } else if (!hadLeaseBefore && surfaceLeaseCountBefore >= host.maxLeasesPerSurface) {
+                assert.equal(reply.ok, false, ctx);
+                assert.equal(reply.error, "ERR_LEASE_LIMIT_EXCEEDED", ctx);
+                metrics.leaseLimitRejects += 1;
+              } else {
+                assert.equal(reply.ok, true, ctx);
+                assert.ok(Number.isInteger(reply.leaseId) && reply.leaseId > 0, ctx);
+                metrics.leaseGrants += 1;
+              }
+            }
+          }
+          break;
+        }
+        case 10: {
+          const rec = host.surfaces.get(sid);
+          const port = ports.get(sid);
+          if (rec && port) {
+            const reqId = `asset-${step}`;
+            const outBefore = port.outbox.length;
+            const assetBefore = host.assets.get(aid);
+            const wasOneShot = Boolean(assetBefore && assetBefore.oneShot);
+            const expectedLen = assetBefore ? assetBefore.bytes.byteLength : 0;
+            port.deliver({
+              type: "surface:asset_req",
+              surfaceId: sid,
+              assetId: aid,
+              reqId,
+            });
+            assert.equal(port.outbox.length, outBefore + 1, `${ctx}: surface:asset_req must emit exactly one reply`);
+            const reply = port.outbox[outBefore];
+            assert.equal(reply.type, "host:asset_res", ctx);
+            assert.equal(reply.reqId, reqId, ctx);
+            if (rec.suspended) {
+              assert.equal(reply.ok, false, ctx);
+              assert.equal(reply.error, "ERR_SURFACE_SUSPENDED", ctx);
+            } else if (!rec.allowedAssets.has(aid)) {
+              assert.equal(reply.ok, false, ctx);
+              assert.equal(reply.error, "ERR_ASSET_FORBIDDEN", ctx);
+            } else if (!assetBefore) {
+              assert.equal(reply.ok, false, ctx);
+              assert.equal(reply.error, "ERR_ASSET_NOT_FOUND", ctx);
+            } else {
+              assert.equal(reply.ok, true, ctx);
+              assert.equal(reply.byteLength, expectedLen, ctx);
+              assert.ok(reply.buffer instanceof ArrayBuffer && reply.buffer.byteLength === expectedLen, ctx);
+              metrics.assetFetches += 1;
+              if (wasOneShot) {
+                assert.equal(host.assets.has(aid), false, `${ctx}: one-shot asset must be consumed after delivery`);
+                const retryBefore = port.outbox.length;
+                port.deliver({
+                  type: "surface:asset_req",
+                  surfaceId: sid,
+                  assetId: aid,
+                  reqId: `${reqId}-retry`,
+                });
+                assert.equal(port.outbox.length, retryBefore + 1, ctx);
+                assert.equal(port.outbox[retryBefore].ok, false, ctx);
+                assert.equal(port.outbox[retryBefore].error, "ERR_ASSET_NOT_FOUND", ctx);
+                metrics.oneShotConsumes += 1;
+              }
+            }
+          }
+          break;
+        }
+        case 11: {
+          // Valid and stale surface:suspend_ack delivery through mock port.
+          const rec = host.surfaces.get(sid);
+          const port = ports.get(sid);
+          if (rec && port && rec.suspended) {
+            const sendValid = rng() < 0.5;
+            const outBefore = port.outbox.length;
+            port.deliver({
+              type: "surface:suspend_ack",
+              surfaceId: sid,
+              suspendId: sendValid ? rec.suspendId : rec.suspendId + 999,
+              reqId: `ack-${step}`,
+            });
+            assert.equal(port.outbox.length, outBefore + 1, `${ctx}: suspend_ack must emit reply`);
+            const reply = port.outbox[outBefore];
+            assert.equal(reply.type, "host:suspend_ack_ok", ctx);
+            if (sendValid) {
+              assert.equal(reply.ok, true, `${ctx}: matching suspend_ack must succeed`);
+              assert.equal(rec._evictTimer, null, `${ctx}: matching suspend_ack must clear eviction timer`);
+              metrics.validSuspendAcks += 1;
+            } else {
+              assert.equal(reply.ok, false, `${ctx}: stale suspend_ack must be rejected`);
+              metrics.staleSuspendAcks += 1;
+            }
+          }
+          break;
+        }
+        case 12: {
+          // Flush queued async WebGL context loss/restore events and allow short eviction timers to fire.
+          for (const entry of islands.values()) {
+            entry.canvas.flushEvents(2);
+          }
+          if (rng() < 0.35) {
+            await new Promise((r) => setTimeout(r, 10));
+            for (const entry of islands.values()) {
+              entry.canvas.flushEvents(4);
+            }
+          }
+          break;
+        }
+        case 13: {
+          // Hostile / malformed messages must never throw uncaught exceptions.
+          const port = ports.get(sid);
+          const hostileMsgs = [
+            null,
+            undefined,
+            42,
+            { type: "toString", surfaceId: "wrong" },
+            { type: "__proto__", surfaceId: sid },
+            { type: "surface:scene_pose", surfaceId: sid, leaseId: "bogus", camera: "not-obj" },
+            { type: "surface:suspend_ack", surfaceId: sid, suspendId: 999999 },
+            { type: "surface:lease_release", surfaceId: sid, leaseId: "nonexistent" },
+          ];
+          const chosen = hostileMsgs[randInt(rng, hostileMsgs.length)];
+          if (port) port.deliver(chosen);
+          else host.handleSurfaceMessage(sid, chosen);
+          break;
+        }
       }
-      case 11: {
-        // Hostile / malformed messages must never throw uncaught exceptions.
-        const hostileMsgs = [
-          null,
-          undefined,
-          42,
-          { type: "toString", surfaceId: "wrong" },
-          { type: "__proto__", surfaceId: sid },
-          { type: "surface:scene_pose", surfaceId: sid, leaseId: "bogus", camera: "not-obj" },
-          { type: "surface:suspend_ack", surfaceId: sid, suspendId: 999999 },
-          { type: "surface:lease_release", surfaceId: sid, leaseId: "nonexistent" },
-        ];
-        host.handleSurfaceMessage(sid, hostileMsgs[randInt(rng, hostileMsgs.length)]);
-        break;
-      }
+
+      assertHostInvariants(host, islands, ctx);
     }
 
-    assertHostInvariants(host, islands, ctx);
+    // Drain any pending async restore/loss events and verify invariants hold at rest.
+    await new Promise((r) => setTimeout(r, 15));
+    for (const entry of islands.values()) {
+      entry.canvas.flushEvents(16);
+    }
+    assertHostInvariants(host, islands, `seed=0x${seed.toString(16)} post-drain`);
+  } finally {
+    host.destroy();
   }
 
-  host.destroy();
   assert.equal(host.surfaces.size, 0, "host.destroy() must detach all surfaces");
   assert.equal(host.leases.size, 0, "host.destroy() must revoke all leases");
   assert.equal(host.assets.size, 0, "host.destroy() must clear all assets");
@@ -396,11 +649,35 @@ async function runSeed(seed, steps) {
   }
 }
 
+const metrics = {
+  assetRegistrations: 0,
+  tooLargeRejects: 0,
+  budgetRejects: 0,
+  leaseGrants: 0,
+  leaseLimitRejects: 0,
+  assetFetches: 0,
+  oneShotConsumes: 0,
+  validSuspendAcks: 0,
+  staleSuspendAcks: 0,
+  evictions: 0,
+  drawIncrements: 0,
+  texUploadIncrements: 0,
+  deferredRestores: 0,
+};
+
 const seeds = [0xb0120001, 0xb0120002, 0xb0120003, 0xb0120004];
 const stepsPerSeed = 300;
 for (const seed of seeds) {
-  await runSeed(seed, stepsPerSeed);
+  await runSeed(seed, stepsPerSeed, metrics);
 }
+
+for (const [k, v] of Object.entries(metrics)) {
+  assert.ok(v > 0, `web_adversary: expected non-zero coverage for ${k}, got ${v}`);
+}
+
 console.log(
-  `web_adversary: PASS (${seeds.length} seeds x ${stepsPerSeed} steps = ${seeds.length * stepsPerSeed} ops, 0 invariant violations)`,
+  `web_adversary: PASS (${seeds.length} seeds x ${stepsPerSeed} steps = ${seeds.length * stepsPerSeed} ops, 0 invariant violations; ` +
+  `leases=${metrics.leaseGrants}, leaseCaps=${metrics.leaseLimitRejects}, fetches=${metrics.assetFetches}, oneShot=${metrics.oneShotConsumes}, ` +
+  `tooLarge=${metrics.tooLargeRejects}, budgetCaps=${metrics.budgetRejects}, acks=${metrics.validSuspendAcks}/${metrics.staleSuspendAcks}, ` +
+  `evictions=${metrics.evictions}, draws=${metrics.drawIncrements}, deferredRestores=${metrics.deferredRestores})`,
 );
