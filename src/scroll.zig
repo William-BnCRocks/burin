@@ -21,6 +21,17 @@ pub fn rubberBandOffset(raw_overscroll: f32, dimension: f32, coeff: f32) f32 {
     return if (raw_overscroll < 0.0) -mag else mag;
 }
 
+/// Exact inverse of `rubberBandOffset` so catching a viewport mid-overscroll in `beginDrag`
+/// preserves the displayed offset on a zero-distance `dragBy`.
+pub fn inverseRubberBandOffset(displayed_overscroll: f32, dimension: f32, coeff: f32) f32 {
+    if (!std.math.isFinite(displayed_overscroll) or displayed_overscroll == 0.0) return 0.0;
+    const d = @max(1.0, if (std.math.isFinite(dimension)) dimension else 1.0);
+    const c = std.math.clamp(if (std.math.isFinite(coeff)) coeff else 0.55, 0.05, 1.0);
+    const y = @min(@abs(displayed_overscroll), d * 0.999);
+    const raw = (d * y) / (c * (d - y));
+    return if (displayed_overscroll < 0.0) -raw else raw;
+}
+
 /// Closed-form resting-position projection for exponential inertial glide (`v(t) = v0 * exp(-decel_rate * t)`)
 /// terminating when `|v(t)| <= stop_vel_eps`.
 pub fn projectRestOffset(offset: f32, vel: f32, decel_rate: f32, stop_vel_eps: f32) f32 {
@@ -94,8 +105,8 @@ pub const ScrollViewport = struct {
     /// Starts an interactive pointer/touch drag, capturing current offsets and cancelling active glides.
     pub fn beginDrag(self: *ScrollViewport) void {
         self.dragging = true;
-        self.drag_raw_x = self.offset_x;
-        self.drag_raw_y = self.offset_y;
+        self.drag_raw_x = unmapDragFromRubberBand(self.offset_x, self.maxOffsetX(), self.viewport_w, self.rubber_coeff);
+        self.drag_raw_y = unmapDragFromRubberBand(self.offset_y, self.maxOffsetY(), self.viewport_h, self.rubber_coeff);
         self.vel_x = 0.0;
         self.vel_y = 0.0;
         self.rubber_x = false;
@@ -305,6 +316,16 @@ fn mapDragWithRubberBand(raw: f32, max_offset: f32, dimension: f32, coeff: f32) 
     return raw;
 }
 
+fn unmapDragFromRubberBand(displayed: f32, max_offset: f32, dimension: f32, coeff: f32) f32 {
+    if (displayed < 0.0) {
+        return inverseRubberBandOffset(displayed, dimension, coeff);
+    }
+    if (displayed > max_offset) {
+        return max_offset + inverseRubberBandOffset(displayed - max_offset, dimension, coeff);
+    }
+    return displayed;
+}
+
 fn stepAxis(
     offset: *f32,
     vel: *f32,
@@ -482,4 +503,18 @@ test "projectRestOffset matches simulated inertial glide and endDragWithSnap tar
     }
     try std.testing.expect(!vp_snap.isAnimating());
     try std.testing.expectApproxEqAbs(expected_snap, vp_snap.offset_y, 0.2);
+}
+
+test "beginDrag mid-overscroll preserves displayed offset on zero-distance dragBy" {
+    var table: ScrollTable = .{};
+    const vp = try table.upsert(40, 320, 400, 320, 1600);
+    vp.beginDrag();
+    vp.dragBy(0, -180);
+    const caught_y = vp.offset_y;
+    vp.endDrag(0, 0);
+
+    // Re-catch mid-overscroll before it settles back to 0.
+    vp.beginDrag();
+    vp.dragBy(0, 0);
+    try std.testing.expectApproxEqAbs(caught_y, vp.offset_y, 0.01);
 }
