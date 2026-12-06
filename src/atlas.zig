@@ -1214,20 +1214,87 @@ test "GlyphAtlas: emitTextStyled applies tracking_px matching measureTextStyled"
     try std.testing.expectApproxEqAbs(cell + 4.0, dx12, 0.05);
 }
 
+fn runWorkerOnBoundedStack(comptime Worker: type, worker: *Worker, stack_size: usize) !void {
+    const builtin = @import("builtin");
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) {
+        const Win32 = struct {
+            const HANDLE = *anyopaque;
+            const DWORD = u32;
+            const BOOL = i32;
+            const STACK_SIZE_PARAM_IS_A_RESERVATION: DWORD = 0x00010000;
+            const INFINITE: DWORD = 0xFFFFFFFF;
+            const WAIT_OBJECT_0: DWORD = 0;
+
+            extern "kernel32" fn CreateThread(
+                lpThreadAttributes: ?*anyopaque,
+                dwStackSize: usize,
+                lpStartAddress: *const fn (?*anyopaque) callconv(.winapi) DWORD,
+                lpParameter: ?*anyopaque,
+                dwCreationFlags: DWORD,
+                lpThreadId: ?*DWORD,
+            ) callconv(.winapi) ?HANDLE;
+
+            extern "kernel32" fn WaitForSingleObject(
+                hHandle: HANDLE,
+                dwMilliseconds: DWORD,
+            ) callconv(.winapi) DWORD;
+
+            extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+
+            fn entry(raw: ?*anyopaque) callconv(.winapi) DWORD {
+                const ctx: *Worker = @ptrCast(@alignCast(raw.?));
+                ctx.run();
+                return 0;
+            }
+        };
+
+        const handle = Win32.CreateThread(
+            null,
+            stack_size,
+            Win32.entry,
+            @ptrCast(worker),
+            Win32.STACK_SIZE_PARAM_IS_A_RESERVATION,
+            null,
+        ) orelse return error.Win32CreateThreadFailed;
+        defer _ = Win32.CloseHandle(handle);
+
+        if (Win32.WaitForSingleObject(handle, Win32.INFINITE) != Win32.WAIT_OBJECT_0) {
+            return error.Win32WaitFailed;
+        }
+    } else {
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Worker.run, .{worker});
+        thread.join();
+    }
+}
+
 test "GlyphAtlas.initInPlace works on a bounded 512KB stack thread" {
+    const stack_budget: usize = 512 * 1024;
+    try std.testing.expect(@sizeOf(GlyphAtlas) > stack_budget);
+
     const Worker = struct {
-        fn run() void {
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runInner(_: *@This()) !void {
             const alloc = std.testing.allocator;
-            const atlas = alloc.create(GlyphAtlas) catch @panic("OOM");
+            const atlas = try alloc.create(GlyphAtlas);
             defer alloc.destroy(atlas);
             atlas.initInPlace();
-            std.debug.assert(atlas.entry_count == 0);
-            std.debug.assert(atlas.scale_factor == 1.0);
-            const g = atlas.getOrRasterize('A', 16) catch @panic("rasterize failed");
-            std.debug.assert(g.occupied);
-            std.debug.assert(atlas.entry_count == 1);
+            try std.testing.expectEqual(@as(u32, 0), atlas.entry_count);
+            try std.testing.expectEqual(@as(f32, 1.0), atlas.scale_factor);
+            const g = try atlas.getOrRasterize('A', 16);
+            try std.testing.expect(g.occupied);
+            try std.testing.expectEqual(@as(u32, 1), atlas.entry_count);
         }
     };
-    const t = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, Worker.run, .{});
-    t.join();
+
+    var worker: Worker = .{};
+    try runWorkerOnBoundedStack(Worker, &worker, stack_budget);
+    if (worker.err) |e| return e;
 }
