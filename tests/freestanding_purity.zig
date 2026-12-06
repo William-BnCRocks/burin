@@ -42,4 +42,6 @@ comptime {
     }
 }
 
-export fn _burin_freestanding_purity_anchor() callconv(.c) void {}
+export fn _start() callconv(.c) noreturn {
+    while (true) {}
+}
