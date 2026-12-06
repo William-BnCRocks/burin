@@ -26,6 +26,7 @@ pub const image_atlas = @import("image_atlas.zig");
 pub const contracts = @import("contracts.zig");
 pub const scroll = @import("scroll.zig");
 pub const input = @import("input.zig");
+pub const keymap = @import("keymap.zig");
 pub const virtual_list = @import("virtual_list.zig");
 pub const text_layout = @import("text_layout.zig");
 pub const kit = @import("kit.zig");
@@ -87,6 +88,7 @@ test {
     _ = contracts;
     _ = scroll;
     _ = input;
+    _ = keymap;
     _ = virtual_list;
     _ = text_layout;
     _ = kit;
