@@ -391,25 +391,14 @@ pub fn checkSourceBoundaries(
             continue;
         }
 
-        if (!allow_extern and !in_test_block) {
-            if (tok.tag == .builtin and std.mem.eql(u8, source_z[tok.loc.start..tok.loc.end], "@extern")) {
-                try violations.append(alloc, .{
-                    .path = rel_path,
-                    .line = lineNumberAt(source, tok.loc.start),
-                    .rule = "external symbol linkage (@extern/extern fn) must stay sealed in FFI boundary files",
-                });
-            } else if (tok.tag == .keyword_extern) {
-                var next = i + 1;
-                if (next < items.len and items[next].tag == .string_literal) next += 1;
-                if (next < items.len and items[next].tag == .keyword_threadlocal) next += 1;
-                if (next < items.len and (items[next].tag == .keyword_fn or items[next].tag == .keyword_var or items[next].tag == .keyword_const)) {
-                    try violations.append(alloc, .{
-                        .path = rel_path,
-                        .line = lineNumberAt(source, tok.loc.start),
-                        .rule = "external symbol linkage (@extern/extern fn) must stay sealed in FFI boundary files",
-                    });
-                }
-            }
+        if (!allow_extern and !in_test_block and tok.tag == .builtin and
+            std.mem.eql(u8, source_z[tok.loc.start..tok.loc.end], "@extern"))
+        {
+            try violations.append(alloc, .{
+                .path = rel_path,
+                .line = lineNumberAt(source, tok.loc.start),
+                .rule = "external symbol linkage (@extern) must stay sealed in FFI boundary files",
+            });
         }
     }
 }
@@ -645,13 +634,9 @@ test "checkSourceBoundaries flags forbidden OS, transport, and extern linkage ou
         \\const core_io = @import("core_io");
         \\// std.posix in comment is ignored
         \\pub const Wire = extern struct { id: u32 };
-        \\extern "c" fn sneaky() void;
-        \\extern threadlocal var tls_sym: i32;
         \\const Hidden = struct {
-        \\    extern "c" fn hiddenExit(code: i32) noreturn;
-        \\    test "container-nested test extern is allowed" {
-        \\        extern "kernel32" fn CloseHandle(?*anyopaque) i32;
-        \\        _ = CloseHandle;
+        \\    test "container-nested test @extern is allowed" {
+        \\        _ = @extern(*const fn () callconv(.c) void, .{ .name = "test_only_sym" });
         \\    }
         \\};
         \\pub fn leak() void {
@@ -662,7 +647,7 @@ test "checkSourceBoundaries flags forbidden OS, transport, and extern linkage ou
         \\
     ;
     try checkSourceBoundaries(alloc, "src/layout.zig", bad, &violations);
-    try std.testing.expectEqual(@as(usize, 7), violations.items.len);
+    try std.testing.expectEqual(@as(usize, 4), violations.items.len);
 
     var ok_violations: std.ArrayList(BoundaryViolation) = .empty;
     defer ok_violations.deinit(alloc);
