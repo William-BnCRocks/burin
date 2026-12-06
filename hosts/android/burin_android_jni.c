@@ -9,6 +9,7 @@
 
 #include "burin_android_host.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,6 +27,7 @@ struct BurinAndroidSession {
     uint8_t              initialized;
     uint8_t              low_memory;
     uint8_t              surface_attached;
+    uint8_t              gpu_instanced;
 
     BurinHandle         *kernel;
     EtchHandle          *etch;
@@ -135,6 +137,7 @@ static void burin_android_session_reset_fields(BurinAndroidSession *s) {
     memset(&s->cb, 0, sizeof(s->cb));
     s->low_memory = 0;
     s->surface_attached = 0;
+    s->gpu_instanced = 0;
     s->initialized = 0;
 }
 
@@ -144,7 +147,8 @@ static int burin_android_session_init_in_place(
     const BurinMobileCallbacks *cb
 ) {
     if (!s) return -1;
-    if (cfg && cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
+    if (cfg && (cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN ||
+                cfg->render_mode > (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED)) {
         return -1;
     }
     uint32_t req_w = (cfg && cfg->width) ? cfg->width : 412U;
@@ -221,11 +225,14 @@ static int burin_android_session_init_in_place(
     );
     (void)burin_android_send_viewport(s, s->rt.width, s->rt.height, s->rt.scale_factor);
 
-    s->rgba_cap = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
-    s->rgba     = (uint8_t *)calloc(1U, s->rgba_cap);
-    if (!s->rgba) {
-        burin_android_session_reset_fields(s);
-        return -2;
+    s->gpu_instanced = (s->cfg.render_mode == (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED) ? 1U : 0U;
+    if (!s->gpu_instanced) {
+        s->rgba_cap = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
+        s->rgba     = (uint8_t *)calloc(1U, s->rgba_cap);
+        if (!s->rgba) {
+            burin_android_session_reset_fields(s);
+            return -2;
+        }
     }
 
     s->surface_attached = 1U;
@@ -306,12 +313,14 @@ int burin_android_session_resize(
     if (!burin_android_is_finite(scale_factor) || orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
         return -1;
     }
-    size_t needed = (size_t)width * (size_t)height * 4U;
-    if (needed > s->rgba_cap) {
-        uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
-        if (!next_buf) return -2;
-        s->rgba     = next_buf;
-        s->rgba_cap = needed;
+    if (!s->gpu_instanced) {
+        size_t needed = (size_t)width * (size_t)height * 4U;
+        if (needed > s->rgba_cap) {
+            uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
+            if (!next_buf) return -2;
+            s->rgba     = next_buf;
+            s->rgba_cap = needed;
+        }
     }
     float next_scale = (scale_factor >= 0.5f && scale_factor <= 4.0f)
                            ? scale_factor
@@ -354,12 +363,13 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
     const BurinInstance *instances = NULL;
     uint32_t instance_count = 0;
     if (s->cb.on_frame) {
-        if (s->rgba) {
+        uint8_t *cpu_fb = s->gpu_instanced ? NULL : s->rgba;
+        if (cpu_fb) {
             (void)burin_rasterize_instances_rgba(
                 NULL,
                 0U,
                 s->atlas,
-                s->rgba,
+                cpu_fb,
                 s->rt.width,
                 s->rt.height,
                 1.0f,
@@ -373,16 +383,16 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
             s->rt.height,
             s->rt.scale_factor,
             dt_ns,
-            s->rgba,
+            cpu_fb,
             &instances,
             &instance_count
         );
-        if (s->rgba && instances && instance_count > 0) {
+        if (cpu_fb && instances && instance_count > 0) {
             (void)burin_rasterize_instances_rgba(
                 instances,
                 instance_count,
                 s->atlas,
-                s->rgba,
+                cpu_fb,
                 s->rt.width,
                 s->rt.height,
                 1.0f,
@@ -392,7 +402,7 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
     } else if (s->kernel) {
         instance_count = burin_kernel_step(s->kernel, dt_ns);
         instances      = burin_kernel_draw_list_ptr(s->kernel);
-        if (s->rgba) {
+        if (!s->gpu_instanced && s->rgba) {
             (void)burin_kernel_rasterize_rgba(
                 s->kernel,
                 s->rgba,
@@ -786,6 +796,120 @@ const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroid
     return &s->rt;
 }
 
+int burin_android_session_set_gpu_mode(BurinAndroidSession *s, uint8_t enabled) {
+    if (!s || !s->initialized) return -1;
+    if (enabled) {
+        if (s->rgba) {
+            free(s->rgba);
+            s->rgba = NULL;
+        }
+        s->rgba_cap        = 0;
+        s->gpu_instanced   = 1U;
+        s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
+        return 0;
+    }
+    if (!s->rgba) {
+        size_t needed = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
+        if (needed == 0U) return -1;
+        uint8_t *buf = (uint8_t *)calloc(1U, needed);
+        if (!buf) return -2;
+        s->rgba     = buf;
+        s->rgba_cap = needed;
+    }
+    s->gpu_instanced   = 0U;
+    s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
+    return 0;
+}
+
+uint8_t burin_android_session_is_gpu_mode(const BurinAndroidSession *s) {
+    if (!s || !s->initialized) return 0U;
+    return s->gpu_instanced;
+}
+
+BurinAtlasHandle *burin_android_session_atlas(BurinAndroidSession *s) {
+    if (!s || !s->initialized) return NULL;
+    return s->atlas;
+}
+
+int burin_android_session_load_ttf(
+    BurinAndroidSession *s,
+    uint8_t              weight,
+    const uint8_t       *ttf_bytes,
+    uint32_t             ttf_len
+) {
+    if (!s || !s->initialized || !s->atlas || !ttf_bytes || ttf_len == 0U) return -1;
+    return (int)burin_atlas_load_ttf_slice(s->atlas, weight, ttf_bytes, ttf_len);
+}
+
+static int burin_android_load_ttf_file(BurinAtlasHandle *atlas, uint8_t weight, const char *path) {
+    if (!atlas || !path) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -2;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -2;
+    }
+    long sz = ftell(fp);
+    if (sz <= 0 || sz > 16L * 1024L * 1024L) {
+        fclose(fp);
+        return -2;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return -2;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(fp);
+        return -3;
+    }
+    size_t got = fread(buf, 1U, (size_t)sz, fp);
+    fclose(fp);
+    int rc = -2;
+    if (got == (size_t)sz) {
+        rc = (int)burin_atlas_load_ttf_slice(atlas, weight, buf, (uint32_t)got);
+    }
+    free(buf);
+    return rc;
+}
+
+int burin_android_load_system_fonts(BurinAtlasHandle *atlas) {
+    if (!atlas) return -1;
+    static const char *const kRegularPaths[] = {
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/NotoSans-Regular.ttf",
+        "/system/fonts/DroidSans.ttf"
+    };
+    static const char *const kMediumPaths[] = {
+        "/system/fonts/Roboto-Medium.ttf"
+    };
+    static const char *const kBoldPaths[] = {
+        "/system/fonts/Roboto-Bold.ttf",
+        "/system/fonts/NotoSans-Bold.ttf",
+        "/system/fonts/DroidSans-Bold.ttf"
+    };
+    int loaded = 0;
+    for (size_t i = 0; i < sizeof(kRegularPaths) / sizeof(kRegularPaths[0]); ++i) {
+        if (burin_android_load_ttf_file(atlas, BURIN_FONT_REGULAR, kRegularPaths[i]) == 0) {
+            loaded++;
+            break;
+        }
+    }
+    for (size_t i = 0; i < sizeof(kMediumPaths) / sizeof(kMediumPaths[0]); ++i) {
+        if (burin_android_load_ttf_file(atlas, BURIN_FONT_MEDIUM, kMediumPaths[i]) == 0) {
+            loaded++;
+            break;
+        }
+    }
+    for (size_t i = 0; i < sizeof(kBoldPaths) / sizeof(kBoldPaths[0]); ++i) {
+        if (burin_android_load_ttf_file(atlas, BURIN_FONT_BOLD, kBoldPaths[i]) == 0) {
+            loaded++;
+            break;
+        }
+    }
+    return loaded > 0 ? 0 : -2;
+}
+
 /* =========================================================================
  * Default Single-Host C Shim API (wraps g_and_default_session)
  * ========================================================================= */
@@ -922,6 +1046,22 @@ const BurinInstance *burin_android_host_instances(uint32_t *out_count) {
 
 const BurinMobileRuntime *burin_android_host_runtime_state(void) {
     return burin_android_session_runtime_state(&g_and_default_session);
+}
+
+int burin_android_host_set_gpu_mode(uint8_t enabled) {
+    return burin_android_session_set_gpu_mode(&g_and_default_session, enabled);
+}
+
+BurinAtlasHandle *burin_android_host_atlas(void) {
+    return burin_android_session_atlas(&g_and_default_session);
+}
+
+int burin_android_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len) {
+    return burin_android_session_load_ttf(&g_and_default_session, weight, ttf_bytes, ttf_len);
+}
+
+int burin_android_host_load_system_fonts(void) {
+    return burin_android_load_system_fonts(burin_android_session_atlas(&g_and_default_session));
 }
 
 #ifdef BURIN_ANDROID_HAS_JNI
@@ -1223,6 +1363,125 @@ JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeOnLifecycle(
     BurinAndroidSession *s = burin_android_from_jlong(handle);
     if (!s || lifecycle_state < 0 || lifecycle_state > 3) return;
     burin_android_session_on_lifecycle(s, (uint8_t)lifecycle_state);
+}
+
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeSetGpuMode(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jboolean enabled
+) {
+    (void)env;
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!s) return -1;
+    return (jint)burin_android_session_set_gpu_mode(s, enabled ? 1U : 0U);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_burin_host_BurinHostView_nativeGetGles3VertexShader(
+    JNIEnv *env,
+    jobject thiz
+) {
+    (void)thiz;
+    if (!env) return NULL;
+    uint32_t len = 0U;
+    const uint8_t *src = burin_shader_gles3_vertex(&len);
+    if (!src || len == 0U) return NULL;
+    return (*env)->NewStringUTF(env, (const char *)src);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_burin_host_BurinHostView_nativeGetGles3FragmentShader(
+    JNIEnv *env,
+    jobject thiz
+) {
+    (void)thiz;
+    if (!env) return NULL;
+    uint32_t len = 0U;
+    const uint8_t *src = burin_shader_gles3_fragment(&len);
+    if (!src || len == 0U) return NULL;
+    return (*env)->NewStringUTF(env, (const char *)src);
+}
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyInstancesBytes(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jobject out_direct_buf
+) {
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!env || !s || !out_direct_buf) return -1;
+    uint32_t count = 0U;
+    const BurinInstance *insts = burin_android_session_instances(s, &count);
+    if (!insts || count == 0U) return 0;
+    jlong cap = (*env)->GetDirectBufferCapacity(env, out_direct_buf);
+    void *dst = (*env)->GetDirectBufferAddress(env, out_direct_buf);
+    if (!dst || cap <= 0) return -1;
+    size_t needed = (size_t)count * sizeof(BurinInstance);
+    if ((size_t)cap < needed) {
+        return (needed <= (size_t)INT32_MAX) ? -(jint)needed : -1;
+    }
+    memcpy(dst, insts, needed);
+    return (jint)count;
+}
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyAtlasR8IfChanged(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jint last_gen,
+    jobject out_direct_buf,
+    jintArray out_meta
+) {
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!env || !s || !out_direct_buf) return -1;
+    uint32_t w = 0U, h = 0U, gen = 0U;
+    const uint8_t *px = burin_atlas_pixels_r8(burin_android_session_atlas(s), &w, &h, &gen);
+    if (!px || w == 0U || h == 0U) return -1;
+    if ((jint)gen == last_gen) return 0;
+    size_t needed = (size_t)w * (size_t)h;
+    jlong cap = (*env)->GetDirectBufferCapacity(env, out_direct_buf);
+    void *dst = (*env)->GetDirectBufferAddress(env, out_direct_buf);
+    if (!dst || cap < (jlong)needed) return -2;
+    memcpy(dst, px, needed);
+    if (out_meta && (*env)->GetArrayLength(env, out_meta) >= 3) {
+        jint meta[3] = { (jint)w, (jint)h, (jint)gen };
+        (*env)->SetIntArrayRegion(env, out_meta, 0, 3, meta);
+    }
+    return 1;
+}
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeLoadSystemFonts(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle
+) {
+    (void)env;
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!s) return -1;
+    return (jint)burin_android_load_system_fonts(burin_android_session_atlas(s));
+}
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeLoadTtf(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jint weight,
+    jbyteArray ttf_bytes
+) {
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!env || !s || !ttf_bytes || weight < 0 || weight > 3) return -1;
+    jsize len = (*env)->GetArrayLength(env, ttf_bytes);
+    if (len <= 0) return -1;
+    jbyte *bytes = (*env)->GetByteArrayElements(env, ttf_bytes, NULL);
+    if (!bytes) return -1;
+    int rc = burin_android_session_load_ttf(s, (uint8_t)weight, (const uint8_t *)bytes, (uint32_t)len);
+    (*env)->ReleaseByteArrayElements(env, ttf_bytes, bytes, JNI_ABORT);
+    return (jint)rc;
 }
 
 #endif /* BURIN_ANDROID_HAS_JNI */
