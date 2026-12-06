@@ -307,5 +307,72 @@ pub fn main(init: std.process.Init) !void {
         .{ invoked.action_id, action_inbox.staleRejectedCount() },
     );
 
+    // 5. Verify focus-scoped KeymapStack dispatch tied directly to ActionSurface:
+    //    - global shortcut invokes enabled ActionSurface command via .keyboard source
+    //    - disabled ActionSurface command is rejected cleanly
+    //    - multi-chord sequence (Ctrl+K -> Ctrl+C) dispatches into ActionSurface
+    //    - modal barrier shadows background/global shortcuts until popped
+    const CTX_MODAL: burin.keymap.ContextTag = 10;
+    var km = burin.keymap.KeymapStack.init();
+    try km.bindSingle(burin.keymap.CONTEXT_GLOBAL, burin.platform.MOD_CTRL, .c, 501);
+    try km.bindSingle(burin.keymap.CONTEXT_GLOBAL, burin.platform.MOD_CTRL, .p, 503);
+    try km.bindPair(
+        burin.keymap.CONTEXT_GLOBAL,
+        burin.keymap.KeyChord.init(burin.platform.MOD_CTRL, .k),
+        burin.keymap.KeyChord.init(burin.platform.MOD_CTRL, .w),
+        502,
+    );
+    try km.bindSingle(CTX_MODAL, 0, .escape, 502);
+
+    const popup_screen3 = [_]burin.a11y.ActionItem{
+        burin.a11y.ActionItem.init(501, "Copy Link", true, .{ 16, 92, 288, 36 }),
+        burin.a11y.ActionItem.init(502, "Close Popup", true, .{ 16, 140, 288, 36 }),
+        burin.a11y.ActionItem.init(503, "Pause", false, .{ 16, 188, 288, 36 }),
+    };
+    popup_actions.publish(&popup_screen3);
+
+    switch (km.dispatch(burin.keymap.KeyChord.init(burin.platform.MOD_CTRL, .c), &popup_actions, &action_inbox)) {
+        .invoked => |km_inv| {
+            if (km_inv.action_id != 501 or km_inv.source != .keyboard) return error.KeymapDispatchMismatch;
+        },
+        else => return error.KeymapDispatchFailed,
+    }
+    _ = action_inbox.popValidated(&popup_actions) orelse return error.KeymapActionNotDelivered;
+
+    switch (km.dispatch(burin.keymap.KeyChord.init(burin.platform.MOD_CTRL, .p), &popup_actions, &action_inbox)) {
+        .action_disabled => |aid| {
+            if (aid != 503) return error.KeymapDisabledMismatch;
+        },
+        else => return error.KeymapDisabledShouldNotRun,
+    }
+
+    // Multi-chord Ctrl+K -> Ctrl+W invokes Close Popup (502).
+    switch (km.dispatch(burin.keymap.KeyChord.init(burin.platform.MOD_CTRL, .k), &popup_actions, &action_inbox)) {
+        .pending_prefix => {},
+        else => return error.KeymapPrefixExpected,
+    }
+    switch (km.dispatch(burin.keymap.KeyChord.init(burin.platform.MOD_CTRL, .w), &popup_actions, &action_inbox)) {
+        .invoked => |km_inv| {
+            if (km_inv.action_id != 502) return error.KeymapPairDispatchMismatch;
+        },
+        else => return error.KeymapPairDispatchFailed,
+    }
+    _ = action_inbox.popValidated(&popup_actions) orelse return error.KeymapPairActionNotDelivered;
+
+    // Modal barrier blocks global Ctrl+C while allowing modal Escape (502).
+    try km.pushModalContext(CTX_MODAL, 502);
+    if (km.dispatch(burin.keymap.KeyChord.init(burin.platform.MOD_CTRL, .c), &popup_actions, &action_inbox) != .unhandled) {
+        return error.KeymapModalBarrierLeaked;
+    }
+    switch (km.dispatch(burin.keymap.KeyChord.init(0, .escape), &popup_actions, &action_inbox)) {
+        .invoked => |km_inv| {
+            if (km_inv.action_id != 502) return error.KeymapModalEscapeMismatch;
+        },
+        else => return error.KeymapModalEscapeFailed,
+    }
+    _ = action_inbox.popValidated(&popup_actions) orelse return error.KeymapModalActionNotDelivered;
+    _ = km.popContext();
+    try out.print("  [keymap-stack] action_surface_dispatch=501 multi_chord=502 modal_barrier=true disabled_blocked=503\n", .{});
+
     try out.flush();
 }
