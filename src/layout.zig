@@ -903,61 +903,62 @@ test "layout bounds reject out-of-range styles without corrupting state and keep
     }
 }
 
-fn runWorkerOnBoundedStack(comptime Worker: type, worker: *Worker, stack_size: usize) !void {
-    const builtin = @import("builtin");
-    if (builtin.single_threaded) return error.SkipZigTest;
-    if (builtin.os.tag == .windows) {
-        const Win32 = struct {
-            const HANDLE = *anyopaque;
-            const DWORD = u32;
-            const BOOL = i32;
-            const STACK_SIZE_PARAM_IS_A_RESERVATION: DWORD = 0x00010000;
-            const INFINITE: DWORD = 0xFFFFFFFF;
-            const WAIT_OBJECT_0: DWORD = 0;
-
-            extern "kernel32" fn CreateThread(
-                lpThreadAttributes: ?*anyopaque,
-                dwStackSize: usize,
-                lpStartAddress: *const fn (?*anyopaque) callconv(.winapi) DWORD,
-                lpParameter: ?*anyopaque,
-                dwCreationFlags: DWORD,
-                lpThreadId: ?*DWORD,
-            ) callconv(.winapi) ?HANDLE;
-
-            extern "kernel32" fn WaitForSingleObject(
-                hHandle: HANDLE,
-                dwMilliseconds: DWORD,
-            ) callconv(.winapi) DWORD;
-
-            extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
-
-            fn entry(raw: ?*anyopaque) callconv(.winapi) DWORD {
-                const ctx: *Worker = @ptrCast(@alignCast(raw.?));
-                ctx.run();
-                return 0;
-            }
-        };
-
-        const handle = Win32.CreateThread(
-            null,
-            stack_size,
-            Win32.entry,
-            @ptrCast(worker),
-            Win32.STACK_SIZE_PARAM_IS_A_RESERVATION,
-            null,
-        ) orelse return error.Win32CreateThreadFailed;
-        defer _ = Win32.CloseHandle(handle);
-
-        if (Win32.WaitForSingleObject(handle, Win32.INFINITE) != Win32.WAIT_OBJECT_0) {
-            return error.Win32WaitFailed;
-        }
-    } else {
-        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Worker.run, .{worker});
-        thread.join();
-    }
-}
-
 test "LayoutArena.initInPlace works on a bounded 512KB stack thread" {
+    const StackRunner = struct {
+        fn runWorkerOnBoundedStack(comptime Worker: type, worker: *Worker, stack_size: usize) !void {
+            const builtin = @import("builtin");
+            if (builtin.single_threaded) return error.SkipZigTest;
+            if (builtin.os.tag == .windows) {
+                const Win32 = struct {
+                    const HANDLE = *anyopaque;
+                    const DWORD = u32;
+                    const BOOL = i32;
+                    const STACK_SIZE_PARAM_IS_A_RESERVATION: DWORD = 0x00010000;
+                    const INFINITE: DWORD = 0xFFFFFFFF;
+                    const WAIT_OBJECT_0: DWORD = 0;
+
+                    extern "kernel32" fn CreateThread(
+                        lpThreadAttributes: ?*anyopaque,
+                        dwStackSize: usize,
+                        lpStartAddress: *const fn (?*anyopaque) callconv(.winapi) DWORD,
+                        lpParameter: ?*anyopaque,
+                        dwCreationFlags: DWORD,
+                        lpThreadId: ?*DWORD,
+                    ) callconv(.winapi) ?HANDLE;
+
+                    extern "kernel32" fn WaitForSingleObject(
+                        hHandle: HANDLE,
+                        dwMilliseconds: DWORD,
+                    ) callconv(.winapi) DWORD;
+
+                    extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+
+                    fn entry(raw: ?*anyopaque) callconv(.winapi) DWORD {
+                        const ctx: *Worker = @ptrCast(@alignCast(raw.?));
+                        ctx.run();
+                        return 0;
+                    }
+                };
+
+                const handle = Win32.CreateThread(
+                    null,
+                    stack_size,
+                    Win32.entry,
+                    @ptrCast(worker),
+                    Win32.STACK_SIZE_PARAM_IS_A_RESERVATION,
+                    null,
+                ) orelse return error.Win32CreateThreadFailed;
+                defer _ = Win32.CloseHandle(handle);
+
+                if (Win32.WaitForSingleObject(handle, Win32.INFINITE) != Win32.WAIT_OBJECT_0) {
+                    return error.Win32WaitFailed;
+                }
+            } else {
+                const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Worker.run, .{worker});
+                thread.join();
+            }
+        }
+    };
     const stack_budget: usize = 512 * 1024;
     try std.testing.expect(@sizeOf(LayoutArena) > stack_budget);
 
@@ -985,6 +986,6 @@ test "LayoutArena.initInPlace works on a bounded 512KB stack thread" {
     };
 
     var worker: Worker = .{};
-    try runWorkerOnBoundedStack(Worker, &worker, stack_budget);
+    try StackRunner.runWorkerOnBoundedStack(Worker, &worker, stack_budget);
     if (worker.err) |e| return e;
 }
