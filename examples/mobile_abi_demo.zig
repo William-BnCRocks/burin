@@ -164,6 +164,28 @@ pub fn main() !void {
         atlas,
     );
 
+    // 3b. Verify Tier 3 GPU instanced shader exports & 3x HiDPI GlyphAtlas generation tracking
+    try atlas.setScaleFactor(3.0);
+    const gen_before = atlas.generation;
+    var gpu_glyph_buf: [128]burin.instance.Instance = undefined;
+    var gpu_glyph_count: u32 = 0;
+    try atlas.emitTextWeighted(
+        &gpu_glyph_buf,
+        &gpu_glyph_count,
+        "Burin Tier 3 \xE2\x80\x94 3x HiDPI \xE2\x80\xA2 GPU",
+        16.0,
+        64.0,
+        16,
+        .semibold,
+        burin.theme.DARK.text_primary,
+        null,
+    );
+    if (gpu_glyph_count == 0 or atlas.generation == gen_before) return error.AtlasGenerationDidNotAdvance;
+    const metal_shader = comptime burin.shader_gen.comptimeEmit(.native_metal);
+    const gles3_vs = comptime burin.shader_gen.comptimeEmit(.webgl2_vertex);
+    const gles3_fs = comptime burin.shader_gen.comptimeEmit(.webgl2_fragment);
+    if (metal_shader.len < 1024 or gles3_vs.len < 256 or gles3_fs.len < 512) return error.InvalidEmbeddedShaders;
+
     // 4. Deterministic event replay hash parity
     const h1 = try runDeterministicReplay();
     const h2 = try runDeterministicReplay();
