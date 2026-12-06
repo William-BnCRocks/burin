@@ -630,6 +630,30 @@ pub fn build(b: *std.Build) void {
     ios_fb_test.root_module.linkLibrary(lib);
     const run_ios_fb_test = b.addRunArtifact(ios_fb_test);
 
+    const android_host_test_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    android_host_test_mod.addIncludePath(b.path("include"));
+    android_host_test_mod.addIncludePath(b.path("hosts/android"));
+    android_host_test_mod.addCSourceFile(.{
+        .file = b.path("hosts/android/burin_android_host_test.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const android_host_test = b.addExecutable(.{
+        .name = "burin-android-host-test",
+        .root_module = android_host_test_mod,
+    });
+    android_host_test.root_module.linkLibrary(lib);
+    const run_android_host_test = b.addRunArtifact(android_host_test);
+
+    const test_mobile_hosts_step = b.step("test-mobile-hosts", "Run native iOS and Android C11 mobile host GPU/TTF contract tests");
+    if (!is_freestanding) {
+        test_mobile_hosts_step.dependOn(&run_ios_fb_test.step);
+        test_mobile_hosts_step.dependOn(&run_android_host_test.step);
+    }
+
     const test_step = b.step("test", "Run all unit, C-ABI, parity, and deterministic simulation tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
@@ -637,6 +661,7 @@ pub fn build(b: *std.Build) void {
     if (!is_freestanding) {
         test_step.dependOn(&run_win32_c_self_test.step);
         test_step.dependOn(&run_ios_fb_test.step);
+        test_step.dependOn(&run_android_host_test.step);
     }
 
     // Pre-push audit step: runs full test suite (including EtchCompositor + EtchPumpServer chaos oracles)
@@ -976,6 +1001,7 @@ pub fn build(b: *std.Build) void {
     if (!is_freestanding) {
         audit_step.dependOn(&run_win32_c_self_test.step);
         audit_step.dependOn(&run_ios_fb_test.step);
+        audit_step.dependOn(&run_android_host_test.step);
     }
     const run_shader_parity_audit = b.addRunArtifact(shader_parity_exe);
     run_shader_parity_audit.setCwd(b.path("."));
