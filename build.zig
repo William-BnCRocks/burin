@@ -809,6 +809,7 @@ pub fn build(b: *std.Build) void {
         "src/vector_font.zig",
         "src/text_layout.zig",
         "src/input.zig",
+        "src/keymap.zig",
         "src/virtual_list.zig",
         "src/syntax.zig",
         "src/diff_view.zig",
