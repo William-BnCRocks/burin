@@ -867,14 +867,50 @@ pub fn build(b: *std.Build) void {
     audit_map_step.dependOn(&run_audit_map.step);
 
     const fmt_check = b.addFmt(.{
-        .paths = &.{ b.path("build.zig"), b.path("build.zig.zon"), b.path("src/repo_audit.zig"), b.path("tests/sinebar_oracles.zig") },
+        .paths = &.{
+            b.path("build.zig"),
+            b.path("build.zig.zon"),
+            b.path("src/repo_audit.zig"),
+            b.path("tests/freestanding_purity.zig"),
+            b.path("tests/sinebar_oracles.zig"),
+        },
         .check = true,
     });
+
+    // Non-WASM freestanding kernel purity gate (`x86_64-freestanding-none`):
+    // enforces zero-OS-API, zero-C-import, and zero-page_allocator purity via
+    // comptime declaration walk + module scoping (no sluice or libc attached).
+    const purity_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+    const purity_build_options = b.addOptions();
+    purity_build_options.addOption(bool, "enable_sluice", false);
+    const purity_burin_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = purity_target,
+        .optimize = .Debug,
+    });
+    purity_burin_mod.addOptions("burin_build_options", purity_build_options);
+    const freestanding_purity_obj = b.addObject(.{
+        .name = "burin-freestanding-purity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/freestanding_purity.zig"),
+            .target = purity_target,
+            .optimize = .Debug,
+            .imports = &.{
+                .{ .name = "burin", .module = purity_burin_mod },
+            },
+        }),
+    });
+
     const run_audit_boundaries = b.addRunArtifact(repo_audit_exe);
     run_audit_boundaries.setCwd(b.path("."));
     run_audit_boundaries.addArg("--mode=boundaries");
-    const audit_boundaries_step = b.step("audit-boundaries", "Enforce real safety/layer boundaries, mapping completeness, and zig fmt --check");
+    const audit_boundaries_step = b.step("audit-boundaries", "Enforce real safety/layer boundaries, freestanding purity, mapping completeness, and zig fmt --check");
     audit_boundaries_step.dependOn(&fmt_check.step);
+    audit_boundaries_step.dependOn(&freestanding_purity_obj.step);
     audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
 
