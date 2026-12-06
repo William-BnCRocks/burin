@@ -1306,6 +1306,117 @@ pub fn encodePng(fb: *const Framebuffer, out: []u8) error{BufferTooSmall}![]cons
     return out[0..pos];
 }
 
+/// Computes the exact byte size needed to encode `fb` as an uncompressed 24-bit sRGB PNG (no alpha channel),
+/// including the `sRGB` color-space chunk. Rejects zero or out-of-range dimensions without overflowing.
+pub fn pngRgb24BufferSize(width: u32, height: u32) error{InvalidFramebuffer}!usize {
+    if (width == 0 or height == 0 or width > MAX_FB_DIM or height > MAX_FB_DIM) {
+        return error.InvalidFramebuffer;
+    }
+    const row_rgb: u64 = @as(u64, width) * 3 + 1;
+    const raw_scanlines_u64: u64 = @as(u64, height) * row_rgb;
+    const block_count_u64: u64 = (raw_scanlines_u64 + 65534) / 65535;
+    const zlib_size_u64: u64 = 2 + raw_scanlines_u64 + block_count_u64 * 5 + 4;
+    if (zlib_size_u64 > 0x7FFF_FFFF) return error.InvalidFramebuffer;
+    // sig(8) + IHDR(25) + sRGB(13) + IDAT header/crc(12) + zlib_size + IEND(12)
+    const total_u64: u64 = 8 + 25 + 13 + 12 + zlib_size_u64 + 12;
+    return std.math.cast(usize, total_u64) orelse error.InvalidFramebuffer;
+}
+
+/// Encodes `fb` into a valid, uncompressed 24-bit sRGB PNG (IHDR color type 2 + `sRGB` chunk, zero alpha channel)
+/// inside caller-provided `out` for App Store / Google Play store assets. Zero heap allocations.
+pub fn encodePngRgb24(fb: *const Framebuffer, out: []u8) error{ BufferTooSmall, InvalidFramebuffer }![]const u8 {
+    const needed = try pngRgb24BufferSize(fb.width, fb.height);
+    const px_bytes = @as(u64, fb.width) * @as(u64, fb.height) * 4;
+    if (@as(u64, fb.pixels.len) < px_bytes) return error.InvalidFramebuffer;
+    if (out.len < needed) return error.BufferTooSmall;
+
+    var pos: usize = 0;
+
+    const sig = [8]u8{ 137, 80, 78, 71, 13, 10, 26, 10 };
+    @memcpy(out[pos..][0..8], &sig);
+    pos += 8;
+
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], fb.width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], fb.height, .big);
+    ihdr[8] = 8; // bit depth 8
+    ihdr[9] = 2; // color type 2: Truecolour RGB (24-bit, no alpha)
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    pos = writeChunk(out, pos, "IHDR", &ihdr);
+    pos = writeChunk(out, pos, "sRGB", &.{0}); // perceptual rendering intent
+
+    const row_rgb_stride: usize = @as(usize, fb.width) * 3;
+    const row_rgba_stride: usize = @as(usize, fb.width) * 4;
+    const raw_len: usize = @as(usize, fb.height) * (row_rgb_stride + 1);
+    const block_count: usize = (raw_len + 65534) / 65535;
+    const zlib_len: usize = 2 + raw_len + block_count * 5 + 4;
+
+    std.mem.writeInt(u32, out[pos..][0..4], @intCast(zlib_len), .big);
+    pos += 4;
+    const idat_type_pos = pos;
+    @memcpy(out[pos..][0..4], "IDAT");
+    pos += 4;
+
+    out[pos] = 0x78;
+    out[pos + 1] = 0x01;
+    pos += 2;
+
+    var adler_a: u32 = 1;
+    var adler_b: u32 = 0;
+
+    var row: u32 = 0;
+    var col_byte: usize = 0;
+    var remaining: usize = raw_len;
+
+    while (remaining > 0) {
+        const block_len: u16 = @intCast(@min(remaining, @as(usize, 65535)));
+        const is_final: u8 = if (remaining <= 65535) 1 else 0;
+        out[pos] = is_final;
+        pos += 1;
+        std.mem.writeInt(u16, out[pos..][0..2], block_len, .little);
+        pos += 2;
+        std.mem.writeInt(u16, out[pos..][0..2], ~block_len, .little);
+        pos += 2;
+
+        var written: usize = 0;
+        while (written < block_len) {
+            const byte: u8 = if (col_byte == 0) 0 else blk: {
+                const rgb_idx = col_byte - 1;
+                const px_x = rgb_idx / 3;
+                const ch = rgb_idx % 3;
+                break :blk fb.pixels[@as(usize, row) * row_rgba_stride + px_x * 4 + ch];
+            };
+            out[pos] = byte;
+            pos += 1;
+            adler_a = (adler_a + byte) % 65521;
+            adler_b = (adler_b + adler_a) % 65521;
+
+            col_byte += 1;
+            if (col_byte > row_rgb_stride) {
+                col_byte = 0;
+                row += 1;
+            }
+            written += 1;
+        }
+        remaining -= block_len;
+    }
+
+    const adler32: u32 = (adler_b << 16) | adler_a;
+    std.mem.writeInt(u32, out[pos..][0..4], adler32, .big);
+    pos += 4;
+
+    const idat_crc = std.hash.Crc32.hash(out[idat_type_pos..pos]);
+    std.mem.writeInt(u32, out[pos..][0..4], idat_crc, .big);
+    pos += 4;
+
+    pos = writeChunk(out, pos, "IEND", &.{});
+
+    assert(pos == needed);
+    return out[0..pos];
+}
+
 fn writeChunk(out: []u8, start_pos: usize, chunk_type: *const [4]u8, data: []const u8) usize {
     var pos = start_pos;
     std.mem.writeInt(u32, out[pos..][0..4], @intCast(data.len), .big);
@@ -1617,4 +1728,47 @@ test "cpu rasterizer validates scaled instance geometry and renders normal high-
     const out_off: usize = (2 * 64 + 2) * 4;
     try std.testing.expectEqual(@as(u8, 0), pixels[out_off + 0]);
     try std.testing.expectEqual(@as(u8, 0), pixels[out_off + 1]);
+}
+
+test "encodePngRgb24 emits valid 24-bit sRGB PNG with color type 2 and zero alpha" {
+    var pixels: [4 * 2 * 4]u8 = @splat(0);
+    // Pixel (0,0) = red, (1,0) = green, (2,0) = blue, (3,0) = white (with varying alpha that must be stripped).
+    pixels[0..4].* = .{ 220, 40, 20, 128 };
+    pixels[4..8].* = .{ 10, 200, 30, 64 };
+    pixels[8..12].* = .{ 15, 25, 240, 255 };
+    pixels[12..16].* = .{ 255, 255, 255, 0 };
+
+    const fb = Framebuffer.init(4, 2, &pixels);
+    var png_out: [512]u8 = undefined;
+    const png = try encodePngRgb24(&fb, &png_out);
+
+    try std.testing.expectEqualSlices(u8, &.{ 137, 80, 78, 71, 13, 10, 26, 10 }, png[0..8]);
+    // IHDR chunk starts at byte 8 (len=13, type="IHDR", data at 16..29).
+    try std.testing.expectEqualSlices(u8, "IHDR", png[12..16]);
+    try std.testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, png[16..20], .big));
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, png[20..24], .big));
+    try std.testing.expectEqual(@as(u8, 8), png[24]); // bit depth 8
+    try std.testing.expectEqual(@as(u8, 2), png[25]); // color type 2 (24-bit RGB, no alpha)
+    // sRGB chunk starts at byte 33 (len=1, type="sRGB", data=0 perceptual, crc=4B -> ends at 46).
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, png[33..37], .big));
+    try std.testing.expectEqualSlices(u8, "sRGB", png[37..41]);
+    try std.testing.expectEqual(@as(u8, 0), png[41]);
+    // Decode stored IDAT block (starts at byte 46: 4B len, 4B "IDAT", 2B zlib hdr, 5B deflate stored hdr)
+    // and verify both scanlines byte-for-byte including filter byte and exact RGB channel order.
+    try std.testing.expectEqualSlices(u8, "IDAT", png[50..54]);
+    const block_len = std.mem.readInt(u16, png[57..59], .little);
+    const raw_scanlines = png[61 .. 61 + block_len];
+    const expected_scanlines = [_]u8{
+        0, 220, 40, 20, 10, 200, 30, 15, 25, 240, 255, 255, 255, // row 0: filter=0 + 4 RGB pixels
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // row 1: filter=0 + 4 zero pixels
+    };
+    try std.testing.expectEqualSlices(u8, &expected_scanlines, raw_scanlines);
+
+    try std.testing.expectError(error.BufferTooSmall, encodePngRgb24(&fb, png_out[0 .. png.len - 1]));
+    try std.testing.expectError(error.InvalidFramebuffer, pngRgb24BufferSize(0xFFFF_FFFF, 0xFFFF_FFFF));
+    try std.testing.expectError(error.InvalidFramebuffer, pngRgb24BufferSize(0, 10));
+    const empty_fb: Framebuffer = .{ .width = 0, .height = 2, .pixels = &pixels };
+    try std.testing.expectError(error.InvalidFramebuffer, encodePngRgb24(&empty_fb, &png_out));
+    const short_fb: Framebuffer = .{ .width = 4, .height = 2, .pixels = pixels[0..16] };
+    try std.testing.expectError(error.InvalidFramebuffer, encodePngRgb24(&short_fb, &png_out));
 }

@@ -347,6 +347,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(glass_scroll_demo);
 
+    const store_studio_demo = b.addExecutable(.{
+        .name = "burin-store-studio-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/store_studio_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(store_studio_demo);
+
     const shard_burst_demo = b.addExecutable(.{
         .name = "burin-shard-burst-demo",
         .root_module = b.createModule(.{
@@ -511,6 +524,11 @@ pub fn build(b: *std.Build) void {
     const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
     const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);
     glass_scroll_demo_step.dependOn(&run_glass_scroll_demo.step);
+
+    const store_studio_demo_step = b.step("store-studio-demo", "Run the declarative store screenshot studio (1290x2796 + 1024x500 + raw crop + QA falsification)");
+    const run_store_studio_demo = b.addRunArtifact(store_studio_demo);
+    run_store_studio_demo.addPassthruArgs();
+    store_studio_demo_step.dependOn(&run_store_studio_demo.step);
 
     const shard_burst_demo_step = b.step("shard-burst-demo", "Run the deterministic Kind.shard polygonal shatter burst demo");
     const run_shard_burst_demo = b.addRunArtifact(shard_burst_demo);
@@ -802,6 +820,7 @@ pub fn build(b: *std.Build) void {
     });
     const test_effect_ir_step = addPackageTestStep(b, target, "test-effect-ir", "Run bounded Effect IR shader emitter and CPU oracle tests", &.{
         "src/effect_ir.zig",
+        "src/store_studio.zig",
     });
     _ = addPackageTestStep(b, target, "test-text", "Run glyph atlas, TTF, vector font, text layout, input, virtual list, syntax, diff, and fuzzy tests", &.{
         "src/atlas.zig",

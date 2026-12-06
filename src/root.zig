@@ -48,6 +48,7 @@ pub const spatial_grid = @import("spatial_grid.zig");
 pub const svg_export = @import("svg_export.zig");
 pub const cpu_raster = @import("cpu_raster.zig");
 pub const effect_ir = @import("effect_ir.zig");
+pub const store_studio = @import("store_studio.zig");
 pub const gpu = @import("gpu.zig");
 pub const parity = @import("parity.zig");
 pub const transport = @import("transport.zig");
@@ -110,6 +111,7 @@ test {
     _ = svg_export;
     _ = cpu_raster;
     _ = effect_ir;
+    _ = store_studio;
     _ = gpu;
     _ = parity;
     _ = transport;
