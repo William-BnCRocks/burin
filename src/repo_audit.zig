@@ -67,7 +67,9 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-raster";
         }
-        if (std.mem.eql(u8, name, "effect_ir.zig")) {
+        if (std.mem.eql(u8, name, "effect_ir.zig") or
+            std.mem.eql(u8, name, "store_studio.zig"))
+        {
             return "zig build test-effect-ir";
         }
         if (std.mem.eql(u8, name, "atlas.zig") or
