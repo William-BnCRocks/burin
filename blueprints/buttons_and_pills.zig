@@ -90,7 +90,7 @@ pub fn statefulButton(
     else
         base_fill;
 
-    const border = if (state.hovered or state.active) ui.tokens.accent else ui.tokens.border;
+    const border = if (!state.disabled and (state.hovered or state.active)) ui.tokens.accent else ui.tokens.border;
     const fg = if (state.disabled) ui.tokens.text_muted else if (state.active) ui.tokens.bg else ui.tokens.text_primary;
 
     if (state.focused and !state.disabled) {
@@ -114,6 +114,23 @@ pub fn statefulButton(
     }
 }
 
+/// Thin styled painter layered directly over a headless `burin.contracts.ButtonContract`.
+pub fn statefulButtonContract(
+    ui: *burin.kit.DrawBuilder,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: []const u8,
+    icon_opt: ?icons.IconKind,
+    px_height: u16,
+    contract: *const burin.contracts.ButtonContract,
+    radius: f32,
+    node_id: u32,
+) !void {
+    return statefulButton(ui, x, y, w, h, label, icon_opt, px_height, contract.state, radius, node_id);
+}
+
 test "blueprint buttons_and_pills pass ui_verifier" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
@@ -132,7 +149,10 @@ test "blueprint buttons_and_pills pass ui_verifier" {
     const btn = try autoButton(&ui, 16, 56, "Render", .play, accent_style, 12, 7, dark.accent, dark.border, 8, 20);
     try std.testing.expect(btn[2] > 50.0 and btn[3] >= 25.0);
 
-    try statefulButton(&ui, 16, 104, 140, 32, "Export", .copy, 13, .{ .hovered = true, .focused = true }, 8, 30);
+    var btn_contract = burin.contracts.ButtonContract.init(false);
+    btn_contract.state.hovered = true;
+    btn_contract.state.focused = true;
+    try statefulButtonContract(&ui, 16, 104, 140, 32, "Export", .copy, 13, &btn_contract, 8, 30);
 
     const rep = burin.ui_verifier.verifyInstances(ui.slice(), 400.0, 200.0, dark.bg, 4.5);
     try std.testing.expect(rep.ok());
