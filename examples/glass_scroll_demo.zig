@@ -195,6 +195,7 @@ fn runMotionAudit(
         &fb,
         clear_col,
         atlas,
+        null,
         scratch,
         png_buf,
         &sink,
