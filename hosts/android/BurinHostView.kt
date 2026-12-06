@@ -56,8 +56,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private val presentDims = IntArray(2)
     private val dstRect = Rect()
 
+    /** Opt-in flag to enable GLES3 GPU instanced mode on view-owned sessions (CPU FB remains the default). */
+    var preferGpuInstanced: Boolean = false
+
     private var gpuRenderer: BurinGles3Renderer? = null
-    private var gpuInstancedActive: Boolean = false
+    private var systemFontsLoaded: Boolean = false
     private var instanceBuffer: ByteBuffer = ByteBuffer.allocateDirect(4096 * INSTANCE_STRIDE_BYTES).order(ByteOrder.nativeOrder())
     private val atlasBuffer: ByteBuffer = ByteBuffer.allocateDirect(1024 * 1024).order(ByteOrder.nativeOrder())
     private val atlasMeta = IntArray(3)
@@ -145,6 +148,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 nativeSurfaceDetach(prev)
             }
         }
+        if (prev != sessionHandle) {
+            systemFontsLoaded = false
+        }
         nativeHandle = sessionHandle
         ownsNativeSession = takeOwnership
     }
@@ -177,26 +183,18 @@ class BurinHostView(context: Context) : SurfaceView(context),
         surfacePxWidth = width.coerceAtLeast(1)
         surfacePxHeight = height.coerceAtLeast(1)
 
-        nativeLoadSystemFonts(handle)
-        val vsSrc = nativeGetGles3VertexShader()
-        val fsSrc = nativeGetGles3FragmentShader()
+        if (ownsNativeSession && !systemFontsLoaded) {
+            nativeLoadSystemFonts(handle)
+            systemFontsLoaded = true
+        }
         gpuRenderer?.release()
         gpuRenderer = null
-        gpuInstancedActive = false
-        if (!vsSrc.isNullOrEmpty() && !fsSrc.isNullOrEmpty()) {
-            val renderer = BurinGles3Renderer()
-            if (renderer.init(holder.surface, vsSrc, fsSrc)) {
-                gpuRenderer = renderer
-                uploadedAtlasGen = 0
-                if (nativeSetGpuMode(handle, true) == 0) {
-                    gpuInstancedActive = true
-                }
-            } else {
-                renderer.release()
+        uploadedAtlasGen = 0
+        val wantGpu = preferGpuInstanced || nativeIsGpuMode(handle) == 1
+        if (wantGpu) {
+            if (!initGpuRenderer(handle, holder.surface)) {
+                nativeSetGpuMode(handle, false)
             }
-        }
-        if (!gpuInstancedActive) {
-            nativeSetGpuMode(handle, false)
         }
 
         if (hasCachedInsets) {
@@ -235,7 +233,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
-        gpuInstancedActive = false
         uploadedAtlasGen = 0
         presentBitmap?.recycle()
         presentBitmap = null
@@ -255,10 +252,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
-        gpuInstancedActive = false
         uploadedAtlasGen = 0
         presentBitmap?.recycle()
         presentBitmap = null
+        systemFontsLoaded = false
         val handle = nativeHandle
         if (handle != 0L) {
             nativeHandle = 0L
@@ -304,11 +301,23 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val dtNs = (frameTimeNanos - lastFrameNs).coerceIn(0L, 100_000_000L)
         lastFrameNs = frameTimeNanos
         val stepped = nativeStepFrame(handle, dtNs)
-        if (stepped >= 0 && holder.surface?.isValid == true) {
-            val renderer = gpuRenderer
-            if (gpuInstancedActive && renderer != null) {
-                presentGpuInstanced(handle, renderer)
+        val surface = holder.surface
+        if (stepped >= 0 && surface != null && surface.isValid) {
+            val nativeGpu = nativeIsGpuMode(handle) == 1
+            if (nativeGpu) {
+                if (gpuRenderer == null && !initGpuRenderer(handle, surface)) {
+                    nativeSetGpuMode(handle, false)
+                }
+                val renderer = gpuRenderer
+                if (renderer != null && nativeIsGpuMode(handle) == 1) {
+                    presentGpuInstanced(handle, renderer)
+                }
             } else {
+                if (gpuRenderer != null) {
+                    gpuRenderer?.release()
+                    gpuRenderer = null
+                    uploadedAtlasGen = 0
+                }
                 presentCurrentFramebuffer(handle)
             }
         }
@@ -321,6 +330,24 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return nativeLoadTtf(handle, weight, ttfBytes)
     }
 
+    private fun initGpuRenderer(handle: Long, surface: Surface): Boolean {
+        val vsSrc = nativeGetGles3VertexShader()
+        val fsSrc = nativeGetGles3FragmentShader()
+        if (vsSrc.isNullOrEmpty() || fsSrc.isNullOrEmpty()) return false
+        val renderer = BurinGles3Renderer()
+        if (!renderer.init(surface, vsSrc, fsSrc)) {
+            renderer.release()
+            return false
+        }
+        if (nativeIsGpuMode(handle) != 1 && nativeSetGpuMode(handle, true) != 0) {
+            renderer.release()
+            return false
+        }
+        gpuRenderer = renderer
+        uploadedAtlasGen = 0
+        return true
+    }
+
     private fun presentGpuInstanced(handle: Long, renderer: BurinGles3Renderer) {
         val atlasChanged = nativeCopyAtlasR8IfChanged(handle, uploadedAtlasGen, atlasBuffer, atlasMeta)
         if (atlasChanged == 1) {
@@ -330,8 +357,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (aw > 0 && ah > 0) {
                 atlasBuffer.position(0)
                 atlasBuffer.limit(aw * ah)
-                renderer.uploadGlyphAtlasR8(aw, ah, atlasBuffer)
-                uploadedAtlasGen = agen
+                if (renderer.uploadGlyphAtlasR8(aw, ah, atlasBuffer)) {
+                    uploadedAtlasGen = agen
+                }
             }
         }
 
@@ -543,6 +571,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     external fun nativeOnImeDelete(handle: Long, beforeCount: Int, afterCount: Int, isCodePoints: Int)
     external fun nativeOnLifecycle(handle: Long, lifecycleState: Int)
     external fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int
+    external fun nativeIsGpuMode(handle: Long): Int
     external fun nativeGetGles3VertexShader(): String?
     external fun nativeGetGles3FragmentShader(): String?
     external fun nativeCopyInstancesBytes(handle: Long, outDirectBuf: ByteBuffer): Int
@@ -588,10 +617,8 @@ private class BurinGles3Renderer {
     private var uImageAtlasSize: Int = -1
 
     fun init(nativeSurface: Surface, vsSrc: String, fsSrc: String): Boolean {
-        display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        display = acquireDefaultDisplay()
         if (display == EGL14.EGL_NO_DISPLAY) return false
-        val version = IntArray(2)
-        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
 
         val configAttribs = intArrayOf(
             EGL14.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
@@ -688,9 +715,9 @@ private class BurinGles3Renderer {
         return true
     }
 
-    fun uploadGlyphAtlasR8(width: Int, height: Int, pixelsR8: ByteBuffer) {
-        if (display == EGL14.EGL_NO_DISPLAY || context == EGL14.EGL_NO_CONTEXT) return
-        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return
+    fun uploadGlyphAtlasR8(width: Int, height: Int, pixelsR8: ByteBuffer): Boolean {
+        if (display == EGL14.EGL_NO_DISPLAY || context == EGL14.EGL_NO_CONTEXT) return false
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return false
         atlasWidth = width
         atlasHeight = height
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
@@ -707,6 +734,7 @@ private class BurinGles3Renderer {
             pixelsR8
         )
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        return true
     }
 
     fun drawFrame(
@@ -779,7 +807,7 @@ private class BurinGles3Renderer {
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
             if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
-            EGL14.eglTerminate(display)
+            releaseDefaultDisplay(display)
         }
         surface = EGL14.EGL_NO_SURFACE
         context = EGL14.EGL_NO_CONTEXT
@@ -798,5 +826,33 @@ private class BurinGles3Renderer {
             return 0
         }
         return shader
+    }
+
+    companion object {
+        private var eglDisplayRefCount: Int = 0
+
+        @Synchronized
+        private fun acquireDefaultDisplay(): EGLDisplay {
+            val dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (dpy == EGL14.EGL_NO_DISPLAY) return EGL14.EGL_NO_DISPLAY
+            if (eglDisplayRefCount == 0) {
+                val version = IntArray(2)
+                if (!EGL14.eglInitialize(dpy, version, 0, version, 1)) {
+                    return EGL14.EGL_NO_DISPLAY
+                }
+            }
+            eglDisplayRefCount += 1
+            return dpy
+        }
+
+        @Synchronized
+        private fun releaseDefaultDisplay(dpy: EGLDisplay) {
+            if (eglDisplayRefCount > 0) {
+                eglDisplayRefCount -= 1
+                if (eglDisplayRefCount == 0 && dpy != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglTerminate(dpy)
+                }
+            }
+        }
     }
 }

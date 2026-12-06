@@ -19,6 +19,7 @@
 #endif
 
 #define BURIN_ANDROID_MAX_DIM 8192U
+#define BURIN_ANDROID_MAX_INSTANCES 16384U
 
 struct BurinAndroidSession {
     BurinMobileRuntime   rt;
@@ -147,8 +148,7 @@ static int burin_android_session_init_in_place(
     const BurinMobileCallbacks *cb
 ) {
     if (!s) return -1;
-    if (cfg && (cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN ||
-                cfg->render_mode > (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED)) {
+    if (cfg && cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
         return -1;
     }
     uint32_t req_w = (cfg && cfg->width) ? cfg->width : 412U;
@@ -226,6 +226,9 @@ static int burin_android_session_init_in_place(
     (void)burin_android_send_viewport(s, s->rt.width, s->rt.height, s->rt.scale_factor);
 
     s->gpu_instanced = (s->cfg.render_mode == (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED) ? 1U : 0U;
+    s->cfg.render_mode = s->gpu_instanced
+        ? (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED
+        : (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
     if (!s->gpu_instanced) {
         s->rgba_cap = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
         s->rgba     = (uint8_t *)calloc(1U, s->rgba_cap);
@@ -387,12 +390,12 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
             &instances,
             &instance_count
         );
-        if (cpu_fb && instances && instance_count > 0) {
+        if (!s->gpu_instanced && s->rgba && instances && instance_count > 0) {
             (void)burin_rasterize_instances_rgba(
                 instances,
                 instance_count,
                 s->atlas,
-                cpu_fb,
+                s->rgba,
                 s->rt.width,
                 s->rt.height,
                 1.0f,
@@ -791,6 +794,32 @@ const BurinInstance *burin_android_session_instances(
     return s->last_instances;
 }
 
+static uint32_t burin_android_filter_gpu_instances(
+    const BurinInstance *src,
+    uint32_t             src_count,
+    BurinInstance       *dst,
+    uint32_t             dst_cap_items,
+    uint32_t            *out_total_supported
+) {
+    uint32_t clamped = (src_count > BURIN_ANDROID_MAX_INSTANCES)
+        ? BURIN_ANDROID_MAX_INSTANCES
+        : src_count;
+    uint32_t total = 0U;
+    uint32_t written = 0U;
+    for (uint32_t i = 0U; i < clamped; ++i) {
+        uint32_t k = src[i].kind;
+        /* Exclude bezier_glyph (7, requires curve/band buffers) and unknown kinds (>8). */
+        if (k <= 8U && k != 7U) {
+            if (dst && written < dst_cap_items) {
+                dst[written++] = src[i];
+            }
+            total++;
+        }
+    }
+    if (out_total_supported) *out_total_supported = total;
+    return written;
+}
+
 const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroidSession *s) {
     if (!s) return NULL;
     return &s->rt;
@@ -808,13 +837,17 @@ int burin_android_session_set_gpu_mode(BurinAndroidSession *s, uint8_t enabled) 
         s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
         return 0;
     }
-    if (!s->rgba) {
+    {
         size_t needed = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
         if (needed == 0U) return -1;
-        uint8_t *buf = (uint8_t *)calloc(1U, needed);
-        if (!buf) return -2;
-        s->rgba     = buf;
-        s->rgba_cap = needed;
+        if (!s->rgba || s->rgba_cap < needed) {
+            uint8_t *buf = s->rgba
+                ? (uint8_t *)realloc(s->rgba, needed)
+                : (uint8_t *)calloc(1U, needed);
+            if (!buf) return -2;
+            s->rgba     = buf;
+            s->rgba_cap = needed;
+        }
     }
     s->gpu_instanced   = 0U;
     s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
@@ -1379,6 +1412,18 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeSetGpuMode(
     return (jint)burin_android_session_set_gpu_mode(s, enabled ? 1U : 0U);
 }
 
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeIsGpuMode(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle
+) {
+    (void)env;
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!s) return 0;
+    return (jint)burin_android_session_is_gpu_mode(s);
+}
+
 JNIEXPORT jstring JNICALL Java_dev_burin_host_BurinHostView_nativeGetGles3VertexShader(
     JNIEnv *env,
     jobject thiz
@@ -1418,12 +1463,17 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyInstancesByte
     jlong cap = (*env)->GetDirectBufferCapacity(env, out_direct_buf);
     void *dst = (*env)->GetDirectBufferAddress(env, out_direct_buf);
     if (!dst || cap <= 0) return -1;
-    size_t needed = (size_t)count * sizeof(BurinInstance);
-    if ((size_t)cap < needed) {
+    uint32_t supported = 0U;
+    (void)burin_android_filter_gpu_instances(insts, count, NULL, 0U, &supported);
+    if (supported == 0U) return 0;
+    size_t cap_items = (size_t)cap / sizeof(BurinInstance);
+    if (cap_items < (size_t)supported) {
+        size_t needed = (size_t)supported * sizeof(BurinInstance);
         return (needed <= (size_t)INT32_MAX) ? -(jint)needed : -1;
     }
-    memcpy(dst, insts, needed);
-    return (jint)count;
+    uint32_t copied = burin_android_filter_gpu_instances(
+        insts, count, (BurinInstance *)dst, supported, NULL);
+    return (jint)copied;
 }
 
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyAtlasR8IfChanged(

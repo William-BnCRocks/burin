@@ -108,7 +108,7 @@ typedef struct BurinMobileConfig {
     uint8_t             orientation; /* BurinScreenOrientation */
     uint8_t             dark_mode;
     uint8_t             preferred_fps; /* 60 or 120 (ProMotion / high-refresh) */
-    uint8_t             render_mode;   /* BurinMobileRenderMode */
+    uint8_t             render_mode;   /* BurinMobileRenderMode (1 = GPU instanced; any other value defaults to CPU FB) */
     BurinSafeAreaInsets safe_area;
     void               *user_data;
 } BurinMobileConfig;
