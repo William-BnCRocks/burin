@@ -555,8 +555,14 @@ pub const TextBlock = struct {
         return @intCast(end_b);
     }
 
+    pub const VisualPos = struct {
+        line_index: u32,
+        x: f32,
+        y: f32,
+    };
+
     /// Returns the visual line index and local `(x, y)` offset for `byte_offset` inside `text`.
-    pub fn visualPosForByte(self: *const TextBlock, text: []const u8, byte_offset: u32) struct { line_index: u32, x: f32, y: f32 } {
+    pub fn visualPosForByte(self: *const TextBlock, text: []const u8, byte_offset: u32) VisualPos {
         return self.visualPosForByteWithAffinity(text, byte_offset, null);
     }
 
@@ -567,7 +573,7 @@ pub const TextBlock = struct {
         text: []const u8,
         byte_offset: u32,
         prefer_line: ?u32,
-    ) struct { line_index: u32, x: f32, y: f32 } {
+    ) VisualPos {
         if (self.line_count == 0) return .{ .line_index = 0, .x = 0.0, .y = 0.0 };
         if (prefer_line) |pl| {
             if (pl < self.line_count) {
