@@ -624,6 +624,523 @@ pub fn verifyInstancesWithPolicy(
     return rep;
 }
 
+pub const MAX_MOTION_ANOMALIES: usize = 16;
+
+pub const MotionViolationKind = enum(u8) {
+    frame_invariant = 0,
+    non_settling = 1,
+    runaway_oscillation = 2,
+    teleport_discontinuity = 3,
+    safe_area_violation = 4,
+
+    pub fn name(self: MotionViolationKind) []const u8 {
+        return switch (self) {
+            .frame_invariant => "frame_invariant",
+            .non_settling => "non_settling",
+            .runaway_oscillation => "runaway_oscillation",
+            .teleport_discontinuity => "teleport_discontinuity",
+            .safe_area_violation => "safe_area_violation",
+        };
+    }
+};
+
+pub const MotionAnomaly = struct {
+    frame_index: u32 = 0,
+    kind: MotionViolationKind = .frame_invariant,
+    violations: u32 = 0,
+    measured: f32 = 0.0,
+    required: f32 = 0.0,
+};
+
+/// Kinematic, visual, and safe-area invariants evaluated across a multi-frame motion sequence.
+pub const MotionPolicy = struct {
+    /// Minimum WCAG 2.1 contrast ratio enforced on every frame.
+    min_aa_ratio: f32 = 4.5,
+    /// Per-frame density policy (default disables density gates unless configured by caller).
+    density: DensityPolicy = .{
+        .min_glyphs = 0,
+        .max_empty_area_ratio = 1.0,
+        .min_cursor_regions = 0,
+        .cursor_count = 0,
+    },
+    /// Safe-area insets `[top, right, bottom, left]` in logical pixels.
+    /// When any inset > 0, visible glyphs (and any `tracked_node_id` instance) must remain inside the safe box.
+    safe_area: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 },
+    /// Maximum allowed per-frame jump in logical pixels for `tracked_value` or `tracked_node_id` (`0` disables).
+    max_frame_delta_px: f32 = 0.0,
+    /// When true, the final frame must be settled (`!is_animating` and last step delta <= `settle_epsilon`).
+    require_settled_final: bool = true,
+    /// Tolerance for final-frame settling and noise filtering on oscillation sign reversals.
+    settle_epsilon: f32 = 0.5,
+    /// Maximum allowed direction reversals on `tracked_value` before flagging runaway oscillation.
+    max_oscillation_reversals: u32 = 4,
+};
+
+/// Single frame sample produced by a caller's `renderFrame(frame_index)` callback.
+pub const MotionFrame = struct {
+    instances: []const instance.Instance,
+    /// Optional continuous scalar (e.g. scroll offset or spring value) tracked for settling, oscillation, and teleports.
+    tracked_value: ?f32 = null,
+    /// Optional node ID whose `(rect[0], rect[1])` is tracked for teleport discontinuities and safe-area checks.
+    tracked_node_id: u32 = 0,
+    /// Whether the underlying spring/animation system still reports active motion on this frame.
+    is_animating: bool = false,
+    /// Optional cursor region count forwarded into `MotionPolicy.density.cursor_count`.
+    cursor_count: u16 = 0,
+};
+
+pub const MotionReport = struct {
+    frames_checked: u32 = 0,
+    failed_frames: u32 = 0,
+    total_violations: u32 = 0,
+    frame_invariant_violations: u32 = 0,
+    safe_area_violations: u32 = 0,
+    teleport_violations: u32 = 0,
+    oscillation_reversals: u32 = 0,
+    max_step_delta: f32 = 0.0,
+    non_settling: bool = false,
+    runaway_oscillation: bool = false,
+    first_anomaly_frame: ?u32 = null,
+    worst_anomaly_frame: ?u32 = null,
+    worst_anomaly_violations: u32 = 0,
+    anomalies: [MAX_MOTION_ANOMALIES]MotionAnomaly = @splat(.{}),
+    anomaly_count: u32 = 0,
+
+    pub fn ok(self: *const MotionReport) bool {
+        return self.total_violations == 0 and !self.non_settling and !self.runaway_oscillation;
+    }
+
+    pub fn anomalySlice(self: *const MotionReport) []const MotionAnomaly {
+        return self.anomalies[0..self.anomaly_count];
+    }
+
+    pub fn recordAnomaly(self: *MotionReport, a: MotionAnomaly) void {
+        if (self.anomaly_count < MAX_MOTION_ANOMALIES) {
+            self.anomalies[self.anomaly_count] = a;
+            self.anomaly_count += 1;
+        }
+    }
+
+    /// Returns the sorted, deduplicated list of frame indices that should be rasterized to PNG:
+    /// frame 0, the first/worst anomaly frame(s) if any, and the final settled frame.
+    pub fn captureFrames(self: *const MotionReport, out: *[4]u32) []const u32 {
+        if (self.frames_checked == 0) return out[0..0];
+        var len: usize = 0;
+        const candidates = [_]?u32{
+            0,
+            self.first_anomaly_frame,
+            self.worst_anomaly_frame,
+            if (self.frames_checked > 1) self.frames_checked - 1 else null,
+        };
+        for (candidates) |cand_opt| {
+            const c = cand_opt orelse continue;
+            if (c >= self.frames_checked) continue;
+            var dup = false;
+            var i: usize = 0;
+            while (i < len) : (i += 1) {
+                if (out[i] == c) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup and len < out.len) {
+                out[len] = c;
+                len += 1;
+            }
+        }
+        // Insertion sort (at most 4 elements).
+        var i: usize = 1;
+        while (i < len) : (i += 1) {
+            const key = out[i];
+            var j = i;
+            while (j > 0 and out[j - 1] > key) : (j -= 1) {
+                out[j] = out[j - 1];
+            }
+            out[j] = key;
+        }
+        return out[0..len];
+    }
+
+    pub fn writeSummaryText(self: *const MotionReport, writer: anytype) !void {
+        var cap_buf: [4]u32 = undefined;
+        const caps = self.captureFrames(&cap_buf);
+        try writer.print(
+            "MotionReport(ok={}, frames={d}, failed_frames={d}, total_violations={d}, reversals={d}, max_delta={d:.2}, non_settling={}, runaway={}, capture=[",
+            .{
+                self.ok(),
+                self.frames_checked,
+                self.failed_frames,
+                self.total_violations,
+                self.oscillation_reversals,
+                self.max_step_delta,
+                self.non_settling,
+                self.runaway_oscillation,
+            },
+        );
+        for (caps, 0..) |f, idx| {
+            if (idx > 0) try writer.writeByte(',');
+            try writer.print("{d}", .{f});
+        }
+        try writer.writeAll("])");
+        for (self.anomalySlice(), 0..) |a, idx| {
+            try writer.print(
+                "\n  [{d}] frame={d} {s} violations={d} measured={d:.2} req={d:.2}",
+                .{ idx, a.frame_index, a.kind.name(), a.violations, a.measured, a.required },
+            );
+        }
+    }
+
+    fn writeJsonFiniteF32(writer: anytype, v: f32) !void {
+        if (std.math.isFinite(v)) {
+            try writer.print("{d:.2}", .{v});
+        } else {
+            try writer.writeAll("null");
+        }
+    }
+
+    pub fn writeSummaryJson(self: *const MotionReport, writer: anytype) !void {
+        var cap_buf: [4]u32 = undefined;
+        const caps = self.captureFrames(&cap_buf);
+        try writer.print(
+            "{{\"ok\":{},\"frames_checked\":{d},\"failed_frames\":{d},\"total_violations\":{d},\"frame_invariant_violations\":{d},\"safe_area_violations\":{d},\"teleport_violations\":{d},\"oscillation_reversals\":{d},\"max_step_delta\":",
+            .{
+                self.ok(),
+                self.frames_checked,
+                self.failed_frames,
+                self.total_violations,
+                self.frame_invariant_violations,
+                self.safe_area_violations,
+                self.teleport_violations,
+                self.oscillation_reversals,
+            },
+        );
+        try writeJsonFiniteF32(writer, self.max_step_delta);
+        try writer.print(
+            ",\"non_settling\":{},\"runaway_oscillation\":{},\"capture_frames\":[",
+            .{ self.non_settling, self.runaway_oscillation },
+        );
+        for (caps, 0..) |f, idx| {
+            if (idx > 0) try writer.writeByte(',');
+            try writer.print("{d}", .{f});
+        }
+        try writer.writeAll("],\"anomalies\":[");
+        for (self.anomalySlice(), 0..) |a, idx| {
+            if (idx > 0) try writer.writeByte(',');
+            try writer.print(
+                "{{\"frame\":{d},\"kind\":\"{s}\",\"violations\":{d},\"measured\":",
+                .{ a.frame_index, a.kind.name(), a.violations },
+            );
+            try writeJsonFiniteF32(writer, a.measured);
+            try writer.writeAll(",\"required\":");
+            try writeJsonFiniteF32(writer, a.required);
+            try writer.writeByte('}');
+        }
+        try writer.writeAll("]}");
+    }
+};
+
+fn findTrackedNodePos(instances: []const instance.Instance, node_id: u32) ?[2]f32 {
+    if (node_id == 0) return null;
+    for (instances) |*inst| {
+        if (inst.node_id == node_id) {
+            return .{ inst.rect[0], inst.rect[1] };
+        }
+    }
+    return null;
+}
+
+fn rectOutsideSafeArea(r: [4]f32, min_x: f32, min_y: f32, max_x: f32, max_y: f32) bool {
+    if (!std.math.isFinite(r[0]) or !std.math.isFinite(r[1]) or !std.math.isFinite(r[2]) or !std.math.isFinite(r[3])) {
+        return true;
+    }
+    return r[0] < min_x - 0.5 or r[1] < min_y - 0.5 or
+        r[0] + r[2] > max_x + 0.5 or r[1] + r[3] > max_y + 0.5;
+}
+
+fn countSafeAreaViolations(
+    instances: []const instance.Instance,
+    tracked_node_id: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    safe_area: [4]f32,
+) u32 {
+    for (safe_area) |inset| {
+        if (!std.math.isFinite(inset) or inset < 0.0) return 1;
+    }
+    if (safe_area[0] == 0.0 and safe_area[1] == 0.0 and safe_area[2] == 0.0 and safe_area[3] == 0.0) {
+        return 0;
+    }
+    const min_x = safe_area[3];
+    const min_y = safe_area[0];
+    const max_x = viewport_w - safe_area[1];
+    const max_y = viewport_h - safe_area[2];
+    if (max_x <= min_x or max_y <= min_y) return 1;
+
+    var viols: u32 = 0;
+    for (instances) |*inst| {
+        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+        if (k == .glyph) {
+            const gbox = effectiveGlyphBox(inst) orelse continue;
+            if (rectOutsideSafeArea(gbox, min_x, min_y, max_x, max_y)) {
+                viols += 1;
+            }
+        } else if (tracked_node_id != 0 and inst.node_id == tracked_node_id) {
+            const r = if (inst.clipEnabled()) kit.intersectRects(inst.rect, inst.clip_rect) else inst.rect;
+            if (!std.math.isFinite(r[2]) or !std.math.isFinite(r[3]) or (r[2] > 0.5 and r[3] > 0.5)) {
+                if (rectOutsideSafeArea(r, min_x, min_y, max_x, max_y)) {
+                    viols += 1;
+                }
+            }
+        }
+    }
+    return viols;
+}
+
+/// Steps a caller-supplied scene (`ctx.renderFrame(frame_index) !MotionFrame`) for `frame_count`
+/// deterministic frames and verifies per-frame geometric/contrast invariants, safe-area clearance,
+/// spring settling, oscillation bounds, and teleport discontinuities with zero heap allocations.
+pub fn verifyMotionSequence(
+    ctx: anytype,
+    frame_count: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    clear_color: theme.Color,
+    policy: MotionPolicy,
+) !MotionReport {
+    assert(viewport_w > 0.0 and viewport_h > 0.0);
+    assert(policy.min_aa_ratio >= 1.0 and policy.min_aa_ratio <= 21.0);
+
+    var rep: MotionReport = .{};
+    var prev_value: ?f32 = null;
+    var prev_sign: i8 = 0;
+    var prev_node_pos: ?[2]f32 = null;
+    var prev_node_id: u32 = 0;
+
+    var frame_idx: u32 = 0;
+    while (frame_idx < frame_count) : (frame_idx += 1) {
+        const frame: MotionFrame = try ctx.renderFrame(frame_idx);
+        rep.frames_checked += 1;
+        var frame_step_delta: f32 = 0.0;
+
+        var frame_density = policy.density;
+        if (frame.cursor_count > 0) frame_density.cursor_count = frame.cursor_count;
+
+        const frame_rep = verifyInstancesWithPolicy(
+            frame.instances,
+            viewport_w,
+            viewport_h,
+            clear_color,
+            policy.min_aa_ratio,
+            frame_density,
+        );
+        var frame_viols: u32 = frame_rep.totalViolations();
+        if (frame_viols > 0) {
+            rep.frame_invariant_violations += frame_viols;
+            rep.recordAnomaly(.{
+                .frame_index = frame_idx,
+                .kind = .frame_invariant,
+                .violations = frame_viols,
+                .measured = @floatFromInt(frame_viols),
+                .required = 0.0,
+            });
+        }
+
+        const sa_viols = countSafeAreaViolations(
+            frame.instances,
+            frame.tracked_node_id,
+            viewport_w,
+            viewport_h,
+            policy.safe_area,
+        );
+        if (sa_viols > 0) {
+            rep.safe_area_violations += sa_viols;
+            frame_viols += sa_viols;
+            rep.recordAnomaly(.{
+                .frame_index = frame_idx,
+                .kind = .safe_area_violation,
+                .violations = sa_viols,
+                .measured = @floatFromInt(sa_viols),
+                .required = 0.0,
+            });
+        }
+
+        if (frame.tracked_value) |val| {
+            if (!std.math.isFinite(val)) {
+                rep.teleport_violations += 1;
+                frame_viols += 1;
+                rep.recordAnomaly(.{
+                    .frame_index = frame_idx,
+                    .kind = .teleport_discontinuity,
+                    .violations = 1,
+                    .measured = 0.0,
+                    .required = policy.max_frame_delta_px,
+                });
+            } else {
+                if (prev_value) |pv| {
+                    const diff = val - pv;
+                    const abs_diff = @abs(diff);
+                    if (!std.math.isFinite(abs_diff)) {
+                        rep.teleport_violations += 1;
+                        frame_viols += 1;
+                        rep.recordAnomaly(.{
+                            .frame_index = frame_idx,
+                            .kind = .teleport_discontinuity,
+                            .violations = 1,
+                            .measured = 0.0,
+                            .required = policy.max_frame_delta_px,
+                        });
+                    } else {
+                        if (abs_diff > frame_step_delta) frame_step_delta = abs_diff;
+                        if (abs_diff > rep.max_step_delta) rep.max_step_delta = abs_diff;
+                        if (policy.max_frame_delta_px > 0.0 and abs_diff > policy.max_frame_delta_px) {
+                            rep.teleport_violations += 1;
+                            frame_viols += 1;
+                            rep.recordAnomaly(.{
+                                .frame_index = frame_idx,
+                                .kind = .teleport_discontinuity,
+                                .violations = 1,
+                                .measured = abs_diff,
+                                .required = policy.max_frame_delta_px,
+                            });
+                        }
+                        const noise_floor = @max(1e-3, policy.settle_epsilon * 0.1);
+                        if (abs_diff > noise_floor) {
+                            const curr_sign: i8 = if (diff > 0.0) 1 else -1;
+                            if (prev_sign != 0 and curr_sign != prev_sign) {
+                                rep.oscillation_reversals += 1;
+                                if (rep.oscillation_reversals > policy.max_oscillation_reversals and !rep.runaway_oscillation) {
+                                    rep.runaway_oscillation = true;
+                                    frame_viols += 1;
+                                    rep.recordAnomaly(.{
+                                        .frame_index = frame_idx,
+                                        .kind = .runaway_oscillation,
+                                        .violations = 1,
+                                        .measured = @floatFromInt(rep.oscillation_reversals),
+                                        .required = @floatFromInt(policy.max_oscillation_reversals),
+                                    });
+                                }
+                            }
+                            prev_sign = curr_sign;
+                        }
+                    }
+                }
+                prev_value = val;
+            }
+        } else {
+            prev_value = null;
+            prev_sign = 0;
+        }
+
+        if (frame.tracked_node_id != 0) {
+            if (findTrackedNodePos(frame.instances, frame.tracked_node_id)) |pos| {
+                if (!std.math.isFinite(pos[0]) or !std.math.isFinite(pos[1])) {
+                    rep.teleport_violations += 1;
+                    frame_viols += 1;
+                    rep.recordAnomaly(.{
+                        .frame_index = frame_idx,
+                        .kind = .teleport_discontinuity,
+                        .violations = 1,
+                        .measured = 0.0,
+                        .required = policy.max_frame_delta_px,
+                    });
+                } else {
+                    if (prev_node_pos) |ppos| {
+                        if (prev_node_id == frame.tracked_node_id) {
+                            const dx: f64 = @as(f64, pos[0]) - @as(f64, ppos[0]);
+                            const dy: f64 = @as(f64, pos[1]) - @as(f64, ppos[1]);
+                            const dist_f64 = @sqrt(dx * dx + dy * dy);
+                            const dist: f32 = @floatCast(dist_f64);
+                            if (!std.math.isFinite(dist)) {
+                                rep.teleport_violations += 1;
+                                frame_viols += 1;
+                                rep.recordAnomaly(.{
+                                    .frame_index = frame_idx,
+                                    .kind = .teleport_discontinuity,
+                                    .violations = 1,
+                                    .measured = 0.0,
+                                    .required = policy.max_frame_delta_px,
+                                });
+                            } else {
+                                if (dist > frame_step_delta) frame_step_delta = dist;
+                                if (dist > rep.max_step_delta) rep.max_step_delta = dist;
+                                if (policy.max_frame_delta_px > 0.0 and dist > policy.max_frame_delta_px) {
+                                    rep.teleport_violations += 1;
+                                    frame_viols += 1;
+                                    rep.recordAnomaly(.{
+                                        .frame_index = frame_idx,
+                                        .kind = .teleport_discontinuity,
+                                        .violations = 1,
+                                        .measured = dist,
+                                        .required = policy.max_frame_delta_px,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    prev_node_pos = pos;
+                    prev_node_id = frame.tracked_node_id;
+                }
+            } else {
+                prev_node_pos = null;
+            }
+        } else {
+            prev_node_pos = null;
+            prev_node_id = 0;
+        }
+
+        if (frame_idx + 1 == frame_count and policy.require_settled_final) {
+            if (frame.is_animating or frame_step_delta > policy.settle_epsilon) {
+                rep.non_settling = true;
+                frame_viols += 1;
+                rep.recordAnomaly(.{
+                    .frame_index = frame_idx,
+                    .kind = .non_settling,
+                    .violations = 1,
+                    .measured = frame_step_delta,
+                    .required = policy.settle_epsilon,
+                });
+            }
+        }
+
+        if (frame_viols > 0) {
+            rep.failed_frames += 1;
+            rep.total_violations += frame_viols;
+            if (rep.first_anomaly_frame == null) rep.first_anomaly_frame = frame_idx;
+            if (frame_viols > rep.worst_anomaly_violations) {
+                rep.worst_anomaly_violations = frame_viols;
+                rep.worst_anomaly_frame = frame_idx;
+            }
+        }
+    }
+
+    return rep;
+}
+
+/// Renders and PNG-encodes ONLY the frames selected by `report.captureFrames`
+/// (frame 0, anomaly frame(s), and settled final frame), forwarding each encoded PNG
+/// to `sink.onFramePng(frame_index, png_bytes)`. Pure in-memory; zero filesystem I/O.
+/// Callers must ensure `ctx.renderFrame(frame_index)` is idempotent / random-access by `frame_index`.
+pub fn captureAnomalyPngs(
+    ctx: anytype,
+    report: *const MotionReport,
+    fb: *cpu_raster.Framebuffer,
+    clear_color: theme.Color,
+    atlas_opt: ?*const atlas_mod.GlyphAtlas,
+    scratch: ?[]u8,
+    png_buf: []u8,
+    sink: anytype,
+) !usize {
+    var frame_buf: [4]u32 = undefined;
+    const targets = report.captureFrames(&frame_buf);
+    for (targets) |frame_idx| {
+        const frame: MotionFrame = try ctx.renderFrame(frame_idx);
+        cpu_raster.rasterizeWithAtlas(fb, frame.instances, clear_color, atlas_opt, scratch);
+        const png_bytes = try cpu_raster.encodePng(fb, png_buf);
+        try sink.onFramePng(frame_idx, png_bytes);
+    }
+    return targets.len;
+}
+
 fn splitMix64(state: *u64) u64 {
     state.* +%= 0x9E3779B97F4A7C15;
     var z = state.*;
@@ -782,4 +1299,132 @@ test "ui_verifier flags low-contrast white text over white end of gradient rect"
     };
     const rep = verifyInstances(&insts, 200, 40, .{ 0, 0, 0, 1 }, 4.5);
     try std.testing.expect(rep.contrast_violations > 0);
+}
+
+test "verifyMotionSequence passes clean 60-step spring settle and captures only frames 0 and 60" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const dark = theme.resolve(true);
+    const Scene = struct {
+        atlas: *atlas_mod.GlyphAtlas,
+        dark: *const theme.ThemeTokens,
+        buf: [128]instance.Instance = @splat(.{}),
+        inject_overlap_frame: ?u32 = null,
+
+        pub fn renderFrame(self: *@This(), frame_idx: u32) !MotionFrame {
+            const t: f32 = @min(1.0, @as(f32, @floatFromInt(frame_idx)) / 40.0);
+            const eased = 1.0 - (1.0 - t) * (1.0 - t);
+            const y = 24.0 + eased * 40.0;
+            var ui = kit.DrawBuilder.init(&self.buf, self.dark, self.atlas);
+            try ui.card(20.0, y, 200.0, 44.0, 8.0, false);
+            try ui.textBox(32.0, y + 12.0, 176.0, 20.0, "SMOOTH CARD", 14, self.dark.text_primary, .clip, 0.0);
+            if (self.inject_overlap_frame) |bad_f| {
+                if (frame_idx == bad_f) {
+                    try ui.textBox(32.0, y + 12.0, 176.0, 20.0, "INJECTED COLLISION", 14, self.dark.text_primary, .clip, 0.0);
+                }
+            }
+            return .{
+                .instances = ui.slice(),
+                .tracked_value = y,
+                .is_animating = frame_idx < 45,
+            };
+        }
+    };
+
+    var clean_scene: Scene = .{ .atlas = ga, .dark = dark };
+    const clean_rep = try verifyMotionSequence(&clean_scene, 61, 320, 180, dark.bg, .{
+        .min_aa_ratio = 4.5,
+        .safe_area = .{ 8, 8, 8, 8 },
+        .max_frame_delta_px = 8.0,
+        .require_settled_final = true,
+    });
+    try std.testing.expect(clean_rep.ok());
+    var cap_clean: [4]u32 = undefined;
+    try std.testing.expectEqualSlices(u32, &.{ 0, 60 }, clean_rep.captureFrames(&cap_clean));
+
+    // Inject transient overlap on frame 12 -> fails fast and captures ONLY frames 0, 12, and 60.
+    var bad_scene: Scene = .{ .atlas = ga, .dark = dark, .inject_overlap_frame = 12 };
+    const bad_rep = try verifyMotionSequence(&bad_scene, 61, 320, 180, dark.bg, .{
+        .min_aa_ratio = 4.5,
+        .safe_area = .{ 8, 8, 8, 8 },
+        .max_frame_delta_px = 8.0,
+        .require_settled_final = true,
+    });
+    try std.testing.expect(!bad_rep.ok());
+    try std.testing.expectEqual(@as(?u32, 12), bad_rep.first_anomaly_frame);
+    try std.testing.expectEqual(@as(?u32, 12), bad_rep.worst_anomaly_frame);
+
+    const pixels = try gpa.alloc(u8, 320 * 180 * 4);
+    defer gpa.free(pixels);
+    const png_buf = try gpa.alloc(u8, cpu_raster.pngBufferSize(320, 180));
+    defer gpa.free(png_buf);
+    var fb = cpu_raster.Framebuffer.init(320, 180, pixels);
+
+    const Sink = struct {
+        frames: [4]u32 = @splat(0),
+        count: usize = 0,
+        pub fn onFramePng(self: *@This(), frame_idx: u32, png_bytes: []const u8) !void {
+            try std.testing.expect(png_bytes.len > 8);
+            try std.testing.expectEqualSlices(u8, &.{ 137, 80, 78, 71, 13, 10, 26, 10 }, png_bytes[0..8]);
+            self.frames[self.count] = frame_idx;
+            self.count += 1;
+        }
+    };
+    var sink: Sink = .{};
+    const captured = try captureAnomalyPngs(&bad_scene, &bad_rep, &fb, dark.bg, ga, null, png_buf, &sink);
+    try std.testing.expectEqual(@as(usize, 3), captured);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 12, 60 }, sink.frames[0..sink.count]);
+
+    var json_buf: [2048]u8 = undefined;
+    var fbs = std.Io.Writer.fixed(&json_buf);
+    try bad_rep.writeSummaryJson(&fbs);
+    try std.testing.expect(std.mem.indexOf(u8, fbs.buffered(), "\"capture_frames\":[0,12,60]") != null);
+}
+
+test "verifyMotionSequence catches teleport discontinuities, runaway oscillation, non-settling, and safe-area violations" {
+    const dark = theme.resolve(true);
+    const ChaosScene = struct {
+        buf: [2]instance.Instance = @splat(.{}),
+
+        pub fn renderFrame(self: *@This(), frame_idx: u32) !MotionFrame {
+            // Oscillate violently with a teleport jump on frame 5 and intrude into top safe area.
+            const y: f32 = switch (frame_idx) {
+                0 => 20.0,
+                1 => 25.0,
+                2 => 18.0,
+                3 => 26.0,
+                4 => 17.0,
+                5 => 95.0, // teleport!
+                6 => 2.0, // safe-area intrusion (top inset = 12)!
+                else => 20.0 + @as(f32, @floatFromInt(frame_idx % 2)) * 5.0,
+            };
+            self.buf[0] = .{
+                .rect = .{ 20.0, y, 80.0, 20.0 },
+                .fill_rgba = theme.DARK.accent,
+                .kind = @backingInt(instance.Kind.rect),
+                .node_id = 7,
+            };
+            return .{
+                .instances = self.buf[0..1],
+                .tracked_value = y,
+                .tracked_node_id = 7,
+                .is_animating = true,
+            };
+        }
+    };
+    var scene: ChaosScene = .{};
+    const rep = try verifyMotionSequence(&scene, 10, 200, 140, dark.bg, .{
+        .safe_area = .{ 12, 8, 8, 8 },
+        .max_frame_delta_px = 20.0,
+        .require_settled_final = true,
+        .max_oscillation_reversals = 3,
+    });
+    try std.testing.expect(!rep.ok());
+    try std.testing.expect(rep.teleport_violations > 0);
+    try std.testing.expect(rep.safe_area_violations > 0);
+    try std.testing.expect(rep.runaway_oscillation);
+    try std.testing.expect(rep.non_settling);
 }
