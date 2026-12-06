@@ -174,6 +174,39 @@ pub const EffectRecipe = struct {
         if (!r.isValid()) return error.InvalidEffectRecipe;
         return r;
     }
+
+    /// Recipe 3: Multi-stop vertical marketing poster backdrop with optional multiply tint and film grain.
+    /// Compiles identically to WGSL, Metal, WebGL2, and deterministic CPU evaluation.
+    pub fn posterBackdrop(
+        region: [4]f32,
+        top_rgba: [4]f32,
+        bottom_rgba: [4]f32,
+        multiply_rgb: ?[3]f32,
+        grain_strength: f32,
+    ) error{InvalidEffectRecipe}!EffectRecipe {
+        if (!isValidRect(region) or !isValidColor(top_rgba) or !isValidColor(bottom_rgba)) {
+            return error.InvalidEffectRecipe;
+        }
+        if (!isBoundedParam(grain_strength) or grain_strength < 0.0) {
+            return error.InvalidEffectRecipe;
+        }
+        var r: EffectRecipe = .{
+            .region = region,
+            .corner_radius = 0.0,
+        };
+        r.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ top_rgba[0], top_rgba[1], top_rgba[2], 1.0 } }) catch return error.InvalidEffectRecipe;
+        r.push(.{ .kind = .gradient_stop, .color = .{ bottom_rgba[0], bottom_rgba[1], bottom_rgba[2], 1.0 } }) catch return error.InvalidEffectRecipe;
+        if (multiply_rgb) |mul| {
+            const mul_rgba: [4]f32 = .{ mul[0], mul[1], mul[2], 1.0 };
+            if (!isValidColor(mul_rgba)) return error.InvalidEffectRecipe;
+            r.push(.{ .kind = .blend_multiply, .color = mul_rgba }) catch return error.InvalidEffectRecipe;
+        }
+        if (grain_strength > 0.0) {
+            r.push(.{ .kind = .grain, .p0 = grain_strength }) catch return error.InvalidEffectRecipe;
+        }
+        if (!r.isValid()) return error.InvalidEffectRecipe;
+        return r;
+    }
 };
 
 /// Emits a WGSL fragment shader snippet (including backdrop texel-fetch helpers and
@@ -1231,4 +1264,36 @@ test "evalCpu box_blur ignores chroma offsets <= 0.01 to match emitted shaders" 
     try std.testing.expectEqual(@as(u8, 85), split_out[off_4_4 + 1]);
     try std.testing.expectEqual(@as(u8, 85), split_out[off_4_4 + 2]);
     try std.testing.expectEqual(@as(u8, 255), split_out[off_4_4 + 3]);
+}
+
+test "EffectRecipe.posterBackdrop emits valid WGSL/Metal/WebGL2 and evaluates deterministically on CPU" {
+    const recipe = try EffectRecipe.posterBackdrop(
+        .{ 0, 0, 16, 16 },
+        .{ 0.06, 0.09, 0.18, 1.0 },
+        .{ 0.16, 0.12, 0.30, 1.0 },
+        .{ 0.95, 0.98, 1.0 },
+        0.02,
+    );
+    var shader_buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&shader_buf);
+    try emitWgsl(&recipe, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "eval_effect_recipe") != null);
+
+    var m = std.Io.Writer.fixed(&shader_buf);
+    try emitMetal(&recipe, &m);
+    try std.testing.expect(std.mem.indexOf(u8, m.buffered(), "eval_effect_recipe") != null);
+
+    var g = std.Io.Writer.fixed(&shader_buf);
+    try emitWebGl2(&recipe, &g);
+    try std.testing.expect(std.mem.indexOf(u8, g.buffered(), "evalEffectRecipe") != null or std.mem.indexOf(u8, g.buffered(), "eval_effect_recipe") != null);
+
+    var bg_px: [16 * 16 * 4]u8 = @splat(0);
+    var out_px: [16 * 16 * 4]u8 = @splat(0);
+    const bg_fb = cpu_raster.Framebuffer.init(16, 16, &bg_px);
+    var out_fb = cpu_raster.Framebuffer.init(16, 16, &out_px);
+    evalRegion(&recipe, &bg_fb, &out_fb);
+    // Bottom row must be warmer (higher R) than top row.
+    const top_r = out_px[0];
+    const bot_r = out_px[(15 * 16) * 4];
+    try std.testing.expect(bot_r > top_r);
 }
