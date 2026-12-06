@@ -387,7 +387,15 @@ pub const KeymapStack = struct {
         node_id: u32,
     ) error{ InvalidContext, ContextStackFull }!void {
         if (tag == CONTEXT_GLOBAL) return error.InvalidContext;
-        return self.pushFrame(.{ .tag = tag, .node_id = node_id, .modal_barrier = true });
+        const frame: ContextFrame = .{ .tag = tag, .node_id = node_id, .modal_barrier = true };
+        const len = @min(@as(usize, self.context_len), MAX_CONTEXT_DEPTH);
+        if (len >= MAX_CONTEXT_DEPTH) {
+            self.installFailClosedModal(frame);
+            return error.ContextStackFull;
+        }
+        self.contexts[len] = frame;
+        self.context_len = @intCast(len + 1);
+        self.pending_chord = null;
     }
 
     /// Pushes an untagged modal barrier frame that halts fallback to lower
@@ -396,11 +404,58 @@ pub const KeymapStack = struct {
         self: *KeymapStack,
         node_id: u32,
     ) error{ContextStackFull}!void {
+        const frame: ContextFrame = .{ .tag = null, .node_id = node_id, .modal_barrier = true };
         const len = @min(@as(usize, self.context_len), MAX_CONTEXT_DEPTH);
-        if (len >= MAX_CONTEXT_DEPTH) return error.ContextStackFull;
-        self.contexts[len] = .{ .tag = null, .node_id = node_id, .modal_barrier = true };
+        if (len >= MAX_CONTEXT_DEPTH) {
+            self.installFailClosedModal(frame);
+            return error.ContextStackFull;
+        }
+        self.contexts[len] = frame;
         self.context_len = @intCast(len + 1);
         self.pending_chord = null;
+    }
+
+    fn installFailClosedModal(self: *KeymapStack, modal_frame: ContextFrame) void {
+        self.contexts[0] = modal_frame;
+        var i: usize = 1;
+        while (i < MAX_CONTEXT_DEPTH) : (i += 1) {
+            self.contexts[i] = .{};
+        }
+        self.context_len = 1;
+        self.pending_chord = null;
+    }
+
+    fn commitContextFrames(
+        self: *KeymapStack,
+        next_frames: *const [MAX_CONTEXT_DEPTH]ContextFrame,
+        next_len: usize,
+        force_clear_pending: bool,
+    ) void {
+        const clamped_next = @min(next_len, MAX_CONTEXT_DEPTH);
+        const cur_len = @min(@as(usize, self.context_len), MAX_CONTEXT_DEPTH);
+        var changed = (clamped_next != cur_len);
+        if (!changed) {
+            var i: usize = 0;
+            while (i < clamped_next) : (i += 1) {
+                if (!self.contexts[i].eql(next_frames[i])) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (changed) {
+            var i: usize = 0;
+            while (i < clamped_next) : (i += 1) {
+                self.contexts[i] = next_frames[i];
+            }
+            while (i < MAX_CONTEXT_DEPTH) : (i += 1) {
+                self.contexts[i] = .{};
+            }
+            self.context_len = @intCast(clamped_next);
+            self.pending_chord = null;
+        } else if (force_clear_pending) {
+            self.pending_chord = null;
+        }
     }
 
     fn pushFrame(
@@ -445,6 +500,7 @@ pub const KeymapStack = struct {
         var chain_nodes: [layout.MAX_NODES]u32 = @splat(0);
         var chain_len: usize = 0;
 
+        var overflowed = false;
         if (focused_node_id) |focus_id| {
             if (findAliveNodeIndex(arena, focus_id)) |start_idx| {
                 var cur = start_idx;
@@ -452,7 +508,10 @@ pub const KeymapStack = struct {
                 while (cur != layout.INVALID_INDEX and cur < layout.MAX_NODES and guard < layout.MAX_NODES) : (guard += 1) {
                     const node = &arena.nodes[cur];
                     if (!node.alive) break;
-                    if (chain_len >= chain_nodes.len) return error.ContextStackFull;
+                    if (chain_len >= chain_nodes.len) {
+                        overflowed = true;
+                        break;
+                    }
                     chain_nodes[chain_len] = node.id;
                     chain_len += 1;
                     cur = node.parent_idx;
@@ -489,7 +548,10 @@ pub const KeymapStack = struct {
                     k -= 1;
                     const nid = chain_nodes[k];
                     if (lookupNonGlobalContext(tag_map, nid)) |ctx_tag| {
-                        if (next_len >= MAX_CONTEXT_DEPTH) return error.ContextStackFull;
+                        if (next_len >= MAX_CONTEXT_DEPTH) {
+                            overflowed = true;
+                            break;
+                        }
                         next_frames[next_len] = .{
                             .tag = ctx_tag,
                             .node_id = nid,
@@ -506,7 +568,10 @@ pub const KeymapStack = struct {
                 k -= 1;
                 const nid = chain_nodes[k];
                 if (lookupNonGlobalContext(tag_map, nid)) |ctx_tag| {
-                    if (next_len >= MAX_CONTEXT_DEPTH) return error.ContextStackFull;
+                    if (next_len >= MAX_CONTEXT_DEPTH) {
+                        overflowed = true;
+                        break;
+                    }
                     next_frames[next_len] = .{
                         .tag = ctx_tag,
                         .node_id = nid,
@@ -517,29 +582,10 @@ pub const KeymapStack = struct {
             }
         }
 
-        const cur_len = @min(@as(usize, self.context_len), MAX_CONTEXT_DEPTH);
-        var changed = (next_len != cur_len);
-        if (!changed) {
-            var i: usize = 0;
-            while (i < next_len) : (i += 1) {
-                if (!self.contexts[i].eql(next_frames[i])) {
-                    changed = true;
-                    break;
-                }
-            }
-        }
-
-        if (changed) {
-            var i: usize = 0;
-            while (i < next_len) : (i += 1) {
-                self.contexts[i] = next_frames[i];
-            }
-            while (i < MAX_CONTEXT_DEPTH) : (i += 1) {
-                self.contexts[i] = .{};
-            }
-            self.context_len = @intCast(next_len);
-            self.pending_chord = null;
-        }
+        // Always commit the constructed context stack (including any modal barrier)
+        // and clear pending_chord on overflow so stale pre-modal shortcuts never fire.
+        self.commitContextFrames(&next_frames, next_len, overflowed);
+        if (overflowed) return error.ContextStackFull;
     }
 
     /// Pure read-only lookup for `raw_chord` against the current context stack
@@ -701,9 +747,8 @@ fn findAliveNodeIndex(arena: *const layout.LayoutArena, node_id: u32) ?u32 {
             return idx;
         }
     }
-    const node_count = @min(@as(usize, arena.node_count), layout.MAX_NODES);
     var i: u32 = 0;
-    while (i < node_count) : (i += 1) {
+    while (i < layout.MAX_NODES) : (i += 1) {
         if (arena.nodes[i].alive and arena.nodes[i].id == node_id) return i;
     }
     return null;
@@ -988,4 +1033,101 @@ test "KeymapStack explicit consume binding, inbox_full, and ReleaseFast bounds s
     // Invalid context / sequence guards.
     try std.testing.expectError(error.InvalidContext, km.pushContext(CONTEXT_GLOBAL, 1));
     try std.testing.expectError(error.InvalidSequence, km.bindSingle(CONTEXT_GLOBAL, 0, .none, 1));
+}
+
+test "KeymapStack modal overflow fails closed and clears pending prefix" {
+    const CTX_MODAL: ContextTag = 900;
+    var surface = a11y.ActionSurface.init(1);
+    var inbox: a11y.ActionInbox(8) = .{};
+    surface.publish(&.{
+        a11y.ActionItem.init(1, "Global Close All", true, .{ 0, 0, 50, 20 }),
+        a11y.ActionItem.init(2, "Modal Escape", true, .{ 0, 20, 50, 20 }),
+    });
+
+    const k_chord = KeyChord.init(platform.MOD_CTRL, .k);
+    const w_chord = KeyChord.init(platform.MOD_CTRL, .w);
+
+    var km = KeymapStack.init();
+    try km.bindPair(CONTEXT_GLOBAL, k_chord, w_chord, 1);
+    try km.bindSingle(CTX_MODAL, 0, .escape, 2);
+
+    // 1. syncFromLayout with a modal having 16 tagged descendants overflows MAX_CONTEXT_DEPTH
+    //    but MUST still clear pending_chord and install the modal barrier fail-closed.
+    const arena = try std.testing.allocator.create(layout.LayoutArena);
+    defer std.testing.allocator.destroy(arena);
+    arena.initInPlace();
+
+    var tag_map: [MAX_CONTEXT_DEPTH + 1]NodeContextEntry = undefined;
+    _ = try arena.upsertNode(100, 0, .{ .width = 400, .height = 400 }, "Modal");
+    tag_map[0] = .{ .node_id = 100, .context = CTX_MODAL };
+    var parent_id: u32 = 100;
+    var depth: usize = 0;
+    while (depth < MAX_CONTEXT_DEPTH) : (depth += 1) {
+        const nid: u32 = @intCast(101 + depth);
+        _ = try arena.upsertNode(nid, parent_id, .{ .width = 100, .height = 20 }, "Child");
+        tag_map[depth + 1] = .{ .node_id = nid, .context = @intCast(200 + depth) };
+        parent_id = nid;
+    }
+    arena.computeLayout(400, 400);
+
+    // Arm global Ctrl+K prefix before opening the overflowing modal.
+    switch (km.dispatch(k_chord, &surface, &inbox)) {
+        .pending_prefix => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectError(error.ContextStackFull, km.syncFromLayout(arena, parent_id, 100, &tag_map));
+    try std.testing.expect(km.pending_chord == null);
+    try std.testing.expect(km.contextsSlice()[0].modal_barrier);
+    // Global Ctrl+W must NOT fire through the modal barrier.
+    try std.testing.expectEqual(DispatchResult.unhandled, km.dispatch(w_chord, &surface, &inbox));
+    // Modal Escape still works.
+    switch (km.dispatch(KeyChord.init(0, .escape), &surface, &inbox)) {
+        .invoked => |inv| try std.testing.expectEqual(@as(u32, 2), inv.action_id),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. pushModalContext / pushModalBarrier on a full stack also fail closed.
+    km.clearContexts();
+    var c: usize = 0;
+    while (c < MAX_CONTEXT_DEPTH) : (c += 1) {
+        try km.pushContext(@intCast(300 + c), @intCast(300 + c));
+    }
+    switch (km.dispatch(k_chord, &surface, &inbox)) {
+        .pending_prefix => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectError(error.ContextStackFull, km.pushModalBarrier(999));
+    try std.testing.expect(km.pending_chord == null);
+    try std.testing.expectEqual(@as(u8, 1), km.context_len);
+    try std.testing.expect(km.contextsSlice()[0].modal_barrier);
+    try std.testing.expectEqual(DispatchResult.unhandled, km.dispatch(w_chord, &surface, &inbox));
+}
+
+test "KeymapStack syncFromLayout finds focused node in sparse layout slots before computeLayout" {
+    const CTX_PANEL: ContextTag = 77;
+    const arena = try std.testing.allocator.create(layout.LayoutArena);
+    defer std.testing.allocator.destroy(arena);
+    arena.initInPlace();
+
+    // Populate slots 0, 1, 2, then remove slot 1 without calling computeLayout.
+    _ = try arena.upsertNode(10, 0, .{ .width = 800, .height = 600 }, "Root");
+    _ = try arena.upsertNode(20, 10, .{ .width = 200, .height = 200 }, "Removed");
+    _ = try arena.upsertNode(30, 10, .{ .width = 200, .height = 200, .focusable = true, .role = .button }, "SparseTarget");
+    try std.testing.expect(arena.removeSubtree(20));
+    // Deliberately skip arena.computeLayout(800, 600); node_count is 2 while node 30 sits at slot index 2.
+
+    const tag_map = [_]NodeContextEntry{
+        .{ .node_id = 30, .context = CTX_PANEL },
+    };
+
+    var km = KeymapStack.init();
+    try km.bindSingle(CONTEXT_GLOBAL, platform.MOD_CTRL, .w, 1);
+    try km.bindConsume(CTX_PANEL, KeySequence.single(platform.MOD_CTRL, .w));
+
+    try km.syncFromLayout(arena, 30, null, &tag_map);
+    try std.testing.expectEqual(@as(u8, 1), km.context_len);
+    switch (km.resolve(KeyChord.init(platform.MOD_CTRL, .w))) {
+        .consumed_noop => |ctx| try std.testing.expectEqual(CTX_PANEL, ctx),
+        else => return error.TestUnexpectedResult,
+    }
 }
