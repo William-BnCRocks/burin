@@ -893,7 +893,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .Debug,
     });
     purity_burin_mod.addOptions("burin_build_options", purity_build_options);
-    const freestanding_purity_obj = b.addObject(.{
+    const freestanding_purity_exe = b.addExecutable(.{
         .name = "burin-freestanding-purity",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/freestanding_purity.zig"),
@@ -910,7 +910,7 @@ pub fn build(b: *std.Build) void {
     run_audit_boundaries.addArg("--mode=boundaries");
     const audit_boundaries_step = b.step("audit-boundaries", "Enforce real safety/layer boundaries, freestanding purity, mapping completeness, and zig fmt --check");
     audit_boundaries_step.dependOn(&fmt_check.step);
-    audit_boundaries_step.dependOn(&freestanding_purity_obj.step);
+    audit_boundaries_step.dependOn(&freestanding_purity_exe.step);
     audit_boundaries_step.dependOn(&run_repo_audit_tests.step);
     audit_boundaries_step.dependOn(&run_audit_boundaries.step);
 
