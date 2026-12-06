@@ -61,6 +61,7 @@ pub const EmitResult = struct {
     prev_page_row: ?u32 = null,
     next_page_row: ?u32 = null,
     truncated: bool = false,
+    hunks_truncated: bool = false,
     prev_hunk_rect: [4]f32 = .{ 0, 0, 0, 0 },
     next_hunk_rect: [4]f32 = .{ 0, 0, 0, 0 },
     prev_page_rect: [4]f32 = .{ 0, 0, 0, 0 },
@@ -186,6 +187,8 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             self: *Self,
             old_slice: []const []const u8,
             new_slice: []const []const u8,
+            old_ahead: []const []const u8,
+            new_ahead: []const []const u8,
             old_base: usize,
             new_base: usize,
             more_after: bool,
@@ -230,6 +233,37 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                     } else {
                         tj += 1;
                     }
+                }
+            } else if (more_after and dp[0][0] == 0 and m > 0 and n > 0) {
+                // Bounded look-ahead to avoid emitting false deletions when a full window
+                // of pure insertions (or pure deletions) precedes an unchanged anchor line.
+                const look_cap: usize = @min(@as(usize, cfg.max_diff_lines), W * 8);
+                var new_match_dist: ?usize = null;
+                const new_limit = @min(new_ahead.len, look_cap);
+                for (0..new_limit) |k| {
+                    if (std.mem.eql(u8, old_slice[0], new_ahead[k])) {
+                        new_match_dist = k;
+                        break;
+                    }
+                }
+                var old_match_dist: ?usize = null;
+                const old_limit = @min(old_ahead.len, look_cap);
+                for (0..old_limit) |k| {
+                    if (std.mem.eql(u8, new_slice[0], old_ahead[k])) {
+                        old_match_dist = k;
+                        break;
+                    }
+                }
+                if (new_match_dist != null and (old_match_dist == null or new_match_dist.? <= old_match_dist.?)) {
+                    for (0..n) |k| {
+                        self.pushLine(.insert_new, 0, @intCast(new_base + k + 1), new_slice[k]);
+                    }
+                    return .{ .old_consumed = 0, .new_consumed = n };
+                } else if (old_match_dist != null) {
+                    for (0..m) |k| {
+                        self.pushLine(.delete_old, @intCast(old_base + k + 1), 0, old_slice[k]);
+                    }
+                    return .{ .old_consumed = m, .new_consumed = 0 };
                 }
             }
 
@@ -348,7 +382,15 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                 const o_chunk_end = @min(oi + W, old_end);
                 const n_chunk_end = @min(nj + W, new_end);
                 const more_after = (o_chunk_end < old_end) or (n_chunk_end < new_end);
-                const adv = self.diffWindow(old_lines[oi..o_chunk_end], new_lines[nj..n_chunk_end], oi, nj, more_after);
+                const adv = self.diffWindow(
+                    old_lines[oi..o_chunk_end],
+                    new_lines[nj..n_chunk_end],
+                    old_lines[o_chunk_end..old_end],
+                    new_lines[n_chunk_end..new_end],
+                    oi,
+                    nj,
+                    more_after,
+                );
                 oi += adv.old_consumed;
                 nj += adv.new_consumed;
             }
@@ -413,21 +455,23 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
 
         pub fn pageCount(self: *const Self, rows_per_page: u32) u32 {
             if (rows_per_page == 0 or self.line_count == 0) return 1;
-            return (self.line_count + rows_per_page - 1) / rows_per_page;
+            return 1 + (self.line_count - 1) / rows_per_page;
         }
 
         pub fn pageStartRow(self: *const Self, page_idx: u32, rows_per_page: u32) u32 {
             if (rows_per_page == 0 or self.line_count == 0) return 0;
             const total = self.pageCount(rows_per_page);
             const clamped_page = @min(page_idx, total - 1);
-            const row = clamped_page * rows_per_page;
+            const row = std.math.mul(u32, clamped_page, rows_per_page) catch (self.line_count - 1);
             return @min(row, self.line_count - 1);
         }
 
         pub fn clampedFirstRow(self: *const Self, first_row: u32, visible_rows: u32) u32 {
             if (self.line_count == 0 or visible_rows == 0) return 0;
             if (self.line_count <= visible_rows) return 0;
-            return @min(first_row, self.line_count - visible_rows);
+            const last_page_start = self.pageStartRow(self.pageCount(visible_rows) - 1, visible_rows);
+            const max_start = @max(self.line_count - visible_rows, last_page_start);
+            return @min(first_row, max_start);
         }
 
         pub fn emitWindowed(
@@ -458,7 +502,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                 25.0;
             const row_stride: f32 = row_h + 2.0;
             const top_y = y + 46.0;
-            const has_footer = opts.show_controls and std.math.isFinite(h) and std.math.isFinite(w) and h >= 120.0 and w >= 340.0;
+            const has_footer = opts.show_controls and std.math.isFinite(h) and std.math.isFinite(w) and h >= 120.0 and w >= 360.0;
             const footer_h: f32 = if (has_footer) 34.0 else 0.0;
             const bottom_limit = y + h - 10.0 - footer_h;
             const avail_h = if (std.math.isFinite(bottom_limit) and std.math.isFinite(top_y))
@@ -476,7 +520,10 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             const current_page: u32 = if (rows_per_page > 0) @min(first_row / rows_per_page, total_pages - 1) else 0;
 
             const nav_anchor = opts.active_row orelse first_row;
-            const resolved_hunk: ?u32 = opts.active_hunk orelse self.hunkForRow(nav_anchor);
+            const resolved_hunk: ?u32 = if (opts.active_hunk) |ah|
+                (if (ah < self.hunk_count) ah else null)
+            else
+                self.hunkForRow(nav_anchor);
             const prev_hunk_row = self.prevHunkRow(nav_anchor);
             const next_hunk_row = self.nextHunkRow(nav_anchor);
             const prev_page_row: ?u32 = if (current_page > 0) self.pageStartRow(current_page - 1, rows_per_page) else null;
@@ -495,6 +542,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                 .prev_page_row = prev_page_row,
                 .next_page_row = next_page_row,
                 .truncated = self.truncated,
+                .hunks_truncated = self.hunks_truncated,
             };
 
             const footer_y = y + h - 36.0;
@@ -506,8 +554,10 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             }
 
             var a11y_count: u32 = 0;
-            if (a11y_out) |out| {
-                a11y_count = self.writeNavA11y(result, opts.action_id_base, out);
+            if (has_footer) {
+                if (a11y_out) |out| {
+                    a11y_count = self.writeNavA11y(result, opts.action_id_base, out);
+                }
             }
 
             var vis_idx: u32 = 0;
@@ -567,38 +617,52 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                 var spans: [syntax.MAX_TOKENS_PER_LINE]syntax.TokenSpan = undefined;
                 const toks = syntax.tokenizeLine(code_str, &spans);
                 const char_adv: f32 = 10.0 * 0.62;
+                var rendered_end: usize = 0;
                 for (toks) |tok| {
                     const sub = code_str[tok.start..tok.end];
                     const tx = code_x + @as(f32, @floatFromInt(tok.start)) * char_adv;
                     const tcol = syntax.colorForKind(tok.kind);
                     try ga.emitText(ui.buf, &ui.len, sub, tx, ry + 7.0, 10, tcol, code_clip);
+                    if (tok.end > rendered_end) rendered_end = tok.end;
+                }
+                if (rendered_end < code_str.len) {
+                    const tail = code_str[rendered_end..];
+                    const tx = code_x + @as(f32, @floatFromInt(rendered_end)) * char_adv;
+                    try ga.emitText(ui.buf, &ui.len, tail, tx, ry + 7.0, 10, syntax.colorForKind(.plain), code_clip);
                 }
 
-                if (opts.emit_row_a11y) {
+                if (opts.emit_row_a11y and opts.action_id_base != 0) {
                     if (a11y_out) |out| {
-                        if (a11y_count < out.len) {
-                            var lbl_buf: [64]u8 = undefined;
-                            const op_tag: []const u8 = switch (dl.op) {
-                                .equal => "Ctx",
-                                .insert_new => "Add",
-                                .delete_old => "Del",
-                            };
-                            const preview_len = utf8TruncateLen(code_str, 40);
-                            const lbl = std.fmt.bufPrint(&lbl_buf, "L{d} {s}: {s}", .{
-                                lno,
-                                op_tag,
-                                code_str[0..preview_len],
-                            }) catch op_tag;
-                            var item = a11y.ActionItem.initWithCaps(
-                                opts.action_id_base + ACTION_ROW_OFFSET + vis_idx,
-                                lbl,
-                                a11y.ActionItem.CAP_FOCUS | a11y.ActionItem.CAP_SELECT,
-                                true,
-                                row_rect,
-                            );
-                            item.focused = is_focus;
-                            out[a11y_count] = item;
-                            a11y_count += 1;
+                        const row_offset = std.math.add(u32, ACTION_ROW_OFFSET, row_idx) catch null;
+                        const row_action_id = if (row_offset) |ro|
+                            (std.math.add(u32, opts.action_id_base, ro) catch null)
+                        else
+                            null;
+                        if (row_action_id) |aid| {
+                            if (a11y_count < out.len) {
+                                var lbl_buf: [64]u8 = undefined;
+                                const op_tag: []const u8 = switch (dl.op) {
+                                    .equal => "Ctx",
+                                    .insert_new => "Add",
+                                    .delete_old => "Del",
+                                };
+                                const preview_len = utf8TruncateLen(code_str, 40);
+                                const lbl = std.fmt.bufPrint(&lbl_buf, "L{d} {s}: {s}", .{
+                                    lno,
+                                    op_tag,
+                                    code_str[0..preview_len],
+                                }) catch op_tag;
+                                var item = a11y.ActionItem.initWithCaps(
+                                    aid,
+                                    lbl,
+                                    a11y.ActionItem.CAP_FOCUS | a11y.ActionItem.CAP_SELECT,
+                                    true,
+                                    row_rect,
+                                );
+                                item.focused = is_focus;
+                                out[a11y_count] = item;
+                                a11y_count += 1;
+                            }
                         }
                     }
                 }
@@ -613,7 +677,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
 
                 var status_buf: [48]u8 = undefined;
                 const hunk_disp: u32 = if (resolved_hunk) |ah| ah + 1 else 0;
-                const status_str = if (self.truncated)
+                const status_str = if (self.truncated or self.hunks_truncated)
                     std.fmt.bufPrint(&status_buf, "HUNK {d}/{d}  PG {d}/{d}  TRUNC", .{
                         hunk_disp,
                         self.hunk_count,
@@ -656,11 +720,16 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             out: []a11y.ActionItem,
         ) u32 {
             _ = self;
+            if (action_id_base == 0) return 0;
+            const id_prev_hunk = std.math.add(u32, action_id_base, ACTION_PREV_HUNK_OFFSET) catch return 0;
+            const id_next_hunk = std.math.add(u32, action_id_base, ACTION_NEXT_HUNK_OFFSET) catch return 0;
+            const id_prev_page = std.math.add(u32, action_id_base, ACTION_PREV_PAGE_OFFSET) catch return 0;
+            const id_next_page = std.math.add(u32, action_id_base, ACTION_NEXT_PAGE_OFFSET) catch return 0;
             var n: u32 = 0;
             const nav_caps = a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS | a11y.ActionItem.CAP_NAVIGATE;
             if (n < out.len) {
                 out[n] = a11y.ActionItem.initWithCaps(
-                    action_id_base + ACTION_PREV_HUNK_OFFSET,
+                    id_prev_hunk,
                     "Previous diff hunk",
                     nav_caps,
                     res.prev_hunk_row != null,
@@ -670,7 +739,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             }
             if (n < out.len) {
                 out[n] = a11y.ActionItem.initWithCaps(
-                    action_id_base + ACTION_NEXT_HUNK_OFFSET,
+                    id_next_hunk,
                     "Next diff hunk",
                     nav_caps,
                     res.next_hunk_row != null,
@@ -680,7 +749,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             }
             if (n < out.len) {
                 out[n] = a11y.ActionItem.initWithCaps(
-                    action_id_base + ACTION_PREV_PAGE_OFFSET,
+                    id_prev_page,
                     "Previous diff page",
                     nav_caps,
                     res.prev_page_row != null,
@@ -690,7 +759,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             }
             if (n < out.len) {
                 out[n] = a11y.ActionItem.initWithCaps(
-                    action_id_base + ACTION_NEXT_PAGE_OFFSET,
+                    id_next_page,
                     "Next diff page",
                     nav_caps,
                     res.next_page_row != null,
@@ -924,4 +993,94 @@ test "diff line truncates UTF-8 safely without splitting multi-byte sequences" {
     try std.testing.expect(line.truncated);
     try std.testing.expectEqualStrings("hello", line.textSlice());
     try std.testing.expect(std.unicode.utf8ValidateSlice(line.textSlice()));
+}
+
+test "diff_view review regressions: overflow safety, partial final page, look-ahead sync, trailing tokens, and stable a11y IDs" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.initInPlace();
+
+    // 1. Large page size must not overflow pageCount or pageStartRow.
+    var small_db: DiffBuffer = .{};
+    const a2 = [_][]const u8{ "line0", "line1" };
+    small_db.computeDiff(&a2, &a2);
+    try std.testing.expectEqual(@as(u32, 1), small_db.pageCount(std.math.maxInt(u32)));
+    try std.testing.expectEqual(@as(u32, 0), small_db.pageStartRow(1, std.math.maxInt(u32)));
+
+    // 2. Full window of 64 insertions before unchanged ["A", "B"] must report 0 removals.
+    var ins_db: DiffBuffer = .{};
+    const old_ab = [_][]const u8{ "A", "B" };
+    var new_ins: [67][]const u8 = undefined;
+    for (0..64) |i| new_ins[i] = "inserted";
+    new_ins[64] = "A";
+    new_ins[65] = "B";
+    new_ins[66] = "tail";
+    ins_db.computeDiff(&old_ab, &new_ins);
+    try std.testing.expectEqual(@as(u32, 0), ins_db.removed_count);
+    try std.testing.expectEqual(@as(u32, 65), ins_db.added_count);
+
+    // 3. Partial final page must be reachable and not clamp back to page 0.
+    var p11_db: DiffBuffer = .{};
+    const lines11 = [_][]const u8{
+        "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10",
+    };
+    p11_db.computeDiff(&lines11, &lines11);
+    var inst_buf: [2048]instance.Instance = undefined;
+    var ui = kit.DrawBuilder.init(&inst_buf, theme.resolve(true), ga);
+    var actions: [a11y.MAX_SURFACE_ACTIONS]a11y.ActionItem = @splat(.{});
+
+    // Out-of-range active_hunk and overflowing/zero action_id_base must not panic.
+    const r0 = try p11_db.emitWindowed(&ui, ga, 0, 0, 560, 360, "P11", .{
+        .first_row = 0,
+        .active_hunk = std.math.maxInt(u32),
+        .show_controls = true,
+        .action_id_base = std.math.maxInt(u32) - 3,
+    }, &actions);
+    try std.testing.expectEqual(@as(?u32, null), r0.active_hunk);
+    // maxInt(u32) - 3 fits the 4 nav buttons (+0..+3) and safely skips overflowing row IDs (+4..).
+    try std.testing.expectEqual(@as(u32, 4), r0.a11y_emitted);
+    ui.len = 0;
+    const r_zero = try p11_db.emitWindowed(&ui, ga, 0, 0, 560, 360, "P11", .{
+        .show_controls = true,
+        .action_id_base = 0,
+    }, &actions);
+    try std.testing.expectEqual(@as(u32, 0), r_zero.a11y_emitted);
+    try std.testing.expectEqual(@as(?u32, 10), r0.next_page_row);
+
+    // Advance to partial final page (row 10).
+    ui.len = 0;
+    const r1 = try p11_db.emitWindowed(&ui, ga, 0, 0, 560, 360, "P11", .{
+        .first_row = r0.next_page_row.?,
+        .show_controls = true,
+        .action_id_base = 100,
+    }, &actions);
+    try std.testing.expectEqual(@as(u32, 10), r1.first_row);
+    try std.testing.expectEqual(@as(u32, 1), r1.current_page);
+    try std.testing.expectEqual(@as(?u32, 0), r1.prev_page_row);
+    try std.testing.expectEqual(@as(?u32, null), r1.next_page_row);
+    // Row 10 action ID must use absolute row_idx (100 + 4 + 10 = 114), not vis_idx (0).
+    try std.testing.expectEqual(@as(u32, 114), actions[4].action_id);
+
+    // Hidden controls must not emit nav a11y items.
+    ui.len = 0;
+    const r_hidden = try p11_db.emitWindowed(&ui, ga, 0, 0, 560, 120, "HIDDEN", .{
+        .show_controls = false,
+        .action_id_base = 200,
+    }, &actions);
+    try std.testing.expect(r_hidden.a11y_emitted > 0);
+    try std.testing.expectEqual(@as(u32, 204), actions[0].action_id);
+
+    // 4. Lines with >64 syntax tokens must emit trailing characters beyond token 64.
+    var tok_db: DiffBuffer = .{};
+    const tok_line = [_][]const u8{"a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+Z"};
+    tok_db.computeDiff(&tok_line, &tok_line);
+    ui.len = 0;
+    _ = try tok_db.emitWindowed(&ui, ga, 0, 0, 800, 140, "TOK", .{ .show_controls = false }, null);
+    var glyph_count: u32 = 0;
+    for (inst_buf[0..ui.len]) |inst| {
+        if (inst.kind == @backingInt(instance.Kind.glyph) and inst.rect[1] >= 46.0) glyph_count += 1;
+    }
+    // Line number ("01  " -> 2 visible glyphs) + 65 code glyphs = 67 glyphs.
+    try std.testing.expect(glyph_count >= 67);
 }
