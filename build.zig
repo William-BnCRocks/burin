@@ -1025,3 +1025,193 @@ fn addPackageTestStep(
     }
     return step;
 }
+
+pub const AppOptions = struct {
+    /// Base artifact name used for the native executable and optional wasm32 module.
+    name: []const u8,
+    /// Native executable and unit-test entry point.
+    root_source_file: std.Build.LazyPath,
+    /// Optional freestanding `wasm32` entry point. When set, wires a `wasm` step and installs
+    /// `burin_dom.mjs` + `burin_dom.d.mts` to `zig-out/web/`.
+    wasm_source_file: ?std.Build.LazyPath = null,
+    /// Target override (defaults to `b.standardTargetOptions(.{})`).
+    /// Callers invoking `addApp` multiple times or calling `standardTargetOptions` themselves must pass this explicitly.
+    target: ?std.Build.ResolvedTarget = null,
+    /// Optimization override (defaults to `b.standardOptimizeOption(.{})`).
+    /// Callers invoking `addApp` multiple times or calling `standardOptimizeOption` themselves must pass this explicitly.
+    optimize: ?std.builtin.OptimizeMode = null,
+    /// Optimization mode for the freestanding `wasm32` artifact.
+    wasm_optimize: std.builtin.OptimizeMode = .fast,
+    /// Whether to enable Burin's optional Sluice transport dependency on native targets.
+    enable_sluice: bool = false,
+    /// Dependency name in the consumer's `build.zig.zon`.
+    burin_dep_name: []const u8 = "burin",
+    /// Optional explicit stack size applied to both native `exe` and `unit_tests`.
+    stack_size: ?u64 = null,
+    /// Additional Zig module imports attached to `root_module`.
+    imports: []const std.Build.Module.Import = &.{},
+    /// Optional paths checked with `zig fmt --check` during `zig build audit`.
+    fmt_paths: []const std.Build.LazyPath = &.{},
+    /// Whether to install `burin_dom.mjs` and `burin_dom.d.mts` alongside `wasm_source_file`.
+    install_web_host: bool = true,
+    /// Whether to register standard `run`, `test`, `wasm`, and `audit` top-level steps on `b`.
+    wire_default_steps: bool = true,
+};
+
+pub const AppArtifacts = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    burin_dep: *std.Build.Dependency,
+    burin_mod: *std.Build.Module,
+    root_module: *std.Build.Module,
+    exe: *std.Build.Step.Compile,
+    unit_tests: *std.Build.Step.Compile,
+    run_exe: *std.Build.Step.Run,
+    run_tests: *std.Build.Step.Run,
+    wasm: ?*std.Build.Step.Compile = null,
+    wasm_module: ?*std.Build.Module = null,
+    install_wasm: ?*std.Build.Step.InstallArtifact = null,
+    install_web_mjs: ?*std.Build.Step.InstallFile = null,
+    install_web_dmts: ?*std.Build.Step.InstallFile = null,
+    run_step: ?*std.Build.Step = null,
+    test_step: ?*std.Build.Step = null,
+    wasm_step: ?*std.Build.Step = null,
+    audit_step: ?*std.Build.Step = null,
+};
+
+/// Composable build-graph helper for downstream Burin applications.
+/// Wires native executable, unit tests, optional `wasm32-freestanding` + web host assets,
+/// and an `audit` step while returning all standard `std.Build` handles so callers can
+/// attach custom C/Zig libraries without ejecting.
+pub fn addApp(b: *std.Build, opts: AppOptions) AppArtifacts {
+    const target = opts.target orelse b.standardTargetOptions(.{});
+    const optimize = opts.optimize orelse b.standardOptimizeOption(.{});
+
+    const is_freestanding = target.result.os.tag == .freestanding or target.result.cpu.arch.isWasm();
+    const burin_dep = b.dependency(opts.burin_dep_name, .{
+        .target = target,
+        .optimize = optimize,
+        .sluice = opts.enable_sluice and !is_freestanding,
+    });
+    const burin_mod = burin_dep.module("burin");
+
+    const root_module = b.createModule(.{
+        .root_source_file = opts.root_source_file,
+        .target = target,
+        .optimize = optimize,
+    });
+    root_module.addImport("burin", burin_mod);
+    for (opts.imports) |imp| {
+        root_module.addImport(imp.name, imp.module);
+    }
+
+    const exe = b.addExecutable(.{
+        .name = opts.name,
+        .root_module = root_module,
+    });
+    if (opts.stack_size) |sz| exe.stack_size = sz;
+    b.installArtifact(exe);
+
+    const run_exe = b.addRunArtifact(exe);
+    run_exe.addPassthruArgs();
+
+    const unit_tests = b.addTest(.{
+        .root_module = root_module,
+    });
+    if (opts.stack_size) |sz| unit_tests.stack_size = sz;
+    const run_tests = b.addRunArtifact(unit_tests);
+
+    var out: AppArtifacts = .{
+        .target = target,
+        .optimize = optimize,
+        .burin_dep = burin_dep,
+        .burin_mod = burin_mod,
+        .root_module = root_module,
+        .exe = exe,
+        .unit_tests = unit_tests,
+        .run_exe = run_exe,
+        .run_tests = run_tests,
+    };
+
+    var install_wasm: ?*std.Build.Step.InstallArtifact = null;
+    var install_web_mjs: ?*std.Build.Step.InstallFile = null;
+    var install_web_dmts: ?*std.Build.Step.InstallFile = null;
+
+    if (opts.wasm_source_file) |wasm_src| {
+        const wasm_target = b.resolveTargetQuery(.{
+            .cpu_arch = .wasm32,
+            .os_tag = .freestanding,
+        });
+        const burin_wasm_dep = b.dependency(opts.burin_dep_name, .{
+            .target = wasm_target,
+            .optimize = opts.wasm_optimize,
+            .sluice = false,
+        });
+        const wasm_mod = b.createModule(.{
+            .root_source_file = wasm_src,
+            .target = wasm_target,
+            .optimize = opts.wasm_optimize,
+            .strip = opts.wasm_optimize != .debug,
+        });
+        wasm_mod.addImport("burin", burin_wasm_dep.module("burin"));
+
+        const wasm_exe = b.addExecutable(.{
+            .name = opts.name,
+            .root_module = wasm_mod,
+        });
+        wasm_exe.entry = .disabled;
+        wasm_exe.rdynamic = true;
+
+        install_wasm = b.addInstallArtifact(wasm_exe, .{});
+        if (opts.install_web_host) {
+            install_web_mjs = b.addInstallFileWithDir(
+                burin_wasm_dep.path("hosts/web/burin_dom.mjs"),
+                .{ .custom = "web" },
+                "burin_dom.mjs",
+            );
+            install_web_dmts = b.addInstallFileWithDir(
+                burin_wasm_dep.path("hosts/web/burin_dom.d.mts"),
+                .{ .custom = "web" },
+                "burin_dom.d.mts",
+            );
+        }
+        out.wasm = wasm_exe;
+        out.wasm_module = wasm_mod;
+        out.install_wasm = install_wasm;
+        out.install_web_mjs = install_web_mjs;
+        out.install_web_dmts = install_web_dmts;
+    }
+
+    if (opts.wire_default_steps) {
+        const run_step = b.step("run", "Run the Burin application");
+        run_step.dependOn(&run_exe.step);
+        out.run_step = run_step;
+
+        const test_step = b.step("test", "Run the Burin application test suite");
+        test_step.dependOn(&run_tests.step);
+        out.test_step = test_step;
+
+        if (install_wasm) |iw| {
+            const wasm_step = b.step("wasm", "Build the freestanding wasm32 module and web host assets");
+            wasm_step.dependOn(&iw.step);
+            if (install_web_mjs) |mjs| wasm_step.dependOn(&mjs.step);
+            if (install_web_dmts) |dmts| wasm_step.dependOn(&dmts.step);
+            out.wasm_step = wasm_step;
+        }
+
+        const audit_step = b.step("audit", "Run application tests, compile targets, and verify formatting");
+        audit_step.dependOn(&run_tests.step);
+        audit_step.dependOn(&exe.step);
+        if (out.wasm) |w| audit_step.dependOn(&w.step);
+        if (opts.fmt_paths.len > 0) {
+            const fmt_check = b.addFmt(.{
+                .paths = opts.fmt_paths,
+                .check = true,
+            });
+            audit_step.dependOn(&fmt_check.step);
+        }
+        out.audit_step = audit_step;
+    }
+
+    return out;
+}
