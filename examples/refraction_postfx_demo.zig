@@ -4,8 +4,9 @@
 //! dynamic moving scene geometry and region-scoped block mosaic + chromatic aberration
 //! post-FX (`pixelateChromaFx`) scheduled through `burin.gpu.FrameUpload.effects`.
 //! Verifies WGSL/Metal/WebGL2 shader emission, deterministic frame hash parity across
-//! independent runs, z-order foreground preservation, interior glass motion refraction,
-//! and reports CPU oracle execution time (enforcing `< 50 ms` when `--enforce-budget` is passed).
+//! independent runs, z-order foreground preservation, same-frame glass refraction delta
+//! vs. no-glass baseline, two-frame dynamic motion inside the lens, and reports CPU
+//! oracle execution time (enforcing `< 50 ms` when `--enforce-budget` is passed).
 
 const std = @import("std");
 const burin = @import("burin");
@@ -17,6 +18,7 @@ const MAX_ORACLE_BUDGET_NS: i96 = 50 * std.time.ns_per_ms;
 fn populateScene(
     upload: *burin.gpu.FrameUpload,
     frame_index: u64,
+    enable_glass: bool,
     enable_postfx: bool,
 ) !struct { glass: burin.effect_ir.EffectRecipe, fx: burin.effect_ir.EffectRecipe } {
     upload.reset(VIEW_W, VIEW_H, .{ 0.04, 0.06, 0.11, 1.0 }, frame_index);
@@ -68,8 +70,10 @@ fn populateScene(
         .{ 0.84, 0.92, 1.0, 0.18 },
         0.28,
     );
-    try upload.pushCaptureBackdrop(20);
-    try upload.pushEffectRecipe(20, glass);
+    if (enable_glass) {
+        try upload.pushCaptureBackdrop(20);
+        try upload.pushEffectRecipe(20, glass);
+    }
 
     // z_order = 40: Optional region-scoped mosaic pixelation + scanline shear + RGB chroma post-FX.
     const fx = try burin.effect_ir.EffectRecipe.pixelateChromaFx(
@@ -95,21 +99,38 @@ fn verifyShaderEmitters(
 
     var w = std.Io.Writer.fixed(&buf);
     try burin.effect_ir.emitWgsl(glass, &w);
+    if (std.mem.indexOf(u8, w.buffered(), "textureLoad(backdrop_tex, coord, 0)") == null) return error.MissingWgslTexelLoad;
     if (std.mem.indexOf(u8, w.buffered(), "fn sample_backdrop_blur(") == null) return error.MissingWgslBlur;
-    if (std.mem.indexOf(u8, w.buffered(), "chroma = 1.500;") == null) return error.MissingWgslChroma;
+    if (std.mem.indexOf(u8, w.buffered(), "chroma = 1.5;") == null) return error.MissingWgslChroma;
 
     w = std.Io.Writer.fixed(&buf);
     try burin.effect_ir.emitMetal(fx, &w);
+    if (std.mem.indexOf(u8, w.buffered(), "backdrop_tex.read(coord, 0)") == null) return error.MissingMetalTexelRead;
     if (std.mem.indexOf(u8, w.buffered(), "static inline float4 sample_backdrop_chroma(") == null) return error.MissingMetalChroma;
 
     w = std.Io.Writer.fixed(&buf);
     try burin.effect_ir.emitWebGl2(glass, &w);
+    if (std.mem.indexOf(u8, w.buffered(), "texelFetch(backdrop_tex, coord, 0)") == null) return error.MissingWebGl2TexelFetch;
     if (std.mem.indexOf(u8, w.buffered(), "vec4 sampleBackdropBlur(") == null) return error.MissingWebGl2Blur;
     if (std.mem.indexOf(u8, w.buffered(), "evalEffectRecipe(") == null) return error.MissingWebGl2Entry;
 }
 
 fn absDiffU8(a: u8, b: u8) u8 {
     return if (a >= b) a - b else b - a;
+}
+
+fn lensInteriorDiffers(a: []const u8, b: []const u8) bool {
+    var gy: u32 = 20;
+    while (gy < 76) : (gy += 1) {
+        var gx: u32 = 26;
+        while (gx < 62) : (gx += 1) {
+            const off: usize = (@as(usize, gy) * @as(usize, VIEW_W) + @as(usize, gx)) * 4;
+            if (!std.mem.eql(u8, a[off .. off + 4], b[off .. off + 4])) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -137,32 +158,24 @@ pub fn main(init: std.process.Init) !void {
     var oracle: burin.gpu.CpuOracleBackend = .{ .backdrop_scratch = scratch };
     const backend = oracle.backend();
 
-    // Render glass-only scene for frames 1 and 2, verify shader emission, and confirm
-    // dynamic motion changes pixels strictly inside the glass lens (away from the badge).
-    const recipes_glass_only = try populateScene(upload, 1, false);
+    // 1. Same-frame glass refraction check: render frame 1 without glass vs. with glass and
+    // verify pixels strictly inside the glass lens (away from the badge) change.
+    _ = try populateScene(upload, 1, false, false);
+    backend.submit(upload, null, &fb_b);
+
+    const recipes_glass_only = try populateScene(upload, 1, true, false);
     try verifyShaderEmitters(&recipes_glass_only.glass, &recipes_glass_only.fx);
     backend.submit(upload, null, &fb_a);
     const glass_only_hash = fb_a.hash64();
+    if (!lensInteriorDiffers(pixels_a, pixels_b)) return error.GlassPassHadNoEffect;
 
-    _ = try populateScene(upload, 2, false);
+    // 2. Separate two-frame motion check: dynamic geometry motion changes pixels inside the lens.
+    _ = try populateScene(upload, 2, true, false);
     backend.submit(upload, null, &fb_b);
-    var glass_interior_changed = false;
-    var gy: u32 = 20;
-    while (gy < 76) : (gy += 1) {
-        var gx: u32 = 26;
-        while (gx < 62) : (gx += 1) {
-            const off: usize = (@as(usize, gy) * @as(usize, VIEW_W) + @as(usize, gx)) * 4;
-            if (!std.mem.eql(u8, pixels_a[off .. off + 4], pixels_b[off .. off + 4])) {
-                glass_interior_changed = true;
-                break;
-            }
-        }
-        if (glass_interior_changed) break;
-    }
-    if (!glass_interior_changed) return error.DynamicMotionNotRefractedInsideLens;
+    if (!lensInteriorDiffers(pixels_a, pixels_b)) return error.DynamicMotionNotRefractedInsideLens;
 
-    // Render full scene (glass + region-scoped post-FX) twice and time the CPU oracle.
-    _ = try populateScene(upload, 1, true);
+    // 3. Render full scene (glass + region-scoped post-FX) twice and time the CPU oracle.
+    _ = try populateScene(upload, 1, true, true);
     const t0 = std.Io.Timestamp.now(io, .awake);
     backend.submit(upload, null, &fb_a);
     const t1 = std.Io.Timestamp.now(io, .awake);
@@ -189,7 +202,7 @@ pub fn main(init: std.process.Init) !void {
     if (enforce_budget and elapsed_ns >= MAX_ORACLE_BUDGET_NS) return error.OracleBudgetExceeded;
 
     // Verify dynamic content motion produces a distinct full-scene frame hash.
-    _ = try populateScene(upload, 2, true);
+    _ = try populateScene(upload, 2, true, true);
     backend.submit(upload, null, &fb_b);
     const frame2_hash = fb_b.hash64();
     if (frame2_hash == hash_a) return error.DynamicMotionNotRefracted;

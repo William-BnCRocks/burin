@@ -112,10 +112,37 @@ pub const FrameUpload = struct {
         self.image_atlas = null;
     }
 
-    /// Appends `src` instances to the frame upload. Enforces non-decreasing `z_order`
-    /// across the entire frame so paint order is identical with or without z-order effect barriers.
-    pub fn pushInstances(self: *FrameUpload, src: []const instance.Instance) error{ UploadBufferFull, NonMonotonicZOrder }!void {
+    /// Returns true if all currently enqueued instances have non-decreasing `z_order`.
+    pub fn hasMonotonicZOrder(self: *const FrameUpload) bool {
+        if (self.instance_count > MAX_GPU_INSTANCES) return false;
+        const count: usize = self.instance_count;
+        if (count <= 1) return true;
+        var prev_z = self.instances[0].z_order;
+        var i: usize = 1;
+        while (i < count) : (i += 1) {
+            const z = self.instances[i].z_order;
+            if (z < prev_z) return false;
+            prev_z = z;
+        }
+        return true;
+    }
+
+    /// Appends `src` instances to the frame upload. Effect-free frames may append independent
+    /// draw lists without monotonic `z_order` constraints.
+    pub fn pushInstances(self: *FrameUpload, src: []const instance.Instance) error{UploadBufferFull}!void {
         if (self.instance_count + src.len > MAX_GPU_INSTANCES) return error.UploadBufferFull;
+        for (src) |*inst| {
+            inst.assertValid();
+            self.instances[self.instance_count] = inst.*;
+            self.instance_count += 1;
+        }
+    }
+
+    /// Appends `src` instances while enforcing non-decreasing `z_order` across the frame
+    /// atomically (required when z-order effect barriers are active).
+    pub fn pushInstancesForEffects(self: *FrameUpload, src: []const instance.Instance) error{ UploadBufferFull, NonMonotonicZOrder }!void {
+        if (self.instance_count + src.len > MAX_GPU_INSTANCES) return error.UploadBufferFull;
+        if (!self.hasMonotonicZOrder()) return error.NonMonotonicZOrder;
         var prev_z: u32 = if (self.instance_count > 0) self.instances[self.instance_count - 1].z_order else 0;
         for (src) |*inst| {
             if (inst.z_order < prev_z) return error.NonMonotonicZOrder;
@@ -128,26 +155,37 @@ pub const FrameUpload = struct {
         }
     }
 
-    pub fn pushEffect(self: *FrameUpload, op: EffectOp) error{ EffectQueueFull, InvalidEffect }!void {
+    pub fn pushEffect(self: *FrameUpload, op: EffectOp) error{ EffectQueueFull, InvalidEffect, NonMonotonicZOrder }!void {
         if (!op.isValid()) return error.InvalidEffect;
+        if (!self.hasMonotonicZOrder()) return error.NonMonotonicZOrder;
         if (self.effect_count >= MAX_EFFECTS) return error.EffectQueueFull;
         self.effects[self.effect_count] = op;
         self.effect_count += 1;
     }
 
-    pub fn pushCaptureBackdrop(self: *FrameUpload, z_order: u32) error{EffectQueueFull}!void {
+    pub fn pushCaptureBackdrop(self: *FrameUpload, z_order: u32) error{ EffectQueueFull, NonMonotonicZOrder }!void {
         self.pushEffect(EffectOp.captureBackdrop(z_order)) catch |err| switch (err) {
             error.EffectQueueFull => return error.EffectQueueFull,
+            error.NonMonotonicZOrder => return error.NonMonotonicZOrder,
             error.InvalidEffect => unreachable,
         };
     }
 
-    pub fn pushEffectRecipe(self: *FrameUpload, z_order: u32, recipe: effect_ir.EffectRecipe) error{ EffectQueueFull, InvalidEffect }!void {
+    pub fn pushEffectRecipe(self: *FrameUpload, z_order: u32, recipe: effect_ir.EffectRecipe) error{ EffectQueueFull, InvalidEffect, NonMonotonicZOrder }!void {
         try self.pushEffect(EffectOp.applyRecipe(z_order, recipe));
     }
 
+    /// Validates that active effect barriers are valid and compatible with the frame's instance z-order.
+    pub fn validateEffects(self: *const FrameUpload) error{ InvalidEffect, NonMonotonicZOrder }!void {
+        if (self.effect_count == 0) return;
+        if (!self.hasMonotonicZOrder()) return error.NonMonotonicZOrder;
+        for (self.activeEffects()) |*op| {
+            if (!op.isValid()) return error.InvalidEffect;
+        }
+    }
+
     pub fn activeEffects(self: *const FrameUpload) []const EffectOp {
-        assert(self.effect_count <= MAX_EFFECTS);
+        if (self.effect_count > MAX_EFFECTS) @panic("FrameUpload.effect_count exceeds MAX_EFFECTS");
         return self.effects[0..self.effect_count];
     }
 
@@ -258,6 +296,12 @@ pub const CpuOracleBackend = struct {
         atlas: ?*const atlas_mod.GlyphAtlas,
         out_fb: *cpu_raster.Framebuffer,
     ) void {
+        if (upload.instance_count > MAX_GPU_INSTANCES) {
+            @panic("FrameUpload.instance_count exceeds MAX_GPU_INSTANCES");
+        }
+        if (!upload.hasMonotonicZOrder()) {
+            @panic("CpuOracleBackend effect barriers require monotonic instance z_order");
+        }
         const effects = upload.activeEffects();
         const instances = upload.instances[0..upload.instance_count];
         out_fb.clear(upload.clear_color);
@@ -288,10 +332,10 @@ pub const CpuOracleBackend = struct {
         }
         const backdrop_buf: ?[]u8 = if (needs_backdrop) blk: {
             const bp = self.backdrop_scratch orelse @panic("CpuOracleBackend requires dedicated backdrop_scratch for effect passes");
-            assert(bp.len >= out_fb.pixels.len);
-            assert(!slicesOverlap(bp, out_fb.pixels));
+            if (bp.len < out_fb.pixels.len) @panic("CpuOracleBackend backdrop_scratch is smaller than out_fb.pixels");
+            if (slicesOverlap(bp, out_fb.pixels)) @panic("CpuOracleBackend backdrop_scratch overlaps out_fb.pixels");
             if (self.scratch) |sc| {
-                assert(!slicesOverlap(bp, sc));
+                if (slicesOverlap(bp, sc)) @panic("CpuOracleBackend backdrop_scratch overlaps scratch");
             }
             break :blk bp;
         } else null;
@@ -421,6 +465,8 @@ test "gpu FrameUpload executes z-order EffectPass barriers deterministically via
     const w: u32 = 64;
     const h: u32 = 64;
     const byte_len: usize = w * h * 4;
+    const pixels_no_glass = try gpa.alloc(u8, byte_len);
+    defer gpa.free(pixels_no_glass);
     const pixels_a = try gpa.alloc(u8, byte_len);
     defer gpa.free(pixels_a);
     const pixels_b = try gpa.alloc(u8, byte_len);
@@ -455,6 +501,14 @@ test "gpu FrameUpload executes z-order EffectPass barriers deterministically via
     };
     try upload.pushInstances(&insts);
 
+    var fb_no_glass = cpu_raster.Framebuffer.init(w, h, pixels_no_glass);
+    var fb_a = cpu_raster.Framebuffer.init(w, h, pixels_a);
+    var fb_b = cpu_raster.Framebuffer.init(w, h, pixels_b);
+    var oracle: CpuOracleBackend = .{ .scratch = scratch, .backdrop_scratch = backdrop_scratch };
+
+    // Baseline without glass pass.
+    oracle.backend().submit(upload, null, &fb_no_glass);
+
     const glass = try effect_ir.EffectRecipe.backdropBlurRefract(
         .{ 8, 8, 48, 48 },
         8.0,
@@ -467,13 +521,19 @@ test "gpu FrameUpload executes z-order EffectPass barriers deterministically via
     try upload.pushCaptureBackdrop(20);
     try upload.pushEffectRecipe(20, glass);
 
-    var fb_a = cpu_raster.Framebuffer.init(w, h, pixels_a);
-    var fb_b = cpu_raster.Framebuffer.init(w, h, pixels_b);
-    var oracle: CpuOracleBackend = .{ .scratch = scratch, .backdrop_scratch = backdrop_scratch };
     oracle.backend().submit(upload, null, &fb_a);
     oracle.backend().submit(upload, null, &fb_b);
 
     try std.testing.expectEqual(fb_a.hash64(), fb_b.hash64());
+    try std.testing.expect(fb_a.hash64() != fb_no_glass.hash64());
+
+    // Interior glass pixel (16, 16) away from foreground badge must differ from no-glass baseline.
+    const glass_off: usize = (16 * w + 16) * 4;
+    try std.testing.expect(!std.mem.eql(u8, pixels_a[glass_off .. glass_off + 4], pixels_no_glass[glass_off .. glass_off + 4]));
+
+    // Exterior pixel (2, 2) outside glass region [8..56, 8..56] must remain unchanged.
+    const ext_off: usize = (2 * w + 2) * 4;
+    try std.testing.expectEqualSlices(u8, pixels_no_glass[ext_off .. ext_off + 4], pixels_a[ext_off .. ext_off + 4]);
 
     // Foreground badge at (32, 32) must remain pure green because z=30 renders after z=20 glass.
     const fg_off: usize = (32 * w + 32) * 4;
@@ -495,43 +555,71 @@ test "gpu FrameUpload executes z-order EffectPass barriers deterministically via
     try std.testing.expectEqual(@as(u8, 0), upload.effect_count);
 }
 
-test "gpu FrameUpload enforces monotonic z_order and preserves paint order with nop effect barriers" {
+test "gpu FrameUpload allows independent draw lists on effect-free frames and rejects non-monotonic z_order when effects are active" {
     const gpa = std.testing.allocator;
     const upload = try gpa.create(FrameUpload);
     defer gpa.destroy(upload);
 
     upload.reset(32, 32, theme.DARK.bg, 1);
 
-    // Non-monotonic batch must fail atomically without mutating instance_count.
+    // 1. Effect-free frame: appending independent draw lists (e.g. second list starting z_order at 0)
+    // must succeed with the original error{UploadBufferFull}!void signature.
+    const list_a = [_]instance.Instance{
+        .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 1, 0, 0, 1 }, .z_order = 10 },
+        .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 0, 0, 1, 1 }, .z_order = 30 },
+    };
+    const list_b = [_]instance.Instance{
+        .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 0, 1, 0, 1 }, .z_order = 0 },
+    };
+    const push_fn: *const fn (*FrameUpload, []const instance.Instance) error{UploadBufferFull}!void = FrameUpload.pushInstances;
+    try push_fn(upload, &list_a);
+    try push_fn(upload, &list_b);
+    try std.testing.expectEqual(@as(u32, 3), upload.instance_count);
+    try std.testing.expect(!upload.hasMonotonicZOrder());
+
+    // 2. Instances-then-effect order: pushing an effect onto non-monotonic instances must fail atomically.
+    try std.testing.expectError(error.NonMonotonicZOrder, upload.pushCaptureBackdrop(20));
+    try std.testing.expectError(error.NonMonotonicZOrder, upload.pushEffect(.{ .kind = .nop, .z_order = 20 }));
+    try std.testing.expectEqual(@as(u8, 0), upload.effect_count);
+
+    // Effect-free submit still succeeds and paints list_b last (green).
+    var pix_free: [32 * 32 * 4]u8 = undefined;
+    var fb_free = cpu_raster.Framebuffer.init(32, 32, &pix_free);
+    var oracle: CpuOracleBackend = .{};
+    oracle.backend().submit(upload, null, &fb_free);
+    const sample_off: usize = (8 * 32 + 8) * 4;
+    try std.testing.expectEqual(@as(u8, 255), pix_free[sample_off + 1]);
+
+    // 3. Effect-then-instances order: effect-aware push rejects non-monotonic batches atomically,
+    // and validateEffects catches non-monotonic instances pushed via pushInstances after an effect.
+    upload.reset(32, 32, theme.DARK.bg, 2);
+    try upload.pushEffect(.{ .kind = .nop, .z_order = 20 });
     const bad_batch = [_]instance.Instance{
         .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 1, 0, 0, 1 }, .z_order = 30 },
         .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 0, 0, 1, 1 }, .z_order = 10 },
     };
-    try std.testing.expectError(error.NonMonotonicZOrder, upload.pushInstances(&bad_batch));
+    try std.testing.expectError(error.NonMonotonicZOrder, upload.pushInstancesForEffects(&bad_batch));
     try std.testing.expectEqual(@as(u32, 0), upload.instance_count);
 
-    // Monotonic first push followed by lower z_order must also fail atomically.
-    const first = [_]instance.Instance{
-        .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 0, 0, 1, 1 }, .z_order = 10 },
-        .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 1, 0, 0, 1 }, .z_order = 30 },
-    };
-    try upload.pushInstances(&first);
+    try upload.pushInstancesForEffects(&list_a);
     try std.testing.expectEqual(@as(u32, 2), upload.instance_count);
-    const lower = [_]instance.Instance{
-        .{ .rect = .{ 4, 4, 16, 16 }, .fill_rgba = .{ 0, 1, 0, 1 }, .z_order = 20 },
-    };
-    try std.testing.expectError(error.NonMonotonicZOrder, upload.pushInstances(&lower));
+    try std.testing.expectError(error.NonMonotonicZOrder, upload.pushInstancesForEffects(&list_b));
     try std.testing.expectEqual(@as(u32, 2), upload.instance_count);
+    try upload.validateEffects();
 
-    // Paint order with no effects must match paint order with a `.nop` effect barrier at z=20.
+    // Paint order with no effects matches paint order with a `.nop` effect barrier at z=20.
     var pix_no_fx: [32 * 32 * 4]u8 = undefined;
     var pix_nop_fx: [32 * 32 * 4]u8 = undefined;
     var fb_no_fx = cpu_raster.Framebuffer.init(32, 32, &pix_no_fx);
     var fb_nop_fx = cpu_raster.Framebuffer.init(32, 32, &pix_nop_fx);
-    var oracle: CpuOracleBackend = .{};
-
-    oracle.backend().submit(upload, null, &fb_no_fx);
-    try upload.pushEffect(.{ .kind = .nop, .z_order = 20 });
     oracle.backend().submit(upload, null, &fb_nop_fx);
+
+    upload.effect_count = 0;
+    oracle.backend().submit(upload, null, &fb_no_fx);
     try std.testing.expectEqual(fb_no_fx.hash64(), fb_nop_fx.hash64());
+
+    // Pushing non-monotonic instances after an effect via pushInstances is caught by validateEffects.
+    try upload.pushEffect(.{ .kind = .nop, .z_order = 20 });
+    try upload.pushInstances(&list_b);
+    try std.testing.expectError(error.NonMonotonicZOrder, upload.validateEffects());
 }
