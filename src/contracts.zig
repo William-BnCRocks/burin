@@ -15,6 +15,19 @@ fn checkedActionId(base: u32, offset: usize) ?u32 {
     return base + @as(u32, @intCast(offset));
 }
 
+/// Publishes headless contract `ActionItem` descriptors into `surface` and
+/// synchronizes `ActionSurface` focus to the first focusable item marked
+/// `focused = true` (overriding `ActionSurface.publish`'s repaint focus stickiness).
+pub fn publishContractItems(surface: *a11y.ActionSurface, items: []const a11y.ActionItem) void {
+    surface.publish(items);
+    for (items) |item| {
+        if (item.action_id != 0 and item.focused and item.canFocus()) {
+            surface.focusById(item.action_id) catch {};
+            break;
+        }
+    }
+}
+
 fn stepNextClamped(raw_cur: usize, count: usize) usize {
     if (count == 0) return 0;
     const cur = @min(raw_cur, count - 1);
@@ -78,9 +91,9 @@ pub const ButtonContract = struct {
         return true;
     }
 
-    /// Builds an `ActionItem` for `ActionSurface`. Callers must supply a non-zero `action_id`.
-    pub fn toActionItem(self: *const ButtonContract, action_id: u32, label: []const u8, rect: [4]f32) a11y.ActionItem {
-        assert(action_id != 0);
+    /// Builds an `ActionItem` for `ActionSurface`, returning `null` when `action_id == 0`.
+    pub fn toActionItem(self: *const ButtonContract, action_id: u32, label: []const u8, rect: [4]f32) ?a11y.ActionItem {
+        if (action_id == 0) return null;
         var item = a11y.ActionItem.initWithCaps(
             action_id,
             label,
@@ -130,9 +143,9 @@ pub const ToggleContract = struct {
         return true;
     }
 
-    /// Builds an `ActionItem` for `ActionSurface`. Callers must supply a non-zero `action_id`.
-    pub fn toActionItem(self: *const ToggleContract, action_id: u32, label: []const u8, rect: [4]f32) a11y.ActionItem {
-        assert(action_id != 0);
+    /// Builds an `ActionItem` for `ActionSurface`, returning `null` when `action_id == 0`.
+    pub fn toActionItem(self: *const ToggleContract, action_id: u32, label: []const u8, rect: [4]f32) ?a11y.ActionItem {
+        if (action_id == 0) return null;
         var item = a11y.ActionItem.initWithCaps(
             action_id,
             label,
@@ -220,8 +233,7 @@ pub const RadioGroupContract = struct {
         if (base_action_id == 0) return 0;
         const n = @min(@min(self.count, @min(labels.len, rects.len)), out.len);
         if (n == 0) return 0;
-        const sel_idx = @min(self.selected_idx, n - 1);
-        const focus_opt: ?usize = if (self.disabled) null else if (self.focused_idx) |fi| @min(fi, n - 1) else null;
+        const focus_opt: ?usize = if (self.disabled) null else self.focused_idx;
         var written: usize = 0;
         var i: usize = 0;
         while (i < n) : (i += 1) {
@@ -233,7 +245,7 @@ pub const RadioGroupContract = struct {
                 !self.disabled,
                 rects[i],
             );
-            item.checked = (i == sel_idx);
+            item.checked = (i == self.selected_idx);
             item.focused = (focus_opt != null and focus_opt.? == i);
             out[written] = item;
             written += 1;
@@ -312,8 +324,6 @@ pub const TabsContract = struct {
         if (base_action_id == 0) return 0;
         const n = @min(@min(self.count, @min(labels.len, rects.len)), out.len);
         if (n == 0) return 0;
-        const act_idx = @min(self.active_idx, n - 1);
-        const focus_opt: ?usize = if (self.focused_idx) |fi| @min(fi, n - 1) else null;
         var written: usize = 0;
         var i: usize = 0;
         while (i < n) : (i += 1) {
@@ -325,8 +335,8 @@ pub const TabsContract = struct {
                 true,
                 rects[i],
             );
-            item.checked = (i == act_idx);
-            item.focused = (focus_opt != null and focus_opt.? == i);
+            item.checked = (i == self.active_idx);
+            item.focused = (self.focused_idx != null and self.focused_idx.? == i);
             out[written] = item;
             written += 1;
         }
@@ -386,9 +396,9 @@ pub const SliderContract = struct {
         return self.setValue(1.0);
     }
 
-    /// Builds an `ActionItem` for `ActionSurface`. Callers must supply a non-zero `action_id`.
-    pub fn toActionItem(self: *const SliderContract, action_id: u32, label: []const u8, rect: [4]f32) a11y.ActionItem {
-        assert(action_id != 0);
+    /// Builds an `ActionItem` for `ActionSurface`, returning `null` when `action_id == 0`.
+    pub fn toActionItem(self: *const SliderContract, action_id: u32, label: []const u8, rect: [4]f32) ?a11y.ActionItem {
+        if (action_id == 0) return null;
         var item = a11y.ActionItem.initWithCaps(
             action_id,
             label,
@@ -461,7 +471,7 @@ pub const DropdownContract = struct {
 
     pub fn commitHighlighted(self: *DropdownContract) bool {
         if (!self.open or self.option_count == 0) return false;
-        const idx = @min(self.hovered_idx orelse self.selected_idx, self.option_count - 1);
+        const idx = self.hovered_idx orelse self.selected_idx;
         return self.select(idx);
     }
 
@@ -488,15 +498,16 @@ pub const DropdownContract = struct {
     ) usize {
         if (out.len == 0 or trigger_action_id == 0) return 0;
         var written: usize = 0;
-        const is_expanded = self.open and !self.state.disabled;
+        const trigger_enabled = !self.state.disabled and self.option_count > 0;
+        const is_expanded = self.open and trigger_enabled;
         var trigger = a11y.ActionItem.initWithCaps(
             trigger_action_id,
             trigger_label,
             a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS | a11y.ActionItem.CAP_SELECT,
-            !self.state.disabled,
+            trigger_enabled,
             trigger_rect,
         );
-        trigger.focused = self.state.focused and !is_expanded and !self.state.disabled;
+        trigger.focused = self.state.focused and !is_expanded and trigger_enabled;
         trigger.checked = is_expanded;
         out[written] = trigger;
         written += 1;
@@ -508,8 +519,7 @@ pub const DropdownContract = struct {
             out.len - written,
         );
         if (opt_n == 0) return written;
-        const sel_idx = @min(self.selected_idx, opt_n - 1);
-        const hi = @min(self.hovered_idx orelse sel_idx, opt_n - 1);
+        const hi = self.hovered_idx orelse self.selected_idx;
         var i: usize = 0;
         while (i < opt_n) : (i += 1) {
             const aid = checkedActionId(option_base_action_id, i) orelse break;
@@ -520,8 +530,8 @@ pub const DropdownContract = struct {
                 true,
                 option_rects[i],
             );
-            opt.checked = (i == sel_idx);
-            opt.focused = (i == hi);
+            opt.checked = (i == self.selected_idx);
+            opt.focused = self.state.focused and (i == hi);
             out[written] = opt;
             written += 1;
         }
@@ -589,12 +599,10 @@ pub const ModalContract = struct {
         var i: usize = 0;
         while (i < limit and written < out.len) : (i += 1) {
             if (action_ids[i] == 0) continue;
-            out[written] = a11y.ActionItem.init(action_ids[i], labels[i], true, rects[i]);
+            var item = a11y.ActionItem.init(action_ids[i], labels[i], true, rects[i]);
+            item.focused = (i == self.focused_slot);
+            out[written] = item;
             written += 1;
-        }
-        if (written > 0) {
-            const clamped_slot = @min(self.focused_slot, written - 1);
-            out[clamped_slot].focused = true;
         }
         return written;
     }
@@ -719,7 +727,7 @@ test "headless ButtonContract, ToggleContract, RadioGroupContract and ActionSurf
     var tog = ToggleContract.init(false, false);
     try std.testing.expect(tog.toggle());
     try std.testing.expect(tog.checked and tog.state.active);
-    const tog_item = tog.toActionItem(102, "Auto Save", .{ 10, 50, 120, 28 });
+    const tog_item = tog.toActionItem(102, "Auto Save", .{ 10, 50, 120, 28 }).?;
     try std.testing.expect(tog_item.checked);
     try std.testing.expect((tog_item.capabilities_mask & a11y.ActionItem.CAP_TOGGLE) != 0);
 
@@ -735,7 +743,7 @@ test "headless ButtonContract, ToggleContract, RadioGroupContract and ActionSurf
         .{ 210, 90, 90, 24 },
     };
     var items: [8]a11y.ActionItem = @splat(.{});
-    items[0] = btn.toActionItem(101, "Submit", .{ 10, 10, 100, 32 });
+    items[0] = btn.toActionItem(101, "Submit", .{ 10, 10, 100, 32 }).?;
     items[1] = tog_item;
     const radio_n = radio.emitActionItems(200, &radio_labels, &radio_rects, items[2..]);
     try std.testing.expectEqual(@as(usize, 3), radio_n);
@@ -765,7 +773,7 @@ test "headless Tabs, Dropdown, Slider, and Modal emit ActionSurface descriptors 
         &.{ .{ 0, 0, 80, 28 }, .{ 84, 0, 80, 28 } },
         buf[n..],
     );
-    buf[n] = focused_sl.toActionItem(20, "Volume", .{ 0, 40, 160, 24 });
+    buf[n] = focused_sl.toActionItem(20, "Volume", .{ 0, 40, 160, 24 }).?;
     n += 1;
     surface.publish(buf[0..n]);
     try std.testing.expectEqual(@as(u32, 20), surface.focused_action_id);
@@ -805,9 +813,101 @@ test "headless Tabs, Dropdown, Slider, and Modal emit ActionSurface descriptors 
     _ = modal.focusNext();
     const mn = modal.emitTrappedActionItems(&.{ 0, 500, 501 }, &.{ "Invalid", "Confirm", "Cancel" }, &.{ .{ 0, 0, 10, 10 }, .{ 20, 20, 80, 32 }, .{ 110, 20, 80, 32 } }, &buf);
     try std.testing.expectEqual(@as(usize, 2), mn);
-    surface.publish(buf[0..mn]);
-    try std.testing.expectEqual(@as(u32, 501), surface.focused_action_id);
+    publishContractItems(&surface, buf[0..mn]);
+    try std.testing.expectEqual(@as(u32, 500), surface.focused_action_id);
     try std.testing.expectError(error.ActionNotFound, surface.invokeById(10, .keyboard, &inbox));
     _ = try surface.invokeFocused(.keyboard, &inbox);
-    try std.testing.expectEqual(@as(u32, 501), (inbox.popValidated(&surface) orelse return error.TestUnexpectedResult).action_id);
+    try std.testing.expectEqual(@as(u32, 500), (inbox.popValidated(&surface) orelse return error.TestUnexpectedResult).action_id);
+}
+
+test "headless contracts: zero action IDs, publishContractItems focus moves, modal zero-skip, unfocused dropdown, truncated buffers, shrunk dropdown, empty dropdown" {
+    // 1. Zero action IDs return null cleanly without assert/UB in Debug, ReleaseSafe, and ReleaseFast.
+    const btn = ButtonContract.init(false);
+    try std.testing.expectEqual(@as(?a11y.ActionItem, null), btn.toActionItem(0, "Save", .{ 0, 0, 80, 32 }));
+    const tog = ToggleContract.init(true, false);
+    try std.testing.expectEqual(@as(?a11y.ActionItem, null), tog.toActionItem(0, "Flag", .{ 0, 0, 80, 24 }));
+    const sld = SliderContract.init(0.5, 0.1);
+    try std.testing.expectEqual(@as(?a11y.ActionItem, null), sld.toActionItem(0, "Vol", .{ 0, 0, 120, 24 }));
+
+    // 2. publishContractItems advances ActionSurface focus across republishes (Dropdown, Modal, RadioGroup, Tabs).
+    var surf = a11y.ActionSurface.init(1);
+    var dd = DropdownContract.init(3, 0);
+    dd.state.focused = true;
+    const dd_labels = [_][]const u8{ "A", "B", "C" };
+    const dd_rects = [_][4]f32{ .{ 0, 32, 100, 24 }, .{ 0, 56, 100, 24 }, .{ 0, 80, 100, 24 } };
+    var items: [8]a11y.ActionItem = undefined;
+    var n = dd.emitActionItems(30, "Pick", .{ 0, 0, 100, 28 }, 31, &dd_labels, &dd_rects, &items);
+    publishContractItems(&surf, items[0..n]);
+    try std.testing.expectEqual(@as(u32, 30), surf.focused_action_id);
+
+    _ = dd.toggle();
+    _ = dd.highlightNext();
+    n = dd.emitActionItems(30, "Pick", .{ 0, 0, 100, 28 }, 31, &dd_labels, &dd_rects, &items);
+    publishContractItems(&surf, items[0..n]);
+    try std.testing.expectEqual(@as(u32, 32), surf.focused_action_id);
+
+    // 3. Skipping zero modal IDs maps focus by source slot, not compacted index.
+    var modal: ModalContract = .{};
+    modal.openModal(3);
+    _ = modal.focusNext(); // focused_slot = 1 -> ID 501
+    const m_ids = [_]u32{ 0, 501, 502 };
+    const m_labels = [_][]const u8{ "Zero", "Confirm", "Cancel" };
+    const m_rects = [_][4]f32{ .{ 0, 0, 10, 10 }, .{ 10, 0, 80, 28 }, .{ 100, 0, 80, 28 } };
+    const mn = modal.emitTrappedActionItems(&m_ids, &m_labels, &m_rects, &items);
+    try std.testing.expectEqual(@as(usize, 2), mn);
+    try std.testing.expectEqual(@as(u32, 501), items[0].action_id);
+    try std.testing.expect(items[0].focused);
+    try std.testing.expect(!items[1].focused);
+
+    // 4. Open unfocused dropdown does not steal ActionSurface focus from another focused control.
+    var unfocused_dd = DropdownContract.init(3, 0);
+    _ = unfocused_dd.toggle();
+    unfocused_dd.state.focused = false;
+    var focused_slider = SliderContract.init(0.4, 0.1);
+    focused_slider.state.focused = true;
+    const u_n = unfocused_dd.emitActionItems(60, "Menu", .{ 0, 0, 100, 28 }, 61, &dd_labels, &dd_rects, items[0..4]);
+    items[u_n] = focused_slider.toActionItem(70, "Gain", .{ 0, 120, 120, 24 }).?;
+    var surf2 = a11y.ActionSurface.init(1);
+    publishContractItems(&surf2, items[0 .. u_n + 1]);
+    try std.testing.expectEqual(@as(u32, 70), surf2.focused_action_id);
+
+    // 5. Truncated descriptor buffers do not retarget selection/focus onto the last emitted item.
+    var rg = RadioGroupContract.init(3, 2);
+    rg.focused_idx = 2;
+    var one: [1]a11y.ActionItem = undefined;
+    try std.testing.expectEqual(@as(usize, 1), rg.emitActionItems(80, &dd_labels, &dd_rects, &one));
+    try std.testing.expect(!one[0].checked);
+    try std.testing.expect(!one[0].focused);
+
+    var tabs = TabsContract.init(3, 2);
+    tabs.focused_idx = 2;
+    try std.testing.expectEqual(@as(usize, 1), tabs.emitActionItems(90, &dd_labels, &dd_rects, &one));
+    try std.testing.expect(!one[0].checked);
+    try std.testing.expect(!one[0].focused);
+
+    var trunc_dd = DropdownContract.init(3, 2);
+    trunc_dd.state.focused = true;
+    _ = trunc_dd.toggle();
+    var two: [2]a11y.ActionItem = undefined;
+    try std.testing.expectEqual(@as(usize, 2), trunc_dd.emitActionItems(100, "Pick", .{ 0, 0, 80, 24 }, 101, &dd_labels, &dd_rects, &two));
+    try std.testing.expect(!two[1].checked);
+    try std.testing.expect(!two[1].focused);
+
+    // 6. Shrinking an open dropdown fails closed on commitHighlighted instead of selecting a different option.
+    var shrink_dd = DropdownContract.init(3, 0);
+    _ = shrink_dd.toggle();
+    _ = shrink_dd.highlightPrev(); // highlights 2
+    shrink_dd.option_count = 2;
+    try std.testing.expect(!shrink_dd.commitHighlighted());
+    try std.testing.expectEqual(@as(usize, 0), shrink_dd.selected_idx);
+
+    // 7. Empty dropdown publishes a disabled trigger so invokeById fails with ActionDisabled.
+    const empty_dd = DropdownContract.init(0, 0);
+    const en = empty_dd.emitActionItems(120, "Empty", .{ 0, 0, 80, 24 }, 121, &.{}, &.{}, &one);
+    try std.testing.expectEqual(@as(usize, 1), en);
+    try std.testing.expect(!one[0].enabled);
+    var surf3 = a11y.ActionSurface.init(1);
+    publishContractItems(&surf3, one[0..en]);
+    var inbox: a11y.ActionInbox(8) = .{};
+    try std.testing.expectError(error.ActionDisabled, surf3.invokeById(120, .keyboard, &inbox));
 }
