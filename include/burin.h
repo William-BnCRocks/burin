@@ -374,6 +374,20 @@ int32_t           burin_atlas_emit_text(
     float             a
 );
 
+/* Read-only pointer to the R8 coverage glyph atlas texture (`out_w * out_h` bytes) and its
+ * monotonic generation counter so GPU hosts (Metal/GLES3/WebGPU) only re-upload on change. */
+const uint8_t    *burin_atlas_pixels_r8(
+    const BurinAtlasHandle *atlas,
+    uint32_t               *out_w,
+    uint32_t               *out_h,
+    uint32_t               *out_generation
+);
+
+/* Embedded single-source GPU uber-quad shaders (null-terminated UTF-8, byte length in *out_len). */
+const uint8_t    *burin_shader_metal_uber(uint32_t *out_len);
+const uint8_t    *burin_shader_gles3_vertex(uint32_t *out_len);
+const uint8_t    *burin_shader_gles3_fragment(uint32_t *out_len);
+
 /* =========================================================================
  * Etch v1 Semantic Compositor C-ABI
  * ========================================================================= */

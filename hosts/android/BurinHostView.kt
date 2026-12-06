@@ -3,6 +3,15 @@ package dev.burin.host
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES30
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -46,6 +55,15 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var presentBitmap: Bitmap? = null
     private val presentDims = IntArray(2)
     private val dstRect = Rect()
+
+    private var gpuRenderer: BurinGles3Renderer? = null
+    private var gpuInstancedActive: Boolean = false
+    private var instanceBuffer: ByteBuffer = ByteBuffer.allocateDirect(4096 * INSTANCE_STRIDE_BYTES).order(ByteOrder.nativeOrder())
+    private val atlasBuffer: ByteBuffer = ByteBuffer.allocateDirect(1024 * 1024).order(ByteOrder.nativeOrder())
+    private val atlasMeta = IntArray(3)
+    private var uploadedAtlasGen: Int = 0
+    private var surfacePxWidth: Int = 1
+    private var surfacePxHeight: Int = 1
 
     private val scaleDetector = ScaleGestureDetector(
         context,
@@ -156,6 +174,30 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         fbWidth = logicalW
         fbHeight = logicalH
+        surfacePxWidth = width.coerceAtLeast(1)
+        surfacePxHeight = height.coerceAtLeast(1)
+
+        nativeLoadSystemFonts(handle)
+        val vsSrc = nativeGetGles3VertexShader()
+        val fsSrc = nativeGetGles3FragmentShader()
+        gpuRenderer?.release()
+        gpuRenderer = null
+        gpuInstancedActive = false
+        if (!vsSrc.isNullOrEmpty() && !fsSrc.isNullOrEmpty()) {
+            val renderer = BurinGles3Renderer()
+            if (renderer.init(holder.surface, vsSrc, fsSrc)) {
+                gpuRenderer = renderer
+                uploadedAtlasGen = 0
+                if (nativeSetGpuMode(handle, true) == 0) {
+                    gpuInstancedActive = true
+                }
+            } else {
+                renderer.release()
+            }
+        }
+        if (!gpuInstancedActive) {
+            nativeSetGpuMode(handle, false)
+        }
 
         if (hasCachedInsets) {
             nativeSetWindowInsets(
@@ -180,6 +222,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val logicalW = (width / dpr).toInt().coerceAtLeast(1)
         val logicalH = (height / dpr).toInt().coerceAtLeast(1)
         val orientation = if (width > height) 1 else 0
+        surfacePxWidth = width.coerceAtLeast(1)
+        surfacePxHeight = height.coerceAtLeast(1)
         if (nativeResize(handle, logicalW, logicalH, dpr, orientation) == 0) {
             fbWidth = logicalW
             fbHeight = logicalH
@@ -189,6 +233,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         running = false
         Choreographer.getInstance().removeFrameCallback(this)
+        gpuRenderer?.release()
+        gpuRenderer = null
+        gpuInstancedActive = false
+        uploadedAtlasGen = 0
         presentBitmap?.recycle()
         presentBitmap = null
         val handle = nativeHandle
@@ -205,6 +253,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
     fun destroy() {
         running = false
         Choreographer.getInstance().removeFrameCallback(this)
+        gpuRenderer?.release()
+        gpuRenderer = null
+        gpuInstancedActive = false
+        uploadedAtlasGen = 0
         presentBitmap?.recycle()
         presentBitmap = null
         val handle = nativeHandle
@@ -253,9 +305,57 @@ class BurinHostView(context: Context) : SurfaceView(context),
         lastFrameNs = frameTimeNanos
         val stepped = nativeStepFrame(handle, dtNs)
         if (stepped >= 0 && holder.surface?.isValid == true) {
-            presentCurrentFramebuffer(handle)
+            val renderer = gpuRenderer
+            if (gpuInstancedActive && renderer != null) {
+                presentGpuInstanced(handle, renderer)
+            } else {
+                presentCurrentFramebuffer(handle)
+            }
         }
         Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    fun loadTtf(weight: Int, ttfBytes: ByteArray): Int {
+        val handle = nativeHandle
+        if (handle == 0L || ttfBytes.isEmpty()) return -1
+        return nativeLoadTtf(handle, weight, ttfBytes)
+    }
+
+    private fun presentGpuInstanced(handle: Long, renderer: BurinGles3Renderer) {
+        val atlasChanged = nativeCopyAtlasR8IfChanged(handle, uploadedAtlasGen, atlasBuffer, atlasMeta)
+        if (atlasChanged == 1) {
+            val aw = atlasMeta[0]
+            val ah = atlasMeta[1]
+            val agen = atlasMeta[2]
+            if (aw > 0 && ah > 0) {
+                atlasBuffer.position(0)
+                atlasBuffer.limit(aw * ah)
+                renderer.uploadGlyphAtlasR8(aw, ah, atlasBuffer)
+                uploadedAtlasGen = agen
+            }
+        }
+
+        var instCount = nativeCopyInstancesBytes(handle, instanceBuffer)
+        if (instCount < -1) {
+            val neededBytes = -instCount
+            if (neededBytes <= MAX_INSTANCE_BUFFER_BYTES) {
+                instanceBuffer = ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder())
+                instCount = nativeCopyInstancesBytes(handle, instanceBuffer)
+            } else {
+                instCount = 0
+            }
+        }
+        val drawCount = if (instCount > 0) instCount else 0
+        instanceBuffer.position(0)
+        instanceBuffer.limit(drawCount * INSTANCE_STRIDE_BYTES)
+        renderer.drawFrame(
+            surfacePxWidth,
+            surfacePxHeight,
+            fbWidth.toFloat(),
+            fbHeight.toFloat(),
+            instanceBuffer,
+            drawCount
+        )
     }
 
     private fun presentCurrentFramebuffer(handle: Long) {
@@ -442,11 +542,261 @@ class BurinHostView(context: Context) : SurfaceView(context),
     external fun nativeOnImeCommit(handle: Long, utf8: ByteArray): Int
     external fun nativeOnImeDelete(handle: Long, beforeCount: Int, afterCount: Int, isCodePoints: Int)
     external fun nativeOnLifecycle(handle: Long, lifecycleState: Int)
+    external fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int
+    external fun nativeGetGles3VertexShader(): String?
+    external fun nativeGetGles3FragmentShader(): String?
+    external fun nativeCopyInstancesBytes(handle: Long, outDirectBuf: ByteBuffer): Int
+    external fun nativeCopyAtlasR8IfChanged(
+        handle: Long,
+        lastGen: Int,
+        outDirectBuf: ByteBuffer,
+        outMeta: IntArray
+    ): Int
+    external fun nativeLoadSystemFonts(handle: Long): Int
+    external fun nativeLoadTtf(handle: Long, weight: Int, ttfBytes: ByteArray): Int
 
     companion object {
         const val LIFECYCLE_FOREGROUND = 0
         const val LIFECYCLE_BACKGROUND = 1
         const val LIFECYCLE_LOW_MEMORY = 2
         const val LIFECYCLE_TERMINATED = 3
+        private const val INSTANCE_STRIDE_BYTES = 128
+        private const val MAX_INSTANCE_BUFFER_BYTES = 16384 * INSTANCE_STRIDE_BYTES
+    }
+}
+
+/**
+ * Self-contained EGL14 + OpenGL ES 3.0 instanced uber-quad renderer consuming Burin's
+ * 128-byte `BurinInstance[]` stream and R8 `GlyphAtlas` texture directly on the GPU.
+ */
+private class BurinGles3Renderer {
+    private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var context: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var program: Int = 0
+    private var vao: Int = 0
+    private var instanceVbo: Int = 0
+    private var glyphAtlasTex: Int = 0
+    private var imageAtlasTex: Int = 0
+    private var atlasWidth: Int = 1024
+    private var atlasHeight: Int = 1024
+
+    private var uViewport: Int = -1
+    private var uGlyphAtlas: Int = -1
+    private var uImageAtlas: Int = -1
+    private var uGlyphAtlasSize: Int = -1
+    private var uImageAtlasSize: Int = -1
+
+    fun init(nativeSurface: Surface, vsSrc: String, fsSrc: String): Boolean {
+        display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (display == EGL14.EGL_NO_DISPLAY) return false
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
+
+        val configAttribs = intArrayOf(
+            EGL14.EGL_RENDERABLE_TYPE, 0x0040, // EGL_OPENGL_ES3_BIT_KHR
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] <= 0) {
+            return false
+        }
+        val config = configs[0] ?: return false
+
+        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+        context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+        if (context == EGL14.EGL_NO_CONTEXT) return false
+
+        val surfAttribs = intArrayOf(EGL14.EGL_NONE)
+        surface = EGL14.eglCreateWindowSurface(display, config, nativeSurface, surfAttribs, 0)
+        if (surface == EGL14.EGL_NO_SURFACE) return false
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return false
+
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vsSrc)
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fsSrc)
+        if (vs == 0 || fs == 0) {
+            if (vs != 0) GLES30.glDeleteShader(vs)
+            if (fs != 0) GLES30.glDeleteShader(fs)
+            return false
+        }
+        program = GLES30.glCreateProgram()
+        GLES30.glAttachShader(program, vs)
+        GLES30.glAttachShader(program, fs)
+        GLES30.glLinkProgram(program)
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
+        val linkStatus = IntArray(1)
+        GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            GLES30.glDeleteProgram(program)
+            program = 0
+            return false
+        }
+
+        uViewport = GLES30.glGetUniformLocation(program, "u_viewport")
+        uGlyphAtlas = GLES30.glGetUniformLocation(program, "u_glyph_atlas")
+        uImageAtlas = GLES30.glGetUniformLocation(program, "u_image_atlas")
+        uGlyphAtlasSize = GLES30.glGetUniformLocation(program, "u_glyph_atlas_size")
+        uImageAtlasSize = GLES30.glGetUniformLocation(program, "u_image_atlas_size")
+
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        vao = vaos[0]
+        instanceVbo = vbos[0]
+
+        GLES30.glBindVertexArray(vao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, instanceVbo)
+        val stride = 128
+        for (loc in 0..6) {
+            GLES30.glEnableVertexAttribArray(loc)
+            GLES30.glVertexAttribPointer(loc, 4, GLES30.GL_FLOAT, false, stride, loc * 16)
+            GLES30.glVertexAttribDivisor(loc, 1)
+        }
+        GLES30.glEnableVertexAttribArray(7)
+        GLES30.glVertexAttribIPointer(7, 4, GLES30.GL_UNSIGNED_INT, stride, 112)
+        GLES30.glVertexAttribDivisor(7, 1)
+        GLES30.glBindVertexArray(0)
+
+        val texs = IntArray(2)
+        GLES30.glGenTextures(2, texs, 0)
+        glyphAtlasTex = texs[0]
+        imageAtlasTex = texs[1]
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glyphAtlasTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        val dummy = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, imageAtlasTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, dummy)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+
+        return true
+    }
+
+    fun uploadGlyphAtlasR8(width: Int, height: Int, pixelsR8: ByteBuffer) {
+        if (display == EGL14.EGL_NO_DISPLAY || context == EGL14.EGL_NO_CONTEXT) return
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return
+        atlasWidth = width
+        atlasHeight = height
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glyphAtlasTex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_R8,
+            width,
+            height,
+            0,
+            GLES30.GL_RED,
+            GLES30.GL_UNSIGNED_BYTE,
+            pixelsR8
+        )
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
+    fun drawFrame(
+        pxW: Int,
+        pxH: Int,
+        logicalW: Float,
+        logicalH: Float,
+        instances: ByteBuffer,
+        instanceCount: Int
+    ) {
+        if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE || context == EGL14.EGL_NO_CONTEXT) return
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return
+
+        GLES30.glViewport(0, 0, pxW.coerceAtLeast(1), pxH.coerceAtLeast(1))
+        GLES30.glClearColor(0.067f, 0.075f, 0.090f, 1.0f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+        if (instanceCount > 0 && program != 0) {
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFuncSeparate(
+                GLES30.GL_SRC_ALPHA,
+                GLES30.GL_ONE_MINUS_SRC_ALPHA,
+                GLES30.GL_ONE,
+                GLES30.GL_ONE_MINUS_SRC_ALPHA
+            )
+            GLES30.glUseProgram(program)
+            GLES30.glUniform2f(uViewport, logicalW.coerceAtLeast(1f), logicalH.coerceAtLeast(1f))
+            GLES30.glUniform2f(uGlyphAtlasSize, atlasWidth.toFloat(), atlasHeight.toFloat())
+            GLES30.glUniform2f(uImageAtlasSize, 1f, 1f)
+
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glyphAtlasTex)
+            GLES30.glUniform1i(uGlyphAtlas, 0)
+
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, imageAtlasTex)
+            GLES30.glUniform1i(uImageAtlas, 1)
+
+            GLES30.glBindVertexArray(vao)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, instanceVbo)
+            GLES30.glBufferData(
+                GLES30.GL_ARRAY_BUFFER,
+                instanceCount * 128,
+                instances,
+                GLES30.GL_STREAM_DRAW
+            )
+            GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLES, 0, 6, instanceCount)
+            GLES30.glBindVertexArray(0)
+        }
+        EGL14.eglSwapBuffers(display, surface)
+    }
+
+    fun release() {
+        if (display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT && surface != EGL14.EGL_NO_SURFACE) {
+            if (EGL14.eglMakeCurrent(display, surface, surface, context)) {
+                if (program != 0) GLES30.glDeleteProgram(program)
+                if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
+                if (instanceVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(instanceVbo), 0)
+                if (glyphAtlasTex != 0 || imageAtlasTex != 0) {
+                    GLES30.glDeleteTextures(2, intArrayOf(glyphAtlasTex, imageAtlasTex), 0)
+                }
+            }
+        }
+        program = 0
+        vao = 0
+        instanceVbo = 0
+        glyphAtlasTex = 0
+        imageAtlasTex = 0
+        if (display != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+            if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+            EGL14.eglTerminate(display)
+        }
+        surface = EGL14.EGL_NO_SURFACE
+        context = EGL14.EGL_NO_CONTEXT
+        display = EGL14.EGL_NO_DISPLAY
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES30.glCreateShader(type)
+        if (shader == 0) return 0
+        GLES30.glShaderSource(shader, src)
+        GLES30.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES30.glDeleteShader(shader)
+            return 0
+        }
+        return shader
     }
 }
