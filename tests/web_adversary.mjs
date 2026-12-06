@@ -761,7 +761,43 @@ const metrics = {
   deferredRestores: 0,
 };
 
-const seeds = [0xb0120001, 0xb0120002, 0xb0120003, 0xb0120004];
+// Regression: suspend() canceling a queued restore before webglcontextlost arrives
+// must clear both _restoreQueued and _restorePending so the island does not wedge.
+{
+  const canvas = makeFakeCanvas();
+  const island = new BurinWebGL2Island(canvas);
+  try {
+    assert.equal(island.suspend({ releaseContext: true }), true);
+    assert.equal(island._lossEventPending, true);
+    assert.equal(island.resume(), false);
+    assert.equal(island._restoreQueued, true);
+    assert.equal(island._restorePending, true);
+
+    // Cancel the queued restore before webglcontextlost is delivered.
+    assert.equal(island.suspend(), true);
+    assert.equal(island._restoreQueued, false);
+    assert.equal(island._restorePending, false);
+
+    // Deliver the pending webglcontextlost; island remains suspended with no pending restore.
+    canvas.flushEvents(4);
+    assert.equal(island._lossEventPending, false);
+    assert.equal(island._restoreQueued, false);
+    assert.equal(island._restorePending, false);
+    assert.equal(island.contextLost, true);
+
+    // A later resume must still restore the context and reallocate GL resources.
+    assert.equal(island.resume(), false);
+    assert.equal(island._restorePending, true);
+    canvas.flushEvents(4);
+    assert.equal(island.contextLost, false);
+    assert.equal(island._restorePending, false);
+    assert.equal(island._glResourcesAllocated, true);
+  } finally {
+    island.destroy();
+  }
+}
+
+const seeds = [0xb0120001, 0xb0120002, 0xb0120003, 0xb0120004, 0xb0120019];
 const stepsPerSeed = 300;
 for (const seed of seeds) {
   await runSeed(seed, stepsPerSeed, metrics);
