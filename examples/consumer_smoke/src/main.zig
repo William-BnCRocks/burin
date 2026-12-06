@@ -121,13 +121,67 @@ fn runHostileConsumerSuite(alloc: std.mem.Allocator) !SmokeResult {
     };
 }
 
+fn runWorkerOnBoundedStack(comptime Worker: type, worker: *Worker, stack_size: usize) !void {
+    const builtin = @import("builtin");
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) {
+        const Win32 = struct {
+            const HANDLE = *anyopaque;
+            const DWORD = u32;
+            const BOOL = i32;
+            const STACK_SIZE_PARAM_IS_A_RESERVATION: DWORD = 0x00010000;
+            const INFINITE: DWORD = 0xFFFFFFFF;
+            const WAIT_OBJECT_0: DWORD = 0;
+
+            extern "kernel32" fn CreateThread(
+                lpThreadAttributes: ?*anyopaque,
+                dwStackSize: usize,
+                lpStartAddress: *const fn (?*anyopaque) callconv(.winapi) DWORD,
+                lpParameter: ?*anyopaque,
+                dwCreationFlags: DWORD,
+                lpThreadId: ?*DWORD,
+            ) callconv(.winapi) ?HANDLE;
+
+            extern "kernel32" fn WaitForSingleObject(
+                hHandle: HANDLE,
+                dwMilliseconds: DWORD,
+            ) callconv(.winapi) DWORD;
+
+            extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+
+            fn entry(raw: ?*anyopaque) callconv(.winapi) DWORD {
+                const ctx: *Worker = @ptrCast(@alignCast(raw.?));
+                ctx.run();
+                return 0;
+            }
+        };
+
+        const handle = Win32.CreateThread(
+            null,
+            stack_size,
+            Win32.entry,
+            @ptrCast(worker),
+            Win32.STACK_SIZE_PARAM_IS_A_RESERVATION,
+            null,
+        ) orelse return error.Win32CreateThreadFailed;
+        defer _ = Win32.CloseHandle(handle);
+
+        if (Win32.WaitForSingleObject(handle, Win32.INFINITE) != Win32.WAIT_OBJECT_0) {
+            return error.Win32WaitFailed;
+        }
+    } else {
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Worker.run, .{worker});
+        thread.join();
+    }
+}
+
 fn runOnBoundedStack(alloc: std.mem.Allocator) !SmokeResult {
     const Context = struct {
         alloc: std.mem.Allocator,
         result: ?SmokeResult = null,
         err: ?anyerror = null,
 
-        fn worker(self: *@This()) void {
+        fn run(self: *@This()) void {
             self.result = runHostileConsumerSuite(self.alloc) catch |e| {
                 self.err = e;
                 return;
@@ -136,8 +190,7 @@ fn runOnBoundedStack(alloc: std.mem.Allocator) !SmokeResult {
     };
 
     var ctx: Context = .{ .alloc = alloc };
-    const thread = try std.Thread.spawn(.{ .stack_size = HOSTILE_STACK_BYTES }, Context.worker, .{&ctx});
-    thread.join();
+    try runWorkerOnBoundedStack(Context, &ctx, HOSTILE_STACK_BYTES);
 
     if (ctx.err) |e| return e;
     return ctx.result orelse error.MissingSmokeResult;
@@ -164,4 +217,51 @@ test "hostile consumer smoke passes on 1MB stack thread" {
     try std.testing.expectEqual(@as(u32, 2), res.hit_node_id);
     try std.testing.expect(res.clamped_label_len >= 2 and res.clamped_label_len <= 64);
     try std.testing.expectEqual(EXPECTED_REJECTED_COUNT, res.rejected_invalid_inputs);
+}
+
+test "full UI context initInPlace passes on 512KB stack thread" {
+    const Worker = struct {
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runInner(_: *@This()) !void {
+            const alloc = std.testing.allocator;
+            const arena = try alloc.create(burin.layout.LayoutArena);
+            defer alloc.destroy(arena);
+            arena.initInPlace();
+
+            const atlas = try alloc.create(burin.atlas.GlyphAtlas);
+            defer alloc.destroy(atlas);
+            atlas.initInPlace();
+
+            const snap = try alloc.create(burin.a11y.A11ySnapshot);
+            defer alloc.destroy(snap);
+            snap.initInPlace();
+
+            _ = try arena.upsertNode(
+                1,
+                burin.layout.ROOT_PARENT_ID,
+                .{ .role = .button, .focusable = true, .width = 160, .height = 48 },
+                "Launch",
+            );
+            arena.computeLayout(320, 240);
+
+            const glyph = try atlas.getOrRasterize('L', 16);
+            if (!glyph.occupied) return error.GlyphNotOccupied;
+
+            snap.capture(arena);
+            if (snap.count != 1) return error.UnexpectedA11yCount;
+            const node = snap.findById(1) orelse return error.MissingA11yNode;
+            if (!std.mem.eql(u8, node.labelSlice(), "Launch")) return error.UnexpectedA11yLabel;
+        }
+    };
+
+    var worker: Worker = .{};
+    try runWorkerOnBoundedStack(Worker, &worker, 512 * 1024);
+    if (worker.err) |e| return e;
 }

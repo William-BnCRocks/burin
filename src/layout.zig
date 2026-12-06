@@ -240,6 +240,18 @@ pub const LayoutArena = struct {
     stack_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
     depth_buf: [MAX_NODES]u8 = @splat(0),
 
+    /// Initializes a caller-allocated (possibly undefined) LayoutArena in place
+    /// without materializing the full node arena on the stack.
+    pub fn initInPlace(self: *LayoutArena) void {
+        for (&self.nodes) |*n| n.* = .{};
+        self.node_count = 0;
+        self.root_idx = INVALID_INDEX;
+        @memset(&self.order_buf, INVALID_INDEX);
+        self.order_len = 0;
+        @memset(&self.stack_buf, INVALID_INDEX);
+        @memset(&self.depth_buf, 0);
+    }
+
     pub fn reset(self: *LayoutArena) void {
         var i: u32 = 0;
         while (i < MAX_NODES) : (i += 1) {
@@ -889,4 +901,90 @@ test "layout bounds reject out-of-range styles without corrupting state and keep
         for (r) |v| try std.testing.expect(std.math.isFinite(v));
         try std.testing.expect(r[2] <= MAX_LAYOUT_COORD and r[3] <= MAX_LAYOUT_COORD);
     }
+}
+
+fn runWorkerOnBoundedStack(comptime Worker: type, worker: *Worker, stack_size: usize) !void {
+    const builtin = @import("builtin");
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) {
+        const Win32 = struct {
+            const HANDLE = *anyopaque;
+            const DWORD = u32;
+            const BOOL = i32;
+            const STACK_SIZE_PARAM_IS_A_RESERVATION: DWORD = 0x00010000;
+            const INFINITE: DWORD = 0xFFFFFFFF;
+            const WAIT_OBJECT_0: DWORD = 0;
+
+            extern "kernel32" fn CreateThread(
+                lpThreadAttributes: ?*anyopaque,
+                dwStackSize: usize,
+                lpStartAddress: *const fn (?*anyopaque) callconv(.winapi) DWORD,
+                lpParameter: ?*anyopaque,
+                dwCreationFlags: DWORD,
+                lpThreadId: ?*DWORD,
+            ) callconv(.winapi) ?HANDLE;
+
+            extern "kernel32" fn WaitForSingleObject(
+                hHandle: HANDLE,
+                dwMilliseconds: DWORD,
+            ) callconv(.winapi) DWORD;
+
+            extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+
+            fn entry(raw: ?*anyopaque) callconv(.winapi) DWORD {
+                const ctx: *Worker = @ptrCast(@alignCast(raw.?));
+                ctx.run();
+                return 0;
+            }
+        };
+
+        const handle = Win32.CreateThread(
+            null,
+            stack_size,
+            Win32.entry,
+            @ptrCast(worker),
+            Win32.STACK_SIZE_PARAM_IS_A_RESERVATION,
+            null,
+        ) orelse return error.Win32CreateThreadFailed;
+        defer _ = Win32.CloseHandle(handle);
+
+        if (Win32.WaitForSingleObject(handle, Win32.INFINITE) != Win32.WAIT_OBJECT_0) {
+            return error.Win32WaitFailed;
+        }
+    } else {
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Worker.run, .{worker});
+        thread.join();
+    }
+}
+
+test "LayoutArena.initInPlace works on a bounded 512KB stack thread" {
+    const stack_budget: usize = 512 * 1024;
+    try std.testing.expect(@sizeOf(LayoutArena) > stack_budget);
+
+    const Worker = struct {
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runInner(_: *@This()) !void {
+            const alloc = std.testing.allocator;
+            const arena = try alloc.create(LayoutArena);
+            defer alloc.destroy(arena);
+            arena.initInPlace();
+            try std.testing.expectEqual(@as(u32, 0), arena.node_count);
+            try std.testing.expectEqual(INVALID_INDEX, arena.root_idx);
+            const idx = try arena.upsertNode(1, ROOT_PARENT_ID, .{ .width = 320, .height = 240 }, "root");
+            try std.testing.expectEqual(idx, arena.root_idx);
+            arena.computeLayout(320, 240);
+            try std.testing.expectEqual(@as(u32, 1), arena.order_len);
+        }
+    };
+
+    var worker: Worker = .{};
+    try runWorkerOnBoundedStack(Worker, &worker, stack_budget);
+    if (worker.err) |e| return e;
 }

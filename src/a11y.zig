@@ -47,6 +47,17 @@ pub const A11ySnapshot = struct {
     nodes: [layout.MAX_NODES]A11ySnapshotNode = @splat(.{}),
     count: u32 = 0,
 
+    /// Initializes a caller-allocated (possibly undefined) A11ySnapshot in place
+    /// without materializing the full snapshot array on the stack.
+    pub fn initInPlace(self: *A11ySnapshot) void {
+        for (&self.nodes) |*n| n.* = .{};
+        self.count = 0;
+    }
+
+    pub fn reset(self: *A11ySnapshot) void {
+        self.count = 0;
+    }
+
     pub fn capture(self: *A11ySnapshot, arena: *const layout.LayoutArena) void {
         self.count = 0;
         const order = arena.order_buf[0..arena.order_len];
@@ -1641,4 +1652,96 @@ test "captureFromArena and captureFromSnapshot detect same-id remove+re-upsert r
     hi_surf.publish(&republished);
     try std.testing.expectEqual(hi_gen, hi_surf.generation);
     try std.testing.expectEqual(MAX_EXPLICIT_NODE_INCARNATION + 1, hi_surf.findById(2).?.node_incarnation);
+}
+
+fn runWorkerOnBoundedStack(comptime Worker: type, worker: *Worker, stack_size: usize) !void {
+    const builtin = @import("builtin");
+    if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) {
+        const Win32 = struct {
+            const HANDLE = *anyopaque;
+            const DWORD = u32;
+            const BOOL = i32;
+            const STACK_SIZE_PARAM_IS_A_RESERVATION: DWORD = 0x00010000;
+            const INFINITE: DWORD = 0xFFFFFFFF;
+            const WAIT_OBJECT_0: DWORD = 0;
+
+            extern "kernel32" fn CreateThread(
+                lpThreadAttributes: ?*anyopaque,
+                dwStackSize: usize,
+                lpStartAddress: *const fn (?*anyopaque) callconv(.winapi) DWORD,
+                lpParameter: ?*anyopaque,
+                dwCreationFlags: DWORD,
+                lpThreadId: ?*DWORD,
+            ) callconv(.winapi) ?HANDLE;
+
+            extern "kernel32" fn WaitForSingleObject(
+                hHandle: HANDLE,
+                dwMilliseconds: DWORD,
+            ) callconv(.winapi) DWORD;
+
+            extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+
+            fn entry(raw: ?*anyopaque) callconv(.winapi) DWORD {
+                const ctx: *Worker = @ptrCast(@alignCast(raw.?));
+                ctx.run();
+                return 0;
+            }
+        };
+
+        const handle = Win32.CreateThread(
+            null,
+            stack_size,
+            Win32.entry,
+            @ptrCast(worker),
+            Win32.STACK_SIZE_PARAM_IS_A_RESERVATION,
+            null,
+        ) orelse return error.Win32CreateThreadFailed;
+        defer _ = Win32.CloseHandle(handle);
+
+        if (Win32.WaitForSingleObject(handle, Win32.INFINITE) != Win32.WAIT_OBJECT_0) {
+            return error.Win32WaitFailed;
+        }
+    } else {
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_size }, Worker.run, .{worker});
+        thread.join();
+    }
+}
+
+test "A11ySnapshot.initInPlace works on a bounded 64KB stack thread" {
+    const stack_budget: usize = 64 * 1024;
+    try std.testing.expect(@sizeOf(A11ySnapshot) > stack_budget);
+
+    const alloc = std.testing.allocator;
+    const arena = try alloc.create(layout.LayoutArena);
+    defer alloc.destroy(arena);
+    arena.initInPlace();
+    _ = try arena.upsertNode(1, layout.ROOT_PARENT_ID, .{ .role = .button, .focusable = true, .width = 100, .height = 40 }, "OK");
+    arena.computeLayout(320, 240);
+
+    const Worker = struct {
+        arena: *const layout.LayoutArena,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runInner(self: *@This()) !void {
+            const snap = try std.testing.allocator.create(A11ySnapshot);
+            defer std.testing.allocator.destroy(snap);
+            snap.initInPlace();
+            try std.testing.expectEqual(@as(u32, 0), snap.count);
+            snap.capture(self.arena);
+            try std.testing.expectEqual(@as(u32, 1), snap.count);
+            const node = snap.findById(1) orelse return error.MissingA11yNode;
+            try std.testing.expectEqualStrings("OK", node.labelSlice());
+        }
+    };
+
+    var worker: Worker = .{ .arena = arena };
+    try runWorkerOnBoundedStack(Worker, &worker, stack_budget);
+    if (worker.err) |e| return e;
 }
