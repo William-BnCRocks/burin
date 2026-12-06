@@ -145,13 +145,27 @@ pub fn radioGroup(
     row_gap: f32,
     base_node_id: u32,
 ) ![4]f32 {
+    return radioGroupImpl(ui, x, y, labels, contract, false, px_height, row_gap, base_node_id);
+}
+
+fn radioGroupImpl(
+    ui: *burin.kit.DrawBuilder,
+    x: f32,
+    y: f32,
+    labels: []const []const u8,
+    contract: *const burin.contracts.TabsContract,
+    disabled: bool,
+    px_height: u16,
+    row_gap: f32,
+    base_node_id: u32,
+) ![4]f32 {
     const outer_d: f32 = @max(16.0, @as(f32, @floatFromInt(px_height)) + 2.0);
     const outer_r = outer_d * 0.5;
     const label_gap: f32 = 8.0;
     const row_h = @max(outer_d, @as(f32, @floatFromInt(px_height)) + 4.0);
     const style = burin.atlas.TextStyle{
         .px_height = px_height,
-        .color = ui.tokens.text_primary,
+        .color = if (disabled) ui.tokens.text_muted else ui.tokens.text_primary,
     };
 
     const count = @min(labels.len, contract.count);
@@ -160,13 +174,13 @@ pub fn radioGroup(
     for (labels[0..count], 0..) |lbl, idx| {
         const nid = base_node_id + @as(u32, @intCast(idx));
         const selected = idx == contract.active_idx;
-        const focused = contract.focused_idx != null and contract.focused_idx.? == idx;
-        const hovered = contract.hovered_idx != null and contract.hovered_idx.? == idx;
+        const focused = !disabled and contract.focused_idx != null and contract.focused_idx.? == idx;
+        const hovered = !disabled and contract.hovered_idx != null and contract.hovered_idx.? == idx;
         const tw = ui.atlas.measureTextStyled(lbl, style);
         const rw = @ceil(outer_d + label_gap + tw);
         if (rw > max_w) max_w = rw;
 
-        ui.registerCursor(x, cur_y, rw, row_h, .pointer);
+        ui.registerCursor(x, cur_y, rw, row_h, if (disabled) .not_allowed else .pointer);
         // Transparent full-row hit surface so clicking the gap or radio label hits `nid`.
         try ui.rectId(x, cur_y, rw, row_h, .{ 0, 0, 0, 0 }, .{ 0, 0, 0, 0 }, 0.0, 0.0, nid);
 
@@ -175,16 +189,19 @@ pub fn radioGroup(
             try ui.focusRing(x, cy, outer_d, outer_d, outer_r, ui.tokens.accent);
         }
 
-        const ring_fill: burin.theme.Color = if (hovered)
+        const base_ring = ui.tokens.surface_elevated;
+        const ring_fill: burin.theme.Color = if (disabled)
+            .{ base_ring[0] * 0.5, base_ring[1] * 0.5, base_ring[2] * 0.5, 0.55 }
+        else if (hovered)
             .{
-                @min(1.0, ui.tokens.surface_elevated[0] + 0.05),
-                @min(1.0, ui.tokens.surface_elevated[1] + 0.05),
-                @min(1.0, ui.tokens.surface_elevated[2] + 0.05),
-                ui.tokens.surface_elevated[3],
+                @min(1.0, base_ring[0] + 0.05),
+                @min(1.0, base_ring[1] + 0.05),
+                @min(1.0, base_ring[2] + 0.05),
+                base_ring[3],
             }
         else
-            ui.tokens.surface_elevated;
-        const ring_border = if (selected) ui.tokens.accent else ui.tokens.border;
+            base_ring;
+        const ring_border = if (!disabled and selected) ui.tokens.accent else ui.tokens.border;
 
         try ui.rectId(x, cy, outer_d, outer_d, ring_fill, ring_border, if (selected) 2.0 else 1.5, outer_r, nid);
 
@@ -193,7 +210,8 @@ pub fn radioGroup(
             const dot_r = dot_d * 0.5;
             const dx = x + (outer_d - dot_d) * 0.5;
             const dy = cy + (outer_d - dot_d) * 0.5;
-            try ui.rectId(dx, dy, dot_d, dot_d, ui.tokens.accent, .{ 0, 0, 0, 0 }, 0.0, dot_r, nid);
+            const dot_color: burin.theme.Color = if (disabled) ui.tokens.text_muted else ui.tokens.accent;
+            try ui.rectId(dx, dy, dot_d, dot_d, dot_color, .{ 0, 0, 0, 0 }, 0.0, dot_r, nid);
         }
 
         const ty = cur_y + (row_h - @as(f32, @floatFromInt(px_height))) * 0.5;
@@ -206,6 +224,52 @@ pub fn radioGroup(
     return .{ x, y, max_w, total_h };
 }
 
+/// Thin styled checkbox layered directly over a headless `burin.contracts.ToggleContract`.
+pub fn checkboxContract(
+    ui: *burin.kit.DrawBuilder,
+    x: f32,
+    y: f32,
+    label: []const u8,
+    contract: *const burin.contracts.ToggleContract,
+    px_height: u16,
+    node_id: u32,
+) ![4]f32 {
+    return checkbox(ui, x, y, label, contract.checked, px_height, contract.state, node_id);
+}
+
+/// Thin styled toggle switch layered directly over a headless `burin.contracts.ToggleContract`.
+pub fn toggleSwitchContract(
+    ui: *burin.kit.DrawBuilder,
+    x: f32,
+    y: f32,
+    label: []const u8,
+    contract: *const burin.contracts.ToggleContract,
+    px_height: u16,
+    node_id: u32,
+) ![4]f32 {
+    return toggleSwitch(ui, x, y, label, contract.checked, px_height, contract.state, node_id);
+}
+
+/// Thin styled vertical radio group layered directly over a headless `burin.contracts.RadioGroupContract`.
+pub fn radioGroupContract(
+    ui: *burin.kit.DrawBuilder,
+    x: f32,
+    y: f32,
+    labels: []const []const u8,
+    contract: *const burin.contracts.RadioGroupContract,
+    px_height: u16,
+    row_gap: f32,
+    base_node_id: u32,
+) ![4]f32 {
+    const as_tabs: burin.contracts.TabsContract = .{
+        .count = contract.count,
+        .active_idx = contract.selected_idx,
+        .focused_idx = if (contract.disabled) null else contract.focused_idx,
+        .hovered_idx = if (contract.disabled) null else contract.hovered_idx,
+    };
+    return radioGroupImpl(ui, x, y, labels, &as_tabs, contract.disabled, px_height, row_gap, base_node_id);
+}
+
 test "blueprint toggles pass ui_verifier, hit-testing, and TabsContract transitions" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
@@ -216,10 +280,14 @@ test "blueprint toggles pass ui_verifier, hit-testing, and TabsContract transiti
     const dark = burin.theme.resolve(true);
     var ui = burin.kit.DrawBuilder.init(&buf, dark, ga);
 
-    const cb_box = try checkbox(&ui, 16, 16, "Enable hardware acceleration", true, 14, .{ .focused = true }, 400);
+    var cb_contract = burin.contracts.ToggleContract.init(true, false);
+    cb_contract.state.focused = true;
+    const cb_box = try checkboxContract(&ui, 16, 16, "Enable hardware acceleration", &cb_contract, 14, 400);
     try std.testing.expect(cb_box[2] > 40.0);
 
-    const sw_box = try toggleSwitch(&ui, 16, 52, "Live reload", true, 14, .{ .hovered = true }, 401);
+    var sw_contract = burin.contracts.ToggleContract.init(true, false);
+    sw_contract.state.hovered = true;
+    const sw_box = try toggleSwitchContract(&ui, 16, 52, "Live reload", &sw_contract, 14, 401);
     try std.testing.expect(sw_box[2] > 60.0);
 
     var radio = burin.contracts.TabsContract.init(3, 1);
@@ -247,4 +315,13 @@ test "blueprint toggles pass ui_verifier, hit-testing, and TabsContract transiti
     const rg2 = try radioGroup(&ui2, 16, 16, &opts, &short_contract, 14, 8.0, 420);
     try std.testing.expect(rg2[3] < rg_box[3]);
     try std.testing.expectEqual(@as(?u32, null), burin.hit_test.hitTestWidgetId(ui2.slice(), 24.0, rg2[1] + rg2[3] + 10.0));
+
+    // RadioGroupContract enabled and disabled painter parity
+    var rg_contract = burin.contracts.RadioGroupContract.init(3, 1);
+    rg_contract.setDisabled(true);
+    var buf3: [128]burin.instance.Instance = @splat(.{});
+    var ui3 = burin.kit.DrawBuilder.init(&buf3, dark, ga);
+    const rg3 = try radioGroupContract(&ui3, 16, 16, &opts, &rg_contract, 14, 8.0, 430);
+    try std.testing.expect(rg3[3] > 60.0);
+    try std.testing.expectEqual(burin.kit.CursorKind.not_allowed, ui3.resolveCursor(24.0, 24.0));
 }
