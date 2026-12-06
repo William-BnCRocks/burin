@@ -258,8 +258,7 @@ static int burin_ios_session_init_in_place(
     const BurinMobileCallbacks *cb
 ) {
     if (!s) return -1;
-    if (cfg && (cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN ||
-                cfg->render_mode > (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED)) {
+    if (cfg && cfg->orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
         return -1;
     }
     uint32_t req_w = (cfg && cfg->width) ? cfg->width : 393U;
@@ -342,6 +341,9 @@ static int burin_ios_session_init_in_place(
     next.fb_w          = pw;
     next.fb_h          = ph;
     next.gpu_instanced = (next.cfg.render_mode == (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED) ? 1U : 0U;
+    next.cfg.render_mode = next.gpu_instanced
+        ? (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED
+        : (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
     if (!next.gpu_instanced) {
         next.rgba_cap = needed_bytes;
         next.rgba     = (uint8_t *)calloc(1U, next.rgba_cap);
@@ -494,14 +496,14 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
             &instances,
             &instance_count
         );
-        if (cpu_fb && instances && instance_count > 0) {
+        if (!s->gpu_instanced && s->rgba && s->fb_w > 0U && s->fb_h > 0U && instances && instance_count > 0) {
             (void)burin_rasterize_instances_bgra_premul(
                 instances,
                 instance_count,
                 s->atlas,
-                cpu_fb,
-                fb_w,
-                fb_h,
+                s->rgba,
+                s->fb_w,
+                s->fb_h,
                 s->rt.scale_factor,
                 0.067f, 0.075f, 0.090f, 1.0f
             );
@@ -653,7 +655,7 @@ void burin_ios_session_set_safe_area_insets(
         if (burin_ios_validate_framebuffer_budget(
                 s->rt.width, s->rt.height, scale_factor, &pw, &ph, &needed) == 0) {
             int buf_ok = 1;
-            if (needed > s->rgba_cap) {
+            if (!s->gpu_instanced && needed > s->rgba_cap) {
                 uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
                 if (next_buf) {
                     s->rgba     = next_buf;
@@ -884,19 +886,23 @@ int burin_ios_session_set_gpu_mode(BurinIOSSession *s, uint8_t enabled) {
         s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
         return 0;
     }
-    if (!s->rgba) {
+    {
         uint32_t pw = 0, ph = 0;
         size_t   needed = 0;
         if (burin_ios_validate_framebuffer_budget(
                 s->rt.width, s->rt.height, s->rt.scale_factor, &pw, &ph, &needed) != 0) {
             return -1;
         }
-        uint8_t *buf = (uint8_t *)calloc(1U, needed);
-        if (!buf) return -2;
-        s->rgba     = buf;
-        s->rgba_cap = needed;
-        s->fb_w     = pw;
-        s->fb_h     = ph;
+        if (!s->rgba || s->rgba_cap < needed) {
+            uint8_t *buf = s->rgba
+                ? (uint8_t *)realloc(s->rgba, needed)
+                : (uint8_t *)calloc(1U, needed);
+            if (!buf) return -2;
+            s->rgba     = buf;
+            s->rgba_cap = needed;
+        }
+        s->fb_w = pw;
+        s->fb_h = ph;
     }
     s->gpu_instanced   = 0U;
     s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
@@ -1242,10 +1248,10 @@ typedef struct {
     uint32_t _instanceBufCaps[3];
     id<MTLBuffer> _emptyCurveBuf;
     id<MTLBuffer> _emptyBandBuf;
-    id<MTLTexture> _atlasTex;
-    uint32_t _atlasTexW;
-    uint32_t _atlasTexH;
-    uint32_t _uploadedAtlasGen;
+    id<MTLTexture> _atlasTex[3];
+    uint32_t _atlasTexW[3];
+    uint32_t _atlasTexH[3];
+    uint32_t _uploadedAtlasGen[3];
     id<MTLTexture> _imageTex;
     id<MTLSamplerState> _sampler;
     id<MTLTexture> _uploadTextures[3];
@@ -1261,6 +1267,7 @@ typedef struct {
     uint32_t _lastFailedH;
     float _lastFailedScale;
 }
+@property (nonatomic, assign) BOOL preferGpuInstanced;
 @property (nonatomic, assign) CFTimeInterval lastFrameTime;
 @property (nonatomic, assign) uintptr_t primaryTouchPtr;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
@@ -1304,7 +1311,7 @@ typedef struct {
     if (g_ios_has_default_cb) {
         cfg.user_data = g_ios_default_user_data;
     }
-    if (_gpuPipeline) {
+    if (_preferGpuInstanced && _gpuPipeline) {
         cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
     }
     const BurinMobileCallbacks *cb_ptr = g_ios_has_default_cb ? &g_ios_default_cb : NULL;
@@ -1392,7 +1399,7 @@ typedef struct {
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
     _sampler = [device newSamplerStateWithDescriptor:sd];
-    _uploadedAtlasGen = 0U;
+    for (uint32_t i = 0; i < 3U; ++i) { _uploadedAtlasGen[i] = 0U; }
 }
 
 - (instancetype)initWithFrame:(CGRect)frameRect device:(id<MTLDevice>)device {
@@ -1929,6 +1936,10 @@ typedef struct {
     if (dt > 0.1) dt = 0.1;
     self.lastFrameTime = now;
 
+    if (!_gpuPipeline && burin_ios_session_is_gpu_mode(s)) {
+        if (burin_ios_session_set_gpu_mode(s, 0U) != 0) return;
+    }
+
     if (burin_ios_session_step_frame(s, (uint64_t)(dt * 1e9)) < 0) return;
 
     if (_gpuPipeline && burin_ios_session_is_gpu_mode(s) && self.commandQueue && self.device) {
@@ -1945,27 +1956,28 @@ typedef struct {
         uint32_t aw = 0U, ah = 0U, agen = 0U;
         const uint8_t *atlasPx = burin_atlas_pixels_r8(burin_ios_session_atlas(s), &aw, &ah, &agen);
         if (atlasPx && aw > 0U && ah > 0U) {
-            if (!_atlasTex || _atlasTexW != aw || _atlasTexH != ah) {
+            if (!_atlasTex[ringSlot] || _atlasTexW[ringSlot] != aw || _atlasTexH[ringSlot] != ah) {
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                               width:aw
                                                                                              height:ah
                                                                                           mipmapped:NO];
                 td.usage = MTLTextureUsageShaderRead;
-                _atlasTex = [self.device newTextureWithDescriptor:td];
-                _atlasTexW = aw;
-                _atlasTexH = ah;
-                _uploadedAtlasGen = 0U;
+                _atlasTex[ringSlot] = [self.device newTextureWithDescriptor:td];
+                _atlasTexW[ringSlot] = aw;
+                _atlasTexH[ringSlot] = ah;
+                _uploadedAtlasGen[ringSlot] = 0U;
             }
-            if (_atlasTex && agen != _uploadedAtlasGen) {
-                [_atlasTex replaceRegion:MTLRegionMake2D(0, 0, aw, ah)
-                             mipmapLevel:0
-                               withBytes:atlasPx
-                             bytesPerRow:(NSUInteger)aw];
-                _uploadedAtlasGen = agen;
+            if (_atlasTex[ringSlot] && agen != _uploadedAtlasGen[ringSlot]) {
+                [_atlasTex[ringSlot] replaceRegion:MTLRegionMake2D(0, 0, aw, ah)
+                                       mipmapLevel:0
+                                         withBytes:atlasPx
+                                       bytesPerRow:(NSUInteger)aw];
+                _uploadedAtlasGen[ringSlot] = agen;
             }
         }
 
         uint32_t instCount = 0U;
+        uint32_t drawCount = 0U;
         const BurinInstance *insts = burin_ios_session_instances(s, &instCount);
         if (instCount > BURIN_IOS_MAX_INSTANCES) instCount = BURIN_IOS_MAX_INSTANCES;
         if (instCount > 0U && insts) {
@@ -1976,9 +1988,14 @@ typedef struct {
                 _instanceBufCaps[ringSlot] = _instanceBufs[ringSlot] ? nextCap : 0U;
             }
             if (_instanceBufs[ringSlot] && _instanceBufs[ringSlot].contents) {
-                memcpy(_instanceBufs[ringSlot].contents, insts, (size_t)instCount * sizeof(BurinInstance));
-            } else {
-                instCount = 0U;
+                BurinInstance *dst = (BurinInstance *)_instanceBufs[ringSlot].contents;
+                for (uint32_t i = 0U; i < instCount; ++i) {
+                    uint32_t k = insts[i].kind;
+                    /* Filter out bezier_glyph (7, requires populated curve/band buffers) and unknown kinds (>8). */
+                    if (k <= 8U && k != 7U) {
+                        dst[drawCount++] = insts[i];
+                    }
+                }
             }
         }
 
@@ -1990,10 +2007,13 @@ typedef struct {
         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.067, 0.075, 0.090, 1.0);
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-        if (enc && instCount > 0U && _instanceBufs[ringSlot] && _atlasTex && _imageTex && _sampler) {
+        if (enc && drawCount > 0U && _instanceBufs[ringSlot] && _atlasTex[ringSlot] && _imageTex && _sampler) {
             BurinIOSViewportUniform vp = {
                 .size = { (float)rt->width, (float)rt->height },
-                .atlas_size = { (float)(_atlasTexW ? _atlasTexW : 1024U), (float)(_atlasTexH ? _atlasTexH : 1024U) },
+                .atlas_size = {
+                    (float)(_atlasTexW[ringSlot] ? _atlasTexW[ringSlot] : 1024U),
+                    (float)(_atlasTexH[ringSlot] ? _atlasTexH[ringSlot] : 1024U)
+                },
             };
             [enc setRenderPipelineState:_gpuPipeline];
             [enc setVertexBytes:&vp length:sizeof(vp) atIndex:0];
@@ -2002,10 +2022,10 @@ typedef struct {
             [enc setFragmentBuffer:_instanceBufs[ringSlot] offset:0 atIndex:1];
             [enc setFragmentBuffer:_emptyCurveBuf offset:0 atIndex:2];
             [enc setFragmentBuffer:_emptyBandBuf offset:0 atIndex:3];
-            [enc setFragmentTexture:_atlasTex atIndex:0];
+            [enc setFragmentTexture:_atlasTex[ringSlot] atIndex:0];
             [enc setFragmentTexture:_imageTex atIndex:1];
             [enc setFragmentSamplerState:_sampler atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:instCount];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawCount];
         }
         if (enc) [enc endEncoding];
         if (sema) {

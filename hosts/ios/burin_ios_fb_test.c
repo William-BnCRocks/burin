@@ -174,10 +174,16 @@ int main(void) {
         BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL);
         BURIN_CHECK(gcap == 0U && gw == 0U && gh == 0U && gs->fb_w == 1170U && gs->fb_h == 2532U);
 
-        /* Resize in GPU mode also keeps CPU framebuffer at 0 bytes */
+        /* Resize and safe-area scale updates in GPU mode keep CPU framebuffer at 0 bytes */
         BURIN_CHECK(burin_ios_session_resize(gs, 430, 932, 3.0f, BURIN_ORIENTATION_PORTRAIT) == 0);
         BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL);
         BURIN_CHECK(gcap == 0U && gw == 0U && gh == 0U && gs->fb_w == 1290U && gs->fb_h == 2796U);
+        burin_ios_session_set_safe_area_insets(gs, 59.0f, 0.0f, 34.0f, 0.0f, BURIN_ORIENTATION_PORTRAIT, 2.0f);
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL && gcap == 0U);
+        BURIN_CHECK(gs->fb_w == 860U && gs->fb_h == 1864U);
+        burin_ios_session_set_safe_area_insets(gs, 59.0f, 0.0f, 34.0f, 0.0f, BURIN_ORIENTATION_PORTRAIT, 3.0f);
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL && gcap == 0U);
+        BURIN_CHECK(gs->fb_w == 1290U && gs->fb_h == 2796U);
 
         /* Stepping frame passes NULL CPU fb and retains GPU instance stream */
         BURIN_CHECK(burin_ios_session_step_frame(gs, 8333333ULL) == 2);
@@ -222,6 +228,19 @@ int main(void) {
         BURIN_CHECK(strstr((const char *)msrc, "fs_main") != NULL);
 
         burin_ios_session_destroy(gs);
+    }
+
+    /* Unzeroed/legacy render_mode defaults safely to CPU FB mode */
+    {
+        BurinMobileConfig legacy_cfg = {0};
+        legacy_cfg.width        = 390;
+        legacy_cfg.height       = 844;
+        legacy_cfg.scale_factor = 2.0f;
+        legacy_cfg.render_mode  = 99U;
+        BurinIOSSession *ls = burin_ios_session_create(&legacy_cfg, NULL);
+        BURIN_CHECK(ls != NULL);
+        BURIN_CHECK(burin_ios_session_is_gpu_mode(ls) == 0U);
+        burin_ios_session_destroy(ls);
     }
 
     printf("iOS framebuffer cap boundary tests PASSED\n");
