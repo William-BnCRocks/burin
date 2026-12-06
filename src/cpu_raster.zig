@@ -1306,27 +1306,28 @@ pub fn encodePng(fb: *const Framebuffer, out: []u8) error{BufferTooSmall}![]cons
     return out[0..pos];
 }
 
-/// Computes the exact byte size needed to encode `fb` as an uncompressed 24-bit RGB8 PNG (no alpha channel).
-pub fn pngRgb24BufferSize(width: u32, height: u32) usize {
-    const raw_scanlines: usize = @as(usize, height) * (@as(usize, width) * 3 + 1);
-    const block_count: usize = (raw_scanlines + 65534) / 65535;
-    const zlib_size: usize = 2 + raw_scanlines + block_count * 5 + 4;
-    return 8 + 25 + 12 + zlib_size + 12;
-}
-
-/// Encodes `fb` into a valid, uncompressed 24-bit sRGB PNG (IHDR color type 2, zero alpha channel)
-/// inside caller-provided `out` for App Store / Google Play store assets. Zero heap allocations.
-pub fn encodePngRgb24(fb: *const Framebuffer, out: []u8) error{ BufferTooSmall, InvalidFramebuffer }![]const u8 {
-    if (fb.width == 0 or fb.height == 0 or fb.width > MAX_FB_DIM or fb.height > MAX_FB_DIM) {
+/// Computes the exact byte size needed to encode `fb` as an uncompressed 24-bit sRGB PNG (no alpha channel),
+/// including the `sRGB` color-space chunk. Rejects zero or out-of-range dimensions without overflowing.
+pub fn pngRgb24BufferSize(width: u32, height: u32) error{InvalidFramebuffer}!usize {
+    if (width == 0 or height == 0 or width > MAX_FB_DIM or height > MAX_FB_DIM) {
         return error.InvalidFramebuffer;
     }
+    const row_rgb: u64 = @as(u64, width) * 3 + 1;
+    const raw_scanlines_u64: u64 = @as(u64, height) * row_rgb;
+    const block_count_u64: u64 = (raw_scanlines_u64 + 65534) / 65535;
+    const zlib_size_u64: u64 = 2 + raw_scanlines_u64 + block_count_u64 * 5 + 4;
+    if (zlib_size_u64 > 0x7FFF_FFFF) return error.InvalidFramebuffer;
+    // sig(8) + IHDR(25) + sRGB(13) + IDAT header/crc(12) + zlib_size + IEND(12)
+    const total_u64: u64 = 8 + 25 + 13 + 12 + zlib_size_u64 + 12;
+    return std.math.cast(usize, total_u64) orelse error.InvalidFramebuffer;
+}
+
+/// Encodes `fb` into a valid, uncompressed 24-bit sRGB PNG (IHDR color type 2 + `sRGB` chunk, zero alpha channel)
+/// inside caller-provided `out` for App Store / Google Play store assets. Zero heap allocations.
+pub fn encodePngRgb24(fb: *const Framebuffer, out: []u8) error{ BufferTooSmall, InvalidFramebuffer }![]const u8 {
+    const needed = try pngRgb24BufferSize(fb.width, fb.height);
     const px_bytes = @as(u64, fb.width) * @as(u64, fb.height) * 4;
     if (@as(u64, fb.pixels.len) < px_bytes) return error.InvalidFramebuffer;
-    const raw_len_u64 = @as(u64, fb.height) * (@as(u64, fb.width) * 3 + 1);
-    const block_count_u64 = (raw_len_u64 + 65534) / 65535;
-    const zlib_len_u64 = 2 + raw_len_u64 + block_count_u64 * 5 + 4;
-    if (zlib_len_u64 > 0x7FFF_FFFF) return error.InvalidFramebuffer;
-    const needed = pngRgb24BufferSize(fb.width, fb.height);
     if (out.len < needed) return error.BufferTooSmall;
 
     var pos: usize = 0;
@@ -1344,6 +1345,7 @@ pub fn encodePngRgb24(fb: *const Framebuffer, out: []u8) error{ BufferTooSmall, 
     ihdr[11] = 0;
     ihdr[12] = 0;
     pos = writeChunk(out, pos, "IHDR", &ihdr);
+    pos = writeChunk(out, pos, "sRGB", &.{0}); // perceptual rendering intent
 
     const row_rgb_stride: usize = @as(usize, fb.width) * 3;
     const row_rgba_stride: usize = @as(usize, fb.width) * 4;
@@ -1747,7 +1749,24 @@ test "encodePngRgb24 emits valid 24-bit sRGB PNG with color type 2 and zero alph
     try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, png[20..24], .big));
     try std.testing.expectEqual(@as(u8, 8), png[24]); // bit depth 8
     try std.testing.expectEqual(@as(u8, 2), png[25]); // color type 2 (24-bit RGB, no alpha)
+    // sRGB chunk starts at byte 33 (len=1, type="sRGB", data=0 perceptual, crc=4B -> ends at 46).
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, png[33..37], .big));
+    try std.testing.expectEqualSlices(u8, "sRGB", png[37..41]);
+    try std.testing.expectEqual(@as(u8, 0), png[41]);
+    // Decode stored IDAT block (starts at byte 46: 4B len, 4B "IDAT", 2B zlib hdr, 5B deflate stored hdr)
+    // and verify both scanlines byte-for-byte including filter byte and exact RGB channel order.
+    try std.testing.expectEqualSlices(u8, "IDAT", png[50..54]);
+    const block_len = std.mem.readInt(u16, png[57..59], .little);
+    const raw_scanlines = png[61 .. 61 + block_len];
+    const expected_scanlines = [_]u8{
+        0, 220, 40, 20, 10, 200, 30, 15, 25, 240, 255, 255, 255, // row 0: filter=0 + 4 RGB pixels
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // row 1: filter=0 + 4 zero pixels
+    };
+    try std.testing.expectEqualSlices(u8, &expected_scanlines, raw_scanlines);
+
     try std.testing.expectError(error.BufferTooSmall, encodePngRgb24(&fb, png_out[0 .. png.len - 1]));
+    try std.testing.expectError(error.InvalidFramebuffer, pngRgb24BufferSize(0xFFFF_FFFF, 0xFFFF_FFFF));
+    try std.testing.expectError(error.InvalidFramebuffer, pngRgb24BufferSize(0, 10));
     const empty_fb: Framebuffer = .{ .width = 0, .height = 2, .pixels = &pixels };
     try std.testing.expectError(error.InvalidFramebuffer, encodePngRgb24(&empty_fb, &png_out));
     const short_fb: Framebuffer = .{ .width = 4, .height = 2, .pixels = pixels[0..16] };
