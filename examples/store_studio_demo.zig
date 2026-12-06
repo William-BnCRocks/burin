@@ -62,13 +62,14 @@ fn buildLiveMobileScene(
 }
 
 fn verifyRgb24PngHeader(png: []const u8, expected_w: u32, expected_h: u32) !void {
-    if (png.len < 33) return error.InvalidPngHeader;
+    if (png.len < 46) return error.InvalidPngHeader;
     if (!std.mem.eql(u8, png[0..8], &.{ 137, 80, 78, 71, 13, 10, 26, 10 })) return error.InvalidPngSig;
     if (!std.mem.eql(u8, png[12..16], "IHDR")) return error.MissingIhdr;
     const w = std.mem.readInt(u32, png[16..20], .big);
     const h = std.mem.readInt(u32, png[20..24], .big);
     if (w != expected_w or h != expected_h) return error.UnexpectedPngDimensions;
     if (png[24] != 8 or png[25] != 2) return error.Expected24BitSrgbPng;
+    if (!std.mem.eql(u8, png[37..41], "sRGB") or png[41] != 0) return error.MissingSrgbChunk;
 }
 
 fn writeOptionalPng(io: std.Io, out_dir_opt: ?[]const u8, filename: []const u8, png: []const u8) !void {
@@ -107,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
     const bg_px = try alloc.alloc(u8, max_px_bytes);
     const ch_px = try alloc.alloc(u8, max_px_bytes);
     const vp_px = try alloc.alloc(u8, @as(usize, LIVE_W) * @as(usize, LIVE_H) * 4);
-    const png_buf = try alloc.alloc(u8, burin.cpu_raster.pngRgb24BufferSize(max_w, max_h));
+    const png_buf = try alloc.alloc(u8, try burin.cpu_raster.pngRgb24BufferSize(max_w, max_h));
     var chrome_insts: [1024]burin.instance.Instance = @splat(.{});
 
     var scratch: burin.store_studio.PosterScratch = .{
@@ -224,7 +225,7 @@ pub fn main(init: std.process.Init) !void {
         null,
         0.0,
     );
-    const bad_tab7_spec: burin.store_studio.PosterSpec = .{
+    var tab7_spec: burin.store_studio.PosterSpec = .{
         .profile = tab7_prof,
         .headline = "TABLET CHECK",
         .cta_label = "LOW CONTRAST",
@@ -232,13 +233,24 @@ pub fn main(init: std.process.Init) !void {
         .cta_text_color = .{ 0.90, 0.92, 0.95, 1.0 }, // deliberate contrast violation!
         .background = tab7_recipe,
         .qa_bg_color = .{ 0.05, 0.07, 0.14, 1.0 },
+        .fail_on_qa = false,
     };
     var tab7_fb = burin.cpu_raster.Framebuffer.init(tab7_prof.width, tab7_prof.height, out_px[0 .. @as(usize, tab7_prof.width) * @as(usize, tab7_prof.height) * 4]);
-    if (burin.store_studio.renderPoster(&bad_tab7_spec, live_source, atlas, &tab7_fb, &scratch)) |_| {
+    const bad_qa = try burin.store_studio.renderPoster(&tab7_spec, live_source, atlas, &tab7_fb, &scratch);
+    if (bad_qa.ok() or bad_qa.chrome_report.contrast_violations == 0) {
+        return error.ExpectedContrastViolation;
+    }
+    tab7_spec.fail_on_qa = true;
+    if (burin.store_studio.renderPoster(&tab7_spec, live_source, atlas, &tab7_fb, &scratch)) |_| {
         return error.ExpectedQaFalsificationFailure;
     } else |err| {
         if (err != error.PosterQaFailed) return err;
     }
+    // Control check: fixing ONLY CTA colors makes the exact same tablet layout pass QA.
+    tab7_spec.cta_fill_color = .{ 0.10, 0.36, 0.82, 1.0 };
+    tab7_spec.cta_text_color = .{ 0.98, 0.99, 1.0, 1.0 };
+    const good_tab7_qa = try burin.store_studio.renderPoster(&tab7_spec, live_source, atlas, &tab7_fb, &scratch);
+    if (!good_tab7_qa.ok()) return error.ExpectedTabletControlPass;
 
     const combined_hash = iphone_res.qa.framebuffer_hash ^
         std.math.rotl(u64, fg_res1.qa.framebuffer_hash, 13) ^

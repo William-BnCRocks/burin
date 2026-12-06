@@ -29,6 +29,13 @@ pub const PosterLayout = enum(u8) {
     landscape_split = 1,
 };
 
+pub const ViewportFit = enum(u8) {
+    /// Uniformly scales the source to completely fill the viewport without distorting aspect ratio, cropping excess edges.
+    cover = 0,
+    /// Uniformly scales the source to fit entirely inside the viewport without distorting aspect ratio, letterboxing over `frame_color`.
+    contain = 1,
+};
+
 /// Canonical App Store / Google Play output profile.
 pub const DeviceProfile = struct {
     name: []const u8,
@@ -167,6 +174,8 @@ pub const PosterSpec = struct {
     shadow_color: theme.Color = .{ 0.0, 0.0, 0.0, 0.52 },
     /// When true on portrait profiles, the framed device bleeds cleanly off the bottom edge.
     bottom_bleed: bool = true,
+    /// Aspect-ratio-preserving fit mode used when mapping the viewport source into the device screen rect.
+    viewport_fit: ViewportFit = .cover,
     /// Minimum WCAG 2.1 contrast ratio enforced on poster copy and CTA text.
     min_aa_ratio: f32 = 4.5,
     /// Optional explicit headline font height override (0 = auto-scaled from profile dimensions).
@@ -193,6 +202,8 @@ pub const PosterQaReport = struct {
 };
 
 /// Caller-provided scratch buffers for zero-allocation poster compositing.
+/// All pixel buffers (`out_fb.pixels`, `backdrop_pixels`, `chrome_pixels`, and for `.live_burin`,
+/// `viewport_pixels` and `viewport_blur_scratch`) must point to non-overlapping storage ranges.
 pub const PosterScratch = struct {
     /// Must hold at least `profile.width * profile.height * 4` bytes (Effect IR backdrop staging).
     backdrop_pixels: []u8,
@@ -267,7 +278,7 @@ fn sampleSourcePixel(
     crop_h: u32,
     u: f32,
     v: f32,
-) [3]u8 {
+) [4]f32 {
     const fx = std.math.clamp(u, 0.0, 1.0) * @as(f32, @floatFromInt(src_w - 1));
     const fy = @as(f32, @floatFromInt(crop_top)) + std.math.clamp(v, 0.0, 1.0) * @as(f32, @floatFromInt(crop_h - 1));
 
@@ -285,17 +296,39 @@ fn sampleSourcePixel(
     const o01 = (@as(usize, y1) * @as(usize, src_w) + @as(usize, x0)) * bpp;
     const o11 = (@as(usize, y1) * @as(usize, src_w) + @as(usize, x1)) * bpp;
 
-    var out: [3]u8 = undefined;
+    const inv255: f32 = 1.0 / 255.0;
+    if (bpp == 4) {
+        const a00 = @as(f32, @floatFromInt(src_pixels[o00 + 3])) * inv255;
+        const a10 = @as(f32, @floatFromInt(src_pixels[o10 + 3])) * inv255;
+        const a01 = @as(f32, @floatFromInt(src_pixels[o01 + 3])) * inv255;
+        const a11 = @as(f32, @floatFromInt(src_pixels[o11 + 3])) * inv255;
+        var out: [4]f32 = undefined;
+        var c: usize = 0;
+        while (c < 3) : (c += 1) {
+            const p00 = @as(f32, @floatFromInt(src_pixels[o00 + c])) * inv255 * a00;
+            const p10 = @as(f32, @floatFromInt(src_pixels[o10 + c])) * inv255 * a10;
+            const p01 = @as(f32, @floatFromInt(src_pixels[o01 + c])) * inv255 * a01;
+            const p11 = @as(f32, @floatFromInt(src_pixels[o11 + c])) * inv255 * a11;
+            const top = p00 + (p10 - p00) * tx;
+            const bot = p01 + (p11 - p01) * tx;
+            out[c] = std.math.clamp(top + (bot - top) * ty, 0.0, 1.0);
+        }
+        const top_a = a00 + (a10 - a00) * tx;
+        const bot_a = a01 + (a11 - a01) * tx;
+        out[3] = std.math.clamp(top_a + (bot_a - top_a) * ty, 0.0, 1.0);
+        return out;
+    }
+
+    var out: [4]f32 = .{ 0.0, 0.0, 0.0, 1.0 };
     var c: usize = 0;
     while (c < 3) : (c += 1) {
-        const c00: f32 = @floatFromInt(src_pixels[o00 + c]);
-        const c10: f32 = @floatFromInt(src_pixels[o10 + c]);
-        const c01: f32 = @floatFromInt(src_pixels[o01 + c]);
-        const c11: f32 = @floatFromInt(src_pixels[o11 + c]);
+        const c00 = @as(f32, @floatFromInt(src_pixels[o00 + c])) * inv255;
+        const c10 = @as(f32, @floatFromInt(src_pixels[o10 + c])) * inv255;
+        const c01 = @as(f32, @floatFromInt(src_pixels[o01 + c])) * inv255;
+        const c11 = @as(f32, @floatFromInt(src_pixels[o11 + c])) * inv255;
         const top = c00 + (c10 - c00) * tx;
         const bot = c01 + (c11 - c01) * tx;
-        const val = std.math.clamp(top + (bot - top) * ty, 0.0, 255.0);
-        out[c] = @intFromFloat(val + 0.5);
+        out[c] = std.math.clamp(top + (bot - top) * ty, 0.0, 1.0);
     }
     return out;
 }
@@ -305,6 +338,7 @@ fn blitRoundedViewport(
     dst_rect: [4]f32,
     corner_radius: f32,
     bottom_bleed: bool,
+    fit: ViewportFit,
     src_pixels: []const u8,
     src_w: u32,
     src_h: u32,
@@ -321,35 +355,105 @@ fn blitRoundedViewport(
     const y_max: u32 = @intFromFloat(std.math.clamp(@ceil(dst_rect[1] + dst_rect[3]), 0.0, dh_f));
     if (x_min >= x_max or y_min >= y_max) return;
 
-    const inv_w = 1.0 / @max(1.0, dst_rect[2]);
-    const inv_h = 1.0 / @max(1.0, dst_rect[3]);
+    const src_w_f: f32 = @floatFromInt(src_w);
+    const src_h_f: f32 = @floatFromInt(crop_h);
+    const rect_w_f = @max(1.0, dst_rect[2]);
+    const rect_h_f = @max(1.0, dst_rect[3]);
+    const scale: f32 = switch (fit) {
+        .cover => @max(rect_w_f / src_w_f, rect_h_f / src_h_f),
+        .contain => @min(rect_w_f / src_w_f, rect_h_f / src_h_f),
+    };
+    const mapped_w = @max(1.0, src_w_f * scale);
+    const mapped_h = @max(1.0, src_h_f * scale);
+    const off_x = (rect_w_f - mapped_w) * 0.5;
+    const off_y = (rect_h_f - mapped_h) * 0.5;
+    const inv_mapped_w = 1.0 / mapped_w;
+    const inv_mapped_h = 1.0 / mapped_h;
+    const inv255: f32 = 1.0 / 255.0;
 
     var py: u32 = y_min;
     while (py < y_max) : (py += 1) {
         const fy = @as(f32, @floatFromInt(py)) + 0.5;
-        const v = (fy - dst_rect[1]) * inv_h;
+        const v = (fy - dst_rect[1] - off_y) * inv_mapped_h;
+        if (fit == .contain and (v < 0.0 or v > 1.0)) continue;
         const row_off = @as(usize, py) * @as(usize, dst.width) * 4;
         var px: u32 = x_min;
         while (px < x_max) : (px += 1) {
             const fx = @as(f32, @floatFromInt(px)) + 0.5;
+            const u = (fx - dst_rect[0] - off_x) * inv_mapped_w;
+            if (fit == .contain and (u < 0.0 or u > 1.0)) continue;
             const d = roundedRectSdf(fx, fy, dst_rect, corner_radius, bottom_bleed);
             if (d >= 0.5) continue;
             const cov = std.math.clamp(0.5 - d, 0.0, 1.0);
-            const u = (fx - dst_rect[0]) * inv_w;
-            const rgb = sampleSourcePixel(src_pixels, src_w, bpp, crop_top, crop_h, u, v);
+            const premul = sampleSourcePixel(src_pixels, src_w, bpp, crop_top, crop_h, u, v);
+            const eff_a = std.math.clamp(premul[3] * cov, 0.0, 1.0);
+            if (eff_a <= 0.0) continue;
             const off = row_off + @as(usize, px) * 4;
-            if (cov >= 0.999) {
-                dst.pixels[off + 0] = rgb[0];
-                dst.pixels[off + 1] = rgb[1];
-                dst.pixels[off + 2] = rgb[2];
+            if (eff_a >= 0.999 and cov >= 0.999) {
+                dst.pixels[off + 0] = @intFromFloat(std.math.clamp(premul[0] * 255.0, 0.0, 255.0) + 0.5);
+                dst.pixels[off + 1] = @intFromFloat(std.math.clamp(premul[1] * 255.0, 0.0, 255.0) + 0.5);
+                dst.pixels[off + 2] = @intFromFloat(std.math.clamp(premul[2] * 255.0, 0.0, 255.0) + 0.5);
                 dst.pixels[off + 3] = 255;
             } else {
-                const a = cov;
-                const inv_a = 1.0 - a;
-                dst.pixels[off + 0] = @intFromFloat(std.math.clamp(@as(f32, @floatFromInt(rgb[0])) * a + @as(f32, @floatFromInt(dst.pixels[off + 0])) * inv_a, 0.0, 255.0) + 0.5);
-                dst.pixels[off + 1] = @intFromFloat(std.math.clamp(@as(f32, @floatFromInt(rgb[1])) * a + @as(f32, @floatFromInt(dst.pixels[off + 1])) * inv_a, 0.0, 255.0) + 0.5);
-                dst.pixels[off + 2] = @intFromFloat(std.math.clamp(@as(f32, @floatFromInt(rgb[2])) * a + @as(f32, @floatFromInt(dst.pixels[off + 2])) * inv_a, 0.0, 255.0) + 0.5);
+                const inv_a = 1.0 - eff_a;
+                const dr = @as(f32, @floatFromInt(dst.pixels[off + 0])) * inv255;
+                const dg = @as(f32, @floatFromInt(dst.pixels[off + 1])) * inv255;
+                const db = @as(f32, @floatFromInt(dst.pixels[off + 2])) * inv255;
+                dst.pixels[off + 0] = @intFromFloat(std.math.clamp((premul[0] * cov + dr * inv_a) * 255.0, 0.0, 255.0) + 0.5);
+                dst.pixels[off + 1] = @intFromFloat(std.math.clamp((premul[1] * cov + dg * inv_a) * 255.0, 0.0, 255.0) + 0.5);
+                dst.pixels[off + 2] = @intFromFloat(std.math.clamp((premul[2] * cov + db * inv_a) * 255.0, 0.0, 255.0) + 0.5);
                 dst.pixels[off + 3] = 255;
+            }
+        }
+    }
+}
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a0 = @intFromPtr(a.ptr);
+    const a1 = a0 +| a.len;
+    const b0 = @intFromPtr(b.ptr);
+    const b1 = b0 +| b.len;
+    return a0 < b1 and b0 < a1;
+}
+
+fn verifyRenderedCopyContrast(
+    chrome_slice: []const instance.Instance,
+    backdrop_fb: *const cpu_raster.Framebuffer,
+    qa_bg_color: theme.Color,
+    min_aa_ratio: f32,
+    chrome_rep: *ui_verifier.VerifyReport,
+) void {
+    const inv255: f32 = 1.0 / 255.0;
+    const max_x_f: f32 = @floatFromInt(backdrop_fb.width - 1);
+    const max_y_f: f32 = @floatFromInt(backdrop_fb.height - 1);
+    for (chrome_slice, 0..) |*inst, idx| {
+        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+        if (k != .glyph or inst.fill_rgba[3] <= 0.05) continue;
+        const r = if (inst.clipEnabled()) kit.intersectRects(inst.rect, inst.clip_rect) else inst.rect;
+        if (!std.math.isFinite(r[0]) or !std.math.isFinite(r[1]) or !std.math.isFinite(r[2]) or !std.math.isFinite(r[3])) continue;
+        if (r[2] <= 0.5 or r[3] <= 0.5) continue;
+        const gx = r[0] + r[2] * 0.5;
+        const gy = r[1] + r[3] * 0.5;
+        const px: u32 = @intFromFloat(std.math.clamp(@floor(gx), 0.0, max_x_f));
+        const py: u32 = @intFromFloat(std.math.clamp(@floor(gy), 0.0, max_y_f));
+        const off = (@as(usize, py) * @as(usize, backdrop_fb.width) + @as(usize, px)) * 4;
+        const rendered_bg: theme.Color = .{
+            @as(f32, @floatFromInt(backdrop_fb.pixels[off + 0])) * inv255,
+            @as(f32, @floatFromInt(backdrop_fb.pixels[off + 1])) * inv255,
+            @as(f32, @floatFromInt(backdrop_fb.pixels[off + 2])) * inv255,
+            1.0,
+        };
+        const eff_rendered_bg = ui_verifier.sampleCompositedBg(chrome_slice, idx, rendered_bg, gx, gy);
+        const rendered_ratio = ui_verifier.contrastRatio(inst.fill_rgba, eff_rendered_bg);
+        if (rendered_ratio < chrome_rep.min_contrast_ratio) {
+            chrome_rep.min_contrast_ratio = rendered_ratio;
+        }
+        if (rendered_ratio < min_aa_ratio) {
+            const eff_qa_bg = ui_verifier.sampleCompositedBg(chrome_slice, idx, qa_bg_color, gx, gy);
+            const qa_ratio = ui_verifier.contrastRatio(inst.fill_rgba, eff_qa_bg);
+            if (qa_ratio >= min_aa_ratio) {
+                chrome_rep.contrast_violations += 1;
             }
         }
     }
@@ -412,6 +516,13 @@ pub fn renderPoster(
     if (!std.math.isFinite(spec.min_aa_ratio) or spec.min_aa_ratio < 1.0 or spec.min_aa_ratio > 21.0) {
         return error.InvalidPosterSpec;
     }
+    const max_font_px: u16 = atlas_mod.ATLAS_H - atlas_mod.ATLAS_PADDING * 2;
+    if ((spec.headline_px != 0 and (spec.headline_px < 6 or spec.headline_px > max_font_px)) or
+        (spec.subheadline_px != 0 and (spec.subheadline_px < 6 or spec.subheadline_px > max_font_px)) or
+        (spec.cta_px != 0 and (spec.cta_px < 6 or spec.cta_px > max_font_px)))
+    {
+        return error.InvalidPosterSpec;
+    }
     const hf_check: f32 = @floatFromInt(spec.profile.height);
     if (!std.math.isFinite(spec.cta_y_offset_px) or @abs(spec.cta_y_offset_px) > hf_check) {
         return error.InvalidPosterSpec;
@@ -436,6 +547,16 @@ pub fn renderPoster(
         return error.BufferTooSmall;
     }
 
+    const out_slice = out_fb.pixels[0..need_bytes];
+    const bg_slice = scratch.backdrop_pixels[0..need_bytes];
+    const ch_slice = scratch.chrome_pixels[0..need_bytes];
+    if (slicesOverlap(out_slice, bg_slice) or
+        slicesOverlap(out_slice, ch_slice) or
+        slicesOverlap(bg_slice, ch_slice))
+    {
+        return error.InvalidPosterSpec;
+    }
+
     // Validate viewport source up front before rasterizing.
     switch (source) {
         .live_burin => |live| {
@@ -449,21 +570,43 @@ pub fn renderPoster(
             if (vp_bytes_u64 > std.math.maxInt(usize) or @as(u64, scratch.viewport_pixels.len) < vp_bytes_u64) {
                 return error.BufferTooSmall;
             }
+            const vp_bytes: usize = @intCast(vp_bytes_u64);
+            const vp_slice = scratch.viewport_pixels[0..vp_bytes];
+            if (slicesOverlap(vp_slice, out_slice) or
+                slicesOverlap(vp_slice, bg_slice) or
+                slicesOverlap(vp_slice, ch_slice))
+            {
+                return error.InvalidPosterSpec;
+            }
+            if (scratch.viewport_blur_scratch) |blur| {
+                if (@as(u64, blur.len) < vp_bytes_u64) return error.BufferTooSmall;
+                if (slicesOverlap(blur[0..vp_bytes], vp_slice)) return error.InvalidPosterSpec;
+            }
         },
         .raw_rgba => |raw| {
-            if (raw.width == 0 or raw.height == 0) return error.InvalidViewportSource;
+            if (raw.width == 0 or raw.height == 0 or
+                raw.width > cpu_raster.MAX_FB_DIM or raw.height > cpu_raster.MAX_FB_DIM)
+            {
+                return error.InvalidViewportSource;
+            }
             if (@as(u64, raw.crop_top_px) + @as(u64, raw.crop_bottom_px) >= @as(u64, raw.height)) {
                 return error.InvalidViewportSource;
             }
-            const need_u64: u64 = @as(u64, raw.width) * @as(u64, raw.height) * 4;
+            const px_count = std.math.mul(u64, raw.width, raw.height) catch return error.InvalidViewportSource;
+            const need_u64 = std.math.mul(u64, px_count, 4) catch return error.InvalidViewportSource;
             if (@as(u64, raw.pixels.len) < need_u64) return error.InvalidViewportSource;
         },
         .raw_rgb24 => |raw| {
-            if (raw.width == 0 or raw.height == 0) return error.InvalidViewportSource;
+            if (raw.width == 0 or raw.height == 0 or
+                raw.width > cpu_raster.MAX_FB_DIM or raw.height > cpu_raster.MAX_FB_DIM)
+            {
+                return error.InvalidViewportSource;
+            }
             if (@as(u64, raw.crop_top_px) + @as(u64, raw.crop_bottom_px) >= @as(u64, raw.height)) {
                 return error.InvalidViewportSource;
             }
-            const need_u64: u64 = @as(u64, raw.width) * @as(u64, raw.height) * 3;
+            const px_count = std.math.mul(u64, raw.width, raw.height) catch return error.InvalidViewportSource;
+            const need_u64 = std.math.mul(u64, px_count, 3) catch return error.InvalidViewportSource;
             if (@as(u64, raw.pixels.len) < need_u64) return error.InvalidViewportSource;
         },
     }
@@ -476,11 +619,12 @@ pub fn renderPoster(
     const safe_w = wf - sa[3] - sa[1];
     const safe_h = hf - sa[0] - sa[2];
 
-    // 1. Evaluate unified Effect IR backdrop into `out_fb`.
-    var bg_fb = cpu_raster.Framebuffer.init(spec.profile.width, spec.profile.height, scratch.backdrop_pixels[0..need_bytes]);
+    // 1. Evaluate unified Effect IR backdrop into a logical-sized view of `out_fb`.
+    var bg_fb = cpu_raster.Framebuffer.init(spec.profile.width, spec.profile.height, bg_slice);
+    var work_fb = cpu_raster.Framebuffer.init(spec.profile.width, spec.profile.height, out_slice);
     bg_fb.clear(spec.qa_bg_color);
-    out_fb.clear(spec.qa_bg_color);
-    effect_ir.evalRegion(&spec.background, &bg_fb, out_fb);
+    work_fb.clear(spec.qa_bg_color);
+    effect_ir.evalRegion(&spec.background, &bg_fb, &work_fb);
 
     // 2. Compute layout geometry for headline, subheadline, optional CTA, and framed device viewport.
     const head_px: u16 = if (spec.headline_px > 0)
@@ -507,6 +651,7 @@ pub fn renderPoster(
     const br_bottom: f32 = if (do_bleed) 0.0 else outer_r;
 
     var ui = kit.DrawBuilder.init(scratch.chrome_instances, theme.resolve(true), glyph_atlas);
+    const has_cta_text = std.mem.trim(u8, spec.cta_label, " \t\r\n").len > 0;
 
     if (spec.profile.layout == .portrait_hero) {
         const head_h: f32 = @as(f32, @floatFromInt(head_px)) * 1.4;
@@ -523,7 +668,7 @@ pub fn renderPoster(
         }
 
         const frame_w = safe_w * 0.88;
-        const frame_x = (wf - frame_w) * 0.5;
+        const frame_x = safe_x + (safe_w - frame_w) * 0.5;
         const frame_h = if (do_bleed)
             @max(32.0, hf - frame_top + bezel)
         else
@@ -561,6 +706,8 @@ pub fn renderPoster(
             const cta_w: f32 = @min(safe_w, @max(cta_h * 2.6, @as(f32, @floatFromInt(spec.cta_label.len)) * @as(f32, @floatFromInt(cta_px)) * 0.72 + cta_h));
             const cta_x = safe_x + (safe_w - cta_w) * 0.5;
             const cta_y = cursor_y + spec.cta_y_offset_px;
+            const cta_text_w = cta_w - cta_h * 0.8;
+            if (has_cta_text and cta_text_w <= 0.0) return error.InvalidPosterSpec;
             try ui.push(.{
                 .rect = .{ cta_x, cta_y, cta_w, cta_h },
                 .radii = .{ cta_h * 0.5, cta_h * 0.5, cta_h * 0.5, cta_h * 0.5 },
@@ -568,10 +715,11 @@ pub fn renderPoster(
                 .kind = @backingInt(instance.Kind.rect),
                 .node_id = 3,
             });
+            const cta_glyphs_before = ui.len;
             try ui.textBox(
                 cta_x + cta_h * 0.4,
                 cta_y + (cta_h - @as(f32, @floatFromInt(cta_px))) * 0.5,
-                @max(0.0, cta_w - cta_h * 0.8),
+                @max(0.0, cta_text_w),
                 @as(f32, @floatFromInt(cta_px)) * 1.3,
                 spec.cta_label,
                 cta_px,
@@ -579,6 +727,7 @@ pub fn renderPoster(
                 .clip,
                 0.0,
             );
+            if (has_cta_text and ui.len == cta_glyphs_before) return error.InvalidPosterSpec;
         }
     } else {
         // Landscape split: copy column on left (54%), framed device viewport on right (42%).
@@ -625,6 +774,8 @@ pub fn renderPoster(
             const cta_h: f32 = @as(f32, @floatFromInt(cta_px)) * 2.1;
             const cta_w: f32 = @min(copy_w, @max(cta_h * 2.4, @as(f32, @floatFromInt(spec.cta_label.len)) * @as(f32, @floatFromInt(cta_px)) * 0.72 + cta_h));
             const cta_y = cursor_y + spec.cta_y_offset_px;
+            const cta_text_w = cta_w - cta_h * 0.8;
+            if (has_cta_text and cta_text_w <= 0.0) return error.InvalidPosterSpec;
             try ui.push(.{
                 .rect = .{ safe_x, cta_y, cta_w, cta_h },
                 .radii = .{ cta_h * 0.5, cta_h * 0.5, cta_h * 0.5, cta_h * 0.5 },
@@ -632,10 +783,11 @@ pub fn renderPoster(
                 .kind = @backingInt(instance.Kind.rect),
                 .node_id = 3,
             });
+            const cta_glyphs_before = ui.len;
             try ui.textBox(
                 safe_x + cta_h * 0.4,
                 cta_y + (cta_h - @as(f32, @floatFromInt(cta_px))) * 0.5,
-                @max(0.0, cta_w - cta_h * 0.8),
+                @max(0.0, cta_text_w),
                 @as(f32, @floatFromInt(cta_px)) * 1.3,
                 spec.cta_label,
                 cta_px,
@@ -643,12 +795,13 @@ pub fn renderPoster(
                 .clip,
                 0.0,
             );
+            if (has_cta_text and ui.len == cta_glyphs_before) return error.InvalidPosterSpec;
         }
     }
 
-    // 3. Automated QA gate via `ui_verifier` + safe-area check on poster chrome (glyphs, CTA pill, and non-bleed bezel).
+    // 3. Automated QA gate via `ui_verifier` + rendered-backdrop contrast + safe-area + visible viewport check.
     const chrome_slice = ui.slice();
-    const chrome_rep = ui_verifier.verifyInstancesWithPolicy(
+    var chrome_rep = ui_verifier.verifyInstancesWithPolicy(
         chrome_slice,
         wf,
         hf,
@@ -661,7 +814,16 @@ pub fn renderPoster(
             .cursor_count = 0,
         },
     );
-    const sa_viols = checkChromeSafeArea(chrome_slice, wf, hf, sa, !do_bleed);
+    verifyRenderedCopyContrast(chrome_slice, &work_fb, spec.qa_bg_color, spec.min_aa_ratio, &chrome_rep);
+
+    var sa_viols = checkChromeSafeArea(chrome_slice, wf, hf, sa, !do_bleed);
+    const vis_x0 = @max(0.0, viewport_rect[0]);
+    const vis_y0 = @max(0.0, viewport_rect[1]);
+    const vis_x1 = @min(wf, viewport_rect[0] + viewport_rect[2]);
+    const vis_y1 = @min(hf, viewport_rect[1] + viewport_rect[3]);
+    if ((vis_x1 - vis_x0) < 8.0 or (vis_y1 - vis_y0) < 8.0) {
+        sa_viols += 1;
+    }
 
     var qa: PosterQaReport = .{
         .chrome_report = chrome_rep,
@@ -673,28 +835,30 @@ pub fn renderPoster(
     }
 
     // 4. Rasterize poster chrome onto transparent staging buffer and composite over Effect IR backdrop.
-    var chrome_fb = cpu_raster.Framebuffer.init(spec.profile.width, spec.profile.height, scratch.chrome_pixels[0..need_bytes]);
+    var chrome_fb = cpu_raster.Framebuffer.init(spec.profile.width, spec.profile.height, ch_slice);
     cpu_raster.rasterizeWithAtlas(&chrome_fb, chrome_slice, .{ 0.0, 0.0, 0.0, 0.0 }, glyph_atlas, null);
-    compositeOverRgba(out_fb, &chrome_fb);
+    compositeOverRgba(&work_fb, &chrome_fb);
 
     // 5. Render or blit the dual-source viewport into `viewport_rect` with rounded-rect AA clipping.
     switch (source) {
         .live_burin => |live| {
             const vp_bytes: usize = @as(usize, live.width) * @as(usize, live.height) * 4;
             var vp_fb = cpu_raster.Framebuffer.init(live.width, live.height, scratch.viewport_pixels[0..vp_bytes]);
+            const blur_opt: ?[]u8 = if (scratch.viewport_blur_scratch) |b| b[0..vp_bytes] else null;
             cpu_raster.rasterizeWithAtlases(
                 &vp_fb,
                 live.instances,
                 live.clear_color,
                 live.glyph_atlas,
                 live.image_atlas,
-                scratch.viewport_blur_scratch,
+                blur_opt,
             );
             blitRoundedViewport(
-                out_fb,
+                &work_fb,
                 viewport_rect,
                 spec.profile.corner_radius,
                 do_bleed,
+                spec.viewport_fit,
                 vp_fb.pixels,
                 live.width,
                 live.height,
@@ -705,10 +869,11 @@ pub fn renderPoster(
         },
         .raw_rgba => |raw| {
             blitRoundedViewport(
-                out_fb,
+                &work_fb,
                 viewport_rect,
                 spec.profile.corner_radius,
                 do_bleed,
+                spec.viewport_fit,
                 raw.pixels,
                 raw.width,
                 raw.height,
@@ -719,10 +884,11 @@ pub fn renderPoster(
         },
         .raw_rgb24 => |raw| {
             blitRoundedViewport(
-                out_fb,
+                &work_fb,
                 viewport_rect,
                 spec.profile.corner_radius,
                 do_bleed,
+                spec.viewport_fit,
                 raw.pixels,
                 raw.width,
                 raw.height,
@@ -733,12 +899,12 @@ pub fn renderPoster(
         },
     }
 
-    qa.framebuffer_hash = out_fb.hash64();
+    qa.framebuffer_hash = work_fb.hash64();
     return qa;
 }
 
 /// Renders a poster via `renderPoster` and immediately encodes a store-ready 24-bit sRGB PNG
-/// (zero alpha channel, exact profile dimensions) into `png_out` with zero intermediate files.
+/// (zero alpha channel, `sRGB` chunk, exact profile dimensions) into `png_out` with zero intermediate files.
 pub fn renderPosterRgb24(
     spec: *const PosterSpec,
     source: ViewportSource,
@@ -748,7 +914,9 @@ pub fn renderPosterRgb24(
     png_out: []u8,
 ) RenderError!struct { qa: PosterQaReport, png: []const u8 } {
     const qa = try renderPoster(spec, source, glyph_atlas, out_fb, scratch);
-    const png = try cpu_raster.encodePngRgb24(out_fb, png_out);
+    const need_bytes: usize = @as(usize, spec.profile.width) * @as(usize, spec.profile.height) * 4;
+    const enc_fb = cpu_raster.Framebuffer.init(spec.profile.width, spec.profile.height, out_fb.pixels[0..need_bytes]);
+    const png = try cpu_raster.encodePngRgb24(&enc_fb, png_out);
     return .{ .qa = qa, .png = png };
 }
 
@@ -810,7 +978,7 @@ test "store_studio renders live Burin viewport into portrait & landscape posters
     defer gpa.free(ch_px);
     const vp_px = try gpa.alloc(u8, 80 * 120 * 4);
     defer gpa.free(vp_px);
-    const png_buf = try gpa.alloc(u8, cpu_raster.pngRgb24BufferSize(profile.width, profile.height));
+    const png_buf = try gpa.alloc(u8, try cpu_raster.pngRgb24BufferSize(profile.width, profile.height));
     defer gpa.free(png_buf);
 
     var chrome_insts: [512]instance.Instance = @splat(.{});
@@ -912,12 +1080,19 @@ test "store_studio raw_rgba crops top/bottom safe areas and rejects clipped CTA 
     } }, ga, &fb, &scratch);
     try std.testing.expect(qa.ok());
 
-    // Sample center of rendered viewport: must be pure green (red status/home bars completely cropped!).
+    // Sample near top, center, and bottom of rendered viewport along horizontal centerline:
+    // all three must be pure green (both top and bottom red bars completely cropped!).
     const cx: u32 = @intFromFloat(qa.viewport_rect[0] + qa.viewport_rect[2] * 0.5);
-    const cy: u32 = @intFromFloat(qa.viewport_rect[1] + qa.viewport_rect[3] * 0.5);
-    const c_off = (@as(usize, cy) * 160 + @as(usize, cx)) * 4;
-    try std.testing.expectEqual(@as(u8, 0), out_px[c_off + 0]);
-    try std.testing.expect(out_px[c_off + 1] > 200);
+    const sample_ys = [_]u32{
+        @intFromFloat(qa.viewport_rect[1] + 2.0),
+        @intFromFloat(qa.viewport_rect[1] + qa.viewport_rect[3] * 0.5),
+        @intFromFloat(qa.viewport_rect[1] + qa.viewport_rect[3] - 3.0),
+    };
+    for (sample_ys) |sy| {
+        const s_off = (@as(usize, sy) * 160 + @as(usize, cx)) * 4;
+        try std.testing.expectEqual(@as(u8, 0), out_px[s_off + 0]);
+        try std.testing.expect(out_px[s_off + 1] > 200);
+    }
 
     // Falsification: push CTA down into bottom safe-area inset -> MUST fail with error.PosterQaFailed!
     var bad_spec = good_spec;
@@ -1001,4 +1176,171 @@ test "store_studio rejects u32 crop overflow, non-finite offsets/colors, and ove
         .width = 4,
         .height = 4,
     } }, ga, &fb, &scratch));
+}
+
+test "store_studio guards blur scratch, raw overflow, font bounds, aliasing, RGBA alpha, rendered contrast, bleed visibility, and aspect fit" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const prof: DeviceProfile = .{
+        .name = "guard-test",
+        .width = 160,
+        .height = 280,
+        .safe_area = .{ 12, 10, 10, 10 },
+        .corner_radius = 10,
+        .bezel_width = 4,
+        .layout = .portrait_hero,
+    };
+    const dark_recipe = try effect_ir.EffectRecipe.posterBackdrop(
+        .{ 0, 0, 160, 280 },
+        .{ 0.05, 0.08, 0.20, 1.0 },
+        .{ 0.05, 0.08, 0.20, 1.0 },
+        null,
+        0.0,
+    );
+    const white_recipe = try effect_ir.EffectRecipe.posterBackdrop(
+        .{ 0, 0, 160, 280 },
+        .{ 1.0, 1.0, 1.0, 1.0 },
+        .{ 1.0, 1.0, 1.0, 1.0 },
+        null,
+        0.0,
+    );
+
+    const px_len: usize = 160 * 280 * 4;
+    const out_px = try gpa.alloc(u8, px_len + 16); // deliberately oversized to verify logical slice handling
+    defer gpa.free(out_px);
+    @memset(out_px, 0xAB);
+    const bg_px = try gpa.alloc(u8, px_len);
+    defer gpa.free(bg_px);
+    const ch_px = try gpa.alloc(u8, px_len);
+    defer gpa.free(ch_px);
+    const vp_px = try gpa.alloc(u8, 32 * 32 * 4);
+    defer gpa.free(vp_px);
+    var chrome_insts: [512]instance.Instance = @splat(.{});
+    var fb: cpu_raster.Framebuffer = .{ .width = 160, .height = 280, .pixels = out_px };
+    var scratch: PosterScratch = .{
+        .backdrop_pixels = bg_px,
+        .chrome_pixels = ch_px,
+        .viewport_pixels = vp_px,
+        .chrome_instances = &chrome_insts,
+    };
+    const valid_spec: PosterSpec = .{
+        .profile = prof,
+        .headline = "HI",
+        .background = dark_recipe,
+    };
+
+    // 1. Undersized viewport_blur_scratch must return BufferTooSmall.
+    var tiny_blur: [1]u8 = .{0};
+    var bad_blur_scratch = scratch;
+    bad_blur_scratch.viewport_blur_scratch = &tiny_blur;
+    try std.testing.expectError(error.BufferTooSmall, renderPoster(&valid_spec, .{ .live_burin = .{
+        .instances = &.{},
+        .width = 32,
+        .height = 32,
+        .clear_color = .{ 0, 0, 0, 1 },
+    } }, ga, &fb, &bad_blur_scratch));
+
+    // 2. Raw viewport u64 overflow dimensions must return InvalidViewportSource (no panic/wrap).
+    var tiny_raw: [4]u8 = .{ 0, 0, 0, 255 };
+    try std.testing.expectError(error.InvalidViewportSource, renderPoster(&valid_spec, .{ .raw_rgba = .{
+        .pixels = &tiny_raw,
+        .width = 0x8000_0000,
+        .height = 0x8000_0000,
+    } }, ga, &fb, &scratch));
+
+    // 3. Unbounded font size overrides (< 6 or > ATLAS_H - 2*PADDING) must return InvalidPosterSpec.
+    var bad_font_small = valid_spec;
+    bad_font_small.headline_px = 1;
+    try std.testing.expectError(error.InvalidPosterSpec, renderPoster(&bad_font_small, .{ .raw_rgba = .{
+        .pixels = vp_px,
+        .width = 32,
+        .height = 32,
+    } }, ga, &fb, &scratch));
+    var bad_font_huge = valid_spec;
+    bad_font_huge.headline_px = 65535;
+    try std.testing.expectError(error.InvalidPosterSpec, renderPoster(&bad_font_huge, .{ .raw_rgba = .{
+        .pixels = vp_px,
+        .width = 32,
+        .height = 32,
+    } }, ga, &fb, &scratch));
+
+    // 4. Aliased scratch and output buffers must return InvalidPosterSpec.
+    var alias_scratch = scratch;
+    alias_scratch.backdrop_pixels = out_px[0..px_len];
+    try std.testing.expectError(error.InvalidPosterSpec, renderPoster(&valid_spec, .{ .raw_rgba = .{
+        .pixels = vp_px,
+        .width = 32,
+        .height = 32,
+    } }, ga, &fb, &alias_scratch));
+
+    // 5. Transparent RGBA viewport pixels must composite over backdrop/frame, NOT overwrite with opaque red!
+    var trans_red: [16 * 16 * 4]u8 = undefined;
+    var ti: usize = 0;
+    while (ti < trans_red.len) : (ti += 4) {
+        trans_red[ti..][0..4].* = .{ 255, 0, 0, 0 }; // alpha == 0
+    }
+    const qa_trans = try renderPoster(&valid_spec, .{ .raw_rgba = .{
+        .pixels = &trans_red,
+        .width = 16,
+        .height = 16,
+    } }, ga, &fb, &scratch);
+    try std.testing.expect(qa_trans.ok());
+    // Trailing excess bytes beyond logical framebuffer must remain untouched (0xAB).
+    try std.testing.expectEqual(@as(u8, 0xAB), out_px[px_len]);
+    const vcx: u32 = @intFromFloat(qa_trans.viewport_rect[0] + qa_trans.viewport_rect[2] * 0.5);
+    const vcy: u32 = @intFromFloat(qa_trans.viewport_rect[1] + qa_trans.viewport_rect[3] * 0.5);
+    const vc_off = (@as(usize, vcy) * 160 + @as(usize, vcx)) * 4;
+    // Frame color is dark slate (R ~ 36), definitely NOT 255 red!
+    try std.testing.expect(out_px[vc_off + 0] < 80);
+
+    // 6. White headline over solid white Effect IR backdrop MUST fail rendered-backdrop contrast QA even with dark qa_bg_color!
+    var white_bg_spec = valid_spec;
+    white_bg_spec.background = white_recipe;
+    white_bg_spec.qa_bg_color = .{ 0.05, 0.08, 0.20, 1.0 }; // misleading dark qa_bg_color
+    white_bg_spec.fail_on_qa = false;
+    const white_qa = try renderPoster(&white_bg_spec, .{ .raw_rgba = .{
+        .pixels = &trans_red,
+        .width = 16,
+        .height = 16,
+    } }, ga, &fb, &scratch);
+    try std.testing.expect(!white_qa.ok());
+    try std.testing.expect(white_qa.chrome_report.contrast_violations > 0);
+
+    // 7. Portrait bottom bleed with hidden off-canvas viewport MUST fail QA.
+    var hidden_vp_spec = valid_spec;
+    hidden_vp_spec.cta_label = "X";
+    hidden_vp_spec.cta_y_offset_px = 220.0;
+    try std.testing.expectError(error.PosterQaFailed, renderPoster(&hidden_vp_spec, .{ .raw_rgba = .{
+        .pixels = &trans_red,
+        .width = 16,
+        .height = 16,
+    } }, ga, &fb, &scratch));
+
+    // 8. Narrow landscape profile where CTA text width <= 0 must return InvalidPosterSpec rather than passing with an empty CTA.
+    const narrow_land: DeviceProfile = .{
+        .name = "narrow-land",
+        .width = 64,
+        .height = 200,
+        .safe_area = .{ 4, 4, 4, 4 },
+        .corner_radius = 4,
+        .bezel_width = 2,
+        .layout = .landscape_split,
+    };
+    const narrow_recipe = try effect_ir.EffectRecipe.posterBackdrop(.{ 0, 0, 64, 200 }, .{ 0.05, 0.06, 0.12, 1.0 }, .{ 0.05, 0.06, 0.12, 1.0 }, null, 0.0);
+    var narrow_fb = cpu_raster.Framebuffer.init(64, 200, out_px[0 .. 64 * 200 * 4]);
+    const narrow_spec: PosterSpec = .{
+        .profile = narrow_land,
+        .headline = "A",
+        .cta_label = "GO",
+        .cta_px = 24,
+        .background = narrow_recipe,
+    };
+    try std.testing.expectError(error.InvalidPosterSpec, renderPoster(&narrow_spec, .{ .raw_rgba = .{
+        .pixels = &trans_red,
+        .width = 16,
+        .height = 16,
+    } }, ga, &narrow_fb, &scratch));
 }
