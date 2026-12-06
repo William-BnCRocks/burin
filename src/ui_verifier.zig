@@ -9,6 +9,7 @@ const instance = @import("instance.zig");
 const theme = @import("theme.zig");
 const kit = @import("kit.zig");
 const atlas_mod = @import("atlas.zig");
+const image_atlas_mod = @import("image_atlas.zig");
 const cpu_raster = @import("cpu_raster.zig");
 
 pub const MAX_DIAGNOSTICS: usize = 32;
@@ -632,6 +633,7 @@ pub const MotionViolationKind = enum(u8) {
     runaway_oscillation = 2,
     teleport_discontinuity = 3,
     safe_area_violation = 4,
+    missing_tracked_node = 5,
 
     pub fn name(self: MotionViolationKind) []const u8 {
         return switch (self) {
@@ -640,6 +642,7 @@ pub const MotionViolationKind = enum(u8) {
             .runaway_oscillation => "runaway_oscillation",
             .teleport_discontinuity => "teleport_discontinuity",
             .safe_area_violation => "safe_area_violation",
+            .missing_tracked_node => "missing_tracked_node",
         };
     }
 };
@@ -654,7 +657,7 @@ pub const MotionAnomaly = struct {
 
 /// Kinematic, visual, and safe-area invariants evaluated across a multi-frame motion sequence.
 pub const MotionPolicy = struct {
-    /// Minimum WCAG 2.1 contrast ratio enforced on every frame.
+    /// Minimum WCAG 2.1 contrast ratio enforced on every frame (large glyphs >= 18px clamp to `@min(min_aa_ratio, 3.0)` per WCAG AA large-text rules).
     min_aa_ratio: f32 = 4.5,
     /// Per-frame density policy (default disables density gates unless configured by caller).
     density: DensityPolicy = .{
@@ -681,12 +684,13 @@ pub const MotionFrame = struct {
     instances: []const instance.Instance,
     /// Optional continuous scalar (e.g. scroll offset or spring value) tracked for settling, oscillation, and teleports.
     tracked_value: ?f32 = null,
-    /// Optional node ID whose `(rect[0], rect[1])` is tracked for teleport discontinuities and safe-area checks.
+    /// Optional node ID whose first matching instance position `(rect[0], rect[1])` is tracked for teleport discontinuities and safe-area checks.
+    /// Assign unique `node_id` values to tracked nodes; if non-zero and absent from `instances`, records a `missing_tracked_node` violation while retaining the last known position across gaps.
     tracked_node_id: u32 = 0,
     /// Whether the underlying spring/animation system still reports active motion on this frame.
     is_animating: bool = false,
-    /// Optional cursor region count forwarded into `MotionPolicy.density.cursor_count`.
-    cursor_count: u16 = 0,
+    /// Optional cursor region count overriding `MotionPolicy.density.cursor_count` for this frame (`null` inherits policy default; `0` explicitly overrides to zero).
+    cursor_count: ?u16 = null,
 };
 
 pub const MotionReport = struct {
@@ -696,6 +700,7 @@ pub const MotionReport = struct {
     frame_invariant_violations: u32 = 0,
     safe_area_violations: u32 = 0,
     teleport_violations: u32 = 0,
+    missing_tracked_node_violations: u32 = 0,
     oscillation_reversals: u32 = 0,
     max_step_delta: f32 = 0.0,
     non_settling: bool = false,
@@ -707,7 +712,7 @@ pub const MotionReport = struct {
     anomaly_count: u32 = 0,
 
     pub fn ok(self: *const MotionReport) bool {
-        return self.total_violations == 0 and !self.non_settling and !self.runaway_oscillation;
+        return self.frames_checked > 0 and self.total_violations == 0 and !self.non_settling and !self.runaway_oscillation;
     }
 
     pub fn anomalySlice(self: *const MotionReport) []const MotionAnomaly {
@@ -802,7 +807,7 @@ pub const MotionReport = struct {
         var cap_buf: [4]u32 = undefined;
         const caps = self.captureFrames(&cap_buf);
         try writer.print(
-            "{{\"ok\":{},\"frames_checked\":{d},\"failed_frames\":{d},\"total_violations\":{d},\"frame_invariant_violations\":{d},\"safe_area_violations\":{d},\"teleport_violations\":{d},\"oscillation_reversals\":{d},\"max_step_delta\":",
+            "{{\"ok\":{},\"frames_checked\":{d},\"failed_frames\":{d},\"total_violations\":{d},\"frame_invariant_violations\":{d},\"safe_area_violations\":{d},\"teleport_violations\":{d},\"missing_tracked_node_violations\":{d},\"oscillation_reversals\":{d},\"max_step_delta\":",
             .{
                 self.ok(),
                 self.frames_checked,
@@ -811,6 +816,7 @@ pub const MotionReport = struct {
                 self.frame_invariant_violations,
                 self.safe_area_violations,
                 self.teleport_violations,
+                self.missing_tracked_node_violations,
                 self.oscillation_reversals,
             },
         );
@@ -857,6 +863,55 @@ fn rectOutsideSafeArea(r: [4]f32, min_x: f32, min_y: f32, max_x: f32, max_y: f32
         r[0] + r[2] > max_x + 0.5 or r[1] + r[3] > max_y + 0.5;
 }
 
+fn instanceBounds(inst: *const instance.Instance, k: instance.Kind) [4]f32 {
+    const nan = std.math.nan(f32);
+    return switch (k) {
+        .segment => blk: {
+            const x0 = inst.rect[0];
+            const y0 = inst.rect[1];
+            const x1 = inst.rect[2];
+            const y1 = inst.rect[3];
+            if (!std.math.isFinite(x0) or !std.math.isFinite(y0) or !std.math.isFinite(x1) or !std.math.isFinite(y1) or !std.math.isFinite(inst.border_width)) {
+                break :blk .{ nan, nan, nan, nan };
+            }
+            const half_t = @max(0.0, inst.border_width * 0.5);
+            const lo_x = @min(x0, x1) - half_t;
+            const lo_y = @min(y0, y1) - half_t;
+            const hi_x = @max(x0, x1) + half_t;
+            const hi_y = @max(y0, y1) + half_t;
+            break :blk .{ lo_x, lo_y, hi_x - lo_x, hi_y - lo_y };
+        },
+        .arc => blk: {
+            const cx = inst.rect[0];
+            const cy = inst.rect[1];
+            const radius = inst.rect[2];
+            const thickness = inst.rect[3];
+            if (!std.math.isFinite(cx) or !std.math.isFinite(cy) or !std.math.isFinite(radius) or !std.math.isFinite(thickness)) {
+                break :blk .{ nan, nan, nan, nan };
+            }
+            const outer = @max(0.0, radius) + @max(0.0, thickness) * 0.5;
+            break :blk .{ cx - outer, cy - outer, outer * 2.0, outer * 2.0 };
+        },
+        .shard => blk: {
+            const x0 = inst.rect[0];
+            const y0 = inst.rect[1];
+            const x1 = inst.rect[2];
+            const y1 = inst.rect[3];
+            const x2 = inst.radii[0];
+            const y2 = inst.radii[1];
+            if (!std.math.isFinite(x0) or !std.math.isFinite(y0) or !std.math.isFinite(x1) or !std.math.isFinite(y1) or !std.math.isFinite(x2) or !std.math.isFinite(y2)) {
+                break :blk .{ nan, nan, nan, nan };
+            }
+            const lo_x = @min(@min(x0, x1), x2);
+            const lo_y = @min(@min(y0, y1), y2);
+            const hi_x = @max(@max(x0, x1), x2);
+            const hi_y = @max(@max(y0, y1), y2);
+            break :blk .{ lo_x, lo_y, hi_x - lo_x, hi_y - lo_y };
+        },
+        else => inst.rect,
+    };
+}
+
 fn countSafeAreaViolations(
     instances: []const instance.Instance,
     tracked_node_id: u32,
@@ -877,16 +932,19 @@ fn countSafeAreaViolations(
     if (max_x <= min_x or max_y <= min_y) return 1;
 
     var viols: u32 = 0;
-    for (instances) |*inst| {
+    for (instances, 0..) |*inst, idx| {
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         if (k == .glyph) {
+            if (inst.fill_rgba[3] <= 0.05) continue;
             const gbox = effectiveGlyphBox(inst) orelse continue;
+            if (isOccludedBetween(instances, idx, instances.len, gbox)) continue;
             if (rectOutsideSafeArea(gbox, min_x, min_y, max_x, max_y)) {
                 viols += 1;
             }
         } else if (tracked_node_id != 0 and inst.node_id == tracked_node_id) {
-            const r = if (inst.clipEnabled()) kit.intersectRects(inst.rect, inst.clip_rect) else inst.rect;
-            if (!std.math.isFinite(r[2]) or !std.math.isFinite(r[3]) or (r[2] > 0.5 and r[3] > 0.5)) {
+            const raw = instanceBounds(inst, k);
+            const r = if (inst.clipEnabled()) kit.intersectRects(raw, inst.clip_rect) else raw;
+            if (!std.math.isFinite(r[0]) or !std.math.isFinite(r[1]) or !std.math.isFinite(r[2]) or !std.math.isFinite(r[3]) or (r[2] > 0.5 and r[3] > 0.5)) {
                 if (rectOutsideSafeArea(r, min_x, min_y, max_x, max_y)) {
                     viols += 1;
                 }
@@ -907,8 +965,16 @@ pub fn verifyMotionSequence(
     clear_color: theme.Color,
     policy: MotionPolicy,
 ) !MotionReport {
-    assert(viewport_w > 0.0 and viewport_h > 0.0);
-    assert(policy.min_aa_ratio >= 1.0 and policy.min_aa_ratio <= 21.0);
+    if (frame_count == 0) return error.EmptyMotionSequence;
+    if (!std.math.isFinite(viewport_w) or !std.math.isFinite(viewport_h) or viewport_w <= 0.0 or viewport_h <= 0.0) {
+        return error.InvalidViewport;
+    }
+    if (!std.math.isFinite(policy.min_aa_ratio) or policy.min_aa_ratio < 1.0 or policy.min_aa_ratio > 21.0 or
+        !std.math.isFinite(policy.max_frame_delta_px) or policy.max_frame_delta_px < 0.0 or
+        !std.math.isFinite(policy.settle_epsilon) or policy.settle_epsilon < 0.0)
+    {
+        return error.InvalidMotionPolicy;
+    }
 
     var rep: MotionReport = .{};
     var prev_value: ?f32 = null;
@@ -923,7 +989,7 @@ pub fn verifyMotionSequence(
         var frame_step_delta: f32 = 0.0;
 
         var frame_density = policy.density;
-        if (frame.cursor_count > 0) frame_density.cursor_count = frame.cursor_count;
+        if (frame.cursor_count) |cc| frame_density.cursor_count = cc;
 
         const frame_rep = verifyInstancesWithPolicy(
             frame.instances,
@@ -1081,7 +1147,19 @@ pub fn verifyMotionSequence(
                     prev_node_id = frame.tracked_node_id;
                 }
             } else {
-                prev_node_pos = null;
+                rep.missing_tracked_node_violations += 1;
+                frame_viols += 1;
+                rep.recordAnomaly(.{
+                    .frame_index = frame_idx,
+                    .kind = .missing_tracked_node,
+                    .violations = 1,
+                    .measured = 0.0,
+                    .required = @floatFromInt(frame.tracked_node_id),
+                });
+                if (prev_node_id != frame.tracked_node_id) {
+                    prev_node_pos = null;
+                    prev_node_id = frame.tracked_node_id;
+                }
             }
         } else {
             prev_node_pos = null;
@@ -1126,6 +1204,7 @@ pub fn captureAnomalyPngs(
     fb: *cpu_raster.Framebuffer,
     clear_color: theme.Color,
     atlas_opt: ?*const atlas_mod.GlyphAtlas,
+    image_atlas_opt: ?*const image_atlas_mod.ImageAtlas,
     scratch: ?[]u8,
     png_buf: []u8,
     sink: anytype,
@@ -1134,7 +1213,7 @@ pub fn captureAnomalyPngs(
     const targets = report.captureFrames(&frame_buf);
     for (targets) |frame_idx| {
         const frame: MotionFrame = try ctx.renderFrame(frame_idx);
-        cpu_raster.rasterizeWithAtlas(fb, frame.instances, clear_color, atlas_opt, scratch);
+        cpu_raster.rasterizeWithAtlases(fb, frame.instances, clear_color, atlas_opt, image_atlas_opt, scratch);
         const png_bytes = try cpu_raster.encodePng(fb, png_buf);
         try sink.onFramePng(frame_idx, png_bytes);
     }
@@ -1374,7 +1453,7 @@ test "verifyMotionSequence passes clean 60-step spring settle and captures only 
         }
     };
     var sink: Sink = .{};
-    const captured = try captureAnomalyPngs(&bad_scene, &bad_rep, &fb, dark.bg, ga, null, png_buf, &sink);
+    const captured = try captureAnomalyPngs(&bad_scene, &bad_rep, &fb, dark.bg, ga, null, null, png_buf, &sink);
     try std.testing.expectEqual(@as(usize, 3), captured);
     try std.testing.expectEqualSlices(u32, &.{ 0, 12, 60 }, sink.frames[0..sink.count]);
 
@@ -1427,4 +1506,213 @@ test "verifyMotionSequence catches teleport discontinuities, runaway oscillation
     try std.testing.expect(rep.safe_area_violations > 0);
     try std.testing.expect(rep.runaway_oscillation);
     try std.testing.expect(rep.non_settling);
+}
+
+test "verifyMotionSequence validates empty sequences, viewport, and policy unconditionally" {
+    const dark = theme.resolve(true);
+    const EmptyScene = struct {
+        pub fn renderFrame(_: *@This(), _: u32) !MotionFrame {
+            return .{ .instances = &.{} };
+        }
+    };
+    var scene: EmptyScene = .{};
+
+    // Default-initialized MotionReport must not pass ok().
+    const blank_rep: MotionReport = .{};
+    try std.testing.expect(!blank_rep.ok());
+
+    try std.testing.expectError(error.EmptyMotionSequence, verifyMotionSequence(&scene, 0, 100, 100, dark.bg, .{}));
+    try std.testing.expectError(error.InvalidViewport, verifyMotionSequence(&scene, 2, 0, 100, dark.bg, .{}));
+    try std.testing.expectError(error.InvalidViewport, verifyMotionSequence(&scene, 2, std.math.nan(f32), 100, dark.bg, .{}));
+    try std.testing.expectError(error.InvalidMotionPolicy, verifyMotionSequence(&scene, 2, 100, 100, dark.bg, .{ .min_aa_ratio = 0.5 }));
+    try std.testing.expectError(error.InvalidMotionPolicy, verifyMotionSequence(&scene, 2, 100, 100, dark.bg, .{ .max_frame_delta_px = -1.0 }));
+    try std.testing.expectError(error.InvalidMotionPolicy, verifyMotionSequence(&scene, 2, 100, 100, dark.bg, .{ .settle_epsilon = std.math.nan(f32) }));
+}
+
+test "verifyMotionSequence catches node-only teleport, missing tracked node across gap, and final-frame step delta when is_animating=false" {
+    const dark = theme.resolve(true);
+    const NodeOnlyScene = struct {
+        buf: [1]instance.Instance = @splat(.{}),
+        pub fn renderFrame(self: *@This(), frame_idx: u32) !MotionFrame {
+            if (frame_idx == 1) {
+                // Missing tracked_node_id=9 on frame 1; prev_node_pos from frame 0 must be retained.
+                return .{ .instances = &.{}, .tracked_node_id = 9, .is_animating = false };
+            }
+            const x: f32 = switch (frame_idx) {
+                0 => 20.0,
+                2 => 90.0, // teleport jump across gap from frame 0 (dx = 70 > 20)
+                3 => 95.0, // final frame has is_animating=false but step delta=5.0 > settle_epsilon=0.5
+                else => 95.0,
+            };
+            self.buf[0] = .{
+                .rect = .{ x, 20.0, 24.0, 24.0 },
+                .fill_rgba = theme.DARK.accent,
+                .kind = @backingInt(instance.Kind.rect),
+                .node_id = 9,
+            };
+            return .{
+                .instances = self.buf[0..1],
+                .tracked_value = null,
+                .tracked_node_id = 9,
+                .is_animating = false,
+            };
+        }
+    };
+    var scene: NodeOnlyScene = .{};
+    const rep = try verifyMotionSequence(&scene, 4, 200, 140, dark.bg, .{
+        .max_frame_delta_px = 20.0,
+        .require_settled_final = true,
+        .settle_epsilon = 0.5,
+    });
+    try std.testing.expect(!rep.ok());
+    try std.testing.expectEqual(@as(u32, 1), rep.missing_tracked_node_violations);
+    try std.testing.expectEqual(@as(u32, 1), rep.teleport_violations);
+    try std.testing.expect(rep.non_settling);
+}
+
+test "verifyMotionSequence safe-area handles segment/arc/shard bounds, occluded/transparent glyphs, and cursor_count=0 override" {
+    const dark = theme.resolve(true);
+
+    // 1. Segment, arc, and shard strictly inside safe area [10, 10, 10, 10] of 200x140 pass.
+    //    Plus an occluded glyph and transparent glyph outside safe area must be ignored.
+    const CleanKindScene = struct {
+        buf: [6]instance.Instance = @splat(.{}),
+        pub fn renderFrame(self: *@This(), _: u32) !MotionFrame {
+            self.buf[0] = .{
+                .rect = .{ 30, 30, 80, 50 }, // segment endpoints inside [10..190, 10..130]
+                .fill_rgba = theme.DARK.accent,
+                .border_width = 4.0,
+                .kind = @backingInt(instance.Kind.segment),
+                .node_id = 11,
+            };
+            self.buf[1] = .{
+                .rect = .{ 120, 60, 12, 4 }, // arc cx=120, cy=60, r=12, t=4 -> [106..134, 46..74]
+                .fill_rgba = theme.DARK.accent,
+                .kind = @backingInt(instance.Kind.arc),
+                .node_id = 11,
+            };
+            self.buf[2] = .{
+                .rect = .{ 40, 80, 70, 90 }, // shard v0=(40,80), v1=(70,90), v2=(55,110)
+                .radii = .{ 55, 110, 0, 0 },
+                .fill_rgba = theme.DARK.accent,
+                .kind = @backingInt(instance.Kind.shard),
+                .node_id = 11,
+            };
+            // Transparent glyph in top safe-area inset -> ignored.
+            self.buf[3] = .{
+                .rect = .{ 2, 2, 10, 10 },
+                .fill_rgba = .{ 1, 1, 1, 0.02 },
+                .kind = @backingInt(instance.Kind.glyph),
+            };
+            // Glyph in left safe-area inset completely occluded by opaque modal rect above it -> ignored.
+            self.buf[4] = .{
+                .rect = .{ 2, 120, 10, 10 },
+                .fill_rgba = .{ 1, 1, 1, 1.0 },
+                .kind = @backingInt(instance.Kind.glyph),
+            };
+            self.buf[5] = .{
+                .rect = .{ 0, 0, 200, 140 },
+                .fill_rgba = .{ 0.08, 0.09, 0.12, 1.0 },
+                .kind = @backingInt(instance.Kind.rect),
+            };
+            return .{
+                .instances = self.buf[0..6],
+                .tracked_node_id = 11,
+                .is_animating = false,
+            };
+        }
+    };
+    var clean: CleanKindScene = .{};
+    const clean_rep = try verifyMotionSequence(&clean, 2, 200, 140, dark.bg, .{
+        .min_aa_ratio = 1.0,
+        .safe_area = .{ 10, 10, 10, 10 },
+    });
+    try std.testing.expectEqual(@as(u32, 0), clean_rep.safe_area_violations);
+    try std.testing.expect(clean_rep.ok());
+
+    // 2. Arc whose outer radius protrudes into top safe-area inset must fail, and cursor_count=0 overrides policy default.
+    const BadArcScene = struct {
+        buf: [1]instance.Instance = @splat(.{}),
+        pub fn renderFrame(self: *@This(), _: u32) !MotionFrame {
+            self.buf[0] = .{
+                .rect = .{ 60, 14, 10, 2 }, // top = 14 - 11 = 3 < safe_area top 10!
+                .fill_rgba = theme.DARK.accent,
+                .kind = @backingInt(instance.Kind.arc),
+                .node_id = 12,
+            };
+            return .{
+                .instances = self.buf[0..1],
+                .tracked_node_id = 12,
+                .is_animating = false,
+                .cursor_count = 0, // explicitly overrides policy.density.cursor_count=2
+            };
+        }
+    };
+    var bad_arc: BadArcScene = .{};
+    const bad_rep = try verifyMotionSequence(&bad_arc, 1, 200, 140, dark.bg, .{
+        .safe_area = .{ 10, 10, 10, 10 },
+        .density = .{ .min_glyphs = 0, .max_empty_area_ratio = 1.0, .min_cursor_regions = 1, .cursor_count = 2 },
+    });
+    try std.testing.expect(!bad_rep.ok());
+    try std.testing.expectEqual(@as(u32, 1), bad_rep.safe_area_violations);
+    try std.testing.expect(bad_rep.frame_invariant_violations >= 1);
+}
+
+test "captureAnomalyPngs forwards ImageAtlas into rasterizeWithAtlases" {
+    const gpa = std.testing.allocator;
+    const img_atlas = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(img_atlas);
+    img_atlas.reset();
+
+    // Upload a solid bright green 4x4 RGBA sprite.
+    var sprite_px: [64]u8 = @splat(0);
+    var p_idx: usize = 0;
+    while (p_idx < sprite_px.len) : (p_idx += 4) {
+        sprite_px[p_idx + 1] = 255;
+        sprite_px[p_idx + 3] = 255;
+    }
+    const region = try img_atlas.uploadRgba(4, 4, &sprite_px);
+
+    const ImgScene = struct {
+        buf: [1]instance.Instance = @splat(.{}),
+        uv: [4]f32,
+        pub fn renderFrame(self: *@This(), _: u32) !MotionFrame {
+            self.buf[0] = .{
+                .rect = .{ 4, 4, 8, 8 },
+                .radii = self.uv,
+                .fill_rgba = .{ 1, 1, 1, 1 },
+                .kind = @backingInt(instance.Kind.image),
+            };
+            return .{ .instances = self.buf[0..1], .is_animating = false };
+        }
+    };
+    var scene: ImgScene = .{ .uv = .{
+        @floatFromInt(region.x),
+        @floatFromInt(region.y),
+        @floatFromInt(region.x + region.w),
+        @floatFromInt(region.y + region.h),
+    } };
+    const rep = try verifyMotionSequence(&scene, 1, 16, 16, .{ 0, 0, 0, 1 }, .{});
+    try std.testing.expect(rep.ok());
+
+    var pixels: [16 * 16 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(16, 16, &pixels);
+    const png_buf = try gpa.alloc(u8, cpu_raster.pngBufferSize(16, 16));
+    defer gpa.free(png_buf);
+
+    const Sink = struct {
+        count: usize = 0,
+        pub fn onFramePng(self: *@This(), _: u32, png_bytes: []const u8) !void {
+            try std.testing.expect(png_bytes.len > 8);
+            self.count += 1;
+        }
+    };
+    var sink: Sink = .{};
+    const captured = try captureAnomalyPngs(&scene, &rep, &fb, .{ 0, 0, 0, 1 }, null, img_atlas, null, png_buf, &sink);
+    try std.testing.expectEqual(@as(usize, 1), captured);
+    // Center of the 8x8 image at (4,4) -> pixel (8,8) must be green (0, 255, 0, 255).
+    const center_off = (8 * 16 + 8) * 4;
+    try std.testing.expectEqual(@as(u8, 0), pixels[center_off + 0]);
+    try std.testing.expectEqual(@as(u8, 255), pixels[center_off + 1]);
+    try std.testing.expectEqual(@as(u8, 0), pixels[center_off + 2]);
 }
