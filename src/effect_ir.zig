@@ -175,7 +175,9 @@ pub const EffectRecipe = struct {
         return r;
     }
 
-    /// Recipe 3: Multi-stop vertical marketing poster backdrop with optional multiply tint and film grain.
+    /// Recipe 3: Opaque multi-stop vertical marketing poster backdrop with optional multiply tint and film grain.
+    /// Both `top_rgba` and `bottom_rgba` must be opaque (`alpha == 1.0`); non-opaque endpoints return
+    /// `error.InvalidEffectRecipe` instead of silently discarding alpha.
     /// Compiles identically to WGSL, Metal, WebGL2, and deterministic CPU evaluation.
     pub fn posterBackdrop(
         region: [4]f32,
@@ -185,6 +187,9 @@ pub const EffectRecipe = struct {
         grain_strength: f32,
     ) error{InvalidEffectRecipe}!EffectRecipe {
         if (!isValidRect(region) or !isValidColor(top_rgba) or !isValidColor(bottom_rgba)) {
+            return error.InvalidEffectRecipe;
+        }
+        if (top_rgba[3] != 1.0 or bottom_rgba[3] != 1.0) {
             return error.InvalidEffectRecipe;
         }
         if (!isBoundedParam(grain_strength) or grain_strength < 0.0) {
@@ -1296,4 +1301,6 @@ test "EffectRecipe.posterBackdrop emits valid WGSL/Metal/WebGL2 and evaluates de
     const top_r = out_px[0];
     const bot_r = out_px[(15 * 16) * 4];
     try std.testing.expect(bot_r > top_r);
+    try std.testing.expectError(error.InvalidEffectRecipe, EffectRecipe.posterBackdrop(.{ 0, 0, 16, 16 }, .{ 0.1, 0.2, 0.3, 0.5 }, .{ 0, 0, 0, 1 }, null, 0.0));
+    try std.testing.expectError(error.InvalidEffectRecipe, EffectRecipe.posterBackdrop(.{ 0, 0, 16, 16 }, .{ 0, 0, 0, 1 }, .{ 0.1, 0.2, 0.3, 0.0 }, null, 0.0));
 }
