@@ -382,7 +382,10 @@ export class BurinWebGL2Island {
       return true;
     }
     this.suspended = true;
-    this._restoreQueued = false;
+    if (this._restoreQueued) {
+      this._restoreQueued = false;
+      this._restorePending = false;
+    }
     this._releaseGlResources();
     if (wantRelease && this.gl && typeof this.gl.getExtension === "function") {
       const alreadyLost = this.contextLost || this._restorePending || this._lossEventPending ||

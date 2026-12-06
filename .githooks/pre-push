@@ -55,3 +55,6 @@ fi
 if [ -f "tests/web_parity.mjs" ] && command -v node >/dev/null 2>&1; then
   node tests/web_parity.mjs
 fi
+if [ -f "tests/web_adversary.mjs" ] && command -v node >/dev/null 2>&1; then
+  node tests/web_adversary.mjs
+fi

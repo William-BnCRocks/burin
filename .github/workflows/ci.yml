@@ -35,6 +35,8 @@ jobs:
         run: zig build run --summary all
       - name: Build freestanding wasm32 module
         run: zig build wasm
+      - name: Run web host adversarial driver
+        run: node tests/web_adversary.mjs
       - name: Build native static library and Android cross-compile (aarch64-linux-android)
         run: |
           zig build lib -Dtarget=aarch64-linux-android
