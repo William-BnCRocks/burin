@@ -24,7 +24,7 @@ extern "C" {
 /* Maximum static context-menu items for the system tray icon. */
 #define BURIN_WIN32_MAX_TRAY_ITEMS       16U
 /* Maximum named canvas actions exposed per surface to keyboard navigation and Windows UI Automation. */
-#define BURIN_WIN32_MAX_SURFACE_ACTIONS  32U
+#define BURIN_WIN32_MAX_SURFACE_ACTIONS  128U
 /* Bounded ring capacity for queued canvas action invocations per surface.
  * Note: Callers must externally synchronize concurrent access to BurinWin32ActionSurfaceState
  * and its inbox head/tail/slots (hosts/windows/burin_win32_host.c guards all access with g_uia_lock). */
