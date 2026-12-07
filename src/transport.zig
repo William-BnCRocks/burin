@@ -142,9 +142,17 @@ pub const EtchSession = struct {
     }
 };
 
+pub const InputForwardScope = enum(u8) {
+    /// Default: client may only forward input to surfaces it owns (or surfaces explicitly granted to it).
+    owned_only = 0,
+    /// Opt-in: privileged / shared-routing client may forward input to any live surface.
+    all_surfaces = 1,
+};
+
 pub const HubClientSlot = struct {
     alive: bool = false,
     client_id: u32 = 0,
+    input_forward_scope: InputForwardScope = .owned_only,
     rx: FrameStreamAccumulator(protocol.Command) = .{},
     tx: protocol.ResponseRing(CLIENT_TX_CAPACITY) = .{},
     frames_in: u64 = 0,
@@ -163,6 +171,8 @@ pub const EtchHub = struct {
     next_client_id: u32 = 1,
     /// Maps compositor.surfaces[slot] -> owning client_id (0 = unowned).
     surface_owner: [etch_mod.MAX_SURFACES]u32 = @splat(0),
+    /// Per-surface bitmask of client slot indices explicitly granted opt-in input forwarding.
+    surface_input_allow_mask: [etch_mod.MAX_SURFACES]u32 = @splat(0),
     /// Maps compositor.history[idx] -> client_id that recorded that command (0 = pre-hub / unowned).
     history_client_id: [etch_mod.MAX_HISTORY]u32 = @splat(0),
 
@@ -229,13 +239,60 @@ pub const EtchHub = struct {
                 }
                 if (!self.compositor.surfaces[i].alive) {
                     self.surface_owner[i] = 0;
+                    self.surface_input_allow_mask[i] = 0;
                 }
             }
+            self.surface_input_allow_mask[i] &= ~(@as(u32, 1) << @intCast(cidx));
         }
 
         self.clients[cidx] = .{};
         assert(self.client_count > 0);
         self.client_count -= 1;
+    }
+
+    /// Sets the input-forwarding authorization scope for `client_id`.
+    /// By default connected clients are `.owned_only`; `.all_surfaces` is opt-in for privileged routing.
+    pub fn setClientInputForwardScope(
+        self: *EtchHub,
+        client_id: u32,
+        scope: InputForwardScope,
+    ) error{ClientNotFound}!void {
+        const cidx = self.findClientSlot(client_id) orelse return error.ClientNotFound;
+        self.clients[cidx].input_forward_scope = scope;
+    }
+
+    /// Returns the input-forwarding authorization scope for `client_id`, or `null` if not connected.
+    pub fn clientInputForwardScope(self: *const EtchHub, client_id: u32) ?InputForwardScope {
+        const cidx = self.findClientSlot(client_id) orelse return null;
+        return self.clients[cidx].input_forward_scope;
+    }
+
+    /// Grants opt-in input-forwarding permission for `client_id` to target live `surface_id`.
+    /// Separate from surface lifecycle ownership (does not permit destroy/resize/focus).
+    pub fn grantSurfaceInputForward(
+        self: *EtchHub,
+        surface_id: u32,
+        client_id: u32,
+    ) error{ ClientNotFound, SurfaceNotFound }!void {
+        const cidx = self.findClientSlot(client_id) orelse return error.ClientNotFound;
+        const sidx = self.findSurfaceSlot(surface_id) orelse return error.SurfaceNotFound;
+        self.surface_input_allow_mask[sidx] |= (@as(u32, 1) << @intCast(cidx));
+    }
+
+    /// Revokes opt-in input-forwarding permission for `client_id` on `surface_id`.
+    pub fn revokeSurfaceInputForward(self: *EtchHub, surface_id: u32, client_id: u32) void {
+        const cidx = self.findClientSlot(client_id) orelse return;
+        const sidx = self.findSurfaceSlot(surface_id) orelse return;
+        self.surface_input_allow_mask[sidx] &= ~(@as(u32, 1) << @intCast(cidx));
+    }
+
+    /// Returns true if `client_id` is authorized to forward input to `surface_id`.
+    pub fn canClientForwardInputToSurface(self: *const EtchHub, client_id: u32, surface_id: u32) bool {
+        const cidx = self.findClientSlot(client_id) orelse return false;
+        const sidx = self.findSurfaceSlot(surface_id) orelse return false;
+        if (self.surface_owner[sidx] == client_id) return true;
+        if (self.clients[cidx].input_forward_scope == .all_surfaces) return true;
+        return (self.surface_input_allow_mask[sidx] & (@as(u32, 1) << @intCast(cidx))) != 0;
     }
 
     fn recordHistoryOwnership(self: *EtchHub, prev_len: u32, prev_cursor: u32, client_id: u32) void {
@@ -450,6 +507,15 @@ pub const EtchHub = struct {
                     return foreign_id;
                 }
             },
+            .forward_input => {
+                const fi = cmd.payload.forward_input;
+                const target_sid = if (fi.surface_id != 0) fi.surface_id else self.compositor.focused_surface;
+                if (target_sid == 0) return null;
+                if (self.findSurfaceSlot(target_sid) == null) return null;
+                if (!self.canClientForwardInputToSurface(client_id, target_sid)) {
+                    return fi.surface_id;
+                }
+            },
             .invoke_node => {
                 if (self.nodeSurfaceOwnedByOther(cmd.payload.invoke_node.node_id, client_id)) |foreign_id| {
                     return foreign_id;
@@ -501,13 +567,20 @@ pub const EtchHub = struct {
         assert(alive_clients == self.client_count);
 
         var i: u32 = 0;
+        var live_client_mask: u32 = 0;
+        for (&self.clients, 0..) |*c, idx| {
+            if (c.alive) live_client_mask |= (@as(u32, 1) << @intCast(idx));
+        }
+
         while (i < etch_mod.MAX_SURFACES) : (i += 1) {
             const owner = self.surface_owner[i];
             if (!self.compositor.surfaces[i].alive) {
                 assert(owner == 0);
+                assert(self.surface_input_allow_mask[i] == 0);
             } else {
                 assert(owner != 0);
                 assert(self.findClientSlot(owner) != null);
+                assert((self.surface_input_allow_mask[i] & ~live_client_mask) == 0);
             }
         }
     }
@@ -615,8 +688,10 @@ pub const EtchHub = struct {
                 while (i < etch_mod.MAX_SURFACES) : (i += 1) {
                     if (!self.compositor.surfaces[i].alive) {
                         self.surface_owner[i] = 0;
+                        self.surface_input_allow_mask[i] = 0;
                     } else if (opcode == .replay_seek) {
                         self.surface_owner[i] = client_id;
+                        self.surface_input_allow_mask[i] = 0;
                     }
                 }
             }
@@ -805,6 +880,9 @@ test "etch hub routes cross-client events to surface owners and cleans up on dis
 
     var drain_buf: [1024]u8 = undefined;
     _ = hub.drainClientBytes(app_client, &drain_buf);
+
+    // Opt-in privileged input routing for the agent client before forwarding to surface 10.
+    try hub.setClientInputForwardScope(agent_client, .all_surfaces);
 
     // Agent client forwards a pointer click to surface 10.
     var c_fwd: protocol.Command = .{
@@ -1332,4 +1410,183 @@ test "EtchHub disconnect cleans up only disconnecting client surfaces, blocks fo
     try std.testing.expect(client_skip != client_b);
     try std.testing.expectEqual(@as(u32, 3), client_skip);
     hub.assertInvariants();
+}
+
+test "EtchHub authorizes forward_input by client scope and per-surface opt-in grants" {
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+
+    const hub = try gpa.create(EtchHub);
+    defer gpa.destroy(hub);
+    hub.* = EtchHub.init(comp);
+
+    const owner_client = try hub.connect();
+    const peer_client = try hub.connect();
+    try std.testing.expectEqual(InputForwardScope.owned_only, hub.clientInputForwardScope(owner_client).?);
+    try std.testing.expectEqual(InputForwardScope.owned_only, hub.clientInputForwardScope(peer_client).?);
+
+    // Owner creates two surfaces: 10 (focused) and 11.
+    var c_s10: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 10,
+            .root_node_id = 100,
+            .bounds = .{ 40, 20, 400, 300 },
+        } },
+    };
+    c_s10.finalize();
+    const b_s10 = c_s10.toBytes();
+    _ = try hub.feedClientBytes(owner_client, &b_s10);
+
+    var c_s11: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 2 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 11,
+            .root_node_id = 110,
+            .bounds = .{ 500, 20, 400, 300 },
+        } },
+    };
+    c_s11.finalize();
+    const b_s11 = c_s11.toBytes();
+    _ = try hub.feedClientBytes(owner_client, &b_s11);
+
+    var drain_buf: [1024]u8 = undefined;
+    _ = hub.drainClientBytes(owner_client, &drain_buf);
+
+    // 1. Same-owner forward_input works by default (explicit and focused surface_id == 0).
+    var own_fwd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 3 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 10,
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
+            .x = 60.0,
+            .y = 50.0,
+        } },
+    };
+    own_fwd.finalize();
+    const b_own_fwd = own_fwd.toBytes();
+    _ = try hub.feedClientBytes(owner_client, &b_own_fwd);
+    const own_resp = hub.drainClientBytes(owner_client, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 256), own_resp.len); // input_forwarded + ack
+
+    // 2. Unauthorized cross-client forward_input (explicit surface_id AND surface_id == 0 focused) is rejected.
+    var unauth_explicit: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 4 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 10,
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
+            .x = 60.0,
+            .y = 50.0,
+        } },
+    };
+    unauth_explicit.finalize();
+    const b_unauth_exp = unauth_explicit.toBytes();
+    _ = try hub.feedClientBytes(peer_client, &b_unauth_exp);
+    try std.testing.expectEqual(@as(usize, 0), hub.drainClientBytes(owner_client, &drain_buf).len);
+    const peer_err1 = hub.drainClientBytes(peer_client, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), peer_err1.len);
+    const r_err1 = try protocol.Response.fromBytes(@ptrCast(peer_err1[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_err1.header.kind);
+    try std.testing.expectEqual(@backingInt(protocol.ErrorCode.invalid_frame), r_err1.payload.err.code);
+    try std.testing.expectEqual(@as(u32, 10), r_err1.payload.err.detail_id);
+
+    var unauth_focused: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 5 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 0,
+            .input_kind = @backingInt(protocol.InputKind.key_down),
+            .key_code = 'A',
+        } },
+    };
+    unauth_focused.finalize();
+    const b_unauth_foc = unauth_focused.toBytes();
+    _ = try hub.feedClientBytes(peer_client, &b_unauth_foc);
+    try std.testing.expectEqual(@as(usize, 0), hub.drainClientBytes(owner_client, &drain_buf).len);
+    const peer_err2 = hub.drainClientBytes(peer_client, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), peer_err2.len);
+    const r_err2 = try protocol.Response.fromBytes(@ptrCast(peer_err2[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_err2.header.kind);
+    try std.testing.expectEqual(@as(u32, 0), r_err2.payload.err.detail_id);
+
+    // 3. Per-surface opt-in grant allows forwarding ONLY to surface 10, not surface 11,
+    //    and does NOT grant lifecycle control (destroy_surface still rejected).
+    try hub.grantSurfaceInputForward(10, peer_client);
+    _ = try hub.feedClientBytes(peer_client, &b_unauth_exp);
+    const granted_owner_ev = hub.drainClientBytes(owner_client, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), granted_owner_ev.len);
+    const ev10 = try protocol.Response.fromBytes(@ptrCast(granted_owner_ev[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), ev10.header.kind);
+    try std.testing.expectEqual(@as(u32, 10), ev10.payload.input_forwarded.surface_id);
+    _ = hub.drainClientBytes(peer_client, &drain_buf);
+
+    var unauth_s11: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 6 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 11,
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
+            .x = 510.0,
+            .y = 30.0,
+        } },
+    };
+    unauth_s11.finalize();
+    const b_unauth_s11 = unauth_s11.toBytes();
+    _ = try hub.feedClientBytes(peer_client, &b_unauth_s11);
+    try std.testing.expectEqual(@as(usize, 0), hub.drainClientBytes(owner_client, &drain_buf).len);
+    const peer_err3 = hub.drainClientBytes(peer_client, &drain_buf);
+    const r_err3 = try protocol.Response.fromBytes(@ptrCast(peer_err3[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_err3.header.kind);
+    try std.testing.expectEqual(@as(u32, 11), r_err3.payload.err.detail_id);
+
+    var destroy_s10: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = 7 },
+        .payload = .{ .destroy_surface = .{ .surface_id = 10 } },
+    };
+    destroy_s10.finalize();
+    const b_destroy_s10 = destroy_s10.toBytes();
+    _ = try hub.feedClientBytes(peer_client, &b_destroy_s10);
+    const destroy_err = hub.drainClientBytes(peer_client, &drain_buf);
+    const r_derr = try protocol.Response.fromBytes(@ptrCast(destroy_err[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_derr.header.kind);
+    try std.testing.expectEqual(owner_client, hub.ownerOfSurface(10));
+
+    // 4. Disconnecting peer clears its grant bit so a new client reusing the slot does not inherit it.
+    hub.disconnect(peer_client);
+    hub.assertInvariants();
+    const fresh_peer = try hub.connect();
+    try std.testing.expect(!hub.canClientForwardInputToSurface(fresh_peer, 10));
+    hub.assertInvariants();
+
+    // 5. Unowned live surface (created directly on compositor after hub.init) still denies ungranted clients.
+    var direct_surf: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 50 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 99,
+            .root_node_id = 990,
+            .bounds = .{ 0, 0, 200, 200 },
+        } },
+    };
+    direct_surf.finalize();
+    _ = try comp.dispatch(&direct_surf);
+    comp.outbox.clear();
+    try std.testing.expectEqual(@as(u32, 0), hub.ownerOfSurface(99));
+
+    var unauth_unowned: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 51 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 99,
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
+            .x = 10.0,
+            .y = 10.0,
+        } },
+    };
+    unauth_unowned.finalize();
+    const b_unauth_unowned = unauth_unowned.toBytes();
+    _ = try hub.feedClientBytes(fresh_peer, &b_unauth_unowned);
+    const unowned_err = hub.drainClientBytes(fresh_peer, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), unowned_err.len);
+    const r_uerr = try protocol.Response.fromBytes(@ptrCast(unowned_err[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_uerr.header.kind);
+    try std.testing.expectEqual(@as(u32, 99), r_uerr.payload.err.detail_id);
 }

@@ -1,8 +1,12 @@
 const std = @import("std");
-const assert = std.debug.assert;
 const theme = @import("theme.zig");
 
 pub const MAX_TOKENS_PER_LINE: u32 = 64;
+pub const MAX_LINE_BYTES: usize = std.math.maxInt(u16);
+
+pub const TokenizeError = error{
+    LineTooLong,
+};
 
 pub const TokenKind = enum(u8) {
     plain,
@@ -49,15 +53,28 @@ const KEYWORDS = [_][]const u8{
     "void",
 };
 
+/// Checked single-pass syntax highlighter that rejects inputs longer than `MAX_LINE_BYTES`
+/// (`std.math.maxInt(u16)`) with `error.LineTooLong` instead of truncating or aborting.
+pub fn tokenizeLineChecked(
+    line: []const u8,
+    out: *[MAX_TOKENS_PER_LINE]TokenSpan,
+) TokenizeError![]const TokenSpan {
+    if (line.len > MAX_LINE_BYTES) return error.LineTooLong;
+    return tokenizeLine(line, out);
+}
+
 /// Zero-allocation single-pass syntax highlighter for systems code lines.
 /// Produces bounded `TokenSpan` slices and maps each token kind to semantic RGBA colors.
+/// Inputs exceeding `MAX_LINE_BYTES` (`std.math.maxInt(u16)`) are safely capped on a UTF-8
+/// codepoint boundary at or below `MAX_LINE_BYTES` bytes so `u16` span offsets never overflow
+/// or abort; callers that need strict rejection should use `tokenizeLineChecked`.
 pub fn tokenizeLine(line: []const u8, out: *[MAX_TOKENS_PER_LINE]TokenSpan) []const TokenSpan {
-    assert(line.len <= std.math.maxInt(u16));
+    const bounded = clampUtf8Prefix(line, MAX_LINE_BYTES);
     var count: u32 = 0;
     var i: usize = 0;
 
-    while (i < line.len and count < MAX_TOKENS_PER_LINE) {
-        const c = line[i];
+    while (i < bounded.len and count < MAX_TOKENS_PER_LINE) {
+        const c = bounded[i];
 
         // Skip whitespace.
         if (c == ' ' or c == '\t') {
@@ -66,8 +83,8 @@ pub fn tokenizeLine(line: []const u8, out: *[MAX_TOKENS_PER_LINE]TokenSpan) []co
         }
 
         // Line comment `//...`
-        if (c == '/' and i + 1 < line.len and line[i + 1] == '/') {
-            out[count] = .{ .start = @intCast(i), .end = @intCast(line.len), .kind = .comment };
+        if (c == '/' and i + 1 < bounded.len and bounded[i + 1] == '/') {
+            out[count] = .{ .start = @intCast(i), .end = @intCast(bounded.len), .kind = .comment };
             count += 1;
             break;
         }
@@ -76,12 +93,12 @@ pub fn tokenizeLine(line: []const u8, out: *[MAX_TOKENS_PER_LINE]TokenSpan) []co
         if (c == '"') {
             const start = i;
             i += 1;
-            while (i < line.len) : (i += 1) {
-                if (line[i] == '\\' and i + 1 < line.len) {
+            while (i < bounded.len) : (i += 1) {
+                if (bounded[i] == '\\' and i + 1 < bounded.len) {
                     i += 1;
                     continue;
                 }
-                if (line[i] == '"') {
+                if (bounded[i] == '"') {
                     i += 1;
                     break;
                 }
@@ -95,7 +112,7 @@ pub fn tokenizeLine(line: []const u8, out: *[MAX_TOKENS_PER_LINE]TokenSpan) []co
         if (c == '@') {
             const start = i;
             i += 1;
-            while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) : (i += 1) {}
+            while (i < bounded.len and (std.ascii.isAlphanumeric(bounded[i]) or bounded[i] == '_')) : (i += 1) {}
             out[count] = .{ .start = @intCast(start), .end = @intCast(i), .kind = .builtin };
             count += 1;
             continue;
@@ -105,7 +122,7 @@ pub fn tokenizeLine(line: []const u8, out: *[MAX_TOKENS_PER_LINE]TokenSpan) []co
         if (std.ascii.isDigit(c)) {
             const start = i;
             i += 1;
-            while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '.' or line[i] == '_')) : (i += 1) {}
+            while (i < bounded.len and (std.ascii.isAlphanumeric(bounded[i]) or bounded[i] == '.' or bounded[i] == '_')) : (i += 1) {}
             out[count] = .{ .start = @intCast(start), .end = @intCast(i), .kind = .number_lit };
             count += 1;
             continue;
@@ -115,8 +132,8 @@ pub fn tokenizeLine(line: []const u8, out: *[MAX_TOKENS_PER_LINE]TokenSpan) []co
         if (std.ascii.isAlphabetic(c) or c == '_') {
             const start = i;
             i += 1;
-            while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) : (i += 1) {}
-            const word = line[start..i];
+            while (i < bounded.len and (std.ascii.isAlphanumeric(bounded[i]) or bounded[i] == '_')) : (i += 1) {}
+            const word = bounded[start..i];
             const kind: TokenKind = if (isKeyword(word)) .keyword else .plain;
             out[count] = .{ .start = @intCast(start), .end = @intCast(i), .kind = kind };
             count += 1;
@@ -145,6 +162,16 @@ pub fn colorForKind(kind: TokenKind) theme.Color {
     };
 }
 
+fn clampUtf8Prefix(line: []const u8, max_bytes: usize) []const u8 {
+    if (line.len <= max_bytes) return line;
+    var end: usize = max_bytes;
+    var steps: u8 = 0;
+    while (end > 0 and steps < 4 and (line[end] & 0xC0) == 0x80) : (steps += 1) {
+        end -= 1;
+    }
+    return line[0..end];
+}
+
 fn isKeyword(word: []const u8) bool {
     for (KEYWORDS) |kw| {
         if (std.mem.eql(u8, word, kw)) return true;
@@ -165,4 +192,55 @@ test "syntax tokenizer classifies keywords, builtins, numbers, strings, and comm
     try std.testing.expectEqual(TokenKind.builtin, toks[6].kind); // @intCast
     try std.testing.expectEqual(TokenKind.number_lit, toks[8].kind); // 42
     try std.testing.expectEqual(TokenKind.comment, toks[toks.len - 1].kind);
+}
+
+test "syntax tokenizer handles MAX_LINE_BYTES boundary and overlong lines without aborting" {
+    const gpa = std.testing.allocator;
+    const overlong = try gpa.alloc(u8, MAX_LINE_BYTES + 128);
+    defer gpa.free(overlong);
+    @memset(overlong, 'a');
+
+    var spans: [MAX_TOKENS_PER_LINE]TokenSpan = undefined;
+
+    // Exact MAX_LINE_BYTES boundary succeeds in both checked and clamping APIs.
+    const exact_toks = try tokenizeLineChecked(overlong[0..MAX_LINE_BYTES], &spans);
+    try std.testing.expectEqual(@as(usize, 1), exact_toks.len);
+    try std.testing.expectEqual(@as(u16, 0), exact_toks[0].start);
+    try std.testing.expectEqual(@as(u16, MAX_LINE_BYTES), exact_toks[0].end);
+    try std.testing.expectEqual(TokenKind.plain, exact_toks[0].kind);
+
+    // Overlong input returns error.LineTooLong from tokenizeLineChecked and caps cleanly in tokenizeLine.
+    try std.testing.expectError(error.LineTooLong, tokenizeLineChecked(overlong[0 .. MAX_LINE_BYTES + 1], &spans));
+    const capped_ident = tokenizeLine(overlong, &spans);
+    try std.testing.expectEqual(@as(usize, 1), capped_ident.len);
+    try std.testing.expectEqual(@as(u16, MAX_LINE_BYTES), capped_ident[0].end);
+
+    // Overlong line comment and unterminated string literal also cap at MAX_LINE_BYTES without overflow.
+    overlong[0] = '/';
+    overlong[1] = '/';
+    const capped_comment = tokenizeLine(overlong, &spans);
+    try std.testing.expectEqual(@as(usize, 1), capped_comment.len);
+    try std.testing.expectEqual(TokenKind.comment, capped_comment[0].kind);
+    try std.testing.expectEqual(@as(u16, MAX_LINE_BYTES), capped_comment[0].end);
+
+    overlong[0] = '"';
+    overlong[1] = 'x';
+    const capped_str = tokenizeLine(overlong, &spans);
+    try std.testing.expectEqual(@as(usize, 1), capped_str.len);
+    try std.testing.expectEqual(TokenKind.string_lit, capped_str[0].kind);
+    try std.testing.expectEqual(@as(u16, MAX_LINE_BYTES), capped_str[0].end);
+
+    // Overlong comment with a multi-byte UTF-8 character straddling MAX_LINE_BYTES clamps on a valid codepoint boundary.
+    const utf8_comment = try gpa.alloc(u8, MAX_LINE_BYTES + 1);
+    defer gpa.free(utf8_comment);
+    @memset(utf8_comment, 'a');
+    utf8_comment[0] = '/';
+    utf8_comment[1] = '/';
+    utf8_comment[MAX_LINE_BYTES - 1] = 0xC3; // 'é' lead byte at 65534
+    utf8_comment[MAX_LINE_BYTES] = 0xA9; // 'é' continuation byte at 65535
+    const utf8_toks = tokenizeLine(utf8_comment, &spans);
+    try std.testing.expectEqual(@as(usize, 1), utf8_toks.len);
+    try std.testing.expectEqual(TokenKind.comment, utf8_toks[0].kind);
+    try std.testing.expectEqual(@as(u16, MAX_LINE_BYTES - 1), utf8_toks[0].end);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(utf8_comment[utf8_toks[0].start..utf8_toks[0].end]));
 }

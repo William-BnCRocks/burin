@@ -25,10 +25,14 @@ const ConnMapping = struct {
 /// Works identically for both live non-blocking POSIX `poll()` (`stepPoll`)
 /// and deterministic zero-socket simulation (`openConn` / `feedBytes` / `drainBytes`).
 pub const EtchPumpServer = struct {
+    pub const ClientAdmitFn = *const fn (ctx: ?*anyopaque, conn_id: ConnId, client_id: u32, hub: *transport.EtchHub) void;
+
     pump: Pump,
     hub: transport.EtchHub,
     conns: [transport.MAX_HUB_CLIENTS]ConnMapping = @splat(.{}),
     admitted_live_conns: [transport.MAX_HUB_CLIENTS]ConnId = @splat(0),
+    on_client_admit: ?ClientAdmitFn = null,
+    on_client_admit_ctx: ?*anyopaque = null,
 
     pub fn init(compositor: *etch_mod.EtchCompositor, cfg: core_io.tcp_pump.TcpPumpConfig) EtchPumpServer {
         return .{
@@ -39,6 +43,18 @@ pub const EtchPumpServer = struct {
 
     pub fn deinit(self: *EtchPumpServer) void {
         self.pump.deinit();
+    }
+
+    /// Registers an optional admission callback invoked immediately after a newly connected
+    /// pump connection is bound to its `EtchHub` client ID and before any queued `.data`
+    /// frames for that connection are dispatched. Unconfigured clients stay `.owned_only`.
+    pub fn setClientAdmitCallback(
+        self: *EtchPumpServer,
+        ctx: ?*anyopaque,
+        cb: ?ClientAdmitFn,
+    ) void {
+        self.on_client_admit_ctx = ctx;
+        self.on_client_admit = cb;
     }
 
     /// Opens a sans-IO connection slot (`fd = -1`) in the underlying `TcpPump`.
@@ -203,6 +219,9 @@ pub const EtchPumpServer = struct {
                         continue;
                     };
                     self.bindConn(c.conn_id, cid);
+                    if (self.on_client_admit) |cb| {
+                        cb(self.on_client_admit_ctx, c.conn_id, cid, &self.hub);
+                    }
                 },
                 .data => |d| {
                     if (!self.isPumpConnAllowed(d.conn_id)) {
@@ -270,6 +289,20 @@ pub const EtchPumpServer = struct {
             }
         }
         unreachable;
+    }
+
+    fn isPumpConnOpen(self: *const EtchPumpServer, conn_id: ConnId) bool {
+        for (&self.pump.slots) |*slot| {
+            if (slot.active and slot.conn_id == conn_id) return true;
+        }
+        return false;
+    }
+
+    /// Returns the `EtchHub` client ID bound to `conn_id`, or `null` if not connected
+    /// (including after `closeConn` before `processEvents` drains the `.closed` event).
+    pub fn hubClientId(self: *const EtchPumpServer, conn_id: ConnId) ?u32 {
+        if (!self.isPumpConnOpen(conn_id)) return null;
+        return self.lookupClientId(conn_id);
     }
 
     fn lookupClientId(self: *const EtchPumpServer, conn_id: ConnId) ?u32 {
@@ -547,6 +580,10 @@ test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idl
     const app_init_n = srv.pump.drainBytes(app_conn, &drain);
     try std.testing.expectEqual(@as(usize, 256), app_init_n); // surface_info + ack
 
+    // Opt-in privileged input routing for the agent connection before cross-client forward_input.
+    const agent_hub_id = srv.hubClientId(agent_conn).?;
+    try srv.hub.setClientInputForwardScope(agent_hub_id, .all_surfaces);
+
     // Agent client sends forward_input to app's surface 10 at global (90, 100) -> local (50, 40).
     var c_fwd: protocol.Command = .{
         .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 2 },
@@ -569,6 +606,34 @@ test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idl
     try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), ev.header.kind);
     try std.testing.expectEqual(@as(f32, 50.0), ev.payload.input_forwarded.local_x);
     try std.testing.expectEqual(@as(f32, 40.0), ev.payload.input_forwarded.local_y);
+
+    // hubClientId must return null immediately after closeConn, even before processEvents runs.
+    srv.closeConn(agent_conn);
+    try std.testing.expectEqual(@as(?u32, null), srv.hubClientId(agent_conn));
+    _ = try srv.processEvents();
+    try std.testing.expectEqual(@as(u32, 1), srv.hub.client_count);
+
+    // Batched connect + first forward_input in a single processEvents call succeeds when
+    // setClientAdmitCallback grants .all_surfaces to the newly bound connection.
+    const AdmitCtx = struct {
+        target_conn: ConnId,
+        fn onAdmit(raw_ctx: ?*anyopaque, conn_id: ConnId, client_id: u32, hub: *transport.EtchHub) void {
+            const ctx: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (conn_id == ctx.target_conn) {
+                hub.setClientInputForwardScope(client_id, .all_surfaces) catch {};
+            }
+        }
+    };
+    const batched_agent = try srv.openConn(400);
+    var admit_ctx: AdmitCtx = .{ .target_conn = batched_agent };
+    srv.setClientAdmitCallback(&admit_ctx, AdmitCtx.onAdmit);
+    _ = try srv.feedBytes(batched_agent, &b_fwd, 401);
+    _ = try srv.processEvents();
+
+    const app_ev2_n = srv.drainBytes(app_conn, &drain);
+    try std.testing.expectEqual(@as(usize, 128), app_ev2_n);
+    const ev2 = try protocol.Response.fromBytes(@ptrCast(drain[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), ev2.header.kind);
 
     // Advance virtual clock past idle_timeout_ns -> Sluice evicts idle app connection & tears down surface!
     _ = srv.pump.tick(2_000_000_000);
