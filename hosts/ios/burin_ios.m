@@ -26,6 +26,7 @@
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreText/CoreText.h>
 #endif
 #endif
 
@@ -47,6 +48,9 @@ struct BurinIOSSession {
     size_t               rgba_cap;
     uint32_t             fb_w;
     uint32_t             fb_h;
+    uint8_t              gpu_instanced;
+    const BurinInstance *last_instances;
+    uint32_t             last_instance_count;
 };
 
 static BurinIOSSession      g_ios_default_session;
@@ -223,6 +227,9 @@ static void burin_ios_session_reset_fields(BurinIOSSession *s) {
     s->rgba_cap = 0;
     s->fb_w = 0;
     s->fb_h = 0;
+    s->gpu_instanced = 0;
+    s->last_instances = NULL;
+    s->last_instance_count = 0;
     if (s->mobile) {
         burin_mobile_destroy(s->mobile);
         s->mobile = NULL;
@@ -331,13 +338,19 @@ static int burin_ios_session_init_in_place(
     );
     (void)burin_ios_send_viewport(&next, next.rt.width, next.rt.height, next.rt.scale_factor);
 
-    next.fb_w     = pw;
-    next.fb_h     = ph;
-    next.rgba_cap = needed_bytes;
-    next.rgba     = (uint8_t *)calloc(1U, next.rgba_cap);
-    if (!next.rgba) {
-        burin_ios_session_reset_fields(&next);
-        return -2;
+    next.fb_w          = pw;
+    next.fb_h          = ph;
+    next.gpu_instanced = (next.cfg.render_mode == (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED) ? 1U : 0U;
+    next.cfg.render_mode = next.gpu_instanced
+        ? (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED
+        : (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
+    if (!next.gpu_instanced) {
+        next.rgba_cap = needed_bytes;
+        next.rgba     = (uint8_t *)calloc(1U, next.rgba_cap);
+        if (!next.rgba) {
+            burin_ios_session_reset_fields(&next);
+            return -2;
+        }
     }
 
     next.initialized = 1U;
@@ -408,7 +421,7 @@ int burin_ios_session_resize(
     if (burin_ios_validate_framebuffer_budget(width, height, next_scale, &pw, &ph, &needed) != 0) {
         return -1;
     }
-    if (needed > s->rgba_cap) {
+    if (!s->gpu_instanced && needed > s->rgba_cap) {
         uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
         if (!next_buf) return -2;
         s->rgba     = next_buf;
@@ -456,13 +469,16 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
     uint32_t fb_h = s->fb_h ? s->fb_h : s->rt.height;
     const BurinInstance *instances = NULL;
     uint32_t instance_count = 0;
+    s->last_instances      = NULL;
+    s->last_instance_count = 0U;
     if (s->cb.on_frame) {
-        if (s->rgba) {
+        uint8_t *cpu_fb = s->gpu_instanced ? NULL : s->rgba;
+        if (cpu_fb) {
             (void)burin_rasterize_instances_bgra_premul(
                 NULL,
                 0U,
                 s->atlas,
-                s->rgba,
+                cpu_fb,
                 fb_w,
                 fb_h,
                 s->rt.scale_factor,
@@ -476,25 +492,26 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
             s->rt.height,
             s->rt.scale_factor,
             dt_ns,
-            s->rgba,
+            cpu_fb,
             &instances,
             &instance_count
         );
-        if (s->rgba && instances && instance_count > 0) {
+        if (!s->gpu_instanced && s->rgba && s->fb_w > 0U && s->fb_h > 0U && instances && instance_count > 0) {
             (void)burin_rasterize_instances_bgra_premul(
                 instances,
                 instance_count,
                 s->atlas,
                 s->rgba,
-                fb_w,
-                fb_h,
+                s->fb_w,
+                s->fb_h,
                 s->rt.scale_factor,
                 0.067f, 0.075f, 0.090f, 1.0f
             );
         }
     } else if (s->kernel) {
         instance_count = burin_kernel_step(s->kernel, dt_ns);
-        if (s->rgba) {
+        instances      = burin_kernel_draw_list_ptr(s->kernel);
+        if (!s->gpu_instanced && s->rgba) {
             (void)burin_kernel_rasterize_bgra_premul_with_atlas(
                 s->kernel,
                 s->atlas,
@@ -506,6 +523,8 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
             );
         }
     }
+    s->last_instances      = instances;
+    s->last_instance_count = instance_count;
     burin_ios_drain_etch(s);
     return (int)instance_count;
 }
@@ -636,7 +655,7 @@ void burin_ios_session_set_safe_area_insets(
         if (burin_ios_validate_framebuffer_budget(
                 s->rt.width, s->rt.height, scale_factor, &pw, &ph, &needed) == 0) {
             int buf_ok = 1;
-            if (needed > s->rgba_cap) {
+            if (!s->gpu_instanced && needed > s->rgba_cap) {
                 uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
                 if (next_buf) {
                     s->rgba     = next_buf;
@@ -855,6 +874,134 @@ const BurinMobileRuntime *burin_ios_session_runtime_state(const BurinIOSSession 
     return &s->rt;
 }
 
+int burin_ios_session_set_gpu_mode(BurinIOSSession *s, uint8_t enabled) {
+    if (!s || !s->initialized) return -1;
+    if (enabled) {
+        if (s->rgba) {
+            free(s->rgba);
+            s->rgba = NULL;
+        }
+        s->rgba_cap        = 0;
+        s->gpu_instanced   = 1U;
+        s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
+        return 0;
+    }
+    {
+        uint32_t pw = 0, ph = 0;
+        size_t   needed = 0;
+        if (burin_ios_validate_framebuffer_budget(
+                s->rt.width, s->rt.height, s->rt.scale_factor, &pw, &ph, &needed) != 0) {
+            return -1;
+        }
+        if (!s->rgba || s->rgba_cap < needed) {
+            uint8_t *buf = s->rgba
+                ? (uint8_t *)realloc(s->rgba, needed)
+                : (uint8_t *)calloc(1U, needed);
+            if (!buf) return -2;
+            s->rgba     = buf;
+            s->rgba_cap = needed;
+        }
+        s->fb_w = pw;
+        s->fb_h = ph;
+    }
+    s->gpu_instanced   = 0U;
+    s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
+    return 0;
+}
+
+uint8_t burin_ios_session_is_gpu_mode(const BurinIOSSession *s) {
+    if (!s || !s->initialized) return 0U;
+    return s->gpu_instanced;
+}
+
+const BurinInstance *burin_ios_session_instances(
+    const BurinIOSSession *s,
+    uint32_t              *out_count
+) {
+    if (!s || !s->initialized) {
+        if (out_count) *out_count = 0U;
+        return NULL;
+    }
+    if (out_count) *out_count = s->last_instance_count;
+    return s->last_instances;
+}
+
+BurinAtlasHandle *burin_ios_session_atlas(BurinIOSSession *s) {
+    if (!s || !s->initialized) return NULL;
+    return s->atlas;
+}
+
+int burin_ios_session_load_ttf(
+    BurinIOSSession *s,
+    uint8_t          weight,
+    const uint8_t   *ttf_bytes,
+    uint32_t         ttf_len
+) {
+    if (!s || !s->initialized || !s->atlas || !ttf_bytes || ttf_len == 0U) return -1;
+    return (int)burin_atlas_load_ttf_slice(s->atlas, weight, ttf_bytes, ttf_len);
+}
+
+int burin_ios_load_system_fonts(BurinAtlasHandle *atlas) {
+    if (!atlas) return -1;
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+    int loaded = 0;
+    @autoreleasepool {
+        /* 1. Try CoreText system UI font URL first (respects iOS version & Simulator runtime). */
+        CTFontRef uiFont = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 16.0, NULL);
+        if (uiFont) {
+            NSURL *url = CFBridgingRelease(CTFontCopyAttribute(uiFont, kCTFontURLAttribute));
+            CFRelease(uiFont);
+            if (url && url.isFileURL) {
+                NSData *data = [NSData dataWithContentsOfURL:url];
+                if (data && data.length > 0 && data.length <= UINT32_MAX) {
+                    if (burin_atlas_load_ttf_slice(
+                            atlas, BURIN_FONT_REGULAR, (const uint8_t *)data.bytes, (uint32_t)data.length) == 0) {
+                        loaded++;
+                    }
+                }
+            }
+        }
+        /* 2. Fallback to standard iOS system TTF paths for Regular / Bold weights. */
+        NSArray<NSString *> *regularCandidates = @[
+            @"/System/Library/Fonts/Core/SFUI.ttf",
+            @"/System/Library/Fonts/CoreUI/SFUI.ttf",
+            @"/System/Library/Fonts/Core/SFNS.ttf",
+            @"/System/Library/Fonts/CoreAddition/Arial.ttf",
+            @"/System/Library/Fonts/Core/HelveticaNeue.ttf"
+        ];
+        if (loaded == 0) {
+            for (NSString *path in regularCandidates) {
+                NSData *data = [NSData dataWithContentsOfFile:path];
+                if (data && data.length > 0 && data.length <= UINT32_MAX) {
+                    if (burin_atlas_load_ttf_slice(
+                            atlas, BURIN_FONT_REGULAR, (const uint8_t *)data.bytes, (uint32_t)data.length) == 0) {
+                        loaded++;
+                        break;
+                    }
+                }
+            }
+        }
+        NSArray<NSString *> *boldCandidates = @[
+            @"/System/Library/Fonts/CoreAddition/ArialBold.ttf",
+            @"/System/Library/Fonts/Core/SFUIBold.ttf"
+        ];
+        for (NSString *path in boldCandidates) {
+            NSData *data = [NSData dataWithContentsOfFile:path];
+            if (data && data.length > 0 && data.length <= UINT32_MAX) {
+                if (burin_atlas_load_ttf_slice(
+                        atlas, BURIN_FONT_BOLD, (const uint8_t *)data.bytes, (uint32_t)data.length) == 0) {
+                    loaded++;
+                    break;
+                }
+            }
+        }
+    }
+    return loaded > 0 ? 0 : -2;
+#else
+    return -2;
+#endif
+}
+
 /* =========================================================================
  * Default Single-Host C Shim API (wraps g_ios_default_session)
  * ========================================================================= */
@@ -1022,6 +1169,26 @@ const BurinMobileRuntime *burin_ios_host_runtime_state(void) {
     return burin_ios_session_runtime_state(&g_ios_default_session);
 }
 
+int burin_ios_host_set_gpu_mode(uint8_t enabled) {
+    return burin_ios_session_set_gpu_mode(&g_ios_default_session, enabled);
+}
+
+const BurinInstance *burin_ios_host_instances(uint32_t *out_count) {
+    return burin_ios_session_instances(&g_ios_default_session, out_count);
+}
+
+BurinAtlasHandle *burin_ios_host_atlas(void) {
+    return burin_ios_session_atlas(&g_ios_default_session);
+}
+
+int burin_ios_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len) {
+    return burin_ios_session_load_ttf(&g_ios_default_session, weight, ttf_bytes, ttf_len);
+}
+
+int burin_ios_host_load_system_fonts(void) {
+    return burin_ios_load_system_fonts(burin_ios_session_atlas(&g_ios_default_session));
+}
+
 #if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
 
 static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
@@ -1068,9 +1235,25 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
 }
 @end
 
+typedef struct {
+    float size[2];
+    float atlas_size[2];
+} BurinIOSViewportUniform;
+
 @interface BurinIOSMetalView : MTKView <MTKViewDelegate, UITextInput> {
     BurinIOSSession *_session;
     BOOL _ownsSession;
+    id<MTLRenderPipelineState> _gpuPipeline;
+    id<MTLBuffer> _instanceBufs[3];
+    uint32_t _instanceBufCaps[3];
+    id<MTLBuffer> _emptyCurveBuf;
+    id<MTLBuffer> _emptyBandBuf;
+    id<MTLTexture> _atlasTex[3];
+    uint32_t _atlasTexW[3];
+    uint32_t _atlasTexH[3];
+    uint32_t _uploadedAtlasGen[3];
+    id<MTLTexture> _imageTex;
+    id<MTLSamplerState> _sampler;
     id<MTLTexture> _uploadTextures[3];
     uint32_t _uploadTexW[3];
     uint32_t _uploadTexH[3];
@@ -1084,6 +1267,7 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     uint32_t _lastFailedH;
     float _lastFailedScale;
 }
+@property (nonatomic, assign) BOOL preferGpuInstanced;
 @property (nonatomic, assign) CFTimeInterval lastFrameTime;
 @property (nonatomic, assign) uintptr_t primaryTouchPtr;
 @property (nonatomic, strong) id<MTLCommandQueue> commandQueue;
@@ -1127,10 +1311,14 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     if (g_ios_has_default_cb) {
         cfg.user_data = g_ios_default_user_data;
     }
+    if (_preferGpuInstanced && _gpuPipeline) {
+        cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
+    }
     const BurinMobileCallbacks *cb_ptr = g_ios_has_default_cb ? &g_ios_default_cb : NULL;
     _session = burin_ios_session_create(&cfg, cb_ptr);
     _ownsSession = (_session != NULL);
     if (_session) {
+        (void)burin_ios_load_system_fonts(burin_ios_session_atlas(_session));
         _lastFailedW = 0U;
         _lastFailedH = 0U;
         _lastFailedScale = 0.0f;
@@ -1160,6 +1348,60 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     return [self burinEnsureSession];
 }
 
+- (void)burinInitGpuPipeline:(id<MTLDevice>)device {
+    if (!device) return;
+    uint32_t shaderLen = 0U;
+    const uint8_t *shaderBytes = burin_shader_metal_uber(&shaderLen);
+    if (!shaderBytes || shaderLen == 0U) return;
+    NSString *shaderSrc = [[NSString alloc] initWithBytes:shaderBytes
+                                                   length:(NSUInteger)shaderLen
+                                                 encoding:NSUTF8StringEncoding];
+    if (!shaderSrc) return;
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:shaderSrc options:nil error:&err];
+    if (!lib) return;
+    id<MTLFunction> vs = [lib newFunctionWithName:@"vs_main"];
+    id<MTLFunction> fs = [lib newFunctionWithName:@"fs_main"];
+    if (!vs || !fs) return;
+    MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = fs;
+    pd.colorAttachments[0].pixelFormat = self.colorPixelFormat;
+    pd.colorAttachments[0].blendingEnabled = YES;
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    _gpuPipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!_gpuPipeline) return;
+
+    for (uint32_t i = 0; i < 3U; ++i) {
+        _instanceBufCaps[i] = 4096U;
+        _instanceBufs[i] = [device newBufferWithLength:(NSUInteger)_instanceBufCaps[i] * sizeof(BurinInstance)
+                                               options:MTLResourceStorageModeShared];
+    }
+    _emptyCurveBuf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    if (_emptyCurveBuf && _emptyCurveBuf.contents) memset(_emptyCurveBuf.contents, 0, 64);
+    _emptyBandBuf = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (_emptyBandBuf && _emptyBandBuf.contents) memset(_emptyBandBuf.contents, 0, 256);
+
+    MTLTextureDescriptor *itd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                   width:1
+                                                                                  height:1
+                                                                               mipmapped:NO];
+    itd.usage = MTLTextureUsageShaderRead;
+    _imageTex = [device newTextureWithDescriptor:itd];
+    if (_imageTex) {
+        uint8_t zeroPx[4] = { 0, 0, 0, 0 };
+        [_imageTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:zeroPx bytesPerRow:4];
+    }
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    _sampler = [device newSamplerStateWithDescriptor:sd];
+    for (uint32_t i = 0; i < 3U; ++i) { _uploadedAtlasGen[i] = 0U; }
+}
+
 - (instancetype)initWithFrame:(CGRect)frameRect device:(id<MTLDevice>)device {
     self = [super initWithFrame:frameRect device:device];
     if (self) {
@@ -1179,6 +1421,7 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
         _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
         if (device) {
             self.commandQueue = [device newCommandQueue];
+            [self burinInitGpuPipeline:device];
         }
         (void)[self burinEnsureSession];
 
@@ -1693,7 +1936,109 @@ static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
     if (dt > 0.1) dt = 0.1;
     self.lastFrameTime = now;
 
+    if (!_gpuPipeline && burin_ios_session_is_gpu_mode(s)) {
+        if (burin_ios_session_set_gpu_mode(s, 0U) != 0) return;
+    }
+
     if (burin_ios_session_step_frame(s, (uint64_t)(dt * 1e9)) < 0) return;
+
+    if (_gpuPipeline && burin_ios_session_is_gpu_mode(s) && self.commandQueue && self.device) {
+        const BurinMobileRuntime *rt = burin_ios_session_runtime_state(s);
+        if (!rt || rt->width == 0U || rt->height == 0U) return;
+        MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
+        id<CAMetalDrawable> drawable = view.currentDrawable;
+        if (!rpd || !drawable) return;
+
+        dispatch_semaphore_t sema = _frameSema;
+        if (sema) dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
+        uint32_t ringSlot = _frameRingIdx % 3U;
+
+        uint32_t aw = 0U, ah = 0U, agen = 0U;
+        const uint8_t *atlasPx = burin_atlas_pixels_r8(burin_ios_session_atlas(s), &aw, &ah, &agen);
+        if (atlasPx && aw > 0U && ah > 0U) {
+            if (!_atlasTex[ringSlot] || _atlasTexW[ringSlot] != aw || _atlasTexH[ringSlot] != ah) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                              width:aw
+                                                                                             height:ah
+                                                                                          mipmapped:NO];
+                td.usage = MTLTextureUsageShaderRead;
+                _atlasTex[ringSlot] = [self.device newTextureWithDescriptor:td];
+                _atlasTexW[ringSlot] = aw;
+                _atlasTexH[ringSlot] = ah;
+                _uploadedAtlasGen[ringSlot] = 0U;
+            }
+            if (_atlasTex[ringSlot] && agen != _uploadedAtlasGen[ringSlot]) {
+                [_atlasTex[ringSlot] replaceRegion:MTLRegionMake2D(0, 0, aw, ah)
+                                       mipmapLevel:0
+                                         withBytes:atlasPx
+                                       bytesPerRow:(NSUInteger)aw];
+                _uploadedAtlasGen[ringSlot] = agen;
+            }
+        }
+
+        uint32_t instCount = 0U;
+        uint32_t drawCount = 0U;
+        const BurinInstance *insts = burin_ios_session_instances(s, &instCount);
+        if (instCount > BURIN_IOS_MAX_INSTANCES) instCount = BURIN_IOS_MAX_INSTANCES;
+        if (instCount > 0U && insts) {
+            if (!_instanceBufs[ringSlot] || _instanceBufCaps[ringSlot] < instCount) {
+                uint32_t nextCap = instCount;
+                _instanceBufs[ringSlot] = [self.device newBufferWithLength:(NSUInteger)nextCap * sizeof(BurinInstance)
+                                                                   options:MTLResourceStorageModeShared];
+                _instanceBufCaps[ringSlot] = _instanceBufs[ringSlot] ? nextCap : 0U;
+            }
+            if (_instanceBufs[ringSlot] && _instanceBufs[ringSlot].contents) {
+                BurinInstance *dst = (BurinInstance *)_instanceBufs[ringSlot].contents;
+                for (uint32_t i = 0U; i < instCount; ++i) {
+                    uint32_t k = insts[i].kind;
+                    /* Filter out bezier_glyph (7, requires populated curve/band buffers) and unknown kinds (>8). */
+                    if (k <= 8U && k != 7U) {
+                        dst[drawCount++] = insts[i];
+                    }
+                }
+            }
+        }
+
+        id<MTLCommandBuffer> cmdBuf = [self.commandQueue commandBuffer];
+        if (!cmdBuf) {
+            if (sema) dispatch_semaphore_signal(sema);
+            return;
+        }
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.067, 0.075, 0.090, 1.0);
+        id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
+        if (enc && drawCount > 0U && _instanceBufs[ringSlot] && _atlasTex[ringSlot] && _imageTex && _sampler) {
+            BurinIOSViewportUniform vp = {
+                .size = { (float)rt->width, (float)rt->height },
+                .atlas_size = {
+                    (float)(_atlasTexW[ringSlot] ? _atlasTexW[ringSlot] : 1024U),
+                    (float)(_atlasTexH[ringSlot] ? _atlasTexH[ringSlot] : 1024U)
+                },
+            };
+            [enc setRenderPipelineState:_gpuPipeline];
+            [enc setVertexBytes:&vp length:sizeof(vp) atIndex:0];
+            [enc setVertexBuffer:_instanceBufs[ringSlot] offset:0 atIndex:1];
+            [enc setFragmentBytes:&vp length:sizeof(vp) atIndex:0];
+            [enc setFragmentBuffer:_instanceBufs[ringSlot] offset:0 atIndex:1];
+            [enc setFragmentBuffer:_emptyCurveBuf offset:0 atIndex:2];
+            [enc setFragmentBuffer:_emptyBandBuf offset:0 atIndex:3];
+            [enc setFragmentTexture:_atlasTex[ringSlot] atIndex:0];
+            [enc setFragmentTexture:_imageTex atIndex:1];
+            [enc setFragmentSamplerState:_sampler atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawCount];
+        }
+        if (enc) [enc endEncoding];
+        if (sema) {
+            [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+                (void)cb;
+                dispatch_semaphore_signal(sema);
+            }];
+        }
+        [cmdBuf presentDrawable:drawable];
+        [cmdBuf commit];
+        _frameRingIdx += 1U;
+        return;
+    }
 
     uint32_t fw = 0, fh = 0;
     size_t rgba_cap = 0;

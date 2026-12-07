@@ -1,6 +1,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "burin_ios_host.h"
 #include "burin_ios.m"
 
@@ -11,6 +12,37 @@
             return 1;                                                               \
         }                                                                           \
     } while (0)
+
+typedef struct {
+    BurinInstance insts[2];
+    int           saw_null_fb;
+    int           calls;
+} GpuTestCtx;
+
+static void gpu_test_on_frame(
+    void                 *user_data,
+    uint32_t              surface_id,
+    uint32_t              width,
+    uint32_t              height,
+    float                 scale_factor,
+    uint64_t              dt_ns,
+    uint8_t              *out_rgba_or_bgra,
+    const BurinInstance **out_instances,
+    uint32_t             *out_instance_count
+) {
+    (void)surface_id;
+    (void)width;
+    (void)height;
+    (void)scale_factor;
+    (void)dt_ns;
+    GpuTestCtx *ctx = (GpuTestCtx *)user_data;
+    ctx->calls++;
+    if (out_rgba_or_bgra == NULL) {
+        ctx->saw_null_fb = 1;
+    }
+    *out_instances      = ctx->insts;
+    *out_instance_count = 2U;
+}
 
 int main(void) {
     uint32_t pw = 0, ph = 0;
@@ -106,6 +138,109 @@ int main(void) {
         const BurinMobileRuntime *def_rt = burin_ios_host_runtime_state();
         BURIN_CHECK(def_rt != NULL && def_rt->width == 390U && def_rt->height == 844U);
         burin_ios_host_shutdown();
+    }
+
+    /* Tier 3 GPU instanced mode: zero CPU framebuffer allocation at iPhone 17 Pro 390x844 @ 3x */
+    {
+        GpuTestCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.insts[0].rect[0] = 16.0f;
+        ctx.insts[0].rect[1] = 64.0f;
+        ctx.insts[0].rect[2] = 358.0f;
+        ctx.insts[0].rect[3] = 48.0f;
+        ctx.insts[0].fill_rgba[0] = 0.2f;
+        ctx.insts[0].fill_rgba[1] = 0.5f;
+        ctx.insts[0].fill_rgba[2] = 0.9f;
+        ctx.insts[0].fill_rgba[3] = 1.0f;
+        ctx.insts[1] = ctx.insts[0];
+
+        BurinMobileConfig gpu_cfg = {0};
+        gpu_cfg.width        = 390;
+        gpu_cfg.height       = 844;
+        gpu_cfg.scale_factor = 3.0f;
+        gpu_cfg.render_mode  = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
+        gpu_cfg.user_data    = &ctx;
+
+        BurinMobileCallbacks gpu_cb = {0};
+        gpu_cb.on_frame = gpu_test_on_frame;
+
+        BurinIOSSession *gs = burin_ios_session_create(&gpu_cfg, &gpu_cb);
+        BURIN_CHECK(gs != NULL);
+        BURIN_CHECK(burin_ios_session_is_gpu_mode(gs) == 1U);
+
+        /* Zero CPU framebuffer bytes allocated in GPU instanced mode! */
+        uint32_t gw = 0, gh = 0;
+        size_t gcap = 999U;
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL);
+        BURIN_CHECK(gcap == 0U && gw == 0U && gh == 0U && gs->fb_w == 1170U && gs->fb_h == 2532U);
+
+        /* Resize and safe-area scale updates in GPU mode keep CPU framebuffer at 0 bytes */
+        BURIN_CHECK(burin_ios_session_resize(gs, 430, 932, 3.0f, BURIN_ORIENTATION_PORTRAIT) == 0);
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL);
+        BURIN_CHECK(gcap == 0U && gw == 0U && gh == 0U && gs->fb_w == 1290U && gs->fb_h == 2796U);
+        burin_ios_session_set_safe_area_insets(gs, 59.0f, 0.0f, 34.0f, 0.0f, BURIN_ORIENTATION_PORTRAIT, 2.0f);
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL && gcap == 0U);
+        BURIN_CHECK(gs->fb_w == 860U && gs->fb_h == 1864U);
+        burin_ios_session_set_safe_area_insets(gs, 59.0f, 0.0f, 34.0f, 0.0f, BURIN_ORIENTATION_PORTRAIT, 3.0f);
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL && gcap == 0U);
+        BURIN_CHECK(gs->fb_w == 1290U && gs->fb_h == 2796U);
+
+        /* Stepping frame passes NULL CPU fb and retains GPU instance stream */
+        BURIN_CHECK(burin_ios_session_step_frame(gs, 8333333ULL) == 2);
+        BURIN_CHECK(ctx.calls == 1 && ctx.saw_null_fb == 1);
+        uint32_t icount = 0U;
+        const BurinInstance *insts = burin_ios_session_instances(gs, &icount);
+        BURIN_CHECK(insts == ctx.insts && icount == 2U);
+
+        /* Atlas readout + generation tracking + TTF slice validation */
+        BurinAtlasHandle *atlas = burin_ios_session_atlas(gs);
+        BURIN_CHECK(atlas != NULL);
+        uint32_t aw = 0, ah = 0, agen0 = 0, agen1 = 0;
+        const uint8_t *apx = burin_atlas_pixels_r8(atlas, &aw, &ah, &agen0);
+        BURIN_CHECK(apx != NULL && aw == 1024U && ah == 1024U && agen0 > 0U);
+
+        BurinInstance glyphs[64];
+        uint32_t gcount = 0U;
+        const char *sample = "Hello \xE2\x80\x94 Tier 3";
+        BURIN_CHECK(burin_atlas_emit_text(
+            atlas, glyphs, 64U, &gcount, (const uint8_t *)sample, (uint32_t)strlen(sample),
+            12.0f, 20.0f, 16U, BURIN_FONT_REGULAR, 1.0f, 1.0f, 1.0f, 1.0f) == 0);
+        BURIN_CHECK(gcount > 0U);
+        BURIN_CHECK(burin_atlas_pixels_r8(atlas, NULL, NULL, &agen1) == apx && agen1 != agen0);
+
+        const uint8_t bad_ttf[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+        BURIN_CHECK(burin_ios_session_load_ttf(gs, BURIN_FONT_REGULAR, bad_ttf, sizeof(bad_ttf)) == -3);
+        BURIN_CHECK(burin_ios_session_load_ttf(gs, BURIN_FONT_REGULAR, NULL, 0U) == -1);
+
+        /* Toggle back to CPU fallback and back to GPU instanced cleanly */
+        BURIN_CHECK(burin_ios_session_set_gpu_mode(gs, 0U) == 0);
+        BURIN_CHECK(burin_ios_session_is_gpu_mode(gs) == 0U);
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) != NULL && gcap > 0U);
+        BURIN_CHECK(burin_ios_session_set_gpu_mode(gs, 1U) == 0);
+        BURIN_CHECK(burin_ios_session_is_gpu_mode(gs) == 1U);
+        BURIN_CHECK(burin_ios_session_framebuffer_bgra(gs, &gw, &gh, &gcap) == NULL && gcap == 0U);
+
+        /* Embedded Metal uber-shader export sanity */
+        uint32_t mlen = 0U;
+        const uint8_t *msrc = burin_shader_metal_uber(&mlen);
+        BURIN_CHECK(msrc != NULL && mlen > 1024U && msrc[mlen] == 0U);
+        BURIN_CHECK(strstr((const char *)msrc, "vs_main") != NULL);
+        BURIN_CHECK(strstr((const char *)msrc, "fs_main") != NULL);
+
+        burin_ios_session_destroy(gs);
+    }
+
+    /* Unzeroed/legacy render_mode defaults safely to CPU FB mode */
+    {
+        BurinMobileConfig legacy_cfg = {0};
+        legacy_cfg.width        = 390;
+        legacy_cfg.height       = 844;
+        legacy_cfg.scale_factor = 2.0f;
+        legacy_cfg.render_mode  = 99U;
+        BurinIOSSession *ls = burin_ios_session_create(&legacy_cfg, NULL);
+        BURIN_CHECK(ls != NULL);
+        BURIN_CHECK(burin_ios_session_is_gpu_mode(ls) == 0U);
+        burin_ios_session_destroy(ls);
     }
 
     printf("iOS framebuffer cap boundary tests PASSED\n");

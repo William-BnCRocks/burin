@@ -92,6 +92,22 @@ const uint8_t *burin_ios_session_framebuffer_bgra(
     size_t                *out_cap
 );
 const BurinMobileRuntime *burin_ios_session_runtime_state(const BurinIOSSession *session);
+int  burin_ios_session_set_gpu_mode(BurinIOSSession *session, uint8_t enabled);
+uint8_t burin_ios_session_is_gpu_mode(const BurinIOSSession *session);
+const BurinInstance *burin_ios_session_instances(
+    const BurinIOSSession *session,
+    uint32_t              *out_count
+);
+BurinAtlasHandle *burin_ios_session_atlas(BurinIOSSession *session);
+int  burin_ios_session_load_ttf(
+    BurinIOSSession *session,
+    uint8_t          weight,
+    const uint8_t   *ttf_bytes,
+    uint32_t         ttf_len
+);
+/* Loads available iOS system proportional TTF faces into the supplied GlyphAtlas.
+ * Returns 0 if at least one weight loaded, -1 on null atlas, -2 if no compatible TTF found. */
+int  burin_ios_load_system_fonts(BurinAtlasHandle *atlas);
 
 /* Default single-host C shim API (backed by a default BurinIOSSession). */
 int      burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
@@ -113,6 +129,11 @@ int      burin_ios_host_set_clipboard_utf8(const uint8_t *utf8, uint32_t len);
 uint32_t burin_ios_host_get_clipboard_utf8(uint8_t *out_buf, uint32_t cap);
 void     burin_ios_host_get_usable_viewport(float *out_x, float *out_y, float *out_w, float *out_h);
 const BurinMobileRuntime *burin_ios_host_runtime_state(void);
+int      burin_ios_host_set_gpu_mode(uint8_t enabled);
+const BurinInstance *burin_ios_host_instances(uint32_t *out_count);
+BurinAtlasHandle    *burin_ios_host_atlas(void);
+int      burin_ios_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len);
+int      burin_ios_host_load_system_fonts(void);
 
 #ifdef __cplusplus
 }

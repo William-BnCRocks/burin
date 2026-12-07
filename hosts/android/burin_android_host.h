@@ -112,6 +112,18 @@ const BurinInstance *burin_android_session_instances(
     uint32_t                  *out_count
 );
 const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroidSession *session);
+int     burin_android_session_set_gpu_mode(BurinAndroidSession *session, uint8_t enabled);
+uint8_t burin_android_session_is_gpu_mode(const BurinAndroidSession *session);
+BurinAtlasHandle *burin_android_session_atlas(BurinAndroidSession *session);
+int     burin_android_session_load_ttf(
+    BurinAndroidSession *session,
+    uint8_t              weight,
+    const uint8_t       *ttf_bytes,
+    uint32_t             ttf_len
+);
+/* Loads available Android system proportional TTF faces (Roboto / Noto / DroidSans) into atlas.
+ * Returns 0 if at least one weight loaded, -1 on null atlas, -2 if no compatible TTF found. */
+int     burin_android_load_system_fonts(BurinAtlasHandle *atlas);
 
 /* Default single-host C shim API (backed by a default BurinAndroidSession). */
 int      burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
@@ -154,6 +166,10 @@ int      burin_android_host_copy_argb8888(uint32_t *out_argb, uint32_t max_pixel
 const uint8_t            *burin_android_host_framebuffer_rgba(uint32_t *out_byte_len);
 const BurinInstance      *burin_android_host_instances(uint32_t *out_count);
 const BurinMobileRuntime *burin_android_host_runtime_state(void);
+int               burin_android_host_set_gpu_mode(uint8_t enabled);
+BurinAtlasHandle *burin_android_host_atlas(void);
+int               burin_android_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len);
+int               burin_android_host_load_system_fonts(void);
 
 #ifdef __cplusplus
 }

@@ -96,6 +96,11 @@ static_assert(sizeof(BurinPanGesture) == 24, "BurinPanGesture must be 24 bytes")
 static_assert(sizeof(BurinSafeAreaInsets) == 16, "BurinSafeAreaInsets must be 16 bytes");
 #endif
 
+typedef enum BurinMobileRenderMode {
+    BURIN_MOBILE_RENDER_CPU_FB        = 0, /* Software BGRA/RGBA framebuffer blit (backwards-compatible default) */
+    BURIN_MOBILE_RENDER_GPU_INSTANCED = 1  /* Zero-CPU-framebuffer GPU instanced Metal/GLES3 submission */
+} BurinMobileRenderMode;
+
 typedef struct BurinMobileConfig {
     uint32_t            width;
     uint32_t            height;
@@ -103,7 +108,7 @@ typedef struct BurinMobileConfig {
     uint8_t             orientation; /* BurinScreenOrientation */
     uint8_t             dark_mode;
     uint8_t             preferred_fps; /* 60 or 120 (ProMotion / high-refresh) */
-    uint8_t             _pad;
+    uint8_t             render_mode;   /* BurinMobileRenderMode (1 = GPU instanced; any other value defaults to CPU FB) */
     BurinSafeAreaInsets safe_area;
     void               *user_data;
 } BurinMobileConfig;

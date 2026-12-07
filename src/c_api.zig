@@ -11,6 +11,7 @@ const layout = @import("layout.zig");
 const dom_patch = @import("etch_dom_patch.zig");
 const platform = @import("platform.zig");
 const a11y = @import("a11y.zig");
+const shader_gen = @import("shader_gen.zig");
 
 /// Stable C-ABI handle for embedding Burin inside thin native OS shells
 /// (macOS Metal/Cocoa, Win32, Wayland, or external language hosts).
@@ -329,6 +330,47 @@ pub export fn burin_atlas_emit_text(
         error.AtlasEntriesFull, error.AtlasPixelsFull => return -4,
     };
     return 0;
+}
+
+/// Returns a read-only pointer to the R8 glyph atlas pixel storage (`ATLAS_W * ATLAS_H` bytes)
+/// and populates optional `out_w`, `out_h`, and monotonic `out_generation` for GPU texture upload.
+pub export fn burin_atlas_pixels_r8(
+    handle: ?*const BurinAtlasHandle,
+    out_w: ?*u32,
+    out_h: ?*u32,
+    out_generation: ?*u32,
+) ?[*]const u8 {
+    const h = handle orelse return null;
+    const ga: *const atlas_mod.GlyphAtlas = @ptrCast(@alignCast(h));
+    if (out_w) |pw| pw.* = atlas_mod.ATLAS_W;
+    if (out_h) |ph| ph.* = atlas_mod.ATLAS_H;
+    if (out_generation) |pg| pg.* = ga.generation;
+    return &ga.pixels;
+}
+
+const METAL_UBER_SHADER_Z: [:0]const u8 = shader_gen.comptimeEmit(.native_metal) ++ "\x00";
+const GLES3_VERTEX_SHADER_Z: [:0]const u8 = shader_gen.comptimeEmit(.webgl2_vertex) ++ "\x00";
+const GLES3_FRAGMENT_SHADER_Z: [:0]const u8 = shader_gen.comptimeEmit(.webgl2_fragment) ++ "\x00";
+
+/// Returns the embedded null-terminated native Apple Metal uber-quad shader source.
+pub export fn burin_shader_metal_uber(out_len: ?*u32) [*]const u8 {
+    const len: u32 = @intCast(METAL_UBER_SHADER_Z.len - 1);
+    if (out_len) |p| p.* = len;
+    return METAL_UBER_SHADER_Z.ptr;
+}
+
+/// Returns the embedded null-terminated OpenGL ES 3.00 / WebGL2 uber-quad vertex shader source.
+pub export fn burin_shader_gles3_vertex(out_len: ?*u32) [*]const u8 {
+    const len: u32 = @intCast(GLES3_VERTEX_SHADER_Z.len - 1);
+    if (out_len) |p| p.* = len;
+    return GLES3_VERTEX_SHADER_Z.ptr;
+}
+
+/// Returns the embedded null-terminated OpenGL ES 3.00 / WebGL2 uber-quad fragment shader source.
+pub export fn burin_shader_gles3_fragment(out_len: ?*u32) [*]const u8 {
+    const len: u32 = @intCast(GLES3_FRAGMENT_SHADER_Z.len - 1);
+    if (out_len) |p| p.* = len;
+    return GLES3_FRAGMENT_SHADER_Z.ptr;
 }
 
 pub export fn burin_etch_create(width: u32, height: u32) ?*EtchHandle {
@@ -1396,4 +1438,57 @@ test "c abi tray placement and action surface delegate to platform and a11y" {
     try std.testing.expectEqual(@as(?*BurinHandle, null), burin_kernel_create(800, 1_000_001));
     try std.testing.expectEqual(@as(?*EtchHandle, null), burin_etch_create(1_000_001, 600));
     try std.testing.expectEqual(@as(?*EtchHandle, null), burin_etch_create(800, 1_000_001));
+}
+
+test "c_api atlas pixels readout and embedded mobile GPU shader exports" {
+    const ga = burin_atlas_create() orelse return error.OutOfMemory;
+    defer burin_atlas_destroy(ga);
+
+    var w: u32 = 0;
+    var h: u32 = 0;
+    var gen0: u32 = 0;
+    const px0 = burin_atlas_pixels_r8(ga, &w, &h, &gen0) orelse return error.MissingAtlasPixels;
+    try std.testing.expectEqual(atlas_mod.ATLAS_W, w);
+    try std.testing.expectEqual(atlas_mod.ATLAS_H, h);
+    try std.testing.expect(gen0 > 0);
+    _ = px0[0];
+
+    var insts: [64]instance.Instance = undefined;
+    var count: u32 = 0;
+    const msg = "GPU Tier 3 — HiDPI";
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        burin_atlas_emit_text(ga, &insts, insts.len, &count, msg.ptr, msg.len, 10, 20, 14, 0, 1, 1, 1, 1),
+    );
+    try std.testing.expect(count > 0);
+
+    var gen1: u32 = 0;
+    _ = burin_atlas_pixels_r8(ga, null, null, &gen1) orelse return error.MissingAtlasPixels;
+    try std.testing.expect(gen1 != gen0);
+    try std.testing.expectEqual(@as(?[*]const u8, null), burin_atlas_pixels_r8(null, null, null, null));
+
+    var metal_len: u32 = 0;
+    const metal_ptr = burin_shader_metal_uber(&metal_len);
+    const metal_src = metal_ptr[0..metal_len];
+    try std.testing.expect(metal_len > 1024);
+    try std.testing.expectEqual(@as(u8, 0), metal_ptr[metal_len]);
+    try std.testing.expect(std.mem.indexOf(u8, metal_src, "#include <metal_stdlib>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal_src, "vs_main") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal_src, "fs_main") != null);
+
+    var vs_len: u32 = 0;
+    const vs_ptr = burin_shader_gles3_vertex(&vs_len);
+    const vs_src = vs_ptr[0..vs_len];
+    try std.testing.expect(vs_len > 256);
+    try std.testing.expectEqual(@as(u8, 0), vs_ptr[vs_len]);
+    try std.testing.expect(std.mem.indexOf(u8, vs_src, "#version 300 es") != null);
+    try std.testing.expect(std.mem.indexOf(u8, vs_src, "u_viewport") != null);
+
+    var fs_len: u32 = 0;
+    const fs_ptr = burin_shader_gles3_fragment(&fs_len);
+    const fs_src = fs_ptr[0..fs_len];
+    try std.testing.expect(fs_len > 512);
+    try std.testing.expectEqual(@as(u8, 0), fs_ptr[fs_len]);
+    try std.testing.expect(std.mem.indexOf(u8, fs_src, "#version 300 es") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fs_src, "u_glyph_atlas") != null);
 }
