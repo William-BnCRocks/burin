@@ -528,7 +528,16 @@ test "a11y ARIA DOM mirror nests tabs inside tablist (including inside nav) and 
     try std.testing.expect(std.mem.indexOf(u8, html2, "<button type=\"button\" data-node-id=\"6\" tabindex=\"0\"") != null);
 }
 
-pub const MAX_SURFACE_ACTIONS: usize = 32;
+pub const MAX_SURFACE_ACTIONS: usize = 128;
+
+pub const ActionPageWindow = struct {
+    total_items: u32 = 0,
+    page_idx: u32 = 0,
+    total_pages: u32 = 1,
+    start_index: u32 = 0,
+    published_count: u32 = 0,
+    truncated: bool = false,
+};
 pub const MAX_EXPLICIT_NODE_INCARNATION: u64 = std.math.maxInt(u64) - (1 << 32);
 
 pub const ActionInvokeSource = enum(u8) {
@@ -688,6 +697,8 @@ pub const ActionSurface = struct {
     structure_changed: bool = false,
     items: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{}),
     count: u32 = 0,
+    truncated: bool = false,
+    dropped_count: u32 = 0,
     next_seq: u64 = 1,
     next_node_incarnation: u64 = 1,
     allocated_floor: u64 = 1,
@@ -700,17 +711,32 @@ pub const ActionSurface = struct {
     pending_reservation_cursor: u32 = 0,
 
     pub fn init(surface_id: u32) ActionSurface {
-        return .{
-            .surface_id = if (surface_id != 0) surface_id else 1,
-            .generation = 0,
-            .focused_action_id = 0,
-            .structure_changed = false,
-            .count = 0,
-            .next_seq = 1,
-            .next_node_incarnation = 1,
-            .allocated_floor = 1,
-            .max_published_incarnation = 0,
-        };
+        var out: ActionSurface = undefined;
+        out.initInPlace(surface_id);
+        return out;
+    }
+
+    /// Initializes a caller-allocated (possibly undefined) `ActionSurface` in place
+    /// without materializing the full action array on the stack.
+    pub fn initInPlace(self: *ActionSurface, surface_id: u32) void {
+        self.surface_id = if (surface_id != 0) surface_id else 1;
+        self.generation = 0;
+        self.focused_action_id = 0;
+        self.structure_changed = false;
+        for (&self.items) |*it| it.* = .{};
+        self.count = 0;
+        self.truncated = false;
+        self.dropped_count = 0;
+        self.next_seq = 1;
+        self.next_node_incarnation = 1;
+        self.allocated_floor = 1;
+        self.max_published_incarnation = 0;
+        @memset(&self.retired_incarnations, 0);
+        self.retired_count = 0;
+        self.retired_cursor = 0;
+        self.evicted_retired_max = 0;
+        @memset(&self.pending_reservations, 0);
+        self.pending_reservation_cursor = 0;
     }
 
     fn recordReservation(self: *ActionSurface, inc: u64) void {
@@ -778,6 +804,8 @@ pub const ActionSurface = struct {
             }
         }
         self.count = 0;
+        self.truncated = false;
+        self.dropped_count = 0;
         self.focused_action_id = 0;
         self.structure_changed = true;
         self.bumpGeneration();
@@ -806,6 +834,59 @@ pub const ActionSurface = struct {
 
     pub fn slice(self: *const ActionSurface) []const ActionItem {
         return self.items[0..self.count];
+    }
+
+    /// Returns the number of pages needed to iterate `self.count` published actions at `page_size`
+    /// (`page_size == 0` defaults to `MAX_SURFACE_ACTIONS`).
+    pub fn pageCount(self: *const ActionSurface, page_size: u32) u32 {
+        const eff_size: u32 = if (page_size == 0) @intCast(MAX_SURFACE_ACTIONS) else page_size;
+        if (self.count == 0) return 1;
+        return 1 + (self.count - 1) / eff_size;
+    }
+
+    /// Returns the slice of published actions on `page_idx` (clamped to valid pages;
+    /// `page_size == 0` defaults to `MAX_SURFACE_ACTIONS`).
+    pub fn slicePage(self: *const ActionSurface, page_idx: u32, page_size: u32) []const ActionItem {
+        if (self.count == 0) return self.items[0..0];
+        const eff_size: u32 = if (page_size == 0) @intCast(MAX_SURFACE_ACTIONS) else page_size;
+        const total = self.pageCount(eff_size);
+        const clamped_page = @min(page_idx, total - 1);
+        const start = std.math.mul(u32, clamped_page, eff_size) catch return self.items[0..0];
+        if (start >= self.count) return self.items[0..0];
+        const end = @min(self.count, start +| eff_size);
+        return self.items[start..end];
+    }
+
+    /// Publishes one paginated window from an arbitrarily large `all_items` slice into this surface
+    /// (`page_size == 0` defaults to `MAX_SURFACE_ACTIONS`). Sets `truncated = true` if `page_size`
+    /// exceeded `MAX_SURFACE_ACTIONS` and was clamped, or if `publish` truncated items.
+    pub fn publishPage(
+        self: *ActionSurface,
+        all_items: []const ActionItem,
+        page_idx: u32,
+        page_size: u32,
+    ) ActionPageWindow {
+        const max_cap: u32 = @intCast(MAX_SURFACE_ACTIONS);
+        const clamped_page_size = page_size > max_cap;
+        const eff_size: u32 = if (page_size == 0) max_cap else @min(page_size, max_cap);
+        const total_items: u32 = @intCast(@min(all_items.len, std.math.maxInt(u32)));
+        if (total_items == 0) {
+            self.publish(&.{});
+            return .{ .total_items = 0, .page_idx = 0, .total_pages = 1, .start_index = 0, .published_count = 0, .truncated = clamped_page_size };
+        }
+        const total_pages: u32 = 1 + (total_items - 1) / eff_size;
+        const clamped_page = @min(page_idx, total_pages - 1);
+        const start: usize = @intCast(std.math.mul(u32, clamped_page, eff_size) catch (total_items - 1));
+        const end: usize = @min(all_items.len, start + @as(usize, eff_size));
+        self.publish(all_items[start..end]);
+        return .{
+            .total_items = total_items,
+            .page_idx = clamped_page,
+            .total_pages = total_pages,
+            .start_index = @intCast(start),
+            .published_count = self.count,
+            .truncated = clamped_page_size or self.truncated,
+        };
     }
 
     pub fn findById(self: *const ActionSurface, action_id: u32) ?*const ActionItem {
@@ -837,9 +918,10 @@ pub const ActionSurface = struct {
     pub fn publish(self: *ActionSurface, new_items: []const ActionItem) void {
         var deduped: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
         var new_count: u32 = 0;
+        var dropped: u32 = 0;
         var explicit_focus_id: u32 = 0;
 
-        for (new_items) |raw| {
+        for (new_items, 0..) |raw, raw_idx| {
             if (raw.action_id == 0) continue;
             var exists = false;
             var j: u32 = 0;
@@ -850,7 +932,17 @@ pub const ActionSurface = struct {
                 }
             }
             if (exists) continue;
-            if (new_count >= MAX_SURFACE_ACTIONS) break;
+            if (new_count >= MAX_SURFACE_ACTIONS) {
+                var dup_dropped = false;
+                for (new_items[0..raw_idx]) |prev_raw| {
+                    if (prev_raw.action_id == raw.action_id) {
+                        dup_dropped = true;
+                        break;
+                    }
+                }
+                if (!dup_dropped) dropped +|= 1;
+                continue;
+            }
             var item = raw;
             if (raw.node_incarnation != 0) {
                 var matched_live_inc: u64 = 0;
@@ -997,6 +1089,8 @@ pub const ActionSurface = struct {
         }
 
         self.count = new_count;
+        self.dropped_count = dropped;
+        self.truncated = dropped > 0;
         var i: u32 = 0;
         while (i < new_count) : (i += 1) {
             self.items[i] = deduped[i];
@@ -1049,87 +1143,112 @@ pub const ActionSurface = struct {
     pub fn captureFromSnapshot(self: *ActionSurface, snap: *const A11ySnapshot) void {
         var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
         var n_items: usize = 0;
+        var overflow_dropped: u32 = 0;
         var i: u32 = 0;
-        while (i < snap.count and n_items < MAX_SURFACE_ACTIONS) : (i += 1) {
+        while (i < snap.count) : (i += 1) {
             const sn = &snap.nodes[i];
             if (sn.id == 0) continue;
             switch (sn.role) {
                 .button, .tab, .switch_ctrl, .link => {
-                    var item = ActionItem.initWithCaps(
-                        sn.id,
-                        sn.labelSlice(),
-                        ActionItem.capabilitiesForRole(sn.role),
-                        sn.focusable,
-                        sn.rect,
-                    );
-                    item.checked = sn.checked;
-                    item.node_incarnation = sn.node_incarnation;
-                    temp[n_items] = item;
-                    n_items += 1;
+                    if (n_items < MAX_SURFACE_ACTIONS) {
+                        var item = ActionItem.initWithCaps(
+                            sn.id,
+                            sn.labelSlice(),
+                            ActionItem.capabilitiesForRole(sn.role),
+                            sn.focusable,
+                            sn.rect,
+                        );
+                        item.checked = sn.checked;
+                        item.node_incarnation = sn.node_incarnation;
+                        temp[n_items] = item;
+                        n_items += 1;
+                    } else {
+                        overflow_dropped +|= 1;
+                    }
                 },
                 .input => {
                     if (!sn.focusable) continue;
-                    var item = ActionItem.initWithCaps(
-                        sn.id,
-                        sn.labelSlice(),
-                        ActionItem.capabilitiesForRole(sn.role),
-                        true,
-                        sn.rect,
-                    );
-                    item.checked = sn.checked;
-                    item.node_incarnation = sn.node_incarnation;
-                    temp[n_items] = item;
-                    n_items += 1;
+                    if (n_items < MAX_SURFACE_ACTIONS) {
+                        var item = ActionItem.initWithCaps(
+                            sn.id,
+                            sn.labelSlice(),
+                            ActionItem.capabilitiesForRole(sn.role),
+                            true,
+                            sn.rect,
+                        );
+                        item.checked = sn.checked;
+                        item.node_incarnation = sn.node_incarnation;
+                        temp[n_items] = item;
+                        n_items += 1;
+                    } else {
+                        overflow_dropped +|= 1;
+                    }
                 },
                 else => {},
             }
         }
         self.publish(temp[0..n_items]);
+        if (overflow_dropped > 0) {
+            self.dropped_count +|= overflow_dropped;
+            self.truncated = true;
+        }
     }
 
     /// Populates `ActionSurface` directly from a laid-out `LayoutArena`.
     pub fn captureFromArena(self: *ActionSurface, arena: *const layout.LayoutArena) void {
         var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
         var n_items: usize = 0;
+        var overflow_dropped: u32 = 0;
         const order = arena.order_buf[0..arena.order_len];
         for (order) |idx| {
-            if (n_items >= MAX_SURFACE_ACTIONS) break;
             const n = &arena.nodes[idx];
             if (!n.alive or n.id == 0) continue;
             switch (n.style.role) {
                 .button, .tab, .switch_ctrl, .link => {
-                    const lbl_len: usize = @min(@as(usize, n.label_len), 64);
-                    var item = ActionItem.initWithCaps(
-                        n.id,
-                        n.label[0..lbl_len],
-                        ActionItem.capabilitiesForRole(n.style.role),
-                        n.style.focusable,
-                        n.presentedRect(),
-                    );
-                    item.checked = n.style.checked;
-                    item.node_incarnation = n.incarnation;
-                    temp[n_items] = item;
-                    n_items += 1;
+                    if (n_items < MAX_SURFACE_ACTIONS) {
+                        const lbl_len: usize = @min(@as(usize, n.label_len), 64);
+                        var item = ActionItem.initWithCaps(
+                            n.id,
+                            n.label[0..lbl_len],
+                            ActionItem.capabilitiesForRole(n.style.role),
+                            n.style.focusable,
+                            n.presentedRect(),
+                        );
+                        item.checked = n.style.checked;
+                        item.node_incarnation = n.incarnation;
+                        temp[n_items] = item;
+                        n_items += 1;
+                    } else {
+                        overflow_dropped +|= 1;
+                    }
                 },
                 .input => {
                     if (!n.style.focusable) continue;
-                    const lbl_len: usize = @min(@as(usize, n.label_len), 64);
-                    var item = ActionItem.initWithCaps(
-                        n.id,
-                        n.label[0..lbl_len],
-                        ActionItem.capabilitiesForRole(n.style.role),
-                        true,
-                        n.presentedRect(),
-                    );
-                    item.checked = n.style.checked;
-                    item.node_incarnation = n.incarnation;
-                    temp[n_items] = item;
-                    n_items += 1;
+                    if (n_items < MAX_SURFACE_ACTIONS) {
+                        const lbl_len: usize = @min(@as(usize, n.label_len), 64);
+                        var item = ActionItem.initWithCaps(
+                            n.id,
+                            n.label[0..lbl_len],
+                            ActionItem.capabilitiesForRole(n.style.role),
+                            true,
+                            n.presentedRect(),
+                        );
+                        item.checked = n.style.checked;
+                        item.node_incarnation = n.incarnation;
+                        temp[n_items] = item;
+                        n_items += 1;
+                    } else {
+                        overflow_dropped +|= 1;
+                    }
                 },
                 else => {},
             }
         }
         self.publish(temp[0..n_items]);
+        if (overflow_dropped > 0) {
+            self.dropped_count +|= overflow_dropped;
+            self.truncated = true;
+        }
     }
 
     pub fn clearFocus(self: *ActionSurface) void {
@@ -1745,4 +1864,76 @@ test "A11ySnapshot.initInPlace works on a bounded 64KB stack thread" {
     var worker: Worker = .{ .arena = arena };
     try StackRunner.runWorkerOnBoundedStack(Worker, &worker, stack_budget);
     if (worker.err) |e| return e;
+}
+test "ActionSurface supports >32 actions up to 128, tracks overflow truncation, and paginates large action lists" {
+    var surf = ActionSurface.init(7);
+    var inbox: ActionInbox(16) = .{};
+
+    // 1. Publishing 80 actions (> old 32 cap) succeeds without truncation and navigates/invokes cleanly.
+    var many80: [80]ActionItem = @splat(.{});
+    for (0..80) |i| {
+        many80[i] = ActionItem.init(
+            @intCast(100 + i),
+            "Action",
+            true,
+            .{ 10.0, @as(f32, @floatFromInt(i)) * 24.0, 120.0, 22.0 },
+        );
+    }
+    surf.publish(&many80);
+    try std.testing.expectEqual(@as(u32, 80), surf.count);
+    try std.testing.expect(!surf.truncated);
+    try std.testing.expectEqual(@as(u32, 0), surf.dropped_count);
+    const inv = try surf.invokeById(179, .keyboard, &inbox);
+    try std.testing.expectEqual(@as(u32, 179), inv.action_id);
+    try std.testing.expectEqual(@as(u32, 3), surf.pageCount(32));
+    try std.testing.expectEqual(@as(usize, 16), surf.slicePage(2, 32).len);
+    try std.testing.expectEqual(@as(u32, 1), surf.pageCount(std.math.maxInt(u32)));
+
+    // 2. Publishing 160 actions records truncation cleanly, and publishPage exposes all 160 across 2 pages.
+    var many160: [160]ActionItem = @splat(.{});
+    for (0..160) |i| {
+        many160[i] = ActionItem.init(
+            @intCast(1000 + i),
+            "Item",
+            true,
+            .{ 0.0, @as(f32, @floatFromInt(i)) * 20.0, 100.0, 18.0 },
+        );
+    }
+    surf.publish(&many160);
+    try std.testing.expectEqual(@as(u32, MAX_SURFACE_ACTIONS), surf.count);
+    try std.testing.expect(surf.truncated);
+    try std.testing.expectEqual(@as(u32, 160 - MAX_SURFACE_ACTIONS), surf.dropped_count);
+
+    const w0 = surf.publishPage(&many160, 0, 100);
+    try std.testing.expectEqual(@as(u32, 160), w0.total_items);
+    try std.testing.expectEqual(@as(u32, 2), w0.total_pages);
+    try std.testing.expectEqual(@as(u32, 0), w0.page_idx);
+    try std.testing.expectEqual(@as(u32, 100), w0.published_count);
+    try std.testing.expect(!w0.truncated);
+
+    const w1 = surf.publishPage(&many160, 1, 100);
+    try std.testing.expectEqual(@as(u32, 1), w1.page_idx);
+    try std.testing.expectEqual(@as(u32, 100), w1.start_index);
+    try std.testing.expectEqual(@as(u32, 60), w1.published_count);
+    try std.testing.expectEqual(@as(u32, 1159), surf.slice()[59].action_id);
+
+    // 3. page_size == 0 defaults consistently to MAX_SURFACE_ACTIONS across pageCount/slicePage/publishPage,
+    //    and page_size > MAX_SURFACE_ACTIONS marks ActionPageWindow.truncated = true.
+    try std.testing.expectEqual(@as(u32, 1), surf.pageCount(0));
+    try std.testing.expectEqual(@as(usize, 60), surf.slicePage(0, 0).len);
+    const w_clamped = surf.publishPage(&many160, 0, 200);
+    try std.testing.expect(w_clamped.truncated);
+    try std.testing.expectEqual(@as(u32, MAX_SURFACE_ACTIONS), w_clamped.published_count);
+
+    // 4. Duplicate dropped action IDs past MAX_SURFACE_ACTIONS count once.
+    var dup_over: [MAX_SURFACE_ACTIONS + 3]ActionItem = @splat(.{});
+    for (0..MAX_SURFACE_ACTIONS) |i| {
+        dup_over[i] = ActionItem.init(@intCast(2000 + i), "Base", true, .{ 0, 0, 40, 20 });
+    }
+    dup_over[MAX_SURFACE_ACTIONS] = ActionItem.init(9999, "Dup", true, .{ 0, 0, 40, 20 });
+    dup_over[MAX_SURFACE_ACTIONS + 1] = ActionItem.init(9999, "Dup", true, .{ 0, 0, 40, 20 });
+    dup_over[MAX_SURFACE_ACTIONS + 2] = ActionItem.init(9999, "Dup", true, .{ 0, 0, 40, 20 });
+    surf.publish(&dup_over);
+    try std.testing.expect(surf.truncated);
+    try std.testing.expectEqual(@as(u32, 1), surf.dropped_count);
 }

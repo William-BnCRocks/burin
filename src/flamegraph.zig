@@ -156,6 +156,7 @@ pub const Flamegraph = struct {
         h: f32,
         lane_stride: f32,
     ) !void {
+        _ = ga;
         try ui.card(x, y, w, h, 16.0, true);
 
         const label_gutter: f32 = 132.0;
@@ -176,7 +177,7 @@ pub const Flamegraph = struct {
             var tbuf: [16]u8 = undefined;
             const t_int: u32 = @intFromFloat(@round(t_us));
             const t_str = std.fmt.bufPrint(&tbuf, "{d} US", .{t_int}) catch "US";
-            try ga.emitText(ui.buf, &ui.len, t_str, @min(x + w - 48.0, tx + 4.0), y + 16.0, 10, .{ 0.58, 0.65, 0.76, 1.0 }, null);
+            try ui.emitText(t_str, @min(x + w - 48.0, tx + 4.0), y + 16.0, 10, .{ 0.58, 0.65, 0.76, 1.0 }, null);
         }
 
         // Lane headers & background rails.
@@ -198,7 +199,7 @@ pub const Flamegraph = struct {
                 .radii = .{ 2, 2, 2, 2 },
                 .fill_rgba = lane.accent,
             });
-            try ga.emitText(ui.buf, &ui.len, lane.titleSlice(), x + 28.0, ly + 6.0, 11, .{ 0.90, 0.94, 0.99, 1.0 }, null);
+            try ui.emitText(lane.titleSlice(), x + 28.0, ly + 6.0, 11, .{ 0.90, 0.94, 0.99, 1.0 }, null);
         }
 
         // Spans.
@@ -215,7 +216,7 @@ pub const Flamegraph = struct {
                 .border_width = if (is_sel) 1.6 else 1.0,
             });
             if (r[2] >= 36.0) {
-                try ga.emitText(ui.buf, &ui.len, sp.labelSlice(), r[0] + 6.0, r[1] + 5.0, 10, .{ 0.04, 0.06, 0.12, 1.0 }, .{ r[0], r[1], r[2] - 4.0, r[3] });
+                try ui.emitText(sp.labelSlice(), r[0] + 6.0, r[1] + 5.0, 10, .{ 0.04, 0.06, 0.12, 1.0 }, .{ r[0], r[1], r[2] - 4.0, r[3] });
             }
         }
     }

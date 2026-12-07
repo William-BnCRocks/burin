@@ -6,7 +6,7 @@ const layout = @import("layout.zig");
 
 pub const MULTIPLEX_MAGIC: u32 = 0x32565445; // "ETV2" in little-endian wire order
 pub const MULTIPLEX_VERSION: u16 = 2;
-pub const MAX_SURFACE_NODES: usize = a11y.MAX_SURFACE_ACTIONS;
+pub const MAX_SURFACE_NODES: usize = 32;
 pub const MAX_RETAINED_SNAPSHOTS: usize = 8;
 pub const RELIABLE_INPUT_CAP: usize = 64;
 pub const MAX_NODE_LABEL: usize = 64;
@@ -385,7 +385,7 @@ pub const HitTestSnapshot = struct {
 
     pub fn matchesLiveSurface(self: *const HitTestSnapshot, surface: *const a11y.ActionSurface) bool {
         const live_count: usize = @intCast(surface.count);
-        if (!self.valid or self.item_count != live_count) return false;
+        if (!self.valid or live_count > MAX_SURFACE_NODES or self.item_count != live_count) return false;
         for (0..live_count) |i| {
             const a = &self.items[i];
             const b = &surface.items[i];
@@ -462,20 +462,37 @@ pub const DualTrackSurface = struct {
     /// allocated outside the struct's lifetime so destroying and re-creating a surface for the
     /// same `surface_id` never restarts `surface_incarnation` at `1`.
     pub fn init(surface_id: u32, surface_capabilities: ActionCapabilities, mode: PresentationMode) DualTrackSurface {
+        var out: DualTrackSurface = undefined;
+        out.initInPlace(surface_id, surface_capabilities, mode);
+        return out;
+    }
+
+    /// Initializes a caller-allocated (possibly undefined) `DualTrackSurface` in place
+    /// without materializing the full struct on the stack.
+    pub fn initInPlace(self: *DualTrackSurface, surface_id: u32, surface_capabilities: ActionCapabilities, mode: PresentationMode) void {
         const sid = if (surface_id != 0) surface_id else 1;
         const inc = nextSurfaceIncarnation();
-        return .{
-            .surface_id = sid,
-            .surface_capabilities = surface_capabilities,
-            .presentation_mode = mode,
-            .action_surface = a11y.ActionSurface.init(sid),
-            .frame = .{
-                .surface_incarnation = inc,
-                .presentation_frame_id = 0,
-                .hit_test_snapshot_id = 0,
-                .action_gen = 0,
-            },
+        self.surface_id = sid;
+        self.surface_capabilities = surface_capabilities;
+        self.presentation_mode = mode;
+        self.frame = .{
+            .surface_incarnation = inc,
+            .presentation_frame_id = 0,
+            .hit_test_snapshot_id = 0,
+            .action_gen = 0,
         };
+        self.action_surface.initInPlace(sid);
+        for (&self.snapshots) |*sn| sn.* = .{};
+        self.snapshot_write_cursor = 0;
+        self.last_retained_snapshot_slot = 0;
+        self.has_retained_snapshot = false;
+        self.next_hit_test_snapshot_id = 1;
+        self.pending_media = .{};
+        self.dropped_media_frames = 0;
+        for (&self.input_ring) |*cmd| cmd.* = .{};
+        self.input_head = 0;
+        self.input_tail = 0;
+        self.next_wire_seq = 1;
     }
 
     /// Initializes a `DualTrackSurface` with an explicit caller-supplied `surface_incarnation`
@@ -606,7 +623,8 @@ pub const DualTrackSurface = struct {
     ) FrameIdentity {
         self.frame.action_gen = self.action_surface.generation;
         self.frame.presentation_frame_id += 1;
-        if (retain_hit_test_snapshot) {
+        const live_count: usize = @intCast(self.action_surface.count);
+        if (retain_hit_test_snapshot and live_count <= MAX_SURFACE_NODES) {
             self.frame.hit_test_snapshot_id = self.next_hit_test_snapshot_id;
             self.next_hit_test_snapshot_id +|= 1;
             const slot = self.snapshot_write_cursor;
@@ -614,7 +632,6 @@ pub const DualTrackSurface = struct {
             snap.valid = true;
             snap.frame = self.frame;
             snap.last_presentation_frame_id = self.frame.presentation_frame_id;
-            const live_count: usize = @intCast(self.action_surface.count);
             snap.item_count = live_count;
             for (0..live_count) |i| {
                 snap.items[i] = self.action_surface.items[i];
@@ -623,6 +640,10 @@ pub const DualTrackSurface = struct {
             self.last_retained_snapshot_slot = slot;
             self.has_retained_snapshot = true;
             self.snapshot_write_cursor = (slot + 1) % MAX_RETAINED_SNAPSHOTS;
+        } else if (retain_hit_test_snapshot) {
+            // Surface exceeds MAX_SURFACE_NODES; do not retain a truncated hit-test snapshot
+            // so spatial clicks referencing this frame safely return .expired_frame.
+            self.frame.hit_test_snapshot_id = 0;
         } else if (self.has_retained_snapshot) {
             const snap = &self.snapshots[self.last_retained_snapshot_slot];
             if (snap.valid and
@@ -773,8 +794,7 @@ pub const DualTrackSurface = struct {
         }
         const snap = self.findRetainedSnapshot(expected_frame_id) orelse {
             return .{ .status = .expired_frame, .latest_frame = latest };
-        }
-        ;
+        };
         const hit_idx = snap.hitTestTopmostIndex(x, y) orelse {
             return .{ .status = .target_not_found, .latest_frame = latest };
         };
@@ -1023,12 +1043,12 @@ test "3D scene prop capability enforcement, focus skips non-focusable props, and
     try std.testing.expectError(error.ActionDisabled, surf.action_surface.invokeById(301, .uia_invoke, &inbox));
     try std.testing.expectError(error.ActionDisabled, surf.action_surface.invokeAtPoint(150.0, 140.0, &inbox));
 
-    // Deduplication before capacity limit in publishSemantic: 32 copies of 301 followed by 302 retains both.
-    var dup_nodes: [33]SemanticNode = undefined;
-    for (0..32) |i| {
+    // Deduplication before capacity limit in publishSemantic: MAX_SURFACE_NODES copies of 301 followed by 302 retains both.
+    var dup_nodes: [MAX_SURFACE_NODES + 1]SemanticNode = undefined;
+    for (0..MAX_SURFACE_NODES) |i| {
         dup_nodes[i] = nodes_prop_only[0];
     }
-    dup_nodes[32] = nodes_prop_only[1];
+    dup_nodes[MAX_SURFACE_NODES] = nodes_prop_only[1];
     surf.publishSemantic(&dup_nodes);
     try std.testing.expectEqual(@as(u32, 2), surf.action_surface.count);
     try std.testing.expect(surf.findLiveItem(302) != null);
@@ -1451,4 +1471,57 @@ test "DualTrackSurface handles near-limit explicit incarnations, pre-allocated r
 
     const node_78_idx = try arena.upsertNode(78, 1, .{ .width = 40, .height = 20, .role = .button, .focusable = true }, "UpperReserve");
     try std.testing.expect(arena.nodes[node_78_idx].incarnation > alloc_after_near);
+}
+
+test "DualTrackSurface.initInPlace and publishSemantic fit safely on a bounded 64 KiB thread stack" {
+    const builtin = @import("builtin");
+    if (builtin.single_threaded or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const Worker = struct {
+        ok: bool = false,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+        fn runInner(self: *@This()) !void {
+            const surf = try std.testing.allocator.create(DualTrackSurface);
+            defer std.testing.allocator.destroy(surf);
+            surf.initInPlace(11, ActionCapabilities.uiButton(), .media_frame);
+            const nodes = [_]SemanticNode{
+                SemanticNode.init(1, "Apply", ActionCapabilities.uiButton(), true, .{ 10, 10, 100, 32 }),
+            };
+            surf.publishSemantic(&nodes);
+            _ = surf.presentFrame(320, 240, 0x1234, true);
+            self.ok = (surf.action_surface.count == 1);
+        }
+    };
+    var worker: Worker = .{};
+    const t = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, Worker.run, .{&worker});
+    t.join();
+    if (worker.err) |e| return e;
+    try std.testing.expect(worker.ok);
+}
+
+test "DualTrackSurface.presentFrame does not retain truncated hit-test snapshot when action count exceeds MAX_SURFACE_NODES" {
+    const alloc = std.testing.allocator;
+    const surf = try alloc.create(DualTrackSurface);
+    defer alloc.destroy(surf);
+    surf.initInPlace(1, .{ .invoke = true, .focus = true }, .media_frame);
+
+    var items: [MAX_SURFACE_NODES + 1]a11y.ActionItem = @splat(.{});
+    for (0..items.len) |i| {
+        // Place all items overlapping at (0, 0, 100, 40) so dropping the topmost item would mis-hit an occluded item.
+        items[i] = a11y.ActionItem.init(@intCast(100 + i), "Over", true, .{ 0, 0, 100, 40 });
+    }
+    surf.publishActionItems(&items);
+    try std.testing.expectEqual(@as(u32, MAX_SURFACE_NODES + 1), surf.action_surface.count);
+
+    const f = surf.presentFrame(320, 240, 0xCAFE, true);
+    try std.testing.expectEqual(@as(u64, 0), f.hit_test_snapshot_id);
+    try std.testing.expect(surf.findRetainedSnapshot(f.presentation_frame_id) == null);
+
+    const res = surf.resolveSpatialAction(f.surface_incarnation, f.presentation_frame_id, 50.0, 20.0, .invoke);
+    try std.testing.expectEqual(ActionStatus.expired_frame, res.status);
 }

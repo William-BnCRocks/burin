@@ -133,6 +133,7 @@ pub const ToastStack = struct {
         anchor_y: f32,
         toast_w: f32,
     ) !void {
+        _ = ga;
         var i: u32 = 0;
         while (i < self.active_count) : (i += 1) {
             const it = &self.items[i];
@@ -149,7 +150,7 @@ pub const ToastStack = struct {
                 .border_width = 1.4,
                 .shadow_blur = 14.0,
                 .shadow_offset_y = 4.0,
-                .kind = @intFromEnum(instance.Kind.backdrop_blur),
+                .kind = @backingInt(instance.Kind.backdrop_blur),
                 .flags = instance.Instance.FLAG_SPECULAR_RIM,
             });
 
@@ -160,8 +161,8 @@ pub const ToastStack = struct {
                 .fill_rgba = accent,
             });
 
-            try ga.emitText(ui.buf, &ui.len, it.titleSlice(), anchor_x + 20.0, ty + 11.0, 11, .{ 0.96, 0.98, 1.0, 1.0 }, null);
-            try ga.emitText(ui.buf, &ui.len, it.detailSlice(), anchor_x + 20.0, ty + 29.0, 10, .{ 0.72, 0.79, 0.89, 1.0 }, null);
+            try ui.emitText(it.titleSlice(), anchor_x + 20.0, ty + 11.0, 11, .{ 0.96, 0.98, 1.0, 1.0 }, null);
+            try ui.emitText(it.detailSlice(), anchor_x + 20.0, ty + 29.0, 10, .{ 0.72, 0.79, 0.89, 1.0 }, null);
 
             // Bottom TTL countdown bar.
             const bar_w = (toast_w - 24.0) * life_rem;

@@ -10,7 +10,7 @@ pub const MAX_DOCK_LEAVES: u32 = 16;
 
 pub const SplitAxis = enum(u8) {
     horizontal, // Left / Right split
-    vertical,   // Top / Bottom split
+    vertical, // Top / Bottom split
 };
 
 pub const DockNode = struct {
@@ -171,6 +171,7 @@ pub const DockTree = struct {
     }
 
     pub fn emitFrames(self: *const DockTree, ui: *kit.DrawBuilder, ga: *atlas_mod.GlyphAtlas) !void {
+        _ = ga;
         var i: u16 = 0;
         while (i < self.node_count) : (i += 1) {
             const n = &self.nodes[i];
@@ -185,7 +186,7 @@ pub const DockTree = struct {
                     .border_rgba = .{ n.accent[0], n.accent[1], n.accent[2], 0.55 },
                     .border_width = 1.0,
                 });
-                try ga.emitText(ui.buf, &ui.len, n.titleSlice(), r[0] + 12.0, r[1] + 9.0, 11, .{ 0.94, 0.97, 1.0, 1.0 }, null);
+                try ui.emitText(n.titleSlice(), r[0] + 12.0, r[1] + 9.0, 11, .{ 0.94, 0.97, 1.0, 1.0 }, null);
             } else {
                 const dr = self.dividerRect(i);
                 const handle_w = if (n.axis == .horizontal) 2.5 else @min(36.0, dr[2] * 0.25);

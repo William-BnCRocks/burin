@@ -179,6 +179,7 @@ pub const PopoverMenu = struct {
         ga: *atlas_mod.GlyphAtlas,
         solved: SolvedPopover,
     ) !void {
+        _ = ga;
         const r = solved.rect;
         try ui.push(.{
             .rect = r,
@@ -189,7 +190,7 @@ pub const PopoverMenu = struct {
             .border_width = 1.4,
             .shadow_blur = 20.0,
             .shadow_offset_y = 6.0,
-            .kind = @intFromEnum(instance.Kind.backdrop_blur),
+            .kind = @backingInt(instance.Kind.backdrop_blur),
             .flags = instance.Instance.FLAG_SPECULAR_RIM,
         });
 
@@ -223,11 +224,11 @@ pub const PopoverMenu = struct {
             else
                 .{ 0.86, 0.90, 0.96, 1.0 };
 
-            try ga.emitText(ui.buf, &ui.len, it.labelSlice(), r[0] + 18.0, cy + 8.0, 11, t_col, null);
+            try ui.emitText(it.labelSlice(), r[0] + 18.0, cy + 8.0, 11, t_col, null);
             const sc = it.shortcutSlice();
             if (sc.len > 0) {
                 const sc_w = atlas_mod.GlyphAtlas.measureWidth(sc, 10);
-                try ga.emitText(ui.buf, &ui.len, sc, r[0] + r[2] - 18.0 - sc_w, cy + 9.0, 10, .{ 0.55, 0.65, 0.78, 1.0 }, null);
+                try ui.emitText(sc, r[0] + r[2] - 18.0 - sc_w, cy + 9.0, 10, .{ 0.55, 0.65, 0.78, 1.0 }, null);
             }
             cy += 30.0;
 
@@ -258,4 +259,25 @@ test "popover menu flips above anchor when near bottom viewport edge" {
     try std.testing.expect(solved.flipped_x);
     try std.testing.expect(solved.rect[0] + solved.rect[2] <= 950.0);
     try std.testing.expect(solved.rect[1] < 460.0);
+}
+
+test "PopoverMenu.emit respects DrawBuilder.initTruncating without returning InstanceBufferFull" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.initInPlace();
+
+    var pm: PopoverMenu = .{};
+    pm.reset();
+    try pm.addItem(MenuItem.init(1, "COPY", "CTRL+C", false, false));
+    try pm.addItem(MenuItem.init(2, "PASTE", "CTRL+V", false, false));
+    pm.open();
+    pm.step(0.1);
+
+    var tiny_buf: [2]instance.Instance = @splat(.{});
+    var ui = kit.DrawBuilder.initTruncating(&tiny_buf, theme.resolve(true), ga);
+    try pm.emit(&ui, ga, .{ .rect = .{ 40, 40, 180, 96 }, .flipped_x = false, .flipped_y = false });
+    try std.testing.expectEqual(@as(u32, 2), ui.len);
+    try std.testing.expect(ui.truncated);
+    try std.testing.expect(ui.dropped_instances > 0);
 }

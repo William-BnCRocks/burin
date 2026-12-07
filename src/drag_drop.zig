@@ -166,6 +166,7 @@ pub const DragDropSystem = struct {
         ui: *kit.DrawBuilder,
         ga: *atlas_mod.GlyphAtlas,
     ) !void {
+        _ = ga;
         var i: u32 = 0;
         while (i < self.zone_count) : (i += 1) {
             const z = &self.zones[i];
@@ -184,7 +185,7 @@ pub const DragDropSystem = struct {
                     .{ z.accent[0], z.accent[1], z.accent[2], 0.38 },
                 .border_width = if (is_hov) 2.0 else 1.0,
             });
-            try ga.emitText(ui.buf, &ui.len, z.titleSlice(), r[0] + 14.0, r[1] + 12.0, 11, z.accent, null);
+            try ui.emitText(z.titleSlice(), r[0] + 14.0, r[1] + 12.0, 11, z.accent, null);
         }
 
         if (self.dragging) {
@@ -199,11 +200,11 @@ pub const DragDropSystem = struct {
                 .border_width = 1.6,
                 .shadow_blur = 16.0,
                 .shadow_offset_y = 6.0,
-                .kind = @intFromEnum(instance.Kind.backdrop_blur),
+                .kind = @backingInt(instance.Kind.backdrop_blur),
                 .flags = instance.Instance.FLAG_SPECULAR_RIM,
             });
             const lbl = self.payload_label[0..self.payload_label_len];
-            try ga.emitText(ui.buf, &ui.len, lbl, gx + 14.0, gy + 14.0, 11, .{ 0.96, 0.98, 1.0, 1.0 }, null);
+            try ui.emitText(lbl, gx + 14.0, gy + 14.0, 11, .{ 0.96, 0.98, 1.0, 1.0 }, null);
         }
     }
 };

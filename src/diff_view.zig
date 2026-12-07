@@ -487,7 +487,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
             a11y_out: ?[]a11y.ActionItem,
         ) !EmitResult {
             try ui.card(x, y, w, h, 16.0, true);
-            try ga.emitText(ui.buf, &ui.len, title, x + 18.0, y + 16.0, 12, .{ 0.58, 0.64, 0.72, 1.0 }, .{ x + 16.0, y + 10.0, @max(0.0, w - 260.0), 26.0 });
+            try ui.emitText(title, x + 18.0, y + 16.0, 12, .{ 0.58, 0.64, 0.72, 1.0 }, .{ x + 16.0, y + 10.0, @max(0.0, w - 260.0), 26.0 });
 
             var add_buf: [20]u8 = undefined;
             const add_str = std.fmt.bufPrint(&add_buf, "+{d} ADDED", .{self.added_count}) catch "+0";
@@ -609,7 +609,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                     std.fmt.bufPrint(&num_buf, "{d:0>3} {s}", .{ lno, marker }) catch marker
                 else
                     std.fmt.bufPrint(&num_buf, "{d:0>2} {s}", .{ lno, marker }) catch marker;
-                try ga.emitText(ui.buf, &ui.len, num_str, x + 20.0, ry + 7.0, 10, m_col, null);
+                try ui.emitText(num_str, x + 20.0, ry + 7.0, 10, m_col, null);
 
                 const code_x = if (lno >= 100) x + 70.0 else x + 64.0;
                 const code_clip = [4]f32{ code_x - 4.0, ry, @max(0.0, (x + w - 16.0) - (code_x - 4.0)), row_h };
@@ -622,13 +622,13 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                     const sub = code_str[tok.start..tok.end];
                     const tx = code_x + @as(f32, @floatFromInt(tok.start)) * char_adv;
                     const tcol = syntax.colorForKind(tok.kind);
-                    try ga.emitText(ui.buf, &ui.len, sub, tx, ry + 7.0, 10, tcol, code_clip);
+                    try ui.emitText(sub, tx, ry + 7.0, 10, tcol, code_clip);
                     if (tok.end > rendered_end) rendered_end = tok.end;
                 }
                 if (rendered_end < code_str.len) {
                     const tail = code_str[rendered_end..];
                     const tx = code_x + @as(f32, @floatFromInt(rendered_end)) * char_adv;
-                    try ga.emitText(ui.buf, &ui.len, tail, tx, ry + 7.0, 10, syntax.colorForKind(.plain), code_clip);
+                    try ui.emitText(tail, tx, ry + 7.0, 10, syntax.colorForKind(.plain), code_clip);
                 }
 
                 if (opts.emit_row_a11y and opts.action_id_base != 0) {
@@ -694,9 +694,7 @@ pub fn DiffBufferOf(comptime cfg: DiffConfig) type {
                 const status_x = x + 190.0;
                 const status_w = @max(0.0, result.prev_page_rect[0] - status_x - 8.0);
                 if (status_w >= 60.0) {
-                    try ga.emitText(
-                        ui.buf,
-                        &ui.len,
+                    try ui.emitText(
                         status_str,
                         status_x,
                         footer_y + 7.0,
@@ -796,6 +794,7 @@ fn emitNavButton(
     label: []const u8,
     enabled: bool,
 ) !void {
+    _ = ga;
     const fill: theme.Color = if (enabled) .{ 0.11, 0.18, 0.30, 0.92 } else .{ 0.06, 0.09, 0.14, 0.55 };
     const border: theme.Color = if (enabled) .{ 0.22, 0.74, 0.97, 0.55 } else .{ 1.0, 1.0, 1.0, 0.08 };
     const text_col: theme.Color = if (enabled) .{ 0.90, 0.95, 1.0, 1.0 } else .{ 0.42, 0.48, 0.58, 0.75 };
@@ -806,7 +805,7 @@ fn emitNavButton(
         .border_rgba = border,
         .border_width = 1.0,
     });
-    try ga.emitText(ui.buf, &ui.len, label, rect[0] + 8.0, rect[1] + 7.0, 10, text_col, rect);
+    try ui.emitText(label, rect[0] + 8.0, rect[1] + 7.0, 10, text_col, rect);
 }
 
 pub const DiffBuffer = DiffBufferOf(.{});

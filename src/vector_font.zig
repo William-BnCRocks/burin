@@ -319,6 +319,7 @@ pub const VectorFont = struct {
         ctrl_color: theme.Color,
         anim_t: f32,
     ) !void {
+        _ = ga;
         const bx = box_rect[0];
         const by = box_rect[1];
         const bw = box_rect[2];
@@ -428,7 +429,7 @@ pub const VectorFont = struct {
 
         var cp_buf: [24]u8 = undefined;
         const cp_str = std.fmt.bufPrint(&cp_buf, "U+{X:0>4} ({d} SEGS)", .{ @as(u32, glyph.codepoint), glyph.seg_count }) catch "GLYPH";
-        try ga.emitText(ui.buf, &ui.len, cp_str, bx + 12.0, by + bh - 20.0, 10, .{ 0.65, 0.74, 0.86, 1.0 }, null);
+        try ui.emitText(cp_str, bx + 12.0, by + bh - 20.0, 10, .{ 0.65, 0.74, 0.86, 1.0 }, null);
     }
 };
 
