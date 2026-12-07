@@ -17,6 +17,13 @@ extern "C" {
 #define BURIN_LINUX_ERR_UNSUPPORTED -3
 #define BURIN_LINUX_ERR_BACKEND     -4
 
+/* Active Linux desktop tray backend reported by burin_linux_status_item_backend(). */
+typedef enum BurinLinuxTrayBackend {
+    BURIN_LINUX_TRAY_NONE     = 0, /* No tray available; caller must keep foreground window usable. */
+    BURIN_LINUX_TRAY_SNI_DBUS = 1, /* D-Bus org.kde.StatusNotifierItem + com.canonical.dbusmenu. */
+    BURIN_LINUX_TRAY_XEMBED   = 2  /* X11 / XWayland _NET_SYSTEM_TRAY_S<screen> XEmbed fallback. */
+} BurinLinuxTrayBackend;
+
 /* Runs the embeddable Linux Wayland/XDG desktop host runtime.
  * Connects to the active Wayland compositor (`wl_display_connect`), binds `wl_compositor`,
  * `wl_shm`, `xdg_wm_base`, `wl_seat` (`wl_pointer` + `wl_keyboard`), and `wl_data_device_manager`,
@@ -43,11 +50,33 @@ void burin_linux_apply_backdrop(
 );
 int  burin_linux_is_low_power_mode_active(void);
 
-/* StatusNotifierItem / tray menu (returns BURIN_LINUX_ERR_UNSUPPORTED when no D-Bus StatusNotifier bridge is active)
- * & global/window shortcut registration. */
-int  burin_linux_status_item_init(const char *app_id_utf8, const char *tooltip_utf8);
-int  burin_linux_status_item_set_menu(const BurinStatusMenuItem *items, size_t item_count);
-void burin_linux_status_item_destroy(void);
+/* Live Linux desktop tray / StatusNotifierItem API (zero compile-time link dependencies;
+ * dynamically loads `libdbus-1.so.3` and `libX11.so.6` via dlopen).
+ *
+ * Runtime prerequisites & fallback order:
+ *   1. StatusNotifierItem (Wayland & X11): requires an active D-Bus session bus
+ *      (`DBUS_SESSION_BUS_ADDRESS`), `libdbus-1.so.3`, and a live `org.kde.StatusNotifierWatcher`
+ *      owner (KDE Plasma, GNOME AppIndicator extension, Waybar, XFCE, MATE, Cinnamon, LXQt).
+ *      Exports `/StatusNotifierItem` (`org.kde.StatusNotifierItem`) and `/MenuBar`
+ *      (`com.canonical.dbusmenu`).
+ *   2. XEmbed fallback (X11 / XWayland): when no `StatusNotifierWatcher` is present, checks
+ *      `DISPLAY`, loads `libX11.so.6`, and docks via `_NET_SYSTEM_TRAY_S<screen>` only if a
+ *      live XEmbed tray manager owns the selection.
+ *   3. No tray available: returns `BURIN_LINUX_ERR_UNSUPPORTED` (`-3`). Callers MUST check this
+ *      return code before hiding their foreground window so the app remains reachable.
+ *
+ * Callback convention:
+ *   - `command_id == 0` signals primary tray icon activation (`Activate` / left-click).
+ *   - `command_id != 0` signals the clicked enabled menu item's `BurinStatusMenuItem.id`. */
+int                   burin_linux_status_item_init(const char *app_id_utf8, const char *tooltip_utf8);
+int                   burin_linux_status_item_set_tooltip_utf8(const char *tooltip_utf8);
+int                   burin_linux_status_item_set_menu(const BurinStatusMenuItem *items, size_t item_count);
+void                  burin_linux_status_item_set_callback(BurinDesktopStatusCommandFn cb, void *user_data);
+int                   burin_linux_status_item_poll(int timeout_ms);
+BurinLinuxTrayBackend burin_linux_status_item_backend(void);
+void                  burin_linux_status_item_destroy(void);
+
+/* Global/window shortcut registration. */
 int  burin_linux_register_hotkey(int32_t id, uint32_t modifiers, uint32_t keysym);
 int  burin_linux_unregister_hotkey(int32_t id);
 
