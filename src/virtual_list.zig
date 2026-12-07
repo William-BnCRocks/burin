@@ -150,7 +150,7 @@ pub const VirtualSelection = struct {
     }
 };
 
-fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
+pub fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
     if (slice.len <= max_bytes) return slice.len;
     var end = max_bytes;
     while (end > 0 and (slice[end] & 0xC0) == 0x80) {
@@ -159,118 +159,243 @@ fn utf8SafePrefixLen(slice: []const u8, max_bytes: usize) usize {
     return end;
 }
 
-/// Static-capacity Fenwick (Binary Indexed Tree) height index for virtualized lists
-/// up to 65,536 variable-height rows.
-/// Zero recursion, zero heap allocations after startup, O(log N) updates and scroll queries.
-pub const VirtualHeightIndex = struct {
-    heights: [MAX_VIRTUAL_ITEMS]f32 = @splat(0.0),
-    /// 1-indexed Fenwick tree storing prefix sums in f64 for drift-free accumulation.
-    bit: [MAX_VIRTUAL_ITEMS + 1]f64 = @splat(0.0),
+/// Static-capacity Fenwick (Binary Indexed Tree) height index for variable-height virtualized
+/// lists up to `max_items` rows. Zero recursion, zero heap allocations after startup,
+/// O(log N) updates and scroll queries.
+pub fn VirtualHeightIndexType(comptime max_items: u32) type {
+    comptime {
+        assert(max_items >= 1);
+    }
+    const max_step: usize = @as(usize, 1) << @intCast(std.math.log2_int(u32, max_items));
+    return struct {
+        const Self = @This();
+        pub const MAX_ITEMS: u32 = max_items;
+
+        heights: [max_items]f32 = @splat(0.0),
+        /// 1-indexed Fenwick tree storing prefix sums in f64 for drift-free accumulation.
+        bit: [max_items + 1]f64 = @splat(0.0),
+        item_count: u32 = 0,
+        total_height: f64 = 0.0,
+
+        pub fn reset(self: *Self) void {
+            @memset(&self.heights, 0.0);
+            @memset(&self.bit, 0.0);
+            self.item_count = 0;
+            self.total_height = 0.0;
+        }
+
+        /// Initializes `count` items with a uniform estimated height in O(N).
+        pub fn initUniform(self: *Self, count: u32, default_height: f32) void {
+            assert(count <= max_items);
+            assert(std.math.isFinite(default_height) and default_height >= 0.0);
+            self.reset();
+            self.item_count = count;
+            const dh: f64 = @floatCast(default_height);
+            self.total_height = dh * @as(f64, @floatFromInt(count));
+
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                self.heights[i] = default_height;
+                const idx: usize = i + 1;
+                self.bit[idx] += dh;
+                const parent = idx + (idx & (~idx +% 1));
+                if (parent <= count) {
+                    self.bit[parent] += self.bit[idx];
+                }
+            }
+        }
+
+        /// Updates the height of item `index` in O(log N).
+        pub fn setHeight(self: *Self, index: u32, new_height: f32) void {
+            assert(index < self.item_count);
+            assert(std.math.isFinite(new_height) and new_height >= 0.0);
+
+            const old_h: f64 = @floatCast(self.heights[index]);
+            const new_h: f64 = @floatCast(new_height);
+            const delta = new_h - old_h;
+            self.heights[index] = new_height;
+            self.total_height += delta;
+
+            var idx: usize = index + 1;
+            while (idx <= self.item_count) {
+                self.bit[idx] += delta;
+                idx += idx & (~idx +% 1);
+            }
+        }
+
+        /// Returns the cumulative Y offset of item `index` (sum of heights[0..index]) in O(log N).
+        pub fn offsetOf(self: *const Self, index: u32) f32 {
+            assert(index <= self.item_count);
+            var sum: f64 = 0.0;
+            var idx: usize = index;
+            while (idx > 0) {
+                sum += self.bit[idx];
+                idx -= idx & (~idx +% 1);
+            }
+            return @floatCast(sum);
+        }
+
+        /// Finds the first item whose bottom edge exceeds `y` via O(log N) binary lifting.
+        pub fn findIndexAtY(self: *const Self, y: f32) u32 {
+            assert(std.math.isFinite(y));
+            if (self.item_count == 0 or y <= 0.0) return 0;
+            const target: f64 = @floatCast(y);
+            if (target >= self.total_height) return self.item_count - 1;
+
+            var idx: usize = 0;
+            var acc: f64 = 0.0;
+            var step: usize = max_step;
+            while (step > 0) : (step >>= 1) {
+                const next = idx + step;
+                if (next <= self.item_count and acc + self.bit[next] <= target) {
+                    idx = next;
+                    acc += self.bit[next];
+                }
+            }
+            return @intCast(@min(idx, self.item_count - 1));
+        }
+
+        /// Computes the visible item slice `[first_index..last_index)` for a viewport with overscan.
+        pub fn visibleRange(
+            self: *const Self,
+            scroll_y: f32,
+            viewport_h: f32,
+            overscan_items: u32,
+        ) VisibleRange {
+            assert(std.math.isFinite(scroll_y));
+            assert(std.math.isFinite(viewport_h) and viewport_h >= 0.0);
+            if (self.item_count == 0) {
+                return .{ .first_index = 0, .last_index = 0, .first_item_y = 0.0, .total_height = 0.0 };
+            }
+
+            const raw_first = self.findIndexAtY(@max(0.0, scroll_y));
+            const raw_last = self.findIndexAtY(@max(0.0, scroll_y + viewport_h));
+            const first = if (raw_first > overscan_items) raw_first - overscan_items else 0;
+            const last = @min(self.item_count, raw_last + 1 + overscan_items);
+
+            return .{
+                .first_index = first,
+                .last_index = last,
+                .first_item_y = self.offsetOf(first),
+                .total_height = @floatCast(self.total_height),
+            };
+        }
+    };
+}
+
+/// Default 65,536-row Fenwick height index for variable-height virtualized lists.
+pub const VirtualHeightIndex = VirtualHeightIndexType(MAX_VIRTUAL_ITEMS);
+
+/// Zero-storage O(1) virtualized viewport calculator for uniform-height lists and grids
+/// (such as `DataGrid` and `VirtualDataGrid`). Supports arbitrary `u32` item counts without
+/// allocating a 65,536-entry Fenwick height index.
+pub const UniformVirtualViewport = struct {
     item_count: u32 = 0,
-    total_height: f64 = 0.0,
+    row_height: f32 = 32.0,
+    row_gap: f32 = 0.0,
+    scroll_y: f32 = 0.0,
+    overscan_items: u32 = 1,
 
-    pub fn reset(self: *VirtualHeightIndex) void {
-        @memset(&self.heights, 0.0);
-        @memset(&self.bit, 0.0);
-        self.item_count = 0;
-        self.total_height = 0.0;
+    fn safeRowHeight(self: *const UniformVirtualViewport) f32 {
+        return if (std.math.isFinite(self.row_height) and self.row_height > 0.0) self.row_height else 1.0;
     }
 
-    /// Initializes `count` items with a uniform estimated height in O(N).
-    pub fn initUniform(self: *VirtualHeightIndex, count: u32, default_height: f32) void {
-        assert(count <= MAX_VIRTUAL_ITEMS);
-        assert(std.math.isFinite(default_height) and default_height >= 0.0);
-        self.reset();
-        self.item_count = count;
-        const dh: f64 = @floatCast(default_height);
-        self.total_height = dh * @as(f64, @floatFromInt(count));
+    fn safeRowGap(self: *const UniformVirtualViewport) f32 {
+        return if (std.math.isFinite(self.row_gap) and self.row_gap >= 0.0) self.row_gap else 0.0;
+    }
 
-        var i: u32 = 0;
-        while (i < count) : (i += 1) {
-            self.heights[i] = default_height;
-            const idx: usize = i + 1;
-            self.bit[idx] += dh;
-            const parent = idx + (idx & (~idx +% 1));
-            if (parent <= count) {
-                self.bit[parent] += self.bit[idx];
-            }
+    pub fn stride(self: *const UniformVirtualViewport) f32 {
+        return self.safeRowHeight() + self.safeRowGap();
+    }
+
+    pub fn totalHeight(self: *const UniformVirtualViewport) f32 {
+        if (self.item_count == 0) return 0.0;
+        const rh: f64 = @floatCast(self.safeRowHeight());
+        const rg: f64 = @floatCast(self.safeRowGap());
+        const total = @as(f64, @floatFromInt(self.item_count)) * rh +
+            @as(f64, @floatFromInt(self.item_count - 1)) * rg;
+        return @floatCast(total);
+    }
+
+    pub fn maxScrollY(self: *const UniformVirtualViewport, viewport_h: f32) f32 {
+        const vh = if (std.math.isFinite(viewport_h) and viewport_h > 0.0) viewport_h else 0.0;
+        return @max(0.0, self.totalHeight() - vh);
+    }
+
+    pub fn scrollTo(self: *UniformVirtualViewport, target_y: f32, viewport_h: f32) void {
+        if (!std.math.isFinite(target_y)) return;
+        self.scroll_y = std.math.clamp(target_y, 0.0, self.maxScrollY(viewport_h));
+    }
+
+    pub fn scrollBy(self: *UniformVirtualViewport, delta_y: f32, viewport_h: f32) void {
+        if (!std.math.isFinite(delta_y)) return;
+        self.scrollTo(self.scroll_y + delta_y, viewport_h);
+    }
+
+    pub fn offsetOf(self: *const UniformVirtualViewport, index: u32) f32 {
+        const clamped = @min(index, self.item_count);
+        return @floatCast(@as(f64, @floatFromInt(clamped)) * @as(f64, @floatCast(self.stride())));
+    }
+
+    /// Returns the row index covering `content_y`, or `null` if `content_y` falls outside
+    /// `[0, totalHeight)` or inside an inter-row gap.
+    pub fn indexAtY(self: *const UniformVirtualViewport, content_y: f32) ?u32 {
+        if (self.item_count == 0 or !std.math.isFinite(content_y) or content_y < 0.0) return null;
+        const st: f64 = @floatCast(self.stride());
+        const y64: f64 = @floatCast(content_y);
+        const idx_f = @floor(y64 / st);
+        if (idx_f < 0.0 or idx_f >= @as(f64, @floatFromInt(self.item_count))) return null;
+        const idx: u32 = @intFromFloat(idx_f);
+        const local_y = y64 - @as(f64, @floatFromInt(idx)) * st;
+        const rh: f64 = @floatCast(self.safeRowHeight());
+        if (local_y >= rh) return null;
+        return idx;
+    }
+
+    pub fn ensureIndexVisible(self: *UniformVirtualViewport, index: u32, viewport_h: f32) void {
+        if (index >= self.item_count) return;
+        const vh = if (std.math.isFinite(viewport_h) and viewport_h > 0.0) viewport_h else 0.0;
+        const top = self.offsetOf(index);
+        const bottom = top + self.safeRowHeight();
+        if (top < self.scroll_y) {
+            self.scrollTo(top, vh);
+        } else if (bottom > self.scroll_y + vh) {
+            self.scrollTo(bottom - vh, vh);
         }
     }
 
-    /// Updates the height of item `index` in O(log N).
-    pub fn setHeight(self: *VirtualHeightIndex, index: u32, new_height: f32) void {
-        assert(index < self.item_count);
-        assert(std.math.isFinite(new_height) and new_height >= 0.0);
-
-        const old_h: f64 = @floatCast(self.heights[index]);
-        const new_h: f64 = @floatCast(new_height);
-        const delta = new_h - old_h;
-        self.heights[index] = new_height;
-        self.total_height += delta;
-
-        var idx: usize = index + 1;
-        while (idx <= self.item_count) {
-            self.bit[idx] += delta;
-            idx += idx & (~idx +% 1);
+    pub fn visibleRange(self: *const UniformVirtualViewport, viewport_h: f32) VisibleRange {
+        const total_h = self.totalHeight();
+        if (self.item_count == 0 or !std.math.isFinite(viewport_h) or viewport_h <= 0.0) {
+            return .{ .first_index = 0, .last_index = 0, .first_item_y = 0.0, .total_height = total_h };
         }
-    }
+        const scroll = std.math.clamp(
+            if (std.math.isFinite(self.scroll_y)) self.scroll_y else 0.0,
+            0.0,
+            self.maxScrollY(viewport_h),
+        );
+        const st: f64 = @floatCast(self.stride());
+        const rh: f64 = @floatCast(self.safeRowHeight());
+        const scroll64: f64 = @floatCast(scroll);
+        const bottom64: f64 = scroll64 + @as(f64, @floatCast(viewport_h));
 
-    /// Returns the cumulative Y offset of item `index` (sum of heights[0..index]) in O(log N).
-    pub fn offsetOf(self: *const VirtualHeightIndex, index: u32) f32 {
-        assert(index <= self.item_count);
-        var sum: f64 = 0.0;
-        var idx: usize = index;
-        while (idx > 0) {
-            sum += self.bit[idx];
-            idx -= idx & (~idx +% 1);
-        }
-        return @floatCast(sum);
-    }
+        const first_vis: u32 = if (scroll64 < rh)
+            0
+        else blk: {
+            const f = @floor((scroll64 - rh) / st) + 1.0;
+            const capped = @min(f, @as(f64, @floatFromInt(self.item_count)));
+            break :blk @intFromFloat(capped);
+        };
+        const end_vis_f = @ceil(bottom64 / st);
+        const end_vis: u32 = @intFromFloat(@min(end_vis_f, @as(f64, @floatFromInt(self.item_count))));
 
-    /// Finds the first item whose bottom edge exceeds `y` via O(log N) binary lifting.
-    pub fn findIndexAtY(self: *const VirtualHeightIndex, y: f32) u32 {
-        assert(std.math.isFinite(y));
-        if (self.item_count == 0 or y <= 0.0) return 0;
-        const target: f64 = @floatCast(y);
-        if (target >= self.total_height) return self.item_count - 1;
-
-        var idx: usize = 0;
-        var acc: f64 = 0.0;
-        // Highest power of two <= MAX_VIRTUAL_ITEMS is 65536.
-        var step: usize = MAX_VIRTUAL_ITEMS;
-        while (step > 0) : (step >>= 1) {
-            const next = idx + step;
-            if (next <= self.item_count and acc + self.bit[next] <= target) {
-                idx = next;
-                acc += self.bit[next];
-            }
-        }
-        return @intCast(@min(idx, self.item_count - 1));
-    }
-
-    /// Computes the visible item slice `[first_index..last_index)` for a viewport with overscan.
-    pub fn visibleRange(
-        self: *const VirtualHeightIndex,
-        scroll_y: f32,
-        viewport_h: f32,
-        overscan_items: u32,
-    ) VisibleRange {
-        assert(std.math.isFinite(scroll_y));
-        assert(std.math.isFinite(viewport_h) and viewport_h >= 0.0);
-        if (self.item_count == 0) {
-            return .{ .first_index = 0, .last_index = 0, .first_item_y = 0.0, .total_height = 0.0 };
-        }
-
-        const raw_first = self.findIndexAtY(@max(0.0, scroll_y));
-        const raw_last = self.findIndexAtY(@max(0.0, scroll_y + viewport_h));
-        const first = if (raw_first > overscan_items) raw_first - overscan_items else 0;
-        const last = @min(self.item_count, raw_last + 1 + overscan_items);
-
+        const first = @min(first_vis -| self.overscan_items, self.item_count);
+        const last = @min(self.item_count, @max(first, end_vis +| self.overscan_items));
         return .{
             .first_index = first,
             .last_index = last,
             .first_item_y = self.offsetOf(first),
-            .total_height = @floatCast(self.total_height),
+            .total_height = total_h,
         };
     }
 };
@@ -762,4 +887,56 @@ test "virtual scroll container aligns hit-testing and selection highlights with 
     try std.testing.expectEqual(@backingInt(instance.Kind.rect), sel_inst.kind);
     try std.testing.expectApproxEqAbs(text_x + x_byte3, sel_inst.rect[0], 0.01);
     try std.testing.expectApproxEqAbs(x_byte13 - x_byte3, sel_inst.rect[2], 0.01);
+}
+
+test "UniformVirtualViewport handles 100k rows with zero array storage and exact range math" {
+    var vp: UniformVirtualViewport = .{
+        .item_count = 100_000,
+        .row_height = 32.0,
+        .row_gap = 4.0,
+        .overscan_items = 0,
+    };
+
+    try std.testing.expectApproxEqAbs(@as(f32, 36.0), vp.stride(), 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 100_000.0 * 32.0 + 99_999.0 * 4.0), vp.totalHeight(), 1.0);
+
+    // Exact 2-row viewport [0..72) covers rows 0 ([0..32)) and 1 ([36..68)).
+    const r0 = vp.visibleRange(72.0);
+    try std.testing.expectEqual(@as(u32, 0), r0.first_index);
+    try std.testing.expectEqual(@as(u32, 2), r0.last_index);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), r0.first_item_y, 0.001);
+
+    // Scroll to row 0's bottom edge (y=32): only row 1 is visible in [32..72).
+    vp.scrollTo(32.0, 40.0);
+    const r1 = vp.visibleRange(40.0);
+    try std.testing.expectEqual(@as(u32, 1), r1.first_index);
+    try std.testing.expectEqual(@as(u32, 2), r1.last_index);
+
+    // Hit-test distinguishes row body from inter-row gap.
+    try std.testing.expectEqual(@as(?u32, 0), vp.indexAtY(31.9));
+    try std.testing.expectEqual(@as(?u32, null), vp.indexAtY(32.5));
+    try std.testing.expectEqual(@as(?u32, 1), vp.indexAtY(36.0));
+
+    // Jump deep into the list (row 50,000) and verify ensureIndexVisible + clamping.
+    vp.ensureIndexVisible(50_000, 360.0);
+    const r_mid = vp.visibleRange(360.0);
+    try std.testing.expect(r_mid.first_index <= 50_000 and 50_000 < r_mid.last_index);
+
+    // Non-finite scroll inputs are ignored safely.
+    const saved = vp.scroll_y;
+    vp.scrollTo(std.math.nan(f32), 360.0);
+    vp.scrollBy(std.math.inf(f32), 360.0);
+    try std.testing.expectApproxEqAbs(saved, vp.scroll_y, 0.001);
+}
+
+test "VirtualHeightIndexType supports compact capacities without 65k allocation" {
+    const SmallIndex = VirtualHeightIndexType(64);
+    try std.testing.expect(@sizeOf(SmallIndex) < 2048);
+
+    var idx: SmallIndex = .{};
+    idx.initUniform(10, 20.0);
+    idx.setHeight(3, 50.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 230.0), @as(f32, @floatCast(idx.total_height)), 0.001);
+    try std.testing.expectEqual(@as(u32, 3), idx.findIndexAtY(85.0));
+    try std.testing.expectEqual(@as(u32, 4), idx.findIndexAtY(115.0));
 }
