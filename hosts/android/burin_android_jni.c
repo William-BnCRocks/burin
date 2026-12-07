@@ -864,6 +864,11 @@ BurinAtlasHandle *burin_android_session_atlas(BurinAndroidSession *s) {
     return s->atlas;
 }
 
+BurinMobileHandle *burin_android_session_mobile(BurinAndroidSession *s) {
+    if (!s || !s->initialized) return NULL;
+    return s->mobile;
+}
+
 int burin_android_session_load_ttf(
     BurinAndroidSession *s,
     uint8_t              weight,
