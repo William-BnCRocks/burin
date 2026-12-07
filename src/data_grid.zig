@@ -151,6 +151,7 @@ pub const DataGrid = struct {
         first_row: u32,
         max_visible_rows: u32,
     ) !void {
+        _ = ga;
         try ui.card(x, y, w, h, 16.0, true);
 
         // Header bar.
@@ -177,7 +178,7 @@ pub const DataGrid = struct {
             var label_buf: [24]u8 = undefined;
             const dir_marker: []const u8 = if (!is_sorted) "" else (if (self.sort_asc) " +" else " -");
             const lbl = std.fmt.bufPrint(&label_buf, "{s}{s}", .{ col_spec.titleSlice(), dir_marker }) catch col_spec.titleSlice();
-            try ga.emitText(ui.buf, &ui.len, lbl, cx, hdr_y + 9.0, 11, hdr_col, null);
+            try ui.emitText(lbl, cx, hdr_y + 9.0, 11, hdr_col, null);
             cx += col_spec.width;
         }
 
@@ -212,7 +213,7 @@ pub const DataGrid = struct {
                 const col_spec = &self.columns[rci];
                 const cell = &row.cells[rci];
                 const tcol = cell.accent orelse .{ 0.89, 0.92, 0.96, 1.0 };
-                try ga.emitText(ui.buf, &ui.len, cell.textSlice(), rcx, ry + 10.0, 11, tcol, null);
+                try ui.emitText(cell.textSlice(), rcx, ry + 10.0, 11, tcol, null);
                 rcx += col_spec.width;
             }
         }

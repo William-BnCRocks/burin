@@ -186,6 +186,7 @@ pub const NodeGraph = struct {
     }
 
     pub fn emit(self: *const NodeGraph, ui: *kit.DrawBuilder, ga: *atlas_mod.GlyphAtlas) !void {
+        _ = ga;
         // 1. Emit cubic-Bezier cables first so they route cleanly between node sockets.
         var ci: u32 = 0;
         while (ci < self.cable_count) : (ci += 1) {
@@ -239,7 +240,7 @@ pub const NodeGraph = struct {
                 .border_rgba = .{ n.accent[0], n.accent[1], n.accent[2], 0.65 },
                 .border_width = 1.0,
             });
-            try ga.emitText(ui.buf, &ui.len, n.titleSlice(), n.x + 12.0, n.y + 10.0, 11, .{ 0.95, 0.97, 1.0, 1.0 }, null);
+            try ui.emitText(n.titleSlice(), n.x + 12.0, n.y + 10.0, 11, .{ 0.95, 0.97, 1.0, 1.0 }, null);
         }
 
         // 3. Emit port sockets and port labels.
@@ -260,7 +261,7 @@ pub const NodeGraph = struct {
                     .input_left => pt[0] + 10.0,
                     .output_right => pt[0] - 10.0 - atlas_mod.GlyphAtlas.measureWidth(label, 10),
                 };
-                try ga.emitText(ui.buf, &ui.len, label, lx, pt[1] - 5.0, 10, .{ 0.82, 0.87, 0.94, 1.0 }, null);
+                try ui.emitText(label, lx, pt[1] - 5.0, 10, .{ 0.82, 0.87, 0.94, 1.0 }, null);
             }
         }
     }

@@ -120,8 +120,9 @@ pub const SpatialMinimap = struct {
         viewport_world_w: f32,
         viewport_world_h: f32,
     ) !void {
+        _ = ga;
         try ui.card(map_rect[0], map_rect[1], map_rect[2], map_rect[3], 16.0, true);
-        try ga.emitText(ui.buf, &ui.len, "SPATIAL RADAR MINIMAP (WORLD 2400X1600)", map_rect[0] + 16.0, map_rect[1] + 14.0, 11, .{ 0.58, 0.64, 0.72, 1.0 }, null);
+        try ui.emitText("SPATIAL RADAR MINIMAP (WORLD 2400X1600)", map_rect[0] + 16.0, map_rect[1] + 14.0, 11, .{ 0.58, 0.64, 0.72, 1.0 }, null);
 
         const pad: f32 = 16.0;
         const inner_x = map_rect[0] + pad;
