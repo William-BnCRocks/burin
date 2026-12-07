@@ -623,7 +623,8 @@ pub const DualTrackSurface = struct {
     ) FrameIdentity {
         self.frame.action_gen = self.action_surface.generation;
         self.frame.presentation_frame_id += 1;
-        if (retain_hit_test_snapshot) {
+        const live_count: usize = @intCast(self.action_surface.count);
+        if (retain_hit_test_snapshot and live_count <= MAX_SURFACE_NODES) {
             self.frame.hit_test_snapshot_id = self.next_hit_test_snapshot_id;
             self.next_hit_test_snapshot_id +|= 1;
             const slot = self.snapshot_write_cursor;
@@ -631,7 +632,6 @@ pub const DualTrackSurface = struct {
             snap.valid = true;
             snap.frame = self.frame;
             snap.last_presentation_frame_id = self.frame.presentation_frame_id;
-            const live_count: usize = @min(@as(usize, @intCast(self.action_surface.count)), MAX_SURFACE_NODES);
             snap.item_count = live_count;
             for (0..live_count) |i| {
                 snap.items[i] = self.action_surface.items[i];
@@ -640,6 +640,10 @@ pub const DualTrackSurface = struct {
             self.last_retained_snapshot_slot = slot;
             self.has_retained_snapshot = true;
             self.snapshot_write_cursor = (slot + 1) % MAX_RETAINED_SNAPSHOTS;
+        } else if (retain_hit_test_snapshot) {
+            // Surface exceeds MAX_SURFACE_NODES; do not retain a truncated hit-test snapshot
+            // so spatial clicks referencing this frame safely return .expired_frame.
+            self.frame.hit_test_snapshot_id = 0;
         } else if (self.has_retained_snapshot) {
             const snap = &self.snapshots[self.last_retained_snapshot_slot];
             if (snap.valid and
@@ -1498,4 +1502,26 @@ test "DualTrackSurface.initInPlace and publishSemantic fit safely on a bounded 6
     t.join();
     if (worker.err) |e| return e;
     try std.testing.expect(worker.ok);
+}
+
+test "DualTrackSurface.presentFrame does not retain truncated hit-test snapshot when action count exceeds MAX_SURFACE_NODES" {
+    const alloc = std.testing.allocator;
+    const surf = try alloc.create(DualTrackSurface);
+    defer alloc.destroy(surf);
+    surf.initInPlace(1, .{ .invoke = true, .focus = true }, .media_frame);
+
+    var items: [MAX_SURFACE_NODES + 1]a11y.ActionItem = @splat(.{});
+    for (0..items.len) |i| {
+        // Place all items overlapping at (0, 0, 100, 40) so dropping the topmost item would mis-hit an occluded item.
+        items[i] = a11y.ActionItem.init(@intCast(100 + i), "Over", true, .{ 0, 0, 100, 40 });
+    }
+    surf.publishActionItems(&items);
+    try std.testing.expectEqual(@as(u32, MAX_SURFACE_NODES + 1), surf.action_surface.count);
+
+    const f = surf.presentFrame(320, 240, 0xCAFE, true);
+    try std.testing.expectEqual(@as(u64, 0), f.hit_test_snapshot_id);
+    try std.testing.expect(surf.findRetainedSnapshot(f.presentation_frame_id) == null);
+
+    const res = surf.resolveSpatialAction(f.surface_incarnation, f.presentation_frame_id, 50.0, 20.0, .invoke);
+    try std.testing.expectEqual(ActionStatus.expired_frame, res.status);
 }

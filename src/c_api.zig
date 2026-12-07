@@ -1362,13 +1362,13 @@ test "c abi tray placement and action surface delegate to platform and a11y" {
     try std.testing.expectEqual(@as(u32, 20), ev.action_id);
     try std.testing.expectEqual(@as(u32, 7), ev.surface_id);
 
-    // Verify duplicate action_ids are deduplicated before enforcing the 32-item capacity limit,
+    // Verify duplicate action_ids are deduplicated before enforcing the MAX_SURFACE_ACTIONS capacity limit,
     // and 64-byte labels ending in a multi-byte UTF-8 character are truncated on a codepoint boundary.
     const utf8_boundary_label: [*:0]const u8 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\xC3\xA9";
-    var dup_descs: [33]BurinActionDescC = undefined;
+    var dup_descs: [a11y.MAX_SURFACE_ACTIONS + 1]BurinActionDescC = undefined;
     dup_descs[0] = .{ .action_id = 1, .label_utf8 = utf8_boundary_label, .enabled = 1, .focused = 0, .checked = 0, .reserved = 0, .x = 0, .y = 0, .width = 20, .height = 20 };
     dup_descs[1] = .{ .action_id = 1, .label_utf8 = "Duplicate", .enabled = 1, .focused = 0, .checked = 0, .reserved = 0, .x = 0, .y = 0, .width = 20, .height = 20 };
-    for (2..33) |idx| {
+    for (2..dup_descs.len) |idx| {
         dup_descs[idx] = .{
             .action_id = @intCast(idx),
             .label_utf8 = "Item",
@@ -1383,7 +1383,7 @@ test "c abi tray placement and action surface delegate to platform and a11y" {
         };
     }
     try std.testing.expectEqual(@as(i32, 1), burin_action_surface_publish(surf, &dup_descs, dup_descs.len));
-    try std.testing.expectEqual(@as(usize, 32), burin_action_surface_count(surf));
+    try std.testing.expectEqual(@as(usize, a11y.MAX_SURFACE_ACTIONS), burin_action_surface_count(surf));
 
     var item0: BurinActionItemC = undefined;
     try std.testing.expectEqual(@as(i32, 1), burin_action_surface_get_item(surf, 0, &item0));
