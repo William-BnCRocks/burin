@@ -63,8 +63,8 @@ pub const TextMeasurer = struct {
 
         if (self.callback) |cb| {
             if (text.len <= std.math.maxInt(u32)) {
-                var out_w: f32 = 0.0;
-                var out_h: f32 = 0.0;
+                var out_w: f32 = std.math.nan(f32);
+                var out_h: f32 = std.math.nan(f32);
                 const rc = cb(
                     self.user_data,
                     text.ptr,
@@ -146,6 +146,7 @@ pub fn measureTextDefault(text: []const u8, max_width_pt: f32, font_size_pt: f32
     var line_count: u32 = 1;
     var line_w: f32 = 0.0;
     var max_line_w: f32 = 0.0;
+    var pending_ws_wrap: bool = false;
 
     var i: usize = 0;
     while (i < text.len) {
@@ -157,41 +158,56 @@ pub fn measureTextDefault(text: []const u8, max_width_pt: f32, font_size_pt: f32
         if (b == '\n') {
             max_line_w = @max(max_line_w, line_w);
             line_w = 0.0;
+            pending_ws_wrap = false;
             line_count +|= 1;
             i += 1;
             continue;
         }
         if (b == ' ' or b == '\t') {
             const sp_adv = defaultCodepointAdvance(b, clamped_font, weight_scale);
-            if (wrap_w > 0.0 and line_w > 0.0 and line_w + sp_adv > wrap_w) {
-                max_line_w = @max(max_line_w, line_w);
-                line_w = 0.0;
-                line_count +|= 1;
-            } else {
+            if (wrap_w > 0.0 and line_w > 0.0 and (@as(f64, line_w) + @as(f64, sp_adv) > @as(f64, wrap_w))) {
+                // Defer line break until subsequent visible text arrives so trailing spaces
+                // or spaces before '\n' never introduce phantom blank lines.
+                pending_ws_wrap = true;
+            } else if (!pending_ws_wrap) {
                 line_w = clampDim(line_w + sp_adv);
             }
             i += 1;
             continue;
         }
 
-        // Measure contiguous non-whitespace word.
+        // Commit any deferred soft-wrap before placing the next visible word.
+        if (pending_ws_wrap) {
+            max_line_w = @max(max_line_w, line_w);
+            line_w = 0.0;
+            line_count +|= 1;
+            pending_ws_wrap = false;
+        }
+
+        // Measure contiguous non-whitespace word in f64 so large widths near MAX_DIMENSION
+        // do not saturate and mask hard-wrapping.
         var word_end = i;
-        var word_w: f32 = 0.0;
+        var word_w_f64: f64 = 0.0;
         while (word_end < text.len) {
             const wb = text[word_end];
             if (wb == ' ' or wb == '\t' or wb == '\n' or wb == '\r') break;
             const dec = decodeUtf8Safe(text[word_end..]);
-            word_w = clampDim(word_w + defaultCodepointAdvance(dec.cp, clamped_font, weight_scale));
+            word_w_f64 += @as(f64, defaultCodepointAdvance(dec.cp, clamped_font, weight_scale));
             word_end += dec.len;
         }
+        const word_w: f32 = if (word_w_f64 >= @as(f64, MAX_DIMENSION))
+            MAX_DIMENSION
+        else
+            @floatCast(word_w_f64);
+        const word_exceeds_wrap = wrap_w > 0.0 and word_w_f64 > @as(f64, wrap_w);
 
-        if (wrap_w > 0.0 and line_w > 0.0 and line_w + word_w > wrap_w) {
+        if (wrap_w > 0.0 and line_w > 0.0 and (@as(f64, line_w) + word_w_f64 > @as(f64, wrap_w))) {
             max_line_w = @max(max_line_w, line_w);
             line_w = 0.0;
             line_count +|= 1;
         }
 
-        if (wrap_w > 0.0 and word_w > wrap_w) {
+        if (word_exceeds_wrap) {
             // Hard-wrap overly wide token on codepoint boundaries, always advancing >= 1 codepoint per line.
             var wi = i;
             while (wi < word_end) {
@@ -242,4 +258,46 @@ test "measureTextDefault handles wrapping, newlines, UTF-8, and invalid inputs d
     const cjk = measureTextDefault("日本語のテキスト計測", 60.0, 14.0, 0);
     try std.testing.expect(cjk.width_pt > 0.0 and cjk.width_pt <= 60.0);
     try std.testing.expect(cjk.height_pt > single.height_pt);
+}
+
+test "measureTextDefault defers trailing whitespace wrap, handles MAX_DIMENSION words, and rejects partial callback writes" {
+    // Overflowing trailing space must not create a blank line.
+    const trailing = measureTextDefault("WW ", 16.0, 10.0, 0);
+    try std.testing.expectApproxEqAbs(@ceil(@as(f32, 10.0 * DEFAULT_LINE_HEIGHT_MULT)), trailing.height_pt, 0.01);
+
+    // Space before explicit newline must match the same two-line height as without space.
+    const with_sp = measureTextDefault("A \nB", 9.0, 10.0, 0);
+    const no_sp = measureTextDefault("A\nB", 9.0, 10.0, 0);
+    try std.testing.expectApproxEqAbs(no_sp.height_pt, with_sp.height_pt, 0.01);
+
+    // "A B" still wraps to two lines at 9pt width.
+    const ab = measureTextDefault("A B", 9.0, 10.0, 0);
+    try std.testing.expectApproxEqAbs(no_sp.height_pt, ab.height_pt, 0.01);
+
+    // Oversized word at MAX_DIMENSION must still hard-wrap onto >= 2 lines.
+    const huge_word = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+    const huge = measureTextDefault(huge_word, MAX_DIMENSION, 16_000.0, 0);
+    try std.testing.expect(huge.height_pt > @ceil(@as(f32, 16_000.0 * DEFAULT_LINE_HEIGHT_MULT)));
+
+    // Callback that returns 0 without writing out_height_pt must fall back cleanly.
+    const partialCb = struct {
+        fn cb(
+            _: ?*anyopaque,
+            _: [*]const u8,
+            _: u32,
+            _: f32,
+            _: f32,
+            _: u8,
+            out_w: *f32,
+            _: *f32,
+        ) callconv(.c) i32 {
+            out_w.* = 40.0;
+            return 0;
+        }
+    }.cb;
+    const m: TextMeasurer = .{ .callback = partialCb, .user_data = null };
+    const expected = measureTextDefault("hello", 100.0, 14.0, 0);
+    const actual = m.measure("hello", 100.0, 14.0, 0);
+    try std.testing.expectApproxEqAbs(expected.width_pt, actual.width_pt, 0.01);
+    try std.testing.expectApproxEqAbs(expected.height_pt, actual.height_pt, 0.01);
 }

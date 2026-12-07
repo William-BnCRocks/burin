@@ -94,3 +94,9 @@ int32_t burin_ios_register_coretext_measurer(BurinMobileHandle *mobile) {
     if (!mobile) return -1;
     return burin_mobile_set_text_measurer(mobile, burin_ios_measure_text_coretext, NULL);
 }
+
+int32_t burin_ios_session_register_coretext_measurer(BurinIOSSession *session) {
+    BurinMobileHandle *mobile = burin_ios_session_mobile(session);
+    if (!mobile) return -1;
+    return burin_ios_register_coretext_measurer(mobile);
+}

@@ -91,8 +91,11 @@ typedef struct BurinTextMetrics {
 
 /* Optional zero-allocation native text measurement callback (CoreText / StaticLayout)
  * for Tier 1 multi-line layout parity.
- * Return 0 on success and write finite non-negative dimensions in logical points to
- * out_width_pt/out_height_pt. Any non-zero return falls back to Burin's deterministic metrics. */
+ * - max_width_pt == 0.0 disables automatic line wrapping (explicit '\n' breaks still apply);
+ *   positive finite max_width_pt wraps lines within that width in logical points.
+ * - Return 0 on success and write finite non-negative logical point dimensions to both
+ *   out_width_pt and out_height_pt. Any non-zero return or invalid/unwritten output falls
+ *   back transparently to Burin's deterministic default metrics. */
 typedef int32_t (*BurinMeasureTextFn)(
     void          *user_data,
     const uint8_t *text_ptr,
@@ -281,6 +284,15 @@ int32_t burin_mobile_set_text_measurer(
     BurinMeasureTextFn callback,
     void              *user_data
 );
+/* Measures UTF-8 text in logical points using the registered native callback or deterministic
+ * default metrics. Performs strict C input validation (no silent clamping on invalid inputs):
+ * - max_width_pt: finite and >= 0.0 (0.0 disables automatic wrapping; '\n' still breaks lines).
+ * - font_size_pt: finite and > 0.0.
+ * - weight: 0 (regular), 1 (medium), 2 (semibold), or 3 (bold).
+ * Returns:
+ * -  0 on success (writes only non-NULL out_width_pt / out_height_pt pointers),
+ * - -1 if handle is NULL or (text_len > 0 && text_ptr == NULL),
+ * - -2 if font_size_pt, max_width_pt, or weight is out of range / non-finite. */
 int32_t burin_mobile_measure_text(
     const BurinMobileHandle *handle,
     const uint8_t           *text_ptr,

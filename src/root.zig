@@ -129,6 +129,7 @@ test {
     _ = event_inbox;
     _ = wasm_bridge;
     _ = mobile;
+    _ = text_measure;
     _ = sim;
     _ = shader_gen;
     _ = wgsl_eval;

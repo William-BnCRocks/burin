@@ -2,6 +2,7 @@
 #define BURIN_IOS_TEXT_MEASURE_H
 
 #include "../../include/burin_mobile.h"
+#include "burin_ios_host.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,6 +24,9 @@ int32_t burin_ios_measure_text_coretext(
 
 /* Registers burin_ios_measure_text_coretext on a BurinMobileHandle. */
 int32_t burin_ios_register_coretext_measurer(BurinMobileHandle *mobile);
+
+/* Registers burin_ios_measure_text_coretext on a BurinIOSSession's owned BurinMobileHandle. */
+int32_t burin_ios_session_register_coretext_measurer(BurinIOSSession *session);
 
 #ifdef __cplusplus
 }
