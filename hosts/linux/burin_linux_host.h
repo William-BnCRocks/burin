@@ -20,8 +20,8 @@ extern "C" {
 /* Active Linux desktop tray backend reported by burin_linux_status_item_backend(). */
 typedef enum BurinLinuxTrayBackend {
     BURIN_LINUX_TRAY_NONE     = 0, /* No tray available; caller must keep foreground window usable. */
-    BURIN_LINUX_TRAY_SNI_DBUS = 1, /* D-Bus org.kde.StatusNotifierItem + com.canonical.dbusmenu. */
-    BURIN_LINUX_TRAY_XEMBED   = 2  /* X11 / XWayland _NET_SYSTEM_TRAY_S<screen> XEmbed fallback. */
+    BURIN_LINUX_TRAY_SNI_DBUS = 1, /* D-Bus org.kde.StatusNotifierItem + com.canonical.dbusmenu (activation, menu, tooltip). */
+    BURIN_LINUX_TRAY_XEMBED   = 2  /* X11 / XWayland _NET_SYSTEM_TRAY_S<screen> XEmbed fallback (activation only; menu/tooltip unsupported). */
 } BurinLinuxTrayBackend;
 
 /* Runs the embeddable Linux Wayland/XDG desktop host runtime.
@@ -55,19 +55,23 @@ int  burin_linux_is_low_power_mode_active(void);
  *
  * Runtime prerequisites & fallback order:
  *   1. StatusNotifierItem (Wayland & X11): requires an active D-Bus session bus
- *      (`DBUS_SESSION_BUS_ADDRESS`), `libdbus-1.so.3`, and a live `org.kde.StatusNotifierWatcher`
- *      owner (KDE Plasma, GNOME AppIndicator extension, Waybar, XFCE, MATE, Cinnamon, LXQt).
- *      Exports `/StatusNotifierItem` (`org.kde.StatusNotifierItem`) and `/MenuBar`
- *      (`com.canonical.dbusmenu`).
- *   2. XEmbed fallback (X11 / XWayland): when no `StatusNotifierWatcher` is present, checks
- *      `DISPLAY`, loads `libX11.so.6`, and docks via `_NET_SYSTEM_TRAY_S<screen>` only if a
- *      live XEmbed tray manager owns the selection.
+ *      (`DBUS_SESSION_BUS_ADDRESS`), `libdbus-1.so.3`, a live `org.kde.StatusNotifierWatcher`
+ *      owner, and `IsStatusNotifierHostRegistered == true` (KDE Plasma, GNOME AppIndicator
+ *      extension, Waybar, XFCE, MATE, Cinnamon, LXQt). Exports `/StatusNotifierItem`
+ *      (`org.kde.StatusNotifierItem`) and `/MenuBar` (`com.canonical.dbusmenu`), supporting
+ *      primary activation, menus, and tooltips. Tracks `NameOwnerChanged` for watcher restarts.
+ *   2. XEmbed fallback (X11 / XWayland): when no SNI watcher/host is present, checks
+ *      `DISPLAY`, loads `libX11.so.6`, docks via `_NET_SYSTEM_TRAY_S<screen>`, and waits for
+ *      dock confirmation (`ReparentNotify` or `XEMBED_EMBEDDED_NOTIFY`) before returning OK.
+ *      XEmbed supports primary click activation (`command_id == 0`) only;
+ *      `burin_linux_status_item_set_menu` and `burin_linux_status_item_set_tooltip_utf8`
+ *      return `BURIN_LINUX_ERR_UNSUPPORTED` on XEmbed so callers know menus/tooltips are unavailable.
  *   3. No tray available: returns `BURIN_LINUX_ERR_UNSUPPORTED` (`-3`). Callers MUST check this
  *      return code before hiding their foreground window so the app remains reachable.
  *
  * Callback convention:
  *   - `command_id == 0` signals primary tray icon activation (`Activate` / left-click).
- *   - `command_id != 0` signals the clicked enabled menu item's `BurinStatusMenuItem.id`. */
+ *   - `command_id != 0` signals the clicked enabled menu item's `BurinStatusMenuItem.id` (SNI only). */
 int                   burin_linux_status_item_init(const char *app_id_utf8, const char *tooltip_utf8);
 int                   burin_linux_status_item_set_tooltip_utf8(const char *tooltip_utf8);
 int                   burin_linux_status_item_set_menu(const BurinStatusMenuItem *items, size_t item_count);
