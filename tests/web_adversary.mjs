@@ -189,7 +189,7 @@ function makeMockPort() {
       if (type === "message") listeners.add(fn);
     },
     removeEventListener(type, fn) {
-      if (type === "message") listeners.delete(fn);
+      listeners.delete(fn);
     },
     deliver(msg) {
       for (const fn of [...listeners]) {
@@ -287,7 +287,19 @@ function assertHostInvariants(host, islands, ctx) {
     );
   }
 
+  let expectedDeliveredBytes = 0;
+  let expectedDeliveredCount = 0;
   for (const [sid, rec] of host.surfaces.entries()) {
+    assert.ok(
+      rec.deliveredBytes <= rec.maxDeliveredBytes,
+      `${ctx}: surface ${sid} deliveredBytes (${rec.deliveredBytes}) exceeded maxDeliveredBytes (${rec.maxDeliveredBytes})`,
+    );
+    assert.ok(
+      rec.deliveredCount <= rec.maxAssetDeliveries,
+      `${ctx}: surface ${sid} deliveredCount (${rec.deliveredCount}) exceeded maxAssetDeliveries (${rec.maxAssetDeliveries})`,
+    );
+    expectedDeliveredBytes += rec.deliveredBytes;
+    expectedDeliveredCount += rec.deliveredCount;
     if (rec.island) {
       assertIslandInvariants(rec.island, `${ctx}:surface=${sid}`);
       if (rec.suspended) {
@@ -297,6 +309,24 @@ function assertHostInvariants(host, islands, ctx) {
       }
     }
   }
+  assert.equal(
+    host.totalDeliveredBytes,
+    expectedDeliveredBytes,
+    `${ctx}: totalDeliveredBytes (${host.totalDeliveredBytes}) drifted from sum (${expectedDeliveredBytes})`,
+  );
+  assert.equal(
+    host.totalDeliveredCount,
+    expectedDeliveredCount,
+    `${ctx}: totalDeliveredCount (${host.totalDeliveredCount}) drifted from sum (${expectedDeliveredCount})`,
+  );
+  assert.ok(
+    host.totalDeliveredBytes <= host.maxTotalDeliveredBytes,
+    `${ctx}: totalDeliveredBytes (${host.totalDeliveredBytes}) exceeded maxTotalDeliveredBytes (${host.maxTotalDeliveredBytes})`,
+  );
+  assert.ok(
+    host.totalDeliveredCount <= host.maxTotalAssetDeliveries,
+    `${ctx}: totalDeliveredCount (${host.totalDeliveredCount}) exceeded maxTotalAssetDeliveries (${host.maxTotalAssetDeliveries})`,
+  );
   for (const [sid, entry] of islands.entries()) {
     assertIslandInvariants(entry.island, `${ctx}:island=${sid}`);
   }
@@ -573,6 +603,16 @@ async function runSeed(seed, steps, metrics) {
             const wasOneShot = Boolean(assetBefore && assetBefore.oneShot);
             const expectedLen = assetBefore ? assetBefore.bytes.byteLength : 0;
             const expectedBytes = assetBefore ? assetBefore.bytes.slice() : null;
+            const expectDeliveryLimit = Boolean(
+              assetBefore &&
+              (rec.deliveredCount + 1 > rec.maxAssetDeliveries ||
+                host.totalDeliveredCount + 1 > host.maxTotalAssetDeliveries),
+            );
+            const expectDeliveryBudget = Boolean(
+              assetBefore && !expectDeliveryLimit &&
+              (rec.deliveredBytes + expectedLen > rec.maxDeliveredBytes ||
+                host.totalDeliveredBytes + expectedLen > host.maxTotalDeliveredBytes),
+            );
             port.deliver({
               type: "surface:asset_req",
               surfaceId: sid,
@@ -592,6 +632,12 @@ async function runSeed(seed, steps, metrics) {
             } else if (!assetBefore) {
               assert.equal(reply.ok, false, ctx);
               assert.equal(reply.error, "ERR_ASSET_NOT_FOUND", ctx);
+            } else if (expectDeliveryLimit) {
+              assert.equal(reply.ok, false, ctx);
+              assert.equal(reply.error, "ERR_ASSET_DELIVERY_LIMIT_EXCEEDED", ctx);
+            } else if (expectDeliveryBudget) {
+              assert.equal(reply.ok, false, ctx);
+              assert.equal(reply.error, "ERR_ASSET_DELIVERY_BUDGET_EXCEEDED", ctx);
             } else {
               assert.equal(reply.ok, true, ctx);
               assert.equal(reply.byteLength, expectedLen, ctx);
