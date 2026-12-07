@@ -711,17 +711,32 @@ pub const ActionSurface = struct {
     pending_reservation_cursor: u32 = 0,
 
     pub fn init(surface_id: u32) ActionSurface {
-        return .{
-            .surface_id = if (surface_id != 0) surface_id else 1,
-            .generation = 0,
-            .focused_action_id = 0,
-            .structure_changed = false,
-            .count = 0,
-            .next_seq = 1,
-            .next_node_incarnation = 1,
-            .allocated_floor = 1,
-            .max_published_incarnation = 0,
-        };
+        var out: ActionSurface = undefined;
+        out.initInPlace(surface_id);
+        return out;
+    }
+
+    /// Initializes a caller-allocated (possibly undefined) `ActionSurface` in place
+    /// without materializing the full action array on the stack.
+    pub fn initInPlace(self: *ActionSurface, surface_id: u32) void {
+        self.surface_id = if (surface_id != 0) surface_id else 1;
+        self.generation = 0;
+        self.focused_action_id = 0;
+        self.structure_changed = false;
+        for (&self.items) |*it| it.* = .{};
+        self.count = 0;
+        self.truncated = false;
+        self.dropped_count = 0;
+        self.next_seq = 1;
+        self.next_node_incarnation = 1;
+        self.allocated_floor = 1;
+        self.max_published_incarnation = 0;
+        @memset(&self.retired_incarnations, 0);
+        self.retired_count = 0;
+        self.retired_cursor = 0;
+        self.evicted_retired_max = 0;
+        @memset(&self.pending_reservations, 0);
+        self.pending_reservation_cursor = 0;
     }
 
     fn recordReservation(self: *ActionSurface, inc: u64) void {
@@ -821,38 +836,43 @@ pub const ActionSurface = struct {
         return self.items[0..self.count];
     }
 
-    /// Returns the number of pages needed to iterate `self.count` published actions at `page_size`.
+    /// Returns the number of pages needed to iterate `self.count` published actions at `page_size`
+    /// (`page_size == 0` defaults to `MAX_SURFACE_ACTIONS`).
     pub fn pageCount(self: *const ActionSurface, page_size: u32) u32 {
-        if (page_size == 0 or self.count == 0) return 1;
-        return 1 + (self.count - 1) / page_size;
+        const eff_size: u32 = if (page_size == 0) @intCast(MAX_SURFACE_ACTIONS) else page_size;
+        if (self.count == 0) return 1;
+        return 1 + (self.count - 1) / eff_size;
     }
 
-    /// Returns the slice of published actions on `page_idx` (clamped to valid pages).
+    /// Returns the slice of published actions on `page_idx` (clamped to valid pages;
+    /// `page_size == 0` defaults to `MAX_SURFACE_ACTIONS`).
     pub fn slicePage(self: *const ActionSurface, page_idx: u32, page_size: u32) []const ActionItem {
-        if (page_size == 0 or self.count == 0) return self.items[0..0];
-        const total = self.pageCount(page_size);
+        if (self.count == 0) return self.items[0..0];
+        const eff_size: u32 = if (page_size == 0) @intCast(MAX_SURFACE_ACTIONS) else page_size;
+        const total = self.pageCount(eff_size);
         const clamped_page = @min(page_idx, total - 1);
-        const start = std.math.mul(u32, clamped_page, page_size) catch return self.items[0..0];
+        const start = std.math.mul(u32, clamped_page, eff_size) catch return self.items[0..0];
         if (start >= self.count) return self.items[0..0];
-        const end = @min(self.count, start +| page_size);
+        const end = @min(self.count, start +| eff_size);
         return self.items[start..end];
     }
 
-    /// Publishes one paginated window from an arbitrarily large `all_items` slice into this surface.
+    /// Publishes one paginated window from an arbitrarily large `all_items` slice into this surface
+    /// (`page_size == 0` defaults to `MAX_SURFACE_ACTIONS`). Sets `truncated = true` if `page_size`
+    /// exceeded `MAX_SURFACE_ACTIONS` and was clamped, or if `publish` truncated items.
     pub fn publishPage(
         self: *ActionSurface,
         all_items: []const ActionItem,
         page_idx: u32,
         page_size: u32,
     ) ActionPageWindow {
-        const eff_size: u32 = if (page_size == 0)
-            @intCast(MAX_SURFACE_ACTIONS)
-        else
-            @min(page_size, @as(u32, @intCast(MAX_SURFACE_ACTIONS)));
+        const max_cap: u32 = @intCast(MAX_SURFACE_ACTIONS);
+        const clamped_page_size = page_size > max_cap;
+        const eff_size: u32 = if (page_size == 0) max_cap else @min(page_size, max_cap);
         const total_items: u32 = @intCast(@min(all_items.len, std.math.maxInt(u32)));
         if (total_items == 0) {
             self.publish(&.{});
-            return .{ .total_items = 0, .page_idx = 0, .total_pages = 1, .start_index = 0, .published_count = 0, .truncated = false };
+            return .{ .total_items = 0, .page_idx = 0, .total_pages = 1, .start_index = 0, .published_count = 0, .truncated = clamped_page_size };
         }
         const total_pages: u32 = 1 + (total_items - 1) / eff_size;
         const clamped_page = @min(page_idx, total_pages - 1);
@@ -865,7 +885,7 @@ pub const ActionSurface = struct {
             .total_pages = total_pages,
             .start_index = @intCast(start),
             .published_count = self.count,
-            .truncated = self.truncated,
+            .truncated = clamped_page_size or self.truncated,
         };
     }
 
@@ -901,7 +921,7 @@ pub const ActionSurface = struct {
         var dropped: u32 = 0;
         var explicit_focus_id: u32 = 0;
 
-        for (new_items) |raw| {
+        for (new_items, 0..) |raw, raw_idx| {
             if (raw.action_id == 0) continue;
             var exists = false;
             var j: u32 = 0;
@@ -913,7 +933,14 @@ pub const ActionSurface = struct {
             }
             if (exists) continue;
             if (new_count >= MAX_SURFACE_ACTIONS) {
-                dropped +|= 1;
+                var dup_dropped = false;
+                for (new_items[0..raw_idx]) |prev_raw| {
+                    if (prev_raw.action_id == raw.action_id) {
+                        dup_dropped = true;
+                        break;
+                    }
+                }
+                if (!dup_dropped) dropped +|= 1;
                 continue;
             }
             var item = raw;
@@ -1889,4 +1916,24 @@ test "ActionSurface supports >32 actions up to 128, tracks overflow truncation, 
     try std.testing.expectEqual(@as(u32, 100), w1.start_index);
     try std.testing.expectEqual(@as(u32, 60), w1.published_count);
     try std.testing.expectEqual(@as(u32, 1159), surf.slice()[59].action_id);
+
+    // 3. page_size == 0 defaults consistently to MAX_SURFACE_ACTIONS across pageCount/slicePage/publishPage,
+    //    and page_size > MAX_SURFACE_ACTIONS marks ActionPageWindow.truncated = true.
+    try std.testing.expectEqual(@as(u32, 1), surf.pageCount(0));
+    try std.testing.expectEqual(@as(usize, 60), surf.slicePage(0, 0).len);
+    const w_clamped = surf.publishPage(&many160, 0, 200);
+    try std.testing.expect(w_clamped.truncated);
+    try std.testing.expectEqual(@as(u32, MAX_SURFACE_ACTIONS), w_clamped.published_count);
+
+    // 4. Duplicate dropped action IDs past MAX_SURFACE_ACTIONS count once.
+    var dup_over: [MAX_SURFACE_ACTIONS + 3]ActionItem = @splat(.{});
+    for (0..MAX_SURFACE_ACTIONS) |i| {
+        dup_over[i] = ActionItem.init(@intCast(2000 + i), "Base", true, .{ 0, 0, 40, 20 });
+    }
+    dup_over[MAX_SURFACE_ACTIONS] = ActionItem.init(9999, "Dup", true, .{ 0, 0, 40, 20 });
+    dup_over[MAX_SURFACE_ACTIONS + 1] = ActionItem.init(9999, "Dup", true, .{ 0, 0, 40, 20 });
+    dup_over[MAX_SURFACE_ACTIONS + 2] = ActionItem.init(9999, "Dup", true, .{ 0, 0, 40, 20 });
+    surf.publish(&dup_over);
+    try std.testing.expect(surf.truncated);
+    try std.testing.expectEqual(@as(u32, 1), surf.dropped_count);
 }
