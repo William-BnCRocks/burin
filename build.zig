@@ -759,6 +759,7 @@ pub fn build(b: *std.Build) void {
     const can_run_linux_tray = b.graph.host.result.os.tag == .linux and
         target.result.os.tag == .linux and
         target.result.cpu.arch == b.graph.host.result.cpu.arch and
+        target.result.abi == b.graph.host.result.abi and
         !is_freestanding;
     const run_linux_tray_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
         const run_t = b.addRunArtifact(linux_tray_test_exe);
