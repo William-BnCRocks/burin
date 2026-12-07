@@ -30,8 +30,11 @@ pub const OverflowPolicy = enum(u8) {
 };
 
 /// Unified capacity error surface for `DrawBuilder` shape and glyph emission.
+/// Runtime capacity overflows map to `error.BufferFull`; `InstanceBufferFull` is retained
+/// in the error set for source compatibility with exhaustive caller `switch` arms.
 pub const CapacityError = error{
     BufferFull,
+    InstanceBufferFull,
     AtlasEntriesFull,
     AtlasPixelsFull,
 };
@@ -309,6 +312,43 @@ pub const DrawBuilder = struct {
         self.len += 1;
     }
 
+    /// Emits regular-weight text through `self.atlas` respecting `self.overflow_policy` and
+    /// `self.currentClip()`, mapping instance-buffer overflows to `error.BufferFull` (or
+    /// recording exact omitted visible glyph counts in `.truncate` mode).
+    pub fn emitText(
+        self: *DrawBuilder,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+    ) CapacityError!void {
+        const eff_clip: ?[4]f32 = if (clip_rect) |cr|
+            (if (self.currentClip()) |cc| intersectRects(cc, cr) else cr)
+        else
+            self.currentClip();
+        return self.emitTextChecked(text, x, y, px_height, color, eff_clip);
+    }
+
+    /// Emits styled text through `self.atlas` respecting `self.overflow_policy` and
+    /// `self.currentClip()`, mapping instance-buffer overflows to `error.BufferFull` (or
+    /// recording exact omitted visible glyph counts in `.truncate` mode).
+    pub fn emitTextStyled(
+        self: *DrawBuilder,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: atlas_mod.TextStyle,
+        clip_rect: ?[4]f32,
+    ) CapacityError!void {
+        const eff_clip: ?[4]f32 = if (clip_rect) |cr|
+            (if (self.currentClip()) |cc| intersectRects(cc, cr) else cr)
+        else
+            self.currentClip();
+        return self.emitTextStyledChecked(text, x, y, style, eff_clip);
+    }
+
     fn emitTextChecked(
         self: *DrawBuilder,
         text: []const u8,
@@ -318,10 +358,11 @@ pub const DrawBuilder = struct {
         color: theme.Color,
         clip_rect: ?[4]f32,
     ) CapacityError!void {
-        self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, clip_rect) catch |err| switch (err) {
+        var omitted: u32 = 0;
+        self.atlas.emitTextCountingDropped(self.buf, &self.len, text, x, y, px_height, color, clip_rect, &omitted) catch |err| switch (err) {
             error.InstanceBufferFull => {
                 self.truncated = true;
-                self.dropped_instances +|= 1;
+                self.dropped_instances +|= omitted;
                 if (self.overflow_policy == .truncate) return;
                 return error.BufferFull;
             },
@@ -338,10 +379,11 @@ pub const DrawBuilder = struct {
         style: atlas_mod.TextStyle,
         clip_rect: ?[4]f32,
     ) CapacityError!void {
-        self.atlas.emitTextStyled(self.buf, &self.len, text, x, y, style, clip_rect) catch |err| switch (err) {
+        var omitted: u32 = 0;
+        self.atlas.emitTextStyledCountingDropped(self.buf, &self.len, text, x, y, style, clip_rect, &omitted) catch |err| switch (err) {
             error.InstanceBufferFull => {
                 self.truncated = true;
-                self.dropped_instances +|= 1;
+                self.dropped_instances +|= omitted;
                 if (self.overflow_policy == .truncate) return;
                 return error.BufferFull;
             },
@@ -845,12 +887,13 @@ test "kit DrawBuilder unifies shape and glyph capacity errors and supports grace
         ui_err.textStyled(4, 4, "Hi", .{ .px_height = 12, .color = tokens.text_primary }),
     );
 
-    // 2. Truncating mode drops excess shapes and glyphs cleanly without returning an error.
+    // 2. Truncating mode drops excess shapes and glyphs cleanly and counts exact omitted visible glyphs.
+    // tiny_buf has 2 slots: rect takes slot 0, 'A' takes slot 1; 'B','C','D','E','F','G' (6 glyphs; spaces skipped) + trailing rect (1) = 7 dropped.
     var ui_trunc = DrawBuilder.initTruncating(&tiny_buf, tokens, ga);
     try ui_trunc.rect(0, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0);
-    try ui_trunc.textBox(4, 4, 80, 14, "ABCDEFG", 12, tokens.text_primary, .visible, 0.0);
+    try ui_trunc.textBox(4, 4, 80, 14, "A B CDEFG", 12, tokens.text_primary, .visible, 0.0);
     try ui_trunc.rect(88, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0);
     try std.testing.expectEqual(@as(u32, 2), ui_trunc.len);
     try std.testing.expect(ui_trunc.truncated);
-    try std.testing.expect(ui_trunc.dropped_instances >= 2);
+    try std.testing.expectEqual(@as(u32, 7), ui_trunc.dropped_instances);
 }

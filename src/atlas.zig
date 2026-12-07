@@ -617,6 +617,45 @@ pub const GlyphAtlas = struct {
         }, clip_rect);
     }
 
+    /// Appends glyph Instance records for UTF-8 `text` (Regular weight), counting every
+    /// visible non-space glyph omitted when `out_instances` reaches capacity.
+    pub fn emitTextCountingDropped(
+        self: *GlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+        dropped_out: *u32,
+    ) !void {
+        return self.emitTextStyledInner(out_instances, out_count, text, x, y, .{
+            .family = .ui_sans,
+            .weight = .regular,
+            .px_height = px_height,
+            .tracking_px = 0.0,
+            .color = color,
+        }, clip_rect, dropped_out);
+    }
+
+    /// Appends glyph Instance records for UTF-8 `text` using `style`, counting every
+    /// visible non-space glyph omitted when `out_instances` reaches capacity.
+    pub fn emitTextStyledCountingDropped(
+        self: *GlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: TextStyle,
+        clip_rect: ?[4]f32,
+        dropped_out: *u32,
+    ) !void {
+        return self.emitTextStyledInner(out_instances, out_count, text, x, y, style, clip_rect, dropped_out);
+    }
+
     /// Appends glyph Instance records for UTF-8 `text` using a complete `TextStyle`
     /// (`family`, `weight`, `px_height`, `tracking_px`, `color`).
     pub fn emitTextStyled(
@@ -629,6 +668,20 @@ pub const GlyphAtlas = struct {
         style: TextStyle,
         clip_rect: ?[4]f32,
     ) !void {
+        return self.emitTextStyledInner(out_instances, out_count, text, x, y, style, clip_rect, null);
+    }
+
+    fn emitTextStyledInner(
+        self: *GlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: TextStyle,
+        clip_rect: ?[4]f32,
+        dropped_out: ?*u32,
+    ) !void {
         theme.assertValidColor(style.color);
         const eff_weight = effectiveWeight(style);
         const face_opt = self.facePtr(eff_weight);
@@ -638,6 +691,7 @@ pub const GlyphAtlas = struct {
 
         var run_x: f32 = 0.0;
         var prev_cp: ?u21 = null;
+        var omitted_glyphs: u32 = 0;
         var i: usize = 0;
         while (i < text.len) {
             const step = decodeOneUtf8(text[i..]);
@@ -670,7 +724,16 @@ pub const GlyphAtlas = struct {
             else
                 true;
             if (step.cp != ' ' and is_visible) {
-                if (out_count.* >= out_instances.len) return error.InstanceBufferFull;
+                if (out_count.* >= out_instances.len) {
+                    if (dropped_out) |d| {
+                        omitted_glyphs +|= 1;
+                        d.* +|= 1;
+                        run_x += self.measureCodepointStep(prev_cp, step.cp, style);
+                        prev_cp = step.cp;
+                        continue;
+                    }
+                    return error.InstanceBufferFull;
+                }
                 const g = try self.getOrRasterizeCodepointWeighted(step.cp, style.px_height, eff_weight);
                 var flags: u32 = instance.Instance.packGlyphCodepoint(step.cp);
                 var clip: [4]f32 = .{ 0, 0, 0, 0 };
@@ -704,6 +767,7 @@ pub const GlyphAtlas = struct {
             run_x += self.measureCodepointStep(prev_cp, step.cp, style);
             prev_cp = step.cp;
         }
+        if (omitted_glyphs > 0) return error.InstanceBufferFull;
     }
 };
 
