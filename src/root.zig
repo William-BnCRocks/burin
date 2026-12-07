@@ -63,6 +63,7 @@ pub const etch_server = @import("etch_server.zig");
 pub const event_inbox = @import("event_inbox.zig");
 pub const wasm_bridge = @import("wasm_bridge.zig");
 pub const mobile = @import("mobile.zig");
+pub const text_measure = @import("text_measure.zig");
 pub const sim = @import("sim.zig");
 pub const shader_gen = @import("shader_gen.zig");
 pub const wgsl_eval = @import("wgsl_eval.zig");

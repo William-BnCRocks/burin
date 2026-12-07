@@ -84,16 +84,38 @@ typedef struct BurinSafeAreaInsets {
     float left;
 } BurinSafeAreaInsets;
 
+typedef struct BurinTextMetrics {
+    float width_pt;
+    float height_pt;
+} BurinTextMetrics;
+
+/* Optional zero-allocation native text measurement callback (CoreText / StaticLayout)
+ * for Tier 1 multi-line layout parity.
+ * Return 0 on success and write finite non-negative dimensions in logical points to
+ * out_width_pt/out_height_pt. Any non-zero return falls back to Burin's deterministic metrics. */
+typedef int32_t (*BurinMeasureTextFn)(
+    void          *user_data,
+    const uint8_t *text_ptr,
+    uint32_t       text_len,
+    float          max_width_pt,
+    float          font_size_pt,
+    uint8_t        weight,
+    float         *out_width_pt,
+    float         *out_height_pt
+);
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(BurinTouchPoint) == 28, "BurinTouchPoint must be 28 bytes");
 _Static_assert(sizeof(BurinPinchGesture) == 24, "BurinPinchGesture must be 24 bytes");
 _Static_assert(sizeof(BurinPanGesture) == 24, "BurinPanGesture must be 24 bytes");
 _Static_assert(sizeof(BurinSafeAreaInsets) == 16, "BurinSafeAreaInsets must be 16 bytes");
+_Static_assert(sizeof(BurinTextMetrics) == 8, "BurinTextMetrics must be 8 bytes");
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 static_assert(sizeof(BurinTouchPoint) == 28, "BurinTouchPoint must be 28 bytes");
 static_assert(sizeof(BurinPinchGesture) == 24, "BurinPinchGesture must be 24 bytes");
 static_assert(sizeof(BurinPanGesture) == 24, "BurinPanGesture must be 24 bytes");
 static_assert(sizeof(BurinSafeAreaInsets) == 16, "BurinSafeAreaInsets must be 16 bytes");
+static_assert(sizeof(BurinTextMetrics) == 8, "BurinTextMetrics must be 8 bytes");
 #endif
 
 typedef enum BurinMobileRenderMode {
@@ -253,6 +275,21 @@ int32_t burin_mobile_get_usable_viewport(
     float                   *out_y,
     float                   *out_w,
     float                   *out_h
+);
+int32_t burin_mobile_set_text_measurer(
+    BurinMobileHandle *handle,
+    BurinMeasureTextFn callback,
+    void              *user_data
+);
+int32_t burin_mobile_measure_text(
+    const BurinMobileHandle *handle,
+    const uint8_t           *text_ptr,
+    uint32_t                 text_len,
+    float                    max_width_pt,
+    float                    font_size_pt,
+    uint8_t                  weight,
+    float                   *out_width_pt,
+    float                   *out_height_pt
 );
 uint64_t burin_mobile_state_hash(const BurinMobileHandle *handle);
 
