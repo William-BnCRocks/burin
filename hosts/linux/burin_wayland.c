@@ -1966,6 +1966,20 @@ static void teardown_wayland_runtime(void) {
     memset(&g_wl, 0, sizeof(g_wl));
 }
 
+static void clear_host_run_callbacks(void) {
+    burin_linux_status_item_set_callback(NULL, NULL);
+    memset(&g_callbacks, 0, sizeof(g_callbacks));
+    g_user_data = NULL;
+}
+
+static void restore_hidden_surfaces_on_tray_loss(void) {
+    for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
+        if (g_surfaces[i].alive && !g_surfaces[i].visible) {
+            (void)burin_linux_show_surface_window(g_surfaces[i].surface_id, 1);
+        }
+    }
+}
+
 int burin_linux_host_run(
     const BurinDesktopSurfaceConfig *cfg,
     const BurinDesktopHostCallbacks *cb
@@ -1976,9 +1990,7 @@ int burin_linux_host_run(
         memset(&g_callbacks, 0, sizeof(g_callbacks));
     }
     g_user_data = cfg ? cfg->user_data : NULL;
-    if (g_callbacks.on_status_command) {
-        burin_linux_status_item_set_callback(g_callbacks.on_status_command, g_user_data);
-    }
+    burin_linux_status_item_set_callback(g_callbacks.on_status_command, g_user_data);
 
     BurinDesktopSurfaceConfig default_cfg;
     memset(&default_cfg, 0, sizeof(default_cfg));
@@ -1993,20 +2005,17 @@ int burin_linux_host_run(
     uint32_t h = active->height ? active->height : 540U;
 
     if (w > BURIN_LINUX_MAX_FB_DIM || h > BURIN_LINUX_MAX_FB_DIM) {
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_INVALID_ARG;
     }
 
     size_t pixel_count = (size_t)w * (size_t)h;
     if (w != 0 && pixel_count / (size_t)w != (size_t)h) {
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_INVALID_ARG;
     }
     if (pixel_count > SIZE_MAX / 4U) {
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_INVALID_ARG;
     }
 
@@ -2014,8 +2023,7 @@ int burin_linux_host_run(
     if (!find_surface(1U)) {
         int crc = burin_linux_create_surface_window(1U, active);
         if (crc != BURIN_LINUX_OK) {
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return crc;
         }
         created_primary = 1;
@@ -2047,8 +2055,7 @@ int burin_linux_host_run(
             if (g_wl_api.display_roundtrip(g_wl.display) < 0) {
                 teardown_wayland_runtime();
                 if (created_primary) burin_linux_destroy_surface_window(1U);
-                memset(&g_callbacks, 0, sizeof(g_callbacks));
-                g_user_data = NULL;
+                clear_host_run_callbacks();
                 return BURIN_LINUX_ERR_BACKEND;
             }
         }
@@ -2071,8 +2078,7 @@ int burin_linux_host_run(
         if (!g_wl.compositor || !g_wl.shm) {
             teardown_wayland_runtime();
             if (created_primary) burin_linux_destroy_surface_window(1U);
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return BURIN_LINUX_ERR_BACKEND;
         }
 
@@ -2081,8 +2087,7 @@ int burin_linux_host_run(
                 if (bind_slot_to_wayland(&g_surfaces[i]) != 0) {
                     teardown_wayland_runtime();
                     if (created_primary) burin_linux_destroy_surface_window(1U);
-                    memset(&g_callbacks, 0, sizeof(g_callbacks));
-                    g_user_data = NULL;
+                    clear_host_run_callbacks();
                     return BURIN_LINUX_ERR_BACKEND;
                 }
             }
@@ -2090,8 +2095,7 @@ int burin_linux_host_run(
         if (g_wl_api.display_roundtrip(g_wl.display) < 0) {
             teardown_wayland_runtime();
             if (created_primary) burin_linux_destroy_surface_window(1U);
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return BURIN_LINUX_ERR_BACKEND;
         }
 
@@ -2104,8 +2108,7 @@ int burin_linux_host_run(
             }
             teardown_wayland_runtime();
             if (created_primary) burin_linux_destroy_surface_window(1U);
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return rc;
         }
 
@@ -2114,7 +2117,9 @@ int burin_linux_host_run(
             if (burin_linux_status_item_backend() != BURIN_LINUX_TRAY_NONE &&
                 g_wl_api.display_get_fd && g_wl_api.display_dispatch_pending)
             {
-                (void)burin_linux_status_item_poll(0);
+                if (burin_linux_status_item_poll(0) == BURIN_LINUX_ERR_BACKEND) {
+                    restore_hidden_surfaces_on_tray_loss();
+                }
                 if (g_wl_api.display_flush) (void)g_wl_api.display_flush(g_wl.display);
                 struct pollfd pfd;
                 pfd.fd = g_wl_api.display_get_fd(g_wl.display);
@@ -2135,7 +2140,9 @@ int burin_linux_host_run(
                         break;
                     }
                 }
-                (void)burin_linux_status_item_poll(0);
+                if (burin_linux_status_item_poll(0) == BURIN_LINUX_ERR_BACKEND) {
+                    restore_hidden_surfaces_on_tray_loss();
+                }
             } else {
                 if (g_wl_api.display_dispatch(g_wl.display) < 0) {
                     loop_rc = BURIN_LINUX_ERR_BACKEND;
@@ -2154,8 +2161,7 @@ int burin_linux_host_run(
         burin_linux_status_item_destroy();
         teardown_wayland_runtime();
         if (created_primary) burin_linux_destroy_surface_window(1U);
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return loop_rc;
     }
 
@@ -2163,8 +2169,7 @@ int burin_linux_host_run(
     uint8_t *bgra = (uint8_t *)calloc(pixel_count, 4U);
     if (!bgra) {
         if (created_primary) burin_linux_destroy_surface_window(1U);
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_CAPACITY;
     }
 
@@ -2173,8 +2178,7 @@ int burin_linux_host_run(
 
     free(bgra);
     if (created_primary) burin_linux_destroy_surface_window(1U);
-    memset(&g_callbacks, 0, sizeof(g_callbacks));
-    g_user_data = NULL;
+    clear_host_run_callbacks();
     return rc;
 }
 
