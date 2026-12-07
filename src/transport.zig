@@ -511,10 +511,9 @@ pub const EtchHub = struct {
                 const fi = cmd.payload.forward_input;
                 const target_sid = if (fi.surface_id != 0) fi.surface_id else self.compositor.focused_surface;
                 if (target_sid == 0) return null;
-                const owner = self.ownerOfSurface(target_sid);
-                if (owner == 0 or owner == client_id) return null;
+                if (self.findSurfaceSlot(target_sid) == null) return null;
                 if (!self.canClientForwardInputToSurface(client_id, target_sid)) {
-                    return target_sid;
+                    return fi.surface_id;
                 }
             },
             .invoke_node => {
@@ -1509,6 +1508,7 @@ test "EtchHub authorizes forward_input by client scope and per-surface opt-in gr
     try std.testing.expectEqual(@as(usize, 128), peer_err2.len);
     const r_err2 = try protocol.Response.fromBytes(@ptrCast(peer_err2[0..128]));
     try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_err2.header.kind);
+    try std.testing.expectEqual(@as(u32, 0), r_err2.payload.err.detail_id);
 
     // 3. Per-surface opt-in grant allows forwarding ONLY to surface 10, not surface 11,
     //    and does NOT grant lifecycle control (destroy_surface still rejected).
@@ -1557,4 +1557,36 @@ test "EtchHub authorizes forward_input by client scope and per-surface opt-in gr
     const fresh_peer = try hub.connect();
     try std.testing.expect(!hub.canClientForwardInputToSurface(fresh_peer, 10));
     hub.assertInvariants();
+
+    // 5. Unowned live surface (created directly on compositor after hub.init) still denies ungranted clients.
+    var direct_surf: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 50 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 99,
+            .root_node_id = 990,
+            .bounds = .{ 0, 0, 200, 200 },
+        } },
+    };
+    direct_surf.finalize();
+    _ = try comp.dispatch(&direct_surf);
+    comp.outbox.clear();
+    try std.testing.expectEqual(@as(u32, 0), hub.ownerOfSurface(99));
+
+    var unauth_unowned: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = 51 },
+        .payload = .{ .forward_input = .{
+            .surface_id = 99,
+            .input_kind = @backingInt(protocol.InputKind.pointer_down),
+            .x = 10.0,
+            .y = 10.0,
+        } },
+    };
+    unauth_unowned.finalize();
+    const b_unauth_unowned = unauth_unowned.toBytes();
+    _ = try hub.feedClientBytes(fresh_peer, &b_unauth_unowned);
+    const unowned_err = hub.drainClientBytes(fresh_peer, &drain_buf);
+    try std.testing.expectEqual(@as(usize, 128), unowned_err.len);
+    const r_uerr = try protocol.Response.fromBytes(@ptrCast(unowned_err[0..128]));
+    try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_uerr.header.kind);
+    try std.testing.expectEqual(@as(u32, 99), r_uerr.payload.err.detail_id);
 }
