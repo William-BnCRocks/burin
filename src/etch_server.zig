@@ -272,6 +272,11 @@ pub const EtchPumpServer = struct {
         unreachable;
     }
 
+    /// Returns the `EtchHub` client ID bound to `conn_id`, or `null` if not connected.
+    pub fn hubClientId(self: *const EtchPumpServer, conn_id: ConnId) ?u32 {
+        return self.lookupClientId(conn_id);
+    }
+
     fn lookupClientId(self: *const EtchPumpServer, conn_id: ConnId) ?u32 {
         for (&self.conns) |*m| {
             if (m.active and m.conn_id == conn_id) return m.client_id;
@@ -546,6 +551,10 @@ test "sluice TcpPump + EtchHub multi-client routing, cross-client input, and idl
     var drain: [1024]u8 = undefined;
     const app_init_n = srv.pump.drainBytes(app_conn, &drain);
     try std.testing.expectEqual(@as(usize, 256), app_init_n); // surface_info + ack
+
+    // Opt-in privileged input routing for the agent connection before cross-client forward_input.
+    const agent_hub_id = srv.hubClientId(agent_conn).?;
+    try srv.hub.setClientInputForwardScope(agent_hub_id, .all_surfaces);
 
     // Agent client sends forward_input to app's surface 10 at global (90, 100) -> local (50, 40).
     var c_fwd: protocol.Command = .{
