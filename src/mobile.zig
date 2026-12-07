@@ -12,6 +12,12 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const text_measure = @import("text_measure.zig");
+
+pub const TextMetrics = text_measure.TextMetrics;
+pub const MeasureTextFn = text_measure.MeasureTextFn;
+pub const TextMeasurer = text_measure.TextMeasurer;
+pub const measureTextDefault = text_measure.measureTextDefault;
 
 pub const max_touch_points: usize = 10;
 pub const max_ime_bytes: usize = 512;
@@ -166,6 +172,10 @@ pub const MobileState = struct {
     ime_committed_len: u32 = 0,
 
     event_count: u64 = 0,
+
+    /// Optional native text measurer (CoreText / StaticLayout); excluded from `stateHash64`
+    /// so function-pointer ASLR never perturbs deterministic replay hashes.
+    text_measurer: TextMeasurer = .{},
 
     pub fn init(width: u32, height: u32, scale_factor: f32) ?MobileState {
         if (width == 0 or height == 0 or width > max_dimension or height > max_dimension) {
@@ -470,6 +480,27 @@ pub const MobileState = struct {
         };
     }
 
+    /// Registers or clears an optional zero-allocation native text measurement callback.
+    /// Passing `null` restores Burin's deterministic default text metrics.
+    pub fn setTextMeasurer(self: *MobileState, callback: ?MeasureTextFn, user_data: ?*anyopaque) void {
+        self.text_measurer = .{
+            .callback = callback,
+            .user_data = if (callback != null) user_data else null,
+        };
+    }
+
+    /// Measures UTF-8 text in logical points using the registered native callback, or deterministic
+    /// fallback metrics when unset or when the native callback reports an error.
+    pub fn measureText(
+        self: *const MobileState,
+        text: []const u8,
+        max_width_pt: f32,
+        font_size_pt: f32,
+        weight: u8,
+    ) TextMetrics {
+        return self.text_measurer.measure(text, max_width_pt, font_size_pt, weight);
+    }
+
     pub fn stateHash64(self: *const MobileState) u64 {
         var h: u64 = 14695981039346656037;
         fnvMixU32(&h, self.surface_id);
@@ -715,4 +746,49 @@ test "mobile state enforces UTF-8 preedit cursor boundary, safe partial consume,
     try std.testing.expect(st.setLifecycle(@backingInt(LifecycleState.low_memory)));
     try std.testing.expectEqual(@backingInt(LifecycleState.terminated), st.lifecycle_state);
     try std.testing.expect(!st.shouldTick());
+}
+
+test "mobile state supports optional native MeasureTextFn without perturbing stateHash64" {
+    var st = MobileState.init(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+    const hash_before = st.stateHash64();
+
+    const sample = "Multi-line wrapped card body for Tier 1 native mobile layout parity";
+    const def_metrics = st.measureText(sample, 160.0, 15.0, 0);
+    try std.testing.expect(def_metrics.width_pt > 0.0 and def_metrics.width_pt <= 160.0);
+    try std.testing.expect(def_metrics.height_pt > 30.0);
+
+    var ctx_calls: u32 = 0;
+    const customCb = struct {
+        fn measure(
+            user_data: ?*anyopaque,
+            text_ptr: [*]const u8,
+            text_len: u32,
+            max_width_pt: f32,
+            font_size_pt: f32,
+            weight: u8,
+            out_w: *f32,
+            out_h: *f32,
+        ) callconv(.c) i32 {
+            _ = text_ptr;
+            _ = weight;
+            const calls: *u32 = @ptrCast(@alignCast(user_data.?));
+            calls.* += 1;
+            out_w.* = if (max_width_pt > 0.0) max_width_pt - 4.0 else @as(f32, @floatFromInt(text_len)) * font_size_pt * 0.7;
+            out_h.* = 92.0;
+            return 0;
+        }
+    }.measure;
+
+    st.setTextMeasurer(customCb, &ctx_calls);
+    try std.testing.expectEqual(hash_before, st.stateHash64());
+
+    const custom_metrics = st.measureText(sample, 160.0, 15.0, 2);
+    try std.testing.expectEqual(@as(u32, 1), ctx_calls);
+    try std.testing.expectApproxEqAbs(@as(f32, 156.0), custom_metrics.width_pt, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 92.0), custom_metrics.height_pt, 0.01);
+
+    st.setTextMeasurer(null, null);
+    const restored = st.measureText(sample, 160.0, 15.0, 0);
+    try std.testing.expectEqual(@as(u32, 1), ctx_calls);
+    try std.testing.expectApproxEqAbs(def_metrics.height_pt, restored.height_pt, 0.01);
 }

@@ -114,7 +114,8 @@ const BurinInstance *burin_android_session_instances(
 const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroidSession *session);
 int     burin_android_session_set_gpu_mode(BurinAndroidSession *session, uint8_t enabled);
 uint8_t burin_android_session_is_gpu_mode(const BurinAndroidSession *session);
-BurinAtlasHandle *burin_android_session_atlas(BurinAndroidSession *session);
+BurinAtlasHandle  *burin_android_session_atlas(BurinAndroidSession *session);
+BurinMobileHandle *burin_android_session_mobile(BurinAndroidSession *session);
 int     burin_android_session_load_ttf(
     BurinAndroidSession *session,
     uint8_t              weight,

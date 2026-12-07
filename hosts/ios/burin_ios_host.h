@@ -98,7 +98,8 @@ const BurinInstance *burin_ios_session_instances(
     const BurinIOSSession *session,
     uint32_t              *out_count
 );
-BurinAtlasHandle *burin_ios_session_atlas(BurinIOSSession *session);
+BurinAtlasHandle  *burin_ios_session_atlas(BurinIOSSession *session);
+BurinMobileHandle *burin_ios_session_mobile(BurinIOSSession *session);
 int  burin_ios_session_load_ttf(
     BurinIOSSession *session,
     uint8_t          weight,

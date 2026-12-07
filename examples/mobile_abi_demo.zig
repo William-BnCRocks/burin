@@ -125,6 +125,75 @@ fn runDeterministicReplay() !u64 {
     return st.stateHash64();
 }
 
+fn proportionalHostMeasure(
+    _: ?*anyopaque,
+    text_ptr: [*]const u8,
+    text_len: u32,
+    max_width_pt: f32,
+    font_size_pt: f32,
+    weight: u8,
+    out_width_pt: *f32,
+    out_height_pt: *f32,
+) callconv(.c) i32 {
+    _ = text_ptr;
+    const char_w = font_size_pt * (if (weight >= 2) @as(f32, 0.80) else @as(f32, 0.72));
+    const raw_w = @as(f32, @floatFromInt(text_len)) * char_w;
+    const lines: f32 = if (max_width_pt > 0.0) @max(1.0, @ceil(raw_w / max_width_pt)) else 1.0;
+    out_width_pt.* = if (max_width_pt > 0.0) @min(@ceil(raw_w), max_width_pt) else @ceil(raw_w);
+    out_height_pt.* = @ceil(lines * font_size_pt * 1.45);
+    return 0;
+}
+
+fn verifyTier1WrappedCardParity() !void {
+    const arena = try std.heap.page_allocator.create(burin.layout.LayoutArena);
+    defer std.heap.page_allocator.destroy(arena);
+    arena.initInPlace();
+
+    const scales = [_]f32{ 1.0, 2.0, 3.0 };
+    const widths = [_]f32{ 320.0, 393.0, 768.0 };
+    const card_copy = "Tier 1 native card copy wrapping across phone and tablet widths";
+
+    for (scales) |scale| {
+        var st = burin.mobile.MobileState.init(393, 852, scale) orelse return error.InvalidMobileConfig;
+        st.setTextMeasurer(proportionalHostMeasure, null);
+
+        var prev_card_h: f32 = std.math.inf(f32);
+        for (widths) |vw| {
+            arena.reset();
+            arena.setTextMeasurer(proportionalHostMeasure, null);
+            _ = try arena.upsertNode(1, burin.layout.ROOT_PARENT_ID, .{
+                .dir = .column,
+                .padding = 16.0,
+                .gap = 8.0,
+                .fill_w = true,
+                .fill_h = true,
+            }, "root");
+            const card_idx = try arena.upsertNode(2, 1, .{
+                .dir = .column,
+                .padding = 12.0,
+                .gap = 6.0,
+                .fill_w = true,
+            }, "card");
+            const body_idx = try arena.upsertNode(3, 2, .{
+                .role = .text,
+                .fill_w = true,
+                .font_size = 15.0,
+                .font_weight = 2,
+                .wrap_text = true,
+            }, card_copy);
+
+            arena.computeLayout(vw, 852.0);
+            const expected_body = st.measureText(card_copy, vw - 56.0, 15.0, 2);
+            const body_h = arena.nodes[body_idx].target_rect[3];
+            const card_h = arena.nodes[card_idx].target_rect[3];
+            try assertApproxEq(body_h, expected_body.height_pt);
+            try assertApproxEq(card_h, expected_body.height_pt + 24.0);
+            if (card_h > prev_card_h + 0.001) return error.WrappedHeightMonotonicityFailed;
+            prev_card_h = card_h;
+        }
+    }
+}
+
 pub fn main() !void {
     const atlas = try std.heap.page_allocator.create(burin.atlas.GlyphAtlas);
     defer std.heap.page_allocator.destroy(atlas);
@@ -185,6 +254,9 @@ pub fn main() !void {
     const gles3_vs = comptime burin.shader_gen.comptimeEmit(.webgl2_vertex);
     const gles3_fs = comptime burin.shader_gen.comptimeEmit(.webgl2_fragment);
     if (metal_shader.len < 1024 or gles3_vs.len < 256 or gles3_fs.len < 512) return error.InvalidEmbeddedShaders;
+
+    // 3c. Verify Tier 1 multi-line wrapped card layout parity across 1x/2x/3x and compact/tablet widths
+    try verifyTier1WrappedCardParity();
 
     // 4. Deterministic event replay hash parity
     const h1 = try runDeterministicReplay();

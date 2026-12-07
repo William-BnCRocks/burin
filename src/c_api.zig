@@ -781,6 +781,40 @@ pub export fn burin_mobile_get_usable_viewport(
     return 0;
 }
 
+pub export fn burin_mobile_set_text_measurer(
+    handle: ?*BurinMobileHandle,
+    callback: ?mobile_mod.MeasureTextFn,
+    user_data: ?*anyopaque,
+) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    m.setTextMeasurer(callback, user_data);
+    return 0;
+}
+
+pub export fn burin_mobile_measure_text(
+    handle: ?*const BurinMobileHandle,
+    text_ptr: ?[*]const u8,
+    text_len: u32,
+    max_width_pt: f32,
+    font_size_pt: f32,
+    weight: u8,
+    out_width_pt: ?*f32,
+    out_height_pt: ?*f32,
+) i32 {
+    const h = handle orelse return -1;
+    if (text_len > 0 and text_ptr == null) return -1;
+    if (!std.math.isFinite(font_size_pt) or font_size_pt <= 0.0) return -2;
+    if (!std.math.isFinite(max_width_pt) or max_width_pt < 0.0) return -2;
+    if (weight > 3) return -2;
+    const m: *const mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    const slice: []const u8 = if (text_len > 0) text_ptr.?[0..text_len] else "";
+    const metrics = m.measureText(slice, max_width_pt, font_size_pt, weight);
+    if (out_width_pt) |pw| pw.* = metrics.width_pt;
+    if (out_height_pt) |ph| ph.* = metrics.height_pt;
+    return 0;
+}
+
 pub export fn burin_mobile_state_hash(handle: ?*const BurinMobileHandle) u64 {
     const h = handle orelse return 0;
     const m: *const mobile_mod.MobileState = @ptrCast(@alignCast(h));
@@ -1491,4 +1525,46 @@ test "c_api atlas pixels readout and embedded mobile GPU shader exports" {
     try std.testing.expectEqual(@as(u8, 0), fs_ptr[fs_len]);
     try std.testing.expect(std.mem.indexOf(u8, fs_src, "#version 300 es") != null);
     try std.testing.expect(std.mem.indexOf(u8, fs_src, "u_glyph_atlas") != null);
+}
+
+test "c abi mobile text measurer registers native callback and validates strict C inputs" {
+    const m = burin_mobile_create(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+    defer burin_mobile_destroy(m);
+
+    const sample = "Tier 1 native UILabel and TextView multi-line measurement parity";
+    var def_w: f32 = 0.0;
+    var def_h: f32 = 0.0;
+    try std.testing.expectEqual(@as(i32, -1), burin_mobile_measure_text(null, sample.ptr, sample.len, 180.0, 15.0, 0, &def_w, &def_h));
+    try std.testing.expectEqual(@as(i32, -1), burin_mobile_measure_text(m, null, 4, 180.0, 15.0, 0, &def_w, &def_h));
+    try std.testing.expectEqual(@as(i32, -2), burin_mobile_measure_text(m, sample.ptr, sample.len, 180.0, 0.0, 0, &def_w, &def_h));
+    try std.testing.expectEqual(@as(i32, -2), burin_mobile_measure_text(m, sample.ptr, sample.len, -1.0, 15.0, 0, &def_w, &def_h));
+    try std.testing.expectEqual(@as(i32, -2), burin_mobile_measure_text(m, sample.ptr, sample.len, 180.0, 15.0, 4, &def_w, &def_h));
+
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_measure_text(m, sample.ptr, sample.len, 180.0, 15.0, 0, &def_w, &def_h));
+    try std.testing.expect(def_w > 0.0 and def_w <= 180.0 and def_h > 30.0);
+
+    const cb = struct {
+        fn measure(
+            _: ?*anyopaque,
+            _: [*]const u8,
+            _: u32,
+            _: f32,
+            _: f32,
+            weight: u8,
+            out_w: *f32,
+            out_h: *f32,
+        ) callconv(.c) i32 {
+            out_w.* = 172.0;
+            out_h.* = if (weight >= 2) 78.0 else 64.0;
+            return 0;
+        }
+    }.measure;
+
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_text_measurer(m, cb, null));
+    var cw: f32 = 0.0;
+    var ch: f32 = 0.0;
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_measure_text(m, sample.ptr, sample.len, 180.0, 15.0, 2, &cw, &ch));
+    try std.testing.expectApproxEqAbs(@as(f32, 172.0), cw, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 78.0), ch, 0.01);
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_text_measurer(m, null, null));
 }
