@@ -708,7 +708,7 @@ pub fn build(b: *std.Build) void {
         .root_module = linux_host_mod,
     });
 
-    // Separate-translation-unit Linux compile & link check (-DBURIN_LINUX_SEPARATE_TUS).
+    // Separate-translation-unit Linux compile/archive check (-DBURIN_LINUX_SEPARATE_TUS).
     const linux_sep_tu_mod = b.createModule(.{
         .target = linux_target,
         .optimize = optimize,
@@ -756,7 +756,11 @@ pub fn build(b: *std.Build) void {
         "test-linux-tray-dbus",
         "Run Linux desktop tray test under dbus-run-session with a live StatusNotifierWatcher peer",
     );
-    const run_linux_tray_test: ?*std.Build.Step.Run = if (target.result.os.tag == .linux and !is_freestanding) blk: {
+    const can_run_linux_tray = b.graph.host.result.os.tag == .linux and
+        target.result.os.tag == .linux and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch and
+        !is_freestanding;
+    const run_linux_tray_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
         const run_t = b.addRunArtifact(linux_tray_test_exe);
         test_linux_tray_step.dependOn(&run_t.step);
 
@@ -767,7 +771,7 @@ pub fn build(b: *std.Build) void {
         break :blk run_t;
     } else blk: {
         test_linux_tray_step.dependOn(&linux_tray_test_exe.step);
-        test_linux_tray_dbus_step.dependOn(&linux_tray_test_exe.step);
+        test_linux_tray_dbus_step.dependOn(&b.addFail("test-linux-tray-dbus requires a native Linux host matching the target architecture with dbus-run-session").step);
         break :blk null;
     };
 
