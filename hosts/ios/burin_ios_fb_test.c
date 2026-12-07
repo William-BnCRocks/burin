@@ -4,6 +4,7 @@
 #include <string.h>
 #include "burin_ios_host.h"
 #include "burin_ios.m"
+#include "burin_ios_text_measure.m"
 
 #define BURIN_CHECK(cond)                                                           \
     do {                                                                            \
@@ -42,6 +43,34 @@ static void gpu_test_on_frame(
     }
     *out_instances      = ctx->insts;
     *out_instance_count = 2U;
+}
+
+
+static int32_t ios_test_measure_text_cb(
+    void          *user_data,
+    const uint8_t *text_ptr,
+    uint32_t       text_len,
+    float          max_width_pt,
+    float          font_size_pt,
+    uint8_t        weight,
+    float         *out_width_pt,
+    float         *out_height_pt
+) {
+    (void)text_ptr;
+    int *mode = (int *)user_data;
+    if (mode && *mode == 1) return -3;
+    if (mode && *mode == 2) {
+        *out_width_pt  = NAN;
+        *out_height_pt = 42.0f;
+        return 0;
+    }
+    float char_w = font_size_pt * (weight >= 2U ? 0.82f : 0.72f);
+    float raw_w  = (float)text_len * char_w;
+    float lines  = (max_width_pt > 0.0f) ? ceilf(raw_w / max_width_pt) : 1.0f;
+    if (lines < 1.0f) lines = 1.0f;
+    *out_width_pt  = (max_width_pt > 0.0f && raw_w > max_width_pt) ? max_width_pt : ceilf(raw_w);
+    *out_height_pt = ceilf(lines * font_size_pt * 1.45f);
+    return 0;
 }
 
 int main(void) {
@@ -241,6 +270,44 @@ int main(void) {
         BURIN_CHECK(ls != NULL);
         BURIN_CHECK(burin_ios_session_is_gpu_mode(ls) == 0U);
         burin_ios_session_destroy(ls);
+    }
+
+    /* Native text measurement callback contract & deterministic fallback */
+    {
+        BurinMobileHandle *mh = burin_mobile_create(393, 852, 3.0f);
+        BURIN_CHECK(mh != NULL);
+
+        const char *copy = "Multi-line Tier 1 card text measured across compact and tablet widths";
+        float def_w = 0.0f, def_h = 0.0f;
+        BURIN_CHECK(burin_mobile_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &def_w, &def_h) == 0);
+        BURIN_CHECK(def_w > 0.0f && def_w <= 180.0f && def_h > 30.0f);
+
+        int mode = 0;
+        BURIN_CHECK(burin_mobile_set_text_measurer(mh, ios_test_measure_text_cb, &mode) == 0);
+        float cb_w = 0.0f, cb_h = 0.0f;
+        BURIN_CHECK(burin_mobile_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &cb_w, &cb_h) == 0);
+        BURIN_CHECK(cb_h > def_h);
+
+        mode = 1;
+        float fb_w = 0.0f, fb_h = 0.0f;
+        BURIN_CHECK(burin_mobile_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &fb_w, &fb_h) == 0);
+        BURIN_CHECK(fabsf(fb_w - def_w) < 0.01f && fabsf(fb_h - def_h) < 0.01f);
+
+        mode = 2;
+        BURIN_CHECK(burin_mobile_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &fb_w, &fb_h) == 0);
+        BURIN_CHECK(fabsf(fb_w - def_w) < 0.01f && fabsf(fb_h - def_h) < 0.01f);
+
+        BURIN_CHECK(burin_ios_register_coretext_measurer(mh) == 0);
+        BURIN_CHECK(burin_mobile_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &fb_w, &fb_h) == 0);
+        BURIN_CHECK(fabsf(fb_w - def_w) < 0.01f && fabsf(fb_h - def_h) < 0.01f);
+
+        BURIN_CHECK(burin_mobile_set_text_measurer(mh, NULL, NULL) == 0);
+        burin_mobile_destroy(mh);
     }
 
     printf("iOS framebuffer cap boundary tests PASSED\n");
