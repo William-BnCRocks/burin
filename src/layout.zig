@@ -303,6 +303,8 @@ pub const LayoutArena = struct {
         self.node_count = 0;
         self.root_idx = INVALID_INDEX;
         self.order_len = 0;
+        @memset(&self.avail_w_buf, 0.0);
+        self.text_measurer = .{};
     }
 
     pub fn findIndexById(self: *const LayoutArena, node_id: u32) ?u32 {
@@ -580,10 +582,10 @@ pub const LayoutArena = struct {
         // container constraint before bottom-up intrinsic height computation.
         {
             const root_st = self.nodes[self.root_idx].style;
-            self.avail_w_buf[self.root_idx] = if (root_st.width > 0.0)
-                clampLayoutDim(root_st.width)
+            self.avail_w_buf[self.root_idx] = if (root_st.fill_w or root_st.width == 0.0)
+                clamped_vw
             else
-                clamped_vw;
+                clampLayoutDim(root_st.width);
             for (order) |idx| {
                 const node = &self.nodes[idx];
                 const inner_w = clampLayoutDim(self.avail_w_buf[idx] - mulLayoutDim(node.style.padding, 2.0));
@@ -591,7 +593,11 @@ pub const LayoutArena = struct {
                 var guard: u32 = 0;
                 while (child != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
                     const c = &self.nodes[child];
-                    self.avail_w_buf[child] = if (c.style.width > 0.0)
+                    const overridden_by_parent = c.style.position == .relative and
+                        (c.style.fill_w or (node.style.dir == .column and node.style.align_items == .stretch));
+                    self.avail_w_buf[child] = if (overridden_by_parent)
+                        inner_w
+                    else if (c.style.width > 0.0)
                         clampLayoutDim(c.style.width)
                     else
                         inner_w;
@@ -649,7 +655,7 @@ pub const LayoutArena = struct {
 
             const pad2 = mulLayoutDim(st.padding, 2.0);
             if (node.first_child == INVALID_INDEX and st.font_size > 0.0 and node.label_len > 0) {
-                const wrap_w: f32 = if (st.wrap_text) clampLayoutDim(self.avail_w_buf[idx] - pad2) else 0.0;
+                const wrap_w: f32 = if (st.wrap_text) @max(@as(f32, 1.0), clampLayoutDim(self.avail_w_buf[idx] - pad2)) else 0.0;
                 const tm = self.measureText(node.labelSlice(), wrap_w, st.font_size, st.font_weight);
                 content_w = @max(content_w, clampLayoutDim(tm.width_pt));
                 content_h = @max(content_h, clampLayoutDim(tm.height_pt));
@@ -1138,4 +1144,40 @@ test "LayoutArena uses native MeasureTextFn for wrapped Tier 1 card height and f
     arena.computeLayout(320.0, 800.0);
     try std.testing.expectEqual(calls_before_clear, mock.calls);
     try std.testing.expectApproxEqAbs(default_body_h, arena.nodes[body_idx].target_rect[3], 0.01);
+}
+
+test "LayoutArena matches placement width precedence for wrapped text and initializes text_measurer on reset" {
+    const alloc = std.testing.allocator;
+    const arena = try alloc.create(LayoutArena);
+    defer alloc.destroy(arena);
+    // Simulate freshly allocated undefined storage initialized via reset().
+    @memset(std.mem.asBytes(arena), 0xAA);
+    arena.reset();
+    try std.testing.expect(arena.text_measurer.callback == null);
+
+    // Leaf with explicit width=300 AND fill_w=true inside a 100pt container must measure at 100pt.
+    _ = try arena.upsertNode(1, ROOT_PARENT_ID, .{ .dir = .column, .width = 100.0, .height = 400.0 }, "root");
+    const leaf_idx = try arena.upsertNode(2, 1, .{
+        .role = .text,
+        .width = 300.0,
+        .fill_w = true,
+        .font_size = 10.0,
+        .wrap_text = true,
+    }, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    arena.computeLayout(100.0, 400.0);
+    const expected_100 = measureTextDefault("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 100.0, 10.0, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), arena.nodes[leaf_idx].target_rect[2], 0.01);
+    try std.testing.expectApproxEqAbs(expected_100.height_pt, arena.nodes[leaf_idx].target_rect[3], 0.01);
+
+    // Zero remaining width (padding*2 >= avail_w) with wrap_text=true must still wrap, not disable wrapping.
+    const tight_idx = try arena.upsertNode(3, 1, .{
+        .role = .text,
+        .fill_w = true,
+        .padding = 60.0,
+        .font_size = 10.0,
+        .wrap_text = true,
+    }, "ABCDE");
+    arena.computeLayout(100.0, 400.0);
+    const single_line_h = measureTextDefault("ABCDE", 0.0, 10.0, 0).height_pt;
+    try std.testing.expect(arena.nodes[tight_idx].target_rect[3] - 120.0 > single_line_h);
 }

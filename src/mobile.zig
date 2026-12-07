@@ -748,46 +748,7 @@ test "mobile state enforces UTF-8 preedit cursor boundary, safe partial consume,
     try std.testing.expect(!st.shouldTick());
 }
 
-pub export fn burin_mobile_set_text_measurer(
-    handle: ?*anyopaque,
-    callback: ?MeasureTextFn,
-    user_data: ?*anyopaque,
-) i32 {
-    const h = handle orelse return -1;
-    const m: *MobileState = @ptrCast(@alignCast(h));
-    m.setTextMeasurer(callback, user_data);
-    return 0;
-}
-
-pub export fn burin_mobile_measure_text(
-    handle: ?*const anyopaque,
-    text_ptr: ?[*]const u8,
-    text_len: u32,
-    max_width_pt: f32,
-    font_size_pt: f32,
-    weight: u8,
-    out_width_pt: ?*f32,
-    out_height_pt: ?*f32,
-) i32 {
-    const h = handle orelse return -1;
-    if (text_len > 0 and text_ptr == null) return -1;
-    if (!std.math.isFinite(font_size_pt) or font_size_pt <= 0.0) return -2;
-    if (!std.math.isFinite(max_width_pt) or max_width_pt < 0.0) return -2;
-    if (weight > 3) return -2;
-    const m: *const MobileState = @ptrCast(@alignCast(h));
-    const slice: []const u8 = if (text_len > 0) text_ptr.?[0..text_len] else "";
-    const metrics = m.measureText(slice, max_width_pt, font_size_pt, weight);
-    if (out_width_pt) |pw| pw.* = metrics.width_pt;
-    if (out_height_pt) |ph| ph.* = metrics.height_pt;
-    return 0;
-}
-
-comptime {
-    _ = &burin_mobile_set_text_measurer;
-    _ = &burin_mobile_measure_text;
-}
-
-test "mobile state supports optional native MeasureTextFn and C-ABI exports without perturbing stateHash64" {
+test "mobile state supports optional native MeasureTextFn without perturbing stateHash64" {
     var st = MobileState.init(393, 852, 3.0) orelse return error.TestUnexpectedResult;
     const hash_before = st.stateHash64();
 
@@ -818,21 +779,15 @@ test "mobile state supports optional native MeasureTextFn and C-ABI exports with
         }
     }.measure;
 
-    try std.testing.expectEqual(@as(i32, -1), burin_mobile_set_text_measurer(null, customCb, &ctx_calls));
-    try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_text_measurer(@ptrCast(&st), customCb, &ctx_calls));
+    st.setTextMeasurer(customCb, &ctx_calls);
     try std.testing.expectEqual(hash_before, st.stateHash64());
 
-    var cw: f32 = 0.0;
-    var ch: f32 = 0.0;
-    try std.testing.expectEqual(@as(i32, -1), burin_mobile_measure_text(null, sample.ptr, sample.len, 160.0, 15.0, 0, &cw, &ch));
-    try std.testing.expectEqual(@as(i32, -2), burin_mobile_measure_text(@ptrCast(&st), sample.ptr, sample.len, 160.0, 0.0, 0, &cw, &ch));
-    try std.testing.expectEqual(@as(i32, -2), burin_mobile_measure_text(@ptrCast(&st), sample.ptr, sample.len, 160.0, 15.0, 4, &cw, &ch));
-    try std.testing.expectEqual(@as(i32, 0), burin_mobile_measure_text(@ptrCast(&st), sample.ptr, sample.len, 160.0, 15.0, 2, &cw, &ch));
+    const custom_metrics = st.measureText(sample, 160.0, 15.0, 2);
     try std.testing.expectEqual(@as(u32, 1), ctx_calls);
-    try std.testing.expectApproxEqAbs(@as(f32, 156.0), cw, 0.01);
-    try std.testing.expectApproxEqAbs(@as(f32, 92.0), ch, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 156.0), custom_metrics.width_pt, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 92.0), custom_metrics.height_pt, 0.01);
 
-    try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_text_measurer(@ptrCast(&st), null, null));
+    st.setTextMeasurer(null, null);
     const restored = st.measureText(sample, 160.0, 15.0, 0);
     try std.testing.expectEqual(@as(u32, 1), ctx_calls);
     try std.testing.expectApproxEqAbs(def_metrics.height_pt, restored.height_pt, 0.01);
