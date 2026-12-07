@@ -21,6 +21,21 @@ pub const Overflow = enum(u8) {
     scroll = 4,
 };
 
+/// Behavior when `DrawBuilder`'s caller-provided `Instance` slice reaches capacity.
+pub const OverflowPolicy = enum(u8) {
+    /// Return `error.BufferFull` for both shape and glyph capacity overflows (default).
+    error_on_full = 0,
+    /// Drop excess shapes/glyphs cleanly without returning an error and record `truncated = true`.
+    truncate = 1,
+};
+
+/// Unified capacity error surface for `DrawBuilder` shape and glyph emission.
+pub const CapacityError = error{
+    BufferFull,
+    AtlasEntriesFull,
+    AtlasPixelsFull,
+};
+
 /// Engine-driven semantic browser/OS cursor kinds.
 pub const CursorKind = enum(u8) {
     default = 0,
@@ -84,6 +99,9 @@ pub const DrawBuilder = struct {
     layout_depth: u8 = 0,
     cursor_regions: [MAX_CURSOR_REGIONS]CursorRegion = @splat(.{}),
     cursor_count: u16 = 0,
+    overflow_policy: OverflowPolicy = .error_on_full,
+    truncated: bool = false,
+    dropped_instances: u32 = 0,
 
     pub fn init(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ga: *atlas_mod.GlyphAtlas) DrawBuilder {
         return .{
@@ -92,6 +110,18 @@ pub const DrawBuilder = struct {
             .tokens = tokens,
             .atlas = ga,
         };
+    }
+
+    /// Initializes a `DrawBuilder` configured with `.truncate` so dense frames degrade
+    /// gracefully instead of returning `error.BufferFull`.
+    pub fn initTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ga: *atlas_mod.GlyphAtlas) DrawBuilder {
+        var db = init(buf, tokens, ga);
+        db.overflow_policy = .truncate;
+        return db;
+    }
+
+    pub fn setOverflowPolicy(self: *DrawBuilder, policy: OverflowPolicy) void {
+        self.overflow_policy = policy;
     }
 
     pub fn slice(self: *const DrawBuilder) []const instance.Instance {
@@ -258,7 +288,12 @@ pub const DrawBuilder = struct {
     }
 
     pub fn push(self: *DrawBuilder, inst: instance.Instance) error{BufferFull}!void {
-        if (self.len >= self.buf.len) return error.BufferFull;
+        if (self.len >= self.buf.len) {
+            self.truncated = true;
+            self.dropped_instances +|= 1;
+            if (self.overflow_policy == .truncate) return;
+            return error.BufferFull;
+        }
         var copy = inst;
         if (self.currentClip()) |cr| {
             if (copy.clipEnabled()) {
@@ -272,6 +307,47 @@ pub const DrawBuilder = struct {
         copy.assertValid();
         self.buf[self.len] = copy;
         self.len += 1;
+    }
+
+    fn emitTextChecked(
+        self: *DrawBuilder,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+    ) CapacityError!void {
+        self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, clip_rect) catch |err| switch (err) {
+            error.InstanceBufferFull => {
+                self.truncated = true;
+                self.dropped_instances +|= 1;
+                if (self.overflow_policy == .truncate) return;
+                return error.BufferFull;
+            },
+            error.AtlasEntriesFull => return error.AtlasEntriesFull,
+            error.AtlasPixelsFull => return error.AtlasPixelsFull,
+        };
+    }
+
+    fn emitTextStyledChecked(
+        self: *DrawBuilder,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: atlas_mod.TextStyle,
+        clip_rect: ?[4]f32,
+    ) CapacityError!void {
+        self.atlas.emitTextStyled(self.buf, &self.len, text, x, y, style, clip_rect) catch |err| switch (err) {
+            error.InstanceBufferFull => {
+                self.truncated = true;
+                self.dropped_instances +|= 1;
+                if (self.overflow_policy == .truncate) return;
+                return error.BufferFull;
+            },
+            error.AtlasEntriesFull => return error.AtlasEntriesFull,
+            error.AtlasPixelsFull => return error.AtlasPixelsFull,
+        };
     }
 
     /// Emits text inside box `(x, y, w, h)` using any of the 5 engine-level `Overflow` modes.
@@ -300,13 +376,13 @@ pub const DrawBuilder = struct {
 
         switch (overflow) {
             .visible, .clip => {
-                try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
+                try self.emitTextChecked(text, x, y, px_height, color, base_clip);
             },
             .scroll => {
                 const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
                 const max_scroll = @max(0.0, full_w - w);
                 const clamped_scroll = std.math.clamp(scroll_x, 0.0, max_scroll);
-                try self.atlas.emitText(self.buf, &self.len, text, x - clamped_scroll, y, px_height, color, base_clip);
+                try self.emitTextChecked(text, x - clamped_scroll, y, px_height, color, base_clip);
             },
             .fit => {
                 var fitted_px: u16 = px_height;
@@ -322,18 +398,18 @@ pub const DrawBuilder = struct {
                     }
                 }
                 const y_off = @max(0.0, (h - @as(f32, @floatFromInt(fitted_px))) * 0.5);
-                try self.atlas.emitText(self.buf, &self.len, text, x, y + y_off, fitted_px, color, base_clip);
+                try self.emitTextChecked(text, x, y + y_off, fitted_px, color, base_clip);
             },
             .ellipsis => {
                 const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
                 if (full_w <= w) {
-                    try self.atlas.emitText(self.buf, &self.len, text, x, y, px_height, color, base_clip);
+                    try self.emitTextChecked(text, x, y, px_height, color, base_clip);
                     return;
                 }
                 const dots = "...";
                 const dots_w = self.atlas.measureWidthWeighted(dots, px_height, .regular);
                 if (dots_w >= w) {
-                    try self.atlas.emitText(self.buf, &self.len, dots, x, y, px_height, color, base_clip);
+                    try self.emitTextChecked(dots, x, y, px_height, color, base_clip);
                     return;
                 }
                 var acc: f32 = 0.0;
@@ -347,8 +423,8 @@ pub const DrawBuilder = struct {
                     prev_cp = step.cp;
                     keep += step.len;
                 }
-                try self.atlas.emitText(self.buf, &self.len, text[0..keep], x, y, px_height, color, base_clip);
-                try self.atlas.emitText(self.buf, &self.len, dots, x + acc, y, px_height, color, base_clip);
+                try self.emitTextChecked(text[0..keep], x, y, px_height, color, base_clip);
+                try self.emitTextChecked(dots, x + acc, y, px_height, color, base_clip);
             },
         }
     }
@@ -361,7 +437,7 @@ pub const DrawBuilder = struct {
         text: []const u8,
         style: atlas_mod.TextStyle,
     ) !f32 {
-        try self.atlas.emitTextStyled(self.buf, &self.len, text, x, y, style, self.currentClip());
+        try self.emitTextStyledChecked(text, x, y, style, self.currentClip());
         return self.atlas.measureTextStyled(text, style);
     }
 
@@ -418,7 +494,7 @@ pub const DrawBuilder = struct {
             }
             const line_slice = std.mem.trimEnd(u8, text[pos..best_end], " ");
             if (line_slice.len > 0) {
-                try self.atlas.emitTextStyled(self.buf, &self.len, line_slice, x, cur_y, style, clip);
+                try self.emitTextStyledChecked(line_slice, x, cur_y, style, clip);
                 const lw = self.atlas.measureTextStyled(line_slice, style);
                 if (lw > widest) widest = lw;
             }
@@ -738,4 +814,43 @@ test "kit declarative VStack/HStack/Grid layout stacks and paragraph wrapping" {
 
     ui.endStack();
     try std.testing.expect(ui.len > 15);
+}
+test "kit DrawBuilder unifies shape and glyph capacity errors and supports graceful truncation" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.initInPlace();
+
+    const tokens = theme.resolve(true);
+    var tiny_buf: [2]instance.Instance = undefined;
+
+    // 1. Default error_on_full mode maps both shape and glyph overflows to error.BufferFull.
+    var ui_err = DrawBuilder.init(&tiny_buf, tokens, ga);
+    try ui_err.rect(0, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0);
+    try std.testing.expectError(
+        error.BufferFull,
+        ui_err.textBox(4, 4, 80, 14, "ABCD", 12, tokens.text_primary, .visible, 0.0),
+    );
+    try std.testing.expect(ui_err.truncated);
+
+    ui_err = DrawBuilder.init(&tiny_buf, tokens, ga);
+    try ui_err.rect(0, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0);
+    try ui_err.rect(44, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0);
+    try std.testing.expectError(
+        error.BufferFull,
+        ui_err.rect(88, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0),
+    );
+    try std.testing.expectError(
+        error.BufferFull,
+        ui_err.textStyled(4, 4, "Hi", .{ .px_height = 12, .color = tokens.text_primary }),
+    );
+
+    // 2. Truncating mode drops excess shapes and glyphs cleanly without returning an error.
+    var ui_trunc = DrawBuilder.initTruncating(&tiny_buf, tokens, ga);
+    try ui_trunc.rect(0, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0);
+    try ui_trunc.textBox(4, 4, 80, 14, "ABCDEFG", 12, tokens.text_primary, .visible, 0.0);
+    try ui_trunc.rect(88, 0, 40, 20, tokens.surface, tokens.border, 1.0, 4.0);
+    try std.testing.expectEqual(@as(u32, 2), ui_trunc.len);
+    try std.testing.expect(ui_trunc.truncated);
+    try std.testing.expect(ui_trunc.dropped_instances >= 2);
 }
