@@ -3,6 +3,12 @@ const assert = std.debug.assert;
 const spring = @import("spring.zig");
 const instance = @import("instance.zig");
 const theme = @import("theme.zig");
+const text_measure = @import("text_measure.zig");
+
+pub const TextMetrics = text_measure.TextMetrics;
+pub const MeasureTextFn = text_measure.MeasureTextFn;
+pub const TextMeasurer = text_measure.TextMeasurer;
+pub const measureTextDefault = text_measure.measureTextDefault;
 
 pub const MAX_NODES: u32 = 1024;
 pub const MAX_DEPTH: u32 = MAX_NODES;
@@ -94,6 +100,9 @@ pub const NodeStyle = struct {
     focusable: bool = false,
     checked: bool = false,
     toggled: bool = false,
+    font_size: f32 = 0.0,
+    font_weight: u8 = 0,
+    wrap_text: bool = false,
 
     pub fn isValid(self: *const NodeStyle) bool {
         if (!std.math.isFinite(self.width) or self.width < 0.0 or self.width > MAX_DIMENSION) return false;
@@ -109,6 +118,8 @@ pub const NodeStyle = struct {
         for (self.fill) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
         for (self.border) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
         for (self.shadow) |v| if (!std.math.isFinite(v) or v < 0.0 or v > 1.0) return false;
+        if (!std.math.isFinite(self.font_size) or self.font_size < 0.0 or self.font_size > MAX_STYLE_METRIC) return false;
+        if (self.font_weight > 3) return false;
         return true;
     }
 
@@ -239,6 +250,8 @@ pub const LayoutArena = struct {
     order_len: u32 = 0,
     stack_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
     depth_buf: [MAX_NODES]u8 = @splat(0),
+    avail_w_buf: [MAX_NODES]f32 = @splat(0.0),
+    text_measurer: TextMeasurer = .{},
 
     /// Initializes a caller-allocated (possibly undefined) LayoutArena in place
     /// without materializing the full node arena on the stack.
@@ -250,6 +263,28 @@ pub const LayoutArena = struct {
         self.order_len = 0;
         @memset(&self.stack_buf, INVALID_INDEX);
         @memset(&self.depth_buf, 0);
+        @memset(&self.avail_w_buf, 0.0);
+        self.text_measurer = .{};
+    }
+
+    /// Registers or clears the optional native text measurement callback (CoreText / StaticLayout).
+    /// Passing `null` restores Burin's deterministic default text metrics.
+    pub fn setTextMeasurer(self: *LayoutArena, callback: ?MeasureTextFn, user_data: ?*anyopaque) void {
+        self.text_measurer = .{
+            .callback = callback,
+            .user_data = if (callback != null) user_data else null,
+        };
+    }
+
+    /// Measures text using the registered native callback, or deterministic default metrics when unset.
+    pub fn measureText(
+        self: *const LayoutArena,
+        text: []const u8,
+        max_width_pt: f32,
+        font_size_pt: f32,
+        weight: u8,
+    ) TextMetrics {
+        return self.text_measurer.measure(text, max_width_pt, font_size_pt, weight);
     }
 
     pub fn reset(self: *LayoutArena) void {
@@ -541,6 +576,30 @@ pub const LayoutArena = struct {
         const clamped_vw = clampLayoutDim(viewport_w);
         const clamped_vh = clampLayoutDim(viewport_h);
 
+        // Pre-pass: Top-down available width propagation so wrapped text nodes know their
+        // container constraint before bottom-up intrinsic height computation.
+        {
+            const root_st = self.nodes[self.root_idx].style;
+            self.avail_w_buf[self.root_idx] = if (root_st.width > 0.0)
+                clampLayoutDim(root_st.width)
+            else
+                clamped_vw;
+            for (order) |idx| {
+                const node = &self.nodes[idx];
+                const inner_w = clampLayoutDim(self.avail_w_buf[idx] - mulLayoutDim(node.style.padding, 2.0));
+                var child = node.first_child;
+                var guard: u32 = 0;
+                while (child != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
+                    const c = &self.nodes[child];
+                    self.avail_w_buf[child] = if (c.style.width > 0.0)
+                        clampLayoutDim(c.style.width)
+                    else
+                        inner_w;
+                    child = c.next_sibling;
+                }
+            }
+        }
+
         // Pass 1: Bottom-up intrinsic sizing with bounded finite arithmetic.
         var i: usize = order.len;
         while (i > 0) {
@@ -589,6 +648,12 @@ pub const LayoutArena = struct {
             }
 
             const pad2 = mulLayoutDim(st.padding, 2.0);
+            if (node.first_child == INVALID_INDEX and st.font_size > 0.0 and node.label_len > 0) {
+                const wrap_w: f32 = if (st.wrap_text) clampLayoutDim(self.avail_w_buf[idx] - pad2) else 0.0;
+                const tm = self.measureText(node.labelSlice(), wrap_w, st.font_size, st.font_weight);
+                content_w = @max(content_w, clampLayoutDim(tm.width_pt));
+                content_h = @max(content_h, clampLayoutDim(tm.height_pt));
+            }
             const resolved_w: f32 = if (idx == self.root_idx and (st.fill_w or st.width == 0.0))
                 clamped_vw
             else if (st.width > 0.0)
@@ -988,4 +1053,89 @@ test "LayoutArena.initInPlace works on a bounded 512KB stack thread" {
     var worker: Worker = .{};
     try StackRunner.runWorkerOnBoundedStack(Worker, &worker, stack_budget);
     if (worker.err) |e| return e;
+}
+
+test "LayoutArena uses native MeasureTextFn for wrapped Tier 1 card height and falls back safely on error" {
+    const alloc = std.testing.allocator;
+    const arena = try alloc.create(LayoutArena);
+    defer alloc.destroy(arena);
+    arena.initInPlace();
+
+    const MockState = struct {
+        calls: u32 = 0,
+        fail: bool = false,
+        return_nan: bool = false,
+    };
+    const mockMeasure = struct {
+        fn cb(
+            user_data: ?*anyopaque,
+            text_ptr: [*]const u8,
+            text_len: u32,
+            max_width_pt: f32,
+            font_size_pt: f32,
+            weight: u8,
+            out_width_pt: *f32,
+            out_height_pt: *f32,
+        ) callconv(.c) i32 {
+            _ = text_ptr;
+            const st: *MockState = @ptrCast(@alignCast(user_data.?));
+            st.calls += 1;
+            if (st.fail) return -1;
+            if (st.return_nan) {
+                out_width_pt.* = std.math.nan(f32);
+                out_height_pt.* = 40.0;
+                return 0;
+            }
+            const char_w = font_size_pt * (if (weight >= 2) @as(f32, 0.85) else @as(f32, 0.75));
+            const raw_w = @as(f32, @floatFromInt(text_len)) * char_w;
+            const lines: f32 = if (max_width_pt > 0.0) @max(1.0, @ceil(raw_w / max_width_pt)) else 1.0;
+            out_width_pt.* = if (max_width_pt > 0.0) @min(raw_w, max_width_pt) else raw_w;
+            out_height_pt.* = @ceil(lines * font_size_pt * 1.45);
+            return 0;
+        }
+    }.cb;
+
+    _ = try arena.upsertNode(1, ROOT_PARENT_ID, .{ .dir = .column, .padding = 16.0, .gap = 8.0, .fill_w = true, .fill_h = true }, "root");
+    const card_idx = try arena.upsertNode(2, 1, .{ .dir = .column, .padding = 12.0, .gap = 6.0, .fill_w = true }, "card");
+    const body_idx = try arena.upsertNode(3, 2, .{
+        .role = .text,
+        .fill_w = true,
+        .font_size = 15.0,
+        .font_weight = 2,
+        .wrap_text = true,
+    }, "Multi-line Tier 1 card copy that wraps differently in SF Pro");
+
+    arena.computeLayout(320.0, 800.0);
+    const default_body_h = arena.nodes[body_idx].target_rect[3];
+    const default_card_h = arena.nodes[card_idx].target_rect[3];
+    try std.testing.expect(default_body_h > 20.0);
+    try std.testing.expectApproxEqAbs(default_body_h + 24.0, default_card_h, 0.01);
+
+    var mock: MockState = .{};
+    arena.setTextMeasurer(mockMeasure, &mock);
+    arena.computeLayout(320.0, 800.0);
+    const native_compact_h = arena.nodes[body_idx].target_rect[3];
+    const native_card_h = arena.nodes[card_idx].target_rect[3];
+    try std.testing.expect(mock.calls == 1);
+    try std.testing.expect(native_compact_h > default_body_h);
+    try std.testing.expectApproxEqAbs(native_compact_h + 24.0, native_card_h, 0.01);
+
+    arena.computeLayout(768.0, 1024.0);
+    const native_tablet_h = arena.nodes[body_idx].target_rect[3];
+    try std.testing.expect(native_tablet_h < native_compact_h);
+
+    mock.fail = true;
+    arena.computeLayout(320.0, 800.0);
+    try std.testing.expectApproxEqAbs(default_body_h, arena.nodes[body_idx].target_rect[3], 0.01);
+
+    mock.fail = false;
+    mock.return_nan = true;
+    arena.computeLayout(320.0, 800.0);
+    try std.testing.expectApproxEqAbs(default_body_h, arena.nodes[body_idx].target_rect[3], 0.01);
+
+    const calls_before_clear = mock.calls;
+    arena.setTextMeasurer(null, null);
+    arena.computeLayout(320.0, 800.0);
+    try std.testing.expectEqual(calls_before_clear, mock.calls);
+    try std.testing.expectApproxEqAbs(default_body_h, arena.nodes[body_idx].target_rect[3], 0.01);
 }
