@@ -931,6 +931,11 @@ BurinAtlasHandle *burin_ios_session_atlas(BurinIOSSession *s) {
     return s->atlas;
 }
 
+BurinMobileHandle *burin_ios_session_mobile(BurinIOSSession *s) {
+    if (!s || !s->initialized) return NULL;
+    return s->mobile;
+}
+
 int burin_ios_session_load_ttf(
     BurinIOSSession *s,
     uint8_t          weight,
