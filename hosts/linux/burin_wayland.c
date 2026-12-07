@@ -288,6 +288,7 @@ static int ensure_xkb_api(void) {
 typedef struct {
     int                       alive;
     int                       visible;
+    int                       light_dismissed;
     int                       is_focused;
     int                       dark_mode;
     int                       using_solid_fallback;
@@ -959,6 +960,7 @@ static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial, 
         slot->is_focused = 0;
         if (slot->cfg.light_dismiss) {
             burin_linux_show_surface_window(slot->surface_id, 0);
+            slot->light_dismissed = 1;
         }
         burin_linux_apply_backdrop(
             slot->surface_id,
@@ -1703,6 +1705,7 @@ int burin_linux_show_surface_window(uint32_t surface_id, int show) {
     int next_vis = show ? 1 : 0;
     int prev_vis = slot->visible;
     slot->visible = next_vis;
+    slot->light_dismissed = 0;
     if (!slot->wl_surf) return BURIN_LINUX_OK;
 
     if (!next_vis) {
@@ -1974,7 +1977,7 @@ static void clear_host_run_callbacks(void) {
 
 static void restore_hidden_surfaces_on_tray_loss(void) {
     for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
-        if (g_surfaces[i].alive && !g_surfaces[i].visible) {
+        if (g_surfaces[i].alive && !g_surfaces[i].visible && !g_surfaces[i].light_dismissed) {
             (void)burin_linux_show_surface_window(g_surfaces[i].surface_id, 1);
         }
     }
@@ -2113,13 +2116,19 @@ int burin_linux_host_run(
         }
 
         int loop_rc = redraw_dirty_wayland_surfaces();
+        BurinLinuxTrayBackend prev_tray_backend = burin_linux_status_item_backend();
         while (loop_rc == BURIN_LINUX_OK && g_wl.running && any_surface_alive()) {
-            if (burin_linux_status_item_backend() != BURIN_LINUX_TRAY_NONE &&
+            if (burin_linux_status_item_needs_poll() &&
                 g_wl_api.display_get_fd && g_wl_api.display_dispatch_pending)
             {
-                if (burin_linux_status_item_poll(0) == BURIN_LINUX_ERR_BACKEND) {
+                int pr1 = burin_linux_status_item_poll(0);
+                BurinLinuxTrayBackend cur_tray_backend = burin_linux_status_item_backend();
+                if (pr1 == BURIN_LINUX_ERR_BACKEND ||
+                    (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
+                {
                     restore_hidden_surfaces_on_tray_loss();
                 }
+                prev_tray_backend = cur_tray_backend;
                 if (g_wl_api.display_flush) (void)g_wl_api.display_flush(g_wl.display);
                 struct pollfd pfd;
                 pfd.fd = g_wl_api.display_get_fd(g_wl.display);
@@ -2140,9 +2149,14 @@ int burin_linux_host_run(
                         break;
                     }
                 }
-                if (burin_linux_status_item_poll(0) == BURIN_LINUX_ERR_BACKEND) {
+                int pr2 = burin_linux_status_item_poll(0);
+                cur_tray_backend = burin_linux_status_item_backend();
+                if (pr2 == BURIN_LINUX_ERR_BACKEND ||
+                    (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
+                {
                     restore_hidden_surfaces_on_tray_loss();
                 }
+                prev_tray_backend = cur_tray_backend;
             } else {
                 if (g_wl_api.display_dispatch(g_wl.display) < 0) {
                     loop_rc = BURIN_LINUX_ERR_BACKEND;
