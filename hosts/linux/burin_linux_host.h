@@ -78,6 +78,7 @@ int                   burin_linux_status_item_set_menu(const BurinStatusMenuItem
 void                  burin_linux_status_item_set_callback(BurinDesktopStatusCommandFn cb, void *user_data);
 int                   burin_linux_status_item_poll(int timeout_ms);
 BurinLinuxTrayBackend burin_linux_status_item_backend(void);
+int                   burin_linux_status_item_needs_poll(void);
 void                  burin_linux_status_item_destroy(void);
 
 /* Global/window shortcut registration. */

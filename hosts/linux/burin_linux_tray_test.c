@@ -473,11 +473,12 @@ static void *mock_watcher_thread(void *arg) {
             ok &= probe_typed_string_prop(conn, svc, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Title", (int)'s', "Burin Live Tray — Ready");
             ok &= probe_typed_string_prop(conn, svc, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "Menu", (int)'o', "/MenuBar");
             ok &= probe_get_layout(conn, svc, &rev, &child_count);
-            ok &= (rev >= 2U && child_count == 4);
+            ok &= (rev >= 2U && child_count == 5);
             ok &= probe_get_group_props_empty_ids(conn, svc, &group_count);
-            ok &= (group_count == 4);
+            ok &= (group_count == 5);
             ok &= probe_activate(conn, svc);
             ok &= probe_menu_click(conn, svc, 3); /* Disabled item: must NOT fire callback */
+            ok &= probe_menu_click(conn, svc, (int32_t)0x40000000U); /* Must reach enabled item, not zero-ID separator */
             ok &= probe_menu_event_group_quit_then_show(conn, svc); /* Quit (99) must stop Show (1) in same EventGroup */
 
             pthread_mutex_lock(&st->mu);
@@ -496,6 +497,7 @@ static void *mock_watcher_thread(void *arg) {
 
 typedef struct {
     int activate_count;
+    int synth_collision_count;
     int quit_count;
     int disabled_count;
     int unexpected_count;
@@ -513,6 +515,8 @@ static void on_tray_cmd(void *user_data, uint32_t command_id) {
         if (burin_linux_status_item_poll(0) == 0) {
             tr->reentrant_poll_noop = 1;
         }
+    } else if (command_id == 0x40000000U) {
+        tr->synth_collision_count++;
     } else if (command_id == 99U) {
         tr->quit_count++;
         /* Exercise reentrant destroy from inside a live D-Bus EventGroup Quit callback. */
@@ -638,14 +642,15 @@ static int run_live_dbus_sni_test(void) {
 
     if (burin_linux_status_item_set_tooltip_utf8("Burin Live Tray — Ready") != BURIN_LINUX_OK) return 25;
 
-    BurinStatusMenuItem items[4];
+    BurinStatusMenuItem items[5];
     memset(items, 0, sizeof(items));
-    items[0].id = 1U;  items[0].label_utf8 = "Show Window"; items[0].enabled = 1; items[0].checked = 1;
-    items[1].id = 0U;  items[1].is_separator = 1; /* synthetic positive ID assigned automatically */
-    items[2].id = 3U;  items[2].label_utf8 = "Disabled Action"; items[2].enabled = 0;
-    items[3].id = 99U; items[3].label_utf8 = "Quit"; items[3].enabled = 1;
+    items[0].id = 1U;          items[0].label_utf8 = "Show Window"; items[0].enabled = 1; items[0].checked = 1;
+    items[1].id = 0U;          items[1].is_separator = 1; /* synthetic positive ID must skip 0x40000000U */
+    items[2].id = 0x40000000U; items[2].label_utf8 = "High-ID Action"; items[2].enabled = 1;
+    items[3].id = 3U;          items[3].label_utf8 = "Disabled Action"; items[3].enabled = 0;
+    items[4].id = 99U;         items[4].label_utf8 = "Quit"; items[4].enabled = 1;
 
-    if (burin_linux_status_item_set_menu(items, 4) != BURIN_LINUX_OK) return 26;
+    if (burin_linux_status_item_set_menu(items, 5) != BURIN_LINUX_OK) return 26;
 
     pthread_mutex_lock(&st.mu);
     st.run_probes = 1;
@@ -676,7 +681,7 @@ static int run_live_dbus_sni_test(void) {
         fprintf(stderr, "FAIL: live D-Bus probes failed (registered=%d, probe_ok=%d)\n", registered, probe_ok);
         return 27;
     }
-    if (trace.activate_count != 1 || trace.quit_count != 1 ||
+    if (trace.activate_count != 1 || trace.synth_collision_count != 1 || trace.quit_count != 1 ||
         trace.disabled_count != 0 || trace.unexpected_count != 0 ||
         !trace.reentrant_init_rejected || !trace.reentrant_poll_noop)
     {
@@ -690,7 +695,7 @@ static int run_live_dbus_sni_test(void) {
         fprintf(stderr, "FAIL: expected reentrant destroy on Quit to clear backend\n");
         return 29;
     }
-    if (burin_linux_status_item_set_menu(items, 4) != BURIN_LINUX_ERR_UNSUPPORTED) return 30;
+    if (burin_linux_status_item_set_menu(items, 5) != BURIN_LINUX_ERR_UNSUPPORTED) return 30;
 
     return 0;
 }
@@ -707,8 +712,12 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
-    if (bus && bus[0] != '\0') {
+    if (require_dbus) {
+        const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
+        if (!bus || bus[0] == '\0') {
+            fprintf(stderr, "burin-linux-tray-test: FAIL (--require-dbus set but DBUS_SESSION_BUS_ADDRESS is unset)\n");
+            return 31;
+        }
         rc = run_live_dbus_sni_test();
         if (rc != 0) {
             fprintf(stderr, "burin-linux-tray-test: live D-Bus SNI test failed (rc=%d)\n", rc);
@@ -718,11 +727,6 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (require_dbus) {
-        fprintf(stderr, "burin-linux-tray-test: FAIL (--require-dbus set but DBUS_SESSION_BUS_ADDRESS is unset)\n");
-        return 31;
-    }
-
-    printf("burin-linux-tray-test: PASS (contract + isolated no-bus; live D-Bus skipped without session bus)\n");
+    printf("burin-linux-tray-test: PASS (contract + isolated no-bus; run zig build test-linux-tray-dbus for private session bus)\n");
     return 0;
 }
