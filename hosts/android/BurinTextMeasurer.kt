@@ -16,11 +16,11 @@ import kotlin.math.ceil
  */
 object BurinTextMeasurer {
     @JvmStatic
-    external fun nativeEnableStaticLayoutMeasurer(mobileHandle: Long, enabled: Boolean): Int
+    external fun nativeEnableStaticLayoutMeasurer(sessionHandle: Long, enabled: Boolean): Int
 
     @JvmStatic
     external fun nativeMeasureText(
-        mobileHandle: Long,
+        sessionHandle: Long,
         utf8: ByteArray?,
         maxWidthPt: Float,
         fontSizePt: Float,

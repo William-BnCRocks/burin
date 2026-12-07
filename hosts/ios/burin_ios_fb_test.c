@@ -308,6 +308,19 @@ int main(void) {
 
         BURIN_CHECK(burin_mobile_set_text_measurer(mh, NULL, NULL) == 0);
         burin_mobile_destroy(mh);
+
+        /* Session-typed CoreText registration bridges cleanly to session->mobile */
+        BurinMobileConfig tm_cfg = {0};
+        tm_cfg.width = 393;
+        tm_cfg.height = 852;
+        tm_cfg.scale_factor = 3.0f;
+        BurinIOSSession *ts = burin_ios_session_create(&tm_cfg, NULL);
+        BURIN_CHECK(ts != NULL && burin_ios_session_mobile(ts) != NULL);
+        BURIN_CHECK(burin_ios_session_register_coretext_measurer(ts) == 0);
+        BURIN_CHECK(burin_mobile_measure_text(
+            burin_ios_session_mobile(ts), (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &fb_w, &fb_h) == 0);
+        BURIN_CHECK(fabsf(fb_w - def_w) < 0.01f && fabsf(fb_h - def_h) < 0.01f);
+        burin_ios_session_destroy(ts);
     }
 
     printf("iOS framebuffer cap boundary tests PASSED\n");

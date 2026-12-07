@@ -202,6 +202,21 @@ int main(void) {
 
         BURIN_CHECK(burin_android_register_text_measurer(mh, NULL, NULL) == 0);
         burin_mobile_destroy(mh);
+
+        /* Session-typed Android measurer bridge forwards safely to session->mobile */
+        BurinMobileConfig tm_cfg = {0};
+        tm_cfg.width = 412;
+        tm_cfg.height = 915;
+        tm_cfg.scale_factor = 3.0f;
+        BurinAndroidSession *ts = burin_android_session_create(&tm_cfg, NULL);
+        BURIN_CHECK(ts != NULL && burin_android_session_mobile(ts) != NULL);
+        fail = 0;
+        BURIN_CHECK(burin_android_session_register_text_measurer(ts, android_test_measure_text_cb, &fail) == 0);
+        BURIN_CHECK(burin_android_session_measure_text(
+            ts, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &cb_w, &cb_h) == 0);
+        BURIN_CHECK(cb_h > def_h);
+        BURIN_CHECK(burin_android_session_register_text_measurer(ts, NULL, NULL) == 0);
+        burin_android_session_destroy(ts);
     }
 
     printf("Android host GPU/TTF tests PASSED\n");
