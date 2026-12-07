@@ -340,7 +340,7 @@ pub export fn burin_wasm_init(width: u32, height: u32) i32 {
         data_grid.ColumnSpec.init("P99 LAT", 104.0, .right, true),
         data_grid.ColumnSpec.init("QPS", 96.0, .right, true),
         data_grid.ColumnSpec.init("ALLOCS", 80.0, .right, false),
-    });
+    }) catch {};
     const mint: theme.Color = .{ 0.20, 0.83, 0.60, 1.0 };
     const sky: theme.Color = .{ 0.35, 0.80, 1.0, 1.0 };
     const amber: theme.Color = .{ 0.98, 0.75, 0.20, 1.0 };
