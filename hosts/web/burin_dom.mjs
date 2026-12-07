@@ -1914,6 +1914,98 @@ export const GLB_VERSION_2 = 2;
 export const GLB_CHUNK_JSON = 0x4E4F534A; // "JSON"
 export const GLB_CHUNK_BIN = 0x004E4942; // "BIN\0"
 
+export const DEFAULT_GLB_LIMITS = Object.freeze({
+  maxBytes: 64 * 1024 * 1024,
+  maxVertices: 2000000,
+  maxJsonBytes: 4 * 1024 * 1024,
+  maxChunks: 64,
+  maxJsonDepth: 32,
+  maxJsonNodes: 65536,
+  maxBuffers: 64,
+  maxBufferViews: 1024,
+  maxAccessors: 4096,
+  maxMeshes: 1024,
+  maxPrimitives: 4096,
+  maxNodes: 4096,
+  maxMaterials: 1024,
+  maxAnimations: 512,
+});
+
+export function normalizeGlbLimits(overrides = {}) {
+  const src = overrides && typeof overrides === "object" ? overrides : {};
+  const pickPosInt = (key) => {
+    const v = src[key];
+    return Number.isInteger(v) && v > 0 ? v : DEFAULT_GLB_LIMITS[key];
+  };
+  const pickPosNum = (key) => {
+    const v = src[key];
+    return Number.isFinite(v) && v > 0 ? v : DEFAULT_GLB_LIMITS[key];
+  };
+  return Object.freeze({
+    maxBytes: pickPosNum("maxBytes"),
+    maxVertices: pickPosNum("maxVertices"),
+    maxJsonBytes: pickPosInt("maxJsonBytes"),
+    maxChunks: pickPosInt("maxChunks"),
+    maxJsonDepth: pickPosInt("maxJsonDepth"),
+    maxJsonNodes: pickPosInt("maxJsonNodes"),
+    maxBuffers: pickPosInt("maxBuffers"),
+    maxBufferViews: pickPosInt("maxBufferViews"),
+    maxAccessors: pickPosInt("maxAccessors"),
+    maxMeshes: pickPosInt("maxMeshes"),
+    maxPrimitives: pickPosInt("maxPrimitives"),
+    maxNodes: pickPosInt("maxNodes"),
+    maxMaterials: pickPosInt("maxMaterials"),
+    maxAnimations: pickPosInt("maxAnimations"),
+  });
+}
+
+function validateGlbJsonComplexity(root, maxDepth, maxNodes) {
+  const stack = [{ value: root, depth: 1 }];
+  let visited = 0;
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop();
+    if (depth > maxDepth) {
+      throw new Error("ERR_GLB_METADATA_DEPTH_EXCEEDED");
+    }
+    visited += 1;
+    if (visited > maxNodes) {
+      throw new Error("ERR_GLB_METADATA_COMPLEXITY_EXCEEDED");
+    }
+    if (Array.isArray(value)) {
+      if (visited + stack.length + value.length > maxNodes) {
+        throw new Error("ERR_GLB_METADATA_COMPLEXITY_EXCEEDED");
+      }
+      for (let i = 0; i < value.length; i++) {
+        const child = value[i];
+        if (child !== null && typeof child === "object") {
+          stack.push({ value: child, depth: depth + 1 });
+        } else {
+          visited += 1;
+          if (visited > maxNodes) {
+            throw new Error("ERR_GLB_METADATA_COMPLEXITY_EXCEEDED");
+          }
+        }
+      }
+    } else if (value !== null && typeof value === "object") {
+      const keys = Object.keys(value);
+      if (visited + stack.length + keys.length > maxNodes) {
+        throw new Error("ERR_GLB_METADATA_COMPLEXITY_EXCEEDED");
+      }
+      for (let i = 0; i < keys.length; i++) {
+        const child = value[keys[i]];
+        if (child !== null && typeof child === "object") {
+          stack.push({ value: child, depth: depth + 1 });
+        } else {
+          visited += 1;
+          if (visited > maxNodes) {
+            throw new Error("ERR_GLB_METADATA_COMPLEXITY_EXCEEDED");
+          }
+        }
+      }
+    }
+  }
+}
+
 const GLB_COMPONENT_BYTES = Object.assign(Object.create(null), {
   5120: 1, // BYTE
   5121: 1, // UNSIGNED_BYTE
@@ -1939,12 +2031,9 @@ const GLB_TYPE_COMPONENTS = Object.assign(Object.create(null), {
  * `bufferView` / `accessor` byte bounds, mesh primitive references, and maximum vertex/byte budgets.
  */
 export function parseGlbContainer(input, options = {}) {
-  const maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0
-    ? options.maxBytes
-    : 64 * 1024 * 1024;
-  const maxVertices = Number.isFinite(options.maxVertices) && options.maxVertices > 0
-    ? options.maxVertices
-    : 2000000;
+  const limits = normalizeGlbLimits(options);
+  const maxBytes = limits.maxBytes;
+  const maxVertices = limits.maxVertices;
 
   let bytes = null;
   if (input instanceof Uint8Array) {
@@ -1984,6 +2073,9 @@ export function parseGlbContainer(input, options = {}) {
   if (c0Type !== GLB_CHUNK_JSON || (c0Len & 3) !== 0 || 20 + c0Len > totalLength) {
     throw new Error("ERR_GLB_INVALID_JSON_CHUNK");
   }
+  if (c0Len > limits.maxJsonBytes) {
+    throw new Error("ERR_GLB_JSON_TOO_LARGE");
+  }
   const jsonBytes = bytes.subarray(20, 20 + c0Len);
   let json = null;
   try {
@@ -1995,6 +2087,7 @@ export function parseGlbContainer(input, options = {}) {
   if (!json || typeof json !== "object" || Array.isArray(json) || !json.asset || json.asset.version !== "2.0") {
     throw new Error("ERR_GLB_INVALID_ASSET_HEADER");
   }
+  validateGlbJsonComplexity(json, limits.maxJsonDepth, limits.maxJsonNodes);
 
   // Remaining chunks: optional BIN chunk (must be chunk 1 if present per glTF 2.0) + skip unknown extension chunks.
   let binChunk = new Uint8Array(0);
@@ -2002,6 +2095,9 @@ export function parseGlbContainer(input, options = {}) {
   let offset = 20 + c0Len;
   let chunkIndex = 1;
   while (offset < totalLength) {
+    if (chunkIndex >= limits.maxChunks) {
+      throw new Error("ERR_GLB_CHUNK_LIMIT_EXCEEDED");
+    }
     if (offset + 8 > totalLength) {
       throw new Error("ERR_GLB_TRUNCATED_CHUNK_HEADER");
     }
@@ -2025,6 +2121,9 @@ export function parseGlbContainer(input, options = {}) {
   if (json.buffers !== undefined && !Array.isArray(json.buffers)) {
     throw new Error("ERR_GLB_INVALID_BUFFERS");
   }
+  if (buffers.length > limits.maxBuffers) {
+    throw new Error("ERR_GLB_METADATA_LIMIT_EXCEEDED");
+  }
   for (let i = 0; i < buffers.length; i++) {
     const buf = buffers[i];
     if (!buf || typeof buf !== "object" || !Number.isInteger(buf.byteLength) || buf.byteLength < 0) {
@@ -2047,6 +2146,9 @@ export function parseGlbContainer(input, options = {}) {
   const bufferViews = Array.isArray(json.bufferViews) ? json.bufferViews : [];
   if (json.bufferViews !== undefined && !Array.isArray(json.bufferViews)) {
     throw new Error("ERR_GLB_INVALID_BUFFERVIEW");
+  }
+  if (bufferViews.length > limits.maxBufferViews) {
+    throw new Error("ERR_GLB_METADATA_LIMIT_EXCEEDED");
   }
   for (let i = 0; i < bufferViews.length; i++) {
     const bv = bufferViews[i];
@@ -2096,6 +2198,9 @@ export function parseGlbContainer(input, options = {}) {
   const accessors = Array.isArray(json.accessors) ? json.accessors : [];
   if (json.accessors !== undefined && !Array.isArray(json.accessors)) {
     throw new Error("ERR_GLB_INVALID_ACCESSOR");
+  }
+  if (accessors.length > limits.maxAccessors) {
+    throw new Error("ERR_GLB_METADATA_LIMIT_EXCEEDED");
   }
   let totalAccessorCount = 0;
   for (let i = 0; i < accessors.length; i++) {
@@ -2200,6 +2305,9 @@ export function parseGlbContainer(input, options = {}) {
   if (json.meshes !== undefined && !Array.isArray(json.meshes)) {
     throw new Error("ERR_GLB_INVALID_MESHES");
   }
+  if (meshes.length > limits.maxMeshes) {
+    throw new Error("ERR_GLB_METADATA_LIMIT_EXCEEDED");
+  }
   let totalPrimitives = 0;
   for (const m of meshes) {
     if (!m || typeof m !== "object") throw new Error("ERR_GLB_INVALID_MESH");
@@ -2223,15 +2331,29 @@ export function parseGlbContainer(input, options = {}) {
           }
         }
         totalPrimitives += 1;
+        if (totalPrimitives > limits.maxPrimitives) {
+          throw new Error("ERR_GLB_METADATA_LIMIT_EXCEEDED");
+        }
       }
     }
   }
 
+  const nodeCount = Array.isArray(json.nodes) ? json.nodes.length : 0;
+  const materialCount = Array.isArray(json.materials) ? json.materials.length : 0;
+  const animationCount = Array.isArray(json.animations) ? json.animations.length : 0;
+  if (
+    nodeCount > limits.maxNodes ||
+    materialCount > limits.maxMaterials ||
+    animationCount > limits.maxAnimations
+  ) {
+    throw new Error("ERR_GLB_METADATA_LIMIT_EXCEEDED");
+  }
+
   const summary = {
     meshCount: meshes.length,
-    nodeCount: Array.isArray(json.nodes) ? json.nodes.length : 0,
-    materialCount: Array.isArray(json.materials) ? json.materials.length : 0,
-    animationCount: Array.isArray(json.animations) ? json.animations.length : 0,
+    nodeCount,
+    materialCount,
+    animationCount,
     accessorCount: accessors.length,
     bufferViewCount: bufferViews.length,
     totalPrimitives,
@@ -2315,6 +2437,19 @@ export class BurinSurfaceAssetLeaseHost {
     this.maxTotalAssetBytes = Number.isFinite(options.maxTotalAssetBytes) && options.maxTotalAssetBytes > 0
       ? options.maxTotalAssetBytes
       : 256 * 1024 * 1024;
+    this.maxDeliveredBytesPerSurface = Number.isFinite(options.maxDeliveredBytesPerSurface) && options.maxDeliveredBytesPerSurface > 0
+      ? options.maxDeliveredBytesPerSurface
+      : 128 * 1024 * 1024;
+    this.maxTotalDeliveredBytes = Number.isFinite(options.maxTotalDeliveredBytes) && options.maxTotalDeliveredBytes > 0
+      ? options.maxTotalDeliveredBytes
+      : 256 * 1024 * 1024;
+    this.maxAssetDeliveriesPerSurface = Number.isInteger(options.maxAssetDeliveriesPerSurface) && options.maxAssetDeliveriesPerSurface > 0
+      ? options.maxAssetDeliveriesPerSurface
+      : 256;
+    this.maxTotalAssetDeliveries = Number.isInteger(options.maxTotalAssetDeliveries) && options.maxTotalAssetDeliveries > 0
+      ? options.maxTotalAssetDeliveries
+      : 1024;
+    this.glbLimits = normalizeGlbLimits(options.glbLimits);
     this.evictionTimeoutMs = Number.isFinite(options.evictionTimeoutMs) && options.evictionTimeoutMs >= 0
       ? options.evictionTimeoutMs
       : 250;
@@ -2326,6 +2461,8 @@ export class BurinSurfaceAssetLeaseHost {
     this.surfaces = new Map();
     this.leases = new Map();
     this.totalAssetBytes = 0;
+    this.totalDeliveredBytes = 0;
+    this.totalDeliveredCount = 0;
     this._leaseSeq = 1;
     this._touchSeq = 1;
     this._suspendSeq = 1;
@@ -2366,10 +2503,18 @@ export class BurinSurfaceAssetLeaseHost {
     const isGlb = Boolean(spec.parseGlb) || mimeType === "model/gltf-binary" || assetId.endsWith(".glb");
     let glbSummary = null;
     if (isGlb) {
-      const parsed = parseGlbContainer(view, {
-        maxBytes: this.maxSingleAssetBytes,
-        maxVertices: spec.maxVertices,
+      const glbOpts = Object.assign({}, this.glbLimits, spec.glbLimits && typeof spec.glbLimits === "object" ? spec.glbLimits : null, {
+        maxBytes: Math.min(
+          this.maxSingleAssetBytes,
+          spec.glbLimits && Number.isFinite(spec.glbLimits.maxBytes) && spec.glbLimits.maxBytes > 0
+            ? spec.glbLimits.maxBytes
+            : this.glbLimits.maxBytes,
+        ),
       });
+      if (Number.isFinite(spec.maxVertices) && spec.maxVertices > 0) {
+        glbOpts.maxVertices = Math.min(glbOpts.maxVertices, spec.maxVertices);
+      }
+      const parsed = parseGlbContainer(view, glbOpts);
       glbSummary = parsed.summary;
     }
 
@@ -2433,6 +2578,14 @@ export class BurinSurfaceAssetLeaseHost {
       evicted: false,
       lastActiveTick: this._touchSeq++,
       releaseContextOnSuspend: Boolean(config.releaseContextOnSuspend),
+      maxDeliveredBytes: Number.isFinite(config.maxDeliveredBytes) && config.maxDeliveredBytes > 0
+        ? Math.min(config.maxDeliveredBytes, this.maxDeliveredBytesPerSurface)
+        : this.maxDeliveredBytesPerSurface,
+      maxAssetDeliveries: Number.isInteger(config.maxAssetDeliveries) && config.maxAssetDeliveries > 0
+        ? Math.min(config.maxAssetDeliveries, this.maxAssetDeliveriesPerSurface)
+        : this.maxAssetDeliveriesPerSurface,
+      deliveredBytes: 0,
+      deliveredCount: 0,
       suspendId: 0,
       _evictTimer: null,
       _onMessage: null,
@@ -2476,6 +2629,10 @@ export class BurinSurfaceAssetLeaseHost {
         this.leases.delete(leaseId);
       }
     }
+    this.totalDeliveredBytes = Math.max(0, this.totalDeliveredBytes - rec.deliveredBytes);
+    this.totalDeliveredCount = Math.max(0, this.totalDeliveredCount - rec.deliveredCount);
+    rec.deliveredBytes = 0;
+    rec.deliveredCount = 0;
     this.surfaces.delete(surfaceId);
     return true;
   }
@@ -2850,9 +3007,40 @@ export class BurinSurfaceAssetLeaseHost {
           this._postToSurface(rec, res);
           return res;
         }
+        const copyBytes = asset.bytes.byteLength;
+        if (
+          rec.deliveredCount + 1 > rec.maxAssetDeliveries ||
+          this.totalDeliveredCount + 1 > this.maxTotalAssetDeliveries
+        ) {
+          const res = {
+            type: "host:asset_res",
+            reqId: safeReqId,
+            surfaceId: boundSurfaceId,
+            assetId,
+            ok: false,
+            error: "ERR_ASSET_DELIVERY_LIMIT_EXCEEDED",
+          };
+          this._postToSurface(rec, res);
+          return res;
+        }
+        if (
+          rec.deliveredBytes + copyBytes > rec.maxDeliveredBytes ||
+          this.totalDeliveredBytes + copyBytes > this.maxTotalDeliveredBytes
+        ) {
+          const res = {
+            type: "host:asset_res",
+            reqId: safeReqId,
+            surfaceId: boundSurfaceId,
+            assetId,
+            ok: false,
+            error: "ERR_ASSET_DELIVERY_BUDGET_EXCEEDED",
+          };
+          this._postToSurface(rec, res);
+          return res;
+        }
         const transferredBuffer = asset.bytes.buffer.slice(
           asset.bytes.byteOffset,
-          asset.bytes.byteOffset + asset.bytes.byteLength,
+          asset.bytes.byteOffset + copyBytes,
         );
         const res = {
           type: "host:asset_res",
@@ -2865,19 +3053,29 @@ export class BurinSurfaceAssetLeaseHost {
           buffer: transferredBuffer,
           glbSummary: asset.glbSummary,
         };
+        rec.deliveredBytes += copyBytes;
+        rec.deliveredCount += 1;
+        this.totalDeliveredBytes += copyBytes;
+        this.totalDeliveredCount += 1;
         if (asset.oneShot) {
           asset._consuming = true;
-          try {
-            this._postToSurface(rec, res, [transferredBuffer]);
-          } catch (err) {
-            asset._consuming = false;
-            throw err;
-          }
-          if (this.assets.get(assetId) === asset) {
-            this.unregisterAsset(assetId);
-          }
-        } else {
+        }
+        try {
           this._postToSurface(rec, res, [transferredBuffer]);
+        } catch (err) {
+          if (asset.oneShot) {
+            asset._consuming = false;
+          }
+          if (this.surfaces.get(boundSurfaceId) === rec) {
+            rec.deliveredBytes = Math.max(0, rec.deliveredBytes - copyBytes);
+            rec.deliveredCount = Math.max(0, rec.deliveredCount - 1);
+            this.totalDeliveredBytes = Math.max(0, this.totalDeliveredBytes - copyBytes);
+            this.totalDeliveredCount = Math.max(0, this.totalDeliveredCount - 1);
+          }
+          throw err;
+        }
+        if (asset.oneShot && this.assets.get(assetId) === asset) {
+          this.unregisterAsset(assetId);
         }
         return res;
       }
@@ -2894,5 +3092,7 @@ export class BurinSurfaceAssetLeaseHost {
     this.leases.clear();
     this.assets.clear();
     this.totalAssetBytes = 0;
+    this.totalDeliveredBytes = 0;
+    this.totalDeliveredCount = 0;
   }
 }
