@@ -293,7 +293,7 @@ pub const UniformVirtualViewport = struct {
     item_count: u32 = 0,
     row_height: f32 = 32.0,
     row_gap: f32 = 0.0,
-    scroll_y: f32 = 0.0,
+    scroll_y: f64 = 0.0,
     overscan_items: u32 = 1,
 
     fn safeRowHeight(self: *const UniformVirtualViewport) f32 {
@@ -308,45 +308,53 @@ pub const UniformVirtualViewport = struct {
         return self.safeRowHeight() + self.safeRowGap();
     }
 
-    pub fn totalHeight(self: *const UniformVirtualViewport) f32 {
+    pub fn strideF64(self: *const UniformVirtualViewport) f64 {
+        return @as(f64, @floatCast(self.safeRowHeight())) + @as(f64, @floatCast(self.safeRowGap()));
+    }
+
+    pub fn totalHeight(self: *const UniformVirtualViewport) f64 {
         if (self.item_count == 0) return 0.0;
         const rh: f64 = @floatCast(self.safeRowHeight());
         const rg: f64 = @floatCast(self.safeRowGap());
-        const total = @as(f64, @floatFromInt(self.item_count)) * rh +
+        return @as(f64, @floatFromInt(self.item_count)) * rh +
             @as(f64, @floatFromInt(self.item_count - 1)) * rg;
-        return @floatCast(total);
     }
 
-    pub fn maxScrollY(self: *const UniformVirtualViewport, viewport_h: f32) f32 {
-        const vh = if (std.math.isFinite(viewport_h) and viewport_h > 0.0) viewport_h else 0.0;
+    pub fn maxScrollY(self: *const UniformVirtualViewport, viewport_h: f32) f64 {
+        const vh: f64 = if (std.math.isFinite(viewport_h) and viewport_h > 0.0) @floatCast(viewport_h) else 0.0;
         return @max(0.0, self.totalHeight() - vh);
     }
 
-    pub fn scrollTo(self: *UniformVirtualViewport, target_y: f32, viewport_h: f32) void {
+    pub fn clampedScrollY(self: *const UniformVirtualViewport, viewport_h: f32) f64 {
+        const cur = if (std.math.isFinite(self.scroll_y)) self.scroll_y else 0.0;
+        return std.math.clamp(cur, 0.0, self.maxScrollY(viewport_h));
+    }
+
+    pub fn scrollTo(self: *UniformVirtualViewport, target_y: f64, viewport_h: f32) void {
         if (!std.math.isFinite(target_y)) return;
         self.scroll_y = std.math.clamp(target_y, 0.0, self.maxScrollY(viewport_h));
     }
 
-    pub fn scrollBy(self: *UniformVirtualViewport, delta_y: f32, viewport_h: f32) void {
+    pub fn scrollBy(self: *UniformVirtualViewport, delta_y: f64, viewport_h: f32) void {
         if (!std.math.isFinite(delta_y)) return;
-        self.scrollTo(self.scroll_y + delta_y, viewport_h);
+        const current = self.clampedScrollY(viewport_h);
+        self.scrollTo(current + delta_y, viewport_h);
     }
 
-    pub fn offsetOf(self: *const UniformVirtualViewport, index: u32) f32 {
+    pub fn offsetOf(self: *const UniformVirtualViewport, index: u32) f64 {
         const clamped = @min(index, self.item_count);
-        return @floatCast(@as(f64, @floatFromInt(clamped)) * @as(f64, @floatCast(self.stride())));
+        return @as(f64, @floatFromInt(clamped)) * self.strideF64();
     }
 
     /// Returns the row index covering `content_y`, or `null` if `content_y` falls outside
     /// `[0, totalHeight)` or inside an inter-row gap.
-    pub fn indexAtY(self: *const UniformVirtualViewport, content_y: f32) ?u32 {
+    pub fn indexAtY(self: *const UniformVirtualViewport, content_y: f64) ?u32 {
         if (self.item_count == 0 or !std.math.isFinite(content_y) or content_y < 0.0) return null;
-        const st: f64 = @floatCast(self.stride());
-        const y64: f64 = @floatCast(content_y);
-        const idx_f = @floor(y64 / st);
+        const st = self.strideF64();
+        const idx_f = @floor(content_y / st);
         if (idx_f < 0.0 or idx_f >= @as(f64, @floatFromInt(self.item_count))) return null;
         const idx: u32 = @intFromFloat(idx_f);
-        const local_y = y64 - @as(f64, @floatFromInt(idx)) * st;
+        const local_y = content_y - @as(f64, @floatFromInt(idx)) * st;
         const rh: f64 = @floatCast(self.safeRowHeight());
         if (local_y >= rh) return null;
         return idx;
@@ -354,29 +362,32 @@ pub const UniformVirtualViewport = struct {
 
     pub fn ensureIndexVisible(self: *UniformVirtualViewport, index: u32, viewport_h: f32) void {
         if (index >= self.item_count) return;
-        const vh = if (std.math.isFinite(viewport_h) and viewport_h > 0.0) viewport_h else 0.0;
+        const vh: f64 = if (std.math.isFinite(viewport_h) and viewport_h > 0.0) @floatCast(viewport_h) else 0.0;
+        const rh: f64 = @floatCast(self.safeRowHeight());
         const top = self.offsetOf(index);
-        const bottom = top + self.safeRowHeight();
-        if (top < self.scroll_y) {
-            self.scrollTo(top, vh);
-        } else if (bottom > self.scroll_y + vh) {
-            self.scrollTo(bottom - vh, vh);
+        if (rh >= vh) {
+            self.scrollTo(top, viewport_h);
+            return;
+        }
+        const cur = self.clampedScrollY(viewport_h);
+        const bottom = top + rh;
+        if (top < cur) {
+            self.scrollTo(top, viewport_h);
+        } else if (bottom > cur + vh) {
+            self.scrollTo(bottom - vh, viewport_h);
+        } else {
+            self.scroll_y = cur;
         }
     }
 
     pub fn visibleRange(self: *const UniformVirtualViewport, viewport_h: f32) VisibleRange {
         const total_h = self.totalHeight();
         if (self.item_count == 0 or !std.math.isFinite(viewport_h) or viewport_h <= 0.0) {
-            return .{ .first_index = 0, .last_index = 0, .first_item_y = 0.0, .total_height = total_h };
+            return .{ .first_index = 0, .last_index = 0, .first_item_y = 0.0, .total_height = @floatCast(total_h) };
         }
-        const scroll = std.math.clamp(
-            if (std.math.isFinite(self.scroll_y)) self.scroll_y else 0.0,
-            0.0,
-            self.maxScrollY(viewport_h),
-        );
-        const st: f64 = @floatCast(self.stride());
+        const scroll64 = self.clampedScrollY(viewport_h);
+        const st = self.strideF64();
         const rh: f64 = @floatCast(self.safeRowHeight());
-        const scroll64: f64 = @floatCast(scroll);
         const bottom64: f64 = scroll64 + @as(f64, @floatCast(viewport_h));
 
         const first_vis: u32 = if (scroll64 < rh)
@@ -394,8 +405,8 @@ pub const UniformVirtualViewport = struct {
         return .{
             .first_index = first,
             .last_index = last,
-            .first_item_y = self.offsetOf(first),
-            .total_height = total_h,
+            .first_item_y = @floatCast(self.offsetOf(first)),
+            .total_height = @floatCast(total_h),
         };
     }
 };
@@ -898,7 +909,7 @@ test "UniformVirtualViewport handles 100k rows with zero array storage and exact
     };
 
     try std.testing.expectApproxEqAbs(@as(f32, 36.0), vp.stride(), 0.001);
-    try std.testing.expectApproxEqAbs(@as(f32, 100_000.0 * 32.0 + 99_999.0 * 4.0), vp.totalHeight(), 1.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 100_000.0 * 32.0 + 99_999.0 * 4.0), vp.totalHeight(), 1.0);
 
     // Exact 2-row viewport [0..72) covers rows 0 ([0..32)) and 1 ([36..68)).
     const r0 = vp.visibleRange(72.0);
@@ -924,8 +935,8 @@ test "UniformVirtualViewport handles 100k rows with zero array storage and exact
 
     // Non-finite scroll inputs are ignored safely.
     const saved = vp.scroll_y;
-    vp.scrollTo(std.math.nan(f32), 360.0);
-    vp.scrollBy(std.math.inf(f32), 360.0);
+    vp.scrollTo(std.math.nan(f64), 360.0);
+    vp.scrollBy(std.math.inf(f64), 360.0);
     try std.testing.expectApproxEqAbs(saved, vp.scroll_y, 0.001);
 }
 
@@ -939,4 +950,45 @@ test "VirtualHeightIndexType supports compact capacities without 65k allocation"
     try std.testing.expectApproxEqAbs(@as(f32, 230.0), @as(f32, @floatCast(idx.total_height)), 0.001);
     try std.testing.expectEqual(@as(u32, 3), idx.findIndexAtY(85.0));
     try std.testing.expectEqual(@as(u32, 4), idx.findIndexAtY(115.0));
+}
+
+test "UniformVirtualViewport preserves final-row reachability at 100M rows, shrink-scroll delta, and tall-row stability" {
+    // 1. 100M rows: f64 scroll/offset math keeps the final row reachable and hit-testable.
+    var huge: UniformVirtualViewport = .{
+        .item_count = 100_000_000,
+        .row_height = 32.0,
+        .row_gap = 4.0,
+        .overscan_items = 0,
+    };
+    const max_s = huge.maxScrollY(92.0);
+    huge.scrollTo(max_s, 92.0);
+    const r_end = huge.visibleRange(92.0);
+    try std.testing.expect(r_end.last_index == 100_000_000);
+    try std.testing.expect(r_end.first_index < r_end.last_index);
+    try std.testing.expectEqual(@as(?u32, 99_999_999), huge.indexAtY(huge.offsetOf(99_999_999) + 10.0));
+
+    // 2. Shrinking item_count clamps the starting scroll before applying an upward delta.
+    var shrink: UniformVirtualViewport = .{
+        .item_count = 100,
+        .row_height = 32.0,
+        .row_gap = 0.0,
+        .overscan_items = 0,
+    };
+    shrink.scrollTo(shrink.maxScrollY(100.0), 100.0);
+    shrink.item_count = 20;
+    const new_max = shrink.maxScrollY(100.0);
+    shrink.scrollBy(-32.0, 100.0);
+    try std.testing.expectApproxEqAbs(new_max - 32.0, shrink.scroll_y, 0.001);
+
+    // 3. Tall row (row_height > viewport_h) aligns consistently to row top without oscillating.
+    var tall: UniformVirtualViewport = .{
+        .item_count = 5,
+        .row_height = 32.0,
+        .row_gap = 0.0,
+        .overscan_items = 0,
+    };
+    tall.ensureIndexVisible(0, 10.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), tall.scroll_y, 0.001);
+    tall.ensureIndexVisible(0, 10.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), tall.scroll_y, 0.001);
 }

@@ -37,6 +37,21 @@ const SERVICE_NAMES = [_][]const u8{
 const BASE_LAT = [_]f64{ 14.2, 22.8, 8.4, 0.9, 0.1, 4.7, 11.3, 18.6, 15.1, 19.4 };
 const BASE_QPS = [_]f64{ 94.0, 120.0, 210.0, 480.0, 950.0, 310.0, 145.0, 88.0, 120.0, 120.0 };
 
+const RowMetrics = struct {
+    lat: f64,
+    qps: f64,
+};
+
+fn computeRowMetrics(row_idx: u32, phase: f64) RowMetrics {
+    const base_i = row_idx % SERVICE_NAMES.len;
+    const shard = row_idx / SERVICE_NAMES.len;
+    const wave = 1.0 + 0.14 * @sin(phase + @as(f64, @floatFromInt(row_idx % 32)) * 0.35);
+    return .{
+        .lat = (BASE_LAT[base_i] + @as(f64, @floatFromInt(shard)) * 0.05) * wave,
+        .qps = BASE_QPS[base_i] * (2.0 - wave),
+    };
+}
+
 const VirtualRowProvider = struct {
     order: []const u32,
     phase: f64,
@@ -48,10 +63,9 @@ const VirtualRowProvider = struct {
     fn fetch(self: *@This(), visible_idx: u32) burin.data_grid.RowView {
         const row_idx = self.order[visible_idx];
         const base_i = row_idx % SERVICE_NAMES.len;
-        const shard = row_idx / SERVICE_NAMES.len;
-        const wave = 1.0 + 0.14 * @sin(self.phase + @as(f64, @floatFromInt(row_idx % 32)) * 0.35);
-        const lat = (BASE_LAT[base_i] + @as(f64, @floatFromInt(shard)) * 0.05) * wave;
-        const qps = BASE_QPS[base_i] * (2.0 - wave);
+        const m = computeRowMetrics(row_idx, self.phase);
+        const lat = m.lat;
+        const qps = m.qps;
 
         const name_str = std.fmt.bufPrint(&self.name_buf, "#{d:0>4} {s}", .{ row_idx + 1, SERVICE_NAMES[base_i] }) catch SERVICE_NAMES[base_i];
 
@@ -97,7 +111,7 @@ pub fn main(init: std.process.Init) !void {
 
     var vdg: burin.data_grid.VirtualDataGrid = .{};
     vdg.reset();
-    vdg.setColumns(&.{
+    try vdg.setColumns(&.{
         burin.data_grid.ColumnSpec.init("SUBSYSTEM SHARD (>24B)", 286.0, .left, false),
         burin.data_grid.ColumnSpec.init("P99 LAT", 96.0, .right, true),
         burin.data_grid.ColumnSpec.init("QPS", 96.0, .right, true),
@@ -147,11 +161,8 @@ pub fn main(init: std.process.Init) !void {
             by_qps: bool,
 
             fn score(self: @This(), row_idx: u32) f64 {
-                const base_i = row_idx % SERVICE_NAMES.len;
-                const shard = row_idx / SERVICE_NAMES.len;
-                const wave = 1.0 + 0.14 * @sin(self.phase + @as(f64, @floatFromInt(row_idx % 32)) * 0.35);
-                if (self.by_qps) return BASE_QPS[base_i] * (2.0 - wave);
-                return (BASE_LAT[base_i] + @as(f64, @floatFromInt(shard)) * 0.05) * wave;
+                const m = computeRowMetrics(row_idx, self.phase);
+                return if (self.by_qps) m.qps else m.lat;
             }
 
             fn less(self: @This(), a: u32, b: u32) bool {

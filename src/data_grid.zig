@@ -144,9 +144,10 @@ pub fn CellValueType(comptime max_bytes: u32) type {
     return struct {
         const Self = @This();
         pub const MAX_BYTES: u32 = max_bytes;
+        const LenType = if (max_bytes <= std.math.maxInt(u8)) u8 else u16;
 
         text: [max_bytes]u8 = @splat(0),
-        text_len: u16 = 0,
+        text_len: LenType = 0,
         num: f64 = 0.0,
         accent: ?theme.Color = null,
 
@@ -356,12 +357,13 @@ fn emitRowView(
 fn emitScrollbar(
     ui: *kit.DrawBuilder,
     body_rect: [4]f32,
-    scroll_y: f32,
-    total_height: f32,
+    scroll_y: f64,
+    total_height: f64,
     style: *const GridStyle,
 ) !void {
     if (!style.show_scrollbar) return;
-    if (body_rect[2] <= 8.0 or body_rect[3] <= 8.0 or total_height <= body_rect[3]) return;
+    const body_h64: f64 = @floatCast(body_rect[3]);
+    if (body_rect[2] <= 8.0 or body_rect[3] <= 8.0 or total_height <= body_h64) return;
 
     const sb_w = std.math.clamp(style.scrollbar_width, 3.0, 12.0);
     const sb_x = body_rect[0] + body_rect[2] - sb_w;
@@ -372,10 +374,11 @@ fn emitScrollbar(
         .fill_rgba = style.scrollbar_track,
     });
 
-    const ratio = body_rect[3] / total_height;
-    const thumb_h = @max(18.0, @min(body_rect[3], body_rect[3] * ratio));
-    const max_scroll = @max(1.0, total_height - body_rect[3]);
-    const scroll_t = std.math.clamp(scroll_y / max_scroll, 0.0, 1.0);
+    const ratio = body_h64 / total_height;
+    const raw_thumb_h: f32 = @floatCast(body_h64 * ratio);
+    const thumb_h = @min(body_rect[3], @max(18.0, raw_thumb_h));
+    const max_scroll = @max(1.0, total_height - body_h64);
+    const scroll_t: f32 = @floatCast(std.math.clamp(scroll_y / max_scroll, 0.0, 1.0));
     const thumb_y = body_rect[1] + scroll_t * (body_rect[3] - thumb_h);
     try ui.push(.{
         .rect = .{ sb_x, thumb_y, sb_w, thumb_h },
@@ -477,6 +480,7 @@ pub const VirtualDataGrid = struct {
     style: GridStyle = .{},
 
     pub fn reset(self: *VirtualDataGrid) void {
+        self.style = .{};
         self.col_count = 0;
         self.viewport = .{
             .item_count = 0,
@@ -490,8 +494,9 @@ pub const VirtualDataGrid = struct {
         self.selected_row_id = 0;
     }
 
-    pub fn setColumns(self: *VirtualDataGrid, specs: []const ColumnSpec) void {
-        assert(specs.len >= 1 and specs.len <= MAX_COLUMNS);
+    pub fn setColumns(self: *VirtualDataGrid, specs: []const ColumnSpec) error{ EmptyColumns, TooManyColumns }!void {
+        if (specs.len == 0) return error.EmptyColumns;
+        if (specs.len > MAX_COLUMNS) return error.TooManyColumns;
         self.col_count = @intCast(specs.len);
         @memcpy(self.columns[0..specs.len], specs);
     }
@@ -526,17 +531,17 @@ pub const VirtualDataGrid = struct {
         return vp.visibleRange(self.bodyHeight(grid_h));
     }
 
-    pub fn maxScrollY(self: *const VirtualDataGrid, grid_h: f32) f32 {
+    pub fn maxScrollY(self: *const VirtualDataGrid, grid_h: f32) f64 {
         const vp = self.syncedViewport();
         return vp.maxScrollY(self.bodyHeight(grid_h));
     }
 
-    pub fn scrollTo(self: *VirtualDataGrid, target_y: f32, grid_h: f32) void {
+    pub fn scrollTo(self: *VirtualDataGrid, target_y: f64, grid_h: f32) void {
         self.syncViewportMetrics();
         self.viewport.scrollTo(target_y, self.bodyHeight(grid_h));
     }
 
-    pub fn scrollBy(self: *VirtualDataGrid, delta_y: f32, grid_h: f32) void {
+    pub fn scrollBy(self: *VirtualDataGrid, delta_y: f64, grid_h: f32) void {
         self.syncViewportMetrics();
         self.viewport.scrollBy(delta_y, self.bodyHeight(grid_h));
     }
@@ -555,15 +560,12 @@ pub const VirtualDataGrid = struct {
         const layout = computeGridLayout(x, y, w, h, &self.style);
         const body = layout.body_rect;
         const vp = self.syncedViewport();
-        const has_sb = self.style.show_scrollbar and vp.totalHeight() > body[3] and body[2] > 16.0;
+        const has_sb = self.style.show_scrollbar and vp.totalHeight() > @as(f64, @floatCast(body[3])) and body[2] > 16.0;
         const row_w = if (has_sb) @max(0.0, body[2] - std.math.clamp(self.style.scrollbar_width, 3.0, 12.0) - 4.0) else body[2];
         if (px < body[0] or px >= body[0] + row_w or py < body[1] or py >= body[1] + body[3]) return null;
-        const clamped_scroll = std.math.clamp(
-            if (std.math.isFinite(vp.scroll_y)) vp.scroll_y else 0.0,
-            0.0,
-            vp.maxScrollY(body[3]),
-        );
-        return vp.indexAtY((py - body[1]) + clamped_scroll);
+        const clamped_scroll = vp.clampedScrollY(body[3]);
+        const content_y: f64 = @as(f64, @floatCast(py - body[1])) + clamped_scroll;
+        return vp.indexAtY(content_y);
     }
 
     /// Emits chrome, column headers, scrollbar (when overflowing), and only the rows inside the
@@ -578,6 +580,7 @@ pub const VirtualDataGrid = struct {
         ctx: anytype,
         comptime fetchRow: fn (@TypeOf(ctx), u32) RowView,
     ) !virtual_list.VisibleRange {
+        if (ui.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipStackFull;
         const cols = self.columns[0..self.col_count];
         const layout = try emitChromeAndHeader(ui, cols, self.sort_col, self.sort_asc, x, y, w, h, &self.style);
         const body = layout.body_rect;
@@ -585,12 +588,9 @@ pub const VirtualDataGrid = struct {
         const range = vp.visibleRange(body[3]);
         if (body[2] <= 0.0 or body[3] <= 0.0) return range;
 
-        const clamped_scroll = std.math.clamp(
-            if (std.math.isFinite(vp.scroll_y)) vp.scroll_y else 0.0,
-            0.0,
-            vp.maxScrollY(body[3]),
-        );
-        const has_scrollbar = self.style.show_scrollbar and range.total_height > body[3] and body[2] > 16.0;
+        const clamped_scroll = vp.clampedScrollY(body[3]);
+        const total_h64 = vp.totalHeight();
+        const has_scrollbar = self.style.show_scrollbar and total_h64 > @as(f64, @floatCast(body[3])) and body[2] > 16.0;
         const row_w = if (has_scrollbar)
             @max(0.0, body[2] - std.math.clamp(self.style.scrollbar_width, 3.0, 12.0) - 4.0)
         else
@@ -599,17 +599,17 @@ pub const VirtualDataGrid = struct {
         ui.pushClip(body);
         defer ui.popClip();
 
-        const stride = vp.stride();
         var row_idx: u32 = range.first_index;
         while (row_idx < range.last_index) : (row_idx += 1) {
-            const ry = body[1] + (range.first_item_y + @as(f32, @floatFromInt(row_idx - range.first_index)) * stride) - clamped_scroll;
+            const rel_y: f32 = @floatCast(vp.offsetOf(row_idx) - clamped_scroll);
+            const ry = body[1] + rel_y;
             const row = fetchRow(ctx, row_idx);
             const is_sel = (row.id != 0 and row.id == self.selected_row_id);
             try emitRowView(ui, cols, row, row_idx, is_sel, body, ry, row_w, &self.style);
         }
 
         if (has_scrollbar) {
-            try emitScrollbar(ui, body, clamped_scroll, range.total_height, &self.style);
+            try emitScrollbar(ui, body, clamped_scroll, total_h64, &self.style);
         }
         return range;
     }
@@ -638,12 +638,13 @@ pub fn DataGridType(comptime config: GridConfig) type {
         col_count: u32 = 0,
         rows: [config.max_rows]Row = @splat(.{}),
         order: [config.max_rows]OrderIdx = @splat(0),
+        rank: [config.max_rows]OrderIdx = @splat(0),
         row_count: u32 = 0,
         sort_col: u32 = 0,
         sort_asc: bool = true,
         selected_row_id: u32 = 0,
         style: GridStyle = .{},
-        scroll_y: f32 = 0.0,
+        scroll_y: f64 = 0.0,
         overscan_rows: u32 = 1,
 
         /// Stack-safe in-place initialization for large heap-allocated grid configurations.
@@ -659,22 +660,18 @@ pub fn DataGridType(comptime config: GridConfig) type {
         }
 
         pub fn reset(self: *Self) void {
-            self.col_count = 0;
-            self.row_count = 0;
-            self.sort_col = 0;
-            self.sort_asc = true;
-            self.selected_row_id = 0;
-            self.scroll_y = 0.0;
+            self.initInPlace();
         }
 
-        pub fn setColumns(self: *Self, specs: []const ColumnSpec) void {
-            assert(specs.len >= 1 and specs.len <= config.max_columns);
+        pub fn setColumns(self: *Self, specs: []const ColumnSpec) error{ EmptyColumns, TooManyColumns }!void {
+            if (specs.len == 0) return error.EmptyColumns;
+            if (specs.len > config.max_columns) return error.TooManyColumns;
             self.col_count = @intCast(specs.len);
             @memcpy(self.columns[0..specs.len], specs);
         }
 
-        pub fn addRow(self: *Self, id: u32, status_color: theme.Color, cells: []const Cell) error{RowsFull}!void {
-            assert(cells.len <= self.col_count);
+        pub fn addRow(self: *Self, id: u32, status_color: theme.Color, cells: []const Cell) error{ RowsFull, TooManyCells }!void {
+            if (cells.len > self.col_count or cells.len > config.max_columns) return error.TooManyCells;
             if (self.row_count >= config.max_rows) return error.RowsFull;
             const idx = self.row_count;
             self.rows[idx] = .{ .id = id, .status_color = status_color };
@@ -714,8 +711,11 @@ pub fn DataGridType(comptime config: GridConfig) type {
                 return;
             }
 
-            // O(N log N) iterative heapsort with deterministic tie-breaking by storage index.
+            // O(N log N) iterative heapsort with pre-sort visible rank tie-breaking for stability.
             const n: usize = self.row_count;
+            for (0..n) |pos| {
+                self.rank[self.order[pos]] = @intCast(pos);
+            }
             var start: usize = n / 2;
             while (start > 0) {
                 start -= 1;
@@ -739,7 +739,7 @@ pub fn DataGridType(comptime config: GridConfig) type {
             return switch (cmp) {
                 .lt => ascending,
                 .gt => !ascending,
-                .eq => a_idx < b_idx,
+                .eq => self.rank[a_idx] < self.rank[b_idx],
             };
         }
 
@@ -782,14 +782,14 @@ pub fn DataGridType(comptime config: GridConfig) type {
             return self.viewport().visibleRange(body_h);
         }
 
-        pub fn scrollTo(self: *Self, target_y: f32, grid_h: f32) void {
+        pub fn scrollTo(self: *Self, target_y: f64, grid_h: f32) void {
             const body_h = computeGridLayout(0.0, 0.0, 100.0, grid_h, &self.style).body_rect[3];
             var vp = self.viewport();
             vp.scrollTo(target_y, body_h);
             self.scroll_y = vp.scroll_y;
         }
 
-        pub fn scrollBy(self: *Self, delta_y: f32, grid_h: f32) void {
+        pub fn scrollBy(self: *Self, delta_y: f64, grid_h: f32) void {
             const body_h = computeGridLayout(0.0, 0.0, 100.0, grid_h, &self.style).body_rect[3];
             var vp = self.viewport();
             vp.scrollBy(delta_y, body_h);
@@ -812,15 +812,12 @@ pub fn DataGridType(comptime config: GridConfig) type {
             const layout = computeGridLayout(x, y, w, h, &self.style);
             const body = layout.body_rect;
             const vp = self.viewport();
-            const has_sb = self.style.show_scrollbar and vp.totalHeight() > body[3] and body[2] > 16.0;
+            const has_sb = self.style.show_scrollbar and vp.totalHeight() > @as(f64, @floatCast(body[3])) and body[2] > 16.0;
             const row_w = if (has_sb) @max(0.0, body[2] - std.math.clamp(self.style.scrollbar_width, 3.0, 12.0) - 4.0) else body[2];
             if (px < body[0] or px >= body[0] + row_w or py < body[1] or py >= body[1] + body[3]) return null;
-            const clamped_scroll = std.math.clamp(
-                if (std.math.isFinite(vp.scroll_y)) vp.scroll_y else 0.0,
-                0.0,
-                vp.maxScrollY(body[3]),
-            );
-            return vp.indexAtY((py - body[1]) + clamped_scroll);
+            const clamped_scroll = vp.clampedScrollY(body[3]);
+            const content_y: f64 = @as(f64, @floatCast(py - body[1])) + clamped_scroll;
+            return vp.indexAtY(content_y);
         }
 
         /// Emits the grid using `self.scroll_y` and `virtual_list.UniformVirtualViewport`
@@ -833,6 +830,7 @@ pub fn DataGridType(comptime config: GridConfig) type {
             w: f32,
             h: f32,
         ) !virtual_list.VisibleRange {
+            if (ui.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipStackFull;
             const cols = self.columns[0..self.col_count];
             const layout = try emitChromeAndHeader(ui, cols, self.sort_col, self.sort_asc, x, y, w, h, &self.style);
             const body = layout.body_rect;
@@ -840,12 +838,9 @@ pub fn DataGridType(comptime config: GridConfig) type {
             const range = vp.visibleRange(body[3]);
             if (body[2] <= 0.0 or body[3] <= 0.0) return range;
 
-            const clamped_scroll = std.math.clamp(
-                if (std.math.isFinite(vp.scroll_y)) vp.scroll_y else 0.0,
-                0.0,
-                vp.maxScrollY(body[3]),
-            );
-            const has_scrollbar = self.style.show_scrollbar and range.total_height > body[3] and body[2] > 16.0;
+            const clamped_scroll = vp.clampedScrollY(body[3]);
+            const total_h64 = vp.totalHeight();
+            const has_scrollbar = self.style.show_scrollbar and total_h64 > @as(f64, @floatCast(body[3])) and body[2] > 16.0;
             const row_w = if (has_scrollbar)
                 @max(0.0, body[2] - std.math.clamp(self.style.scrollbar_width, 3.0, 12.0) - 4.0)
             else
@@ -854,7 +849,6 @@ pub fn DataGridType(comptime config: GridConfig) type {
             ui.pushClip(body);
             defer ui.popClip();
 
-            const stride = vp.stride();
             var cell_views: [config.max_columns]CellView = undefined;
             var row_idx: u32 = range.first_index;
             while (row_idx < range.last_index) : (row_idx += 1) {
@@ -865,8 +859,9 @@ pub fn DataGridType(comptime config: GridConfig) type {
                         .accent = row.cells[ci].accent,
                     };
                 }
-                const ry = body[1] + (range.first_item_y + @as(f32, @floatFromInt(row_idx - range.first_index)) * stride) - clamped_scroll;
-                const is_sel = (row.id == self.selected_row_id);
+                const rel_y: f32 = @floatCast(vp.offsetOf(row_idx) - clamped_scroll);
+                const ry = body[1] + rel_y;
+                const is_sel = (row.id != 0 and row.id == self.selected_row_id);
                 try emitRowView(ui, cols, .{
                     .id = row.id,
                     .status_color = row.status_color,
@@ -875,7 +870,7 @@ pub fn DataGridType(comptime config: GridConfig) type {
             }
 
             if (has_scrollbar) {
-                try emitScrollbar(ui, body, clamped_scroll, range.total_height, &self.style);
+                try emitScrollbar(ui, body, clamped_scroll, total_h64, &self.style);
             }
             return range;
         }
@@ -938,7 +933,7 @@ fn compareCellsGeneric(comptime CellT: type, a: *const CellT, b: *const CellT, n
 test "data grid sorts numeric and lexicographic columns deterministically" {
     var dg: DataGrid = .{};
     dg.reset();
-    dg.setColumns(&.{
+    try dg.setColumns(&.{
         ColumnSpec.init("SERVICE", 140.0, .left, false),
         ColumnSpec.init("LATENCY", 100.0, .right, true),
     });
@@ -977,7 +972,7 @@ test "DataGridType lifts 256-row and 24-byte cell caps with UTF-8 safe truncatio
     defer gpa.destroy(dg);
     dg.initInPlace();
 
-    dg.setColumns(&.{
+    try dg.setColumns(&.{
         ColumnSpec.init("TASK TITLE", 260.0, .left, false),
         ColumnSpec.init("PRIORITY", 80.0, .right, true),
     });
@@ -1005,7 +1000,7 @@ test "DataGridType lifts 256-row and 24-byte cell caps with UTF-8 safe truncatio
     // UTF-8 safe truncation on a 24-byte CellValue must not split the 3-byte arrow "→" (E2 86 92).
     const utf8_str = "1234567890123456789012→tail"; // 22 ASCII bytes + 3-byte arrow = 25 bytes
     const truncated = CellValue.fromText(utf8_str);
-    try std.testing.expectEqual(@as(u16, 22), truncated.text_len);
+    try std.testing.expectEqual(@as(u8, 22), truncated.text_len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(truncated.textSlice()));
 }
 
@@ -1017,7 +1012,7 @@ test "VirtualDataGrid renders only visible window of 10k rows with custom style 
 
     var vdg: VirtualDataGrid = .{};
     vdg.reset();
-    vdg.setColumns(&.{
+    try vdg.setColumns(&.{
         ColumnSpec.init("IDENTIFIER", 180.0, .left, false),
         ColumnSpec.init("DESCRIPTION", 320.0, .left, false),
     });
@@ -1037,12 +1032,12 @@ test "VirtualDataGrid renders only visible window of 10k rows with custom style 
 
     const Provider = struct {
         calls: u32 = 0,
-        last_idx: u32 = 0,
+        seen: [32]u32 = @splat(0),
         cells_buf: [2]CellView = undefined,
 
         fn fetch(self: *@This(), idx: u32) RowView {
+            if (self.calls < self.seen.len) self.seen[self.calls] = idx;
             self.calls += 1;
-            self.last_idx = idx;
             self.cells_buf = .{
                 .{ .text = "TASK-5000", .accent = null },
                 .{ .text = "Long descriptive cell text well beyond 24 bytes rendered zero-copy", .accent = .{ 0.1, 0.5, 0.9, 1.0 } },
@@ -1064,6 +1059,9 @@ test "VirtualDataGrid renders only visible window of 10k rows with custom style 
     const visible_count = range.last_index - range.first_index;
     try std.testing.expect(visible_count > 0 and visible_count <= 12);
     try std.testing.expectEqual(visible_count, provider.calls);
+    for (0..visible_count) |k| {
+        try std.testing.expectEqual(range.first_index + @as(u32, @intCast(k)), provider.seen[k]);
+    }
     try std.testing.expectEqual(@as(u32, 0), ui.clip_depth);
 
     // Header hit-testing resolves columns 0 and 1.
@@ -1089,4 +1087,113 @@ test "sortOrderIndices sorts large virtual table index slices deterministically"
 
     sortOrderIndices(&order, Ctx{ .vals = &keys }, Ctx.less);
     try std.testing.expectEqualSlices(u32, &.{ 6, 1, 4, 3, 2, 0, 5, 7 }, &order);
+}
+
+test "DataGrid and VirtualDataGrid safety regressions: reset from undefined, bounds errors, clip guard, stability, large scroll, and short scrollbar" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.initInPlace();
+
+    // 1. Default CellValue keeps u8 text_len; >255B cell uses u16.
+    try std.testing.expect(@TypeOf((CellValue{}).text_len) == u8);
+    try std.testing.expect(@TypeOf((CellValueType(300){}).text_len) == u16);
+
+    // 2. Undefined + reset() initializes style and overscan_rows safely.
+    var dg_undef: DataGrid = undefined;
+    dg_undef.reset();
+    try dg_undef.setColumns(&.{ColumnSpec.init("COL", 100.0, .left, false)});
+    try dg_undef.addRow(1, .{ 0.2, 0.8, 0.6, 1.0 }, &.{CellValue.fromText("OK")});
+
+    var vdg_undef: VirtualDataGrid = undefined;
+    vdg_undef.reset();
+    try vdg_undef.setColumns(&.{ColumnSpec.init("COL", 100.0, .left, false)});
+    vdg_undef.setTotalRows(1);
+
+    // 3. Oversized/empty setColumns and oversized addRow fail cleanly with errors.
+    try std.testing.expectError(error.EmptyColumns, dg_undef.setColumns(&.{}));
+    var too_many_cols: [MAX_COLUMNS + 1]ColumnSpec = undefined;
+    for (&too_many_cols) |*c| c.* = ColumnSpec.init("C", 40.0, .left, false);
+    try std.testing.expectError(error.TooManyColumns, dg_undef.setColumns(&too_many_cols));
+    try std.testing.expectError(error.TooManyColumns, vdg_undef.setColumns(&too_many_cols));
+    try std.testing.expectError(error.TooManyCells, dg_undef.addRow(2, .{ 1, 1, 1, 1 }, &.{
+        CellValue.fromText("A"),
+        CellValue.fromText("B"),
+    }));
+
+    // 4. Full clip stack returns error.ClipStackFull instead of corrupting memory.
+    var inst_buf: [2048]instance.Instance = undefined;
+    var ui = kit.DrawBuilder.init(&inst_buf, theme.resolve(true), ga);
+    for (0..kit.MAX_CLIP_DEPTH) |_| ui.pushClip(.{ 0, 0, 640, 480 });
+    try std.testing.expectError(error.ClipStackFull, dg_undef.emitVirtualized(&ui, 0, 0, 300, 200));
+    const EmptyProv = struct {
+        fn fetch(_: @This(), idx: u32) RowView {
+            return .{ .id = idx + 1, .cells = &.{} };
+        }
+    };
+    try std.testing.expectError(error.ClipStackFull, vdg_undef.emit(&ui, 0, 0, 300, 200, EmptyProv{}, EmptyProv.fetch));
+    for (0..kit.MAX_CLIP_DEPTH) |_| ui.popClip();
+
+    // 5. Sorting >32 rows preserves prior visible order on equal keys (multi-column stability).
+    var dg_stable: DataGrid = .{};
+    dg_stable.reset();
+    try dg_stable.setColumns(&.{
+        ColumnSpec.init("ID", 80.0, .right, true),
+        ColumnSpec.init("STATUS", 80.0, .left, false),
+    });
+    for (0..40) |i| {
+        const id_f: f64 = @floatFromInt(i + 1);
+        try dg_stable.addRow(@intCast(i + 1), .{ 0.2, 0.8, 0.6, 1.0 }, &.{
+            CellValue.fromNumber(id_f, "N", null),
+            CellValue.fromText("SAME"),
+        });
+    }
+    dg_stable.sortByColumn(0, false); // Descending: 40, 39, ..., 1
+    dg_stable.sortByColumn(1, true); // Equal keys must preserve 40, 39, ..., 1
+    try std.testing.expectEqual(@as(u32, 40), dg_stable.sortedRow(0).id);
+    try std.testing.expectEqual(@as(u32, 1), dg_stable.sortedRow(39).id);
+
+    // 6. Large scroll offset (268,435,456): rendered row rect Y matches hitTestRow boundary.
+    var vdg_big: VirtualDataGrid = .{};
+    vdg_big.reset();
+    try vdg_big.setColumns(&.{ColumnSpec.init("ITEM", 200.0, .left, false)});
+    var flat_style: GridStyle = .{};
+    flat_style.draw_card = false;
+    flat_style.padding_y = 0.0;
+    flat_style.header_height = 50.0;
+    flat_style.header_gap = 0.0;
+    flat_style.row_height = 32.0;
+    flat_style.row_gap = 0.0;
+    flat_style.show_status_dot = false;
+    flat_style.show_scrollbar = false;
+    vdg_big.setStyle(flat_style);
+    vdg_big.setTotalRows(20_000_000);
+    vdg_big.viewport.overscan_items = 0;
+    vdg_big.scrollTo(268_435_456.0, 200.0);
+
+    var ui_big = kit.DrawBuilder.init(&inst_buf, theme.resolve(true), ga);
+    _ = try vdg_big.emit(&ui_big, 0.0, 0.0, 300.0, 200.0, EmptyProv{}, EmptyProv.fetch);
+    // Row 0 in the window (index 8,388,608) starts at exact body Y = 50.0, so Y = 90.0 is row 8,388,609.
+    try std.testing.expectEqual(@as(?u32, 8_388_609), vdg_big.hitTestRow(50.0, 90.0, 0.0, 0.0, 300.0, 200.0));
+    // Verify emitted row rects at indices 0 and 1 start at Y = 50.0 and Y = 82.0 (matching hitTestRow).
+    var found_50 = false;
+    var found_82 = false;
+    for (ui_big.slice()) |inst| {
+        if (inst.rect[3] == 32.0) {
+            if (@abs(inst.rect[1] - 50.0) < 0.01) found_50 = true;
+            if (@abs(inst.rect[1] - 82.0) < 0.01) found_82 = true;
+        }
+    }
+    try std.testing.expect(found_50 and found_82);
+
+    // 7. Short grid body (12px tall) clamps scrollbar thumb height within track bounds.
+    var ui_short = kit.DrawBuilder.init(&inst_buf, theme.resolve(true), ga);
+    var short_style = flat_style;
+    short_style.show_scrollbar = true;
+    vdg_big.setStyle(short_style);
+    vdg_big.scrollTo(vdg_big.maxScrollY(62.0), 62.0); // body_h = 62 - 50 = 12px
+    _ = try vdg_big.emit(&ui_short, 0.0, 0.0, 300.0, 62.0, EmptyProv{}, EmptyProv.fetch);
+    const last_inst = ui_short.slice()[ui_short.len - 1];
+    try std.testing.expect(last_inst.rect[1] >= 50.0);
+    try std.testing.expect(last_inst.rect[1] + last_inst.rect[3] <= 62.001);
 }
