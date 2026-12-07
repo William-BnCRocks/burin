@@ -1,8 +1,10 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "burin_android_host.h"
 #include "burin_android_jni.c"
+#include "burin_android_text_measure.c"
 
 #define BURIN_CHECK(cond)                                                                    \
     do {                                                                                     \
@@ -46,6 +48,29 @@ static void android_gpu_on_frame(
     }
     *out_instances      = ctx->insts;
     *out_instance_count = 2U;
+}
+
+
+static int32_t android_test_measure_text_cb(
+    void          *user_data,
+    const uint8_t *text_ptr,
+    uint32_t       text_len,
+    float          max_width_pt,
+    float          font_size_pt,
+    uint8_t        weight,
+    float         *out_width_pt,
+    float         *out_height_pt
+) {
+    (void)text_ptr;
+    int *fail = (int *)user_data;
+    if (fail && *fail) return -2;
+    float char_w = font_size_pt * (weight >= 2U ? 0.80f : 0.70f);
+    float raw_w  = (float)text_len * char_w;
+    float lines  = (max_width_pt > 0.0f) ? ceilf(raw_w / max_width_pt) : 1.0f;
+    if (lines < 1.0f) lines = 1.0f;
+    *out_width_pt  = (max_width_pt > 0.0f && raw_w > max_width_pt) ? max_width_pt : ceilf(raw_w);
+    *out_height_pt = ceilf(lines * font_size_pt * 1.45f);
+    return 0;
 }
 
 int main(void) {
@@ -151,6 +176,34 @@ int main(void) {
     BURIN_CHECK(filtered[0].kind == 0U && filtered[1].kind == 1U);
 
     burin_android_session_destroy(s);
+    /* Native text measurement callback contract & deterministic fallback */
+    {
+        BurinMobileHandle *mh = burin_mobile_create(412, 915, 3.0f);
+        BURIN_CHECK(mh != NULL);
+
+        const char *copy = "Android StaticLayout multi-line card height parity test across widths";
+        float def_w = 0.0f, def_h = 0.0f;
+        BURIN_CHECK(burin_android_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &def_w, &def_h) == 0);
+        BURIN_CHECK(def_w > 0.0f && def_w <= 180.0f && def_h > 30.0f);
+
+        int fail = 0;
+        BURIN_CHECK(burin_android_register_text_measurer(mh, android_test_measure_text_cb, &fail) == 0);
+        float cb_w = 0.0f, cb_h = 0.0f;
+        BURIN_CHECK(burin_android_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &cb_w, &cb_h) == 0);
+        BURIN_CHECK(cb_h > def_h);
+
+        fail = 1;
+        float fb_w = 0.0f, fb_h = 0.0f;
+        BURIN_CHECK(burin_android_measure_text(
+            mh, (const uint8_t *)copy, (uint32_t)strlen(copy), 180.0f, 15.0f, 2U, &fb_w, &fb_h) == 0);
+        BURIN_CHECK(fabsf(fb_w - def_w) < 0.01f && fabsf(fb_h - def_h) < 0.01f);
+
+        BURIN_CHECK(burin_android_register_text_measurer(mh, NULL, NULL) == 0);
+        burin_mobile_destroy(mh);
+    }
+
     printf("Android host GPU/TTF tests PASSED\n");
     return 0;
 }
