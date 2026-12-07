@@ -7,7 +7,12 @@
 //   zig build -Doptimize=ReleaseFast
 //   cc -O2 -Iinclude -Ihosts/linux hosts/linux/burin_wayland.c zig-out/lib/libburin.a -ldl -lm -o burin-wayland
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -20,8 +25,20 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#include <time.h>
 #include <unistd.h>
 #include "burin_linux_host.h"
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#define BURIN_LINUX_CLIPBOARD_MAX_BYTES        4096U
+#define BURIN_LINUX_CLIPBOARD_READ_DEADLINE_MS 250ULL
+#define BURIN_LINUX_CLIPBOARD_MAX_READS_PER_STEP 32U
+#define BURIN_LINUX_SHM_OPEN_MAX_RETRIES       16U
 
 /* =========================================================================
  * Wayland & XDG-Shell Client Protocol ABI (libwayland-client.so.0)
@@ -348,7 +365,22 @@ typedef struct {
     float                          pointer_y;
     uint8_t                        active_mods;
     int                            running;
+    struct {
+        int      fd;
+        int      active;
+        uint64_t deadline_ms;
+        size_t   len;
+        uint8_t  buf[BURIN_LINUX_CLIPBOARD_MAX_BYTES];
+    } clip_read;
 } WaylandRuntime;
+
+typedef enum {
+    CLIPBOARD_READ_IDLE     = 0,
+    CLIPBOARD_READ_PENDING  = 1,
+    CLIPBOARD_READ_COMPLETE = 2,
+    CLIPBOARD_READ_TIMEOUT  = 3,
+    CLIPBOARD_READ_ERROR    = 4
+} ClipboardReadStatus;
 
 static LinuxSurfaceSlot          g_surfaces[BURIN_DESKTOP_MAX_SURFACES];
 static LinuxHotkeySlot           g_hotkeys[16];
@@ -356,7 +388,7 @@ static BurinDesktopHostCallbacks g_callbacks;
 static void                     *g_user_data = NULL;
 static WaylandRuntime            g_wl;
 
-static uint8_t g_clipboard_utf8[4096];
+static uint8_t g_clipboard_utf8[BURIN_LINUX_CLIPBOARD_MAX_BYTES];
 static size_t  g_clipboard_len = 0;
 static uint8_t g_ime_preedit_utf8[256];
 static size_t  g_ime_preedit_len = 0;
@@ -364,16 +396,17 @@ static size_t  g_ime_preedit_len = 0;
 /* Returns the largest prefix of `buf[0..len]` <= `max_bytes` that ends on a UTF-8 codepoint boundary. */
 static size_t utf8_safe_prefix_len(const uint8_t *buf, size_t len, size_t max_bytes) {
     size_t limit = len < max_bytes ? len : max_bytes;
-    if (limit == len || limit == 0) return limit;
-    size_t back = 0;
-    while (back < limit && back < 3 && ((buf[limit - back] & 0xC0U) == 0x80U)) {
-        back += 1;
+    if (!buf || limit == 0) return 0;
+    size_t pos = limit - 1;
+    size_t cont = 0;
+    while (pos > 0 && cont < 3 && ((buf[pos] & 0xC0U) == 0x80U)) {
+        pos -= 1;
+        cont += 1;
     }
-    if (back < limit && ((buf[limit - back] & 0xC0U) == 0x80U)) {
-        return limit - back;
+    uint8_t lead = buf[pos];
+    if ((lead & 0xC0U) == 0x80U) {
+        return pos;
     }
-    size_t lead_pos = limit - back;
-    uint8_t lead = buf[lead_pos];
     size_t seq_len = 1;
     if ((lead & 0x80U) == 0x00U) {
         seq_len = 1;
@@ -384,9 +417,9 @@ static size_t utf8_safe_prefix_len(const uint8_t *buf, size_t len, size_t max_by
     } else if ((lead & 0xF8U) == 0xF0U) {
         seq_len = 4;
     } else {
-        return lead_pos;
+        return pos;
     }
-    if (lead_pos + seq_len > limit) return lead_pos;
+    if (pos + seq_len > limit) return pos;
     return limit;
 }
 
@@ -1272,9 +1305,99 @@ static void data_device_motion(void *data, struct wl_data_device *dev, uint32_t 
 }
 static void data_device_drop(void *data, struct wl_data_device *dev) { (void)data; (void)dev; }
 
+static uint64_t burin_monotonic_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void clipboard_read_cancel(void) {
+    if (g_wl.clip_read.active && g_wl.clip_read.fd >= 0) {
+        close(g_wl.clip_read.fd);
+    }
+    g_wl.clip_read.fd = -1;
+    g_wl.clip_read.active = 0;
+    g_wl.clip_read.deadline_ms = 0;
+    g_wl.clip_read.len = 0;
+}
+
+static int clipboard_read_start_fd(int fd, uint64_t now_ms, uint64_t deadline_window_ms) {
+    clipboard_read_cancel();
+    if (fd < 0) return -1;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    g_wl.clip_read.fd = fd;
+    g_wl.clip_read.active = 1;
+    g_wl.clip_read.len = 0;
+    g_wl.clip_read.deadline_ms = now_ms + deadline_window_ms;
+    return 0;
+}
+
+static ClipboardReadStatus clipboard_read_step(uint64_t now_ms) {
+    if (!g_wl.clip_read.active || g_wl.clip_read.fd < 0) {
+        return CLIPBOARD_READ_IDLE;
+    }
+
+    unsigned int reads = 0;
+    while (g_wl.clip_read.len < sizeof(g_wl.clip_read.buf) &&
+           reads < BURIN_LINUX_CLIPBOARD_MAX_READS_PER_STEP)
+    {
+        reads += 1U;
+        ssize_t rd = read(
+            g_wl.clip_read.fd,
+            g_wl.clip_read.buf + g_wl.clip_read.len,
+            sizeof(g_wl.clip_read.buf) - g_wl.clip_read.len
+        );
+        if (rd > 0) {
+            g_wl.clip_read.len += (size_t)rd;
+            if (g_wl.clip_read.len >= sizeof(g_wl.clip_read.buf)) {
+                size_t safe = utf8_safe_prefix_len(
+                    g_wl.clip_read.buf, g_wl.clip_read.len, sizeof(g_clipboard_utf8)
+                );
+                if (safe > 0) memcpy(g_clipboard_utf8, g_wl.clip_read.buf, safe);
+                g_clipboard_len = safe;
+                clipboard_read_cancel();
+                return CLIPBOARD_READ_COMPLETE;
+            }
+        } else if (rd == 0) {
+            size_t safe = utf8_safe_prefix_len(
+                g_wl.clip_read.buf, g_wl.clip_read.len, sizeof(g_clipboard_utf8)
+            );
+            if (safe > 0) memcpy(g_clipboard_utf8, g_wl.clip_read.buf, safe);
+            g_clipboard_len = safe;
+            clipboard_read_cancel();
+            return CLIPBOARD_READ_COMPLETE;
+        } else if (errno == EINTR) {
+            continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else {
+            clipboard_read_cancel();
+            return CLIPBOARD_READ_ERROR;
+        }
+    }
+
+    if (now_ms >= g_wl.clip_read.deadline_ms) {
+        size_t safe = utf8_safe_prefix_len(
+            g_wl.clip_read.buf, g_wl.clip_read.len, sizeof(g_clipboard_utf8)
+        );
+        if (safe > 0) memcpy(g_clipboard_utf8, g_wl.clip_read.buf, safe);
+        g_clipboard_len = safe;
+        clipboard_read_cancel();
+        return CLIPBOARD_READ_TIMEOUT;
+    }
+
+    return CLIPBOARD_READ_PENDING;
+}
+
 static void data_device_selection(void *data, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)data;
     (void)dev;
+    clipboard_read_cancel();
     if (g_wl.selection_offer && g_wl.selection_offer != id) {
         destroy_wayland_proxy_with_request((struct wl_proxy *)g_wl.selection_offer, 2U); /* WL_DATA_OFFER_DESTROY */
         g_wl.selection_offer = NULL;
@@ -1298,51 +1421,33 @@ static void data_device_selection(void *data, struct wl_data_device *dev, struct
         g_wl.selection_offer_has_text = 1;
     }
 
-    /* If another Wayland client owns the selection, invalidate stale cache and pull offered UTF-8 text. */
+    /* If another Wayland client owns the selection, start a nonblocking bounded read with an overall deadline. */
     if (!g_wl.data_src) {
         g_clipboard_len = 0;
         g_clipboard_utf8[0] = 0;
         if (g_wl.selection_offer_has_utf8 || g_wl.selection_offer_has_text) {
             int fds[2];
             if (pipe(fds) == 0) {
-                int fl = fcntl(fds[0], F_GETFL, 0);
-                if (fl >= 0) (void)fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
-                const char *mime = g_wl.selection_offer_has_utf8 ? "text/plain;charset=utf-8" : "text/plain";
-                g_wl_api.proxy_marshal_flags(
-                    (struct wl_proxy *)id,
-                    1U, /* WL_DATA_OFFER_RECEIVE */
-                    NULL,
-                    g_wl_api.proxy_get_version((struct wl_proxy *)id),
-                    0U,
-                    mime,
-                    fds[1]
-                );
-                close(fds[1]);
-                if (g_wl_api.display_flush && g_wl.display) {
-                    g_wl_api.display_flush(g_wl.display);
-                }
-                uint8_t tmp[sizeof(g_clipboard_utf8)];
-                size_t total = 0;
-                while (total < sizeof(tmp)) {
-                    struct pollfd pfd;
-                    pfd.fd = fds[0];
-                    pfd.events = POLLIN;
-                    pfd.revents = 0;
-                    int pr = poll(&pfd, 1, 25);
-                    if (pr <= 0) break;
-                    ssize_t rd = read(fds[0], tmp + total, sizeof(tmp) - total);
-                    if (rd > 0) {
-                        total += (size_t)rd;
-                    } else if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        break;
-                    } else {
-                        break;
+                (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+                (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+                if (clipboard_read_start_fd(fds[0], burin_monotonic_now_ms(), BURIN_LINUX_CLIPBOARD_READ_DEADLINE_MS) == 0) {
+                    const char *mime = g_wl.selection_offer_has_utf8 ? "text/plain;charset=utf-8" : "text/plain";
+                    g_wl_api.proxy_marshal_flags(
+                        (struct wl_proxy *)id,
+                        1U, /* WL_DATA_OFFER_RECEIVE */
+                        NULL,
+                        g_wl_api.proxy_get_version((struct wl_proxy *)id),
+                        0U,
+                        mime,
+                        fds[1]
+                    );
+                    close(fds[1]);
+                    if (g_wl_api.display_flush && g_wl.display) {
+                        g_wl_api.display_flush(g_wl.display);
                     }
+                } else {
+                    close(fds[1]);
                 }
-                close(fds[0]);
-                size_t safe = utf8_safe_prefix_len(tmp, total, sizeof(g_clipboard_utf8));
-                if (safe > 0) memcpy(g_clipboard_utf8, tmp, safe);
-                g_clipboard_len = safe;
             }
         }
     }
@@ -1472,83 +1577,173 @@ static int bind_slot_to_wayland(LinuxSurfaceSlot *slot) {
     return 0;
 }
 
+static int fill_csprng_bytes(uint8_t *out, size_t len) {
+    if (!out || len == 0) return -1;
+    size_t filled = 0;
+#if defined(__linux__) && defined(SYS_getrandom)
+    while (filled < len) {
+        long r = syscall(SYS_getrandom, out + filled, len - filled, 0U);
+        if (r > 0) {
+            filled += (size_t)r;
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == ENOSYS || errno == EPERM || errno == EACCES)) break;
+        return -1;
+    }
+    if (filled == len) return 0;
+#endif
+    int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (rfd < 0) return -1;
+    while (filled < len) {
+        ssize_t rd = read(rfd, out + filled, len - filled);
+        if (rd > 0) {
+            filled += (size_t)rd;
+            continue;
+        }
+        if (rd < 0 && errno == EINTR) continue;
+        close(rfd);
+        return -1;
+    }
+    close(rfd);
+    return 0;
+}
+
+static int create_shm_fd_via_shm_open(size_t needed) {
+    static const char k_hex[] = "0123456789abcdef";
+    for (unsigned int attempt = 0; attempt < BURIN_LINUX_SHM_OPEN_MAX_RETRIES; ++attempt) {
+        uint8_t rnd[16];
+        if (fill_csprng_bytes(rnd, sizeof(rnd)) != 0) return -1;
+        char shm_name[64];
+        memcpy(shm_name, "/burin-wl-", 10);
+        for (size_t i = 0; i < sizeof(rnd); ++i) {
+            shm_name[10 + i * 2]     = k_hex[(rnd[i] >> 4) & 0x0FU];
+            shm_name[10 + i * 2 + 1] = k_hex[rnd[i] & 0x0FU];
+        }
+        shm_name[10 + sizeof(rnd) * 2] = '\0';
+
+        int fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
+            return -1;
+        }
+        (void)shm_unlink(shm_name);
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        int tr;
+        do {
+            tr = ftruncate(fd, (off_t)needed);
+        } while (tr != 0 && errno == EINTR);
+        if (tr != 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    }
+    return -1;
+}
+
+static int create_wayland_shm_fd(size_t needed) {
+    if (needed == 0 || needed > (size_t)INT32_MAX) return -1;
+#if defined(__linux__) && defined(SYS_memfd_create)
+    int fd = (int)syscall(SYS_memfd_create, "burin-wl-shm", MFD_CLOEXEC);
+    if (fd >= 0) {
+        int tr;
+        do {
+            tr = ftruncate(fd, (off_t)needed);
+        } while (tr != 0 && errno == EINTR);
+        if (tr != 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    }
+    if (errno != ENOSYS && errno != EPERM && errno != EACCES) {
+        return -1;
+    }
+#endif
+    return create_shm_fd_via_shm_open(needed);
+}
+
 static int ensure_slot_shm_buffer(LinuxSurfaceSlot *slot) {
-    if (!slot || !g_wl.shm || !g_wl_api.buffer_iface) return -1;
+    if (!slot || !g_wl.shm || !g_wl_api.buffer_iface || !g_wl_api.shm_pool_iface) return -1;
     uint32_t w = slot->width;
     uint32_t h = slot->height;
     if (w == 0 || h == 0 || w > BURIN_LINUX_MAX_FB_DIM || h > BURIN_LINUX_MAX_FB_DIM) return -1;
-    size_t needed = (size_t)w * (size_t)h * 4U;
+    size_t stride = (size_t)w * 4U;
+    if (stride > (size_t)INT32_MAX) return -1;
+    size_t needed = stride * (size_t)h;
+    if (needed == 0 || needed / stride != (size_t)h || needed > (size_t)INT32_MAX) return -1;
     if (slot->shm_data && slot->shm_bytes == needed &&
         slot->buf_w == w && slot->buf_h == h && slot->wl_buf)
     {
         return 0;
     }
 
-    if (slot->wl_buf) {
-        destroy_wayland_proxy_with_request((struct wl_proxy *)slot->wl_buf, 0U); /* WL_BUFFER_DESTROY */
-        slot->wl_buf = NULL;
-    }
-    if (slot->shm_pool) {
-        destroy_wayland_proxy_with_request((struct wl_proxy *)slot->shm_pool, 1U); /* WL_SHM_POOL_DESTROY */
-        slot->shm_pool = NULL;
-    }
-    if (slot->shm_data && slot->shm_bytes > 0) {
-        munmap(slot->shm_data, slot->shm_bytes);
-        slot->shm_data = NULL;
-        slot->shm_bytes = 0;
-    }
-    if (slot->shm_fd >= 0) {
-        close(slot->shm_fd);
-        slot->shm_fd = -1;
-    }
-    slot->buf_w = 0;
-    slot->buf_h = 0;
-
-    char shm_name[64];
-    snprintf(shm_name, sizeof(shm_name), "/burin-wl-%d-%u", (int)getpid(), slot->surface_id);
-    int fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd < 0) return -1;
-    shm_unlink(shm_name);
-    if (ftruncate(fd, (off_t)needed) != 0) {
-        close(fd);
+    /* Allocate the new framebuffer into locals first so any failure cleans up cleanly
+     * without leaking resources or destroying an existing valid framebuffer. */
+    int new_fd = create_wayland_shm_fd(needed);
+    if (new_fd < 0) return -1;
+    uint8_t *new_map = (uint8_t *)mmap(NULL, needed, PROT_READ | PROT_WRITE, MAP_SHARED, new_fd, 0);
+    if (new_map == MAP_FAILED) {
+        close(new_fd);
         return -1;
     }
-    uint8_t *map = (uint8_t *)mmap(NULL, needed, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        close(fd);
-        return -1;
-    }
-    memset(map, 0, needed);
+    memset(new_map, 0, needed);
 
-    slot->shm_fd = fd;
-    slot->shm_data = map;
-    slot->shm_bytes = needed;
-    slot->shm_pool = (struct wl_shm_pool *)g_wl_api.proxy_marshal_flags(
+    struct wl_shm_pool *new_pool = (struct wl_shm_pool *)g_wl_api.proxy_marshal_flags(
         (struct wl_proxy *)g_wl.shm,
         0U, /* WL_SHM_CREATE_POOL */
         g_wl_api.shm_pool_iface,
         g_wl_api.proxy_get_version((struct wl_proxy *)g_wl.shm),
         0U,
         NULL,
-        fd,
+        new_fd,
         (int32_t)needed
     );
-    if (!slot->shm_pool) return -1;
+    if (!new_pool) {
+        munmap(new_map, needed);
+        close(new_fd);
+        return -1;
+    }
 
-    slot->wl_buf = (struct wl_buffer *)g_wl_api.proxy_marshal_flags(
-        (struct wl_proxy *)slot->shm_pool,
+    struct wl_buffer *new_buf = (struct wl_buffer *)g_wl_api.proxy_marshal_flags(
+        (struct wl_proxy *)new_pool,
         0U, /* WL_SHM_POOL_CREATE_BUFFER */
         g_wl_api.buffer_iface,
-        g_wl_api.proxy_get_version((struct wl_proxy *)slot->shm_pool),
+        g_wl_api.proxy_get_version((struct wl_proxy *)new_pool),
         0U,
         NULL,
         0,
         (int32_t)w,
         (int32_t)h,
-        (int32_t)(w * 4U),
+        (int32_t)stride,
         WL_SHM_FORMAT_ARGB8888
     );
-    if (!slot->wl_buf) return -1;
+    if (!new_buf) {
+        destroy_wayland_proxy_with_request((struct wl_proxy *)new_pool, 1U); /* WL_SHM_POOL_DESTROY */
+        munmap(new_map, needed);
+        close(new_fd);
+        return -1;
+    }
+
+    if (slot->wl_buf) {
+        destroy_wayland_proxy_with_request((struct wl_proxy *)slot->wl_buf, 0U); /* WL_BUFFER_DESTROY */
+    }
+    if (slot->shm_pool) {
+        destroy_wayland_proxy_with_request((struct wl_proxy *)slot->shm_pool, 1U); /* WL_SHM_POOL_DESTROY */
+    }
+    if (slot->shm_data && slot->shm_bytes > 0) {
+        munmap(slot->shm_data, slot->shm_bytes);
+    }
+    if (slot->shm_fd >= 0) {
+        close(slot->shm_fd);
+    }
+
+    slot->shm_fd = new_fd;
+    slot->shm_data = new_map;
+    slot->shm_bytes = needed;
+    slot->shm_pool = new_pool;
+    slot->wl_buf = new_buf;
     slot->buf_w = w;
     slot->buf_h = h;
     return 0;
@@ -1790,6 +1985,7 @@ int burin_linux_unregister_hotkey(int32_t id) {
 
 int burin_linux_set_clipboard_utf8(const uint8_t *utf8, size_t utf8_len) {
     if (!utf8 && utf8_len > 0) return BURIN_LINUX_ERR_INVALID_ARG;
+    clipboard_read_cancel();
     size_t safe_len = utf8 ? utf8_safe_prefix_len(utf8, utf8_len, sizeof(g_clipboard_utf8)) : 0;
     if (safe_len > 0) memcpy(g_clipboard_utf8, utf8, safe_len);
     g_clipboard_len = safe_len;
@@ -1832,6 +2028,9 @@ int burin_linux_set_clipboard_utf8(const uint8_t *utf8, size_t utf8_len) {
 }
 
 size_t burin_linux_get_clipboard_utf8(uint8_t *out_utf8, size_t out_cap) {
+    if (g_wl.clip_read.active) {
+        (void)clipboard_read_step(burin_monotonic_now_ms());
+    }
     if (!out_utf8 || out_cap == 0 || g_clipboard_len == 0) return 0;
     size_t n = utf8_safe_prefix_len(g_clipboard_utf8, g_clipboard_len, out_cap);
     if (n > 0) memcpy(out_utf8, g_clipboard_utf8, n);
@@ -1897,6 +2096,7 @@ int burin_linux_load_system_fonts(BurinAtlasHandle *atlas) {
 }
 
 static void teardown_wayland_runtime(void) {
+    clipboard_read_cancel();
     for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
         if (g_surfaces[i].alive) {
             release_surface_wayland_resources(&g_surfaces[i]);
@@ -2118,24 +2318,48 @@ int burin_linux_host_run(
         int loop_rc = redraw_dirty_wayland_surfaces();
         BurinLinuxTrayBackend prev_tray_backend = burin_linux_status_item_backend();
         while (loop_rc == BURIN_LINUX_OK && g_wl.running && any_surface_alive()) {
-            if (burin_linux_status_item_needs_poll() &&
+            int need_tray_poll = burin_linux_status_item_needs_poll();
+            int need_clip_poll = g_wl.clip_read.active && g_wl.clip_read.fd >= 0;
+            if ((need_tray_poll || need_clip_poll) &&
                 g_wl_api.display_get_fd && g_wl_api.display_dispatch_pending)
             {
-                int pr1 = burin_linux_status_item_poll(0);
-                BurinLinuxTrayBackend cur_tray_backend = burin_linux_status_item_backend();
-                if (pr1 == BURIN_LINUX_ERR_BACKEND ||
-                    (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
-                {
-                    restore_hidden_surfaces_on_tray_loss();
+                if (need_tray_poll) {
+                    int pr1 = burin_linux_status_item_poll(0);
+                    BurinLinuxTrayBackend cur_tray_backend = burin_linux_status_item_backend();
+                    if (pr1 == BURIN_LINUX_ERR_BACKEND ||
+                        (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
+                    {
+                        restore_hidden_surfaces_on_tray_loss();
+                    }
+                    prev_tray_backend = cur_tray_backend;
                 }
-                prev_tray_backend = cur_tray_backend;
                 if (g_wl_api.display_flush) (void)g_wl_api.display_flush(g_wl.display);
-                struct pollfd pfd;
-                pfd.fd = g_wl_api.display_get_fd(g_wl.display);
-                pfd.events = POLLIN;
-                pfd.revents = 0;
-                int prc = poll(&pfd, 1, 25);
-                if (prc > 0 && (pfd.revents & POLLIN)) {
+
+                struct pollfd pfds[2];
+                nfds_t nfds = 1;
+                pfds[0].fd = g_wl_api.display_get_fd(g_wl.display);
+                pfds[0].events = POLLIN;
+                pfds[0].revents = 0;
+                int timeout_ms = 25;
+                if (need_clip_poll) {
+                    pfds[1].fd = g_wl.clip_read.fd;
+                    pfds[1].events = POLLIN;
+                    pfds[1].revents = 0;
+                    nfds = 2;
+                    uint64_t now_ms = burin_monotonic_now_ms();
+                    if (now_ms >= g_wl.clip_read.deadline_ms) {
+                        timeout_ms = 0;
+                    } else {
+                        uint64_t rem = g_wl.clip_read.deadline_ms - now_ms;
+                        if (rem < (uint64_t)timeout_ms) timeout_ms = (int)rem;
+                    }
+                }
+
+                int prc = poll(pfds, nfds, timeout_ms);
+                if (need_clip_poll) {
+                    (void)clipboard_read_step(burin_monotonic_now_ms());
+                }
+                if (prc > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
                     if (g_wl_api.display_dispatch(g_wl.display) < 0) {
                         loop_rc = BURIN_LINUX_ERR_BACKEND;
                         break;
@@ -2149,18 +2373,23 @@ int burin_linux_host_run(
                         break;
                     }
                 }
-                int pr2 = burin_linux_status_item_poll(0);
-                cur_tray_backend = burin_linux_status_item_backend();
-                if (pr2 == BURIN_LINUX_ERR_BACKEND ||
-                    (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
-                {
-                    restore_hidden_surfaces_on_tray_loss();
+                if (need_tray_poll) {
+                    int pr2 = burin_linux_status_item_poll(0);
+                    BurinLinuxTrayBackend cur_tray_backend = burin_linux_status_item_backend();
+                    if (pr2 == BURIN_LINUX_ERR_BACKEND ||
+                        (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
+                    {
+                        restore_hidden_surfaces_on_tray_loss();
+                    }
+                    prev_tray_backend = cur_tray_backend;
                 }
-                prev_tray_backend = cur_tray_backend;
             } else {
                 if (g_wl_api.display_dispatch(g_wl.display) < 0) {
                     loop_rc = BURIN_LINUX_ERR_BACKEND;
                     break;
+                }
+                if (g_wl.clip_read.active) {
+                    (void)clipboard_read_step(burin_monotonic_now_ms());
                 }
             }
             if (g_callbacks.on_frame) {
