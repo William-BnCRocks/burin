@@ -43,6 +43,9 @@ typedef uint32_t                   BurinDBusBool;
 #define BURIN_DBUS_DISPATCH_DATA_REMAINS 0
 #define BURIN_DBUS_DISPATCH_COMPLETE     1
 
+#define BURIN_DBUS_MESSAGE_TYPE_METHOD_RETURN 2
+#define BURIN_DBUS_MESSAGE_TYPE_ERROR         3
+
 #define BURIN_DBUS_TYPE_INVALID     0
 #define BURIN_DBUS_TYPE_BOOLEAN     ((int)'b')
 #define BURIN_DBUS_TYPE_INT32       ((int)'i')
@@ -134,6 +137,8 @@ typedef BurinDBusMessage *(*pfn_dbus_message_new_signal)(const char *, const cha
 typedef void (*pfn_dbus_message_unref)(BurinDBusMessage *);
 typedef BurinDBusBool (*pfn_dbus_message_is_method_call)(BurinDBusMessage *, const char *, const char *);
 typedef BurinDBusBool (*pfn_dbus_message_is_signal)(BurinDBusMessage *, const char *, const char *);
+typedef int (*pfn_dbus_message_get_type)(BurinDBusMessage *);
+typedef uint32_t (*pfn_dbus_message_get_reply_serial)(BurinDBusMessage *);
 typedef BurinDBusBool (*pfn_dbus_message_iter_init)(BurinDBusMessage *, BurinDBusMessageIter *);
 typedef void (*pfn_dbus_message_iter_init_append)(BurinDBusMessage *, BurinDBusMessageIter *);
 typedef int (*pfn_dbus_message_iter_get_arg_type)(BurinDBusMessageIter *);
@@ -180,6 +185,8 @@ typedef struct {
     pfn_dbus_message_unref                        message_unref;
     pfn_dbus_message_is_method_call               message_is_method_call;
     pfn_dbus_message_is_signal                    message_is_signal;
+    pfn_dbus_message_get_type                     message_get_type;
+    pfn_dbus_message_get_reply_serial             message_get_reply_serial;
     pfn_dbus_message_iter_init                    iter_init;
     pfn_dbus_message_iter_init_append             iter_init_append;
     pfn_dbus_message_iter_get_arg_type            iter_get_arg_type;
@@ -230,6 +237,8 @@ static int burin_tray_ensure_dbus_api(void) {
     g_dbus_api.message_unref             = (pfn_dbus_message_unref)dlsym(lib, "dbus_message_unref");
     g_dbus_api.message_is_method_call    = (pfn_dbus_message_is_method_call)dlsym(lib, "dbus_message_is_method_call");
     g_dbus_api.message_is_signal         = (pfn_dbus_message_is_signal)dlsym(lib, "dbus_message_is_signal");
+    g_dbus_api.message_get_type          = (pfn_dbus_message_get_type)dlsym(lib, "dbus_message_get_type");
+    g_dbus_api.message_get_reply_serial  = (pfn_dbus_message_get_reply_serial)dlsym(lib, "dbus_message_get_reply_serial");
     g_dbus_api.iter_init                 = (pfn_dbus_message_iter_init)dlsym(lib, "dbus_message_iter_init");
     g_dbus_api.iter_init_append          = (pfn_dbus_message_iter_init_append)dlsym(lib, "dbus_message_iter_init_append");
     g_dbus_api.iter_get_arg_type         = (pfn_dbus_message_iter_get_arg_type)dlsym(lib, "dbus_message_iter_get_arg_type");
@@ -479,6 +488,12 @@ static const char *const k_watcher_match_rule =
     "type='signal',sender='org.freedesktop.DBus',"
     "interface='org.freedesktop.DBus',member='NameOwnerChanged',"
     "arg0='org.kde.StatusNotifierWatcher'";
+static const char *const k_watcher_host_reg_rule =
+    "type='signal',interface='org.kde.StatusNotifierWatcher',member='StatusNotifierHostRegistered'";
+static const char *const k_watcher_host_unreg_rule =
+    "type='signal',interface='org.kde.StatusNotifierWatcher',member='StatusNotifierHostUnregistered'";
+static const char *const k_watcher_props_rule =
+    "type='signal',path='/StatusNotifierWatcher',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'";
 
 typedef struct {
     uint32_t id;
@@ -506,8 +521,13 @@ typedef struct {
     int                         menu_path_registered;
     int                         watcher_filter_added;
     int                         watcher_registered;
+    int                         host_registered;
+    uint32_t                    pending_reg_serial;
+    uint32_t                    pending_host_serial;
+    char                        watcher_owner[128];
     /* X11 XEmbed handles */
     BurinX11Display            *x11_display;
+    BurinX11Window              x11_root;
     BurinX11Window              x11_window;
     BurinX11Atom                x11_tray_atom;
     BurinX11Atom                x11_xembed_atom;
@@ -1266,13 +1286,13 @@ static int burin_dbusmenu_handle_message(BurinDBusConnection *conn, BurinDBusMes
  * StatusNotifierWatcher Ownership Tracking & Registration Helpers
  * ========================================================================= */
 
-static int burin_sni_register_with_watcher(BurinDBusConnection *conn, int blocking) {
-    if (!conn) return -1;
+static int burin_sni_register_with_watcher(BurinDBusConnection *conn, const char *dest, int blocking) {
+    if (!conn || !dest || dest[0] == '\0') return -1;
     const char *unique_name = g_dbus_api.bus_get_unique_name(conn);
     const char *service_arg = (unique_name && unique_name[0] != '\0') ? unique_name : "/StatusNotifierItem";
 
     BurinDBusMessage *reg_call = g_dbus_api.message_new_method_call(
-        "org.kde.StatusNotifierWatcher",
+        dest,
         "/StatusNotifierWatcher",
         "org.kde.StatusNotifierWatcher",
         "RegisterStatusNotifierItem"
@@ -1283,7 +1303,11 @@ static int burin_sni_register_with_watcher(BurinDBusConnection *conn, int blocki
     (void)g_dbus_api.iter_append_basic(&args, BURIN_DBUS_TYPE_STRING, &service_arg);
 
     if (!blocking) {
-        burin_dbus_send_and_unref(conn, reg_call);
+        uint32_t serial = 0U;
+        BurinDBusBool sent = g_dbus_api.connection_send(conn, reg_call, &serial);
+        g_dbus_api.message_unref(reg_call);
+        if (!sent || serial == 0U) return -1;
+        g_linux_tray.pending_reg_serial = serial;
         return 0;
     }
 
@@ -1297,37 +1321,119 @@ static int burin_sni_register_with_watcher(BurinDBusConnection *conn, int blocki
     return ok ? 0 : -1;
 }
 
+static void burin_sni_query_host_state_async(BurinDBusConnection *conn, const char *dest) {
+    if (!conn || !dest || dest[0] == '\0') return;
+    BurinDBusMessage *host_call = g_dbus_api.message_new_method_call(
+        dest,
+        "/StatusNotifierWatcher",
+        "org.freedesktop.DBus.Properties",
+        "Get"
+    );
+    if (!host_call) return;
+    BurinDBusMessageIter args;
+    g_dbus_api.iter_init_append(host_call, &args);
+    const char *watcher_iface = "org.kde.StatusNotifierWatcher";
+    const char *host_prop = "IsStatusNotifierHostRegistered";
+    (void)g_dbus_api.iter_append_basic(&args, BURIN_DBUS_TYPE_STRING, &watcher_iface);
+    (void)g_dbus_api.iter_append_basic(&args, BURIN_DBUS_TYPE_STRING, &host_prop);
+
+    uint32_t serial = 0U;
+    BurinDBusBool sent = g_dbus_api.connection_send(conn, host_call, &serial);
+    g_dbus_api.message_unref(host_call);
+    if (sent && serial != 0U) {
+        g_linux_tray.pending_host_serial = serial;
+    }
+}
+
 static int burin_sni_watcher_filter(BurinDBusConnection *conn, BurinDBusMessage *msg, void *user_data) {
     (void)user_data;
-    if (!g_dbus_api.message_is_signal ||
-        !g_dbus_api.message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged"))
-    {
+
+    /* 1. Handle async replies to RegisterStatusNotifierItem and IsStatusNotifierHostRegistered. */
+    if (g_dbus_api.message_get_type && g_dbus_api.message_get_reply_serial) {
+        int mtype = g_dbus_api.message_get_type(msg);
+        if (mtype == BURIN_DBUS_MESSAGE_TYPE_METHOD_RETURN || mtype == BURIN_DBUS_MESSAGE_TYPE_ERROR) {
+            uint32_t rserial = g_dbus_api.message_get_reply_serial(msg);
+            if (rserial != 0U && rserial == g_linux_tray.pending_reg_serial) {
+                g_linux_tray.pending_reg_serial = 0U;
+                g_linux_tray.watcher_registered = (mtype == BURIN_DBUS_MESSAGE_TYPE_METHOD_RETURN) ? 1 : 0;
+                return BURIN_DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if (rserial != 0U && rserial == g_linux_tray.pending_host_serial) {
+                g_linux_tray.pending_host_serial = 0U;
+                BurinDBusBool hr = 0U;
+                if (mtype == BURIN_DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+                    BurinDBusMessageIter r_iter, var_iter;
+                    if (g_dbus_api.iter_init(msg, &r_iter) &&
+                        g_dbus_api.iter_get_arg_type(&r_iter) == BURIN_DBUS_TYPE_VARIANT)
+                    {
+                        g_dbus_api.iter_recurse(&r_iter, &var_iter);
+                        if (g_dbus_api.iter_get_arg_type(&var_iter) == BURIN_DBUS_TYPE_BOOLEAN) {
+                            g_dbus_api.iter_get_basic(&var_iter, &hr);
+                        }
+                    }
+                }
+                g_linux_tray.host_registered = hr ? 1 : 0;
+                return BURIN_DBUS_HANDLER_RESULT_HANDLED;
+            }
+        }
+    }
+
+    if (!g_dbus_api.message_is_signal) {
         return BURIN_DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     }
-    BurinDBusMessageIter it;
-    const char *name = NULL;
-    const char *old_owner = NULL;
-    const char *new_owner = NULL;
-    if (g_dbus_api.iter_init(msg, &it) && g_dbus_api.iter_get_arg_type(&it) == BURIN_DBUS_TYPE_STRING) {
-        g_dbus_api.iter_get_basic(&it, &name);
-        if (g_dbus_api.iter_next(&it) && g_dbus_api.iter_get_arg_type(&it) == BURIN_DBUS_TYPE_STRING) {
-            g_dbus_api.iter_get_basic(&it, &old_owner);
+
+    /* 2. Track org.kde.StatusNotifierWatcher owner changes (restarts). */
+    if (g_dbus_api.message_is_signal(msg, "org.freedesktop.DBus", "NameOwnerChanged")) {
+        BurinDBusMessageIter it;
+        const char *name = NULL;
+        const char *old_owner = NULL;
+        const char *new_owner = NULL;
+        if (g_dbus_api.iter_init(msg, &it) && g_dbus_api.iter_get_arg_type(&it) == BURIN_DBUS_TYPE_STRING) {
+            g_dbus_api.iter_get_basic(&it, &name);
             if (g_dbus_api.iter_next(&it) && g_dbus_api.iter_get_arg_type(&it) == BURIN_DBUS_TYPE_STRING) {
-                g_dbus_api.iter_get_basic(&it, &new_owner);
+                g_dbus_api.iter_get_basic(&it, &old_owner);
+                if (g_dbus_api.iter_next(&it) && g_dbus_api.iter_get_arg_type(&it) == BURIN_DBUS_TYPE_STRING) {
+                    g_dbus_api.iter_get_basic(&it, &new_owner);
+                }
             }
         }
-    }
-    (void)old_owner;
-    if (name && strcmp(name, "org.kde.StatusNotifierWatcher") == 0) {
-        if (!new_owner || new_owner[0] == '\0') {
+        (void)old_owner;
+        if (name && strcmp(name, "org.kde.StatusNotifierWatcher") == 0) {
             g_linux_tray.watcher_registered = 0;
-        } else {
-            if (burin_sni_register_with_watcher(conn, 0) == 0) {
-                g_linux_tray.watcher_registered = 1;
+            g_linux_tray.host_registered = 0;
+            g_linux_tray.pending_reg_serial = 0U;
+            g_linux_tray.pending_host_serial = 0U;
+            if (!new_owner || new_owner[0] == '\0') {
+                g_linux_tray.watcher_owner[0] = '\0';
+            } else {
+                burin_tray_copy_utf8(g_linux_tray.watcher_owner, sizeof(g_linux_tray.watcher_owner), new_owner);
+                /* Keep registration pending until the replacement watcher replies cleanly. */
+                (void)burin_sni_register_with_watcher(conn, g_linux_tray.watcher_owner, 0);
+                burin_sni_query_host_state_async(conn, g_linux_tray.watcher_owner);
             }
         }
+        return BURIN_DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     }
+
+    /* 3. Re-read IsStatusNotifierHostRegistered when a host joins, leaves, or properties change. */
+    if (g_dbus_api.message_is_signal(msg, "org.kde.StatusNotifierWatcher", "StatusNotifierHostRegistered") ||
+        g_dbus_api.message_is_signal(msg, "org.kde.StatusNotifierWatcher", "StatusNotifierHostUnregistered") ||
+        g_dbus_api.message_is_signal(msg, "org.freedesktop.DBus.Properties", "PropertiesChanged"))
+    {
+        const char *dest = g_linux_tray.watcher_owner[0] ? g_linux_tray.watcher_owner : "org.kde.StatusNotifierWatcher";
+        burin_sni_query_host_state_async(conn, dest);
+    }
+
     return BURIN_DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+}
+
+static void burin_sni_remove_watcher_matches(BurinDBusConnection *conn) {
+    if (!conn || !g_dbus_api.bus_remove_match) return;
+    /* Pass NULL error so libdbus never blocks waiting for a bus reply during teardown. */
+    g_dbus_api.bus_remove_match(conn, k_watcher_match_rule, NULL);
+    g_dbus_api.bus_remove_match(conn, k_watcher_host_reg_rule, NULL);
+    g_dbus_api.bus_remove_match(conn, k_watcher_host_unreg_rule, NULL);
+    g_dbus_api.bus_remove_match(conn, k_watcher_props_rule, NULL);
 }
 
 /* =========================================================================
@@ -1352,51 +1458,86 @@ static int burin_tray_try_connect_sni_dbus(void) {
     }
     g_dbus_api.set_exit_on_disconnect(conn, 0U);
 
-    /* 1. Verify a live org.kde.StatusNotifierWatcher owns the well-known name. */
-    BurinDBusMessage *has_owner_call = g_dbus_api.message_new_method_call(
+    /* 1. Subscribe to NameOwnerChanged and host-state signals BEFORE querying/registering
+     *    so watcher replacements during init cannot be missed. */
+    int filter_added = 0;
+    if (g_dbus_api.bus_add_match && g_dbus_api.add_filter && g_dbus_api.message_is_signal) {
+        g_dbus_api.error_init(&err);
+        g_dbus_api.bus_add_match(conn, k_watcher_match_rule, &err);
+        if (!g_dbus_api.error_is_set(&err)) {
+            g_dbus_api.bus_add_match(conn, k_watcher_host_reg_rule, NULL);
+            g_dbus_api.bus_add_match(conn, k_watcher_host_unreg_rule, NULL);
+            g_dbus_api.bus_add_match(conn, k_watcher_props_rule, NULL);
+            if (g_dbus_api.add_filter(conn, burin_sni_watcher_filter, NULL, NULL)) {
+                filter_added = 1;
+            }
+        }
+        g_dbus_api.error_free(&err);
+    }
+
+    /* 2. Resolve the exact unique bus owner of org.kde.StatusNotifierWatcher so both the
+     *    host check and registration address the same watcher instance. */
+    BurinDBusMessage *owner_call = g_dbus_api.message_new_method_call(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
         "org.freedesktop.DBus",
-        "NameHasOwner"
+        "GetNameOwner"
     );
-    if (!has_owner_call) {
+    if (!owner_call) {
+        if (filter_added) {
+            if (g_dbus_api.remove_filter) g_dbus_api.remove_filter(conn, burin_sni_watcher_filter, NULL);
+            burin_sni_remove_watcher_matches(conn);
+        }
         g_dbus_api.connection_close(conn);
         g_dbus_api.connection_unref(conn);
         return -1;
     }
     BurinDBusMessageIter args;
-    g_dbus_api.iter_init_append(has_owner_call, &args);
+    g_dbus_api.iter_init_append(owner_call, &args);
     const char *watcher_name = "org.kde.StatusNotifierWatcher";
     (void)g_dbus_api.iter_append_basic(&args, BURIN_DBUS_TYPE_STRING, &watcher_name);
 
-    BurinDBusMessage *has_owner_reply = g_dbus_api.send_with_reply_and_block(conn, has_owner_call, 1500, &err);
-    g_dbus_api.message_unref(has_owner_call);
-    BurinDBusBool has_owner = 0U;
-    if (has_owner_reply && !g_dbus_api.error_is_set(&err)) {
+    g_dbus_api.error_init(&err);
+    BurinDBusMessage *owner_reply = g_dbus_api.send_with_reply_and_block(conn, owner_call, 1500, &err);
+    g_dbus_api.message_unref(owner_call);
+    char owner_buf[128] = {0};
+    if (owner_reply && !g_dbus_api.error_is_set(&err)) {
         BurinDBusMessageIter r_iter;
-        if (g_dbus_api.iter_init(has_owner_reply, &r_iter) &&
-            g_dbus_api.iter_get_arg_type(&r_iter) == BURIN_DBUS_TYPE_BOOLEAN)
+        if (g_dbus_api.iter_init(owner_reply, &r_iter) &&
+            g_dbus_api.iter_get_arg_type(&r_iter) == BURIN_DBUS_TYPE_STRING)
         {
-            g_dbus_api.iter_get_basic(&r_iter, &has_owner);
+            const char *owner_str = NULL;
+            g_dbus_api.iter_get_basic(&r_iter, &owner_str);
+            if (owner_str && owner_str[0] != '\0') {
+                burin_tray_copy_utf8(owner_buf, sizeof(owner_buf), owner_str);
+            }
         }
     }
-    if (has_owner_reply) g_dbus_api.message_unref(has_owner_reply);
+    if (owner_reply) g_dbus_api.message_unref(owner_reply);
     g_dbus_api.error_free(&err);
 
-    if (!has_owner) {
+    if (owner_buf[0] == '\0') {
+        if (filter_added) {
+            if (g_dbus_api.remove_filter) g_dbus_api.remove_filter(conn, burin_sni_watcher_filter, NULL);
+            burin_sni_remove_watcher_matches(conn);
+        }
         g_dbus_api.connection_close(conn);
         g_dbus_api.connection_unref(conn);
         return -1;
     }
 
-    /* 2. Check IsStatusNotifierHostRegistered so we don't report SNI when no tray host displays icons. */
+    /* 3. Check IsStatusNotifierHostRegistered on that exact watcher owner. */
     BurinDBusMessage *host_call = g_dbus_api.message_new_method_call(
-        "org.kde.StatusNotifierWatcher",
+        owner_buf,
         "/StatusNotifierWatcher",
         "org.freedesktop.DBus.Properties",
         "Get"
     );
     if (!host_call) {
+        if (filter_added) {
+            if (g_dbus_api.remove_filter) g_dbus_api.remove_filter(conn, burin_sni_watcher_filter, NULL);
+            burin_sni_remove_watcher_matches(conn);
+        }
         g_dbus_api.connection_close(conn);
         g_dbus_api.connection_unref(conn);
         return -1;
@@ -1426,12 +1567,16 @@ static int burin_tray_try_connect_sni_dbus(void) {
     g_dbus_api.error_free(&err);
 
     if (!host_registered) {
+        if (filter_added) {
+            if (g_dbus_api.remove_filter) g_dbus_api.remove_filter(conn, burin_sni_watcher_filter, NULL);
+            burin_sni_remove_watcher_matches(conn);
+        }
         g_dbus_api.connection_close(conn);
         g_dbus_api.connection_unref(conn);
         return -1;
     }
 
-    /* 3. Register /StatusNotifierItem and /MenuBar object paths before announcing to the watcher. */
+    /* 4. Register /StatusNotifierItem and /MenuBar object paths before announcing to the watcher. */
     static const BurinDBusObjectPathVTable k_sni_vtable = {
         NULL, burin_sni_handle_message, NULL, NULL, NULL, NULL
     };
@@ -1440,37 +1585,36 @@ static int burin_tray_try_connect_sni_dbus(void) {
     };
 
     if (!g_dbus_api.register_object_path(conn, "/StatusNotifierItem", &k_sni_vtable, NULL)) {
+        if (filter_added) {
+            if (g_dbus_api.remove_filter) g_dbus_api.remove_filter(conn, burin_sni_watcher_filter, NULL);
+            burin_sni_remove_watcher_matches(conn);
+        }
         g_dbus_api.connection_close(conn);
         g_dbus_api.connection_unref(conn);
         return -1;
     }
     if (!g_dbus_api.register_object_path(conn, "/MenuBar", &k_menu_vtable, NULL)) {
         (void)g_dbus_api.unregister_object_path(conn, "/StatusNotifierItem");
+        if (filter_added) {
+            if (g_dbus_api.remove_filter) g_dbus_api.remove_filter(conn, burin_sni_watcher_filter, NULL);
+            burin_sni_remove_watcher_matches(conn);
+        }
         g_dbus_api.connection_close(conn);
         g_dbus_api.connection_unref(conn);
         return -1;
     }
 
-    /* 4. Register this item with org.kde.StatusNotifierWatcher. */
-    if (burin_sni_register_with_watcher(conn, 1) != 0) {
+    /* 5. Register this item with that exact watcher owner. */
+    if (burin_sni_register_with_watcher(conn, owner_buf, 1) != 0) {
         (void)g_dbus_api.unregister_object_path(conn, "/MenuBar");
         (void)g_dbus_api.unregister_object_path(conn, "/StatusNotifierItem");
+        if (filter_added) {
+            if (g_dbus_api.remove_filter) g_dbus_api.remove_filter(conn, burin_sni_watcher_filter, NULL);
+            burin_sni_remove_watcher_matches(conn);
+        }
         g_dbus_api.connection_close(conn);
         g_dbus_api.connection_unref(conn);
         return -1;
-    }
-
-    /* 5. Subscribe to NameOwnerChanged so watcher restarts automatically re-register this item. */
-    int filter_added = 0;
-    if (g_dbus_api.bus_add_match && g_dbus_api.add_filter && g_dbus_api.message_is_signal) {
-        g_dbus_api.error_init(&err);
-        g_dbus_api.bus_add_match(conn, k_watcher_match_rule, &err);
-        if (!g_dbus_api.error_is_set(&err)) {
-            if (g_dbus_api.add_filter(conn, burin_sni_watcher_filter, NULL, NULL)) {
-                filter_added = 1;
-            }
-        }
-        g_dbus_api.error_free(&err);
     }
 
     g_linux_tray.dbus_conn = conn;
@@ -1478,6 +1622,10 @@ static int burin_tray_try_connect_sni_dbus(void) {
     g_linux_tray.menu_path_registered = 1;
     g_linux_tray.watcher_filter_added = filter_added;
     g_linux_tray.watcher_registered = 1;
+    g_linux_tray.host_registered = 1;
+    g_linux_tray.pending_reg_serial = 0U;
+    g_linux_tray.pending_host_serial = 0U;
+    burin_tray_copy_utf8(g_linux_tray.watcher_owner, sizeof(g_linux_tray.watcher_owner), owner_buf);
     g_linux_tray.backend = BURIN_LINUX_TRAY_SNI_DBUS;
     return 0;
 }
@@ -1574,12 +1722,17 @@ static int burin_tray_try_connect_xembed(void) {
     }
 
     if (!docked) {
+        g_x11_trap_error = 0;
+        BurinX11ErrorHandler cleanup_prev = g_x11_api.set_error_handler(burin_x11_error_trap);
         g_x11_api.destroy_window(dpy, win);
+        g_x11_api.sync(dpy, 0);
+        (void)g_x11_api.set_error_handler(cleanup_prev);
         g_x11_api.close_display(dpy);
         return -1;
     }
 
     g_linux_tray.x11_display = dpy;
+    g_linux_tray.x11_root = root;
     g_linux_tray.x11_window = win;
     g_linux_tray.x11_tray_atom = tray_atom;
     g_linux_tray.x11_xembed_atom = xembed_atom;
@@ -1655,10 +1808,22 @@ int burin_linux_status_item_set_menu(const BurinStatusMenuItem *items, size_t it
     }
 
     memset(g_linux_tray.menu, 0, sizeof(g_linux_tray.menu));
+    uint32_t next_synth_id = 0x40000000U;
     for (size_t i = 0; i < item_count; ++i) {
         uint32_t effective_id = items[i].id;
         if (items[i].is_separator && effective_id == 0U) {
-            effective_id = 0x40000000U + (uint32_t)i;
+            while (1) {
+                int collision = 0;
+                for (size_t j = 0; j < item_count; ++j) {
+                    if (items[j].id == next_synth_id) {
+                        collision = 1;
+                        break;
+                    }
+                }
+                if (!collision) break;
+                next_synth_id++;
+            }
+            effective_id = next_synth_id++;
         }
         g_linux_tray.menu[i].id = effective_id;
         burin_tray_copy_utf8(
@@ -1729,8 +1894,10 @@ int burin_linux_status_item_poll(int timeout_ms) {
             return BURIN_LINUX_ERR_BACKEND;
         }
         BurinX11Display *dpy = g_linux_tray.x11_display;
+        int xembed_lost = 0;
         g_linux_tray.in_dispatch++;
         while (!g_linux_tray.pending_destroy &&
+               !xembed_lost &&
                g_linux_tray.x11_display == dpy &&
                g_x11_api.pending(dpy) > 0)
         {
@@ -1747,9 +1914,20 @@ int burin_linux_status_item_poll(int timeout_ms) {
                     g_linux_tray.x11_h = (unsigned int)ev.xconfigure.height;
                     burin_x11_draw_tray_icon();
                 }
+            } else if (ev.type == BURIN_X11_REPARENT_NOTIFY) {
+                if (ev.xreparent.window == g_linux_tray.x11_window &&
+                    ev.xreparent.parent == g_linux_tray.x11_root)
+                {
+                    xembed_lost = 1;
+                }
             }
         }
         g_linux_tray.in_dispatch--;
+        if (xembed_lost) {
+            g_linux_tray.pending_destroy = 0;
+            burin_linux_status_item_destroy();
+            return BURIN_LINUX_ERR_BACKEND;
+        }
         if (g_linux_tray.pending_destroy) {
             g_linux_tray.pending_destroy = 0;
             burin_linux_status_item_destroy();
@@ -1761,10 +1939,16 @@ int burin_linux_status_item_poll(int timeout_ms) {
 }
 
 BurinLinuxTrayBackend burin_linux_status_item_backend(void) {
-    if (g_linux_tray.backend == BURIN_LINUX_TRAY_SNI_DBUS && !g_linux_tray.watcher_registered) {
+    if (g_linux_tray.backend == BURIN_LINUX_TRAY_SNI_DBUS &&
+        (!g_linux_tray.watcher_registered || !g_linux_tray.host_registered))
+    {
         return BURIN_LINUX_TRAY_NONE;
     }
     return g_linux_tray.backend;
+}
+
+int burin_linux_status_item_needs_poll(void) {
+    return (g_linux_tray.backend != BURIN_LINUX_TRAY_NONE) ? 1 : 0;
 }
 
 void burin_linux_status_item_destroy(void) {
@@ -1779,11 +1963,8 @@ void burin_linux_status_item_destroy(void) {
         if (g_linux_tray.watcher_filter_added && g_dbus_api.remove_filter) {
             g_dbus_api.remove_filter(g_linux_tray.dbus_conn, burin_sni_watcher_filter, NULL);
         }
-        if (g_linux_tray.watcher_filter_added && g_dbus_api.bus_remove_match) {
-            BurinDBusError err;
-            g_dbus_api.error_init(&err);
-            g_dbus_api.bus_remove_match(g_linux_tray.dbus_conn, k_watcher_match_rule, &err);
-            g_dbus_api.error_free(&err);
+        if (g_linux_tray.watcher_filter_added) {
+            burin_sni_remove_watcher_matches(g_linux_tray.dbus_conn);
         }
         if (g_linux_tray.menu_path_registered) {
             (void)g_dbus_api.unregister_object_path(g_linux_tray.dbus_conn, "/MenuBar");
@@ -1797,17 +1978,26 @@ void burin_linux_status_item_destroy(void) {
     }
     if (g_linux_tray.x11_display) {
         if (g_linux_tray.x11_window != BURIN_X11_NONE) {
+            g_x11_trap_error = 0;
+            BurinX11ErrorHandler cleanup_prev = g_x11_api.set_error_handler(burin_x11_error_trap);
             g_x11_api.destroy_window(g_linux_tray.x11_display, g_linux_tray.x11_window);
+            g_x11_api.sync(g_linux_tray.x11_display, 0);
+            (void)g_x11_api.set_error_handler(cleanup_prev);
             g_linux_tray.x11_window = BURIN_X11_NONE;
         }
         g_x11_api.flush(g_linux_tray.x11_display);
         g_x11_api.close_display(g_linux_tray.x11_display);
         g_linux_tray.x11_display = NULL;
+        g_linux_tray.x11_root = BURIN_X11_NONE;
     }
     g_linux_tray.sni_path_registered = 0;
     g_linux_tray.menu_path_registered = 0;
     g_linux_tray.watcher_filter_added = 0;
     g_linux_tray.watcher_registered = 0;
+    g_linux_tray.host_registered = 0;
+    g_linux_tray.pending_reg_serial = 0U;
+    g_linux_tray.pending_host_serial = 0U;
+    g_linux_tray.watcher_owner[0] = '\0';
     g_linux_tray.backend = BURIN_LINUX_TRAY_NONE;
     g_linux_tray.app_id[0] = '\0';
     g_linux_tray.tooltip[0] = '\0';
