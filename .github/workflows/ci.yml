@@ -27,6 +27,8 @@ jobs:
           version: 0.17.1
       - name: Run full audit suite
         run: zig build audit -j2 --summary all
+      - name: Run live D-Bus Linux tray test
+        run: zig build test-linux-tray-dbus
       - name: Run hostile consumer smoke tests (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build test --summary all
@@ -115,5 +117,5 @@ jobs:
             -Iinclude -Ihosts/ios hosts/ios/burin_ios.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
-          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -fsyntax-only \
+          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
             -Iinclude -Ihosts/macos hosts/macos/burin_macos.m

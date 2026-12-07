@@ -708,6 +708,74 @@ pub fn build(b: *std.Build) void {
         .root_module = linux_host_mod,
     });
 
+    // Separate-translation-unit Linux compile/archive check (-DBURIN_LINUX_SEPARATE_TUS).
+    const linux_sep_tu_mod = b.createModule(.{
+        .target = linux_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    linux_sep_tu_mod.addIncludePath(b.path("include"));
+    linux_sep_tu_mod.addIncludePath(b.path("hosts/linux"));
+    linux_sep_tu_mod.addCSourceFiles(.{
+        .files = &.{
+            "hosts/linux/burin_wayland.c",
+            "hosts/linux/burin_linux_tray.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-DBURIN_LINUX_SEPARATE_TUS", "-DBURIN_LINUX_HOST_NO_MAIN" },
+    });
+    const linux_sep_tu_check = b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-linux-sep-tu-audit",
+        .root_module = linux_sep_tu_mod,
+    });
+
+    // Linux tray contract & live D-Bus StatusNotifierItem/DBusMenu integration test/demo.
+    const linux_tray_test_mod = b.createModule(.{
+        .target = if (target.result.os.tag == .linux and !is_freestanding) target else linux_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    linux_tray_test_mod.addIncludePath(b.path("include"));
+    linux_tray_test_mod.addIncludePath(b.path("hosts/linux"));
+    linux_tray_test_mod.addCSourceFiles(.{
+        .files = &.{
+            "hosts/linux/burin_linux_tray.c",
+            "hosts/linux/burin_linux_tray_test.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const linux_tray_test_exe = b.addExecutable(.{
+        .name = "burin-linux-tray-test",
+        .root_module = linux_tray_test_mod,
+    });
+    const test_linux_tray_step = b.step(
+        "test-linux-tray",
+        "Run Linux desktop tray contract, watcher-less, and (when session bus is present) live D-Bus SNI tests",
+    );
+    const test_linux_tray_dbus_step = b.step(
+        "test-linux-tray-dbus",
+        "Run Linux desktop tray test under dbus-run-session with a live StatusNotifierWatcher peer",
+    );
+    const can_run_linux_tray = b.graph.host.result.os.tag == .linux and
+        target.result.os.tag == .linux and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch and
+        target.result.abi == b.graph.host.result.abi and
+        !is_freestanding;
+    const run_linux_tray_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
+        const run_t = b.addRunArtifact(linux_tray_test_exe);
+        test_linux_tray_step.dependOn(&run_t.step);
+
+        const run_dbus = b.addSystemCommand(&.{ "dbus-run-session", "--" });
+        run_dbus.addArtifactArg(linux_tray_test_exe);
+        run_dbus.addArg("--require-dbus");
+        test_linux_tray_dbus_step.dependOn(&run_dbus.step);
+        break :blk run_t;
+    } else blk: {
+        test_linux_tray_step.dependOn(&linux_tray_test_exe.step);
+        test_linux_tray_dbus_step.dependOn(&b.addFail("test-linux-tray-dbus requires a native Linux host matching the target architecture with dbus-run-session").step);
+        break :blk null;
+    };
+
     const win32_embed_mod = b.createModule(.{
         .target = win32_target,
         .optimize = optimize,
@@ -986,6 +1054,11 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&linux_host_check.step);
+    audit_step.dependOn(&linux_sep_tu_check.step);
+    audit_step.dependOn(&linux_tray_test_exe.step);
+    if (run_linux_tray_test) |rlt| {
+        audit_step.dependOn(&rlt.step);
+    }
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_glass_scroll_demo.step);
     audit_step.dependOn(&run_shard_burst_demo.step);

@@ -130,6 +130,8 @@ typedef struct wl_display *(*pfn_wl_display_connect)(const char *);
 typedef void (*pfn_wl_display_disconnect)(struct wl_display *);
 typedef int (*pfn_wl_display_roundtrip)(struct wl_display *);
 typedef int (*pfn_wl_display_dispatch)(struct wl_display *);
+typedef int (*pfn_wl_display_dispatch_pending)(struct wl_display *);
+typedef int (*pfn_wl_display_get_fd)(struct wl_display *);
 typedef int (*pfn_wl_display_flush)(struct wl_display *);
 typedef struct wl_proxy *(*pfn_wl_proxy_marshal_flags)(
     struct wl_proxy *,
@@ -150,6 +152,8 @@ typedef struct {
     pfn_wl_display_disconnect      display_disconnect;
     pfn_wl_display_roundtrip       display_roundtrip;
     pfn_wl_display_dispatch        display_dispatch;
+    pfn_wl_display_dispatch_pending display_dispatch_pending;
+    pfn_wl_display_get_fd          display_get_fd;
     pfn_wl_display_flush           display_flush;
     pfn_wl_proxy_marshal_flags     proxy_marshal_flags;
     pfn_wl_proxy_add_listener      proxy_add_listener;
@@ -182,8 +186,10 @@ static int ensure_wayland_api(void) {
     g_wl_api.display_connect     = (pfn_wl_display_connect)dlsym(lib, "wl_display_connect");
     g_wl_api.display_disconnect  = (pfn_wl_display_disconnect)dlsym(lib, "wl_display_disconnect");
     g_wl_api.display_roundtrip   = (pfn_wl_display_roundtrip)dlsym(lib, "wl_display_roundtrip");
-    g_wl_api.display_dispatch    = (pfn_wl_display_dispatch)dlsym(lib, "wl_display_dispatch");
-    g_wl_api.display_flush       = (pfn_wl_display_flush)dlsym(lib, "wl_display_flush");
+    g_wl_api.display_dispatch         = (pfn_wl_display_dispatch)dlsym(lib, "wl_display_dispatch");
+    g_wl_api.display_dispatch_pending = (pfn_wl_display_dispatch_pending)dlsym(lib, "wl_display_dispatch_pending");
+    g_wl_api.display_get_fd           = (pfn_wl_display_get_fd)dlsym(lib, "wl_display_get_fd");
+    g_wl_api.display_flush            = (pfn_wl_display_flush)dlsym(lib, "wl_display_flush");
     g_wl_api.proxy_marshal_flags = (pfn_wl_proxy_marshal_flags)dlsym(lib, "wl_proxy_marshal_flags");
     g_wl_api.proxy_add_listener  = (pfn_wl_proxy_add_listener)dlsym(lib, "wl_proxy_add_listener");
     g_wl_api.proxy_destroy       = (pfn_wl_proxy_destroy)dlsym(lib, "wl_proxy_destroy");
@@ -282,6 +288,7 @@ static int ensure_xkb_api(void) {
 typedef struct {
     int                       alive;
     int                       visible;
+    int                       light_dismissed;
     int                       is_focused;
     int                       dark_mode;
     int                       using_solid_fallback;
@@ -953,6 +960,7 @@ static void keyboard_leave(void *data, struct wl_keyboard *kb, uint32_t serial, 
         slot->is_focused = 0;
         if (slot->cfg.light_dismiss) {
             burin_linux_show_surface_window(slot->surface_id, 0);
+            slot->light_dismissed = 1;
         }
         burin_linux_apply_backdrop(
             slot->surface_id,
@@ -1697,6 +1705,7 @@ int burin_linux_show_surface_window(uint32_t surface_id, int show) {
     int next_vis = show ? 1 : 0;
     int prev_vis = slot->visible;
     slot->visible = next_vis;
+    slot->light_dismissed = 0;
     if (!slot->wl_surf) return BURIN_LINUX_OK;
 
     if (!next_vis) {
@@ -1744,20 +1753,9 @@ int burin_linux_destroy_surface_window(uint32_t surface_id) {
     return BURIN_LINUX_OK;
 }
 
-/* StatusNotifierItem requires an active D-Bus org.kde.StatusNotifierWatcher bridge;
- * returns BURIN_LINUX_ERR_UNSUPPORTED (-3) when not connected to a StatusNotifier bus. */
-int burin_linux_status_item_init(const char *app_id_utf8, const char *tooltip_utf8) {
-    (void)tooltip_utf8;
-    if (!app_id_utf8 || app_id_utf8[0] == '\0') return BURIN_LINUX_ERR_INVALID_ARG;
-    return BURIN_LINUX_ERR_UNSUPPORTED;
-}
-
-int burin_linux_status_item_set_menu(const BurinStatusMenuItem *items, size_t item_count) {
-    if (item_count > 0 && !items) return -2;
-    return BURIN_LINUX_ERR_UNSUPPORTED;
-}
-
-void burin_linux_status_item_destroy(void) {}
+#ifndef BURIN_LINUX_SEPARATE_TUS
+#include "burin_linux_tray.c"
+#endif
 
 int burin_linux_register_hotkey(int32_t id, uint32_t modifiers, uint32_t keysym) {
     for (size_t i = 0; i < 16; ++i) {
@@ -1971,6 +1969,20 @@ static void teardown_wayland_runtime(void) {
     memset(&g_wl, 0, sizeof(g_wl));
 }
 
+static void clear_host_run_callbacks(void) {
+    burin_linux_status_item_set_callback(NULL, NULL);
+    memset(&g_callbacks, 0, sizeof(g_callbacks));
+    g_user_data = NULL;
+}
+
+static void restore_hidden_surfaces_on_tray_loss(void) {
+    for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
+        if (g_surfaces[i].alive && !g_surfaces[i].visible && !g_surfaces[i].light_dismissed) {
+            (void)burin_linux_show_surface_window(g_surfaces[i].surface_id, 1);
+        }
+    }
+}
+
 int burin_linux_host_run(
     const BurinDesktopSurfaceConfig *cfg,
     const BurinDesktopHostCallbacks *cb
@@ -1981,6 +1993,7 @@ int burin_linux_host_run(
         memset(&g_callbacks, 0, sizeof(g_callbacks));
     }
     g_user_data = cfg ? cfg->user_data : NULL;
+    burin_linux_status_item_set_callback(g_callbacks.on_status_command, g_user_data);
 
     BurinDesktopSurfaceConfig default_cfg;
     memset(&default_cfg, 0, sizeof(default_cfg));
@@ -1995,20 +2008,17 @@ int burin_linux_host_run(
     uint32_t h = active->height ? active->height : 540U;
 
     if (w > BURIN_LINUX_MAX_FB_DIM || h > BURIN_LINUX_MAX_FB_DIM) {
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_INVALID_ARG;
     }
 
     size_t pixel_count = (size_t)w * (size_t)h;
     if (w != 0 && pixel_count / (size_t)w != (size_t)h) {
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_INVALID_ARG;
     }
     if (pixel_count > SIZE_MAX / 4U) {
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_INVALID_ARG;
     }
 
@@ -2016,8 +2026,7 @@ int burin_linux_host_run(
     if (!find_surface(1U)) {
         int crc = burin_linux_create_surface_window(1U, active);
         if (crc != BURIN_LINUX_OK) {
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return crc;
         }
         created_primary = 1;
@@ -2049,8 +2058,7 @@ int burin_linux_host_run(
             if (g_wl_api.display_roundtrip(g_wl.display) < 0) {
                 teardown_wayland_runtime();
                 if (created_primary) burin_linux_destroy_surface_window(1U);
-                memset(&g_callbacks, 0, sizeof(g_callbacks));
-                g_user_data = NULL;
+                clear_host_run_callbacks();
                 return BURIN_LINUX_ERR_BACKEND;
             }
         }
@@ -2073,8 +2081,7 @@ int burin_linux_host_run(
         if (!g_wl.compositor || !g_wl.shm) {
             teardown_wayland_runtime();
             if (created_primary) burin_linux_destroy_surface_window(1U);
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return BURIN_LINUX_ERR_BACKEND;
         }
 
@@ -2083,8 +2090,7 @@ int burin_linux_host_run(
                 if (bind_slot_to_wayland(&g_surfaces[i]) != 0) {
                     teardown_wayland_runtime();
                     if (created_primary) burin_linux_destroy_surface_window(1U);
-                    memset(&g_callbacks, 0, sizeof(g_callbacks));
-                    g_user_data = NULL;
+                    clear_host_run_callbacks();
                     return BURIN_LINUX_ERR_BACKEND;
                 }
             }
@@ -2092,8 +2098,7 @@ int burin_linux_host_run(
         if (g_wl_api.display_roundtrip(g_wl.display) < 0) {
             teardown_wayland_runtime();
             if (created_primary) burin_linux_destroy_surface_window(1U);
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return BURIN_LINUX_ERR_BACKEND;
         }
 
@@ -2106,16 +2111,57 @@ int burin_linux_host_run(
             }
             teardown_wayland_runtime();
             if (created_primary) burin_linux_destroy_surface_window(1U);
-            memset(&g_callbacks, 0, sizeof(g_callbacks));
-            g_user_data = NULL;
+            clear_host_run_callbacks();
             return rc;
         }
 
         int loop_rc = redraw_dirty_wayland_surfaces();
+        BurinLinuxTrayBackend prev_tray_backend = burin_linux_status_item_backend();
         while (loop_rc == BURIN_LINUX_OK && g_wl.running && any_surface_alive()) {
-            if (g_wl_api.display_dispatch(g_wl.display) < 0) {
-                loop_rc = BURIN_LINUX_ERR_BACKEND;
-                break;
+            if (burin_linux_status_item_needs_poll() &&
+                g_wl_api.display_get_fd && g_wl_api.display_dispatch_pending)
+            {
+                int pr1 = burin_linux_status_item_poll(0);
+                BurinLinuxTrayBackend cur_tray_backend = burin_linux_status_item_backend();
+                if (pr1 == BURIN_LINUX_ERR_BACKEND ||
+                    (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
+                {
+                    restore_hidden_surfaces_on_tray_loss();
+                }
+                prev_tray_backend = cur_tray_backend;
+                if (g_wl_api.display_flush) (void)g_wl_api.display_flush(g_wl.display);
+                struct pollfd pfd;
+                pfd.fd = g_wl_api.display_get_fd(g_wl.display);
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int prc = poll(&pfd, 1, 25);
+                if (prc > 0 && (pfd.revents & POLLIN)) {
+                    if (g_wl_api.display_dispatch(g_wl.display) < 0) {
+                        loop_rc = BURIN_LINUX_ERR_BACKEND;
+                        break;
+                    }
+                } else if (prc < 0 && errno != EINTR) {
+                    loop_rc = BURIN_LINUX_ERR_BACKEND;
+                    break;
+                } else {
+                    if (g_wl_api.display_dispatch_pending(g_wl.display) < 0) {
+                        loop_rc = BURIN_LINUX_ERR_BACKEND;
+                        break;
+                    }
+                }
+                int pr2 = burin_linux_status_item_poll(0);
+                cur_tray_backend = burin_linux_status_item_backend();
+                if (pr2 == BURIN_LINUX_ERR_BACKEND ||
+                    (prev_tray_backend != BURIN_LINUX_TRAY_NONE && cur_tray_backend == BURIN_LINUX_TRAY_NONE))
+                {
+                    restore_hidden_surfaces_on_tray_loss();
+                }
+                prev_tray_backend = cur_tray_backend;
+            } else {
+                if (g_wl_api.display_dispatch(g_wl.display) < 0) {
+                    loop_rc = BURIN_LINUX_ERR_BACKEND;
+                    break;
+                }
             }
             if (g_callbacks.on_frame) {
                 mark_all_surfaces_dirty();
@@ -2126,10 +2172,10 @@ int burin_linux_host_run(
             }
         }
 
+        burin_linux_status_item_destroy();
         teardown_wayland_runtime();
         if (created_primary) burin_linux_destroy_surface_window(1U);
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return loop_rc;
     }
 
@@ -2137,8 +2183,7 @@ int burin_linux_host_run(
     uint8_t *bgra = (uint8_t *)calloc(pixel_count, 4U);
     if (!bgra) {
         if (created_primary) burin_linux_destroy_surface_window(1U);
-        memset(&g_callbacks, 0, sizeof(g_callbacks));
-        g_user_data = NULL;
+        clear_host_run_callbacks();
         return BURIN_LINUX_ERR_CAPACITY;
     }
 
@@ -2147,8 +2192,7 @@ int burin_linux_host_run(
 
     free(bgra);
     if (created_primary) burin_linux_destroy_surface_window(1U);
-    memset(&g_callbacks, 0, sizeof(g_callbacks));
-    g_user_data = NULL;
+    clear_host_run_callbacks();
     return rc;
 }
 
