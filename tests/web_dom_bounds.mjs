@@ -810,6 +810,46 @@ function run() {
   assert.equal(budgetHost.assets.has("oversized_meta.glb"), false);
   assert.equal(budgetHost.totalAssetBytes, bytesBeforeReject);
 
+  // Per-asset glbLimits cannot bypass host glbLimits via undefined, non-positive, or larger values,
+  // and invalid nested maxVertices overrides cannot discard an explicit spec.maxVertices cap.
+  const strictGlbHost = new dom.BurinSurfaceAssetLeaseHost({
+    glbLimits: { maxNodes: 4, maxVertices: 10 },
+  });
+  assert.throws(
+    () => strictGlbHost.registerAsset("undef_override.glb", {
+      bytes: manyNodesGlb,
+      mimeType: "model/gltf-binary",
+      glbLimits: { maxNodes: undefined },
+    }),
+    /ERR_GLB_METADATA_LIMIT_EXCEEDED/,
+  );
+  assert.throws(
+    () => strictGlbHost.registerAsset("widen_override.glb", {
+      bytes: manyNodesGlb,
+      mimeType: "model/gltf-binary",
+      glbLimits: { maxNodes: 999 },
+    }),
+    /ERR_GLB_METADATA_LIMIT_EXCEEDED/,
+  );
+  const twoVertGlb = dom.buildGlbContainer({
+    asset: { version: "2.0" },
+    buffers: [{ byteLength: 24 }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 24 }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 2, type: "VEC3" }],
+  }, new Uint8Array(24));
+  for (const badMaxVert of [undefined, 0, -1, 100]) {
+    assert.throws(
+      () => strictGlbHost.registerAsset("vert_cap.glb", {
+        bytes: twoVertGlb,
+        mimeType: "model/gltf-binary",
+        maxVertices: 1,
+        glbLimits: { maxVertices: badMaxVert },
+      }),
+      /ERR_GLB_ACCESSOR_COUNT_EXCEEDED/,
+    );
+  }
+  strictGlbHost.destroy();
+
   const bp1 = makeTestPort();
   const bp2 = makeTestPort();
   budgetHost.attachSurface("b-surf-1", { target: bp1, allowedAssets: ["chunk100.bin", "oneshot150.bin"], usesWebGL2: false });
