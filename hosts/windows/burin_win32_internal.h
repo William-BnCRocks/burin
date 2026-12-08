@@ -36,6 +36,7 @@ typedef void              *HMODULE;
 typedef void              *HANDLE;
 typedef void              *HMONITOR;
 typedef void              *HCURSOR;
+typedef void              *HBITMAP;
 typedef void              *HMENU;
 typedef void              *HIMC;
 typedef uint16_t           ATOM;
@@ -309,6 +310,18 @@ typedef struct BurinWin32SurfaceSlot {
     int                     dark_mode;
     int                     light_dismiss;
     int                     borderless;
+    int                     layered_alpha;
+    int                     demand_driven_timer;
+    int                     topmost;
+    int                     is_visible;
+    int                     is_dirty;
+    int                     is_animating;
+    int                     timer_armed;
+    uint32_t                timer_interval_ms;
+    HBITMAP                 layered_dib;
+    void                   *layered_dib_bits;
+    uint32_t                layered_dib_w;
+    uint32_t                layered_dib_h;
     BurinWin32SurfaceAnchor anchor;
     uint32_t                anchor_inset_px;
     uint32_t                solid_tint_abgr;
@@ -382,7 +395,7 @@ typedef enum BurinUiaNavigateDirection {
     BURIN_UIA_NAV_NEXT_SIBLING     = 1,
     BURIN_UIA_NAV_PREVIOUS_SIBLING = 2,
     BURIN_UIA_NAV_FIRST_CHILD      = 3,
-    BURIN_UIA_NAV_LAST_CHILD      = 4
+    BURIN_UIA_NAV_LAST_CHILD       = 4
 } BurinUiaNavigateDirection;
 
 typedef struct BurinUiaRect {
@@ -549,9 +562,15 @@ BURIN_WIN32_INTERNAL_DECL void burin_decode_surface_options(
     int                            *out_light_dismiss,
     int                            *out_borderless,
     BurinWin32SurfaceAnchor        *out_anchor,
-    uint32_t                       *out_inset_px
+    uint32_t                       *out_inset_px,
+    int                            *out_layered_alpha,
+    int                            *out_demand_driven_timer,
+    int                            *out_topmost
 );
 BURIN_WIN32_INTERNAL_DECL void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags);
+BURIN_WIN32_INTERNAL_DECL void burin_win32_sync_surface_timer(BurinWin32SurfaceSlot *slot);
+BURIN_WIN32_INTERNAL_DECL void burin_win32_release_layered_dib(BurinWin32SurfaceSlot *slot);
+BURIN_WIN32_INTERNAL_DECL int  burin_win32_present_layered_surface(BurinWin32SurfaceSlot *slot);
 BURIN_WIN32_INTERNAL_DECL void burin_show_tray_context_menu(HWND hwnd);
 #endif
 

@@ -2,6 +2,7 @@
  * (compiled with BURIN_TRAY_HEADLESS), and libburin Zig C-ABI tray placement & ActionSurface exports. */
 
 #include <stdio.h>
+#include <string.h>
 #include "burin_win32.h"
 
 static int verify_tray_placement_c_api(void) {
@@ -81,6 +82,107 @@ static int verify_tray_placement_c_api(void) {
     return 1;
 }
 
+
+static int verify_layered_demand_driven_policy(void) {
+    /* 1. Present mode selection */
+    if (burin_win32_surface_present_mode_inline(0) != BURIN_PRESENT_GDI_STRETCHDIB ||
+        burin_win32_surface_present_mode_inline(1) != BURIN_PRESENT_LAYERED_ALPHA)
+    {
+        fprintf(stderr, "layered present mode selection mismatch\n");
+        return 0;
+    }
+
+    /* 2. Legacy always-on timer vs demand-driven timer gating */
+    BurinWin32SurfacePolicyState st;
+    memset(&st, 0, sizeof(st));
+    if (!burin_win32_surface_should_arm_timer_inline(&st)) {
+        fprintf(stderr, "legacy non-demand-driven surface must arm timer\n");
+        return 0;
+    }
+
+    st.demand_driven_timer = 1;
+    st.layered_alpha = 1;
+    if (burin_win32_surface_should_arm_timer_inline(&st) != 0) {
+        fprintf(stderr, "hidden clean demand-driven surface must not arm timer\n");
+        return 0;
+    }
+    st.dirty = 1;
+    if (burin_win32_surface_should_arm_timer_inline(&st) != 0) {
+        fprintf(stderr, "hidden dirty demand-driven surface must not arm timer\n");
+        return 0;
+    }
+    st.visible = 1;
+    if (burin_win32_surface_should_arm_timer_inline(&st) != 1) {
+        fprintf(stderr, "visible dirty demand-driven surface must arm timer\n");
+        return 0;
+    }
+    st.dirty = 0;
+    if (burin_win32_surface_should_arm_timer_inline(&st) != 0) {
+        fprintf(stderr, "visible clean non-animating demand-driven surface must disarm timer\n");
+        return 0;
+    }
+    st.animating = 1;
+    if (burin_win32_surface_should_arm_timer_inline(&st) != 1) {
+        fprintf(stderr, "visible animating demand-driven surface must arm timer\n");
+        return 0;
+    }
+    st.visible = 0;
+    if (burin_win32_surface_should_arm_timer_inline(&st) != 0) {
+        fprintf(stderr, "hidden animating demand-driven surface must disarm timer\n");
+        return 0;
+    }
+
+    /* 3. Z-band resolution with visibility gating (hidden windows skip z-order changes) */
+    int want_topmost = 0;
+    int include_zorder = 0;
+    burin_win32_surface_resolve_zband_inline(1, 0, 0, &want_topmost, &include_zorder);
+    if (want_topmost != 1 || include_zorder != 0) {
+        fprintf(stderr, "hidden tray popup must not include z-order change\n");
+        return 0;
+    }
+    burin_win32_surface_resolve_zband_inline(0, 1, 1, &want_topmost, &include_zorder);
+    if (want_topmost != 1 || include_zorder != 1) {
+        fprintf(stderr, "visible explicit topmost surface must resolve HWND_TOPMOST\n");
+        return 0;
+    }
+    burin_win32_surface_resolve_zband_inline(0, 0, 1, &want_topmost, &include_zorder);
+    if (want_topmost != 0 || include_zorder != 1) {
+        fprintf(stderr, "visible non-topmost surface must resolve HWND_NOTOPMOST\n");
+        return 0;
+    }
+
+    /* 4. Size-versioned BurinWin32SurfaceOptions layout monotonicity */
+    if (sizeof(BurinWin32SurfaceOptions) < offsetof(BurinWin32SurfaceOptions, topmost) + sizeof(int)) {
+        fprintf(stderr, "BurinWin32SurfaceOptions size regression\n");
+        return 0;
+    }
+
+    /* 5. Seeded adversarial state-transition loop asserting timer-armed invariant */
+    uint32_t rng = 0x5EED1234U;
+    memset(&st, 0, sizeof(st));
+    st.demand_driven_timer = 1;
+    for (int step = 0; step < 200; ++step) {
+        rng = rng * 1664525U + 1013904223U;
+        switch ((rng >> 24) % 6U) {
+            case 0: st.visible = 1; st.dirty = 1; break;
+            case 1: st.visible = 0; break;
+            case 2: st.dirty = 1; break;
+            case 3: st.dirty = 0; break;
+            case 4: st.animating = 1; break;
+            case 5: st.animating = 0; break;
+            default: break;
+        }
+        int want = burin_win32_surface_should_arm_timer_inline(&st);
+        st.timer_armed = want;
+        int expected = (st.visible && (st.dirty || st.animating)) ? 1 : 0;
+        if (st.timer_armed != expected) {
+            fprintf(stderr, "demand-driven timer invariant violated at step %d\n", step);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(void) {
     if (!burin_win32_action_surface_run_self_test()) {
         fprintf(stderr, "FAIL: burin_win32_action_surface_run_self_test()\n");
@@ -93,6 +195,10 @@ int main(void) {
     if (!verify_tray_placement_c_api()) {
         fprintf(stderr, "FAIL: verify_tray_placement_c_api()\n");
         return 3;
+    }
+    if (!verify_layered_demand_driven_policy()) {
+        fprintf(stderr, "FAIL: verify_layered_demand_driven_policy()\n");
+        return 4;
     }
     return 0;
 }
