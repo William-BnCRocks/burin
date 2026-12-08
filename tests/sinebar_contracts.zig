@@ -1,0 +1,218 @@
+const std = @import("std");
+const burin = @import("burin");
+const sinebar = @import("sinebar");
+
+const protocol = burin.protocol;
+const instance = burin.instance;
+const etch = burin.etch;
+const etch_v2 = burin.etch_v2;
+const transport = burin.transport;
+
+const ProtocolContractDriver = struct {
+    pub const Instance = struct {
+        seq: u32 = 1,
+        hash_acc: u64 = 0x9e37_79b9_7f4a_7c15,
+    };
+
+    pub const Snapshot = struct {
+        seq: u32,
+        hash_acc: u64,
+    };
+
+    pub fn init(_: std.mem.Allocator) Instance {
+        return .{};
+    }
+
+    pub fn step(self: *Instance, step_index: usize) void {
+        var cmd: protocol.Command = .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = self.seq },
+            .payload = .{ .create_surface = .{
+                .surface_id = @as(u32, @intCast((step_index % 4) + 1)),
+                .root_node_id = @as(u32, @intCast(10 + step_index)),
+                .bounds = .{ 0, 0, 320, 200 },
+            } },
+        };
+        cmd.finalize();
+        const bytes = cmd.toBytes();
+        const decoded = protocol.Command.fromBytes(&bytes) catch unreachable;
+        self.hash_acc = std.hash.Wyhash.hash(self.hash_acc, std.mem.asBytes(&decoded.header.checksum));
+        self.seq +%= 1;
+    }
+
+    pub fn snapshot(self: *const Instance) Snapshot {
+        return .{ .seq = self.seq, .hash_acc = self.hash_acc };
+    }
+};
+
+const EtchSurfaceContractSpec = struct {
+    pub const sinebar_contract = .{
+        .pure_freestanding = true,
+        .zero_alloc_step = true,
+        .deterministic_replay = true,
+    };
+};
+
+const EtchSurfaceDriver = struct {
+    pub const Instance = struct {
+        allocator: std.mem.Allocator,
+        comp: *etch.EtchCompositor,
+        hub: *transport.EtchHub,
+        cid: u32,
+        seq: u32 = 1,
+    };
+
+    pub const Snapshot = struct {
+        state_hash: u64,
+        history_len: u32,
+        owner_s1: u32,
+        owner_s2: u32,
+    };
+
+    pub fn init(allocator: std.mem.Allocator) !Instance {
+        const comp = try allocator.create(etch.EtchCompositor);
+        errdefer allocator.destroy(comp);
+        comp.initInPlace(800, 600);
+
+        const hub = try allocator.create(transport.EtchHub);
+        errdefer allocator.destroy(hub);
+        hub.* = transport.EtchHub.init(comp);
+
+        const cid = try hub.connect();
+        return .{
+            .allocator = allocator,
+            .comp = comp,
+            .hub = hub,
+            .cid = cid,
+        };
+    }
+
+    pub fn deinit(self: *Instance) void {
+        self.allocator.destroy(self.hub);
+        self.allocator.destroy(self.comp);
+    }
+
+    pub fn step(self: *Instance, step_index: usize) void {
+        const sid: u32 = @as(u32, @intCast((step_index % 2) + 1));
+        var cmd: protocol.Command = if ((step_index % 3) != 2) .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = self.seq },
+            .payload = .{ .create_surface = .{
+                .surface_id = sid,
+                .root_node_id = 100 + sid * 10,
+                .bounds = .{ 0, 0, 320, 200 },
+            } },
+        } else .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.destroy_surface), .seq = self.seq },
+            .payload = .{ .destroy_surface = .{ .surface_id = sid } },
+        };
+        self.seq +%= 1;
+        cmd.finalize();
+        const bytes = cmd.toBytes();
+        _ = self.hub.feedClientBytes(self.cid, &bytes) catch {};
+        var drain: [512]u8 = undefined;
+        _ = self.hub.drainClientBytes(self.cid, &drain);
+    }
+
+    pub fn snapshot(self: *const Instance) Snapshot {
+        return .{
+            .state_hash = self.comp.stateHash64(),
+            .history_len = self.comp.history_len,
+            .owner_s1 = self.hub.ownerOfSurface(1),
+            .owner_s2 = self.hub.ownerOfSurface(2),
+        };
+    }
+};
+
+const DualTrackDriver = struct {
+    pub const Instance = struct {
+        surface: etch_v2.DualTrackSurface,
+        base_incarnation: u64,
+    };
+
+    pub const Snapshot = struct {
+        incarnation_delta: u64,
+        frame_id: u64,
+        has_retained_snapshot: bool,
+        snapshot_write_cursor: usize,
+    };
+
+    pub fn init(_: std.mem.Allocator) Instance {
+        const surf = etch_v2.DualTrackSurface.init(1, etch_v2.ActionCapabilities.uiButton(), .media_frame);
+        return .{
+            .surface = surf,
+            .base_incarnation = surf.frame.surface_incarnation,
+        };
+    }
+
+    pub fn step(self: *Instance, step_index: usize) void {
+        const btn = [_]etch_v2.SemanticNode{
+            etch_v2.SemanticNode.init(101, "Action", etch_v2.ActionCapabilities.uiButton(), true, .{ 10, 20, 120, 32 }),
+        };
+        if ((step_index % 4) == 0) {
+            self.surface.publishSemantic(&btn);
+        } else if ((step_index % 4) == 3) {
+            self.surface = etch_v2.DualTrackSurface.init(1, etch_v2.ActionCapabilities.uiButton(), .media_frame);
+        } else {
+            _ = self.surface.presentFrame(640, 360, 0xABCD, (step_index % 2) == 1);
+        }
+    }
+
+    pub fn snapshot(self: *const Instance) Snapshot {
+        return .{
+            .incarnation_delta = self.surface.frame.surface_incarnation -| self.base_incarnation,
+            .frame_id = self.surface.frame.presentation_frame_id,
+            .has_retained_snapshot = self.surface.has_retained_snapshot,
+            .snapshot_write_cursor = self.surface.snapshot_write_cursor,
+        };
+    }
+};
+
+test "sinebar.contract: wire layouts, bounded types, and executable module contracts" {
+    const gpa = std.testing.allocator;
+
+    // 1. Comptime wire-layout, bounded-size, and canonical-state contract assertions.
+    //    `@setEvalBranchQuota` accommodates the 16-variant `protocol.Command` extern union
+    //    until Sinebar raises its internal comptime worklist quota.
+    comptime {
+        @setEvalBranchQuota(20_000);
+        sinebar.contract.assertWireLayout(protocol.Command);
+        sinebar.contract.assertWireLayout(protocol.Response);
+        sinebar.contract.assertWireLayout(instance.Instance);
+        sinebar.contract.assertWireLayout(etch_v2.FrameIdentity);
+        sinebar.contract.assertWireLayout(etch_v2.MultiplexHeader);
+        sinebar.contract.assertBoundedType(protocol.Command, 128);
+        sinebar.contract.assertBoundedType(protocol.Response, 128);
+        sinebar.contract.assertBoundedType(instance.Instance, 128);
+        sinebar.contract.assertCanonicalState(ProtocolContractDriver.Snapshot);
+        sinebar.contract.assertCanonicalState(EtchSurfaceDriver.Snapshot);
+        sinebar.contract.assertCanonicalState(DualTrackDriver.Snapshot);
+    }
+
+    // 2. Executable module contract verification (`freestanding_verified = true` is backed
+    //    by `tests/freestanding_purity.zig` on `x86_64-freestanding-none` in `audit-boundaries`).
+    const proto_report = try sinebar.contract.verifyContract(protocol, ProtocolContractDriver, gpa, .{
+        .freestanding_verified = true,
+        .default_steps = 16,
+    });
+    try std.testing.expect(proto_report.freestanding_checked);
+    try std.testing.expect(proto_report.zero_alloc_step_checked);
+    try std.testing.expect(proto_report.deterministic_replay_checked);
+    try std.testing.expect(proto_report.replay_hash != null);
+
+    const etch_report = try sinebar.contract.verifyContract(EtchSurfaceContractSpec, EtchSurfaceDriver, gpa, .{
+        .freestanding_verified = true,
+        .default_steps = 16,
+    });
+    try std.testing.expect(etch_report.freestanding_checked);
+    try std.testing.expect(etch_report.zero_alloc_step_checked);
+    try std.testing.expect(etch_report.deterministic_replay_checked);
+    try std.testing.expect(etch_report.replay_hash != null);
+
+    const v2_report = try sinebar.contract.verifyContract(EtchSurfaceContractSpec, DualTrackDriver, gpa, .{
+        .freestanding_verified = true,
+        .default_steps = 16,
+    });
+    try std.testing.expect(v2_report.freestanding_checked);
+    try std.testing.expect(v2_report.zero_alloc_step_checked);
+    try std.testing.expect(v2_report.deterministic_replay_checked);
+    try std.testing.expect(v2_report.replay_hash != null);
+}
