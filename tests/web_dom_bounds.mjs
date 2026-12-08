@@ -722,7 +722,187 @@ function run() {
   host10.destroy();
   host11.destroy();
 
-  console.log("web_dom_bounds: PASS (resource bounds + pre-flight DOM tree mutation validation + recovery)");
+  // 15. GLB metadata complexity limits (JSON chunk size, chunk count, depth, node count, entity counts)
+  //     and host isolation on rejected GLBs.
+  assert.ok(dom.DEFAULT_GLB_LIMITS.maxJsonBytes > 0, "DEFAULT_GLB_LIMITS must be exported");
+  const bigJsonGlb = dom.buildGlbContainer({ asset: { version: "2.0" }, extras: { pad: "x".repeat(512) } });
+  assert.throws(
+    () => dom.parseGlbContainer(bigJsonGlb, { maxJsonBytes: 128 }),
+    /ERR_GLB_JSON_TOO_LARGE/,
+    "Oversized GLB JSON chunk must be rejected before decoding",
+  );
+
+  const baseSmallGlb = dom.buildGlbContainer({ asset: { version: "2.0" } });
+  const extraChunks = 5;
+  const manyChunkBuf = new Uint8Array(baseSmallGlb.byteLength + extraChunks * 8);
+  manyChunkBuf.set(baseSmallGlb, 0);
+  const mcDv = new DataView(manyChunkBuf.buffer);
+  mcDv.setUint32(8, manyChunkBuf.byteLength, true);
+  let mcOff = baseSmallGlb.byteLength;
+  for (let i = 0; i < extraChunks; i++) {
+    mcDv.setUint32(mcOff, 0, true);
+    mcDv.setUint32(mcOff + 4, 0x58545845, true);
+    mcOff += 8;
+  }
+  assert.throws(
+    () => dom.parseGlbContainer(manyChunkBuf, { maxChunks: 4 }),
+    /ERR_GLB_CHUNK_LIMIT_EXCEEDED/,
+    "GLB exceeding maxChunks must be rejected",
+  );
+
+  let deepObj = { leaf: 1 };
+  for (let d = 0; d < 12; d++) deepObj = { next: deepObj };
+  const deepGlb = dom.buildGlbContainer({ asset: { version: "2.0" }, extras: deepObj });
+  assert.throws(
+    () => dom.parseGlbContainer(deepGlb, { maxJsonDepth: 8 }),
+    /ERR_GLB_METADATA_DEPTH_EXCEEDED/,
+    "Deeply nested GLB metadata must be rejected",
+  );
+
+  const wideGlb = dom.buildGlbContainer({
+    asset: { version: "2.0" },
+    extras: { items: Array.from({ length: 120 }, (_, i) => i) },
+  });
+  assert.throws(
+    () => dom.parseGlbContainer(wideGlb, { maxJsonNodes: 64 }),
+    /ERR_GLB_METADATA_COMPLEXITY_EXCEEDED/,
+    "GLB exceeding maxJsonNodes must be rejected",
+  );
+
+  const manyNodesGlb = dom.buildGlbContainer({
+    asset: { version: "2.0" },
+    nodes: Array.from({ length: 10 }, () => ({})),
+  });
+  assert.throws(
+    () => dom.parseGlbContainer(manyNodesGlb, { maxNodes: 4 }),
+    /ERR_GLB_METADATA_LIMIT_EXCEEDED/,
+    "GLB exceeding maxNodes must be rejected",
+  );
+  const okNodes = dom.parseGlbContainer(manyNodesGlb, { maxNodes: 16 });
+  assert.equal(okNodes.summary.nodeCount, 10);
+
+  // 16. Sandboxed asset delivery budgets: per-surface, aggregate, teardown release, oneShot preservation,
+  //     GLB host isolation, and transient postMessage rollback.
+  const makeTestPort = () => ({
+    sent: [],
+    postMessage(msg, transfer) {
+      this.sent.push({ msg, transfer });
+    },
+  });
+  const budgetHost = new dom.BurinSurfaceAssetLeaseHost({
+    maxDeliveredBytesPerSurface: 250,
+    maxTotalDeliveredBytes: 350,
+    maxAssetDeliveriesPerSurface: 3,
+    maxTotalAssetDeliveries: 4,
+  });
+  budgetHost.registerAsset("chunk100.bin", { bytes: new Uint8Array(100).fill(7) });
+  budgetHost.registerAsset("oneshot150.bin", { bytes: new Uint8Array(150).fill(9), oneShot: true });
+
+  const bytesBeforeReject = budgetHost.totalAssetBytes;
+  assert.throws(
+    () => budgetHost.registerAsset("oversized_meta.glb", {
+      bytes: manyNodesGlb,
+      mimeType: "model/gltf-binary",
+      glbLimits: { maxNodes: 4 },
+    }),
+    /ERR_GLB_METADATA_LIMIT_EXCEEDED/,
+  );
+  assert.equal(budgetHost.assets.has("oversized_meta.glb"), false);
+  assert.equal(budgetHost.totalAssetBytes, bytesBeforeReject);
+
+  // Per-asset glbLimits cannot bypass host glbLimits via undefined, non-positive, or larger values,
+  // and invalid nested maxVertices overrides cannot discard an explicit spec.maxVertices cap.
+  const strictGlbHost = new dom.BurinSurfaceAssetLeaseHost({
+    glbLimits: { maxNodes: 4, maxVertices: 10 },
+  });
+  assert.throws(
+    () => strictGlbHost.registerAsset("undef_override.glb", {
+      bytes: manyNodesGlb,
+      mimeType: "model/gltf-binary",
+      glbLimits: { maxNodes: undefined },
+    }),
+    /ERR_GLB_METADATA_LIMIT_EXCEEDED/,
+  );
+  assert.throws(
+    () => strictGlbHost.registerAsset("widen_override.glb", {
+      bytes: manyNodesGlb,
+      mimeType: "model/gltf-binary",
+      glbLimits: { maxNodes: 999 },
+    }),
+    /ERR_GLB_METADATA_LIMIT_EXCEEDED/,
+  );
+  const twoVertGlb = dom.buildGlbContainer({
+    asset: { version: "2.0" },
+    buffers: [{ byteLength: 24 }],
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 24 }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 2, type: "VEC3" }],
+  }, new Uint8Array(24));
+  for (const badMaxVert of [undefined, 0, -1, 100]) {
+    assert.throws(
+      () => strictGlbHost.registerAsset("vert_cap.glb", {
+        bytes: twoVertGlb,
+        mimeType: "model/gltf-binary",
+        maxVertices: 1,
+        glbLimits: { maxVertices: badMaxVert },
+      }),
+      /ERR_GLB_ACCESSOR_COUNT_EXCEEDED/,
+    );
+  }
+  strictGlbHost.destroy();
+
+  const bp1 = makeTestPort();
+  const bp2 = makeTestPort();
+  budgetHost.attachSurface("b-surf-1", { target: bp1, allowedAssets: ["chunk100.bin", "oneshot150.bin"], usesWebGL2: false });
+  budgetHost.attachSurface("b-surf-2", { target: bp2, allowedAssets: ["chunk100.bin", "oneshot150.bin"], usesWebGL2: false });
+
+  assert.equal(budgetHost.handleSurfaceMessage("b-surf-1", { type: "surface:asset_req", reqId: "B1", assetId: "chunk100.bin" }).ok, true);
+  assert.equal(budgetHost.handleSurfaceMessage("b-surf-1", { type: "surface:asset_req", reqId: "B2", assetId: "chunk100.bin" }).ok, true);
+  assert.equal(budgetHost.totalDeliveredBytes, 200);
+  assert.equal(budgetHost.totalDeliveredCount, 2);
+
+  const br3 = budgetHost.handleSurfaceMessage("b-surf-1", { type: "surface:asset_req", reqId: "B3", assetId: "chunk100.bin" });
+  assert.equal(br3.ok, false);
+  assert.equal(br3.error, "ERR_ASSET_DELIVERY_BUDGET_EXCEEDED");
+  assert.equal(budgetHost.totalDeliveredBytes, 200);
+
+  assert.equal(budgetHost.handleSurfaceMessage("b-surf-2", { type: "surface:asset_req", reqId: "B4", assetId: "chunk100.bin" }).ok, true);
+  assert.equal(budgetHost.totalDeliveredBytes, 300);
+  const br5 = budgetHost.handleSurfaceMessage("b-surf-2", { type: "surface:asset_req", reqId: "B5", assetId: "oneshot150.bin" });
+  assert.equal(br5.ok, false);
+  assert.equal(br5.error, "ERR_ASSET_DELIVERY_BUDGET_EXCEEDED");
+  assert.equal(budgetHost.assets.has("oneshot150.bin"), true, "Budget rejection must not consume oneShot asset");
+
+  budgetHost.detachSurface("b-surf-1");
+  assert.equal(budgetHost.totalDeliveredBytes, 100);
+  assert.equal(budgetHost.totalDeliveredCount, 1);
+  assert.equal(budgetHost.handleSurfaceMessage("b-surf-2", { type: "surface:asset_req", reqId: "B6", assetId: "oneshot150.bin" }).ok, true);
+  assert.equal(budgetHost.totalDeliveredBytes, 250);
+  assert.equal(budgetHost.assets.has("oneshot150.bin"), false);
+
+  budgetHost.registerAsset("tiny.bin", { bytes: new Uint8Array(1) });
+  const bp3 = makeTestPort();
+  budgetHost.attachSurface("b-surf-3", { target: bp3, allowedAssets: ["tiny.bin"], usesWebGL2: false, maxAssetDeliveries: 1 });
+  assert.equal(budgetHost.handleSurfaceMessage("b-surf-3", { type: "surface:asset_req", reqId: "C1", assetId: "tiny.bin" }).ok, true);
+  const brCountErr = budgetHost.handleSurfaceMessage("b-surf-3", { type: "surface:asset_req", reqId: "C2", assetId: "tiny.bin" });
+  assert.equal(brCountErr.ok, false);
+  assert.equal(brCountErr.error, "ERR_ASSET_DELIVERY_LIMIT_EXCEEDED");
+
+  const bytesBeforeFail = budgetHost.totalDeliveredBytes;
+  const countBeforeFail = budgetHost.totalDeliveredCount;
+  const failingPort = { postMessage: () => { throw new Error("POST_FAIL"); } };
+  budgetHost.attachSurface("b-surf-fail", { target: failingPort, allowedAssets: ["tiny.bin"], usesWebGL2: false });
+  assert.throws(
+    () => budgetHost.handleSurfaceMessage("b-surf-fail", { type: "surface:asset_req", reqId: "F1", assetId: "tiny.bin" }),
+    /POST_FAIL/,
+  );
+  assert.equal(budgetHost.totalDeliveredBytes, bytesBeforeFail);
+  assert.equal(budgetHost.totalDeliveredCount, countBeforeFail);
+
+  budgetHost.destroy();
+  assert.equal(budgetHost.totalDeliveredBytes, 0);
+  assert.equal(budgetHost.totalDeliveredCount, 0);
+
+  console.log("web_dom_bounds: PASS (resource bounds + pre-flight DOM tree mutation validation + GLB/asset budgets + recovery)");
 }
 
 run();

@@ -253,7 +253,22 @@ export declare const GLB_CHUNK_BIN = 0x004E4942;
 export interface BurinGlbParseOptions {
   maxBytes?: number;
   maxVertices?: number;
+  maxJsonBytes?: number;
+  maxChunks?: number;
+  maxJsonDepth?: number;
+  maxJsonNodes?: number;
+  maxBuffers?: number;
+  maxBufferViews?: number;
+  maxAccessors?: number;
+  maxMeshes?: number;
+  maxPrimitives?: number;
+  maxNodes?: number;
+  maxMaterials?: number;
+  maxAnimations?: number;
 }
+
+export declare const DEFAULT_GLB_LIMITS: Readonly<Required<BurinGlbParseOptions>>;
+export declare function normalizeGlbLimits(overrides?: BurinGlbParseOptions | null): Readonly<Required<BurinGlbParseOptions>>;
 
 export interface BurinGlbSummary {
   meshCount: number;
@@ -297,6 +312,7 @@ export interface BurinAssetRegistrationSpec {
   kind?: string;
   parseGlb?: boolean;
   maxVertices?: number;
+  glbLimits?: BurinGlbParseOptions;
   oneShot?: boolean;
 }
 
@@ -315,6 +331,8 @@ export interface BurinAttachSurfaceConfig {
   initiallySuspended?: boolean;
   releaseContextOnSuspend?: boolean;
   enforceSuspendAck?: boolean;
+  maxDeliveredBytes?: number;
+  maxAssetDeliveries?: number;
 }
 
 export interface BurinScenePoseEvent {
@@ -331,6 +349,11 @@ export interface BurinSurfaceAssetLeaseHostOptions {
   maxLeasesPerSurface?: number;
   maxSingleAssetBytes?: number;
   maxTotalAssetBytes?: number;
+  maxDeliveredBytesPerSurface?: number;
+  maxTotalDeliveredBytes?: number;
+  maxAssetDeliveriesPerSurface?: number;
+  maxTotalAssetDeliveries?: number;
+  glbLimits?: BurinGlbParseOptions;
   evictionTimeoutMs?: number;
   onScenePose?: (event: BurinScenePoseEvent) => void;
   onEvictSurface?: (surfaceId: number | string, reason: string) => void;
@@ -347,8 +370,15 @@ export declare class BurinSurfaceAssetLeaseHost {
   maxLeasesPerSurface: number;
   maxSingleAssetBytes: number;
   maxTotalAssetBytes: number;
+  maxDeliveredBytesPerSurface: number;
+  maxTotalDeliveredBytes: number;
+  maxAssetDeliveriesPerSurface: number;
+  maxTotalAssetDeliveries: number;
+  glbLimits: Readonly<Required<BurinGlbParseOptions>>;
   evictionTimeoutMs: number;
   totalAssetBytes: number;
+  totalDeliveredBytes: number;
+  totalDeliveredCount: number;
 
   constructor(options?: BurinSurfaceAssetLeaseHostOptions);
 
