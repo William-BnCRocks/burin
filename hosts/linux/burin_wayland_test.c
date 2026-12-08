@@ -5,7 +5,12 @@
 #define BURIN_LINUX_SEPARATE_TUS
 #include "burin_wayland.c"
 
-#include <assert.h>
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "burin-linux-wayland-test FAIL (%s:%d): %s\n", __FILE__, __LINE__, #expr); \
+        abort(); \
+    } \
+} while (0)
 #include <stdarg.h>
 
 /* Minimal Burin C-API stubs so this Wayland host contract test links standalone without libburin.a. */
@@ -101,97 +106,111 @@ static void mock_proxy_destroy(struct wl_proxy *p) {
 
 static void test_clipboard_nonblocking_fast_and_utf8_cap(void) {
     int fds[2];
-    assert(pipe(fds) == 0);
+    CHECK(pipe(fds) == 0);
     g_clipboard_len = 0;
-    assert(clipboard_read_start_fd(fds[0], 1000ULL, 250ULL) == 0);
+    CHECK(clipboard_read_start_fd(fds[0], 1000ULL, 250ULL) == 0);
 
     /* Nonblocking step before provider writes must return PENDING immediately without blocking. */
-    assert(clipboard_read_step(1010ULL) == CLIPBOARD_READ_PENDING);
-    assert(g_wl.clip_read.active == 1);
+    CHECK(clipboard_read_step(1010ULL) == CLIPBOARD_READ_PENDING);
+    CHECK(g_wl.clip_read.active == 1);
 
     const char *msg = "hello burin wayland";
-    assert(write(fds[1], msg, strlen(msg)) == (ssize_t)strlen(msg));
+    CHECK(write(fds[1], msg, strlen(msg)) == (ssize_t)strlen(msg));
     close(fds[1]);
 
-    assert(clipboard_read_step(1020ULL) == CLIPBOARD_READ_COMPLETE);
-    assert(g_wl.clip_read.active == 0);
-    assert(is_fd_closed(fds[0]));
+    CHECK(clipboard_read_step(1020ULL) == CLIPBOARD_READ_COMPLETE);
+    CHECK(g_wl.clip_read.active == 0);
+    CHECK(is_fd_closed(fds[0]));
 
     uint8_t out[64];
     size_t got = burin_linux_get_clipboard_utf8(out, sizeof(out));
-    assert(got == strlen(msg));
-    assert(memcmp(out, msg, got) == 0);
+    CHECK(got == strlen(msg));
+    CHECK(memcmp(out, msg, got) == 0);
 
     /* Oversized payload with a 3-byte UTF-8 sequence straddling the 4096-byte cap. */
-    assert(pipe(fds) == 0);
+    CHECK(pipe(fds) == 0);
     g_clipboard_len = 0;
-    assert(clipboard_read_start_fd(fds[0], 2000ULL, 250ULL) == 0);
+    CHECK(clipboard_read_start_fd(fds[0], 2000ULL, 250ULL) == 0);
     uint8_t big[BURIN_LINUX_CLIPBOARD_MAX_BYTES + 16];
     memset(big, 'a', sizeof(big));
     big[BURIN_LINUX_CLIPBOARD_MAX_BYTES - 1] = 0xE2U; /* Lead byte of U+2014 em-dash at boundary */
     big[BURIN_LINUX_CLIPBOARD_MAX_BYTES]     = 0x80U;
     big[BURIN_LINUX_CLIPBOARD_MAX_BYTES + 1] = 0x94U;
-    assert(write(fds[1], big, sizeof(big)) == (ssize_t)sizeof(big));
+    CHECK(write(fds[1], big, sizeof(big)) == (ssize_t)sizeof(big));
     close(fds[1]);
 
-    assert(clipboard_read_step(2005ULL) == CLIPBOARD_READ_COMPLETE);
-    assert(g_wl.clip_read.active == 0);
-    assert(is_fd_closed(fds[0]));
-    assert(g_clipboard_len == BURIN_LINUX_CLIPBOARD_MAX_BYTES - 1);
+    CHECK(clipboard_read_step(2005ULL) == CLIPBOARD_READ_COMPLETE);
+    CHECK(g_wl.clip_read.active == 0);
+    CHECK(is_fd_closed(fds[0]));
+    CHECK(g_clipboard_len == BURIN_LINUX_CLIPBOARD_MAX_BYTES - 1);
 }
 
 static void test_clipboard_overall_deadline_and_cancel(void) {
     int fds[2];
-    assert(pipe(fds) == 0);
+    CHECK(pipe(fds) == 0);
     g_clipboard_len = 0;
-    assert(clipboard_read_start_fd(fds[0], 5000ULL, 250ULL) == 0);
+    CHECK(clipboard_read_start_fd(fds[0], 5000ULL, 250ULL) == 0);
 
     /* Slow trickling provider: 1 byte every 100 ms, never closing the pipe.
      * Overall deadline (5250 ms) must fire without being reset by trickled bytes. */
-    assert(write(fds[1], "A", 1) == 1);
-    assert(clipboard_read_step(5100ULL) == CLIPBOARD_READ_PENDING);
-    assert(write(fds[1], "B", 1) == 1);
-    assert(clipboard_read_step(5200ULL) == CLIPBOARD_READ_PENDING);
-    assert(write(fds[1], "C", 1) == 1);
-    assert(clipboard_read_step(5250ULL) == CLIPBOARD_READ_TIMEOUT);
-    assert(g_wl.clip_read.active == 0);
-    assert(is_fd_closed(fds[0]));
-    assert(g_clipboard_len == 3);
-    assert(memcmp(g_clipboard_utf8, "ABC", 3) == 0);
+    CHECK(write(fds[1], "A", 1) == 1);
+    CHECK(clipboard_read_step(5100ULL) == CLIPBOARD_READ_PENDING);
+    CHECK(write(fds[1], "B", 1) == 1);
+    CHECK(clipboard_read_step(5200ULL) == CLIPBOARD_READ_PENDING);
+    CHECK(write(fds[1], "C", 1) == 1);
+    CHECK(clipboard_read_step(5250ULL) == CLIPBOARD_READ_TIMEOUT);
+    CHECK(g_wl.clip_read.active == 0);
+    CHECK(is_fd_closed(fds[0]));
+    CHECK(g_clipboard_len == 3);
+    CHECK(memcmp(g_clipboard_utf8, "ABC", 3) == 0);
     close(fds[1]);
 
     /* Local burin_linux_set_clipboard_utf8 must cancel any in-flight remote read and close its fd. */
-    assert(pipe(fds) == 0);
-    assert(clipboard_read_start_fd(fds[0], 6000ULL, 250ULL) == 0);
-    assert(burin_linux_set_clipboard_utf8((const uint8_t *)"local", 5) == BURIN_LINUX_OK);
-    assert(g_wl.clip_read.active == 0);
-    assert(is_fd_closed(fds[0]));
-    assert(g_clipboard_len == 5);
-    assert(memcmp(g_clipboard_utf8, "local", 5) == 0);
+    CHECK(pipe(fds) == 0);
+    CHECK(clipboard_read_start_fd(fds[0], 6000ULL, 250ULL) == 0);
+    CHECK(burin_linux_set_clipboard_utf8((const uint8_t *)"local", 5) == BURIN_LINUX_OK);
+    CHECK(g_wl.clip_read.active == 0);
+    CHECK(is_fd_closed(fds[0]));
+    CHECK(g_clipboard_len == 5);
+    CHECK(memcmp(g_clipboard_utf8, "local", 5) == 0);
+    close(fds[1]);
+
+    /* One-shot burin_linux_get_clipboard_utf8 waits up to remaining deadline when data is pending,
+     * completing cleanly on timeout without blocking indefinitely. */
+    CHECK(pipe(fds) == 0);
+    g_clipboard_len = 0;
+    CHECK(clipboard_read_start_fd(fds[0], burin_monotonic_now_ms(), 30ULL) == 0);
+    CHECK(write(fds[1], "pending-ok", 10) == 10);
+    uint8_t got_buf[32];
+    size_t got_n = burin_linux_get_clipboard_utf8(got_buf, sizeof(got_buf));
+    CHECK(got_n == 10);
+    CHECK(memcmp(got_buf, "pending-ok", 10) == 0);
+    CHECK(g_wl.clip_read.active == 0);
+    CHECK(is_fd_closed(fds[0]));
     close(fds[1]);
 }
 
 static void test_shm_allocation_hardening_and_recovery(void) {
     /* 1. Direct memfd / shm_open allocation sets FD_CLOEXEC and sizes cleanly. */
     int fd = create_wayland_shm_fd(4096U);
-    assert(fd >= 0);
+    CHECK(fd >= 0);
     int fd_flags = fcntl(fd, F_GETFD);
-    assert(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0);
+    CHECK(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0);
     struct stat st;
-    assert(fstat(fd, &st) == 0 && (size_t)st.st_size == 4096U);
+    CHECK(fstat(fd, &st) == 0 && (size_t)st.st_size == 4096U);
     close(fd);
 
     /* 2. Randomized shm_open fallback succeeds and immediately unlinks (no predictable PID file). */
     int sfd = create_shm_fd_via_shm_open(4096U);
-    assert(sfd >= 0);
+    CHECK(sfd >= 0);
     fd_flags = fcntl(sfd, F_GETFD);
-    assert(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0);
-    assert(fstat(sfd, &st) == 0 && (size_t)st.st_size == 4096U);
+    CHECK(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0);
+    CHECK(fstat(sfd, &st) == 0 && (size_t)st.st_size == 4096U);
     close(sfd);
 
     /* 3. Invalid sizes rejected before touching OS resources. */
-    assert(create_wayland_shm_fd(0U) == -1);
-    assert(create_wayland_shm_fd((size_t)INT32_MAX + 1U) == -1);
+    CHECK(create_wayland_shm_fd(0U) == -1);
+    CHECK(create_wayland_shm_fd((size_t)INT32_MAX + 1U) == -1);
 
     /* 4. ensure_slot_shm_buffer cleans up on wl_shm_create_pool / wl_shm_pool_create_buffer failure
      *    and preserves an existing valid framebuffer when a resize allocation fails. */
@@ -215,56 +234,65 @@ static void test_shm_allocation_hardening_and_recovery(void) {
     /* Initial pool creation failure leaves slot clean with no leaked fd/map. */
     g_mock_pool_fail = 1;
     g_mock_buf_fail = 0;
-    assert(ensure_slot_shm_buffer(&slot) == -1);
-    assert(slot.shm_fd == -1);
-    assert(slot.shm_data == NULL);
-    assert(slot.shm_pool == NULL);
-    assert(slot.wl_buf == NULL);
+    CHECK(ensure_slot_shm_buffer(&slot) == -1);
+    CHECK(slot.shm_fd == -1);
+    CHECK(slot.shm_data == NULL);
+    CHECK(slot.shm_pool == NULL);
+    CHECK(slot.wl_buf == NULL);
 
     /* Initial buffer creation failure destroys the newly created pool and leaves slot clean. */
     g_mock_pool_fail = 0;
     g_mock_buf_fail = 1;
     int prev_pool_destroys = g_mock_pool_destroys;
-    assert(ensure_slot_shm_buffer(&slot) == -1);
-    assert(g_mock_pool_destroys == prev_pool_destroys + 1);
-    assert(slot.shm_fd == -1);
-    assert(slot.shm_data == NULL);
-    assert(slot.shm_pool == NULL);
-    assert(slot.wl_buf == NULL);
+    CHECK(ensure_slot_shm_buffer(&slot) == -1);
+    CHECK(g_mock_pool_destroys == prev_pool_destroys + 1);
+    CHECK(slot.shm_fd == -1);
+    CHECK(slot.shm_data == NULL);
+    CHECK(slot.shm_pool == NULL);
+    CHECK(slot.wl_buf == NULL);
 
     /* Normal startup succeeds. */
     g_mock_pool_fail = 0;
     g_mock_buf_fail = 0;
-    assert(ensure_slot_shm_buffer(&slot) == 0);
-    assert(slot.shm_fd >= 0);
-    assert(slot.shm_data != NULL);
-    assert(slot.shm_bytes == 64U * 32U * 4U);
-    assert(slot.buf_w == 64U && slot.buf_h == 32U);
+    CHECK(ensure_slot_shm_buffer(&slot) == 0);
+    CHECK(slot.shm_fd >= 0);
+    CHECK(slot.shm_data != NULL);
+    CHECK(slot.shm_bytes == 64U * 32U * 4U);
+    CHECK(slot.buf_w == 64U && slot.buf_h == 32U);
     int orig_fd = slot.shm_fd;
     uint8_t *orig_data = slot.shm_data;
     struct wl_buffer *orig_buf = slot.wl_buf;
 
-    /* Failed resize preserves the previously valid framebuffer intact. */
+    /* Failed resize preserves the previously valid framebuffer intact and stays recoverable
+     * in render_and_present_wayland_slot instead of exiting the Wayland host loop. */
+    slot.alive = 1;
+    slot.visible = 1;
+    slot.wl_surf = (struct wl_surface *)0x2000U;
     slot.width = 128U;
     slot.height = 64U;
     g_mock_buf_fail = 1;
-    assert(ensure_slot_shm_buffer(&slot) == -1);
-    assert(slot.shm_fd == orig_fd);
-    assert(slot.shm_data == orig_data);
-    assert(slot.wl_buf == orig_buf);
-    assert(slot.buf_w == 64U && slot.buf_h == 32U);
+    CHECK(ensure_slot_shm_buffer(&slot) == -1);
+    CHECK(slot.shm_fd == orig_fd);
+    CHECK(slot.shm_data == orig_data);
+    CHECK(slot.wl_buf == orig_buf);
+    CHECK(slot.buf_w == 64U && slot.buf_h == 32U);
+    CHECK(render_and_present_wayland_slot(&slot) == BURIN_LINUX_OK);
+    CHECK(slot.width == 64U && slot.height == 32U);
+    CHECK(slot.shm_fd == orig_fd);
+    slot.width = 128U;
+    slot.height = 64U;
 
     /* Subsequent recovery succeeds and closes the old fd cleanly. */
     g_mock_buf_fail = 0;
-    assert(ensure_slot_shm_buffer(&slot) == 0);
-    assert(slot.buf_w == 128U && slot.buf_h == 64U);
-    assert(slot.shm_bytes == 128U * 64U * 4U);
-    assert(is_fd_closed(orig_fd));
+    CHECK(ensure_slot_shm_buffer(&slot) == 0);
+    CHECK(slot.buf_w == 128U && slot.buf_h == 64U);
+    CHECK(slot.shm_bytes == 128U * 64U * 4U);
+    CHECK(is_fd_closed(orig_fd));
 
     int final_fd = slot.shm_fd;
     release_surface_wayland_resources(&slot);
-    assert(is_fd_closed(final_fd));
-    assert(slot.shm_fd == -1 && slot.shm_data == NULL);
+    CHECK(is_fd_closed(final_fd));
+    CHECK(slot.shm_fd == -1 && slot.shm_data == NULL);
 }
 
 int main(void) {

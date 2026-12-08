@@ -1819,7 +1819,16 @@ static int render_and_present_wayland_slot(LinuxSurfaceSlot *slot) {
         slot->needs_redraw = 0;
         return 0;
     }
-    if (ensure_slot_shm_buffer(slot) != 0) return BURIN_LINUX_ERR_BACKEND;
+    int had_valid_buf = (slot->wl_buf != NULL && slot->shm_data != NULL && slot->buf_w > 0U && slot->buf_h > 0U);
+    if (ensure_slot_shm_buffer(slot) != 0) {
+        if (had_valid_buf) {
+            slot->width = slot->buf_w;
+            slot->height = slot->buf_h;
+            slot->needs_redraw = 0;
+            return BURIN_LINUX_OK;
+        }
+        return BURIN_LINUX_ERR_BACKEND;
+    }
     int rc = render_slot_pixels(slot, slot->shm_data);
     if (rc != BURIN_LINUX_OK) return rc;
     /* on_frame may destroy this surface synchronously; verify the slot is still live. */
@@ -2027,9 +2036,33 @@ int burin_linux_set_clipboard_utf8(const uint8_t *utf8, size_t utf8_len) {
     return BURIN_LINUX_OK;
 }
 
+static void clipboard_read_wait_until_deadline(void) {
+    while (g_wl.clip_read.active && g_wl.clip_read.fd >= 0) {
+        uint64_t now_ms = burin_monotonic_now_ms();
+        ClipboardReadStatus st = clipboard_read_step(now_ms);
+        if (st != CLIPBOARD_READ_PENDING) break;
+        now_ms = burin_monotonic_now_ms();
+        if (now_ms >= g_wl.clip_read.deadline_ms) {
+            (void)clipboard_read_step(now_ms);
+            break;
+        }
+        uint64_t rem = g_wl.clip_read.deadline_ms - now_ms;
+        int wait_ms = rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem;
+        struct pollfd pfd;
+        pfd.fd = g_wl.clip_read.fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, wait_ms);
+        if (prc < 0 && errno != EINTR) {
+            clipboard_read_cancel();
+            break;
+        }
+    }
+}
+
 size_t burin_linux_get_clipboard_utf8(uint8_t *out_utf8, size_t out_cap) {
     if (g_wl.clip_read.active) {
-        (void)clipboard_read_step(burin_monotonic_now_ms());
+        clipboard_read_wait_until_deadline();
     }
     if (!out_utf8 || out_cap == 0 || g_clipboard_len == 0) return 0;
     size_t n = utf8_safe_prefix_len(g_clipboard_utf8, g_clipboard_len, out_cap);
@@ -2356,6 +2389,7 @@ int burin_linux_host_run(
                 }
 
                 int prc = poll(pfds, nfds, timeout_ms);
+                int poll_err = (prc < 0) ? errno : 0;
                 if (need_clip_poll) {
                     (void)clipboard_read_step(burin_monotonic_now_ms());
                 }
@@ -2364,7 +2398,7 @@ int burin_linux_host_run(
                         loop_rc = BURIN_LINUX_ERR_BACKEND;
                         break;
                     }
-                } else if (prc < 0 && errno != EINTR) {
+                } else if (prc < 0 && poll_err != EINTR) {
                     loop_rc = BURIN_LINUX_ERR_BACKEND;
                     break;
                 } else {
