@@ -1355,11 +1355,100 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
   island3.destroy();
 }
 
+async function checkWasmTiledImageFallbackParity() {
+  const wasmPath = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve("zig-out/bin/burin.wasm");
+  if (!fs.existsSync(wasmPath)) {
+    throw new Error(`Missing compiled WASM binary at ${wasmPath}; run zig build wasm first`);
+  }
+  const wasmBytes = fs.readFileSync(wasmPath);
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const ex = instance.exports;
+  const mem = () => new Uint8Array(ex.memory.buffer);
+
+  assert.equal(typeof ex.burin_wasm_island_upload_image_rgba, "function", "WASM must export burin_wasm_island_upload_image_rgba");
+  assert.equal(typeof ex.burin_wasm_island_rasterize_tile_rgba, "function", "WASM must export burin_wasm_island_rasterize_tile_rgba");
+  assert.equal(typeof ex.burin_wasm_island_rasterize_full_rgba, "function", "WASM must export burin_wasm_island_rasterize_full_rgba");
+
+  assert.equal(ex.burin_wasm_init(128, 128), 0);
+  ex.burin_wasm_island_reset_image_atlas();
+  ex.burin_wasm_island_clear_instances();
+
+  // Upload a 16x16 synthetic 4-quadrant multicolor image (red, green, blue, yellow).
+  const imgW = 16;
+  const imgH = 16;
+  const upPtr = ex.burin_wasm_image_upload_buf_ptr();
+  assert.ok(ex.burin_wasm_image_upload_buf_cap() >= imgW * imgH * 4);
+  const upView = mem().subarray(upPtr, upPtr + imgW * imgH * 4);
+  for (let y = 0; y < imgH; y++) {
+    for (let x = 0; x < imgW; x++) {
+      const o = (y * imgW + x) * 4;
+      if (y < 8 && x < 8) { upView[o] = 235; upView[o + 1] = 45; upView[o + 2] = 55; upView[o + 3] = 255; }
+      else if (y < 8) { upView[o] = 45; upView[o + 1] = 215; upView[o + 2] = 95; upView[o + 3] = 255; }
+      else if (x < 8) { upView[o] = 40; upView[o + 1] = 115; upView[o + 2] = 240; upView[o + 3] = 255; }
+      else { upView[o] = 245; upView[o + 1] = 210; upView[o + 2] = 40; upView[o + 3] = 255; }
+    }
+  }
+  const slot = ex.burin_wasm_island_upload_image_rgba(imgW, imgH, upPtr, imgW * imgH * 4);
+  assert.equal(slot, 0, "First uploaded image atlas slot must be 0");
+
+  // Place a 64x64 image quad at (32, 32) spanning four 64x64 tiles across (64, 64).
+  assert.equal(ex.burin_wasm_island_add_image_quad(0, 32.0, 32.0, 64.0, 64.0, 0.0), 1);
+
+  const frameW = 128;
+  const frameH = 128;
+  const fullBytes = ex.burin_wasm_island_rasterize_full_rgba(1.0, 0.05, 0.07, 0.10, 1.0, frameW, frameH);
+  assert.equal(fullBytes, frameW * frameH * 4);
+  const fullPtr = ex.burin_wasm_island_full_buf_ptr();
+  const fullCopy = new Uint8Array(mem().subarray(fullPtr, fullPtr + fullBytes));
+
+  // Render in 64x64 tiles via burin_wasm_island_rasterize_tile_rgba and compare every pixel.
+  const tileDim = 64;
+  const tilePtr = ex.burin_wasm_tile_buf_ptr();
+  let mismatches = 0;
+  const stitched = new Uint8Array(frameW * frameH * 4);
+  for (let ty = 0; ty < frameH; ty += tileDim) {
+    for (let tx = 0; tx < frameW; tx += tileDim) {
+      const nbytes = ex.burin_wasm_island_rasterize_tile_rgba(1.0, 0.05, 0.07, 0.10, 1.0, tx, ty, tileDim, tileDim);
+      assert.equal(nbytes, tileDim * tileDim * 4);
+      const tileView = mem().subarray(tilePtr, tilePtr + nbytes);
+      for (let ry = 0; ry < tileDim; ry++) {
+        const dstOff = ((ty + ry) * frameW + tx) * 4;
+        const srcOff = ry * tileDim * 4;
+        stitched.set(tileView.subarray(srcOff, srcOff + tileDim * 4), dstOff);
+        for (let bx = 0; bx < tileDim * 4; bx++) {
+          if (tileView[srcOff + bx] !== fullCopy[dstOff + bx]) mismatches += 1;
+        }
+      }
+    }
+  }
+  assert.equal(mismatches, 0, "Tiled WASM CPU fallback must match full-frame CPU raster bit-for-bit across all 4 tiles");
+
+  // Sample centers of all 4 quadrants spanning the 4 tiles to verify real textured pixels (not clear background).
+  const pxAt = (x, y) => {
+    const o = (y * frameW + x) * 4;
+    return [stitched[o], stitched[o + 1], stitched[o + 2], stitched[o + 3]];
+  };
+  const qTL = pxAt(48, 48); // red quadrant (tile 0,0)
+  const qTR = pxAt(80, 48); // green quadrant (tile 1,0)
+  const qBL = pxAt(48, 80); // blue quadrant (tile 0,1)
+  const qBR = pxAt(80, 80); // yellow quadrant (tile 1,1)
+  assert.ok(qTL[0] > 200 && qTL[1] < 80 && qTL[2] < 80, `Expected red TL quadrant, got ${qTL}`);
+  assert.ok(qTR[1] > 180 && qTR[0] < 80, `Expected green TR quadrant, got ${qTR}`);
+  assert.ok(qBL[2] > 200 && qBL[0] < 80, `Expected blue BL quadrant, got ${qBL}`);
+  assert.ok(qBR[0] > 200 && qBR[1] > 180 && qBR[2] < 80, `Expected yellow BR quadrant, got ${qBR}`);
+
+  // Confirm hosts/web/index.html wires WebGL2 fallback to burin_wasm_island_rasterize_tile_rgba.
+  const indexHtml = fs.readFileSync(path.resolve("hosts/web/index.html"), "utf8");
+  assert.ok(indexHtml.includes("burin_wasm_island_rasterize_tile_rgba"), "hosts/web/index.html must wire tiled CPU fallback");
+  assert.ok(indexHtml.includes("ready (wasm + tiled cpu)"), "hosts/web/index.html must surface tiled CPU fallback status");
+}
+
 async function main() {
   checkWireContractParity();
   await checkWasmAndDomHostParity();
+  await checkWasmTiledImageFallbackParity();
   await checkSurfaceAssetLeaseAndLifecycleParity();
-  console.log("web_parity: PASS (wire contract + WASM exports + BurinDomHost + SurfaceAssetLeaseHost parity)");
+  console.log("web_parity: PASS (wire contract + WASM exports + tiled image fallback + BurinDomHost + SurfaceAssetLeaseHost parity)");
 }
 
 main().catch((err) => {
