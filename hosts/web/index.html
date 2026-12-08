@@ -308,6 +308,24 @@
       }
 
       let island = null;
+      let ctx2d = null;
+      if (typeof ex.burin_wasm_island_upload_image_rgba === "function") {
+        ex.burin_wasm_island_reset_image_atlas();
+        const imgW = 32;
+        const imgH = 32;
+        const upPtr = ex.burin_wasm_image_upload_buf_ptr();
+        const upView = mem().subarray(upPtr, upPtr + imgW * imgH * 4);
+        for (let y = 0; y < imgH; y++) {
+          for (let x = 0; x < imgW; x++) {
+            const o = (y * imgW + x) * 4;
+            if (y < 16 && x < 16) { upView[o] = 235; upView[o + 1] = 55; upView[o + 2] = 65; upView[o + 3] = 255; }
+            else if (y < 16) { upView[o] = 45; upView[o + 1] = 215; upView[o + 2] = 105; upView[o + 3] = 255; }
+            else if (x < 16) { upView[o] = 45; upView[o + 1] = 125; upView[o + 2] = 245; upView[o + 3] = 255; }
+            else { upView[o] = 245; upView[o + 1] = 205; upView[o + 2] = 45; upView[o + 3] = 255; }
+          }
+        }
+        ex.burin_wasm_island_upload_image_rgba(imgW, imgH, upPtr, imgW * imgH * 4);
+      }
       const surfaceLeaseHost = new BurinSurfaceAssetLeaseHost({
         maxActiveWebGL2Contexts: 2,
       });
@@ -340,6 +358,13 @@
           try {
             const shaders = readWasmWebGL2Shaders(ex);
             island = new BurinWebGL2Island(canvas, shaders.vertexGlsl, shaders.fragmentGlsl);
+            if (typeof ex.burin_wasm_island_image_atlas_ptr === "function") {
+              const aw = ex.burin_wasm_island_image_atlas_width();
+              const ah = ex.burin_wasm_island_image_atlas_height();
+              const aptr = ex.burin_wasm_island_image_atlas_ptr();
+              island.uploadImageAtlasRgba(aw, ah, mem().subarray(aptr, aptr + aw * ah * 4));
+            }
+            ctx2d = null;
             surfaceLeaseHost.attachSurface("/overview", {
               island,
               allowedAssets: ["studio_rig.glb"],
@@ -347,8 +372,9 @@
             });
           } catch (err) {
             surfaceLeaseHost.detachSurface("/overview");
-            console.warn("BurinWebGL2Island unavailable:", err);
+            console.warn("BurinWebGL2Island unavailable; falling back to tiled CPU renderer:", err);
             island = null;
+            ctx2d = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
           }
         }
       }
@@ -447,20 +473,39 @@
       function frame(ts) {
         const dtMs = Math.min(50, Math.max(1, ts - lastTs));
         lastTs = ts;
-        if (canvas && island) {
+        if (canvas && (island || ctx2d)) {
           const w = canvas.clientWidth || 640;
           const h = canvas.clientHeight || 360;
           const count = ex.burin_wasm_etch_island_step(w, h, BigInt(Math.round(dtMs * 1e6)));
           instEl.textContent = String(count);
-          const ptr = ex.burin_wasm_etch_island_instances_ptr();
-          const instBytes = mem().subarray(ptr, ptr + count * 128);
-          island.drawInstances(w, h, instBytes, [0.05, 0.07, 0.10, 1.0]);
+          if (island) {
+            const ptr = ex.burin_wasm_etch_island_instances_ptr();
+            const instBytes = mem().subarray(ptr, ptr + count * 128);
+            island.drawInstances(w, h, instBytes, [0.05, 0.07, 0.10, 1.0]);
+          } else if (ctx2d && typeof ex.burin_wasm_island_rasterize_tile_rgba === "function") {
+            const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
+            const physW = canvas.width || Math.max(1, Math.round(w * dpr));
+            const physH = canvas.height || Math.max(1, Math.round(h * dpr));
+            const tileDim = 128;
+            const tilePtr = ex.burin_wasm_tile_buf_ptr();
+            for (let ty = 0; ty < physH; ty += tileDim) {
+              const th = Math.min(tileDim, physH - ty);
+              for (let tx = 0; tx < physW; tx += tileDim) {
+                const tw = Math.min(tileDim, physW - tx);
+                const nbytes = ex.burin_wasm_island_rasterize_tile_rgba(dpr, 0.05, 0.07, 0.10, 1.0, tx, ty, tw, th);
+                if (nbytes === tw * th * 4) {
+                  const tileCopy = new Uint8ClampedArray(mem().subarray(tilePtr, tilePtr + nbytes));
+                  ctx2d.putImageData(new ImageData(tileCopy, tw, th), tx, ty);
+                }
+              }
+            }
+          }
         }
         frameCount += 1;
         if (!snapshotMode || frameCount < 3) requestAnimationFrame(frame);
       }
 
-      statusEl.textContent = island ? "ready (wasm + webgl2)" : "ready (wasm dom)";
+      statusEl.textContent = island ? "ready (wasm + webgl2)" : (ctx2d ? "ready (wasm + tiled cpu)" : "ready (wasm dom)");
       requestAnimationFrame(frame);
     }
 

@@ -1141,3 +1141,83 @@ test "arc stroke and halo glow pixel parity at (50,32) and (54,32)" {
     const bg_off: usize = (2 * 64 + 2) * 4;
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[bg_off..][0..4]);
 }
+
+test "wasm_bridge rasterizeTileRgbaWithAtlases matches full-frame CPU raster for multicolor image spanning tiles" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    ia.reset();
+
+    // 16x16 synthetic 4-quadrant multicolor image: red, green, blue, yellow.
+    var img_rgba: [16 * 16 * 4]u8 = undefined;
+    for (0..16) |y| {
+        for (0..16) |x| {
+            const off = (y * 16 + x) * 4;
+            if (y < 8 and x < 8) {
+                img_rgba[off..][0..4].* = .{ 235, 45, 55, 255 };
+            } else if (y < 8 and x >= 8) {
+                img_rgba[off..][0..4].* = .{ 45, 215, 95, 255 };
+            } else if (y >= 8 and x < 8) {
+                img_rgba[off..][0..4].* = .{ 40, 115, 240, 255 };
+            } else {
+                img_rgba[off..][0..4].* = .{ 245, 210, 40, 255 };
+            }
+        }
+    }
+    const entry = try ia.uploadRgba(16, 16, &img_rgba);
+
+    const scales = [_]f32{ 1.0, 2.0 };
+    for (scales) |scale| {
+        const logical_w: u32 = 64;
+        const logical_h: u32 = 64;
+        const phys_w: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(logical_w)) * scale));
+        const phys_h: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(logical_h)) * scale));
+
+        const bridge = try gpa.create(WasmHostBridge(32));
+        defer gpa.destroy(bridge);
+        bridge.reset(logical_w, logical_h, scale);
+
+        const quad = image_atlas_mod.computeFittedImageQuad(.{ 16.0, 16.0, 32.0, 32.0 }, entry, .stretch);
+        const img_inst = quad.toInstance(0.0, .{ 1.0, 1.0, 1.0, 1.0 }, .{ 0.0, 0.0, 0.0, 0.0 }, 0.0, null, 77, 1);
+        bridge.instances[0] = img_inst;
+        bridge.instance_count = 1;
+
+        const clear_col: theme.Color = .{ 0.05, 0.07, 0.10, 1.0 };
+
+        // Full-frame CPU reference at physical scale.
+        const full_pixels = try gpa.alloc(u8, @as(usize, phys_w) * @as(usize, phys_h) * 4);
+        defer gpa.free(full_pixels);
+        var fb_full = cpu_raster.Framebuffer.init(phys_w, phys_h, full_pixels);
+        const scaled_inst = cpu_raster.tryScaleInstanceForFb(&img_inst, scale).?;
+        cpu_raster.rasterizeWithAtlases(&fb_full, &.{scaled_inst}, clear_col, ga, ia, null);
+
+        // Stitched tiled output across 32x32 physical tiles (image spans 4+ tiles).
+        const tile_dim: u32 = 32;
+        var tile_buf: [32 * 32 * 4]u8 = undefined;
+        var non_bg_quadrant_hits: u32 = 0;
+
+        var ty: u32 = 0;
+        while (ty < phys_h) : (ty += tile_dim) {
+            const th = @min(tile_dim, phys_h - ty);
+            var tx: u32 = 0;
+            while (tx < phys_w) : (tx += tile_dim) {
+                const tw = @min(tile_dim, phys_w - tx);
+                try bridge.rasterizeTileRgbaWithAtlases(ga, ia, clear_col, tx, ty, tw, th, &tile_buf);
+                for (0..th) |ry| {
+                    const dst_row = ((@as(usize, ty) + ry) * @as(usize, phys_w) + @as(usize, tx)) * 4;
+                    const src_row = ry * @as(usize, tw) * 4;
+                    const row_bytes = @as(usize, tw) * 4;
+                    try std.testing.expectEqualSlices(u8, full_pixels[dst_row .. dst_row + row_bytes], tile_buf[src_row .. src_row + row_bytes]);
+                    if (tile_buf[src_row] > 180 or tile_buf[src_row + 1] > 180 or tile_buf[src_row + 2] > 180) {
+                        non_bg_quadrant_hits += 1;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(non_bg_quadrant_hits > 0);
+    }
+}
