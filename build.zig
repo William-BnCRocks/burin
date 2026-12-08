@@ -761,6 +761,38 @@ pub fn build(b: *std.Build) void {
         target.result.cpu.arch == b.graph.host.result.cpu.arch and
         target.result.abi == b.graph.host.result.abi and
         !is_freestanding;
+    // Linux Wayland clipboard nonblocking & shm allocation hardening contract tests.
+    const linux_wayland_test_mod = b.createModule(.{
+        .target = if (target.result.os.tag == .linux and !is_freestanding) target else linux_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    linux_wayland_test_mod.addIncludePath(b.path("include"));
+    linux_wayland_test_mod.addIncludePath(b.path("hosts/linux"));
+    linux_wayland_test_mod.addCSourceFiles(.{
+        .files = &.{
+            "hosts/linux/burin_wayland_test.c",
+            "hosts/linux/burin_linux_tray.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    const linux_wayland_test_exe = b.addExecutable(.{
+        .name = "burin-linux-wayland-test",
+        .root_module = linux_wayland_test_mod,
+    });
+    const test_linux_wayland_step = b.step(
+        "test-linux-wayland",
+        "Run Linux Wayland nonblocking clipboard and hardened shm allocation contract tests",
+    );
+    const run_linux_wayland_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
+        const run_w = b.addRunArtifact(linux_wayland_test_exe);
+        test_linux_wayland_step.dependOn(&run_w.step);
+        break :blk run_w;
+    } else blk: {
+        test_linux_wayland_step.dependOn(&linux_wayland_test_exe.step);
+        break :blk null;
+    };
+
     const run_linux_tray_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
         const run_t = b.addRunArtifact(linux_tray_test_exe);
         test_linux_tray_step.dependOn(&run_t.step);
@@ -1058,6 +1090,10 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&linux_tray_test_exe.step);
     if (run_linux_tray_test) |rlt| {
         audit_step.dependOn(&rlt.step);
+    }
+    audit_step.dependOn(&linux_wayland_test_exe.step);
+    if (run_linux_wayland_test) |rlw| {
+        audit_step.dependOn(&rlw.step);
     }
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&run_glass_scroll_demo.step);
