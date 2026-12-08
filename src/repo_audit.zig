@@ -128,6 +128,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             return "zig build bench";
         }
         if (std.mem.eql(u8, name, "root.zig") or
+            std.mem.eql(u8, name, "materials.zig") or
             std.mem.eql(u8, name, "main.zig"))
         {
             return "zig build test";
