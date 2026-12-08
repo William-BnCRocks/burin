@@ -219,6 +219,20 @@ const EtchHubModel = struct {
         }
         return null;
     }
+
+    pub fn sometimes_both_clients_own_surfaces(state: *const State) bool {
+        return state.connected[0] and state.connected[1] and
+            state.surface_owner[0] != 0 and state.surface_owner[1] != 0 and
+            state.surface_owner[0] != state.surface_owner[1];
+    }
+
+    pub fn sometimes_history_rewound(state: *const State) bool {
+        return state.history_len > 0 and state.history_cursor == 0;
+    }
+
+    pub fn reachable_mixed_history_rejection(state: *const State) bool {
+        return state.history_mixed and state.last_rejected;
+    }
 };
 
 const EtchHubSut = struct {
@@ -417,9 +431,23 @@ test "sinebar oracle: EtchHub ownership & history-rewind BFS + ShadowRunner + sh
     defer bfs_res.deinit(gpa);
     try std.testing.expect(bfs_res.status == .completed or bfs_res.status == .budget_exhausted);
     try bfs_res.expectExploredAtLeast(64, 4);
+    try bfs_res.expectAllPropertiesReached();
+    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_total);
+    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_reached);
 
     // 2. Model-vs-SUT ShadowRunner against the real EtchHub + EtchCompositor.
     const Runner = sinebar.ShadowRunner(EtchHubModel, EtchHubSut, EtchHubAction);
+    for ([_][]const u8{
+        "sometimes_both_clients_own_surfaces",
+        "sometimes_history_rewound",
+        "reachable_mixed_history_rejection",
+    }) |prop_name| {
+        const witness = bfs_res.propertyWitness(prop_name) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(witness.reached);
+        try std.testing.expect(witness.steps.len > 0);
+        const replay = Runner.runTrace(witness.steps, .{});
+        try std.testing.expect(replay.passed);
+    }
     const profile = sinebar.activeAuditProfile();
     const seeds: usize = if (profile == .deep) 32 else 8;
     const steps_per_seed: usize = if (profile == .deep) 64 else 32;
@@ -662,6 +690,21 @@ const DualTrackModel = struct {
         }
         return null;
     }
+
+    pub fn sometimes_recreated_with_retained_input(state: *const State) bool {
+        return state.incarnation_delta > 0 and state.reliable_input_len > 0 and !state.has_retained_snapshot;
+    }
+
+    pub fn sometimes_stale_surface_rejected(state: *const State) bool {
+        return state.saved_old_incarnation and state.last_probe_status == .stale_incarnation;
+    }
+
+    pub fn reachable_stale_node_rejected(state: *const State) bool {
+        return state.has_btn_a and
+            state.saved_old_btn_epoch > 0 and
+            state.saved_old_btn_epoch != state.btn_a_incarnation_epoch and
+            state.last_probe_status == .stale_generation;
+    }
 };
 
 const DualTrackSut = struct {
@@ -830,9 +873,23 @@ test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + 
     defer bfs_res.deinit(gpa);
     try std.testing.expect(bfs_res.status == .completed or bfs_res.status == .budget_exhausted);
     try bfs_res.expectExploredAtLeast(64, 3);
+    try bfs_res.expectAllPropertiesReached();
+    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_total);
+    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_reached);
 
     // 2. Deterministic regression trace exercising recreate_surface, monotonic action_gen, and stale probes.
     const Runner = sinebar.ShadowRunner(DualTrackModel, DualTrackSut, DualTrackAction);
+    for ([_][]const u8{
+        "sometimes_recreated_with_retained_input",
+        "sometimes_stale_surface_rejected",
+        "reachable_stale_node_rejected",
+    }) |prop_name| {
+        const witness = bfs_res.propertyWitness(prop_name) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(witness.reached);
+        try std.testing.expect(witness.steps.len > 0);
+        const replay = Runner.runTrace(witness.steps, .{});
+        try std.testing.expect(replay.passed);
+    }
     const recreate_regression_trace = [_]sinebar.TraceStep(DualTrackAction){
         .{ .action = .publish_btn_a },
         .{ .action = .present_retained },
