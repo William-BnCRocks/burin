@@ -345,6 +345,24 @@
         mimeType: "model/gltf-binary",
       });
 
+      function clampedDpr() {
+        const raw = Number(window.devicePixelRatio);
+        return Math.max(0.5, Math.min(4.0, Number.isFinite(raw) && raw > 0 ? raw : 1.0));
+      }
+
+      function replaceCanvasFor2dFallback() {
+        if (!canvas || typeof canvas.cloneNode !== "function") return;
+        const fresh = canvas.cloneNode(false);
+        if (canvas.parentNode) {
+          canvas.parentNode.replaceChild(fresh, canvas);
+        }
+        canvas = fresh;
+        const nid = Number(fresh.getAttribute?.("data-node-id"));
+        if (host && host.nodes instanceof Map && Number.isFinite(nid) && nid > 0) {
+          host.nodes.set(nid, fresh);
+        }
+      }
+
       function remountIsland() {
         surfaceLeaseHost.detachSurface("/overview");
         if (island) {
@@ -352,7 +370,7 @@
           island = null;
         }
         if (canvas) {
-          const dpr = window.devicePixelRatio || 1;
+          const dpr = clampedDpr();
           canvas.width = Math.max(1, Math.round((canvas.clientWidth || 640) * dpr));
           canvas.height = Math.max(1, Math.round((canvas.clientHeight || 280) * dpr));
           try {
@@ -374,6 +392,7 @@
             surfaceLeaseHost.detachSurface("/overview");
             console.warn("BurinWebGL2Island unavailable; falling back to tiled CPU renderer:", err);
             island = null;
+            replaceCanvasFor2dFallback();
             ctx2d = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
           }
         }
@@ -483,9 +502,11 @@
             const instBytes = mem().subarray(ptr, ptr + count * 128);
             island.drawInstances(w, h, instBytes, [0.05, 0.07, 0.10, 1.0]);
           } else if (ctx2d && typeof ex.burin_wasm_island_rasterize_tile_rgba === "function") {
-            const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
-            const physW = canvas.width || Math.max(1, Math.round(w * dpr));
-            const physH = canvas.height || Math.max(1, Math.round(h * dpr));
+            const dpr = clampedDpr();
+            const physW = Math.max(1, Math.round(w * dpr));
+            const physH = Math.max(1, Math.round(h * dpr));
+            if (canvas.width !== physW) canvas.width = physW;
+            if (canvas.height !== physH) canvas.height = physH;
             const tileDim = 128;
             const tilePtr = ex.burin_wasm_tile_buf_ptr();
             for (let ty = 0; ty < physH; ty += tileDim) {

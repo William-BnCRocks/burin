@@ -131,7 +131,7 @@ pub const IslandSurface = struct {
         const w = if (std.math.isFinite(width) and width > 16.0) width else 640.0;
         const h = if (std.math.isFinite(height) and height > 16.0) height else 360.0;
         const dt_s: f32 = @floatCast(@min(@as(f64, @floatFromInt(dt_ns)) / 1_000_000_000.0, 0.05));
-        self.phase = @mod(self.phase + dt_s * 1.8, std.math.pi * 2048.0);
+        self.phase = @mod(self.phase + dt_s * 1.8, std.math.pi * 2000.0);
 
         const route_end = std.mem.indexOfAny(u8, full_route, "?#") orelse full_route.len;
         const route = full_route[0..route_end];
