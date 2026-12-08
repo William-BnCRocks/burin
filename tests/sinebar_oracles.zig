@@ -431,12 +431,13 @@ fn nextEtchHubStep(_: void, prng: *std.Random.SplitMix64, _: usize) sinebar.Trac
 test "sinebar oracle: EtchHub ownership & history-rewind BFS + ShadowRunner + shrinkTrace" {
     const gpa = std.testing.allocator;
 
-    // 1. Exhaustive BFS transition & safety exploration on the EtchHub ownership model.
+    // 1. Exhaustive BFS transition, safety, and witness-corpus synthesis on EtchHubModel.
     const Bfs = sinebar.BfsModelChecker(EtchHubModel, EtchHubAction);
     var bfs_res = try Bfs.check(gpa, .{
         .max_states = 2048,
         .max_depth = 8,
         .min_depth_reached = 4,
+        .record_witness_corpus = true,
     });
     defer bfs_res.deinit(gpa);
     try std.testing.expect(bfs_res.status == .completed or bfs_res.status == .budget_exhausted);
@@ -444,23 +445,22 @@ test "sinebar oracle: EtchHub ownership & history-rewind BFS + ShadowRunner + sh
     try bfs_res.expectAllPropertiesReached();
     try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_total);
     try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_reached);
+    try std.testing.expect(bfs_res.witness_corpus.len >= 3);
 
-    // 2. Model-vs-SUT ShadowRunner against the real EtchHub + EtchCompositor.
+    const mixed_rewind_witness = bfs_res.propertyWitness("reachable_mixed_history_rewind_rejected") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(mixed_rewind_witness.reached);
+    try std.testing.expect(mixed_rewind_witness.steps.len > 0);
+    try std.testing.expect(std.meta.activeTag(mixed_rewind_witness.steps[mixed_rewind_witness.steps.len - 1].action) == .replay_seek_zero);
+
+    // 2. Model-vs-SUT ShadowRunner replaying the full BFS-synthesized witness corpus
+    //    (properties + accepted/rejected action transitions) against the real EtchHub + EtchCompositor.
     const Runner = sinebar.ShadowRunner(EtchHubModel, EtchHubSut, EtchHubAction);
-    for ([_][]const u8{
-        "sometimes_both_clients_own_surfaces",
-        "sometimes_history_rewound",
-        "reachable_mixed_history_rewind_rejected",
-    }) |prop_name| {
-        const witness = bfs_res.propertyWitness(prop_name) orelse return error.TestUnexpectedResult;
-        try std.testing.expect(witness.reached);
-        try std.testing.expect(witness.steps.len > 0);
-        if (std.mem.eql(u8, prop_name, "reachable_mixed_history_rewind_rejected")) {
-            try std.testing.expect(std.meta.activeTag(witness.steps[witness.steps.len - 1].action) == .replay_seek_zero);
-        }
-        const replay = Runner.runTrace(witness.steps, .{});
-        try std.testing.expect(replay.passed);
-    }
+    const etch_corpus = try Runner.runCorpus(gpa, bfs_res.witness_corpus, .{
+        .require_all_properties = true,
+    });
+    try std.testing.expect(etch_corpus.passed);
+    try etch_corpus.expectAllPropertiesReached();
+    try std.testing.expectEqual(bfs_res.witness_corpus.len, etch_corpus.witnesses_run);
     const profile = sinebar.activeAuditProfile();
     const seeds: usize = if (profile == .deep) 32 else 8;
     const steps_per_seed: usize = if (profile == .deep) 64 else 32;
@@ -876,12 +876,14 @@ fn nextDualTrackStep(recreate_hits: *usize, prng: *std.Random.SplitMix64, _: usi
 test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + ShadowRunner" {
     const gpa = std.testing.allocator;
 
-    // 1. BFS model check enforcing two-state transition invariants (checkTransition).
+    // 1. BFS model check enforcing two-state transition invariants (checkTransition)
+    //    and synthesizing a concrete witness corpus across properties and action outcomes.
     const Bfs = sinebar.BfsModelChecker(DualTrackModel, DualTrackAction);
     var bfs_res = try Bfs.check(gpa, .{
         .max_states = 2048,
         .max_depth = 7,
         .min_depth_reached = 3,
+        .record_witness_corpus = true,
     });
     defer bfs_res.deinit(gpa);
     try std.testing.expect(bfs_res.status == .completed or bfs_res.status == .budget_exhausted);
@@ -889,20 +891,18 @@ test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + 
     try bfs_res.expectAllPropertiesReached();
     try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_total);
     try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_reached);
+    try std.testing.expect(bfs_res.witness_corpus.len >= 3);
 
-    // 2. Deterministic regression trace exercising recreate_surface, monotonic action_gen, and stale probes.
+    // 2. Replay the full BFS-synthesized witness corpus against the real DualTrackSurface,
+    //    then verify the targeted recreate/stale-probe regression trace with PropertyTracker.
     const Runner = sinebar.ShadowRunner(DualTrackModel, DualTrackSut, DualTrackAction);
-    for ([_][]const u8{
-        "sometimes_recreated_with_retained_input",
-        "sometimes_stale_surface_rejected",
-        "reachable_stale_node_rejected",
-    }) |prop_name| {
-        const witness = bfs_res.propertyWitness(prop_name) orelse return error.TestUnexpectedResult;
-        try std.testing.expect(witness.reached);
-        try std.testing.expect(witness.steps.len > 0);
-        const replay = Runner.runTrace(witness.steps, .{});
-        try std.testing.expect(replay.passed);
-    }
+    const dual_corpus = try Runner.runCorpus(gpa, bfs_res.witness_corpus, .{
+        .require_all_properties = true,
+    });
+    try std.testing.expect(dual_corpus.passed);
+    try dual_corpus.expectAllPropertiesReached();
+    try std.testing.expectEqual(bfs_res.witness_corpus.len, dual_corpus.witnesses_run);
+
     const recreate_regression_trace = [_]sinebar.TraceStep(DualTrackAction){
         .{ .action = .publish_btn_a },
         .{ .action = .present_retained },
@@ -916,8 +916,10 @@ test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + 
         .{ .action = .probe_stale_node_incarnation },
         .{ .action = .recreate_surface },
     };
-    const recreate_summary = Runner.runTrace(&recreate_regression_trace, .{});
+    var reg_props: sinebar.PropertyTracker(DualTrackModel) = .{};
+    const recreate_summary = Runner.runTraceObserving(&recreate_regression_trace, .{}, &reg_props);
     try std.testing.expect(recreate_summary.passed);
+    try reg_props.expectAllReached();
 
     // 2b. Projection-field sensitivity self-audit verifying every DualTrackModel.State field
     //     is observed by ShadowRunner.
