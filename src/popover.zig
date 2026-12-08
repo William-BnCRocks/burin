@@ -215,10 +215,12 @@ pub fn anchored(
         }
     }
 
-    const fits = pos[0] >= min_x - 1e-4 and
-        pos[1] >= min_y - 1e-4 and
-        pos[0] + w <= max_x + 1e-4 and
-        pos[1] + h <= max_y + 1e-4;
+    const eps_x = @max(@as(f32, 1e-4), @max(@abs(min_x), @abs(max_x)) * 1e-6);
+    const eps_y = @max(@as(f32, 1e-4), @max(@abs(min_y), @abs(max_y)) * 1e-6);
+    const fits = pos[0] >= min_x - eps_x and
+        pos[1] >= min_y - eps_y and
+        pos[0] + w <= max_x + eps_x and
+        pos[1] + h <= max_y + eps_y;
 
     return .{
         .rect = .{ pos[0], pos[1], w, h },
@@ -546,6 +548,12 @@ test "anchored() flips and clamps across safe-area insets and matches ui_verifie
     // Oversized overlay reports fits_safe_bounds = false cleanly.
     const oversized = anchored(.{ 20.0, 100.0, 40.0, 24.0 }, 500.0, 900.0, bounds, .bottom_start, .flip_and_clamp, 4.0);
     try std.testing.expect(!oversized.fits_safe_bounds);
+
+    // Large 4K coordinate scale clamping must account for f32 rounding in fits_safe_bounds.
+    const bounds_4k: AnchorBounds = .{ .viewport_w = 3840.0, .viewport_h = 2160.0, .margin = 8.2 };
+    const clamped_4k = anchored(.{ 3700.0, 100.0, 20.0, 20.0 }, 512.1, 100.0, bounds_4k, .bottom_start, .flip_and_clamp, 6.0);
+    try std.testing.expect(clamped_4k.clamped_x);
+    try std.testing.expect(clamped_4k.fits_safe_bounds);
 
     // Verify all fitted overlays pass ui_verifier safe-area enforcement with 0 violations.
     const OverlayScene = struct {

@@ -133,6 +133,113 @@ fn lensInteriorDiffers(a: []const u8, b: []const u8) bool {
     return false;
 }
 
+const DemoPack = burin.materials.MaterialPack(&.{
+    burin.materials.presets.rect,
+    burin.materials.presets.squircle,
+    burin.materials.presets.glass,
+});
+
+const MinimalPack = burin.materials.MaterialPack(&.{
+    burin.materials.presets.rect,
+    burin.materials.presets.squircle,
+});
+
+fn verifyMaterialPacksAndAnchoredOverlays(alloc: std.mem.Allocator) !void {
+    var buf: [16384]u8 = undefined;
+
+    var w = std.Io.Writer.fixed(&buf);
+    try MinimalPack.emitWgsl(&w);
+    if (std.mem.indexOf(u8, w.buffered(), "fn eval_mat_squircle(") == null) return error.MissingSquircleWgsl;
+    if (std.mem.indexOf(u8, w.buffered(), "sample_backdrop_blur") != null) return error.DeadCodeBlurEmitted;
+
+    w = std.Io.Writer.fixed(&buf);
+    try DemoPack.emitWgsl(&w);
+    if (std.mem.indexOf(u8, w.buffered(), "corner_radius: f32") == null) return error.MissingCornerRadiusWgsl;
+    if (std.mem.indexOf(u8, w.buffered(), "fn sample_backdrop_blur(") == null) return error.MissingBlurWgsl;
+
+    w = std.Io.Writer.fixed(&buf);
+    try DemoPack.emitMetal(&w);
+    if (std.mem.indexOf(u8, w.buffered(), "eval_material_pack(") == null) return error.MissingMetalPack;
+
+    w = std.Io.Writer.fixed(&buf);
+    try DemoPack.emitWebGl2(&w);
+    if (std.mem.indexOf(u8, w.buffered(), "evalMaterialPack(") == null) return error.MissingWebGl2Pack;
+
+    const byte_len: usize = @as(usize, VIEW_W) * @as(usize, VIEW_H) * 4;
+    const bg_pix = try alloc.alloc(u8, byte_len);
+    const out_a = try alloc.alloc(u8, byte_len);
+    const out_b = try alloc.alloc(u8, byte_len);
+    @memset(bg_pix, 36);
+    var bi: usize = 3;
+    while (bi < bg_pix.len) : (bi += 4) bg_pix[bi] = 255;
+
+    const bg_fb = burin.cpu_raster.Framebuffer.init(VIEW_W, VIEW_H, bg_pix);
+    var fb_a = burin.cpu_raster.Framebuffer.init(VIEW_W, VIEW_H, out_a);
+    var fb_b = burin.cpu_raster.Framebuffer.init(VIEW_W, VIEW_H, out_b);
+
+    const regions = [_]struct { id: u8, rect: [4]f32, rad: ?f32 }{
+        .{ .id = DemoPack.idOf("rect"), .rect = .{ 8, 10, 42, 36 }, .rad = 0.0 },
+        .{ .id = DemoPack.idOf("squircle"), .rect = .{ 58, 10, 42, 36 }, .rad = 6.0 },
+        .{ .id = DemoPack.idOf("glass"), .rect = .{ 108, 10, 42, 36 }, .rad = null },
+    };
+    for (regions) |entry| {
+        const rep = try DemoPack.verifyParity(entry.id, entry.rect, entry.rad, &bg_fb, &fb_a, &fb_b);
+        if (!rep.ok()) return error.MaterialParityMismatch;
+    }
+
+    // Verify all four corner anchored() overlays independently with ui_verifier safe-area checks.
+    const bounds: burin.AnchorBounds = .{
+        .viewport_w = @floatFromInt(VIEW_W),
+        .viewport_h = @floatFromInt(VIEW_H),
+        .safe_area = .{ 8.0, 8.0, 8.0, 8.0 },
+        .margin = 2.0,
+    };
+    const anchors = [_]struct { rect: [4]f32, placement: burin.AnchorPlacement }{
+        .{ .rect = .{ 12, 72, 24, 14 }, .placement = .bottom_start },
+        .{ .rect = .{ 124, 72, 24, 14 }, .placement = .bottom_end },
+        .{ .rect = .{ 12, 12, 24, 14 }, .placement = .top_start },
+        .{ .rect = .{ 124, 42, 24, 14 }, .placement = .right_center },
+    };
+    var overlay_insts: [anchors.len]burin.instance.Instance = undefined;
+    for (anchors, 0..) |a, idx| {
+        const solved = burin.anchored(a.rect, 48.0, 20.0, bounds, a.placement, .flip_and_clamp, 4.0);
+        if (!solved.fits_safe_bounds) return error.AnchoredOverlayOverflow;
+        overlay_insts[idx] = .{
+            .rect = solved.rect,
+            .fill_rgba = .{ 0.08, 0.14, 0.24, 0.92 },
+            .node_id = @intCast(idx + 1),
+        };
+    }
+
+    const OverlayScene = struct {
+        buf: [anchors.len]burin.instance.Instance,
+        tracked: u32,
+        pub fn renderFrame(self: *@This(), _: u32) !burin.ui_verifier.MotionFrame {
+            return .{
+                .instances = self.buf[0..anchors.len],
+                .tracked_node_id = self.tracked,
+                .is_animating = false,
+            };
+        }
+    };
+    for (0..anchors.len) |idx| {
+        var scene: OverlayScene = .{ .buf = overlay_insts, .tracked = @intCast(idx + 1) };
+        const mrep = try burin.ui_verifier.verifyMotionSequence(
+            &scene,
+            1,
+            @floatFromInt(VIEW_W),
+            @floatFromInt(VIEW_H),
+            .{ 0.04, 0.06, 0.11, 1.0 },
+            .{
+                .min_aa_ratio = 1.0,
+                .safe_area = bounds.safe_area,
+                .density = .{ .min_glyphs = 0, .max_empty_area_ratio = 1.0 },
+            },
+        );
+        if (mrep.safe_area_violations != 0) return error.SafeAreaViolation;
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const io = init.io;
@@ -165,6 +272,7 @@ pub fn main(init: std.process.Init) !void {
 
     const recipes_glass_only = try populateScene(upload, 1, true, false);
     try verifyShaderEmitters(&recipes_glass_only.glass, &recipes_glass_only.fx);
+    try verifyMaterialPacksAndAnchoredOverlays(alloc);
     backend.submit(upload, null, &fb_a);
     const glass_only_hash = fb_a.hash64();
     if (!lensInteriorDiffers(pixels_a, pixels_b)) return error.GlassPassHadNoEffect;

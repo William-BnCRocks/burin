@@ -217,7 +217,7 @@ test "sinebar.contract: wire layouts, bounded types, and executable module contr
     try std.testing.expect(v2_report.replay_hash != null);
 }
 
-test "Sinebar DifferentialOracle verifies MaterialPack CPU parity against effect_ir" {
+test "Sinebar DifferentialOracle verifies MaterialPack CPU parity against independent effect_ir recipes" {
     const gpa = std.testing.allocator;
     const Pack = burin.materials.MaterialPack(&.{
         burin.materials.presets.rect,
@@ -259,9 +259,30 @@ test "Sinebar DifferentialOracle verifies MaterialPack CPU parity against effect
         const ry: f32 = @floatFromInt(rand.uintLessThan(u32, 12));
         const rw: f32 = @floatFromInt(24 + rand.uintLessThan(u32, 24));
         const rh: f32 = @floatFromInt(16 + rand.uintLessThan(u32, 20));
-        const rep = try Pack.verifyParity(mat_id, .{ rx, ry, rw, rh }, null, &bg_fb, &fb_a, &fb_b);
-        try std.testing.expect(rep.ok());
-        try std.testing.expectEqual(@as(u8, 0), rep.max_channel_diff);
+        const region: [4]f32 = .{ rx, ry, rw, rh };
+        const rad_override: ?f32 = if ((case_idx % 4) == 3) 4.0 else null;
+
+        // Build expected EffectRecipe independently of Pack.recipeFor.
+        var expected: burin.effect_ir.EffectRecipe = .{ .region = region };
+        if (mat_id == 0) {
+            expected.corner_radius = rad_override orelse 8.0;
+            try expected.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ 0.14, 0.22, 0.36, 1.0 } });
+        } else if (mat_id == 1) {
+            expected.corner_radius = rad_override orelse 14.0;
+            try expected.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ 0.18, 0.44, 0.86, 1.0 } });
+            try expected.push(.{ .kind = .rim_specular, .p0 = 0.22, .color = .{ 1.0, 1.0, 1.0, 1.0 } });
+        } else {
+            expected.corner_radius = rad_override orelse 14.0;
+            try expected.push(.{ .kind = .offset_uv, .p0 = 4.0, .p1 = 1.5 });
+            try expected.push(.{ .kind = .box_blur, .p0 = 2.5 });
+            try expected.push(.{ .kind = .mix, .p0 = 0.18, .color = .{ 0.84, 0.92, 1.0, 0.18 } });
+            try expected.push(.{ .kind = .rim_specular, .p0 = 0.28, .color = .{ 1.0, 1.0, 1.0, 1.0 } });
+        }
+
+        @memcpy(out_a, bg_pix);
+        @memcpy(out_b, bg_pix);
+        try Pack.evalCpu(mat_id, region, rad_override, &bg_fb, &fb_a);
+        burin.effect_ir.evalCpu(&expected, &bg_fb, &fb_b);
         try std.testing.expectEqualSlices(u8, out_a, out_b);
     }
 }

@@ -21,6 +21,25 @@ fn formatF32Literal(buf: *[128]u8, value: f32, comptime suffix: []const u8) []co
     return buf[0..len];
 }
 
+fn clampFinite(val: f32, lo: f32, hi: f32) f32 {
+    if (std.math.isNan(val)) return lo;
+    return std.math.clamp(val, lo, hi);
+}
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
+
+fn checkedFramebufferBytes(width: u32, height: u32) error{InvalidFramebuffer}!usize {
+    const px = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch return error.InvalidFramebuffer;
+    return std.math.mul(usize, px, 4) catch return error.InvalidFramebuffer;
+}
+
 fn emitWgslHelpers(writer: anytype, need_chroma: bool, need_blur: bool) !void {
     if (!need_chroma and !need_blur) return;
     try writer.writeAll(
@@ -74,7 +93,7 @@ fn emitWgslHelpers(writer: anytype, need_chroma: bool, need_blur: bool) !void {
 
 fn emitWgslFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8, writer: anytype) !void {
     if (!recipe.isValid()) return error.InvalidEffectRecipe;
-    try writer.print("fn {s}(px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>) -> vec4<f32> {{\n", .{fn_name});
+    try writer.print("fn {s}(px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>, corner_radius: f32) -> vec4<f32> {{\n", .{fn_name});
     try writer.writeAll(
         \\    var uv = px;
         \\    var mask = 1.0;
@@ -83,19 +102,17 @@ fn emitWgslFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8, 
         \\    let half_sz = rect.zw * 0.5;
         \\    let center = rect.xy + half_sz;
         \\    let local = px - center;
+        \\    if (corner_radius > 0.0) {
+        \\        let q = abs(local) - (half_sz - vec2<f32>(corner_radius));
+        \\        let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - corner_radius;
+        \\        mask = min(mask, clamp(0.5 - d, 0.0, 1.0));
+        \\    }
         \\
     );
     var b0: [128]u8 = undefined;
     var b1: [128]u8 = undefined;
     var b2: [128]u8 = undefined;
     var b3: [128]u8 = undefined;
-    if (recipe.corner_radius > 0.0) {
-        const cr = formatF32Literal(&b0, recipe.corner_radius, "");
-        try writer.print(
-            "    {{ let q = abs(local) - (half_sz - vec2<f32>({s})); let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
-            .{ cr, cr },
-        );
-    }
     for (recipe.slice()) |op| {
         switch (op.kind) {
             .nop => {},
@@ -215,9 +232,9 @@ fn emitMetalHelpers(writer: anytype, need_chroma: bool, need_blur: bool) !void {
 fn emitMetalFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8, has_backdrop_param: bool, writer: anytype) !void {
     if (!recipe.isValid()) return error.InvalidEffectRecipe;
     if (has_backdrop_param) {
-        try writer.print("static inline float4 {s}(texture2d<float> backdrop_tex, float2 px, float4 rect, float2 vp) {{\n", .{fn_name});
+        try writer.print("static inline float4 {s}(texture2d<float> backdrop_tex, float2 px, float4 rect, float2 vp, float corner_radius) {{\n", .{fn_name});
     } else {
-        try writer.print("static inline float4 {s}(float2 px, float4 rect, float2 vp) {{\n", .{fn_name});
+        try writer.print("static inline float4 {s}(float2 px, float4 rect, float2 vp, float corner_radius) {{\n", .{fn_name});
     }
     try writer.writeAll(
         \\    float2 uv = px;
@@ -226,19 +243,17 @@ fn emitMetalFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8,
         \\    float4 col = float4(0.0f);
         \\    float2 half_sz = rect.zw * 0.5f;
         \\    float2 local = px - (rect.xy + half_sz);
+        \\    if (corner_radius > 0.0f) {
+        \\        float2 q = abs(local) - (half_sz - float2(corner_radius));
+        \\        float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - corner_radius;
+        \\        mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f));
+        \\    }
         \\
     );
     var b0: [128]u8 = undefined;
     var b1: [128]u8 = undefined;
     var b2: [128]u8 = undefined;
     var b3: [128]u8 = undefined;
-    if (recipe.corner_radius > 0.0) {
-        const cr = formatF32Literal(&b0, recipe.corner_radius, "f");
-        try writer.print(
-            "    {{ float2 q = abs(local) - (half_sz - float2({s})); float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - {s}; mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f)); }}\n",
-            .{ cr, cr },
-        );
-    }
     for (recipe.slice()) |op| {
         switch (op.kind) {
             .nop => {},
@@ -358,9 +373,9 @@ fn emitWebGl2Helpers(writer: anytype, need_chroma: bool, need_blur: bool) !void 
 fn emitWebGl2Function(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8, has_backdrop_param: bool, writer: anytype) !void {
     if (!recipe.isValid()) return error.InvalidEffectRecipe;
     if (has_backdrop_param) {
-        try writer.print("vec4 {s}(sampler2D backdrop_tex, vec2 px, vec4 rect, vec2 vp) {{\n", .{fn_name});
+        try writer.print("vec4 {s}(sampler2D backdrop_tex, vec2 px, vec4 rect, vec2 vp, float corner_radius) {{\n", .{fn_name});
     } else {
-        try writer.print("vec4 {s}(vec2 px, vec4 rect, vec2 vp) {{\n", .{fn_name});
+        try writer.print("vec4 {s}(vec2 px, vec4 rect, vec2 vp, float corner_radius) {{\n", .{fn_name});
     }
     try writer.writeAll(
         \\    vec2 uv = px;
@@ -369,19 +384,17 @@ fn emitWebGl2Function(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8
         \\    vec4 col = vec4(0.0);
         \\    vec2 half_sz = rect.zw * 0.5;
         \\    vec2 local = px - (rect.xy + half_sz);
+        \\    if (corner_radius > 0.0) {
+        \\        vec2 q = abs(local) - (half_sz - vec2(corner_radius));
+        \\        float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - corner_radius;
+        \\        mask = min(mask, clamp(0.5 - d, 0.0, 1.0));
+        \\    }
         \\
     );
     var b0: [128]u8 = undefined;
     var b1: [128]u8 = undefined;
     var b2: [128]u8 = undefined;
     var b3: [128]u8 = undefined;
-    if (recipe.corner_radius > 0.0) {
-        const cr = formatF32Literal(&b0, recipe.corner_radius, "");
-        try writer.print(
-            "    {{ vec2 q = abs(local) - (half_sz - vec2({s})); float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
-            .{ cr, cr },
-        );
-    }
     for (recipe.slice()) |op| {
         switch (op.kind) {
             .nop => {},
@@ -454,18 +467,27 @@ pub const MaterialSpec = struct {
     default_corner_radius: f32 = 0.0,
     ops: []const effect_ir.EffectOp,
 
+    /// Validates that `name` produces legal, non-reserved identifiers across WGSL,
+    /// Metal, and WebGL2 GLSL (no leading underscore or consecutive underscores).
     pub fn isValidName(name: []const u8) bool {
         if (name.len == 0 or name.len > MAX_MATERIAL_NAME_LEN) return false;
         const first = name[0];
-        if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z') or first == '_')) {
+        if (!((first >= 'a' and first <= 'z') or (first >= 'A' and first <= 'Z'))) {
             return false;
         }
+        var prev_underscore = false;
         for (name[1..]) |ch| {
             const ok = (ch >= 'a' and ch <= 'z') or
                 (ch >= 'A' and ch <= 'Z') or
                 (ch >= '0' and ch <= '9') or
                 ch == '_';
             if (!ok) return false;
+            if (ch == '_') {
+                if (prev_underscore) return false;
+                prev_underscore = true;
+            } else {
+                prev_underscore = false;
+            }
         }
         return true;
     }
@@ -521,7 +543,6 @@ pub const presets = struct {
         .name = "squircle",
         .default_corner_radius = 14.0,
         .ops = &.{
-            .{ .kind = .sdf_superellipse, .p0 = 14.0, .p1 = 4.0 },
             .{ .kind = .mix, .p0 = 1.0, .color = .{ 0.18, 0.44, 0.86, 1.0 } },
             .{ .kind = .rim_specular, .p0 = 0.22, .color = .{ 1.0, 1.0, 1.0, 1.0 } },
         },
@@ -531,7 +552,6 @@ pub const presets = struct {
         .name = "glass",
         .default_corner_radius = 14.0,
         .ops = &.{
-            .{ .kind = .sdf_superellipse, .p0 = 14.0, .p1 = 4.0 },
             .{ .kind = .offset_uv, .p0 = 4.0, .p1 = 1.5 },
             .{ .kind = .box_blur, .p0 = 2.5 },
             .{ .kind = .mix, .p0 = 0.18, .color = .{ 0.84, 0.92, 1.0, 0.18 } },
@@ -551,8 +571,8 @@ pub const presets = struct {
 };
 
 pub const ParityReport = struct {
-    checked_pixels: u32 = 0,
-    mismatched_pixels: u32 = 0,
+    checked_pixels: usize = 0,
+    mismatched_pixels: usize = 0,
     max_channel_diff: u8 = 0,
 
     pub fn ok(self: ParityReport) bool {
@@ -649,41 +669,43 @@ pub fn MaterialPack(comptime specs: []const MaterialSpec) type {
         }
 
         /// Emits dead-code-free WGSL for only the materials declared in this pack.
+        /// Callers pass `corner_radius` at runtime (matching `evalCpu` overrides).
         pub fn emitWgsl(writer: anytype) !void {
             try emitWgslHelpers(writer, uses_backdrop, uses_blur);
             inline for (specs) |spec| {
-                const recipe = try spec.toRecipe(.{ 0.0, 0.0, 1.0, 1.0 }, null, 0);
+                const recipe = try spec.toRecipe(.{ 0.0, 0.0, 1.0, 1.0 }, 0.0, 0);
                 try emitWgslFunction(&recipe, "eval_mat_" ++ spec.name, writer);
                 try writer.writeAll("\n");
             }
-            try writer.writeAll("fn eval_material_pack(mat_id: u32, px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>) -> vec4<f32> {\n");
+            try writer.writeAll("fn eval_material_pack(mat_id: u32, px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>, corner_radius: f32) -> vec4<f32> {\n");
             try writer.writeAll("    switch (mat_id) {\n");
             inline for (specs, 0..) |spec, idx| {
-                try writer.print("        case {d}u: {{ return eval_mat_{s}(px, rect, vp); }}\n", .{ idx, spec.name });
+                try writer.print("        case {d}u: {{ return eval_mat_{s}(px, rect, vp, corner_radius); }}\n", .{ idx, spec.name });
             }
             try writer.writeAll("        default: { return vec4<f32>(0.0, 0.0, 0.0, 0.0); }\n");
             try writer.writeAll("    }\n}\n");
         }
 
         /// Emits dead-code-free Metal MSL for only the materials declared in this pack.
+        /// Callers pass `corner_radius` at runtime (matching `evalCpu` overrides).
         pub fn emitMetal(writer: anytype) !void {
             try emitMetalHelpers(writer, uses_backdrop, uses_blur);
             inline for (specs) |spec| {
-                const recipe = try spec.toRecipe(.{ 0.0, 0.0, 1.0, 1.0 }, null, 0);
+                const recipe = try spec.toRecipe(.{ 0.0, 0.0, 1.0, 1.0 }, 0.0, 0);
                 try emitMetalFunction(&recipe, "eval_mat_" ++ spec.name, uses_backdrop, writer);
                 try writer.writeAll("\n");
             }
             if (uses_backdrop) {
-                try writer.writeAll("static inline float4 eval_material_pack(uint mat_id, texture2d<float> backdrop_tex, float2 px, float4 rect, float2 vp) {\n");
+                try writer.writeAll("static inline float4 eval_material_pack(uint mat_id, texture2d<float> backdrop_tex, float2 px, float4 rect, float2 vp, float corner_radius) {\n");
             } else {
-                try writer.writeAll("static inline float4 eval_material_pack(uint mat_id, float2 px, float4 rect, float2 vp) {\n");
+                try writer.writeAll("static inline float4 eval_material_pack(uint mat_id, float2 px, float4 rect, float2 vp, float corner_radius) {\n");
             }
             try writer.writeAll("    switch (mat_id) {\n");
             inline for (specs, 0..) |spec, idx| {
                 if (uses_backdrop) {
-                    try writer.print("        case {d}u: return eval_mat_{s}(backdrop_tex, px, rect, vp);\n", .{ idx, spec.name });
+                    try writer.print("        case {d}u: return eval_mat_{s}(backdrop_tex, px, rect, vp, corner_radius);\n", .{ idx, spec.name });
                 } else {
-                    try writer.print("        case {d}u: return eval_mat_{s}(px, rect, vp);\n", .{ idx, spec.name });
+                    try writer.print("        case {d}u: return eval_mat_{s}(px, rect, vp, corner_radius);\n", .{ idx, spec.name });
                 }
             }
             try writer.writeAll("        default: return float4(0.0f);\n");
@@ -691,31 +713,34 @@ pub fn MaterialPack(comptime specs: []const MaterialSpec) type {
         }
 
         /// Emits dead-code-free WebGL2 GLSL ES 3.00 for only the materials declared in this pack.
+        /// Callers pass `corner_radius` at runtime (matching `evalCpu` overrides).
         pub fn emitWebGl2(writer: anytype) !void {
             try emitWebGl2Helpers(writer, uses_backdrop, uses_blur);
             inline for (specs) |spec| {
-                const recipe = try spec.toRecipe(.{ 0.0, 0.0, 1.0, 1.0 }, null, 0);
+                const recipe = try spec.toRecipe(.{ 0.0, 0.0, 1.0, 1.0 }, 0.0, 0);
                 try emitWebGl2Function(&recipe, "evalMat_" ++ spec.name, uses_backdrop, writer);
                 try writer.writeAll("\n");
             }
             if (uses_backdrop) {
-                try writer.writeAll("vec4 evalMaterialPack(int mat_id, sampler2D backdrop_tex, vec2 px, vec4 rect, vec2 vp) {\n");
+                try writer.writeAll("vec4 evalMaterialPack(int mat_id, sampler2D backdrop_tex, vec2 px, vec4 rect, vec2 vp, float corner_radius) {\n");
             } else {
-                try writer.writeAll("vec4 evalMaterialPack(int mat_id, vec2 px, vec4 rect, vec2 vp) {\n");
+                try writer.writeAll("vec4 evalMaterialPack(int mat_id, vec2 px, vec4 rect, vec2 vp, float corner_radius) {\n");
             }
             inline for (specs, 0..) |spec, idx| {
                 const kw = if (idx == 0) "if" else "else if";
                 if (uses_backdrop) {
-                    try writer.print("    {s} (mat_id == {d}) return evalMat_{s}(backdrop_tex, px, rect, vp);\n", .{ kw, idx, spec.name });
+                    try writer.print("    {s} (mat_id == {d}) return evalMat_{s}(backdrop_tex, px, rect, vp, corner_radius);\n", .{ kw, idx, spec.name });
                 } else {
-                    try writer.print("    {s} (mat_id == {d}) return evalMat_{s}(px, rect, vp);\n", .{ kw, idx, spec.name });
+                    try writer.print("    {s} (mat_id == {d}) return evalMat_{s}(px, rect, vp, corner_radius);\n", .{ kw, idx, spec.name });
                 }
             }
             try writer.writeAll("    return vec4(0.0);\n}\n");
         }
 
         /// Verifies 0-pixel-diff CPU parity between `MaterialPack.evalCpu` and the
-        /// direct `effect_ir.evalCpu` reference over `region`.
+        /// direct `effect_ir.evalCpu` reference over the clipped `region`.
+        /// Validates dimensions, capacities, and non-overlapping storage across all
+        /// three framebuffers before mutating either output.
         pub fn verifyParity(
             mat_id: u8,
             region: [4]f32,
@@ -723,36 +748,81 @@ pub fn MaterialPack(comptime specs: []const MaterialSpec) type {
             backdrop: *const cpu_raster.Framebuffer,
             out_pack: *cpu_raster.Framebuffer,
             out_ref: *cpu_raster.Framebuffer,
-        ) error{ InvalidMaterialId, InvalidEffectRecipe }!ParityReport {
+        ) error{ InvalidMaterialId, InvalidEffectRecipe, InvalidFramebuffer }!ParityReport {
             const recipe = try recipeFor(mat_id, region, corner_radius_override, 0);
-            @memcpy(out_pack.pixels[0..backdrop.pixels.len], backdrop.pixels);
-            @memcpy(out_ref.pixels[0..backdrop.pixels.len], backdrop.pixels);
+            if (backdrop.width != out_pack.width or backdrop.height != out_pack.height or
+                backdrop.width != out_ref.width or backdrop.height != out_ref.height)
+            {
+                return error.InvalidFramebuffer;
+            }
+            const required_bytes = try checkedFramebufferBytes(backdrop.width, backdrop.height);
+            if (backdrop.pixels.len < required_bytes or
+                out_pack.pixels.len < required_bytes or
+                out_ref.pixels.len < required_bytes)
+            {
+                return error.InvalidFramebuffer;
+            }
+            if (slicesOverlap(backdrop.pixels[0..required_bytes], out_pack.pixels[0..required_bytes]) or
+                slicesOverlap(backdrop.pixels[0..required_bytes], out_ref.pixels[0..required_bytes]) or
+                slicesOverlap(out_pack.pixels[0..required_bytes], out_ref.pixels[0..required_bytes]))
+            {
+                return error.InvalidFramebuffer;
+            }
+
+            if (required_bytes > 0) {
+                @memcpy(out_pack.pixels[0..required_bytes], backdrop.pixels[0..required_bytes]);
+                @memcpy(out_ref.pixels[0..required_bytes], backdrop.pixels[0..required_bytes]);
+            }
 
             try evalCpu(mat_id, region, corner_radius_override, backdrop, out_pack);
             effect_ir.evalCpu(&recipe, backdrop, out_ref);
 
             var report: ParityReport = .{};
-            const total_px: u32 = backdrop.width * backdrop.height;
-            report.checked_pixels = total_px;
-            var p: usize = 0;
-            while (p < @as(usize, total_px) * 4) : (p += 4) {
-                var px_diff = false;
-                var ch: usize = 0;
-                while (ch < 4) : (ch += 1) {
-                    const a = out_pack.pixels[p + ch];
-                    const b = out_ref.pixels[p + ch];
-                    const d: u8 = if (a >= b) a - b else b - a;
-                    if (d > report.max_channel_diff) report.max_channel_diff = d;
-                    if (d != 0) px_diff = true;
+            if (backdrop.width == 0 or backdrop.height == 0 or region[2] <= 0.0 or region[3] <= 0.0) {
+                return report;
+            }
+
+            const rx0: u32 = @intFromFloat(clampFinite(@floor(region[0]), 0.0, @as(f32, @floatFromInt(backdrop.width))));
+            const ry0: u32 = @intFromFloat(clampFinite(@floor(region[1]), 0.0, @as(f32, @floatFromInt(backdrop.height))));
+            const rx1: u32 = @intFromFloat(clampFinite(@ceil(region[0] + region[2]), 0.0, @as(f32, @floatFromInt(backdrop.width))));
+            const ry1: u32 = @intFromFloat(clampFinite(@ceil(region[1] + region[3]), 0.0, @as(f32, @floatFromInt(backdrop.height))));
+            if (rx0 >= rx1 or ry0 >= ry1) return report;
+
+            var py: u32 = ry0;
+            while (py < ry1) : (py += 1) {
+                const row_off: usize = @as(usize, py) * @as(usize, backdrop.width) * 4;
+                var px: u32 = rx0;
+                while (px < rx1) : (px += 1) {
+                    const p: usize = row_off + @as(usize, px) * 4;
+                    report.checked_pixels += 1;
+                    var px_diff = false;
+                    var ch: usize = 0;
+                    while (ch < 4) : (ch += 1) {
+                        const a = out_pack.pixels[p + ch];
+                        const b = out_ref.pixels[p + ch];
+                        const d: u8 = if (a >= b) a - b else b - a;
+                        if (d > report.max_channel_diff) report.max_channel_diff = d;
+                        if (d != 0) px_diff = true;
+                    }
+                    if (px_diff) report.mismatched_pixels += 1;
                 }
-                if (px_diff) report.mismatched_pixels += 1;
             }
             return report;
         }
     };
 }
 
-test "Minimal MaterialPack (rect + squircle) emits dead-code-free WGSL/Metal/WebGL2 and 0-diff CPU parity" {
+test "MaterialSpec.isValidName rejects reserved WebGL2 underscore patterns" {
+    try std.testing.expect(MaterialSpec.isValidName("rect"));
+    try std.testing.expect(MaterialSpec.isValidName("poster_gradient"));
+    try std.testing.expect(MaterialSpec.isValidName("Glass2_v1"));
+    try std.testing.expect(!MaterialSpec.isValidName(""));
+    try std.testing.expect(!MaterialSpec.isValidName("_rect"));
+    try std.testing.expect(!MaterialSpec.isValidName("my__rect"));
+    try std.testing.expect(!MaterialSpec.isValidName("2fast"));
+}
+
+test "Minimal MaterialPack (rect + squircle) emits dead-code-free WGSL/Metal/WebGL2 with corner_radius and 0-diff CPU parity" {
     const gpa = std.testing.allocator;
     const MinimalPack = MaterialPack(&.{
         presets.rect,
@@ -770,9 +840,9 @@ test "Minimal MaterialPack (rect + squircle) emits dead-code-free WGSL/Metal/Web
     var w = std.Io.Writer.fixed(&buf);
     try MinimalPack.emitWgsl(&w);
     const wgsl = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn eval_mat_rect(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn eval_mat_squircle(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn eval_material_pack(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn eval_mat_rect(px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>, corner_radius: f32)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn eval_mat_squircle(px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>, corner_radius: f32)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn eval_material_pack(mat_id: u32, px: vec2<f32>, rect: vec4<f32>, vp: vec2<f32>, corner_radius: f32)") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "sample_backdrop_texel") == null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "sample_backdrop_blur") == null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "eval_mat_glass") == null);
@@ -780,15 +850,15 @@ test "Minimal MaterialPack (rect + squircle) emits dead-code-free WGSL/Metal/Web
     w = std.Io.Writer.fixed(&buf);
     try MinimalPack.emitMetal(&w);
     const msl = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, msl, "eval_mat_rect(float2 px") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msl, "eval_mat_squircle(float2 px") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "eval_mat_rect(float2 px, float4 rect, float2 vp, float corner_radius)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl, "eval_mat_squircle(float2 px, float4 rect, float2 vp, float corner_radius)") != null);
     try std.testing.expect(std.mem.indexOf(u8, msl, "sample_backdrop_blur") == null);
 
     w = std.Io.Writer.fixed(&buf);
     try MinimalPack.emitWebGl2(&w);
     const glsl = w.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, glsl, "vec4 evalMat_rect(vec2 px") != null);
-    try std.testing.expect(std.mem.indexOf(u8, glsl, "vec4 evalMat_squircle(vec2 px") != null);
+    try std.testing.expect(std.mem.indexOf(u8, glsl, "vec4 evalMat_rect(vec2 px, vec4 rect, vec2 vp, float corner_radius)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, glsl, "vec4 evalMat_squircle(vec2 px, vec4 rect, vec2 vp, float corner_radius)") != null);
     try std.testing.expect(std.mem.indexOf(u8, glsl, "sampleBackdropBlur") == null);
 
     const w_px: u32 = 96;
@@ -800,24 +870,68 @@ test "Minimal MaterialPack (rect + squircle) emits dead-code-free WGSL/Metal/Web
     const out_b = try gpa.alloc(u8, w_px * h_px * 4);
     defer gpa.free(out_b);
 
-    @memset(bg_pix, 28);
-    var i: usize = 3;
-    while (i < bg_pix.len) : (i += 4) bg_pix[i] = 255;
-
+    @memset(bg_pix, 0);
     const bg_fb: cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = bg_pix };
     var fb_a: cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = out_a };
     var fb_b: cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = out_b };
 
     const rep_rect = try MinimalPack.verifyParity(MinimalPack.idOf("rect"), .{ 8, 8, 36, 44 }, null, &bg_fb, &fb_a, &fb_b);
     try std.testing.expect(rep_rect.ok());
+    try std.testing.expectEqual(@as(usize, 36 * 44), rep_rect.checked_pixels);
     try std.testing.expectEqual(@as(u8, 0), rep_rect.max_channel_diff);
 
-    const rep_squircle = try MinimalPack.verifyParity(MinimalPack.idOf("squircle"), .{ 50, 8, 38, 44 }, null, &bg_fb, &fb_a, &fb_b);
-    try std.testing.expect(rep_squircle.ok());
-    try std.testing.expectEqual(@as(u8, 0), rep_squircle.max_channel_diff);
+    // Non-default corner_radius_override = 0.0 must paint corner pixel (0, 0), whereas default 14.0 clips it.
+    const rep_sharp = try MinimalPack.verifyParity(MinimalPack.idOf("squircle"), .{ 0, 0, 32, 32 }, 0.0, &bg_fb, &fb_a, &fb_b);
+    try std.testing.expect(rep_sharp.ok());
+    try std.testing.expectEqual(@as(u8, 255), out_a[3]);
+
+    const rep_round = try MinimalPack.verifyParity(MinimalPack.idOf("squircle"), .{ 0, 0, 32, 32 }, null, &bg_fb, &fb_a, &fb_b);
+    try std.testing.expect(rep_round.ok());
+    try std.testing.expectEqual(@as(u8, 0), out_a[3]);
 
     try std.testing.expectError(error.InvalidMaterialId, MinimalPack.evalCpu(99, .{ 0, 0, 16, 16 }, null, &bg_fb, &fb_a));
     try std.testing.expectError(error.InvalidEffectRecipe, MinimalPack.evalCpu(0, .{ 0, 0, -5, 16 }, null, &bg_fb, &fb_a));
+}
+
+test "verifyParity validates framebuffer bounds, overlap, extra backdrop capacity, and off-screen regions" {
+    const MinimalPack = MaterialPack(&.{presets.rect});
+
+    // Oversized 1x1 backdrop (8 bytes) with exact-fit 4-byte outputs must succeed without out-of-bounds copy.
+    var bg_over: [8]u8 = .{ 10, 20, 30, 255, 99, 99, 99, 99 };
+    var out_a_exact: [4]u8 = .{ 0, 0, 0, 0 };
+    var out_b_exact: [4]u8 = .{ 0, 0, 0, 0 };
+    const fb_bg_over: cpu_raster.Framebuffer = .{ .width = 1, .height = 1, .pixels = &bg_over };
+    var fb_a_exact: cpu_raster.Framebuffer = .{ .width = 1, .height = 1, .pixels = &out_a_exact };
+    var fb_b_exact: cpu_raster.Framebuffer = .{ .width = 1, .height = 1, .pixels = &out_b_exact };
+
+    const ok_rep = try MinimalPack.verifyParity(0, .{ 0, 0, 1, 1 }, 0.0, &fb_bg_over, &fb_a_exact, &fb_b_exact);
+    try std.testing.expect(ok_rep.ok());
+    try std.testing.expectEqual(@as(usize, 1), ok_rep.checked_pixels);
+
+    // Empty / off-screen region must report checked_pixels = 0 and ok() == false.
+    const empty_rep = try MinimalPack.verifyParity(0, .{ 10, 10, 4, 4 }, 0.0, &fb_bg_over, &fb_a_exact, &fb_b_exact);
+    try std.testing.expectEqual(@as(usize, 0), empty_rep.checked_pixels);
+    try std.testing.expect(!empty_rep.ok());
+
+    const zero_w_rep = try MinimalPack.verifyParity(0, .{ 0, 0, 0, 1 }, 0.0, &fb_bg_over, &fb_a_exact, &fb_b_exact);
+    try std.testing.expectEqual(@as(usize, 0), zero_w_rep.checked_pixels);
+    try std.testing.expect(!zero_w_rep.ok());
+
+    // Overlapping out_pack and out_ref must be rejected before rendering.
+    try std.testing.expectError(
+        error.InvalidFramebuffer,
+        MinimalPack.verifyParity(0, .{ 0, 0, 1, 1 }, 0.0, &fb_bg_over, &fb_a_exact, &fb_a_exact),
+    );
+
+    // Undersized second output must fail without mutating the first output.
+    var short_buf: [2]u8 = .{ 0, 0 };
+    out_a_exact = .{ 7, 8, 9, 10 };
+    var fb_short: cpu_raster.Framebuffer = .{ .width = 1, .height = 1, .pixels = &short_buf };
+    try std.testing.expectError(
+        error.InvalidFramebuffer,
+        MinimalPack.verifyParity(0, .{ 0, 0, 1, 1 }, 0.0, &fb_bg_over, &fb_a_exact, &fb_short),
+    );
+    try std.testing.expectEqualSlices(u8, &.{ 7, 8, 9, 10 }, &out_a_exact);
 }
 
 test "Backdrop MaterialPack (rect + squircle + glass) emits backdrop helpers and achieves 0-diff CPU parity" {
@@ -840,11 +954,11 @@ test "Backdrop MaterialPack (rect + squircle + glass) emits backdrop helpers and
 
     w = std.Io.Writer.fixed(&buf);
     try ChromePack.emitMetal(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "eval_material_pack(uint mat_id, texture2d<float> backdrop_tex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "eval_material_pack(uint mat_id, texture2d<float> backdrop_tex, float2 px, float4 rect, float2 vp, float corner_radius)") != null);
 
     w = std.Io.Writer.fixed(&buf);
     try ChromePack.emitWebGl2(&w);
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "evalMaterialPack(int mat_id, sampler2D backdrop_tex") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "evalMaterialPack(int mat_id, sampler2D backdrop_tex, vec2 px, vec4 rect, vec2 vp, float corner_radius)") != null);
 
     const w_px: u32 = 96;
     const h_px: u32 = 64;
@@ -873,6 +987,7 @@ test "Backdrop MaterialPack (rect + squircle + glass) emits backdrop helpers and
 
     const rep_glass = try ChromePack.verifyParity(ChromePack.idOf("glass"), .{ 12, 10, 72, 44 }, null, &bg_fb, &fb_a, &fb_b);
     try std.testing.expect(rep_glass.ok());
+    try std.testing.expectEqual(@as(usize, 72 * 44), rep_glass.checked_pixels);
     try std.testing.expectEqual(@as(u8, 0), rep_glass.max_channel_diff);
     try std.testing.expect(!std.mem.eql(u8, bg_pix, out_a));
 }
