@@ -152,6 +152,10 @@ static int verify_layered_demand_driven_policy(void) {
     }
 
     /* 4. Size-versioned BurinWin32SurfaceOptions layout monotonicity */
+    if (sizeof(size_t) == 8 && offsetof(BurinWin32SurfaceOptions, layered_alpha) < 24U) {
+        fprintf(stderr, "BurinWin32SurfaceOptions layered_alpha overlaps legacy 24-byte v1 tail padding\n");
+        return 0;
+    }
     if (sizeof(BurinWin32SurfaceOptions) < offsetof(BurinWin32SurfaceOptions, topmost) + sizeof(int)) {
         fprintf(stderr, "BurinWin32SurfaceOptions size regression\n");
         return 0;

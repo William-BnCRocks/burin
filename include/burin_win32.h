@@ -91,6 +91,7 @@ typedef struct BurinWin32SurfaceOptions {
     int                     borderless;          /* 1 = borderless WS_POPUP frame */
     BurinWin32SurfaceAnchor anchor;              /* Work-area placement policy on create/show/reopen/display-change */
     uint32_t                anchor_inset_px;     /* Logical (96-DPI) inset from work-area edges (0 defaults to 12px when anchored) */
+    uint32_t                reserved_v1_pad;     /* Explicit tail padding matching legacy 24-byte v1 struct on 64-bit ABI; must be 0 */
     int                     layered_alpha;       /* 1 = WS_EX_LAYERED + UpdateLayeredWindow premultiplied per-pixel alpha */
     int                     demand_driven_timer; /* 1 = arm SetTimer only when visible and dirty/animating; KillTimer when idle/hidden */
     int                     topmost;             /* 1 = explicit HWND_TOPMOST z-band; 0 = default (topmost only for tray/light-dismiss popups) */
