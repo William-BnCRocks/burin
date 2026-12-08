@@ -51,6 +51,8 @@ const EtchHubModel = struct {
         history_mixed: bool = false,
         /// Outcome of the most recent command (0 = ok, 1 = rejected/err).
         last_rejected: bool = false,
+        /// True iff the most recent action was a rejected `replay_seek_zero`.
+        last_rewind_rejected: bool = false,
     };
 
     pub const max_actions: usize = 16;
@@ -84,6 +86,7 @@ const EtchHubModel = struct {
 
     pub fn step(state: *State, action: EtchHubAction) void {
         state.last_rejected = false;
+        state.last_rewind_rejected = false;
         switch (action) {
             .connect => |slot| {
                 if (state.connected[slot]) {
@@ -149,11 +152,13 @@ const EtchHubModel = struct {
             .replay_seek_zero => |slot| {
                 if (!state.connected[slot]) {
                     state.last_rejected = true;
+                    state.last_rewind_rejected = true;
                     return;
                 }
                 const cid = state.client_ids[slot];
                 if (connectedCount(state) > 1 or historyHasForeign(state, cid)) {
                     state.last_rejected = true;
+                    state.last_rewind_rejected = true;
                     return;
                 }
                 // Rewinding to 0 clears all live surfaces and resets history_cursor to 0
@@ -230,8 +235,8 @@ const EtchHubModel = struct {
         return state.history_len > 0 and state.history_cursor == 0;
     }
 
-    pub fn reachable_mixed_history_rejection(state: *const State) bool {
-        return state.history_mixed and state.last_rejected;
+    pub fn reachable_mixed_history_rewind_rejected(state: *const State) bool {
+        return state.history_mixed and connectedCount(state) == 1 and state.last_rewind_rejected;
     }
 };
 
@@ -243,6 +248,7 @@ const EtchHubSut = struct {
     client_ids: [2]u32 = .{ 0, 0 },
     seq: u32 = 1,
     last_rejected: bool = false,
+    last_rewind_rejected: bool = false,
     inject_cross_client_destroy_bug: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !EtchHubSut {
@@ -288,6 +294,7 @@ const EtchHubSut = struct {
 
     pub fn step(self: *EtchHubSut, action: EtchHubAction) void {
         self.last_rejected = false;
+        self.last_rewind_rejected = false;
         switch (action) {
             .connect => |slot| {
                 if (self.connected[slot]) {
@@ -354,6 +361,7 @@ const EtchHubSut = struct {
             .replay_seek_zero => |slot| {
                 if (!self.connected[slot]) {
                     self.last_rejected = true;
+                    self.last_rewind_rejected = true;
                     return;
                 }
                 var cmd: protocol.Command = .{
@@ -361,6 +369,7 @@ const EtchHubSut = struct {
                     .payload = .{ .replay_seek = .{ .target_len = 0 } },
                 };
                 self.last_rejected = self.sendCommandAndCheckRejected(self.client_ids[slot], &cmd);
+                self.last_rewind_rejected = self.last_rejected;
             },
         }
     }
@@ -394,6 +403,7 @@ const EtchHubSut = struct {
             .history_single_owner = single_owner,
             .history_mixed = mixed,
             .last_rejected = self.last_rejected,
+            .last_rewind_rejected = self.last_rewind_rejected,
         };
     }
 
@@ -440,11 +450,14 @@ test "sinebar oracle: EtchHub ownership & history-rewind BFS + ShadowRunner + sh
     for ([_][]const u8{
         "sometimes_both_clients_own_surfaces",
         "sometimes_history_rewound",
-        "reachable_mixed_history_rejection",
+        "reachable_mixed_history_rewind_rejected",
     }) |prop_name| {
         const witness = bfs_res.propertyWitness(prop_name) orelse return error.TestUnexpectedResult;
         try std.testing.expect(witness.reached);
         try std.testing.expect(witness.steps.len > 0);
+        if (std.mem.eql(u8, prop_name, "reachable_mixed_history_rewind_rejected")) {
+            try std.testing.expect(std.meta.activeTag(witness.steps[witness.steps.len - 1].action) == .replay_seek_zero);
+        }
         const replay = Runner.runTrace(witness.steps, .{});
         try std.testing.expect(replay.passed);
     }
