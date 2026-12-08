@@ -1,29 +1,35 @@
 /*
  * Burin Win32 D3D12 Etch External-Texture Producer/Consumer Proof
  *
- * Proves native D3D12 cross-device shared-texture presentation through Burin's
- * Etch wire protocol using only existing public C-ABI APIs (include/burin.h):
+ * Proves native D3D12 cross-process, cross-device shared-texture presentation
+ * through Burin's Etch wire protocol using only existing public C-ABI APIs
+ * (include/burin.h):
  *
- *   1. Producer D3D12 device creates a shared R8G8B8A8_UNORM render-target
- *      texture (D3D12_HEAP_FLAG_SHARED) and exports a Win32 NT HANDLE via
- *      ID3D12Device::CreateSharedHandle.
+ *   1. Producer process creates a D3D12 device on a hardware DXGI adapter
+ *      (falling back to WARP when no hardware D3D12 adapter is present, or
+ *      when --warp is passed), allocates a shared R8G8B8A8_UNORM render-target
+ *      texture (D3D12_HEAP_FLAG_SHARED), and exports an inheritable Win32 NT
+ *      HANDLE via ID3D12Device::CreateSharedHandle.
  *   2. Producer clears a deterministic two-color pixel oracle (left/right halves)
  *      via ClearRenderTargetView, transitions RENDER_TARGET -> COMMON, and
  *      waits on its GPU fence (recording wait time in microseconds).
  *   3. Etch compositor registers surface 1 (BURIN_OP_CREATE_SURFACE) and binds
- *      the NT handle + dimensions via BURIN_OP_ATTACH_EXTERNAL_SURFACE,
- *      verifying BURIN_RESP_SURFACE_INFO echoes the exact handle, PID, and size.
- *   4. Consumer D3D12 device opens the NT handle from SurfaceInfo.external_handle
- *      via ID3D12Device::OpenSharedHandle, copies the texture to a readback
- *      buffer, records copy count and fence wait time, and asserts exact
- *      two-color pixel oracle equality.
+ *      the NT handle + producer PID + dimensions via
+ *      BURIN_OP_ATTACH_EXTERNAL_SURFACE, verifying BURIN_RESP_SURFACE_INFO
+ *      echoes the exact handle, PID, and size.
+ *   4. Separate consumer OS process (spawned with the same adapter LUID and
+ *      asserting consumer_pid != producer_pid, guaranteeing an independent
+ *      ID3D12Device rather than D3D12's per-process adapter singleton) opens
+ *      SurfaceInfo.external_handle via ID3D12Device::OpenSharedHandle, copies
+ *      the texture to a readback buffer, records fence wait time, and asserts
+ *      exact two-color pixel oracle equality.
  *   5. Focus & input routing: BURIN_OP_FOCUS_SURFACE + BURIN_OP_FORWARD_INPUT
  *      deliver surface-local pointer coordinates; producer reacts by flipping
- *      the two-color palette and consumer verifies the updated frame.
+ *      the two-color palette and a consumer process verifies the updated frame.
  *   6. Resize & texture lifetime: BURIN_OP_SET_SURFACE_BOUNDS resizes from
  *      256x128 to 512x256, producer allocates & attaches a new shared texture,
- *      consumer opens the new handle, releases the old texture and closes the
- *      old NT handle cleanly, and asserts the resized 512x256 pixel oracle.
+ *      retires and closes the old texture/NT handle cleanly, and a consumer
+ *      process opens the new handle and asserts the resized 512x256 oracle.
  *   7. Teardown: BURIN_OP_DESTROY_SURFACE rejects subsequent forwarded input
  *      with BURIN_ERR_SURFACE_NOT_FOUND, and all D3D12/NT handles are released.
  *
@@ -44,6 +50,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,10 +65,12 @@
 typedef struct EtchCreateSurfacePayload {
     uint32_t surface_id;
     uint32_t root_node_id;
+    int32_t  z_layer;
+    uint32_t flags;
     float    bounds[4];
     uint8_t  title_len;
     uint8_t  title[31];
-    uint8_t  _pad[56];
+    uint8_t  _pad[48];
 } EtchCreateSurfacePayload;
 
 typedef struct EtchDestroySurfacePayload {
@@ -146,14 +155,48 @@ typedef struct EtchRespInputForwardedPayload {
 } EtchRespInputForwardedPayload;
 
 _Static_assert(sizeof(EtchCreateSurfacePayload) == 112, "EtchCreateSurfacePayload size");
+_Static_assert(offsetof(EtchCreateSurfacePayload, z_layer) == 8, "EtchCreateSurfacePayload.z_layer offset");
+_Static_assert(offsetof(EtchCreateSurfacePayload, flags) == 12, "EtchCreateSurfacePayload.flags offset");
+_Static_assert(offsetof(EtchCreateSurfacePayload, bounds) == 16, "EtchCreateSurfacePayload.bounds offset");
+_Static_assert(offsetof(EtchCreateSurfacePayload, title_len) == 32, "EtchCreateSurfacePayload.title_len offset");
+
 _Static_assert(sizeof(EtchDestroySurfacePayload) == 112, "EtchDestroySurfacePayload size");
 _Static_assert(sizeof(EtchFocusSurfacePayload) == 112, "EtchFocusSurfacePayload size");
+
 _Static_assert(sizeof(EtchAttachExternalPayload) == 112, "EtchAttachExternalPayload size");
+_Static_assert(offsetof(EtchAttachExternalPayload, external_handle) == 8, "EtchAttachExternalPayload.external_handle offset");
+_Static_assert(offsetof(EtchAttachExternalPayload, tex_width) == 20, "EtchAttachExternalPayload.tex_width offset");
+
 _Static_assert(sizeof(EtchForwardInputPayload) == 112, "EtchForwardInputPayload size");
+_Static_assert(offsetof(EtchForwardInputPayload, x) == 8, "EtchForwardInputPayload.x offset");
 _Static_assert(sizeof(EtchSetSurfaceBoundsPayload) == 112, "EtchSetSurfaceBoundsPayload size");
+_Static_assert(offsetof(EtchSetSurfaceBoundsPayload, bounds) == 4, "EtchSetSurfaceBoundsPayload.bounds offset");
+
 _Static_assert(sizeof(EtchRespErrPayload) == 112, "EtchRespErrPayload size");
 _Static_assert(sizeof(EtchRespSurfaceInfoPayload) == 112, "EtchRespSurfaceInfoPayload size");
+_Static_assert(offsetof(EtchRespSurfaceInfoPayload, bounds) == 16, "EtchRespSurfaceInfoPayload.bounds offset");
+_Static_assert(offsetof(EtchRespSurfaceInfoPayload, external_handle) == 64, "EtchRespSurfaceInfoPayload.external_handle offset");
+_Static_assert(offsetof(EtchRespSurfaceInfoPayload, kind) == 84, "EtchRespSurfaceInfoPayload.kind offset");
+
 _Static_assert(sizeof(EtchRespInputForwardedPayload) == 112, "EtchRespInputForwardedPayload size");
+_Static_assert(offsetof(EtchRespInputForwardedPayload, surface_id) == 8, "EtchRespInputForwardedPayload.surface_id offset");
+_Static_assert(offsetof(EtchRespInputForwardedPayload, local_x) == 16, "EtchRespInputForwardedPayload.local_x offset");
+
+/* =========================================================================
+ * Palettes (Shared Between Producer and Consumer Processes)
+ * ========================================================================= */
+
+/* Palette A: #E63946 (left) / #1D3557 (right) */
+static const float   PAL_A_LEFT_F[4]  = { 230.0f / 255.0f, 57.0f / 255.0f, 70.0f / 255.0f, 1.0f };
+static const float   PAL_A_RIGHT_F[4] = { 29.0f / 255.0f, 53.0f / 255.0f, 87.0f / 255.0f, 1.0f };
+static const uint8_t PAL_A_LEFT_U[4]  = { 230, 57, 70, 255 };
+static const uint8_t PAL_A_RIGHT_U[4] = { 29, 53, 87, 255 };
+
+/* Palette B (after click): #2A9D8F (left) / #E9C46A (right) */
+static const float   PAL_B_LEFT_F[4]  = { 42.0f / 255.0f, 157.0f / 255.0f, 143.0f / 255.0f, 1.0f };
+static const float   PAL_B_RIGHT_F[4] = { 233.0f / 255.0f, 196.0f / 255.0f, 106.0f / 255.0f, 1.0f };
+static const uint8_t PAL_B_LEFT_U[4]  = { 42, 157, 143, 255 };
+static const uint8_t PAL_B_RIGHT_U[4] = { 233, 196, 106, 255 };
 
 /* =========================================================================
  * Minimal Etch Frame Checksum & Dispatch Helpers
@@ -422,10 +465,16 @@ static int producer_create_shared_texture(D3D12Node *producer, uint32_t w, uint3
         return 0;
     }
 
+    /* Inheritable NT handle so the independent consumer process opens it cleanly. */
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
     hr = ID3D12Device_CreateSharedHandle(
         producer->device,
         (ID3D12DeviceChild *)out->resource,
-        NULL,
+        &sa,
         GENERIC_ALL,
         NULL,
         &out->nt_handle
@@ -500,8 +549,7 @@ static int consumer_copy_and_verify(
     uint32_t        w,
     uint32_t        h,
     const uint8_t   exp_left[4],
-    const uint8_t   exp_right[4],
-    uint32_t       *copy_count_io
+    const uint8_t   exp_right[4]
 ) {
     const uint32_t row_pitch = ((w * 4U) + (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1U)) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1U);
     const uint64_t buf_bytes = (uint64_t)row_pitch * (uint64_t)h;
@@ -568,7 +616,6 @@ static int consumer_copy_and_verify(
     src_loc.SubresourceIndex = 0;
 
     ID3D12GraphicsCommandList_CopyTextureRegion(consumer->cmd_list, &dst_loc, 0, 0, 0, &src_loc, NULL);
-    *copy_count_io += 1;
 
     D3D12_RESOURCE_BARRIER b_out = b_in;
     b_out.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -622,13 +669,247 @@ cleanup:
 }
 
 /* =========================================================================
+ * Cross-Process Consumer Subprocess Entry & Parent Launcher
+ * ========================================================================= */
+
+static int run_consumer_process(int argc, char **argv) {
+    uint64_t handle_val = 0;
+    uint32_t producer_pid = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    DWORD    luid_lo = 0;
+    LONG     luid_hi = 0;
+    int      palette_b = 0;
+    int      using_warp = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--handle") == 0 && i + 1 < argc) {
+            handle_val = strtoull(argv[++i], NULL, 16);
+        } else if (strcmp(argv[i], "--producer-pid") == 0 && i + 1 < argc) {
+            producer_pid = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+            width = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
+            height = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--luid-lo") == 0 && i + 1 < argc) {
+            luid_lo = (DWORD)strtoul(argv[++i], NULL, 16);
+        } else if (strcmp(argv[i], "--luid-hi") == 0 && i + 1 < argc) {
+            luid_hi = (LONG)(uint32_t)strtoul(argv[++i], NULL, 16);
+        } else if (strcmp(argv[i], "--palette") == 0 && i + 1 < argc) {
+            palette_b = (strcmp(argv[++i], "b") == 0);
+        } else if (strcmp(argv[i], "--warp") == 0) {
+            using_warp = 1;
+        }
+    }
+
+    const uint32_t self_pid = (uint32_t)GetCurrentProcessId();
+    if (handle_val == 0 || width == 0 || height == 0 || producer_pid == 0) {
+        fprintf(stderr, "consumer: missing required arguments\n");
+        return 2;
+    }
+    if (self_pid == producer_pid) {
+        fprintf(stderr, "consumer: must run in a separate OS process (pid=%u)\n", self_pid);
+        return 3;
+    }
+
+    IDXGIFactory4 *factory = NULL;
+    HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory4, (void **)&factory);
+    if (FAILED(hr) || factory == NULL) {
+        fprintf(stderr, "consumer: CreateDXGIFactory1 failed: 0x%08lx\n", (unsigned long)hr);
+        return 4;
+    }
+
+    LUID target_luid;
+    target_luid.LowPart = luid_lo;
+    target_luid.HighPart = luid_hi;
+
+    IDXGIAdapter1 *adapter = NULL;
+    hr = IDXGIFactory4_EnumAdapterByLuid(factory, target_luid, &IID_IDXGIAdapter1, (void **)&adapter);
+    if (FAILED(hr) || adapter == NULL) {
+        if (using_warp) {
+            hr = IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void **)&adapter);
+        }
+        if (FAILED(hr) || adapter == NULL) {
+            fprintf(stderr, "consumer: EnumAdapterByLuid failed: 0x%08lx\n", (unsigned long)hr);
+            IDXGIFactory4_Release(factory);
+            return 5;
+        }
+    }
+
+    D3D12Node consumer = {0};
+    if (!d3d12_node_init(&consumer, adapter, 0)) {
+        IDXGIAdapter1_Release(adapter);
+        IDXGIFactory4_Release(factory);
+        return 6;
+    }
+
+    HANDLE inherited_handle = (HANDLE)(uintptr_t)handle_val;
+    ID3D12Resource *consumer_tex = NULL;
+    hr = ID3D12Device_OpenSharedHandle(
+        consumer.device,
+        inherited_handle,
+        &IID_ID3D12Resource,
+        (void **)&consumer_tex
+    );
+    CloseHandle(inherited_handle);
+    if (FAILED(hr) || consumer_tex == NULL) {
+        fprintf(stderr, "consumer(pid=%u): OpenSharedHandle(0x%llx) failed: 0x%08lx\n",
+                self_pid, (unsigned long long)handle_val, (unsigned long)hr);
+        d3d12_node_destroy(&consumer);
+        IDXGIAdapter1_Release(adapter);
+        IDXGIFactory4_Release(factory);
+        return 7;
+    }
+
+    const uint8_t *exp_left = palette_b ? PAL_B_LEFT_U : PAL_A_LEFT_U;
+    const uint8_t *exp_right = palette_b ? PAL_B_RIGHT_U : PAL_A_RIGHT_U;
+    int ok = consumer_copy_and_verify(&consumer, consumer_tex, width, height, exp_left, exp_right);
+
+    ID3D12Resource_Release(consumer_tex);
+    d3d12_node_destroy(&consumer);
+    IDXGIAdapter1_Release(adapter);
+    IDXGIFactory4_Release(factory);
+
+    if (!ok) {
+        return 8;
+    }
+    printf("wait_us=%llu\n", (unsigned long long)consumer.total_wait_us);
+    return 0;
+}
+
+static int spawn_consumer_and_verify(
+    const char *exe_path,
+    uint64_t    external_handle,
+    uint32_t    producer_pid,
+    uint32_t    w,
+    uint32_t    h,
+    char        palette_id,
+    LUID        adapter_luid,
+    int         using_warp,
+    uint32_t   *copy_count_io,
+    uint64_t   *consumer_wait_us_io
+) {
+    SECURITY_ATTRIBUTES pipe_sa;
+    memset(&pipe_sa, 0, sizeof(pipe_sa));
+    pipe_sa.nLength = sizeof(pipe_sa);
+    pipe_sa.bInheritHandle = TRUE;
+
+    HANDLE pipe_r = NULL;
+    HANDLE pipe_w = NULL;
+    if (!CreatePipe(&pipe_r, &pipe_w, &pipe_sa, 0)) {
+        fprintf(stderr, "CreatePipe failed: %lu\n", (unsigned long)GetLastError());
+        return 0;
+    }
+    SetHandleInformation(pipe_r, HANDLE_FLAG_INHERIT, 0);
+
+    char cmdline[1024];
+    int n = snprintf(
+        cmdline,
+        sizeof(cmdline),
+        "\"%s\" --consumer --handle %llx --producer-pid %u --width %u --height %u --palette %c --luid-lo %lx --luid-hi %lx%s",
+        exe_path,
+        (unsigned long long)external_handle,
+        producer_pid,
+        w,
+        h,
+        palette_id,
+        (unsigned long)adapter_luid.LowPart,
+        (unsigned long)adapter_luid.HighPart,
+        using_warp ? " --warp" : ""
+    );
+    if (n <= 0 || (size_t)n >= sizeof(cmdline)) {
+        fprintf(stderr, "consumer command line truncated\n");
+        CloseHandle(pipe_r);
+        CloseHandle(pipe_w);
+        return 0;
+    }
+
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = pipe_w;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+
+    BOOL created = CreateProcessA(
+        exe_path,
+        cmdline,
+        NULL,
+        NULL,
+        TRUE, /* inherit the shared NT handle and stdout pipe */
+        0,
+        NULL,
+        NULL,
+        &si,
+        &pi
+    );
+    CloseHandle(pipe_w);
+    if (!created) {
+        fprintf(stderr, "CreateProcessA(consumer) failed: %lu\n", (unsigned long)GetLastError());
+        CloseHandle(pipe_r);
+        return 0;
+    }
+
+    char out_buf[128];
+    DWORD total_read = 0;
+    for (;;) {
+        DWORD chunk = 0;
+        if (total_read >= sizeof(out_buf) - 1U) break;
+        BOOL rok = ReadFile(pipe_r, out_buf + total_read, (DWORD)(sizeof(out_buf) - 1U - total_read), &chunk, NULL);
+        if (!rok || chunk == 0) break;
+        total_read += chunk;
+    }
+    out_buf[total_read] = '\0';
+    CloseHandle(pipe_r);
+
+    DWORD wait_rc = WaitForSingleObject(pi.hProcess, 15000);
+    DWORD child_exit = 1;
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &child_exit);
+    } else {
+        TerminateProcess(pi.hProcess, 99);
+        fprintf(stderr, "consumer process timed out\n");
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (wait_rc != WAIT_OBJECT_0 || child_exit != 0) {
+        fprintf(stderr, "consumer process failed (exit=%lu)\n", (unsigned long)child_exit);
+        return 0;
+    }
+
+    unsigned long long wait_us = 0;
+    if (sscanf(out_buf, "wait_us=%llu", &wait_us) == 1) {
+        *consumer_wait_us_io += (uint64_t)wait_us;
+    }
+    *copy_count_io += 1;
+    return 1;
+}
+
+/* =========================================================================
  * Main Entry Point
  * ========================================================================= */
 
 int main(int argc, char **argv) {
     int force_warp = 0;
+    int consumer_mode = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--warp") == 0) force_warp = 1;
+        if (strcmp(argv[i], "--consumer") == 0) consumer_mode = 1;
+    }
+    if (consumer_mode) {
+        return run_consumer_process(argc, argv);
+    }
+
+    char exe_path[MAX_PATH];
+    DWORD path_len = GetModuleFileNameA(NULL, exe_path, MAX_PATH);
+    if (path_len == 0 || path_len >= MAX_PATH) {
+        fprintf(stderr, "GetModuleFileNameA failed\n");
+        return 1;
     }
 
     IDXGIFactory4 *factory = NULL;
@@ -669,13 +950,12 @@ int main(int argc, char **argv) {
     IDXGIAdapter1_GetDesc1(adapter, &adesc);
     char adapter_name[128];
     int nconv = WideCharToMultiByte(CP_UTF8, 0, adesc.Description, -1, adapter_name, (int)sizeof(adapter_name), NULL, NULL);
-    if (nconv <= 0) strcpy(adapter_name, "unknown");
+    if (nconv <= 0) {
+        snprintf(adapter_name, sizeof(adapter_name), "unknown");
+    }
 
     D3D12Node producer = {0};
-    D3D12Node consumer = {0};
-    if (!d3d12_node_init(&producer, adapter, 1) || !d3d12_node_init(&consumer, adapter, 0)) {
-        d3d12_node_destroy(&consumer);
-        d3d12_node_destroy(&producer);
+    if (!d3d12_node_init(&producer, adapter, 1)) {
         IDXGIAdapter1_Release(adapter);
         IDXGIFactory4_Release(factory);
         return 1;
@@ -684,7 +964,6 @@ int main(int argc, char **argv) {
     EtchHandle *etch = burin_etch_create(960, 540);
     if (etch == NULL) {
         fprintf(stderr, "burin_etch_create failed\n");
-        d3d12_node_destroy(&consumer);
         d3d12_node_destroy(&producer);
         IDXGIAdapter1_Release(adapter);
         IDXGIFactory4_Release(factory);
@@ -694,21 +973,9 @@ int main(int argc, char **argv) {
     int exit_code = 1;
     SharedTexture tex_v1 = {0};
     SharedTexture tex_v2 = {0};
-    ID3D12Resource *consumer_tex = NULL;
     uint32_t copy_count = 0;
+    uint64_t consumer_wait_us = 0;
     uint32_t seq = 1;
-
-    /* Palette A: #E63946 (left) / #1D3557 (right) */
-    const float   pal_a_left_f[4]  = { 230.0f / 255.0f, 57.0f / 255.0f, 70.0f / 255.0f, 1.0f };
-    const float   pal_a_right_f[4] = { 29.0f / 255.0f, 53.0f / 255.0f, 87.0f / 255.0f, 1.0f };
-    const uint8_t pal_a_left_u[4]  = { 230, 57, 70, 255 };
-    const uint8_t pal_a_right_u[4] = { 29, 53, 87, 255 };
-
-    /* Palette B (after click): #2A9D8F (left) / #E9C46A (right) */
-    const float   pal_b_left_f[4]  = { 42.0f / 255.0f, 157.0f / 255.0f, 143.0f / 255.0f, 1.0f };
-    const float   pal_b_right_f[4] = { 233.0f / 255.0f, 196.0f / 255.0f, 106.0f / 255.0f, 1.0f };
-    const uint8_t pal_b_left_u[4]  = { 42, 157, 143, 255 };
-    const uint8_t pal_b_right_u[4] = { 233, 196, 106, 255 };
 
     /* 1. Create Etch surface 1 at [32, 24, 256, 128]. */
     BurinFrame f;
@@ -718,6 +985,8 @@ int main(int argc, char **argv) {
         memset(&p, 0, sizeof(p));
         p.surface_id = 1;
         p.root_node_id = 10;
+        p.z_layer = 0;
+        p.flags = 0;
         p.bounds[0] = 32.0f;
         p.bounds[1] = 24.0f;
         p.bounds[2] = 256.0f;
@@ -733,7 +1002,7 @@ int main(int argc, char **argv) {
 
     /* 2. Producer creates 256x128 shared D3D12 texture and renders Palette A. */
     if (!producer_create_shared_texture(&producer, 256, 128, &tex_v1)) goto teardown;
-    if (!producer_render_two_color(&producer, &tex_v1, pal_a_left_f, pal_a_right_f)) goto teardown;
+    if (!producer_render_two_color(&producer, &tex_v1, PAL_A_LEFT_F, PAL_A_RIGHT_F)) goto teardown;
 
     /* 3. Attach shared NT handle to Etch surface 1 and verify SurfaceInfo. */
     const uint64_t handle_v1_u64 = (uint64_t)(uintptr_t)tex_v1.nt_handle;
@@ -761,18 +1030,11 @@ int main(int argc, char **argv) {
         goto teardown;
     }
 
-    /* 4. Consumer opens shared handle on separate D3D12 device and verifies Palette A. */
-    hr = ID3D12Device_OpenSharedHandle(
-        consumer.device,
-        (HANDLE)(uintptr_t)sinfo.external_handle,
-        &IID_ID3D12Resource,
-        (void **)&consumer_tex
-    );
-    if (FAILED(hr) || consumer_tex == NULL) {
-        fprintf(stderr, "consumer OpenSharedHandle(v1) failed: 0x%08lx\n", (unsigned long)hr);
-        goto teardown;
-    }
-    if (!consumer_copy_and_verify(&consumer, consumer_tex, 256, 128, pal_a_left_u, pal_a_right_u, &copy_count)) {
+    /* 4. Independent consumer process opens shared handle and verifies Palette A. */
+    if (!spawn_consumer_and_verify(
+            exe_path, sinfo.external_handle, sinfo.external_pid,
+            sinfo.tex_width, sinfo.tex_height, 'a',
+            adesc.AdapterLuid, using_warp, &copy_count, &consumer_wait_us)) {
         goto teardown;
     }
 
@@ -815,8 +1077,11 @@ int main(int argc, char **argv) {
         goto teardown;
     }
 
-    if (!producer_render_two_color(&producer, &tex_v1, pal_b_left_f, pal_b_right_f)) goto teardown;
-    if (!consumer_copy_and_verify(&consumer, consumer_tex, 256, 128, pal_b_left_u, pal_b_right_u, &copy_count)) {
+    if (!producer_render_two_color(&producer, &tex_v1, PAL_B_LEFT_F, PAL_B_RIGHT_F)) goto teardown;
+    if (!spawn_consumer_and_verify(
+            exe_path, sinfo.external_handle, sinfo.external_pid,
+            256, 128, 'b',
+            adesc.AdapterLuid, using_warp, &copy_count, &consumer_wait_us)) {
         goto teardown;
     }
 
@@ -838,7 +1103,7 @@ int main(int argc, char **argv) {
     }
 
     if (!producer_create_shared_texture(&producer, 512, 256, &tex_v2)) goto teardown;
-    if (!producer_render_two_color(&producer, &tex_v2, pal_b_left_f, pal_b_right_f)) goto teardown;
+    if (!producer_render_two_color(&producer, &tex_v2, PAL_B_LEFT_F, PAL_B_RIGHT_F)) goto teardown;
 
     const uint64_t handle_v2_u64 = (uint64_t)(uintptr_t)tex_v2.nt_handle;
     memset(&f, 0, sizeof(f));
@@ -862,22 +1127,13 @@ int main(int argc, char **argv) {
         goto teardown;
     }
 
-    /* Retire consumer & producer v1 resources before presenting resized v2 frame. */
-    ID3D12Resource_Release(consumer_tex);
-    consumer_tex = NULL;
+    /* Retire producer v1 resource & NT handle before presenting resized v2 frame. */
     shared_texture_destroy(&tex_v1);
 
-    hr = ID3D12Device_OpenSharedHandle(
-        consumer.device,
-        (HANDLE)(uintptr_t)sinfo.external_handle,
-        &IID_ID3D12Resource,
-        (void **)&consumer_tex
-    );
-    if (FAILED(hr) || consumer_tex == NULL) {
-        fprintf(stderr, "consumer OpenSharedHandle(v2) failed: 0x%08lx\n", (unsigned long)hr);
-        goto teardown;
-    }
-    if (!consumer_copy_and_verify(&consumer, consumer_tex, 512, 256, pal_b_left_u, pal_b_right_u, &copy_count)) {
+    if (!spawn_consumer_and_verify(
+            exe_path, sinfo.external_handle, sinfo.external_pid,
+            sinfo.tex_width, sinfo.tex_height, 'b',
+            adesc.AdapterLuid, using_warp, &copy_count, &consumer_wait_us)) {
         goto teardown;
     }
 
@@ -914,27 +1170,22 @@ int main(int argc, char **argv) {
 
     const uint64_t final_hash = burin_etch_state_hash(etch);
     printf(
-        "[burin-win32-d3d12-etch] PASS adapter=\"%s\" vendor=0x%04x device=0x%04x warp=%s copies=%u producer_wait_us=%llu consumer_wait_us=%llu initial=256x128 resized=512x256 state_hash=0x%016llx\n",
+        "[burin-win32-d3d12-etch] PASS cross_process=true adapter=\"%s\" vendor=0x%04x device=0x%04x warp=%s copies=%u producer_wait_us=%llu consumer_wait_us=%llu initial=256x128 resized=512x256 state_hash=0x%016llx\n",
         adapter_name,
         adesc.VendorId,
         adesc.DeviceId,
         using_warp ? "true" : "false",
         copy_count,
         (unsigned long long)producer.total_wait_us,
-        (unsigned long long)consumer.total_wait_us,
+        (unsigned long long)consumer_wait_us,
         (unsigned long long)final_hash
     );
     exit_code = 0;
 
 teardown:
-    if (consumer_tex != NULL) {
-        ID3D12Resource_Release(consumer_tex);
-        consumer_tex = NULL;
-    }
     shared_texture_destroy(&tex_v2);
     shared_texture_destroy(&tex_v1);
     burin_etch_destroy(etch);
-    d3d12_node_destroy(&consumer);
     d3d12_node_destroy(&producer);
     IDXGIAdapter1_Release(adapter);
     IDXGIFactory4_Release(factory);
