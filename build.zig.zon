@@ -10,8 +10,8 @@
             .lazy = true,
         },
         .sinebar = .{
-            .url = "git+https://github.com/William-BnCRocks/sinebar#8a98a2c0a006d92377f7ccf24c7a23f77ca9e126",
-            .hash = "sinebar-0.1.0-X9PGUZrGEQDkBXS7QZ6MDlowPxGN3JwNbic8vWJ8ed09",
+            .url = "git+https://github.com/William-BnCRocks/sinebar#85d5007b5724dfc25c42028dd9e2870d1ddbc495",
+            .hash = "sinebar-0.1.0-X9PGUeC9EgBqWMaxsv6pJ6P2hdIiq4ItYthLQuRE6leC",
             .lazy = true,
         },
     },
