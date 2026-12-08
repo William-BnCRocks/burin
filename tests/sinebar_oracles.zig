@@ -36,6 +36,13 @@ const EtchHubAction = union(enum) {
 
 const EtchHubModel = struct {
     pub const State = struct {
+        pub const DestroyOutcome = enum(u8) {
+            none,
+            destroyed_live,
+            rejected_missing,
+            rejected_foreign,
+        };
+
         connected: [2]bool = .{ false, false },
         client_ids: [2]u32 = .{ 0, 0 },
         next_cid: u32 = 1,
@@ -53,6 +60,8 @@ const EtchHubModel = struct {
         last_rejected: bool = false,
         /// True iff the most recent action was a rejected `replay_seek_zero`.
         last_rewind_rejected: bool = false,
+        /// Outcome of the most recent `destroy_surface` action (`.none` for other actions).
+        last_destroy_outcome: DestroyOutcome = .none,
     };
 
     pub const max_actions: usize = 16;
@@ -87,6 +96,7 @@ const EtchHubModel = struct {
     pub fn step(state: *State, action: EtchHubAction) void {
         state.last_rejected = false;
         state.last_rewind_rejected = false;
+        state.last_destroy_outcome = .none;
         switch (action) {
             .connect => |slot| {
                 if (state.connected[slot]) {
@@ -139,14 +149,17 @@ const EtchHubModel = struct {
                 if (cur_owner != 0 and cur_owner != cid) {
                     // Cross-client destroy must be rejected.
                     state.last_rejected = true;
+                    state.last_destroy_outcome = .rejected_foreign;
                     return;
                 }
                 if (cur_owner == cid) {
                     state.surface_owner[op.surface_idx] = 0;
                     recordHistory(state, cid);
+                    state.last_destroy_outcome = .destroyed_live;
                 } else {
                     // Destroying a non-existent surface is rejected by compositor.
                     state.last_rejected = true;
+                    state.last_destroy_outcome = .rejected_missing;
                 }
             },
             .replay_seek_zero => |slot| {
@@ -238,6 +251,18 @@ const EtchHubModel = struct {
     pub fn reachable_mixed_history_rewind_rejected(state: *const State) bool {
         return state.history_mixed and connectedCount(state) == 1 and state.last_rewind_rejected;
     }
+
+    pub fn sometimes_live_surface_destroyed(state: *const State) bool {
+        return state.last_destroy_outcome == .destroyed_live and !state.last_rejected;
+    }
+
+    pub fn sometimes_missing_surface_destroy_rejected(state: *const State) bool {
+        return state.last_destroy_outcome == .rejected_missing and state.last_rejected;
+    }
+
+    pub fn reachable_cross_client_destroy_rejected(state: *const State) bool {
+        return state.last_destroy_outcome == .rejected_foreign and state.last_rejected;
+    }
 };
 
 const EtchHubSut = struct {
@@ -249,6 +274,7 @@ const EtchHubSut = struct {
     seq: u32 = 1,
     last_rejected: bool = false,
     last_rewind_rejected: bool = false,
+    last_destroy_outcome: EtchHubModel.State.DestroyOutcome = .none,
     inject_cross_client_destroy_bug: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !EtchHubSut {
@@ -295,6 +321,7 @@ const EtchHubSut = struct {
     pub fn step(self: *EtchHubSut, action: EtchHubAction) void {
         self.last_rejected = false;
         self.last_rewind_rejected = false;
+        self.last_destroy_outcome = .none;
         switch (action) {
             .connect => |slot| {
                 if (self.connected[slot]) {
@@ -344,9 +371,9 @@ const EtchHubSut = struct {
                     return;
                 }
                 const sid: u32 = @as(u32, op.surface_idx) + 1;
+                const owner_before = self.hub.ownerOfSurface(sid);
                 if (self.inject_cross_client_destroy_bug) {
-                    const owner = self.hub.ownerOfSurface(sid);
-                    if (owner != 0 and owner != self.client_ids[op.slot]) {
+                    if (owner_before != 0 and owner_before != self.client_ids[op.slot]) {
                         // Synthetic regression used only by the shrinker self-check.
                         self.last_rejected = false;
                         return;
@@ -357,6 +384,13 @@ const EtchHubSut = struct {
                     .payload = .{ .destroy_surface = .{ .surface_id = sid } },
                 };
                 self.last_rejected = self.sendCommandAndCheckRejected(self.client_ids[op.slot], &cmd);
+                if (!self.last_rejected) {
+                    self.last_destroy_outcome = .destroyed_live;
+                } else if (owner_before != 0 and owner_before != self.client_ids[op.slot]) {
+                    self.last_destroy_outcome = .rejected_foreign;
+                } else {
+                    self.last_destroy_outcome = .rejected_missing;
+                }
             },
             .replay_seek_zero => |slot| {
                 if (!self.connected[slot]) {
@@ -404,6 +438,7 @@ const EtchHubSut = struct {
             .history_mixed = mixed,
             .last_rejected = self.last_rejected,
             .last_rewind_rejected = self.last_rewind_rejected,
+            .last_destroy_outcome = self.last_destroy_outcome,
         };
     }
 
@@ -443,14 +478,25 @@ test "sinebar oracle: EtchHub ownership & history-rewind BFS + ShadowRunner + sh
     try std.testing.expect(bfs_res.status == .completed or bfs_res.status == .budget_exhausted);
     try bfs_res.expectExploredAtLeast(64, 4);
     try bfs_res.expectAllPropertiesReached();
-    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_total);
-    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_reached);
-    try std.testing.expect(bfs_res.witness_corpus.len >= 3);
+    try std.testing.expectEqual(@as(usize, 6), bfs_res.properties_total);
+    try std.testing.expectEqual(@as(usize, 6), bfs_res.properties_reached);
+    try std.testing.expect(bfs_res.witness_corpus.len >= 6);
 
     const mixed_rewind_witness = bfs_res.propertyWitness("reachable_mixed_history_rewind_rejected") orelse return error.TestUnexpectedResult;
     try std.testing.expect(mixed_rewind_witness.reached);
     try std.testing.expect(mixed_rewind_witness.steps.len > 0);
     try std.testing.expect(std.meta.activeTag(mixed_rewind_witness.steps[mixed_rewind_witness.steps.len - 1].action) == .replay_seek_zero);
+
+    // Verify the synthesized corpus explicitly distinguishes live vs rejected destroy_surface outcomes.
+    for ([_][]const u8{
+        "sometimes_live_surface_destroyed",
+        "sometimes_missing_surface_destroy_rejected",
+        "reachable_cross_client_destroy_rejected",
+    }) |prop_name| {
+        const w = bfs_res.propertyWitness(prop_name) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(w.reached and w.steps.len > 0);
+        try std.testing.expect(std.meta.activeTag(w.steps[w.steps.len - 1].action) == .destroy_surface);
+    }
 
     // 2. Model-vs-SUT ShadowRunner replaying the full BFS-synthesized witness corpus
     //    (properties + accepted/rejected action transitions) against the real EtchHub + EtchCompositor.
@@ -548,6 +594,13 @@ const DualTrackAction = enum(u8) {
 
 const DualTrackModel = struct {
     pub const State = struct {
+        pub const ProbeKind = enum(u8) {
+            none,
+            surface_id,
+            surface_spatial,
+            node_incarnation,
+        };
+
         incarnation_delta: u32 = 0,
         presentation_frame_id: u64 = 0,
         action_gen: u64 = 0,
@@ -559,6 +612,8 @@ const DualTrackModel = struct {
         saved_old_incarnation: bool = false,
         /// Captured prior btn_a incarnation epoch before removal/re-publish.
         saved_old_btn_epoch: u32 = 0,
+        /// Kind of the most recent probe action (`.none` for non-probe actions).
+        last_probe_kind: ProbeKind = .none,
         /// Status of last probe action.
         last_probe_status: etch_v2.ActionStatus = .accepted,
     };
@@ -570,6 +625,7 @@ const DualTrackModel = struct {
     }
 
     pub fn step(state: *State, action: DualTrackAction) void {
+        state.last_probe_kind = .none;
         switch (action) {
             .publish_btn_a => {
                 if (!state.has_btn_a) {
@@ -613,6 +669,7 @@ const DualTrackModel = struct {
                 state.last_probe_status = .accepted;
             },
             .probe_stale_surface_id => {
+                state.last_probe_kind = .surface_id;
                 if (state.saved_old_incarnation) {
                     state.last_probe_status = .stale_incarnation;
                 } else {
@@ -620,6 +677,7 @@ const DualTrackModel = struct {
                 }
             },
             .probe_stale_surface_spatial => {
+                state.last_probe_kind = .surface_spatial;
                 if (state.saved_old_incarnation) {
                     state.last_probe_status = .stale_incarnation;
                 } else {
@@ -627,6 +685,7 @@ const DualTrackModel = struct {
                 }
             },
             .probe_stale_node_incarnation => {
+                state.last_probe_kind = .node_incarnation;
                 if (state.has_btn_a and state.saved_old_btn_epoch > 0 and state.saved_old_btn_epoch != state.btn_a_incarnation_epoch) {
                     state.last_probe_status = .stale_generation;
                 } else {
@@ -708,14 +767,23 @@ const DualTrackModel = struct {
         return state.incarnation_delta > 0 and state.reliable_input_len > 0 and !state.has_retained_snapshot;
     }
 
-    pub fn sometimes_stale_surface_rejected(state: *const State) bool {
-        return state.saved_old_incarnation and state.last_probe_status == .stale_incarnation;
+    pub fn sometimes_stale_surface_id_rejected(state: *const State) bool {
+        return state.saved_old_incarnation and
+            state.last_probe_kind == .surface_id and
+            state.last_probe_status == .stale_incarnation;
+    }
+
+    pub fn sometimes_stale_surface_spatial_rejected(state: *const State) bool {
+        return state.saved_old_incarnation and
+            state.last_probe_kind == .surface_spatial and
+            state.last_probe_status == .stale_incarnation;
     }
 
     pub fn reachable_stale_node_rejected(state: *const State) bool {
         return state.has_btn_a and
             state.saved_old_btn_epoch > 0 and
             state.saved_old_btn_epoch != state.btn_a_incarnation_epoch and
+            state.last_probe_kind == .node_incarnation and
             state.last_probe_status == .stale_generation;
     }
 };
@@ -729,6 +797,7 @@ const DualTrackSut = struct {
     btn_a_epoch: u32 = 0,
     saved_old_btn_epoch: u32 = 0,
     saved_old_btn_node_inc: u64 = 0,
+    last_probe_kind: DualTrackModel.State.ProbeKind = .none,
     last_probe_status: etch_v2.ActionStatus = .accepted,
 
     pub fn init() DualTrackSut {
@@ -740,6 +809,7 @@ const DualTrackSut = struct {
     }
 
     pub fn step(self: *DualTrackSut, action: DualTrackAction) void {
+        self.last_probe_kind = .none;
         const btn_a = [_]etch_v2.SemanticNode{
             etch_v2.SemanticNode.init(101, "Button A", etch_v2.ActionCapabilities.uiButton(), true, .{ 10, 20, 120, 32 }),
         };
@@ -787,6 +857,7 @@ const DualTrackSut = struct {
                 self.last_probe_status = .accepted;
             },
             .probe_stale_surface_id => {
+                self.last_probe_kind = .surface_id;
                 if (self.saved_old_incarnation_val != 0) {
                     const out = self.surf.resolveActionByIdWithIncarnation(
                         self.saved_old_incarnation_val,
@@ -802,6 +873,7 @@ const DualTrackSut = struct {
                 }
             },
             .probe_stale_surface_spatial => {
+                self.last_probe_kind = .surface_spatial;
                 if (self.saved_old_incarnation_val != 0) {
                     const out = self.surf.resolveSpatialAction(
                         self.saved_old_incarnation_val,
@@ -816,6 +888,7 @@ const DualTrackSut = struct {
                 }
             },
             .probe_stale_node_incarnation => {
+                self.last_probe_kind = .node_incarnation;
                 if (self.surf.findLiveItem(101) != null and self.saved_old_btn_node_inc != 0 and self.saved_old_btn_epoch != self.btn_a_epoch) {
                     const out = self.surf.resolveActionByIdWithIncarnation(
                         self.surf.frame.surface_incarnation,
@@ -844,6 +917,7 @@ const DualTrackSut = struct {
             .reliable_input_len = @intCast(self.surf.input_head -% self.surf.input_tail),
             .saved_old_incarnation = self.saved_old_incarnation_val != 0,
             .saved_old_btn_epoch = self.saved_old_btn_epoch,
+            .last_probe_kind = self.last_probe_kind,
             .last_probe_status = self.last_probe_status,
         };
     }
@@ -889,9 +963,20 @@ test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + 
     try std.testing.expect(bfs_res.status == .completed or bfs_res.status == .budget_exhausted);
     try bfs_res.expectExploredAtLeast(64, 3);
     try bfs_res.expectAllPropertiesReached();
-    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_total);
-    try std.testing.expectEqual(@as(usize, 3), bfs_res.properties_reached);
-    try std.testing.expect(bfs_res.witness_corpus.len >= 3);
+    try std.testing.expectEqual(@as(usize, 4), bfs_res.properties_total);
+    try std.testing.expectEqual(@as(usize, 4), bfs_res.properties_reached);
+    try std.testing.expect(bfs_res.witness_corpus.len >= 4);
+
+    // Verify the synthesized corpus hits all three stale-probe rejection resolvers.
+    for ([_]struct { name: []const u8, action: DualTrackAction }{
+        .{ .name = "sometimes_stale_surface_id_rejected", .action = .probe_stale_surface_id },
+        .{ .name = "sometimes_stale_surface_spatial_rejected", .action = .probe_stale_surface_spatial },
+        .{ .name = "reachable_stale_node_rejected", .action = .probe_stale_node_incarnation },
+    }) |spec| {
+        const w = bfs_res.propertyWitness(spec.name) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(w.reached and w.steps.len > 0);
+        try std.testing.expectEqual(spec.action, w.steps[w.steps.len - 1].action);
+    }
 
     // 2. Replay the full BFS-synthesized witness corpus against the real DualTrackSurface,
     //    then verify the targeted recreate/stale-probe regression trace with PropertyTracker.
