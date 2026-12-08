@@ -866,6 +866,50 @@ pub fn build(b: *std.Build) void {
         .root_module = win32_c_self_test_cross_mod,
     });
 
+    // Native Win32 D3D12 Etch external-texture producer/consumer proof (cross-compiled & linked on all OSes, executed on Windows).
+    const win32_d3d12_target = if (target.result.os.tag == .windows) target else win32_target;
+    const win32_d3d12_c_lib = if (target.result.os.tag == .windows) lib else b.addLibrary(.{
+        .linkage = .static,
+        .name = "burin-win32-d3d12-c-lib",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = win32_d3d12_target,
+            .optimize = optimize,
+        }),
+    });
+    const win32_d3d12_etch_mod = b.createModule(.{
+        .target = win32_d3d12_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_d3d12_etch_mod.addIncludePath(b.path("include"));
+    win32_d3d12_etch_mod.addCSourceFile(.{
+        .file = b.path("hosts/windows/burin_d3d12_etch_demo.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    win32_d3d12_etch_mod.linkLibrary(win32_d3d12_c_lib);
+    win32_d3d12_etch_mod.linkSystemLibrary("d3d12", .{});
+    win32_d3d12_etch_mod.linkSystemLibrary("dxgi", .{});
+    win32_d3d12_etch_mod.linkSystemLibrary("user32", .{});
+    win32_d3d12_etch_mod.linkSystemLibrary("gdi32", .{});
+    win32_d3d12_etch_mod.linkSystemLibrary("uuid", .{});
+    const win32_d3d12_etch_demo = b.addExecutable(.{
+        .name = "burin-win32-d3d12-etch-demo",
+        .root_module = win32_d3d12_etch_mod,
+    });
+    const win32_d3d12_step = b.step("win32-d3d12-etch-demo", "Build (and run on Windows) the native Win32 D3D12 Etch shared-texture producer/consumer proof");
+    const run_win32_d3d12_test: ?*std.Build.Step.Run = if (target.result.os.tag == .windows and b.graph.host.result.os.tag == .windows and target.result.cpu.arch == b.graph.host.result.cpu.arch) blk: {
+        const run_win32_d3d12_demo = b.addRunArtifact(win32_d3d12_etch_demo);
+        run_win32_d3d12_demo.addPassthruArgs();
+        win32_d3d12_step.dependOn(&run_win32_d3d12_demo.step);
+        const run_test = b.addRunArtifact(win32_d3d12_etch_demo);
+        test_step.dependOn(&run_test.step);
+        break :blk run_test;
+    } else blk: {
+        win32_d3d12_step.dependOn(&win32_d3d12_etch_demo.step);
+        break :blk null;
+    };
+
     // 32-bit Windows (x86-windows-gnu) C-ABI static library compile check.
     const win32_x86_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86,
@@ -1109,6 +1153,8 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_embed_check.step);
     audit_step.dependOn(&win32_sep_tu_check.step);
     audit_step.dependOn(&win32_c_self_test_cross_check.step);
+    audit_step.dependOn(&win32_d3d12_etch_demo.step);
+    if (run_win32_d3d12_test) |r| audit_step.dependOn(&r.step);
     audit_step.dependOn(&win32_x86_lib.step);
     audit_step.dependOn(&win32_x86_etch_v2_lib.step);
     if (!is_freestanding) {
