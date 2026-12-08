@@ -431,6 +431,20 @@ test "sinebar oracle: EtchHub ownership & history-rewind BFS + ShadowRunner + sh
         try std.testing.expect(res.summary.passed);
     }
 
+    // 2b. Projection-field sensitivity self-audit verifying every EtchHubModel.State field
+    //     (including nested array elements) is observed by ShadowRunner.
+    const etch_sens_trace = [_]sinebar.TraceStep(EtchHubAction){
+        .{ .action = .{ .connect = 0 } },
+        .{ .action = .{ .create_surface = .{ .slot = 0, .surface_idx = 0 } } },
+        .{ .action = .{ .connect = 1 } },
+        .{ .action = .{ .create_surface = .{ .slot = 1, .surface_idx = 1 } } },
+        .{ .action = .{ .destroy_surface = .{ .slot = 1, .surface_idx = 0 } } }, // rejected cross-client destroy
+        .{ .action = .{ .disconnect = 1 } },
+        .{ .action = .{ .replay_seek_zero = 0 } },
+    };
+    const etch_sens = Runner.auditSensitivityWithConfig(&etch_sens_trace, .{}, .{ .deep_nested = true });
+    try etch_sens.expectAllDetected();
+
     // 3. Signature-locked shrinker falsification check on a synthetic cross-client destroy regression.
     const BuggySut = struct {
         inner: EtchHubSut,
@@ -834,6 +848,11 @@ test "sinebar oracle: DualTrackSurface incarnation safety BFS checkTransition + 
     };
     const recreate_summary = Runner.runTrace(&recreate_regression_trace, .{});
     try std.testing.expect(recreate_summary.passed);
+
+    // 2b. Projection-field sensitivity self-audit verifying every DualTrackModel.State field
+    //     is observed by ShadowRunner.
+    const dual_sens = Runner.auditSensitivityWithConfig(&recreate_regression_trace, .{}, .{ .deep_nested = true });
+    try dual_sens.expectAllDetected();
 
     // 3. ShadowRunner verifying real DualTrackSurface matches model across independent seeded traces.
     const profile = sinebar.activeAuditProfile();
