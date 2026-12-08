@@ -115,6 +115,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         }
         if (std.mem.eql(u8, name, "wasm_api.zig") or
             std.mem.eql(u8, name, "wasm_bridge.zig") or
+            std.mem.eql(u8, name, "wasm_island.zig") or
             std.mem.eql(u8, name, "apps_classic.zig") or
             std.mem.eql(u8, name, "apps_etch.zig") or
             std.mem.eql(u8, name, "apps_studio.zig"))

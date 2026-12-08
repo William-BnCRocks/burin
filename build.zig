@@ -985,6 +985,7 @@ pub fn build(b: *std.Build) void {
     _ = addPackageTestStep(b, target, "test-wasm", "Run WASM API and WASM bridge tests", &.{
         "src/wasm_api.zig",
         "src/wasm_bridge.zig",
+        "src/wasm_island.zig",
     });
 
     // Live file-to-test map and real-invariant boundary audit (pure Zig, zero external deps).

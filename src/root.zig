@@ -62,6 +62,7 @@ pub const etch_v2 = @import("etch_v2.zig");
 pub const etch_server = @import("etch_server.zig");
 pub const event_inbox = @import("event_inbox.zig");
 pub const wasm_bridge = @import("wasm_bridge.zig");
+pub const wasm_island = @import("wasm_island.zig");
 pub const mobile = @import("mobile.zig");
 pub const text_measure = @import("text_measure.zig");
 pub const sim = @import("sim.zig");
@@ -128,6 +129,7 @@ test {
     }
     _ = event_inbox;
     _ = wasm_bridge;
+    _ = wasm_island;
     _ = mobile;
     _ = text_measure;
     _ = sim;
