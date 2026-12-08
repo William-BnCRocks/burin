@@ -88,10 +88,29 @@ typedef struct BurinWin32TrayPlacement {
  * and burin_win32_configure_surface_anchor. Set struct_size = sizeof(BurinWin32SurfaceOptions). */
 typedef struct BurinWin32SurfaceOptions {
     size_t                  struct_size;
-    int                     borderless;      /* 1 = borderless WS_POPUP frame */
-    BurinWin32SurfaceAnchor anchor;          /* Work-area placement policy on create/show/reopen/display-change */
-    uint32_t                anchor_inset_px; /* Logical (96-DPI) inset from work-area edges (0 defaults to 12px when anchored) */
+    int                     borderless;          /* 1 = borderless WS_POPUP frame */
+    BurinWin32SurfaceAnchor anchor;              /* Work-area placement policy on create/show/reopen/display-change */
+    uint32_t                anchor_inset_px;     /* Logical (96-DPI) inset from work-area edges (0 defaults to 12px when anchored) */
+    uint32_t                reserved_v1_pad;     /* Explicit tail padding matching legacy 24-byte v1 struct on 64-bit ABI; must be 0 */
+    int                     layered_alpha;       /* 1 = WS_EX_LAYERED + UpdateLayeredWindow premultiplied per-pixel alpha */
+    int                     demand_driven_timer; /* 1 = arm SetTimer only when visible and dirty/animating; KillTimer when idle/hidden */
+    int                     topmost;             /* 1 = explicit HWND_TOPMOST z-band; 0 = default (topmost only for tray/light-dismiss popups) */
 } BurinWin32SurfaceOptions;
+
+typedef enum BurinWin32PresentMode {
+    BURIN_PRESENT_GDI_STRETCHDIB = 0,
+    BURIN_PRESENT_LAYERED_ALPHA  = 1
+} BurinWin32PresentMode;
+
+typedef struct BurinWin32SurfacePolicyState {
+    int layered_alpha;
+    int demand_driven_timer;
+    int topmost;
+    int visible;
+    int dirty;
+    int animating;
+    int timer_armed;
+} BurinWin32SurfacePolicyState;
 
 typedef struct BurinWin32TrayMenuItem {
     uint32_t    id;
@@ -211,6 +230,8 @@ int  burin_win32_configure_surface_anchor(
     const BurinWin32SurfaceOptions *opts
 );
 int  burin_win32_show_surface_window(uint32_t surface_id, int show);
+int  burin_win32_invalidate_surface(uint32_t surface_id);
+int  burin_win32_set_surface_animating(uint32_t surface_id, int animating);
 int  burin_win32_reposition_anchored_surface(uint32_t surface_id);
 int  burin_win32_destroy_surface_window(uint32_t surface_id);
 HWND burin_win32_get_surface_hwnd(uint32_t surface_id);
@@ -1090,6 +1111,30 @@ static inline int burin_win32_action_surface_run_self_test(void) {
 #endif
     burin_win32_action_surface_deinit(&st);
     return 1;
+}
+
+
+static inline BurinWin32PresentMode burin_win32_surface_present_mode_inline(int layered_alpha) {
+    return layered_alpha ? BURIN_PRESENT_LAYERED_ALPHA : BURIN_PRESENT_GDI_STRETCHDIB;
+}
+
+static inline int burin_win32_surface_should_arm_timer_inline(const BurinWin32SurfacePolicyState *s) {
+    if (!s) return 0;
+    if (!s->demand_driven_timer) return 1;
+    return (s->visible && (s->dirty || s->animating)) ? 1 : 0;
+}
+
+static inline void burin_win32_surface_resolve_zband_inline(
+    int  is_tray_popup,
+    int  explicit_topmost,
+    int  is_visible,
+    int *out_want_topmost,
+    int *out_include_zorder
+) {
+    int want_topmost = (is_tray_popup || explicit_topmost) ? 1 : 0;
+    int include_zorder = is_visible ? 1 : 0;
+    if (out_want_topmost) *out_want_topmost = want_topmost;
+    if (out_include_zorder) *out_include_zorder = include_zorder;
 }
 
 #ifdef __cplusplus

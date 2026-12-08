@@ -820,15 +820,37 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             const RECT *suggested = (const RECT *)lp;
             if (suggested) {
+                UINT dpi_swp_flags = SWP_NOACTIVATE;
+                int want_topmost = 0;
+                int include_zorder = 0;
+                if (slot) {
+                    int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
+                    if (is_tray_popup || slot->topmost) {
+                        burin_win32_surface_resolve_zband_inline(
+                            is_tray_popup,
+                            slot->topmost,
+                            IsWindowVisible(hwnd) ? 1 : 0,
+                            &want_topmost,
+                            &include_zorder
+                        );
+                    }
+                }
+                if (!include_zorder) {
+                    dpi_swp_flags |= SWP_NOZORDER;
+                }
                 SetWindowPos(
                     hwnd,
-                    NULL,
+                    include_zorder ? (want_topmost ? HWND_TOPMOST : HWND_NOTOPMOST) : NULL,
                     suggested->left,
                     suggested->top,
                     suggested->right - suggested->left,
                     suggested->bottom - suggested->top,
-                    SWP_NOZORDER | SWP_NOACTIVATE
+                    dpi_swp_flags
                 );
+                if (slot) {
+                    slot->is_dirty = 1;
+                    burin_win32_sync_surface_timer(slot);
+                }
             }
             if (g_atlas && (!slot || slot->surface_id == 1U)) {
                 burin_atlas_set_scale_factor(g_atlas, nscale);
@@ -1173,6 +1195,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     AcquireSRWLockExclusive(&g_uia_lock);
                     slot->surface_epoch = g_next_surface_epoch++;
                     burin_retire_slot_uia_providers_locked(sidx);
+                    burin_win32_release_layered_dib(slot);
                     burin_win32_action_surface_deinit(&slot->action_surface);
                     uint8_t *bgra_to_free = slot->bgra;
                     memset(slot, 0, sizeof(*slot));
@@ -1180,20 +1203,27 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     free(bgra_to_free);
                 } else {
                     if (slot->bgra && slot->width > 0 && slot->height > 0) {
-                        BITMAPINFO bmi;
-                        memset(&bmi, 0, sizeof(bmi));
-                        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-                        bmi.bmiHeader.biWidth       = (LONG)slot->width;
-                        bmi.bmiHeader.biHeight      = -(LONG)slot->height; /* top-down premultiplied BGRA8 DIB */
-                        bmi.bmiHeader.biPlanes      = 1;
-                        bmi.bmiHeader.biBitCount    = 32;
-                        bmi.bmiHeader.biCompression = BI_RGB;
-                        StretchDIBits(
-                            hdc,
-                            0, 0, (int)slot->width, (int)slot->height,
-                            0, 0, (int)slot->width, (int)slot->height,
-                            slot->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
-                        );
+                        int presented = 1;
+                        if (burin_win32_surface_present_mode_inline(slot->layered_alpha) == BURIN_PRESENT_LAYERED_ALPHA) {
+                            presented = burin_win32_present_layered_surface(slot);
+                        } else {
+                            BITMAPINFO bmi;
+                            memset(&bmi, 0, sizeof(bmi));
+                            bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+                            bmi.bmiHeader.biWidth       = (LONG)slot->width;
+                            bmi.bmiHeader.biHeight      = -(LONG)slot->height; /* top-down premultiplied BGRA8 DIB */
+                            bmi.bmiHeader.biPlanes      = 1;
+                            bmi.bmiHeader.biBitCount    = 32;
+                            bmi.bmiHeader.biCompression = BI_RGB;
+                            StretchDIBits(
+                                hdc,
+                                0, 0, (int)slot->width, (int)slot->height,
+                                0, 0, (int)slot->width, (int)slot->height,
+                                slot->bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
+                            );
+                        }
+                        slot->is_dirty = presented ? 0 : 1;
+                        burin_win32_sync_surface_timer(slot);
                     }
                     int reposition_done = 0;
                     if (slot->pending_reposition) {
@@ -1275,19 +1305,43 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
+        case WM_SHOWWINDOW:
+            if (slot) {
+                slot->is_visible = wp ? 1 : 0;
+                if (slot->is_visible) {
+                    slot->is_dirty = 1;
+                }
+                burin_win32_sync_surface_timer(slot);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+
         case WM_TIMER:
+            if (slot && slot->demand_driven_timer) {
+                int visible_now = IsWindowVisible(hwnd) ? 1 : 0;
+                slot->is_visible = visible_now;
+                if (!visible_now || (!slot->is_dirty && !slot->is_animating)) {
+                    burin_win32_sync_surface_timer(slot);
+                    return 0;
+                }
+            }
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
 
         case WM_CLOSE:
             if (slot && slot->light_dismiss) {
+                slot->is_visible = 0;
                 ShowWindow(hwnd, SW_HIDE);
+                burin_win32_sync_surface_timer(slot);
                 return 0;
             }
             DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY:
+            if (slot && slot->timer_armed) {
+                (void)KillTimer(hwnd, (UINT_PTR)slot->surface_id);
+                slot->timer_armed = 0;
+            }
             if (g_pfn_UiaReturnRawElementProvider && hwnd) {
                 (void)g_pfn_UiaReturnRawElementProvider(hwnd, 0, 0, NULL);
             }
@@ -1302,6 +1356,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     slot->active = 0;
                     ReleaseSRWLockExclusive(&g_uia_lock);
                 } else {
+                    burin_win32_release_layered_dib(slot);
                     burin_win32_action_surface_deinit(&slot->action_surface);
                     uint8_t *bgra_to_free = slot->bgra;
                     memset(slot, 0, sizeof(*slot));
@@ -1338,6 +1393,123 @@ static int burin_ensure_window_class(void) {
 }
 
 
+
+BURIN_WIN32_INTERNAL void burin_win32_release_layered_dib(BurinWin32SurfaceSlot *slot) {
+    if (!slot) return;
+    if (slot->layered_dib) {
+        DeleteObject(slot->layered_dib);
+        slot->layered_dib = NULL;
+    }
+    slot->layered_dib_bits = NULL;
+    slot->layered_dib_w = 0U;
+    slot->layered_dib_h = 0U;
+}
+
+static int burin_win32_ensure_layered_dib(BurinWin32SurfaceSlot *slot, uint32_t w, uint32_t h) {
+    if (!slot || w == 0U || h == 0U || w > BURIN_MAX_SURFACE_DIM || h > BURIN_MAX_SURFACE_DIM) return 0;
+    if (slot->layered_dib && slot->layered_dib_bits && slot->layered_dib_w == w && slot->layered_dib_h == h) {
+        return 1;
+    }
+    burin_win32_release_layered_dib(slot);
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = (LONG)w;
+    bmi.bmiHeader.biHeight      = -(LONG)h; /* top-down 32bpp premultiplied BGRA */
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HDC screen_dc = GetDC(NULL);
+    HBITMAP dib = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0U);
+    if (screen_dc) ReleaseDC(NULL, screen_dc);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        return 0;
+    }
+    slot->layered_dib      = dib;
+    slot->layered_dib_bits = bits;
+    slot->layered_dib_w    = w;
+    slot->layered_dib_h    = h;
+    return 1;
+}
+
+BURIN_WIN32_INTERNAL int burin_win32_present_layered_surface(BurinWin32SurfaceSlot *slot) {
+    if (!slot || !slot->hwnd || !slot->bgra || slot->width == 0U || slot->height == 0U) return 0;
+    if (!burin_win32_ensure_layered_dib(slot, slot->width, slot->height)) return 0;
+
+    memcpy(slot->layered_dib_bits, slot->bgra, (size_t)slot->width * (size_t)slot->height * 4U);
+    HDC mem_dc = CreateCompatibleDC(NULL);
+    if (!mem_dc) return 0;
+    HGDIOBJ old_obj = SelectObject(mem_dc, slot->layered_dib);
+
+    SIZE sz;
+    sz.cx = (LONG)slot->width;
+    sz.cy = (LONG)slot->height;
+    POINT pt_src;
+    pt_src.x = 0;
+    pt_src.y = 0;
+    BLENDFUNCTION bf;
+    bf.BlendOp             = AC_SRC_OVER;
+    bf.BlendFlags          = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat         = AC_SRC_ALPHA;
+
+    BOOL ok = UpdateLayeredWindow(slot->hwnd, NULL, NULL, &sz, mem_dc, &pt_src, 0, &bf, ULW_ALPHA);
+    SelectObject(mem_dc, old_obj);
+    DeleteDC(mem_dc);
+    return ok ? 1 : 0;
+}
+
+BURIN_WIN32_INTERNAL void burin_win32_sync_surface_timer(BurinWin32SurfaceSlot *slot) {
+    if (!slot || !slot->hwnd) return;
+    int visible_now = IsWindowVisible(slot->hwnd) ? 1 : 0;
+    slot->is_visible = visible_now;
+    BurinWin32SurfacePolicyState pol;
+    pol.layered_alpha       = slot->layered_alpha;
+    pol.demand_driven_timer = slot->demand_driven_timer;
+    pol.topmost             = slot->topmost;
+    pol.visible             = visible_now;
+    pol.dirty               = slot->is_dirty;
+    pol.animating           = slot->is_animating;
+    pol.timer_armed         = slot->timer_armed;
+
+    int want_timer = burin_win32_surface_should_arm_timer_inline(&pol);
+    if (want_timer && !slot->timer_armed) {
+        uint32_t interval_ms = (slot->timer_interval_ms > 0U) ? slot->timer_interval_ms : 16U;
+        if (SetTimer(slot->hwnd, (UINT_PTR)slot->surface_id, (UINT)interval_ms, NULL) != 0) {
+            slot->timer_armed = 1;
+        }
+    } else if (!want_timer && slot->timer_armed) {
+        (void)KillTimer(slot->hwnd, (UINT_PTR)slot->surface_id);
+        slot->timer_armed = 0;
+    }
+}
+
+int burin_win32_invalidate_surface(uint32_t surface_id) {
+    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
+    if (!slot || !slot->hwnd) return 0;
+    slot->is_dirty = 1;
+    burin_win32_sync_surface_timer(slot);
+    if (IsWindowVisible(slot->hwnd)) {
+        InvalidateRect(slot->hwnd, NULL, FALSE);
+    }
+    return 1;
+}
+
+int burin_win32_set_surface_animating(uint32_t surface_id, int animating) {
+    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
+    if (!slot || !slot->hwnd) return 0;
+    slot->is_animating = animating ? 1 : 0;
+    if (slot->is_animating) {
+        slot->is_dirty = 1;
+    }
+    burin_win32_sync_surface_timer(slot);
+    return 1;
+}
+
 int burin_win32_create_surface_window(uint32_t surface_id, const BurinWin32Config *cfg) {
     return burin_win32_create_surface_window_ex(surface_id, cfg, NULL);
 }
@@ -1365,9 +1537,16 @@ int burin_win32_create_surface_window_ex(
 
     int is_light_dismiss = 0;
     int is_borderless = 0;
+    int is_layered_alpha = 0;
+    int is_demand_driven = 0;
+    int is_topmost = 0;
     BurinWin32SurfaceAnchor anchor = BURIN_ANCHOR_DEFAULT;
     uint32_t anchor_inset_px = BURIN_DEFAULT_TRAY_INSET_PX;
-    burin_decode_surface_options(cfg, opts, &is_light_dismiss, &is_borderless, &anchor, &anchor_inset_px);
+    burin_decode_surface_options(
+        cfg, opts,
+        &is_light_dismiss, &is_borderless, &anchor, &anchor_inset_px,
+        &is_layered_alpha, &is_demand_driven, &is_topmost
+    );
 
     int is_tray_popup = (is_light_dismiss || anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
     int init_x = CW_USEDEFAULT;
@@ -1415,7 +1594,9 @@ int burin_win32_create_surface_window_ex(
         sizeof(title_w) / sizeof(WCHAR)
     );
 
-    DWORD ex_style = is_tray_popup ? (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) : WS_EX_APPWINDOW;
+    DWORD ex_style = is_tray_popup ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW;
+    if (is_tray_popup || is_topmost) ex_style |= WS_EX_TOPMOST;
+    if (is_layered_alpha) ex_style |= WS_EX_LAYERED;
     DWORD style = is_borderless ? WS_POPUP : WS_OVERLAPPEDWINDOW;
 
     AcquireSRWLockExclusive(&g_uia_lock);
@@ -1432,6 +1613,18 @@ int burin_win32_create_surface_window_ex(
     slot->dark_mode                   = cfg ? cfg->dark_mode : 1;
     slot->light_dismiss               = is_light_dismiss;
     slot->borderless                  = is_borderless;
+    slot->layered_alpha               = is_layered_alpha;
+    slot->demand_driven_timer         = is_demand_driven;
+    slot->topmost                     = is_topmost;
+    slot->is_visible                  = 0;
+    slot->is_dirty                    = 1;
+    slot->is_animating                = 0;
+    slot->timer_armed                 = 0;
+    slot->timer_interval_ms           = (cfg && cfg->timer_interval_ms > 0) ? cfg->timer_interval_ms : 16U;
+    slot->layered_dib                 = NULL;
+    slot->layered_dib_bits            = NULL;
+    slot->layered_dib_w               = 0U;
+    slot->layered_dib_h               = 0U;
     slot->anchor                      = anchor;
     slot->anchor_inset_px             = anchor_inset_px;
     slot->solid_tint_abgr             = (cfg && cfg->solid_tint_abgr != 0) ? cfg->solid_tint_abgr : 0xFF141210U;
@@ -1510,8 +1703,7 @@ int burin_win32_create_surface_window_ex(
     g_battery_saver_active = burin_win32_is_battery_saver_active();
     burin_refresh_surface_backdrop(slot);
 
-    uint32_t timer_ms = (cfg && cfg->timer_interval_ms > 0) ? cfg->timer_interval_ms : 16U;
-    SetTimer(hwnd, (UINT_PTR)surface_id, (UINT)timer_ms, NULL);
+    burin_win32_sync_surface_timer(slot);
     return 1;
 }
 
@@ -1522,13 +1714,18 @@ int burin_win32_show_surface_window(uint32_t surface_id, int show) {
     if (show && slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
         (void)burin_win32_reposition_anchored_surface(surface_id);
     }
-    if (!show) {
+    slot->is_visible = show ? 1 : 0;
+    if (show) {
+        slot->is_dirty = 1;
+    } else {
         AcquireSRWLockExclusive(&g_uia_lock);
         slot->is_focused = 0;
         ReleaseSRWLockExclusive(&g_uia_lock);
     }
     ShowWindow(slot->hwnd, show ? SW_SHOW : SW_HIDE);
+    burin_win32_sync_surface_timer(slot);
     if (show) {
+        InvalidateRect(slot->hwnd, NULL, FALSE);
         SetForegroundWindow(slot->hwnd);
         SetFocus(slot->hwnd);
     }

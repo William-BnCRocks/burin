@@ -271,11 +271,17 @@ BURIN_WIN32_INTERNAL void burin_decode_surface_options(
     int                            *out_light_dismiss,
     int                            *out_borderless,
     BurinWin32SurfaceAnchor        *out_anchor,
-    uint32_t                       *out_inset_px
+    uint32_t                       *out_inset_px,
+    int                            *out_layered_alpha,
+    int                            *out_demand_driven_timer,
+    int                            *out_topmost
 ) {
     int raw_flags = cfg ? cfg->light_dismiss : 0;
     int is_light_dismiss = (raw_flags != 0) ? 1 : 0;
     int is_borderless = 0;
+    int is_layered_alpha = 0;
+    int is_demand_driven = 0;
+    int is_topmost = 0;
     BurinWin32SurfaceAnchor anchor = BURIN_ANCHOR_DEFAULT;
     uint32_t inset_px = BURIN_DEFAULT_TRAY_INSET_PX;
 
@@ -292,21 +298,33 @@ BURIN_WIN32_INTERNAL void burin_decode_surface_options(
     if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, anchor_inset_px) + sizeof(opts->anchor_inset_px)) {
         inset_px = (opts->anchor_inset_px > 0U) ? opts->anchor_inset_px : BURIN_DEFAULT_TRAY_INSET_PX;
     }
+    if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, layered_alpha) + sizeof(opts->layered_alpha)) {
+        is_layered_alpha = opts->layered_alpha ? 1 : 0;
+    }
+    if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, demand_driven_timer) + sizeof(opts->demand_driven_timer)) {
+        is_demand_driven = opts->demand_driven_timer ? 1 : 0;
+    }
+    if (opts && opts->struct_size >= offsetof(BurinWin32SurfaceOptions, topmost) + sizeof(opts->topmost)) {
+        is_topmost = opts->topmost ? 1 : 0;
+    }
 
-    if (is_light_dismiss || anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
+    if (is_light_dismiss || anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR || is_layered_alpha) {
         is_borderless = 1;
     }
     *out_light_dismiss = is_light_dismiss;
     *out_borderless    = is_borderless;
     *out_anchor        = anchor;
     *out_inset_px      = inset_px;
+    if (out_layered_alpha)       *out_layered_alpha       = is_layered_alpha;
+    if (out_demand_driven_timer) *out_demand_driven_timer = is_demand_driven;
+    if (out_topmost)             *out_topmost             = is_topmost;
 }
 
 
 BURIN_WIN32_INTERNAL void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *slot, UINT *inout_swp_flags) {
     if (!slot || !slot->hwnd) return;
     int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
-    int want_borderless = (slot->borderless || is_tray_popup) ? 1 : 0;
+    int want_borderless = (slot->borderless || is_tray_popup || slot->layered_alpha) ? 1 : 0;
     int changed = 0;
 
     LONG_PTR cur_style = GetWindowLongPtrW(slot->hwnd, GWL_STYLE);
@@ -323,10 +341,21 @@ BURIN_WIN32_INTERNAL void burin_win32_sync_hwnd_styles(BurinWin32SurfaceSlot *sl
 
     LONG_PTR cur_ex = GetWindowLongPtrW(slot->hwnd, GWL_EXSTYLE);
     LONG_PTR new_ex = cur_ex;
+    int want_topmost = (is_tray_popup || slot->topmost) ? 1 : 0;
     if (is_tray_popup) {
-        new_ex = (cur_ex & ~(LONG_PTR)WS_EX_APPWINDOW) | (LONG_PTR)(WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+        new_ex = (cur_ex & ~(LONG_PTR)WS_EX_APPWINDOW) | (LONG_PTR)WS_EX_TOOLWINDOW;
     } else {
-        new_ex = (cur_ex & ~(LONG_PTR)(WS_EX_TOOLWINDOW | WS_EX_TOPMOST)) | (LONG_PTR)WS_EX_APPWINDOW;
+        new_ex = (cur_ex & ~(LONG_PTR)WS_EX_TOOLWINDOW) | (LONG_PTR)WS_EX_APPWINDOW;
+    }
+    if (want_topmost) {
+        new_ex |= (LONG_PTR)WS_EX_TOPMOST;
+    } else {
+        new_ex &= ~(LONG_PTR)WS_EX_TOPMOST;
+    }
+    if (slot->layered_alpha) {
+        new_ex |= (LONG_PTR)WS_EX_LAYERED;
+    } else {
+        new_ex &= ~(LONG_PTR)WS_EX_LAYERED;
     }
     if (new_ex != cur_ex) {
         SetWindowLongPtrW(slot->hwnd, GWL_EXSTYLE, new_ex);
@@ -355,7 +384,20 @@ int burin_win32_configure_surface_anchor(
             ? BURIN_ANCHOR_PRIMARY_WORK_AREA_BR
             : BURIN_ANCHOR_DEFAULT;
     }
-    if (new_anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR || slot->light_dismiss) {
+    int prev_layered = slot->layered_alpha;
+    if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, layered_alpha) + sizeof(opts->layered_alpha)) {
+        slot->layered_alpha = opts->layered_alpha ? 1 : 0;
+    }
+    if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, demand_driven_timer) + sizeof(opts->demand_driven_timer)) {
+        slot->demand_driven_timer = opts->demand_driven_timer ? 1 : 0;
+    }
+    if (opts->struct_size >= offsetof(BurinWin32SurfaceOptions, topmost) + sizeof(opts->topmost)) {
+        slot->topmost = opts->topmost ? 1 : 0;
+    }
+    if (prev_layered && !slot->layered_alpha) {
+        burin_win32_release_layered_dib(slot);
+    }
+    if (new_anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR || slot->light_dismiss || slot->layered_alpha) {
         new_borderless = 1;
     }
     slot->borderless = new_borderless;
@@ -366,6 +408,7 @@ int burin_win32_configure_surface_anchor(
             ? opts->anchor_inset_px
             : BURIN_DEFAULT_TRAY_INSET_PX;
     }
+    burin_win32_sync_surface_timer(slot);
     if (slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) {
         return burin_win32_reposition_anchored_surface(surface_id);
     }
@@ -373,9 +416,21 @@ int burin_win32_configure_surface_anchor(
         UINT swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         burin_win32_sync_hwnd_styles(slot, &swp_flags);
         int is_tray_popup = slot->light_dismiss ? 1 : 0;
+        int want_topmost = 0;
+        int include_zorder = 0;
+        burin_win32_surface_resolve_zband_inline(
+            is_tray_popup,
+            slot->topmost,
+            IsWindowVisible(slot->hwnd) ? 1 : 0,
+            &want_topmost,
+            &include_zorder
+        );
+        if (!include_zorder) {
+            swp_flags |= SWP_NOZORDER;
+        }
         (void)SetWindowPos(
             slot->hwnd,
-            is_tray_popup ? HWND_TOPMOST : HWND_NOTOPMOST,
+            include_zorder ? (want_topmost ? HWND_TOPMOST : HWND_NOTOPMOST) : NULL,
             0, 0, 0, 0,
             swp_flags
         );
@@ -461,12 +516,21 @@ int burin_win32_reposition_anchored_surface(uint32_t surface_id) {
     UINT swp_flags = SWP_NOACTIVATE;
     burin_win32_sync_hwnd_styles(slot, &swp_flags);
     int is_tray_popup = (slot->light_dismiss || slot->anchor == BURIN_ANCHOR_PRIMARY_WORK_AREA_BR) ? 1 : 0;
-    if (!is_tray_popup) {
+    int want_topmost = 0;
+    int include_zorder = 0;
+    burin_win32_surface_resolve_zband_inline(
+        is_tray_popup,
+        slot->topmost,
+        IsWindowVisible(slot->hwnd) ? 1 : 0,
+        &want_topmost,
+        &include_zorder
+    );
+    if (!include_zorder) {
         swp_flags |= SWP_NOZORDER;
     }
     BOOL pos_ok = SetWindowPos(
         slot->hwnd,
-        is_tray_popup ? HWND_TOPMOST : NULL,
+        include_zorder ? (want_topmost ? HWND_TOPMOST : HWND_NOTOPMOST) : NULL,
         (int)placement.x,
         (int)placement.y,
         (int)placement.phys_width,
@@ -498,6 +562,8 @@ int burin_win32_reposition_anchored_surface(uint32_t surface_id) {
         burin_send_viewport(slot->width, slot->height, slot->scale);
     }
     burin_send_etch_create_surface(slot->surface_id, slot->width, slot->height, slot->scale);
+    slot->is_dirty = 1;
+    burin_win32_sync_surface_timer(slot);
     InvalidateRect(slot->hwnd, NULL, FALSE);
     return 1;
 }
