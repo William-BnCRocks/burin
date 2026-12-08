@@ -1356,7 +1356,7 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
 }
 
 async function checkWasmTiledImageFallbackParity() {
-  const wasmPath = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve("zig-out/bin/burin.wasm");
+  const wasmPath = process.argv[2] ? path.resolve(process.argv[2]) : path.join(repoRoot, "zig-out/bin/burin.wasm");
   if (!fs.existsSync(wasmPath)) {
     throw new Error(`Missing compiled WASM binary at ${wasmPath}; run zig build wasm first`);
   }
@@ -1438,7 +1438,7 @@ async function checkWasmTiledImageFallbackParity() {
   assert.ok(qBR[0] > 200 && qBR[1] > 180 && qBR[2] < 80, `Expected yellow BR quadrant, got ${qBR}`);
 
   // Confirm hosts/web/index.html wires WebGL2 fallback to burin_wasm_island_rasterize_tile_rgba.
-  const indexHtml = fs.readFileSync(path.resolve("hosts/web/index.html"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(repoRoot, "hosts/web/index.html"), "utf8");
   assert.ok(indexHtml.includes("burin_wasm_island_rasterize_tile_rgba"), "hosts/web/index.html must wire tiled CPU fallback");
   assert.ok(indexHtml.includes("ready (wasm + tiled cpu)"), "hosts/web/index.html must surface tiled CPU fallback status");
 }

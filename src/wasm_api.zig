@@ -91,6 +91,7 @@ var g_sort_asc: bool = true;
 var g_dark_mode: bool = true;
 var g_toast_seq: u32 = 1;
 var g_ready: bool = false;
+var g_atlas_ready: bool = false;
 var g_root_split: u16 = 0;
 
 // Atelier state.
@@ -307,6 +308,7 @@ pub export fn burin_wasm_init(width: u32, height: u32) i32 {
     if (width == 0 or height == 0 or width > MAX_WASM_W or height > MAX_WASM_H) return -1;
     g_kernel.initInPlace(width, height);
     g_atlas.reset();
+    g_atlas_ready = true;
     initClothNet();
     resetMyceliumDish();
     g_classic.init();
@@ -962,9 +964,9 @@ pub export fn burin_wasm_island_rasterize_tile_rgba(
     tile_w: u32,
     tile_h: u32,
 ) u32 {
-    if (!g_ready) {
+    if (!g_atlas_ready) {
         g_atlas.reset();
-        g_ready = true;
+        g_atlas_ready = true;
     }
     return g_island.rasterizeTileRgba(&g_atlas, scale_factor, clear_r, clear_g, clear_b, clear_a, tile_x, tile_y, tile_w, tile_h);
 }
@@ -978,9 +980,9 @@ pub export fn burin_wasm_island_rasterize_full_rgba(
     width: u32,
     height: u32,
 ) u32 {
-    if (!g_ready) {
+    if (!g_atlas_ready) {
         g_atlas.reset();
-        g_ready = true;
+        g_atlas_ready = true;
     }
     return g_island.rasterizeFullRgba(&g_atlas, &g_pixels, MAX_WASM_W, MAX_WASM_H, scale_factor, clear_r, clear_g, clear_b, clear_a, width, height);
 }
