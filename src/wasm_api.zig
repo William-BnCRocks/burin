@@ -2,7 +2,6 @@ const std = @import("std");
 const atlas_mod = @import("atlas.zig");
 const image_atlas_mod = @import("image_atlas.zig");
 const kit = @import("kit.zig");
-const apps_studio = @import("apps_studio.zig");
 const wasm_bridge = @import("wasm_bridge.zig");
 const wasm_island = @import("wasm_island.zig");
 const wasm_etch_dom = @import("wasm_etch_dom.zig");
@@ -27,7 +26,7 @@ pub const MODE_COUNT = wasm_showcase.MODE_COUNT;
 pub const WEBGL2_CANONICAL_VERTEX_GLSL: []const u8 = wasm_bridge.WEBGL2_UBER_VERTEX_GLSL;
 pub const WEBGL2_CANONICAL_FRAGMENT_GLSL: []const u8 = wasm_bridge.WEBGL2_UBER_FRAGMENT_GLSL;
 
-// Static BSS state (zero heap allocations, minimal WASM binary size).
+// Static linear-memory state (zero heap allocations; large pixel/scratch buffers use undefined defaults).
 var g_showcase: wasm_showcase.ShowcaseState = .{};
 var g_etch_dom: wasm_etch_dom.EtchDomBridge = .{};
 var g_island: wasm_island.IslandSurface = .{};
@@ -261,7 +260,7 @@ pub export fn burin_wasm_set_game_keys(mask: u8, manual: u32) void {
 }
 
 pub export fn burin_wasm_set_fx_mode(fx: u32) void {
-    apps_studio.g_phantasm_fx = @intCast(fx % 10);
+    g_showcase.setPhantasmFx(fx);
 }
 
 pub export fn burin_wasm_wheel(delta_y: f32) void {
@@ -318,14 +317,14 @@ test "all 14 studio apps render cleanly, phantasm supports 0-char backspace and 
     while (k < 200) : (k += 1) {
         burin_wasm_key_backspace();
     }
-    try std.testing.expectEqual(@as(u16, 0), apps_studio.g_phantasm_len);
+    try std.testing.expectEqual(@as(u16, 0), g_showcase.phantasm.len);
     _ = burin_wasm_render_rgba();
     burin_wasm_key_char('H');
     burin_wasm_key_char('I');
     burin_wasm_key_enter();
     burin_wasm_key_char('2');
-    try std.testing.expectEqual(@as(u16, 4), apps_studio.g_phantasm_len);
-    try std.testing.expectEqual(@as(u8, '\n'), apps_studio.g_phantasm_buf[2]);
+    try std.testing.expectEqual(@as(u16, 4), g_showcase.phantasm.len);
+    try std.testing.expectEqual(@as(u8, '\n'), g_showcase.phantasm.buf[2]);
 
     var fx: u32 = 0;
     while (fx < 5) : (fx += 1) {

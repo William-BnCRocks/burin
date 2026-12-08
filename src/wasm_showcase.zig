@@ -73,6 +73,7 @@ pub const ShowcaseState = struct {
     toasts: toast_mod.ToastStack = undefined,
     game: games3d.GameSim = .{},
     classic: apps_classic.ClassicState = undefined,
+    phantasm: apps_studio.PhantasmState = .{},
     game_keys: games3d.InputBits = .{},
     game_manual: bool = false,
 
@@ -288,11 +289,20 @@ pub const ShowcaseState = struct {
         self.kernel.initInPlace(width, height);
         atlas.reset();
         self.initClothNet();
+        self.myc_gen = 1;
+        self.myc_iq = 142;
+        self.myc_species = 0;
         self.resetMyceliumDish();
         self.classic.init();
-        apps_studio.setPhantasmDefault();
-        apps_studio.clearPhantasmMirror();
-        apps_studio.g_phantasm_fx = 0;
+        self.phantasm.reset();
+        self.query = @splat(0);
+        self.query_len = 0;
+        self.dragging_split = false;
+        self.sort_col = 1;
+        self.sort_asc = true;
+        self.dark_mode = true;
+        self.toast_seq = 1;
+        self.root_split = 0;
         self.atelier_box_w = 290.0;
         self.atelier_scroll_x = 42.0;
         self.prism_fg_idx = 0;
@@ -300,7 +310,18 @@ pub const ShowcaseState = struct {
         self.lumen_sun = 0.36;
         self.lumen_zones = .{ true, true, false };
         self.pop_stamp = 0;
+        self.zoom_norm = 0.25;
+        self.phase = 0.0;
+        self.pointer_x = 480.0;
+        self.pointer_y = 270.0;
+        self.pointer_active = false;
+        self.last_cursor = .default;
+        self.last_inst_count = 0;
+        self.last_clear = .{ 0.04, 0.06, 0.11, 1.0 };
         self.mode = MODE_ATELIER;
+        self.game = .{};
+        self.game_keys = .{};
+        self.game_manual = false;
         self.game.reset(.sanctum_fps);
 
         self.dock = .{ .gap = 10.0 };
@@ -360,6 +381,10 @@ pub const ShowcaseState = struct {
         } else if (self.mode == MODE_SANCTUM_FPS) {
             self.game.reset(.sanctum_fps);
         }
+    }
+
+    pub fn setPhantasmFx(self: *ShowcaseState, fx: u32) void {
+        self.phantasm.fx = @intCast(fx % 10);
     }
 
     pub fn wheel(self: *ShowcaseState, delta_y: f32) void {
@@ -493,20 +518,20 @@ pub const ShowcaseState = struct {
             },
             MODE_PHANTASM => {
                 if (x >= 18.0 and x <= 690.0 and y >= 60.0 and y <= 524.0) {
-                    apps_studio.g_phantasm_pulse_x = (x - 18.0) * 0.5;
-                    apps_studio.g_phantasm_pulse_y = (y - 60.0) * 0.5;
-                    apps_studio.g_phantasm_pulse_ttl = 1.0;
+                    self.phantasm.pulse_x = (x - 18.0) * 0.5;
+                    self.phantasm.pulse_y = (y - 60.0) * 0.5;
+                    self.phantasm.pulse_ttl = 1.0;
                 } else if (x >= 706.0 and x <= 936.0) {
                     if (y >= 254.0 and y <= 298.0) {
-                        apps_studio.g_phantasm_fx = (apps_studio.g_phantasm_fx + 1) % 10;
+                        self.phantasm.fx = (self.phantasm.fx + 1) % 10;
                     } else if (y >= 306.0 and y <= 350.0) {
-                        apps_studio.g_phantasm_text_fx = (apps_studio.g_phantasm_text_fx + 1) % 6;
+                        self.phantasm.text_fx = (self.phantasm.text_fx + 1) % 6;
                     } else if (y >= 358.0 and y <= 402.0) {
-                        apps_studio.g_phantasm_chroma = !apps_studio.g_phantasm_chroma;
+                        self.phantasm.chroma = !self.phantasm.chroma;
                     } else if (y >= 410.0 and y <= 454.0) {
-                        apps_studio.g_phantasm_freeze = !apps_studio.g_phantasm_freeze;
+                        self.phantasm.freeze = !self.phantasm.freeze;
                     } else if (y >= 462.0 and y <= 506.0) {
-                        apps_studio.clearPhantasmMirror();
+                        self.phantasm.clearMirror();
                     }
                 }
             },
@@ -554,9 +579,9 @@ pub const ShowcaseState = struct {
         }
         if (self.mode == MODE_PHANTASM) {
             if ((ch >= 0x20 and ch <= 0x7E) or ch == '\n') {
-                if (apps_studio.g_phantasm_len < apps_studio.g_phantasm_buf.len) {
-                    apps_studio.g_phantasm_buf[apps_studio.g_phantasm_len] = ch;
-                    apps_studio.g_phantasm_len += 1;
+                if (self.phantasm.len < self.phantasm.buf.len) {
+                    self.phantasm.buf[self.phantasm.len] = ch;
+                    self.phantasm.len += 1;
                 }
             }
             return;
@@ -569,9 +594,9 @@ pub const ShowcaseState = struct {
 
     pub fn keyEnter(self: *ShowcaseState) void {
         if (!self.ready) return;
-        if (self.mode == MODE_PHANTASM and apps_studio.g_phantasm_len < apps_studio.g_phantasm_buf.len) {
-            apps_studio.g_phantasm_buf[apps_studio.g_phantasm_len] = '\n';
-            apps_studio.g_phantasm_len += 1;
+        if (self.mode == MODE_PHANTASM and self.phantasm.len < self.phantasm.buf.len) {
+            self.phantasm.buf[self.phantasm.len] = '\n';
+            self.phantasm.len += 1;
         }
     }
 
@@ -583,7 +608,7 @@ pub const ShowcaseState = struct {
             return;
         }
         if (self.mode == MODE_PHANTASM) {
-            if (apps_studio.g_phantasm_len > 0) apps_studio.g_phantasm_len -= 1;
+            if (self.phantasm.len > 0) self.phantasm.len -= 1;
             return;
         }
         if (self.query_len > 0) self.query_len -= 1;
@@ -603,7 +628,7 @@ pub const ShowcaseState = struct {
         } else if (self.mode == MODE_MYCELIUM) {
             self.stepMyceliumOrganism(dt_s);
         } else if (self.mode == MODE_PHANTASM) {
-            apps_studio.stepPhantasmMirror(dt_s, self.phase, self.pointer_x, self.pointer_y, atlas);
+            apps_studio.stepPhantasmMirror(&self.phantasm, dt_s, self.phase, self.pointer_x, self.pointer_y, atlas);
         } else if (self.mode == MODE_SPRING_NET) {
             self.stepMyceliumCloth(dt_s);
         } else if (self.mode == MODE_AETHER_BALL or self.mode == MODE_PIXEL_CHASE or self.mode == MODE_SANCTUM_FPS) {
@@ -715,7 +740,7 @@ pub const ShowcaseState = struct {
             MODE_ORBITAL => apps_classic.renderClassicOrbital(&self.classic, &fb, &ui, atlas, self.scratch[0..len], self.phase, &self.last_clear),
             MODE_POP => apps_classic.renderClassicPop(&self.classic, &fb, &ui, atlas, self.scratch[0..len], &self.last_clear),
             MODE_MYCELIUM => self.renderMyceliumPetri(&fb, &ui, atlas, w, h, len),
-            MODE_PHANTASM => apps_studio.renderPhantasm(&fb, &ui, atlas, self.scratch[0..len], w, h, self.phase, self.pointer_x, self.pointer_y, &self.last_clear),
+            MODE_PHANTASM => apps_studio.renderPhantasm(&self.phantasm, &fb, &ui, atlas, self.scratch[0..len], w, h, self.phase, self.pointer_x, self.pointer_y, &self.last_clear),
             MODE_AETHER_BALL => apps_studio.renderGameHud(&fb, &ui, atlas, self.scratch[0..len], w, h, &self.game, .aether_ball, &self.last_clear),
             MODE_PIXEL_CHASE => apps_studio.renderGameHud(&fb, &ui, atlas, self.scratch[0..len], w, h, &self.game, .pixel_chase, &self.last_clear),
             MODE_SANCTUM_FPS => apps_studio.renderGameHud(&fb, &ui, atlas, self.scratch[0..len], w, h, &self.game, .sanctum_fps, &self.last_clear),
@@ -982,4 +1007,43 @@ test "ShowcaseState rejects out-of-bounds viewports and steps modes cleanly" {
     _ = state.step(16_666_667, atlas);
     _ = state.renderRgba(atlas, etch_state);
     try std.testing.expectEqual(@as(u32, 0), state.verifyCurrentFrame());
+}
+
+test "wasm_showcase: init succeeds on uninitialized memory and isolates Phantasm instances" {
+    const allocator = std.testing.allocator;
+    const atlas = try allocator.create(atlas_mod.GlyphAtlas);
+    defer allocator.destroy(atlas);
+    atlas.* = undefined;
+
+    const etch_state = try allocator.create(apps_etch.EtchStudioState);
+    defer allocator.destroy(etch_state);
+    etch_state.init();
+
+    const a = try allocator.create(ShowcaseState);
+    defer allocator.destroy(a);
+    a.* = undefined;
+    try std.testing.expectEqual(@as(i32, 0), a.init(320, 240, atlas));
+    _ = a.step(16_666_667, atlas);
+    const px_a = a.renderRgba(atlas, etch_state);
+    try std.testing.expectEqual(@as(u8, 255), px_a[3]);
+
+    const b = try allocator.create(ShowcaseState);
+    defer allocator.destroy(b);
+    b.* = undefined;
+    try std.testing.expectEqual(@as(i32, 0), b.init(320, 240, atlas));
+
+    a.setMode(MODE_PHANTASM);
+    b.setMode(MODE_PHANTASM);
+    var i: usize = 0;
+    while (i < 32) : (i += 1) a.keyBackspace();
+    try std.testing.expectEqual(@as(u16, 0), a.phantasm.len);
+    a.keyChar('Z');
+    try std.testing.expectEqual(@as(u16, 1), a.phantasm.len);
+    try std.testing.expectEqual(@as(u8, 'Z'), a.phantasm.buf[0]);
+
+    // Re-initializing B must not clobber A's Phantasm text buffer.
+    try std.testing.expectEqual(@as(i32, 0), b.init(320, 240, atlas));
+    try std.testing.expectEqual(@as(u16, 1), a.phantasm.len);
+    try std.testing.expectEqual(@as(u8, 'Z'), a.phantasm.buf[0]);
+    try std.testing.expect(b.phantasm.len > 1);
 }

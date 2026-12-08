@@ -75,10 +75,16 @@ pub const EtchDomBridge = struct {
     html_buf: [16384]u8 = @splat(0),
     dom_patch_buf: [128 * 64]u8 = @splat(0),
     dom_resync: DomResyncCursor = .{},
+    initialized: bool = false,
 
     pub fn init(self: *EtchDomBridge) void {
+        const was_resyncing = self.initialized and self.dom_resync.active;
         self.etch.init();
         self.dom_resync = .{};
+        self.initialized = true;
+        if (was_resyncing) {
+            self.beginResync();
+        }
     }
 
     pub fn jsonBufPtr(self: *const EtchDomBridge) [*]const u8 {
@@ -115,8 +121,10 @@ pub const EtchDomBridge = struct {
     }
 
     pub fn initWebDemo(self: *EtchDomBridge) i32 {
+        const was_resyncing = self.initialized and self.dom_resync.active;
         self.etch.comp.initInPlace(960, 540);
         self.dom_resync = .{};
+        self.initialized = true;
 
         var t1: [31]u8 = @splat(0);
         @memcpy(t1[0..3], "web");
@@ -187,6 +195,9 @@ pub const EtchDomBridge = struct {
         self.etch.comp.setNodeHref(12, "/overview") catch return -3;
         self.etch.comp.setNodeHref(13, "/canvas") catch return -3;
         self.etch.comp.navigate("/overview", false) catch return -4;
+        if (was_resyncing) {
+            self.beginResync();
+        }
         return 0;
     }
 
@@ -518,6 +529,7 @@ test "EtchDomBridge emits SSR HTML5, paginated resync, and routes cleanly" {
     const gpa = std.testing.allocator;
     const bridge = try gpa.create(EtchDomBridge);
     defer gpa.destroy(bridge);
+    bridge.* = .{};
     bridge.init();
 
     try std.testing.expectEqual(@as(i32, 0), bridge.initWebDemo());
@@ -528,4 +540,76 @@ test "EtchDomBridge emits SSR HTML5, paginated resync, and routes cleanly" {
     try std.testing.expectEqual(@as(i32, 0), bridge.navigate("/telemetry"));
     const rbytes = bridge.resyncDom();
     try std.testing.expect(rbytes >= 128 and rbytes % 128 == 0);
+}
+
+test "wasm_etch_dom: reinit mid-resync restarts snapshot and emits RESYNC_END" {
+    const allocator = std.testing.allocator;
+    const bridge = try allocator.create(EtchDomBridge);
+    defer allocator.destroy(bridge);
+    bridge.* = .{};
+    try std.testing.expectEqual(@as(i32, 0), bridge.initWebDemo());
+
+    // Add 70 children under root node 10 so paginated resync spans >1 64-record page.
+    var id: u32 = 100;
+    while (id < 170) : (id += 1) {
+        var u: protocol.Command = .{
+            .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = bridge.etch.seq },
+            .payload = .{ .upsert_node = .{
+                .node_id = id,
+                .parent_id = 10,
+                .width = 40,
+                .height = 20,
+                .pos_x = 0,
+                .pos_y = 0,
+                .padding = 0,
+                .gap = 0,
+                .radius = 0,
+                .border_width = 0,
+                .shadow_blur = 0,
+                .shadow_offset_y = 0,
+                .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 },
+                .border_rgba = .{ 0, 0, 0, 0 },
+                .shadow_rgba = .{ 0, 0, 0, 0 },
+                .dir = 0,
+                .align_items = 0,
+                .position_mode = 0,
+                .role = @backingInt(layout.Role.text),
+                .flags = 0,
+                .label_len = 1,
+                .label = .{ 'n', 0, 0, 0, 0, 0, 0 },
+            } },
+        };
+        u.finalize();
+        _ = try bridge.etch.comp.dispatch(&u);
+        bridge.etch.seq += 1;
+    }
+
+    // Drain page 1 of resync: should emit 64 records and remain active (no RESYNC_END yet).
+    const first_page = bridge.resyncDom();
+    try std.testing.expectEqual(@as(u32, 64 * 128), first_page);
+    try std.testing.expect(bridge.dom_resync.active);
+
+    // Reinitialize mid-resync and verify subsequent drains emit a fresh BEGIN..END pair.
+    bridge.init();
+    try std.testing.expect(bridge.dom_resync.active);
+
+    var saw_begin = false;
+    var saw_end = false;
+    var pages: u32 = 0;
+    while (pages < 8) : (pages += 1) {
+        const n = bridge.drainDomPatches();
+        if (n == 0) break;
+        var off: usize = 0;
+        while (off + 128 <= n) : (off += 128) {
+            const p = std.mem.bytesToValue(dom_patch.DomPatch, bridge.dom_patch_buf[off .. off + 128]);
+            if (p.op == @backingInt(dom_patch.PatchOp.resync)) {
+                if ((p.flags & dom_patch.DomPatch.FLAG_RESYNC_BEGIN) != 0) saw_begin = true;
+                if ((p.flags & dom_patch.DomPatch.FLAG_RESYNC_END) != 0) saw_end = true;
+            }
+        }
+        if (saw_end) break;
+    }
+    try std.testing.expect(saw_begin);
+    try std.testing.expect(saw_end);
+    try std.testing.expect(!bridge.dom_resync.active);
 }

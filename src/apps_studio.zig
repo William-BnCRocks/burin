@@ -9,43 +9,58 @@ const games3d = @import("games3d.zig");
 pub const PH_W: usize = 336;
 pub const PH_H: usize = 232;
 
-pub var g_phantasm_fb: [PH_W * PH_H * 4]u8 = undefined;
-pub var g_phantasm_tmp: [PH_W * PH_H * 4]u8 = undefined;
-pub var g_phantasm_buf: [128]u8 = @splat(0);
-pub var g_phantasm_len: u16 = 0;
-pub var g_phantasm_fx: u8 = 0;
-pub var g_phantasm_text_fx: u8 = 1;
-pub var g_phantasm_chroma: bool = true;
-pub var g_phantasm_freeze: bool = false;
-pub var g_phantasm_pulse_x: f32 = 168.0;
-pub var g_phantasm_pulse_y: f32 = 116.0;
-pub var g_phantasm_pulse_ttl: f32 = 0.0;
+pub const PhantasmState = struct {
+    fb: [PH_W * PH_H * 4]u8 = undefined,
+    tmp: [PH_W * PH_H * 4]u8 = undefined,
+    buf: [128]u8 = @splat(0),
+    len: u16 = 0,
+    fx: u8 = 0,
+    text_fx: u8 = 1,
+    chroma: bool = true,
+    freeze: bool = false,
+    pulse_x: f32 = 168.0,
+    pulse_y: f32 = 116.0,
+    pulse_ttl: f32 = 0.0,
 
-pub fn clearPhantasmMirror() void {
-    var i: usize = 0;
-    while (i < g_phantasm_fb.len) : (i += 4) {
-        g_phantasm_fb[i + 0] = 8;
-        g_phantasm_fb[i + 1] = 5;
-        g_phantasm_fb[i + 2] = 15;
-        g_phantasm_fb[i + 3] = 255;
+    pub fn reset(self: *PhantasmState) void {
+        self.buf = @splat(0);
+        self.fx = 0;
+        self.text_fx = 1;
+        self.chroma = true;
+        self.freeze = false;
+        self.pulse_x = 168.0;
+        self.pulse_y = 116.0;
+        self.pulse_ttl = 0.0;
+        self.setDefault();
+        self.clearMirror();
     }
-}
 
-pub fn setPhantasmDefault() void {
-    const def = "Phantasm\nMirror";
-    @memcpy(g_phantasm_buf[0..def.len], def);
-    g_phantasm_len = @intCast(def.len);
-}
+    pub fn clearMirror(self: *PhantasmState) void {
+        var i: usize = 0;
+        while (i < self.fb.len) : (i += 4) {
+            self.fb[i + 0] = 8;
+            self.fb[i + 1] = 5;
+            self.fb[i + 2] = 15;
+            self.fb[i + 3] = 255;
+        }
+    }
+
+    pub fn setDefault(self: *PhantasmState) void {
+        const def = "Phantasm\nMirror";
+        @memcpy(self.buf[0..def.len], def);
+        self.len = @intCast(def.len);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // 7. PHANTASM — Optical Feedback Mirror (0-char Backspace, Enter=NL, 5 Optical FX,
 //    Chroma Drift, Freeze Mirror, Shed Skin, Click-to-Pulse, Breathing/Dodging Controls)
 // ---------------------------------------------------------------------------
-pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: f32, g_atlas: *atlas_mod.GlyphAtlas) void {
-    if (g_phantasm_pulse_ttl > 0.0) {
-        g_phantasm_pulse_ttl = @max(0.0, g_phantasm_pulse_ttl - dt * 1.8);
+pub fn stepPhantasmMirror(ph: *PhantasmState, dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: f32, g_atlas: *atlas_mod.GlyphAtlas) void {
+    if (ph.pulse_ttl > 0.0) {
+        ph.pulse_ttl = @max(0.0, ph.pulse_ttl - dt * 1.8);
     }
-    if (g_phantasm_freeze) return;
+    if (ph.freeze) return;
 
     const wf: f32 = @floatFromInt(PH_W);
     const hf: f32 = @floatFromInt(PH_H);
@@ -53,16 +68,16 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
     const cy = hf * 0.5;
 
     // Recursive optical feedback advection pass across all 5 optical shader modes.
-    const ang: f32 = switch (g_phantasm_fx) {
+    const ang: f32 = switch (ph.fx) {
         0 => 0.045, // VORTEX
         1 => 0.025, // KALEIDO
-        2 => 0.0,   // LIQUID
+        2 => 0.0, // LIQUID
         3 => -0.032, // SOLARIZE
         else => 0.015, // SHOCKWAVE
     };
     const ca = @cos(ang);
     const sa = @sin(ang);
-    const zoom: f32 = switch (g_phantasm_fx) {
+    const zoom: f32 = switch (ph.fx) {
         0 => 0.968,
         1 => 0.974,
         2 => 0.985,
@@ -80,7 +95,7 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
             var sx: f32 = 0.0;
             var sy: f32 = 0.0;
 
-            switch (g_phantasm_fx) {
+            switch (ph.fx) {
                 0 => { // 1/10 VORTEX
                     sx = cx + (dx * ca - dy * sa) * zoom;
                     sy = cy + (dx * sa + dy * ca) * zoom;
@@ -133,12 +148,12 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
             const ix: usize = @intFromFloat(std.math.clamp(sx, 0.0, wf - 1.0));
             const iy: usize = @intFromFloat(std.math.clamp(sy, 0.0, hf - 1.0));
             const src_off = (iy * PH_W + ix) * 4;
-            var r_v: u32 = g_phantasm_fb[src_off + 0];
-            var g_v: u32 = g_phantasm_fb[src_off + 1];
-            var b_v: u32 = g_phantasm_fb[src_off + 2];
+            var r_v: u32 = ph.fb[src_off + 0];
+            var g_v: u32 = ph.fb[src_off + 1];
+            var b_v: u32 = ph.fb[src_off + 2];
 
             // Gentle optical decay + optional Chroma Drift channel rotation.
-            if (g_phantasm_chroma) {
+            if (ph.chroma) {
                 const nr = (r_v * 224 + g_v * 20) >> 8;
                 const ng = (g_v * 224 + b_v * 20) >> 8;
                 const nb = (b_v * 224 + r_v * 20) >> 8;
@@ -150,23 +165,23 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
                 g_v = (g_v * 238) >> 8;
                 b_v = (b_v * 238) >> 8;
             }
-            if (g_phantasm_fx == 3 and r_v > 180) {
+            if (ph.fx == 3 and r_v > 180) {
                 r_v = 255 - (r_v - 180);
             }
 
             const dst_off = row_off + x * 4;
-            g_phantasm_tmp[dst_off + 0] = @intCast(@min(255, r_v));
-            g_phantasm_tmp[dst_off + 1] = @intCast(@min(255, g_v));
-            g_phantasm_tmp[dst_off + 2] = @intCast(@min(255, b_v));
-            g_phantasm_tmp[dst_off + 3] = 255;
+            ph.tmp[dst_off + 0] = @intCast(@min(255, r_v));
+            ph.tmp[dst_off + 1] = @intCast(@min(255, g_v));
+            ph.tmp[dst_off + 2] = @intCast(@min(255, b_v));
+            ph.tmp[dst_off + 3] = 255;
         }
     }
-    @memcpy(&g_phantasm_fb, &g_phantasm_tmp);
+    @memcpy(&ph.fb, &ph.tmp);
 
     // Stamp live pointer / click-to-pulse luminous orb into the feedback buffer.
-    const orb_x = if (g_phantasm_pulse_ttl > 0.0) g_phantasm_pulse_x else std.math.clamp((g_pointer_x - 18.0) * 0.5, 16.0, wf - 16.0);
-    const orb_y = if (g_phantasm_pulse_ttl > 0.0) g_phantasm_pulse_y else std.math.clamp((g_pointer_y - 60.0) * 0.5, 16.0, hf - 16.0);
-    const orb_r: f32 = if (g_phantasm_pulse_ttl > 0.0) 10.0 + (1.0 - g_phantasm_pulse_ttl) * 26.0 else 7.5;
+    const orb_x = if (ph.pulse_ttl > 0.0) ph.pulse_x else std.math.clamp((g_pointer_x - 18.0) * 0.5, 16.0, wf - 16.0);
+    const orb_y = if (ph.pulse_ttl > 0.0) ph.pulse_y else std.math.clamp((g_pointer_y - 60.0) * 0.5, 16.0, hf - 16.0);
+    const orb_r: f32 = if (ph.pulse_ttl > 0.0) 10.0 + (1.0 - ph.pulse_ttl) * 26.0 else 7.5;
     const min_x: usize = @intFromFloat(@max(0.0, orb_x - orb_r - 2.0));
     const max_x: usize = @intFromFloat(@min(wf - 1.0, orb_x + orb_r + 2.0));
     const min_y: usize = @intFromFloat(@max(0.0, orb_y - orb_r - 2.0));
@@ -180,15 +195,15 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
             const d = @sqrt((fpx - orb_x) * (fpx - orb_x) + (fpy - orb_y) * (fpy - orb_y));
             if (@abs(d - orb_r) < 2.6) {
                 const off = (py * PH_W + px) * 4;
-                g_phantasm_fb[off + 0] = 255;
-                g_phantasm_fb[off + 1] = 228;
-                g_phantasm_fb[off + 2] = 96;
+                ph.fb[off + 0] = 255;
+                ph.fb[off + 1] = 228;
+                ph.fb[off + 2] = 96;
             }
         }
     }
 
     // Stamp live multi-line quadratic Bezier text directly into the optical feedback mirror!
-    const content = g_phantasm_buf[0..g_phantasm_len];
+    const content = ph.buf[0..ph.len];
     if (content.len > 0) {
         const text_col: theme.Color = .{
             0.96,
@@ -208,27 +223,27 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
                 const lx = @max(12.0, (wf - tw) * 0.5);
                 const ly = 56.0 + @as(f32, @floatFromInt(line_idx)) * line_step;
                 const cbox: [4]f32 = .{ 6.0, 6.0, wf - 12.0, hf - 12.0 };
-                switch (g_phantasm_text_fx) {
-                    0 => g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx, ly, px_h, text_col, cbox),
+                switch (ph.text_fx) {
+                    0 => g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx, ly, px_h, text_col, cbox),
                     1 => { // WAVE
                         var cx_t = lx;
                         for (line, 0..) |ch, ci| {
                             const wy = @sin(g_phase * 3.0 + @as(f32, @floatFromInt(ci)) * 0.65 + @as(f32, @floatFromInt(line_idx))) * 6.5;
                             const one = [1]u8{ch};
-                            g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, &one, cx_t, ly + wy, px_h, text_col, cbox);
+                            g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, &one, cx_t, ly + wy, px_h, text_col, cbox);
                             cx_t += atlas_mod.GlyphAtlas.measureChar(ch, @intFromFloat(px_h));
                         }
                     },
                     2 => { // CHROMATIC SPLIT
                         const off = 3.0 + 1.5 * @sin(g_phase * 2.5);
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx - off, ly, px_h, .{ 1.0, 0.25, 0.45, 0.85 }, cbox);
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx + off, ly, px_h, .{ 0.22, 0.88, 1.0, 0.85 }, cbox);
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx, ly, px_h, .{ 1.0, 0.96, 0.98, 1.0 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx - off, ly, px_h, .{ 1.0, 0.25, 0.45, 0.85 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx + off, ly, px_h, .{ 0.22, 0.88, 1.0, 0.85 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx, ly, px_h, .{ 1.0, 0.96, 0.98, 1.0 }, cbox);
                     },
                     3 => { // ECHO
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx + 8.0, ly + 6.0, px_h, .{ 0.98, 0.78, 0.25, 0.45 }, cbox);
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx + 4.0, ly + 3.0, px_h, .{ 0.95, 0.35, 0.68, 0.72 }, cbox);
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx, ly, px_h, .{ 1.0, 0.96, 1.0, 1.0 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx + 8.0, ly + 6.0, px_h, .{ 0.98, 0.78, 0.25, 0.45 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx + 4.0, ly + 3.0, px_h, .{ 0.95, 0.35, 0.68, 0.72 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx, ly, px_h, .{ 1.0, 0.96, 1.0, 1.0 }, cbox);
                     },
                     4 => { // SCATTER
                         var cx_t = lx;
@@ -237,14 +252,14 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
                             const ox = @cos(g_phase * 2.2 + fci * 1.4) * 4.0;
                             const oy = @sin(g_phase * 2.6 + fci * 1.9) * 7.5;
                             const one = [1]u8{ch};
-                            g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, &one, cx_t + ox, ly + oy, px_h, if (ci % 2 == 0) .{ 1.0, 0.84, 0.32, 1.0 } else text_col, cbox);
+                            g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, &one, cx_t + ox, ly + oy, px_h, if (ci % 2 == 0) .{ 1.0, 0.84, 0.32, 1.0 } else text_col, cbox);
                             cx_t += atlas_mod.GlyphAtlas.measureChar(ch, @intFromFloat(px_h));
                         }
                     },
                     else => { // EMBOSS
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx - 2.0, ly - 2.0, px_h, .{ 1.0, 0.86, 0.42, 1.0 }, cbox);
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx + 2.0, ly + 2.0, px_h, .{ 0.06, 0.04, 0.12, 1.0 }, cbox);
-                        g_atlas.font_cache.renderTextClipped(&g_phantasm_fb, PH_W, PH_H, line, lx, ly, px_h, text_col, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx - 2.0, ly - 2.0, px_h, .{ 1.0, 0.86, 0.42, 1.0 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx + 2.0, ly + 2.0, px_h, .{ 0.06, 0.04, 0.12, 1.0 }, cbox);
+                        g_atlas.font_cache.renderTextClipped(&ph.fb, PH_W, PH_H, line, lx, ly, px_h, text_col, cbox);
                     },
                 }
                 start = pos + 1;
@@ -254,7 +269,7 @@ pub fn stepPhantasmMirror(dt: f32, g_phase: f32, g_pointer_x: f32, g_pointer_y: 
     }
 }
 
-pub fn renderPhantasm(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, g_atlas: *atlas_mod.GlyphAtlas, scratch: []u8, w: u32, h: u32, g_phase: f32, g_pointer_x: f32, g_pointer_y: f32, last_clear: *theme.Color) void {
+pub fn renderPhantasm(ph: *PhantasmState, fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, g_atlas: *atlas_mod.GlyphAtlas, scratch: []u8, w: u32, h: u32, g_phase: f32, g_pointer_x: f32, g_pointer_y: f32, last_clear: *theme.Color) void {
     const bg: theme.Color = .{ 0.024, 0.016, 0.043, 1.0 }; // #06040b
     const panel: theme.Color = .{ 0.063, 0.043, 0.106, 1.0 }; // #100b1b
     const border: theme.Color = .{ 0.18, 0.133, 0.29, 1.0 };
@@ -279,7 +294,7 @@ pub fn renderPhantasm(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, g_atlas
     // Cleanly sanitize newlines into " / " for single-line preview.
     var prev_buf: [64]u8 = undefined;
     var prev_len: usize = 0;
-    for (g_phantasm_buf[0..g_phantasm_len]) |ch| {
+    for (ph.buf[0..ph.len]) |ch| {
         if (prev_len + 3 >= prev_buf.len) break;
         if (ch == '\n') {
             prev_buf[prev_len] = ' ';
@@ -295,21 +310,21 @@ pub fn renderPhantasm(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, g_atlas
     ui.textBox(720, 106, 204, 18, prev_str, 13, ivory, .ellipsis, 0) catch {};
 
     var lbuf: [40]u8 = undefined;
-    const lstr = std.fmt.bufPrint(&lbuf, "{d} / 128 CHARS (ENTER=NL)", .{g_phantasm_len}) catch "CHARS";
+    const lstr = std.fmt.bufPrint(&lbuf, "{d} / 128 CHARS (ENTER=NL)", .{ph.len}) catch "CHARS";
     ui.textBox(720, 136, 204, 14, lstr, 10, muted, .clip, 0) catch {};
     ui.textBox(720, 166, 204, 14, "10 MIRROR FX x 6 TEXT FX", 10, muted, .clip, 0) catch {};
     ui.textBox(720, 186, 204, 14, "BEZIER TTF -> LIQUID ECHO", 10, muted, .clip, 0) catch {};
-    ui.textBox(720, 214, 204, 14, if (g_phantasm_freeze) "FEEDBACK: FROZEN" else "FEEDBACK: RECURSIVE", 11, orchid, .clip, 0) catch {};
+    ui.textBox(720, 214, 204, 14, if (ph.freeze) "FEEDBACK: FROZEN" else "FEEDBACK: RECURSIVE", 11, orchid, .clip, 0) catch {};
     ui.textBox(720, 240, 204, 14, "CONTROLS BREATHE & DODGE", 10, muted, .clip, 0) catch {};
 
     // 5 interactive breathing & cursor-dodging buttons (5 Optical FX x 6 Text FX = 30 combos)!
     const fx_labels = [10][]const u8{ "MIRROR 1/10: VORTEX", "MIRROR 2/10: KALEIDO", "MIRROR 3/10: LIQUID", "MIRROR 4/10: SOLARIZE", "MIRROR 5/10: SHOCKWAVE", "MIRROR 6/10: TUNNEL", "MIRROR 7/10: PRISM", "MIRROR 8/10: MELT DRIP", "MIRROR 9/10: GLITCH", "MIRROR 10/10: STARBURST" };
     const tx_labels = [6][]const u8{ "TEXT FX: SOLID", "TEXT FX: WAVE", "TEXT FX: CHROMA", "TEXT FX: ECHO", "TEXT FX: SCATTER", "TEXT FX: EMBOSS" };
     const btn_labels = [5][]const u8{
-        fx_labels[g_phantasm_fx % 10],
-        tx_labels[g_phantasm_text_fx % 6],
-        if (g_phantasm_chroma) "CHROMA DRIFT: ON" else "CHROMA DRIFT: OFF",
-        if (g_phantasm_freeze) "UNFREEZE MIRROR" else "FREEZE MIRROR",
+        fx_labels[ph.fx % 10],
+        tx_labels[ph.text_fx % 6],
+        if (ph.chroma) "CHROMA DRIFT: ON" else "CHROMA DRIFT: OFF",
+        if (ph.freeze) "UNFREEZE MIRROR" else "FREEZE MIRROR",
         "SHED SKIN",
     };
     const btn_cols = [5]theme.Color{
@@ -343,12 +358,13 @@ pub fn renderPhantasm(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, g_atlas
         const src_row = my * PH_W * 4;
         const dst_row0 = sy0 * @as(usize, w) * 4 + 18 * 4;
         const dst_row1 = sy1 * @as(usize, w) * 4 + 18 * 4;
+        const mx_limit: usize = if (w > 18) @min(PH_W, (@as(usize, w) - 18) / 2) else 0;
         var mx: usize = 0;
-        while (mx < PH_W) : (mx += 1) {
+        while (mx < mx_limit) : (mx += 1) {
             const s_off = src_row + mx * 4;
-            const r0 = g_phantasm_fb[s_off + 0];
-            const g0 = g_phantasm_fb[s_off + 1];
-            const b0 = g_phantasm_fb[s_off + 2];
+            const r0 = ph.fb[s_off + 0];
+            const g0 = ph.fb[s_off + 1];
+            const b0 = ph.fb[s_off + 2];
             const dx_off = mx * 8;
             // 2x2 pixel block
             fb.pixels[dst_row0 + dx_off + 0] = r0;
@@ -371,11 +387,10 @@ pub fn renderPhantasm(fb: *cpu_raster.Framebuffer, ui: *kit.DrawBuilder, g_atlas
     }
 
     // If 0 chars, show crisp empty-buffer prompt directly on top of the mirror.
-    if (g_phantasm_len == 0) {
+    if (ph.len == 0) {
         g_atlas.font_cache.renderTextClipped(fb.pixels, w, h, "0 CHARS - TYPE OR PRESS ENTER", 148.0, 276.0, 24.0, ivory, .{ 24, 66, 660, 452 });
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // 8..10. 3D GAMES — Transparent RGBA HUD Overlays for WebGL2 GPU SDF Raymarching
