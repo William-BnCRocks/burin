@@ -5,6 +5,7 @@ const protocol = @import("protocol.zig");
 const layout = @import("layout.zig");
 const cpu_raster = @import("cpu_raster.zig");
 const atlas_mod = @import("atlas.zig");
+const image_atlas_mod = @import("image_atlas.zig");
 const theme = @import("theme.zig");
 const kit = @import("kit.zig");
 const dock_mod = @import("dock.zig");
@@ -19,6 +20,7 @@ const apps_studio = @import("apps_studio.zig");
 const apps_etch = @import("apps_etch.zig");
 const dom_patch = @import("etch_dom_patch.zig");
 const wasm_bridge = @import("wasm_bridge.zig");
+const wasm_island = @import("wasm_island.zig");
 
 const MAX_WASM_W: u32 = 960;
 const MAX_WASM_H: u32 = 540;
@@ -57,8 +59,7 @@ var g_resp_scratch: [128]u8 = @splat(0);
 var g_json_buf: [4096]u8 = @splat(0);
 var g_html_buf: [16384]u8 = @splat(0);
 var g_dom_patch_buf: [128 * 64]u8 = @splat(0);
-var g_island_instances: [256]instance.Instance = undefined;
-var g_island_phase: f32 = 0.0;
+var g_island: wasm_island.IslandSurface = .{};
 var g_etch: apps_etch.EtchStudioState = undefined;
 var g_atlas: atlas_mod.GlyphAtlas = undefined;
 var g_instances: [MAX_WASM_INSTANCES]instance.Instance = undefined;
@@ -434,7 +435,7 @@ pub export fn burin_wasm_dom_patch_buf_ptr() [*]const u8 {
 pub export fn burin_wasm_etch_init_web_demo() i32 {
     g_etch.comp.initInPlace(960, 540);
     g_dom_resync = .{};
-    g_island_phase = 0.0;
+    g_island.phase = 0.0;
 
     var t1: [31]u8 = @splat(0);
     @memcpy(t1[0..3], "web");
@@ -895,74 +896,93 @@ pub export fn burin_wasm_etch_set_value(node_id: u32, ptr: [*]const u8, len: u32
 }
 
 pub export fn burin_wasm_etch_island_instances_ptr() [*]const u8 {
-    return @ptrCast(&g_island_instances);
+    return g_island.instancesPtr();
 }
 
 pub export fn burin_wasm_etch_island_step(width: f32, height: f32, dt_ns: u64) u32 {
-    const w = if (std.math.isFinite(width) and width > 16.0) width else 640.0;
-    const h = if (std.math.isFinite(height) and height > 16.0) height else 360.0;
-    const dt_s: f32 = @floatCast(@min(@as(f64, @floatFromInt(dt_ns)) / 1_000_000_000.0, 0.05));
-    g_island_phase += dt_s * 1.8;
+    return g_island.stepDemo(width, height, dt_ns, g_etch.comp.route.pathSlice(), g_etch.comp.stateHash64());
+}
 
-    const hash_bits = g_etch.comp.stateHash64();
-    const full_route = g_etch.comp.route.pathSlice();
-    const route_end = std.mem.indexOfAny(u8, full_route, "?#") orelse full_route.len;
-    const route = full_route[0..route_end];
-    const is_telemetry = std.mem.eql(u8, route, "/telemetry");
-    const is_canvas = std.mem.eql(u8, route, "/canvas");
+pub export fn burin_wasm_image_upload_buf_ptr() [*]u8 {
+    return g_island.uploadBufPtr();
+}
 
-    var count: u32 = 0;
-    const bars: u32 = 24;
-    const pad: f32 = 24.0;
-    const gap: f32 = 6.0;
-    const bar_w = @max(6.0, (w - pad * 2.0 - gap * @as(f32, @floatFromInt(bars - 1))) / @as(f32, @floatFromInt(bars)));
+pub export fn burin_wasm_image_upload_buf_cap() u32 {
+    return wasm_island.IslandSurface.uploadBufCap();
+}
 
-    var i: u32 = 0;
-    while (i < bars) : (i += 1) {
-        const fi: f32 = @floatFromInt(i);
-        const seed_shift: f32 = @floatFromInt((hash_bits >> @intCast(i % 48)) & 0x7);
-        const wave = 0.5 + 0.45 * @sin(g_island_phase + fi * (if (is_telemetry) @as(f32, 0.45) else @as(f32, 0.28)) + seed_shift * 0.25);
-        const bar_h = @max(14.0, (h - 96.0) * wave);
-        const x = pad + fi * (bar_w + gap);
-        const y = h - pad - bar_h;
-        const fill: [4]f32 = if (is_canvas)
-            .{ 0.20, 0.83, 0.60, 0.92 }
-        else if (is_telemetry)
-            .{ 0.98, 0.65, 0.24, 0.92 }
-        else
-            .{ 0.22, 0.74, 0.97, 0.92 };
+pub export fn burin_wasm_island_reset_image_atlas() void {
+    g_island.resetImageAtlas();
+}
 
-        g_island_instances[count] = .{
-            .rect = .{ x, y, bar_w, bar_h },
-            .radii = .{ 5, 5, 2, 2 },
-            .fill_rgba = fill,
-            .border_rgba = .{ 1.0, 1.0, 1.0, 0.14 },
-            .border_width = 1.0,
-            .node_id = 1000 + i,
-            .z_order = count,
-        };
-        count += 1;
+pub export fn burin_wasm_island_upload_image_rgba(width: u32, height: u32, rgba_ptr: [*]const u8, rgba_len: u32) i32 {
+    return g_island.uploadImageRgba(width, height, rgba_ptr[0..rgba_len]);
+}
+
+pub export fn burin_wasm_island_image_atlas_ptr() [*]const u8 {
+    return g_island.imageAtlasPtr();
+}
+
+pub export fn burin_wasm_island_image_atlas_width() u32 {
+    return image_atlas_mod.IMG_ATLAS_W;
+}
+
+pub export fn burin_wasm_island_image_atlas_height() u32 {
+    return image_atlas_mod.IMG_ATLAS_H;
+}
+
+pub export fn burin_wasm_island_clear_instances() void {
+    g_island.clearInstances();
+}
+
+pub export fn burin_wasm_island_add_image_quad(slot: u32, x: f32, y: f32, w: f32, h: f32, radius: f32) i32 {
+    return g_island.addImageQuad(slot, x, y, w, h, radius);
+}
+
+pub export fn burin_wasm_tile_buf_ptr() [*]const u8 {
+    return g_island.tileBufPtr();
+}
+
+pub export fn burin_wasm_tile_buf_cap() u32 {
+    return wasm_island.IslandSurface.tileBufCap();
+}
+
+pub export fn burin_wasm_island_full_buf_ptr() [*]const u8 {
+    return &g_pixels;
+}
+
+pub export fn burin_wasm_island_rasterize_tile_rgba(
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+    tile_x: u32,
+    tile_y: u32,
+    tile_w: u32,
+    tile_h: u32,
+) u32 {
+    if (!g_ready) {
+        g_atlas.reset();
+        g_ready = true;
     }
+    return g_island.rasterizeTileRgba(&g_atlas, scale_factor, clear_r, clear_g, clear_b, clear_a, tile_x, tile_y, tile_w, tile_h);
+}
 
-    const cx = w * 0.5;
-    const cy = h * 0.34;
-    var orb: u32 = 0;
-    while (orb < 8) : (orb += 1) {
-        const ang = g_island_phase * 0.9 + @as(f32, @floatFromInt(orb)) * (std.math.pi * 2.0 / 8.0);
-        const rx = cx + @cos(ang) * (w * 0.26) - 9.0;
-        const ry = cy + @sin(ang) * (h * 0.20) - 9.0;
-        g_island_instances[count] = .{
-            .rect = .{ rx, ry, 18.0, 18.0 },
-            .radii = .{ 9, 9, 9, 9 },
-            .fill_rgba = .{ 0.96, 0.98, 1.0, 0.85 },
-            .border_rgba = .{ 0.22, 0.74, 0.97, 0.95 },
-            .border_width = 2.0,
-            .node_id = 2000 + orb,
-            .z_order = count,
-        };
-        count += 1;
+pub export fn burin_wasm_island_rasterize_full_rgba(
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+    width: u32,
+    height: u32,
+) u32 {
+    if (!g_ready) {
+        g_atlas.reset();
+        g_ready = true;
     }
-    return count;
+    return g_island.rasterizeFullRgba(&g_atlas, &g_pixels, MAX_WASM_W, MAX_WASM_H, scale_factor, clear_r, clear_g, clear_b, clear_a, width, height);
 }
 
 pub export fn burin_wasm_set_mode(mode: u32) void {
