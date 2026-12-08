@@ -1197,6 +1197,18 @@ pub fn build(b: *std.Build) void {
                         b.path("tests/sinebar_oracles.zig"),
                     },
                 });
+                sinebar_build.addAuditMatrix(b, audit_sinebar_step, .{
+                    .name = "burin-sinebar-contracts",
+                    .root_source_file = b.path("tests/sinebar_contracts.zig"),
+                    .target = target,
+                    .imports = &.{
+                        .{ .name = "burin", .module = burin_oracle_mod },
+                        .{ .name = "sinebar", .module = sinebar_dep.module("sinebar") },
+                    },
+                    .fmt_paths = &.{
+                        b.path("tests/sinebar_contracts.zig"),
+                    },
+                });
             }
         }
         audit_step.dependOn(audit_sinebar_step);

@@ -4,6 +4,14 @@ const assert = std.debug.assert;
 pub const WIRE_MAGIC: u32 = 0x45544348; // "ETCH"
 pub const WIRE_VERSION: u16 = 1;
 
+/// Declarative behavioral contract verified by `tests/sinebar_contracts.zig`
+/// (zero `@import("sinebar")` coupling so offline builds stay zero-fetch).
+pub const sinebar_contract = .{
+    .pure_freestanding = true,
+    .zero_alloc_step = true,
+    .deterministic_replay = true,
+};
+
 pub const Opcode = enum(u16) {
     noop = 0,
     set_viewport = 1,
