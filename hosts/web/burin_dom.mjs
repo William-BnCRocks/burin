@@ -2503,16 +2503,18 @@ export class BurinSurfaceAssetLeaseHost {
     const isGlb = Boolean(spec.parseGlb) || mimeType === "model/gltf-binary" || assetId.endsWith(".glb");
     let glbSummary = null;
     if (isGlb) {
-      const glbOpts = Object.assign({}, this.glbLimits, spec.glbLimits && typeof spec.glbLimits === "object" ? spec.glbLimits : null, {
-        maxBytes: Math.min(
-          this.maxSingleAssetBytes,
-          spec.glbLimits && Number.isFinite(spec.glbLimits.maxBytes) && spec.glbLimits.maxBytes > 0
-            ? spec.glbLimits.maxBytes
-            : this.glbLimits.maxBytes,
-        ),
-      });
+      const glbOpts = Object.assign({}, this.glbLimits);
+      if (spec.glbLimits && typeof spec.glbLimits === "object") {
+        for (const key of Object.keys(this.glbLimits)) {
+          const val = spec.glbLimits[key];
+          if (Number.isFinite(val) && val > 0) {
+            glbOpts[key] = Math.min(this.glbLimits[key], Math.floor(val));
+          }
+        }
+      }
+      glbOpts.maxBytes = Math.min(this.maxSingleAssetBytes, glbOpts.maxBytes);
       if (Number.isFinite(spec.maxVertices) && spec.maxVertices > 0) {
-        glbOpts.maxVertices = Math.min(glbOpts.maxVertices, spec.maxVertices);
+        glbOpts.maxVertices = Math.min(glbOpts.maxVertices, Math.floor(spec.maxVertices));
       }
       const parsed = parseGlbContainer(view, glbOpts);
       glbSummary = parsed.summary;
