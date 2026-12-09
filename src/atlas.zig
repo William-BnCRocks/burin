@@ -45,6 +45,12 @@ pub const GlyphKey = struct {
     weight: ttf.FontWeight = .regular,
 };
 
+pub const GlyphMetrics = struct {
+    width: u16,
+    height: u16,
+    advance: f32,
+};
+
 pub const GlyphEntry = struct {
     occupied: bool = false,
     key: GlyphKey = .{ .codepoint = 0, .px_height = 0, .weight = .regular },
@@ -68,6 +74,9 @@ pub const GlyphEntry = struct {
 /// - Host-provided glyph bitmap injection (`uploadGlyphR8`) for native OS rasterizers,
 /// - `VectorFont` SDF outlines for common Unicode UI symbols (`·`, `×`, `−`, `…`, `‹`, `›`, `↵`, `↗`, `✓`, `↶`, `↷`).
 /// Zero heap allocations and zero filesystem I/O.
+/// Footprint: `GLYPH_ATLAS_BYTES` exceeds 1 MiB; always place `GlyphAtlas` in heap or static
+/// storage and initialize with `initInPlace`, or use `MetricGlyphAtlas` (`METRIC_GLYPH_ATLAS_BYTES`)
+/// for stack-safe headless verification and layout measurement on 1 MiB stack targets.
 pub const GlyphAtlas = struct {
     pixels: [ATLAS_W * ATLAS_H]u8 = @splat(0),
     entries: [MAX_GLYPHS]GlyphEntry = @splat(.{}),
@@ -393,7 +402,7 @@ pub const GlyphAtlas = struct {
         codepoint: u21,
         logical_px_height: u16,
         weight: ttf.FontWeight,
-    ) struct { width: u16, height: u16, advance: f32 } {
+    ) GlyphMetrics {
         assert(logical_px_height >= 6 and logical_px_height <= ATLAS_H - ATLAS_PADDING * 2);
         if (self.symbol_font.glyph_count == 0) {
             self.symbol_font.populateCommonUiSymbols();
@@ -682,94 +691,359 @@ pub const GlyphAtlas = struct {
         clip_rect: ?[4]f32,
         dropped_out: ?*u32,
     ) !void {
-        theme.assertValidColor(style.color);
-        const eff_weight = effectiveWeight(style);
-        const face_opt = self.facePtr(eff_weight);
-        const inv_scale = 1.0 / self.scale_factor;
-        const mono_adv = style.tabularCellWidth();
-        const family_scale: f32 = if (style.family == .display_serif) 1.04 else 1.0;
+        return emitTextStyledImpl(self, out_instances, out_count, text, x, y, style, clip_rect, dropped_out);
+    }
+};
 
-        var run_x: f32 = 0.0;
+/// Stack-safe, metric-only glyph atlas for headless layout measurement, `ui_verifier` checks,
+/// and mobile shims on bounded 512 KiB / 1 MiB stacks.
+/// Omits the 1 MiB R8 pixel buffer, `GlyphEntry` table, `TtfFace` slots, `BandedFontCache`s,
+/// and `VectorFont` stroke tables while matching default-face `GlyphAtlas` advances, kerning,
+/// symbol metrics, and emitted glyph `Instance` geometry exactly.
+pub const MetricGlyphAtlas = struct {
+    scale_factor: f32 = 1.0,
+    kerning_enabled: bool = true,
+
+    pub fn init() MetricGlyphAtlas {
+        return .{};
+    }
+
+    /// Sets HiDPI scale factor (validated to `[0.5, 4.0]`), matching `GlyphAtlas.setScaleFactor`.
+    pub fn setScaleFactor(self: *MetricGlyphAtlas, scale: f32) error{InvalidScale}!void {
+        if (!std.math.isFinite(scale) or scale < 0.5 or scale > 4.0) return error.InvalidScale;
+        self.scale_factor = scale;
+    }
+
+    pub fn physicalPxHeight(self: *const MetricGlyphAtlas, logical_px_height: u16) u16 {
+        const scaled = @round(@as(f32, @floatFromInt(logical_px_height)) * self.scale_factor);
+        const clamped = std.math.clamp(scaled, 3.0, @as(f32, @floatFromInt(ATLAS_H - ATLAS_PADDING * 2)));
+        return @intFromFloat(clamped);
+    }
+
+    /// Computes physical bitmap dimensions `(width, height)` and logical advance of `codepoint`
+    /// at `logical_px_height` using the bundled fallback face and UI symbol metrics.
+    pub fn glyphMetricsWeighted(
+        self: *const MetricGlyphAtlas,
+        codepoint: u21,
+        logical_px_height: u16,
+        weight: ttf.FontWeight,
+    ) GlyphMetrics {
+        _ = weight;
+        assert(logical_px_height >= 6 and logical_px_height <= ATLAS_H - ATLAS_PADDING * 2);
+        const phys_px = self.physicalPxHeight(logical_px_height);
+        if (ttf.glyphPixelBoxForFaceCodepoint(null, codepoint, phys_px)) |box| {
+            const logical_adv = ttf.glyphAdvanceForFaceCodepoint(null, codepoint, @floatFromInt(logical_px_height)) orelse (box.advance / self.scale_factor);
+            return .{
+                .width = box.width,
+                .height = box.height,
+                .advance = logical_adv,
+            };
+        }
+        if (GlyphAtlas.symbolAdvanceEm(codepoint)) |adv_em| {
+            const phys_adv = adv_em * @as(f32, @floatFromInt(phys_px));
+            const logical_adv = adv_em * @as(f32, @floatFromInt(logical_px_height));
+            const w: u16 = @intCast(@max(4, @min(256, @as(u32, @intFromFloat(@ceil(phys_adv) + 2.0)))));
+            return .{
+                .width = w,
+                .height = phys_px,
+                .advance = logical_adv,
+            };
+        }
+        const fallback_box = ttf.glyphPixelBoxForFace(null, '?', phys_px);
+        const fallback_adv = ttf.glyphAdvanceForFace(null, '?', @floatFromInt(logical_px_height));
+        return .{
+            .width = fallback_box.width,
+            .height = fallback_box.height,
+            .advance = fallback_adv,
+        };
+    }
+
+    pub fn measurePairAdvanceWeighted(
+        self: *const MetricGlyphAtlas,
+        prev_cp: ?u21,
+        cp: u21,
+        px_height: u16,
+        weight: ttf.FontWeight,
+    ) f32 {
+        return self.measureCodepointStep(prev_cp, cp, .{
+            .family = .ui_sans,
+            .weight = weight,
+            .px_height = px_height,
+            .tracking_px = 0.0,
+        });
+    }
+
+    pub fn measureWidthWeighted(
+        self: *const MetricGlyphAtlas,
+        text: []const u8,
+        px_height: u16,
+        weight: ttf.FontWeight,
+    ) f32 {
+        return self.measureTextStyled(text, .{
+            .family = .ui_sans,
+            .weight = weight,
+            .px_height = px_height,
+            .tracking_px = 0.0,
+        });
+    }
+
+    pub fn measureCodepointStep(self: *const MetricGlyphAtlas, prev_cp: ?u21, cp: u21, style: TextStyle) f32 {
+        const family_scale: f32 = if (style.family == .display_serif) 1.04 else 1.0;
+        var delta: f32 = 0.0;
+        if (prev_cp != null) {
+            delta += style.tracking_px;
+            if (style.family != .tabular_mono and self.kerning_enabled) {
+                if (ttf.normalizeKernAscii(prev_cp.?)) |l_ch| {
+                    if (ttf.normalizeKernAscii(cp)) |r_ch| {
+                        delta += ttf.kernAdvanceForFace(null, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
+                    }
+                }
+            }
+        }
+        if (style.family == .tabular_mono) {
+            return delta + style.tabularCellWidth();
+        }
+        const logical_adv: f32 = if (ttf.glyphAdvanceForFaceCodepoint(null, cp, @floatFromInt(style.px_height))) |adv|
+            adv
+        else if (GlyphAtlas.symbolAdvanceEm(cp)) |em|
+            em * @as(f32, @floatFromInt(style.px_height))
+        else
+            ttf.glyphAdvanceForFace(null, '?', @floatFromInt(style.px_height));
+        return delta + logical_adv * family_scale;
+    }
+
+    pub fn measureTextStyled(self: *const MetricGlyphAtlas, text: []const u8, style: TextStyle) f32 {
+        if (text.len == 0) return 0.0;
+        var total: f32 = 0.0;
         var prev_cp: ?u21 = null;
-        var omitted_glyphs: u32 = 0;
         var i: usize = 0;
         while (i < text.len) {
             const step = decodeOneUtf8(text[i..]);
-            i += step.len;
-            var pre_kern: f32 = 0.0;
-            if (style.family != .tabular_mono and self.kerning_enabled) {
-                if (prev_cp) |p| {
-                    if (ttf.normalizeKernAscii(p)) |l_ch| {
-                        if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
-                            pre_kern = ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
-                        }
-                    }
-                }
-            }
-            const metrics = self.glyphMetricsWeighted(step.cp, style.px_height, eff_weight);
-            const raw_quad_w = @as(f32, @floatFromInt(metrics.width)) * inv_scale;
-            const quad_w = if (style.family == .tabular_mono and raw_quad_w > mono_adv) mono_adv else raw_quad_w;
-            const quad_h = @as(f32, @floatFromInt(metrics.height)) * inv_scale;
-            const pre_tracking: f32 = if (prev_cp != null) style.tracking_px else 0.0;
-            const x_offset: f32 = if (style.family == .tabular_mono and mono_adv > quad_w)
-                (mono_adv - quad_w) * 0.5
-            else
-                0.0;
-            const gx = x + (run_x + pre_kern + pre_tracking + x_offset);
-            const gy = y;
-            const is_visible = if (clip_rect) |cr|
-                (cr[2] > 0.0 and cr[3] > 0.0 and
-                    gx + quad_w > cr[0] and gx < cr[0] + cr[2] and
-                    gy + quad_h > cr[1] and gy < cr[1] + cr[3])
-            else
-                true;
-            if (step.cp != ' ' and is_visible) {
-                if (out_count.* >= out_instances.len) {
-                    if (dropped_out) |d| {
-                        omitted_glyphs +|= 1;
-                        d.* +|= 1;
-                        run_x += self.measureCodepointStep(prev_cp, step.cp, style);
-                        prev_cp = step.cp;
-                        continue;
-                    }
-                    return error.InstanceBufferFull;
-                }
-                const g = try self.getOrRasterizeCodepointWeighted(step.cp, style.px_height, eff_weight);
-                var flags: u32 = instance.Instance.packGlyphCodepoint(step.cp);
-                var clip: [4]f32 = .{ 0, 0, 0, 0 };
-                if (clip_rect) |cr| {
-                    flags |= instance.Instance.FLAG_CLIP_ENABLED;
-                    clip = cr;
-                }
-                const inst: instance.Instance = .{
-                    .rect = .{
-                        gx,
-                        gy,
-                        quad_w,
-                        quad_h,
-                    },
-                    .radii = .{
-                        @floatFromInt(g.atlas_x),
-                        @floatFromInt(g.atlas_y),
-                        @floatFromInt(g.atlas_x + g.width),
-                        @floatFromInt(g.atlas_y + g.height),
-                    },
-                    .fill_rgba = style.color,
-                    .clip_rect = clip,
-                    .kind = @backingInt(instance.Kind.glyph),
-                    .flags = flags,
-                    .z_order = out_count.*,
-                };
-                inst.assertValid();
-                out_instances[out_count.*] = inst;
-                out_count.* += 1;
-            }
-            run_x += self.measureCodepointStep(prev_cp, step.cp, style);
+            total += self.measureCodepointStep(prev_cp, step.cp, style);
             prev_cp = step.cp;
+            i += step.len;
         }
-        if (omitted_glyphs > 0) return error.InstanceBufferFull;
+        return @max(0.0, total);
+    }
+
+    pub fn emitText(
+        self: *const MetricGlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+    ) error{InstanceBufferFull}!void {
+        return self.emitTextWeighted(out_instances, out_count, text, x, y, px_height, .regular, color, clip_rect);
+    }
+
+    pub fn emitTextWeighted(
+        self: *const MetricGlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        weight: ttf.FontWeight,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+    ) error{InstanceBufferFull}!void {
+        return self.emitTextStyled(out_instances, out_count, text, x, y, .{
+            .family = .ui_sans,
+            .weight = weight,
+            .px_height = px_height,
+            .tracking_px = 0.0,
+            .color = color,
+        }, clip_rect);
+    }
+
+    pub fn emitTextCountingDropped(
+        self: *const MetricGlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+        dropped_out: *u32,
+    ) error{InstanceBufferFull}!void {
+        return self.emitTextStyledInner(out_instances, out_count, text, x, y, .{
+            .family = .ui_sans,
+            .weight = .regular,
+            .px_height = px_height,
+            .tracking_px = 0.0,
+            .color = color,
+        }, clip_rect, dropped_out);
+    }
+
+    pub fn emitTextStyledCountingDropped(
+        self: *const MetricGlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: TextStyle,
+        clip_rect: ?[4]f32,
+        dropped_out: *u32,
+    ) error{InstanceBufferFull}!void {
+        return self.emitTextStyledInner(out_instances, out_count, text, x, y, style, clip_rect, dropped_out);
+    }
+
+    pub fn emitTextStyled(
+        self: *const MetricGlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: TextStyle,
+        clip_rect: ?[4]f32,
+    ) error{InstanceBufferFull}!void {
+        return self.emitTextStyledInner(out_instances, out_count, text, x, y, style, clip_rect, null);
+    }
+
+    fn emitTextStyledInner(
+        self: *const MetricGlyphAtlas,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: TextStyle,
+        clip_rect: ?[4]f32,
+        dropped_out: ?*u32,
+    ) error{InstanceBufferFull}!void {
+        return emitTextStyledImpl(self, out_instances, out_count, text, x, y, style, clip_rect, dropped_out);
     }
 };
+
+fn emitTextStyledImpl(
+    atlas: anytype,
+    out_instances: []instance.Instance,
+    out_count: *u32,
+    text: []const u8,
+    x: f32,
+    y: f32,
+    style: TextStyle,
+    clip_rect: ?[4]f32,
+    dropped_out: ?*u32,
+) !void {
+    const is_full = @TypeOf(atlas) == *GlyphAtlas;
+    theme.assertValidColor(style.color);
+    const eff_weight = GlyphAtlas.effectiveWeight(style);
+    const face_opt: ?*const ttf.TtfFace = if (is_full) atlas.facePtr(eff_weight) else null;
+    const inv_scale = 1.0 / atlas.scale_factor;
+    const mono_adv = style.tabularCellWidth();
+    const family_scale: f32 = if (style.family == .display_serif) 1.04 else 1.0;
+
+    var run_x: f32 = 0.0;
+    var prev_cp: ?u21 = null;
+    var omitted_glyphs: u32 = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const step = decodeOneUtf8(text[i..]);
+        i += step.len;
+        var pre_kern: f32 = 0.0;
+        if (style.family != .tabular_mono and atlas.kerning_enabled) {
+            if (prev_cp) |p| {
+                if (ttf.normalizeKernAscii(p)) |l_ch| {
+                    if (ttf.normalizeKernAscii(step.cp)) |r_ch| {
+                        pre_kern = ttf.kernAdvanceForFace(face_opt, l_ch, r_ch, @floatFromInt(style.px_height)) * family_scale;
+                    }
+                }
+            }
+        }
+        const metrics = atlas.glyphMetricsWeighted(step.cp, style.px_height, eff_weight);
+        const raw_quad_w = @as(f32, @floatFromInt(metrics.width)) * inv_scale;
+        const quad_w = if (style.family == .tabular_mono and raw_quad_w > mono_adv) mono_adv else raw_quad_w;
+        const quad_h = @as(f32, @floatFromInt(metrics.height)) * inv_scale;
+        const pre_tracking: f32 = if (prev_cp != null) style.tracking_px else 0.0;
+        const x_offset: f32 = if (style.family == .tabular_mono and mono_adv > quad_w)
+            (mono_adv - quad_w) * 0.5
+        else
+            0.0;
+        const gx = x + (run_x + pre_kern + pre_tracking + x_offset);
+        const gy = y;
+        const is_visible = if (clip_rect) |cr|
+            (cr[2] > 0.0 and cr[3] > 0.0 and
+                gx + quad_w > cr[0] and gx < cr[0] + cr[2] and
+                gy + quad_h > cr[1] and gy < cr[1] + cr[3])
+        else
+            true;
+        if (step.cp != ' ' and is_visible) {
+            if (out_count.* >= out_instances.len) {
+                if (dropped_out) |d| {
+                    omitted_glyphs +|= 1;
+                    d.* +|= 1;
+                    run_x += atlas.measureCodepointStep(prev_cp, step.cp, style);
+                    prev_cp = step.cp;
+                    continue;
+                }
+                return error.InstanceBufferFull;
+            }
+            const radii: [4]f32 = if (is_full) blk: {
+                const g = try atlas.getOrRasterizeCodepointWeighted(step.cp, style.px_height, eff_weight);
+                break :blk .{
+                    @floatFromInt(g.atlas_x),
+                    @floatFromInt(g.atlas_y),
+                    @floatFromInt(g.atlas_x + g.width),
+                    @floatFromInt(g.atlas_y + g.height),
+                };
+            } else .{
+                0.0,
+                0.0,
+                @floatFromInt(metrics.width),
+                @floatFromInt(metrics.height),
+            };
+            var flags: u32 = instance.Instance.packGlyphCodepoint(step.cp);
+            var clip: [4]f32 = .{ 0, 0, 0, 0 };
+            if (clip_rect) |cr| {
+                flags |= instance.Instance.FLAG_CLIP_ENABLED;
+                clip = cr;
+            }
+            const inst: instance.Instance = .{
+                .rect = .{
+                    gx,
+                    gy,
+                    quad_w,
+                    quad_h,
+                },
+                .radii = radii,
+                .fill_rgba = style.color,
+                .clip_rect = clip,
+                .kind = @backingInt(instance.Kind.glyph),
+                .flags = flags,
+                .z_order = out_count.*,
+            };
+            inst.assertValid();
+            out_instances[out_count.*] = inst;
+            out_count.* += 1;
+        }
+        run_x += atlas.measureCodepointStep(prev_cp, step.cp, style);
+        prev_cp = step.cp;
+    }
+    if (omitted_glyphs > 0) return error.InstanceBufferFull;
+}
+
+/// Exact compile-time byte footprint of a full R8 rasterizing `GlyphAtlas`.
+/// Exceeds 1 MiB — always heap-allocate or place in static storage via `GlyphAtlas.initInPlace`.
+pub const GLYPH_ATLAS_BYTES: usize = @sizeOf(GlyphAtlas);
+
+/// Exact compile-time byte footprint of a single GPU `Instance` record.
+pub const INSTANCE_BYTES: usize = @sizeOf(instance.Instance);
+
+/// Exact compile-time byte footprint of a stack-safe, metric-only `MetricGlyphAtlas`.
+pub const METRIC_GLYPH_ATLAS_BYTES: usize = @sizeOf(MetricGlyphAtlas);
+comptime {
+    if (METRIC_GLYPH_ATLAS_BYTES > 64) @compileError("MetricGlyphAtlas exceeded 64-byte stack budget");
+}
 
 fn copyR8Rect(
     dst: []u8,
@@ -1361,5 +1635,122 @@ test "GlyphAtlas.initInPlace works on a bounded 512KB stack thread" {
 
     var worker: Worker = .{};
     try StackRunner.runWorkerOnBoundedStack(Worker, &worker, stack_budget);
+    if (worker.err) |e| return e;
+}
+
+test "MetricGlyphAtlas compile-time size constants and default-face parity with GlyphAtlas" {
+    try std.testing.expectEqual(@sizeOf(GlyphAtlas), GLYPH_ATLAS_BYTES);
+    try std.testing.expectEqual(@sizeOf(instance.Instance), INSTANCE_BYTES);
+    try std.testing.expectEqual(@sizeOf(MetricGlyphAtlas), METRIC_GLYPH_ATLAS_BYTES);
+    try std.testing.expectEqual(@as(usize, 128), INSTANCE_BYTES);
+    try std.testing.expect(GLYPH_ATLAS_BYTES > 1024 * 1024);
+    try std.testing.expect(METRIC_GLYPH_ATLAS_BYTES <= 64);
+
+    const alloc = std.testing.allocator;
+    const full = try alloc.create(GlyphAtlas);
+    defer alloc.destroy(full);
+    full.initInPlace();
+    try full.setScaleFactor(2.0);
+
+    var metric = MetricGlyphAtlas.init();
+    try metric.setScaleFactor(2.0);
+    try std.testing.expectError(error.InvalidScale, metric.setScaleFactor(0.0));
+    try std.testing.expectError(error.InvalidScale, metric.setScaleFactor(-1.0));
+    try std.testing.expectError(error.InvalidScale, metric.setScaleFactor(0.1));
+    try std.testing.expectError(error.InvalidScale, metric.setScaleFactor(std.math.nan(f32)));
+    try std.testing.expectError(error.InvalidScale, metric.setScaleFactor(std.math.inf(f32)));
+
+    const styles = [_]TextStyle{
+        .{ .family = .ui_sans, .weight = .regular, .px_height = 14, .tracking_px = 0.0, .color = theme.DARK.text_primary },
+        .{ .family = .display_serif, .weight = .regular, .px_height = 20, .tracking_px = 0.5, .color = theme.DARK.text_primary },
+        .{ .family = .tabular_mono, .weight = .semibold, .px_height = 13, .tracking_px = 0.25, .color = theme.DARK.text_primary },
+    };
+    const sample = "AVATAR 123.45 ✓ → …";
+    const clip: [4]f32 = .{ 8.0, 10.0, 220.0, 32.0 };
+
+    for (styles) |style| {
+        try std.testing.expectApproxEqAbs(
+            full.measureTextStyled(sample, style),
+            metric.measureTextStyled(sample, style),
+            1e-4,
+        );
+
+        var full_buf: [64]instance.Instance = @splat(.{});
+        var full_count: u32 = 0;
+        try full.emitTextStyled(&full_buf, &full_count, sample, 12.0, 14.0, style, clip);
+
+        var metric_buf: [64]instance.Instance = @splat(.{});
+        var metric_count: u32 = 0;
+        try metric.emitTextStyled(&metric_buf, &metric_count, sample, 12.0, 14.0, style, clip);
+
+        try std.testing.expectEqual(full_count, metric_count);
+        for (full_buf[0..full_count], metric_buf[0..metric_count]) |fi, mi| {
+            try std.testing.expectEqualSlices(f32, &fi.rect, &mi.rect);
+            try std.testing.expectEqualSlices(f32, &fi.clip_rect, &mi.clip_rect);
+            try std.testing.expectEqual(fi.kind, mi.kind);
+            try std.testing.expectEqual(fi.flags, mi.flags);
+            try std.testing.expectEqual(fi.z_order, mi.z_order);
+        }
+    }
+
+    // Verify kerning_enabled = false, invalid UTF-8 bytes, and whitespace-only parity.
+    full.kerning_enabled = false;
+    metric.kerning_enabled = false;
+    const edge_samples = [_][]const u8{ "AVATAR", "   ", "ok\xff\xfe?" };
+    const base_style: TextStyle = .{ .family = .ui_sans, .weight = .regular, .px_height = 14, .color = theme.DARK.text_primary };
+    for (edge_samples) |edge| {
+        try std.testing.expectApproxEqAbs(
+            full.measureTextStyled(edge, base_style),
+            metric.measureTextStyled(edge, base_style),
+            1e-4,
+        );
+        var fb: [32]instance.Instance = @splat(.{});
+        var fc: u32 = 0;
+        try full.emitTextStyled(&fb, &fc, edge, 4.0, 4.0, base_style, null);
+        var mb: [32]instance.Instance = @splat(.{});
+        var mc: u32 = 0;
+        try metric.emitTextStyled(&mb, &mc, edge, 4.0, 4.0, base_style, null);
+        try std.testing.expectEqual(fc, mc);
+    }
+
+    // Verify overflow accounting matches GlyphAtlas.emitTextCountingDropped.
+    var tiny: [2]instance.Instance = @splat(.{});
+    var tiny_count: u32 = 0;
+    var dropped: u32 = 0;
+    try std.testing.expectError(
+        error.InstanceBufferFull,
+        metric.emitTextCountingDropped(&tiny, &tiny_count, "A B CDEF", 0.0, 0.0, 14, theme.DARK.text_primary, null, &dropped),
+    );
+    try std.testing.expectEqual(@as(u32, 2), tiny_count);
+    try std.testing.expectEqual(@as(u32, 4), dropped);
+}
+
+test "MetricGlyphAtlas runs completely on a 512 KB stack thread with zero heap allocations" {
+    const stack_budget: usize = 512 * 1024;
+    const Worker = struct {
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn runInner(_: *@This()) !void {
+            var metric = MetricGlyphAtlas.init();
+            var buf: [128]instance.Instance = @splat(.{});
+            var count: u32 = 0;
+            try metric.emitText(&buf, &count, "Compact Stack-Safe Metrics ✓", 16.0, 20.0, 14, theme.DARK.text_primary, null);
+            try std.testing.expect(count > 20);
+        }
+    };
+
+    var worker: Worker = .{};
+    if (@import("builtin").single_threaded) {
+        worker.run();
+    } else {
+        const thread = try std.Thread.spawn(.{ .stack_size = stack_budget }, Worker.run, .{&worker});
+        thread.join();
+    }
     if (worker.err) |e| return e;
 }
