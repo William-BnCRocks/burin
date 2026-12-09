@@ -183,6 +183,15 @@ fn emitWgslFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8, 
                     formatF32Literal(&b2, op.color[2], ""),
                 },
             ),
+            .vignette => try writer.print(
+                "    {{ let v_n = local / max(half_sz, vec2<f32>(1.0)); let v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); let v_w = select(v_f, 1.0, col.a <= 1e-6); col = vec4<f32>(mix(col.rgb, vec3<f32>({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }}\n",
+                .{
+                    formatF32Literal(&b0, op.p0, ""),
+                    formatF32Literal(&b1, op.color[0], ""),
+                    formatF32Literal(&b2, op.color[1], ""),
+                    formatF32Literal(&b3, op.color[2], ""),
+                },
+            ),
         }
     }
     try writer.writeAll("    return vec4<f32>(col.rgb, col.a * mask);\n}\n");
@@ -332,6 +341,15 @@ fn emitMetalFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8,
                     formatF32Literal(&b0, op.color[0], "f"),
                     formatF32Literal(&b1, op.color[1], "f"),
                     formatF32Literal(&b2, op.color[2], "f"),
+                },
+            ),
+            .vignette => try writer.print(
+                "    {{ float2 v_n = local / max(half_sz, float2(1.0f)); float v_f = clamp(dot(v_n, v_n) * 0.5f * {s}, 0.0f, 1.0f); float v_w = (col.a <= 1e-6f) ? 1.0f : v_f; col = float4(mix(col.rgb, float3({s}, {s}, {s}), v_w), col.a * (1.0f - v_f) + v_f); }}\n",
+                .{
+                    formatF32Literal(&b0, op.p0, "f"),
+                    formatF32Literal(&b1, op.color[0], "f"),
+                    formatF32Literal(&b2, op.color[1], "f"),
+                    formatF32Literal(&b3, op.color[2], "f"),
                 },
             ),
         }
@@ -485,6 +503,15 @@ fn emitWebGl2Function(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8
                     formatF32Literal(&b2, op.color[2], ""),
                 },
             ),
+            .vignette => try writer.print(
+                "    {{ vec2 v_n = local / max(half_sz, vec2(1.0)); float v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); float v_w = (col.a <= 1e-6) ? 1.0 : v_f; col = vec4(mix(col.rgb, vec3({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }}\n",
+                .{
+                    formatF32Literal(&b0, op.p0, ""),
+                    formatF32Literal(&b1, op.color[0], ""),
+                    formatF32Literal(&b2, op.color[1], ""),
+                    formatF32Literal(&b3, op.color[2], ""),
+                },
+            ),
         }
     }
     try writer.writeAll("    return vec4(col.rgb, col.a * mask);\n}\n");
@@ -620,6 +647,15 @@ pub const presets = struct {
             .{ .kind = .box_blur, .p0 = 2.0 },
             .{ .kind = .mix, .p0 = 0.20, .color = .{ 0.86, 0.93, 1.0, 0.20 } },
             .{ .kind = .rim_specular, .p0 = 0.32, .color = .{ 1.0, 1.0, 1.0, 1.0 } },
+        },
+    };
+
+    /// Radial corner-darkening vignette preset for `ViewportCamera` framing.
+    pub const camera_vignette: MaterialSpec = .{
+        .name = "camera_vignette",
+        .default_corner_radius = 0.0,
+        .ops = &.{
+            .{ .kind = .vignette, .p0 = 0.55, .color = .{ 0.02, 0.03, 0.05, 1.0 } },
         },
     };
 };
@@ -1090,4 +1126,30 @@ test "Dock MaterialPack (dock_squircle + dock_glass) emits L^n superellipse shad
     const rep_gl = try DockPack.verifyParity(DockPack.idOf("dock_glass"), .{ 4, 8, 72, 48 }, null, &bg_fb, &fb_a, &fb_b);
     try std.testing.expect(rep_gl.ok());
     try std.testing.expectEqual(@as(u8, 0), rep_gl.max_channel_diff);
+}
+
+test "camera_vignette MaterialPack emits WGSL/Metal/WebGL2 with 0-diff CPU parity" {
+    const CamPack = MaterialPack(&.{presets.camera_vignette});
+    var buf: [8192]u8 = undefined;
+    var w_w = std.Io.Writer.fixed(&buf);
+    try CamPack.emitWgsl(&w_w);
+    try std.testing.expect(std.mem.indexOf(u8, w_w.buffered(), "v_f") != null);
+
+    var w_m = std.Io.Writer.fixed(&buf);
+    try CamPack.emitMetal(&w_m);
+    try std.testing.expect(std.mem.indexOf(u8, w_m.buffered(), "v_f") != null);
+
+    var w_g = std.Io.Writer.fixed(&buf);
+    try CamPack.emitWebGl2(&w_g);
+    try std.testing.expect(std.mem.indexOf(u8, w_g.buffered(), "v_f") != null);
+
+    var bg_pixels: [32 * 32 * 4]u8 = @splat(180);
+    var fb_a_pixels: [32 * 32 * 4]u8 = @splat(180);
+    var fb_b_pixels: [32 * 32 * 4]u8 = @splat(180);
+    const bg_fb: cpu_raster.Framebuffer = .{ .width = 32, .height = 32, .pixels = &bg_pixels };
+    var fb_a: cpu_raster.Framebuffer = .{ .width = 32, .height = 32, .pixels = &fb_a_pixels };
+    var fb_b: cpu_raster.Framebuffer = .{ .width = 32, .height = 32, .pixels = &fb_b_pixels };
+    const rep = try CamPack.verifyParity(CamPack.idOf("camera_vignette"), .{ 0, 0, 32, 32 }, null, &bg_fb, &fb_a, &fb_b);
+    try std.testing.expect(rep.ok());
+    try std.testing.expectEqual(@as(u8, 0), rep.max_channel_diff);
 }
