@@ -3,6 +3,7 @@ const kernel_mod = @import("kernel.zig");
 const etch_mod = @import("etch.zig");
 const protocol = @import("protocol.zig");
 const instance = @import("instance.zig");
+const hit_test = @import("hit_test.zig");
 const cpu_raster = @import("cpu_raster.zig");
 const atlas_mod = @import("atlas.zig");
 const ttf = @import("ttf.zig");
@@ -69,6 +70,19 @@ pub export fn burin_kernel_draw_list_ptr(handle: ?*BurinHandle) ?[*]const instan
     const h = handle orelse return null;
     const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
     return &k.instances;
+}
+
+/// Reverse painter's-order hit test over a caller-supplied `BurinInstance` slice.
+/// Returns the topmost non-zero `node_id` at `(x, y)`, or `0` on miss or invalid inputs.
+pub export fn burin_hit_test_instances(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: usize,
+    x: f32,
+    y: f32,
+) u32 {
+    if (instance_count == 0) return 0;
+    const ptr = instances_ptr orelse return 0;
+    return hit_test.hitTest(ptr[0..instance_count], x, y) orelse 0;
 }
 
 /// Rasterizes the current draw list into a caller-owned RGBA8 pixel buffer and returns its 64-bit hash.
@@ -1567,4 +1581,16 @@ test "c abi mobile text measurer registers native callback and validates strict 
     try std.testing.expectApproxEqAbs(@as(f32, 172.0), cw, 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 78.0), ch, 0.01);
     try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_text_measurer(m, null, null));
+}
+
+test "c abi burin_hit_test_instances handles null, empty, non-finite, and rectId picking" {
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(null, 4, 10.0, 10.0));
+    const insts = [_]instance.Instance{
+        .{ .rect = .{ 10, 10, 100, 40 }, .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 }, .node_id = 42 },
+        .{ .rect = .{ 60, 10, 60, 40 }, .fill_rgba = .{ 0.1, 0.1, 0.1, 1.0 }, .node_id = 0 },
+    };
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&insts, 0, 20.0, 20.0));
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&insts, insts.len, std.math.nan(f32), 20.0));
+    try std.testing.expectEqual(@as(u32, 42), burin_hit_test_instances(&insts, insts.len, 25.0, 25.0));
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&insts, insts.len, 80.0, 25.0));
 }
