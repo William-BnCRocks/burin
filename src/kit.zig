@@ -97,11 +97,194 @@ pub fn hitTest(instances: []const instance.Instance, x: f32, y: f32) ?u32 {
 /// with a 16-deep scissor clip stack, 16-deep declarative VStack/HStack/Grid layout stack,
 /// 5 overflow modes, multi-line word wrapping, textured `Kind.image` quads, and cursor picking.
 /// Opinionated higher-level widgets live in copyable, `ui_verifier`-checked `blueprints/`.
+/// Backing glyph atlas for `DrawBuilder`: either a full rasterizing `*GlyphAtlas` or a
+/// stack-safe, metric-only `MetricGlyphAtlas` for headless verification and mobile shims.
+pub const AtlasBackend = union(enum) {
+    full: *atlas_mod.GlyphAtlas,
+    metric: atlas_mod.MetricGlyphAtlas,
+
+    pub fn setScaleFactor(self: *AtlasBackend, scale: f32) error{InvalidScale}!void {
+        return switch (self.*) {
+            .full => |ga| ga.setScaleFactor(scale),
+            .metric => |*ma| ma.setScaleFactor(scale),
+        };
+    }
+
+    pub fn scaleFactor(self: *const AtlasBackend) f32 {
+        return switch (self.*) {
+            .full => |ga| ga.scale_factor,
+            .metric => |*ma| ma.scale_factor,
+        };
+    }
+
+    pub fn kerningEnabled(self: *const AtlasBackend) bool {
+        return switch (self.*) {
+            .full => |ga| ga.kerning_enabled,
+            .metric => |*ma| ma.kerning_enabled,
+        };
+    }
+
+    pub fn setKerningEnabled(self: *AtlasBackend, enabled: bool) void {
+        switch (self.*) {
+            .full => |ga| ga.kerning_enabled = enabled,
+            .metric => |*ma| ma.kerning_enabled = enabled,
+        }
+    }
+
+    pub fn physicalPxHeight(self: *const AtlasBackend, logical_px_height: u16) u16 {
+        return switch (self.*) {
+            .full => |ga| blk: {
+                const scaled = @round(@as(f32, @floatFromInt(logical_px_height)) * ga.scale_factor);
+                const clamped = std.math.clamp(scaled, 3.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_H - atlas_mod.ATLAS_PADDING * 2)));
+                break :blk @intFromFloat(clamped);
+            },
+            .metric => |*ma| ma.physicalPxHeight(logical_px_height),
+        };
+    }
+
+    pub fn glyphMetricsWeighted(
+        self: *AtlasBackend,
+        codepoint: u21,
+        logical_px_height: u16,
+        weight: atlas_mod.FontWeight,
+    ) atlas_mod.GlyphMetrics {
+        return switch (self.*) {
+            .full => |ga| ga.glyphMetricsWeighted(codepoint, logical_px_height, weight),
+            .metric => |*ma| ma.glyphMetricsWeighted(codepoint, logical_px_height, weight),
+        };
+    }
+
+    pub fn measurePairAdvanceWeighted(
+        self: *const AtlasBackend,
+        prev_cp: ?u21,
+        cp: u21,
+        px_height: u16,
+        weight: atlas_mod.FontWeight,
+    ) f32 {
+        return switch (self.*) {
+            .full => |ga| ga.measurePairAdvanceWeighted(prev_cp, cp, px_height, weight),
+            .metric => |*ma| ma.measurePairAdvanceWeighted(prev_cp, cp, px_height, weight),
+        };
+    }
+
+    pub fn measureWidthWeighted(
+        self: *const AtlasBackend,
+        text: []const u8,
+        px_height: u16,
+        weight: atlas_mod.FontWeight,
+    ) f32 {
+        return switch (self.*) {
+            .full => |ga| ga.measureWidthWeighted(text, px_height, weight),
+            .metric => |*ma| ma.measureWidthWeighted(text, px_height, weight),
+        };
+    }
+
+    pub fn measureCodepointStep(self: *const AtlasBackend, prev_cp: ?u21, cp: u21, style: atlas_mod.TextStyle) f32 {
+        return switch (self.*) {
+            .full => |ga| ga.measureCodepointStep(prev_cp, cp, style),
+            .metric => |*ma| ma.measureCodepointStep(prev_cp, cp, style),
+        };
+    }
+
+    pub fn measureTextStyled(self: *const AtlasBackend, text: []const u8, style: atlas_mod.TextStyle) f32 {
+        return switch (self.*) {
+            .full => |ga| ga.measureTextStyled(text, style),
+            .metric => |*ma| ma.measureTextStyled(text, style),
+        };
+    }
+
+    pub fn emitText(
+        self: *AtlasBackend,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
+        return switch (self.*) {
+            .full => |ga| ga.emitText(out_instances, out_count, text, x, y, px_height, color, clip_rect),
+            .metric => |*ma| ma.emitText(out_instances, out_count, text, x, y, px_height, color, clip_rect),
+        };
+    }
+
+    pub fn emitTextWeighted(
+        self: *AtlasBackend,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        weight: atlas_mod.FontWeight,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
+        return switch (self.*) {
+            .full => |ga| ga.emitTextWeighted(out_instances, out_count, text, x, y, px_height, weight, color, clip_rect),
+            .metric => |*ma| ma.emitTextWeighted(out_instances, out_count, text, x, y, px_height, weight, color, clip_rect),
+        };
+    }
+
+    pub fn emitTextStyled(
+        self: *AtlasBackend,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: atlas_mod.TextStyle,
+        clip_rect: ?[4]f32,
+    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
+        return switch (self.*) {
+            .full => |ga| ga.emitTextStyled(out_instances, out_count, text, x, y, style, clip_rect),
+            .metric => |*ma| ma.emitTextStyled(out_instances, out_count, text, x, y, style, clip_rect),
+        };
+    }
+
+    pub fn emitTextCountingDropped(
+        self: *AtlasBackend,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        px_height: u16,
+        color: theme.Color,
+        clip_rect: ?[4]f32,
+        dropped_out: *u32,
+    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
+        return switch (self.*) {
+            .full => |ga| ga.emitTextCountingDropped(out_instances, out_count, text, x, y, px_height, color, clip_rect, dropped_out),
+            .metric => |*ma| ma.emitTextCountingDropped(out_instances, out_count, text, x, y, px_height, color, clip_rect, dropped_out),
+        };
+    }
+
+    pub fn emitTextStyledCountingDropped(
+        self: *AtlasBackend,
+        out_instances: []instance.Instance,
+        out_count: *u32,
+        text: []const u8,
+        x: f32,
+        y: f32,
+        style: atlas_mod.TextStyle,
+        clip_rect: ?[4]f32,
+        dropped_out: *u32,
+    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
+        return switch (self.*) {
+            .full => |ga| ga.emitTextStyledCountingDropped(out_instances, out_count, text, x, y, style, clip_rect, dropped_out),
+            .metric => |*ma| ma.emitTextStyledCountingDropped(out_instances, out_count, text, x, y, style, clip_rect, dropped_out),
+        };
+    }
+};
+
 pub const DrawBuilder = struct {
     buf: []instance.Instance,
     len: u32 = 0,
     tokens: *const theme.ThemeTokens,
-    atlas: *atlas_mod.GlyphAtlas,
+    atlas: AtlasBackend,
     clip_stack: [MAX_CLIP_DEPTH][4]f32 = @splat(.{ 0, 0, 0, 0 }),
     clip_depth: u8 = 0,
     layout_stack: [MAX_LAYOUT_DEPTH]LayoutFrame = @splat(.{}),
@@ -117,7 +300,7 @@ pub const DrawBuilder = struct {
             .buf = buf,
             .len = 0,
             .tokens = tokens,
-            .atlas = ga,
+            .atlas = .{ .full = ga },
         };
     }
 
@@ -127,6 +310,42 @@ pub const DrawBuilder = struct {
         var db = init(buf, tokens, ga);
         db.overflow_policy = .truncate;
         return db;
+    }
+
+    /// Initializes a stack-safe, headless `DrawBuilder` backed by a caller-configured `MetricGlyphAtlas`
+    /// with zero `GlyphAtlas` allocation (suitable for 1 MiB stack verification and mobile shims).
+    pub fn initMetric(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ma: atlas_mod.MetricGlyphAtlas) DrawBuilder {
+        return .{
+            .buf = buf,
+            .len = 0,
+            .tokens = tokens,
+            .atlas = .{ .metric = ma },
+        };
+    }
+
+    /// Initializes a truncating headless `DrawBuilder` backed by `MetricGlyphAtlas`.
+    pub fn initMetricTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ma: atlas_mod.MetricGlyphAtlas) DrawBuilder {
+        var db = initMetric(buf, tokens, ma);
+        db.overflow_policy = .truncate;
+        return db;
+    }
+
+    /// Initializes a stack-safe headless `DrawBuilder` using a default `MetricGlyphAtlas`.
+    pub fn initHeadless(buf: []instance.Instance, tokens: *const theme.ThemeTokens) DrawBuilder {
+        return initMetric(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
+    }
+
+    /// Initializes a truncating headless `DrawBuilder` using a default `MetricGlyphAtlas`.
+    pub fn initHeadlessTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens) DrawBuilder {
+        return initMetricTruncating(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
+    }
+
+    /// Returns the underlying rasterizing `*GlyphAtlas` when active, or `null` in metric-only headless mode.
+    pub fn fullAtlas(self: *const DrawBuilder) ?*atlas_mod.GlyphAtlas {
+        return switch (self.atlas) {
+            .full => |ga| ga,
+            .metric => null,
+        };
     }
 
     pub fn setOverflowPolicy(self: *DrawBuilder, policy: OverflowPolicy) void {
@@ -786,6 +1005,12 @@ pub const DrawBuilder = struct {
     }
 };
 
+/// Exact compile-time byte footprint of `DrawBuilder`.
+pub const DRAW_BUILDER_BYTES: usize = @sizeOf(DrawBuilder);
+comptime {
+    if (DRAW_BUILDER_BYTES > 16 * 1024) @compileError("DrawBuilder exceeded 16 KiB stack budget");
+}
+
 test "kit draw builder composes card, badge, toggle, clip stack, overflow modes, and cursor hit-testing" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
@@ -868,6 +1093,7 @@ test "kit declarative VStack/HStack/Grid layout stacks and paragraph wrapping" {
     ui.endStack();
     try std.testing.expect(ui.len > 15);
 }
+
 test "kit DrawBuilder unifies shape and glyph capacity errors and supports graceful truncation" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
@@ -930,4 +1156,60 @@ test "kit.hitTest and DrawBuilder.hitTest resolve rectId items with clip and mod
     try std.testing.expectEqual(@as(?u32, 101), ui.hitTest(80, 25));
     try std.testing.expectEqual(@as(?u32, null), ui.hitTest(115, 25));
     try std.testing.expectEqual(@as(?u32, null), ui.hitTest(std.math.nan(f32), 25));
+}
+
+test "kit DrawBuilder.initHeadless matches DrawBuilder.init geometry with zero GlyphAtlas allocation" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.initInPlace();
+
+    const dark = theme.resolve(true);
+    var full_buf: [256]instance.Instance = @splat(.{});
+    var headless_buf: [256]instance.Instance = @splat(.{});
+
+    var full_ui = DrawBuilder.init(&full_buf, dark, ga);
+    var headless_ui = DrawBuilder.initHeadless(&headless_buf, dark);
+    try std.testing.expect(full_ui.fullAtlas() != null);
+    try std.testing.expect(headless_ui.fullAtlas() == null);
+    try std.testing.expectEqual(@sizeOf(DrawBuilder), DRAW_BUILDER_BYTES);
+    try std.testing.expect(DRAW_BUILDER_BYTES < 16 * 1024);
+
+    const buildScene = struct {
+        fn run(ui: *DrawBuilder, tokens: *const theme.ThemeTokens) !void {
+            ui.beginVStack(12, 12, 360, 260, 10, 8);
+            const s0 = ui.nextSlot(0, 40);
+            try ui.card(s0[0], s0[1], s0[2], s0[3], 8.0, false);
+            try ui.textBox(s0[0] + 10, s0[1] + 10, s0[2] - 20, 20, "AVATAR Headless ✓", 14, tokens.text_primary, .ellipsis, 0.0);
+
+            const s1 = ui.nextSlot(180, 36);
+            try ui.button(s1[0], s1[1], s1[2], s1[3], "Deploy →", 13, tokens.accent, tokens.border, tokens.bg, 6.0, 77);
+
+            const s2 = ui.nextSlot(0, 80);
+            _ = try ui.paragraph(
+                s2[0],
+                s2[1],
+                s2[2],
+                s2[3],
+                "Compact metric-only mode avoids heap-allocating GlyphAtlas during layout verification.",
+                .{ .family = .ui_sans, .weight = .regular, .px_height = 12, .color = tokens.text_primary },
+                3,
+            );
+            ui.endStack();
+        }
+    }.run;
+
+    try buildScene(&full_ui, dark);
+    try buildScene(&headless_ui, dark);
+
+    try std.testing.expectEqual(full_ui.len, headless_ui.len);
+    try std.testing.expectEqual(full_ui.hitTest(40, 80), headless_ui.hitTest(40, 80));
+    for (full_ui.slice(), headless_ui.slice()) |fi, hi| {
+        try std.testing.expectEqualSlices(f32, &fi.rect, &hi.rect);
+        try std.testing.expectEqualSlices(f32, &fi.clip_rect, &hi.clip_rect);
+        try std.testing.expectEqual(fi.kind, hi.kind);
+        try std.testing.expectEqual(fi.flags, hi.flags);
+        try std.testing.expectEqual(fi.node_id, hi.node_id);
+        try std.testing.expectEqual(fi.z_order, hi.z_order);
+    }
 }
