@@ -982,6 +982,7 @@ pub fn build(b: *std.Build) void {
     const run_c_abi_archive_audit_tests = b.addRunArtifact(c_abi_archive_audit_tests);
     const run_android_c_abi_audit = b.addRunArtifact(c_abi_archive_audit_exe);
     run_android_c_abi_audit.addArtifactArg(android_aarch64_c_lib);
+    run_android_c_abi_audit.addArg(b.graph.zig_exe);
 
     // Per-package focused test targets (`zig build test-<pkg>`) for fast, scoped verification.
     _ = addPackageTestStep(b, target, "test-kernel", "Run kernel, protocol, spring, sim, event_inbox, and transport tests", &.{

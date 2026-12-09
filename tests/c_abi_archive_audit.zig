@@ -365,7 +365,16 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    runAndroidSharedLinkProbe(alloc, io, init.environ_map, zig_exe, archive_path) catch {
+    runAndroidSharedLinkProbe(alloc, io, init.environ_map, zig_exe, archive_path) catch |err| {
+        if (err != error.SharedLinkProbeFailed) {
+            var stderr_buf: [2048]u8 = undefined;
+            var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buf);
+            try stderr_writer.interface.print(
+                "c-abi-archive-audit FAIL ({s}): failed to run link probe with '{s}': {s}\n",
+                .{ archive_path, zig_exe, @errorName(err) },
+            );
+            try stderr_writer.interface.flush();
+        }
         std.process.exit(1);
     };
 
