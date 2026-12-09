@@ -76,6 +76,7 @@ pub const wasm_showcase = @import("wasm_showcase.zig");
 pub const mobile = @import("mobile.zig");
 pub const text_measure = @import("text_measure.zig");
 pub const sim = @import("sim.zig");
+pub const ui_explorer = @import("ui_explorer.zig");
 pub const shader_gen = @import("shader_gen.zig");
 pub const wgsl_eval = @import("wgsl_eval.zig");
 
@@ -148,6 +149,7 @@ test {
     _ = mobile;
     _ = text_measure;
     _ = sim;
+    _ = ui_explorer;
     _ = shader_gen;
     _ = wgsl_eval;
 }
