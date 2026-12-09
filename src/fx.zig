@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const spring = @import("spring.zig");
 const instance = @import("instance.zig");
+const effect_ir = @import("effect_ir.zig");
 
 /// Maximum number of dock items supported without heap allocation.
 pub const MAX_DOCK_ITEMS: usize = 32;
@@ -417,6 +418,124 @@ pub const DockMagnifier = struct {
     }
 };
 
+/// Resolution-independent 2D viewport camera transform (`tx`, `ty`, `scale`, `vignette`).
+/// Keeps `src/instance.zig` and `shaders/uber.*` frozen by transforming rects and
+/// `Instance` primitives on CPU before upload and emitting an optional `EffectRecipe.cameraVignette`.
+pub const ViewportCamera = struct {
+    /// Horizontal pan offset in logical viewport pixels.
+    tx: f32 = 0.0,
+    /// Vertical pan offset in logical viewport pixels.
+    ty: f32 = 0.0,
+    /// Uniform zoom scale around viewport center (`> 0.0`).
+    scale: f32 = 1.0,
+    /// Corner-darkening vignette strength in `[0.0, 1.0]`.
+    vignette: f32 = 0.0,
+
+    pub const identity: ViewportCamera = .{
+        .tx = 0.0,
+        .ty = 0.0,
+        .scale = 1.0,
+        .vignette = 0.0,
+    };
+
+    pub fn isIdentity(self: ViewportCamera) bool {
+        return self.tx == 0.0 and self.ty == 0.0 and self.scale == 1.0 and self.vignette == 0.0;
+    }
+
+    pub fn assertValid(self: ViewportCamera) void {
+        assert(std.math.isFinite(self.tx));
+        assert(std.math.isFinite(self.ty));
+        assert(std.math.isFinite(self.scale) and self.scale > 0.0);
+        assert(std.math.isFinite(self.vignette) and self.vignette >= 0.0 and self.vignette <= 1.0);
+    }
+
+    /// Returns a sanitized copy with finite pan, positive clamped scale (`[0.01, 64.0]`),
+    /// and clamped vignette (`[0.0, 1.0]`).
+    pub fn sanitized(self: ViewportCamera) ViewportCamera {
+        return .{
+            .tx = if (std.math.isFinite(self.tx)) self.tx else 0.0,
+            .ty = if (std.math.isFinite(self.ty)) self.ty else 0.0,
+            .scale = if (std.math.isFinite(self.scale)) std.math.clamp(self.scale, 0.01, 64.0) else 1.0,
+            .vignette = if (std.math.isFinite(self.vignette)) std.math.clamp(self.vignette, 0.0, 1.0) else 0.0,
+        };
+    }
+
+    /// Returns the camera packed as `[tx, ty, scale, vignette]`.
+    pub fn toUniform(self: ViewportCamera) [4]f32 {
+        self.assertValid();
+        return .{ self.tx, self.ty, self.scale, self.vignette };
+    }
+
+    /// Transforms a logical `[x, y, w, h]` rectangle around the viewport center `(vp_w/2, vp_h/2)`.
+    /// When the camera has no pan/zoom (`tx == 0`, `ty == 0`, `scale == 1`), returns `rect` bit-for-bit unchanged.
+    pub fn transformRect(self: ViewportCamera, rect: [4]f32, viewport_w: f32, viewport_h: f32) [4]f32 {
+        self.assertValid();
+        if (self.tx == 0.0 and self.ty == 0.0 and self.scale == 1.0) return rect;
+        const cx = viewport_w * 0.5;
+        const cy = viewport_h * 0.5;
+        const x = (rect[0] - cx) * self.scale + cx + self.tx;
+        const y = (rect[1] - cy) * self.scale + cy + self.ty;
+        const w = rect[2] * self.scale;
+        const h = rect[3] * self.scale;
+        return .{ x, y, w, h };
+    }
+
+    /// Transforms one `Instance` (rect, corner radii, border width, and optional clip_rect)
+    /// into camera-space logical pixels. Identity pan/zoom is a bit-for-bit no-op.
+    pub fn transformInstance(
+        self: ViewportCamera,
+        inst: instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) instance.Instance {
+        self.assertValid();
+        if (self.tx == 0.0 and self.ty == 0.0 and self.scale == 1.0) return inst;
+        var out = inst;
+        out.rect = self.transformRect(inst.rect, viewport_w, viewport_h);
+        out.radii = .{
+            inst.radii[0] * self.scale,
+            inst.radii[1] * self.scale,
+            inst.radii[2] * self.scale,
+            inst.radii[3] * self.scale,
+        };
+        out.border_width = inst.border_width * self.scale;
+        if (inst.clip_rect[2] > 0.0 and inst.clip_rect[3] > 0.0) {
+            out.clip_rect = self.transformRect(inst.clip_rect, viewport_w, viewport_h);
+        }
+        return out;
+    }
+
+    /// Transforms a slice of `Instance` records in place. Identity pan/zoom is an immediate no-op.
+    pub fn applyToInstances(
+        self: ViewportCamera,
+        instances: []instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) void {
+        self.assertValid();
+        if (self.tx == 0.0 and self.ty == 0.0 and self.scale == 1.0) return;
+        for (instances) |*inst| {
+            inst.* = self.transformInstance(inst.*, viewport_w, viewport_h);
+        }
+    }
+
+    /// Returns a full-viewport `EffectRecipe.cameraVignette` when `vignette > 0.0`, or `null` when zero.
+    pub fn vignetteRecipe(
+        self: ViewportCamera,
+        viewport_w: f32,
+        viewport_h: f32,
+        tint_rgb: [3]f32,
+    ) error{InvalidEffectRecipe}!?effect_ir.EffectRecipe {
+        self.assertValid();
+        if (self.vignette <= 0.0) return null;
+        return try effect_ir.EffectRecipe.cameraVignette(
+            .{ 0.0, 0.0, viewport_w, viewport_h },
+            self.vignette,
+            tint_rgb,
+        );
+    }
+};
+
 test "gaussianScale is symmetric, peaks at center, and decays monotonically" {
     const cfg: DockMagnifyConfig = .{ .max_scale = 1.7, .sigma_px = 60.0 };
     const peak = gaussianScale(0.0, cfg);
@@ -598,4 +717,50 @@ test "DockMagnifier retargets mid-flight preserving velocity and produces non-ov
     };
     const count = mag.emitInstances(&layout, &colors, 20, &inst_buf);
     try std.testing.expect(count >= 8);
+}
+
+test "ViewportCamera identity is a bit-for-bit no-op on rects and instances" {
+    const cam = ViewportCamera.identity;
+    try std.testing.expect(cam.isIdentity());
+    try std.testing.expectEqual([4]f32{ 0.0, 0.0, 1.0, 0.0 }, cam.toUniform());
+    try std.testing.expect((try cam.vignetteRecipe(1280.0, 720.0, .{ 0.0, 0.0, 0.0 })) == null);
+
+    const orig: instance.Instance = .{
+        .rect = .{ 120.5, 84.25, 320.0, 180.0 },
+        .radii = .{ 12.0, 12.0, 12.0, 12.0 },
+        .border_width = 1.5,
+        .clip_rect = .{ 100.0, 60.0, 400.0, 300.0 },
+    };
+    const after = cam.transformInstance(orig, 1280.0, 720.0);
+    try std.testing.expectEqual(orig, after);
+}
+
+test "ViewportCamera scales around viewport center, pans, and emits vignette recipe" {
+    const cam: ViewportCamera = .{
+        .tx = 40.0,
+        .ty = -20.0,
+        .scale = 2.0,
+        .vignette = 0.45,
+    };
+    // Centered rect (540, 260, 200, 200) on 1280x720 has center (640, 360).
+    // At scale 2.0 around center -> (440, 160, 400, 400), plus pan (+40, -20) -> (480, 140, 400, 400).
+    const r = cam.transformRect(.{ 540.0, 260.0, 200.0, 200.0 }, 1280.0, 720.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 480.0), r[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 140.0), r[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), r[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), r[3], 1e-4);
+
+    var insts = [_]instance.Instance{.{
+        .rect = .{ 540.0, 260.0, 200.0, 200.0 },
+        .radii = .{ 8.0, 8.0, 8.0, 8.0 },
+        .border_width = 1.0,
+    }};
+    cam.applyToInstances(&insts, 1280.0, 720.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), insts[0].radii[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), insts[0].border_width, 1e-4);
+
+    const vig = (try cam.vignetteRecipe(1280.0, 720.0, .{ 0.02, 0.03, 0.05 })).?;
+    try std.testing.expect(vig.isValid());
+    try std.testing.expectEqual(effect_ir.OpKind.vignette, vig.ops[0].kind);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), vig.ops[0].p0, 1e-6);
 }
