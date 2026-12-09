@@ -216,3 +216,73 @@ test "sinebar.contract: wire layouts, bounded types, and executable module contr
     try std.testing.expect(v2_report.deterministic_replay_checked);
     try std.testing.expect(v2_report.replay_hash != null);
 }
+
+test "Sinebar DifferentialOracle verifies MaterialPack CPU parity against independent effect_ir recipes" {
+    const gpa = std.testing.allocator;
+    const Pack = burin.materials.MaterialPack(&.{
+        burin.materials.presets.rect,
+        burin.materials.presets.squircle,
+        burin.materials.presets.glass,
+    });
+
+    const w_px: u32 = 64;
+    const h_px: u32 = 48;
+    const bg_pix = try gpa.alloc(u8, w_px * h_px * 4);
+    defer gpa.free(bg_pix);
+    const out_a = try gpa.alloc(u8, w_px * h_px * 4);
+    defer gpa.free(out_a);
+    const out_b = try gpa.alloc(u8, w_px * h_px * 4);
+    defer gpa.free(out_b);
+
+    var y: u32 = 0;
+    while (y < h_px) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w_px) : (x += 1) {
+            const off: usize = (y * w_px + x) * 4;
+            bg_pix[off] = @intCast((x * 255) / w_px);
+            bg_pix[off + 1] = @intCast((y * 255) / h_px);
+            bg_pix[off + 2] = if (((x / 8) + (y / 8)) & 1 == 0) 200 else 60;
+            bg_pix[off + 3] = 255;
+        }
+    }
+
+    const bg_fb: burin.cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = bg_pix };
+    var fb_a: burin.cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = out_a };
+    var fb_b: burin.cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = out_b };
+
+    var rng = std.Random.DefaultPrng.init(0xB041_0300);
+    const rand = rng.random();
+    var case_idx: u32 = 0;
+    while (case_idx < 12) : (case_idx += 1) {
+        const mat_id: u8 = @intCast(case_idx % Pack.material_count);
+        const rx: f32 = @floatFromInt(rand.uintLessThan(u32, 16));
+        const ry: f32 = @floatFromInt(rand.uintLessThan(u32, 12));
+        const rw: f32 = @floatFromInt(24 + rand.uintLessThan(u32, 24));
+        const rh: f32 = @floatFromInt(16 + rand.uintLessThan(u32, 20));
+        const region: [4]f32 = .{ rx, ry, rw, rh };
+        const rad_override: ?f32 = if ((case_idx % 4) == 3) 4.0 else null;
+
+        // Build expected EffectRecipe independently of Pack.recipeFor.
+        var expected: burin.effect_ir.EffectRecipe = .{ .region = region };
+        if (mat_id == 0) {
+            expected.corner_radius = rad_override orelse 8.0;
+            try expected.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ 0.14, 0.22, 0.36, 1.0 } });
+        } else if (mat_id == 1) {
+            expected.corner_radius = rad_override orelse 14.0;
+            try expected.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ 0.18, 0.44, 0.86, 1.0 } });
+            try expected.push(.{ .kind = .rim_specular, .p0 = 0.22, .color = .{ 1.0, 1.0, 1.0, 1.0 } });
+        } else {
+            expected.corner_radius = rad_override orelse 14.0;
+            try expected.push(.{ .kind = .offset_uv, .p0 = 4.0, .p1 = 1.5 });
+            try expected.push(.{ .kind = .box_blur, .p0 = 2.5 });
+            try expected.push(.{ .kind = .mix, .p0 = 0.18, .color = .{ 0.84, 0.92, 1.0, 0.18 } });
+            try expected.push(.{ .kind = .rim_specular, .p0 = 0.28, .color = .{ 1.0, 1.0, 1.0, 1.0 } });
+        }
+
+        @memcpy(out_a, bg_pix);
+        @memcpy(out_b, bg_pix);
+        try Pack.evalCpu(mat_id, region, rad_override, &bg_fb, &fb_a);
+        burin.effect_ir.evalCpu(&expected, &bg_fb, &fb_b);
+        try std.testing.expectEqualSlices(u8, out_a, out_b);
+    }
+}
