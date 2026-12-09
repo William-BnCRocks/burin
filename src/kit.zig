@@ -97,913 +97,786 @@ pub fn hitTest(instances: []const instance.Instance, x: f32, y: f32) ?u32 {
 /// with a 16-deep scissor clip stack, 16-deep declarative VStack/HStack/Grid layout stack,
 /// 5 overflow modes, multi-line word wrapping, textured `Kind.image` quads, and cursor picking.
 /// Opinionated higher-level widgets live in copyable, `ui_verifier`-checked `blueprints/`.
-/// Backing glyph atlas for `DrawBuilder`: either a full rasterizing `*GlyphAtlas` or a
-/// stack-safe, metric-only `MetricGlyphAtlas` for headless verification and mobile shims.
-pub const AtlasBackend = union(enum) {
-    full: *atlas_mod.GlyphAtlas,
-    metric: atlas_mod.MetricGlyphAtlas,
-
-    pub fn setScaleFactor(self: *AtlasBackend, scale: f32) error{InvalidScale}!void {
-        return switch (self.*) {
-            .full => |ga| ga.setScaleFactor(scale),
-            .metric => |*ma| ma.setScaleFactor(scale),
-        };
-    }
-
-    pub fn scaleFactor(self: *const AtlasBackend) f32 {
-        return switch (self.*) {
-            .full => |ga| ga.scale_factor,
-            .metric => |*ma| ma.scale_factor,
-        };
-    }
-
-    pub fn kerningEnabled(self: *const AtlasBackend) bool {
-        return switch (self.*) {
-            .full => |ga| ga.kerning_enabled,
-            .metric => |*ma| ma.kerning_enabled,
-        };
-    }
-
-    pub fn setKerningEnabled(self: *AtlasBackend, enabled: bool) void {
-        switch (self.*) {
-            .full => |ga| ga.kerning_enabled = enabled,
-            .metric => |*ma| ma.kerning_enabled = enabled,
+/// Composable UI drawing builder parameterized by its backing atlas type:
+/// - `DrawBuilder` (`*GlyphAtlas`): full rasterizing builder preserving direct `*GlyphAtlas` field access.
+/// - `HeadlessDrawBuilder` (`MetricGlyphAtlas`): stack-safe metric-only builder for 1 MiB stack
+///   verification and mobile shims with zero `GlyphAtlas` allocation.
+pub fn DrawBuilderFor(comptime AtlasField: type) type {
+    comptime {
+        if (AtlasField != *atlas_mod.GlyphAtlas and AtlasField != atlas_mod.MetricGlyphAtlas) {
+            @compileError("DrawBuilderFor requires *GlyphAtlas or MetricGlyphAtlas");
         }
     }
+    const is_full = AtlasField == *atlas_mod.GlyphAtlas;
+    return struct {
+        const Self = @This();
 
-    pub fn physicalPxHeight(self: *const AtlasBackend, logical_px_height: u16) u16 {
-        return switch (self.*) {
-            .full => |ga| blk: {
-                const scaled = @round(@as(f32, @floatFromInt(logical_px_height)) * ga.scale_factor);
-                const clamped = std.math.clamp(scaled, 3.0, @as(f32, @floatFromInt(atlas_mod.ATLAS_H - atlas_mod.ATLAS_PADDING * 2)));
-                break :blk @intFromFloat(clamped);
-            },
-            .metric => |*ma| ma.physicalPxHeight(logical_px_height),
-        };
-    }
+        buf: []instance.Instance,
+        len: u32 = 0,
+        tokens: *const theme.ThemeTokens,
+        atlas: AtlasField,
+        clip_stack: [MAX_CLIP_DEPTH][4]f32 = @splat(.{ 0, 0, 0, 0 }),
+        clip_depth: u8 = 0,
+        layout_stack: [MAX_LAYOUT_DEPTH]LayoutFrame = @splat(.{}),
+        layout_depth: u8 = 0,
+        cursor_regions: [MAX_CURSOR_REGIONS]CursorRegion = @splat(.{}),
+        cursor_count: u16 = 0,
+        overflow_policy: OverflowPolicy = .error_on_full,
+        truncated: bool = false,
+        dropped_instances: u32 = 0,
 
-    pub fn glyphMetricsWeighted(
-        self: *AtlasBackend,
-        codepoint: u21,
-        logical_px_height: u16,
-        weight: atlas_mod.FontWeight,
-    ) atlas_mod.GlyphMetrics {
-        return switch (self.*) {
-            .full => |ga| ga.glyphMetricsWeighted(codepoint, logical_px_height, weight),
-            .metric => |*ma| ma.glyphMetricsWeighted(codepoint, logical_px_height, weight),
-        };
-    }
+        pub const init = if (is_full) initFull else initDefaultMetric;
+        pub const initTruncating = if (is_full) initFullTruncating else initDefaultMetricTruncating;
 
-    pub fn measurePairAdvanceWeighted(
-        self: *const AtlasBackend,
-        prev_cp: ?u21,
-        cp: u21,
-        px_height: u16,
-        weight: atlas_mod.FontWeight,
-    ) f32 {
-        return switch (self.*) {
-            .full => |ga| ga.measurePairAdvanceWeighted(prev_cp, cp, px_height, weight),
-            .metric => |*ma| ma.measurePairAdvanceWeighted(prev_cp, cp, px_height, weight),
-        };
-    }
-
-    pub fn measureWidthWeighted(
-        self: *const AtlasBackend,
-        text: []const u8,
-        px_height: u16,
-        weight: atlas_mod.FontWeight,
-    ) f32 {
-        return switch (self.*) {
-            .full => |ga| ga.measureWidthWeighted(text, px_height, weight),
-            .metric => |*ma| ma.measureWidthWeighted(text, px_height, weight),
-        };
-    }
-
-    pub fn measureCodepointStep(self: *const AtlasBackend, prev_cp: ?u21, cp: u21, style: atlas_mod.TextStyle) f32 {
-        return switch (self.*) {
-            .full => |ga| ga.measureCodepointStep(prev_cp, cp, style),
-            .metric => |*ma| ma.measureCodepointStep(prev_cp, cp, style),
-        };
-    }
-
-    pub fn measureTextStyled(self: *const AtlasBackend, text: []const u8, style: atlas_mod.TextStyle) f32 {
-        return switch (self.*) {
-            .full => |ga| ga.measureTextStyled(text, style),
-            .metric => |*ma| ma.measureTextStyled(text, style),
-        };
-    }
-
-    pub fn emitText(
-        self: *AtlasBackend,
-        out_instances: []instance.Instance,
-        out_count: *u32,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        px_height: u16,
-        color: theme.Color,
-        clip_rect: ?[4]f32,
-    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
-        return switch (self.*) {
-            .full => |ga| ga.emitText(out_instances, out_count, text, x, y, px_height, color, clip_rect),
-            .metric => |*ma| ma.emitText(out_instances, out_count, text, x, y, px_height, color, clip_rect),
-        };
-    }
-
-    pub fn emitTextWeighted(
-        self: *AtlasBackend,
-        out_instances: []instance.Instance,
-        out_count: *u32,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        px_height: u16,
-        weight: atlas_mod.FontWeight,
-        color: theme.Color,
-        clip_rect: ?[4]f32,
-    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
-        return switch (self.*) {
-            .full => |ga| ga.emitTextWeighted(out_instances, out_count, text, x, y, px_height, weight, color, clip_rect),
-            .metric => |*ma| ma.emitTextWeighted(out_instances, out_count, text, x, y, px_height, weight, color, clip_rect),
-        };
-    }
-
-    pub fn emitTextStyled(
-        self: *AtlasBackend,
-        out_instances: []instance.Instance,
-        out_count: *u32,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        style: atlas_mod.TextStyle,
-        clip_rect: ?[4]f32,
-    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
-        return switch (self.*) {
-            .full => |ga| ga.emitTextStyled(out_instances, out_count, text, x, y, style, clip_rect),
-            .metric => |*ma| ma.emitTextStyled(out_instances, out_count, text, x, y, style, clip_rect),
-        };
-    }
-
-    pub fn emitTextCountingDropped(
-        self: *AtlasBackend,
-        out_instances: []instance.Instance,
-        out_count: *u32,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        px_height: u16,
-        color: theme.Color,
-        clip_rect: ?[4]f32,
-        dropped_out: *u32,
-    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
-        return switch (self.*) {
-            .full => |ga| ga.emitTextCountingDropped(out_instances, out_count, text, x, y, px_height, color, clip_rect, dropped_out),
-            .metric => |*ma| ma.emitTextCountingDropped(out_instances, out_count, text, x, y, px_height, color, clip_rect, dropped_out),
-        };
-    }
-
-    pub fn emitTextStyledCountingDropped(
-        self: *AtlasBackend,
-        out_instances: []instance.Instance,
-        out_count: *u32,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        style: atlas_mod.TextStyle,
-        clip_rect: ?[4]f32,
-        dropped_out: *u32,
-    ) error{ InstanceBufferFull, AtlasEntriesFull, AtlasPixelsFull }!void {
-        return switch (self.*) {
-            .full => |ga| ga.emitTextStyledCountingDropped(out_instances, out_count, text, x, y, style, clip_rect, dropped_out),
-            .metric => |*ma| ma.emitTextStyledCountingDropped(out_instances, out_count, text, x, y, style, clip_rect, dropped_out),
-        };
-    }
-};
-
-pub const DrawBuilder = struct {
-    buf: []instance.Instance,
-    len: u32 = 0,
-    tokens: *const theme.ThemeTokens,
-    atlas: AtlasBackend,
-    clip_stack: [MAX_CLIP_DEPTH][4]f32 = @splat(.{ 0, 0, 0, 0 }),
-    clip_depth: u8 = 0,
-    layout_stack: [MAX_LAYOUT_DEPTH]LayoutFrame = @splat(.{}),
-    layout_depth: u8 = 0,
-    cursor_regions: [MAX_CURSOR_REGIONS]CursorRegion = @splat(.{}),
-    cursor_count: u16 = 0,
-    overflow_policy: OverflowPolicy = .error_on_full,
-    truncated: bool = false,
-    dropped_instances: u32 = 0,
-
-    pub fn init(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ga: *atlas_mod.GlyphAtlas) DrawBuilder {
-        return .{
-            .buf = buf,
-            .len = 0,
-            .tokens = tokens,
-            .atlas = .{ .full = ga },
-        };
-    }
-
-    /// Initializes a `DrawBuilder` configured with `.truncate` so dense frames degrade
-    /// gracefully instead of returning `error.BufferFull`.
-    pub fn initTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ga: *atlas_mod.GlyphAtlas) DrawBuilder {
-        var db = init(buf, tokens, ga);
-        db.overflow_policy = .truncate;
-        return db;
-    }
-
-    /// Initializes a stack-safe, headless `DrawBuilder` backed by a caller-configured `MetricGlyphAtlas`
-    /// with zero `GlyphAtlas` allocation (suitable for 1 MiB stack verification and mobile shims).
-    pub fn initMetric(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ma: atlas_mod.MetricGlyphAtlas) DrawBuilder {
-        return .{
-            .buf = buf,
-            .len = 0,
-            .tokens = tokens,
-            .atlas = .{ .metric = ma },
-        };
-    }
-
-    /// Initializes a truncating headless `DrawBuilder` backed by `MetricGlyphAtlas`.
-    pub fn initMetricTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ma: atlas_mod.MetricGlyphAtlas) DrawBuilder {
-        var db = initMetric(buf, tokens, ma);
-        db.overflow_policy = .truncate;
-        return db;
-    }
-
-    /// Initializes a stack-safe headless `DrawBuilder` using a default `MetricGlyphAtlas`.
-    pub fn initHeadless(buf: []instance.Instance, tokens: *const theme.ThemeTokens) DrawBuilder {
-        return initMetric(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
-    }
-
-    /// Initializes a truncating headless `DrawBuilder` using a default `MetricGlyphAtlas`.
-    pub fn initHeadlessTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens) DrawBuilder {
-        return initMetricTruncating(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
-    }
-
-    /// Returns the underlying rasterizing `*GlyphAtlas` when active, or `null` in metric-only headless mode.
-    pub fn fullAtlas(self: *const DrawBuilder) ?*atlas_mod.GlyphAtlas {
-        return switch (self.atlas) {
-            .full => |ga| ga,
-            .metric => null,
-        };
-    }
-
-    pub fn setOverflowPolicy(self: *DrawBuilder, policy: OverflowPolicy) void {
-        self.overflow_policy = policy;
-    }
-
-    pub fn slice(self: *const DrawBuilder) []const instance.Instance {
-        return self.buf[0..self.len];
-    }
-
-    /// Zero-allocation hit test against instances emitted so far, returning the topmost `node_id` at `(x, y)`.
-    pub fn hitTest(self: *const DrawBuilder, x: f32, y: f32) ?u32 {
-        return hit_test.hitTest(self.slice(), x, y);
-    }
-
-    pub fn pushClip(self: *DrawBuilder, clip_rect: [4]f32) void {
-        assert(self.clip_depth < MAX_CLIP_DEPTH);
-        assert(clip_rect[2] >= 0.0 and clip_rect[3] >= 0.0);
-        const eff = if (self.clip_depth > 0)
-            intersectRects(self.clip_stack[self.clip_depth - 1], clip_rect)
-        else
-            clip_rect;
-        self.clip_stack[self.clip_depth] = eff;
-        self.clip_depth += 1;
-    }
-
-    pub fn popClip(self: *DrawBuilder) void {
-        assert(self.clip_depth > 0);
-        self.clip_depth -= 1;
-    }
-
-    pub fn currentClip(self: *const DrawBuilder) ?[4]f32 {
-        if (self.clip_depth == 0) return null;
-        return self.clip_stack[self.clip_depth - 1];
-    }
-
-    // -------------------------------------------------------------------------
-    // Declarative Flex / Grid / Stack Layout Engine
-    // -------------------------------------------------------------------------
-
-    pub fn beginVStack(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
-        assert(self.layout_depth < MAX_LAYOUT_DEPTH);
-        self.layout_stack[self.layout_depth] = .{
-            .kind = .vstack,
-            .x = x,
-            .y = y,
-            .w = w,
-            .h = h,
-            .padding = padding,
-            .gap = gap,
-            .cursor_x = x + padding,
-            .cursor_y = y + padding,
-            .cell_w = @max(0.0, w - padding * 2.0),
-        };
-        self.layout_depth += 1;
-    }
-
-    pub fn beginHStack(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
-        assert(self.layout_depth < MAX_LAYOUT_DEPTH);
-        self.layout_stack[self.layout_depth] = .{
-            .kind = .hstack,
-            .x = x,
-            .y = y,
-            .w = w,
-            .h = h,
-            .padding = padding,
-            .gap = gap,
-            .cursor_x = x + padding,
-            .cursor_y = y + padding,
-            .row_h = @max(0.0, h - padding * 2.0),
-        };
-        self.layout_depth += 1;
-    }
-
-    pub fn beginGrid(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, cols: u16, padding: f32, gap: f32) void {
-        assert(self.layout_depth < MAX_LAYOUT_DEPTH);
-        const eff_cols: u16 = @max(1, cols);
-        const inner_w = @max(0.0, w - padding * 2.0);
-        const total_gaps = @as(f32, @floatFromInt(eff_cols - 1)) * gap;
-        const cell_w = @max(1.0, (inner_w - total_gaps) / @as(f32, @floatFromInt(eff_cols)));
-        self.layout_stack[self.layout_depth] = .{
-            .kind = .grid,
-            .x = x,
-            .y = y,
-            .w = w,
-            .h = h,
-            .padding = padding,
-            .gap = gap,
-            .cursor_x = x + padding,
-            .cursor_y = y + padding,
-            .cols = eff_cols,
-            .col_idx = 0,
-            .cell_w = cell_w,
-            .row_h = 0.0,
-        };
-        self.layout_depth += 1;
-    }
-
-    pub fn endStack(self: *DrawBuilder) void {
-        assert(self.layout_depth > 0);
-        self.layout_depth -= 1;
-    }
-
-    /// Allocates the next `[x, y, w, h]` slot from the active VStack, HStack, or Grid frame.
-    /// Passing `item_w == 0` in a VStack or Grid uses the full column width; passing `item_h == 0`
-    /// in an HStack uses the full row height.
-    pub fn nextSlot(self: *DrawBuilder, item_w: f32, item_h: f32) [4]f32 {
-        assert(self.layout_depth > 0);
-        const f = &self.layout_stack[self.layout_depth - 1];
-        switch (f.kind) {
-            .vstack => {
-                const w = if (item_w > 0.0) @min(item_w, f.cell_w) else f.cell_w;
-                const h = @max(1.0, item_h);
-                const out: [4]f32 = .{ f.cursor_x, f.cursor_y, w, h };
-                f.cursor_y += h + f.gap;
-                return out;
-            },
-            .hstack => {
-                const w = @max(1.0, item_w);
-                const h = if (item_h > 0.0) @min(item_h, f.row_h) else f.row_h;
-                const out: [4]f32 = .{ f.cursor_x, f.cursor_y, w, h };
-                f.cursor_x += w + f.gap;
-                return out;
-            },
-            .grid => {
-                const w = if (item_w > 0.0) @min(item_w, f.cell_w) else f.cell_w;
-                const h = @max(1.0, item_h);
-                const cx = f.x + f.padding + @as(f32, @floatFromInt(f.col_idx)) * (f.cell_w + f.gap);
-                const cy = f.cursor_y;
-                if (h > f.row_h) f.row_h = h;
-                f.col_idx += 1;
-                if (f.col_idx >= f.cols) {
-                    f.col_idx = 0;
-                    f.cursor_y += f.row_h + f.gap;
-                    f.row_h = 0.0;
-                }
-                return .{ cx, cy, w, h };
-            },
+        fn initFull(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ga: *atlas_mod.GlyphAtlas) DrawBuilder {
+            return .{
+                .buf = buf,
+                .len = 0,
+                .tokens = tokens,
+                .atlas = ga,
+            };
         }
-    }
 
-    /// Advances the active layout stack cursor by `size` pixels.
-    pub fn spacer(self: *DrawBuilder, size: f32) void {
-        if (self.layout_depth == 0 or size <= 0.0) return;
-        const f = &self.layout_stack[self.layout_depth - 1];
-        switch (f.kind) {
-            .vstack, .grid => f.cursor_y += size,
-            .hstack => f.cursor_x += size,
+        fn initFullTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ga: *atlas_mod.GlyphAtlas) DrawBuilder {
+            var db = initFull(buf, tokens, ga);
+            db.overflow_policy = .truncate;
+            return db;
         }
-    }
 
-    pub fn registerCursor(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, cursor: CursorKind) void {
-        if (self.cursor_count >= MAX_CURSOR_REGIONS) return;
-        const r = if (self.currentClip()) |cr| intersectRects(cr, .{ x, y, w, h }) else [4]f32{ x, y, w, h };
-        if (r[2] <= 0.0 or r[3] <= 0.0) return;
-        self.cursor_regions[self.cursor_count] = .{ .rect = r, .cursor = cursor };
-        self.cursor_count += 1;
-    }
-
-    /// Resolves the topmost semantic cursor under pointer (px, py) in reverse-painter order.
-    pub fn resolveCursor(self: *const DrawBuilder, px: f32, py: f32) CursorKind {
-        var i: usize = self.cursor_count;
-        while (i > 0) {
-            i -= 1;
-            const reg = self.cursor_regions[i];
-            if (px >= reg.rect[0] and px <= reg.rect[0] + reg.rect[2] and
-                py >= reg.rect[1] and py <= reg.rect[1] + reg.rect[3])
-            {
-                return reg.cursor;
-            }
+        fn initDefaultMetric(buf: []instance.Instance, tokens: *const theme.ThemeTokens) HeadlessDrawBuilder {
+            return initMetric(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
         }
-        return .default;
-    }
 
-    pub fn push(self: *DrawBuilder, inst: instance.Instance) error{BufferFull}!void {
-        if (self.len >= self.buf.len) {
-            self.truncated = true;
-            self.dropped_instances +|= 1;
-            if (self.overflow_policy == .truncate) return;
-            return error.BufferFull;
+        fn initDefaultMetricTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens) HeadlessDrawBuilder {
+            return initMetricTruncating(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
         }
-        var copy = inst;
-        if (self.currentClip()) |cr| {
-            if (copy.clipEnabled()) {
-                copy.clip_rect = intersectRects(copy.clip_rect, cr);
-            } else {
-                copy.flags |= instance.Instance.FLAG_CLIP_ENABLED;
-                copy.clip_rect = cr;
-            }
+
+        /// Initializes a stack-safe, headless `HeadlessDrawBuilder` backed by a caller-configured
+        /// `MetricGlyphAtlas` with zero `GlyphAtlas` allocation.
+        pub fn initMetric(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ma: atlas_mod.MetricGlyphAtlas) HeadlessDrawBuilder {
+            return .{
+                .buf = buf,
+                .len = 0,
+                .tokens = tokens,
+                .atlas = ma,
+            };
         }
-        copy.z_order = self.len;
-        copy.assertValid();
-        self.buf[self.len] = copy;
-        self.len += 1;
-    }
 
-    /// Emits regular-weight text through `self.atlas` respecting `self.overflow_policy` and
-    /// `self.currentClip()`, mapping instance-buffer overflows to `error.BufferFull` (or
-    /// recording exact omitted visible glyph counts in `.truncate` mode).
-    pub fn emitText(
-        self: *DrawBuilder,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        px_height: u16,
-        color: theme.Color,
-        clip_rect: ?[4]f32,
-    ) CapacityError!void {
-        const eff_clip: ?[4]f32 = if (clip_rect) |cr|
-            (if (self.currentClip()) |cc| intersectRects(cc, cr) else cr)
-        else
-            self.currentClip();
-        return self.emitTextChecked(text, x, y, px_height, color, eff_clip);
-    }
+        /// Initializes a truncating headless `HeadlessDrawBuilder` backed by `MetricGlyphAtlas`.
+        pub fn initMetricTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens, ma: atlas_mod.MetricGlyphAtlas) HeadlessDrawBuilder {
+            var db = initMetric(buf, tokens, ma);
+            db.overflow_policy = .truncate;
+            return db;
+        }
 
-    /// Emits styled text through `self.atlas` respecting `self.overflow_policy` and
-    /// `self.currentClip()`, mapping instance-buffer overflows to `error.BufferFull` (or
-    /// recording exact omitted visible glyph counts in `.truncate` mode).
-    pub fn emitTextStyled(
-        self: *DrawBuilder,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        style: atlas_mod.TextStyle,
-        clip_rect: ?[4]f32,
-    ) CapacityError!void {
-        const eff_clip: ?[4]f32 = if (clip_rect) |cr|
-            (if (self.currentClip()) |cc| intersectRects(cc, cr) else cr)
-        else
-            self.currentClip();
-        return self.emitTextStyledChecked(text, x, y, style, eff_clip);
-    }
+        /// Initializes a stack-safe headless `HeadlessDrawBuilder` using a default `MetricGlyphAtlas`.
+        pub fn initHeadless(buf: []instance.Instance, tokens: *const theme.ThemeTokens) HeadlessDrawBuilder {
+            return initMetric(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
+        }
 
-    fn emitTextChecked(
-        self: *DrawBuilder,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        px_height: u16,
-        color: theme.Color,
-        clip_rect: ?[4]f32,
-    ) CapacityError!void {
-        var omitted: u32 = 0;
-        self.atlas.emitTextCountingDropped(self.buf, &self.len, text, x, y, px_height, color, clip_rect, &omitted) catch |err| switch (err) {
-            error.InstanceBufferFull => {
-                self.truncated = true;
-                self.dropped_instances +|= omitted;
-                if (self.overflow_policy == .truncate) return;
-                return error.BufferFull;
-            },
-            error.AtlasEntriesFull => return error.AtlasEntriesFull,
-            error.AtlasPixelsFull => return error.AtlasPixelsFull,
-        };
-    }
+        /// Initializes a truncating headless `HeadlessDrawBuilder` using a default `MetricGlyphAtlas`.
+        pub fn initHeadlessTruncating(buf: []instance.Instance, tokens: *const theme.ThemeTokens) HeadlessDrawBuilder {
+            return initMetricTruncating(buf, tokens, atlas_mod.MetricGlyphAtlas.init());
+        }
 
-    fn emitTextStyledChecked(
-        self: *DrawBuilder,
-        text: []const u8,
-        x: f32,
-        y: f32,
-        style: atlas_mod.TextStyle,
-        clip_rect: ?[4]f32,
-    ) CapacityError!void {
-        var omitted: u32 = 0;
-        self.atlas.emitTextStyledCountingDropped(self.buf, &self.len, text, x, y, style, clip_rect, &omitted) catch |err| switch (err) {
-            error.InstanceBufferFull => {
-                self.truncated = true;
-                self.dropped_instances +|= omitted;
-                if (self.overflow_policy == .truncate) return;
-                return error.BufferFull;
-            },
-            error.AtlasEntriesFull => return error.AtlasEntriesFull,
-            error.AtlasPixelsFull => return error.AtlasPixelsFull,
-        };
-    }
+        pub fn setOverflowPolicy(self: *Self, policy: OverflowPolicy) void {
+            self.overflow_policy = policy;
+        }
 
-    /// Emits text inside box `(x, y, w, h)` using any of the 5 engine-level `Overflow` modes.
-    pub fn textBox(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        text: []const u8,
-        px_height: u16,
-        color: theme.Color,
-        overflow: Overflow,
-        scroll_x: f32,
-    ) !void {
-        assert(w >= 0.0 and h >= 0.0);
-        if (text.len == 0) return;
+        pub fn slice(self: *const Self) []const instance.Instance {
+            return self.buf[0..self.len];
+        }
 
-        const base_clip: ?[4]f32 = switch (overflow) {
-            .visible => self.currentClip(),
-            .clip, .ellipsis, .fit, .scroll => if (self.currentClip()) |cr|
-                intersectRects(cr, .{ x, y, w, h })
+        /// Zero-allocation hit test against instances emitted so far, returning the topmost `node_id` at `(x, y)`.
+        pub fn hitTest(self: *const Self, x: f32, y: f32) ?u32 {
+            return hit_test.hitTest(self.slice(), x, y);
+        }
+
+        pub fn pushClip(self: *Self, clip_rect: [4]f32) void {
+            assert(self.clip_depth < MAX_CLIP_DEPTH);
+            assert(clip_rect[2] >= 0.0 and clip_rect[3] >= 0.0);
+            const eff = if (self.clip_depth > 0)
+                intersectRects(self.clip_stack[self.clip_depth - 1], clip_rect)
             else
-                [4]f32{ x, y, w, h },
-        };
+                clip_rect;
+            self.clip_stack[self.clip_depth] = eff;
+            self.clip_depth += 1;
+        }
 
-        switch (overflow) {
-            .visible, .clip => {
-                try self.emitTextChecked(text, x, y, px_height, color, base_clip);
-            },
-            .scroll => {
-                const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
-                const max_scroll = @max(0.0, full_w - w);
-                const clamped_scroll = std.math.clamp(scroll_x, 0.0, max_scroll);
-                try self.emitTextChecked(text, x - clamped_scroll, y, px_height, color, base_clip);
-            },
-            .fit => {
-                var fitted_px: u16 = px_height;
-                const h_cap: u16 = @max(6, @as(u16, @intFromFloat(@floor(@max(6.0, h)))));
-                if (fitted_px > h_cap) fitted_px = h_cap;
-                const full_w = self.atlas.measureWidthWeighted(text, fitted_px, .regular);
-                if (full_w > w and w > 4.0) {
-                    const ratio = w / full_w;
-                    const est: u16 = @max(6, @as(u16, @intFromFloat(@floor(@as(f32, @floatFromInt(fitted_px)) * ratio))));
-                    fitted_px = est;
-                    while (fitted_px > 6 and self.atlas.measureWidthWeighted(text, fitted_px, .regular) > w) {
-                        fitted_px -= 1;
+        pub fn popClip(self: *Self) void {
+            assert(self.clip_depth > 0);
+            self.clip_depth -= 1;
+        }
+
+        pub fn currentClip(self: *const Self) ?[4]f32 {
+            if (self.clip_depth == 0) return null;
+            return self.clip_stack[self.clip_depth - 1];
+        }
+
+        // -------------------------------------------------------------------------
+        // Declarative Flex / Grid / Stack Layout Engine
+        // -------------------------------------------------------------------------
+
+        pub fn beginVStack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
+            assert(self.layout_depth < MAX_LAYOUT_DEPTH);
+            self.layout_stack[self.layout_depth] = .{
+                .kind = .vstack,
+                .x = x,
+                .y = y,
+                .w = w,
+                .h = h,
+                .padding = padding,
+                .gap = gap,
+                .cursor_x = x + padding,
+                .cursor_y = y + padding,
+                .cell_w = @max(0.0, w - padding * 2.0),
+            };
+            self.layout_depth += 1;
+        }
+
+        pub fn beginHStack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
+            assert(self.layout_depth < MAX_LAYOUT_DEPTH);
+            self.layout_stack[self.layout_depth] = .{
+                .kind = .hstack,
+                .x = x,
+                .y = y,
+                .w = w,
+                .h = h,
+                .padding = padding,
+                .gap = gap,
+                .cursor_x = x + padding,
+                .cursor_y = y + padding,
+                .row_h = @max(0.0, h - padding * 2.0),
+            };
+            self.layout_depth += 1;
+        }
+
+        pub fn beginGrid(self: *Self, x: f32, y: f32, w: f32, h: f32, cols: u16, padding: f32, gap: f32) void {
+            assert(self.layout_depth < MAX_LAYOUT_DEPTH);
+            const eff_cols: u16 = @max(1, cols);
+            const inner_w = @max(0.0, w - padding * 2.0);
+            const total_gaps = @as(f32, @floatFromInt(eff_cols - 1)) * gap;
+            const cell_w = @max(1.0, (inner_w - total_gaps) / @as(f32, @floatFromInt(eff_cols)));
+            self.layout_stack[self.layout_depth] = .{
+                .kind = .grid,
+                .x = x,
+                .y = y,
+                .w = w,
+                .h = h,
+                .padding = padding,
+                .gap = gap,
+                .cursor_x = x + padding,
+                .cursor_y = y + padding,
+                .cols = eff_cols,
+                .col_idx = 0,
+                .cell_w = cell_w,
+                .row_h = 0.0,
+            };
+            self.layout_depth += 1;
+        }
+
+        pub fn endStack(self: *Self) void {
+            assert(self.layout_depth > 0);
+            self.layout_depth -= 1;
+        }
+
+        /// Allocates the next `[x, y, w, h]` slot from the active VStack, HStack, or Grid frame.
+        /// Passing `item_w == 0` in a VStack or Grid uses the full column width; passing `item_h == 0`
+        /// in an HStack uses the full row height.
+        pub fn nextSlot(self: *Self, item_w: f32, item_h: f32) [4]f32 {
+            assert(self.layout_depth > 0);
+            const f = &self.layout_stack[self.layout_depth - 1];
+            switch (f.kind) {
+                .vstack => {
+                    const w = if (item_w > 0.0) @min(item_w, f.cell_w) else f.cell_w;
+                    const h = @max(1.0, item_h);
+                    const out: [4]f32 = .{ f.cursor_x, f.cursor_y, w, h };
+                    f.cursor_y += h + f.gap;
+                    return out;
+                },
+                .hstack => {
+                    const w = @max(1.0, item_w);
+                    const h = if (item_h > 0.0) @min(item_h, f.row_h) else f.row_h;
+                    const out: [4]f32 = .{ f.cursor_x, f.cursor_y, w, h };
+                    f.cursor_x += w + f.gap;
+                    return out;
+                },
+                .grid => {
+                    const w = if (item_w > 0.0) @min(item_w, f.cell_w) else f.cell_w;
+                    const h = @max(1.0, item_h);
+                    const cx = f.x + f.padding + @as(f32, @floatFromInt(f.col_idx)) * (f.cell_w + f.gap);
+                    const cy = f.cursor_y;
+                    if (h > f.row_h) f.row_h = h;
+                    f.col_idx += 1;
+                    if (f.col_idx >= f.cols) {
+                        f.col_idx = 0;
+                        f.cursor_y += f.row_h + f.gap;
+                        f.row_h = 0.0;
                     }
+                    return .{ cx, cy, w, h };
+                },
+            }
+        }
+
+        /// Advances the active layout stack cursor by `size` pixels.
+        pub fn spacer(self: *Self, size: f32) void {
+            if (self.layout_depth == 0 or size <= 0.0) return;
+            const f = &self.layout_stack[self.layout_depth - 1];
+            switch (f.kind) {
+                .vstack, .grid => f.cursor_y += size,
+                .hstack => f.cursor_x += size,
+            }
+        }
+
+        pub fn registerCursor(self: *Self, x: f32, y: f32, w: f32, h: f32, cursor: CursorKind) void {
+            if (self.cursor_count >= MAX_CURSOR_REGIONS) return;
+            const r = if (self.currentClip()) |cr| intersectRects(cr, .{ x, y, w, h }) else [4]f32{ x, y, w, h };
+            if (r[2] <= 0.0 or r[3] <= 0.0) return;
+            self.cursor_regions[self.cursor_count] = .{ .rect = r, .cursor = cursor };
+            self.cursor_count += 1;
+        }
+
+        /// Resolves the topmost semantic cursor under pointer (px, py) in reverse-painter order.
+        pub fn resolveCursor(self: *const Self, px: f32, py: f32) CursorKind {
+            var i: usize = self.cursor_count;
+            while (i > 0) {
+                i -= 1;
+                const reg = self.cursor_regions[i];
+                if (px >= reg.rect[0] and px <= reg.rect[0] + reg.rect[2] and
+                    py >= reg.rect[1] and py <= reg.rect[1] + reg.rect[3])
+                {
+                    return reg.cursor;
                 }
-                const y_off = @max(0.0, (h - @as(f32, @floatFromInt(fitted_px))) * 0.5);
-                try self.emitTextChecked(text, x, y + y_off, fitted_px, color, base_clip);
-            },
-            .ellipsis => {
-                const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
-                if (full_w <= w) {
+            }
+            return .default;
+        }
+
+        pub fn push(self: *Self, inst: instance.Instance) error{BufferFull}!void {
+            if (self.len >= self.buf.len) {
+                self.truncated = true;
+                self.dropped_instances +|= 1;
+                if (self.overflow_policy == .truncate) return;
+                return error.BufferFull;
+            }
+            var copy = inst;
+            if (self.currentClip()) |cr| {
+                if (copy.clipEnabled()) {
+                    copy.clip_rect = intersectRects(copy.clip_rect, cr);
+                } else {
+                    copy.flags |= instance.Instance.FLAG_CLIP_ENABLED;
+                    copy.clip_rect = cr;
+                }
+            }
+            copy.z_order = self.len;
+            copy.assertValid();
+            self.buf[self.len] = copy;
+            self.len += 1;
+        }
+
+        /// Emits regular-weight text through `self.atlas` respecting `self.overflow_policy` and
+        /// `self.currentClip()`, mapping instance-buffer overflows to `error.BufferFull` (or
+        /// recording exact omitted visible glyph counts in `.truncate` mode).
+        pub fn emitText(
+            self: *Self,
+            text: []const u8,
+            x: f32,
+            y: f32,
+            px_height: u16,
+            color: theme.Color,
+            clip_rect: ?[4]f32,
+        ) CapacityError!void {
+            const eff_clip: ?[4]f32 = if (clip_rect) |cr|
+                (if (self.currentClip()) |cc| intersectRects(cc, cr) else cr)
+            else
+                self.currentClip();
+            return self.emitTextChecked(text, x, y, px_height, color, eff_clip);
+        }
+
+        /// Emits styled text through `self.atlas` respecting `self.overflow_policy` and
+        /// `self.currentClip()`, mapping instance-buffer overflows to `error.BufferFull` (or
+        /// recording exact omitted visible glyph counts in `.truncate` mode).
+        pub fn emitTextStyled(
+            self: *Self,
+            text: []const u8,
+            x: f32,
+            y: f32,
+            style: atlas_mod.TextStyle,
+            clip_rect: ?[4]f32,
+        ) CapacityError!void {
+            const eff_clip: ?[4]f32 = if (clip_rect) |cr|
+                (if (self.currentClip()) |cc| intersectRects(cc, cr) else cr)
+            else
+                self.currentClip();
+            return self.emitTextStyledChecked(text, x, y, style, eff_clip);
+        }
+
+        fn emitTextChecked(
+            self: *Self,
+            text: []const u8,
+            x: f32,
+            y: f32,
+            px_height: u16,
+            color: theme.Color,
+            clip_rect: ?[4]f32,
+        ) CapacityError!void {
+            var omitted: u32 = 0;
+            if (is_full) {
+                self.atlas.emitTextCountingDropped(self.buf, &self.len, text, x, y, px_height, color, clip_rect, &omitted) catch |err| switch (err) {
+                    error.InstanceBufferFull => {
+                        self.truncated = true;
+                        self.dropped_instances +|= omitted;
+                        if (self.overflow_policy == .truncate) return;
+                        return error.BufferFull;
+                    },
+                    error.AtlasEntriesFull => return error.AtlasEntriesFull,
+                    error.AtlasPixelsFull => return error.AtlasPixelsFull,
+                };
+            } else {
+                self.atlas.emitTextCountingDropped(self.buf, &self.len, text, x, y, px_height, color, clip_rect, &omitted) catch |err| switch (err) {
+                    error.InstanceBufferFull => {
+                        self.truncated = true;
+                        self.dropped_instances +|= omitted;
+                        if (self.overflow_policy == .truncate) return;
+                        return error.BufferFull;
+                    },
+                };
+            }
+        }
+
+        fn emitTextStyledChecked(
+            self: *Self,
+            text: []const u8,
+            x: f32,
+            y: f32,
+            style: atlas_mod.TextStyle,
+            clip_rect: ?[4]f32,
+        ) CapacityError!void {
+            var omitted: u32 = 0;
+            if (is_full) {
+                self.atlas.emitTextStyledCountingDropped(self.buf, &self.len, text, x, y, style, clip_rect, &omitted) catch |err| switch (err) {
+                    error.InstanceBufferFull => {
+                        self.truncated = true;
+                        self.dropped_instances +|= omitted;
+                        if (self.overflow_policy == .truncate) return;
+                        return error.BufferFull;
+                    },
+                    error.AtlasEntriesFull => return error.AtlasEntriesFull,
+                    error.AtlasPixelsFull => return error.AtlasPixelsFull,
+                };
+            } else {
+                self.atlas.emitTextStyledCountingDropped(self.buf, &self.len, text, x, y, style, clip_rect, &omitted) catch |err| switch (err) {
+                    error.InstanceBufferFull => {
+                        self.truncated = true;
+                        self.dropped_instances +|= omitted;
+                        if (self.overflow_policy == .truncate) return;
+                        return error.BufferFull;
+                    },
+                };
+            }
+        }
+
+        /// Emits text inside box `(x, y, w, h)` using any of the 5 engine-level `Overflow` modes.
+        pub fn textBox(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            text: []const u8,
+            px_height: u16,
+            color: theme.Color,
+            overflow: Overflow,
+            scroll_x: f32,
+        ) !void {
+            if (text.len == 0) return;
+            if (!std.math.isFinite(x) or !std.math.isFinite(y) or !std.math.isFinite(w) or !std.math.isFinite(h)) return;
+            assert(w >= 0.0 and h >= 0.0);
+
+            const base_clip: ?[4]f32 = switch (overflow) {
+                .visible => self.currentClip(),
+                .clip, .ellipsis, .fit, .scroll => if (self.currentClip()) |cr|
+                    intersectRects(cr, .{ x, y, w, h })
+                else
+                    [4]f32{ x, y, w, h },
+            };
+
+            switch (overflow) {
+                .visible, .clip => {
                     try self.emitTextChecked(text, x, y, px_height, color, base_clip);
-                    return;
-                }
-                const dots = "...";
-                const dots_w = self.atlas.measureWidthWeighted(dots, px_height, .regular);
-                if (dots_w >= w) {
-                    try self.emitTextChecked(dots, x, y, px_height, color, base_clip);
-                    return;
-                }
-                var acc: f32 = 0.0;
-                var keep: usize = 0;
-                var prev_cp: ?u21 = null;
-                while (keep < text.len) {
-                    const step = atlas_mod.decodeOneUtf8(text[keep..]);
-                    const cw = self.atlas.measurePairAdvanceWeighted(prev_cp, step.cp, px_height, .regular);
-                    if (acc + cw + dots_w > w) break;
-                    acc += cw;
-                    prev_cp = step.cp;
-                    keep += step.len;
-                }
-                try self.emitTextChecked(text[0..keep], x, y, px_height, color, base_clip);
-                try self.emitTextChecked(dots, x + acc, y, px_height, color, base_clip);
-            },
+                },
+                .scroll => {
+                    const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
+                    const max_scroll = @max(0.0, full_w - w);
+                    const clamped_scroll = std.math.clamp(scroll_x, 0.0, max_scroll);
+                    try self.emitTextChecked(text, x - clamped_scroll, y, px_height, color, base_clip);
+                },
+                .fit => {
+                    var fitted_px: u16 = atlas_mod.clampFontPxHeight(px_height);
+                    const min_h_f: f32 = @floatFromInt(atlas_mod.MIN_FONT_PX_HEIGHT);
+                    const max_h_f: f32 = @floatFromInt(atlas_mod.MAX_FONT_PX_HEIGHT);
+                    const h_cap_f: f32 = if (std.math.isFinite(h))
+                        std.math.clamp(@floor(h), min_h_f, max_h_f)
+                    else
+                        max_h_f;
+                    const h_cap: u16 = @intFromFloat(h_cap_f);
+                    if (fitted_px > h_cap) fitted_px = h_cap;
+                    const full_w = self.atlas.measureWidthWeighted(text, fitted_px, .regular);
+                    if (full_w > w and w > 4.0) {
+                        const ratio = w / full_w;
+                        const est: u16 = @max(atlas_mod.MIN_FONT_PX_HEIGHT, @as(u16, @intFromFloat(@floor(@as(f32, @floatFromInt(fitted_px)) * ratio))));
+                        fitted_px = est;
+                        while (fitted_px > atlas_mod.MIN_FONT_PX_HEIGHT and self.atlas.measureWidthWeighted(text, fitted_px, .regular) > w) {
+                            fitted_px -= 1;
+                        }
+                    }
+                    const y_off = if (std.math.isFinite(h)) @max(0.0, (h - @as(f32, @floatFromInt(fitted_px))) * 0.5) else 0.0;
+                    try self.emitTextChecked(text, x, y + y_off, fitted_px, color, base_clip);
+                },
+                .ellipsis => {
+                    const full_w = self.atlas.measureWidthWeighted(text, px_height, .regular);
+                    if (full_w <= w) {
+                        try self.emitTextChecked(text, x, y, px_height, color, base_clip);
+                        return;
+                    }
+                    const dots = "...";
+                    const dots_w = self.atlas.measureWidthWeighted(dots, px_height, .regular);
+                    if (dots_w >= w) {
+                        try self.emitTextChecked(dots, x, y, px_height, color, base_clip);
+                        return;
+                    }
+                    var acc: f32 = 0.0;
+                    var keep: usize = 0;
+                    var prev_cp: ?u21 = null;
+                    while (keep < text.len) {
+                        const step = atlas_mod.decodeOneUtf8(text[keep..]);
+                        const cw = self.atlas.measurePairAdvanceWeighted(prev_cp, step.cp, px_height, .regular);
+                        if (acc + cw + dots_w > w) break;
+                        acc += cw;
+                        prev_cp = step.cp;
+                        keep += step.len;
+                    }
+                    try self.emitTextChecked(text[0..keep], x, y, px_height, color, base_clip);
+                    try self.emitTextChecked(dots, x + acc, y, px_height, color, base_clip);
+                },
+            }
         }
-    }
 
-    /// Emits styled single-line text at `(x, y)` using `style` (`FontFamily`, `FontWeight`, `px_height`, `tracking_px`).
-    pub fn textStyled(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        text: []const u8,
-        style: atlas_mod.TextStyle,
-    ) !f32 {
-        try self.emitTextStyledChecked(text, x, y, style, self.currentClip());
-        return self.atlas.measureTextStyled(text, style);
-    }
+        /// Emits styled single-line text at `(x, y)` using `style` (`FontFamily`, `FontWeight`, `px_height`, `tracking_px`).
+        pub fn textStyled(
+            self: *Self,
+            x: f32,
+            y: f32,
+            text: []const u8,
+            style: atlas_mod.TextStyle,
+        ) !f32 {
+            try self.emitTextStyledChecked(text, x, y, style, self.currentClip());
+            return self.atlas.measureTextStyled(text, style);
+        }
 
-    /// Word-wraps `text` across multiple lines within `(max_w, max_h)` using `style`,
-    /// guaranteeing zero vertical glyph overlap and returning `[measured_w, measured_h]`.
-    pub fn paragraph(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        max_w: f32,
-        max_h: f32,
-        text: []const u8,
-        style: atlas_mod.TextStyle,
-        max_lines: u16,
-    ) ![2]f32 {
-        if (text.len == 0 or max_w <= 4.0 or max_h <= 4.0 or max_lines == 0) return .{ 0.0, 0.0 };
-        const line_h = @max(@as(f32, @floatFromInt(style.px_height)) + 4.0, style.lineHeightPx());
-        const clip = if (self.currentClip()) |cr|
-            intersectRects(cr, .{ x, y, max_w, max_h })
-        else
-            [4]f32{ x, y, max_w, max_h };
+        /// Word-wraps `text` across multiple lines within `(max_w, max_h)` using `style`,
+        /// guaranteeing zero vertical glyph overlap and returning `[measured_w, measured_h]`.
+        pub fn paragraph(
+            self: *Self,
+            x: f32,
+            y: f32,
+            max_w: f32,
+            max_h: f32,
+            text: []const u8,
+            style: atlas_mod.TextStyle,
+            max_lines: u16,
+        ) ![2]f32 {
+            if (text.len == 0 or max_w <= 4.0 or max_h <= 4.0 or max_lines == 0) return .{ 0.0, 0.0 };
+            var eff_style = style;
+            eff_style.px_height = atlas_mod.clampFontPxHeight(style.px_height);
+            const line_h = @max(@as(f32, @floatFromInt(eff_style.px_height)) + 4.0, eff_style.lineHeightPx());
+            const clip = if (self.currentClip()) |cr|
+                intersectRects(cr, .{ x, y, max_w, max_h })
+            else
+                [4]f32{ x, y, max_w, max_h };
 
-        var pos: usize = 0;
-        var line_idx: u16 = 0;
-        var cur_y: f32 = y;
-        var widest: f32 = 0.0;
+            var pos: usize = 0;
+            var line_idx: u16 = 0;
+            var cur_y: f32 = y;
+            var widest: f32 = 0.0;
 
-        while (pos < text.len and line_idx < max_lines) {
-            if (cur_y + @as(f32, @floatFromInt(style.px_height)) > y + max_h + 0.5) break;
-            while (pos < text.len and text[pos] == ' ') pos += 1;
-            if (pos >= text.len) break;
-
-            var best_end: usize = pos;
-            var scan: usize = pos;
-            var last_word_end: usize = pos;
-            var run_w: f32 = 0.0;
-            var prev_cp: ?u21 = null;
-            while (scan < text.len) {
-                if (text[scan] == '\n') {
-                    best_end = scan;
-                    break;
-                }
-                const step = atlas_mod.decodeOneUtf8(text[scan..]);
-                const next_scan = scan + step.len;
-                run_w += self.atlas.measureCodepointStep(prev_cp, step.cp, style);
-                if (run_w > max_w and next_scan > pos + step.len) {
-                    best_end = if (last_word_end > pos) last_word_end else scan;
-                    break;
-                }
-                best_end = next_scan;
-                if (text[scan] == ' ') last_word_end = scan;
-                prev_cp = step.cp;
-                scan = next_scan;
-            }
-            const line_slice = std.mem.trimEnd(u8, text[pos..best_end], " ");
-            if (line_slice.len > 0) {
-                try self.emitTextStyledChecked(line_slice, x, cur_y, style, clip);
-                const lw = self.atlas.measureTextStyled(line_slice, style);
-                if (lw > widest) widest = lw;
-            }
-            pos = best_end;
-            if (pos < text.len and text[pos] == '\n') {
-                pos += 1;
-            } else if (pos < text.len and text[pos] == ' ') {
+            while (pos < text.len and line_idx < max_lines) {
+                if (cur_y + @as(f32, @floatFromInt(eff_style.px_height)) > y + max_h + 0.5) break;
                 while (pos < text.len and text[pos] == ' ') pos += 1;
-                if (pos < text.len and text[pos] == '\n') pos += 1;
+                if (pos >= text.len) break;
+
+                var best_end: usize = pos;
+                var scan: usize = pos;
+                var last_word_end: usize = pos;
+                var run_w: f32 = 0.0;
+                var prev_cp: ?u21 = null;
+                while (scan < text.len) {
+                    if (text[scan] == '\n') {
+                        best_end = scan;
+                        break;
+                    }
+                    const step = atlas_mod.decodeOneUtf8(text[scan..]);
+                    const next_scan = scan + step.len;
+                    run_w += self.atlas.measureCodepointStep(prev_cp, step.cp, eff_style);
+                    if (run_w > max_w and next_scan > pos + step.len) {
+                        best_end = if (last_word_end > pos) last_word_end else scan;
+                        break;
+                    }
+                    best_end = next_scan;
+                    if (text[scan] == ' ') last_word_end = scan;
+                    prev_cp = step.cp;
+                    scan = next_scan;
+                }
+                const line_slice = std.mem.trimEnd(u8, text[pos..best_end], " ");
+                if (line_slice.len > 0) {
+                    try self.emitTextStyledChecked(line_slice, x, cur_y, eff_style, clip);
+                    const lw = self.atlas.measureTextStyled(line_slice, eff_style);
+                    if (lw > widest) widest = lw;
+                }
+                pos = best_end;
+                if (pos < text.len and text[pos] == '\n') {
+                    pos += 1;
+                } else if (pos < text.len and text[pos] == ' ') {
+                    while (pos < text.len and text[pos] == ' ') pos += 1;
+                    if (pos < text.len and text[pos] == '\n') pos += 1;
+                }
+                cur_y += line_h;
+                line_idx += 1;
             }
-            cur_y += line_h;
-            line_idx += 1;
+            return .{ widest, cur_y - y };
         }
-        return .{ widest, cur_y - y };
-    }
 
-    /// Emits a `Kind.image` textured quad with aspect-correct `fit` (`.stretch`, `.cover`, `.contain`),
-    /// rounded-corner SDF clipping (`corner_radius`), tint color, and optional border ring.
-    pub fn imageQuad(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        entry: *const image_atlas_mod.ImageEntry,
-        fit: image_atlas_mod.ImageFit,
-        corner_radius: f32,
-        tint: theme.Color,
-        border_color: theme.Color,
-        border_width: f32,
-        node_id: u32,
-    ) !void {
-        const fitted = image_atlas_mod.computeFittedImageQuad(.{ x, y, w, h }, entry, fit);
-        if (fitted.rect[2] <= 0.0 or fitted.rect[3] <= 0.0) return;
-        try self.push(fitted.toInstance(corner_radius, tint, border_color, border_width, self.currentClip(), node_id, self.len));
-    }
-
-    /// Emits an outer keyboard-navigation focus ring around `(x, y, w, h)`.
-    pub fn focusRing(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32, color: theme.Color) !void {
-        try self.push(.{
-            .rect = .{ x - 2.0, y - 2.0, w + 4.0, h + 4.0 },
-            .radii = .{ radius + 2.0, radius + 2.0, radius + 2.0, radius + 2.0 },
-            .fill_rgba = .{ 0.0, 0.0, 0.0, 0.0 },
-            .border_rgba = .{ color[0], color[1], color[2], 0.85 },
-            .border_width = 2.0,
-        });
-    }
-
-    /// Emits a simple rounded rectangle with fill, optional border, and corner radius.
-    pub fn rect(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        fill: theme.Color,
-        border: theme.Color,
-        border_w: f32,
-        radius: f32,
-    ) !void {
-        try self.rectId(x, y, w, h, fill, border, border_w, radius, 0);
-    }
-
-    /// Emits a rounded rectangle tagged with `node_id` for `hit_test.hitTestInstances` picking.
-    pub fn rectId(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        fill: theme.Color,
-        border: theme.Color,
-        border_w: f32,
-        radius: f32,
-        node_id: u32,
-    ) !void {
-        try self.push(.{
-            .rect = .{ x, y, w, h },
-            .radii = .{ radius, radius, radius, radius },
-            .fill_rgba = fill,
-            .border_rgba = border,
-            .border_width = border_w,
-            .node_id = node_id,
-        });
-    }
-
-    /// Emits an interactive button with pointer cursor registration, hit-test `node_id`,
-    /// rounded background/border, and centered label text with ellipsis overflow.
-    pub fn button(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        label: []const u8,
-        px_height: u16,
-        fill: theme.Color,
-        border: theme.Color,
-        text_color: theme.Color,
-        radius: f32,
-        node_id: u32,
-    ) !void {
-        try self.rectId(x, y, w, h, fill, border, if (border[3] > 0.01) 1.0 else 0.0, radius, node_id);
-        self.registerCursor(x, y, w, h, .pointer);
-        if (label.len > 0 and w > 8.0 and h >= @as(f32, @floatFromInt(px_height))) {
-            const pad_x: f32 = 8.0;
-            const avail_w = @max(0.0, w - pad_x * 2.0);
-            const tw = self.atlas.measureWidthWeighted(label, px_height, .regular);
-            const tx = if (tw < avail_w) x + (w - tw) * 0.5 else x + pad_x;
-            const ty = y + (h - @as(f32, @floatFromInt(px_height))) * 0.5;
-            try self.textBox(tx, ty, avail_w, @floatFromInt(px_height), label, px_height, text_color, .ellipsis, 0.0);
+        /// Emits a `Kind.image` textured quad with aspect-correct `fit` (`.stretch`, `.cover`, `.contain`),
+        /// rounded-corner SDF clipping (`corner_radius`), tint color, and optional border ring.
+        pub fn imageQuad(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            entry: *const image_atlas_mod.ImageEntry,
+            fit: image_atlas_mod.ImageFit,
+            corner_radius: f32,
+            tint: theme.Color,
+            border_color: theme.Color,
+            border_width: f32,
+            node_id: u32,
+        ) !void {
+            const fitted = image_atlas_mod.computeFittedImageQuad(.{ x, y, w, h }, entry, fit);
+            if (fitted.rect[2] <= 0.0 or fitted.rect[3] <= 0.0) return;
+            try self.push(fitted.toInstance(corner_radius, tint, border_color, border_width, self.currentClip(), node_id, self.len));
         }
-    }
 
-    pub fn card(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, radius: f32, glass: bool) !void {
-        try self.push(.{
-            .rect = .{ x, y, w, h },
-            .radii = .{ radius, radius, radius, radius },
-            .fill_rgba = if (glass) .{ self.tokens.surface[0], self.tokens.surface[1], self.tokens.surface[2], 0.58 } else self.tokens.surface,
-            .border_rgba = self.tokens.border,
-            .shadow_rgba = self.tokens.shadow,
-            .border_width = 1.2,
-            .shadow_blur = if (glass) 12.0 else 8.0,
-            .shadow_offset_y = if (glass) 0.0 else 3.0,
-            .kind = @backingInt(if (glass) instance.Kind.backdrop_blur else instance.Kind.rect),
-            .flags = if (glass) instance.Instance.FLAG_SPECULAR_RIM else 0,
-        });
-    }
-
-    /// Hard-offset flat shadow card for bold graphic / zine layouts.
-    pub fn hardShadowCard(
-        self: *DrawBuilder,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radius: f32,
-        fill: theme.Color,
-        border: theme.Color,
-        shadow: theme.Color,
-        ox: f32,
-        oy: f32,
-        border_w: f32,
-    ) !void {
-        try self.push(.{
-            .rect = .{ x + ox, y + oy, w, h },
-            .radii = .{ radius, radius, radius, radius },
-            .fill_rgba = shadow,
-        });
-        try self.push(.{
-            .rect = .{ x, y, w, h },
-            .radii = .{ radius, radius, radius, radius },
-            .fill_rgba = fill,
-            .border_rgba = border,
-            .border_width = border_w,
-        });
-    }
-
-    pub fn badge(self: *DrawBuilder, x: f32, y: f32, label: []const u8, accent: theme.Color) !void {
-        const tw = atlas_mod.GlyphAtlas.measureWidth(label, 12);
-        const w = tw + 20.0;
-        try self.push(.{
-            .rect = .{ x, y, w, 24.0 },
-            .radii = .{ 12, 12, 12, 12 },
-            .fill_rgba = .{ accent[0], accent[1], accent[2], 0.18 },
-            .border_rgba = .{ accent[0], accent[1], accent[2], 0.75 },
-            .border_width = 1.0,
-        });
-        try self.textBox(x + 10.0, y + 6.0, tw + 2.0, 14.0, label, 12, accent, .visible, 0.0);
-    }
-
-    pub fn toggleSwitch(self: *DrawBuilder, x: f32, y: f32, progress: f32, active_color: theme.Color) !void {
-        const v = std.math.clamp(progress, 0.0, 1.0);
-        const off = self.tokens.control_off;
-        const track_col: theme.Color = .{
-            off[0] + (active_color[0] - off[0]) * v,
-            off[1] + (active_color[1] - off[1]) * v,
-            off[2] + (active_color[2] - off[2]) * v,
-            1.0,
-        };
-        self.registerCursor(x, y, 48.0, 26.0, .pointer);
-        try self.push(.{
-            .rect = .{ x, y, 48.0, 26.0 },
-            .radii = .{ 13, 13, 13, 13 },
-            .fill_rgba = track_col,
-            .border_rgba = self.tokens.border,
-            .border_width = 1.0,
-        });
-        try self.push(.{
-            .rect = .{ x + 3.0 + progress * 22.0, y + 3.0, 20.0, 20.0 },
-            .radii = .{ 10, 10, 10, 10 },
-            .fill_rgba = self.tokens.knob,
-            .shadow_rgba = self.tokens.shadow,
-            .shadow_blur = 4.0,
-            .shadow_offset_y = 1.5,
-        });
-    }
-
-    pub fn progressBar(self: *DrawBuilder, x: f32, y: f32, w: f32, h: f32, ratio: f32, c0: theme.Color, c1: theme.Color) !void {
-        const r = h * 0.5;
-        const clamped = std.math.clamp(ratio, 0.0, 1.0);
-        try self.push(.{
-            .rect = .{ x, y, w, h },
-            .radii = .{ r, r, r, r },
-            .fill_rgba = self.tokens.surface_elevated,
-        });
-        const fill_w = w * clamped;
-        if (fill_w > 0.5) {
+        /// Emits an outer keyboard-navigation focus ring around `(x, y, w, h)`.
+        pub fn focusRing(self: *Self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: theme.Color) !void {
             try self.push(.{
-                .rect = .{ x, y, fill_w, h },
-                .radii = .{ r, r, r, r },
-                .fill_rgba = c0,
-                .border_rgba = c1,
-                .flags = instance.Instance.FLAG_GRADIENT,
+                .rect = .{ x - 2.0, y - 2.0, w + 4.0, h + 4.0 },
+                .radii = .{ radius + 2.0, radius + 2.0, radius + 2.0, radius + 2.0 },
+                .fill_rgba = .{ 0.0, 0.0, 0.0, 0.0 },
+                .border_rgba = .{ color[0], color[1], color[2], 0.85 },
+                .border_width = 2.0,
             });
         }
-    }
 
-    pub fn radialGauge(self: *DrawBuilder, cx: f32, cy: f32, radius: f32, thickness: f32, ratio: f32, color: theme.Color) !void {
-        const clamped = std.math.clamp(ratio, 0.0, 1.0);
-        try self.push(.{
-            .rect = .{ cx, cy, radius, thickness },
-            .radii = .{ 0.0, std.math.pi * 2.0, 0.0, 0.0 },
-            .fill_rgba = .{ 1.0, 1.0, 1.0, 0.10 },
-            .kind = @backingInt(instance.Kind.arc),
-        });
-        if (clamped > 0.001) {
+        /// Emits a simple rounded rectangle with fill, optional border, and corner radius.
+        pub fn rect(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            fill: theme.Color,
+            border: theme.Color,
+            border_w: f32,
+            radius: f32,
+        ) !void {
+            try self.rectId(x, y, w, h, fill, border, border_w, radius, 0);
+        }
+
+        /// Emits a rounded rectangle tagged with `node_id` for `hit_test.hitTestInstances` picking.
+        pub fn rectId(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            fill: theme.Color,
+            border: theme.Color,
+            border_w: f32,
+            radius: f32,
+            node_id: u32,
+        ) !void {
+            try self.push(.{
+                .rect = .{ x, y, w, h },
+                .radii = .{ radius, radius, radius, radius },
+                .fill_rgba = fill,
+                .border_rgba = border,
+                .border_width = border_w,
+                .node_id = node_id,
+            });
+        }
+
+        /// Emits an interactive button with pointer cursor registration, hit-test `node_id`,
+        /// rounded background/border, and centered label text with ellipsis overflow.
+        pub fn button(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            label: []const u8,
+            px_height: u16,
+            fill: theme.Color,
+            border: theme.Color,
+            text_color: theme.Color,
+            radius: f32,
+            node_id: u32,
+        ) !void {
+            try self.rectId(x, y, w, h, fill, border, if (border[3] > 0.01) 1.0 else 0.0, radius, node_id);
+            self.registerCursor(x, y, w, h, .pointer);
+            const eff_px = atlas_mod.clampFontPxHeight(px_height);
+            if (label.len > 0 and w > 8.0 and h >= @as(f32, @floatFromInt(eff_px))) {
+                const pad_x: f32 = 8.0;
+                const avail_w = @max(0.0, w - pad_x * 2.0);
+                const tw = self.atlas.measureWidthWeighted(label, eff_px, .regular);
+                const tx = if (tw < avail_w) x + (w - tw) * 0.5 else x + pad_x;
+                const ty = y + (h - @as(f32, @floatFromInt(eff_px))) * 0.5;
+                try self.textBox(tx, ty, avail_w, @floatFromInt(eff_px), label, eff_px, text_color, .ellipsis, 0.0);
+            }
+        }
+
+        pub fn card(self: *Self, x: f32, y: f32, w: f32, h: f32, radius: f32, glass: bool) !void {
+            try self.push(.{
+                .rect = .{ x, y, w, h },
+                .radii = .{ radius, radius, radius, radius },
+                .fill_rgba = if (glass) .{ self.tokens.surface[0], self.tokens.surface[1], self.tokens.surface[2], 0.58 } else self.tokens.surface,
+                .border_rgba = self.tokens.border,
+                .shadow_rgba = self.tokens.shadow,
+                .border_width = 1.2,
+                .shadow_blur = if (glass) 12.0 else 8.0,
+                .shadow_offset_y = if (glass) 0.0 else 3.0,
+                .kind = @backingInt(if (glass) instance.Kind.backdrop_blur else instance.Kind.rect),
+                .flags = if (glass) instance.Instance.FLAG_SPECULAR_RIM else 0,
+            });
+        }
+
+        /// Hard-offset flat shadow card for bold graphic / zine layouts.
+        pub fn hardShadowCard(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            radius: f32,
+            fill: theme.Color,
+            border: theme.Color,
+            shadow: theme.Color,
+            ox: f32,
+            oy: f32,
+            border_w: f32,
+        ) !void {
+            try self.push(.{
+                .rect = .{ x + ox, y + oy, w, h },
+                .radii = .{ radius, radius, radius, radius },
+                .fill_rgba = shadow,
+            });
+            try self.push(.{
+                .rect = .{ x, y, w, h },
+                .radii = .{ radius, radius, radius, radius },
+                .fill_rgba = fill,
+                .border_rgba = border,
+                .border_width = border_w,
+            });
+        }
+
+        pub fn badge(self: *Self, x: f32, y: f32, label: []const u8, accent: theme.Color) !void {
+            const tw = atlas_mod.GlyphAtlas.measureWidth(label, 12);
+            const w = tw + 20.0;
+            try self.push(.{
+                .rect = .{ x, y, w, 24.0 },
+                .radii = .{ 12, 12, 12, 12 },
+                .fill_rgba = .{ accent[0], accent[1], accent[2], 0.18 },
+                .border_rgba = .{ accent[0], accent[1], accent[2], 0.75 },
+                .border_width = 1.0,
+            });
+            try self.textBox(x + 10.0, y + 6.0, tw + 2.0, 14.0, label, 12, accent, .visible, 0.0);
+        }
+
+        pub fn toggleSwitch(self: *Self, x: f32, y: f32, progress: f32, active_color: theme.Color) !void {
+            const v = std.math.clamp(progress, 0.0, 1.0);
+            const off = self.tokens.control_off;
+            const track_col: theme.Color = .{
+                off[0] + (active_color[0] - off[0]) * v,
+                off[1] + (active_color[1] - off[1]) * v,
+                off[2] + (active_color[2] - off[2]) * v,
+                1.0,
+            };
+            self.registerCursor(x, y, 48.0, 26.0, .pointer);
+            try self.push(.{
+                .rect = .{ x, y, 48.0, 26.0 },
+                .radii = .{ 13, 13, 13, 13 },
+                .fill_rgba = track_col,
+                .border_rgba = self.tokens.border,
+                .border_width = 1.0,
+            });
+            try self.push(.{
+                .rect = .{ x + 3.0 + progress * 22.0, y + 3.0, 20.0, 20.0 },
+                .radii = .{ 10, 10, 10, 10 },
+                .fill_rgba = self.tokens.knob,
+                .shadow_rgba = self.tokens.shadow,
+                .shadow_blur = 4.0,
+                .shadow_offset_y = 1.5,
+            });
+        }
+
+        pub fn progressBar(self: *Self, x: f32, y: f32, w: f32, h: f32, ratio: f32, c0: theme.Color, c1: theme.Color) !void {
+            const r = h * 0.5;
+            const clamped = std.math.clamp(ratio, 0.0, 1.0);
+            try self.push(.{
+                .rect = .{ x, y, w, h },
+                .radii = .{ r, r, r, r },
+                .fill_rgba = self.tokens.surface_elevated,
+            });
+            const fill_w = w * clamped;
+            if (fill_w > 0.5) {
+                try self.push(.{
+                    .rect = .{ x, y, fill_w, h },
+                    .radii = .{ r, r, r, r },
+                    .fill_rgba = c0,
+                    .border_rgba = c1,
+                    .flags = instance.Instance.FLAG_GRADIENT,
+                });
+            }
+        }
+
+        pub fn radialGauge(self: *Self, cx: f32, cy: f32, radius: f32, thickness: f32, ratio: f32, color: theme.Color) !void {
+            const clamped = std.math.clamp(ratio, 0.0, 1.0);
             try self.push(.{
                 .rect = .{ cx, cy, radius, thickness },
-                .radii = .{ -std.math.pi * 0.5, clamped * std.math.pi * 2.0, 6.0, 0.0 },
-                .fill_rgba = color,
-                .shadow_rgba = .{ color[0], color[1], color[2], 0.45 },
+                .radii = .{ 0.0, std.math.pi * 2.0, 0.0, 0.0 },
+                .fill_rgba = .{ 1.0, 1.0, 1.0, 0.10 },
                 .kind = @backingInt(instance.Kind.arc),
             });
+            if (clamped > 0.001) {
+                try self.push(.{
+                    .rect = .{ cx, cy, radius, thickness },
+                    .radii = .{ -std.math.pi * 0.5, clamped * std.math.pi * 2.0, 6.0, 0.0 },
+                    .fill_rgba = color,
+                    .shadow_rgba = .{ color[0], color[1], color[2], 0.45 },
+                    .kind = @backingInt(instance.Kind.arc),
+                });
+            }
         }
-    }
-};
+    };
+}
+
+pub const DrawBuilder = DrawBuilderFor(*atlas_mod.GlyphAtlas);
+pub const HeadlessDrawBuilder = DrawBuilderFor(atlas_mod.MetricGlyphAtlas);
+
+/// Exact compile-time byte footprint of `HeadlessDrawBuilder`.
+pub const HEADLESS_DRAW_BUILDER_BYTES: usize = @sizeOf(HeadlessDrawBuilder);
+comptime {
+    if (HEADLESS_DRAW_BUILDER_BYTES >= 16 * 1024) @compileError("HeadlessDrawBuilder exceeded 16 KiB stack budget");
+}
 
 /// Exact compile-time byte footprint of `DrawBuilder`.
 pub const DRAW_BUILDER_BYTES: usize = @sizeOf(DrawBuilder);
@@ -1158,7 +1031,7 @@ test "kit.hitTest and DrawBuilder.hitTest resolve rectId items with clip and mod
     try std.testing.expectEqual(@as(?u32, null), ui.hitTest(std.math.nan(f32), 25));
 }
 
-test "kit DrawBuilder.initHeadless matches DrawBuilder.init geometry with zero GlyphAtlas allocation" {
+test "kit HeadlessDrawBuilder matches DrawBuilder geometry and preserves DrawBuilder.atlas *GlyphAtlas compatibility" {
     const gpa = std.testing.allocator;
     const ga = try gpa.create(atlas_mod.GlyphAtlas);
     defer gpa.destroy(ga);
@@ -1168,15 +1041,24 @@ test "kit DrawBuilder.initHeadless matches DrawBuilder.init geometry with zero G
     var full_buf: [256]instance.Instance = @splat(.{});
     var headless_buf: [256]instance.Instance = @splat(.{});
 
-    var full_ui = DrawBuilder.init(&full_buf, dark, ga);
-    var headless_ui = DrawBuilder.initHeadless(&headless_buf, dark);
-    try std.testing.expect(full_ui.fullAtlas() != null);
-    try std.testing.expect(headless_ui.fullAtlas() == null);
+    // Source compatibility: direct struct initialization and direct *GlyphAtlas field access.
+    var full_ui: DrawBuilder = .{
+        .buf = &full_buf,
+        .tokens = dark,
+        .atlas = ga,
+    };
+    const full_atlas_ptr: *atlas_mod.GlyphAtlas = full_ui.atlas;
+    try std.testing.expect(!full_atlas_ptr.hasLoadedFace(.regular));
+    full_ui.atlas.kerning_enabled = true;
+
+    var headless_ui: HeadlessDrawBuilder = DrawBuilder.initHeadless(&headless_buf, dark);
     try std.testing.expectEqual(@sizeOf(DrawBuilder), DRAW_BUILDER_BYTES);
+    try std.testing.expectEqual(@sizeOf(HeadlessDrawBuilder), HEADLESS_DRAW_BUILDER_BYTES);
     try std.testing.expect(DRAW_BUILDER_BYTES < 16 * 1024);
+    try std.testing.expect(HEADLESS_DRAW_BUILDER_BYTES < 16 * 1024);
 
     const buildScene = struct {
-        fn run(ui: *DrawBuilder, tokens: *const theme.ThemeTokens) !void {
+        fn run(ui: anytype, tokens: *const theme.ThemeTokens) !void {
             ui.beginVStack(12, 12, 360, 260, 10, 8);
             const s0 = ui.nextSlot(0, 40);
             try ui.card(s0[0], s0[1], s0[2], s0[3], 8.0, false);
@@ -1211,5 +1093,19 @@ test "kit DrawBuilder.initHeadless matches DrawBuilder.init geometry with zero G
         try std.testing.expectEqual(fi.flags, hi.flags);
         try std.testing.expectEqual(fi.node_id, hi.node_id);
         try std.testing.expectEqual(fi.z_order, hi.z_order);
+    }
+
+    // Out-of-range font heights (0 and 2000) and huge/non-finite box heights must clamp safely.
+    var zero_buf: [64]instance.Instance = @splat(.{});
+    var zero_ui = HeadlessDrawBuilder.init(&zero_buf, dark);
+    try zero_ui.emitTextStyled("Hi", 4.0, 6.0, .{ .px_height = 0, .color = dark.text_primary }, null);
+    try zero_ui.emitTextStyled("Hi", 4.0, 20.0, .{ .px_height = 2000, .color = dark.text_primary }, null);
+    try zero_ui.textBox(0.0, 0.0, 200.0, 1e9, "Fit", 0, dark.text_primary, .fit, 0.0);
+    try zero_ui.textBox(0.0, 0.0, 200.0, std.math.inf(f32), "Inf", 2000, dark.text_primary, .fit, 0.0);
+    _ = try zero_ui.paragraph(0.0, 0.0, 200.0, 80.0, "Zero px paragraph", .{ .px_height = 0, .color = dark.text_primary }, 2);
+    try zero_ui.button(0.0, 0.0, 120.0, 32.0, "Go", 0, dark.accent, dark.border, dark.bg, 4.0, 99);
+    try std.testing.expect(zero_ui.len > 4);
+    for (zero_ui.slice()) |inst| {
+        for (inst.rect) |v| try std.testing.expect(std.math.isFinite(v));
     }
 }
