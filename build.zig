@@ -399,6 +399,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(refraction_postfx_demo);
 
+    const floating_dock_demo = b.addExecutable(.{
+        .name = "burin-floating-dock-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/floating_dock_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(floating_dock_demo);
+
     // Freestanding WebAssembly module for browser hosts (ReleaseFast + SIMD128).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -542,6 +555,10 @@ pub fn build(b: *std.Build) void {
     const run_refraction_postfx_demo = b.addRunArtifact(refraction_postfx_demo);
     run_refraction_postfx_demo.addPassthruArgs();
     refraction_postfx_demo_step.dependOn(&run_refraction_postfx_demo.step);
+
+    const floating_dock_demo_step = b.step("floating-dock-demo", "Run the squircle floating dock magnification, glass capsule, and tooltip verification demo");
+    const run_floating_dock_demo = b.addRunArtifact(floating_dock_demo);
+    floating_dock_demo_step.dependOn(&run_floating_dock_demo.step);
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
@@ -1148,6 +1165,8 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_audio_cockpit_demo.step);
     const run_refraction_postfx_demo_audit = b.addRunArtifact(refraction_postfx_demo);
     audit_step.dependOn(&run_refraction_postfx_demo_audit.step);
+    const run_floating_dock_demo_audit = b.addRunArtifact(floating_dock_demo);
+    audit_step.dependOn(&run_floating_dock_demo_audit.step);
     audit_step.dependOn(test_effect_ir_step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);

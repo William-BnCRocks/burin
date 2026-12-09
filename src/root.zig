@@ -54,6 +54,7 @@ pub const svg_export = @import("svg_export.zig");
 pub const cpu_raster = @import("cpu_raster.zig");
 pub const effect_ir = @import("effect_ir.zig");
 pub const materials = @import("materials.zig");
+pub const fx = @import("fx.zig");
 pub const store_studio = @import("store_studio.zig");
 pub const gpu = @import("gpu.zig");
 pub const parity = @import("parity.zig");
@@ -122,6 +123,7 @@ test {
     _ = cpu_raster;
     _ = effect_ir;
     _ = materials;
+    _ = fx;
     _ = store_studio;
     _ = gpu;
     _ = parity;
