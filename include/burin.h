@@ -234,7 +234,10 @@ uint32_t     burin_kernel_step(BurinHandle *handle, uint64_t dt_ns);
 const BurinInstance *burin_kernel_draw_list_ptr(BurinHandle *handle);
 
 /* Reverse painter's-order hit test over a BurinInstance[] slice.
- * Returns the topmost non-zero node_id at (x, y), or 0 on miss / invalid input. */
+ * Returns the topmost non-zero node_id at (x, y), or 0 on miss, modal occlusion
+ * (opaque zero-node_id rect or backdrop-blur instance), invalid BurinInstance
+ * record, instance_count exceeding UINT32_MAX or ptrdiff_t/address bounds, or
+ * invalid input. */
 uint32_t burin_hit_test_instances(
     const BurinInstance *instances_ptr,
     size_t               instance_count,

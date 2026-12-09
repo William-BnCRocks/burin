@@ -55,12 +55,18 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
             const cr = inst.clip_rect;
             if (!std.math.isFinite(cr[0]) or !std.math.isFinite(cr[1]) or !std.math.isFinite(cr[2]) or !std.math.isFinite(cr[3])) continue;
             if (cr[2] <= 0.0 or cr[3] <= 0.0) continue;
-            if (x < cr[0] or x > cr[0] + cr[2] or y < cr[1] or y > cr[1] + cr[3]) continue;
+            const clip_x1 = cr[0] + cr[2];
+            const clip_y1 = cr[1] + cr[3];
+            if (!std.math.isFinite(clip_x1) or !std.math.isFinite(clip_y1)) continue;
+            if (x < cr[0] or x > clip_x1 or y < cr[1] or y > clip_y1) continue;
         }
         const r = inst.rect;
         if (!std.math.isFinite(r[0]) or !std.math.isFinite(r[1]) or !std.math.isFinite(r[2]) or !std.math.isFinite(r[3])) continue;
         if (r[2] <= 0.0 or r[3] <= 0.0) continue;
-        if (x >= r[0] and x <= r[0] + r[2] and y >= r[1] and y <= r[1] + r[3]) {
+        const rx1 = r[0] + r[2];
+        const ry1 = r[1] + r[3];
+        if (!std.math.isFinite(rx1) or !std.math.isFinite(ry1)) continue;
+        if (x >= r[0] and x <= rx1 and y >= r[1] and y <= ry1) {
             if (inst.node_id != 0) {
                 return .{
                     .node_id = inst.node_id,
@@ -208,4 +214,20 @@ test "hitTest handles empty slices, non-finite inputs, degenerate rects, and tra
     try std.testing.expectEqual(@as(?u32, null), hitTest(&insts, 10, std.math.inf(f32)));
     try std.testing.expectEqual(@as(?u32, 10), hitTest(&insts, 25, 25));
     try std.testing.expectEqual(@as(?u32, null), hitTest(&insts, 150, 25));
+
+    // Overflowing origin + extent sums in rect or clip_rect must not register phantom hits.
+    const overflow_insts = [_]instance.Instance{
+        .{ .rect = .{ 2.0e38, 0.0, 2.0e38, 10.0 }, .fill_rgba = .{ 0.5, 0.5, 0.5, 1.0 }, .node_id = 15 },
+        .{ .rect = .{ 0.0, 2.0e38, 10.0, 2.0e38 }, .fill_rgba = .{ 0.5, 0.5, 0.5, 1.0 }, .node_id = 16 },
+        .{
+            .rect = .{ 2.0e38, 0.0, 1.0e38, 10.0 },
+            .clip_rect = .{ 2.0e38, 0.0, 2.0e38, 10.0 },
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+            .fill_rgba = .{ 0.5, 0.5, 0.5, 1.0 },
+            .node_id = 17,
+        },
+    };
+    try std.testing.expectEqual(@as(?u32, null), hitTest(&overflow_insts, 3.0e38, 5.0));
+    try std.testing.expectEqual(@as(?u32, null), hitTest(&overflow_insts, 5.0, 3.0e38));
+    try std.testing.expectEqual(@as(?u32, null), hitTest(&overflow_insts, 2.5e38, 5.0));
 }
