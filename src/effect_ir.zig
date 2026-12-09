@@ -81,7 +81,7 @@ pub const EffectOp = struct {
             return false;
         }
         if (!isValidColor(self.color)) return false;
-        if (self.kind == .sdf_superellipse and self.p0 < 0.0) return false;
+        if (self.kind == .sdf_superellipse and (self.p0 < 0.0 or self.p1 < 0.0 or self.p1 > 16.0)) return false;
         return true;
     }
 };
@@ -285,10 +285,20 @@ pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
             .nop => {},
             .sdf_superellipse => {
                 const rad = formatF32Literal(&b0, op.p0, "");
-                try writer.print(
-                    "    {{ let q = abs(local) - (half_sz - vec2<f32>({s})); let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
-                    .{ rad, rad },
-                );
+                if (op.p1 > 2.0) {
+                    const n_clamped = std.math.clamp(op.p1, 2.0, 8.0);
+                    const n_lit = formatF32Literal(&b1, n_clamped, "");
+                    const inv_n_lit = formatF32Literal(&b2, 1.0 / n_clamped, "");
+                    try writer.print(
+                        "    {{ let q = abs(local) - (half_sz - vec2<f32>({s})); let o = max(q, vec2<f32>(0.0)); let m = max(o.x, o.y); var cd = 0.0; if (m > 0.0) {{ let ux = o.x / m; let uy = o.y / m; var ax = 0.0; var ay = 0.0; if (ux > 0.0) {{ ax = pow(ux, {s}); }} if (uy > 0.0) {{ ay = pow(uy, {s}); }} cd = m * pow(ax + ay, {s}); }} let d = cd + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, n_lit, n_lit, inv_n_lit, rad },
+                    );
+                } else {
+                    try writer.print(
+                        "    {{ let q = abs(local) - (half_sz - vec2<f32>({s})); let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, rad },
+                    );
+                }
             },
             .offset_uv => try writer.print(
                 "    {{ let n = local / max(half_sz, vec2<f32>(1.0)); uv = uv + n * {s}; chroma = {s}; }}\n",
@@ -414,10 +424,20 @@ pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
             .nop => {},
             .sdf_superellipse => {
                 const rad = formatF32Literal(&b0, op.p0, "f");
-                try writer.print(
-                    "    {{ float2 q = abs(local) - (half_sz - float2({s})); float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - {s}; mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f)); }}\n",
-                    .{ rad, rad },
-                );
+                if (op.p1 > 2.0) {
+                    const n_clamped = std.math.clamp(op.p1, 2.0, 8.0);
+                    const n_lit = formatF32Literal(&b1, n_clamped, "f");
+                    const inv_n_lit = formatF32Literal(&b2, 1.0 / n_clamped, "f");
+                    try writer.print(
+                        "    {{ float2 q = abs(local) - (half_sz - float2({s})); float2 o = max(q, float2(0.0f)); float m = max(o.x, o.y); float cd = 0.0f; if (m > 0.0f) {{ float ux = o.x / m; float uy = o.y / m; float ax = (ux > 0.0f) ? pow(ux, {s}) : 0.0f; float ay = (uy > 0.0f) ? pow(uy, {s}) : 0.0f; cd = m * pow(ax + ay, {s}); }} float d = cd + min(max(q.x, q.y), 0.0f) - {s}; mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f)); }}\n",
+                        .{ rad, n_lit, n_lit, inv_n_lit, rad },
+                    );
+                } else {
+                    try writer.print(
+                        "    {{ float2 q = abs(local) - (half_sz - float2({s})); float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - {s}; mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f)); }}\n",
+                        .{ rad, rad },
+                    );
+                }
             },
             .offset_uv => try writer.print(
                 "    {{ float2 n = local / max(half_sz, float2(1.0f)); uv += n * {s}; chroma = {s}; }}\n",
@@ -543,10 +563,20 @@ pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
             .nop => {},
             .sdf_superellipse => {
                 const rad = formatF32Literal(&b0, op.p0, "");
-                try writer.print(
-                    "    {{ vec2 q = abs(local) - (half_sz - vec2({s})); float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
-                    .{ rad, rad },
-                );
+                if (op.p1 > 2.0) {
+                    const n_clamped = std.math.clamp(op.p1, 2.0, 8.0);
+                    const n_lit = formatF32Literal(&b1, n_clamped, "");
+                    const inv_n_lit = formatF32Literal(&b2, 1.0 / n_clamped, "");
+                    try writer.print(
+                        "    {{ vec2 q = abs(local) - (half_sz - vec2({s})); vec2 o = max(q, vec2(0.0)); float m = max(o.x, o.y); float cd = 0.0; if (m > 0.0) {{ float ux = o.x / m; float uy = o.y / m; float ax = (ux > 0.0) ? pow(ux, {s}) : 0.0; float ay = (uy > 0.0) ? pow(uy, {s}) : 0.0; cd = m * pow(ax + ay, {s}); }} float d = cd + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, n_lit, n_lit, inv_n_lit, rad },
+                    );
+                } else {
+                    try writer.print(
+                        "    {{ vec2 q = abs(local) - (half_sz - vec2({s})); float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, rad },
+                    );
+                }
             },
             .offset_uv => try writer.print(
                 "    {{ vec2 n = local / max(half_sz, vec2(1.0)); uv += n * {s}; chroma = {s}; }}\n",
@@ -643,6 +673,25 @@ fn evalRoundedRectMask(lx: f32, ly: f32, half_w: f32, half_h: f32, rad: f32) f32
     return clampFinite(0.5 - d, 0.0, 1.0);
 }
 
+fn evalSuperellipseMask(lx: f32, ly: f32, half_w: f32, half_h: f32, rad: f32, exp_n: f32) f32 {
+    if (exp_n <= 2.0) return evalRoundedRectMask(lx, ly, half_w, half_h, rad);
+    const n = std.math.clamp(exp_n, 2.0, 8.0);
+    const qx = @abs(lx) - (half_w - rad);
+    const qy = @abs(ly) - (half_h - rad);
+    const ox = @max(qx, 0.0);
+    const oy = @max(qy, 0.0);
+    const m = @max(ox, oy);
+    const cd: f32 = if (m > 0.0) blk: {
+        const ux = ox / m;
+        const uy = oy / m;
+        const ax: f32 = if (ux > 0.0) std.math.pow(f32, ux, n) else 0.0;
+        const ay: f32 = if (uy > 0.0) std.math.pow(f32, uy, n) else 0.0;
+        break :blk m * std.math.pow(f32, ax + ay, 1.0 / n);
+    } else 0.0;
+    const d = cd + @min(@max(qx, qy), 0.0) - rad;
+    return clampFinite(0.5 - d, 0.0, 1.0);
+}
+
 fn slicesOverlap(a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
     const a_start = @intFromPtr(a.ptr);
@@ -721,7 +770,7 @@ pub fn evalRegion(
                 switch (op.kind) {
                     .nop => {},
                     .sdf_superellipse => {
-                        mask = @min(mask, evalRoundedRectMask(lx, ly, half_w, half_h, op.p0));
+                        mask = @min(mask, evalSuperellipseMask(lx, ly, half_w, half_h, op.p0, op.p1));
                     },
                     .offset_uv => {
                         uv_x += (lx / safe_half_w) * op.p0;
@@ -1303,4 +1352,44 @@ test "EffectRecipe.posterBackdrop emits valid WGSL/Metal/WebGL2 and evaluates de
     try std.testing.expect(bot_r > top_r);
     try std.testing.expectError(error.InvalidEffectRecipe, EffectRecipe.posterBackdrop(.{ 0, 0, 16, 16 }, .{ 0.1, 0.2, 0.3, 0.5 }, .{ 0, 0, 0, 1 }, null, 0.0));
     try std.testing.expectError(error.InvalidEffectRecipe, EffectRecipe.posterBackdrop(.{ 0, 0, 16, 16 }, .{ 0, 0, 0, 1 }, .{ 0.1, 0.2, 0.3, 0.0 }, null, 0.0));
+}
+
+test "sdf_superellipse with exponent > 2 produces fuller continuous-curvature corners than L2 rounded rect" {
+    var bg_pix: [48 * 48 * 4]u8 = @splat(0);
+    var out_circle: [48 * 48 * 4]u8 = @splat(0);
+    var out_squircle: [48 * 48 * 4]u8 = @splat(0);
+    const bg_fb = cpu_raster.Framebuffer.init(48, 48, &bg_pix);
+    var fb_circle = cpu_raster.Framebuffer.init(48, 48, &out_circle);
+    var fb_squircle = cpu_raster.Framebuffer.init(48, 48, &out_squircle);
+
+    var r_circle: EffectRecipe = .{ .region = .{ 0, 0, 48, 48 }, .corner_radius = 0.0 };
+    try r_circle.push(.{ .kind = .sdf_superellipse, .p0 = 16.0, .p1 = 2.0 });
+    try r_circle.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ 0.2, 0.6, 1.0, 1.0 } });
+
+    var r_squircle: EffectRecipe = .{ .region = .{ 0, 0, 48, 48 }, .corner_radius = 0.0 };
+    try r_squircle.push(.{ .kind = .sdf_superellipse, .p0 = 16.0, .p1 = 5.0 });
+    try r_squircle.push(.{ .kind = .mix, .p0 = 1.0, .color = .{ 0.2, 0.6, 1.0, 1.0 } });
+
+    evalCpu(&r_circle, &bg_fb, &fb_circle);
+    evalCpu(&r_squircle, &bg_fb, &fb_squircle);
+
+    // At 45-degree corner pixel (4, 4), L2 circle (r=16) is outside (d ~ 0.97) while L5 squircle is inside.
+    const diag_off: usize = (4 * 48 + 4) * 4;
+    try std.testing.expect(out_squircle[diag_off + 3] > out_circle[diag_off + 3]);
+    // Extreme corner (0, 0) remains clipped to transparent for both.
+    try std.testing.expectEqual(@as(u8, 0), out_squircle[3]);
+
+    // All three shader emitters must emit the Lp superellipse pow() math for p1 > 2.0.
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try emitWgsl(&r_squircle, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "pow(ax + ay,") != null);
+
+    w = std.Io.Writer.fixed(&buf);
+    try emitMetal(&r_squircle, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "pow(ax + ay,") != null);
+
+    w = std.Io.Writer.fixed(&buf);
+    try emitWebGl2(&r_squircle, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "pow(ax + ay,") != null);
 }
