@@ -43,7 +43,8 @@ pub fn hitTestPoint(snapshot: *const a11y.A11ySnapshot, x: f32, y: f32) ?HitResu
 /// Respects `FLAG_CLIP_ENABLED` scissor rectangles and blocks click-through behind
 /// opaque non-interactive modal rects (`node_id == 0`, `fill_rgba[3] >= 0.99`).
 pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?InstanceHitResult {
-    assert(std.math.isFinite(x) and std.math.isFinite(y));
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return null;
+    if (instances.len > std.math.maxInt(u32)) return null;
     var i: usize = instances.len;
     while (i > 0) {
         i -= 1;
@@ -52,9 +53,13 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
         if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow and k != .image) continue;
         if (inst.clipEnabled()) {
             const cr = inst.clip_rect;
+            if (!std.math.isFinite(cr[0]) or !std.math.isFinite(cr[1]) or !std.math.isFinite(cr[2]) or !std.math.isFinite(cr[3])) continue;
+            if (cr[2] <= 0.0 or cr[3] <= 0.0) continue;
             if (x < cr[0] or x > cr[0] + cr[2] or y < cr[1] or y > cr[1] + cr[3]) continue;
         }
         const r = inst.rect;
+        if (!std.math.isFinite(r[0]) or !std.math.isFinite(r[1]) or !std.math.isFinite(r[2]) or !std.math.isFinite(r[3])) continue;
+        if (r[2] <= 0.0 or r[3] <= 0.0) continue;
         if (x >= r[0] and x <= r[0] + r[2] and y >= r[1] and y <= r[1] + r[3]) {
             if (inst.node_id != 0) {
                 return .{
@@ -64,7 +69,7 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
                     .rect = r,
                 };
             }
-            if ((k == .rect or k == .backdrop_blur) and inst.fill_rgba[3] >= 0.99) {
+            if ((k == .rect or k == .backdrop_blur) and std.math.isFinite(inst.fill_rgba[3]) and inst.fill_rgba[3] >= 0.99) {
                 return null;
             }
         }
@@ -72,10 +77,16 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
     return null;
 }
 
-/// Convenience helper returning only the topmost hit `node_id` (widget ID) at `(x, y)`.
-pub fn hitTestWidgetId(instances: []const instance.Instance, x: f32, y: f32) ?u32 {
+/// Zero-allocation hit test returning the topmost hit `node_id` (such as a `DrawBuilder.rectId`)
+/// at `(x, y)` in reverse painter's order, respecting clips and opaque modal occluders.
+pub fn hitTest(instances: []const instance.Instance, x: f32, y: f32) ?u32 {
     const res = hitTestInstances(instances, x, y) orelse return null;
     return res.node_id;
+}
+
+/// Convenience alias for `hitTest`, returning the topmost hit `node_id` at `(x, y)`.
+pub fn hitTestWidgetId(instances: []const instance.Instance, x: f32, y: f32) ?u32 {
+    return hitTest(instances, x, y);
 }
 
 /// Deterministic keyboard focus manager supporting Tab / Shift+Tab cycling
@@ -172,4 +183,29 @@ test "hit test picks topmost node, respects Instance clip and opaque modal occlu
     try std.testing.expectEqual(@as(?u32, 202), hitTestWidgetId(&insts, 130, 30));
     // Clipped right half of 202 falls through to opaque modal (node_id=0), blocking click-through to 101.
     try std.testing.expectEqual(@as(?u32, null), hitTestWidgetId(&insts, 170, 30));
+}
+
+test "hitTest handles empty slices, non-finite inputs, degenerate rects, and translucent overlays" {
+    const empty = [_]instance.Instance{};
+    try std.testing.expectEqual(@as(?u32, null), hitTest(&empty, 10, 10));
+
+    const insts = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 100, 50 }, .fill_rgba = .{ 0.2, 0.3, 0.4, 1.0 }, .node_id = 10 },
+        .{ .rect = .{ 0, 0, 0, 50 }, .fill_rgba = .{ 0.5, 0.5, 0.5, 1.0 }, .node_id = 11 },
+        .{ .rect = .{ 0, 0, -10, 50 }, .fill_rgba = .{ 0.5, 0.5, 0.5, 1.0 }, .node_id = 12 },
+        .{ .rect = .{ std.math.nan(f32), 0, 50, 50 }, .fill_rgba = .{ 0.5, 0.5, 0.5, 1.0 }, .node_id = 13 },
+        .{
+            .rect = .{ 0, 0, 100, 50 },
+            .clip_rect = .{ 0, 0, 0, 50 },
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+            .fill_rgba = .{ 0.6, 0.6, 0.6, 1.0 },
+            .node_id = 14,
+        },
+        .{ .rect = .{ 0, 0, 100, 50 }, .fill_rgba = .{ 0.0, 0.0, 0.0, 0.5 }, .node_id = 0 },
+    };
+
+    try std.testing.expectEqual(@as(?u32, null), hitTest(&insts, std.math.nan(f32), 10));
+    try std.testing.expectEqual(@as(?u32, null), hitTest(&insts, 10, std.math.inf(f32)));
+    try std.testing.expectEqual(@as(?u32, 10), hitTest(&insts, 25, 25));
+    try std.testing.expectEqual(@as(?u32, null), hitTest(&insts, 150, 25));
 }
