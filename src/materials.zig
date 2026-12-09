@@ -118,10 +118,20 @@ fn emitWgslFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8, 
             .nop => {},
             .sdf_superellipse => {
                 const rad = formatF32Literal(&b0, op.p0, "");
-                try writer.print(
-                    "    {{ let q = abs(local) - (half_sz - vec2<f32>({s})); let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
-                    .{ rad, rad },
-                );
+                if (op.p1 > 2.0) {
+                    const n_clamped = std.math.clamp(op.p1, 2.0, 8.0);
+                    const n_lit = formatF32Literal(&b1, n_clamped, "");
+                    const inv_n_lit = formatF32Literal(&b2, 1.0 / n_clamped, "");
+                    try writer.print(
+                        "    {{ let q = abs(local) - (half_sz - vec2<f32>({s})); let o = max(q, vec2<f32>(0.0)); let m = max(o.x, o.y); var cd = 0.0; if (m > 0.0) {{ let ux = o.x / m; let uy = o.y / m; var ax = 0.0; var ay = 0.0; if (ux > 0.0) {{ ax = pow(ux, {s}); }} if (uy > 0.0) {{ ay = pow(uy, {s}); }} cd = m * pow(ax + ay, {s}); }} let d = cd + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, n_lit, n_lit, inv_n_lit, rad },
+                    );
+                } else {
+                    try writer.print(
+                        "    {{ let q = abs(local) - (half_sz - vec2<f32>({s})); let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, rad },
+                    );
+                }
             },
             .offset_uv => try writer.print(
                 "    {{ let n = local / max(half_sz, vec2<f32>(1.0)); uv = uv + n * {s}; chroma = {s}; }}\n",
@@ -259,10 +269,20 @@ fn emitMetalFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8,
             .nop => {},
             .sdf_superellipse => {
                 const rad = formatF32Literal(&b0, op.p0, "f");
-                try writer.print(
-                    "    {{ float2 q = abs(local) - (half_sz - float2({s})); float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - {s}; mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f)); }}\n",
-                    .{ rad, rad },
-                );
+                if (op.p1 > 2.0) {
+                    const n_clamped = std.math.clamp(op.p1, 2.0, 8.0);
+                    const n_lit = formatF32Literal(&b1, n_clamped, "f");
+                    const inv_n_lit = formatF32Literal(&b2, 1.0 / n_clamped, "f");
+                    try writer.print(
+                        "    {{ float2 q = abs(local) - (half_sz - float2({s})); float2 o = max(q, float2(0.0f)); float m = max(o.x, o.y); float cd = 0.0f; if (m > 0.0f) {{ float ux = o.x / m; float uy = o.y / m; float ax = (ux > 0.0f) ? pow(ux, {s}) : 0.0f; float ay = (uy > 0.0f) ? pow(uy, {s}) : 0.0f; cd = m * pow(ax + ay, {s}); }} float d = cd + min(max(q.x, q.y), 0.0f) - {s}; mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f)); }}\n",
+                        .{ rad, n_lit, n_lit, inv_n_lit, rad },
+                    );
+                } else {
+                    try writer.print(
+                        "    {{ float2 q = abs(local) - (half_sz - float2({s})); float d = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - {s}; mask = min(mask, clamp(0.5f - d, 0.0f, 1.0f)); }}\n",
+                        .{ rad, rad },
+                    );
+                }
             },
             .offset_uv => try writer.print(
                 "    {{ float2 n = local / max(half_sz, float2(1.0f)); uv += n * {s}; chroma = {s}; }}\n",
@@ -400,10 +420,20 @@ fn emitWebGl2Function(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8
             .nop => {},
             .sdf_superellipse => {
                 const rad = formatF32Literal(&b0, op.p0, "");
-                try writer.print(
-                    "    {{ vec2 q = abs(local) - (half_sz - vec2({s})); float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
-                    .{ rad, rad },
-                );
+                if (op.p1 > 2.0) {
+                    const n_clamped = std.math.clamp(op.p1, 2.0, 8.0);
+                    const n_lit = formatF32Literal(&b1, n_clamped, "");
+                    const inv_n_lit = formatF32Literal(&b2, 1.0 / n_clamped, "");
+                    try writer.print(
+                        "    {{ vec2 q = abs(local) - (half_sz - vec2({s})); vec2 o = max(q, vec2(0.0)); float m = max(o.x, o.y); float cd = 0.0; if (m > 0.0) {{ float ux = o.x / m; float uy = o.y / m; float ax = (ux > 0.0) ? pow(ux, {s}) : 0.0; float ay = (uy > 0.0) ? pow(uy, {s}) : 0.0; cd = m * pow(ax + ay, {s}); }} float d = cd + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, n_lit, n_lit, inv_n_lit, rad },
+                    );
+                } else {
+                    try writer.print(
+                        "    {{ vec2 q = abs(local) - (half_sz - vec2({s})); float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - {s}; mask = min(mask, clamp(0.5 - d, 0.0, 1.0)); }}\n",
+                        .{ rad, rad },
+                    );
+                }
             },
             .offset_uv => try writer.print(
                 "    {{ vec2 n = local / max(half_sz, vec2(1.0)); uv += n * {s}; chroma = {s}; }}\n",
@@ -566,6 +596,30 @@ pub const presets = struct {
             .{ .kind = .mix, .p0 = 1.0, .color = .{ 0.06, 0.09, 0.18, 1.0 } },
             .{ .kind = .gradient_stop, .color = .{ 0.16, 0.30, 0.56, 1.0 } },
             .{ .kind = .grain, .p0 = 0.025 },
+        },
+    };
+
+    /// Continuous-curvature superellipse (L5 squircle) icon tile with subtle specular rim.
+    pub const dock_squircle: MaterialSpec = .{
+        .name = "dock_squircle",
+        .default_corner_radius = 0.0,
+        .ops = &.{
+            .{ .kind = .sdf_superellipse, .p0 = 14.0, .p1 = 5.0 },
+            .{ .kind = .mix, .p0 = 1.0, .color = .{ 0.16, 0.48, 0.92, 1.0 } },
+            .{ .kind = .rim_specular, .p0 = 0.24, .color = .{ 1.0, 1.0, 1.0, 1.0 } },
+        },
+    };
+
+    /// Specular refractive glass capsule using a continuous-curvature L4 superellipse mask.
+    pub const dock_glass: MaterialSpec = .{
+        .name = "dock_glass",
+        .default_corner_radius = 0.0,
+        .ops = &.{
+            .{ .kind = .sdf_superellipse, .p0 = 20.0, .p1 = 4.0 },
+            .{ .kind = .offset_uv, .p0 = 3.0, .p1 = 1.2 },
+            .{ .kind = .box_blur, .p0 = 2.0 },
+            .{ .kind = .mix, .p0 = 0.20, .color = .{ 0.86, 0.93, 1.0, 0.20 } },
+            .{ .kind = .rim_specular, .p0 = 0.32, .color = .{ 1.0, 1.0, 1.0, 1.0 } },
         },
     };
 };
@@ -990,4 +1044,50 @@ test "Backdrop MaterialPack (rect + squircle + glass) emits backdrop helpers and
     try std.testing.expectEqual(@as(usize, 72 * 44), rep_glass.checked_pixels);
     try std.testing.expectEqual(@as(u8, 0), rep_glass.max_channel_diff);
     try std.testing.expect(!std.mem.eql(u8, bg_pix, out_a));
+}
+
+test "Dock MaterialPack (dock_squircle + dock_glass) emits L^n superellipse shaders with 0-diff CPU parity" {
+    const gpa = std.testing.allocator;
+    const DockPack = MaterialPack(&.{
+        presets.dock_squircle,
+        presets.dock_glass,
+    });
+
+    try std.testing.expect(DockPack.uses_backdrop);
+    try std.testing.expect(DockPack.uses_blur);
+
+    var buf: [16384]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try DockPack.emitWgsl(&w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "pow(ax + ay,") != null);
+
+    w = std.Io.Writer.fixed(&buf);
+    try DockPack.emitMetal(&w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "pow(ax + ay,") != null);
+
+    w = std.Io.Writer.fixed(&buf);
+    try DockPack.emitWebGl2(&w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "pow(ax + ay,") != null);
+
+    const w_px: u32 = 80;
+    const h_px: u32 = 64;
+    const bg_pix = try gpa.alloc(u8, w_px * h_px * 4);
+    defer gpa.free(bg_pix);
+    const out_a = try gpa.alloc(u8, w_px * h_px * 4);
+    defer gpa.free(out_a);
+    const out_b = try gpa.alloc(u8, w_px * h_px * 4);
+    defer gpa.free(out_b);
+    @memset(bg_pix, 40);
+
+    const bg_fb: cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = bg_pix };
+    var fb_a: cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = out_a };
+    var fb_b: cpu_raster.Framebuffer = .{ .width = w_px, .height = h_px, .pixels = out_b };
+
+    const rep_sq = try DockPack.verifyParity(DockPack.idOf("dock_squircle"), .{ 16, 8, 48, 48 }, null, &bg_fb, &fb_a, &fb_b);
+    try std.testing.expect(rep_sq.ok());
+    try std.testing.expectEqual(@as(u8, 0), rep_sq.max_channel_diff);
+
+    const rep_gl = try DockPack.verifyParity(DockPack.idOf("dock_glass"), .{ 4, 8, 72, 48 }, null, &bg_fb, &fb_a, &fb_b);
+    try std.testing.expect(rep_gl.ok());
+    try std.testing.expectEqual(@as(u8, 0), rep_gl.max_channel_diff);
 }
