@@ -45,24 +45,27 @@ fn fillGrid(
     const visible_cap = cols * rows;
     const cols_f: f32 = @floatFromInt(cols);
     const rows_f: f32 = @floatFromInt(rows);
-    const total_gap_x = if (cols > 1) @as(f32, @floatFromInt(cols - 1)) * gap else 0.0;
-    const total_gap_y = if (rows > 1) @as(f32, @floatFromInt(rows - 1)) * gap else 0.0;
-    const cell_w = @max(2.0, (stage_w - total_gap_x) / cols_f);
-    const cell_h = @max(2.0, (stage_h - total_gap_y) / rows_f);
+    const eff_gap_x = if (cols > 1) @min(gap, (stage_w * 0.5) / @as(f32, @floatFromInt(cols - 1))) else 0.0;
+    const eff_gap_y = if (rows > 1) @min(gap, (stage_h * 0.5) / @as(f32, @floatFromInt(rows - 1))) else 0.0;
+    const total_gap_x = if (cols > 1) @as(f32, @floatFromInt(cols - 1)) * eff_gap_x else 0.0;
+    const total_gap_y = if (rows > 1) @as(f32, @floatFromInt(rows - 1)) * eff_gap_y else 0.0;
+    const cell_w = (stage_w - total_gap_x) / cols_f;
+    const cell_h = (stage_h - total_gap_y) / rows_f;
     const cx = stage_x + stage_w * 0.5;
     const cy = stage_y + stage_h * 0.5;
+    const hidden_sz = @min(12.0, @min(stage_w, stage_h));
 
     var i: usize = 0;
     while (i < count) : (i += 1) {
         if (i < visible_cap) {
             const c = i % cols;
             const r = i / cols;
-            const x = stage_x + @as(f32, @floatFromInt(c)) * (cell_w + gap);
-            const y = stage_y + @as(f32, @floatFromInt(r)) * (cell_h + gap);
+            const x = stage_x + @as(f32, @floatFromInt(c)) * (cell_w + eff_gap_x);
+            const y = stage_y + @as(f32, @floatFromInt(r)) * (cell_h + eff_gap_y);
             out_rects[i] = .{ x, y, cell_w, cell_h };
             out_alpha[i] = 1.0;
         } else {
-            out_rects[i] = .{ cx - 6.0, cy - 6.0, 12.0, 12.0 };
+            out_rects[i] = .{ cx - hidden_sz * 0.5, cy - hidden_sz * 0.5, hidden_sz, hidden_sz };
             out_alpha[i] = 0.0;
         }
     }
@@ -97,17 +100,21 @@ pub fn computePresetLayout(
         .hero_1x1 => {
             out_rects[0] = .{ stage_x, stage_y, stage_w, stage_h };
             out_alpha[0] = 1.0;
+            const hidden_sz = @min(16.0, @min(stage_w, stage_h));
             var i: usize = 1;
             while (i < tile_count) : (i += 1) {
-                out_rects[i] = .{ cx - 8.0, cy - 8.0, 16.0, 16.0 };
+                out_rects[i] = .{ cx - hidden_sz * 0.5, cy - hidden_sz * 0.5, hidden_sz, hidden_sz };
                 out_alpha[i] = 0.0;
             }
         },
         .split_3pane => {
-            const left_w = @max(4.0, (stage_w - gap) * 0.58);
-            const right_w = @max(4.0, stage_w - gap - left_w);
-            const right_x = stage_x + left_w + gap;
-            const half_h = @max(4.0, (stage_h - gap) * 0.5);
+            const gap_x = @min(gap, stage_w * 0.5);
+            const gap_y = @min(gap, stage_h * 0.5);
+            const left_w = (stage_w - gap_x) * 0.58;
+            const right_w = (stage_w - gap_x) - left_w;
+            const right_x = stage_x + left_w + gap_x;
+            const half_h = (stage_h - gap_y) * 0.5;
+            const hidden_sz = @min(12.0, @min(right_w, half_h));
 
             out_rects[0] = .{ stage_x, stage_y, left_w, stage_h };
             out_alpha[0] = 1.0;
@@ -116,12 +123,17 @@ pub fn computePresetLayout(
                 out_alpha[1] = 1.0;
             }
             if (tile_count > 2) {
-                out_rects[2] = .{ right_x, stage_y + half_h + gap, right_w, half_h };
+                out_rects[2] = .{ right_x, stage_y + half_h + gap_y, right_w, half_h };
                 out_alpha[2] = 1.0;
             }
             var i: usize = 3;
             while (i < tile_count) : (i += 1) {
-                out_rects[i] = .{ right_x + right_w * 0.5 - 6.0, stage_y + half_h + gap + half_h * 0.5 - 6.0, 12.0, 12.0 };
+                out_rects[i] = .{
+                    right_x + right_w * 0.5 - hidden_sz * 0.5,
+                    stage_y + half_h + gap_y + half_h * 0.5 - hidden_sz * 0.5,
+                    hidden_sz,
+                    hidden_sz,
+                };
                 out_alpha[i] = 0.0;
             }
         },
@@ -242,8 +254,16 @@ pub const GridMorph = struct {
     /// Advances the spring choreography by `dt_ns` nanoseconds.
     /// Returns `true` if the transition is still active.
     pub fn step(self: *GridMorph, dt_ns: u64) bool {
+        if (!self.progress.active) return false;
         _ = self.progress.step(dt_ns);
         const count = self.effectiveCount();
+        if (!self.progress.active) {
+            if (count > 0) {
+                @memcpy(self.current_rects[0..count], self.target_rects[0..count]);
+                @memcpy(self.current_alpha[0..count], self.target_alpha[0..count]);
+            }
+            return false;
+        }
         const t = std.math.clamp(self.progress.value, -0.15, 1.15);
         const alpha_t = std.math.clamp(self.progress.value, 0.0, 1.0);
 
@@ -254,8 +274,8 @@ pub const GridMorph = struct {
             self.current_rects[i] = .{
                 sr[0] + (tr[0] - sr[0]) * t,
                 sr[1] + (tr[1] - sr[1]) * t,
-                @max(1.0, sr[2] + (tr[2] - sr[2]) * t),
-                @max(1.0, sr[3] + (tr[3] - sr[3]) * t),
+                @max(0.01, sr[2] + (tr[2] - sr[2]) * t),
+                @max(0.01, sr[3] + (tr[3] - sr[3]) * t),
             };
             self.current_alpha[i] = std.math.clamp(
                 self.start_alpha[i] + (self.target_alpha[i] - self.start_alpha[i]) * alpha_t,
@@ -263,7 +283,7 @@ pub const GridMorph = struct {
                 1.0,
             );
         }
-        return self.progress.active;
+        return true;
     }
 
     pub fn isSettled(self: *const GridMorph) bool {
@@ -456,4 +476,30 @@ test "GridMorph transitions smoothly across presets and emits camera-transformed
     const written = morph.emitInstances(cam, 480.0, 320.0, &.{}, std.math.maxInt(u32), &inst_buf);
     try std.testing.expectEqual(@as(usize, 25), written);
     try std.testing.expectEqual(std.math.maxInt(u32), inst_buf[0].z_order);
+}
+
+test "small 16x16 viewport keeps all presets in bounds and step does not mutate settled pinpoint_collapse" {
+    var rects_buf: [25][4]f32 = undefined;
+    var alpha_buf: [25]f32 = undefined;
+    const presets = [_]LayoutPreset{
+        .hero_1x1,
+        .split_3pane,
+        .grid_3x2,
+        .grid_5x5,
+        .chromatic_mosaic,
+        .pinpoint_collapse,
+    };
+    for (presets) |preset| {
+        try computePresetLayout(preset, 25, 16.0, 16.0, 4.0, 8.0, &rects_buf, &alpha_buf);
+        for (rects_buf) |r| {
+            try std.testing.expect(r[2] > 0.0 and r[3] > 0.0);
+            try std.testing.expect(r[0] >= 3.99 and r[0] + r[2] <= 12.01);
+            try std.testing.expect(r[1] >= 3.99 and r[1] + r[3] <= 12.01);
+        }
+    }
+
+    var morph = try GridMorph.init(4, .pinpoint_collapse, 16.0, 16.0, 4.0, 8.0);
+    const before = morph.rects()[0];
+    try std.testing.expect(!morph.step(0));
+    try std.testing.expectEqual(before, morph.rects()[0]);
 }

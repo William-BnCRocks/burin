@@ -140,29 +140,45 @@ fn runChoreography(alloc: std.mem.Allocator) !u64 {
 
         if (frame == 12 and !verified_motion) {
             const TileScene = struct {
-                insts: []const burin.instance.Instance,
-                pub fn renderFrame(self: *@This(), _: u32) !burin.ui_verifier.MotionFrame {
+                morph: burin.grid_morph.GridMorph,
+                buf: [TILE_COUNT]burin.instance.Instance = undefined,
+                vw: f32,
+                vh: f32,
+
+                pub fn renderFrame(self: *@This(), frame_idx: u32) !burin.ui_verifier.MotionFrame {
+                    if (frame_idx > 0) _ = self.morph.step(16_666_666);
+                    const count = self.morph.emitInstances(
+                        burin.fx.ViewportCamera.identity,
+                        self.vw,
+                        self.vh,
+                        &TILE_PALETTE,
+                        10,
+                        &self.buf,
+                    );
                     return .{
-                        .instances = self.insts,
+                        .instances = self.buf[0..count],
+                        .tracked_value = self.morph.progress.value,
                         .tracked_node_id = 1,
-                        .is_animating = true,
+                        .is_animating = !self.morph.isSettled(),
                     };
                 }
             };
-            var scene: TileScene = .{ .insts = tile_insts[0..n] };
+            var verify_morph = try burin.grid_morph.GridMorph.init(TILE_COUNT, .hero_1x1, vw, vh, 14.0, 6.0);
+            try verify_morph.morphTo(.grid_5x5, vw, vh);
+            var scene: TileScene = .{ .morph = verify_morph, .vw = vw, .vh = vh };
             const mrep = try burin.ui_verifier.verifyMotionSequence(
                 &scene,
-                1,
+                90,
                 vw,
                 vh,
                 .{ 0.04, 0.06, 0.11, 1.0 },
                 .{
                     .min_aa_ratio = 1.0,
-                    .safe_area = .{ 0.0, 0.0, 0.0, 0.0 },
+                    .safe_area = .{ 4.0, 4.0, 4.0, 4.0 },
                     .density = .{ .min_glyphs = 0, .max_empty_area_ratio = 1.0 },
                 },
             );
-            if (mrep.safe_area_violations != 0) return error.CameraSceneSafeAreaViolation;
+            if (!mrep.ok()) return error.CameraMotionVerificationFailed;
             verified_motion = true;
         }
 
