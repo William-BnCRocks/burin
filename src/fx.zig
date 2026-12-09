@@ -1,0 +1,429 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const spring = @import("spring.zig");
+const instance = @import("instance.zig");
+
+/// Maximum number of dock items supported without heap allocation.
+pub const MAX_DOCK_ITEMS: usize = 32;
+
+/// Configuration for deterministic Gaussian neighbor magnification on a floating dock.
+pub const DockMagnifyConfig = struct {
+    /// Resting icon width and height in logical pixels.
+    base_size: f32 = 44.0,
+    /// Peak scale factor when the pointer is directly over an icon center (>= 1.0).
+    max_scale: f32 = 1.65,
+    /// Gaussian falloff standard deviation in logical pixels (> 0.0).
+    sigma_px: f32 = 68.0,
+    /// Horizontal spacing between adjacent icons in logical pixels (>= 0.0).
+    gap_px: f32 = 10.0,
+    /// Horizontal inner padding inside the dock capsule (>= 0.0).
+    padding_x: f32 = 14.0,
+    /// Vertical inner padding inside the dock capsule (>= 0.0).
+    padding_y: f32 = 10.0,
+    /// Maximum vertical lift applied at peak magnification (>= 0.0).
+    lift_px: f32 = 10.0,
+    /// Analytic spring parameters for velocity-preserving scale transitions.
+    spring_cfg: spring.SpringConfig = .{
+        .duration_s = 0.22,
+        .bounce = 0.14,
+        .settle_pos_eps = 0.002,
+        .settle_vel_eps = 0.005,
+    },
+
+    pub fn assertValid(self: DockMagnifyConfig) void {
+        assert(std.math.isFinite(self.base_size) and self.base_size > 0.0);
+        assert(std.math.isFinite(self.max_scale) and self.max_scale >= 1.0 and self.max_scale <= 4.0);
+        assert(std.math.isFinite(self.sigma_px) and self.sigma_px > 0.0);
+        assert(std.math.isFinite(self.gap_px) and self.gap_px >= 0.0);
+        assert(std.math.isFinite(self.padding_x) and self.padding_x >= 0.0);
+        assert(std.math.isFinite(self.padding_y) and self.padding_y >= 0.0);
+        assert(std.math.isFinite(self.lift_px) and self.lift_px >= 0.0);
+        self.spring_cfg.assertValid();
+    }
+};
+
+/// Result of evaluating resting/magnified target scales for a dock row.
+pub const TargetScaleResult = struct {
+    /// Expanded capsule width (including horizontal padding) for the target scales.
+    total_width: f32 = 0.0,
+    /// Resting capsule width at scale 1.0 (including horizontal padding).
+    resting_width: f32 = 0.0,
+    /// Index of the icon nearest the pointer when inside the active hover span.
+    active_index: ?usize = null,
+};
+
+/// Pure, allocation-free Gaussian falloff helper for a horizontal delta `dx` (in logical pixels).
+pub fn gaussianScale(dx: f32, config: DockMagnifyConfig) f32 {
+    config.assertValid();
+    if (!std.math.isFinite(dx) or config.max_scale <= 1.0) return 1.0;
+    const z: f64 = @as(f64, dx) / @as(f64, config.sigma_px);
+    const weight: f64 = @exp(-0.5 * z * z);
+    const scale: f64 = 1.0 + (@as(f64, config.max_scale) - 1.0) * weight;
+    return @floatCast(std.math.clamp(scale, 1.0, @as(f64, config.max_scale)));
+}
+
+/// Computes deterministic target icon scales and expanded capsule width for `count` items
+/// centered around `center_x` given an optional pointer coordinate `pointer_x`.
+/// Writes `count` target scales into `out_scales[0..count]` without heap allocation.
+pub fn computeTargetScales(
+    count: usize,
+    center_x: f32,
+    pointer_x: ?f32,
+    config: DockMagnifyConfig,
+    out_scales: []f32,
+) TargetScaleResult {
+    config.assertValid();
+    assert(std.math.isFinite(center_x));
+    assert(count <= MAX_DOCK_ITEMS);
+    assert(out_scales.len >= count);
+
+    if (count == 0) {
+        const w = config.padding_x * 2.0;
+        return .{ .total_width = w, .resting_width = w, .active_index = null };
+    }
+
+    const n_f: f32 = @floatFromInt(count);
+    const gaps_w: f32 = if (count > 1) @as(f32, @floatFromInt(count - 1)) * config.gap_px else 0.0;
+    const resting_inner: f32 = n_f * config.base_size + gaps_w;
+    const resting_width: f32 = resting_inner + config.padding_x * 2.0;
+    const start_x: f32 = center_x - resting_inner * 0.5;
+    const step_x: f32 = config.base_size + config.gap_px;
+
+    const ptr_opt: ?f32 = if (pointer_x) |px| (if (std.math.isFinite(px)) px else null) else null;
+
+    var inner_sum: f32 = gaps_w;
+    var best_idx: ?usize = null;
+    var best_dist: f32 = std.math.inf(f32);
+    const hover_reach: f32 = config.base_size * 0.75 + config.gap_px * 0.5;
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const item_cx = start_x + (@as(f32, @floatFromInt(i)) + 0.5) * config.base_size +
+            @as(f32, @floatFromInt(i)) * config.gap_px;
+        _ = step_x;
+        const scale = if (ptr_opt) |px| blk: {
+            const dx = item_cx - px;
+            const adx = @abs(dx);
+            if (adx <= hover_reach and adx < best_dist) {
+                best_dist = adx;
+                best_idx = i;
+            }
+            break :blk gaussianScale(dx, config);
+        } else 1.0;
+
+        out_scales[i] = scale;
+        inner_sum += config.base_size * scale;
+    }
+
+    return .{
+        .total_width = inner_sum + config.padding_x * 2.0,
+        .resting_width = resting_width,
+        .active_index = best_idx,
+    };
+}
+
+/// Solved geometry for one dock icon at the current animation frame.
+pub const DockItemLayout = struct {
+    index: usize = 0,
+    scale: f32 = 1.0,
+    /// Bounding rectangle `[x, y, w, h]` in logical viewport pixels.
+    rect: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 },
+    /// Vertical lift above the resting icon baseline in logical pixels.
+    lift: f32 = 0.0,
+};
+
+/// Solved geometry for the floating dock capsule and all icons.
+pub const DockLayout = struct {
+    /// Capsule bounding rectangle `[x, y, w, h]` in logical viewport pixels.
+    capsule_rect: [4]f32 = .{ 0.0, 0.0, 0.0, 0.0 },
+    item_count: usize = 0,
+    items: [MAX_DOCK_ITEMS]DockItemLayout = @splat(.{}),
+    hovered_index: ?usize = null,
+
+    pub fn slice(self: *const DockLayout) []const DockItemLayout {
+        return self.items[0..self.item_count];
+    }
+};
+
+/// Allocation-free, spring-driven Gaussian neighbor magnifier for floating docks.
+/// Drives each icon scale through `burin.spring.SpringTrack` with velocity-preserving
+/// retargeting and emits standard `burin.instance.Instance` primitives.
+pub const DockMagnifier = struct {
+    item_count: usize = 0,
+    config: DockMagnifyConfig = .{},
+    tracks: [MAX_DOCK_ITEMS]spring.SpringTrack = @splat(.{}),
+    hovered_index: ?usize = null,
+
+    pub fn init(item_count: usize, config: DockMagnifyConfig) DockMagnifier {
+        assert(item_count <= MAX_DOCK_ITEMS);
+        config.assertValid();
+        var mag: DockMagnifier = .{
+            .item_count = item_count,
+            .config = config,
+            .hovered_index = null,
+        };
+        var i: usize = 0;
+        while (i < item_count) : (i += 1) {
+            mag.tracks[i] = spring.SpringTrack.initSettled(1.0, config.spring_cfg);
+        }
+        return mag;
+    }
+
+    /// Updates magnification targets for `pointer_x` (or `null` when pointer leaves the dock).
+    /// Existing per-icon spring velocities are preserved across retargeting.
+    pub fn setPointer(self: *DockMagnifier, center_x: f32, pointer_x: ?f32) TargetScaleResult {
+        var targets: [MAX_DOCK_ITEMS]f32 = @splat(1.0);
+        const res = computeTargetScales(
+            self.item_count,
+            center_x,
+            pointer_x,
+            self.config,
+            targets[0..self.item_count],
+        );
+        self.hovered_index = res.active_index;
+        var i: usize = 0;
+        while (i < self.item_count) : (i += 1) {
+            self.tracks[i].retarget(targets[i], self.config.spring_cfg);
+        }
+        return res;
+    }
+
+    /// Advances all per-icon spring tracks by `dt_ns` nanoseconds.
+    /// Returns `true` if any track remains active after stepping.
+    pub fn step(self: *DockMagnifier, dt_ns: u64) bool {
+        var any_active = false;
+        var i: usize = 0;
+        while (i < self.item_count) : (i += 1) {
+            _ = self.tracks[i].step(dt_ns);
+            if (self.tracks[i].active) any_active = true;
+        }
+        return any_active;
+    }
+
+    pub fn isSettled(self: *const DockMagnifier) bool {
+        var i: usize = 0;
+        while (i < self.item_count) : (i += 1) {
+            if (self.tracks[i].active) return false;
+        }
+        return true;
+    }
+
+    /// Solves the centered capsule rectangle and non-overlapping magnified icon rectangles
+    /// anchored to `bottom_y` (bottom edge of the capsule in logical viewport pixels).
+    pub fn solveLayout(self: *const DockMagnifier, center_x: f32, bottom_y: f32) DockLayout {
+        self.config.assertValid();
+        assert(std.math.isFinite(center_x) and std.math.isFinite(bottom_y));
+
+        var layout: DockLayout = .{
+            .item_count = self.item_count,
+            .hovered_index = self.hovered_index,
+        };
+
+        const capsule_h = self.config.base_size + self.config.padding_y * 2.0;
+        const capsule_y = bottom_y - capsule_h;
+
+        if (self.item_count == 0) {
+            const capsule_w = self.config.padding_x * 2.0;
+            layout.capsule_rect = .{ center_x - capsule_w * 0.5, capsule_y, capsule_w, capsule_h };
+            return layout;
+        }
+
+        const gaps_w: f32 = if (self.item_count > 1)
+            @as(f32, @floatFromInt(self.item_count - 1)) * self.config.gap_px
+        else
+            0.0;
+
+        var inner_w: f32 = gaps_w;
+        var i: usize = 0;
+        while (i < self.item_count) : (i += 1) {
+            const s = std.math.clamp(self.tracks[i].value, 0.5, self.config.max_scale * 1.25);
+            inner_w += self.config.base_size * s;
+        }
+
+        const capsule_w = inner_w + self.config.padding_x * 2.0;
+        const capsule_x = center_x - capsule_w * 0.5;
+        layout.capsule_rect = .{ capsule_x, capsule_y, capsule_w, capsule_h };
+
+        const baseline_bottom = bottom_y - self.config.padding_y;
+        const scale_span = @max(0.001, self.config.max_scale - 1.0);
+        var cursor_x = capsule_x + self.config.padding_x;
+
+        i = 0;
+        while (i < self.item_count) : (i += 1) {
+            const s = std.math.clamp(self.tracks[i].value, 0.5, self.config.max_scale * 1.25);
+            const sz = self.config.base_size * s;
+            const norm_boost = std.math.clamp((s - 1.0) / scale_span, 0.0, 1.0);
+            const lift = norm_boost * self.config.lift_px;
+            const item_y = baseline_bottom - sz - lift;
+
+            layout.items[i] = .{
+                .index = i,
+                .scale = s,
+                .rect = .{ cursor_x, item_y, sz, sz },
+                .lift = lift,
+            };
+            cursor_x += sz + self.config.gap_px;
+        }
+
+        return layout;
+    }
+
+    /// Emits standard `burin.instance.Instance` records for the dock capsule outline,
+    /// magnified icon tiles, and optional active indicator dot.
+    /// Returns the number of instances written into `out_instances`.
+    pub fn emitInstances(
+        self: *const DockMagnifier,
+        layout: *const DockLayout,
+        colors: []const [4]f32,
+        z_base: u32,
+        out_instances: []instance.Instance,
+    ) usize {
+        _ = self;
+        var written: usize = 0;
+
+        // 1. Subtle specular capsule rim (the glass blur/refraction itself runs via MaterialPack/EffectRecipe).
+        if (written < out_instances.len) {
+            const cr = layout.capsule_rect;
+            const pill_r = cr[3] * 0.48;
+            out_instances[written] = .{
+                .rect = cr,
+                .radii = .{ pill_r, pill_r, pill_r, pill_r },
+                .fill_rgba = .{ 0.12, 0.16, 0.24, 0.35 },
+                .border_rgba = .{ 0.85, 0.92, 1.0, 0.45 },
+                .border_width = 1.0,
+                .z_order = z_base,
+            };
+            written += 1;
+        }
+
+        // 2. Standard Instance tiles for each dock item (strictly monotonic z_order).
+        for (layout.slice(), 0..) |item, idx| {
+            if (written >= out_instances.len) break;
+            const col: [4]f32 = if (idx < colors.len) colors[idx] else .{ 0.24, 0.56, 0.94, 1.0 };
+            const r = item.rect[2] * 0.24;
+            const is_hovered = if (layout.hovered_index) |hi| hi == idx else false;
+            out_instances[written] = .{
+                .rect = item.rect,
+                .radii = .{ r, r, r, r },
+                .fill_rgba = col,
+                .border_rgba = if (is_hovered) .{ 1.0, 1.0, 1.0, 0.85 } else .{ 1.0, 1.0, 1.0, 0.28 },
+                .border_width = if (is_hovered) 1.5 else 1.0,
+                .z_order = z_base + 2,
+            };
+            written += 1;
+        }
+
+        // 3. Active indicator pip below hovered icon (emitted after tiles to preserve monotonic z_order).
+        if (layout.hovered_index) |hi| {
+            if (hi < layout.item_count and written < out_instances.len) {
+                const item = layout.items[hi];
+                const dot_sz: f32 = 4.0;
+                const dot_x = item.rect[0] + (item.rect[2] - dot_sz) * 0.5;
+                const dot_y = layout.capsule_rect[1] + layout.capsule_rect[3] - dot_sz - 2.0;
+                out_instances[written] = .{
+                    .rect = .{ dot_x, dot_y, dot_sz, dot_sz },
+                    .radii = .{ 2.0, 2.0, 2.0, 2.0 },
+                    .fill_rgba = .{ 0.94, 0.98, 1.0, 0.95 },
+                    .z_order = z_base + 3,
+                };
+                written += 1;
+            }
+        }
+
+        return written;
+    }
+};
+
+test "gaussianScale is symmetric, peaks at center, and decays monotonically" {
+    const cfg: DockMagnifyConfig = .{ .max_scale = 1.7, .sigma_px = 60.0 };
+    const peak = gaussianScale(0.0, cfg);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.7), peak, 1e-5);
+
+    const s_pos = gaussianScale(35.0, cfg);
+    const s_neg = gaussianScale(-35.0, cfg);
+    try std.testing.expectApproxEqAbs(s_pos, s_neg, 1e-6);
+    try std.testing.expect(s_pos < peak and s_pos > 1.0);
+
+    const s_far = gaussianScale(120.0, cfg);
+    try std.testing.expect(s_far < s_pos and s_far >= 1.0);
+
+    // Non-finite inputs safely fall back to 1.0.
+    try std.testing.expectEqual(@as(f32, 1.0), gaussianScale(std.math.nan(f32), cfg));
+}
+
+test "computeTargetScales expands dock width on hover and identifies active icon" {
+    const cfg: DockMagnifyConfig = .{
+        .base_size = 40.0,
+        .max_scale = 1.6,
+        .sigma_px = 56.0,
+        .gap_px = 8.0,
+        .padding_x = 12.0,
+    };
+    var resting: [5]f32 = undefined;
+    const rest_res = computeTargetScales(5, 400.0, null, cfg, &resting);
+    try std.testing.expectEqual(@as(?usize, null), rest_res.active_index);
+    try std.testing.expectApproxEqAbs(rest_res.resting_width, rest_res.total_width, 1e-4);
+    for (resting) |s| try std.testing.expectEqual(@as(f32, 1.0), s);
+
+    var hovered: [5]f32 = undefined;
+    const hover_res = computeTargetScales(5, 400.0, 400.0, cfg, &hovered);
+    try std.testing.expectEqual(@as(?usize, 2), hover_res.active_index);
+    try std.testing.expect(hover_res.total_width > rest_res.resting_width + 20.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.6), hovered[2], 1e-5);
+    try std.testing.expectApproxEqAbs(hovered[1], hovered[3], 1e-5);
+    try std.testing.expect(hovered[2] > hovered[1] and hovered[1] > hovered[0]);
+}
+
+test "DockMagnifier retargets mid-flight preserving velocity and produces non-overlapping centered layout" {
+    const cfg: DockMagnifyConfig = .{};
+    var mag = DockMagnifier.init(7, cfg);
+    try std.testing.expect(mag.isSettled());
+
+    // Hover item 1 (left of center).
+    const r1 = mag.setPointer(640.0, 520.0);
+    try std.testing.expect(r1.active_index != null);
+    try std.testing.expect(!mag.isSettled());
+
+    const frame_ns: u64 = 16_666_666;
+    _ = mag.step(frame_ns);
+    _ = mag.step(frame_ns);
+
+    const active_idx = r1.active_index.?;
+    const vel_before = mag.tracks[active_idx].velocity;
+    try std.testing.expect(vel_before > 0.0);
+
+    // Mid-flight retarget to right side of dock: velocity on prior icon must be preserved.
+    _ = mag.setPointer(640.0, 760.0);
+    try std.testing.expectEqual(vel_before, mag.tracks[active_idx].velocity);
+
+    // Step until settled and verify layout invariants.
+    var steps: u32 = 0;
+    while (steps < 240) : (steps += 1) {
+        if (!mag.step(frame_ns)) break;
+    }
+    try std.testing.expect(mag.isSettled());
+
+    const layout = mag.solveLayout(640.0, 700.0);
+    try std.testing.expectEqual(@as(usize, 7), layout.item_count);
+
+    // Capsule is horizontally centered around 640.0.
+    const cap_cx = layout.capsule_rect[0] + layout.capsule_rect[2] * 0.5;
+    try std.testing.expectApproxEqAbs(@as(f32, 640.0), cap_cx, 1e-3);
+
+    // Adjacent icons never overlap and maintain exact gap_px spacing.
+    var i: usize = 0;
+    while (i + 1 < layout.item_count) : (i += 1) {
+        const right_edge = layout.items[i].rect[0] + layout.items[i].rect[2];
+        const next_left = layout.items[i + 1].rect[0];
+        try std.testing.expectApproxEqAbs(cfg.gap_px, next_left - right_edge, 1e-3);
+    }
+
+    // Standard Instance emission works without widening Instance.
+    var inst_buf: [16]instance.Instance = undefined;
+    const colors = [_][4]f32{
+        .{ 0.2, 0.5, 0.95, 1.0 },
+        .{ 0.3, 0.8, 0.55, 1.0 },
+    };
+    const count = mag.emitInstances(&layout, &colors, 20, &inst_buf);
+    try std.testing.expect(count >= 8);
+}
