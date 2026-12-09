@@ -11,6 +11,8 @@ const kit = @import("kit.zig");
 const atlas_mod = @import("atlas.zig");
 const image_atlas_mod = @import("image_atlas.zig");
 const cpu_raster = @import("cpu_raster.zig");
+const a11y = @import("a11y.zig");
+const mobile = @import("mobile.zig");
 
 pub const MAX_DIAGNOSTICS: usize = 32;
 
@@ -1220,6 +1222,238 @@ pub fn captureAnomalyPngs(
     return targets.len;
 }
 
+pub const ActionSurfaceViolationKind = enum(u8) {
+    none = 0,
+    ui_verifier = 1,
+    safe_area_clearance = 2,
+    keyboard_occlusion = 3,
+    action_inbox_drop = 4,
+    deadlock = 5,
+    invalid_action_rect = 6,
+
+    pub fn name(self: ActionSurfaceViolationKind) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .ui_verifier => "ui_verifier",
+            .safe_area_clearance => "safe_area_clearance",
+            .keyboard_occlusion => "keyboard_occlusion",
+            .action_inbox_drop => "action_inbox_drop",
+            .deadlock => "deadlock",
+            .invalid_action_rect => "invalid_action_rect",
+        };
+    }
+};
+
+pub const ActionSurfaceMobilePolicy = struct {
+    min_aa_ratio: f32 = 4.5,
+    density: DensityPolicy = .{},
+    require_safe_area_clearance: bool = true,
+    require_keyboard_clearance_for_focused_input: bool = true,
+    check_action_inbox_drops: bool = true,
+    forbid_all_disabled_deadlock: bool = true,
+    edge_epsilon: f32 = 0.5,
+};
+
+pub const ActionSurfaceVerifyReport = struct {
+    ui_report: VerifyReport = .{},
+    safe_area_violations: u32 = 0,
+    keyboard_occlusion_violations: u32 = 0,
+    action_inbox_drops: u64 = 0,
+    invalid_action_rects: u32 = 0,
+    deadlock_detected: bool = false,
+    first_violation: ActionSurfaceViolationKind = .none,
+    offending_action_id: u32 = 0,
+    offending_rect: [4]f32 = .{ 0, 0, 0, 0 },
+    measured_edge: f32 = 0.0,
+    allowed_limit: f32 = 0.0,
+
+    pub fn totalViolations(self: *const ActionSurfaceVerifyReport) u32 {
+        const drop_viols: u32 = if (self.action_inbox_drops > 0) 1 else 0;
+        const deadlock_viols: u32 = if (self.deadlock_detected) 1 else 0;
+        return self.ui_report.totalViolations() +
+            self.safe_area_violations +
+            self.keyboard_occlusion_violations +
+            self.invalid_action_rects +
+            drop_viols +
+            deadlock_viols;
+    }
+
+    pub fn ok(self: *const ActionSurfaceVerifyReport) bool {
+        return self.totalViolations() == 0;
+    }
+
+    pub fn writeSummaryText(self: *const ActionSurfaceVerifyReport, writer: anytype) !void {
+        try writer.print(
+            "ActionSurfaceVerifyReport(ok={}, first={s}, total={d}, ui={d}, safe_area={d}, kbd_occl={d}, inbox_drops={d}, invalid_rect={d}, deadlock={}, action_id={d}, measured={d:.1}, limit={d:.1})",
+            .{
+                self.ok(),
+                self.first_violation.name(),
+                self.totalViolations(),
+                self.ui_report.totalViolations(),
+                self.safe_area_violations,
+                self.keyboard_occlusion_violations,
+                self.action_inbox_drops,
+                self.invalid_action_rects,
+                self.deadlock_detected,
+                self.offending_action_id,
+                self.measured_edge,
+                self.allowed_limit,
+            },
+        );
+    }
+};
+
+fn isFiniteRect(r: [4]f32) bool {
+    return std.math.isFinite(r[0]) and
+        std.math.isFinite(r[1]) and
+        std.math.isFinite(r[2]) and
+        std.math.isFinite(r[3]) and
+        r[2] > 0.0 and
+        r[3] > 0.0;
+}
+
+/// Evaluates universal per-frame invariants across rendered instances, `ActionSurface` interactive
+/// targets, `MobileState` safe-area & soft-keyboard insets, and `ActionInbox` drop counters.
+pub fn verifyActionSurfaceFrame(
+    instances: []const instance.Instance,
+    surface: *const a11y.ActionSurface,
+    mobile_state: *const mobile.MobileState,
+    clear_color: [4]f32,
+    inbox_dropped_count: u64,
+    policy: ActionSurfaceMobilePolicy,
+) ActionSurfaceVerifyReport {
+    var rep: ActionSurfaceVerifyReport = .{};
+    const vw: f32 = @floatFromInt(mobile_state.width);
+    const vh: f32 = @floatFromInt(mobile_state.height);
+    const eps: f32 = if (std.math.isFinite(policy.edge_epsilon) and policy.edge_epsilon >= 0.0)
+        policy.edge_epsilon
+    else
+        0.5;
+
+    rep.ui_report = verifyInstancesWithPolicy(
+        instances,
+        vw,
+        vh,
+        clear_color,
+        policy.min_aa_ratio,
+        policy.density,
+    );
+    if (!rep.ui_report.ok() and rep.first_violation == .none) {
+        rep.first_violation = .ui_verifier;
+    }
+
+    const sa_valid = mobile_state.safe_area.isValid();
+    const raw_safe_left: f32 = if (sa_valid) mobile_state.safe_area.left else 0.0;
+    const raw_safe_top: f32 = if (sa_valid) mobile_state.safe_area.top else 0.0;
+    const raw_safe_right: f32 = vw - (if (sa_valid) mobile_state.safe_area.right else 0.0);
+    const raw_safe_bottom: f32 = vh - (if (sa_valid) mobile_state.safe_area.bottom else 0.0);
+    const safe_left: f32 = std.math.clamp(raw_safe_left, 0.0, vw);
+    const safe_top: f32 = std.math.clamp(raw_safe_top, 0.0, vh);
+    const safe_right: f32 = std.math.clamp(raw_safe_right, safe_left, vw);
+    const safe_bottom: f32 = std.math.clamp(raw_safe_bottom, safe_top, vh);
+
+    const kbd_active = policy.require_keyboard_clearance_for_focused_input and
+        mobile_state.keyboard_visible and
+        std.math.isFinite(mobile_state.keyboard_inset_bottom) and
+        mobile_state.keyboard_inset_bottom > 0.0;
+    const effective_bottom_inset: f32 = @max(
+        if (sa_valid) mobile_state.safe_area.bottom else 0.0,
+        if (kbd_active) mobile_state.keyboard_inset_bottom else 0.0,
+    );
+    const keyboard_bottom_limit: f32 = @max(0.0, vh - effective_bottom_inset);
+
+    var enabled_count: u32 = 0;
+    for (surface.slice()) |item| {
+        if (!item.enabled) continue;
+        enabled_count += 1;
+
+        if (!isFiniteRect(item.rect)) {
+            rep.invalid_action_rects += 1;
+            if (rep.first_violation == .none or rep.first_violation == .ui_verifier) {
+                rep.first_violation = .invalid_action_rect;
+                rep.offending_action_id = item.action_id;
+                rep.offending_rect = item.rect;
+            }
+            continue;
+        }
+
+        const x0 = item.rect[0];
+        const y0 = item.rect[1];
+        const x1 = x0 + item.rect[2];
+        const y1 = y0 + item.rect[3];
+
+        if (kbd_active and (item.capabilities_mask & a11y.ActionItem.CAP_SET_VALUE) != 0) {
+            const is_focused = item.focused or
+                (surface.focused_action_id != 0 and item.action_id == surface.focused_action_id);
+            if (is_focused and y1 > keyboard_bottom_limit + eps) {
+                rep.keyboard_occlusion_violations += 1;
+                if (rep.first_violation == .none or rep.first_violation == .ui_verifier) {
+                    rep.first_violation = .keyboard_occlusion;
+                    rep.offending_action_id = item.action_id;
+                    rep.offending_rect = item.rect;
+                    rep.measured_edge = y1;
+                    rep.allowed_limit = keyboard_bottom_limit;
+                }
+            }
+        }
+
+        if (policy.require_safe_area_clearance) {
+            var violated = false;
+            var measured: f32 = 0.0;
+            var limit: f32 = 0.0;
+            if (x0 < safe_left - eps) {
+                violated = true;
+                measured = x0;
+                limit = safe_left;
+            } else if (y0 < safe_top - eps) {
+                violated = true;
+                measured = y0;
+                limit = safe_top;
+            } else if (x1 > safe_right + eps) {
+                violated = true;
+                measured = x1;
+                limit = safe_right;
+            } else if (y1 > safe_bottom + eps) {
+                violated = true;
+                measured = y1;
+                limit = safe_bottom;
+            }
+            if (violated) {
+                rep.safe_area_violations += 1;
+                if (rep.first_violation == .none or rep.first_violation == .ui_verifier) {
+                    rep.first_violation = .safe_area_clearance;
+                    rep.offending_action_id = item.action_id;
+                    rep.offending_rect = item.rect;
+                    rep.measured_edge = measured;
+                    rep.allowed_limit = limit;
+                }
+            }
+        }
+    }
+
+    if (policy.check_action_inbox_drops and inbox_dropped_count > 0) {
+        rep.action_inbox_drops = inbox_dropped_count;
+        if (rep.first_violation == .none or rep.first_violation == .ui_verifier) {
+            rep.first_violation = .action_inbox_drop;
+            rep.measured_edge = @floatFromInt(inbox_dropped_count);
+            rep.allowed_limit = 0.0;
+        }
+    }
+
+    if (policy.forbid_all_disabled_deadlock and
+        mobile_state.lifecycle_state == @backingInt(mobile.LifecycleState.foreground) and
+        surface.count > 0 and
+        enabled_count == 0)
+    {
+        rep.deadlock_detected = true;
+        if (rep.first_violation == .none or rep.first_violation == .ui_verifier) {
+            rep.first_violation = .deadlock;
+        }
+    }
+
+    return rep;
+}
+
 fn splitMix64(state: *u64) u64 {
     state.* +%= 0x9E3779B97F4A7C15;
     var z = state.*;
@@ -1715,4 +1949,74 @@ test "captureAnomalyPngs forwards ImageAtlas into rasterizeWithAtlases" {
     try std.testing.expectEqual(@as(u8, 0), pixels[center_off + 0]);
     try std.testing.expectEqual(@as(u8, 255), pixels[center_off + 1]);
     try std.testing.expectEqual(@as(u8, 0), pixels[center_off + 2]);
+}
+
+test "verifyActionSurfaceFrame enforces safe-area clearance, keyboard occlusion, inbox drops, and deadlock" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    var buf: [256]instance.Instance = @splat(.{});
+    const dark = theme.resolve(true);
+
+    var ms = mobile.MobileState.init(393, 852, 3.0).?;
+    try std.testing.expect(ms.setSafeAreaInsets(.{ .top = 59.0, .right = 0.0, .bottom = 34.0, .left = 0.0 }, 0, 3.0));
+
+    var ui = kit.DrawBuilder.init(&buf, dark, ga);
+    try ui.rect(0, 0, 393, 852, dark.bg, .{ 0, 0, 0, 0 }, 0, 0);
+    try ui.card(16, 75, 361, 60, 10, false);
+    try ui.textBox(28, 92, 320, 24, "Mobile Input Field", 14, dark.text_primary, .clip, 0.0);
+
+    var surface = a11y.ActionSurface.init(1);
+    const clean_items = [_]a11y.ActionItem{
+        a11y.ActionItem.initWithCaps(10, "Message", a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, .{ 16, 200, 361, 44 }),
+        a11y.ActionItem.initWithCaps(11, "Send", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, .{ 16, 740, 361, 44 }),
+    };
+    surface.publish(&clean_items);
+    try surface.focusById(10);
+
+    // Clean portrait frame passes.
+    const clean_rep = verifyActionSurfaceFrame(ui.slice(), &surface, &ms, dark.bg, 0, .{});
+    try std.testing.expect(clean_rep.ok());
+
+    // Open keyboard (336pt) while focused input sits at y=600..644 (bottom 644 > 852 - 336 = 516) -> keyboard_occlusion!
+    try std.testing.expect(ms.setKeyboardInset(336.0, true));
+    const occluded_items = [_]a11y.ActionItem{
+        a11y.ActionItem.initWithCaps(10, "Message", a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, .{ 16, 600, 361, 44 }),
+    };
+    surface.publish(&occluded_items);
+    try surface.focusById(10);
+    const kbd_rep = verifyActionSurfaceFrame(ui.slice(), &surface, &ms, dark.bg, 0, .{});
+    try std.testing.expect(!kbd_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.keyboard_occlusion, kbd_rep.first_violation);
+    try std.testing.expectEqual(@as(u32, 10), kbd_rep.offending_action_id);
+    try std.testing.expectEqual(@as(u32, 1), kbd_rep.keyboard_occlusion_violations);
+
+    // Safe-area violation: button placed in top Dynamic Island (y=12 < top=59).
+    try std.testing.expect(ms.setKeyboardInset(0.0, false));
+    const notch_items = [_]a11y.ActionItem{
+        a11y.ActionItem.initWithCaps(12, "TopBtn", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, .{ 16, 12, 120, 40 }),
+    };
+    surface.publish(&notch_items);
+    const sa_rep = verifyActionSurfaceFrame(ui.slice(), &surface, &ms, dark.bg, 0, .{});
+    try std.testing.expect(!sa_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.safe_area_clearance, sa_rep.first_violation);
+    try std.testing.expectEqual(@as(u32, 12), sa_rep.offending_action_id);
+
+    // ActionInbox drop violation.
+    surface.publish(&clean_items);
+    const drop_rep = verifyActionSurfaceFrame(ui.slice(), &surface, &ms, dark.bg, 2, .{});
+    try std.testing.expect(!drop_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.action_inbox_drop, drop_rep.first_violation);
+    try std.testing.expectEqual(@as(u64, 2), drop_rep.action_inbox_drops);
+
+    // All-disabled foreground deadlock violation.
+    const disabled_items = [_]a11y.ActionItem{
+        a11y.ActionItem.initWithCaps(11, "Send", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, false, .{ 16, 740, 361, 44 }),
+    };
+    surface.publish(&disabled_items);
+    const dead_rep = verifyActionSurfaceFrame(ui.slice(), &surface, &ms, dark.bg, 0, .{});
+    try std.testing.expect(!dead_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.deadlock, dead_rep.first_violation);
 }
