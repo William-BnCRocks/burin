@@ -4,6 +4,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "burin_instance.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -207,33 +209,6 @@ static_assert(sizeof(BurinDomPatch) == 128, "BurinDomPatch must be 128 bytes");
 #endif
 
 /* =========================================================================
- * 128-byte GPU/CPU Draw Instance Record (matches src/instance.zig)
- * ========================================================================= */
-
-typedef struct BurinInstance {
-    float    rect[4];
-    float    radii[4];
-    float    fill_rgba[4];
-    float    border_rgba[4];
-    float    shadow_rgba[4];
-    float    clip_rect[4];
-    float    border_width;
-    float    shadow_blur;
-    float    shadow_offset_x;
-    float    shadow_offset_y;
-    uint32_t kind;
-    uint32_t flags;
-    uint32_t node_id;
-    uint32_t z_order;
-} BurinInstance;
-
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(BurinInstance) == 128, "BurinInstance must be 128 bytes");
-#elif defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(BurinInstance) == 128, "BurinInstance must be 128 bytes");
-#endif
-
-/* =========================================================================
  * Opaque Handles
  * ========================================================================= */
 
@@ -257,6 +232,18 @@ void         burin_kernel_destroy(BurinHandle *handle);
 int32_t      burin_kernel_ingest(BurinHandle *handle, const uint8_t *cmd_bytes);
 uint32_t     burin_kernel_step(BurinHandle *handle, uint64_t dt_ns);
 const BurinInstance *burin_kernel_draw_list_ptr(BurinHandle *handle);
+
+/* Reverse painter's-order hit test over a BurinInstance[] slice.
+ * Returns the topmost non-zero node_id at (x, y), or 0 on miss, modal occlusion
+ * (opaque zero-node_id rect or backdrop-blur instance), invalid BurinInstance
+ * record, instance_count exceeding UINT32_MAX or ptrdiff_t/address bounds, or
+ * invalid input. */
+uint32_t burin_hit_test_instances(
+    const BurinInstance *instances_ptr,
+    size_t               instance_count,
+    float                x,
+    float                y
+);
 uint64_t     burin_kernel_rasterize_rgba(
     BurinHandle *handle,
     uint8_t     *out_rgba,

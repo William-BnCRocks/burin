@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const instance = @import("instance.zig");
+const hit_test = @import("hit_test.zig");
 const theme = @import("theme.zig");
 const atlas_mod = @import("atlas.zig");
 const image_atlas_mod = @import("image_atlas.zig");
@@ -87,6 +88,11 @@ pub fn intersectRects(a: [4]f32, b: [4]f32) [4]f32 {
     return .{ x0, y0, @max(0.0, x1 - x0), @max(0.0, y1 - y0) };
 }
 
+/// Zero-allocation hit test over a `DrawBuilder` instance slice, returning the topmost `node_id` at `(x, y)`.
+pub fn hitTest(instances: []const instance.Instance, x: f32, y: f32) ?u32 {
+    return hit_test.hitTest(instances, x, y);
+}
+
 /// Zero-allocation composable UI drawing builder emitting 128-byte `Instance` records,
 /// with a 16-deep scissor clip stack, 16-deep declarative VStack/HStack/Grid layout stack,
 /// 5 overflow modes, multi-line word wrapping, textured `Kind.image` quads, and cursor picking.
@@ -129,6 +135,11 @@ pub const DrawBuilder = struct {
 
     pub fn slice(self: *const DrawBuilder) []const instance.Instance {
         return self.buf[0..self.len];
+    }
+
+    /// Zero-allocation hit test against instances emitted so far, returning the topmost `node_id` at `(x, y)`.
+    pub fn hitTest(self: *const DrawBuilder, x: f32, y: f32) ?u32 {
+        return hit_test.hitTest(self.slice(), x, y);
     }
 
     pub fn pushClip(self: *DrawBuilder, clip_rect: [4]f32) void {
@@ -896,4 +907,27 @@ test "kit DrawBuilder unifies shape and glyph capacity errors and supports grace
     try std.testing.expectEqual(@as(u32, 2), ui_trunc.len);
     try std.testing.expect(ui_trunc.truncated);
     try std.testing.expectEqual(@as(u32, 7), ui_trunc.dropped_instances);
+}
+
+test "kit.hitTest and DrawBuilder.hitTest resolve rectId items with clip and modal occlusion" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.initInPlace();
+
+    var buf: [32]instance.Instance = @splat(.{});
+    const dark = theme.resolve(true);
+    var ui = DrawBuilder.init(&buf, dark, ga);
+
+    try ui.rectId(10, 10, 120, 40, dark.surface, dark.border, 1.0, 6.0, 101);
+    ui.pushClip(.{ 20, 10, 40, 40 });
+    try ui.rectId(20, 15, 100, 30, dark.accent, dark.border, 1.0, 4.0, 202);
+    ui.popClip();
+    try ui.rect(100, 10, 40, 40, .{ 0.1, 0.1, 0.1, 1.0 }, .{ 0, 0, 0, 0 }, 0.0, 0.0);
+
+    try std.testing.expectEqual(@as(?u32, 202), ui.hitTest(35, 25));
+    try std.testing.expectEqual(@as(?u32, 202), hitTest(ui.slice(), 35, 25));
+    try std.testing.expectEqual(@as(?u32, 101), ui.hitTest(80, 25));
+    try std.testing.expectEqual(@as(?u32, null), ui.hitTest(115, 25));
+    try std.testing.expectEqual(@as(?u32, null), ui.hitTest(std.math.nan(f32), 25));
 }

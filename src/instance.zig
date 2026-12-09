@@ -116,6 +116,20 @@ pub const Instance = extern struct {
 
 comptime {
     assert(@sizeOf(Instance) == 128);
+    assert(@offsetOf(Instance, "rect") == 0);
+    assert(@offsetOf(Instance, "radii") == 16);
+    assert(@offsetOf(Instance, "fill_rgba") == 32);
+    assert(@offsetOf(Instance, "border_rgba") == 48);
+    assert(@offsetOf(Instance, "shadow_rgba") == 64);
+    assert(@offsetOf(Instance, "clip_rect") == 80);
+    assert(@offsetOf(Instance, "border_width") == 96);
+    assert(@offsetOf(Instance, "shadow_blur") == 100);
+    assert(@offsetOf(Instance, "shadow_offset_x") == 104);
+    assert(@offsetOf(Instance, "shadow_offset_y") == 108);
+    assert(@offsetOf(Instance, "kind") == 112);
+    assert(@offsetOf(Instance, "flags") == 116);
+    assert(@offsetOf(Instance, "node_id") == 120);
+    assert(@offsetOf(Instance, "z_order") == 124);
 }
 
 test "instance layout is exactly 128 bytes across all primitive kinds" {

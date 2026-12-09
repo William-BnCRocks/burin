@@ -65,6 +65,8 @@ pub fn build(b: *std.Build) void {
             .pic = true,
         }),
     });
+    lib.installHeader(b.path("include/burin.h"), "burin.h");
+    lib.installHeader(b.path("include/burin_instance.h"), "burin_instance.h");
     b.installArtifact(lib);
     const lib_step = b.step("lib", "Build only the C-ABI static library (libburin.a) for native or mobile cross-compilation");
     lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
