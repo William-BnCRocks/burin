@@ -21,6 +21,8 @@ pub const OpKind = enum(u8) {
     gradient_stop = 8,
     blend_multiply = 9,
     grain = 10,
+    /// Radial corner darkening controlled by `p0` (strength 0..1) and `color` RGB.
+    vignette = 11,
 };
 
 fn isBoundedParam(v: f32) bool {
@@ -212,6 +214,27 @@ pub const EffectRecipe = struct {
         if (!r.isValid()) return error.InvalidEffectRecipe;
         return r;
     }
+
+    /// Builds a radial corner-darkening vignette recipe for `ViewportCamera` framing.
+    /// `strength` must be finite in `[0.0, 1.0]`, and `tint_rgb` sets the edge darkening color.
+    pub fn cameraVignette(
+        region: [4]f32,
+        strength: f32,
+        tint_rgb: [3]f32,
+    ) error{InvalidEffectRecipe}!EffectRecipe {
+        if (!isBoundedParam(strength) or strength < 0.0 or strength > 1.0) {
+            return error.InvalidEffectRecipe;
+        }
+        const tint_rgba: [4]f32 = .{ tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0 };
+        if (!isValidColor(tint_rgba)) return error.InvalidEffectRecipe;
+        var r: EffectRecipe = .{
+            .region = region,
+            .corner_radius = 0.0,
+        };
+        r.push(.{ .kind = .vignette, .p0 = strength, .color = tint_rgba }) catch return error.InvalidEffectRecipe;
+        if (!r.isValid()) return error.InvalidEffectRecipe;
+        return r;
+    }
 };
 
 /// Emits a WGSL fragment shader snippet (including backdrop texel-fetch helpers and
@@ -348,6 +371,15 @@ pub fn emitWgsl(recipe: *const EffectRecipe, writer: anytype) !void {
                     formatF32Literal(&b0, op.color[0], ""),
                     formatF32Literal(&b1, op.color[1], ""),
                     formatF32Literal(&b2, op.color[2], ""),
+                },
+            ),
+            .vignette => try writer.print(
+                "    {{ let v_n = local / max(half_sz, vec2<f32>(1.0)); let v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); let v_w = select(v_f, 1.0, col.a <= 1e-6); col = vec4<f32>(mix(col.rgb, vec3<f32>({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }}\n",
+                .{
+                    formatF32Literal(&b0, op.p0, ""),
+                    formatF32Literal(&b1, op.color[0], ""),
+                    formatF32Literal(&b2, op.color[1], ""),
+                    formatF32Literal(&b3, op.color[2], ""),
                 },
             ),
         }
@@ -489,6 +521,15 @@ pub fn emitMetal(recipe: *const EffectRecipe, writer: anytype) !void {
                     formatF32Literal(&b2, op.color[2], "f"),
                 },
             ),
+            .vignette => try writer.print(
+                "    {{ float2 v_n = local / max(half_sz, float2(1.0f)); float v_f = clamp(dot(v_n, v_n) * 0.5f * {s}, 0.0f, 1.0f); float v_w = (col.a <= 1e-6f) ? 1.0f : v_f; col = float4(mix(col.rgb, float3({s}, {s}, {s}), v_w), col.a * (1.0f - v_f) + v_f); }}\n",
+                .{
+                    formatF32Literal(&b0, op.p0, "f"),
+                    formatF32Literal(&b1, op.color[0], "f"),
+                    formatF32Literal(&b2, op.color[1], "f"),
+                    formatF32Literal(&b3, op.color[2], "f"),
+                },
+            ),
         }
     }
     try writer.writeAll("    return float4(col.rgb, col.a * mask);\n}\n");
@@ -626,6 +667,15 @@ pub fn emitWebGl2(recipe: *const EffectRecipe, writer: anytype) !void {
                     formatF32Literal(&b0, op.color[0], ""),
                     formatF32Literal(&b1, op.color[1], ""),
                     formatF32Literal(&b2, op.color[2], ""),
+                },
+            ),
+            .vignette => try writer.print(
+                "    {{ vec2 v_n = local / max(half_sz, vec2(1.0)); float v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); float v_w = (col.a <= 1e-6) ? 1.0 : v_f; col = vec4(mix(col.rgb, vec3({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }}\n",
+                .{
+                    formatF32Literal(&b0, op.p0, ""),
+                    formatF32Literal(&b1, op.color[0], ""),
+                    formatF32Literal(&b2, op.color[1], ""),
+                    formatF32Literal(&b3, op.color[2], ""),
                 },
             ),
         }
@@ -849,6 +899,17 @@ pub fn evalRegion(
                         col[1] = col[1] * (1.0 - gt) + op.color[1] * gt;
                         col[2] = col[2] * (1.0 - gt) + op.color[2] * gt;
                         col[3] = col[3] * (1.0 - gt) + gt;
+                    },
+                    .vignette => {
+                        const nx = lx / safe_half_w;
+                        const ny = ly / safe_half_h;
+                        const r2 = nx * nx + ny * ny;
+                        const vf = clampFinite(r2 * 0.5 * op.p0, 0.0, 1.0);
+                        const rgb_w = if (col[3] <= 1e-6) @as(f32, 1.0) else vf;
+                        col[0] = col[0] * (1.0 - rgb_w) + op.color[0] * rgb_w;
+                        col[1] = col[1] * (1.0 - rgb_w) + op.color[1] * rgb_w;
+                        col[2] = col[2] * (1.0 - rgb_w) + op.color[2] * rgb_w;
+                        col[3] = col[3] * (1.0 - vf) + vf;
                     },
                 }
             }
@@ -1392,4 +1453,46 @@ test "sdf_superellipse with exponent > 2 produces fuller continuous-curvature co
     w = std.Io.Writer.fixed(&buf);
     try emitWebGl2(&r_squircle, &w);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "pow(ax + ay,") != null);
+}
+
+test "cameraVignette emits valid WGSL/Metal/WebGL2 and darkens corners monotonically" {
+    const r = try EffectRecipe.cameraVignette(.{ 0.0, 0.0, 32.0, 32.0 }, 0.65, .{ 0.02, 0.03, 0.05 });
+    try std.testing.expect(r.isValid());
+    try std.testing.expectEqual(@as(usize, 1), r.len);
+    try std.testing.expectEqual(OpKind.vignette, r.ops[0].kind);
+
+    var bg_pixels: [32 * 32 * 4]u8 = undefined;
+    var out_pixels: [32 * 32 * 4]u8 = undefined;
+    var i: usize = 0;
+    while (i < bg_pixels.len) : (i += 4) {
+        bg_pixels[i] = 200;
+        bg_pixels[i + 1] = 200;
+        bg_pixels[i + 2] = 200;
+        bg_pixels[i + 3] = 255;
+        out_pixels[i] = 200;
+        out_pixels[i + 1] = 200;
+        out_pixels[i + 2] = 200;
+        out_pixels[i + 3] = 255;
+    }
+    const bg_fb: cpu_raster.Framebuffer = .{ .width = 32, .height = 32, .pixels = &bg_pixels };
+    var out_fb: cpu_raster.Framebuffer = .{ .width = 32, .height = 32, .pixels = &out_pixels };
+    evalCpu(&r, &bg_fb, &out_fb);
+
+    const center_off = (16 * 32 + 16) * 4;
+    const corner_off = 0;
+    try std.testing.expect(out_pixels[center_off] >= 198);
+    try std.testing.expect(out_pixels[corner_off] < 100);
+
+    var buf: [4096]u8 = undefined;
+    var w_w = std.Io.Writer.fixed(&buf);
+    try emitWgsl(&r, &w_w);
+    try std.testing.expect(std.mem.indexOf(u8, w_w.buffered(), "v_f") != null);
+
+    var w_m = std.Io.Writer.fixed(&buf);
+    try emitMetal(&r, &w_m);
+    try std.testing.expect(std.mem.indexOf(u8, w_m.buffered(), "v_f") != null);
+
+    var w_g = std.Io.Writer.fixed(&buf);
+    try emitWebGl2(&r, &w_g);
+    try std.testing.expect(std.mem.indexOf(u8, w_g.buffered(), "v_f") != null);
 }
