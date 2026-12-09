@@ -17,7 +17,9 @@ const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_NOBITS: u32 = 8;
+const SHT_REL: u32 = 9;
 
+const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const STV_DEFAULT: u8 = 0;
@@ -25,10 +27,26 @@ const STV_HIDDEN: u8 = 2;
 const STV_PROTECTED: u8 = 3;
 const SHN_UNDEF: u16 = 0;
 
-// AArch64 Local-Exec TLS relocations (544..=559, including
-// R_AARCH64_TLSLE_ADD_TPREL_HI12 = 549) are invalid in shared libraries (.so).
 const R_AARCH64_TLSLE_FIRST: u32 = 544;
 const R_AARCH64_TLSLE_LAST: u32 = 559;
+const R_AARCH64_TLSLE_LDST128_TPREL_LO12: u32 = 570;
+const R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC: u32 = 571;
+
+const R_AARCH64_MOVW_UABS_G0: u32 = 263;
+const R_AARCH64_MOVW_UABS_G3: u32 = 269;
+const R_AARCH64_MOVW_SABS_G0: u32 = 270;
+const R_AARCH64_MOVW_SABS_G2: u32 = 272;
+
+const R_AARCH64_LD_PREL_LO19: u32 = 273;
+const R_AARCH64_ADR_PREL_LO21: u32 = 274;
+const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
+const R_AARCH64_ADR_PREL_PG_HI21_NC: u32 = 276;
+const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
+const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278;
+const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
+const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
+const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
+const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 
 pub const REQUIRED_SYMBOLS = [_][]const u8{
     "burin_kernel_create",
@@ -54,6 +72,31 @@ pub const AuditError = error{
     NonPicRelocationFound,
     MissingExportedSymbol,
 };
+
+fn isUnconditionalNonPicReloc(r_type: u32) bool {
+    if (r_type >= R_AARCH64_TLSLE_FIRST and r_type <= R_AARCH64_TLSLE_LAST) return true;
+    if (r_type == R_AARCH64_TLSLE_LDST128_TPREL_LO12 or r_type == R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC) return true;
+    if (r_type >= R_AARCH64_MOVW_UABS_G0 and r_type <= R_AARCH64_MOVW_UABS_G3) return true;
+    if (r_type >= R_AARCH64_MOVW_SABS_G0 and r_type <= R_AARCH64_MOVW_SABS_G2) return true;
+    return false;
+}
+
+fn isDirectSymbolAddrReloc(r_type: u32) bool {
+    return switch (r_type) {
+        R_AARCH64_LD_PREL_LO19,
+        R_AARCH64_ADR_PREL_LO21,
+        R_AARCH64_ADR_PREL_PG_HI21,
+        R_AARCH64_ADR_PREL_PG_HI21_NC,
+        R_AARCH64_ADD_ABS_LO12_NC,
+        R_AARCH64_LDST8_ABS_LO12_NC,
+        R_AARCH64_LDST16_ABS_LO12_NC,
+        R_AARCH64_LDST32_ABS_LO12_NC,
+        R_AARCH64_LDST64_ABS_LO12_NC,
+        R_AARCH64_LDST128_ABS_LO12_NC,
+        => true,
+        else => false,
+    };
+}
 
 fn readU16(bytes: []const u8, off: usize) AuditError!u16 {
     if (off > bytes.len or bytes.len - off < 2) return error.InvalidElf;
@@ -149,17 +192,48 @@ fn auditElf64Object(obj: []const u8, summary: *AuditSummary) AuditError!void {
                     }
                 }
             }
-        } else if (sh_type == SHT_RELA) {
+        } else if (sh_type == SHT_RELA or sh_type == SHT_REL) {
+            const min_entsize: usize = if (sh_type == SHT_RELA) 24 else 16;
             const sec = try sectionSlice(obj, try readU64(obj, sh + 24), try readU64(obj, sh + 32));
             const entsize = std.math.cast(usize, try readU64(obj, sh + 56)) orelse return error.InvalidElf;
-            if (entsize < 24) return error.InvalidElf;
+            if (entsize < min_entsize) return error.InvalidElf;
+
+            const sh_link = try readU32(obj, sh + 40);
+            var linked_symtab: ?[]const u8 = null;
+            var linked_sym_entsize: usize = 0;
+            if (sh_link != 0) {
+                if (sh_link >= shnum) return error.InvalidElf;
+                const sym_sh = shoff + @as(usize, sh_link) * shentsize;
+                if ((try readU32(obj, sym_sh + 4)) == SHT_SYMTAB) {
+                    const sym_entsize = std.math.cast(usize, try readU64(obj, sym_sh + 56)) orelse return error.InvalidElf;
+                    if (sym_entsize < 24) return error.InvalidElf;
+                    linked_symtab = try sectionSlice(obj, try readU64(obj, sym_sh + 24), try readU64(obj, sym_sh + 32));
+                    linked_sym_entsize = sym_entsize;
+                }
+            }
+
             const rel_count = sec.len / entsize;
             var r: usize = 0;
             while (r < rel_count) : (r += 1) {
                 const rel_off = r * entsize;
                 const r_info = try readU64(sec, rel_off + 8);
                 const r_type: u32 = @truncate(r_info);
-                if (r_type >= R_AARCH64_TLSLE_FIRST and r_type <= R_AARCH64_TLSLE_LAST) {
+                const r_sym: u32 = @truncate(r_info >> 32);
+
+                var bad = isUnconditionalNonPicReloc(r_type);
+                if (!bad and isDirectSymbolAddrReloc(r_type) and r_sym != 0) {
+                    const symtab = linked_symtab orelse return error.InvalidElf;
+                    const sym_off = std.math.mul(usize, @as(usize, r_sym), linked_sym_entsize) catch return error.InvalidElf;
+                    const sym_end = std.math.add(usize, sym_off, linked_sym_entsize) catch return error.InvalidElf;
+                    if (sym_end > symtab.len) return error.InvalidElf;
+                    const bind = symtab[sym_off + 4] >> 4;
+                    const vis = symtab[sym_off + 5] & 0x3;
+                    if ((bind == STB_GLOBAL or bind == STB_WEAK) and vis == STV_DEFAULT) {
+                        bad = true;
+                    }
+                }
+
+                if (bad) {
                     if (summary.non_pic_relocations == 0) summary.first_bad_reloc = r_type;
                     summary.non_pic_relocations += 1;
                 }
@@ -217,6 +291,56 @@ pub fn auditArchive(bytes: []const u8) AuditError!AuditSummary {
     return summary;
 }
 
+fn runAndroidSharedLinkProbe(
+    alloc: std.mem.Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    zig_exe: []const u8,
+    archive_path: []const u8,
+) !void {
+    const tmp_dir = environ_map.get("TMPDIR") orelse
+        environ_map.get("TEMP") orelse
+        environ_map.get("TMP") orelse ".";
+    const path_hash = std.hash.Wyhash.hash(0, archive_path);
+    const out_name = try std.fmt.allocPrint(alloc, "burin-pic-probe-{x:0>16}.so", .{path_hash});
+    const out_path = try std.fs.path.join(alloc, &.{ tmp_dir, out_name });
+    defer Io.Dir.cwd().deleteFile(io, out_path) catch {};
+
+    const result = try std.process.run(alloc, io, .{
+        .argv = &.{
+            zig_exe,
+            "cc",
+            "-target",
+            "aarch64-linux-android",
+            "-shared",
+            "-nostdlib",
+            "-Wl,--whole-archive",
+            archive_path,
+            "-Wl,--no-whole-archive",
+            "-Wl,--allow-shlib-undefined",
+            "-o",
+            out_path,
+        },
+        .environ_map = environ_map,
+    });
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+
+    switch (result.term) {
+        .exited => |code| if (code == 0) return,
+        else => {},
+    }
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buf);
+    try stderr_writer.interface.print(
+        "c-abi-archive-audit FAIL ({s}): aarch64-linux-android -shared --whole-archive link probe rejected archive\n{s}\n",
+        .{ archive_path, result.stderr },
+    );
+    try stderr_writer.interface.flush();
+    return error.SharedLinkProbeFailed;
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const io = init.io;
@@ -226,10 +350,11 @@ pub fn main(init: std.process.Init) !void {
     const archive_path = args_it.next() orelse {
         var stderr_buf: [1024]u8 = undefined;
         var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buf);
-        try stderr_writer.interface.print("usage: c-abi-archive-audit <path-to-libburin.a>\n", .{});
+        try stderr_writer.interface.print("usage: c-abi-archive-audit <path-to-libburin.a> [path-to-zig]\n", .{});
         try stderr_writer.interface.flush();
         std.process.exit(2);
     };
+    const zig_exe = args_it.next() orelse init.environ_map.get("ZIG") orelse "zig";
 
     const bytes = try Io.Dir.cwd().readFileAlloc(io, archive_path, alloc, .limited(MAX_ARCHIVE_BYTES));
     const summary = auditArchive(bytes) catch |err| {
@@ -240,10 +365,14 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
+    runAndroidSharedLinkProbe(alloc, io, init.environ_map, zig_exe, archive_path) catch {
+        std.process.exit(1);
+    };
+
     var stdout_buf: [2048]u8 = undefined;
     var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
     try stdout_writer.interface.print(
-        "c-abi-archive-audit: PASS ({d} ELF objects, {d} exported symbols, {d}/{d} required C-ABI symbols, 0 TLSLE relocations)\n",
+        "c-abi-archive-audit: PASS ({d} ELF objects, {d} exported symbols, {d}/{d} required C-ABI symbols, 0 non-PIC relocations, -shared --whole-archive link OK)\n",
         .{ summary.elf_objects, summary.exported_symbols, REQUIRED_SYMBOLS.len, REQUIRED_SYMBOLS.len },
     );
     try stdout_writer.interface.flush();
@@ -253,6 +382,9 @@ const SyntheticOpts = struct {
     machine: u16 = EM_AARCH64,
     sym_visibility: u8 = STV_DEFAULT,
     nobits_size: u64 = 0,
+    reloc_section_type: u32 = SHT_RELA,
+    reloc_sym_index: u32 = 0,
+    extra_local_sym: bool = false,
 };
 
 fn buildSyntheticArchive(
@@ -273,12 +405,14 @@ fn buildSyntheticArchive(
         try strtab.append(alloc, 0);
     }
 
-    const symtab_size: usize = (1 + symbols.len) * 24;
-    const rela_size: usize = reloc_types.len * 24;
+    const extra_count: usize = if (opts.extra_local_sym) 1 else 0;
+    const symtab_size: usize = (1 + symbols.len + extra_count) * 24;
+    const rel_entsize: usize = if (opts.reloc_section_type == SHT_REL) 16 else 24;
+    const rel_size: usize = reloc_types.len * rel_entsize;
     const strtab_off: usize = 64;
     const symtab_off: usize = std.mem.alignForward(usize, strtab_off + strtab.items.len, 8);
-    const rela_off: usize = symtab_off + symtab_size;
-    const shoff: usize = rela_off + rela_size;
+    const rel_off: usize = symtab_off + symtab_size;
+    const shoff: usize = rel_off + rel_size;
     const shnum: usize = if (opts.nobits_size > 0) 5 else 4;
     const total_elf: usize = shoff + shnum * 64;
 
@@ -307,19 +441,24 @@ fn buildSyntheticArchive(
         elf[base + 5] = opts.sym_visibility;
         std.mem.writeInt(u16, elf[base + 6 ..][0..2], 1, .little);
     }
-
-    for (reloc_types, 0..) |rtype, i| {
-        const base = rela_off + i * 24;
-        std.mem.writeInt(u64, elf[base + 8 ..][0..8], @as(u64, rtype), .little);
+    if (opts.extra_local_sym) {
+        const base = symtab_off + (symbols.len + 1) * 24;
+        elf[base + 4] = (STB_LOCAL << 4) | 1;
+        elf[base + 5] = STV_DEFAULT;
+        std.mem.writeInt(u16, elf[base + 6 ..][0..2], 1, .little);
     }
 
-    // Section 1: SHT_STRTAB
+    for (reloc_types, 0..) |rtype, i| {
+        const base = rel_off + i * rel_entsize;
+        const r_info: u64 = (@as(u64, opts.reloc_sym_index) << 32) | @as(u64, rtype);
+        std.mem.writeInt(u64, elf[base + 8 ..][0..8], r_info, .little);
+    }
+
     const sh1 = shoff + 64;
     std.mem.writeInt(u32, elf[sh1 + 4 ..][0..4], SHT_STRTAB, .little);
     std.mem.writeInt(u64, elf[sh1 + 24 ..][0..8], strtab_off, .little);
     std.mem.writeInt(u64, elf[sh1 + 32 ..][0..8], strtab.items.len, .little);
 
-    // Section 2: SHT_SYMTAB (linked to section 1)
     const sh2 = shoff + 128;
     std.mem.writeInt(u32, elf[sh2 + 4 ..][0..4], SHT_SYMTAB, .little);
     std.mem.writeInt(u64, elf[sh2 + 24 ..][0..8], symtab_off, .little);
@@ -327,14 +466,13 @@ fn buildSyntheticArchive(
     std.mem.writeInt(u32, elf[sh2 + 40 ..][0..4], 1, .little);
     std.mem.writeInt(u64, elf[sh2 + 56 ..][0..8], 24, .little);
 
-    // Section 3: SHT_RELA
     const sh3 = shoff + 192;
-    std.mem.writeInt(u32, elf[sh3 + 4 ..][0..4], SHT_RELA, .little);
-    std.mem.writeInt(u64, elf[sh3 + 24 ..][0..8], rela_off, .little);
-    std.mem.writeInt(u64, elf[sh3 + 32 ..][0..8], rela_size, .little);
-    std.mem.writeInt(u64, elf[sh3 + 56 ..][0..8], 24, .little);
+    std.mem.writeInt(u32, elf[sh3 + 4 ..][0..4], opts.reloc_section_type, .little);
+    std.mem.writeInt(u64, elf[sh3 + 24 ..][0..8], rel_off, .little);
+    std.mem.writeInt(u64, elf[sh3 + 32 ..][0..8], rel_size, .little);
+    std.mem.writeInt(u32, elf[sh3 + 40 ..][0..4], 2, .little);
+    std.mem.writeInt(u64, elf[sh3 + 56 ..][0..8], rel_entsize, .little);
 
-    // Optional Section 4: SHT_NOBITS (.bss larger than file size)
     if (opts.nobits_size > 0) {
         const sh4 = shoff + 256;
         std.mem.writeInt(u32, elf[sh4 + 4 ..][0..4], SHT_NOBITS, .little);
@@ -358,10 +496,12 @@ fn buildSyntheticArchive(
     return ar.toOwnedSlice(alloc);
 }
 
-test "auditArchive accepts valid PIC AArch64 ELF archive with large SHT_NOBITS section" {
+test "auditArchive accepts valid PIC AArch64 ELF archive with local ADR_PREL, TLSDESC, and large SHT_NOBITS" {
     const alloc = std.testing.allocator;
-    const ar = try buildSyntheticArchive(alloc, &REQUIRED_SYMBOLS, &.{ 275, 283 }, .{
+    const ar = try buildSyntheticArchive(alloc, &REQUIRED_SYMBOLS, &.{ 275, 283, 562, 563, 564, 569 }, .{
         .nobits_size = 16 * 1024 * 1024,
+        .extra_local_sym = true,
+        .reloc_sym_index = @intCast(REQUIRED_SYMBOLS.len + 1),
     });
     defer alloc.free(ar);
 
@@ -371,12 +511,43 @@ test "auditArchive accepts valid PIC AArch64 ELF archive with large SHT_NOBITS s
     try std.testing.expectEqual(@as(usize, 0), summary.non_pic_relocations);
 }
 
-test "auditArchive rejects R_AARCH64_TLSLE_ADD_TPREL_HI12 non-PIC relocation" {
+test "auditArchive rejects TLSLE relocations in SHT_RELA and SHT_REL including 128-bit 570/571" {
     const alloc = std.testing.allocator;
-    const ar = try buildSyntheticArchive(alloc, &REQUIRED_SYMBOLS, &.{549}, .{});
-    defer alloc.free(ar);
 
-    try std.testing.expectError(error.NonPicRelocationFound, auditArchive(ar));
+    for ([_]u32{ 549, 570, 571 }) |rtype| {
+        const ar_rela = try buildSyntheticArchive(alloc, &REQUIRED_SYMBOLS, &.{rtype}, .{});
+        defer alloc.free(ar_rela);
+        try std.testing.expectError(error.NonPicRelocationFound, auditArchive(ar_rela));
+    }
+
+    const ar_rel = try buildSyntheticArchive(alloc, &REQUIRED_SYMBOLS, &.{549}, .{
+        .reloc_section_type = SHT_REL,
+    });
+    defer alloc.free(ar_rel);
+    try std.testing.expectError(error.NonPicRelocationFound, auditArchive(ar_rel));
+}
+
+test "auditArchive rejects MOVW_UABS and interposable ADR_PREL/LDST32_ABS_LO12_NC non-PIC relocations" {
+    const alloc = std.testing.allocator;
+
+    for ([_]u32{ R_AARCH64_MOVW_UABS_G0, R_AARCH64_MOVW_UABS_G3 }) |rtype| {
+        const ar_movw = try buildSyntheticArchive(alloc, &REQUIRED_SYMBOLS, &.{rtype}, .{});
+        defer alloc.free(ar_movw);
+        try std.testing.expectError(error.NonPicRelocationFound, auditArchive(ar_movw));
+    }
+
+    for ([_]u32{
+        R_AARCH64_LD_PREL_LO19,
+        R_AARCH64_ADR_PREL_LO21,
+        R_AARCH64_ADR_PREL_PG_HI21,
+        R_AARCH64_LDST32_ABS_LO12_NC,
+    }) |rtype| {
+        const ar_sym = try buildSyntheticArchive(alloc, &REQUIRED_SYMBOLS, &.{rtype}, .{
+            .reloc_sym_index = 1,
+        });
+        defer alloc.free(ar_sym);
+        try std.testing.expectError(error.NonPicRelocationFound, auditArchive(ar_sym));
+    }
 }
 
 test "auditArchive rejects hidden C-ABI symbols and non-AArch64 ELF objects" {
