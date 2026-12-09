@@ -6,6 +6,12 @@ const instance = @import("instance.zig");
 /// Maximum number of dock items supported without heap allocation.
 pub const MAX_DOCK_ITEMS: usize = 32;
 
+/// Errors returned when dock magnification inputs violate allocation-free capacity bounds.
+pub const DockError = error{
+    TooManyItems,
+    OutputBufferTooSmall,
+};
+
 /// Configuration for deterministic Gaussian neighbor magnification on a floating dock.
 pub const DockMagnifyConfig = struct {
     /// Resting icon width and height in logical pixels.
@@ -71,11 +77,10 @@ pub fn computeTargetScales(
     pointer_x: ?f32,
     config: DockMagnifyConfig,
     out_scales: []f32,
-) TargetScaleResult {
+) DockError!TargetScaleResult {
     config.assertValid();
-    assert(std.math.isFinite(center_x));
-    assert(count <= MAX_DOCK_ITEMS);
-    assert(out_scales.len >= count);
+    if (count > MAX_DOCK_ITEMS) return error.TooManyItems;
+    if (out_scales.len < count) return error.OutputBufferTooSmall;
 
     if (count == 0) {
         const w = config.padding_x * 2.0;
@@ -86,6 +91,12 @@ pub fn computeTargetScales(
     const gaps_w: f32 = if (count > 1) @as(f32, @floatFromInt(count - 1)) * config.gap_px else 0.0;
     const resting_inner: f32 = n_f * config.base_size + gaps_w;
     const resting_width: f32 = resting_inner + config.padding_x * 2.0;
+
+    if (!std.math.isFinite(center_x)) {
+        @memset(out_scales[0..count], 1.0);
+        return .{ .total_width = resting_width, .resting_width = resting_width, .active_index = null };
+    }
+
     const start_x: f32 = center_x - resting_inner * 0.5;
     const step_x: f32 = config.base_size + config.gap_px;
 
@@ -98,9 +109,7 @@ pub fn computeTargetScales(
 
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        const item_cx = start_x + (@as(f32, @floatFromInt(i)) + 0.5) * config.base_size +
-            @as(f32, @floatFromInt(i)) * config.gap_px;
-        _ = step_x;
+        const item_cx = start_x + config.base_size * 0.5 + @as(f32, @floatFromInt(i)) * step_x;
         const scale = if (ptr_opt) |px| blk: {
             const dx = item_cx - px;
             const adx = @abs(dx);
@@ -140,10 +149,38 @@ pub const DockLayout = struct {
     items: [MAX_DOCK_ITEMS]DockItemLayout = @splat(.{}),
     hovered_index: ?usize = null,
 
+    pub fn effectiveCount(self: *const DockLayout) usize {
+        return @min(self.item_count, MAX_DOCK_ITEMS);
+    }
+
     pub fn slice(self: *const DockLayout) []const DockItemLayout {
-        return self.items[0..self.item_count];
+        return self.items[0..self.effectiveCount()];
     }
 };
+
+fn resolveHoveredFromItems(items: []const DockItemLayout, pointer_x: ?f32) ?usize {
+    const px = pointer_x orelse return null;
+    if (!std.math.isFinite(px) or items.len == 0) return null;
+
+    // 1. Exact horizontal hit against solved magnified icon rectangles.
+    for (items, 0..) |item, idx| {
+        const left = item.rect[0];
+        const right = left + item.rect[2];
+        if (px >= left and px <= right) return idx;
+    }
+
+    // 2. Gap hit strictly between adjacent icons (no outer-edge overhang or ULP dead zone).
+    if (items.len < 2) return null;
+    var i: usize = 0;
+    while (i + 1 < items.len) : (i += 1) {
+        const right_i = items[i].rect[0] + items[i].rect[2];
+        const left_next = items[i + 1].rect[0];
+        if (px > right_i and px < left_next) {
+            return if (px - right_i <= left_next - px) i else i + 1;
+        }
+    }
+    return null;
+}
 
 /// Allocation-free, spring-driven Gaussian neighbor magnifier for floating docks.
 /// Drives each icon scale through `burin.spring.SpringTrack` with velocity-preserving
@@ -153,14 +190,18 @@ pub const DockMagnifier = struct {
     config: DockMagnifyConfig = .{},
     tracks: [MAX_DOCK_ITEMS]spring.SpringTrack = @splat(.{}),
     hovered_index: ?usize = null,
+    pointer_x: ?f32 = null,
+    last_center_x: f32 = 0.0,
 
-    pub fn init(item_count: usize, config: DockMagnifyConfig) DockMagnifier {
-        assert(item_count <= MAX_DOCK_ITEMS);
+    pub fn init(item_count: usize, config: DockMagnifyConfig) DockError!DockMagnifier {
+        if (item_count > MAX_DOCK_ITEMS) return error.TooManyItems;
         config.assertValid();
         var mag: DockMagnifier = .{
             .item_count = item_count,
             .config = config,
             .hovered_index = null,
+            .pointer_x = null,
+            .last_center_x = 0.0,
         };
         var i: usize = 0;
         while (i < item_count) : (i += 1) {
@@ -169,40 +210,70 @@ pub const DockMagnifier = struct {
         return mag;
     }
 
+    pub fn effectiveCount(self: *const DockMagnifier) usize {
+        return @min(self.item_count, MAX_DOCK_ITEMS);
+    }
+
     /// Updates magnification targets for `pointer_x` (or `null` when pointer leaves the dock).
-    /// Existing per-icon spring velocities are preserved across retargeting.
+    /// Existing per-icon spring velocities are preserved across retargeting, and
+    /// `active_index` in the returned result matches the live solved `hovered_index`.
     pub fn setPointer(self: *DockMagnifier, center_x: f32, pointer_x: ?f32) TargetScaleResult {
+        const count = self.effectiveCount();
         var targets: [MAX_DOCK_ITEMS]f32 = @splat(1.0);
-        const res = computeTargetScales(
-            self.item_count,
+        var res = computeTargetScales(
+            count,
             center_x,
             pointer_x,
             self.config,
-            targets[0..self.item_count],
-        );
-        self.hovered_index = res.active_index;
+            targets[0..count],
+        ) catch unreachable;
+
+        if (!std.math.isFinite(center_x)) {
+            self.pointer_x = null;
+            self.hovered_index = null;
+        } else {
+            self.last_center_x = center_x;
+            self.pointer_x = if (pointer_x) |px| (if (std.math.isFinite(px)) px else null) else null;
+        }
+
         var i: usize = 0;
-        while (i < self.item_count) : (i += 1) {
+        while (i < count) : (i += 1) {
             self.tracks[i].retarget(targets[i], self.config.spring_cfg);
         }
+
+        if (self.pointer_x != null) {
+            const live_layout = self.solveLayout(self.last_center_x, 0.0);
+            self.hovered_index = live_layout.hovered_index;
+        } else {
+            self.hovered_index = null;
+        }
+        res.active_index = self.hovered_index;
         return res;
     }
 
     /// Advances all per-icon spring tracks by `dt_ns` nanoseconds.
     /// Returns `true` if any track remains active after stepping.
     pub fn step(self: *DockMagnifier, dt_ns: u64) bool {
+        const count = self.effectiveCount();
         var any_active = false;
         var i: usize = 0;
-        while (i < self.item_count) : (i += 1) {
+        while (i < count) : (i += 1) {
             _ = self.tracks[i].step(dt_ns);
             if (self.tracks[i].active) any_active = true;
+        }
+        if (self.pointer_x != null) {
+            const live_layout = self.solveLayout(self.last_center_x, 0.0);
+            self.hovered_index = live_layout.hovered_index;
+        } else {
+            self.hovered_index = null;
         }
         return any_active;
     }
 
     pub fn isSettled(self: *const DockMagnifier) bool {
+        const count = self.effectiveCount();
         var i: usize = 0;
-        while (i < self.item_count) : (i += 1) {
+        while (i < count) : (i += 1) {
             if (self.tracks[i].active) return false;
         }
         return true;
@@ -210,32 +281,38 @@ pub const DockMagnifier = struct {
 
     /// Solves the centered capsule rectangle and non-overlapping magnified icon rectangles
     /// anchored to `bottom_y` (bottom edge of the capsule in logical viewport pixels).
+    /// Resolves `hovered_index` directly against the solved magnified item rectangles.
     pub fn solveLayout(self: *const DockMagnifier, center_x: f32, bottom_y: f32) DockLayout {
         self.config.assertValid();
-        assert(std.math.isFinite(center_x) and std.math.isFinite(bottom_y));
 
+        const count = self.effectiveCount();
         var layout: DockLayout = .{
-            .item_count = self.item_count,
-            .hovered_index = self.hovered_index,
+            .item_count = count,
+            .hovered_index = null,
         };
+
+        if (!std.math.isFinite(center_x) or !std.math.isFinite(bottom_y)) {
+            layout.item_count = 0;
+            return layout;
+        }
 
         const capsule_h = self.config.base_size + self.config.padding_y * 2.0;
         const capsule_y = bottom_y - capsule_h;
 
-        if (self.item_count == 0) {
+        if (count == 0) {
             const capsule_w = self.config.padding_x * 2.0;
             layout.capsule_rect = .{ center_x - capsule_w * 0.5, capsule_y, capsule_w, capsule_h };
             return layout;
         }
 
-        const gaps_w: f32 = if (self.item_count > 1)
-            @as(f32, @floatFromInt(self.item_count - 1)) * self.config.gap_px
+        const gaps_w: f32 = if (count > 1)
+            @as(f32, @floatFromInt(count - 1)) * self.config.gap_px
         else
             0.0;
 
         var inner_w: f32 = gaps_w;
         var i: usize = 0;
-        while (i < self.item_count) : (i += 1) {
+        while (i < count) : (i += 1) {
             const s = std.math.clamp(self.tracks[i].value, 0.5, self.config.max_scale * 1.25);
             inner_w += self.config.base_size * s;
         }
@@ -249,7 +326,7 @@ pub const DockMagnifier = struct {
         var cursor_x = capsule_x + self.config.padding_x;
 
         i = 0;
-        while (i < self.item_count) : (i += 1) {
+        while (i < count) : (i += 1) {
             const s = std.math.clamp(self.tracks[i].value, 0.5, self.config.max_scale * 1.25);
             const sz = self.config.base_size * s;
             const norm_boost = std.math.clamp((s - 1.0) / scale_span, 0.0, 1.0);
@@ -264,6 +341,11 @@ pub const DockMagnifier = struct {
             };
             cursor_x += sz + self.config.gap_px;
         }
+
+        layout.hovered_index = resolveHoveredFromItems(
+            layout.items[0..count],
+            self.pointer_x,
+        );
 
         return layout;
     }
@@ -280,6 +362,7 @@ pub const DockMagnifier = struct {
     ) usize {
         _ = self;
         var written: usize = 0;
+        const count = layout.effectiveCount();
 
         // 1. Subtle specular capsule rim (the glass blur/refraction itself runs via MaterialPack/EffectRecipe).
         if (written < out_instances.len) {
@@ -296,7 +379,7 @@ pub const DockMagnifier = struct {
             written += 1;
         }
 
-        // 2. Standard Instance tiles for each dock item (strictly monotonic z_order).
+        // 2. Standard Instance tiles for each dock item (monotonically non-decreasing z_order with saturation).
         for (layout.slice(), 0..) |item, idx| {
             if (written >= out_instances.len) break;
             const col: [4]f32 = if (idx < colors.len) colors[idx] else .{ 0.24, 0.56, 0.94, 1.0 };
@@ -308,14 +391,14 @@ pub const DockMagnifier = struct {
                 .fill_rgba = col,
                 .border_rgba = if (is_hovered) .{ 1.0, 1.0, 1.0, 0.85 } else .{ 1.0, 1.0, 1.0, 0.28 },
                 .border_width = if (is_hovered) 1.5 else 1.0,
-                .z_order = z_base + 2,
+                .z_order = z_base +| 2,
             };
             written += 1;
         }
 
-        // 3. Active indicator pip below hovered icon (emitted after tiles to preserve monotonic z_order).
+        // 3. Active indicator pip below hovered icon (emitted after tiles to preserve non-decreasing z_order).
         if (layout.hovered_index) |hi| {
-            if (hi < layout.item_count and written < out_instances.len) {
+            if (hi < count and written < out_instances.len) {
                 const item = layout.items[hi];
                 const dot_sz: f32 = 4.0;
                 const dot_x = item.rect[0] + (item.rect[2] - dot_sz) * 0.5;
@@ -324,7 +407,7 @@ pub const DockMagnifier = struct {
                     .rect = .{ dot_x, dot_y, dot_sz, dot_sz },
                     .radii = .{ 2.0, 2.0, 2.0, 2.0 },
                     .fill_rgba = .{ 0.94, 0.98, 1.0, 0.95 },
-                    .z_order = z_base + 3,
+                    .z_order = z_base +| 3,
                 };
                 written += 1;
             }
@@ -360,13 +443,13 @@ test "computeTargetScales expands dock width on hover and identifies active icon
         .padding_x = 12.0,
     };
     var resting: [5]f32 = undefined;
-    const rest_res = computeTargetScales(5, 400.0, null, cfg, &resting);
+    const rest_res = try computeTargetScales(5, 400.0, null, cfg, &resting);
     try std.testing.expectEqual(@as(?usize, null), rest_res.active_index);
     try std.testing.expectApproxEqAbs(rest_res.resting_width, rest_res.total_width, 1e-4);
     for (resting) |s| try std.testing.expectEqual(@as(f32, 1.0), s);
 
     var hovered: [5]f32 = undefined;
-    const hover_res = computeTargetScales(5, 400.0, 400.0, cfg, &hovered);
+    const hover_res = try computeTargetScales(5, 400.0, 400.0, cfg, &hovered);
     try std.testing.expectEqual(@as(?usize, 2), hover_res.active_index);
     try std.testing.expect(hover_res.total_width > rest_res.resting_width + 20.0);
     try std.testing.expectApproxEqAbs(@as(f32, 1.6), hovered[2], 1e-5);
@@ -374,9 +457,98 @@ test "computeTargetScales expands dock width on hover and identifies active icon
     try std.testing.expect(hovered[2] > hovered[1] and hovered[1] > hovered[0]);
 }
 
+test "bounds checks and non-finite coordinates hold unconditionally across optimization modes" {
+    const cfg: DockMagnifyConfig = .{};
+    var small_buf: [2]f32 = undefined;
+    try std.testing.expectError(error.TooManyItems, computeTargetScales(MAX_DOCK_ITEMS + 1, 400.0, null, cfg, &small_buf));
+    try std.testing.expectError(error.OutputBufferTooSmall, computeTargetScales(4, 400.0, null, cfg, &small_buf));
+    try std.testing.expectError(error.TooManyItems, DockMagnifier.init(MAX_DOCK_ITEMS + 1, cfg));
+
+    // Non-finite center_x falls back cleanly to resting scales without UB.
+    var scales: [3]f32 = undefined;
+    const nan_res = try computeTargetScales(3, std.math.nan(f32), 100.0, cfg, &scales);
+    try std.testing.expectEqual(@as(?usize, null), nan_res.active_index);
+    for (scales) |s| try std.testing.expectEqual(@as(f32, 1.0), s);
+
+    // Mutating item_count past MAX_DOCK_ITEMS on DockLayout/DockMagnifier stays safely clamped.
+    var bad_layout: DockLayout = .{
+        .item_count = MAX_DOCK_ITEMS + 9,
+        .hovered_index = MAX_DOCK_ITEMS + 3,
+    };
+    try std.testing.expectEqual(MAX_DOCK_ITEMS, bad_layout.slice().len);
+
+    var mag = try DockMagnifier.init(3, cfg);
+    _ = mag.setPointer(std.math.inf(f32), 400.0);
+    try std.testing.expectEqual(@as(?usize, null), mag.hovered_index);
+    try std.testing.expectEqual(@as(?f32, null), mag.pointer_x);
+
+    const bad_coord_layout = mag.solveLayout(std.math.nan(f32), 700.0);
+    try std.testing.expectEqual(@as(usize, 0), bad_coord_layout.item_count);
+    try std.testing.expectEqual(@as(?usize, null), bad_coord_layout.hovered_index);
+
+    var inst_buf: [MAX_DOCK_ITEMS + 4]instance.Instance = undefined;
+    const written = mag.emitInstances(&bad_layout, &.{}, 10, &inst_buf);
+    // Capsule + MAX_DOCK_ITEMS tiles; OOB hovered_index must be ignored.
+    try std.testing.expectEqual(MAX_DOCK_ITEMS + 1, written);
+}
+
+test "hovered_index tracks solved magnified item rects, interior gaps, and pointer leave" {
+    const cfg: DockMagnifyConfig = .{};
+    var mag = try DockMagnifier.init(7, cfg);
+
+    // Pointer x=264 sits closer to resting item 0 (cx=238) than resting item 1 (cx=292),
+    // but after magnification settles, x=264 falls inside solved item 1's rect.
+    _ = mag.setPointer(400.0, 264.0);
+    const frame_ns: u64 = 16_666_666;
+    var steps: u32 = 0;
+    while (steps < 240) : (steps += 1) {
+        if (!mag.step(frame_ns)) break;
+    }
+    try std.testing.expect(mag.isSettled());
+
+    const layout = mag.solveLayout(400.0, 700.0);
+    const item1 = layout.items[1].rect;
+    try std.testing.expect(264.0 >= item1[0] and 264.0 <= item1[0] + item1[2]);
+    try std.testing.expectEqual(@as(?usize, 1), layout.hovered_index);
+    try std.testing.expectEqual(@as(?usize, 1), mag.hovered_index);
+
+    // Gap strictly between items 0 and 1 picks the closer edge; outer padding returns null.
+    const item0 = layout.items[0].rect;
+    const gap_near_0 = item0[0] + item0[2] + 2.0;
+    const gap_near_1 = item1[0] - 2.0;
+    try std.testing.expectEqual(@as(?usize, 0), resolveHoveredFromItems(layout.slice(), gap_near_0));
+    try std.testing.expectEqual(@as(?usize, 1), resolveHoveredFromItems(layout.slice(), gap_near_1));
+    try std.testing.expectEqual(@as(?usize, null), resolveHoveredFromItems(layout.slice(), item0[0] - 1.0));
+    const last = layout.items[6].rect;
+    try std.testing.expectEqual(@as(?usize, null), resolveHoveredFromItems(layout.slice(), last[0] + last[2] + 1.0));
+
+    // Pointer leave clears hovered_index immediately and stays null across step().
+    const leave_res = mag.setPointer(400.0, null);
+    try std.testing.expectEqual(@as(?usize, null), leave_res.active_index);
+    try std.testing.expectEqual(@as(?usize, null), mag.hovered_index);
+    _ = mag.step(frame_ns);
+    try std.testing.expectEqual(@as(?usize, null), mag.hovered_index);
+    try std.testing.expectEqual(@as(?usize, null), mag.solveLayout(400.0, 700.0).hovered_index);
+}
+
+test "emitInstances saturates z_order safely near maxInt(u32)" {
+    const cfg: DockMagnifyConfig = .{};
+    var mag = try DockMagnifier.init(3, cfg);
+    _ = mag.setPointer(400.0, 400.0);
+    const layout = mag.solveLayout(400.0, 700.0);
+
+    var inst_buf: [8]instance.Instance = undefined;
+    const z_near_max: u32 = std.math.maxInt(u32) - 1;
+    const count = mag.emitInstances(&layout, &.{}, z_near_max, &inst_buf);
+    try std.testing.expectEqual(@as(usize, 5), count);
+    try std.testing.expectEqual(z_near_max, inst_buf[0].z_order);
+    try std.testing.expectEqual(std.math.maxInt(u32), inst_buf[1].z_order);
+    try std.testing.expectEqual(std.math.maxInt(u32), inst_buf[4].z_order);
+}
+
 test "DockMagnifier retargets mid-flight preserving velocity and produces non-overlapping centered layout" {
     const cfg: DockMagnifyConfig = .{};
-    var mag = DockMagnifier.init(7, cfg);
+    var mag = try DockMagnifier.init(7, cfg);
     try std.testing.expect(mag.isSettled());
 
     // Hover item 1 (left of center).

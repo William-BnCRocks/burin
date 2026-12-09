@@ -93,7 +93,7 @@ fn runSweep(alloc: std.mem.Allocator) !u64 {
         .padding_y = 8.0,
         .lift_px = 8.0,
     };
-    var mag = burin.fx.DockMagnifier.init(ICON_COUNT, cfg);
+    var mag = try burin.fx.DockMagnifier.init(ICON_COUNT, cfg);
 
     const upload = try alloc.create(burin.gpu.FrameUpload);
     const byte_len: usize = @as(usize, VIEW_W) * @as(usize, VIEW_H) * 4;
@@ -114,28 +114,50 @@ fn runSweep(alloc: std.mem.Allocator) !u64 {
     };
     const frame_ns: u64 = 16_666_666;
 
-    // Deterministic pointer timeline: rest -> hover left -> mid-flight retarget right -> leave.
+    const resting_inner: f32 = @as(f32, @floatFromInt(ICON_COUNT)) * cfg.base_size +
+        @as(f32, @floatFromInt(ICON_COUNT - 1)) * cfg.gap_px;
+    const start_x: f32 = center_x - resting_inner * 0.5;
+    const step_x: f32 = cfg.base_size + cfg.gap_px;
+
+    // Deterministic pointer timeline: rest -> sweep across all 7 icons (with mid-flight retarget check) -> leave.
     var replay_hash: u64 = 0xcbf29ce484222325;
     var checked_velocity_preserve = false;
     var verified_tooltip_safe_area = false;
+    var visited_icons: [ICON_COUNT]bool = @splat(false);
 
+    const leave_frame: u32 = 1 + ICON_COUNT * 2;
+    const total_frames: u32 = leave_frame + 2;
     var frame: u32 = 0;
-    while (frame < 16) : (frame += 1) {
-        if (frame == 1) {
-            _ = mag.setPointer(center_x, center_x - 88.0);
-        } else if (frame == 4) {
-            // Verify velocity preservation on mid-flight retarget.
-            const prev_vel = mag.tracks[1].velocity;
-            if (prev_vel <= 0.0) return error.ExpectedPositiveSpringVelocity;
-            _ = mag.setPointer(center_x, center_x + 88.0);
-            if (mag.tracks[1].velocity != prev_vel) return error.VelocityNotPreserved;
-            checked_velocity_preserve = true;
-        } else if (frame == 12) {
+    while (frame < total_frames) : (frame += 1) {
+        if (frame >= 1 and frame < leave_frame) {
+            const sweep_step = frame - 1;
+            if (sweep_step % 2 == 0) {
+                const target_icon: usize = sweep_step / 2;
+                const target_x = start_x + cfg.base_size * 0.5 + @as(f32, @floatFromInt(target_icon)) * step_x;
+                if (target_icon == 1) {
+                    // Verify velocity preservation on mid-flight retarget away from icon 0.
+                    const prev_vel = mag.tracks[0].velocity;
+                    if (prev_vel <= 0.0) return error.ExpectedPositiveSpringVelocity;
+                    _ = mag.setPointer(center_x, target_x);
+                    if (mag.tracks[0].velocity != prev_vel) return error.VelocityNotPreserved;
+                    checked_velocity_preserve = true;
+                } else {
+                    _ = mag.setPointer(center_x, target_x);
+                }
+            }
+        } else if (frame == leave_frame) {
             _ = mag.setPointer(center_x, null);
         }
 
         _ = mag.step(frame_ns);
         const dock_layout = mag.solveLayout(center_x, bottom_y);
+
+        if (dock_layout.hovered_index != mag.hovered_index) {
+            return error.HoveredIndexMismatch;
+        }
+        if ((frame == 0 or frame >= leave_frame) and dock_layout.hovered_index != null) {
+            return error.UnexpectedHoverWhenResting;
+        }
 
         // Verify adjacent dock icons never overlap and stay strictly inside viewport.
         if (dock_layout.capsule_rect[0] < bounds.safe_area[3] or
@@ -184,6 +206,7 @@ fn runSweep(alloc: std.mem.Allocator) !u64 {
 
         // Continuous-curvature L5 squircle overlay on active icon + anchored floating pill tooltip.
         if (dock_layout.hovered_index) |hi| {
+            visited_icons[hi] = true;
             const active = dock_layout.items[hi];
             const sq_recipe = try DockPack.recipeFor(
                 DockPack.idOf("dock_squircle"),
@@ -250,6 +273,9 @@ fn runSweep(alloc: std.mem.Allocator) !u64 {
 
     if (!checked_velocity_preserve) return error.MissingVelocityCheck;
     if (!verified_tooltip_safe_area) return error.MissingTooltipCheck;
+    for (visited_icons) |visited| {
+        if (!visited) return error.IncompleteIconSweep;
+    }
     return replay_hash;
 }
 
