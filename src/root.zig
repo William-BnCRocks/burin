@@ -55,6 +55,7 @@ pub const cpu_raster = @import("cpu_raster.zig");
 pub const effect_ir = @import("effect_ir.zig");
 pub const materials = @import("materials.zig");
 pub const fx = @import("fx.zig");
+pub const grid_morph = @import("grid_morph.zig");
 pub const store_studio = @import("store_studio.zig");
 pub const gpu = @import("gpu.zig");
 pub const parity = @import("parity.zig");
@@ -124,6 +125,7 @@ test {
     _ = effect_ir;
     _ = materials;
     _ = fx;
+    _ = grid_morph;
     _ = store_studio;
     _ = gpu;
     _ = parity;
