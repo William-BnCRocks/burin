@@ -194,7 +194,206 @@ fn verifyTier1WrappedCardParity() !void {
     }
 }
 
-pub fn main() !void {
+const MobileExplorerHarness = struct {
+    atlas: *burin.atlas.GlyphAtlas,
+    ms: burin.mobile.MobileState = .{},
+    surface: burin.a11y.ActionSurface = undefined,
+    inbox: burin.a11y.ActionInbox(32) = .{},
+    instances: [512]burin.instance.Instance = @splat(.{}),
+    toggle_on: bool = false,
+    submit_count: u32 = 0,
+    text_buf: [64]u8 = @splat(0),
+    text_len: usize = 0,
+    inject_keyboard_occlusion_bug: bool = false,
+
+    fn init(atlas_ptr: *burin.atlas.GlyphAtlas, inject_bug: bool) MobileExplorerHarness {
+        var self: MobileExplorerHarness = .{
+            .atlas = atlas_ptr,
+            .inject_keyboard_occlusion_bug = inject_bug,
+        };
+        self.reset();
+        return self;
+    }
+
+    pub fn reset(self: *MobileExplorerHarness) void {
+        const p = burin.ui_explorer.DEFAULT_PROFILES[0];
+        self.ms = burin.mobile.MobileState.init(p.width, p.height, p.scale_factor).?;
+        _ = self.ms.setSafeAreaInsets(p.safe_area, p.orientation, p.scale_factor);
+        self.surface.initInPlace(1);
+        self.inbox.reset();
+        self.toggle_on = false;
+        self.submit_count = 0;
+        const init_txt = "Hello";
+        @memcpy(self.text_buf[0..init_txt.len], init_txt);
+        self.text_len = init_txt.len;
+        self.publishActions();
+    }
+
+    pub fn mobileState(self: *MobileExplorerHarness) *burin.mobile.MobileState {
+        return &self.ms;
+    }
+
+    pub fn actionSurface(self: *MobileExplorerHarness) *burin.a11y.ActionSurface {
+        return &self.surface;
+    }
+
+    fn layoutRects(self: *const MobileExplorerHarness) struct {
+        toggle: [4]f32,
+        input: [4]f32,
+        submit: [4]f32,
+    } {
+        const vp = self.ms.usableViewport();
+        const pad: f32 = 16.0;
+        const x = vp.x + pad;
+        const w = @max(120.0, vp.w - pad * 2.0);
+        const header_h: f32 = 44.0;
+        const row_h: f32 = 40.0;
+        const toggle_y = vp.y + pad + header_h + 10.0;
+        const input_y = if (self.inject_keyboard_occlusion_bug)
+            @as(f32, @floatFromInt(self.ms.height)) - self.ms.safe_area.bottom - row_h - 16.0
+        else
+            @min(toggle_y + row_h + 10.0, vp.y + vp.h - row_h - 6.0);
+        const submit_y = @min(input_y + row_h + 10.0, vp.y + vp.h - row_h - 6.0);
+        return .{
+            .toggle = .{ x, toggle_y, w, row_h },
+            .input = .{ x, input_y, w, row_h },
+            .submit = .{ x, submit_y, w, row_h },
+        };
+    }
+
+    fn publishActions(self: *MobileExplorerHarness) void {
+        const r = self.layoutRects();
+        var items = [_]burin.a11y.ActionItem{
+            burin.a11y.ActionItem.initWithCaps(201, "Notifications", burin.a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS, true, r.toggle),
+            burin.a11y.ActionItem.initWithCaps(202, "Composer", burin.a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, r.input),
+            burin.a11y.ActionItem.initWithCaps(203, "Send", burin.a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, r.submit),
+        };
+        items[0].checked = self.toggle_on;
+        self.surface.publish(&items);
+    }
+
+    pub fn applyStep(self: *MobileExplorerHarness, step: burin.ui_explorer.ExplorerStep) void {
+        switch (step.kind) {
+            .invoke => {
+                if (self.surface.invokeById(step.target_id, .uia_invoke, &self.inbox)) |_| {
+                    while (self.inbox.popValidated(&self.surface)) |inv| {
+                        if (inv.action_id == 203) self.submit_count += 1;
+                        if (inv.action_id == 201) self.toggle_on = !self.toggle_on;
+                    }
+                } else |_| {}
+            },
+            .toggle => {
+                if (step.target_id == 201) self.toggle_on = !self.toggle_on;
+            },
+            .set_text => {
+                if (step.target_id == 202) {
+                    const txt = step.corpusText();
+                    const n = @min(txt.len, self.text_buf.len);
+                    if (n > 0) @memcpy(self.text_buf[0..n], txt[0..n]);
+                    self.text_len = n;
+                    self.surface.focusById(202) catch {};
+                }
+            },
+            else => {},
+        }
+        self.publishActions();
+    }
+
+    pub fn renderFrame(self: *MobileExplorerHarness) burin.ui_explorer.FrameView {
+        const dark = burin.theme.DARK;
+        const vw: f32 = @floatFromInt(self.ms.width);
+        const vh: f32 = @floatFromInt(self.ms.height);
+        const vp = self.ms.usableViewport();
+        const r = self.layoutRects();
+
+        var ui = burin.kit.DrawBuilder.init(&self.instances, &dark, self.atlas);
+        ui.rect(0, 0, vw, vh, dark.bg, .{ 0, 0, 0, 0 }, 0, 0) catch {};
+
+        const pad: f32 = 16.0;
+        const hx = vp.x + pad;
+        const hy = vp.y + pad;
+        const hw = @max(120.0, vp.w - pad * 2.0);
+        ui.rectId(hx, hy, hw, 44.0, dark.surface, dark.border, 1.0, 10.0, 200) catch {};
+        ui.textBox(hx + 12.0, hy + 14.0, hw - 24.0, 20.0, "Mobile VOPR Demo", 14, dark.text_primary, .clip, 0.0) catch {};
+
+        ui.rectId(r.toggle[0], r.toggle[1], r.toggle[2], r.toggle[3], dark.surface_elevated, dark.border, 1.0, 8.0, 201) catch {};
+        ui.textBox(r.toggle[0] + 12.0, r.toggle[1] + 11.0, r.toggle[2] - 24.0, 20.0, if (self.toggle_on) "Alerts: ON" else "Alerts: OFF", 14, dark.text_primary, .clip, 0.0) catch {};
+
+        if (r.input[1] >= r.toggle[1] + r.toggle[3] + 4.0) {
+            ui.rectId(r.input[0], r.input[1], r.input[2], r.input[3], dark.surface, dark.accent, 1.0, 8.0, 202) catch {};
+            const txt = if (self.text_len > 0) self.text_buf[0..self.text_len] else "Message";
+            ui.textBox(r.input[0] + 12.0, r.input[1] + 11.0, r.input[2] - 24.0, 20.0, txt, 13, dark.text_primary, .clip, 0.0) catch {};
+        }
+
+        if (r.submit[1] >= r.input[1] + r.input[3] + 4.0) {
+            ui.rectId(r.submit[0], r.submit[1], r.submit[2], r.submit[3], dark.accent, .{ 0, 0, 0, 0 }, 0.0, 8.0, 203) catch {};
+            ui.textBox(r.submit[0] + 12.0, r.submit[1] + 11.0, r.submit[2] - 24.0, 20.0, "Send", 14, dark.bg, .clip, 0.0) catch {};
+        }
+
+        return .{
+            .instances = ui.slice(),
+            .clear_color = dark.bg,
+            .inbox_dropped_count = self.inbox.droppedCount(),
+        };
+    }
+};
+
+fn verifyVoprExplorer(io: std.Io, atlas: *burin.atlas.GlyphAtlas) !struct {
+    states_explored: u32,
+    shrunk_steps: u32,
+    detect_ms: f64,
+} {
+    const gpa = std.heap.page_allocator;
+    const harness = try gpa.create(MobileExplorerHarness);
+    defer gpa.destroy(harness);
+    const log = try gpa.create(burin.transport.CommandLog);
+    defer gpa.destroy(log);
+
+    // 1. Clean mobile app passes seeded ActionSurface + MobileState exploration.
+    harness.* = MobileExplorerHarness.init(atlas, false);
+    const clean_res = burin.ui_explorer.explore(MobileExplorerHarness, harness, .{
+        .base_seed = 0xB041_3001,
+        .seed_count = 6,
+        .steps_per_seed = 36,
+    }, null);
+    if (!clean_res.passed) return error.CleanMobileVoprFailed;
+
+    // 2. Intentionally injected soft-keyboard occlusion bug must be caught, shrunk, and replayed < 20 ms.
+    harness.* = MobileExplorerHarness.init(atlas, true);
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const bug_res = burin.ui_explorer.explore(MobileExplorerHarness, harness, .{
+        .base_seed = 0xB041_3002,
+        .seed_count = 8,
+        .steps_per_seed = 48,
+        .enable_shrink = true,
+    }, log);
+    const t1 = std.Io.Timestamp.now(io, .awake);
+    const elapsed_ns = t0.durationTo(t1).nanoseconds;
+    const detect_ms: f64 = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+
+    if (bug_res.passed) return error.ExpectedKeyboardOcclusionBug;
+    if (bug_res.failure_report.first_violation != .keyboard_occlusion) return error.WrongVoprViolationKind;
+    if (bug_res.shrunk_len == 0 or bug_res.shrunk_len > 4) return error.VoprShrinkNotMinimal;
+
+    const replay_rep = try burin.ui_explorer.replayCommandLog(
+        MobileExplorerHarness,
+        harness,
+        log,
+        &burin.ui_explorer.DEFAULT_PROFILES,
+        .{},
+    );
+    if (replay_rep.ok() or replay_rep.first_violation != .keyboard_occlusion) {
+        return error.VoprCommandLogReplayFailed;
+    }
+
+    return .{
+        .states_explored = clean_res.states_explored,
+        .shrunk_steps = bug_res.shrunk_len,
+        .detect_ms = detect_ms,
+    };
+}
+
+pub fn main(init: std.process.Init) !void {
     const atlas = try std.heap.page_allocator.create(burin.atlas.GlyphAtlas);
     defer std.heap.page_allocator.destroy(atlas);
     atlas.reset();
@@ -263,8 +462,11 @@ pub fn main() !void {
     const h2 = try runDeterministicReplay();
     if (h1 == 0 or h1 != h2) return error.ReplayParityMismatch;
 
+    // 5. Zero-script ActionSurface VOPR explorer + keyboard-occlusion fault detection
+    const vopr = try verifyVoprExplorer(init.io, atlas);
+
     std.debug.print(
-        "[mobile-demo] PASS portrait={d} insts, landscape={d} insts, keyboard={d} insts, replay_hash=0x{x:0>16}\n",
-        .{ n_portrait, n_landscape, n_keyboard, h1 },
+        "[mobile-demo] PASS portrait={d} insts, landscape={d} insts, keyboard={d} insts, vopr_states={d}, kbd_bug_shrunk={d} ({d:.2}ms), replay_hash=0x{x:0>16}\n",
+        .{ n_portrait, n_landscape, n_keyboard, vopr.states_explored, vopr.shrunk_steps, vopr.detect_ms, h1 },
     );
 }

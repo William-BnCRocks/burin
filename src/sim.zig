@@ -12,6 +12,7 @@ const spatial_grid = @import("spatial_grid.zig");
 const damage_mod = @import("damage.zig");
 const instance = @import("instance.zig");
 const a11y = @import("a11y.zig");
+pub const ui_explorer = @import("ui_explorer.zig");
 
 pub const SimConfig = struct {
     seed: u64 = 0xB041_0001,
