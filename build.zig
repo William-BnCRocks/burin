@@ -975,6 +975,7 @@ pub fn build(b: *std.Build) void {
         "src/protocol.zig",
         "src/spring.zig",
         "src/sim.zig",
+        "src/ui_explorer.zig",
         "src/event_inbox.zig",
         "src/transport.zig",
     });
