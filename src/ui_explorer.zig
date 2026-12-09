@@ -21,6 +21,7 @@ pub const sinebar_contract = .{
 
 pub const MAX_TRACE_STEPS: usize = 256;
 pub const MAX_SHRUNK_STEPS: usize = 64;
+pub const MAX_PROFILES: usize = 256;
 
 const KBD_EVENT_TAG: u32 = 0x4B42_4400; // "KBD\0"
 const LIFECYCLE_EVENT_TAG: u32 = 0x4C43_5943; // "LCYC"
@@ -154,7 +155,8 @@ pub const ExplorerStep = struct {
                 } },
             },
             .set_text => blk: {
-                const txt = self.corpusText();
+                const idx = @as(usize, self.param_u8) % FUZZ_TEXT_CORPUS.len;
+                const txt = FUZZ_TEXT_CORPUS[idx];
                 var text_buf: [63]u8 = @splat(0);
                 const copy_n = @min(txt.len, text_buf.len);
                 if (copy_n > 0) @memcpy(text_buf[0..copy_n], txt[0..copy_n]);
@@ -163,7 +165,7 @@ pub const ExplorerStep = struct {
                     .payload = .{ .invoke_node = .{
                         .node_id = self.target_id,
                         .action = @backingInt(protocol.ActionKind.set_value),
-                        .value_i32 = @intCast(self.param_u8),
+                        .value_i32 = @intCast(idx),
                         .text_len = @intCast(copy_n),
                         .text = text_buf,
                     } },
@@ -193,19 +195,27 @@ pub const ExplorerStep = struct {
                     .value_i32 = 0,
                 } },
             },
-            .set_keyboard => .{
-                .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = seq },
-                .payload = .{ .forward_input = .{
-                    .surface_id = 0,
-                    .input_kind = @backingInt(protocol.InputKind.text),
-                    .button_or_mods = self.param_u8,
-                    .delta_y = self.param_f32,
-                    .key_code = KBD_EVENT_TAG,
-                } },
+            .set_keyboard => blk: {
+                const visible = self.param_u8 != 0;
+                const inset: f32 = if (visible and std.math.isFinite(self.param_f32) and self.param_f32 >= 0.0)
+                    self.param_f32
+                else
+                    0.0;
+                break :blk .{
+                    .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = seq },
+                    .payload = .{ .forward_input = .{
+                        .surface_id = 0,
+                        .input_kind = @backingInt(protocol.InputKind.text),
+                        .button_or_mods = if (visible) 1 else 0,
+                        .delta_y = inset,
+                        .key_code = KBD_EVENT_TAG,
+                    } },
+                };
             },
             .set_profile => blk: {
                 const active_profiles = if (profiles.len > 0) profiles else &DEFAULT_PROFILES;
-                const prof_idx: u8 = @intCast(@as(usize, self.param_u8) % active_profiles.len);
+                const prof_count = @min(active_profiles.len, MAX_PROFILES);
+                const prof_idx: u8 = @intCast(@as(usize, self.param_u8) % prof_count);
                 const prof = active_profiles[prof_idx];
                 break :blk .{
                     .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = seq },
@@ -225,7 +235,10 @@ pub const ExplorerStep = struct {
                 .payload = .{ .forward_input = .{
                     .surface_id = 0,
                     .input_kind = @backingInt(protocol.InputKind.key_down),
-                    .button_or_mods = self.param_u8,
+                    .button_or_mods = if (self.param_u8 <= @backingInt(mobile.LifecycleState.low_memory))
+                        self.param_u8
+                    else
+                        @backingInt(mobile.LifecycleState.foreground),
                     .key_code = LIFECYCLE_EVENT_TAG,
                 } },
             },
@@ -248,6 +261,7 @@ pub const ExplorerStep = struct {
 
     /// Decodes a 128-byte `protocol.Command` recorded by `toCommand` back into an `ExplorerStep`.
     pub fn fromCommand(cmd: *const protocol.Command, profiles: []const DeviceProfile) ?ExplorerStep {
+        if (profiles.len > MAX_PROFILES) return null;
         const op = cmd.verify() catch return null;
         return switch (op) {
             .invoke_node => {
@@ -256,10 +270,19 @@ pub const ExplorerStep = struct {
                 return switch (action) {
                     .click => .{ .kind = .invoke, .target_id = p.node_id },
                     .toggle => .{ .kind = .toggle, .target_id = p.node_id },
-                    .set_value => .{
-                        .kind = .set_text,
-                        .target_id = p.node_id,
-                        .param_u8 = @intCast(@mod(@max(p.value_i32, 0), @as(i32, @intCast(FUZZ_TEXT_CORPUS.len)))),
+                    .set_value => blk: {
+                        if (p.value_i32 < 0) return null;
+                        const idx: usize = @intCast(p.value_i32);
+                        if (idx >= FUZZ_TEXT_CORPUS.len) return null;
+                        const expected = FUZZ_TEXT_CORPUS[idx];
+                        const text_len: usize = @intCast(p.text_len);
+                        if (text_len != expected.len or text_len > p.text.len) return null;
+                        if (!std.mem.eql(u8, p.text[0..text_len], expected)) return null;
+                        break :blk .{
+                            .kind = .set_text,
+                            .target_id = p.node_id,
+                            .param_u8 = @intCast(idx),
+                        };
                     },
                     .focus => if (p.node_id == 0 and p.value_i32 > 0)
                         .{ .kind = .focus_next }
@@ -267,13 +290,14 @@ pub const ExplorerStep = struct {
                         .{ .kind = .focus_prev }
                     else
                         .{ .kind = .focus_action, .target_id = p.node_id },
-                    .scroll => .{ .kind = .tick, .param_f32 = 0.016666667 },
+                    .scroll => return null,
                 };
             },
             .set_viewport => {
                 const vp = cmd.payload.viewport;
                 const active_profiles = if (profiles.len > 0) profiles else &DEFAULT_PROFILES;
                 for (active_profiles, 0..) |prof, i| {
+                    if (i >= MAX_PROFILES) break;
                     if (prof.width == vp.width and prof.height == vp.height and @abs(prof.scale_factor - vp.scale_factor) < 0.01) {
                         return .{ .kind = .set_profile, .param_u8 = @intCast(i) };
                     }
@@ -355,7 +379,8 @@ pub const ExploreResult = struct {
         self: *const ExploreResult,
         log: *transport.CommandLog,
         profiles: []const DeviceProfile,
-    ) error{LogFull}!void {
+    ) error{ LogFull, TraceTruncated }!void {
+        if (self.shrunk_truncated) return error.TraceTruncated;
         log.reset();
         const steps = self.shrunkSlice();
         for (steps, 0..) |step, i| {
@@ -456,12 +481,14 @@ fn pickNextStep(
     surface: *const a11y.ActionSurface,
     ms: *const mobile.MobileState,
     profiles: []const DeviceProfile,
+    current_profile_idx: usize,
 ) ExplorerStep {
     var invokable: [a11y.MAX_SURFACE_ACTIONS]u32 = undefined;
     var invokable_n: usize = 0;
     var toggleable: [a11y.MAX_SURFACE_ACTIONS]u32 = undefined;
     var toggleable_n: usize = 0;
     var settable: [a11y.MAX_SURFACE_ACTIONS]u32 = undefined;
+    var settable_focusable: [a11y.MAX_SURFACE_ACTIONS]bool = undefined;
     var settable_n: usize = 0;
     var focusable: [a11y.MAX_SURFACE_ACTIONS]u32 = undefined;
     var focusable_n: usize = 0;
@@ -478,6 +505,7 @@ fn pickNextStep(
         }
         if ((item.capabilities_mask & a11y.ActionItem.CAP_SET_VALUE) != 0 and settable_n < settable.len) {
             settable[settable_n] = item.action_id;
+            settable_focusable[settable_n] = (item.capabilities_mask & a11y.ActionItem.CAP_FOCUS) != 0;
             settable_n += 1;
         }
         if ((item.capabilities_mask & a11y.ActionItem.CAP_FOCUS) != 0 and focusable_n < focusable.len) {
@@ -487,6 +515,7 @@ fn pickNextStep(
     }
 
     const active_profiles = if (profiles.len > 0) profiles else &DEFAULT_PROFILES;
+    const prof_count = @min(active_profiles.len, MAX_PROFILES);
 
     // If backgrounded, bias strongly toward returning to foreground so exploration stays productive.
     if (ms.lifecycle_state != @backingInt(mobile.LifecycleState.foreground) and randMod(rng, 4) != 0) {
@@ -510,8 +539,9 @@ fn pickNextStep(
         };
     }
     if (roll < 52 and settable_n > 0) {
-        const id = settable[randMod(rng, settable_n)];
-        if (surface.focused_action_id != id and randMod(rng, 2) == 0) {
+        const pick_idx = randMod(rng, settable_n);
+        const id = settable[pick_idx];
+        if (settable_focusable[pick_idx] and surface.focused_action_id != id and randMod(rng, 2) == 0) {
             return .{ .kind = .focus_action, .target_id = id };
         }
         return .{
@@ -528,13 +558,10 @@ fn pickNextStep(
     }
     if (roll < 78) {
         const show_kb = !ms.keyboard_visible;
-        var kb_h: f32 = 336.0;
-        for (active_profiles) |prof| {
-            if (prof.width == ms.width and prof.height == ms.height) {
-                kb_h = prof.keyboard_height;
-                break;
-            }
-        }
+        const kb_h: f32 = if (current_profile_idx < prof_count)
+            active_profiles[current_profile_idx].keyboard_height
+        else
+            336.0;
         return .{
             .kind = .set_keyboard,
             .param_u8 = if (show_kb) 1 else 0,
@@ -544,7 +571,7 @@ fn pickNextStep(
     if (roll < 89) {
         return .{
             .kind = .set_profile,
-            .param_u8 = @intCast(randMod(rng, active_profiles.len)),
+            .param_u8 = @intCast(randMod(rng, prof_count)),
         };
     }
     if (roll < 95) {
@@ -571,14 +598,14 @@ fn evalCandidate(
 ) ?ui_verifier.ActionSurfaceVerifyReport {
     app.reset();
     const init_rep = checkCurrentFrame(App, app, policy);
-    if (!init_rep.ok() and init_rep.first_violation == target_kind) {
-        return init_rep;
+    if (!init_rep.ok()) {
+        return if (init_rep.first_violation == target_kind) init_rep else null;
     }
     for (steps) |step| {
         applyStepToApp(App, app, step, profiles);
         const rep = checkCurrentFrame(App, app, policy);
-        if (!rep.ok() and rep.first_violation == target_kind) {
-            return rep;
+        if (!rep.ok()) {
+            return if (rep.first_violation == target_kind) rep else null;
         }
     }
     return null;
@@ -645,8 +672,12 @@ pub fn explore(
     out_log: ?*transport.CommandLog,
 ) ExploreResult {
     var res: ExploreResult = .{};
+    if (cfg.seed_count == 0 or cfg.profiles.len == 0 or cfg.profiles.len > MAX_PROFILES) {
+        res.passed = false;
+        return res;
+    }
     const steps_limit: usize = @min(@as(usize, cfg.steps_per_seed), MAX_TRACE_STEPS);
-    const active_profiles = if (cfg.profiles.len > 0) cfg.profiles else &DEFAULT_PROFILES;
+    const active_profiles = cfg.profiles;
 
     var trace: [MAX_TRACE_STEPS]ExplorerStep = @splat(.{});
     var acc_hash: u64 = 14695981039346656037;
@@ -658,6 +689,14 @@ pub fn explore(
         res.seeds_run += 1;
 
         app.reset();
+        var current_profile_idx: usize = 0;
+        const init_ms = app.mobileState();
+        for (active_profiles, 0..) |prof, pi| {
+            if (prof.width == init_ms.width and prof.height == init_ms.height and @abs(prof.scale_factor - init_ms.scale_factor) < 0.01) {
+                current_profile_idx = pi;
+                break;
+            }
+        }
         const init_rep = checkCurrentFrame(App, app, cfg.policy);
         res.states_explored += 1;
         fnvMixU64(&acc_hash, app.mobileState().stateHash64());
@@ -675,9 +714,12 @@ pub fn explore(
 
         var step_i: usize = 0;
         while (step_i < steps_limit) : (step_i += 1) {
-            const step = pickNextStep(&rng, app.actionSurface(), app.mobileState(), active_profiles);
+            const step = pickNextStep(&rng, app.actionSurface(), app.mobileState(), active_profiles, current_profile_idx);
             trace[step_i] = step;
             applyStepToApp(App, app, step, active_profiles);
+            if (step.kind == .set_profile) {
+                current_profile_idx = @as(usize, step.param_u8) % active_profiles.len;
+            }
             res.steps_executed += 1;
 
             const rep = checkCurrentFrame(App, app, cfg.policy);
@@ -736,6 +778,7 @@ pub fn replayCommandLog(
     profiles: []const DeviceProfile,
     policy: ui_verifier.ActionSurfaceMobilePolicy,
 ) error{InvalidCommand}!ui_verifier.ActionSurfaceVerifyReport {
+    if (profiles.len > MAX_PROFILES) return error.InvalidCommand;
     const active_profiles = if (profiles.len > 0) profiles else &DEFAULT_PROFILES;
     app.reset();
     var last_rep = checkCurrentFrame(App, app, policy);
@@ -836,13 +879,20 @@ const TestMobileApp = struct {
 
     fn publishActions(self: *TestMobileApp) void {
         const rects = self.computeRects();
-        var items = [_]a11y.ActionItem{
-            a11y.ActionItem.initWithCaps(101, "Alerts", a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS, true, rects.toggle),
-            a11y.ActionItem.initWithCaps(102, "Message", a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, rects.input),
-            a11y.ActionItem.initWithCaps(103, "Submit", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, rects.submit),
-        };
-        items[0].checked = self.toggle_on;
-        self.surface.publish(&items);
+        var items: [3]a11y.ActionItem = undefined;
+        var n: usize = 0;
+        items[n] = a11y.ActionItem.initWithCaps(101, "Alerts", a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS, true, rects.toggle);
+        items[n].checked = self.toggle_on;
+        n += 1;
+        if (rects.input[1] >= rects.toggle[1] + rects.toggle[3] + 4.0) {
+            items[n] = a11y.ActionItem.initWithCaps(102, "Message", a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, rects.input);
+            n += 1;
+        }
+        if (rects.submit[1] >= rects.input[1] + rects.input[3] + 4.0) {
+            items[n] = a11y.ActionItem.initWithCaps(103, "Submit", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, rects.submit);
+            n += 1;
+        }
+        self.surface.publish(items[0..n]);
     }
 
     pub fn applyStep(self: *TestMobileApp, step: ExplorerStep) void {
@@ -1081,4 +1131,192 @@ test "ui_explorer rejects corrupt CommandLog frames and preserves duplicate-dime
         error.InvalidCommand,
         replayCommandLog(TestMobileApp, app, bad_log, &dup_profiles, .{}),
     );
+}
+
+test "ui_explorer enforces config bounds, command validation, round-trip normalization, and truncation error" {
+    const gpa = std.testing.allocator;
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+
+    const app = try gpa.create(TestMobileApp);
+    defer gpa.destroy(app);
+    app.* = TestMobileApp.init(ga);
+
+    // 1. seed_count == 0 must fail closed (not vacuous pass).
+    const zero_seed = explore(TestMobileApp, app, .{ .seed_count = 0 }, null);
+    try std.testing.expect(!zero_seed.passed);
+    try std.testing.expectEqual(@as(u32, 0), zero_seed.seeds_run);
+
+    // 2. Empty profiles and >MAX_PROFILES must fail closed without trapping/wrapping.
+    const empty_prof = explore(TestMobileApp, app, .{ .seed_count = 1, .profiles = &.{} }, null);
+    try std.testing.expect(!empty_prof.passed);
+
+    var too_many: [MAX_PROFILES + 1]DeviceProfile = @splat(DEFAULT_PROFILES[0]);
+    const over_prof = explore(TestMobileApp, app, .{ .seed_count = 1, .profiles = &too_many }, null);
+    try std.testing.expect(!over_prof.passed);
+    try std.testing.expectEqual(@as(u32, 0), over_prof.seeds_run);
+
+    const log = try gpa.create(transport.CommandLog);
+    defer gpa.destroy(log);
+    log.reset();
+    try std.testing.expectError(
+        error.InvalidCommand,
+        replayCommandLog(TestMobileApp, app, log, &too_many, .{}),
+    );
+
+    // 3. writeCommandLog must return error.TraceTruncated without wiping the log when shrunk_truncated is true.
+    const sentinel_cmd = (ExplorerStep{ .kind = .tick, .param_f32 = 0.016 }).toCommand(1, &DEFAULT_PROFILES);
+    try log.record(sentinel_cmd);
+    var trunc_res: ExploreResult = .{
+        .passed = false,
+        .shrunk_len = MAX_SHRUNK_STEPS,
+        .shrunk_truncated = true,
+    };
+    try std.testing.expectError(error.TraceTruncated, trunc_res.writeCommandLog(log, &DEFAULT_PROFILES));
+    try std.testing.expectEqual(@as(u32, 1), log.count);
+
+    // 4. fromCommand rejects .scroll and mismatched .set_value text/index.
+    var scroll_cmd: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 1 },
+        .payload = .{ .invoke_node = .{
+            .node_id = 101,
+            .action = @backingInt(protocol.ActionKind.scroll),
+        } },
+    };
+    scroll_cmd.finalize();
+    try std.testing.expect(ExplorerStep.fromCommand(&scroll_cmd, &DEFAULT_PROFILES) == null);
+
+    var bad_set_val: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.invoke_node), .seq = 2 },
+        .payload = .{ .invoke_node = .{
+            .node_id = 102,
+            .action = @backingInt(protocol.ActionKind.set_value),
+            .value_i32 = 1,
+            .text_len = 5,
+            .text = blk: {
+                var b: [63]u8 = @splat(0);
+                @memcpy(b[0..5], "WRONG");
+                break :blk b;
+            },
+        } },
+    };
+    bad_set_val.finalize();
+    try std.testing.expect(ExplorerStep.fromCommand(&bad_set_val, &DEFAULT_PROFILES) == null);
+
+    // 5. toCommand normalizes invalid keyboard inset, lifecycle state, and out-of-range set_text index so fromCommand always round-trips.
+    const bad_kbd = (ExplorerStep{ .kind = .set_keyboard, .param_u8 = 1, .param_f32 = -50.0 }).toCommand(3, &DEFAULT_PROFILES);
+    const dec_kbd = ExplorerStep.fromCommand(&bad_kbd, &DEFAULT_PROFILES).?;
+    try std.testing.expectEqual(ExplorerActionKind.set_keyboard, dec_kbd.kind);
+    try std.testing.expectEqual(@as(f32, 0.0), dec_kbd.param_f32);
+
+    const bad_lc = (ExplorerStep{ .kind = .set_lifecycle, .param_u8 = 99 }).toCommand(4, &DEFAULT_PROFILES);
+    const dec_lc = ExplorerStep.fromCommand(&bad_lc, &DEFAULT_PROFILES).?;
+    try std.testing.expectEqual(ExplorerActionKind.set_lifecycle, dec_lc.kind);
+    try std.testing.expectEqual(@backingInt(mobile.LifecycleState.foreground), dec_lc.param_u8);
+
+    const wrap_txt = (ExplorerStep{ .kind = .set_text, .target_id = 102, .param_u8 = 25 }).toCommand(5, &DEFAULT_PROFILES);
+    const dec_txt = ExplorerStep.fromCommand(&wrap_txt, &DEFAULT_PROFILES).?;
+    try std.testing.expectEqual(ExplorerActionKind.set_text, dec_txt.kind);
+    try std.testing.expectEqual(@as(u8, @intCast(25 % FUZZ_TEXT_CORPUS.len)), dec_txt.param_u8);
+
+    // 6. pickNextStep never emits focus_action for CAP_SET_VALUE target lacking CAP_FOCUS, and uses current_profile_idx for keyboard height.
+    var non_focus_surface = a11y.ActionSurface.init(1);
+    const non_focus_items = [_]a11y.ActionItem{
+        a11y.ActionItem.initWithCaps(200, "Slider", a11y.ActionItem.CAP_SET_VALUE, true, .{ 16, 100, 200, 40 }),
+    };
+    non_focus_surface.publish(&non_focus_items);
+    const dup_profiles = [_]DeviceProfile{
+        .{
+            .width = 393,
+            .height = 852,
+            .scale_factor = 3.0,
+            .orientation = @backingInt(mobile.ScreenOrientation.portrait),
+            .safe_area = .{ .top = 59.0, .right = 0.0, .bottom = 34.0, .left = 0.0 },
+            .keyboard_height = 336.0,
+        },
+        .{
+            .width = 393,
+            .height = 852,
+            .scale_factor = 3.0,
+            .orientation = @backingInt(mobile.ScreenOrientation.portrait),
+            .safe_area = .{ .top = 20.0, .right = 0.0, .bottom = 0.0, .left = 0.0 },
+            .keyboard_height = 240.0,
+        },
+    };
+    const ms_closed = mobile.MobileState.init(393, 852, 3.0).?;
+    var rng: u64 = 0x1234_5678;
+    var saw_kbd = false;
+    var iter: usize = 0;
+    while (iter < 200) : (iter += 1) {
+        const st = pickNextStep(&rng, &non_focus_surface, &ms_closed, &dup_profiles, 1);
+        try std.testing.expect(st.kind != .focus_action);
+        if (st.kind == .set_keyboard and st.param_u8 != 0) {
+            try std.testing.expectEqual(@as(f32, 240.0), st.param_f32);
+            saw_kbd = true;
+        }
+    }
+    try std.testing.expect(saw_kbd);
+}
+
+test "ui_explorer evalCandidate rejects candidates that hit a different violation before target_kind" {
+    const DualFailApp = struct {
+        ms: mobile.MobileState = .{},
+        surface: a11y.ActionSurface = undefined,
+        step_count: u32 = 0,
+
+        pub fn reset(self: *@This()) void {
+            self.ms = mobile.MobileState.init(393, 852, 3.0).?;
+            _ = self.ms.setSafeAreaInsets(.{ .top = 59.0, .right = 0.0, .bottom = 34.0, .left = 0.0 }, 0, 3.0);
+            self.surface.initInPlace(1);
+            self.step_count = 0;
+            const ok_items = [_]a11y.ActionItem{
+                a11y.ActionItem.initWithCaps(10, "Btn", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, .{ 16, 120, 120, 44 }),
+            };
+            self.surface.publish(&ok_items);
+        }
+
+        pub fn mobileState(self: *@This()) *mobile.MobileState {
+            return &self.ms;
+        }
+
+        pub fn actionSurface(self: *@This()) *a11y.ActionSurface {
+            return &self.surface;
+        }
+
+        pub fn applyStep(self: *@This(), _: ExplorerStep) void {
+            self.step_count += 1;
+            if (self.step_count == 1) {
+                // Step 1 triggers safe_area_clearance.
+                const bad_sa = [_]a11y.ActionItem{
+                    a11y.ActionItem.initWithCaps(10, "Btn", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, .{ 16, 4, 120, 44 }),
+                };
+                self.surface.publish(&bad_sa);
+            } else if (self.step_count >= 2) {
+                // Step 2 fixes safe area and triggers action_inbox_drop.
+                const ok_items = [_]a11y.ActionItem{
+                    a11y.ActionItem.initWithCaps(10, "Btn", a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, .{ 16, 120, 120, 44 }),
+                };
+                self.surface.publish(&ok_items);
+            }
+        }
+
+        pub fn renderFrame(self: *@This()) FrameView {
+            return .{
+                .instances = &.{},
+                .clear_color = .{ 0.05, 0.05, 0.07, 1.0 },
+                .inbox_dropped_count = if (self.step_count >= 2) 1 else 0,
+            };
+        }
+    };
+
+    var app: DualFailApp = .{};
+    app.reset();
+    const steps = [_]ExplorerStep{
+        .{ .kind = .tick },
+        .{ .kind = .tick },
+    };
+    // Because step 1 fails with safe_area_clearance before step 2 reaches action_inbox_drop,
+    // evalCandidate targeting action_inbox_drop MUST return null.
+    try std.testing.expect(evalCandidate(DualFailApp, &app, &steps, &DEFAULT_PROFILES, .{}, .action_inbox_drop) == null);
 }

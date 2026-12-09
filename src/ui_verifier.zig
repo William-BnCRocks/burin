@@ -1325,21 +1325,40 @@ pub fn verifyActionSurfaceFrame(
     var rep: ActionSurfaceVerifyReport = .{};
     const vw: f32 = @floatFromInt(mobile_state.width);
     const vh: f32 = @floatFromInt(mobile_state.height);
-    const eps: f32 = if (std.math.isFinite(policy.edge_epsilon) and policy.edge_epsilon >= 0.0)
-        policy.edge_epsilon
-    else
-        0.5;
+    const eps_valid = std.math.isFinite(policy.edge_epsilon) and policy.edge_epsilon >= 0.0;
+    const eps: f32 = if (eps_valid) policy.edge_epsilon else 0.5;
 
-    rep.ui_report = verifyInstancesWithPolicy(
-        instances,
-        vw,
-        vh,
-        clear_color,
-        policy.min_aa_ratio,
-        policy.density,
-    );
-    if (!rep.ui_report.ok() and rep.first_violation == .none) {
-        rep.first_violation = .ui_verifier;
+    const aa_valid = std.math.isFinite(policy.min_aa_ratio) and
+        policy.min_aa_ratio >= 1.0 and
+        policy.min_aa_ratio <= 21.0;
+    const viewport_valid = mobile_state.width > 0 and mobile_state.height > 0;
+    var instances_valid = instances.len <= std.math.maxInt(u32);
+    if (instances_valid) {
+        for (instances) |*inst| {
+            if (!inst.isValid()) {
+                instances_valid = false;
+                break;
+            }
+        }
+    }
+
+    if (viewport_valid and aa_valid and eps_valid and instances_valid) {
+        rep.ui_report = verifyInstancesWithPolicy(
+            instances,
+            vw,
+            vh,
+            clear_color,
+            policy.min_aa_ratio,
+            policy.density,
+        );
+        if (!rep.ui_report.ok() and rep.first_violation == .none) {
+            rep.first_violation = .ui_verifier;
+        }
+    } else {
+        rep.ui_report.bounds_violations += 1;
+        if (rep.first_violation == .none) {
+            rep.first_violation = .ui_verifier;
+        }
     }
 
     const sa_valid = mobile_state.safe_area.isValid();
@@ -1347,20 +1366,37 @@ pub fn verifyActionSurfaceFrame(
     const raw_safe_top: f32 = if (sa_valid) mobile_state.safe_area.top else 0.0;
     const raw_safe_right: f32 = vw - (if (sa_valid) mobile_state.safe_area.right else 0.0);
     const raw_safe_bottom: f32 = vh - (if (sa_valid) mobile_state.safe_area.bottom else 0.0);
+    const sa_box_valid = sa_valid and raw_safe_right > raw_safe_left and raw_safe_bottom > raw_safe_top;
+    if (policy.require_safe_area_clearance and !sa_box_valid) {
+        rep.safe_area_violations += 1;
+        if (rep.first_violation == .none or rep.first_violation == .ui_verifier) {
+            rep.first_violation = .safe_area_clearance;
+        }
+    }
     const safe_left: f32 = std.math.clamp(raw_safe_left, 0.0, vw);
     const safe_top: f32 = std.math.clamp(raw_safe_top, 0.0, vh);
     const safe_right: f32 = std.math.clamp(raw_safe_right, safe_left, vw);
     const safe_bottom: f32 = std.math.clamp(raw_safe_bottom, safe_top, vh);
 
+    const kbd_inset_valid = std.math.isFinite(mobile_state.keyboard_inset_bottom) and
+        mobile_state.keyboard_inset_bottom >= 0.0;
+    if (policy.require_keyboard_clearance_for_focused_input and
+        mobile_state.keyboard_visible and
+        !kbd_inset_valid)
+    {
+        rep.keyboard_occlusion_violations += 1;
+        if (rep.first_violation == .none or rep.first_violation == .ui_verifier) {
+            rep.first_violation = .keyboard_occlusion;
+        }
+    }
     const kbd_active = policy.require_keyboard_clearance_for_focused_input and
         mobile_state.keyboard_visible and
-        std.math.isFinite(mobile_state.keyboard_inset_bottom) and
+        kbd_inset_valid and
         mobile_state.keyboard_inset_bottom > 0.0;
-    const effective_bottom_inset: f32 = @max(
-        if (sa_valid) mobile_state.safe_area.bottom else 0.0,
-        if (kbd_active) mobile_state.keyboard_inset_bottom else 0.0,
-    );
-    const keyboard_bottom_limit: f32 = @max(0.0, vh - effective_bottom_inset);
+    const keyboard_bottom_limit: f32 = if (kbd_active)
+        @max(0.0, vh - mobile_state.keyboard_inset_bottom)
+    else
+        vh;
 
     var enabled_count: u32 = 0;
     for (surface.slice()) |item| {
@@ -1397,7 +1433,7 @@ pub fn verifyActionSurfaceFrame(
             }
         }
 
-        if (policy.require_safe_area_clearance) {
+        if (policy.require_safe_area_clearance and sa_box_valid) {
             var violated = false;
             var measured: f32 = 0.0;
             var limit: f32 = 0.0;
@@ -2019,4 +2055,76 @@ test "verifyActionSurfaceFrame enforces safe-area clearance, keyboard occlusion,
     const dead_rep = verifyActionSurfaceFrame(ui.slice(), &surface, &ms, dark.bg, 0, .{});
     try std.testing.expect(!dead_rep.ok());
     try std.testing.expectEqual(ActionSurfaceViolationKind.deadlock, dead_rep.first_violation);
+}
+
+test "verifyActionSurfaceFrame fails closed on invalid inputs, bad safe-area/keyboard insets, and separates keyboard from safe-area" {
+    const dark = theme.resolve(true);
+    var ms = mobile.MobileState.init(393, 852, 3.0).?;
+    try std.testing.expect(ms.setSafeAreaInsets(.{ .top = 59.0, .right = 0.0, .bottom = 34.0, .left = 0.0 }, 0, 3.0));
+
+    var surface = a11y.ActionSurface.init(1);
+    const items = [_]a11y.ActionItem{
+        a11y.ActionItem.initWithCaps(10, "Message", a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, .{ 16, 200, 361, 44 }),
+    };
+    surface.publish(&items);
+    try surface.focusById(10);
+
+    // 1. Invalid instance kind (255) must fail closed in all build modes (Debug/ReleaseSafe/ReleaseFast).
+    const bad_insts = [_]instance.Instance{
+        .{ .kind = 255, .rect = .{ 0, 0, 10, 10 }, .fill_rgba = dark.bg },
+    };
+    const bad_inst_rep = verifyActionSurfaceFrame(&bad_insts, &surface, &ms, dark.bg, 0, .{});
+    try std.testing.expect(!bad_inst_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.ui_verifier, bad_inst_rep.first_violation);
+
+    // 2. Non-finite min_aa_ratio must fail closed.
+    const nan_aa_rep = verifyActionSurfaceFrame(&.{}, &surface, &ms, dark.bg, 0, .{
+        .min_aa_ratio = std.math.nan(f32),
+    });
+    try std.testing.expect(!nan_aa_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.ui_verifier, nan_aa_rep.first_violation);
+
+    // 3. Invalid safe_area (negative top) must fail closed with safe_area_clearance.
+    var bad_sa_ms = ms;
+    bad_sa_ms.safe_area.top = -1.0;
+    const bad_sa_rep = verifyActionSurfaceFrame(&.{}, &surface, &bad_sa_ms, dark.bg, 0, .{});
+    try std.testing.expect(!bad_sa_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.safe_area_clearance, bad_sa_rep.first_violation);
+    try std.testing.expect(bad_sa_rep.safe_area_violations > 0);
+
+    // 4. Collapsed safe_area (left + right >= width) must fail closed.
+    var collapsed_sa_ms = ms;
+    collapsed_sa_ms.safe_area = .{ .top = 0.0, .right = 200.0, .bottom = 0.0, .left = 200.0 };
+    const collapsed_rep = verifyActionSurfaceFrame(&.{}, &surface, &collapsed_sa_ms, dark.bg, 0, .{});
+    try std.testing.expect(!collapsed_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.safe_area_clearance, collapsed_rep.first_violation);
+
+    // 5. Non-finite keyboard inset while keyboard_visible == true must fail closed with keyboard_occlusion.
+    var bad_kbd_ms = ms;
+    bad_kbd_ms.keyboard_visible = true;
+    bad_kbd_ms.keyboard_inset_bottom = std.math.nan(f32);
+    const bad_kbd_rep = verifyActionSurfaceFrame(&.{}, &surface, &bad_kbd_ms, dark.bg, 0, .{});
+    try std.testing.expect(!bad_kbd_rep.ok());
+    try std.testing.expectEqual(ActionSurfaceViolationKind.keyboard_occlusion, bad_kbd_rep.first_violation);
+
+    // 6. Safe-area bottom > keyboard_inset_bottom must NOT trigger keyboard_occlusion when require_safe_area_clearance == false.
+    var sep_ms = ms;
+    sep_ms.safe_area = .{ .top = 0.0, .right = 0.0, .bottom = 100.0, .left = 0.0 };
+    try std.testing.expect(sep_ms.setKeyboardInset(20.0, true));
+    // Input bottom = 770 + 44 = 814 <= 852 - 20 = 832 (clear of keyboard), even though > 852 - 100 = 752 (safe area).
+    const low_items = [_]a11y.ActionItem{
+        a11y.ActionItem.initWithCaps(10, "Message", a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, .{ 16, 770, 361, 44 }),
+    };
+    surface.publish(&low_items);
+    try surface.focusById(10);
+    const bg_inst = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 393, 852 }, .fill_rgba = dark.bg },
+    };
+    const sep_rep = verifyActionSurfaceFrame(&bg_inst, &surface, &sep_ms, dark.bg, 0, .{
+        .density = .{ .min_glyphs = 0, .max_empty_area_ratio = 1.0, .min_cursor_regions = 0, .cursor_count = 0 },
+        .require_safe_area_clearance = false,
+        .require_keyboard_clearance_for_focused_input = true,
+    });
+    try std.testing.expect(sep_rep.ok());
+    try std.testing.expectEqual(@as(u32, 0), sep_rep.keyboard_occlusion_violations);
 }
