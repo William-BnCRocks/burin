@@ -29,6 +29,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "protocol.zig") or
             std.mem.eql(u8, name, "spring.zig") or
             std.mem.eql(u8, name, "sim.zig") or
+            std.mem.eql(u8, name, "ui_explorer.zig") or
             std.mem.eql(u8, name, "event_inbox.zig") or
             std.mem.eql(u8, name, "transport.zig"))
         {
