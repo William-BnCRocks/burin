@@ -73,7 +73,9 @@ pub export fn burin_kernel_draw_list_ptr(handle: ?*BurinHandle) ?[*]const instan
 }
 
 /// Reverse painter's-order hit test over a caller-supplied `BurinInstance` slice.
-/// Returns the topmost non-zero `node_id` at `(x, y)`, or `0` on miss or invalid inputs.
+/// Returns the topmost non-zero `node_id` at `(x, y)`, or `0` on miss, modal occlusion
+/// (opaque zero-`node_id` rect or backdrop-blur instance), invalid `BurinInstance` record,
+/// `instance_count` exceeding `UINT32_MAX` or `ptrdiff_t`/address bounds, or invalid input.
 pub export fn burin_hit_test_instances(
     instances_ptr: ?[*]const instance.Instance,
     instance_count: usize,
@@ -81,8 +83,17 @@ pub export fn burin_hit_test_instances(
     y: f32,
 ) u32 {
     if (instance_count == 0) return 0;
+    if (instance_count > std.math.maxInt(u32)) return 0;
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return 0;
     const ptr = instances_ptr orelse return 0;
-    return hit_test.hitTest(ptr[0..instance_count], x, y) orelse 0;
+    const total_bytes = std.math.mul(usize, instance_count, @sizeOf(instance.Instance)) catch return 0;
+    if (total_bytes > std.math.maxInt(isize)) return 0;
+    _ = std.math.add(usize, @intFromPtr(ptr), total_bytes) catch return 0;
+    const slice = ptr[0..instance_count];
+    for (slice) |*inst| {
+        if (!inst.isValid()) return 0;
+    }
+    return hit_test.hitTest(slice, x, y) orelse 0;
 }
 
 /// Rasterizes the current draw list into a caller-owned RGBA8 pixel buffer and returns its 64-bit hash.
@@ -1583,7 +1594,7 @@ test "c abi mobile text measurer registers native callback and validates strict 
     try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_text_measurer(m, null, null));
 }
 
-test "c abi burin_hit_test_instances handles null, empty, non-finite, and rectId picking" {
+test "c abi burin_hit_test_instances handles null, empty, non-finite, invalid records, count overflow, and rectId picking" {
     try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(null, 4, 10.0, 10.0));
     const insts = [_]instance.Instance{
         .{ .rect = .{ 10, 10, 100, 40 }, .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 }, .node_id = 42 },
@@ -1593,4 +1604,28 @@ test "c abi burin_hit_test_instances handles null, empty, non-finite, and rectId
     try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&insts, insts.len, std.math.nan(f32), 20.0));
     try std.testing.expectEqual(@as(u32, 42), burin_hit_test_instances(&insts, insts.len, 25.0, 25.0));
     try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&insts, insts.len, 80.0, 25.0));
+
+    // Reject oversized counts that would overflow usize byte length or pointer arithmetic.
+    const mul_overflow_count: usize = (std.math.maxInt(usize) / @sizeOf(instance.Instance)) + 1;
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&insts, mul_overflow_count, 25.0, 25.0));
+    const high_ptr: [*]const instance.Instance = @ptrFromInt(std.math.maxInt(usize) - (@sizeOf(instance.Instance) - 1));
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(high_ptr, 1, 25.0, 25.0));
+
+    // Reject slices containing any invalid Instance record (parity with C-ABI rasterizers).
+    const invalid_alpha = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 10, 10 }, .fill_rgba = .{ 0.2, 0.2, 0.2, std.math.nan(f32) }, .node_id = 42 },
+    };
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&invalid_alpha, invalid_alpha.len, 5.0, 5.0));
+
+    const invalid_kind = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 10, 10 }, .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 }, .kind = 255, .node_id = 42 },
+    };
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&invalid_kind, invalid_kind.len, 5.0, 5.0));
+
+    // Whole-slice validation rejects even when a valid topmost record would otherwise hit.
+    const mixed_invalid = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 10, 10 }, .fill_rgba = .{ 0.2, 0.2, 0.2, std.math.nan(f32) }, .node_id = 1 },
+        .{ .rect = .{ 0, 0, 10, 10 }, .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 }, .node_id = 99 },
+    };
+    try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&mixed_invalid, mixed_invalid.len, 5.0, 5.0));
 }
