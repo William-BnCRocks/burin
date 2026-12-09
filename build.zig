@@ -412,6 +412,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(floating_dock_demo);
 
+    const mosaic_camera_demo = b.addExecutable(.{
+        .name = "burin-mosaic-camera-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/mosaic_camera_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "burin", .module = mod },
+            },
+        }),
+    });
+    b.installArtifact(mosaic_camera_demo);
+
     // Freestanding WebAssembly module for browser hosts (ReleaseFast + SIMD128).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -559,6 +572,10 @@ pub fn build(b: *std.Build) void {
     const floating_dock_demo_step = b.step("floating-dock-demo", "Run the squircle floating dock magnification, glass capsule, and tooltip verification demo");
     const run_floating_dock_demo = b.addRunArtifact(floating_dock_demo);
     floating_dock_demo_step.dependOn(&run_floating_dock_demo.step);
+
+    const mosaic_camera_demo_step = b.step("mosaic-camera-demo", "Run the ViewportCamera & GridMorph layout choreography verification demo");
+    const run_mosaic_camera_demo = b.addRunArtifact(mosaic_camera_demo);
+    mosaic_camera_demo_step.dependOn(&run_mosaic_camera_demo.step);
 
     const etch_step = b.step("etch", "Run the Etch v1 semantic compositor, remote stream, external surface, and replay demo");
     const run_etch = b.addRunArtifact(etch_demo);
@@ -1167,6 +1184,8 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_refraction_postfx_demo_audit.step);
     const run_floating_dock_demo_audit = b.addRunArtifact(floating_dock_demo);
     audit_step.dependOn(&run_floating_dock_demo_audit.step);
+    const run_mosaic_camera_demo_audit = b.addRunArtifact(mosaic_camera_demo);
+    audit_step.dependOn(&run_mosaic_camera_demo_audit.step);
     audit_step.dependOn(test_effect_ir_step);
     audit_step.dependOn(&run_etch_v2_demo.step);
     audit_step.dependOn(&win32_embed_check.step);

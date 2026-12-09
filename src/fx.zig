@@ -2,6 +2,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const spring = @import("spring.zig");
 const instance = @import("instance.zig");
+const effect_ir = @import("effect_ir.zig");
 
 /// Maximum number of dock items supported without heap allocation.
 pub const MAX_DOCK_ITEMS: usize = 32;
@@ -417,6 +418,173 @@ pub const DockMagnifier = struct {
     }
 };
 
+/// Resolution-independent 2D viewport camera transform (`tx`, `ty`, `scale`, `vignette`).
+/// Keeps `src/instance.zig` and `shaders/uber.*` frozen by transforming rects and
+/// `Instance` primitives on CPU before upload and emitting an optional `EffectRecipe.cameraVignette`.
+pub const ViewportCamera = struct {
+    /// Horizontal pan offset in logical viewport pixels.
+    tx: f32 = 0.0,
+    /// Vertical pan offset in logical viewport pixels.
+    ty: f32 = 0.0,
+    /// Uniform zoom scale around viewport center (`> 0.0`).
+    scale: f32 = 1.0,
+    /// Corner-darkening vignette strength in `[0.0, 1.0]`.
+    vignette: f32 = 0.0,
+
+    pub const identity: ViewportCamera = .{
+        .tx = 0.0,
+        .ty = 0.0,
+        .scale = 1.0,
+        .vignette = 0.0,
+    };
+
+    pub fn isIdentity(self: ViewportCamera) bool {
+        return self.tx == 0.0 and self.ty == 0.0 and self.scale == 1.0 and self.vignette == 0.0;
+    }
+
+    pub fn assertValid(self: ViewportCamera) void {
+        assert(std.math.isFinite(self.tx));
+        assert(std.math.isFinite(self.ty));
+        assert(std.math.isFinite(self.scale) and self.scale > 0.0);
+        assert(std.math.isFinite(self.vignette) and self.vignette >= 0.0 and self.vignette <= 1.0);
+    }
+
+    /// Returns a sanitized copy with finite pan, positive clamped scale (`[0.01, 64.0]`),
+    /// and clamped vignette (`[0.0, 1.0]`).
+    pub fn sanitized(self: ViewportCamera) ViewportCamera {
+        return .{
+            .tx = if (std.math.isFinite(self.tx)) self.tx else 0.0,
+            .ty = if (std.math.isFinite(self.ty)) self.ty else 0.0,
+            .scale = if (std.math.isFinite(self.scale)) std.math.clamp(self.scale, 0.01, 64.0) else 1.0,
+            .vignette = if (std.math.isFinite(self.vignette)) std.math.clamp(self.vignette, 0.0, 1.0) else 0.0,
+        };
+    }
+
+    /// Returns the sanitized camera packed as `[tx, ty, scale, vignette]`.
+    pub fn toUniform(self: ViewportCamera) [4]f32 {
+        const cam = self.sanitized();
+        return .{ cam.tx, cam.ty, cam.scale, cam.vignette };
+    }
+
+    /// Transforms a single logical 2D point `(x, y)` around the viewport center `(vp_w/2, vp_h/2)`.
+    pub fn transformPoint(self: ViewportCamera, x: f32, y: f32, viewport_w: f32, viewport_h: f32) [2]f32 {
+        const cam = self.sanitized();
+        if (!std.math.isFinite(viewport_w) or !std.math.isFinite(viewport_h)) return .{ x, y };
+        if (cam.tx == 0.0 and cam.ty == 0.0 and cam.scale == 1.0) return .{ x, y };
+        const cx = viewport_w * 0.5;
+        const cy = viewport_h * 0.5;
+        return .{
+            (x - cx) * cam.scale + cx + cam.tx,
+            (y - cy) * cam.scale + cy + cam.ty,
+        };
+    }
+
+    /// Transforms a logical `[x, y, w, h]` rectangle around the viewport center `(vp_w/2, vp_h/2)`.
+    /// When the camera has no pan/zoom (`tx == 0`, `ty == 0`, `scale == 1`), returns `rect` bit-for-bit unchanged.
+    pub fn transformRect(self: ViewportCamera, rect: [4]f32, viewport_w: f32, viewport_h: f32) [4]f32 {
+        const cam = self.sanitized();
+        if (!std.math.isFinite(viewport_w) or !std.math.isFinite(viewport_h)) return rect;
+        if (cam.tx == 0.0 and cam.ty == 0.0 and cam.scale == 1.0) return rect;
+        const cx = viewport_w * 0.5;
+        const cy = viewport_h * 0.5;
+        const x = (rect[0] - cx) * cam.scale + cx + cam.tx;
+        const y = (rect[1] - cy) * cam.scale + cy + cam.ty;
+        const w = rect[2] * cam.scale;
+        const h = rect[3] * cam.scale;
+        return .{ x, y, w, h };
+    }
+
+    /// Transforms one `Instance` into camera-space logical pixels using kind-aware geometry rules
+    /// (preserving atlas/em UVs on glyphs/images, arc angles, and transforming segment/shard points).
+    /// Identity pan/zoom is a bit-for-bit no-op; invalid camera fields are sanitized unconditionally.
+    pub fn transformInstance(
+        self: ViewportCamera,
+        inst: instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) instance.Instance {
+        const cam = self.sanitized();
+        if (!std.math.isFinite(viewport_w) or !std.math.isFinite(viewport_h)) return inst;
+        if (cam.tx == 0.0 and cam.ty == 0.0 and cam.scale == 1.0) return inst;
+        const k = std.enums.fromInt(instance.Kind, inst.kind) orelse return inst;
+        var out = inst;
+        switch (k) {
+            .rect, .backdrop_blur, .glow => {
+                out.rect = cam.transformRect(inst.rect, viewport_w, viewport_h);
+                out.radii = .{
+                    inst.radii[0] * cam.scale,
+                    inst.radii[1] * cam.scale,
+                    inst.radii[2] * cam.scale,
+                    inst.radii[3] * cam.scale,
+                };
+            },
+            .glyph, .image, .bezier_glyph => {
+                // Transform logical screen rect; preserve physical atlas UVs / em-space bounds in `radii`.
+                out.rect = cam.transformRect(inst.rect, viewport_w, viewport_h);
+            },
+            .arc => {
+                // rect = (cx, cy, radius, thickness); radii = (start_angle, sweep_angle, glow_radius, 0).
+                const c = cam.transformPoint(inst.rect[0], inst.rect[1], viewport_w, viewport_h);
+                out.rect = .{ c[0], c[1], inst.rect[2] * cam.scale, inst.rect[3] * cam.scale };
+                out.radii[2] = inst.radii[2] * cam.scale;
+            },
+            .segment => {
+                // rect = (x0, y0, x1, y1) endpoints in screen space.
+                const p0 = cam.transformPoint(inst.rect[0], inst.rect[1], viewport_w, viewport_h);
+                const p1 = cam.transformPoint(inst.rect[2], inst.rect[3], viewport_w, viewport_h);
+                out.rect = .{ p0[0], p0[1], p1[0], p1[1] };
+            },
+            .shard => {
+                // rect = (x0, y0, x1, y1), radii.xy = (x2, y2) triangle vertices in screen space.
+                const p0 = cam.transformPoint(inst.rect[0], inst.rect[1], viewport_w, viewport_h);
+                const p1 = cam.transformPoint(inst.rect[2], inst.rect[3], viewport_w, viewport_h);
+                const p2 = cam.transformPoint(inst.radii[0], inst.radii[1], viewport_w, viewport_h);
+                out.rect = .{ p0[0], p0[1], p1[0], p1[1] };
+                out.radii = .{ p2[0], p2[1], inst.radii[2], inst.radii[3] };
+            },
+        }
+        if (out.clipEnabled() or (inst.clip_rect[2] > 0.0 and inst.clip_rect[3] > 0.0)) {
+            out.clip_rect = cam.transformRect(inst.clip_rect, viewport_w, viewport_h);
+        }
+        out.border_width = inst.border_width * cam.scale;
+        out.shadow_blur = inst.shadow_blur * cam.scale;
+        if (!out.gradientEnabled()) out.shadow_offset_x = inst.shadow_offset_x * cam.scale;
+        if (!out.specularRimEnabled()) out.shadow_offset_y = inst.shadow_offset_y * cam.scale;
+        return out;
+    }
+
+    /// Transforms a slice of `Instance` records in place. Identity pan/zoom is an immediate no-op.
+    pub fn applyToInstances(
+        self: ViewportCamera,
+        instances: []instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) void {
+        const cam = self.sanitized();
+        if (!std.math.isFinite(viewport_w) or !std.math.isFinite(viewport_h)) return;
+        if (cam.tx == 0.0 and cam.ty == 0.0 and cam.scale == 1.0) return;
+        for (instances) |*inst| {
+            inst.* = cam.transformInstance(inst.*, viewport_w, viewport_h);
+        }
+    }
+
+    /// Returns a full-viewport `EffectRecipe.cameraVignette` when `vignette > 0.0`, or `null` when zero.
+    pub fn vignetteRecipe(
+        self: ViewportCamera,
+        viewport_w: f32,
+        viewport_h: f32,
+        tint_rgb: [3]f32,
+    ) error{InvalidEffectRecipe}!?effect_ir.EffectRecipe {
+        const cam = self.sanitized();
+        if (cam.vignette <= 0.0) return null;
+        return try effect_ir.EffectRecipe.cameraVignette(
+            .{ 0.0, 0.0, viewport_w, viewport_h },
+            cam.vignette,
+            tint_rgb,
+        );
+    }
+};
+
 test "gaussianScale is symmetric, peaks at center, and decays monotonically" {
     const cfg: DockMagnifyConfig = .{ .max_scale = 1.7, .sigma_px = 60.0 };
     const peak = gaussianScale(0.0, cfg);
@@ -598,4 +766,157 @@ test "DockMagnifier retargets mid-flight preserving velocity and produces non-ov
     };
     const count = mag.emitInstances(&layout, &colors, 20, &inst_buf);
     try std.testing.expect(count >= 8);
+}
+
+test "ViewportCamera identity is a bit-for-bit no-op on rects and instances" {
+    const cam = ViewportCamera.identity;
+    try std.testing.expect(cam.isIdentity());
+    try std.testing.expectEqual([4]f32{ 0.0, 0.0, 1.0, 0.0 }, cam.toUniform());
+    try std.testing.expect((try cam.vignetteRecipe(1280.0, 720.0, .{ 0.0, 0.0, 0.0 })) == null);
+
+    const orig: instance.Instance = .{
+        .rect = .{ 120.5, 84.25, 320.0, 180.0 },
+        .radii = .{ 12.0, 12.0, 12.0, 12.0 },
+        .border_width = 1.5,
+        .clip_rect = .{ 100.0, 60.0, 400.0, 300.0 },
+    };
+    const after = cam.transformInstance(orig, 1280.0, 720.0);
+    try std.testing.expectEqual(orig, after);
+}
+
+test "ViewportCamera scales around viewport center, pans, and emits vignette recipe" {
+    const cam: ViewportCamera = .{
+        .tx = 40.0,
+        .ty = -20.0,
+        .scale = 2.0,
+        .vignette = 0.45,
+    };
+    // Centered rect (540, 260, 200, 200) on 1280x720 has center (640, 360).
+    // At scale 2.0 around center -> (440, 160, 400, 400), plus pan (+40, -20) -> (480, 140, 400, 400).
+    const r = cam.transformRect(.{ 540.0, 260.0, 200.0, 200.0 }, 1280.0, 720.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 480.0), r[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 140.0), r[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), r[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 400.0), r[3], 1e-4);
+
+    var insts = [_]instance.Instance{.{
+        .rect = .{ 540.0, 260.0, 200.0, 200.0 },
+        .radii = .{ 8.0, 8.0, 8.0, 8.0 },
+        .border_width = 1.0,
+    }};
+    cam.applyToInstances(&insts, 1280.0, 720.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), insts[0].radii[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), insts[0].border_width, 1e-4);
+
+    const vig = (try cam.vignetteRecipe(1280.0, 720.0, .{ 0.02, 0.03, 0.05 })).?;
+    try std.testing.expect(vig.isValid());
+    try std.testing.expectEqual(effect_ir.OpKind.vignette, vig.ops[0].kind);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), vig.ops[0].p0, 1e-6);
+}
+
+test "ViewportCamera preserves kind-specific fields across non-rect primitives and scales shadows" {
+    const cam: ViewportCamera = .{ .tx = 10.0, .ty = -5.0, .scale = 2.0, .vignette = 0.25 };
+    const vw: f32 = 200.0;
+    const vh: f32 = 100.0;
+
+    // .glyph preserves atlas UV coordinates in radii.
+    const glyph: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.glyph),
+        .rect = .{ 100.0, 50.0, 12.0, 16.0 },
+        .radii = .{ 32.0, 48.0, 44.0, 64.0 },
+    };
+    const tg = cam.transformInstance(glyph, vw, vh);
+    try std.testing.expectEqual(glyph.radii, tg.radii);
+    try std.testing.expectApproxEqAbs(@as(f32, 110.0), tg.rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 24.0), tg.rect[2], 1e-4);
+
+    // .image preserves atlas UV coordinates in radii and scales corner radius in shadow_offset_x.
+    const img: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.image),
+        .rect = .{ 90.0, 40.0, 20.0, 20.0 },
+        .radii = .{ 0.0, 0.0, 64.0, 64.0 },
+        .shadow_offset_x = 6.0,
+        .shadow_blur = 4.0,
+    };
+    const ti = cam.transformInstance(img, vw, vh);
+    try std.testing.expectEqual(img.radii, ti.radii);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), ti.shadow_offset_x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), ti.shadow_blur, 1e-4);
+
+    // .arc transforms center as point, scales radius/thickness/glow, preserves start/sweep angles.
+    const arc: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.arc),
+        .rect = .{ 100.0, 50.0, 20.0, 4.0 },
+        .radii = .{ 0.5, 2.2, 6.0, 0.0 },
+    };
+    const ta = cam.transformInstance(arc, vw, vh);
+    try std.testing.expectApproxEqAbs(@as(f32, 110.0), ta.rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 45.0), ta.rect[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), ta.rect[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), ta.rect[3], 1e-4);
+    try std.testing.expectEqual(@as(f32, 0.5), ta.radii[0]);
+    try std.testing.expectEqual(@as(f32, 2.2), ta.radii[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), ta.radii[2], 1e-4);
+
+    // .segment transforms both endpoints as points and scales border_width/shadow_blur.
+    const seg: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.segment),
+        .rect = .{ 100.0, 50.0, 110.0, 60.0 },
+        .border_width = 2.0,
+        .shadow_blur = 3.0,
+    };
+    const ts = cam.transformInstance(seg, vw, vh);
+    try std.testing.expectApproxEqAbs(@as(f32, 110.0), ts.rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 45.0), ts.rect[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 130.0), ts.rect[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 65.0), ts.rect[3], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), ts.border_width, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), ts.shadow_blur, 1e-4);
+
+    // .shard transforms all 3 triangle vertices as points.
+    const shard: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.shard),
+        .rect = .{ 100.0, 50.0, 110.0, 50.0 },
+        .radii = .{ 105.0, 60.0, 0.0, 0.0 },
+    };
+    const tsh = cam.transformInstance(shard, vw, vh);
+    try std.testing.expectApproxEqAbs(@as(f32, 110.0), tsh.rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 45.0), tsh.rect[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 130.0), tsh.rect[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 45.0), tsh.rect[3], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 120.0), tsh.radii[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 65.0), tsh.radii[1], 1e-4);
+
+    // .rect with FLAG_GRADIENT / FLAG_SPECULAR_RIM preserves angle & rim strength in shadow_offset_x/y.
+    const grad_rect: instance.Instance = .{
+        .rect = .{ 90.0, 40.0, 20.0, 20.0 },
+        .flags = instance.Instance.FLAG_GRADIENT | instance.Instance.FLAG_SPECULAR_RIM,
+        .shadow_offset_x = 1.57,
+        .shadow_offset_y = 0.65,
+    };
+    const tgr = cam.transformInstance(grad_rect, vw, vh);
+    try std.testing.expectEqual(@as(f32, 1.57), tgr.shadow_offset_x);
+    try std.testing.expectEqual(@as(f32, 0.65), tgr.shadow_offset_y);
+}
+
+test "ViewportCamera sanitizes invalid inputs unconditionally without UB across optimization modes" {
+    const bad: ViewportCamera = .{
+        .tx = std.math.nan(f32),
+        .ty = std.math.inf(f32),
+        .scale = -1.0,
+        .vignette = 5.0,
+    };
+    const u = bad.toUniform();
+    try std.testing.expectEqual(@as(f32, 0.0), u[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), u[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.01), u[2], 1e-6);
+    try std.testing.expectEqual(@as(f32, 1.0), u[3]);
+
+    var insts = [_]instance.Instance{.{ .rect = .{ 10.0, 10.0, 40.0, 40.0 } }};
+    bad.applyToInstances(&insts, 200.0, 100.0);
+    for (insts[0].rect) |v| try std.testing.expect(std.math.isFinite(v));
+
+    const vig = (try bad.vignetteRecipe(200.0, 100.0, .{ 0.0, 0.0, 0.0 })).?;
+    try std.testing.expect(vig.isValid());
+    try std.testing.expectEqual(@as(f32, 1.0), vig.ops[0].p0);
 }
