@@ -184,7 +184,7 @@ fn emitWgslFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8, 
                 },
             ),
             .vignette => try writer.print(
-                "    {{ let v_n = local / max(half_sz, vec2<f32>(1.0)); let v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); let v_w = select(v_f, 1.0, col.a <= 1e-6); col = vec4<f32>(mix(col.rgb, vec3<f32>({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }}\n",
+                "    {{ let v_n = local / max(half_sz, vec2<f32>(1.0)); let v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); if (v_f > 0.0) {{ let v_w = select(v_f, 1.0, col.a <= 1e-6); col = vec4<f32>(mix(col.rgb, vec3<f32>({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }} }}\n",
                 .{
                     formatF32Literal(&b0, op.p0, ""),
                     formatF32Literal(&b1, op.color[0], ""),
@@ -344,7 +344,7 @@ fn emitMetalFunction(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8,
                 },
             ),
             .vignette => try writer.print(
-                "    {{ float2 v_n = local / max(half_sz, float2(1.0f)); float v_f = clamp(dot(v_n, v_n) * 0.5f * {s}, 0.0f, 1.0f); float v_w = (col.a <= 1e-6f) ? 1.0f : v_f; col = float4(mix(col.rgb, float3({s}, {s}, {s}), v_w), col.a * (1.0f - v_f) + v_f); }}\n",
+                "    {{ float2 v_n = local / max(half_sz, float2(1.0f)); float v_f = clamp(dot(v_n, v_n) * 0.5f * {s}, 0.0f, 1.0f); if (v_f > 0.0f) {{ float v_w = (col.a <= 1e-6f) ? 1.0f : v_f; col = float4(mix(col.rgb, float3({s}, {s}, {s}), v_w), col.a * (1.0f - v_f) + v_f); }} }}\n",
                 .{
                     formatF32Literal(&b0, op.p0, "f"),
                     formatF32Literal(&b1, op.color[0], "f"),
@@ -504,7 +504,7 @@ fn emitWebGl2Function(recipe: *const effect_ir.EffectRecipe, fn_name: []const u8
                 },
             ),
             .vignette => try writer.print(
-                "    {{ vec2 v_n = local / max(half_sz, vec2(1.0)); float v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); float v_w = (col.a <= 1e-6) ? 1.0 : v_f; col = vec4(mix(col.rgb, vec3({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }}\n",
+                "    {{ vec2 v_n = local / max(half_sz, vec2(1.0)); float v_f = clamp(dot(v_n, v_n) * 0.5 * {s}, 0.0, 1.0); if (v_f > 0.0) {{ float v_w = (col.a <= 1e-6) ? 1.0 : v_f; col = vec4(mix(col.rgb, vec3({s}, {s}, {s}), v_w), col.a * (1.0 - v_f) + v_f); }} }}\n",
                 .{
                     formatF32Literal(&b0, op.p0, ""),
                     formatF32Literal(&b1, op.color[0], ""),
@@ -1152,4 +1152,25 @@ test "camera_vignette MaterialPack emits WGSL/Metal/WebGL2 with 0-diff CPU parit
     const rep = try CamPack.verifyParity(CamPack.idOf("camera_vignette"), .{ 0, 0, 32, 32 }, null, &bg_fb, &fb_a, &fb_b);
     try std.testing.expect(rep.ok());
     try std.testing.expectEqual(@as(u8, 0), rep.max_channel_diff);
+}
+
+test "zero-strength vignette MaterialPack leaves transparent RGB clean with 0-diff WGSL parity" {
+    const ZeroVigPack = MaterialPack(&.{.{
+        .name = "zero_vig_mix",
+        .ops = &.{
+            .{ .kind = .vignette, .p0 = 0.0, .color = .{ 1.0, 0.0, 0.0, 1.0 } },
+            .{ .kind = .mix, .p0 = 0.5, .color = .{ 0.0, 0.0, 1.0, 1.0 } },
+        },
+    }});
+    var bg_pix: [16 * 16 * 4]u8 = @splat(0);
+    var out_a: [16 * 16 * 4]u8 = @splat(0);
+    var out_b: [16 * 16 * 4]u8 = @splat(0);
+    const bg_fb = cpu_raster.Framebuffer.init(16, 16, &bg_pix);
+    var fb_a = cpu_raster.Framebuffer.init(16, 16, &out_a);
+    var fb_b = cpu_raster.Framebuffer.init(16, 16, &out_b);
+    const rep = try ZeroVigPack.verifyParity(ZeroVigPack.idOf("zero_vig_mix"), .{ 0, 0, 16, 16 }, null, &bg_fb, &fb_a, &fb_b);
+    try std.testing.expect(rep.ok());
+    try std.testing.expectEqual(@as(u8, 0), rep.max_channel_diff);
+    try std.testing.expectEqual(@as(u8, 0), out_a[0]);
+    try std.testing.expectEqual(@as(u8, 0), out_b[0]);
 }
