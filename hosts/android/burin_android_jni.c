@@ -1045,6 +1045,25 @@ int burin_android_session_poll_action(
     return (int)burin_action_surface_poll_validated(s->action_surface, out_event);
 }
 
+int burin_android_session_replay_command_log(
+    BurinAndroidSession *s,
+    const uint8_t       *wire_bytes,
+    size_t               wire_len,
+    uint32_t            *out_commands_applied,
+    uint32_t            *out_frames_ticked,
+    uint64_t            *out_state_hash
+) {
+    if (!s || !s->initialized || !s->mobile) return -1;
+    return burin_mobile_trace_replay_bytes(
+        s->mobile,
+        wire_bytes,
+        wire_len,
+        out_commands_applied,
+        out_frames_ticked,
+        out_state_hash
+    );
+}
+
 int burin_android_a11y_format_id(uint32_t action_id, char *out_buf, size_t out_cap) {
     if (action_id == 0U || !out_buf || out_cap == 0U) return -1;
     int n = snprintf(out_buf, out_cap, "burin.node.%u", (unsigned)action_id);
@@ -1319,6 +1338,23 @@ int burin_android_host_publish_actions(const BurinActionDesc *actions, size_t ac
 
 int burin_android_host_poll_action(BurinActionEvent *out_event) {
     return burin_android_session_poll_action(&g_and_default_session, out_event);
+}
+
+int burin_android_host_replay_command_log(
+    const uint8_t *wire_bytes,
+    size_t         wire_len,
+    uint32_t      *out_commands_applied,
+    uint32_t      *out_frames_ticked,
+    uint64_t      *out_state_hash
+) {
+    return burin_android_session_replay_command_log(
+        &g_and_default_session,
+        wire_bytes,
+        wire_len,
+        out_commands_applied,
+        out_frames_ticked,
+        out_state_hash
+    );
 }
 
 
@@ -1905,6 +1941,46 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeA11yPerformAction
         }
     }
     return (jint)burin_android_a11y_perform_action(s, aid, (int32_t)android_action, gen, NULL, 0U);
+}
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeReplayCommandLog(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jbyteArray wire_bytes,
+    jlongArray out_summary
+) {
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!env || !s || !wire_bytes) return -1;
+    jsize len = (*env)->GetArrayLength(env, wire_bytes);
+    if (len < 0) return -1;
+    jbyte *bytes = NULL;
+    if (len > 0) {
+        bytes = (*env)->GetByteArrayElements(env, wire_bytes, NULL);
+        if (!bytes) return -1;
+    }
+    uint32_t cmds = 0U, ticks = 0U;
+    uint64_t hash = 0ULL;
+    int rc = burin_android_session_replay_command_log(
+        s,
+        (const uint8_t *)bytes,
+        (size_t)len,
+        &cmds,
+        &ticks,
+        &hash
+    );
+    if (bytes) {
+        (*env)->ReleaseByteArrayElements(env, wire_bytes, bytes, JNI_ABORT);
+    }
+    if (rc == 0 && out_summary) {
+        jsize slen = (*env)->GetArrayLength(env, out_summary);
+        if (slen >= 3) {
+            jlong vals[3] = { (jlong)cmds, (jlong)ticks, (jlong)hash };
+            (*env)->SetLongArrayRegion(env, out_summary, 0, 3, vals);
+        }
+    }
+    return (jint)rc;
 }
 
 #endif /* BURIN_ANDROID_HAS_JNI */
