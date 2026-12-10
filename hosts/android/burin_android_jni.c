@@ -310,12 +310,13 @@ void burin_android_session_detach_surface(BurinAndroidSession *session) {
     /* Preserve session, kernel, mobile state, and callbacks across surface recreation. */
 }
 
-int burin_android_session_resize(
+static int burin_android_session_resize_internal(
     BurinAndroidSession *s,
     uint32_t             width,
     uint32_t             height,
     float                scale_factor,
-    uint8_t              orientation
+    uint8_t              orientation,
+    int                  sync_safe_area
 ) {
     if (!s || !s->initialized || width == 0 || height == 0 ||
         width > BURIN_ANDROID_MAX_DIM || height > BURIN_ANDROID_MAX_DIM) {
@@ -354,14 +355,26 @@ int burin_android_session_resize(
             s->rt.scale_factor,
             s->rt.orientation
         );
-        (void)burin_mobile_set_safe_area_insets(
-            s->mobile,
-            &s->rt.safe_area,
-            s->rt.orientation,
-            s->rt.scale_factor
-        );
+        if (sync_safe_area) {
+            (void)burin_mobile_set_safe_area_insets(
+                s->mobile,
+                &s->rt.safe_area,
+                s->rt.orientation,
+                s->rt.scale_factor
+            );
+        }
     }
     return 0;
+}
+
+int burin_android_session_resize(
+    BurinAndroidSession *s,
+    uint32_t             width,
+    uint32_t             height,
+    float                scale_factor,
+    uint8_t              orientation
+) {
+    return burin_android_session_resize_internal(s, width, height, scale_factor, orientation, 1);
 }
 
 int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
@@ -1045,6 +1058,64 @@ int burin_android_session_poll_action(
     return (int)burin_action_surface_poll_validated(s->action_surface, out_event);
 }
 
+static void burin_android_session_apply_safe_area(
+    BurinAndroidSession       *s,
+    const BurinSafeAreaInsets *insets,
+    uint8_t                    orientation,
+    float                      scale_factor
+) {
+    s->rt.safe_area = *insets;
+    if (orientation <= (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
+        s->rt.orientation = orientation;
+    }
+    if (burin_android_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f) {
+        s->rt.scale_factor = scale_factor;
+        if (s->atlas) {
+            (void)burin_atlas_set_scale_factor(s->atlas, scale_factor);
+        }
+    }
+    if (s->mobile) {
+        (void)burin_mobile_set_safe_area_insets(
+            s->mobile,
+            &s->rt.safe_area,
+            s->rt.orientation,
+            s->rt.scale_factor
+        );
+    }
+    (void)burin_android_send_viewport(s, s->rt.width, s->rt.height, s->rt.scale_factor);
+    if (s->cb.on_safe_area_changed) {
+        s->cb.on_safe_area_changed(
+            s->cfg.user_data,
+            &s->rt.safe_area,
+            s->rt.orientation,
+            s->rt.scale_factor
+        );
+    }
+}
+
+static void burin_android_session_apply_keyboard(
+    BurinAndroidSession *s,
+    float                bottom_inset_pt,
+    uint8_t              visible
+) {
+    s->rt.keyboard_inset_bottom = bottom_inset_pt;
+    s->rt.keyboard_visible      = visible ? 1U : 0U;
+    if (s->mobile) {
+        (void)burin_mobile_set_keyboard_inset(
+            s->mobile,
+            s->rt.keyboard_inset_bottom,
+            s->rt.keyboard_visible
+        );
+    }
+    if (s->cb.on_keyboard_inset) {
+        s->cb.on_keyboard_inset(
+            s->cfg.user_data,
+            s->rt.keyboard_inset_bottom,
+            s->rt.keyboard_visible
+        );
+    }
+}
+
 int burin_android_session_replay_command_log(
     BurinAndroidSession *s,
     const uint8_t       *wire_bytes,
@@ -1053,15 +1124,157 @@ int burin_android_session_replay_command_log(
     uint32_t            *out_frames_ticked,
     uint64_t            *out_state_hash
 ) {
-    if (!s || !s->initialized || !s->mobile) return -1;
-    return burin_mobile_trace_replay_bytes(
-        s->mobile,
-        wire_bytes,
-        wire_len,
-        out_commands_applied,
-        out_frames_ticked,
-        out_state_hash
-    );
+    if (!s || !s->initialized || !s->mobile || !wire_bytes) return -1;
+
+    uint32_t frame_count = 0U;
+    int32_t vrc = burin_mobile_trace_validate_bytes(s->mobile, wire_bytes, wire_len, &frame_count);
+    if (vrc != 0) return (int)vrc;
+
+    if (frame_count == 0U) {
+        if (out_commands_applied) *out_commands_applied = 0U;
+        if (out_frames_ticked) *out_frames_ticked = 0U;
+        if (out_state_hash) *out_state_hash = burin_mobile_state_hash(s->mobile);
+        return 0;
+    }
+
+    /* Pre-check Android framebuffer bounds and pre-grow CPU buffer before mutating session state. */
+    size_t max_fb_needed = 0U;
+    for (uint32_t i = 0U; i < frame_count; ++i) {
+        BurinMobileTraceEvent ev;
+        if (burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev) != 0) return -2;
+        if (ev.kind == (uint8_t)BURIN_TRACE_EVENT_RESIZE) {
+            if (ev.width == 0U || ev.height == 0U ||
+                ev.width > BURIN_ANDROID_MAX_DIM || ev.height > BURIN_ANDROID_MAX_DIM) {
+                return -2;
+            }
+            size_t needed = (size_t)ev.width * (size_t)ev.height * 4U;
+            if (needed > max_fb_needed) max_fb_needed = needed;
+        }
+    }
+    if (!s->gpu_instanced && max_fb_needed > s->rgba_cap) {
+        uint8_t *next_buf = (uint8_t *)realloc(s->rgba, max_fb_needed);
+        if (!next_buf) return -2;
+        s->rgba     = next_buf;
+        s->rgba_cap = max_fb_needed;
+    }
+
+    /* Reset mobile core and transient host runtime state to clean deterministic baseline. */
+    (void)burin_mobile_reset_baseline(s->mobile);
+    s->rt.orientation           = (uint8_t)BURIN_ORIENTATION_PORTRAIT;
+    memset(&s->rt.safe_area, 0, sizeof(s->rt.safe_area));
+    s->rt.keyboard_inset_bottom = 0.0f;
+    s->rt.keyboard_visible      = 0U;
+    memset(s->rt.touches, 0, sizeof(s->rt.touches));
+    s->rt.active_touch_count    = 0U;
+    memset(s->rt.ime_caret_rect, 0, sizeof(s->rt.ime_caret_rect));
+    s->rt.lifecycle_state       = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
+    s->low_memory               = 0U;
+
+    uint32_t cmds  = 0U;
+    uint32_t ticks = 0U;
+    for (uint32_t i = 0U; i < frame_count; ++i) {
+        BurinMobileTraceEvent ev;
+        (void)burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev);
+        switch (ev.kind) {
+            case BURIN_TRACE_EVENT_RESIZE:
+                (void)burin_android_session_resize_internal(
+                    s, ev.width, ev.height, ev.scale_factor, ev.orientation, 0);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_SAFE_AREA:
+                burin_android_session_apply_safe_area(s, &ev.safe_area, ev.orientation, ev.scale_factor);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_KEYBOARD:
+                burin_android_session_apply_keyboard(s, ev.keyboard_bottom_inset_pt, ev.keyboard_visible);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_TOUCH: {
+                BurinTouchPoint pt = ev.touch;
+                if (pt.surface_id == 0U) pt.surface_id = s->rt.surface_id;
+                if (pt.surface_id == s->rt.surface_id) {
+                    (void)burin_android_session_on_touch(
+                        s, pt.touch_id, pt.phase, pt.is_primary,
+                        pt.logical_x, pt.logical_y, pt.pressure, pt.radius_px);
+                } else {
+                    (void)burin_mobile_inject_touch(s->mobile, &pt);
+                    if (s->cb.on_touch) s->cb.on_touch(s->cfg.user_data, &pt);
+                }
+                cmds++;
+                break;
+            }
+            case BURIN_TRACE_EVENT_PINCH: {
+                BurinPinchGesture p = ev.pinch;
+                if (p.surface_id == 0U) p.surface_id = s->rt.surface_id;
+                if (p.surface_id == s->rt.surface_id) {
+                    (void)burin_android_session_on_pinch(s, p.phase, p.focal_x, p.focal_y, p.scale, p.velocity);
+                } else {
+                    (void)burin_mobile_inject_pinch(s->mobile, &p);
+                    if (s->cb.on_pinch) s->cb.on_pinch(s->cfg.user_data, &p);
+                }
+                cmds++;
+                break;
+            }
+            case BURIN_TRACE_EVENT_PAN: {
+                BurinPanGesture p = ev.pan;
+                if (p.surface_id == 0U) p.surface_id = s->rt.surface_id;
+                if (p.surface_id == s->rt.surface_id) {
+                    (void)burin_android_session_on_pan(
+                        s, p.phase, p.finger_count, p.translation_x, p.translation_y, p.velocity_x, p.velocity_y);
+                } else {
+                    (void)burin_mobile_inject_pan(s->mobile, &p);
+                    if (s->cb.on_pan) s->cb.on_pan(s->cfg.user_data, &p);
+                }
+                cmds++;
+                break;
+            }
+            case BURIN_TRACE_EVENT_IME_PREEDIT:
+                (void)burin_android_session_on_ime_preedit(s, ev.ime_bytes, ev.ime_len, ev.ime_cursor_offset);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_IME_COMMIT:
+                (void)burin_mobile_commit_ime(s->mobile, ev.ime_bytes, ev.ime_len);
+                if (s->cb.on_ime_commit) {
+                    s->cb.on_ime_commit(s->cfg.user_data, ev.ime_bytes, ev.ime_len);
+                }
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_LIFECYCLE:
+                burin_android_session_on_lifecycle(s, ev.lifecycle_state);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_TICK:
+                (void)burin_android_session_step_frame(s, ev.dt_ns);
+                cmds++;
+                ticks++;
+                break;
+            case BURIN_TRACE_EVENT_INVOKE:
+                if (s->action_surface) {
+                    if (ev.invoke_action == 0U || ev.invoke_action == 2U) {
+                        if (burin_action_surface_invoke_by_id(s->action_surface, ev.invoke_node_id, 2U) == 1) {
+                            cmds++;
+                        }
+                    } else if (ev.invoke_action == 1U) {
+                        if (ev.invoke_node_id != 0U) {
+                            if (burin_action_surface_focus_by_id(s->action_surface, ev.invoke_node_id) == 1) {
+                                cmds++;
+                            }
+                        } else if (burin_action_surface_navigate(
+                                       s->action_surface, ev.invoke_value_i32 >= 0 ? 1 : -1) != 0U) {
+                            cmds++;
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (out_commands_applied) *out_commands_applied = cmds;
+    if (out_frames_ticked) *out_frames_ticked = ticks;
+    if (out_state_hash) *out_state_hash = burin_mobile_state_hash(s->mobile);
+    return 0;
 }
 
 int burin_android_a11y_format_id(uint32_t action_id, char *out_buf, size_t out_cap) {
