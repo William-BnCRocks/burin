@@ -1104,6 +1104,11 @@ int burin_ios_session_replay_command_log(
         s->rgba_cap = max_fb_needed;
     }
 
+    /* Capture prior inset/keyboard state so baseline resets notify callbacks if no trace event overrides them. */
+    const uint8_t prev_kb_visible       = s->rt.keyboard_visible;
+    const float   prev_kb_inset         = s->rt.keyboard_inset_bottom;
+    const BurinSafeAreaInsets prev_sa   = s->rt.safe_area;
+
     /* Reset mobile core and transient host runtime state to clean deterministic baseline. */
     (void)burin_mobile_reset_baseline(s->mobile);
     s->rt.orientation           = (uint8_t)BURIN_ORIENTATION_PORTRAIT;
@@ -1115,8 +1120,10 @@ int burin_ios_session_replay_command_log(
     memset(s->rt.ime_caret_rect, 0, sizeof(s->rt.ime_caret_rect));
     s->rt.lifecycle_state       = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
 
-    uint32_t cmds  = 0U;
-    uint32_t ticks = 0U;
+    uint32_t cmds       = 0U;
+    uint32_t ticks      = 0U;
+    int      saw_kb     = 0;
+    int      saw_sa     = 0;
     for (uint32_t i = 0U; i < frame_count; ++i) {
         BurinMobileTraceEvent ev;
         (void)burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev);
@@ -1136,10 +1143,12 @@ int burin_ios_session_replay_command_log(
                     ev.orientation,
                     ev.scale_factor
                 );
+                saw_sa = 1;
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_KEYBOARD:
                 burin_ios_session_set_keyboard_inset(s, ev.keyboard_bottom_inset_pt, ev.keyboard_visible);
+                saw_kb = 1;
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_TOUCH: {
@@ -1219,6 +1228,15 @@ int burin_ios_session_replay_command_log(
             default:
                 break;
         }
+    }
+
+    if (!saw_sa &&
+        (prev_sa.top != 0.0f || prev_sa.right != 0.0f || prev_sa.bottom != 0.0f || prev_sa.left != 0.0f) &&
+        s->cb.on_safe_area_changed) {
+        s->cb.on_safe_area_changed(s->cfg.user_data, &s->rt.safe_area, s->rt.orientation, s->rt.scale_factor);
+    }
+    if (!saw_kb && (prev_kb_visible != 0U || prev_kb_inset != 0.0f) && s->cb.on_keyboard_inset) {
+        s->cb.on_keyboard_inset(s->cfg.user_data, 0.0f, 0U);
     }
 
     if (out_commands_applied) *out_commands_applied = cmds;
