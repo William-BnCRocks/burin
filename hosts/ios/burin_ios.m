@@ -2359,7 +2359,7 @@ typedef struct {
     }
     size_t count = burin_action_surface_count(surf);
     NSMutableDictionary<NSNumber *, BurinIOSAccessibilityElement *> *existingById = nil;
-    if (_a11yElements.count > 0) {
+    if (_a11yCacheGen == gen && _a11yElements.count > 0) {
         existingById = [NSMutableDictionary dictionaryWithCapacity:_a11yElements.count];
         for (UIAccessibilityElement *existing in _a11yElements) {
             if ([existing isKindOfClass:[BurinIOSAccessibilityElement class]]) {
@@ -2383,10 +2383,10 @@ typedef struct {
         if (!el) {
             el = [[BurinIOSAccessibilityElement alloc] initWithAccessibilityContainer:self];
             el.actionId = item.action_id;
+            el.generation = gen;
         } else {
             [existingById removeObjectForKey:key];
         }
-        el.generation = gen;
         el.hostView = self;
 
         size_t labelLen = (size_t)item.label_len;
