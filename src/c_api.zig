@@ -25,6 +25,7 @@ pub const EtchHandle = opaque {};
 pub const BurinAtlasHandle = opaque {};
 
 const mobile_mod = @import("mobile.zig");
+const mobile_trace = @import("mobile_trace.zig");
 
 /// Stable C-ABI handle for a zero-allocation mobile runtime state container (iOS/Android).
 pub const BurinMobileHandle = opaque {};
@@ -846,6 +847,112 @@ pub export fn burin_mobile_state_hash(handle: ?*const BurinMobileHandle) u64 {
     return m.stateHash64();
 }
 
+pub export fn burin_mobile_trace_replay_bytes(
+    handle: ?*BurinMobileHandle,
+    wire_bytes: ?[*]const u8,
+    wire_len: usize,
+    out_commands_applied: ?*u32,
+    out_frames_ticked: ?*u32,
+    out_state_hash: ?*u64,
+) i32 {
+    const h = handle orelse return -1;
+    if (wire_len > 0 and wire_bytes == null) return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    const slice: []const u8 = if (wire_len > 0) wire_bytes.?[0..wire_len] else &.{};
+    const summary = mobile_trace.replayBytesIntoMobileState(m, slice) catch |err| switch (err) {
+        error.InvalidAlignment => return -1,
+        error.InvalidCommand, error.InvalidFixture, error.LogFull, error.BufferTooSmall => return -2,
+    };
+    if (out_commands_applied) |p| p.* = summary.commands_applied;
+    if (out_frames_ticked) |p| p.* = summary.frames_ticked;
+    if (out_state_hash) |p| p.* = summary.state_hash;
+    return 0;
+}
+
+pub export fn burin_mobile_trace_encode_fixture(
+    fixture_id: u8,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_written: ?*usize,
+) i32 {
+    const buf = out_buf orelse return -1;
+    const fid = mobile_trace.RealityFixtureId.fromU8(fixture_id) orelse return -2;
+    const written = mobile_trace.encodeRealityFixtureBytes(fid, buf[0..out_cap]) catch |err| switch (err) {
+        error.BufferTooSmall => return -3,
+        else => return -2,
+    };
+    if (out_written) |p| p.* = written.len;
+    return 0;
+}
+
+fn encodeSingleTraceEvent(seq: u32, ev: mobile_trace.MobileTraceEvent, out_128: ?[*]u8) i32 {
+    const dst = out_128 orelse return -1;
+    const cmd = ev.toCommand(seq) catch return -2;
+    const wire = cmd.toBytes();
+    @memcpy(dst[0..@sizeOf(protocol.Command)], &wire);
+    return 0;
+}
+
+pub export fn burin_mobile_trace_encode_resize(
+    seq: u32,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    orientation: u8,
+    out_128: ?[*]u8,
+) i32 {
+    return encodeSingleTraceEvent(seq, .{ .resize = .{
+        .width = width,
+        .height = height,
+        .scale_factor = scale_factor,
+        .orientation = orientation,
+    } }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_safe_area(
+    seq: u32,
+    insets: ?*const mobile_mod.SafeAreaInsets,
+    orientation: u8,
+    scale_factor: f32,
+    out_128: ?[*]u8,
+) i32 {
+    const ins = insets orelse return -1;
+    return encodeSingleTraceEvent(seq, .{ .safe_area = .{
+        .insets = ins.*,
+        .orientation = orientation,
+        .scale_factor = scale_factor,
+    } }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_keyboard(
+    seq: u32,
+    bottom_inset_pt: f32,
+    visible: u8,
+    out_128: ?[*]u8,
+) i32 {
+    return encodeSingleTraceEvent(seq, .{ .keyboard = .{
+        .bottom_inset_pt = bottom_inset_pt,
+        .visible = visible != 0,
+    } }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_touch(
+    seq: u32,
+    touch: ?*const mobile_mod.TouchPoint,
+    out_128: ?[*]u8,
+) i32 {
+    const t = touch orelse return -1;
+    return encodeSingleTraceEvent(seq, .{ .touch = t.* }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_tick(
+    seq: u32,
+    dt_ns: u64,
+    out_128: ?[*]u8,
+) i32 {
+    return encodeSingleTraceEvent(seq, .{ .tick = dt_ns }, out_128);
+}
+
 test "c abi mobile handle validates inputs, computes usable viewport, and replays deterministically" {
     try std.testing.expectEqual(@as(?*BurinMobileHandle, null), burin_mobile_create(0, 852, 3.0));
     try std.testing.expectEqual(@as(?*BurinMobileHandle, null), burin_mobile_create(393, 9000, 3.0));
@@ -1628,4 +1735,41 @@ test "c abi burin_hit_test_instances handles null, empty, non-finite, invalid re
         .{ .rect = .{ 0, 0, 10, 10 }, .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 }, .node_id = 99 },
     };
     try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&mixed_invalid, mixed_invalid.len, 5.0, 5.0));
+}
+
+test "c abi mobile trace replay and harvested OS reality fixtures match native hash parity" {
+    var wire: [16384]u8 = undefined;
+    var written: usize = 0;
+
+    try std.testing.expectEqual(@as(i32, -2), burin_mobile_trace_encode_fixture(99, &wire, wire.len, &written));
+    try std.testing.expectEqual(@as(i32, -3), burin_mobile_trace_encode_fixture(0, &wire, 64, &written));
+
+    var fid: u8 = 0;
+    while (fid < 4) : (fid += 1) {
+        try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_encode_fixture(fid, &wire, wire.len, &written));
+        try std.testing.expect(written >= @sizeOf(protocol.Command));
+        try std.testing.expectEqual(@as(usize, 0), written % @sizeOf(protocol.Command));
+
+        const h = burin_mobile_create(390, 844, 3.0) orelse return error.TestUnexpectedResult;
+        defer burin_mobile_destroy(h);
+
+        var applied: u32 = 0;
+        var ticked: u32 = 0;
+        var c_hash: u64 = 0;
+        try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_replay_bytes(h, &wire, written, &applied, &ticked, &c_hash));
+        try std.testing.expect(applied > 0);
+        try std.testing.expectEqual(c_hash, burin_mobile_state_hash(h));
+
+        var native_ms = mobile_mod.MobileState.init(390, 844, 3.0).?;
+        const native_summary = try mobile_trace.replayBytesIntoMobileState(&native_ms, wire[0..written]);
+        try std.testing.expectEqual(native_summary.commands_applied, applied);
+        try std.testing.expectEqual(native_summary.frames_ticked, ticked);
+        try std.testing.expectEqual(native_summary.state_hash, c_hash);
+    }
+
+    // Corrupt a checksum byte and verify rejection.
+    wire[0] ^= 0xFF;
+    const h2 = burin_mobile_create(390, 844, 3.0) orelse return error.TestUnexpectedResult;
+    defer burin_mobile_destroy(h2);
+    try std.testing.expect(burin_mobile_trace_replay_bytes(h2, &wire, written, null, null, null) < 0);
 }
