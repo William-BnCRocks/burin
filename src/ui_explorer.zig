@@ -841,15 +841,17 @@ pub fn replayRealityFixture(
                     };
                     if (needs_text_focus) {
                         const surf: *a11y.ActionSurface = self.app.actionSurface();
+                        const text_focus_caps = a11y.ActionItem.CAP_SET_VALUE | a11y.ActionItem.CAP_FOCUS;
                         const has_text_focus = if (surf.findById(surf.focused_action_id)) |cur|
-                            (cur.capabilities_mask & a11y.ActionItem.CAP_SET_VALUE) != 0
+                            cur.enabled and (cur.capabilities_mask & text_focus_caps) == text_focus_caps
                         else
                             false;
                         if (!has_text_focus) {
                             for (surf.slice()) |*item| {
-                                if (item.enabled and (item.capabilities_mask & a11y.ActionItem.CAP_SET_VALUE) != 0) {
-                                    surf.focusById(item.action_id) catch {};
-                                    break;
+                                if (item.enabled and (item.capabilities_mask & text_focus_caps) == text_focus_caps) {
+                                    if (surf.focusById(item.action_id)) {
+                                        break;
+                                    } else |_| {}
                                 }
                             }
                         }
