@@ -447,6 +447,40 @@ int main(void) {
         burin_ios_session_destroy(as);
     }
 
+    {
+        /* Unified CommandLog trace replay & harvested OS reality fixture parity on iOS host session */
+        uint8_t wire[16384];
+        for (uint8_t fid = 0U; fid < 4U; ++fid) {
+            size_t written = 0U;
+            BURIN_CHECK(burin_mobile_trace_encode_fixture(fid, wire, sizeof(wire), &written) == 0);
+            BURIN_CHECK(written >= 128U && (written % 128U) == 0U);
+
+            BurinMobileConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.width        = 390U;
+            cfg.height       = 844U;
+            cfg.scale_factor = 3.0f;
+            cfg.orientation  = BURIN_ORIENTATION_PORTRAIT;
+            BurinIOSSession *rs = burin_ios_session_create(&cfg, NULL);
+            BURIN_CHECK(rs != NULL);
+
+            uint32_t ios_cmds = 0U, ios_ticks = 0U;
+            uint64_t ios_hash = 0ULL;
+            BURIN_CHECK(burin_ios_session_replay_command_log(rs, wire, written, &ios_cmds, &ios_ticks, &ios_hash) == 0);
+            BURIN_CHECK(ios_cmds > 0U && ios_hash != 0ULL);
+
+            BurinMobileHandle *ref = burin_mobile_create(390U, 844U, 3.0f);
+            BURIN_CHECK(ref != NULL);
+            uint32_t ref_cmds = 0U, ref_ticks = 0U;
+            uint64_t ref_hash = 0ULL;
+            BURIN_CHECK(burin_mobile_trace_replay_bytes(ref, wire, written, &ref_cmds, &ref_ticks, &ref_hash) == 0);
+            BURIN_CHECK(ios_cmds == ref_cmds && ios_ticks == ref_ticks && ios_hash == ref_hash);
+
+            burin_mobile_destroy(ref);
+            burin_ios_session_destroy(rs);
+        }
+    }
+
     printf("iOS framebuffer cap boundary tests PASSED\n");
     return 0;
 }
