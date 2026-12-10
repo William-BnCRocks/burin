@@ -1035,6 +1035,7 @@ pub fn build(b: *std.Build) void {
         "src/ui_explorer.zig",
         "src/event_inbox.zig",
         "src/transport.zig",
+        "src/keyframe_timeline.zig",
     });
     _ = addPackageTestStep(b, target, "test-layout", "Run layout, grid, dock, hit_test, spatial_grid, scroll, drag_drop, a11y, and mobile tests", &.{
         "src/layout.zig",
@@ -1052,6 +1053,7 @@ pub fn build(b: *std.Build) void {
         "src/etch.zig",
         "src/etch_dom_patch.zig",
         "src/etch_v2.zig",
+        "src/reflect.zig",
     });
     if (enable_sluice) {
         if (b.lazyDependency("sluice", .{
