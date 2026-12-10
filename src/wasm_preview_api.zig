@@ -61,7 +61,15 @@ pub export fn burin_preview_instance_count() u32 {
     return g_runner.instance_count;
 }
 
-test "wasm_preview_api exports init, pointer, tick, and frame hash cleanly" {
+test "wasm_preview_api exports init, failure reset, pointer, tick, and frame hash cleanly" {
+    try std.testing.expectEqual(@as(i32, -1), burin_preview_init(48, 540));
+    try std.testing.expectEqual(@as(u32, 0), burin_preview_width());
+    try std.testing.expectEqual(@as(u32, 0), burin_preview_height());
+    try std.testing.expectEqual(@as(u32, 0), burin_preview_instance_count());
+    try std.testing.expectEqual(@as(u64, 0), burin_preview_frame_hash());
+    try std.testing.expectEqual(@as(u32, 0), burin_preview_render());
+    try std.testing.expectEqual(@as(i32, -1), burin_preview_resize(640, 420));
+
     try std.testing.expectEqual(@as(i32, 0), burin_preview_init(640, 420));
     try std.testing.expectEqual(@as(u32, 640), burin_preview_width());
     try std.testing.expectEqual(@as(u32, 420), burin_preview_height());

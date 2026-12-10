@@ -119,6 +119,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         clip_depth: u8 = 0,
         layout_stack: [MAX_LAYOUT_DEPTH]LayoutFrame = @splat(.{}),
         layout_depth: u8 = 0,
+        layout_overflow_depth: u16 = 0,
         cursor_regions: [MAX_CURSOR_REGIONS]CursorRegion = @splat(.{}),
         cursor_count: u16 = 0,
         overflow_policy: OverflowPolicy = .error_on_full,
@@ -218,7 +219,10 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         // -------------------------------------------------------------------------
 
         pub fn beginVStack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
-            assert(self.layout_depth < MAX_LAYOUT_DEPTH);
+            if (self.layout_depth >= MAX_LAYOUT_DEPTH) {
+                self.layout_overflow_depth +|= 1;
+                return;
+            }
             self.layout_stack[self.layout_depth] = .{
                 .kind = .vstack,
                 .x = x,
@@ -235,7 +239,10 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         }
 
         pub fn beginHStack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
-            assert(self.layout_depth < MAX_LAYOUT_DEPTH);
+            if (self.layout_depth >= MAX_LAYOUT_DEPTH) {
+                self.layout_overflow_depth +|= 1;
+                return;
+            }
             self.layout_stack[self.layout_depth] = .{
                 .kind = .hstack,
                 .x = x,
@@ -252,7 +259,10 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         }
 
         pub fn beginGrid(self: *Self, x: f32, y: f32, w: f32, h: f32, cols: u16, padding: f32, gap: f32) void {
-            assert(self.layout_depth < MAX_LAYOUT_DEPTH);
+            if (self.layout_depth >= MAX_LAYOUT_DEPTH) {
+                self.layout_overflow_depth +|= 1;
+                return;
+            }
             const eff_cols: u16 = @max(1, cols);
             const inner_w = @max(0.0, w - padding * 2.0);
             const total_gaps = @as(f32, @floatFromInt(eff_cols - 1)) * gap;
@@ -276,7 +286,11 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         }
 
         pub fn endStack(self: *Self) void {
-            assert(self.layout_depth > 0);
+            if (self.layout_overflow_depth > 0) {
+                self.layout_overflow_depth -= 1;
+                return;
+            }
+            if (self.layout_depth == 0) return;
             self.layout_depth -= 1;
         }
 
@@ -284,7 +298,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         /// Passing `item_w == 0` in a VStack or Grid uses the full column width; passing `item_h == 0`
         /// in an HStack uses the full row height.
         pub fn nextSlot(self: *Self, item_w: f32, item_h: f32) [4]f32 {
-            assert(self.layout_depth > 0);
+            if (self.layout_depth == 0) return .{ 0.0, 0.0, 0.0, 0.0 };
             const f = &self.layout_stack[self.layout_depth - 1];
             switch (f.kind) {
                 .vstack => {
@@ -869,6 +883,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
 
         pub const LayoutScope = struct {
             builder: *Self,
+            entered_depth: u32,
 
             pub fn slot(scope: LayoutScope, item_w: f32, item_h: f32) [4]f32 {
                 return scope.builder.nextSlot(item_w, item_h);
@@ -879,7 +894,10 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
             }
 
             pub fn end(scope: LayoutScope) void {
-                scope.builder.endStack();
+                const cur: u32 = @as(u32, scope.builder.layout_depth) + @as(u32, scope.builder.layout_overflow_depth);
+                if (scope.entered_depth > 0 and cur >= scope.entered_depth) {
+                    scope.builder.endStack();
+                }
             }
         };
 
@@ -895,12 +913,12 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
 
         pub fn vstack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) LayoutScope {
             self.beginVStack(x, y, w, h, padding, gap);
-            return .{ .builder = self };
+            return .{ .builder = self, .entered_depth = @as(u32, self.layout_depth) + @as(u32, self.layout_overflow_depth) };
         }
 
         pub fn hstack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) LayoutScope {
             self.beginHStack(x, y, w, h, padding, gap);
-            return .{ .builder = self };
+            return .{ .builder = self, .entered_depth = @as(u32, self.layout_depth) + @as(u32, self.layout_overflow_depth) };
         }
 
         pub fn nextCard(self: *Self, h: f32, radius: f32, glass: bool) ![4]f32 {
@@ -991,6 +1009,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
                     .fill_rgba = self.tokens.surface_elevated,
                     .border_rgba = self.tokens.border,
                     .border_width = 1.0,
+                    .node_id = id,
                 });
                 try self.textBox(tx + 8.0, ty + 5.0, @max(8.0, trailing_w - 16.0), 12.0, trailing, 11, self.tokens.text_muted, .ellipsis, 0.5);
             }
@@ -1022,6 +1041,9 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
             active_index: usize,
             hovered_id: ?u32,
         ) !void {
+            if (labels.len > 0 and labels.len - 1 > @as(usize, std.math.maxInt(u32) - base_id)) {
+                return error.IdOverflow;
+            }
             try self.push(.{
                 .rect = .{ x, y, w, h },
                 .radii = .{ 12, 12, 12, 12 },
@@ -1430,4 +1452,52 @@ test "kit ergonomic VStack, HStack, Card, ListRow, TabBar, ProgressBar, and setT
 
     try std.testing.expectEqual(@as(?u32, 101), ui.hitTest(tabs_rect[0] + tabs_rect[2] * 0.5, tabs_rect[1] + 18));
     try std.testing.expectEqual(@as(?u32, 200), ui.hitTest(r_rect[0] + 20, r_rect[1] + 20));
+}
+
+test "kit LayoutScope guards double end, deep nesting overflow, listRow badge hit-test, and tabBar id overflow" {
+    var inst_buf: [256]instance.Instance = undefined;
+    var ui = HeadlessDrawBuilder.initHeadless(&inst_buf, theme.preset(.dark));
+
+    // nextSlot and endStack on empty stack are safe no-ops in ReleaseFast.
+    try std.testing.expectEqual([4]f32{ 0.0, 0.0, 0.0, 0.0 }, ui.nextSlot(40, 20));
+    ui.endStack();
+    try std.testing.expectEqual(@as(u8, 0), ui.layout_depth);
+
+    // Double scope.end() is idempotent and does not pop outer scopes.
+    const outer = VStack.begin(&ui, 0, 0, 320, 240, 8, 6);
+    const inner = HStack.begin(&ui, 8, 8, 304, 40, 4, 4);
+    inner.end();
+    inner.end();
+    try std.testing.expectEqual(@as(u8, 1), ui.layout_depth);
+    outer.end();
+    outer.end();
+    try std.testing.expectEqual(@as(u8, 0), ui.layout_depth);
+
+    // Nesting beyond MAX_LAYOUT_DEPTH never writes out-of-bounds and unwinds cleanly.
+    var scopes: [MAX_LAYOUT_DEPTH + 3]HeadlessDrawBuilder.LayoutScope = undefined;
+    for (&scopes) |*sc| {
+        sc.* = VStack.begin(&ui, 0, 0, 200, 200, 4, 4);
+    }
+    try std.testing.expectEqual(@as(u8, MAX_LAYOUT_DEPTH), ui.layout_depth);
+    try std.testing.expectEqual(@as(u16, 3), ui.layout_overflow_depth);
+    _ = ui.nextSlot(0, 16);
+    var i: usize = scopes.len;
+    while (i > 0) {
+        i -= 1;
+        scopes[i].end();
+    }
+    try std.testing.expectEqual(@as(u8, 0), ui.layout_depth);
+    try std.testing.expectEqual(@as(u16, 0), ui.layout_overflow_depth);
+
+    // Trailing badge in listRow preserves row hit-testing.
+    try ListRow.draw(&ui, 10, 10, 300, 52, 777, "Row Title", "Row Subtitle", "APPROVED", false, false);
+    try std.testing.expectEqual(@as(?u32, 777), ui.hitTest(280, 36));
+
+    // tabBar rejects u32 ID overflow without emitting partial instances.
+    const len_before = ui.len;
+    try std.testing.expectError(
+        error.IdOverflow,
+        TabBar.draw(&ui, 10, 80, 300, 36, std.math.maxInt(u32), &.{ "A", "B" }, 0, null),
+    );
+    try std.testing.expectEqual(len_before, ui.len);
 }

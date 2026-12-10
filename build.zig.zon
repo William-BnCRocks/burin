@@ -19,6 +19,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "scripts/html_preview_gen.zig",
         "blueprints",
         "include",
         "hosts",

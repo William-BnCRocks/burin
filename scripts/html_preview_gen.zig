@@ -69,7 +69,10 @@ pub fn buildSelfContainedHtml(alloc: std.mem.Allocator, wasm_bytes: []const u8, 
         \\  const canvas = document.getElementById("burin");
         \\  const ctx = canvas.getContext("2d");
         \\  const meta = document.getElementById("meta");
-        \\  ex.burin_preview_init(960, 540);
+        \\  if (ex.burin_preview_init(960, 540) !== 0) {{
+        \\    meta.textContent = "init failed";
+        \\    return;
+        \\  }}
         \\  function present() {{
         \\    const w = ex.burin_preview_width();
         \\    const h = ex.burin_preview_height();
@@ -78,7 +81,7 @@ pub fn buildSelfContainedHtml(alloc: std.mem.Allocator, wasm_bytes: []const u8, 
         \\    const view = new Uint8ClampedArray(ex.memory.buffer, ptr, w * h * 4);
         \\    ctx.putImageData(new ImageData(view, w, h), 0, 0);
         \\    canvas.style.cursor = CURSORS[ex.burin_preview_cursor()] || "default";
-        \\    const hash = ex.burin_preview_frame_hash().toString(16).padStart(16, "0");
+        \\    const hash = BigInt.asUintN(64, ex.burin_preview_frame_hash()).toString(16).padStart(16, "0");
         \\    meta.textContent = w + "x" + h + " · " + ex.burin_preview_instance_count() + " inst · #" + hash;
         \\  }}
         \\  function canvasPos(ev) {{
@@ -88,25 +91,34 @@ pub fn buildSelfContainedHtml(alloc: std.mem.Allocator, wasm_bytes: []const u8, 
         \\    return [(ev.clientX - r.left) * sx, (ev.clientY - r.top) * sy];
         \\  }}
         \\  canvas.addEventListener("pointermove", (ev) => {{ const [x, y] = canvasPos(ev); if (ex.burin_preview_pointer(0, x, y)) present(); }});
-        \\  canvas.addEventListener("pointerdown", (ev) => {{ const [x, y] = canvasPos(ev); if (ex.burin_preview_pointer(1, x, y)) present(); }});
-        \\  window.addEventListener("pointerup", (ev) => {{ const [x, y] = canvasPos(ev); if (ex.burin_preview_pointer(2, x, y)) present(); }});
+        \\  canvas.addEventListener("pointerleave", () => {{ if (ex.burin_preview_pointer(0, -1, -1)) present(); }});
+        \\  canvas.addEventListener("pointerdown", (ev) => {{ if (ev.button !== 0) return; const [x, y] = canvasPos(ev); if (ex.burin_preview_pointer(1, x, y)) present(); }});
+        \\  window.addEventListener("pointerup", (ev) => {{ if (ev.button !== 0) return; const [x, y] = canvasPos(ev); if (ex.burin_preview_pointer(2, x, y)) present(); }});
         \\  canvas.addEventListener("wheel", (ev) => {{ ev.preventDefault(); if (ex.burin_preview_scroll(ev.deltaX, ev.deltaY)) present(); }}, {{ passive: false }});
         \\  window.addEventListener("keydown", (ev) => {{
-        \\    const code = ev.key.length === 1 ? ev.key.charCodeAt(0) : ev.keyCode;
+        \\    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        \\    if (ev.target && ev.target.closest && ev.target.closest("button,input,textarea,select,a,[contenteditable]")) return;
+        \\    if (ev.key.length !== 1) return;
+        \\    const code = ev.key.charCodeAt(0);
         \\    if (ex.burin_preview_key(code, 0)) {{ ev.preventDefault(); present(); }}
         \\  }});
         \\  document.querySelectorAll("[data-vp]").forEach((btn) => {{
         \\    btn.addEventListener("click", () => {{
-        \\      document.querySelectorAll("[data-vp]").forEach((b) => b.classList.remove("active"));
-        \\      btn.classList.add("active");
         \\      const [w, h] = btn.dataset.vp.split("x").map(Number);
-        \\      if (ex.burin_preview_resize(w, h) === 0) present();
+        \\      if (ex.burin_preview_resize(w, h) === 0) {{
+        \\        document.querySelectorAll("[data-vp]").forEach((b) => b.classList.remove("active"));
+        \\        btn.classList.add("active");
+        \\        present();
+        \\      }}
         \\    }});
         \\  }});
         \\  let last = performance.now();
+        \\  let carry = 0;
         \\  function loop(now) {{
-        \\    const dt = Math.min(250, Math.max(0, Math.round(now - last)));
+        \\    carry += Math.min(250, Math.max(0, now - last));
         \\    last = now;
+        \\    const dt = Math.floor(carry);
+        \\    carry -= dt;
         \\    if (dt > 0 && ex.burin_preview_tick(dt)) present();
         \\    requestAnimationFrame(loop);
         \\  }}
@@ -167,6 +179,11 @@ test "buildSelfContainedHtml embeds base64 wasm and pixel-exact canvas ImageData
     defer std.testing.allocator.free(html);
     try std.testing.expect(std.mem.indexOf(u8, html, "AGFzbQEAAAA=") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "putImageData(new ImageData(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "BigInt.asUintN(64,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "pointerleave") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "ev.button !== 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "burin_preview_init(960, 540) !== 0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "ev.keyCode") == null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<svg") == null);
     const escaped = try buildSelfContainedHtml(std.testing.allocator, fake_wasm, "<script>alert(1)</script>");
     defer std.testing.allocator.free(escaped);

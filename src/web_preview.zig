@@ -5,6 +5,8 @@ const instance = @import("instance.zig");
 const kit = @import("kit.zig");
 const theme = @import("theme.zig");
 
+pub const MIN_PREVIEW_W: u32 = 160;
+pub const MIN_PREVIEW_H: u32 = 120;
 pub const MAX_PREVIEW_W: u32 = 960;
 pub const MAX_PREVIEW_H: u32 = 844;
 pub const MAX_PREVIEW_INSTANCES: u32 = 1024;
@@ -26,21 +28,34 @@ pub fn PreviewRunner(comptime Controller: type) type {
         instance_count: u32 = 0,
         pixels: [MAX_PREVIEW_W * MAX_PREVIEW_H * 4]u8 = undefined,
         scratch: [MAX_PREVIEW_W * MAX_PREVIEW_H * 4]u8 = undefined,
-        width: u32 = 960,
-        height: u32 = 540,
+        width: u32 = 0,
+        height: u32 = 0,
+        initialized: bool = false,
         hovered_id: ?u32 = null,
         pressed_id: ?u32 = null,
         cursor: kit.CursorKind = .default,
-        dirty: bool = true,
+        dirty: bool = false,
         frame_hash: u64 = 0,
 
         pub fn init(self: *Self, width: u32, height: u32) bool {
-            if (width == 0 or height == 0 or width > MAX_PREVIEW_W or height > MAX_PREVIEW_H) return false;
+            if (width < MIN_PREVIEW_W or height < MIN_PREVIEW_H or width > MAX_PREVIEW_W or height > MAX_PREVIEW_H) {
+                self.initialized = false;
+                self.width = 0;
+                self.height = 0;
+                self.instance_count = 0;
+                self.hovered_id = null;
+                self.pressed_id = null;
+                self.cursor = .default;
+                self.dirty = false;
+                self.frame_hash = 0;
+                return false;
+            }
             self.controller = .{};
             self.atlas.reset();
             self.atlas_ready = true;
             self.width = width;
             self.height = height;
+            self.initialized = true;
             self.instance_count = 0;
             self.hovered_id = null;
             self.pressed_id = null;
@@ -51,7 +66,8 @@ pub fn PreviewRunner(comptime Controller: type) type {
         }
 
         pub fn resize(self: *Self, width: u32, height: u32) bool {
-            if (width == 0 or height == 0 or width > MAX_PREVIEW_W or height > MAX_PREVIEW_H) return false;
+            if (!self.initialized) return false;
+            if (width < MIN_PREVIEW_W or height < MIN_PREVIEW_H or width > MAX_PREVIEW_W or height > MAX_PREVIEW_H) return false;
             if (self.width == width and self.height == height) return true;
             self.width = width;
             self.height = height;
@@ -68,6 +84,7 @@ pub fn PreviewRunner(comptime Controller: type) type {
         }
 
         pub fn render(self: *Self) u32 {
+            if (!self.initialized or self.width == 0 or self.height == 0) return 0;
             if (!self.atlas_ready) {
                 self.atlas.reset();
                 self.atlas_ready = true;
@@ -87,10 +104,12 @@ pub fn PreviewRunner(comptime Controller: type) type {
         }
 
         pub fn hitTest(self: *const Self, x: f32, y: f32) ?u32 {
+            if (!self.initialized) return null;
             return kit.hitTest(self.instances[0..self.instance_count], x, y);
         }
 
         pub fn pointer(self: *Self, kind: PointerEventKind, x: f32, y: f32) bool {
+            if (!self.initialized) return false;
             const hit = self.hitTest(x, y);
             const next_cursor: kit.CursorKind = if (hit != null) .pointer else .default;
             var changed = self.cursor != next_cursor;
@@ -130,6 +149,7 @@ pub fn PreviewRunner(comptime Controller: type) type {
         }
 
         pub fn scroll(self: *Self, dx: f32, dy: f32) bool {
+            if (!self.initialized) return false;
             if (@hasDecl(Controller, "onScroll")) {
                 if (self.controller.onScroll(dx, dy)) {
                     self.dirty = true;
@@ -141,6 +161,7 @@ pub fn PreviewRunner(comptime Controller: type) type {
         }
 
         pub fn key(self: *Self, key_code: u32, modifiers: u32) bool {
+            if (!self.initialized) return false;
             if (@hasDecl(Controller, "onKey")) {
                 if (self.controller.onKey(key_code, modifiers)) {
                     self.dirty = true;
@@ -152,6 +173,7 @@ pub fn PreviewRunner(comptime Controller: type) type {
         }
 
         pub fn tick(self: *Self, dt_ms: u32) bool {
+            if (!self.initialized) return false;
             if (@hasDecl(Controller, "tick")) {
                 if (self.controller.tick(dt_ms)) {
                     self.dirty = true;
@@ -324,13 +346,15 @@ pub const DemoController = struct {
     fn applyTriage(self: *DemoController, next_state: TriageState) bool {
         const idx = self.selected_triage;
         if (self.triage_states[idx] == next_state) return false;
-        if (self.undo_len < self.undo_stack.len) {
-            self.undo_stack[self.undo_len] = .{
-                .index = @intCast(idx),
-                .prev_state = self.triage_states[idx],
-            };
-            self.undo_len += 1;
+        if (self.undo_len == self.undo_stack.len) {
+            std.mem.copyForwards(UndoEntry, self.undo_stack[0 .. self.undo_stack.len - 1], self.undo_stack[1..]);
+            self.undo_len = @intCast(self.undo_stack.len - 1);
         }
+        self.undo_stack[self.undo_len] = .{
+            .index = @intCast(idx),
+            .prev_state = self.triage_states[idx],
+        };
+        self.undo_len += 1;
         self.triage_states[idx] = next_state;
         return true;
     }
@@ -343,6 +367,7 @@ pub const DemoController = struct {
     }
 
     pub fn onScroll(self: *DemoController, _: f32, dy: f32) bool {
+        if (!std.math.isFinite(dy)) return false;
         const next = std.math.clamp(self.scroll_offset + dy * 0.5, 0.0, 120.0);
         if (next == self.scroll_offset) return false;
         self.scroll_offset = next;
@@ -368,10 +393,11 @@ pub const DemoController = struct {
         _ = try ui.nextText(24.0, "Burin Interactive WASM Preview", 18, ui.tokens.text_primary);
         _ = try kit.TabBar.auto(ui, 38.0, ID_TAB_BASE, &.{ "Triage", "Check-in", "Themes" }, self.tab, hovered_id);
 
+        const content_w = @max(0.0, width - pad * 2.0);
         switch (self.tab) {
-            TAB_TRIAGE => try self.renderTriage(ui, width - pad * 2.0, hovered_id),
-            TAB_CHECKIN => try self.renderCheckin(ui, width - pad * 2.0, hovered_id),
-            else => try self.renderThemes(ui, width - pad * 2.0, hovered_id),
+            TAB_TRIAGE => try self.renderTriage(ui, content_w, hovered_id),
+            TAB_CHECKIN => try self.renderCheckin(ui, content_w, hovered_id),
+            else => try self.renderThemes(ui, content_w, hovered_id),
         }
     }
 
@@ -418,7 +444,7 @@ pub const DemoController = struct {
         const btn_bar = ui.nextSlot(0.0, 38.0);
         const hstack = kit.HStack.begin(ui, btn_bar[0], btn_bar[1], content_w, 38.0, 0.0, 8.0);
         defer hstack.end();
-        const btn_w = @max(72.0, (content_w - 16.0) / 3.0);
+        const btn_w = @max(1.0, (content_w - 16.0) / 3.0);
         _ = try ui.nextButton(btn_w, 36.0, ID_BTN_APPROVE, "Approve", self.triage_states[self.selected_triage] == .approved, hovered_id != null and hovered_id.? == ID_BTN_APPROVE);
         _ = try ui.nextButton(btn_w, 36.0, ID_BTN_DEFER, "Defer", self.triage_states[self.selected_triage] == .deferred, hovered_id != null and hovered_id.? == ID_BTN_DEFER);
         _ = try ui.nextButton(btn_w, 36.0, ID_BTN_UNDO, "Undo", self.undo_len > 0, hovered_id != null and hovered_id.? == ID_BTN_UNDO);
@@ -430,10 +456,13 @@ pub const DemoController = struct {
         const secs = self.timer_ms / 1000;
         var buf: [32]u8 = undefined;
         const timer_str = std.fmt.bufPrint(&buf, "Check-in Timer: {d:0>2}:{d:0>2}", .{ secs / 60, secs % 60 }) catch "Check-in Timer";
-        try ui.textBox(card_rect[0] + 16.0, card_rect[1] + 16.0, card_rect[2] - 32.0, 22.0, timer_str, 16, ui.tokens.text_primary, .ellipsis, 0.0);
-        const cycle_ratio = @as(f32, @floatFromInt(secs % 60)) / 60.0;
-        try kit.ProgressBar.draw(ui, card_rect[0] + 16.0, card_rect[1] + 46.0, card_rect[2] - 32.0, 10.0, cycle_ratio, ui.tokens.accent, ui.tokens.success);
-        const half_w = @max(80.0, (card_rect[2] - 40.0) * 0.5);
+        const inner_w = @max(0.0, card_rect[2] - 32.0);
+        if (inner_w > 0.0) {
+            try ui.textBox(card_rect[0] + 16.0, card_rect[1] + 16.0, inner_w, 22.0, timer_str, 16, ui.tokens.text_primary, .ellipsis, 0.0);
+            const cycle_ratio = @as(f32, @floatFromInt(secs % 60)) / 60.0;
+            try kit.ProgressBar.draw(ui, card_rect[0] + 16.0, card_rect[1] + 46.0, inner_w, 10.0, cycle_ratio, ui.tokens.accent, ui.tokens.success);
+        }
+        const half_w = @max(1.0, (card_rect[2] - 40.0) * 0.5);
         try ui.stateButton(card_rect[0] + 16.0, card_rect[1] + 68.0, half_w, 34.0, ID_BTN_TIMER_TOGGLE, if (self.timer_running) "Pause" else "Start", self.timer_running, hovered_id != null and hovered_id.? == ID_BTN_TIMER_TOGGLE);
         try ui.stateButton(card_rect[0] + 24.0 + half_w, card_rect[1] + 68.0, half_w, 34.0, ID_BTN_TIMER_RESET, "Reset", false, hovered_id != null and hovered_id.? == ID_BTN_TIMER_RESET);
 
@@ -455,33 +484,40 @@ pub const DemoController = struct {
     }
 
     fn renderThemes(self: *const DemoController, ui: *kit.DrawBuilder, content_w: f32, hovered_id: ?u32) !void {
-        const p_bar = ui.nextSlot(0.0, 38.0);
-        const p_stack = kit.HStack.begin(ui, p_bar[0], p_bar[1], content_w, 38.0, 0.0, 8.0);
-        const bw = @max(72.0, (content_w - 16.0) / 3.0);
-        _ = try ui.nextButton(bw, 36.0, ID_BTN_THEME_DARK, "Dark", self.preset == .dark, hovered_id != null and hovered_id.? == ID_BTN_THEME_DARK);
-        _ = try ui.nextButton(bw, 36.0, ID_BTN_THEME_LIGHT, "Light", self.preset == .light, hovered_id != null and hovered_id.? == ID_BTN_THEME_LIGHT);
-        _ = try ui.nextButton(bw, 36.0, ID_BTN_THEME_PARCHMENT, "Parchment", self.preset == .parchment, hovered_id != null and hovered_id.? == ID_BTN_THEME_PARCHMENT);
-        p_stack.end();
+        const bw = @max(1.0, (content_w - 16.0) / 3.0);
+        {
+            const p_bar = ui.nextSlot(0.0, 38.0);
+            const p_stack = kit.HStack.begin(ui, p_bar[0], p_bar[1], content_w, 38.0, 0.0, 8.0);
+            defer p_stack.end();
+            _ = try ui.nextButton(bw, 36.0, ID_BTN_THEME_DARK, "Dark", self.preset == .dark, hovered_id != null and hovered_id.? == ID_BTN_THEME_DARK);
+            _ = try ui.nextButton(bw, 36.0, ID_BTN_THEME_LIGHT, "Light", self.preset == .light, hovered_id != null and hovered_id.? == ID_BTN_THEME_LIGHT);
+            _ = try ui.nextButton(bw, 36.0, ID_BTN_THEME_PARCHMENT, "Parchment", self.preset == .parchment, hovered_id != null and hovered_id.? == ID_BTN_THEME_PARCHMENT);
+        }
 
-        const a_bar = ui.nextSlot(0.0, 38.0);
-        const a_stack = kit.HStack.begin(ui, a_bar[0], a_bar[1], content_w, 38.0, 0.0, 8.0);
-        _ = try ui.nextButton(bw, 36.0, ID_BTN_ACCENT_DEFAULT, "Default", self.accent_idx == 0, hovered_id != null and hovered_id.? == ID_BTN_ACCENT_DEFAULT);
-        _ = try ui.nextButton(bw, 36.0, ID_BTN_ACCENT_TEAL, "Teal", self.accent_idx == 1, hovered_id != null and hovered_id.? == ID_BTN_ACCENT_TEAL);
-        _ = try ui.nextButton(bw, 36.0, ID_BTN_ACCENT_AMBER, "Amber", self.accent_idx == 2, hovered_id != null and hovered_id.? == ID_BTN_ACCENT_AMBER);
-        a_stack.end();
+        {
+            const a_bar = ui.nextSlot(0.0, 38.0);
+            const a_stack = kit.HStack.begin(ui, a_bar[0], a_bar[1], content_w, 38.0, 0.0, 8.0);
+            defer a_stack.end();
+            _ = try ui.nextButton(bw, 36.0, ID_BTN_ACCENT_DEFAULT, "Default", self.accent_idx == 0, hovered_id != null and hovered_id.? == ID_BTN_ACCENT_DEFAULT);
+            _ = try ui.nextButton(bw, 36.0, ID_BTN_ACCENT_TEAL, "Teal", self.accent_idx == 1, hovered_id != null and hovered_id.? == ID_BTN_ACCENT_TEAL);
+            _ = try ui.nextButton(bw, 36.0, ID_BTN_ACCENT_AMBER, "Amber", self.accent_idx == 2, hovered_id != null and hovered_id.? == ID_BTN_ACCENT_AMBER);
+        }
 
         const cmp_slot = ui.nextSlot(0.0, 110.0);
-        const cmp_w = @max(80.0, (content_w - 16.0) / 3.0);
+        const cmp_w = @max(1.0, (content_w - 16.0) / 3.0);
+        const inner_cmp_w = @max(0.0, cmp_w - 24.0);
         const presets = [3]theme.Preset{ .dark, .light, .parchment };
         const names = [3][]const u8{ "Dark", "Light", "Parchment" };
         for (presets, 0..) |p, idx| {
             const prev = ui.withTheme(theme.preset(p));
+            defer ui.setTheme(prev);
             const cx = cmp_slot[0] + @as(f32, @floatFromInt(idx)) * (cmp_w + 8.0);
             try kit.Card.draw(ui, cx, cmp_slot[1], cmp_w, 108.0, 10.0, false);
-            try ui.textBox(cx + 12.0, cmp_slot[1] + 12.0, cmp_w - 24.0, 18.0, names[idx], 13, ui.tokens.text_primary, .ellipsis, 0.0);
-            try kit.ProgressBar.draw(ui, cx + 12.0, cmp_slot[1] + 40.0, cmp_w - 24.0, 8.0, 0.68, ui.tokens.accent, ui.tokens.success);
+            if (inner_cmp_w > 0.0) {
+                try ui.textBox(cx + 12.0, cmp_slot[1] + 12.0, inner_cmp_w, 18.0, names[idx], 13, ui.tokens.text_primary, .ellipsis, 0.0);
+                try kit.ProgressBar.draw(ui, cx + 12.0, cmp_slot[1] + 40.0, inner_cmp_w, 8.0, 0.68, ui.tokens.accent, ui.tokens.success);
+            }
             try ui.badge(cx + 12.0, cmp_slot[1] + 62.0, "Ready", ui.tokens.accent);
-            ui.setTheme(prev);
         }
     }
 };
@@ -524,4 +560,51 @@ test "web_preview runner executes click-through triage, undo, timer, quorum, the
     try std.testing.expect(runner.instance_count > 0);
     try std.testing.expect(runner.resize(844, 390));
     try std.testing.expect(runner.instance_count > 0);
+}
+
+test "web_preview rejects narrow viewports, renders minimum viewport across all tabs, and evicts oldest undo beyond 16" {
+    const gpa = std.testing.allocator;
+    const runner = try gpa.create(PreviewRunner(DemoController));
+    defer gpa.destroy(runner);
+    runner.* = .{};
+
+    // Uninitialized and narrow viewports are rejected cleanly with zeroed state.
+    try std.testing.expectEqual(@as(u32, 0), runner.width);
+    try std.testing.expectEqual(@as(u32, 0), runner.height);
+    try std.testing.expect(!runner.init(48, 540));
+    try std.testing.expectEqual(@as(u32, 0), runner.width);
+    try std.testing.expectEqual(@as(u32, 0), runner.height);
+
+    // Minimum viewport renders cleanly on every tab without negative inset widths.
+    try std.testing.expect(runner.init(MIN_PREVIEW_W, MIN_PREVIEW_H));
+    try std.testing.expect(runner.controller.dispatch(.{ .select_tab = DemoController.TAB_CHECKIN }));
+    try std.testing.expect(runner.render() > 0);
+    try std.testing.expect(runner.controller.dispatch(.{ .select_tab = DemoController.TAB_THEMES }));
+    try std.testing.expect(runner.render() > 0);
+
+    // Narrow resize is rejected without corrupting active viewport.
+    try std.testing.expect(!runner.resize(48, 540));
+    try std.testing.expectEqual(MIN_PREVIEW_W, runner.width);
+
+    // Undo history beyond 16 entries evicts oldest and undoes the most recent edit.
+    var ctrl: DemoController = .{};
+    for (0..18) |step| {
+        const action: DemoController.Action = if (step % 2 == 0) .approve_selected else .defer_selected;
+        try std.testing.expect(ctrl.dispatch(action));
+    }
+    try std.testing.expectEqual(@as(u8, 16), ctrl.undo_len);
+    try std.testing.expectEqual(DemoController.TriageState.deferred, ctrl.triage_states[0]);
+    try std.testing.expect(ctrl.dispatch(.undo_triage));
+    try std.testing.expectEqual(DemoController.TriageState.approved, ctrl.triage_states[0]);
+
+    // renderThemes restores layout stack depth and active theme on draw error.
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.reset();
+    var tiny_buf: [6]instance.Instance = undefined;
+    var ui = kit.DrawBuilder.init(&tiny_buf, theme.preset(.parchment), ga);
+    var theme_ctrl: DemoController = .{ .tab = DemoController.TAB_THEMES };
+    try std.testing.expectError(error.BufferFull, theme_ctrl.renderWithState(&ui, 640.0, 400.0, null));
+    try std.testing.expectEqual(@as(u8, 0), ui.layout_depth);
+    try std.testing.expect(ui.tokens == theme.preset(.parchment));
 }
