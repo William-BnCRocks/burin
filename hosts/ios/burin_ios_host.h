@@ -110,6 +110,54 @@ int  burin_ios_session_load_ttf(
  * Returns 0 if at least one weight loaded, -1 on null atlas, -2 if no compatible TTF found. */
 int  burin_ios_load_system_fonts(BurinAtlasHandle *atlas);
 
+/* Portable iOS accessibility trait flags mapped to UIAccessibilityTraits on UIKit. */
+#define BURIN_IOS_A11Y_TRAIT_BUTTON      (1U << 0)
+#define BURIN_IOS_A11Y_TRAIT_SELECTED    (1U << 1)
+#define BURIN_IOS_A11Y_TRAIT_NOT_ENABLED (1U << 2)
+
+BurinActionSurfaceHandle *burin_ios_session_action_surface(BurinIOSSession *session);
+int  burin_ios_session_publish_actions(
+    BurinIOSSession       *session,
+    const BurinActionDesc *actions,
+    size_t                 action_count
+);
+int  burin_ios_session_poll_action(
+    BurinIOSSession  *session,
+    BurinActionEvent *out_event
+);
+/* Formats stable accessibility identifier "burin.node.<action_id>" into out_buf.
+ * Returns written length (>0) on success, or -1 if action_id == 0 or out_cap is too small. */
+int  burin_ios_a11y_format_identifier(uint32_t action_id, char *out_buf, size_t out_cap);
+/* Projects a logical ActionSurface item rect into iOS view-space points clamped to [0..view_w, 0..view_h].
+ * Returns 0 if the projected rect has positive area, or -1 if invalid or clipped off-screen. */
+int  burin_ios_a11y_project_rect(
+    const BurinActionItem *item,
+    uint32_t               logical_w,
+    uint32_t               logical_h,
+    float                  view_w,
+    float                  view_h,
+    float                 *out_x,
+    float                 *out_y,
+    float                 *out_w,
+    float                 *out_h
+);
+/* Computes portable BURIN_IOS_A11Y_TRAIT_* bitmask for a projected ActionSurface item. */
+uint32_t burin_ios_a11y_trait_flags(const BurinActionItem *item);
+/* Validates generation match and invokes action_id via assistive source (2).
+ * Returns 1 if invoked, 0 if stale/disabled/not found, or -1 on invalid session/argument. */
+int  burin_ios_a11y_activate(
+    BurinIOSSession *session,
+    uint32_t         action_id,
+    uint64_t         expected_generation
+);
+/* Validates generation match and focuses action_id (0 clears focus).
+ * Returns 1 if focused, 0 if stale/disabled/not found/cleared, or -1 on invalid session. */
+int  burin_ios_a11y_focus(
+    BurinIOSSession *session,
+    uint32_t         action_id,
+    uint64_t         expected_generation
+);
+
 /* Default single-host C shim API (backed by a default BurinIOSSession). */
 int      burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
 void     burin_ios_host_set_default_callbacks(const BurinMobileCallbacks *cb, void *user_data);
@@ -135,6 +183,9 @@ const BurinInstance *burin_ios_host_instances(uint32_t *out_count);
 BurinAtlasHandle    *burin_ios_host_atlas(void);
 int      burin_ios_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len);
 int      burin_ios_host_load_system_fonts(void);
+BurinActionSurfaceHandle *burin_ios_host_action_surface(void);
+int      burin_ios_host_publish_actions(const BurinActionDesc *actions, size_t action_count);
+int      burin_ios_host_poll_action(BurinActionEvent *out_event);
 
 #ifdef __cplusplus
 }
