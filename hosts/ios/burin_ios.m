@@ -1038,6 +1038,25 @@ int burin_ios_session_poll_action(
     return (int)burin_action_surface_poll_validated(s->action_surface, out_event);
 }
 
+int burin_ios_session_replay_command_log(
+    BurinIOSSession *s,
+    const uint8_t   *wire_bytes,
+    size_t           wire_len,
+    uint32_t        *out_commands_applied,
+    uint32_t        *out_frames_ticked,
+    uint64_t        *out_state_hash
+) {
+    if (!s || !s->initialized || !s->mobile) return -1;
+    return burin_mobile_trace_replay_bytes(
+        s->mobile,
+        wire_bytes,
+        wire_len,
+        out_commands_applied,
+        out_frames_ticked,
+        out_state_hash
+    );
+}
+
 int burin_ios_a11y_format_identifier(uint32_t action_id, char *out_buf, size_t out_cap) {
     if (action_id == 0U || !out_buf || out_cap == 0U) return -1;
     int n = snprintf(out_buf, out_cap, "burin.node.%u", (unsigned)action_id);
@@ -1364,6 +1383,23 @@ int burin_ios_host_publish_actions(const BurinActionDesc *actions, size_t action
 
 int burin_ios_host_poll_action(BurinActionEvent *out_event) {
     return burin_ios_session_poll_action(&g_ios_default_session, out_event);
+}
+
+int burin_ios_host_replay_command_log(
+    const uint8_t *wire_bytes,
+    size_t         wire_len,
+    uint32_t      *out_commands_applied,
+    uint32_t      *out_frames_ticked,
+    uint64_t      *out_state_hash
+) {
+    return burin_ios_session_replay_command_log(
+        &g_ios_default_session,
+        wire_bytes,
+        wire_len,
+        out_commands_applied,
+        out_frames_ticked,
+        out_state_hash
+    );
 }
 
 
