@@ -35,6 +35,7 @@ struct BurinAndroidSession {
     BurinAtlasHandle    *atlas;
     BurinMobileHandle        *mobile;
     BurinActionSurfaceHandle *action_surface;
+    uint32_t             a11y_focused_action_id;
     uint8_t             *rgba;
     size_t               rgba_cap;
     const BurinInstance *last_instances;
@@ -122,6 +123,7 @@ static void burin_android_session_reset_fields(BurinAndroidSession *s) {
         burin_action_surface_destroy(s->action_surface);
         s->action_surface = NULL;
     }
+    s->a11y_focused_action_id = 0U;
     if (s->mobile) {
         burin_mobile_destroy(s->mobile);
         s->mobile = NULL;
@@ -960,6 +962,64 @@ BurinActionSurfaceHandle *burin_android_session_action_surface(BurinAndroidSessi
     return s->action_surface;
 }
 
+static int burin_android_a11y_has_action(BurinActionSurfaceHandle *surf, uint32_t action_id) {
+    if (!surf || action_id == 0U) return 0;
+    size_t count = burin_action_surface_count(surf);
+    for (size_t i = 0; i < count; ++i) {
+        BurinActionItem item;
+        if (burin_action_surface_get_item(surf, i, &item) == 1 && item.action_id == action_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint64_t burin_android_fnv1a_bytes(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t burin_android_a11y_content_hash(const BurinAndroidSession *s) {
+    if (!s || !s->initialized || !s->action_surface) return 0ULL;
+    BurinActionSurfaceHandle *surf = s->action_surface;
+    uint64_t h = 14695981039346656037ULL;
+    uint64_t gen = burin_action_surface_generation(surf);
+    size_t count = burin_action_surface_count(surf);
+    h = burin_android_fnv1a_bytes(h, &s->rt.width, sizeof(s->rt.width));
+    h = burin_android_fnv1a_bytes(h, &s->rt.height, sizeof(s->rt.height));
+    h = burin_android_fnv1a_bytes(h, &s->a11y_focused_action_id, sizeof(s->a11y_focused_action_id));
+    h = burin_android_fnv1a_bytes(h, &gen, sizeof(gen));
+    h = burin_android_fnv1a_bytes(h, &count, sizeof(count));
+    for (size_t i = 0; i < count; ++i) {
+        BurinActionItem item;
+        if (burin_action_surface_get_item(surf, i, &item) != 1) continue;
+        h = burin_android_fnv1a_bytes(h, &item.action_id, sizeof(item.action_id));
+        h = burin_android_fnv1a_bytes(h, &item.enabled, sizeof(item.enabled));
+        h = burin_android_fnv1a_bytes(h, &item.focused, sizeof(item.focused));
+        h = burin_android_fnv1a_bytes(h, &item.checked, sizeof(item.checked));
+        h = burin_android_fnv1a_bytes(h, &item.x, sizeof(item.x));
+        h = burin_android_fnv1a_bytes(h, &item.y, sizeof(item.y));
+        h = burin_android_fnv1a_bytes(h, &item.width, sizeof(item.width));
+        h = burin_android_fnv1a_bytes(h, &item.height, sizeof(item.height));
+        size_t len = (size_t)item.label_len;
+        if (len > sizeof(item.label_utf8)) len = sizeof(item.label_utf8);
+        h = burin_android_fnv1a_bytes(h, &len, sizeof(len));
+        if (len > 0U) {
+            h = burin_android_fnv1a_bytes(h, item.label_utf8, len);
+        }
+    }
+    return h;
+}
+
+uint32_t burin_android_a11y_focused_action_id(const BurinAndroidSession *s) {
+    if (!s || !s->initialized) return 0U;
+    return s->a11y_focused_action_id;
+}
+
 int burin_android_session_publish_actions(
     BurinAndroidSession   *s,
     const BurinActionDesc *actions,
@@ -967,7 +1027,14 @@ int burin_android_session_publish_actions(
 ) {
     if (!s || !s->initialized || !s->action_surface) return -1;
     if (!actions && action_count > 0U) return -1;
-    return (burin_action_surface_publish(s->action_surface, actions, action_count) == 1) ? 0 : -1;
+    if (burin_action_surface_publish(s->action_surface, actions, action_count) != 1) {
+        return -1;
+    }
+    if (s->a11y_focused_action_id != 0U &&
+        !burin_android_a11y_has_action(s->action_surface, s->a11y_focused_action_id)) {
+        s->a11y_focused_action_id = 0U;
+    }
+    return 0;
 }
 
 int burin_android_session_poll_action(
@@ -1053,12 +1120,23 @@ int burin_android_a11y_perform_action(
             return (burin_action_surface_invoke_by_id(s->action_surface, action_id, 2U) == 1) ? 1 : 0;
 
         case BURIN_ANDROID_A11Y_ACTION_FOCUS:
-        case BURIN_ANDROID_A11Y_ACTION_ACCESSIBILITY_FOCUS:
             if (action_id == 0U) return 0;
             return (burin_action_surface_focus_by_id(s->action_surface, action_id) == 1) ? 1 : 0;
 
         case BURIN_ANDROID_A11Y_ACTION_CLEAR_FOCUS:
             (void)burin_action_surface_focus_by_id(s->action_surface, 0U);
+            return 1;
+
+        case BURIN_ANDROID_A11Y_ACTION_ACCESSIBILITY_FOCUS:
+            if (action_id == 0U) return 0;
+            if (!burin_android_a11y_has_action(s->action_surface, action_id)) return 0;
+            s->a11y_focused_action_id = action_id;
+            return 1;
+
+        case BURIN_ANDROID_A11Y_ACTION_CLEAR_ACCESSIBILITY_FOCUS:
+            if (s->a11y_focused_action_id == 0U) return 0;
+            if (action_id != 0U && s->a11y_focused_action_id != action_id) return 0;
+            s->a11y_focused_action_id = 0U;
             return 1;
 
         case BURIN_ANDROID_A11Y_ACTION_SET_TEXT:
@@ -1695,6 +1773,18 @@ JNIEXPORT jlong JNICALL Java_dev_burin_host_BurinHostView_nativeA11yGetGeneratio
     return (jlong)burin_action_surface_generation(surf);
 }
 
+JNIEXPORT jlong JNICALL Java_dev_burin_host_BurinHostView_nativeA11yGetContentHash(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle
+) {
+    (void)env;
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!s) return 0;
+    return (jlong)burin_android_a11y_content_hash(s);
+}
+
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeA11yGetCount(
     JNIEnv *env,
     jobject thiz,
@@ -1726,7 +1816,7 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeA11yGetItemMeta(
 
     BurinActionItem item;
     if (burin_action_surface_get_item(surf, (size_t)index, &item) != 1) return 0;
-    if (item.action_id == 0U || item.action_id > (uint32_t)INT32_MAX) return 0;
+    if (item.action_id == 0U) return 0;
 
     int32_t left = 0, top = 0, right = 0, bottom = 0;
     if (burin_android_a11y_project_rect(
@@ -1792,14 +1882,14 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeA11yPerformAction
     JNIEnv *env,
     jobject thiz,
     jlong handle,
-    jint action_id,
+    jlong action_id,
     jint android_action,
     jlong expected_generation,
     jbyteArray text_utf8
 ) {
     (void)thiz;
     BurinAndroidSession *s = burin_android_from_jlong(handle);
-    if (!env || !s || action_id < 0) return -1;
+    if (!env || !s || action_id < 0 || action_id > 0xFFFFFFFFLL) return -1;
     uint32_t aid = (uint32_t)action_id;
     uint64_t gen = (uint64_t)expected_generation;
     if (text_utf8) {

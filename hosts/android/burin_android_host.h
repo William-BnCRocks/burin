@@ -130,8 +130,9 @@ int     burin_android_load_system_fonts(BurinAtlasHandle *atlas);
 #define BURIN_ANDROID_A11Y_ACTION_FOCUS               1
 #define BURIN_ANDROID_A11Y_ACTION_CLEAR_FOCUS         2
 #define BURIN_ANDROID_A11Y_ACTION_CLICK               16
-#define BURIN_ANDROID_A11Y_ACTION_ACCESSIBILITY_FOCUS 64
-#define BURIN_ANDROID_A11Y_ACTION_SET_TEXT            0x200000
+#define BURIN_ANDROID_A11Y_ACTION_ACCESSIBILITY_FOCUS       64
+#define BURIN_ANDROID_A11Y_ACTION_CLEAR_ACCESSIBILITY_FOCUS 128
+#define BURIN_ANDROID_A11Y_ACTION_SET_TEXT                  0x200000
 
 BurinActionSurfaceHandle *burin_android_session_action_surface(BurinAndroidSession *session);
 int  burin_android_session_publish_actions(
@@ -169,6 +170,10 @@ int  burin_android_a11y_perform_action(
     const uint8_t       *text_utf8,
     uint32_t             text_len
 );
+/* Deterministic 64-bit content hash over ActionSurface metadata, rects, labels, a11y focus, and logical dims. */
+uint64_t burin_android_a11y_content_hash(const BurinAndroidSession *session);
+/* Returns the currently accessibility-focused action_id (independent of input focus), or 0 if none. */
+uint32_t burin_android_a11y_focused_action_id(const BurinAndroidSession *session);
 
 /* Default single-host C shim API (backed by a default BurinAndroidSession). */
 int      burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
