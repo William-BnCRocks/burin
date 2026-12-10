@@ -378,7 +378,9 @@ int32_t burin_mobile_trace_decode_frame(
 
 /* Replays a 128-byte-framed CommandLog wire buffer atomically into a BurinMobileHandle.
  * - Non-empty replay resets handle to a clean deterministic baseline (preserving surface_id and
- *   text_measurer) before applying all frames; any error leaves handle untouched.
+ *   text_measurer) before applying all mobile-state frames; any error leaves handle untouched.
+ * - Invoke frames require an ActionSurface (via host replay or replayWithActionSurface) and are
+ *   skipped without incrementing out_commands_applied in this state-only entry point.
  * - Empty replay (wire_len == 0 with non-NULL wire_bytes) is a no-op that preserves current state.
  * - Returns 0 on success, -1 on NULL handle/wire_bytes or unaligned length, or -2 on invalid/oversized payload. */
 int32_t burin_mobile_trace_replay_bytes(

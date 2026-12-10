@@ -238,7 +238,10 @@ pub const MobileTraceEvent = union(enum) {
             .pan => |p| blk: {
                 if (p.phase > @backingInt(mobile.GesturePhase.cancelled)) return error.InvalidCommand;
                 if (p.finger_count > mobile.max_touch_points) return error.InvalidCommand;
-                if (p.finger_count == 0 and p.phase != @backingInt(mobile.GesturePhase.cancelled)) {
+                if (p.finger_count == 0 and
+                    p.phase != @backingInt(mobile.GesturePhase.ended) and
+                    p.phase != @backingInt(mobile.GesturePhase.cancelled))
+                {
                     return error.InvalidCommand;
                 }
                 if (!std.math.isFinite(p.translation_x) or !std.math.isFinite(p.translation_y) or
@@ -427,7 +430,7 @@ pub const MobileTraceEvent = union(enum) {
                         if (fi.button_or_mods > @backingInt(mobile.GesturePhase.cancelled)) return null;
                         const finger_count = fi.text[0];
                         if (finger_count > mobile.max_touch_points) return null;
-                        if (finger_count == 0 and fi.button_or_mods != @backingInt(mobile.GesturePhase.cancelled)) return null;
+                        if (finger_count == 0 and fi.button_or_mods != @backingInt(mobile.GesturePhase.ended) and fi.button_or_mods != @backingInt(mobile.GesturePhase.cancelled)) return null;
                         if (!std.math.isFinite(fi.x) or !std.math.isFinite(fi.y) or
                             !std.math.isFinite(fi.delta_x) or !std.math.isFinite(fi.delta_y)) return null;
                         break :blk .{ .pan = .{
@@ -907,6 +910,13 @@ test "mobile_trace: pinch/pan surface_id, hidden keyboard inset, 0-finger cancel
     const pan_dec = MobileTraceEvent.fromCommand(&pan_cmd).?;
     try std.testing.expectEqual(@as(u32, 42), pan_dec.pan.surface_id);
     try std.testing.expectEqual(@as(u8, 0), pan_dec.pan.finger_count);
+
+    const pan_ended = MobileTraceEvent{ .pan = .{ .surface_id = 42, .phase = @backingInt(mobile.GesturePhase.ended), .finger_count = 0, .translation_x = 0.0, .translation_y = 0.0, .velocity_x = 0.0, .velocity_y = 0.0 } };
+    const pan_end_cmd = try pan_ended.toCommand(2);
+    const pan_end_dec = MobileTraceEvent.fromCommand(&pan_end_cmd).?;
+    try std.testing.expectEqual(@as(u32, 42), pan_end_dec.pan.surface_id);
+    try std.testing.expectEqual(@as(u8, 0), pan_end_dec.pan.finger_count);
+    try std.testing.expectEqual(@backingInt(mobile.GesturePhase.ended), pan_end_dec.pan.phase);
 
     // 0-finger active pan is still rejected.
     const bad_pan = MobileTraceEvent{ .pan = .{ .surface_id = 1, .phase = @backingInt(mobile.GesturePhase.changed), .finger_count = 0, .translation_x = 1.0, .translation_y = 1.0, .velocity_x = 0.0, .velocity_y = 0.0 } };
