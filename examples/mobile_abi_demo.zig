@@ -465,8 +465,29 @@ pub fn main(init: std.process.Init) !void {
     // 5. Zero-script ActionSurface VOPR explorer + keyboard-occlusion fault detection
     const vopr = try verifyVoprExplorer(init.io, atlas);
 
+    // 6. Unified 128-byte CommandLog trace replay & harvested OS keyboard/safe-area reality fixtures
+    var trace_wire: [16384]u8 = undefined;
+    var fixture_hash_xor: u64 = 0;
+    const reality_fixtures = [_]burin.mobile_trace.RealityFixtureId{
+        .iphone_se_keyboard_spring,
+        .iphone_pro_dynamic_island_rotate,
+        .ipad_split_view_ime,
+        .android_gesture_nav_foldable,
+    };
+    for (reality_fixtures) |fid| {
+        const bytes = try burin.mobile_trace.encodeRealityFixtureBytes(fid, &trace_wire);
+        var ms_a = burin.mobile.MobileState.init(390, 844, 3.0) orelse return error.InvalidMobileConfig;
+        var ms_b = burin.mobile.MobileState.init(390, 844, 3.0) orelse return error.InvalidMobileConfig;
+        const rep_a = try burin.mobile_trace.replayBytesIntoMobileState(&ms_a, bytes);
+        const rep_b = try burin.mobile_trace.replayBytesIntoMobileState(&ms_b, bytes);
+        if (rep_a.state_hash == 0 or rep_a.state_hash != rep_b.state_hash or rep_a.commands_applied != rep_b.commands_applied) {
+            return error.ReplayParityMismatch;
+        }
+        fixture_hash_xor ^= rep_a.state_hash;
+    }
+
     std.debug.print(
-        "[mobile-demo] PASS portrait={d} insts, landscape={d} insts, keyboard={d} insts, vopr_states={d}, kbd_bug_shrunk={d} ({d:.2}ms), replay_hash=0x{x:0>16}\n",
-        .{ n_portrait, n_landscape, n_keyboard, vopr.states_explored, vopr.shrunk_steps, vopr.detect_ms, h1 },
+        "[mobile-demo] PASS portrait={d} insts, landscape={d} insts, keyboard={d} insts, vopr_states={d}, kbd_bug_shrunk={d} ({d:.2}ms), replay_hash=0x{x:0>16}, fixtures_xor=0x{x:0>16}\n",
+        .{ n_portrait, n_landscape, n_keyboard, vopr.states_explored, vopr.shrunk_steps, vopr.detect_ms, h1, fixture_hash_xor },
     );
 }

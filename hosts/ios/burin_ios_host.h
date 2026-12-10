@@ -160,6 +160,15 @@ int  burin_ios_a11y_focus(
     uint64_t         expected_generation
 );
 
+int  burin_ios_session_replay_command_log(
+    BurinIOSSession *s,
+    const uint8_t   *wire_bytes,
+    size_t           wire_len,
+    uint32_t        *out_commands_applied,
+    uint32_t        *out_frames_ticked,
+    uint64_t        *out_state_hash
+);
+
 /* Default single-host C shim API (backed by a default BurinIOSSession). */
 int      burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
 void     burin_ios_host_set_default_callbacks(const BurinMobileCallbacks *cb, void *user_data);
@@ -188,6 +197,13 @@ int      burin_ios_host_load_system_fonts(void);
 BurinActionSurfaceHandle *burin_ios_host_action_surface(void);
 int      burin_ios_host_publish_actions(const BurinActionDesc *actions, size_t action_count);
 int      burin_ios_host_poll_action(BurinActionEvent *out_event);
+int      burin_ios_host_replay_command_log(
+    const uint8_t *wire_bytes,
+    size_t         wire_len,
+    uint32_t      *out_commands_applied,
+    uint32_t      *out_frames_ticked,
+    uint64_t      *out_state_hash
+);
 
 #ifdef __cplusplus
 }

@@ -25,6 +25,7 @@ pub const EtchHandle = opaque {};
 pub const BurinAtlasHandle = opaque {};
 
 const mobile_mod = @import("mobile.zig");
+const mobile_trace = @import("mobile_trace.zig");
 
 /// Stable C-ABI handle for a zero-allocation mobile runtime state container (iOS/Android).
 pub const BurinMobileHandle = opaque {};
@@ -846,6 +847,293 @@ pub export fn burin_mobile_state_hash(handle: ?*const BurinMobileHandle) u64 {
     return m.stateHash64();
 }
 
+pub const BurinMobileTraceEvent = extern struct {
+    kind: u8 = 0,
+    orientation: u8 = 0,
+    keyboard_visible: u8 = 0,
+    lifecycle_state: u8 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    scale_factor: f32 = 0.0,
+    keyboard_bottom_inset_pt: f32 = 0.0,
+    safe_area: mobile_mod.SafeAreaInsets = .{},
+    touch: mobile_mod.TouchPoint = .{},
+    pinch: mobile_mod.PinchGesture = .{},
+    pan: mobile_mod.PanGesture = .{},
+    dt_ns: u64 = 0,
+    ime_cursor_offset: u32 = 0,
+    invoke_node_id: u32 = 0,
+    invoke_value_i32: i32 = 0,
+    invoke_action: u8 = 0,
+    ime_len: u8 = 0,
+    ime_bytes: [mobile_trace.MAX_TRACE_TEXT_BYTES]u8 = @splat(0),
+    _pad: [7]u8 = .{ 0, 0, 0, 0, 0, 0, 0 },
+};
+
+comptime {
+    if (@sizeOf(BurinMobileTraceEvent) != 192) @compileError("BurinMobileTraceEvent must be 192 bytes");
+    if (@offsetOf(BurinMobileTraceEvent, "dt_ns") != 112) @compileError("BurinMobileTraceEvent.dt_ns must be at offset 112");
+}
+
+pub export fn burin_mobile_reset_baseline(handle: ?*BurinMobileHandle) i32 {
+    const h = handle orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    m.* = mobile_trace.initStagedMobileState(m);
+    return 0;
+}
+
+pub export fn burin_mobile_trace_validate_bytes(
+    handle: ?*const BurinMobileHandle,
+    wire_bytes: ?[*]const u8,
+    wire_len: usize,
+    out_frame_count: ?*u32,
+) i32 {
+    const h = handle orelse return -1;
+    const ptr = wire_bytes orelse return -1;
+    const m: *const mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    const slice: []const u8 = ptr[0..wire_len];
+    const count = mobile_trace.validateWireBytes(m, slice) catch |err| switch (err) {
+        error.InvalidAlignment => return -1,
+        error.InvalidCommand, error.InvalidFixture, error.LogFull, error.BufferTooSmall => return -2,
+    };
+    if (out_frame_count) |p| p.* = count;
+    return 0;
+}
+
+pub export fn burin_mobile_trace_decode_frame(
+    frame_128: ?[*]const u8,
+    out_event: ?*BurinMobileTraceEvent,
+) i32 {
+    const src = frame_128 orelse return -1;
+    const dst = out_event orelse return -1;
+    const frame: *const [128]u8 = @ptrCast(src);
+    const cmd = protocol.Command.fromBytes(frame) catch return -2;
+    const ev = mobile_trace.MobileTraceEvent.fromCommand(&cmd) orelse return -2;
+    var out: BurinMobileTraceEvent = .{};
+    switch (ev) {
+        .resize => |r| {
+            out.kind = 1;
+            out.width = r.width;
+            out.height = r.height;
+            out.scale_factor = r.scale_factor;
+            out.orientation = r.orientation;
+        },
+        .safe_area => |sa| {
+            out.kind = 2;
+            out.safe_area = sa.insets;
+            out.orientation = sa.orientation;
+            out.scale_factor = sa.scale_factor;
+        },
+        .keyboard => |k| {
+            out.kind = 3;
+            out.keyboard_bottom_inset_pt = k.bottom_inset_pt;
+            out.keyboard_visible = if (k.visible) 1 else 0;
+        },
+        .touch => |t| {
+            out.kind = 4;
+            out.touch = t;
+        },
+        .pinch => |p| {
+            out.kind = 5;
+            out.pinch = p;
+        },
+        .pan => |p| {
+            out.kind = 6;
+            out.pan = p;
+        },
+        .ime_preedit => |p| {
+            out.kind = 7;
+            out.ime_cursor_offset = p.cursor_byte_offset;
+            out.ime_len = p.len;
+            out.ime_bytes = p.bytes;
+        },
+        .ime_commit => |c| {
+            out.kind = 8;
+            out.ime_len = c.len;
+            out.ime_bytes = c.bytes;
+        },
+        .lifecycle => |lc| {
+            out.kind = 9;
+            out.lifecycle_state = lc;
+        },
+        .tick => |dt| {
+            out.kind = 10;
+            out.dt_ns = dt;
+        },
+        .invoke => |inv| {
+            out.kind = 11;
+            out.invoke_node_id = inv.node_id;
+            out.invoke_action = @backingInt(inv.action);
+            out.invoke_value_i32 = inv.value_i32;
+        },
+    }
+    dst.* = out;
+    return 0;
+}
+
+pub export fn burin_mobile_trace_replay_bytes(
+    handle: ?*BurinMobileHandle,
+    wire_bytes: ?[*]const u8,
+    wire_len: usize,
+    out_commands_applied: ?*u32,
+    out_frames_ticked: ?*u32,
+    out_state_hash: ?*u64,
+) i32 {
+    const h = handle orelse return -1;
+    const ptr = wire_bytes orelse return -1;
+    const m: *mobile_mod.MobileState = @ptrCast(@alignCast(h));
+    const slice: []const u8 = ptr[0..wire_len];
+    const summary = mobile_trace.replayBytesIntoMobileState(m, slice) catch |err| switch (err) {
+        error.InvalidAlignment => return -1,
+        error.InvalidCommand, error.InvalidFixture, error.LogFull, error.BufferTooSmall => return -2,
+    };
+    if (out_commands_applied) |p| p.* = summary.commands_applied;
+    if (out_frames_ticked) |p| p.* = summary.frames_ticked;
+    if (out_state_hash) |p| p.* = summary.state_hash;
+    return 0;
+}
+
+pub export fn burin_mobile_trace_encode_fixture(
+    fixture_id: u8,
+    out_buf: ?[*]u8,
+    out_cap: usize,
+    out_written: ?*usize,
+) i32 {
+    const buf = out_buf orelse return -1;
+    const fid = mobile_trace.RealityFixtureId.fromU8(fixture_id) orelse return -2;
+    const written = mobile_trace.encodeRealityFixtureBytes(fid, buf[0..out_cap]) catch |err| switch (err) {
+        error.BufferTooSmall => return -3,
+        else => return -2,
+    };
+    if (out_written) |p| p.* = written.len;
+    return 0;
+}
+
+fn encodeSingleTraceEvent(seq: u32, ev: mobile_trace.MobileTraceEvent, out_128: ?[*]u8) i32 {
+    const dst = out_128 orelse return -1;
+    const cmd = ev.toCommand(seq) catch return -2;
+    const wire = cmd.toBytes();
+    @memcpy(dst[0..@sizeOf(protocol.Command)], &wire);
+    return 0;
+}
+
+pub export fn burin_mobile_trace_encode_resize(
+    seq: u32,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    orientation: u8,
+    out_128: ?[*]u8,
+) i32 {
+    return encodeSingleTraceEvent(seq, .{ .resize = .{
+        .width = width,
+        .height = height,
+        .scale_factor = scale_factor,
+        .orientation = orientation,
+    } }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_safe_area(
+    seq: u32,
+    insets: ?*const mobile_mod.SafeAreaInsets,
+    orientation: u8,
+    scale_factor: f32,
+    out_128: ?[*]u8,
+) i32 {
+    const ins = insets orelse return -1;
+    return encodeSingleTraceEvent(seq, .{ .safe_area = .{
+        .insets = ins.*,
+        .orientation = orientation,
+        .scale_factor = scale_factor,
+    } }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_keyboard(
+    seq: u32,
+    bottom_inset_pt: f32,
+    visible: u8,
+    out_128: ?[*]u8,
+) i32 {
+    return encodeSingleTraceEvent(seq, .{ .keyboard = .{
+        .bottom_inset_pt = bottom_inset_pt,
+        .visible = visible != 0,
+    } }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_touch(
+    seq: u32,
+    touch: ?*const mobile_mod.TouchPoint,
+    out_128: ?[*]u8,
+) i32 {
+    const t = touch orelse return -1;
+    return encodeSingleTraceEvent(seq, .{ .touch = t.* }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_tick(
+    seq: u32,
+    dt_ns: u64,
+    out_128: ?[*]u8,
+) i32 {
+    return encodeSingleTraceEvent(seq, .{ .tick = dt_ns }, out_128);
+}
+
+pub export fn burin_mobile_trace_encode_invoke(
+    seq: u32,
+    node_id: u32,
+    action_kind: u8,
+    value_i32: i32,
+    out_128: ?[*]u8,
+) i32 {
+    const kind = std.enums.fromInt(protocol.ActionKind, action_kind) orelse return -2;
+    return encodeSingleTraceEvent(seq, .{ .invoke = .{
+        .node_id = node_id,
+        .action = kind,
+        .value_i32 = value_i32,
+    } }, out_128);
+}
+
+test "c abi mobile trace replay rejects null wire_bytes, preserves state on 0-frame, and validates/decodes frames" {
+    const m = burin_mobile_create(393, 852, 3.0) orelse return error.TestUnexpectedResult;
+    defer burin_mobile_destroy(m);
+
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_set_keyboard_inset(m, 250.0, 1));
+    const before_hash = burin_mobile_state_hash(m);
+
+    // NULL wire_bytes is rejected even when wire_len == 0.
+    try std.testing.expectEqual(@as(i32, -1), burin_mobile_trace_replay_bytes(m, null, 0, null, null, null));
+    try std.testing.expectEqual(@as(i32, -1), burin_mobile_trace_validate_bytes(m, null, 0, null));
+    try std.testing.expectEqual(before_hash, burin_mobile_state_hash(m));
+
+    // Non-NULL 0-length buffer is a no-op that preserves state.
+    const empty: [1]u8 = .{0};
+    var cmds: u32 = 99;
+    var ticks: u32 = 99;
+    var hash: u64 = 0;
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_replay_bytes(m, &empty, 0, &cmds, &ticks, &hash));
+    try std.testing.expectEqual(@as(u32, 0), cmds);
+    try std.testing.expectEqual(@as(u32, 0), ticks);
+    try std.testing.expectEqual(before_hash, hash);
+
+    // Encode, validate, and decode an invoke frame.
+    var frame: [128]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_encode_invoke(1, 77, 0, 0, &frame));
+    var fcount: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_validate_bytes(m, &frame, frame.len, &fcount));
+    try std.testing.expectEqual(@as(u32, 1), fcount);
+    var ev: BurinMobileTraceEvent = .{};
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_decode_frame(&frame, &ev));
+    try std.testing.expectEqual(@as(u8, 11), ev.kind);
+    try std.testing.expectEqual(@as(u32, 77), ev.invoke_node_id);
+    try std.testing.expectEqual(@as(u8, 0), ev.invoke_action);
+
+    // Unsupported invoke action (.set_value = 3) rejected at encode time.
+    try std.testing.expectEqual(@as(i32, -2), burin_mobile_trace_encode_invoke(2, 77, 3, 0, &frame));
+
+    // Reset baseline clears transient keyboard state.
+    try std.testing.expectEqual(@as(i32, 0), burin_mobile_reset_baseline(m));
+    try std.testing.expect(burin_mobile_state_hash(m) != before_hash);
+}
+
 test "c abi mobile handle validates inputs, computes usable viewport, and replays deterministically" {
     try std.testing.expectEqual(@as(?*BurinMobileHandle, null), burin_mobile_create(0, 852, 3.0));
     try std.testing.expectEqual(@as(?*BurinMobileHandle, null), burin_mobile_create(393, 9000, 3.0));
@@ -1628,4 +1916,41 @@ test "c abi burin_hit_test_instances handles null, empty, non-finite, invalid re
         .{ .rect = .{ 0, 0, 10, 10 }, .fill_rgba = .{ 0.2, 0.2, 0.2, 1.0 }, .node_id = 99 },
     };
     try std.testing.expectEqual(@as(u32, 0), burin_hit_test_instances(&mixed_invalid, mixed_invalid.len, 5.0, 5.0));
+}
+
+test "c abi mobile trace replay and harvested OS reality fixtures match native hash parity" {
+    var wire: [16384]u8 = undefined;
+    var written: usize = 0;
+
+    try std.testing.expectEqual(@as(i32, -2), burin_mobile_trace_encode_fixture(99, &wire, wire.len, &written));
+    try std.testing.expectEqual(@as(i32, -3), burin_mobile_trace_encode_fixture(0, &wire, 64, &written));
+
+    var fid: u8 = 0;
+    while (fid < 4) : (fid += 1) {
+        try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_encode_fixture(fid, &wire, wire.len, &written));
+        try std.testing.expect(written >= @sizeOf(protocol.Command));
+        try std.testing.expectEqual(@as(usize, 0), written % @sizeOf(protocol.Command));
+
+        const h = burin_mobile_create(390, 844, 3.0) orelse return error.TestUnexpectedResult;
+        defer burin_mobile_destroy(h);
+
+        var applied: u32 = 0;
+        var ticked: u32 = 0;
+        var c_hash: u64 = 0;
+        try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_replay_bytes(h, &wire, written, &applied, &ticked, &c_hash));
+        try std.testing.expect(applied > 0);
+        try std.testing.expectEqual(c_hash, burin_mobile_state_hash(h));
+
+        var native_ms = mobile_mod.MobileState.init(390, 844, 3.0).?;
+        const native_summary = try mobile_trace.replayBytesIntoMobileState(&native_ms, wire[0..written]);
+        try std.testing.expectEqual(native_summary.commands_applied, applied);
+        try std.testing.expectEqual(native_summary.frames_ticked, ticked);
+        try std.testing.expectEqual(native_summary.state_hash, c_hash);
+    }
+
+    // Corrupt a checksum byte and verify rejection.
+    wire[0] ^= 0xFF;
+    const h2 = burin_mobile_create(390, 844, 3.0) orelse return error.TestUnexpectedResult;
+    defer burin_mobile_destroy(h2);
+    try std.testing.expect(burin_mobile_trace_replay_bytes(h2, &wire, written, null, null, null) < 0);
 }

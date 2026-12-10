@@ -305,6 +305,142 @@ int32_t burin_mobile_measure_text(
 );
 uint64_t burin_mobile_state_hash(const BurinMobileHandle *handle);
 
+/* Harvested OS keyboard & safe-area reality fixture IDs for deterministic trace replay. */
+typedef enum BurinMobileRealityFixture {
+    BURIN_REALITY_IPHONE_SE_KEYBOARD_SPRING        = 0,
+    BURIN_REALITY_IPHONE_PRO_DYNAMIC_ISLAND_ROTATE = 1,
+    BURIN_REALITY_IPAD_SPLIT_VIEW_IME              = 2,
+    BURIN_REALITY_ANDROID_GESTURE_NAV_FOLDABLE     = 3
+} BurinMobileRealityFixture;
+
+typedef enum BurinMobileTraceEventKind {
+    BURIN_TRACE_EVENT_NONE        = 0,
+    BURIN_TRACE_EVENT_RESIZE      = 1,
+    BURIN_TRACE_EVENT_SAFE_AREA   = 2,
+    BURIN_TRACE_EVENT_KEYBOARD    = 3,
+    BURIN_TRACE_EVENT_TOUCH       = 4,
+    BURIN_TRACE_EVENT_PINCH       = 5,
+    BURIN_TRACE_EVENT_PAN         = 6,
+    BURIN_TRACE_EVENT_IME_PREEDIT = 7,
+    BURIN_TRACE_EVENT_IME_COMMIT  = 8,
+    BURIN_TRACE_EVENT_LIFECYCLE   = 9,
+    BURIN_TRACE_EVENT_TICK        = 10,
+    BURIN_TRACE_EVENT_INVOKE      = 11
+} BurinMobileTraceEventKind;
+
+typedef struct BurinMobileTraceEvent {
+    uint8_t             kind;
+    uint8_t             orientation;
+    uint8_t             keyboard_visible;
+    uint8_t             lifecycle_state;
+    uint32_t            width;
+    uint32_t            height;
+    float               scale_factor;
+    float               keyboard_bottom_inset_pt;
+    BurinSafeAreaInsets safe_area;
+    BurinTouchPoint     touch;
+    BurinPinchGesture   pinch;
+    BurinPanGesture     pan;
+    uint64_t            dt_ns;
+    uint32_t            ime_cursor_offset;
+    uint32_t            invoke_node_id;
+    int32_t             invoke_value_i32;
+    uint8_t             invoke_action;
+    uint8_t             ime_len;
+    uint8_t             ime_bytes[51];
+    uint8_t             _pad[7];
+} BurinMobileTraceEvent;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BurinMobileTraceEvent) == 192, "BurinMobileTraceEvent must be 192 bytes");
+#endif
+
+/* Resets a BurinMobileHandle to a clean deterministic baseline while preserving its current
+ * width, height, scale_factor, surface_id, and registered text_measurer. Returns 0 or -1 on NULL. */
+int32_t burin_mobile_reset_baseline(BurinMobileHandle *handle);
+
+/* Pre-validates a 128-byte-framed CommandLog wire buffer against a staged baseline of handle
+ * without mutating handle. Returns 0 on success (writing frame count to out_frame_count if non-NULL),
+ * -1 on NULL handle/wire_bytes or unaligned wire_len, or -2 on invalid/oversized payload. */
+int32_t burin_mobile_trace_validate_bytes(
+    const BurinMobileHandle *handle,
+    const uint8_t           *wire_bytes,
+    size_t                   wire_len,
+    uint32_t                *out_frame_count
+);
+
+/* Decodes a single 128-byte CommandLog wire frame into a typed BurinMobileTraceEvent.
+ * Returns 0 on success, -1 on NULL pointers, or -2 on corrupt checksum or invalid payload. */
+int32_t burin_mobile_trace_decode_frame(
+    const uint8_t         *frame_128,
+    BurinMobileTraceEvent *out_event
+);
+
+/* Replays a 128-byte-framed CommandLog wire buffer atomically into a BurinMobileHandle.
+ * - Non-empty replay resets handle to a clean deterministic baseline (preserving surface_id and
+ *   text_measurer) before applying all mobile-state frames; any error leaves handle untouched.
+ * - Invoke frames require an ActionSurface (via host replay or replayWithActionSurface) and are
+ *   skipped without incrementing out_commands_applied in this state-only entry point.
+ * - Empty replay (wire_len == 0 with non-NULL wire_bytes) is a no-op that preserves current state.
+ * - Returns 0 on success, -1 on NULL handle/wire_bytes or unaligned length, or -2 on invalid/oversized payload. */
+int32_t burin_mobile_trace_replay_bytes(
+    BurinMobileHandle *handle,
+    const uint8_t     *wire_bytes,
+    size_t             wire_len,
+    uint32_t          *out_commands_applied,
+    uint32_t          *out_frames_ticked,
+    uint64_t          *out_state_hash
+);
+
+/* Encodes one of the harvested OS reality fixtures into 128-byte CommandLog wire frames.
+ * Returns 0 on success, -1 on null buffer, -2 on invalid fixture_id, or -3 if out_cap is too small. */
+int32_t burin_mobile_trace_encode_fixture(
+    uint8_t  fixture_id,
+    uint8_t *out_buf,
+    size_t   out_cap,
+    size_t  *out_written
+);
+
+/* Encodes individual mobile events into 128-byte CommandLog wire frames. */
+int32_t burin_mobile_trace_encode_resize(
+    uint32_t seq,
+    uint32_t width,
+    uint32_t height,
+    float    scale_factor,
+    uint8_t  orientation,
+    uint8_t *out_128
+);
+int32_t burin_mobile_trace_encode_safe_area(
+    uint32_t                   seq,
+    const BurinSafeAreaInsets *insets,
+    uint8_t                    orientation,
+    float                      scale_factor,
+    uint8_t                   *out_128
+);
+int32_t burin_mobile_trace_encode_keyboard(
+    uint32_t seq,
+    float    bottom_inset_pt,
+    uint8_t  visible,
+    uint8_t *out_128
+);
+int32_t burin_mobile_trace_encode_touch(
+    uint32_t               seq,
+    const BurinTouchPoint *touch,
+    uint8_t               *out_128
+);
+int32_t burin_mobile_trace_encode_tick(
+    uint32_t seq,
+    uint64_t dt_ns,
+    uint8_t *out_128
+);
+int32_t burin_mobile_trace_encode_invoke(
+    uint32_t seq,
+    uint32_t node_id,
+    uint8_t  action_kind,
+    int32_t  value_i32,
+    uint8_t *out_128
+);
+
 #ifdef __cplusplus
 }
 #endif

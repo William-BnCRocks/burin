@@ -73,6 +73,30 @@ static int32_t ios_test_measure_text_cb(
     return 0;
 }
 
+typedef struct ReplayCbTracker {
+    uint32_t safe_area_calls;
+    uint32_t keyboard_calls;
+    uint32_t touch_calls;
+    uint32_t lifecycle_calls;
+} ReplayCbTracker;
+
+static void on_replay_safe_area(void *ud, const BurinSafeAreaInsets *insets, uint8_t orient, float scale) {
+    (void)insets; (void)orient; (void)scale;
+    ((ReplayCbTracker *)ud)->safe_area_calls++;
+}
+static void on_replay_keyboard(void *ud, float bottom_pt, uint8_t visible) {
+    (void)bottom_pt; (void)visible;
+    ((ReplayCbTracker *)ud)->keyboard_calls++;
+}
+static void on_replay_touch(void *ud, const BurinTouchPoint *pt) {
+    (void)pt;
+    ((ReplayCbTracker *)ud)->touch_calls++;
+}
+static void on_replay_lifecycle(void *ud, uint8_t lc) {
+    (void)lc;
+    ((ReplayCbTracker *)ud)->lifecycle_calls++;
+}
+
 int main(void) {
     uint32_t pw = 0, ph = 0;
     size_t bytes = 0;
@@ -445,6 +469,138 @@ int main(void) {
         BURIN_CHECK(burin_ios_session_poll_action(as, &ev) == 1 && ev.action_id == 10U);
 
         burin_ios_session_destroy(as);
+    }
+
+    {
+        /* Unified CommandLog trace replay & harvested OS reality fixture parity on iOS host session */
+        uint8_t wire[16384];
+        for (uint8_t fid = 0U; fid < 4U; ++fid) {
+            size_t written = 0U;
+            BURIN_CHECK(burin_mobile_trace_encode_fixture(fid, wire, sizeof(wire), &written) == 0);
+            BURIN_CHECK(written >= 128U && (written % 128U) == 0U);
+
+            BurinMobileConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.width        = 390U;
+            cfg.height       = 844U;
+            cfg.scale_factor = 3.0f;
+            cfg.orientation  = BURIN_ORIENTATION_PORTRAIT;
+            BurinIOSSession *rs = burin_ios_session_create(&cfg, NULL);
+            BURIN_CHECK(rs != NULL);
+
+            uint32_t ios_cmds = 0U, ios_ticks = 0U;
+            uint64_t ios_hash = 0ULL;
+            BURIN_CHECK(burin_ios_session_replay_command_log(rs, wire, written, &ios_cmds, &ios_ticks, &ios_hash) == 0);
+            BURIN_CHECK(ios_cmds > 0U && ios_hash != 0ULL);
+
+            BurinMobileHandle *ref = burin_mobile_create(390U, 844U, 3.0f);
+            BURIN_CHECK(ref != NULL);
+            uint32_t ref_cmds = 0U, ref_ticks = 0U;
+            uint64_t ref_hash = 0ULL;
+            BURIN_CHECK(burin_mobile_trace_replay_bytes(ref, wire, written, &ref_cmds, &ref_ticks, &ref_hash) == 0);
+            BURIN_CHECK(ios_cmds == ref_cmds && ios_ticks == ref_ticks && ios_hash == ref_hash);
+
+            /* Verify iOS runtime state & scaled framebuffer synchronized with final fixture geometry. */
+            const BurinMobileRuntime *rt = burin_ios_session_runtime_state(rs);
+            BURIN_CHECK(rt != NULL);
+            uint32_t fb_w = 0U, fb_h = 0U;
+            size_t fb_cap = 0U;
+            const uint8_t *fb = burin_ios_session_framebuffer_bgra(rs, &fb_w, &fb_h, &fb_cap);
+            BURIN_CHECK(fb != NULL);
+            if (fid == (uint8_t)BURIN_REALITY_IPHONE_SE_KEYBOARD_SPRING) {
+                BURIN_CHECK(rt->width == 375U && rt->height == 667U && fabsf(rt->scale_factor - 2.0f) < 0.01f);
+                BURIN_CHECK(fb_w == 750U && fb_h == 1334U);
+            } else if (fid == (uint8_t)BURIN_REALITY_IPHONE_PRO_DYNAMIC_ISLAND_ROTATE) {
+                BURIN_CHECK(rt->width == 852U && rt->height == 393U && rt->orientation == BURIN_ORIENTATION_LANDSCAPE_LEFT);
+                BURIN_CHECK(fb_w == 2556U && fb_h == 1179U);
+            } else if (fid == (uint8_t)BURIN_REALITY_IPAD_SPLIT_VIEW_IME) {
+                BURIN_CHECK(rt->width == 320U && rt->height == 1024U);
+                BURIN_CHECK(fb_w == 640U && fb_h == 2048U);
+            } else if (fid == (uint8_t)BURIN_REALITY_ANDROID_GESTURE_NAV_FOLDABLE) {
+                BURIN_CHECK(rt->width == 717U && rt->height == 841U && rt->lifecycle_state == BURIN_MOBILE_LIFECYCLE_FOREGROUND);
+            }
+
+            burin_mobile_destroy(ref);
+            burin_ios_session_destroy(rs);
+        }
+
+        /* Verify callbacks, ActionSurface invoke/focus, 0-frame no-op, NULL rejection, and no-mutation on error. */
+        ReplayCbTracker tracker;
+        memset(&tracker, 0, sizeof(tracker));
+        BurinMobileConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.width        = 390U;
+        cfg.height       = 844U;
+        cfg.scale_factor = 3.0f;
+        cfg.orientation  = BURIN_ORIENTATION_PORTRAIT;
+        cfg.user_data    = &tracker;
+        BurinMobileCallbacks cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.on_safe_area_changed = on_replay_safe_area;
+        cb.on_keyboard_inset    = on_replay_keyboard;
+        cb.on_touch             = on_replay_touch;
+        cb.on_lifecycle         = on_replay_lifecycle;
+        BurinIOSSession *cs = burin_ios_session_create(&cfg, &cb);
+        BURIN_CHECK(cs != NULL);
+
+        BurinActionDesc act;
+        memset(&act, 0, sizeof(act));
+        act.action_id  = 601U;
+        act.enabled    = 1U;
+        act.x          = 16.0f;
+        act.y          = 80.0f;
+        act.width      = 120.0f;
+        act.height     = 44.0f;
+        act.label_utf8 = "Continue";
+        BURIN_CHECK(burin_ios_session_publish_actions(cs, &act, 1U) == 0);
+
+        uint8_t custom[6 * 128];
+        BurinSafeAreaInsets sa = { 59.0f, 0.0f, 34.0f, 0.0f };
+        BurinTouchPoint tp;
+        memset(&tp, 0, sizeof(tp));
+        tp.touch_id = 1U; tp.surface_id = 1U; tp.phase = BURIN_TOUCH_PHASE_BEGAN; tp.is_primary = 1U;
+        tp.logical_x = 40.0f; tp.logical_y = 90.0f; tp.pressure = 0.5f; tp.radius_px = 10.0f;
+        BURIN_CHECK(burin_mobile_trace_encode_resize(1U, 393U, 852U, 3.0f, BURIN_ORIENTATION_PORTRAIT, custom + 0 * 128) == 0);
+        BURIN_CHECK(burin_mobile_trace_encode_safe_area(2U, &sa, BURIN_ORIENTATION_PORTRAIT, 3.0f, custom + 1 * 128) == 0);
+        BURIN_CHECK(burin_mobile_trace_encode_keyboard(3U, 336.0f, 1U, custom + 2 * 128) == 0);
+        BURIN_CHECK(burin_mobile_trace_encode_touch(4U, &tp, custom + 3 * 128) == 0);
+        BURIN_CHECK(burin_mobile_trace_encode_invoke(5U, 601U, 1U, 0, custom + 4 * 128) == 0); /* focus */
+        BURIN_CHECK(burin_mobile_trace_encode_invoke(6U, 601U, 0U, 0, custom + 5 * 128) == 0); /* click */
+
+        uint32_t c_cmds = 0U, c_ticks = 0U;
+        uint64_t c_hash = 0ULL;
+        BURIN_CHECK(burin_ios_session_replay_command_log(cs, custom, sizeof(custom), &c_cmds, &c_ticks, &c_hash) == 0);
+        BURIN_CHECK(c_cmds == 6U && c_ticks == 0U && c_hash != 0ULL);
+        BURIN_CHECK(tracker.safe_area_calls == 1U && tracker.keyboard_calls == 1U && tracker.touch_calls == 1U);
+        const BurinMobileRuntime *crt = burin_ios_session_runtime_state(cs);
+        BURIN_CHECK(crt->width == 393U && crt->height == 852U && crt->keyboard_visible == 1U && fabsf(crt->keyboard_inset_bottom - 336.0f) < 0.01f);
+        BURIN_CHECK(burin_action_surface_focused_id(burin_ios_session_action_surface(cs)) == 601U);
+        BurinActionEvent aev;
+        memset(&aev, 0, sizeof(aev));
+        BURIN_CHECK(burin_ios_session_poll_action(cs, &aev) == 1 && aev.action_id == 601U);
+
+        /* NULL wire_bytes rejected even when len == 0; non-NULL len == 0 is a state-preserving no-op. */
+        BURIN_CHECK(burin_ios_session_replay_command_log(cs, NULL, 0U, NULL, NULL, NULL) == -1);
+        uint32_t z_cmds = 99U, z_ticks = 99U;
+        uint64_t z_hash = 0ULL;
+        BURIN_CHECK(burin_ios_session_replay_command_log(cs, custom, 0U, &z_cmds, &z_ticks, &z_hash) == 0);
+        BURIN_CHECK(z_cmds == 0U && z_ticks == 0U && z_hash == c_hash && crt->width == 393U && crt->keyboard_visible == 1U);
+
+        /* Corrupted frame leaves session untouched. */
+        custom[2 * 128 + 10] ^= 0xFFU;
+        BURIN_CHECK(burin_ios_session_replay_command_log(cs, custom, sizeof(custom), NULL, NULL, NULL) == -2);
+        BURIN_CHECK(burin_mobile_state_hash(burin_ios_session_mobile(cs)) == c_hash && crt->width == 393U);
+
+        /* Non-empty tick-only trace resets visible keyboard & safe area and notifies callbacks. */
+        uint8_t tick_only[128];
+        BURIN_CHECK(burin_mobile_trace_encode_tick(1U, 16666667ULL, tick_only) == 0);
+        uint32_t t_cmds = 0U, t_ticks = 0U;
+        BURIN_CHECK(burin_ios_session_replay_command_log(cs, tick_only, sizeof(tick_only), &t_cmds, &t_ticks, NULL) == 0);
+        BURIN_CHECK(t_cmds == 1U && t_ticks == 1U);
+        BURIN_CHECK(crt->keyboard_visible == 0U && fabsf(crt->keyboard_inset_bottom) < 0.01f);
+        BURIN_CHECK(tracker.keyboard_calls == 2U && tracker.safe_area_calls == 2U);
+
+        burin_ios_session_destroy(cs);
     }
 
     printf("iOS framebuffer cap boundary tests PASSED\n");

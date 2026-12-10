@@ -7,6 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const a11y = @import("a11y.zig");
 const mobile = @import("mobile.zig");
+const mobile_trace = @import("mobile_trace.zig");
 const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 const instance = @import("instance.zig");
@@ -23,8 +24,8 @@ pub const MAX_TRACE_STEPS: usize = 256;
 pub const MAX_SHRUNK_STEPS: usize = 64;
 pub const MAX_PROFILES: usize = 256;
 
-const KBD_EVENT_TAG: u32 = 0x4B42_4400; // "KBD\0"
-const LIFECYCLE_EVENT_TAG: u32 = 0x4C43_5943; // "LCYC"
+pub const KBD_EVENT_TAG: u32 = mobile_trace.KBD_EVENT_TAG;
+pub const LIFECYCLE_EVENT_TAG: u32 = mobile_trace.LIFECYCLE_EVENT_TAG;
 const PROFILE_EVENT_TAG: u32 = 0x5052_4F46; // "PROF"
 
 pub const DeviceProfile = struct {
@@ -793,6 +794,84 @@ pub fn replayCommandLog(
     return last_rep;
 }
 
+pub fn replayRealityFixture(
+    comptime App: type,
+    app: *App,
+    fixture_id: mobile_trace.RealityFixtureId,
+    policy: ui_verifier.ActionSurfaceMobilePolicy,
+) mobile_trace.TraceError!ui_verifier.ActionSurfaceVerifyReport {
+    app.reset();
+    const initial_rep = checkCurrentFrame(App, app, policy);
+    if (!initial_rep.ok()) return initial_rep;
+
+    const ReplaySink = struct {
+        app: *App,
+        policy: ui_verifier.ActionSurfaceMobilePolicy,
+        last_rep: ui_verifier.ActionSurfaceVerifyReport,
+        failed: bool = false,
+
+        pub fn emit(self: *@This(), ev: mobile_trace.MobileTraceEvent) mobile_trace.TraceError!void {
+            if (self.failed) return;
+            switch (ev) {
+                .invoke => |inv| {
+                    const surf: *a11y.ActionSurface = self.app.actionSurface();
+                    if (surf.findById(inv.node_id)) |item| {
+                        if (item.enabled) {
+                            const step_kind: ExplorerActionKind = switch (inv.action) {
+                                .toggle => .toggle,
+                                .focus => .focus_action,
+                                else => .invoke,
+                            };
+                            self.app.applyStep(.{
+                                .kind = step_kind,
+                                .target_id = inv.node_id,
+                            });
+                        }
+                    }
+                },
+                else => {
+                    if (!mobile_trace.applyEventToMobileState(self.app.mobileState(), ev)) {
+                        return error.InvalidCommand;
+                    }
+                    self.app.applyStep(.{ .kind = .tick });
+                    const needs_text_focus = switch (ev) {
+                        .keyboard => |k| k.visible,
+                        .ime_preedit, .ime_commit => true,
+                        else => false,
+                    };
+                    if (needs_text_focus) {
+                        const surf: *a11y.ActionSurface = self.app.actionSurface();
+                        const text_focus_caps = a11y.ActionItem.CAP_SET_VALUE | a11y.ActionItem.CAP_FOCUS;
+                        const has_text_focus = if (surf.findById(surf.focused_action_id)) |cur|
+                            cur.enabled and (cur.capabilities_mask & text_focus_caps) == text_focus_caps
+                        else
+                            false;
+                        if (!has_text_focus) {
+                            for (surf.slice()) |*item| {
+                                if (item.enabled and (item.capabilities_mask & text_focus_caps) == text_focus_caps) {
+                                    if (surf.focusById(item.action_id)) {
+                                        break;
+                                    } else |_| {}
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+            self.last_rep = checkCurrentFrame(App, self.app, self.policy);
+            if (!self.last_rep.ok()) self.failed = true;
+        }
+    };
+
+    var sink: ReplaySink = .{
+        .app = app,
+        .policy = policy,
+        .last_rep = initial_rep,
+    };
+    _ = try mobile_trace.emitRealityFixture(fixture_id, &sink);
+    return sink.last_rep;
+}
+
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -1319,4 +1398,34 @@ test "ui_explorer evalCandidate rejects candidates that hit a different violatio
     // Because step 1 fails with safe_area_clearance before step 2 reaches action_inbox_drop,
     // evalCandidate targeting action_inbox_drop MUST return null.
     try std.testing.expect(evalCandidate(DualFailApp, &app, &steps, &DEFAULT_PROFILES, .{}, .action_inbox_drop) == null);
+}
+
+test "ui_explorer: all four harvested OS reality fixtures pass zero-violation invariant sweeps" {
+    var atlas = try std.testing.allocator.create(atlas_mod.GlyphAtlas);
+    defer std.testing.allocator.destroy(atlas);
+    atlas.initInPlace();
+    var app = TestMobileApp.init(atlas);
+
+    const fixtures = [_]mobile_trace.RealityFixtureId{
+        .iphone_se_keyboard_spring,
+        .iphone_pro_dynamic_island_rotate,
+        .ipad_split_view_ime,
+        .android_gesture_nav_foldable,
+    };
+    for (fixtures) |fid| {
+        const rep = try replayRealityFixture(TestMobileApp, &app, fid, .{});
+        try std.testing.expect(rep.ok());
+    }
+}
+
+test "ui_explorer: harvested iPhone SE keyboard spring fixture catches injected keyboard occlusion" {
+    var atlas = try std.testing.allocator.create(atlas_mod.GlyphAtlas);
+    defer std.testing.allocator.destroy(atlas);
+    atlas.initInPlace();
+    var app = TestMobileApp.init(atlas);
+    app.inject_keyboard_occlusion = true;
+
+    const rep = try replayRealityFixture(TestMobileApp, &app, .iphone_se_keyboard_spring, .{});
+    try std.testing.expect(!rep.ok());
+    try std.testing.expect(rep.keyboard_occlusion_violations > 0);
 }

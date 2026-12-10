@@ -1047,6 +1047,7 @@ pub fn build(b: *std.Build) void {
         "src/drag_drop.zig",
         "src/a11y.zig",
         "src/mobile.zig",
+        "src/mobile_trace.zig",
         "src/text_measure.zig",
     });
     const test_etch_step = addPackageTestStep(b, target, "test-etch", "Run Etch compositor, DOM patch, and v2 tests", &.{

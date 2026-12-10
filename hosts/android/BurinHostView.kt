@@ -326,7 +326,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val a11yGen = nativeA11yGetGeneration(handle)
         val a11yHash = nativeA11yGetContentHash(handle)
         if (a11yGen != lastA11yGen || a11yHash != lastA11yContentHash) {
-            if (a11yGen != lastA11yGen) {
+            if (a11yGen != a11yBindingGen) {
                 retireA11yVirtualBindings(a11yGen)
             }
             lastA11yGen = a11yGen
@@ -354,6 +354,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
             }
         }
         Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    fun replayCommandLog(wireBytes: ByteArray, outSummary: LongArray? = null): Int {
+        val handle = nativeHandle
+        if (handle == 0L) return -1
+        return nativeReplayCommandLog(handle, wireBytes, outSummary)
     }
 
     fun loadTtf(weight: Int, ttfBytes: ByteArray): Int {
@@ -896,6 +902,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     ): Int
     external fun nativeLoadSystemFonts(handle: Long): Int
     external fun nativeLoadTtf(handle: Long, weight: Int, ttfBytes: ByteArray): Int
+    external fun nativeReplayCommandLog(handle: Long, wireBytes: ByteArray, outSummary: LongArray?): Int
     external fun nativeA11yGetGeneration(handle: Long): Long
     external fun nativeA11yGetContentHash(handle: Long): Long
     external fun nativeA11yGetCount(handle: Long): Int
