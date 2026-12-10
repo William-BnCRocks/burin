@@ -305,6 +305,67 @@ int32_t burin_mobile_measure_text(
 );
 uint64_t burin_mobile_state_hash(const BurinMobileHandle *handle);
 
+/* Harvested OS keyboard & safe-area reality fixture IDs for deterministic trace replay. */
+typedef enum BurinMobileRealityFixture {
+    BURIN_REALITY_IPHONE_SE_KEYBOARD_SPRING        = 0,
+    BURIN_REALITY_IPHONE_PRO_DYNAMIC_ISLAND_ROTATE = 1,
+    BURIN_REALITY_IPAD_SPLIT_VIEW_IME              = 2,
+    BURIN_REALITY_ANDROID_GESTURE_NAV_FOLDABLE     = 3
+} BurinMobileRealityFixture;
+
+/* Replays a 128-byte-framed CommandLog wire buffer directly into a BurinMobileHandle.
+ * Returns 0 on success, -1 on null/unaligned buffer, or -2 on corrupt checksum or invalid command payload. */
+int32_t burin_mobile_trace_replay_bytes(
+    BurinMobileHandle *handle,
+    const uint8_t     *wire_bytes,
+    size_t             wire_len,
+    uint32_t          *out_commands_applied,
+    uint32_t          *out_frames_ticked,
+    uint64_t          *out_state_hash
+);
+
+/* Encodes one of the harvested OS reality fixtures into 128-byte CommandLog wire frames.
+ * Returns 0 on success, -1 on null buffer, -2 on invalid fixture_id, or -3 if out_cap is too small. */
+int32_t burin_mobile_trace_encode_fixture(
+    uint8_t  fixture_id,
+    uint8_t *out_buf,
+    size_t   out_cap,
+    size_t  *out_written
+);
+
+/* Encodes individual mobile events into 128-byte CommandLog wire frames. */
+int32_t burin_mobile_trace_encode_resize(
+    uint32_t seq,
+    uint32_t width,
+    uint32_t height,
+    float    scale_factor,
+    uint8_t  orientation,
+    uint8_t *out_128
+);
+int32_t burin_mobile_trace_encode_safe_area(
+    uint32_t                   seq,
+    const BurinSafeAreaInsets *insets,
+    uint8_t                    orientation,
+    float                      scale_factor,
+    uint8_t                   *out_128
+);
+int32_t burin_mobile_trace_encode_keyboard(
+    uint32_t seq,
+    float    bottom_inset_pt,
+    uint8_t  visible,
+    uint8_t *out_128
+);
+int32_t burin_mobile_trace_encode_touch(
+    uint32_t               seq,
+    const BurinTouchPoint *touch,
+    uint8_t               *out_128
+);
+int32_t burin_mobile_trace_encode_tick(
+    uint32_t seq,
+    uint64_t dt_ns,
+    uint8_t *out_128
+);
+
 #ifdef __cplusplus
 }
 #endif
