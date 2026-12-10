@@ -261,6 +261,7 @@ export class EtchV2MobileBridge {
     surfaceId: number;
     latestFrame: FrameIdentity;
     latestCaps: DecodedDeviceCaps | null;
+    rxMediaIncarnation: bigint;
     rxMediaSeq: bigint;
     txReliableSeq: bigint;
     closed: boolean;
