@@ -35,6 +35,10 @@ pub fn build(b: *std.Build) void {
     _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.mjs"), "burin_dom.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.d.mts"), "burin_dom.d.mts");
 
+    const header_files = b.addNamedWriteFiles("burin-headers");
+    _ = header_files.addCopyFile(b.path("include/burin.h"), "burin.h");
+    _ = header_files.addCopyFile(b.path("include/burin_instance.h"), "burin_instance.h");
+
     const install_web_mjs = b.addInstallFileWithDir(
         b.path("hosts/web/burin_dom.mjs"),
         .{ .custom = "web" },
@@ -55,16 +59,7 @@ pub fn build(b: *std.Build) void {
     web_host_step.dependOn(&install_web_mjs.step);
     web_host_step.dependOn(&install_web_dmts.step);
 
-    const lib = b.addLibrary(.{
-        .linkage = .static,
-        .name = "burin",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/c_api.zig"),
-            .target = target,
-            .optimize = optimize,
-            .pic = true,
-        }),
-    });
+    const lib = addCAbiLibrary(b, "burin", target, optimize);
     lib.installHeader(b.path("include/burin.h"), "burin.h");
     lib.installHeader(b.path("include/burin_instance.h"), "burin_instance.h");
     b.installArtifact(lib);
@@ -904,15 +899,7 @@ pub fn build(b: *std.Build) void {
 
     // Native Win32 D3D12 Etch external-texture producer/consumer proof (cross-compiled & linked on all OSes, executed on Windows).
     const win32_d3d12_target = if (target.result.os.tag == .windows) target else win32_target;
-    const win32_d3d12_c_lib = if (target.result.os.tag == .windows) lib else b.addLibrary(.{
-        .linkage = .static,
-        .name = "burin-win32-d3d12-c-lib",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/c_api.zig"),
-            .target = win32_d3d12_target,
-            .optimize = optimize,
-        }),
-    });
+    const win32_d3d12_c_lib = if (target.result.os.tag == .windows) lib else addCAbiLibrary(b, "burin-win32-d3d12-c-lib", win32_d3d12_target, optimize);
     const win32_d3d12_etch_mod = b.createModule(.{
         .target = win32_d3d12_target,
         .optimize = optimize,
@@ -970,6 +957,32 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+
+    // Android (aarch64-linux-android) PIC static-lib & C-ABI symbol export audit.
+    const android_aarch64_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .android,
+    });
+    const android_aarch64_c_lib = addCAbiLibrary(b, "burin-android-aarch64-audit", android_aarch64_target, optimize);
+    const c_abi_archive_audit_exe = b.addExecutable(.{
+        .name = "burin-c-abi-archive-audit",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/c_abi_archive_audit.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const c_abi_archive_audit_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/c_abi_archive_audit.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const run_c_abi_archive_audit_tests = b.addRunArtifact(c_abi_archive_audit_tests);
+    const run_android_c_abi_audit = b.addRunArtifact(c_abi_archive_audit_exe);
+    run_android_c_abi_audit.addArtifactArg(android_aarch64_c_lib);
+    run_android_c_abi_audit.addArg(b.graph.zig_exe);
 
     // Per-package focused test targets (`zig build test-<pkg>`) for fast, scoped verification.
     _ = addPackageTestStep(b, target, "test-kernel", "Run kernel, protocol, spring, sim, event_inbox, and transport tests", &.{
@@ -1100,6 +1113,7 @@ pub fn build(b: *std.Build) void {
             b.path("build.zig"),
             b.path("build.zig.zon"),
             b.path("src/repo_audit.zig"),
+            b.path("tests/c_abi_archive_audit.zig"),
             b.path("tests/freestanding_purity.zig"),
             b.path("tests/sinebar_oracles.zig"),
         },
@@ -1198,6 +1212,8 @@ pub fn build(b: *std.Build) void {
     if (run_win32_d3d12_test) |r| audit_step.dependOn(&r.step);
     audit_step.dependOn(&win32_x86_lib.step);
     audit_step.dependOn(&win32_x86_etch_v2_lib.step);
+    audit_step.dependOn(&run_c_abi_archive_audit_tests.step);
+    audit_step.dependOn(&run_android_c_abi_audit.step);
     if (!is_freestanding) {
         audit_step.dependOn(&run_win32_c_self_test.step);
         audit_step.dependOn(&run_ios_fb_test.step);
@@ -1261,6 +1277,24 @@ pub fn build(b: *std.Build) void {
     if (enable_web_tests) {
         audit_step.dependOn(test_web_step);
     }
+}
+
+fn addCAbiLibrary(
+    b: *std.Build,
+    name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Step.Compile {
+    return b.addLibrary(.{
+        .linkage = .static,
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = true,
+        }),
+    });
 }
 
 fn addPackageTestStep(
@@ -1471,4 +1505,25 @@ pub fn addApp(b: *std.Build, opts: AppOptions) AppArtifacts {
     }
 
     return out;
+}
+
+/// Returns the `burin-headers` directory containing `burin.h` and `burin_instance.h`
+/// so downstream `build.zig` files do not hardcode internal `include/` paths.
+pub fn headersDir(burin_dep: *std.Build.Dependency) std.Build.LazyPath {
+    return burin_dep.namedWriteFiles("burin-headers").getDirectory();
+}
+
+/// Adds Burin's exported C11/C++11 headers (`burin.h`, `burin_instance.h`) to `mod`'s include path.
+pub fn addHeaders(mod: *std.Build.Module, burin_dep: *std.Build.Dependency) void {
+    mod.addIncludePath(headersDir(burin_dep));
+}
+
+/// Installs both `burin.h` and `burin_instance.h` alongside a downstream compile artifact.
+pub fn installHeaders(artifact: *std.Build.Step.Compile, burin_dep: *std.Build.Dependency) void {
+    artifact.installHeadersDirectory(headersDir(burin_dep), "", .{});
+}
+
+/// Installs only the standalone `burin_instance.h` wire-record header alongside a downstream artifact.
+pub fn installInstanceHeader(artifact: *std.Build.Step.Compile, burin_dep: *std.Build.Dependency) void {
+    artifact.installHeader(burin_dep.path("include/burin_instance.h"), "burin_instance.h");
 }
