@@ -406,12 +406,13 @@ void burin_ios_session_set_callbacks(
     session->cfg.user_data = user_data;
 }
 
-int burin_ios_session_resize(
+static int burin_ios_session_resize_internal(
     BurinIOSSession *s,
     uint32_t         width,
     uint32_t         height,
     float            scale_factor,
-    uint8_t          orientation
+    uint8_t          orientation,
+    int              sync_safe_area
 ) {
     if (!s || !s->initialized || width == 0 || height == 0 ||
         width > BURIN_IOS_MAX_DIM || height > BURIN_IOS_MAX_DIM) {
@@ -454,14 +455,26 @@ int burin_ios_session_resize(
             s->rt.scale_factor,
             s->rt.orientation
         );
-        (void)burin_mobile_set_safe_area_insets(
-            s->mobile,
-            &s->rt.safe_area,
-            s->rt.orientation,
-            s->rt.scale_factor
-        );
+        if (sync_safe_area) {
+            (void)burin_mobile_set_safe_area_insets(
+                s->mobile,
+                &s->rt.safe_area,
+                s->rt.orientation,
+                s->rt.scale_factor
+            );
+        }
     }
     return 0;
+}
+
+int burin_ios_session_resize(
+    BurinIOSSession *s,
+    uint32_t         width,
+    uint32_t         height,
+    float            scale_factor,
+    uint8_t          orientation
+) {
+    return burin_ios_session_resize_internal(s, width, height, scale_factor, orientation, 1);
 }
 
 int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
@@ -1046,15 +1059,172 @@ int burin_ios_session_replay_command_log(
     uint32_t        *out_frames_ticked,
     uint64_t        *out_state_hash
 ) {
-    if (!s || !s->initialized || !s->mobile) return -1;
-    return burin_mobile_trace_replay_bytes(
-        s->mobile,
-        wire_bytes,
-        wire_len,
-        out_commands_applied,
-        out_frames_ticked,
-        out_state_hash
-    );
+    if (!s || !s->initialized || !s->mobile || !wire_bytes) return -1;
+
+    uint32_t frame_count = 0U;
+    int32_t vrc = burin_mobile_trace_validate_bytes(s->mobile, wire_bytes, wire_len, &frame_count);
+    if (vrc != 0) return (int)vrc;
+
+    if (frame_count == 0U) {
+        if (out_commands_applied) *out_commands_applied = 0U;
+        if (out_frames_ticked) *out_frames_ticked = 0U;
+        if (out_state_hash) *out_state_hash = burin_mobile_state_hash(s->mobile);
+        return 0;
+    }
+
+    /* Pre-check iOS framebuffer budget and pre-grow CPU buffer before mutating session state. */
+    uint32_t sim_w = s->rt.width;
+    uint32_t sim_h = s->rt.height;
+    size_t max_fb_needed = 0U;
+    for (uint32_t i = 0U; i < frame_count; ++i) {
+        BurinMobileTraceEvent ev;
+        if (burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev) != 0) return -2;
+        if (ev.kind == (uint8_t)BURIN_TRACE_EVENT_RESIZE) {
+            uint32_t pw = 0U, ph = 0U;
+            size_t needed = 0U;
+            if (burin_ios_validate_framebuffer_budget(ev.width, ev.height, ev.scale_factor, &pw, &ph, &needed) != 0) {
+                return -2;
+            }
+            sim_w = ev.width;
+            sim_h = ev.height;
+            if (needed > max_fb_needed) max_fb_needed = needed;
+        } else if (ev.kind == (uint8_t)BURIN_TRACE_EVENT_SAFE_AREA) {
+            uint32_t pw = 0U, ph = 0U;
+            size_t needed = 0U;
+            if (burin_ios_validate_framebuffer_budget(sim_w, sim_h, ev.scale_factor, &pw, &ph, &needed) != 0) {
+                return -2;
+            }
+            if (needed > max_fb_needed) max_fb_needed = needed;
+        }
+    }
+    if (!s->gpu_instanced && max_fb_needed > s->rgba_cap) {
+        uint8_t *next_buf = (uint8_t *)realloc(s->rgba, max_fb_needed);
+        if (!next_buf) return -2;
+        s->rgba     = next_buf;
+        s->rgba_cap = max_fb_needed;
+    }
+
+    /* Reset mobile core and transient host runtime state to clean deterministic baseline. */
+    (void)burin_mobile_reset_baseline(s->mobile);
+    s->rt.orientation           = (uint8_t)BURIN_ORIENTATION_PORTRAIT;
+    memset(&s->rt.safe_area, 0, sizeof(s->rt.safe_area));
+    s->rt.keyboard_inset_bottom = 0.0f;
+    s->rt.keyboard_visible      = 0U;
+    memset(s->rt.touches, 0, sizeof(s->rt.touches));
+    s->rt.active_touch_count    = 0U;
+    memset(s->rt.ime_caret_rect, 0, sizeof(s->rt.ime_caret_rect));
+    s->rt.lifecycle_state       = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
+
+    uint32_t cmds  = 0U;
+    uint32_t ticks = 0U;
+    for (uint32_t i = 0U; i < frame_count; ++i) {
+        BurinMobileTraceEvent ev;
+        (void)burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev);
+        switch (ev.kind) {
+            case BURIN_TRACE_EVENT_RESIZE:
+                (void)burin_ios_session_resize_internal(
+                    s, ev.width, ev.height, ev.scale_factor, ev.orientation, 0);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_SAFE_AREA:
+                burin_ios_session_set_safe_area_insets(
+                    s,
+                    ev.safe_area.top,
+                    ev.safe_area.right,
+                    ev.safe_area.bottom,
+                    ev.safe_area.left,
+                    ev.orientation,
+                    ev.scale_factor
+                );
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_KEYBOARD:
+                burin_ios_session_set_keyboard_inset(s, ev.keyboard_bottom_inset_pt, ev.keyboard_visible);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_TOUCH: {
+                BurinTouchPoint pt = ev.touch;
+                if (pt.surface_id == 0U) pt.surface_id = s->rt.surface_id;
+                if (pt.surface_id == s->rt.surface_id) {
+                    (void)burin_ios_session_inject_touch(s, &pt);
+                } else {
+                    (void)burin_mobile_inject_touch(s->mobile, &pt);
+                    if (s->cb.on_touch) s->cb.on_touch(s->cfg.user_data, &pt);
+                }
+                cmds++;
+                break;
+            }
+            case BURIN_TRACE_EVENT_PINCH: {
+                BurinPinchGesture p = ev.pinch;
+                if (p.surface_id == 0U) p.surface_id = s->rt.surface_id;
+                if (p.surface_id == s->rt.surface_id) {
+                    (void)burin_ios_session_inject_pinch(s, &p);
+                } else {
+                    (void)burin_mobile_inject_pinch(s->mobile, &p);
+                    if (s->cb.on_pinch) s->cb.on_pinch(s->cfg.user_data, &p);
+                }
+                cmds++;
+                break;
+            }
+            case BURIN_TRACE_EVENT_PAN: {
+                BurinPanGesture p = ev.pan;
+                if (p.surface_id == 0U) p.surface_id = s->rt.surface_id;
+                if (p.surface_id == s->rt.surface_id) {
+                    (void)burin_ios_session_inject_pan(s, &p);
+                } else {
+                    (void)burin_mobile_inject_pan(s->mobile, &p);
+                    if (s->cb.on_pan) s->cb.on_pan(s->cfg.user_data, &p);
+                }
+                cmds++;
+                break;
+            }
+            case BURIN_TRACE_EVENT_IME_PREEDIT:
+                burin_ios_session_set_ime_preedit(s, ev.ime_bytes, ev.ime_len, ev.ime_cursor_offset);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_IME_COMMIT:
+                (void)burin_mobile_commit_ime(s->mobile, ev.ime_bytes, ev.ime_len);
+                if (s->cb.on_ime_commit) {
+                    s->cb.on_ime_commit(s->cfg.user_data, ev.ime_bytes, ev.ime_len);
+                }
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_LIFECYCLE:
+                burin_ios_session_set_lifecycle(s, ev.lifecycle_state);
+                cmds++;
+                break;
+            case BURIN_TRACE_EVENT_TICK:
+                (void)burin_ios_session_step_frame(s, ev.dt_ns);
+                cmds++;
+                ticks++;
+                break;
+            case BURIN_TRACE_EVENT_INVOKE:
+                if (s->action_surface) {
+                    if (ev.invoke_action == 0U || ev.invoke_action == 2U) {
+                        if (burin_action_surface_invoke_by_id(s->action_surface, ev.invoke_node_id, 2U) == 1) {
+                            cmds++;
+                        }
+                    } else if (ev.invoke_action == 1U) {
+                        if (ev.invoke_node_id != 0U) {
+                            if (burin_action_surface_focus_by_id(s->action_surface, ev.invoke_node_id) == 1) {
+                                cmds++;
+                            }
+                        } else if (burin_action_surface_navigate(
+                                       s->action_surface, ev.invoke_value_i32 >= 0 ? 1 : -1) != 0U) {
+                            cmds++;
+                        }
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    if (out_commands_applied) *out_commands_applied = cmds;
+    if (out_frames_ticked) *out_frames_ticked = ticks;
+    if (out_state_hash) *out_state_hash = burin_mobile_state_hash(s->mobile);
+    return 0;
 }
 
 int burin_ios_a11y_format_identifier(uint32_t action_id, char *out_buf, size_t out_cap) {
