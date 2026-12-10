@@ -448,6 +448,48 @@ pub fn build(b: *std.Build) void {
     wasm_step.dependOn(&install_web_mjs.step);
     wasm_step.dependOn(&install_web_dmts.step);
 
+    const wasm_preview = b.addExecutable(.{
+        .name = "burin-preview",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/wasm_preview_api.zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        }),
+    });
+    wasm_preview.entry = .disabled;
+    wasm_preview.rdynamic = true;
+    const install_wasm_preview = b.addInstallArtifact(wasm_preview, .{});
+    const wasm_preview_step = b.step(
+        "wasm-preview",
+        "Build freestanding wasm32 preview module (zig-out/bin/burin-preview.wasm)",
+    );
+    wasm_preview_step.dependOn(&install_wasm_preview.step);
+
+    const html_preview_gen = b.addExecutable(.{
+        .name = "burin-html-preview-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/html_preview_gen.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseFast,
+        }),
+    });
+    const run_html_preview_gen = b.addRunArtifact(html_preview_gen);
+    run_html_preview_gen.addArg("--wasm");
+    run_html_preview_gen.addArtifactArg(wasm_preview);
+    run_html_preview_gen.addArg("--out");
+    const generated_preview_html = run_html_preview_gen.addOutputFileArg("burin-preview.html");
+    const install_html_preview = b.addInstallFileWithDir(
+        generated_preview_html,
+        .{ .custom = "web" },
+        "burin-preview.html",
+    );
+    const html_preview_step = b.step(
+        "html-preview",
+        "Build self-contained single-file interactive HTML/WASM preview (zig-out/web/burin-preview.html)",
+    );
+    html_preview_step.dependOn(&install_html_preview.step);
+
     const run_step = b.step("run", "Run the headless Burin demo");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
@@ -1082,6 +1124,9 @@ pub fn build(b: *std.Build) void {
         "src/wasm_etch_dom.zig",
         "src/wasm_island.zig",
         "src/wasm_showcase.zig",
+        "src/web_preview.zig",
+        "src/wasm_preview_api.zig",
+        "scripts/html_preview_gen.zig",
     });
 
     // Live file-to-test map and real-invariant boundary audit (pure Zig, zero external deps).
@@ -1181,6 +1226,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&run_mod_tests.step);
     audit_step.dependOn(&run_exe_tests.step);
     audit_step.dependOn(&run_wasm_tests.step);
+    audit_step.dependOn(&install_html_preview.step);
     audit_step.dependOn(&run_blueprint_tests.step);
     audit_step.dependOn(&win32_host_check.step);
     audit_step.dependOn(&linux_host_check.step);

@@ -866,11 +866,305 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
                 });
             }
         }
+
+        pub const LayoutScope = struct {
+            builder: *Self,
+
+            pub fn slot(scope: LayoutScope, item_w: f32, item_h: f32) [4]f32 {
+                return scope.builder.nextSlot(item_w, item_h);
+            }
+
+            pub fn space(scope: LayoutScope, size: f32) void {
+                scope.builder.spacer(size);
+            }
+
+            pub fn end(scope: LayoutScope) void {
+                scope.builder.endStack();
+            }
+        };
+
+        pub fn setTheme(self: *Self, tokens: *const theme.ThemeTokens) void {
+            self.tokens = tokens;
+        }
+
+        pub fn withTheme(self: *Self, tokens: *const theme.ThemeTokens) *const theme.ThemeTokens {
+            const prev = self.tokens;
+            self.tokens = tokens;
+            return prev;
+        }
+
+        pub fn vstack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) LayoutScope {
+            self.beginVStack(x, y, w, h, padding, gap);
+            return .{ .builder = self };
+        }
+
+        pub fn hstack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) LayoutScope {
+            self.beginHStack(x, y, w, h, padding, gap);
+            return .{ .builder = self };
+        }
+
+        pub fn nextCard(self: *Self, h: f32, radius: f32, glass: bool) ![4]f32 {
+            const r = self.nextSlot(0.0, h);
+            try self.card(r[0], r[1], r[2], r[3], radius, glass);
+            return r;
+        }
+
+        pub fn nextText(self: *Self, h: f32, text: []const u8, px_height: u16, color: theme.Color) ![4]f32 {
+            const r = self.nextSlot(0.0, h);
+            try self.textBox(r[0], r[1], r[2], r[3], text, px_height, color, .ellipsis, 0.0);
+            return r;
+        }
+
+        pub fn stateButton(self: *Self, x: f32, y: f32, w: f32, h: f32, id: u32, label: []const u8, active: bool, hovered: bool) !void {
+            const fill = if (active)
+                self.tokens.accent
+            else if (hovered)
+                self.tokens.surface_elevated
+            else
+                self.tokens.surface;
+            const border = if (active) self.tokens.accent else self.tokens.border;
+            const text_col = if (active) self.tokens.knob else self.tokens.text_primary;
+            try self.button(x, y, w, h, label, 13, fill, border, text_col, 8.0, id);
+        }
+
+        pub fn nextButton(self: *Self, w: f32, h: f32, id: u32, label: []const u8, active: bool, hovered: bool) ![4]f32 {
+            const r = self.nextSlot(w, h);
+            try self.stateButton(r[0], r[1], r[2], r[3], id, label, active, hovered);
+            return r;
+        }
+
+        pub fn nextProgressBar(self: *Self, h: f32, ratio: f32, c0: theme.Color, c1: theme.Color) ![4]f32 {
+            const r = self.nextSlot(0.0, h);
+            try self.progressBar(r[0], r[1], r[2], r[3], ratio, c0, c1);
+            return r;
+        }
+
+        pub fn listRow(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            id: u32,
+            title: []const u8,
+            subtitle: []const u8,
+            trailing: []const u8,
+            active: bool,
+            hovered: bool,
+        ) !void {
+            if (id != 0) self.registerCursor(x, y, w, h, .pointer);
+            const fill = if (active)
+                theme.Color{ self.tokens.accent[0], self.tokens.accent[1], self.tokens.accent[2], 0.16 }
+            else if (hovered)
+                self.tokens.surface_elevated
+            else
+                self.tokens.surface;
+            const border = if (active) self.tokens.accent else self.tokens.border;
+            try self.push(.{
+                .rect = .{ x, y, w, h },
+                .radii = .{ 10, 10, 10, 10 },
+                .fill_rgba = fill,
+                .border_rgba = border,
+                .border_width = if (active) 1.6 else 1.0,
+                .node_id = id,
+            });
+
+            const pad_x: f32 = 12.0;
+            const trailing_w: f32 = if (trailing.len > 0) @min(w * 0.35, atlas_mod.GlyphAtlas.measureWidth(trailing, 12) + 22.0) else 0.0;
+            const text_w = @max(16.0, w - pad_x * 2.0 - if (trailing_w > 0.0) trailing_w + 8.0 else 0.0);
+
+            if (subtitle.len > 0) {
+                const title_y = y + @max(6.0, (h - 32.0) * 0.5);
+                try self.textBox(x + pad_x, title_y, text_w, 16.0, title, 14, self.tokens.text_primary, .ellipsis, 0.0);
+                try self.textBox(x + pad_x, title_y + 18.0, text_w, 14.0, subtitle, 12, self.tokens.text_muted, .ellipsis, 0.0);
+            } else {
+                const title_y = y + @max(4.0, (h - 16.0) * 0.5);
+                try self.textBox(x + pad_x, title_y, text_w, 16.0, title, 14, self.tokens.text_primary, .ellipsis, 0.0);
+            }
+
+            if (trailing.len > 0) {
+                const tx = x + w - pad_x - trailing_w;
+                const ty = y + @max(4.0, (h - 22.0) * 0.5);
+                try self.push(.{
+                    .rect = .{ tx, ty, trailing_w, 22.0 },
+                    .radii = .{ 11, 11, 11, 11 },
+                    .fill_rgba = self.tokens.surface_elevated,
+                    .border_rgba = self.tokens.border,
+                    .border_width = 1.0,
+                });
+                try self.textBox(tx + 8.0, ty + 5.0, @max(8.0, trailing_w - 16.0), 12.0, trailing, 11, self.tokens.text_muted, .ellipsis, 0.5);
+            }
+        }
+
+        pub fn nextListRow(
+            self: *Self,
+            h: f32,
+            id: u32,
+            title: []const u8,
+            subtitle: []const u8,
+            trailing: []const u8,
+            active: bool,
+            hovered: bool,
+        ) ![4]f32 {
+            const r = self.nextSlot(0.0, h);
+            try self.listRow(r[0], r[1], r[2], r[3], id, title, subtitle, trailing, active, hovered);
+            return r;
+        }
+
+        pub fn tabBar(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            base_id: u32,
+            labels: []const []const u8,
+            active_index: usize,
+            hovered_id: ?u32,
+        ) !void {
+            try self.push(.{
+                .rect = .{ x, y, w, h },
+                .radii = .{ 12, 12, 12, 12 },
+                .fill_rgba = self.tokens.surface_elevated,
+                .border_rgba = self.tokens.border,
+                .border_width = 1.0,
+            });
+            if (labels.len == 0) return;
+
+            const pad: f32 = 4.0;
+            const gap: f32 = 4.0;
+            const inner_w = @max(1.0, w - pad * 2.0);
+            const count_f: f32 = @floatFromInt(labels.len);
+            const total_gap = gap * @as(f32, @floatFromInt(labels.len - 1));
+            const tab_w = @max(16.0, (inner_w - total_gap) / count_f);
+            const tab_h = @max(16.0, h - pad * 2.0);
+
+            for (labels, 0..) |label, idx| {
+                const tx = x + pad + @as(f32, @floatFromInt(idx)) * (tab_w + gap);
+                const ty = y + pad;
+                const tid: u32 = base_id + @as(u32, @intCast(idx));
+                const is_active = idx == active_index;
+                const is_hovered = hovered_id != null and hovered_id.? == tid;
+                self.registerCursor(tx, ty, tab_w, tab_h, .pointer);
+                try self.push(.{
+                    .rect = .{ tx, ty, tab_w, tab_h },
+                    .radii = .{ 8, 8, 8, 8 },
+                    .fill_rgba = if (is_active)
+                        self.tokens.accent
+                    else if (is_hovered)
+                        self.tokens.surface
+                    else
+                        .{ 0, 0, 0, 0 },
+                    .node_id = tid,
+                });
+                const text_col = if (is_active) self.tokens.knob else self.tokens.text_primary;
+                try self.textBox(tx + 6.0, ty + @max(2.0, (tab_h - 14.0) * 0.5), @max(8.0, tab_w - 12.0), 14.0, label, 12, text_col, .ellipsis, 0.5);
+            }
+        }
+
+        pub fn nextTabBar(
+            self: *Self,
+            h: f32,
+            base_id: u32,
+            labels: []const []const u8,
+            active_index: usize,
+            hovered_id: ?u32,
+        ) ![4]f32 {
+            const r = self.nextSlot(0.0, h);
+            try self.tabBar(r[0], r[1], r[2], r[3], base_id, labels, active_index, hovered_id);
+            return r;
+        }
     };
 }
 
 pub const DrawBuilder = DrawBuilderFor(*atlas_mod.GlyphAtlas);
 pub const HeadlessDrawBuilder = DrawBuilderFor(atlas_mod.MetricGlyphAtlas);
+
+pub const VStack = struct {
+    pub fn begin(ui: anytype, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) @TypeOf(ui.*).LayoutScope {
+        return ui.vstack(x, y, w, h, padding, gap);
+    }
+};
+
+pub const HStack = struct {
+    pub fn begin(ui: anytype, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) @TypeOf(ui.*).LayoutScope {
+        return ui.hstack(x, y, w, h, padding, gap);
+    }
+};
+
+pub const Card = struct {
+    pub fn draw(ui: anytype, x: f32, y: f32, w: f32, h: f32, radius: f32, glass: bool) !void {
+        return ui.card(x, y, w, h, radius, glass);
+    }
+    pub fn auto(ui: anytype, h: f32, radius: f32, glass: bool) ![4]f32 {
+        return ui.nextCard(h, radius, glass);
+    }
+};
+
+pub const ListRow = struct {
+    pub fn draw(
+        ui: anytype,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        id: u32,
+        title: []const u8,
+        subtitle: []const u8,
+        trailing: []const u8,
+        active: bool,
+        hovered: bool,
+    ) !void {
+        return ui.listRow(x, y, w, h, id, title, subtitle, trailing, active, hovered);
+    }
+    pub fn auto(
+        ui: anytype,
+        h: f32,
+        id: u32,
+        title: []const u8,
+        subtitle: []const u8,
+        trailing: []const u8,
+        active: bool,
+        hovered: bool,
+    ) ![4]f32 {
+        return ui.nextListRow(h, id, title, subtitle, trailing, active, hovered);
+    }
+};
+
+pub const TabBar = struct {
+    pub fn draw(
+        ui: anytype,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        base_id: u32,
+        labels: []const []const u8,
+        active_index: usize,
+        hovered_id: ?u32,
+    ) !void {
+        return ui.tabBar(x, y, w, h, base_id, labels, active_index, hovered_id);
+    }
+    pub fn auto(
+        ui: anytype,
+        h: f32,
+        base_id: u32,
+        labels: []const []const u8,
+        active_index: usize,
+        hovered_id: ?u32,
+    ) ![4]f32 {
+        return ui.nextTabBar(h, base_id, labels, active_index, hovered_id);
+    }
+};
+
+pub const ProgressBar = struct {
+    pub fn draw(ui: anytype, x: f32, y: f32, w: f32, h: f32, ratio: f32, c0: theme.Color, c1: theme.Color) !void {
+        return ui.progressBar(x, y, w, h, ratio, c0, c1);
+    }
+    pub fn auto(ui: anytype, h: f32, ratio: f32, c0: theme.Color, c1: theme.Color) ![4]f32 {
+        return ui.nextProgressBar(h, ratio, c0, c1);
+    }
+};
 
 /// Exact compile-time byte footprint of `HeadlessDrawBuilder`.
 pub const HEADLESS_DRAW_BUILDER_BYTES: usize = @sizeOf(HeadlessDrawBuilder);
@@ -1108,4 +1402,32 @@ test "kit HeadlessDrawBuilder matches DrawBuilder geometry and preserves DrawBui
     for (zero_ui.slice()) |inst| {
         for (inst.rect) |v| try std.testing.expect(std.math.isFinite(v));
     }
+}
+
+test "kit ergonomic VStack, HStack, Card, ListRow, TabBar, ProgressBar, and setTheme" {
+    var inst_buf: [256]instance.Instance = undefined;
+    var ui = HeadlessDrawBuilder.initHeadless(&inst_buf, theme.preset(.parchment));
+
+    const col = VStack.begin(&ui, 16, 16, 360, 400, 12, 8);
+    const tabs_rect = try TabBar.auto(&ui, 36, 100, &.{ "Triage", "Timer", "Themes" }, 1, 102);
+    try std.testing.expectEqual(@as(f32, 28), tabs_rect[0]);
+    try std.testing.expectEqual(@as(f32, 28), tabs_rect[1]);
+
+    const row = HStack.begin(&ui, 0, 0, 0, 0, 0, 0);
+    row.end();
+
+    const card_rect = try Card.auto(&ui, 64, 12, false);
+    try std.testing.expectEqual(@as(f32, 64), card_rect[3]);
+
+    const r_rect = try ListRow.auto(&ui, 52, 200, "Approve PR #74", "Ready for merge", "P1", true, false);
+    try std.testing.expectEqual(@as(f32, 52), r_rect[3]);
+
+    const prev_theme = ui.withTheme(theme.preset(.dark));
+    try std.testing.expect(prev_theme == &theme.PARCHMENT);
+    _ = try ProgressBar.auto(&ui, 10, 0.75, ui.tokens.accent, ui.tokens.success);
+    ui.setTheme(prev_theme);
+    col.end();
+
+    try std.testing.expectEqual(@as(?u32, 101), ui.hitTest(tabs_rect[0] + tabs_rect[2] * 0.5, tabs_rect[1] + 18));
+    try std.testing.expectEqual(@as(?u32, 200), ui.hitTest(r_rect[0] + 20, r_rect[1] + 20));
 }

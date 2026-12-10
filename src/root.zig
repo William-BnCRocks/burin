@@ -73,6 +73,7 @@ pub const wasm_bridge = @import("wasm_bridge.zig");
 pub const wasm_etch_dom = @import("wasm_etch_dom.zig");
 pub const wasm_island = @import("wasm_island.zig");
 pub const wasm_showcase = @import("wasm_showcase.zig");
+pub const web_preview = @import("web_preview.zig");
 pub const mobile = @import("mobile.zig");
 pub const text_measure = @import("text_measure.zig");
 pub const sim = @import("sim.zig");
@@ -146,6 +147,7 @@ test {
     _ = wasm_etch_dom;
     _ = wasm_island;
     _ = wasm_showcase;
+    _ = web_preview;
     _ = mobile;
     _ = text_measure;
     _ = sim;

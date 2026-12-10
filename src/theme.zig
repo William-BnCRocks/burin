@@ -62,6 +62,55 @@ pub const LIGHT: ThemeTokens = .{
     .danger = rgba8(0xDC2626FF),
 };
 
+pub const Theme = ThemeTokens;
+
+pub const PARCHMENT: ThemeTokens = .{
+    .bg = rgba8(0xF6F0E4FF),
+    .surface = rgba8(0xFDF9F0FF),
+    .surface_elevated = rgba8(0xECE2CEFF),
+    .border = rgba8(0xD6C8B0FF),
+    .text_primary = rgba8(0x231D15FF),
+    .text_muted = rgba8(0x6D6150FF),
+    .accent = rgba8(0xB45309FF),
+    .control_off = rgba8(0xD4C7B2FF),
+    .knob = rgba8(0xFFFFFFFF),
+    .shadow = rgba8(0x231D1528),
+    .success = rgba8(0x15803DFF),
+    .danger = rgba8(0xB91C1CFF),
+};
+
+pub const Preset = enum(u8) {
+    dark = 0,
+    light = 1,
+    parchment = 2,
+};
+
+pub fn preset(p: Preset) *const ThemeTokens {
+    return switch (p) {
+        .dark => &DARK,
+        .light => &LIGHT,
+        .parchment => &PARCHMENT,
+    };
+}
+
+pub fn withAccent(base: ThemeTokens, accent: Color) ThemeTokens {
+    assertValidColor(accent);
+    var out = base;
+    out.accent = accent;
+    return out;
+}
+
+pub fn withSurface(base: ThemeTokens, bg: Color, surface: Color, surface_elevated: Color) ThemeTokens {
+    assertValidColor(bg);
+    assertValidColor(surface);
+    assertValidColor(surface_elevated);
+    var out = base;
+    out.bg = bg;
+    out.surface = surface;
+    out.surface_elevated = surface_elevated;
+    return out;
+}
+
 pub fn resolve(is_dark: bool) *const ThemeTokens {
     return if (is_dark) &DARK else &LIGHT;
 }
@@ -69,9 +118,20 @@ pub fn resolve(is_dark: bool) *const ThemeTokens {
 test "comptime themes produce valid normalized RGBA" {
     const dark = resolve(true);
     const light = resolve(false);
+    const parchment = preset(.parchment);
     assertValidColor(dark.bg);
     assertValidColor(dark.accent);
     assertValidColor(light.bg);
     assertValidColor(light.accent);
+    assertValidColor(parchment.bg);
+    assertValidColor(parchment.accent);
     try std.testing.expect(dark.bg[0] < light.bg[0]);
+    try std.testing.expect(preset(.dark) == &DARK);
+    try std.testing.expect(preset(.light) == &LIGHT);
+    try std.testing.expect(preset(.parchment) == &PARCHMENT);
+
+    const custom = withAccent(PARCHMENT, rgba8(0x0D9488FF));
+    assertValidColor(custom.accent);
+    try std.testing.expectApproxEqAbs(custom.bg[0], PARCHMENT.bg[0], 0.0001);
+    try std.testing.expect(custom.accent[2] > PARCHMENT.accent[2]);
 }
