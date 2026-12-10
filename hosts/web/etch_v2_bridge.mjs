@@ -113,8 +113,15 @@ function toBigU64(v) {
     return b;
 }
 
+function assertFiniteF32(val, label) {
+    if (typeof val !== "number" || !Number.isFinite(val) || !Number.isFinite(Math.fround(val))) {
+        throw new RangeError(`Invalid ${label}`);
+    }
+}
+
 function assertFiniteNonNegative(val, label) {
-    if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+    assertFiniteF32(val, label);
+    if (val < 0) {
         throw new RangeError(`Invalid ${label}`);
     }
 }
@@ -217,7 +224,10 @@ export function encodeMediaPayload(media, frameBytes) {
     if (!Number.isFinite(dpr) || !Number.isFinite(dprX100) || dprX100 < 50 || dprX100 > 400) {
         throw new RangeError("InvalidDpr");
     }
-    if (dirtyX < 0 || dirtyY < 0 || dirtyW < 0 || dirtyH < 0 || dirtyX + dirtyW > width || dirtyY + dirtyH > height) {
+    if (!Number.isInteger(dirtyX) || !Number.isInteger(dirtyY) || !Number.isInteger(dirtyW) || !Number.isInteger(dirtyH) ||
+        dirtyX < 0 || dirtyY < 0 || dirtyW < 0 || dirtyH < 0 ||
+        dirtyX + dirtyW > width || dirtyY + dirtyH > height)
+    {
         throw new RangeError("InvalidDirtyRect");
     }
     if (pixels.byteLength === 0 || pixels.byteLength > MAX_PAYLOAD_BYTES - MEDIA_HEADER_BYTES) {
@@ -430,13 +440,15 @@ export function encodeTouchBatchPayload(batch) {
         if (!Number.isInteger(phase) || phase < 0 || phase > TouchPhase.CANCELLED) {
             throw new RangeError("InvalidTouchPhase");
         }
-        if (typeof pt.x !== "number" || !Number.isFinite(pt.x) || typeof pt.y !== "number" || !Number.isFinite(pt.y)) {
+        if (typeof pt.x !== "number" || !Number.isFinite(pt.x) || !Number.isFinite(Math.fround(pt.x)) ||
+            typeof pt.y !== "number" || !Number.isFinite(pt.y) || !Number.isFinite(Math.fround(pt.y)))
+        {
             throw new RangeError("NonFiniteTouchCoordinate");
         }
-        if (typeof pressure !== "number" || !Number.isFinite(pressure) || pressure < 0 || pressure > 1) {
+        if (typeof pressure !== "number" || !Number.isFinite(pressure) || !Number.isFinite(Math.fround(pressure)) || pressure < 0 || pressure > 1) {
             throw new RangeError("InvalidTouchPressure");
         }
-        if (typeof radiusPx !== "number" || !Number.isFinite(radiusPx) || radiusPx < 0) {
+        if (typeof radiusPx !== "number" || !Number.isFinite(radiusPx) || !Number.isFinite(Math.fround(radiusPx)) || radiusPx < 0) {
             throw new RangeError("InvalidTouchRadius");
         }
         view.setUint32(base, (pt.touchId ?? i + 1) >>> 0, true);
@@ -510,9 +522,9 @@ export function encodeSemanticActionPayload(action) {
     if (!Number.isInteger(actionKind) || actionKind < 0 || actionKind > SemanticActionKind.TRANSFORM) {
         throw new RangeError("InvalidSemanticAction");
     }
-    if (typeof x !== "number" || !Number.isFinite(x) ||
-        typeof y !== "number" || !Number.isFinite(y) ||
-        typeof value !== "number" || !Number.isFinite(value))
+    if (typeof x !== "number" || !Number.isFinite(x) || !Number.isFinite(Math.fround(x)) ||
+        typeof y !== "number" || !Number.isFinite(y) || !Number.isFinite(Math.fround(y)) ||
+        typeof value !== "number" || !Number.isFinite(value) || !Number.isFinite(Math.fround(value)))
     {
         throw new RangeError("InvalidSemanticAction");
     }
@@ -564,7 +576,14 @@ export class EtchV2MobileBridge {
         if (this.surfaceId === 0) throw new RangeError("surfaceId must be non-zero");
         this.transport = options.transport ?? null;
         this.sandboxTarget = options.sandboxTarget ?? null;
-        this.targetOrigin = options.targetOrigin ?? "*";
+        if (this.sandboxTarget != null) {
+            if (typeof options.targetOrigin !== "string" || options.targetOrigin.length === 0 || options.targetOrigin === "*") {
+                throw new RangeError("targetOrigin must be an explicit non-wildcard origin when sandboxTarget is set");
+            }
+            this.targetOrigin = options.targetOrigin;
+        } else {
+            this.targetOrigin = options.targetOrigin ?? null;
+        }
         this.onFrame = options.onFrame ?? null;
         this.onExpiredFrame = options.onExpiredFrame ?? null;
         this.onError = options.onError ?? null;
@@ -576,6 +595,7 @@ export class EtchV2MobileBridge {
             actionGen: 0n,
         };
         this.latestCaps = null;
+        this.rxMediaIncarnation = 0n;
         this.rxMediaSeq = 0n;
         this.txReliableSeq = 0n;
         this.closed = false;
@@ -592,11 +612,16 @@ export class EtchV2MobileBridge {
 
     attachWebSocket(ws) {
         if (this.closed) throw new Error("BridgeClosed");
+        if (this._detachWs) {
+            this._detachWs();
+            this._detachWs = null;
+        }
         this.transport = ws;
         if ("binaryType" in ws) {
             ws.binaryType = "arraybuffer";
         }
         const onMessage = (event) => {
+            if (this.closed || this.transport !== ws) return;
             const data = event?.data ?? event;
             if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
                 this.ingestWirePacket(data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
@@ -632,7 +657,10 @@ export class EtchV2MobileBridge {
             this.assertInvariants();
             return pkt;
         }
-        if (pkt.seq <= this.rxMediaSeq) {
+        if (pkt.seq === 0n ||
+            pkt.frame.surfaceIncarnation < this.rxMediaIncarnation ||
+            (pkt.frame.surfaceIncarnation === this.rxMediaIncarnation && pkt.seq <= this.rxMediaSeq))
+        {
             this.stats.mediaFramesDroppedStale += 1;
             this.assertInvariants();
             return { dropped: true, reason: "stale_media_seq", seq: pkt.seq };
@@ -648,9 +676,13 @@ export class EtchV2MobileBridge {
             return null;
         }
 
+        this.rxMediaIncarnation = pkt.frame.surfaceIncarnation;
         this.rxMediaSeq = pkt.seq;
         this.latestFrame = { ...pkt.frame };
         this.stats.mediaFramesReceived += 1;
+
+        const exactBytes = new Uint8Array(media.data.byteLength);
+        exactBytes.set(media.data);
 
         const frameEvent = {
             type: "etch:frame",
@@ -666,11 +698,16 @@ export class EtchV2MobileBridge {
             dirtyRect: media.dirtyRect,
             dpr: media.dpr,
             timestampMs: media.timestampMs,
-            buffer: media.data.slice().buffer,
+            buffer: exactBytes.buffer,
         };
 
         if (this.onFrame) this.onFrame(frameEvent);
-        if (this.sandboxTarget && typeof this.sandboxTarget.postMessage === "function") {
+        if (!this.closed &&
+            this.rxMediaIncarnation === pkt.frame.surfaceIncarnation &&
+            this.rxMediaSeq === pkt.seq &&
+            this.sandboxTarget &&
+            typeof this.sandboxTarget.postMessage === "function")
+        {
             const copy = frameEvent.buffer.slice(0);
             this.sandboxTarget.postMessage(
                 { ...frameEvent, buffer: copy },
@@ -685,6 +722,7 @@ export class EtchV2MobileBridge {
     sendDeviceCaps(caps) {
         if (this.closed) throw new Error("BridgeClosed");
         const payload = encodeDeviceCapsPayload(caps);
+        const decodedCaps = decodeDeviceCapsPayload(payload);
         const nextSeq = this.txReliableSeq + 1n;
         const packet = encodeMultiplexPacket({
             track: TrackKind.RELIABLE_INPUT,
@@ -693,10 +731,10 @@ export class EtchV2MobileBridge {
             seq: nextSeq,
             payload,
         });
-        this.txReliableSeq = nextSeq;
-        this.latestCaps = decodeDeviceCapsPayload(payload);
-        this.stats.reliableSent += 1;
         this._sendBinary(packet);
+        this.txReliableSeq = nextSeq;
+        this.latestCaps = decodedCaps;
+        this.stats.reliableSent += 1;
         this.assertInvariants();
         return packet;
     }
@@ -713,9 +751,9 @@ export class EtchV2MobileBridge {
             seq: nextSeq,
             payload,
         });
+        this._sendBinary(packet);
         this.txReliableSeq = nextSeq;
         this.stats.reliableSent += 1;
-        this._sendBinary(packet);
         this.assertInvariants();
         return packet;
     }
@@ -732,9 +770,9 @@ export class EtchV2MobileBridge {
             seq: nextSeq,
             payload,
         });
+        this._sendBinary(packet);
         this.txReliableSeq = nextSeq;
         this.stats.reliableSent += 1;
-        this._sendBinary(packet);
         this.assertInvariants();
         return packet;
     }
@@ -746,9 +784,17 @@ export class EtchV2MobileBridge {
             case "etch:device_caps":
                 return this.sendDeviceCaps(message.caps ?? message);
             case "etch:touch":
-                return this.sendTouchBatch(message.batch ?? message, message.frameIdentity ?? null);
-            case "etch:action":
-                return this.sendSemanticAction(message.action ?? message, message.frameIdentity ?? null);
+                if (!message.frameIdentity) {
+                    throw new RangeError("MissingFrameIdentity");
+                }
+                return this.sendTouchBatch(message.batch ?? message, message.frameIdentity);
+            case "etch:action": {
+                const act = message.action ?? message;
+                if ((((act.flags ?? 0) & SemanticActionFlags.SPATIAL) !== 0) && !message.frameIdentity) {
+                    throw new RangeError("MissingFrameIdentity");
+                }
+                return this.sendSemanticAction(act, message.frameIdentity ?? null);
+            }
             case "etch:expired_frame":
                 if (this.onExpiredFrame) this.onExpiredFrame(message);
                 this.assertInvariants();
@@ -778,11 +824,11 @@ export class EtchV2MobileBridge {
 
     assertInvariants() {
         if (this.surfaceId === 0) throw new Error("InvariantViolation: surfaceId == 0");
-        if (this.rxMediaSeq < 0n || this.txReliableSeq < 0n) {
+        if (this.rxMediaIncarnation < 0n || this.rxMediaSeq < 0n || this.txReliableSeq < 0n) {
             throw new Error("InvariantViolation: negative sequence");
         }
-        if (BigInt(this.stats.mediaFramesReceived) > this.rxMediaSeq) {
-            throw new Error("InvariantViolation: mediaFramesReceived > rxMediaSeq");
+        if (this.stats.mediaFramesReceived > 0 && this.rxMediaSeq === 0n) {
+            throw new Error("InvariantViolation: mediaFramesReceived > 0 with rxMediaSeq == 0");
         }
         if (BigInt(this.stats.reliableSent) !== this.txReliableSeq) {
             throw new Error("InvariantViolation: reliableSent != txReliableSeq");
