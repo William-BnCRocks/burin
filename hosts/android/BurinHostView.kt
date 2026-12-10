@@ -19,8 +19,11 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowInsets
+import android.os.Build
 import android.os.Bundle
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inputmethod.BaseInputConnection
@@ -71,7 +74,16 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var uploadedAtlasGen: Int = 0
     private var surfacePxWidth: Int = 1
     private var surfacePxHeight: Int = 1
+    private data class A11yVirtualBinding(val actionId: Long, val generation: Long)
+
     private var lastA11yGen: Long = 0L
+    private var lastA11yContentHash: Long = 0L
+    private var a11yBindingGen: Long = 0L
+    private var nextA11yVirtualId: Int = 1
+    private val a11yActionToVirtual = HashMap<Long, Int>()
+    private val a11yVirtualToBinding = HashMap<Int, A11yVirtualBinding>()
+    private var a11yFocusedVirtualId: Int = View.NO_ID
+    private var hoveredVirtualId: Int = View.NO_ID
     private val a11yMeta = IntArray(8)
     private val screenLoc = IntArray(2)
     private var a11yProvider: AccessibilityNodeProvider? = null
@@ -156,11 +168,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 nativeSurfaceDetach(prev)
             }
         }
-        if (prev != sessionHandle) {
-            systemFontsLoaded = false
-        }
         nativeHandle = sessionHandle
         ownsNativeSession = takeOwnership
+        if (prev != sessionHandle) {
+            systemFontsLoaded = false
+            resetA11yProjectionState(notify = prev != 0L || sessionHandle != 0L)
+        }
     }
 
     /**
@@ -264,6 +277,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         presentBitmap?.recycle()
         presentBitmap = null
         systemFontsLoaded = false
+        resetA11yProjectionState(notify = false)
         val handle = nativeHandle
         if (handle != 0L) {
             nativeHandle = 0L
@@ -310,8 +324,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
         lastFrameNs = frameTimeNanos
         val stepped = nativeStepFrame(handle, dtNs)
         val a11yGen = nativeA11yGetGeneration(handle)
-        if (a11yGen != lastA11yGen) {
+        val a11yHash = nativeA11yGetContentHash(handle)
+        if (a11yGen != lastA11yGen || a11yHash != lastA11yContentHash) {
+            if (a11yGen != lastA11yGen) {
+                retireA11yVirtualBindings(a11yGen)
+            }
             lastA11yGen = a11yGen
+            lastA11yContentHash = a11yHash
             sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         }
         val surface = holder.surface
@@ -536,6 +555,114 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
     }
 
+    private fun resetA11yProjectionState(notify: Boolean) {
+        a11yActionToVirtual.clear()
+        a11yVirtualToBinding.clear()
+        lastA11yGen = 0L
+        lastA11yContentHash = 0L
+        a11yBindingGen = 0L
+        a11yFocusedVirtualId = View.NO_ID
+        hoveredVirtualId = View.NO_ID
+        if (notify) {
+            sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        }
+    }
+
+    private fun retireA11yVirtualBindings(newGen: Long) {
+        a11yActionToVirtual.clear()
+        a11yVirtualToBinding.clear()
+        a11yBindingGen = newGen
+        a11yFocusedVirtualId = View.NO_ID
+        hoveredVirtualId = View.NO_ID
+    }
+
+    private fun syncA11yVirtualBindings(handle: Long): Long {
+        val gen = nativeA11yGetGeneration(handle)
+        if (gen != a11yBindingGen) {
+            retireA11yVirtualBindings(gen)
+        }
+        return gen
+    }
+
+    private fun getOrAssignVirtualId(actionId: Long, generation: Long): Int {
+        val existing = a11yActionToVirtual[actionId]
+        if (existing != null) return existing
+        var candidate = nextA11yVirtualId
+        while (candidate == View.NO_ID || a11yVirtualToBinding.containsKey(candidate)) {
+            candidate = if (candidate == Int.MAX_VALUE) 1 else candidate + 1
+        }
+        nextA11yVirtualId = if (candidate == Int.MAX_VALUE) 1 else candidate + 1
+        a11yActionToVirtual[actionId] = candidate
+        a11yVirtualToBinding[candidate] = A11yVirtualBinding(actionId, generation)
+        return candidate
+    }
+
+    private fun sendVirtualAccessibilityEvent(virtualViewId: Int, eventType: Int) {
+        if (virtualViewId == View.NO_ID || eventType == 0) return
+        @Suppress("DEPRECATION")
+        val ev = AccessibilityEvent.obtain(eventType)
+        ev.packageName = context.packageName
+        ev.className = "android.widget.Button"
+        ev.setSource(this@BurinHostView, virtualViewId)
+        parent?.requestSendAccessibilityEvent(this@BurinHostView, ev)
+    }
+
+    private fun hitTestVirtualView(xPx: Int, yPx: Int): Int {
+        val handle = nativeHandle
+        if (handle == 0L) return View.NO_ID
+        val viewW = width.coerceAtLeast(1)
+        val viewH = height.coerceAtLeast(1)
+        val gen = syncA11yVirtualBindings(handle)
+        val count = nativeA11yGetCount(handle)
+        for (i in 0 until count) {
+            if (nativeA11yGetItemMeta(handle, i, viewW, viewH, a11yMeta) != 1) continue
+            val l = a11yMeta[4]
+            val t = a11yMeta[5]
+            val r = a11yMeta[6]
+            val b = a11yMeta[7]
+            if (xPx in l until r && yPx in t until b) {
+                val actionId = a11yMeta[0].toLong() and 0xFFFF_FFFFL
+                return getOrAssignVirtualId(actionId, gen)
+            }
+        }
+        return View.NO_ID
+    }
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        if (am == null || !am.isEnabled || !am.isTouchExplorationEnabled) {
+            return super.dispatchHoverEvent(event)
+        }
+        return when (event.action) {
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE -> {
+                val hitId = hitTestVirtualView(event.x.toInt(), event.y.toInt())
+                if (hitId != hoveredVirtualId) {
+                    val prevId = hoveredVirtualId
+                    hoveredVirtualId = hitId
+                    if (prevId != View.NO_ID) {
+                        sendVirtualAccessibilityEvent(prevId, AccessibilityEvent.TYPE_VIEW_HOVER_EXIT)
+                    }
+                    if (hitId != View.NO_ID) {
+                        sendVirtualAccessibilityEvent(hitId, AccessibilityEvent.TYPE_VIEW_HOVER_ENTER)
+                    }
+                }
+                hitId != View.NO_ID || super.dispatchHoverEvent(event)
+            }
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                val prevId = hoveredVirtualId
+                if (prevId != View.NO_ID) {
+                    hoveredVirtualId = View.NO_ID
+                    sendVirtualAccessibilityEvent(prevId, AccessibilityEvent.TYPE_VIEW_HOVER_EXIT)
+                    true
+                } else {
+                    super.dispatchHoverEvent(event)
+                }
+            }
+            else -> super.dispatchHoverEvent(event)
+        }
+    }
+
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider {
         val existing = a11yProvider
         if (existing != null) return existing
@@ -549,20 +676,26 @@ class BurinHostView(context: Context) : SurfaceView(context),
                     val hostInfo = AccessibilityNodeInfo.obtain(this@BurinHostView)
                     onInitializeAccessibilityNodeInfo(hostInfo)
                     if (handle != 0L) {
+                        val gen = syncA11yVirtualBindings(handle)
                         val count = nativeA11yGetCount(handle)
                         for (i in 0 until count) {
                             if (nativeA11yGetItemMeta(handle, i, viewW, viewH, a11yMeta) == 1) {
-                                hostInfo.addChild(this@BurinHostView, a11yMeta[0])
+                                val actionId = a11yMeta[0].toLong() and 0xFFFF_FFFFL
+                                val childVid = getOrAssignVirtualId(actionId, gen)
+                                hostInfo.addChild(this@BurinHostView, childVid)
                             }
                         }
                     }
                     return hostInfo
                 }
                 if (handle == 0L) return null
+                syncA11yVirtualBindings(handle)
+                val binding = a11yVirtualToBinding[virtualViewId] ?: return null
                 val count = nativeA11yGetCount(handle)
                 for (i in 0 until count) {
                     if (nativeA11yGetItemMeta(handle, i, viewW, viewH, a11yMeta) != 1) continue
-                    if (a11yMeta[0] != virtualViewId) continue
+                    val actionId = a11yMeta[0].toLong() and 0xFFFF_FFFFL
+                    if (actionId != binding.actionId) continue
                     @Suppress("DEPRECATION")
                     val info = AccessibilityNodeInfo.obtain(this@BurinHostView, virtualViewId)
                     info.packageName = context.packageName
@@ -582,10 +715,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
                     val enabled = a11yMeta[1] != 0
                     val focused = a11yMeta[2] != 0
                     val checked = a11yMeta[3] != 0
+                    val isA11yFocused = (a11yFocusedVirtualId == virtualViewId)
                     info.isEnabled = enabled
                     info.isClickable = enabled
                     info.isFocusable = enabled
                     info.isFocused = focused
+                    info.isAccessibilityFocused = isA11yFocused
                     info.isCheckable = checked
                     info.isChecked = checked
                     info.isVisibleToUser = true
@@ -604,10 +739,41 @@ class BurinHostView(context: Context) : SurfaceView(context),
                         info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS)
                         info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_FOCUS)
                     }
-                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
+                    if (isA11yFocused) {
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS)
+                    } else {
+                        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
+                    }
                     return info
                 }
                 return null
+            }
+
+            override fun findFocus(focus: Int): AccessibilityNodeInfo? {
+                val handle = nativeHandle
+                if (handle == 0L) return null
+                val gen = syncA11yVirtualBindings(handle)
+                return when (focus) {
+                    AccessibilityNodeInfo.FOCUS_ACCESSIBILITY -> {
+                        if (a11yFocusedVirtualId == View.NO_ID) null
+                        else createAccessibilityNodeInfo(a11yFocusedVirtualId)
+                    }
+                    AccessibilityNodeInfo.FOCUS_INPUT -> {
+                        val viewW = width.coerceAtLeast(1)
+                        val viewH = height.coerceAtLeast(1)
+                        val count = nativeA11yGetCount(handle)
+                        for (i in 0 until count) {
+                            if (nativeA11yGetItemMeta(handle, i, viewW, viewH, a11yMeta) != 1) continue
+                            if (a11yMeta[2] != 0) {
+                                val actionId = a11yMeta[0].toLong() and 0xFFFF_FFFFL
+                                val vid = getOrAssignVirtualId(actionId, gen)
+                                return createAccessibilityNodeInfo(vid)
+                            }
+                        }
+                        null
+                    }
+                    else -> null
+                }
             }
 
             override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean {
@@ -616,7 +782,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 }
                 val handle = nativeHandle
                 if (handle == 0L) return false
-                val gen = nativeA11yGetGeneration(handle)
+                val binding = a11yVirtualToBinding[virtualViewId] ?: return false
                 val textBytes: ByteArray? = if (action == AccessibilityNodeInfo.ACTION_SET_TEXT) {
                     arguments?.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE)
                         ?.toString()
@@ -624,21 +790,43 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 } else {
                     null
                 }
-                val handled = nativeA11yPerformAction(handle, virtualViewId, action, gen, textBytes) == 1
+                val handled = nativeA11yPerformAction(
+                    handle,
+                    binding.actionId,
+                    action,
+                    binding.generation,
+                    textBytes
+                ) == 1
                 if (handled) {
-                    val eventType = when (action) {
-                        AccessibilityNodeInfo.ACTION_CLICK -> AccessibilityEvent.TYPE_VIEW_CLICKED
-                        AccessibilityNodeInfo.ACTION_FOCUS -> AccessibilityEvent.TYPE_VIEW_FOCUSED
-                        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
-                        else -> 0
-                    }
-                    if (eventType != 0) {
-                        @Suppress("DEPRECATION")
-                        val ev = AccessibilityEvent.obtain(eventType)
-                        ev.packageName = context.packageName
-                        ev.className = "android.widget.Button"
-                        ev.setSource(this@BurinHostView, virtualViewId)
-                        parent?.requestSendAccessibilityEvent(this@BurinHostView, ev)
+                    when (action) {
+                        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> {
+                            a11yFocusedVirtualId = virtualViewId
+                            sendVirtualAccessibilityEvent(
+                                virtualViewId,
+                                AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
+                            )
+                        }
+                        AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> {
+                            if (a11yFocusedVirtualId == virtualViewId) {
+                                a11yFocusedVirtualId = View.NO_ID
+                            }
+                            sendVirtualAccessibilityEvent(
+                                virtualViewId,
+                                AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED
+                            )
+                        }
+                        AccessibilityNodeInfo.ACTION_CLICK -> {
+                            sendVirtualAccessibilityEvent(
+                                virtualViewId,
+                                AccessibilityEvent.TYPE_VIEW_CLICKED
+                            )
+                        }
+                        AccessibilityNodeInfo.ACTION_FOCUS -> {
+                            sendVirtualAccessibilityEvent(
+                                virtualViewId,
+                                AccessibilityEvent.TYPE_VIEW_FOCUSED
+                            )
+                        }
                     }
                 }
                 return handled
@@ -709,6 +897,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     external fun nativeLoadSystemFonts(handle: Long): Int
     external fun nativeLoadTtf(handle: Long, weight: Int, ttfBytes: ByteArray): Int
     external fun nativeA11yGetGeneration(handle: Long): Long
+    external fun nativeA11yGetContentHash(handle: Long): Long
     external fun nativeA11yGetCount(handle: Long): Int
     external fun nativeA11yGetItemMeta(
         handle: Long,
@@ -721,7 +910,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     external fun nativeA11yGetItemIdString(handle: Long, index: Int): String?
     external fun nativeA11yPerformAction(
         handle: Long,
-        actionId: Int,
+        actionId: Long,
         androidAction: Int,
         expectedGeneration: Long,
         textUtf8: ByteArray?
@@ -737,17 +926,78 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
         /**
          * Binds a Tier 1 native Android View to Burin's stable `burin.node.<actionId>`
-         * accessibility identifier for TalkBack and UIAutomator parity.
+         * accessibility identifier for TalkBack and UIAutomator parity while chaining to
+         * any existing `View.AccessibilityDelegate` instead of overwriting it.
          */
-        fun bindTier1ViewNodeId(view: View, actionId: Int) {
-            if (actionId <= 0) return
+        fun bindTier1ViewNodeId(
+            view: View,
+            actionId: Long,
+            existingDelegate: View.AccessibilityDelegate? = null
+        ) {
+            if (actionId <= 0L || actionId > 0xFFFF_FFFFL) return
             val nodeId = "burin.node.$actionId"
+            val priorDelegate = existingDelegate
+                ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) view.accessibilityDelegate else null
             view.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun sendAccessibilityEvent(host: View, eventType: Int) {
+                    if (priorDelegate != null) priorDelegate.sendAccessibilityEvent(host, eventType)
+                    else super.sendAccessibilityEvent(host, eventType)
+                }
+
+                override fun sendAccessibilityEventUnchecked(host: View, event: AccessibilityEvent) {
+                    if (priorDelegate != null) priorDelegate.sendAccessibilityEventUnchecked(host, event)
+                    else super.sendAccessibilityEventUnchecked(host, event)
+                }
+
+                override fun dispatchPopulateAccessibilityEvent(host: View, event: AccessibilityEvent): Boolean {
+                    return if (priorDelegate != null) priorDelegate.dispatchPopulateAccessibilityEvent(host, event)
+                    else super.dispatchPopulateAccessibilityEvent(host, event)
+                }
+
+                override fun onPopulateAccessibilityEvent(host: View, event: AccessibilityEvent) {
+                    if (priorDelegate != null) priorDelegate.onPopulateAccessibilityEvent(host, event)
+                    else super.onPopulateAccessibilityEvent(host, event)
+                }
+
+                override fun onInitializeAccessibilityEvent(host: View, event: AccessibilityEvent) {
+                    if (priorDelegate != null) priorDelegate.onInitializeAccessibilityEvent(host, event)
+                    else super.onInitializeAccessibilityEvent(host, event)
+                }
+
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
-                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    if (priorDelegate != null) priorDelegate.onInitializeAccessibilityNodeInfo(host, info)
+                    else super.onInitializeAccessibilityNodeInfo(host, info)
                     info.viewIdResourceName = nodeId
                 }
+
+                override fun onRequestSendAccessibilityEvent(
+                    host: ViewGroup,
+                    child: View,
+                    event: AccessibilityEvent
+                ): Boolean {
+                    return if (priorDelegate != null) priorDelegate.onRequestSendAccessibilityEvent(host, child, event)
+                    else super.onRequestSendAccessibilityEvent(host, child, event)
+                }
+
+                override fun performAccessibilityAction(host: View, action: Int, args: Bundle?): Boolean {
+                    return if (priorDelegate != null) priorDelegate.performAccessibilityAction(host, action, args)
+                    else super.performAccessibilityAction(host, action, args)
+                }
+
+                override fun getAccessibilityNodeProvider(host: View): AccessibilityNodeProvider? {
+                    return if (priorDelegate != null) priorDelegate.getAccessibilityNodeProvider(host)
+                    else super.getAccessibilityNodeProvider(host)
+                }
             }
+        }
+
+        fun bindTier1ViewNodeId(
+            view: View,
+            actionId: Int,
+            existingDelegate: View.AccessibilityDelegate? = null
+        ) {
+            if (actionId == 0) return
+            bindTier1ViewNodeId(view, actionId.toLong() and 0xFFFF_FFFFL, existingDelegate)
         }
     }
 }
