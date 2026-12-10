@@ -1093,12 +1093,58 @@ int burin_ios_a11y_project_rect(
     return 0;
 }
 
+static uint64_t burin_ios_fnv1a_bytes(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 uint32_t burin_ios_a11y_trait_flags(const BurinActionItem *item) {
     if (!item) return 0U;
     uint32_t flags = BURIN_IOS_A11Y_TRAIT_BUTTON;
     if (item->checked) flags |= BURIN_IOS_A11Y_TRAIT_SELECTED;
     if (!item->enabled) flags |= BURIN_IOS_A11Y_TRAIT_NOT_ENABLED;
     return flags;
+}
+
+uint64_t burin_ios_a11y_content_hash(const BurinIOSSession *s) {
+    if (!s || !s->initialized || !s->action_surface) return 0ULL;
+    uint64_t h = 14695981039346656037ULL;
+    uint64_t gen = burin_action_surface_generation(s->action_surface);
+    uint32_t lw = s->rt.width;
+    uint32_t lh = s->rt.height;
+    size_t count = burin_action_surface_count(s->action_surface);
+    uint64_t count_u64 = (uint64_t)count;
+    h = burin_ios_fnv1a_bytes(h, &gen, sizeof(gen));
+    h = burin_ios_fnv1a_bytes(h, &lw, sizeof(lw));
+    h = burin_ios_fnv1a_bytes(h, &lh, sizeof(lh));
+    h = burin_ios_fnv1a_bytes(h, &count_u64, sizeof(count_u64));
+    for (size_t i = 0; i < count; ++i) {
+        BurinActionItem item;
+        if (burin_action_surface_get_item(s->action_surface, i, &item) != 1) continue;
+        uint32_t x_bits = 0U, y_bits = 0U, w_bits = 0U, h_bits = 0U;
+        memcpy(&x_bits, &item.x, sizeof(x_bits));
+        memcpy(&y_bits, &item.y, sizeof(y_bits));
+        memcpy(&w_bits, &item.width, sizeof(w_bits));
+        memcpy(&h_bits, &item.height, sizeof(h_bits));
+        h = burin_ios_fnv1a_bytes(h, &item.action_id, sizeof(item.action_id));
+        h = burin_ios_fnv1a_bytes(h, &item.enabled, sizeof(item.enabled));
+        h = burin_ios_fnv1a_bytes(h, &item.checked, sizeof(item.checked));
+        h = burin_ios_fnv1a_bytes(h, &x_bits, sizeof(x_bits));
+        h = burin_ios_fnv1a_bytes(h, &y_bits, sizeof(y_bits));
+        h = burin_ios_fnv1a_bytes(h, &w_bits, sizeof(w_bits));
+        h = burin_ios_fnv1a_bytes(h, &h_bits, sizeof(h_bits));
+        size_t llen = (size_t)item.label_len;
+        if (llen > sizeof(item.label_utf8)) llen = sizeof(item.label_utf8);
+        h = burin_ios_fnv1a_bytes(h, &item.label_len, sizeof(item.label_len));
+        if (llen > 0U) {
+            h = burin_ios_fnv1a_bytes(h, item.label_utf8, llen);
+        }
+    }
+    return h;
 }
 
 int burin_ios_a11y_activate(
@@ -1408,8 +1454,12 @@ typedef struct {
     float _lastFailedScale;
     NSArray<UIAccessibilityElement *> *_a11yElements;
     uint64_t _a11yCacheGen;
+    uint64_t _a11yCacheContentHash;
     CGSize _a11yCacheBounds;
+    uint32_t _a11yCacheLogicalW;
+    uint32_t _a11yCacheLogicalH;
     uint64_t _lastA11yNotifiedGen;
+    uint64_t _lastA11yNotifiedContentHash;
 }
 @property (nonatomic, assign) BOOL preferGpuInstanced;
 @property (nonatomic, assign) CFTimeInterval lastFrameTime;
@@ -1488,8 +1538,12 @@ typedef struct {
     _lastFailedScale = 0.0f;
     _a11yElements = nil;
     _a11yCacheGen = 0ULL;
+    _a11yCacheContentHash = 0ULL;
     _a11yCacheBounds = CGSizeZero;
+    _a11yCacheLogicalW = 0U;
+    _a11yCacheLogicalH = 0U;
     _lastA11yNotifiedGen = 0ULL;
+    _lastA11yNotifiedContentHash = 0ULL;
 }
 
 - (nullable BurinIOSSession *)session {
@@ -2091,12 +2145,17 @@ typedef struct {
     if (burin_ios_session_step_frame(s, (uint64_t)(dt * 1e9)) < 0) return;
 
     BurinActionSurfaceHandle *a11ySurf = burin_ios_session_action_surface(s);
-    if (a11ySurf && burin_action_surface_structure_changed(a11ySurf) == 1) {
+    if (a11ySurf) {
         uint64_t gen = burin_action_surface_generation(a11ySurf);
-        if (gen != _lastA11yNotifiedGen) {
+        uint64_t contentHash = burin_ios_a11y_content_hash(s);
+        if (gen != _lastA11yNotifiedGen || contentHash != _lastA11yNotifiedContentHash) {
+            BOOL hadPrev = (_lastA11yNotifiedContentHash != 0ULL || _lastA11yNotifiedGen != 0ULL);
             _lastA11yNotifiedGen = gen;
-            _a11yElements = nil;
-            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, nil);
+            _lastA11yNotifiedContentHash = contentHash;
+            if (hadPrev || burin_action_surface_count(a11ySurf) > 0U) {
+                [self burinRebuildAccessibilityElements];
+                UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, nil);
+            }
         }
     }
 
@@ -2284,18 +2343,31 @@ typedef struct {
     BurinActionSurfaceHandle *surf = burin_ios_session_action_surface(s);
     if (!surf) return @[];
     uint64_t gen = burin_action_surface_generation(surf);
-    CGSize bsz = self.bounds.size;
-    if (_a11yElements &&
-        _a11yCacheGen == gen &&
-        _a11yCacheBounds.width == bsz.width &&
-        _a11yCacheBounds.height == bsz.height) {
-        return _a11yElements;
-    }
-
+    uint64_t contentHash = burin_ios_a11y_content_hash(s);
     const BurinMobileRuntime *rt = burin_ios_session_runtime_state(s);
     uint32_t logicalW = (rt && rt->width > 0U) ? rt->width : 1U;
     uint32_t logicalH = (rt && rt->height > 0U) ? rt->height : 1U;
+    CGSize bsz = self.bounds.size;
+    if (_a11yElements &&
+        _a11yCacheGen == gen &&
+        _a11yCacheContentHash == contentHash &&
+        _a11yCacheBounds.width == bsz.width &&
+        _a11yCacheBounds.height == bsz.height &&
+        _a11yCacheLogicalW == logicalW &&
+        _a11yCacheLogicalH == logicalH) {
+        return _a11yElements;
+    }
     size_t count = burin_action_surface_count(surf);
+    NSMutableDictionary<NSNumber *, BurinIOSAccessibilityElement *> *existingById = nil;
+    if (_a11yElements.count > 0) {
+        existingById = [NSMutableDictionary dictionaryWithCapacity:_a11yElements.count];
+        for (UIAccessibilityElement *existing in _a11yElements) {
+            if ([existing isKindOfClass:[BurinIOSAccessibilityElement class]]) {
+                BurinIOSAccessibilityElement *be = (BurinIOSAccessibilityElement *)existing;
+                existingById[@(be.actionId)] = be;
+            }
+        }
+    }
     NSMutableArray<UIAccessibilityElement *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
 
     for (size_t i = 0; i < count; ++i) {
@@ -2306,9 +2378,14 @@ typedef struct {
                 &item, logicalW, logicalH, (float)bsz.width, (float)bsz.height, &px, &py, &pw, &ph) != 0) {
             continue;
         }
-        BurinIOSAccessibilityElement *el =
-            [[BurinIOSAccessibilityElement alloc] initWithAccessibilityContainer:self];
-        el.actionId = item.action_id;
+        NSNumber *key = @(item.action_id);
+        BurinIOSAccessibilityElement *el = existingById[key];
+        if (!el) {
+            el = [[BurinIOSAccessibilityElement alloc] initWithAccessibilityContainer:self];
+            el.actionId = item.action_id;
+        } else {
+            [existingById removeObjectForKey:key];
+        }
         el.generation = gen;
         el.hostView = self;
 
@@ -2338,7 +2415,10 @@ typedef struct {
 
     _a11yElements = [out copy];
     _a11yCacheGen = gen;
+    _a11yCacheContentHash = contentHash;
     _a11yCacheBounds = bsz;
+    _a11yCacheLogicalW = logicalW;
+    _a11yCacheLogicalH = logicalH;
     return _a11yElements;
 }
 

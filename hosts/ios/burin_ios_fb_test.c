@@ -399,8 +399,10 @@ int main(void) {
         uint64_t gen1 = burin_action_surface_generation(surf);
         BURIN_CHECK(gen1 > 0ULL && burin_action_surface_count(surf) == 2U);
 
-        /* Valid focus & activate on enabled node */
+        /* Valid focus & activate on enabled node (focus must not churn content hash) */
+        uint64_t hash_before_focus = burin_ios_a11y_content_hash(as);
         BURIN_CHECK(burin_ios_a11y_focus(as, 10U, gen1) == 1);
+        BURIN_CHECK(burin_ios_a11y_content_hash(as) == hash_before_focus);
         BURIN_CHECK(burin_action_surface_focused_id(surf) == 10U);
         BURIN_CHECK(burin_ios_a11y_activate(as, 10U, gen1) == 1);
         BurinActionEvent ev;
@@ -412,6 +414,35 @@ int main(void) {
         BURIN_CHECK(burin_ios_a11y_activate(as, 11U, gen1) == 0);
         BURIN_CHECK(burin_ios_a11y_activate(as, 10U, gen1 + 99ULL) == 0);
         BURIN_CHECK(burin_ios_a11y_focus(as, 10U, gen1 + 99ULL) == 0);
+
+        /* Non-structural metadata/rect/logical-resize changes update content hash without bumping generation */
+        uint64_t hash1 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash1 != 0ULL);
+        actions[0].label_utf8 = "Saved";
+        BURIN_CHECK(burin_ios_session_publish_actions(as, actions, 2U) == 0);
+        BURIN_CHECK(burin_action_surface_generation(surf) == gen1);
+        uint64_t hash2 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash2 != hash1);
+
+        actions[0].checked = 1U;
+        BURIN_CHECK(burin_ios_session_publish_actions(as, actions, 2U) == 0);
+        BURIN_CHECK(burin_action_surface_generation(surf) == gen1);
+        uint64_t hash3 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash3 != hash2);
+
+        actions[0].x = 40.0f;
+        BURIN_CHECK(burin_ios_session_publish_actions(as, actions, 2U) == 0);
+        BURIN_CHECK(burin_action_surface_generation(surf) == gen1);
+        uint64_t hash4 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash4 != hash3);
+
+        BURIN_CHECK(burin_ios_session_resize(as, 430U, 932U, 3.0f, BURIN_ORIENTATION_PORTRAIT) == 0);
+        uint64_t hash5 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash5 != hash4);
+
+        /* Command generation stays valid across metadata-only updates */
+        BURIN_CHECK(burin_ios_a11y_activate(as, 10U, gen1) == 1);
+        BURIN_CHECK(burin_ios_session_poll_action(as, &ev) == 1 && ev.action_id == 10U);
 
         burin_ios_session_destroy(as);
     }

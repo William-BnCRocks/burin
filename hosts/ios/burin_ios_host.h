@@ -143,6 +143,8 @@ int  burin_ios_a11y_project_rect(
 );
 /* Computes portable BURIN_IOS_A11Y_TRAIT_* bitmask for a projected ActionSurface item. */
 uint32_t burin_ios_a11y_trait_flags(const BurinActionItem *item);
+/* Deterministic 64-bit content hash over ActionSurface metadata, rects, labels, and logical dims. */
+uint64_t burin_ios_a11y_content_hash(const BurinIOSSession *session);
 /* Validates generation match and invokes action_id via assistive source (2).
  * Returns 1 if invoked, 0 if stale/disabled/not found, or -1 on invalid session/argument. */
 int  burin_ios_a11y_activate(
