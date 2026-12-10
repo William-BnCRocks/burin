@@ -523,6 +523,15 @@ int main(void) {
         BURIN_CHECK(burin_android_session_replay_command_log(cs, custom, sizeof(custom), NULL, NULL, NULL) == -2);
         BURIN_CHECK(burin_mobile_state_hash(burin_android_session_mobile(cs)) == c_hash && crt->width == 412U);
 
+        /* Non-empty tick-only trace resets visible keyboard & safe area and notifies callbacks. */
+        uint8_t tick_only[128];
+        BURIN_CHECK(burin_mobile_trace_encode_tick(1U, 16666667ULL, tick_only) == 0);
+        uint32_t t_cmds = 0U, t_ticks = 0U;
+        BURIN_CHECK(burin_android_session_replay_command_log(cs, tick_only, sizeof(tick_only), &t_cmds, &t_ticks, NULL) == 0);
+        BURIN_CHECK(t_cmds == 1U && t_ticks == 1U);
+        BURIN_CHECK(crt->keyboard_visible == 0U && fabsf(crt->keyboard_inset_bottom) < 0.01f);
+        BURIN_CHECK(tracker.keyboard_calls == 2U && tracker.safe_area_calls == 2U);
+
         burin_android_session_destroy(cs);
     }
 

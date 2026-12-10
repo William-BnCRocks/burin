@@ -1158,6 +1158,11 @@ int burin_android_session_replay_command_log(
         s->rgba_cap = max_fb_needed;
     }
 
+    /* Capture prior inset/keyboard state so baseline resets notify callbacks if no trace event overrides them. */
+    const uint8_t prev_kb_visible       = s->rt.keyboard_visible;
+    const float   prev_kb_inset         = s->rt.keyboard_inset_bottom;
+    const BurinSafeAreaInsets prev_sa   = s->rt.safe_area;
+
     /* Reset mobile core and transient host runtime state to clean deterministic baseline. */
     (void)burin_mobile_reset_baseline(s->mobile);
     s->rt.orientation           = (uint8_t)BURIN_ORIENTATION_PORTRAIT;
@@ -1170,8 +1175,10 @@ int burin_android_session_replay_command_log(
     s->rt.lifecycle_state       = (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND;
     s->low_memory               = 0U;
 
-    uint32_t cmds  = 0U;
-    uint32_t ticks = 0U;
+    uint32_t cmds       = 0U;
+    uint32_t ticks      = 0U;
+    int      saw_kb     = 0;
+    int      saw_sa     = 0;
     for (uint32_t i = 0U; i < frame_count; ++i) {
         BurinMobileTraceEvent ev;
         (void)burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev);
@@ -1183,10 +1190,12 @@ int burin_android_session_replay_command_log(
                 break;
             case BURIN_TRACE_EVENT_SAFE_AREA:
                 burin_android_session_apply_safe_area(s, &ev.safe_area, ev.orientation, ev.scale_factor);
+                saw_sa = 1;
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_KEYBOARD:
                 burin_android_session_apply_keyboard(s, ev.keyboard_bottom_inset_pt, ev.keyboard_visible);
+                saw_kb = 1;
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_TOUCH: {
@@ -1269,6 +1278,15 @@ int burin_android_session_replay_command_log(
             default:
                 break;
         }
+    }
+
+    if (!saw_sa &&
+        (prev_sa.top != 0.0f || prev_sa.right != 0.0f || prev_sa.bottom != 0.0f || prev_sa.left != 0.0f) &&
+        s->cb.on_safe_area_changed) {
+        s->cb.on_safe_area_changed(s->cfg.user_data, &s->rt.safe_area, s->rt.orientation, s->rt.scale_factor);
+    }
+    if (!saw_kb && (prev_kb_visible != 0U || prev_kb_inset != 0.0f) && s->cb.on_keyboard_inset) {
+        s->cb.on_keyboard_inset(s->cfg.user_data, 0.0f, 0U);
     }
 
     if (out_commands_applied) *out_commands_applied = cmds;
@@ -2168,16 +2186,19 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeReplayCommandLog(
     if (!env || !s || !wire_bytes) return -1;
     jsize len = (*env)->GetArrayLength(env, wire_bytes);
     if (len < 0) return -1;
+    static const uint8_t empty_wire_byte = 0U;
     jbyte *bytes = NULL;
+    const uint8_t *wire_ptr = &empty_wire_byte;
     if (len > 0) {
         bytes = (*env)->GetByteArrayElements(env, wire_bytes, NULL);
         if (!bytes) return -1;
+        wire_ptr = (const uint8_t *)bytes;
     }
     uint32_t cmds = 0U, ticks = 0U;
     uint64_t hash = 0ULL;
     int rc = burin_android_session_replay_command_log(
         s,
-        (const uint8_t *)bytes,
+        wire_ptr,
         (size_t)len,
         &cmds,
         &ticks,
