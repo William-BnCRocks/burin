@@ -253,7 +253,7 @@ pub const WireTouchBatch = struct {
     pub const FLAG_RESOLVE_SPATIAL: u16 = 1 << 0;
 
     pub fn slice(self: *const WireTouchBatch) []const mobile.TouchPoint {
-        return self.points[0..self.count];
+        return self.points[0..@min(@as(usize, self.count), self.points.len)];
     }
 
     pub fn primaryPoint(self: *const WireTouchBatch) mobile.TouchPoint {
@@ -412,6 +412,7 @@ pub const IngestOutcome = struct {
     header: etch_v2.MultiplexHeader,
     latest_frame: etch_v2.FrameIdentity,
     action_outcome: ?etch_v2.ActionOutcome = null,
+    semantic_action: ?WireSemanticAction = null,
     media_header: ?MediaFramePayloadHeader = null,
     forwarded_touches: u8 = 0,
 };
@@ -431,9 +432,11 @@ pub const BridgeStats = struct {
 pub const MobileReviewBridge = struct {
     surface: etch_v2.DualTrackSurface,
     mobile_state: mobile.MobileState,
+    host_caps: etch_v2.ActionCapabilities = .{},
     latest_caps: WireDeviceCaps = .{},
     tx_media_seq: u64 = 0,
     tx_reliable_seq: u64 = 0,
+    rx_media_incarnation: u64 = 0,
     rx_media_seq: u64 = 0,
     rx_reliable_seq: u64 = 0,
     stats: BridgeStats = .{},
@@ -447,6 +450,7 @@ pub const MobileReviewBridge = struct {
         var bridge: MobileReviewBridge = .{
             .surface = surf,
             .mobile_state = mstate,
+            .host_caps = caps.surface_caps,
             .latest_caps = caps,
         };
         _ = bridge.mobile_state.setSafeAreaInsets(caps.safe_area, caps.orientation, caps.scaleFactor());
@@ -462,9 +466,11 @@ pub const MobileReviewBridge = struct {
         self.surface.initInPlace(surface_id, caps.surface_caps, .media_frame);
         mstate.surface_id = self.surface.surface_id;
         self.mobile_state = mstate;
+        self.host_caps = caps.surface_caps;
         self.latest_caps = caps;
         self.tx_media_seq = 0;
         self.tx_reliable_seq = 0;
+        self.rx_media_incarnation = 0;
         self.rx_media_seq = 0;
         self.rx_reliable_seq = 0;
         self.stats = .{};
@@ -490,11 +496,12 @@ pub const MobileReviewBridge = struct {
         frame_bytes: []const u8,
         retain_hit_test_snapshot: bool,
         out: []u8,
-    ) error{ InvalidMediaHeader, BufferTooSmall, PayloadTooLarge }![]u8 {
+    ) error{ InvalidMediaHeader, BufferTooSmall, PayloadTooLarge, OverlappingBuffers }![]u8 {
         try media_hdr.validate(frame_bytes.len);
         const payload_len = MEDIA_HEADER_BYTES + frame_bytes.len;
         const total_len = 64 + payload_len;
         if (out.len < total_len) return error.BufferTooSmall;
+        if (slicesOverlap(frame_bytes, out[0..total_len])) return error.OverlappingBuffers;
 
         const payload_hash = std.hash.Wyhash.hash(0, frame_bytes);
         const frame_id = self.surface.presentFrame(
@@ -619,7 +626,10 @@ pub const MobileReviewBridge = struct {
         switch (track) {
             .media_frame => {
                 const media_hdr = try MediaFramePayloadHeader.fromBytes(payload);
-                if (hdr.seq <= self.rx_media_seq) {
+                if (hdr.seq == 0 or
+                    hdr.frame.surface_incarnation < self.rx_media_incarnation or
+                    (hdr.frame.surface_incarnation == self.rx_media_incarnation and hdr.seq <= self.rx_media_seq))
+                {
                     self.stats.media_frames_dropped_stale += 1;
                     self.assertInvariants();
                     return .{
@@ -629,6 +639,7 @@ pub const MobileReviewBridge = struct {
                         .media_header = media_hdr,
                     };
                 }
+                self.rx_media_incarnation = hdr.frame.surface_incarnation;
                 self.rx_media_seq = hdr.seq;
                 self.stats.media_frames_accepted += 1;
                 self.assertInvariants();
@@ -656,6 +667,9 @@ pub const MobileReviewBridge = struct {
                         const caps = try WireDeviceCaps.fromBytes(payload);
                         self.rx_reliable_seq = hdr.seq;
                         self.latest_caps = caps;
+                        self.surface.surface_capabilities = etch_v2.ActionCapabilities.fromU16(
+                            self.host_caps.toU16() & caps.surface_caps.toU16(),
+                        );
                         _ = self.mobile_state.resize(caps.width_dp, caps.height_dp, caps.scaleFactor(), caps.orientation);
                         _ = self.mobile_state.setSafeAreaInsets(caps.safe_area, caps.orientation, caps.scaleFactor());
                         _ = self.mobile_state.setKeyboardInset(caps.keyboard_inset_bottom, caps.keyboard_inset_bottom > 0.0);
@@ -683,12 +697,14 @@ pub const MobileReviewBridge = struct {
                             (hdr.frame.presentation_frame_id == 0 or
                                 self.surface.findRetainedSnapshot(hdr.frame.presentation_frame_id) == null))
                         {
+                            const released = self.releaseTerminalTouches(&batch);
                             self.stats.expired_frame_rejections += 1;
                             self.assertInvariants();
                             return .{
                                 .kind = .touch_rejected_expired_frame,
                                 .header = hdr,
                                 .latest_frame = latest,
+                                .forwarded_touches = released,
                             };
                         }
                         var resolved: ?etch_v2.ActionOutcome = null;
@@ -705,12 +721,14 @@ pub const MobileReviewBridge = struct {
                             resolved = outcome;
                             switch (outcome.status) {
                                 .expired_frame => {
+                                    const released = self.releaseTerminalTouches(&batch);
                                     self.assertInvariants();
                                     return .{
                                         .kind = .touch_rejected_expired_frame,
                                         .header = hdr,
                                         .latest_frame = outcome.latest_frame,
                                         .action_outcome = outcome,
+                                        .forwarded_touches = released,
                                     };
                                 },
                                 .stale_incarnation => {
@@ -723,12 +741,14 @@ pub const MobileReviewBridge = struct {
                                     };
                                 },
                                 .stale_generation, .target_disabled, .unsupported_action => {
+                                    const released = self.releaseTerminalTouches(&batch);
                                     self.assertInvariants();
                                     return .{
                                         .kind = .touch_rejected_action,
                                         .header = hdr,
                                         .latest_frame = outcome.latest_frame,
                                         .action_outcome = outcome,
+                                        .forwarded_touches = released,
                                     };
                                 },
                                 .accepted, .target_not_found => {},
@@ -777,6 +797,7 @@ pub const MobileReviewBridge = struct {
                             .header = hdr,
                             .latest_frame = outcome.latest_frame,
                             .action_outcome = outcome,
+                            .semantic_action = act,
                         };
                     },
                 }
@@ -787,6 +808,20 @@ pub const MobileReviewBridge = struct {
                 .latest_frame = latest,
             },
         }
+    }
+
+    fn releaseTerminalTouches(self: *MobileReviewBridge, batch: *const WireTouchBatch) u8 {
+        var released: u8 = 0;
+        for (batch.slice()) |pt| {
+            if (pt.phase == @backingInt(mobile.TouchPhase.ended) or
+                pt.phase == @backingInt(mobile.TouchPhase.cancelled))
+            {
+                if (self.mobile_state.injectTouch(pt)) {
+                    released += 1;
+                }
+            }
+        }
+        return released;
     }
 
     fn recordActionOutcome(self: *MobileReviewBridge, outcome: etch_v2.ActionOutcome) void {
@@ -807,9 +842,20 @@ pub const MobileReviewBridge = struct {
         std.debug.assert(self.mobile_state.height > 0 and self.mobile_state.height <= mobile.max_dimension);
         std.debug.assert(std.math.isFinite(self.mobile_state.scale_factor));
         std.debug.assert(self.mobile_state.safe_area.isValid());
-        std.debug.assert(self.stats.media_frames_accepted <= self.rx_media_seq);
+        if (self.stats.media_frames_accepted > 0) {
+            std.debug.assert(self.rx_media_seq > 0);
+        }
     }
 };
+
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
 
 fn writeF32Le(dst: *[4]u8, value: f32) void {
     std.mem.writeInt(u32, dst, @bitCast(value), .little);
@@ -1013,4 +1059,128 @@ test "etch_v2_bridge: corrupted CRC or truncated packet is rejected" {
     try std.testing.expectError(error.TruncatedPacket, bridge.ingestPacket(pkt[0..32]));
     pkt[pkt.len - 1] ^= 0xFF;
     try std.testing.expectError(error.ChecksumMismatch, bridge.ingestPacket(pkt));
+}
+
+test "etch_v2_bridge: slice clamping, overlapping buffers, restart incarnation, terminal touch release, caps narrowing, and semantic payload" {
+    var oversized: WireTouchBatch = .{ .count = 250 };
+    try std.testing.expectEqual(mobile.max_touch_points, oversized.slice().len);
+    _ = oversized.primaryPoint();
+
+    var producer = try MobileReviewBridge.init(19, .{ .platform = .ios });
+    var shared_buf: [256]u8 = @splat(0x42);
+    try std.testing.expectError(
+        error.OverlappingBuffers,
+        producer.encodeMediaFramePacket(.{
+            .codec = .rgba8,
+            .width = 2,
+            .height = 2,
+            .stride_bytes = 8,
+        }, shared_buf[80..96], true, &shared_buf),
+    );
+    try std.testing.expectEqual(@as(u64, 0), producer.stats.media_frames_published);
+    try std.testing.expectEqual(@as(u64, 0), producer.tx_media_seq);
+
+    var consumer = try MobileReviewBridge.init(19, .{ .platform = .web });
+    const pixels: [16]u8 = .{ 0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF, 0x70, 0x80, 0x90, 0xFF, 0xA0, 0xB0, 0xC0, 0xFF };
+    var pkt_buf: [256]u8 = undefined;
+    _ = try producer.encodeMediaFramePacket(.{ .codec = .rgba8, .width = 2, .height = 2, .stride_bytes = 8 }, &pixels, true, &pkt_buf);
+    const p2 = try producer.encodeMediaFramePacket(.{ .codec = .rgba8, .width = 2, .height = 2, .stride_bytes = 8 }, &pixels, true, &pkt_buf);
+    const inc1 = try consumer.ingestPacket(p2);
+    try std.testing.expectEqual(IngestOutcomeKind.media_frame_accepted, inc1.kind);
+
+    var restarted = try MobileReviewBridge.init(19, .{ .platform = .ios });
+    restarted.surface.frame.surface_incarnation = producer.currentFrame().surface_incarnation + 1;
+    const p_restart = try restarted.encodeMediaFramePacket(.{ .codec = .rgba8, .width = 2, .height = 2, .stride_bytes = 8 }, &pixels, true, &pkt_buf);
+    const inc2 = try consumer.ingestPacket(p_restart);
+    try std.testing.expectEqual(IngestOutcomeKind.media_frame_accepted, inc2.kind);
+    try std.testing.expectEqual(@as(u64, 2), consumer.stats.media_frames_accepted);
+    try std.testing.expectEqual(@as(u64, 1), consumer.rx_media_seq);
+
+    const p_old_inc = try producer.encodeMediaFramePacket(.{ .codec = .rgba8, .width = 2, .height = 2, .stride_bytes = 8 }, &pixels, true, &pkt_buf);
+    const inc_stale = try consumer.ingestPacket(p_old_inc);
+    try std.testing.expectEqual(IngestOutcomeKind.media_frame_dropped_stale, inc_stale.kind);
+
+    var host = try MobileReviewBridge.init(23, .{
+        .platform = .ios,
+        .surface_caps = .{ .invoke = true, .toggle = true, .focus = false },
+    });
+    const btn = etch_v2.SemanticNode.init(77, "Run", etch_v2.ActionCapabilities.uiButton(), true, .{ 10, 10, 100, 40 });
+    host.publishSemantic(&.{btn});
+    _ = try host.encodeMediaFramePacket(.{ .codec = .rgba8, .width = 2, .height = 2, .stride_bytes = 8 }, &pixels, true, &pkt_buf);
+    const f_live = host.currentFrame();
+
+    var began: WireTouchBatch = .{ .count = 1, .viewport_w = 390, .viewport_h = 844 };
+    began.points[0] = .{ .touch_id = 4, .surface_id = 23, .phase = @backingInt(mobile.TouchPhase.began), .is_primary = 1, .logical_x = 30, .logical_y = 20 };
+    var tbuf: [256]u8 = undefined;
+    const began_pkt = try host.encodeTouchBatchPacket(f_live, &began, &tbuf);
+    _ = try host.ingestPacket(began_pkt);
+    try std.testing.expectEqual(@as(u8, 1), host.mobile_state.active_touch_count);
+
+    for (0..etch_v2.MAX_RETAINED_SNAPSHOTS + 1) |_| {
+        _ = try host.encodeMediaFramePacket(.{ .codec = .rgba8, .width = 2, .height = 2, .stride_bytes = 8 }, &pixels, true, &pkt_buf);
+    }
+    var ended = began;
+    ended.points[0].phase = @backingInt(mobile.TouchPhase.ended);
+    const ended_pkt = try host.encodeTouchBatchPacket(f_live, &ended, &tbuf);
+    const ended_res = try host.ingestPacket(ended_pkt);
+    try std.testing.expectEqual(IngestOutcomeKind.touch_rejected_expired_frame, ended_res.kind);
+    try std.testing.expectEqual(@as(u8, 1), ended_res.forwarded_touches);
+    try std.testing.expectEqual(@as(u8, 0), host.mobile_state.active_touch_count);
+
+    const narrow_caps_pkt = try host.encodeDeviceCapsPacket(.{
+        .platform = .ios,
+        .surface_caps = .{ .invoke = true, .toggle = false, .focus = true },
+    }, &tbuf);
+    _ = try host.ingestPacket(narrow_caps_pkt);
+    try std.testing.expect(host.surface.surface_capabilities.invoke);
+    try std.testing.expect(!host.surface.surface_capabilities.toggle);
+    try std.testing.expect(!host.surface.surface_capabilities.focus);
+
+    const act_pkt = try host.encodeSemanticActionPacket(host.currentFrame(), .{
+        .action_kind = .invoke,
+        .node_id = 77,
+        .x = 12.5,
+        .y = 34.5,
+        .value_f32 = 0.75,
+        .flags = WireSemanticAction.FLAG_ALLOW_REVALIDATE,
+    }, &tbuf);
+    const act_res = try host.ingestPacket(act_pkt);
+    try std.testing.expectEqual(IngestOutcomeKind.semantic_action_resolved, act_res.kind);
+    try std.testing.expectEqual(etch_v2.SemanticActionKind.invoke, act_res.semantic_action.?.action_kind);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), act_res.semantic_action.?.value_f32, 0.0001);
+}
+
+test "etch_v2_bridge: deterministic cross-language golden wire vector" {
+    const media_hdr: MediaFramePayloadHeader = .{
+        .codec = .rgba8,
+        .orientation = 0,
+        .flags = MediaFramePayloadHeader.FLAG_KEYFRAME,
+        .width = 2,
+        .height = 2,
+        .stride_bytes = 8,
+        .dpr_x100 = 300,
+        .timestamp_ms = 1234,
+    };
+    const pixels: [16]u8 = .{ 0x11, 0x22, 0x33, 0xFF, 0x44, 0x55, 0x66, 0xFF, 0x77, 0x88, 0x99, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF };
+    var payload: [MEDIA_HEADER_BYTES + 16]u8 = undefined;
+    const hdr_bytes = media_hdr.toBytes();
+    @memcpy(payload[0..MEDIA_HEADER_BYTES], &hdr_bytes);
+    @memcpy(payload[MEDIA_HEADER_BYTES..], &pixels);
+
+    const mux = try etch_v2.MultiplexHeader.init(
+        .media_frame,
+        7,
+        .{
+            .surface_incarnation = 42,
+            .presentation_frame_id = 9,
+            .hit_test_snapshot_id = 3,
+            .action_gen = 5,
+        },
+        1,
+        &payload,
+    );
+    const mux_bytes = mux.toBytes();
+    try std.testing.expectEqual(@as(u32, 0xaebddc78), mux.payload_crc32);
+    try std.testing.expectEqual(@as(u32, 48), mux.payload_len);
+    _ = mux_bytes;
 }
