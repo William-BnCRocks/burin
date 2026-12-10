@@ -73,6 +73,20 @@ static int32_t android_test_measure_text_cb(
     return 0;
 }
 
+typedef struct {
+    char committed[128];
+    uint32_t commit_calls;
+} AndroidA11yImeCtx;
+
+static void android_a11y_on_ime_commit(void *user_data, const uint8_t *utf8, uint32_t len) {
+    AndroidA11yImeCtx *ctx = (AndroidA11yImeCtx *)user_data;
+    if (!ctx || !utf8) return;
+    uint32_t n = (len < sizeof(ctx->committed) - 1U) ? len : (uint32_t)(sizeof(ctx->committed) - 1U);
+    memcpy(ctx->committed, utf8, n);
+    ctx->committed[n] = '\0';
+    ctx->commit_calls += 1U;
+}
+
 int main(void) {
     /* Legacy/unzeroed render_mode defaults safely to CPU FB mode */
     BurinMobileConfig legacy_cfg = {0};
@@ -217,6 +231,152 @@ int main(void) {
         BURIN_CHECK(cb_h > def_h);
         BURIN_CHECK(burin_android_session_register_text_measurer(ts, NULL, NULL) == 0);
         burin_android_session_destroy(ts);
+    }
+
+    /* Android AccessibilityNodeProvider projection & ActionSurface contract tests */
+    {
+        char id_buf[32];
+        BURIN_CHECK(burin_android_a11y_format_id(101U, id_buf, sizeof(id_buf)) == 14);
+        BURIN_CHECK(strcmp(id_buf, "burin.node.101") == 0);
+        BURIN_CHECK(burin_android_a11y_format_id(0U, id_buf, sizeof(id_buf)) == -1);
+        BURIN_CHECK(burin_android_a11y_format_id(101U, id_buf, 10U) == -1);
+
+        BurinActionItem item;
+        memset(&item, 0, sizeof(item));
+        item.action_id = 101U;
+        item.enabled   = 1U;
+        item.x         = 10.0f;
+        item.y         = 20.0f;
+        item.width     = 100.0f;
+        item.height    = 48.0f;
+
+        int32_t l = 0, t = 0, r = 0, b = 0;
+        /* 3x pixel density projection: 400x800 dp -> 1200x2400 px */
+        BURIN_CHECK(burin_android_a11y_project_rect(&item, 400U, 800U, 1200, 2400, &l, &t, &r, &b) == 0);
+        BURIN_CHECK(l == 30 && t == 60 && r == 330 && b == 204);
+
+        /* Off-screen and NaN rects rejected */
+        item.x = 500.0f;
+        BURIN_CHECK(burin_android_a11y_project_rect(&item, 400U, 800U, 1200, 2400, &l, &t, &r, &b) == -1);
+        item.x = NAN;
+        BURIN_CHECK(burin_android_a11y_project_rect(&item, 400U, 800U, 1200, 2400, &l, &t, &r, &b) == -1);
+
+        AndroidA11yImeCtx ime_ctx;
+        memset(&ime_ctx, 0, sizeof(ime_ctx));
+        BurinMobileConfig a11y_cfg = {0};
+        a11y_cfg.width        = 412;
+        a11y_cfg.height       = 915;
+        a11y_cfg.scale_factor = 3.0f;
+        a11y_cfg.user_data    = &ime_ctx;
+        BurinMobileCallbacks a11y_cb = {0};
+        a11y_cb.on_ime_commit = android_a11y_on_ime_commit;
+
+        BurinAndroidSession *as = burin_android_session_create(&a11y_cfg, &a11y_cb);
+        BURIN_CHECK(as != NULL);
+        BurinActionSurfaceHandle *surf = burin_android_session_action_surface(as);
+        BURIN_CHECK(surf != NULL);
+
+        const char *lbl_ok  = "Submit";
+        const char *lbl_dis = "Locked";
+        BurinActionDesc actions[2];
+        memset(actions, 0, sizeof(actions));
+        actions[0].action_id = 101U;
+        actions[0].enabled   = 1U;
+        actions[0].checked   = 1U;
+        actions[0].x         = 20.0f;
+        actions[0].y         = 40.0f;
+        actions[0].width     = 140.0f;
+        actions[0].height    = 48.0f;
+        actions[0].label_utf8 = lbl_ok;
+
+        actions[1].action_id = 102U;
+        actions[1].enabled   = 0U;
+        actions[1].x         = 20.0f;
+        actions[1].y         = 100.0f;
+        actions[1].width     = 140.0f;
+        actions[1].height    = 48.0f;
+        actions[1].label_utf8 = lbl_dis;
+
+        BURIN_CHECK(burin_android_session_publish_actions(as, actions, 2U) == 0);
+        uint64_t gen1 = burin_action_surface_generation(surf);
+        BURIN_CHECK(gen1 > 0ULL && burin_action_surface_count(surf) == 2U);
+
+        /* Input focus is separate from accessibility focus */
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 101U, BURIN_ANDROID_A11Y_ACTION_FOCUS, gen1, NULL, 0U) == 1);
+        BURIN_CHECK(burin_action_surface_focused_id(surf) == 101U);
+        BURIN_CHECK(burin_android_a11y_focused_action_id(as) == 0U);
+
+        /* Accessibility focus succeeds on disabled control without mutating input focus */
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 102U, BURIN_ANDROID_A11Y_ACTION_ACCESSIBILITY_FOCUS, gen1, NULL, 0U) == 1);
+        BURIN_CHECK(burin_android_a11y_focused_action_id(as) == 102U);
+        BURIN_CHECK(burin_action_surface_focused_id(surf) == 101U);
+
+        /* Clear accessibility focus rejects mismatched id and clears matching id */
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 101U, BURIN_ANDROID_A11Y_ACTION_CLEAR_ACCESSIBILITY_FOCUS, gen1, NULL, 0U) == 0);
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 102U, BURIN_ANDROID_A11Y_ACTION_CLEAR_ACCESSIBILITY_FOCUS, gen1, NULL, 0U) == 1);
+        BURIN_CHECK(burin_android_a11y_focused_action_id(as) == 0U);
+        BURIN_CHECK(burin_action_surface_focused_id(surf) == 101U);
+
+        /* Click and clear input focus */
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 101U, BURIN_ANDROID_A11Y_ACTION_CLICK, gen1, NULL, 0U) == 1);
+        BurinActionEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        BURIN_CHECK(burin_android_session_poll_action(as, &ev) == 1);
+        BURIN_CHECK(ev.action_id == 101U && ev.source == 2U);
+
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 101U, BURIN_ANDROID_A11Y_ACTION_CLEAR_FOCUS, gen1, NULL, 0U) == 1);
+        BURIN_CHECK(burin_action_surface_focused_id(surf) == 0U);
+
+        /* ACTION_SET_TEXT routes UTF-8 payload to IME commit on enabled node */
+        const char *typed = "hello talkback";
+        BURIN_CHECK(burin_android_a11y_perform_action(
+            as, 101U, BURIN_ANDROID_A11Y_ACTION_SET_TEXT, gen1, (const uint8_t *)typed, (uint32_t)strlen(typed)) == 1);
+        BURIN_CHECK(ime_ctx.commit_calls == 1U && strcmp(ime_ctx.committed, "hello talkback") == 0);
+
+        /* Disabled node click/input-focus/set-text and stale generation rejected */
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 102U, BURIN_ANDROID_A11Y_ACTION_FOCUS, gen1, NULL, 0U) == 0);
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 102U, BURIN_ANDROID_A11Y_ACTION_CLICK, gen1, NULL, 0U) == 0);
+        BURIN_CHECK(burin_android_a11y_perform_action(
+            as, 102U, BURIN_ANDROID_A11Y_ACTION_SET_TEXT, gen1, (const uint8_t *)typed, (uint32_t)strlen(typed)) == 0);
+        BURIN_CHECK(burin_android_a11y_perform_action(as, 101U, BURIN_ANDROID_A11Y_ACTION_CLICK, gen1 + 1ULL, NULL, 0U) == 0);
+
+        /* Non-structural metadata update (label/checked/rect) changes content hash without bumping generation */
+        uint64_t hash1 = burin_android_a11y_content_hash(as);
+        BURIN_CHECK(hash1 != 0ULL);
+        actions[0].label_utf8 = "Submit Now";
+        actions[0].checked    = 0U;
+        actions[0].x          = 28.0f;
+        BURIN_CHECK(burin_android_session_publish_actions(as, actions, 2U) == 0);
+        BURIN_CHECK(burin_action_surface_generation(surf) == gen1);
+        uint64_t hash2 = burin_android_a11y_content_hash(as);
+        BURIN_CHECK(hash2 != hash1);
+
+        /* High-bit uint32_t action IDs (> INT32_MAX) work across format, a11y focus, and click */
+        const uint32_t high_id = 0x80000001U;
+        BURIN_CHECK(burin_android_a11y_format_id(high_id, id_buf, sizeof(id_buf)) > 0);
+        BURIN_CHECK(strcmp(id_buf, "burin.node.2147483649") == 0);
+        BurinActionDesc high_desc;
+        memset(&high_desc, 0, sizeof(high_desc));
+        high_desc.action_id  = high_id;
+        high_desc.enabled    = 1U;
+        high_desc.x          = 10.0f;
+        high_desc.y          = 10.0f;
+        high_desc.width      = 80.0f;
+        high_desc.height     = 40.0f;
+        high_desc.label_utf8 = "HighBit";
+        BURIN_CHECK(burin_android_session_publish_actions(as, &high_desc, 1U) == 0);
+        uint64_t gen2 = burin_action_surface_generation(surf);
+        BURIN_CHECK(gen2 > gen1);
+        /* Removed previous a11y focus is cleared on republish */
+        BURIN_CHECK(burin_android_a11y_focused_action_id(as) == 0U);
+        BURIN_CHECK(burin_android_a11y_perform_action(as, high_id, BURIN_ANDROID_A11Y_ACTION_ACCESSIBILITY_FOCUS, gen2, NULL, 0U) == 1);
+        BURIN_CHECK(burin_android_a11y_focused_action_id(as) == high_id);
+        BURIN_CHECK(burin_android_a11y_perform_action(as, high_id, BURIN_ANDROID_A11Y_ACTION_CLICK, gen2, NULL, 0U) == 1);
+        memset(&ev, 0, sizeof(ev));
+        BURIN_CHECK(burin_android_session_poll_action(as, &ev) == 1);
+        BURIN_CHECK(ev.action_id == high_id && ev.source == 2U);
+
+        burin_android_session_destroy(as);
     }
 
     printf("Android host GPU/TTF tests PASSED\n");

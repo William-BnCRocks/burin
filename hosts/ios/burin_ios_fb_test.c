@@ -323,6 +323,130 @@ int main(void) {
         burin_ios_session_destroy(ts);
     }
 
+    /* iOS UIAccessibilityContainer projection & ActionSurface contract tests */
+    {
+        char id_buf[32];
+        BURIN_CHECK(burin_ios_a11y_format_identifier(42U, id_buf, sizeof(id_buf)) == 13);
+        BURIN_CHECK(strcmp(id_buf, "burin.node.42") == 0);
+        BURIN_CHECK(burin_ios_a11y_format_identifier(0U, id_buf, sizeof(id_buf)) == -1);
+        BURIN_CHECK(burin_ios_a11y_format_identifier(42U, id_buf, 8U) == -1);
+
+        BurinActionItem item;
+        memset(&item, 0, sizeof(item));
+        item.action_id = 42U;
+        item.enabled   = 1U;
+        item.checked   = 1U;
+        item.x         = 20.0f;
+        item.y         = 40.0f;
+        item.width     = 100.0f;
+        item.height    = 44.0f;
+
+        BURIN_CHECK(burin_ios_a11y_trait_flags(&item) ==
+                    (BURIN_IOS_A11Y_TRAIT_BUTTON | BURIN_IOS_A11Y_TRAIT_SELECTED));
+        item.enabled = 0U;
+        item.checked = 0U;
+        BURIN_CHECK(burin_ios_a11y_trait_flags(&item) ==
+                    (BURIN_IOS_A11Y_TRAIT_BUTTON | BURIN_IOS_A11Y_TRAIT_NOT_ENABLED));
+
+        float px = 0.0f, py = 0.0f, pw2 = 0.0f, ph2 = 0.0f;
+        BURIN_CHECK(burin_ios_a11y_project_rect(&item, 400U, 800U, 400.0f, 800.0f, &px, &py, &pw2, &ph2) == 0);
+        BURIN_CHECK(fabsf(px - 20.0f) < 0.01f && fabsf(py - 40.0f) < 0.01f &&
+                    fabsf(pw2 - 100.0f) < 0.01f && fabsf(ph2 - 44.0f) < 0.01f);
+
+        /* Clamped at right edge and rejected when off-screen or non-finite */
+        item.x = 350.0f;
+        item.width = 100.0f;
+        BURIN_CHECK(burin_ios_a11y_project_rect(&item, 400U, 800U, 400.0f, 800.0f, &px, &py, &pw2, &ph2) == 0);
+        BURIN_CHECK(fabsf(px - 350.0f) < 0.01f && fabsf(pw2 - 50.0f) < 0.01f);
+
+        item.x = 500.0f;
+        BURIN_CHECK(burin_ios_a11y_project_rect(&item, 400U, 800U, 400.0f, 800.0f, &px, &py, &pw2, &ph2) == -1);
+        item.x = NAN;
+        BURIN_CHECK(burin_ios_a11y_project_rect(&item, 400U, 800U, 400.0f, 800.0f, &px, &py, &pw2, &ph2) == -1);
+
+        BurinMobileConfig a11y_cfg = {0};
+        a11y_cfg.width        = 393;
+        a11y_cfg.height       = 852;
+        a11y_cfg.scale_factor = 3.0f;
+        BurinIOSSession *as = burin_ios_session_create(&a11y_cfg, NULL);
+        BURIN_CHECK(as != NULL);
+        BurinActionSurfaceHandle *surf = burin_ios_session_action_surface(as);
+        BURIN_CHECK(surf != NULL);
+
+        const char *lbl_save = "Save";
+        const char *lbl_dis  = "Disabled";
+        BurinActionDesc actions[2];
+        memset(actions, 0, sizeof(actions));
+        actions[0].action_id  = 10U;
+        actions[0].enabled    = 1U;
+        actions[0].checked    = 0U;
+        actions[0].x          = 16.0f;
+        actions[0].y          = 80.0f;
+        actions[0].width      = 120.0f;
+        actions[0].height     = 44.0f;
+        actions[0].label_utf8 = lbl_save;
+
+        actions[1].action_id  = 11U;
+        actions[1].enabled    = 0U;
+        actions[1].checked    = 0U;
+        actions[1].x          = 16.0f;
+        actions[1].y          = 140.0f;
+        actions[1].width      = 120.0f;
+        actions[1].height     = 44.0f;
+        actions[1].label_utf8 = lbl_dis;
+
+        BURIN_CHECK(burin_ios_session_publish_actions(as, actions, 2U) == 0);
+        uint64_t gen1 = burin_action_surface_generation(surf);
+        BURIN_CHECK(gen1 > 0ULL && burin_action_surface_count(surf) == 2U);
+
+        /* Valid focus & activate on enabled node (focus must not churn content hash) */
+        uint64_t hash_before_focus = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(burin_ios_a11y_focus(as, 10U, gen1) == 1);
+        BURIN_CHECK(burin_ios_a11y_content_hash(as) == hash_before_focus);
+        BURIN_CHECK(burin_action_surface_focused_id(surf) == 10U);
+        BURIN_CHECK(burin_ios_a11y_activate(as, 10U, gen1) == 1);
+        BurinActionEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        BURIN_CHECK(burin_ios_session_poll_action(as, &ev) == 1);
+        BURIN_CHECK(ev.action_id == 10U && ev.source == 2U);
+
+        /* Disabled item and stale generation are rejected */
+        BURIN_CHECK(burin_ios_a11y_activate(as, 11U, gen1) == 0);
+        BURIN_CHECK(burin_ios_a11y_activate(as, 10U, gen1 + 99ULL) == 0);
+        BURIN_CHECK(burin_ios_a11y_focus(as, 10U, gen1 + 99ULL) == 0);
+
+        /* Non-structural metadata/rect/logical-resize changes update content hash without bumping generation */
+        uint64_t hash1 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash1 != 0ULL);
+        actions[0].label_utf8 = "Saved";
+        BURIN_CHECK(burin_ios_session_publish_actions(as, actions, 2U) == 0);
+        BURIN_CHECK(burin_action_surface_generation(surf) == gen1);
+        uint64_t hash2 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash2 != hash1);
+
+        actions[0].checked = 1U;
+        BURIN_CHECK(burin_ios_session_publish_actions(as, actions, 2U) == 0);
+        BURIN_CHECK(burin_action_surface_generation(surf) == gen1);
+        uint64_t hash3 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash3 != hash2);
+
+        actions[0].x = 40.0f;
+        BURIN_CHECK(burin_ios_session_publish_actions(as, actions, 2U) == 0);
+        BURIN_CHECK(burin_action_surface_generation(surf) == gen1);
+        uint64_t hash4 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash4 != hash3);
+
+        BURIN_CHECK(burin_ios_session_resize(as, 430U, 932U, 3.0f, BURIN_ORIENTATION_PORTRAIT) == 0);
+        uint64_t hash5 = burin_ios_a11y_content_hash(as);
+        BURIN_CHECK(hash5 != hash4);
+
+        /* Command generation stays valid across metadata-only updates */
+        BURIN_CHECK(burin_ios_a11y_activate(as, 10U, gen1) == 1);
+        BURIN_CHECK(burin_ios_session_poll_action(as, &ev) == 1 && ev.action_id == 10U);
+
+        burin_ios_session_destroy(as);
+    }
+
     printf("iOS framebuffer cap boundary tests PASSED\n");
     return 0;
 }

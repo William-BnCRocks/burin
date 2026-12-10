@@ -126,6 +126,55 @@ int     burin_android_session_load_ttf(
  * Returns 0 if at least one weight loaded, -1 on null atlas, -2 if no compatible TTF found. */
 int     burin_android_load_system_fonts(BurinAtlasHandle *atlas);
 
+/* Android AccessibilityNodeInfo action constants mirrored for portable C11 validation. */
+#define BURIN_ANDROID_A11Y_ACTION_FOCUS               1
+#define BURIN_ANDROID_A11Y_ACTION_CLEAR_FOCUS         2
+#define BURIN_ANDROID_A11Y_ACTION_CLICK               16
+#define BURIN_ANDROID_A11Y_ACTION_ACCESSIBILITY_FOCUS       64
+#define BURIN_ANDROID_A11Y_ACTION_CLEAR_ACCESSIBILITY_FOCUS 128
+#define BURIN_ANDROID_A11Y_ACTION_SET_TEXT                  0x200000
+
+BurinActionSurfaceHandle *burin_android_session_action_surface(BurinAndroidSession *session);
+int  burin_android_session_publish_actions(
+    BurinAndroidSession   *session,
+    const BurinActionDesc *actions,
+    size_t                 action_count
+);
+int  burin_android_session_poll_action(
+    BurinAndroidSession *session,
+    BurinActionEvent    *out_event
+);
+/* Formats stable Android viewIdResourceName "burin.node.<action_id>" into out_buf.
+ * Returns written length (>0) on success, or -1 if action_id == 0 or out_cap is too small. */
+int  burin_android_a11y_format_id(uint32_t action_id, char *out_buf, size_t out_cap);
+/* Projects a logical ActionSurface item rect into Android view-space pixel bounds clamped to [0..view_px_w, 0..view_px_h].
+ * Returns 0 if the projected rect has positive area, or -1 if invalid or clipped off-screen. */
+int  burin_android_a11y_project_rect(
+    const BurinActionItem *item,
+    uint32_t               logical_w,
+    uint32_t               logical_h,
+    int32_t                view_px_w,
+    int32_t                view_px_h,
+    int32_t               *out_left,
+    int32_t               *out_top,
+    int32_t               *out_right,
+    int32_t               *out_bottom
+);
+/* Validates generation match and dispatches an Android AccessibilityNodeInfo action.
+ * Returns 1 if handled, 0 if stale/disabled/not found/unsupported, or -1 on invalid session. */
+int  burin_android_a11y_perform_action(
+    BurinAndroidSession *session,
+    uint32_t             action_id,
+    int32_t              android_action,
+    uint64_t             expected_generation,
+    const uint8_t       *text_utf8,
+    uint32_t             text_len
+);
+/* Deterministic 64-bit content hash over ActionSurface metadata, rects, labels, a11y focus, and logical dims. */
+uint64_t burin_android_a11y_content_hash(const BurinAndroidSession *session);
+/* Returns the currently accessibility-focused action_id (independent of input focus), or 0 if none. */
+uint32_t burin_android_a11y_focused_action_id(const BurinAndroidSession *session);
+
 /* Default single-host C shim API (backed by a default BurinAndroidSession). */
 int      burin_android_host_init(const BurinMobileConfig *cfg, const BurinMobileCallbacks *cb);
 void     burin_android_host_set_default_callbacks(const BurinMobileCallbacks *cb, void *user_data);
@@ -171,6 +220,9 @@ int               burin_android_host_set_gpu_mode(uint8_t enabled);
 BurinAtlasHandle *burin_android_host_atlas(void);
 int               burin_android_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len);
 int               burin_android_host_load_system_fonts(void);
+BurinActionSurfaceHandle *burin_android_host_action_surface(void);
+int               burin_android_host_publish_actions(const BurinActionDesc *actions, size_t action_count);
+int               burin_android_host_poll_action(BurinActionEvent *out_event);
 
 #ifdef __cplusplus
 }
