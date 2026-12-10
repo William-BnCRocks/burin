@@ -45,6 +45,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "drag_drop.zig") or
             std.mem.eql(u8, name, "a11y.zig") or
             std.mem.eql(u8, name, "mobile.zig") or
+            std.mem.eql(u8, name, "mobile_trace.zig") or
             std.mem.eql(u8, name, "text_measure.zig"))
         {
             return "zig build test-layout";
