@@ -62,6 +62,26 @@ pub const FieldBounds = struct {
         return true;
     }
 
+    /// Exact comparison for `u64` using IEEE-754 binary128 (`f128`), which represents
+    /// every 64-bit unsigned integer and every `f64` bound without rounding loss.
+    pub fn containsU64(self: FieldBounds, v: u64) bool {
+        if (std.math.isNan(self.min) or std.math.isNan(self.max)) return false;
+        const vf: f128 = @floatFromInt(v);
+        const lo: f128 = @floatCast(self.min);
+        const hi: f128 = @floatCast(self.max);
+        if (self.strict_min) {
+            if (!(vf > lo)) return false;
+        } else {
+            if (!(vf >= lo)) return false;
+        }
+        if (self.strict_max) {
+            if (!(vf < hi)) return false;
+        } else {
+            if (!(vf <= hi)) return false;
+        }
+        return true;
+    }
+
     pub fn clamp(self: FieldBounds, v: f64) f64 {
         if (std.math.isNan(self.min) or std.math.isNan(self.max)) return 0.0;
         const lo = if (self.strict_min and std.math.isFinite(self.min))
@@ -173,16 +193,23 @@ fn enumNamesOf(comptime FieldT: type) []const []const u8 {
     };
 }
 
+fn isReflectableNestedStruct(comptime FieldT: type) bool {
+    return switch (@typeInfo(FieldT)) {
+        .@"struct" => |s| s.layout != .@"packed",
+        else => false,
+    };
+}
+
 fn countFieldsRec(comptime T: type, comptime depth: usize) usize {
     if (depth >= MAX_REFLECT_DEPTH) return 0;
     const info = @typeInfo(T);
-    if (info != .@"struct") return 0;
+    if (info != .@"struct" or info.@"struct".layout == .@"packed") return 0;
     const s = info.@"struct";
     var total: usize = 0;
     for (s.field_names, s.field_types) |fname, ftype| {
         if (classifyLeafType(ftype, fname) != null) {
             total += 1;
-        } else if (@typeInfo(ftype) == .@"struct") {
+        } else if (isReflectableNestedStruct(ftype)) {
             total += countFieldsRec(ftype, depth + 1);
         }
     }
@@ -214,7 +241,7 @@ fn fillFieldsRec(
                 .enum_names = enames,
             };
             idx.* += 1;
-        } else if (@typeInfo(ftype) == .@"struct") {
+        } else if (isReflectableNestedStruct(ftype)) {
             fillFieldsRec(ftype, Policy, path, depth + 1, out, idx);
         }
     }
@@ -242,11 +269,13 @@ fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
 }
 
 fn writeCleanF64(writer: anytype, v: f64) !void {
+    if (!std.math.isFinite(v)) return error.NonFiniteFloat;
     const clean: f64 = if (v == 0.0) 0.0 else v;
     try writer.print("{d}", .{clean});
 }
 
 fn writeCleanF32(writer: anytype, v: f32) !void {
+    if (!std.math.isFinite(v)) return error.NonFiniteFloat;
     const clean: f32 = if (v == 0.0) 0.0 else v;
     try writer.print("{d}", .{clean});
 }
@@ -293,7 +322,7 @@ fn validateLeafValue(comptime FieldT: type, kind: FieldKind, bounds: FieldBounds
             if (!bounds.contains(@as(f64, @floatFromInt(val.u32)))) return error.OutOfBounds;
         },
         .u64 => {
-            if (!bounds.contains(@as(f64, @floatFromInt(val.u64)))) return error.OutOfBounds;
+            if (!bounds.containsU64(val.u64)) return error.OutOfBounds;
         },
         .i32 => {
             if (!bounds.contains(@as(f64, @floatFromInt(val.i32)))) return error.OutOfBounds;
@@ -323,9 +352,11 @@ fn validateLeafValue(comptime FieldT: type, kind: FieldKind, bounds: FieldBounds
 /// `Policy` must provide:
 /// - `pub fn fieldBounds(comptime path: []const u8) FieldBounds`
 /// - `pub fn validate(target: *const T) bool`
+/// And may optionally provide:
+/// - `pub fn onAfterSet(target: *T, path: []const u8) void`
 pub fn Schema(comptime T: type, comptime Policy: type) type {
     comptime {
-        assert(@typeInfo(T) == .@"struct");
+        assert(@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".layout != .@"packed");
     }
     return struct {
         const Self = @This();
@@ -378,7 +409,7 @@ pub fn Schema(comptime T: type, comptime Policy: type) type {
                             .enum_u8 => .{ .enum_u8 = @backingInt(raw) },
                         };
                     }
-                } else if (@typeInfo(ftype) == .@"struct") {
+                } else if (comptime isReflectableNestedStruct(ftype)) {
                     if (getRec(ftype, full_path, depth + 1, &@field(ptr, fname), path)) |v| {
                         return v;
                     } else |_| {}
@@ -387,7 +418,8 @@ pub fn Schema(comptime T: type, comptime Policy: type) type {
             return error.FieldNotFound;
         }
 
-        /// Atomically validates bounds, writes the field, and runs `Policy.validate(target)`.
+        /// Atomically validates bounds, writes the field, runs `Policy.validate(target)`,
+        /// and invokes optional `Policy.onAfterSet(target, path)` for coupled state updates.
         /// Any error restores the exact prior struct value before returning.
         pub fn set(target: *T, path: []const u8, val: Value) ReflectError!void {
             const prev = target.*;
@@ -398,6 +430,9 @@ pub fn Schema(comptime T: type, comptime Policy: type) type {
             if (!Policy.validate(target)) {
                 target.* = prev;
                 return error.ValidationFailed;
+            }
+            if (comptime @hasDecl(Policy, "onAfterSet")) {
+                Policy.onAfterSet(target, path);
             }
         }
 
@@ -436,7 +471,7 @@ pub fn Schema(comptime T: type, comptime Policy: type) type {
                         }
                         return;
                     }
-                } else if (@typeInfo(ftype) == .@"struct") {
+                } else if (comptime isReflectableNestedStruct(ftype)) {
                     const sub_res = setRec(ftype, full_path, depth + 1, &@field(ptr, fname), path, val);
                     if (sub_res) |_| {
                         return;
@@ -558,7 +593,7 @@ pub const NodeStylePolicy = struct {
             return .{ .min = 0.0, .max = layout.MAX_STYLE_METRIC };
         }
         if (std.mem.eql(u8, path, "font_weight")) {
-            return .{ .min = 0.0, .max = 255.0 };
+            return .{ .min = 0.0, .max = 3.0 };
         }
         return .{};
     }
@@ -611,6 +646,14 @@ pub const SpringTrackPolicy = struct {
         if (!std.math.isFinite(target.target) or @abs(target.target) > layout.MAX_COORD) return false;
         if (!std.math.isFinite(target.rel_pos)) return false;
         return SpringConfigPolicy.validate(&target.config);
+    }
+
+    /// Re-arms a settled spring track via `retarget` whenever `target` is updated so
+    /// subsequent `step()` calls animate toward the new target.
+    pub fn onAfterSet(target: *spring.SpringTrack, path: []const u8) void {
+        if (std.mem.eql(u8, path, "target")) {
+            target.retarget(target.target, target.config);
+        }
     }
 };
 
@@ -685,7 +728,7 @@ pub fn dispatchEtchInspect(
     allow_revalidate: bool,
     target: *const T,
     out_buf: []u8,
-) error{NoSpaceLeft}!EtchInspectResult {
+) error{ NoSpaceLeft, NonFiniteFloat }!EtchInspectResult {
     const outcome = surface.resolveActionById(
         expected_incarnation,
         expected_action_gen,
@@ -697,7 +740,10 @@ pub fn dispatchEtchInspect(
         return .{ .action = outcome, .bytes_written = 0 };
     }
     var writer = std.Io.Writer.fixed(out_buf);
-    Schema(T, Policy).writeValuesJson(target, &writer) catch return error.NoSpaceLeft;
+    Schema(T, Policy).writeValuesJson(target, &writer) catch |err| switch (err) {
+        error.NonFiniteFloat => return error.NonFiniteFloat,
+        else => return error.NoSpaceLeft,
+    };
     return .{ .action = outcome, .bytes_written = writer.end };
 }
 
@@ -751,7 +797,7 @@ test "comptime schemas reflect core Burin structs with zero manual registration"
     try std.testing.expect(EffectRecipeSchema.findField("corner_radius") != null);
 }
 
-test "FieldBounds handles NaN, Inf, and strict inequality boundaries" {
+test "FieldBounds handles NaN, Inf, strict inequality boundaries, and exact u64 above 2^53" {
     const b: FieldBounds = .{ .min = -1.0, .max = 1.0, .strict_min = true, .strict_max = true };
     try std.testing.expect(b.contains(0.0));
     try std.testing.expect(!b.contains(-1.0));
@@ -769,9 +815,17 @@ test "FieldBounds handles NaN, Inf, and strict inequality boundaries" {
 
     const nan_bounds: FieldBounds = .{ .min = std.math.nan(f64), .max = 1.0 };
     try std.testing.expect(!nan_bounds.contains(0.5));
+    try std.testing.expect(!nan_bounds.containsU64(0));
+
+    // Exact u64 comparison above 2^53 where f64 loses unit precision.
+    const two_pow_53: u64 = @as(u64, 1) << 53;
+    const u64_bounds: FieldBounds = .{ .min = 0.0, .max = @as(f64, @floatFromInt(two_pow_53)) };
+    try std.testing.expect(u64_bounds.containsU64(two_pow_53));
+    try std.testing.expect(!u64_bounds.containsU64(two_pow_53 + 1));
+    try std.testing.expect(!u64_bounds.containsU64(std.math.maxInt(u64)));
 }
 
-test "Schema get/set enforces bounds, enum validity, read-only fields, and atomic rollback" {
+test "Schema get/set enforces bounds, enum validity, read-only fields, spring retarget, and atomic rollback" {
     var tokens = theme.DARK;
     const orig_accent = tokens.accent;
     try ThemeTokensSchema.set(&tokens, "accent", .{ .color_rgba = .{ 0.25, 0.5, 0.75, 1.0 } });
@@ -792,26 +846,33 @@ test "Schema get/set enforces bounds, enum validity, read-only fields, and atomi
     );
     try std.testing.expectEqual(before_bad, tokens);
 
-    // NodeStyle: valid edits succeed; negative width, Inf, bad enum roll back atomically.
+    // NodeStyle: valid edits succeed; negative width, Inf, font_weight > 3, bad enum roll back atomically.
     var style: layout.NodeStyle = .{ .width = 320, .height = 240, .position = .relative };
     try NodeStyleSchema.set(&style, "width", .{ .f32 = 480.0 });
     try NodeStyleSchema.set(&style, "position", .{ .enum_u8 = @backingInt(layout.PositionMode.absolute) });
+    try NodeStyleSchema.set(&style, "font_weight", .{ .u8 = 3 });
     try std.testing.expectEqual(@as(f32, 480.0), style.width);
     try std.testing.expectEqual(layout.PositionMode.absolute, style.position);
+    try std.testing.expectEqual(@as(u8, 3), style.font_weight);
 
     const style_snap = style;
     try std.testing.expectError(error.OutOfBounds, NodeStyleSchema.set(&style, "width", .{ .f32 = -10.0 }));
     try std.testing.expectError(error.OutOfBounds, NodeStyleSchema.set(&style, "height", .{ .f32 = std.math.inf(f32) }));
+    try std.testing.expectError(error.OutOfBounds, NodeStyleSchema.set(&style, "font_weight", .{ .u8 = 4 }));
     try std.testing.expectError(error.OutOfBounds, NodeStyleSchema.set(&style, "position", .{ .enum_u8 = 99 }));
     try std.testing.expectError(error.TypeMismatch, NodeStyleSchema.set(&style, "width", .{ .bool = true }));
     try std.testing.expectEqual(style_snap, style);
 
-    // SpringTrack: nested config bounds (bounce strictly in (-1, 1)), read-only rel_pos.
+    // SpringTrack: setting target on a settled track re-arms it so step() animates value.
     var track = spring.SpringTrack.initSettled(10.0, .SNAPPY);
-    try SpringTrackSchema.set(&track, "config.bounce", .{ .f32 = 0.25 });
-    try SpringTrackSchema.set(&track, "active", .{ .bool = true });
-    try std.testing.expectEqual(@as(f32, 0.25), track.config.bounce);
+    try std.testing.expect(!track.active);
+    try SpringTrackSchema.set(&track, "target", .{ .f32 = 100.0 });
     try std.testing.expect(track.active);
+    _ = track.step(16_000_000);
+    try std.testing.expect(track.value > 10.0);
+
+    try SpringTrackSchema.set(&track, "config.bounce", .{ .f32 = 0.25 });
+    try std.testing.expectEqual(@as(f32, 0.25), track.config.bounce);
 
     const track_snap = track;
     try std.testing.expectError(error.OutOfBounds, SpringTrackSchema.set(&track, "config.bounce", .{ .f32 = 1.0 }));
@@ -859,7 +920,7 @@ test "Schema writes deterministic JSON schema with strict bounds and omits bool/
     try std.testing.expect(std.mem.indexOf(u8, ejson, "\"path\":\"kind\",\"kind\":\"enum_u8\",\"enum\":[") != null);
 }
 
-test "Etch v2 dispatch gates inspect and set_value by capabilities, incarnation, and generation" {
+test "Etch v2 dispatch gates inspect and set_value by capabilities, incarnation, generation, and JSON errors" {
     const gpa = std.testing.allocator;
     const surf = try gpa.create(etch_v2.DualTrackSurface);
     defer gpa.destroy(surf);
@@ -891,6 +952,39 @@ test "Etch v2 dispatch gates inspect and set_value by capabilities, incarnation,
     try std.testing.expectEqual(etch_v2.ActionStatus.accepted, ins_ok.action.status);
     try std.testing.expect(ins_ok.bytes_written > 0);
     try std.testing.expect(std.mem.indexOf(u8, json_buf[0..ins_ok.bytes_written], "\"width\":200") != null);
+
+    // Non-finite float returns error.NonFiniteFloat (distinct from error.NoSpaceLeft).
+    var nan_style = style;
+    nan_style.width = std.math.nan(f32);
+    try std.testing.expectError(
+        error.NonFiniteFloat,
+        dispatchEtchInspect(
+            layout.NodeStyle,
+            NodeStylePolicy,
+            surf,
+            frame.surface_incarnation,
+            frame.action_gen,
+            10,
+            false,
+            &nan_style,
+            &json_buf,
+        ),
+    );
+    var tiny_buf: [4]u8 = undefined;
+    try std.testing.expectError(
+        error.NoSpaceLeft,
+        dispatchEtchInspect(
+            layout.NodeStyle,
+            NodeStylePolicy,
+            surf,
+            frame.surface_incarnation,
+            frame.action_gen,
+            10,
+            false,
+            &style,
+            &tiny_buf,
+        ),
+    );
 
     // Valid set_value mutates target.
     const set_ok = dispatchEtchSetValue(
@@ -940,4 +1034,42 @@ test "Etch v2 dispatch gates inspect and set_value by capabilities, incarnation,
     );
     try std.testing.expectEqual(etch_v2.ActionStatus.stale_incarnation, set_stale.action.status);
     try std.testing.expectEqual(@as(f32, 16.0), style.radius);
+
+    // Sibling node change bumps action_gen: strict mode rejects; allow_revalidate succeeds.
+    const updated_nodes = [_]etch_v2.SemanticNode{
+        etch_v2.SemanticNode.init(10, "inspector-panel", caps, true, .{ 0, 0, 300, 200 }),
+        etch_v2.SemanticNode.init(11, "read-only-badge-v2", .{ .inspect = true }, false, .{ 0, 220, 120, 30 }),
+    };
+    surf.publishSemantic(&updated_nodes);
+
+    const set_stale_gen = dispatchEtchSetValue(
+        layout.NodeStyle,
+        NodeStylePolicy,
+        surf,
+        frame.surface_incarnation,
+        frame.action_gen,
+        10,
+        false,
+        &style,
+        "radius",
+        .{ .f32 = 28.0 },
+    );
+    try std.testing.expectEqual(etch_v2.ActionStatus.stale_generation, set_stale_gen.action.status);
+    try std.testing.expectEqual(@as(f32, 16.0), style.radius);
+
+    const set_reval = dispatchEtchSetValue(
+        layout.NodeStyle,
+        NodeStylePolicy,
+        surf,
+        frame.surface_incarnation,
+        frame.action_gen,
+        10,
+        true,
+        &style,
+        "radius",
+        .{ .f32 = 28.0 },
+    );
+    try std.testing.expectEqual(etch_v2.ActionStatus.accepted, set_reval.action.status);
+    try std.testing.expectEqual(@as(?ReflectError, null), set_reval.reflect_error);
+    try std.testing.expectEqual(@as(f32, 28.0), style.radius);
 }
