@@ -53,6 +53,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, "etch.zig") or
             std.mem.eql(u8, name, "etch_dom_patch.zig") or
             std.mem.eql(u8, name, "etch_v2.zig") or
+            std.mem.eql(u8, name, "etch_v2_bridge.zig") or
             std.mem.eql(u8, name, "etch_server.zig") or
             std.mem.eql(u8, name, "etch_tests.zig") or
             std.mem.eql(u8, name, "reflect.zig"))

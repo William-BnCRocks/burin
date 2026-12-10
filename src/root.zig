@@ -68,6 +68,7 @@ pub const kernel = @import("kernel.zig");
 pub const etch = @import("etch.zig");
 pub const etch_dom_patch = @import("etch_dom_patch.zig");
 pub const etch_v2 = @import("etch_v2.zig");
+pub const etch_v2_bridge = @import("etch_v2_bridge.zig");
 pub const reflect = @import("reflect.zig");
 pub const etch_server = @import("etch_server.zig");
 pub const event_inbox = @import("event_inbox.zig");
@@ -143,6 +144,7 @@ test {
     _ = etch;
     _ = etch_dom_patch;
     _ = etch_v2;
+    _ = etch_v2_bridge;
     _ = reflect;
     if (has_sluice) {
         _ = etch_server;
