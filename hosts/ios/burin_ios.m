@@ -14,6 +14,7 @@
  */
 
 #include "burin_ios_host.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -43,7 +44,8 @@ struct BurinIOSSession {
     BurinHandle         *kernel;
     EtchHandle          *etch;
     BurinAtlasHandle    *atlas;
-    BurinMobileHandle   *mobile;
+    BurinMobileHandle        *mobile;
+    BurinActionSurfaceHandle *action_surface;
     uint8_t             *rgba;
     size_t               rgba_cap;
     uint32_t             fb_w;
@@ -230,6 +232,10 @@ static void burin_ios_session_reset_fields(BurinIOSSession *s) {
     s->gpu_instanced = 0;
     s->last_instances = NULL;
     s->last_instance_count = 0;
+    if (s->action_surface) {
+        burin_action_surface_destroy(s->action_surface);
+        s->action_surface = NULL;
+    }
     if (s->mobile) {
         burin_mobile_destroy(s->mobile);
         s->mobile = NULL;
@@ -324,8 +330,9 @@ static int burin_ios_session_init_in_place(
     next.kernel = burin_kernel_create(next.rt.width, next.rt.height);
     next.etch   = burin_etch_create(next.rt.width, next.rt.height);
     next.atlas  = burin_atlas_create();
-    next.mobile = burin_mobile_create(next.rt.width, next.rt.height, next.rt.scale_factor);
-    if (!next.kernel || !next.etch || !next.atlas || !next.mobile) {
+    next.mobile         = burin_mobile_create(next.rt.width, next.rt.height, next.rt.scale_factor);
+    next.action_surface = burin_action_surface_create(next.rt.surface_id);
+    if (!next.kernel || !next.etch || !next.atlas || !next.mobile || !next.action_surface) {
         burin_ios_session_reset_fields(&next);
         return -1;
     }
@@ -1007,6 +1014,113 @@ int burin_ios_load_system_fonts(BurinAtlasHandle *atlas) {
 #endif
 }
 
+
+BurinActionSurfaceHandle *burin_ios_session_action_surface(BurinIOSSession *s) {
+    if (!s || !s->initialized) return NULL;
+    return s->action_surface;
+}
+
+int burin_ios_session_publish_actions(
+    BurinIOSSession       *s,
+    const BurinActionDesc *actions,
+    size_t                 action_count
+) {
+    if (!s || !s->initialized || !s->action_surface) return -1;
+    if (!actions && action_count > 0U) return -1;
+    return (burin_action_surface_publish(s->action_surface, actions, action_count) == 1) ? 0 : -1;
+}
+
+int burin_ios_session_poll_action(
+    BurinIOSSession  *s,
+    BurinActionEvent *out_event
+) {
+    if (!s || !s->initialized || !s->action_surface || !out_event) return -1;
+    return (int)burin_action_surface_poll_validated(s->action_surface, out_event);
+}
+
+int burin_ios_a11y_format_identifier(uint32_t action_id, char *out_buf, size_t out_cap) {
+    if (action_id == 0U || !out_buf || out_cap == 0U) return -1;
+    int n = snprintf(out_buf, out_cap, "burin.node.%u", (unsigned)action_id);
+    if (n <= 0 || (size_t)n >= out_cap) {
+        out_buf[0] = '\0';
+        return -1;
+    }
+    return n;
+}
+
+int burin_ios_a11y_project_rect(
+    const BurinActionItem *item,
+    uint32_t               logical_w,
+    uint32_t               logical_h,
+    float                  view_w,
+    float                  view_h,
+    float                 *out_x,
+    float                 *out_y,
+    float                 *out_w,
+    float                 *out_h
+) {
+    if (!item || logical_w == 0U || logical_h == 0U) return -1;
+    if (!burin_ios_is_finite(view_w) || !burin_ios_is_finite(view_h) ||
+        view_w <= 0.0f || view_h <= 0.0f) {
+        return -1;
+    }
+    if (!burin_ios_is_finite(item->x) || !burin_ios_is_finite(item->y) ||
+        !burin_ios_is_finite(item->width) || !burin_ios_is_finite(item->height) ||
+        item->width <= 0.0f || item->height <= 0.0f) {
+        return -1;
+    }
+    float sx = view_w / (float)logical_w;
+    float sy = view_h / (float)logical_h;
+    float x0 = item->x * sx;
+    float y0 = item->y * sy;
+    float x1 = (item->x + item->width) * sx;
+    float y1 = (item->y + item->height) * sy;
+    if (!burin_ios_is_finite(x0) || !burin_ios_is_finite(y0) ||
+        !burin_ios_is_finite(x1) || !burin_ios_is_finite(y1)) {
+        return -1;
+    }
+    if (x0 < 0.0f) x0 = 0.0f;
+    if (y0 < 0.0f) y0 = 0.0f;
+    if (x1 > view_w) x1 = view_w;
+    if (y1 > view_h) y1 = view_h;
+    float rw = x1 - x0;
+    float rh = y1 - y0;
+    if (rw <= 0.0f || rh <= 0.0f) return -1;
+    if (out_x) *out_x = x0;
+    if (out_y) *out_y = y0;
+    if (out_w) *out_w = rw;
+    if (out_h) *out_h = rh;
+    return 0;
+}
+
+uint32_t burin_ios_a11y_trait_flags(const BurinActionItem *item) {
+    if (!item) return 0U;
+    uint32_t flags = BURIN_IOS_A11Y_TRAIT_BUTTON;
+    if (item->checked) flags |= BURIN_IOS_A11Y_TRAIT_SELECTED;
+    if (!item->enabled) flags |= BURIN_IOS_A11Y_TRAIT_NOT_ENABLED;
+    return flags;
+}
+
+int burin_ios_a11y_activate(
+    BurinIOSSession *s,
+    uint32_t         action_id,
+    uint64_t         expected_generation
+) {
+    if (!s || !s->initialized || !s->action_surface || action_id == 0U) return -1;
+    if (burin_action_surface_generation(s->action_surface) != expected_generation) return 0;
+    return (burin_action_surface_invoke_by_id(s->action_surface, action_id, 2U) == 1) ? 1 : 0;
+}
+
+int burin_ios_a11y_focus(
+    BurinIOSSession *s,
+    uint32_t         action_id,
+    uint64_t         expected_generation
+) {
+    if (!s || !s->initialized || !s->action_surface) return -1;
+    if (burin_action_surface_generation(s->action_surface) != expected_generation) return 0;
+    return (burin_action_surface_focus_by_id(s->action_surface, action_id) == 1) ? 1 : 0;
+}
+
 /* =========================================================================
  * Default Single-Host C Shim API (wraps g_ios_default_session)
  * ========================================================================= */
@@ -1194,6 +1308,19 @@ int burin_ios_host_load_system_fonts(void) {
     return burin_ios_load_system_fonts(burin_ios_session_atlas(&g_ios_default_session));
 }
 
+BurinActionSurfaceHandle *burin_ios_host_action_surface(void) {
+    return burin_ios_session_action_surface(&g_ios_default_session);
+}
+
+int burin_ios_host_publish_actions(const BurinActionDesc *actions, size_t action_count) {
+    return burin_ios_session_publish_actions(&g_ios_default_session, actions, action_count);
+}
+
+int burin_ios_host_poll_action(BurinActionEvent *out_event) {
+    return burin_ios_session_poll_action(&g_ios_default_session, out_event);
+}
+
+
 #if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
 
 static uint8_t burin_ios_gesture_phase(UIGestureRecognizerState state) {
@@ -1245,6 +1372,14 @@ typedef struct {
     float atlas_size[2];
 } BurinIOSViewportUniform;
 
+@class BurinIOSMetalView;
+
+@interface BurinIOSAccessibilityElement : UIAccessibilityElement
+@property (nonatomic, assign) uint32_t actionId;
+@property (nonatomic, assign) uint64_t generation;
+@property (nonatomic, weak) BurinIOSMetalView *hostView;
+@end
+
 @interface BurinIOSMetalView : MTKView <MTKViewDelegate, UITextInput> {
     BurinIOSSession *_session;
     BOOL _ownsSession;
@@ -1271,6 +1406,10 @@ typedef struct {
     uint32_t _lastFailedW;
     uint32_t _lastFailedH;
     float _lastFailedScale;
+    NSArray<UIAccessibilityElement *> *_a11yElements;
+    uint64_t _a11yCacheGen;
+    CGSize _a11yCacheBounds;
+    uint64_t _lastA11yNotifiedGen;
 }
 @property (nonatomic, assign) BOOL preferGpuInstanced;
 @property (nonatomic, assign) CFTimeInterval lastFrameTime;
@@ -1347,6 +1486,10 @@ typedef struct {
     _lastFailedW = 0U;
     _lastFailedH = 0U;
     _lastFailedScale = 0.0f;
+    _a11yElements = nil;
+    _a11yCacheGen = 0ULL;
+    _a11yCacheBounds = CGSizeZero;
+    _lastA11yNotifiedGen = 0ULL;
 }
 
 - (nullable BurinIOSSession *)session {
@@ -1947,6 +2090,16 @@ typedef struct {
 
     if (burin_ios_session_step_frame(s, (uint64_t)(dt * 1e9)) < 0) return;
 
+    BurinActionSurfaceHandle *a11ySurf = burin_ios_session_action_surface(s);
+    if (a11ySurf && burin_action_surface_structure_changed(a11ySurf) == 1) {
+        uint64_t gen = burin_action_surface_generation(a11ySurf);
+        if (gen != _lastA11yNotifiedGen) {
+            _lastA11yNotifiedGen = gen;
+            _a11yElements = nil;
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, nil);
+        }
+    }
+
     if (_gpuPipeline && burin_ios_session_is_gpu_mode(s) && self.commandQueue && self.device) {
         const BurinMobileRuntime *rt = burin_ios_session_runtime_state(s);
         if (!rt || rt->width == 0U || rt->height == 0U) return;
@@ -2115,6 +2268,118 @@ typedef struct {
     [cmdBuf presentDrawable:drawable];
     [cmdBuf commit];
     _frameRingIdx += 1U;
+}
+
+/* =========================================================================
+ * UIAccessibilityContainer Projection (VoiceOver / XCUITest)
+ * ========================================================================= */
+
+- (BOOL)isAccessibilityElement {
+    return NO;
+}
+
+- (NSArray<UIAccessibilityElement *> *)burinRebuildAccessibilityElements {
+    BurinIOSSession *s = [self burinEnsureSession];
+    if (!s) return @[];
+    BurinActionSurfaceHandle *surf = burin_ios_session_action_surface(s);
+    if (!surf) return @[];
+    uint64_t gen = burin_action_surface_generation(surf);
+    CGSize bsz = self.bounds.size;
+    if (_a11yElements &&
+        _a11yCacheGen == gen &&
+        _a11yCacheBounds.width == bsz.width &&
+        _a11yCacheBounds.height == bsz.height) {
+        return _a11yElements;
+    }
+
+    const BurinMobileRuntime *rt = burin_ios_session_runtime_state(s);
+    uint32_t logicalW = (rt && rt->width > 0U) ? rt->width : 1U;
+    uint32_t logicalH = (rt && rt->height > 0U) ? rt->height : 1U;
+    size_t count = burin_action_surface_count(surf);
+    NSMutableArray<UIAccessibilityElement *> *out = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+
+    for (size_t i = 0; i < count; ++i) {
+        BurinActionItem item;
+        if (burin_action_surface_get_item(surf, i, &item) != 1) continue;
+        float px = 0.0f, py = 0.0f, pw = 0.0f, ph = 0.0f;
+        if (burin_ios_a11y_project_rect(
+                &item, logicalW, logicalH, (float)bsz.width, (float)bsz.height, &px, &py, &pw, &ph) != 0) {
+            continue;
+        }
+        BurinIOSAccessibilityElement *el =
+            [[BurinIOSAccessibilityElement alloc] initWithAccessibilityContainer:self];
+        el.actionId = item.action_id;
+        el.generation = gen;
+        el.hostView = self;
+
+        size_t labelLen = (size_t)item.label_len;
+        if (labelLen > sizeof(item.label_utf8)) labelLen = sizeof(item.label_utf8);
+        NSString *label = [[NSString alloc] initWithBytes:item.label_utf8
+                                                   length:(NSUInteger)labelLen
+                                                 encoding:NSUTF8StringEncoding];
+        el.accessibilityLabel = label ? label : @"";
+
+        char idBuf[32];
+        if (burin_ios_a11y_format_identifier(item.action_id, idBuf, sizeof(idBuf)) > 0) {
+            el.accessibilityIdentifier = [NSString stringWithUTF8String:idBuf];
+        }
+        el.accessibilityFrameInContainerSpace =
+            CGRectMake((CGFloat)px, (CGFloat)py, (CGFloat)pw, (CGFloat)ph);
+
+        uint32_t tf = burin_ios_a11y_trait_flags(&item);
+        UIAccessibilityTraits traits = UIAccessibilityTraitNone;
+        if (tf & BURIN_IOS_A11Y_TRAIT_BUTTON) traits |= UIAccessibilityTraitButton;
+        if (tf & BURIN_IOS_A11Y_TRAIT_SELECTED) traits |= UIAccessibilityTraitSelected;
+        if (tf & BURIN_IOS_A11Y_TRAIT_NOT_ENABLED) traits |= UIAccessibilityTraitNotEnabled;
+        el.accessibilityTraits = traits;
+
+        [out addObject:el];
+    }
+
+    _a11yElements = [out copy];
+    _a11yCacheGen = gen;
+    _a11yCacheBounds = bsz;
+    return _a11yElements;
+}
+
+- (nullable NSArray *)accessibilityElements {
+    return [self burinRebuildAccessibilityElements];
+}
+
+- (NSInteger)accessibilityElementCount {
+    return (NSInteger)[self burinRebuildAccessibilityElements].count;
+}
+
+- (nullable id)accessibilityElementAtIndex:(NSInteger)index {
+    NSArray<UIAccessibilityElement *> *els = [self burinRebuildAccessibilityElements];
+    if (index < 0 || (NSUInteger)index >= els.count) return nil;
+    return els[(NSUInteger)index];
+}
+
+- (NSInteger)indexOfAccessibilityElement:(id)element {
+    NSArray<UIAccessibilityElement *> *els = [self burinRebuildAccessibilityElements];
+    NSUInteger idx = [els indexOfObject:element];
+    return (idx == NSNotFound) ? NSNotFound : (NSInteger)idx;
+}
+
+@end
+
+@implementation BurinIOSAccessibilityElement
+
+- (BOOL)accessibilityActivate {
+    BurinIOSMetalView *host = self.hostView;
+    if (!host) return NO;
+    BurinIOSSession *s = [host session];
+    if (!s) return NO;
+    return burin_ios_a11y_activate(s, self.actionId, self.generation) == 1;
+}
+
+- (void)accessibilityElementDidBecomeFocused {
+    BurinIOSMetalView *host = self.hostView;
+    if (!host) return;
+    BurinIOSSession *s = [host session];
+    if (!s) return;
+    (void)burin_ios_a11y_focus(s, self.actionId, self.generation);
 }
 
 @end
