@@ -31,7 +31,8 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "sim.zig") or
             std.mem.eql(u8, name, "ui_explorer.zig") or
             std.mem.eql(u8, name, "event_inbox.zig") or
-            std.mem.eql(u8, name, "transport.zig"))
+            std.mem.eql(u8, name, "transport.zig") or
+            std.mem.eql(u8, name, "keyframe_timeline.zig"))
         {
             return "zig build test-kernel";
         }
@@ -52,7 +53,8 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "etch_dom_patch.zig") or
             std.mem.eql(u8, name, "etch_v2.zig") or
             std.mem.eql(u8, name, "etch_server.zig") or
-            std.mem.eql(u8, name, "etch_tests.zig"))
+            std.mem.eql(u8, name, "etch_tests.zig") or
+            std.mem.eql(u8, name, "reflect.zig"))
         {
             return "zig build test-etch";
         }
