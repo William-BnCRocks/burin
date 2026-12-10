@@ -34,6 +34,8 @@ pub fn build(b: *std.Build) void {
     const web_files = b.addNamedWriteFiles("burin-web");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.mjs"), "burin_dom.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/burin_dom.d.mts"), "burin_dom.d.mts");
+    _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.mjs"), "etch_v2_bridge.mjs");
+    _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.d.mts"), "etch_v2_bridge.d.mts");
 
     const header_files = b.addNamedWriteFiles("burin-headers");
     _ = header_files.addCopyFile(b.path("include/burin.h"), "burin.h");
@@ -1054,6 +1056,7 @@ pub fn build(b: *std.Build) void {
         "src/etch.zig",
         "src/etch_dom_patch.zig",
         "src/etch_v2.zig",
+        "src/etch_v2_bridge.zig",
         "src/reflect.zig",
     });
     if (enable_sluice) {
@@ -1224,6 +1227,11 @@ pub fn build(b: *std.Build) void {
     run_dom_bounds.addFileArg(b.path("tests/web_dom_bounds.mjs"));
     run_dom_bounds.setCwd(b.path("."));
     test_web_step.dependOn(&run_dom_bounds.step);
+
+    const run_etch_v2_bridge = b.addSystemCommand(&.{"node"});
+    run_etch_v2_bridge.addFileArg(b.path("tests/web_etch_v2_bridge.mjs"));
+    run_etch_v2_bridge.setCwd(b.path("."));
+    test_web_step.dependOn(&run_etch_v2_bridge.step);
 
     const audit_step = b.step("audit", "Run all unit/DST/chaos-oracle tests + Win32 C11 host cross-compile audit");
     audit_step.dependOn(&run_mod_tests.step);
