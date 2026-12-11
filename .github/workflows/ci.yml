@@ -27,6 +27,8 @@ jobs:
           version: 0.17.1
       - name: Run full audit suite
         run: zig build audit -j2 --summary all
+      - name: Run Sinebar verification and adversarial trace replay matrix
+        run: zig build audit-sinebar -Denable-audit=true -Dsluice=false --summary all
       - name: Run live D-Bus Linux tray test
         run: zig build test-linux-tray-dbus
       - name: Run hostile consumer smoke tests (1MB stack)
@@ -35,6 +37,13 @@ jobs:
       - name: Run hostile consumer smoke binary (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build run --summary all
+      - name: Run clean downstream Burin + Sluice build from empty package cache
+        working-directory: examples/burin_sluice_smoke
+        run: |
+          EMPTY_CACHE="$(mktemp -d)"
+          trap 'rm -rf "$EMPTY_CACHE"' EXIT
+          ZIG_GLOBAL_CACHE_DIR="$EMPTY_CACHE" zig build test --summary all
+          ZIG_GLOBAL_CACHE_DIR="$EMPTY_CACHE" zig build run --summary all
       - name: Build freestanding wasm32 module
         run: zig build wasm
       - name: Run web host adversarial driver
@@ -90,6 +99,21 @@ jobs:
       - name: Run hostile consumer smoke binary (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build run --summary all
+      - name: Run clean downstream Burin + Sluice build from empty package cache
+        working-directory: examples/burin_sluice_smoke
+        shell: pwsh
+        run: |
+          $emptyCache = Join-Path $env:TEMP ("burin-sluice-cache-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $emptyCache | Out-Null
+          try {
+            $env:ZIG_GLOBAL_CACHE_DIR = $emptyCache
+            zig build test --summary all
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            zig build run --summary all
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $emptyCache
+          }
 
   test-macos-ios:
     name: macOS Tests & iOS Simulator Cross-Compile

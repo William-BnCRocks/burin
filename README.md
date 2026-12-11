@@ -126,6 +126,9 @@ pub fn main() !void {
 # Run all unit, C-ABI, parity, and simulation tests + Win32 C11 host check
 zig build audit -j2 --summary all
 
+# Run Sinebar verification oracles, contracts, and adversarial trace replay (Debug/ReleaseSafe/ReleaseFast)
+zig build audit-sinebar -Denable-audit=true -Dsluice=false --summary all
+
 # Build only the C-ABI static library (zig-out/lib/libburin.a)
 zig build lib
 
@@ -149,3 +152,33 @@ uint8_t json[4096];
 uint32_t len = burin_etch_semantic_json(comp, json, sizeof(json));
 burin_etch_destroy(comp);
 ```
+
+### Pinning Burin and Sluice Together (`Zig 0.17.1`)
+
+To pin both Burin and Sluice by immutable Git revision in a downstream application's `build.zig.zon`, generate both hashes with `zig fetch --save`:
+
+```bash
+zig fetch --save "git+https://github.com/William-BnCRocks/burin#<burin-commit-or-tag>"
+zig fetch --save "git+https://github.com/William-BnCRocks/sluice#v0.2.0"
+```
+
+Wire both dependencies in `build.zig` using Sluice's `.profile = .core` profile:
+
+```zig
+const burin_dep = b.dependency("burin", .{
+    .target = target,
+    .optimize = optimize,
+    .sluice = true,
+});
+const sluice_dep = b.dependency("sluice", .{
+    .target = target,
+    .optimize = optimize,
+    .profile = .core,
+});
+
+root_mod.addImport("burin", burin_dep.module("burin"));
+root_mod.addImport("core_io", sluice_dep.module("core_io"));
+root_mod.addImport("realtime", sluice_dep.module("realtime"));
+```
+
+See `examples/burin_sluice_smoke/` for a self-contained downstream consumer verified from an empty package cache on both Linux and Windows in CI.
