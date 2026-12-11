@@ -402,6 +402,198 @@ pub const CpuOracleBackend = struct {
     }
 };
 
+pub const DeviceLossKind = enum(u8) {
+    none = 0,
+    dxgi_device_removed = 1,
+    vk_out_of_date = 2,
+    metal_context_lost = 3,
+    webgl_context_lost = 4,
+};
+
+pub const SubmitError = error{
+    DeviceLost,
+    SurfaceOutOfDate,
+};
+
+pub const RecoveryError = SubmitError || error{
+    RebuildFailed,
+};
+
+pub const BackendResetState = struct {
+    epoch: u64 = 0,
+    resets_completed: u32 = 0,
+    last_loss_kind: DeviceLossKind = .none,
+    surface_width: u32 = 0,
+    surface_height: u32 = 0,
+    atlas_invalidated: bool = false,
+    backdrop_invalidated: bool = false,
+
+    pub fn recordLoss(self: *BackendResetState, kind: DeviceLossKind) void {
+        std.debug.assert(kind != .none);
+        self.last_loss_kind = kind;
+        self.atlas_invalidated = true;
+        self.backdrop_invalidated = true;
+    }
+
+    pub fn completeReset(self: *BackendResetState, width: u32, height: u32) void {
+        self.epoch += 1;
+        self.resets_completed += 1;
+        self.surface_width = width;
+        self.surface_height = height;
+        self.atlas_invalidated = false;
+        self.backdrop_invalidated = false;
+    }
+};
+
+pub const ResettableBackend = struct {
+    render: RenderBackend,
+    submit_fallible_fn: *const fn (
+        ctx: *anyopaque,
+        upload: *const FrameUpload,
+        atlas: ?*const atlas_mod.GlyphAtlas,
+        out_fb: *cpu_raster.Framebuffer,
+    ) SubmitError!void,
+    reset_fn: *const fn (
+        ctx: *anyopaque,
+        width: u32,
+        height: u32,
+        atlas: ?*atlas_mod.GlyphAtlas,
+        image_atlas: ?*image_atlas_mod.ImageAtlas,
+    ) void,
+
+    pub fn submitChecked(
+        self: ResettableBackend,
+        upload: *const FrameUpload,
+        atlas: ?*const atlas_mod.GlyphAtlas,
+        out_fb: *cpu_raster.Framebuffer,
+    ) SubmitError!void {
+        return self.submit_fallible_fn(self.render.ctx, upload, atlas, out_fb);
+    }
+
+    pub fn reset(
+        self: ResettableBackend,
+        width: u32,
+        height: u32,
+        atlas: ?*atlas_mod.GlyphAtlas,
+        image_atlas: ?*image_atlas_mod.ImageAtlas,
+    ) void {
+        self.reset_fn(self.render.ctx, width, height, atlas, image_atlas);
+    }
+
+    pub const MAX_RECOVERY_RETRIES: u32 = 8;
+
+    pub fn submitWithRecovery(
+        self: ResettableBackend,
+        upload: *const FrameUpload,
+        atlas: ?*atlas_mod.GlyphAtlas,
+        image_atlas: ?*image_atlas_mod.ImageAtlas,
+        out_fb: *cpu_raster.Framebuffer,
+        max_retries: u32,
+        rebuild_ctx: ?*anyopaque,
+        rebuild_fn: ?*const fn (ctx: ?*anyopaque, atlas: ?*atlas_mod.GlyphAtlas, image_atlas: ?*image_atlas_mod.ImageAtlas) RecoveryError!void,
+    ) RecoveryError!u32 {
+        std.debug.assert(max_retries <= MAX_RECOVERY_RETRIES);
+        var attempt: u32 = 0;
+        while (attempt <= max_retries) : (attempt += 1) {
+            if (self.submitChecked(upload, atlas, out_fb)) |_| {
+                return attempt;
+            } else |err| {
+                if (attempt >= max_retries) return err;
+                self.reset(out_fb.width, out_fb.height, atlas, image_atlas);
+                if (rebuild_fn) |rf| {
+                    try rf(rebuild_ctx, atlas, image_atlas);
+                }
+            }
+        }
+        unreachable;
+    }
+};
+
+pub const FaultableOracleBackend = struct {
+    oracle: CpuOracleBackend = .{},
+    reset_state: BackendResetState = .{},
+    armed_loss: DeviceLossKind = .none,
+    armed_remaining: u32 = 0,
+
+    pub fn armLoss(self: *FaultableOracleBackend, kind: DeviceLossKind, count: u32) void {
+        std.debug.assert(kind != .none and count > 0);
+        self.armed_loss = kind;
+        self.armed_remaining = count;
+    }
+
+    pub fn resettable(self: *FaultableOracleBackend) ResettableBackend {
+        return .{
+            .render = .{
+                .kind = .cpu_reference,
+                .ctx = self,
+                .submit_fn = submitInfallibleImpl,
+            },
+            .submit_fallible_fn = submitFallibleImpl,
+            .reset_fn = resetImpl,
+        };
+    }
+
+    fn submitInfallibleImpl(
+        ctx: *anyopaque,
+        upload: *const FrameUpload,
+        atlas: ?*const atlas_mod.GlyphAtlas,
+        out_fb: *cpu_raster.Framebuffer,
+    ) void {
+        const self: *FaultableOracleBackend = @ptrCast(@alignCast(ctx));
+        self.oracle.backend().submit(upload, atlas, out_fb);
+    }
+
+    fn submitFallibleImpl(
+        ctx: *anyopaque,
+        upload: *const FrameUpload,
+        atlas: ?*const atlas_mod.GlyphAtlas,
+        out_fb: *cpu_raster.Framebuffer,
+    ) SubmitError!void {
+        const self: *FaultableOracleBackend = @ptrCast(@alignCast(ctx));
+        if (self.armed_remaining > 0 and self.armed_loss != .none) {
+            const kind = self.armed_loss;
+            self.armed_remaining -= 1;
+            if (self.armed_remaining == 0) {
+                self.armed_loss = .none;
+            }
+            self.reset_state.recordLoss(kind);
+            if (self.oracle.backdrop_scratch) |bp| {
+                @memset(bp, 0xCC);
+            }
+            @memset(out_fb.pixels, 0);
+            return switch (kind) {
+                .vk_out_of_date => error.SurfaceOutOfDate,
+                .dxgi_device_removed, .metal_context_lost, .webgl_context_lost => error.DeviceLost,
+                .none => unreachable,
+            };
+        }
+        self.oracle.backend().submit(upload, atlas, out_fb);
+    }
+
+    fn resetImpl(
+        ctx: *anyopaque,
+        width: u32,
+        height: u32,
+        atlas: ?*atlas_mod.GlyphAtlas,
+        image_atlas: ?*image_atlas_mod.ImageAtlas,
+    ) void {
+        const self: *FaultableOracleBackend = @ptrCast(@alignCast(ctx));
+        if (self.oracle.backdrop_scratch) |bp| {
+            @memset(bp, 0);
+        }
+        if (self.oracle.scratch) |sc| {
+            @memset(sc, 0);
+        }
+        if (atlas) |ga| {
+            ga.clearShelf();
+        }
+        if (image_atlas) |ia| {
+            ia.reset();
+        }
+        self.reset_state.completeReset(width, height);
+    }
+};
+
 test "gpu frame upload batches instances and submits through RenderBackend vtable" {
     const gpa = std.testing.allocator;
     const upload = try gpa.create(FrameUpload);
@@ -622,4 +814,95 @@ test "gpu FrameUpload allows independent draw lists on effect-free frames and re
     try upload.pushEffect(.{ .kind = .nop, .z_order = 20 });
     try upload.pushInstances(&list_b);
     try std.testing.expectError(error.NonMonotonicZOrder, upload.validateEffects());
+}
+
+test "FaultableOracleBackend recovers from device loss during active EffectPass backdrop capture" {
+    const gpa = std.testing.allocator;
+    const upload = try gpa.create(FrameUpload);
+    defer gpa.destroy(upload);
+
+    const w: u32 = 32;
+    const h: u32 = 32;
+    const px_len: usize = @as(usize, w) * @as(usize, h) * 4;
+    const pix_pristine = try gpa.alloc(u8, px_len);
+    defer gpa.free(pix_pristine);
+    const pix_victim = try gpa.alloc(u8, px_len);
+    defer gpa.free(pix_victim);
+    const backdrop_pristine = try gpa.alloc(u8, px_len);
+    defer gpa.free(backdrop_pristine);
+    const backdrop_victim = try gpa.alloc(u8, px_len);
+    defer gpa.free(backdrop_victim);
+
+    upload.reset(w, h, theme.DARK.bg, 1);
+    const bg_rect = [_]instance.Instance{
+        .{
+            .rect = .{ 2, 2, 28, 28 },
+            .radii = .{ 4, 4, 4, 4 },
+            .fill_rgba = .{ 0.15, 0.35, 0.75, 1.0 },
+            .z_order = 1,
+        },
+    };
+    const fg_rect = [_]instance.Instance{
+        .{
+            .rect = .{ 8, 8, 16, 16 },
+            .radii = .{ 4, 4, 4, 4 },
+            .fill_rgba = .{ 0.9, 0.3, 0.2, 0.85 },
+            .z_order = 3,
+        },
+    };
+    const recipe = try effect_ir.EffectRecipe.backdropBlurRefract(
+        .{ 6, 6, 20, 20 },
+        4.0,
+        2.0,
+        1.0,
+        0.5,
+        .{ 0.1, 0.2, 0.4, 0.25 },
+        0.3,
+    );
+    try upload.pushInstancesForEffects(&bg_rect);
+    try upload.pushCaptureBackdrop(2);
+    try upload.pushEffect(EffectOp.applyRecipe(2, recipe));
+    try upload.pushInstancesForEffects(&fg_rect);
+
+    var fb_pristine = cpu_raster.Framebuffer.init(w, h, pix_pristine);
+    var pristine_oracle: CpuOracleBackend = .{ .backdrop_scratch = backdrop_pristine };
+    pristine_oracle.backend().submit(upload, null, &fb_pristine);
+
+    var fb_victim = cpu_raster.Framebuffer.init(w, h, pix_victim);
+    var faultable: FaultableOracleBackend = .{
+        .oracle = .{ .backdrop_scratch = backdrop_victim },
+    };
+    faultable.armLoss(.webgl_context_lost, 2);
+
+    const retries = try faultable.resettable().submitWithRecovery(upload, null, null, &fb_victim, 4, null, null);
+    try std.testing.expectEqual(@as(u32, 2), retries);
+    try std.testing.expectEqual(@as(u64, 2), faultable.reset_state.epoch);
+    try std.testing.expectEqual(@as(u32, 2), faultable.reset_state.resets_completed);
+    try std.testing.expectEqual(DeviceLossKind.webgl_context_lost, faultable.reset_state.last_loss_kind);
+    try std.testing.expect(!faultable.reset_state.atlas_invalidated);
+    try std.testing.expect(!faultable.reset_state.backdrop_invalidated);
+    try std.testing.expectEqual(fb_pristine.hash64(), fb_victim.hash64());
+}
+
+test "ResettableBackend returns error when recovery retries are exhausted" {
+    const gpa = std.testing.allocator;
+    const upload = try gpa.create(FrameUpload);
+    defer gpa.destroy(upload);
+    upload.reset(16, 16, theme.DARK.bg, 1);
+
+    var pix: [16 * 16 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(16, 16, &pix);
+    var faultable: FaultableOracleBackend = .{};
+    faultable.armLoss(.dxgi_device_removed, 4);
+
+    try std.testing.expectError(
+        error.DeviceLost,
+        faultable.resettable().submitWithRecovery(upload, null, null, &fb, 2, null, null),
+    );
+    try std.testing.expectEqual(@as(u32, 2), faultable.reset_state.resets_completed);
+    try std.testing.expect(faultable.reset_state.atlas_invalidated);
+
+    faultable.reset_state.completeReset(0, 0);
+    try std.testing.expectEqual(@as(u32, 0), faultable.reset_state.surface_width);
+    try std.testing.expectEqual(@as(u32, 0), faultable.reset_state.surface_height);
 }
