@@ -7,7 +7,7 @@ const layout = @import("layout.zig");
 pub const MULTIPLEX_MAGIC: u32 = 0x32565445; // "ETV2" in little-endian wire order
 pub const MULTIPLEX_VERSION: u16 = 2;
 pub const MAX_SURFACE_NODES: usize = 32;
-pub const MAX_RETAINED_SNAPSHOTS: usize = 16;
+pub const MAX_RETAINED_SNAPSHOTS: usize = 8;
 pub const MAX_LATCHED_GESTURES: usize = 16;
 pub const RELIABLE_INPUT_CAP: usize = 64;
 pub const MAX_NODE_LABEL: usize = 64;
@@ -429,6 +429,8 @@ pub const GestureLatchStatus = enum(u8) {
     not_latched = 3,
     already_latched = 4,
     capacity_full = 5,
+    target_not_found = 6,
+    target_stale = 7,
 };
 
 pub const LatchedGesture = struct {
@@ -790,12 +792,18 @@ pub const DualTrackSurface = struct {
         if (expected_incarnation != latest.surface_incarnation) {
             return .{ .status = .stale_incarnation, .gesture_id = gesture_id, .latest_frame = latest };
         }
+        var origin_snap: ?*const HitTestSnapshot = null;
         if (latest.presentation_frame_id == 0) {
             if (expected_frame_id != 0) {
                 return .{ .status = .expired_frame, .gesture_id = gesture_id, .latest_frame = latest };
             }
-        } else if (expected_frame_id == 0 or self.findRetainedSnapshot(expected_frame_id) == null) {
-            return .{ .status = .expired_frame, .gesture_id = gesture_id, .latest_frame = latest };
+        } else {
+            if (expected_frame_id == 0) {
+                return .{ .status = .expired_frame, .gesture_id = gesture_id, .latest_frame = latest };
+            }
+            origin_snap = self.findRetainedSnapshot(expected_frame_id) orelse {
+                return .{ .status = .expired_frame, .gesture_id = gesture_id, .latest_frame = latest };
+            };
         }
         var free_slot: ?*LatchedGesture = null;
         for (&self.latched_gestures) |*g| {
@@ -811,13 +819,45 @@ pub const DualTrackSurface = struct {
                 free_slot = g;
             }
         }
+        const target_inc: u64 = if (target_node_id != 0) blk: {
+            const live = self.findLiveItem(target_node_id) orelse {
+                return .{
+                    .status = .target_not_found,
+                    .gesture_id = gesture_id,
+                    .target_node_id = target_node_id,
+                    .latest_frame = latest,
+                };
+            };
+            if (origin_snap) |snap| {
+                var snap_inc: ?u64 = null;
+                for (0..snap.item_count) |i| {
+                    if (snap.items[i].action_id == target_node_id) {
+                        snap_inc = snap.node_incarnations[i];
+                        break;
+                    }
+                }
+                const expected_node_inc = snap_inc orelse {
+                    return .{
+                        .status = .target_not_found,
+                        .gesture_id = gesture_id,
+                        .target_node_id = target_node_id,
+                        .latest_frame = latest,
+                    };
+                };
+                if (expected_node_inc != live.node_incarnation) {
+                    return .{
+                        .status = .target_stale,
+                        .gesture_id = gesture_id,
+                        .target_node_id = target_node_id,
+                        .latest_frame = latest,
+                    };
+                }
+            }
+            break :blk live.node_incarnation;
+        } else 0;
         const slot = free_slot orelse {
             return .{ .status = .capacity_full, .gesture_id = gesture_id, .latest_frame = latest };
         };
-        const target_inc: u64 = if (target_node_id != 0) blk: {
-            const live = self.findLiveItem(target_node_id);
-            break :blk if (live) |item| item.node_incarnation else 0;
-        } else 0;
         slot.* = .{
             .active = true,
             .gesture_id = gesture_id,
@@ -847,6 +887,24 @@ pub const DualTrackSurface = struct {
         const g = self.findLatchedGesture(gesture_id) orelse {
             return .{ .status = .not_latched, .gesture_id = gesture_id, .latest_frame = latest };
         };
+        if (g.target_node_id != 0) {
+            const live = self.findLiveItem(g.target_node_id) orelse {
+                return .{
+                    .status = .target_stale,
+                    .gesture_id = gesture_id,
+                    .target_node_id = g.target_node_id,
+                    .latest_frame = latest,
+                };
+            };
+            if (live.node_incarnation != g.target_node_incarnation) {
+                return .{
+                    .status = .target_stale,
+                    .gesture_id = gesture_id,
+                    .target_node_id = g.target_node_id,
+                    .latest_frame = latest,
+                };
+            }
+        }
         return .{
             .status = .accepted,
             .gesture_id = gesture_id,
@@ -869,7 +927,7 @@ pub const DualTrackSurface = struct {
                 const target_id = g.target_node_id;
                 g.* = .{};
                 assert(self.latched_gesture_count > 0);
-                self.latched_gesture_count -= 1;
+                self.latched_gesture_count -|= 1;
                 return .{
                     .status = .accepted,
                     .gesture_id = gesture_id,
@@ -1711,7 +1769,7 @@ test "DualTrackSurface.presentFrame does not retain truncated hit-test snapshot 
 }
 
 test "DualTrackSurface gesture latching survives frame expiry and action_gen churn and clears on recreate" {
-    try std.testing.expect(@sizeOf(DualTrackSurface) <= 100 * 1024);
+    try std.testing.expect(@sizeOf(DualTrackSurface) <= 64 * 1024);
 
     const alloc = std.testing.allocator;
     const surf = try alloc.create(DualTrackSurface);
@@ -1795,4 +1853,53 @@ test "DualTrackSurface gesture latching survives frame expiry and action_gen chu
         GestureLatchStatus.not_latched,
         surf.continueGesture(surf.frame.surface_incarnation, 1).status,
     );
+}
+
+test "DualTrackSurface gesture latching rejects missing targets and reused node incarnations" {
+    const alloc = std.testing.allocator;
+    const surf = try alloc.create(DualTrackSurface);
+    defer alloc.destroy(surf);
+    surf.initInPlace(11, ActionCapabilities.uiButton(), .media_frame);
+
+    const btn_a = SemanticNode.init(42, "Save", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 40 });
+    surf.publishSemantic(&.{btn_a});
+    const f1 = surf.presentFrame(640, 480, 0xA001, true);
+
+    try std.testing.expectEqual(
+        GestureLatchStatus.target_not_found,
+        surf.beginGesture(f1.surface_incarnation, f1.presentation_frame_id, 5, 999).status,
+    );
+    try std.testing.expectEqual(@as(usize, 0), surf.latched_gesture_count);
+
+    try std.testing.expectEqual(
+        GestureLatchStatus.accepted,
+        surf.beginGesture(f1.surface_incarnation, f1.presentation_frame_id, 5, 42).status,
+    );
+    try std.testing.expectEqual(
+        GestureLatchStatus.accepted,
+        surf.continueGesture(f1.surface_incarnation, 5).status,
+    );
+
+    surf.publishSemantic(&.{});
+    try std.testing.expectEqual(
+        GestureLatchStatus.target_stale,
+        surf.continueGesture(f1.surface_incarnation, 5).status,
+    );
+
+    const btn_reused = SemanticNode.init(42, "Delete", ActionCapabilities.uiButton(), true, .{ 10, 10, 80, 40 });
+    surf.publishSemantic(&.{btn_reused});
+    try std.testing.expectEqual(
+        GestureLatchStatus.target_stale,
+        surf.continueGesture(f1.surface_incarnation, 5).status,
+    );
+
+    try std.testing.expectEqual(
+        GestureLatchStatus.target_stale,
+        surf.beginGesture(f1.surface_incarnation, f1.presentation_frame_id, 6, 42).status,
+    );
+    try std.testing.expectEqual(
+        GestureLatchStatus.accepted,
+        surf.endGesture(f1.surface_incarnation, 5).status,
+    );
+    surf.assertGestureInvariants();
 }
