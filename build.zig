@@ -1323,6 +1323,18 @@ pub fn build(b: *std.Build) void {
                         b.path("tests/sinebar_contracts.zig"),
                     },
                 });
+                sinebar_build.addAuditMatrix(b, audit_sinebar_step, .{
+                    .name = "burin-sinebar-adversarial-replay",
+                    .root_source_file = b.path("tests/sinebar_adversarial_replay.zig"),
+                    .target = target,
+                    .imports = &.{
+                        .{ .name = "burin", .module = burin_oracle_mod },
+                        .{ .name = "sinebar", .module = sinebar_dep.module("sinebar") },
+                    },
+                    .fmt_paths = &.{
+                        b.path("tests/sinebar_adversarial_replay.zig"),
+                    },
+                });
             }
         }
         audit_step.dependOn(audit_sinebar_step);
