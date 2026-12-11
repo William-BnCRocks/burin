@@ -7,7 +7,8 @@ const layout = @import("layout.zig");
 pub const MULTIPLEX_MAGIC: u32 = 0x32565445; // "ETV2" in little-endian wire order
 pub const MULTIPLEX_VERSION: u16 = 2;
 pub const MAX_SURFACE_NODES: usize = 32;
-pub const MAX_RETAINED_SNAPSHOTS: usize = 8;
+pub const MAX_RETAINED_SNAPSHOTS: usize = 16;
+pub const MAX_LATCHED_GESTURES: usize = 16;
 pub const RELIABLE_INPUT_CAP: usize = 64;
 pub const MAX_NODE_LABEL: usize = 64;
 pub const MAX_MULTIPLEX_PAYLOAD_LEN: usize = 16 * 1024 * 1024; // 16 MiB bounded frame payload cap
@@ -421,6 +422,31 @@ pub const ActionOutcome = struct {
     latest_frame: FrameIdentity = .{},
 };
 
+pub const GestureLatchStatus = enum(u8) {
+    accepted = 0,
+    stale_incarnation = 1,
+    expired_frame = 2,
+    not_latched = 3,
+    already_latched = 4,
+    capacity_full = 5,
+};
+
+pub const LatchedGesture = struct {
+    active: bool = false,
+    gesture_id: u64 = 0,
+    surface_incarnation: u64 = 0,
+    origin_frame_id: u64 = 0,
+    target_node_id: u32 = 0,
+    target_node_incarnation: u64 = 0,
+};
+
+pub const GestureOutcome = struct {
+    status: GestureLatchStatus = .not_latched,
+    gesture_id: u64 = 0,
+    target_node_id: u32 = 0,
+    latest_frame: FrameIdentity = .{},
+};
+
 pub const MediaFrameSlot = struct {
     valid: bool = false,
     frame: FrameIdentity = .{},
@@ -458,6 +484,9 @@ pub const DualTrackSurface = struct {
     input_tail: usize = 0,
     next_wire_seq: u64 = 1,
 
+    latched_gestures: [MAX_LATCHED_GESTURES]LatchedGesture = @splat(.{}),
+    latched_gesture_count: usize = 0,
+
     /// Initializes a `DualTrackSurface` with a fresh, globally monotonic `surface_incarnation`
     /// allocated outside the struct's lifetime so destroying and re-creating a surface for the
     /// same `surface_id` never restarts `surface_incarnation` at `1`.
@@ -493,6 +522,7 @@ pub const DualTrackSurface = struct {
         self.input_head = 0;
         self.input_tail = 0;
         self.next_wire_seq = 1;
+        self.clearLatchedGestures();
     }
 
     /// Initializes a `DualTrackSurface` with an explicit caller-supplied `surface_incarnation`
@@ -506,24 +536,46 @@ pub const DualTrackSurface = struct {
         mode: PresentationMode,
         surface_incarnation: u64,
     ) error{InvalidIncarnation}!DualTrackSurface {
+        var out: DualTrackSurface = undefined;
+        try out.initWithIncarnationInPlace(surface_id, surface_capabilities, mode, surface_incarnation);
+        return out;
+    }
+
+    pub fn initWithIncarnationInPlace(
+        self: *DualTrackSurface,
+        surface_id: u32,
+        surface_capabilities: ActionCapabilities,
+        mode: PresentationMode,
+        surface_incarnation: u64,
+    ) error{InvalidIncarnation}!void {
         if (surface_incarnation > MAX_EXPLICIT_SURFACE_INCARNATION) return error.InvalidIncarnation;
         const sid = if (surface_id != 0) surface_id else 1;
         const inc: u64 = if (surface_incarnation != 0) blk: {
             try claimExplicitSurfaceIncarnation(surface_incarnation);
             break :blk surface_incarnation;
         } else nextSurfaceIncarnation();
-        return .{
-            .surface_id = sid,
-            .surface_capabilities = surface_capabilities,
-            .presentation_mode = mode,
-            .action_surface = a11y.ActionSurface.init(sid),
-            .frame = .{
-                .surface_incarnation = inc,
-                .presentation_frame_id = 0,
-                .hit_test_snapshot_id = 0,
-                .action_gen = 0,
-            },
+        self.surface_id = sid;
+        self.surface_capabilities = surface_capabilities;
+        self.presentation_mode = mode;
+        self.frame = .{
+            .surface_incarnation = inc,
+            .presentation_frame_id = 0,
+            .hit_test_snapshot_id = 0,
+            .action_gen = 0,
         };
+        self.action_surface.initInPlace(sid);
+        for (&self.snapshots) |*sn| sn.* = .{};
+        self.snapshot_write_cursor = 0;
+        self.last_retained_snapshot_slot = 0;
+        self.has_retained_snapshot = false;
+        self.next_hit_test_snapshot_id = 1;
+        self.pending_media = .{};
+        self.dropped_media_frames = 0;
+        for (&self.input_ring) |*cmd| cmd.* = .{};
+        self.input_head = 0;
+        self.input_tail = 0;
+        self.next_wire_seq = 1;
+        self.clearLatchedGestures();
     }
 
     /// Simulates destroying and recreating a surface reusing the same `surface_id`.
@@ -549,6 +601,7 @@ pub const DualTrackSurface = struct {
         self.last_retained_snapshot_slot = 0;
         self.has_retained_snapshot = false;
         self.pending_media.valid = false;
+        self.clearLatchedGestures();
     }
 
     fn currentFrame(self: *const DualTrackSurface) FrameIdentity {
@@ -707,6 +760,137 @@ pub const DualTrackSurface = struct {
             }
         }
         return null;
+    }
+
+    pub fn clearLatchedGestures(self: *DualTrackSurface) void {
+        for (&self.latched_gestures) |*g| g.* = .{};
+        self.latched_gesture_count = 0;
+    }
+
+    pub fn findLatchedGesture(self: *const DualTrackSurface, gesture_id: u64) ?*const LatchedGesture {
+        for (&self.latched_gestures) |*g| {
+            if (g.active and
+                g.surface_incarnation == self.frame.surface_incarnation and
+                g.gesture_id == gesture_id)
+            {
+                return g;
+            }
+        }
+        return null;
+    }
+
+    pub fn beginGesture(
+        self: *DualTrackSurface,
+        expected_incarnation: u64,
+        expected_frame_id: u64,
+        gesture_id: u64,
+        target_node_id: u32,
+    ) GestureOutcome {
+        const latest = self.currentFrame();
+        if (expected_incarnation != latest.surface_incarnation) {
+            return .{ .status = .stale_incarnation, .gesture_id = gesture_id, .latest_frame = latest };
+        }
+        if (latest.presentation_frame_id == 0) {
+            if (expected_frame_id != 0) {
+                return .{ .status = .expired_frame, .gesture_id = gesture_id, .latest_frame = latest };
+            }
+        } else if (expected_frame_id == 0 or self.findRetainedSnapshot(expected_frame_id) == null) {
+            return .{ .status = .expired_frame, .gesture_id = gesture_id, .latest_frame = latest };
+        }
+        var free_slot: ?*LatchedGesture = null;
+        for (&self.latched_gestures) |*g| {
+            if (g.active and g.surface_incarnation == latest.surface_incarnation and g.gesture_id == gesture_id) {
+                return .{
+                    .status = .already_latched,
+                    .gesture_id = gesture_id,
+                    .target_node_id = g.target_node_id,
+                    .latest_frame = latest,
+                };
+            }
+            if (!g.active and free_slot == null) {
+                free_slot = g;
+            }
+        }
+        const slot = free_slot orelse {
+            return .{ .status = .capacity_full, .gesture_id = gesture_id, .latest_frame = latest };
+        };
+        const target_inc: u64 = if (target_node_id != 0) blk: {
+            const live = self.findLiveItem(target_node_id);
+            break :blk if (live) |item| item.node_incarnation else 0;
+        } else 0;
+        slot.* = .{
+            .active = true,
+            .gesture_id = gesture_id,
+            .surface_incarnation = latest.surface_incarnation,
+            .origin_frame_id = expected_frame_id,
+            .target_node_id = target_node_id,
+            .target_node_incarnation = target_inc,
+        };
+        self.latched_gesture_count += 1;
+        return .{
+            .status = .accepted,
+            .gesture_id = gesture_id,
+            .target_node_id = target_node_id,
+            .latest_frame = latest,
+        };
+    }
+
+    pub fn continueGesture(
+        self: *const DualTrackSurface,
+        expected_incarnation: u64,
+        gesture_id: u64,
+    ) GestureOutcome {
+        const latest = self.currentFrame();
+        if (expected_incarnation != latest.surface_incarnation) {
+            return .{ .status = .stale_incarnation, .gesture_id = gesture_id, .latest_frame = latest };
+        }
+        const g = self.findLatchedGesture(gesture_id) orelse {
+            return .{ .status = .not_latched, .gesture_id = gesture_id, .latest_frame = latest };
+        };
+        return .{
+            .status = .accepted,
+            .gesture_id = gesture_id,
+            .target_node_id = g.target_node_id,
+            .latest_frame = latest,
+        };
+    }
+
+    pub fn endGesture(
+        self: *DualTrackSurface,
+        expected_incarnation: u64,
+        gesture_id: u64,
+    ) GestureOutcome {
+        const latest = self.currentFrame();
+        if (expected_incarnation != latest.surface_incarnation) {
+            return .{ .status = .stale_incarnation, .gesture_id = gesture_id, .latest_frame = latest };
+        }
+        for (&self.latched_gestures) |*g| {
+            if (g.active and g.surface_incarnation == latest.surface_incarnation and g.gesture_id == gesture_id) {
+                const target_id = g.target_node_id;
+                g.* = .{};
+                assert(self.latched_gesture_count > 0);
+                self.latched_gesture_count -= 1;
+                return .{
+                    .status = .accepted,
+                    .gesture_id = gesture_id,
+                    .target_node_id = target_id,
+                    .latest_frame = latest,
+                };
+            }
+        }
+        return .{ .status = .not_latched, .gesture_id = gesture_id, .latest_frame = latest };
+    }
+
+    pub fn assertGestureInvariants(self: *const DualTrackSurface) void {
+        assert(self.latched_gesture_count <= MAX_LATCHED_GESTURES);
+        var active_count: usize = 0;
+        for (&self.latched_gestures) |*g| {
+            if (g.active) {
+                assert(g.surface_incarnation == self.frame.surface_incarnation);
+                active_count += 1;
+            }
+        }
+        assert(active_count == self.latched_gesture_count);
     }
 
     /// Resolves an ID-addressed action (`invokeById`, `pickById`, `setValueById`, etc.).
@@ -1524,4 +1708,91 @@ test "DualTrackSurface.presentFrame does not retain truncated hit-test snapshot 
 
     const res = surf.resolveSpatialAction(f.surface_incarnation, f.presentation_frame_id, 50.0, 20.0, .invoke);
     try std.testing.expectEqual(ActionStatus.expired_frame, res.status);
+}
+
+test "DualTrackSurface gesture latching survives frame expiry and action_gen churn and clears on recreate" {
+    try std.testing.expect(@sizeOf(DualTrackSurface) <= 100 * 1024);
+
+    const alloc = std.testing.allocator;
+    const surf = try alloc.create(DualTrackSurface);
+    defer alloc.destroy(surf);
+    surf.initInPlace(7, ActionCapabilities.sceneProp(), .media_frame);
+
+    try std.testing.expectEqual(
+        GestureLatchStatus.expired_frame,
+        surf.beginGesture(surf.frame.surface_incarnation, 1, 77, 0).status,
+    );
+
+    const prop = SemanticNode.init(42, "Gizmo", ActionCapabilities.sceneProp(), true, .{ 10, 10, 80, 80 });
+    surf.publishSemantic(&.{prop});
+    const f_origin = surf.presentFrame(1280, 720, 0x1001, true);
+
+    const begin_ok = surf.beginGesture(f_origin.surface_incarnation, f_origin.presentation_frame_id, 0, 42);
+    try std.testing.expectEqual(GestureLatchStatus.accepted, begin_ok.status);
+    try std.testing.expectEqual(@as(usize, 1), surf.latched_gesture_count);
+    surf.assertGestureInvariants();
+
+    const dup = surf.beginGesture(f_origin.surface_incarnation, f_origin.presentation_frame_id, 0, 42);
+    try std.testing.expectEqual(GestureLatchStatus.already_latched, dup.status);
+
+    for (0..MAX_RETAINED_SNAPSHOTS + 20) |i| {
+        const moved = SemanticNode.init(
+            42,
+            "Gizmo",
+            ActionCapabilities.sceneProp(),
+            true,
+            .{ 10.0 + @as(f32, @floatFromInt(i)), 10.0, 80, 80 },
+        );
+        const extra = SemanticNode.init(
+            @intCast(100 + (i % 2)),
+            "HUD",
+            ActionCapabilities.sceneProp(),
+            true,
+            .{ 0, 0, 10, 10 },
+        );
+        surf.publishSemantic(&.{ moved, extra });
+        _ = surf.presentFrame(1280, 720, 0x2000 + i, true);
+    }
+
+    try std.testing.expect(surf.findRetainedSnapshot(f_origin.presentation_frame_id) == null);
+    try std.testing.expect(surf.frame.action_gen > f_origin.action_gen);
+
+    const expired_new = surf.beginGesture(f_origin.surface_incarnation, f_origin.presentation_frame_id, 99, 42);
+    try std.testing.expectEqual(GestureLatchStatus.expired_frame, expired_new.status);
+
+    const cont_ok = surf.continueGesture(f_origin.surface_incarnation, 0);
+    try std.testing.expectEqual(GestureLatchStatus.accepted, cont_ok.status);
+    try std.testing.expectEqual(@as(u32, 42), cont_ok.target_node_id);
+
+    const end_ok = surf.endGesture(f_origin.surface_incarnation, 0);
+    try std.testing.expectEqual(GestureLatchStatus.accepted, end_ok.status);
+    try std.testing.expectEqual(@as(usize, 0), surf.latched_gesture_count);
+    surf.assertGestureInvariants();
+
+    try std.testing.expectEqual(
+        GestureLatchStatus.not_latched,
+        surf.continueGesture(f_origin.surface_incarnation, 0).status,
+    );
+
+    const f_latest = surf.presentFrame(1280, 720, 0x9999, true);
+    for (0..MAX_LATCHED_GESTURES) |gid| {
+        const res = surf.beginGesture(f_latest.surface_incarnation, f_latest.presentation_frame_id, gid + 1, 0);
+        try std.testing.expectEqual(GestureLatchStatus.accepted, res.status);
+    }
+    try std.testing.expectEqual(
+        GestureLatchStatus.capacity_full,
+        surf.beginGesture(f_latest.surface_incarnation, f_latest.presentation_frame_id, 999, 0).status,
+    );
+
+    surf.recreate();
+    try std.testing.expectEqual(@as(usize, 0), surf.latched_gesture_count);
+    surf.assertGestureInvariants();
+    try std.testing.expectEqual(
+        GestureLatchStatus.stale_incarnation,
+        surf.continueGesture(f_latest.surface_incarnation, 1).status,
+    );
+    try std.testing.expectEqual(
+        GestureLatchStatus.not_latched,
+        surf.continueGesture(surf.frame.surface_incarnation, 1).status,
+    );
 }
