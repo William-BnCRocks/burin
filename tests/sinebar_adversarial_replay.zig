@@ -6,6 +6,7 @@ const etch = burin.etch;
 const etch_v2 = burin.etch_v2;
 const etch_v2_bridge = burin.etch_v2_bridge;
 const protocol = burin.protocol;
+const transport = burin.transport;
 const atlas_mod = burin.atlas;
 const image_atlas_mod = burin.image_atlas;
 const cpu_raster = burin.cpu_raster;
@@ -40,7 +41,7 @@ fn deriveSeed(base_seed: u64, idx: usize) u64 {
     return std.hash.Wyhash.hash(base_seed, &buf);
 }
 
-fn readWithSinebarFaults(
+fn readOnceWithSinebarFaults(
     env_inst: *sinebar.Env,
     plan: sinebar.StepFaultPlan,
     src: []const u8,
@@ -51,25 +52,10 @@ fn readWithSinebarFaults(
 
     var fr = sinebar.FaultReader.initSlice(env_inst, src, &.{});
     var w = std.Io.Writer.fixed(dst);
-    var total: usize = 0;
-    var hit_error = false;
-
-    var iter: usize = 0;
-    while (iter < 16 and total < dst.len) : (iter += 1) {
-        const remaining = dst.len - total;
-        const n = fr.reader().stream(&w, .limited(remaining)) catch {
-            hit_error = true;
-            break;
-        };
-        if (n == 0) {
-            if (fr.last_outcome) |o| {
-                if (o == .would_block) continue;
-            }
-            break;
-        }
-        total += n;
-    }
-    return .{ .bytes_read = total, .hit_error = hit_error };
+    const n = fr.reader().stream(&w, .limited(dst.len)) catch {
+        return .{ .bytes_read = 0, .hit_error = true };
+    };
+    return .{ .bytes_read = n, .hit_error = false };
 }
 
 fn makeBridgeSnapshotDigest(bridge: *const etch_v2_bridge.MobileReviewBridge) u64 {
@@ -241,6 +227,7 @@ test "ETV2 wire corruption faults converge byte-for-byte after keyframe with Sin
     var trunc_header_hits: usize = 0;
     var trunc_payload_hits: usize = 0;
     var valid_unaligned_hits: usize = 0;
+    var stream_fault_hits: usize = 0;
 
     var seed_idx: usize = 0;
     while (seed_idx < seed_count) : (seed_idx += 1) {
@@ -285,17 +272,21 @@ test "ETV2 wire corruption faults converge byte-for-byte after keyframe with Sin
 
             switch (step.action.kind) {
                 .truncated_header => {
-                    const faulted = readWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..24]);
-                    const cut_len = @min(faulted.bytes_read, 24);
-                    try std.testing.expect(cut_len < 64);
+                    const control = readOnceWithSinebarFaults(&env_inst, .{}, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expectEqual(clean_pkt.len, control.bytes_read);
+                    const faulted = readOnceWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expectEqual(@as(usize, 24), faulted.bytes_read);
+                    try std.testing.expect(faulted.bytes_read < 64);
                     try std.testing.expectError(
                         error.TruncatedPacket,
-                        victim.ingestPacket(corrupt_buf[0..cut_len]),
+                        victim.ingestPacket(corrupt_buf[0..faulted.bytes_read]),
                     );
                     trunc_header_hits += 1;
                 },
                 .truncated_payload => {
-                    const faulted = readWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..80]);
+                    const control = readOnceWithSinebarFaults(&env_inst, .{}, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expectEqual(clean_pkt.len, control.bytes_read);
+                    const faulted = readOnceWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..clean_pkt.len]);
                     try std.testing.expectEqual(@as(usize, 80), faulted.bytes_read);
                     try std.testing.expect(faulted.bytes_read >= 64 and faulted.bytes_read < clean_pkt.len);
                     try std.testing.expectError(
@@ -305,6 +296,9 @@ test "ETV2 wire corruption faults converge byte-for-byte after keyframe with Sin
                     trunc_payload_hits += 1;
                 },
                 .misaligned => {
+                    const stream_obs = readOnceWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expect(stream_obs.hit_error or stream_obs.bytes_read == 0);
+                    stream_fault_hits += 1;
                     const off: usize = @intCast(step.action.misalign_offset);
                     @memcpy(corrupt_buf[off .. off + clean_pkt.len], clean_pkt);
                     const valid_out = try victim.ingestPacket(corrupt_buf[off .. off + clean_pkt.len]);
@@ -318,12 +312,18 @@ test "ETV2 wire corruption faults converge byte-for-byte after keyframe with Sin
                     );
                 },
                 .bit_flip_header => {
+                    const stream_obs = readOnceWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expect(stream_obs.hit_error or stream_obs.bytes_read == 0);
+                    stream_fault_hits += 1;
                     @memcpy(corrupt_buf[0..clean_pkt.len], clean_pkt);
                     const idx: usize = @as(usize, step.action.byte_index) % 64;
                     corrupt_buf[idx] ^= if (step.action.bit_mask == 0) 0x01 else step.action.bit_mask;
                     try std.testing.expect(std.meta.isError(victim.ingestPacket(corrupt_buf[0..clean_pkt.len])));
                 },
                 .bit_flip_payload => {
+                    const stream_obs = readOnceWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expect(stream_obs.hit_error or stream_obs.bytes_read == 0);
+                    stream_fault_hits += 1;
                     @memcpy(corrupt_buf[0..clean_pkt.len], clean_pkt);
                     const payload_len = clean_pkt.len - 64;
                     const idx: usize = 64 + (@as(usize, step.action.byte_index) % payload_len);
@@ -334,10 +334,16 @@ test "ETV2 wire corruption faults converge byte-for-byte after keyframe with Sin
                     );
                 },
                 .out_of_order_stale => {
+                    const stream_obs = readOnceWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expect(stream_obs.hit_error or stream_obs.bytes_read == 0);
+                    stream_fault_hits += 1;
                     const out = try victim.ingestPacket(stale_buf[0..stale_len]);
                     try std.testing.expectEqual(etch_v2_bridge.IngestOutcomeKind.media_frame_dropped_stale, out.kind);
                 },
                 .duplicate_replay => {
+                    const stream_obs = readOnceWithSinebarFaults(&env_inst, step.fault_plan, clean_pkt, corrupt_buf[0..clean_pkt.len]);
+                    try std.testing.expect(stream_obs.hit_error or stream_obs.bytes_read == 0);
+                    stream_fault_hits += 1;
                     const first = try victim.ingestPacket(clean_pkt);
                     try std.testing.expectEqual(etch_v2_bridge.IngestOutcomeKind.media_frame_accepted, first.kind);
                     const dup = try victim.ingestPacket(clean_pkt);
@@ -353,6 +359,7 @@ test "ETV2 wire corruption faults converge byte-for-byte after keyframe with Sin
     try std.testing.expect(trunc_header_hits > 0);
     try std.testing.expect(trunc_payload_hits > 0);
     try std.testing.expect(valid_unaligned_hits > 0);
+    try std.testing.expect(stream_fault_hits > 0);
 }
 
 test "CommandLog wire corruption faults converge byte-for-byte on EtchCompositor after reset keyframe" {
@@ -364,6 +371,8 @@ test "CommandLog wire corruption faults converge byte-for-byte on EtchCompositor
     defer gpa.destroy(pristine);
     const victim = try gpa.create(etch.EtchCompositor);
     defer gpa.destroy(victim);
+    const cmd_log = try gpa.create(transport.CommandLog);
+    defer gpa.destroy(cmd_log);
 
     var seed_idx: usize = 0;
     while (seed_idx < seed_count) : (seed_idx += 1) {
@@ -388,19 +397,17 @@ test "CommandLog wire corruption faults converge byte-for-byte on EtchCompositor
         var bad_bytes: [128]u8 = base_cmds[1].toBytes();
         var fault_buf: [128]u8 = undefined;
         const partial_plan = sinebar.StepFaultPlan.withChannelStreamFault(.read, .partial, 0, 48);
-        const partial = readWithSinebarFaults(&env_inst, partial_plan, &bad_bytes, &fault_buf);
-        try std.testing.expect(partial.bytes_read > 0);
-        if (partial.bytes_read < 128) {
-            @memset(fault_buf[partial.bytes_read..], 0);
-            try std.testing.expect(std.meta.isError(victim.dispatchBytes(&fault_buf)));
-        }
+        const partial = readOnceWithSinebarFaults(&env_inst, partial_plan, &bad_bytes, &fault_buf);
+        try std.testing.expectEqual(@as(usize, 48), partial.bytes_read);
+        cmd_log.reset();
+        try std.testing.expectError(error.UnalignedStream, cmd_log.decodeStream(fault_buf[0..partial.bytes_read]));
 
         const flip_idx: usize = @intCast(seed % 128);
         bad_bytes[flip_idx] ^= 0xFF;
         try std.testing.expect(std.meta.isError(victim.dispatchBytes(&bad_bytes)));
 
         var unaligned_storage: [135]u8 = @splat(0xAA);
-        const unaligned_off: usize = 1 + (@as(usize, @intCast(seed)) % 7);
+        const unaligned_off: usize = 1 + @as(usize, @intCast(seed % 7));
         const valid_cmd = makeUpsertCommand(4, 2, 1, 152, 48);
         const valid_wire = valid_cmd.toBytes();
         @memcpy(unaligned_storage[unaligned_off .. unaligned_off + 128], &valid_wire);
@@ -578,7 +585,8 @@ test "Compound resize, fractional HiDPI, font-scale, atlas eviction, and GPU dev
         .oracle = .{ .backdrop_scratch = victim_backdrop },
     };
     var damage_tracker: damage_mod.DamageTracker = .{};
-    var prev_instances: [gpu.MAX_GPU_INSTANCES]instance.Instance = undefined;
+    const prev_instances = try gpa.alloc(instance.Instance, gpu.MAX_GPU_INSTANCES);
+    defer gpa.free(prev_instances);
     var prev_count: usize = 0;
 
     const widths = [_]u32{ 160, 200, 240, 256 };

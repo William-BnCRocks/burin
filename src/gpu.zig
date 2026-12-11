@@ -417,6 +417,8 @@ pub const SubmitError = error{
 
 pub const RecoveryError = SubmitError || error{
     RebuildFailed,
+    RebuildRequired,
+    RetryLimitExceeded,
 };
 
 pub const BackendResetState = struct {
@@ -492,7 +494,8 @@ pub const ResettableBackend = struct {
         rebuild_ctx: ?*anyopaque,
         rebuild_fn: ?*const fn (ctx: ?*anyopaque, atlas: ?*atlas_mod.GlyphAtlas, image_atlas: ?*image_atlas_mod.ImageAtlas) RecoveryError!void,
     ) RecoveryError!u32 {
-        std.debug.assert(max_retries <= MAX_RECOVERY_RETRIES);
+        if (max_retries > MAX_RECOVERY_RETRIES) return error.RetryLimitExceeded;
+        if ((atlas != null or image_atlas != null) and rebuild_fn == null) return error.RebuildRequired;
         var attempt: u32 = 0;
         while (attempt <= max_retries) : (attempt += 1) {
             if (self.submitChecked(upload, atlas, out_fb)) |_| {
@@ -543,6 +546,14 @@ pub const FaultableOracleBackend = struct {
         self.oracle.backend().submit(upload, atlas, out_fb);
     }
 
+    fn lossKindToSubmitError(kind: DeviceLossKind) SubmitError {
+        return switch (kind) {
+            .vk_out_of_date => error.SurfaceOutOfDate,
+            .dxgi_device_removed, .metal_context_lost, .webgl_context_lost => error.DeviceLost,
+            .none => error.DeviceLost,
+        };
+    }
+
     fn submitFallibleImpl(
         ctx: *anyopaque,
         upload: *const FrameUpload,
@@ -550,6 +561,13 @@ pub const FaultableOracleBackend = struct {
         out_fb: *cpu_raster.Framebuffer,
     ) SubmitError!void {
         const self: *FaultableOracleBackend = @ptrCast(@alignCast(ctx));
+        if (self.reset_state.atlas_invalidated or self.reset_state.backdrop_invalidated) {
+            if (self.oracle.backdrop_scratch) |bp| {
+                @memset(bp, 0xCC);
+            }
+            @memset(out_fb.pixels, 0);
+            return lossKindToSubmitError(self.reset_state.last_loss_kind);
+        }
         if (self.armed_remaining > 0 and self.armed_loss != .none) {
             const kind = self.armed_loss;
             self.armed_remaining -= 1;
@@ -561,11 +579,7 @@ pub const FaultableOracleBackend = struct {
                 @memset(bp, 0xCC);
             }
             @memset(out_fb.pixels, 0);
-            return switch (kind) {
-                .vk_out_of_date => error.SurfaceOutOfDate,
-                .dxgi_device_removed, .metal_context_lost, .webgl_context_lost => error.DeviceLost,
-                .none => unreachable,
-            };
+            return lossKindToSubmitError(kind);
         }
         self.oracle.backend().submit(upload, atlas, out_fb);
     }
@@ -905,4 +919,84 @@ test "ResettableBackend returns error when recovery retries are exhausted" {
     faultable.reset_state.completeReset(0, 0);
     try std.testing.expectEqual(@as(u32, 0), faultable.reset_state.surface_width);
     try std.testing.expectEqual(@as(u32, 0), faultable.reset_state.surface_height);
+}
+
+test "ResettableBackend rejects retry counts above MAX_RECOVERY_RETRIES and missing atlas rebuild_fn" {
+    const gpa = std.testing.allocator;
+    const upload = try gpa.create(FrameUpload);
+    defer gpa.destroy(upload);
+    upload.reset(16, 16, theme.DARK.bg, 1);
+
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    ia.reset();
+    var red_px: [2 * 2 * 4]u8 = .{
+        255, 0, 0, 255,
+        255, 0, 0, 255,
+        255, 0, 0, 255,
+        255, 0, 0, 255,
+    };
+    _ = try ia.uploadRgba(2, 2, &red_px);
+
+    const ga = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(ga);
+    ga.initInPlace();
+
+    var pix: [16 * 16 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(16, 16, &pix);
+    var faultable: FaultableOracleBackend = .{};
+    faultable.armLoss(.dxgi_device_removed, 1);
+
+    var over_limit: u32 = ResettableBackend.MAX_RECOVERY_RETRIES + 1;
+    _ = &over_limit;
+    try std.testing.expectError(
+        error.RetryLimitExceeded,
+        faultable.resettable().submitWithRecovery(upload, null, null, &fb, over_limit, null, null),
+    );
+    try std.testing.expectEqual(@as(u32, 0), faultable.reset_state.resets_completed);
+    try std.testing.expectEqual(@as(u32, 1), faultable.armed_remaining);
+
+    try std.testing.expectError(
+        error.RebuildRequired,
+        faultable.resettable().submitWithRecovery(upload, null, ia, &fb, 2, null, null),
+    );
+    try std.testing.expectError(
+        error.RebuildRequired,
+        faultable.resettable().submitWithRecovery(upload, ga, null, &fb, 2, null, null),
+    );
+    try std.testing.expectEqual(@as(u32, 0), faultable.reset_state.resets_completed);
+    try std.testing.expectEqual(@as(u32, 1), faultable.armed_remaining);
+}
+
+test "FaultableOracleBackend keeps failing checked submits until unreset loss is cleared" {
+    const gpa = std.testing.allocator;
+    const upload = try gpa.create(FrameUpload);
+    defer gpa.destroy(upload);
+    upload.reset(16, 16, theme.DARK.bg, 1);
+
+    var pix: [16 * 16 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(16, 16, &pix);
+    var faultable: FaultableOracleBackend = .{};
+    faultable.armLoss(.vk_out_of_date, 1);
+
+    try std.testing.expectError(
+        error.SurfaceOutOfDate,
+        faultable.resettable().submitWithRecovery(upload, null, null, &fb, 0, null, null),
+    );
+    try std.testing.expectEqual(@as(u32, 0), faultable.armed_remaining);
+    try std.testing.expectEqual(@as(u64, 0), faultable.reset_state.epoch);
+    try std.testing.expect(faultable.reset_state.atlas_invalidated);
+    try std.testing.expect(faultable.reset_state.backdrop_invalidated);
+
+    try std.testing.expectError(
+        error.SurfaceOutOfDate,
+        faultable.resettable().submitChecked(upload, null, &fb),
+    );
+
+    const retries = try faultable.resettable().submitWithRecovery(upload, null, null, &fb, 1, null, null);
+    try std.testing.expectEqual(@as(u32, 1), retries);
+    try std.testing.expectEqual(@as(u64, 1), faultable.reset_state.epoch);
+    try std.testing.expectEqual(@as(u32, 1), faultable.reset_state.resets_completed);
+    try std.testing.expect(!faultable.reset_state.atlas_invalidated);
+    try std.testing.expect(!faultable.reset_state.backdrop_invalidated);
 }
