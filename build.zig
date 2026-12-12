@@ -450,6 +450,22 @@ pub fn build(b: *std.Build) void {
     wasm_step.dependOn(&install_web_mjs.step);
     wasm_step.dependOn(&install_web_dmts.step);
 
+    const workloads = b.addExecutable(.{
+        .name = "web_workloads",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/web_workloads.zig"),
+            .target = wasm_target,
+            .optimize = optimize,
+            .strip = optimize != .debug,
+        }),
+    });
+    workloads.entry = .disabled;
+    workloads.root_module.export_symbol_names = &.{
+        "init", "html_ptr", "html_len", "frame", "instances_ptr", "patches_ptr", "patches_len",
+    };
+    const workloads_step = b.step("web-workloads", "Build standalone web benchmark fixtures");
+    workloads_step.dependOn(&b.addInstallArtifact(workloads, .{}).step);
+
     const wasm_preview = b.addExecutable(.{
         .name = "burin-preview",
         .root_module = b.createModule(.{

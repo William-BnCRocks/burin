@@ -44,6 +44,10 @@ jobs:
           trap 'rm -rf "$EMPTY_CACHE"' EXIT
           ZIG_GLOBAL_CACHE_DIR="$EMPTY_CACHE" zig build test --summary all
           ZIG_GLOBAL_CACHE_DIR="$EMPTY_CACHE" zig build run --summary all
+      - name: Replay Etch web workloads
+        run: |
+          zig build web-workloads -Dsluice=false -Doptimize=ReleaseFast
+          node tests/web_workloads/replay.mjs
       - name: Build freestanding wasm32 module
         run: zig build wasm
       - name: Run web host adversarial driver
