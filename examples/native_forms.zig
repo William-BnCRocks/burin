@@ -5,8 +5,8 @@ const form: html.Form = .{
     .action = "/",
     .fields = &.{
         .{ .hidden = .{ .name = "source", .value = "demo" } },
-        .{ .text = .{ .name = "subject", .label = "Subject", .required = true } },
-        .{ .email = .{ .name = "recipient", .label = "Recipient", .required = true } },
+        .{ .text = .{ .name = "subject", .label = "Subject (required)", .required = true } },
+        .{ .email = .{ .name = "recipient", .label = "Recipient (required)", .required = true } },
         .{ .password = .{ .name = "code", .label = "Demo code (use fake data only)" } },
         .{ .checkbox = .{ .name = "copy", .label = "Copy me", .value = "yes", .checked = true } },
         .{ .select = .{ .name = "priority", .label = "Priority", .value = "normal", .options = &.{
@@ -25,11 +25,20 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [8192]u8 = undefined;
     var page = std.Io.Writer.fixed(&buffer);
     try page.writeAll(
-        \\<!doctype html><meta charset="utf-8"><title>Native forms</title>
-        \\<style>label{display:block;margin:1em 0}</style>
+        \\<!doctype html><html lang="en"><meta charset="utf-8"><title>Native forms</title>
+        \\<meta name="viewport" content="width=device-width,initial-scale=1">
+        \\<style>
+        \\*{box-sizing:border-box}body{margin:3vh auto;max-width:36rem;padding:0 1rem;font:1rem/1.5 system-ui;color:#182b36;background:#f7f8f5}
+        \\h1{letter-spacing:-.04em;margin:0}label{display:block;margin:1rem 0;font-weight:600}
+        \\input,select,textarea,button{font:inherit;border:1px solid #6c7980;border-radius:.4rem;padding:.55rem}
+        \\input:not([type=checkbox]),select,textarea{display:block;width:100%;font-weight:400;background:white}
+        \\input[type=checkbox]{accent-color:#075949;margin-left:.6rem}textarea{min-height:7rem}
+        \\button{background:white;cursor:pointer;min-width:6rem}button+button{margin-left:.75rem;background:#075949;color:white}
+        \\:focus-visible{outline:3px solid #175eac;outline-offset:2px}</style>
         \\<h1>Compose a message</h1><p>Use fake data only. Nothing is saved or sent.</p>
     );
     try form.write(&page);
+    try page.writeAll("</html>");
 
     const io = init.io;
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(8080) };
@@ -85,6 +94,9 @@ fn reply(request: *std.http.Server.Request, status: std.http.Status, body: []con
     try request.respond(body, .{
         .status = status,
         .keep_alive = false,
-        .extra_headers = &.{.{ .name = "content-type", .value = "text/html; charset=utf-8" }},
+        .extra_headers = &.{
+            .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+            .{ .name = "content-security-policy", .value = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'" },
+        },
     });
 }
