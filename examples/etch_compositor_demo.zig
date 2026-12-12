@@ -46,10 +46,10 @@ pub fn main(init: std.process.Init) !void {
             .fill_rgba = .{ 0.16, 0.48, 0.92, 1.0 },
             .border_rgba = .{ 0.30, 0.62, 1.0, 1.0 },
             .shadow_rgba = .{ 0, 0, 0, 0.35 },
-            .dir = @intFromEnum(burin.layout.LayoutDir.row),
-            .align_items = @intFromEnum(burin.layout.Align.center),
-            .position_mode = @intFromEnum(burin.layout.PositionMode.relative),
-            .role = @intFromEnum(burin.layout.Role.switch_ctrl),
+            .dir = @backingInt(burin.layout.LayoutDir.row),
+            .align_items = @backingInt(burin.layout.Align.center),
+            .position_mode = @backingInt(burin.layout.PositionMode.relative),
+            .role = @backingInt(burin.layout.Role.switch_ctrl),
             .flags = burin.protocol.Command.FLAG_FOCUSABLE,
             .label_len = 6,
             .label = "deploy\x00".*,
@@ -63,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
         } }),
         makeCmd(.attach_external_surface, 4, .{ .attach_external_surface = .{
             .surface_id = 20,
-            .kind = @intFromEnum(burin.protocol.SurfaceKind.external_texture),
+            .kind = @backingInt(burin.protocol.SurfaceKind.external_texture),
             .external_handle = 0xE7C4_0020_BEEF,
             .external_pid = 8420,
             .tex_width = 1416,
@@ -73,16 +73,16 @@ pub fn main(init: std.process.Init) !void {
         // Agent queries semantic switch nodes on surface 10 and invokes toggle directly.
         makeCmd(.query_tree, 6, .{ .query_tree = .{
             .surface_id = 10,
-            .role_filter = @intFromEnum(burin.layout.Role.switch_ctrl),
+            .role_filter = @backingInt(burin.layout.Role.switch_ctrl),
         } }),
         makeCmd(.invoke_node, 7, .{ .invoke_node = .{
             .node_id = 101,
-            .action = @intFromEnum(burin.protocol.ActionKind.toggle),
+            .action = @backingInt(burin.protocol.ActionKind.toggle),
         } }),
         // Forward a global pointer click at (758, 94) to embedded surface 20 -> local (50, 70).
         makeCmd(.forward_input, 8, .{ .forward_input = .{
             .surface_id = 20,
-            .input_kind = @intFromEnum(burin.protocol.InputKind.pointer_down),
+            .input_kind = @backingInt(burin.protocol.InputKind.pointer_down),
             .button_or_mods = 1,
             .x = 758.0,
             .y = 94.0,
@@ -140,7 +140,7 @@ pub fn main(init: std.process.Init) !void {
 fn makeCmd(op: burin.protocol.Opcode, seq: u32, payload: burin.protocol.Payload) burin.protocol.Command {
     var c: burin.protocol.Command = .{
         .header = .{
-            .opcode = @intFromEnum(op),
+            .opcode = @backingInt(op),
             .seq = seq,
         },
         .payload = payload,

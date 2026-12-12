@@ -29,6 +29,8 @@ jobs:
         run: zig build audit -j2 --summary all
       - name: Run Sinebar verification and adversarial trace replay matrix
         run: zig build audit-sinebar -Denable-audit=true -Dsluice=false --summary all
+      - name: Check Metal fixture round trips and rejection thresholds
+        run: sh tests/metal_parity.sh --test
       - name: Run live D-Bus Linux tray test
         run: zig build test-linux-tray-dbus
       - name: Check authoring tools and copyable Zig examples
@@ -49,16 +51,38 @@ jobs:
           trap 'rm -rf "$EMPTY_CACHE"' EXIT
           ZIG_GLOBAL_CACHE_DIR="$EMPTY_CACHE" zig build test --summary all
           ZIG_GLOBAL_CACHE_DIR="$EMPTY_CACHE" zig build run --summary all
+      - name: Replay Etch web workloads
+        run: |
+          zig build web-workloads -Dsluice=false -Doptimize=ReleaseFast
+          node tests/web_workloads/replay.mjs
       - name: Build freestanding wasm32 module
         run: zig build wasm
+      - name: Check script-free HTML studies
+        run: |
+          zig build check-native-forms -Dsluice=false -j2
+          zig test src/html.zig
+          zig build site-studies -Dsluice=false -Doptimize=ReleaseFast
+          zig test src/study_pages.zig
+          zig test scripts/study_trace.zig
       - name: Run web host adversarial driver
         run: node tests/web_adversary.mjs
-      - name: Build native static library and Android cross-compile (aarch64-linux-android)
+      - name: Link the Android JNI host with the NDK for devices and emulators
         run: |
-          zig build lib -Dtarget=aarch64-linux-android
-          zig build lib
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$ndk" ]]; then
+            ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          fi
+          for arch in aarch64 x86_64; do
+            zig build lib -Dtarget="$arch-linux-android" -Doptimize=ReleaseSafe -Dsluice=false
+            "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
+              -std=c11 -fPIC -shared -Wl,-z,defs -Iinclude -Ihosts/android \
+              hosts/android/burin_android_jni.c zig-out/lib/libburin.a -lm \
+              -o "$RUNNER_TEMP/libburin-jni-$arch.so"
+          done
       - name: Verify mobile C11, JNI, & Kotlin host shims compile, export JNI symbols, and link against libburin.a
         run: |
+          zig build lib
           JDK_INC=""
           if [ -n "${JAVA_HOME:-}" ] && [ -f "$JAVA_HOME/include/jni.h" ]; then
             JDK_INC="$JAVA_HOME/include"
@@ -96,6 +120,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          # Restored build metadata can point to missing maker.exe and options.zig.
+          use-cache: false
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)
@@ -128,6 +154,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Compile the offscreen Metal parity harness
+        run: xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal_parity.m -o "$RUNNER_TEMP/metal-parity"
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)

@@ -32,6 +32,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "ui_explorer.zig") or
             std.mem.eql(u8, name, "event_inbox.zig") or
             std.mem.eql(u8, name, "transport.zig") or
+            std.mem.eql(u8, name, "etch_fanout.zig") or
             std.mem.eql(u8, name, "keyframe_timeline.zig"))
         {
             return "zig build test-kernel";
@@ -118,11 +119,17 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-c-api";
         }
+        if (std.mem.eql(u8, name, "study_pages.zig") or
+            std.mem.eql(u8, name, "study_coast.geojson") or
+            std.mem.eql(u8, name, "study_grid.zig") or
+            std.mem.eql(u8, name, "study_earth.zig") or
+            std.mem.eql(u8, name, "study_stripe.zig")) return "zig build site-studies";
         if (std.mem.eql(u8, name, "wasm_api.zig") or
             std.mem.eql(u8, name, "wasm_bridge.zig") or
             std.mem.eql(u8, name, "wasm_etch_dom.zig") or
             std.mem.eql(u8, name, "wasm_island.zig") or
             std.mem.eql(u8, name, "wasm_showcase.zig") or
+            std.mem.eql(u8, name, "html.zig") or
             std.mem.eql(u8, name, "web_preview.zig") or
             std.mem.eql(u8, name, "wasm_preview_api.zig") or
             std.mem.eql(u8, name, "apps_classic.zig") or
@@ -131,6 +138,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-wasm";
         }
+        if (std.mem.eql(u8, name, "web_workloads.zig")) return "zig build web-workloads";
         if (std.mem.eql(u8, name, "bench.zig")) {
             return "zig build bench";
         }

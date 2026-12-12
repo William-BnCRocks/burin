@@ -4,6 +4,8 @@ const protocol = @import("protocol.zig");
 const etch_mod = @import("etch.zig");
 const layout = @import("layout.zig");
 
+pub const EtchFanout = @import("etch_fanout.zig").EtchFanout;
+
 pub const MAX_RECORDED_COMMANDS: u32 = 2048;
 pub const MAX_HUB_CLIENTS: u32 = 16;
 pub const CLIENT_TX_CAPACITY: u32 = 256;
@@ -743,6 +745,15 @@ pub const EtchHub = struct {
         return null;
     }
 };
+
+/// Pass every active channel for this hub so even a recycled numeric ID
+/// cannot inherit a subscription. The hub retains no channel references.
+pub fn disconnectWithFanouts(hub: *EtchHub, client_id: u32, channels: []const *EtchFanout) void {
+    for (channels) |channel| {
+        if (channel.hub == hub) channel.unsubscribe(client_id);
+    }
+    hub.disconnect(client_id);
+}
 
 test "command log encodes and decodes binary wire streams with integrity checks" {
     const gpa = std.testing.allocator;
@@ -1589,4 +1600,131 @@ test "EtchHub authorizes forward_input by client scope and per-surface opt-in gr
     const r_uerr = try protocol.Response.fromBytes(@ptrCast(unowned_err[0..128]));
     try std.testing.expectEqual(@backingInt(protocol.ResponseKind.err), r_uerr.header.kind);
     try std.testing.expectEqual(@as(u32, 99), r_uerr.payload.err.detail_id);
+}
+
+test "EtchFanout shares bridge packets without queuing media or delaying reliable hub input" {
+    const Bridge = @import("etch_v2_bridge.zig").MobileReviewBridge;
+    const gpa = std.testing.allocator;
+    const comp = try gpa.create(etch_mod.EtchCompositor);
+    defer gpa.destroy(comp);
+    comp.initInPlace(1280, 720);
+    const hub = try gpa.create(EtchHub);
+    defer gpa.destroy(hub);
+    hub.* = EtchHub.init(comp);
+    const owner = try hub.connect();
+    const fast = try hub.connect();
+    const slow = try hub.connect();
+
+    var create: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.create_surface), .seq = 1 },
+        .payload = .{ .create_surface = .{
+            .surface_id = 10,
+            .root_node_id = 100,
+            .bounds = .{ 0, 0, 400, 300 },
+        } },
+    };
+    create.finalize();
+    _ = try hub.feedClientBytes(owner, &create.toBytes());
+    var responses: [256]u8 = undefined;
+    _ = hub.drainClientBytes(owner, &responses);
+    try hub.grantSurfaceInputForward(10, fast);
+
+    const source = try gpa.create(Bridge);
+    defer gpa.destroy(source);
+    try source.initInPlace(10, .{});
+    const viewer = try gpa.create(Bridge);
+    defer gpa.destroy(viewer);
+    try viewer.initInPlace(10, .{ .platform = .web });
+    const storage = try gpa.alloc(u8, 100);
+    defer gpa.free(storage);
+    var channel = try EtchFanout.init(hub, &source.surface, storage);
+    try channel.subscribe(fast);
+    try channel.subscribe(slow);
+    try std.testing.expect(!hub.canClientForwardInputToSurface(slow, 10));
+    try std.testing.expectError(error.NotSubscribed, channel.readPeers(owner));
+
+    const frames = 2048;
+    var encoded: [100]u8 = undefined;
+    var out: [100]u8 = undefined;
+    var stalled: [100]u8 = @splat(0xa5);
+    for (1..frames + 1) |n| {
+        var pixels: [4]u8 = undefined;
+        std.mem.writeInt(u32, &pixels, @intCast(n), .little);
+        const packet = try source.encodeMediaFramePacket(.{
+            .width = 1,
+            .height = 1,
+            .stride_bytes = 4,
+        }, &pixels, n % 8 == 0, &encoded);
+        try channel.publish(packet);
+        const expected = encoded;
+        @memset(packet, 0);
+        try std.testing.expectError(error.BufferTooSmall, channel.readLatest(slow, stalled[0..99]));
+        const delivery = (try channel.readLatest(fast, &out)).?;
+        try std.testing.expectEqualSlices(u8, &expected, delivery.bytes);
+        try std.testing.expectEqualDeep(source.currentFrame(), delivery.header.frame);
+        try std.testing.expectEqual(n, delivery.header.seq);
+        try std.testing.expectEqual(0, delivery.coalesced);
+        try std.testing.expectEqual(.media_frame_accepted, (try viewer.ingestPacket(delivery.bytes)).kind);
+        try std.testing.expect(try channel.readLatest(fast, &out) == null);
+
+        if (n % 64 == 0) {
+            const kind: protocol.InputKind = if (n % 128 == 0) .key_up else .key_down;
+            var input: protocol.Command = .{
+                .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = @intCast(n / 64 + 1) },
+                .payload = .{ .forward_input = .{
+                    .surface_id = 10,
+                    .input_kind = @backingInt(kind),
+                    .key_code = 'W',
+                } },
+            };
+            input.finalize();
+            _ = try hub.feedClientBytes(fast, &input.toBytes());
+            try std.testing.expectEqual(128, hub.drainClientBytes(owner, &responses).len);
+            const event = try protocol.Response.fromBytes(responses[0..128]);
+            try std.testing.expectEqual(@backingInt(protocol.ResponseKind.input_forwarded), event.header.kind);
+            try std.testing.expectEqual(input.header.seq, event.header.seq);
+            try std.testing.expectEqual(@backingInt(kind), event.payload.input_forwarded.input_kind);
+            try std.testing.expectEqual(128, hub.drainClientBytes(fast, &responses).len);
+            const ack = try protocol.Response.fromBytes(responses[0..128]);
+            try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), ack.header.kind);
+            try std.testing.expectEqual(input.header.seq, ack.header.seq);
+        }
+        for (&hub.clients) |*client| try std.testing.expect(client.tx.isEmpty());
+        channel.assertInvariants();
+    }
+    try std.testing.expectEqual(frames, source.stats.media_frames_published);
+    try std.testing.expectEqual(frames, viewer.stats.media_frames_accepted);
+    try std.testing.expect(std.mem.allEqual(u8, &stalled, 0xa5));
+    try std.testing.expectEqual(100, try channel.pendingBytes(slow));
+    const last = (try channel.readLatest(slow, &stalled)).?;
+    try std.testing.expectEqual(frames - 1, last.coalesced);
+    try std.testing.expectEqualSlices(u8, &out, last.bytes);
+
+    const slot = hub.findClientSlot(slow).?;
+    try channel.publishPeer(slow, "old");
+    const before = try channel.readPeers(fast);
+    try std.testing.expectEqualStrings("old", before.slots[slot].value.slice());
+    hub.disconnect(slow);
+    const replacement = try hub.connect();
+    try std.testing.expectEqual(slot, hub.findClientSlot(replacement).?);
+    try std.testing.expectError(error.ClientNotFound, channel.readPeers(slow));
+    try std.testing.expectError(error.NotSubscribed, channel.readLatest(replacement, &out));
+    try std.testing.expect((try channel.readPeers(fast)).diff(&before).removed[slot]);
+    try channel.subscribe(replacement);
+    try std.testing.expect(try channel.readLatest(replacement, &out) == null);
+    try channel.publishPeer(replacement, "x");
+    const after = try channel.readPeers(fast);
+    const changes = after.diff(&before);
+    try std.testing.expect(changes.removed[slot] and changes.updated[slot]);
+    try std.testing.expect(std.mem.allEqual(u8, after.slots[slot].value.bytes[1..], 0));
+
+    disconnectWithFanouts(hub, replacement, &.{&channel});
+    hub.next_client_id = replacement;
+    try std.testing.expectEqual(replacement, try hub.connect());
+    try std.testing.expectError(error.NotSubscribed, channel.readPeers(replacement));
+    try std.testing.expectEqual(0, (try channel.readPeers(fast)).slots[slot].client_id);
+    try channel.subscribe(replacement);
+    try std.testing.expect(try channel.readLatest(replacement, &out) == null);
+    channel.assertInvariants();
+    hub.assertInvariants();
 }

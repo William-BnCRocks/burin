@@ -55,7 +55,7 @@ pub const EtchStudioState = struct {
         } });
         self.send(.attach_external_surface, .{ .attach_external_surface = .{
             .surface_id = 20,
-            .kind = @intFromEnum(protocol.SurfaceKind.external_texture),
+            .kind = @backingInt(protocol.SurfaceKind.external_texture),
             .external_handle = 0xE7C4_0020_BEEF,
             .external_pid = 8420,
             .tex_width = 544,
@@ -92,10 +92,10 @@ pub const EtchStudioState = struct {
             .fill_rgba = .{ 0.12, 0.15, 0.22, 1.0 },
             .border_rgba = .{ 0.28, 0.36, 0.50, 1.0 },
             .shadow_rgba = .{ 0, 0, 0, 0 },
-            .dir = @intFromEnum(layout.LayoutDir.row),
-            .align_items = @intFromEnum(layout.Align.center),
-            .position_mode = @intFromEnum(layout.PositionMode.relative),
-            .role = @intFromEnum(layout.Role.switch_ctrl),
+            .dir = @backingInt(layout.LayoutDir.row),
+            .align_items = @backingInt(layout.Align.center),
+            .position_mode = @backingInt(layout.PositionMode.relative),
+            .role = @backingInt(layout.Role.switch_ctrl),
             .flags = flags,
             .label_len = llen,
             .label = lbl,
@@ -104,7 +104,7 @@ pub const EtchStudioState = struct {
 
     fn send(self: *EtchStudioState, op: protocol.Opcode, payload: protocol.Payload) void {
         var cmd: protocol.Command = .{
-            .header = .{ .opcode = @intFromEnum(op), .seq = self.seq },
+            .header = .{ .opcode = @backingInt(op), .seq = self.seq },
             .payload = payload,
         };
         self.seq += 1;
@@ -128,15 +128,15 @@ pub const EtchStudioState = struct {
         // 1. Direct clicks on Surface 10 switch cards (nodes 101, 102, 103).
         if (x >= 34.0 and x <= 322.0) {
             if (y >= 148.0 and y <= 206.0) {
-                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 101, .action = @intFromEnum(protocol.ActionKind.toggle) } });
+                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 101, .action = @backingInt(protocol.ActionKind.toggle) } });
                 self.setEvent("TOGGLE NODE 101 (DEPLOY)");
                 return;
             } else if (y >= 224.0 and y <= 282.0) {
-                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 102, .action = @intFromEnum(protocol.ActionKind.toggle) } });
+                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 102, .action = @backingInt(protocol.ActionKind.toggle) } });
                 self.setEvent("TOGGLE NODE 102 (METRICS)");
                 return;
             } else if (y >= 300.0 and y <= 358.0) {
-                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 103, .action = @intFromEnum(protocol.ActionKind.toggle) } });
+                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 103, .action = @backingInt(protocol.ActionKind.toggle) } });
                 self.setEvent("TOGGLE NODE 103 (SANDBOX)");
                 return;
             } else if (y >= 68.0 and y <= 520.0) {
@@ -149,10 +149,10 @@ pub const EtchStudioState = struct {
         // 2. Click inside Embedded External Surface 20 viewport -> real forward_input wire frame.
         if (x >= 364.0 and x <= 636.0 and y >= 148.0 and y <= 408.0) {
             var cmd: protocol.Command = .{
-                .header = .{ .opcode = @intFromEnum(protocol.Opcode.forward_input), .seq = self.seq },
+                .header = .{ .opcode = @backingInt(protocol.Opcode.forward_input), .seq = self.seq },
                 .payload = .{ .forward_input = .{
                     .surface_id = 20,
-                    .input_kind = @intFromEnum(protocol.InputKind.pointer_down),
+                    .input_kind = @backingInt(protocol.InputKind.pointer_down),
                     .button_or_mods = 1,
                     .x = x,
                     .y = y,
@@ -164,7 +164,7 @@ pub const EtchStudioState = struct {
             var k: u32 = 0;
             while (k < emitted) : (k += 1) {
                 if (self.comp.outbox.popBack()) |resp| {
-                    if (resp.header.kind == @intFromEnum(protocol.ResponseKind.input_forwarded)) {
+                    if (resp.header.kind == @backingInt(protocol.ResponseKind.input_forwarded)) {
                         self.last_local_x = resp.payload.input_forwarded.local_x;
                         self.last_local_y = resp.payload.input_forwarded.local_y;
                         self.has_fwd_click = true;
@@ -183,15 +183,15 @@ pub const EtchStudioState = struct {
         // 3. Right Inspector Panel: Agent invoke_node + focus + replay_seek controls.
         if (x >= 678.0 and x <= 926.0) {
             if (y >= 152.0 and y <= 194.0) {
-                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 101, .action = @intFromEnum(protocol.ActionKind.toggle) } });
+                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 101, .action = @backingInt(protocol.ActionKind.toggle) } });
                 self.setEvent("AGENT INVOKE: DEPLOY");
                 return;
             } else if (y >= 206.0 and y <= 248.0) {
-                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 102, .action = @intFromEnum(protocol.ActionKind.toggle) } });
+                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 102, .action = @backingInt(protocol.ActionKind.toggle) } });
                 self.setEvent("AGENT INVOKE: METRICS");
                 return;
             } else if (y >= 260.0 and y <= 302.0) {
-                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 103, .action = @intFromEnum(protocol.ActionKind.toggle) } });
+                self.send(.invoke_node, .{ .invoke_node = .{ .node_id = 103, .action = @backingInt(protocol.ActionKind.toggle) } });
                 self.setEvent("AGENT INVOKE: SANDBOX");
                 return;
             } else if (y >= 316.0 and y <= 358.0) {

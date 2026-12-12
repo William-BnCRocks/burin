@@ -450,6 +450,22 @@ pub fn build(b: *std.Build) void {
     wasm_step.dependOn(&install_web_mjs.step);
     wasm_step.dependOn(&install_web_dmts.step);
 
+    const workloads = b.addExecutable(.{
+        .name = "web_workloads",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/web_workloads.zig"),
+            .target = wasm_target,
+            .optimize = optimize,
+            .strip = optimize != .debug,
+        }),
+    });
+    workloads.entry = .disabled;
+    workloads.root_module.export_symbol_names = &.{
+        "init", "html_ptr", "html_len", "frame", "instances_ptr", "patches_ptr", "patches_len",
+    };
+    const workloads_step = b.step("web-workloads", "Build standalone web benchmark fixtures");
+    workloads_step.dependOn(&b.addInstallArtifact(workloads, .{}).step);
+
     const wasm_preview = b.addExecutable(.{
         .name = "burin-preview",
         .root_module = b.createModule(.{
@@ -467,6 +483,18 @@ pub fn build(b: *std.Build) void {
         "Build freestanding wasm32 preview module (zig-out/bin/burin-preview.wasm)",
     );
     wasm_preview_step.dependOn(&install_wasm_preview.step);
+
+    const native_forms = b.addExecutable(.{
+        .name = "burin-native-forms",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/native_forms.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "burin", .module = mod }},
+        }),
+    });
+    b.step("native-forms", "Serve the native HTML POST demo on loopback").dependOn(&b.addRunArtifact(native_forms).step);
+    b.step("check-native-forms", "Compile the native HTML POST demo").dependOn(&native_forms.step);
 
     const html_preview_gen = b.addExecutable(.{
         .name = "burin-html-preview-gen",
@@ -491,6 +519,27 @@ pub fn build(b: *std.Build) void {
         "Build self-contained single-file interactive HTML/WASM preview (zig-out/web/burin-preview.html)",
     );
     html_preview_step.dependOn(&install_html_preview.step);
+
+    const studies = b.addExecutable(.{
+        .name = "burin-site-studies",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/site_studies.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    studies.root_module.addImport("pages", b.createModule(.{
+        .root_source_file = b.path("src/study_pages.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }));
+    const generate_studies = b.addRunArtifact(studies);
+    const study_step = b.step("site-studies", "Generate script-free HTML site studies in zig-out/web/studies");
+    for ([_][]const u8{ "earth.html", "stripe.html", "grid.html", "index.html" }) |name| {
+        const page = generate_studies.addOutputFileArg(name);
+        const install_page = b.addInstallFileWithDir(page, .{ .custom = "web/studies" }, name);
+        study_step.dependOn(&install_page.step);
+    }
 
     const run_step = b.step("run", "Run the headless Burin demo");
     const run_cmd = b.addRunArtifact(exe);
@@ -1064,6 +1113,7 @@ pub fn build(b: *std.Build) void {
         "src/ui_explorer.zig",
         "src/event_inbox.zig",
         "src/transport.zig",
+        "src/etch_fanout.zig",
         "src/keyframe_timeline.zig",
     });
     _ = addPackageTestStep(b, target, "test-layout", "Run layout, grid, dock, hit_test, spatial_grid, scroll, drag_drop, a11y, and mobile tests", &.{
@@ -1157,6 +1207,7 @@ pub fn build(b: *std.Build) void {
         "src/wasm_etch_dom.zig",
         "src/wasm_island.zig",
         "src/wasm_showcase.zig",
+        "src/html.zig",
         "src/web_preview.zig",
         "src/wasm_preview_api.zig",
         "scripts/html_preview_gen.zig",
@@ -1381,7 +1432,7 @@ fn addCAbiLibrary(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
-    return b.addLibrary(.{
+    const lib = b.addLibrary(.{
         .linkage = .static,
         .name = name,
         .root_module = b.createModule(.{
@@ -1391,6 +1442,11 @@ fn addCAbiLibrary(
             .pic = true,
         }),
     });
+    // The x86_64 Android NDK linker cannot supply Zig's stack probe for safe builds.
+    if (target.result.isBionicLibC() and target.result.cpu.arch == .x86_64) {
+        lib.bundle_compiler_rt = true;
+    }
+    return lib;
 }
 
 fn addPackageTestStep(

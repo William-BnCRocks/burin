@@ -8,12 +8,16 @@ Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks
 
 Try the [Zig authoring lab](examples/authoring/README.md) to compare poster designs, replay a layout failure, or get a tested example from the CLI.
 
+Use [native HTML forms](examples/native_forms.md) to render a labeled POST form from Zig and submit Draft or Send with JavaScript disabled.
+
 ## Why Burin
 
 - **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, density, and clipping automatically.
 - **Time-Travel Replay**: Every command is a fixed 128-byte wire frame. Record any session, rewind to any step, and reproduce bugs with bit-exact state hashes.
 - **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling — or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/William-BnCRocks/sluice).
 - **Fast Native & WebAssembly Targets**: Direct TrueType Bezier text rendering, 120Hz spring animations, a C/C++ API (`include/burin.h` + `libburin.a`), and a reusable `wasm_bridge` exporting compact 128-byte `Instance[]` command buffers for WebGL2/WebGPU (with straight-alpha RGBA fragment output blended into a premultiplied WebGL2 canvas on `BurinWebGL2Island`, or `{ premultipliedFragmentOutput: true }` for custom premultiplied `fragmentGlsl` shaders).
+
+Try the [three-tier web benchmarks](tests/web_workloads/README.md) to replay a market chart and a transit map across semantic HTML, live DOM updates and WebGL2.
 
 ## Screenshots
 
@@ -25,6 +29,13 @@ Try the [Zig authoring lab](examples/authoring/README.md) to compare poster desi
 
 ### Apex — High-Density Telemetry & Order Book
 ![Apex Telemetry](demo/apex.svg)
+
+## Script-free HTML studies
+
+Run `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` and open
+`zig-out/web/studies/index.html` to compare the desktop and phone views of
+Earth, Stripe and Can I use. The [study notes](tests/site_studies.md)
+describe the source views, supported interactions and frame measurements.
 
 ## Adding Burin to Your Zig Project (`build.zig.zon`)
 

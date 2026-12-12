@@ -64,6 +64,296 @@ fn makeUpsertSwitch(seq: u32, node_id: u32, parent_id: u32, label: []const u8) p
     return cmd;
 }
 
+fn expectTopSwitch(comp: *const EtchCompositor, expected: u32) !void {
+    const hit_test = @import("hit_test.zig");
+    const a11y = @import("a11y.zig");
+    const v2 = @import("etch_v2.zig");
+    const arena = &comp.kernel.arena;
+    const draw = comp.kernel.drawList();
+    try std.testing.expectEqual(@as(usize, 2), draw.len);
+    try std.testing.expect(draw[0].z_order < draw[1].z_order);
+    try std.testing.expectEqual(expected, draw[1].node_id);
+    try std.testing.expectEqual(expected, hit_test.hitTest(draw, 40, 40).?);
+    try std.testing.expectEqual(expected, arena.hitTest(40, 40).?);
+
+    const snap = try std.testing.allocator.create(a11y.A11ySnapshot);
+    defer std.testing.allocator.destroy(snap);
+    snap.capture(arena);
+    try std.testing.expectEqual(expected, hit_test.hitTestPoint(snap, 40, 40).?.node_id);
+    var nav: hit_test.FocusNavigator = .{};
+    try std.testing.expectEqual(@as(?u32, 101), nav.focusFirst(snap));
+    try std.testing.expectEqual(@as(?u32, 201), nav.step(snap, true));
+
+    const surface = try std.testing.allocator.create(v2.DualTrackSurface);
+    defer std.testing.allocator.destroy(surface);
+    surface.initInPlace(1, .uiToggle(), .media_frame);
+    for ([_]bool{ false, true }) |via_snapshot| {
+        if (via_snapshot) surface.captureFromSnapshot(snap) else surface.captureFromArena(arena);
+        const frame = surface.presentFrame(800, 600, 0, true);
+        const hit = surface.resolveSpatialAction(frame.surface_incarnation, frame.presentation_frame_id, 40, 40, .toggle);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, hit.status);
+        try std.testing.expectEqual(expected, hit.resolved_node_id);
+    }
+}
+
+test "surface layers agree across paint, picking and semantic capture through focus and replay" {
+    const comp = try std.testing.allocator.create(EtchCompositor);
+    defer std.testing.allocator.destroy(comp);
+    comp.initInPlace(800, 600);
+
+    var first = makeCreateSurface(1, 10, 100, "first");
+    first.payload.create_surface.z_layer = std.math.maxInt(i32) - 2;
+    first.finalize();
+    var second = makeCreateSurface(2, 20, 200, "second");
+    second.payload.create_surface.z_layer = -2;
+    second.finalize();
+    _ = try comp.dispatch(&first);
+    _ = try comp.dispatch(&second);
+    _ = try comp.dispatch(&makeUpsertSwitch(3, 101, 100, "one"));
+    _ = try comp.dispatch(&makeUpsertSwitch(4, 201, 200, "two"));
+    const arena = &comp.kernel.arena;
+    const one = arena.findIndexById(101).?;
+    const inc = arena.nodes[one].incarnation;
+    var commit: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = 5 },
+        .payload = .{ .commit = .{ .dt_ns = 16_000_000 } },
+    };
+    commit.finalize();
+    _ = try comp.dispatch(&commit);
+    try std.testing.expect(comp.surfaces[0].z_layer > comp.surfaces[1].z_layer);
+    try expectTopSwitch(comp, 101);
+
+    var focus: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.focus_surface), .seq = 6 },
+        .payload = .{ .focus_surface = .{ .surface_id = 20 } },
+    };
+    focus.finalize();
+    _ = try comp.dispatch(&focus);
+    try std.testing.expectEqual(@as(?u32, 201), arena.hitTest(40, 40));
+    commit.header.seq = 7;
+    commit.finalize();
+    _ = try comp.dispatch(&commit);
+    try expectTopSwitch(comp, 201);
+    const before = comp.history_len;
+    const before_hash = comp.stateHash64();
+
+    focus.header.seq = 8;
+    focus.payload.focus_surface.surface_id = 10;
+    focus.finalize();
+    _ = try comp.dispatch(&focus);
+    var pointer: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.pointer_event), .seq = 9 },
+        .payload = .{ .pointer = .{ .kind = @backingInt(protocol.PointerKind.down), .button = 1, .x = 40, .y = 40 } },
+    };
+    pointer.finalize();
+    _ = try comp.dispatch(&pointer);
+    try std.testing.expectEqual(@as(?u32, 101), comp.kernel.last_hit_node);
+    commit.header.seq = 10;
+    commit.finalize();
+    _ = try comp.dispatch(&commit);
+    try std.testing.expectEqual(inc, arena.nodes[one].incarnation);
+    try expectTopSwitch(comp, 101);
+    const after = comp.history_len;
+    const after_hash = comp.stateHash64();
+
+    focus.header.seq = 11;
+    focus.payload.focus_surface.surface_id = 999;
+    focus.finalize();
+    comp.outbox.clear();
+    _ = try comp.dispatch(&focus);
+    try std.testing.expectEqual(protocol.ResponseKind.err, try comp.popResponse().?.verify());
+    try std.testing.expectEqual(after, comp.history_len);
+    try std.testing.expectEqual(@as(?u32, 101), arena.hitTest(40, 40));
+
+    try std.testing.expectEqual(before_hash, try comp.seekToCommand(before));
+    try expectTopSwitch(comp, 201);
+    try std.testing.expectEqual(after_hash, try comp.seekToCommand(after));
+    try expectTopSwitch(comp, 101);
+}
+
+test "Etch shared-edge picks retain each frame's direct or captured bounds" {
+    const a11y = @import("a11y.zig");
+    const hit_test = @import("hit_test.zig");
+    const v2 = @import("etch_v2.zig");
+    const alloc = std.testing.allocator;
+    const kernel = try alloc.create(@import("kernel.zig").Kernel);
+    defer alloc.destroy(kernel);
+    kernel.initInPlace(80, 40);
+    const arena = &kernel.arena;
+    _ = try arena.upsertNode(1, 0, .{}, "");
+    var button: layout.NodeStyle = .{
+        .position = .absolute,
+        .width = 40,
+        .height = 40,
+        .role = .button,
+        .focusable = true,
+        .fill = .{ 0, 0, 0, 1 },
+        .pos_x = 40,
+    };
+    _ = try arena.upsertNode(2, 1, button, "right");
+    button.pos_x = 0;
+    _ = try arena.upsertNode(3, 1, button, "left");
+    _ = kernel.step(0);
+    const snap = try alloc.create(a11y.A11ySnapshot);
+    defer alloc.destroy(snap);
+    snap.capture(arena);
+    try std.testing.expectEqual(@as(?u32, 2), arena.hitTest(40, 10));
+    try std.testing.expectEqual(@as(?u32, 2), hit_test.hitTest(kernel.drawList(), 40, 10));
+    try std.testing.expectEqual(@as(u32, 2), hit_test.hitTestPoint(snap, 40, 10).?.node_id);
+
+    const surface = try alloc.create(v2.DualTrackSurface);
+    defer alloc.destroy(surface);
+    surface.initInPlace(1, .uiButton(), .media_frame);
+    for ([_]bool{ false, true }) |via_snapshot| {
+        if (via_snapshot) surface.captureFromSnapshot(snap) else surface.captureFromArena(arena);
+        const captured = surface.presentFrame(80, 40, 0, true);
+        const left = v2.SemanticNode.fromActionItem(surface.findLiveItem(3).?.*);
+        try std.testing.expect(!left.containsPoint(40, 10));
+        try std.testing.expect(!left.toActionItem().containsPoint(10, 40));
+
+        // Only the edge rule changes. A non-retained frame cannot borrow the previous picks.
+        const direct = v2.SemanticNode.init(3, "left", .uiButton(), true, left.rect);
+        try std.testing.expect(direct.containsPoint(40, 40));
+        surface.publishSemantic(&.{
+            v2.SemanticNode.init(2, "right", .uiButton(), true, .{ 40, 0, 40, 40 }),
+            direct,
+        });
+        const changed = surface.presentFrame(80, 40, 0, false);
+        try std.testing.expectEqual(captured.action_gen, changed.action_gen);
+        try std.testing.expectEqual(@as(u64, 0), changed.hit_test_snapshot_id);
+        const published = surface.presentFrame(80, 40, 0, true);
+        const inc = captured.surface_incarnation;
+        const old = surface.resolveSpatialAction(inc, captured.presentation_frame_id, 40, 10, .invoke);
+        const now = surface.resolveSpatialAction(inc, published.presentation_frame_id, 40, 10, .invoke);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, old.status);
+        try std.testing.expectEqual(@as(u32, 2), old.resolved_node_id);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, now.status);
+        try std.testing.expectEqual(@as(u32, 3), now.resolved_node_id);
+        try std.testing.expectEqual(v2.ActionStatus.target_not_found, surface.resolveSpatialAction(inc, captured.presentation_frame_id, 10, 40, .invoke).status);
+        try std.testing.expectEqual(v2.ActionStatus.expired_frame, surface.resolveSpatialAction(inc, changed.presentation_frame_id, 40, 10, .invoke).status);
+    }
+
+    // A smaller viewport cuts through the buttons while their presented bounds stay fixed.
+    kernel.viewport_w = 70;
+    kernel.viewport_h = 30;
+    kernel.layout_dirty = true;
+    _ = kernel.step(0);
+    snap.capture(arena);
+    surface.captureFromSnapshot(snap);
+    const resized = surface.presentFrame(70, 30, 0, true);
+    for ([_][2]f32{ .{ 70, 10 }, .{ 10, 30 } }) |pt| {
+        try std.testing.expect(arena.hitTest(pt[0], pt[1]) == null);
+        try std.testing.expect(hit_test.hitTest(kernel.drawList(), pt[0], pt[1]) == null);
+        try std.testing.expect(hit_test.hitTestPoint(snap, pt[0], pt[1]) == null);
+        const hit = surface.resolveSpatialAction(resized.surface_incarnation, resized.presentation_frame_id, pt[0], pt[1], .invoke);
+        try std.testing.expectEqual(v2.ActionStatus.target_not_found, hit.status);
+    }
+}
+
+test "nested presented clips constrain paint, snapshot hits and retained actions without hiding focus" {
+    const a11y = @import("a11y.zig");
+    const hit_test = @import("hit_test.zig");
+    const v2 = @import("etch_v2.zig");
+    const alloc = std.testing.allocator;
+    const kernel = try alloc.create(@import("kernel.zig").Kernel);
+    defer alloc.destroy(kernel);
+    kernel.initInPlace(200, 100);
+    const arena = &kernel.arena;
+    const fill = [4]f32{ 0, 0, 0, 1 };
+    _ = try arena.upsertNode(1, 0, .{ .width = 200, .height = 100, .fill = fill }, "stage");
+    const outer = try arena.upsertNode(2, 1, .{ .width = 40, .height = 60, .clip_children = true, .fill = fill }, "outer");
+    _ = try arena.upsertNode(3, 2, .{
+        .position = .absolute,
+        .pos_y = 5,
+        .width = 80,
+        .height = 20,
+        .clip_children = true,
+        .fill = fill,
+    }, "inner");
+    _ = try arena.upsertNode(4, 3, .{
+        .position = .absolute,
+        .pos_x = 30,
+        .width = 60,
+        .height = 40,
+        .role = .button,
+        .focusable = true,
+        .fill = fill,
+    }, "partial");
+    _ = try arena.upsertNode(5, 3, .{
+        .position = .absolute,
+        .pos_x = 65,
+        .width = 10,
+        .height = 15,
+        .role = .input,
+        .focusable = true,
+        .fill = fill,
+    }, "hidden");
+
+    const snap = try alloc.create(a11y.A11ySnapshot);
+    defer alloc.destroy(snap);
+    const surface = try alloc.create(v2.DualTrackSurface);
+    defer alloc.destroy(surface);
+    for ([_]bool{ false, true }) |via_snapshot| {
+        arena.nodes[outer].anim_w.snap(40);
+        _ = kernel.step(0);
+        snap.capture(arena);
+        const partial = snap.findById(4).?.*;
+        try std.testing.expectEqual([4]f32{ 30, 5, 60, 40 }, partial.rect);
+        try std.testing.expectEqual([4]f32{ 30, 5, 10, 20 }, partial.hitRect());
+        try std.testing.expectEqual(@as(f32, 0), snap.findById(5).?.hitRect()[2]);
+
+        surface.initInPlace(1, .uiButton(), .media_frame);
+        if (via_snapshot) surface.captureFromSnapshot(snap) else surface.captureFromArena(arena);
+        const frame = surface.presentFrame(200, 100, 0, true);
+        const actions = &surface.action_surface;
+        try std.testing.expectEqual(@as(u32, 2), actions.count);
+        try actions.focusById(5);
+        const hidden = actions.focusedItem().?;
+        try std.testing.expectEqual(@as(u32, 5), hidden.action_id);
+        try std.testing.expect(actions.resolveUnhiddenPoint(5, 70, 10, true) == null);
+        const focus = surface.resolveActionById(frame.surface_incarnation, frame.action_gen, 5, .focus, false);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, focus.status);
+
+        const probes = [_]struct { x: f32, y: f32, id: u32 }{
+            .{ .x = 30, .y = 5, .id = 4 },
+            .{ .x = 35, .y = 10, .id = 4 },
+            .{ .x = 40, .y = 10, .id = 1 },
+            .{ .x = 35, .y = 25, .id = 2 },
+            .{ .x = 70, .y = 10, .id = 1 },
+        };
+        for (probes) |pt| {
+            try std.testing.expectEqual(pt.id, arena.hitTest(pt.x, pt.y).?);
+            try std.testing.expectEqual(pt.id, hit_test.hitTest(kernel.drawList(), pt.x, pt.y).?);
+            try std.testing.expectEqual(pt.id, hit_test.hitTestPoint(snap, pt.x, pt.y).?.node_id);
+            const hit = surface.resolveSpatialAction(frame.surface_incarnation, frame.presentation_frame_id, pt.x, pt.y, .invoke);
+            if (pt.id == 4) {
+                try std.testing.expectEqual(v2.ActionStatus.accepted, hit.status);
+                try std.testing.expectEqual(pt.id, hit.resolved_node_id);
+            } else {
+                try std.testing.expectEqual(v2.ActionStatus.target_not_found, hit.status);
+            }
+        }
+
+        // Only the presented clip moves. The old frame must retain its original bounds.
+        arena.nodes[outer].anim_w.snap(80);
+        _ = kernel.step(0);
+        snap.capture(arena);
+        try std.testing.expect(!partial.eql(snap.findById(4).?));
+        try std.testing.expectEqual(@as(?u32, 5), hit_test.hitTest(kernel.drawList(), 70, 10));
+        if (via_snapshot) surface.captureFromSnapshot(snap) else surface.captureFromArena(arena);
+        const changed = surface.presentFrame(200, 100, 0, false);
+        try std.testing.expectEqual(frame.action_gen, changed.action_gen);
+        try std.testing.expectEqual(@as(u64, 0), changed.hit_test_snapshot_id);
+        try std.testing.expectEqual(@as(u32, 5), actions.focused_action_id);
+        const expanded = surface.presentFrame(200, 100, 0, true);
+        const old = surface.resolveSpatialAction(frame.surface_incarnation, frame.presentation_frame_id, 70, 10, .focus);
+        const now = surface.resolveSpatialAction(expanded.surface_incarnation, expanded.presentation_frame_id, 70, 10, .focus);
+        try std.testing.expectEqual(v2.ActionStatus.target_not_found, old.status);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, now.status);
+        try std.testing.expectEqual(@as(u32, 5), now.resolved_node_id);
+    }
+}
+
 test "etch compositor multi-surface lifecycle, semantic query_tree, and invoke_node" {
     const gpa = std.testing.allocator;
     const comp = try gpa.create(EtchCompositor);

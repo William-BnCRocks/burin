@@ -141,6 +141,67 @@ test "differential parity check distinguishes exact match, small AA delta, and d
     try std.testing.expectEqual(@as(u32, 1), failed.mismatched_pixels);
 }
 
+test "emitted WGSL discards bordered images with invalid UV spans and draws the next image" {
+    const alloc = std.testing.allocator;
+    const prog = try alloc.create(wgsl_eval.WgslProgram);
+    defer alloc.destroy(prog);
+    const ia = try alloc.create(image_atlas_mod.ImageAtlas);
+    defer alloc.destroy(ia);
+    ia.reset();
+    const entry = try ia.uploadRgba(1, 1, &.{ 0, 255, 0, 255 });
+    const max = std.math.floatMax(f32);
+    const invalid = [_][4]f32{
+        .{ 0, 0, 0, 1 },
+        .{ 0, 0, 1, 0 },
+        .{ 1, 0, 0, 1 },
+        .{ 0, 1, 1, 0 },
+        .{ -max, 0, max, 1 },
+        .{ 0, -max, 1, max },
+    };
+    const valid_x = invalid.len * 5;
+    const valid = image_atlas_mod.computeFittedImageQuad(.{ valid_x, 0, 3, 3 }, entry, .stretch).toInstance(
+        0,
+        @splat(1),
+        .{ 1, 0, 0, 1 },
+        1,
+        null,
+        0,
+        0,
+    );
+    var scene: [invalid.len + 1]instance.Instance = @splat(valid);
+    for (invalid, 0..) |uv, i| {
+        scene[i].rect[0] = @floatFromInt(i * 5);
+        scene[i].radii = uv;
+    }
+
+    const width = valid_x + 3;
+    var ref: [width * 3 * 4]u8 = undefined;
+    var cand: [ref.len]u8 = undefined;
+    var buf: [24 * 1024]u8 = undefined;
+    const src = try shader_gen.emitToBuf(.native_wgsl, &buf);
+    const report = try verifyWgslSourceParity(prog, src, width, 3, &ref, &cand, &scene, @splat(0), null, ia, 0, 0);
+    try std.testing.expect(report.passed);
+    for (0..3) |y| {
+        const row = cand[y * width * 4 ..][0 .. width * 4];
+        try std.testing.expect(std.mem.allEqual(u8, row[0 .. valid_x * 4], 0));
+        try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, row[valid_x * 4 ..][0..4]);
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, cand[(width + valid_x + 1) * 4 ..][0..4]);
+
+    // Turn the UV discard into a visible return. A host-side skip would hide it.
+    const guard = std.mem.indexOf(u8, src, "let half_uv_span") orelse return error.TestUnexpectedResult;
+    const pos = std.mem.indexOfPos(u8, src, guard, "discard;") orelse return error.TestUnexpectedResult;
+    var probe_buf: [24 * 1024]u8 = undefined;
+    const probe = try std.fmt.bufPrint(&probe_buf, "{s}return inst.border_rgba;{s}", .{ src[0..pos], src[pos + "discard;".len ..] });
+    try prog.parseInto(probe);
+    var fb = cpu_raster.Framebuffer.init(width, 3, &cand);
+    try prog.rasterize(&fb, &scene, @splat(0), null, ia);
+    for (0..invalid.len) |i| {
+        const center = (width + i * 5 + 1) * 4;
+        try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, cand[center..][0..4]);
+    }
+}
+
 test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gradients, specular rim, arcs, segments, glows, and images" {
     const alloc = std.testing.allocator;
     const wgsl_buf = try alloc.alloc(u8, 24 * 1024);
@@ -214,6 +275,17 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
             .border_width = 2.5,
             .shadow_blur = 3.0,
             .kind = @backingInt(instance.Kind.segment),
+        },
+        // A finite pair of endpoints can overflow when subtracted. The
+        // entire image, including its border, must be skipped without
+        // aborting the valid image that follows it.
+        .{
+            .rect = .{ 74, 4, 16, 16 },
+            .radii = .{ -std.math.floatMax(f32), 0, std.math.floatMax(f32), 1 },
+            .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+            .border_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+            .border_width = 2.0,
+            .kind = @backingInt(instance.Kind.image),
         },
         // 5. Rounded RGBA8 image with border.
         .{

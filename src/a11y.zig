@@ -13,11 +13,17 @@ pub const A11ySnapshotNode = struct {
     checked: bool = false,
     toggled: bool = false,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// A null override uses the full semantic rectangle, including for hand-built snapshots.
+    hit_rect: ?[4]f32 = null,
     label: [64]u8 = @splat(0),
     label_len: u8 = 0,
 
     pub fn labelSlice(self: *const A11ySnapshotNode) []const u8 {
         return self.label[0..self.label_len];
+    }
+
+    pub fn hitRect(self: *const A11ySnapshotNode) [4]f32 {
+        return self.hit_rect orelse self.rect;
     }
 
     pub fn eql(self: *const A11ySnapshotNode, other: *const A11ySnapshotNode) bool {
@@ -29,6 +35,9 @@ pub const A11ySnapshotNode = struct {
         }
         if (!std.mem.eql(u8, self.label[0..self.label_len], other.label[0..other.label_len])) return false;
         for (self.rect, other.rect) |a, b| {
+            if (@abs(a - b) > 0.25) return false;
+        }
+        for (self.hitRect(), other.hitRect()) |a, b| {
             if (@abs(a - b) > 0.25) return false;
         }
         return true;
@@ -46,20 +55,30 @@ pub const A11yDiffSummary = struct {
 pub const A11ySnapshot = struct {
     nodes: [layout.MAX_NODES]A11ySnapshotNode = @splat(.{}),
     count: u32 = 0,
+    // Preserve tree order for keyboard traversal and the accessibility mirror.
+    visual_indices: [layout.MAX_NODES]u16 = @splat(0),
+    has_visual_order: bool = false,
 
     /// Initializes a caller-allocated (possibly undefined) A11ySnapshot in place
     /// without materializing the full snapshot array on the stack.
     pub fn initInPlace(self: *A11ySnapshot) void {
         for (&self.nodes) |*n| n.* = .{};
-        self.count = 0;
+        self.reset();
     }
 
     pub fn reset(self: *A11ySnapshot) void {
         self.count = 0;
+        self.has_visual_order = false;
+    }
+
+    pub fn visualNode(self: *const A11ySnapshot, pos: u32) *const A11ySnapshotNode {
+        assert(pos < self.count);
+        return &self.nodes[if (self.has_visual_order) self.visual_indices[pos] else pos];
     }
 
     pub fn capture(self: *A11ySnapshot, arena: *const layout.LayoutArena) void {
-        self.count = 0;
+        self.reset();
+        var indices: [layout.MAX_NODES]u16 = undefined;
         const order = arena.order_buf[0..arena.order_len];
         for (order) |idx| {
             const n = &arena.nodes[idx];
@@ -68,6 +87,7 @@ pub const A11ySnapshot = struct {
                 arena.nodes[n.parent_idx].id
             else
                 0;
+            const rect = n.presentedRect();
             var sn: A11ySnapshotNode = .{
                 .id = n.id,
                 .parent_id = parent_id,
@@ -76,13 +96,25 @@ pub const A11ySnapshot = struct {
                 .focusable = n.style.focusable,
                 .checked = n.style.checked,
                 .toggled = n.style.toggled or n.style.checked,
-                .rect = n.presentedRect(),
+                .rect = rect,
+                .hit_rect = if (arena.presentedClipRect(idx)) |clip| layout.intersectRect(rect, clip) else null,
                 .label_len = @intCast(@min(@as(usize, n.label_len), 64)),
             };
             const copy_len: usize = sn.label_len;
             @memcpy(sn.label[0..copy_len], n.label[0..copy_len]);
+            if (arena.has_visual_order) indices[idx] = @intCast(self.count);
             self.nodes[self.count] = sn;
             self.count += 1;
+        }
+        if (arena.has_visual_order) {
+            var pos: u32 = 0;
+            for (arena.visualOrder()) |idx| {
+                if (!arena.nodes[idx].alive) continue;
+                self.visual_indices[pos] = indices[idx];
+                pos += 1;
+            }
+            assert(pos == self.count);
+            self.has_visual_order = true;
         }
     }
 
@@ -600,6 +632,8 @@ pub const ActionItem = struct {
     focused: bool = false,
     checked: bool = false,
     capabilities_mask: u16 = DEFAULT_UI_BUTTON_CAPS,
+    /// Direct canvas actions share edges. Captured controls use layout bounds.
+    hit_edges: layout.HitEdges = .inclusive,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     label: [64]u8 = @splat(0),
     label_len: u8 = 0,
@@ -665,9 +699,7 @@ pub const ActionItem = struct {
     }
 
     pub fn containsPoint(self: *const ActionItem, x: f32, y: f32) bool {
-        if (self.rect[2] <= 0.0 or self.rect[3] <= 0.0) return false;
-        return x >= self.rect[0] and x <= (self.rect[0] + self.rect[2]) and
-            y >= self.rect[1] and y <= (self.rect[1] + self.rect[3]);
+        return self.hit_edges.contains(self.rect, x, y);
     }
 };
 
@@ -1146,36 +1178,20 @@ pub const ActionSurface = struct {
         var overflow_dropped: u32 = 0;
         var i: u32 = 0;
         while (i < snap.count) : (i += 1) {
-            const sn = &snap.nodes[i];
+            const sn = snap.visualNode(i);
             if (sn.id == 0) continue;
             switch (sn.role) {
-                .button, .tab, .switch_ctrl, .link => {
+                .button, .tab, .switch_ctrl, .link, .input => {
+                    if (sn.role == .input and !sn.focusable) continue;
                     if (n_items < MAX_SURFACE_ACTIONS) {
                         var item = ActionItem.initWithCaps(
                             sn.id,
                             sn.labelSlice(),
                             ActionItem.capabilitiesForRole(sn.role),
                             sn.focusable,
-                            sn.rect,
+                            sn.hitRect(),
                         );
-                        item.checked = sn.checked;
-                        item.node_incarnation = sn.node_incarnation;
-                        temp[n_items] = item;
-                        n_items += 1;
-                    } else {
-                        overflow_dropped +|= 1;
-                    }
-                },
-                .input => {
-                    if (!sn.focusable) continue;
-                    if (n_items < MAX_SURFACE_ACTIONS) {
-                        var item = ActionItem.initWithCaps(
-                            sn.id,
-                            sn.labelSlice(),
-                            ActionItem.capabilitiesForRole(sn.role),
-                            true,
-                            sn.rect,
-                        );
+                        item.hit_edges = .half_open;
                         item.checked = sn.checked;
                         item.node_incarnation = sn.node_incarnation;
                         temp[n_items] = item;
@@ -1199,12 +1215,12 @@ pub const ActionSurface = struct {
         var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
         var n_items: usize = 0;
         var overflow_dropped: u32 = 0;
-        const order = arena.order_buf[0..arena.order_len];
-        for (order) |idx| {
+        for (arena.visualOrder()) |idx| {
             const n = &arena.nodes[idx];
             if (!n.alive or n.id == 0) continue;
             switch (n.style.role) {
-                .button, .tab, .switch_ctrl, .link => {
+                .button, .tab, .switch_ctrl, .link, .input => {
+                    if (n.style.role == .input and !n.style.focusable) continue;
                     if (n_items < MAX_SURFACE_ACTIONS) {
                         const lbl_len: usize = @min(@as(usize, n.label_len), 64);
                         var item = ActionItem.initWithCaps(
@@ -1212,27 +1228,9 @@ pub const ActionSurface = struct {
                             n.label[0..lbl_len],
                             ActionItem.capabilitiesForRole(n.style.role),
                             n.style.focusable,
-                            n.presentedRect(),
+                            arena.presentedHitRect(idx),
                         );
-                        item.checked = n.style.checked;
-                        item.node_incarnation = n.incarnation;
-                        temp[n_items] = item;
-                        n_items += 1;
-                    } else {
-                        overflow_dropped +|= 1;
-                    }
-                },
-                .input => {
-                    if (!n.style.focusable) continue;
-                    if (n_items < MAX_SURFACE_ACTIONS) {
-                        const lbl_len: usize = @min(@as(usize, n.label_len), 64);
-                        var item = ActionItem.initWithCaps(
-                            n.id,
-                            n.label[0..lbl_len],
-                            ActionItem.capabilitiesForRole(n.style.role),
-                            true,
-                            n.presentedRect(),
-                        );
+                        item.hit_edges = .half_open;
                         item.checked = n.style.checked;
                         item.node_incarnation = n.incarnation;
                         temp[n_items] = item;

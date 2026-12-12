@@ -114,7 +114,7 @@ pub const ErrorCode = enum(u32) {
 pub const CommandHeader = extern struct {
     magic: u32 = WIRE_MAGIC,
     version: u16 = WIRE_VERSION,
-    opcode: u16 = @intFromEnum(Opcode.noop),
+    opcode: u16 = @backingInt(Opcode.noop),
     seq: u32 = 0,
     checksum: u32 = 0,
 };
@@ -218,7 +218,7 @@ pub const Payload = extern union {
     },
     attach_external_surface: extern struct {
         surface_id: u32,
-        kind: u8 = @intFromEnum(SurfaceKind.external_texture),
+        kind: u8 = @backingInt(SurfaceKind.external_texture),
         _pad0: [3]u8 = @splat(0),
         external_handle: u64 = 0,
         external_pid: u32 = 0,
@@ -229,7 +229,7 @@ pub const Payload = extern union {
     },
     forward_input: extern struct {
         surface_id: u32 = 0,
-        input_kind: u8 = @intFromEnum(InputKind.pointer_move),
+        input_kind: u8 = @backingInt(InputKind.pointer_move),
         button_or_mods: u8 = 0,
         _pad0: [2]u8 = @splat(0),
         x: f32 = 0.0,
@@ -247,7 +247,7 @@ pub const Payload = extern union {
         _pad: [92]u8 = @splat(0),
     },
     tile_surfaces: extern struct {
-        mode: u8 = @intFromEnum(TileMode.master_stack),
+        mode: u8 = @backingInt(TileMode.master_stack),
         _pad0: [3]u8 = @splat(0),
         padding: f32 = 12.0,
         gap: f32 = 12.0,
@@ -299,7 +299,7 @@ pub const Command = extern struct {
 pub const ResponseHeader = extern struct {
     magic: u32 = WIRE_MAGIC,
     version: u16 = WIRE_VERSION,
-    kind: u16 = @intFromEnum(ResponseKind.ack),
+    kind: u16 = @backingInt(ResponseKind.ack),
     seq: u32 = 0,
     checksum: u32 = 0,
 };
@@ -571,7 +571,7 @@ comptime {
 test "command wire encode decode and checksum verification" {
     var cmd: Command = .{
         .header = .{
-            .opcode = @intFromEnum(Opcode.set_viewport),
+            .opcode = @backingInt(Opcode.set_viewport),
             .seq = 42,
         },
         .payload = .{
@@ -598,7 +598,7 @@ test "command wire encode decode and checksum verification" {
 test "response wire encode decode and checksum verification" {
     var resp: Response = .{
         .header = .{
-            .kind = @intFromEnum(ResponseKind.ack),
+            .kind = @backingInt(ResponseKind.ack),
             .seq = 9,
         },
         .payload = .{
