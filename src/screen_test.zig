@@ -14,14 +14,14 @@ fn contains(outer: Rect, inner: Rect) bool {
         inner[0] + inner[2] <= outer[0] + outer[2] and inner[1] + inner[3] <= outer[1] + outer[3];
 }
 
-fn paintedBounds(inst: *const instance.Instance, scale: f32) Rect {
+fn shapeBounds(inst: *const instance.Instance, scale: f32) Rect {
     const r = inst.rect;
     // Both stroke kinds have a one-pixel minimum. Glow thresholds are
     // evaluated in physical pixels by the CPU rasterizer.
     const glow_alpha = inst.shadow_rgba[3] > 0.001;
     const half = @max(0.5 / scale, inst.border_width / 2) +
         (if (glow_alpha and inst.shadow_blur * scale > 0.1) inst.shadow_blur else 0);
-    const box: Rect = switch (@as(instance.Kind, @fromBackingInt(inst.kind))) {
+    return switch (@as(instance.Kind, @fromBackingInt(inst.kind))) {
         .arc => blk: {
             const glow = if (glow_alpha and inst.radii[2] * scale > 0.1) inst.radii[2] else 0;
             const radius = r[2] + @max(0.5 / scale, r[3] / 2) + glow;
@@ -36,6 +36,10 @@ fn paintedBounds(inst: *const instance.Instance, scale: f32) Rect {
         },
         else => r,
     };
+}
+
+fn paintedBounds(inst: *const instance.Instance, scale: f32) Rect {
+    const box = shapeBounds(inst, scale);
     return if (inst.clipEnabled()) kit.intersectRects(box, inst.clip_rect) else box;
 }
 
@@ -64,62 +68,81 @@ fn hasInk(inst: *const instance.Instance, bg: [4]f32) bool {
         !std.mem.eql(f32, inst.border_rgba[0..3], bg[0..3]);
 }
 
-const max_overlays = 64;
-
 fn isOverlay(inst: *const instance.Instance) bool {
     return inst.kind == @backingInt(instance.Kind.rect) or inst.kind == @backingInt(instance.Kind.backdrop_blur) or
         inst.kind == @backingInt(instance.Kind.image);
 }
 
-// Sweep only edges of overlapping fills. Within each cell the remaining
-// transmission is constant, including when several translucent layers stack.
-fn covered(box: Rect, later: []const instance.Instance) !bool {
-    const Cover = struct { left: f32, top: f32, right: f32, bottom: f32, alpha: f32 };
-    var covers: [max_overlays]Cover = undefined;
-    var count: usize = 0;
-    const right = box[0] + box[2];
-    const bottom = box[1] + box[3];
-    for (later) |*inst| {
-        if (!isOverlay(inst)) continue;
-        // No texture data is available here. Use image tint alpha and the
-        // image corner radius, never atlas UV coordinates, for coverage.
-        const image = inst.kind == @backingInt(instance.Kind.image);
-        const alpha = if (!image and inst.gradientEnabled()) @min(inst.fill_rgba[3], inst.border_rgba[3]) else inst.fill_rgba[3];
-        if (alpha <= 0.001) continue;
-        // Use the inscribed rectangle so rounded corners don't erase exposed ink.
-        const r = inst.rect;
-        const max_radius = if (image) inst.shadow_offset_x else @max(inst.radii[0], inst.radii[1], inst.radii[2], inst.radii[3]);
-        const radius = std.math.clamp(max_radius, 0, @min(r[2], r[3]) / 2);
-        const inset = radius * 0.293;
-        const clip = if (inst.clipEnabled()) inst.clip_rect else box;
-        const c = Cover{
-            .left = @max(box[0], r[0] + inset, clip[0]),
-            .top = @max(box[1], r[1] + inset, clip[1]),
-            .right = @min(right, r[0] + r[2] - inset, clip[0] + clip[2]),
-            .bottom = @min(bottom, r[1] + r[3] - inset, clip[1] + clip[3]),
-            .alpha = alpha,
-        };
-        if (c.left >= c.right or c.top >= c.bottom) continue;
-        if (count == covers.len) return error.TooManyOverlays;
-        covers[count] = c;
-        count += 1;
+// Half-open pixel indices. Keep the physical origin and extent separate
+// until after scaling, as in cpu_raster. Both clip edges include equality.
+const Pixels = struct {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+
+    fn overlaps(a: Pixels, b: Pixels) bool {
+        return a.left < b.right and b.left < a.right and a.top < b.bottom and b.top < a.bottom;
     }
-    if (count == 0) return false;
-    var x = box[0];
-    while (x < right) {
-        var next_x = right;
-        var y = box[1];
-        while (y < bottom) {
-            var next_y = bottom;
+};
+
+fn samples(raw: *const instance.Instance, scale: f32, cover: bool) ?Pixels {
+    const inst = cpu.tryScaleInstanceForFb(raw, scale) orelse return null;
+    const r = shapeBounds(&inst, 1);
+    var inset: f32 = 0;
+    if (cover) {
+        // Only count the inscribed rectangle. Image radii are atlas UVs.
+        const radius = if (inst.kind == @backingInt(instance.Kind.image)) inst.shadow_offset_x else @max(inst.radii[0], inst.radii[1], inst.radii[2], inst.radii[3]);
+        inset = 0.293 * std.math.clamp(radius, 0, @min(r[2], r[3]) / 2);
+    }
+    const clip = if (inst.clipEnabled()) inst.clip_rect else r;
+    const left = @max(r[0] + inset, clip[0]);
+    const top = @max(r[1] + inset, clip[1]);
+    const right = @min(r[0] + r[2] - inset, clip[0] + clip[2]);
+    const bottom = @min(r[1] + r[3] - inset, clip[1] + clip[3]);
+    if (left >= right or top >= bottom) return null;
+    const box = Pixels{
+        .left = @ceil(left - 0.5),
+        .top = @ceil(top - 0.5),
+        .right = @floor(right - 0.5) + 1,
+        .bottom = @floor(bottom - 0.5) + 1,
+    };
+    return if (box.left < box.right and box.top < box.bottom) box else null;
+}
+
+fn coverAlpha(inst: *const instance.Instance) f32 {
+    // With blur scratch, the CPU replaces the backdrop before tinting.
+    // Approximate this as lost ink even if the blurred result is legible.
+    if (inst.kind == @backingInt(instance.Kind.backdrop_blur)) return 1;
+    if (inst.kind == @backingInt(instance.Kind.rect) and inst.gradientEnabled())
+        return @min(inst.fill_rgba[3], inst.border_rgba[3]);
+    return inst.fill_rgba[3];
+}
+
+// Jump between sample runs with constant transmission. Rescanning the
+// caller's slice at each edge avoids scratch storage proportional to depth.
+fn covered(box: Pixels, later: []const instance.Instance, scale: f32) bool {
+    var x = box.left;
+    while (x < box.right) {
+        var next_x = box.right;
+        var y = box.top;
+        while (y < box.bottom) {
+            var next_y = box.bottom;
             var transmission: f32 = 1;
-            for (covers[0..count]) |c| {
+            for (later) |*inst| {
+                if (!isOverlay(inst)) continue;
+                const alpha = coverAlpha(inst);
+                if (alpha <= 0.001) continue;
+                const c = samples(inst, scale, true) orelse continue;
+                if (!box.overlaps(c)) continue;
                 if (c.left > x) next_x = @min(next_x, c.left);
                 if (x < c.left or x >= c.right) continue;
                 next_x = @min(next_x, c.right);
                 if (c.top > y) next_y = @min(next_y, c.top);
                 if (y < c.top or y >= c.bottom) continue;
                 next_y = @min(next_y, c.bottom);
-                transmission *= 1 - c.alpha;
+                transmission *= 1 - alpha;
+                if (transmission <= 0.02) break;
             }
             if (transmission > 0.02) return false;
             y = next_y;
@@ -141,34 +164,39 @@ fn checkTarget(scale: f32, instances: []const instance.Instance, item: *const a1
         if (inst.clipEnabled() and !contains(inst.clip_rect, item.rect)) continue;
         if (hit_test.hitTest(instances[i..][0..1], p[0], p[1]) == null) continue;
         var visible = false;
-        var hidden: [max_overlays]Rect = undefined;
-        var hidden_count: usize = 0;
+        var hidden = false;
         children: for (instances[i..], i..) |*child, j| {
             if (child.node_id != 0 and child.node_id != item.action_id) continue;
-            const r = paintedBounds(child, scale);
             const label = child.kind == @backingInt(instance.Kind.glyph) and child.fill_rgba[3] > 0.05;
-            if (r[2] <= 0 or r[3] <= 0) {
+            if (!label and visible) continue;
+            const r = paintedBounds(child, scale);
+            const pixels = samples(child, scale, false) orelse {
                 if (label and child.rect[2] > 0 and child.rect[3] > 0 and contains(item.rect, child.rect))
                     return error.UiVerificationFailed;
                 continue;
-            }
+            };
             if (!contains(item.rect, r)) continue;
-            if (!label and visible) continue;
-            // A cover that replaces the icon cannot itself prove visibility.
-            if (child.node_id == 0 and isOverlay(child)) {
-                for (hidden[0..hidden_count]) |ink| {
-                    const overlap = kit.intersectRects(ink, r);
-                    if (overlap[2] > 0 and overlap[3] > 0) continue :children;
-                }
-            }
             const under = verifier.sampleCompositedBg(instances, j, clear_color, r[0] + r[2] / 2, r[1] + r[3] / 2);
             if (!hasInk(child, under)) continue;
-            if (try covered(r, instances[j + 1 ..])) {
+            if (covered(pixels, instances[j + 1 ..], scale)) {
                 if (label) return error.UiVerificationFailed;
-                if (hidden_count == hidden.len) return error.TooManyOverlays;
-                hidden[hidden_count] = r;
-                hidden_count += 1;
-            } else visible = true;
+                hidden = true;
+                continue;
+            }
+            // An anonymous cover cannot replace the ink it hid. Revisit
+            // earlier candidates only when this would be our first witness.
+            if (!visible and hidden and child.node_id == 0 and isOverlay(child)) {
+                for (instances[i..j], i..) |*prior, k| {
+                    if (prior.node_id != 0 and prior.node_id != item.action_id) continue;
+                    const ink = samples(prior, scale, false) orelse continue;
+                    if (!ink.overlaps(pixels)) continue;
+                    const old = paintedBounds(prior, scale);
+                    if (!contains(item.rect, old)) continue;
+                    const bg = verifier.sampleCompositedBg(instances, k, clear_color, old[0] + old[2] / 2, old[1] + old[3] / 2);
+                    if (hasInk(prior, bg) and covered(ink, instances[k + 1 ..], scale)) continue :children;
+                }
+            }
+            visible = true;
         }
         if (visible) return;
         return error.InvisibleControl;
@@ -177,7 +205,8 @@ fn checkTarget(scale: f32, instances: []const instance.Instance, item: *const a1
 }
 
 /// Check geometry, labels and center hits for a published interactive frame.
-/// Coverage checks allow up to 64 overlapping fills per box and 64 hidden ink boxes per target.
+/// Coverage approximates rounded fills by their inscribed rectangles, images
+/// by tint alpha and backdrop blur by replacement regardless of tint or scratch.
 /// This structural check cannot establish pixel visibility. Compare rendered frames for that.
 pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance, clear_color: [4]f32, actions: *const a11y.ActionSurface) !void {
     const panes: [2]Rect = try vp.foldPanes() orelse @splat(vp.clampedRect());
@@ -190,11 +219,11 @@ pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance
     for (instances, 0..) |*inst, i| {
         if (!inst.isValid() or cpu.tryScaleInstanceForFb(inst, vp.scale_factor) == null) return error.InvalidInstance;
         const r = paintedBounds(inst, vp.scale_factor);
-        // Only the initial full-screen background may span insets or a fold.
-        if (i == 0 and inst.node_id == 0 and inst.kind == @backingInt(instance.Kind.rect) and
-            inst.fill_rgba[3] == 1 and inst.border_width == 0 and !inst.gradientEnabled() and !inst.specularRimEnabled() and
-            std.meta.eql(inst.radii, @as(Rect, @splat(0))) and std.meta.eql(inst.rect, screen) and std.meta.eql(r, screen)) continue;
         if (shadowBounds(inst, vp.scale_factor)) |shadow| try checkBounds(screen, panes, shadow);
+        // Corner rounding, inset strokes and rims stay within the background.
+        if (i == 0 and inst.node_id == 0 and inst.kind == @backingInt(instance.Kind.rect) and
+            inst.fill_rgba[3] == 1 and (!inst.gradientEnabled() or inst.border_rgba[3] == 1) and
+            std.meta.eql(inst.rect, screen) and std.meta.eql(r, screen)) continue;
         try checkBounds(screen, panes, r);
     }
 
@@ -463,12 +492,12 @@ test "only the background can span insets and off-center labels must survive ove
     try verify(vp, &scene, black, &live);
 }
 
-test "only a valid initial background bypasses shadows and shard strokes are clipped after expansion" {
+test "shard strokes are clipped after expansion and background shadows are checked independently" {
     const vp: viewport.ViewportMetrics = .{ .width_dp = 100, .height_dp = 100, .scale_factor = 2, .fold_posture = .book, .hinge_rect = .{ 45, 0, 10, 100 } };
     const black = [4]f32{ 0, 0, 0, 1 };
     var live = a11y.ActionSurface.init(1);
     var scene = [_]instance.Instance{
-        .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = black, .shadow_rgba = black, .shadow_blur = 5 },
+        .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = black, .shadow_rgba = black },
         .{ .node_id = 7, .rect = .{ 5, 10, 30, 30 }, .fill_rgba = @splat(1) },
         .{ .kind = @backingInt(instance.Kind.shard), .rect = .{ 10, 60, 44, 60 }, .radii = .{ 44, 85, 0, 0 }, .fill_rgba = @splat(1), .border_width = 4 },
     };
@@ -481,16 +510,11 @@ test "only a valid initial background bypasses shadows and shard strokes are cli
     try verify(vp, &scene, black, &live);
     scene[2].clip_rect = vp.hinge_rect;
     try testing.expectError(error.UnsafeContent, verify(vp, &scene, black, &live));
-    scene[0].border_width = 2;
-    scene[0].border_rgba = @splat(1);
+    scene[0].shadow_blur = 5;
     try testing.expectError(error.OutOfBounds, verify(vp, scene[0..2], black, &live));
-    scene[0].border_width = 0;
-    scene[0].fill_rgba[3] = 0.5;
-    try testing.expectError(error.OutOfBounds, verify(vp, scene[0..2], black, &live));
-    scene[0].fill_rgba[3] = 1;
-    scene[0].node_id = 9;
-    try testing.expectError(error.OutOfBounds, verify(vp, scene[0..2], black, &live));
-    scene[0].node_id = 0;
+    scene[0].flags = instance.Instance.FLAG_CLIP_ENABLED;
+    scene[0].clip_rect = scene[0].rect;
+    try testing.expectError(error.UnsafeContent, verify(vp, scene[0..2], black, &live));
     scene[0].shadow_blur = -1;
     try testing.expectError(error.InvalidInstance, verify(vp, scene[0..2], black, &live));
 }
@@ -519,7 +543,8 @@ test "a modal may cover body text but its enabled action label must survive clip
     scene[4].clip_rect = .{ 15, 20, 5, 12 };
     scene[5] = scene[4];
     scene[5].clip_rect[0] = 20.25;
-    try verify(vp, &scene, black, &live);
+    try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+    try verify(try viewport.ViewportMetrics.desktop(100, 100, 4), &scene, black, &live);
     scene[5].clip_rect[0] = 20;
     try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
 }
@@ -586,5 +611,99 @@ test "enabled labels reject empty clips and opaque image covers but allow visibl
     scene[2].fill_rgba[3] = 1;
     scene[2].flags = instance.Instance.FLAG_CLIP_ENABLED;
     scene[2].clip_rect = .{ 15, 20, 5, 12 };
+    try verify(vp, &scene, black, &live);
+}
+
+test "opaque decorative backgrounds may span both folds and insets" {
+    const black = [4]f32{ 0, 0, 0, 1 };
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = black, .border_rgba = .{ 0.1, 0.2, 0.3, 1 }, .radii = @splat(8), .border_width = 2 },
+        .{ .node_id = 7, .rect = .{ 5, 10, 30, 30 }, .fill_rgba = @splat(1) },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[1].rect)});
+    for ([_]viewport.ViewportMetrics{
+        .{ .width_dp = 100, .height_dp = 100, .safe_area = .{ .top = 5 } },
+        .{ .width_dp = 100, .height_dp = 100, .fold_posture = .book, .hinge_rect = .{ 45, 0, 10, 100 } },
+    }) |vp| {
+        const bg = &scene[0];
+        bg.flags = instance.Instance.FLAG_SPECULAR_RIM;
+        try verify(vp, &scene, black, &live);
+        bg.flags |= instance.Instance.FLAG_GRADIENT;
+        try verify(vp, &scene, black, &live);
+        bg.border_rgba[3] = 0.99;
+        try testing.expectError(error.UnsafeContent, verify(vp, &scene, black, &live));
+        bg.border_rgba[3] = 1;
+        bg.fill_rgba[3] = 0.99;
+        try testing.expectError(error.UnsafeContent, verify(vp, &scene, black, &live));
+        bg.fill_rgba[3] = 1;
+        bg.node_id = 9;
+        try testing.expectError(error.UnsafeContent, verify(vp, &scene, black, &live));
+        bg.node_id = 0;
+    }
+}
+
+test "fractional clips agree with CPU samples on either inclusive edge" {
+    const black = [4]f32{ 0, 0, 0, 1 };
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1.5);
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .rect = .{ 10, 15, 20, 20 }, .fill_rgba = @splat(1), .flags = instance.Instance.FLAG_CLIP_ENABLED, .clip_rect = .{ 12, 15, 8.333333, 20 } },
+        undefined,
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
+    scene[3] = scene[2];
+    var pixels: [150 * 150 * 4]u8 = undefined;
+    var fb = cpu.Framebuffer.initScaled(150, 150, vp.scale_factor, &pixels);
+    // 12 * 1.5 + 8.333333 * 1.5 rounds to 30.5. Scaling the sum loses this pixel.
+    for ([_]f32{ 8.333333, 8.3, 8.3 }, [_]f32{ 20.5, 20.5, 20.333334 }, [_]bool{ true, false, true }) |width, start, blocked| {
+        scene[2].clip_rect[2] = width;
+        scene[3].clip_rect[0] = start;
+        cpu.rasterize(&fb, scene[2..], black);
+        try testing.expectEqual(blocked, pixels[(36 * 150 + 30) * 4] == 255);
+        if (blocked) {
+            try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+        } else try verify(vp, &scene, black, &live);
+    }
+    scene[1].flags = instance.Instance.FLAG_CLIP_ENABLED;
+    scene[1].clip_rect = .{ 20, 20, 0.25, 12 };
+    try testing.expectError(error.UiVerificationFailed, verify(vp, scene[0..2], black, &live));
+    try verify(try viewport.ViewportMetrics.desktop(100, 100, 4), scene[0..2], black, &live);
+}
+
+test "deep translucent stacks and untinted backdrop replacement over a label" {
+    const black = [4]f32{ 0, 0, 0, 1 };
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1);
+    var live = a11y.ActionSurface.init(1);
+    var scene: [68]instance.Instance = undefined;
+    scene[0] = .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) };
+    scene[1] = .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black };
+    live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
+    @memset(scene[2..], .{ .rect = scene[1].rect, .fill_rgba = .{ 1, 1, 1, 0.058 } });
+    try verify(vp, scene[0..67], black, &live);
+    try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+    scene[2] = .{ .kind = @backingInt(instance.Kind.backdrop_blur), .rect = scene[1].rect, .shadow_blur = 4 };
+    try testing.expectError(error.UiVerificationFailed, verify(vp, scene[0..3], black, &live));
+    scene[2].flags = instance.Instance.FLAG_CLIP_ENABLED;
+    scene[2].clip_rect = .{ 15, 20, 5, 12 };
+    try verify(vp, scene[0..3], black, &live);
+}
+
+test "65 hidden icons cannot prove visibility or exclude a separate visible icon" {
+    const black = [4]f32{ 0, 0, 0, 1 };
+    const vp = try viewport.ViewportMetrics.desktop(200, 100, 1);
+    var live = a11y.ActionSurface.init(1);
+    var scene: [132]instance.Instance = undefined;
+    scene[0] = .{ .node_id = 7, .rect = .{ 10, 10, 180, 60 } };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[0].rect)});
+    for (0..65) |i| {
+        const r = Rect{ @floatFromInt(12 + i * 2), 15, 1, 5 };
+        scene[1 + i] = .{ .rect = r, .fill_rgba = @splat(1) };
+        scene[66 + i] = .{ .rect = r, .fill_rgba = black };
+    }
+    try testing.expectError(error.InvisibleControl, verify(vp, scene[0..131], black, &live));
+    scene[131] = .{ .rect = .{ 170, 15, 10, 10 }, .fill_rgba = @splat(1) };
     try verify(vp, &scene, black, &live);
 }
