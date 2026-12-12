@@ -157,5 +157,4 @@ disabled, temperature 0.3 and at most 196 generated tokens. These six
 constrained choices test following a label instruction. They do not measure
 visual quality, free-form Zig generation or independent design selection.
 
-For a script-free example outside the poster exercise, see the
-[five responsive inbox studies](studio.md).
+For a shared browser and native UI, see the [Zig mail reader](../navigation.md).

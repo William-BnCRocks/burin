@@ -59,6 +59,32 @@ for the framework defaults. A partial `ui.Tokens` inherits the omitted fields.
 The client owns names, extra tokens and selection. No theme registration is needed.
 Use `.show_name = false` and omit navigation and panel for a bare page.
 
+### Runtime styles
+
+Use `ui.styled(style, .{ .title = "Inbox" })` when the child is known at
+compile time. The style can change on every call. For runtime content,
+keep the child in your own storage and pass its address.
+
+```zig
+fn badge(child: *const ui.Node, selected: bool) ui.Node {
+    return ui.styledRuntime(.{
+        .foreground = if (selected) 0xffffffff else 0x143f3fff,
+        .background = if (selected) 0x143f3fff else 0xffffffff,
+        .padding = 8,
+        .radius = if (selected) 12 else 0,
+        .border = 0x143f3fff,
+        .border_width = 1,
+        .alignment = .center,
+    }, child);
+}
+```
+
+The wrapper copies the style and borrows the child without allocating.
+Keep the child at a stable address and its referenced data alive while the
+tree is in use. Rebuild the wrapper when the style changes. When generating
+web output, regenerate the stylesheet from the same app value as the HTML.
+The static browser sample does not replace stylesheets during navigation.
+
 ### Client-owned palettes
 
 An app can keep two palettes, hundreds of palettes, or none. Map the values

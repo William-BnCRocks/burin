@@ -336,12 +336,12 @@ test "native components responsive Postmark, focus and keyboard scroll" {
 
 test "native components merge role, link and wrapper styles without changing identity" {
     const link: ui.Node = .{ .link = .{ .id = 17, .label = "Go", .path = "/", .style = .{ .background = 0xaaaaaaff, .radius = 13 } } };
-    const wrapper: ui.Node = .{ .styled = .{ .child = &link, .style = .{ .background = 0x112233ff, .alignment = .end } } };
+    var nodes = [_]ui.Node{ui.styledRuntime(.{ .background = 0x112233ff, .alignment = .end }, &link)};
     const app: ui.App = .{
         .name = "Example",
         .navigation = &.{},
         .styles = &.{.{ .role = .link, .style = .{ .min_height = 68, .radius = 6, .border_width = 2, .border = 0xff00ffff } }},
-        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{.{ .card = &.{wrapper} }} }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{.{ .card = &nodes }} }},
     };
     const alloc = std.testing.allocator;
     const ga = try alloc.create(atlas.GlyphAtlas);
@@ -369,4 +369,17 @@ test "native components merge role, link and wrapper styles without changing ide
     try draw(app, &state, vp, &b, &actions);
     try std.testing.expectEqual(item.node_incarnation, actions.findById(17).?.node_incarnation);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(previous), std.mem.sliceAsBytes(b.slice()));
+
+    // A new frame can change decoration without reassigning the action.
+    nodes[0] = ui.styledRuntime(.{ .background = 0xcc5522ff, .radius = 0, .border_width = 3, .border = 0x112233ff, .padding = 6, .alignment = .center }, &link);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    try std.testing.expectEqual(item.node_incarnation, actions.findById(17).?.node_incarnation);
+    for (b.slice()) |inst| {
+        if (inst.node_id != 17) continue;
+        try std.testing.expectEqual(rgba(0xcc5522ff), inst.fill_rgba);
+        try std.testing.expectEqual(0, inst.radii[0]);
+        try std.testing.expectEqual(3, inst.border_width);
+        break;
+    } else return error.MissingLink;
 }

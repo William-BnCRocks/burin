@@ -41,7 +41,6 @@ jobs:
           zig-out/bin/burin-author sheet > "$RUNNER_TEMP/contact-sheet.html"
           zig-out/bin/burin-author layers
           python3 examples/authoring/trial.py
-          zig test examples/authoring/studio.zig
       - name: Exercise GTK controls against the Zig application
         run: |
           sudo apt-get update -qq

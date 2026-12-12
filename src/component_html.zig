@@ -390,3 +390,35 @@ test "invalid styles fail before stylesheet output" {
     }, &out));
     try std.testing.expectEqual(0, out.buffered().len);
 }
+
+test "runtime styling borrows dynamic content, copies overrides and validates them" {
+    const t = std.testing;
+    var child: ui.Node = .{ .title = "First" };
+    var style: ui.Style = .{
+        .foreground = 0x111122ff,
+        .background = 0xaabbccff,
+        .border = 0x445566ff,
+        .border_width = 2,
+        .radius = 17,
+        .padding = 8,
+        .alignment = .end,
+    };
+    var widgets = [_]ui.Node{ ui.styledRuntime(style, &child), ui.styled(style, .{ .text = "Static" }) };
+    const app: ui.App = .{ .name = "Runtime", .styles = &.{.{ .role = .title, .style = .{ .radius = 3, .weight = 700 } }}, .pages = &.{.{ .path = "/", .title = "Page", .children = &widgets }} };
+    child = .{ .title = "After & before" };
+    style.radius = 0;
+    var buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "After &amp; before") != null);
+    out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    try t.expectEqual(2, std.mem.count(u8, out.buffered(), "color:#111122ff;background-color:#aabbccff;border:2px solid #445566ff;"));
+    try t.expectEqual(2, std.mem.count(u8, out.buffered(), "padding:8px;gap:0px;border-radius:17px;min-height:0px;text-align:end;"));
+    widgets[0] = ui.styledRuntime(style, &child);
+    out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "font-weight:700;padding:8px;gap:0px;border-radius:0px;") != null);
+    widgets[0] = ui.styledRuntime(.{ .padding = 8193 }, &child);
+    try t.expectError(error.InvalidStyle, ui.validate(app));
+}

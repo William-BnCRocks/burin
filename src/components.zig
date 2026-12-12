@@ -342,11 +342,20 @@ fn validStyle(s: Style) !void {
     if (s.weight) |weight| if (weight == 0 or weight > 1000) return error.InvalidStyle;
     for ([_]?u16{ s.padding, s.gap, s.radius, s.border_width, s.min_height }) |size| if ((size orelse 0) > 8192) return error.InvalidStyle;
 }
-pub fn styled(comptime style: Style, comptime node: Node) Node {
+
+/// Copies the current style and borrows the node without allocating.
+/// Keep child and its referenced data alive at stable addresses for as long
+/// as the returned tree is used. Rewrap to apply a different style.
+pub fn styledRuntime(style: Style, child: *const Node) Node {
+    return .{ .styled = .{ .style = style, .child = child } };
+}
+
+/// A static child needs no caller-managed storage. Style may still vary per frame.
+pub fn styled(style: Style, comptime node: Node) Node {
     const Static = struct {
         const child = node;
     };
-    return .{ .styled = .{ .style = style, .child = &Static.child } };
+    return styledRuntime(style, &Static.child);
 }
 
 pub const web = @import("component_html.zig");
