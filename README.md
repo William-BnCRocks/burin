@@ -13,13 +13,6 @@ Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks
 - **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling — or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/William-BnCRocks/sluice).
 - **Fast Native & WebAssembly Targets**: Direct TrueType Bezier text rendering, 120Hz spring animations, a C/C++ API (`include/burin.h` + `libburin.a`), and a reusable `wasm_bridge` exporting compact 128-byte `Instance[]` command buffers for WebGL2/WebGPU (with straight-alpha RGBA fragment output blended into a premultiplied WebGL2 canvas on `BurinWebGL2Island`, or `{ premultipliedFragmentOutput: true }` for custom premultiplied `fragmentGlsl` shaders).
 
-## Script-free HTML studies
-
-Run `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` and open
-`zig-out/web/studies/index.html` to compare the desktop and phone views of
-Earth, Stripe and Can I use. The [study notes](tests/site_studies.md)
-describe the source views, supported interactions and frame measurements.
-
 ## Screenshots
 
 ### Etch Compositor & Time-Travel Inspector
@@ -30,6 +23,13 @@ describe the source views, supported interactions and frame measurements.
 
 ### Apex — High-Density Telemetry & Order Book
 ![Apex Telemetry](demo/apex.svg)
+
+## Script-free HTML studies
+
+Run `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` and open
+`zig-out/web/studies/index.html` to compare the desktop and phone views of
+Earth, Stripe and Can I use. The [study notes](tests/site_studies.md)
+describe the source views, supported interactions and frame measurements.
 
 ## Adding Burin to Your Zig Project (`build.zig.zon`)
 
