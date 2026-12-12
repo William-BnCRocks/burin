@@ -136,6 +136,7 @@ test {
     _ = gpu;
     _ = parity;
     _ = transport;
+    _ = @import("etch_fanout.zig");
     _ = keyframe_timeline;
     _ = platform;
     _ = shell;

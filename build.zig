@@ -1074,6 +1074,7 @@ pub fn build(b: *std.Build) void {
         "src/ui_explorer.zig",
         "src/event_inbox.zig",
         "src/transport.zig",
+        "src/etch_fanout.zig",
         "src/keyframe_timeline.zig",
     });
     _ = addPackageTestStep(b, target, "test-layout", "Run layout, grid, dock, hit_test, spatial_grid, scroll, drag_drop, a11y, and mobile tests", &.{
