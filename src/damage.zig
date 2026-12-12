@@ -73,8 +73,26 @@ pub const DamageTracker = struct {
             self.rects[self.count] = clipped;
             self.count += 1;
         } else {
-            // Merge into rect 0 to stay strictly bounded.
-            self.rects[0] = self.rects[0].unionWith(clipped);
+            // Keep a distant edit local. When all slots are occupied the
+            // cheapest pair may be two old rectangles, leaving a new slot
+            // for the incoming one. At most 136 pairs for the 16-slot list.
+            var increase = std.math.inf(f32);
+            var left: usize = 0;
+            var right: usize = MAX_DAMAGE_RECTS;
+            for (self.rects, 0..) |a, j| {
+                for (j + 1..MAX_DAMAGE_RECTS + 1) |k| {
+                    const b = if (k == MAX_DAMAGE_RECTS) clipped else self.rects[k];
+                    const added = a.unionWith(b).area() - a.area() - b.area();
+                    if (added < increase) {
+                        increase = added;
+                        left = j;
+                        right = k;
+                    }
+                }
+            }
+            const other = if (right == MAX_DAMAGE_RECTS) clipped else self.rects[right];
+            self.rects[left] = self.rects[left].unionWith(other);
+            if (right != MAX_DAMAGE_RECTS) self.rects[right] = clipped;
         }
     }
 
@@ -204,4 +222,22 @@ test "damage tracker isolates single moved quad and merges overlapping rects" {
     // The two overlapping positions of quad 1 should coalesce into 1 small dirty rect (< 1% of screen).
     try std.testing.expectEqual(@as(u32, 1), dt.count);
     try std.testing.expect(dt.damageRatio(800, 600) < 0.02);
+}
+
+test "overflow keeps distant edits separate and covers every input rectangle" {
+    var tracker = DamageTracker{};
+    var inputs: [MAX_DAMAGE_RECTS + 2]RectF = undefined;
+    for (inputs[0..MAX_DAMAGE_RECTS], 0..) |*r, i| {
+        r.* = .{ .x = 10 + @as(f32, @floatFromInt(i)) * 20, .y = 5, .w = 8, .h = 10 };
+    }
+    inputs[MAX_DAMAGE_RECTS] = .{ .x = 1860, .y = 1060, .w = 12, .h = 10 };
+    inputs[MAX_DAMAGE_RECTS + 1] = .{ .x = 1882, .y = 1060, .w = 12, .h = 10 };
+    for (inputs) |r| tracker.addRect(r, 1920, 1080);
+    try std.testing.expectEqual(MAX_DAMAGE_RECTS, tracker.count);
+    try std.testing.expect(tracker.damageRatio(1920, 1080) < 0.001);
+    for (inputs) |r| {
+        for (tracker.rects[0..tracker.count]) |b| {
+            if (b.x <= r.x and b.y <= r.y and b.x + b.w >= r.x + r.w and b.y + b.h >= r.y + r.h) break;
+        } else return error.DamageLost;
+    }
 }
