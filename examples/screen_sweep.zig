@@ -50,6 +50,9 @@ fn checkSend(frame: composer.Result, send: *const Item, long_label: bool) !void 
 fn checkCase(input: composer.Inputs, scratch: *composer.Scratch, live: *Surface) !struct { variant: composer.Variant, hash: u64 } {
     const frame = try composer.render(input, scratch, live, null);
     if (live.count != 3 or live.truncated or live.dropped_count != 0) return error.WrongActionCount;
+    // Replay could reproduce a consistently wrong state. This fixture has
+    // Notify me switched on and starts with focus in the message field.
+    if (live.focused_action_id != 202) return error.WrongFocus;
     const usable = try input.viewport.usableRect();
     var hash = Hash.init();
     hash.update(&.{@backingInt(frame.variant)});
@@ -60,6 +63,8 @@ fn checkCase(input: composer.Inputs, scratch: *composer.Scratch, live: *Surface)
             203 => Item.CAP_INVOKE,
             else => return error.UnexpectedAction,
         };
+        if (item.focused != (item.action_id == 202)) return error.WrongFocus;
+        if (item.action_id == 201 and !item.checked) return error.WrongToggleState;
         if (!item.canFocus() or item.capabilities_mask & required == 0) return error.DisabledControl;
         if (item.label_len == 0 or item.label_len > item.label.len) return error.InvalidActionLabel;
         const r = item.rect;

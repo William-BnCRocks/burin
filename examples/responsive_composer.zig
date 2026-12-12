@@ -163,7 +163,15 @@ fn accepts(c: *const Composer, instances: []const burin.instance.Instance, actio
         .density = .{ .max_empty_area_ratio = 1 },
     });
     if (!report.ok()) return false;
-    for (instances) |inst| if (!contains(c.pane, inst.rect)) return false;
+    // This composer paints all labels last. A later overlay could hide one
+    // letter while leaving the action center and the rest of the label clear.
+    var labels_started = false;
+    for (instances) |inst| {
+        if (!contains(c.pane, inst.rect)) return false;
+        if (inst.kind == @backingInt(burin.instance.Kind.glyph)) {
+            labels_started = true;
+        } else if (labels_started) return false;
+    }
     for (actions.slice(), 0..) |*item, i| {
         const p = item.centerLogical();
         const hit = burin.hit_test.hitTestInstances(instances, p[0], p[1]) orelse return false;
@@ -179,6 +187,7 @@ fn accepts(c: *const Composer, instances: []const burin.instance.Instance, actio
 }
 
 /// The returned instances borrow scratch until the next render. Pass null for a metric-only frame.
+/// This example uses the same bundled faces and default text settings for measurement and painting.
 pub fn render(input: Inputs, scratch: *Scratch, live: *Surface, atlas: ?*burin.atlas.GlyphAtlas) !Result {
     const c = try Composer.init(input);
     const variants: []const Variant = switch (input.policy) {
@@ -246,6 +255,9 @@ test "fixed layouts, ordered fallback and focused resize replay from cold" {
     var cold = Surface.init(1);
     const replay = try render(phone, &fresh, &cold, null);
     try testing.expectEqualDeep(resized, replay);
+    try testing.expect(cold.findById(201).?.checked);
+    try testing.expectEqual(202, cold.focused_action_id);
+    try testing.expect(cold.findById(202).?.focused);
 }
 
 test "no fit and invalid inputs preserve the previous frame's actions" {
@@ -274,7 +286,12 @@ test "candidate check rejects low contrast and an opaque obstruction over Send" 
     glyph.fill_rgba = theme.accent;
     try testing.expect(!accepts(&c, frame.instances, &scratch.actions));
     glyph.fill_rgba = theme.surface;
+    try testing.expect(accepts(&c, frame.instances, &scratch.actions));
     const p = live.findById(203).?.centerLogical();
+    // Cover only the final letter of "Send now", well away from the hit point.
+    try testing.expect(glyph.rect[0] > p[0]);
+    scratch.instances[n] = .{ .rect = glyph.rect, .fill_rgba = theme.accent };
+    try testing.expect(!accepts(&c, scratch.instances[0 .. n + 1], &scratch.actions));
     scratch.instances[n] = .{ .rect = .{ p[0] - 5, p[1] - 5, 10, 10 }, .fill_rgba = theme.surface };
     try testing.expect(!accepts(&c, scratch.instances[0 .. n + 1], &scratch.actions));
 }
