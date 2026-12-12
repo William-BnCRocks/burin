@@ -64,6 +64,113 @@ fn makeUpsertSwitch(seq: u32, node_id: u32, parent_id: u32, label: []const u8) p
     return cmd;
 }
 
+fn expectTopSwitch(comp: *const EtchCompositor, expected: u32) !void {
+    const hit_test = @import("hit_test.zig");
+    const a11y = @import("a11y.zig");
+    const v2 = @import("etch_v2.zig");
+    const arena = &comp.kernel.arena;
+    const draw = comp.kernel.drawList();
+    try std.testing.expectEqual(@as(usize, 2), draw.len);
+    try std.testing.expect(draw[0].z_order < draw[1].z_order);
+    try std.testing.expectEqual(expected, draw[1].node_id);
+    try std.testing.expectEqual(expected, hit_test.hitTest(draw, 40, 40).?);
+    try std.testing.expectEqual(expected, arena.hitTest(40, 40).?);
+
+    const snap = try std.testing.allocator.create(a11y.A11ySnapshot);
+    defer std.testing.allocator.destroy(snap);
+    snap.capture(arena);
+    try std.testing.expectEqual(expected, hit_test.hitTestPoint(snap, 40, 40).?.node_id);
+    var nav: hit_test.FocusNavigator = .{};
+    try std.testing.expectEqual(@as(?u32, 101), nav.focusFirst(snap));
+    try std.testing.expectEqual(@as(?u32, 201), nav.step(snap, true));
+
+    const surface = try std.testing.allocator.create(v2.DualTrackSurface);
+    defer std.testing.allocator.destroy(surface);
+    surface.initInPlace(1, .uiToggle(), .media_frame);
+    for ([_]bool{ false, true }) |via_snapshot| {
+        if (via_snapshot) surface.captureFromSnapshot(snap) else surface.captureFromArena(arena);
+        const frame = surface.presentFrame(800, 600, 0, true);
+        const hit = surface.resolveSpatialAction(frame.surface_incarnation, frame.presentation_frame_id, 40, 40, .toggle);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, hit.status);
+        try std.testing.expectEqual(expected, hit.resolved_node_id);
+    }
+}
+
+test "surface layers agree across paint, picking and semantic capture through focus and replay" {
+    const comp = try std.testing.allocator.create(EtchCompositor);
+    defer std.testing.allocator.destroy(comp);
+    comp.initInPlace(800, 600);
+
+    var first = makeCreateSurface(1, 10, 100, "first");
+    first.payload.create_surface.z_layer = std.math.maxInt(i32) - 2;
+    first.finalize();
+    var second = makeCreateSurface(2, 20, 200, "second");
+    second.payload.create_surface.z_layer = -2;
+    second.finalize();
+    _ = try comp.dispatch(&first);
+    _ = try comp.dispatch(&second);
+    _ = try comp.dispatch(&makeUpsertSwitch(3, 101, 100, "one"));
+    _ = try comp.dispatch(&makeUpsertSwitch(4, 201, 200, "two"));
+    const arena = &comp.kernel.arena;
+    const one = arena.findIndexById(101).?;
+    const inc = arena.nodes[one].incarnation;
+    var commit: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.commit_frame), .seq = 5 },
+        .payload = .{ .commit = .{ .dt_ns = 16_000_000 } },
+    };
+    commit.finalize();
+    _ = try comp.dispatch(&commit);
+    try std.testing.expect(comp.surfaces[0].z_layer > comp.surfaces[1].z_layer);
+    try expectTopSwitch(comp, 101);
+
+    var focus: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.focus_surface), .seq = 6 },
+        .payload = .{ .focus_surface = .{ .surface_id = 20 } },
+    };
+    focus.finalize();
+    _ = try comp.dispatch(&focus);
+    try std.testing.expectEqual(@as(?u32, 201), arena.hitTest(40, 40));
+    commit.header.seq = 7;
+    commit.finalize();
+    _ = try comp.dispatch(&commit);
+    try expectTopSwitch(comp, 201);
+    const before = comp.history_len;
+    const before_hash = comp.stateHash64();
+
+    focus.header.seq = 8;
+    focus.payload.focus_surface.surface_id = 10;
+    focus.finalize();
+    _ = try comp.dispatch(&focus);
+    var pointer: protocol.Command = .{
+        .header = .{ .opcode = @backingInt(protocol.Opcode.pointer_event), .seq = 9 },
+        .payload = .{ .pointer = .{ .kind = @backingInt(protocol.PointerKind.down), .button = 1, .x = 40, .y = 40 } },
+    };
+    pointer.finalize();
+    _ = try comp.dispatch(&pointer);
+    try std.testing.expectEqual(@as(?u32, 101), comp.kernel.last_hit_node);
+    commit.header.seq = 10;
+    commit.finalize();
+    _ = try comp.dispatch(&commit);
+    try std.testing.expectEqual(inc, arena.nodes[one].incarnation);
+    try expectTopSwitch(comp, 101);
+    const after = comp.history_len;
+    const after_hash = comp.stateHash64();
+
+    focus.header.seq = 11;
+    focus.payload.focus_surface.surface_id = 999;
+    focus.finalize();
+    comp.outbox.clear();
+    _ = try comp.dispatch(&focus);
+    try std.testing.expectEqual(protocol.ResponseKind.err, try comp.popResponse().?.verify());
+    try std.testing.expectEqual(after, comp.history_len);
+    try std.testing.expectEqual(@as(?u32, 101), arena.hitTest(40, 40));
+
+    try std.testing.expectEqual(before_hash, try comp.seekToCommand(before));
+    try expectTopSwitch(comp, 201);
+    try std.testing.expectEqual(after_hash, try comp.seekToCommand(after));
+    try expectTopSwitch(comp, 101);
+}
+
 test "etch compositor multi-surface lifecycle, semantic query_tree, and invoke_node" {
     const gpa = std.testing.allocator;
     const comp = try gpa.create(EtchCompositor);

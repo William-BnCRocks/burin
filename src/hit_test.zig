@@ -25,7 +25,7 @@ pub fn hitTestPoint(snapshot: *const a11y.A11ySnapshot, x: f32, y: f32) ?HitResu
     var i: u32 = snapshot.count;
     while (i > 0) {
         i -= 1;
-        const n = &snapshot.nodes[i];
+        const n = snapshot.visualNode(i);
         const r = n.rect;
         if (x >= r[0] and x <= r[0] + r[2] and y >= r[1] and y <= r[1] + r[3]) {
             return .{

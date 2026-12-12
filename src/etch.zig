@@ -737,6 +737,7 @@ pub const EtchCompositor = struct {
                 self.surfaces[slot].z_layer = self.next_z_layer;
                 self.next_z_layer += 1;
                 self.setFocusedSurfaceInternal(f.surface_id);
+                self.syncSurfaceOrder();
                 if (emit_responses) {
                     self.emitFocusPatchIfChanged(prev_focus);
                 }
@@ -1235,6 +1236,7 @@ pub const EtchCompositor = struct {
                 if ((node.client_geom_mask & (1 << 2)) == 0) node.anim_w.snap(node.target_rect[2]);
                 if ((node.client_geom_mask & (1 << 3)) == 0) node.anim_h.snap(node.target_rect[3]);
             }
+            self.syncSurfaceOrder();
             self.kernel.layout_dirty = false;
         }
     }
@@ -1305,8 +1307,7 @@ pub const EtchCompositor = struct {
         return false;
     }
 
-    fn compactZLayers(self: *EtchCompositor) void {
-        var slots: [MAX_SURFACES]u32 = undefined;
+    fn surfaceSlotsByLayer(self: *const EtchCompositor, slots: *[MAX_SURFACES]u32) []const u32 {
         var n: u32 = 0;
         var i: u32 = 0;
         while (i < MAX_SURFACES) : (i += 1) {
@@ -1326,11 +1327,31 @@ pub const EtchCompositor = struct {
             }
             slots[b] = key;
         }
-        var k: u32 = 0;
-        while (k < n) : (k += 1) {
-            self.surfaces[slots[k]].z_layer = @intCast(k + 1);
+        assert(n == self.surface_count);
+        return slots[0..n];
+    }
+
+    fn syncSurfaceOrder(self: *EtchCompositor) void {
+        if (self.surface_count < 2) return;
+        var slots: [MAX_SURFACES]u32 = undefined;
+        var roots: [MAX_SURFACES]u32 = undefined;
+        var count: usize = 0;
+        for (self.surfaceSlotsByLayer(&slots)) |slot| {
+            const id = self.surfaces[slot].root_node_id;
+            if (id == 0) continue;
+            roots[count] = id;
+            count += 1;
         }
-        self.next_z_layer = @intCast(n + 1);
+        self.kernel.arena.orderSubtrees(roots[0..count]);
+    }
+
+    fn compactZLayers(self: *EtchCompositor) void {
+        var slots: [MAX_SURFACES]u32 = undefined;
+        const ordered = self.surfaceSlotsByLayer(&slots);
+        for (ordered, 1..) |slot, layer| {
+            self.surfaces[slot].z_layer = @intCast(layer);
+        }
+        self.next_z_layer = @intCast(ordered.len + 1);
     }
 
     fn recordCommand(self: *EtchCompositor, cmd: *const protocol.Command) void {

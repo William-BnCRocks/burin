@@ -46,20 +46,30 @@ pub const A11yDiffSummary = struct {
 pub const A11ySnapshot = struct {
     nodes: [layout.MAX_NODES]A11ySnapshotNode = @splat(.{}),
     count: u32 = 0,
+    // Preserve tree order for keyboard traversal and the accessibility mirror.
+    visual_indices: [layout.MAX_NODES]u16 = @splat(0),
+    has_visual_order: bool = false,
 
     /// Initializes a caller-allocated (possibly undefined) A11ySnapshot in place
     /// without materializing the full snapshot array on the stack.
     pub fn initInPlace(self: *A11ySnapshot) void {
         for (&self.nodes) |*n| n.* = .{};
-        self.count = 0;
+        self.reset();
     }
 
     pub fn reset(self: *A11ySnapshot) void {
         self.count = 0;
+        self.has_visual_order = false;
+    }
+
+    pub fn visualNode(self: *const A11ySnapshot, pos: u32) *const A11ySnapshotNode {
+        assert(pos < self.count);
+        return &self.nodes[if (self.has_visual_order) self.visual_indices[pos] else pos];
     }
 
     pub fn capture(self: *A11ySnapshot, arena: *const layout.LayoutArena) void {
-        self.count = 0;
+        self.reset();
+        var indices: [layout.MAX_NODES]u16 = undefined;
         const order = arena.order_buf[0..arena.order_len];
         for (order) |idx| {
             const n = &arena.nodes[idx];
@@ -81,8 +91,19 @@ pub const A11ySnapshot = struct {
             };
             const copy_len: usize = sn.label_len;
             @memcpy(sn.label[0..copy_len], n.label[0..copy_len]);
+            if (arena.has_visual_order) indices[idx] = @intCast(self.count);
             self.nodes[self.count] = sn;
             self.count += 1;
+        }
+        if (arena.has_visual_order) {
+            var pos: u32 = 0;
+            for (arena.visualOrder()) |idx| {
+                if (!arena.nodes[idx].alive) continue;
+                self.visual_indices[pos] = indices[idx];
+                pos += 1;
+            }
+            assert(pos == self.count);
+            self.has_visual_order = true;
         }
     }
 
@@ -1146,7 +1167,7 @@ pub const ActionSurface = struct {
         var overflow_dropped: u32 = 0;
         var i: u32 = 0;
         while (i < snap.count) : (i += 1) {
-            const sn = &snap.nodes[i];
+            const sn = snap.visualNode(i);
             if (sn.id == 0) continue;
             switch (sn.role) {
                 .button, .tab, .switch_ctrl, .link => {
@@ -1199,8 +1220,7 @@ pub const ActionSurface = struct {
         var temp: [MAX_SURFACE_ACTIONS]ActionItem = @splat(.{});
         var n_items: usize = 0;
         var overflow_dropped: u32 = 0;
-        const order = arena.order_buf[0..arena.order_len];
-        for (order) |idx| {
+        for (arena.visualOrder()) |idx| {
             const n = &arena.nodes[idx];
             if (!n.alive or n.id == 0) continue;
             switch (n.style.role) {

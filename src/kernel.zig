@@ -197,7 +197,7 @@ pub const Kernel = struct {
             self.layout_dirty = false;
         }
 
-        const order = self.arena.order_buf[0..self.arena.order_len];
+        const order = self.arena.visualOrder();
         var active_springs: u32 = 0;
         self.instance_count = 0;
 
