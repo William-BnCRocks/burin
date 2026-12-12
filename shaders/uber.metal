@@ -272,6 +272,10 @@ fragment float4 fs_main(
 
     if (inst.kind == KIND_IMAGE) {
         if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) { discard_fragment(); }
+        // Test unscaled UV order and compare half-spans to half of f32 max to avoid overflow.
+        float2 half_uv_span = inst.radii.zw * 0.5f - inst.radii.xy * 0.5f;
+        if (!(inst.radii.z > inst.radii.x && inst.radii.w > inst.radii.y &&
+              half_uv_span.x <= 1.7014117e38f && half_uv_span.y <= 1.7014117e38f)) { discard_fragment(); }
         float2 half_ext = inst.rect.zw * 0.5f;
         float2 center = inst.rect.xy + half_ext;
         float r = clamp(inst.shadow_offset_x, 0.0f, min(half_ext.x, half_ext.y));
