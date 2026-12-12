@@ -1046,7 +1046,7 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
     const uv_y0 = inst.radii[1];
     const uw = inst.radii[2] - uv_x0;
     const vh = inst.radii[3] - uv_y0;
-    if (uw <= 0.0 or vh <= 0.0) return;
+    if (uw <= 0.0 or vh <= 0.0 or !std.math.isFinite(uw) or !std.math.isFinite(vh)) return;
 
     const half_w = inst.rect[2] * 0.5;
     const half_h = inst.rect[3] * 0.5;
@@ -1057,15 +1057,13 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
 
     const inv_rw = 1.0 / inst.rect[2];
     const inv_rh = 1.0 / inst.rect[3];
-    const max_u_f: f32 = @floatFromInt(image_atlas_mod.IMAGE_ATLAS_W - 1);
-    const max_v_f: f32 = @floatFromInt(image_atlas_mod.IMAGE_ATLAS_H - 1);
+    if (!std.math.isFinite(inv_rw) or !std.math.isFinite(inv_rh)) return;
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
         const sample_y: f32 = @as(f32, @floatFromInt(py)) + 0.5;
-        const ty = std.math.clamp((sample_y - inst.rect[1]) * inv_rh, 0.0, 0.9999);
-        const av: u32 = @intFromFloat(std.math.clamp(uv_y0 + ty * vh, 0.0, max_v_f));
-        const a_row: usize = @as(usize, av) * @as(usize, image_atlas_mod.IMAGE_ATLAS_W) * 4;
+        const ty = std.math.clamp((sample_y - inst.rect[1]) * inv_rh, 0.0, 1.0);
+        const row = if (ia_opt) |ia| ia.linearRow(uv_y0 + ty * vh) else null;
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
 
         var px: u32 = x0;
@@ -1076,17 +1074,10 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
             const cov = std.math.clamp(0.5 - sd, 0.0, 1.0);
             if (cov <= 0.001) continue;
 
-            const tx = std.math.clamp((sample_x - inst.rect[0]) * inv_rw, 0.0, 0.9999);
-            const au: u32 = @intFromFloat(std.math.clamp(uv_x0 + tx * uw, 0.0, max_u_f));
-
-            const tex_col: theme.Color = if (ia_opt) |ia| blk: {
-                const tex_off = a_row + @as(usize, au) * 4;
-                break :blk .{
-                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 0])) / 255.0) * inst.fill_rgba[0],
-                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 1])) / 255.0) * inst.fill_rgba[1],
-                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 2])) / 255.0) * inst.fill_rgba[2],
-                    (@as(f32, @floatFromInt(ia.pixels[tex_off + 3])) / 255.0) * inst.fill_rgba[3],
-                };
+            const tex_col: theme.Color = if (row) |r| blk: {
+                const tx = std.math.clamp((sample_x - inst.rect[0]) * inv_rw, 0.0, 1.0);
+                const rgba: @Vector(4, f32) = r.sample(uv_x0 + tx * uw);
+                break :blk rgba * @as(@Vector(4, f32), inst.fill_rgba);
             } else inst.fill_rgba;
 
             const pix_off = row_off + @as(usize, px) * 4;
@@ -1605,6 +1596,71 @@ test "HiDPI scaled framebuffer maps 2x atlas glyphs 1:1 with sRGB Porter-Duff bl
     // Outside physical rect at (7, 11) remains black.
     const out_off: usize = (11 * 32 + 7) * 4;
     try std.testing.expectEqual(@as(u8, 0), fb.pixels[out_off + 0]);
+}
+
+test "image quads preserve 1:1 texels and filter straight RGBA through the atlas gutters" {
+    const ia = try std.testing.allocator.create(image_atlas_mod.ImageAtlas);
+    defer std.testing.allocator.destroy(ia);
+    ia.reset();
+    const texels = [_]u8{
+        0,  16,  32, 48,  160, 32,  48,  112,
+        32, 176, 64, 176, 192, 192, 240, 240,
+    };
+    const entry = try ia.uploadRgba(2, 2, &texels);
+    _ = try ia.uploadRgba(1, 2, &.{ 255, 0, 255, 255, 255, 0, 255, 255 });
+    var inst = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 2, 2 }, entry, .stretch).toInstance(
+        0,
+        @splat(1),
+        @splat(0),
+        0,
+        null,
+        0,
+        0,
+    );
+    var pixels: [4 * 4 * 4]u8 = undefined;
+    var fb = Framebuffer.init(2, 2, &pixels);
+    rasterizeWithAtlases(&fb, &.{inst}, @splat(0), null, ia, null);
+    try std.testing.expectEqualSlices(u8, &texels, fb.pixels);
+
+    fb = Framebuffer.initScaled(4, 4, 2, &pixels);
+    rasterizeWithAtlases(&fb, &.{inst}, @splat(0), null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 16, 32, 48 }, pixels[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 160, 32, 48, 112 }, pixels[12..16]);
+    try std.testing.expectEqualSlices(u8, &.{ 192, 192, 240, 240 }, pixels[60..64]);
+    // Pixel (1, 2) is 1/4 across and 3/4 down the four texel centers.
+    try std.testing.expectEqualSlices(u8, &.{ 64, 140, 90, 160 }, pixels[36..40]);
+
+    inst.radii = .{ -std.math.floatMax(f32), 0, std.math.floatMax(f32), 1 };
+    rasterizeWithAtlases(&fb, &.{inst}, @splat(0), null, ia, null);
+    try std.testing.expectEqualSlices(u8, &@as([pixels.len]u8, @splat(0)), &pixels);
+}
+
+test "8x8 gradient sprite magnified to 20x20 interpolates between texel centers" {
+    const ia = try std.testing.allocator.create(image_atlas_mod.ImageAtlas);
+    defer std.testing.allocator.destroy(ia);
+    ia.reset();
+    var sprite: [8 * 8 * 4]u8 = undefined;
+    for (0..8) |y| {
+        for (0..8) |x| {
+            sprite[(y * 8 + x) * 4 ..][0..4].* = .{ @intCast(40 + x * 28), @intCast(80 + y * 22), 235, 255 };
+        }
+    }
+    const entry = try ia.uploadRgba(8, 8, &sprite);
+    const inst = image_atlas_mod.computeFittedImageQuad(.{ 132, 54, 20, 20 }, entry, .stretch).toInstance(
+        4,
+        @splat(1),
+        .{ 1, 1, 1, 0.7 },
+        1.5,
+        null,
+        0,
+        0,
+    );
+    var pixels: [160 * 96 * 4]u8 = undefined;
+    var fb = Framebuffer.init(160, 96, &pixels);
+    rasterizeWithAtlases(&fb, &.{inst}, @splat(0), null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 166, 135, 235, 255 }, pixels[(61 * 160 + 144) * 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 110, 170, 235, 255 }, pixels[(65 * 160 + 139) * 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 211, 117, 235, 255 }, pixels[(59 * 160 + 148) * 4 ..][0..4]);
 }
 
 test "tiled damage rasterizer matches full-frame pixel parity for Kind.image with ImageAtlas" {
