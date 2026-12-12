@@ -1709,18 +1709,11 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
             return .{ .vec4 = .{ 0.0, 0.0, 0.0, 1.0 } };
         }
         if (args[0] == .tex_image) {
+            if (!std.math.isFinite(uv[0]) or !std.math.isFinite(uv[1])) return error.InvalidCall;
             if (ctx.image_atlas) |ia| {
-                const u = std.math.clamp(uv[0], 0.0, 0.999999) * @as(f32, @floatFromInt(image_atlas_mod.IMG_ATLAS_W));
-                const v = std.math.clamp(uv[1], 0.0, 0.999999) * @as(f32, @floatFromInt(image_atlas_mod.IMG_ATLAS_H));
-                const ax: usize = @min(image_atlas_mod.IMG_ATLAS_W - 1, @as(usize, @intFromFloat(@max(0.0, u))));
-                const ay: usize = @min(image_atlas_mod.IMG_ATLAS_H - 1, @as(usize, @intFromFloat(@max(0.0, v))));
-                const off = (ay * image_atlas_mod.IMG_ATLAS_W + ax) * 4;
-                return .{ .vec4 = .{
-                    @as(f32, @floatFromInt(ia.pixels[off + 0])) / 255.0,
-                    @as(f32, @floatFromInt(ia.pixels[off + 1])) / 255.0,
-                    @as(f32, @floatFromInt(ia.pixels[off + 2])) / 255.0,
-                    @as(f32, @floatFromInt(ia.pixels[off + 3])) / 255.0,
-                } };
+                const u = std.math.clamp(uv[0], 0.0, 1.0) * image_atlas_mod.IMG_ATLAS_W;
+                const v = std.math.clamp(uv[1], 0.0, 1.0) * image_atlas_mod.IMG_ATLAS_H;
+                return .{ .vec4 = ia.linearRow(v).sample(u) };
             }
             return .{ .vec4 = .{ 0.0, 0.0, 0.0, 0.0 } };
         }
@@ -1772,6 +1765,43 @@ test "wgsl_eval rejects unterminated block comment and deep nesting without over
     pos += suffix.len;
 
     try std.testing.expectError(error.NestingTooDeep, prog.parseInto(deep_buf[0..pos]));
+}
+
+test "image textureSampleLevel filters normalized UVs and clamps at atlas edges" {
+    const ia = try std.testing.allocator.create(image_atlas_mod.ImageAtlas);
+    defer std.testing.allocator.destroy(ia);
+    ia.reset();
+    const stride = image_atlas_mod.IMG_ATLAS_W * 4;
+    ia.pixels[0..8].* = .{ 255, 0, 0, 0, 0, 255, 0, 0 };
+    ia.pixels[stride..][0..8].* = .{ 0, 0, 255, 0, 0, 0, 0, 255 };
+    ia.pixels[ia.pixels.len - 4 ..].* = .{ 255, 0, 255, 255 };
+    const ctx: EvalContext = .{
+        .viewport_w = 16,
+        .viewport_h = 16,
+        .atlas_w = 16,
+        .atlas_h = 16,
+        .instances = &.{},
+        .image_atlas = ia,
+    };
+    const cases = [_]struct { uv: [2]f32, expected: [4]f32 }{
+        .{ .uv = .{ 0.5 / 512.0, 1.5 / 512.0 }, .expected = .{ 0, 0, 1, 0 } },
+        .{ .uv = .{ 0.75 / 512.0, 1.25 / 512.0 }, .expected = .{ 0.1875, 0.0625, 0.5625, 0.1875 } },
+        .{ .uv = .{ -1, 1.0 / 512.0 }, .expected = .{ 0.5, 0, 0.5, 0 } },
+        .{ .uv = .{ 511.25 / 512.0, 1 }, .expected = .{ 0.75, 0, 0.75, 0.75 } },
+        .{ .uv = .{ 1, 2 }, .expected = .{ 1, 0, 1, 1 } },
+    };
+    var args = [_]Value{ .tex_image, .sampler_ref, undefined, .{ .f32 = 0 } };
+    for (cases) |case| {
+        args[2] = .{ .vec2 = case.uv };
+        const result = (try evalBuiltin("textureSampleLevel", &args, &ctx)).?;
+        for (case.expected, result.vec4) |expected, actual| {
+            try std.testing.expectApproxEqAbs(expected, actual, 1e-6);
+        }
+    }
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32) }) |invalid| {
+        args[2] = .{ .vec2 = .{ 0, invalid } };
+        try std.testing.expectError(error.InvalidCall, evalBuiltin("textureSampleLevel", &args, &ctx));
+    }
 }
 
 test "wgsl_eval clamp handles inverted and NaN bounds without panicking" {

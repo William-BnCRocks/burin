@@ -29,6 +29,8 @@ jobs:
         run: zig build audit -j2 --summary all
       - name: Run Sinebar verification and adversarial trace replay matrix
         run: zig build audit-sinebar -Denable-audit=true -Dsluice=false --summary all
+      - name: Check Metal fixture round trips and rejection thresholds
+        run: sh tests/metal_parity.sh --test
       - name: Run live D-Bus Linux tray test
         run: zig build test-linux-tray-dbus
       - name: Run hostile consumer smoke tests (1MB stack)
@@ -123,6 +125,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Compile the offscreen Metal parity harness
+        run: xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal_parity.m -o "$RUNNER_TEMP/metal-parity"
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)

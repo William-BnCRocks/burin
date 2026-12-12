@@ -80,6 +80,25 @@ pub fn comptimeEmit(comptime target: Target) []const u8 {
     }
 }
 
+fn imageUvGuard(comptime target: Target) []const u8 {
+    return std.fmt.comptimePrint(
+        \\        // Test unscaled UV order and compare half-spans to half of f32 max to avoid overflow.
+        \\        {[decl]s} half_uv_span = {[uv]s}.zw * 0.5f - {[uv]s}.xy * 0.5f;
+        \\        if (!({[uv]s}.z > {[uv]s}.x && {[uv]s}.w > {[uv]s}.y &&
+        \\              half_uv_span.x <= {[limit]e}f && half_uv_span.y <= {[limit]e}f)) {{ {[reject]s} }}
+    , .{
+        .decl = switch (target) {
+            .native_wgsl, .webgpu_wgsl => "let",
+            .native_metal => "float2",
+            .webgl2_fragment => "vec2",
+            .webgl2_vertex => unreachable,
+        },
+        .uv = if (target == .webgl2_fragment) "v_radii" else "inst.radii",
+        .limit = std.math.floatMax(f32) * 0.5,
+        .reject = if (target == .native_metal) "discard_fragment();" else "discard;",
+    });
+}
+
 /// Emits the standalone native WGSL uber-shader (`shaders/uber.wgsl`).
 pub fn emitNativeWgsl(writer: anytype) !void {
     try writer.print(
@@ -342,6 +361,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\
         \\    if (inst.kind == KIND_IMAGE) {{
         \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
+        \\{s}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
         \\        let r = clamp(inst.shadow_offset_x, 0.0, min(half_ext.x, half_ext.y));
@@ -521,6 +541,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
         NUM_BANDS,
+        imageUvGuard(.native_wgsl),
     });
 }
 
@@ -801,6 +822,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\
         \\    if (inst.kind == KIND_IMAGE) {{
         \\        if (inst.rect.z <= 0.0f || inst.rect.w <= 0.0f) {{ discard_fragment(); }}
+        \\{s}
         \\        float2 half_ext = inst.rect.zw * 0.5f;
         \\        float2 center = inst.rect.xy + half_ext;
         \\        float r = clamp(inst.shadow_offset_x, 0.0f, min(half_ext.x, half_ext.y));
@@ -980,6 +1002,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
         NUM_BANDS,
+        imageUvGuard(.native_metal),
     });
 }
 
@@ -1235,6 +1258,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        fragColor = out_col;
         \\    }} else if (v_kind == KIND_IMAGE) {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
+        \\{s}
         \\        vec2 half_ext = v_rect.zw * 0.5;
         \\        vec2 center = v_rect.xy + half_ext;
         \\        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));
@@ -1309,6 +1333,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        imageUvGuard(.webgl2_fragment),
     });
 }
 
@@ -1453,6 +1478,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\    }}
         \\    if (kind == KIND_IMAGE) {{
         \\        if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) {{ discard; }}
+        \\{s}
         \\        let half_ext = inst.rect.zw * 0.5;
         \\        let center = inst.rect.xy + half_ext;
         \\        let r = clamp(inst.params.z, 0.0, min(half_ext.x, half_ext.y));
@@ -1595,6 +1621,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        imageUvGuard(.webgpu_wgsl),
     });
 }
 
@@ -1621,4 +1648,20 @@ test "shader_gen emits all 5 shader targets with synchronized ABI constants and 
 
     const wgpu = try emitToBuf(.webgpu_wgsl, &buf);
     try std.testing.expect(std.mem.indexOf(u8, wgpu, "fn porter_duff_over(") != null);
+}
+
+test "each image fragment path rejects invalid UVs before sampling" {
+    var buf: [24 * 1024]u8 = undefined;
+    inline for (.{ Target.native_wgsl, Target.webgpu_wgsl, Target.native_metal, Target.webgl2_fragment }) |target| {
+        const src = try emitToBuf(target, &buf);
+        const image = std.mem.indexOf(u8, src, "== KIND_IMAGE)") orelse return error.TestUnexpectedResult;
+        const sample = switch (target) {
+            .native_wgsl, .webgpu_wgsl => "textureSampleLevel(",
+            .native_metal => "image_atlas.sample(",
+            .webgl2_fragment => "texture(u_image_atlas",
+            .webgl2_vertex => unreachable,
+        };
+        const end = std.mem.indexOfPos(u8, src, image, sample) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, src[image..end], imageUvGuard(target)) != null);
+    }
 }

@@ -159,6 +159,57 @@ pub const ImageAtlas = struct {
         self.generation = nextGeneration();
     }
 
+    const LinearAxis = struct {
+        lo: usize,
+        hi: usize,
+        weight: f32,
+
+        fn init(coord: f32, comptime size: usize) LinearAxis {
+            // Atlas UVs measure from texel edges. Clamp the footprint at the outermost centers.
+            const p = @min(@max(coord - 0.5, 0.0), @as(f32, @floatFromInt(size - 1)));
+            const lo: usize = @intFromFloat(p);
+            return .{ .lo = lo, .hi = @min(lo + 1, size - 1), .weight = p - @as(f32, @floatFromInt(lo)) };
+        }
+    };
+
+    /// Borrows two rows of ImageAtlas.pixels without copying them. Keep
+    /// the atlas alive at the same address and its pixels unchanged until
+    /// the last sample. Reacquire the row after a reset or upload.
+    pub const LinearRow = struct {
+        const Row = [IMG_ATLAS_W * 4]u8;
+        const Rgba = @Vector(4, f32);
+
+        top: *const Row,
+        bottom: *const Row,
+        weight: f32,
+
+        fn horizontal(row: *const Row, x: LinearAxis) Rgba {
+            const a: Rgba = @floatFromInt(@as(@Vector(4, u8), row[x.lo * 4 ..][0..4].*));
+            const b: Rgba = @floatFromInt(@as(@Vector(4, u8), row[x.hi * 4 ..][0..4].*));
+            return a + (b - a) * @as(Rgba, @splat(x.weight));
+        }
+
+        pub fn sample(self: LinearRow, u: f32) theme.Color {
+            const x = LinearAxis.init(u, IMG_ATLAS_W);
+            const a = horizontal(self.top, x);
+            const b = horizontal(self.bottom, x);
+            const rgba = a + (b - a) * @as(Rgba, @splat(self.weight));
+            return rgba * @as(Rgba, @splat(1.0 / 255.0));
+        }
+    };
+
+    /// Prepare the vertical taps once per scanline. Both coordinates are in atlas texels.
+    /// The returned LinearRow borrows this atlas for the duration of sampling.
+    pub fn linearRow(self: *const ImageAtlas, v: f32) LinearRow {
+        const y = LinearAxis.init(v, IMG_ATLAS_H);
+        const stride = IMG_ATLAS_W * 4;
+        return .{
+            .top = self.pixels[y.lo * stride ..][0..stride],
+            .bottom = self.pixels[y.hi * stride ..][0..stride],
+            .weight = y.weight,
+        };
+    }
+
     pub fn lookupByHash(self: *const ImageAtlas, hash: u64) ?*const ImageEntry {
         var i: u32 = 0;
         while (i < self.entry_count) : (i += 1) {

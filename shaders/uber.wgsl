@@ -257,6 +257,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if (inst.kind == KIND_IMAGE) {
         if (inst.rect.z <= 0.0 || inst.rect.w <= 0.0) { discard; }
+        // Test unscaled UV order and compare half-spans to half of f32 max to avoid overflow.
+        let half_uv_span = inst.radii.zw * 0.5f - inst.radii.xy * 0.5f;
+        if (!(inst.radii.z > inst.radii.x && inst.radii.w > inst.radii.y &&
+              half_uv_span.x <= 1.7014117e38f && half_uv_span.y <= 1.7014117e38f)) { discard; }
         let half_ext = inst.rect.zw * 0.5;
         let center = inst.rect.xy + half_ext;
         let r = clamp(inst.shadow_offset_x, 0.0, min(half_ext.x, half_ext.y));
