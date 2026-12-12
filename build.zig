@@ -1050,6 +1050,7 @@ pub fn build(b: *std.Build) void {
         "src/spring.zig",
         "src/sim.zig",
         "src/ui_explorer.zig",
+        "src/screen_test.zig",
         "src/event_inbox.zig",
         "src/transport.zig",
         "src/keyframe_timeline.zig",
