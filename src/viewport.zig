@@ -61,16 +61,31 @@ pub const ViewportMetrics = extern struct {
         _ = try self.usableRect();
     }
 
+    // When the keyboard hides the lower pane, reserve the remaining
+    // hinge strip too. Unsplit callers must stop at the same edge.
+    fn upperPaneOnly(self: ViewportMetrics) bool {
+        const s = self.safe_area;
+        if (self.fold_posture != .tabletop or self.keyboard_inset <= 0 or self.keyboard_inset < s.bottom) return false;
+        const h = self.hinge_rect;
+        const keyboard_top = @as(f64, self.height_dp) - self.keyboard_inset;
+        // The lower pane needs space beyond both the actual hinge and its
+        // rounded f32 origin used by split().
+        const lower = @max(@as(f64, h[1]) + h[3], h[1] + h[3]);
+        return h[1] > s.top and keyboard_top >= h[1] and keyboard_top <= lower and
+            @as(f64, h[0]) + h[2] > s.left and h[0] < @as(f64, self.width_dp) - s.right;
+    }
+
     /// Also supports transient mobile states where a resize consumes all content.
     pub fn clampedRect(self: ViewportMetrics) Rect {
         const s = self.safe_area;
         const bottom = if (self.keyboard_inset > s.bottom) self.keyboard_inset else s.bottom;
         const w = self.width_dp - s.left - s.right;
-        const h = self.height_dp - s.top - bottom;
+        const h = if (self.upperPaneOnly()) self.hinge_rect[1] - s.top else self.height_dp - s.top - bottom;
         return .{ s.left, s.top, if (w > 0) w else 0, if (h > 0) h else 0 };
     }
 
     /// [x, y, width, height] after insets, before any hinge split.
+    /// A tabletop keyboard covering the lower pane also reserves the hinge.
     pub fn usableRect(self: ViewportMetrics) Error!Rect {
         const u = try self.bounds();
         _ = try self.split(u);
@@ -121,7 +136,7 @@ pub const ViewportMetrics = extern struct {
             if (!(h[i] >= 0 and h[i] + h[i + 2] > h[i] and end <= limit)) return error.InvalidHinge;
             if (end <= u[i] or h[i] >= far[i]) intersects = false;
         }
-        if (!intersects) return null;
+        if (!intersects or self.upperPaneOnly()) return null;
 
         var panes = [2]Rect{ u, u };
         panes[0][axis + 2] = h[axis] - u[axis];
@@ -260,4 +275,29 @@ test "fractional near insets do not extend content across the far edge" {
         const panes = (try vp.foldPanes()).?;
         try std.testing.expectEqual(94, panes[1][if (posture == .book) @as(usize, 2) else 3]);
     }
+}
+
+test "tabletop keyboard leaves only the upper pane when flush with or inside the hinge" {
+    var vp: ViewportMetrics = .{
+        .width_dp = 820,
+        .height_dp = 900,
+        .safe_area = .{ .top = 20.25, .left = 10 },
+        .fold_posture = .tabletop,
+        .hinge_rect = .{ 0, 438, 820, 24 },
+    };
+    vp.keyboard_inset = 437.75;
+    try std.testing.expectEqual(0.25, (try vp.foldPanes()).?[1][3]);
+    for ([_]f32{ 438, 450, 462 }) |inset| {
+        vp.keyboard_inset = inset;
+        try std.testing.expect(try vp.foldPanes() == null);
+        try std.testing.expectEqual(Rect{ 10, 20.25, 810, 417.75 }, try vp.usableRect());
+        try std.testing.expectEqual(try vp.usableRect(), vp.clampedRect());
+    }
+    vp.keyboard_inset = 463;
+    try std.testing.expectEqual(416.75, (try vp.usableRect())[3]);
+    vp.keyboard_inset = 450;
+    vp.hinge_rect[2] = 10;
+    try std.testing.expectEqual(429.75, (try vp.usableRect())[3]);
+    vp.hinge_rect[2] = 821;
+    try std.testing.expectError(error.InvalidHinge, vp.validate());
 }

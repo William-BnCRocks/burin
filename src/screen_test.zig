@@ -16,11 +16,15 @@ fn contains(outer: Rect, inner: Rect) bool {
 
 fn paintedBounds(inst: *const instance.Instance, scale: f32) Rect {
     const r = inst.rect;
-    // Segment rasterization always covers at least one physical pixel.
-    const half = @max(0.5 / scale, inst.border_width / 2);
+    // Both stroke kinds have a one-pixel minimum. Glow thresholds are
+    // evaluated in physical pixels by the CPU rasterizer.
+    const glow_alpha = inst.shadow_rgba[3] > 0.001;
+    const half = @max(0.5 / scale, inst.border_width / 2) +
+        (if (glow_alpha and inst.shadow_blur * scale > 0.1) inst.shadow_blur else 0);
     const box: Rect = switch (@as(instance.Kind, @fromBackingInt(inst.kind))) {
         .arc => blk: {
-            const radius = r[2] + r[3] / 2;
+            const glow = if (glow_alpha and inst.radii[2] * scale > 0.1) inst.radii[2] else 0;
+            const radius = r[2] + @max(0.5 / scale, r[3] / 2) + glow;
             break :blk .{ r[0] - radius, r[1] - radius, 2 * radius, 2 * radius };
         },
         .segment => .{ @min(r[0], r[2]) - half, @min(r[1], r[3]) - half, @abs(r[2] - r[0]) + half * 2, @abs(r[3] - r[1]) + half * 2 },
@@ -31,6 +35,25 @@ fn paintedBounds(inst: *const instance.Instance, scale: f32) Rect {
         },
         else => r,
     };
+    return if (inst.clipEnabled()) kit.intersectRects(box, inst.clip_rect) else box;
+}
+
+fn checkBounds(screen: Rect, panes: [2]Rect, r: Rect) !void {
+    if (r[2] <= 0 or r[3] <= 0) return;
+    if (!contains(screen, r)) return error.OutOfBounds;
+    if (!contains(panes[0], r) and !contains(panes[1], r)) return error.UnsafeContent;
+}
+
+// Check the offset shadow separately so a clip can reveal only the shadow
+// and a large offset does not turn the gap into painted content.
+fn shadowBounds(inst: *const instance.Instance, scale: f32) ?Rect {
+    const r = inst.rect;
+    if (inst.kind != @backingInt(instance.Kind.rect) or r[2] <= 0 or r[3] <= 0 or
+        inst.shadow_rgba[3] <= 0.001 or inst.shadow_blur * scale <= 0.001) return null;
+    const pad = @max(1 / scale, inst.shadow_blur);
+    const dx = if (inst.gradientEnabled()) 0 else inst.shadow_offset_x;
+    const dy = if (inst.specularRimEnabled()) 0 else inst.shadow_offset_y;
+    const box: Rect = .{ r[0] + dx - pad, r[1] + dy - pad, r[2] + 2 * pad, r[3] + 2 * pad };
     return if (inst.clipEnabled()) kit.intersectRects(box, inst.clip_rect) else box;
 }
 
@@ -74,16 +97,18 @@ pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance
     for (clear_color) |c| if (!(c >= 0 and c <= 1)) return error.InvalidColor;
     if (instances.len > std.math.maxInt(u32)) return error.InvalidInstance;
     const screen: Rect = .{ 0, 0, vp.width_dp, vp.height_dp };
-    for (instances) |*inst| {
+    var glyphs: u32 = 0;
+    for (instances, 0..) |*inst, i| {
         if (!inst.isValid() or cpu.tryScaleInstanceForFb(inst, vp.scale_factor) == null) return error.InvalidInstance;
+        if (shadowBounds(inst, vp.scale_factor)) |shadow| try checkBounds(screen, panes, shadow);
         const r = paintedBounds(inst, vp.scale_factor);
-        if (r[2] <= 0 or r[3] <= 0) continue;
-        if (!contains(screen, r)) return error.OutOfBounds;
-        if (inst.node_id == 0 and inst.kind == @backingInt(instance.Kind.rect) and std.meta.eql(r, screen)) continue;
-        if (!contains(panes[0], r) and !contains(panes[1], r)) return error.UnsafeContent;
+        // Only the initial full-screen background may span insets or a fold.
+        if (i == 0 and inst.node_id == 0 and inst.kind == @backingInt(instance.Kind.rect) and
+            std.meta.eql(inst.rect, screen) and std.meta.eql(r, screen)) continue;
+        try checkBounds(screen, panes, r);
+        if (inst.kind == @backingInt(instance.Kind.glyph) and inst.fill_rgba[3] > 0.05 and r[2] > 0.5 and r[3] > 0.5)
+            glyphs += 1;
     }
-    if (!verifier.verifyInstances(instances, vp.width_dp, vp.height_dp, clear_color, 4.5).ok())
-        return error.UiVerificationFailed;
 
     var active = false;
     for (actions.slice(), 0..) |*item, i| {
@@ -100,6 +125,14 @@ pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance
         try checkTarget(vp.scale_factor, instances, item, clear_color);
     }
     if (!active) return error.NoEnabledActions;
+
+    // Require every drawable glyph to survive later opaque overlays, even
+    // when the overlay misses the center of the control.
+    const report = verifier.verifyInstancesWithPolicy(instances, vp.width_dp, vp.height_dp, clear_color, 4.5, .{
+        .min_glyphs = glyphs,
+        .max_empty_area_ratio = 1,
+    });
+    if (!report.ok()) return error.UiVerificationFailed;
 }
 
 pub const Difference = struct {
@@ -292,4 +325,57 @@ test "a hairline across a book hinge is still visible" {
     live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[0].rect)});
     const vp: viewport.ViewportMetrics = .{ .width_dp = 100, .height_dp = 100, .fold_posture = .book, .hinge_rect = .{ 45, 0, 10, 100 } };
     try testing.expectError(error.UnsafeContent, verify(vp, &scene, .{ 0, 0, 0, 1 }, &live));
+}
+
+test "shadow and glow bounds respect the fold, clipping and enabled effects" {
+    const vp: viewport.ViewportMetrics = .{ .width_dp = 100, .height_dp = 100, .fold_posture = .book, .hinge_rect = .{ 45, 0, 10, 100 } };
+    const clear = [4]f32{ 0, 0, 0, 1 };
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 5, 10, 30, 30 }, .fill_rgba = @splat(1) },
+        undefined,
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[0].rect)});
+    const effect = &scene[1];
+    for ([_]instance.Instance{
+        .{ .rect = .{ 20, 60, 20, 10 }, .shadow_blur = 3, .shadow_offset_x = 5 },
+        .{ .kind = @backingInt(instance.Kind.segment), .rect = .{ 20, 60, 42, 60 }, .shadow_blur = 4 },
+        .{ .kind = @backingInt(instance.Kind.arc), .rect = .{ 30, 60, 12, 2 }, .radii = .{ 0, 6, 4, 0 } },
+    }) |base| {
+        effect.* = base;
+        effect.fill_rgba = @splat(1);
+        try verify(vp, &scene, clear, &live);
+        effect.shadow_rgba = @splat(1);
+        try testing.expectError(error.UnsafeContent, verify(vp, &scene, clear, &live));
+        effect.flags = instance.Instance.FLAG_CLIP_ENABLED;
+        effect.clip_rect = .{ 0, 0, 45, 100 };
+        try verify(vp, &scene, clear, &live);
+        effect.clip_rect = vp.hinge_rect;
+        try testing.expectError(error.UnsafeContent, verify(vp, &scene, clear, &live));
+    }
+    effect.* = .{ .rect = .{ 20, 60, 20, 10 }, .shadow_blur = 3, .shadow_offset_y = 30, .shadow_rgba = @splat(1) };
+    try testing.expectError(error.OutOfBounds, verify(vp, &scene, clear, &live));
+    effect.flags = instance.Instance.FLAG_SPECULAR_RIM | instance.Instance.FLAG_GRADIENT;
+    effect.shadow_offset_x = 5;
+    try verify(vp, &scene, clear, &live);
+}
+
+test "only the background can span insets and off-center labels must survive overlays" {
+    const vp: viewport.ViewportMetrics = .{ .width_dp = 100, .height_dp = 100, .safe_area = .{ .top = 5 } };
+    const black = [4]f32{ 0, 0, 0, 1 };
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = black },
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = .{ 0, 0, 0, 0.5 } },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[1].rect)});
+    try verify(vp, scene[0..3], black, &live);
+    try testing.expectError(error.UnsafeContent, verify(vp, &scene, black, &live));
+    scene[3] = .{ .rect = scene[2].rect, .fill_rgba = @splat(1) };
+    try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+    scene[3].flags = instance.Instance.FLAG_CLIP_ENABLED;
+    scene[3].clip_rect = .{ 25, 20, 10, 12 };
+    try verify(vp, &scene, black, &live);
 }
