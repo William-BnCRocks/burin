@@ -1,10 +1,41 @@
 """Test zig build navigation using Python Playwright + Chromium."""
 import os
+import subprocess
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs
 
 from playwright.sync_api import expect, sync_playwright
+
+
+def compare_native(page, action=None):
+    """Compare actual DOM text and computed styles to the linked native library."""
+    probe = os.getenv("BURIN_COMPONENT_PROBE")
+    if not probe:
+        return
+    command = [probe] if action is None else [probe, str(action)]
+    native = subprocess.check_output(command, text=True).splitlines()
+    actual = page.locator(".burin").evaluate("""root => {
+        const color = css => {
+            const parts = css.match(/[.0-9]+/g).map(Number);
+            const alpha = Math.round(255 * (parts[3] ?? 1));
+            return [...parts.slice(0,3), alpha].map(x => x.toString(16).padStart(2, "0")).join("");
+        };
+        const lines = [];
+        for (const el of root.querySelectorAll("b,main,h1,h2,p,small,[data-burin-id]")) {
+            if (el.matches("main")) lines.push(["page", document.title, location.pathname]);
+            else if (!el.dataset.burinId) lines.push(["text", el.textContent]);
+            else {
+                const style = getComputedStyle(el);
+                const label = el.labels?.[0]?.firstChild.textContent ?? el.textContent;
+                lines.push(["control", el.dataset.burinId, label, color(style.color),
+                    color(style.backgroundColor), parseFloat(style.fontSize), style.fontWeight,
+                    parseFloat(style.borderRadius), parseFloat(style.borderTopWidth)]);
+            }
+        }
+        return lines.map(fields => fields.join("\\t"));
+    }""")
+    assert actual == native, (actual, native)
 
 
 def exercise(browser, mode, width):
@@ -32,10 +63,12 @@ def exercise(browser, mode, width):
     if enhanced:
         expect(main).to_have_attribute("data-burin-ready", "")
         page.context.set_offline(True)
+    compare_native(page)
     draft.fill(message)
     page.get_by_role("link", name="Sent", exact=True).click()
     expect(page).to_have_title("Sent")
     expect(main).to_contain_text("Sent")
+    compare_native(page, 2)
     if enhanced:
         expect(main).to_be_focused()
         expect(draft).to_have_value(message)
@@ -142,6 +175,7 @@ def exercise_edges(browser):
     with page.expect_request("**/messages"):
         submit.click()
     page.clock.fast_forward(16000)
+    pending.pop().abort()  # Release the intercepted request after the client abort.
     expect(page.get_by_role("alert")).to_contain_text("Could not confirm")
     expect(form).not_to_have_attribute("aria-busy", "true")
     expect(draft).to_have_value("keep this draft")

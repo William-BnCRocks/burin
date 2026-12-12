@@ -25,6 +25,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Reject platform-specific UI forks and closed component palettes
+        run: python3 tests/component_contract.py
       - name: Run full audit suite
         run: zig build audit -j2 --summary all
       - name: Run Sinebar verification and adversarial trace replay matrix
@@ -54,7 +56,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/burin-browser"
           . "$RUNNER_TEMP/burin-browser/bin/activate"
           python -m pip install playwright==1.56.0
-          CHROME="$(command -v google-chrome)" python tests/navigation.py
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/components_probe.c \
+            zig-out/lib/libburin-components.a -o "$RUNNER_TEMP/component-probe"
+          BURIN_COMPONENT_PROBE="$RUNNER_TEMP/component-probe" CHROME="$(command -v google-chrome)" python tests/navigation.py
       - name: Run hostile consumer smoke tests (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build test --summary all
@@ -91,7 +95,7 @@ jobs:
             ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           fi
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
-          javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java
+          javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java tests/ComponentSmoke.java
           for arch in aarch64 x86_64; do
             zig build components -Dtarget="$arch-linux-android" -Doptimize=ReleaseSmall -Dsluice=false
             "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
@@ -209,7 +213,7 @@ jobs:
       - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \

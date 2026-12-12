@@ -60,7 +60,7 @@ fn build() !void {
     try ui.validate(app);
     used = 0;
     pos = 0;
-    try emit(.app, 0, app.name, @tagName(app.theme), .{});
+    try emit(.app, 0, app.name, "", .{});
     if (app.show_name) {
         const root = ui.resolve(app, .app, .{});
         try emit(.text, 0, app.name, "", .{ .foreground = root.foreground, .weight = root.weight, .font_size = root.font_size, .alignment = root.alignment });

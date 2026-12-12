@@ -54,8 +54,40 @@ pub const app: ui.App = .{
 Colors use RGBA byte order. Sizes are logical units. A role has defaults,
 then `app.styles` applies in order, followed by link styles and per-node
 overrides. An outer wrapper wins when two wrappers set the same property.
-Zero is an explicit value. Light and dark supply optional starting colors.
+Zero is an explicit value, including transparent black. Omit `tokens` entirely
+for the framework defaults. A partial `ui.Tokens` inherits the omitted fields.
+The client owns names, extra tokens and selection. No theme registration is needed.
 Use `.show_name = false` and omit navigation and panel for a bare page.
+
+### Client-owned palettes
+
+An app can keep two palettes, hundreds of palettes, or none. Map the values
+you want Burin to use onto semantic defaults. Other values remain ordinary
+Zig data for your own components.
+
+```zig
+const Brand = struct { stock: u32, mark: u32, stamp_radius: u16 };
+const editions = [_]Brand{
+    .{ .stock = 0xf5f1e8ff, .mark = 0x143f3fff, .stamp_radius = 14 },
+    .{ .stock = 0xffeedfff, .mark = 0x7c3313ff, .stamp_radius = 0 },
+    .{ .stock = 0xe9ecffff, .mark = 0x312684ff, .stamp_radius = 22 },
+};
+
+fn edition(comptime index: usize, base: ui.App) ui.App {
+    const brand = editions[index];
+    var result = base;
+    result.tokens = .{ .paper = brand.stock, .accent = brand.mark };
+    result.styles = &.{.{ .role = .submit, .style = .{ .radius = brand.stamp_radius } }};
+    return result;
+}
+```
+
+The example replaces the base role rules. Pass `edition(1, base)` as the
+exported app to select a palette at build time. The renderer also accepts
+a new app value when drawing another frame. The packaged web and native
+examples each compile one selection. They do not ship a runtime picker.
+The optional slots are `paper`, `ink`, `card`, `panel`, `accent`, `on_accent`
+and `focus`. An omitted focus color follows the accent. Choose legible pairs.
 
 Run from the Burin checkout with a relative source path. Use a separate
 output prefix for each app to avoid retaining pages from a previous one.
@@ -139,3 +171,11 @@ With Python Playwright and Chromium installed, run `python3 tests/navigation.py`
 after building. Set `CHROME` to select a local Chromium executable. The fixture
 uses a loopback-only HTTP server. It tests the live Wasm path, disabled scripts,
 missing bridge, and missing Wasm at phone and desktop widths.
+
+
+Run `python3 tests/component_contract.py` to check the reference apps and
+framework entry points. It also verifies that intentional violations fail.
+The Linux browser job links `tests/components_probe.c` against the native
+library and passes its path in `BURIN_COMPONENT_PROBE`. The browser test
+compares the native text, control order, IDs, labels and resolved styles
+with Chromium before and after navigation, including static fallback.

@@ -192,8 +192,8 @@ const example: ui.App = .{
     .navigation = &.{.{ .id = 1, .label = "Next", .path = "/next.html" }},
     .pages = &.{
         .{ .path = "/index.html", .title = "Home", .children = &.{.{ .form = .{ .action = "/post", .children = &.{
-            .{ .textarea = .{ .id = 2, .name = "body", .label = "Body", .required = true } },
-            .{ .submit = .{ .id = 3, .label = "Send", .name = "send", .value = "yes" } },
+            .{ .textarea = .{ .id = 2, .name = "note", .label = "Body", .required = true } },
+            .{ .submit = .{ .id = 3, .label = "Save", .name = "send", .value = "yes" } },
         } } }} },
         .{ .path = "/next.html", .title = "Next", .children = &.{} },
     },
@@ -201,7 +201,7 @@ const example: ui.App = .{
 const actions = [_]a11y.ActionItem{
     .init(1, "Next", true, .{ 0, 0, 10, 10 }),
     .initWithCaps(2, "Body", a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, .{ 20, 0, 10, 10 }),
-    .init(3, "Send", true, .{ 40, 0, 10, 10 }),
+    .init(3, "Save", true, .{ 40, 0, 10, 10 }),
 };
 
 test "component input matches presses and rejects stale generation and hidden fields" {

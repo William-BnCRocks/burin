@@ -14,7 +14,7 @@ pub fn document(app: ui.App, state: *const ui.State, out: *Writer) !void {
         .stylesheet = "/_burin/components.css",
     };
     try doc.begin(out);
-    try out.print("<div class=\"burin\" data-theme=\"{s}\">", .{@tagName(app.theme)});
+    try out.writeAll("<div class=\"burin\">");
     if (app.show_name or app.navigation.len != 0) {
         try out.writeAll("<header>");
         if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "b", app.name);
@@ -159,7 +159,7 @@ fn escape(out: *Writer, value: Text) !void {
 test "document and routed view share escaped main content and keep the shell separate" {
     const app: ui.App = .{
         .name = "A&B",
-        .theme = .dark,
+        .tokens = .{ .paper = 0x0c0914ff },
         .navigation = &.{
             .{ .id = 1, .path = "/", .label = "Home" },
             .{ .id = 2, .path = "https://example.org/other.html?a=1&b=2", .label = "<Other>", .external = true },
@@ -189,7 +189,7 @@ test "document and routed view share escaped main content and keep the shell sep
     const content = "<h1>A &lt; B</h1><div class=\"column\"><div class=\"row\"><article><small>C</small><h2>D</h2><p>E &amp; F</p></article></div></div>";
     for ([_]Text{
         "<title>A &lt; B</title>",
-        "data-theme=\"dark\"><header><b>A&amp;B</b><nav>",
+        "class=\"burin\"><header><b>A&amp;B</b><nav>",
         "data-burin-id=\"1\" data-burin-nav>Home",
         "href=\"https://example.org/other.html?a=1&amp;b=2\" data-burin-id=\"2\" data-burin-reload>&lt;Other&gt;",
         "<main data-burin-view>" ++ content ++ "</main><aside>",
@@ -256,6 +256,8 @@ fn keyAttribute(out: *Writer, key: Cursor) !void {
 pub fn stylesheet(app: ui.App, out: *Writer) !void {
     try ui.validate(app);
     try out.writeAll(@embedFile("components.css"));
+    const palette = app.tokens orelse ui.Tokens{};
+    try out.print(".burin :focus-visible{{outline-color:#{x:0>8};}}\n", .{palette.focusColor()});
     inline for (.{
         .{ ui.Role.app, ".burin" },            .{ ui.Role.nav, ".burin nav" },
         .{ ui.Role.page, ".burin main" },      .{ ui.Role.panel, ".burin aside" },

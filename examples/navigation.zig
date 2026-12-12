@@ -1,8 +1,16 @@
 const ui = @import("burin").ui;
 
+// Client vocabulary and palette selection live here, outside the framework.
+const stationery = .{
+    .parchment = 0xf5f1e8ff,
+    .mint = 0xe0ebe6ff,
+    .stamp = 0x143f3fff,
+    .date = 0x73522eff,
+};
+
 fn letter(comptime from: []const u8, comptime subject: []const u8, comptime body: []const u8) ui.Node {
     return ui.styled(.{ .background = 0xffffffff, .padding = 20, .radius = 18, .gap = 8 }, .{ .card = &.{
-        ui.styled(.{ .foreground = 0x73522eff, .weight = 700 }, .{ .caption = from }),
+        ui.styled(.{ .foreground = stationery.date, .weight = 700 }, .{ .caption = from }),
         .{ .title = subject },
         .{ .text = body },
     } });
@@ -10,9 +18,11 @@ fn letter(comptime from: []const u8, comptime subject: []const u8, comptime body
 
 pub const app: ui.App = .{
     .name = "Postmark",
+    .tokens = .{ .paper = stationery.parchment, .panel = stationery.mint, .accent = stationery.stamp },
     .styles = &.{
-        .{ .role = .app, .style = .{ .background = 0xf5f1e8ff, .padding = 20 } },
-        .{ .role = .panel, .style = .{ .background = 0xe0ebe6ff, .radius = 18 } },
+        .{ .role = .submit, .style = .{ .radius = 14 } },
+        .{ .role = .app, .style = .{ .padding = 20 } },
+        .{ .role = .panel, .style = .{ .radius = 18 } },
     },
     .navigation = &.{
         .{ .id = 1, .label = "Inbox", .path = "/" },
@@ -35,8 +45,8 @@ pub const app: ui.App = .{
         .{ .form = .{ .action = "/messages", .children = &.{
             .{ .textarea = .{ .id = 4, .name = "body", .label = "Message", .required = true } },
             .{ .row = &.{
-                ui.styled(.{ .foreground = 0x143f3fff, .background = 0xffffffff, .border = 0x143f3fff, .border_width = 1, .radius = 14 }, .{ .submit = .{ .id = 5, .label = "Draft", .name = "intent", .value = "draft", .validate = false } }),
-                ui.styled(.{ .foreground = 0xffffffff, .background = 0x143f3fff, .radius = 14 }, .{ .submit = .{ .id = 6, .label = "Send", .name = "intent", .value = "send" } }),
+                ui.styled(.{ .foreground = stationery.stamp, .background = 0xffffffff, .border = stationery.stamp, .border_width = 1 }, .{ .submit = .{ .id = 5, .label = "Draft", .name = "intent", .value = "draft", .validate = false } }),
+                .{ .submit = .{ .id = 6, .label = "Send", .name = "intent", .value = "send" } },
             } },
         } } },
     },

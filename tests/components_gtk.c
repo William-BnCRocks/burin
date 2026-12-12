@@ -38,6 +38,17 @@ int main(int argc, char **argv) {
     gtk_button_clicked(GTK_BUTTON(find_widget(root, "Sent")));
     gtk_button_clicked(GTK_BUTTON(find_widget(root, "Send")));
     g_assert_cmpint(submitted, ==, 1);
+    GtkWidget *send = find_widget(root, "Send");
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 128, 64);
+    cairo_t *cr = cairo_create(surface);
+    gtk_render_background(gtk_widget_get_style_context(send), cr, 0, 0, 128, 64);
+    cairo_surface_flush(surface);
+    uint32_t pixel;
+    memcpy(&pixel, cairo_image_surface_get_data(surface) +
+           32 * cairo_image_surface_get_stride(surface) + 64 * 4, sizeof pixel);
+    g_assert_cmphex(pixel, ==, 0xff143f3f);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
     gtk_widget_destroy(window);
     return 0;
 }

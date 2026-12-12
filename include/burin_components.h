@@ -15,7 +15,7 @@ typedef struct BurinElement {
 } BurinElement;
 // UI thread only. Valid until next call to burin_ui_elements. Strings are UTF-8.
 // Containers (APP, NAV, PAGE, PANEL, COLUMN, ROW, CARD, FORM) terminated by END.
-// APP text=name value=light/dark. PAGE text=title value=path. LINK text=label value=path.
+// APP text=name, value is empty. Colors are resolved by Zig. PAGE text=title value=path. LINK text=label value=path.
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
 // Count includes all END records. NULL indicates invalid or oversized tree.
 const BurinElement *burin_ui_elements(uint32_t *count);

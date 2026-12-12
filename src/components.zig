@@ -1,6 +1,21 @@
 const std = @import("std");
 const Text = []const u8;
-pub const Theme = enum { light, dark };
+/// Optional inputs to the role defaults. Apps own palette names, selection,
+/// storage and any additional tokens they use when composing components.
+/// Colors are 0xRRGGBBAA. Zero is transparent, never a missing value.
+pub const Tokens = struct {
+    ink: u32 = 0x172e35ff,
+    paper: u32 = 0xfaf9f5ff,
+    card: u32 = 0xffffffff,
+    panel: u32 = 0xe7efebff,
+    accent: u32 = 0x165d53ff,
+    on_accent: u32 = 0xffffffff,
+    focus: ?u32 = null,
+
+    pub fn focusColor(self: Tokens) u32 {
+        return self.focus orelse self.accent;
+    }
+};
 pub const Link = struct { id: u32, label: Text, path: Text, external: bool = false, style: Style = .{} };
 pub const Field = struct { id: u32, name: Text, label: Text, required: bool = false };
 pub const Button = struct { id: u32, label: Text, name: Text, value: Text, validate: bool = true };
@@ -22,7 +37,7 @@ pub const Node = union(enum) {
 pub const Page = struct { path: Text, title: Text, children: []const Node };
 pub const App = struct {
     name: Text,
-    theme: Theme = .light,
+    tokens: ?Tokens = null,
     styles: []const Rule = &.{},
     show_name: bool = true,
     navigation: []const Link = &.{},
@@ -70,10 +85,10 @@ pub const Rule = struct { role: Role, style: Style };
 pub const Styled = struct { style: Style, child: *const Node };
 
 pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
-    const dark = app.theme == .dark;
-    const ink: u32 = if (dark) 0xf1f6f5ff else 0x172e35ff;
-    const accent: u32 = if (dark) 0x94e7cdff else 0x165d53ff;
-    const paper: u32 = if (dark) 0x14232aff else 0xfaf9f5ff;
+    const palette = app.tokens orelse Tokens{};
+    const ink = palette.ink;
+    const accent = palette.accent;
+    const paper = palette.paper;
     var r: Resolved = .{ .foreground = ink };
     switch (role) {
         .app => {
@@ -85,7 +100,7 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
         },
         .row, .column, .nav, .page, .form => r.gap = 10,
         .card, .panel => {
-            r.background = if (dark) 0x20343dff else if (role == .panel) 0xe7efebff else 0xffffffff;
+            r.background = if (role == .panel) palette.panel else palette.card;
             r.padding = 16;
             r.gap = 8;
             r.radius = 12;
@@ -122,7 +137,7 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
             r.alignment = .center;
             r.weight = 600;
             r.background = accent;
-            r.foreground = paper;
+            r.foreground = palette.on_accent;
             r.radius = 8;
         },
         else => {},
@@ -341,4 +356,36 @@ test {
     _ = web;
     _ = draw;
     _ = input;
+}
+
+test "optional client tokens compose with role rules and local styles" {
+    const t = std.testing;
+    if (@hasDecl(@This(), "Theme") or @hasField(App, "theme")) @compileError("select palettes in client code and pass optional tokens");
+    if (@TypeOf(@as(App, undefined).tokens) != ?Tokens) @compileError("App.tokens must remain optional");
+    var app: App = .{ .name = "Sample", .pages = &.{.{ .path = "/", .title = "Open", .children = &.{} }} };
+    try validate(app);
+    try t.expect(app.tokens == null);
+    const base = resolve(app, .submit, .{});
+    // Clients can map their own vocabulary and choose any number of palettes.
+    const Brand = struct { mark: u32, sheet: u32 };
+    const palettes = [_]Brand{
+        .{ .mark = 0x112233ff, .sheet = 0xeeffffff },
+        .{ .mark = 0x8899aaff, .sheet = 0x223344ff },
+        .{ .mark = 0x772222ff, .sheet = 0xdeadbeff },
+        .{ .mark = 0, .sheet = 0 },
+    };
+    for (palettes) |brand| {
+        app.tokens = .{ .accent = brand.mark, .paper = brand.sheet };
+        try t.expectEqual(brand.sheet, resolve(app, .app, .{}).background);
+        try t.expectEqual(brand.mark, resolve(app, .submit, .{}).background);
+        try t.expectEqual(brand.mark, app.tokens.?.focusColor());
+        try t.expectEqual(base.foreground, resolve(app, .submit, .{}).foreground);
+    }
+    app.tokens = .{ .accent = 0x7a1100ff, .focus = 0x33aaffff };
+    app.styles = &.{ .{ .role = .submit, .style = .{ .radius = 15, .background = 0x428e8eff } }, .{ .role = .submit, .style = .{ .radius = 11 } } };
+    try t.expectEqual(@as(u32, 0x33aaffff), app.tokens.?.focusColor());
+    try t.expectEqual(@as(u32, 0x428e8eff), resolve(app, .submit, .{}).background);
+    const local_style = resolve(app, .submit, .{ .background = 0 });
+    try t.expectEqual(@as(u16, 11), local_style.radius);
+    try t.expectEqual(@as(u32, 0), local_style.background);
 }

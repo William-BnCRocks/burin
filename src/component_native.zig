@@ -41,8 +41,8 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     if (b.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipDepthExceeded;
     b.pushClip(area);
     defer b.popClip();
-    const colors = if (app.theme == .dark) &theme.DARK else &theme.LIGHT;
-    var f: Frame = .{ .app = app, .state = state, .b = b, .colors = colors, .scale = vp.font_scale, .clip = b.currentClip().? };
+    const palette = app.tokens orelse ui.Tokens{};
+    var f: Frame = .{ .app = app, .state = state, .b = b, .focus_color = rgba(palette.focusColor()), .scale = vp.font_scale, .clip = b.currentClip().? };
     const height = try f.layout(area);
     const limit = @max(0, height - area[3]);
     const scroll = std.math.clamp(offset orelse f.reveal, 0, limit);
@@ -77,7 +77,7 @@ const Frame = struct {
     app: ui.App,
     state: *const ui.State,
     b: *kit.DrawBuilder,
-    colors: *const theme.ThemeTokens,
+    focus_color: theme.Color,
     scale: f32,
     clip: Rect,
     paint: bool = false,
@@ -209,7 +209,7 @@ const Frame = struct {
             try self.decorate(r, s, id);
             if (id != 0 and try self.target(id, label, caps, r)) {
                 self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea) .text else .pointer);
-                if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.colors.accent);
+                if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
                 if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
                     try self.b.rectId(x, top + bounds.height - 2, w, 2, rgba(s.foreground), rgba(s.foreground), 0, 1, id);
             }
@@ -306,7 +306,7 @@ test "native components responsive Postmark, focus and keyboard scroll" {
     try std.testing.expect(actions.findById(4).?.rect[0] > 750);
     try std.testing.expectEqual(rgba(ui.resolve(app, .app, .{}).background), b.slice()[0].fill_rgba);
     try std.testing.expect(actions.findById(4).?.capabilities_mask == Item.DEFAULT_UI_INPUT_CAPS);
-    app.theme = .dark;
+    app.tokens = .{ .paper = 0x161331ff, .ink = 0xefdcffff, .accent = 0xdf48baff };
     var vp: viewport.ViewportMetrics = .{ .width_dp = 390, .height_dp = 844, .safe_area = .{ .top = 44, .bottom = 34, .left = 8, .right = 8 } };
     b = kit.DrawBuilder.init(buf, &theme.LIGHT, ga);
     const first = try drawScrolled(app, &state, vp, &b, &actions, 0);

@@ -22,6 +22,22 @@ int main(void) {
     SendMessageW(sent, BM_CLICK, 0, 0);
     HWND send = FindWindowExW(view, NULL, L"BUTTON", L"Send");
     if (!send) return 4;
+    // Sample actual owner-drawn pixels away from text and the rounded edge.
+    HDC screen = GetDC(view);
+    HDC dc = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, 240, 80);
+    HGDIOBJ old = SelectObject(dc, bitmap);
+    DRAWITEMSTRUCT draw = {0};
+    draw.hwndItem = send;
+    draw.hDC = dc;
+    SetRect(&draw.rcItem, 0, 0, 240, 80);
+    SendMessageW(view, WM_DRAWITEM, 0, (LPARAM)&draw);
+    COLORREF stamp = GetPixel(dc, 20, 40);
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    ReleaseDC(view, screen);
+    if (stamp != RGB(20, 63, 63)) return 6;
     SendMessageW(send, BM_CLICK, 0, 0);
     DestroyWindow(parent);
     if (!success) return 5;

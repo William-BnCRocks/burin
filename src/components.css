@@ -1,14 +1,12 @@
 body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-columns: minmax(0, 1fr) }
 .burin, .burin * { box-sizing: border-box }
 .burin {
-  color-scheme: light;
   display: flex;
   flex-direction: column;
   font-family: system-ui, sans-serif;
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.burin[data-theme="dark"] { color-scheme: dark }
 .burin :is(header, .workspace) {
   width: min(100%, 70rem);
   margin-inline: auto;

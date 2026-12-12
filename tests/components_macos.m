@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 NSView *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 
 static id Find(NSView *v, NSString *label) {
@@ -27,7 +28,11 @@ int main(void) {
         [Find(root, @"Sent") performClick:nil];
         NSTextView *restored = Find(root, nil);
         if (edit == restored || ![restored.string isEqual:@"Blue & gold"]) return 2;
-        [Find(root, @"Send") performClick:nil];
+        NSButton *send = Find(root, @"Send");
+        NSColor *stamp = [NSColor colorWithSRGBRed:20.0/255 green:63.0/255 blue:63.0/255 alpha:1];
+        if (!CGColorEqualToColor(send.layer.backgroundColor, stamp.CGColor) ||
+            send.layer.cornerRadius != 14 || [Find(root, @"Draft") layer].borderWidth != 1) return 4;
+        [send performClick:nil];
         if (!sent) return 3;
         puts("AppKit component edit, navigation and submission passed");
     }
