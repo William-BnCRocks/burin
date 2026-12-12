@@ -15,6 +15,16 @@ const profiles = [_]burin.ViewportMetrics{
 const labels = [_]bool{ false, true };
 const case_count = (last - first + 1) * profiles.len * labels.len;
 
+pub const Boundary = struct {
+    last_stacked: composer.Inputs,
+    first_inline: composer.Inputs,
+};
+
+const State = struct {
+    scratch: composer.Scratch,
+    live: Surface,
+};
+
 fn profile(font_scale: f32, keyboard: f32) burin.ViewportMetrics {
     return .{
         .width_dp = first,
@@ -47,9 +57,66 @@ fn checkSend(frame: composer.Result, send: *const Item, long_label: bool) !void 
     if (i != label.len) return error.IncompleteSendLabel;
 }
 
-fn checkCase(input: composer.Inputs, scratch: *composer.Scratch, live: *Surface) !struct { variant: composer.Variant, hash: u64 } {
-    const frame = try composer.render(input, scratch, live, null);
+fn checkSwitch(frame: composer.Result, toggle: *const Item) !void {
+    // The switch paints its target, track and knob in that order.
+    var rects: [3]Rect = undefined;
+    var n: usize = 0;
+    for (frame.instances) |*inst| {
+        if (inst.node_id != toggle.action_id or inst.kind != @backingInt(burin.instance.Kind.rect)) continue;
+        if (n == rects.len) return error.InvalidSwitchGeometry;
+        rects[n] = inst.rect;
+        n += 1;
+    }
+    if (n != rects.len or !std.meta.eql(rects[0], toggle.rect)) return error.InvalidSwitchGeometry;
+    const track = rects[1];
+    const knob = rects[2];
+    if (!contains(toggle.rect, track) or !contains(track, knob) or knob[2] <= 0 or knob[3] <= 0)
+        return error.InvalidSwitchGeometry;
+    if (knob[0] + knob[2] / 2 <= track[0] + track[2] / 2) return error.WrongSwitchPosition;
+}
+
+fn comparePinned(input: composer.Inputs, frame: composer.Result, live: *const Surface, pinned: *State) !void {
+    const other = &pinned.live;
+    const cold = other.count == 0;
+    var trial = input;
+    for ([_]composer.Policy{ .inline_only, .stacked_only }, [_]composer.Variant{ .inline_row, .stacked }) |policy, variant| {
+        trial.policy = policy;
+        const expected = composer.render(trial, &pinned.scratch, other, null) catch |err| {
+            if (err == error.NoLayoutSpace) continue;
+            return err;
+        };
+        if (expected.variant != variant) return error.WrongPinnedVariant;
+        if (frame.variant != variant) return error.WrongLayoutChoice;
+        if (!std.meta.eql(frame.clear_color, expected.clear_color) or
+            !std.mem.eql(u8, std.mem.sliceAsBytes(frame.instances), std.mem.sliceAsBytes(expected.instances)))
+            return error.PinnedFrameMismatch;
+        if (live.surface_id != other.surface_id or live.generation != other.generation or
+            live.structure_changed != other.structure_changed or live.focused_action_id != other.focused_action_id or
+            live.count != other.count or live.truncated != other.truncated or live.dropped_count != other.dropped_count)
+            return error.PinnedSurfaceMismatch;
+        for (live.slice(), other.slice()) |actual, item| {
+            // Fresh surfaces allocate distinct node IDs. Share them once for all subsequent resizes.
+            const expected_item = if (cold) item.withIncarnation(actual.node_incarnation) else item;
+            if (!std.meta.eql(actual, expected_item)) return error.PinnedControlMismatch;
+        }
+        if (cold) other.* = live.*;
+        return;
+    }
+    return error.NoPinnedLayout;
+}
+
+fn checkCase(input: composer.Inputs, state: *State, pinned: ?*State) !struct { variant: composer.Variant, hash: u64 } {
+    const live = &state.live;
+    const frame = try composer.render(input, &state.scratch, live, null);
     if (live.count != 3 or live.truncated or live.dropped_count != 0) return error.WrongActionCount;
+    if (pinned) |trial| try comparePinned(input, frame, live, trial);
+    const vp = input.viewport;
+    if (input.policy == .prefer_inline) {
+        if (vp.width_dp == 320 and vp.font_scale == 2 and input.long_label and frame.variant != .stacked)
+            return error.ExpectedFallback;
+        if (vp.width_dp == 900 and vp.font_scale == 1 and !input.long_label and frame.variant != .inline_row)
+            return error.ExpectedInline;
+    }
     // Replay could reproduce a consistently wrong state. This fixture has
     // Notify me switched on and starts with focus in the message field.
     if (live.focused_action_id != 202) return error.WrongFocus;
@@ -64,7 +131,10 @@ fn checkCase(input: composer.Inputs, scratch: *composer.Scratch, live: *Surface)
             else => return error.UnexpectedAction,
         };
         if (item.focused != (item.action_id == 202)) return error.WrongFocus;
-        if (item.action_id == 201 and !item.checked) return error.WrongToggleState;
+        if (item.action_id == 201) {
+            if (!item.checked) return error.WrongToggleState;
+            try checkSwitch(frame, item);
+        }
         if (!item.canFocus() or item.capabilities_mask & required == 0) return error.DisabledControl;
         if (item.label_len == 0 or item.label_len > item.label.len) return error.InvalidActionLabel;
         const r = item.rect;
@@ -116,45 +186,73 @@ fn expectNoSpace(input: composer.Inputs, scratch: *composer.Scratch, live: *Surf
     if (!std.meta.eql(before, live.*)) return error.FailedRenderChangedActions;
 }
 
-fn checkPolicies(scratch: *composer.Scratch, live: *Surface) !void {
+fn checkPolicies(state: *State) !void {
     var wide: composer.Inputs = .{ .viewport = profile(1, 0), .policy = .stacked_only };
     wide.viewport.width_dp = 900;
-    const frame = checkCase(wide, scratch, live) catch |err| return failure(wide, err);
+    const frame = checkCase(wide, state, null) catch |err| return failure(wide, err);
     if (frame.variant != .stacked) return failure(wide, error.ExpectedStacked);
 
     var narrow: composer.Inputs = .{ .viewport = profile(2, 0), .policy = .inline_only, .long_label = true };
     narrow.viewport.width_dp = 320;
     const tiny: composer.Inputs = .{ .viewport = .{ .width_dp = 280, .height_dp = 40 } };
     for ([_]composer.Inputs{ narrow, tiny }) |input| {
-        expectNoSpace(input, scratch, live) catch |err| return failure(input, err);
+        expectNoSpace(input, &state.scratch, &state.live) catch |err| return failure(input, err);
     }
 }
 
-pub fn run(allocator: std.mem.Allocator) !void {
+/// Reproduce a prefer_inline sweep case on fresh surfaces.
+pub fn checkOne(input: composer.Inputs, allocator: std.mem.Allocator) !void {
+    const states = try allocator.create([2]State);
+    defer allocator.destroy(states);
+    for (states) |*state| state.live.initInPlace(1);
+    _ = checkCase(input, &states[0], &states[1]) catch |err| return failure(input, err);
+}
+
+const Transition = struct {
+    last_stacked: ?composer.Inputs = null,
+    first_inline: ?composer.Inputs = null,
+
+    fn observe(self: *Transition, input: composer.Inputs, variant: composer.Variant) !void {
+        if (variant == .stacked) {
+            if (self.first_inline != null) return error.RepeatedLayoutChange;
+            if (input.viewport.width_dp == last) return error.MissingInlineLayout;
+            self.last_stacked = input;
+        } else if (variant == .inline_row) {
+            if (self.first_inline != null) return;
+            const prev = self.last_stacked orelse return error.MissingStackedLayout;
+            if (prev.viewport.width_dp + 1 != input.viewport.width_dp) return error.NonAdjacentLayouts;
+            self.first_inline = input;
+        } else return error.UnexpectedLayout;
+    }
+};
+
+/// Returns one transition per profile and label, short label first.
+pub fn run(allocator: std.mem.Allocator) ![8]Boundary {
     const storage = try allocator.create(struct {
-        scratch: [2]composer.Scratch,
-        live: Surface,
+        states: [2]State,
+        pinned: State,
         hashes: [case_count]u64,
     });
     defer allocator.destroy(storage);
 
+    var transitions: [profiles.len * labels.len]Transition = @splat(.{});
+    storage.pinned.live.initInPlace(1);
     var digest = Hash.init();
     var inline_count: usize = 0;
-    for (&storage.scratch, 0..) |*scratch, pass| {
-        storage.live.initInPlace(1);
+    for (&storage.states, 0..) |*state, pass| {
+        state.live.initInPlace(1);
+        const pinned = if (pass == 0) &storage.pinned else null;
         var sweep = try burin.ui_explorer.WidthSweep.init(first, last, &profiles);
         var index: usize = 0;
         while (try sweep.next()) |case| {
-            const vp = case.viewport;
-            for (labels) |long_label| {
-                const input: composer.Inputs = .{ .viewport = vp, .long_label = long_label };
-                const frame = checkCase(input, scratch, &storage.live) catch |err| return failure(input, err);
-                if (vp.width_dp == 320 and vp.font_scale == 2 and long_label and frame.variant != .stacked)
-                    return failure(input, error.ExpectedFallback);
-                if (vp.width_dp == 900 and vp.font_scale == 1 and !long_label and frame.variant != .inline_row)
-                    return failure(input, error.ExpectedInline);
+            for (labels, 0..) |long_label, label_index| {
+                errdefer std.debug.print("screen sweep --case {d}\n", .{index});
+                const input: composer.Inputs = .{ .viewport = case.viewport, .long_label = long_label };
+                const frame = checkCase(input, state, pinned) catch |err| return failure(input, err);
                 if (index >= case_count) return failure(input, error.TooManyCases);
                 if (pass == 0) {
+                    const transition = &transitions[case.profile_index * labels.len + label_index];
+                    transition.observe(input, frame.variant) catch |err| return failure(input, err);
                     storage.hashes[index] = frame.hash;
                     digest.update(std.mem.asBytes(&frame.hash));
                     if (frame.variant == .inline_row) inline_count += 1;
@@ -164,8 +262,49 @@ pub fn run(allocator: std.mem.Allocator) !void {
         }
         if (index != case_count) return error.IncompleteSweep;
     }
-    try checkPolicies(&storage.scratch[0], &storage.live);
+    try checkPolicies(&storage.states[0]);
+    var boundaries: [8]Boundary = undefined;
+    for (&boundaries, transitions) |*boundary, transition| {
+        boundary.* = .{
+            .last_stacked = transition.last_stacked orelse return error.MissingStackedLayout,
+            .first_inline = transition.first_inline orelse return error.MissingInlineLayout,
+        };
+    }
     std.debug.print("screen sweep cases={d} runs=2 inline={d} fallback={d} digest={x}\n", .{
         case_count, inline_count, case_count - inline_count, digest.final(),
     });
+    return boundaries;
+}
+
+test "screen sweep returns adjacent layouts in profile and label order" {
+    const boundaries = try run(std.testing.allocator);
+    for (boundaries, 0..) |pair, i| {
+        var expected: composer.Inputs = .{
+            .viewport = profiles[i / labels.len],
+            .long_label = labels[i % labels.len],
+        };
+        expected.viewport.width_dp = pair.last_stacked.viewport.width_dp;
+        try std.testing.expectEqualDeep(expected, pair.last_stacked);
+        expected.viewport.width_dp += 1;
+        try std.testing.expectEqualDeep(expected, pair.first_inline);
+    }
+    try checkOne(boundaries[0].last_stacked, std.testing.allocator);
+    try checkOne(boundaries[boundaries.len - 1].first_inline, std.testing.allocator);
+}
+
+test "a layout change must occur exactly once between adjacent widths" {
+    var transition: Transition = .{};
+    var input: composer.Inputs = .{ .viewport = profiles[0] };
+    try std.testing.expectError(error.MissingStackedLayout, transition.observe(input, .inline_row));
+    try transition.observe(input, .stacked);
+    input.viewport.width_dp += 2;
+    try std.testing.expectError(error.NonAdjacentLayouts, transition.observe(input, .inline_row));
+    input.viewport.width_dp -= 1;
+    try transition.observe(input, .inline_row);
+    input.viewport.width_dp += 1;
+    try std.testing.expectError(error.RepeatedLayoutChange, transition.observe(input, .stacked));
+
+    transition = .{};
+    input.viewport.width_dp = last;
+    try std.testing.expectError(error.MissingInlineLayout, transition.observe(input, .stacked));
 }
