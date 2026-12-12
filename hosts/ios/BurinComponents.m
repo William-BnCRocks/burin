@@ -38,8 +38,8 @@ static void BurinApplyStyle(UIView *view, BurinElement e) {
 static UIStackView *Stack(BurinElement e) {
     UIStackView *stack = [UIStackView new];
     stack.spacing = e.gap;
-    stack.axis = e.role == BURIN_ROW ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
-    if (e.role == BURIN_ROW)
+    stack.axis = (e.role == BURIN_ROW || e.role == BURIN_NAV) ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
+    if (e.role == BURIN_ROW || e.role == BURIN_NAV)
         stack.alignment = e.align == 1 ? UIStackViewAlignmentCenter :
             e.align == 2 ? UIStackViewAlignmentBottom : UIStackViewAlignmentTop;
     CGFloat p = e.padding;

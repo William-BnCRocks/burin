@@ -42,9 +42,9 @@ static NSStackView *Stack(BurinElement e) {
     stack.spacing = e.gap;
     stack.distribution = NSStackViewDistributionFill;
     stack.detachesHiddenViews = NO;
-    stack.orientation = e.role == BURIN_ROW ? NSUserInterfaceLayoutOrientationHorizontal :
+    stack.orientation = (e.role == BURIN_ROW || e.role == BURIN_NAV) ? NSUserInterfaceLayoutOrientationHorizontal :
         NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment = e.role != BURIN_ROW ? NSLayoutAttributeLeading :
+    stack.alignment = (e.role != BURIN_ROW && e.role != BURIN_NAV) ? NSLayoutAttributeLeading :
         e.align == 1 ? NSLayoutAttributeCenterY : e.align == 2 ? NSLayoutAttributeBottom : NSLayoutAttributeTop;
     CGFloat p = e.padding;
     stack.edgeInsets = NSEdgeInsetsMake(p, p, p, p);

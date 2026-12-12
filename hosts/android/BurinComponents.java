@@ -174,7 +174,8 @@ public final class BurinComponents extends ScrollView {
         switch (role) {
             case APP: case NAV: case PAGE: case PANEL: case COLUMN: case ROW: case CARD: case FORM:
                 LinearLayout box = new LinearLayout(context);
-                box.setOrientation(role == ROW ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+                boolean horizontal = role == ROW || role == NAV;
+                box.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
                 box.setGravity(Gravity.TOP | gravity(s[ALIGN]));
                 box.setTag(dp(s[GAP]));
                 // Extend the app background under the window insets without painting it twice.
@@ -186,7 +187,7 @@ public final class BurinComponents extends ScrollView {
                 }
                 style(box, s);
                 if (role == PAGE && Build.VERSION.SDK_INT >= 28) box.setAccessibilityPaneTitle(label);
-                if (role == ROW) {
+                if (horizontal) {
                     HorizontalScrollView scroll = new HorizontalScrollView(context);
                     scroll.setFillViewport(true);
                     scroll.addView(box, WRAP_CONTENT, WRAP_CONTENT);
