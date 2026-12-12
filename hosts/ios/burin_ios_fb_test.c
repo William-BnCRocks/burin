@@ -97,6 +97,106 @@ static void on_replay_lifecycle(void *ud, uint8_t lc) {
     ((ReplayCbTracker *)ud)->lifecycle_calls++;
 }
 
+typedef struct {
+    const BurinFrame *frames;
+    uint32_t count;
+    uint32_t calls;
+    int mismatch;
+} ImeTracker;
+
+static void on_ime_commit(void *ud, const uint8_t *text, uint32_t len) {
+    ImeTracker *tracker = (ImeTracker *)ud;
+    if (tracker->calls >= tracker->count) {
+        tracker->mismatch = 1;
+        return;
+    }
+    const BurinFrame *frame = &tracker->frames[tracker->calls++];
+    if (len != frame->payload[28] || memcmp(text, frame->payload + 29, len) != 0) {
+        tracker->mismatch = 1;
+    }
+}
+
+static int test_ime_replay(BurinIOSSession *s, uint32_t count, int with_callback) {
+    /* A, ten 51-byte commits, then a three-byte UTF-8 commit across the queue limit. */
+    BurinFrame log[1 + 12 + BURIN_MOBILE_MAX_TOUCH_POINTS] = {0};
+    BurinFrame *frames = log + 1;
+    BURIN_CHECK(count == 1U || count == 12U);
+    const uint32_t commit_tag = 0x4D494D43U; /* MIMC */
+    for (uint32_t i = 0; i < count; ++i) {
+        BurinFrame *f = &frames[i];
+        f->header.magic   = BURIN_ETCH_MAGIC;
+        f->header.version = BURIN_ETCH_VERSION;
+        f->header.opcode  = BURIN_OP_FORWARD_INPUT;
+        f->header.seq     = i + 1U;
+        f->payload[4]     = BURIN_INPUT_TEXT;
+        memcpy(f->payload + 24, &commit_tag, sizeof(commit_tag));
+        f->payload[28] = i == 0U ? 1U : i == 11U ? 3U : 51U;
+        if (i == 11U) memcpy(f->payload + 29, "\xE6\x97\xA5", 3U);
+        else memset(f->payload + 29, 'A' + (int)i, f->payload[28]);
+        f->header.checksum = burin_ios_crc32c_frame((const uint8_t *)f);
+    }
+
+    ImeTracker tracker = { .frames = frames, .count = count };
+    BurinMobileCallbacks cb = {0};
+    if (with_callback) cb.on_ime_commit = on_ime_commit;
+    burin_ios_session_set_callbacks(s, &cb, &tracker);
+    BurinMobileHandle *mobile = burin_ios_session_mobile(s);
+    BURIN_CHECK(burin_mobile_reset_baseline(mobile) == 0);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *payload = frames[i].payload;
+        burin_ios_session_set_ime_commit(s, payload + 29, payload[28]);
+    }
+    const uint32_t calls = with_callback ? count : 0U;
+    BURIN_CHECK(tracker.calls == calls && !tracker.mismatch);
+    uint64_t live_hash = burin_mobile_state_hash(mobile);
+    uint8_t live[BURIN_MOBILE_MAX_IME_BYTES], replay[BURIN_MOBILE_MAX_IME_BYTES];
+    int32_t pending = burin_mobile_consume_committed_ime(mobile, live, sizeof(live));
+    BURIN_CHECK(pending == (with_callback ? 0 : count == 1U ? 1 : 511));
+
+    const uint8_t *wire = (const uint8_t *)frames;
+    const size_t bytes = count * sizeof(BurinFrame);
+    for (int pass = 0; pass < 2; ++pass) {
+        tracker.calls = 0U;
+        uint32_t commands = 0U, ticks = 1U;
+        uint64_t hash = 0U;
+        BURIN_CHECK(burin_ios_session_replay_command_log(s, wire, bytes, &commands, &ticks, &hash) == 0);
+        BURIN_CHECK(commands == count && ticks == 0U && tracker.calls == calls && !tracker.mismatch);
+        BURIN_CHECK(hash == live_hash && hash == burin_mobile_state_hash(mobile));
+        BURIN_CHECK(burin_mobile_consume_committed_ime(mobile, replay, sizeof(replay)) == pending);
+        BURIN_CHECK(memcmp(live, replay, (size_t)pending) == 0);
+    }
+
+    if (count == 12U) {
+        /* One touch before the commits must still occupy a slot after them. */
+        for (uint32_t i = 0; i <= BURIN_MOBILE_MAX_TOUCH_POINTS; ++i) {
+            BurinTouchPoint touch = { .touch_id = i + 1U, .phase = BURIN_TOUCH_PHASE_BEGAN };
+            uint32_t slot = i == 0U ? 0U : count + i;
+            BURIN_CHECK(burin_mobile_trace_encode_touch(slot, &touch, (uint8_t *)&log[slot]) == 0);
+        }
+        const uint8_t *mixed = (const uint8_t *)log;
+        uint64_t before = burin_mobile_state_hash(mobile);
+        tracker.calls = 0U;
+        BURIN_CHECK(burin_ios_session_replay_command_log(s, mixed, sizeof(log), NULL, NULL, NULL) == -2);
+        BURIN_CHECK(tracker.calls == 0U && burin_mobile_state_hash(mobile) == before);
+        BURIN_CHECK(burin_ios_session_replay_command_log(
+            s, mixed, sizeof(log) - sizeof(BurinFrame), NULL, NULL, NULL) == 0);
+        BURIN_CHECK(tracker.calls == calls && !tracker.mismatch);
+    }
+
+    /* Even after overflow, a checksummed but malformed tail rejects the entire log. */
+    BurinFrame *last = &frames[count];
+    *last = frames[count - 1U];
+    last->header.seq++;
+    last->payload[29] = 0xFFU;
+    last->header.checksum = burin_ios_crc32c_frame((const uint8_t *)last);
+    tracker.calls = 0U;
+    uint64_t before = burin_mobile_state_hash(mobile);
+    BURIN_CHECK(burin_ios_session_replay_command_log(s, wire, bytes + sizeof(*last), NULL, NULL, NULL) == -2);
+    BURIN_CHECK(tracker.calls == 0U && burin_mobile_state_hash(mobile) == before);
+    burin_ios_session_set_callbacks(s, NULL, NULL);
+    return 0;
+}
+
 int main(void) {
     uint32_t pw = 0, ph = 0;
     size_t bytes = 0;
@@ -600,6 +700,10 @@ int main(void) {
         BURIN_CHECK(crt->keyboard_visible == 0U && fabsf(crt->keyboard_inset_bottom) < 0.01f);
         BURIN_CHECK(tracker.keyboard_calls == 2U && tracker.safe_area_calls == 2U);
 
+        BURIN_CHECK(test_ime_replay(cs, 1U, 1) == 0);
+        BURIN_CHECK(test_ime_replay(cs, 1U, 0) == 0);
+        BURIN_CHECK(test_ime_replay(cs, 12U, 1) == 0);
+        BURIN_CHECK(test_ime_replay(cs, 12U, 0) == 0);
         burin_ios_session_destroy(cs);
     }
 

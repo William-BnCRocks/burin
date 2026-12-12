@@ -582,25 +582,50 @@ pub fn initStagedMobileState(ms: *const mobile.MobileState) mobile.MobileState {
     return staged;
 }
 
-/// Validates a 128-byte-aligned `CommandLog` wire buffer against a clean staged baseline
-/// of `ms` without mutating `ms`, returning the frame count on success.
-pub fn validateWireBytes(ms: *const mobile.MobileState, wire_bytes: []const u8) TraceError!u32 {
-    if (wire_bytes.len % @sizeOf(protocol.Command) != 0) return error.InvalidAlignment;
-    const frame_count = wire_bytes.len / @sizeOf(protocol.Command);
-    if (frame_count > transport.MAX_RECORDED_COMMANDS) return error.LogFull;
-    if (frame_count == 0) return 0;
+pub const ImePolicy = enum { state_only, host_queue, host_callback };
 
+/// Validates a 128-byte-framed log under the same strict queue limit as state-only replay.
+pub fn validateWireBytes(ms: *const mobile.MobileState, wire_bytes: []const u8) TraceError!u32 {
+    return validateWireBytesWithImePolicy(ms, wire_bytes, .state_only);
+}
+
+/// Validate all events on one clean baseline, including stateful checks across IME commits.
+pub fn validateWireBytesWithImePolicy(ms: *const mobile.MobileState, wire_bytes: []const u8, ime_policy: ImePolicy) TraceError!u32 {
     var staged = initStagedMobileState(ms);
+    _ = try stageWireBytes(&staged, wire_bytes, ime_policy);
+    return @intCast(wire_bytes.len / @sizeOf(protocol.Command));
+}
+
+fn stageWireBytes(staged: *mobile.MobileState, wire_bytes: []const u8, ime_policy: ImePolicy) TraceError!ReplaySummary {
+    const frame_size = @sizeOf(protocol.Command);
+    if (wire_bytes.len % frame_size != 0) return error.InvalidAlignment;
+    if (wire_bytes.len / frame_size > transport.MAX_RECORDED_COMMANDS) return error.LogFull;
+
+    var summary: ReplaySummary = .{};
     var offset: usize = 0;
-    while (offset < wire_bytes.len) : (offset += @sizeOf(protocol.Command)) {
-        const frame: *const [128]u8 = @ptrCast(wire_bytes[offset..][0..128]);
-        const cmd = protocol.Command.fromBytes(frame) catch return error.InvalidCommand;
+    while (offset < wire_bytes.len) : (offset += frame_size) {
+        const cmd = std.mem.bytesToValue(protocol.Command, wire_bytes[offset..][0..frame_size]);
         const ev = MobileTraceEvent.fromCommand(&cmd) orelse return error.InvalidCommand;
-        if (ev != .invoke) {
-            if (!applyEventToMobileState(&staged, ev)) return error.InvalidCommand;
+        if (ev == .invoke) continue;
+        if (ev == .ime_commit and ime_policy == .host_queue) {
+            // Hosts evict up to one commit's worth of complete UTF-8 code points.
+            // If rounding down leaves too little space, they drain the remainder.
+            const len = ev.ime_commit.len;
+            const free = mobile.max_ime_bytes - staged.ime_committed_len;
+            if (len > free) {
+                var discard: [MAX_TRACE_TEXT_BYTES]u8 = undefined;
+                const drained = staged.consumeCommittedIme(discard[0..len]);
+                if (drained < len - free) _ = staged.consumeCommittedIme(null);
+            }
         }
+        if (!applyEventToMobileState(staged, ev)) return error.InvalidCommand;
+        if (ev == .ime_commit and ime_policy == .host_callback) {
+            _ = staged.consumeCommittedIme(null);
+        }
+        summary.commands_applied += 1;
+        if (ev == .tick) summary.frames_ticked += 1;
     }
-    return @intCast(frame_count);
+    return summary;
 }
 
 /// Replays a 128-byte `transport.CommandLog` atomically into `MobileState` from a clean
@@ -629,24 +654,9 @@ pub fn replayIntoMobileState(ms: *mobile.MobileState, log: *const transport.Comm
 /// with zero heap allocation; on any checksum or payload error, `ms` is left untouched.
 /// An empty buffer (`wire_bytes.len == 0`) is a no-op that preserves `ms` unchanged.
 pub fn replayBytesIntoMobileState(ms: *mobile.MobileState, wire_bytes: []const u8) TraceError!ReplaySummary {
-    if (wire_bytes.len % @sizeOf(protocol.Command) != 0) return error.InvalidAlignment;
-    const frame_count = wire_bytes.len / @sizeOf(protocol.Command);
-    if (frame_count > transport.MAX_RECORDED_COMMANDS) return error.LogFull;
-    if (frame_count == 0) {
-        return .{ .state_hash = ms.stateHash64() };
-    }
+    if (wire_bytes.len == 0) return .{ .state_hash = ms.stateHash64() };
     var staged = initStagedMobileState(ms);
-    var summary: ReplaySummary = .{};
-    var offset: usize = 0;
-    while (offset < wire_bytes.len) : (offset += @sizeOf(protocol.Command)) {
-        const frame: *const [128]u8 = @ptrCast(wire_bytes[offset..][0..128]);
-        const cmd = protocol.Command.fromBytes(frame) catch return error.InvalidCommand;
-        const ev = MobileTraceEvent.fromCommand(&cmd) orelse return error.InvalidCommand;
-        if (ev == .invoke) continue;
-        if (!applyEventToMobileState(&staged, ev)) return error.InvalidCommand;
-        summary.commands_applied += 1;
-        if (ev == .tick) summary.frames_ticked += 1;
-    }
+    var summary = try stageWireBytes(&staged, wire_bytes, .state_only);
     ms.* = staged;
     summary.state_hash = ms.stateHash64();
     return summary;
@@ -966,6 +976,49 @@ test "mobile_trace: pinch/pan surface_id, hidden keyboard inset, 0-finger cancel
     };
     bad_touch_cmd.finalize();
     try std.testing.expectEqual(@as(?MobileTraceEvent, null), MobileTraceEvent.fromCommand(&bad_touch_cmd));
+}
+
+test "mobile_trace: raw queue overflow is atomic and host preflight respects UTF-8 boundaries" {
+    var chunk = MobileTraceEvent{ .ime_commit = .{ .len = MAX_TRACE_TEXT_BYTES, .bytes = @splat('x') } };
+    @memcpy(chunk.ime_commit.bytes[0..3], "日");
+    const pair = MobileTraceEvent{ .ime_commit = .{ .len = 2, .bytes = @splat('a') } };
+    const tail = MobileTraceEvent{ .ime_commit = .{ .len = 1, .bytes = @splat('b') } };
+    var frames: [12][128]u8 = undefined;
+    for (frames[0..10], 1..) |*frame, seq| frame.* = (try chunk.toCommand(@intCast(seq))).toBytes();
+    frames[10] = (try pair.toCommand(11)).toBytes();
+    frames[11] = (try tail.toCommand(12)).toBytes();
+    const wire = std.mem.asBytes(&frames);
+
+    var ms = mobile.MobileState.init(390, 844, 3.0).?;
+    const full = wire[0 .. 11 * 128];
+    try std.testing.expectEqual(11, try validateWireBytes(&ms, full));
+    _ = try replayBytesIntoMobileState(&ms, full);
+    try std.testing.expectEqual(mobile.max_ime_bytes, ms.ime_committed_len);
+    try std.testing.expect(ms.setImePreedit("x", 1));
+    const before = ms.stateHash64();
+    try std.testing.expectError(error.InvalidCommand, validateWireBytes(&ms, wire));
+    try std.testing.expectError(error.InvalidCommand, replayBytesIntoMobileState(&ms, wire));
+    try std.testing.expectEqual(before, ms.stateHash64());
+
+    // The first code point cannot fit the one-byte eviction budget, so the host drains all.
+    var staged = initStagedMobileState(&ms);
+    _ = try stageWireBytes(&staged, wire, .host_queue);
+    try std.testing.expectEqualStrings("b", staged.imeCommittedSlice());
+    try std.testing.expectEqual(frames.len + 1, staged.event_count);
+    staged = initStagedMobileState(&ms);
+    _ = try stageWireBytes(&staged, wire, .host_callback);
+    try std.testing.expectEqual(0, staged.ime_committed_len);
+    try std.testing.expectEqual(2 * frames.len, staged.event_count);
+
+    // With one byte free, a three-byte commit evicts the complete leading character.
+    frames[10] = (try tail.toCommand(11)).toBytes();
+    chunk.ime_commit.len = 3;
+    frames[11] = (try chunk.toCommand(12)).toBytes();
+    staged = initStagedMobileState(&ms);
+    _ = try stageWireBytes(&staged, wire, .host_queue);
+    try std.testing.expectEqual(511, staged.ime_committed_len);
+    try std.testing.expectEqualStrings("xxx", staged.imeCommittedSlice()[0..3]);
+    try std.testing.expectEqualStrings("b日", staged.imeCommittedSlice()[507..]);
 }
 
 test "mobile_trace: 0-frame replay preserves existing state and rejects oversized buffers" {

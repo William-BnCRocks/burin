@@ -1062,7 +1062,8 @@ int burin_ios_session_replay_command_log(
     if (!s || !s->initialized || !s->mobile || !wire_bytes) return -1;
 
     uint32_t frame_count = 0U;
-    int32_t vrc = burin_mobile_trace_validate_bytes(s->mobile, wire_bytes, wire_len, &frame_count);
+    int32_t vrc = burin_mobile_trace_validate_host_bytes(
+        s->mobile, wire_bytes, wire_len, s->cb.on_ime_commit != NULL, &frame_count);
     if (vrc != 0) return (int)vrc;
 
     if (frame_count == 0U) {
@@ -1192,10 +1193,7 @@ int burin_ios_session_replay_command_log(
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_IME_COMMIT:
-                (void)burin_mobile_commit_ime(s->mobile, ev.ime_bytes, ev.ime_len);
-                if (s->cb.on_ime_commit) {
-                    s->cb.on_ime_commit(s->cfg.user_data, ev.ime_bytes, ev.ime_len);
-                }
+                burin_ios_session_set_ime_commit(s, ev.ime_bytes, ev.ime_len);
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_LIFECYCLE:
