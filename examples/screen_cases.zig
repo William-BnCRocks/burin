@@ -6,7 +6,7 @@ const fixed = @import("fixed_toolbar.zig");
 
 const Surface = burin.a11y.ActionSurface;
 
-// Only this application chooses to trade the heading for usable keyboard space.
+// Only this application chooses to reduce panel spacing to keep controls above the keyboard.
 pub fn render(input: composer.Inputs, scratch: *composer.Scratch, live: *Surface, atlas: ?*burin.atlas.GlyphAtlas) !composer.Result {
     return composer.render(input, scratch, live, atlas) catch |err| {
         if (err != error.NoLayoutSpace or input.policy != .prefer_inline or input.viewport.keyboard_inset == 0) return err;
@@ -68,8 +68,8 @@ pub fn checkExtra(alloc: std.mem.Allocator, only: ?usize, failed: *?usize) !void
         surface.initInPlace(1);
         const frame = try render(input, scratch, &surface, null);
         try burin.screen_test.verify(vp, frame.instances, frame.clear_color, &surface);
-        if (surface.count != 3 or surface.focused_action_id != 202 or
-            !std.mem.eql(u8, surface.items[2].labelSlice(), input.send_label.?)) return error.UnexpectedControls;
+        if (surface.count != 3 or surface.focused_action_id != 202 or surface.items[2].action_id != 203) return error.UnexpectedControls;
+        try sweep.checkSend(frame, &surface.items[2], input.send_label.?);
         if (frame.variant == .compact) recoveries += 1;
     }
     if (only == null) std.debug.print("[screens] {d} additional cases, {d} compact recoveries\n", .{ extra_cases, recoveries });
@@ -78,8 +78,8 @@ pub fn checkExtra(alloc: std.mem.Allocator, only: ?usize, failed: *?usize) !void
 pub fn run(alloc: std.mem.Allocator, failed: *?usize) ![8]sweep.Boundary {
     const boundaries = try sweep.run(alloc, failed);
     try checkExtra(alloc, null, failed);
-    try fixed.sweepWidths();
-    std.debug.print("[screens] fixed toolbar, 1242 viewports\n", .{});
+    const count = try fixed.sweepWidths();
+    std.debug.print("[screens] fixed toolbar, {d} viewports\n", .{count});
     return boundaries;
 }
 

@@ -14,15 +14,16 @@ fn contains(outer: Rect, inner: Rect) bool {
         inner[0] + inner[2] <= outer[0] + outer[2] and inner[1] + inner[3] <= outer[1] + outer[3];
 }
 
-fn paintedBounds(inst: *const instance.Instance) Rect {
+fn paintedBounds(inst: *const instance.Instance, scale: f32) Rect {
     const r = inst.rect;
-    const half = inst.border_width / 2;
+    // Segment rasterization always covers at least one physical pixel.
+    const half = @max(0.5 / scale, inst.border_width / 2);
     const box: Rect = switch (@as(instance.Kind, @fromBackingInt(inst.kind))) {
         .arc => blk: {
             const radius = r[2] + r[3] / 2;
             break :blk .{ r[0] - radius, r[1] - radius, 2 * radius, 2 * radius };
         },
-        .segment => .{ @min(r[0], r[2]) - half, @min(r[1], r[3]) - half, @abs(r[2] - r[0]) + inst.border_width, @abs(r[3] - r[1]) + inst.border_width },
+        .segment => .{ @min(r[0], r[2]) - half, @min(r[1], r[3]) - half, @abs(r[2] - r[0]) + half * 2, @abs(r[3] - r[1]) + half * 2 },
         .shard => blk: {
             const x = @min(r[0], r[2], inst.radii[0]);
             const y = @min(r[1], r[3], inst.radii[1]);
@@ -33,7 +34,13 @@ fn paintedBounds(inst: *const instance.Instance) Rect {
     return if (inst.clipEnabled()) kit.intersectRects(box, inst.clip_rect) else box;
 }
 
-fn checkTarget(instances: []const instance.Instance, item: *const a11y.ActionItem, clear_color: [4]f32) !void {
+fn hasInk(inst: *const instance.Instance, bg: [4]f32) bool {
+    if (inst.fill_rgba[3] > 0.05 and !std.mem.eql(f32, inst.fill_rgba[0..3], bg[0..3])) return true;
+    return (inst.border_width > 0 or inst.gradientEnabled()) and inst.border_rgba[3] > 0.05 and
+        !std.mem.eql(f32, inst.border_rgba[0..3], bg[0..3]);
+}
+
+fn checkTarget(scale: f32, instances: []const instance.Instance, item: *const a11y.ActionItem, clear_color: [4]f32) !void {
     const p = item.centerLogical();
     const hit = hit_test.hitTestInstances(instances, p[0], p[1]) orelse return error.MissingHit;
     if (hit.node_id != item.action_id) return error.WrongHit;
@@ -44,21 +51,21 @@ fn checkTarget(instances: []const instance.Instance, item: *const a11y.ActionIte
         if (inst.node_id != item.action_id or !std.meta.eql(inst.rect, item.rect)) continue;
         if (inst.clipEnabled() and !contains(inst.clip_rect, item.rect)) continue;
         if (hit_test.hitTest(instances[i..][0..1], p[0], p[1]) == null) continue;
-        if (inst.border_width > 0 and inst.border_rgba[3] > 0.05) return;
         const bg = verifier.sampleCompositedBg(instances, i, clear_color, p[0], p[1]);
-        if (inst.fill_rgba[3] > 0.05 and (inst.kind != @backingInt(instance.Kind.rect) or
-            !std.mem.eql(f32, inst.fill_rgba[0..3], bg[0..3]))) return;
-        for (instances[i + 1 ..]) |*child| {
-            if (child.fill_rgba[3] <= 0.05) continue;
-            const r = paintedBounds(child);
-            if (r[2] > 0 and r[3] > 0 and contains(item.rect, r)) return;
+        if (hasInk(inst, bg)) return;
+        for (instances[i + 1 ..], i + 1..) |*child, j| {
+            const r = paintedBounds(child, scale);
+            if (r[2] <= 0 or r[3] <= 0 or !contains(item.rect, r)) continue;
+            const under = verifier.sampleCompositedBg(instances, j, clear_color, r[0] + r[2] / 2, r[1] + r[3] / 2);
+            if (hasInk(child, under)) return;
         }
         return error.InvisibleControl;
     }
     return error.HitBoundsMismatch;
 }
 
-/// Verify an interactive frame in logical coordinates, including both panes of a folded display.
+/// Check geometry, labels and center hits for a published interactive frame.
+/// This structural check cannot establish pixel visibility. Compare rendered frames for that.
 pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance, clear_color: [4]f32, actions: *const a11y.ActionSurface) !void {
     const panes: [2]Rect = try vp.foldPanes() orelse @splat(vp.clampedRect());
     if (actions.count == 0 or actions.count > actions.items.len or actions.truncated or actions.dropped_count != 0)
@@ -69,7 +76,7 @@ pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance
     const screen: Rect = .{ 0, 0, vp.width_dp, vp.height_dp };
     for (instances) |*inst| {
         if (!inst.isValid() or cpu.tryScaleInstanceForFb(inst, vp.scale_factor) == null) return error.InvalidInstance;
-        const r = paintedBounds(inst);
+        const r = paintedBounds(inst, vp.scale_factor);
         if (r[2] <= 0 or r[3] <= 0) continue;
         if (!contains(screen, r)) return error.OutOfBounds;
         if (inst.node_id == 0 and inst.kind == @backingInt(instance.Kind.rect) and std.meta.eql(r, screen)) continue;
@@ -90,7 +97,7 @@ pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance
         active = true;
         const p = item.centerLogical();
         if (item.capabilities_mask == 0 or !actions.isTopmostAtPoint(i, p[0], p[1])) return error.UnreachableControl;
-        try checkTarget(instances, item, clear_color);
+        try checkTarget(vp.scale_factor, instances, item, clear_color);
     }
     if (!active) return error.NoEnabledActions;
 }
@@ -257,4 +264,32 @@ test "comparison validates sizes, scale and output separation before writing" {
     fb = .{ .width = std.math.maxInt(u32), .height = 1, .pixels = bytes[0..4] };
     try testing.expectError(error.InvalidDimensions, compare(&fb, fb.pixels, &actions, &out));
     try testing.expectEqual([4]u8{ 42, 42, 42, 42 }, out);
+}
+
+test "a matching border or child cannot make a hidden button visible, a gradient can" {
+    const black = [4]f32{ 0, 0, 0, 1 };
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1);
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = black, .border_rgba = black, .border_width = 2 },
+        .{ .rect = .{ 13, 14, 8, 8 }, .fill_rgba = black },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[0].rect)});
+    try testing.expectError(error.InvisibleControl, verify(vp, scene[0..1], black, &live));
+    scene[0].border_width = 0;
+    try testing.expectError(error.InvisibleControl, verify(vp, &scene, black, &live));
+    scene[0].flags = instance.Instance.FLAG_GRADIENT;
+    scene[0].border_rgba = @splat(1);
+    try verify(vp, scene[0..1], black, &live);
+}
+
+test "a hairline across a book hinge is still visible" {
+    var live = a11y.ActionSurface.init(1);
+    const scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 5, 10, 30, 50 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.segment), .rect = .{ 12, 85, 88, 85 }, .fill_rgba = @splat(1) },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[0].rect)});
+    const vp: viewport.ViewportMetrics = .{ .width_dp = 100, .height_dp = 100, .fold_posture = .book, .hinge_rect = .{ 45, 0, 10, 100 } };
+    try testing.expectError(error.UnsafeContent, verify(vp, &scene, .{ 0, 0, 0, 1 }, &live));
 }

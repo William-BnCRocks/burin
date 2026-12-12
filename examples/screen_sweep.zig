@@ -40,8 +40,7 @@ fn contains(outer: Rect, r: Rect) bool {
         r[0] + r[2] <= outer[0] + outer[2] and r[1] + r[3] <= outer[1] + outer[3];
 }
 
-fn checkSend(frame: composer.Result, send: *const Item, long_label: bool) !void {
-    const label: []const u8 = if (long_label) "Send now" else "Send";
+pub fn checkSend(frame: composer.Result, send: *const Item, label: []const u8) !void {
     if (!std.mem.eql(u8, send.labelSlice(), label)) return error.WrongActionLabel;
     var i: usize = 0;
     for (frame.instances) |*glyph| {
@@ -150,7 +149,7 @@ fn checkCase(input: composer.Inputs, state: *State, pinned: ?*State) !struct { v
         const target = &frame.instances[hit.instance_index];
         if (!std.meta.eql(r, hit.rect) or (target.clipEnabled() and !contains(target.clip_rect, r)))
             return error.TargetMismatch;
-        if (item.action_id == 203) try checkSend(frame, item, input.long_label);
+        if (item.action_id == 203) try checkSend(frame, item, if (input.long_label) "Send now" else "Send");
 
         hash.update(std.mem.asBytes(&item.action_id));
         hash.update(std.mem.asBytes(&item.capabilities_mask));

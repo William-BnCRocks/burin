@@ -135,7 +135,7 @@ The [composer](examples/responsive_composer.zig) defaults to `prefer_inline`. It
 
 The [width sweep](examples/screen_sweep.zig) compares each choice with the first valid pinned layout, replays it, and finds both sides of each transition. Cases 0–4967 cover widths 280–900 dp at height 760. Cases 4968–6263 vary height, keyboard, display scale, text size and label. The gallery also renders phones, folds, split windows, desktops and 4K. Five small [reference PNGs](examples/screens) are checked pixel by pixel even without export. To review a deliberate change, export its single `--profile`, compare the images and replace only the corresponding reference with `screen-0.png` after review.
 
-For an existing UI, pass viewport profiles to `burin.ui_explorer.WidthSweep.init`. Call `burin.screen_test.verify` with the viewport, draw list, background and published actions. Use `burin.screen_test.compare` for a rendered RGBA8 framebuffer and a same-size reference. Both checks accept caller-owned buffers. The [fixed toolbar](examples/fixed_toolbar.zig) tests unchanged geometry across 1,242 viewports without any responsive policy.
+For an existing UI, pass viewport profiles to `burin.ui_explorer.WidthSweep.init`. Call `burin.screen_test.verify` with the viewport, draw list, background and published actions. Use `burin.screen_test.compare` for a rendered RGBA8 framebuffer and a same-size reference. Both checks accept caller-owned buffers. The [fixed toolbar](examples/fixed_toolbar.zig) tests unchanged geometry across 1,162 viewports without any responsive policy.
 
 ## CLI Commands
 
