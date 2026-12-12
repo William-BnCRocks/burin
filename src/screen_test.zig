@@ -89,8 +89,9 @@ const Pixels = struct {
 fn samples(raw: *const instance.Instance, scale: f32, cover: bool) ?Pixels {
     const inst = cpu.tryScaleInstanceForFb(raw, scale) orelse return null;
     const image = inst.kind == @backingInt(instance.Kind.image);
-    // drawImage skips the entire quad, including its border, for empty UVs.
-    if (image and (inst.radii[2] <= inst.radii[0] or inst.radii[3] <= inst.radii[1])) return null;
+    // drawImage and drawGlyph both skip quads without a positive UV area.
+    if ((image or inst.kind == @backingInt(instance.Kind.glyph)) and
+        (inst.radii[2] <= inst.radii[0] or inst.radii[3] <= inst.radii[1])) return null;
     const r = shapeBounds(&inst, 1);
     var inset: f32 = 0;
     if (cover) {
@@ -487,7 +488,7 @@ test "only the background can span insets and off-center labels must survive ove
     var scene = [_]instance.Instance{
         .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = black },
         .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
-        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = black },
         .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = .{ 0, 0, 0, 0.5 } },
     };
     live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[1].rect)});
@@ -532,10 +533,10 @@ test "a modal may cover body text but its enabled action label must survive clip
     const black = [4]f32{ 0, 0, 0, 1 };
     var live = a11y.ActionSurface.init(1);
     var scene = [_]instance.Instance{
-        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = @splat(1) },
         .{ .rect = .{ 5, 5, 90, 90 }, .fill_rgba = black },
         .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
-        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = black },
         .{ .rect = .{ 15, 20, 10, 12 }, .fill_rgba = .{ 1, 1, 1, 0.98 } },
         undefined,
     };
@@ -607,7 +608,7 @@ test "enabled labels reject empty clips and opaque image covers but allow visibl
     var live = a11y.ActionSurface.init(1);
     var scene = [_]instance.Instance{
         .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
-        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black, .flags = instance.Instance.FLAG_CLIP_ENABLED, .clip_rect = .{ 25, 20, 10, 12 } },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = black, .flags = instance.Instance.FLAG_CLIP_ENABLED, .clip_rect = .{ 25, 20, 10, 12 } },
         .{ .kind = @backingInt(instance.Kind.image), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 60, 80, 70, 92 }, .fill_rgba = @splat(1) },
     };
     live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
@@ -657,7 +658,7 @@ test "fractional clips agree with CPU samples on either inclusive edge" {
     var live = a11y.ActionSurface.init(1);
     var scene = [_]instance.Instance{
         .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
-        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = black },
         .{ .rect = .{ 10, 15, 20, 20 }, .fill_rgba = @splat(1), .flags = instance.Instance.FLAG_CLIP_ENABLED, .clip_rect = .{ 12, 15, 8.333333, 20 } },
         undefined,
     };
@@ -687,7 +688,7 @@ test "deep translucent stacks and untinted backdrop replacement over a label" {
     var live = a11y.ActionSurface.init(1);
     var scene: [68]instance.Instance = undefined;
     scene[0] = .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) };
-    scene[1] = .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black };
+    scene[1] = .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = black };
     live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
     @memset(scene[2..], .{ .rect = scene[1].rect, .fill_rgba = .{ 1, 1, 1, 0.058 } });
     try verify(vp, scene[0..67], black, &live);
@@ -722,7 +723,7 @@ test "empty and reversed image UVs neither cover labels nor provide control ink"
     var live = a11y.ActionSurface.init(1);
     var scene = [_]instance.Instance{
         .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
-        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = black },
         .{ .kind = @backingInt(instance.Kind.image), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = @splat(1) },
     };
     live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
@@ -747,7 +748,7 @@ test "antialiased edges leave label ink visible while aligned fills cover it" {
     var live = a11y.ActionSurface.init(1);
     var scene = [_]instance.Instance{
         .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
-        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .radii = .{ 0, 0, 10, 12 }, .fill_rgba = black },
         undefined,
     };
     live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
@@ -769,5 +770,45 @@ test "antialiased edges leave label ink visible while aligned fills cover it" {
         cpu.rasterizeWithAtlas(&fb, scene[2..], black, null, &scratch);
         try testing.expectEqual(255, data[(25 * 32 + 15) * 4]);
         try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+    }
+}
+
+test "empty or reversed glyph UVs cannot provide control ink or a visible label" {
+    const atlas = try testing.allocator.create(@import("atlas.zig").GlyphAtlas);
+    defer testing.allocator.destroy(atlas);
+    atlas.initInPlace();
+    const black = [4]f32{ 0, 0, 0, 1 };
+    const vp = try viewport.ViewportMetrics.desktop(64, 48, 1);
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 4, 4, 56, 40 } },
+        undefined,
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
+    var count: u32 = 0;
+    try atlas.emitText(scene[1..], &count, "A", 16, 12, 16, @splat(1), null);
+    try testing.expectEqual(1, count);
+    const uv = scene[1].radii;
+    var pixels: [64 * 48 * 4]u8 = undefined;
+    var fb = cpu.Framebuffer.init(64, 48, &pixels);
+    fb.clear(black);
+    const blank = pixels;
+    cpu.rasterizeWithAtlas(&fb, scene[1..], black, atlas, null);
+    try testing.expect(!std.mem.eql(u8, &blank, &pixels));
+
+    // Check both a glyph-only control and a button with its own visible fill.
+    for ([_][4]f32{ @splat(0), .{ 0, 0, 0.5, 1 } }) |fill| {
+        scene[0].fill_rgba = fill;
+        scene[1].radii = uv;
+        try verify(vp, &scene, black, &live);
+        for (0..2) |axis| {
+            for ([_]f32{ 0, -1 }) |span| {
+                scene[1].radii = uv;
+                scene[1].radii[axis + 2] = uv[axis] + span;
+                cpu.rasterizeWithAtlas(&fb, scene[1..], black, atlas, null);
+                try testing.expectEqualSlices(u8, &blank, &pixels);
+                try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+            }
+        }
     }
 }
