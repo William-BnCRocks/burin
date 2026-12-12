@@ -256,6 +256,7 @@ test {
     _ = discover;
     _ = layers;
     _ = bench;
+    _ = @import("directed.zig");
 }
 test "contact sheet includes all choices, no script, and six measured bars" {
     const memory = try std.testing.allocator.alloc(u8, 2 * 1024 * 1024);

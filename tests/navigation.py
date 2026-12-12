@@ -87,6 +87,9 @@ def exercise_edges(browser):
     page.evaluate("window.scrollTo(0, 120)")
     page.keyboard.press("Enter")
     expect(page).to_have_title("Sent")
+    length = page.evaluate("history.length")
+    page.get_by_role("link", name="Sent", exact=True).click()
+    assert page.evaluate("history.length") == length
     page.go_back()
     expect(page).to_have_title("Inbox")
     page.wait_for_function("scrollY === 120")
@@ -115,6 +118,32 @@ def exercise_edges(browser):
     pending[0].fulfill(status=503, body="Unavailable")
     expect(page.get_by_role("alert")).to_contain_text("Could not confirm")
     expect(page).to_have_url(origin + "/")
+    expect(draft).to_have_value("keep this draft")
+    page.unroute("**/messages")
+
+    # A stalled write only locks its own form. A round trip must invalidate
+    # a late redirect even if the URL happens to match the original again.
+    page.clock.install()
+    pending.clear()
+    page.route("**/messages", lambda route: pending.append(route))
+    submit = page.locator('[value="draft"]')
+    with page.expect_request("**/messages"):
+        submit.click()
+    submit.click()
+    page.get_by_role("link", name="Sent", exact=True).click()
+    expect(page).to_have_title("Sent")
+    page.get_by_role("link", name="Inbox", exact=True).click()
+    expect(page).to_have_title("Inbox")
+    assert len(pending) == 1
+    pending.pop().fulfill(status=303, headers={"Location": "/sent.html?stale=1"})
+    form = page.locator("aside form[method=post]")
+    expect(form).not_to_have_attribute("aria-busy", "true")
+    expect(page).to_have_url(origin + "/")
+    with page.expect_request("**/messages"):
+        submit.click()
+    page.clock.fast_forward(16000)
+    expect(page.get_by_role("alert")).to_contain_text("Could not confirm")
+    expect(form).not_to_have_attribute("aria-busy", "true")
     expect(draft).to_have_value("keep this draft")
     page.unroute("**/messages")
 

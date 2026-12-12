@@ -26,7 +26,8 @@
     }
 
     let displayed = location.href;
-    let posting = false;
+    let generation = 0;
+    const posting = new WeakSet();
     const notice = document.createElement("p");
     notice.setAttribute("role", "alert");
     function save() {
@@ -35,9 +36,11 @@
 
     function visit(url, back = false) {
         try {
+            if (!back && url.href === location.href) return true;
             if (!back) save();
             if (!render(url)) return false;
             if (!back) history.pushState(null, "", url);
+            generation++;
             displayed = location.href;
             main.tabIndex = -1;
             main.focus({ preventScroll: true });
@@ -57,6 +60,7 @@
     addEventListener("popstate", () => {
         const url = new URL(location.href);
         if (displayed.split("#")[0] === url.href.split("#")[0]) {
+            generation++;
             displayed = url.href;
             return;
         }
@@ -70,7 +74,7 @@
         if (!(link instanceof HTMLAnchorElement) ||
             link.matches("[download],[target],[ping],[data-burin-reload]")) return;
         const url = new URL(link.href);
-        if (local(url) && (posting || visit(url))) event.preventDefault();
+        if (local(url) && visit(url)) event.preventDefault();
     });
 
     // Unsupported forms keep the browser's native validation and submission.
@@ -84,7 +88,7 @@
             !["get", "post"].includes(form.method)) return;
         const url = new URL(form.getAttribute("action") || location.href, document.baseURI);
         if (!local(url)) return;
-        if (posting) return event.preventDefault();
+        if (posting.has(form)) return event.preventDefault();
         const data = new FormData(form, button ?? undefined);
         if (button?.name && !data.has(button.name)) return;
         const params = new URLSearchParams();
@@ -100,20 +104,26 @@
         }
         event.preventDefault();
         notice.remove();
-        posting = true;
-        const start = location.href;
+        posting.add(form);
+        form.setAttribute("aria-busy", "true");
+        const start = generation;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
         try {
-            const response = await fetch(url, { method: "POST", body: params, mode: "same-origin" });
+            const response = await fetch(url, { method: "POST", body: params, mode: "same-origin", signal: controller.signal });
             if (!response.redirected || !response.ok) throw Error();
-            if (location.href !== start) return;
+            if (generation !== start) return;
             const next = new URL(response.url);
             if (!local(next) || !visit(next)) location.assign(next);
         } catch {
             // A network error cannot tell us whether the server applied a write.
             notice.textContent = "Could not confirm submission. Check before retrying.";
-            form.after(notice);
+            if (form.isConnected) form.after(notice);
+            else main.after(notice);
         } finally {
-            posting = false;
+            clearTimeout(timeout);
+            posting.delete(form);
+            form.removeAttribute("aria-busy");
         }
     });
     main.setAttribute("data-burin-ready", "");
