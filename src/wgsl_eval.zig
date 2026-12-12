@@ -1240,6 +1240,15 @@ pub const WgslProgram = struct {
         for (instances, 0..) |inst_rec, iid_usize| {
             // GPU-only Bezier glyph outlines rely on band/curve storage buffers not present in CPU parity.
             if (inst_rec.kind == @backingInt(instance.Kind.bezier_glyph)) return error.InvalidCall;
+            // Match drawImage before shading. Even finite endpoints can
+            // overflow on subtraction. A transparent sample alone would
+            // still allow the invalid image's border to be drawn.
+            if (inst_rec.kind == @backingInt(instance.Kind.image)) {
+                const uv = inst_rec.radii;
+                const uw = uv[2] - uv[0];
+                const vh = uv[3] - uv[1];
+                if (uw <= 0 or vh <= 0 or !std.math.isFinite(uw) or !std.math.isFinite(vh)) continue;
+            }
             const iid: u32 = @intCast(iid_usize);
             var min_x: f32 = fb_w_f;
             var min_y: f32 = fb_h_f;

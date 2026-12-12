@@ -215,6 +215,17 @@ test "emitted native WGSL matches CPU oracle pixel-for-pixel across shadows, gra
             .shadow_blur = 3.0,
             .kind = @backingInt(instance.Kind.segment),
         },
+        // A finite pair of endpoints can overflow when subtracted. The
+        // entire image, including its border, must be skipped without
+        // aborting the valid image that follows it.
+        .{
+            .rect = .{ 74, 4, 16, 16 },
+            .radii = .{ -std.math.floatMax(f32), 0, std.math.floatMax(f32), 1 },
+            .fill_rgba = .{ 1.0, 1.0, 1.0, 1.0 },
+            .border_rgba = .{ 1.0, 0.0, 0.0, 1.0 },
+            .border_width = 2.0,
+            .kind = @backingInt(instance.Kind.image),
+        },
         // 5. Rounded RGBA8 image with border.
         .{
             .rect = .{ 74, 38, 16, 16 },

@@ -172,7 +172,10 @@ pub const ImageAtlas = struct {
         }
     };
 
-    const LinearRow = struct {
+    /// Borrows two rows of ImageAtlas.pixels without copying them. Keep
+    /// the atlas alive at the same address and its pixels unchanged until
+    /// the last sample. Reacquire the row after a reset or upload.
+    pub const LinearRow = struct {
         const Row = [IMG_ATLAS_W * 4]u8;
         const Rgba = @Vector(4, f32);
 
@@ -196,6 +199,7 @@ pub const ImageAtlas = struct {
     };
 
     /// Prepare the vertical taps once per scanline. Both coordinates are in atlas texels.
+    /// The returned LinearRow borrows this atlas for the duration of sampling.
     pub fn linearRow(self: *const ImageAtlas, v: f32) LinearRow {
         const y = LinearAxis.init(v, IMG_ATLAS_H);
         const stride = IMG_ATLAS_W * 4;
