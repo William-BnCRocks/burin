@@ -60,7 +60,7 @@ $env:RESULTS = "zig-out/headed"
 node tests/web_workloads/run.mjs
 ```
 
-On December 12, 2026, one run per mode on Geryon (Chrome 159.0.8154.58,
+On December 12, 2026, one run per mode on a Windows desktop (Chrome 159.0.8154.58,
 ANGLE D3D11, Radeon RX 7600 XT, 120 samples per case) yielded these rates.
 The Wasm SHA-256 was `6e7ce92492b391dce9e45e5c6a56b0dceb6c04dc4f286c306694e6573aa2bfc8`.
 
