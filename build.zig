@@ -492,6 +492,22 @@ pub fn build(b: *std.Build) void {
     );
     html_preview_step.dependOn(&install_html_preview.step);
 
+    const studies = b.addExecutable(.{
+        .name = "burin-site-studies",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/study_pages.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const generate_studies = b.addRunArtifact(studies);
+    const study_step = b.step("site-studies", "Generate script-free HTML site studies in zig-out/web/studies");
+    for ([_][]const u8{ "earth.html", "stripe.html", "grid.html" }) |name| {
+        const page = generate_studies.addOutputFileArg(name);
+        const install_page = b.addInstallFileWithDir(page, .{ .custom = "web/studies" }, name);
+        study_step.dependOn(&install_page.step);
+    }
+
     const run_step = b.step("run", "Run the headless Burin demo");
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
