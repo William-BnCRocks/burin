@@ -12,6 +12,7 @@ const protocol = @import("protocol.zig");
 const transport = @import("transport.zig");
 const instance = @import("instance.zig");
 const ui_verifier = @import("ui_verifier.zig");
+const viewport = @import("viewport.zig");
 
 /// Declarative behavioral contract verified by `tests/sinebar_contracts.zig`.
 pub const sinebar_contract = .{
@@ -23,6 +24,46 @@ pub const sinebar_contract = .{
 pub const MAX_TRACE_STEPS: usize = 256;
 pub const MAX_SHRUNK_STEPS: usize = 64;
 pub const MAX_PROFILES: usize = 256;
+
+/// Borrow up to MAX_PROFILES valid viewports in caller order, varying only
+/// width_dp by 1 dp from first through last (inclusive).
+/// `while (try sweep.next()) |case| try app.verify(case.viewport);`
+pub const WidthSweep = struct {
+    profiles: []const viewport.ViewportMetrics,
+    first: u32,
+    last: u32,
+    width: u32,
+    profile_index: usize = 0,
+
+    pub const Case = struct {
+        profile_index: usize,
+        viewport: viewport.ViewportMetrics,
+    };
+
+    pub fn init(first: u32, last: u32, profiles: []const viewport.ViewportMetrics) !WidthSweep {
+        if (first == 0 or first > last or last > viewport.max_dimension) return error.InvalidWidthRange;
+        if (profiles.len == 0 or profiles.len > MAX_PROFILES) return error.InvalidProfileCount;
+        return .{ .profiles = profiles, .first = first, .last = last, .width = first };
+    }
+
+    /// On validation error, profile_index and width stay on the failing case.
+    pub fn next(self: *WidthSweep) viewport.ViewportMetrics.Error!?Case {
+        if (self.profile_index == self.profiles.len) return null;
+        var vp = self.profiles[self.profile_index];
+        if (self.width == self.first) try vp.validate();
+        vp.width_dp = @floatFromInt(self.width);
+        try vp.validate();
+
+        const result: Case = .{ .profile_index = self.profile_index, .viewport = vp };
+        if (self.width == self.last) {
+            self.profile_index += 1;
+            self.width = self.first;
+        } else {
+            self.width += 1;
+        }
+        return result;
+    }
+};
 
 pub const KBD_EVENT_TAG: u32 = mobile_trace.KBD_EVENT_TAG;
 pub const LIFECYCLE_EVENT_TAG: u32 = mobile_trace.LIFECYCLE_EVENT_TAG;
@@ -1428,4 +1469,79 @@ test "ui_explorer: harvested iPhone SE keyboard spring fixture catches injected 
     const rep = try replayRealityFixture(TestMobileApp, &app, .iphone_se_keyboard_spring, .{});
     try std.testing.expect(!rep.ok());
     try std.testing.expect(rep.keyboard_occlusion_violations > 0);
+}
+
+test "WidthSweep reproduces the first hinge collision in a fixed toolbar" {
+    const Toolbar = struct {
+        fn verify(vp: viewport.ViewportMetrics) !void {
+            const button = a11y.ActionItem.init(1, "Save", true, .{ (vp.width_dp - 44) / 2, 24, 44, 44 });
+            const overlap = kit.intersectRects(button.rect, vp.hinge_rect);
+            if (overlap[2] > 0 and overlap[3] > 0) return error.ButtonOnHinge;
+        }
+    };
+    const flat = try viewport.ViewportMetrics.desktop(360, 640, 2);
+    var book = flat;
+    book.fold_posture = .book;
+    book.hinge_rect = .{ 184, 0, 12, 640 };
+    book.keyboard_inset = 200;
+    book.font_scale = 1.5;
+    book.safe_area.top = 20.5;
+    const profiles = [_]viewport.ViewportMetrics{ flat, book };
+
+    for (0..2) |_| {
+        var sweep = try WidthSweep.init(320, 328, &profiles);
+        var checked: usize = 0;
+        while (try sweep.next()) |case| {
+            try std.testing.expectEqual(checked / 9, case.profile_index);
+            var expected = profiles[case.profile_index];
+            expected.width_dp = @floatFromInt(320 + checked % 9);
+            try std.testing.expectEqualDeep(expected, case.viewport);
+            Toolbar.verify(case.viewport) catch |err| {
+                try std.testing.expectEqual(error.ButtonOnHinge, err);
+                try std.testing.expectEqual(1, case.profile_index);
+                try std.testing.expectEqual(325, case.viewport.width_dp);
+                break;
+            };
+            checked += 1;
+        } else return error.MissedCollision;
+        try std.testing.expectEqual(14, checked);
+    }
+}
+
+test "WidthSweep includes both limits and rejects invalid ranges and profiles" {
+    const vp = try viewport.ViewportMetrics.desktop(320, 640, 1);
+    const profiles: [MAX_PROFILES + 1]viewport.ViewportMetrics = @splat(vp);
+    try std.testing.expectError(error.InvalidProfileCount, WidthSweep.init(1, 1, &.{}));
+    try std.testing.expectError(error.InvalidProfileCount, WidthSweep.init(1, 1, &profiles));
+    try std.testing.expectError(error.InvalidWidthRange, WidthSweep.init(0, 1, &.{vp}));
+    try std.testing.expectError(error.InvalidWidthRange, WidthSweep.init(2, 1, &.{vp}));
+    try std.testing.expectError(error.InvalidWidthRange, WidthSweep.init(1, viewport.max_dimension + 1, &.{vp}));
+
+    const max = viewport.max_dimension;
+    var single = try WidthSweep.init(max, max, profiles[0..MAX_PROFILES]);
+    for (0..MAX_PROFILES) |i| {
+        const case = (try single.next()).?;
+        try std.testing.expectEqual(i, case.profile_index);
+        try std.testing.expectEqual(max, case.viewport.width_dp);
+    }
+    try std.testing.expect(try single.next() == null);
+
+    var bad = vp;
+    bad.font_scale = std.math.nan(f32);
+    var invalid = try WidthSweep.init(1, 1, &.{ vp, bad });
+    try std.testing.expectEqual(1, (try invalid.next()).?.viewport.width_dp);
+    try std.testing.expectError(error.InvalidScale, invalid.next());
+    try std.testing.expectEqual(1, invalid.profile_index);
+
+    bad = vp;
+    bad.width_dp = std.math.nan(f32);
+    var original = try WidthSweep.init(320, 320, &.{bad});
+    try std.testing.expectError(error.InvalidViewport, original.next());
+
+    var inset = vp;
+    inset.safe_area.left = 100;
+    var narrow = try WidthSweep.init(100, 320, &.{inset});
+    try std.testing.expectError(error.InvalidInsets, narrow.next());
+    try std.testing.expectEqual(100, narrow.width);
+    try std.testing.expectError(error.InvalidInsets, narrow.next());
 }
