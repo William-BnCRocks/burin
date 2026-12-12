@@ -341,6 +341,9 @@ test "EtchFanout rejects invalid publications atomically and resumes at a new in
     try std.testing.expectEqualSlices(u8, &first, delivery.bytes);
     try std.testing.expectError(error.StaleFrame, channel.publish(&first));
     host.surface.recreate();
+    const expired = channel.stateHash64();
+    try std.testing.expectError(error.ExpiredStream, channel.subscribe(try host.hub.connect()));
+    try std.testing.expectEqual(expired, channel.stateHash64());
     try std.testing.expectError(error.ExpiredStream, channel.readLatest(client, &out));
     try std.testing.expectError(error.ExpiredStream, channel.readPeers(client));
     try std.testing.expectError(error.ExpiredStream, channel.publish(&end));
@@ -353,6 +356,40 @@ test "EtchFanout rejects invalid publications atomically and resumes at a new in
     try channel.publish(&fresh);
     try std.testing.expectEqualSlices(u8, &fresh, (try channel.readLatest(client, &out)).?.bytes);
     channel.assertInvariants();
+}
+
+test "EtchFanout disconnect visits every local channel and preserves matching IDs on other hubs" {
+    const a = try TestHost.create();
+    defer std.testing.allocator.destroy(a);
+    const b = try TestHost.create();
+    defer std.testing.allocator.destroy(b);
+    const extra = try TestHost.create();
+    defer std.testing.allocator.destroy(extra);
+    extra.surface.surface_id = 8;
+    var first = try EtchFanout.init(&a.hub, &a.surface, &a.storage);
+    var second = try EtchFanout.init(&a.hub, &extra.surface, &extra.storage);
+    var remote = try EtchFanout.init(&b.hub, &b.surface, &b.storage);
+    const id = try a.hub.connect();
+    try std.testing.expectEqual(id, try b.hub.connect());
+    const observer = try b.hub.connect();
+    try remote.subscribe(observer);
+    const channels = [_]*EtchFanout{ &first, &remote, &second };
+    for (channels) |channel| {
+        try channel.subscribe(id);
+        try channel.publishPeer(id, "active");
+        const packet = try (TestPacket{ .surface = channel.surface_id }).encode();
+        try channel.publish(&packet);
+    }
+    const before = remote.stateHash64();
+    transport.disconnectWithFanouts(&a.hub, id, &channels);
+    a.hub.next_client_id = id;
+    try std.testing.expectEqual(id, try a.hub.connect());
+    var out: [100]u8 = undefined;
+    try std.testing.expectError(error.NotSubscribed, first.readLatest(id, &out));
+    try std.testing.expectError(error.NotSubscribed, second.readLatest(id, &out));
+    try std.testing.expectEqual(before, remote.stateHash64());
+    try std.testing.expectEqualStrings("active", (try remote.readPeers(observer)).slots[0].value.slice());
+    try std.testing.expect(try remote.readLatest(id, &out) != null);
 }
 
 test "EtchFanout peer snapshots retain only the latest live value per publisher" {
@@ -414,7 +451,17 @@ fn runFanoutModel(seed: u64, trace: []u64) !void {
     for (trace) |*digest| {
         const reader = &readers[random.next() % readers.len];
         const before = channel.stateHash64();
-        switch (random.next() % 12) {
+        switch (random.next() % 13) {
+            12 => {
+                // Replay supplies stream identities instead of using the process-wide allocator.
+                host.surface.frame = .{ .surface_incarnation = channel.incarnation + 1 };
+                try std.testing.expectError(error.ExpiredStream, channel.subscribe(reader.id));
+                try std.testing.expectEqual(before, channel.stateHash64());
+                channel = try EtchFanout.init(&host.hub, &host.surface, &host.storage);
+                for (&readers) |*other| other.* = .{ .id = other.id };
+                sequence = 0;
+                frame = 0;
+            },
             0 => {
                 transport.disconnectWithFanouts(&host.hub, reader.id, &.{&channel});
                 reader.* = .{ .id = try host.hub.connect() };
@@ -435,14 +482,14 @@ fn runFanoutModel(seed: u64, trace: []u64) !void {
             4, 5, 6 => {
                 sequence += 1 + random.next() % 13;
                 frame += 1 + random.next() % 7;
-                latest = try (TestPacket{ .seq = sequence, .frame_id = frame }).encode();
+                latest = try (TestPacket{ .incarnation = channel.incarnation, .seq = sequence, .frame_id = frame }).encode();
                 try channel.publish(&latest);
                 for (&readers) |*other| {
                     if (other.joined) other.unread += 1;
                 }
             },
             7 => {
-                var corrupt = try (TestPacket{ .seq = sequence + 1, .frame_id = frame + 1 }).encode();
+                var corrupt = try (TestPacket{ .incarnation = channel.incarnation, .seq = sequence + 1, .frame_id = frame + 1 }).encode();
                 corrupt[64 + random.next() % 36] ^= 1;
                 try std.testing.expectError(error.ChecksumMismatch, channel.publish(&corrupt));
                 try std.testing.expectEqual(before, channel.stateHash64());
