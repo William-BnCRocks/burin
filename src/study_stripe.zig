@@ -197,7 +197,7 @@ const css =
     \\.stripe .outline{background:white;color:var(--violet);border-color:#bdbaff}
     \\.stripe .bar .pill{min-height:40px;padding-inline:18px}
     \\.stripe .bar .next{min-width:137px}
-    \\.stripe .bar .plain{background:#fff;color:#df4e0d;min-width:84px}
+    \\.stripe .bar .plain{background:#fff;color:#b13d08;min-width:84px}
     \\.stripe .pill:hover{background:#0d2440;color:#fff}
     \\.stripe .outline:hover,.stripe .plain:hover{background:#f1efff;color:#3421c3}
     \\.stripe .compact,.stripe .prose{display:none}
