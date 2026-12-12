@@ -52,11 +52,12 @@ pub fn inputFor(index: usize) !composer.Inputs {
 }
 
 pub fn checkExtra(alloc: std.mem.Allocator, only: ?usize, failed: *?usize) !void {
+    const start = only orelse width_cases;
+    if (start < width_cases or start >= width_cases + extra_cases) return error.InvalidCase;
     const scratch = try alloc.create(composer.Scratch);
     defer alloc.destroy(scratch);
     var surface = Surface.init(1);
     var recoveries: usize = 0;
-    const start = only orelse width_cases;
     const end = if (only != null) start + 1 else width_cases + extra_cases;
     for (start..end) |i| {
         const input = try inputFor(i);
@@ -93,4 +94,10 @@ test "single case replay includes insets and the last keyboard, text and label c
     try std.testing.expectEqual(900, c.viewport.height_dp);
     try std.testing.expectEqualStrings("Envoyer", c.send_label.?);
     try std.testing.expectError(error.InvalidCase, inputFor(width_cases + extra_cases));
+}
+
+test "extra replay rejects width cases and overflow before allocation" {
+    var failed: ?usize = null;
+    for ([_]usize{ 0, width_cases - 1, width_cases + extra_cases, std.math.maxInt(usize) }) |i|
+        try std.testing.expectError(error.InvalidCase, checkExtra(std.testing.failing_allocator, i, &failed));
 }

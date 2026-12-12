@@ -127,6 +127,12 @@ pub fn main(init: std.process.Init) !void {
     var page: [32768]u8 = undefined;
     var gallery = Gallery{ .io = io, .alloc = alloc, .path = options.output, .html = std.Io.Writer.fixed(&page) };
     defer gallery.close();
+    // Preserve any report and completed images even if a later draw fails.
+    // A failed finish (including VisualRegression) must not write twice.
+    var finishing = false;
+    errdefer if (!finishing) gallery.finish() catch |err| {
+        std.debug.print("could not finalize gallery: {s}\n", .{@errorName(err)});
+    };
     const studio = try alloc.create(Studio);
     defer alloc.destroy(studio);
     studio.gallery = &gallery;
@@ -163,6 +169,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("[screens] {d} profiles, {d} references, {d} differences, {d} ms total\n", .{
         gallery.count, gallery.references, gallery.failures, elapsed(started, io),
     });
+    finishing = true;
     try gallery.finish();
 }
 
@@ -185,7 +192,6 @@ const Studio = struct {
         };
         // Some invalid layouts cannot paint. Preserve the original error and replay command.
         self.inspectCase(input, index) catch return;
-        self.gallery.finish() catch return;
     }
 
     fn inspectProfile(self: *Studio, i: usize) !void {

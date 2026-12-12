@@ -49,10 +49,11 @@ pub fn checkSend(frame: composer.Result, send: *const Item, label: []const u8) !
         if (!send.containsPoint(r[0] + r[2] / 2, r[1] + r[3] / 2)) continue;
         if (r[2] <= 0 or r[3] <= 0 or !contains(send.rect, r) or (glyph.clipEnabled() and !contains(glyph.clip_rect, r)))
             return error.ClippedSendLabel;
-        if (i < label.len and label[i] == ' ') i += 1;
+        while (i < label.len and label[i] == ' ') i += 1;
         if (i == label.len or glyph.glyphCodepoint() != label[i]) return error.WrongSendLabel;
         i += 1;
     }
+    while (i < label.len and label[i] == ' ') i += 1;
     if (i != label.len) return error.IncompleteSendLabel;
 }
 
@@ -254,7 +255,12 @@ pub fn run(allocator: std.mem.Allocator, failed: *?usize) ![8]Boundary {
                 if (index >= case_count) return failure(input, error.TooManyCases);
                 if (pass == 0) {
                     const transition = &transitions[case.profile_index * labels.len + label_index];
-                    transition.observe(input, frame.variant) catch |err| return failure(input, err);
+                    transition.observe(input, frame.variant) catch |err| {
+                        // A single replay cannot show a change between widths.
+                        if (case.viewport.width_dp > first)
+                            std.debug.print("transition replay --case {d} then --case {d}\n", .{ index - labels.len, index });
+                        return failure(input, err);
+                    };
                     storage.hashes[index] = frame.hash;
                     digest.update(std.mem.asBytes(&frame.hash));
                     if (frame.variant == .inline_row) inline_count += 1;
@@ -266,11 +272,15 @@ pub fn run(allocator: std.mem.Allocator, failed: *?usize) ![8]Boundary {
     }
     try checkPolicies(&storage.states[0]);
     var boundaries: [8]Boundary = undefined;
-    for (&boundaries, transitions) |*boundary, transition| {
+    for (&boundaries, transitions, 0..) |*boundary, transition, pair| {
         boundary.* = .{
             .last_stacked = transition.last_stacked orelse return error.MissingStackedLayout,
             .first_inline = transition.first_inline orelse return error.MissingInlineLayout,
         };
+        std.debug.print("screen transition stacked {d}dp (--case {d}) to inline {d}dp (--case {d})\n", .{
+            boundary.last_stacked.viewport.width_dp, try indexFor(pair, boundary.last_stacked),
+            boundary.first_inline.viewport.width_dp, try indexFor(pair, boundary.first_inline),
+        });
     }
     std.debug.print("screen sweep cases={d} runs=2 inline={d} fallback={d} digest={x}\n", .{
         case_count, inline_count, case_count - inline_count, digest.final(),
@@ -288,7 +298,10 @@ pub fn inputFor(index: usize) !composer.Inputs {
 }
 
 pub fn indexFor(pair: usize, input: composer.Inputs) !usize {
-    const w: usize = @intFromFloat(input.viewport.width_dp);
+    const width = input.viewport.width_dp;
+    if (pair >= profiles.len * labels.len or !(width >= first and width <= last) or @floor(width) != width)
+        return error.InvalidReplay;
+    const w: usize = @intFromFloat(width);
     const index = (pair / labels.len * width_count + w - first) * labels.len + pair % labels.len;
     if (!std.meta.eql(input, try inputFor(index))) return error.InvalidReplay;
     return index;
@@ -324,4 +337,26 @@ test "a layout change must occur exactly once between adjacent widths" {
     transition = .{};
     input.viewport.width_dp = last;
     try std.testing.expectError(error.MissingInlineLayout, transition.observe(input, .stacked));
+}
+
+test "replay validates pair and width before arithmetic" {
+    var input = try inputFor(0);
+    for ([_]usize{ profiles.len * labels.len, std.math.maxInt(usize) }) |pair|
+        try std.testing.expectError(error.InvalidReplay, indexFor(pair, input));
+    for ([_]f32{ -1, first - 1, first + 0.5, last + 1, std.math.inf(f32), std.math.nan(f32) }) |w| {
+        input.viewport.width_dp = w;
+        try std.testing.expectError(error.InvalidReplay, indexFor(0, input));
+    }
+}
+
+test "Send ink skips leading, repeated and trailing spaces without losing letters" {
+    var scratch: composer.Scratch = undefined;
+    var live = Surface.init(1);
+    const text = "  Send  now  ";
+    const frame = try composer.render(.{ .viewport = profile(1, 0), .send_label = text }, &scratch, &live, null);
+    const send = live.findById(203).?;
+    try checkSend(frame, send, text);
+    var short = frame;
+    short.instances = frame.instances[0 .. frame.instances.len - 1];
+    try std.testing.expectError(error.IncompleteSendLabel, checkSend(short, send, text));
 }

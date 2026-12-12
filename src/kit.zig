@@ -251,12 +251,16 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
             if (self.layout_depth == 0) return error.ExpectedColumn;
             const f = &self.layout_stack[self.layout_depth - 1];
             if (f.kind != .vstack) return error.ExpectedColumn;
-            inline for (.{ f.x, f.y, f.w, f.h, f.padding, f.gap, f.cell_w, f.cursor_x, f.cursor_y, padding, gap }) |v| {
+            inline for (.{ f.x, f.y, f.cursor_x, f.cursor_y }) |v| {
+                if (!(@abs(v) <= viewport.max_dimension)) return error.InvalidLayout;
+            }
+            inline for (.{ f.w, f.h, f.padding, f.gap, f.cell_w, padding, gap }) |v| {
                 if (!(v >= 0 and v <= viewport.max_dimension)) return error.InvalidLayout;
             }
-            const h = (f.y + f.h - f.padding) - f.cursor_y;
-            if (f.cell_w - 2 * padding < 1 or h - 2 * padding < 1) return error.NoLayoutSpace;
-            return .{ f.cursor_x, f.cursor_y, f.cell_w, h };
+            const h = @as(f64, f.y) + f.h - f.padding - f.cursor_y;
+            const inset = 2 * @as(f64, padding);
+            if (@as(f64, f.cell_w) - inset < 1 or h - inset < 1) return error.NoLayoutSpace;
+            return .{ f.cursor_x, f.cursor_y, f.cell_w, @floatCast(h) };
         }
 
         /// Consume the remaining height of a VStack. max_width includes padding.
@@ -264,7 +268,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
             if (!(max_width >= 1 and max_width <= viewport.max_dimension)) return error.InvalidLayout;
             const r = try self.remainingColumn(padding, gap);
             const w = @min(max_width, r[2]);
-            if (w - 2 * padding < 1) return error.NoLayoutSpace;
+            if (@as(f64, w) - 2 * @as(f64, padding) < 1) return error.NoLayoutSpace;
             _ = self.nextSlot(0, r[3]);
             self.beginVStack(r[0] + (r[2] - w) * 0.5, r[1], w, r[3], padding, gap);
         }
@@ -328,9 +332,10 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
                 return;
             }
             const eff_cols: u16 = @max(1, cols);
-            const inner_w = @max(0.0, w - padding * 2.0);
-            const total_gaps = @as(f32, @floatFromInt(eff_cols - 1)) * gap;
-            const cell_w = @max(1.0, (inner_w - total_gaps) / @as(f32, @floatFromInt(eff_cols)));
+            // Keep the same precision as beginAutoGrid until the final cell width.
+            const inner_w = @as(f64, w) - 2 * @as(f64, padding);
+            const total_gaps = @as(f64, @floatFromInt(eff_cols - 1)) * gap;
+            const cell_w: f32 = @floatCast(@max(1.0, (inner_w - total_gaps) / @as(f64, @floatFromInt(eff_cols))));
             self.layout_stack[self.layout_depth] = .{
                 .kind = .grid,
                 .x = x,
@@ -1657,4 +1662,17 @@ test "responsive layout errors are atomic even inside a legacy overflow scope" {
     try std.testing.expectEqualDeep(full, ui.layout_stack);
     for (0..MAX_LAYOUT_DEPTH + 1) |_| ui.endStack();
     try std.testing.expectEqual(0, ui.layout_depth);
+}
+
+test "remaining columns accept scrolled origins and preserve fractional grid fits" {
+    var ui = HeadlessDrawBuilder.init(&.{}, &theme.DARK);
+    ui.beginVStack(-50, -100, 40, 200, 0, 0);
+    try ui.beginCenteredColumn(32.9, 0, 0);
+    try std.testing.expectEqual(3, try ui.beginAutoGrid(10.1, 3, 0.2, 1.1));
+    const cell = ui.nextSlot(0, 20);
+    try std.testing.expect(cell[0] < 0 and cell[1] < 0);
+    try std.testing.expectEqual(@as(f32, 10.1), cell[2]);
+    ui.endStack();
+    ui.endStack();
+    ui.endStack();
 }

@@ -12,14 +12,17 @@ pub fn draw(ui: anytype, live: *Surface) !void {
         Item.init(12, "Play", true, .{ 112, 44, 96, 48 }),
         Item.init(13, "Next", true, .{ 220, 44, 80, 48 }),
     };
-    const focus = live.focused_action_id;
+    const focus = for (items) |item| {
+        if (item.action_id == live.focused_action_id) break item.action_id;
+    } else items[0].action_id;
     for (items) |item| {
         const r = item.rect;
-        if (item.action_id == focus or (focus == 0 and item.action_id == items[0].action_id))
+        if (item.action_id == focus)
             try ui.rect(r[0] - 4, r[1] - 4, r[2] + 8, r[3] + 8, @splat(0), theme.success, 2, 16);
         const primary = item.action_id == 12;
         try ui.button(r[0], r[1], r[2], r[3], item.labelSlice(), 16, if (primary) theme.text_primary else theme.surface_elevated, theme.border, if (primary) theme.bg else theme.text_primary, 12, item.action_id);
     }
+    if (ui.truncated) return error.BufferFull;
     live.publish(&items);
     if (live.count != items.len) return error.MissingToolbarAction;
     for (live.slice(), items) |actual, expected| {
@@ -56,6 +59,11 @@ test "an immutable toolbar can use the same checks without choosing layout varia
 test "the focus ring moves while toolbar hit targets stay fixed" {
     var live = Surface.init(9);
     var storage: [32]burin.instance.Instance = undefined;
+    live.publish(&.{Item.init(90, "Other", true, .{ 0, 0, 40, 40 })});
+    const before = live;
+    var tiny = burin.kit.HeadlessDrawBuilder.initTruncating(storage[0..2], &theme);
+    try std.testing.expectError(error.BufferFull, draw(&tiny, &live));
+    try std.testing.expectEqualDeep(before, live);
     for ([_]u32{ 11, 12, 13 }) |id| {
         var ui = burin.kit.HeadlessDrawBuilder.init(&storage, &theme);
         try draw(&ui, &live);

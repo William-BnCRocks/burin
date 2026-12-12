@@ -61,6 +61,12 @@ pub const ViewportMetrics = extern struct {
         _ = try self.usableRect();
     }
 
+    fn secondPaneOrigin(self: ViewportMetrics, axis: usize) f32 {
+        const end = @as(f64, self.hinge_rect[axis]) + self.hinge_rect[axis + 2];
+        const rounded: f32 = @floatCast(end);
+        return if (rounded < end) std.math.nextAfter(f32, rounded, std.math.inf(f32)) else rounded;
+    }
+
     // When the keyboard hides the lower pane, reserve the remaining
     // hinge strip too. Unsplit callers must stop at the same edge.
     fn upperPaneOnly(self: ViewportMetrics) bool {
@@ -68,9 +74,7 @@ pub const ViewportMetrics = extern struct {
         if (self.fold_posture != .tabletop or self.keyboard_inset <= 0 or self.keyboard_inset < s.bottom) return false;
         const h = self.hinge_rect;
         const keyboard_top = @as(f64, self.height_dp) - self.keyboard_inset;
-        // The lower pane needs space beyond both the actual hinge and its
-        // rounded f32 origin used by split().
-        const lower = @max(@as(f64, h[1]) + h[3], h[1] + h[3]);
+        const lower = self.secondPaneOrigin(1);
         return h[1] > s.top and keyboard_top >= h[1] and keyboard_top <= lower and
             @as(f64, h[0]) + h[2] > s.left and h[0] < @as(f64, self.width_dp) - s.right;
     }
@@ -140,7 +144,7 @@ pub const ViewportMetrics = extern struct {
 
         var panes = [2]Rect{ u, u };
         panes[0][axis + 2] = h[axis] - u[axis];
-        panes[1][axis] = h[axis] + h[axis + 2];
+        panes[1][axis] = self.secondPaneOrigin(axis);
         panes[1][axis + 2] = @floatCast(far[axis] - panes[1][axis]);
         if (panes[0][axis + 2] <= 0 or panes[1][axis + 2] <= 0) return error.InvalidHinge;
         return panes;
@@ -300,4 +304,17 @@ test "tabletop keyboard leaves only the upper pane when flush with or inside the
     try std.testing.expectEqual(429.75, (try vp.usableRect())[3]);
     vp.hinge_rect[2] = 821;
     try std.testing.expectError(error.InvalidHinge, vp.validate());
+}
+
+test "the second pane starts at the first representable coordinate beyond the hinge" {
+    var vp = try ViewportMetrics.desktop(800, 800, 1);
+    vp.hinge_rect = .{ 350, 350, 20.3, 20.3 };
+    for ([_]FoldPosture{ .book, .tabletop }, 0..) |posture, axis| {
+        vp.fold_posture = posture;
+        const end = @as(f64, vp.hinge_rect[axis]) + vp.hinge_rect[axis + 2];
+        const second = (try vp.foldPanes()).?[1];
+        try std.testing.expect(second[axis] >= end);
+        try std.testing.expect(std.math.nextAfter(f32, second[axis], 0) < end);
+        try std.testing.expectEqual(800, second[axis] + second[axis + 2]);
+    }
 }

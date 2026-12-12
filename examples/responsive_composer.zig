@@ -227,7 +227,10 @@ pub fn render(input: Inputs, scratch: *Scratch, live: *Surface, atlas: ?*burin.a
     };
     scratch.actions.initInPlace(live.surface_id);
     var dry = burin.kit.HeadlessDrawBuilder.init(&scratch.instances, &theme);
-    try dry.atlas.setScaleFactor(input.viewport.scale_factor);
+    // Composer.init validated the scale. Use it exactly on both paths, even
+    // across sub-epsilon changes that can cross a glyph rounding boundary.
+    const scale = input.viewport.scale_factor;
+    dry.atlas.scale_factor = scale;
     for (variants) |variant| {
         const r = c.layout(&dry.atlas, variant);
         r.stage(&scratch.actions, c.send, input.checked, live.focused_action_id);
@@ -236,7 +239,10 @@ pub fn render(input: Inputs, scratch: *Scratch, live: *Surface, atlas: ?*burin.a
 
         var instances = dry.slice();
         if (atlas) |glyphs| {
-            try glyphs.setScaleFactor(input.viewport.scale_factor);
+            if (glyphs.scale_factor != scale) {
+                glyphs.scale_factor = scale;
+                glyphs.clearShelf();
+            }
             var ui = burin.kit.DrawBuilder.init(&scratch.instances, &theme, glyphs);
             if (!try paint(&ui, &c, r, &scratch.actions) or !accepts(&c, ui.slice(), &scratch.actions)) return error.NoLayoutSpace;
             instances = ui.slice();
@@ -553,4 +559,17 @@ test "edited text, toggle state and queued Send survive keyboard resize and rota
     try expectText(rotated, live.findById(202).?.rect, "Meet up!", 32);
     try testing.expectEqualStrings("Enviar", live.findById(203).?.labelSlice());
     try expectText(rotated, live.findById(203).?.rect, "Enviar", 32);
+}
+
+test "metric and reused full atlas honor small density changes exactly" {
+    const atlas = try testAtlas();
+    defer testing.allocator.destroy(atlas);
+    var live = Surface.init(1);
+    var scratch: Scratch = undefined;
+    var input = phone;
+    for ([_]f32{ 1.0312, 1.03125, 1.00005, 1 }) |scale| {
+        input.viewport.scale_factor = scale;
+        _ = try expectParity(input, &scratch, &live, atlas);
+        try testing.expectEqual(scale, atlas.scale_factor);
+    }
 }

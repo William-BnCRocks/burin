@@ -291,7 +291,7 @@ const MobileExplorerHarness = struct {
         const init_txt = "Hello";
         @memcpy(self.text_buf[0..init_txt.len], init_txt);
         self.text_len = init_txt.len;
-        self.publishActions();
+        _ = self.renderFrame();
     }
 
     pub fn mobileState(self: *MobileExplorerHarness) *burin.mobile.MobileState {
@@ -311,13 +311,15 @@ const MobileExplorerHarness = struct {
         return r;
     }
 
-    fn publishActions(self: *MobileExplorerHarness) void {
-        var ui = burin.kit.HeadlessDrawBuilder.init(&.{}, &burin.theme.DARK);
-        const r = self.layoutRects(&ui) catch return self.surface.publish(&.{});
+    fn submitLabel(self: *const MobileExplorerHarness) []const u8 {
+        return if (self.submit_count > 0) "Sent" else "Send";
+    }
+
+    fn publishActions(self: *MobileExplorerHarness, r: Composer) void {
         var items = [_]burin.a11y.ActionItem{
             burin.a11y.ActionItem.initWithCaps(201, "Notifications", burin.a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS, true, r.toggle),
             burin.a11y.ActionItem.initWithCaps(202, "Composer", burin.a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, r.input),
-            burin.a11y.ActionItem.initWithCaps(203, "Send", burin.a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, r.submit),
+            burin.a11y.ActionItem.initWithCaps(203, self.submitLabel(), burin.a11y.ActionItem.DEFAULT_UI_BUTTON_CAPS, true, r.submit),
         };
         items[0].checked = self.toggle_on;
         self.surface.publish(&items);
@@ -347,14 +349,10 @@ const MobileExplorerHarness = struct {
             },
             else => {},
         }
-        self.publishActions();
     }
 
     pub fn renderFrame(self: *MobileExplorerHarness) burin.ui_explorer.FrameView {
-        return self.drawFrame() catch {
-            self.surface.publish(&.{});
-            return .{ .instances = &.{}, .clear_color = burin.theme.DARK.bg };
-        };
+        return self.drawFrame() catch .{ .instances = &.{}, .clear_color = burin.theme.DARK.bg };
     }
 
     fn drawFrame(self: *MobileExplorerHarness) !burin.ui_explorer.FrameView {
@@ -367,8 +365,9 @@ const MobileExplorerHarness = struct {
         try drawRow(&ui, r.header, 200, "New message", r.px);
         try drawRow(&ui, r.toggle, 201, if (self.toggle_on) "Alerts: ON" else "Alerts: OFF", r.px);
         try drawRow(&ui, r.input, 202, txt, r.px);
-        try drawRow(&ui, r.submit, 203, if (self.submit_count > 0) "Sent" else "Send", r.px);
+        try drawRow(&ui, r.submit, 203, self.submitLabel(), r.px);
         if (r.preview) |preview| try drawRow(&ui, preview, 0, txt, r.px);
+        self.publishActions(r);
 
         return .{
             .instances = ui.slice(),
@@ -431,6 +430,7 @@ fn checkComposer(app: *MobileExplorerHarness, profile: Profile, hash: *std.hash.
         if (app.submit_count == 0) "Send" else "Sent",
         message,
     };
+    if (!std.mem.eql(u8, actions[2].labelSlice(), labels[3])) return error.ActionMismatch;
     const count: usize = if (panes != null or profile.split) 5 else 4;
     var idx: usize = 1; // Skip the full-bleed background.
     for (labels[0..count], 0..) |label, i| {
@@ -466,7 +466,6 @@ fn runProfile(atlas: *burin.atlas.GlyphAtlas, profile: Profile) !u64 {
         !app.ms.setKeyboardInset(vp.keyboard_inset, vp.keyboard_inset > 0)) return error.InvalidInsets;
     app.display = vp;
     app.split = profile.split;
-    app.publishActions();
     var hash = std.hash.Fnv1a_64.init();
     try checkComposer(&app, profile, &hash);
     for ([_]burin.ui_explorer.ExplorerStep{
@@ -518,6 +517,21 @@ fn verifyResponsiveScreens(atlas: *burin.atlas.GlyphAtlas) !void {
         const first = try runProfile(atlas, profile);
         if (first != try runProfile(atlas, profile)) return error.ColdReplayMismatch;
     }
+    // Failed layout and failed glyph emission must both leave the last frame live.
+    var app = MobileExplorerHarness.init(atlas, false);
+    const before = app.surface;
+    app.display = try burin.ViewportMetrics.desktop(320, 1, 1);
+    app.applyStep(.{ .kind = .toggle, .target_id = 201 });
+    if (app.renderFrame().instances.len != 0 or !std.meta.eql(before, app.surface))
+        return error.FailedRenderChangedActions;
+    app.display = null;
+    atlas.clearShelf();
+    atlas.entry_count = burin.atlas.MAX_GLYPHS;
+    if (app.renderFrame().instances.len != 0 or !std.meta.eql(before, app.surface))
+        return error.FailedRenderChangedActions;
+    atlas.clearShelf();
+    if (app.renderFrame().instances.len == 0 or !app.surface.items[0].checked) return error.RecoveryFailed;
+
     std.debug.print("[mobile-demo] responsive profiles={d}, cold replay matched\n", .{profiles.len});
 }
 
