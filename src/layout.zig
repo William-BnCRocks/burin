@@ -924,6 +924,16 @@ pub fn containsPoint(rect: [4]f32, x: f32, y: f32) bool {
     return HitEdges.half_open.contains(rect, x, y);
 }
 
+pub fn instanceContainsPoint(inst: *const instance.Instance, x: f32, y: f32) bool {
+    const edges: HitEdges = if (inst.flags & FLAG_LAYOUT_HIT != 0) .half_open else .inclusive;
+    if (!edges.contains(inst.rect, x, y)) return false;
+    if (!inst.clipEnabled()) return true;
+    if (!containsPoint(inst.clip_rect, x, y)) return false;
+    if (edges == .half_open) return containsPoint(intersectRect(inst.rect, inst.clip_rect), x, y);
+    // A primitive touching only the near edge of a scissor has no visible area.
+    return inst.rect[0] + inst.rect[2] > inst.clip_rect[0] and inst.rect[1] + inst.rect[3] > inst.clip_rect[1];
+}
+
 fn clampLayoutCoord(v: f32) f32 {
     if (!std.math.isFinite(v)) return 0.0;
     return std.math.clamp(v, -MAX_LAYOUT_COORD, MAX_LAYOUT_COORD);

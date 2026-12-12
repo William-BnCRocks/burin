@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const instance = @import("instance.zig");
+const layout = @import("layout.zig");
 const Instance = instance.Instance;
 const Kind = instance.Kind;
 
@@ -196,7 +197,8 @@ pub const SpatialGrid = struct {
 
     /// Returns the topmost (reverse-painter) instance index whose `rect` contains `(px, py)`.
     pub fn hitTestTopmost(self: *const SpatialGrid, instances: []const Instance, px: f32, py: f32) ?u16 {
-        if (px < 0.0 or py < 0.0) return null;
+        if (!std.math.isFinite(px) or !std.math.isFinite(py) or px < 0.0 or py < 0.0) return null;
+        if (px >= @as(f32, @floatFromInt(GRID_COLS * TILE_SIZE)) or py >= @as(f32, @floatFromInt(GRID_ROWS * TILE_SIZE))) return null;
         const ts: f32 = @floatFromInt(TILE_SIZE);
         const col: u32 = @intFromFloat(@floor(px / ts));
         const row: u32 = @intFromFloat(@floor(py / ts));
@@ -207,16 +209,7 @@ pub const SpatialGrid = struct {
             const inst_idx = bucket[i];
             assert(inst_idx < instances.len);
             const inst = &instances[inst_idx];
-            if (inst.clipEnabled()) {
-                const cr = inst.clip_rect;
-                if (px < cr[0] or px > cr[0] + cr[2] or py < cr[1] or py > cr[1] + cr[3]) {
-                    continue;
-                }
-            }
-            const r = inst.rect;
-            if (px >= r[0] and px <= r[0] + r[2] and py >= r[1] and py <= r[1] + r[3]) {
-                return inst_idx;
-            }
+            if (layout.instanceContainsPoint(inst, px, py)) return inst_idx;
         }
         return null;
     }
@@ -263,4 +256,24 @@ test "spatial grid hitTestTopmost respects instance clip_rect" {
     try grid.build(&insts);
     try std.testing.expectEqual(@as(?u16, 1), grid.hitTestTopmost(&insts, 4.0, 4.0));
     try std.testing.expectEqual(@as(?u16, 0), grid.hitTestTopmost(&insts, 24.0, 24.0));
+    try std.testing.expectEqual(@as(?u16, 0), grid.hitTestTopmost(&insts, 8, 4));
+    try std.testing.expectEqual(@as(?u16, 0), grid.hitTestTopmost(&insts, 4, 8));
+}
+
+test "spatial grid uses the same edge rule as linear picking" {
+    const linear = @import("hit_test.zig");
+    var insts = [_]Instance{
+        .{ .node_id = 1, .rect = .{ 0, 0, 50, 50 }, .fill_rgba = .{ 1, 0, 0, 1 } },
+        .{ .node_id = 2, .rect = .{ 5, 5, 15, 15 }, .fill_rgba = .{ 0, 1, 0, 1 } },
+    };
+    var grid = SpatialGrid.init(128, 128);
+    for ([_]u32{ 0, layout.FLAG_LAYOUT_HIT }) |flags| {
+        insts[1].flags = flags;
+        try grid.build(&insts);
+        for ([_][2]f32{ .{ 20, 12 }, .{ 12, 20 }, .{ 20, 20 } }) |pt| {
+            const idx = grid.hitTestTopmost(&insts, pt[0], pt[1]).?;
+            try std.testing.expectEqual(@as(u16, if (flags == 0) 1 else 0), idx);
+            try std.testing.expectEqual(linear.hitTest(&insts, pt[0], pt[1]).?, insts[idx].node_id);
+        }
+    }
 }

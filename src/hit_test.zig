@@ -50,18 +50,7 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
         const inst = &instances[i];
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow and k != .image) continue;
-        const edges: layout.HitEdges = if (inst.flags & layout.FLAG_LAYOUT_HIT != 0) .half_open else .inclusive;
-        if (!edges.contains(inst.rect, x, y)) continue;
-        if (inst.clipEnabled()) {
-            if (!layout.containsPoint(inst.clip_rect, x, y)) continue;
-            if (edges == .half_open) {
-                // Match the rounded visible bounds retained by accessibility and Etch.
-                if (!layout.containsPoint(layout.intersectRect(inst.rect, inst.clip_rect), x, y)) continue;
-            } else {
-                // Touching only the near edge of a clip leaves no visible area.
-                if (inst.rect[0] + inst.rect[2] <= inst.clip_rect[0] or inst.rect[1] + inst.rect[3] <= inst.clip_rect[1]) continue;
-            }
-        }
+        if (!layout.instanceContainsPoint(inst, x, y)) continue;
         if (inst.node_id != 0) {
             return .{
                 .node_id = inst.node_id,
