@@ -52,6 +52,11 @@ jobs:
           node tests/web_workloads/replay.mjs
       - name: Build freestanding wasm32 module
         run: zig build wasm
+      - name: Check script-free HTML studies
+        run: |
+          zig build site-studies -Dsluice=false -Doptimize=ReleaseFast
+          zig test src/study_pages.zig
+          zig test scripts/study_trace.zig
       - name: Run web host adversarial driver
         run: node tests/web_adversary.mjs
       - name: Link the Android JNI host with the NDK for devices and emulators

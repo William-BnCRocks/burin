@@ -118,6 +118,11 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-c-api";
         }
+        if (std.mem.eql(u8, name, "study_pages.zig") or
+            std.mem.eql(u8, name, "study_coast.geojson") or
+            std.mem.eql(u8, name, "study_grid.zig") or
+            std.mem.eql(u8, name, "study_earth.zig") or
+            std.mem.eql(u8, name, "study_stripe.zig")) return "zig build site-studies";
         if (std.mem.eql(u8, name, "wasm_api.zig") or
             std.mem.eql(u8, name, "wasm_bridge.zig") or
             std.mem.eql(u8, name, "wasm_etch_dom.zig") or
