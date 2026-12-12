@@ -232,19 +232,20 @@ pub const Kernel = struct {
 
             if (has_visual and self.instance_count < MAX_INSTANCES) {
                 const r = node.style.radius;
+                const clip = if (node.has_clip) self.arena.presentedClipRect(idx) else null;
                 var inst: instance.Instance = .{
                     .rect = rect,
                     .radii = .{ r, r, r, r },
                     .fill_rgba = fill,
                     .border_rgba = node.style.border,
                     .shadow_rgba = node.style.shadow,
-                    .clip_rect = node.clip_rect,
+                    .clip_rect = clip orelse node.clip_rect,
                     .border_width = node.style.border_width,
                     .shadow_blur = node.style.shadow_blur,
                     .shadow_offset_x = 0.0,
                     .shadow_offset_y = node.style.shadow_offset_y,
                     .kind = @backingInt(instance.Kind.rect),
-                    .flags = if (node.has_clip) instance.Instance.FLAG_CLIP_ENABLED else 0,
+                    .flags = if (clip != null) instance.Instance.FLAG_CLIP_ENABLED else 0,
                     .node_id = node.id,
                     .z_order = @intCast(z),
                 };

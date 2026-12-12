@@ -13,11 +13,17 @@ pub const A11ySnapshotNode = struct {
     checked: bool = false,
     toggled: bool = false,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// A null override uses the full semantic rectangle, including for hand-built snapshots.
+    hit_rect: ?[4]f32 = null,
     label: [64]u8 = @splat(0),
     label_len: u8 = 0,
 
     pub fn labelSlice(self: *const A11ySnapshotNode) []const u8 {
         return self.label[0..self.label_len];
+    }
+
+    pub fn hitRect(self: *const A11ySnapshotNode) [4]f32 {
+        return self.hit_rect orelse self.rect;
     }
 
     pub fn eql(self: *const A11ySnapshotNode, other: *const A11ySnapshotNode) bool {
@@ -29,6 +35,9 @@ pub const A11ySnapshotNode = struct {
         }
         if (!std.mem.eql(u8, self.label[0..self.label_len], other.label[0..other.label_len])) return false;
         for (self.rect, other.rect) |a, b| {
+            if (@abs(a - b) > 0.25) return false;
+        }
+        for (self.hitRect(), other.hitRect()) |a, b| {
             if (@abs(a - b) > 0.25) return false;
         }
         return true;
@@ -87,6 +96,7 @@ pub const A11ySnapshot = struct {
                 .checked = n.style.checked,
                 .toggled = n.style.toggled or n.style.checked,
                 .rect = n.presentedRect(),
+                .hit_rect = if (n.has_clip) arena.presentedHitRect(idx) else null,
                 .label_len = @intCast(@min(@as(usize, n.label_len), 64)),
             };
             const copy_len: usize = sn.label_len;
@@ -686,9 +696,7 @@ pub const ActionItem = struct {
     }
 
     pub fn containsPoint(self: *const ActionItem, x: f32, y: f32) bool {
-        if (self.rect[2] <= 0.0 or self.rect[3] <= 0.0) return false;
-        return x >= self.rect[0] and x <= (self.rect[0] + self.rect[2]) and
-            y >= self.rect[1] and y <= (self.rect[1] + self.rect[3]);
+        return layout.containsPoint(self.rect, x, y);
     }
 };
 
@@ -1170,32 +1178,15 @@ pub const ActionSurface = struct {
             const sn = snap.visualNode(i);
             if (sn.id == 0) continue;
             switch (sn.role) {
-                .button, .tab, .switch_ctrl, .link => {
+                .button, .tab, .switch_ctrl, .link, .input => {
+                    if (sn.role == .input and !sn.focusable) continue;
                     if (n_items < MAX_SURFACE_ACTIONS) {
                         var item = ActionItem.initWithCaps(
                             sn.id,
                             sn.labelSlice(),
                             ActionItem.capabilitiesForRole(sn.role),
                             sn.focusable,
-                            sn.rect,
-                        );
-                        item.checked = sn.checked;
-                        item.node_incarnation = sn.node_incarnation;
-                        temp[n_items] = item;
-                        n_items += 1;
-                    } else {
-                        overflow_dropped +|= 1;
-                    }
-                },
-                .input => {
-                    if (!sn.focusable) continue;
-                    if (n_items < MAX_SURFACE_ACTIONS) {
-                        var item = ActionItem.initWithCaps(
-                            sn.id,
-                            sn.labelSlice(),
-                            ActionItem.capabilitiesForRole(sn.role),
-                            true,
-                            sn.rect,
+                            sn.hitRect(),
                         );
                         item.checked = sn.checked;
                         item.node_incarnation = sn.node_incarnation;
@@ -1224,7 +1215,8 @@ pub const ActionSurface = struct {
             const n = &arena.nodes[idx];
             if (!n.alive or n.id == 0) continue;
             switch (n.style.role) {
-                .button, .tab, .switch_ctrl, .link => {
+                .button, .tab, .switch_ctrl, .link, .input => {
+                    if (n.style.role == .input and !n.style.focusable) continue;
                     if (n_items < MAX_SURFACE_ACTIONS) {
                         const lbl_len: usize = @min(@as(usize, n.label_len), 64);
                         var item = ActionItem.initWithCaps(
@@ -1232,26 +1224,7 @@ pub const ActionSurface = struct {
                             n.label[0..lbl_len],
                             ActionItem.capabilitiesForRole(n.style.role),
                             n.style.focusable,
-                            n.presentedRect(),
-                        );
-                        item.checked = n.style.checked;
-                        item.node_incarnation = n.incarnation;
-                        temp[n_items] = item;
-                        n_items += 1;
-                    } else {
-                        overflow_dropped +|= 1;
-                    }
-                },
-                .input => {
-                    if (!n.style.focusable) continue;
-                    if (n_items < MAX_SURFACE_ACTIONS) {
-                        const lbl_len: usize = @min(@as(usize, n.label_len), 64);
-                        var item = ActionItem.initWithCaps(
-                            n.id,
-                            n.label[0..lbl_len],
-                            ActionItem.capabilitiesForRole(n.style.role),
-                            true,
-                            n.presentedRect(),
+                            arena.presentedHitRect(idx),
                         );
                         item.checked = n.style.checked;
                         item.node_incarnation = n.incarnation;

@@ -19,20 +19,19 @@ pub const InstanceHitResult = struct {
 };
 
 /// Reverse painter's order O(N) spatial hit test over a captured snapshot.
-/// Returns the topmost node whose presented rectangle contains `(x, y)`.
+/// Uses visible bounds for picking and returns the full semantic rectangle.
 pub fn hitTestPoint(snapshot: *const a11y.A11ySnapshot, x: f32, y: f32) ?HitResult {
     assert(std.math.isFinite(x) and std.math.isFinite(y));
     var i: u32 = snapshot.count;
     while (i > 0) {
         i -= 1;
         const n = snapshot.visualNode(i);
-        const r = n.rect;
-        if (x >= r[0] and x <= r[0] + r[2] and y >= r[1] and y <= r[1] + r[3]) {
+        if (layout.containsPoint(n.hitRect(), x, y)) {
             return .{
                 .node_id = n.id,
                 .role = n.role,
                 .focusable = n.focusable,
-                .rect = r,
+                .rect = n.rect,
             };
         }
     }
@@ -51,28 +50,14 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
         const inst = &instances[i];
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow and k != .image) continue;
-        if (inst.clipEnabled()) {
-            const cr = inst.clip_rect;
-            if (!std.math.isFinite(cr[0]) or !std.math.isFinite(cr[1]) or !std.math.isFinite(cr[2]) or !std.math.isFinite(cr[3])) continue;
-            if (cr[2] <= 0.0 or cr[3] <= 0.0) continue;
-            const clip_x1 = cr[0] + cr[2];
-            const clip_y1 = cr[1] + cr[3];
-            if (!std.math.isFinite(clip_x1) or !std.math.isFinite(clip_y1)) continue;
-            if (x < cr[0] or x > clip_x1 or y < cr[1] or y > clip_y1) continue;
-        }
-        const r = inst.rect;
-        if (!std.math.isFinite(r[0]) or !std.math.isFinite(r[1]) or !std.math.isFinite(r[2]) or !std.math.isFinite(r[3])) continue;
-        if (r[2] <= 0.0 or r[3] <= 0.0) continue;
-        const rx1 = r[0] + r[2];
-        const ry1 = r[1] + r[3];
-        if (!std.math.isFinite(rx1) or !std.math.isFinite(ry1)) continue;
-        if (x >= r[0] and x <= rx1 and y >= r[1] and y <= ry1) {
+        if (inst.clipEnabled() and !layout.containsPoint(inst.clip_rect, x, y)) continue;
+        if (layout.containsPoint(inst.rect, x, y)) {
             if (inst.node_id != 0) {
                 return .{
                     .node_id = inst.node_id,
                     .instance_index = @intCast(i),
                     .kind = k,
-                    .rect = r,
+                    .rect = inst.rect,
                 };
             }
             if ((k == .rect or k == .backdrop_blur) and std.math.isFinite(inst.fill_rgba[3]) and inst.fill_rgba[3] >= 0.99) {

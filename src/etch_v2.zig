@@ -352,9 +352,7 @@ pub const SemanticNode = struct {
     }
 
     pub fn containsPoint(self: *const SemanticNode, x: f32, y: f32) bool {
-        if (self.rect[2] <= 0.0 or self.rect[3] <= 0.0) return false;
-        return x >= self.rect[0] and x <= (self.rect[0] + self.rect[2]) and
-            y >= self.rect[1] and y <= (self.rect[1] + self.rect[3]);
+        return layout.containsPoint(self.rect, x, y);
     }
 };
 
