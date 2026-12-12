@@ -735,8 +735,7 @@ pub const MotionReport = struct {
         }
     }
 
-    /// Returns the sorted, deduplicated list of frame indices that should be rasterized to PNG:
-    /// frame 0, the first/worst anomaly frame(s) if any, and the final settled frame.
+    /// Selects the initial and settled frames plus the first and worst violations, sorted without duplicates.
     pub fn captureFrames(self: *const MotionReport, out: *[4]u32) []const u32 {
         if (self.frames_checked == 0) return out[0..0];
         var len: usize = 0;
@@ -1203,9 +1202,7 @@ pub fn verifyMotionSequence(
     return rep;
 }
 
-/// Renders and PNG-encodes ONLY the frames selected by `report.captureFrames`
-/// (frame 0, anomaly frame(s), and settled final frame), forwarding each encoded PNG
-/// to `sink.onFramePng(frame_index, png_bytes)`. Pure in-memory; zero filesystem I/O.
+/// Encodes the frames selected by `report.captureFrames` in memory and passes each PNG to `sink.onFramePng`.
 /// Callers must ensure `ctx.renderFrame(frame_index)` is idempotent / random-access by `frame_index`.
 pub fn captureAnomalyPngs(
     ctx: anytype,
