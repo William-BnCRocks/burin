@@ -495,14 +495,19 @@ pub fn build(b: *std.Build) void {
     const studies = b.addExecutable(.{
         .name = "burin-site-studies",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/study_pages.zig"),
+            .root_source_file = b.path("scripts/site_studies.zig"),
             .target = b.graph.host,
             .optimize = optimize,
         }),
     });
+    studies.root_module.addImport("pages", b.createModule(.{
+        .root_source_file = b.path("src/study_pages.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }));
     const generate_studies = b.addRunArtifact(studies);
     const study_step = b.step("site-studies", "Generate script-free HTML site studies in zig-out/web/studies");
-    for ([_][]const u8{ "earth.html", "stripe.html", "grid.html" }) |name| {
+    for ([_][]const u8{ "earth.html", "stripe.html", "grid.html", "index.html" }) |name| {
         const page = generate_studies.addOutputFileArg(name);
         const install_page = b.addInstallFileWithDir(page, .{ .custom = "web/studies" }, name);
         study_step.dependOn(&install_page.step);

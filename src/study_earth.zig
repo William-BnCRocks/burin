@@ -417,9 +417,19 @@ fn globe(w: *Writer) !void {
     try graticule(w);
     try w.writeAll("</g><g stroke=\"#cbfff8\" stroke-width=\"5.5\">");
     try currents(w, &field, false);
-    try w.writeAll("</g><g stroke=\"#effffb\" stroke-width=\"7.6\">");
+    // Isolate moving dashes from the filtered wind field and coastlines.
+    // The three layers share projection, clip and paint order.
+    try w.writeAll(
+        \\</g></g></g></svg>
+        \\<svg class="earth-globe moving" viewBox="320 36 800 800" aria-hidden="true">
+        \\<g clip-path="url(#earth-disk)"><g transform="scale(.1)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#effffb" stroke-width="7.6">
+    );
     try currents(w, &field, true);
-    try w.writeAll("</g></g><g filter=\"url(#earth-detail)\"><g transform=\"scale(.1)\" fill=\"none\" stroke-linejoin=\"round\">");
+    try w.writeAll(
+        \\</g></g></svg>
+        \\<svg class="earth-globe" viewBox="320 36 800 800" aria-hidden="true">
+        \\<g clip-path="url(#earth-disk)"><g filter="url(#earth-detail)"><g transform="scale(.1)" fill="none" stroke-linejoin="round">
+    );
     try boundaries(w);
     try w.writeAll("<path stroke=\"#d1d4ff\" stroke-opacity=\".97\" stroke-width=\"11.2\" d=\"");
     try islands(w);
@@ -538,6 +548,7 @@ pub fn render(writer: *std.Io.Writer) !void {
         \\  --edge:max(32px,env(safe-area-inset-left)); --base:max(12px,env(safe-area-inset-bottom));
         \\}
         \\.earth-globe {position:absolute; top:45.42%; left:50%; transform:translate(-50%,-50%); width:min(96vw,83.333vh); width:min(96vw,83.333dvh); height:auto; display:block}
+        \\.earth-globe.moving {will-change:transform}
         \\@keyframes earth-wind {from {stroke-dashoffset:0} to {stroke-dashoffset:-660}}
         \\.earth-view .wind-tracer {animation-name:earth-wind; animation-timing-function:linear; animation-iteration-count:infinite}
         \\.earth-view:has(#earth-pause:checked) .wind-tracer {animation-play-state:paused}
