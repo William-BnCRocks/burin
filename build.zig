@@ -665,6 +665,33 @@ pub fn build(b: *std.Build) void {
     const blueprint_step = b.step("test-blueprints", "Compile and ui_verifier-check all copyable UI blueprints");
     blueprint_step.dependOn(&run_blueprint_tests.step);
 
+    const author_module = b.createModule(.{
+        .root_source_file = b.path("examples/authoring/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "burin", .module = mod }},
+    });
+    const author = b.addExecutable(.{ .name = "burin-author", .root_module = author_module });
+    const install_author = b.addInstallArtifact(author, .{});
+    b.step("author", "Install the optional Zig authoring CLI").dependOn(&install_author.step);
+    const author_tests = b.addTest(.{ .root_module = author_module });
+    const run_author_tests = b.addRunArtifact(author_tests);
+    const author_check = b.step("test-author", "Check discovery, repairs, contact sheets and benchmark scoring");
+    author_check.dependOn(&run_author_tests.step);
+
+    // Compile the copy-out example with exactly the files its instructions list.
+    const copies = b.addNamedWriteFiles("author-blueprint-example");
+    inline for (.{ "buttons_and_pills.zig", "icons_studio.zig" }) |file| {
+        _ = copies.addCopyFile(b.path("blueprints/" ++ file), file);
+    }
+    const copied_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = copies.addCopyFile(b.path("examples/authoring/discover/blueprints.zig"), "example.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "burin", .module = mod }},
+    }) });
+    author_check.dependOn(&b.addRunArtifact(copied_test).step);
+
     const win32_c_self_test_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,

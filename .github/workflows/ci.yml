@@ -31,6 +31,11 @@ jobs:
         run: zig build audit-sinebar -Denable-audit=true -Dsluice=false --summary all
       - name: Run live D-Bus Linux tray test
         run: zig build test-linux-tray-dbus
+      - name: Check authoring tools and copyable Zig examples
+        run: |
+          zig build author test-author -Dsluice=false -j2
+          zig-out/bin/burin-author sheet > "$RUNNER_TEMP/contact-sheet.html"
+          zig-out/bin/burin-author layers
       - name: Run hostile consumer smoke tests (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build test --summary all
