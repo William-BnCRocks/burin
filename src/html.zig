@@ -34,7 +34,7 @@ pub const Field = union(enum) {
         const c = self.control();
         if (self != .hidden) {
             try w.writeAll("<label>");
-            try escape(w, c.label);
+            try escape(w, if (c.label.len == 0) c.name else c.label);
         }
         switch (self) {
             .select => try w.writeAll("<select"),
@@ -169,9 +169,9 @@ test "native inputs and submit buttons" {
     ++
         \\<label>&lt;A&gt;<input type="text" name="a&quot;" value="O&#39;Brien"></label>
     ++
-        \\<label><input type="email" name="mail" required value=""></label><label><input type="password" name="pw"></label>
+        \\<label>mail<input type="email" name="mail" required value=""></label><label>pw<input type="password" name="pw"></label>
     ++
-        \\<label><input type="checkbox" name="ok" value="yes" checked></label>
+        \\<label>ok<input type="checkbox" name="ok" value="yes" checked></label>
     ++
         \\<button type="submit" name="do" value="save">Save</button><button type="submit" name="do" value="x&quot;" formnovalidate>A&amp;B</button></form>
     , w.buffered());
@@ -193,7 +193,7 @@ test "select matches the original value and textarea stays text" {
     var w = Writer.fixed(&buf);
     try form.write(&w);
     try std.testing.expectEqualStrings(
-        \\<form method="post" action="/"><label><select name="s"><option value="a">A</option><option value="&amp;" selected>&lt;B&gt;</option></select></label><label><textarea name="t">
+        \\<form method="post" action="/"><label>s<select name="s"><option value="a">A</option><option value="&amp;" selected>&lt;B&gt;</option></select></label><label>t<textarea name="t">
         \\
         \\&lt;/textarea&gt;&amp;</textarea></label></form>
     , w.buffered());

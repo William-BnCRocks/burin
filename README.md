@@ -6,6 +6,8 @@ Instead of spinning up a browser or GPU to test an interface, Burin runs the ent
 
 Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks.github.io/burin/)**
 
+Use [native HTML forms](examples/native_forms.md) to render a labeled POST form from Zig and submit Draft or Send with JavaScript disabled.
+
 ## Why Burin
 
 - **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, density, and clipping automatically.

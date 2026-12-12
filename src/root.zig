@@ -155,6 +155,7 @@ test {
     _ = wasm_etch_dom;
     _ = wasm_island;
     _ = wasm_showcase;
+    _ = html;
     _ = web_preview;
     _ = mobile;
     _ = mobile_trace;

@@ -128,6 +128,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "wasm_etch_dom.zig") or
             std.mem.eql(u8, name, "wasm_island.zig") or
             std.mem.eql(u8, name, "wasm_showcase.zig") or
+            std.mem.eql(u8, name, "html.zig") or
             std.mem.eql(u8, name, "web_preview.zig") or
             std.mem.eql(u8, name, "wasm_preview_api.zig") or
             std.mem.eql(u8, name, "apps_classic.zig") or

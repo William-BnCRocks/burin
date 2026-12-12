@@ -54,6 +54,8 @@ jobs:
         run: zig build wasm
       - name: Check script-free HTML studies
         run: |
+          zig build check-native-forms -Dsluice=false -j2
+          zig test src/html.zig
           zig build site-studies -Dsluice=false -Doptimize=ReleaseFast
           zig test src/study_pages.zig
           zig test scripts/study_trace.zig
