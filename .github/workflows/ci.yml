@@ -48,12 +48,23 @@ jobs:
         run: zig build wasm
       - name: Run web host adversarial driver
         run: node tests/web_adversary.mjs
-      - name: Build native static library and Android cross-compile (aarch64-linux-android)
+      - name: Link the Android JNI host with the NDK for devices and emulators
         run: |
-          zig build lib -Dtarget=aarch64-linux-android
-          zig build lib
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$ndk" ]]; then
+            ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          fi
+          for arch in aarch64 x86_64; do
+            zig build lib -Dtarget="$arch-linux-android" -Doptimize=ReleaseSafe -Dsluice=false
+            "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
+              -std=c11 -fPIC -shared -Wl,-z,defs -Iinclude -Ihosts/android \
+              hosts/android/burin_android_jni.c zig-out/lib/libburin.a -lm \
+              -o "$RUNNER_TEMP/libburin-jni-$arch.so"
+          done
       - name: Verify mobile C11, JNI, & Kotlin host shims compile, export JNI symbols, and link against libburin.a
         run: |
+          zig build lib
           JDK_INC=""
           if [ -n "${JAVA_HOME:-}" ] && [ -f "$JAVA_HOME/include/jni.h" ]; then
             JDK_INC="$JAVA_HOME/include"

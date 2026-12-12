@@ -888,11 +888,32 @@ pub export fn burin_mobile_trace_validate_bytes(
     wire_len: usize,
     out_frame_count: ?*u32,
 ) i32 {
+    return validateMobileTrace(handle, wire_bytes, wire_len, .state_only, out_frame_count);
+}
+
+pub export fn burin_mobile_trace_validate_host_bytes(
+    handle: ?*const BurinMobileHandle,
+    wire_bytes: ?[*]const u8,
+    wire_len: usize,
+    has_ime_callback: u8,
+    out_frame_count: ?*u32,
+) i32 {
+    const policy: mobile_trace.ImePolicy = if (has_ime_callback != 0) .host_callback else .host_queue;
+    return validateMobileTrace(handle, wire_bytes, wire_len, policy, out_frame_count);
+}
+
+fn validateMobileTrace(
+    handle: ?*const BurinMobileHandle,
+    wire_bytes: ?[*]const u8,
+    wire_len: usize,
+    ime_policy: mobile_trace.ImePolicy,
+    out_frame_count: ?*u32,
+) i32 {
     const h = handle orelse return -1;
     const ptr = wire_bytes orelse return -1;
     const m: *const mobile_mod.MobileState = @ptrCast(@alignCast(h));
     const slice: []const u8 = ptr[0..wire_len];
-    const count = mobile_trace.validateWireBytes(m, slice) catch |err| switch (err) {
+    const count = mobile_trace.validateWireBytesWithImePolicy(m, slice, ime_policy) catch |err| switch (err) {
         error.InvalidAlignment => return -1,
         error.InvalidCommand, error.InvalidFixture, error.LogFull, error.BufferTooSmall => return -2,
     };
@@ -1102,6 +1123,7 @@ test "c abi mobile trace replay rejects null wire_bytes, preserves state on 0-fr
     // NULL wire_bytes is rejected even when wire_len == 0.
     try std.testing.expectEqual(@as(i32, -1), burin_mobile_trace_replay_bytes(m, null, 0, null, null, null));
     try std.testing.expectEqual(@as(i32, -1), burin_mobile_trace_validate_bytes(m, null, 0, null));
+    try std.testing.expectEqual(@as(i32, -1), burin_mobile_trace_validate_host_bytes(m, null, 0, 1, null));
     try std.testing.expectEqual(before_hash, burin_mobile_state_hash(m));
 
     // Non-NULL 0-length buffer is a no-op that preserves state.
@@ -1118,6 +1140,8 @@ test "c abi mobile trace replay rejects null wire_bytes, preserves state on 0-fr
     var frame: [128]u8 = undefined;
     try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_encode_invoke(1, 77, 0, 0, &frame));
     var fcount: u32 = 0;
+    try std.testing.expectEqual(@as(i32, -1), burin_mobile_trace_validate_host_bytes(m, &frame, frame.len - 1, 0, &fcount));
+    try std.testing.expectEqual(@as(u32, 0), fcount);
     try std.testing.expectEqual(@as(i32, 0), burin_mobile_trace_validate_bytes(m, &frame, frame.len, &fcount));
     try std.testing.expectEqual(@as(u32, 1), fcount);
     var ev: BurinMobileTraceEvent = .{};
@@ -1128,6 +1152,19 @@ test "c abi mobile trace replay rejects null wire_bytes, preserves state on 0-fr
 
     // Unsupported invoke action (.set_value = 3) rejected at encode time.
     try std.testing.expectEqual(@as(i32, -2), burin_mobile_trace_encode_invoke(2, 77, 3, 0, &frame));
+
+    // Only hosts can accept more committed text than the raw queue holds.
+    const chunk = mobile_trace.MobileTraceEvent{ .ime_commit = .{ .len = 51, .bytes = @splat('a') } };
+    var commits: [11][128]u8 = undefined;
+    for (&commits, 1..) |*bytes, seq| bytes.* = (try chunk.toCommand(@intCast(seq))).toBytes();
+    const wire = std.mem.asBytes(&commits);
+    try std.testing.expectEqual(-2, burin_mobile_trace_validate_bytes(m, wire, wire.len, &fcount));
+    try std.testing.expectEqual(-2, burin_mobile_trace_replay_bytes(m, wire, wire.len, null, null, null));
+    for ([_]u8{ 0, 1 }) |callback| {
+        try std.testing.expectEqual(0, burin_mobile_trace_validate_host_bytes(m, wire, wire.len, callback, &fcount));
+        try std.testing.expectEqual(commits.len, fcount);
+    }
+    try std.testing.expectEqual(before_hash, burin_mobile_state_hash(m));
 
     // Reset baseline clears transient keyboard state.
     try std.testing.expectEqual(@as(i32, 0), burin_mobile_reset_baseline(m));

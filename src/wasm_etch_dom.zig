@@ -475,10 +475,7 @@ pub const EtchDomBridge = struct {
 
     pub fn focusNode(self: *EtchDomBridge, node_id: u32) i32 {
         if (node_id == 0) {
-            self.etch.comp.focused_node = 0;
-            _ = self.etch.comp.dom_patches.push(
-                dom_patch.DomPatch.initText(.set_focus, 0, 0, self.etch.comp.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, ""),
-            );
+            self.etch.comp.clearNodeFocus();
             return 0;
         }
         var cmd: protocol.Command = .{
@@ -540,6 +537,69 @@ test "EtchDomBridge emits SSR HTML5, paginated resync, and routes cleanly" {
     try std.testing.expectEqual(@as(i32, 0), bridge.navigate("/telemetry"));
     const rbytes = bridge.resyncDom();
     try std.testing.expect(rbytes >= 128 and rbytes % 128 == 0);
+}
+
+test "wasm_etch_dom: link role churn reuses the last href slot across replay" {
+    const bridge = try std.testing.allocator.create(EtchDomBridge);
+    defer std.testing.allocator.destroy(bridge);
+    bridge.initialized = false;
+    try std.testing.expectEqual(0, bridge.initWebDemo());
+    const comp = &bridge.etch.comp;
+
+    const upsert = struct {
+        fn send(b: *EtchDomBridge, id: u32, role: layout.Role) !void {
+            var cmd: protocol.Command = .{
+                .header = .{ .opcode = @backingInt(protocol.Opcode.upsert_node), .seq = b.etch.seq },
+            };
+            b.etch.seq += 1;
+            const node = &cmd.payload.upsert_node;
+            node.node_id = id;
+            node.parent_id = 10;
+            node.width = 40;
+            node.height = 20;
+            node.role = @backingInt(role);
+            cmd.finalize();
+            try std.testing.expectEqual(1, try b.etch.comp.dispatch(&cmd));
+            const response = b.etch.comp.popResponse().?;
+            try std.testing.expectEqual(@backingInt(protocol.ResponseKind.ack), response.header.kind);
+        }
+    }.send;
+
+    // The demo already binds links 12 and 13.
+    for (0..dom_patch.MAX_HREFS - 2) |i| {
+        const id: u32 = @intCast(100 + i);
+        try upsert(bridge, id, .link);
+        try comp.setNodeHref(id, "/occupied");
+    }
+    try upsert(bridge, 20, .link);
+    const full_len = comp.history_len;
+    const full_hash = comp.stateHash64();
+
+    var bound: u32 = 12;
+    var unbound: u32 = 20;
+    var hashes: [2]u64 = undefined;
+    for (0..16) |i| {
+        const before = comp.history_len;
+        try std.testing.expectEqual(-3, bridge.setNodeHref(unbound, "/full"));
+        try std.testing.expectEqual(before, comp.history_len);
+        try upsert(bridge, bound, .switch_ctrl);
+        try std.testing.expect(comp.hrefs.get(bound) == null);
+        try upsert(bridge, bound, .link);
+        try std.testing.expect(comp.hrefs.get(bound) == null);
+        try std.testing.expectEqual(0, bridge.setNodeHref(unbound, "/fresh"));
+        try std.testing.expectEqual(before + 3, comp.history_len);
+        std.mem.swap(u32, &bound, &unbound);
+        if (i < 2) {
+            hashes[i] = comp.stateHash64();
+        } else {
+            try std.testing.expectEqual(hashes[i % 2], comp.stateHash64());
+        }
+    }
+    try std.testing.expectEqual(full_hash, try comp.seekToCommand(full_len));
+    try std.testing.expectEqualStrings("/overview", comp.hrefs.get(12).?);
+    try std.testing.expectEqual(hashes[1], try comp.seekToCommand(comp.history_len));
+    try std.testing.expectEqualStrings("/fresh", comp.hrefs.get(bound).?);
+    try std.testing.expect(comp.hrefs.get(unbound) == null);
 }
 
 test "wasm_etch_dom: reinit mid-resync restarts snapshot and emits RESYNC_END" {

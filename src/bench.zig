@@ -189,7 +189,7 @@ fn benchCpuRaster(
             .border_rgba = .{ 0.4, 0.8, 1.0, 0.6 },
             .border_width = 1.0,
             .shadow_blur = if (is_glass) 12.0 else 0.0,
-            .kind = @intFromEnum(if (is_glass) burin.instance.Kind.backdrop_blur else burin.instance.Kind.rect),
+            .kind = @backingInt(if (is_glass) burin.instance.Kind.backdrop_blur else burin.instance.Kind.rect),
             .z_order = @intCast(i),
         };
     }
@@ -303,7 +303,7 @@ pub fn main(init: std.process.Init) !void {
     // 128-byte wire command encode + checksum + decode
     {
         var cmd: burin.protocol.Command = .{
-            .header = .{ .opcode = @intFromEnum(burin.protocol.Opcode.set_viewport), .seq = 1 },
+            .header = .{ .opcode = @backingInt(burin.protocol.Opcode.set_viewport), .seq = 1 },
             .payload = .{ .viewport = .{ .width = 1280, .height = 720, .scale_factor = 2.0 } },
         };
         const t0 = Io.Timestamp.now(io, .awake);

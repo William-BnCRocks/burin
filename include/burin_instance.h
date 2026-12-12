@@ -26,6 +26,8 @@ typedef enum BurinInstanceKind {
 #define BURIN_INSTANCE_FLAG_GRADIENT       (1U << 1)
 #define BURIN_INSTANCE_FLAG_SPECULAR_RIM   (1U << 2)
 #define BURIN_INSTANCE_FLAG_ADDITIVE       (1U << 3)
+/* Kernel layout rectangles exclude their right and bottom edges when picking. */
+#define BURIN_INSTANCE_FLAG_LAYOUT_HIT     (1U << 4)
 #define BURIN_INSTANCE_FLAG_GLYPH_CP_SHIFT 8U
 #define BURIN_INSTANCE_FLAG_GLYPH_CP_MASK  (0x1FFFFFU << BURIN_INSTANCE_FLAG_GLYPH_CP_SHIFT)
 

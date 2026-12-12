@@ -238,6 +238,23 @@ fn effectiveGlyphBox(inst: *const instance.Instance) ?[4]f32 {
     return r;
 }
 
+fn isKernedNeighbor(left: *const instance.Instance, right: *const instance.Instance) bool {
+    if (left.node_id != right.node_id or @abs(left.rect[1] - right.rect[1]) >= 0.5 or
+        @abs(left.rect[3] - right.rect[3]) >= 0.5 or left.clipEnabled() != right.clipEnabled()) return false;
+    if (left.clipEnabled() and !std.mem.eql(f32, &left.clip_rect, &right.clip_rect)) return false;
+
+    // The atlas emits anonymous glyphs with codepoint tags and consecutive paint order.
+    if (left.node_id == 0 and (left.glyphCodepoint() == 0 or right.glyphCodepoint() == 0 or
+        right.z_order -| left.z_order != 1 or !std.mem.eql(f32, &left.fill_rgba, &right.fill_rgba))) return false;
+
+    // Measure advance before clipping. Allow two texels of padding, one of rounding, and kerning.
+    const advance = right.rect[0] - left.rect[0];
+    const texel_height = left.radii[3] - left.radii[1];
+    const texel = if (texel_height > 0.0) left.rect[3] / texel_height else 1.0;
+    const allowance = 3.0 * texel + left.rect[3] * 0.125;
+    return advance >= @max(1.5, left.rect[2] / 3.0) and left.rect[2] - advance <= allowance;
+}
+
 /// Returns true if an opaque `Kind.rect` (`fill_rgba[3] >= 0.99`) painted strictly between
 /// `lo_idx` and `hi_idx` completely covers `box` (respecting the occluder's clip rect).
 fn isOccludedBetween(instances: []const instance.Instance, lo_idx: usize, hi_idx: usize, box: [4]f32) bool {
@@ -261,59 +278,61 @@ fn isOccludedBetween(instances: []const instance.Instance, lo_idx: usize, hi_idx
     return false;
 }
 
-/// Returns true if a glyph box crosses a stroked border edge of a container rect (text over line/border).
-fn glyphCrossesRectBorder(g: [4]f32, r: [4]f32, bw: f32) bool {
-    if (bw <= 0.01 or r[2] <= 4.0 or r[3] <= 4.0) return false;
-    const gx0 = g[0];
-    const gy0 = g[1];
-    const gx1 = g[0] + g[2];
-    const gy1 = g[1] + g[3];
-    const rx0 = r[0];
-    const ry0 = r[1];
-    const rx1 = r[0] + r[2];
-    const ry1 = r[1] + r[3];
+fn glyphRectOverlap(g: [4]f32, inst: *const instance.Instance) ?[4]f32 {
+    // Classify the original rectangle. A clip can shorten a divider or hide a border,
+    // but never creates a new stroked edge.
+    const r = inst.rect;
+    const divider = (r[3] > 0.0 and r[3] <= 3.0 and r[2] > 16.0) or
+        (r[2] > 0.0 and r[2] <= 3.0 and r[3] > 16.0);
+    if (!divider and (inst.border_rgba[3] <= 0.05 or inst.border_width <= 0.01 or
+        r[2] <= 4.0 or r[3] <= 4.0)) return null;
 
-    // Quick AABB reject.
-    if (gx1 <= rx0 or gx0 >= rx1 or gy1 <= ry0 or gy0 >= ry1) return false;
+    var inter = kit.intersectRects(g, r);
+    if (inst.clipEnabled()) inter = kit.intersectRects(inter, inst.clip_rect);
+    if (divider) return if (inter[2] > 0.5 and inter[3] > 0.5) inter else null;
+    if (inter[2] <= 0.0 or inter[3] <= 0.0) return null;
 
-    // Strictly inside the padded interior of the border -> valid (no border crossing).
-    const pad = @max(0.5, bw);
-    if (gx0 >= rx0 + pad and gx1 <= rx1 - pad and gy0 >= ry0 + pad and gy1 <= ry1 - pad) {
-        return false;
+    const pad = @max(0.5, inst.border_width);
+    if (inter[0] >= r[0] + pad and inter[0] + inter[2] <= r[0] + r[2] - pad and
+        inter[1] >= r[1] + pad and inter[1] + inter[3] <= r[1] + r[3] - pad) return null;
+    return inter;
+}
+
+fn glyphSegmentOverlap(g: [4]f32, seg: *const instance.Instance) ?[4]f32 {
+    const ax, const ay, const bx, const by = seg.rect;
+    const r = @max(0.5, seg.border_width * 0.5);
+    const bounds: [4]f32 = .{ @min(ax, bx) - r, @min(ay, by) - r, @abs(bx - ax) + 2 * r, @abs(by - ay) + 2 * r };
+    var visible = kit.intersectRects(g, bounds);
+    if (seg.clipEnabled()) visible = kit.intersectRects(visible, seg.clip_rect);
+    if (visible[2] <= 0.5 or visible[3] <= 0.5) return null;
+
+    // Keep the glyph-center tolerance independent of how much the clip exposes.
+    const d = atlas_mod.sdSegment(g[0] + g[2] * 0.5, g[1] + g[3] * 0.5, ax, ay, bx, by);
+    if (d >= @min(g[2], g[3]) * 0.35 + r) return null;
+    if (!seg.clipEnabled()) return visible;
+
+    const x, const y, const w, const h = visible;
+    const cx = x + w * 0.5;
+    const cy = y + h * 0.5;
+    const dx = bx - ax;
+    const dy = by - ay;
+    // Centerline intersection requires overlap on x, y and the segment normal.
+    if (@max(ax, bx) >= x and @min(ax, bx) <= x + w and
+        @max(ay, by) >= y and @min(ay, by) <= y + h and
+        @abs((cx - ax) * dy - (cy - ay) * dx) <= (w * @abs(dy) + h * @abs(dx)) * 0.5) return visible;
+
+    // Otherwise the closest pair includes a stroke endpoint or a box corner.
+    if (cpu_raster.sdRoundedBox(ax - cx, ay - cy, w * 0.5, h * 0.5, 0) < r or
+        cpu_raster.sdRoundedBox(bx - cx, by - cy, w * 0.5, h * 0.5, 0) < r) return visible;
+    for ([_]f32{ x, x + w }) |px| {
+        for ([_]f32{ y, y + h }) |py| {
+            if (atlas_mod.sdSegment(px, py, ax, ay, bx, by) < r) return visible;
+        }
     }
-    // Otherwise the glyph straddles one of the 4 border lines!
-    return true;
+    return null;
 }
 
-/// Returns true if a glyph box intersects a thin horizontal/vertical divider rect (height <= 3 or width <= 3).
-fn glyphCrossesDividerRect(g: [4]f32, r: [4]f32) bool {
-    const is_hline = r[3] > 0.0 and r[3] <= 3.0 and r[2] > 16.0;
-    const is_vline = r[2] > 0.0 and r[2] <= 3.0 and r[3] > 16.0;
-    if (!is_hline and !is_vline) return false;
-    const inter = kit.intersectRects(g, r);
-    return inter[2] > 0.5 and inter[3] > 0.5;
-}
-
-/// Returns true if a glyph box intersects a `Kind.segment` line.
-fn glyphCrossesSegment(g: [4]f32, seg: *const instance.Instance) bool {
-    const sx0 = @min(seg.rect[0], seg.rect[2]);
-    const sy0 = @min(seg.rect[1], seg.rect[3]);
-    const sx1 = @max(seg.rect[0], seg.rect[2]);
-    const sy1 = @max(seg.rect[1], seg.rect[3]);
-    const half_w = @max(0.5, seg.border_width * 0.5);
-    const sbox: [4]f32 = .{ sx0 - half_w, sy0 - half_w, (sx1 - sx0) + half_w * 2.0, (sy1 - sy0) + half_w * 2.0 };
-    const inter = kit.intersectRects(g, sbox);
-    if (inter[2] <= 0.5 or inter[3] <= 0.5) return false;
-    // Exact distance from glyph center to segment to avoid false positives on diagonal bounding boxes.
-    const cx = g[0] + g[2] * 0.5;
-    const cy = g[1] + g[3] * 0.5;
-    const d = atlas_mod.sdSegment(cx, cy, seg.rect[0], seg.rect[1], seg.rect[2], seg.rect[3]);
-    const gr = @min(g[2], g[3]) * 0.35;
-    return d < gr + half_w;
-}
-
-/// Evaluates the composited background RGBA at pixel (px, py) from all non-glyph instances
-/// painted strictly below `before_idx`.
+/// Composites rectangle fills and backdrop tints below `before_idx` at the sample point.
 pub fn sampleCompositedBg(
     instances: []const instance.Instance,
     before_idx: usize,
@@ -330,33 +349,40 @@ pub fn sampleCompositedBg(
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         if (k != .rect and k != .backdrop_blur) continue;
         if (inst.clipEnabled()) {
-            if (px < inst.clip_rect[0] or px > inst.clip_rect[0] + inst.clip_rect[2] or
-                py < inst.clip_rect[1] or py > inst.clip_rect[1] + inst.clip_rect[3])
-            {
-                continue;
-            }
+            if (inst.clip_rect[2] <= 0.0 or inst.clip_rect[3] <= 0.0 or
+                px < inst.clip_rect[0] or px > inst.clip_rect[0] + inst.clip_rect[2] or
+                py < inst.clip_rect[1] or py > inst.clip_rect[1] + inst.clip_rect[3]) continue;
         }
-        if (px >= inst.rect[0] and px <= inst.rect[0] + inst.rect[2] and
-            py >= inst.rect[1] and py <= inst.rect[1] + inst.rect[3])
-        {
-            const fill = if (k == .rect and inst.gradientEnabled()) blk: {
-                const nx = (px - inst.rect[0]) / @max(1.0, inst.rect[2]);
-                const ny = (py - inst.rect[1]) / @max(1.0, inst.rect[3]);
-                const cos_a = @cos(inst.shadow_offset_x);
-                const sin_a = @sin(inst.shadow_offset_x);
-                const t = std.math.clamp((nx - 0.5) * cos_a + (ny - 0.5) * sin_a + 0.5, 0.0, 1.0);
-                break :blk theme.Color{
-                    inst.fill_rgba[0] + (inst.border_rgba[0] - inst.fill_rgba[0]) * t,
-                    inst.fill_rgba[1] + (inst.border_rgba[1] - inst.fill_rgba[1]) * t,
-                    inst.fill_rgba[2] + (inst.border_rgba[2] - inst.fill_rgba[2]) * t,
-                    inst.fill_rgba[3] + (inst.border_rgba[3] - inst.fill_rgba[3]) * t,
-                };
-            } else inst.fill_rgba;
-            const a = fill[3];
-            col[0] = fill[0] * a + col[0] * (1.0 - a);
-            col[1] = fill[1] * a + col[1] * (1.0 - a);
-            col[2] = fill[2] * a + col[2] * (1.0 - a);
-        }
+        if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) continue;
+        const half_w = inst.rect[2] * 0.5;
+        const half_h = inst.rect[3] * 0.5;
+        const dx = px - (inst.rect[0] + half_w);
+        const dy = py - (inst.rect[1] + half_h);
+        if (@abs(dx) >= half_w + 0.5 or @abs(dy) >= half_h + 0.5) continue;
+        const max_r = @min(half_w, half_h);
+        var radii: [4]f32 = undefined;
+        for (&radii, inst.radii) |*r, raw| r.* = std.math.clamp(raw, 0.0, max_r);
+        const sd = cpu_raster.sdRoundedBox4(dx, dy, half_w, half_h, radii);
+        const coverage = std.math.clamp(0.5 - sd, 0.0, 1.0);
+        if (coverage <= 0.001) continue;
+
+        const fill = if (k == .rect and inst.gradientEnabled()) blk: {
+            const nx = (px - inst.rect[0]) / @max(1.0, inst.rect[2]);
+            const ny = (py - inst.rect[1]) / @max(1.0, inst.rect[3]);
+            const cos_a = @cos(inst.shadow_offset_x);
+            const sin_a = @sin(inst.shadow_offset_x);
+            const t = std.math.clamp((nx - 0.5) * cos_a + (ny - 0.5) * sin_a + 0.5, 0.0, 1.0);
+            break :blk theme.Color{
+                inst.fill_rgba[0] + (inst.border_rgba[0] - inst.fill_rgba[0]) * t,
+                inst.fill_rgba[1] + (inst.border_rgba[1] - inst.fill_rgba[1]) * t,
+                inst.fill_rgba[2] + (inst.border_rgba[2] - inst.fill_rgba[2]) * t,
+                inst.fill_rgba[3] + (inst.border_rgba[3] - inst.fill_rgba[3]) * t,
+            };
+        } else inst.fill_rgba;
+        const a = fill[3] * coverage;
+        col[0] = fill[0] * a + col[0] * (1.0 - a);
+        col[1] = fill[1] * a + col[1] * (1.0 - a);
+        col[2] = fill[2] * a + col[2] * (1.0 - a);
     }
     return col;
 }
@@ -500,7 +526,7 @@ pub fn verifyInstancesWithPolicy(
             const cx = gbox[0] + gbox[2] * 0.5;
             const cy = gbox[1] + gbox[3] * 0.5;
             if (cx >= 0.0 and cx < viewport_w and cy >= 0.0 and cy < viewport_h) {
-                const bg = sampleCompositedBg(instances, idx, clear_color, cx, cy);
+                const bg = sampleCompositedBg(instances, idx, clear_color, @floor(cx) + 0.5, @floor(cy) + 0.5);
                 const ratio = contrastRatio(inst.fill_rgba, bg);
                 if (ratio < rep.min_contrast_ratio) rep.min_contrast_ratio = ratio;
                 const req = if (inst.rect[3] >= 18.0) @min(min_aa_ratio, 3.0) else min_aa_ratio;
@@ -529,55 +555,36 @@ pub fn verifyInstancesWithPolicy(
                 const okind = std.enums.fromInt(instance.Kind, other.kind) orelse continue;
                 if (okind == .rect or okind == .backdrop_blur) {
                     if (border_hit) continue;
-                    if (glyphCrossesDividerRect(gbox, other.rect)) {
-                        const inter = kit.intersectRects(gbox, other.rect);
-                        if (!isOccludedBetween(instances, j, idx, inter)) {
-                            rep.text_border_overlaps += 1;
-                            border_hit = true;
-                            rep.recordDiagnostic(.{
-                                .kind = .text_border_overlap,
-                                .instance_index = idx_u32,
-                                .other_index = j_u32,
-                                .node_id = inst.node_id,
-                                .rect = inter,
-                            });
-                        }
-                    } else if (other.border_rgba[3] > 0.05 and glyphCrossesRectBorder(gbox, other.rect, other.border_width)) {
-                        const inter = kit.intersectRects(gbox, other.rect);
-                        if (!isOccludedBetween(instances, j, idx, inter)) {
-                            rep.text_border_overlaps += 1;
-                            border_hit = true;
-                            rep.recordDiagnostic(.{
-                                .kind = .text_border_overlap,
-                                .instance_index = idx_u32,
-                                .other_index = j_u32,
-                                .node_id = inst.node_id,
-                                .rect = inter,
-                            });
-                        }
-                    }
+                    const inter = glyphRectOverlap(gbox, other) orelse continue;
+                    if (isOccludedBetween(instances, j, idx, inter)) continue;
+                    rep.text_border_overlaps += 1;
+                    border_hit = true;
+                    rep.recordDiagnostic(.{
+                        .kind = .text_border_overlap,
+                        .instance_index = idx_u32,
+                        .other_index = j_u32,
+                        .node_id = inst.node_id,
+                        .rect = inter,
+                    });
                 } else if (okind == .segment) {
-                    if (seg_hit) continue;
-                    if (other.fill_rgba[3] > 0.25 and glyphCrossesSegment(gbox, other)) {
-                        if (!isOccludedBetween(instances, j, idx, gbox)) {
-                            rep.text_segment_overlaps += 1;
-                            seg_hit = true;
-                            rep.recordDiagnostic(.{
-                                .kind = .text_segment_overlap,
-                                .instance_index = idx_u32,
-                                .other_index = j_u32,
-                                .node_id = inst.node_id,
-                                .rect = gbox,
-                            });
-                        }
-                    }
+                    if (seg_hit or other.fill_rgba[3] <= 0.25) continue;
+                    const inter = glyphSegmentOverlap(gbox, other) orelse continue;
+                    if (isOccludedBetween(instances, j, idx, inter)) continue;
+                    rep.text_segment_overlaps += 1;
+                    seg_hit = true;
+                    rep.recordDiagnostic(.{
+                        .kind = .text_segment_overlap,
+                        .instance_index = idx_u32,
+                        .other_index = j_u32,
+                        .node_id = inst.node_id,
+                        .rect = inter,
+                    });
                 } else if (okind == .glyph) {
                     if (text_hit) continue;
                     const obox = effectiveGlyphBox(other) orelse continue;
-                    // Ignore immediate left-to-right neighbors in the same baseline text run (atlas padding / kerning).
-                    if (idx <= j + 2 and @abs(inst.rect[1] - other.rect[1]) < 0.5 and inst.rect[0] >= other.rect[0] + 1.5) continue;
                     const inter = kit.intersectRects(gbox, obox);
                     if (inter[2] > 2.5 and inter[3] > 2.5) {
+                        if (idx == j + 1 and isKernedNeighbor(other, inst)) continue;
                         if (!isOccludedBetween(instances, j, idx, inter)) {
                             rep.text_text_overlaps += 1;
                             text_hit = true;
@@ -728,8 +735,7 @@ pub const MotionReport = struct {
         }
     }
 
-    /// Returns the sorted, deduplicated list of frame indices that should be rasterized to PNG:
-    /// frame 0, the first/worst anomaly frame(s) if any, and the final settled frame.
+    /// Selects the initial and settled frames plus the first and worst violations, sorted without duplicates.
     pub fn captureFrames(self: *const MotionReport, out: *[4]u32) []const u32 {
         if (self.frames_checked == 0) return out[0..0];
         var len: usize = 0;
@@ -1196,9 +1202,7 @@ pub fn verifyMotionSequence(
     return rep;
 }
 
-/// Renders and PNG-encodes ONLY the frames selected by `report.captureFrames`
-/// (frame 0, anomaly frame(s), and settled final frame), forwarding each encoded PNG
-/// to `sink.onFramePng(frame_index, png_bytes)`. Pure in-memory; zero filesystem I/O.
+/// Encodes the frames selected by `report.captureFrames` in memory and passes each PNG to `sink.onFramePng`.
 /// Callers must ensure `ctx.renderFrame(frame_index)` is idempotent / random-access by `frame_index`.
 pub fn captureAnomalyPngs(
     ctx: anytype,
@@ -1628,6 +1632,155 @@ test "ui verifier randomized fuzz across all 5 overflow modes, nested clips, and
             cpu_raster.rasterizeWithAtlas(&fb, ui.slice(), dark.bg, ga, null);
         }
     }
+}
+
+test "ui verifier regression: glyph in the uncovered corner has white on white contrast" {
+    const white: theme.Color = .{ 1, 1, 1, 1 };
+    const items = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 100, 100 }, .radii = @splat(50), .fill_rgba = .{ 0, 0, 0, 1 } },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 2, 2, 8, 8 }, .fill_rgba = white },
+    };
+    const report = verifyInstances(&items, 100, 100, white, 4.5);
+    try std.testing.expectEqual(1, report.contrast_violations);
+    try std.testing.expectEqual(1.0, report.min_contrast_ratio);
+    try std.testing.expectEqual(ViolationKind.contrast, report.diagnosticSlice()[0].kind);
+}
+
+test "ui verifier regression: asymmetric rounded gradient coverage matches CPU pixel centers" {
+    const white: theme.Color = .{ 1, 1, 1, 1 };
+    const items = [_]instance.Instance{ .{
+        .rect = .{ 0, 0, 16, 16 },
+        .radii = .{ 12, 0, 5, 2 },
+        .flags = instance.Instance.FLAG_GRADIENT,
+        .fill_rgba = .{ 0, 0, 0, 1 },
+        .border_rgba = .{ 0, 0.5, 1, 0.5 },
+    }, .{
+        .kind = @backingInt(instance.Kind.glyph),
+        .rect = .{ 0, 0, 4, 4 },
+        .fill_rgba = white,
+    } };
+    var pixels: [16 * 16 * 4]u8 = undefined;
+    var fb = cpu_raster.Framebuffer.init(16, 16, &pixels);
+    cpu_raster.rasterize(&fb, items[0..1], white);
+    const points = [_][2]usize{ .{ 2, 2 }, .{ 15, 0 }, .{ 15, 15 }, .{ 0, 15 }, .{ 8, 8 } };
+    for (points) |point| {
+        const x, const y = point;
+        const sx = @as(f32, @floatFromInt(x)) + 0.5;
+        const sy = @as(f32, @floatFromInt(y)) + 0.5;
+        const bg = sampleCompositedBg(&items, 1, white, sx, sy);
+        for (bg, 0..) |channel, i| {
+            const rendered = @as(f32, @floatFromInt(pixels[(y * 16 + x) * 4 + i])) / 255.0;
+            try std.testing.expectApproxEqAbs(rendered, channel, 0.5 / 255.0);
+        }
+    }
+    const report = verifyInstances(&items, 16, 16, white, 4.5);
+    const center = sampleCompositedBg(&items, 1, white, 2.5, 2.5);
+    try std.testing.expectEqual(contrastRatio(white, center), report.min_contrast_ratio);
+}
+
+test "ui verifier regression: adjacent labels and severe same-node overlap are reported deterministically" {
+    const white: theme.Color = .{ 1, 1, 1, 1 };
+    const black: theme.Color = .{ 0, 0, 0, 1 };
+    var items = [_]instance.Instance{
+        .{ .node_id = 15, .kind = @backingInt(instance.Kind.glyph), .rect = .{ 10, 10, 20, 16 }, .fill_rgba = white },
+        .{ .node_id = 16, .kind = @backingInt(instance.Kind.glyph), .rect = .{ 12, 10, 20, 16 }, .fill_rgba = white },
+    };
+    const report = verifyInstances(&items, 100, 100, black, 4.5);
+    try std.testing.expectEqual(1, report.text_text_overlaps);
+    const hit = report.diagnosticSlice()[0];
+    try std.testing.expectEqual(ViolationKind.text_text_overlap, hit.kind);
+    try std.testing.expectEqual(1, hit.instance_index);
+    try std.testing.expectEqual(0, hit.other_index);
+    try std.testing.expectEqual(16, hit.node_id);
+    try std.testing.expectEqual([4]f32{ 12, 10, 18, 16 }, hit.rect);
+    const replay = verifyInstances(&items, 100, 100, black, 4.5);
+    try std.testing.expectEqualDeep(report, replay);
+
+    items[1].node_id = 15;
+    try std.testing.expectEqual(1, verifyInstances(&items, 100, 100, black, 4.5).text_text_overlaps);
+    items[1].rect[0] = 27;
+    try std.testing.expect(verifyInstances(&items, 100, 100, black, 4.5).ok());
+    items[1].node_id = 16;
+    try std.testing.expectEqual(1, verifyInstances(&items, 100, 100, black, 4.5).text_text_overlaps);
+}
+
+test "ui verifier regression: atlas kerning needs adjacent glyphs in a compatible run" {
+    const atlas = atlas_mod.MetricGlyphAtlas.init();
+    const black: theme.Color = .{ 0, 0, 0, 1 };
+    var items: [3]instance.Instance = @splat(.{});
+    var count: u32 = 0;
+    try atlas.emitText(&items, &count, "AV", 10, 10, 32, .{ 1, 1, 1, 1 }, null);
+    try std.testing.expectEqual(2, count);
+    try std.testing.expect(kit.intersectRects(items[0].rect, items[1].rect)[2] > 2.5);
+    try std.testing.expect(verifyInstances(items[0..2], 100, 100, black, 4.5).ok());
+    items[2] = items[1];
+    items[1] = .{};
+    try std.testing.expectEqual(1, verifyInstances(&items, 100, 100, black, 4.5).text_text_overlaps);
+    items[1] = items[2];
+    items[1].z_order = 0;
+    try std.testing.expectEqual(1, verifyInstances(items[0..2], 100, 100, black, 4.5).text_text_overlaps);
+    items[1] = items[2];
+    items[1].rect[0] = 12;
+    try std.testing.expectEqual(1, verifyInstances(items[0..2], 100, 100, black, 4.5).text_text_overlaps);
+}
+
+test "ui verifier regression: clipped divider and segment only collide at visible crossings" {
+    const black: theme.Color = .{ 0, 0, 0, 1 };
+    var items = [_]instance.Instance{
+        .{ .flags = instance.Instance.FLAG_CLIP_ENABLED, .fill_rgba = .{ 1, 0, 0, 1 } },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 65, 8, 8, 10 }, .fill_rgba = .{ 1, 1, 1, 1 } },
+    };
+    const line = &items[0];
+    for ([_]instance.Kind{ .rect, .segment }) |kind| {
+        line.kind = @backingInt(kind);
+        line.rect = if (kind == .rect) .{ 0, 12, 100, 1 } else .{ 0, 12, 100, 12 };
+        line.clip_rect = .{ 0, 0, 20, 20 };
+        try std.testing.expect(verifyInstances(&items, 100, 100, black, 4.5).ok());
+        line.clip_rect = .{ 60, 14, 20, 4 };
+        try std.testing.expect(verifyInstances(&items, 100, 100, black, 4.5).ok());
+        line.clip_rect = .{ 66, 0, 3, 20 };
+        const visible = verifyInstances(&items, 100, 100, black, 4.5);
+        try std.testing.expectEqual(1, visible.totalViolations());
+        const hit = visible.diagnosticSlice()[0];
+        const expected: ViolationKind = if (kind == .rect) .text_border_overlap else .text_segment_overlap;
+        try std.testing.expectEqual(expected, hit.kind);
+        try std.testing.expectEqual(66.0, hit.rect[0]);
+        try std.testing.expectEqual(3.0, hit.rect[2]);
+    }
+
+    line.kind = @backingInt(instance.Kind.segment);
+    line.rect = .{ 57, 0, 97, 40 };
+    line.clip_rect = .{ 65, 14, 3, 4 };
+    try std.testing.expect(verifyInstances(&items, 100, 100, black, 4.5).ok());
+    line.clip_rect = .{ 65, 8, 2, 10 };
+    try std.testing.expectEqual(1, verifyInstances(&items, 100, 100, black, 4.5).text_segment_overlaps);
+
+    // Only the stroke thickness or the round end cap reaches the clip.
+    line.border_width = 4;
+    line.clip_rect = .{ 65, 13, 3, 4 };
+    try std.testing.expectEqual(1, verifyInstances(&items, 100, 100, black, 4.5).text_segment_overlaps);
+    line.rect = .{ 0, 12, 67, 12 };
+    line.clip_rect = .{ 68, 11, 2, 2 };
+    try std.testing.expectEqual(1, verifyInstances(&items, 100, 100, black, 4.5).text_segment_overlaps);
+    line.clip_rect = .{ 68.45, 13.45, 1, 1 };
+    try std.testing.expect(verifyInstances(&items, 100, 100, black, 4.5).ok());
+}
+
+test "ui verifier regression: clipping a border does not create a new edge" {
+    const black: theme.Color = .{ 0, 0, 0, 1 };
+    var items = [_]instance.Instance{
+        .{
+            .rect = .{ 0, 12, 100, 32 },
+            .border_rgba = .{ 1, 0, 0, 1 },
+            .border_width = 2,
+            .flags = instance.Instance.FLAG_CLIP_ENABLED,
+            .clip_rect = .{ 0, 14, 100, 25 },
+        },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 65, 8, 8, 10 }, .fill_rgba = .{ 1, 1, 1, 1 } },
+    };
+    try std.testing.expect(verifyInstances(&items, 100, 100, black, 4.5).ok());
+    items[0].clip_rect[1] = 13;
+    try std.testing.expectEqual(1, verifyInstances(&items, 100, 100, black, 4.5).text_border_overlaps);
 }
 
 test "ui_verifier flags low-contrast white text over white end of gradient rect" {

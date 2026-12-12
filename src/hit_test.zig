@@ -19,20 +19,19 @@ pub const InstanceHitResult = struct {
 };
 
 /// Reverse painter's order O(N) spatial hit test over a captured snapshot.
-/// Returns the topmost node whose presented rectangle contains `(x, y)`.
+/// Uses visible bounds for picking and returns the full semantic rectangle.
 pub fn hitTestPoint(snapshot: *const a11y.A11ySnapshot, x: f32, y: f32) ?HitResult {
     assert(std.math.isFinite(x) and std.math.isFinite(y));
     var i: u32 = snapshot.count;
     while (i > 0) {
         i -= 1;
-        const n = &snapshot.nodes[i];
-        const r = n.rect;
-        if (x >= r[0] and x <= r[0] + r[2] and y >= r[1] and y <= r[1] + r[3]) {
+        const n = snapshot.visualNode(i);
+        if (layout.containsPoint(n.hitRect(), x, y)) {
             return .{
                 .node_id = n.id,
                 .role = n.role,
                 .focusable = n.focusable,
-                .rect = r,
+                .rect = n.rect,
             };
         }
     }
@@ -51,33 +50,17 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
         const inst = &instances[i];
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow and k != .image) continue;
-        if (inst.clipEnabled()) {
-            const cr = inst.clip_rect;
-            if (!std.math.isFinite(cr[0]) or !std.math.isFinite(cr[1]) or !std.math.isFinite(cr[2]) or !std.math.isFinite(cr[3])) continue;
-            if (cr[2] <= 0.0 or cr[3] <= 0.0) continue;
-            const clip_x1 = cr[0] + cr[2];
-            const clip_y1 = cr[1] + cr[3];
-            if (!std.math.isFinite(clip_x1) or !std.math.isFinite(clip_y1)) continue;
-            if (x < cr[0] or x > clip_x1 or y < cr[1] or y > clip_y1) continue;
+        if (!layout.instanceContainsPoint(inst, x, y)) continue;
+        if (inst.node_id != 0) {
+            return .{
+                .node_id = inst.node_id,
+                .instance_index = @intCast(i),
+                .kind = k,
+                .rect = inst.rect,
+            };
         }
-        const r = inst.rect;
-        if (!std.math.isFinite(r[0]) or !std.math.isFinite(r[1]) or !std.math.isFinite(r[2]) or !std.math.isFinite(r[3])) continue;
-        if (r[2] <= 0.0 or r[3] <= 0.0) continue;
-        const rx1 = r[0] + r[2];
-        const ry1 = r[1] + r[3];
-        if (!std.math.isFinite(rx1) or !std.math.isFinite(ry1)) continue;
-        if (x >= r[0] and x <= rx1 and y >= r[1] and y <= ry1) {
-            if (inst.node_id != 0) {
-                return .{
-                    .node_id = inst.node_id,
-                    .instance_index = @intCast(i),
-                    .kind = k,
-                    .rect = r,
-                };
-            }
-            if ((k == .rect or k == .backdrop_blur) and std.math.isFinite(inst.fill_rgba[3]) and inst.fill_rgba[3] >= 0.99) {
-                return null;
-            }
+        if ((k == .rect or k == .backdrop_blur) and std.math.isFinite(inst.fill_rgba[3]) and inst.fill_rgba[3] >= 0.99) {
+            return null;
         }
     }
     return null;
@@ -189,6 +172,32 @@ test "hit test picks topmost node, respects Instance clip and opaque modal occlu
     try std.testing.expectEqual(@as(?u32, 202), hitTestWidgetId(&insts, 130, 30));
     // Clipped right half of 202 falls through to opaque modal (node_id=0), blocking click-through to 101.
     try std.testing.expectEqual(@as(?u32, null), hitTestWidgetId(&insts, 170, 30));
+}
+
+test "independent shared-edge hits follow painter order inside a half-open scissor" {
+    const first: instance.Instance = .{ .node_id = 1, .rect = .{ 0, 0, 20, 20 } };
+    for ([_][2]f32{ .{ 20, 0 }, .{ 0, 20 } }) |offset| {
+        const second: instance.Instance = .{ .node_id = 2, .rect = .{ offset[0], offset[1], 20, 20 } };
+        const x = 10 + offset[0] / 2;
+        const y = 10 + offset[1] / 2;
+        var pair = [_]instance.Instance{ first, second };
+        for ([_]bool{ false, true }) |clipped| {
+            for (&pair) |*inst| {
+                inst.flags = if (clipped) instance.Instance.FLAG_CLIP_ENABLED else 0;
+                inst.clip_rect = .{ 0, 0, 30, 30 };
+            }
+            try std.testing.expectEqual(@as(?u32, 2), hitTest(&pair, x, y));
+            try std.testing.expectEqual(@as(?u32, 1), hitTest(&.{ pair[1], pair[0] }, x, y));
+            const far_hit: ?u32 = if (clipped) null else 2;
+            try std.testing.expectEqual(far_hit, hitTest(&pair, 10 + offset[0], 10 + offset[1]));
+        }
+
+        // Abutting the clip from outside leaves an empty intersection.
+        var touching = first;
+        touching.flags = instance.Instance.FLAG_CLIP_ENABLED;
+        touching.clip_rect = second.rect;
+        try std.testing.expectEqual(@as(?u32, null), hitTest(&.{touching}, x, y));
+    }
 }
 
 test "hitTest handles empty slices, non-finite inputs, degenerate rects, and translucent overlays" {
