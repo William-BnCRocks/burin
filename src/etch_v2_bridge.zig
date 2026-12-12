@@ -689,7 +689,7 @@ pub const MobileReviewBridge = struct {
                         };
                     },
                     .touch_batch => {
-                        const batch = try WireTouchBatch.decode(payload, self.surface.surface_id);
+                        var batch = try WireTouchBatch.decode(payload, self.surface.surface_id);
                         self.rx_reliable_seq = hdr.seq;
                         if (hdr.frame.surface_incarnation != latest.surface_incarnation) {
                             self.stats.stale_incarnation_rejections += 1;
@@ -700,14 +700,17 @@ pub const MobileReviewBridge = struct {
                                 .latest_frame = latest,
                             };
                         }
-                        const is_latched_cont = self.isLatchedContinuationBatch(&batch);
+                        const spatial = (batch.flags & WireTouchBatch.FLAG_RESOLVE_SPATIAL) != 0;
+                        // Filtering must never promote a sibling to the action target.
+                        const primary = batch.primaryPoint();
+                        const is_latched_cont = self.prepareTouchBatch(&batch, spatial);
                         const frame_retained = if (latest.presentation_frame_id == 0)
                             hdr.frame.presentation_frame_id == 0
                         else
                             hdr.frame.presentation_frame_id != 0 and
                                 self.surface.findRetainedSnapshot(hdr.frame.presentation_frame_id) != null;
                         if (!is_latched_cont and !frame_retained) {
-                            const released = self.releaseTerminalTouches(&batch);
+                            const released = self.finishRejectedTouches(&batch);
                             self.stats.expired_frame_rejections += 1;
                             self.assertInvariants();
                             return .{
@@ -717,10 +720,20 @@ pub const MobileReviewBridge = struct {
                                 .forwarded_touches = released,
                             };
                         }
-                        const primary_idx = batch.primaryPointIndex();
-                        var resolved: ?etch_v2.ActionOutcome = null;
-                        var primary_latched_cont: ?etch_v2.GestureOutcome = null;
-                        for (batch.slice(), 0..) |pt, idx| {
+                        var resolved: ?etch_v2.ActionOutcome = if (spatial)
+                            .{ .status = .target_not_found, .latest_frame = latest }
+                        else
+                            null;
+                        if (batch.count == 0) {
+                            self.assertInvariants();
+                            return .{
+                                .kind = .touch_rejected_action,
+                                .header = hdr,
+                                .latest_frame = latest,
+                                .action_outcome = resolved,
+                            };
+                        }
+                        for (batch.slice()) |pt| {
                             if (pt.phase != @backingInt(mobile.TouchPhase.began) and
                                 self.surface.findLatchedGesture(pt.touch_id) != null)
                             {
@@ -742,21 +755,16 @@ pub const MobileReviewBridge = struct {
                                         .forwarded_touches = cancelled,
                                     };
                                 }
-                                if (idx == primary_idx) {
-                                    primary_latched_cont = cont;
+                                if (spatial and pt.touch_id == primary.touch_id and cont.target_node_id != 0) {
+                                    resolved = .{
+                                        .status = .accepted,
+                                        .resolved_node_id = cont.target_node_id,
+                                        .latest_frame = cont.latest_frame,
+                                    };
                                 }
                             }
                         }
-                        if (primary_latched_cont) |primary_cont| {
-                            if ((batch.flags & WireTouchBatch.FLAG_RESOLVE_SPATIAL) != 0 and batch.count > 0) {
-                                resolved = .{
-                                    .status = if (primary_cont.target_node_id != 0) .accepted else .target_not_found,
-                                    .resolved_node_id = primary_cont.target_node_id,
-                                    .latest_frame = primary_cont.latest_frame,
-                                };
-                            }
-                        } else if ((batch.flags & WireTouchBatch.FLAG_RESOLVE_SPATIAL) != 0 and batch.count > 0) {
-                            const primary = batch.points[primary_idx];
+                        if (spatial and primary.phase == @backingInt(mobile.TouchPhase.began)) {
                             const outcome = self.surface.resolveSpatialAction(
                                 hdr.frame.surface_incarnation,
                                 hdr.frame.presentation_frame_id,
@@ -768,7 +776,7 @@ pub const MobileReviewBridge = struct {
                             resolved = outcome;
                             switch (outcome.status) {
                                 .expired_frame => {
-                                    const released = self.releaseTerminalTouches(&batch);
+                                    const released = self.finishRejectedTouches(&batch);
                                     self.assertInvariants();
                                     return .{
                                         .kind = .touch_rejected_expired_frame,
@@ -788,7 +796,7 @@ pub const MobileReviewBridge = struct {
                                     };
                                 },
                                 .stale_generation, .target_disabled, .unsupported_action => {
-                                    const released = self.releaseTerminalTouches(&batch);
+                                    const released = self.finishRejectedTouches(&batch);
                                     self.assertInvariants();
                                     return .{
                                         .kind = .touch_rejected_action,
@@ -806,7 +814,7 @@ pub const MobileReviewBridge = struct {
                         else
                             0;
                         var forwarded: u8 = 0;
-                        for (batch.slice(), 0..) |pt, idx| {
+                        for (batch.slice()) |pt| {
                             if (self.mobile_state.injectTouch(pt)) {
                                 if (pt.phase == @backingInt(mobile.TouchPhase.began)) {
                                     if (self.surface.findLatchedGesture(pt.touch_id) != null) {
@@ -816,7 +824,7 @@ pub const MobileReviewBridge = struct {
                                         hdr.frame.surface_incarnation,
                                         hdr.frame.presentation_frame_id,
                                         pt.touch_id,
-                                        if (idx == primary_idx) resolved_node_id else 0,
+                                        if (pt.touch_id == primary.touch_id) resolved_node_id else 0,
                                     );
                                     if (latch_out.status != .accepted) {
                                         var cancel_pt = pt;
@@ -889,27 +897,46 @@ pub const MobileReviewBridge = struct {
         }
     }
 
-    fn isLatchedContinuationBatch(self: *const MobileReviewBridge, batch: *const WireTouchBatch) bool {
-        const pts = batch.slice();
-        if (pts.len == 0) return false;
-        for (pts) |pt| {
-            if (pt.phase == @backingInt(mobile.TouchPhase.began)) return false;
-            if (self.surface.findLatchedGesture(pt.touch_id) == null) return false;
+    /// Keep raw move-only tracking separate from spatial gestures. Only a batch
+    /// composed entirely of latched continuations may outlive its frame.
+    fn prepareTouchBatch(self: *const MobileReviewBridge, batch: *WireTouchBatch, spatial: bool) bool {
+        var continuation = true;
+        var kept: u8 = 0;
+        for (batch.slice(), 0..) |pt, i| {
+            if (pt.phase == @backingInt(mobile.TouchPhase.began)) {
+                continuation = false;
+            } else if (self.surface.findLatchedGesture(pt.touch_id) == null) {
+                if (spatial) {
+                    if (pt.phase == @backingInt(mobile.TouchPhase.moved)) continue;
+                    // A terminal phase may still need to release a raw tracking slot.
+                    for (self.mobile_state.touches) |slot| {
+                        if (slot.surface_id == pt.surface_id and slot.touch_id == pt.touch_id) break;
+                    } else continue;
+                }
+                continuation = false;
+            }
+            if (kept != i) batch.points[kept] = pt;
+            kept += 1;
         }
-        return true;
+        batch.count = kept;
+        return continuation and kept != 0;
     }
 
-    fn releaseTerminalTouches(self: *MobileReviewBridge, batch: *const WireTouchBatch) u8 {
+    fn finishRejectedTouches(self: *MobileReviewBridge, batch: *const WireTouchBatch) u8 {
         var released: u8 = 0;
         for (batch.slice()) |pt| {
-            if (pt.phase == @backingInt(mobile.TouchPhase.ended) or
+            if (pt.phase == @backingInt(mobile.TouchPhase.began)) {
+                // A rejected restart must not leave the previous contact's latch alive.
+                if (self.surface.findLatchedGesture(pt.touch_id) == null) continue;
+                var cancel = pt;
+                cancel.phase = @backingInt(mobile.TouchPhase.cancelled);
+                _ = self.mobile_state.injectTouch(cancel);
+            } else if (pt.phase == @backingInt(mobile.TouchPhase.ended) or
                 pt.phase == @backingInt(mobile.TouchPhase.cancelled))
             {
-                if (self.mobile_state.injectTouch(pt)) {
-                    released += 1;
-                }
-                _ = self.surface.endGesture(self.surface.frame.surface_incarnation, pt.touch_id);
-            }
+                if (self.mobile_state.injectTouch(pt)) released += 1;
+            } else continue;
+            _ = self.surface.endGesture(self.surface.frame.surface_incarnation, pt.touch_id);
         }
         return released;
     }
@@ -1042,6 +1069,99 @@ test "etch_v2_bridge: device_caps updates MobileState and rejects out-of-order r
     try std.testing.expectEqual(@as(u64, 1), receiver.stats.reliable_inputs_rejected_seq);
 }
 
+test "etch_v2_bridge: spatial input expires when semantic publication exceeds snapshot capacity" {
+    const host = try std.testing.allocator.create(MobileReviewBridge);
+    defer std.testing.allocator.destroy(host);
+    try host.initInPlace(31, .{});
+
+    var nodes: [etch_v2.MAX_SURFACE_NODES + 1]etch_v2.SemanticNode = undefined;
+    for (&nodes, 0..) |*node, i| {
+        node.* = .init(@intCast(100 + i), "Over", .uiButton(), true, .{ 0, 0, 100, 40 });
+    }
+    const media: MediaFramePayloadHeader = .{ .width = 1, .height = 1, .stride_bytes = 4 };
+    const action: WireSemanticAction = .{ .action_kind = .invoke, .x = 50, .y = 20, .flags = WireSemanticAction.FLAG_SPATIAL };
+    var buf: [128]u8 = undefined;
+    host.publishSemantic(nodes[0..etch_v2.MAX_SURFACE_NODES]);
+    _ = try host.encodeMediaFramePacket(media, "rgba", true, &buf);
+    const full = host.currentFrame();
+    const hit = try host.ingestPacket(try host.encodeSemanticActionPacket(full, action, &buf));
+    try std.testing.expectEqual(etch_v2.ActionStatus.accepted, hit.action_outcome.?.status);
+    try std.testing.expectEqual(@as(u32, 100 + etch_v2.MAX_SURFACE_NODES - 1), hit.action_outcome.?.resolved_node_id);
+
+    host.publishSemantic(&nodes);
+    for ([_]bool{ false, true }) |retain| {
+        const packet = try host.encodeMediaFramePacket(media, "rgba", retain, &buf);
+        const frame = (try etch_v2.MultiplexHeader.fromBytes(packet[0..64], packet[64..])).frame;
+        try std.testing.expectEqual(@as(u64, 0), frame.hit_test_snapshot_id);
+        const miss = try host.ingestPacket(try host.encodeSemanticActionPacket(frame, action, &buf));
+        try std.testing.expectEqual(etch_v2.ActionStatus.expired_frame, miss.action_outcome.?.status);
+    }
+}
+
+test "etch_v2_bridge: rejected spatial contacts stay inert until a fresh begin" {
+    const host = try std.testing.allocator.create(MobileReviewBridge);
+    defer std.testing.allocator.destroy(host);
+    try host.initInPlace(31, .{});
+    host.publishSemantic(&.{
+        .init(20, "Disabled", .uiButton(), false, .{ 120, 10, 80, 80 }),
+        .init(30, "Enabled", .uiButton(), true, .{ 230, 10, 80, 80 }),
+    });
+    const frame = host.surface.presentFrame(390, 844, 0, true);
+    const replay = try std.testing.allocator.create(MobileReviewBridge);
+    defer std.testing.allocator.destroy(replay);
+    replay.* = host.*;
+
+    var buf: [128]u8 = undefined;
+    var batch: WireTouchBatch = .{ .count = 1, .flags = WireTouchBatch.FLAG_RESOLVE_SPATIAL, .viewport_w = 390, .viewport_h = 844 };
+    batch.points[0] = .{ .touch_id = 7, .logical_x = 150, .logical_y = 40 };
+    const initial = host.mobile_state.stateHash64();
+    for ([_]mobile.TouchPhase{ .began, .moved, .ended, .cancelled }) |phase| {
+        batch.points[0].phase = @backingInt(phase);
+        const packet = try host.encodeTouchBatchPacket(frame, &batch, &buf);
+        const result = try host.ingestPacket(packet);
+        try std.testing.expectEqualDeep(result, try replay.ingestPacket(packet));
+        try std.testing.expectEqual(IngestOutcomeKind.touch_rejected_action, result.kind);
+        try std.testing.expectEqual(@as(u8, 0), result.forwarded_touches);
+        const action = result.action_outcome.?;
+        if (phase == .began) {
+            try std.testing.expectEqual(etch_v2.ActionStatus.target_disabled, action.status);
+            try std.testing.expectEqual(@as(u32, 20), action.resolved_node_id);
+        } else {
+            try std.testing.expectEqual(etch_v2.ActionStatus.target_not_found, action.status);
+            try std.testing.expectEqual(@as(u32, 0), action.resolved_node_id);
+        }
+        try std.testing.expectEqual(initial, host.mobile_state.stateHash64());
+        try std.testing.expectEqual(initial, replay.mobile_state.stateHash64());
+        try std.testing.expectEqual(@as(usize, 0), host.surface.latched_gesture_count);
+        batch.points[0].logical_x = 260;
+    }
+
+    for ([_]mobile.TouchPhase{ .began, .ended }) |phase| {
+        batch.points[0].phase = @backingInt(phase);
+        const packet = try host.encodeTouchBatchPacket(frame, &batch, &buf);
+        const result = try host.ingestPacket(packet);
+        try std.testing.expectEqualDeep(result, try replay.ingestPacket(packet));
+        try std.testing.expectEqual(IngestOutcomeKind.touch_forwarded, result.kind);
+        try std.testing.expectEqual(etch_v2.ActionStatus.accepted, result.action_outcome.?.status);
+        try std.testing.expectEqual(@as(u32, 30), result.action_outcome.?.resolved_node_id);
+        try std.testing.expectEqual(host.mobile_state.stateHash64(), replay.mobile_state.stateHash64());
+    }
+    try std.testing.expectEqual(@as(u8, 0), host.mobile_state.active_touch_count);
+    try std.testing.expectEqual(@as(usize, 0), host.surface.latched_gesture_count);
+
+    // A raw move may track a contact without granting it an action target.
+    batch.flags = 0;
+    batch.points[0].phase = @backingInt(mobile.TouchPhase.moved);
+    const raw = try host.ingestPacket(try host.encodeTouchBatchPacket(frame, &batch, &buf));
+    try std.testing.expect(raw.action_outcome == null);
+    try std.testing.expectEqual(@as(u8, 1), host.mobile_state.active_touch_count);
+    batch.flags = WireTouchBatch.FLAG_RESOLVE_SPATIAL;
+    batch.points[0].phase = @backingInt(mobile.TouchPhase.cancelled);
+    const cancel = try host.ingestPacket(try host.encodeTouchBatchPacket(frame, &batch, &buf));
+    try std.testing.expectEqual(etch_v2.ActionStatus.target_not_found, cancel.action_outcome.?.status);
+    try std.testing.expectEqual(@as(u8, 0), host.mobile_state.active_touch_count);
+}
+
 test "etch_v2_bridge: portable 2-button scroll acceptance test prevents stale tap misrouting" {
     var host = try MobileReviewBridge.init(11, .{
         .platform = .ios,
@@ -1134,6 +1254,9 @@ test "etch_v2_bridge: portable 2-button scroll acceptance test prevents stale ta
     }, &pixels, true, &media_buf);
     const latest = host.currentFrame();
 
+    // Start on B, then reuse the same contact ID for a rejected press on A.
+    const restart = try host.ingestPacket(try host.encodeTouchBatchPacket(latest, &batch, &touch_buf));
+    try std.testing.expectEqual(@as(u32, 102), restart.action_outcome.?.resolved_node_id);
     var disabled_batch = batch;
     disabled_batch.points[0].logical_x = 50.0;
     disabled_batch.points[0].logical_y = 30.0;
@@ -1142,6 +1265,13 @@ test "etch_v2_bridge: portable 2-button scroll acceptance test prevents stale ta
     try std.testing.expectEqual(IngestOutcomeKind.touch_rejected_action, disabled_touch_res.kind);
     try std.testing.expectEqual(@as(u8, 0), disabled_touch_res.forwarded_touches);
     try std.testing.expectEqual(etch_v2.ActionStatus.target_disabled, disabled_touch_res.action_outcome.?.status);
+    var release = batch;
+    release.points[0].phase = @backingInt(mobile.TouchPhase.ended);
+    const rejected = try host.ingestPacket(try host.encodeTouchBatchPacket(latest, &release, &touch_buf));
+    try std.testing.expectEqual(IngestOutcomeKind.touch_rejected_action, rejected.kind);
+    try std.testing.expectEqual(@as(u8, 0), rejected.forwarded_touches);
+    try std.testing.expectEqual(@as(u8, 0), host.mobile_state.active_touch_count);
+    try std.testing.expectEqual(@as(usize, 0), host.surface.latched_gesture_count);
 
     var act_buf: [128]u8 = undefined;
     const act_pkt = try host.encodeSemanticActionPacket(latest, .{
@@ -1437,6 +1567,21 @@ test "etch_v2_bridge: latched continuation keeps original target over disabled/o
     var end_second: WireTouchBatch = .{ .count = 1, .viewport_w = 390, .viewport_h = 844 };
     end_second.points[0] = .{ .touch_id = 8, .surface_id = 31, .phase = @backingInt(mobile.TouchPhase.ended), .is_primary = 0, .logical_x = 260, .logical_y = 40 };
     _ = try host.ingestPacket(try host.encodeTouchBatchPacket(f_origin, &end_second, &tbuf));
+
+    // A late move from the released contact must not inherit or displace the active drag.
+    var late = mixed_batch;
+    late.points[0] = end_second.points[0];
+    late.points[0].phase = @backingInt(mobile.TouchPhase.moved);
+    late.points[1] = mixed_batch.points[0];
+    late.points[1].is_primary = 0;
+    const orphan = try host.ingestPacket(try host.encodeTouchBatchPacket(f_origin, &late, &tbuf));
+    try std.testing.expectEqual(@as(u8, 1), orphan.forwarded_touches);
+    try std.testing.expectEqual(etch_v2.ActionStatus.target_not_found, orphan.action_outcome.?.status);
+    try std.testing.expectEqual(@as(u8, 1), host.mobile_state.active_touch_count);
+    late.points[1].is_primary = 1;
+    const drag = try host.ingestPacket(try host.encodeTouchBatchPacket(f_origin, &late, &tbuf));
+    try std.testing.expectEqual(@as(u8, 1), drag.forwarded_touches);
+    try std.testing.expectEqual(@as(u32, 10), drag.action_outcome.?.resolved_node_id);
 
     var dup_batch: WireTouchBatch = .{ .count = 2, .viewport_w = 390, .viewport_h = 844 };
     dup_batch.points[0] = .{ .touch_id = 7, .surface_id = 31, .phase = @backingInt(mobile.TouchPhase.ended), .is_primary = 1, .logical_x = 40, .logical_y = 40 };

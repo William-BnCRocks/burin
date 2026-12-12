@@ -384,7 +384,7 @@ pub const HitTestSnapshot = struct {
 
     pub fn matchesLiveSurface(self: *const HitTestSnapshot, surface: *const a11y.ActionSurface) bool {
         const live_count: usize = @intCast(surface.count);
-        if (!self.valid or live_count > MAX_SURFACE_NODES or self.item_count != live_count) return false;
+        if (!self.valid or surface.truncated or live_count > MAX_SURFACE_NODES or self.item_count != live_count) return false;
         for (0..live_count) |i| {
             const a = &self.items[i];
             const b = &surface.items[i];
@@ -642,21 +642,28 @@ pub const DualTrackSurface = struct {
     pub fn publishSemantic(self: *DualTrackSurface, new_nodes: []const SemanticNode) void {
         var items: [MAX_SURFACE_NODES]a11y.ActionItem = @splat(.{});
         var count: usize = 0;
-        for (new_nodes) |raw| {
+        var dropped: u32 = 0;
+        nodes: for (new_nodes, 0..) |*raw, i| {
             if (raw.node_id == 0) continue;
-            var dup = false;
-            for (items[0..count]) |existing| {
-                if (existing.action_id == raw.node_id) {
-                    dup = true;
-                    break;
-                }
+            for (items[0..count]) |*existing| {
+                if (existing.action_id == raw.node_id) continue :nodes;
             }
-            if (dup) continue;
-            if (count >= MAX_SURFACE_NODES) break;
+            if (count == items.len) {
+                // Match ActionSurface.publish's distinct-ID drop count.
+                for (new_nodes[MAX_SURFACE_NODES..i]) |*prior| {
+                    if (prior.node_id == raw.node_id) continue :nodes;
+                }
+                dropped +|= 1;
+                continue;
+            }
             items[count] = raw.toActionItem();
             count += 1;
         }
         self.publishActionItems(items[0..count]);
+        if (dropped != 0) {
+            self.action_surface.truncated = true;
+            self.action_surface.dropped_count +|= dropped;
+        }
     }
 
     /// Presents a new visual frame. Overwrites any unread media frame (counting it as dropped)
@@ -677,7 +684,7 @@ pub const DualTrackSurface = struct {
         self.frame.action_gen = self.action_surface.generation;
         self.frame.presentation_frame_id += 1;
         const live_count: usize = @intCast(self.action_surface.count);
-        if (retain_hit_test_snapshot and live_count <= MAX_SURFACE_NODES) {
+        if (retain_hit_test_snapshot and !self.action_surface.truncated and live_count <= MAX_SURFACE_NODES) {
             self.frame.hit_test_snapshot_id = self.next_hit_test_snapshot_id;
             self.next_hit_test_snapshot_id +|= 1;
             const slot = self.snapshot_write_cursor;
@@ -694,8 +701,7 @@ pub const DualTrackSurface = struct {
             self.has_retained_snapshot = true;
             self.snapshot_write_cursor = (slot + 1) % MAX_RETAINED_SNAPSHOTS;
         } else if (retain_hit_test_snapshot) {
-            // Surface exceeds MAX_SURFACE_NODES; do not retain a truncated hit-test snapshot
-            // so spatial clicks referencing this frame safely return .expired_frame.
+            // A missing topmost control could expose an occluded target.
             self.frame.hit_test_snapshot_id = 0;
         } else if (self.has_retained_snapshot) {
             const snap = &self.snapshots[self.last_retained_snapshot_slot];
@@ -1755,15 +1761,68 @@ test "DualTrackSurface.presentFrame does not retain truncated hit-test snapshot 
         // Place all items overlapping at (0, 0, 100, 40) so dropping the topmost item would mis-hit an occluded item.
         items[i] = a11y.ActionItem.init(@intCast(100 + i), "Over", true, .{ 0, 0, 100, 40 });
     }
+    surf.publishActionItems(items[0..MAX_SURFACE_NODES]);
+    const full = surf.presentFrame(320, 240, 0, true);
+    try std.testing.expect(full.hit_test_snapshot_id != 0);
+    const hit = surf.resolveSpatialAction(full.surface_incarnation, full.presentation_frame_id, 50, 20, .invoke);
+    try std.testing.expectEqual(ActionStatus.accepted, hit.status);
+    try std.testing.expectEqual(@as(u32, 100 + MAX_SURFACE_NODES - 1), hit.resolved_node_id);
+
     surf.publishActionItems(&items);
     try std.testing.expectEqual(@as(u32, MAX_SURFACE_NODES + 1), surf.action_surface.count);
+    for ([_]bool{ false, true }) |retain| {
+        const f = surf.presentFrame(320, 240, 0xCAFE, retain);
+        try std.testing.expectEqual(@as(u64, 0), f.hit_test_snapshot_id);
+        try std.testing.expect(surf.findRetainedSnapshot(f.presentation_frame_id) == null);
+        const res = surf.resolveSpatialAction(f.surface_incarnation, f.presentation_frame_id, 50, 20, .invoke);
+        try std.testing.expectEqual(ActionStatus.expired_frame, res.status);
+    }
+}
 
-    const f = surf.presentFrame(320, 240, 0xCAFE, true);
-    try std.testing.expectEqual(@as(u64, 0), f.hit_test_snapshot_id);
-    try std.testing.expect(surf.findRetainedSnapshot(f.presentation_frame_id) == null);
+test "publishSemantic only retains or extends complete frames at the distinct node limit" {
+    const surf = try std.testing.allocator.create(DualTrackSurface);
+    defer std.testing.allocator.destroy(surf);
+    surf.initInPlace(1, ActionCapabilities.uiButton(), .media_frame);
 
-    const res = surf.resolveSpatialAction(f.surface_incarnation, f.presentation_frame_id, 50.0, 20.0, .invoke);
-    try std.testing.expectEqual(ActionStatus.expired_frame, res.status);
+    var nodes: [MAX_SURFACE_NODES + 5]SemanticNode = undefined;
+    for (nodes[0..MAX_SURFACE_NODES], 0..) |*node, i| {
+        node.* = SemanticNode.init(@intCast(100 + i), "Over", .uiButton(), true, .{ 0, 0, 100, 40 });
+    }
+    nodes[MAX_SURFACE_NODES] = .{};
+    nodes[MAX_SURFACE_NODES + 1] = nodes[0];
+    nodes[MAX_SURFACE_NODES + 2] = .init(200, "Over", .uiButton(), true, .{ 0, 0, 100, 40 });
+    nodes[MAX_SURFACE_NODES + 3] = nodes[MAX_SURFACE_NODES + 2];
+    nodes[MAX_SURFACE_NODES + 4] = .init(201, "Top", .uiButton(), true, .{ 0, 0, 100, 40 });
+
+    surf.publishSemantic(nodes[0..MAX_SURFACE_NODES]);
+    const full = surf.presentFrame(320, 240, 1, true);
+    try std.testing.expect(full.hit_test_snapshot_id != 0);
+    surf.publishSemantic(nodes[0 .. MAX_SURFACE_NODES + 2]);
+    const extended = surf.presentFrame(320, 240, 2, false);
+    try std.testing.expectEqual(full.hit_test_snapshot_id, extended.hit_test_snapshot_id);
+
+    // The published prefix still matches the retained frame.
+    surf.publishSemantic(&nodes);
+    try std.testing.expect(surf.action_surface.truncated);
+    try std.testing.expectEqual(@as(u32, 2), surf.action_surface.dropped_count);
+    for ([_]bool{ false, true }) |retain| {
+        const overflow = surf.presentFrame(320, 240, 3, retain);
+        try std.testing.expectEqual(@as(u64, 0), overflow.hit_test_snapshot_id);
+        try std.testing.expect(surf.findRetainedSnapshot(overflow.presentation_frame_id) == null);
+        const miss = surf.resolveSpatialAction(overflow.surface_incarnation, overflow.presentation_frame_id, 50, 20, .invoke);
+        try std.testing.expectEqual(ActionStatus.expired_frame, miss.status);
+    }
+
+    const previous = surf.resolveSpatialAction(extended.surface_incarnation, extended.presentation_frame_id, 50, 20, .invoke);
+    try std.testing.expectEqual(ActionStatus.accepted, previous.status);
+    try std.testing.expectEqual(@as(u32, 100 + MAX_SURFACE_NODES - 1), previous.resolved_node_id);
+    surf.publishSemantic(nodes[0..MAX_SURFACE_NODES]);
+    try std.testing.expect(!surf.action_surface.truncated);
+    try std.testing.expectEqual(@as(u32, 0), surf.action_surface.dropped_count);
+    const gap = surf.presentFrame(320, 240, 4, false);
+    try std.testing.expectEqual(@as(u64, 0), gap.hit_test_snapshot_id);
+    const recovered = surf.presentFrame(320, 240, 5, true);
+    try std.testing.expect(recovered.hit_test_snapshot_id > full.hit_test_snapshot_id);
 }
 
 test "DualTrackSurface gesture latching survives frame expiry and action_gen churn and clears on recreate" {
