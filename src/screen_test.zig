@@ -88,19 +88,27 @@ const Pixels = struct {
 
 fn samples(raw: *const instance.Instance, scale: f32, cover: bool) ?Pixels {
     const inst = cpu.tryScaleInstanceForFb(raw, scale) orelse return null;
+    const image = inst.kind == @backingInt(instance.Kind.image);
+    // drawImage skips the entire quad, including its border, for empty UVs.
+    if (image and (inst.radii[2] <= inst.radii[0] or inst.radii[3] <= inst.radii[1])) return null;
     const r = shapeBounds(&inst, 1);
     var inset: f32 = 0;
     if (cover) {
-        // Only count the inscribed rectangle. Image radii are atlas UVs.
-        const radius = if (inst.kind == @backingInt(instance.Kind.image)) inst.shadow_offset_x else @max(inst.radii[0], inst.radii[1], inst.radii[2], inst.radii[3]);
-        inset = 0.293 * std.math.clamp(radius, 0, @min(r[2], r[3]) / 2);
+        // Rect, image and backdrop fills reach full coverage at signed
+        // distance -0.5. Inscribe a box in that smaller rounded shape.
+        const radius = if (image) inst.shadow_offset_x else @max(inst.radii[0], inst.radii[1], inst.radii[2], inst.radii[3]);
+        const outer = std.math.clamp(radius, 0, @min(r[2], r[3]) / 2);
+        inset = 0.5 + 0.293 * @max(0, outer - 0.5);
     }
     const clip = if (inst.clipEnabled()) inst.clip_rect else r;
     const left = @max(r[0] + inset, clip[0]);
     const top = @max(r[1] + inset, clip[1]);
     const right = @min(r[0] + r[2] - inset, clip[0] + clip[2]);
     const bottom = @min(r[1] + r[3] - inset, clip[1] + clip[3]);
-    if (left >= right or top >= bottom) return null;
+    // A one-pixel fill can shrink to one fully covered center. The clip
+    // itself must have positive area and both of its edges stay inclusive.
+    if (clip[2] <= 0 or clip[3] <= 0) return null;
+    if (!cover and (left >= right or top >= bottom)) return null;
     const box = Pixels{
         .left = @ceil(left - 0.5),
         .top = @ceil(top - 0.5),
@@ -205,7 +213,7 @@ fn checkTarget(scale: f32, instances: []const instance.Instance, item: *const a1
 }
 
 /// Check geometry, labels and center hits for a published interactive frame.
-/// Coverage approximates rounded fills by their inscribed rectangles, images
+/// Coverage counts only fully covered interiors and approximates images
 /// by tint alpha and backdrop blur by replacement regardless of tint or scratch.
 /// This structural check cannot establish pixel visibility. Compare rendered frames for that.
 pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance, clear_color: [4]f32, actions: *const a11y.ActionSurface) !void {
@@ -706,4 +714,60 @@ test "65 hidden icons cannot prove visibility or exclude a separate visible icon
     try testing.expectError(error.InvisibleControl, verify(vp, scene[0..131], black, &live));
     scene[131] = .{ .rect = .{ 170, 15, 10, 10 }, .fill_rgba = @splat(1) };
     try verify(vp, &scene, black, &live);
+}
+
+test "empty and reversed image UVs neither cover labels nor provide control ink" {
+    const black = [4]f32{ 0, 0, 0, 1 };
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1);
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .kind = @backingInt(instance.Kind.image), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = @splat(1) },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
+    var data: [32 * 40 * 4]u8 = undefined;
+    var fb = cpu.Framebuffer.init(32, 40, &data);
+    const target = instance.Instance{ .node_id = 7, .rect = scene[0].rect };
+    for ([_]Rect{ .{ 2, 2, 2, 8 }, .{ 2, 2, 1, 8 }, .{ 2, 2, 8, 2 }, .{ 2, 2, 8, 1 } }) |uv| {
+        scene[2].radii = uv;
+        cpu.rasterize(&fb, scene[2..], black);
+        try testing.expectEqual(0, data[(25 * 32 + 20) * 4]);
+        try verify(vp, &scene, black, &live);
+        try testing.expectError(error.InvisibleControl, verify(vp, &.{ target, scene[2] }, black, &live));
+    }
+    scene[2].radii = .{ 2, 2, 8, 8 };
+    try verify(vp, &.{ target, scene[2] }, black, &live);
+    try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+}
+
+test "antialiased edges leave label ink visible while aligned fills cover it" {
+    const black = [4]f32{ 0, 0, 0, 1 };
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1);
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        undefined,
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[0].rect)});
+    var data: [32 * 40 * 4]u8 = undefined;
+    var scratch: [data.len]u8 = undefined;
+    var fb = cpu.Framebuffer.init(32, 40, &data);
+    for ([_]instance.Kind{ .rect, .image, .backdrop_blur }) |kind| {
+        scene[2] = .{ .kind = @backingInt(kind), .rect = .{ 15.5, 20, 9, 12 }, .fill_rgba = @splat(1) };
+        if (kind == .image) scene[2].radii = .{ 0, 0, 10, 12 };
+        cpu.rasterizeWithAtlas(&fb, scene[2..], black, null, &scratch);
+        for ([_]usize{ 15, 24 }) |x| {
+            const edge = data[(25 * 32 + x) * 4];
+            // Backdrop blur adds a sheen after applying the tint.
+            if (kind == .backdrop_blur) try testing.expect(edge > 0 and edge < 255) else try testing.expectEqual(128, edge);
+        }
+        try testing.expectEqual(255, data[(25 * 32 + 20) * 4]);
+        try verify(vp, &scene, black, &live);
+        scene[2].rect = scene[1].rect;
+        cpu.rasterizeWithAtlas(&fb, scene[2..], black, null, &scratch);
+        try testing.expectEqual(255, data[(25 * 32 + 15) * 4]);
+        try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+    }
 }
