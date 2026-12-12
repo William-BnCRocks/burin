@@ -1,0 +1,271 @@
+// xcrun --sdk macosx clang -fobjc-arc -mmacosx-version-min=11.0 -Iinclude -c hosts/macos/BurinComponents.m
+// Link AppKit, QuartzCore and the Zig ABI. Install BurinCreateComponentView(effect) on the main thread.
+#import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+#include "burin_components.h"
+
+typedef void (^BurinEffect)(int, NSString *, NSString *);
+
+static NSString *String(const char *s) {
+    return s ? [NSString stringWithUTF8String:s] : @"";
+}
+
+static NSColor *Color(uint32_t rgba) {
+    return [NSColor colorWithSRGBRed:(rgba >> 24) / 255.0 green:((rgba >> 16) & 255) / 255.0
+                           blue:((rgba >> 8) & 255) / 255.0 alpha:(rgba & 255) / 255.0];
+}
+
+static NSFont *Font(BurinElement e) {
+    const NSFontWeight weights[] = { NSFontWeightRegular, NSFontWeightUltraLight, NSFontWeightThin,
+        NSFontWeightLight, NSFontWeightRegular, NSFontWeightMedium, NSFontWeightSemibold,
+        NSFontWeightBold, NSFontWeightHeavy, NSFontWeightBlack };
+    return [NSFont systemFontOfSize:e.font_size ?: NSFont.systemFontSize
+                             weight:weights[MIN(9, (e.weight + 50) / 100)]];
+}
+
+static NSTextAlignment Alignment(BurinElement e) {
+    return e.align == 1 ? NSTextAlignmentCenter : e.align == 2 ? NSTextAlignmentRight : NSTextAlignmentLeft;
+}
+
+static void BurinApplyStyle(NSView *view, BurinElement e) {
+    view.wantsLayer = YES;
+    view.layer.backgroundColor = Color(e.background).CGColor;
+    view.layer.borderColor = Color(e.border).CGColor;
+    view.layer.borderWidth = e.border_width;
+    view.layer.cornerRadius = e.radius;
+    view.layer.masksToBounds = e.radius > 0;
+    if (e.min_height) [view.heightAnchor constraintGreaterThanOrEqualToConstant:e.min_height].active = YES;
+}
+
+static NSStackView *Stack(BurinElement e) {
+    NSStackView *stack = [NSStackView new];
+    stack.spacing = e.gap;
+    stack.distribution = NSStackViewDistributionFill;
+    stack.detachesHiddenViews = NO;
+    stack.orientation = e.role == BURIN_ROW ? NSUserInterfaceLayoutOrientationHorizontal :
+        NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = e.role != BURIN_ROW ? NSLayoutAttributeLeading :
+        e.align == 1 ? NSLayoutAttributeCenterY : e.align == 2 ? NSLayoutAttributeBottom : NSLayoutAttributeTop;
+    CGFloat p = e.padding;
+    stack.edgeInsets = NSEdgeInsetsMake(p, p, p, p);
+    BurinApplyStyle(stack, e);
+    return stack;
+}
+
+static void Add(NSStackView *stack, NSView *view) {
+    view.translatesAutoresizingMaskIntoConstraints = NO;
+    [stack addArrangedSubview:view];
+    if (stack.orientation == NSUserInterfaceLayoutOrientationVertical)
+        [view.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-2 * stack.edgeInsets.left].active = YES;
+}
+
+static NSTextField *Label(BurinElement e) {
+    NSTextField *label = [NSTextField wrappingLabelWithString:String(e.text)];
+    label.font = Font(e);
+    label.textColor = Color(e.foreground);
+    label.alignment = Alignment(e);
+    if (e.role == BURIN_HEADING || e.role == BURIN_TITLE)
+        [label setAccessibilityRole:@"AXHeading"];
+    return label;
+}
+
+@interface BurinEditor : NSTextView
+@property(nonatomic) uint32_t elementID;
+@end
+@implementation BurinEditor
+@end
+
+@interface BurinClipView : NSClipView
+@end
+@implementation BurinClipView
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface BurinComponentView : NSView <NSTextViewDelegate>
+@property(nonatomic, copy) BurinEffect effect;
+@end
+
+@implementation BurinComponentView {
+    NSScrollView *_scroll;
+    NSTextField *_error;
+    NSStackView *_root;
+    NSMutableArray<BurinEditor *> *_fields;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    self.wantsLayer = YES;
+    _error = [NSTextField wrappingLabelWithString:@""];
+    _error.textColor = NSColor.systemRedColor;
+    _scroll = [NSScrollView new];
+    _scroll.contentView = [BurinClipView new];
+    _scroll.hasVerticalScroller = YES;
+    _scroll.autohidesScrollers = YES;
+    _scroll.drawsBackground = NO;
+    NSStackView *layout = [NSStackView new];
+    layout.orientation = NSUserInterfaceLayoutOrientationVertical;
+    layout.alignment = NSLayoutAttributeLeading;
+    layout.spacing = 0;
+    layout.distribution = NSStackViewDistributionFill;
+    Add(layout, _error);
+    Add(layout, _scroll);
+    _error.hidden = YES;
+    layout.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:layout];
+    NSLayoutGuide *safe = self.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [layout.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [layout.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [layout.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [layout.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+    ]];
+    [self render];
+    return self;
+}
+
+- (void)feedback:(NSString *)message {
+    _error.stringValue = message ?: @"";
+    _error.hidden = !message.length;
+    if (message.length) NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
+        @{NSAccessibilityAnnouncementKey: message, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityHigh)});
+}
+
+- (BOOL)save:(BurinEditor *)field {
+    if (field.hasMarkedText) return NO;
+    NSData *bytes = [field.string dataUsingEncoding:NSUTF8StringEncoding];
+    return bytes.length <= UINT32_MAX && burin_ui_edit(field.elementID, bytes.bytes, (uint32_t)bytes.length);
+}
+
+- (void)textDidChange:(NSNotification *)note {
+    BurinEditor *field = note.object;
+    if (!field.hasMarkedText && ![self save:field]) [self feedback:@"Could not save this edit."];
+}
+
+- (void)activate:(NSButton *)sender {
+    for (BurinEditor *field in _fields) {
+        if (![self save:field]) {
+            [self feedback:field.hasMarkedText ? @"Finish composing text first." : @"Could not save this edit."];
+            return;
+        }
+    }
+    [self feedback:nil];
+    int result = burin_ui_activate((uint32_t)sender.tag);
+    if (result == 1) [self render];
+    else if ((result == 2 || result == 3) && self.effect)
+        self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
+    else if (result < 0)
+        [self feedback:result == -2 ? @"Complete all required fields." :
+                       result == -3 ? @"Input is too long." : @"Invalid action."];
+}
+
+- (void)render {
+    uint32_t count = 0;
+    const BurinElement *items = burin_ui_elements(&count);
+    if (!items || !count) {
+        [self feedback:@"Unable to display content."];
+        return;
+    }
+    _scroll.documentView = nil;
+    _fields = [NSMutableArray array];
+    NSMutableArray<NSStackView *> *parents = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; ++i) {
+        BurinElement e = items[i];
+        NSStackView *parent = parents.lastObject;
+        NSString *text = String(e.text);
+        switch (e.role) {
+            case BURIN_END:
+                [parents removeLastObject];
+                break;
+            case BURIN_APP: case BURIN_NAV: case BURIN_PAGE: case BURIN_PANEL:
+            case BURIN_COLUMN: case BURIN_ROW: case BURIN_CARD: case BURIN_FORM: {
+                NSStackView *stack = Stack(e);
+                if (e.role == BURIN_APP) {
+                    _root = stack;
+                    self.layer.backgroundColor = Color(e.background).CGColor;
+                    stack.layer.backgroundColor = NULL;
+                } else Add(parent, stack);
+                [parents addObject:stack];
+                break;
+            }
+            case BURIN_TEXTAREA: {
+                Add(parent, Label(e));
+                NSScrollView *box = [NSScrollView new];
+                box.hasVerticalScroller = YES;
+                box.autohidesScrollers = YES;
+                box.drawsBackground = NO;
+                BurinEditor *field = [[BurinEditor alloc] initWithFrame:box.contentView.bounds];
+                field.elementID = e.id;
+                [field setAccessibilityLabel:text];
+                field.richText = NO;
+                field.drawsBackground = NO;
+                field.verticallyResizable = YES;
+                field.horizontallyResizable = NO;
+                field.autoresizingMask = NSViewWidthSizable;
+                field.textContainer.widthTracksTextView = YES;
+                field.textContainer.lineFragmentPadding = 0;
+                field.textContainerInset = NSMakeSize(e.padding, e.padding);
+                field.string = String(e.value);
+                field.font = Font(e);
+                field.textColor = Color(e.foreground);
+                field.insertionPointColor = field.textColor;
+                field.alignment = Alignment(e);
+                field.delegate = self;
+                box.documentView = field;
+                BurinApplyStyle(box, e);
+                CGFloat line = [field.layoutManager defaultLineHeightForFont:field.font];
+                [box.heightAnchor constraintEqualToConstant:MAX(e.min_height, line + 2*e.padding)].active = YES;
+                [_fields addObject:field];
+                Add(parent, box);
+                break;
+            }
+            case BURIN_LINK: case BURIN_SUBMIT: {
+                NSButton *button = [NSButton buttonWithTitle:text target:self action:@selector(activate:)];
+                button.bordered = NO;
+                button.font = Font(e);
+                NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+                paragraph.alignment = Alignment(e);
+                paragraph.firstLineHeadIndent = paragraph.headIndent = e.padding;
+                paragraph.tailIndent = -e.padding;
+                button.attributedTitle = [[NSAttributedString alloc] initWithString:text attributes:@{
+                    NSFontAttributeName: button.font, NSForegroundColorAttributeName: Color(e.foreground),
+                    NSParagraphStyleAttributeName: paragraph,
+                }];
+                button.tag = e.id;
+                if (e.role == BURIN_LINK) [button setAccessibilityRole:NSAccessibilityLinkRole];
+                BurinApplyStyle(button, e);
+                NSSize size = button.intrinsicContentSize;
+                [button.heightAnchor constraintGreaterThanOrEqualToConstant:size.height + 2*e.padding].active = YES;
+                if (parent.orientation == NSUserInterfaceLayoutOrientationHorizontal) {
+                    NSLayoutConstraint *width = [button.widthAnchor constraintGreaterThanOrEqualToConstant:
+                        [text sizeWithAttributes:@{NSFontAttributeName: button.font}].width + 2 * e.padding];
+                    width.priority = NSLayoutPriorityDefaultHigh;
+                    width.active = YES;
+                }
+                Add(parent, button);
+                break;
+            }
+            default: {
+                NSStackView *box = Stack(e);
+                Add(box, Label(e));
+                Add(parent, box);
+                break;
+            }
+        }
+    }
+    _root.translatesAutoresizingMaskIntoConstraints = NO;
+    _scroll.documentView = _root;
+    NSClipView *clip = _scroll.contentView;
+    [NSLayoutConstraint activateConstraints:@[
+        [_root.topAnchor constraintEqualToAnchor:clip.topAnchor],
+        [_root.leadingAnchor constraintEqualToAnchor:clip.leadingAnchor],
+        [_root.widthAnchor constraintEqualToAnchor:clip.widthAnchor],
+    ]];
+    [clip scrollToPoint:NSZeroPoint];
+}
+@end
+
+NSView *BurinCreateComponentView(BurinEffect effect) {
+    BurinComponentView *view = [BurinComponentView new];
+    view.effect = effect;
+    return view;
+}

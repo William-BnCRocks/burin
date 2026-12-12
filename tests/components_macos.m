@@ -1,0 +1,35 @@
+#import <AppKit/AppKit.h>
+NSView *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
+
+static id Find(NSView *v, NSString *label) {
+    if (!label && [v isKindOfClass:NSTextView.class]) return v;
+    if (label && [v isKindOfClass:NSButton.class] && [((NSButton *)v).title isEqual:label]) return v;
+    for (NSView *child in v.subviews) {
+        id hit = Find(child, label);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        __block BOOL sent = NO;
+        NSView *root = BurinCreateComponentView(^(int kind, NSString *path, NSString *body) {
+            sent = kind == 3 && [path isEqual:@"/messages"] && [body isEqual:@"body=Blue+%26+gold&intent=send"];
+        });
+        root.frame = NSMakeRect(0, 0, 800, 640);
+        [root layoutSubtreeIfNeeded];
+        NSTextView *edit = Find(root, nil);
+        if (!edit) return 1;
+        edit.string = @"Blue & gold";
+        [edit didChangeText];
+        [Find(root, @"Sent") performClick:nil];
+        NSTextView *restored = Find(root, nil);
+        if (edit == restored || ![restored.string isEqual:@"Blue & gold"]) return 2;
+        [Find(root, @"Send") performClick:nil];
+        if (!sent) return 3;
+        puts("AppKit component edit, navigation and submission passed");
+    }
+    return 0;
+}

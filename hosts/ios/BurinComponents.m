@@ -1,0 +1,225 @@
+// xcrun --sdk iphonesimulator clang -fobjc-arc -mios-simulator-version-min=15.0 -Iinclude -c hosts/ios/BurinComponents.m
+// Link UIKit and the Zig ABI. Install BurinCreateComponentView(effect) on the main thread.
+#import <UIKit/UIKit.h>
+#include "burin_components.h"
+
+typedef void (^BurinEffect)(int, NSString *, NSString *);
+
+static NSString *String(const char *s) {
+    return s ? [NSString stringWithUTF8String:s] : @"";
+}
+
+static UIColor *Color(uint32_t rgba) {
+    return [UIColor colorWithRed:(rgba >> 24) / 255.0 green:((rgba >> 16) & 255) / 255.0
+                           blue:((rgba >> 8) & 255) / 255.0 alpha:(rgba & 255) / 255.0];
+}
+
+static UIFont *Font(BurinElement e) {
+    const UIFontWeight weights[] = { UIFontWeightRegular, UIFontWeightUltraLight, UIFontWeightThin,
+        UIFontWeightLight, UIFontWeightRegular, UIFontWeightMedium, UIFontWeightSemibold,
+        UIFontWeightBold, UIFontWeightHeavy, UIFontWeightBlack };
+    return [UIFont systemFontOfSize:e.font_size ?: UIFont.systemFontSize
+                             weight:weights[MIN(9, (e.weight + 50) / 100)]];
+}
+
+static NSTextAlignment Alignment(BurinElement e) {
+    return e.align == 1 ? NSTextAlignmentCenter : e.align == 2 ? NSTextAlignmentRight : NSTextAlignmentLeft;
+}
+
+static void BurinApplyStyle(UIView *view, BurinElement e) {
+    view.backgroundColor = Color(e.background);
+    view.layer.borderColor = Color(e.border).CGColor;
+    view.layer.borderWidth = e.border_width;
+    view.layer.cornerRadius = e.radius;
+    view.layer.masksToBounds = e.radius > 0;
+    if (e.min_height) [view.heightAnchor constraintGreaterThanOrEqualToConstant:e.min_height].active = YES;
+}
+
+static UIStackView *Stack(BurinElement e) {
+    UIStackView *stack = [UIStackView new];
+    stack.spacing = e.gap;
+    stack.axis = e.role == BURIN_ROW ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
+    if (e.role == BURIN_ROW)
+        stack.alignment = e.align == 1 ? UIStackViewAlignmentCenter :
+            e.align == 2 ? UIStackViewAlignmentBottom : UIStackViewAlignmentTop;
+    CGFloat p = e.padding;
+    stack.insetsLayoutMarginsFromSafeArea = NO;
+    stack.layoutMarginsRelativeArrangement = YES;
+    stack.layoutMargins = UIEdgeInsetsMake(p, p, p, p);
+    BurinApplyStyle(stack, e);
+    return stack;
+}
+
+static UILabel *Label(BurinElement e) {
+    UILabel *label = [UILabel new];
+    label.text = String(e.text);
+    label.numberOfLines = 0;
+    label.font = Font(e);
+    label.textColor = Color(e.foreground);
+    label.textAlignment = Alignment(e);
+    if (e.role == BURIN_HEADING || e.role == BURIN_TITLE)
+        label.accessibilityTraits |= UIAccessibilityTraitHeader;
+    return label;
+}
+
+@interface BurinComponentView : UIView <UITextViewDelegate>
+@property(nonatomic, copy) BurinEffect effect;
+@end
+
+@implementation BurinComponentView {
+    UIScrollView *_scroll;
+    UILabel *_error;
+    UIStackView *_root;
+    NSMutableArray<UITextView *> *_fields;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _error = [UILabel new];
+    _error.numberOfLines = 0;
+    _error.hidden = YES;
+    _error.textColor = UIColor.systemRedColor;
+    _scroll = [UIScrollView new];
+    _scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    UIStackView *layout = [[UIStackView alloc] initWithArrangedSubviews:@[_error, _scroll]];
+    layout.spacing = 0;
+    layout.axis = UILayoutConstraintAxisVertical;
+    layout.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:layout];
+    UILayoutGuide *safe = self.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [layout.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [layout.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [layout.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [layout.bottomAnchor constraintEqualToAnchor:self.keyboardLayoutGuide.topAnchor],
+    ]];
+    [self render];
+    return self;
+}
+
+- (void)feedback:(NSString *)message {
+    _error.text = message;
+    _error.hidden = !message.length;
+    if (message.length) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
+}
+
+- (BOOL)save:(UITextView *)field {
+    if (field.markedTextRange) return NO;
+    NSData *bytes = [field.text dataUsingEncoding:NSUTF8StringEncoding];
+    return bytes.length <= UINT32_MAX && burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length);
+}
+
+- (void)textViewDidChange:(UITextView *)field {
+    if (!field.markedTextRange && ![self save:field]) [self feedback:@"Could not save this edit."];
+}
+
+- (void)activate:(UIButton *)sender {
+    for (UITextView *field in _fields) {
+        if (![self save:field]) {
+            [self feedback:field.markedTextRange ? @"Finish composing text first." : @"Could not save this edit."];
+            return;
+        }
+    }
+    [self feedback:nil];
+    int result = burin_ui_activate((uint32_t)sender.tag);
+    if (result == 1) [self render];
+    else if ((result == 2 || result == 3) && self.effect)
+        self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
+    else if (result < 0)
+        [self feedback:result == -2 ? @"Complete all required fields." :
+                       result == -3 ? @"Input is too long." : @"Invalid action."];
+}
+
+- (void)render {
+    uint32_t count = 0;
+    const BurinElement *items = burin_ui_elements(&count);
+    if (!items || !count) {
+        [self feedback:@"Unable to display content."];
+        return;
+    }
+    [_root removeFromSuperview];
+    _fields = [NSMutableArray array];
+    NSMutableArray<UIStackView *> *parents = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; ++i) {
+        BurinElement e = items[i];
+        UIStackView *parent = parents.lastObject;
+        NSString *text = String(e.text);
+        switch (e.role) {
+            case BURIN_END:
+                [parents removeLastObject];
+                break;
+            case BURIN_APP: case BURIN_NAV: case BURIN_PAGE: case BURIN_PANEL:
+            case BURIN_COLUMN: case BURIN_ROW: case BURIN_CARD: case BURIN_FORM: {
+                UIStackView *stack = Stack(e);
+                if (e.role == BURIN_APP) {
+                    _root = stack;
+                    self.backgroundColor = Color(e.background);
+                    stack.backgroundColor = UIColor.clearColor;
+                } else [parent addArrangedSubview:stack];
+                [parents addObject:stack];
+                break;
+            }
+            case BURIN_TEXTAREA: {
+                [parent addArrangedSubview:Label(e)];
+                UITextView *field = [UITextView new];
+                field.tag = e.id;
+                field.accessibilityLabel = text;
+                field.text = String(e.value);
+                field.font = Font(e);
+                field.textColor = Color(e.foreground);
+                field.textAlignment = Alignment(e);
+                field.tintColor = field.textColor;
+                field.textContainer.lineFragmentPadding = 0;
+                CGFloat p = e.padding;
+                field.textContainerInset = UIEdgeInsetsMake(p, p, p, p);
+                field.delegate = self;
+                BurinApplyStyle(field, e);
+                [field.heightAnchor constraintEqualToConstant:MAX(e.min_height, field.font.lineHeight + 2*p)].active = YES;
+                [_fields addObject:field];
+                [parent addArrangedSubview:field];
+                break;
+            }
+            case BURIN_LINK: case BURIN_SUBMIT: {
+                UIButtonConfiguration *config = UIButtonConfiguration.plainButtonConfiguration;
+                config.baseForegroundColor = Color(e.foreground);
+                config.attributedTitle = [[NSAttributedString alloc] initWithString:text
+                    attributes:@{NSFontAttributeName: Font(e)}];
+                CGFloat p = e.padding;
+                config.contentInsets = NSDirectionalEdgeInsetsMake(p, p, p, p);
+                UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
+                button.contentHorizontalAlignment = e.align == 1 ? UIControlContentHorizontalAlignmentCenter :
+                    e.align == 2 ? UIControlContentHorizontalAlignmentTrailing : UIControlContentHorizontalAlignmentLeading;
+                BurinApplyStyle(button, e);
+                if (e.role == BURIN_LINK) button.accessibilityTraits = UIAccessibilityTraitLink;
+                button.tag = e.id;
+                [button addTarget:self action:@selector(activate:) forControlEvents:UIControlEventTouchUpInside];
+                [parent addArrangedSubview:button];
+                break;
+            }
+            default: {
+                UIStackView *box = Stack(e);
+                [box addArrangedSubview:Label(e)];
+                [parent addArrangedSubview:box];
+                break;
+            }
+        }
+    }
+    _root.translatesAutoresizingMaskIntoConstraints = NO;
+    [_scroll addSubview:_root];
+    UILayoutGuide *content = _scroll.contentLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [_root.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [_root.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [_root.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [_root.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [_root.widthAnchor constraintEqualToAnchor:_scroll.frameLayoutGuide.widthAnchor],
+    ]];
+    _scroll.contentOffset = CGPointZero;
+}
+@end
+
+UIView *BurinCreateComponentView(BurinEffect effect) {
+    BurinComponentView *view = [BurinComponentView new];
+    view.effect = effect;
+    return view;
+}

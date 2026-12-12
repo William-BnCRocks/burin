@@ -23,6 +23,10 @@ def exercise(browser, mode, width):
     main = page.locator("main")
     assert page.locator("html").evaluate("(el) => el.scrollWidth <= innerWidth")
     draft = page.locator("textarea[name=body]")
+    send = page.locator('[value="send"]')
+    expect(send).to_have_css("background-color", "rgb(20, 63, 63)")
+    expect(send).to_have_css("border-radius", "14px")
+    expect(page.locator('[value="draft"]')).to_have_css("background-color", "rgb(255, 255, 255)")
     message = "Blue & gold + 5%\nNext line — 東京"
     expect(main).to_contain_text("Inbox")
     if enhanced:
@@ -130,7 +134,7 @@ def exercise_edges(browser):
 def run():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROME"))
-        for width in (390, 1440):
+        for width in (320, 390, 768, 1440):
             for mode in ("enabled", "disabled", "missing", "no-wasm"):
                 exercise(browser, mode, width)
         exercise_edges(browser)

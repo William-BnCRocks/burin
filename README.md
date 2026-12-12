@@ -10,7 +10,7 @@ Try the [Zig authoring lab](examples/authoring/README.md) to compare poster desi
 
 Use [native HTML forms](examples/native_forms.md) to render a labeled POST form from Zig and submit Draft or Send with JavaScript disabled.
 
-[Build a client-side Zig/Wasm inbox](examples/navigation.md) with static HTML fallback, browser history and a persistent compose panel. No application JavaScript or Burin server is required. Compare the [five responsive inbox studies](examples/authoring/studio.md).
+[Create and style controls once in Zig](examples/navigation.md) for native HTML, Win32, GTK, AppKit, UIKit and Android. Try the [mail reader](examples/navigation.zig) or [departure board](examples/departures.zig). Browser navigation runs locally in Wasm with static HTML fallback. Compare the [five responsive inbox studies](examples/authoring/studio.md).
 
 ## Why Burin
 

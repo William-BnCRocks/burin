@@ -1,6 +1,13 @@
-# One Zig renderer, static pages and local navigation
+# One Zig tree for browser and native controls
 
-Build with Zig 0.17.1. Serve the contents of `zig-out/mail` at an origin root.
+[Postmark](navigation.zig) builds a mail reader and compose form. [Departures](departures.zig)
+builds a departure board with its own colors, type scale, spacing and reusable rows.
+Both use `@import("burin").ui`. Each example exports one `pub const app: ui.App`.
+Neither needs an application stylesheet, template, script or platform-specific UI.
+
+## Build
+
+Zig 0.17.1. Serve the contents of `zig-out/mail` at an origin root.
 Any static file host with the HTML, CSS, JavaScript and WebAssembly MIME types
 works. No Burin process runs at request time.
 
@@ -15,29 +22,90 @@ Forward. The same textarea stays mounted. Reloading, Account, and opening
 new tabs are ordinary document loads and need the static host. The sample
 doesn't persist messages. A static file server can't save or send them.
 
-## What runs where
+## Design in Zig
 
-* [navigation.zig](navigation.zig) uses the same `render` function to write
-  the two initial HTML documents at build time and to compute the local view
-  in the browser. Links and forms remain real HTML controls.
-* [mail_wasm.zig](mail_wasm.zig) calls `html.exportViews(render, 8192)` at
-  comptime. The app gets the local path and query and writes the contents of
-  main to a fixed buffer. Return a title, or return an error for native navigation.
-  The example exposes a 2,048-byte route buffer and 512-byte title buffer.
-  Generate trusted markup only. Escape any user content before embedding it.
-* `html.Document{ .title = title, .navigation = true }` emits the external
-  script from `begin`. Finish with `end`. The default emits no script.
-  Supply exactly one `<main data-burin-view>`. Keep persistent controls
-  outside it, and mark local links with `data-burin-nav`. Only the main
-  content and document title change. Keep head metadata and shell consistent.
-  Unsupported routes, external destinations, downloads and modified clicks
-  use the browser. Use plain links or `data-burin-reload` for checkout and
-  account changes.
-* Install the two files under `/_burin/` together. Serve `views.wasm` as
-  `application/wasm`. A Zig file handler can also use `html.navigationAsset`
-  for an exact GET of the bundled script. Revalidate both files on deployment.
-  There is no app-authored JS, framework, bundler or callback registration.
-  For live Etch patch streams and WebGL islands see the separate web host.
+Build a component as a Zig function returning a node. Use ordinary data and
+composition to share styles. For example, a status label can own its colors.
+
+```zig
+const ui = @import("burin").ui;
+
+fn status(comptime label: []const u8, comptime active: bool) ui.Node {
+    return ui.styled(.{
+        .background = if (active) 0xd7ff44ff else 0x222528ff,
+        .foreground = if (active) 0x121314ff else 0xe8ecefff,
+        .padding = 12,
+        .radius = 6,
+        .weight = 700,
+    }, .{ .caption = label });
+}
+
+pub const app: ui.App = .{
+    .name = "Station",
+    .show_name = false,
+    .pages = &.{.{
+        .path = "/",
+        .title = "Station",
+        .children = &.{status("Boarding", true)},
+    }},
+};
+```
+
+Colors use RGBA byte order. Sizes are logical units. A role has defaults,
+then `app.styles` applies in order, followed by link styles and per-node
+overrides. An outer wrapper wins when two wrappers set the same property.
+Zero is an explicit value. Light and dark supply optional starting colors.
+Use `.show_name = false` and omit navigation and panel for a bare page.
+
+Run from the Burin checkout with a relative source path. Use a separate
+output prefix for each app to avoid retaining pages from a previous one.
+
+```sh
+zig build navigation components -Dcomponent-app=examples/departures.zig -Dsluice=false --prefix zig-out/board
+zig build components -Dtarget=aarch64-linux-android -Doptimize=ReleaseSmall -Dsluice=false
+zig build test-components -Dsluice=false
+```
+
+## Native controls
+
+`components` builds a static library and installs [the C header](../include/burin_components.h).
+Link the library and one framework adapter into the platform shell. Mount once
+on the UI thread. The adapter creates, styles and updates controls. The host
+handles external links and data delivery through an effect callback. Copy the
+path and URL-encoded body before deferring work. The example has no delivery service.
+
+| Platform | Framework entry | Integration |
+| --- | --- | --- |
+| Linux | [burin_component_view](../hosts/linux/burin_components_gtk.c) | GTK 3, [live test](../tests/components_gtk.c) |
+| Windows | [burin_components_create](../hosts/windows/burin_components.c) | User32 and GDI32, [live test](../tests/components_windows.c) |
+| macOS | [BurinCreateComponentView](../hosts/macos/BurinComponents.m) | ARC, AppKit and QuartzCore, [live test](../tests/components_macos.m) |
+| iOS | [BurinCreateComponentView](../hosts/ios/BurinComponents.m) | ARC, UIKit, QuartzCore and CoreGraphics |
+| Android | [BurinComponents](../hosts/android/BurinComponents.java) | Link [JNI](../hosts/android/burin_components_jni.c), load the library, then construct the view with context and effects |
+
+This first control set covers headings, text, captions, cards, rows, columns,
+links, forms, multiline fields and submit buttons. Native fonts, wrapping
+and appearance vary by platform. It supports one active native tree per
+linked library, 128 distinct action IDs, eight 4096-byte UTF-8 fields,
+12 nesting levels and 2048 native records including end markers.
+Use stable nonzero IDs across the whole app. The widget stream owns 256 KiB
+of string storage. Oversized trees fail instead of rendering partial controls.
+
+For custom drawing, `ui.draw.drawScrolled` emits a frame into a Burin
+DrawBuilder and publishes accessible actions. `ui.input.Input` routes
+desktop, touch and committed text events into the same state. Existing GPU
+islands and full-surface rendering remain available independently. A native
+widget does not automatically turn into a GPU surface.
+
+## Browser execution
+
+* The build generates ordinary documents and an external stylesheet. Use
+  `/` and local paths ending in `.html`. The same page nodes compile to
+  client Wasm. Burin owns the small browser bridge for DOM updates, forms
+  and history. No UI server is required.
+* Deploy the entire output directory together. Serve `/_burin/views.wasm`
+  with MIME type `application/wasm`. Local navigation replaces main and
+  updates the title. Place persistent controls in the panel. Use external
+  links for full document loads. Oversized views fall back to native loads.
 * With scripts disabled or either asset unavailable, the browser follows
   normal URLs. Unsaved values may be lost on a full load. The runtime stores
   no draft or credentials in web storage. Do not put private user data in
@@ -46,8 +114,8 @@ doesn't persist messages. A static file server can't save or send them.
 ## Submissions
 
 The browser handles constraint validation and selects the submit button.
-Use `html.Form` normally for native POST. Opt in with `.navigation = true`
-only for same-origin URL-encoded forms where the server always returns
+Component forms opt into local navigation for same-origin URL-encoded
+submissions. Use an endpoint that returns
 **303 See Other** to a local URL. This preserves the shell on successful
 submission. Never use 307 or 308 here because browsers can repeat the POST.
 Unsupported forms use native submission. Authentication and checkout should
