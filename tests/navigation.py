@@ -98,6 +98,22 @@ def exercise_edges(browser):
     assert len(pages) == 1
     page.context.set_offline(False)
 
+    # Keep the response pending while Back changes the view under the compose dock.
+    pending = []
+    page.route("**/messages", pending.append)
+    draft = page.locator("textarea[name=body]")
+    draft.fill("keep this draft")
+    with page.expect_request("**/messages"):
+        page.locator('[value="draft"]').click()
+    page.go_back()
+    expect(page).to_have_title("Inbox")
+    assert len(pending) == 1
+    pending[0].fulfill(status=503, body="Unavailable")
+    expect(page.get_by_role("alert")).to_contain_text("Could not confirm")
+    expect(page).to_have_url(origin + "/")
+    expect(draft).to_have_value("keep this draft")
+    page.unroute("**/messages")
+
     # A dropped POST must never produce a second submission.
     posts = []
     def drop(route):

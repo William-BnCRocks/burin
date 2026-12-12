@@ -136,7 +136,7 @@ measure CPU generation work. They do not measure presentation time or GPU FPS.
 
 ### Directed action pilot
 
-On Sphinx, Qwen3.5 0.8B Q4_K_M returned the requested action ID on all
+Qwen3.5 0.8B Q4_K_M returned the requested action ID on all
 six first attempts with the family and stacked layout pinned. The prompt
 was the JSON menu from `burin-author direct FAMILY stacked all`, followed by
 a newline and `Use the exact button text "LABEL". Reply with only the matching id, one word.`

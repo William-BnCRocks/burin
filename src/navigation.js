@@ -104,8 +104,8 @@
         const start = location.href;
         try {
             const response = await fetch(url, { method: "POST", body: params, mode: "same-origin" });
-            if (location.href !== start) return;
             if (!response.redirected || !response.ok) throw Error();
+            if (location.href !== start) return;
             const next = new URL(response.url);
             if (!local(next) || !visit(next)) location.assign(next);
         } catch {
