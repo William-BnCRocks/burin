@@ -22,6 +22,13 @@ const Capability = struct {
 
 const catalog = [_]Capability{
     .{
+        .id = "authoring",
+        .summary = "Pin an event poster and check C3 layout across keyboard and display profiles",
+        .source = "examples/authoring/event.zig",
+        .guide = "Save in examples/authoring/discover/. Use sheet to compare families, pin to generate Zig, diagnose and replay for failed geometry, layers for the weather parity check.",
+        .example = @embedFile("discover/poster.zig"),
+    },
+    .{
         .id = "blueprints",
         .summary = "Copy widgets, icons, buttons, toggles, tabs, inputs, sliders, dropdowns and overlays",
         .source = "blueprints/INDEX.md",
@@ -177,7 +184,7 @@ fn expectLine(json: []const u8) !void {
 }
 
 test "the whole catalog fits one line and every unique ID yields its exact example" {
-    var list: [1500]u8 = undefined;
+    var list: [2048]u8 = undefined;
     var w = std.Io.Writer.fixed(&list);
     try find(&w, "*");
     try expectLine(w.buffered());
@@ -200,8 +207,8 @@ test "the whole catalog fits one line and every unique ID yields its exact examp
 }
 
 test "search combines terms case insensitively in stable order" {
-    var a: [1500]u8 = undefined;
-    var b: [1500]u8 = undefined;
+    var a: [2048]u8 = undefined;
+    var b: [2048]u8 = undefined;
     var first = std.Io.Writer.fixed(&a);
     var second = std.Io.Writer.fixed(&b);
     try find(&first, "  Accessible\tBUTTON ");
@@ -221,7 +228,7 @@ test "exact IDs come first and natural terms reach the corresponding APIs" {
         .{ "cpu rasterizer", "cpu" },
         .{ "safe-area keyboard", "mobile" },
     }) |case| {
-        var buf: [1500]u8 = undefined;
+        var buf: [2048]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         try find(&w, case[0]);
         const result = try std.json.parseFromSlice(struct { matches: []const Match }, std.testing.allocator, w.buffered(), .{});
@@ -232,7 +239,7 @@ test "exact IDs come first and natural terms reach the corresponding APIs" {
 }
 
 test "bad arguments write nothing and unmatched bytes never enter JSON" {
-    var buf: [1500]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try std.testing.expectError(error.EmptyQuery, find(&w, ""));
     try std.testing.expectError(error.EmptyQuery, find(&w, " \t\r\n"));
@@ -251,4 +258,20 @@ test "writer errors propagate" {
     var w = std.Io.Writer.fixed(&.{});
     try std.testing.expectError(error.WriteFailed, find(&w, "*"));
     try std.testing.expectError(error.WriteFailed, inspect(&w, "grid"));
+}
+
+test "catalog snippets compile with the current Burin API" {
+    _ = @import("discover/action_surface.zig");
+    _ = @import("discover/cpu.zig");
+    _ = @import("discover/draw.zig");
+    _ = @import("discover/etch.zig");
+    _ = @import("discover/grid.zig");
+    _ = @import("discover/mobile.zig");
+    _ = @import("discover/motion.zig");
+    _ = @import("discover/poster.zig");
+    _ = @import("discover/svg.zig");
+    _ = @import("discover/theme.zig");
+    _ = @import("discover/timeline.zig");
+    _ = @import("discover/ui_verifier.zig");
+    _ = @import("discover/virtual_list.zig");
 }

@@ -12,7 +12,7 @@ pub fn poster(w: *Writer, family: Family, title: []const u8, detail: []const u8)
 
     try w.writeAll(
         \\<article style="all:initial;display:block;container-type:inline-size;width:100%;min-width:0">
-        \\<div style="position:relative;overflow:hidden;isolation:isolate;height:clamp(250px,65cqw,510px);font-family:Helvetica,Arial,sans-serif;print-color-adjust:exact;
+        \\<div style="position:relative;overflow:hidden;isolation:isolate;height:clamp(228px,65cqw,510px);font-family:Helvetica,Arial,sans-serif;print-color-adjust:exact;
     );
     switch (family) {
         .editorial => try editorial(w, title, detail),
