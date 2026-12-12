@@ -1,9 +1,7 @@
 //! Mobile C-ABI & Layout Verification Demo
 //!
-//! Exercises Portrait (Dynamic Island safe-area), Landscape (cutout side insets), and
-//! Soft-Keyboard-Open layouts through `burin.mobile.MobileState`, `kit.DrawBuilder`,
-//! and `ui_verifier.verifyInstances`, then validates deterministic multi-touch, pinch,
-//! pan, UTF-8 IME, and lifecycle event replay hash parity.
+//! Exercises safe areas, fold panes and dynamic type with a responsive message
+//! composer, then checks mobile input replay and accessibility actions.
 
 const std = @import("std");
 const burin = @import("burin");
@@ -32,31 +30,30 @@ fn verifyMobileLayout(
     // Background canvas
     try ui.rect(0, 0, @floatFromInt(st.width), @floatFromInt(st.height), dark.bg, .{ 0, 0, 0, 0 }, 0, 0);
 
-    // Safe-area content container
-    const pad: f32 = 16.0;
-    const card_x = vp.x + pad;
-    const card_y = vp.y + pad;
-    const card_w = @max(64.0, vp.w - pad * 2.0);
-    const header_h: f32 = 52.0;
-
-    try ui.rectId(card_x, card_y, card_w, header_h, dark.surface, dark.border, 1.0, 12.0, 100);
-    _ = try ui.textStyled(card_x + 14.0, card_y + 18.0, label, .{
-        .px_height = 14,
+    const metrics = st.viewportMetrics();
+    try ui.beginSafeFrame(metrics, null);
+    defer ui.endStack();
+    try ui.beginCenteredColumn(960, 16, 12);
+    defer ui.endStack();
+    const px = try metrics.scaleFontPx(14);
+    const header = ui.nextSlot(0, 52);
+    try ui.rectId(header[0], header[1], header[2], header[3], dark.surface, dark.border, 1, 12, 100);
+    _ = try ui.textStyled(header[0] + 14, header[1] + 18, label, .{
+        .px_height = px,
         .weight = .semibold,
         .color = dark.text_primary,
     });
 
-    // Primary action button pinned inside usable viewport bottom (above home indicator or IME)
-    const btn_h: f32 = 44.0;
-    const btn_y = vp.y + vp.h - pad - btn_h;
-    if (btn_y > card_y + header_h + 12.0) {
-        try ui.rectId(card_x, btn_y, card_w, btn_h, dark.accent, .{ 0, 0, 0, 0 }, 0, 10.0, 101);
-        _ = try ui.textStyled(card_x + 14.0, btn_y + 14.0, "Submit", .{
-            .px_height = 14,
-            .weight = .semibold,
-            .color = dark.bg,
-        });
-    }
+    const remaining = vp.h - 32 - header[3] - 12 - 44;
+    if (remaining < 0) return error.NoLayoutSpace;
+    ui.spacer(remaining);
+    const button = ui.nextSlot(0, 44);
+    try ui.rectId(button[0], button[1], button[2], button[3], dark.accent, .{ 0, 0, 0, 0 }, 0, 10, 101);
+    _ = try ui.textStyled(button[0] + 14, button[1] + 14, "Submit", .{
+        .px_height = px,
+        .weight = .semibold,
+        .color = dark.bg,
+    });
 
     const rep = burin.ui_verifier.verifyInstances(
         ui.slice(),
@@ -194,6 +191,72 @@ fn verifyTier1WrappedCardParity() !void {
     }
 }
 
+const Rect = [4]f32;
+
+const Composer = struct {
+    header: Rect,
+    toggle: Rect,
+    input: Rect,
+    submit: Rect,
+    preview: ?Rect,
+    px: u16,
+};
+
+fn layoutComposer(ui: anytype, vp: burin.ViewportMetrics, split: bool) !Composer {
+    const panes = try vp.foldPanes();
+    const bounds = if (panes) |p| p[0] else try vp.usableRect();
+    try ui.beginSafeFrame(vp, if (panes != null) 0 else null);
+    defer ui.endStack();
+
+    // A narrow side pane and a physical fold share the same composer.
+    var preview: ?Rect = if (panes) |p| p[1] else null;
+    if (split) {
+        if (panes != null or bounds[2] < 640) return error.InvalidSplit;
+        const side = ui.nextSlot(320, bounds[3]);
+        ui.beginVStack(side[0], side[1], side[2], side[3], 0, 0);
+        preview = .{ side[0] + side[2], side[1], bounds[2] - side[2], bounds[3] };
+    }
+    defer if (split) ui.endStack();
+
+    const short = burin.SizeClass.fromHeight(bounds[3]) == .compact;
+    const compact = ui.containerWidthClass() == .compact;
+    const pad: f32 = if (short) 8 else if (compact) 12 else 20;
+    const gap: f32 = if (short) 6 else 12;
+    const px = try vp.scaleFontPx(14);
+    const row_h = @max(44, @as(f32, @floatFromInt(px)) + 24);
+    try ui.beginCenteredColumn(960, pad, gap);
+    defer ui.endStack();
+    const header = ui.nextSlot(0, row_h);
+
+    const cols = try ui.beginAutoGrid(240, 3, 0, gap);
+    defer ui.endStack();
+    const rows: f32 = @floatFromInt((3 + cols - 1) / cols);
+    const free = bounds[3] - 2 * pad - row_h - rows * (row_h + gap);
+    if (free < 0 or (ui.containerWidth() orelse 0) < 44) return error.NoLayoutSpace;
+    if (preview) |p| {
+        if (p[2] < 44 + 24 or p[3] < row_h + 24) return error.NoLayoutSpace;
+        preview = .{ p[0] + 12, p[1] + 12, p[2] - 24, row_h };
+    }
+    ui.spacer(free);
+    return .{
+        .header = header,
+        .toggle = ui.nextSlot(0, row_h),
+        .input = ui.nextSlot(0, row_h),
+        .submit = ui.nextSlot(0, row_h),
+        .preview = preview,
+        .px = px,
+    };
+}
+
+fn drawRow(ui: *burin.kit.DrawBuilder, r: Rect, id: u32, label: []const u8, px: u16) !void {
+    const dark = burin.theme.DARK;
+    const primary = id == 203;
+    const bg = if (primary) dark.accent else if (id == 201) dark.surface_elevated else dark.surface;
+    try ui.rectId(r[0], r[1], r[2], r[3], bg, if (id == 202) dark.accent else dark.border, 1, 8, id);
+    const y = r[1] + (r[3] - @as(f32, @floatFromInt(px))) * 0.5;
+    try ui.textBox(r[0] + 12, y, r[2] - 24, r[3] - (y - r[1]), label, px, if (primary) dark.bg else dark.text_primary, .ellipsis, 0);
+}
+
 const MobileExplorerHarness = struct {
     atlas: *burin.atlas.GlyphAtlas,
     ms: burin.mobile.MobileState = .{},
@@ -205,6 +268,8 @@ const MobileExplorerHarness = struct {
     text_buf: [64]u8 = @splat(0),
     text_len: usize = 0,
     inject_keyboard_occlusion_bug: bool = false,
+    display: ?burin.ViewportMetrics = null,
+    split: bool = false,
 
     fn init(atlas_ptr: *burin.atlas.GlyphAtlas, inject_bug: bool) MobileExplorerHarness {
         var self: MobileExplorerHarness = .{
@@ -237,32 +302,18 @@ const MobileExplorerHarness = struct {
         return &self.surface;
     }
 
-    fn layoutRects(self: *const MobileExplorerHarness) struct {
-        toggle: [4]f32,
-        input: [4]f32,
-        submit: [4]f32,
-    } {
-        const vp = self.ms.usableViewport();
-        const pad: f32 = 16.0;
-        const x = vp.x + pad;
-        const w = @max(120.0, vp.w - pad * 2.0);
-        const header_h: f32 = 44.0;
-        const row_h: f32 = 40.0;
-        const toggle_y = vp.y + pad + header_h + 10.0;
-        const input_y = if (self.inject_keyboard_occlusion_bug)
-            @as(f32, @floatFromInt(self.ms.height)) - self.ms.safe_area.bottom - row_h - 16.0
-        else
-            @min(toggle_y + row_h + 10.0, vp.y + vp.h - row_h - 6.0);
-        const submit_y = @min(input_y + row_h + 10.0, vp.y + vp.h - row_h - 6.0);
-        return .{
-            .toggle = .{ x, toggle_y, w, row_h },
-            .input = .{ x, input_y, w, row_h },
-            .submit = .{ x, submit_y, w, row_h },
-        };
+    fn layoutRects(self: *const MobileExplorerHarness, ui: anytype) !Composer {
+        const vp = self.display orelse self.ms.viewportMetrics();
+        var r = try layoutComposer(ui, vp, self.split);
+        if (self.inject_keyboard_occlusion_bug) {
+            r.input[1] = vp.height_dp - vp.safe_area.bottom - r.input[3] - 16;
+        }
+        return r;
     }
 
     fn publishActions(self: *MobileExplorerHarness) void {
-        const r = self.layoutRects();
+        var ui = burin.kit.HeadlessDrawBuilder.init(&.{}, &burin.theme.DARK);
+        const r = self.layoutRects(&ui) catch return self.surface.publish(&.{});
         var items = [_]burin.a11y.ActionItem{
             burin.a11y.ActionItem.initWithCaps(201, "Notifications", burin.a11y.ActionItem.DEFAULT_UI_TOGGLE_CAPS, true, r.toggle),
             burin.a11y.ActionItem.initWithCaps(202, "Composer", burin.a11y.ActionItem.DEFAULT_UI_INPUT_CAPS, true, r.input),
@@ -300,35 +351,24 @@ const MobileExplorerHarness = struct {
     }
 
     pub fn renderFrame(self: *MobileExplorerHarness) burin.ui_explorer.FrameView {
+        return self.drawFrame() catch {
+            self.surface.publish(&.{});
+            return .{ .instances = &.{}, .clear_color = burin.theme.DARK.bg };
+        };
+    }
+
+    fn drawFrame(self: *MobileExplorerHarness) !burin.ui_explorer.FrameView {
+        const vp = self.display orelse self.ms.viewportMetrics();
         const dark = burin.theme.DARK;
-        const vw: f32 = @floatFromInt(self.ms.width);
-        const vh: f32 = @floatFromInt(self.ms.height);
-        const vp = self.ms.usableViewport();
-        const r = self.layoutRects();
-
         var ui = burin.kit.DrawBuilder.init(&self.instances, &dark, self.atlas);
-        ui.rect(0, 0, vw, vh, dark.bg, .{ 0, 0, 0, 0 }, 0, 0) catch {};
-
-        const pad: f32 = 16.0;
-        const hx = vp.x + pad;
-        const hy = vp.y + pad;
-        const hw = @max(120.0, vp.w - pad * 2.0);
-        ui.rectId(hx, hy, hw, 44.0, dark.surface, dark.border, 1.0, 10.0, 200) catch {};
-        ui.textBox(hx + 12.0, hy + 14.0, hw - 24.0, 20.0, "Mobile VOPR Demo", 14, dark.text_primary, .clip, 0.0) catch {};
-
-        ui.rectId(r.toggle[0], r.toggle[1], r.toggle[2], r.toggle[3], dark.surface_elevated, dark.border, 1.0, 8.0, 201) catch {};
-        ui.textBox(r.toggle[0] + 12.0, r.toggle[1] + 11.0, r.toggle[2] - 24.0, 20.0, if (self.toggle_on) "Alerts: ON" else "Alerts: OFF", 14, dark.text_primary, .clip, 0.0) catch {};
-
-        if (r.input[1] >= r.toggle[1] + r.toggle[3] + 4.0) {
-            ui.rectId(r.input[0], r.input[1], r.input[2], r.input[3], dark.surface, dark.accent, 1.0, 8.0, 202) catch {};
-            const txt = if (self.text_len > 0) self.text_buf[0..self.text_len] else "Message";
-            ui.textBox(r.input[0] + 12.0, r.input[1] + 11.0, r.input[2] - 24.0, 20.0, txt, 13, dark.text_primary, .clip, 0.0) catch {};
-        }
-
-        if (r.submit[1] >= r.input[1] + r.input[3] + 4.0) {
-            ui.rectId(r.submit[0], r.submit[1], r.submit[2], r.submit[3], dark.accent, .{ 0, 0, 0, 0 }, 0.0, 8.0, 203) catch {};
-            ui.textBox(r.submit[0] + 12.0, r.submit[1] + 11.0, r.submit[2] - 24.0, 20.0, "Send", 14, dark.bg, .clip, 0.0) catch {};
-        }
+        const r = try self.layoutRects(&ui);
+        try ui.rect(0, 0, vp.width_dp, vp.height_dp, dark.bg, .{ 0, 0, 0, 0 }, 0, 0);
+        const txt = if (self.text_len > 0) self.text_buf[0..self.text_len] else "Message";
+        try drawRow(&ui, r.header, 200, "New message", r.px);
+        try drawRow(&ui, r.toggle, 201, if (self.toggle_on) "Alerts: ON" else "Alerts: OFF", r.px);
+        try drawRow(&ui, r.input, 202, txt, r.px);
+        try drawRow(&ui, r.submit, 203, if (self.submit_count > 0) "Sent" else "Send", r.px);
+        if (r.preview) |preview| try drawRow(&ui, preview, 0, txt, r.px);
 
         return .{
             .instances = ui.slice(),
@@ -337,6 +377,148 @@ const MobileExplorerHarness = struct {
         };
     }
 };
+
+const Profile = struct {
+    vp: burin.ViewportMetrics,
+    columns: u16,
+    width: burin.SizeClass,
+    split: bool = false,
+};
+
+fn contains(outer: Rect, r: Rect) bool {
+    return r[0] >= outer[0] and r[1] >= outer[1] and
+        r[0] + r[2] <= outer[0] + outer[2] and r[1] + r[3] <= outer[1] + outer[3];
+}
+
+fn checkComposer(app: *MobileExplorerHarness, profile: Profile, hash: *std.hash.Fnv1a_64) !void {
+    const vp = profile.vp;
+    const frame = try app.drawFrame();
+    const report = burin.ui_verifier.verifyActionSurfaceFrame(frame.instances, &app.surface, &app.ms, frame.clear_color, frame.inbox_dropped_count, .{});
+    if (!report.ok()) return error.InvalidComposerFrame;
+    const actions = app.surface.slice();
+    if (actions.len != 3 or frame.instances.len < 2) return error.MissingControl;
+    const safe = try vp.usableRect();
+    const panes = try vp.foldPanes();
+    const main_pane = if (panes) |p| p[0] else if (profile.split) Rect{ safe[0], safe[1], 320, safe[3] } else safe;
+    var first_row: u16 = 0;
+    for (actions, 0..) |item, i| {
+        const r = item.rect;
+        if (!item.enabled or item.action_id != 201 + i or r[2] < 44 or r[3] < 44 or !contains(main_pane, r))
+            return error.InvalidControl;
+        const header = frame.instances[1].rect;
+        if (r[1] < header[1] + header[3]) return error.HeaderOverlap;
+        if (r[1] == actions[0].rect[1]) first_row += 1;
+        for (actions[0..i]) |earlier| {
+            const overlap = burin.kit.intersectRects(r, earlier.rect);
+            if (overlap[2] > 0 and overlap[3] > 0) return error.OverlappingControls;
+        }
+        const hit = burin.kit.hitTest(frame.instances, r[0] + r[2] / 2, r[1] + r[3] / 2);
+        if (hit != item.action_id) return error.DeadControl;
+        hash.update(std.mem.asBytes(&item.action_id));
+        hash.update(std.mem.asBytes(&item.rect));
+        hash.update(std.mem.asBytes(&item.capabilities_mask));
+        hash.update(&.{ @intFromBool(item.checked), @intFromBool(item.focused) });
+    }
+    if (first_row != profile.columns or try vp.widthClass() != profile.width) return error.WrongBreakpoint;
+
+    // Every row must paint its complete label, including at large type.
+    const message = app.text_buf[0..app.text_len];
+    const labels = [_][]const u8{
+        "New message",
+        if (app.toggle_on) "Alerts: ON" else "Alerts: OFF",
+        message,
+        if (app.submit_count == 0) "Send" else "Sent",
+        message,
+    };
+    const count: usize = if (panes != null or profile.split) 5 else 4;
+    var idx: usize = 1; // Skip the full-bleed background.
+    for (labels[0..count], 0..) |label, i| {
+        if (idx >= frame.instances.len) return error.MissingRow;
+        const row = frame.instances[idx];
+        const area = if (i < 4) main_pane else if (panes) |p| p[1] else Rect{ safe[0] + 320, safe[1], safe[2] - 320, safe[3] };
+        if (row.kind != @backingInt(burin.instance.Kind.rect) or !contains(area, row.rect)) return error.RowSpill;
+        if (i > 0 and i < 4 and (row.node_id != actions[i - 1].action_id or !std.meta.eql(row.rect, actions[i - 1].rect)))
+            return error.ActionMismatch;
+        idx += 1;
+        for (label) |ch| {
+            if (ch == ' ') continue;
+            if (idx >= frame.instances.len) return error.MissingLabel;
+            const glyph = frame.instances[idx];
+            if (glyph.glyphCodepoint() != ch or !contains(row.rect, glyph.rect) or
+                (glyph.clipEnabled() and !contains(glyph.clip_rect, glyph.rect))) return error.ClippedLabel;
+            if (vp.font_scale == 2 and glyph.rect[3] < 28) return error.FontScaleIgnored;
+            idx += 1;
+        }
+    }
+    if (idx != frame.instances.len) return error.UnexpectedContent;
+    hash.update(std.mem.sliceAsBytes(frame.instances));
+}
+
+fn runProfile(atlas: *burin.atlas.GlyphAtlas, profile: Profile) !u64 {
+    const vp = profile.vp;
+    try vp.validate();
+    atlas.reset();
+    try atlas.setScaleFactor(vp.scale_factor);
+    var app = MobileExplorerHarness.init(atlas, false);
+    app.ms = burin.mobile.MobileState.init(@intFromFloat(vp.width_dp), @intFromFloat(vp.height_dp), vp.scale_factor) orelse return error.InvalidMobileConfig;
+    if (!app.ms.setSafeAreaInsets(vp.safe_area, 0, vp.scale_factor) or
+        !app.ms.setKeyboardInset(vp.keyboard_inset, vp.keyboard_inset > 0)) return error.InvalidInsets;
+    app.display = vp;
+    app.split = profile.split;
+    app.publishActions();
+    var hash = std.hash.Fnv1a_64.init();
+    try checkComposer(&app, profile, &hash);
+    for ([_]burin.ui_explorer.ExplorerStep{
+        .{ .kind = .invoke, .target_id = 201 },
+        .{ .kind = .set_text, .target_id = 202, .param_u8 = 2 },
+        .{ .kind = .invoke, .target_id = 203 },
+    }) |step| {
+        app.applyStep(step);
+        try checkComposer(&app, profile, &hash);
+    }
+    if (!app.toggle_on or app.submit_count != 1 or !std.mem.eql(u8, app.text_buf[0..app.text_len], "Burin UI"))
+        return error.InputNotApplied;
+    return hash.final();
+}
+
+fn verifyResponsiveScreens(atlas: *burin.atlas.GlyphAtlas) !void {
+    const phone: burin.ViewportMetrics = .{ .width_dp = 393, .height_dp = 852, .scale_factor = 3, .safe_area = .{ .top = 59, .bottom = 34 } };
+    var keyboard = phone;
+    keyboard.keyboard_inset = 336;
+    var large_type = phone;
+    large_type.font_scale = 2;
+    const tablet: burin.ViewportMetrics = .{ .width_dp = 1180, .height_dp = 820, .scale_factor = 2, .safe_area = .{ .top = 24, .bottom = 20 } };
+    const landscape: burin.ViewportMetrics = .{
+        .width_dp = 852,
+        .height_dp = 393,
+        .scale_factor = 3,
+        .safe_area = .{ .left = 59, .right = 59, .bottom = 21 },
+    };
+    const book: burin.ViewportMetrics = .{
+        .width_dp = 717,
+        .height_dp = 841,
+        .scale_factor = 2.6,
+        .safe_area = .{ .top = 28, .bottom = 24 },
+        .fold_posture = .book,
+        .hinge_rect = .{ 346, 0, 24, 841 },
+    };
+    const profiles = [_]Profile{
+        .{ .vp = phone, .columns = 1, .width = .compact },
+        .{ .vp = keyboard, .columns = 1, .width = .compact },
+        .{ .vp = large_type, .columns = 1, .width = .compact },
+        .{ .vp = landscape, .columns = 2, .width = .medium },
+        .{ .vp = book, .columns = 1, .width = .medium },
+        .{ .vp = tablet, .columns = 1, .width = .expanded, .split = true },
+        .{ .vp = tablet, .columns = 3, .width = .expanded },
+        .{ .vp = try burin.ViewportMetrics.desktop(1280, 800, 2), .columns = 3, .width = .expanded },
+    };
+    for (profiles, 0..) |profile, i| {
+        errdefer std.debug.print("[mobile-demo] responsive profile {d} failed\n", .{i});
+        const first = try runProfile(atlas, profile);
+        if (first != try runProfile(atlas, profile)) return error.ColdReplayMismatch;
+    }
+    std.debug.print("[mobile-demo] responsive profiles={d}, cold replay matched\n", .{profiles.len});
+}
 
 fn verifyVoprExplorer(io: std.Io, atlas: *burin.atlas.GlyphAtlas) !struct {
     states_explored: u32,
@@ -485,6 +667,8 @@ pub fn main(init: std.process.Init) !void {
         }
         fixture_hash_xor ^= rep_a.state_hash;
     }
+
+    try verifyResponsiveScreens(atlas);
 
     std.debug.print(
         "[mobile-demo] PASS portrait={d} insts, landscape={d} insts, keyboard={d} insts, vopr_states={d}, kbd_bug_shrunk={d} ({d:.2}ms), replay_hash=0x{x:0>16}, fixtures_xor=0x{x:0>16}\n",
