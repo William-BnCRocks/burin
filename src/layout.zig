@@ -250,6 +250,7 @@ pub const LayoutArena = struct {
     order_len: u32 = 0,
     visual_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
     has_visual_order: bool = false,
+    order_stale: bool = false,
     stack_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
     depth_buf: [MAX_NODES]u8 = @splat(0),
     avail_w_buf: [MAX_NODES]f32 = @splat(0.0),
@@ -263,6 +264,7 @@ pub const LayoutArena = struct {
         self.root_idx = INVALID_INDEX;
         @memset(&self.order_buf, INVALID_INDEX);
         self.order_len = 0;
+        self.order_stale = false;
         self.has_visual_order = false;
         @memset(&self.stack_buf, INVALID_INDEX);
         @memset(&self.depth_buf, 0);
@@ -306,6 +308,7 @@ pub const LayoutArena = struct {
         self.node_count = 0;
         self.root_idx = INVALID_INDEX;
         self.order_len = 0;
+        self.order_stale = false;
         self.has_visual_order = false;
         @memset(&self.avail_w_buf, 0.0);
         self.text_measurer = .{};
@@ -336,6 +339,8 @@ pub const LayoutArena = struct {
     }
 
     fn unlinkFromParent(self: *LayoutArena, idx: u32) void {
+        self.order_stale = true;
+        self.has_visual_order = false;
         assert(idx < MAX_NODES);
         const p_idx = self.nodes[idx].parent_idx;
         if (p_idx == INVALID_INDEX) {
@@ -367,6 +372,8 @@ pub const LayoutArena = struct {
     }
 
     fn linkToParent(self: *LayoutArena, idx: u32, parent_idx: u32) void {
+        self.order_stale = true;
+        self.has_visual_order = false;
         assert(idx < MAX_NODES);
         assert(idx != parent_idx);
         self.nodes[idx].parent_idx = parent_idx;
@@ -523,6 +530,7 @@ pub const LayoutArena = struct {
     /// Rebuilds logical preorder and restores the default paint order.
     pub fn buildPaintOrder(self: *LayoutArena) []const u32 {
         self.order_len = 0;
+        self.order_stale = false;
         self.has_visual_order = false;
         if (self.root_idx == INVALID_INDEX) return self.order_buf[0..0];
 
@@ -572,48 +580,87 @@ pub const LayoutArena = struct {
 
     /// Back to front, with each subtree in logical preorder by default.
     pub fn visualOrder(self: *const LayoutArena) []const u32 {
-        assert(self.order_len <= MAX_NODES);
+        if (self.order_len > MAX_NODES) return &.{};
         if (self.has_visual_order) return self.visual_buf[0..self.order_len];
         return self.order_buf[0..self.order_len];
     }
 
-    /// Paints disjoint subtrees in the supplied back-to-front order until the next layout.
-    /// Unowned ancestors stay before their descendants, even across different parents.
-    pub fn orderSubtrees(self: *LayoutArena, root_ids: []const u32) void {
-        assert(root_ids.len <= MAX_NODES);
-        self.has_visual_order = false;
-        if (root_ids.len < 2 or self.order_len == 0) return;
-
-        const order = self.visual_buf[0..self.order_len];
-        @memcpy(order, self.order_buf[0..self.order_len]);
+    // In reverse preorder each child span is already known. Check that the
+    // spans exactly follow the live sibling links before using them for moves.
+    fn measureSubtrees(self: *LayoutArena, logical: []const u32) bool {
+        if (logical[0] != self.root_idx or self.root_idx >= MAX_NODES) return false;
+        if (self.nodes[self.root_idx].parent_idx != INVALID_INDEX) return false;
         const sizes = &self.stack_buf;
-        for (order) |idx| sizes[idx] = 1;
-        var i = order.len;
+        @memset(sizes, 0);
+        var i = logical.len;
         while (i > 0) {
             i -= 1;
-            const idx = order[i];
-            const parent = self.nodes[idx].parent_idx;
-            if (parent != INVALID_INDEX) sizes[parent] += sizes[idx];
+            const idx = logical[i];
+            if (idx >= MAX_NODES or sizes[idx] != 0) return false;
+            const node = &self.nodes[idx];
+            if (!node.alive or node.id == 0) return false;
+            var end = i + 1;
+            var child = node.first_child;
+            var last: u32 = INVALID_INDEX;
+            while (child != INVALID_INDEX) {
+                if (end >= logical.len or logical[end] != child) return false;
+                if (self.nodes[child].parent_idx != idx) return false;
+                end += sizes[child];
+                last = child;
+                child = self.nodes[child].next_sibling;
+            }
+            if (last != node.last_child) return false;
+            sizes[idx] = @intCast(end - i);
         }
-        assert(sizes[self.root_idx] == order.len);
+        return sizes[self.root_idx] == logical.len;
+    }
+
+    /// Paints disjoint subtrees in the supplied back-to-front order until the next layout.
+    /// Unowned ancestors stay before their descendants, even across different parents.
+    /// Invalid root lists and stale layouts restore the default logical order.
+    pub fn orderSubtrees(self: *LayoutArena, root_ids: []const u32) void {
+        self.has_visual_order = false;
+        if (self.order_stale or self.order_len != self.node_count or self.order_len > MAX_NODES) return;
+        if (root_ids.len < 2 or root_ids.len > self.order_len) return;
+
+        const logical = self.order_buf[0..self.order_len];
+        if (!self.measureSubtrees(logical)) return;
+        const sizes = &self.stack_buf;
+
+        // In logical order, duplicate or nested roots start inside a prior span.
+        var matched: usize = 0;
+        var end: usize = 0;
+        for (logical, 0..) |idx, start| {
+            for (root_ids) |id| {
+                if (self.nodes[idx].id != id) continue;
+                if (start < end) return;
+                end = start + sizes[idx];
+                matched += 1;
+            }
+        }
+        if (matched != root_ids.len) return;
 
         // Move only out-of-order spans behind the last lower layer.
-        var end: usize = 0;
+        const order = self.visual_buf[0..logical.len];
+        @memcpy(order, logical);
+        end = 0;
+        var moved = false;
         for (root_ids) |id| {
             for (order, 0..) |idx, start| {
                 if (self.nodes[idx].id != id) continue;
                 const len = sizes[idx];
+                if (start + len > order.len) return;
                 if (start < end) {
-                    assert(start + len <= end);
+                    if (start + len > end) return;
                     std.mem.rotate(u32, order[start..end], len);
-                    self.has_visual_order = true;
+                    moved = true;
                 } else {
                     end = start + len;
-                    assert(end <= order.len);
                 }
                 break;
-            }
+            } else return;
         }
+        self.has_visual_order = moved;
     }
 
     /// Two-pass iterative layout:
@@ -1051,6 +1098,96 @@ test "visual order moves whole subtrees without changing logical layout or sibli
     arena.orderSubtrees(&.{ 4, 2 });
     arena.computeLayout(120, 40);
     try std.testing.expectEqualSlices(u32, &logical, arena.visualOrder());
+}
+
+test "visual order rejects an entire invalid root list and restores logical hits" {
+    const arena = try std.testing.allocator.create(LayoutArena);
+    defer std.testing.allocator.destroy(arena);
+    arena.initInPlace();
+    const style: NodeStyle = .{ .dir = .stack, .width = 40, .height = 40 };
+    const root = try arena.upsertNode(1, 0, style, "");
+    const a = try arena.upsertNode(2, 1, style, "");
+    const child = try arena.upsertNode(3, 2, style, "");
+    const b = try arena.upsertNode(4, 1, style, "");
+    arena.computeLayout(40, 40);
+    const logical = [_]u32{ root, a, child, b };
+    const oversized: [MAX_NODES + 1]u32 = @splat(4);
+    const invalid = [_][]const u32{
+        &.{ 4, 2, 99 },
+        &.{ 4, 2, 0 },
+        &.{ 4, 2, 4 },
+        &.{ 4, 2, 3 },
+        &.{ 4, 3, 2 },
+        &.{ 4, 2, 1 },
+        &oversized,
+    };
+    for (invalid) |ids| {
+        arena.orderSubtrees(&.{ 4, 2 });
+        try std.testing.expectEqual(@as(?u32, 3), arena.hitTest(10, 10));
+        arena.orderSubtrees(ids);
+        try std.testing.expect(!arena.has_visual_order);
+        try std.testing.expectEqualSlices(u32, &logical, arena.visualOrder());
+        try std.testing.expectEqual(@as(?u32, 4), arena.hitTest(10, 10));
+    }
+}
+
+test "visual order rejects stale layout even when slots and preorder are unchanged" {
+    const arena = try std.testing.allocator.create(LayoutArena);
+    defer std.testing.allocator.destroy(arena);
+    arena.initInPlace();
+    const root = try arena.upsertNode(1, 0, .{}, "");
+    const a = try arena.upsertNode(2, 1, .{}, "");
+    const b = try arena.upsertNode(3, 1, .{}, "");
+    const c = try arena.upsertNode(4, 1, .{}, "");
+    const logical = [_]u32{ root, a, b, c };
+    arena.computeLayout(40, 40);
+    arena.orderSubtrees(&.{ 3, 2 });
+    try std.testing.expect(arena.has_visual_order);
+
+    _ = try arena.upsertNode(4, 3, .{}, "");
+    arena.orderSubtrees(&.{ 3, 2 });
+    try std.testing.expectEqualSlices(u32, &logical, arena.visualOrder());
+    arena.computeLayout(40, 40);
+    arena.orderSubtrees(&.{ 3, 2 });
+    try std.testing.expectEqualSlices(u32, &.{ root, b, c, a }, arena.visualOrder());
+
+    try std.testing.expect(arena.removeSubtree(4));
+    arena.orderSubtrees(&.{ 3, 2 });
+    try std.testing.expect(!arena.has_visual_order);
+    try std.testing.expectEqual(c, try arena.upsertNode(5, 3, .{}, ""));
+    arena.orderSubtrees(&.{ 3, 2 });
+    try std.testing.expectEqualSlices(u32, &logical, arena.visualOrder());
+    try std.testing.expect(arena.removeSubtree(1));
+    arena.orderSubtrees(&.{ 3, 2 });
+    try std.testing.expect(!arena.has_visual_order);
+}
+
+test "visual order checks cached indices and subtree spans before rotating" {
+    const arena = try std.testing.allocator.create(LayoutArena);
+    defer std.testing.allocator.destroy(arena);
+    arena.initInPlace();
+    const root = try arena.upsertNode(1, 0, .{}, "");
+    const a = try arena.upsertNode(2, 1, .{}, "");
+    const child = try arena.upsertNode(3, 2, .{}, "");
+    const b = try arena.upsertNode(4, 1, .{}, "");
+    arena.computeLayout(40, 40);
+    for ([_]u32{ INVALID_INDEX, a, MAX_NODES - 1 }) |bad| {
+        arena.order_buf[2] = bad;
+        arena.orderSubtrees(&.{ 4, 2 });
+        try std.testing.expect(!arena.has_visual_order);
+    }
+    arena.order_buf[2] = b;
+    arena.order_buf[3] = child;
+    arena.orderSubtrees(&.{ 4, 2 });
+    try std.testing.expect(!arena.has_visual_order);
+
+    _ = arena.buildPaintOrder();
+    arena.nodes[child].parent_idx = INVALID_INDEX;
+    arena.orderSubtrees(&.{ 4, 2 });
+    try std.testing.expectEqualSlices(u32, &.{ root, a, child, b }, arena.visualOrder());
+    arena.order_len = MAX_NODES + 1;
+    arena.orderSubtrees(&.{ 4, 2 });
+    try std.testing.expectEqual(0, arena.visualOrder().len);
 }
 
 test "fractional intersections never round past the clip edge" {
