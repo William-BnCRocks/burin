@@ -8,12 +8,27 @@
 //!    glows, and textured sprites) and asserts pixel-level parity against
 //!    `burin.cpu_raster`.
 //! 3. Pass `--export-dir <dir>` to write `cpu_oracle.png` and `wgsl_eval.png`.
+//! 4. For Metal, run `--export-metal <new-dir>`, then `tests/metal_parity.sh <dir> <readback>`
+//!    on macOS, then `--compare-metal <dir> <readback>` on the exporting host.
 
 const std = @import("std");
 const burin = @import("burin");
 
 const W: u32 = 160;
 const H: u32 = 96;
+const max_delta = 2;
+const max_mismatch_ratio = 0.005;
+
+const MetalOptions = struct {
+    dir: []const u8,
+    readback: ?[]const u8,
+};
+
+fn metalPath(args: anytype) ![]const u8 {
+    const path = args.next() orelse return error.MissingMetalPath;
+    if (path.len == 0 or std.mem.startsWith(u8, path, "--")) return error.MissingMetalPath;
+    return path;
+}
 
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
@@ -21,6 +36,7 @@ pub fn main(init: std.process.Init) !void {
 
     var sync_files = false;
     var export_dir: ?[]const u8 = null;
+    var metal: ?MetalOptions = null;
 
     var args_it = try init.minimal.args.iterateAllocator(alloc);
     defer args_it.deinit();
@@ -30,10 +46,20 @@ pub fn main(init: std.process.Init) !void {
             sync_files = true;
         } else if (std.mem.eql(u8, arg, "--export-dir")) {
             const dir = args_it.next() orelse return error.MissingExportDir;
-            if (std.mem.eql(u8, dir, "--sync") or std.mem.eql(u8, dir, "--export-dir")) {
+            if (std.mem.eql(u8, dir, "--sync") or std.mem.eql(u8, dir, "--export-dir") or
+                std.mem.eql(u8, dir, "--export-metal") or std.mem.eql(u8, dir, "--compare-metal"))
+            {
                 return error.MissingExportDir;
             }
             export_dir = dir;
+        } else if (std.mem.eql(u8, arg, "--export-metal") or std.mem.eql(u8, arg, "--compare-metal")) {
+            if (sync_files or export_dir != null) return error.ConflictingMetalOptions;
+            metal = .{
+                .dir = try metalPath(&args_it),
+                .readback = if (std.mem.eql(u8, arg, "--compare-metal")) try metalPath(&args_it) else null,
+            };
+            if (args_it.next() != null) return error.ConflictingMetalOptions;
+            break;
         }
     }
 
@@ -209,8 +235,8 @@ pub fn main(init: std.process.Init) !void {
         burin.theme.DARK.bg,
         ga,
         ia,
-        2,
-        0.005,
+        max_delta,
+        max_mismatch_ratio,
     );
 
     std.debug.print(
@@ -236,6 +262,10 @@ pub fn main(init: std.process.Init) !void {
 
     if (!rep.passed) return error.ShaderParityFailed;
 
+    if (metal) |options| {
+        try runMetalParity(io, alloc, options, &scene, ga, ia, emitted_metal, ref_px);
+    }
+
     if (sync_files) {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.wgsl", .data = emitted_wgsl });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "shaders/uber.metal", .data = emitted_metal });
@@ -244,4 +274,76 @@ pub fn main(init: std.process.Init) !void {
             emitted_metal.len,
         });
     }
+}
+
+const FixtureFile = struct { name: []const u8, bytes: []const u8 };
+
+fn runMetalParity(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    options: MetalOptions,
+    scene: []const burin.instance.Instance,
+    ga: *const burin.atlas.GlyphAtlas,
+    ia: *const burin.image_atlas.ImageAtlas,
+    emitted_metal: []const u8,
+    ref_px: []u8,
+) !void {
+    if (@import("builtin").cpu.arch.endian() != .little) return error.UnsupportedMetalByteOrder;
+    const viewport = [4]f32{ W, H, burin.atlas.ATLAS_W, burin.atlas.ATLAS_H };
+    const params = viewport ++ burin.theme.DARK.bg;
+    const inputs = [_]FixtureFile{
+        .{ .name = "params.bin", .bytes = std.mem.asBytes(&params) },
+        .{ .name = "instances.bin", .bytes = std.mem.sliceAsBytes(scene) },
+        .{ .name = "glyph.r8", .bytes = &ga.pixels },
+        .{ .name = "image.rgba", .bytes = &ia.pixels },
+    };
+    // Bind the transferred GPU inputs to the shader verified on this host.
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for (inputs) |input| hash.update(input.bytes);
+    hash.update(emitted_metal);
+    const digest = hash.finalResult();
+    const files = inputs ++ [_]FixtureFile{
+        .{ .name = "cpu.rgba", .bytes = ref_px },
+        .{ .name = "inputs.sha256", .bytes = &digest },
+    };
+    if (options.readback == null) try std.Io.Dir.cwd().createDir(io, options.dir, .default_dir);
+    var dir = try std.Io.Dir.cwd().openDir(io, options.dir, .{});
+    defer dir.close(io);
+    if (options.readback) |path| {
+        for (files) |file| {
+            const actual = try readExact(dir, io, alloc, file.name, file.bytes.len);
+            defer alloc.free(actual);
+            if (!std.mem.eql(u8, file.bytes, actual)) {
+                std.debug.print("metal-parity: stale or corrupt {s}\n", .{file.name});
+                return error.InvalidMetalFixture;
+            }
+        }
+        const pixels = try readExact(.cwd(), io, alloc, path, ref_px.len);
+        defer alloc.free(pixels);
+        const result = burin.parity.compareFramebuffers(
+            &burin.cpu_raster.Framebuffer.init(W, H, ref_px),
+            &burin.cpu_raster.Framebuffer.init(W, H, pixels),
+            max_delta,
+            max_mismatch_ratio,
+        );
+        std.debug.print("metal-parity: PASS={any} pixels={d} mismatched={d} max_delta={d} mae={d:.4}\n", .{
+            result.passed, result.total_pixels, result.mismatched_pixels, result.max_channel_delta, result.mean_abs_error,
+        });
+        if (!result.passed) return error.MetalParityFailed;
+    } else {
+        for (files) |file| {
+            try dir.writeFile(io, .{ .sub_path = file.name, .data = file.bytes, .flags = .{ .exclusive = true } });
+        }
+        std.debug.print("metal-parity: exported {s} ({d}x{d}, {d} instances)\n", .{ options.dir, W, H, scene.len });
+    }
+}
+
+fn readExact(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, path: []const u8, expected: usize) ![]u8 {
+    const data = dir.readFileAlloc(io, path, alloc, .limited(expected + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.InvalidMetalFileSize,
+        else => return err,
+    };
+    errdefer alloc.free(data);
+    if (data.len != expected) return error.InvalidMetalFileSize;
+    return data;
 }
