@@ -1,0 +1,77 @@
+/*
+ * Compile this C11 source with the NDK and -Iinclude, linking the Zig UI exports
+ * into the host .so. Load it before calling setContentView(new BurinComponents(
+ * this, effects)) on the Activity thread. Keep com.burin.ui.BurinComponents
+ * and its members when shrinking (JNI calls append by name).
+ */
+#include "burin_components.h"
+#include <jni.h>
+#include <string.h>
+
+// Transport ordinary UTF-8 as bytes, including supplementary characters.
+static jbyteArray bytes(JNIEnv *env, const char *s) {
+    jsize n = s ? (jsize)strlen(s) : 0;
+    jbyteArray result = (*env)->NewByteArray(env, n);
+    if (result && n)
+        (*env)->SetByteArrayRegion(env, result, 0, n, (const jbyte *)s);
+    return result;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
+    jclass cls = (*env)->GetObjectClass(env, view);
+    if (!cls) return JNI_FALSE;
+    jmethodID append = (*env)->GetMethodID(env, cls, "append", "(II[B[B[I)V");
+    if (!append) return JNI_FALSE;
+
+    uint32_t count = 0;
+    const BurinElement *tree = burin_ui_elements(&count);
+    if (!tree || !count) return JNI_FALSE;
+    for (uint32_t i = 0; i < count; ++i) {
+        const BurinElement *e = &tree[i];
+        const jint style[] = {
+            (jint)e->foreground, (jint)e->background, (jint)e->border,
+            e->font_size, e->weight, e->padding, e->gap, e->radius,
+            e->border_width, e->min_height, e->align
+        };
+        if ((*env)->PushLocalFrame(env, 3) < 0) return JNI_FALSE;
+        jbyteArray text = bytes(env, e->text);
+        if (!text) return JNI_FALSE;
+        jbyteArray value = bytes(env, e->value);
+        if (!value) return JNI_FALSE;
+        jsize n = sizeof(style) / sizeof(style[0]);
+        jintArray fields = (*env)->NewIntArray(env, n);
+        if (!fields) return JNI_FALSE;
+        (*env)->SetIntArrayRegion(env, fields, 0, n, style);
+        (*env)->CallVoidMethod(env, view, append, (jint)e->role, (jint)e->id,
+                               text, value, fields);
+        (*env)->PopLocalFrame(env, NULL);
+        if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_burin_ui_BurinComponents_edit(JNIEnv *env, jclass cls, jint id, jbyteArray data) {
+    (void)cls;
+    jsize n = (*env)->GetArrayLength(env, data);
+    if (!n) return burin_ui_edit((uint32_t)id, "", 0) != 0;
+    jbyte *p = (*env)->GetByteArrayElements(env, data, NULL);
+    if (!p) return JNI_FALSE;
+    int ok = burin_ui_edit((uint32_t)id, (const char *)p, (uint32_t)n);
+    (*env)->ReleaseByteArrayElements(env, data, p, JNI_ABORT);
+    return ok != 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_burin_ui_BurinComponents_activate(JNIEnv *env, jclass cls, jint id) {
+    (void)env;
+    (void)cls;
+    return burin_ui_activate((uint32_t)id);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_burin_ui_BurinComponents_payload(JNIEnv *env, jclass cls, jboolean body) {
+    (void)cls;
+    return bytes(env, body ? burin_ui_body() : burin_ui_path());
+}

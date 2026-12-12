@@ -10,6 +10,8 @@ Try the [Zig authoring lab](examples/authoring/README.md) to compare poster desi
 
 Use [native HTML forms](examples/native_forms.md) to render a labeled POST form from Zig and submit Draft or Send with JavaScript disabled.
 
+[Create and style controls once in Zig](examples/navigation.md) for native HTML, Win32, GTK, AppKit, UIKit and Android. Try the [mail reader](examples/navigation.zig) or [departure board](examples/departures.zig). Browser navigation runs locally in Wasm with static HTML fallback.
+
 ## Why Burin
 
 - **Agent-First UI Testing on CPU**: Run full headless UI loops on the CPU at thousands of steps per second with zero heap allocations. Agents query the live element tree, trigger controls directly (no brittle pixel clicking), and verify contrast, overlap, density, and clipping automatically.

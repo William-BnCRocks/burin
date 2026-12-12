@@ -20,6 +20,7 @@
         "build.zig.zon",
         "src",
         "scripts/html_preview_gen.zig",
+        "scripts/component_site.zig",
         "scripts/site_studies.zig",
         "scripts/study_trace.zig",
         "tests/site_studies.md",

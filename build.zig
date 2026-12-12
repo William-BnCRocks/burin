@@ -38,6 +38,7 @@ pub fn build(b: *std.Build) void {
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.d.mts"), "etch_v2_bridge.d.mts");
 
     const header_files = b.addNamedWriteFiles("burin-headers");
+    _ = header_files.addCopyFile(b.path("include/burin_components.h"), "burin_components.h");
     _ = header_files.addCopyFile(b.path("include/burin.h"), "burin.h");
     _ = header_files.addCopyFile(b.path("include/burin_instance.h"), "burin_instance.h");
 
@@ -495,6 +496,30 @@ pub fn build(b: *std.Build) void {
     });
     b.step("native-forms", "Serve the native HTML POST demo on loopback").dependOn(&b.addRunArtifact(native_forms).step);
     b.step("check-native-forms", "Compile the native HTML POST demo").dependOn(&native_forms.step);
+
+    // Generate ordinary HTML and compile the very same view code for the browser.
+    const navigation_step = b.step("navigation", "Install a static HTML + client Wasm mail demo in zig-out/mail");
+    const mail_dir: std.Build.InstallDir = .{ .custom = "mail" };
+    const app_source = b.path(b.option([]const u8, "component-app", "Zig source exporting a ui.App") orelse "examples/navigation.zig");
+    const views = b.addExecutable(.{ .name = "views", .root_module = componentModule(b, app_source, "src/component_wasm.zig", b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }), .ReleaseSmall) });
+    views.entry = .disabled;
+    views.rdynamic = true;
+    views.stack_size = 512 * 1024;
+    const page_gen = b.addExecutable(.{ .name = "mail-pages", .root_module = componentModule(b, app_source, "scripts/component_site.zig", b.graph.host, optimize) });
+    const gen = b.addRunArtifact(page_gen);
+    const site = gen.addOutputDirectoryArg("site");
+    navigation_step.dependOn(&b.addInstallDirectory(.{ .source_dir = site, .install_dir = mail_dir, .install_subdir = "" }).step);
+    navigation_step.dependOn(&b.addInstallFileWithDir(views.getEmittedBin(), mail_dir, "_burin/views.wasm").step);
+    navigation_step.dependOn(&b.addInstallFileWithDir(b.path("src/navigation.js"), mail_dir, "_burin/navigation-v1.js").step);
+    const native_components = b.addLibrary(.{ .name = "burin-components", .linkage = .static, .root_module = componentModule(b, app_source, "src/component_abi.zig", target, optimize) });
+    native_components.root_module.pic = true;
+    native_components.bundle_compiler_rt = true;
+    native_components.installHeader(b.path("include/burin_components.h"), "burin_components.h");
+    b.step("components", "Install the native Zig component library").dependOn(&b.addInstallArtifact(native_components, .{}).step);
+    const tests_ui = b.step("test-components", "Exercise cross-platform component rendering and input");
+    for ([_]*std.Build.Module{ b.createModule(.{ .root_source_file = b.path("src/components.zig"), .target = b.graph.host, .optimize = optimize }), componentModule(b, b.path("examples/navigation.zig"), "src/component_abi.zig", b.graph.host, optimize) }) |m| {
+        tests_ui.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
+    }
 
     const html_preview_gen = b.addExecutable(.{
         .name = "burin-html-preview-gen",
@@ -1709,4 +1734,17 @@ pub fn installHeaders(artifact: *std.Build.Step.Compile, burin_dep: *std.Build.D
 /// Installs only the standalone `burin_instance.h` wire-record header alongside a downstream artifact.
 pub fn installInstanceHeader(artifact: *std.Build.Step.Compile, burin_dep: *std.Build.Dependency) void {
     artifact.installHeader(burin_dep.path("include/burin_instance.h"), "burin_instance.h");
+}
+
+fn componentModule(b: *std.Build, source: std.Build.LazyPath, entry: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const opts = b.addOptions();
+    opts.addOption(bool, "enable_sluice", false);
+    const lib = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize });
+    lib.addOptions("burin_build_options", opts);
+    const app = b.createModule(.{ .root_source_file = source, .target = target, .optimize = optimize });
+    app.addImport("burin", lib);
+    const m = b.createModule(.{ .root_source_file = b.path(entry), .target = target, .optimize = optimize });
+    m.addImport("burin", lib);
+    m.addImport("application", app);
+    return m;
 }

@@ -25,6 +25,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Reject platform-specific UI forks and closed component palettes
+        run: python3 tests/component_contract.py
       - name: Run full audit suite
         run: zig build audit -j2 --summary all
       - name: Run Sinebar verification and adversarial trace replay matrix
@@ -38,6 +40,24 @@ jobs:
           zig build author test-author -Dsluice=false -j2
           zig-out/bin/burin-author sheet > "$RUNNER_TEMP/contact-sheet.html"
           zig-out/bin/burin-author layers
+          python3 examples/authoring/trial.py
+      - name: Exercise GTK controls against the Zig application
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libgtk-3-dev xvfb xauth
+          zig build components -Doptimize=ReleaseSmall -Dsluice=false -j2
+          cc -Iinclude -Wall -Wextra -Werror tests/components_gtk.c hosts/linux/burin_components_gtk.c \
+            zig-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/component-test"
+          G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/component-test"
+      - name: Build static mail and test local Wasm navigation and HTML fallback
+        run: |
+          zig build navigation test-components -Dsluice=false -j2
+          python3 -m venv "$RUNNER_TEMP/burin-browser"
+          . "$RUNNER_TEMP/burin-browser/bin/activate"
+          python -m pip install playwright==1.56.0
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/components_probe.c \
+            zig-out/lib/libburin-components.a -o "$RUNNER_TEMP/component-probe"
+          BURIN_COMPONENT_PROBE="$RUNNER_TEMP/component-probe" CHROME="$(command -v google-chrome)" python tests/navigation.py
       - name: Run hostile consumer smoke tests (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build test --summary all
@@ -73,7 +93,13 @@ jobs:
           if [[ -z "$ndk" ]]; then
             ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           fi
+          jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
+          javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java tests/ComponentSmoke.java
           for arch in aarch64 x86_64; do
+            zig build components -Dtarget="$arch-linux-android" -Doptimize=ReleaseSmall -Dsluice=false
+            "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
+              -std=c11 -fPIC -shared -Wl,-z,defs -Iinclude hosts/android/burin_components_jni.c \
+              zig-out/lib/libburin-components.a -lm -o "$RUNNER_TEMP/libburin-components-$arch.so"
             zig build lib -Dtarget="$arch-linux-android" -Doptimize=ReleaseSafe -Dsluice=false
             "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
               -std=c11 -fPIC -shared -Wl,-z,defs -Iinclude -Ihosts/android \
@@ -122,6 +148,14 @@ jobs:
           version: 0.17.1
           # Restored build metadata can point to missing maker.exe and options.zig.
           use-cache: false
+      - name: Exercise Win32 controls against the Zig application
+        shell: pwsh
+        run: |
+          zig build components -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows.c hosts/windows/burin_components.c zig-out/lib/burin-components.lib -luser32 -lgdi32 -o widget-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\widget-test.exe
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run native Etch frame and input roundtrip
@@ -156,6 +190,13 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Exercise AppKit controls against the Zig application
+        run: |
+          zig build components -Doptimize=ReleaseSmall -Dsluice=false -j2
+          xcrun clang -fobjc-arc -Iinclude hosts/macos/BurinComponents.m tests/components_macos.m \
+            zig-out/lib/libburin-components.a -framework AppKit -framework Foundation -framework QuartzCore \
+            -framework CoreGraphics -o "$RUNNER_TEMP/widget-test"
+          "$RUNNER_TEMP/widget-test"
       - name: Compile the offscreen Metal parity harness
         run: xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal_parity.m -o "$RUNNER_TEMP/metal-parity"
       - name: Run test suite
@@ -173,8 +214,8 @@ jobs:
       - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/macos hosts/macos/burin_macos.m
+            -Iinclude -Ihosts/macos hosts/macos/burin_macos.m hosts/macos/BurinComponents.m

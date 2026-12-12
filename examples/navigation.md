@@ -1,0 +1,207 @@
+# One Zig tree for browser and native controls
+
+[Postmark](navigation.zig) builds a mail reader and compose form. [Departures](departures.zig)
+builds a departure board with its own colors, type scale, spacing and reusable rows.
+Both use `@import("burin").ui`. Each example exports one `pub const app: ui.App`.
+Neither needs an application stylesheet, template, script or platform-specific UI.
+
+## Build
+
+Zig 0.17.1. Serve the contents of `zig-out/mail` at an origin root.
+Any static file host with the HTML, CSS, JavaScript and WebAssembly MIME types
+works. No Burin process runs at request time.
+
+```sh
+zig build navigation -Dsluice=false -j2
+python3 -m http.server 8765 --bind 127.0.0.1 --directory zig-out/mail
+```
+
+Visit http://127.0.0.1:8765/. Enter a draft, wait for the initial download,
+then disconnect the network. Switch between Inbox and Sent and use Back and
+Forward. The same textarea stays mounted. Reloading, Account, and opening
+new tabs are ordinary document loads and need the static host. The sample
+doesn't persist messages. A static file server can't save or send them.
+
+## Design in Zig
+
+Build a component as a Zig function returning a node. Use ordinary data and
+composition to share styles. For example, a status label can own its colors.
+
+```zig
+const ui = @import("burin").ui;
+
+fn status(comptime label: []const u8, comptime active: bool) ui.Node {
+    return ui.styled(.{
+        .background = if (active) 0xd7ff44ff else 0x222528ff,
+        .foreground = if (active) 0x121314ff else 0xe8ecefff,
+        .padding = 12,
+        .radius = 6,
+        .weight = 700,
+    }, .{ .caption = label });
+}
+
+pub const app: ui.App = .{
+    .name = "Station",
+    .show_name = false,
+    .pages = &.{.{
+        .path = "/",
+        .title = "Station",
+        .children = &.{status("Boarding", true)},
+    }},
+};
+```
+
+Colors use RGBA byte order. Sizes are logical units. A role has defaults,
+then `app.styles` applies in order, followed by link styles and per-node
+overrides. An outer wrapper wins when two wrappers set the same property.
+Zero is an explicit value, including transparent black. Omit `tokens` entirely
+for the framework defaults. A partial `ui.Tokens` inherits the omitted fields.
+The client owns names, extra tokens and selection. No theme registration is needed.
+Use `.show_name = false` and omit navigation and panel for a bare page.
+
+### Runtime styles
+
+Use `ui.styled(style, .{ .title = "Inbox" })` when the child is known at
+compile time. The style can change on every call. For runtime content,
+keep the child in your own storage and pass its address.
+
+```zig
+fn badge(child: *const ui.Node, selected: bool) ui.Node {
+    return ui.styledRuntime(.{
+        .foreground = if (selected) 0xffffffff else 0x143f3fff,
+        .background = if (selected) 0x143f3fff else 0xffffffff,
+        .padding = 8,
+        .radius = if (selected) 12 else 0,
+        .border = 0x143f3fff,
+        .border_width = 1,
+        .alignment = .center,
+    }, child);
+}
+```
+
+The wrapper copies the style and borrows the child without allocating.
+Keep the child at a stable address and its referenced data alive while the
+tree is in use. Rebuild the wrapper when the style changes. When generating
+web output, regenerate the stylesheet from the same app value as the HTML.
+The static browser sample does not replace stylesheets during navigation.
+
+### Client-owned palettes
+
+An app can keep two palettes, hundreds of palettes, or none. Map the values
+you want Burin to use onto semantic defaults. Other values remain ordinary
+Zig data for your own components.
+
+```zig
+const Brand = struct { stock: u32, mark: u32, stamp_radius: u16 };
+const editions = [_]Brand{
+    .{ .stock = 0xf5f1e8ff, .mark = 0x143f3fff, .stamp_radius = 14 },
+    .{ .stock = 0xffeedfff, .mark = 0x7c3313ff, .stamp_radius = 0 },
+    .{ .stock = 0xe9ecffff, .mark = 0x312684ff, .stamp_radius = 22 },
+};
+
+fn edition(comptime index: usize, base: ui.App) ui.App {
+    const brand = editions[index];
+    var result = base;
+    result.tokens = .{ .paper = brand.stock, .accent = brand.mark };
+    result.styles = &.{.{ .role = .submit, .style = .{ .radius = brand.stamp_radius } }};
+    return result;
+}
+```
+
+The example replaces the base role rules. Pass `edition(1, base)` as the
+exported app to select a palette at build time. The renderer also accepts
+a new app value when drawing another frame. The packaged web and native
+examples each compile one selection. They do not ship a runtime picker.
+The optional slots are `paper`, `ink`, `card`, `panel`, `accent`, `on_accent`
+and `focus`. An omitted focus color follows the accent. Choose legible pairs.
+
+Run from the Burin checkout with a relative source path. Use a separate
+output prefix for each app to avoid retaining pages from a previous one.
+
+```sh
+zig build navigation components -Dcomponent-app=examples/departures.zig -Dsluice=false --prefix zig-out/board
+zig build components -Dtarget=aarch64-linux-android -Doptimize=ReleaseSmall -Dsluice=false
+zig build test-components -Dsluice=false
+```
+
+## Native controls
+
+`components` builds a static library and installs [the C header](../include/burin_components.h).
+Link the library and one framework adapter into the platform shell. Mount once
+on the UI thread. The adapter creates, styles and updates controls. The host
+handles external links and data delivery through an effect callback. Copy the
+path and URL-encoded body before deferring work. The example has no delivery service.
+
+| Platform | Framework entry | Integration |
+| --- | --- | --- |
+| Linux | [burin_component_view](../hosts/linux/burin_components_gtk.c) | GTK 3, [live test](../tests/components_gtk.c) |
+| Windows | [burin_components_create](../hosts/windows/burin_components.c) | User32 and GDI32, [live test](../tests/components_windows.c) |
+| macOS | [BurinCreateComponentView](../hosts/macos/BurinComponents.m) | ARC, AppKit and QuartzCore, [live test](../tests/components_macos.m) |
+| iOS | [BurinCreateComponentView](../hosts/ios/BurinComponents.m) | ARC, UIKit, QuartzCore and CoreGraphics |
+| Android | [BurinComponents](../hosts/android/BurinComponents.java) | Link [JNI](../hosts/android/burin_components_jni.c), load the library, then construct the view with context and effects |
+
+This first control set covers headings, text, captions, cards, rows, columns,
+links, forms, multiline fields and submit buttons. Native fonts, wrapping
+and appearance vary by platform. It supports one active native tree per
+linked library, 128 distinct action IDs, eight 4096-byte UTF-8 fields,
+12 nesting levels and 2048 native records including end markers.
+Use stable nonzero IDs across the whole app. The widget stream owns 256 KiB
+of string storage. Oversized trees fail instead of rendering partial controls.
+
+For custom drawing, `ui.draw.drawScrolled` emits a frame into a Burin
+DrawBuilder and publishes accessible actions. `ui.input.Input` routes
+desktop, touch and committed text events into the same state. Existing GPU
+islands and full-surface rendering remain available independently. A native
+widget does not automatically turn into a GPU surface.
+
+## Browser execution
+
+* The build generates ordinary documents and an external stylesheet. Use
+  `/` and local paths ending in `.html`. The same page nodes compile to
+  client Wasm. Burin owns the small browser bridge for DOM updates, forms
+  and history. No UI server is required.
+* Deploy the entire output directory together. Serve `/_burin/views.wasm`
+  with MIME type `application/wasm`. Local navigation replaces main and
+  updates the title. Place persistent controls in the panel. Use external
+  links for full document loads. Oversized views fall back to native loads.
+* With scripts disabled or either asset unavailable, the browser follows
+  normal URLs. Unsaved values may be lost on a full load. The runtime stores
+  no draft or credentials in web storage. Do not put private user data in
+  the shared Wasm or the static pages.
+
+## Submissions
+
+The browser handles constraint validation and selects the submit button.
+Component forms opt into local navigation for same-origin URL-encoded
+submissions. Use an endpoint that returns
+**303 See Other** to a local URL. This preserves the shell on successful
+submission. Never use 307 or 308 here because browsers can repeat the POST.
+Unsupported forms use native submission. Authentication and checkout should
+always use full loads. When a request fails, the runtime announces uncertainty
+and does not retry it. A real endpoint owns validation, persistence and delivery.
+
+The example expects POST to `/messages` with `body` and `intent=draft` or
+`intent=send`. A server can redirect to `/sent.html?intent=draft` or
+`/sent.html?intent=send`. The browser tests supply this endpoint separately
+and discard all data. Use fictitious examples.
+
+Example policy for this static deployment
+
+```http
+Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; base-uri 'none'; form-action 'self'
+```
+
+## Verify
+
+With Python Playwright and Chromium installed, run `python3 tests/navigation.py`
+after building. Set `CHROME` to select a local Chromium executable. The fixture
+uses a loopback-only HTTP server. It tests the live Wasm path, disabled scripts,
+missing bridge, and missing Wasm at phone and desktop widths.
+
+
+Run `python3 tests/component_contract.py` to check the reference apps and
+framework entry points. It also verifies that intentional violations fail.
+The Linux browser job links `tests/components_probe.c` against the native
+library and passes its path in `BURIN_COMPONENT_PROBE`. The browser test
+compares the native text, control order, IDs, labels and resolved styles
+with Chromium before and after navigation, including static fallback.

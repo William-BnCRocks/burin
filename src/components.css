@@ -1,0 +1,70 @@
+body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-columns: minmax(0, 1fr) }
+.burin, .burin * { box-sizing: border-box }
+.burin {
+  display: flex;
+  flex-direction: column;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.burin :is(header, .workspace) {
+  width: min(100%, 70rem);
+  margin-inline: auto;
+}
+.burin :is(header, nav, .row) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.burin header {
+  justify-content: space-between;
+  gap: inherit;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  padding: .5rem 0 1.25rem;
+}
+.burin header b {
+  font: inherit;
+  font-family: Georgia, serif;
+  font-style: italic;
+  letter-spacing: -.045em;
+}
+.burin a {
+  display: inline-flex;
+  align-items: center;
+  text-underline-offset: .3em;
+}
+.burin nav a { text-decoration: none; margin-inline: .4rem }
+.burin nav a:is(:hover, :focus-visible) { text-decoration: underline }
+
+.burin .workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(18rem, 36%);
+  gap: clamp(2rem, 5vw, 4rem);
+  align-items: start;
+  padding: clamp(.5rem, 2.5vw, 2rem) 0 3rem;
+}
+.burin main:only-child { grid-column: 1 / -1 }
+.burin :is(main, aside, form, .column, article) { display: flex; flex-direction: column }
+.burin :is(.row, header, nav, .workspace) > * { min-width: 0 }
+.burin .row > :is(.column, article, form, label) { flex: 1 1 14rem }
+.burin :is(h1, h2, p) { margin: 0 }
+.burin h1 { line-height: 1.15; letter-spacing: -.045em; margin-bottom: .5rem }
+.burin h2 { line-height: 1.3; letter-spacing: -.035em }
+.burin p { white-space: pre-line }
+.burin small { letter-spacing: .085em }
+.burin article { box-shadow: 0 1px 3px #102b2812, 0 6px 18px #102b2806 }
+.burin aside > h2 { font-family: Georgia, serif }
+.burin label { display: block; font-size: .94rem; font-weight: 600 }
+.burin :is(textarea, button) { font-family: inherit; max-width: 100% }
+.burin textarea { display: block; width: 100%; margin-top: .4rem; resize: vertical; line-height: 1.5 }
+.burin button { cursor: pointer; min-width: min(100%, 5rem) }
+.burin button:hover { box-shadow: 0 0 0 2px currentColor, 0 0 0 3px CanvasText }
+.burin :focus-visible { outline: 3px solid CanvasText; outline-offset: 3px }
+
+@media (max-width: 48rem) {
+  .burin .workspace { grid-template-columns: minmax(0, 1fr) }
+  .burin header { row-gap: .25rem; padding-bottom: .75rem }
+  .burin nav { width: 100% }
+  .burin nav a { margin-inline: 0 }
+  .burin .row > button { flex: 1 1 auto }
+}
