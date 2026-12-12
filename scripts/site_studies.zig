@@ -9,7 +9,7 @@ pub fn main(init: std.process.Init) !void {
     defer init.gpa.free(storage);
     for (std.enums.values(pages.Page), args[1..4]) |page, path| {
         var out = Io.Writer.fixed(storage);
-        try pages.render(page, &out);
+        try pages.render(init.gpa, page, &out);
         try pages.check(out.buffered());
         if (std.fs.path.dirname(path)) |parent| try Io.Dir.cwd().createDirPath(init.io, parent);
         try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = path, .data = out.buffered() });

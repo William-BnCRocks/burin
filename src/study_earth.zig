@@ -387,7 +387,7 @@ fn currents(w: *Writer, field: *const Field, animated: bool) !void {
     }
 }
 
-fn globe(w: *Writer) !void {
+fn globe(allocator: std.mem.Allocator, w: *Writer) !void {
     try w.writeAll(
         \\<svg class="earth-globe" xmlns="http://www.w3.org/2000/svg" viewBox="320 36 800 800" role="img" aria-labelledby="earth-title earth-desc">
         \\<title id="earth-title">Wind over the Atlantic</title>
@@ -406,7 +406,8 @@ fn globe(w: *Writer) !void {
         \\<g clip-path="url(#earth-disk)">
         \\<circle cx="720" cy="436" r="399" fill="#171e61"/>
     );
-    var field: Field = undefined;
+    const field = try allocator.create(Field);
+    defer allocator.destroy(field);
     field.init();
     try field.overlay(w);
     try w.writeAll(
@@ -416,7 +417,7 @@ fn globe(w: *Writer) !void {
     );
     try graticule(w);
     try w.writeAll("</g><g stroke=\"#cbfff8\" stroke-width=\"5.5\">");
-    try currents(w, &field, false);
+    try currents(w, field, false);
     // Isolate moving dashes from the filtered wind field and coastlines.
     // The three layers share projection, clip and paint order.
     try w.writeAll(
@@ -424,7 +425,7 @@ fn globe(w: *Writer) !void {
         \\<svg class="earth-globe moving" viewBox="320 36 800 800" aria-hidden="true">
         \\<g clip-path="url(#earth-disk)"><g transform="scale(.1)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke="#effffb" stroke-width="7.6">
     );
-    try currents(w, &field, true);
+    try currents(w, field, true);
     try w.writeAll(
         \\</g></g></svg>
         \\<svg class="earth-globe" viewBox="320 36 800 800" aria-hidden="true">
@@ -539,7 +540,7 @@ fn islands(w: *Writer) !void {
     }
 }
 
-pub fn render(writer: *std.Io.Writer) !void {
+pub fn render(allocator: std.mem.Allocator, writer: *std.Io.Writer) !void {
     try writer.writeAll(
         \\<style>
         \\.earth-view {
@@ -599,7 +600,7 @@ pub fn render(writer: *std.Io.Writer) !void {
         \\</style>
         \\<section class="earth-view" aria-label="Earth wind study">
     );
-    try globe(writer);
+    try globe(allocator, writer);
     try writer.writeAll(
         \\<details class="earth-menu">
         \\<summary>earth<svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"><path stroke="currentColor" stroke-width="1.8" d="M.5 2h17M.5 7h17M.5 12h17"/></svg></summary>
@@ -653,7 +654,9 @@ test "all embedded Natural Earth lines project into a compact path" {
 }
 
 test "trade winds flow west and the North Atlantic low turns counterclockwise" {
-    var field: Field = undefined;
+    const allocator = std.testing.allocator;
+    const field = try allocator.create(Field);
+    defer allocator.destroy(field);
     field.init();
     const west = field.sample(.{ .x = 534, .y = 278 });
     const east = field.sample(.{ .x = 625, .y = 288 });
@@ -667,7 +670,7 @@ test "self-contained body fragment stays under the SVG size budget" {
     const buf = try std.testing.allocator.alloc(u8, 5_000_000);
     defer std.testing.allocator.free(buf);
     var w = Writer.fixed(buf);
-    try render(&w);
+    try render(std.testing.allocator, &w);
     const html = w.buffered();
     try std.testing.expect(std.mem.startsWith(u8, html, "<style>"));
     try std.testing.expect(std.mem.endsWith(u8, html, "</section>"));
@@ -678,5 +681,5 @@ test "self-contained body fragment stays under the SVG size budget" {
         try std.testing.expect(std.mem.find(u8, html, marker) != null);
     }
     var short = Writer.fixed(buf[0..64]);
-    try std.testing.expectError(error.WriteFailed, render(&short));
+    try std.testing.expectError(error.WriteFailed, render(std.testing.allocator, &short));
 }

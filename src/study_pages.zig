@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 pub const Page = enum { earth, stripe, grid };
 
-pub fn render(page: Page, out: *Io.Writer) !void {
+pub fn render(allocator: std.mem.Allocator, page: Page, out: *Io.Writer) !void {
     const title = switch (page) {
         .earth => "Earth · Atlantic winds",
         .stripe => "Stripe · Homepage study",
@@ -16,7 +16,7 @@ pub fn render(page: Page, out: *Io.Writer) !void {
     );
     try out.print("{s} — Burin</title></head><body><main>", .{title});
     switch (page) {
-        .earth => try @import("study_earth.zig").render(out),
+        .earth => try @import("study_earth.zig").render(allocator, out),
         .stripe => try @import("study_stripe.zig").render(out),
         .grid => try @import("study_grid.zig").render(out),
     }
@@ -47,7 +47,14 @@ pub fn inspector(out: *Io.Writer) !void {
         \\.pair{display:grid;grid-template-columns:3.7fr 1fr;gap:24px;margin:32px 0}
         \\section{min-width:0;container-type:inline-size}iframe{display:block;border:0;background:white;transform-origin:top left}
         \\div.crop{overflow:hidden;aspect-ratio:1440/960;border-radius:6px}
-        \\.wide iframe{transform:scale(calc(100cqw / 1440px))}.phone iframe{transform:scale(calc(100cqw / 390px))}
+        \\/* tan(atan2(width, viewport)) gives the same unitless ratio without typed division. */
+        \\.wide iframe{transform:scale(tan(atan2(100cqw,1440px)))}.phone iframe{transform:scale(tan(atan2(100cqw,390px)))}
+        \\@supports (transform:scale(calc(100cqw / 1px))){
+        \\  .wide iframe{transform:scale(calc(100cqw / 1440px))}.phone iframe{transform:scale(calc(100cqw / 390px))}
+        \\}
+        \\@supports not ((transform:scale(tan(atan2(100cqw,1px)))) or (transform:scale(calc(100cqw / 1px)))){
+        \\  iframe{width:100%;height:100%}
+        \\}
         \\div.tall{aspect-ratio:390/844}article{border-bottom:1px solid #384144;margin:32px 0}
         \\@media(max-width:740px){.pair{grid-template-columns:1fr}.phone{max-width:390px}}
         \\</style><header><div><b>BURIN / HTML</b><h1>Responsive studies</h1><p>Three views built in Zig. Open a page at full size or compare both layouts below.</p></div>
@@ -69,14 +76,20 @@ test "script-free studies repeat byte for byte" {
     defer std.testing.allocator.free(storage);
     for (std.enums.values(Page)) |page| {
         var out = Io.Writer.fixed(storage);
-        try render(page, &out);
+        try render(std.testing.allocator, page, &out);
         const first = try std.testing.allocator.dupe(u8, out.buffered());
         defer std.testing.allocator.free(first);
         try check(first);
         out = Io.Writer.fixed(storage);
-        try render(page, &out);
+        try render(std.testing.allocator, page, &out);
         try std.testing.expectEqualSlices(u8, first, out.buffered());
     }
+}
+
+test "Earth propagates caller allocation failure" {
+    var buf: [4096]u8 = undefined;
+    var sink = Io.Writer.Discarding.init(&buf);
+    try std.testing.expectError(error.OutOfMemory, render(std.testing.failing_allocator, .earth, &sink.writer));
 }
 
 test "inspector pairs each page at two widths with scripts disabled" {
@@ -86,6 +99,10 @@ test "inspector pairs each page at two widths with scripts disabled" {
     const doc = out.buffered();
     try std.testing.expect(std.ascii.findIgnoreCase(doc, "<script") == null);
     try std.testing.expect(std.mem.find(u8, doc, "script-src 'none'") != null);
+    const fallback = doc[0 .. std.mem.find(u8, doc, "@supports (transform:scale(calc(") orelse return error.MissingScaleGuard];
+    for ([_][]const u8{ ".wide iframe{transform:scale(tan(atan2(100cqw,1440px)))", ".phone iframe{transform:scale(tan(atan2(100cqw,390px)))" }) |rule| {
+        try std.testing.expect(std.mem.find(u8, fallback, rule) != null);
+    }
     try std.testing.expectEqual(6, std.mem.count(u8, doc, "<iframe sandbox "));
     for ([_][]const u8{ "earth", "stripe", "grid" }) |slug| {
         var buf: [64]u8 = undefined;
