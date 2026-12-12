@@ -44,7 +44,7 @@ pub const EtchFanout = struct {
         }
 
         pub fn slice(self: *const Value) []const u8 {
-            return self.bytes[0..self.len];
+            return self.bytes[0..@min(self.len, self.bytes.len)];
         }
     };
 
@@ -406,6 +406,13 @@ test "EtchFanout.Value accepts exactly the lengths that fit peer storage" {
     }
     try std.testing.expectError(error.ValueTooLarge, EtchFanout.Value.init(bytes[0 .. EtchFanout.max_peer_bytes + 1]));
     try std.testing.expectError(error.ValueTooLarge, EtchFanout.Value.init(&bytes));
+}
+
+test "EtchFanout.Value.slice bounds oversized lengths from direct initialization" {
+    for ([_]u8{ EtchFanout.max_peer_bytes + 1, std.math.maxInt(u8) }) |len| {
+        const value = EtchFanout.Value{ .len = len, .bytes = @splat(0xfe) };
+        try std.testing.expectEqualSlices(u8, &value.bytes, value.slice());
+    }
 }
 
 test "EtchFanout peer snapshots retain only the latest live value per publisher" {
