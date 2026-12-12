@@ -90,16 +90,8 @@ fn renderHtml(s: Scene) !void {
     const start = std.mem.find(u8, doc, "<section ") orelse return error.MissingSurface;
     const end = std.mem.find(u8, doc, "</main>") orelse return error.MissingMain;
 
-    // Keep Etch's data-node-id for BurinDomHost and mirror it for the fixture.
-    var out = std.Io.Writer.fixed(&html);
-    const attr = " data-node-id=\"";
-    var parts = std.mem.splitSequence(u8, doc[start..end], attr);
-    try out.writeAll(parts.first());
-    while (parts.next()) |part| {
-        const n = std.mem.findScalar(u8, part, '"') orelse return error.MissingNodeId;
-        try out.print("{s}{s}\" data-burin-id=\"{s}", .{ attr, part[0..n], part });
-    }
-    html_size = @intCast(out.buffered().len);
+    @memcpy(html[0 .. end - start], doc[start..end]);
+    html_size = @intCast(end - start);
 }
 
 export fn init(scene_id: u32) u32 {
@@ -237,6 +229,15 @@ fn pair(c: *Canvas, x: f32, y: f32, n: u32, color: Color) void {
 }
 
 fn priceLabel(c: *Canvas, y: f32, cents: u32, color: Color) void {
+    // On narrow screens keep the exact cents in the semantic readout.
+    if (c.sx < 0.7) {
+        var compact: Canvas = .{ .sx = c.sx * 2, .sy = c.sy, .count = c.count };
+        const dollars = (cents + 50) / 100;
+        digit(&compact, 449, y - 5, dollars / 100, color);
+        pair(&compact, 459, y - 5, dollars % 100, color);
+        c.count = compact.count;
+        return;
+    }
     digit(c, 899, y - 5, cents / 10000, color);
     pair(c, 909, y - 5, cents / 100 % 100, color);
     c.dot(929, y + 5, 1.2, color);
@@ -280,11 +281,16 @@ fn market(c: *Canvas, tick: u32, selection: u32, x: f32, y: f32, buf: []u8) ![]c
         c.stroke(left, 448, left, if (minute % 5 == 0) 453 else 450, 1, label);
         if (minute % 15 != 0) continue;
         c.stroke(left, 0, left, 447, 1, grid);
-        if (left < 24) continue;
-        pair(c, left - 20, 460, minute / 60 % 24, label);
-        c.dot(left, 463, 1, label);
-        c.dot(left, 467, 1, label);
-        pair(c, left + 4, 460, minute % 60, label);
+        const narrow = c.sx < 0.7;
+        const stretch: f32 = if (narrow) 2 else 1;
+        if (left < 24 * stretch or (narrow and minute % 30 != 0)) continue;
+        var axis: Canvas = .{ .sx = c.sx * stretch, .sy = c.sy, .count = c.count };
+        const center = left / stretch;
+        pair(&axis, center - 20, 460, minute / 60 % 24, label);
+        axis.dot(center, 463, 1, label);
+        axis.dot(center, 467, 1, label);
+        pair(&axis, center + 4, 460, minute % 60, label);
+        c.count = axis.count;
     }
 
     var open = quote(first, selection);

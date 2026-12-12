@@ -48,6 +48,10 @@ jobs:
         run: zig build wasm
       - name: Run web host adversarial driver
         run: node tests/web_adversary.mjs
+      - name: Replay Etch web workloads
+        run: |
+          zig build web-workloads -Dsluice=false -Doptimize=ReleaseFast
+          node tests/web_workloads/replay.mjs
       - name: Build native static library and Android cross-compile (aarch64-linux-android)
         run: |
           zig build lib -Dtarget=aarch64-linux-android
