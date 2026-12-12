@@ -32,6 +32,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             std.mem.eql(u8, name, "ui_explorer.zig") or
             std.mem.eql(u8, name, "event_inbox.zig") or
             std.mem.eql(u8, name, "transport.zig") or
+            std.mem.eql(u8, name, "etch_fanout.zig") or
             std.mem.eql(u8, name, "keyframe_timeline.zig"))
         {
             return "zig build test-kernel";
