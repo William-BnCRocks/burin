@@ -24,6 +24,13 @@ Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks
 ### Apex — High-Density Telemetry & Order Book
 ![Apex Telemetry](demo/apex.svg)
 
+## Script-free HTML studies
+
+Run `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` and open
+`zig-out/web/studies/index.html` to compare the desktop and phone views of
+Earth, Stripe and Can I use. The [study notes](tests/site_studies.md)
+describe the source views, supported interactions and frame measurements.
+
 ## Adding Burin to Your Zig Project (`build.zig.zon`)
 
 Requires Zig `0.17.1+`. Fetch Burin into your `build.zig.zon`:
