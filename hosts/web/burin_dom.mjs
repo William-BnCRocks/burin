@@ -858,7 +858,8 @@ export class BurinDomHost {
     else if (role === 12) el.setAttribute("role", "tab");
     else if (typeof el.removeAttribute === "function") el.removeAttribute("role");
     if (role === 8) {
-      if (!el.hasAttribute("href")) el.setAttribute("href", "#");
+      // Snapshots restore bound destinations with OP_SET_HREF after inserting nodes.
+      if (this._resyncActive || !el.hasAttribute("href")) el.setAttribute("href", "#");
     } else if (typeof el.removeAttribute === "function") {
       el.removeAttribute("href");
     }

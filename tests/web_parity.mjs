@@ -250,6 +250,139 @@ function encodePatch({ op, role = 0, nodeId = 0, parentId = 0, surfaceId = 0, re
   return buf;
 }
 
+function checkEtchMetadataReplay(ex) {
+  const host = new dom.BurinDomHost({ root: makeFakeDom() });
+  const bytes = (ptr, len) => Buffer.from(ex.memory.buffer, ptr, len);
+  const cmdPtr = ex.burin_wasm_cmd_ptr();
+  let seq = 100;
+
+  function dispatch(opcode, payload, expectedKind = 0) {
+    const cmd = bytes(cmdPtr, 128).fill(0);
+    cmd.writeUInt32LE(0x45544348, 0);
+    cmd.writeUInt16LE(1, 4);
+    cmd.writeUInt16LE(opcode, 6);
+    cmd.writeUInt32LE(seq++, 8);
+    payload(cmd.subarray(16));
+    let checksum = 2166136261;
+    for (let i = 0; i < cmd.length; i++) {
+      if (i < 12 || i >= 16) checksum = Math.imul(checksum ^ cmd[i], 16777619);
+    }
+    cmd.writeUInt32LE(checksum >>> 0, 12);
+    assert.equal(ex.burin_wasm_etch_dispatch(), 1);
+    assert.equal(ex.burin_wasm_etch_pop_response(), 1);
+    const response = bytes(ex.burin_wasm_resp_buf_ptr(), 128);
+    assert.equal(response.readUInt16LE(6), expectedKind, "Unexpected Etch response kind");
+    assert.equal(response.readUInt32LE(8), seq - 1);
+    assert.equal(ex.burin_wasm_etch_pop_response(), 0);
+  }
+
+  function snapshot() {
+    const len = ex.burin_wasm_etch_ssr_html();
+    assert.ok(len > 0);
+    const html = bytes(ex.burin_wasm_html_buf_ptr(), len).toString();
+    const history = Number(html.match(/data-history-len="(\d+)"/)[1]);
+    const focus = Number(html.match(/data-focused-node="(\d+)"/)[1]);
+    const hash = ex.burin_wasm_etch_state_hash();
+    assert.equal(html.match(/data-state-hash="([a-f0-9]+)"/)[1], BigInt.asUintN(64, hash).toString(16).padStart(16, "0"));
+    return { history, focus, hash };
+  }
+
+  function apply(resync = false) {
+    const len = resync ? ex.burin_wasm_etch_resync_dom() : ex.burin_wasm_etch_drain_dom_patches();
+    assert.ok(len > 0 && len % dom.PATCH_SIZE === 0);
+    const buf = bytes(ex.burin_wasm_dom_patch_buf_ptr(), len);
+    host.applyPatchBuffer(buf);
+    const patches = dom.decodePatchBuffer(buf);
+    assert.equal(ex.burin_wasm_etch_drain_dom_patches(), 0, "Demo should fit in a single patch page");
+    return patches;
+  }
+
+  function seek(saved) {
+    dispatch(13, (p) => p.writeUInt32LE(saved.history)); // replay_seek
+    const patches = apply();
+    assert.equal(ex.burin_wasm_etch_state_hash(), saved.hash);
+    assert.equal(host.focusedNodeId, saved.focus);
+    assert.deepEqual(patches.filter((p) => p.op === dom.OP_SET_FOCUS).map((p) => p.nodeId), [saved.focus]);
+    return patches;
+  }
+
+  assert.equal(ex.burin_wasm_etch_init_web_demo(), 0);
+  apply();
+  assert.equal(ex.burin_wasm_etch_focus_node(17), 0);
+  apply();
+  const focused = snapshot();
+  assert.equal(focused.focus, 17);
+  assert.equal(ex.burin_wasm_etch_focus_node(0), 0);
+  assert.deepEqual(apply().map((p) => [p.op, p.nodeId, p.surfaceId]), [[dom.OP_SET_FOCUS, 0, 1]]);
+  const cleared = snapshot();
+  assert.equal(cleared.history, focused.history + 1);
+  assert.equal(cleared.focus, 0);
+  assert.notEqual(cleared.hash, focused.hash);
+  seek(focused);
+  assert.equal(document.activeElement, host.nodes.get(17));
+  seek(cleared);
+  assert.equal(document.activeElement, null);
+  assert.equal(ex.burin_wasm_etch_focus_node(0), 0);
+  assert.deepEqual(snapshot(), cleared, "Repeated clear must not consume a history entry");
+
+  // Rewind into a different future, then branch by clearing focus.
+  seek(focused);
+  assert.equal(ex.burin_wasm_etch_focus_node(14), 0);
+  assert.equal(ex.burin_wasm_etch_focus_node(15), 0);
+  const discarded = snapshot();
+  seek(focused);
+  assert.equal(ex.burin_wasm_etch_focus_node(0), 0);
+  assert.deepEqual(snapshot(), cleared);
+  dispatch(13, (p) => p.writeUInt32LE(discarded.history), 1);
+  seek(cleared);
+
+  function upsertRole(role, expectedKind = 0) {
+    dispatch(2, (p) => { // upsert_node
+      p.writeUInt32LE(12, 0);
+      p.writeUInt32LE(10, 4);
+      p.writeFloatLE(280, 8);
+      p.writeFloatLE(44, 12);
+      p[99] = role;
+    }, expectedKind);
+  }
+  function setHref(href) {
+    const len = bytes(cmdPtr, 128).write(href);
+    return ex.burin_wasm_etch_set_node_href(12, cmdPtr, len);
+  }
+  function checkHref(patches, destination, attribute = destination) {
+    const hrefs = patches.filter((p) => p.op === dom.OP_SET_HREF && p.nodeId === 12);
+    assert.deepEqual(hrefs.map((p) => p.text), destination ? [destination] : []);
+    assert.equal(host.nodes.get(12).getAttribute("href"), attribute);
+    assert.equal(host.nodes.get(13).getAttribute("href"), "/canvas");
+  }
+
+  upsertRole(8); // same role, keep the existing destination
+  checkHref(apply(), null, "/overview");
+  const original = snapshot();
+  upsertRole(255, 1); // rejected by the kernel
+  assert.deepEqual(snapshot(), original);
+  upsertRole(2); // switch
+  checkHref(apply(true), null);
+  const switched = snapshot();
+  assert.equal(setHref("/ignored"), -4);
+  assert.deepEqual(snapshot(), switched);
+  upsertRole(8); // link
+  checkHref(apply(true), null, "#");
+  const unbound = snapshot();
+  assert.equal(setHref("javascript:alert(1)"), -2);
+  assert.deepEqual(snapshot(), unbound);
+  assert.equal(setHref("/fresh"), 0);
+  checkHref(apply(), "/fresh");
+  const fresh = snapshot();
+  checkHref(seek(unbound), null, "#");
+  checkHref(seek(original), "/overview");
+  checkHref(seek(switched), null);
+  assert.equal(setHref("/ignored"), -4);
+  assert.equal(ex.burin_wasm_etch_drain_dom_patches(), 0);
+  checkHref(seek(fresh), "/fresh");
+  host.destroy();
+}
+
 async function checkWasmAndDomHostParity() {
   const wasmPath = process.argv[2] ? path.resolve(process.argv[2]) : path.join(repoRoot, "zig-out/bin/burin.wasm");
   assert.ok(fs.existsSync(wasmPath), `Missing ${wasmPath}; run 'zig build wasm' first.`);
@@ -608,6 +741,8 @@ async function checkWasmAndDomHostParity() {
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");
   host.destroy();
   assert.ok(unmountedIslands.includes(16), "destroy() must invoke onUnmountIsland for mounted islands");
+
+  checkEtchMetadataReplay(ex);
 }
 
 

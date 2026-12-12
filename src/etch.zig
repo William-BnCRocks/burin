@@ -55,6 +55,7 @@ pub const EtchCompositor = struct {
             len: u8 = 0,
             href: [dom_patch.MAX_ROUTE_LEN]u8 = @splat(0),
         },
+        clear_focus,
     };
 
     kernel: kernel_mod.Kernel = .{},
@@ -127,6 +128,15 @@ pub const EtchCompositor = struct {
         _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_href, node_id, 0, sid, @backingInt(layout.Role.link), 0, .{ 0, 0, 0, 0 }, stored));
     }
 
+    pub fn clearNodeFocus(self: *EtchCompositor) void {
+        if (self.focused_node != 0) {
+            self.focused_node = 0;
+            const entry: HistoryEntry = .clear_focus;
+            self.recordHistoryEntry(&entry);
+        }
+        _ = self.dom_patches.push(dom_patch.DomPatch.initText(.set_focus, 0, 0, self.focused_surface, 0, 0, .{ 0, 0, 0, 0 }, ""));
+    }
+
     pub fn popResponse(self: *EtchCompositor) ?protocol.Response {
         return self.outbox.pop();
     }
@@ -155,6 +165,7 @@ pub const EtchCompositor = struct {
                 .command => |*c| _ = try self.dispatchInternal(c, false, false),
                 .navigate => |*n| _ = try self.route.setPath(n.path[0..n.len]),
                 .set_href => |*sh| try self.hrefs.set(sh.node_id, sh.href[0..sh.len]),
+                .clear_focus => self.focused_node = 0,
             }
         }
         self.history_cursor = target_len;
@@ -283,6 +294,7 @@ pub const EtchCompositor = struct {
             .commit_frame,
             .reset_tree,
             => {
+                var href_to_remove: ?u32 = null;
                 if (opcode == .upsert_node) {
                     const un = cmd.payload.upsert_node;
                     const stage_exists = self.kernel.arena.findIndexById(COMPOSITOR_ROOT_NODE_ID) != null;
@@ -308,7 +320,11 @@ pub const EtchCompositor = struct {
                         }
                     }
                     if (self.kernel.arena.findIndexById(un.node_id)) |eidx| {
-                        if (self.kernel.arena.nodes[eidx].first_child != layout.INVALID_INDEX) {
+                        const existing = &self.kernel.arena.nodes[eidx];
+                        if (existing.style.role == .link and un.role != @backingInt(layout.Role.link)) {
+                            href_to_remove = un.node_id;
+                        }
+                        if (existing.first_child != layout.INVALID_INDEX) {
                             if (un.role == @backingInt(layout.Role.input) or un.role == @backingInt(layout.Role.canvas_island)) {
                                 if (emit_responses) {
                                     try self.pushError(cmd.header.seq, .invalid_frame, un.node_id);
@@ -348,6 +364,7 @@ pub const EtchCompositor = struct {
                     }
                     return err;
                 };
+                if (href_to_remove) |id| self.hrefs.remove(id);
                 if (opcode == .upsert_node and self.focused_node != 0) {
                     if (self.focused_surface != 0) {
                         const new_owner = self.findSurfaceForNode(self.focused_node);
