@@ -1041,6 +1041,7 @@ pub fn build(b: *std.Build) void {
     });
     _ = addPackageTestStep(b, target, "test-layout", "Run layout, grid, dock, hit_test, spatial_grid, scroll, drag_drop, a11y, and mobile tests", &.{
         "src/layout.zig",
+        "src/viewport.zig",
         "src/grid.zig",
         "src/dock.zig",
         "src/hit_test.zig",

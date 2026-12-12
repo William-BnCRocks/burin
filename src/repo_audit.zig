@@ -37,6 +37,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             return "zig build test-kernel";
         }
         if (std.mem.eql(u8, name, "layout.zig") or
+            std.mem.eql(u8, name, "viewport.zig") or
             std.mem.eql(u8, name, "grid.zig") or
             std.mem.eql(u8, name, "dock.zig") or
             std.mem.eql(u8, name, "hit_test.zig") or

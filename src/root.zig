@@ -9,6 +9,9 @@ pub const instance = @import("instance.zig");
 pub const spring = @import("spring.zig");
 pub const theme = @import("theme.zig");
 pub const protocol = @import("protocol.zig");
+pub const viewport = @import("viewport.zig");
+pub const ViewportMetrics = viewport.ViewportMetrics;
+pub const SizeClass = viewport.SizeClass;
 pub const layout = @import("layout.zig");
 pub const grid = @import("grid.zig");
 pub const dock = @import("dock.zig");
@@ -90,6 +93,7 @@ test {
     _ = spring;
     _ = theme;
     _ = protocol;
+    _ = viewport;
     _ = layout;
     _ = grid;
     _ = dock;
