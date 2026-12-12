@@ -35,6 +35,14 @@ pub const EtchFanout = struct {
         len: u8 = 0,
         bytes: [max_peer_bytes]u8 = @splat(0),
 
+        /// Copy a peer value, leaving unused storage zeroed for deterministic hashing.
+        pub fn init(bytes: []const u8) error{ValueTooLarge}!Value {
+            if (bytes.len > max_peer_bytes) return error.ValueTooLarge;
+            var value: Value = .{ .len = @intCast(bytes.len) };
+            @memcpy(value.bytes[0..bytes.len], bytes);
+            return value;
+        }
+
         pub fn slice(self: *const Value) []const u8 {
             return self.bytes[0..self.len];
         }
@@ -180,10 +188,7 @@ pub const EtchFanout = struct {
     /// An empty value withdraws the publisher's state without unsubscribing.
     pub fn publishPeer(self: *EtchFanout, client_id: u32, bytes: []const u8) !void {
         const i = try self.memberIndex(client_id);
-        if (bytes.len > max_peer_bytes) return error.ValueTooLarge;
-        var value: Value = .{ .len = @intCast(bytes.len) };
-        @memcpy(value.bytes[0..bytes.len], bytes);
-        self.members[i].value = value;
+        self.members[i].value = try Value.init(bytes);
     }
 
     /// Read the other live publishers. Membership requires both slot and ID.
@@ -390,6 +395,17 @@ test "EtchFanout disconnect visits every local channel and preserves matching ID
     try std.testing.expectEqual(before, remote.stateHash64());
     try std.testing.expectEqualStrings("active", (try remote.readPeers(observer)).slots[0].value.slice());
     try std.testing.expect(try remote.readLatest(id, &out) != null);
+}
+
+test "EtchFanout.Value accepts exactly the lengths that fit peer storage" {
+    const bytes: [256]u8 = @splat(0xfe);
+    for (0..EtchFanout.max_peer_bytes + 1) |len| {
+        const value = try EtchFanout.Value.init(bytes[0..len]);
+        try std.testing.expectEqualSlices(u8, bytes[0..len], value.slice());
+        try std.testing.expect(std.mem.allEqual(u8, value.bytes[len..], 0));
+    }
+    try std.testing.expectError(error.ValueTooLarge, EtchFanout.Value.init(bytes[0 .. EtchFanout.max_peer_bytes + 1]));
+    try std.testing.expectError(error.ValueTooLarge, EtchFanout.Value.init(&bytes));
 }
 
 test "EtchFanout peer snapshots retain only the latest live value per publisher" {
