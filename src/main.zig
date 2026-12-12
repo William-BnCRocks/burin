@@ -92,10 +92,10 @@ pub fn main(init: std.process.Init) !void {
 
     // Toggle switch ON: retarget knob X and switch accent color via spring commands.
     var anim_x: burin.protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(burin.protocol.Opcode.set_spring_target), .seq = 5 },
+        .header = .{ .opcode = @backingInt(burin.protocol.Opcode.set_spring_target), .seq = 5 },
         .payload = .{ .spring_target = .{
             .node_id = 4,
-            .field = @intFromEnum(burin.protocol.SpringField.pos_x),
+            .field = @backingInt(burin.protocol.SpringField.pos_x),
             .target = k.arena.nodes[k.arena.findIndexById(3).?].target_rect[0] + 25.0,
             .duration_s = 0.24,
             .bounce = 0.12,
@@ -105,10 +105,10 @@ pub fn main(init: std.process.Init) !void {
     try k.ingest(&anim_x);
 
     var anim_r: burin.protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(burin.protocol.Opcode.set_spring_target), .seq = 6 },
+        .header = .{ .opcode = @backingInt(burin.protocol.Opcode.set_spring_target), .seq = 6 },
         .payload = .{ .spring_target = .{
             .node_id = 3,
-            .field = @intFromEnum(burin.protocol.SpringField.fill_r),
+            .field = @backingInt(burin.protocol.SpringField.fill_r),
             .target = dark.accent[0],
             .duration_s = 0.24,
             .bounce = 0.0,
@@ -118,10 +118,10 @@ pub fn main(init: std.process.Init) !void {
     try k.ingest(&anim_r);
 
     var anim_g: burin.protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(burin.protocol.Opcode.set_spring_target), .seq = 7 },
+        .header = .{ .opcode = @backingInt(burin.protocol.Opcode.set_spring_target), .seq = 7 },
         .payload = .{ .spring_target = .{
             .node_id = 3,
-            .field = @intFromEnum(burin.protocol.SpringField.fill_g),
+            .field = @backingInt(burin.protocol.SpringField.fill_g),
             .target = dark.accent[1],
             .duration_s = 0.24,
             .bounce = 0.0,
@@ -131,10 +131,10 @@ pub fn main(init: std.process.Init) !void {
     try k.ingest(&anim_g);
 
     var anim_b: burin.protocol.Command = .{
-        .header = .{ .opcode = @intFromEnum(burin.protocol.Opcode.set_spring_target), .seq = 8 },
+        .header = .{ .opcode = @backingInt(burin.protocol.Opcode.set_spring_target), .seq = 8 },
         .payload = .{ .spring_target = .{
             .node_id = 3,
-            .field = @intFromEnum(burin.protocol.SpringField.fill_b),
+            .field = @backingInt(burin.protocol.SpringField.fill_b),
             .target = dark.accent[2],
             .duration_s = 0.24,
             .bounce = 0.0,
@@ -198,7 +198,7 @@ fn makeNodeCmd(
 
     return .{
         .header = .{
-            .opcode = @intFromEnum(burin.protocol.Opcode.upsert_node),
+            .opcode = @backingInt(burin.protocol.Opcode.upsert_node),
             .seq = seq,
         },
         .payload = .{
@@ -218,10 +218,10 @@ fn makeNodeCmd(
                 .fill_rgba = style.fill,
                 .border_rgba = style.border,
                 .shadow_rgba = style.shadow,
-                .dir = @intFromEnum(style.dir),
-                .align_items = @intFromEnum(style.align_items),
-                .position_mode = @intFromEnum(style.position),
-                .role = @intFromEnum(style.role),
+                .dir = @backingInt(style.dir),
+                .align_items = @backingInt(style.align_items),
+                .position_mode = @backingInt(style.position),
+                .role = @backingInt(style.role),
                 .flags = flags,
                 .label_len = @intCast(n),
                 .label = label_buf,
