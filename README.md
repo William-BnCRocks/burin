@@ -120,6 +120,23 @@ pub fn main() !void {
 | `node_id` | `u32` | Widget/node identifier returned by `hit_test.hitTestInstances` / `hitTestWidgetId`. |
 | `z_order` | `u32` | Monotonic painter's-order index assigned automatically by `DrawBuilder.push`. |
 
+## Check a screen across display sizes
+
+```sh
+zig build test-screens -Doptimize=ReleaseFast -- --out snapshots
+zig build test-screens -Doptimize=ReleaseFast -- --case 311 --out replay
+zig build test-screens -Doptimize=ReleaseFast -- --profile 13 --out reference
+zig build test-screens -Doptimize=ReleaseFast -- --size 360x780 --layout stacked_only --out narrow
+```
+
+Open `snapshots/index.html` to inspect the original PNGs. Use a new directory for each export. Omit `--out` to run the checks without writing files. A failure reports its replay flags. With `--out`, a failing sweep case writes a report and a frame when drawable. A pixel mismatch exports expected, actual and highlighted images with the changed area and first affected action in the console.
+
+The [composer](examples/responsive_composer.zig) defaults to `prefer_inline`. It tries an inline row and then a stack. The [example application](examples/screen_cases.zig) explicitly requests compact spacing when neither fits above a keyboard. Pin a custom 1× viewport with `--size` and `--layout inline_only`, `stacked_only` or `compact_only`. A pinned layout returns `NoLayoutSpace` if it cannot fit. The example uses bundled fonts and printable ASCII labels.
+
+The [width sweep](examples/screen_sweep.zig) compares each choice with the first valid pinned layout, replays it, and finds both sides of each transition. Cases 0–4967 cover widths 280–900 dp at height 760. Cases 4968–6263 vary height, keyboard, display scale, text size and label. The gallery also renders phones, folds, split windows, desktops and 4K. Five small [reference PNGs](examples/screens) are checked pixel by pixel even without export. To review a deliberate change, export its single `--profile`, compare the images and replace only the corresponding reference with `screen-0.png` after review.
+
+For an existing UI, pass viewport profiles to `burin.ui_explorer.WidthSweep.init`. Call `burin.screen_test.verify` with the viewport, draw list, background and published actions. Use `burin.screen_test.compare` for a rendered RGBA8 framebuffer and a same-size reference. Both checks accept caller-owned buffers. The [fixed toolbar](examples/fixed_toolbar.zig) tests unchanged geometry across 1,162 viewports without any responsive policy.
+
 ## CLI Commands
 
 ```bash

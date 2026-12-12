@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const viewport = @import("viewport.zig");
 const text_measure = @import("text_measure.zig");
 
 pub const TextMetrics = text_measure.TextMetrics;
@@ -21,9 +22,9 @@ pub const measureTextDefault = text_measure.measureTextDefault;
 
 pub const max_touch_points: usize = 10;
 pub const max_ime_bytes: usize = 512;
-pub const max_dimension: u32 = 8192;
-pub const min_scale_factor: f32 = 0.5;
-pub const max_scale_factor: f32 = 4.0;
+pub const max_dimension: u32 = viewport.max_dimension;
+pub const min_scale_factor: f32 = viewport.min_scale_factor;
+pub const max_scale_factor: f32 = viewport.max_scale_factor;
 
 pub const TouchPhase = enum(u8) {
     began = 0,
@@ -86,19 +87,7 @@ pub const PanGesture = extern struct {
     velocity_y: f32 = 0.0,
 };
 
-pub const SafeAreaInsets = extern struct {
-    top: f32 = 0.0,
-    right: f32 = 0.0,
-    bottom: f32 = 0.0,
-    left: f32 = 0.0,
-
-    pub fn isValid(self: SafeAreaInsets) bool {
-        return isFiniteNonNeg(self.top) and
-            isFiniteNonNeg(self.right) and
-            isFiniteNonNeg(self.bottom) and
-            isFiniteNonNeg(self.left);
-    }
-};
+pub const SafeAreaInsets = viewport.SafeAreaInsets;
 
 pub const UsableViewport = struct {
     x: f32,
@@ -116,10 +105,6 @@ comptime {
 
 fn isFinite(v: f32) bool {
     return !std.math.isNan(v) and !std.math.isInf(v);
-}
-
-fn isFiniteNonNeg(v: f32) bool {
-    return isFinite(v) and v >= 0.0;
 }
 
 fn fnvMixBytes(hash: *u64, bytes: []const u8) void {
@@ -462,22 +447,21 @@ pub const MobileState = struct {
             self.lifecycle_state != @backingInt(LifecycleState.terminated);
     }
 
-    pub fn usableViewport(self: *const MobileState) UsableViewport {
-        const top = self.safe_area.top;
-        const right = self.safe_area.right;
-        var bottom = self.safe_area.bottom;
-        if (self.keyboard_visible and self.keyboard_inset_bottom > bottom) {
-            bottom = self.keyboard_inset_bottom;
-        }
-        const left = self.safe_area.left;
-        const w = @as(f32, @floatFromInt(self.width)) - left - right;
-        const h = @as(f32, @floatFromInt(self.height)) - top - bottom;
+    /// Snapshot in logical points. Callers can set font_scale and fold data on
+    /// their copy without changing host state or replay hashes.
+    pub fn viewportMetrics(self: *const MobileState) viewport.ViewportMetrics {
         return .{
-            .x = left,
-            .y = top,
-            .w = if (w > 0.0) w else 0.0,
-            .h = if (h > 0.0) h else 0.0,
+            .width_dp = @floatFromInt(self.width),
+            .height_dp = @floatFromInt(self.height),
+            .scale_factor = self.scale_factor,
+            .safe_area = self.safe_area,
+            .keyboard_inset = if (self.keyboard_visible) self.keyboard_inset_bottom else 0,
         };
+    }
+
+    pub fn usableViewport(self: *const MobileState) UsableViewport {
+        const r = self.viewportMetrics().clampedRect();
+        return .{ .x = r[0], .y = r[1], .w = r[2], .h = r[3] };
     }
 
     /// Registers or clears an optional zero-allocation native text measurement callback.
@@ -791,4 +775,22 @@ test "mobile state supports optional native MeasureTextFn without perturbing sta
     const restored = st.measureText(sample, 160.0, 15.0, 0);
     try std.testing.expectEqual(@as(u32, 1), ctx_calls);
     try std.testing.expectApproxEqAbs(def_metrics.height_pt, restored.height_pt, 0.01);
+}
+
+test "viewport snapshot preserves logical units, transient empty bounds and replay state" {
+    var st = MobileState.init(393, 852, 3).?;
+    try std.testing.expect(st.setSafeAreaInsets(.{ .top = 59.5, .bottom = 34.25, .left = 1.25 }, 0, 3));
+    for ([_]bool{ false, true, true }, [_]f32{ 336, 12, 336 }, [_]f32{ 758.25, 758.25, 456.5 }) |visible, inset, height| {
+        try std.testing.expect(st.setKeyboardInset(inset, visible));
+        const hash = st.stateHash64();
+        const vp = st.viewportMetrics();
+        try std.testing.expectEqual([4]f32{ 1.25, 59.5, 391.75, height }, try vp.usableRect());
+        try std.testing.expectEqual(UsableViewport{ .x = 1.25, .y = 59.5, .w = 391.75, .h = height }, st.usableViewport());
+        try std.testing.expectEqual(hash, st.stateHash64());
+    }
+    try std.testing.expect(st.resize(1, 100, 2, 0));
+    const hash = st.stateHash64();
+    try std.testing.expectEqual(UsableViewport{ .x = 1.25, .y = 59.5, .w = 0, .h = 0 }, st.usableViewport());
+    try std.testing.expectError(error.InvalidInsets, st.viewportMetrics().validate());
+    try std.testing.expectEqual(hash, st.stateHash64());
 }

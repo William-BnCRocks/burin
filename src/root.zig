@@ -9,6 +9,9 @@ pub const instance = @import("instance.zig");
 pub const spring = @import("spring.zig");
 pub const theme = @import("theme.zig");
 pub const protocol = @import("protocol.zig");
+pub const viewport = @import("viewport.zig");
+pub const ViewportMetrics = viewport.ViewportMetrics;
+pub const SizeClass = viewport.SizeClass;
 pub const layout = @import("layout.zig");
 pub const grid = @import("grid.zig");
 pub const dock = @import("dock.zig");
@@ -82,6 +85,7 @@ pub const mobile_trace = @import("mobile_trace.zig");
 pub const text_measure = @import("text_measure.zig");
 pub const sim = @import("sim.zig");
 pub const ui_explorer = @import("ui_explorer.zig");
+pub const screen_test = @import("screen_test.zig");
 pub const shader_gen = @import("shader_gen.zig");
 pub const wgsl_eval = @import("wgsl_eval.zig");
 
@@ -90,6 +94,7 @@ test {
     _ = spring;
     _ = theme;
     _ = protocol;
+    _ = viewport;
     _ = layout;
     _ = grid;
     _ = dock;
@@ -160,6 +165,7 @@ test {
     _ = text_measure;
     _ = sim;
     _ = ui_explorer;
+    _ = screen_test;
     _ = shader_gen;
     _ = wgsl_eval;
 }
