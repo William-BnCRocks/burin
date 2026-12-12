@@ -48,8 +48,14 @@ int main(int argc, const char *argv[]) {
         NSData *glyph = readExact(dir, @"glyph.r8", GlyphSize * GlyphSize);
         NSData *image = readExact(dir, @"image.rgba", ImageSize * ImageSize * 4);
         NSData *expected = readExact(dir, @"inputs.sha256", CC_SHA256_DIGEST_LENGTH);
-        NSData *shader = [NSData dataWithContentsOfFile:@"shaders/uber.metal"];
-        if (!shader.length || shader.length > 64 * 1024) fail(@"missing or invalid shaders/uber.metal");
+        FILE *file = fopen("shaders/uber.metal", "rb");
+        if (!file) fail(@"cannot open shaders/uber.metal");
+        NSMutableData *shader = [NSMutableData dataWithLength:64 * 1024];
+        if (!shader) fail(@"cannot allocate shader buffer");
+        size_t length = fread(shader.mutableBytes, 1, shader.length, file);
+        if (!length || fgetc(file) != EOF || ferror(file)) fail(@"invalid shaders/uber.metal");
+        fclose(file);
+        shader.length = length;
 
         CC_SHA256_CTX hash;
         CC_SHA256_Init(&hash);
