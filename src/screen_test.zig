@@ -31,7 +31,8 @@ fn paintedBounds(inst: *const instance.Instance, scale: f32) Rect {
         .shard => blk: {
             const x = @min(r[0], r[2], inst.radii[0]);
             const y = @min(r[1], r[3], inst.radii[1]);
-            break :blk .{ x, y, @max(r[0], r[2], inst.radii[0]) - x, @max(r[1], r[3], inst.radii[1]) - y };
+            const pad = if (inst.border_width * scale > 0.05 and inst.border_rgba[3] > 0.001) inst.border_width / 2 else 0;
+            break :blk .{ x - pad, y - pad, @max(r[0], r[2], inst.radii[0]) - x + 2 * pad, @max(r[1], r[3], inst.radii[1]) - y + 2 * pad };
         },
         else => r,
     };
@@ -63,6 +64,66 @@ fn hasInk(inst: *const instance.Instance, bg: [4]f32) bool {
         !std.mem.eql(f32, inst.border_rgba[0..3], bg[0..3]);
 }
 
+const max_overlays = 64;
+
+fn isOverlay(inst: *const instance.Instance) bool {
+    return inst.kind == @backingInt(instance.Kind.rect) or inst.kind == @backingInt(instance.Kind.backdrop_blur);
+}
+
+// Sweep only edges of overlapping fills. Within each cell the remaining
+// transmission is constant, including when several translucent layers stack.
+fn covered(box: Rect, later: []const instance.Instance) !bool {
+    const Cover = struct { left: f32, top: f32, right: f32, bottom: f32, alpha: f32 };
+    var covers: [max_overlays]Cover = undefined;
+    var count: usize = 0;
+    const right = box[0] + box[2];
+    const bottom = box[1] + box[3];
+    for (later) |*inst| {
+        if (!isOverlay(inst)) continue;
+        const alpha = if (inst.gradientEnabled()) @min(inst.fill_rgba[3], inst.border_rgba[3]) else inst.fill_rgba[3];
+        if (alpha <= 0.001) continue;
+        // Use the inscribed rectangle so rounded corners don't erase exposed ink.
+        const r = inst.rect;
+        const radius = @min(@max(0, inst.radii[0], inst.radii[1], inst.radii[2], inst.radii[3]), @min(r[2], r[3]) / 2);
+        const inset = radius * 0.293;
+        const clip = if (inst.clipEnabled()) inst.clip_rect else box;
+        const c = Cover{
+            .left = @max(box[0], r[0] + inset, clip[0]),
+            .top = @max(box[1], r[1] + inset, clip[1]),
+            .right = @min(right, r[0] + r[2] - inset, clip[0] + clip[2]),
+            .bottom = @min(bottom, r[1] + r[3] - inset, clip[1] + clip[3]),
+            .alpha = alpha,
+        };
+        if (c.left >= c.right or c.top >= c.bottom) continue;
+        if (count == covers.len) return error.TooManyOverlays;
+        covers[count] = c;
+        count += 1;
+    }
+    if (count == 0) return false;
+    var x = box[0];
+    while (x < right) {
+        var next_x = right;
+        var y = box[1];
+        while (y < bottom) {
+            var next_y = bottom;
+            var transmission: f32 = 1;
+            for (covers[0..count]) |c| {
+                if (c.left > x) next_x = @min(next_x, c.left);
+                if (x < c.left or x >= c.right) continue;
+                next_x = @min(next_x, c.right);
+                if (c.top > y) next_y = @min(next_y, c.top);
+                if (y < c.top or y >= c.bottom) continue;
+                next_y = @min(next_y, c.bottom);
+                transmission *= 1 - c.alpha;
+            }
+            if (transmission > 0.02) return false;
+            y = next_y;
+        }
+        x = next_x;
+    }
+    return true;
+}
+
 fn checkTarget(scale: f32, instances: []const instance.Instance, item: *const a11y.ActionItem, clear_color: [4]f32) !void {
     const p = item.centerLogical();
     const hit = hit_test.hitTestInstances(instances, p[0], p[1]) orelse return error.MissingHit;
@@ -74,20 +135,39 @@ fn checkTarget(scale: f32, instances: []const instance.Instance, item: *const a1
         if (inst.node_id != item.action_id or !std.meta.eql(inst.rect, item.rect)) continue;
         if (inst.clipEnabled() and !contains(inst.clip_rect, item.rect)) continue;
         if (hit_test.hitTest(instances[i..][0..1], p[0], p[1]) == null) continue;
-        const bg = verifier.sampleCompositedBg(instances, i, clear_color, p[0], p[1]);
-        if (hasInk(inst, bg)) return;
-        for (instances[i + 1 ..], i + 1..) |*child, j| {
+        var visible = false;
+        var hidden: [max_overlays]Rect = undefined;
+        var hidden_count: usize = 0;
+        children: for (instances[i..], i..) |*child, j| {
+            if (child.node_id != 0 and child.node_id != item.action_id) continue;
             const r = paintedBounds(child, scale);
             if (r[2] <= 0 or r[3] <= 0 or !contains(item.rect, r)) continue;
+            const label = child.kind == @backingInt(instance.Kind.glyph) and child.fill_rgba[3] > 0.05;
+            if (!label and visible) continue;
+            // A cover that replaces the icon cannot itself prove visibility.
+            if (child.node_id == 0 and isOverlay(child)) {
+                for (hidden[0..hidden_count]) |ink| {
+                    const overlap = kit.intersectRects(ink, r);
+                    if (overlap[2] > 0 and overlap[3] > 0) continue :children;
+                }
+            }
             const under = verifier.sampleCompositedBg(instances, j, clear_color, r[0] + r[2] / 2, r[1] + r[3] / 2);
-            if (hasInk(child, under)) return;
+            if (!hasInk(child, under)) continue;
+            if (try covered(r, instances[j + 1 ..])) {
+                if (label) return error.UiVerificationFailed;
+                if (hidden_count == hidden.len) return error.TooManyOverlays;
+                hidden[hidden_count] = r;
+                hidden_count += 1;
+            } else visible = true;
         }
+        if (visible) return;
         return error.InvisibleControl;
     }
     return error.HitBoundsMismatch;
 }
 
 /// Check geometry, labels and center hits for a published interactive frame.
+/// Coverage checks allow up to 64 overlapping fills per box and 64 hidden ink boxes per target.
 /// This structural check cannot establish pixel visibility. Compare rendered frames for that.
 pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance, clear_color: [4]f32, actions: *const a11y.ActionSurface) !void {
     const panes: [2]Rect = try vp.foldPanes() orelse @splat(vp.clampedRect());
@@ -97,17 +177,14 @@ pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance
     for (clear_color) |c| if (!(c >= 0 and c <= 1)) return error.InvalidColor;
     if (instances.len > std.math.maxInt(u32)) return error.InvalidInstance;
     const screen: Rect = .{ 0, 0, vp.width_dp, vp.height_dp };
-    var glyphs: u32 = 0;
     for (instances, 0..) |*inst, i| {
         if (!inst.isValid() or cpu.tryScaleInstanceForFb(inst, vp.scale_factor) == null) return error.InvalidInstance;
-        if (shadowBounds(inst, vp.scale_factor)) |shadow| try checkBounds(screen, panes, shadow);
         const r = paintedBounds(inst, vp.scale_factor);
         // Only the initial full-screen background may span insets or a fold.
         if (i == 0 and inst.node_id == 0 and inst.kind == @backingInt(instance.Kind.rect) and
             std.meta.eql(inst.rect, screen) and std.meta.eql(r, screen)) continue;
+        if (shadowBounds(inst, vp.scale_factor)) |shadow| try checkBounds(screen, panes, shadow);
         try checkBounds(screen, panes, r);
-        if (inst.kind == @backingInt(instance.Kind.glyph) and inst.fill_rgba[3] > 0.05 and r[2] > 0.5 and r[3] > 0.5)
-            glyphs += 1;
     }
 
     var active = false;
@@ -126,13 +203,8 @@ pub fn verify(vp: viewport.ViewportMetrics, instances: []const instance.Instance
     }
     if (!active) return error.NoEnabledActions;
 
-    // Require every drawable glyph to survive later opaque overlays, even
-    // when the overlay misses the center of the control.
-    const report = verifier.verifyInstancesWithPolicy(instances, vp.width_dp, vp.height_dp, clear_color, 4.5, .{
-        .min_glyphs = glyphs,
-        .max_empty_area_ratio = 1,
-    });
-    if (!report.ok()) return error.UiVerificationFailed;
+    if (!verifier.verifyInstances(instances, vp.width_dp, vp.height_dp, clear_color, 4.5).ok())
+        return error.UiVerificationFailed;
 }
 
 pub const Difference = struct {
@@ -377,5 +449,103 @@ test "only the background can span insets and off-center labels must survive ove
     try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
     scene[3].flags = instance.Instance.FLAG_CLIP_ENABLED;
     scene[3].clip_rect = .{ 25, 20, 10, 12 };
+    try verify(vp, &scene, black, &live);
+}
+
+test "only a valid initial background bypasses shadows and shard strokes are clipped after expansion" {
+    const vp: viewport.ViewportMetrics = .{ .width_dp = 100, .height_dp = 100, .scale_factor = 2, .fold_posture = .book, .hinge_rect = .{ 45, 0, 10, 100 } };
+    const black = [4]f32{ 0, 0, 0, 1 };
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 100, 100 }, .fill_rgba = black, .shadow_rgba = black, .shadow_blur = 5 },
+        .{ .node_id = 7, .rect = .{ 5, 10, 30, 30 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.shard), .rect = .{ 10, 60, 44, 60 }, .radii = .{ 44, 85, 0, 0 }, .fill_rgba = @splat(1), .border_width = 4 },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[1].rect)});
+    try verify(vp, &scene, black, &live);
+    scene[2].border_rgba = @splat(1);
+    try testing.expectError(error.UnsafeContent, verify(vp, &scene, black, &live));
+    scene[2].flags = instance.Instance.FLAG_CLIP_ENABLED;
+    scene[2].clip_rect = .{ 0, 0, 45, 100 };
+    try verify(vp, &scene, black, &live);
+    scene[2].clip_rect = vp.hinge_rect;
+    try testing.expectError(error.UnsafeContent, verify(vp, &scene, black, &live));
+    scene[0].node_id = 9;
+    try testing.expectError(error.OutOfBounds, verify(vp, scene[0..2], black, &live));
+    scene[0].node_id = 0;
+    scene[0].shadow_blur = -1;
+    try testing.expectError(error.InvalidInstance, verify(vp, scene[0..2], black, &live));
+}
+
+test "a modal may cover body text but its enabled action label must survive clipped and stacked fills" {
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1);
+    const black = [4]f32{ 0, 0, 0, 1 };
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = @splat(1) },
+        .{ .rect = .{ 5, 5, 90, 90 }, .fill_rgba = black },
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+        .{ .rect = .{ 15, 20, 10, 12 }, .fill_rgba = .{ 1, 1, 1, 0.98 } },
+        undefined,
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "A", true, scene[2].rect)});
+    try verify(vp, scene[0..4], black, &live);
+    try testing.expectError(error.UiVerificationFailed, verify(vp, scene[0..5], black, &live));
+    scene[4].fill_rgba[3] = 0.9;
+    scene[5] = scene[4];
+    try verify(vp, scene[0..5], black, &live);
+    try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+    scene[4].fill_rgba[3] = 1;
+    scene[4].flags = instance.Instance.FLAG_CLIP_ENABLED;
+    scene[4].clip_rect = .{ 15, 20, 5, 12 };
+    scene[5] = scene[4];
+    scene[5].clip_rect[0] = 20.25;
+    try verify(vp, &scene, black, &live);
+    scene[5].clip_rect[0] = 20;
+    try testing.expectError(error.UiVerificationFailed, verify(vp, &scene, black, &live));
+}
+
+test "an anonymous cover cannot replace the only visible icon or target ink" {
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1);
+    const black = [4]f32{ 0, 0, 0, 1 };
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 } },
+        .{ .rect = .{ 15, 20, 10, 12 }, .fill_rgba = @splat(1) },
+        .{ .rect = .{ 15, 20, 10, 12 }, .fill_rgba = black },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[0].rect)});
+    try verify(vp, scene[0..2], black, &live);
+    try testing.expectError(error.InvisibleControl, verify(vp, &scene, black, &live));
+    scene[2].rect[3] = 11;
+    try verify(vp, &scene, black, &live);
+    scene[1].node_id = 7;
+    scene[2].rect[3] = 12;
+    scene[2].fill_rgba[3] = 0.98;
+    try testing.expectError(error.InvisibleControl, verify(vp, &scene, black, &live));
+    scene[0].fill_rgba = @splat(1);
+    scene[1].fill_rgba = black;
+    try verify(vp, &scene, black, &live);
+    scene[2].rect = scene[0].rect;
+    try testing.expectError(error.InvisibleControl, verify(vp, &scene, black, &live));
+}
+
+test "separate covered icons do not turn their anonymous tiles into control ink" {
+    const vp = try viewport.ViewportMetrics.desktop(100, 100, 1);
+    const black = [4]f32{ 0, 0, 0, 1 };
+    var live = a11y.ActionSurface.init(1);
+    var scene = [_]instance.Instance{
+        .{ .node_id = 7, .rect = .{ 10, 10, 70, 50 } },
+        .{ .rect = .{ 15, 20, 10, 12 }, .fill_rgba = @splat(1) },
+        .{ .node_id = 7, .rect = .{ 60, 20, 10, 12 }, .fill_rgba = @splat(1) },
+        .{ .rect = .{ 15, 20, 5, 12 }, .fill_rgba = black },
+        .{ .rect = .{ 20, 20, 5, 12 }, .fill_rgba = black },
+        .{ .rect = .{ 60, 20, 10, 12 }, .fill_rgba = black },
+    };
+    live.publish(&.{a11y.ActionItem.init(7, "Open", true, scene[0].rect)});
+    try verify(vp, scene[0..5], black, &live);
+    try testing.expectError(error.InvisibleControl, verify(vp, &scene, black, &live));
+    scene[3].rect[2] = 4;
     try verify(vp, &scene, black, &live);
 }
