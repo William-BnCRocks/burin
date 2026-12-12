@@ -359,13 +359,25 @@ _Static_assert(sizeof(BurinMobileTraceEvent) == 192, "BurinMobileTraceEvent must
  * width, height, scale_factor, surface_id, and registered text_measurer. Returns 0 or -1 on NULL. */
 int32_t burin_mobile_reset_baseline(BurinMobileHandle *handle);
 
-/* Pre-validates a 128-byte-framed CommandLog wire buffer against a staged baseline of handle
+/* State-only replay retains all committed text, rejecting overflow of the 512-byte queue.
+ * Pre-validates a 128-byte-framed CommandLog wire buffer against a staged baseline of handle
  * without mutating handle. Returns 0 on success (writing frame count to out_frame_count if non-NULL),
  * -1 on NULL handle/wire_bytes or unaligned wire_len, or -2 on invalid/oversized payload. */
 int32_t burin_mobile_trace_validate_bytes(
     const BurinMobileHandle *handle,
     const uint8_t           *wire_bytes,
     size_t                   wire_len,
+    uint32_t                *out_frame_count
+);
+
+/* Same validation and return codes as burin_mobile_trace_validate_bytes, but models
+ * host IME delivery. A nonzero has_ime_callback drains each commit. Otherwise the
+ * host evicts queued text on overflow. No callbacks run and handle is unchanged. */
+int32_t burin_mobile_trace_validate_host_bytes(
+    const BurinMobileHandle *handle,
+    const uint8_t           *wire_bytes,
+    size_t                   wire_len,
+    uint8_t                  has_ime_callback,
     uint32_t                *out_frame_count
 );
 

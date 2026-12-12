@@ -3,7 +3,7 @@
 //! Exercises asymptotic rubber-band overscroll resistance, velocity-preserving release
 //! bounce-back, closed-form resting-position snap-point projection through
 //! `burin.scroll.ScrollTable`, and 60-step motion-invariant `burin.ui_verifier`
-//! verification with anomaly-only PNG capture.
+//! verification with PNG capture of selected frames.
 
 const std = @import("std");
 const burin = @import("burin");

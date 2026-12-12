@@ -206,10 +206,22 @@ pub const ClassicState = struct {
             b.vy *= 0.994;
             b.x += b.vx * dt;
             b.y += b.vy * dt;
-            if (b.x - b.r < min_x) { b.x = min_x + b.r; b.vx = @abs(b.vx) * 0.86; }
-            if (b.x + b.r > max_x) { b.x = max_x - b.r; b.vx = -@abs(b.vx) * 0.86; }
-            if (b.y - b.r < min_y) { b.y = min_y + b.r; b.vy = @abs(b.vy) * 0.86; }
-            if (b.y + b.r > max_y) { b.y = max_y - b.r; b.vy = -@abs(b.vy) * 0.86; }
+            if (b.x - b.r < min_x) {
+                b.x = min_x + b.r;
+                b.vx = @abs(b.vx) * 0.86;
+            }
+            if (b.x + b.r > max_x) {
+                b.x = max_x - b.r;
+                b.vx = -@abs(b.vx) * 0.86;
+            }
+            if (b.y - b.r < min_y) {
+                b.y = min_y + b.r;
+                b.vy = @abs(b.vy) * 0.86;
+            }
+            if (b.y + b.r > max_y) {
+                b.y = max_y - b.r;
+                b.vy = -@abs(b.vy) * 0.86;
+            }
         }
         // Pairwise elastic ball collisions.
         var i: usize = 0;
@@ -435,7 +447,7 @@ pub fn renderClassicApex(
         // EMA9 line
         const ey = (y_top + y_bot) * 0.5 + 6.0;
         if (ci > 0) {
-            ui.push(.{ .rect = .{ prev_ex, prev_ey, cx + 5.0, ey }, .fill_rgba = sky, .border_width = 1.6, .kind = @intFromEnum(instance.Kind.segment) }) catch {};
+            ui.push(.{ .rect = .{ prev_ex, prev_ey, cx + 5.0, ey }, .fill_rgba = sky, .border_width = 1.6, .kind = @backingInt(instance.Kind.segment) }) catch {};
         }
         prev_ex = cx + 5.0;
         prev_ey = ey;
@@ -683,34 +695,51 @@ pub fn renderClassicLumen(
             var g: f32 = 0.28 + 0.44 * (1.0 - ny) + @exp(-sun_d * 5.0) * 0.52;
             var b: f32 = 0.50 + 0.30 * (1.0 - ny) + @exp(-sun_d * 7.0) * 0.25;
             if (ny > ridge and ny < 0.72) {
-                r *= 0.36; g *= 0.34; b *= 0.44;
+                r *= 0.36;
+                g *= 0.34;
+                b *= 0.44;
             } else if (ny >= 0.72) {
                 // Lake reflection
-                r *= 0.48; g *= 0.45; b *= 0.58;
+                r *= 0.48;
+                g *= 0.45;
+                b *= 0.58;
             }
 
             // Apply live film look grading to the right of wipe_x!
             if (x > wipe_x) {
                 const exp_m = 0.6 + st.lumen_exposure * 0.85;
-                r *= exp_m; g *= exp_m; b *= exp_m;
+                r *= exp_m;
+                g *= exp_m;
+                b *= exp_m;
                 const ctr = 0.6 + st.lumen_contrast * 0.9;
                 r = (r - 0.5) * ctr + 0.5;
                 g = (g - 0.5) * ctr + 0.5;
                 b = (b - 0.5) * ctr + 0.5;
                 if (st.lumen_look == 0) { // PORTRA warm film
-                    r += st.lumen_warmth * 0.16; g += st.lumen_warmth * 0.06; b -= st.lumen_warmth * 0.08;
+                    r += st.lumen_warmth * 0.16;
+                    g += st.lumen_warmth * 0.06;
+                    b -= st.lumen_warmth * 0.08;
                 } else if (st.lumen_look == 1 or st.lumen_look == 3) { // NOIR / B&W
                     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-                    r = lum; g = lum; b = lum;
+                    r = lum;
+                    g = lum;
+                    b = lum;
                 } else { // VELVIA vivid
-                    r *= 1.12; g *= 1.04; b *= 1.16;
+                    r *= 1.12;
+                    g *= 1.04;
+                    b *= 1.16;
                 }
                 const vig = 1.0 - st.lumen_vignette * 0.65 * ((nx - 0.5) * (nx - 0.5) + (ny - 0.5) * (ny - 0.5));
-                r *= vig; g *= vig; b *= vig;
+                r *= vig;
+                g *= vig;
+                b *= vig;
             }
             const off = row_off + (px0 + x) * 4;
             if (x == wipe_x or x == wipe_x + 1) {
-                fb.pixels[off + 0] = 245; fb.pixels[off + 1] = 178; fb.pixels[off + 2] = 48; fb.pixels[off + 3] = 255;
+                fb.pixels[off + 0] = 245;
+                fb.pixels[off + 1] = 178;
+                fb.pixels[off + 2] = 48;
+                fb.pixels[off + 3] = 255;
             } else {
                 fb.pixels[off + 0] = @intFromFloat(std.math.clamp(r, 0.0, 1.0) * 255.0);
                 fb.pixels[off + 1] = @intFromFloat(std.math.clamp(g, 0.0, 1.0) * 255.0);
@@ -765,7 +794,7 @@ pub fn renderClassicOrbital(
             const y0 = pcy + yl + rl * @sin(a0) * st.orb_pitch;
             const x1 = pcx + rl * @cos(a1);
             const y1 = pcy + yl + rl * @sin(a1) * st.orb_pitch;
-            ui.push(.{ .rect = .{ x0, y0, x1, y1 }, .fill_rgba = .{ cyan[0], cyan[1], cyan[2], 0.50 }, .border_width = 1.2, .kind = @intFromEnum(instance.Kind.segment) }) catch {};
+            ui.push(.{ .rect = .{ x0, y0, x1, y1 }, .fill_rgba = .{ cyan[0], cyan[1], cyan[2], 0.50 }, .border_width = 1.2, .kind = @backingInt(instance.Kind.segment) }) catch {};
         }
     }
     // Inclined golden orbital ring.
@@ -777,7 +806,7 @@ pub fn renderClassicOrbital(
             .rect = .{ pcx + @cos(a0) * pr * 1.55, pcy + @sin(a0) * pr * 0.36, pcx + @cos(a1) * pr * 1.55, pcy + @sin(a1) * pr * 0.36 },
             .fill_rgba = .{ amber[0], amber[1], amber[2], 0.72 },
             .border_width = 1.4,
-            .kind = @intFromEnum(instance.Kind.segment),
+            .kind = @backingInt(instance.Kind.segment),
         }) catch {};
     }
 
@@ -796,7 +825,7 @@ pub fn renderClassicOrbital(
         const y0 = lcy + @sin(t0 * fy) * 94.0;
         const x1 = lcx + @sin(t1 * fx + st.knob_phase * 6.28 + phase * 0.5) * 114.0;
         const y1 = lcy + @sin(t1 * fy) * 94.0;
-        ui.push(.{ .rect = .{ x0, y0, x1, y1 }, .fill_rgba = .{ cyan[0], cyan[1], cyan[2], 0.78 }, .border_width = 1.4, .kind = @intFromEnum(instance.Kind.segment) }) catch {};
+        ui.push(.{ .rect = .{ x0, y0, x1, y1 }, .fill_rgba = .{ cyan[0], cyan[1], cyan[2], 0.78 }, .border_width = 1.4, .kind = @backingInt(instance.Kind.segment) }) catch {};
     }
 
     // Bottom-right: 3 Hardware Rotary Knobs (FREQ, PHASE, ORBIT).
@@ -812,7 +841,7 @@ pub fn renderClassicOrbital(
         ui.registerCursor(kx - 36, ky - 36, 72, 72, .pointer);
         ui.radialGauge(kx, ky, 30.0, 5.0, kvals[ki], kcols[ki]) catch {};
         const ka = -std.math.pi * 0.5 + kvals[ki] * std.math.pi * 1.8;
-        ui.push(.{ .rect = .{ kx, ky, kx + @cos(ka) * 20.0, ky + @sin(ka) * 20.0 }, .fill_rgba = kcols[ki], .border_width = 2.0, .kind = @intFromEnum(instance.Kind.segment) }) catch {};
+        ui.push(.{ .rect = .{ kx, ky, kx + @cos(ka) * 20.0, ky + @sin(ka) * 20.0 }, .fill_rgba = kcols[ki], .border_width = 2.0, .kind = @backingInt(instance.Kind.segment) }) catch {};
         ui.textBox(kx - 24, 488, 56, 14, klbls[ki], 11, muted, .clip, 0) catch {};
     }
 

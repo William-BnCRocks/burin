@@ -604,10 +604,22 @@ pub const GameSim = struct {
             const right_z = -fwd_x;
             var mv_x: f32 = 0.0;
             var mv_z: f32 = 0.0;
-            if (inp.up) { mv_x += fwd_x; mv_z += fwd_z; }
-            if (inp.down) { mv_x -= fwd_x; mv_z -= fwd_z; }
-            if (inp.right) { mv_x += right_x; mv_z += right_z; }
-            if (inp.left) { mv_x -= right_x; mv_z -= right_z; }
+            if (inp.up) {
+                mv_x += fwd_x;
+                mv_z += fwd_z;
+            }
+            if (inp.down) {
+                mv_x -= fwd_x;
+                mv_z -= fwd_z;
+            }
+            if (inp.right) {
+                mv_x += right_x;
+                mv_z += right_z;
+            }
+            if (inp.left) {
+                mv_x -= right_x;
+                mv_z -= right_z;
+            }
             const ml = @sqrt(mv_x * mv_x + mv_z * mv_z);
             if (ml > 0.01) {
                 const nx = self.fps_x + (mv_x / ml) * 9.6 * dt;
@@ -763,7 +775,7 @@ pub const GameSim = struct {
     }
 
     pub fn packUniforms(self: *GameSim) void {
-        self.gpu_uniforms[0] = @floatFromInt(@intFromEnum(self.kind));
+        self.gpu_uniforms[0] = @floatFromInt(@backingInt(self.kind));
         self.gpu_uniforms[1] = self.time_s;
         switch (self.kind) {
             .aether_ball => {

@@ -170,15 +170,15 @@ pub fn main(init: std.process.Init) !void {
                 // Home tether + 4-neighbor structural Hookean spring coupling!
                 var fx = (rest_x[idx] - x) * k_home +
                     ((pos_x[idx - 1] + CELL_WORLD - x) +
-                    (pos_x[idx + 1] - CELL_WORLD - x) +
-                    (pos_x[idx - NET_COLS] - x) +
-                    (pos_x[idx + NET_COLS] - x)) * k_struct;
+                        (pos_x[idx + 1] - CELL_WORLD - x) +
+                        (pos_x[idx - NET_COLS] - x) +
+                        (pos_x[idx + NET_COLS] - x)) * k_struct;
 
                 var fy = (rest_y[idx] - y) * k_home +
                     ((pos_y[idx - 1] - y) +
-                    (pos_y[idx + 1] - y) +
-                    (pos_y[idx - NET_COLS] + CELL_WORLD - y) +
-                    (pos_y[idx + NET_COLS] - CELL_WORLD - y)) * k_struct;
+                        (pos_y[idx + 1] - y) +
+                        (pos_y[idx - NET_COLS] + CELL_WORLD - y) +
+                        (pos_y[idx + NET_COLS] - CELL_WORLD - y)) * k_struct;
 
                 // Gravity / vortex orb forces.
                 for (orbs) |o| {
@@ -340,7 +340,7 @@ pub fn main(init: std.process.Init) !void {
             .border_width = 1.5,
             .shadow_blur = 18.0,
             .shadow_offset_y = 6.0,
-            .kind = @intFromEnum(Kind.backdrop_blur),
+            .kind = @backingInt(Kind.backdrop_blur),
             .flags = Inst.FLAG_SPECULAR_RIM,
         });
 
