@@ -5,6 +5,7 @@ const hit_test = @import("hit_test.zig");
 const theme = @import("theme.zig");
 const atlas_mod = @import("atlas.zig");
 const image_atlas_mod = @import("image_atlas.zig");
+const viewport = @import("viewport.zig");
 const contracts = @import("contracts.zig");
 
 pub const MAX_CLIP_DEPTH: usize = 16;
@@ -217,6 +218,69 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         // -------------------------------------------------------------------------
         // Declarative Flex / Grid / Stack Layout Engine
         // -------------------------------------------------------------------------
+
+        /// Inner width of the active stack, or one grid cell. No implicit
+        /// fallback to window width when the stack is empty or overflowing.
+        pub fn containerWidth(self: *const Self) ?f32 {
+            if (self.layout_depth == 0 or self.layout_overflow_depth != 0) return null;
+            const f = &self.layout_stack[self.layout_depth - 1];
+            const w = if (f.kind == .hstack) f.w - 2 * f.padding else f.cell_w;
+            return if (std.math.isFinite(w) and w > 0) w else null;
+        }
+
+        pub fn containerWidthClass(self: *const Self) ?viewport.SizeClass {
+            return viewport.SizeClass.fromWidth(self.containerWidth() orelse return null);
+        }
+
+        /// Begin a vertical stack inside the usable viewport. Pass null for an
+        /// unsplit screen, 0 or 1 for a fold pane. Pair each success with endStack.
+        pub fn beginSafeFrame(self: *Self, vp: viewport.ViewportMetrics, pane: ?u1) !void {
+            if (self.layout_depth >= MAX_LAYOUT_DEPTH or self.layout_overflow_depth != 0) return error.LayoutStackFull;
+            const r = if (try vp.foldPanes()) |panes|
+                panes[pane orelse return error.PaneRequired]
+            else if (pane != null)
+                return error.NoFold
+            else
+                vp.clampedRect();
+            if (r[2] < 1 or r[3] < 1) return error.NoLayoutSpace;
+            self.beginVStack(r[0], r[1], r[2], r[3], 0, 0);
+        }
+
+        fn remainingColumn(self: *const Self, padding: f32, gap: f32) ![4]f32 {
+            if (self.layout_depth >= MAX_LAYOUT_DEPTH or self.layout_overflow_depth != 0) return error.LayoutStackFull;
+            if (self.layout_depth == 0) return error.ExpectedColumn;
+            const f = &self.layout_stack[self.layout_depth - 1];
+            if (f.kind != .vstack) return error.ExpectedColumn;
+            inline for (.{ f.x, f.y, f.w, f.h, f.padding, f.gap, f.cell_w, f.cursor_x, f.cursor_y, padding, gap }) |v| {
+                if (!(v >= 0 and v <= viewport.max_dimension)) return error.InvalidLayout;
+            }
+            const h = (f.y + f.h - f.padding) - f.cursor_y;
+            if (f.cell_w - 2 * padding < 1 or h - 2 * padding < 1) return error.NoLayoutSpace;
+            return .{ f.cursor_x, f.cursor_y, f.cell_w, h };
+        }
+
+        /// Consume the remaining height of a VStack. max_width includes padding.
+        pub fn beginCenteredColumn(self: *Self, max_width: f32, padding: f32, gap: f32) !void {
+            if (!(max_width >= 1 and max_width <= viewport.max_dimension)) return error.InvalidLayout;
+            const r = try self.remainingColumn(padding, gap);
+            const w = @min(max_width, r[2]);
+            if (w - 2 * padding < 1) return error.NoLayoutSpace;
+            _ = self.nextSlot(0, r[3]);
+            self.beginVStack(r[0] + (r[2] - w) * 0.5, r[1], w, r[3], padding, gap);
+        }
+
+        /// Consume the rest of a VStack, falling back to one narrower cell when
+        /// needed. As with beginGrid, callers choose row heights with nextSlot.
+        pub fn beginAutoGrid(self: *Self, min_width: f32, max_cols: u16, padding: f32, gap: f32) !u16 {
+            if (!(min_width >= 1 and min_width <= viewport.max_dimension) or max_cols == 0) return error.InvalidLayout;
+            const r = try self.remainingColumn(padding, gap);
+            const inner: f64 = r[2] - 2 * padding;
+            const fit = @floor((inner + gap) / (@as(f64, min_width) + gap));
+            const cols: u16 = @intFromFloat(std.math.clamp(fit, 1, @as(f64, @floatFromInt(max_cols))));
+            _ = self.nextSlot(0, r[3]);
+            self.beginGrid(r[0], r[1], r[2], r[3], cols, padding, gap);
+            return cols;
+        }
 
         pub fn beginVStack(self: *Self, x: f32, y: f32, w: f32, h: f32, padding: f32, gap: f32) void {
             if (self.layout_depth >= MAX_LAYOUT_DEPTH) {
@@ -1500,4 +1564,88 @@ test "kit LayoutScope guards double end, deep nesting overflow, listRow badge hi
         TabBar.draw(&ui, 10, 80, 300, 36, std.math.maxInt(u32), &.{ "A", "B" }, 0, null),
     );
     try std.testing.expectEqual(len_before, ui.len);
+}
+
+test "safe stacks center content, query nested widths and auto-fit the remaining column" {
+    const ga = try std.testing.allocator.create(atlas_mod.GlyphAtlas);
+    defer std.testing.allocator.destroy(ga);
+    ga.reset();
+    var full = DrawBuilder.init(&.{}, &theme.DARK, ga);
+    var headless = HeadlessDrawBuilder.init(&.{}, &theme.DARK);
+    const vp: viewport.ViewportMetrics = .{
+        .width_dp = 1200.5,
+        .height_dp = 800,
+        .safe_area = .{ .left = 10.5, .right = 10, .top = 20.25 },
+        .keyboard_inset = 200,
+    };
+    inline for (.{ &full, &headless }) |ui| {
+        try std.testing.expect(ui.containerWidth() == null);
+        try ui.beginSafeFrame(vp, null);
+        try std.testing.expectEqual(.expanded, ui.containerWidthClass().?);
+        try ui.beginCenteredColumn(680, 12, 8);
+        try std.testing.expectEqual(656, ui.containerWidth().?);
+        try std.testing.expectEqual(.medium, ui.containerWidthClass().?);
+        try std.testing.expectEqual([4]f32{ 272.5, 32.25, 656, 44 }, ui.nextSlot(0, 44));
+        try std.testing.expectEqual(3, try ui.beginAutoGrid(208, 4, 4, 12));
+        try std.testing.expectEqual(.compact, ui.containerWidthClass().?);
+        try std.testing.expectEqual(208, ui.containerWidth().?);
+        try std.testing.expectEqual([4]f32{ 276.5, 88.25, 208, 50 }, ui.nextSlot(0, 50));
+        _ = ui.nextSlot(0, 60);
+        try std.testing.expectEqual([4]f32{ 716.5, 88.25, 208, 44 }, ui.nextSlot(0, 44));
+        try std.testing.expectEqual([4]f32{ 276.5, 160.25, 208, 44 }, ui.nextSlot(0, 44));
+        ui.endStack();
+        try std.testing.expectEqual(.medium, ui.containerWidthClass().?);
+        try std.testing.expectError(error.NoLayoutSpace, ui.beginCenteredColumn(400, 0, 0));
+        ui.endStack();
+        ui.beginHStack(0, 0, 620, 100, 12, 8);
+        try std.testing.expectEqual(596, ui.containerWidth().?);
+        try std.testing.expectError(error.ExpectedColumn, ui.beginAutoGrid(100, 3, 0, 0));
+        ui.endStack();
+        ui.endStack();
+        try std.testing.expectEqual(0, ui.layout_depth);
+    }
+}
+
+test "responsive layout errors are atomic even inside a legacy overflow scope" {
+    var ui = HeadlessDrawBuilder.init(&.{}, &theme.DARK);
+    var vp = try viewport.ViewportMetrics.desktop(1000, 640, 1);
+    try std.testing.expectError(error.ExpectedColumn, ui.beginCenteredColumn(100, 0, 0));
+    try std.testing.expectError(error.NoFold, ui.beginSafeFrame(vp, 1));
+    vp.fold_posture = .book;
+    vp.hinge_rect = .{ 320.5, 0, 24, 640 };
+    try std.testing.expectError(error.PaneRequired, ui.beginSafeFrame(vp, null));
+    try ui.beginSafeFrame(vp, 0);
+    const saved = ui.layout_stack;
+    vp.font_scale = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidScale, ui.beginSafeFrame(vp, 1));
+    vp.font_scale = 1;
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -1, std.math.floatMax(f32) }) |bad| {
+        try std.testing.expectError(error.InvalidLayout, ui.beginCenteredColumn(bad, 0, 0));
+        try std.testing.expectError(error.InvalidLayout, ui.beginAutoGrid(100, 3, bad, 0));
+        try std.testing.expectError(error.InvalidLayout, ui.beginAutoGrid(100, 3, 0, bad));
+        try std.testing.expectError(error.InvalidLayout, ui.beginAutoGrid(bad, 3, 0, 0));
+    }
+    try std.testing.expectError(error.InvalidLayout, ui.beginAutoGrid(0.01, 3, 0, 0));
+    try std.testing.expectError(error.InvalidLayout, ui.beginAutoGrid(100, 0, 0, 0));
+    try std.testing.expectError(error.NoLayoutSpace, ui.beginCenteredColumn(100, 50, 0));
+    try std.testing.expectError(error.NoLayoutSpace, ui.beginAutoGrid(100, 3, 160, 0));
+    try std.testing.expectEqualDeep(saved, ui.layout_stack);
+    try std.testing.expectEqual(1, ui.layout_depth);
+    try std.testing.expectEqual(1, try ui.beginAutoGrid(500, 3, 0, 10));
+    try std.testing.expectEqual([4]f32{ 0, 0, 320.5, 44 }, ui.nextSlot(0, 44));
+    ui.endStack();
+    ui.endStack();
+
+    for (0..MAX_LAYOUT_DEPTH) |_| ui.beginVStack(0, 0, 680, 400, 4, 4);
+    const full = ui.layout_stack;
+    try std.testing.expectError(error.LayoutStackFull, ui.beginCenteredColumn(500, 0, 0));
+    try std.testing.expectError(error.LayoutStackFull, ui.beginAutoGrid(200, 2, 0, 0));
+    try std.testing.expectEqual(0, ui.layout_overflow_depth);
+    ui.beginVStack(0, 0, 300, 400, 4, 4);
+    try std.testing.expect(ui.containerWidthClass() == null);
+    try std.testing.expectError(error.LayoutStackFull, ui.beginSafeFrame(vp, 1));
+    try std.testing.expectEqual(1, ui.layout_overflow_depth);
+    try std.testing.expectEqualDeep(full, ui.layout_stack);
+    for (0..MAX_LAYOUT_DEPTH + 1) |_| ui.endStack();
+    try std.testing.expectEqual(0, ui.layout_depth);
 }
