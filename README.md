@@ -6,6 +6,8 @@ Instead of spinning up a browser or GPU to test an interface, Burin runs the ent
 
 Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks.github.io/burin/)**
 
+Try the [Zig authoring lab](examples/authoring/README.md) to compare poster designs, replay a layout failure, or get a tested example from the CLI.
+
 Use [native HTML forms](examples/native_forms.md) to render a labeled POST form from Zig and submit Draft or Send with JavaScript disabled.
 
 ## Why Burin
