@@ -1,0 +1,120 @@
+// Only handle marked controls once the local Zig views are ready.
+(async () => {
+    const main = document.querySelector("main[data-burin-view]");
+    if (!main || document.querySelectorAll("main[data-burin-view]").length !== 1 ||
+        document.querySelector("base") || !window.WebAssembly ||
+        !WebAssembly.instantiateStreaming || !window.SubmitEvent ||
+        !("submitter" in SubmitEvent.prototype)) return;
+    const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/views.wasm"));
+    const app = instance.exports;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const encoder = new TextEncoder();
+    const bytes = (ptr, len) => new Uint8Array(app.memory.buffer, ptr, len);
+
+    function render(url) {
+        const path = encoder.encode(url.pathname + url.search);
+        if (path.length > app.route_cap()) return false;
+        bytes(app.route_ptr(), path.length).set(path);
+        const size = app.render_view(path.length);
+        if (!size) return false;
+        // The Zig app owns this markup and must escape untrusted text.
+        const html = decoder.decode(bytes(app.body_ptr(), size));
+        const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
+        main.innerHTML = html;
+        document.title = title;
+        return true;
+    }
+
+    let displayed = location.href;
+    let posting = false;
+    const notice = document.createElement("p");
+    notice.setAttribute("role", "alert");
+    function save() {
+        history.replaceState({ ...history.state, burin: [scrollX, scrollY] }, "");
+    }
+
+    function visit(url, back = false) {
+        try {
+            if (!back) save();
+            if (!render(url)) return false;
+            if (!back) history.pushState(null, "", url);
+            displayed = location.href;
+            main.tabIndex = -1;
+            main.focus({ preventScroll: true });
+            const position = back && history.state?.burin;
+            scrollTo(...(position || [0, 0]));
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    function local(url) {
+        return url.origin === location.origin && /^https?:$/.test(url.protocol) &&
+            !url.hash && !url.username && !url.password;
+    }
+
+    addEventListener("popstate", () => {
+        const url = new URL(location.href);
+        if (displayed.split("#")[0] === url.href.split("#")[0]) {
+            displayed = url.href;
+            return;
+        }
+        if (!visit(url, true)) location.reload();
+    });
+
+    document.addEventListener("click", event => {
+        if (event.defaultPrevented || event.button !== 0 || event.metaKey ||
+            event.ctrlKey || event.shiftKey || event.altKey) return;
+        const link = event.target.closest?.("a[data-burin-nav][href]");
+        if (!(link instanceof HTMLAnchorElement) ||
+            link.matches("[download],[target],[ping],[data-burin-reload]")) return;
+        const url = new URL(link.href);
+        if (local(url) && (posting || visit(url))) event.preventDefault();
+    });
+
+    // Unsupported forms keep the browser's native validation and submission.
+    document.addEventListener("submit", async event => {
+        const form = event.target;
+        const button = event.submitter;
+        if (event.defaultPrevented || !(form instanceof HTMLFormElement) ||
+            !form.matches("form[data-burin-nav]") || form.matches("[target],[data-burin-reload]") ||
+            button?.matches("[formaction],[formtarget],[formmethod],[formenctype],[data-burin-reload],input[type=image]") ||
+            form.enctype !== "application/x-www-form-urlencoded" ||
+            !["get", "post"].includes(form.method)) return;
+        const url = new URL(form.getAttribute("action") || location.href, document.baseURI);
+        if (!local(url)) return;
+        if (posting) return event.preventDefault();
+        const data = new FormData(form, button ?? undefined);
+        if (button?.name && !data.has(button.name)) return;
+        const params = new URLSearchParams();
+        const crlf = text => text.replace(/\r\n|\r|\n/g, "\r\n");
+        for (const [key, value] of data) {
+            if (typeof value !== "string") return;
+            params.append(crlf(key), crlf(value));
+        }
+        if (form.method === "get") {
+            url.search = params.toString();
+            if (visit(url)) event.preventDefault();
+            return;
+        }
+        event.preventDefault();
+        notice.remove();
+        posting = true;
+        const start = location.href;
+        try {
+            const response = await fetch(url, { method: "POST", body: params, mode: "same-origin" });
+            if (location.href !== start) return;
+            if (!response.redirected || !response.ok) throw Error();
+            const next = new URL(response.url);
+            if (!local(next) || !visit(next)) location.assign(next);
+        } catch {
+            // A network error cannot tell us whether the server applied a write.
+            notice.textContent = "Could not confirm submission. Check before retrying.";
+            form.after(notice);
+        } finally {
+            posting = false;
+        }
+    });
+    main.setAttribute("data-burin-ready", "");
+})().catch(() => { /* Static links and forms remain usable without Wasm. */ });

@@ -38,6 +38,15 @@ jobs:
           zig build author test-author -Dsluice=false -j2
           zig-out/bin/burin-author sheet > "$RUNNER_TEMP/contact-sheet.html"
           zig-out/bin/burin-author layers
+          python3 examples/authoring/trial.py
+          zig test examples/authoring/studio.zig
+      - name: Build static mail and test local Wasm navigation and HTML fallback
+        run: |
+          zig build navigation -Dsluice=false -j2
+          python3 -m venv "$RUNNER_TEMP/burin-browser"
+          . "$RUNNER_TEMP/burin-browser/bin/activate"
+          python -m pip install playwright==1.56.0
+          CHROME="$(command -v google-chrome)" python tests/navigation.py
       - name: Run hostile consumer smoke tests (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build test --summary all

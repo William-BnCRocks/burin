@@ -9,6 +9,7 @@ const Writer = std.Io.Writer;
 
 const help =
     \\burin-author · Zig 0.17.1
+    \\  direct FAMILY LAYOUT all|ID[,ID...] [ID]  (reserve, book, hold)
     \\  find QUERY | inspect ID
     \\  diagnose LAYOUT WIDTH HEIGHT KEYBOARD LABEL_PX ACTION_PX [INSET]
     \\  replay KEY | explore | layers
@@ -148,12 +149,13 @@ fn pick(id: []const u8) !event.Event {
     return e;
 }
 
-const Command = enum { find, inspect, diagnose, replay, explore, layers, sheet, preview, pin, pick, accept, brief, score, help };
+const Command = enum { direct, find, inspect, diagnose, replay, explore, layers, sheet, preview, pin, pick, accept, brief, score, help };
 fn run(w: *Writer, args: []const []const u8, io: std.Io, alloc: std.mem.Allocator) !void {
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help")) return w.writeAll(help);
     const cmd = try parse(Command, args[0]);
     const a = args[1..];
     const ok = switch (cmd) {
+        .direct => true,
         .help, .explore, .sheet, .layers => a.len == 0,
         .find, .inspect, .replay, .score, .pick, .accept => a.len == 1,
         .pin => a.len == 2,
@@ -164,6 +166,7 @@ fn run(w: *Writer, args: []const []const u8, io: std.Io, alloc: std.mem.Allocato
     if (!ok) return error.InvalidArguments;
     switch (cmd) {
         .help => try w.writeAll(help),
+        .direct => try @import("directed.zig").run(w, args),
         .find => try discover.find(w, a[0]),
         .inspect => try discover.inspect(w, a[0]),
         .replay => try repair.replay(w, a[0]),
@@ -224,7 +227,7 @@ pub fn main(init: std.process.Init) !void {
     defer init.gpa.free(buf);
     var w = Writer.fixed(buf);
     run(&w, args[1..], init.io, init.gpa) catch |err| {
-        if ((err == error.NoFit or err == error.NoRoomForPoster) and w.buffered().len != 0) {
+        if ((err == error.InvalidDirection or err == error.NoFit or err == error.NoRoomForPoster) and w.buffered().len != 0) {
             try std.Io.File.stderr().writeStreamingAll(init.io, w.buffered());
             std.process.exit(1);
         }

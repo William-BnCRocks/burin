@@ -1,0 +1,156 @@
+"""Test zig build navigation using Python Playwright + Chromium."""
+import os
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from urllib.parse import parse_qs
+
+from playwright.sync_api import expect, sync_playwright
+
+
+def exercise(browser, mode, width):
+    page = browser.new_page(java_script_enabled=mode != "disabled",
+                            viewport={"width": width, "height": 720})
+    page.set_default_timeout(5000)
+    errors, requests = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("request", lambda r: requests.append(r))
+    if mode == "missing":
+        page.route("**/_burin/navigation-v1.js", lambda route: route.abort())
+    if mode == "no-wasm":
+        page.route("**/_burin/views.wasm", lambda route: route.abort())
+    page.goto(origin + "/")
+    enhanced = mode == "enabled"
+    main = page.locator("main")
+    assert page.locator("html").evaluate("(el) => el.scrollWidth <= innerWidth")
+    draft = page.locator("textarea[name=body]")
+    message = "Blue & gold + 5%\nNext line — 東京"
+    expect(main).to_contain_text("Inbox")
+    if enhanced:
+        expect(main).to_have_attribute("data-burin-ready", "")
+        page.context.set_offline(True)
+    draft.fill(message)
+    page.get_by_role("link", name="Sent", exact=True).click()
+    expect(page).to_have_title("Sent")
+    expect(main).to_contain_text("Sent")
+    if enhanced:
+        expect(main).to_be_focused()
+        expect(draft).to_have_value(message)
+        assert not any(r.is_navigation_request() and r.url.endswith("/sent.html") for r in requests)
+    page.go_back()
+    expect(page).to_have_title("Inbox")
+    page.go_forward()
+    expect(page).to_have_title("Sent")
+    if enhanced:
+        expect(draft).to_have_value(message)
+        assert not any(r.url.endswith("/sent.html") for r in requests)
+        page.context.set_offline(False)
+    draft.fill("")
+    page.locator('[value="send"]').click()
+    expect(draft).to_be_focused()
+    assert not any(r.method == "POST" for r in requests)
+    for intent, text in (("draft", ""), ("send", message)):
+        draft.fill(text)
+        page.locator(f'[value="{intent}"]').click()
+        expect(page).to_have_url(origin + "/sent.html?intent=" + intent)
+        if enhanced:
+            expect(main).to_be_focused()
+        post = [r for r in requests if r.method == "POST"][-1]
+        assert post.is_navigation_request() != enhanced
+        assert parse_qs(post.post_data, keep_blank_values=True) == {
+            "intent": [intent], "body": [text.replace("\n", "\r\n")]}
+    page.go_back()
+    expect(page).to_have_url(origin + "/sent.html?intent=draft")
+    expect(page).to_have_title("Sent")
+    page.get_by_role("link", name="Account").click()
+    expect(page).to_have_title("Account")
+    assert any(r.is_navigation_request() and r.url.endswith("/account.html") for r in requests)
+    assert sum(r.method == "POST" for r in requests) == 2
+    assert not errors, errors
+    page.close()
+    print(f"{mode} at {width}px passed")
+
+
+def exercise_edges(browser):
+    page = browser.new_page(viewport={"width": 390, "height": 360})
+    page.set_default_timeout(5000)
+    pages = []
+    page.on("request", lambda r: pages.append(r) if r.is_navigation_request() else None)
+    page.goto(origin + "/")
+    main = page.locator("main")
+    expect(main).to_have_attribute("data-burin-ready", "")
+    # Keep the focused link at the top while scrolling down with the keyboard.
+    page.get_by_role("link", name="Sent", exact=True).focus()
+    page.evaluate("window.scrollTo(0, 120)")
+    page.keyboard.press("Enter")
+    expect(page).to_have_title("Sent")
+    page.go_back()
+    expect(page).to_have_title("Inbox")
+    page.wait_for_function("scrollY === 120")
+
+    # Exercise the browser's form encoder and GET query replacement offline.
+    page.context.set_offline(True)
+    page.locator("aside").evaluate("""el => el.insertAdjacentHTML("beforeend",
+        '<form data-burin-nav method="get" action="/sent.html?discard=1">' +
+        '<input name="q" value="road &amp; rail"><button name="sort" value="date">Find</button></form>')""")
+    page.get_by_text("Find", exact=True).click()
+    expect(page).to_have_url(origin + "/sent.html?q=road+%26+rail&sort=date")
+    expect(main).to_contain_text("Sent")
+    assert len(pages) == 1
+    page.context.set_offline(False)
+
+    # A dropped POST must never produce a second submission.
+    posts = []
+    def drop(route):
+        posts.append(route.request)
+        route.abort()
+    page.route("**/messages", drop)
+    page.locator('[value="draft"]').click()
+    expect(page.get_by_role("alert")).to_contain_text("Could not confirm")
+    assert len(posts) == 1
+    page.close()
+    print("scroll restoration, offline GET and failed POST passed")
+
+
+def run():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("CHROME"))
+        for width in (390, 1440):
+            for mode in ("enabled", "disabled", "missing", "no-wasm"):
+                exercise(browser, mode, width)
+        exercise_edges(browser)
+        browser.close()
+
+
+class Files(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory="zig-out/mail", **kwargs)
+
+    def end_headers(self):
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
+                         "base-uri 'none'; form-action 'self'")
+        super().end_headers()
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/messages":
+            return self.send_error(404)
+        fields = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        intent = fields.get("intent")
+        if intent not in (["send"], ["draft"]):
+            return self.send_error(400)
+        self.send_response(303)
+        self.send_header("Location", "/sent.html?intent=" + intent[0])
+        self.end_headers()
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 0), Files) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run()
+        finally:
+            server.shutdown()

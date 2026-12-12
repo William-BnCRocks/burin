@@ -1,6 +1,44 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 
+const navigation_path = "/_burin/navigation-v1.js";
+
+pub const Asset = struct {
+    content_type: []const u8,
+    body: []const u8,
+};
+
+/// Call only for GET requests, passing the unmodified request target.
+pub fn navigationAsset(path: []const u8) ?Asset {
+    if (!std.mem.eql(u8, path, navigation_path)) return null;
+    return .{ .content_type = "text/javascript; charset=utf-8", .body = @embedFile("navigation.js") };
+}
+
+pub const Document = struct {
+    title: []const u8,
+    stylesheet: ?[]const u8 = null,
+    navigation: bool = false,
+
+    pub fn begin(self: Document, out: *Writer) !void {
+        try out.writeAll(
+            \\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>
+        );
+        try escape(out, self.title);
+        try out.writeAll("</title>");
+        if (self.stylesheet) |href| {
+            try out.writeAll("<link rel=\"stylesheet\"");
+            try attribute(out, "href", href);
+            try out.writeAll(">");
+        }
+        if (self.navigation) try out.writeAll("<script defer src=\"" ++ navigation_path ++ "\"></script>");
+        try out.writeAll("</head><body>");
+    }
+
+    pub fn end(_: Document, out: *Writer) !void {
+        try out.writeAll("</body></html>");
+    }
+};
+
 pub const Option = struct {
     value: []const u8,
     label: []const u8,
@@ -94,6 +132,7 @@ pub const Form = struct {
     action: []const u8,
     fields: []const Field,
     submits: []const Submit,
+    navigation: bool = false,
 
     pub fn write(self: Form, w: *std.Io.Writer) !void {
         if (!std.mem.startsWith(u8, self.action, "/") or
@@ -110,6 +149,7 @@ pub const Form = struct {
 
         try w.writeAll("<form method=\"post\"");
         try attribute(w, "action", self.action);
+        if (self.navigation) try w.writeAll(" data-burin-nav");
         try w.writeAll(">");
         for (self.fields) |field| try field.write(w);
         for (self.submits) |submit| {
@@ -241,4 +281,84 @@ test "checkbox uses native on unless given a nonempty value" {
     try std.testing.expectEqualStrings(
         \\<label>a<input type="checkbox" name="a" checked></label><label>b<input type="checkbox" name="b"></label><label>c<input type="checkbox" name="c" value="x&amp;y"></label>
     , w.buffered());
+}
+
+test "documents escape titles and load navigation only on request" {
+    for ([_]bool{ false, true }) |enabled| {
+        var buf: [512]u8 = undefined;
+        var out = Writer.fixed(&buf);
+        var page: Document = .{ .title = "</title>&" };
+        if (enabled) page.navigation = true;
+        try page.begin(&out);
+        try page.end(&out);
+        const bytes = out.buffered();
+        try std.testing.expect(std.mem.startsWith(u8, bytes, "<!doctype html>"));
+        try std.testing.expect(std.mem.find(u8, bytes, "<title>&lt;/title&gt;&amp;</title>") != null);
+        try std.testing.expect(std.mem.endsWith(u8, bytes, "</head><body></body></html>"));
+        try std.testing.expectEqual(@as(usize, @intFromBool(enabled)), std.mem.count(u8, bytes, "<script"));
+        if (enabled) try std.testing.expect(std.mem.find(u8, bytes,
+            \\<script defer src="/_burin/navigation-v1.js"></script>
+        ) != null);
+    }
+}
+
+test "navigation asset matches the exact target" {
+    const asset = navigationAsset("/_burin/navigation-v1.js").?;
+    try std.testing.expectEqualStrings("text/javascript; charset=utf-8", asset.content_type);
+    try std.testing.expectEqualStrings(@embedFile("navigation.js"), asset.body);
+    try std.testing.expect(navigationAsset("/_burin/navigation-v1.js?x") == null);
+    try std.testing.expect(navigationAsset("/_burin/navigation.js") == null);
+}
+
+test "form opts into navigation" {
+    var buf: [128]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    const form: Form = .{ .action = "/", .fields = &.{}, .submits = &.{}, .navigation = true };
+    try form.write(&out);
+    try std.testing.expectEqualStrings(
+        \\<form method="post" action="/" data-burin-nav></form>
+    , out.buffered());
+}
+
+/// Export a client-rendered view from a freestanding Zig application.
+/// The callback gets the local path + query and writes trusted main content.
+/// Return a title on success. Unknown routes or exhausted buffers stay native.
+pub fn exportViews(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, comptime capacity: usize) void {
+    const Client = struct {
+        var route: [2048]u8 = undefined;
+        var content: [capacity]u8 = undefined;
+        var title: [512]u8 = undefined;
+        var title_len: usize = 0;
+
+        fn routePtr() callconv(.c) usize {
+            return @intFromPtr(&route);
+        }
+        fn routeCap() callconv(.c) usize {
+            return route.len;
+        }
+        fn bodyPtr() callconv(.c) usize {
+            return @intFromPtr(&content);
+        }
+        fn titlePtr() callconv(.c) usize {
+            return @intFromPtr(&title);
+        }
+        fn titleLen() callconv(.c) usize {
+            return title_len;
+        }
+        fn view(len: usize) callconv(.c) usize {
+            if (len == 0 or len > route.len) return 0;
+            var out = Writer.fixed(&content);
+            const name = render(route[0..len], &out) catch return 0;
+            if (name.len > title.len) return 0;
+            @memcpy(title[0..name.len], name);
+            title_len = name.len;
+            return out.buffered().len;
+        }
+    };
+    @export(&Client.routePtr, .{ .name = "route_ptr" });
+    @export(&Client.routeCap, .{ .name = "route_cap" });
+    @export(&Client.bodyPtr, .{ .name = "body_ptr" });
+    @export(&Client.titlePtr, .{ .name = "title_ptr" });
+    @export(&Client.titleLen, .{ .name = "title_len" });
+    @export(&Client.view, .{ .name = "render_view" });
 }

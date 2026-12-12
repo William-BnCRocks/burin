@@ -496,6 +496,41 @@ pub fn build(b: *std.Build) void {
     b.step("native-forms", "Serve the native HTML POST demo on loopback").dependOn(&b.addRunArtifact(native_forms).step);
     b.step("check-native-forms", "Compile the native HTML POST demo").dependOn(&native_forms.step);
 
+    // Generate ordinary HTML and compile the very same view code for the browser.
+    const navigation_step = b.step("navigation", "Install a static HTML + client Wasm mail demo in zig-out/mail");
+    const mail_dir: std.Build.InstallDir = .{ .custom = "mail" };
+    const views = b.addExecutable(.{
+        .name = "views",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/mail_wasm.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        }),
+    });
+    views.entry = .disabled;
+    views.rdynamic = true;
+    const page_gen = b.addExecutable(.{
+        .name = "mail-pages",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/navigation.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    for ([_]*std.Build.Module{ views.root_module, page_gen.root_module }) |module| {
+        module.addImport("html", b.createModule(.{ .root_source_file = b.path("src/html.zig") }));
+    }
+    const gen = b.addRunArtifact(page_gen);
+    for ([_][]const u8{ "index.html", "sent.html" }) |name| {
+        const page = gen.addOutputFileArg(name);
+        navigation_step.dependOn(&b.addInstallFileWithDir(page, mail_dir, name).step);
+    }
+    navigation_step.dependOn(&b.addInstallFileWithDir(views.getEmittedBin(), mail_dir, "_burin/views.wasm").step);
+    navigation_step.dependOn(&b.addInstallFileWithDir(b.path("src/navigation.js"), mail_dir, "_burin/navigation-v1.js").step);
+    navigation_step.dependOn(&b.addInstallFileWithDir(b.path("examples/mail.css"), mail_dir, "mail.css").step);
+    navigation_step.dependOn(&b.addInstallFileWithDir(b.path("examples/account.html"), mail_dir, "account.html").step);
+
     const html_preview_gen = b.addExecutable(.{
         .name = "burin-html-preview-gen",
         .root_module = b.createModule(.{

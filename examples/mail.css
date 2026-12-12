@@ -1,0 +1,23 @@
+* { box-sizing: border-box }
+body { margin: 0 auto; max-width: 70rem; padding: 0 5vw; color: #172e35; background: #faf9f5; font: 1rem/1.55 system-ui,sans-serif }
+header, nav { display: flex; align-items: center; gap: clamp(.75rem,3vw,2rem) }
+header { justify-content: space-between; border-bottom: 1px solid #d4d9d5; padding: 1.5rem 0; flex-wrap: wrap }
+b { font: italic bold 1.65rem Georgia,serif; letter-spacing: -.06em }
+a { color: #14625a; text-underline-offset: .3em }
+a:hover { color: #aa472b }
+.workspace { display: grid; grid-template-columns: minmax(0,1fr) minmax(18rem,36%); gap: 6%; align-items: start; padding: 3rem 0 }
+h1,h2,p { margin: 0 }
+h1 { font: 3.25rem Georgia,serif; letter-spacing: -.05em }
+h2 { margin: .25rem 0; font-size: 1.24rem; letter-spacing: -.035em }
+article { padding: 1.6rem 0; border-bottom: 1px solid #d4d9d5 }
+small { font-size: .71rem; font-weight: 700; color: #a0432d; letter-spacing: .09em }
+p { color: #465d61 }
+aside { background: #e7efeb; border-radius: .75rem; padding: 1.5rem }
+aside p,label { font-size: .9rem }
+label { display: block; font-weight: 600; margin-top: 1.5rem }
+textarea,button { font: inherit; border: 1px solid #7c938e; border-radius: .35rem; background: white; color: inherit }
+textarea { display: block; width: 100%; min-height: 9rem; margin: .35rem 0 1rem; padding: .75rem; resize: vertical; font: 1rem/1.5 system-ui }
+button { min-height: 44px; padding: .4rem 1.15rem; cursor: pointer }
+button+button { margin-left: .6rem; color: white; background: #165d53; border-color: #165d53 }
+:focus-visible { outline: 3px solid #b04c26; outline-offset: 3px }
+@media(max-width:44rem) { .workspace { grid-template-columns: minmax(0,1fr); gap: 2rem; padding: 1.6rem 0 } }
