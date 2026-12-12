@@ -35,11 +35,23 @@ fn write(self: *Gallery, file: []const u8, bytes: []const u8) !void {
     try self.dir.?.writeFile(self.io, .{ .sub_path = file, .data = bytes, .flags = .{ .exclusive = true } });
 }
 
-pub fn report(self: *Gallery, index: usize, cause: anyerror) !void {
-    var buf: [256]u8 = undefined;
-    const message = try std.fmt.bufPrint(&buf, "{s}\nzig build test-screens -- --case {d} --out NEW_DIR\n", .{ @errorName(cause), index });
-    try self.write("failure.txt", message);
-    try self.html.print("<article class=failed><h2>{s}</h2><code>--case {d}</code></article>", .{ @errorName(cause), index });
+pub fn report(self: *Gallery, index: ?usize, cause: anyerror, full_sweep: bool) !void {
+    var buf: [512]u8 = undefined;
+    var message = std.Io.Writer.fixed(&buf);
+    try message.print("{s}\n", .{@errorName(cause)});
+    if (full_sweep) {
+        const sweep = "Replay sweep: zig build test-screens";
+        std.debug.print(sweep ++ "\n", .{});
+        try message.writeAll(sweep ++ " -- --out NEW_DIR\n");
+    }
+    if (index) |i| {
+        const frame = "Inspect single frame: zig build test-screens -- --case {d}";
+        std.debug.print(frame ++ "\n", .{i});
+        try message.print(frame ++ " --out NEW_DIR\n", .{i});
+    }
+    if (self.path == null) return;
+    try self.write("failure.txt", message.buffered());
+    try self.html.print("<article class=failed><pre style=white-space:pre-wrap>{s}</pre></article>", .{message.buffered()});
 }
 
 fn image(self: *Gallery, file: []const u8, fb: *const cpu.Framebuffer, rgba: bool) !void {

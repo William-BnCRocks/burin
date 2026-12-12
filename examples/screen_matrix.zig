@@ -147,7 +147,7 @@ pub fn main(init: std.process.Init) !void {
         const input = try cases.inputFor(i);
         const check = if (i < cases.width_cases) sweep.checkOne(input, alloc) else cases.checkExtra(alloc, i, &failed);
         check catch |err| {
-            studio.reportCase(i, err);
+            studio.reportCase(i, err, false);
             return err;
         };
         try studio.inspectCase(input, i);
@@ -155,7 +155,7 @@ pub fn main(init: std.process.Init) !void {
         try studio.inspectProfile(i);
     } else {
         const boundaries = cases.run(alloc, &failed) catch |err| {
-            if (failed) |i| studio.reportCase(i, err);
+            studio.reportCase(failed, err, true);
             return err;
         };
         std.debug.print("[screens] checks and replay {d} ms\n", .{elapsed(started, io)});
@@ -183,15 +183,16 @@ const Studio = struct {
     scratch: composer.Scratch,
     surface: Surface,
 
-    fn reportCase(self: *Studio, index: usize, cause: anyerror) void {
-        if (self.gallery.path == null) return;
-        const input = cases.inputFor(index) catch return;
-        self.gallery.report(index, cause) catch |err| {
+    fn reportCase(self: *Studio, index: ?usize, cause: anyerror, full_sweep: bool) void {
+        self.gallery.report(index, cause, full_sweep) catch |err| {
             std.debug.print("could not write case report: {s}\n", .{@errorName(err)});
             return;
         };
+        if (self.gallery.path == null) return;
+        const i = index orelse return;
+        const input = cases.inputFor(i) catch return;
         // Some invalid layouts cannot paint. Preserve the original error and replay command.
-        self.inspectCase(input, index) catch return;
+        self.inspectCase(input, i) catch return;
     }
 
     fn inspectProfile(self: *Studio, i: usize) !void {

@@ -200,7 +200,7 @@ fn checkPolicies(state: *State) !void {
     }
 }
 
-/// Reproduce a prefer_inline sweep case on fresh surfaces.
+/// Inspect one prefer_inline frame on fresh surfaces.
 pub fn checkOne(input: composer.Inputs, allocator: std.mem.Allocator) !void {
     const states = try allocator.create([2]State);
     defer allocator.destroy(states);
@@ -246,21 +246,13 @@ pub fn run(allocator: std.mem.Allocator, failed: *?usize) ![8]Boundary {
         var index: usize = 0;
         while (try sweep.next()) |case| {
             for (labels, 0..) |long_label, label_index| {
-                errdefer {
-                    failed.* = index;
-                    std.debug.print("screen sweep --case {d}\n", .{index});
-                }
+                errdefer failed.* = index;
                 const input: composer.Inputs = .{ .viewport = case.viewport, .long_label = long_label };
                 const frame = checkCase(input, state, pinned) catch |err| return failure(input, err);
                 if (index >= case_count) return failure(input, error.TooManyCases);
                 if (pass == 0) {
                     const transition = &transitions[case.profile_index * labels.len + label_index];
-                    transition.observe(input, frame.variant) catch |err| {
-                        // A single replay cannot show a change between widths.
-                        if (case.viewport.width_dp > first)
-                            std.debug.print("transition replay --case {d} then --case {d}\n", .{ index - labels.len, index });
-                        return failure(input, err);
-                    };
+                    transition.observe(input, frame.variant) catch |err| return failure(input, err);
                     storage.hashes[index] = frame.hash;
                     digest.update(std.mem.asBytes(&frame.hash));
                     if (frame.variant == .inline_row) inline_count += 1;
