@@ -27,7 +27,15 @@
 
     let displayed = location.href;
     let generation = 0;
-    const posting = new WeakSet();
+    // Page content is replaced on navigation. Generated keys are scoped by
+    // page and form ordinal, including the persistent panel's own scope.
+    const posting = new Set();
+    function formKey(form) {
+        if (form.dataset.burinForm) return "component:" + form.dataset.burinForm;
+        if (!main.contains(form)) return form;
+        const position = Array.prototype.indexOf.call(main.querySelectorAll("form"), form);
+        return JSON.stringify([location.pathname, form.action, form.id, position]);
+    }
     const notice = document.createElement("p");
     notice.setAttribute("role", "alert");
     function save() {
@@ -88,7 +96,8 @@
             !["get", "post"].includes(form.method)) return;
         const url = new URL(form.getAttribute("action") || location.href, document.baseURI);
         if (!local(url)) return;
-        if (posting.has(form)) return event.preventDefault();
+        const key = formKey(form);
+        if (posting.has(key)) return event.preventDefault();
         const data = new FormData(form, button ?? undefined);
         if (button?.name && !data.has(button.name)) return;
         const params = new URLSearchParams();
@@ -104,7 +113,7 @@
         }
         event.preventDefault();
         notice.remove();
-        posting.add(form);
+        posting.add(key);
         form.setAttribute("aria-busy", "true");
         const start = generation;
         const controller = new AbortController();
@@ -122,7 +131,7 @@
             else main.after(notice);
         } finally {
             clearTimeout(timeout);
-            posting.delete(form);
+            posting.delete(key);
             form.removeAttribute("aria-busy");
         }
     });

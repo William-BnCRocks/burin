@@ -71,6 +71,8 @@ static UILabel *Label(BurinElement e) {
     UILabel *_error;
     UIStackView *_root;
     NSMutableArray<UITextView *> *_fields;
+    NSMutableSet<UITextView *> *_rejectedFields;
+    BOOL _showingEditError;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -98,6 +100,7 @@ static UILabel *Label(BurinElement e) {
 }
 
 - (void)feedback:(NSString *)message {
+    _showingEditError = NO;
     _error.text = message;
     _error.hidden = !message.length;
     if (message.length) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
@@ -106,17 +109,26 @@ static UILabel *Label(BurinElement e) {
 - (BOOL)save:(UITextView *)field {
     if (field.markedTextRange) return NO;
     NSData *bytes = [field.text dataUsingEncoding:NSUTF8StringEncoding];
-    return bytes.length <= UINT32_MAX && burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length);
+    BOOL saved = bytes.length <= UINT32_MAX && burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length);
+    if (!saved) {
+        [_rejectedFields addObject:field];
+        [self feedback:@"Could not save this edit."];
+        _showingEditError = YES;
+    } else {
+        [_rejectedFields removeObject:field];
+        if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+    }
+    return saved;
 }
 
 - (void)textViewDidChange:(UITextView *)field {
-    if (!field.markedTextRange && ![self save:field]) [self feedback:@"Could not save this edit."];
+    [self save:field];
 }
 
 - (void)activate:(UIButton *)sender {
     for (UITextView *field in _fields) {
         if (![self save:field]) {
-            [self feedback:field.markedTextRange ? @"Finish composing text first." : @"Could not save this edit."];
+            if (field.markedTextRange) [self feedback:@"Finish composing text first."];
             return;
         }
     }
@@ -139,6 +151,7 @@ static UILabel *Label(BurinElement e) {
     }
     [_root removeFromSuperview];
     _fields = [NSMutableArray array];
+    _rejectedFields = [NSMutableSet set];
     NSMutableArray<UIStackView *> *parents = [NSMutableArray array];
     for (uint32_t i = 0; i < count; ++i) {
         BurinElement e = items[i];

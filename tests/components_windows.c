@@ -20,6 +20,9 @@ int main(void) {
     if (!edit || !sent) return 3;
     SendMessageW(edit, EM_REPLACESEL, TRUE, (LPARAM)L"Blue & gold");
     SendMessageW(sent, BM_CLICK, 0, 0);
+    edit = FindWindowExW(view, NULL, L"EDIT", NULL);
+    WCHAR draft[32];
+    if (!edit || !GetWindowTextW(edit, draft, 32) || lstrcmpW(draft, L"Blue & gold")) return 7;
     HWND send = FindWindowExW(view, NULL, L"BUTTON", L"Send");
     if (!send) return 4;
     // Sample actual owner-drawn pixels away from text and the rounded edge.

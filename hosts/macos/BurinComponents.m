@@ -90,6 +90,8 @@ static NSTextField *Label(BurinElement e) {
     NSTextField *_error;
     NSStackView *_root;
     NSMutableArray<BurinEditor *> *_fields;
+    NSMutableSet<BurinEditor *> *_rejectedFields;
+    BOOL _showingEditError;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -124,6 +126,7 @@ static NSTextField *Label(BurinElement e) {
 }
 
 - (void)feedback:(NSString *)message {
+    _showingEditError = NO;
     _error.stringValue = message ?: @"";
     _error.hidden = !message.length;
     if (message.length) NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
@@ -133,18 +136,27 @@ static NSTextField *Label(BurinElement e) {
 - (BOOL)save:(BurinEditor *)field {
     if (field.hasMarkedText) return NO;
     NSData *bytes = [field.string dataUsingEncoding:NSUTF8StringEncoding];
-    return bytes.length <= UINT32_MAX && burin_ui_edit(field.elementID, bytes.bytes, (uint32_t)bytes.length);
+    BOOL saved = bytes.length <= UINT32_MAX && burin_ui_edit(field.elementID, bytes.bytes, (uint32_t)bytes.length);
+    if (!saved) {
+        [_rejectedFields addObject:field];
+        [self feedback:@"Could not save this edit."];
+        _showingEditError = YES;
+    } else {
+        [_rejectedFields removeObject:field];
+        if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+    }
+    return saved;
 }
 
 - (void)textDidChange:(NSNotification *)note {
     BurinEditor *field = note.object;
-    if (!field.hasMarkedText && ![self save:field]) [self feedback:@"Could not save this edit."];
+    [self save:field];
 }
 
 - (void)activate:(NSButton *)sender {
     for (BurinEditor *field in _fields) {
         if (![self save:field]) {
-            [self feedback:field.hasMarkedText ? @"Finish composing text first." : @"Could not save this edit."];
+            if (field.hasMarkedText) [self feedback:@"Finish composing text first."];
             return;
         }
     }
@@ -167,6 +179,7 @@ static NSTextField *Label(BurinElement e) {
     }
     _scroll.documentView = nil;
     _fields = [NSMutableArray array];
+    _rejectedFields = [NSMutableSet set];
     NSMutableArray<NSStackView *> *parents = [NSMutableArray array];
     for (uint32_t i = 0; i < count; ++i) {
         BurinElement e = items[i];

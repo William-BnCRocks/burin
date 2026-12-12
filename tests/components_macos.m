@@ -23,6 +23,22 @@ int main(void) {
         [root layoutSubtreeIfNeeded];
         NSTextView *edit = Find(root, nil);
         if (!edit) return 1;
+        NSTextField *error = [root valueForKey:@"error"];
+        [Find(root, @"Send") performClick:nil];
+        if (error.hidden || ![error.stringValue isEqual:@"Complete all required fields."]) return 5;
+        edit.string = @"valid";
+        [edit didChangeText];
+        if (error.hidden || ![error.stringValue isEqual:@"Complete all required fields."]) return 6;
+
+        // 2048 two-byte characters fit exactly. One more ASCII byte must fail.
+        NSString *limit = [@"" stringByPaddingToLength:2048 withString:@"é" startingAtIndex:0];
+        edit.string = [limit stringByAppendingString:@"x"];
+        [edit didChangeText];
+        if (error.hidden || ![error.stringValue isEqual:@"Could not save this edit."]) return 7;
+        edit.string = limit;
+        [edit didChangeText];
+        if (!error.hidden || error.stringValue.length) return 8;
+
         edit.string = @"Blue & gold";
         [edit didChangeText];
         [Find(root, @"Sent") performClick:nil];

@@ -1,5 +1,5 @@
-//! Native input for a validated component app. Publish actions in tab order,
-//! using component IDs and logical coordinates. State owns focus and values.
+//! Native input for a validated component app. Hit testing uses published
+//! actions in logical coordinates. Tab follows component order. State owns focus and values.
 const std = @import("std");
 const ui = @import("components.zig");
 const a11y = @import("a11y.zig");
@@ -8,18 +8,39 @@ const mobile = @import("mobile.zig");
 
 const Kind = enum { field, command };
 
-fn lookup(nodes: []const ui.Node, id: u32) ?Kind {
-    for (nodes) |node| switch (node) {
-        .styled => |s| if (lookup(s.child[0..1], id)) |kind| return kind,
-        .card, .column, .row => |children| if (lookup(children, id)) |kind| return kind,
-        .form => |form| if (lookup(form.children, id)) |kind| return kind,
-        .textarea => |field| if (field.id == id) return .field,
-        .link => |link| if (link.id == id) return .command,
-        .submit => |button| if (button.id == id) return .command,
-        else => {},
-    };
-    return null;
-}
+const Controls = struct {
+    id: u32,
+    kind: ?Kind = null,
+    first: u32 = 0,
+    last: u32 = 0,
+    previous: ?u32 = null,
+    next: ?u32 = null,
+
+    fn add(self: *Controls, id: u32, kind: Kind) void {
+        if (self.first == 0) self.first = id;
+        if (id == self.id) {
+            self.kind = kind;
+            if (self.last != 0) self.previous = self.last;
+        } else if (self.kind != null and self.next == null) {
+            self.next = id;
+        }
+        self.last = id;
+    }
+
+    fn walk(self: *Controls, nodes: []const ui.Node) void {
+        for (nodes) |node| switch (node) {
+            .styled => |s| self.walk(s.child[0..1]),
+            .card, .column, .row => |children| self.walk(children),
+            .form => |form| self.walk(form.children),
+            .textarea => |field| self.add(field.id, .field),
+            .link => |link| self.add(link.id, .command),
+            .submit => |button| self.add(button.id, .command),
+            else => {},
+        };
+    }
+};
+
+const drag_threshold: f32 = 8;
 
 const Press = struct {
     id: u32,
@@ -36,14 +57,20 @@ pub const Input = struct {
     surface: *a11y.ActionSurface,
     press: ?Press = null,
 
-    fn visible(self: Input, id: u32) ?Kind {
-        if (id == 0 or self.state.page >= self.app.pages.len) return null;
-        for (self.app.navigation) |link| if (link.id == id) return .command;
-        return lookup(self.app.pages[self.state.page].children, id) orelse lookup(self.app.panel, id);
+    touch_x: f32 = 0,
+    touch_y: f32 = 0,
+
+    fn controls(self: Input, id: u32) Controls {
+        var order: Controls = .{ .id = id };
+        if (self.state.page >= self.app.pages.len) return order;
+        for (self.app.navigation) |link| order.add(link.id, .command);
+        order.walk(self.app.pages[self.state.page].children);
+        order.walk(self.app.panel);
+        return order;
     }
 
     fn actionable(self: Input, item: *const a11y.ActionItem) bool {
-        return switch (self.visible(item.action_id) orelse return false) {
+        return switch (self.controls(item.action_id).kind orelse return false) {
             .field => item.canFocus(),
             .command => item.canInvoke(),
         };
@@ -89,29 +116,15 @@ pub const Input = struct {
 
     fn tab(self: *Input, reverse: bool) void {
         self.press = null;
-        const items = self.surface.items[0..self.surface.count];
-        var index: usize = if (reverse) 0 else items.len -| 1;
-        for (items, 0..) |item, i| if (item.action_id == self.state.focus) {
-            index = i;
-            break;
-        };
-        self.state.focus = 0;
-        for (0..items.len) |_| {
-            index = (index + (if (reverse) items.len - 1 else 1)) % items.len;
-            const item = &items[index];
-            if (item.canFocus() and self.visible(item.action_id) != null) {
-                self.state.focus = item.action_id;
-                break;
-            }
-        }
+        const order = self.controls(self.state.focus);
+        self.state.focus = if (reverse) order.previous orelse order.last else order.next orelse order.first;
         self.syncFocus();
     }
 
     // null removes one UTF-8 scalar. Copy before edit because value borrows State.
     fn edit(self: Input, append: ?[]const u8) !ui.Effect {
         const id = self.state.focus;
-        const item = self.surface.findById(id) orelse return .none;
-        if (!item.canFocus() or self.visible(id) != .field) return .none;
+        if (self.controls(id).kind != .field) return .none;
         const old = self.state.value(id);
         var buf: [shell.MAX_CLIPBOARD_BYTES]u8 = undefined;
         var n = old.len;
@@ -160,20 +173,36 @@ pub const Input = struct {
             self.press = null;
             return .none;
         }
-        var active = false;
-        for (device.touches) |slot| {
-            if (slot.surface_id == device.surface_id and slot.touch_id == point.touch_id) active = true;
+        // A move can allocate a new slot after lifecycle cleanup.
+        if (self.press) |down| {
+            if (down.touch) |tracked| {
+                for (device.touches) |slot| {
+                    if (slot.surface_id == device.surface_id and slot.touch_id == tracked) break;
+                } else self.press = null;
+            }
         }
         if (!device.injectTouch(point)) return error.InvalidTouch;
-        switch (@as(mobile.TouchPhase, @fromBackingInt(@intCast(point.phase)))) {
-            .began => if (device.active_touch_count == 1) {
-                self.press = self.hit(point.logical_x, point.logical_y, point.touch_id);
-            },
-            .ended => if (active) return self.release(point.logical_x, point.logical_y, point.touch_id),
-            .cancelled => if (self.press) |down| {
-                if (down.touch == point.touch_id) self.press = null;
-            },
-            .moved => {},
+        const phase: mobile.TouchPhase = @fromBackingInt(@intCast(point.phase));
+        const x = point.logical_x;
+        const y = point.logical_y;
+        if (phase == .began) {
+            if (device.active_touch_count == 1) {
+                self.press = self.hit(x, y, point.touch_id);
+                self.touch_x = x;
+                self.touch_y = y;
+            }
+            return .none;
+        }
+        const down = self.press orelse return .none;
+        if (down.touch != point.touch_id) return .none;
+        const dx = x - self.touch_x;
+        const dy = y - self.touch_y;
+        if (phase == .cancelled or dx * dx + dy * dy > drag_threshold * drag_threshold) {
+            self.press = null;
+        } else if (phase == .ended) {
+            return self.release(x, y, point.touch_id);
+        } else if (!std.meta.eql(self.press, self.hit(x, y, point.touch_id))) {
+            self.press = null;
         }
         return .none;
     }
@@ -181,8 +210,8 @@ pub const Input = struct {
     /// Drain after commitIme, before dispatching a change of focus.
     pub fn committedIme(self: *Input, device: *mobile.MobileState) !ui.Effect {
         if (device.surface_id != self.surface.surface_id or device.ime_committed_len == 0) return .none;
-        defer _ = device.consumeCommittedIme(null);
         if (!device.shouldTick()) return .none;
+        defer _ = device.consumeCommittedIme(null);
         return self.edit(device.imeCommittedSlice());
     }
 };
@@ -252,4 +281,76 @@ test "component input keyboard and mobile share focus and committed text" {
     _ = try input.committedIme(&device);
     _ = try input.committedIme(&device);
     try std.testing.expectEqualStrings("a界", state.value(2));
+}
+
+test "component input tabs through clipped controls and retains paused IME" {
+    var app = example;
+    app.panel = &.{.{ .column = &.{.{ .styled = .{ .style = .{}, .child = &.{ .row = &.{.{ .link = .{ .id = 4, .label = "Home", .path = "/index.html" } }} } } }} }};
+    var state: ui.State = .{};
+    var surface = a11y.ActionSurface.init(1);
+    surface.publish(actions[2..]);
+    var input: Input = .{ .app = app, .state = &state, .surface = &surface };
+    for ([_]u32{ 1, 2, 3, 4, 1 }) |id| {
+        _ = try input.desktop(.{ .tab_key = .{ .shift = false } });
+        try std.testing.expectEqual(id, state.focus);
+    }
+    for ([_]u32{ 4, 3, 2 }) |id| {
+        _ = try input.desktop(.{ .tab_key = .{ .shift = true } });
+        try std.testing.expectEqual(id, state.focus);
+    }
+    _ = try input.desktop(.{ .text_input = "a🙂" });
+    _ = try input.desktop(.backspace);
+    var device: mobile.MobileState = .{};
+    try std.testing.expect(device.commitIme("界"));
+    try std.testing.expect(device.setLifecycle(@backingInt(mobile.LifecycleState.background)));
+    _ = try input.committedIme(&device);
+    try std.testing.expectEqualStrings("a", state.value(2));
+    try std.testing.expect(device.setLifecycle(@backingInt(mobile.LifecycleState.foreground)));
+    _ = try input.committedIme(&device);
+    _ = try input.committedIme(&device);
+    try std.testing.expectEqualStrings("a界", state.value(2));
+    state.page = 1;
+    _ = try input.desktop(.{ .text_input = "ignored" });
+    try std.testing.expectEqualStrings("a界", state.value(2));
+    input.tab(true);
+    try std.testing.expectEqual(4, state.focus);
+    input.tab(true);
+    try std.testing.expectEqual(1, state.focus);
+}
+
+fn testContact(id: u32, phase: mobile.TouchPhase, x: f32) mobile.TouchPoint {
+    return .{ .touch_id = id, .phase = @backingInt(phase), .logical_x = x, .logical_y = 5 };
+}
+
+test "component input touch cannot revive a lost contact or a cancelled drag" {
+    var state: ui.State = .{};
+    var surface = a11y.ActionSurface.init(1);
+    surface.publish(&.{.init(1, "Next", true, .{ 0, 0, 100, 10 })});
+    var input: Input = .{ .app = example, .state = &state, .surface = &surface };
+    var device: mobile.MobileState = .{};
+    const begin = testContact(1, .began, 5);
+    const end = testContact(1, .ended, 5);
+    _ = try input.touch(&device, begin);
+    try std.testing.expect(device.setLifecycle(@backingInt(mobile.LifecycleState.low_memory)));
+    _ = try input.touch(&device, testContact(1, .moved, 5));
+    try std.testing.expect(try input.touch(&device, end) == .none);
+
+    for ([_]f32{ -1, 30 }) |x| {
+        _ = try input.touch(&device, begin);
+        _ = try input.touch(&device, testContact(1, .moved, x));
+        _ = try input.touch(&device, testContact(1, .moved, 5));
+        try std.testing.expect(try input.touch(&device, end) == .none);
+    }
+    _ = try input.touch(&device, begin);
+    try std.testing.expect(try input.touch(&device, testContact(1, .ended, 30)) == .none);
+    _ = try input.touch(&device, begin);
+    surface.publish(&actions);
+    try std.testing.expect(try input.touch(&device, end) == .none);
+
+    _ = try input.touch(&device, begin);
+    _ = try input.touch(&device, testContact(2, .began, 5));
+    _ = try input.touch(&device, testContact(2, .moved, 50));
+    _ = try input.touch(&device, testContact(2, .ended, 5));
+    _ = try input.touch(&device, testContact(1, .moved, 6));
+    try std.testing.expect(try input.touch(&device, end) == .navigate);
 }

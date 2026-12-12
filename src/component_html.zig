@@ -77,7 +77,8 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll("<form method=\"post\"");
                 try item.attributeStyle(out);
                 try attribute(out, "action", form.action);
-                try out.writeAll(" data-burin-nav>");
+                cursor.forms += 1;
+                try out.print(" data-burin-nav data-burin-form=\"{d}-{d}\">", .{ cursor.scope, cursor.forms });
                 try nodes(out, form.children, state, cursor);
                 try out.writeAll("</form>");
             },
@@ -193,7 +194,7 @@ test "document and routed view share escaped main content and keep the shell sep
         "data-burin-id=\"1\" data-burin-nav>Home",
         "href=\"https://example.org/other.html?a=1&amp;b=2\" data-burin-id=\"2\" data-burin-reload>&lt;Other&gt;",
         "<main data-burin-view>" ++ content ++ "</main><aside>",
-        "<form method=\"post\" action=\"/save\" data-burin-nav>",
+        "<form method=\"post\" action=\"/save\" data-burin-nav data-burin-form=\"1-1\">",
         "<textarea data-burin-id=\"3\" name=\"notes\" required>\n\n&lt;/textarea&gt;&amp;</textarea>",
         "data-burin-id=\"4\" name=\"choice\" value=\"skip\" formnovalidate>Skip",
         "data-burin-id=\"5\" name=\"choice\" value=\"save\">Save",
@@ -220,6 +221,7 @@ test "control attributes are escaped even when rendered independently" {
 const Cursor = struct {
     scope: usize,
     ordinal: usize = 0,
+    forms: usize = 0,
 
     fn next(self: *Cursor, child: ui.Node) Item {
         var item: Item = .{ .node = child };

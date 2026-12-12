@@ -262,6 +262,7 @@ const Frame = struct {
             if (pos < s.len and s[pos] == '\n') pos += 1;
             h += line;
         }
+        if (s.len > 0 and s[s.len - 1] == '\n') h += line;
         return h;
     }
 
@@ -319,6 +320,21 @@ test "native components responsive Postmark, focus and keyboard scroll" {
     b = kit.DrawBuilder.init(buf, &theme.LIGHT, ga);
     try draw(app, &state, vp, &b, &actions);
     try std.testing.expectEqual(4, actions.focused_action_id);
+    // Exceed the textarea minimum so every extra line changes its hit bounds.
+    const lines = "1\n2\n3\n4\n5\n6";
+    const style = ui.resolve(app, .textarea, .{});
+    const line = (atlas.TextStyle{ .px_height = style.font_size }).lineHeightPx();
+    inline for (.{ lines, lines ++ "\n", lines ++ "\n\n" }, 6..) |value, count| {
+        try state.edit(app, 4, value);
+        b = kit.DrawBuilder.init(buf, &theme.LIGHT, ga);
+        try draw(app, &state, vp, &b, &actions);
+        const field = actions.findById(4).?;
+        try std.testing.expect(field.focused);
+        const height = 2 * dp(style.padding) + line * @as(f32, @floatFromInt(count));
+        try std.testing.expectApproxEqAbs(height, field.rect[3], 0.001);
+        try std.testing.expectEqual(4, b.hitTest(field.rect[0] + 20, field.rect[1] + height - 4).?);
+    }
+    try state.edit(app, 4, "First line\nRésumé");
     b = kit.DrawBuilder.init(buf, &theme.LIGHT, ga);
     const end = try drawScrolled(app, &state, vp, &b, &actions, 1e6);
     try std.testing.expectEqual(end.max_offset, end.offset);

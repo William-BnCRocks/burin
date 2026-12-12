@@ -24,6 +24,22 @@ int main(void) {
         [root layoutIfNeeded];
         UITextView *editor = (UITextView *)[root viewWithTag:4];
         if (![editor isKindOfClass:UITextView.class]) return 1;
+        UILabel *error = [root valueForKey:@"error"];
+        Tap((UIButton *)[root viewWithTag:6]);
+        if (error.hidden || ![error.text isEqual:@"Complete all required fields."]) return 5;
+        editor.text = @"valid";
+        [editor.delegate textViewDidChange:editor];
+        if (error.hidden || ![error.text isEqual:@"Complete all required fields."]) return 6;
+
+        // 2048 two-byte characters fit exactly. One more ASCII byte must fail.
+        NSString *limit = [@"" stringByPaddingToLength:2048 withString:@"é" startingAtIndex:0];
+        editor.text = [limit stringByAppendingString:@"x"];
+        [editor.delegate textViewDidChange:editor];
+        if (error.hidden || ![error.text isEqual:@"Could not save this edit."]) return 7;
+        editor.text = limit;
+        [editor.delegate textViewDidChange:editor];
+        if (!error.hidden || error.text.length) return 8;
+
         editor.text = @"Blue & gold";
         [editor.delegate textViewDidChange:editor];
         Tap((UIButton *)[root viewWithTag:2]);

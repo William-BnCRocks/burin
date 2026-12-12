@@ -240,6 +240,26 @@ const Check = struct {
     }
 };
 
+/// Preserve route case for navigation, but never write two pages to the
+/// same file when deploying the static fallback on case-insensitive hosts.
+pub fn staticName(path: Text) Text {
+    return if (std.mem.eql(u8, path, "/")) "index.html" else if (path.len > 0) path[1..] else "";
+}
+
+pub fn validateStatic(app: App) !void {
+    try validate(app);
+    for (app.pages, 0..) |page, i| {
+        const output = staticName(page.path);
+        if (!std.mem.endsWith(u8, output, ".html") or std.ascii.startsWithIgnoreCase(output, "_burin/")) return error.ExpectedStaticHtmlPath;
+        for (app.pages[0..i]) |prior| {
+            const other = staticName(prior.path);
+            const n = @min(other.len, output.len);
+            if (!std.ascii.eqlIgnoreCase(other[0..n], output[0..n])) continue;
+            if (other.len == output.len or (if (other.len > n) other[n] else output[n]) == '/') return error.DuplicatePage;
+        }
+    }
+}
+
 pub fn validate(app: App) !void {
     try name(app.name);
     for (app.styles) |rule| try validStyle(rule.style);
@@ -397,4 +417,14 @@ test "optional client tokens compose with role rules and local styles" {
     const local_style = resolve(app, .submit, .{ .background = 0 });
     try t.expectEqual(@as(u16, 11), local_style.radius);
     try t.expectEqual(@as(u32, 0), local_style.background);
+}
+
+test "static generation rejects case aliases and file-directory collisions before writing" {
+    const cases = [_][2]Text{ .{ "/", "/INDEX.html" }, .{ "/News.html", "/news.html" }, .{ "/news.html/details.html", "/News.html" }, .{ "/news.html", "/news.html/details.html" } };
+    for (cases) |paths| {
+        const pages = [_]Page{ .{ .path = paths[0], .title = "A", .children = &.{} }, .{ .path = paths[1], .title = "B", .children = &.{} } };
+        const app: App = .{ .name = "Example", .pages = &pages };
+        try validate(app);
+        try std.testing.expectError(error.DuplicatePage, validateStatic(app));
+    }
 }

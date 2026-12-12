@@ -10,14 +10,13 @@ fn save(init: std.process.Init, root: []const u8, name: []const u8, data: []cons
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
-    try ui.validate(app);
+    try ui.validateStatic(app);
     for (app.pages, 0..) |page, i| {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         const state: ui.State = .{ .page = i };
         try ui.web.document(app, &state, &out.writer);
-        const name = if (page.path.len == 1) "index.html" else page.path[1..];
-        if (!std.mem.endsWith(u8, name, ".html") or std.mem.startsWith(u8, name, "_burin/")) return error.ExpectedStaticHtmlPath;
+        const name = ui.staticName(page.path);
         try save(init, args[1], name, out.written());
     }
     var css: std.Io.Writer.Allocating = .init(alloc);

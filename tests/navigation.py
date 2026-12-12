@@ -175,10 +175,10 @@ def exercise_edges(browser):
     with page.expect_request("**/messages"):
         submit.click()
     page.clock.fast_forward(16000)
-    pending.pop().abort()  # Release the intercepted request after the client abort.
     expect(page.get_by_role("alert")).to_contain_text("Could not confirm")
     expect(form).not_to_have_attribute("aria-busy", "true")
     expect(draft).to_have_value("keep this draft")
+    pending.pop().abort()  # Release the intercepted request after the client abort.
     page.unroute("**/messages")
 
     # A dropped POST must never produce a second submission.
@@ -194,6 +194,45 @@ def exercise_edges(browser):
     print("scroll restoration, offline GET and failed POST passed")
 
 
+def exercise_remounted_form(browser):
+    page = browser.new_page()
+    page.set_default_timeout(5000)
+    page.goto(origin + "/")
+    main = page.locator("main")
+    expect(main).to_have_attribute("data-burin-ready", "")
+    pending = []
+    page.route("**/messages", lambda route: pending.append(route))
+
+    # Recreate a page-owned form just as the renderer does after navigation.
+    markup = """<form method="post" action="/messages" data-burin-nav data-burin-form="0-1">
+        <button name="intent" value="draft">Save page</button></form>"""
+    main.evaluate("(el, html) => el.insertAdjacentHTML('beforeend', html)", markup)
+    submit = main.get_by_role("button", name="Save page")
+    with page.expect_request("**/messages"):
+        submit.click()
+    page.get_by_role("link", name="Sent", exact=True).click()
+    page.get_by_role("link", name="Inbox", exact=True).click()
+    main.evaluate("(el, html) => el.insertAdjacentHTML('beforeend', html)", markup)
+    submit.click()
+    expect(main.locator("form")).not_to_have_attribute("aria-busy", "true")
+
+    # Same endpoint, different form. The persistent compose dock stays usable.
+    with page.expect_request("**/messages"):
+        page.locator('aside [value="draft"]').click()
+    assert len(pending) == 2
+    pending[1].fulfill(status=503, body="Unavailable")
+    expect(page.locator("aside [role=alert]")).to_be_visible()
+    pending[0].fulfill(status=503, body="Unavailable")
+    expect(page.locator("main + [role=alert]")).to_be_visible()
+    with page.expect_request("**/messages"):
+        submit.click()
+    assert len(pending) == 3
+    pending[2].fulfill(status=503, body="Unavailable")
+    expect(main.locator("[role=alert]")).to_be_visible()
+    page.close()
+    print("Remounted page form lock and independent panel passed")
+
+
 def run():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("CHROME"))
@@ -201,6 +240,7 @@ def run():
             for mode in ("enabled", "disabled", "missing", "no-wasm"):
                 exercise(browser, mode, width)
         exercise_edges(browser)
+        exercise_remounted_form(browser)
         browser.close()
 
 

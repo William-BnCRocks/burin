@@ -100,13 +100,17 @@ static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
     }
 }
 
+static GtkJustification burin_gtk_justification(guint align) {
+    return align == 2 ? GTK_JUSTIFY_RIGHT :
+           align == 1 ? GTK_JUSTIFY_CENTER : GTK_JUSTIFY_LEFT;
+}
+
 static GtkWidget *burin_gtk_label(const char *text, guint align) {
     GtkWidget *label = gtk_label_new(text);
     gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
     gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_xalign(GTK_LABEL(label), align == 2 ? 1 : align == 1 ? 0.5 : 0);
-    gtk_label_set_justify(GTK_LABEL(label), align == 2 ? GTK_JUSTIFY_RIGHT :
-                          align == 1 ? GTK_JUSTIFY_CENTER : GTK_JUSTIFY_LEFT);
+    gtk_label_set_justify(GTK_LABEL(label), burin_gtk_justification(align));
     return label;
 }
 
@@ -116,6 +120,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     GtkWidget *editor = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(editor), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_justification(GTK_TEXT_VIEW(editor), burin_gtk_justification(e->align));
     gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(editor), FALSE);
     gtk_label_set_mnemonic_widget(GTK_LABEL(label), editor);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
