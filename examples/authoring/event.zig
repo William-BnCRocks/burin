@@ -42,7 +42,16 @@ pub fn input(event: Event, view: View) !repair.Input {
     };
 }
 
-pub const Choice = struct { layout: repair.Layout, geometry: repair.Result };
+pub const Choice = struct {
+    layout: repair.Layout,
+    geometry: repair.Result,
+    bar_height: u16,
+
+    pub fn previewHeight(self: Choice, view: View) u32 {
+        // The grid needs the full bar below at least one scrollable poster pixel.
+        return @as(u32, view.keyboard) + self.bar_height + 1;
+    }
+};
 
 pub fn choose(policy: Policy, i: repair.Input) ?Choice {
     const allowed: []const repair.Layout = switch (policy) {
@@ -58,7 +67,8 @@ pub fn choose(policy: Policy, i: repair.Input) ?Choice {
         // break between characters, never in the middle of a glyph.
         const cols = g.title[2] / 10;
         if (cols == 0 or @as(u32, cols) * (g.title[3] / i.line_height) < i.title_width / 10) continue;
-        return .{ .layout = layout, .geometry = g };
+        const bottom = @max(g.title[1] + g.title[3], g.action[1] + g.action[3]);
+        return .{ .layout = layout, .geometry = g, .bar_height = bottom + i.inset };
     }
     return null;
 }
@@ -89,13 +99,15 @@ fn escape(w: *Writer, s: []const u8) !void {
 // Keep the action in a fixed visible row. If height is constrained only the
 // poster scrolls. No JS or runtime search. Native details is a local preview.
 pub fn preview(w: *Writer, event: Event, view: View) !void {
-    const i = try input(event, view);
-    const fit = choose(event.policy, i) orelse return error.NoFit;
+    const fit = choose(event.policy, try input(event, view)) orelse return error.NoFit;
+    if (view.height < fit.previewHeight(view)) return error.NoRoomForPoster;
+    try renderPreview(w, event, view, fit);
+}
+
+pub fn renderPreview(w: *Writer, event: Event, view: View, fit: Choice) !void {
     const t = fit.geometry.title;
     const a = fit.geometry.action;
-    const bar = @max(t[1] + t[3], a[1] + a[3]) + i.inset;
     const available = view.height - view.keyboard;
-    if (available <= bar) return error.NoRoomForPoster;
     const colors: [2][]const u8 = switch (event.family) {
         .editorial => .{ "#fbf3df", "#201e19" },
         .instrument => .{ "#10151a", "#a5f5c8" },
@@ -104,7 +116,7 @@ pub fn preview(w: *Writer, event: Event, view: View) !void {
     try w.print(
         \\<section data-layout="{s}" style="width:{d}px;height:{d}px;display:grid;grid-template-rows:minmax(0,1fr) {d}px;background:{s};color:{s};overflow:hidden">
         \\<div style="overflow:auto" tabindex="0">
-    , .{ @tagName(fit.layout), view.width, available, bar, colors[0], colors[1] });
+    , .{ @tagName(fit.layout), view.width, available, fit.bar_height, colors[0], colors[1] });
     try family.poster(w, event.family, event.title, event.detail);
     try w.print(
         \\</div><div style="position:relative;font:15px/24px monospace">

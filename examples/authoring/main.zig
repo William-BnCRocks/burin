@@ -93,17 +93,32 @@ fn explore(w: *Writer) !void {
     }
 }
 
-fn requireFit(w: *Writer, e: event.Event, view: event.View) !void {
+fn requireFit(w: *Writer, e: event.Event, view: event.View) !event.Choice {
     const input = try event.input(e, view);
-    if (event.choose(e.policy, input) != null) return;
+    if (event.choose(e.policy, input)) |fit| return fit;
     const layout = std.meta.stringToEnum(repair.Layout, @tagName(e.policy)) orelse .stacked;
     if (repair.assess(input, layout).valid) return error.InsufficientTextCells;
     try repair.diagnose(w, input, layout);
     return error.NoFit;
 }
 
+fn requirePreview(w: *Writer, e: event.Event, view: event.View) !event.Choice {
+    const fit = try requireFit(w, e, view);
+    const required = fit.previewHeight(view);
+    if (view.height >= required) return fit;
+    try std.json.Stringify.value(.{
+        .@"error" = "NoRoomForPoster",
+        .layout = fit.layout,
+        .required_height = required,
+        .available_height = view.height,
+        .shortfall = required - view.height,
+    }, .{}, w);
+    try w.writeByte('\n');
+    return error.NoRoomForPoster;
+}
+
 fn pin(w: *Writer, e: event.Event) !void {
-    for (event.profiles) |view| try requireFit(w, e, view);
+    for (event.profiles) |view| _ = try requireFit(w, e, view);
     try event.verify(e);
     try w.print(
         \\const ui = @import("event.zig");
@@ -157,17 +172,18 @@ fn run(w: *Writer, args: []const []const u8, io: std.Io, alloc: std.mem.Allocato
         .layers => try layers.report(w),
         .pin => try pin(w, try spec(a[0], a[1])),
         .pick => try pin(w, try pick(a[0])),
+        // readFileAlloc rejects files that reach its limit. Both byte caps are inclusive.
         .accept => {
-            const data = try std.Io.Dir.cwd().readFileAlloc(io, a[0], alloc, .limited(4096));
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, a[0], alloc, .limited(4096 + 1));
             defer alloc.free(data);
             try pin(w, try submission.decode(data));
         },
         .preview => {
             const e = try spec(a[0], a[1]);
             const view: event.View = .{ .width = try number(a[2]), .height = try number(a[3]), .keyboard = try number(a[4]) };
-            try requireFit(w, e, view);
+            const fit = try requirePreview(w, e, view);
             try begin(w);
-            try event.preview(w, e, view);
+            try event.renderPreview(w, e, view, fit);
             try w.writeAll("</html>");
         },
         .sheet => try sheet(w),
@@ -194,7 +210,7 @@ fn run(w: *Writer, args: []const []const u8, io: std.Io, alloc: std.mem.Allocato
             );
         },
         .score => {
-            const data = try std.Io.Dir.cwd().readFileAlloc(io, a[0], alloc, .limited(262656));
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, a[0], alloc, .limited(262656 + 1));
             defer alloc.free(data);
             try bench.score(w, data);
         },
@@ -208,7 +224,7 @@ pub fn main(init: std.process.Init) !void {
     defer init.gpa.free(buf);
     var w = Writer.fixed(buf);
     run(&w, args[1..], init.io, init.gpa) catch |err| {
-        if (err == error.NoFit and w.buffered().len != 0) {
+        if ((err == error.NoFit or err == error.NoRoomForPoster) and w.buffered().len != 0) {
             try std.Io.File.stderr().writeStreamingAll(init.io, w.buffered());
             std.process.exit(1);
         }
@@ -249,4 +265,59 @@ test "contact sheet includes all choices, no script, and six measured bars" {
     try std.testing.expectError(error.NoFit, pin(&w, try spec("gallery", "inline_row")));
     try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "{"));
     try std.testing.expect(std.mem.find(u8, w.buffered(), "width_overflow") != null);
+}
+
+test "accept and score include the last permitted byte of a real file" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const literal =
+        \\.{.family=.gallery,.policy=.prefer_inline,.title="Signal Bloom",.detail="Room 02 / 21:00",.label="Two seats left",.action="Reserve seats"}
+    ;
+    const pair =
+        \\{"version":1,"pair":0,"arm":"baseline","tokens":5,"elapsed_ms":13,"repairs":1,"accepted":true}
+        \\{"version":1,"pair":0,"arm":"assisted","tokens":3,"elapsed_ms":7,"repairs":0,"accepted":true}
+    ;
+    for ([_][]const u8{ "accept", "score" }, [_]usize{ 4096, 262656 }, [_][]const u8{ literal, pair }) |cmd, max, prefix| {
+        const data = try alloc.alloc(u8, max + 1);
+        defer alloc.free(data);
+        @memcpy(data[0..prefix.len], prefix);
+        @memset(data[prefix.len..], '\n');
+        try tmp.dir.writeFile(io, .{ .sub_path = cmd, .data = data[0..max] });
+        const path = try tmp.dir.realPathFileAlloc(io, cmd, alloc);
+        defer alloc.free(path);
+        var buf: [2048]u8 = undefined;
+        var w = Writer.fixed(&buf);
+        try run(&w, &.{ cmd, path }, io, alloc);
+        try std.testing.expect(w.buffered().len > 0);
+        try tmp.dir.writeFile(io, .{ .sub_path = cmd, .data = data });
+        w = Writer.fixed(&buf);
+        try std.testing.expectError(error.StreamTooLong, run(&w, &.{ cmd, path }, io, alloc));
+        try std.testing.expectEqual(0, w.buffered().len);
+    }
+}
+
+test "preview diagnoses tight heights before HTML and accepts one poster pixel" {
+    var buf: [32768]u8 = undefined;
+    const Case = struct { policy: []const u8, width: []const u8, height: []const u8, keyboard: []const u8, diagnostic: ?[]const u8 };
+    for ([_]Case{
+        .{ .policy = "prefer_inline", .width = "320", .height = "396", .keyboard = "300", .diagnostic = "\"required_height\":413" },
+        .{ .policy = "prefer_inline", .width = "320", .height = "412", .keyboard = "300", .diagnostic = "\"shortfall\":1" },
+        .{ .policy = "prefer_inline", .width = "320", .height = "413", .keyboard = "300", .diagnostic = null },
+        .{ .policy = "inline_row", .width = "800", .height = "76", .keyboard = "0", .diagnostic = "\"required_height\":77" },
+        .{ .policy = "inline_row", .width = "800", .height = "77", .keyboard = "0", .diagnostic = null },
+    }) |case| {
+        var w = Writer.fixed(&buf);
+        const args: []const []const u8 = &.{ "preview", "gallery", case.policy, case.width, case.height, case.keyboard };
+        const result = run(&w, args, std.testing.io, std.testing.allocator);
+        if (case.diagnostic) |expected| {
+            try std.testing.expectError(error.NoRoomForPoster, result);
+            try std.testing.expect(std.mem.findScalar(u8, w.buffered(), '<') == null);
+            try std.testing.expect(std.mem.find(u8, w.buffered(), expected) != null);
+        } else {
+            try result;
+            try std.testing.expect(std.mem.endsWith(u8, w.buffered(), "</html>"));
+        }
+    }
 }
