@@ -1354,7 +1354,7 @@ fn addCAbiLibrary(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
-    return b.addLibrary(.{
+    const lib = b.addLibrary(.{
         .linkage = .static,
         .name = name,
         .root_module = b.createModule(.{
@@ -1364,6 +1364,11 @@ fn addCAbiLibrary(
             .pic = true,
         }),
     });
+    // The x86_64 Android NDK linker cannot supply Zig's stack probe for safe builds.
+    if (target.result.isBionicLibC() and target.result.cpu.arch == .x86_64) {
+        lib.bundle_compiler_rt = true;
+    }
+    return lib;
 }
 
 fn addPackageTestStep(
