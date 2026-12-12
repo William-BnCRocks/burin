@@ -131,6 +131,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-wasm";
         }
+        if (std.mem.eql(u8, name, "web_workloads.zig")) return "zig build web-workloads";
         if (std.mem.eql(u8, name, "bench.zig")) {
             return "zig build bench";
         }

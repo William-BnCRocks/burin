@@ -13,6 +13,8 @@ Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks
 - **Window Compositor & App Embedding (Etch)**: Manage multiple native surfaces with focus, z-order, and tiling — or embed external apps (like Electron or WebViews) via shared textures and surface-local input forwarding, with remote TCP and WebSocket streaming powered by [Sluice](https://github.com/William-BnCRocks/sluice).
 - **Fast Native & WebAssembly Targets**: Direct TrueType Bezier text rendering, 120Hz spring animations, a C/C++ API (`include/burin.h` + `libburin.a`), and a reusable `wasm_bridge` exporting compact 128-byte `Instance[]` command buffers for WebGL2/WebGPU (with straight-alpha RGBA fragment output blended into a premultiplied WebGL2 canvas on `BurinWebGL2Island`, or `{ premultipliedFragmentOutput: true }` for custom premultiplied `fragmentGlsl` shaders).
 
+Try the [three-tier web benchmarks](tests/web_workloads/README.md) to replay a market chart and a transit map across semantic HTML, live DOM updates and WebGL2.
+
 ## Screenshots
 
 ### Etch Compositor & Time-Travel Inspector
