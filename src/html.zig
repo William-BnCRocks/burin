@@ -9,6 +9,7 @@ pub const Option = struct {
 pub const Control = struct {
     name: []const u8,
     label: []const u8 = "",
+    /// An empty checkbox value omits the attribute so a checked box submits "on".
     value: []const u8 = "",
     required: bool = false,
     checked: bool = false,
@@ -65,13 +66,15 @@ pub const Field = union(enum) {
             },
             .textarea => {
                 try w.writeAll(">");
-                // HTML parsers discard the first newline after the start tag.
-                if (std.mem.startsWith(u8, c.value, "\n")) try w.writeAll("\n");
+                // HTML normalizes CR and CRLF to LF before dropping the first LF.
+                if (c.value.len != 0 and (c.value[0] == '\n' or c.value[0] == '\r'))
+                    try w.writeAll("\n");
                 try escape(w, c.value);
                 try w.writeAll("</textarea>");
             },
             else => {
-                if (self != .password) try attribute(w, "value", c.value);
+                if (self != .password and (self != .checkbox or c.value.len != 0))
+                    try attribute(w, "value", c.value);
                 if (self == .checkbox and c.checked) try w.writeAll(" checked");
                 try w.writeAll(">");
             },
@@ -214,4 +217,28 @@ test "validation precedes output" {
     form.submits = &.{.{ .name = "", .value = "save", .label = "Save" }};
     try std.testing.expectError(error.InvalidName, form.write(&w));
     try std.testing.expectEqual(0, w.buffered().len);
+}
+
+test "textarea protects leading LF, CR and CRLF only" {
+    inline for (.{ "\n", "\r", "\r\n", "", "a\n" }, .{ "\n", "\n", "\n", "", "" }) |prefix, padding| {
+        var buf: [128]u8 = undefined;
+        var w = Writer.fixed(&buf);
+        const field: Field = .{ .textarea = .{ .name = "t", .value = prefix ++ "body" } };
+        try field.write(&w);
+        try std.testing.expectEqualStrings("<label>t<textarea name=\"t\">" ++ padding ++ prefix ++ "body</textarea></label>", w.buffered());
+    }
+}
+
+test "checkbox uses native on unless given a nonempty value" {
+    var buf: [256]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    const fields = [_]Field{
+        .{ .checkbox = .{ .name = "a", .checked = true } },
+        .{ .checkbox = .{ .name = "b", .value = "" } },
+        .{ .checkbox = .{ .name = "c", .value = "x&y" } },
+    };
+    for (fields) |field| try field.write(&w);
+    try std.testing.expectEqualStrings(
+        \\<label>a<input type="checkbox" name="a" checked></label><label>b<input type="checkbox" name="b"></label><label>c<input type="checkbox" name="c" value="x&amp;y"></label>
+    , w.buffered());
 }
