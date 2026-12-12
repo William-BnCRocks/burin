@@ -54,6 +54,8 @@ jobs:
         run: zig build wasm
       - name: Check script-free HTML studies
         run: |
+          zig build check-native-forms -Dsluice=false -j2
+          zig test src/html.zig
           zig build site-studies -Dsluice=false -Doptimize=ReleaseFast
           zig test src/study_pages.zig
           zig test scripts/study_trace.zig
@@ -113,6 +115,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          # Restored build metadata can point to missing maker.exe and options.zig.
+          use-cache: false
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)

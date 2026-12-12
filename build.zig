@@ -484,6 +484,18 @@ pub fn build(b: *std.Build) void {
     );
     wasm_preview_step.dependOn(&install_wasm_preview.step);
 
+    const native_forms = b.addExecutable(.{
+        .name = "burin-native-forms",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/native_forms.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "burin", .module = mod }},
+        }),
+    });
+    b.step("native-forms", "Serve the native HTML POST demo on loopback").dependOn(&b.addRunArtifact(native_forms).step);
+    b.step("check-native-forms", "Compile the native HTML POST demo").dependOn(&native_forms.step);
+
     const html_preview_gen = b.addExecutable(.{
         .name = "burin-html-preview-gen",
         .root_module = b.createModule(.{
@@ -1168,6 +1180,7 @@ pub fn build(b: *std.Build) void {
         "src/wasm_etch_dom.zig",
         "src/wasm_island.zig",
         "src/wasm_showcase.zig",
+        "src/html.zig",
         "src/web_preview.zig",
         "src/wasm_preview_api.zig",
         "scripts/html_preview_gen.zig",

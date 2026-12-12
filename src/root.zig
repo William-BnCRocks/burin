@@ -65,6 +65,7 @@ pub const platform = @import("platform.zig");
 pub const shell = @import("shell.zig");
 pub const c_api = @import("c_api.zig");
 pub const kernel = @import("kernel.zig");
+pub const html = @import("html.zig");
 pub const etch = @import("etch.zig");
 pub const etch_dom_patch = @import("etch_dom_patch.zig");
 pub const etch_v2 = @import("etch_v2.zig");
@@ -155,6 +156,7 @@ test {
     _ = wasm_etch_dom;
     _ = wasm_island;
     _ = wasm_showcase;
+    _ = html;
     _ = web_preview;
     _ = mobile;
     _ = mobile_trace;
