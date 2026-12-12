@@ -115,6 +115,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+          # Restored build metadata can point to missing maker.exe and options.zig.
+          use-cache: false
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)
