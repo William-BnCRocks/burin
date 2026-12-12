@@ -100,7 +100,7 @@ def exercise_edges(browser):
 
     # Keep the response pending while Back changes the view under the compose dock.
     pending = []
-    page.route("**/messages", pending.append)
+    page.route("**/messages", lambda route: pending.append(route))
     draft = page.locator("textarea[name=body]")
     draft.fill("keep this draft")
     with page.expect_request("**/messages"):
