@@ -171,6 +171,85 @@ test "surface layers agree across paint, picking and semantic capture through fo
     try expectTopSwitch(comp, 101);
 }
 
+test "Etch shared-edge picks retain each frame's direct or captured bounds" {
+    const a11y = @import("a11y.zig");
+    const hit_test = @import("hit_test.zig");
+    const v2 = @import("etch_v2.zig");
+    const alloc = std.testing.allocator;
+    const kernel = try alloc.create(@import("kernel.zig").Kernel);
+    defer alloc.destroy(kernel);
+    kernel.initInPlace(80, 40);
+    const arena = &kernel.arena;
+    _ = try arena.upsertNode(1, 0, .{}, "");
+    var button: layout.NodeStyle = .{
+        .position = .absolute,
+        .width = 40,
+        .height = 40,
+        .role = .button,
+        .focusable = true,
+        .fill = .{ 0, 0, 0, 1 },
+        .pos_x = 40,
+    };
+    _ = try arena.upsertNode(2, 1, button, "right");
+    button.pos_x = 0;
+    _ = try arena.upsertNode(3, 1, button, "left");
+    _ = kernel.step(0);
+    const snap = try alloc.create(a11y.A11ySnapshot);
+    defer alloc.destroy(snap);
+    snap.capture(arena);
+    try std.testing.expectEqual(@as(?u32, 2), arena.hitTest(40, 10));
+    try std.testing.expectEqual(@as(?u32, 2), hit_test.hitTest(kernel.drawList(), 40, 10));
+    try std.testing.expectEqual(@as(u32, 2), hit_test.hitTestPoint(snap, 40, 10).?.node_id);
+
+    const surface = try alloc.create(v2.DualTrackSurface);
+    defer alloc.destroy(surface);
+    surface.initInPlace(1, .uiButton(), .media_frame);
+    for ([_]bool{ false, true }) |via_snapshot| {
+        if (via_snapshot) surface.captureFromSnapshot(snap) else surface.captureFromArena(arena);
+        const captured = surface.presentFrame(80, 40, 0, true);
+        const left = v2.SemanticNode.fromActionItem(surface.findLiveItem(3).?.*);
+        try std.testing.expect(!left.containsPoint(40, 10));
+        try std.testing.expect(!left.toActionItem().containsPoint(10, 40));
+
+        // Only the edge rule changes. A non-retained frame cannot borrow the previous picks.
+        const direct = v2.SemanticNode.init(3, "left", .uiButton(), true, left.rect);
+        try std.testing.expect(direct.containsPoint(40, 40));
+        surface.publishSemantic(&.{
+            v2.SemanticNode.init(2, "right", .uiButton(), true, .{ 40, 0, 40, 40 }),
+            direct,
+        });
+        const changed = surface.presentFrame(80, 40, 0, false);
+        try std.testing.expectEqual(captured.action_gen, changed.action_gen);
+        try std.testing.expectEqual(@as(u64, 0), changed.hit_test_snapshot_id);
+        const published = surface.presentFrame(80, 40, 0, true);
+        const inc = captured.surface_incarnation;
+        const old = surface.resolveSpatialAction(inc, captured.presentation_frame_id, 40, 10, .invoke);
+        const now = surface.resolveSpatialAction(inc, published.presentation_frame_id, 40, 10, .invoke);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, old.status);
+        try std.testing.expectEqual(@as(u32, 2), old.resolved_node_id);
+        try std.testing.expectEqual(v2.ActionStatus.accepted, now.status);
+        try std.testing.expectEqual(@as(u32, 3), now.resolved_node_id);
+        try std.testing.expectEqual(v2.ActionStatus.target_not_found, surface.resolveSpatialAction(inc, captured.presentation_frame_id, 10, 40, .invoke).status);
+        try std.testing.expectEqual(v2.ActionStatus.expired_frame, surface.resolveSpatialAction(inc, changed.presentation_frame_id, 40, 10, .invoke).status);
+    }
+
+    // A smaller viewport cuts through the buttons while their presented bounds stay fixed.
+    kernel.viewport_w = 70;
+    kernel.viewport_h = 30;
+    kernel.layout_dirty = true;
+    _ = kernel.step(0);
+    snap.capture(arena);
+    surface.captureFromSnapshot(snap);
+    const resized = surface.presentFrame(70, 30, 0, true);
+    for ([_][2]f32{ .{ 70, 10 }, .{ 10, 30 } }) |pt| {
+        try std.testing.expect(arena.hitTest(pt[0], pt[1]) == null);
+        try std.testing.expect(hit_test.hitTest(kernel.drawList(), pt[0], pt[1]) == null);
+        try std.testing.expect(hit_test.hitTestPoint(snap, pt[0], pt[1]) == null);
+        const hit = surface.resolveSpatialAction(resized.surface_incarnation, resized.presentation_frame_id, pt[0], pt[1], .invoke);
+        try std.testing.expectEqual(v2.ActionStatus.target_not_found, hit.status);
+    }
+}
+
 test "nested presented clips constrain paint, snapshot hits and retained actions without hiding focus" {
     const a11y = @import("a11y.zig");
     const hit_test = @import("hit_test.zig");

@@ -232,7 +232,7 @@ pub const Kernel = struct {
 
             if (has_visual and self.instance_count < MAX_INSTANCES) {
                 const r = node.style.radius;
-                const clip = if (node.has_clip) self.arena.presentedClipRect(idx) else null;
+                const clip = self.arena.presentedClipRect(idx);
                 var inst: instance.Instance = .{
                     .rect = rect,
                     .radii = .{ r, r, r, r },
@@ -245,7 +245,7 @@ pub const Kernel = struct {
                     .shadow_offset_x = 0.0,
                     .shadow_offset_y = node.style.shadow_offset_y,
                     .kind = @backingInt(instance.Kind.rect),
-                    .flags = if (clip != null) instance.Instance.FLAG_CLIP_ENABLED else 0,
+                    .flags = layout.FLAG_LAYOUT_HIT | (if (clip != null) instance.Instance.FLAG_CLIP_ENABLED else 0),
                     .node_id = node.id,
                     .z_order = @intCast(z),
                 };

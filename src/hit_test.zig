@@ -50,19 +50,28 @@ pub fn hitTestInstances(instances: []const instance.Instance, x: f32, y: f32) ?I
         const inst = &instances[i];
         const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
         if (k != .rect and k != .backdrop_blur and k != .glyph and k != .glow and k != .image) continue;
-        if (inst.clipEnabled() and !layout.containsPoint(inst.clip_rect, x, y)) continue;
-        if (layout.containsPoint(inst.rect, x, y)) {
-            if (inst.node_id != 0) {
-                return .{
-                    .node_id = inst.node_id,
-                    .instance_index = @intCast(i),
-                    .kind = k,
-                    .rect = inst.rect,
-                };
+        const edges: layout.HitEdges = if (inst.flags & layout.FLAG_LAYOUT_HIT != 0) .half_open else .inclusive;
+        if (!edges.contains(inst.rect, x, y)) continue;
+        if (inst.clipEnabled()) {
+            if (!layout.containsPoint(inst.clip_rect, x, y)) continue;
+            if (edges == .half_open) {
+                // Match the rounded visible bounds retained by accessibility and Etch.
+                if (!layout.containsPoint(layout.intersectRect(inst.rect, inst.clip_rect), x, y)) continue;
+            } else {
+                // Touching only the near edge of a clip leaves no visible area.
+                if (inst.rect[0] + inst.rect[2] <= inst.clip_rect[0] or inst.rect[1] + inst.rect[3] <= inst.clip_rect[1]) continue;
             }
-            if ((k == .rect or k == .backdrop_blur) and std.math.isFinite(inst.fill_rgba[3]) and inst.fill_rgba[3] >= 0.99) {
-                return null;
-            }
+        }
+        if (inst.node_id != 0) {
+            return .{
+                .node_id = inst.node_id,
+                .instance_index = @intCast(i),
+                .kind = k,
+                .rect = inst.rect,
+            };
+        }
+        if ((k == .rect or k == .backdrop_blur) and std.math.isFinite(inst.fill_rgba[3]) and inst.fill_rgba[3] >= 0.99) {
+            return null;
         }
     }
     return null;
@@ -174,6 +183,32 @@ test "hit test picks topmost node, respects Instance clip and opaque modal occlu
     try std.testing.expectEqual(@as(?u32, 202), hitTestWidgetId(&insts, 130, 30));
     // Clipped right half of 202 falls through to opaque modal (node_id=0), blocking click-through to 101.
     try std.testing.expectEqual(@as(?u32, null), hitTestWidgetId(&insts, 170, 30));
+}
+
+test "independent shared-edge hits follow painter order inside a half-open scissor" {
+    const first: instance.Instance = .{ .node_id = 1, .rect = .{ 0, 0, 20, 20 } };
+    for ([_][2]f32{ .{ 20, 0 }, .{ 0, 20 } }) |offset| {
+        const second: instance.Instance = .{ .node_id = 2, .rect = .{ offset[0], offset[1], 20, 20 } };
+        const x = 10 + offset[0] / 2;
+        const y = 10 + offset[1] / 2;
+        var pair = [_]instance.Instance{ first, second };
+        for ([_]bool{ false, true }) |clipped| {
+            for (&pair) |*inst| {
+                inst.flags = if (clipped) instance.Instance.FLAG_CLIP_ENABLED else 0;
+                inst.clip_rect = .{ 0, 0, 30, 30 };
+            }
+            try std.testing.expectEqual(@as(?u32, 2), hitTest(&pair, x, y));
+            try std.testing.expectEqual(@as(?u32, 1), hitTest(&.{ pair[1], pair[0] }, x, y));
+            const far_hit: ?u32 = if (clipped) null else 2;
+            try std.testing.expectEqual(far_hit, hitTest(&pair, 10 + offset[0], 10 + offset[1]));
+        }
+
+        // Abutting the clip from outside leaves an empty intersection.
+        var touching = first;
+        touching.flags = instance.Instance.FLAG_CLIP_ENABLED;
+        touching.clip_rect = second.rect;
+        try std.testing.expectEqual(@as(?u32, null), hitTest(&.{touching}, x, y));
+    }
 }
 
 test "hitTest handles empty slices, non-finite inputs, degenerate rects, and translucent overlays" {

@@ -302,6 +302,7 @@ pub const SemanticNode = struct {
     enabled: bool = true,
     focused: bool = false,
     checked: bool = false,
+    hit_edges: layout.HitEdges = .inclusive,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     label_len: u8 = 0,
     label: [MAX_NODE_LABEL]u8 = @splat(0),
@@ -334,6 +335,7 @@ pub const SemanticNode = struct {
         item.node_incarnation = self.node_incarnation;
         item.focused = self.focused;
         item.checked = self.checked;
+        item.hit_edges = self.hit_edges;
         return item;
     }
 
@@ -345,6 +347,7 @@ pub const SemanticNode = struct {
             .enabled = item.enabled,
             .focused = item.focused,
             .checked = item.checked,
+            .hit_edges = item.hit_edges,
             .rect = item.rect,
             .label_len = item.label_len,
             .label = item.label,
@@ -352,7 +355,7 @@ pub const SemanticNode = struct {
     }
 
     pub fn containsPoint(self: *const SemanticNode, x: f32, y: f32) bool {
-        return layout.containsPoint(self.rect, x, y);
+        return self.hit_edges.contains(self.rect, x, y);
     }
 };
 
@@ -392,6 +395,7 @@ pub const HitTestSnapshot = struct {
                 a.node_incarnation != b.node_incarnation or
                 a.enabled != b.enabled or
                 a.capabilities_mask != b.capabilities_mask or
+                a.hit_edges != b.hit_edges or
                 a.rect[0] != b.rect[0] or
                 a.rect[1] != b.rect[1] or
                 a.rect[2] != b.rect[2] or
@@ -671,7 +675,7 @@ pub const DualTrackSurface = struct {
     /// When `retain_hit_test_snapshot` is `false`, extends the active retained snapshot for this
     /// surface incarnation to cover the new `presentation_frame_id` only if that snapshot is still
     /// valid in the ring and its ordered hit-test state (`matchesLiveSurface`: action IDs, node
-    /// incarnations, and rects) still matches `self.action_surface`; otherwise (when no snapshot
+    /// incarnations, rects, and edge rules) still matches `self.action_surface`; otherwise (when no snapshot
     /// has been retained yet, or after scrolling/layout/node changes), sets `hit_test_snapshot_id = 0`
     /// so spatial clicks referencing the non-retained `presentation_frame_id` return `.expired_frame`.
     pub fn presentFrame(

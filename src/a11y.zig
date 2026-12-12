@@ -87,6 +87,7 @@ pub const A11ySnapshot = struct {
                 arena.nodes[n.parent_idx].id
             else
                 0;
+            const rect = n.presentedRect();
             var sn: A11ySnapshotNode = .{
                 .id = n.id,
                 .parent_id = parent_id,
@@ -95,8 +96,8 @@ pub const A11ySnapshot = struct {
                 .focusable = n.style.focusable,
                 .checked = n.style.checked,
                 .toggled = n.style.toggled or n.style.checked,
-                .rect = n.presentedRect(),
-                .hit_rect = if (n.has_clip) arena.presentedHitRect(idx) else null,
+                .rect = rect,
+                .hit_rect = if (arena.presentedClipRect(idx)) |clip| layout.intersectRect(rect, clip) else null,
                 .label_len = @intCast(@min(@as(usize, n.label_len), 64)),
             };
             const copy_len: usize = sn.label_len;
@@ -631,6 +632,8 @@ pub const ActionItem = struct {
     focused: bool = false,
     checked: bool = false,
     capabilities_mask: u16 = DEFAULT_UI_BUTTON_CAPS,
+    /// Direct canvas actions share edges. Captured controls use layout bounds.
+    hit_edges: layout.HitEdges = .inclusive,
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     label: [64]u8 = @splat(0),
     label_len: u8 = 0,
@@ -696,7 +699,7 @@ pub const ActionItem = struct {
     }
 
     pub fn containsPoint(self: *const ActionItem, x: f32, y: f32) bool {
-        return layout.containsPoint(self.rect, x, y);
+        return self.hit_edges.contains(self.rect, x, y);
     }
 };
 
@@ -1188,6 +1191,7 @@ pub const ActionSurface = struct {
                             sn.focusable,
                             sn.hitRect(),
                         );
+                        item.hit_edges = .half_open;
                         item.checked = sn.checked;
                         item.node_incarnation = sn.node_incarnation;
                         temp[n_items] = item;
@@ -1226,6 +1230,7 @@ pub const ActionSurface = struct {
                             n.style.focusable,
                             arena.presentedHitRect(idx),
                         );
+                        item.hit_edges = .half_open;
                         item.checked = n.style.checked;
                         item.node_incarnation = n.incarnation;
                         temp[n_items] = item;

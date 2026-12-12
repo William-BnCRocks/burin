@@ -851,34 +851,32 @@ pub const LayoutArena = struct {
         }
     }
 
-    /// Computes the effective inherited clip rectangle for node `idx` from its ancestors' current presented bounds.
+    /// The viewport limits presented ancestor clips even while a resize is animating.
     pub fn presentedClipRect(self: *const LayoutArena, idx: u32) ?[4]f32 {
         assert(idx < MAX_NODES);
-        var has_clip = false;
-        var clip: [4]f32 = .{ 0, 0, 0, 0 };
-        var cur = self.nodes[idx].parent_idx;
+        const node = &self.nodes[idx];
+        if (!node.has_clip) {
+            // With no clipping ancestor, clip_rect still holds the layout viewport.
+            const viewport = node.clip_rect;
+            const r = node.presentedRect();
+            if (r[0] >= 0 and r[1] >= 0 and r[0] + r[2] <= viewport[2] and r[1] + r[3] <= viewport[3]) return null;
+            return viewport;
+        }
+        var clip = self.nodes[self.root_idx].clip_rect;
+        var cur = node.parent_idx;
         var guard: u32 = 0;
         while (cur != INVALID_INDEX and guard < MAX_NODES) : (guard += 1) {
             const p = &self.nodes[cur];
-            if (p.style.clip_children) {
-                const pr = p.presentedRect();
-                if (has_clip) {
-                    clip = intersectRect(clip, pr);
-                } else {
-                    clip = pr;
-                    has_clip = true;
-                }
-            }
+            if (p.style.clip_children) clip = intersectRect(clip, p.presentedRect());
             cur = p.parent_idx;
         }
-        return if (has_clip) clip else null;
+        return clip;
     }
 
     /// Visible pointer bounds. Empty intersections retain the node's semantic identity.
     pub fn presentedHitRect(self: *const LayoutArena, idx: u32) [4]f32 {
         assert(idx < MAX_NODES and self.nodes[idx].alive);
         const rect = self.nodes[idx].presentedRect();
-        if (!self.nodes[idx].has_clip) return rect;
         const clip = self.presentedClipRect(idx) orelse return rect;
         return intersectRect(rect, clip);
     }
@@ -898,12 +896,32 @@ pub const LayoutArena = struct {
     }
 };
 
-/// Half-open bounds so adjacent controls never share an edge.
+/// Kernel draws carry the layout hit rule independently of the paint scissor.
+pub const FLAG_LAYOUT_HIT: u32 = 1 << 4;
+comptime {
+    const I = instance.Instance;
+    assert(FLAG_LAYOUT_HIT & (I.FLAG_CLIP_ENABLED | I.FLAG_GRADIENT | I.FLAG_SPECULAR_RIM | I.FLAG_ADDITIVE | I.FLAG_GLYPH_CP_MASK) == 0);
+}
+
+pub const HitEdges = enum {
+    inclusive,
+    half_open,
+
+    pub fn contains(edges: HitEdges, rect: [4]f32, x: f32, y: f32) bool {
+        const right = rect[0] + rect[2];
+        const bottom = rect[1] + rect[3];
+        if (!std.math.isFinite(right) or !std.math.isFinite(bottom)) return false;
+        if (right <= rect[0] or bottom <= rect[1] or x < rect[0] or y < rect[1]) return false;
+        return switch (edges) {
+            .inclusive => x <= right and y <= bottom,
+            .half_open => x < right and y < bottom,
+        };
+    }
+};
+
+/// Layout controls and scissors exclude the right and bottom edges.
 pub fn containsPoint(rect: [4]f32, x: f32, y: f32) bool {
-    const right = rect[0] + rect[2];
-    const bottom = rect[1] + rect[3];
-    return std.math.isFinite(right) and std.math.isFinite(bottom) and
-        x >= rect[0] and x < right and y >= rect[1] and y < bottom;
+    return HitEdges.half_open.contains(rect, x, y);
 }
 
 fn clampLayoutCoord(v: f32) f32 {
@@ -934,16 +952,21 @@ fn mulLayoutDim(a: f32, b: f32) f32 {
     return @floatCast(std.math.clamp(prod, 0.0, @as(f64, MAX_LAYOUT_COORD)));
 }
 
-fn intersectRect(a: [4]f32, b: [4]f32) [4]f32 {
-    const x0: f64 = @max(@as(f64, a[0]), @as(f64, b[0]));
-    const y0: f64 = @max(@as(f64, a[1]), @as(f64, b[1]));
+fn clippedExtent(start: f32, end: f64) f32 {
+    const span = end - start;
+    if (!std.math.isFinite(span) or span <= 0) return 0;
+    const extent: f32 = @floatCast(@min(span, MAX_LAYOUT_COORD));
+    // Rounding the span and then adding the origin can cross the original far edge.
+    if (start + extent > @as(f32, @floatCast(end))) return std.math.nextAfter(f32, extent, 0);
+    return extent;
+}
+
+pub fn intersectRect(a: [4]f32, b: [4]f32) [4]f32 {
+    const x0 = @max(a[0], b[0]);
+    const y0 = @max(a[1], b[1]);
     const x1: f64 = @min(@as(f64, a[0]) + @as(f64, a[2]), @as(f64, b[0]) + @as(f64, b[2]));
     const y1: f64 = @min(@as(f64, a[1]) + @as(f64, a[3]), @as(f64, b[1]) + @as(f64, b[3]));
-    const w_f64: f64 = if (std.math.isFinite(x1 - x0)) @max(0.0, x1 - x0) else 0.0;
-    const h_f64: f64 = if (std.math.isFinite(y1 - y0)) @max(0.0, y1 - y0) else 0.0;
-    const w: f32 = @floatCast(@min(w_f64, @as(f64, MAX_LAYOUT_COORD)));
-    const h: f32 = @floatCast(@min(h_f64, @as(f64, MAX_LAYOUT_COORD)));
-    return .{ @floatCast(x0), @floatCast(y0), w, h };
+    return .{ x0, y0, clippedExtent(x0, x1), clippedExtent(y0, y1) };
 }
 
 test "iterative column and absolute layout positions children accurately" {
@@ -1018,6 +1041,13 @@ test "visual order moves whole subtrees without changing logical layout or sibli
     arena.orderSubtrees(&.{ 4, 2 });
     arena.computeLayout(120, 40);
     try std.testing.expectEqualSlices(u32, &logical, arena.visualOrder());
+}
+
+test "fractional intersections never round past the clip edge" {
+    const visible = intersectRect(.{ 8.4, 8.4, 60, 60 }, .{ 0, 0, 40.7, 40.7 });
+    try std.testing.expect(containsPoint(visible, 40.69, 40.69));
+    try std.testing.expect(!containsPoint(visible, 40.7, 10));
+    try std.testing.expect(!containsPoint(visible, 10, 40.7));
 }
 
 test "presented hit rectangles intersect nested moving clips and exclude far edges" {
