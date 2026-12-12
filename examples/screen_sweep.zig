@@ -13,7 +13,7 @@ const profiles = [_]burin.ViewportMetrics{
     profile(1, 0), profile(1, 300), profile(2, 0), profile(2, 300),
 };
 const labels = [_]bool{ false, true };
-const case_count = (last - first + 1) * profiles.len * labels.len;
+pub const case_count = (last - first + 1) * profiles.len * labels.len;
 
 pub const Boundary = struct {
     last_stacked: composer.Inputs,
@@ -227,7 +227,7 @@ const Transition = struct {
 };
 
 /// Returns one transition per profile and label, short label first.
-pub fn run(allocator: std.mem.Allocator) ![8]Boundary {
+pub fn run(allocator: std.mem.Allocator, failed: *?usize) ![8]Boundary {
     const storage = try allocator.create(struct {
         states: [2]State,
         pinned: State,
@@ -246,7 +246,10 @@ pub fn run(allocator: std.mem.Allocator) ![8]Boundary {
         var index: usize = 0;
         while (try sweep.next()) |case| {
             for (labels, 0..) |long_label, label_index| {
-                errdefer std.debug.print("screen sweep --case {d}\n", .{index});
+                errdefer {
+                    failed.* = index;
+                    std.debug.print("screen sweep --case {d}\n", .{index});
+                }
                 const input: composer.Inputs = .{ .viewport = case.viewport, .long_label = long_label };
                 const frame = checkCase(input, state, pinned) catch |err| return failure(input, err);
                 if (index >= case_count) return failure(input, error.TooManyCases);
@@ -276,20 +279,35 @@ pub fn run(allocator: std.mem.Allocator) ![8]Boundary {
     return boundaries;
 }
 
-test "screen sweep returns adjacent layouts in profile and label order" {
-    const boundaries = try run(std.testing.allocator);
-    for (boundaries, 0..) |pair, i| {
-        var expected: composer.Inputs = .{
-            .viewport = profiles[i / labels.len],
-            .long_label = labels[i % labels.len],
-        };
-        expected.viewport.width_dp = pair.last_stacked.viewport.width_dp;
-        try std.testing.expectEqualDeep(expected, pair.last_stacked);
-        expected.viewport.width_dp += 1;
-        try std.testing.expectEqualDeep(expected, pair.first_inline);
+const width_count = last - first + 1;
+
+pub fn inputFor(index: usize) !composer.Inputs {
+    if (index >= case_count) return error.InvalidCase;
+    var vp = profiles[index / (width_count * labels.len)];
+    vp.width_dp = @floatFromInt(first + index / labels.len % width_count);
+    return .{ .viewport = vp, .long_label = labels[index % labels.len] };
+}
+
+pub fn indexFor(pair: usize, input: composer.Inputs) !usize {
+    const w: usize = @intFromFloat(input.viewport.width_dp);
+    const index = (pair / labels.len * width_count + w - first) * labels.len + pair % labels.len;
+    if (!std.meta.eql(input, try inputFor(index))) return error.InvalidReplay;
+    return index;
+}
+
+test "one-case replay round trips all profiles in sweep order" {
+    var it = try burin.ui_explorer.WidthSweep.init(first, last, &profiles);
+    var index: usize = 0;
+    while (try it.next()) |case| {
+        for (labels, 0..) |long, i| {
+            const input = composer.Inputs{ .viewport = case.viewport, .long_label = long };
+            try std.testing.expectEqual(index, try indexFor(case.profile_index * labels.len + i, input));
+            index += 1;
+        }
     }
-    try checkOne(boundaries[0].last_stacked, std.testing.allocator);
-    try checkOne(boundaries[boundaries.len - 1].first_inline, std.testing.allocator);
+    try std.testing.expectEqual(case_count, index);
+    try checkOne(try inputFor(0), std.testing.allocator);
+    try checkOne(try inputFor(case_count - 1), std.testing.allocator);
 }
 
 test "a layout change must occur exactly once between adjacent widths" {

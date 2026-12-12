@@ -16,7 +16,7 @@ pub fn render(input: composer.Inputs, scratch: *composer.Scratch, live: *Surface
     };
 }
 
-pub const width_cases = 621 * 4 * 2;
+pub const width_cases = sweep.case_count;
 const widths = [_]u16{ 320, 360, 393, 480, 600, 840 };
 const heights = [_]u16{ 568, 640, 760, 900 };
 const text = [_]f32{ 1, 1.5, 2 };
@@ -33,16 +33,7 @@ fn take(index: *usize, values: anytype) @TypeOf(values[0]) {
 
 pub fn inputFor(index: usize) !composer.Inputs {
     if (index >= width_cases + extra_cases) return error.InvalidCase;
-    if (index < width_cases) {
-        const profile = index / (621 * 2);
-        return .{ .long_label = index % 2 == 1, .viewport = .{
-            .width_dp = @floatFromInt(280 + (index / 2) % 621),
-            .height_dp = 760,
-            .font_scale = if (profile >= 2) 2 else 1,
-            .keyboard_inset = if (profile % 2 == 1) 300 else 0,
-            .safe_area = .{ .top = 24, .bottom = 16 },
-        } };
-    }
+    if (index < width_cases) return sweep.inputFor(index);
     var ordinal = index - width_cases;
     const label = take(&ordinal, labels);
     const keyboard = take(&ordinal, keys);
@@ -60,7 +51,7 @@ pub fn inputFor(index: usize) !composer.Inputs {
     } };
 }
 
-pub fn checkExtra(alloc: std.mem.Allocator, only: ?usize) !void {
+pub fn checkExtra(alloc: std.mem.Allocator, only: ?usize, failed: *?usize) !void {
     const scratch = try alloc.create(composer.Scratch);
     defer alloc.destroy(scratch);
     var surface = Surface.init(1);
@@ -70,6 +61,7 @@ pub fn checkExtra(alloc: std.mem.Allocator, only: ?usize) !void {
     for (start..end) |i| {
         const input = try inputFor(i);
         const vp = input.viewport;
+        errdefer failed.* = i;
         errdefer std.debug.print("replay --case {d} ({d}x{d}, text {d}, scale {d}, keyboard {d}, {s})\n", .{
             i, vp.width_dp, vp.height_dp, vp.font_scale, vp.scale_factor, vp.keyboard_inset, input.send_label.?,
         });
@@ -83,9 +75,9 @@ pub fn checkExtra(alloc: std.mem.Allocator, only: ?usize) !void {
     if (only == null) std.debug.print("[screens] {d} additional cases, {d} compact recoveries\n", .{ extra_cases, recoveries });
 }
 
-pub fn run(alloc: std.mem.Allocator) ![8]sweep.Boundary {
-    const boundaries = try sweep.run(alloc);
-    try checkExtra(alloc, null);
+pub fn run(alloc: std.mem.Allocator, failed: *?usize) ![8]sweep.Boundary {
+    const boundaries = try sweep.run(alloc, failed);
+    try checkExtra(alloc, null, failed);
     try fixed.sweepWidths();
     std.debug.print("[screens] fixed toolbar, 1242 viewports\n", .{});
     return boundaries;

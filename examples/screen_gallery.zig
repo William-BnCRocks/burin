@@ -35,6 +35,13 @@ fn write(self: *Gallery, file: []const u8, bytes: []const u8) !void {
     try self.dir.?.writeFile(self.io, .{ .sub_path = file, .data = bytes, .flags = .{ .exclusive = true } });
 }
 
+pub fn report(self: *Gallery, index: usize, cause: anyerror) !void {
+    var buf: [256]u8 = undefined;
+    const message = try std.fmt.bufPrint(&buf, "{s}\nzig build test-screens -- --case {d} --out NEW_DIR\n", .{ @errorName(cause), index });
+    try self.write("failure.txt", message);
+    try self.html.print("<article class=failed><h2>{s}</h2><code>--case {d}</code></article>", .{ @errorName(cause), index });
+}
+
 fn image(self: *Gallery, file: []const u8, fb: *const cpu.Framebuffer, rgba: bool) !void {
     const size = if (rgba) cpu.pngBufferSize(fb.width, fb.height) else try cpu.pngRgb24BufferSize(fb.width, fb.height);
     const buf = try self.alloc.alloc(u8, size);

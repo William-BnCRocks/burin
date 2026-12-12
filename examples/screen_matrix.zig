@@ -130,6 +130,7 @@ pub fn main(init: std.process.Init) !void {
     const studio = try alloc.create(Studio);
     defer alloc.destroy(studio);
     studio.gallery = &gallery;
+    var failed: ?usize = null;
 
     if (options.custom) |custom| {
         var buf: [80]u8 = undefined;
@@ -138,20 +139,24 @@ pub fn main(init: std.process.Init) !void {
         try studio.inspect(custom, command, false);
     } else if (options.index) |i| {
         const input = try cases.inputFor(i);
-        if (i < cases.width_cases) try sweep.checkOne(input, alloc) else try cases.checkExtra(alloc, i);
+        const check = if (i < cases.width_cases) sweep.checkOne(input, alloc) else cases.checkExtra(alloc, i, &failed);
+        check catch |err| {
+            studio.reportCase(i, err);
+            return err;
+        };
         try studio.inspectCase(input, i);
     } else if (options.profile) |i| {
         try studio.inspectProfile(i);
     } else {
-        const boundaries = try cases.run(alloc);
+        const boundaries = cases.run(alloc, &failed) catch |err| {
+            if (failed) |i| studio.reportCase(i, err);
+            return err;
+        };
         std.debug.print("[screens] checks and replay {d} ms\n", .{elapsed(started, io)});
         for (0..profiles.len) |i| try studio.inspectProfile(i);
         for (boundaries, 0..) |pair, i| {
             for ([_]composer.Inputs{ pair.last_stacked, pair.first_inline }) |input| {
-                const w: usize = @intFromFloat(input.viewport.width_dp);
-                const index = (i / 2 * 621 + w - 280) * 2 + i % 2;
-                if (!std.meta.eql(input, try cases.inputFor(index))) return error.InvalidReplay;
-                try studio.inspectCase(input, index);
+                try studio.inspectCase(input, try sweep.indexFor(i, input));
             }
         }
     }
@@ -170,6 +175,18 @@ const Studio = struct {
     atlas: burin.atlas.GlyphAtlas,
     scratch: composer.Scratch,
     surface: Surface,
+
+    fn reportCase(self: *Studio, index: usize, cause: anyerror) void {
+        if (self.gallery.path == null) return;
+        const input = cases.inputFor(index) catch return;
+        self.gallery.report(index, cause) catch |err| {
+            std.debug.print("could not write case report: {s}\n", .{@errorName(err)});
+            return;
+        };
+        // Some invalid layouts cannot paint. Preserve the original error and replay command.
+        self.inspectCase(input, index) catch return;
+        self.gallery.finish() catch return;
+    }
 
     fn inspectProfile(self: *Studio, i: usize) !void {
         var buf: [32]u8 = undefined;
