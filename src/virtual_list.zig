@@ -115,6 +115,15 @@ pub const VirtualSelection = struct {
         return .{ lo_b, hi_b };
     }
 
+    // A row refresh can leave either endpoint inside a code point. Trim inward for both copy and highlight.
+    fn itemSelectedUtf8Range(self: *const VirtualSelection, item_index: u32, text: []const u8) ?[2]u32 {
+        const range = self.itemSelectedByteRange(item_index, @intCast(text.len)) orelse return null;
+        const hi: u32 = @intCast(utf8SafePrefixLen(text, range[1]));
+        var lo = @min(range[0], hi);
+        while (lo < hi and (text[lo] & 0xC0) == 0x80) lo += 1;
+        return .{ lo, hi };
+    }
+
     /// Copies the selected UTF-8 text across one or more virtualized rows (`item_texts`)
     /// into `out_buf` separated by `\n`, without splitting multi-byte UTF-8 codepoints.
     pub fn extractSelectedUtf8(
@@ -131,7 +140,7 @@ pub const VirtualSelection = struct {
         var idx: usize = first_idx;
         while (idx <= last_idx) : (idx += 1) {
             const row_text = item_texts[idx];
-            const range = self.itemSelectedByteRange(@intCast(idx), @intCast(row_text.len)) orelse continue;
+            const range = self.itemSelectedUtf8Range(@intCast(idx), row_text) orelse continue;
             if (idx > first_idx) {
                 if (written + 1 > out_buf.len) break;
                 out_buf[written] = '\n';
@@ -698,7 +707,7 @@ pub const VirtualScrollContainer = struct {
 
             // 1. Emit selection highlight rect if this row is selected, measuring both endpoints
             // with the row's styled span boundaries/weights and taking sw = x1 - x0.
-            if (self.selection.itemSelectedByteRange(idx, @intCast(row_text.len))) |sel| {
+            if (self.selection.itemSelectedUtf8Range(idx, row_text)) |sel| {
                 if (sel[1] > sel[0]) {
                     const x0 = self.measureRowByteOffsetX(ga, row_text, row_spans, sel[0]);
                     const x1 = self.measureRowByteOffsetX(ga, row_text, row_spans, sel[1]);
@@ -769,6 +778,49 @@ test "virtual height index handles 65536 variable-height rows in O(log N)" {
     const range = vhi.visibleRange(32.0 * 1000.0 + 100.0, 320.0, 2);
     try std.testing.expectEqual(@as(u32, 998), range.first_index);
     try std.testing.expectEqual(@as(u32, 1013), range.last_index);
+}
+
+test "virtual selection excludes a partial code point after a row refresh" {
+    var selection: VirtualSelection = .{};
+    selection.begin(0, 0);
+    selection.update(0, 1);
+
+    var buf: [16]u8 = undefined;
+    const before = selection.extractSelectedUtf8(&.{"eclair"}, &buf);
+    try std.testing.expectEqualStrings("e", buf[0..before]);
+
+    const after = selection.extractSelectedUtf8(&.{"éclair"}, &buf);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(buf[0..after]));
+    try std.testing.expectEqual(@as(usize, 0), after);
+
+    selection.begin(0, 1);
+    selection.update(0, 2);
+    try std.testing.expectEqual(@as(usize, 0), selection.extractSelectedUtf8(&.{"界"}, &buf));
+}
+
+test "virtual selection keeps whole UTF-8 code points across refreshed rows in either direction" {
+    var buf: [16]u8 = undefined;
+    for ([_]bool{ false, true }) |reverse| {
+        var selection: VirtualSelection = .{};
+        if (reverse) {
+            selection.begin(1, 4);
+            selection.update(0, 1);
+        } else {
+            selection.begin(0, 1);
+            selection.update(1, 4);
+        }
+
+        const before = selection.extractSelectedUtf8(&.{ "abcd", "efgh" }, &buf);
+        try std.testing.expectEqualStrings("bcd\nefgh", buf[0..before]);
+
+        const rows = [_][]const u8{ "🌍é", "界→" };
+        const short = selection.extractSelectedUtf8(&rows, buf[0..5]);
+        try std.testing.expectEqualStrings("é\n", buf[0..short]);
+
+        const after = selection.extractSelectedUtf8(&rows, &buf);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(buf[0..after]));
+        try std.testing.expectEqualStrings("é\n界", buf[0..after]);
+    }
 }
 
 test "virtual scroll container renders bounded visible window, hit-tests 2D cursors, and extracts multi-row selected UTF-8" {
@@ -898,6 +950,16 @@ test "virtual scroll container aligns hit-testing and selection highlights with 
     try std.testing.expectEqual(@backingInt(instance.Kind.rect), sel_inst.kind);
     try std.testing.expectApproxEqAbs(text_x + x_byte3, sel_inst.rect[0], 0.01);
     try std.testing.expectApproxEqAbs(x_byte13 - x_byte3, sel_inst.rect[2], 0.01);
+
+    // A stale end inside the arrow must leave it out of both the copy and the highlight.
+    vsc.selection.update(0, 8);
+    const trimmed_len = vsc.selection.extractSelectedUtf8(&rows, &clip_out);
+    try std.testing.expectEqualStrings("ERT", clip_out[0..trimmed_len]);
+    inst_count = 0;
+    _ = try vsc.emitVisibleRowInstances(ga, dark, &rows, &all_spans, &instances, &inst_count);
+    const x_byte6 = vsc.measureRowByteOffsetX(ga, row0, &row0_spans, 6);
+    try std.testing.expectEqual(@backingInt(instance.Kind.rect), instances[0].kind);
+    try std.testing.expectApproxEqAbs(x_byte6 - x_byte3, instances[0].rect[2], 0.01);
 }
 
 test "UniformVirtualViewport handles 100k rows with zero array storage and exact range math" {
