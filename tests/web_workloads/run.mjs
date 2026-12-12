@@ -17,11 +17,12 @@ const out = process.env.RESULTS || 'zig-out/web-results';
 await mkdir(out, { recursive: true });
 const frames = Number(process.env.FRAMES ?? 120);
 assert(Number.isInteger(frames) && frames >= 0 && frames <= 3600);
-const matrix = [
+const headed = process.env.HEADED === '1';
+const matrix = process.env.ONLY_4K === '1' ? [[3840, 2160, 1]] : [
   [390, 844, 3], [1024, 768, 2], [1920, 1080, 1], [3840, 2160, 1]
 ];
 const scenes = ['market', 'transit'];
-const results = { frames, sha256: createHash('sha256').update(wasm).digest('hex'), cases: [] };
+const results = { headed, frames, sha256: createHash('sha256').update(wasm).digest('hex'), cases: [] };
 
 function ssr(scene) {
   assert.equal(api.init(scene), 1);
@@ -130,7 +131,7 @@ async function exercise(browser, scene, [width, height, dpr]) {
   return row;
 }
 
-const browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--enable-gpu'] });
+const browser = await chromium.launch({ channel: 'chrome', headless: !headed, args: ['--enable-gpu'] });
 try {
   results.browser = browser.version();
   const start = performance.now();

@@ -633,6 +633,18 @@ pub fn build(b: *std.Build) void {
     const run_etch_v2_demo = b.addRunArtifact(etch_v2_demo);
     etch_v2_demo_step.dependOn(&run_etch_v2_demo.step);
 
+    const etch_windows = b.addExecutable(.{
+        .name = "burin-etch-windows",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/etch_windows.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "burin", .module = mod }},
+        }),
+    });
+    b.step("etch-windows", "Run the native Etch frame and input roundtrip").dependOn(&b.addRunArtifact(etch_windows).step);
+    b.step("etch-windows-compile", "Compile the native Etch roundtrip for the selected target").dependOn(&etch_windows.step);
+
     const mobile_demo_step = b.step("mobile-demo", "Run the mobile C-ABI safe-area, keyboard, and deterministic replay demo");
     const run_mobile_demo = b.addRunArtifact(mobile_demo);
     mobile_demo_step.dependOn(&run_mobile_demo.step);

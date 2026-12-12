@@ -124,6 +124,8 @@ jobs:
           use-cache: false
       - name: Run test suite
         run: zig build test -j2 --summary all
+      - name: Run native Etch frame and input roundtrip
+        run: zig build etch-windows -Dsluice=false -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)
         working-directory: examples/consumer_smoke
         run: zig build test --summary all

@@ -42,3 +42,36 @@ Each mode warms up for 20 frames, then replays the same synthetic ticks, selecti
 - **Offscreen updates/s** runs five batches of 60 updates, each ending in a blocking pixel read. The browser can coalesce DOM and presentation work. Use this as a throughput diagnostic only.
 
 The matrix emulates viewports on desktop GPUs. It does not measure phone silicon, Safari, network latency, full application behavior or general website compatibility.
+
+## Matched Windows presentation runs
+
+Use the same Wasm, browser, GPU and sample count for both runs. Set
+`ONLY_4K=1` to select the 3840 × 2160 @1 viewport and `HEADED=1` for a
+windowed browser. These switches default to the full matrix and headless
+mode. Use separate output folders. For example, in PowerShell
+
+```powershell
+$env:ONLY_4K = "1"
+$env:HEADED = "0"
+$env:RESULTS = "zig-out/headless"
+node tests/web_workloads/run.mjs
+$env:HEADED = "1"
+$env:RESULTS = "zig-out/headed"
+node tests/web_workloads/run.mjs
+```
+
+On December 12, 2026, one run per mode on a Windows desktop (Chrome 159.0.8154.58,
+ANGLE D3D11, Radeon RX 7600 XT, 120 samples per case) yielded these rates.
+The Wasm SHA-256 was `6e7ce92492b391dce9e45e5c6a56b0dceb6c04dc4f286c306694e6573aa2bfc8`.
+
+| Browser | Scene | DOM FPS | Clear FPS | Mixed FPS | Instrumented GPU p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Headless | Market | 60.00 | 28.13 | 28.46 | 0.98 |
+| Headless | Transit | 60.00 | 21.69 | 20.46 | 3.37 |
+| Headed | Market | 60.00 | 31.44 | 31.04 | 0.98 |
+| Headed | Transit | 60.01 | 31.72 | 28.46 | 3.37 |
+
+The 4K slowdown remains with a changing clear alone in both modes. Investigate
+canvas composition and scheduling before optimizing scene code. These are
+browser callback rates. The GPU timer covers the instrumented draw only.
+One pair of runs cannot establish a stable advantage for either browser mode.
