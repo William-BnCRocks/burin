@@ -109,18 +109,24 @@ pub const ViewportMetrics = extern struct {
             .tabletop => 1,
             _ => return error.InvalidHinge,
         };
+        // Adding a rounded extent back to a fractional inset can turn
+        // exact contact with a keyboard or safe edge into overlap.
+        const far = [2]f64{
+            @as(f64, self.width_dp) - self.safe_area.right,
+            @as(f64, self.height_dp) - @max(self.keyboard_inset, self.safe_area.bottom),
+        };
         var intersects = true;
         for ([_]f32{ self.width_dp, self.height_dp }, 0..) |limit, i| {
-            const end = h[i] + h[i + 2];
-            if (!(h[i] >= 0 and end > h[i] and end <= limit)) return error.InvalidHinge;
-            if (end <= u[i] or h[i] >= u[i] + u[i + 2]) intersects = false;
+            const end = @as(f64, h[i]) + h[i + 2];
+            if (!(h[i] >= 0 and h[i] + h[i + 2] > h[i] and end <= limit)) return error.InvalidHinge;
+            if (end <= u[i] or h[i] >= far[i]) intersects = false;
         }
         if (!intersects) return null;
 
         var panes = [2]Rect{ u, u };
         panes[0][axis + 2] = h[axis] - u[axis];
         panes[1][axis] = h[axis] + h[axis + 2];
-        panes[1][axis + 2] = (u[axis] + u[axis + 2]) - panes[1][axis];
+        panes[1][axis + 2] = @floatCast(far[axis] - panes[1][axis]);
         if (panes[0][axis + 2] <= 0 or panes[1][axis + 2] <= 0) return error.InvalidHinge;
         return panes;
     }
@@ -234,4 +240,24 @@ test "invalid geometry never reaches font conversion or pane arithmetic" {
     }
     vp.fold_posture = .flat;
     try std.testing.expectError(error.InvalidHinge, vp.validate());
+}
+
+test "fractional near insets do not extend content across the far edge" {
+    var vp: ViewportMetrics = .{
+        .width_dp = 800,
+        .height_dp = 800,
+        .safe_area = .{ .top = 20.1, .left = 20.1, .right = 336 },
+        .keyboard_inset = 336,
+        .fold_posture = .book,
+    };
+    for ([_]FoldPosture{ .book, .tabletop }) |posture| {
+        vp.fold_posture = posture;
+        vp.hinge_rect = .{ 350, 464, 20, 45 };
+        try std.testing.expect(try vp.foldPanes() == null);
+        vp.hinge_rect = .{ 464, 350, 45, 20 };
+        try std.testing.expect(try vp.foldPanes() == null);
+        vp.hinge_rect = .{ 350, 350, 20, 20 };
+        const panes = (try vp.foldPanes()).?;
+        try std.testing.expectEqual(94, panes[1][if (posture == .book) @as(usize, 2) else 3]);
+    }
 }

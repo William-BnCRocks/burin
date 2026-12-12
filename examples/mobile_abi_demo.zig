@@ -397,6 +397,7 @@ fn checkComposer(app: *MobileExplorerHarness, profile: Profile, hash: *std.hash.
     if (!report.ok()) return error.InvalidComposerFrame;
     const actions = app.surface.slice();
     if (actions.len != 3 or frame.instances.len < 2) return error.MissingControl;
+    if (actions[0].checked != app.toggle_on) return error.ToggleStateMismatch;
     const safe = try vp.usableRect();
     const panes = try vp.foldPanes();
     const main_pane = if (panes) |p| p[0] else if (profile.split) Rect{ safe[0], safe[1], 320, safe[3] } else safe;

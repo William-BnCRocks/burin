@@ -274,7 +274,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         pub fn beginAutoGrid(self: *Self, min_width: f32, max_cols: u16, padding: f32, gap: f32) !u16 {
             if (!(min_width >= 1 and min_width <= viewport.max_dimension) or max_cols == 0) return error.InvalidLayout;
             const r = try self.remainingColumn(padding, gap);
-            const inner: f64 = r[2] - 2 * padding;
+            const inner = @as(f64, r[2]) - 2 * @as(f64, padding);
             const fit = @floor((inner + gap) / (@as(f64, min_width) + gap));
             const cols: u16 = @intFromFloat(std.math.clamp(fit, 1, @as(f64, @floatFromInt(max_cols))));
             _ = self.nextSlot(0, r[3]);
@@ -1602,6 +1602,15 @@ test "safe stacks center content, query nested widths and auto-fit the remaining
         try std.testing.expectError(error.ExpectedColumn, ui.beginAutoGrid(100, 3, 0, 0));
         ui.endStack();
         ui.endStack();
+        for ([_]f32{ 401.5, 401.49997 }, [_]u16{ 2, 1 }) |width, expected| {
+            try ui.beginSafeFrame(try viewport.ViewportMetrics.desktop(width, 200, 1), null);
+            try std.testing.expectEqual(expected, try ui.beginAutoGrid(200, 2, 0.3, 0.9));
+            const first = ui.nextSlot(0, 40);
+            const second = ui.nextSlot(0, 40);
+            try std.testing.expectEqual(expected == 2, first[1] == second[1]);
+            ui.endStack();
+            ui.endStack();
+        }
         try std.testing.expectEqual(0, ui.layout_depth);
     }
 }
