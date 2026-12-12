@@ -588,6 +588,21 @@ pub fn build(b: *std.Build) void {
     const run_mobile_demo = b.addRunArtifact(mobile_demo);
     mobile_demo_step.dependOn(&run_mobile_demo.step);
 
+    const screen_module = b.createModule(.{
+        .root_source_file = b.path("examples/screen_matrix.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "burin", .module = mod }},
+    });
+    const screens = b.addExecutable(.{ .name = "burin-screens", .root_module = screen_module });
+    const run_screens = b.addRunArtifact(screens);
+    run_screens.setCwd(b.path("."));
+    run_screens.addPassthruArgs();
+    const screen_tests = b.addRunArtifact(b.addTest(.{ .root_module = screen_module }));
+    const screen_step = b.step("test-screens", "Check responsive layouts and optionally export native-size PNGs (-- --out NEW_DIR)");
+    screen_step.dependOn(&screen_tests.step);
+    screen_step.dependOn(&run_screens.step);
+
     const glass_scroll_demo_step = b.step("glass-scroll-demo", "Run the rubber-band scroll, snap projection, and glass header verification demo");
     const run_glass_scroll_demo = b.addRunArtifact(glass_scroll_demo);
     glass_scroll_demo_step.dependOn(&run_glass_scroll_demo.step);
@@ -1252,6 +1267,8 @@ pub fn build(b: *std.Build) void {
         audit_step.dependOn(&rlw.step);
     }
     audit_step.dependOn(&run_mobile_demo.step);
+    audit_step.dependOn(&screen_tests.step);
+    audit_step.dependOn(&b.addRunArtifact(screens).step);
     audit_step.dependOn(&run_glass_scroll_demo.step);
     audit_step.dependOn(&run_shard_burst_demo.step);
     audit_step.dependOn(&run_audio_cockpit_demo.step);

@@ -120,6 +120,20 @@ pub fn main() !void {
 | `node_id` | `u32` | Widget/node identifier returned by `hit_test.hitTestInstances` / `hitTestWidgetId`. |
 | `z_order` | `u32` | Monotonic painter's-order index assigned automatically by `DrawBuilder.push`. |
 
+## Check a screen across display sizes
+
+Run the [composer example](examples/responsive_composer.zig) headlessly, or save a gallery of CPU-rendered frames in a new directory.
+
+```sh
+zig build test-screens -Doptimize=ReleaseFast
+zig build test-screens -Doptimize=ReleaseFast -- --out snapshots
+zig build test-screens -Doptimize=ReleaseFast -- --size 360x780 --layout stacked_only --out narrow
+```
+
+The [sweep](examples/screen_sweep.zig) replays every width from 280 through 900 dp at two text sizes, keyboard states and label lengths. The gallery adds ten display profiles, including a fold, a split window and 4K. Open `index.html` in the output directory to inspect the PNGs. Use `--size` for one custom viewport at 1×. Select `inline_only` or `stacked_only` to pin a layout, or `prefer_inline` to try the example’s fallback.
+
+For your own UI, pass profiles to `burin.ui_explorer.WidthSweep.init` and verify each returned viewport with your existing renderer. The iterator only varies width. The example chooses its own policy. Fixed layouts report a fit failure directly. The optional fallback checks an inline row before trying a stacked one and publishes only the accepted controls.
+
 ## CLI Commands
 
 ```bash
