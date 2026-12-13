@@ -49,6 +49,12 @@ jobs:
           cc -Iinclude -Wall -Wextra -Werror tests/components_gtk.c hosts/linux/burin_components_gtk.c \
             zig-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/component-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/component-test"
+      - name: Check Android JNI frame cleanup on allocation and callback failures
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            hosts/android/burin_components_jni.c tests/components_jni.c zig-out/lib/libburin-components.a \
+            -o "$RUNNER_TEMP/component-jni"
+          "$RUNNER_TEMP/component-jni"
       - name: Build static mail and test local Wasm navigation and HTML fallback
         run: |
           zig build navigation test-components -Dsluice=false -j2

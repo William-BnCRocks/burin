@@ -17,6 +17,27 @@ static jbyteArray bytes(JNIEnv *env, const char *s) {
     return result;
 }
 
+// The caller owns the frame, including all early returns and pending exceptions.
+static jboolean append_element(JNIEnv *env, jobject view, jmethodID append, const BurinElement *e) {
+    const jint style[] = {
+        (jint)e->foreground, (jint)e->background, (jint)e->border,
+        e->font_size, e->weight, e->padding, e->gap, e->radius,
+        e->border_width, e->min_height, e->align
+    };
+    jbyteArray text = bytes(env, e->text);
+    if (!text || (*env)->ExceptionCheck(env)) return JNI_FALSE;
+    jbyteArray value = bytes(env, e->value);
+    if (!value || (*env)->ExceptionCheck(env)) return JNI_FALSE;
+    jsize n = sizeof(style) / sizeof(style[0]);
+    jintArray fields = (*env)->NewIntArray(env, n);
+    if (!fields) return JNI_FALSE;
+    (*env)->SetIntArrayRegion(env, fields, 0, n, style);
+    if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    (*env)->CallVoidMethod(env, view, append, (jint)e->role, (jint)e->id,
+                           text, value, fields);
+    return JNI_TRUE;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
     jclass cls = (*env)->GetObjectClass(env, view);
@@ -29,24 +50,10 @@ Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
     if (!tree || !count) return JNI_FALSE;
     for (uint32_t i = 0; i < count; ++i) {
         const BurinElement *e = &tree[i];
-        const jint style[] = {
-            (jint)e->foreground, (jint)e->background, (jint)e->border,
-            e->font_size, e->weight, e->padding, e->gap, e->radius,
-            e->border_width, e->min_height, e->align
-        };
         if ((*env)->PushLocalFrame(env, 3) < 0) return JNI_FALSE;
-        jbyteArray text = bytes(env, e->text);
-        if (!text) return JNI_FALSE;
-        jbyteArray value = bytes(env, e->value);
-        if (!value) return JNI_FALSE;
-        jsize n = sizeof(style) / sizeof(style[0]);
-        jintArray fields = (*env)->NewIntArray(env, n);
-        if (!fields) return JNI_FALSE;
-        (*env)->SetIntArrayRegion(env, fields, 0, n, style);
-        (*env)->CallVoidMethod(env, view, append, (jint)e->role, (jint)e->id,
-                               text, value, fields);
+        jboolean ok = append_element(env, view, append, e);
         (*env)->PopLocalFrame(env, NULL);
-        if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+        if (!ok || (*env)->ExceptionCheck(env)) return JNI_FALSE;
     }
     return JNI_TRUE;
 }
