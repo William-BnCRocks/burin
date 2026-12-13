@@ -165,6 +165,168 @@ pub fn rasterizeOverlayWithAtlases(
     }
 }
 
+fn drawClipped(
+    fb: *Framebuffer,
+    inst: instance.Instance,
+    clip: damage_mod.RectF,
+    glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+    image_atlas: ?*const image_atlas_mod.ImageAtlas,
+) void {
+    var clipped = inst;
+    if (clipped.clipEnabled()) {
+        const cx0 = @max(clipped.clip_rect[0], clip.x);
+        const cy0 = @max(clipped.clip_rect[1], clip.y);
+        const cx1 = @min(clipped.clip_rect[0] + clipped.clip_rect[2], clip.x + clip.w);
+        const cy1 = @min(clipped.clip_rect[1] + clipped.clip_rect[3], clip.y + clip.h);
+        clipped.clip_rect = .{ cx0, cy0, @max(0.0, cx1 - cx0), @max(0.0, cy1 - cy0) };
+    } else {
+        clipped.flags |= instance.Instance.FLAG_CLIP_ENABLED;
+        clipped.clip_rect = .{ clip.x, clip.y, clip.w, clip.h };
+    }
+    const k = std.enums.fromInt(instance.Kind, clipped.kind) orelse unreachable;
+    switch (k) {
+        .rect => drawRect(fb, &clipped),
+        .glyph => if (glyph_atlas) |ga| drawGlyph(fb, &clipped, ga),
+        .backdrop_blur => {
+            // Both damage paths use a full draw for real blur. The fallback
+            // requires a visible card body, but its shadow can reach a dirty
+            // region outside the body. Only apply the damage clip to painting.
+            const b = backdropBounds(fb, &inst);
+            if (b[0] < b[2] and b[1] < b[3]) drawRect(fb, &clipped);
+        },
+        .glow => drawGlow(fb, &clipped),
+        .segment => drawSegment(fb, &clipped),
+        .arc => drawArc(fb, &clipped),
+        .image => drawImage(fb, &clipped, image_atlas),
+        .bezier_glyph => {},
+        .shard => drawShard(fb, &clipped),
+    }
+}
+
+/// Half-open, integer framebuffer coordinates suitable for partial texture uploads.
+pub const PixelRect = extern struct { x0: u32, y0: u32, x1: u32, y1: u32 };
+
+/// A retained straight-RGBA8 surface with memory bounded by draw list size.
+/// For small, sparse overlays this avoids a tile grid even at desktop sizes.
+/// Keep history storage alive and unmodified while retained. Use setHistory
+/// when repurposing storage, even if its address and capacity stay the same.
+/// Call invalidate after writing to the surface externally.
+pub const DamageRenderer = struct {
+    const Key = struct {
+        width: u32,
+        height: u32,
+        pixels: usize,
+        history_ptr: usize,
+        history_capacity: usize,
+        clear: theme.Color,
+        glyphs: usize,
+        images: usize,
+    };
+
+    history: []instance.Instance,
+    len: usize = 0,
+    key: ?Key = null,
+    damage: damage_mod.DamageTracker = .{},
+    regions: [damage_mod.MAX_DAMAGE_RECTS]PixelRect = undefined,
+
+    pub fn invalidate(self: *DamageRenderer) void {
+        self.key = null;
+        self.len = 0;
+    }
+
+    pub fn setHistory(self: *DamageRenderer, history: []instance.Instance) void {
+        self.history = history;
+        self.invalidate();
+    }
+
+    fn overlapsHistory(self: *const DamageRenderer, instances: []const instance.Instance) bool {
+        if (instances.len == 0 or self.history.len == 0) return false;
+        const src = @intFromPtr(instances.ptr);
+        const dst = @intFromPtr(self.history.ptr);
+        const stride = @sizeOf(instance.Instance);
+        return if (src < dst)
+            dst - src < instances.len * stride
+        else
+            src - dst < self.history.len * stride;
+    }
+
+    /// Returns the pixels rewritten this call, valid until the next draw.
+    /// Overlapping regions are safe to copy in any order. An empty slice means
+    /// no upload. Scaling, non-local blur and insufficient or overlapping history
+    /// fall back to a full draw without writing history. The next draw is full too.
+    pub fn draw(
+        self: *DamageRenderer,
+        fb: *Framebuffer,
+        instances: []const instance.Instance,
+        clear_color: theme.Color,
+        glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+        image_atlas: ?*const image_atlas_mod.ImageAtlas,
+        scratch_pixels: ?[]u8,
+    ) []const PixelRect {
+        const next = Key{
+            .width = fb.width,
+            .height = fb.height,
+            .pixels = @intFromPtr(fb.pixels.ptr),
+            .history_ptr = @intFromPtr(self.history.ptr),
+            .history_capacity = self.history.len,
+            .clear = clear_color,
+            .glyphs = @intFromPtr(glyph_atlas),
+            .images = @intFromPtr(image_atlas),
+        };
+        const reusable = self.key != null and self.len <= self.history.len and std.meta.eql(self.key.?, next);
+        var retain = fb.scale_factor == 1 and instances.len <= self.history.len and !self.overlapsHistory(instances);
+        for (instances) |*inst| {
+            if (!isValidInstanceGeometry(inst) or (scratch_pixels != null and inst.kind == @backingInt(instance.Kind.backdrop_blur))) {
+                retain = false;
+                break;
+            }
+        }
+        if (retain) {
+            const w: f32 = @floatFromInt(fb.width);
+            const h: f32 = @floatFromInt(fb.height);
+            self.damage.diffInstancesWithAtlases(
+                if (reusable) self.history[0..self.len] else instances,
+                instances,
+                w,
+                h,
+                if (glyph_atlas) |ga| ga.generation else 0,
+                if (image_atlas) |ia| ia.generation else 0,
+            );
+            @memcpy(self.history[0..instances.len], instances);
+            self.len = instances.len;
+            self.key = next;
+        } else {
+            self.invalidate();
+        }
+        if (!retain or !reusable or self.damage.full_damage) {
+            rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
+            self.regions[0] = .{ .x0 = 0, .y0 = 0, .x1 = fb.width, .y1 = fb.height };
+            return self.regions[0..1];
+        }
+
+        // Replay in painter's order for each rectangle. Always clear before
+        // replaying so overlaps never accumulate a second layer of alpha.
+        for (self.damage.rects[0..self.damage.count], 0..) |rect, i| {
+            const r = PixelRect{
+                .x0 = @intFromFloat(@floor(rect.x)),
+                .y0 = @intFromFloat(@floor(rect.y)),
+                .x1 = @min(fb.width, @as(u32, @intFromFloat(@ceil(rect.x + rect.w)))),
+                .y1 = @min(fb.height, @as(u32, @intFromFloat(@ceil(rect.y + rect.h)))),
+            };
+            self.regions[i] = r;
+            fb.clearRect(r.x0, r.y0, r.x1, r.y1, clear_color);
+            const clip = damage_mod.RectF{
+                .x = @floatFromInt(r.x0),
+                .y = @floatFromInt(r.y0),
+                .w = @floatFromInt(r.x1 - r.x0),
+                .h = @floatFromInt(r.y1 - r.y0),
+            };
+            for (instances) |inst| drawClipped(fb, inst, clip, glyph_atlas, image_atlas);
+        }
+        return self.regions[0..self.damage.count];
+    }
+};
+
 /// Tile-binned partial-damage CPU SDF rasterizer:
 /// Uses `SpatialGrid` (32x32 tiles) and `DamageTracker` dirty rects to clear and
 /// re-rasterize ONLY the dirty tiles, achieving bit-for-bit identical pixel parity
@@ -273,29 +435,7 @@ pub fn rasterizeTiledDamageWithAtlases(
             const bucket = grid.queryTile(tc, tr);
             for (bucket) |inst_idx| {
                 if (!isValidInstanceGeometry(&instances[inst_idx])) continue;
-                var clipped = instances[inst_idx];
-                if (clipped.clipEnabled()) {
-                    const cx0 = @max(clipped.clip_rect[0], tile_rect.x);
-                    const cy0 = @max(clipped.clip_rect[1], tile_rect.y);
-                    const cx1 = @min(clipped.clip_rect[0] + clipped.clip_rect[2], tile_rect.x + tile_rect.w);
-                    const cy1 = @min(clipped.clip_rect[1] + clipped.clip_rect[3], tile_rect.y + tile_rect.h);
-                    clipped.clip_rect = .{ cx0, cy0, @max(0.0, cx1 - cx0), @max(0.0, cy1 - cy0) };
-                } else {
-                    clipped.flags |= instance.Instance.FLAG_CLIP_ENABLED;
-                    clipped.clip_rect = .{ tile_rect.x, tile_rect.y, tile_rect.w, tile_rect.h };
-                }
-                const k = std.enums.fromInt(instance.Kind, clipped.kind) orelse unreachable;
-                switch (k) {
-                    .rect => drawRect(fb, &clipped),
-                    .glyph => if (glyph_atlas) |ga| drawGlyph(fb, &clipped, ga),
-                    .backdrop_blur => drawBackdropBlur(fb, &clipped, scratch_pixels),
-                    .glow => drawGlow(fb, &clipped),
-                    .segment => drawSegment(fb, &clipped),
-                    .arc => drawArc(fb, &clipped),
-                    .image => drawImage(fb, &clipped, image_atlas),
-                    .bezier_glyph => {},
-                    .shard => drawShard(fb, &clipped),
-                }
+                drawClipped(fb, instances[inst_idx], tile_rect, glyph_atlas, image_atlas);
             }
         }
     }
@@ -609,10 +749,9 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
     }
 }
 
-fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_opt: ?[]u8) void {
-    if (inst.rect[2] <= 0.0 or inst.rect[3] <= 0.0) return;
-
-    const b = computeClippedBounds(
+fn backdropBounds(fb: *const Framebuffer, inst: *const instance.Instance) [4]u32 {
+    if (inst.rect[2] <= 0 or inst.rect[3] <= 0) return @splat(0);
+    return computeClippedBounds(
         fb,
         inst,
         inst.rect[0],
@@ -620,6 +759,10 @@ fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_op
         inst.rect[0] + inst.rect[2],
         inst.rect[1] + inst.rect[3],
     );
+}
+
+fn drawBackdropBlur(fb: *Framebuffer, inst: *const instance.Instance, scratch_opt: ?[]u8) void {
+    const b = backdropBounds(fb, inst);
     const x0 = b[0];
     const y0 = b[1];
     const x1 = b[2];
@@ -1827,4 +1970,233 @@ test "encodePngRgb24 emits valid 24-bit sRGB PNG with color type 2 and zero alph
     try std.testing.expectError(error.InvalidFramebuffer, encodePngRgb24(&empty_fb, &png_out));
     const short_fb: Framebuffer = .{ .width = 4, .height = 2, .pixels = pixels[0..16] };
     try std.testing.expectError(error.InvalidFramebuffer, encodePngRgb24(&short_fb, &png_out));
+}
+
+test "desktop damage redraw and upload agree with a full transparent composite on odd edges" {
+    const w = 1603;
+    const h = 903;
+    const a = std.testing.allocator;
+    const pixels = try a.alloc(u8, w * h * 4);
+    defer a.free(pixels);
+    const expected = try a.alloc(u8, pixels.len);
+    defer a.free(expected);
+    const uploaded = try a.alloc(u8, pixels.len);
+    defer a.free(uploaded);
+    var fb = Framebuffer.init(w, h, pixels);
+    var full = Framebuffer.init(w, h, expected);
+    var history: [6]instance.Instance = undefined;
+    var renderer = DamageRenderer{ .history = &history };
+    const bg: theme.Color = .{ 0, 0, 0, 0 };
+    var list = [_]instance.Instance{
+        .{ .rect = .{ 1335.5, 772, 307, 140 }, .radii = @splat(21), .fill_rgba = .{ 0.22, 0.42, 0.82, 0.46 } },
+        .{ .rect = .{ 1531.25, 876, 38, 34 }, .flags = instance.Instance.FLAG_CLIP_ENABLED, .clip_rect = .{ 1506, 880.5, 108, 23 }, .fill_rgba = .{ 0.6, 0.5, 0.3, 0.92 }, .shadow_blur = 4, .shadow_offset_x = 3, .shadow_rgba = .{ 0.2, 0.2, 0.2, 0.4 } },
+        .{ .kind = @backingInt(instance.Kind.segment), .rect = .{ 1441, 899.5, 1402.5, 872 }, .border_width = 5, .fill_rgba = .{ 1, 0.7, 0.1, 0.7 } },
+        .{ .kind = @backingInt(instance.Kind.arc), .rect = .{ 62, 33, 28, 5 }, .radii = .{ 0.5, 2, 3, 0 }, .fill_rgba = .{ 0.6, 0.8, 1, 0.3 } },
+    };
+    for (0..6) |frame| {
+        if (frame == 1) list[1].rect[0] += 51.25;
+        if (frame == 2) list[2].rect[0] += 115;
+        if (frame == 3) list[3].radii[1] = 4.5;
+        const active = list[0..if (frame == 4) @as(usize, 1) else list.len];
+        const dirty = renderer.draw(&fb, active, bg, null, null, null);
+        try std.testing.expect(dirty.len > 0);
+        var written: usize = 0;
+        for (dirty) |r| {
+            try std.testing.expect(r.x0 < r.x1 and r.x1 <= w and r.y0 < r.y1 and r.y1 <= h);
+            written += (r.x1 - r.x0) * (r.y1 - r.y0);
+            for (r.y0..r.y1) |y| {
+                const start = (y * w + r.x0) * 4;
+                const end = (y * w + r.x1) * 4;
+                @memcpy(uploaded[start..end], pixels[start..end]);
+            }
+        }
+        if (frame != 0) try std.testing.expect(written < w * h / 16);
+        rasterize(&full, active, bg);
+        try std.testing.expectEqualSlices(u8, expected, pixels);
+        try std.testing.expectEqualSlices(u8, expected, uploaded);
+        try std.testing.expectEqual(0, renderer.draw(&fb, active, bg, null, null, null).len);
+    }
+}
+
+test "damage renderer leaves overlapping history untouched and rebuilds before reuse" {
+    var pixels: [64 * 32 * 4]u8 = undefined;
+    var expected: [pixels.len]u8 = undefined;
+    var fb = Framebuffer.init(64, 32, &pixels);
+    var full = Framebuffer.init(64, 32, &expected);
+    const all = PixelRect{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 32 };
+    const bg: theme.Color = @splat(0);
+    var storage: [8]instance.Instance = undefined;
+    for (&storage, 0..) |*inst, i| {
+        inst.* = .{ .rect = .{ @floatFromInt(i * 8), 6, 5, 5 }, .fill_rgba = @splat(1) };
+    }
+    var renderer = DamageRenderer{ .history = storage[2..6] };
+    const valid = storage[6..8];
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, valid, bg, null, null, null));
+    // Cross each end of history, then alias its prefix exactly. The right
+    // overlap only touches spare capacity beyond the two retained records.
+    for ([_][]const instance.Instance{ storage[1..3], storage[5..7], storage[2..4] }) |active| {
+        const before = storage;
+        rasterize(&full, active, bg);
+        try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, active, bg, null, null, null));
+        try std.testing.expectEqualSlices(u8, &expected, &pixels);
+        try std.testing.expectEqualSlices(instance.Instance, &before, &storage);
+        try std.testing.expect(renderer.key == null and renderer.len == 0);
+
+        try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, valid, bg, null, null, null));
+        rasterize(&full, valid, bg);
+        try std.testing.expectEqualSlices(u8, &expected, &pixels);
+        try std.testing.expectEqual(0, renderer.draw(&fb, valid, bg, null, null, null).len);
+    }
+}
+
+test "damage renderer resets on history replacement and capacity changes then resumes sparse draws" {
+    var pixels: [64 * 32 * 4]u8 = undefined;
+    var expected: [pixels.len]u8 = undefined;
+    var fb = Framebuffer.init(64, 32, &pixels);
+    var full = Framebuffer.init(64, 32, &expected);
+    const all = PixelRect{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 32 };
+    const bg: theme.Color = @splat(0);
+    var list = [_]instance.Instance{
+        .{ .rect = .{ 5, 5, 4, 4 }, .fill_rgba = @splat(1) },
+        .{ .rect = .{ 48, 5, 4, 4 }, .fill_rgba = @splat(1) },
+    };
+    var history: [2]instance.Instance = undefined;
+    var renderer = DamageRenderer{ .history = &history };
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, &list, bg, null, null, null));
+
+    // Same capacity, different allocation containing the new list already.
+    list[0].rect[0] += 2;
+    var replacement = list;
+    renderer.history = &replacement;
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, &list, bg, null, null, null));
+    rasterize(&full, &list, bg);
+    try std.testing.expectEqualSlices(u8, &expected, &pixels);
+
+    // Shrink below the previous retained length, then grow at the same address.
+    const active = list[0..1];
+    for ([_][]instance.Instance{ replacement[0..1], &replacement }) |storage| {
+        renderer.history = storage;
+        try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, active, bg, null, null, null));
+        try std.testing.expectEqual(0, renderer.draw(&fb, active, bg, null, null, null).len);
+        active[0].rect[0] += 1;
+        const dirty = renderer.draw(&fb, active, bg, null, null, null);
+        try std.testing.expect(dirty.len == 1 and dirty[0].x0 > 0 and dirty[0].x1 < fb.width);
+        rasterize(&full, active, bg);
+        try std.testing.expectEqualSlices(u8, &expected, &pixels);
+    }
+
+    renderer.setHistory(&replacement);
+    try std.testing.expect(renderer.key == null and renderer.len == 0);
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, active, bg, null, null, null));
+    renderer.setHistory(&history);
+    try std.testing.expect(renderer.history.ptr == history[0..].ptr);
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, active, bg, null, null, null));
+    try std.testing.expectEqual(0, renderer.draw(&fb, active, bg, null, null, null).len);
+}
+
+test "desktop damage restores glass shadow in a sparse upload and the next frame" {
+    const w = 97;
+    const h = 61;
+    var pixels: [w * h * 4]u8 = undefined;
+    var uploaded: [pixels.len]u8 = undefined;
+    var expected: [pixels.len]u8 = undefined;
+    var fb = Framebuffer.init(w, h, &pixels);
+    var full = Framebuffer.init(w, h, &expected);
+    const bg: theme.Color = @splat(0);
+    var list = [_]instance.Instance{
+        .{
+            .kind = @backingInt(instance.Kind.backdrop_blur),
+            .rect = .{ 50, 10, 33, 40 },
+            .radii = @splat(6),
+            .fill_rgba = .{ 0.4, 0.6, 1, 0.58 },
+            .flags = instance.Instance.FLAG_SPECULAR_RIM,
+            .border_width = 1.2,
+            .shadow_blur = 12,
+            .shadow_rgba = .{ 0, 0, 0, 0.5 },
+        },
+        .{ .rect = .{ 45, 25, 2, 2 }, .fill_rgba = @splat(1) },
+    };
+
+    // Remove a marker entirely inside the shadow. Also exercise a clip cutting
+    // through the shadow and a clip excluding the entire card body.
+    for ([_]?[4]f32{ null, .{ 46, 0, 50, 60 }, .{ 40, 0, 9, 60 } }) |clip| {
+        if (clip) |rect| {
+            list[0].flags |= instance.Instance.FLAG_CLIP_ENABLED;
+            list[0].clip_rect = rect;
+        }
+        var history: [2]instance.Instance = undefined;
+        var renderer = DamageRenderer{ .history = &history };
+        for ([_]usize{ 2, 1, 1 }, 0..) |len, frame| {
+            const active = list[0..len];
+            const dirty = renderer.draw(&fb, active, bg, null, null, null);
+            switch (frame) {
+                0 => try std.testing.expectEqualSlices(PixelRect, &.{.{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h }}, dirty),
+                1 => try std.testing.expectEqualSlices(PixelRect, &.{.{ .x0 = 43, .y0 = 23, .x1 = 49, .y1 = 29 }}, dirty),
+                else => try std.testing.expectEqual(0, dirty.len),
+            }
+            for (dirty) |r| {
+                for (r.y0..r.y1) |y| {
+                    const start = (y * w + r.x0) * 4;
+                    const end = (y * w + r.x1) * 4;
+                    @memcpy(uploaded[start..end], pixels[start..end]);
+                }
+            }
+            rasterize(&full, active, bg);
+            if (frame != 0 and clip == null) {
+                try std.testing.expectEqual(64, expected[(25 * w + 45) * 4 + 3]);
+            }
+            try std.testing.expectEqualSlices(u8, &expected, &pixels);
+            try std.testing.expectEqualSlices(u8, &expected, &uploaded);
+        }
+    }
+}
+
+test "desktop damage observes atlas edits, external clears and full redraw transitions" {
+    const a = std.testing.allocator;
+    const images = try a.create(image_atlas_mod.ImageAtlas);
+    defer a.destroy(images);
+    images.reset();
+    const tex = try images.uploadRgba(1, 1, &.{ 255, 51, 42, 255 });
+    const quad = instance.Instance{
+        .kind = @backingInt(instance.Kind.image),
+        .rect = .{ 57, 24, 12, 18 },
+        .radii = .{ @floatFromInt(tex.x), @floatFromInt(tex.y), @floatFromInt(tex.x + 1), @floatFromInt(tex.y + 1) },
+        .fill_rgba = @splat(1),
+    };
+    var history: [1]instance.Instance = undefined;
+    var renderer = DamageRenderer{ .history = &history };
+    var pixels: [83 * 57 * 4]u8 = undefined;
+    var scratch: [pixels.len]u8 = undefined;
+    var reference: [pixels.len]u8 = undefined;
+    var fb = Framebuffer.init(83, 57, &pixels);
+    var full = Framebuffer.init(83, 57, &reference);
+    const all = PixelRect{ .x0 = 0, .y0 = 0, .x1 = 83, .y1 = 57 };
+    const bg: theme.Color = @splat(0);
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, &.{quad}, bg, null, images, null));
+    const before = fb.hash64();
+    images.reset();
+    _ = try images.uploadRgba(1, 1, &.{ 35, 78, 255, 255 });
+    const regions = renderer.draw(&fb, &.{quad}, bg, null, images, null);
+    try std.testing.expect(regions.len == 1 and regions[0].x0 > 0 and before != fb.hash64());
+    rasterizeWithAtlases(&full, &.{quad}, bg, null, images, null);
+    try std.testing.expectEqualSlices(u8, &reference, &pixels);
+
+    fb.clear(theme.DARK.bg);
+    renderer.invalidate();
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, &.{quad}, bg, null, images, null));
+    try std.testing.expectEqualSlices(u8, &reference, &pixels);
+    const glass = instance.Instance{ .kind = @backingInt(instance.Kind.backdrop_blur), .rect = .{ 10, 10, 50, 25 }, .shadow_blur = 3 };
+    // More instances than retained storage, then real backdrop sampling.
+    for ([_][]const instance.Instance{ &.{ quad, quad }, &.{glass} }) |list| {
+        try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, list, bg, null, images, &scratch));
+        rasterizeWithAtlases(&full, list, bg, null, images, &scratch);
+        try std.testing.expectEqualSlices(u8, &reference, &pixels);
+        try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, &.{quad}, bg, null, images, null));
+    }
+    fb.scale_factor = 1.25;
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, renderer.draw(&fb, &.{quad}, bg, null, images, null));
+    fb = Framebuffer.init(57, 83, &pixels);
+    const taller = PixelRect{ .x0 = 0, .y0 = 0, .x1 = 57, .y1 = 83 };
+    try std.testing.expectEqualSlices(PixelRect, &.{taller}, renderer.draw(&fb, &.{quad}, bg, null, images, null));
+    try std.testing.expectEqualSlices(PixelRect, &.{taller}, renderer.draw(&fb, &.{quad}, theme.DARK.bg, null, images, null));
 }
