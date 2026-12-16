@@ -377,4 +377,141 @@ function makeRng(seed) {
     bridge.assertInvariants();
 }
 
+// A deterministic WebCodecs stand-in lets us release frames out of order,
+// simulate a stalled decoder and invoke retired callbacks after teardown.
+{
+    const saved = ["VideoDecoder", "EncodedVideoChunk"].map(k => Object.getOwnPropertyDescriptor(globalThis, k));
+    const decoders = [], painted = [], errors = [], sent = [];
+    let closed = 0;
+    class Decoder {
+        constructor(callbacks) {
+            this.callbacks = callbacks;
+            this.chunks = [];
+            decoders.push(this);
+        }
+        configure(config) { this.config = config; }
+        decode(chunk) { this.chunks.push(chunk); }
+        close() { this.state = "closed"; }
+        emit(index, displayWidth = 16) {
+            this.callbacks.output({
+                displayWidth, displayHeight: 8, timestamp: this.chunks[index].timestamp,
+                close() { ++closed; },
+            });
+        }
+    }
+    const ctx = { canvas: {}, drawImage(frame) { painted.push(frame.timestamp); } };
+    const options = {
+        h264Canvas: { getContext: () => ctx },
+        onError: e => errors.push(e.message),
+        transport: { send: bytes => sent.push(decodeMultiplexPacket(bytes)) },
+    };
+    const key = [0,0,0,1,0x67,0x42,0,30, 0,0,1,0x68,1, 0,0,1,0x65,1];
+    const delta = [0,0,1,0x41,1];
+    function video(seq, keyframe = false, incarnation = 1, overrides = {}, data = keyframe ? key : delta) {
+        return encodeMultiplexPacket({
+            track: TrackKind.MEDIA_FRAME, seq, surfaceId: 1,
+            frame: { surfaceIncarnation: incarnation, presentationFrameId: seq },
+            payload: encodeMediaPayload({
+                codec: MediaCodec.H264, width: 16, height: 8, keyframe, ...overrides,
+            }, new Uint8Array(data)),
+        });
+    }
+    const replace = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true });
+    let bridge;
+    try {
+        replace("VideoDecoder", undefined);
+        const unsupported = new EtchV2MobileBridge(options);
+        unsupported.sendDeviceCaps({ codecMask: 11 });
+        assert.equal(unsupported.latestCaps.codecMask, 3);
+        assert.equal(unsupported.ingestWirePacket(video(1, true)).reason, "video_disabled");
+        unsupported.destroy();
+        replace("VideoDecoder", Decoder);
+        replace("EncodedVideoChunk", class { constructor(init) { Object.assign(this, init); } });
+        assert.equal(new EtchV2MobileBridge().ingestWirePacket(video(1, true)).reason, "video_disabled");
+        bridge = new EtchV2MobileBridge(options);
+        const ingest = (...args) => bridge.ingestWirePacket(video(...args));
+        bridge.sendDeviceCaps({});
+        assert.equal(bridge.latestCaps.codecMask, 11);
+        assert.equal(ingest(1).reason, "video_needs_keyframe");
+        assert.equal(ingest(2, true).queued, true);
+        const first = decoders.at(-1);
+        assert.equal(first.config.codec, "avc1.42001e");
+        assert.equal(first.config.optimizeForLatency, true);
+        assert.equal(ingest(3).queued, true);
+        assert.equal(first.chunks[1].type, "delta");
+        bridge.sendSemanticAction({ actionKind: SemanticActionKind.INVOKE, nodeId: 4 });
+        assert.equal(sent.at(-1).frame.presentationFrameId, 0n);
+        first.emit(1);
+        first.emit(0);
+        assert.equal(bridge.latestFrame.presentationFrameId, 3n);
+        assert.equal(painted.length, 1);
+        assert.equal(closed, 2);
+        assert.equal(ingest(5).reason, "video_needs_keyframe");
+        assert.equal(ingest(6).reason, "video_needs_keyframe");
+        assert.equal(ingest(7, true).queued, true);
+        const congested = decoders.at(-1);
+        ingest(8);
+        ingest(9);
+        assert.equal(ingest(10).reason, "video_backpressure");
+        assert.equal(congested.chunks.length, 3);
+        assert.equal(congested.state, "closed");
+        congested.emit(0);
+        bridge.sendSemanticAction({ actionKind: SemanticActionKind.INVOKE, nodeId: 5 });
+        assert.equal(sent.at(-1).frame.presentationFrameId, 3n);
+        assert.equal(ingest(11, true).queued, true);
+        const previous = decoders.at(-1);
+        assert.equal(ingest(1, true, 2).queued, true);
+        previous.emit(0);
+        previous.callbacks.error(new Error("retired"));
+        assert.equal(ingest(12, true).reason, "stale_media_seq");
+        assert.equal(ingest(2, false, 2, { orientation: 1 }).reason, "video_needs_keyframe");
+        assert.equal(painted.length, 1);
+        assert.deepEqual(errors, []);
+        for (const invalid of [
+            [0,0,1,0x65,1], [...key, ...delta], [1,...key], [...key,0,0,1],
+            [0,0,1,9,1,0,0,1,9,1,...key], [0,0,1,0x87,1,...key],
+            [...key, ...Array(254).fill([0,0,1,0x65,1]).flat()],
+        ]) assert.equal(ingest(3, true, 2, {}, invalid), null);
+        assert.equal(ingest(3, true, 2, { strideBytes: 64 }), null);
+        assert.equal(ingest(3, true, 2, { dirtyRect: { w: 2, h: 2 } }), null);
+        assert.equal(ingest(3, true, 2).queued, true);
+        decoders.at(-1).emit(0, 32);
+        assert.equal(errors.at(-1), "UnexpectedVideoDimensions");
+        assert.equal(ingest(4, true, 2).queued, true);
+        const retired = decoders.at(-1);
+        bridge.sendDeviceCaps({ codecMask: 3 });
+        assert.equal(ingest(5, true, 2).reason, "video_disabled");
+        retired.emit(0);
+        bridge.sendDeviceCaps({ codecMask: 11 });
+        ingest(6, true, 2);
+        const fallback = decoders.at(-1);
+        const rgba = encodeMultiplexPacket({
+            track: TrackKind.MEDIA_FRAME, surfaceId: 1, seq: 7,
+            frame: { surfaceIncarnation: 2, presentationFrameId: 7 },
+            payload: encodeMediaPayload({ width: 1, height: 1 }, new Uint8Array(4)),
+        });
+        assert.equal(bridge.ingestWirePacket(rgba).codec, MediaCodec.RGBA8);
+        fallback.emit(0);
+        assert.equal(bridge.latestFrame.presentationFrameId, 7n);
+        const stale = encodeMultiplexPacket({
+            track: TrackKind.MEDIA_FRAME, surfaceId: 1, seq: 8,
+            frame: { surfaceIncarnation: 2, presentationFrameId: 6 },
+            payload: decodeMultiplexPacket(video(8, true, 2)).payload,
+        });
+        assert.equal(bridge.ingestWirePacket(stale).reason, "stale_presentation");
+        assert.equal(ingest(8, true, 2).queued, true);
+        const last = decoders.at(-1);
+        bridge.destroy();
+        last.emit(0);
+        assert.equal(painted.length, 1);
+        assert.equal(closed, 8);
+    } finally {
+        bridge?.destroy();
+        ["VideoDecoder", "EncodedVideoChunk"].forEach((name, i) => {
+            if (saved[i]) Object.defineProperty(globalThis, name, saved[i]);
+            else delete globalThis[name];
+        });
+    }
+}
+
 console.log("web_etch_v2_bridge: all golden Zig wire parity, sandbox relay, regression, and 500-step adversary checks passed");

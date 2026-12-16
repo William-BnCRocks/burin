@@ -205,7 +205,7 @@ export function encodeMediaPayload(media, frameBytes) {
     const orientation = media.orientation ?? 0;
     const width = media.width >>> 0;
     const height = media.height >>> 0;
-    const strideBytes = (media.strideBytes ?? width * 4) >>> 0;
+    const strideBytes = (media.strideBytes ?? (codec === MediaCodec.H264 ? 0 : width * 4)) >>> 0;
     const dirtyX = media.dirtyRect?.x ?? 0;
     const dirtyY = media.dirtyRect?.y ?? 0;
     const dirtyW = media.dirtyRect?.w ?? 0;
@@ -570,6 +570,138 @@ export function decodeSemanticActionPayload(payload) {
     };
 }
 
+// One low-delay Annex B access unit per media packet. Parameter sets travel
+// with each IDR, so the decoder never needs a separate avcC description.
+function avcProfile(data, keyframe) {
+    function prefix(i) {
+        if (data[i] || data[i + 1]) return 0;
+        if (data[i + 2] === 1) return 3;
+        return data[i + 2] === 0 && data[i + 3] === 1 ? 4 : 0;
+    }
+    let count = 0, codec = null, pps = false, slices = false;
+    for (let i = 0; i < data.length;) {
+        const start = prefix(i);
+        if (!start || ++count > 256) throw new Error("InvalidAnnexB");
+        const head = i + start;
+        i = head;
+        while (i < data.length && !prefix(i)) ++i;
+        let end = i;
+        while (end > head && data[end - 1] === 0) --end;
+        const nal = data[head], type = nal & 31;
+        if (end - head < 2 || (nal & 128) ||
+            ((type === 5 || type === 7 || type === 8) && !(nal & 96))) throw new Error("InvalidNal");
+        if (type === 7 && keyframe && !codec && end - head >= 4) {
+            codec = "avc1." + Array.from(data.subarray(head + 1, head + 4),
+                b => b.toString(16).padStart(2, "0")).join("");
+        } else if (type === 8 && codec && !pps) {
+            pps = true;
+        } else if (keyframe ? type === 5 && pps : type === 1) {
+            slices = true;
+        } else if (!(type === 9 && count === 1) && !(type === 6 && !slices)) {
+            throw new Error("InvalidAccessUnit");
+        }
+    }
+    if (!slices) throw new Error("MissingSlice");
+    return codec;
+}
+
+const MAX_VIDEO_IN_FLIGHT = 3;
+const VIDEO_DEADLINE_MS = 250;
+
+// Only the decoder owns work in flight. No promises or flushes on the
+// reliable input path. A broken prediction chain resumes at the next IDR.
+class AvcReceiver {
+    constructor(context, bridge) {
+        this.context = context;
+        this.bridge = bridge;
+        this.decoder = null;
+        this.pending = new Map();
+        this.ticket = 0;
+        this.bytes = 0;
+    }
+
+    reset() {
+        const decoder = this.decoder;
+        this.decoder = null;
+        this.last = null;
+        for (const job of this.pending.values()) clearTimeout(job.timer);
+        this.pending.clear();
+        this.bytes = 0;
+        if (decoder && decoder.state !== "closed") decoder.close();
+    }
+
+    fail(decoder, error) {
+        if (decoder !== this.decoder) return;
+        this.reset();
+        this.bridge.onError?.(error);
+    }
+
+    output(decoder, frame) {
+        try {
+            if (decoder !== this.decoder) return;
+            const job = this.pending.get(frame.timestamp);
+            if (!job) return;
+            this.pending.delete(frame.timestamp);
+            this.bytes -= job.size;
+            clearTimeout(job.timer);
+            if (frame.timestamp < this.presented || performance.now() > job.deadline) return;
+            if (frame.displayWidth !== job.width || frame.displayHeight !== job.height) {
+                throw new Error("UnexpectedVideoDimensions");
+            }
+            const ctx = this.context;
+            if (ctx.canvas.width !== job.width) ctx.canvas.width = job.width;
+            if (ctx.canvas.height !== job.height) ctx.canvas.height = job.height;
+            ctx.drawImage(frame, 0, 0);
+            this.presented = frame.timestamp;
+            this.bridge.latestFrame = job.identity;
+            this.bridge.stats.videoFramesPresented++;
+        } catch (error) {
+            this.fail(decoder, error);
+        } finally {
+            frame.close();
+        }
+    }
+
+    submit(pkt, media) {
+        const { width, height, orientation, dpr, dirtyRect: r, data, keyframe } = media;
+        const { surfaceIncarnation, presentationFrameId } = pkt.frame;
+        if (!surfaceIncarnation || !presentationFrameId || pkt.payload[2] > 1 ||
+            media.strideBytes || r.x || r.y || r.w || r.h) throw new Error("InvalidVideoHeader");
+        const codec = avcProfile(data, keyframe);
+        const prev = this.last;
+        const continuous = prev && prev.surfaceIncarnation === surfaceIncarnation &&
+            prev.seq + 1n === pkt.seq && prev.width === width && prev.height === height &&
+            prev.dpr === dpr && prev.orientation === orientation;
+        const full = this.pending.size >= MAX_VIDEO_IN_FLIGHT || this.bytes + data.length > MAX_PAYLOAD_BYTES;
+        if (!continuous || full || (keyframe && codec !== prev.codec)) {
+            this.reset();
+            if (!keyframe) return full ? "video_backpressure" : "video_needs_keyframe";
+        }
+        if (!this.decoder) {
+            const decoder = new VideoDecoder({
+                output: frame => this.output(decoder, frame),
+                error: error => this.fail(decoder, error),
+            });
+            this.decoder = decoder;
+            this.presented = 0;
+            decoder.configure({ codec, codedWidth: width, codedHeight: height, optimizeForLatency: true });
+        }
+        const decoder = this.decoder;
+        const timestamp = ++this.ticket;
+        const chunk = new EncodedVideoChunk({ type: keyframe ? "key" : "delta", timestamp, data });
+        const timer = setTimeout(() => {
+            if (this.pending.has(timestamp)) this.fail(decoder, new Error("VideoDecodeTimeout"));
+        }, VIDEO_DEADLINE_MS);
+        this.pending.set(timestamp, {
+            identity: { ...pkt.frame }, size: data.length, width, height, timer, deadline: performance.now() + VIDEO_DEADLINE_MS,
+        });
+        this.bytes += data.length;
+        this.last = { seq: pkt.seq, surfaceIncarnation, width, height, orientation, dpr, codec: codec ?? prev.codec };
+        decoder.decode(chunk);
+        return null;
+    }
+}
+
 export class EtchV2MobileBridge {
     constructor(options = {}) {
         this.surfaceId = (options.surfaceId ?? 1) >>> 0;
@@ -587,6 +719,10 @@ export class EtchV2MobileBridge {
         this.onFrame = options.onFrame ?? null;
         this.onExpiredFrame = options.onExpiredFrame ?? null;
         this.onError = options.onError ?? null;
+        const context = options.h264Canvas && typeof VideoDecoder === "function" &&
+            typeof EncodedVideoChunk === "function" && options.h264Canvas.getContext("2d");
+        this.video = context ? new AvcReceiver(context, this) : null;
+        this.rxPresentation = 0n;
 
         this.latestFrame = {
             surfaceIncarnation: 0n,
@@ -602,6 +738,7 @@ export class EtchV2MobileBridge {
 
         this.stats = {
             mediaFramesReceived: 0,
+            videoFramesPresented: 0,
             mediaFramesDroppedStale: 0,
             reliableSent: 0,
             malformedDropped: 0,
@@ -616,6 +753,7 @@ export class EtchV2MobileBridge {
             this._detachWs();
             this._detachWs = null;
         }
+        this.video?.reset();
         this.transport = ws;
         if ("binaryType" in ws) {
             ws.binaryType = "arraybuffer";
@@ -676,6 +814,36 @@ export class EtchV2MobileBridge {
             return null;
         }
 
+        if (media.codec === MediaCodec.H264) {
+            const drop = reason => ({ dropped: true, reason, seq: pkt.seq });
+            if (!this.video || (this.latestCaps && !(this.latestCaps.codecMask & (1 << MediaCodec.H264)))) {
+                return drop("video_disabled");
+            }
+            if (pkt.frame.surfaceIncarnation === this.rxMediaIncarnation &&
+                pkt.frame.presentationFrameId <= this.rxPresentation) {
+                this.stats.mediaFramesDroppedStale++;
+                return drop("stale_presentation");
+            }
+            let reason;
+            try {
+                reason = this.video.submit(pkt, media);
+            } catch (error) {
+                this.video.reset();
+                this.stats.malformedDropped++;
+                this.onError?.(error);
+                return null;
+            }
+            this.rxMediaIncarnation = pkt.frame.surfaceIncarnation;
+            this.rxMediaSeq = pkt.seq;
+            this.rxPresentation = pkt.frame.presentationFrameId;
+            if (reason) return drop(reason);
+            this.stats.mediaFramesReceived++;
+            // Input stays bound to the last actually drawn frame.
+            return { queued: true, seq: pkt.seq };
+        }
+
+        this.video?.reset();
+        this.rxPresentation = pkt.frame.presentationFrameId;
         this.rxMediaIncarnation = pkt.frame.surfaceIncarnation;
         this.rxMediaSeq = pkt.seq;
         this.latestFrame = { ...pkt.frame };
@@ -721,7 +889,10 @@ export class EtchV2MobileBridge {
 
     sendDeviceCaps(caps) {
         if (this.closed) throw new Error("BridgeClosed");
-        const payload = encodeDeviceCapsPayload(caps);
+        const h264 = 1 << MediaCodec.H264;
+        const mask = caps.codecMask ?? 0x03;
+        const codecMask = this.video ? (caps.codecMask ?? (mask | h264)) : (mask & ~h264);
+        const payload = encodeDeviceCapsPayload({ ...caps, codecMask });
         const decodedCaps = decodeDeviceCapsPayload(payload);
         const nextSeq = this.txReliableSeq + 1n;
         const packet = encodeMultiplexPacket({
@@ -734,6 +905,7 @@ export class EtchV2MobileBridge {
         this._sendBinary(packet);
         this.txReliableSeq = nextSeq;
         this.latestCaps = decodedCaps;
+        if (!(codecMask & h264)) this.video?.reset();
         this.stats.reliableSent += 1;
         this.assertInvariants();
         return packet;
@@ -812,6 +984,7 @@ export class EtchV2MobileBridge {
     }
 
     destroy() {
+        this.video?.reset();
         if (this._detachWs) {
             this._detachWs();
             this._detachWs = null;

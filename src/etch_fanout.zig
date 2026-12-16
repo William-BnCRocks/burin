@@ -22,6 +22,14 @@ pub const EtchFanout = struct {
     published: u64 = 0,
     members: [capacity]Member = @splat(.{}),
 
+    video: ?Video = null,
+
+    const Video = struct {
+        latest: bridge.MediaFramePayloadHeader = .{},
+        ready: [capacity]bool = @splat(false),
+        needs_idr: bool = true,
+    };
+
     pub const max_packet_bytes = header_len + v2.MAX_MULTIPLEX_PAYLOAD_LEN;
     pub const max_peer_bytes = 64;
 
@@ -96,6 +104,13 @@ pub const EtchFanout = struct {
         };
     }
 
+    /// Dedicated inter-frame channel. New and lagging clients wait for an IDR.
+    pub fn initH264(hub: *const transport.EtchHub, surface: *const v2.DualTrackSurface, storage: []u8) !EtchFanout {
+        var channel = try init(hub, surface, storage);
+        channel.video = .{};
+        return channel;
+    }
+
     fn checkStream(self: *const EtchFanout) !void {
         if (self.surface.surface_id != self.surface_id or
             self.surface.frame.surface_incarnation != self.incarnation or
@@ -111,26 +126,47 @@ pub const EtchFanout = struct {
 
     /// Authorization belongs to the host. Start with the next publication.
     pub fn subscribe(self: *EtchFanout, client_id: u32) !void {
+        if (self.video != null) return error.UnsupportedCodec;
+        try self.addMember(client_id);
+    }
+
+    pub fn subscribeH264(self: *EtchFanout, client_id: u32, codecs: bridge.CodecMask) !void {
+        if (self.video == null or !codecs.h264) return error.UnsupportedCodec;
+        try self.addMember(client_id);
+    }
+
+    fn addMember(self: *EtchFanout, client_id: u32) !void {
         try self.checkStream();
         const i = self.hub.findClientSlot(client_id) orelse return error.ClientNotFound;
         if (self.members[i].client_id == client_id) return error.AlreadySubscribed;
         self.members[i] = .{ .client_id = client_id, .consumed = self.published };
+        if (self.video) |*video| video.ready[i] = false;
     }
 
     /// Call on disconnect before the hub can recycle the numeric client ID.
     /// Safe after disconnect and after a different client has reused the slot.
     pub fn unsubscribe(self: *EtchFanout, client_id: u32) void {
-        for (&self.members) |*member| {
-            if (member.client_id == client_id) member.* = .{};
+        for (&self.members, 0..) |*member, i| {
+            if (member.client_id != client_id) continue;
+            member.* = .{};
+            if (self.video) |*video| video.ready[i] = false;
         }
     }
 
-    fn validatePacket(packet: []const u8) !v2.MultiplexHeader {
+    const Packet = struct { header: v2.MultiplexHeader, media: bridge.MediaFramePayloadHeader };
+
+    fn validatePacket(self: *const EtchFanout, packet: []const u8) !Packet {
         if (packet.len < header_len) return error.TruncatedPacket;
         const payload = packet[header_len..];
         const header = try v2.MultiplexHeader.fromBytes(packet[0..header_len], payload);
         if (header.track != @backingInt(v2.TrackKind.media_frame)) return error.InvalidTrack;
         const media = try bridge.MediaFramePayloadHeader.fromBytes(payload);
+        const validated = Packet{ .header = header, .media = media };
+        if (self.video != null) {
+            if (media.codec != .h264) return error.UnsupportedCodec;
+            try media.validateH264(payload[bridge.MEDIA_HEADER_BYTES..]);
+            return validated;
+        }
         switch (media.codec) {
             .rgba8, .jpeg, .webp => {},
             .h264, .dirty_tile_rgba8 => return error.UnsupportedCodec,
@@ -140,22 +176,35 @@ pub const EtchFanout = struct {
             ((media.dirty_w != 0 or media.dirty_h != 0) and
                 (media.dirty_w != media.width or media.dirty_h != media.height)))
             return error.NotFullFrame;
-        return header;
+        return validated;
     }
 
-    /// Copies one complete RGBA8, JPEG or WebP keyframe from the bridge.
-    /// Sequence and presentation IDs must both increase, with gaps allowed.
+    /// Copies one image keyframe or, on an opt-in video channel, one access unit.
+    /// Sequence and presentation IDs must both increase. Only independently
+    /// decodable frames may cross sequence gaps.
     /// The producer is responsible for independently decodable image contents.
     pub fn publish(self: *EtchFanout, packet: []const u8) !void {
         try self.checkStream();
         if (packet.len > self.storage.len) return error.PacketTooLarge;
         if (overlaps(self.storage, packet)) return error.OverlappingBuffers;
-        const header = try validatePacket(packet);
+        const validated = try self.validatePacket(packet);
+        const header = validated.header;
         if (header.surface_id != self.surface_id or header.frame.surface_incarnation != self.incarnation)
             return error.WrongStream;
         if (header.seq <= self.latest.seq or header.frame.presentation_frame_id <= self.latest.frame.presentation_frame_id)
             return error.StaleFrame;
 
+        if (self.video) |*video| {
+            if (validated.media.flags == 0 and (video.needs_idr or header.seq - self.latest.seq != 1 or
+                !validated.media.sameVideoFormat(video.latest)))
+            {
+                // Do not accept reordered deltas after detecting a broken prediction chain.
+                video.needs_idr = true;
+                return error.KeyframeRequired;
+            }
+            video.latest = validated.media;
+            video.needs_idr = false;
+        }
         @memcpy(self.storage[0..packet.len], packet);
         self.latest = header;
         // Strictly increasing, nonzero wire sequences bound this local count.
@@ -166,22 +215,52 @@ pub const EtchFanout = struct {
         return if (self.published == 0) 0 else header_len + self.latest.payload_len;
     }
 
+    /// Call when a transport drops a delivery or a decoder is reset. The
+    /// discarded publication cannot subsequently prime a new decoder.
+    pub fn resetDecoder(self: *EtchFanout, client_id: u32) !void {
+        const i = try self.memberIndex(client_id);
+        const video = if (self.video) |*v| v else return error.UnsupportedCodec;
+        video.ready[i] = false;
+        self.members[i].consumed = self.published;
+    }
+
+    /// A host can request an early IDR instead of buffering a partial GOP.
+    pub fn needsKeyframe(self: *const EtchFanout, client_id: u32) !bool {
+        const i = try self.memberIndex(client_id);
+        const video = if (self.video) |*v| v else return error.UnsupportedCodec;
+        if (video.needs_idr) return true;
+        const behind = self.published - self.members[i].consumed;
+        if (behind != 0 and video.latest.flags != 0) return false;
+        return !video.ready[i] or behind > 1;
+    }
+
+    fn available(self: *const EtchFanout, i: usize) bool {
+        const behind = self.published - self.members[i].consumed;
+        if (behind == 0) return false;
+        if (self.video) |*video| {
+            if (video.latest.flags == 0) return video.ready[i] and behind == 1;
+        }
+        return true;
+    }
+
     pub fn pendingBytes(self: *const EtchFanout, client_id: u32) !usize {
         const i = try self.memberIndex(client_id);
-        return if (self.members[i].consumed == self.published) 0 else self.packetLen();
+        return if (self.available(i)) self.packetLen() else 0;
     }
 
     /// Returns a slice of out owned by the caller. On error no bytes or cursor
     /// change. A retry observes the newest packet, even if the old one expired.
     pub fn readLatest(self: *EtchFanout, client_id: u32, out: []u8) !?Delivery {
-        const member = &self.members[try self.memberIndex(client_id)];
-        if (member.consumed == self.published) return null;
+        const i = try self.memberIndex(client_id);
+        if (!self.available(i)) return null;
+        const member = &self.members[i];
         const len = self.packetLen();
         if (out.len < len) return error.BufferTooSmall;
         if (overlaps(self.storage, out[0..len])) return error.OverlappingBuffers;
         const skipped = self.published - member.consumed - 1;
         @memcpy(out[0..len], self.storage[0..len]);
         member.consumed = self.published;
+        if (self.video) |*video| video.ready[i] = true;
         return .{ .bytes = out[0..len], .header = self.latest, .coalesced = skipped };
     }
 
@@ -209,6 +288,10 @@ pub const EtchFanout = struct {
         std.hash.autoHash(&hash, @as(u32, @intCast(self.storage.len)));
         std.hash.autoHash(&hash, self.published);
         for (&self.members) |*member| std.hash.autoHash(&hash, member.*);
+        if (self.video) |*video| {
+            std.hash.autoHash(&hash, video.ready);
+            std.hash.autoHash(&hash, video.needs_idr);
+        }
         hash.update(self.storage[0..self.packetLen()]);
         return hash.final();
     }
@@ -221,7 +304,9 @@ pub const EtchFanout = struct {
         if (self.published == 0) {
             assert(std.meta.eql(self.latest, v2.MultiplexHeader{}));
         } else {
-            const header = validatePacket(self.storage[0..self.packetLen()]) catch unreachable;
+            const validated = self.validatePacket(self.storage[0..self.packetLen()]) catch unreachable;
+            const header = validated.header;
+            if (self.video) |*video| assert(std.meta.eql(video.latest, validated.media));
             assert(std.meta.eql(header, self.latest));
             assert(header.surface_id == self.surface_id and header.frame.surface_incarnation == self.incarnation);
         }
@@ -581,4 +666,167 @@ test "EtchFanout matches independent per-reader backlogs and peer state on cold 
     try runFanoutModel(0x3f8aec01, &first);
     try runFanoutModel(0x3f8aec01, &replay);
     try std.testing.expectEqualSlices(u64, &first, &replay);
+}
+
+const TestVideo = struct {
+    const caps: bridge.WireDeviceCaps = .{ .codec_mask = .{ .h264 = true } };
+    const media: bridge.MediaFramePayloadHeader = .{ .codec = .h264, .width = 1920, .height = 1080 };
+    const delta: bridge.MediaFramePayloadHeader = .{ .codec = .h264, .width = 1920, .height = 1080, .flags = 0 };
+    // Minimal framing fixtures. Decoding slice syntax is the endpoint's job.
+    const idr = "\x00\x00\x00\x01\x67\x64\x00\x2a\x00\x00\x01\x68\x80\x00\x00\x01\x65\x80";
+    const predicted = "\x00\x00\x01\x41\x80";
+
+    fn endpoint() !*bridge.MobileReviewBridge {
+        const value = try std.testing.allocator.create(bridge.MobileReviewBridge);
+        errdefer std.testing.allocator.destroy(value);
+        try value.initInPlace(7, caps);
+        return value;
+    }
+};
+
+test "H264: a slow client, late join, reset and source gap wait for configured IDR independently" {
+    const t = std.testing;
+    const host = try TestHost.create();
+    defer t.allocator.destroy(host);
+    const tx = try TestVideo.endpoint();
+    defer t.allocator.destroy(tx);
+    var channel = try EtchFanout.initH264(&host.hub, &tx.surface, &host.storage);
+    const fast = try host.hub.connect();
+    const slow = try host.hub.connect();
+    const late = try host.hub.connect();
+    const caps = TestVideo.caps.codec_mask;
+    try t.expectError(error.UnsupportedCodec, channel.subscribe(fast));
+    try t.expectError(error.UnsupportedCodec, channel.subscribeH264(fast, .{}));
+    try channel.subscribeH264(fast, caps);
+    try channel.subscribeH264(slow, caps);
+    try t.expect(try channel.needsKeyframe(fast));
+    var buf: [128]u8 = undefined;
+    var out: [128]u8 = undefined;
+    const key = try tx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf);
+    var legacy = try EtchFanout.init(&host.hub, &tx.surface, &host.storage);
+    try t.expectError(error.UnsupportedCodec, legacy.subscribeH264(fast, caps));
+    try t.expectError(error.UnsupportedCodec, legacy.publish(key));
+    try channel.publish(key);
+    try t.expectError(error.BufferTooSmall, channel.readLatest(fast, out[0..96]));
+    try t.expectEqualSlices(u8, key, (try channel.readLatest(fast, &out)).?.bytes);
+    try channel.subscribeH264(late, caps);
+    for (0..3) |_| {
+        const packet = try tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &buf);
+        try channel.publish(packet);
+        try t.expectEqualSlices(u8, packet, (try channel.readLatest(fast, &out)).?.bytes);
+        try t.expect(!try channel.needsKeyframe(fast));
+        for ([_]u32{ slow, late }) |client| {
+            try t.expect(try channel.needsKeyframe(client));
+            try t.expectEqual(0, try channel.pendingBytes(client));
+            try t.expect(try channel.readLatest(client, &out) == null);
+        }
+        channel.assertInvariants();
+    }
+    try channel.publish(try tx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf));
+    try t.expectEqual(4, (try channel.readLatest(slow, &out)).?.coalesced);
+    try t.expectEqual(3, (try channel.readLatest(late, &out)).?.coalesced);
+    _ = (try channel.readLatest(fast, &out)).?;
+    // The slow decoder is primed but misses a reference. It must not see
+    // a later delta, even though it previously consumed a configured key.
+    for (0..2) |_| {
+        try channel.publish(try tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &buf));
+        _ = (try channel.readLatest(fast, &out)).?;
+    }
+    try t.expect(try channel.needsKeyframe(slow));
+    try t.expectEqual(0, try channel.pendingBytes(slow));
+    try t.expect(try channel.readLatest(slow, &out) == null);
+    try channel.publish(try tx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf));
+    try t.expectEqual(2, (try channel.readLatest(slow, &out)).?.coalesced);
+    _ = (try channel.readLatest(fast, &out)).?;
+    _ = (try channel.readLatest(late, &out)).?;
+    try channel.resetDecoder(slow);
+    channel.unsubscribe(late);
+    try channel.subscribeH264(late, caps);
+    try channel.publish(try tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &buf));
+    try t.expect(try channel.readLatest(slow, &out) == null);
+    try t.expect(try channel.readLatest(late, &out) == null);
+    _ = (try channel.readLatest(fast, &out)).?;
+    var delayed: [128]u8 = undefined;
+    const missing = try tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &delayed);
+    const gap = try tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &buf);
+    try t.expectError(error.KeyframeRequired, channel.publish(gap));
+    try t.expectError(error.KeyframeRequired, channel.publish(missing));
+    try t.expect(try channel.needsKeyframe(fast));
+    try channel.publish(try tx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf));
+    for ([_]u32{ slow, fast, late }) |client| {
+        try t.expect(!try channel.needsKeyframe(client));
+        _ = (try channel.readLatest(client, &out)).?;
+    }
+    tx.recreate();
+    try t.expectError(error.ExpiredStream, channel.pendingBytes(fast));
+}
+
+test "H264: local opt-in, payload, format, decoder reset, receive gap and recreation" {
+    const t = std.testing;
+    const tx = try TestVideo.endpoint();
+    defer t.allocator.destroy(tx);
+    const rx = try TestVideo.endpoint();
+    defer t.allocator.destroy(rx);
+    var buf: [128]u8 = undefined;
+    try tx.initInPlace(7, .{});
+    _ = try tx.ingestPacket(try rx.encodeDeviceCapsPacket(TestVideo.caps, &buf));
+    try t.expectError(error.UnsupportedCodec, tx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf));
+    try t.expectError(error.UnsupportedCodec, tx.ingestPacket(try rx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf)));
+    try tx.initInPlace(7, TestVideo.caps);
+    try t.expectError(error.KeyframeRequired, tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &buf));
+    try t.expectError(error.InvalidAccessUnit, tx.encodeMediaFramePacket(TestVideo.media, TestVideo.predicted, false, &buf));
+    var bad = TestVideo.media;
+    bad.stride_bytes = 1;
+    try t.expectError(error.InvalidMediaHeader, tx.encodeMediaFramePacket(bad, TestVideo.idr, false, &buf));
+    bad.stride_bytes = 0;
+    bad.flags = 2;
+    try t.expectError(error.InvalidMediaHeader, tx.encodeMediaFramePacket(bad, TestVideo.idr, false, &buf));
+    try t.expectEqual(0, tx.tx_media_seq);
+    const key = try tx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf);
+    try t.expectEqual(.media_frame_accepted, (try rx.ingestPacket(key)).kind);
+    try t.expectEqual(.media_frame_dropped_stale, (try rx.ingestPacket(key)).kind);
+    var resized = TestVideo.delta;
+    resized.width = 1280;
+    try t.expectError(error.KeyframeRequired, tx.encodeMediaFramePacket(resized, TestVideo.predicted, false, &buf));
+    _ = try tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &buf);
+    try t.expectError(error.KeyframeRequired, rx.ingestPacket(try tx.encodeMediaFramePacket(TestVideo.delta, TestVideo.predicted, false, &buf)));
+    try t.expectEqual(1, rx.rx_media_seq);
+    resized.flags = 1;
+    _ = try rx.ingestPacket(try tx.encodeMediaFramePacket(resized, TestVideo.idr, false, &buf));
+    resized.flags = 0;
+    _ = try rx.ingestPacket(try tx.encodeMediaFramePacket(resized, TestVideo.predicted, false, &buf));
+    rx.resetH264();
+    try t.expectError(error.KeyframeRequired, rx.ingestPacket(try tx.encodeMediaFramePacket(resized, TestVideo.predicted, false, &buf)));
+    tx.recreate();
+    try t.expectError(error.KeyframeRequired, tx.encodeMediaFramePacket(resized, TestVideo.predicted, false, &buf));
+    try t.expectEqual(.media_frame_accepted, (try rx.ingestPacket(try tx.encodeMediaFramePacket(TestVideo.media, TestVideo.idr, false, &buf))).kind);
+}
+
+test "H264: fanout and receiver validate the wire independently of the encoder" {
+    const t = std.testing;
+    const host = try TestHost.create();
+    defer t.allocator.destroy(host);
+    const rx = try TestVideo.endpoint();
+    defer t.allocator.destroy(rx);
+    var channel = try EtchFanout.initH264(&host.hub, &host.surface, &host.storage);
+    const client = try host.hub.connect();
+    try channel.subscribeH264(client, TestVideo.caps.codec_mask);
+    const before = channel.stateHash64();
+    var raw: [128]u8 = undefined;
+    @memcpy(raw[64..96], &TestVideo.media.toBytes());
+    // Well-formed multiplex envelope, but no decoder configuration or IDR.
+    const end = 96 + TestVideo.predicted.len;
+    @memcpy(raw[96..end], TestVideo.predicted);
+    const mux = try v2.MultiplexHeader.init(.media_frame, 7, .{
+        .surface_incarnation = 9,
+        .presentation_frame_id = 1,
+    }, 1, raw[64..end]);
+    @memcpy(raw[0..64], &mux.toBytes());
+    try t.expectError(error.InvalidAccessUnit, channel.publish(raw[0..end]));
+    try t.expectError(error.InvalidAccessUnit, rx.ingestPacket(raw[0..end]));
+    try t.expectEqual(before, channel.stateHash64());
+    try t.expectEqual(0, rx.rx_media_seq);
+    const image = try (TestPacket{}).encode();
+    try t.expectError(error.UnsupportedCodec, channel.publish(&image));
+    try t.expectEqual(before, channel.stateHash64());
 }

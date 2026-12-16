@@ -1,5 +1,6 @@
 const std = @import("std");
 const etch_v2 = @import("etch_v2.zig");
+const h264 = @import("etch_h264.zig");
 const mobile = @import("mobile.zig");
 
 pub const MEDIA_HEADER_BYTES: usize = 32;
@@ -104,6 +105,21 @@ pub const MediaFramePayloadHeader = struct {
             const required: u64 = @as(u64, self.stride_bytes) * @as(u64, self.dirty_h);
             if (pixel_len < required) return error.InvalidMediaHeader;
         }
+    }
+
+    /// Validate encoded framing in addition to the generic media metadata.
+    pub fn validateH264(self: MediaFramePayloadHeader, bytes: []const u8) !void {
+        try self.validate(bytes.len);
+        if (self.codec != .h264 or self.flags > FLAG_KEYFRAME or self.stride_bytes != 0 or
+            self.dirty_x != 0 or self.dirty_y != 0 or self.dirty_w != 0 or self.dirty_h != 0)
+            return error.InvalidMediaHeader;
+        try h264.validate(bytes, self.flags == FLAG_KEYFRAME);
+    }
+
+    pub fn sameVideoFormat(self: MediaFramePayloadHeader, previous: MediaFramePayloadHeader) bool {
+        return self.codec == previous.codec and self.width == previous.width and
+            self.height == previous.height and self.dpr_x100 == previous.dpr_x100 and
+            self.orientation == previous.orientation;
     }
 
     pub fn toBytes(self: MediaFramePayloadHeader) [MEDIA_HEADER_BYTES]u8 {
@@ -448,6 +464,11 @@ pub const MobileReviewBridge = struct {
     rx_media_seq: u64 = 0,
     rx_reliable_seq: u64 = 0,
     stats: BridgeStats = .{},
+    // Local opt-in is immutable across incoming device-capability updates.
+    h264_enabled: bool = false,
+    tx_video: ?MediaFramePayloadHeader = null,
+    rx_video: ?MediaFramePayloadHeader = null,
+    rx_presentation: u64 = 0,
 
     pub fn init(surface_id: u32, caps: WireDeviceCaps) error{InvalidDeviceCaps}!MobileReviewBridge {
         var bridge: MobileReviewBridge = undefined;
@@ -470,12 +491,22 @@ pub const MobileReviewBridge = struct {
         self.rx_media_seq = 0;
         self.rx_reliable_seq = 0;
         self.stats = .{};
+        self.h264_enabled = caps.codec_mask.h264;
+        self.rx_presentation = 0;
+        self.resetH264();
         _ = self.mobile_state.setSafeAreaInsets(caps.safe_area, caps.orientation, caps.scaleFactor());
         _ = self.mobile_state.setKeyboardInset(caps.keyboard_inset_bottom, caps.keyboard_inset_bottom > 0.0);
         self.assertInvariants();
     }
 
+    /// Preserve replay watermarks but require fresh decoder configuration.
+    pub fn resetH264(self: *MobileReviewBridge) void {
+        self.tx_video = null;
+        self.rx_video = null;
+    }
+
     pub fn recreate(self: *MobileReviewBridge) void {
+        self.resetH264();
         self.surface.recreate();
         self.mobile_state.touches = @splat(.{});
         self.mobile_state.active_touch_count = 0;
@@ -503,8 +534,13 @@ pub const MobileReviewBridge = struct {
         frame_bytes: []const u8,
         retain_hit_test_snapshot: bool,
         out: []u8,
-    ) error{ InvalidMediaHeader, BufferTooSmall, PayloadTooLarge, OverlappingBuffers }![]u8 {
-        try media_hdr.validate(frame_bytes.len);
+    ) error{ InvalidMediaHeader, BufferTooSmall, PayloadTooLarge, OverlappingBuffers, UnsupportedCodec, InvalidAccessUnit, KeyframeRequired }![]u8 {
+        if (media_hdr.codec == .h264) {
+            if (!self.h264_enabled or !self.latest_caps.codec_mask.h264) return error.UnsupportedCodec;
+            try media_hdr.validateH264(frame_bytes);
+            if (media_hdr.flags == 0 and (self.tx_video == null or !media_hdr.sameVideoFormat(self.tx_video.?)))
+                return error.KeyframeRequired;
+        } else try media_hdr.validate(frame_bytes.len);
         const payload_len = MEDIA_HEADER_BYTES + frame_bytes.len;
         const total_len = 64 + payload_len;
         if (out.len < total_len) return error.BufferTooSmall;
@@ -534,6 +570,7 @@ pub const MobileReviewBridge = struct {
         @memcpy(out[0..64], &mux_bytes);
 
         self.tx_media_seq = next_seq;
+        self.tx_video = if (media_hdr.codec == .h264) media_hdr else null;
         self.stats.media_frames_published += 1;
         self.assertInvariants();
         return out[0..total_len];
@@ -646,6 +683,22 @@ pub const MobileReviewBridge = struct {
                         .media_header = media_hdr,
                     };
                 }
+                if (media_hdr.codec == .h264) {
+                    if (!self.h264_enabled) return error.UnsupportedCodec;
+                    try media_hdr.validateH264(payload[MEDIA_HEADER_BYTES..]);
+                    const same_stream = hdr.frame.surface_incarnation == self.rx_media_incarnation;
+                    if (hdr.frame.surface_incarnation == 0 or hdr.frame.presentation_frame_id == 0 or
+                        (same_stream and hdr.frame.presentation_frame_id <= self.rx_presentation))
+                        return error.StaleFrame;
+                    if (media_hdr.flags == 0 and (!same_stream or self.rx_video == null or
+                        hdr.seq - self.rx_media_seq != 1 or !media_hdr.sameVideoFormat(self.rx_video.?)))
+                    {
+                        self.rx_video = null;
+                        return error.KeyframeRequired;
+                    }
+                }
+                self.rx_video = if (media_hdr.codec == .h264) media_hdr else null;
+                self.rx_presentation = hdr.frame.presentation_frame_id;
                 self.rx_media_incarnation = hdr.frame.surface_incarnation;
                 self.rx_media_seq = hdr.seq;
                 self.stats.media_frames_accepted += 1;
@@ -673,6 +726,7 @@ pub const MobileReviewBridge = struct {
                     .device_caps => {
                         const caps = try WireDeviceCaps.fromBytes(payload);
                         self.rx_reliable_seq = hdr.seq;
+                        if (!caps.codec_mask.h264) self.tx_video = null;
                         self.latest_caps = caps;
                         self.surface.surface_capabilities = etch_v2.ActionCapabilities.fromU16(
                             self.host_caps.toU16() & caps.surface_caps.toU16(),
