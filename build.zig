@@ -37,6 +37,10 @@ pub fn build(b: *std.Build) void {
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.mjs"), "etch_v2_bridge.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.d.mts"), "etch_v2_bridge.d.mts");
 
+    inline for (.{ "replacement.mjs", "replacement.d.mts" }) |file| {
+        _ = web_files.addCopyFile(b.path("hosts/web/" ++ file), file);
+    }
+
     const header_files = b.addNamedWriteFiles("burin-headers");
     _ = header_files.addCopyFile(b.path("include/burin_components.h"), "burin_components.h");
     _ = header_files.addCopyFile(b.path("include/burin.h"), "burin.h");
@@ -450,6 +454,25 @@ pub fn build(b: *std.Build) void {
     wasm_step.dependOn(&install_wasm.step);
     wasm_step.dependOn(&install_web_mjs.step);
     wasm_step.dependOn(&install_web_dmts.step);
+
+    // Isolated policy per mounted region. Keep ordinary static HTML independent.
+    const replacement = b.addExecutable(.{
+        .name = "replacement",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/replacement_wasm.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    replacement.entry = .disabled;
+    replacement.rdynamic = true;
+    _ = web_files.addCopyFile(replacement.getEmittedBin(), "replacement.wasm");
+    const replacement_step = b.step("replacement", "Build the isolated Wasm replacement host and policy");
+    replacement_step.dependOn(&b.addInstallFileWithDir(replacement.getEmittedBin(), .{ .custom = "web" }, "replacement.wasm").step);
+    inline for (.{ "replacement.mjs", "replacement.d.mts" }) |file| {
+        replacement_step.dependOn(&b.addInstallFileWithDir(b.path("hosts/web/" ++ file), .{ .custom = "web" }, file).step);
+    }
+    web_host_step.dependOn(replacement_step);
 
     const workloads = b.addExecutable(.{
         .name = "web_workloads",
@@ -1260,6 +1283,7 @@ pub fn build(b: *std.Build) void {
         "src/wasm_bridge.zig",
         "src/wasm_etch_dom.zig",
         "src/wasm_island.zig",
+        "src/replacement.zig",
         "src/wasm_showcase.zig",
         "src/html.zig",
         "src/web_preview.zig",
@@ -1348,6 +1372,57 @@ pub fn build(b: *std.Build) void {
     ) orelse true;
     const test_web_step = b.step("test-web", "Build wasm32 module and run Node web host parity and DOM bounds tests");
     test_web_step.dependOn(wasm_step);
+
+    const run_replacement = b.addSystemCommand(&.{"node"});
+    run_replacement.addFileArg(b.path("tests/web_replacement.mjs"));
+    run_replacement.addArtifactArg(replacement);
+    const native_step = b.step("test-replacement-native", "Exercise the native Wasm engine with -Dwasmtime-lib=<absolute path>");
+    const native_runner: ?*std.Build.Step.Run = if (b.option([]const u8, "wasmtime-lib", "Absolute path to the native Wasmtime shared library")) |engine_path| blk: {
+        const harness = b.addExecutable(.{
+            .name = "test-replacement-native",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/replacement_native.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        harness.root_module.addImport("replacement_native", b.createModule(.{
+            .root_source_file = b.path("src/replacement_native.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }));
+        const run = b.addRunArtifact(harness);
+        run.addArg(engine_path);
+        native_step.dependOn(&run.step);
+        break :blk run;
+    } else blk: {
+        native_step.dependOn(&b.addFail("Provide -Dwasmtime-lib=<absolute path to Wasmtime shared library>").step);
+        break :blk null;
+    };
+    inline for (0..5) |index| {
+        const settings = b.addOptions();
+        settings.addOption(u32, "variant", index);
+        const fixture = b.addExecutable(.{
+            .name = b.fmt("replacement-{d}", .{index}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/replacement_fixture.zig"),
+                .target = wasm_target,
+                .optimize = .ReleaseSmall,
+            }),
+        });
+        fixture.root_module.addOptions("settings", settings);
+        fixture.root_module.addImport("replacement", b.createModule(.{ .root_source_file = b.path("src/replacement.zig"), .target = wasm_target, .optimize = .ReleaseSmall }));
+        fixture.entry = .disabled;
+        fixture.rdynamic = true;
+        run_replacement.addArtifactArg(fixture);
+        if (native_runner) |run| run.addArtifactArg(fixture);
+    }
+    const test_replacement = b.step("test-replacement", "Exercise live Wasm module replacement");
+    test_replacement.dependOn(&run_replacement.step);
+    const policy_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/replacement_wasm.zig"), .target = b.graph.host }) }));
+    test_replacement.dependOn(&policy_tests.step);
+    test_web_step.dependOn(test_replacement);
 
     const run_web_parity = b.addSystemCommand(&.{"node"});
     run_web_parity.addFileArg(b.path("tests/web_parity.mjs"));
