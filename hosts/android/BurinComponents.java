@@ -11,6 +11,7 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
@@ -21,6 +22,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.HashSet;
 
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
@@ -47,9 +49,53 @@ public final class BurinComponents extends ScrollView {
     private static native byte[] payload(boolean body);
 
     private final Effects effects;
-    private final ArrayDeque<LinearLayout> parents = new ArrayDeque<>();
+    private final ArrayDeque<Slot> parents = new ArrayDeque<>();
     private final HashSet<EditText> rejected = new HashSet<>();
-    private int generation;
+    // The native ABI owns one UI-thread model. Never let a superseded Activity
+    // or a removed control write into its successor, even during a rebuild.
+    private static Object activeOwner;
+    private final Object owner = new Object();
+    private boolean rendering;
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        activeOwner = owner;
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        if (activeOwner == owner) activeOwner = null;
+        super.onDetachedFromWindow();
+    }
+
+    private boolean live(View view) {
+        return !rendering && activeOwner == owner && view.isAttachedToWindow();
+    }
+
+    // Each mounted child owns its render inputs. A changed ancestor (including
+    // the page path or form action) replaces its whole subtree. A compatible
+    // sibling keeps its native identity, selection and InputConnection.
+    private static final class Slot {
+        final int role, id;
+        final String label, value;
+        final int[] style;
+        LinearLayout box;
+        EditText editor;
+        int next;
+
+        Slot(int role, int id, String label, String value, int[] style) {
+            this.role = role;
+            this.id = id;
+            this.label = label;
+            this.value = role == TEXTAREA ? null : value;
+            this.style = style;
+        }
+
+        boolean matches(int role, int id, String label, String value, int[] style) {
+            return this.role == role && this.id == id && this.label.equals(label)
+                    && Arrays.equals(this.style, style)
+                    && (editor == null ? value.equals(this.value) : value.contentEquals(editor.getText()));
+        }
+    }
 
     public BurinComponents(Context context, Effects effects) {
         super(context);
@@ -69,17 +115,22 @@ public final class BurinComponents extends ScrollView {
     }
 
     private void rebuild() {
-        generation++;
-        rejected.clear();
-        removeAllViews();
-        if (!render() || !parents.isEmpty() || getChildCount() != 1) {
+        rendering = true;
+        boolean ok;
+        try {
+            ok = render() && parents.isEmpty() && getChildCount() == 1;
+        } finally {
+            rendering = false;
+        }
+        if (!ok) {
+            rejected.clear();
             parents.clear();
             removeAllViews();
             TextView error = new TextView(getContext());
             error.setText("Unable to display the component tree.");
             addView(error);
         }
-        scrollTo(0, 0);
+        if (!hasFocus()) scrollTo(0, 0);
     }
 
     private void perform(int id) {
@@ -145,42 +196,65 @@ public final class BurinComponents extends ScrollView {
         }
     }
 
-    private void attach(View child) {
-        LinearLayout parent = parents.peek();
+    private void attach(View child, Slot slot) {
+        child.setTag(slot);
+        Slot parent = parents.peek();
         if (parent == null) {
             addView(child, MATCH_PARENT, WRAP_CONTENT);
             return;
         }
-        boolean row = parent.getOrientation() == LinearLayout.HORIZONTAL;
+        boolean row = parent.box.getOrientation() == LinearLayout.HORIZONTAL;
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 row ? WRAP_CONTENT : MATCH_PARENT, WRAP_CONTENT);
-        if (parent.getChildCount() > 0) {
-            int gap = (int)parent.getTag();
+        int index = parent.next - 1;
+        if (index > 0) {
+            int gap = dp(parent.style[GAP]);
             if (row) params.setMarginStart(gap);
             else params.topMargin = gap;
         }
-        parent.addView(child, params);
+        parent.box.addView(child, index, params);
     }
 
-    // Called synchronously by render(). No tree snapshots survive this traversal.
+    // JNI supplies fresh arrays for every element. No native references escape.
     private void append(int role, int id, byte[] text, byte[] value, int[] s) {
         if (role == END) {
-            parents.pop();
+            Slot parent = parents.pop();
+            int extra = parent.box.getChildCount() - parent.next;
+            if (extra > 0) parent.box.removeViews(parent.next, extra);
             return;
         }
         Context context = getContext();
         String label = new String(text, UTF_8);
-        int current = generation;
+        String data = new String(value, UTF_8);
+        Slot parent = parents.peek();
+        ViewGroup container = parent == null ? this : parent.box;
+        int index = parent == null ? 0 : parent.next++;
+        View previous = container.getChildAt(index);
+        if (previous != null) {
+            if (previous.getTag() instanceof Slot) {
+                Slot old = (Slot)previous.getTag();
+                if (old.matches(role, id, label, data, s)) {
+                    if (old.box != null) {
+                        old.next = 0;
+                        parents.push(old);
+                    }
+                    return;
+                }
+            }
+            container.removeViewAt(index);
+        }
+        Slot slot = new Slot(role, id, label, data, s);
         switch (role) {
             case APP: case NAV: case PAGE: case PANEL: case COLUMN: case ROW: case CARD: case FORM:
                 LinearLayout box = new LinearLayout(context);
                 boolean horizontal = role == ROW || role == NAV;
                 box.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
                 box.setGravity(Gravity.TOP | gravity(s[ALIGN]));
-                box.setTag(dp(s[GAP]));
+                slot.box = box;
                 // Extend the app background under the window insets without painting it twice.
                 if (role == APP && s[RADIUS] == 0) {
                     setBackgroundColor(Integer.rotateRight(s[BG], 8));
+                    s = s.clone();
                     s[BG] = 0;
                 } else if (role == APP) {
                     setBackground(null);
@@ -191,24 +265,25 @@ public final class BurinComponents extends ScrollView {
                     HorizontalScrollView scroll = new HorizontalScrollView(context);
                     scroll.setFillViewport(true);
                     scroll.addView(box, WRAP_CONTENT, WRAP_CONTENT);
-                    attach(scroll);
+                    attach(scroll, slot);
                 } else {
-                    attach(box);
+                    attach(box, slot);
                 }
-                parents.push(box);
+                parents.push(slot);
                 return;
             case TEXTAREA:
                 EditText field = new EditText(context);
                 field.setId(View.generateViewId());
                 field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
-                field.setText(new String(value, UTF_8));
+                slot.editor = field;
+                field.setText(data);
                 style(field, s);
                 field.addTextChangedListener(new TextWatcher() {
                     public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
                     public void onTextChanged(CharSequence t, int start, int before, int count) {}
                     public void afterTextChanged(Editable t) {
                         // Forward composing text without replacing the Editable or its spans.
-                        if (generation != current) return;
+                        if (!live(field)) return;
                         if (edit(id, t.toString().getBytes(UTF_8))) {
                             if (rejected.remove(field)) field.setError(null);
                         } else {
@@ -218,7 +293,7 @@ public final class BurinComponents extends ScrollView {
                     }
                 });
                 if (label.isEmpty()) {
-                    attach(field);
+                    attach(field, slot);
                 } else {
                     LinearLayout group = new LinearLayout(context);
                     group.setOrientation(LinearLayout.VERTICAL);
@@ -234,7 +309,7 @@ public final class BurinComponents extends ScrollView {
                             MATCH_PARENT, WRAP_CONTENT);
                     params.topMargin = dp(s[GAP]);
                     group.addView(field, params);
-                    attach(group);
+                    attach(group, slot);
                 }
                 return;
             case LINK: case SUBMIT:
@@ -243,9 +318,9 @@ public final class BurinComponents extends ScrollView {
                 button.setText(label);
                 style(button, s);
                 button.setOnClickListener(v -> {
-                    if (generation == current) perform(id);
+                    if (live(v)) perform(id);
                 });
-                attach(button);
+                attach(button, slot);
                 return;
             case HEADING: case TITLE: case TEXT: case CAPTION:
                 TextView leaf = new TextView(context);
@@ -253,7 +328,7 @@ public final class BurinComponents extends ScrollView {
                 style(leaf, s);
                 if (Build.VERSION.SDK_INT >= 28 && (role == HEADING || role == TITLE))
                     leaf.setAccessibilityHeading(true);
-                attach(leaf);
+                attach(leaf, slot);
         }
     }
 }

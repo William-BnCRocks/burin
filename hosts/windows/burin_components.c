@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <wchar.h>
 #include "burin_components.h"
 
 typedef void (*BurinEffect)(void *context, int action, const char *path, const char *body);
@@ -36,6 +37,7 @@ typedef struct {
     unsigned count;
     int dpi, offset, wheel;
     BOOL building;
+    HWND editor, next_focus;
 } View;
 
 static int px(View *v, int points) {
@@ -97,9 +99,17 @@ static BOOL save_edit(Item *it) {
 
 static LRESULT CALLBACK edit_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Item *it = (Item *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    // Clicking a link focuses its BUTTON before BN_CLICKED reaches the view.
+    if (msg == WM_KILLFOCUS) {
+        View *v = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
+        if (v && !v->building) {
+            v->editor = h;
+            v->next_focus = (HWND)wp;
+        }
+    }
     if (msg == WM_IME_STARTCOMPOSITION) it->composing = TRUE;
     LRESULT result = CallWindowProcW(it->edit_proc, h, msg, wp, lp);
-    if (msg == WM_IME_ENDCOMPOSITION) {
+    if (msg == WM_IME_ENDCOMPOSITION && (Item *)GetWindowLongPtrW(h, GWLP_USERDATA) == it) {
         it->composing = FALSE;
         it->dirty = TRUE;
         save_edit(it);
@@ -129,7 +139,44 @@ static HWND widget(View *v, Item *it, LPCWSTR kind, LPCWSTR text, DWORD style) {
     return h;
 }
 
-static BOOL build(View *v, const BurinElement *tree, unsigned index, COLORREF base, int depth) {
+// Compare the full native value, including CRLF. A clean editor may be
+// out of date when the application changed the field through burin_ui_edit.
+static BOOL matches_value(HWND h, const WCHAR *value) {
+    SetLastError(0);
+    int len = GetWindowTextLengthW(h);
+    if ((!len && GetLastError()) || len == INT_MAX || (size_t)len != wcslen(value)) return FALSE;
+    if (!len) return TRUE;
+    WCHAR *live = calloc((size_t)len + 1, sizeof *live);
+    if (!live) return FALSE;
+    BOOL matches = GetWindowTextW(h, live, len + 1) == len && !wcscmp(live, value);
+    free(live);
+    return matches;
+}
+
+// Field ids are unique across the application. Only reuse matching fields
+// with compatible creation-time alignment. Activation blocks composition.
+static BOOL reuse_editor(View *v, View *previous, Item *it, const WCHAR *value) {
+    for (unsigned i = 0; i < previous->count; ++i) {
+        Item *old = &previous->items[i];
+        if (old->s.role != BURIN_TEXTAREA || old->s.id != it->s.id ||
+            old->s.align != it->s.align || !old->control) continue;
+        HWND h = old->control;
+        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old || !matches_value(h, value)) return FALSE;
+        // The new page may have a different number of preceding siblings.
+        if (!SetWindowLongPtrW(h, GWLP_ID, 101 + 2*(it-v->items))) return FALSE;
+        if (!SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
+        it->control = h;
+        it->edit_proc = old->edit_proc;
+        it->font = old->font;
+        old->control = NULL;
+        old->font = NULL;
+        SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned index, COLORREF base, int depth) {
     if (index >= v->count || depth > 128) return FALSE;
     Item *it = &v->items[index];
     BurinElement s = tree[index];
@@ -148,7 +195,7 @@ static BOOL build(View *v, const BurinElement *tree, unsigned index, COLORREF ba
                 ++it->next;
                 return TRUE;
             }
-            if (!build(v, tree, child, it->bg, depth+1)) return FALSE;
+            if (!build(v, previous, tree, child, it->bg, depth+1)) return FALSE;
             it->next = v->items[child].next;
             ++it->children;
         }
@@ -166,6 +213,10 @@ static BOOL build(View *v, const BurinElement *tree, unsigned index, COLORREF ba
     if (s.role == BURIN_TEXTAREA) {
         WCHAR *value = wide(s.value, TRUE);
         if (!value) return FALSE;
+        if (reuse_editor(v, previous, it, value)) {
+            free(value);
+            return TRUE;
+        }
         it->control = widget(v, it, L"EDIT", value, WS_TABSTOP | WS_VSCROLL |
             ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN |
             (s.align == 1 ? ES_CENTER : s.align == 2 ? ES_RIGHT : ES_LEFT));
@@ -291,8 +342,17 @@ static void box(View *v, HDC dc, Item *it, RECT r, BOOL pressed) {
     SelectObject(dc, pen);
 }
 
-static void button(View *v, DRAWITEMSTRUCT *d) {
-    Item *it = (Item *)GetWindowLongPtrW(d->hwndItem, GWLP_USERDATA);
+// Notifications may outlive a page. Resolve only children of the current
+// tree, never an arbitrary or retired window's user data.
+static Item *current_item(View *v, HWND child) {
+    if (v->building || !child || GetParent(child) != v->window) return NULL;
+    unsigned slot = (unsigned)GetDlgCtrlID(child) - 100u;
+    if (slot / 2 >= v->count) return NULL;
+    Item *it = &v->items[slot / 2];
+    return child == it->control || child == it->label ? it : NULL;
+}
+
+static void button(View *v, Item *it, DRAWITEMSTRUCT *d) {
     HDC dc = d->hDC;
     int saved = SaveDC(dc);
     RECT r = d->rcItem;
@@ -324,14 +384,19 @@ static void error(View *v, LPCWSTR message) {
 
 static BOOL rebuild(View *v) {
     v->building = TRUE;
-    clear(v);
+    View previous = *v;
+    HWND restore = v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
+    v->editor = v->next_focus = NULL;
+    v->items = NULL;
+    v->count = 0;
     uint32_t count = 0;
     const BurinElement *tree = burin_ui_elements(&count);
     if (tree && count && tree->role == BURIN_APP && (v->items = calloc(count, sizeof(Item)))) {
         v->count = count;
-        if (!build(v, tree, 0, GetSysColor(COLOR_WINDOW), 0) || v->items->next != count)
+        if (!build(v, &previous, tree, 0, GetSysColor(COLOR_WINDOW), 0) || v->items->next != count)
             clear(v);
     }
+    clear(&previous);
     fonts(v);
     v->building = FALSE;
     if (!v->count) {
@@ -340,6 +405,8 @@ static BOOL rebuild(View *v) {
         return FALSE;
     }
     arrange(v, 0);
+    Item *editor = current_item(v, restore);
+    if (editor && editor->s.role == BURIN_TEXTAREA) SetFocus(restore);
     return TRUE;
 }
 
@@ -430,26 +497,31 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(h, &ps);
         return 0;
     }
-    case WM_DRAWITEM:
-        if (v->building) return FALSE;
-        button(v, (DRAWITEMSTRUCT *)lp);
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT *draw = (DRAWITEMSTRUCT *)lp;
+        Item *it = draw ? current_item(v, draw->hwndItem) : NULL;
+        if (!it || (it->s.role != BURIN_LINK && it->s.role != BURIN_SUBMIT)) return FALSE;
+        button(v, it, draw);
         return TRUE;
+    }
     case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: {
-        Item *it = (Item *)GetWindowLongPtrW((HWND)lp, GWLP_USERDATA);
+        Item *it = current_item(v, (HWND)lp);
         if (!it) break;
         SetTextColor((HDC)wp, it->fg);
         SetBkColor((HDC)wp, it->bg);
         return (LRESULT)it->brush;
     }
     case WM_COMMAND: {
-        if (!lp || v->building) return 0;
-        Item *it = (Item *)GetWindowLongPtrW((HWND)lp, GWLP_USERDATA);
-        if (!it) return 0;
+        Item *it = current_item(v, (HWND)lp);
+        if (!it || it->control != (HWND)lp || LOWORD(wp) != GetDlgCtrlID(it->control)) return 0;
         int event = HIWORD(wp);
-        if (event == EN_CHANGE && it->s.role == BURIN_TEXTAREA) {
+        if (event == BN_KILLFOCUS && it->control == v->next_focus) {
+            v->editor = v->next_focus = NULL;
+        } else if (event == EN_CHANGE && it->s.role == BURIN_TEXTAREA) {
             it->dirty = TRUE;
             if (!it->composing) save_edit(it);
         } else if (event == BN_CLICKED && (it->s.role == BURIN_LINK || it->s.role == BURIN_SUBMIT)) {
+            if (v->next_focus != it->control) v->editor = v->next_focus = NULL;
             activate(v, it->s.id);
         } else if (event == EN_SETFOCUS || event == BN_SETFOCUS) {
             RECT r;

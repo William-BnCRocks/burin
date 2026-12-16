@@ -148,6 +148,21 @@ linked library, 128 distinct action IDs, eight 4096-byte UTF-8 fields,
 Use stable nonzero IDs across the whole app. The widget stream owns 256 KiB
 of string storage. Oversized trees fail instead of rendering partial controls.
 
+### Keeping a draft open across navigation
+
+Keep an editor that belongs to several routes in a stable place outside the
+page, as the compose panel does in [navigation.zig](navigation.zig). Give the
+field one ID and keep its parent structure, style and label stable. The native
+hosts can then keep the editor and its selection while the page changes.
+A page-specific editor can be retired along with its page. An incoming model
+value that differs from the committed draft can also require replacement.
+
+Let the platform finish text composition. Some hosts defer navigation until
+composition ends. Avoid resetting the model or remounting the application on
+each route change. The Apple adapters share
+[the projection snapshot](../hosts/apple_component_snapshot.h). Include that
+header alongside the host sources when copying an adapter into a build.
+
 For custom drawing, `ui.draw.drawScrolled` emits a frame into a Burin
 DrawBuilder and publishes accessible actions. `ui.input.Input` routes
 desktop, touch and committed text events into the same state. Existing GPU

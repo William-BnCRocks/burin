@@ -5,17 +5,27 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.widget.EditText;
+import android.widget.TextView;
+
+import java.lang.reflect.Method;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
 
 /** Emulator test activity. Package with the Postmark JNI library as libburinui.so. */
 public final class ComponentSmoke extends Activity {
     static { System.loadLibrary("burinui"); }
-    private boolean sent;
+    private String submitted;
+    private BurinComponents root;
+    private EditText priorEditor;
 
     private static View find(View view, String label) {
         if (label == null && view instanceof EditText) return view;
-        if (view instanceof Button && ((Button)view).getText().toString().equals(label)) return view;
+        if (view instanceof TextView && ((TextView)view).getText().toString().equals(label)) return view;
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup)view;
             for (int i = 0; i < group.getChildCount(); i++) {
@@ -26,27 +36,78 @@ public final class ComponentSmoke extends Activity {
         return null;
     }
 
+    private EditText editor() { return (EditText)find(root, null); }
+
+    private void expectSubmission(String encoded) {
+        submitted = null;
+        find(root, "Send").performClick();
+        if (!("body=" + encoded + "&intent=send").equals(submitted))
+            throw new AssertionError("submission: " + submitted);
+    }
+
+    private void navigate() {
+        EditText field = editor();
+        field.setShowSoftInputOnFocus(false);
+        field.requestFocus();
+        InputConnection input = field.onCreateInputConnection(new EditorInfo());
+        input.setSelection(0, field.length());
+        input.commitText("Blue & ", 1);
+        input.setComposingText("green", 1);
+        AccessibilityNodeInfo before = field.createAccessibilityNodeInfo();
+        find(root, "Sent").performClick();
+        if (find(root, "Re: Winter issue") == null || find(root, "December dispatch") != null)
+            throw new AssertionError("page content");
+        if (field != editor() || !field.hasFocus() || field.getSelectionStart() != 12 ||
+                field.getSelectionEnd() != 12 || !before.equals(field.createAccessibilityNodeInfo()) ||
+                BaseInputConnection.getComposingSpanStart(field.getText()) != 7 ||
+                BaseInputConnection.getComposingSpanEnd(field.getText()) != 12)
+            throw new AssertionError("navigation interrupted the editor");
+        input.commitText("gold", 1);
+        if (!"Blue & gold".contentEquals(field.getText())) throw new AssertionError("IME commit");
+        View send = find(root, "Send");
+        RippleDrawable ripple = (RippleDrawable)send.getBackground();
+        GradientDrawable shape = (GradientDrawable)ripple.getDrawable(0);
+        if (shape.getColor().getDefaultColor() != 0xff143f3f ||
+                shape.getCornerRadius() != Math.round(14 * getResources().getDisplayMetrics().density))
+            throw new AssertionError("stamp style");
+        expectSubmission("Blue+%26+gold");
+
+        // Simulate an independent model edit via the real JNI binding. Postmark's body id is 4.
+        try {
+            Method edit = BurinComponents.class.getDeclaredMethod("edit", int.class, byte[].class);
+            edit.setAccessible(true);
+            if (!(boolean)edit.invoke(null, 4, "changed".getBytes(UTF_8)))
+                throw new AssertionError("model edit");
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        find(root, "Inbox").performClick();
+        if (editor() == field || !"changed".contentEquals(editor().getText()))
+            throw new AssertionError("stale model value");
+        field.setText("late");
+        expectSubmission("changed");
+        priorEditor = editor();
+        recreate();
+    }
+
+    @Override public Object onRetainNonConfigurationInstance() { return priorEditor; }
+
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
-        BurinComponents root = new BurinComponents(this, (kind, path, body) -> {
-            sent = kind == 3 && "/messages".equals(path) && "body=Blue+%26+gold&intent=send".equals(body);
+        EditText detached = (EditText)getLastNonConfigurationInstance();
+        if (state != null && detached == null) throw new AssertionError("missing prior Activity");
+        root = new BurinComponents(this, (kind, path, body) -> {
+            if (kind == 3 && "/messages".equals(path)) submitted = body;
         });
         setContentView(root);
         root.post(() -> {
-            EditText field = (EditText)find(root, null);
-            field.setText("Blue & gold");
-            find(root, "Sent").performClick();
-            EditText after = (EditText)find(root, null);
-            if (field == after || !"Blue & gold".equals(after.getText().toString()))
-                throw new AssertionError("navigation");
-            View send = find(root, "Send");
-            RippleDrawable ripple = (RippleDrawable)send.getBackground();
-            GradientDrawable shape = (GradientDrawable)ripple.getDrawable(0);
-            if (shape.getColor().getDefaultColor() != 0xff143f3f ||
-                    shape.getCornerRadius() != Math.round(14 * getResources().getDisplayMetrics().density))
-                throw new AssertionError("stamp style");
-            send.performClick();
-            if (!sent) throw new AssertionError("submission");
+            if (detached == null) {
+                navigate();
+                return;
+            }
+            if (detached.isAttachedToWindow()) throw new AssertionError("old Activity still attached");
+            detached.setText("late");
+            expectSubmission("changed");
             android.util.Log.i("BurinSmoke", "Android palette, navigation and submission passed");
         });
     }
