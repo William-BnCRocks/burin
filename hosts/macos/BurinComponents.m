@@ -185,10 +185,12 @@ static NSTextField *Label(BurinElement e) {
     BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
     BOOL sameShell = [_snapshot matchesShell:next];
     if (sameShell && [_snapshot matchesPage:next]) return;
-    BOOL pageOnly = sameShell && _page && next.pageRange.length;
+    NSUInteger pageIndex = NSNotFound;
+    if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
+        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
+    BOOL pageOnly = pageIndex != NSNotFound;
     _snapshot = next;
     NSMutableArray<NSStackView *> *parents = [NSMutableArray array];
-    NSUInteger pageIndex = 0;
     // Clear outgoing delegates before detaching controls can end editing.
     for (BurinEditor *field in [_fields copy]) {
         if (pageOnly && ![field isDescendantOf:_page]) continue;
@@ -197,7 +199,6 @@ static NSTextField *Label(BurinElement e) {
         [_rejectedFields removeObject:field];
     }
     if (pageOnly) {
-        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
         [_root removeArrangedSubview:_page];
         [_page removeFromSuperview];
         [parents addObject:_root];
@@ -225,10 +226,10 @@ static NSTextField *Label(BurinElement e) {
                     _root = stack;
                     self.layer.backgroundColor = Color(e.background).CGColor;
                     stack.layer.backgroundColor = NULL;
-                } else if (pageOnly && e.role == BURIN_PAGE) {
+                } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
                     Insert(parent, stack, pageIndex);
                 } else Add(parent, stack);
-                if (e.role == BURIN_PAGE) _page = stack;
+                if (e.role == BURIN_PAGE && parent == _root) _page = stack;
                 [parents addObject:stack];
                 break;
             }

@@ -27,9 +27,10 @@ static NSString *String(const char *s) {
     NSMutableArray *shell = [NSMutableArray array];
     NSMutableArray *page = [NSMutableArray array];
     NSMutableArray *target = shell;
-    unsigned depth = 0;
+    unsigned depth = 0, pages = 0;
     for (uint32_t i = 0; i < count; ++i) {
         BurinElement e = items[i];
+        if (e.role == BURIN_PAGE) ++pages;
         if (e.role == BURIN_PAGE && depth == 1) {
             _pageRange.location = i;
             [shell addObject:NSNull.null];
@@ -51,12 +52,15 @@ static NSString *String(const char *s) {
                 break;
             case BURIN_END:
                 if (--depth == 1 && target == page) {
-                    _pageRange.length = page.count;
+                    _pageRange.length = i + 1 - _pageRange.location;
                     target = shell;
                 }
                 break;
         }
     }
+    // Only one direct page can be replaced independently. Siblings or
+    // nested pages still participate in equality, but refresh as a full tree.
+    if (pages != 1) _pageRange = NSMakeRange(0, 0);
     _shell = shell;
     _page = page;
     return self;
