@@ -230,6 +230,10 @@ export interface EtchFrameEvent {
 
 export interface EtchV2MobileBridgeOptions {
     surfaceId?: number;
+    /** Opt into low-delay Annex B H.264 on a dedicated canvas. Video is drawn
+     * directly, without raw onFrame/sandbox delivery. The default caps mask
+     * adds H.264 when WebCodecs is available. Explicit masks can disable it. */
+    h264Canvas?: HTMLCanvasElement | OffscreenCanvas | null;
     transport?: { send(data: Uint8Array): void } | null;
     sandboxTarget?: { postMessage(message: unknown, targetOrigin: string, transfer?: Transferable[]): void } | null;
     targetOrigin?: string;
@@ -267,6 +271,7 @@ export class EtchV2MobileBridge {
     closed: boolean;
     stats: {
         mediaFramesReceived: number;
+        videoFramesPresented: number;
         mediaFramesDroppedStale: number;
         reliableSent: number;
         malformedDropped: number;
@@ -275,7 +280,7 @@ export class EtchV2MobileBridge {
 
     constructor(options?: EtchV2MobileBridgeOptions);
     attachWebSocket(ws: WebSocket): void;
-    ingestWirePacket(rawBytes: Uint8Array | ArrayBufferLike): EtchFrameEvent | DecodedMultiplexPacket | { dropped: true; reason: string; seq: bigint } | null;
+    ingestWirePacket(rawBytes: Uint8Array | ArrayBufferLike): EtchFrameEvent | DecodedMultiplexPacket | { queued: true; seq: bigint } | { dropped: true; reason: string; seq: bigint } | null;
     sendDeviceCaps(caps: DeviceCaps): Uint8Array;
     sendTouchBatch(batch: TouchBatchInput, frameOverride?: FrameIdentity | null): Uint8Array;
     sendSemanticAction(action: SemanticActionInput, frameOverride?: FrameIdentity | null): Uint8Array;

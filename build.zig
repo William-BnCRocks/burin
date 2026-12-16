@@ -61,6 +61,10 @@ pub fn build(b: *std.Build) void {
     );
     web_host_step.dependOn(&install_web_mjs.step);
     web_host_step.dependOn(&install_web_dmts.step);
+    inline for (.{ "etch_v2_bridge.mjs", "etch_v2_bridge.d.mts" }) |file| {
+        const bridge = b.addInstallFileWithDir(b.path("hosts/web/" ++ file), .{ .custom = "web" }, file);
+        web_host_step.dependOn(&bridge.step);
+    }
 
     const lib = addCAbiLibrary(b, "burin", target, optimize);
     lib.installHeader(b.path("include/burin.h"), "burin.h");
@@ -1188,6 +1192,7 @@ pub fn build(b: *std.Build) void {
         "src/etch_dom_patch.zig",
         "src/etch_v2.zig",
         "src/etch_v2_bridge.zig",
+        "src/etch_h264.zig",
         "src/reflect.zig",
     });
     if (enable_sluice) {
