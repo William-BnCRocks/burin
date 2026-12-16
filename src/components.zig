@@ -20,6 +20,12 @@ pub const Link = struct { id: u32, label: Text, path: Text, external: bool = fal
 pub const Field = struct { id: u32, name: Text, label: Text, required: bool = false };
 pub const Button = struct { id: u32, label: Text, name: Text, value: Text, validate: bool = true };
 pub const Form = struct { action: Text, children: []const Node };
+pub const InputKind = enum { text, email, search };
+pub const Input = struct { id: u32, name: Text, label: Text, kind: InputKind = .text, value: Text = "", required: bool = false };
+pub const Option = struct { value: Text, label: Text, selected: bool = false };
+pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false };
+pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "on", checked: bool = false, required: bool = false };
+pub const Disclosure = struct { summary: Text, children: []const Node, open: bool = false };
 pub const Node = union(enum) {
     styled: Styled,
     heading: Text,
@@ -33,6 +39,12 @@ pub const Node = union(enum) {
     form: Form,
     textarea: Field,
     submit: Button,
+    input: Input,
+    select: Select,
+    checkbox: Checkbox,
+    disclosure: Disclosure,
+    alert: Text,
+    status: Text,
 };
 pub const Page = struct { path: Text, title: Text, children: []const Node };
 pub const App = struct {
@@ -44,7 +56,7 @@ pub const App = struct {
     pages: []const Page,
     panel: []const Node = &.{},
 };
-pub const Role = enum(u32) { end, app, nav, page, panel, column, row, card, heading, title, text, caption, link, form, textarea, submit };
+pub const Role = enum(u32) { end, app, nav, page, panel, column, row, card, heading, title, text, caption, link, form, textarea, submit, input, select, checkbox, disclosure, alert, status };
 pub const Align = enum(u16) { start, center, end };
 /// Packed colors are 0xRRGGBBAA. Dimensions are logical units.
 pub const Style = struct {
@@ -123,8 +135,8 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
             r.min_height = 44;
             r.weight = 600;
         },
-        .textarea => {
-            r.min_height = 104;
+        .textarea, .input, .select => {
+            r.min_height = if (role == .textarea) 104 else 44;
             r.padding = 10;
             r.background = paper;
             r.border = accent;
@@ -139,6 +151,28 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
             r.background = accent;
             r.foreground = palette.on_accent;
             r.radius = 8;
+        },
+        .checkbox => {
+            r.min_height = 44;
+            r.gap = 8;
+        },
+        .disclosure => {
+            r.min_height = 44;
+            r.padding = 10;
+            r.gap = 10;
+            r.border = accent;
+            r.border_width = 1;
+            r.radius = 6;
+        },
+        .alert, .status => {
+            r.background = palette.panel;
+            r.padding = 10;
+            r.radius = 6;
+            if (role == .alert) {
+                r.weight = 600;
+                r.border = accent;
+                r.border_width = 1;
+            }
         },
         else => {},
     }
@@ -198,6 +232,13 @@ const Check = struct {
         self.ids[self.count] = id;
         self.count += 1;
     }
+    fn field(self: *Check, id: u32, label: Text, field_name: Text, in_form: bool) !void {
+        if (!in_form) return error.MissingForm;
+        try self.add(id, label);
+        try name(field_name);
+        self.fields += 1;
+        if (self.fields > max_fields) return error.TooManyFields;
+    }
     fn link(self: *Check, l: Link) !void {
         try validStyle(l.style);
         try self.add(l.id, l.label);
@@ -215,20 +256,34 @@ const Check = struct {
                 try validStyle(s.style);
                 try self.walk(s.child[0..1], depth + 1, in_form);
             },
-            .heading, .title, .text, .caption => |s| try checkText(s),
+            .heading, .title, .text, .caption, .alert, .status => |s| try checkText(s),
             .card, .column, .row => |group| try self.walk(group, depth + 1, in_form),
+            .disclosure => |d| {
+                try name(d.summary);
+                try self.walk(d.children, depth + 1, in_form);
+            },
             .link => |l| try self.link(l),
             .form => |f| {
                 if (in_form) return error.NestedForm;
                 try local(f.action);
                 try self.walk(f.children, depth + 1, true);
             },
-            .textarea => |f| {
-                if (!in_form) return error.MissingForm;
-                try self.add(f.id, f.label);
-                try name(f.name);
-                self.fields += 1;
-                if (self.fields > max_fields) return error.TooManyFields;
+            .textarea => |f| try self.field(f.id, f.label, f.name, in_form),
+            .input => |f| {
+                try self.field(f.id, f.label, f.name, in_form);
+                try checkText(f.value);
+                if (std.mem.findAny(u8, f.value, "\r\n") != null) return error.InvalidValue;
+            },
+            .select => |f| {
+                try self.field(f.id, f.label, f.name, in_form);
+                for (f.options) |option| {
+                    try checkText(option.value);
+                    try checkText(option.label);
+                }
+            },
+            .checkbox => |f| {
+                try self.field(f.id, f.label, f.name, in_form);
+                try name(f.value);
             },
             .submit => |b| {
                 if (!in_form) return error.MissingForm;
@@ -280,26 +335,59 @@ fn find(nodes: []const Node, id: u32, form: ?Form) ?Control {
     for (nodes) |n| switch (n) {
         .styled => |s| if (find(s.child[0..1], id, form)) |hit| return hit,
         .card, .column, .row => |children| if (find(children, id, form)) |hit| return hit,
+        .disclosure => |d| if (find(d.children, id, form)) |hit| return hit,
         .form => |f| if (find(f.children, id, f)) |hit| return hit,
         .link => |l| if (l.id == id) return .{ .node = n },
         .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
+        .input => |f| if (f.id == id) return .{ .node = n, .form = form },
+        .select => |f| if (f.id == id) return .{ .node = n, .form = form },
+        .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
         .submit => |b| if (b.id == id) return .{ .node = n, .form = form },
         else => {},
     };
     return null;
 }
 
+/// A single select initially uses its last selected option, or its first
+/// option when none is selected, matching the HTML single-select default.
+fn selectedValue(f: Select) Text {
+    var result: Text = if (f.options.len == 0) "" else f.options[0].value;
+    for (f.options) |option| if (option.selected) {
+        result = option.value;
+    };
+    return result;
+}
+
 const Entry = struct { id: u32 = 0, len: usize = 0, text: [max_value_bytes]u8 = undefined };
 
 /// Bind a state to a validated application. IDs, not positions, own edits.
+/// Initial values remain in declarations; entries contain only edits.
 pub const State = struct {
     page: usize = 0,
     focus: u32 = 0,
     entries: [max_fields]Entry = @splat(.{}),
 
     pub fn value(self: *const State, id: u32) Text {
+        return self.edited(id) orelse "";
+    }
+    pub fn edited(self: *const State, id: u32) ?Text {
+        if (id == 0) return null;
         for (&self.entries) |*e| if (e.id == id) return e.text[0..e.len];
-        return "";
+        return null;
+    }
+    /// Value used for rendering and submission, including declared defaults.
+    pub fn fieldValue(self: *const State, node: Node) Text {
+        return switch (node) {
+            .textarea => |f| self.value(f.id),
+            .input => |f| self.edited(f.id) orelse f.value,
+            .select => |f| self.edited(f.id) orelse selectedValue(f),
+            .checkbox => |f| self.edited(f.id) orelse if (f.checked) f.value else "",
+            else => "",
+        };
+    }
+    pub fn currentValue(self: *const State, app: App, id: u32) Text {
+        const hit = self.visible(app, id) orelse return "";
+        return self.fieldValue(hit.node);
     }
     fn visible(self: *const State, app: App, id: u32) ?Control {
         if (self.page >= app.pages.len or id == 0) return null;
@@ -308,9 +396,20 @@ pub const State = struct {
     }
     pub fn edit(self: *State, app: App, id: u32, text: Text) !void {
         const hit = self.visible(app, id) orelse return error.UnknownControl;
-        if (hit.node != .textarea) return error.NotEditable;
+        switch (hit.node) {
+            .textarea, .input, .select, .checkbox => {},
+            else => return error.NotEditable,
+        }
         if (text.len > max_value_bytes) return error.ValueTooLong;
         try checkText(text);
+        if (hit.node == .input and std.mem.findAny(u8, text, "\r\n") != null) return error.InvalidValue;
+        if (hit.node == .select) {
+            for (hit.node.select.options) |option| {
+                if (std.mem.eql(u8, option.value, text)) break;
+            } else return error.InvalidValue;
+        }
+        if (hit.node == .checkbox and text.len != 0 and
+            !std.mem.eql(u8, text, hit.node.checkbox.value)) return error.InvalidValue;
         for (&self.entries) |*e| {
             if (e.id != 0 and e.id != id) continue;
             @memmove(e.text[0..text.len], text);
@@ -325,7 +424,14 @@ pub const State = struct {
         for (nodes) |n| switch (n) {
             .styled => |s| if (self.required(s.child[0..1])) |hit| return hit,
             .textarea => |f| if (f.required and self.value(f.id).len == 0) return f.id,
+            .input => |f| if (f.required and (self.edited(f.id) orelse f.value).len == 0) return f.id,
+            .select => |f| if (f.required and (self.edited(f.id) orelse selectedValue(f)).len == 0) return f.id,
+            .checkbox => |f| {
+                const checked = if (self.edited(f.id)) |v| v.len != 0 else f.checked;
+                if (f.required and !checked) return f.id;
+            },
             .card, .column, .row => |children| if (self.required(children)) |id| return id,
+            .disclosure => |d| if (self.required(d.children)) |id| return id,
             else => {},
         };
         return null;
@@ -339,8 +445,23 @@ pub const State = struct {
                 self.focus = 0;
                 return .{ .navigate = l.path };
             },
-            .textarea => {
+            .select => |f| {
+                const current = self.fieldValue(hit.node);
+                for (f.options, 0..) |o, i| {
+                    if (std.mem.eql(u8, o.value, current)) {
+                        try self.edit(app, id, f.options[(i + 1) % f.options.len].value);
+                        break;
+                    }
+                }
+                return .none;
+            },
+            .textarea, .input => {
                 self.focus = id;
+                return .none;
+            },
+            .checkbox => |f| {
+                const checked = if (self.edited(id)) |v| v.len != 0 else f.checked;
+                try self.edit(app, id, if (checked) "" else f.value);
                 return .none;
             },
             .submit => |b| {
@@ -427,4 +548,207 @@ test "static generation rejects case aliases and file-directory collisions befor
         try validate(app);
         try std.testing.expectError(error.DuplicatePage, validateStatic(app));
     }
+}
+
+test "new roles append to existing tags and compose style defaults" {
+    const t = std.testing;
+    try t.expectEqual(@as(u32, 15), @backingInt(Role.submit));
+    try t.expectEqual(@as(u32, 16), @backingInt(Role.input));
+    try t.expectEqual(@as(u32, 21), @backingInt(Role.status));
+    try t.expectEqual(@as(usize, 11), @as(usize, @backingInt(std.meta.activeTag(@as(Node, .{ .submit = .{ .id = 1, .label = "Save", .name = "save", .value = "" } })))));
+    try t.expectEqual(@as(usize, 12), @as(usize, @backingInt(std.meta.activeTag(@as(Node, .{ .input = .{ .id = 1, .name = "name", .label = "Name" } })))));
+    const app: App = .{
+        .name = "Sample",
+        .tokens = .{ .paper = 0x123456ff, .accent = 0xabcdef00, .panel = 0x556677ff },
+        .styles = &.{.{ .role = .input, .style = .{ .radius = 9 } }},
+        .pages = &.{.{ .path = "/", .title = "Open", .children = &.{} }},
+    };
+    for ([_]Role{ .input, .select }) |role| {
+        const s = resolve(app, role, .{});
+        try t.expectEqual(@as(u16, 44), s.min_height);
+        try t.expectEqual(@as(u32, 0x123456ff), s.background);
+        try t.expectEqual(@as(u32, 0xabcdef00), s.border);
+    }
+    try t.expectEqual(@as(u16, 9), resolve(app, .input, .{}).radius);
+    try t.expectEqual(@as(u16, 2), resolve(app, .input, .{ .radius = 2 }).radius);
+    try t.expectEqual(@as(u16, 44), resolve(app, .checkbox, .{}).min_height);
+    try t.expectEqual(@as(u16, 10), resolve(app, .disclosure, .{}).gap);
+    for ([_]Role{ .alert, .status }) |role| {
+        try t.expectEqual(@as(u32, 0x556677ff), resolve(app, role, .{}).background);
+        try t.expectEqual(@as(u32, 0), resolve(app, role, .{ .background = 0 }).background);
+    }
+}
+
+test "declaration defaults and empty edits validate through nested disclosures" {
+    const t = std.testing;
+    const fields = [_]Node{
+        styled(.{}, .{ .input = .{ .id = 1, .name = "email", .label = "Email", .kind = .email, .value = "a@example.com", .required = true } }),
+        .{ .select = .{ .id = 2, .name = "choice", .label = "Choice", .options = &.{
+            .{ .value = "", .label = "Choose" },
+            .{ .value = "b", .label = "B", .selected = true },
+        }, .required = true } },
+        .{ .checkbox = .{ .id = 3, .name = "accept", .label = "Accept", .value = "yes", .checked = true, .required = true } },
+        .{ .disclosure = .{ .summary = "Actions", .children = &.{
+            .{ .submit = .{ .id = 4, .label = "Save", .name = "save", .value = "save" } },
+            .{ .submit = .{ .id = 5, .label = "Draft", .name = "save", .value = "draft", .validate = false } },
+        } } },
+    };
+    const children = [_]Node{.{ .form = .{ .action = "/save", .children = &.{.{ .disclosure = .{ .summary = "Details", .children = &fields } }} } }};
+    const app: App = .{ .name = "Example", .pages = &.{.{ .path = "/", .title = "Home", .children = &children }} };
+    try validate(app);
+    var state: State = .{};
+    try t.expect(state.edited(0) == null);
+    for ([_]u32{ 1, 2, 3 }) |id| {
+        try t.expect(state.edited(id) == null);
+        try t.expectEqualStrings("", state.value(id));
+    }
+    const initial = try state.activate(app, 4);
+    try t.expect(initial == .submit);
+    try t.expectEqualStrings("/save", initial.submit.action);
+    try t.expectEqual(children[0].form.children.ptr, initial.submit.fields.ptr);
+    try t.expect((try state.activate(app, 1)) == .none);
+    try t.expectEqual(@as(u32, 1), state.focus);
+    try t.expect(state.edited(1) == null);
+    try state.edit(app, 1, "");
+    try t.expectEqualStrings("", state.edited(1).?);
+    try t.expectError(error.Required, state.activate(app, 4));
+    try t.expectEqual(@as(u32, 1), state.focus);
+    try t.expect((try state.activate(app, 5)) == .submit);
+    try state.edit(app, 1, "b@example.com");
+    try state.edit(app, 2, "");
+    try t.expectError(error.Required, state.activate(app, 4));
+    try t.expectEqual(@as(u32, 2), state.focus);
+    try t.expectError(error.InvalidValue, state.edit(app, 2, "missing"));
+    try t.expectError(error.InvalidValue, state.edit(app, 1, "two\nlines"));
+    _ = try state.activate(app, 2);
+    try t.expectEqualStrings("b", state.currentValue(app, 2));
+    try t.expect((try state.activate(app, 3)) == .none);
+    try t.expectEqualStrings("", state.edited(3).?);
+    try t.expectError(error.Required, state.activate(app, 4));
+    try t.expectEqual(@as(u32, 3), state.focus);
+    _ = try state.activate(app, 3);
+    try t.expectEqualStrings("yes", state.value(3));
+    try t.expect((try state.activate(app, 4)) == .submit);
+    try t.expectError(error.InvalidValue, state.edit(app, 3, "on"));
+    try t.expectEqualStrings("yes", state.value(3));
+    try t.expectError(error.NotEditable, state.edit(app, 4, "save"));
+    try t.expectError(error.UnknownControl, state.edit(app, 99, ""));
+    try t.expectError(error.InvalidText, state.edit(app, 1, "\xff"));
+    const too_long: [max_value_bytes + 1]u8 = @splat('a');
+    try t.expectError(error.ValueTooLong, state.edit(app, 1, &too_long));
+    try t.expectEqualStrings("b@example.com", state.value(1));
+}
+
+test "select defaults use declared selection or first option" {
+    const t = std.testing;
+    const options = [_]Option{
+        .{ .value = "first", .label = "First" },
+        .{ .value = "second", .label = "Second", .selected = true },
+        .{ .value = "last", .label = "Last", .selected = true },
+    };
+    var field: Select = .{ .id = 1, .name = "choice", .label = "Choice", .options = &options, .required = true };
+    try t.expectEqualStrings("last", selectedValue(field));
+    field.options = options[0..1];
+    try t.expectEqualStrings("first", selectedValue(field));
+    var state: State = .{};
+    try t.expect(state.required(&.{.{ .select = field }}) == null);
+    field.options = &.{};
+    try t.expectEqualStrings("", selectedValue(field));
+    try t.expectEqual(@as(?u32, 1), state.required(&.{.{ .select = field }}));
+}
+
+test "validation covers new text and controls inside disclosures" {
+    const t = std.testing;
+    const invalid = [_]Node{
+        .{ .input = .{ .id = 1, .name = "input", .label = "Input", .value = "\x00" } },
+        .{ .select = .{ .id = 1, .name = "select", .label = "Select", .options = &.{.{ .value = "\xff", .label = "Option" }} } },
+        .{ .select = .{ .id = 1, .name = "select", .label = "Select", .options = &.{.{ .value = "ok", .label = "\x00" }} } },
+        .{ .checkbox = .{ .id = 1, .name = "checkbox", .label = "Checkbox", .value = "\xff" } },
+        .{ .alert = "\x00" },
+        .{ .status = "\xff" },
+        .{ .disclosure = .{ .summary = "\xff", .children = &.{} } },
+    };
+    for (invalid) |node| {
+        const nodes = [_]Node{node};
+        const children = [_]Node{.{ .form = .{ .action = "/save", .children = &.{.{ .disclosure = .{ .summary = "Details", .children = &nodes } }} } }};
+        const app: App = .{ .name = "Example", .pages = &.{.{ .path = "/", .title = "Home", .children = &children }} };
+        try t.expectError(error.InvalidText, validate(app));
+    }
+    const controls = [_]Node{
+        .{ .input = .{ .id = 1, .name = "input", .label = "Input" } },
+        .{ .select = .{ .id = 2, .name = "select", .label = "Select", .options = &.{} } },
+        .{ .checkbox = .{ .id = 3, .name = "checkbox", .label = "Checkbox" } },
+        .{ .submit = .{ .id = 4, .label = "Save", .name = "save", .value = "" } },
+    };
+    for (controls) |node| {
+        const nodes = [_]Node{node};
+        const children = [_]Node{.{ .disclosure = .{ .summary = "Details", .children = &nodes } }};
+        const app: App = .{ .name = "Example", .pages = &.{.{ .path = "/", .title = "Home", .children = &children }} };
+        try t.expectError(error.MissingForm, validate(app));
+    }
+    const nested: App = .{ .name = "Example", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .disclosure = .{ .summary = "Details", .children = &.{
+                .{ .form = .{ .action = "/nested", .children = &.{} } },
+            } } },
+        } } },
+    } }} };
+    try t.expectError(error.NestedForm, validate(nested));
+}
+
+test "new fields share global IDs and field capacity" {
+    const t = std.testing;
+    var nodes: [max_fields + 1]Node = undefined;
+    for (&nodes, 0..) |*node, i| {
+        const id: u32 = @intCast(i + 1);
+        node.* = switch (i % 3) {
+            0 => .{ .input = .{ .id = id, .name = "input", .label = "Input" } },
+            1 => .{ .select = .{ .id = id, .name = "select", .label = "Select", .options = &.{} } },
+            else => .{ .checkbox = .{ .id = id, .name = "checkbox", .label = "Checkbox" } },
+        };
+    }
+    const children = [_]Node{.{ .form = .{ .action = "/save", .children = &nodes } }};
+    const app: App = .{ .name = "Example", .pages = &.{.{ .path = "/", .title = "Home", .children = &children }} };
+    try t.expectError(error.TooManyFields, validate(app));
+    nodes[1] = .{ .select = .{ .id = 1, .name = "select", .label = "Select", .options = &.{} } };
+    try t.expectError(error.InvalidId, validate(app));
+    nodes[1] = .{ .select = .{ .id = 0, .name = "select", .label = "Select", .options = &.{} } };
+    try t.expectError(error.InvalidId, validate(app));
+}
+
+test "host state finds panel fields and preserves edits across navigation" {
+    const t = std.testing;
+    const app: App = .{
+        .name = "Example",
+        .navigation = &.{
+            .{ .id = 10, .label = "Home", .path = "/" },
+            .{ .id = 11, .label = "Next", .path = "/next.html" },
+        },
+        .pages = &.{
+            .{ .path = "/", .title = "Home", .children = &.{
+                .{ .form = .{ .action = "/save", .children = &.{
+                    .{ .input = .{ .id = 1, .name = "query", .label = "Query", .kind = .search } },
+                } } },
+            } },
+            .{ .path = "/next.html", .title = "Next", .children = &.{} },
+        },
+        .panel = &.{
+            .{ .disclosure = .{ .summary = "Preferences", .children = &.{
+                .{ .form = .{ .action = "/preferences", .children = &.{
+                    .{ .checkbox = .{ .id = 2, .name = "enabled", .label = "Enabled" } },
+                } } },
+            } } },
+        },
+    };
+    try validate(app);
+    var state: State = .{};
+    try state.edit(app, 1, "query");
+    _ = try state.activate(app, 11);
+    try t.expectEqual(@as(u32, 0), state.focus);
+    try t.expectError(error.UnknownControl, state.edit(app, 1, "hidden"));
+    _ = try state.activate(app, 2);
+    try t.expectEqualStrings("on", state.value(2));
+    _ = try state.activate(app, 10);
+    try t.expectEqualStrings("query", state.value(1));
+    try t.expectEqualStrings("on", state.value(2));
 }

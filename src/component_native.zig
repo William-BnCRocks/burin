@@ -171,6 +171,10 @@ const Frame = struct {
         };
         switch (node) {
             .column, .row, .card => |children| return self.group(children, role, overrides, x, y, w),
+            .disclosure => |d| {
+                const h = try self.render(.{ .title = d.summary }, x, y, w);
+                return h + try self.group(d.children, role, overrides, x, y + h, w);
+            },
             .form => |form| return self.group(form.children, role, overrides, x, y, w),
             else => {},
         }
@@ -179,27 +183,39 @@ const Frame = struct {
         const pad = padding(s, w);
         const inner = w - 2 * pad;
         const id: u32 = switch (node) {
-            .textarea => |v| v.id,
+            inline .textarea, .input, .select, .checkbox => |v| v.id,
             .submit => |v| v.id,
             .link => |v| v.id,
             else => 0,
         };
         const label = switch (node) {
-            .heading, .title, .text, .caption => |v| v,
-            .textarea => |v| v.label,
+            .heading, .title, .text, .caption, .alert, .status => |v| v,
+            inline .textarea, .input, .select, .checkbox => |v| v.label,
             .submit => |v| v.label,
             .link => |v| v.label,
             else => unreachable,
         };
         const caps: u16 = switch (node) {
-            .textarea => Item.DEFAULT_UI_INPUT_CAPS,
+            .textarea, .input => Item.DEFAULT_UI_INPUT_CAPS,
             .link => Item.DEFAULT_UI_LINK_CAPS,
             else => Item.DEFAULT_UI_BUTTON_CAPS,
         };
-        const value = if (node == .textarea) self.state.value(id) else label;
+        const value = switch (node) {
+            .textarea, .input => self.state.fieldValue(node),
+            .checkbox => if (self.state.fieldValue(node).len > 0) "[x]" else "[ ]",
+            .select => |f| blk: {
+                for (f.options) |o| if (std.mem.eql(u8, o.value, self.state.fieldValue(node))) break :blk o.label;
+                break :blk "";
+            },
+            else => label,
+        };
         var top = y;
-        if (node == .textarea) {
-            const mark = if (node.textarea.required) @min(w / 3, dp(s.font_size) * self.scale) else 0;
+        if (node == .textarea or node == .input or node == .select or node == .checkbox) {
+            const required = switch (node) {
+                inline .textarea, .input, .select, .checkbox => |f| f.required,
+                else => unreachable,
+            };
+            const mark = if (required) @min(w / 3, dp(s.font_size) * self.scale) else 0;
             const lh = try self.paragraph(label, x, y, w - mark, s);
             if (mark > 0) _ = try self.paragraph("*", x + w - mark, y, mark, s);
             top += lh + @max(4, dp(s.gap));
@@ -208,7 +224,7 @@ const Frame = struct {
             const r: Rect = .{ x, top, w, bounds.height };
             try self.decorate(r, s, id);
             if (id != 0 and try self.target(id, label, caps, r)) {
-                self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea) .text else .pointer);
+                self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea or node == .input) .text else .pointer);
                 if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
                 if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
                     try self.b.rectId(x, top + bounds.height - 2, w, 2, rgba(s.foreground), rgba(s.foreground), 0, 1, id);

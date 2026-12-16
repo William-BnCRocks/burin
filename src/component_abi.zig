@@ -41,6 +41,31 @@ fn walk(nodes: []const ui.Node) !void {
             .styled => unreachable,
             .link => |l| try link(l, style),
             .textarea => |f| try emit(.textarea, f.id, f.label, state.value(f.id), style),
+            // Existing platform adapters can project these controls without new ABI tags.
+            .input => |f| {
+                try emit(.textarea, f.id, f.label, state.fieldValue(n), style);
+                items[used - 1].style = ui.resolve(app, .input, style);
+            },
+            .disclosure => |d| {
+                try emit(.title, 0, d.summary, "", style);
+                items[used - 1].style = ui.resolve(app, .disclosure, style);
+                try walk(d.children);
+            },
+            inline .alert, .status => |s, tag| {
+                try emit(.text, 0, s, "", style);
+                items[used - 1].style = ui.resolve(app, @field(ui.Role, @tagName(tag)), style);
+            },
+            inline .checkbox, .select => |f, tag| {
+                const v = state.fieldValue(n);
+                const choice = if (tag == .checkbox) (if (v.len == 0) "[ ]" else "[x]") else blk: {
+                    for (f.options) |o| if (std.mem.eql(u8, o.value, v)) break :blk o.label;
+                    break :blk "";
+                };
+                var buf: [ui.max_value_bytes]u8 = undefined;
+                const label = try std.fmt.bufPrint(&buf, "{s}: {s}", .{ f.label, choice });
+                try emit(.submit, f.id, label, "", style);
+                items[used - 1].style = ui.resolve(app, @field(ui.Role, @tagName(tag)), style);
+            },
             .submit => |b| try emit(.submit, b.id, b.label, b.value, style),
             .form => |f| {
                 try emit(.form, 0, "", f.action, style);
@@ -113,7 +138,9 @@ fn fields(out: *std.Io.Writer, nodes: []const ui.Node) std.Io.Writer.Error!void 
     for (nodes) |n| switch (n) {
         .styled => |s| try fields(out, s.child[0..1]),
         .column, .row, .card => |group| try fields(out, group),
-        .textarea => |f| try pair(out, f.name, state.value(f.id)),
+        .disclosure => |d| try fields(out, d.children),
+        inline .textarea, .input, .select => |f| try pair(out, f.name, state.fieldValue(n)),
+        .checkbox => |f| if (state.fieldValue(n).len != 0) try pair(out, f.name, f.value),
         else => {},
     };
 }
@@ -124,7 +151,10 @@ fn target(s: Text) !void {
 }
 fn activate(id: u32) !c_int {
     switch (try state.activate(app, id)) {
-        .none => return 0,
+        .none => {
+            for (items[0..used]) |item| if (item.id == id and item.role == .submit) return 1;
+            return 0;
+        },
         .navigate => return 1,
         .external => |s| {
             try target(s);
@@ -190,4 +220,28 @@ test "Postmark widget stream, styles and browser-compatible form submission" {
     try t.expectEqualStrings("body=Caf%C3%A9+%2B%26%0D%0A%E7%8C%AB&intent=send", std.mem.span(burin_ui_body()));
     try t.expectEqual(@as(c_int, 2), burin_ui_activate(3));
     try t.expectEqualStrings("/account.html", std.mem.span(burin_ui_path()));
+}
+
+test "native form fields use declared defaults and omit unchecked boxes" {
+    burin_ui_reset();
+    defer burin_ui_reset();
+    used = 0;
+    pos = 0;
+    const controls = [_]ui.Node{
+        .{ .input = .{ .id = 71, .name = "q", .label = "Search", .kind = .search, .value = "A & B" } },
+        .{ .select = .{ .id = 72, .name = "sort", .label = "Order", .options = &.{
+            .{ .value = "asc", .label = "Ascending" },
+            .{ .value = "desc", .label = "Descending", .selected = true },
+        } } },
+        .{ .disclosure = .{ .summary = "Options", .children = &.{
+            .{ .checkbox = .{ .id = 73, .name = "recent", .label = "Recent", .checked = true } },
+            .{ .checkbox = .{ .id = 74, .name = "star", .label = "Starred" } },
+        } } },
+    };
+    try walk(&controls);
+    try std.testing.expectEqualStrings("Order: Descending", std.mem.span(items[1].text));
+    try std.testing.expectEqualStrings("Recent: [x]", std.mem.span(items[3].text));
+    var out = std.Io.Writer.fixed(&body);
+    try fields(&out, &controls);
+    try std.testing.expectEqualStrings("q=A+%26+B&sort=desc&recent=on", out.buffered());
 }
