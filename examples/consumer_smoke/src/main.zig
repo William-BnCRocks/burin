@@ -265,3 +265,37 @@ test "full UI context initInPlace passes on 512KB stack thread" {
     try runWorkerOnBoundedStack(Worker, &worker, 512 * 1024);
     if (worker.err) |e| return e;
 }
+
+test "server components use ordinary HTML forms without a client runtime" {
+    const ui = burin.ui;
+    const settings: ui.App = .{
+        .name = "Preferences",
+        .tokens = .{ .accent = 0x23664aff },
+        .styles = &.{.{ .role = .status, .style = .{ .padding = 13 } }},
+        .pages = &.{.{ .path = "/", .title = "Profile", .children = &.{
+            .{ .status = "Ready" },
+            .{ .alert = "Review before saving" },
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .input = .{ .id = 1, .name = "name", .label = "Name", .value = "A & B" } },
+                .{ .input = .{ .id = 2, .name = "mail", .kind = .email, .label = "Email", .required = true } },
+                .{ .input = .{ .id = 3, .name = "q", .kind = .search, .label = "Search" } },
+                .{ .select = .{ .id = 4, .name = "unit", .label = "Unit", .options = &.{
+                    .{ .value = "km", .label = "Kilometres" },
+                    .{ .value = "mi", .label = "Miles", .selected = true },
+                } } },
+                .{ .checkbox = .{ .id = 5, .name = "updates", .label = "Send updates", .checked = true } },
+                .{ .disclosure = .{ .summary = "Review", .children = &.{
+                    .{ .submit = .{ .id = 6, .name = "action", .value = "save", .label = "Save" } },
+                } } },
+            } } },
+        } }},
+    };
+    const state: ui.State = .{};
+    var page: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer page.deinit();
+    try ui.web.documentWithOptions(settings, &state, &page.writer, .{ .navigation = false });
+    for ([_][]const u8{ "type=\"email\"", "type=\"search\"", "type=\"text\"", "type=\"checkbox\"", "<select", "<details", "<summary", "role=\"alert\"", "role=\"status\"", "A &amp; B", "method=\"post\"" }) |fragment|
+        try std.testing.expect(std.mem.find(u8, page.written(), fragment) != null);
+    try std.testing.expect(std.mem.find(u8, page.written(), "<script") == null);
+    try std.testing.expect(std.mem.find(u8, page.written(), ".wasm") == null);
+}

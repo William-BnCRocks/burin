@@ -21,7 +21,7 @@ typedef struct BurinElement {
 const BurinElement *burin_ui_elements(uint32_t *count);
 // Nonzero on success. Pass byte count, no NUL required.
 int burin_ui_edit(uint32_t id, const char *utf8, uint32_t length);
-// 0 none, 1 rerender after navigation, 2 open external path, 3 submit,
+// 0 none, 1 rerender after navigation or choice change, 2 open external path, 3 submit,
 // -1 invalid action, -2 required field missing, -3 capacity exceeded.
 int burin_ui_activate(uint32_t id);
 // On 2 or 3 path is valid until next activation. Body is URL encoded for 3.

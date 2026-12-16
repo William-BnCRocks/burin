@@ -55,8 +55,9 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin article { box-shadow: 0 1px 3px #102b2812, 0 6px 18px #102b2806 }
 .burin aside > h2 { font-family: Georgia, serif }
 .burin label { display: block; font-size: .94rem; font-weight: 600 }
-.burin :is(textarea, button) { font-family: inherit; max-width: 100% }
-.burin textarea { display: block; width: 100%; margin-top: .4rem; resize: vertical; line-height: 1.5 }
+.burin :is(textarea, button, input, select) { font-family: inherit; max-width: 100% }
+.burin :is(select, input:not([type=checkbox]), textarea) { display: block; width: 100%; margin-top: .4rem }
+.burin textarea { resize: vertical; line-height: 1.5 }
 .burin button { cursor: pointer; min-width: min(100%, 5rem) }
 .burin button:hover { box-shadow: 0 0 0 2px currentColor, 0 0 0 3px CanvasText }
 .burin :focus-visible { outline: 3px solid CanvasText; outline-offset: 3px }

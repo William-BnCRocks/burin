@@ -4,13 +4,22 @@ const ui = @import("components.zig");
 const Writer = std.Io.Writer;
 const Text = []const u8;
 
+/// Script-free by default. Enable only when serving the Burin navigation and Wasm assets.
+pub const DocumentOptions = struct {
+    navigation: bool = false,
+};
+
 pub fn document(app: ui.App, state: *const ui.State, out: *Writer) !void {
+    try documentWithOptions(app, state, out, .{ .navigation = true });
+}
+
+pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, options: DocumentOptions) !void {
     try ui.validate(app);
     if (state.page >= app.pages.len) return error.NativeRoute;
     const page = app.pages[state.page];
     const doc: html.Document = .{
         .title = page.title,
-        .navigation = true,
+        .navigation = options.navigation,
         .stylesheet = "/_burin/components.css",
     };
     try doc.begin(out);
@@ -20,18 +29,18 @@ pub fn document(app: ui.App, state: *const ui.State, out: *Writer) !void {
         if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "b", app.name);
         if (app.navigation.len != 0) {
             try out.writeAll("<nav>");
-            for (app.navigation) |item| try link(out, item);
+            for (app.navigation) |item| try link(out, item, options.navigation);
             try out.writeAll("</nav>");
         }
         try out.writeAll("</header>");
     }
     try out.writeAll("<div class=\"workspace\"><main data-burin-view>");
-    var cursor = Cursor{ .scope = state.page };
+    var cursor = Cursor{ .scope = state.page, .navigation = options.navigation };
     try nodes(out, page.children, state, &cursor);
     try out.writeAll("</main>");
     if (app.panel.len != 0) {
         try out.writeAll("<aside>");
-        var panel_cursor = Cursor{ .scope = app.pages.len };
+        var panel_cursor = Cursor{ .scope = app.pages.len, .navigation = options.navigation };
         try nodes(out, app.panel, state, &panel_cursor);
         try out.writeAll("</aside>");
     }
@@ -72,13 +81,14 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try nodes(out, items, state, cursor);
                 try out.writeAll("</div>");
             },
-            .link => |l| try link(out, l),
+            .link => |l| try link(out, l, cursor.navigation),
             .form => |form| {
                 try out.writeAll("<form method=\"post\"");
                 try item.attributeStyle(out);
                 try attribute(out, "action", form.action);
                 cursor.forms += 1;
-                try out.print(" data-burin-nav data-burin-form=\"{d}-{d}\">", .{ cursor.scope, cursor.forms });
+                if (cursor.navigation) try out.writeAll(" data-burin-nav");
+                try out.print(" data-burin-form=\"{d}-{d}\">", .{ cursor.scope, cursor.forms });
                 try nodes(out, form.children, state, cursor);
                 try out.writeAll("</form>");
             },
@@ -108,15 +118,81 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try escape(out, button.label);
                 try out.writeAll("</button>");
             },
+            .input => |field| {
+                try out.writeAll("<label>");
+                try escape(out, if (field.label.len == 0) field.name else field.label);
+                try out.writeAll("<input");
+                try attribute(out, "type", @tagName(field.kind));
+                try item.attributeStyle(out);
+                try identity(out, field.id);
+                try attribute(out, "name", field.name);
+                const edited = if (state) |s| s.edited(field.id) else null;
+                try attribute(out, "value", edited orelse field.value);
+                if (field.required) try out.writeAll(" required");
+                try out.writeAll("></label>");
+            },
+            .select => |field| {
+                try out.writeAll("<label>");
+                try escape(out, if (field.label.len == 0) field.name else field.label);
+                try out.writeAll("<select");
+                try item.attributeStyle(out);
+                try identity(out, field.id);
+                try attribute(out, "name", field.name);
+                if (field.required) try out.writeAll(" required");
+                try out.writeAll(">");
+                const edited = if (state) |s| s.edited(field.id) else null;
+                for (field.options) |option| {
+                    try out.writeAll("<option");
+                    try attribute(out, "value", option.value);
+                    const selected = if (edited) |value| std.mem.eql(u8, value, option.value) else option.selected;
+                    if (selected) try out.writeAll(" selected");
+                    try out.writeAll(">");
+                    try escape(out, option.label);
+                    try out.writeAll("</option>");
+                }
+                try out.writeAll("</select></label>");
+            },
+            .checkbox => |field| {
+                try out.writeAll("<label><input type=\"checkbox\"");
+                try item.attributeStyle(out);
+                try identity(out, field.id);
+                try attribute(out, "name", field.name);
+                try attribute(out, "value", field.value);
+                const edited = if (state) |s| s.edited(field.id) else null;
+                const checked = if (edited) |value| value.len != 0 and std.mem.eql(u8, value, field.value) else field.checked;
+                if (checked) try out.writeAll(" checked");
+                if (field.required) try out.writeAll(" required");
+                try out.writeAll(">");
+                try escape(out, if (field.label.len == 0) field.name else field.label);
+                try out.writeAll("</label>");
+            },
+            .disclosure => |disclosure| {
+                try out.writeAll("<details");
+                try item.attributeStyle(out);
+                if (disclosure.open) try out.writeAll(" open");
+                try out.writeAll("><summary>");
+                try escape(out, disclosure.summary);
+                try out.writeAll("</summary>");
+                try nodes(out, disclosure.children, state, cursor);
+                try out.writeAll("</details>");
+            },
+            inline .alert, .status => |value, tag| {
+                try out.writeAll("<div role=\"" ++ @tagName(tag) ++ "\"");
+                try item.attributeStyle(out);
+                try out.writeAll(">");
+                try escape(out, value);
+                try out.writeAll("</div>");
+            },
         }
     }
 }
 
-fn link(out: *Writer, item: ui.Link) !void {
+fn link(out: *Writer, item: ui.Link, navigation: bool) !void {
     try out.writeAll("<a");
     try attribute(out, "href", item.path);
     try identity(out, item.id);
-    try out.writeAll(if (item.external) " data-burin-reload>" else " data-burin-nav>");
+    if (navigation) try out.writeAll(if (item.external) " data-burin-reload" else " data-burin-nav");
+    try out.writeAll(">");
     try escape(out, item.label);
     try out.writeAll("</a>");
 }
@@ -222,6 +298,7 @@ const Cursor = struct {
     scope: usize,
     ordinal: usize = 0,
     forms: usize = 0,
+    navigation: bool = true,
 
     fn next(self: *Cursor, child: ui.Node) Item {
         var item: Item = .{ .node = child };
@@ -261,14 +338,17 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
     const palette = app.tokens orelse ui.Tokens{};
     try out.print(".burin :focus-visible{{outline-color:#{x:0>8};}}\n", .{palette.focusColor()});
     inline for (.{
-        .{ ui.Role.app, ".burin" },            .{ ui.Role.nav, ".burin nav" },
-        .{ ui.Role.page, ".burin main" },      .{ ui.Role.panel, ".burin aside" },
-        .{ ui.Role.column, ".burin .column" }, .{ ui.Role.row, ".burin .row" },
-        .{ ui.Role.card, ".burin article" },   .{ ui.Role.heading, ".burin h1" },
-        .{ ui.Role.title, ".burin h2" },       .{ ui.Role.text, ".burin p" },
-        .{ ui.Role.caption, ".burin small" },  .{ ui.Role.link, ".burin a" },
-        .{ ui.Role.form, ".burin form" },      .{ ui.Role.textarea, ".burin textarea" },
-        .{ ui.Role.submit, ".burin button" },
+        .{ ui.Role.app, ".burin" },                      .{ ui.Role.nav, ".burin nav" },
+        .{ ui.Role.page, ".burin main" },                .{ ui.Role.panel, ".burin aside" },
+        .{ ui.Role.column, ".burin .column" },           .{ ui.Role.row, ".burin .row" },
+        .{ ui.Role.card, ".burin article" },             .{ ui.Role.heading, ".burin h1" },
+        .{ ui.Role.title, ".burin h2" },                 .{ ui.Role.text, ".burin p" },
+        .{ ui.Role.caption, ".burin small" },            .{ ui.Role.link, ".burin a" },
+        .{ ui.Role.form, ".burin form" },                .{ ui.Role.textarea, ".burin textarea" },
+        .{ ui.Role.submit, ".burin button" },            .{ ui.Role.input, ".burin input:where(:not([type=\"checkbox\"]))" },
+        .{ ui.Role.select, ".burin select" },            .{ ui.Role.checkbox, ".burin input:where([type=\"checkbox\"])" },
+        .{ ui.Role.disclosure, ".burin details" },       .{ ui.Role.alert, ".burin [role=\"alert\"]" },
+        .{ ui.Role.status, ".burin [role=\"status\"]" },
     }) |entry| {
         try out.writeAll(entry[1]);
         try declarations(out, entry[0], ui.resolve(app, entry[0], .{}));
@@ -302,6 +382,7 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
         switch (item.node) {
             .row, .column, .card => |items| try styles(app, out, items, cursor),
             .form => |form| try styles(app, out, form.children, cursor),
+            .disclosure => |disclosure| try styles(app, out, disclosure.children, cursor),
             else => {},
         }
     }
@@ -423,4 +504,167 @@ test "runtime styling borrows dynamic content, copies overrides and validates th
     try t.expect(std.mem.find(u8, out.buffered(), "font-weight:700;padding:8px;gap:0px;border-radius:0px;") != null);
     widgets[0] = ui.styledRuntime(.{ .padding = 8193 }, &child);
     try t.expectError(error.InvalidStyle, ui.validate(app));
+}
+
+test "native controls render escaped declarations and explicit empty edits" {
+    const app: ui.App = .{
+        .name = "Controls",
+        .pages = &.{.{ .path = "/", .title = "Controls", .children = &.{
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .input = .{ .id = 1, .name = "text", .label = "<Text>", .value = "\"&", .required = true } },
+                .{ .input = .{ .id = 2, .name = "email", .label = "Email", .kind = .email } },
+                .{ .input = .{ .id = 3, .name = "search", .label = "search", .kind = .search } },
+                .{ .select = .{ .id = 4, .name = "choice", .label = "Choice", .required = true, .options = &.{
+                    .{ .value = "", .label = "<None>" },
+                    .{ .value = "'&", .label = "A & B", .selected = true },
+                } } },
+                .{ .checkbox = .{ .id = 5, .name = "accept", .label = "Accept & agree", .value = "'&", .checked = true, .required = true } },
+                .{ .checkbox = .{ .id = 6, .name = "extra", .label = "extra" } },
+                .{ .disclosure = .{ .summary = "<More>", .open = true, .children = &.{
+                    .{ .submit = .{ .id = 7, .name = "action", .value = "save", .label = "Save" } },
+                } } },
+            } } },
+            .{ .alert = "<Problem>" },
+            .{ .status = "Saved & ready" },
+            .{ .disclosure = .{ .summary = "Closed", .children = &.{} } },
+        } }},
+    };
+    var state: ui.State = .{};
+    var buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try document(app, &state, &out);
+    for ([_]Text{
+        "<label>&lt;Text&gt;<input type=\"text\" data-burin-id=\"1\" name=\"text\" value=\"&quot;&amp;\" required></label>",
+        "<label>Email<input type=\"email\" data-burin-id=\"2\" name=\"email\" value=\"\"></label>",
+        "<label>search<input type=\"search\" data-burin-id=\"3\" name=\"search\" value=\"\"></label>",
+        "<label>Choice<select data-burin-id=\"4\" name=\"choice\" required>",
+        "<option value=\"\">&lt;None&gt;</option><option value=\"&#39;&amp;\" selected>A &amp; B</option>",
+        "<label><input type=\"checkbox\" data-burin-id=\"5\" name=\"accept\" value=\"&#39;&amp;\" checked required>Accept &amp; agree</label>",
+        "<label><input type=\"checkbox\" data-burin-id=\"6\" name=\"extra\" value=\"on\">extra</label>",
+        "<details open><summary>&lt;More&gt;</summary><button type=\"submit\"",
+        "</button></details></form>",
+        "<div role=\"alert\">&lt;Problem&gt;</div>",
+        "<div role=\"status\">Saved &amp; ready</div>",
+        "<details><summary>Closed</summary></details>",
+    }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    try state.edit(app, 1, "");
+    try state.edit(app, 4, "");
+    try state.edit(app, 5, "");
+    try state.edit(app, 6, "on");
+    out = Writer.fixed(&buf);
+    try document(app, &state, &out);
+    for ([_]Text{
+        "name=\"text\" value=\"\" required",
+        "<option value=\"\" selected>&lt;None&gt;</option><option value=\"&#39;&amp;\">",
+        "name=\"accept\" value=\"&#39;&amp;\" required>",
+        "name=\"extra\" value=\"on\" checked>",
+    }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    try state.edit(app, 1, "<edited>&\"");
+    try state.edit(app, 4, "'&");
+    try state.edit(app, 5, "'&");
+    out = Writer.fixed(&buf);
+    try document(app, &state, &out);
+    for ([_]Text{
+        "name=\"text\" value=\"&lt;edited&gt;&amp;&quot;\" required",
+        "<option value=\"&#39;&amp;\" selected>",
+        "name=\"accept\" value=\"&#39;&amp;\" checked required>",
+    }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "name=\"text\" value=\"&quot;&amp;\" required") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "name=\"accept\" value=\"&#39;&amp;\" checked required") != null);
+}
+
+test "document options keep native destinations and opt into navigation" {
+    const app: ui.App = .{
+        .name = "Navigation",
+        .navigation = &.{.{ .id = 1, .path = "/", .label = "Home" }},
+        .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+            .{ .link = .{ .id = 2, .path = "https://example.org/?a=1&b=2", .label = "Outside", .external = true } },
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .submit = .{ .id = 3, .name = "action", .value = "save", .label = "Save" } },
+            } } },
+        } }},
+        .panel = &.{.{ .form = .{ .action = "/panel", .children = &.{
+            .{ .submit = .{ .id = 4, .name = "action", .value = "save", .label = "Save" } },
+        } } }},
+    };
+    var buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try documentWithOptions(app, &.{}, &out, .{});
+    for ([_]Text{
+        "href=\"/\" data-burin-id=\"1\">Home</a>",
+        "href=\"https://example.org/?a=1&amp;b=2\" data-burin-id=\"2\">Outside</a>",
+        "<form method=\"post\" action=\"/save\" data-burin-form=\"0-1\">",
+        "<form method=\"post\" action=\"/panel\" data-burin-form=\"1-1\">",
+    }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-nav") == null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-reload") == null);
+
+    var interactive_buf: [16384]u8 = undefined;
+    var interactive = Writer.fixed(&interactive_buf);
+    try document(app, &.{}, &interactive);
+    out = Writer.fixed(&buf);
+    try documentWithOptions(app, &.{}, &out, .{ .navigation = true });
+    try std.testing.expectEqualStrings(interactive.buffered(), out.buffered());
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-nav data-burin-form=\"0-1\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-nav data-burin-form=\"1-1\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-reload>Outside") != null);
+}
+
+test "new roles and disclosure descendants share stylesheet preorder" {
+    const app: ui.App = .{
+        .name = "Styles",
+        .pages = &.{.{ .path = "/", .title = "Styles", .children = &.{
+            .{ .form = .{ .action = "/save", .children = &.{
+                ui.styled(.{ .foreground = 0x010101ff }, .{ .disclosure = .{ .summary = "Fields", .children = &.{
+                    ui.styled(.{ .foreground = 0x020202ff }, .{ .input = .{ .id = 1, .name = "text", .label = "Text" } }),
+                    ui.styled(.{ .foreground = 0x030303ff }, .{ .select = .{ .id = 2, .name = "choice", .label = "Choice", .options = &.{
+                        .{ .value = "a", .label = "A" },
+                    } } }),
+                    ui.styled(.{ .foreground = 0x040404ff }, .{ .checkbox = .{ .id = 3, .name = "check", .label = "Check" } }),
+                    ui.styled(.{ .foreground = 0x050505ff }, .{ .submit = .{ .id = 4, .name = "action", .value = "save", .label = "Save" } }),
+                    ui.styled(.{ .foreground = 0x060606ff }, .{ .link = .{ .id = 5, .path = "/", .label = "Home" } }),
+                } } }),
+            } } },
+            ui.styled(.{ .foreground = 0x070707ff }, .{ .alert = "Alert" }),
+            ui.styled(.{ .foreground = 0x080808ff }, .{ .status = "Status" }),
+        } }},
+    };
+    var buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    for ([_]Text{
+        ".burin input:where(:not([type=\"checkbox\"])){",
+        ".burin select{",
+        ".burin input:where([type=\"checkbox\"]){",
+        ".burin details{",
+        ".burin [role=\"alert\"]{",
+        ".burin [role=\"status\"]{",
+        ".burin [data-burin-style=\"0-1\"]{color:#010101ff;",
+        ".burin [data-burin-style=\"0-2\"]{color:#020202ff;",
+        ".burin [data-burin-style=\"0-3\"]{color:#030303ff;",
+        ".burin [data-burin-style=\"0-4\"]{color:#040404ff;",
+        ".burin [data-burin-style=\"0-5\"]{color:#050505ff;",
+        ".burin [data-burin-id=\"5\"]{color:#060606ff;",
+        ".burin [data-burin-style=\"0-7\"]{color:#070707ff;",
+        ".burin [data-burin-style=\"0-8\"]{color:#080808ff;",
+    }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    for ([_]Text{
+        "<details data-burin-style=\"0-1\"><summary>Fields</summary>",
+        "<input type=\"text\" data-burin-style=\"0-2\"",
+        "<select data-burin-style=\"0-3\"",
+        "<input type=\"checkbox\" data-burin-style=\"0-4\"",
+        "<button type=\"submit\" data-burin-style=\"0-5\"",
+        "<div role=\"alert\" data-burin-style=\"0-7\">Alert</div>",
+        "<div role=\"status\" data-burin-style=\"0-8\">Status</div>",
+    }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.buffered(), "<form "));
+    try std.testing.expect(std.mem.find(u8, out.buffered(), " style=") == null);
 }

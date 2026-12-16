@@ -135,6 +135,10 @@ const Frame = struct {
     }
 
     fn group(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
+        return self.groupWithSummary(children, role, overrides, x, y, w, null);
+    }
+
+    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Text) anyerror!f32 {
         const s = ui.resolve(self.app, role, overrides);
         const bounds = try self.box();
         if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
@@ -144,9 +148,9 @@ const Frame = struct {
         const n: f32 = @floatFromInt(children.len);
         const across = (role == .row or role == .nav) and n > 0 and inner + gap >= n * (80 + gap);
         const cell = if (across) (inner + gap) / n - gap else inner;
-        var h: f32 = 0;
+        var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, s) else 0;
         for (children, 0..) |child, i| {
-            if (!across and i > 0) h += gap;
+            if (!across and (i > 0 or summary != null)) h += gap;
             const left = x + pad + if (across) @as(f32, @floatFromInt(i)) * (cell + gap) else 0;
             const top = y + pad + if (across) @as(f32, 0) else h;
             const node: ui.Node = if (@TypeOf(child) == ui.Link) .{ .link = child } else child;
@@ -171,6 +175,7 @@ const Frame = struct {
         };
         switch (node) {
             .column, .row, .card => |children| return self.group(children, role, overrides, x, y, w),
+            .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary),
             .form => |form| return self.group(form.children, role, overrides, x, y, w),
             else => {},
         }
@@ -179,27 +184,39 @@ const Frame = struct {
         const pad = padding(s, w);
         const inner = w - 2 * pad;
         const id: u32 = switch (node) {
-            .textarea => |v| v.id,
+            inline .textarea, .input, .select, .checkbox => |v| v.id,
             .submit => |v| v.id,
             .link => |v| v.id,
             else => 0,
         };
         const label = switch (node) {
-            .heading, .title, .text, .caption => |v| v,
-            .textarea => |v| v.label,
+            .heading, .title, .text, .caption, .alert, .status => |v| v,
+            inline .textarea, .input, .select, .checkbox => |v| v.label,
             .submit => |v| v.label,
             .link => |v| v.label,
             else => unreachable,
         };
         const caps: u16 = switch (node) {
-            .textarea => Item.DEFAULT_UI_INPUT_CAPS,
+            .textarea, .input => Item.DEFAULT_UI_INPUT_CAPS,
             .link => Item.DEFAULT_UI_LINK_CAPS,
             else => Item.DEFAULT_UI_BUTTON_CAPS,
         };
-        const value = if (node == .textarea) self.state.value(id) else label;
+        const value = switch (node) {
+            .textarea, .input => self.state.fieldValue(node),
+            .checkbox => if (self.state.fieldValue(node).len > 0) "[x]" else "[ ]",
+            .select => |f| blk: {
+                for (f.options) |o| if (std.mem.eql(u8, o.value, self.state.fieldValue(node))) break :blk o.label;
+                break :blk "";
+            },
+            else => label,
+        };
         var top = y;
-        if (node == .textarea) {
-            const mark = if (node.textarea.required) @min(w / 3, dp(s.font_size) * self.scale) else 0;
+        if (node == .textarea or node == .input or node == .select or node == .checkbox) {
+            const required = switch (node) {
+                inline .textarea, .input, .select, .checkbox => |f| f.required,
+                else => unreachable,
+            };
+            const mark = if (required) @min(w / 3, dp(s.font_size) * self.scale) else 0;
             const lh = try self.paragraph(label, x, y, w - mark, s);
             if (mark > 0) _ = try self.paragraph("*", x + w - mark, y, mark, s);
             top += lh + @max(4, dp(s.gap));
@@ -208,7 +225,7 @@ const Frame = struct {
             const r: Rect = .{ x, top, w, bounds.height };
             try self.decorate(r, s, id);
             if (id != 0 and try self.target(id, label, caps, r)) {
-                self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea) .text else .pointer);
+                self.b.registerCursor(x, top, w, bounds.height, if (node == .textarea or node == .input) .text else .pointer);
                 if (id == self.state.focus) try self.b.focusRing(x, top, w, bounds.height, dp(s.radius), self.focus_color);
                 if (node == .link and !node.link.external and ui.pageFor(self.app, node.link.path) == self.state.page)
                     try self.b.rectId(x, top + bounds.height - 2, w, 2, rgba(s.foreground), rgba(s.foreground), 0, 1, id);
@@ -398,4 +415,25 @@ test "native components merge role, link and wrapper styles without changing ide
         try std.testing.expectEqual(3, inst.border_width);
         break;
     } else return error.MissingLink;
+}
+
+test "expanded disclosure summary uses its resolved foreground" {
+    const t = std.testing;
+    const app: ui.App = .{
+        .name = "Example",
+        .show_name = false,
+        .styles = &.{.{ .role = .disclosure, .style = .{ .padding = 6, .foreground = 0x998877ff } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .foreground = 0x123456ff }, .{ .disclosure = .{ .summary = "Summary", .children = &.{} } }),
+        } }},
+    };
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &.{}, try viewport.ViewportMetrics.desktop(390, 844, 1), &b, &actions);
+    for (b.slice()) |inst| if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x123456ff))) return;
+    return error.MissingSummaryColor;
 }

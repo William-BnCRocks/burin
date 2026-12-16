@@ -32,7 +32,9 @@ const Controls = struct {
             .styled => |s| self.walk(s.child[0..1]),
             .card, .column, .row => |children| self.walk(children),
             .form => |form| self.walk(form.children),
-            .textarea => |field| self.add(field.id, .field),
+            inline .textarea, .input => |field| self.add(field.id, .field),
+            inline .select, .checkbox => |field| self.add(field.id, .command),
+            .disclosure => |d| self.walk(d.children),
             .link => |link| self.add(link.id, .command),
             .submit => |button| self.add(button.id, .command),
             else => {},
@@ -125,7 +127,7 @@ pub const Input = struct {
     fn edit(self: Input, append: ?[]const u8) !ui.Effect {
         const id = self.state.focus;
         if (self.controls(id).kind != .field) return .none;
-        const old = self.state.value(id);
+        const old = self.state.currentValue(self.app, id);
         var buf: [shell.MAX_CLIPBOARD_BYTES]u8 = undefined;
         var n = old.len;
         if (append) |bytes| {

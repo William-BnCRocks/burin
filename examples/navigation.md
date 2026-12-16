@@ -205,3 +205,35 @@ The Linux browser job links `tests/components_probe.c` against the native
 library and passes its path in `BURIN_COMPONENT_PROBE`. The browser test
 compares the native text, control order, IDs, labels and resolved styles
 with Chromium before and after navigation, including static fallback.
+
+## Server-rendered pages
+
+For ordinary links and browser form submissions, pass your Zig app and state
+to the component renderer. Serve the generated stylesheet at
+`/_burin/components.css` with the CSS content type.
+
+```zig
+const ui = @import("burin").ui;
+try ui.web.documentWithOptions(app, &state, page_writer, .{ .navigation = false });
+try ui.web.stylesheet(app, css_writer);
+```
+
+The options default to script-free output. The existing `ui.web.document`
+entry point keeps client navigation enabled. Both use the same component tree.
+The server handles POST requests, validates submitted values and persists changes.
+
+See the public [consumer test](consumer_smoke/src/main.zig) for a complete form.
+Use `.input` with `.text`, `.email` or `.search`, `.select` for a single choice,
+and `.checkbox` for an optional value. Unchecked boxes are omitted from the POST.
+Give each option in a select a distinct value. Input defaults, option values and checkbox values
+must fit `ui.max_value_bytes` (4096 bytes). A select without options is omitted
+from submission. For a required select, an empty first option is a placeholder.
+An empty value later in the list is a valid choice.
+A `.disclosure` can contain a submit button. Opening the disclosure alone never
+submits. Use `.alert` for urgent messages and `.status` for routine updates.
+These roles accept the same tokens, role rules and per-node styles as other controls.
+
+The native adapters currently show disclosure content expanded, use their
+existing text editor for single-line data and offer buttons to cycle choices
+and toggle checkboxes. Browser email validation and live-region announcements
+are HTML features. Validate data in the receiving application on every target.

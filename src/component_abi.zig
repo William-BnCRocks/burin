@@ -9,18 +9,27 @@ var items: [2048]Element = undefined;
 var used: usize = 0;
 var strings: [256 * 1024]u8 = undefined;
 var pos: usize = 0;
-fn copy(s: Text) ![*:0]const u8 {
-    if (s.len >= strings.len - pos) return error.Capacity;
+fn copy(parts: []const Text) ![*:0]const u8 {
     const start = pos;
-    @memcpy(strings[pos..][0..s.len], s);
-    pos += s.len;
-    strings[pos] = 0;
-    pos += 1;
-    return strings[start .. pos - 1 :0].ptr;
+    var cursor = start;
+    for (parts) |part| {
+        if (part.len >= strings.len - cursor) return error.Capacity;
+        @memcpy(strings[cursor..][0..part.len], part);
+        cursor += part.len;
+    }
+    if (cursor == strings.len) return error.Capacity;
+    strings[cursor] = 0;
+    pos = cursor + 1;
+    return strings[start..cursor :0].ptr;
 }
 fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void {
+    try emitParts(role, id, &.{text}, value, style);
+}
+fn emitParts(role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui.Style) !void {
     if (used == items.len) return error.Capacity;
-    items[used] = .{ .role = role, .id = id, .text = try copy(text), .value = try copy(value), .style = ui.resolve(app, role, style) };
+    const start = pos;
+    errdefer pos = start;
+    items[used] = .{ .role = role, .id = id, .text = try copy(parts), .value = try copy(&.{value}), .style = ui.resolve(app, role, style) };
     used += 1;
 }
 fn end() !void {
@@ -41,6 +50,29 @@ fn walk(nodes: []const ui.Node) !void {
             .styled => unreachable,
             .link => |l| try link(l, style),
             .textarea => |f| try emit(.textarea, f.id, f.label, state.value(f.id), style),
+            // Existing platform adapters can project these controls without new ABI tags.
+            .input => |f| {
+                try emit(.textarea, f.id, f.label, state.fieldValue(n), style);
+                items[used - 1].style = ui.resolve(app, .input, style);
+            },
+            .disclosure => |d| {
+                try emit(.title, 0, d.summary, "", style);
+                items[used - 1].style = ui.resolve(app, .disclosure, style);
+                try walk(d.children);
+            },
+            inline .alert, .status => |s, tag| {
+                try emit(.text, 0, s, "", style);
+                items[used - 1].style = ui.resolve(app, @field(ui.Role, @tagName(tag)), style);
+            },
+            inline .checkbox, .select => |f, tag| {
+                const v = state.fieldValue(n);
+                const choice = if (tag == .checkbox) (if (v.len == 0) "[ ]" else "[x]") else blk: {
+                    for (f.options) |o| if (std.mem.eql(u8, o.value, v)) break :blk o.label;
+                    break :blk "";
+                };
+                try emitParts(.submit, f.id, &.{ f.label, ": ", choice }, "", style);
+                items[used - 1].style = ui.resolve(app, @field(ui.Role, @tagName(tag)), style);
+            },
             .submit => |b| try emit(.submit, b.id, b.label, b.value, style),
             .form => |f| {
                 try emit(.form, 0, "", f.action, style);
@@ -113,7 +145,10 @@ fn fields(out: *std.Io.Writer, nodes: []const ui.Node) std.Io.Writer.Error!void 
     for (nodes) |n| switch (n) {
         .styled => |s| try fields(out, s.child[0..1]),
         .column, .row, .card => |group| try fields(out, group),
-        .textarea => |f| try pair(out, f.name, state.value(f.id)),
+        .disclosure => |d| try fields(out, d.children),
+        inline .textarea, .input => |f| try pair(out, f.name, state.fieldValue(n)),
+        .select => |f| if (f.options.len != 0) try pair(out, f.name, state.fieldValue(n)),
+        .checkbox => |f| if (state.fieldValue(n).len != 0) try pair(out, f.name, f.value),
         else => {},
     };
 }
@@ -122,9 +157,9 @@ fn target(s: Text) !void {
     @memcpy(path[0..s.len], s);
     path[s.len] = 0;
 }
-fn activate(id: u32) !c_int {
-    switch (try state.activate(app, id)) {
-        .none => return 0,
+fn activate(application: ui.App, id: u32) !c_int {
+    switch (try state.activate(application, id)) {
+        .none => return @intFromBool(state.isChoice(application, id)),
         .navigate => return 1,
         .external => |s| {
             try target(s);
@@ -143,7 +178,7 @@ fn activate(id: u32) !c_int {
 export fn burin_ui_activate(id: u32) c_int {
     path[0] = 0;
     body[0] = 0;
-    return activate(id) catch |err| {
+    return activate(app, id) catch |err| {
         body[0] = 0;
         return switch (err) {
             error.Required => -2,
@@ -160,6 +195,8 @@ export fn burin_ui_body() [*:0]const u8 {
 }
 export fn burin_ui_reset() void {
     state = .{};
+    used = 0;
+    pos = 0;
     path[0] = 0;
     body[0] = 0;
 }
@@ -190,4 +227,65 @@ test "Postmark widget stream, styles and browser-compatible form submission" {
     try t.expectEqualStrings("body=Caf%C3%A9+%2B%26%0D%0A%E7%8C%AB&intent=send", std.mem.span(burin_ui_body()));
     try t.expectEqual(@as(c_int, 2), burin_ui_activate(3));
     try t.expectEqualStrings("/account.html", std.mem.span(burin_ui_path()));
+}
+
+test "native form fields use declared defaults and omit unchecked boxes" {
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const controls = [_]ui.Node{
+        .{ .input = .{ .id = 71, .name = "q", .label = "Search", .kind = .search, .value = "A & B" } },
+        .{ .select = .{ .id = 72, .name = "sort", .label = "Order", .options = &.{
+            .{ .value = "asc", .label = "Ascending" },
+            .{ .value = "desc", .label = "Descending", .selected = true },
+        } } },
+        .{ .disclosure = .{ .summary = "Options", .children = &.{
+            .{ .checkbox = .{ .id = 73, .name = "recent", .label = "Recent", .checked = true } },
+            .{ .checkbox = .{ .id = 74, .name = "star", .label = "Starred" } },
+        } } },
+    };
+    try walk(&controls);
+    try std.testing.expectEqualStrings("Order: Descending", std.mem.span(items[1].text));
+    try std.testing.expectEqualStrings("Recent: [x]", std.mem.span(items[3].text));
+    var out = std.Io.Writer.fixed(&body);
+    try fields(&out, &controls);
+    try std.testing.expectEqualStrings("q=A+%26+B&sort=desc&recent=on", out.buffered());
+}
+
+test "choices redraw before building elements and preserve empty successful options" {
+    const t = std.testing;
+    const controls = [_]ui.Node{
+        .{ .select = .{ .id = 81, .name = "absent", .label = "Empty", .options = &.{} } },
+        .{ .select = .{ .id = 82, .name = "choice", .label = "Choice", .required = true, .options = &.{
+            .{ .label = "A", .value = "a" }, .{ .label = "None", .value = "" },
+        } } },
+        .{ .checkbox = .{ .id = 83, .name = "box", .label = "Box" } },
+        .{ .submit = .{ .id = 84, .label = "Save", .name = "do", .value = "save" } },
+    };
+    var example = app;
+    example.panel = &.{.{ .form = .{ .action = "/save", .children = &controls } }};
+    try ui.validate(example);
+    try build();
+    burin_ui_reset();
+    defer burin_ui_reset();
+    try t.expect(used == 0 and pos == 0);
+    try t.expectEqual(@as(c_int, 1), try activate(example, 82));
+    try t.expectEqual(@as(c_int, 1), try activate(example, 83));
+    try t.expectEqual(@as(c_int, 3), try activate(example, 84));
+    try t.expectEqualStrings("choice=&box=on&do=save", std.mem.span(burin_ui_body()));
+}
+
+test "native choice labels use the element string pool, independent of edit limits" {
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const label: [ui.max_value_bytes + 1]u8 = @splat('z');
+    const controls = [_]ui.Node{
+        .{ .select = .{ .id = 81, .name = "item", .label = "Item", .options = &.{.{ .value = "a", .label = &label }} } },
+        .{ .checkbox = .{ .id = 82, .name = "ok", .label = &label } },
+    };
+    try walk(&controls);
+    try std.testing.expectEqualStrings("Item: " ++ label, std.mem.span(items[0].text));
+    try std.testing.expectEqualStrings(label ++ ": [ ]", std.mem.span(items[1].text));
+    try std.testing.expectEqualStrings("", std.mem.span(items[1].value));
+    pos = strings.len - 4;
+    try std.testing.expectError(error.Capacity, walk(&controls));
 }
