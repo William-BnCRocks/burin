@@ -1376,7 +1376,31 @@ pub fn build(b: *std.Build) void {
     const run_replacement = b.addSystemCommand(&.{"node"});
     run_replacement.addFileArg(b.path("tests/web_replacement.mjs"));
     run_replacement.addArtifactArg(replacement);
-    inline for (0..4) |index| {
+    const native_step = b.step("test-replacement-native", "Exercise the native Wasm engine with -Dwasmtime-lib=<absolute path>");
+    const native_runner: ?*std.Build.Step.Run = if (b.option([]const u8, "wasmtime-lib", "Absolute path to the native Wasmtime shared library")) |engine_path| blk: {
+        const harness = b.addExecutable(.{
+            .name = "test-replacement-native",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/replacement_native.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        harness.root_module.addImport("replacement_native", b.createModule(.{
+            .root_source_file = b.path("src/replacement_native.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }));
+        const run = b.addRunArtifact(harness);
+        run.addArg(engine_path);
+        native_step.dependOn(&run.step);
+        break :blk run;
+    } else blk: {
+        native_step.dependOn(&b.addFail("Provide -Dwasmtime-lib=<absolute path to Wasmtime shared library>").step);
+        break :blk null;
+    };
+    inline for (0..5) |index| {
         const settings = b.addOptions();
         settings.addOption(u32, "variant", index);
         const fixture = b.addExecutable(.{
@@ -1392,6 +1416,7 @@ pub fn build(b: *std.Build) void {
         fixture.entry = .disabled;
         fixture.rdynamic = true;
         run_replacement.addArtifactArg(fixture);
+        if (native_runner) |run| run.addArtifactArg(fixture);
     }
     const test_replacement = b.step("test-replacement", "Exercise live Wasm module replacement");
     test_replacement.dependOn(&run_replacement.step);

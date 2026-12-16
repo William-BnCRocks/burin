@@ -5,6 +5,19 @@ const word = n => Number.isInteger(n) && n > 0 && n <= 0xffffffff;
 const matches = (a, b) => a.core === b.core && a.schema === b.schema &&
     a.revision === b.revision && a.setId === b.setId;
 
+// Wasm returns i32 as a signed JS number. Reject absent, fractional and
+// out-of-range results before interpreting the bits as a u32.
+function asWord(value) {
+    if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff)
+        throw new TypeError("Expected a Wasm i32 result");
+    return value >>> 0;
+}
+
+function isOffer(bytes) {
+    return ArrayBuffer.isView(bytes) && bytes.byteLength === 32 &&
+        Object.prototype.toString.call(bytes) === "[object Uint8Array]";
+}
+
 function descriptor(set) {
     const { core, schema, revision, setId } = set;
     if (![core, schema, revision, setId].every(word)) throw new TypeError("Invalid replacement version");
@@ -28,7 +41,7 @@ function approveSet(set, names) {
 function instantiateCore(set) {
     if (WebAssembly.Module.imports(set.coreModule).length) throw new Error("Core must be isolated");
     const e = new WebAssembly.Instance(set.coreModule).exports;
-    if ((e.burin_core() >>> 0) !== set.version.core || !(e.memory instanceof WebAssembly.Memory) ||
+    if (asWord(e.burin_core()) !== set.version.core || !(e.memory instanceof WebAssembly.Memory) ||
         typeof e.burin_save !== "function" || typeof e.burin_buffer !== "function" ||
         typeof e.burin_capacity !== "function") throw new Error("Invalid core ABI");
     return e;
@@ -39,9 +52,9 @@ function instantiate(set) {
     for (const [name, module] of set.modules) {
         const e = new WebAssembly.Instance(module).exports;
         if (!(e.memory instanceof WebAssembly.Memory) ||
-            (e.burin_core() >>> 0) !== set.version.core ||
-            (e.burin_schema() >>> 0) !== set.version.schema ||
-            (e.burin_revision() >>> 0) !== set.version.revision)
+            asWord(e.burin_core()) !== set.version.core ||
+            asWord(e.burin_schema()) !== set.version.schema ||
+            asWord(e.burin_revision()) !== set.version.revision)
             throw new Error("Module version mismatch");
         for (const fn of ["burin_save", "burin_buffer", "burin_capacity", "burin_restore", "burin_validate"])
             if (typeof e[fn] !== "function") throw new Error("Missing replacement ABI");
@@ -51,7 +64,7 @@ function instantiate(set) {
 }
 
 function buffer(e, size) {
-    const ptr = e.burin_buffer() >>> 0, cap = e.burin_capacity() >>> 0;
+    const ptr = asWord(e.burin_buffer()), cap = asWord(e.burin_capacity());
     if (size > cap || cap > e.memory.buffer.byteLength - ptr) throw new RangeError("Invalid transfer range");
     return new Uint8Array(e.memory.buffer, ptr, size);
 }
@@ -95,7 +108,7 @@ export class BurinWasmSession {
 
     // Stage off the frame path. A failed stage cannot affect the active or pending set.
     prepare(bytes, approved) {
-        if (this.#busy || this.#pending || !(bytes instanceof Uint8Array) || bytes.byteLength !== 32)
+        if (this.#busy || this.#pending || !isOffer(bytes))
             return false;
         const view = new DataView(bytes.buffer, bytes.byteOffset, 32);
         const [magic, region, incarnation, expected, core, schema, revision, setId] =
@@ -143,7 +156,7 @@ export class BurinWasmSession {
             const sources = plan === 2 ? [["$core", this.#core], ...this.#live] : this.#live;
             for (const [name, old] of sources) {
                 const next = name === "$core" ? nextCore : instances.get(name);
-                const size = old.burin_save() >>> 0;
+                const size = asWord(old.burin_save());
                 if (size === 0xffffffff || size > remaining) throw new RangeError("State budget exceeded");
                 remaining -= size;
                 buffer(next, size).set(buffer(old, size));
@@ -203,12 +216,13 @@ export class ReplacementChannel {
         this.#session = session;
         this.#sets = new Map();
         for (const set of approved) {
-            if (this.#sets.has(set.setId)) throw new TypeError("Duplicate replacement set");
-            this.#sets.set(set.setId, { ...set, modules: { ...set.modules } });
+            const version = descriptor(set);
+            if (this.#sets.has(version.setId)) throw new TypeError("Duplicate replacement set");
+            this.#sets.set(version.setId, { ...version, coreModule: set.coreModule, modules: { ...set.modules } });
         }
     }
     receive(bytes) {
-        if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 32) return false;
+        if (!isOffer(bytes)) return false;
         const id = new DataView(bytes.buffer, bytes.byteOffset, 32).getUint32(28, true);
         const set = this.#sets.get(id);
         return !!set && this.#session.prepare(bytes, set);

@@ -1,7 +1,7 @@
 # Live Wasm replacement
 
 Run `zig build replacement -Dsluice=false` for the web host, types and policy
-in zig-out/web. Run `zig build test-replacement -Dsluice=false` to build four
+in zig-out/web. Run `zig build test-replacement -Dsluice=false` to build five
 real modules and exercise the transaction. See [the Zig module](../tests/replacement_fixture.zig)
 and [the two-slot host](../tests/web_replacement.mjs).
 
@@ -50,7 +50,46 @@ switches. A failed migration keeps the previous set live without retrying cold.
 Keep the original effect receipt until the effect is confirmed or reconciled.
 A timeout alone cannot establish success. The session does not replay effects.
 
-Native embedders can use `burin.replacement.Session(State)` for the same
-transaction decisions. They supply the Wasm engine, instance lifetimes, trusted
-registry, transport and serialized frame boundary. This example runs the Wasm
-instances in the browser.
+## Run the same modules natively
+
+The optional `burin.replacement_native` host loads the Wasmtime C API at
+runtime. Link the host with libc. No engine is fetched or linked by default.
+Run the [native integration example](../tests/replacement_native.zig) with
+a trusted absolute path to the shared library. CI uses Wasmtime 51.0.0.
+
+```sh
+zig build test-replacement-native -Dsluice=false -Dwasmtime-lib=/absolute/path/libwasmtime.so
+```
+
+```zig
+const native = burin.replacement_native;
+var vm = try native.Engine.open(library_path);
+defer vm.close();
+var session = try native.Session.init(&vm, .{
+    .region = 7,
+    .incarnation = 11,
+    .allow_cold = true,
+}, initial_set);
+defer session.deinit();
+
+// At receipt, select locally approved bytes for the offered set ID.
+try session.prepare(offer_bytes, approved_set);
+// At a frame boundary, after outstanding effects have settled.
+const plan = try session.activate();
+const ack = try session.acknowledgement();
+```
+
+Keep the engine at a stable address and serialize calls on one owner thread.
+Each instance owns a Wasmtime store. Prepare compiles and instantiates a
+candidate synchronously, so schedule it outside time-critical rendering.
+The host supplies transport, input routing, UI rendering and the approved
+module registry. Never load a library path or module bytes from a wire offer.
+The host must establish resource and execution bounds before approval.
+
+A Set names 1–16 unique slots of 1–64 bytes each. Include core_module at
+startup and on a cold transition. Omit it on hot transitions. For compatible
+web and native operations use up to eight i32 arguments and one i32 result.
+Call beginEffect with the current generation and retain the entire returned
+receipt for finishEffect. Reusing a region and incarnation after restart
+invalidates receipt isolation. A Busy activation leaves the candidate ready
+for retry. Migration or validation errors discard it and preserve the old ack.

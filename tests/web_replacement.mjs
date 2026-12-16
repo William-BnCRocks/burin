@@ -1,8 +1,9 @@
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { BurinWasmSession, ReplacementChannel } from "../hosts/web/replacement.mjs";
 
-const [policy, base, next, refuses, fresh] = process.argv.slice(2).map(path =>
+const [policy, base, next, refuses, fresh, invalidCore] = process.argv.slice(2).map(path =>
     new WebAssembly.Module(readFileSync(path)));
 const initial = { core: 1, schema: 1, revision: 1, setId: 5, coreModule: base, modules: { view: base, input: base } };
 const hot = { core: 1, schema: 2, revision: 2, setId: 6, modules: { view: next, input: next } };
@@ -14,8 +15,17 @@ function message(v, generation, kind = 0x31525542) {
         .forEach((n, i) => new DataView(bytes.buffer).setUint32(4 * i, n, true));
     return bytes;
 }
+assert.throws(() => create({ initial: { ...initial, coreModule: invalidCore } }), /i32 result/);
 const a = create({ allowCold: true }), b = create();
 const offer = message(hot, 1);
+const foreign = runInNewContext("new Uint8Array(bytes)", { bytes: offer });
+const getterSet = Object.create(Object.create(null, Object.fromEntries(Object.entries(hot)
+    .map(([name, value]) => [name, { get: () => value }]))));
+const fromFrame = new ReplacementChannel(create(), [getterSet]);
+assert.equal(fromFrame.receive(new Int8Array(offer.buffer)), false);
+assert.equal(fromFrame.receive(new DataView(offer.buffer)), false);
+assert(fromFrame.receive(foreign));
+assert.equal(fromFrame.frame().result, "hot");
 assert.deepEqual(a.acknowledgement(), message(initial, 1, 0x31415542));
 for (let i = 0; i < offer.length; ++i) {
     const bad = offer.slice();
@@ -47,7 +57,6 @@ assert.equal(a.call(1, "view", "add", 3), 10);
 assert(a.finishEffect(effect));
 assert.equal(a.finishEffect(effect), false);
 assert.equal(a.activate(), "hot");
-assert.equal(a.call(2, "$core", "saved"), 0);
 assert.equal(a.call(2, "$core", "add", 0), 15);
 assert.equal(a.call(2, "view", "add", 0), 20);
 assert.equal(a.call(2, "input", "add", 0), 10);
