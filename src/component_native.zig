@@ -135,6 +135,10 @@ const Frame = struct {
     }
 
     fn group(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
+        return self.groupWithSummary(children, role, overrides, x, y, w, null);
+    }
+
+    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Text) anyerror!f32 {
         const s = ui.resolve(self.app, role, overrides);
         const bounds = try self.box();
         if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
@@ -144,9 +148,9 @@ const Frame = struct {
         const n: f32 = @floatFromInt(children.len);
         const across = (role == .row or role == .nav) and n > 0 and inner + gap >= n * (80 + gap);
         const cell = if (across) (inner + gap) / n - gap else inner;
-        var h: f32 = 0;
+        var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, s) else 0;
         for (children, 0..) |child, i| {
-            if (!across and i > 0) h += gap;
+            if (!across and (i > 0 or summary != null)) h += gap;
             const left = x + pad + if (across) @as(f32, @floatFromInt(i)) * (cell + gap) else 0;
             const top = y + pad + if (across) @as(f32, 0) else h;
             const node: ui.Node = if (@TypeOf(child) == ui.Link) .{ .link = child } else child;
@@ -171,10 +175,7 @@ const Frame = struct {
         };
         switch (node) {
             .column, .row, .card => |children| return self.group(children, role, overrides, x, y, w),
-            .disclosure => |d| {
-                const h = try self.render(.{ .title = d.summary }, x, y, w);
-                return h + try self.group(d.children, role, overrides, x, y + h, w);
-            },
+            .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary),
             .form => |form| return self.group(form.children, role, overrides, x, y, w),
             else => {},
         }
@@ -414,4 +415,25 @@ test "native components merge role, link and wrapper styles without changing ide
         try std.testing.expectEqual(3, inst.border_width);
         break;
     } else return error.MissingLink;
+}
+
+test "expanded disclosure summary uses its resolved foreground" {
+    const t = std.testing;
+    const app: ui.App = .{
+        .name = "Example",
+        .show_name = false,
+        .styles = &.{.{ .role = .disclosure, .style = .{ .padding = 6, .foreground = 0x998877ff } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .foreground = 0x123456ff }, .{ .disclosure = .{ .summary = "Summary", .children = &.{} } }),
+        } }},
+    };
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &.{}, try viewport.ViewportMetrics.desktop(390, 844, 1), &b, &actions);
+    for (b.slice()) |inst| if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x123456ff))) return;
+    return error.MissingSummaryColor;
 }

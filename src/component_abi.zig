@@ -139,7 +139,8 @@ fn fields(out: *std.Io.Writer, nodes: []const ui.Node) std.Io.Writer.Error!void 
         .styled => |s| try fields(out, s.child[0..1]),
         .column, .row, .card => |group| try fields(out, group),
         .disclosure => |d| try fields(out, d.children),
-        inline .textarea, .input, .select => |f| try pair(out, f.name, state.fieldValue(n)),
+        inline .textarea, .input => |f| try pair(out, f.name, state.fieldValue(n)),
+        .select => |f| if (f.options.len != 0) try pair(out, f.name, state.fieldValue(n)),
         .checkbox => |f| if (state.fieldValue(n).len != 0) try pair(out, f.name, f.value),
         else => {},
     };
@@ -149,12 +150,9 @@ fn target(s: Text) !void {
     @memcpy(path[0..s.len], s);
     path[s.len] = 0;
 }
-fn activate(id: u32) !c_int {
-    switch (try state.activate(app, id)) {
-        .none => {
-            for (items[0..used]) |item| if (item.id == id and item.role == .submit) return 1;
-            return 0;
-        },
+fn activate(application: ui.App, id: u32) !c_int {
+    switch (try state.activate(application, id)) {
+        .none => return @intFromBool(state.isChoice(application, id)),
         .navigate => return 1,
         .external => |s| {
             try target(s);
@@ -173,7 +171,7 @@ fn activate(id: u32) !c_int {
 export fn burin_ui_activate(id: u32) c_int {
     path[0] = 0;
     body[0] = 0;
-    return activate(id) catch |err| {
+    return activate(app, id) catch |err| {
         body[0] = 0;
         return switch (err) {
             error.Required => -2,
@@ -190,6 +188,8 @@ export fn burin_ui_body() [*:0]const u8 {
 }
 export fn burin_ui_reset() void {
     state = .{};
+    used = 0;
+    pos = 0;
     path[0] = 0;
     body[0] = 0;
 }
@@ -225,8 +225,6 @@ test "Postmark widget stream, styles and browser-compatible form submission" {
 test "native form fields use declared defaults and omit unchecked boxes" {
     burin_ui_reset();
     defer burin_ui_reset();
-    used = 0;
-    pos = 0;
     const controls = [_]ui.Node{
         .{ .input = .{ .id = 71, .name = "q", .label = "Search", .kind = .search, .value = "A & B" } },
         .{ .select = .{ .id = 72, .name = "sort", .label = "Order", .options = &.{
@@ -244,4 +242,27 @@ test "native form fields use declared defaults and omit unchecked boxes" {
     var out = std.Io.Writer.fixed(&body);
     try fields(&out, &controls);
     try std.testing.expectEqualStrings("q=A+%26+B&sort=desc&recent=on", out.buffered());
+}
+
+test "choices redraw before building elements and preserve empty successful options" {
+    const t = std.testing;
+    const controls = [_]ui.Node{
+        .{ .select = .{ .id = 81, .name = "absent", .label = "Empty", .options = &.{} } },
+        .{ .select = .{ .id = 82, .name = "choice", .label = "Choice", .required = true, .options = &.{
+            .{ .label = "A", .value = "a" }, .{ .label = "None", .value = "" },
+        } } },
+        .{ .checkbox = .{ .id = 83, .name = "box", .label = "Box" } },
+        .{ .submit = .{ .id = 84, .label = "Save", .name = "do", .value = "save" } },
+    };
+    var example = app;
+    example.panel = &.{.{ .form = .{ .action = "/save", .children = &controls } }};
+    try ui.validate(example);
+    try build();
+    burin_ui_reset();
+    defer burin_ui_reset();
+    try t.expect(used == 0 and pos == 0);
+    try t.expectEqual(@as(c_int, 1), try activate(example, 82));
+    try t.expectEqual(@as(c_int, 1), try activate(example, 83));
+    try t.expectEqual(@as(c_int, 3), try activate(example, 84));
+    try t.expectEqualStrings("choice=&box=on&do=save", std.mem.span(burin_ui_body()));
 }

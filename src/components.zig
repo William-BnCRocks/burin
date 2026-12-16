@@ -276,13 +276,19 @@ const Check = struct {
             },
             .select => |f| {
                 try self.field(f.id, f.label, f.name, in_form);
-                for (f.options) |option| {
+                for (f.options, 0..) |option, i| {
+                    if (option.value.len > max_value_bytes) return error.ValueTooLong;
                     try checkText(option.value);
+                    // Edits identify an option by its submitted value.
+                    for (f.options[0..i]) |prior| {
+                        if (std.mem.eql(u8, prior.value, option.value)) return error.DuplicateOption;
+                    }
                     try checkText(option.label);
                 }
             },
             .checkbox => |f| {
                 try self.field(f.id, f.label, f.name, in_form);
+                if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try name(f.value);
             },
             .submit => |b| {
@@ -389,6 +395,10 @@ pub const State = struct {
         const hit = self.visible(app, id) orelse return "";
         return self.fieldValue(hit.node);
     }
+    pub fn isChoice(self: *const State, app: App, id: u32) bool {
+        const hit = self.visible(app, id) orelse return false;
+        return hit.node == .checkbox or hit.node == .select;
+    }
     fn visible(self: *const State, app: App, id: u32) ?Control {
         if (self.page >= app.pages.len or id == 0) return null;
         for (app.navigation) |l| if (l.id == id) return .{ .node = .{ .link = l } };
@@ -425,7 +435,11 @@ pub const State = struct {
             .styled => |s| if (self.required(s.child[0..1])) |hit| return hit,
             .textarea => |f| if (f.required and self.value(f.id).len == 0) return f.id,
             .input => |f| if (f.required and (self.edited(f.id) orelse f.value).len == 0) return f.id,
-            .select => |f| if (f.required and (self.edited(f.id) orelse selectedValue(f)).len == 0) return f.id,
+            .select => |f| {
+                // Only the first option can be the empty placeholder.
+                if (f.required and (f.options.len == 0 or
+                    (f.options[0].value.len == 0 and self.fieldValue(n).len == 0))) return f.id;
+            },
             .checkbox => |f| {
                 const checked = if (self.edited(f.id)) |v| v.len != 0 else f.checked;
                 if (f.required and !checked) return f.id;
@@ -751,4 +765,32 @@ test "host state finds panel fields and preserves edits across navigation" {
     _ = try state.activate(app, 10);
     try t.expectEqualStrings("query", state.value(1));
     try t.expectEqualStrings("on", state.value(2));
+}
+
+test "choice values are distinct and fit the native edit buffer" {
+    const t = std.testing;
+    const bytes: [max_value_bytes + 1]u8 = @splat('x');
+    var options = [_]Option{
+        .{ .value = "a", .label = "A" },
+        .{ .value = "b", .label = "B" },
+        .{ .value = "a", .label = "Again" },
+    };
+    var controls = [_]Node{
+        .{ .select = .{ .id = 1, .name = "choice", .label = "Choice", .options = &options } },
+        .{ .checkbox = .{ .id = 2, .name = "box", .label = "Box", .value = &bytes } },
+    };
+    const app: App = .{ .name = "Choices", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{.{ .form = .{ .action = "/save", .children = &controls } }} }} };
+    try t.expectError(error.DuplicateOption, validate(app));
+    options[2].value = &bytes;
+    try t.expectError(error.ValueTooLong, validate(app));
+    options[2].value = bytes[0..max_value_bytes];
+    try t.expectError(error.ValueTooLong, validate(app));
+    controls[1].checkbox.value = bytes[0..max_value_bytes];
+    try validate(app);
+    var state: State = .{};
+    _ = try state.activate(app, 1);
+    _ = try state.activate(app, 1);
+    _ = try state.activate(app, 2);
+    try t.expectEqual(max_value_bytes, state.value(1).len);
+    try t.expectEqual(max_value_bytes, state.value(2).len);
 }
