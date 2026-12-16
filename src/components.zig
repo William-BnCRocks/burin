@@ -271,6 +271,7 @@ const Check = struct {
             .textarea => |f| try self.field(f.id, f.label, f.name, in_form),
             .input => |f| {
                 try self.field(f.id, f.label, f.name, in_form);
+                if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try checkText(f.value);
                 if (std.mem.findAny(u8, f.value, "\r\n") != null) return error.InvalidValue;
             },
@@ -793,4 +794,16 @@ test "choice values are distinct and fit the native edit buffer" {
     _ = try state.activate(app, 2);
     try t.expectEqual(max_value_bytes, state.value(1).len);
     try t.expectEqual(max_value_bytes, state.value(2).len);
+}
+
+test "single line defaults fit the native edit buffer" {
+    const bytes: [max_value_bytes + 2]u8 = @splat('x');
+    var fields = [_]Node{.{ .input = .{ .id = 1, .label = "Name", .name = "name", .value = &bytes } }};
+    const app: App = .{ .name = "Profile", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{.{ .form = .{ .action = "/save", .children = &fields } }} }} };
+    try std.testing.expectError(error.ValueTooLong, validate(app));
+    fields[0].input.value = bytes[0..max_value_bytes];
+    try validate(app);
+    var state: State = .{};
+    try state.edit(app, 1, state.currentValue(app, 1)[0 .. max_value_bytes - 1]);
+    try std.testing.expectEqual(max_value_bytes - 1, state.value(1).len);
 }

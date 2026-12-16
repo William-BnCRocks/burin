@@ -9,18 +9,27 @@ var items: [2048]Element = undefined;
 var used: usize = 0;
 var strings: [256 * 1024]u8 = undefined;
 var pos: usize = 0;
-fn copy(s: Text) ![*:0]const u8 {
-    if (s.len >= strings.len - pos) return error.Capacity;
+fn copy(parts: []const Text) ![*:0]const u8 {
     const start = pos;
-    @memcpy(strings[pos..][0..s.len], s);
-    pos += s.len;
-    strings[pos] = 0;
-    pos += 1;
-    return strings[start .. pos - 1 :0].ptr;
+    var cursor = start;
+    for (parts) |part| {
+        if (part.len >= strings.len - cursor) return error.Capacity;
+        @memcpy(strings[cursor..][0..part.len], part);
+        cursor += part.len;
+    }
+    if (cursor == strings.len) return error.Capacity;
+    strings[cursor] = 0;
+    pos = cursor + 1;
+    return strings[start..cursor :0].ptr;
 }
 fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void {
+    try emitParts(role, id, &.{text}, value, style);
+}
+fn emitParts(role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui.Style) !void {
     if (used == items.len) return error.Capacity;
-    items[used] = .{ .role = role, .id = id, .text = try copy(text), .value = try copy(value), .style = ui.resolve(app, role, style) };
+    const start = pos;
+    errdefer pos = start;
+    items[used] = .{ .role = role, .id = id, .text = try copy(parts), .value = try copy(&.{value}), .style = ui.resolve(app, role, style) };
     used += 1;
 }
 fn end() !void {
@@ -61,9 +70,7 @@ fn walk(nodes: []const ui.Node) !void {
                     for (f.options) |o| if (std.mem.eql(u8, o.value, v)) break :blk o.label;
                     break :blk "";
                 };
-                var buf: [ui.max_value_bytes]u8 = undefined;
-                const label = try std.fmt.bufPrint(&buf, "{s}: {s}", .{ f.label, choice });
-                try emit(.submit, f.id, label, "", style);
+                try emitParts(.submit, f.id, &.{ f.label, ": ", choice }, "", style);
                 items[used - 1].style = ui.resolve(app, @field(ui.Role, @tagName(tag)), style);
             },
             .submit => |b| try emit(.submit, b.id, b.label, b.value, style),
@@ -265,4 +272,20 @@ test "choices redraw before building elements and preserve empty successful opti
     try t.expectEqual(@as(c_int, 1), try activate(example, 83));
     try t.expectEqual(@as(c_int, 3), try activate(example, 84));
     try t.expectEqualStrings("choice=&box=on&do=save", std.mem.span(burin_ui_body()));
+}
+
+test "native choice labels use the element string pool, independent of edit limits" {
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const label: [ui.max_value_bytes + 1]u8 = @splat('z');
+    const controls = [_]ui.Node{
+        .{ .select = .{ .id = 81, .name = "item", .label = "Item", .options = &.{.{ .value = "a", .label = &label }} } },
+        .{ .checkbox = .{ .id = 82, .name = "ok", .label = &label } },
+    };
+    try walk(&controls);
+    try std.testing.expectEqualStrings("Item: " ++ label, std.mem.span(items[0].text));
+    try std.testing.expectEqualStrings(label ++ ": [ ]", std.mem.span(items[1].text));
+    try std.testing.expectEqualStrings("", std.mem.span(items[1].value));
+    pos = strings.len - 4;
+    try std.testing.expectError(error.Capacity, walk(&controls));
 }

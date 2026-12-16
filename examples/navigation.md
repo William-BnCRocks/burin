@@ -225,7 +225,7 @@ The server handles POST requests, validates submitted values and persists change
 See the public [consumer test](consumer_smoke/src/main.zig) for a complete form.
 Use `.input` with `.text`, `.email` or `.search`, `.select` for a single choice,
 and `.checkbox` for an optional value. Unchecked boxes are omitted from the POST.
-Give each option in a select a distinct value. Option and checkbox values
+Give each option in a select a distinct value. Input defaults, option values and checkbox values
 must fit `ui.max_value_bytes` (4096 bytes). A select without options is omitted
 from submission. For a required select, an empty first option is a placeholder.
 An empty value later in the list is a valid choice.
