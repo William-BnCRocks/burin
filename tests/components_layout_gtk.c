@@ -114,7 +114,7 @@ static void resize(GtkWidget *window, int width) {
     }
 }
 
-static guint mode, sequence, remaining, selected, last_key;
+static guint mode, sequence, pushed, remaining, selected, last_key;
 static gboolean enabled;
 static guint key_events;
 static char *query;
@@ -132,6 +132,8 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t i) {
     case 8: return remaining;
     case 9: return 1;
     case 10: return 2;
+    case 11: return pushed;
+    case 12: return 1;
     default: g_assert_not_reached();
     }
 }
@@ -142,7 +144,7 @@ const char *burin_ui_command_text(uint32_t kind, uint32_t i) {
     case 1: return "Commands";
     case 2: return i == 0 ? "Details" : i == 1 ? "Unavailable" : "Update";
     case 3: g_assert_cmpuint(i, !=, 1); return "Ctrl+U";
-    case 4: return "Updated";
+    case 4: case 7: return "Updated";
     case 5: return "Details here";
     case 6: return query ? query : "";
     default: g_assert_not_reached();
@@ -162,7 +164,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
         if (!arg) mode = 2;
         else {
             mode = 0;
-            sequence = 1;
+            sequence = ++pushed;
             remaining = 150;
             return 2;
         }
@@ -251,7 +253,7 @@ static void test_commands(void) {
     gtk_button_clicked(GTK_BUTTON(launcher));
     press(window, GDK_KEY_Down, 0);
     press(window, GDK_KEY_Return, 0);
-    gtk_button_clicked(GTK_BUTTON(child(toast, 1)));
+    gtk_button_clicked(GTK_BUTTON(child(toast, 2)));
     g_assert_false(gtk_widget_get_visible(toast));
     gtk_button_clicked(GTK_BUTTON(launcher));
     press(window, GDK_KEY_Escape, 0);
