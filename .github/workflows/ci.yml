@@ -210,6 +210,9 @@ jobs:
             zig-out/lib/libburin-components.a -framework AppKit -framework Foundation -framework QuartzCore \
             -framework CoreGraphics -o "$RUNNER_TEMP/widget-test"
           "$RUNNER_TEMP/widget-test"
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_pages.m \
+            -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/page-refresh-test"
+          "$RUNNER_TEMP/page-refresh-test"
       - name: Compile the offscreen Metal parity harness
         run: xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal_parity.m -o "$RUNNER_TEMP/metal-parity"
       - name: Run test suite
@@ -227,7 +230,7 @@ jobs:
       - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \

@@ -2,13 +2,9 @@
 // Link AppKit, QuartzCore and the Zig ABI. Install BurinCreateComponentView(effect) on the main thread.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
-#include "burin_components.h"
+#import "../apple_component_snapshot.h"
 
 typedef void (^BurinEffect)(int, NSString *, NSString *);
-
-static NSString *String(const char *s) {
-    return s ? [NSString stringWithUTF8String:s] : @"";
-}
 
 static NSColor *Color(uint32_t rgba) {
     return [NSColor colorWithSRGBRed:(rgba >> 24) / 255.0 green:((rgba >> 16) & 255) / 255.0
@@ -52,11 +48,15 @@ static NSStackView *Stack(BurinElement e) {
     return stack;
 }
 
-static void Add(NSStackView *stack, NSView *view) {
+static void Insert(NSStackView *stack, NSView *view, NSUInteger index) {
     view.translatesAutoresizingMaskIntoConstraints = NO;
-    [stack addArrangedSubview:view];
+    [stack insertArrangedSubview:view atIndex:index];
     if (stack.orientation == NSUserInterfaceLayoutOrientationVertical)
         [view.widthAnchor constraintEqualToAnchor:stack.widthAnchor constant:-2 * stack.edgeInsets.left].active = YES;
+}
+
+static void Add(NSStackView *stack, NSView *view) {
+    Insert(stack, view, stack.arrangedSubviews.count);
 }
 
 static NSTextField *Label(BurinElement e) {
@@ -92,6 +92,8 @@ static NSTextField *Label(BurinElement e) {
     NSMutableArray<BurinEditor *> *_fields;
     NSMutableSet<BurinEditor *> *_rejectedFields;
     BOOL _showingEditError;
+    BurinSnapshot *_snapshot;
+    NSStackView *_page;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -134,6 +136,7 @@ static NSTextField *Label(BurinElement e) {
 }
 
 - (BOOL)save:(BurinEditor *)field {
+    if (![_fields containsObject:field] || ![field isDescendantOf:_root]) return NO;
     if (field.hasMarkedText) return NO;
     NSData *bytes = [field.string dataUsingEncoding:NSUTF8StringEncoding];
     BOOL saved = bytes.length <= UINT32_MAX && burin_ui_edit(field.elementID, bytes.bytes, (uint32_t)bytes.length);
@@ -142,6 +145,7 @@ static NSTextField *Label(BurinElement e) {
         [self feedback:@"Could not save this edit."];
         _showingEditError = YES;
     } else {
+        [_snapshot commit:field.string forField:field.elementID];
         [_rejectedFields removeObject:field];
         if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
     }
@@ -154,6 +158,7 @@ static NSTextField *Label(BurinElement e) {
 }
 
 - (void)activate:(NSButton *)sender {
+    if (!_root || ![sender isDescendantOf:_root]) return;
     for (BurinEditor *field in _fields) {
         if (![self save:field]) {
             if (field.hasMarkedText) [self feedback:@"Finish composing text first."];
@@ -177,11 +182,36 @@ static NSTextField *Label(BurinElement e) {
         [self feedback:@"Unable to display content."];
         return;
     }
-    _scroll.documentView = nil;
-    _fields = [NSMutableArray array];
-    _rejectedFields = [NSMutableSet set];
+    BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
+    BOOL sameShell = [_snapshot matchesShell:next];
+    if (sameShell && [_snapshot matchesPage:next]) return;
+    NSUInteger pageIndex = NSNotFound;
+    if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
+        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
+    BOOL pageOnly = pageIndex != NSNotFound;
+    _snapshot = next;
     NSMutableArray<NSStackView *> *parents = [NSMutableArray array];
-    for (uint32_t i = 0; i < count; ++i) {
+    // Clear outgoing delegates before detaching controls can end editing.
+    for (BurinEditor *field in [_fields copy]) {
+        if (pageOnly && ![field isDescendantOf:_page]) continue;
+        field.delegate = nil;
+        [_fields removeObject:field];
+        [_rejectedFields removeObject:field];
+    }
+    if (pageOnly) {
+        [_root removeArrangedSubview:_page];
+        [_page removeFromSuperview];
+        [parents addObject:_root];
+    } else {
+        _root = nil;
+        _scroll.documentView = nil;
+        _fields = [NSMutableArray array];
+        _rejectedFields = [NSMutableSet set];
+    }
+    _page = nil;
+    uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
+    uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
+    for (uint32_t i = start; i < end; ++i) {
         BurinElement e = items[i];
         NSStackView *parent = parents.lastObject;
         NSString *text = String(e.text);
@@ -196,7 +226,10 @@ static NSTextField *Label(BurinElement e) {
                     _root = stack;
                     self.layer.backgroundColor = Color(e.background).CGColor;
                     stack.layer.backgroundColor = NULL;
+                } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
+                    Insert(parent, stack, pageIndex);
                 } else Add(parent, stack);
+                if (e.role == BURIN_PAGE && parent == _root) _page = stack;
                 [parents addObject:stack];
                 break;
             }
@@ -265,6 +298,7 @@ static NSTextField *Label(BurinElement e) {
             }
         }
     }
+    if (pageOnly) return;
     _root.translatesAutoresizingMaskIntoConstraints = NO;
     _scroll.documentView = _root;
     NSClipView *clip = _scroll.contentView;

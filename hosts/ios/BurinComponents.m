@@ -1,13 +1,9 @@
 // xcrun --sdk iphonesimulator clang -fobjc-arc -mios-simulator-version-min=15.0 -Iinclude -c hosts/ios/BurinComponents.m
 // Link UIKit and the Zig ABI. Install BurinCreateComponentView(effect) on the main thread.
 #import <UIKit/UIKit.h>
-#include "burin_components.h"
+#import "../apple_component_snapshot.h"
 
 typedef void (^BurinEffect)(int, NSString *, NSString *);
-
-static NSString *String(const char *s) {
-    return s ? [NSString stringWithUTF8String:s] : @"";
-}
 
 static UIColor *Color(uint32_t rgba) {
     return [UIColor colorWithRed:(rgba >> 24) / 255.0 green:((rgba >> 16) & 255) / 255.0
@@ -73,6 +69,8 @@ static UILabel *Label(BurinElement e) {
     NSMutableArray<UITextView *> *_fields;
     NSMutableSet<UITextView *> *_rejectedFields;
     BOOL _showingEditError;
+    BurinSnapshot *_snapshot;
+    UIStackView *_page;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -107,6 +105,7 @@ static UILabel *Label(BurinElement e) {
 }
 
 - (BOOL)save:(UITextView *)field {
+    if (![_fields containsObject:field] || ![field isDescendantOfView:_root]) return NO;
     if (field.markedTextRange) return NO;
     NSData *bytes = [field.text dataUsingEncoding:NSUTF8StringEncoding];
     BOOL saved = bytes.length <= UINT32_MAX && burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length);
@@ -115,6 +114,7 @@ static UILabel *Label(BurinElement e) {
         [self feedback:@"Could not save this edit."];
         _showingEditError = YES;
     } else {
+        [_snapshot commit:field.text forField:(uint32_t)field.tag];
         [_rejectedFields removeObject:field];
         if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
     }
@@ -126,6 +126,7 @@ static UILabel *Label(BurinElement e) {
 }
 
 - (void)activate:(UIButton *)sender {
+    if (!_root || ![sender isDescendantOfView:_root]) return;
     for (UITextView *field in _fields) {
         if (![self save:field]) {
             if (field.markedTextRange) [self feedback:@"Finish composing text first."];
@@ -149,11 +150,37 @@ static UILabel *Label(BurinElement e) {
         [self feedback:@"Unable to display content."];
         return;
     }
-    [_root removeFromSuperview];
-    _fields = [NSMutableArray array];
-    _rejectedFields = [NSMutableSet set];
+    BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
+    BOOL sameShell = [_snapshot matchesShell:next];
+    if (sameShell && [_snapshot matchesPage:next]) return;
+    NSUInteger pageIndex = NSNotFound;
+    if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
+        pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
+    BOOL pageOnly = pageIndex != NSNotFound;
+    _snapshot = next;
     NSMutableArray<UIStackView *> *parents = [NSMutableArray array];
-    for (uint32_t i = 0; i < count; ++i) {
+    // Clear outgoing delegates before detaching controls can end editing.
+    for (UITextView *field in [_fields copy]) {
+        if (pageOnly && ![field isDescendantOfView:_page]) continue;
+        field.delegate = nil;
+        [_fields removeObject:field];
+        [_rejectedFields removeObject:field];
+    }
+    if (pageOnly) {
+        [_root removeArrangedSubview:_page];
+        [_page removeFromSuperview];
+        [parents addObject:_root];
+    } else {
+        UIStackView *previous = _root;
+        _root = nil;
+        [previous removeFromSuperview];
+        _fields = [NSMutableArray array];
+        _rejectedFields = [NSMutableSet set];
+    }
+    _page = nil;
+    uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
+    uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
+    for (uint32_t i = start; i < end; ++i) {
         BurinElement e = items[i];
         UIStackView *parent = parents.lastObject;
         NSString *text = String(e.text);
@@ -168,7 +195,10 @@ static UILabel *Label(BurinElement e) {
                     _root = stack;
                     self.backgroundColor = Color(e.background);
                     stack.backgroundColor = UIColor.clearColor;
+                } else if (pageOnly && e.role == BURIN_PAGE && parent == _root) {
+                    [parent insertArrangedSubview:stack atIndex:pageIndex];
                 } else [parent addArrangedSubview:stack];
+                if (e.role == BURIN_PAGE && parent == _root) _page = stack;
                 [parents addObject:stack];
                 break;
             }
@@ -194,6 +224,8 @@ static UILabel *Label(BurinElement e) {
             }
             case BURIN_LINK: case BURIN_SUBMIT: {
                 UIButtonConfiguration *config = UIButtonConfiguration.plainButtonConfiguration;
+                config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+                config.background.cornerRadius = e.radius;
                 config.baseForegroundColor = Color(e.foreground);
                 config.attributedTitle = [[NSAttributedString alloc] initWithString:text
                     attributes:@{NSFontAttributeName: Font(e)}];
@@ -217,6 +249,7 @@ static UILabel *Label(BurinElement e) {
             }
         }
     }
+    if (pageOnly) return;
     _root.translatesAutoresizingMaskIntoConstraints = NO;
     [_scroll addSubview:_root];
     UILayoutGuide *content = _scroll.contentLayoutGuide;
