@@ -96,4 +96,36 @@ assert.equal(channel.receive(offer), false);
 assert(channel.receive(message(cold, 2)));
 assert.deepEqual(channel.frame(), { result: "cold", ack: message(cold, 3, 0x31415542) });
 assert.equal(client.call(3, "view", "add", 0), 115);
-console.log("Wasm replacement passed: retained core, atomic pairs, cold recovery, effects and isolation");
+
+import { EtchReplacementReceiver } from "../hosts/web/etch_replacement.mjs";
+import { encodeMultiplexPacket, decodeMultiplexPacket, TrackKind } from "../hosts/web/etch_v2_bridge.mjs";
+const endpoint = create({ allowCold: true });
+const receiver = new EtchReplacementReceiver(endpoint, [hot, cold], 7, 11n);
+const packet = (seq, payload, surface = 7) => encodeMultiplexPacket({
+    track: TrackKind.RELIABLE_INPUT, surfaceId: surface,
+    frame: { surfaceIncarnation: 11n }, seq, payload,
+});
+assert.equal(receiver.reconnect(), null);
+assert.throws(() => receiver.receive(packet(1n, offer, 8)), /WrongRoute/);
+assert.throws(() => receiver.receive(packet(2n, offer)), /SequenceGap/);
+const corrupt = packet(1n, offer);
+corrupt[80] ^= 1;
+assert.throws(() => receiver.receive(corrupt));
+const unknown = packet(1n, message({ ...hot, setId: 48 }, 1));
+assert.equal(receiver.receive(unknown).result, "rejected");
+const second = packet(2n, offer);
+assert.equal(receiver.receive(second).result, "prepared");
+assert.equal(receiver.receive(second).result, "pending");
+assert.throws(() => receiver.receive(packet(2n, message(cold, 1))), /SequenceConflict/);
+const inFlight = endpoint.beginEffect(1);
+assert.equal(receiver.frame().result, "blocked");
+assert(endpoint.finishEffect(inFlight));
+const switched = receiver.frame();
+assert.equal(switched.result, "hot");
+assert.deepEqual(receiver.reconnect(), switched.packet);
+assert.deepEqual(receiver.receive(second), { result: "replay", packet: switched.packet });
+assert.deepEqual(decodeMultiplexPacket(switched.packet).payload, message(hot, 2, 0x31415542));
+assert.equal(receiver.receive(packet(3n, message(cold, 2))).result, "prepared");
+assert.equal(receiver.frame().result, "cold");
+assert.equal(endpoint.generation, 3);
+console.log("Wasm replacement and Etch framing, replay, effects and rollback passed");

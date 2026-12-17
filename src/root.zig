@@ -73,6 +73,7 @@ pub const ui = @import("components.zig");
 pub const etch = @import("etch.zig");
 pub const etch_dom_patch = @import("etch_dom_patch.zig");
 pub const etch_v2 = @import("etch_v2.zig");
+pub const etch_replacement = @import("etch_replacement.zig");
 pub const etch_v2_bridge = @import("etch_v2_bridge.zig");
 pub const reflect = @import("reflect.zig");
 pub const etch_server = @import("etch_server.zig");

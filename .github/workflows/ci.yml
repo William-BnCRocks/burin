@@ -35,7 +35,7 @@ jobs:
           curl -fsSL --retry 3 -o "$wheel" https://files.pythonhosted.org/packages/37/86/b15ec450e98047a9a468f6c883ebe3fba259ea6ddd2503f20aa450c3e957/wasmtime-51.0.0-py3-none-manylinux1_x86_64.whl
           echo "cb4a48bae3de3c0ca99a67e05debbe4bfe48bea7f25ac71ee42fb3fd681ef93c  $wheel" | sha256sum -c -
           unzip -p "$wheel" wasmtime/linux-x86_64/_libwasmtime.so > "$RUNNER_TEMP/libwasmtime.so"
-          zig build test-replacement-native -Dwasmtime-lib="$RUNNER_TEMP/libwasmtime.so" -Dsluice=false
+          zig build test-replacement-native test-etch-replacement -Dwasmtime-lib="$RUNNER_TEMP/libwasmtime.so" -Dsluice=false
       - name: Run Sinebar verification and adversarial trace replay matrix
         run: zig build audit-sinebar -Denable-audit=true -Dsluice=false --summary all
       - name: Check Metal fixture round trips and rejection thresholds
