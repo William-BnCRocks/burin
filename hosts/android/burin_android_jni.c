@@ -40,6 +40,9 @@ struct BurinAndroidSession {
     size_t               rgba_cap;
     const BurinInstance *last_instances;
     uint32_t             last_instance_count;
+    BurinInstance       *history;
+    uint32_t             history_count, history_capacity, history_atlas;
+    uint8_t              history_valid, damage_pending;
 };
 
 static BurinAndroidSession  g_and_default_session;
@@ -49,6 +52,39 @@ static uint8_t              g_and_has_default_cb    = 0;
 
 static int burin_android_is_finite(float v) {
     return (v == v) && ((v - v) == 0.0f);
+}
+
+/* Match the iOS backing-store budget. Reject before changing logical state.
+ * Recompute from the runtime so replay, mode changes and callbacks can't leave
+ * cached pixel dimensions pointing past a resized buffer. */
+static size_t burin_android_framebuffer_size(
+    uint32_t w, uint32_t h, float scale, uint32_t *out_w, uint32_t *out_h
+) {
+    if (!w || !h || w > BURIN_ANDROID_MAX_DIM || h > BURIN_ANDROID_MAX_DIM ||
+        !burin_android_is_finite(scale) || scale < 0.5f || scale > 4.0f) return 0;
+    uint32_t pw = (uint32_t)((double)w * scale + 0.5);
+    uint32_t ph = (uint32_t)((double)h * scale + 0.5);
+    if (!pw || !ph || pw > BURIN_ANDROID_MAX_PHYSICAL_DIM || ph > BURIN_ANDROID_MAX_PHYSICAL_DIM ||
+        pw > BURIN_ANDROID_MAX_FRAMEBUFFER_BYTES / 4U / ph) return 0;
+    if (out_w) *out_w = pw;
+    if (out_h) *out_h = ph;
+    return (size_t)pw * ph * 4U;
+}
+
+static size_t burin_android_cpu_size(const BurinAndroidSession *s, uint32_t *w, uint32_t *h) {
+    return burin_android_framebuffer_size(s->rt.width, s->rt.height, s->rt.scale_factor, w, h);
+}
+
+static int burin_android_reserve_rgba(BurinAndroidSession *s, size_t bytes) {
+    if (!bytes || bytes > BURIN_ANDROID_MAX_FRAMEBUFFER_BYTES) return -1;
+    if (bytes <= s->rgba_cap) return 0;
+    uint8_t *next = (uint8_t *)realloc(s->rgba, bytes);
+    if (!next) return -2;
+    // A copy immediately after resize must never expose uninitialized pixels.
+    memset(next + s->rgba_cap, 0, bytes - s->rgba_cap);
+    s->rgba = next;
+    s->rgba_cap = bytes;
+    return 0;
 }
 
 static uint32_t burin_android_crc32c_frame(const uint8_t *bytes) {
@@ -117,6 +153,10 @@ static void burin_android_session_reset_fields(BurinAndroidSession *s) {
         s->rgba = NULL;
     }
     s->rgba_cap = 0;
+    free(s->history);
+    s->history = NULL;
+    s->history_capacity = 0;
+    s->history_valid = s->damage_pending = 0;
     s->last_instances = NULL;
     s->last_instance_count = 0;
     if (s->action_surface) {
@@ -164,6 +204,13 @@ static int burin_android_session_init_in_place(
         return -1;
     }
 
+    float scale = (cfg && burin_android_is_finite(cfg->scale_factor) &&
+                   cfg->scale_factor >= 0.5f && cfg->scale_factor <= 4.0f)
+                      ? cfg->scale_factor
+                      : 2.75f;
+    size_t bytes = burin_android_framebuffer_size(req_w, req_h, scale, NULL, NULL);
+    if (!bytes && (!cfg || cfg->render_mode != BURIN_MOBILE_RENDER_GPU_INSTANCED)) return -1;
+
     if (s->initialized) {
         burin_android_session_reset_fields(s);
     }
@@ -186,11 +233,6 @@ static int burin_android_session_init_in_place(
 
     uint32_t width  = req_w;
     uint32_t height = req_h;
-
-    float scale = (burin_android_is_finite(s->cfg.scale_factor) &&
-                   s->cfg.scale_factor >= 0.5f && s->cfg.scale_factor <= 4.0f)
-                      ? s->cfg.scale_factor
-                      : 2.75f;
 
     s->rt.surface_id      = 1U;
     s->rt.width           = width;
@@ -238,7 +280,7 @@ static int burin_android_session_init_in_place(
         ? (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED
         : (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
     if (!s->gpu_instanced) {
-        s->rgba_cap = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
+        s->rgba_cap = bytes;
         s->rgba     = (uint8_t *)calloc(1U, s->rgba_cap);
         if (!s->rgba) {
             burin_android_session_reset_fields(s);
@@ -279,6 +321,7 @@ void burin_android_session_set_callbacks(
     void                       *user_data
 ) {
     if (!session || !session->initialized) return;
+    session->history_valid = 0;
     if (cb) {
         session->cb = *cb;
     } else {
@@ -325,21 +368,18 @@ static int burin_android_session_resize_internal(
     if (!burin_android_is_finite(scale_factor) || orientation > (uint8_t)BURIN_ORIENTATION_PORTRAIT_UPSIDE_DN) {
         return -1;
     }
-    if (!s->gpu_instanced) {
-        size_t needed = (size_t)width * (size_t)height * 4U;
-        if (needed > s->rgba_cap) {
-            uint8_t *next_buf = (uint8_t *)realloc(s->rgba, needed);
-            if (!next_buf) return -2;
-            s->rgba     = next_buf;
-            s->rgba_cap = needed;
-        }
-    }
     float next_scale = (scale_factor >= 0.5f && scale_factor <= 4.0f)
                            ? scale_factor
                            : s->rt.scale_factor;
+    if (!s->gpu_instanced) {
+        size_t needed = burin_android_framebuffer_size(width, height, next_scale, NULL, NULL);
+        int rc = burin_android_reserve_rgba(s, needed);
+        if (rc != 0) return rc;
+    }
     if (burin_android_send_viewport(s, width, height, next_scale) != 0) {
         return -3;
     }
+    s->history_valid = 0;
     s->rt.width        = width;
     s->rt.height       = height;
     s->rt.orientation  = orientation;
@@ -377,6 +417,52 @@ int burin_android_session_resize(
     return burin_android_session_resize_internal(s, width, height, scale_factor, orientation, 1);
 }
 
+static void burin_android_raster(BurinAndroidSession *s, const BurinInstance *instances, uint32_t count) {
+    uint32_t w, h;
+    size_t bytes = burin_android_cpu_size(s, &w, &h);
+    if (!bytes || bytes > s->rgba_cap || !s->rgba) return;
+    (void)burin_rasterize_instances_rgba_for_display(
+        instances, count, s->atlas, s->rgba, w, h, s->rt.scale_factor,
+        0.067f, 0.075f, 0.090f, 1.0f
+    );
+}
+
+/* Same zero-damage test as DamageTracker.diffInstancesWithAtlases. The
+ * kernel and embedders both mutate draw lists in place. Keep owned history,
+ * never a borrowed pointer or a hash that could lose the settled frame. */
+static int burin_android_draw_changed(BurinAndroidSession *s, const BurinInstance *list, uint32_t count) {
+    uint32_t w, h, generation = 0;
+    (void)burin_atlas_pixels_r8(s->atlas, &w, &h, &generation);
+    if (count > BURIN_ANDROID_MAX_INSTANCES || (count && !list)) {
+        s->history_valid = 0;
+        return 1;
+    }
+    size_t bytes = (size_t)count * sizeof(*list);
+    if (s->history_valid && count == s->history_count && generation == s->history_atlas &&
+        (!bytes || memcmp(s->history, list, bytes) == 0)) return 0;
+    if (count > s->history_capacity) {
+        BurinInstance *next = realloc(s->history, bytes);
+        if (!next) {
+            s->history_valid = 0;
+            return 1;
+        }
+        s->history = next;
+        s->history_capacity = count;
+    }
+    if (bytes) memcpy(s->history, list, bytes);
+    s->history_count = count;
+    s->history_atlas = generation;
+    s->history_valid = 1;
+    return 1;
+}
+
+/* Transfer damage to the view, which retains it until presentation. */
+static inline int burin_android_take_damage(BurinAndroidSession *s, int requested) {
+    int pending = requested || s->damage_pending;
+    s->damage_pending = 0;
+    return pending;
+}
+
 int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
     if (!s || !s->initialized) return -1;
     if (s->rt.lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND ||
@@ -388,18 +474,7 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
     uint32_t instance_count = 0;
     if (s->cb.on_frame) {
         uint8_t *cpu_fb = s->gpu_instanced ? NULL : s->rgba;
-        if (cpu_fb) {
-            (void)burin_rasterize_instances_rgba(
-                NULL,
-                0U,
-                s->atlas,
-                cpu_fb,
-                s->rt.width,
-                s->rt.height,
-                1.0f,
-                0.067f, 0.075f, 0.090f, 1.0f
-            );
-        }
+        if (cpu_fb) burin_android_raster(s, NULL, 0U);
         s->cb.on_frame(
             s->cfg.user_data,
             s->rt.surface_id,
@@ -412,27 +487,18 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
             &instance_count
         );
         if (!s->gpu_instanced && s->rgba && instances && instance_count > 0) {
-            (void)burin_rasterize_instances_rgba(
-                instances,
-                instance_count,
-                s->atlas,
-                s->rgba,
-                s->rt.width,
-                s->rt.height,
-                1.0f,
-                0.067f, 0.075f, 0.090f, 1.0f
-            );
+            burin_android_raster(s, instances, instance_count);
         }
+        /* CPU callbacks may paint arbitrary pixels without any instances. */
+        if (!s->gpu_instanced || burin_android_draw_changed(s, instances, instance_count))
+            s->damage_pending = 1;
     } else if (s->kernel) {
         instance_count = burin_kernel_step(s->kernel, dt_ns);
         instances      = burin_kernel_draw_list_ptr(s->kernel);
-        if (!s->gpu_instanced && s->rgba) {
-            (void)burin_kernel_rasterize_rgba(
-                s->kernel,
-                s->rgba,
-                s->rt.width,
-                s->rt.height
-            );
+        int changed = burin_android_draw_changed(s, instances, instance_count);
+        if (changed) s->damage_pending = 1;
+        if (changed && !s->gpu_instanced && s->rgba) {
+            burin_android_raster(s, instances, instance_count);
         }
     }
     s->last_instances      = instances;
@@ -715,6 +781,7 @@ void burin_android_session_on_lifecycle(BurinAndroidSession *s, uint8_t lifecycl
         }
     } else {
         if (lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_FOREGROUND) {
+            s->history_valid = 0;
             s->low_memory = 0U;
         }
         s->rt.lifecycle_state = lifecycle_state;
@@ -771,10 +838,9 @@ int burin_android_session_copy_argb8888(
     uint32_t                  *out_h
 ) {
     if (!s || !s->initialized || !s->rgba || !out_argb) return -1;
-    uint32_t w = s->rt.width;
-    uint32_t h = s->rt.height;
-    size_t pixel_count = (size_t)w * (size_t)h;
-    if (pixel_count == 0 || pixel_count > (size_t)max_pixels || pixel_count * 4U > s->rgba_cap) {
+    uint32_t w, h;
+    size_t pixel_count = burin_android_cpu_size(s, &w, &h) / 4U;
+    if (!pixel_count || pixel_count > max_pixels || pixel_count * 4U > s->rgba_cap) {
         return -2;
     }
     for (size_t i = 0; i < pixel_count; ++i) {
@@ -797,8 +863,11 @@ const uint8_t *burin_android_session_framebuffer_rgba(
         if (out_byte_len) *out_byte_len = 0U;
         return NULL;
     }
-    size_t active_bytes = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
-    if (active_bytes > s->rgba_cap) active_bytes = s->rgba_cap;
+    size_t active_bytes = burin_android_cpu_size(s, NULL, NULL);
+    if (!active_bytes || active_bytes > s->rgba_cap) {
+        if (out_byte_len) *out_byte_len = 0U;
+        return NULL;
+    }
     if (out_byte_len) *out_byte_len = (uint32_t)active_bytes;
     return s->rgba;
 }
@@ -815,7 +884,7 @@ const BurinInstance *burin_android_session_instances(
     return s->last_instances;
 }
 
-static uint32_t burin_android_filter_gpu_instances(
+static inline uint32_t burin_android_filter_gpu_instances(
     const BurinInstance *src,
     uint32_t             src_count,
     BurinInstance       *dst,
@@ -848,6 +917,7 @@ const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroid
 
 int burin_android_session_set_gpu_mode(BurinAndroidSession *s, uint8_t enabled) {
     if (!s || !s->initialized) return -1;
+    if (!!enabled != !!s->gpu_instanced) s->history_valid = 0;
     if (enabled) {
         if (s->rgba) {
             free(s->rgba);
@@ -858,18 +928,8 @@ int burin_android_session_set_gpu_mode(BurinAndroidSession *s, uint8_t enabled) 
         s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
         return 0;
     }
-    {
-        size_t needed = (size_t)s->rt.width * (size_t)s->rt.height * 4U;
-        if (needed == 0U) return -1;
-        if (!s->rgba || s->rgba_cap < needed) {
-            uint8_t *buf = s->rgba
-                ? (uint8_t *)realloc(s->rgba, needed)
-                : (uint8_t *)calloc(1U, needed);
-            if (!buf) return -2;
-            s->rgba     = buf;
-            s->rgba_cap = needed;
-        }
-    }
+    int rc = burin_android_reserve_rgba(s, burin_android_cpu_size(s, NULL, NULL));
+    if (rc != 0) return rc;
     s->gpu_instanced   = 0U;
     s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
     return 0;
@@ -1069,6 +1129,7 @@ static void burin_android_session_apply_safe_area(
         s->rt.orientation = orientation;
     }
     if (burin_android_is_finite(scale_factor) && scale_factor >= 0.5f && scale_factor <= 4.0f) {
+        if (scale_factor != s->rt.scale_factor) s->history_valid = 0;
         s->rt.scale_factor = scale_factor;
         if (s->atlas) {
             (void)burin_atlas_set_scale_factor(s->atlas, scale_factor);
@@ -1140,6 +1201,7 @@ int burin_android_session_replay_command_log(
 
     /* Pre-check Android framebuffer bounds and pre-grow CPU buffer before mutating session state. */
     size_t max_fb_needed = 0U;
+    uint32_t sim_w = s->rt.width, sim_h = s->rt.height;
     for (uint32_t i = 0U; i < frame_count; ++i) {
         BurinMobileTraceEvent ev;
         if (burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev) != 0) return -2;
@@ -1148,16 +1210,18 @@ int burin_android_session_replay_command_log(
                 ev.width > BURIN_ANDROID_MAX_DIM || ev.height > BURIN_ANDROID_MAX_DIM) {
                 return -2;
             }
-            size_t needed = (size_t)ev.width * (size_t)ev.height * 4U;
+            sim_w = ev.width;
+            sim_h = ev.height;
+        }
+        // A safe-area event can change density without a logical resize.
+        if (!s->gpu_instanced && (ev.kind == BURIN_TRACE_EVENT_RESIZE ||
+                                  ev.kind == BURIN_TRACE_EVENT_SAFE_AREA)) {
+            size_t needed = burin_android_framebuffer_size(sim_w, sim_h, ev.scale_factor, NULL, NULL);
+            if (!needed) return -2;
             if (needed > max_fb_needed) max_fb_needed = needed;
         }
     }
-    if (!s->gpu_instanced && max_fb_needed > s->rgba_cap) {
-        uint8_t *next_buf = (uint8_t *)realloc(s->rgba, max_fb_needed);
-        if (!next_buf) return -2;
-        s->rgba     = next_buf;
-        s->rgba_cap = max_fb_needed;
-    }
+    if (max_fb_needed && burin_android_reserve_rgba(s, max_fb_needed) != 0) return -2;
 
     /* Capture prior inset/keyboard state so baseline resets notify callbacks if no trace event overrides them. */
     const uint8_t prev_kb_visible       = s->rt.keyboard_visible;
@@ -1190,6 +1254,11 @@ int burin_android_session_replay_command_log(
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_SAFE_AREA:
+                // A preceding frame callback can switch a GPU session to CPU
+                // after preflight, or release the pre-grown CPU buffer entirely.
+                if (!s->gpu_instanced && burin_android_reserve_rgba(s,
+                        burin_android_framebuffer_size(s->rt.width, s->rt.height,
+                                                       ev.scale_factor, NULL, NULL)) != 0) return -2;
                 burin_android_session_apply_safe_area(s, &ev.safe_area, ev.orientation, ev.scale_factor);
                 saw_sa = 1;
                 cmds++;
@@ -1674,6 +1743,15 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeResize(
     );
 }
 
+JNIEXPORT jboolean JNICALL Java_dev_burin_host_BurinHostView_nativeTakeDamage(
+    JNIEnv *env, jobject thiz, jlong handle, jboolean requested
+) {
+    (void)env;
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    return s && burin_android_take_damage(s, requested) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeStepFrame(
     JNIEnv *env,
     jobject thiz,
@@ -1698,17 +1776,21 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyFramebufferAr
     (void)thiz;
     BurinAndroidSession *s = burin_android_from_jlong(handle);
     if (!env || !s || !out_pixels) return -1;
-    jsize cap = (*env)->GetArrayLength(env, out_pixels);
-    if (cap <= 0) return -1;
-    jint *dst = (*env)->GetIntArrayElements(env, out_pixels, NULL);
-    if (!dst) return -1;
-    uint32_t w = 0, h = 0;
-    int copied = burin_android_session_copy_argb8888(s, (uint32_t *)dst, (uint32_t)cap, &w, &h);
-    (*env)->ReleaseIntArrayElements(env, out_pixels, dst, (copied > 0) ? 0 : JNI_ABORT);
-    if (copied > 0 && out_dims && (*env)->GetArrayLength(env, out_dims) >= 2) {
+    if (!s->initialized || !s->rgba) return -1;
+    uint32_t w, h;
+    size_t bytes = burin_android_cpu_size(s, &w, &h);
+    if (!bytes || bytes > s->rgba_cap) return -1;
+    if (out_dims && (*env)->GetArrayLength(env, out_dims) >= 2) {
         jint dims[2] = { (jint)w, (jint)h };
         (*env)->SetIntArrayRegion(env, out_dims, 0, 2, dims);
+        if ((*env)->ExceptionCheck(env)) return -1;
     }
+    jsize cap = (*env)->GetArrayLength(env, out_pixels);
+    if ((size_t)cap < bytes / 4U) return -2;
+    jint *dst = (*env)->GetIntArrayElements(env, out_pixels, NULL);
+    if (!dst) return -1;
+    int copied = burin_android_session_copy_argb8888(s, (uint32_t *)dst, (uint32_t)cap, NULL, NULL);
+    (*env)->ReleaseIntArrayElements(env, out_pixels, dst, (copied > 0) ? 0 : JNI_ABORT);
     return (jint)copied;
 }
 

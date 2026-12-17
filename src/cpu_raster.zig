@@ -40,13 +40,9 @@ pub const Framebuffer = struct {
         const g = floatToU8(color[1]);
         const b = floatToU8(color[2]);
         const a = floatToU8(color[3]);
-        var i: usize = 0;
-        while (i < self.pixels.len) : (i += 4) {
-            self.pixels[i + 0] = r;
-            self.pixels[i + 1] = g;
-            self.pixels[i + 2] = b;
-            self.pixels[i + 3] = a;
-        }
+        // Store one complete pixel per element, including for unaligned C buffers.
+        const pixels: [*]align(1) u32 = @ptrCast(self.pixels.ptr);
+        @memset(pixels[0 .. self.pixels.len / 4], @bitCast([4]u8{ r, g, b, a }));
     }
 
     pub fn clearRect(self: *Framebuffer, x0: u32, y0: u32, x1: u32, y1: u32, color: theme.Color) void {
@@ -1566,6 +1562,15 @@ fn writeChunk(out: []u8, start_pos: usize, chunk_type: *const [4]u8, data: []con
     std.mem.writeInt(u32, out[pos..][0..4], crc, .big);
     pos += 4;
     return pos;
+}
+
+test "clear fills unaligned RGBA rows without disturbing caller padding" {
+    var storage: [26]u8 align(4) = @splat(0x55);
+    var fb = Framebuffer.init(3, 2, storage[1..]);
+    fb.clear(.{ 1, 0.5, 0.25, 0 });
+    try std.testing.expectEqual(@as(u8, 0x55), storage[0]);
+    for (0..6) |i| try std.testing.expectEqualSlices(u8, &.{ 255, 128, 64, 0 }, fb.pixels[4 * i ..][0..4]);
+    try std.testing.expectEqual(@as(u8, 0x55), storage[25]);
 }
 
 test "cpu sdf rasterizer renders rounded rect, glow, backdrop blur, arc, glyph, and textured image quad" {

@@ -2,7 +2,11 @@ package dev.burin.host
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Shader
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -40,13 +44,21 @@ import android.view.inputmethod.InputConnection
  * to per-view native sessions in `burin_android_jni.c` (`libburin.a`).
  */
 class BurinHostView(context: Context) : SurfaceView(context),
-    SurfaceHolder.Callback,
+    SurfaceHolder.Callback2,
     Choreographer.FrameCallback {
 
     private var nativeHandle: Long = 0L
     private var ownsNativeSession: Boolean = true
     private var lastFrameNs: Long = 0L
     private var running: Boolean = false
+    private var redrawPending = true
+
+    /** Re-present retained content on the next active tick (view thread). */
+    fun requestRedraw() {
+        redrawPending = true
+    }
+
+    override fun surfaceRedrawNeeded(holder: SurfaceHolder) = requestRedraw()
     private var cumulativePinchScale: Float = 1.0f
 
     private var fbWidth: Int = 1
@@ -63,7 +75,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var presentPixels: IntArray = IntArray(0)
     private var presentBitmap: Bitmap? = null
     private val presentDims = IntArray(2)
-    private val dstRect = Rect()
+    private val pixelPaint = Paint().apply { isFilterBitmap = false }
 
     /** Opt-in flag to enable GLES3 GPU instanced mode on view-owned sessions (CPU FB remains the default). */
     var preferGpuInstanced: Boolean = false
@@ -123,6 +135,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     )
 
     init {
+        // Some surfaces default to RGB565, which quantizes the RGBA8 backing store.
+        holder.setFormat(PixelFormat.RGBA_8888)
         holder.addCallback(this)
         isFocusable = true
         isFocusableInTouchMode = true
@@ -169,6 +183,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 nativeSurfaceDetach(prev)
             }
         }
+        requestRedraw()
         nativeHandle = sessionHandle
         ownsNativeSession = takeOwnership
         if (prev != sessionHandle) {
@@ -231,6 +246,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 cachedImeVisible
             )
         }
+        requestRedraw()
         running = true
         lastFrameNs = System.nanoTime()
         Choreographer.getInstance().postFrameCallback(this)
@@ -245,6 +261,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val orientation = if (width > height) 1 else 0
         surfacePxWidth = width.coerceAtLeast(1)
         surfacePxHeight = height.coerceAtLeast(1)
+        requestRedraw()
         if (nativeResize(handle, logicalW, logicalH, dpr, orientation) == 0) {
             fbWidth = logicalW
             fbHeight = logicalH
@@ -256,6 +273,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
+        pixelPaint.shader = null
         presentBitmap?.recycle()
         presentBitmap = null
         val handle = nativeHandle
@@ -274,6 +292,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
+        pixelPaint.shader = null
         presentBitmap?.recycle()
         presentBitmap = null
         systemFontsLoaded = false
@@ -290,6 +309,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     fun onLifecycle(lifecycleState: Int) {
+        if (lifecycleState == LIFECYCLE_FOREGROUND) requestRedraw()
         val handle = nativeHandle
         if (handle != 0L) {
             nativeOnLifecycle(handle, lifecycleState)
@@ -322,7 +342,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (!running || handle == 0L) return
         val dtNs = (frameTimeNanos - lastFrameNs).coerceIn(0L, 100_000_000L)
         lastFrameNs = frameTimeNanos
+        // Keep polling live embedders, springs and accessibility. Only output
+        // work is conditional, including the tick on which a spring settles.
         val stepped = nativeStepFrame(handle, dtNs)
+        if (stepped >= 0) redrawPending = nativeTakeDamage(handle, redrawPending)
         val a11yGen = nativeA11yGetGeneration(handle)
         val a11yHash = nativeA11yGetContentHash(handle)
         if (a11yGen != lastA11yGen || a11yHash != lastA11yContentHash) {
@@ -341,7 +364,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
                     nativeSetGpuMode(handle, false)
                 }
                 val renderer = gpuRenderer
-                if (renderer != null && nativeIsGpuMode(handle) == 1) {
+                if (renderer != null && nativeIsGpuMode(handle) == 1 &&
+                    (redrawPending || renderer.needsAttention)) {
                     if (!presentGpuInstanced(handle, renderer)) {
                         nativeSetGpuMode(handle, false)
                         renderer.retire()
@@ -350,7 +374,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
             } else if (gpuRenderer?.retire() != false) {
                 // Never lock the CPU canvas while EGL still owns this surface.
                 gpuRenderer = null
-                if (!nativeGpu) presentCurrentFramebuffer(handle)
+                if (!nativeGpu && redrawPending) {
+                    // Retain damage when a surface is temporarily unable to post.
+                    redrawPending = !presentCurrentFramebuffer(handle)
+                }
             }
         }
         Choreographer.getInstance().postFrameCallback(this)
@@ -387,6 +414,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         val atlasChanged = nativeCopyAtlasR8IfChanged(handle, renderer.uploadedAtlasGen, atlasBuffer, atlasMeta)
 
+        if (atlasChanged < 0) return false
         var instCount = nativeCopyInstancesBytes(handle, instanceBuffer)
         if (instCount < -1) {
             val neededBytes = -instCount
@@ -394,10 +422,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 instanceBuffer = ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder())
                 instCount = nativeCopyInstancesBytes(handle, instanceBuffer)
             } else {
-                instCount = 0
+                return false
             }
         }
-        val drawCount = if (instCount > 0) instCount else 0
+        if (instCount < 0) return false
+        val drawCount = instCount
         instanceBuffer.position(0)
         instanceBuffer.limit(drawCount * INSTANCE_STRIDE_BYTES)
         renderer.submit(
@@ -410,34 +439,41 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (atlasChanged == 1) atlasBuffer else null,
             atlasMeta
         )
+        redrawPending = false
         return true
     }
 
-    private fun presentCurrentFramebuffer(handle: Long) {
-        val needed = fbWidth.coerceAtLeast(1) * fbHeight.coerceAtLeast(1)
-        if (presentPixels.size < needed) {
-            presentPixels = IntArray(needed)
+    private fun presentCurrentFramebuffer(handle: Long): Boolean {
+        // Query the actual backing size on growth, including density-only changes.
+        // Native validates its 64 MiB budget before reporting these dimensions.
+        var copied = nativeCopyFramebufferArgb(handle, presentPixels, presentDims)
+        if (copied == -2) {
+            presentPixels = IntArray(presentDims[0] * presentDims[1])
+            copied = nativeCopyFramebufferArgb(handle, presentPixels, presentDims)
         }
-        val copied = nativeCopyFramebufferArgb(handle, presentPixels, presentDims)
-        if (copied <= 0) return
+        if (copied <= 0) return false
         val fw = presentDims[0]
         val fh = presentDims[1]
-        if (fw <= 0 || fh <= 0) return
+        if (fw <= 0 || fh <= 0) return false
 
         var bmp = presentBitmap
         if (bmp == null || bmp.width != fw || bmp.height != fh) {
             bmp?.recycle()
             bmp = Bitmap.createBitmap(fw, fh, Bitmap.Config.ARGB_8888)
             presentBitmap = bmp
+            pixelPaint.shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         }
         bmp.setPixels(presentPixels, 0, fw, 0, 0, fw, fh)
-        val canvas = holder.lockCanvas() ?: return
+        val canvas = holder.lockCanvas() ?: return false
         try {
-            dstRect.set(0, 0, canvas.width, canvas.height)
-            canvas.drawBitmap(bmp, null, dstRect, null)
+            // The logical viewport is integer dp. At fractional density the
+            // surface can have an extra edge pixel. Extend the last texel
+            // instead of resampling every interior pixel to span that edge.
+            canvas.drawPaint(pixelPaint)
         } finally {
             holder.unlockCanvasAndPost(canvas)
         }
+        return true
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -836,6 +872,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     external fun nativeSurfaceAttach(handle: Long, width: Int, height: Int, scaleFactor: Float): Int
     external fun nativeSurfaceDetach(handle: Long)
     external fun nativeResize(handle: Long, width: Int, height: Int, scaleFactor: Float, orientation: Int): Int
+    private external fun nativeTakeDamage(handle: Long, requested: Boolean): Boolean
     external fun nativeStepFrame(handle: Long, dtNs: Long): Int
     external fun nativeCopyFramebufferArgb(handle: Long, outPixels: IntArray, outDims: IntArray): Int
     external fun nativeOnTouch(
@@ -1009,6 +1046,15 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
     private val renderer = BurinGles3Renderer()
     @Volatile var state = BurinGles3Renderer.Admission.BUSY
         private set
+    // Published by the volatile READY transition. A fence timeout returns
+    // the buffer lease without delivering the submitted snapshot.
+    private var retry = false
+    val needsAttention: Boolean
+        get() = when (state) {
+            BurinGles3Renderer.Admission.READY -> retry
+            BurinGles3Renderer.Admission.FAILED -> true
+            BurinGles3Renderer.Admission.BUSY -> false
+        }
     var uploadedAtlasGen = 0
         private set
     val retiring: Boolean get() = worker.isShutdown
@@ -1037,7 +1083,10 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
         check(!retiring && state == BurinGles3Renderer.Admission.READY)
         enqueue {
             when (renderer.beginFrame()) {
-                BurinGles3Renderer.Admission.BUSY -> true // Retry the same atlas generation next tick.
+                BurinGles3Renderer.Admission.BUSY -> {
+                    retry = true
+                    true
+                }
                 BurinGles3Renderer.Admission.FAILED -> false
                 BurinGles3Renderer.Admission.READY -> {
                     if (atlas != null) {
@@ -1046,6 +1095,7 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
                         if (!renderer.uploadGlyphAtlasR8(meta[0], meta[1], atlas)) return@enqueue false
                         uploadedAtlasGen = meta[2]
                     }
+                    retry = false
                     renderer.drawFrame(pxW, pxH, logicalW, logicalH, instances, count)
                 }
             }

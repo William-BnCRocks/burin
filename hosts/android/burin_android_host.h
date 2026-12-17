@@ -9,6 +9,12 @@ extern "C" {
 
 typedef struct BurinAndroidSession BurinAndroidSession;
 
+/* CPU backing store only. Runtime dimensions, on_frame width/height and input
+ * stay logical. The callback's RGBA rows and copy_argb8888 dimensions are
+ * physical: round each logical dimension times scale to the nearest pixel. */
+#define BURIN_ANDROID_MAX_PHYSICAL_DIM 8192U
+#define BURIN_ANDROID_MAX_FRAMEBUFFER_BYTES (64U * 1024U * 1024U)
+
 /* Per-view session lifecycle API (survives SurfaceView surface recreation). */
 BurinAndroidSession *burin_android_session_create(
     const BurinMobileConfig    *cfg,
