@@ -10,7 +10,7 @@ typedef struct {
     void (*effect)(int, const char *, const char *);
     guint rejected;
     GtkWidget *root, *window, *launcher, *popup, *opener;
-    GtkWidget *title, *query, *body, *results, *list, *toast, *notice, *announcer;
+    GtkWidget *title, *query, *body, *description, *results, *list, *toast, *notice, *announcer;
     guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
     gboolean syncing;
@@ -884,7 +884,10 @@ static void refresh_commands(BurinGtkView *v) {
             gtk_entry_set_text(GTK_ENTRY(v->query), query ? query : "");
     }
     if (v->mode == 2) gtk_label_set_text(GTK_LABEL(v->body), burin_ui_command_text(GTK_CMD_BODY, 0));
-    gtk_widget_set_visible(v->body, v->mode == 2 && *gtk_label_get_text(GTK_LABEL(v->body)));
+    gboolean described = v->mode == 2 && *gtk_label_get_text(GTK_LABEL(v->body));
+    gtk_widget_set_visible(v->description, described);
+    if (previous != v->mode && described)
+        gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->description)), 0);
     guint count = burin_ui_command_get(GTK_CMD_COUNT, 0);
     GtkListBox *list = GTK_LIST_BOX(v->list);
     // Reuse rows to preserve GTK focus and pointer grabs during selection.
@@ -910,6 +913,9 @@ static void refresh_commands(BurinGtkView *v) {
     GtkListBoxRow *extra;
     while ((extra = gtk_list_box_get_row_at_index(list, count)))
         gtk_widget_destroy(GTK_WIDGET(extra));
+    // Share the popup height budget without scrolling actions out of reach.
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(v->description), count ? 150 : 300);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(v->results), described ? 150 : 300);
     gtk_widget_set_visible(v->results, count != 0);
     GtkListBoxRow *selected = gtk_list_box_get_row_at_index(list, burin_ui_command_get(GTK_CMD_SELECTED, 0));
     gtk_list_box_select_row(list, selected);
@@ -930,6 +936,27 @@ static void refresh_commands(BurinGtkView *v) {
     v->syncing = FALSE;
 }
 
+static guint shortcut_key(GdkKeymap *map, const GdkEventKey *event) {
+    guint key = gdk_keyval_to_lower(event->keyval);
+    // Shift may turn a digit into punctuation. Recover the base digit from
+    // this keyboard group, keeping Shift in the model's modifier mask.
+    if ((event->state & GDK_SHIFT_MASK) && event->hardware_keycode &&
+        !(key <= 127 && g_ascii_isalnum(key))) {
+        guint base;
+        if (gdk_keymap_translate_keyboard_state(map, event->hardware_keycode,
+                event->state & ~GDK_SHIFT_MASK, event->group, &base, NULL, NULL, NULL) &&
+            base >= GDK_KEY_0 && base <= GDK_KEY_9)
+            return base;
+    }
+    return key;
+}
+
+#ifdef BURIN_GTK_TEST_CLOCK
+guint burin_gtk_test_shortcut_key(GdkKeymap *map, const GdkEventKey *event) {
+    return shortcut_key(map, event);
+}
+#endif
+
 static gboolean dispatch_key(GtkWindow *window, GdkEventKey *event, BurinGtkView *v) {
     guint code = event->hardware_keycode;
     if (code >= G_N_ELEMENTS(v->pressed)) code = 0;
@@ -949,7 +976,7 @@ static gboolean dispatch_key(GtkWindow *window, GdkEventKey *event, BurinGtkView
         }
         return FALSE;
     }
-    guint key = gdk_keyval_to_lower(event->keyval);
+    guint key = shortcut_key(gdk_keymap_get_for_display(gtk_widget_get_display(GTK_WIDGET(window))), event);
     guint state = event->state;
     guint mods = (state & GDK_SHIFT_MASK ? 256 : 0) |
                  (state & GDK_CONTROL_MASK ? 512 : 0) |
@@ -1052,7 +1079,13 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
     gtk_container_add(GTK_CONTAINER(scroller), v->list);
     gtk_container_add(GTK_CONTAINER(box), v->title);
     gtk_container_add(GTK_CONTAINER(box), v->query);
-    gtk_container_add(GTK_CONTAINER(box), v->body);
+    v->description = gtk_scrolled_window_new(NULL, NULL);
+    GtkScrolledWindow *description = GTK_SCROLLED_WINDOW(v->description);
+    gtk_scrolled_window_set_policy(description, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_propagate_natural_height(description, TRUE);
+    gtk_scrolled_window_set_min_content_width(description, 240);
+    gtk_container_add(GTK_CONTAINER(description), v->body);
+    gtk_container_add(GTK_CONTAINER(box), v->description);
     gtk_container_add(GTK_CONTAINER(box), v->results);
     gtk_widget_show_all(box);
     atk_object_add_relationship(gtk_widget_get_accessible(v->query), ATK_RELATION_CONTROLLER_FOR,

@@ -106,7 +106,7 @@
         for (const region of [status, alert]) {
             region.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
         }
-        const dismiss = element("button", "dismiss", toast);
+        let dismiss = element("button", "dismiss", toast);
         dismiss.textContent = "×";
         dismiss.setAttribute("aria-label", "Dismiss notification");
 
@@ -122,6 +122,12 @@
             const next = get(5, 0);
             if (sequence === next) return;
             clearTimeout(timer);
+            // A press belongs to the notice it started on, even across expiry.
+            const previous = dismiss;
+            const current = previous.cloneNode(true);
+            current.onclick = () => { if (dismiss === current) dispatch(7); };
+            dismiss = current;
+            previous.replaceWith(dismiss);
             sequence = next;
             message.textContent = next ? text(4) : "";
             dismiss.hidden = !next;
@@ -264,7 +270,6 @@
         }
         launcher.onclick = () => dispatch(1);
         close.onclick = () => dispatch(4);
-        dismiss.onclick = () => dispatch(7);
         dialog.oncancel = event => {
             event.preventDefault();
             if (!composing) dispatch(4);
@@ -305,8 +310,11 @@
             const modified = ctrlKey || altKey || metaKey;
             let code = { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 }[key];
             if (!code) {
-                if (!modified || !/^[a-z0-9]$/i.test(key)) return;
-                code = key.toLowerCase().charCodeAt(0);
+                if (!modified) return;
+                const digit = shiftKey && /^Digit[0-9]$/.test(event.code);
+                const binding = digit ? event.code.slice(-1) : key;
+                if (!/^[a-z0-9]$/i.test(binding)) return;
+                code = binding.toLowerCase().charCodeAt(0);
             } else if (!mode || (target === close && key !== "Escape")) return;
             const editable = target.isContentEditable || target.matches?.("input, textarea, select");
             if (dispatch(5, code | shiftKey << 8 | ctrlKey << 9 | altKey << 10 |

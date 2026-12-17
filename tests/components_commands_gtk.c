@@ -6,6 +6,7 @@
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *));
 
 #ifdef BURIN_GTK_TEST_CLOCK
+guint burin_gtk_test_shortcut_key(GdkKeymap *, const GdkEventKey *);
 gboolean burin_gtk_test_anchor_visible(GtkWidget *, GtkWidget *);
 static gint64 fake_ms = 1000000;
 static gint64 offset_ms;
@@ -72,7 +73,24 @@ static void settle(void) {
 int main(int argc, char **argv) {
     gtk_init(&argc, &argv);
     GtkWindow *window = GTK_WINDOW(gtk_window_new(GTK_WINDOW_TOPLEVEL));
-    gtk_window_set_default_size(window, 800, 500);
+    gtk_window_set_default_size(window, 640, 480);
+#ifdef BURIN_GTK_TEST_CLOCK
+    GdkKeymap *map = gdk_keymap_get_for_display(gtk_widget_get_display(GTK_WIDGET(window)));
+    GdkKeymapKey *keys = NULL;
+    gint n = 0;
+    if (gdk_keymap_get_entries_for_keyval(map, GDK_KEY_1, &keys, &n)) {
+        for (gint i = 0; i < n; i++) {
+            if (keys[i].level != 0) continue;
+            GdkEventKey shifted = { .keyval = GDK_KEY_exclam, .hardware_keycode = keys[i].keycode,
+                                    .group = keys[i].group, .state = GDK_CONTROL_MASK | GDK_SHIFT_MASK };
+            g_assert_cmpuint(burin_gtk_test_shortcut_key(map, &shifted), ==, GDK_KEY_1);
+            shifted.state = GDK_CONTROL_MASK;
+            g_assert_cmpuint(burin_gtk_test_shortcut_key(map, &shifted), ==, GDK_KEY_exclam);
+            break;
+        }
+        g_free(keys);
+    }
+#endif
     GtkWidget *root = burin_component_view(NULL);
     gtk_container_add(GTK_CONTAINER(window), root);
     gtk_widget_show_all(GTK_WIDGET(window));
@@ -157,7 +175,19 @@ int main(int argc, char **argv) {
     g_assert_cmpstr(gtk_entry_get_text(GTK_ENTRY(entry)), ==, burin_ui_command_text(6, 0));
     key(window, GDK_KEY_Return, 0);
     g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 2);
-    g_assert_true(gtk_widget_get_visible(find(popup, GTK_TYPE_LABEL, "Saved locally.")));
+    GtkWidget *body = find(popup, GTK_TYPE_LABEL, "Saved locally.");
+    g_assert_true(gtk_widget_get_visible(body));
+    GtkWidget *description = gtk_widget_get_ancestor(body, GTK_TYPE_SCROLLED_WINDOW);
+    g_assert_nonnull(description);
+    char *long_body = g_strnfill(4096, 'x');
+    gtk_label_set_text(GTK_LABEL(body), long_body);
+    g_free(long_body);
+    settle();
+    GtkRequisition natural;
+    gtk_widget_get_preferred_size(popup, NULL, &natural);
+    g_assert_cmpint(natural.height, <, 480);
+    g_assert_cmpint(gtk_widget_get_allocated_height(GTK_WIDGET(list)), >, 0);
+    g_assert_false(gtk_widget_is_ancestor(GTK_WIDGET(list), description));
     g_signal_emit_by_name(list, "row-activated", gtk_list_box_get_row_at_index(list, 0));
     GtkWidget *notice = find(root, GTK_TYPE_LABEL, "Saved");
     g_assert_nonnull(notice);

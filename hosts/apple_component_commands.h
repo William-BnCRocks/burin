@@ -191,7 +191,7 @@ static UIView *CommandResponder(UIView *view) {
 
 - (void)open:(id)sender { (void)sender; [self send:1 argument:0]; }
 - (void)dismiss:(id)sender { (void)sender; [self send:4 argument:0]; }
-- (void)dismissToast:(id)sender { (void)sender; [self send:7 argument:0]; }
+- (void)dismissToast:(id)sender { if (sender == _closeToast) [self send:7 argument:0]; }
 - (void)choose:(BurinCommandButton *)button {
     if (!_mode || !button.enabled || ![_items containsObject:button]) return;
     [self send:3 argument:(uint32_t)button.tag];
@@ -269,6 +269,15 @@ static UIView *CommandResponder(UIView *view) {
     if (_sequence == sequence && sequence) {
         if (!_expiry) [self scheduleExpiry];
         return;
+    }
+    // Retire the previous action target even when a press is still in flight.
+    if (_sequence) {
+        [_closeToast removeFromSuperview];
+        _closeToast = [self button:NSLocalizedString(@"Dismiss", nil) action:@selector(dismissToast:)];
+#if TARGET_OS_IOS
+        _closeToast.backgroundColor = _toast.backgroundColor;
+#endif
+        [self addSubview:_closeToast];
     }
     _sequence = sequence;
     [_expiry invalidate];

@@ -131,6 +131,7 @@ int main(void) {
         uint32_t first = burin_ui_command_get(5, 0);
         if (first != 1 || burin_ui_command_get(1, 0)) return 28;
         if (noticeAnnouncements != 1 || lastPriority != NSAccessibilityPriorityMedium) return 40;
+        NSButton *previousDismiss = [surface valueForKey:@"closeToast"];
         uint32_t lifetime = burin_ui_command_get(8, 0);
         [NSThread sleepForTimeInterval:0.15];
         [launcher performClick:nil];
@@ -138,6 +139,8 @@ int main(void) {
         if (burin_ui_command_get(5, 0) == first || burin_ui_command_get(8, 0) != lifetime) return 10;
         uint32_t announced = burin_ui_command_get(11, 0);
         if (announced == first || noticeAnnouncements != 2) return 41;
+        [NSApp sendAction:previousDismiss.action to:previousDismiss.target from:previousDismiss];
+        if (burin_ui_command_get(5, 0) != announced) return 45;
         [NSThread sleepForTimeInterval:0.15];
         [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
         if (burin_ui_command_get(5, 0) != first || burin_ui_command_get(8, 0) > lifetime - 300) return 11;
