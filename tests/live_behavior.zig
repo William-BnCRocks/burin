@@ -4,6 +4,7 @@ const revision = @import("settings").revision;
 var count: u32 = 0;
 
 comptime {
+    if (@hasDecl(@import("settings"), "scene")) _ = @import("settings").scene;
     @import("replacement").exportBehavior(.{ .core = 1, .schema = 1, .revision = revision }, 4, @This());
 }
 
