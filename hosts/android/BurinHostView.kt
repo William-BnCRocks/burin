@@ -12,6 +12,8 @@ import android.opengl.GLES30
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -66,12 +68,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
     /** Opt-in flag to enable GLES3 GPU instanced mode on view-owned sessions (CPU FB remains the default). */
     var preferGpuInstanced: Boolean = false
 
-    private var gpuRenderer: BurinGles3Renderer? = null
+    private var gpuRenderer: BurinGpuPresenter? = null
     private var systemFontsLoaded: Boolean = false
     private var instanceBuffer: ByteBuffer = ByteBuffer.allocateDirect(4096 * INSTANCE_STRIDE_BYTES).order(ByteOrder.nativeOrder())
     private val atlasBuffer: ByteBuffer = ByteBuffer.allocateDirect(1024 * 1024).order(ByteOrder.nativeOrder())
     private val atlasMeta = IntArray(3)
-    private var uploadedAtlasGen: Int = 0
     private var surfacePxWidth: Int = 1
     private var surfacePxHeight: Int = 1
     private data class A11yVirtualBinding(val actionId: Long, val generation: Long)
@@ -171,6 +172,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         nativeHandle = sessionHandle
         ownsNativeSession = takeOwnership
         if (prev != sessionHandle) {
+            // Atlas generation numbers belong to one native session.
+            gpuRenderer?.retire()
             systemFontsLoaded = false
             resetA11yProjectionState(notify = prev != 0L || sessionHandle != 0L)
         }
@@ -210,7 +213,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         gpuRenderer?.release()
         gpuRenderer = null
-        uploadedAtlasGen = 0
         val wantGpu = preferGpuInstanced || nativeIsGpuMode(handle) == 1
         if (wantGpu) {
             if (!initGpuRenderer(handle, holder.surface)) {
@@ -254,7 +256,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
-        uploadedAtlasGen = 0
         presentBitmap?.recycle()
         presentBitmap = null
         val handle = nativeHandle
@@ -273,7 +274,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
-        uploadedAtlasGen = 0
         presentBitmap?.recycle()
         presentBitmap = null
         systemFontsLoaded = false
@@ -336,26 +336,21 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val surface = holder.surface
         if (stepped >= 0 && surface != null && surface.isValid) {
             val nativeGpu = nativeIsGpuMode(handle) == 1
-            if (nativeGpu) {
+            if (nativeGpu && gpuRenderer?.retiring != true) {
                 if (gpuRenderer == null && !initGpuRenderer(handle, surface)) {
                     nativeSetGpuMode(handle, false)
                 }
                 val renderer = gpuRenderer
                 if (renderer != null && nativeIsGpuMode(handle) == 1) {
                     if (!presentGpuInstanced(handle, renderer)) {
-                        renderer.release()
-                        gpuRenderer = null
-                        uploadedAtlasGen = 0
                         nativeSetGpuMode(handle, false)
+                        renderer.retire()
                     }
                 }
-            } else {
-                if (gpuRenderer != null) {
-                    gpuRenderer?.release()
-                    gpuRenderer = null
-                    uploadedAtlasGen = 0
-                }
-                presentCurrentFramebuffer(handle)
+            } else if (gpuRenderer?.retire() != false) {
+                // Never lock the CPU canvas while EGL still owns this surface.
+                gpuRenderer = null
+                if (!nativeGpu) presentCurrentFramebuffer(handle)
             }
         }
         Choreographer.getInstance().postFrameCallback(this)
@@ -377,41 +372,20 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val vsSrc = nativeGetGles3VertexShader()
         val fsSrc = nativeGetGles3FragmentShader()
         if (vsSrc.isNullOrEmpty() || fsSrc.isNullOrEmpty()) return false
-        val renderer = BurinGles3Renderer()
-        if (!renderer.init(surface, vsSrc, fsSrc)) {
-            renderer.release()
-            return false
-        }
-        if (nativeIsGpuMode(handle) != 1 && nativeSetGpuMode(handle, true) != 0) {
-            renderer.release()
-            return false
-        }
-        gpuRenderer = renderer
-        uploadedAtlasGen = 0
+        if (nativeIsGpuMode(handle) != 1 && nativeSetGpuMode(handle, true) != 0) return false
+        gpuRenderer = BurinGpuPresenter(surface, vsSrc, fsSrc)
         return true
     }
 
-    private fun presentGpuInstanced(handle: Long, renderer: BurinGles3Renderer): Boolean {
-        // Leave atlas generation and instance buffers untouched when busy.
-        // doFrame still advances input, accessibility and the next callback.
-        when (renderer.beginFrame()) {
+    private fun presentGpuInstanced(handle: Long, renderer: BurinGpuPresenter): Boolean {
+        // A busy worker owns both direct buffers. Skip the snapshot, not input
+        // or accessibility. The next available tick copies current state.
+        when (renderer.state) {
             BurinGles3Renderer.Admission.BUSY -> return true
             BurinGles3Renderer.Admission.FAILED -> return false
             BurinGles3Renderer.Admission.READY -> Unit
         }
-        val atlasChanged = nativeCopyAtlasR8IfChanged(handle, uploadedAtlasGen, atlasBuffer, atlasMeta)
-        if (atlasChanged == 1) {
-            val aw = atlasMeta[0]
-            val ah = atlasMeta[1]
-            val agen = atlasMeta[2]
-            if (aw > 0 && ah > 0) {
-                atlasBuffer.position(0)
-                atlasBuffer.limit(aw * ah)
-                if (renderer.uploadGlyphAtlasR8(aw, ah, atlasBuffer)) {
-                    uploadedAtlasGen = agen
-                }
-            }
-        }
+        val atlasChanged = nativeCopyAtlasR8IfChanged(handle, renderer.uploadedAtlasGen, atlasBuffer, atlasMeta)
 
         var instCount = nativeCopyInstancesBytes(handle, instanceBuffer)
         if (instCount < -1) {
@@ -426,14 +400,17 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val drawCount = if (instCount > 0) instCount else 0
         instanceBuffer.position(0)
         instanceBuffer.limit(drawCount * INSTANCE_STRIDE_BYTES)
-        return renderer.drawFrame(
+        renderer.submit(
             surfacePxWidth,
             surfacePxHeight,
             fbWidth.toFloat(),
             fbHeight.toFloat(),
             instanceBuffer,
-            drawCount
+            drawCount,
+            if (atlasChanged == 1) atlasBuffer else null,
+            atlasMeta
         )
+        return true
     }
 
     private fun presentCurrentFramebuffer(handle: Long) {
@@ -1018,6 +995,85 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (actionId == 0) return
             bindTier1ViewNodeId(view, actionId.toLong() and 0xFFFF_FFFFL, existingDelegate)
         }
+    }
+}
+
+/**
+ * One surface, one EGL owner. Even a signaled GL fence cannot guarantee that
+ * Android's compositor has returned a buffer, so swap never runs on the UI
+ * thread. Executor submission publishes a snapshot to the worker. Its volatile
+ * state returns the buffer lease to the next frame without any UI callbacks.
+ */
+private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "Burin EGL") }
+    private val renderer = BurinGles3Renderer()
+    @Volatile var state = BurinGles3Renderer.Admission.BUSY
+        private set
+    var uploadedAtlasGen = 0
+        private set
+    val retiring: Boolean get() = worker.isShutdown
+
+    init {
+        enqueue { renderer.init(surface, vs, fs) }
+    }
+
+    private fun enqueue(work: () -> Boolean) {
+        state = BurinGles3Renderer.Admission.BUSY
+        worker.execute {
+            val ok = try {
+                work()
+            } catch (e: RuntimeException) {
+                // Window surfaces can be invalidated during asynchronous setup.
+                android.util.Log.w("Burin", "EGL presentation failed", e)
+                false
+            }
+            state = if (ok) BurinGles3Renderer.Admission.READY else BurinGles3Renderer.Admission.FAILED
+        }
+    }
+
+    // Single producer on the view thread, exactly one snapshot outstanding.
+    fun submit(pxW: Int, pxH: Int, logicalW: Float, logicalH: Float,
+               instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray) {
+        check(!retiring && state == BurinGles3Renderer.Admission.READY)
+        enqueue {
+            when (renderer.beginFrame()) {
+                BurinGles3Renderer.Admission.BUSY -> true // Retry the same atlas generation next tick.
+                BurinGles3Renderer.Admission.FAILED -> false
+                BurinGles3Renderer.Admission.READY -> {
+                    if (atlas != null) {
+                        atlas.position(0)
+                        atlas.limit(meta[0] * meta[1])
+                        if (!renderer.uploadGlyphAtlasR8(meta[0], meta[1], atlas)) return@enqueue false
+                        uploadedAtlasGen = meta[2]
+                    }
+                    renderer.drawFrame(pxW, pxH, logicalW, logicalH, instances, count)
+                }
+            }
+        }
+    }
+
+    // Mode switches poll retirement from doFrame, even when swap is blocked.
+    fun retire(): Boolean {
+        if (!retiring) {
+            worker.execute { renderer.release() }
+            worker.shutdown()
+        }
+        return worker.isTerminated
+    }
+
+    // SurfaceHolder requires all drawing to end before surfaceDestroyed returns.
+    // Only the lifecycle barrier waits. The worker never waits for the UI.
+    fun release() {
+        retire()
+        var interrupted = false
+        while (!worker.isTerminated) {
+            try {
+                worker.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
     }
 }
 

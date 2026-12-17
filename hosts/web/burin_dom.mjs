@@ -345,11 +345,9 @@ export class BurinWebGL2Island {
   }
 
   _releaseGlResources() {
-    if (this.gl && !this.contextLost && !this.gl.isContextLost?.()) {
-      for (const fence of this._frameFences) this.gl.deleteSync(fence);
-    }
-    this._frameFences.length = 0;
-    this._needsBarrier = false;
+    // Suspension can release draw resources without losing the context.
+    // Fences (including a missing barrier) still cover submitted commands
+    // until they complete, the context is lost, or the island is destroyed.
     if (!this._glResourcesAllocated || this.contextLost || !this.gl) {
       this._glResourcesAllocated = false;
       return;
@@ -619,6 +617,11 @@ export class BurinWebGL2Island {
       this.canvas.removeEventListener("webglcontextlost", this._onContextLost);
       this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored);
     }
+    if (this.gl && !this.contextLost && !this.gl.isContextLost?.()) {
+      for (const fence of this._frameFences) this.gl.deleteSync(fence);
+    }
+    this._frameFences.length = 0;
+    this._needsBarrier = false;
     this._releaseGlResources();
     this.suspended = true;
     this.gl = null;

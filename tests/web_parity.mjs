@@ -934,11 +934,17 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     assert.equal(offer(101), true);
     assert.deepEqual(uploaded, [1, 2, 101]);
     assert.deepEqual(deleted, [1]);
-    island.suspend();
-    assert.deepEqual(deleted, [1, 2, 3]);
-    assert.equal(offer(102), false);
-    assert.equal(island.resume(), true);
+    for (let cycle = 0; cycle < 3; cycle++) {
+      island.suspend();
+      assert.equal(offer(102), false);
+      assert.equal(island.resume(), true);
+      assert.equal(offer(102), false, "resume must not open a third in-flight slot");
+      assert.deepEqual(deleted, [1], "same-context suspension retains busy fences");
+      assert.equal(flushes, 3);
+    }
+    completed = 3;
     assert.equal(offer(103), true);
+    assert.deepEqual(deleted, [1, 2, 3]);
     canvas.triggerContextLost();
     assert.equal(offer(104), false);
     canvas.triggerContextRestored();
@@ -948,6 +954,8 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     failCreate = true;
     assert.equal(offer(106), true);
     assert.equal(offer(107), false);
+    island.suspend();
+    assert.equal(island.resume(), true);
     failCreate = false;
     assert.equal(offer(108), false, "retry a missing barrier without another draw");
     assert.equal(offer(109), true);
@@ -958,6 +966,8 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     completed = 7;
     assert.equal(offer(112), false);
     assert.equal(offer(113), true);
+    island.suspend();
+    assert.deepEqual(deleted, [1, 2, 3, 5, 6, 7]);
     island.destroy();
     island.destroy();
     assert.equal(offer(114), false);
