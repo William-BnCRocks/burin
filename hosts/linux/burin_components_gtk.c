@@ -706,12 +706,22 @@ static gint64 command_now_ms(void) { return g_get_monotonic_time() / 1000; }
 
 static gboolean anchor_visible(BurinGtkView *v, GtkWidget *anchor) {
     gint x, y;
-    return anchor && gtk_widget_get_mapped(anchor) &&
-        gtk_widget_translate_coordinates(anchor, v->scroll, 0, 0, &x, &y) &&
-        x < gtk_widget_get_allocated_width(v->scroll) &&
-        y < gtk_widget_get_allocated_height(v->scroll) &&
-        x + gtk_widget_get_allocated_width(anchor) > 0 &&
-        y + gtk_widget_get_allocated_height(anchor) > 0;
+    if (!anchor || !gtk_widget_get_mapped(anchor) ||
+        !gtk_widget_translate_coordinates(anchor, v->root, 0, 0, &x, &y)) return FALSE;
+    gint left = x, top = y;
+    gint right = x + gtk_widget_get_allocated_width(anchor);
+    gint bottom = y + gtk_widget_get_allocated_height(anchor);
+    for (GtkWidget *clip = gtk_widget_get_parent(anchor); clip && clip != v->root;
+         clip = gtk_widget_get_parent(clip)) {
+        if (!GTK_IS_VIEWPORT(clip) && !GTK_IS_SCROLLED_WINDOW(clip)) continue;
+        if (!gtk_widget_translate_coordinates(clip, v->root, 0, 0, &x, &y)) return FALSE;
+        left = MAX(left, x);
+        top = MAX(top, y);
+        right = MIN(right, x + gtk_widget_get_allocated_width(clip));
+        bottom = MIN(bottom, y + gtk_widget_get_allocated_height(clip));
+        if (right <= left || bottom <= top) return FALSE;
+    }
+    return right > left && bottom > top;
 }
 
 // The whole stack ages together, including notices behind the visible one.
@@ -740,6 +750,7 @@ static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text
             if (kind == GTK_CMD_CLEAR) return TRUE;
         }
     }
+    if (!burin_ui_command_get(GTK_CMD_ANNOUNCEMENT, 0)) v->announced = 0;
     int result = burin_ui_command_event(kind, arg, text, (uint32_t)len);
     if (!result) return FALSE;
     if (result == 2 && !v->rejected) {
@@ -813,6 +824,7 @@ static void refresh_toast(BurinGtkView *v) {
         }
     }
     guint announcement = burin_ui_command_get(GTK_CMD_ANNOUNCEMENT, 0);
+    if (!announcement) v->announced = 0;
     if (announcement && announcement != v->announced) {
         v->announced = announcement;
         AtkObject *accessible = gtk_widget_get_accessible(v->announcer);
@@ -828,6 +840,8 @@ static void refresh_toast(BurinGtkView *v) {
 }
 
 static void refresh_commands(BurinGtkView *v) {
+    // A reset can precede navigation or a refresh that has no launcher.
+    if (!burin_ui_command_get(GTK_CMD_ANNOUNCEMENT, 0)) v->announced = 0;
     if (!v->launcher || v->syncing) return;
     v->syncing = TRUE;
     refresh_toast(v);
@@ -930,6 +944,7 @@ static gboolean dispatch_key(GtkWindow *window, GdkEventKey *event, BurinGtkView
     if (focus && g_object_get_data(G_OBJECT(focus), "burin-composing")) {
         if (event->keyval == GDK_KEY_Escape) {
             if (GTK_IS_ENTRY(focus)) gtk_entry_reset_im_context(GTK_ENTRY(focus));
+            else if (GTK_IS_TEXT_VIEW(focus)) gtk_text_view_reset_im_context(GTK_TEXT_VIEW(focus));
             return TRUE;
         }
         return FALSE;

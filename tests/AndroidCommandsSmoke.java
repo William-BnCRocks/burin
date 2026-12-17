@@ -226,9 +226,19 @@ public final class AndroidCommandsSmoke extends Activity {
                 throw new AssertionError("navigation");
             key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
             if (panel("notice") == null) throw new AssertionError("archive notice");
+            if (modelGet(11) != 1) throw new AssertionError("archive notice did not restart IDs");
+            announcement(true);
             find(root, "Inbox").performClick();
             if (panel("notice") != null || !"/".equals(field(root, "pagePath")))
                 throw new AssertionError("ordinary navigation kept stale notice");
+            // Navigation resets the model even if no notice was currently visible.
+            find(root, "Archive").performClick();
+            find(root, "Inbox").performClick();
+            find(root, "Commands").setFocusableInTouchMode(true);
+            find(root, "Commands").requestFocus();
+            key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+            if (modelGet(11) != 1) throw new AssertionError("inbox notice did not reuse ID 1");
+            announcement(true);
             android.util.Log.i("BurinSmoke", "Android commands passed");
             finish();
         });

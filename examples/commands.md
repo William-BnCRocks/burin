@@ -16,6 +16,24 @@ Serve `zig-out/commands` over HTTP to exercise local Wasm navigation. Build the 
 3. Choose **Show details**, then **Send notice**. The notice expires after three seconds. Escape or an outside press dismisses the open surface.
 4. The app can change `command_label` and `palette_key`. Set the key to `null` for launcher-only access. Omit `commands` to leave the feature off.
 
+## Serving command pages yourself
+
+`zig build navigation` pairs each generated command page with the exact Wasm file it serves.
+If your server calls `ui.web.document()` directly, switch to `documentWithOptions` for apps with commands.
+Compute the digest once per release from the bytes served at `_burin/views.wasm` and reuse it for every page.
+
+```zig
+var digest: [32]u8 = undefined;
+std.crypto.hash.sha2.Sha256.hash(wasm_bytes, &digest, .{});
+try ui.web.documentWithOptions(app, &state, writer, .{
+    .navigation = true,
+    .wasm_sha256 = digest,
+});
+```
+
+If the digest is missing or the module differs, ordinary HTML links and forms keep working.
+The browser leaves command shortcuts and client navigation off until the page and module match.
+
 ## Contract
 
 Command IDs are nonzero and unique within the command list. An `.activate` action instead refers to the ID of an existing link, submit control, checkbox or select. Targets on other pages are disabled. A popover lists command IDs and optionally names an anchor control. A toast supplies a title, optional detail, severity and duration in milliseconds. Use `.alert` for urgent announcements.

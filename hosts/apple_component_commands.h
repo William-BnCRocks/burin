@@ -251,6 +251,7 @@ static UIView *CommandResponder(UIView *view) {
     // Announcement identity records insertion, independently of the notice
     // currently displayed. Revealing an older queued notice stays silent.
     uint32_t announcement = burin_ui_command_get(11, 0);
+    if (!announcement) _announcement = 0; // Navigation may restart insertion IDs.
     if (announcement && announcement != _announcement) {
         _announcement = announcement;
         NSString *message = CommandString(7, 0);

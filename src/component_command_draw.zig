@@ -28,7 +28,7 @@ pub const previous_results = next_page + 1;
 pub const next_results = previous_results + 1;
 
 pub const Controller = struct {
-    commands: ui.CommandState = .{},
+    commands: ui.CommandState = .{ .native_projection = true },
     actions: a11y.ActionSurface,
     first: u32 = 0,
     page_size: u32 = 1,
@@ -874,4 +874,35 @@ test "canvas edits reject oversize queries and preserve valid Unicode edits" {
     try t.expectEqual(255, c.commands.text(in.app, 6, 0).len);
     try t.expectError(error.InvalidUtf8, c.edit(&in, "\xff"));
     try t.expectEqual(255, c.commands.text(in.app, 6, 0).len);
+}
+
+test "canvas shortcuts reach all controls in nested closed disclosures while web waits for visibility" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .disclosure = .{ .summary = "Outer", .children = &.{
+            .{ .disclosure = .{ .summary = "Inner", .children = &.{
+                .{ .link = .{ .id = 1, .label = "Home", .path = "/" } },
+                .{ .form = .{ .action = "/save", .children = &.{
+                    .{ .checkbox = .{ .id = 2, .name = "flag", .label = "Flag" } },
+                    .{ .select = .{ .id = 3, .name = "choice", .label = "Choice", .options = &.{.{ .label = "One", .value = "1" }} } },
+                    .{ .submit = .{ .id = 4, .label = "Save", .name = "intent", .value = "save" } },
+                } } },
+            } } },
+        } } },
+    } }}, .commands = &.{
+        .{ .id = 11, .title = "Home", .binding = .{ .key = 'a' }, .action = .{ .activate = 1 } },
+        .{ .id = 12, .title = "Flag", .binding = .{ .key = 'b' }, .action = .{ .activate = 2 } },
+        .{ .id = 13, .title = "Choice", .binding = .{ .key = 'c' }, .action = .{ .activate = 3 } },
+        .{ .id = 14, .title = "Save", .binding = .{ .key = 'd' }, .action = .{ .activate = 4 } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var canvas = Controller.init(1);
+    var web: ui.CommandState = .{};
+    for (app.commands) |cmd| {
+        const key: u32 = 512 | @as(u32, cmd.binding.?.key);
+        try t.expectEqual(0, web.event(app, &state, 5, key, ""));
+        try t.expectEqual(2, canvas.commands.event(app, &state, 5, key, ""));
+        try t.expectEqual(cmd.action.activate, canvas.commands.activation);
+    }
 }

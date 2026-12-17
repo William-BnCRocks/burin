@@ -76,7 +76,10 @@ pub const State = struct {
     query_len: usize = 0,
     ids: [fuzzy.MAX_COMMANDS]u32 = undefined,
     count: u32 = 0,
-    visibility: [fuzzy.MAX_COMMANDS]?bool = @splat(null),
+    // Canvas and native widgets always render disclosure children.
+    native_projection: bool = false,
+    visibility: [fuzzy.MAX_COMMANDS]struct { target: u32, visible: bool } = undefined,
+    visibility_count: usize = 0,
     announcement: ?overlays.Announcement = null,
     notices: overlays.Notifications = .{},
     message: [86]u8 = undefined,
@@ -131,10 +134,37 @@ pub const State = struct {
     fn enabled(self: *const State, app: ui.App, c: Command) bool {
         if (!c.enabled or c.action != .activate) return c.enabled;
         const visible = ui.State.activationVisibility(app, self.page, c.action.activate) orelse return false;
-        for (app.commands, 0..) |cmd, i| {
-            if (cmd.id == c.id) return self.visibility[i] orelse visible;
+        for (self.visibility[0..self.visibility_count]) |report| {
+            if (report.target == c.action.activate) return report.visible;
+        }
+        return self.native_projection or visible;
+    }
+    fn targets(app: ui.App, id: u32) bool {
+        for (app.commands) |cmd| {
+            if (cmd.action == .activate and cmd.action.activate == id) return true;
         }
         return false;
+    }
+    fn reportVisibility(self: *State, app: ui.App, target: u32, visible: bool) void {
+        if (!targets(app, target)) return;
+        for (self.visibility[0..self.visibility_count]) |*report| {
+            if (report.target == target) {
+                report.visible = visible;
+                return;
+            }
+        }
+        if (self.visibility_count == self.visibility.len) {
+            // A new target in a bounded command list implies a stale entry.
+            for (&self.visibility) |*report| {
+                if (!targets(app, report.target)) {
+                    report.* = .{ .target = target, .visible = visible };
+                    return;
+                }
+            }
+            return;
+        }
+        self.visibility[self.visibility_count] = .{ .target = target, .visible = visible };
+        self.visibility_count += 1;
     }
     fn selectNext(self: *State, app: ui.App, first: u32, reverse: bool) void {
         const n = self.get(app, 2, 0);
@@ -209,7 +239,7 @@ pub const State = struct {
     }
     pub fn event(self: *State, app: ui.App, state: *ui.State, kind: u32, arg: u32, data: Text) u32 {
         if (app.commands.len == 0) return 0;
-        if (self.page != state.page) self.visibility = @splat(null);
+        if (self.page != state.page) self.visibility_count = 0;
         self.page = state.page;
         self.activation = 0;
         switch (kind) {
@@ -272,9 +302,7 @@ pub const State = struct {
             // Runtime disclosure state belongs to the host. Never override page membership.
             10, 11 => {
                 if (app.commands.len > fuzzy.MAX_COMMANDS) return 0;
-                for (app.commands, 0..) |cmd, i| {
-                    if (cmd.action == .activate and cmd.action.activate == arg) self.visibility[i] = kind == 11;
-                }
+                self.reportVisibility(app, arg, kind == 11);
             },
             else => return 0,
         }
@@ -384,4 +412,32 @@ test "native focus and disclosure visibility override stale state" {
     try t.expectEqual(2, c.event(app, &state, 5, 512 | 'j', ""));
     try t.expectEqual(1, c.event(app, &state, 10, 2, ""));
     try t.expectEqual(0, c.event(app, &state, 5, 512 | 'j', ""));
+}
+
+test "visibility follows the target across command reordering and expires on navigation" {
+    const t = std.testing;
+    var items = [_]Command{
+        .{ .id = 10, .title = "A", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "B", .action = .{ .activate = 3 } },
+    };
+    const app: ui.App = .{ .name = "Test", .pages = &.{
+        .{ .title = "Home", .path = "/", .children = &.{.{ .disclosure = .{ .summary = "More", .children = &.{
+            .{ .link = .{ .id = 2, .label = "A", .path = "/" } },
+            .{ .link = .{ .id = 3, .label = "B", .path = "/" } },
+        } } }} },
+        .{ .title = "Other", .path = "/other", .children = &.{} },
+    }, .commands = &items };
+    var state: ui.State = .{};
+    var c: State = .{};
+    try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+    std.mem.swap(Command, &items[0], &items[1]);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(0, c.get(app, 4, 0));
+    try t.expectEqual(1, c.get(app, 4, 1));
+    state.page = 1;
+    _ = c.event(app, &state, 11, 2, "");
+    try t.expectEqual(0, c.get(app, 4, 1));
+    state.page = 0;
+    _ = c.event(app, &state, 8, 1, "");
+    try t.expectEqual(0, c.get(app, 4, 1));
 }

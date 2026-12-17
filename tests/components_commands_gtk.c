@@ -91,6 +91,22 @@ int main(int argc, char **argv) {
     gtk_widget_size_allocate(inbox, &offscreen);
     g_assert_false(burin_gtk_test_anchor_visible(root, inbox));
     gtk_widget_size_allocate(inbox, &original);
+    // An anchor can be inside its immediate pane and clipped by an outer pane.
+    GtkWidget *outer = gtk_scrolled_window_new(NULL, NULL);
+    GtkWidget *content = gtk_fixed_new();
+    GtkWidget *inner = gtk_scrolled_window_new(NULL, NULL);
+    GtkWidget *anchor = gtk_button_new_with_label("Nested anchor");
+    gtk_widget_set_size_request(outer, 200, 40);
+    gtk_widget_set_size_request(content, 200, 600);
+    gtk_widget_set_size_request(inner, 120, 40);
+    gtk_container_add(GTK_CONTAINER(inner), anchor);
+    gtk_fixed_put(GTK_FIXED(content), inner, 0, 300);
+    gtk_container_add(GTK_CONTAINER(outer), content);
+    gtk_box_pack_end(GTK_BOX(root), outer, FALSE, FALSE, 0);
+    gtk_widget_show_all(outer);
+    settle();
+    g_assert_false(burin_gtk_test_anchor_visible(root, anchor));
+    gtk_widget_destroy(outer);
 #endif
     GtkWidget *announcer = find(root, GTK_TYPE_LABEL, "burin-announcements");
     g_assert_nonnull(announcer);
@@ -116,6 +132,13 @@ int main(int argc, char **argv) {
     g_signal_emit_by_name(entry, "preedit-changed", "");
     key(window, GDK_KEY_Escape, 0);
     g_assert_true(gtk_window_get_focus(window) == inbox);
+    GtkWidget *text_editor = find(root, GTK_TYPE_TEXT_VIEW, NULL);
+    gtk_widget_grab_focus(text_editor);
+    g_signal_emit_by_name(text_editor, "preedit-changed", "composing");
+    key(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(window) == text_editor);
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 0);
+    g_signal_emit_by_name(text_editor, "preedit-changed", "");
     // Native focus can move without activating a Zig control.
     GtkWidget *editor = find(root, GTK_TYPE_BUTTON, "Archive");
     gtk_widget_grab_focus(editor);
@@ -182,6 +205,21 @@ int main(int argc, char **argv) {
     g_assert_false(gtk_widget_get_visible(toast));
     g_assert_cmpuint(burin_ui_command_get(5, 0), ==, 0);
     g_assert_cmpuint(announcements, ==, 3);
+    // Expiry retains the last announcement id, while a reset permits reuse.
+    g_assert_cmpuint(burin_ui_command_get(11, 0), ==, 3);
+    burin_ui_reset();
+    gtk_widget_grab_focus(find(root, GTK_TYPE_BUTTON, "Inbox"));
+    key(window, GDK_KEY_n, GDK_CONTROL_MASK);
+    g_assert_cmpuint(burin_ui_command_get(11, 0), ==, 1);
+    g_assert_cmpuint(announcements, ==, 4);
+    burin_ui_reset();
+    // Navigate before the next push to exercise command's early action return.
+    key(window, GDK_KEY_j, GDK_CONTROL_MASK);
+    gtk_button_clicked(GTK_BUTTON(find(root, GTK_TYPE_BUTTON, "Inbox")));
+    gtk_widget_grab_focus(find(root, GTK_TYPE_BUTTON, "Inbox"));
+    key(window, GDK_KEY_n, GDK_CONTROL_MASK);
+    g_assert_cmpuint(burin_ui_command_get(11, 0), ==, 1);
+    g_assert_cmpuint(announcements, ==, 5);
     gtk_button_clicked(GTK_BUTTON(launcher));
     gtk_entry_set_text(GTK_ENTRY(entry), "archive");
     key(window, GDK_KEY_Return, 0);

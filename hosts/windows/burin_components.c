@@ -831,6 +831,8 @@ static void command_advance(Commands *c) {
 static void command_notice(View *v) {
     Commands *c = &v->commands;
     unsigned seq = burin_ui_command_get(5, 0);
+    unsigned push = burin_ui_command_get(11, 0);
+    if (!push) c->announced = 0; // Navigation restarts notice IDs at one.
     if (seq == c->toast) return;
     KillTimer(v->window, COMMAND_TIMER);
     if (!c->toast && seq) c->tick = GetTickCount64();
@@ -852,7 +854,6 @@ static void command_notice(View *v) {
         ShowWindow(c->widget[Notice], SW_HIDE);
     } else {
         // Revealing a queued notice changes its label without a new announcement.
-        unsigned push = burin_ui_command_get(11, 0);
         BOOL announce = push == seq && push != c->announced;
         BOOL labeled = command_label(c->widget[Notice], announce ? 7 : 4);
         command_layout(v);

@@ -3,8 +3,16 @@ const ui = @import("burin").ui;
 const app = @import("application").app;
 
 pub fn Host(comptime state: *ui.State) type {
+    return ProjectedHost(state, false);
+}
+
+pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
     return struct {
-        pub var current: ui.CommandState = .{};
+        const initial: ui.CommandState = .{ .native_projection = native };
+        pub var current = initial;
+        pub fn reset() void {
+            current = initial;
+        }
         var buffer: [4097]u8 = undefined;
         fn event(kind: u32, arg: u32, data: ?[*]const u8, len: u32) callconv(.c) c_int {
             if (len > 256 or (len > 0 and data == null)) return 0;
@@ -27,7 +35,7 @@ pub fn Host(comptime state: *ui.State) type {
             const path = data orelse return;
             state.page = ui.pageFor(app, path[0..len]) orelse 0;
             state.focus = 0;
-            current = .{};
+            reset();
         }
         pub fn expose(comptime web: bool) void {
             if (web and app.commands.len == 0) return;

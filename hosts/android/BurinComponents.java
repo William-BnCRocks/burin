@@ -655,6 +655,8 @@ public final class BurinComponents extends ScrollView {
         }
 
         private void updateNotice() {
+            int announcement = commandGet(11, 0);
+            if (announcement == 0) announcedSequence = 0;
             int current = commandGet(5, 0);
             if (current == sequence) {
                 if (current != 0) scheduleTick();
@@ -666,7 +668,6 @@ public final class BurinComponents extends ScrollView {
             LinearLayout box = panel();
             Button message = new Button(getContext());
             message.setAllCaps(false);
-            int announcement = commandGet(11, 0);
             boolean fresh = announcement != 0 && announcement != announcedSequence;
             message.setAccessibilityLiveRegion(!fresh ? ACCESSIBILITY_LIVE_REGION_NONE
                     : commandGet(12, 0) != 0

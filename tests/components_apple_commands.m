@@ -185,6 +185,19 @@ int main(void) {
         if (burin_ui_command_get(2, 0) != 1 || !Button(surface, @"Open archive")) return 7;
         [window sendEvent:enter];
         if (!Archive() || burin_ui_command_get(1, 0) || !surface.hidden) return 8;
+
+        // Navigation clears command state and restarts announcement IDs. A
+        // reused insertion ID must still reach the OS announcement API.
+        [Button(host, @"Inbox") performClick:nil];
+        [launcher performClick:nil];
+        [Button(surface, @"Send notice") performClick:nil];
+        if (burin_ui_command_get(11, 0) != 1 || noticeAnnouncements != 4) return 50;
+        [Button(host, @"Archive") performClick:nil];
+        if (burin_ui_command_get(11, 0)) return 51;
+        [Button(host, @"Inbox") performClick:nil];
+        [launcher performClick:nil];
+        [Button(surface, @"Send notice") performClick:nil];
+        if (burin_ui_command_get(11, 0) != 1 || noticeAnnouncements != 5) return 52;
         return 0;
     }
 }

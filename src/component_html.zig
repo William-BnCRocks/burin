@@ -8,9 +8,13 @@ const Text = []const u8;
 pub const DocumentOptions = struct {
     navigation: bool = false,
     fragments: bool = false,
+    /// For command-enabled navigation, hash the exact served _burin/views.wasm bytes.
+    /// Omitting the digest keeps the static HTML fallback and disables client activation.
     wasm_sha256: ?[32]u8 = null,
 };
 
+/// For apps with commands, use documentWithOptions and supply wasm_sha256
+/// to enable client navigation and shortcuts. See examples/commands.md.
 pub fn document(app: ui.App, state: *const ui.State, out: *Writer) !void {
     try documentWithOptions(app, state, out, .{ .navigation = true });
 }

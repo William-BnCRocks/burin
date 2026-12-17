@@ -389,6 +389,11 @@ static void test_commands(HWND parent) {
     assert(toast && shown(toast));
     SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Dismiss"), BM_CLICK, 0, 0);
     assert(!notice && !shown(toast));
+#ifdef BURIN_TEST_OOM
+    // Navigation clears the model even if the last notice was already dismissed.
+    assert(sequence == 1 && announcements == 1);
+    sequence = 0;
+#endif
     SendMessageW(launcher, BM_CLICK, 0, 0);
     RECT row;
     assert(SendMessageW(list, LB_GETITEMRECT, 1, (LPARAM)&row) != LB_ERR);
@@ -399,6 +404,9 @@ static void test_commands(HWND parent) {
     SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, row.top+2));
     SendMessageW(list, WM_LBUTTONUP, 0, MAKELPARAM(4, row.top+2));
     assert(!mode && notice && changed == 2);
+#ifdef BURIN_TEST_OOM
+    assert(sequence == 1 && announcements == 2);
+#endif
 #ifdef BURIN_TEST_OOM
     clock_ms += 110;
 #else
