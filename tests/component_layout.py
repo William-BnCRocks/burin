@@ -177,7 +177,9 @@ def nested_regions(browser):
 
 if __name__ == "__main__":
     with sync_playwright() as driver:
-        browser = driver.chromium.launch(executable_path=os.getenv("CHROME"))
+        # Hosted workers need an explicit WebGL backend. These are correctness tests.
+        args = ["--use-gl=angle", "--use-angle=swiftshader"] if os.getenv("GITHUB_ACTIONS") == "true" else []
+        browser = driver.chromium.launch(executable_path=os.getenv("CHROME"), args=args)
         page = browser.new_page(java_script_enabled=False)
         page.goto(Path("zig-out/proofs/index.html").resolve().as_uri())
         for size in [(390, 844), (699, 720), (700, 720), (1024, 768), (1280, 900),

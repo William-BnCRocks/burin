@@ -108,6 +108,22 @@ pub const Instance = extern struct {
         return (self.flags & FLAG_SPECULAR_RIM) != 0;
     }
 
+    /// Gradient angle and rim strength occupy the corresponding offset lanes.
+    pub fn rectShadowOffset(self: *const Instance) [2]f32 {
+        return .{
+            if (self.gradientEnabled()) 0 else self.shadow_offset_x,
+            if (self.specularRimEnabled()) 0 else self.shadow_offset_y,
+        };
+    }
+
+    /// The rounded-box shadow smoothstep ends at 2 * sigma, where sigma
+    /// is max(0.5, blur / 2). Borders are inset. Retain two pixels for AA.
+    pub fn rectVisualPad(self: *const Instance) f32 {
+        if (self.shadow_rgba[3] <= 0.001 or self.shadow_blur <= 0.001) return 2;
+        const offset = self.rectShadowOffset();
+        return @max(1, self.shadow_blur) + @max(@abs(offset[0]), @abs(offset[1])) + 2;
+    }
+
     /// Returns whether the reserved `FLAG_ADDITIVE` bit is set (ignored by single-pass source-over rendering).
     pub fn additiveEnabled(self: *const Instance) bool {
         return (self.flags & FLAG_ADDITIVE) != 0;
