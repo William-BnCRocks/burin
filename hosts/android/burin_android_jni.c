@@ -77,6 +77,20 @@ static size_t burin_android_cpu_size(const BurinAndroidSession *s, uint32_t *w, 
     return burin_android_framebuffer_size(s->rt.width, s->rt.height, s->rt.scale_factor, w, h);
 }
 
+/* Admission covers every row the CPU callback can write, as well as display
+ * pixels. A physical-only kernel or opted-in writer needs no logical backing. */
+static size_t burin_android_cpu_admission(uint32_t w, uint32_t h, float scale, int logical_callback) {
+    size_t physical = burin_android_framebuffer_size(w, h, scale, NULL, NULL);
+    if (!physical) return 0;
+    if (!logical_callback) return physical;
+    size_t logical = burin_android_framebuffer_size(w, h, 1, NULL, NULL);
+    return logical ? (logical > physical ? logical : physical) : 0;
+}
+
+static size_t burin_android_session_cpu_admission(const BurinAndroidSession *s, uint32_t w, uint32_t h, float scale) {
+    return burin_android_cpu_admission(w, h, scale, s->cb.on_frame && !s->physical_callback_framebuffer);
+}
+
 static int burin_android_reserve_rgba(BurinAndroidSession *s, size_t bytes) {
     if (!bytes || bytes > BURIN_ANDROID_MAX_FRAMEBUFFER_BYTES) return -1;
     if (bytes <= s->rgba_cap) return 0;
@@ -212,7 +226,8 @@ static int burin_android_session_init_in_place(
                    cfg->scale_factor >= 0.5f && cfg->scale_factor <= 4.0f)
                       ? cfg->scale_factor
                       : 2.75f;
-    size_t bytes = burin_android_framebuffer_size(req_w, req_h, scale, NULL, NULL);
+    const BurinMobileCallbacks *initial_cb = cb ? cb : g_and_has_default_cb ? &g_and_default_cb : NULL;
+    size_t bytes = burin_android_cpu_admission(req_w, req_h, scale, initial_cb && initial_cb->on_frame);
     if (!bytes && (!cfg || cfg->render_mode != BURIN_MOBILE_RENDER_GPU_INSTANCED)) return -1;
 
     if (s->initialized) {
@@ -325,6 +340,13 @@ void burin_android_session_set_callbacks(
     void                       *user_data
 ) {
     if (!session || !session->initialized) return;
+    if (!session->gpu_instanced) {
+        size_t needed = burin_android_cpu_admission(session->rt.width, session->rt.height,
+            session->rt.scale_factor, cb && cb->on_frame && !session->physical_callback_framebuffer);
+        // This legacy void API cannot report admission failure. Keep its prior
+        // callback and user data together when the requested writer cannot fit.
+        if (burin_android_reserve_rgba(session, needed) != 0) return;
+    }
     session->history_valid = 0;
     if (cb) {
         session->cb = *cb;
@@ -376,7 +398,7 @@ static int burin_android_session_resize_internal(
                            ? scale_factor
                            : s->rt.scale_factor;
     if (!s->gpu_instanced) {
-        size_t needed = burin_android_framebuffer_size(width, height, next_scale, NULL, NULL);
+        size_t needed = burin_android_session_cpu_admission(s, width, height, next_scale);
         int rc = burin_android_reserve_rgba(s, needed);
         if (rc != 0) return rc;
     }
@@ -469,6 +491,11 @@ static inline int burin_android_take_damage(BurinAndroidSession *s, int requeste
 
 int burin_android_session_set_physical_callback_framebuffer(BurinAndroidSession *s, uint8_t enabled) {
     if (!s || !s->initialized) return -1;
+    if (!s->gpu_instanced) {
+        size_t needed = burin_android_cpu_admission(s->rt.width, s->rt.height, s->rt.scale_factor,
+                                                  s->cb.on_frame && !enabled);
+        if (burin_android_reserve_rgba(s, needed) != 0) return -1;
+    }
     s->physical_callback_framebuffer = enabled ? 1U : 0U;
     s->damage_pending = 1;
     return 0;
@@ -979,7 +1006,8 @@ int burin_android_session_set_gpu_mode(BurinAndroidSession *s, uint8_t enabled) 
         s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
         return 0;
     }
-    int rc = burin_android_reserve_rgba(s, burin_android_cpu_size(s, NULL, NULL));
+    int rc = burin_android_reserve_rgba(s, burin_android_session_cpu_admission(
+        s, s->rt.width, s->rt.height, s->rt.scale_factor));
     if (rc != 0) return rc;
     s->gpu_instanced   = 0U;
     s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
@@ -1268,7 +1296,7 @@ int burin_android_session_replay_command_log(
         // A safe-area event can change density without a logical resize.
         if (!s->gpu_instanced && !mode_may_change && (ev.kind == BURIN_TRACE_EVENT_RESIZE ||
                                   ev.kind == BURIN_TRACE_EVENT_SAFE_AREA)) {
-            size_t needed = burin_android_framebuffer_size(sim_w, sim_h, ev.scale_factor, NULL, NULL);
+            size_t needed = burin_android_session_cpu_admission(s, sim_w, sim_h, ev.scale_factor);
             if (!needed) return -2;
             if (needed > max_fb_needed) max_fb_needed = needed;
         }
@@ -1328,8 +1356,8 @@ int burin_android_session_replay_command_log(
                 // A preceding frame callback can switch a GPU session to CPU
                 // after preflight, or release the pre-grown CPU buffer entirely.
                 if (!s->gpu_instanced && burin_android_reserve_rgba(s,
-                        burin_android_framebuffer_size(s->rt.width, s->rt.height,
-                                                       ev.scale_factor, NULL, NULL)) != 0) {
+                        burin_android_session_cpu_admission(s, s->rt.width, s->rt.height,
+                                                             ev.scale_factor)) != 0) {
                     replay_result = -2;
                     goto notify_resets;
                 }

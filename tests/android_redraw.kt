@@ -31,7 +31,13 @@ private fun ready(p: BurinGpuPresenter) {
 }
 private class LegacyHolder { val surface = LegacySurface() }
 private class LegacySurface { var isValid = true }
-private class LegacyRenderer { var retired = false; fun retire() = retired }
+private class LegacyRenderer {
+    var retired = false
+    var idle = true
+    fun retire() = retired
+    fun retireWithin(ms: Long) = retired
+    fun awaitIdle(ms: Long) = idle
+}
 private class Metrics { val density = 1f }
 private class Resources { val displayMetrics = Metrics() }
 private object Choreographer {
@@ -124,6 +130,16 @@ private class LegacyProbe {
     fun nativeIsGpuMode(handle: Long) = if (gpu) 1 else 0
     fun nativeStepFrame(handle: Long, dt: Long) = 1
     fun presentCurrentFramebuffer(handle: Long): Boolean { if (copy) posts++; return copy }
+    var error: String? = null
+    var swap = true
+    fun failPresentation(message: String) { error = message; running = false; redrawCompletions.cancel() }
+    fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean { gpuRenderer = LegacyRenderer(); return true }
+    fun fallbackToCpu(handle: Long) = false
+    fun presentGpuInstanced(handle: Long, renderer: LegacyRenderer, synchronous: Boolean): Boolean {
+        check(synchronous)
+        if (swap) posts++
+        return swap
+    }
     // INSERT_LEGACY
 }
 fun main() {
@@ -173,22 +189,28 @@ fun main() {
     val holder = LegacyHolder()
     legacy.gpuRenderer = LegacyRenderer()
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 0 && legacy.redrawPending)
+    check(legacy.posts == 0 && legacy.redrawPending && !legacy.running && legacy.error != null)
+    legacy.running = true
     legacy.gpuRenderer = null
     legacy.gpu = true
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 0 && legacy.redrawPending)
+    check(legacy.posts == 1) // A legacy GPU redraw waits for successful presentation.
+    legacy.swap = false
+    legacy.surfaceRedrawNeeded(holder)
+    check(legacy.posts == 1 && !legacy.running && legacy.error != null)
+    legacy.running = true
     legacy.gpu = false
+    legacy.gpuRenderer = null
     holder.surface.isValid = false
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 0 && legacy.redrawPending)
+    check(legacy.posts == 1 && legacy.redrawPending)
     holder.surface.isValid = true
     legacy.copy = false
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 0 && legacy.redrawPending)
+    check(legacy.posts == 1 && legacy.redrawPending)
     legacy.copy = true
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 1 && !legacy.redrawPending)
+    check(legacy.posts == 2 && !legacy.redrawPending)
 
     val q = BurinRedrawCompletions()
     check(q.snapshot() == null) // Idle frames allocate no completion ticket.
@@ -213,6 +235,45 @@ fun main() {
     check(delivered == listOf(1, 2, 3, 4, 5))
     q.presented(q.snapshot())
     check(delivered.last() == 6)
+
+    // Session replacement invalidates old swaps without completing surface waiters.
+    q.request(Runnable { delivered.add(7) })
+    val oldSession = q.snapshot()
+    q.invalidate()
+    q.presented(oldSession)
+    check(delivered.last() == 6)
+    q.presented(q.snapshot())
+    check(delivered.last() == 7)
+
+    val delayedSurface = Surface()
+    val delayed = BurinGpuPresenter(delayedSurface, "vs", "fs")
+    try {
+        check(delayed.awaitIdle(1000))
+        val release = Thread {
+            check(delayedSurface.entered.await(1, TimeUnit.SECONDS))
+            Thread.sleep(40)
+            delayedSurface.release.countDown()
+        }
+        release.start()
+        val started = System.nanoTime()
+        check(delayed.submitAndWait(1,1,1f,1f,ByteBuffer.allocateDirect(128),1,null,IntArray(3),1000))
+        check(System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(30))
+        release.join()
+    } finally {
+        delayedSurface.release.countDown()
+        delayed.release()
+    }
+    val stalledSurface = Surface()
+    val stalled = BurinGpuPresenter(stalledSurface, "vs", "fs")
+    try {
+        check(stalled.awaitIdle(1000))
+        check(!stalled.submitAndWait(1,1,1f,1f,ByteBuffer.allocateDirect(128),1,null,IntArray(3),20))
+        check(!stalled.awaitIdle(20))
+        check(!stalled.retireWithin(20)) // CPU must not acquire the same surface yet.
+    } finally {
+        stalledSurface.release.countDown()
+        stalled.release()
+    }
 
     val surface = Surface()
     val p = BurinGpuPresenter(surface, "vs", "fs")

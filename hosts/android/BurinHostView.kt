@@ -74,14 +74,30 @@ class BurinHostView(context: Context) : SurfaceView(context),
         requestRedraw()
     }
 
-    // Legacy platforms have no asynchronous completion contract. Post a CPU
-    // frame immediately when available; keep a GPU redraw pending for its
-    // worker rather than blocking this UI callback behind a stalled swap.
+    // The legacy callback acknowledges drawing on return. EGL remains owned
+    // by its worker while this path waits for a successful post. A stalled
+    // driver is a recoverable presentation failure, never an unbounded wait.
     override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
         requestRedraw()
         val handle = nativeHandle
-        if (!running || handle == 0L || !holder.surface.isValid ||
-            nativeIsGpuMode(handle) == 1 || gpuRenderer?.retire() == false) return
+        if (!running || handle == 0L || !holder.surface.isValid) return
+        if (nativeIsGpuMode(handle) == 1) {
+            if (gpuRenderer == null && !initGpuRenderer(handle, holder.surface) && !fallbackToCpu(handle)) return
+            val renderer = gpuRenderer
+            if (nativeIsGpuMode(handle) == 1 && renderer != null) {
+                if (!renderer.awaitIdle(100)) {
+                    failPresentation("Timed out waiting for legacy EGL ownership")
+                } else if (nativeStepFrame(handle, 0L) < 0 ||
+                    !presentGpuInstanced(handle, renderer, synchronous = true)) {
+                    failPresentation("Timed out or failed to post legacy GPU redraw")
+                }
+                return
+            }
+        }
+        if (gpuRenderer?.retireWithin(100) == false) {
+            failPresentation("EGL retirement delayed legacy CPU redraw")
+            return
+        }
         gpuRenderer = null
         val completion = redrawCompletions.snapshot()
         if (nativeStepFrame(handle, 0L) >= 0 && presentCurrentFramebuffer(handle)) {
@@ -206,7 +222,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
      */
     fun attachNativeSession(sessionHandle: Long, takeOwnership: Boolean = false) {
         val prev = nativeHandle
-        if (prev != sessionHandle) redrawCompletions.cancel()
+        if (prev != sessionHandle) {
+            // The surface still exists. Its redraw waiters belong to the next
+            // session frame, while an old in-flight swap must not finish them.
+            if (sessionHandle != 0L && surfaceAttached) redrawCompletions.invalidate()
+            else redrawCompletions.cancel()
+        }
         if (prev != 0L && prev != sessionHandle) {
             if (ownsNativeSession) {
                 nativeDestroy(prev)
@@ -481,7 +502,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return true
     }
 
-    private fun presentGpuInstanced(handle: Long, renderer: BurinGpuPresenter): Boolean {
+    private fun presentGpuInstanced(handle: Long, renderer: BurinGpuPresenter, synchronous: Boolean = false): Boolean {
         // A busy worker owns both direct buffers. Skip the snapshot, not input
         // or accessibility. The next available tick copies current state.
         when (renderer.state) {
@@ -513,6 +534,15 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 post { redrawCompletions.presented(completion) }
                 Unit
             }
+        }
+        if (synchronous) {
+            val ok = renderer.submitAndWait(surfacePxWidth, surfacePxHeight, fbWidth.toFloat(), fbHeight.toFloat(),
+                instanceBuffer, drawCount, if (atlasChanged == 1) atlasBuffer else null, atlasMeta, 100)
+            if (ok) {
+                redrawPending = false
+                redrawCompletions.presented(completion)
+            }
+            return ok
         }
         renderer.submit(
             surfacePxWidth,
@@ -1203,6 +1233,56 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
         }
     }
 
+    fun awaitIdle(timeoutMs: Long): Boolean {
+        if (retiring) return false
+        return try {
+            worker.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
+            state == BurinGles3Renderer.Admission.READY && !retiring
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } catch (_: java.util.concurrent.TimeoutException) {
+            false
+        } catch (_: java.util.concurrent.ExecutionException) {
+            false
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            false
+        }
+    }
+
+    fun submitAndWait(pxW: Int, pxH: Int, logicalW: Float, logicalH: Float,
+                      instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray,
+                      timeoutMs: Long): Boolean {
+        if (retiring || state != BurinGles3Renderer.Admission.READY) return false
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        return try {
+            do {
+                val posted = java.util.concurrent.CountDownLatch(1)
+                submit(pxW, pxH, logicalW, logicalH, instances, count, atlas, meta) { posted.countDown() }
+                do {
+                    if (posted.await(1, TimeUnit.MILLISECONDS)) return true
+                    if (state == BurinGles3Renderer.Admission.FAILED) return false
+                } while (state == BurinGles3Renderer.Admission.BUSY && System.nanoTime() < deadline)
+                // A busy GL fence returns the buffer lease without swapping.
+                // Retry only while this synchronous callback still owns its budget.
+            } while (state == BurinGles3Renderer.Admission.READY && retry && System.nanoTime() < deadline)
+            false
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    fun retireWithin(timeoutMs: Long): Boolean {
+        retire()
+        return try {
+            worker.awaitTermination(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
     // Mode switches poll retirement from doFrame, even when swap is blocked.
     fun retire(): Boolean {
         if (!retiring) {
@@ -1543,8 +1623,12 @@ internal class BurinRedrawCompletions {
         for ((_, callback) in completed) callback.run()
     }
 
-    fun cancel() {
+    fun invalidate() {
         surface++
+    }
+
+    fun cancel() {
+        invalidate()
         val canceled = pending.toList()
         pending.clear()
         for ((_, callback) in canceled) callback.run()
