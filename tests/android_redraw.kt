@@ -32,6 +32,85 @@ private fun ready(p: BurinGpuPresenter) {
 private class LegacyHolder { val surface = LegacySurface() }
 private class LegacySurface { var isValid = true }
 private class LegacyRenderer { var retired = false; fun retire() = retired }
+private class Metrics { val density = 1f }
+private class Resources { val displayMetrics = Metrics() }
+private object Choreographer {
+    var callbacks = 0
+    fun getInstance() = this
+    fun postFrameCallback(callback: Any) { callbacks++ }
+    fun removeFrameCallback(callback: Any) {}
+}
+private class Rect(val left: Int, val top: Int, val right: Int, val bottom: Int)
+private object Shader { enum class TileMode { CLAMP } }
+private class BitmapShader(b: Bitmap, x: Shader.TileMode, y: Shader.TileMode)
+private class Paint { var shader: BitmapShader? = null }
+private class Bitmap(val width: Int, val height: Int) {
+    enum class Config { ARGB_8888 }
+    fun recycle() {}
+    fun setPixels(pixels: IntArray, offset: Int, stride: Int, x: Int, y: Int, w: Int, h: Int) {}
+    companion object { fun createBitmap(w: Int, h: Int, config: Config) = Bitmap(w, h) }
+}
+private class Canvas(val width: Int = 96, val height: Int = 64) {
+    var clamped = false
+    var fitted = false
+    fun drawPaint(paint: Paint) { clamped = true }
+    fun drawBitmap(bitmap: Bitmap, src: Rect?, dst: Rect, paint: Paint?) { fitted = true }
+}
+private class PostHolder {
+    var failLock = false
+    var failPost = false
+    var canvas = Canvas()
+    fun lockCanvas(): Canvas? { if (failLock) throw IllegalArgumentException("lost"); return canvas }
+    fun unlockCanvasAndPost(canvas: Canvas) { if (failPost) throw IllegalArgumentException("lost") }
+}
+private class PostProbe {
+    val holder = PostHolder()
+    val resources = Resources()
+    var presentPixels = IntArray(0)
+    val presentDims = IntArray(2)
+    var presentBitmap: Bitmap? = null
+    val pixelPaint = Paint()
+    var w = 96
+    var h = 64
+    fun nativeCopyFramebufferArgb(handle: Long, pixels: IntArray, dims: IntArray): Int {
+        dims[0] = w; dims[1] = h
+        return if (pixels.size < w*h) -2 else w*h
+    }
+    // INSERT_POST
+}
+private class ResizeProbe {
+    val holder = LegacyHolder()
+    var lifecycleActive = true
+    var surfaceAttached = true
+    val LIFECYCLE_BACKGROUND = 2
+    val LIFECYCLE_TERMINATED = 3
+    val LIFECYCLE_FOREGROUND = 1
+    fun nativeOnLifecycle(handle: Long, state: Int) {}
+
+    var redrawPending = false
+    var nativeHandle = 1L
+    val resources = Resources()
+    var surfacePxWidth = 96
+    var surfacePxHeight = 64
+    var fbWidth = 96
+    var fbHeight = 64
+    var presentationError: String? = null
+    var running = true
+    var lastFrameNs = 0L
+    var accepted = true
+    var redrawn = false
+    var gpuRenderer: LegacyRenderer? = null
+    val redrawCompletions = BurinRedrawCompletions()
+    fun requestRedraw() { redrawn = true }
+    fun nativeResize(handle: Long, w: Int, h: Int, scale: Float, orientation: Int) = if (accepted) 0 else -1
+    fun nativeSetGpuMode(handle: Long, gpu: Boolean) = if (accepted) 0 else -1
+    fun failPresentation(message: String) {
+        presentationError = message
+        running = false
+        redrawCompletions.cancel()
+    }
+    // INSERT_RESIZE
+}
 private class LegacyProbe {
     var running = true
     var nativeHandle = 1L
@@ -48,6 +127,48 @@ private class LegacyProbe {
     // INSERT_LEGACY
 }
 fun main() {
+    val post = PostProbe()
+    post.holder.failLock = true
+    check(!post.presentCurrentFramebuffer(1))
+    post.holder.failLock = false
+    post.holder.failPost = true
+    check(!post.presentCurrentFramebuffer(1))
+    post.holder.failPost = false
+    check(post.presentCurrentFramebuffer(1) && post.holder.canvas.clamped)
+    post.w = 48; post.h = 32
+    check(post.presentCurrentFramebuffer(1) && post.holder.canvas.fitted)
+
+    val resize = ResizeProbe()
+    val resizeHolder = LegacyHolder()
+    var canceled = 0
+    resize.redrawCompletions.request(Runnable { canceled++ })
+    resize.accepted = false
+    resize.surfaceChanged(resizeHolder, 0, 100000, 100000)
+    check(!resize.running && canceled == 1 && resize.surfacePxWidth == 96 && resize.fbWidth == 96)
+    resize.onLifecycle(resize.LIFECYCLE_FOREGROUND)
+    check(!resize.running) // A resize failure survives a foreground transition.
+    resize.onLifecycle(resize.LIFECYCLE_BACKGROUND)
+    resize.accepted = true
+    resize.surfaceChanged(resizeHolder, 0, 48, 32)
+    check(!resize.running && resize.presentationError == null) // Resizing cannot unpause.
+    resize.onLifecycle(resize.LIFECYCLE_FOREGROUND)
+    check(resize.running && resize.presentationError == null && resize.fbWidth == 48 && resize.redrawn)
+    resize.surfaceAttached = false
+    resize.running = false
+    resize.surfaceChanged(resizeHolder, 0, 24, 16)
+    resize.onLifecycle(resize.LIFECYCLE_FOREGROUND)
+    check(!resize.running && resize.fbWidth == 48) // Failed attach needs a new surface.
+    resize.surfaceAttached = true
+    resize.accepted = false
+    check(!resize.fallbackToCpu(1) && !resize.running)
+    resize.accepted = true
+    check(resize.fallbackToCpu(1))
+
+    check(burinClampFrame(1079, 1900, 1080, 1900, 1.625f))
+    check(burinClampFrame(100, 100, 102, 101, 2.625f))
+    check(!burinClampFrame(48, 32, 96, 64, 1f))
+    check(!burinClampFrame(96, 64, 48, 32, 1f))
+
     val legacy = LegacyProbe()
     val holder = LegacyHolder()
     legacy.gpuRenderer = LegacyRenderer()
@@ -95,11 +216,12 @@ fun main() {
 
     val surface = Surface()
     val p = BurinGpuPresenter(surface, "vs", "fs")
-    ready(p)
     val calls = AtomicInteger()
     fun submit() = p.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3)) {
         calls.incrementAndGet()
     }
+    try {
+    ready(p)
     surface.skip = true
     submit(); ready(p)
     check(calls.get() == 0 && p.needsAttention)
@@ -113,17 +235,24 @@ fun main() {
     surface.release.countDown()
     p.release()
     check(calls.get() == 1)
+    } finally {
+        surface.release.countDown()
+        p.release()
+    }
 
     val failed = Surface()
     failed.fail = true
     failed.release.countDown()
     val bad = BurinGpuPresenter(failed, "vs", "fs")
+    try {
     ready(bad)
     bad.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3)) {
         calls.incrementAndGet()
     }
     ready(bad)
     check(bad.state == BurinGles3Renderer.Admission.FAILED && calls.get() == 1)
-    bad.release()
+    } finally {
+        bad.release()
+    }
     println("PASS redraw tickets, reentry, cancellation, stale surfaces, blocked swap, fence retry, failed swap, nonblocking retirement")
 }

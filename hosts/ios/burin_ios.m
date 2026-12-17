@@ -1468,7 +1468,12 @@ int burin_ios_a11y_focus(
 ) {
     if (!s || !s->initialized || !s->action_surface) return -1;
     if (burin_action_surface_generation(s->action_surface) != expected_generation) return 0;
-    if (burin_action_surface_focus_by_id(s->action_surface, action_id) != 1) return 0;
+    int focused = burin_action_surface_focus_by_id(s->action_surface, action_id);
+    if (action_id == 0U) {
+        burin_ios_session_request_frame(s);
+        return 0;
+    }
+    if (focused != 1) return 0;
     burin_ios_session_request_frame(s);
     return 1;
 }
@@ -2488,6 +2493,7 @@ typedef struct {
     if (_session != session) return;
     burin_ios_present_bind(&_presentation);
     session->view = nil;
+    if (session->paused_for_idle) self.paused = NO;
     session->paused_for_idle = 0U;
     _session = NULL;
     _ownsSession = NO;

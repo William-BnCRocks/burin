@@ -51,7 +51,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var ownsNativeSession: Boolean = true
     private var lastFrameNs: Long = 0L
     private var running: Boolean = false
+    private var lifecycleActive = true
+    private var surfaceAttached = false
     private var redrawPending = true
+    /** Last terminal presentation failure. Creating a new surface permits a retry. */
+    var presentationError: String? = null
+        private set
 
     /** Re-present retained content on the next active tick (view thread). */
     fun requestRedraw() {
@@ -227,22 +232,29 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     private fun ensureNativeSession(logicalW: Int, logicalH: Int, dpr: Float): Long {
         if (nativeHandle == 0L) {
-            nativeHandle = nativeCreate(logicalW, logicalH, dpr)
+            nativeHandle = nativeCreateWithMode(logicalW, logicalH, dpr, preferGpuInstanced)
             ownsNativeSession = true
         }
         return nativeHandle
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        presentationError = null
+        surfaceAttached = false
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         val logicalW = (width / dpr).toInt().coerceAtLeast(1)
         val logicalH = (height / dpr).toInt().coerceAtLeast(1)
         val handle = ensureNativeSession(logicalW, logicalH, dpr)
-        if (handle == 0L) return
-
-        if (nativeSurfaceAttach(handle, logicalW, logicalH, dpr) < 0) {
+        if (handle == 0L) {
+            failPresentation("Native surface session creation failed")
             return
         }
+
+        if (nativeSurfaceAttach(handle, logicalW, logicalH, dpr) < 0) {
+            failPresentation("Native surface attachment was rejected")
+            return
+        }
+        surfaceAttached = true
         fbWidth = logicalW
         fbHeight = logicalH
         surfacePxWidth = width.coerceAtLeast(1)
@@ -257,7 +269,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val wantGpu = preferGpuInstanced || nativeIsGpuMode(handle) == 1
         if (wantGpu) {
             if (!initGpuRenderer(handle, holder.surface)) {
-                nativeSetGpuMode(handle, false)
+                if (!fallbackToCpu(handle)) return
             }
         }
 
@@ -273,28 +285,38 @@ class BurinHostView(context: Context) : SurfaceView(context),
             )
         }
         requestRedraw()
-        running = true
+        running = lifecycleActive
         lastFrameNs = System.nanoTime()
-        Choreographer.getInstance().postFrameCallback(this)
+        if (running) Choreographer.getInstance().postFrameCallback(this)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val handle = nativeHandle
-        if (handle == 0L) return
+        if (handle == 0L || !surfaceAttached) return
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         val logicalW = (width / dpr).toInt().coerceAtLeast(1)
         val logicalH = (height / dpr).toInt().coerceAtLeast(1)
         val orientation = if (width > height) 1 else 0
+        if (nativeResize(handle, logicalW, logicalH, dpr, orientation) != 0) {
+            failPresentation("Native surface resize was rejected")
+            return
+        }
         surfacePxWidth = width.coerceAtLeast(1)
         surfacePxHeight = height.coerceAtLeast(1)
+        fbWidth = logicalW
+        fbHeight = logicalH
+        val retry = presentationError != null
+        presentationError = null
         requestRedraw()
-        if (nativeResize(handle, logicalW, logicalH, dpr, orientation) == 0) {
-            fbWidth = logicalW
-            fbHeight = logicalH
+        if (retry && lifecycleActive && surfaceAttached && holder.surface.isValid) {
+            running = true
+            lastFrameNs = System.nanoTime()
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceAttached = false
         running = false
         redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
@@ -315,6 +337,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     fun destroy() {
+        surfaceAttached = false
         running = false
         redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
@@ -337,6 +360,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     fun onLifecycle(lifecycleState: Int) {
+        if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) lifecycleActive = false
+        else if (lifecycleState == LIFECYCLE_FOREGROUND) lifecycleActive = true
         if (lifecycleState == LIFECYCLE_FOREGROUND) requestRedraw()
         val handle = nativeHandle
         if (handle != 0L) {
@@ -346,7 +371,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
             running = false
             redrawCompletions.cancel()
             Choreographer.getInstance().removeFrameCallback(this)
-        } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && holder.surface?.isValid == true && handle != 0L) {
+        } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && surfaceAttached &&
+            presentationError == null && holder.surface?.isValid == true && handle != 0L) {
             running = true
             lastFrameNs = System.nanoTime()
             Choreographer.getInstance().postFrameCallback(this)
@@ -368,7 +394,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     override fun doFrame(frameTimeNanos: Long) {
         val handle = nativeHandle
-        if (!running || handle == 0L) return
+        if (!running || !lifecycleActive || !surfaceAttached || presentationError != null || handle == 0L) return
         val dtNs = (frameTimeNanos - lastFrameNs).coerceIn(0L, 100_000_000L)
         lastFrameNs = frameTimeNanos
         // Keep polling live embedders, springs and accessibility. Only output
@@ -390,15 +416,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
             val nativeGpu = nativeIsGpuMode(handle) == 1
             if (nativeGpu && gpuRenderer?.retiring != true) {
                 if (gpuRenderer == null && !initGpuRenderer(handle, surface)) {
-                    nativeSetGpuMode(handle, false)
+                    if (!fallbackToCpu(handle)) return
                 }
                 val renderer = gpuRenderer
                 if (renderer != null && nativeIsGpuMode(handle) == 1 &&
                     (redrawPending || renderer.needsAttention)) {
                     if (!presentGpuInstanced(handle, renderer)) {
                         redrawPending = true
-                        nativeSetGpuMode(handle, false)
-                        renderer.retire()
+                        if (!fallbackToCpu(handle)) return
                     }
                 }
             } else if (gpuRenderer?.retire() != false) {
@@ -412,7 +437,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 }
             }
         }
-        Choreographer.getInstance().postFrameCallback(this)
+        if (running) Choreographer.getInstance().postFrameCallback(this)
     }
 
     fun replayCommandLog(wireBytes: ByteArray, outSummary: LongArray? = null): Int {
@@ -425,6 +450,26 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val handle = nativeHandle
         if (handle == 0L || ttfBytes.isEmpty()) return -1
         return nativeLoadTtf(handle, weight, ttfBytes)
+    }
+
+    private fun fallbackToCpu(handle: Long): Boolean {
+        gpuRenderer?.retire()
+        if (nativeSetGpuMode(handle, false) == 0) {
+            redrawPending = true
+            return true
+        }
+        // A GPU-sized viewport may exceed the CPU allocation budget. Stop
+        // recreating EGL every tick and release framework redraw waiters.
+        failPresentation("GPU presentation failed and CPU fallback was rejected")
+        return false
+    }
+
+    private fun failPresentation(message: String) {
+        presentationError = message
+        running = false
+        Choreographer.getInstance().removeFrameCallback(this)
+        redrawCompletions.cancel()
+        android.util.Log.e("Burin", message)
     }
 
     private fun initGpuRenderer(handle: Long, surface: Surface): Boolean {
@@ -505,16 +550,27 @@ class BurinHostView(context: Context) : SurfaceView(context),
             pixelPaint.shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         }
         bmp.setPixels(presentPixels, 0, fw, 0, 0, fw, fh)
-        val canvas = holder.lockCanvas() ?: return false
+        val canvas = try { holder.lockCanvas() } catch (_: IllegalArgumentException) { null } ?: return false
+        var posted = false
         try {
             // The logical viewport is integer dp. At fractional density the
             // surface can have an extra edge pixel. Extend the last texel
             // instead of resampling every interior pixel to span that edge.
-            canvas.drawPaint(pixelPaint)
+            if (burinClampFrame(fw, fh, canvas.width, canvas.height, resources.displayMetrics.density)) {
+                canvas.drawPaint(pixelPaint)
+            } else {
+                // A replay may intentionally render a different viewport.
+                canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
+            }
+            posted = true
         } finally {
-            holder.unlockCanvasAndPost(canvas)
+            try {
+                holder.unlockCanvasAndPost(canvas)
+            } catch (_: IllegalArgumentException) {
+                posted = false
+            }
         }
-        return true
+        return posted
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -908,6 +964,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return provider
     }
 
+    external fun nativeCreateWithMode(width: Int, height: Int, scaleFactor: Float, gpuInstanced: Boolean): Long
     external fun nativeCreate(width: Int, height: Int, scaleFactor: Float): Long
     external fun nativeDestroy(handle: Long)
     external fun nativeSurfaceAttach(handle: Long, width: Int, height: Int, scaleFactor: Float): Int
@@ -1492,4 +1549,12 @@ internal class BurinRedrawCompletions {
         pending.clear()
         for ((_, callback) in canceled) callback.run()
     }
+}
+
+
+// Density rounding can leave up to one logical pixel at an edge. Larger
+// differences represent a distinct viewport and require fitting the bitmap.
+internal fun burinClampFrame(w: Int, h: Int, canvasW: Int, canvasH: Int, density: Float): Boolean {
+    val edge = kotlin.math.ceil(density.coerceIn(1f, 4f)).toInt()
+    return kotlin.math.abs(w - canvasW) <= edge && kotlin.math.abs(h - canvasH) <= edge
 }

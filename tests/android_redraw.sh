@@ -5,13 +5,25 @@ compiler=${KOTLIN_COMPILE:-kotlinc}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 {
-    sed '/^fun main()/,$d' tests/android_redraw.kt | sed '/    \/\/ INSERT_LEGACY/,$d'
+    sed '/    \/\/ INSERT_POST/,$d' tests/android_redraw.kt
+    sed -n '/    private fun presentCurrentFramebuffer(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
+    echo '}'
+    sed -n '/^private class ResizeProbe/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_RESIZE/,$d'
+    sed -n '/    override fun surfaceChanged(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
+    sed -n '/    fun onLifecycle(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/    private fun fallbackToCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
+    echo '}'
+    sed -n '/^private class LegacyProbe/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_LEGACY/,$d'
     sed -n '/    override fun surfaceRedrawNeeded(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
     echo '}'
     sed -n '/^private class BurinGpuPresenter(/,/^}$/p' hosts/android/BurinHostView.kt |
         sed 's/android.util.Log.w("Burin", "EGL presentation failed", e)/println(e.message)/'
     sed -n '/^internal class BurinRedrawCompletions {/,/^}$/p' hosts/android/BurinHostView.kt
+    sed -n '/^internal fun burinClampFrame(/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^fun main()/,$p' tests/android_redraw.kt
 } > "$tmp/Redraw.kt"
 "$compiler" "$tmp/Redraw.kt" -d "$tmp/tests.jar"

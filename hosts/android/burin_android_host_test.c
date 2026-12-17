@@ -25,6 +25,8 @@ typedef struct {
     int                  switch_to_gpu_in_frame;
     int                  switch_to_cpu_in_frame;
     int                  switch_to_cpu_result;
+    int                  safe_calls, keyboard_calls;
+    float                safe_top, keyboard_bottom;
     int                  calls;
 } AndroidGpuCtx;
 
@@ -60,6 +62,19 @@ static void android_gpu_on_frame(
     *out_instance_count = 2U;
 }
 
+
+static void android_transition_safe(void *ud, const BurinSafeAreaInsets *insets, uint8_t orientation, float scale) {
+    (void)orientation; (void)scale;
+    AndroidGpuCtx *ctx = ud;
+    ctx->safe_calls++;
+    ctx->safe_top = insets->top;
+}
+static void android_transition_keyboard(void *ud, float bottom, uint8_t visible) {
+    (void)visible;
+    AndroidGpuCtx *ctx = ud;
+    ctx->keyboard_calls++;
+    ctx->keyboard_bottom = bottom;
+}
 
 static int32_t android_test_measure_text_cb(
     void          *user_data,
@@ -237,6 +252,13 @@ static int check_physical_framebuffer(void) {
     BurinMobileConfig cfg = {.width = 2048, .height = 513, .scale_factor = 4, .user_data = &ctx};
     BurinMobileCallbacks callbacks = {.on_frame = android_gpu_on_frame};
     BURIN_CHECK(burin_android_session_create(&cfg, &callbacks) == NULL);
+    cfg.width = 3840; cfg.height = 2160; cfg.scale_factor = 2;
+    BURIN_CHECK(burin_android_session_create(&cfg, &callbacks) == NULL);
+    cfg.render_mode = BURIN_MOBILE_RENDER_GPU_INSTANCED;
+    BurinAndroidSession *large_gpu = burin_android_session_create(&cfg, &callbacks);
+    BURIN_CHECK(large_gpu && large_gpu->gpu_instanced && large_gpu->rgba == NULL);
+    burin_android_session_destroy(large_gpu);
+    cfg.render_mode = BURIN_MOBILE_RENDER_CPU_FB;
     cfg.width = 40; cfg.height = 20; cfg.scale_factor = 1;
     BurinAndroidSession *s = burin_android_session_create(&cfg, &callbacks);
     BURIN_CHECK(s);
@@ -310,6 +332,8 @@ static int check_physical_framebuffer(void) {
             }
         }
         BURIN_CHECK(changed == 1);
+        uint32_t checksum = burin_android_crc32c_frame(wire);
+        memcpy(wire + 12, &checksum, sizeof checksum);
         BURIN_CHECK(burin_mobile_trace_decode_frame(wire, &decoded) == -2);
         uint64_t prior_hash = burin_mobile_state_hash(s->mobile);
         BURIN_CHECK(burin_android_session_replay_command_log(s, wire, 128, NULL, NULL, NULL) == -2);
@@ -329,9 +353,13 @@ static int check_physical_framebuffer(void) {
     /* GPU preflight cannot reserve for a CPU mode selected by a tick callback.
      * Resize and safe-area failures must still terminate replay at execution. */
     ctx.session = s;
+    s->cb.on_safe_area_changed = android_transition_safe;
+    s->cb.on_keyboard_inset = android_transition_keyboard;
     for (int kind = 0; kind < 3; ++kind) {
         BURIN_CHECK(burin_android_session_set_gpu_mode(s, 1) == 0);
         BURIN_CHECK(burin_android_session_resize(s, 2048, 513, 1, 1) == 0);
+        burin_android_session_set_window_insets(s, 5, 0, 0, 0, 10, 1);
+        ctx.safe_calls = ctx.keyboard_calls = 0;
         ctx.switch_to_cpu_in_frame = 1;
         ctx.switch_to_cpu_result = -99;
         BURIN_CHECK(burin_mobile_trace_encode_tick(1, 16666667, wire) == 0);
@@ -345,6 +373,8 @@ static int check_physical_framebuffer(void) {
         uint32_t ticks = 99;
         int rc = burin_android_session_replay_command_log(s, wire, sizeof wire, &commands, &ticks, NULL);
         BURIN_CHECK(ctx.switch_to_cpu_result == 0 && s->gpu_instanced == 0);
+        BURIN_CHECK(ctx.safe_calls == 1 && ctx.safe_top == 0);
+        BURIN_CHECK(ctx.keyboard_calls == 1 && ctx.keyboard_bottom == 0);
         if (kind < 2) {
             BURIN_CHECK(rc == -2 && commands == 99 && ticks == 99);
             BURIN_CHECK(s->rt.width == 2048 && s->rt.height == 513 && s->rt.scale_factor == 1);
@@ -355,7 +385,83 @@ static int check_physical_framebuffer(void) {
             BURIN_CHECK(burin_android_session_framebuffer_rgba(s, &bytes) && bytes == 40U * 20U * 4U);
         }
     }
+    /* A CPU session may enter GPU mode inside an earlier callback. */
+    for (int kind = 0; kind < 3; ++kind) {
+        BURIN_CHECK(burin_android_session_resize(s, 2048, 513, 1, 1) == 0);
+        BURIN_CHECK(burin_android_session_set_gpu_mode(s, 0) == 0);
+        ctx.switch_to_gpu_in_frame = kind != 2;
+        BURIN_CHECK(burin_mobile_trace_encode_tick(1, 16666667, wire) == 0);
+        if (kind == 1) {
+            BURIN_CHECK(burin_mobile_trace_encode_safe_area(2, &safe, 1, 4, wire + 128) == 0);
+        } else {
+            BURIN_CHECK(burin_mobile_trace_encode_resize(2, 2048, 513, 4, 1, wire + 128) == 0);
+        }
+        int rc = burin_android_session_replay_command_log(s, wire, sizeof wire, &commands, NULL, NULL);
+        if (kind != 2) BURIN_CHECK(rc == 0 && s->gpu_instanced && !s->rgba && s->rt.scale_factor == 4);
+        else BURIN_CHECK(rc == -2 && !s->gpu_instanced && s->rt.scale_factor == 1);
+    }
+    ctx.switch_to_gpu_in_frame = 0;
     burin_android_session_destroy(s);
+    return 0;
+}
+
+typedef struct {
+    BurinAndroidSession *session;
+    unsigned calls;
+    int physical;
+} AndroidRawCtx;
+static void android_raw_frame(void *ud, uint32_t sid, uint32_t w, uint32_t h, float scale,
+                              uint64_t dt, uint8_t *pixels, const BurinInstance **instances, uint32_t *count) {
+    (void)sid; (void)scale; (void)dt;
+    AndroidRawCtx *ctx = ud;
+    uint32_t pw = w, ph = h;
+    if (ctx->physical && burin_android_session_framebuffer_dimensions(ctx->session, &pw, &ph)) abort();
+    if (w != 4 || h != 3 || !pixels) abort();
+    // Verify the full logical/physical input was cleared on every frame.
+    for (uint32_t i = 0; i < pw * ph; ++i)
+        if (pixels[4*i] != 17 || pixels[4*i+1] != 19 || pixels[4*i+2] != 23 || pixels[4*i+3] != 255) abort();
+    pixels[(pw * ph - 1) * 4] = 202;
+    pixels[(pw + 1) * 4] = 200; // A second-row pixel reveals incorrect row stride.
+    if (ctx->calls == 0) pixels[0] = 201;
+    ctx->calls++;
+    *instances = NULL;
+    *count = 0;
+}
+static int check_raw_callback_stride(void) {
+    const float scales[] = {0.5f, 1, 1.625f, 3};
+    for (size_t d = 0; d < sizeof scales / sizeof *scales; ++d) {
+        AndroidRawCtx ctx = {0};
+        BurinMobileConfig cfg = {.width=4, .height=3, .scale_factor=scales[d], .user_data=&ctx};
+        BurinMobileCallbacks cb = {.on_frame=android_raw_frame};
+        ctx.session = burin_android_session_create(&cfg, &cb);
+        BURIN_CHECK(ctx.session);
+        for (int physical = 0; physical < 2; ++physical) {
+            ctx.physical = physical;
+            ctx.calls = 0;
+            BURIN_CHECK(burin_android_session_set_physical_callback_framebuffer(ctx.session, physical) == 0);
+            for (int frame = 0; frame < 2; ++frame) {
+                BURIN_CHECK(burin_android_session_step_frame(ctx.session, 1) == 0);
+                uint32_t pw, ph, bytes;
+                BURIN_CHECK(burin_android_session_framebuffer_dimensions(ctx.session, &pw, &ph) == 0);
+                const uint8_t *out = burin_android_session_framebuffer_rgba(ctx.session, &bytes);
+                uint32_t argb[12 * 9], aw, ah;
+                BURIN_CHECK(burin_android_session_copy_argb8888(ctx.session, argb, pw * ph, &aw, &ah) == (int)(pw * ph));
+                BURIN_CHECK(aw == pw && ah == ph);
+                BURIN_CHECK(burin_android_session_copy_argb8888(ctx.session, argb, pw * ph - 1, NULL, NULL) == -2);
+                BURIN_CHECK(out && bytes == pw * ph * 4);
+                for (uint32_t y = 0; y < ph; ++y) for (uint32_t x = 0; x < pw; ++x) {
+                    uint32_t sx = physical ? x : x * 4 / pw, sy = physical ? y : y * 3 / ph;
+                    uint8_t expected = sy == 1 && sx == 1 ? 200
+                        : sy == (physical ? ph : 3) - 1 && sx == (physical ? pw : 4) - 1 ? 202
+                        : frame == 0 && sx == 0 && sy == 0 ? 201 : 17;
+                    BURIN_CHECK(out[((size_t)y * pw + x) * 4] == expected);
+                }
+            }
+        }
+        size_t physical_bytes = burin_android_cpu_size(ctx.session, NULL, NULL);
+        BURIN_CHECK(ctx.session->rgba_cap == (physical_bytes > 48 ? physical_bytes : 48));
+        burin_android_session_destroy(ctx.session);
+    }
     return 0;
 }
 
@@ -482,6 +588,7 @@ static int check_sparse_redraw(void) {
 int main(void) {
     BURIN_CHECK(check_sparse_redraw() == 0);
     BURIN_CHECK(check_physical_framebuffer() == 0);
+    BURIN_CHECK(check_raw_callback_stride() == 0);
     /* Legacy/unzeroed render_mode defaults safely to CPU FB mode */
     BurinMobileConfig legacy_cfg = {0};
     legacy_cfg.width       = 412;

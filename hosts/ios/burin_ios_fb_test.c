@@ -337,7 +337,38 @@ static int test_present_completion(void) {
     return 0;
 }
 
+static int test_clear_accessibility_focus_wakes_idle(void) {
+    BurinMobileConfig cfg = {.width = 64, .height = 64, .scale_factor = 1};
+    BurinIOSSession *s = burin_ios_session_create(&cfg, NULL);
+    BURIN_CHECK(s);
+    burin_ios_session_set_render_on_demand(s, 1);
+    BurinActionDesc action = {0};
+    action.action_id = 10;
+    action.enabled = 1;
+    action.width = action.height = 20;
+    action.label_utf8 = "Save";
+    BURIN_CHECK(burin_ios_session_publish_actions(s, &action, 1) == 0);
+    uint64_t generation = burin_action_surface_generation(s->action_surface);
+    BURIN_CHECK(burin_ios_a11y_focus(s, 10, generation) == 1);
+    /* Model a settled on-demand view while retaining the published surface. */
+    s->frame_requested = 0;
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_a11y_focus(s, 0, generation + 1) == 0);
+    BURIN_CHECK(burin_action_surface_focused_id(s->action_surface) == 10);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_a11y_focus(s, 999, generation) == 0);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_a11y_focus(s, 0, generation) == 0);
+    BURIN_CHECK(burin_action_surface_focused_id(s->action_surface) == 0);
+    BURIN_CHECK(burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) >= 0);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    burin_ios_session_destroy(s);
+    return 0;
+}
+
 int main(void) {
+    BURIN_CHECK(test_clear_accessibility_focus_wakes_idle() == 0);
     BURIN_CHECK(test_present_completion() == 0);
     BURIN_CHECK(test_on_demand(0) == 0);
     BURIN_CHECK(test_on_demand(1) == 0);

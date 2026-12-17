@@ -10,7 +10,7 @@ extern "C" {
 typedef struct BurinAndroidSession BurinAndroidSession;
 
 /* CPU backing store only. Runtime dimensions, on_frame width/height and input
- * stay logical. The callback's RGBA rows and copy_argb8888 dimensions are
+ * stay logical. Only opted-in callback rows and copy_argb8888 dimensions are
  * physical: round each logical dimension times scale to the nearest pixel. */
 #define BURIN_ANDROID_MAX_PHYSICAL_DIM 8192U
 #define BURIN_ANDROID_MAX_FRAMEBUFFER_BYTES (64U * 1024U * 1024U)
@@ -185,6 +185,14 @@ uint32_t burin_android_a11y_focused_action_id(const BurinAndroidSession *session
  * runs before dispatch. If a callback changes rendering mode, a later resize may
  * exceed the CPU framebuffer budget and fail during dispatch. Earlier callbacks
  * and state changes are not rolled back. */
+/* Raw on_frame writers keep logical row stride by default. The host clears that
+ * buffer before each callback and scales it to the physical display buffer.
+ * Instance output is always rasterized at physical density.
+ * Opt-in physical writers retain logical callback width/height, and obtain
+ * their actual pixel row stride from framebuffer_dimensions. Shared ABI unchanged. */
+int burin_android_session_set_physical_callback_framebuffer(BurinAndroidSession *session, uint8_t enabled);
+int burin_android_session_framebuffer_dimensions(const BurinAndroidSession *session, uint32_t *width, uint32_t *height);
+
 int  burin_android_session_replay_command_log(
     BurinAndroidSession *s,
     const uint8_t       *wire_bytes,
