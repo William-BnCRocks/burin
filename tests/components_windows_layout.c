@@ -1,0 +1,157 @@
+// zig cc -target x86_64-windows-gnu -std=c11 -Iinclude tests/components_windows_layout.c hosts/windows/burin_components.c -lgdi32 -luser32 -o layout.exe
+// Standalone projection fixture. The solver spy checks the host's logical
+// inputs and returns deterministic track sizes. Run on a Windows desktop.
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
+#include "burin_components.h"
+
+typedef void (*Effect)(void *, int, const char *, const char *);
+HWND burin_components_create(HWND, Effect, void *);
+static int changed, horizontal, vertical;
+static BurinElement tree[32];
+static BurinLayout specs[32];
+static unsigned count;
+
+static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned height) {
+    tree[count] = (BurinElement){.role=role, .id=id, .text=text, .value="",
+        .font_size=14, .weight=400, .min_height=height};
+    specs[count] = (BurinLayout){0};
+    return &specs[count++];
+}
+
+const BurinElement *burin_ui_elements(uint32_t *n) {
+    count = 0;
+    add(BURIN_APP, 0, "", 0);
+    add(BURIN_PAGE, 0, "", 0);
+    if (changed) {
+        add(BURIN_COLUMN, 0, "", 0);
+        add(BURIN_END, 0, "", 0);
+    }
+    *add(BURIN_ROW, 0, "", 0) = (BurinLayout){.arranged=1, .viewport=1, .collapse_below=500};
+    tree[count-1].gap = 8;
+    *add(BURIN_COLUMN, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=10,
+        .tracked=1, .fixed=200};
+    *add(BURIN_ROW, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=11, .height=100};
+    add(BURIN_LINK, 1, "Inner", 300);
+    add(BURIN_END, 0, "", 0);
+    add(BURIN_SUBMIT, 2, changed ? "Updated" : "Change", 60);
+    add(BURIN_TEXT, 0, "Overflow", 450);
+    add(BURIN_LINK, 3, "Last", 48);
+    add(BURIN_END, 0, "", 0);
+    *add(BURIN_COLUMN, 0, "", 0) = (BurinLayout){.arranged=1, .tracked=1, .weight=2, .min_size=150};
+    add(BURIN_TITLE, 0, "Natural", 40)->tracked = 1;
+    *add(BURIN_COLUMN, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=12,
+        .tracked=1, .weight=1, .max_size=500};
+    add(BURIN_TEXTAREA, 4, "Edit", 120);
+    add(BURIN_TEXT, 0, "Tail", 600);
+    add(BURIN_END, 0, "", 0);
+    add(BURIN_END, 0, "", 0);
+    add(BURIN_END, 0, "", 0);
+    add(BURIN_END, 0, "", 0);
+    add(BURIN_END, 0, "", 0);
+    *n = count;
+    return tree;
+}
+const BurinLayout *burin_ui_layouts(void) { return specs; }
+int burin_ui_distribute(const BurinLayout *t, float *s, uint32_t n, float room) {
+    assert(n == 2 && t[0].tracked && t[1].tracked);
+    if (t[0].fixed) {
+        assert(t[0].fixed == 200 && t[1].weight == 2 && t[1].min_size == 150);
+        s[0] = 200;
+        if (room >= 0) {
+            horizontal++;
+            s[1] = max(150, room-200);
+        }
+    } else {
+        assert(t[1].weight == 1 && t[1].max_size == 500);
+        assert(s[0] > 39 && s[0] < 41 && s[1] > 710);
+        if (room >= 0) {
+            vertical++;
+            s[1] = min(500, max(0, room-s[0]));
+        }
+    }
+    return 1;
+}
+int burin_ui_password(uint32_t id) { (void)id; return 0; }
+int burin_ui_edit(uint32_t id, const char *s, uint32_t n) { (void)id; (void)s; (void)n; return 1; }
+int burin_ui_activate(uint32_t id) { assert(id == 2); changed++; return 1; }
+const char *burin_ui_path(void) { return ""; }
+const char *burin_ui_body(void) { return ""; }
+static void effect(void *p, int k, const char *s, const char *b) {
+    (void)p; (void)k; (void)s; (void)b;
+    assert(0);
+}
+static RECT bounds(HWND view, HWND h) {
+    RECT r;
+    assert(h && GetWindowRect(h, &r));
+    MapWindowPoints(NULL, view, (POINT *)&r, 2);
+    return r;
+}
+static void wheel(HWND view, HWND recipient, int x, int y) {
+    POINT pt = {x, y};
+    ClientToScreen(view, &pt);
+    SendMessageW(recipient, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), MAKELPARAM(pt.x, pt.y));
+}
+static int dpi;
+#define DP(x) MulDiv((x), dpi, 96)
+int main(void) {
+    HWND parent = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        0, 0, 960, 720, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    assert(parent);
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    dpi = GetDpiForWindow(view);
+    ZeroMemory(specs, sizeof specs); // projection storage is borrowed
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    HWND inner = FindWindowExW(view, NULL, L"BUTTON", L"Inner");
+    HWND change = FindWindowExW(view, NULL, L"BUTTON", L"Change");
+    HWND edit = FindWindowExW(view, NULL, L"EDIT", NULL);
+    RECT client;
+    GetClientRect(view, &client);
+    RECT a = bounds(view, inner), b = bounds(view, change), c = bounds(view, edit);
+    assert(horizontal && vertical && a.right == DP(200) && b.top == DP(100));
+    assert(c.left == DP(200)+DP(8) && c.right == client.right);
+    HRGN region = CreateRectRgn(0,0,0,0);
+    RECT clip;
+    assert(GetWindowRgn(inner, region) == SIMPLEREGION);
+    GetRgnBox(region, &clip);
+    assert(clip.bottom == DP(100) && a.bottom == DP(300));
+    DeleteObject(region);
+    SetFocus(edit);
+    wheel(view, edit, DP(20), DP(20));
+    assert(bounds(view, inner).top == -DP(48) && bounds(view, change).top == b.top);
+    wheel(view, view, DP(300), DP(200));
+    assert(bounds(view, edit).top == c.top-DP(48));
+    SendMessageW(change, BM_CLICK, 0, 0);
+    assert(changed == 1 && FindWindowExW(view, NULL, L"BUTTON", L"Updated") == change);
+    assert(GetFocus() == edit && FindWindowExW(view, NULL, L"EDIT", NULL) == edit);
+    assert(bounds(view, inner).top == -DP(48) && bounds(view, edit).top == c.top-DP(48));
+    // A click on a pane background gives keyboard access without a button.
+    SendMessageW(view, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(DP(300), DP(200)));
+    assert(GetFocus() == view);
+    SendMessageW(view, WM_KEYDOWN, VK_DOWN, 0);
+    assert(bounds(view, edit).top == c.top-DP(48)-DP(16));
+    SendMessageW(view, WM_KEYDOWN, VK_UP, 0);
+    SetFocus(inner);
+    assert(GetFocus() == inner);
+    SendMessageW(inner, WM_KEYDOWN, VK_END, 0);
+    assert(bounds(view, inner).bottom == DP(100));
+    wheel(view, inner, DP(20), DP(20)); // at end, chain to enclosing column
+    assert(bounds(view, change).top == b.top-DP(48));
+    HWND last = FindWindowExW(view, NULL, L"BUTTON", L"Last");
+    SetFocus(last);
+    assert(GetFocus() == last && bounds(view, last).bottom == DP(400));
+    assert(bounds(view, edit).top == c.top-DP(48));
+    MoveWindow(view, 0, 0, DP(450), DP(400), TRUE);
+    assert(bounds(view, edit).left == 0 && bounds(view, edit).top > bounds(view, last).bottom);
+    assert(bounds(view, inner).right > DP(200));
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    assert(bounds(view, last).bottom == DP(400));
+    assert(bounds(view, edit).top == c.top-DP(48));
+    DestroyWindow(parent);
+    puts("Win32 layout, scrolling, clipping and partial projection passed");
+    return 0;
+}

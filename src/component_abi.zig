@@ -6,6 +6,67 @@ const Text = []const u8;
 const Element = extern struct { role: ui.Role, id: u32, text: [*:0]const u8, value: [*:0]const u8, style: ui.Resolved };
 var state: ui.State = .{};
 var items: [2048]Element = undefined;
+// Keep the original BurinElement stride. A group can both occupy a track
+// and independently control the layout of its own children.
+const Layout = extern struct {
+    scroll_id: u32 = 0,
+    arranged: u16 = 0,
+    scroll: u16 = 0,
+    collapse_below: u16 = 0,
+    viewport: u16 = 0,
+    height: u16 = 0,
+    tracked: u16 = 0,
+    fixed: u16 = 0,
+    weight: u16 = 0,
+    min_size: u16 = 0,
+    max_size: u16 = 0,
+
+    fn setTrack(self: *Layout, t: ui.Track) void {
+        self.tracked = 1;
+        self.fixed = t.fixed orelse 0;
+        self.weight = t.weight orelse 0;
+        self.min_size = t.min;
+        self.max_size = t.max orelse 0;
+    }
+
+    fn track(self: Layout) ui.Track {
+        return .{
+            .fixed = if (self.fixed == 0) null else self.fixed,
+            .weight = if (self.weight == 0) null else self.weight,
+            .min = self.min_size,
+            .max = if (self.max_size == 0) null else self.max_size,
+        };
+    }
+};
+var layouts: [items.len]Layout = undefined;
+export fn burin_ui_layouts() [*]const Layout {
+    return &layouts;
+}
+
+export fn burin_ui_distribute(children: ?[*]const Layout, sizes: ?[*]f32, count: u32, available: f32) c_int {
+    if (count == 0) return 1;
+    if (count > items.len or !std.math.isFinite(available)) return 0;
+    const input = (children orelse return 0)[0..count];
+    const output = (sizes orelse return 0)[0..count];
+    var tracks: [items.len]ui.Track = undefined;
+    var remaining = available;
+    var weighted = false;
+    for (input, output, 0..) |child, natural, i| {
+        if (!std.math.isFinite(natural) or natural < 0) return 0;
+        const t = child.track();
+        if ((t.fixed != null and t.weight != null) or (t.max orelse 65535) < t.min) return 0;
+        tracks[i] = t;
+        if (t.weight != null) {
+            weighted = true;
+        } else remaining -= t.clamp(if (t.fixed) |v| @floatFromInt(v) else natural);
+    }
+    const share = if (weighted and remaining > 0) ui.Track.unit(tracks[0..count], remaining, null) else 0;
+    for (tracks[0..count], output) |t, *size| {
+        const basis: f32 = if (t.fixed) |v| @floatFromInt(v) else if (available >= 0 and t.weight != null) share * @as(f32, @floatFromInt(t.weight.?)) else size.*;
+        size.* = t.clamp(basis);
+    }
+    return 1;
+}
 var used: usize = 0;
 var strings: [512 * 1024]u8 = undefined;
 var pos: usize = 0;
@@ -30,6 +91,7 @@ fn emitParts(role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui
     const start = pos;
     errdefer pos = start;
     items[used] = .{ .role = role, .id = id, .text = try copy(parts), .value = try copy(&.{value}), .style = ui.resolve(app, role, style) };
+    layouts[used] = .{};
     used += 1;
 }
 fn end() !void {
@@ -38,14 +100,23 @@ fn end() !void {
 fn link(l: ui.Link, style: ui.Style) !void {
     try emit(.link, l.id, l.label, l.path, ui.linkOverrides(app, l, style));
 }
-fn walk(nodes: []const ui.Node) !void {
-    for (nodes) |initial| {
+fn walk(nodes: []const ui.Node) error{Capacity}!void {
+    try walkTracks(nodes, &.{});
+}
+fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
+    for (nodes, 0..) |initial, index| {
+        const first = used;
         var n = initial;
         var style: ui.Style = .{};
+        var arrangement: ?ui.Layout = null;
         while (n == .styled) {
+            if (arrangement == null) arrangement = n.styled.layout;
             style = n.styled.style.overlay(style);
             n = n.styled.child.*;
         }
+        // Flattened nodes need a single native cell when they occupy a track.
+        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure);
+        if (wrap) try emit(.column, 0, "", "", .{ .gap = 0, .padding = 0 });
         if (n != .link) style = ui.nodeStyle(n).overlay(style);
         switch (n) {
             .styled => unreachable,
@@ -86,11 +157,23 @@ fn walk(nodes: []const ui.Node) !void {
             },
             .column, .card, .row, .list, .list_row => |group| {
                 try emit(ui.nodeRole(n), 0, "", "", style);
-                try walk(group);
+                if (arrangement) |spec| {
+                    layouts[first] = .{
+                        .arranged = 1,
+                        .scroll_id = spec.scroll_id orelse 0,
+                        .scroll = @intFromBool(spec.scroll),
+                        .collapse_below = spec.collapse_below,
+                        .viewport = @intFromBool(spec.height == .viewport),
+                        .height = if (spec.height == .fixed) spec.height.fixed else 0,
+                    };
+                }
+                try walkTracks(group, if (arrangement) |spec| spec.tracks else &.{});
                 try end();
             },
             inline .text, .title, .caption, .heading => |s, tag| try emit(@field(ui.Role, @tagName(tag)), 0, s, "", style),
         }
+        if (wrap) try end();
+        if (used > first and tracks.len != 0) layouts[first].setTrack(tracks[index]);
     }
 }
 fn build() !void {
@@ -217,6 +300,30 @@ export fn burin_ui_reset() void {
     pos = 0;
     path[0] = 0;
     body[0] = 0;
+}
+
+test "layout sidecar retains child tracks alongside nested scrolling metadata" {
+    used = 0;
+    pos = 0;
+    try walk(&.{ui.arrange(.{ .height = .viewport, .collapse_below = 540, .tracks = &.{
+        .{ .fixed = 100 }, .{ .weight = 1, .max = 120 }, .{ .weight = 2 },
+    } }, .{ .row = &.{
+        .{ .text = "label" },
+        ui.arrange(.{ .height = .{ .fixed = 80 }, .scroll = true, .scroll_id = 17 }, .{ .column = &.{} }),
+        .{ .text = "detail" },
+    } })});
+    const meta = burin_ui_layouts();
+    try std.testing.expect(meta[0].viewport == 1 and meta[0].collapse_below == 540);
+    try std.testing.expect(meta[2].height == 80 and meta[2].scroll_id == 17 and meta[2].scroll == 1);
+    try std.testing.expect(meta[2].weight == 1 and meta[3].weight == 0);
+    const cells = [_]Layout{ meta[1], meta[2], meta[4] };
+    var sizes = [_]f32{ 12, 35, 61 };
+    try std.testing.expect(burin_ui_distribute(&cells, &sizes, 3, 700) == 1);
+    for (sizes, [_]f32{ 100, 120, 480 }) |actual, expected|
+        try std.testing.expectApproxEqAbs(expected, actual, 0.0001);
+    sizes = .{ 12, 35, -1 };
+    try std.testing.expect(burin_ui_distribute(&cells, &sizes, 3, 700) == 0);
+    try std.testing.expectEqualSlices(f32, &.{ 12, 35, -1 }, &sizes);
 }
 
 test "Postmark widget stream, styles and browser-compatible form submission" {

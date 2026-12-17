@@ -7,6 +7,7 @@
 #include "burin_components.h"
 #include <jni.h>
 #include <string.h>
+#include <stdlib.h>
 
 // Transport ordinary UTF-8 as bytes, including supplementary characters.
 static jbyteArray bytes(JNIEnv *env, const char *s) {
@@ -18,11 +19,14 @@ static jbyteArray bytes(JNIEnv *env, const char *s) {
 }
 
 // The caller owns the frame, including all early returns and pending exceptions.
-static jboolean append_element(JNIEnv *env, jobject view, jmethodID append, const BurinElement *e) {
+static jboolean append_element(JNIEnv *env, jobject view, jmethodID append, const BurinElement *e,
+                               const BurinLayout *l) {
     const jint style[] = {
         (jint)e->foreground, (jint)e->background, (jint)e->border,
         e->font_size, e->weight, e->padding, e->gap, e->radius,
-        e->border_width, e->min_height, e->align
+        e->border_width, e->min_height, e->align,
+        (jint)l->scroll_id, l->arranged, l->scroll, l->collapse_below, l->viewport,
+        l->height, l->tracked, l->fixed, l->weight, l->min_size, l->max_size
     };
     jbyteArray text = bytes(env, e->text);
     if (!text || (*env)->ExceptionCheck(env)) return JNI_FALSE;
@@ -48,10 +52,12 @@ Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
     uint32_t count = 0;
     const BurinElement *tree = burin_ui_elements(&count);
     if (!tree || !count) return JNI_FALSE;
+    const BurinLayout *layouts = burin_ui_layouts();
+    if (!layouts) return JNI_FALSE;
     for (uint32_t i = 0; i < count; ++i) {
         const BurinElement *e = &tree[i];
         if ((*env)->PushLocalFrame(env, 3) < 0) return JNI_FALSE;
-        jboolean ok = append_element(env, view, append, e);
+        jboolean ok = append_element(env, view, append, e, &layouts[i]);
         (*env)->PopLocalFrame(env, NULL);
         if (!ok || (*env)->ExceptionCheck(env)) return JNI_FALSE;
     }
@@ -88,4 +94,39 @@ JNIEXPORT jbyteArray JNICALL
 Java_com_burin_ui_BurinComponents_payload(JNIEnv *env, jclass cls, jboolean body) {
     (void)cls;
     return bytes(env, body ? burin_ui_body() : burin_ui_path());
+}
+
+// One packed layout per direct child, in projection order. No pointers into
+// the render tree survive until Android measures the mounted views.
+JNIEXPORT jboolean JNICALL
+Java_com_burin_ui_BurinComponents_distribute(JNIEnv *env, jclass cls, jintArray packed,
+                                             jfloatArray sizes, jfloat available) {
+    (void)cls;
+    enum { fields = 11 };
+    jsize count = (*env)->GetArrayLength(env, sizes);
+    if (count <= 0 || count > INT32_MAX / fields ||
+        (*env)->GetArrayLength(env, packed) != count * fields) return JNI_FALSE;
+    BurinLayout *children = calloc((size_t)count, sizeof(*children));
+    if (!children) return JNI_FALSE;
+    jboolean ok = JNI_FALSE;
+    jint *data = (*env)->GetIntArrayElements(env, packed, NULL);
+    if (!data) goto done;
+    for (jsize i = 0; i < count; ++i) {
+        const jint *p = data + i * fields;
+        children[i] = (BurinLayout){
+            .scroll_id = (uint32_t)p[0], .arranged = p[1], .scroll = p[2],
+            .collapse_below = p[3], .viewport = p[4], .height = p[5],
+            .tracked = p[6], .fixed = p[7], .weight = p[8],
+            .min_size = p[9], .max_size = p[10]
+        };
+    }
+    (*env)->ReleaseIntArrayElements(env, packed, data, JNI_ABORT);
+    jfloat *values = (*env)->GetFloatArrayElements(env, sizes, NULL);
+    if (values) {
+        ok = burin_ui_distribute(children, values, (uint32_t)count, available) != 0;
+        (*env)->ReleaseFloatArrayElements(env, sizes, values, ok ? 0 : JNI_ABORT);
+    }
+done:
+    free(children);
+    return ok;
 }

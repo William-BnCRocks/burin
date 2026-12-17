@@ -59,6 +59,12 @@ pub const Input = struct {
     state: *ui.State,
     surface: *a11y.ActionSurface,
     press: ?Press = null,
+    /// Share with ui.draw.drawWithScroll. Redraw after consuming a wheel or drag.
+    scroll_state: ?*ui.draw.ScrollState = null,
+    pointer: ?[2]f32 = null,
+    drag_contact: ?u32 = null,
+    drag_page: usize = 0,
+    drag_last_y: ?f32 = null,
 
     touch_x: f32 = 0,
     touch_y: f32 = 0,
@@ -151,10 +157,27 @@ pub const Input = struct {
 
     pub fn desktop(self: *Input, event: shell.DesktopEvent) !ui.Effect {
         switch (event) {
+            .pointer_move => |p| self.pointer = .{ p.x, p.y },
+            .scroll_wheel => |s| if (self.scroll_state) |scrolls| {
+                if (scrolls.page != self.state.page) return .none;
+                const moved = if (s.node_id != 0 and scrolls.get(s.node_id) != null)
+                    scrolls.scrollBy(s.node_id, s.dy)
+                else if (self.pointer) |p|
+                    scrolls.scrollAt(p[0], p[1], s.dy)
+                else if (self.surface.findById(s.node_id)) |item|
+                    scrolls.scrollAt(item.rect[0], item.rect[1], s.dy)
+                else
+                    scrolls.scrollBy(0, s.dy);
+                if (moved) self.press = null;
+            },
             .pointer_down => |p| if (p.button == 0) {
+                self.pointer = .{ p.x, p.y };
                 self.press = self.hit(p.x, p.y, null);
             },
-            .pointer_up => |p| if (p.button == 0) return self.release(p.x, p.y, null),
+            .pointer_up => |p| if (p.button == 0) {
+                self.pointer = .{ p.x, p.y };
+                return self.release(p.x, p.y, null);
+            },
             .tab_key => |key| self.tab(key.shift),
             .text_input, .ime_commit, .clipboard_paste => |bytes| return self.edit(bytes),
             .backspace => return self.edit(null),
@@ -162,7 +185,10 @@ pub const Input = struct {
             .focus_changed => |change| if (!change.focused) {
                 self.press = null;
             },
-            .resize, .close_requested => self.press = null,
+            .resize, .close_requested => {
+                self.press = null;
+                self.pointer = null;
+            },
             else => {},
         }
         return .none;
@@ -173,6 +199,7 @@ pub const Input = struct {
         if (device.surface_id != self.surface.surface_id or
             (point.surface_id != 0 and point.surface_id != device.surface_id)) return .none;
         if (!device.shouldTick()) {
+            self.drag_contact = null;
             self.press = null;
             return .none;
         }
@@ -184,17 +211,38 @@ pub const Input = struct {
                 } else self.press = null;
             }
         }
+        if (self.drag_contact) |tracked| {
+            for (device.touches) |slot| {
+                if (slot.surface_id == device.surface_id and slot.touch_id == tracked) break;
+            } else self.drag_contact = null;
+        }
         if (!device.injectTouch(point)) return error.InvalidTouch;
         const phase: mobile.TouchPhase = @fromBackingInt(@intCast(point.phase));
         const x = point.logical_x;
         const y = point.logical_y;
         if (phase == .began) {
             if (device.active_touch_count == 1) {
+                self.drag_contact = point.touch_id;
+                self.drag_page = self.state.page;
+                self.drag_last_y = null;
                 self.press = self.hit(x, y, point.touch_id);
                 self.touch_x = x;
                 self.touch_y = y;
             }
             return .none;
+        }
+        if (self.drag_contact == point.touch_id) {
+            if (phase == .cancelled or phase == .ended) self.drag_contact = null;
+            if (self.scroll_state) |scrolls| {
+                if (phase != .cancelled and scrolls.page == self.state.page and self.drag_page == self.state.page and
+                    (self.drag_last_y != null or @abs(y - self.touch_y) > drag_threshold))
+                {
+                    self.press = null;
+                    _ = scrolls.scrollAt(self.touch_x, self.touch_y, (self.drag_last_y orelse self.touch_y) - y);
+                    self.drag_last_y = y;
+                    return .none;
+                }
+            }
         }
         const down = self.press orelse return .none;
         if (down.touch != point.touch_id) return .none;

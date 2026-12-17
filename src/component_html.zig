@@ -375,6 +375,16 @@ const Item = struct {
         if (self.key) |key| {
             try out.writeAll(" ");
             try keyAttribute(out, key);
+            if (self.layout) |layout| {
+                if (layout.scroll) {
+                    try out.writeAll(" tabindex=\"0\" data-burin-scroll=\"");
+                    if (layout.scroll_id) |id|
+                        try out.print("{d}", .{id})
+                    else
+                        try out.print("auto-{d}-{d}", .{ key.scope, key.ordinal });
+                    try out.writeAll("\"");
+                }
+            }
         }
     }
 };
@@ -469,13 +479,16 @@ fn writeLayout(out: *Writer, key: Cursor, role: ui.Role, layout: ui.Layout) !voi
     try out.writeAll(".burin [");
     try keyAttribute(out, key);
     try out.writeAll("]{min-width:0;");
-    if (layout.scroll) try out.writeAll("overflow:auto;min-height:0;overscroll-behavior:contain;");
+    if (layout.scroll) {
+        try out.writeAll("overflow:auto;min-height:0;overscroll-behavior:contain;");
+        if (role == .row and layout.tracks.len == 0) try out.writeAll("flex-flow:row nowrap;");
+    }
     switch (layout.height) {
         .natural => {},
         .viewport => try out.writeAll("height:100vh;height:100dvh;"),
         .fixed => |size| try out.print("height:{d}px;", .{size}),
     }
-    if (layout.tracks.len == 0 and layout.collapse_below > 0 and role == .row)
+    if (!layout.scroll and layout.tracks.len == 0 and layout.collapse_below > 0 and role == .row)
         try out.writeAll("flex-flow:row wrap;");
     if (layout.tracks.len > 0) {
         try out.writeAll("display:flex;align-items:stretch;flex-flow:");
@@ -496,7 +509,7 @@ fn writeLayout(out: *Writer, key: Cursor, role: ui.Role, layout: ui.Layout) !voi
             try out.print("{d} 1 0px;", .{weight});
         } else if (track.fixed) |size| {
             try out.print("0 0 {d}px;", .{size});
-        } else try out.writeAll("0 1 auto;");
+        } else try out.writeAll(if (layout.scroll) "0 0 auto;" else "0 1 auto;");
         try out.print("min-{s}:{d}px;", .{ axis, track.min });
         if (track.max) |size| try out.print("max-{s}:{d}px;", .{ axis, size });
         try out.writeAll("}");
@@ -793,10 +806,15 @@ test "custom tracks use the same layout in a page and a routed view" {
     var buf: [16384]u8 = undefined;
     var out = Writer.fixed(&buf);
     try stylesheet(app, &out);
-    for ([_]Text{ "flex:0 1 auto;", "flex:2 1 0px;min-height:50px;max-height:220px;", "height:480px;", "overflow:auto;" }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+    for ([_]Text{ "flex:0 0 auto;", "flex:2 1 0px;min-height:50px;max-height:220px;", "height:480px;", "overflow:auto;" }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
     out = Writer.fixed(&buf);
     _ = try view(app, "/", &out);
     try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-style=\"0-1\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "tabindex=\"0\" data-burin-scroll=\"auto-0-1\"") != null);
+    group = ui.arrangeRuntime(.{ .scroll = true, .scroll_id = 37 }, &child);
+    out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-scroll=\"37\"") != null);
     for ([_]ui.Layout{
         .{ .tracks = &.{.{ .fixed = 10 }} },
         .{ .tracks = &.{ .{}, .{ .weight = 0 } } },

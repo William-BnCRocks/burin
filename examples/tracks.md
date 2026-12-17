@@ -1,28 +1,33 @@
-# Compose responsive tracks in Zig
+# Layout and scrolling from one Zig tree
 
-Run `zig build navigation -Dcomponent-app=examples/tracks.zig` and serve
-`zig-out/mail`. The [proof room](tracks.zig) uses a 180-unit rail, a flexible
-list, a double-weight detail area, and a nested content-sized editor label.
-The list has its own minimum and maximum. At 699 logical pixels the row
-becomes a column and all its content flows down the page.
+[Proof room](tracks.zig) uses a fixed rail, a constrained queue and a flexible proof. Change the number of children and tracks together. Every row and column can have its own rules.
 
-Use `ui.arrange(layout, node)` on any row or column. Each track describes
-one child. Use `.{}` for content, `.{ .fixed = 160 }` for a fixed extent, or
-`.{ .weight = 2 }` for a share of the remaining space after gaps. Positive
-weights are relative to their siblings. Set `.min` and `.max` independently.
-For runtime trees, `ui.arrangeRuntime(layout, &node)` borrows the node
-and track slice. Keep both valid for the tree's lifetime.
+```zig
+ui.arrange(.{
+    .height = .viewport,
+    .collapse_below = 560,
+    .tracks = &.{ .{ .weight = 1, .min = 160, .max = 320 }, .{ .weight = 2 } },
+}, .{ .row = &.{
+    ui.arrange(.{ .scroll = true, .scroll_id = 10 }, .{ .column = index_items }),
+    ui.arrange(.{ .scroll = true, .scroll_id = 20 }, .{ .column = document_items }),
+} })
+```
 
-A row divides width. A column divides height, so give it a bounded height
-with `.height = .{ .fixed = 420 }` or `.height = .viewport` for a screen.
-On the web, `.scroll = true` makes a bounded group scroll independently.
-The native draw path keeps overflow reachable through the page scroller.
-Set `.collapse_below` on each group that should stack for narrow viewports.
-Omit tracks to retain natural sizing. Layout and visual style can wrap
-each other. When nested wrappers both specify layout, the outer one wins.
+Here `index_items` and `document_items` are Zig node slices. Keep the children in reading order. Below 560 logical units the row stacks vertically. Omit the breakpoint to keep the row. Use `.{}` for a content-sized track, `.{ .fixed = 80 }` for a fixed track, or a positive weight for a share of the remaining space. A track that reaches its maximum releases the rest to its siblings.
 
-The default workspace takes the available width. A reading column can set
-`App.max_width`. A persistent panel stacks below the page unless the app
-chooses a `panel_width`, with optional `panel_side = .start` and
-`panel_collapse_below`. These settings only govern the persistent page
-shell. Compose the rest of the UI from as many rows and columns as needed.
+Give a scrolling region a height budget, either through its parent or directly with `.height = .{ .fixed = 240 }`. A region with room to grow may never overflow. Scroll IDs are optional. Use distinct nonzero IDs when panes can change order. Avoid assigning identity by the current index of a sorted list.
+
+For runtime trees, `ui.arrangeRuntime(layout, &node)` borrows the node and its track slice. Keep both alive for the tree's lifetime. Rows divide width and columns divide height. Omitting tracks keeps natural sizing. Layout and visual style can wrap each other. The outer layout wins when both wrappers specify one.
+
+The workspace uses available width unless you choose `App.max_width`. A persistent panel stacks below the page unless the app sets `panel_width`, with optional `panel_side = .start` and `panel_collapse_below`. These options only affect the persistent page shell.
+
+## Run the same component app
+
+```sh
+zig build navigation -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false
+zig build components -Dcomponent-app=examples/tracks.zig -Dsluice=false
+```
+
+The first command generates HTML and the client navigation bundle. Native HTML scrolling works with scripts disabled. The second builds the widget library. Rebuild it together with the current host. The host reads layout metadata alongside the element stream and measures platform controls before allocating tracks.
+
+For a custom draw loop, keep one `ui.draw.ScrollState` per mounted view alongside the app state. Pass its address to both `ui.input.Input.scroll_state` and the final argument of `ui.draw.drawWithScroll`. Redraw after input and resize. Query `scrolls.get(10)` for the first pane or `scrolls.get(0)` for the page. The older `drawScrolled` entry point accepts a single page offset.

@@ -119,6 +119,27 @@ pub const Track = struct {
     weight: ?u16 = null,
     min: u16 = 0,
     max: ?u16 = null,
+
+    pub fn clamp(self: Track, value: f32) f32 {
+        const lower: f32 = @floatFromInt(self.min);
+        return @max(lower, if (self.max) |upper| @min(value, @as(f32, @floatFromInt(upper))) else value);
+    }
+
+    /// Split the space left after fixed and content tracks. Saturated
+    /// tracks stop growing so other siblings receive the remainder.
+    pub fn unit(tracks: []const Track, available: f32, measured: ?[]const f32) f32 {
+        var low: f32 = 0;
+        var high = available;
+        for (0..32) |_| {
+            const share = low + (high - low) * 0.5;
+            var used: f32 = 0;
+            for (tracks, 0..) |track, i| {
+                if (track.weight) |weight| used += @max(if (measured) |sizes| sizes[i] else 0, track.clamp(share * @as(f32, @floatFromInt(weight))));
+            }
+            if (used > available) high = share else low = share;
+        }
+        return low;
+    }
 };
 
 /// Optional geometry for arbitrary rows and columns. The layout borrows
@@ -129,8 +150,13 @@ pub const Layout = struct {
     collapse_below: u16 = 0,
     height: union(enum) { natural, viewport, fixed: u16 } = .natural,
     scroll: bool = false,
+    /// Optional stable key for independent scrolling across sibling reorders.
+    scroll_id: ?u32 = null,
 
     fn check(self: Layout, node: Node) !void {
+        if (self.scroll_id) |id| {
+            if (!self.scroll or id == 0) return error.InvalidScrollId;
+        }
         const children = switch (node) {
             .row, .column => |items| items,
             else => return error.ExpectedLayoutGroup,
@@ -143,6 +169,18 @@ pub const Layout = struct {
         if (self.height == .fixed and self.height.fixed == 0) return error.InvalidHeight;
     }
 };
+
+test "scroll keys are optional, nonzero and unique within the app" {
+    const group = Node{ .column = &.{} };
+    try std.testing.expectError(error.InvalidScrollId, (Layout{ .scroll_id = 1 }).check(group));
+    try std.testing.expectError(error.InvalidScrollId, (Layout{ .scroll = true, .scroll_id = 0 }).check(group));
+    const pane = arrange(.{ .scroll = true, .scroll_id = 3 }, group);
+    try std.testing.expectError(error.DuplicateScrollId, validate(.{ .name = "keys", .pages = &.{.{
+        .title = "keys",
+        .path = "/",
+        .children = &.{ pane, pane },
+    }} }));
+}
 
 /// Compose layout and visual style independently. The outermost layout wins.
 pub fn arrange(layout: Layout, comptime node: Node) Node {
@@ -326,6 +364,8 @@ fn validateFragment(id: Text) !void {
 const Check = struct {
     app: App,
     ids: [max_ids]u32 = undefined,
+    scroll_ids: [max_ids]u32 = undefined,
+    scroll_count: usize = 0,
     count: usize = 0,
     fields: usize = 0,
     method: Method = .post,
@@ -367,6 +407,12 @@ const Check = struct {
                         child = child.styled.child;
                     }
                     try layout.check(child.*);
+                    if (layout.scroll_id) |id| {
+                        if (std.mem.findScalar(u32, self.scroll_ids[0..self.scroll_count], id) != null) return error.DuplicateScrollId;
+                        if (self.scroll_count == self.scroll_ids.len) return error.TooManyScrollIds;
+                        self.scroll_ids[self.scroll_count] = id;
+                        self.scroll_count += 1;
+                    }
                 }
                 try self.walk(s.child[0..1], depth + 1, in_form);
             },

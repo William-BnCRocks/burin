@@ -86,7 +86,7 @@ static NSTextField *Label(BurinElement e) {
 @end
 
 @implementation BurinComponentView {
-    NSScrollView *_scroll;
+    BurinViewport *_scroll;
     NSTextField *_error;
     NSStackView *_root;
     NSMutableArray<BurinEditor *> *_fields;
@@ -102,7 +102,7 @@ static NSTextField *Label(BurinElement e) {
     self.wantsLayer = YES;
     _error = [NSTextField wrappingLabelWithString:@""];
     _error.textColor = NSColor.systemRedColor;
-    _scroll = [NSScrollView new];
+    _scroll = [[BurinViewport alloc] initWithFrame:CGRectZero];
     _scroll.contentView = [BurinClipView new];
     _scroll.hasVerticalScroller = YES;
     _scroll.autohidesScrollers = YES;
@@ -212,8 +212,9 @@ static NSTextField *Label(BurinElement e) {
     if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
         pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
     BOOL pageOnly = pageIndex != NSNotFound;
+    NSDictionary *offsets = [BurinFlow offsetsIn:_scroll];
     _snapshot = next;
-    NSMutableArray<NSStackView *> *parents = [NSMutableArray array];
+    NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
     for (NSSecureTextField *field in [_secureFields copy]) {
         if (pageOnly && ![field isDescendantOf:_page]) continue;
@@ -240,9 +241,26 @@ static NSTextField *Label(BurinElement e) {
     _page = nil;
     uint32_t start = pageOnly ? (uint32_t)next.pageRange.location : 0;
     uint32_t end = pageOnly ? (uint32_t)NSMaxRange(next.pageRange) : count;
+    const BurinLayout *layouts = burin_ui_layouts();
     for (uint32_t i = start; i < end; ++i) {
         BurinElement e = items[i];
-        NSStackView *parent = parents.lastObject;
+        BurinLayout layout = layouts[i];
+        id container = parents.lastObject;
+        BurinFlow *group = [container isKindOfClass:BurinFlow.class] ? container : nil;
+        BurinStack *parent = group ? nil : container;
+        if (layout.arranged && (e.role == BURIN_ROW || e.role == BURIN_COLUMN)) {
+            BurinFlow *flow = [[BurinFlow alloc] initWithElement:e layout:layout viewport:_scroll
+                                                                index:i offsets:offsets];
+            BurinApplyStyle(flow, e);
+            if (group) [group addSlot:flow track:layout];
+            else Add(parent, flow);
+            [parents addObject:flow];
+            continue;
+        }
+        if (group && e.role != BURIN_END) {
+            parent = Stack((BurinElement){ .role = BURIN_COLUMN });
+            [group addSlot:parent track:layout];
+        }
         NSString *text = String(e.text);
         switch (e.role) {
             case BURIN_END:

@@ -1,3 +1,4 @@
+//! See tracks.md for sizing, scrolling and native host integration.
 const ui = @import("burin").ui;
 
 // The same content serves the job queue and its detailed proof sheets.
@@ -52,14 +53,14 @@ pub const app: ui.App = .{
             ui.arrange(.{ .height = .viewport, .collapse_below = 700, .tracks = &.{
                 .{ .fixed = 180 }, .{ .weight = 1, .min = 220, .max = 480 }, .{ .weight = 2 },
             } }, .{ .row = &.{
-                ui.styled(.{ .background = 0x192132ff, .padding = 18, .gap = 20 }, ui.arrange(.{ .scroll = true }, .{ .column = &.{
+                ui.styled(.{ .background = 0x192132ff, .padding = 18, .gap = 20 }, ui.arrange(.{ .scroll = true, .scroll_id = 1 }, .{ .column = &.{
                     ui.styled(.{ .foreground = 0xb1e9deff }, .{ .caption = "PRINT SHOP   /   04" }),
                     ui.styled(light, .{ .heading = "Proofs" }),
                     ui.styled(light, .{ .text = "In review   04" }),
                     ui.styled(.{ .foreground = 0xb6c3daff }, .{ .text = "Queued   06" }),
                 } })),
-                ui.arrange(.{ .scroll = true }, .{ .column = &([_]ui.Node{.{ .caption = "PRODUCTION   /   10 SHEETS" }} ++ queue) }),
-                ui.arrange(.{ .scroll = true }, .{ .column = &([_]ui.Node{
+                ui.arrange(.{ .scroll = true, .scroll_id = 2 }, .{ .column = &([_]ui.Node{.{ .caption = "PRODUCTION   /   10 SHEETS" }} ++ queue) }),
+                ui.arrange(.{ .scroll = true, .scroll_id = 3 }, .{ .column = &([_]ui.Node{
                     .{ .caption = "PROJECT   /   04" },
                     .{ .heading = "The winter issue" },
                     ui.arrange(.{ .tracks = &.{ .{}, .{ .weight = 1 } } }, .{ .row = &.{
