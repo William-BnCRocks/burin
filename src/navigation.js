@@ -49,6 +49,221 @@
     if (portable) pin(document);
     let displayed = location.href;
     let generation = 0;
+    function mountCommands() {
+        const { burin_ui_command_get: get, burin_ui_command_event: send,
+            burin_ui_command_len: length, burin_ui_command_text: pointer,
+            burin_ui_command_page: page } = app;
+        if (!get?.(0, 0) || !send || !length || !pointer || !page ||
+            !window.HTMLDialogElement?.prototype.showModal) return;
+        function text(kind, index = 0) {
+            const size = length(kind, index);
+            return decoder.decode(bytes(pointer(kind, index), size));
+        }
+        function element(tag, part, parent, role) {
+            const node = document.createElement(tag);
+            node.dataset.burinCommands = part;
+            if (role) node.setAttribute("role", role);
+            if (tag === "button") node.type = "button";
+            parent.append(node);
+            return node;
+        }
+        const control = id => id && document.querySelector(`[data-burin-id="${id}"]`);
+        const header = document.querySelector(".burin > header");
+        const launcher = element("button", "launcher", header || document.body);
+        launcher.setAttribute("aria-haspopup", "dialog");
+        const dialog = element("dialog", "overlay", document.body);
+        const title = element("h2", "title", dialog);
+        title.id = "burin-command-title";
+        dialog.setAttribute("aria-labelledby", title.id);
+        const close = element("button", "close", dialog);
+        close.textContent = "×";
+        close.setAttribute("aria-label", "Close");
+        const body = element("p", "description", dialog);
+        const input = element("input", "query", dialog, "combobox");
+        input.setAttribute("aria-labelledby", title.id);
+        input.setAttribute("aria-autocomplete", "list");
+        input.setAttribute("aria-expanded", "true");
+        input.autocomplete = "off";
+        const list = element("div", "results", dialog, "listbox");
+        list.id = "burin-command-results";
+        list.setAttribute("aria-labelledby", title.id);
+        // Keep keyboard focus on the combobox when clicking disabled options.
+        list.onmousedown = event => {
+            if (mode === 1 && event.target !== list) event.preventDefault();
+        };
+        input.setAttribute("aria-controls", list.id);
+        const toast = element("div", "toast", document.body);
+        const status = element("span", "message", toast, "status");
+        const alert = element("span", "urgent", toast, "alert");
+        const dismiss = element("button", "dismiss", toast);
+        dismiss.textContent = "×";
+        dismiss.setAttribute("aria-label", "Dismiss notification");
+
+        let mode = 0, opener, composing = false;
+        let sequence, timer, started;
+        function refreshToast() {
+            const next = get(5, 0);
+            if (sequence === next) return;
+            clearTimeout(timer);
+            sequence = next;
+            status.textContent = alert.textContent = "";
+            dismiss.hidden = !next;
+            if (!next) return;
+            (get(6, 0) ? alert : status).textContent = text(4);
+            started = performance.now();
+            function schedule() {
+                timer = setTimeout(() => {
+                    const elapsed = Math.floor(performance.now() - started);
+                    started += elapsed;
+                    dispatch(6, Math.min(elapsed, 0xffffffff));
+                    if (sequence === next) schedule();
+                }, Math.min(0x7fffffff, Math.max(1, get(8, 0))));
+            }
+            schedule();
+        }
+
+        function position() {
+            if (mode !== 2) return;
+            const anchor = (control(get(7, 0)) || launcher).getBoundingClientRect();
+            const { width, height } = dialog.getBoundingClientRect();
+            const below = anchor.bottom + 8;
+            const top = below + height <= innerHeight - 8 ? below : anchor.top - height - 8;
+            dialog.style.left = Math.max(8, Math.min(anchor.left, innerWidth - width - 8)) + "px";
+            dialog.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + "px";
+        }
+
+        function refresh() {
+            const label = text(0);
+            if (launcher.textContent !== label) launcher.textContent = label;
+            refreshToast();
+            const previous = mode;
+            mode = get(1, 0);
+            launcher.setAttribute("aria-expanded", String(!!mode));
+            if (!mode) {
+                if (previous) {
+                    composing = false;
+                    dialog.close();
+                    const target = control(get(9, 0)) || opener;
+                    (target?.isConnected && target !== document.body ? target : launcher).focus();
+                }
+                return;
+            }
+            if (!previous) opener = document.activeElement;
+            // A toast tick must leave an in-progress composition untouched.
+            if (composing && previous === mode) return;
+            const search = mode === 1;
+            dialog.dataset.burinCommands = search ? "search" : "popover";
+            title.textContent = text(1);
+            body.textContent = search ? "" : text(5);
+            body.hidden = !body.textContent;
+            input.hidden = !search;
+            list.tabIndex = search ? -1 : 0;
+            if (search && !composing) {
+                const query = text(6);
+                if (input.value !== query) input.value = query;
+            }
+            const selected = get(3, 0);
+            const count = get(2, 0);
+            const owner = search ? input : list;
+            input.removeAttribute("aria-activedescendant");
+            list.removeAttribute("aria-activedescendant");
+            list.replaceChildren();
+            for (let i = 0; i < count; i++) {
+                const option = element("div", "item", list, "option");
+                option.id = "burin-command-" + i;
+                option.setAttribute("aria-selected", String(i === selected && !!get(4, i)));
+                option.textContent = text(2, i);
+                if (!get(4, i)) {
+                    option.setAttribute("aria-disabled", "true");
+                    continue;
+                }
+                const shortcut = text(3, i);
+                if (shortcut) element("kbd", "shortcut", option).textContent = shortcut;
+                option.onclick = () => dispatch(3, i);
+                option.onpointermove = event => {
+                    if (event.pointerType === "mouse" && (event.movementX || event.movementY) && i !== selected) dispatch(8, i);
+                };
+                if (i === selected) owner.setAttribute("aria-activedescendant", option.id);
+            }
+            if (search) {
+                dialog.style.removeProperty("left");
+                dialog.style.removeProperty("top");
+            }
+            if (!dialog.open) dialog.showModal();
+            position();
+            if (previous !== mode) owner.focus();
+            list.children[selected]?.scrollIntoView({ block: "nearest" });
+        }
+
+        function dispatch(kind, arg = 0, ptr = 0, size = 0) {
+            const result = send(kind, arg, ptr, size);
+            if (!result) return false;
+            const action = result === 2 && control(get(10, 0));
+            refresh();
+            if (action && action.getClientRects().length && !action.closest("[inert]")) action.click();
+            return true;
+        }
+        launcher.onclick = () => dispatch(1);
+        close.onclick = () => dispatch(4);
+        dismiss.onclick = () => dispatch(7);
+        dialog.oncancel = event => {
+            event.preventDefault();
+            if (!composing) dispatch(4);
+        };
+        dialog.onpointerdown = event => {
+            if (event.target !== dialog) return;
+            const box = dialog.getBoundingClientRect();
+            if (event.clientX < box.left || event.clientX > box.right ||
+                event.clientY < box.top || event.clientY > box.bottom) {
+                event.preventDefault();
+                dispatch(4);
+            }
+        };
+        addEventListener("resize", position);
+        document.addEventListener("scroll", position, true);
+        function query() {
+            const value = encoder.encode(input.value);
+            if (value.length > app.route_cap()) {
+                input.value = text(6);
+                return;
+            }
+            const ptr = app.route_ptr();
+            bytes(ptr, value.length).set(value);
+            if (!dispatch(2, 0, ptr, value.length)) input.value = text(6);
+        }
+        input.oncompositionstart = () => { composing = true; };
+        input.oncompositionend = () => {
+            composing = false;
+            if (mode === 1) query();
+        };
+        input.oninput = event => {
+            if (!composing && !event.isComposing && input.value !== text(6)) query();
+        };
+        document.addEventListener("keydown", event => {
+            if (event.defaultPrevented || event.repeat || event.isComposing || composing ||
+                event.keyCode === 229 || event.getModifierState("AltGraph")) return;
+            const { key, target, shiftKey, ctrlKey, altKey, metaKey } = event;
+            const modified = ctrlKey || altKey || metaKey;
+            let code = { Enter: 13, Escape: 27, ArrowUp: 38, ArrowDown: 40 }[key];
+            if (!code) {
+                if (!modified || !/^[a-z0-9]$/i.test(key)) return;
+                code = key.toLowerCase().charCodeAt(0);
+            } else if (!mode || (target === close && key !== "Escape")) return;
+            const editable = target.isContentEditable || target.matches?.("input, textarea, select");
+            if (dispatch(5, code | shiftKey << 8 | ctrlKey << 9 | altKey << 10 |
+                metaKey << 11 | editable << 12)) event.preventDefault();
+        });
+        return url => {
+            const path = encoder.encode("/" + url.pathname.slice(root.pathname.length));
+            if (path.length > app.route_cap()) return;
+            const ptr = app.route_ptr();
+            bytes(ptr, path.length).set(path);
+            page(ptr, path.length);
+            refresh();
+        };
+    }
+    const commandPage = mountCommands();
+    commandPage?.(location);
     // Page content is replaced on navigation. Generated keys are scoped by
     // page and form ordinal, including the persistent panel's own scope.
     const posting = new Set();
@@ -113,6 +328,7 @@
             }
             generation++;
             displayed = location.href;
+            commandPage?.(url);
             restore(back ? recent.get(entry) || history.state?.burin : null);
             return true;
         } catch {

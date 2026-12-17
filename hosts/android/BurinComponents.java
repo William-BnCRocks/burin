@@ -7,10 +7,17 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.InputFilter;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -18,6 +25,8 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
+import android.widget.RadioButton;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -244,10 +253,12 @@ public final class BurinComponents extends ScrollView {
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         activeOwner = owner;
+        if (commands != null) post(commands::refresh);
     }
 
     @Override protected void onDetachedFromWindow() {
         if (activeOwner == owner) activeOwner = null;
+        if (commands != null) commands.detach();
         super.onDetachedFromWindow();
     }
 
@@ -291,6 +302,7 @@ public final class BurinComponents extends ScrollView {
     public BurinComponents(Context context, Effects effects) {
         super(context);
         this.effects = effects;
+        commands = commandGet(0, 0) == 0 ? null : new Commands();
         setFillViewport(true);
         if (Build.VERSION.SDK_INT >= 30) {
             setOnApplyWindowInsetsListener((view, insets) -> {
@@ -303,6 +315,319 @@ public final class BurinComponents extends ScrollView {
             setFitsSystemWindows(true);
         }
         rebuild();
+    }
+
+    private static native int commandEvent(int kind, int arg, byte[] text);
+    private static native int commandGet(int kind, int index);
+    private static native byte[] commandText(int kind, int index);
+
+    private final Commands commands;
+
+    private void enter(Slot slot) {
+        slot.next = 0;
+        if (slot.role == APP && commands != null) {
+            commands.mount(slot.box);
+            slot.next++;
+        }
+        parents.push(slot);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        return (commands != null && commands.key(event, findFocus())) || super.dispatchKeyEvent(event);
+    }
+
+    @Override public boolean dispatchKeyShortcutEvent(KeyEvent event) {
+        return (commands != null && commands.key(event, findFocus())) || super.dispatchKeyShortcutEvent(event);
+    }
+
+    // The Zig model owns filtering, enabled state, routing, shortcuts and timeouts.
+    // Keep Android's input connection alive as results change under the query.
+    private final class Commands {
+        private static final int OPEN = 1, QUERY = 2, CHOOSE = 3, DISMISS = 4,
+                KEY = 5, TICK = 6, DISMISS_NOTICE = 7;
+        private Button launcher;
+        private View previousFocus;
+        private PopupWindow popup, notice;
+        private LinearLayout results;
+        private EditText search;
+        private int mode, sequence;
+        private long lastTick;
+        private final Runnable tick = () -> {
+            if (!live(BurinComponents.this) || notice == null) return;
+            long now = SystemClock.uptimeMillis();
+            int elapsed = (int)Math.min(0xffffffffL, now - lastTick);
+            lastTick = now;
+            send(TICK, elapsed, null);
+        };
+
+        private String text(int kind, int index) {
+            return new String(commandText(kind, index), UTF_8);
+        }
+
+        void mount(ViewGroup parent) {
+            if (launcher != null && launcher.getParent() == parent) return;
+            launcher = new Button(getContext());
+            launcher.setText(text(0, 0));
+            launcher.setAllCaps(false);
+            launcher.setOnClickListener(v -> {
+                if (live(v)) send(OPEN, 0, null);
+            });
+            parent.addView(launcher, 0, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
+        }
+
+        private View control(View view, int id) {
+            Object tag = view.getTag();
+            if (tag instanceof Slot && ((Slot)tag).id == id) {
+                EditText editor = ((Slot)tag).editor;
+                return editor != null ? editor : view;
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup)view;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    View hit = control(group.getChildAt(i), id);
+                    if (hit != null) return hit;
+                }
+            }
+            return null;
+        }
+
+        private boolean send(int kind, int arg, byte[] data) {
+            if (!live(BurinComponents.this)) return false;
+            int effect = commandEvent(kind, arg, data);
+            if (effect == 0) return false;
+            if (effect == 2) perform(commandGet(10, 0));
+            if (live(BurinComponents.this)) {
+                if (kind == TICK || kind == DISMISS_NOTICE) updateNotice();
+                else if (kind == KEY && mode != 0 && ((arg & 255) == 38 || (arg & 255) == 40))
+                    updateSelection();
+                else {
+                    // A popover can open another popover with a new anchor.
+                    if (mode == 2 && commandGet(1, 0) == 2) closePopup();
+                    refresh();
+                }
+            }
+            return true;
+        }
+
+        boolean key(KeyEvent event, View focus) {
+            if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0
+                    || (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0) return false;
+            boolean editing = focus instanceof EditText;
+            if (editing && BaseInputConnection.getComposingSpanStart(((EditText)focus).getText()) >= 0)
+                return false;
+            int code = event.getKeyCode();
+            int key;
+            if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z)
+                key = 'a' + code - KeyEvent.KEYCODE_A;
+            else if (code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9)
+                key = '0' + code - KeyEvent.KEYCODE_0;
+            else switch (code) {
+                case KeyEvent.KEYCODE_ENTER: case KeyEvent.KEYCODE_NUMPAD_ENTER: key = 13; break;
+                case KeyEvent.KEYCODE_ESCAPE: key = 27; break;
+                case KeyEvent.KEYCODE_DPAD_UP: key = 38; break;
+                case KeyEvent.KEYCODE_DPAD_DOWN: key = 40; break;
+                default: return false;
+            }
+            if (key == 13 && focus instanceof Button && !(focus instanceof RadioButton))
+                return false;
+            if (event.isShiftPressed()) key |= 256;
+            if (event.isCtrlPressed()) key |= 512;
+            if (event.isAltPressed()) key |= 1024;
+            if (event.isMetaPressed()) key |= 2048;
+            if (editing) key |= 4096;
+            return send(KEY, key, null);
+        }
+
+        private LinearLayout panel() {
+            LinearLayout box = new LinearLayout(getContext()) {
+                @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                    return (live(this) && key(event, findFocus())) || super.dispatchKeyEvent(event);
+                }
+                @Override public boolean dispatchKeyShortcutEvent(KeyEvent event) {
+                    return (live(this) && key(event, findFocus())) || super.dispatchKeyShortcutEvent(event);
+                }
+            };
+            box.setOrientation(LinearLayout.VERTICAL);
+            android.content.res.TypedArray theme = getContext().obtainStyledAttributes(
+                    new int[] { android.R.attr.colorBackground });
+            box.setBackgroundColor(theme.getColor(0, 0));
+            theme.recycle();
+            return box;
+        }
+
+        private void closePopup() {
+            if (popup != null) {
+                popup.setOnDismissListener(null);
+                popup.dismiss();
+                popup = null;
+            }
+            results = null;
+            search = null;
+        }
+
+        void detach() {
+            closePopup();
+            mode = 0;
+            previousFocus = null;
+            clearNotice();
+        }
+
+        void refresh() {
+            if (!live(BurinComponents.this)) return;
+            int next = commandGet(1, 0);
+            if (next != mode || (next != 0 && popup == null)) {
+                if (mode == 0) previousFocus = findFocus();
+                closePopup();
+                mode = next;
+                if (next != 0) {
+                    openPopup();
+                } else {
+                    int id = commandGet(9, 0);
+                    View target = id == 0 ? previousFocus : control(BurinComponents.this, id);
+                    if (target == null || !target.isAttachedToWindow()) target = launcher;
+                    if (target != null) target.requestFocus();
+                    previousFocus = null;
+                }
+            }
+            if (results != null) updateResults();
+            updateNotice();
+        }
+
+        private void openPopup() {
+            LinearLayout box = panel();
+            String title = text(1, 0);
+            TextView heading = new TextView(getContext());
+            heading.setText(title);
+            if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
+            box.addView(heading, MATCH_PARENT, WRAP_CONTENT);
+            if (mode == 1) {
+                search = new EditText(getContext());
+                search.setSingleLine(true);
+                search.setHint(title);
+                search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+                // Keep the visible query within the reducer's UTF-8 byte limit.
+                search.setFilters(new InputFilter[] { (src, start, end, dst, from, to) -> {
+                    if (end - start <= 256) {
+                        String next = dst.subSequence(0, from).toString()
+                                + src.subSequence(start, end) + dst.subSequence(to, dst.length());
+                        if (next.indexOf(0) < 0 && next.getBytes(UTF_8).length <= 256) return null;
+                    }
+                    return dst.subSequence(from, to);
+                } });
+                search.setText(text(6, 0));
+                search.setSelection(search.length());
+                search.setOnEditorActionListener((v, action, event) ->
+                        action == EditorInfo.IME_ACTION_SEARCH && live(v) && send(KEY, 13, null));
+                search.addTextChangedListener(new TextWatcher() {
+                    public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
+                    public void onTextChanged(CharSequence t, int start, int before, int count) {}
+                    public void afterTextChanged(Editable t) {
+                        if (search != null && search.getText() == t && live(search))
+                            send(QUERY, 0, t.toString().getBytes(UTF_8));
+                    }
+                });
+                box.addView(search, MATCH_PARENT, WRAP_CONTENT);
+            }
+            results = new LinearLayout(getContext());
+            results.setOrientation(LinearLayout.VERTICAL);
+            ScrollView scroll = new ScrollView(getContext());
+            scroll.addView(results, MATCH_PARENT, WRAP_CONTENT);
+            box.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1));
+            Button close = new Button(getContext());
+            close.setText(android.R.string.cancel);
+            close.setOnClickListener(v -> { if (live(v)) send(DISMISS, 0, null); });
+            box.addView(close, MATCH_PARENT, WRAP_CONTENT);
+            popup = new PopupWindow(box, MATCH_PARENT, WRAP_CONTENT, true);
+            popup.setOutsideTouchable(true);
+            popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED);
+            popup.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            popup.setOnDismissListener(() -> {
+                popup = null;
+                send(DISMISS, 0, null);
+            });
+            if (Build.VERSION.SDK_INT >= 28) box.setAccessibilityPaneTitle(title);
+            if (mode == 1) {
+                popup.showAtLocation(BurinComponents.this, Gravity.CENTER, 0, 0);
+                EditText query = search;
+                query.requestFocus();
+                query.post(() -> {
+                    if (query == search && live(query) && query.isInTouchMode())
+                        getContext().getSystemService(InputMethodManager.class)
+                                .showSoftInput(query, InputMethodManager.SHOW_IMPLICIT);
+                });
+            } else {
+                int id = commandGet(7, 0);
+                View anchor = id == 0 ? null : control(BurinComponents.this, id);
+                popup.showAsDropDown(anchor != null ? anchor : launcher);
+            }
+        }
+
+        private void updateResults() {
+            results.removeAllViews();
+            if (mode == 2) {
+                TextView body = new TextView(getContext());
+                body.setText(text(5, 0));
+                results.addView(body, MATCH_PARENT, WRAP_CONTENT);
+            }
+            int count = commandGet(2, 0);
+            for (int i = 0; i < count; i++) {
+                final int index = i;
+                RadioButton item = new RadioButton(getContext());
+                String shortcut = text(3, i);
+                item.setText(text(2, i) + (shortcut.isEmpty() ? "" : "   " + shortcut));
+                item.setEnabled(commandGet(4, i) != 0);
+                item.setOnFocusChangeListener((v, focused) -> {
+                    // Native Tab traversal and the model's Enter target must agree.
+                    if (focused && live(v) && v.getParent() == results
+                            && commandEvent(8, index, null) != 0) updateSelection();
+                });
+                item.setOnClickListener(v -> {
+                    if (live(v) && v.getParent() == results) send(CHOOSE, index, null);
+                });
+                results.addView(item, MATCH_PARENT, WRAP_CONTENT);
+            }
+            updateSelection();
+        }
+
+        private void updateSelection() {
+            int selected = commandGet(3, 0);
+            int offset = mode == 2 ? 1 : 0;
+            for (int i = offset; i < results.getChildCount(); i++) {
+                RadioButton item = (RadioButton)results.getChildAt(i);
+                item.setChecked(i - offset == selected);
+                if (item.isChecked()) item.post(() -> {
+                    if (live(item) && item.isChecked()) item.requestRectangleOnScreen(
+                            new android.graphics.Rect(0, 0, item.getWidth(), item.getHeight()), true);
+                });
+            }
+        }
+
+        private void clearNotice() {
+            removeCallbacks(tick);
+            if (notice != null) notice.dismiss();
+            notice = null;
+            sequence = 0;
+        }
+
+        private void updateNotice() {
+            int current = commandGet(5, 0);
+            if (current == sequence) return;
+            clearNotice();
+            if (current == 0) return;
+            sequence = current;
+            LinearLayout box = panel();
+            Button message = new Button(getContext());
+            message.setAllCaps(false);
+            message.setAccessibilityLiveRegion(commandGet(6, 0) != 0
+                    ? ACCESSIBILITY_LIVE_REGION_ASSERTIVE : ACCESSIBILITY_LIVE_REGION_POLITE);
+            message.setText(text(4, 0));
+            message.setOnClickListener(v -> { if (live(v)) send(DISMISS_NOTICE, 0, null); });
+            box.addView(message, MATCH_PARENT, WRAP_CONTENT);
+            notice = new PopupWindow(box, MATCH_PARENT, WRAP_CONTENT, false);
+            notice.showAtLocation(BurinComponents.this, Gravity.BOTTOM, 0, 0);
+            lastTick = SystemClock.uptimeMillis();
+            postDelayed(tick, Math.max(1L, Integer.toUnsignedLong(commandGet(8, 0))));
+        }
     }
 
     private String pagePath;
@@ -445,8 +770,7 @@ public final class BurinComponents extends ScrollView {
                         if (old.box != null) old.box.requestLayout();
                     }
                     if (old.box != null) {
-                        old.next = 0;
-                        parents.push(old);
+                        enter(old);
                     }
                     return;
                 }
@@ -461,7 +785,7 @@ public final class BurinComponents extends ScrollView {
                     slot.box = tracks;
                     style(tracks, s);
                     attach(s[SCROLL] != 0 ? new Pane(tracks) : tracks, slot);
-                    parents.push(slot);
+                    enter(slot);
                     return;
                 }
                 LinearLayout box = new LinearLayout(context);
@@ -487,7 +811,7 @@ public final class BurinComponents extends ScrollView {
                 } else {
                     attach(box, slot);
                 }
-                parents.push(slot);
+                enter(slot);
                 return;
             case TEXTAREA:
                 EditText field = new EditText(context);

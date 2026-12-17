@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import "../apple_component_snapshot.h"
+#import "../apple_component_commands.h"
 
 typedef void (^BurinEffect)(int, NSString *, NSString *);
 
@@ -73,6 +74,7 @@ static NSTextField *Label(BurinElement e) {
 @property(nonatomic) uint32_t elementID;
 @end
 @implementation BurinEditor
+- (NSInteger)tag { return self.elementID; }
 @end
 
 @interface BurinClipView : NSClipView
@@ -83,10 +85,12 @@ static NSTextField *Label(BurinElement e) {
 
 @interface BurinComponentView : NSView <NSTextViewDelegate, NSTextFieldDelegate>
 @property(nonatomic, copy) BurinEffect effect;
+- (void)activateControl:(uint32_t)identity;
 @end
 
 @implementation BurinComponentView {
     BurinViewport *_scroll;
+    BurinCommandSurface *_commands;
     NSTextField *_error;
     NSStackView *_root;
     NSMutableArray<BurinEditor *> *_fields;
@@ -124,8 +128,41 @@ static NSTextField *Label(BurinElement e) {
         [layout.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [layout.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
     ]];
+    if (burin_ui_command_get(0, 0)) {
+        _commands = [[BurinCommandSurface alloc] initWithFrame:CGRectZero];
+        _commands.controls = _scroll;
+        __weak BurinComponentView *owner = self;
+        _commands.activate = ^(uint32_t identity) { [owner activateControl:identity]; };
+        [layout insertArrangedSubview:_commands.launcher atIndex:0];
+        _commands.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_commands];
+        [NSLayoutConstraint activateConstraints:@[
+            [_commands.leadingAnchor constraintEqualToAnchor:layout.leadingAnchor],
+            [_commands.trailingAnchor constraintEqualToAnchor:layout.trailingAnchor],
+            [_commands.topAnchor constraintEqualToAnchor:layout.topAnchor],
+            [_commands.bottomAnchor constraintEqualToAnchor:layout.bottomAnchor],
+        ]];
+    }
     [self render];
     return self;
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (_commands && event.type == NSEventTypeKeyDown && !event.isARepeat) {
+        NSResponder *responder = self.window.firstResponder;
+        NSTextView *editor = [responder isKindOfClass:NSTextView.class] ? (NSTextView *)responder : nil;
+        if (!editor.hasMarkedText) {
+            NSEventModifierFlags flags = event.modifierFlags;
+            uint32_t modifiers = ((flags & NSEventModifierFlagShift) ? 256 : 0) |
+                ((flags & NSEventModifierFlagControl) ? 512 : 0) | ((flags & NSEventModifierFlagOption) ? 1024 : 0) |
+                ((flags & NSEventModifierFlagCommand) ? 2048 : 0);
+            uint32_t code = event.keyCode == 126 ? 38 : event.keyCode == 125 ? 40 :
+                event.keyCode == 53 ? 27 : (event.keyCode == 36 || event.keyCode == 76) ? 13 : 0;
+            if ([_commands handleKey:code text:event.charactersIgnoringModifiers
+                           modifiers:modifiers editing:editor.isEditable]) return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
 }
 
 - (void)feedback:(NSString *)message {
@@ -176,6 +213,10 @@ static NSTextField *Label(BurinElement e) {
 
 - (void)activate:(NSButton *)sender {
     if (!_root || ![sender isDescendantOf:_root]) return;
+    [self activateControl:(uint32_t)sender.tag];
+}
+
+- (void)activateControl:(uint32_t)identity {
     for (NSSecureTextField *field in _secureFields) {
         if (![self saveSecure:field]) {
             [self feedback:@"Finish editing the secure field before continuing."];
@@ -189,7 +230,7 @@ static NSTextField *Label(BurinElement e) {
         }
     }
     [self feedback:nil];
-    int result = burin_ui_activate((uint32_t)sender.tag);
+    int result = burin_ui_activate(identity);
     if (result == 1) [self render];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
@@ -199,6 +240,11 @@ static NSTextField *Label(BurinElement e) {
 }
 
 - (void)render {
+    [self renderProjection];
+    [_commands refresh];
+}
+
+- (void)renderProjection {
     uint32_t count = 0;
     const BurinElement *items = burin_ui_elements(&count);
     if (!items || !count) {

@@ -162,8 +162,8 @@ value that differs from the committed draft can also require replacement.
 Let the platform finish text composition. Some hosts defer navigation until
 composition ends. Avoid resetting the model or remounting the application on
 each route change. The Apple adapters share
-[the projection snapshot](../hosts/apple_component_snapshot.h). Include that
-header alongside the host sources when copying an adapter into a build.
+[the projection snapshot](../hosts/apple_component_snapshot.h) and
+[command controls](../hosts/apple_component_commands.h). Include both headers alongside the host sources when copying an adapter into a build.
 
 For custom drawing, `ui.draw.drawScrolled` emits a frame into a Burin
 DrawBuilder and publishes accessible actions. `ui.input.Input` routes
@@ -305,3 +305,5 @@ The application module can raise the default 64 KiB Wasm view capacity by
 exporting `pub const views_capacity: usize = 256 * 1024;`. A response larger
 than this buffer falls back to a browser navigation. This setting does not
 change the per-control edit limit.
+
+See [commands](commands.md) for shared keyboard actions, search, popovers and notifications.

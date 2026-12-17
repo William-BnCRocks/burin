@@ -72,6 +72,12 @@ jobs:
             hosts/android/burin_components_jni.c tests/components_jni.c zig-out/lib/libburin-components.a \
             -o "$RUNNER_TEMP/component-jni"
           "$RUNNER_TEMP/component-jni"
+      - name: Exercise shared commands with the GTK host
+        run: |
+          zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix commands-out
+          cc -Iinclude -Wall -Wextra -Werror tests/components_commands_gtk.c hosts/linux/burin_components_gtk.c \
+            commands-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/command-test"
+          G_DEBUG=fatal-warnings xvfb-run -a "$RUNNER_TEMP/command-test"
       - name: Build static mail and test local Wasm navigation and HTML fallback
         run: |
           zig build navigation test-components -Dsluice=false -j2
@@ -86,6 +92,8 @@ jobs:
           zig build navigation verify-wasm -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false -j2
           zig build navigation -Dcomponent-app=tests/scroll_regions.zig -Dout-dir=regions -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_layout.py
+          zig build navigation -Dcomponent-app=examples/commands.zig -Dout-dir=commands -Dbase-path=./ -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/component_commands.py
           zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > "$RUNNER_TEMP/choices.html"
           CHROME="$(command -v google-chrome)" python tests/fragments.py "$RUNNER_TEMP/choices.html"
       - name: Run hostile consumer smoke tests (1MB stack)
@@ -248,6 +256,10 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_pages.m \
             -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/page-refresh-test"
           "$RUNNER_TEMP/page-refresh-test"
+          zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
+            zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-command-test"
+          "$RUNNER_TEMP/apple-command-test"
       - name: Compile the offscreen Metal parity harness
         run: xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal_parity.m -o "$RUNNER_TEMP/metal-parity"
       - name: Run test suite

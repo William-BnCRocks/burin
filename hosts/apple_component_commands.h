@@ -1,0 +1,429 @@
+// Shared UIKit/AppKit adapter. Zig owns matching, shortcuts, selection and
+// activation. This view owns only presentation, focus and the toast deadline.
+#if TARGET_OS_IOS
+typedef UIButton BurinCommandButton;
+typedef UITextField BurinCommandSearch;
+typedef UILabel BurinCommandLabel;
+#define BURIN_SEARCH_DELEGATE UITextFieldDelegate
+#else
+typedef NSButton BurinCommandButton;
+typedef NSSearchField BurinCommandSearch;
+typedef NSTextField BurinCommandLabel;
+#define BURIN_SEARCH_DELEGATE NSSearchFieldDelegate
+#endif
+
+static NSString *CommandString(uint32_t kind, uint32_t index) {
+    return String(burin_ui_command_text(kind, index)) ?: @"";
+}
+
+static BurinView *CommandControl(BurinView *view, uint32_t identity) {
+    if (!identity) return nil;
+    if ([view isKindOfClass:[BurinCommandButton class]] && view.tag == identity) return view;
+#if TARGET_OS_IOS
+    if ([view isKindOfClass:UITextView.class] && view.tag == identity) return view;
+#else
+    if ([view isKindOfClass:NSSecureTextField.class] && view.tag == identity) return view;
+    if ([view isKindOfClass:NSTextView.class] && view.tag == identity) return view;
+#endif
+    for (BurinView *child in view.subviews) {
+        BurinView *found = CommandControl(child, identity);
+        if (found) return found;
+    }
+    return nil;
+}
+
+#if TARGET_OS_IOS
+static UIView *CommandResponder(UIView *view) {
+    if (view.isFirstResponder) return view;
+    for (UIView *child in view.subviews) {
+        UIView *found = CommandResponder(child);
+        if (found) return found;
+    }
+    return nil;
+}
+#endif
+
+@interface BurinCommandSurface : BurinView <BURIN_SEARCH_DELEGATE>
+@property(nonatomic, readonly) BurinCommandButton *launcher;
+@property(nonatomic, weak) BurinView *controls;
+@property(nonatomic, copy) void (^activate)(uint32_t);
+- (void)refresh;
+- (BOOL)handleKey:(uint32_t)code text:(NSString *)text modifiers:(uint32_t)modifiers editing:(BOOL)editing;
+- (BOOL)send:(uint32_t)event argument:(uint32_t)arg;
+@end
+
+@implementation BurinCommandSurface {
+    BurinScroll *_panel;
+    BurinView *_content;
+    BurinCommandSearch *_search;
+    BurinCommandButton *_dismiss, *_closeToast;
+    BurinCommandLabel *_title, *_body, *_toast;
+    NSMutableArray<BurinCommandButton *> *_items;
+    __weak BurinView *_previous;
+    uint32_t _mode, _sequence, _selected;
+    NSTimer *_expiry;
+    BOOL _reveal;
+}
+
+- (BurinCommandButton *)button:(NSString *)title action:(SEL)action {
+#if TARGET_OS_IOS
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+#else
+    NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
+#endif
+    return button;
+}
+
+- (BurinCommandLabel *)label {
+#if TARGET_OS_IOS
+    UILabel *label = [UILabel new];
+    label.numberOfLines = 0;
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    label.adjustsFontForContentSizeCategory = YES;
+#else
+    NSTextField *label = [NSTextField wrappingLabelWithString:@""];
+#endif
+    return label;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _launcher = [self button:CommandString(0, 0) action:@selector(open:)];
+    _dismiss = [self button:NSLocalizedString(@"Close", nil) action:@selector(dismiss:)];
+    _closeToast = [self button:NSLocalizedString(@"Dismiss", nil) action:@selector(dismissToast:)];
+    _items = [NSMutableArray array];
+    _panel = [[BurinScroll alloc] initWithFrame:CGRectZero];
+    _search = [BurinCommandSearch new];
+    _search.delegate = self;
+    _title = [self label];
+    _body = [self label];
+    _toast = [self label];
+#if TARGET_OS_IOS
+    _content = [UIView new];
+    [_panel addSubview:_content];
+    _panel.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    _panel.layer.cornerRadius = 12;
+    _title.accessibilityTraits |= UIAccessibilityTraitHeader;
+    _search.borderStyle = UITextBorderStyleRoundedRect;
+    _search.returnKeyType = UIReturnKeySearch;
+    [_search addTarget:self action:@selector(query:) forControlEvents:UIControlEventEditingChanged];
+    _toast.backgroundColor = UIColor.secondarySystemBackgroundColor;
+    _closeToast.backgroundColor = _toast.backgroundColor;
+#else
+    _content = [BurinDocument new];
+    _panel.documentView = _content;
+    _panel.hasVerticalScroller = YES;
+    _panel.autohidesScrollers = YES;
+    _panel.borderType = NSBezelBorder;
+    _title.accessibilityRole = @"AXHeading";
+    _toast.drawsBackground = YES;
+    _toast.backgroundColor = NSColor.controlBackgroundColor;
+#endif
+    [_content addSubview:_title];
+    [_content addSubview:_dismiss];
+    [_content addSubview:_search];
+    [_content addSubview:_body];
+    [self addSubview:_panel];
+    [self addSubview:_toast];
+    [self addSubview:_closeToast];
+    return self;
+}
+
+- (void)dealloc {
+    [_expiry invalidate];
+}
+
+- (BOOL)send:(uint32_t)event argument:(uint32_t)arg {
+    int result = burin_ui_command_event(event, arg, NULL, 0);
+    if (!result) return NO;
+    if (result == 2 && self.activate) self.activate(burin_ui_command_get(10, 0));
+    [self refresh];
+    return YES;
+}
+
+- (BOOL)handleKey:(uint32_t)code text:(NSString *)text modifiers:(uint32_t)modifiers editing:(BOOL)editing {
+    if (!code) {
+        if (editing || text.length != 1 || !(modifiers & (512 | 1024 | 2048))) return NO;
+        unichar letter = [text.lowercaseString characterAtIndex:0];
+        if (!(letter >= 'a' && letter <= 'z') && !(letter >= '0' && letter <= '9')) return NO;
+        code = letter;
+    } else if (!_mode) return NO;
+    return [self send:5 argument:code | modifiers | (editing ? 4096 : 0)];
+}
+
+- (void)open:(id)sender { (void)sender; [self send:1 argument:0]; }
+- (void)dismiss:(id)sender { (void)sender; [self send:4 argument:0]; }
+- (void)dismissToast:(id)sender { (void)sender; [self send:7 argument:0]; }
+- (void)choose:(BurinCommandButton *)button {
+    if (!_mode || !button.enabled || ![_items containsObject:button]) return;
+    [self send:3 argument:(uint32_t)button.tag];
+}
+
+- (void)query:(id)sender {
+    (void)sender;
+#if TARGET_OS_IOS
+    if (_search.markedTextRange) return;
+    NSString *query = _search.text ?: @"";
+#else
+    if ([(NSTextView *)_search.currentEditor hasMarkedText]) return;
+    NSString *query = _search.stringValue;
+#endif
+    NSData *data = [query dataUsingEncoding:NSUTF8StringEncoding];
+    if (data && data.length <= UINT32_MAX)
+        burin_ui_command_event(2, 0, query.UTF8String, (uint32_t)data.length);
+    // Restore the last accepted query if the application rejected this edit.
+    [self refresh];
+}
+
+#if TARGET_OS_IOS
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+    if (!field.markedTextRange) [self send:5 argument:13];
+    return NO;
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return hit == self && !_mode ? nil : hit;
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)touches; (void)event;
+    if (_mode) [self send:4 argument:0];
+}
+- (BOOL)accessibilityPerformEscape { return [self send:4 argument:0]; }
+#else
+- (BOOL)isFlipped { return YES; }
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    return hit == self && !_mode ? nil : hit;
+}
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    if (_mode) [self send:4 argument:0];
+}
+- (void)controlTextDidChange:(NSNotification *)note { [self query:note.object]; }
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)editor doCommandBySelector:(SEL)selector {
+    NSEvent *event = NSApp.currentEvent;
+    if (control != _search || editor.hasMarkedText || (event.type == NSEventTypeKeyDown && event.isARepeat)) return NO;
+    uint32_t key = selector == @selector(moveUp:) ? 38 : selector == @selector(moveDown:) ? 40 :
+        selector == @selector(insertNewline:) ? 13 : selector == @selector(cancelOperation:) ? 27 : 0;
+    return key && [self send:5 argument:key];
+}
+#endif
+
+- (void)refreshToast {
+    uint32_t sequence = burin_ui_command_get(5, 0);
+    if (_sequence == sequence && sequence) return;
+    _sequence = sequence;
+    [_expiry invalidate];
+    _expiry = nil;
+    _toast.hidden = _closeToast.hidden = !sequence;
+    if (!sequence) return;
+    NSString *message = CommandString(4, 0);
+    BOOL urgent = burin_ui_command_get(6, 0) != 0;
+#if TARGET_OS_IOS
+    _toast.text = message;
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, [[NSAttributedString alloc]
+        initWithString:message attributes:@{ UIAccessibilitySpeechAttributeQueueAnnouncement: @(!urgent) }]);
+#else
+    _toast.stringValue = message;
+    NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
+        @{NSAccessibilityAnnouncementKey: message,
+          NSAccessibilityPriorityKey: @(urgent ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium)});
+#endif
+    uint32_t remaining = burin_ui_command_get(8, 0);
+    if (!remaining) return;
+    __weak BurinCommandSurface *weakSelf = self;
+    _expiry = [NSTimer scheduledTimerWithTimeInterval:remaining / 1000.0 repeats:NO block:^(NSTimer *timer) {
+        (void)timer;
+        BurinCommandSurface *surface = weakSelf;
+        if (!surface || sequence != burin_ui_command_get(5, 0)) return;
+        [surface send:6 argument:remaining];
+    }];
+}
+
+- (void)refresh {
+    uint32_t previous = _mode, previousSelection = _selected;
+    _mode = burin_ui_command_get(1, 0);
+    [self refreshToast];
+    _panel.hidden = !_mode;
+    self.hidden = !_mode && !_sequence;
+#if TARGET_OS_IOS
+    self.accessibilityViewIsModal = _mode != 0;
+    [self setNeedsLayout];
+#else
+    self.needsLayout = YES;
+#endif
+    if (!_mode) {
+        if (previous) {
+            BurinView *restore = CommandControl(self.controls, burin_ui_command_get(9, 0));
+#if TARGET_OS_IOS
+            [_search resignFirstResponder];
+            if (!restore && [_previous isDescendantOfView:self.controls]) restore = _previous;
+            if (![restore becomeFirstResponder]) [self.superview becomeFirstResponder];
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, restore ?: _launcher);
+#else
+            if (!restore && [_previous isDescendantOf:self.controls]) restore = _previous;
+            [self.window makeFirstResponder:restore ?: _launcher];
+            NSAccessibilityPostNotification(restore ?: _launcher, NSAccessibilityFocusedUIElementChangedNotification);
+#endif
+            _previous = nil;
+        }
+        return;
+    }
+    if (!previous) {
+#if TARGET_OS_IOS
+        _previous = CommandResponder(self.controls);
+#else
+        NSResponder *first = self.window.firstResponder;
+        if ([first isKindOfClass:NSTextView.class] && [(NSTextView *)first isFieldEditor])
+            first = (NSResponder *)[(NSTextView *)first delegate];
+        if ([first isKindOfClass:NSView.class]) _previous = (NSView *)first;
+#endif
+    }
+    NSString *title = CommandString(1, 0);
+    NSString *body = CommandString(5, 0);
+    NSString *query = CommandString(6, 0);
+    _search.hidden = _mode != 1;
+    _body.hidden = !body.length;
+#if TARGET_OS_IOS
+    _title.text = title;
+    _body.text = body;
+    _search.accessibilityLabel = title;
+    if (!_search.markedTextRange && ![_search.text isEqualToString:query]) _search.text = query;
+#else
+    _title.stringValue = title;
+    _body.stringValue = body;
+    _search.accessibilityLabel = title;
+    if (![(NSTextView *)_search.currentEditor hasMarkedText] && ![_search.stringValue isEqualToString:query])
+        _search.stringValue = query;
+#endif
+    uint32_t count = burin_ui_command_get(2, 0);
+    _selected = burin_ui_command_get(3, 0);
+    while (_items.count > count) {
+        [_items.lastObject removeFromSuperview];
+        [_items removeLastObject];
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        NSString *name = CommandString(2, i);
+        NSString *shortcut = CommandString(3, i);
+        NSString *label = shortcut.length ? [NSString stringWithFormat:@"%@   %@", name, shortcut] : name;
+        if (i == _items.count) {
+            BurinCommandButton *button = [self button:label action:@selector(choose:)];
+            button.tag = i;
+            [_content addSubview:button];
+            [_items addObject:button];
+        }
+        BurinCommandButton *button = _items[i];
+        button.enabled = burin_ui_command_get(4, i) != 0;
+#if TARGET_OS_IOS
+        [button setTitle:label forState:UIControlStateNormal];
+        button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+        button.selected = i == _selected;
+        button.backgroundColor = button.selected ? UIColor.tertiarySystemFillColor : UIColor.clearColor;
+#else
+        button.title = label;
+        button.alignment = NSTextAlignmentLeft;
+        button.bezelColor = i == _selected ? NSColor.controlAccentColor : nil;
+        [button setAccessibilitySelected:i == _selected];
+#endif
+    }
+    _reveal = YES;
+    if (previous == _mode && previousSelection != _selected && _selected < count) {
+        NSString *name = CommandString(2, _selected);
+#if TARGET_OS_IOS
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, name);
+#else
+        NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey: name, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
+#endif
+    }
+    if (previous != _mode) {
+        BurinView *target = _mode == 1 ? (BurinView *)_search :
+            _selected < count ? (BurinView *)_items[_selected] : _dismiss;
+#if TARGET_OS_IOS
+        if (_mode != 1) [_search resignFirstResponder];
+        [target becomeFirstResponder];
+        UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, target);
+#else
+        [self.window makeFirstResponder:target];
+        NSAccessibilityPostNotification(target, NSAccessibilityFocusedUIElementChangedNotification);
+#endif
+    }
+}
+
+static CGFloat CommandHeight(BurinCommandLabel *label, CGFloat width) {
+#if TARGET_OS_IOS
+    return ceil([label sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height);
+#else
+    label.preferredMaxLayoutWidth = width;
+    return ceil(label.intrinsicContentSize.height);
+#endif
+}
+
+#if TARGET_OS_IOS
+- (void)layoutSubviews {
+    [super layoutSubviews];
+#else
+- (void)layout {
+    [super layout];
+#endif
+    CGFloat width = self.bounds.size.width, height = self.bounds.size.height;
+    if (width < 1 || height < 1) return;
+    CGFloat margin = MIN(12, width / 12);
+    if (_sequence) {
+        CGFloat closeWidth = MIN(width * 0.45, _closeToast.intrinsicContentSize.width + 20);
+        CGFloat textWidth = MAX(1, width - closeWidth - 2 * margin);
+        CGFloat toastHeight = MIN(height, MAX(44, CommandHeight(_toast, textWidth) + 12));
+        _toast.frame = CGRectMake(margin, height - toastHeight, textWidth, toastHeight);
+        _closeToast.frame = CGRectMake(margin + textWidth, height - toastHeight, closeWidth, toastHeight);
+        height -= toastHeight;
+    }
+    if (!_mode) return;
+    CGFloat w = MIN(520, width - margin * 2);
+    CGFloat x = (width - w) / 2;
+    CGFloat inner = MAX(1, w - 2 * margin);
+    CGFloat closeWidth = MIN(inner * 0.45, _dismiss.intrinsicContentSize.width + 20);
+    CGFloat titleWidth = MAX(1, inner - closeWidth);
+    CGFloat titleHeight = MAX(44, CommandHeight(_title, titleWidth));
+    _title.frame = CGRectMake(margin, margin, titleWidth, titleHeight);
+    _dismiss.frame = CGRectMake(margin + titleWidth, margin, closeWidth, titleHeight);
+    CGFloat y = margin + titleHeight;
+    if (!_search.hidden) {
+        _search.frame = CGRectMake(margin, y, inner, 44);
+        y += 48;
+    }
+    if (!_body.hidden) {
+        CGFloat h = CommandHeight(_body, inner);
+        _body.frame = CGRectMake(margin, y, inner, h);
+        y += h + margin;
+    }
+    for (BurinCommandButton *button in _items) {
+        CGFloat h = MAX(44, button.intrinsicContentSize.height);
+        button.frame = CGRectMake(margin, y, inner, h);
+        y += h + 2;
+    }
+    CGFloat h = MIN(y + margin, MAX(0, height - 2 * margin));
+    CGFloat top = (height - h) / 2;
+    if (_mode == 2) {
+        BurinView *anchor = CommandControl(self.controls, burin_ui_command_get(7, 0)) ?: _launcher;
+        CGRect bounds = [anchor convertRect:anchor.bounds toView:self];
+        x = MAX(margin, MIN(CGRectGetMinX(bounds), width - w - margin));
+        CGFloat below = CGRectGetMaxY(bounds);
+        top = MIN(MAX(0, height - h), MAX(0, below + h <= height ? below : CGRectGetMinY(bounds) - h));
+    }
+    _panel.frame = CGRectMake(x, top, w, h);
+    _content.frame = CGRectMake(0, 0, w, y + margin);
+#if TARGET_OS_IOS
+    _panel.contentSize = _content.frame.size;
+    if (_reveal && _selected < _items.count) [_panel scrollRectToVisible:_items[_selected].frame animated:NO];
+#else
+    if (_reveal && _selected < _items.count) [_content scrollRectToVisible:_items[_selected].frame];
+#endif
+    _reveal = NO;
+}
+@end
+#undef BURIN_SEARCH_DELEGATE

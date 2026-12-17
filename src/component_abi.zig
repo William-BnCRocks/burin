@@ -5,6 +5,10 @@ const app = @import("application").app;
 const Text = []const u8;
 const Element = extern struct { role: ui.Role, id: u32, text: [*:0]const u8, value: [*:0]const u8, style: ui.Resolved };
 var state: ui.State = .{};
+const command_host = @import("component_command_exports.zig").Host(&state);
+comptime {
+    command_host.expose(false);
+}
 var items: [2048]Element = undefined;
 // Keep the original BurinElement stride. A group can both occupy a track
 // and independently control the layout of its own children.
@@ -279,6 +283,10 @@ fn activate(application: ui.App, id: u32) !c_int {
 export fn burin_ui_activate(id: u32) c_int {
     path[0] = 0;
     body[0] = 0;
+    const old_page = state.page;
+    defer if (state.page != old_page) {
+        command_host.current = .{};
+    };
     return activate(app, id) catch |err| {
         body[0] = 0;
         return switch (err) {
@@ -295,6 +303,7 @@ export fn burin_ui_body() [*:0]const u8 {
     return @ptrCast(&body);
 }
 export fn burin_ui_reset() void {
+    command_host.current = .{};
     state = .{};
     used = 0;
     pos = 0;

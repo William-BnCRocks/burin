@@ -61,3 +61,67 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin button:hover { box-shadow: 0 0 0 2px currentColor, 0 0 0 3px CanvasText }
 .burin :focus-visible { outline: 3px solid CanvasText; outline-offset: 3px }
 .burin [data-burin-scroll]:focus-visible { outline-offset: -3px }
+
+/* Command surfaces live outside the replaceable view and its scrolling panes. */
+[data-burin-commands] {
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+button[data-burin-commands] {
+  cursor: pointer;
+  font: inherit;
+  padding: .35em .75em;
+}
+body > [data-burin-commands="launcher"] {
+  position: fixed;
+  inset: .5rem .5rem auto auto;
+  max-width: calc(100% - 1rem);
+}
+dialog[data-burin-commands], [data-burin-commands="toast"] {
+  color: CanvasText;
+  background: Canvas;
+  font: 1rem/1.5 system-ui, sans-serif;
+  padding: 1rem;
+  border: 1px solid GrayText;
+  border-radius: .6rem;
+  box-shadow: 0 .5rem 2rem #0003;
+  max-width: calc(100vw - 1rem);
+  max-height: calc(100dvh - 1rem);
+  overflow: auto;
+}
+dialog[data-burin-commands] { width: 34rem }
+dialog[data-burin-commands]::backdrop { background: #0004 }
+dialog[data-burin-commands="popover"] {
+  width: 22rem;
+  margin: 0;
+  inset: auto;
+}
+[data-burin-commands="title"] { font-size: 1.15em; margin: 0 3rem .75rem 0 }
+[data-burin-commands="close"] { position: absolute; top: .5rem; right: .5rem }
+[data-burin-commands="query"] { width: 100%; font: inherit; padding: .5rem }
+[data-burin-commands="results"] { margin-top: .5rem; max-height: 50dvh; overflow: auto }
+[data-burin-commands="item"] {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .5rem;
+  padding: .55rem;
+  cursor: pointer;
+}
+[data-burin-commands="item"][aria-selected="true"] { background: Highlight; color: HighlightText }
+[data-burin-commands="item"][aria-disabled="true"] { color: GrayText; cursor: default }
+[data-burin-commands="toast"] {
+  position: fixed;
+  z-index: 1;
+  right: .75rem;
+  bottom: .75rem;
+  width: max-content;
+  max-width: min(30rem, 100% - 1.5rem);
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+}
+[data-burin-commands="toast"]:has(button[hidden]), [data-burin-commands="toast"] span:empty {
+  display: none;
+}

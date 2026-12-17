@@ -131,6 +131,151 @@ static void *test_calloc(size_t n, size_t size) {
 #undef calloc
 #endif
 
+
+// The same host must leave ordinary apps untouched, then mount commands for
+// a second app without application-defined windows or a special message loop.
+static unsigned commands_enabled, mode, selected, notice, opener, action, ticks;
+static char query[128];
+
+uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
+    switch (kind) {
+    case 0: return commands_enabled;
+    case 1: return mode;
+    case 2: return mode == 1 ? 3 : 1;
+    case 3: return selected;
+    case 4: return index != 1;
+    case 5: return notice;
+    case 6: return 1;
+    case 7: return 2;
+    case 8: return notice ? 100 : 0;
+    case 9: return opener;
+    case 10: return action;
+    default: assert(0); return 0;
+    }
+}
+
+const char *burin_ui_command_text(uint32_t kind, uint32_t index) {
+    switch (kind) {
+    case 0: return "Commands";
+    case 1: return mode == 1 ? "Search" : "Confirm";
+    case 2: return index ? "Update" : mode == 1 ? "More" : "Continue";
+    case 3: return index == 2 ? "Ctrl+U" : "";
+    case 4: return "Done";
+    case 5: return "Apply changes?";
+    case 6: return query;
+    default: assert(0); return "";
+    }
+}
+
+int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *s, uint32_t len) {
+    assert(commands_enabled);
+    if (kind == 5) {
+        if (!mode && (arg & 4096)) return 0;
+        if (arg == ('k' | 512)) { mode = 1; selected = 0; opener = 0; return 1; }
+        if (!mode) return 0;
+        if ((arg & 255) == VK_DOWN) { selected = 2; return 1; }
+        if ((arg & 255) == VK_UP) { selected = 0; return 1; }
+        if ((arg & 255) == VK_ESCAPE) kind = 4;
+        else if ((arg & 255) == VK_RETURN) { kind = 3; arg = selected; }
+        else return 0;
+    }
+    switch (kind) {
+    case 1: opener = arg; mode = 1; selected = 0; return 1;
+    case 2:
+        assert(len < sizeof query);
+        memcpy(query, s, len);
+        query[len] = 0;
+        return 1;
+    case 3:
+        assert(arg != 1);
+        if (mode == 1 && !arg) { mode = 2; return 1; }
+        action = 2;
+        mode = 0;
+        notice++;
+        return 2;
+    case 4: mode = 0; return 1;
+    case 6: ticks += arg; notice = 0; return 1;
+    case 7: notice = 0; return 1;
+    case 8: selected = arg; return 1;
+    default: assert(0); return 0;
+    }
+}
+
+// A runner can hide the top-level test window in its desktop session.
+static BOOL shown(HWND h) {
+    return h && (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE);
+}
+
+static void test_commands(HWND parent) {
+    commands_enabled = 1;
+    wide_row = changed = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    HWND editor = FindWindowExW(view, NULL, L"EDIT", NULL);
+    while (editor && !shown(editor)) editor = FindWindowExW(view, editor, L"EDIT", NULL);
+    HWND change_button = FindWindowExW(view, NULL, L"BUTTON", L"Change");
+    HWND launcher = FindWindowExW(view, NULL, L"BUTTON", L"Commands");
+    assert(editor && change_button && launcher && shown(launcher));
+    SetFocus(editor);
+    BYTE keys[256], ctrl[256] = {0};
+    GetKeyboardState(keys);
+    ctrl[VK_CONTROL] = 0x80;
+    SetKeyboardState(ctrl);
+    SetFocus(change_button);
+    SendMessageW(change_button, WM_KEYDOWN, 'K', 1L << 30);
+    assert(!mode);
+    SetFocus(editor);
+    SendMessageW(editor, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(editor, WM_KEYDOWN, 'K', 0);
+    assert(!mode);
+    SendMessageW(editor, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(editor, WM_KEYDOWN, 'K', 0);
+    assert(!mode);
+    SetFocus(change_button);
+    SendMessageW(change_button, WM_KEYDOWN, 'K', 0);
+    SetKeyboardState(keys);
+    HWND input = GetFocus();
+    HWND list = FindWindowExW(view, NULL, L"LISTBOX", NULL);
+    assert(mode == 1 && input && input != editor && list && shown(list));
+    assert(SendMessageW(list, LB_GETCOUNT, 0, 0) == 3);
+    SetWindowTextW(input, L"caf\u00e9");
+    assert(!strcmp(query, "caf\xc3\xa9"));
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    assert(SendMessageW(list, LB_GETCURSEL, 0, 0) == 2);
+    SendMessageW(input, WM_KEYDOWN, VK_UP, 0);
+    assert(SendMessageW(list, LB_GETCURSEL, 0, 0) == 0);
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == change_button && !shown(input));
+    SetFocus(editor);
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    assert(mode == 1 && GetFocus() == input);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    assert(mode == 2 && GetFocus() == list && !shown(input));
+    assert(shown(FindWindowExW(view, NULL, L"STATIC", L"Apply changes?")));
+    SendMessageW(list, WM_KEYDOWN, VK_RETURN, 0);
+    assert(!mode && changed == 1 && GetFocus() == editor && notice);
+    HWND toast = FindWindowExW(view, NULL, L"STATIC", L"Done");
+    assert(toast && shown(toast));
+    SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Dismiss"), BM_CLICK, 0, 0);
+    assert(!notice && !shown(toast));
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    RECT row;
+    assert(SendMessageW(list, LB_GETITEMRECT, 1, (LPARAM)&row) != LB_ERR);
+    SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, row.top+2));
+    SendMessageW(list, WM_LBUTTONUP, 0, MAKELPARAM(4, row.top+2));
+    assert(mode == 1 && changed == 1 && selected == 0);
+    assert(SendMessageW(list, LB_GETITEMRECT, 2, (LPARAM)&row) != LB_ERR);
+    SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, row.top+2));
+    SendMessageW(list, WM_LBUTTONUP, 0, MAKELPARAM(4, row.top+2));
+    assert(!mode && notice && changed == 2);
+    Sleep(110);
+    SendMessageW(view, WM_TIMER, 1, 0);
+    assert(!notice && ticks >= 100 && !shown(toast));
+    DestroyWindow(view);
+    puts("Win32 commands, search, IME, keyboard, popover, click, focus and toast passed");
+}
+
 int main(void) {
     HWND parent = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         0, 0, 960, 720, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -222,6 +367,8 @@ int main(void) {
     assert(GetFocus() == second && bounds(view, second).right == client.right);
     SetFocus(first);
     assert(GetFocus() == first && bounds(view, first).left == 0);
+    DestroyWindow(view);
+    test_commands(parent);
     DestroyWindow(parent);
     puts("Win32 layout, scrolling, clipping and partial projection passed");
     return 0;

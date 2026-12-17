@@ -43,7 +43,60 @@ int burin_ui_edit(uint32_t id, const char *text, uint32_t len) {
     (void)id; (void)text; (void)len;
     return 0;
 }
-int burin_ui_activate(uint32_t id) { (void)id; return 0; }
+static uint32_t enabled, mode, selected, sequence, opener, activated;
+static NSString *query;
+int burin_ui_activate(uint32_t id) {
+    activated = id;
+    return 1;
+}
+uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
+    switch (kind) {
+        case 0: return enabled;
+        case 1: return mode;
+        case 2: return mode == 1 ? 3 : mode == 2;
+        case 3: return selected;
+        case 4: return index != 1;
+        case 5: return sequence;
+        case 6: return 1;
+        case 7: case 9: return opener;
+        case 8: return 5000;
+        case 10: return 77;
+        default: return 0;
+    }
+}
+const char *burin_ui_command_text(uint32_t kind, uint32_t index) {
+    switch (kind) {
+        case 0: return "Open commands";
+        case 1: return mode == 1 ? "Search commands" : "Details";
+        case 2: return index == 0 ? "Review" : index == 1 ? "Disabled" : "Open file";
+        case 3: return index == 2 ? "Cmd+O" : "";
+        case 4: return "Saved";
+        case 5: return mode == 2 ? "Review the current file." : "";
+        case 6: return query.UTF8String ?: "";
+        default: return "";
+    }
+}
+int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32_t len) {
+    if (kind == 5 && arg == (2048 | 'k')) kind = 1;
+    if (kind == 5 && (arg & 255) == 27) kind = 4;
+    if (kind == 5 && (arg & 255) == 13) { kind = 3; arg = selected; }
+    if (kind == 5 && (arg & 255) == 40) { selected = 2; return 1; }
+    switch (kind) {
+        case 1: mode = 1; selected = 0; return 1;
+        case 2:
+            query = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+            return 1;
+        case 3:
+            if (arg == 1) return 0;
+            if (mode == 1 && arg == 0) { mode = 2; opener = 77; return 1; }
+            mode = 0;
+            sequence = 1;
+            return 2;
+        case 4: mode = 0; return 1;
+        case 6: case 7: sequence = 0; return 1;
+        default: return 0;
+    }
+}
 const char *burin_ui_path(void) { return ""; }
 const char *burin_ui_body(void) { return ""; }
 void burin_ui_reset(void) {}
@@ -287,6 +340,94 @@ static BOOL CheckScrollRow(BOOL tracked) {
     return destination && destination != updated && CGPointEqualToPoint(Offset(destination), CGPointZero);
 }
 
+#if TARGET_OS_IOS
+typedef UIButton TestButton;
+typedef UITextField TestSearch;
+#else
+typedef NSButton TestButton;
+typedef NSSearchField TestSearch;
+#endif
+
+static void Click(TestButton *button) {
+#if TARGET_OS_IOS
+    [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+#else
+    [button performClick:nil];
+#endif
+}
+
+static BOOL CheckCommands(void) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    Push(BURIN_APP, "Example");
+    Push(BURIN_PAGE, "Inbox");
+    Push(BURIN_LINK, "File");
+    tree[2].id = 77;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    if ([BurinCreateComponentView(nil) valueForKey:@"commands"]) return NO;
+    enabled = 1;
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 520)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 540, 520);
+    View *surface = [host valueForKey:@"commands"];
+    TestButton *launcher = [surface valueForKey:@"launcher"];
+    TestSearch *search = [surface valueForKey:@"search"];
+    if (!launcher || !surface.hidden) return NO;
+    Click(launcher);
+    Resize(host, 540, 520);
+    NSArray<TestButton *> *items = [surface valueForKey:@"items"];
+#if !TARGET_OS_IOS
+    if (!search.currentEditor || window.firstResponder != search.currentEditor) return NO;
+#endif
+    if (mode != 1 || surface.hidden || search.hidden || items.count != 3 || items[1].enabled) return NO;
+    if (items[2].frame.size.height <= 0 || !FindLabel(surface, @"Search commands")) return NO;
+#if TARGET_OS_IOS
+    search.text = @"café";
+    [search sendActionsForControlEvents:UIControlEventEditingChanged];
+#else
+    search.stringValue = @"café";
+    [search.delegate controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:search]];
+#endif
+    if (![query isEqualToString:@"café"]) return NO;
+    Click(items[0]);
+    Resize(host, 360, 420);
+    if (mode != 2 || !search.hidden || !FindLabel(surface, @"Review the current file.")) return NO;
+    Click([surface valueForKey:@"dismiss"]);
+    if (mode || !surface.hidden) return NO;
+#if !TARGET_OS_IOS
+    if (window.firstResponder != [host viewWithTag:77]) return NO;
+#endif
+#if TARGET_OS_IOS
+    Click(launcher);
+    Click(items[2]);
+#else
+    // Exercise the real macOS responder path, including repeated keys.
+    NSEvent *(^key)(NSString *, unsigned short, NSEventModifierFlags, BOOL) =
+        ^NSEvent *(NSString *text, unsigned short code, NSEventModifierFlags flags, BOOL repeat) {
+            return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+                timestamp:0 windowNumber:window.windowNumber context:nil characters:text
+                charactersIgnoringModifiers:text isARepeat:repeat keyCode:code];
+        };
+    [host performKeyEquivalent:key(@"k", 40, NSEventModifierFlagCommand, YES)];
+    if (mode) return NO;
+    if (![host performKeyEquivalent:key(@"k", 40, NSEventModifierFlagCommand, NO)] || mode != 1) return NO;
+    if (![host performKeyEquivalent:key(@"", 125, 0, NO)] || selected != 2) return NO;
+    if (![host performKeyEquivalent:key(@"", 36, 0, NO)]) return NO;
+#endif
+    if (activated != 77 || mode || !sequence || !FindLabel(surface, @"Saved")) return NO;
+    Click([surface valueForKey:@"closeToast"]);
+    if (sequence || !surface.hidden) return NO;
+    Click(launcher);
+    Click(items[2]);
+    [(NSTimer *)[surface valueForKey:@"expiry"] fire];
+    return !sequence && surface.hidden;
+}
+
 int main(void) {
     @autoreleasepool {
 #if !TARGET_OS_IOS
@@ -298,6 +439,7 @@ int main(void) {
         if (!CheckWrap()) return 6;
         if (!CheckScrollRow(YES)) return 7;
         if (!CheckScrollRow(NO)) return 8;
+        if (!CheckCommands()) return 9;
         return 0;
     }
 }

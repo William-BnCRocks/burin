@@ -1,0 +1,553 @@
+//! Optional canvas layer. Keep one Controller per ui.input.Input and give
+//! actions a distinct surface ID. Draw after ui.draw, reserving launcher
+//! bounds in logical coordinates. While open, expose only this surface to
+//! accessibility. Route input here first and redraw on a non-null effect
+//! (including .none). Forward unhandled events to the ordinary input path.
+//! The command runtime owns filtering, bindings, selection and toast timing.
+const std = @import("std");
+const ui = @import("components.zig");
+const kit = @import("kit.zig");
+const atlas = @import("atlas.zig");
+const theme = @import("theme.zig");
+const a11y = @import("a11y.zig");
+const Input = ui.input.Input;
+const Item = a11y.ActionItem;
+const Rect = [4]f32;
+const Text = []const u8;
+
+pub const launcher = 1;
+pub const dismiss = 2;
+pub const query = 3;
+pub const toast = 4;
+pub const body = 5;
+pub const first_result = 6;
+// Result IDs occupy first_result + the command index. Keep pagination
+// outside that range, including for a full 128-item popover.
+pub const previous_page = first_result + @import("fuzzy.zig").MAX_COMMANDS;
+pub const next_page = previous_page + 1;
+
+pub const Controller = struct {
+    commands: ui.CommandState = .{},
+    actions: a11y.ActionSurface,
+    first: u32 = 0,
+    body_start: usize = 0,
+    body_end: usize = 0,
+    page_back: bool = false,
+    pressed: ?u32 = null,
+    launcher_focused: bool = false,
+
+    pub fn init(surface_id: u32) Controller {
+        return .{ .actions = a11y.ActionSurface.init(surface_id) };
+    }
+
+    pub fn mode(self: *const Controller, app: ui.App) u32 {
+        return self.commands.get(app, 1, 0);
+    }
+
+    /// Schedule ticks only while this is nonzero.
+    pub fn remainingMs(self: *const Controller, app: ui.App) u32 {
+        return self.commands.get(app, 8, 0);
+    }
+
+    pub fn tick(self: *Controller, in: *Input, delta_ms: u32) !?ui.Effect {
+        if (self.commands.get(in.app, 5, 0) == 0) return null;
+        return self.event(in, 6, delta_ms, "");
+    }
+
+    /// Raw command protocol. Send event 2 for a complete query replacement.
+    pub fn event(self: *Controller, in: *Input, kind: u32, arg: u32, bytes: Text) !?ui.Effect {
+        const app = in.app;
+        if (self.commands.get(app, 0, 0) == 0) return null;
+        const old = self.mode(app);
+        const result = self.commands.event(app, in.state, kind, arg, bytes);
+        if (result == 0) return null;
+        const current = self.mode(app);
+        if (kind != 6 and kind != 7) {
+            self.pressed = null;
+            in.press = null;
+            if (old != current or kind == 2) self.first = 0;
+            if (old != current or kind == 3 or (kind == 5 and arg & 255 == 13)) {
+                self.body_start = 0;
+                self.page_back = false;
+            }
+            self.actions.publish(&.{});
+        }
+        if (old != 0 and current == 0) {
+            in.state.focus = self.commands.get(app, 9, 0);
+            self.launcher_focused = in.state.focus == 0 and result != 2;
+        }
+        if (current != 0) in.surface.clearFocus();
+        defer if (current == 0) {
+            in.surface.focusById(in.state.focus) catch in.surface.clearFocus();
+        };
+        if (result == 2) {
+            self.launcher_focused = false;
+            return try in.state.activate(app, self.commands.get(app, 10, 0));
+        }
+        return .none;
+    }
+
+    /// Pass lowercase ASCII, Enter 13, Escape 27, Up 38 or Down 40 and
+    /// platform.MOD_* bits. Suppress repeat and composing keydowns at source.
+    pub fn key(self: *Controller, in: *Input, code: u8, mods: u8, editable: bool) !?ui.Effect {
+        if (self.commands.get(in.app, 0, 0) == 0) return null;
+        const open = self.mode(in.app) != 0;
+        if (!open and !editable and in.state.focus == 0 and self.launcher_focused and mods == 0 and (code == 13 or code == ' ')) return self.invoke(in, launcher);
+        // Page Up/Down and Left/Right page the description independently
+        // of result selection. Enter still invokes the selected command.
+        if (self.mode(in.app) == 2 and mods == 0) switch (code) {
+            33, 37 => return try self.invoke(in, previous_page) orelse ui.Effect.none,
+            34, 39 => return try self.invoke(in, next_page) orelse ui.Effect.none,
+            else => {},
+        };
+        const arg = @as(u32, code) | (@as(u32, mods & 15) << 8) | @as(u32, if (editable) 4096 else 0);
+        return try self.event(in, 5, arg, "") orelse if (open) ui.Effect.none else null;
+    }
+
+    /// Pass committed mobile IME text here, or null for scalar backspace.
+    pub fn edit(self: *Controller, in: *Input, append: ?Text) !?ui.Effect {
+        switch (self.mode(in.app)) {
+            0 => return null,
+            1 => {},
+            else => return .none,
+        }
+        const old = self.commands.text(in.app, 6, 0);
+        var buf: [ui.max_value_bytes]u8 = undefined;
+        var n = old.len;
+        if (n > buf.len) return error.TextTooLong;
+        @memcpy(buf[0..n], old);
+        if (append) |bytes| {
+            if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
+            if (bytes.len > buf.len - n) return error.TextTooLong;
+            @memcpy(buf[n..][0..bytes.len], bytes);
+            n += bytes.len;
+        } else {
+            if (n == 0) return .none;
+            n -= 1;
+            while (n > 0 and buf[n] & 0xc0 == 0x80) n -= 1;
+        }
+        return try self.event(in, 2, 0, buf[0..n]) orelse ui.Effect.none;
+    }
+
+    /// Invoke a current action after the host validates its generation.
+    pub fn invoke(self: *Controller, in: *Input, id: u32) !?ui.Effect {
+        const item = self.actions.findById(id) orelse return null;
+        if (!item.enabled) return .none;
+        if (id == toast and self.commands.get(in.app, 5, 0) == 0) return .none;
+        switch (id) {
+            launcher => return self.event(in, 1, 0, ""),
+            dismiss => return self.event(in, 4, 0, ""),
+            toast => return self.event(in, 7, 0, ""),
+            previous_page, next_page => {
+                self.page_back = id == previous_page;
+                if (!self.page_back) self.body_start = self.body_end;
+                self.pressed = null;
+                in.press = null;
+                self.actions.publish(&.{});
+                return .none;
+            },
+            query, body => return .none,
+            else => return self.event(in, 3, id - first_result, ""),
+        }
+    }
+
+    fn hit(self: *const Controller, x: f32, y: f32) ?u32 {
+        const items = self.actions.slice();
+        var n = items.len;
+        while (n > 0) {
+            n -= 1;
+            if (items[n].containsPoint(x, y)) return items[n].action_id;
+        }
+        return null;
+    }
+
+    /// Use for a completed mobile tap after drag/contact rejection.
+    pub fn tap(self: *Controller, in: *Input, x: f32, y: f32) !?ui.Effect {
+        if (self.hit(x, y)) |id| return self.invoke(in, id);
+        if (self.mode(in.app) != 0) return self.event(in, 4, 0, "");
+        self.launcher_focused = false;
+        return null;
+    }
+
+    /// Pass editable=true when a base text control owns keyboard focus.
+    /// For keys missing from DesktopEvent call key directly, once per press.
+    pub fn desktop(self: *Controller, in: *Input, e: @import("shell.zig").DesktopEvent, editable: bool) !?ui.Effect {
+        if (self.commands.get(in.app, 0, 0) == 0) return null;
+        const open = self.mode(in.app) != 0;
+        switch (e) {
+            .pointer_down => |p| if (p.button == 0) {
+                self.pressed = self.hit(p.x, p.y) orelse if (open) 0 else null;
+                if (self.pressed != null) {
+                    in.press = null;
+                    return .none;
+                }
+                self.launcher_focused = false;
+            },
+            .pointer_up => |p| if (p.button == 0) {
+                const down = self.pressed;
+                self.pressed = null;
+                if (down) |id| {
+                    if (id == (self.hit(p.x, p.y) orelse 0)) return self.tap(in, p.x, p.y);
+                    return .none;
+                }
+            },
+            .text_input, .ime_commit, .clipboard_paste => |bytes| return self.edit(in, bytes),
+            .backspace => return self.edit(in, null),
+            .key_chord => |k| {
+                if (k.key == .backspace and k.mods == 0) return self.edit(in, null);
+                if (self.mode(in.app) == 2 and k.mods == 0) switch (k.key) {
+                    .arrow_left => return self.key(in, 37, 0, false),
+                    .arrow_right => return self.key(in, 39, 0, false),
+                    else => {},
+                };
+                const name = @tagName(k.key);
+                if (name.len == 1) return self.key(in, name[0], k.mods, editable);
+            },
+            .tab_key => |t| {
+                if (open) return self.key(in, if (t.shift) 38 else 40, 0, false);
+                if (self.launcher_focused) {
+                    self.launcher_focused = false;
+                    return null;
+                }
+                // Ask native Tab for the opposite endpoint, including offscreen controls.
+                const previous = in.state.focus;
+                in.state.focus = 0;
+                _ = try in.desktop(.{ .tab_key = .{ .shift = !t.shift } });
+                const endpoint = in.state.focus;
+                in.state.focus = previous;
+                in.surface.focusById(previous) catch in.surface.clearFocus();
+                if (previous == 0 or previous == endpoint) {
+                    in.state.focus = 0;
+                    in.surface.clearFocus();
+                    self.launcher_focused = true;
+                    return .none;
+                }
+            },
+            .scroll_wheel => |w| if (open and w.dy != 0) return self.key(in, if (w.dy > 0) 40 else 38, 0, false),
+            .focus_changed, .resize, .close_requested => {
+                self.pressed = null;
+                return null;
+            },
+            else => {},
+        }
+        return if (open) ui.Effect.none else null;
+    }
+
+    /// The base action surface supplies popover anchor bounds.
+    pub fn draw(self: *Controller, in: *Input, vp: @import("viewport.zig").ViewportMetrics, b: *kit.DrawBuilder, slot: Rect) !void {
+        const app = in.app;
+        errdefer self.actions.publish(&.{});
+        if (self.commands.get(app, 0, 0) == 0) return self.actions.publish(&.{});
+        var area = try vp.usableRect();
+        if (try vp.foldPanes()) |panes| area = panes[0];
+        if (b.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipDepthExceeded;
+        b.pushClip(area);
+        defer b.popClip();
+        area = b.currentClip().?;
+        if (area[2] <= 0 or area[3] <= 0) return self.actions.publish(&.{});
+        var f: Frame = .{ .app = app, .b = b, .scale = vp.font_scale };
+        const c = &self.commands;
+        const m = self.mode(app);
+
+        const button = ui.resolve(app, .submit, .{});
+        const row = @max(dp(button.min_height), f.style(button).lineHeightPx() + 2 * dp(button.padding), 1);
+        const launch = kit.intersectRects(slot, area);
+        const toast_h = if (c.get(app, 5, 0) != 0) @min(row, area[3] / 4) else 0;
+        if (m == 0) {
+            try f.cell(launcher, launch, button, c.text(app, 0, 0), "", true, self.launcher_focused and in.state.focus == 0);
+        } else {
+            in.surface.clearFocus();
+            area[3] -= toast_h;
+            const anchor = if (in.surface.findById(c.get(app, 7, 0))) |item| item.rect else launch;
+            const count = c.get(app, 2, 0);
+            const selected = c.get(app, 3, 0);
+            const description = if (m == 2) c.text(app, 5, 0) else "";
+            const has_body = description.len != 0;
+            const width = @min(area[2], row * 12);
+            const body_style = ui.resolve(app, .text, .{});
+            var header: f32 = if (m == 1) 2 else if (has_body) 3 else 1;
+            var h = @min(row, area[3] / (header + 1));
+            const paged = has_body and f.bodyBytes(description, body_style, width, 2 * h) < description.len;
+            if (paged) {
+                header += 1;
+                h = @min(row, area[3] / (header + 1));
+            }
+            const capacity: u32 = @intFromFloat(std.math.clamp(@floor(area[3] / h - header + 0.001), 1, dp(a11y.MAX_SURFACE_ACTIONS - 5)));
+            const visible = @min(count, capacity);
+            self.first = @min(self.first, count - visible, selected);
+            if (selected < count and selected >= self.first + visible) self.first = selected - visible + 1;
+            const height = @min(area[3], h * (header + dp(visible)));
+            const x = area[0] + std.math.clamp(anchor[0] - area[0], 0, area[2] - width);
+            const below = anchor[1] + anchor[3];
+            const top = if (below + height > area[1] + area[3] and anchor[1] - height >= area[1]) anchor[1] - height else below;
+            var y = area[1] + std.math.clamp(top - area[1], 0, area[3] - height);
+            try f.box(0, .{ x, y, width, height }, ui.resolve(app, .panel, .{}));
+            try f.cell(dismiss, .{ x, y, width, h }, button, c.text(app, 1, 0), "Close", true, m == 2 and count == 0);
+            y += h;
+            if (m == 1) {
+                try f.cell(query, .{ x, y, width, h }, ui.resolve(app, .input, .{}), c.text(app, 6, 0), "", true, true);
+                y += h;
+            } else if (has_body) {
+                // Reflow around the current byte on resize. Only a backward
+                // turn needs to scan preceding pages; retain no borrowed text.
+                if (!paged or self.body_start >= description.len) self.body_start = 0;
+                while (self.body_start > 0 and description[self.body_start] & 0xc0 == 0x80) self.body_start -= 1;
+                if (self.page_back and self.body_start != 0) {
+                    var start: usize = 0;
+                    while (true) {
+                        const end = start + f.bodyBytes(description[start..], body_style, width, 2 * h);
+                        if (end >= self.body_start) break;
+                        start = end;
+                    }
+                    self.body_start = start;
+                }
+                self.page_back = false;
+                self.body_end = self.body_start + f.bodyBytes(description[self.body_start..], body_style, width, 2 * h);
+                try f.cell(body, .{ x, y, width, 2 * h }, body_style, description[self.body_start..self.body_end], "", true, false);
+                y += 2 * h;
+                if (paged) {
+                    const prev = self.body_start != 0;
+                    const next = self.body_end < description.len;
+                    const disabled = ui.resolve(app, .caption, .{});
+                    try f.cell(previous_page, .{ x, y, width / 2, h }, if (prev) button else disabled, "Previous", "", prev, false);
+                    try f.cell(next_page, .{ x + width / 2, y, width / 2, h }, if (next) button else disabled, "Next", "", next, false);
+                    y += h;
+                }
+            }
+            for (0..visible) |j| {
+                const i = self.first + @as(u32, @intCast(j));
+                const enabled = c.get(app, 4, i) != 0;
+                const active = enabled and i == selected;
+                const s = ui.resolve(app, if (!enabled) .caption else if (active) .submit else .link, .{});
+                const title = c.text(app, 2, i);
+                // Runtime slices may be transient. Copy before asking for the hint.
+                var copy: [ui.max_value_bytes]u8 = undefined;
+                const n = a11y.utf8SafePrefixLen(title, copy.len);
+                @memcpy(copy[0..n], title[0..n]);
+                try f.cell(first_result + i, .{ x, y, width, h }, s, copy[0..n], if (enabled) c.text(app, 3, i) else "", enabled, active);
+                y += h;
+            }
+        }
+        if (toast_h > 0) {
+            const s = ui.resolve(app, if (c.get(app, 6, 0) != 0) .alert else .status, .{});
+            const h = toast_h;
+            if (m != 0) area[3] += h;
+            try f.cell(toast, .{ area[0], area[1] + area[3] - h, area[2], h }, s, c.text(app, 4, 0), "Dismiss", true, false);
+        }
+        if (b.truncated) return error.BufferFull;
+        self.actions.publish(f.items[0..f.n]);
+        self.actions.clearFocus();
+        if (f.focus != 0) try self.actions.focusById(f.focus);
+    }
+};
+
+fn dp(value: anytype) f32 {
+    return @floatFromInt(value);
+}
+fn color(v: u32) theme.Color {
+    var c: theme.Color = undefined;
+    inline for (0..4) |i| c[i] = dp((v >> ((3 - i) * 8)) & 255) / 255;
+    return c;
+}
+
+const Frame = struct {
+    app: ui.App,
+    b: *kit.DrawBuilder,
+    scale: f32,
+    items: [a11y.MAX_SURFACE_ACTIONS]Item = undefined,
+    n: usize = 0,
+    focus: u32 = 0,
+
+    fn style(self: *Frame, s: ui.Resolved) atlas.TextStyle {
+        return .{ .px_height = atlas.clampFontPxHeight(@intFromFloat(std.math.clamp(@round(dp(s.font_size) * self.scale), 8, 64))), .color = color(s.foreground), .weight = if (s.weight >= 700) .bold else if (s.weight >= 600) .semibold else if (s.weight >= 500) .medium else .regular };
+    }
+    fn box(self: *Frame, id: u32, r: Rect, s: ui.Resolved) !void {
+        try self.b.rectId(r[0], r[1], r[2], r[3], color(s.background), color(s.border), dp(s.border_width), dp(s.radius), id);
+    }
+    // Use the same glyph advances, word boundaries and line height as
+    // DrawBuilder.paragraph. Keep every visible page within its accessibility
+    // label and make progress even when one glyph exceeds the available width.
+    fn bodyBytes(self: *Frame, text: Text, s: ui.Resolved, width: f32, height: f32) usize {
+        const t = self.style(s);
+        const line = @max(dp(t.px_height) + 4, t.lineHeightPx());
+        const w = width - 2 * @min(dp(s.padding), width / 4);
+        const limit = a11y.utf8SafePrefixLen(text, @sizeOf(@FieldType(Item, "label")));
+        var pos: usize = 0;
+        var y: f32 = 0;
+        while (pos < limit and (pos == 0 or y + dp(t.px_height) <= height + 0.5) and y < 8 * line) : (y += line) {
+            while (pos < limit and text[pos] == ' ') pos += 1;
+            const start = pos;
+            var word = pos;
+            var used: f32 = 0;
+            var prev: ?u21 = null;
+            while (pos < limit and text[pos] != '\n') {
+                const step = atlas.decodeOneUtf8(text[pos..]);
+                used += self.b.atlas.measureCodepointStep(prev, step.cp, t);
+                if (used > w and pos != start) {
+                    if (word > start) pos = word;
+                    break;
+                }
+                if (text[pos] == ' ') word = pos;
+                prev = step.cp;
+                pos += step.len;
+            }
+            while (pos < limit and text[pos] == ' ') pos += 1;
+            if (pos < limit and text[pos] == '\n') pos += 1;
+        }
+        return pos;
+    }
+
+    fn cell(self: *Frame, id: u32, bounds: Rect, s: ui.Resolved, title: Text, hint: Text, enabled: bool, active: bool) !void {
+        const r = kit.intersectRects(bounds, self.b.currentClip().?);
+        if (r[2] <= 0 or r[3] <= 0) return;
+        try self.box(id, r, s);
+        const t = self.style(s);
+        const pad = @min(dp(s.padding), r[2] / 4);
+        const width = r[2] - 2 * pad;
+        const tail = @min(width * 0.45, self.b.atlas.measureTextStyled(hint, t));
+        const y = r[1] + @max(0, (r[3] - t.lineHeightPx()) / 2);
+        if (id == body) {
+            _ = try self.b.paragraph(r[0] + pad, r[1], width, r[3], title, t, 8);
+        } else {
+            const w = @max(0, width - tail - if (tail > 0) dp(t.px_height) / 2 else @as(f32, 0));
+            const offset = if (id == query) @min(0, w - self.b.atlas.measureTextStyled(title, t)) else 0;
+            try self.b.emitTextStyled(title, r[0] + pad + offset, y, t, .{ r[0] + pad, r[1], w, r[3] });
+            if (tail > 0) {
+                const x = r[0] + r[2] - pad - tail;
+                try self.b.emitTextStyled(hint, x, y, t, .{ x, r[1], tail, r[3] });
+            }
+        }
+        if (active) {
+            try self.b.focusRing(r[0], r[1], r[2], r[3], dp(s.radius), color((self.app.tokens orelse ui.Tokens{}).focusColor()));
+            if (self.focus == 0) self.focus = id;
+        }
+        if (enabled and id != body) self.b.registerCursor(r[0], r[1], r[2], r[3], if (id == query) .text else .pointer);
+        const caps: u16 = if (id == body) Item.CAP_INSPECT else if (id == query) Item.DEFAULT_UI_INPUT_CAPS else if (enabled) Item.DEFAULT_UI_BUTTON_CAPS else 0;
+        var buf: [128]u8 = undefined;
+        const prefix: Text = switch (id) {
+            query => "Search ",
+            dismiss => "Close ",
+            toast => "Dismiss ",
+            else => "",
+        };
+        @memcpy(buf[0..prefix.len], prefix);
+        const n = @min(title.len, buf.len - prefix.len);
+        @memcpy(buf[prefix.len..][0..n], title[0..n]);
+        self.items[self.n] = Item.initWithCaps(id, buf[0 .. prefix.len + n], caps, enabled, r);
+        self.items[self.n].checked = active and id >= first_result;
+        self.n += 1;
+    }
+};
+
+test "launcher, committed UTF-8, clipped selection and control activation" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 140, 1);
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{ .name = "Test", .pages = &.{ .{ .title = "Home", .path = "/", .children = &.{.{ .link = .{ .id = 1, .label = "Next", .path = "/next" } }} }, .{ .title = "Next", .path = "/next", .children = &.{} } } }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    const slot: Rect = .{ 10, 10, 120, 44 };
+    try c.draw(&in, vp, &b, slot);
+    try t.expectEqual(0, c.actions.count);
+    in.app.commands = &.{
+        .{ .id = 10, .title = "One", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Two", .action = .{ .activate = 1 } },
+        .{ .id = 12, .title = "Three", .action = .{ .activate = 1 } },
+    };
+    try c.draw(&in, vp, &b, slot);
+    _ = try c.desktop(&in, .{ .pointer_down = .{ .x = 30, .y = 30, .button = 0 } }, false);
+    _ = try c.desktop(&in, .{ .pointer_up = .{ .x = 30, .y = 30, .button = 0 } }, false);
+    try t.expectEqual(1, c.mode(in.app));
+    _ = try c.desktop(&in, .{ .ime_commit = "é" }, false);
+    try t.expectEqualStrings("é", c.commands.text(in.app, 6, 0));
+    _ = try c.desktop(&in, .backspace, false);
+    try t.expectEqualStrings("", c.commands.text(in.app, 6, 0));
+    _ = try c.key(&in, 40, 0, false);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(c.actions.findById(query).?.canFocus());
+    try t.expect(c.actions.findById(first_result) == null);
+    const item = c.actions.findById(first_result + 1).?;
+    try t.expect(item.rect[1] + item.rect[3] <= 140);
+    const p = item.centerLogical();
+    const effect = (try c.tap(&in, p[0], p[1])).?;
+    try t.expect(effect == .navigate);
+    try t.expectEqual(1, state.page);
+    try t.expectEqual(0, b.clip_depth);
+    try t.expect(try c.tick(&in, 10) == null);
+}
+
+test "touch and keyboard page a long popover without losing UTF-8, focus or the selected action" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(205, 228, 1);
+    const slot: Rect = .{ 10, 10, 120, 44 };
+    const sample = "A narrow column wraps by words.\nA very long word: 123456789012345678901234567890123456789012345678901234567890" ++
+        "\nLast line " ++ "\xc3\xa9\xe6\xbc\xa2" ++ " and another line for the next page.\nEnd.";
+    var text: [4096]u8 = @splat('x');
+    @memcpy(text[0..sample.len], sample);
+    @memcpy(text[4091..], "\xc3\xa9\xe6\xbc\xa2");
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }},
+        .commands = &.{
+            .{ .id = 1, .title = "Details", .action = .{ .popover = .{ .title = "Details", .body = &text, .items = &.{2} } } },
+            .{ .id = 2, .title = "Save", .action = .{ .toast = .{ .title = "Saved" } } },
+        },
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    _ = try c.event(&in, 1, 0, "");
+    _ = try c.event(&in, 3, 0, "");
+    var pos: usize = 0;
+    var pages: usize = 0;
+    while (true) {
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, slot);
+        const part = c.actions.findById(body).?;
+        const label = part.labelSlice();
+        try t.expect(label.len > 0 and std.unicode.utf8ValidateSlice(label));
+        try t.expectEqualStrings(text[pos..][0..label.len], label);
+        try t.expect(!part.canInvoke() and part.enabled);
+        try t.expectEqual(pos != 0, c.actions.findById(previous_page).?.enabled);
+        try t.expect(c.actions.findById(first_result).?.focused);
+        try t.expectEqual(2, c.mode(in.app));
+        try t.expectEqual(0, c.remainingMs(in.app));
+        pos += label.len;
+        pages += 1;
+        const next = c.actions.findById(next_page).?;
+        const point = next.centerLogical();
+        if (!next.enabled) {
+            _ = try c.tap(&in, point[0], point[1]);
+            try t.expectEqual(2, c.mode(in.app));
+            break;
+        }
+        const e = (try c.tap(&in, point[0], point[1])).?;
+        try t.expect(e == .none);
+    }
+    try t.expectEqual(text.len, pos);
+    try t.expect(pages >= 64);
+    while (pages > 1) : (pages -= 1) {
+        const end = c.body_start;
+        _ = try c.desktop(&in, .{ .key_chord = .{ .key = .arrow_left, .mods = 0 } }, false);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, slot);
+        try t.expectEqual(end, c.body_end);
+    }
+    try t.expectEqual(0, c.body_start);
+    _ = try c.key(&in, 34, 0, false);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(c.body_start > 0);
+    _ = try c.key(&in, 13, 0, false);
+    try t.expectEqual(0, c.mode(in.app));
+    try t.expect(c.remainingMs(in.app) > 0);
+}

@@ -9,3 +9,7 @@ comptime {
     if (capacity == 0) @compileError("views_capacity must be positive");
     burin.html.exportViews(render, capacity);
 }
+var command_state: burin.ui.State = .{};
+comptime {
+    @import("component_command_exports.zig").Host(&command_state).expose(true);
+}

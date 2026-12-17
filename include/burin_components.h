@@ -44,6 +44,20 @@ int burin_ui_activate(uint32_t id);
 const char *burin_ui_path(void);
 const char *burin_ui_body(void);
 void burin_ui_reset(void);
+// Commands share the mounted view lifetime. All calls run on the UI thread.
+// Events: 1 open(opener), 2 filter(UTF-8), 3 choose(index), 4 dismiss,
+// 5 key, 6 advance(ms), 7 dismiss notice, 8 select(index).
+// Key: ASCII lowercase/digit or 13/27/38/40, plus Shift/Ctrl/Alt/Meta in
+// bits 8..11, editable in bit 12. Hosts suppress repeats and IME composition.
+// Returns 0 ignored, 1 refresh command UI, 2 activate get(10,0) normally.
+int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32_t len);
+// 0 enabled, 1 mode (0 closed, 1 palette, 2 popover), 2 count, 3 selected,
+// 4 enabled[index], 5 notice ID, 6 urgent, 7 anchor, 8 remaining ms,
+// 9 focus return ID, 10 activation target.
+uint32_t burin_ui_command_get(uint32_t kind, uint32_t index);
+// Borrow until next text call. 0 launcher, 1 heading, 2 row, 3 binding,
+// 4 notice, 5 popover body, 6 current query.
+const char *burin_ui_command_text(uint32_t kind, uint32_t index);
 #ifdef __cplusplus
 }
 #endif

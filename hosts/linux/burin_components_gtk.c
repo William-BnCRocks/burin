@@ -9,9 +9,19 @@ typedef struct {
     GtkWidget *viewport;
     void (*effect)(int, const char *, const char *);
     guint rejected;
+    GtkWidget *root, *window, *launcher, *popup, *opener;
+    GtkWidget *title, *query, *body, *results, *list, *toast, *notice;
+    guint mode, sequence, timer;
+    gint64 last_tick;
+    gboolean syncing;
+    guint8 pressed[256];
 } BurinGtkView;
 
 static void burin_gtk_render(BurinGtkView *view);
+
+static void refresh_commands(BurinGtkView *v);
+static void refresh_toast(BurinGtkView *v);
+static void preedit(GtkWidget *, const char *, gpointer);
 
 static void burin_gtk_message(BurinGtkView *view, const char *message) {
     gtk_label_set_text(GTK_LABEL(view->message), message ? message : "");
@@ -88,11 +98,19 @@ static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
     guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "burin-id"));
     int action = burin_ui_activate(id);
     burin_gtk_message(view, NULL);
+    if (action == 1) {
+        // A route change can replace the anchor and focus target.
+        if (view->popup && view->mode) {
+            view->syncing = TRUE;
+            gtk_popover_set_relative_to(GTK_POPOVER(view->popup), view->launcher);
+            view->syncing = FALSE;
+        }
+        burin_gtk_render(view);
+    }
+    refresh_commands(view);
     switch (action) {
     case 0:
-        break;
     case 1:
-        burin_gtk_render(view);
         break;
     case 2:
     case 3:
@@ -148,6 +166,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
     GtkWidget *label = burin_gtk_label(e->text, e->align);
     if (burin_ui_password(e->id)) {
         GtkWidget *entry = gtk_entry_new();
+        g_signal_connect(entry, "preedit-changed", G_CALLBACK(preedit), NULL);
         gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
         gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_PASSWORD);
         gtk_entry_set_alignment(GTK_ENTRY(entry), e->align == 1 ? 0.5f : e->align == 2 ? 1.f : 0.f);
@@ -175,6 +194,8 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
     burin_gtk_style(editor, e);
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), e->min_height);
 
+    g_object_set_data(G_OBJECT(editor), "burin-id", GUINT_TO_POINTER(e->id));
+    g_signal_connect(editor, "preedit-changed", G_CALLBACK(preedit), NULL);
     GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
     gtk_text_buffer_set_text(buffer, e->value ? e->value : "", -1);
     g_object_set_data(G_OBJECT(buffer), "burin-id", GUINT_TO_POINTER(e->id));
@@ -644,6 +665,335 @@ static void burin_gtk_render(BurinGtkView *view) {
     burin_gtk_message(view, "Unable to display this page.");
 }
 
+// Numeric selectors for command_get, command_text and command_event respectively.
+enum {
+    GTK_CMD_PRESENT = 0, GTK_CMD_MODE = 1, GTK_CMD_COUNT = 2,
+    GTK_CMD_SELECTED = 3, GTK_CMD_ENABLED = 4, GTK_CMD_SEQUENCE = 5,
+    GTK_CMD_URGENT = 6, GTK_CMD_ANCHOR = 7, GTK_CMD_REMAINING = 8,
+    GTK_CMD_RESTORE = 9, GTK_CMD_TARGET = 10
+};
+enum {
+    GTK_CMD_LAUNCHER = 0, GTK_CMD_TITLE = 1, GTK_CMD_ITEM = 2,
+    GTK_CMD_SHORTCUT = 3, GTK_CMD_NOTICE = 4, GTK_CMD_BODY = 5,
+    GTK_CMD_QUERY = 6
+};
+enum {
+    GTK_CMD_OPEN = 1, GTK_CMD_CHANGE = 2, GTK_CMD_CHOOSE = 3,
+    GTK_CMD_DISMISS = 4, GTK_CMD_KEY = 5, GTK_CMD_TICK = 6,
+    GTK_CMD_CLEAR = 7, GTK_CMD_SELECT = 8
+};
+
+static GtkWidget *control(GtkWidget *widget, guint id) {
+    if (!id) return NULL;
+    if (GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), "burin-id")) == id)
+        return widget;
+    if (!GTK_IS_CONTAINER(widget)) return NULL;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(widget));
+    GtkWidget *found = NULL;
+    for (GList *p = children; p && !found; p = p->next)
+        found = control(p->data, id);
+    g_list_free(children);
+    return found;
+}
+
+static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text) {
+    gsize len = text ? strlen(text) : 0;
+    if (v->syncing || len > G_MAXUINT32) return FALSE;
+    int result = burin_ui_command_event(kind, arg, text, (uint32_t)len);
+    if (!result) return FALSE;
+    if (result == 2 && !v->rejected) {
+        GtkWidget *target = control(v->scroll, burin_ui_command_get(GTK_CMD_TARGET, 0));
+        if (GTK_IS_BUTTON(target) && gtk_widget_is_sensitive(target)) {
+            gtk_button_clicked(GTK_BUTTON(target));
+            return TRUE;
+        }
+    }
+    refresh_commands(v);
+    return TRUE;
+}
+
+static void command_click(GtkButton *button, BurinGtkView *v) {
+    if (GTK_WIDGET(button) == v->launcher)
+        command(v, GTK_CMD_OPEN, 0, NULL);
+    else
+        command(v, GTK_CMD_CLEAR, 0, NULL);
+}
+
+static void query_changed(GtkEntry *entry, BurinGtkView *v) {
+    // Rejecting an over-limit paste must also restore the visible filter,
+    // otherwise Enter could run an action from the previous query.
+    if (!v->syncing && !command(v, GTK_CMD_CHANGE, 0, gtk_entry_get_text(entry)))
+        refresh_commands(v);
+}
+
+static void preedit(GtkWidget *widget, const char *text, gpointer data) {
+    (void)data;
+    g_object_set_data(G_OBJECT(widget), "burin-composing", GINT_TO_POINTER(*text != 0));
+}
+
+static void closed(GtkPopover *popup, BurinGtkView *v) {
+    (void)popup;
+    if (v->mode) command(v, GTK_CMD_DISMISS, 0, NULL);
+}
+
+static void choose(GtkListBox *box, GtkListBoxRow *row, BurinGtkView *v) {
+    (void)box;
+    if (gtk_widget_is_sensitive(GTK_WIDGET(row)))
+        command(v, GTK_CMD_CHOOSE, gtk_list_box_row_get_index(row), NULL);
+}
+
+static void select_row(GtkListBox *box, GtkListBoxRow *row, BurinGtkView *v) {
+    (void)box;
+    if (row && !v->syncing && gtk_widget_is_sensitive(GTK_WIDGET(row))) {
+        guint index = gtk_list_box_row_get_index(row);
+        if (index != burin_ui_command_get(GTK_CMD_SELECTED, 0))
+            command(v, GTK_CMD_SELECT, index, NULL);
+    }
+}
+
+static gboolean tick(gpointer data) {
+    BurinGtkView *v = data;
+    gint64 now = g_get_monotonic_time();
+    guint elapsed = MIN((now - v->last_tick) / 1000, G_MAXUINT32);
+    v->timer = 0;
+    v->last_tick += (gint64)elapsed * 1000;
+    if (!burin_ui_command_get(GTK_CMD_SEQUENCE, 0) ||
+        !command(v, GTK_CMD_TICK, elapsed, NULL))
+        refresh_toast(v);
+    return G_SOURCE_REMOVE;
+}
+
+static void refresh_toast(BurinGtkView *v) {
+    guint sequence = burin_ui_command_get(GTK_CMD_SEQUENCE, 0);
+    if (sequence != v->sequence) {
+        if (v->timer) g_source_remove(v->timer);
+        v->timer = 0;
+        v->sequence = sequence;
+        v->last_tick = g_get_monotonic_time();
+        gtk_widget_hide(v->toast);
+        if (sequence) {
+            AtkObject *accessible = gtk_widget_get_accessible(v->notice);
+            atk_object_set_role(accessible, burin_ui_command_get(GTK_CMD_URGENT, 0) ? ATK_ROLE_ALERT : ATK_ROLE_STATUSBAR);
+            gtk_label_set_text(GTK_LABEL(v->notice), burin_ui_command_text(GTK_CMD_NOTICE, 0));
+            atk_object_set_name(accessible, gtk_label_get_text(GTK_LABEL(v->notice)));
+            gtk_widget_show(v->toast);
+            g_signal_emit_by_name(accessible, "visible-data-changed");
+        }
+    }
+    if (sequence && !v->timer) {
+        guint remaining = burin_ui_command_get(GTK_CMD_REMAINING, 0);
+        if (remaining) v->timer = g_timeout_add(remaining, tick, v);
+    }
+}
+
+static void refresh_commands(BurinGtkView *v) {
+    if (!v->launcher || v->syncing) return;
+    v->syncing = TRUE;
+    refresh_toast(v);
+    const char *launcher = burin_ui_command_text(GTK_CMD_LAUNCHER, 0);
+    if (g_strcmp0(launcher, gtk_button_get_label(GTK_BUTTON(v->launcher))))
+        gtk_button_set_label(GTK_BUTTON(v->launcher), launcher);
+    guint previous = v->mode;
+    v->mode = burin_ui_command_get(GTK_CMD_MODE, 0);
+    if (!v->mode) {
+        if (previous) {
+            guint id = burin_ui_command_get(GTK_CMD_RESTORE, 0);
+            gtk_widget_hide(v->popup);
+            GtkWidget *focus = control(v->scroll, id);
+            if (!focus) focus = v->opener;
+            gtk_widget_grab_focus(focus ? focus : v->launcher);
+            if (v->opener)
+                g_object_remove_weak_pointer(G_OBJECT(v->opener), (gpointer *)&v->opener);
+            v->opener = NULL;
+        }
+        v->syncing = FALSE;
+        return;
+    }
+    if (!previous && v->window) {
+        v->opener = gtk_window_get_focus(GTK_WINDOW(v->window));
+        if (v->opener)
+            g_object_add_weak_pointer(G_OBJECT(v->opener), (gpointer *)&v->opener);
+    }
+    GtkWidget *anchor = control(v->scroll, burin_ui_command_get(GTK_CMD_ANCHOR, 0));
+    gtk_popover_set_relative_to(GTK_POPOVER(v->popup), anchor ? anchor : v->launcher);
+    gtk_label_set_text(GTK_LABEL(v->title), burin_ui_command_text(GTK_CMD_TITLE, 0));
+    const char *title = gtk_label_get_text(GTK_LABEL(v->title));
+    atk_object_set_name(gtk_widget_get_accessible(v->popup), title);
+    atk_object_set_name(gtk_widget_get_accessible(v->query), title);
+    gtk_widget_set_visible(v->query, v->mode == 1);
+    if (v->mode == 1) {
+        const char *query = burin_ui_command_text(GTK_CMD_QUERY, 0);
+        if (g_strcmp0(query, gtk_entry_get_text(GTK_ENTRY(v->query))))
+            gtk_entry_set_text(GTK_ENTRY(v->query), query ? query : "");
+    }
+    if (v->mode == 2) gtk_label_set_text(GTK_LABEL(v->body), burin_ui_command_text(GTK_CMD_BODY, 0));
+    gtk_widget_set_visible(v->body, v->mode == 2 && *gtk_label_get_text(GTK_LABEL(v->body)));
+    guint count = burin_ui_command_get(GTK_CMD_COUNT, 0);
+    GtkListBox *list = GTK_LIST_BOX(v->list);
+    // Reuse rows to preserve GTK focus and pointer grabs during selection.
+    for (guint i = 0; i < count; i++) {
+        GtkListBoxRow *row = gtk_list_box_get_row_at_index(list, i);
+        if (!row) {
+            gtk_list_box_insert(list, gtk_label_new(NULL), -1);
+            row = gtk_list_box_get_row_at_index(list, i);
+            GtkLabel *label = GTK_LABEL(gtk_bin_get_child(GTK_BIN(row)));
+            gtk_label_set_xalign(label, 0);
+            gtk_label_set_ellipsize(label, PANGO_ELLIPSIZE_END);
+            gtk_widget_show_all(GTK_WIDGET(row));
+        }
+        gboolean enabled = burin_ui_command_get(GTK_CMD_ENABLED, i);
+        gtk_widget_set_sensitive(GTK_WIDGET(row), enabled);
+        char *name = g_strdup(burin_ui_command_text(GTK_CMD_ITEM, i));
+        const char *key = enabled ? burin_ui_command_text(GTK_CMD_SHORTCUT, i) : NULL;
+        char *label = g_strconcat(name ? name : "", key && *key ? "    " : "", key, NULL);
+        gtk_label_set_text(GTK_LABEL(gtk_bin_get_child(GTK_BIN(row))), label);
+        g_free(label);
+        g_free(name);
+    }
+    GtkListBoxRow *extra;
+    while ((extra = gtk_list_box_get_row_at_index(list, count)))
+        gtk_widget_destroy(GTK_WIDGET(extra));
+    gtk_widget_set_visible(v->results, count != 0);
+    GtkListBoxRow *selected = gtk_list_box_get_row_at_index(list, burin_ui_command_get(GTK_CMD_SELECTED, 0));
+    gtk_list_box_select_row(list, selected);
+    if (!previous) gtk_popover_popup(GTK_POPOVER(v->popup));
+    if (previous != v->mode) {
+        if (v->mode == 1) gtk_widget_grab_focus(v->query);
+        else if (selected) gtk_widget_grab_focus(GTK_WIDGET(selected));
+        else gtk_widget_grab_focus(v->body);
+    }
+    if (selected) {
+        GtkAllocation a;
+        gtk_widget_get_allocation(GTK_WIDGET(selected), &a);
+        gtk_adjustment_clamp_page(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->results)),
+                                  a.y, a.y + a.height);
+        g_signal_emit_by_name(gtk_widget_get_accessible(v->list), "active-descendant-changed",
+                              gtk_widget_get_accessible(GTK_WIDGET(selected)));
+    }
+    v->syncing = FALSE;
+}
+
+static gboolean key_event(GtkWindow *window, GdkEventKey *event, BurinGtkView *v) {
+    guint code = event->hardware_keycode;
+    if (code >= G_N_ELEMENTS(v->pressed)) code = 0;
+    if (event->type == GDK_KEY_RELEASE) {
+        v->pressed[code] = FALSE;
+        return FALSE;
+    }
+    GtkWidget *focus = gtk_window_get_focus(window);
+    if (!focus && !v->mode) return FALSE;
+    if (focus && focus != v->popup && !gtk_widget_is_ancestor(focus, v->root) &&
+        !gtk_widget_is_ancestor(focus, v->popup)) return FALSE;
+    if (focus && g_object_get_data(G_OBJECT(focus), "burin-composing")) return FALSE;
+    guint key = gdk_keyval_to_lower(event->keyval);
+    guint state = event->state;
+    guint mods = (state & GDK_SHIFT_MASK ? 256 : 0) |
+                 (state & GDK_CONTROL_MASK ? 512 : 0) |
+                 (state & GDK_MOD1_MASK ? 1024 : 0) |
+                 (state & (GDK_META_MASK | GDK_SUPER_MASK | GDK_MOD4_MASK) ? 2048 : 0);
+    switch (key) {
+    case GDK_KEY_Return: case GDK_KEY_KP_Enter: key = 13; break;
+    case GDK_KEY_Escape: key = 27; break;
+    case GDK_KEY_Up: case GDK_KEY_KP_Up: key = 38; break;
+    case GDK_KEY_Down: case GDK_KEY_KP_Down: key = 40; break;
+    default:
+        if (!(mods & (512 | 1024 | 2048)) || key > 127 || !g_ascii_isalnum(key))
+            return FALSE;
+    }
+    if (GTK_IS_EDITABLE(focus) || GTK_IS_TEXT_VIEW(focus)) {
+        // Leave caret movement, newlines and IME input to the editor.
+        if (!v->mode && !mods && key != 27) return FALSE;
+        mods |= 4096;
+    }
+    if (code && v->pressed[code]) return TRUE;
+    gboolean handled = command(v, GTK_CMD_KEY, key | mods, NULL);
+    if (code && handled) v->pressed[code] = TRUE;
+    return handled;
+}
+
+static gboolean clear_keys(GtkWidget *window, GdkEventFocus *event, BurinGtkView *v) {
+    (void)window;
+    (void)event;
+    memset(v->pressed, 0, sizeof v->pressed);
+    return FALSE;
+}
+
+static void hierarchy(GtkWidget *root, GtkWidget *old, BurinGtkView *v) {
+    (void)old;
+    if (v->window) g_signal_handlers_disconnect_by_data(v->window, v);
+    GtkWidget *top = gtk_widget_get_toplevel(root);
+    v->window = GTK_IS_WINDOW(top) ? top : NULL;
+    if (v->window) {
+        g_signal_connect(top, "key-press-event", G_CALLBACK(key_event), v);
+        g_signal_connect(top, "key-release-event", G_CALLBACK(key_event), v);
+        g_signal_connect(top, "focus-out-event", G_CALLBACK(clear_keys), v);
+    }
+}
+
+static void cleanup(GtkWidget *root, BurinGtkView *v) {
+    (void)root;
+    v->syncing = TRUE;
+    if (v->window) g_signal_handlers_disconnect_by_data(v->window, v);
+    v->window = NULL;
+    if (v->timer) g_source_remove(v->timer);
+    if (v->opener) g_object_remove_weak_pointer(G_OBJECT(v->opener), (gpointer *)&v->opener);
+    gtk_widget_destroy(v->popup);
+    g_object_unref(v->popup);
+}
+
+static void setup_commands(GtkWidget *root, BurinGtkView *v) {
+    v->root = root;
+    v->launcher = gtk_button_new();
+    gtk_widget_set_halign(v->launcher, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(root), v->launcher, FALSE, TRUE, 0);
+    v->popup = g_object_ref_sink(gtk_popover_new(v->launcher));
+    gtk_popover_set_position(GTK_POPOVER(v->popup), GTK_POS_BOTTOM);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 8);
+    gtk_container_add(GTK_CONTAINER(v->popup), box);
+    v->title = burin_gtk_label(NULL, 0);
+    v->query = gtk_entry_new();
+    v->body = burin_gtk_label(NULL, 0);
+    gtk_widget_set_can_focus(v->body, TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(v->body), 42);
+    v->results = gtk_scrolled_window_new(NULL, NULL);
+    GtkScrolledWindow *scroller = GTK_SCROLLED_WINDOW(v->results);
+    gtk_scrolled_window_set_policy(scroller, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_max_content_height(scroller, 300);
+    gtk_scrolled_window_set_propagate_natural_height(scroller, TRUE);
+    gtk_scrolled_window_set_min_content_width(scroller, 240);
+    v->list = gtk_list_box_new();
+    gtk_container_add(GTK_CONTAINER(scroller), v->list);
+    gtk_container_add(GTK_CONTAINER(box), v->title);
+    gtk_container_add(GTK_CONTAINER(box), v->query);
+    gtk_container_add(GTK_CONTAINER(box), v->body);
+    gtk_container_add(GTK_CONTAINER(box), v->results);
+    gtk_widget_show_all(box);
+    atk_object_add_relationship(gtk_widget_get_accessible(v->query), ATK_RELATION_CONTROLLER_FOR,
+                                gtk_widget_get_accessible(v->list));
+
+    v->toast = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    v->notice = burin_gtk_label(NULL, 0);
+    GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_BUTTON);
+    atk_object_set_name(gtk_widget_get_accessible(close), "Dismiss notification");
+    gtk_box_pack_start(GTK_BOX(v->toast), v->notice, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(v->toast), close);
+    gtk_widget_show(v->notice);
+    gtk_widget_show(close);
+    gtk_widget_set_no_show_all(v->toast, TRUE);
+    gtk_box_pack_end(GTK_BOX(root), v->toast, FALSE, TRUE, 0);
+
+    g_signal_connect(root, "hierarchy-changed", G_CALLBACK(hierarchy), v);
+    g_signal_connect(root, "destroy", G_CALLBACK(cleanup), v);
+    g_signal_connect(v->launcher, "clicked", G_CALLBACK(command_click), v);
+    g_signal_connect(close, "clicked", G_CALLBACK(command_click), v);
+    g_signal_connect(v->popup, "closed", G_CALLBACK(closed), v);
+    g_signal_connect(v->query, "changed", G_CALLBACK(query_changed), v);
+    g_signal_connect(v->query, "preedit-changed", G_CALLBACK(preedit), NULL);
+    g_signal_connect(v->list, "row-activated", G_CALLBACK(choose), v);
+    g_signal_connect(v->list, "row-selected", G_CALLBACK(select_row), v);
+}
+
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *)) {
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     BurinGtkView *view = g_new0(BurinGtkView, 1);
@@ -656,7 +1006,9 @@ GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *))
     view->viewport = gtk_viewport_new(NULL, NULL);
     gtk_container_add(GTK_CONTAINER(view->scroll), view->viewport);
     gtk_box_pack_start(GTK_BOX(root), view->message, FALSE, TRUE, 0);
+    if (burin_ui_command_get(GTK_CMD_PRESENT, 0)) setup_commands(root, view);
     gtk_box_pack_start(GTK_BOX(root), view->scroll, TRUE, TRUE, 0);
     burin_gtk_render(view);
+    refresh_commands(view);
     return root;
 }

@@ -58,7 +58,16 @@ pub const Node = union(enum) {
     hidden: Hidden,
 };
 pub const Page = struct { path: Text, title: Text, children: []const Node };
+pub const interactions = @import("component_interactions.zig");
+pub const command_draw = @import("component_command_draw.zig");
+pub const Command = interactions.Command;
+pub const CommandState = interactions.State;
+pub const commands = @import("component_commands.zig");
+pub const overlays = @import("component_overlays.zig");
 pub const App = struct {
+    commands: []const Command = &.{},
+    command_label: Text = "Commands",
+    palette_key: ?u8 = 'k',
     name: Text,
     tokens: ?Tokens = null,
     styles: []const Rule = &.{},
@@ -503,6 +512,7 @@ pub fn validateStatic(app: App) !void {
 
 pub fn validate(app: App) !void {
     try name(app.name);
+    try interactions.validate(app);
     for (app.styles) |rule| try validStyle(rule.style);
     if (app.pages.len == 0) return error.MissingPage;
     var c = Check{ .app = app };
@@ -583,6 +593,16 @@ pub const State = struct {
     pub fn isChoice(self: *const State, app: App, id: u32) bool {
         const hit = self.visible(app, id) orelse return false;
         return hit.node == .checkbox or hit.node == .select;
+    }
+    /// Commands can only invoke controls on the active page or persistent shell.
+    pub fn canActivate(app: App, page: usize, id: u32) bool {
+        if (id == 0 or page >= app.pages.len) return false;
+        for (app.navigation) |l| if (l.id == id) return true;
+        const hit = find(app.pages[page].children, id, null) orelse find(app.panel, id, null) orelse return false;
+        return switch (hit.node) {
+            .link, .checkbox, .select, .submit => true,
+            else => false,
+        };
     }
     fn visible(self: *const State, app: App, id: u32) ?Control {
         if (self.page >= app.pages.len or id == 0) return null;
@@ -1120,4 +1140,9 @@ test "512 unique actions and 64 edited fields coexist without aliasing" {
     try t.expectEqual(max_ids, (try state.activate(app, max_ids)).submit.button.id);
     form[0].form.children = &items;
     try t.expectError(error.TooManyActions, validate(app));
+}
+test {
+    _ = command_draw;
+    _ = commands;
+    _ = overlays;
 }
