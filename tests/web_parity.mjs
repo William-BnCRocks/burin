@@ -894,6 +894,103 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     };
   };
 
+  // A permanently busy GPU must never accumulate Wasm views or block the
+  // state producer. Only fresh bytes are submitted once capacity returns.
+  {
+    const canvas = makeAsyncFakeCanvas();
+    const island = new dom.BurinWebGL2Island(canvas);
+    const gl = island.gl;
+    let serial = 0, completed = 0, flushes = 0, failCreate = false, failWait = false;
+    const deleted = [], uploaded = [];
+    Object.assign(gl, {
+      SYNC_GPU_COMMANDS_COMPLETE: 1, TIMEOUT_EXPIRED: 2, ALREADY_SIGNALED: 3,
+      CONDITION_SATISFIED: 4, WAIT_FAILED: 5,
+      fenceSync: (kind, flags) => {
+        assert.equal(kind, 1);
+        assert.equal(flags, 0);
+        return failCreate ? null : { id: ++serial };
+      },
+      clientWaitSync: ({ id }, flags, timeout) => {
+        assert.equal(flags, 0);
+        assert.equal(timeout, 0);
+        if (failWait) return gl.WAIT_FAILED;
+        return id <= completed ? (id % 2 ? gl.CONDITION_SATISFIED : gl.ALREADY_SIGNALED) : gl.TIMEOUT_EXPIRED;
+      },
+      deleteSync: ({ id }) => deleted.push(id),
+      flush: () => ++flushes,
+      bufferData: (_, bytes) => uploaded.push(bytes[0]),
+    });
+    const bytes = new Uint8Array(128);
+    const offer = n => {
+      bytes[0] = n;
+      return island.tryDrawInstances(120, 80, bytes);
+    };
+    assert.equal(offer(1), true);
+    assert.equal(offer(2), true);
+    for (let i = 3; i <= 100; i++) assert.equal(offer(i), false);
+    assert.deepEqual(uploaded, [1, 2]);
+    assert.equal(flushes, 2);
+    completed = 1;
+    assert.equal(offer(101), true);
+    assert.deepEqual(uploaded, [1, 2, 101]);
+    assert.deepEqual(deleted, [1]);
+    for (let cycle = 0; cycle < 3; cycle++) {
+      island.suspend();
+      assert.equal(offer(102), false);
+      assert.equal(island.resume(), true);
+      assert.equal(offer(102), false, "resume must not open a third in-flight slot");
+      assert.deepEqual(deleted, [1], "same-context suspension retains busy fences");
+      assert.equal(flushes, 3);
+    }
+    completed = 3;
+    assert.equal(offer(103), true);
+    assert.deepEqual(deleted, [1, 2, 3]);
+    canvas.triggerContextLost();
+    assert.equal(offer(104), false);
+    canvas.triggerContextRestored();
+    assert.equal(offer(105), true);
+    assert.deepEqual(deleted, [1, 2, 3], "do not delete old-context syncs");
+    completed = 5;
+    failCreate = true;
+    assert.equal(offer(106), true);
+    assert.equal(offer(107), false);
+    island.suspend();
+    assert.equal(island.resume(), true);
+    failCreate = false;
+    assert.equal(offer(108), false, "retry a missing barrier without another draw");
+    completed = 6;
+    assert.equal(offer(109), true);
+    assert.equal(offer(110), true);
+    const draws = uploaded.length;
+    failWait = true;
+    assert.equal(offer(111), false);
+    assert.equal(offer(112), false);
+    failWait = false;
+    assert.equal(offer(113), false, "issue one barrier covering both failed polls");
+    assert.equal(serial, 9);
+    for (let i = 0; i < 3; i++)
+      assert.equal(offer(114), false, "a pending recovery barrier must not admit a third frame");
+    assert.equal(uploaded.length, draws);
+    assert.equal(serial, 9, "timeouts must reuse the same barrier");
+    failWait = true;
+    assert.equal(offer(115), false, "the recovery fence can also fail");
+    failWait = false;
+    assert.equal(offer(116), false);
+    island.suspend();
+    assert.equal(island.resume(), true);
+    assert.equal(offer(117), false);
+    assert.equal(uploaded.length, draws);
+    completed = 10;
+    assert.equal(offer(118), true);
+    island.suspend();
+    assert.deepEqual(deleted, [1, 2, 3, 5, 6, 7, 8, 9, 10]);
+    island.destroy();
+    island.destroy();
+    assert.equal(offer(119), false);
+    assert.deepEqual(deleted, [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]);
+    assert.deepEqual(uploaded, [1, 2, 101, 103, 105, 106, 109, 110, 118]);
+  }
+
   const c1 = makeAsyncFakeCanvas();
   const c2 = makeAsyncFakeCanvas();
   const c3 = makeAsyncFakeCanvas();

@@ -15,10 +15,11 @@
 #include <dispatch/dispatch.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "burin_macos_host.h"
 
 #define BURIN_MACOS_MAX_FB_DIM 8192U
-#define BURIN_MACOS_FRAME_RING 3U
+#define BURIN_MACOS_FRAME_RING 2U
 
 typedef struct {
     float size[2];
@@ -347,6 +348,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     id<MTLBuffer>        _emptyBandBuf;
     dispatch_semaphore_t _frameSema;
     uint32_t             _frameSlot;
+    uint64_t             _lastStepNs;
     uint8_t             *_cpuBgra;
     size_t               _cpuBgraCap;
     NSMutableString     *_markedText;
@@ -531,12 +533,15 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         }
     }
 
-    uint32_t count = burin_kernel_step(self.kernel, 8333333ULL);
+    // Sample only when stepping. A busy ring or unavailable drawable leaves
+    // the previous timestamp intact, so the next frame catches up.
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t elapsed = _lastStepNs ? now - _lastStepNs : 8333333ULL;
+    _lastStepNs = now;
+    uint32_t count = burin_kernel_step(self.kernel, elapsed);
     const BurinInstance *insts = burin_kernel_draw_list_ptr(self.kernel);
     uint32_t max_kernel_insts = has_cpu_frame ? 4095U : 4096U;
     if (count > max_kernel_insts) count = max_kernel_insts;
-
-    _frameSlot = (_frameSlot + 1U) % BURIN_MACOS_FRAME_RING;
 
     BurinInstance *dst = (BurinInstance *)curBuf.contents;
     uint32_t total_count = 0;
@@ -597,6 +602,8 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     [enc endEncoding];
     [cmd presentDrawable:drawable];
     [cmd commit];
+    // A failed allocation must not advance onto a slot still in flight.
+    _frameSlot = (_frameSlot + 1U) % BURIN_MACOS_FRAME_RING;
 }
 
 /* --- AppKit Mouse & Keyboard Forwarding --- */
