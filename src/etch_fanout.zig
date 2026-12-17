@@ -253,15 +253,35 @@ pub const EtchFanout = struct {
     pub fn readLatest(self: *EtchFanout, client_id: u32, out: []u8) !?Delivery {
         const i = try self.memberIndex(client_id);
         if (!self.available(i)) return null;
-        const member = &self.members[i];
         const len = self.packetLen();
         if (out.len < len) return error.BufferTooSmall;
         if (overlaps(self.storage, out[0..len])) return error.OverlappingBuffers;
-        const skipped = self.published - member.consumed - 1;
         @memcpy(out[0..len], self.storage[0..len]);
+        const skipped = self.consumeLatest(i);
+        return .{ .bytes = out[0..len], .header = self.latest, .coalesced = skipped };
+    }
+
+    /// Drain one unmasked RFC 6455 binary frame without a socket or a second
+    /// payload copy. Requires the Sluice realtime module. Reserve up to ten
+    /// bytes beyond the packet size. A short buffer leaves the cursor intact.
+    /// Keep the returned bytes until the transport completes the send. For a
+    /// dropped H.264 delivery call resetDecoder before draining again.
+    pub fn readLatestWs(self: *EtchFanout, client_id: u32, out: []u8) !?Delivery {
+        const i = try self.memberIndex(client_id);
+        if (!self.available(i)) return null;
+        if (overlaps(self.storage, out)) return error.OverlappingBuffers;
+        const packet = self.storage[0..self.packetLen()];
+        const frame = try @import("realtime").encodeServerFrame(.binary, true, packet, out);
+        const skipped = self.consumeLatest(i);
+        return .{ .bytes = frame, .header = self.latest, .coalesced = skipped };
+    }
+
+    fn consumeLatest(self: *EtchFanout, i: usize) u64 {
+        const member = &self.members[i];
+        const skipped = self.published - member.consumed - 1;
         member.consumed = self.published;
         if (self.video) |*video| video.ready[i] = true;
-        return .{ .bytes = out[0..len], .header = self.latest, .coalesced = skipped };
+        return skipped;
     }
 
     /// An empty value withdraws the publisher's state without unsubscribing.

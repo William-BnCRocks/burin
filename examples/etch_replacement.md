@@ -132,3 +132,55 @@ is reconciled. Never call activate directly on a session owned by this
 receiver. On reconnect send the most recent `reconnect()` packet if present.
 The browser implementation uses the same route, CRC, sequence and retry
 rules as Zig. The socket, trust policy and frame scheduler belong to the host.
+
+## Proposal for opt-in artifact staging
+
+This is a draft for Etch owner review. Production replacement v1 selects
+resident sets only. The [native delivery trial](../tests/live_refresh/README.md#remote-native-delivery)
+appends bytes to an offer for benchmarking. Do not send that format to a v1
+receiver or change its fixed 96-byte record.
+
+A host with an authenticated Etch session could stage missing artifacts on
+a separate reliable stream before using the existing offer. The transport,
+storage and approval decisions stay in the host. No UI frame waits for a
+network read. No peer can nominate a URL or install an approval.
+
+1. Both endpoints explicitly agree on staging support for one authenticated
+   route and lifetime. Without mutual support, use resident sets only.
+   An absent module leaves the current UI live. Never infer support from a
+   payload length, client platform or failed selection.
+2. The receiver checks a local manifest for the exact route, set ID, complete
+   version and ordered module names, lengths and SHA-256 digests. Reject an
+   unknown set before allocating space. Cap module count, bytes per module,
+   total staged bytes across routes, concurrent transfers and elapsed time.
+   Use the lower of advertised and local limits. Reserve the entire set budget
+   first. Keep at most one transfer per route.
+3. The receiver requests only missing approved modules. Bind every chunk to
+   the lifetime, transfer, module and next offset. Reject gaps, overlap and
+   excess bytes. An interrupted transfer discards partial bytes and releases
+   its reservation. A retry starts a fresh transfer. Ignore late completions
+   from a retired lifetime.
+4. Verify every module before publishing the complete immutable set to the
+   local registry on its owner thread. Recheck approval and lifetime there.
+   Pin storage through preparation and use. Staging success reports availability
+   only. It neither advances the selector sequence nor acknowledges activation.
+5. Send the ordinary v1 offer against the current live generation. The existing
+   receiver owns migration, pending effects and activation between frames.
+   Keep the last good UI serving input on any failure. After a lost activation
+   reply use the original reconnect and retry rules, never a second migration.
+
+### Decisions and acceptance evidence
+
+Before enabling this lane, agree with Etch owners on capability discovery,
+stream binding, record encoding, budget defaults, expiry and cancellation.
+Define explicit outcomes for denial, exhaustion and a lost staging receipt.
+A staged set must remain distinguishable from a live one on every retry.
+
+Use the native sender and receiver above as a control. Keep a v1-only peer
+connected alongside a staging peer. Delay each phase independently, including
+past expiry, and disconnect before and after the last chunk, registry publish,
+activation and acknowledgement. Reconnect with and without retained state.
+Repeat with a missing second module, stale route, changed approval and full
+budget. Assert bounded memory, input continuity, no partial activation, one
+migration per accepted offer and independent receipts per client. Record
+transfer, preparation, deferred activation and missed frame deadlines separately.
