@@ -2,6 +2,20 @@
 #import <AppKit/AppKit.h>
 #include "burin_components.h"
 
+// Capture calls made by the host to the OS announcement API. Selection
+// announcements remain distinct from the fixture's Saved notifications.
+static unsigned noticeAnnouncements;
+static NSInteger lastPriority;
+void NSAccessibilityPostNotificationWithUserInfo(id element, NSAccessibilityNotificationName name,
+    NSDictionary<NSAccessibilityNotificationUserInfoKey, id> *info) {
+    (void)element;
+    if ([name isEqual:NSAccessibilityAnnouncementRequestedNotification] &&
+        [info[NSAccessibilityAnnouncementKey] isEqual:@"Saved"]) {
+        ++noticeAnnouncements;
+        lastPriority = [info[NSAccessibilityPriorityKey] integerValue];
+    }
+}
+
 NSView *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 
 static NSButton *Button(NSView *view, NSString *title) {
@@ -19,6 +33,15 @@ static BOOL HasText(NSView *view, NSString *text) {
     if ([view isKindOfClass:NSTextField.class] && [((NSTextField *)view).stringValue isEqual:text]) return YES;
     for (NSView *child in view.subviews) if (HasText(child, text)) return YES;
     return NO;
+}
+
+static NSView *Control(NSView *view, NSInteger identity) {
+    if (view.tag == identity) return view;
+    for (NSView *child in view.subviews) {
+        NSView *found = Control(child, identity);
+        if (found) return found;
+    }
+    return nil;
 }
 
 static BOOL Archive(void) {
@@ -107,17 +130,22 @@ int main(void) {
         if (!HasText(surface, @"Saved") || !burin_ui_command_get(5, 0)) return 4;
         uint32_t first = burin_ui_command_get(5, 0);
         if (first != 1 || burin_ui_command_get(1, 0)) return 28;
+        if (noticeAnnouncements != 1 || lastPriority != NSAccessibilityPriorityMedium) return 40;
         uint32_t lifetime = burin_ui_command_get(8, 0);
         [NSThread sleepForTimeInterval:0.15];
         [launcher performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(5, 0) == first || burin_ui_command_get(8, 0) != lifetime) return 10;
+        uint32_t announced = burin_ui_command_get(11, 0);
+        if (announced == first || noticeAnnouncements != 2) return 41;
         [NSThread sleepForTimeInterval:0.15];
         [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
         if (burin_ui_command_get(5, 0) != first || burin_ui_command_get(8, 0) > lifetime - 300) return 11;
+        if (noticeAnnouncements != 2) return 42;
         // Leave the close button targeting a notice already removed from the model.
         [launcher performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
+        announced = burin_ui_command_get(11, 0);
         if (!burin_ui_command_event(7, 0, NULL, 0)) return 13;
         [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
         if (burin_ui_command_get(5, 0) != first) return 14;
@@ -127,6 +155,28 @@ int main(void) {
         [NSThread sleepForTimeInterval:burin_ui_command_get(8, 0) / 1000.0 + 0.05];
         [(NSTimer *)[surface valueForKey:@"expiry"] fire];
         if (HasText(surface, @"Saved") || burin_ui_command_get(5, 0)) return 5;
+        if (noticeAnnouncements != 3) return 43;
+
+        // A shortcut must report the actual native focus before Zig captures
+        // its opener, even if Zig still remembers a different control.
+        NSView *inbox = Control(host, 1), *note = Control(host, 3);
+        if (!inbox || !note || !burin_ui_command_event(9, 2, NULL, 0) ||
+            ![window makeFirstResponder:inbox] || window.firstResponder != inbox) return 44;
+        NSEvent *palette = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber context:nil
+            characters:@"k" charactersIgnoringModifiers:@"k" isARepeat:NO keyCode:40];
+        if (![host performKeyEquivalent:palette] || burin_ui_command_get(9, 0) != 1 ||
+            burin_ui_command_get(1, 0) != 1) return 45;
+        [window sendEvent:escape];
+        if (window.firstResponder != inbox) return 46;
+        // For externally opened overlays the native opener can still differ
+        // from the ABI opener. Restore the live native control first.
+        if (![window makeFirstResponder:note] || window.firstResponder != note ||
+            !burin_ui_command_event(1, 2, NULL, 0)) return 47;
+        [surface performSelector:@selector(refresh)];
+        if (burin_ui_command_get(9, 0) != 2) return 48;
+        [window sendEvent:escape];
+        if (window.firstResponder != note) return 49;
 
         [launcher performClick:nil];
         NSSearchField *search = [surface valueForKey:@"search"];

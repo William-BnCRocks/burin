@@ -15,6 +15,17 @@ gint64 burin_gtk_test_now_ms(void) {
 }
 #endif
 
+static guint announcements;
+static char *announced_text;
+static AtkRole announced_role;
+static void announcement(AtkObject *accessible, gpointer data) {
+    (void)data;
+    announcements++;
+    g_free(announced_text);
+    announced_text = g_strdup(atk_object_get_name(accessible));
+    announced_role = atk_object_get_role(accessible);
+}
+
 static void destroy_after_click(GtkButton *button, GtkWidget *root) {
     (void)button;
     gtk_widget_destroy(root);
@@ -24,7 +35,7 @@ static GtkWidget *find(GtkWidget *root, GType type, const char *name) {
     if (g_type_is_a(G_OBJECT_TYPE(root), type)) {
         const char *s = GTK_IS_BUTTON(root) ? gtk_button_get_label(GTK_BUTTON(root)) :
                         GTK_IS_LABEL(root) ? gtk_label_get_text(GTK_LABEL(root)) : NULL;
-        if (!name || !g_strcmp0(name, s)) return root;
+        if (!name || !g_strcmp0(name, s) || !g_strcmp0(name, gtk_widget_get_name(root))) return root;
     }
     if (!GTK_IS_CONTAINER(root)) return NULL;
     GList *children = gtk_container_get_children(GTK_CONTAINER(root));
@@ -81,6 +92,10 @@ int main(int argc, char **argv) {
     g_assert_false(burin_gtk_test_anchor_visible(root, inbox));
     gtk_widget_size_allocate(inbox, &original);
 #endif
+    GtkWidget *announcer = find(root, GTK_TYPE_LABEL, "burin-announcements");
+    g_assert_nonnull(announcer);
+    g_signal_connect(gtk_widget_get_accessible(announcer), "visible-data-changed",
+                     G_CALLBACK(announcement), NULL);
     gtk_widget_grab_focus(inbox);
     key(window, GDK_KEY_k, GDK_CONTROL_MASK);
     GtkWidget *entry = gtk_window_get_focus(window);
@@ -123,7 +138,10 @@ int main(int argc, char **argv) {
     g_signal_emit_by_name(list, "row-activated", gtk_list_box_get_row_at_index(list, 0));
     GtkWidget *notice = find(root, GTK_TYPE_LABEL, "Saved");
     g_assert_nonnull(notice);
-    g_assert_cmpint(atk_object_get_role(gtk_widget_get_accessible(notice)), ==, ATK_ROLE_STATUSBAR);
+    g_assert_cmpint(atk_object_get_role(gtk_widget_get_accessible(notice)), ==, ATK_ROLE_LABEL);
+    g_assert_cmpuint(announcements, ==, 1);
+    g_assert_cmpstr(announced_text, ==, burin_ui_command_text(7, 0));
+    g_assert_cmpint(announced_role, ==, burin_ui_command_get(12, 0) ? ATK_ROLE_ALERT : ATK_ROLE_STATUSBAR);
     GtkWidget *toast = gtk_widget_get_parent(notice);
     g_assert_true(gtk_widget_get_visible(toast));
     guint first = burin_ui_command_get(5, 0);
@@ -135,6 +153,7 @@ int main(int argc, char **argv) {
 #endif
     key(window, GDK_KEY_n, GDK_CONTROL_MASK);
     g_assert_cmpuint(burin_ui_command_get(5, 0), !=, first);
+    g_assert_cmpuint(announcements, ==, 2);
     g_assert_cmpuint(burin_ui_command_get(8, 0), ==, lifetime);
 #ifdef BURIN_GTK_TEST_CLOCK
     fake_ms += 150;
@@ -144,8 +163,10 @@ int main(int argc, char **argv) {
     gtk_button_clicked(GTK_BUTTON(find(toast, GTK_TYPE_BUTTON, NULL)));
     g_assert_cmpuint(burin_ui_command_get(5, 0), ==, first);
     g_assert_cmpuint(burin_ui_command_get(8, 0), <=, lifetime - 300);
+    g_assert_cmpuint(announcements, ==, 2);
     // Simulate the displayed notice disappearing before its click is delivered.
     key(window, GDK_KEY_n, GDK_CONTROL_MASK);
+    g_assert_cmpuint(announcements, ==, 3);
     g_assert_true(burin_ui_command_event(7, 0, NULL, 0));
     gtk_button_clicked(GTK_BUTTON(find(toast, GTK_TYPE_BUTTON, NULL)));
     g_assert_cmpuint(burin_ui_command_get(5, 0), ==, first);
@@ -160,6 +181,7 @@ int main(int argc, char **argv) {
     }
     g_assert_false(gtk_widget_get_visible(toast));
     g_assert_cmpuint(burin_ui_command_get(5, 0), ==, 0);
+    g_assert_cmpuint(announcements, ==, 3);
     gtk_button_clicked(GTK_BUTTON(launcher));
     gtk_entry_set_text(GTK_ENTRY(entry), "archive");
     key(window, GDK_KEY_Return, 0);
@@ -178,6 +200,7 @@ int main(int argc, char **argv) {
     g_assert_null(root);
     gtk_widget_destroy(GTK_WIDGET(window));
     settle();
+    g_free(announced_text);
     g_print("GTK commands.zig search, popover, focus, toast and navigation passed\n");
     return 0;
 }

@@ -10,8 +10,8 @@ typedef struct {
     void (*effect)(int, const char *, const char *);
     guint rejected;
     GtkWidget *root, *window, *launcher, *popup, *opener;
-    GtkWidget *title, *query, *body, *results, *list, *toast, *notice;
-    guint mode, sequence, timer, key_snooper;
+    GtkWidget *title, *query, *body, *results, *list, *toast, *notice, *announcer;
+    guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
     gboolean syncing;
     guint8 pressed[256];
@@ -670,12 +670,13 @@ enum {
     GTK_CMD_PRESENT = 0, GTK_CMD_MODE = 1, GTK_CMD_COUNT = 2,
     GTK_CMD_SELECTED = 3, GTK_CMD_ENABLED = 4, GTK_CMD_SEQUENCE = 5,
     GTK_CMD_URGENT = 6, GTK_CMD_ANCHOR = 7, GTK_CMD_REMAINING = 8,
-    GTK_CMD_RESTORE = 9, GTK_CMD_TARGET = 10
+    GTK_CMD_RESTORE = 9, GTK_CMD_TARGET = 10,
+    GTK_CMD_ANNOUNCEMENT = 11, GTK_CMD_ANNOUNCEMENT_URGENT = 12
 };
 enum {
     GTK_CMD_LAUNCHER = 0, GTK_CMD_TITLE = 1, GTK_CMD_ITEM = 2,
     GTK_CMD_SHORTCUT = 3, GTK_CMD_NOTICE = 4, GTK_CMD_BODY = 5,
-    GTK_CMD_QUERY = 6
+    GTK_CMD_QUERY = 6, GTK_CMD_ANNOUNCEMENT_TEXT = 7
 };
 enum {
     GTK_CMD_OPEN = 1, GTK_CMD_CHANGE = 2, GTK_CMD_CHOOSE = 3,
@@ -807,13 +808,18 @@ static void refresh_toast(BurinGtkView *v) {
         v->sequence = sequence;
         gtk_widget_hide(v->toast);
         if (sequence) {
-            AtkObject *accessible = gtk_widget_get_accessible(v->notice);
-            atk_object_set_role(accessible, burin_ui_command_get(GTK_CMD_URGENT, 0) ? ATK_ROLE_ALERT : ATK_ROLE_STATUSBAR);
             gtk_label_set_text(GTK_LABEL(v->notice), burin_ui_command_text(GTK_CMD_NOTICE, 0));
-            atk_object_set_name(accessible, gtk_label_get_text(GTK_LABEL(v->notice)));
             gtk_widget_show(v->toast);
-            g_signal_emit_by_name(accessible, "visible-data-changed");
         }
+    }
+    guint announcement = burin_ui_command_get(GTK_CMD_ANNOUNCEMENT, 0);
+    if (announcement && announcement != v->announced) {
+        v->announced = announcement;
+        AtkObject *accessible = gtk_widget_get_accessible(v->announcer);
+        atk_object_set_role(accessible, burin_ui_command_get(GTK_CMD_ANNOUNCEMENT_URGENT, 0) ?
+                            ATK_ROLE_ALERT : ATK_ROLE_STATUSBAR);
+        atk_object_set_name(accessible, burin_ui_command_text(GTK_CMD_ANNOUNCEMENT_TEXT, 0));
+        g_signal_emit_by_name(accessible, "visible-data-changed");
     }
     if (sequence && !v->timer) {
         guint remaining = burin_ui_command_get(GTK_CMD_REMAINING, 0);
@@ -1039,6 +1045,14 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
 
     v->toast = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     v->notice = burin_gtk_label(NULL, 0);
+    // The visible stack may return to an older notice. Keep its label out of
+    // the live region and publish only the model's newly pushed announcement.
+    atk_object_set_role(gtk_widget_get_accessible(v->notice), ATK_ROLE_LABEL);
+    v->announcer = gtk_label_new(NULL);
+    gtk_widget_set_name(v->announcer, "burin-announcements");
+    gtk_widget_set_size_request(v->announcer, 1, 1);
+    gtk_box_pack_start(GTK_BOX(v->toast), v->announcer, FALSE, FALSE, 0);
+    gtk_widget_show(v->announcer);
     GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic", GTK_ICON_SIZE_BUTTON);
     atk_object_set_name(gtk_widget_get_accessible(close), "Dismiss notification");
     gtk_box_pack_start(GTK_BOX(v->toast), v->notice, TRUE, TRUE, 0);

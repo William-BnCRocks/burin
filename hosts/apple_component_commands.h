@@ -60,7 +60,7 @@ static UIView *CommandResponder(UIView *view) {
     BurinCommandLabel *_title, *_body, *_toast;
     NSMutableArray<BurinCommandButton *> *_items;
     __weak BurinView *_previous;
-    uint32_t _mode, _sequence, _selected;
+    uint32_t _mode, _sequence, _selected, _announcement;
     NSTimer *_expiry;
     uint64_t _lastTick;
     BOOL _reveal;
@@ -163,6 +163,18 @@ static UIView *CommandResponder(UIView *view) {
     return YES;
 }
 
+- (BurinView *)nativeFocus {
+#if TARGET_OS_IOS
+    return CommandResponder(self.controls);
+#else
+    NSResponder *first = self.window.firstResponder;
+    if ([first isKindOfClass:NSTextView.class] && [(NSTextView *)first isFieldEditor])
+        first = (NSResponder *)[(NSTextView *)first delegate];
+    return [first isKindOfClass:NSView.class] && [(NSView *)first isDescendantOf:self.controls] ?
+        (NSView *)first : nil;
+#endif
+}
+
 - (BOOL)handleKey:(uint32_t)code text:(NSString *)text modifiers:(uint32_t)modifiers editing:(BOOL)editing {
     if (!code) {
         if (editing || text.length != 1 || !(modifiers & (512 | 1024 | 2048))) return NO;
@@ -170,6 +182,10 @@ static UIView *CommandResponder(UIView *view) {
         if (!(letter >= 'a' && letter <= 'z') && !(letter >= '0' && letter <= '9')) return NO;
         code = letter;
     } else if (!_mode) return NO;
+    if (!_mode) {
+        BurinView *focus = [self nativeFocus];
+        burin_ui_command_event(9, focus.tag > 0 ? (uint32_t)focus.tag : 0, NULL, 0);
+    }
     return [self send:5 argument:code | modifiers | (editing ? 4096 : 0)];
 }
 
@@ -232,6 +248,22 @@ static UIView *CommandResponder(UIView *view) {
 #endif
 
 - (void)refreshToast {
+    // Announcement identity records insertion, independently of the notice
+    // currently displayed. Revealing an older queued notice stays silent.
+    uint32_t announcement = burin_ui_command_get(11, 0);
+    if (announcement && announcement != _announcement) {
+        _announcement = announcement;
+        NSString *message = CommandString(7, 0);
+        BOOL urgent = burin_ui_command_get(12, 0) != 0;
+#if TARGET_OS_IOS
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, [[NSAttributedString alloc]
+            initWithString:message attributes:@{ UIAccessibilitySpeechAttributeQueueAnnouncement: @(!urgent) }]);
+#else
+        NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
+            @{NSAccessibilityAnnouncementKey: message,
+              NSAccessibilityPriorityKey: @(urgent ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium)});
+#endif
+    }
     uint32_t sequence = burin_ui_command_get(5, 0);
     if (_sequence == sequence && sequence) {
         if (!_expiry) [self scheduleExpiry];
@@ -242,17 +274,10 @@ static UIView *CommandResponder(UIView *view) {
     _expiry = nil;
     _toast.hidden = _closeToast.hidden = !sequence;
     if (!sequence) return;
-    NSString *message = CommandString(4, 0);
-    BOOL urgent = burin_ui_command_get(6, 0) != 0;
 #if TARGET_OS_IOS
-    _toast.text = message;
-    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, [[NSAttributedString alloc]
-        initWithString:message attributes:@{ UIAccessibilitySpeechAttributeQueueAnnouncement: @(!urgent) }]);
+    _toast.text = CommandString(4, 0);
 #else
-    _toast.stringValue = message;
-    NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
-        @{NSAccessibilityAnnouncementKey: message,
-          NSAccessibilityPriorityKey: @(urgent ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium)});
+    _toast.stringValue = CommandString(4, 0);
 #endif
     [self scheduleExpiry];
 }
@@ -284,14 +309,16 @@ static UIView *CommandResponder(UIView *view) {
 #endif
     if (!_mode) {
         if (previous) {
-            BurinView *restore = CommandControl(self.controls, burin_ui_command_get(9, 0));
+            BurinView *restore = nil;
 #if TARGET_OS_IOS
             [_search resignFirstResponder];
-            if (!restore && [_previous isDescendantOfView:self.controls]) restore = _previous;
+            if ([_previous isDescendantOfView:self.controls]) restore = _previous;
+            if (!restore) restore = CommandControl(self.controls, burin_ui_command_get(9, 0));
             if (![restore becomeFirstResponder]) [self.superview becomeFirstResponder];
             UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, restore ?: _launcher);
 #else
-            if (!restore && [_previous isDescendantOf:self.controls]) restore = _previous;
+            if ([_previous isDescendantOf:self.controls]) restore = _previous;
+            if (!restore) restore = CommandControl(self.controls, burin_ui_command_get(9, 0));
             [self.window makeFirstResponder:restore ?: _launcher];
             NSAccessibilityPostNotification(restore ?: _launcher, NSAccessibilityFocusedUIElementChangedNotification);
 #endif
@@ -299,16 +326,7 @@ static UIView *CommandResponder(UIView *view) {
         }
         return;
     }
-    if (!previous) {
-#if TARGET_OS_IOS
-        _previous = CommandResponder(self.controls);
-#else
-        NSResponder *first = self.window.firstResponder;
-        if ([first isKindOfClass:NSTextView.class] && [(NSTextView *)first isFieldEditor])
-            first = (NSResponder *)[(NSTextView *)first delegate];
-        if ([first isKindOfClass:NSView.class]) _previous = (NSView *)first;
-#endif
-    }
+    if (!previous) _previous = [self nativeFocus];
     NSString *title = CommandString(1, 0);
     NSString *body = CommandString(5, 0);
     NSString *query = CommandString(6, 0);

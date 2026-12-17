@@ -41,7 +41,7 @@ enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1 };
 typedef struct {
     HWND widget[CommandCount];
     WNDPROC proc[CommandCount];
-    unsigned mode, toast, opener, dismiss_target;
+    unsigned mode, toast, announced, opener, dismiss_target;
     ULONGLONG tick;
     BOOL syncing, composing, stale_query;
     BYTE handled[512];
@@ -851,10 +851,16 @@ static void command_notice(View *v) {
         ShowWindow(c->widget[Dismiss], SW_HIDE);
         ShowWindow(c->widget[Notice], SW_HIDE);
     } else {
-        command_label(c->widget[Notice], 4);
+        // Revealing a queued notice changes its label without a new announcement.
+        unsigned push = burin_ui_command_get(11, 0);
+        BOOL announce = push == seq && push != c->announced;
+        BOOL labeled = command_label(c->widget[Notice], announce ? 7 : 4);
         command_layout(v);
-        NotifyWinEvent(burin_ui_command_get(6, 0) ? EVENT_SYSTEM_ALERT : EVENT_OBJECT_NAMECHANGE,
-                       c->widget[Notice], OBJID_CLIENT, CHILDID_SELF);
+        if (announce && labeled) {
+            c->announced = push;
+            NotifyWinEvent(burin_ui_command_get(12, 0) ? EVENT_SYSTEM_ALERT : EVENT_OBJECT_NAMECHANGE,
+                           c->widget[Notice], OBJID_CLIENT, CHILDID_SELF);
+        }
     }
 }
 
@@ -908,7 +914,7 @@ static void command_refresh(View *v) {
         c->composing = FALSE;
         for (int i = Title; i <= Close; ++i) ShowWindow(w[i], SW_HIDE);
         uint32_t restore = burin_ui_command_get(9, 0);
-        SetFocus(command_target(v, restore ? restore : c->opener));
+        SetFocus(command_target(v, c->opener ? c->opener : restore));
         c->opener = 0;
     }
     command_notice(v);
@@ -971,6 +977,8 @@ static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor
     if (!c->mode) {
         Item *focus = current_item(v, GetFocus());
         c->opener = focus ? focus->s.id : 0;
+        // Tab focus can move without any edit or activation reaching Zig.
+        burin_ui_command_event(9, c->opener, NULL, 0);
     }
     // A handled event can destroy the view before it returns.
     *held = TRUE;

@@ -357,7 +357,7 @@ public final class BurinComponents extends ScrollView {
         private PopupWindow popup, notice;
         private LinearLayout results;
         private EditText search;
-        private int mode, sequence;
+        private int mode, sequence, announcedSequence;
         private long lastTick = SystemClock.uptimeMillis();
         private final Runnable tick = () -> {
             if (!live(BurinComponents.this) || notice == null) return;
@@ -403,6 +403,20 @@ public final class BurinComponents extends ScrollView {
             return null;
         }
 
+        private int nativeFocusId(View view) {
+            while (view != null && view != BurinComponents.this) {
+                Object tag = view.getTag();
+                if (tag instanceof Slot && ((Slot)tag).id != 0) return ((Slot)tag).id;
+                view = view.getParent() instanceof View ? (View)view.getParent() : null;
+            }
+            return 0;
+        }
+
+        private boolean canRestore(View view) {
+            return view != null && view.isAttachedToWindow() && view.isShown()
+                    && view.isEnabled() && view.isFocusable();
+        }
+
         private boolean send(int kind, int arg, byte[] data) {
             if (!live(BurinComponents.this)) return false;
             if (kind == CHOOSE || kind == KEY || kind == DISMISS_NOTICE) {
@@ -410,6 +424,7 @@ public final class BurinComponents extends ScrollView {
                 if (sequence != commandGet(5, 0)) updateNotice();
                 if (kind == DISMISS_NOTICE && arg != sequence) return false;
             }
+            if (kind == KEY && mode == 0) commandEvent(9, nativeFocusId(findFocus()), null);
             int effect = commandEvent(kind, arg, data);
             if (effect == 0) return false;
             if (effect == 2) perform(commandGet(10, 0));
@@ -506,8 +521,9 @@ public final class BurinComponents extends ScrollView {
                     openPopup();
                 } else {
                     int id = commandGet(9, 0);
-                    View target = id == 0 ? previousFocus : control(BurinComponents.this, id);
-                    if (target == null || !target.isAttachedToWindow()) target = launcher;
+                    View target = canRestore(previousFocus) ? previousFocus
+                            : id == 0 ? null : control(BurinComponents.this, id);
+                    if (!canRestore(target)) target = launcher;
                     if (target != null) target.requestFocus();
                     previousFocus = null;
                 }
@@ -650,8 +666,15 @@ public final class BurinComponents extends ScrollView {
             LinearLayout box = panel();
             Button message = new Button(getContext());
             message.setAllCaps(false);
-            message.setAccessibilityLiveRegion(commandGet(6, 0) != 0
+            int announcement = commandGet(11, 0);
+            boolean fresh = announcement != 0 && announcement != announcedSequence;
+            message.setAccessibilityLiveRegion(!fresh ? ACCESSIBILITY_LIVE_REGION_NONE
+                    : commandGet(12, 0) != 0
                     ? ACCESSIBILITY_LIVE_REGION_ASSERTIVE : ACCESSIBILITY_LIVE_REGION_POLITE);
+            if (fresh) {
+                announcedSequence = announcement;
+                message.setContentDescription(text(7, 0));
+            }
             message.setText(text(4, 0));
             message.setOnClickListener(v -> { if (live(v)) send(DISMISS_NOTICE, current, null); });
             box.addView(message, MATCH_PARENT, WRAP_CONTENT);

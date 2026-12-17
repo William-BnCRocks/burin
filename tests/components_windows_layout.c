@@ -116,6 +116,8 @@ static int dpi;
 // with -DBURIN_TEST_OOM. Keep fault injection out of the production host.
 #ifdef BURIN_TEST_OOM
 #include <stdlib.h>
+static unsigned announcements;
+#define NotifyWinEvent(event, hwnd, obj, id) ((void)(event), (void)(hwnd), ++announcements)
 static int fail_add;
 #define SendMessageW(h,m,w,l) (fail_add && (m) == LB_ADDSTRING ? LB_ERRSPACE : SendMessageW(h,m,w,l))
 static int fail_sizes, failed_sizes, reported, fail_timer, fail_restore, fail_read;
@@ -134,6 +136,7 @@ static void *test_calloc(size_t n, size_t size) {
 #define calloc test_calloc
 #define MessageBoxW(owner, text, title, flags) ((void)(owner), (void)(text), ++reported)
 #include "../hosts/windows/burin_components.c"
+#undef NotifyWinEvent
 #undef SendMessageW
 #undef GetWindowTextW
 #undef GetTickCount64
@@ -145,6 +148,7 @@ static void *test_calloc(size_t n, size_t size) {
 
 // The same host must leave ordinary apps untouched, then mount commands for
 // a second app without application-defined windows or a special message loop.
+static unsigned native_focus = 1; // Zig last edited the field before native Tab to Change.
 static unsigned commands_enabled, mode, selected, notice, opener, action, ticks;
 static char query[257];
 static const char *description = "Apply changes?";
@@ -169,6 +173,8 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
     case 8: return remaining;
     case 9: return opener;
     case 10: return action;
+    case 11: return sequence;
+    case 12: return 1;
     default: assert(0); return 0;
     }
 }
@@ -182,6 +188,7 @@ const char *burin_ui_command_text(uint32_t kind, uint32_t index) {
     case 4: return "Done";
     case 5: return description;
     case 6: return query;
+    case 7: return "Done";
     default: assert(0); return "";
     }
 }
@@ -190,7 +197,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *s, uint32_t 
     assert(commands_enabled);
     if (kind == 5) {
         if (!mode && (arg & 4096)) return 0;
-        if (arg == ('k' | 512)) { mode = 1; selected = 0; opener = 0; return 1; }
+        if (arg == ('k' | 512)) { mode = 1; selected = 0; opener = native_focus; return 1; }
         if (!mode) return 0;
         if ((arg & 255) == VK_DOWN) { selected = 2; return 1; }
         if ((arg & 255) == VK_UP) { selected = 0; return 1; }
@@ -226,6 +233,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *s, uint32_t 
         return 1;
     case 7: dismissals++; pop_notice(); return 1;
     case 8: selected = arg; return 1;
+    case 9: native_focus = arg; return 1;
     default: assert(0); return 0;
     }
 }
@@ -266,6 +274,7 @@ static void test_commands(HWND parent) {
     SetKeyboardState(keys);
     HWND input = GetFocus();
     HWND list = FindWindowExW(view, NULL, L"LISTBOX", NULL);
+    assert(opener == 2);
     assert(mode == 1 && input && input != editor && list && shown(list));
     assert(SendMessageW(list, LB_GETCOUNT, 0, 0) == 3);
     SetWindowTextW(input, L"caf\u00e9");
@@ -399,6 +408,7 @@ static void test_commands(HWND parent) {
     assert(!notice && ticks >= 100 && !shown(toast));
 #ifdef BURIN_TEST_OOM
     HWND dismiss = FindWindowExW(view, NULL, L"BUTTON", L"Dismiss");
+    unsigned before = announcements;
     duration = 500;
     SendMessageW(launcher, BM_CLICK, 0, 0);
     SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
@@ -414,6 +424,7 @@ static void test_commands(HWND parent) {
     clock_ms += 60;
     SendMessageW(dismiss, BM_CLICK, 0, 0);
     assert(dismissals == prior && notice == first && remaining == 360 && shown(toast));
+    assert(announcements == before + 2); // Revealing the first notice is not a third push.
     // A timer can also fire between mouse down and the button notification.
     SendMessageW(launcher, BM_CLICK, 0, 0);
     SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
