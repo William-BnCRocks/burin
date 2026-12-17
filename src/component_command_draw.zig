@@ -254,8 +254,11 @@ pub const Controller = struct {
             .tab_key => |t| {
                 if (open) return self.key(in, if (t.shift) 38 else 40, 0, false);
                 if (self.launcher_focused) {
-                    self.launcher_focused = false;
-                    return null;
+                    // Let native Tab move once. An empty control order leaves
+                    // the launcher as the only stop in either direction.
+                    const effect = try in.desktop(e);
+                    self.launcher_focused = in.state.focus == 0;
+                    return effect;
                 }
                 // Ask native Tab for the opposite endpoint, including offscreen controls.
                 const previous = in.state.focus;
@@ -958,4 +961,46 @@ test "short popover body remains reachable after result pager reduces row height
     var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
     try c.draw(&in, vp, &b, .{ 0, 0, 100, 44 });
     try t.expectEqual(0, c.body_start);
+}
+
+test "Tab retains the only launcher or moves once to the nearest canvas control" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 140, 1);
+    for ([_]bool{ false, true }) |reverse| {
+        var surface = a11y.ActionSurface.init(1);
+        var state: ui.State = .{};
+        var in: Input = .{ .app = .{
+            .name = "Test",
+            .pages = &.{.{ .title = "Home", .path = "/", .children = &.{.{ .heading = "Read only" }} }},
+            .commands = &.{.{ .id = 1, .title = "Entry", .action = .{ .toast = .{ .title = "Done" } } }},
+        }, .state = &state, .surface = &surface };
+        var c = Controller.init(2);
+        const tab = @import("shell.zig").DesktopEvent{ .tab_key = .{ .shift = reverse } };
+        for (0..2) |_| {
+            if (try c.desktop(&in, tab, false) == null) _ = try in.desktop(tab);
+            try t.expect(c.launcher_focused);
+            try t.expectEqual(0, state.focus);
+        }
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, .{ 10, 10, 120, 44 });
+        try t.expect(try c.key(&in, 13, 0, false) != null);
+        try t.expectEqual(1, c.mode(in.app));
+        _ = try c.key(&in, 27, 0, false);
+        try t.expect(c.launcher_focused);
+
+        in.app.navigation = &.{
+            .{ .id = 2, .label = "Home", .path = "/" },
+            .{ .id = 3, .label = "Next", .path = "/next" },
+        };
+        const order = if (reverse) [_]u32{ 3, 2, 0 } else [_]u32{ 2, 3, 0 };
+        for (order) |id| {
+            if (try c.desktop(&in, tab, false) == null) _ = try in.desktop(tab);
+            try t.expectEqual(id, state.focus);
+            try t.expectEqual(id == 0, c.launcher_focused);
+        }
+    }
 }

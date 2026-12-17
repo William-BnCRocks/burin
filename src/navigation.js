@@ -14,13 +14,16 @@
     if (root.origin !== location.origin || !location.pathname.startsWith(root.pathname)) return;
     // Bind persistent controls and the initial view to the exact command module.
     // Fetch integrity works on HTTP too. Invalid metadata can be ignored by Fetch.
-    const integrity = main.closest(".burin")?.getAttribute("data-burin-wasm");
+    const scope = main.closest(".burin");
+    const commandIntent = scope?.hasAttribute("data-burin-command-ui");
+    const integrity = scope?.getAttribute("data-burin-wasm");
+    if (commandIntent && !integrity) return;
     if (integrity != null && (!/^sha256-[A-Za-z0-9+/]{43}=$/.test(integrity) ||
         !("integrity" in Request.prototype))) return;
     const response = fetch(new URL("_burin/views.wasm", root), integrity ? { integrity } : {});
     const { instance } = await WebAssembly.instantiateStreaming(response);
     const app = instance.exports;
-    if (app.burin_ui_command_get && !integrity) return;
+    if ((commandIntent && !app.burin_ui_command_get) || (app.burin_ui_command_get && !integrity)) return;
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const encoder = new TextEncoder();
     const bytes = (ptr, len) => new Uint8Array(app.memory.buffer, ptr, len);
@@ -76,13 +79,23 @@
             parent.append(node);
             return node;
         }
+        let nextAriaId = 0;
+        function identify(node, part) {
+            if (!node.id || document.querySelectorAll(`[id="${node.id}"]`).length !== 1) {
+                let id;
+                do { id = "burin-command-" + part + "-" + nextAriaId++; }
+                while (document.getElementById(id));
+                node.id = id;
+            }
+            return node.id;
+        }
         const control = id => id && document.querySelector(`[data-burin-id="${id}"]`);
         const header = document.querySelector(".burin > header");
         const launcher = element("button", "launcher", header || document.body);
         launcher.setAttribute("aria-haspopup", "dialog");
         const dialog = element("dialog", "overlay", document.body);
         const title = element("h2", "title", dialog);
-        title.id = "burin-command-title";
+        identify(title, "title");
         dialog.setAttribute("aria-labelledby", title.id);
         const close = element("button", "close", dialog);
         close.textContent = "×";
@@ -94,7 +107,7 @@
         input.setAttribute("aria-expanded", "true");
         input.autocomplete = "off";
         const list = element("div", "results", dialog, "listbox");
-        list.id = "burin-command-results";
+        identify(list, "results");
         list.setAttribute("aria-labelledby", title.id);
         // Keep keyboard focus on the combobox when clicking disabled options.
         list.onmousedown = event => {
@@ -157,12 +170,19 @@
         }
 
         function refresh() {
+            // New page fragments may reuse an ID held by persistent controls.
+            const titleId = identify(title, "title");
+            const listId = identify(list, "results");
+            for (const node of [dialog, input, list]) node.setAttribute("aria-labelledby", titleId);
+            input.setAttribute("aria-controls", listId);
             const label = text(0);
             if (launcher.textContent !== label) launcher.textContent = label;
             const previous = mode;
             mode = get(1, 0);
             launcher.setAttribute("aria-expanded", String(!!mode));
             if (!mode) {
+                list.replaceChildren();
+                for (const node of [input, list]) node.removeAttribute("aria-activedescendant");
                 if (previous) {
                     composing = false;
                     dialog.close();
@@ -196,7 +216,7 @@
             list.replaceChildren();
             for (let i = 0; i < count; i++) {
                 const option = element("div", "item", list, "option");
-                option.id = "burin-command-" + i;
+                identify(option, "item");
                 option.setAttribute("aria-selected", String(i === selected && !!get(4, i)));
                 option.textContent = text(2, i);
                 if (!get(4, i)) {

@@ -32,6 +32,7 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
     };
     try doc.begin(out);
     try out.writeAll("<div class=\"burin\"");
+    if (app.commands.len != 0) try out.writeAll(" data-burin-command-ui");
     if (options.wasm_sha256) |digest| {
         var encoded: [44]u8 = undefined;
         try out.print(" data-burin-wasm=\"sha256-{s}\"", .{std.base64.standard.Encoder.encode(&encoded, &digest)});
@@ -858,4 +859,22 @@ test "active link emphasis reaches navigation and page CSS without defeating ove
     }
     app.styles = &.{.{ .role = .link, .style = .{ .weight = 400 } }};
     try std.testing.expectEqual(400, ui.resolve(app, .link, ui.linkOverrides(app, active, .{})).weight);
+}
+
+test "command document intent survives an omitted digest" {
+    const app: ui.App = .{
+        .name = "Commands",
+        .pages = &.{.{ .path = "/", .title = "Home", .children = &.{} }},
+        .commands = &.{.{ .id = 1, .title = "Notice", .action = .{ .toast = .{ .title = "Done" } } }},
+    };
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-wasm") == null);
+    out = Writer.fixed(&buf);
+    var plain = app;
+    plain.commands = &.{};
+    try document(plain, &.{}, &out);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui") == null);
 }

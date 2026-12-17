@@ -1,5 +1,8 @@
 """Exercise the generated commands example with its real Zig Wasm router."""
 import os
+import base64
+import hashlib
+import re
 import subprocess
 from pathlib import Path
 
@@ -187,6 +190,20 @@ def commands(browser):
         page.close()
 
 
+def unique_command_ids(page):
+    assert page.evaluate("""() => {
+        const ids = [...document.querySelectorAll('[id]')].map(el => el.id);
+        if (new Set(ids).size !== ids.length) return false;
+        for (const el of document.querySelectorAll('[data-burin-commands]')) {
+            for (const key of ['aria-labelledby', 'aria-controls', 'aria-activedescendant']) {
+                const id = el.getAttribute(key);
+                if (id && !document.querySelector('dialog[data-burin-commands]').contains(document.getElementById(id))) return false;
+            }
+        }
+        return true;
+    }""")
+
+
 def high_ids(browser):
     subprocess.run([
         "zig", "build", "navigation", "-Dcomponent-app=tests/components_high_ids.zig",
@@ -210,8 +227,10 @@ def high_ids(browser):
     page.evaluate("window.sameHighIdDocument = true")
     launcher = page.get_by_role("button", name="Commands", exact=True)
     expect(launcher).to_be_visible()
+    unique_command_ids(page)
     items = page.get_by_role("option")
     launcher.click()
+    unique_command_ids(page)
     expect(items.nth(0)).not_to_have_attribute("aria-disabled", "true")
     expect(items.nth(1)).not_to_have_attribute("aria-disabled", "true")
     items.nth(1).click()
@@ -240,26 +259,43 @@ def high_ids(browser):
     launcher.click()
     items.first.click()
     expect(page).to_have_title("Archive")
+    unique_command_ids(page)
     assert page.evaluate("window.sameHighIdDocument")
     page.go_back()
     expect(page).to_have_title("Home")
     launcher.focus()
     page.keyboard.press("Control+j")
     expect(page).to_have_title("Archive")
+    unique_command_ids(page)
     assert page.evaluate("window.sameHighIdDocument")
     assert not errors, errors
     page.close()
 
 
 def mismatched_commands(browser):
+    subprocess.run([
+        "zig", "build", "navigation", "-Dcomponent-app=tests/components_command_free.zig",
+        "-Dout-dir=command-free", "-Dbase-path=./", "-Dsluice=false", "-j2",
+    ], check=True)
     root = Path("zig-out/commands")
     html = (root / "index.html").read_text()
     script = (root / "_burin/navigation-v1.js").read_text()
     wasm = (root / "_burin/views.wasm").read_bytes()
-    # Same valid module layout and control ID, different command description.
+    plain = Path("zig-out/command-free")
+    plain_wasm = (plain / "_burin/views.wasm").read_bytes()
     other = wasm.replace(b"Open archive", b"Open account")
     assert other != wasm
-    for document, module in ((html, other), (html.replace("data-burin-wasm", "data-old"), wasm)):
+    without_digest = html.replace("data-burin-wasm", "data-old")
+    digest = "sha256-" + base64.b64encode(hashlib.sha256(plain_wasm).digest()).decode()
+    stale_digest = re.sub(r'sha256-[A-Za-z0-9+/]{43}=', digest, html)
+    cases = [
+        (html, other, False),
+        (without_digest, wasm, False),
+        (without_digest, plain_wasm, False),
+        (stale_digest, plain_wasm, False),
+        ((plain / "index.html").read_text().replace("data-burin-wasm", "data-old"), plain_wasm, True),
+    ]
+    for document, module, activates in cases:
         page = browser.new_page()
 
         def serve(route):
@@ -269,17 +305,20 @@ def mismatched_commands(browser):
             if path == "_burin/views.wasm":
                 return route.fulfill(body=module, content_type="application/wasm")
             if path == "_burin/navigation-v1.js":
-                # Await the entire bootstrap before asserting absence.
                 return route.fulfill(body="window.bootstrap = " + script, content_type="text/javascript")
             route.fulfill(path=root / path)
 
         page.route("**/*", serve)
-        with page.expect_request("**/views.wasm"):
-            page.goto("http://localhost/")
+        page.goto("http://localhost/")
+        page.wait_for_function("window.bootstrap !== undefined")
         page.evaluate("window.bootstrap")
-        expect(page.locator("[data-burin-commands], [data-burin-ready]")).to_have_count(0)
+        expect(page.locator("[data-burin-commands]")).to_have_count(0)
+        expect(page.locator("[data-burin-ready]")).to_have_count(int(activates))
+        page.evaluate("window.samePlainDocument = true")
         page.locator('[data-burin-id="2"]').click()
         expect(page).to_have_title("Archive")
+        if activates:
+            assert page.evaluate("window.samePlainDocument")
         page.close()
 
 
