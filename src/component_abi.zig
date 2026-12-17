@@ -115,13 +115,20 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             n = n.styled.child.*;
         }
         // Flattened nodes need a single native cell when they occupy a track.
-        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure);
+        const wrap = tracks.len != 0 and (n == .fragment or n == .disclosure or n == .figure);
         if (wrap) try emit(.column, 0, "", "", .{ .gap = 0, .padding = 0 });
         if (n != .link) style = ui.nodeStyle(n).overlay(style);
         switch (n) {
             .styled => unreachable,
             .hidden => {},
             .badge => |v| try emit(.caption, 0, v, "", style),
+            // Widget ABI v1 has no bitmap channel. Preserve the accessible
+            // description and caption without exposing a file path as text.
+            .image => |img| if (img.alt.len != 0 or tracks.len != 0) try emit(.text, 0, img.alt, "", style),
+            .figure => |fig| {
+                if (fig.image.alt.len != 0) try emit(.text, 0, fig.image.alt, "", style);
+                if (fig.caption.len != 0) try emit(.caption, 0, fig.caption, "", style);
+            },
             .divider => try emit(.text, 0, "", "", style),
             .fragment => |f| try walk(f.children),
             .link => |l| try link(l, style),
@@ -449,4 +456,68 @@ test "navigation and content links share active emphasis and explicit weights" {
     });
     try std.testing.expectEqual(5, used);
     for ([_]u16{ 700, 600, 700, 500, 800 }, 0..) |weight, index| try std.testing.expectEqual(weight, items[index].style.weight);
+}
+
+test "widget ABI preserves image/figure tracks and captions without leaking asset paths" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const caption_style = ui.resolve(app, .caption, .{});
+
+    try walk(&.{
+        .{ .image = .{ .src = "/assets/bg.png", .alt = "" } },
+        .{ .image = .{ .src = "/assets/coast.png", .alt = "Coast" } },
+        .{ .figure = .{ .image = .{ .src = "/assets/fig.png", .alt = "Diagram" }, .caption = "Fig 1" } },
+        .{ .figure = .{ .image = .{ .src = "/assets/note.png", .alt = "" }, .caption = "Note" } },
+    });
+    try t.expectEqual(@as(usize, 4), used);
+    try t.expectEqual(ui.Role.text, items[0].role);
+    try t.expectEqualStrings("Coast", std.mem.span(items[0].text));
+    try t.expectEqual(ui.Role.text, items[1].role);
+    try t.expectEqualStrings("Diagram", std.mem.span(items[1].text));
+    try t.expectEqual(ui.Role.caption, items[2].role);
+    try t.expectEqualStrings("Fig 1", std.mem.span(items[2].text));
+    try t.expectEqual(caption_style, items[2].style);
+    try t.expectEqual(ui.Role.caption, items[3].role);
+    try t.expectEqualStrings("Note", std.mem.span(items[3].text));
+    try t.expectEqual(caption_style, items[3].style);
+    for (items[0..used]) |item| {
+        try t.expect(std.mem.find(u8, std.mem.span(item.text), "/assets/") == null);
+        try t.expectEqualStrings("", std.mem.span(item.value));
+    }
+
+    burin_ui_reset();
+    try walk(&.{ui.arrange(.{ .tracks = &.{
+        .{ .fixed = 64 }, .{ .weight = 1, .max = 180 }, .{ .weight = 2 },
+    } }, .{ .row = &.{
+        .{ .image = .{ .src = "/assets/dot.png", .alt = "" } },
+        .{ .figure = .{ .image = .{ .src = "/assets/map.png", .alt = "Map" }, .caption = "Figure 2" } },
+        .{ .figure = .{ .image = .{ .src = "/assets/only.png", .alt = "" }, .caption = "Only note" } },
+    } })});
+    try t.expectEqual(@as(usize, 10), used);
+    const meta = burin_ui_layouts();
+    try t.expectEqual(ui.Role.text, items[1].role);
+    try t.expectEqualStrings("", std.mem.span(items[1].text));
+    try t.expect(meta[1].tracked == 1 and meta[1].fixed == 64);
+    try t.expectEqual(ui.Role.column, items[2].role);
+    try t.expect(meta[2].tracked == 1 and meta[2].weight == 1 and meta[2].max_size == 180);
+    try t.expectEqualStrings("Map", std.mem.span(items[3].text));
+    try t.expectEqual(ui.Role.caption, items[4].role);
+    try t.expectEqualStrings("Figure 2", std.mem.span(items[4].text));
+    try t.expectEqual(caption_style, items[4].style);
+    try t.expect(meta[3].tracked == 0 and meta[4].tracked == 0);
+    try t.expectEqual(ui.Role.end, items[5].role);
+    try t.expectEqual(ui.Role.column, items[6].role);
+    try t.expect(meta[6].tracked == 1 and meta[6].weight == 2);
+    try t.expectEqual(ui.Role.caption, items[7].role);
+    try t.expectEqualStrings("Only note", std.mem.span(items[7].text));
+    try t.expectEqual(caption_style, items[7].style);
+    try t.expectEqual(ui.Role.end, items[8].role);
+    try t.expectEqual(ui.Role.end, items[9].role);
+
+    const cells = [_]Layout{ meta[1], meta[2], meta[6] };
+    var sizes = [_]f32{ 10, 20, 30 };
+    try t.expectEqual(@as(c_int, 1), burin_ui_distribute(&cells, &sizes, 3, 664));
+    for (sizes, [_]f32{ 64, 180, 420 }) |actual, expected|
+        try t.expectApproxEqAbs(expected, actual, 0.001);
 }

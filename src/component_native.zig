@@ -23,14 +23,14 @@ pub const Scroll = struct { offset: f32, max_offset: f32 };
 
 /// Start at the top, revealing the focused control if necessary.
 pub fn draw(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface) !void {
-    _ = try frame(app, state, vp, builder, actions, null, null);
+    _ = try frame(app, state, vp, builder, actions, null, null, &.{});
 }
 
 /// Pass the previous offset plus the wheel or drag delta. Explicit scrolling
 /// takes precedence over focus, including while a textarea owns the keyboard.
 pub fn drawScrolled(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: f32) !Scroll {
     if (!std.math.isFinite(offset)) return error.InvalidScroll;
-    return frame(app, state, vp, builder, actions, offset, null);
+    return frame(app, state, vp, builder, actions, offset, null, &.{});
 }
 
 /// One retained value per mounted component surface. No caller-owned node or
@@ -91,7 +91,18 @@ pub const ScrollState = struct {
 /// Retain scrolls alongside State and give Input.scroll_state the same pointer.
 /// Legacy draw/drawScrolled keep the single document scroll fallback.
 pub fn drawWithScroll(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: *ScrollState) !Scroll {
-    return frame(app, state, vp, builder, actions, null, scrolls);
+    return frame(app, state, vp, builder, actions, null, scrolls, &.{});
+}
+
+const images = @import("image_atlas.zig");
+/// Bind existing atlas entries by the same asset path used on the web.
+/// The renderer borrows this table only for the duration of the draw.
+pub const ImageAsset = struct { src: Text, entry: images.ImageEntry };
+
+/// The atlas backend uses normal blending. Missing entries, uneven sprite
+/// grids and unoccupied slots fall back to the accessible description.
+pub fn drawWithImages(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: ?*ScrollState, assets: []const ImageAsset) !Scroll {
+    return frame(app, state, vp, builder, actions, null, scrolls, assets);
 }
 
 fn revealOffset(old: f32, top: f32, bottom: f32, height: f32) f32 {
@@ -100,7 +111,7 @@ fn revealOffset(old: f32, top: f32, bottom: f32, height: f32) f32 {
     return old;
 }
 
-fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32, retained: ?*ScrollState) !Scroll {
+fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32, retained: ?*ScrollState, assets: []const ImageAsset) !Scroll {
     try ui.validate(app);
     if (state.page >= app.pages.len) return error.InvalidPage;
     var area = try vp.usableRect();
@@ -110,6 +121,7 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     defer b.popClip();
     const palette = app.tokens orelse ui.Tokens{};
     var f: Frame = .{ .app = app, .state = state, .b = b, .focus_color = rgba(palette.focusColor()), .scale = vp.font_scale, .clip = b.currentClip().? };
+    f.assets = assets;
     f.viewport_clip = f.clip;
     f.previous = retained;
     f.next.area = f.clip;
@@ -181,6 +193,7 @@ const Frame = struct {
     const Box = struct { height: f32, text_height: f32 };
     app: ui.App,
     state: *const ui.State,
+    assets: []const ImageAsset = &.{},
     b: *kit.DrawBuilder,
     focus_color: theme.Color,
     scale: f32,
@@ -310,6 +323,12 @@ const Frame = struct {
                 var width: f32 = 0;
                 for (form.children) |child| width = @max(width, self.preferred(child));
                 return width + pad;
+            },
+            .image, .figure => {
+                const img = if (node == .image) node.image else node.figure.image;
+                if (img.width) |width| return pad + dp(width);
+                if (self.lookup(img)) |entry| return pad + dp(img.height orelse entry.h) * dp(entry.w) / dp(entry.h);
+                return pad + self.b.atlas.measureWidthWeighted(img.alt, self.px(dp(r.font_size)), .regular);
             },
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled => unreachable,
@@ -458,6 +477,48 @@ const Frame = struct {
         return bounds.height;
     }
 
+    fn lookup(self: *const Frame, img: ui.Image) ?images.ImageEntry {
+        for (self.assets) |asset| {
+            if (!std.mem.eql(u8, asset.src, img.src)) continue;
+            var entry = asset.entry;
+            if (!entry.occupied or entry.w == 0 or entry.h == 0 or @as(u32, entry.x) + entry.w > images.IMG_ATLAS_W or @as(u32, entry.y) + entry.h > images.IMG_ATLAS_H) return null;
+            if (img.sprite) |grid| {
+                if (entry.w % grid.columns != 0 or entry.h % grid.rows != 0) return null;
+                entry.w /= grid.columns;
+                entry.h /= grid.rows;
+                entry.x += entry.w * grid.column;
+                entry.y += entry.h * grid.row;
+            }
+            return entry;
+        }
+        return null;
+    }
+
+    fn media(self: *Frame, fig: ui.Figure, s: ui.Resolved, x: f32, y: f32, w: f32) !f32 {
+        const bounds = try self.box();
+        const pad = padding(s, w);
+        const inner = w - 2 * pad;
+        const img = fig.image;
+        var h: f32 = 0;
+        if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
+        if (self.lookup(img)) |entry| {
+            const ratio = dp(entry.w) / dp(entry.h);
+            const width = @min(inner, if (img.width) |width| dp(width) else dp(img.height orelse entry.h) * ratio);
+            h = if (img.height) |height| dp(height) else width / ratio;
+            const dx = switch (s.alignment) {
+                .start => 0,
+                .center => (inner - width) / 2,
+                .end => inner - width,
+            };
+            if (self.paint and self.visible(y + pad, h)) try self.b.imageQuad(x + pad + dx, y + pad, width, h, &entry, if (img.fit == .cover) .cover else .contain, dp(s.radius), rgba(0xffffffff), rgba(0), 0, 0);
+        } else {
+            h = @max(dp(img.height orelse 0), try self.paragraph(img.alt, x + pad, y + pad, inner, s));
+        }
+        if (fig.caption.len != 0) h += try self.paragraph(fig.caption, x + pad, y + pad + h, inner, ui.resolve(self.app, .caption, .{}));
+        bounds.height = @max(dp(s.min_height), 2 * pad + h);
+        return bounds.height;
+    }
+
     fn render(self: *Frame, raw: ui.Node, x: f32, y: f32, w: f32) !f32 {
         const resolved = self.unwrap(raw) orelse return 0;
         const node = resolved.node;
@@ -465,6 +526,8 @@ const Frame = struct {
         const overrides = resolved.style;
         const role = ui.nodeRole(node);
         switch (node) {
+            .image => |img| return self.media(.{ .image = img }, ui.resolve(self.app, role, overrides), x, y, w),
+            .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), x, y, w),
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
             .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
             .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary, null),
@@ -1069,4 +1132,97 @@ test "focus reveal accounts for a minimum-only track before the target" {
     const root = try drawWithScroll(app, &.{ .focus = 1 }, try viewport.ViewportMetrics.desktop(620, 180, 1), &b, &actions, &scrolls);
     try t.expect(root.offset > 140);
     try t.expectEqual(44, actions.findById(1).?.rect[3]);
+}
+
+test "native images emit atlas imageQuads for plain and 4x3 sprite cells and fall back when absent" {
+    const t = std.testing;
+    const inst_mod = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const plain_px: [32 * 16 * 4]u8 = @splat(0xff);
+    const sheet_px: [48 * 24 * 4]u8 = @splat(0xaa);
+    const plain = (try img_atlas.uploadRgba(32, 16, &plain_px)).*;
+    const sheet = (try img_atlas.uploadRgba(48, 24, &sheet_px)).*;
+    const assets = [_]ImageAsset{
+        .{ .src = "/assets/plain.png", .entry = plain },
+        .{ .src = "/assets/sheet.png", .entry = sheet },
+        .{ .src = "/assets/empty.png", .entry = .{ .occupied = false, .x = 0, .y = 0, .w = 16, .h = 16 } },
+    };
+    const last_cell: ui.Sprite = .{ .columns = 4, .rows = 3, .column = 3, .row = 2, .cell_width = 12, .cell_height = 8 };
+    const app: ui.App = .{
+        .name = "Media",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .radius = 6 }, .{ .image = .{ .src = "/assets/plain.png", .alt = "Plain", .width = 128 } }),
+            .{ .figure = .{ .image = .{ .src = "/assets/sheet.png", .alt = "Cover", .width = 96, .height = 32, .fit = .cover, .sprite = last_cell }, .caption = "Last cell" } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 96, .height = 32, .fit = .contain, .sprite = last_cell } },
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 400, 1);
+    var buf: [256]inst_mod.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    var quads: [4]inst_mod.Instance = undefined;
+    var quad_count: usize = 0;
+    var has_caption_glyph = false;
+    const caption_color = rgba(ui.resolve(app, .caption, .{}).foreground);
+    for (b.slice()) |inst| {
+        if (inst.kind == @backingInt(inst_mod.Kind.image)) {
+            quads[quad_count] = inst;
+            quad_count += 1;
+        } else if (inst.kind == @backingInt(inst_mod.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &caption_color)) {
+            has_caption_glyph = true;
+        }
+    }
+    try t.expectEqual(@as(usize, 3), quad_count);
+    try t.expect(has_caption_glyph);
+
+    const px: f32 = @floatFromInt(plain.x);
+    const py: f32 = @floatFromInt(plain.y);
+    const sx: f32 = @floatFromInt(sheet.x);
+    const sy: f32 = @floatFromInt(sheet.y);
+    // Plain 32x16 image scaled to width 128 keeps 2:1 aspect (128x64) and corner radius.
+    try t.expectEqual([4]f32{ 0, 0, 128, 64 }, quads[0].rect);
+    try t.expectEqual([4]f32{ px, py, px + 32, py + 16 }, quads[0].radii);
+    try t.expectEqual(@as(f32, 6), quads[0].shadow_offset_x);
+    // 4x3 last cell (12x8) in 96x32 viewport: cover crops vertically, contain pillarboxes horizontally.
+    try t.expectEqual([4]f32{ 0, 74, 96, 32 }, quads[1].rect);
+    try t.expectEqual([4]f32{ sx + 36, sy + 18, sx + 48, sy + 22 }, quads[1].radii);
+    try t.expectEqual(@as(f32, 24), quads[2].rect[0]);
+    try t.expectEqual(@as(f32, 48), quads[2].rect[2]);
+    try t.expectEqual(@as(f32, 32), quads[2].rect[3]);
+    try t.expectEqual([4]f32{ sx + 36, sy + 16, sx + 48, sy + 24 }, quads[2].radii);
+
+    // Absent assets, uneven sprite grids and unoccupied slots fall back without emitting image quads.
+    const fallback: ui.App = .{
+        .name = "Fallback",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "Fallback alt", .height = 40 }, .caption = "Fallback cap" } },
+            .{ .image = .{ .src = "/assets/plain.png", .alt = "Uneven", .sprite = .{ .columns = 3, .rows = 2, .column = 2, .row = 1 } } },
+            .{ .image = .{ .src = "/assets/empty.png", .alt = "" } },
+        } }},
+    };
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(fallback, &.{}, vp, &b, &actions, null, &assets);
+    var alt_glyphs: usize = 0;
+    var cap_glyphs: usize = 0;
+    const text_color = rgba(ui.resolve(fallback, .text, .{}).foreground);
+    const fb_cap_color = rgba(ui.resolve(fallback, .caption, .{}).foreground);
+    for (b.slice()) |inst| {
+        try t.expect(inst.kind != @backingInt(inst_mod.Kind.image));
+        if (inst.kind == @backingInt(inst_mod.Kind.glyph)) {
+            if (std.mem.eql(f32, &inst.fill_rgba, &text_color)) alt_glyphs += 1;
+            if (std.mem.eql(f32, &inst.fill_rgba, &fb_cap_color)) cap_glyphs += 1;
+        }
+    }
+    try t.expect(alt_glyphs > 0 and cap_glyphs > 0);
 }

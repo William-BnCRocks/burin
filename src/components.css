@@ -52,7 +52,7 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin p { white-space: pre-line }
 .burin small { letter-spacing: .085em }
 .burin article { box-shadow: 0 1px 3px #102b2812, 0 6px 18px #102b2806 }
-.burin aside > h2 { font-family: Georgia, serif }
+.burin :where(aside > h2) { font-family: Georgia, serif }
 .burin label { display: block; font-size: .94rem; font-weight: 600 }
 .burin :is(textarea, button, input, select) { font-family: inherit; max-width: 100% }
 .burin :is(select, input:not([type=checkbox]), textarea) { display: block; width: 100%; margin-top: .4rem }
@@ -61,3 +61,7 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin button:hover { box-shadow: 0 0 0 2px currentColor, 0 0 0 3px CanvasText }
 .burin :focus-visible { outline: 3px solid CanvasText; outline-offset: 3px }
 .burin [data-burin-scroll]:focus-visible { outline-offset: -3px }
+.burin figure { margin: 0; min-width: 0 }
+.burin [data-burin-fit] { display: block; max-width: 100%; overflow: hidden; object-fit: contain }
+.burin [data-burin-fit="cover"] { object-fit: cover }
+.burin [data-burin-blend="multiply"] { mix-blend-mode: multiply }

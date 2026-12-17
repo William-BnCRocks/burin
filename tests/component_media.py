@@ -1,0 +1,363 @@
+"""Verify Burin WebP media, WOFF2 font faces, letter spacing, and SVG sprites in real Chromium.
+
+Requires pip dependencies:
+    pip install playwright Pillow fonttools brotli
+"""
+import argparse
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+import os
+from pathlib import Path
+import shutil
+import tempfile
+from threading import Thread
+from urllib.parse import urljoin, urlparse
+
+from fontTools.ttLib import TTFont
+from PIL import Image, ImageDraw
+from playwright.sync_api import expect, sync_playwright
+
+LAST_CELL_RGB = (24, 184, 96)
+CELL_COLORS = (
+    "#c93838", "#3b6fc2", "#c88a22", "#6b47b8",
+    "#b8478a", "#3f7d8c", "#9c5a2d", "#55606e",
+    "#8f2d56", "#2f528f", "#a6761d", "#18b860",
+)
+FONT_DIRS = (
+    "/usr/share/fonts/truetype/dejavu",
+    "/usr/share/fonts/dejavu-serif-fonts",
+    "/usr/share/fonts/dejavu-sans-fonts",
+    "/usr/share/fonts/dejavu",
+    "/usr/share/fonts/TTF",
+    "/usr/local/share/fonts",
+)
+VIEWPORTS = (
+    ("desktop", {"width": 1280, "height": 800}),
+    ("mobile", {"width": 390, "height": 844}),
+)
+
+
+def write_sample_webp(dest):
+    image = Image.new("RGB", (240, 240), "#d9e8f5")
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((32, 32, 208, 208), fill="#143f3f")
+    draw.rectangle((20, 20, 79, 79), fill="#d97724")
+    image.save(dest, format="WEBP", lossless=True)
+
+
+def write_icons_webp(dest):
+    image = Image.new("RGB", (128, 96))
+    draw = ImageDraw.Draw(image)
+    for row in range(3):
+        for col in range(4):
+            x0, y0 = col * 32, row * 32
+            draw.rectangle((x0, y0, x0 + 31, y0 + 31), fill=CELL_COLORS[row * 4 + col])
+    image.save(dest, format="WEBP", lossless=True)
+
+
+def find_dejavu(candidates):
+    for name in candidates:
+        for directory in FONT_DIRS:
+            path = Path(directory) / name
+            if path.is_file():
+                return path
+    roots = (Path("/usr/share/fonts"), Path("/usr/local/share/fonts"), Path.home() / ".local/share/fonts")
+    for name in candidates:
+        for root in roots:
+            if root.is_dir():
+                hit = next(root.rglob(name), None)
+                if hit and hit.is_file():
+                    return hit
+    raise FileNotFoundError(f"Could not locate local DejaVu font ({', '.join(candidates)})")
+
+
+def transcode_woff2(source, dest):
+    font = TTFont(source)
+    try:
+        font.flavor = "woff2"
+        font.save(dest)
+    finally:
+        font.close()
+    assert dest.read_bytes()[:4] == b"wOF2", dest
+
+
+def stage_site(source, dest):
+    shutil.copytree(source, dest)
+    assets = dest / "assets"
+    fonts = dest / "fonts"
+    assets.mkdir(parents=True, exist_ok=True)
+    fonts.mkdir(parents=True, exist_ok=True)
+    write_sample_webp(assets / "sample.webp")
+    write_icons_webp(assets / "icons.webp")
+    transcode_woff2(find_dejavu(("DejaVuSerif.ttf", "DejaVuSans.ttf", "DejaVuSansMono.ttf")), fonts / "book.woff2")
+    transcode_woff2(find_dejavu(("DejaVuSans-Bold.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSans.ttf")), fonts / "display.woff2")
+
+
+def first_family(css_value):
+    return css_value.split(",")[0].strip(" \"'")
+
+
+def check_media(page, origin):
+    assert page.locator("html").evaluate("el => el.scrollWidth <= window.innerWidth")
+    assert page.evaluate(
+        "Array.from(document.styleSheets).some(s => s.href && s.href.endsWith('/_burin/components.css'))"
+    )
+
+    fonts = page.evaluate("""async () => {
+        await document.fonts.ready;
+        const loaded = [...document.fonts]
+            .filter(f => f.status === "loaded")
+            .map(f => ({ family: f.family.replace(/^['"]|['"]$/g, ""), weight: String(f.weight) }));
+        return {
+            loaded,
+            book: document.fonts.check('400 16px "Book"'),
+            display: document.fonts.check('700 32px "Display"'),
+        };
+    }""")
+    assert fonts["book"] and fonts["display"], fonts
+    assert any(f["family"] == "Book" for f in fonts["loaded"]), fonts
+    assert any(f["family"] == "Display" and f["weight"] in ("700", "bold") for f in fonts["loaded"]), fonts
+
+    typo = page.evaluate("""() => {
+        const h1 = getComputedStyle(document.querySelector("main h1"));
+        const p = getComputedStyle(document.querySelector("main p"));
+        return {
+            bodyFamily: p.fontFamily,
+            headingFamily: h1.fontFamily,
+            headingWeight: h1.fontWeight,
+            headingSize: parseFloat(h1.fontSize),
+            letterSpacing: h1.letterSpacing,
+        };
+    }""")
+    assert first_family(typo["bodyFamily"]) == "Book", typo
+    assert first_family(typo["headingFamily"]) == "Display", typo
+    assert typo["headingWeight"] == "700", typo
+    assert typo["letterSpacing"] != "normal", typo
+    expected_ls = -0.045 * typo["headingSize"]
+    assert abs(float(typo["letterSpacing"].removesuffix("px")) - expected_ls) < 0.15, (typo, expected_ls)
+
+    sample = page.locator('main img[alt="A sample"]')
+    expect(sample).to_have_count(1)
+    expect(page.locator("main").get_by_role("img", name="A sample")).to_have_count(1)
+    sample_info = sample.evaluate("""async img => {
+        if (!img.complete) await new Promise((ok, err) => {
+            img.addEventListener("load", ok, { once: true });
+            img.addEventListener("error", () => err(new Error("sample image failed")), { once: true });
+        });
+        if (img.decode) await img.decode();
+        const cs = getComputedStyle(img);
+        const r = img.getBoundingClientRect();
+        return {
+            alt: img.getAttribute("alt"),
+            src: img.getAttribute("src"),
+            attrWidth: img.getAttribute("width"),
+            attrHeight: img.getAttribute("height"),
+            complete: img.complete,
+            naturalWidth: img.naturalWidth,
+            naturalHeight: img.naturalHeight,
+            objectFit: cs.objectFit,
+            mixBlendMode: cs.mixBlendMode,
+            width: r.width,
+            height: r.height,
+        };
+    }""")
+    assert sample_info["alt"] == "A sample", sample_info
+    assert urljoin(page.url, sample_info["src"]) == origin + "/assets/sample.webp", sample_info
+    assert sample_info["attrWidth"] == "120" and sample_info["attrHeight"] == "80", sample_info
+    assert sample_info["complete"] and sample_info["naturalWidth"] == 240 and sample_info["naturalHeight"] == 240, sample_info
+    assert sample_info["objectFit"] == "cover", sample_info
+    assert sample_info["mixBlendMode"] == "multiply", sample_info
+    assert sample_info["width"] == 120 and sample_info["height"] == 80, sample_info
+
+    figure = page.locator("main figure")
+    expect(figure).to_have_count(1)
+    caption = figure.locator("figcaption")
+    expect(caption).to_have_text("Selected icon")
+    expect(caption).to_be_visible()
+
+    icon = figure.get_by_role("img", name="Icon")
+    expect(icon).to_have_count(1)
+    sprite = icon.evaluate("""el => {
+        const r = el.getBoundingClientRect();
+        const inner = el.firstElementChild;
+        const img = inner ? inner.firstElementChild : null;
+        return {
+            tag: el.localName,
+            role: el.getAttribute("role"),
+            ariaLabel: el.getAttribute("aria-label"),
+            width: el.getAttribute("width"),
+            height: el.getAttribute("height"),
+            viewBox: el.getAttribute("viewBox"),
+            childCount: el.children.length,
+            rectWidth: r.width,
+            rectHeight: r.height,
+            inner: inner ? {
+                tag: inner.localName,
+                width: inner.getAttribute("width"),
+                height: inner.getAttribute("height"),
+                overflow: inner.getAttribute("overflow"),
+                childCount: inner.children.length,
+            } : null,
+            image: img ? {
+                tag: img.localName,
+                x: img.getAttribute("x"),
+                y: img.getAttribute("y"),
+                width: img.getAttribute("width"),
+                height: img.getAttribute("height"),
+                preserveAspectRatio: img.getAttribute("preserveAspectRatio"),
+                href: img.getAttribute("href"),
+            } : null,
+        };
+    }""")
+    assert sprite["tag"] == "svg", sprite
+    assert sprite["role"] == "img", sprite
+    assert sprite["ariaLabel"] == "Icon", sprite
+    assert sprite["width"] == "32" and sprite["height"] == "32", sprite
+    assert sprite["viewBox"] == "0 0 1 1", sprite
+    assert sprite["childCount"] == 1, sprite
+    assert sprite["rectWidth"] == 32 and sprite["rectHeight"] == 32, sprite
+    assert sprite["inner"] == {
+        "tag": "svg",
+        "width": "1",
+        "height": "1",
+        "overflow": "hidden",
+        "childCount": 1,
+    }, sprite
+    assert urljoin(page.url, sprite["image"].pop("href")) == origin + "/assets/icons.webp", sprite
+    assert sprite["image"] == {
+        "tag": "image",
+        "x": "-3",
+        "y": "-2",
+        "width": "4",
+        "height": "3",
+        "preserveAspectRatio": "none",
+    }, sprite
+
+    with Image.open(BytesIO(icon.screenshot(animations="disabled"))) as shot:
+        # CSS dimensions are exact above. Chromium rounds screenshot clip
+        # edges outwards when the origin lands between device pixels.
+        assert all(size in (32, 33) for size in shot.size), shot.size
+        rgb_shot = shot.convert("RGB")
+        for x, y in ((4, 4), (16, 16), (27, 27)):
+            rgb = rgb_shot.getpixel((x, y))
+            assert all(abs(a - b) <= 2 for a, b in zip(rgb, LAST_CELL_RGB)), ((x, y), rgb, LAST_CELL_RGB)
+
+
+def exercise(browser, origin, mode, label, viewport):
+    enhanced = mode == "enhanced-wasm"
+    page = browser.new_page(
+        java_script_enabled=enhanced,
+        viewport=viewport,
+        device_scale_factor=1,
+    )
+    page.set_default_timeout(5000)
+    errors, failed, requests, statuses, mime_types, bad = [], [], [], {}, {}, []
+
+    def on_response(res):
+        path = urlparse(res.url).path
+        statuses[path] = res.status
+        ctype = res.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if ctype:
+            mime_types[path] = ctype
+        if path != "/favicon.ico" and res.status >= 400:
+            bad.append((path, res.status))
+
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.on("requestfailed", lambda req: failed.append((req.url, req.failure)))
+    page.on("request", lambda req: requests.append(req))
+    page.on("response", on_response)
+
+    page.goto(origin + "/")
+    main = page.locator("main")
+    expect(main).to_contain_text("Media specimen")
+    if enhanced:
+        expect(main).to_have_attribute("data-burin-ready", "")
+    check_media(page, origin)
+
+    required = {
+        "/_burin/components.css": "text/css",
+        "/fonts/book.woff2": "font/woff2",
+        "/fonts/display.woff2": "font/woff2",
+        "/assets/sample.webp": "image/webp",
+        "/assets/icons.webp": "image/webp",
+    }
+    if enhanced:
+        required["/_burin/navigation-v1.js"] = "text/javascript"
+        required["/_burin/views.wasm"] = "application/wasm"
+    for asset, expected_mime in required.items():
+        asset = urlparse(origin).path + asset
+        assert statuses.get(asset) == 200, (asset, statuses)
+        assert mime_types.get(asset) == expected_mime, (asset, mime_types.get(asset), expected_mime)
+
+    page.get_by_role("link", name="Detail", exact=True).click()
+    expect(page).to_have_title("Detail")
+    expect(main).to_contain_text("Detail")
+    page.wait_for_load_state("load")
+    detail_nav = any(r.is_navigation_request() and r.url.endswith("/detail.html") for r in requests)
+    assert detail_nav != enhanced, (mode, detail_nav)
+    check_media(page, origin)
+
+    page.go_back()
+    expect(page).to_have_title("Media")
+    expect(main).to_contain_text("Media specimen")
+    page.wait_for_load_state("load")
+    check_media(page, origin)
+
+    assert not errors, errors
+    assert not failed, failed
+    assert not bad, bad
+    page.close()
+    print(f"{mode} on {label} ({viewport['width']}x{viewport['height']}) passed")
+
+
+class Files(SimpleHTTPRequestHandler):
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".css": "text/css",
+        ".js": "text/javascript",
+        ".wasm": "application/wasm",
+        ".webp": "image/webp",
+        ".woff2": "font/woff2",
+    }
+
+    def end_headers(self):
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
+            "base-uri 'none'; form-action 'self'",
+        )
+        super().end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("site", type=Path, nargs="?", default=Path("zig-out/media"))
+    parser.add_argument("--mounted", action="store_true", help="Serve a -Dbase-path=./ build under /mounted/")
+    args = parser.parse_args()
+    site = args.site
+    prefix = "/mounted" if args.mounted else ""
+    if not site.is_dir() or not (site / "index.html").is_file():
+        raise SystemExit(f"Expected built static site directory with index.html: {site}")
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp) / "site"
+        stage_site(site, root / prefix.lstrip("/"))
+        handler = partial(Files, directory=str(root))
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, sync_playwright() as pw:
+            origin = f"http://127.0.0.1:{server.server_port}{prefix}"
+            Thread(target=server.serve_forever, daemon=True).start()
+            browser = pw.chromium.launch(executable_path=os.getenv("CHROME"))
+            try:
+                for label, viewport in VIEWPORTS:
+                    for mode in ("no-script", "enhanced-wasm"):
+                        exercise(browser, origin, mode, label, viewport)
+            finally:
+                browser.close()
+                server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
