@@ -261,17 +261,15 @@ pub const EtchFanout = struct {
         return .{ .bytes = out[0..len], .header = self.latest, .coalesced = skipped };
     }
 
-    /// Drain one unmasked RFC 6455 binary frame without a socket or a second
-    /// payload copy. Requires the Sluice realtime module. Reserve up to ten
-    /// bytes beyond the packet size. A short buffer leaves the cursor intact.
-    /// Keep the returned bytes until the transport completes the send. For a
-    /// dropped H.264 delivery call resetDecoder before draining again.
-    pub fn readLatestWs(self: *EtchFanout, client_id: u32, out: []u8) !?Delivery {
+    /// Encode directly into caller storage before committing the delivery.
+    /// The encoder must return a slice of out and must not reenter the channel.
+    /// A failed encoding leaves the subscription cursor unchanged.
+    pub fn readLatestEncoded(self: *EtchFanout, client_id: u32, out: []u8, comptime encode: anytype) !?Delivery {
         const i = try self.memberIndex(client_id);
         if (!self.available(i)) return null;
         if (overlaps(self.storage, out)) return error.OverlappingBuffers;
         const packet = self.storage[0..self.packetLen()];
-        const frame = try @import("realtime").encodeServerFrame(.binary, true, packet, out);
+        const frame = try encode(packet, out);
         const skipped = self.consumeLatest(i);
         return .{ .bytes = frame, .header = self.latest, .coalesced = skipped };
     }

@@ -11,7 +11,7 @@ const transport = @import("transport.zig");
 
 /// Socket-independent v2 producer for Windows, Linux and macOS. Reuses
 /// EtchHub client IDs. Subscribe each viewer, publish a MultiplexHeader
-/// packet once, and call readLatestWs per writable connection. The host
+/// packet once, and call EtchWsBridge.drainV2Frame per writable connection. The host
 /// owns the upgrade, TLS, send completion and disconnectWithFanouts.
 pub const EtchV2Host = transport.EtchFanout;
 
@@ -335,6 +335,17 @@ pub const EtchPumpServer = struct {
 /// owning network sockets; callers exposing WebSocket traffic beyond host loopback must terminate
 /// TLS 1.3 (`X25519MLKEM768`) in front of the underlying transport.
 pub const EtchWsBridge = struct {
+    /// Drain one unmasked binary frame without a socket or a second payload
+    /// copy. Reserve up to ten extra bytes and retain out until send finishes.
+    /// Call resetDecoder if the transport drops an H.264 delivery.
+    pub fn drainV2Frame(host: *EtchV2Host, client_id: u32, out: []u8) !?EtchV2Host.Delivery {
+        return host.readLatestEncoded(client_id, out, encodeBinary);
+    }
+
+    fn encodeBinary(packet: []const u8, out: []u8) ![]const u8 {
+        return realtime.encodeServerFrame(.binary, true, packet, out);
+    }
+
     /// Decodes a single client-to-server masked RFC 6455 binary WebSocket frame
     /// containing one or more 128-byte Etch commands, feeds them into `hub`, and
     /// encodes any emitted responses for `client_id` into a server WebSocket binary frame.
@@ -1104,7 +1115,7 @@ test "EtchV2Host native push routes complete WebSocket packets without a TCP pum
     defer a.free(out);
     var host = try EtchV2Host.init(hub, &source.surface, storage);
     try host.subscribe(fast);
-    try std.testing.expectError(error.NotSubscribed, host.readLatestWs(slow, out));
+    try std.testing.expectError(error.NotSubscribed, EtchWsBridge.drainV2Frame(&host, slow, out));
     try host.subscribe(slow);
     for ([_]u16{ 1, 16, 128 }) |side| {
         const stride: u32 = @as(u32, side) * 4;
@@ -1114,9 +1125,9 @@ test "EtchV2Host native push routes complete WebSocket packets without a TCP pum
             .stride_bytes = stride,
         }, pixels[0 .. stride * side], false, raw);
         try host.publish(packet);
-        try std.testing.expectError(error.OverlappingBuffers, host.readLatestWs(fast, storage));
-        try std.testing.expectError(error.BufferTooSmall, host.readLatestWs(fast, out[0..packet.len]));
-        const delivery = (try host.readLatestWs(fast, out)).?;
+        try std.testing.expectError(error.OverlappingBuffers, EtchWsBridge.drainV2Frame(&host, fast, storage));
+        try std.testing.expectError(error.BufferTooSmall, EtchWsBridge.drainV2Frame(&host, fast, out[0..packet.len]));
+        const delivery = (try EtchWsBridge.drainV2Frame(&host, fast, out)).?;
         const hdr = try realtime.parseFrameHeader(delivery.bytes, false);
         try std.testing.expect(hdr.fin and hdr.opcode == .binary and !hdr.masked);
         try std.testing.expectEqual(packet.len, hdr.payload_len);
@@ -1124,10 +1135,10 @@ test "EtchV2Host native push routes complete WebSocket packets without a TCP pum
         try std.testing.expectEqualSlices(u8, packet, payload);
         const mux = try v2.MultiplexHeader.fromBytes(payload[0..64], payload[64..]);
         try std.testing.expectEqual(delivery.header.seq, mux.seq);
-        try std.testing.expect(try host.readLatestWs(fast, out) == null);
+        try std.testing.expect(try EtchWsBridge.drainV2Frame(&host, fast, out) == null);
     }
-    const last = (try host.readLatestWs(slow, out)).?;
+    const last = (try EtchWsBridge.drainV2Frame(&host, slow, out)).?;
     try std.testing.expectEqual(2, last.coalesced);
     transport.disconnectWithFanouts(hub, slow, &.{&host});
-    try std.testing.expectError(error.ClientNotFound, host.readLatestWs(slow, out));
+    try std.testing.expectError(error.ClientNotFound, EtchWsBridge.drainV2Frame(&host, slow, out));
 }
