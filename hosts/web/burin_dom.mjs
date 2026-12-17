@@ -252,7 +252,7 @@ export class BurinWebGL2Island {
     this._lastGlyphBytes = null;
     this._lastImageBytes = null;
     this._frameFences = [];
-    this._needsBarrier = false;
+    this._frameRecovery = null;
     this._initGlResources();
 
     this._onContextLost = (ev) => {
@@ -260,7 +260,7 @@ export class BurinWebGL2Island {
       this.contextLost = true;
       // WebGL invalidates every sync in the old context.
       this._frameFences.length = 0;
-      this._needsBarrier = false;
+      this._frameRecovery = null;
       this._glResourcesAllocated = false;
       this._lossEventPending = false;
       if (this._restoreQueued && !this.destroyed && !this.suspended && this._loseContextExt && typeof this._loseContextExt.restoreContext === "function") {
@@ -546,7 +546,8 @@ export class BurinWebGL2Island {
   _trackFrame() {
     const gl = this.gl;
     const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    this._needsBarrier = !fence;
+    if (!fence) this._frameRecovery = "needed";
+    else if (this._frameRecovery === "needed") this._frameRecovery = "waiting";
     if (fence) {
       this._frameFences.push(fence);
       gl.flush();
@@ -564,11 +565,17 @@ export class BurinWebGL2Island {
       if (status === gl.TIMEOUT_EXPIRED) break;
       gl.deleteSync(pending.shift());
       if (status !== gl.ALREADY_SIGNALED && status !== gl.CONDITION_SATISFIED) {
-        this._needsBarrier = true;
+        this._frameRecovery = "needed";
         return false;
       }
     }
-    if (this._needsBarrier) {
+    // One replacement sync may cover two unresolved submissions. It cannot
+    // be counted as one open slot until its poll establishes completion.
+    if (this._frameRecovery === "waiting") {
+      if (pending.length) return false;
+      this._frameRecovery = null;
+    }
+    if (this._frameRecovery === "needed") {
       if (!pending.length) this._trackFrame();
       return false;
     }
@@ -621,7 +628,7 @@ export class BurinWebGL2Island {
       for (const fence of this._frameFences) this.gl.deleteSync(fence);
     }
     this._frameFences.length = 0;
-    this._needsBarrier = false;
+    this._frameRecovery = null;
     this._releaseGlResources();
     this.suspended = true;
     this.gl = null;

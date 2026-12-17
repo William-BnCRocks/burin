@@ -958,21 +958,37 @@ async function checkSurfaceAssetLeaseAndLifecycleParity() {
     assert.equal(island.resume(), true);
     failCreate = false;
     assert.equal(offer(108), false, "retry a missing barrier without another draw");
+    completed = 6;
     assert.equal(offer(109), true);
-    assert.equal(offer(110), false);
+    assert.equal(offer(110), true);
+    const draws = uploaded.length;
     failWait = true;
     assert.equal(offer(111), false);
-    failWait = false;
-    completed = 7;
     assert.equal(offer(112), false);
-    assert.equal(offer(113), true);
+    failWait = false;
+    assert.equal(offer(113), false, "issue one barrier covering both failed polls");
+    assert.equal(serial, 9);
+    for (let i = 0; i < 3; i++)
+      assert.equal(offer(114), false, "a pending recovery barrier must not admit a third frame");
+    assert.equal(uploaded.length, draws);
+    assert.equal(serial, 9, "timeouts must reuse the same barrier");
+    failWait = true;
+    assert.equal(offer(115), false, "the recovery fence can also fail");
+    failWait = false;
+    assert.equal(offer(116), false);
     island.suspend();
-    assert.deepEqual(deleted, [1, 2, 3, 5, 6, 7]);
+    assert.equal(island.resume(), true);
+    assert.equal(offer(117), false);
+    assert.equal(uploaded.length, draws);
+    completed = 10;
+    assert.equal(offer(118), true);
+    island.suspend();
+    assert.deepEqual(deleted, [1, 2, 3, 5, 6, 7, 8, 9, 10]);
     island.destroy();
     island.destroy();
-    assert.equal(offer(114), false);
-    assert.deepEqual(deleted, [1, 2, 3, 5, 6, 7, 8, 9]);
-    assert.deepEqual(uploaded, [1, 2, 101, 103, 105, 106, 109, 113]);
+    assert.equal(offer(119), false);
+    assert.deepEqual(deleted, [1, 2, 3, 5, 6, 7, 8, 9, 10, 11]);
+    assert.deepEqual(uploaded, [1, 2, 101, 103, 105, 106, 109, 110, 118]);
   }
 
   const c1 = makeAsyncFakeCanvas();
