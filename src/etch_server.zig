@@ -9,6 +9,12 @@ const protocol = @import("protocol.zig");
 const etch_mod = @import("etch.zig");
 const transport = @import("transport.zig");
 
+/// Socket-independent v2 producer for Windows, Linux and macOS. Reuses
+/// EtchHub client IDs. Subscribe each viewer, publish a MultiplexHeader
+/// packet once, and call EtchWsBridge.drainV2Frame per writable connection. The host
+/// owns the upgrade, TLS, send completion and disconnectWithFanouts.
+pub const EtchV2Host = transport.EtchFanout;
+
 pub const Pump = core_io.TcpPump(transport.MAX_HUB_CLIENTS, 64);
 pub const ConnId = core_io.tcp_pump.ConnId;
 
@@ -329,6 +335,17 @@ pub const EtchPumpServer = struct {
 /// owning network sockets; callers exposing WebSocket traffic beyond host loopback must terminate
 /// TLS 1.3 (`X25519MLKEM768`) in front of the underlying transport.
 pub const EtchWsBridge = struct {
+    /// Drain one unmasked binary frame without a socket or a second payload
+    /// copy. Reserve up to ten extra bytes and retain out until send finishes.
+    /// Call resetDecoder if the transport drops an H.264 delivery.
+    pub fn drainV2Frame(host: *EtchV2Host, client_id: u32, out: []u8) !?EtchV2Host.Delivery {
+        return host.readLatestEncoded(client_id, out, encodeBinary);
+    }
+
+    fn encodeBinary(packet: []const u8, out: []u8) ![]const u8 {
+        return realtime.encodeServerFrame(.binary, true, packet, out);
+    }
+
     /// Decodes a single client-to-server masked RFC 6455 binary WebSocket frame
     /// containing one or more 128-byte Etch commands, feeds them into `hub`, and
     /// encodes any emitted responses for `client_id` into a server WebSocket binary frame.
@@ -1070,4 +1087,58 @@ test "etch plain-tcp server and client enforce loopback-only bind and connect po
         try std.testing.expect(EtchPumpServer.isLoopbackListener(&lo_listener));
         _ = try pump_srv.stepPoll(io, &lo_listener, 0, 2_000);
     }
+}
+
+test "EtchV2Host native push routes complete WebSocket packets without a TCP pump" {
+    const Bridge = @import("etch_v2_bridge.zig").MobileReviewBridge;
+    const v2 = @import("etch_v2.zig");
+    const a = std.testing.allocator;
+    const compositor = try a.create(etch_mod.EtchCompositor);
+    defer a.destroy(compositor);
+    compositor.initInPlace(320, 240);
+    const hub = try a.create(transport.EtchHub);
+    defer a.destroy(hub);
+    hub.* = transport.EtchHub.init(compositor);
+    const fast = try hub.connect();
+    const slow = try hub.connect();
+    const source = try a.create(Bridge);
+    defer a.destroy(source);
+    try source.initInPlace(10, .{});
+    const pixels = try a.alloc(u8, 128 * 128 * 4);
+    defer a.free(pixels);
+    @memset(pixels, 0x7a);
+    const raw = try a.alloc(u8, pixels.len + 96);
+    defer a.free(raw);
+    const storage = try a.alloc(u8, raw.len);
+    defer a.free(storage);
+    const out = try a.alloc(u8, raw.len + 10);
+    defer a.free(out);
+    var host = try EtchV2Host.init(hub, &source.surface, storage);
+    try host.subscribe(fast);
+    try std.testing.expectError(error.NotSubscribed, EtchWsBridge.drainV2Frame(&host, slow, out));
+    try host.subscribe(slow);
+    for ([_]u16{ 1, 16, 128 }) |side| {
+        const stride: u32 = @as(u32, side) * 4;
+        const packet = try source.encodeMediaFramePacket(.{
+            .width = side,
+            .height = side,
+            .stride_bytes = stride,
+        }, pixels[0 .. stride * side], false, raw);
+        try host.publish(packet);
+        try std.testing.expectError(error.OverlappingBuffers, EtchWsBridge.drainV2Frame(&host, fast, storage));
+        try std.testing.expectError(error.BufferTooSmall, EtchWsBridge.drainV2Frame(&host, fast, out[0..packet.len]));
+        const delivery = (try EtchWsBridge.drainV2Frame(&host, fast, out)).?;
+        const hdr = try realtime.parseFrameHeader(delivery.bytes, false);
+        try std.testing.expect(hdr.fin and hdr.opcode == .binary and !hdr.masked);
+        try std.testing.expectEqual(packet.len, hdr.payload_len);
+        const payload = delivery.bytes[hdr.header_len..];
+        try std.testing.expectEqualSlices(u8, packet, payload);
+        const mux = try v2.MultiplexHeader.fromBytes(payload[0..64], payload[64..]);
+        try std.testing.expectEqual(delivery.header.seq, mux.seq);
+        try std.testing.expect(try EtchWsBridge.drainV2Frame(&host, fast, out) == null);
+    }
+    const last = (try EtchWsBridge.drainV2Frame(&host, slow, out)).?;
+    try std.testing.expectEqual(2, last.coalesced);
+    transport.disconnectWithFanouts(hub, slow, &.{&host});
+    try std.testing.expectError(error.ClientNotFound, EtchWsBridge.drainV2Frame(&host, slow, out));
 }

@@ -188,6 +188,8 @@ jobs:
           version: 0.17.1
           # Restored build metadata can point to missing maker.exe and options.zig.
           use-cache: false
+      - name: Exercise native Etch v2 WebSocket delivery
+        run: zig build test-etch-v2-host -j2
       - name: Exercise Win32 controls against the Zig application
         shell: pwsh
         run: |
