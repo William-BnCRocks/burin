@@ -100,8 +100,28 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (!live()) { abort(); return }
             gpuRenderer = null
         }
+        if (nativeStepFrame(handle, 0L) < 0) {
+            failPresentation("Legacy frame preparation failed")
+            return
+        }
+        // on_frame can select either renderer. Reuse this prepared frame when
+        // that happens, rather than deciding from the mode before the callback.
+        fun prepareCpuFallback(): Boolean {
+            if (!fallbackToCpu(handle)) return false
+            // GPU frames have no CPU backing store. Allocating fallback storage
+            // requires preparing its contents once before attempting a post.
+            if (nativeStepFrame(handle, 0L) < 0) {
+                failPresentation("Legacy CPU fallback preparation failed")
+                return false
+            }
+            if (nativeIsGpuMode(handle) == 1) {
+                failPresentation("Application selected GPU again during CPU fallback")
+                return false
+            }
+            return true
+        }
         if (nativeIsGpuMode(handle) == 1) {
-            if (gpuRenderer == null && !initGpuRenderer(handle, holder.surface) && !fallbackToCpu(handle)) return
+            if (gpuRenderer == null && !initGpuRenderer(handle, holder.surface) && !prepareCpuFallback()) return
             val renderer = gpuRenderer
             if (nativeIsGpuMode(handle) == 1 && renderer != null) {
                 var admission = BurinGles3Renderer.Admission.BUSY
@@ -110,12 +130,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 if (!live()) { abort(); return }
                 when (admission) {
                     BurinGles3Renderer.Admission.BUSY -> { abort(); return }
-                    BurinGles3Renderer.Admission.FAILED -> if (!fallbackToCpu(handle)) return
+                    BurinGles3Renderer.Admission.FAILED -> if (!prepareCpuFallback()) return
                     BurinGles3Renderer.Admission.READY -> {
-                        if (nativeStepFrame(handle, 0L) >= 0 &&
-                            presentGpuInstanced(handle, renderer, synchronous = true, keepWaiting = ::live)) return
+                        if (presentGpuInstanced(handle, renderer, synchronous = true, keepWaiting = ::live)) return
                         if (!live()) { abort(); return }
-                        if (!fallbackToCpu(handle)) return
+                        if (!prepareCpuFallback()) return
                     }
                 }
             }
@@ -124,10 +143,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (!live()) { abort(); return }
         gpuRenderer = null
         val completion = redrawCompletions.snapshot()
-        if (nativeStepFrame(handle, 0L) < 0) {
-            failPresentation("Legacy CPU frame preparation failed")
-            return
-        }
         while (live()) {
             if (presentCurrentFramebuffer(handle)) {
                 redrawPending = false

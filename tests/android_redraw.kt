@@ -156,8 +156,18 @@ private class LegacyProbe {
     var failures = 0
     fun requestRedraw() { redrawPending = true }
     fun nativeIsGpuMode(handle: Long) = if (gpu) 1 else 0
-    fun nativeStepFrame(handle: Long, dt: Long) = 1
+    var steps = 0
+    var modeOnFirstStep: Boolean? = null
+    var modeOnEveryStep: Boolean? = null
+    var failInit = false
+    fun nativeStepFrame(handle: Long, dt: Long): Int {
+        steps++
+        val selection = modeOnEveryStep ?: if (steps == 1) modeOnFirstStep else null
+        if (selection != null) gpu = selection
+        return 1
+    }
     fun presentCurrentFramebuffer(handle: Long): Boolean {
+        check(!gpu)
         if (System.nanoTime() < copyReadyAt) return false
         if (failures > 0) { failures--; return false }
         if (copy) posts++
@@ -168,10 +178,10 @@ private class LegacyProbe {
     fun deferLegacyPresentation(message: String) { deferred = true; redrawPending = true }
     var swap = true
     fun failPresentation(message: String) { error = message; running = false; redrawCompletions.cancel() }
-    fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean { created++; gpuRenderer = LegacyRenderer(); return true }
+    fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean { created++; gpuRenderer = LegacyRenderer().apply { failed = failInit }; return true }
     fun fallbackToCpu(handle: Long): Boolean { fallbacks++; gpu = false; gpuRenderer?.retired = true; return true }
     fun presentGpuInstanced(handle: Long, renderer: LegacyRenderer, synchronous: Boolean, keepWaiting: () -> Boolean): Boolean {
-        check(synchronous)
+        check(synchronous && gpu)
         if (swap) posts++
         return swap
     }
@@ -225,7 +235,7 @@ fun main() {
     cpuDelay.copyReadyAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150)
     cpuDelay.redrawCompletions.request(Runnable { check(cpuDelay.posts == 1) })
     cpuDelay.surfaceRedrawNeeded(holder)
-    check(cpuDelay.posts == 1 && cpuDelay.error == null)
+    check(cpuDelay.posts == 1 && cpuDelay.error == null && cpuDelay.steps == 1)
     val admission = LegacyProbe()
     admission.gpu = true
     admission.gpuRenderer = LegacyRenderer().apply { idle = false; readyAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(150) }
@@ -250,7 +260,7 @@ fun main() {
     failureCase.gpuRenderer = LegacyRenderer().apply { failed = true }
     failureCase.failures = 2
     failureCase.surfaceRedrawNeeded(holder)
-    check(failureCase.posts == 1 && !failureCase.gpu && failureCase.fallbacks == 1)
+    check(failureCase.posts == 1 && !failureCase.gpu && failureCase.fallbacks == 1 && failureCase.steps == 2)
     val watchdog = LegacyProbe()
     watchdog.copy = false
     val watchdogStart = System.nanoTime()
@@ -261,6 +271,27 @@ fun main() {
     Thread.currentThread().interrupt()
     interrupted.surfaceRedrawNeeded(holder)
     check(interrupted.error?.contains("interrupted") == true && Thread.interrupted())
+
+    val cpuToGpu = LegacyProbe()
+    cpuToGpu.modeOnFirstStep = true
+    cpuToGpu.surfaceRedrawNeeded(holder)
+    check(cpuToGpu.gpu && cpuToGpu.posts == 1 && cpuToGpu.created == 1 && cpuToGpu.steps == 1)
+    val gpuToCpu = LegacyProbe()
+    gpuToCpu.gpu = true
+    gpuToCpu.gpuRenderer = LegacyRenderer()
+    gpuToCpu.modeOnFirstStep = false
+    gpuToCpu.surfaceRedrawNeeded(holder)
+    check(!gpuToCpu.gpu && gpuToCpu.posts == 1 && gpuToCpu.created == 0 && gpuToCpu.steps == 1)
+    val switchedFailure = LegacyProbe()
+    switchedFailure.modeOnFirstStep = true
+    switchedFailure.failInit = true
+    switchedFailure.surfaceRedrawNeeded(holder)
+    check(switchedFailure.posts == 1 && !switchedFailure.gpu && switchedFailure.steps == 2 && switchedFailure.fallbacks == 1)
+    val insistGpu = LegacyProbe()
+    insistGpu.modeOnEveryStep = true
+    insistGpu.failInit = true
+    insistGpu.surfaceRedrawNeeded(holder)
+    check(insistGpu.posts == 0 && insistGpu.error?.contains("selected GPU again") == true && insistGpu.steps == 2)
 
     val q = BurinRedrawCompletions()
     check(q.snapshot() == null) // Idle frames allocate no completion ticket.
