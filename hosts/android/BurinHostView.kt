@@ -52,6 +52,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var lastFrameNs: Long = 0L
     private var running: Boolean = false
     private var lifecycleActive = true
+    private var lifecycleTerminated = false
     private var surfaceAttached = false
     private var redrawPending = true
     /** Last terminal presentation failure. Creating a new surface permits a retry. */
@@ -66,10 +67,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private val redrawCompletions = BurinRedrawCompletions()
 
     override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) {
-        if (!running || nativeHandle == 0L || !holder.surface.isValid) {
-            drawingFinished.run() // No live surface remains to redraw.
+        if (nativeHandle == 0L || !surfaceAttached || !holder.surface.isValid ||
+            lifecycleTerminated || presentationError != null) {
+            drawingFinished.run() // The session ended or cannot present.
             return
         }
+        // Paused surfaces still owe the framework a frame. Foregrounding
+        // requests a fresh presentation that completes these same waiters.
         redrawCompletions.request(drawingFinished)
         requestRedraw()
     }
@@ -435,6 +439,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     fun onLifecycle(lifecycleState: Int) {
+        if (lifecycleState == LIFECYCLE_TERMINATED) lifecycleTerminated = true
+        else if (lifecycleState == LIFECYCLE_FOREGROUND) lifecycleTerminated = false
         if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) lifecycleActive = false
         else if (lifecycleState == LIFECYCLE_FOREGROUND) lifecycleActive = true
         if (lifecycleState == LIFECYCLE_FOREGROUND) requestRedraw()
@@ -444,7 +450,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) {
             running = false
-            redrawCompletions.cancel()
+            if (lifecycleState == LIFECYCLE_TERMINATED) redrawCompletions.cancel()
             Choreographer.getInstance().removeFrameCallback(this)
         } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && surfaceAttached &&
             presentationError == null && holder.surface?.isValid == true && handle != 0L) {

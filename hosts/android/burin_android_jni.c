@@ -340,13 +340,8 @@ void burin_android_session_set_callbacks(
     void                       *user_data
 ) {
     if (!session || !session->initialized) return;
-    if (!session->gpu_instanced) {
-        size_t needed = burin_android_cpu_admission(session->rt.width, session->rt.height,
-            session->rt.scale_factor, cb && cb->on_frame && !session->physical_callback_framebuffer);
-        // This legacy void API cannot report admission failure. Keep its prior
-        // callback and user data together when the requested writer cannot fit.
-        if (burin_android_reserve_rgba(session, needed) != 0) return;
-    }
+    // Replacement ends the previous context's lifetime unconditionally.
+    // step_frame checks the new writer's capacity before handing out pixels.
     session->history_valid = 0;
     if (cb) {
         session->cb = *cb;

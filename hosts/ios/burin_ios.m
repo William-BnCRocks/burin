@@ -518,27 +518,32 @@ void burin_ios_session_set_render_on_demand(BurinIOSSession *s, uint8_t enabled)
 }
 
 #if defined(BURIN_IOS_FB_TEST) || (defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE)
-/* Only the most recent submission can request a retry. Rebinding invalidates
- * queued completions, and a broken device gets at most three automatic retries. */
+/* Only the most recent submission can request a retry. A success newer than
+ * any observed completion restores the budget even while later work is pending.
+ * Rebinding invalidates queued completions; duplicate or stale completions cannot
+ * grant retries or refill the budget. */
 typedef struct {
-    uint64_t generation, submitted;
+    uint64_t generation, submitted, completed;
     uint8_t retries;
 } BurinIOSPresentState;
 
 static inline void burin_ios_present_bind(BurinIOSPresentState *state) {
     ++state->generation;
     state->submitted = 0;
+    state->completed = 0;
     state->retries = 0;
 }
 
 static inline int burin_ios_present_complete(BurinIOSPresentState *state,
     uint64_t generation, uint64_t ticket, int failed) {
-    if (generation != state->generation || !ticket || ticket != state->submitted) return 0;
+    if (generation != state->generation || !ticket || ticket > state->submitted ||
+        ticket <= state->completed) return 0;
+    state->completed = ticket;
     if (!failed) {
         state->retries = 0;
         return 0;
     }
-    if (state->retries >= 3) return 0;
+    if (ticket != state->submitted || state->retries >= 3) return 0;
     ++state->retries;
     return 1;
 }

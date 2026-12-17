@@ -41,6 +41,7 @@ private class LegacyRenderer {
     var idle = true
     var readyAt = 0L
     var releaseAt = 0L
+    fun release() { retired = true }
     fun retire() = retired
     fun retireWithin(ms: Long): Boolean {
         if (!retired) {
@@ -107,6 +108,11 @@ private class PostProbe {
     // INSERT_POST
 }
 private class ResizeProbe {
+    val pixelPaint = Paint()
+    var presentBitmap: Bitmap? = null
+    var detached = 0
+    fun nativeSurfaceDetach(handle: Long) { detached++ }
+    var lifecycleTerminated = false
     val holder = LegacyHolder()
     var lifecycleActive = true
     var surfaceAttached = true
@@ -229,6 +235,42 @@ fun main() {
     check(burinClampFrame(100, 100, 102, 101, 2.625f))
     check(!burinClampFrame(48, 32, 96, 64, 1f))
     check(!burinClampFrame(96, 64, 48, 32, 1f))
+
+    val lifecycle = ResizeProbe()
+    var lifecycleFinished = 0
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    val inFlight = lifecycle.redrawCompletions.snapshot()
+    lifecycle.onLifecycle(lifecycle.LIFECYCLE_BACKGROUND)
+    check(lifecycleFinished == 0 && !lifecycle.running)
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    check(lifecycleFinished == 0) // New requests also wait through background.
+    lifecycle.redrawCompletions.presented(inFlight)
+    check(lifecycleFinished == 1) // Only the old, successfully posted frame can complete.
+    lifecycle.onLifecycle(lifecycle.LIFECYCLE_FOREGROUND)
+    check(lifecycle.running && lifecycle.redrawn && lifecycleFinished == 1)
+    lifecycle.redrawCompletions.presented(lifecycle.redrawCompletions.snapshot())
+    check(lifecycleFinished == 2)
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    lifecycle.onLifecycle(lifecycle.LIFECYCLE_BACKGROUND)
+    lifecycle.onLifecycle(lifecycle.LIFECYCLE_TERMINATED)
+    check(lifecycleFinished == 3)
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    check(lifecycleFinished == 4) // A terminated session has no future presentation.
+    lifecycle.onLifecycle(lifecycle.LIFECYCLE_FOREGROUND)
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    lifecycle.onLifecycle(lifecycle.LIFECYCLE_BACKGROUND)
+    lifecycle.surfaceDestroyed(lifecycle.holder)
+    check(lifecycleFinished == 5 && lifecycle.detached == 1 && !lifecycle.surfaceAttached)
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    check(lifecycleFinished == 6) // No surface can hold a new waiter.
+    lifecycle.surfaceAttached = true
+    lifecycle.presentationError = "failed session"
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    check(lifecycleFinished == 7)
+    lifecycle.presentationError = null
+    lifecycle.nativeHandle = 0
+    lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
+    check(lifecycleFinished == 8)
 
     val holder = LegacyHolder()
     val cpuDelay = LegacyProbe()

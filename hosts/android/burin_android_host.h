@@ -21,6 +21,9 @@ BurinAndroidSession *burin_android_session_create(
     const BurinMobileCallbacks *cb
 );
 void burin_android_session_destroy(BurinAndroidSession *session);
+/* Replaces the callback table and user data together, even when a new logical
+ * writer cannot fit the current viewport. In that case input stays active and
+ * step_frame returns -2 until resize, physical opt-in or a renderer change. */
 void burin_android_session_set_callbacks(
     BurinAndroidSession        *session,
     const BurinMobileCallbacks *cb,

@@ -471,6 +471,11 @@ typedef struct {
     int physical;
 } AndroidAdmissionCtx;
 
+static void android_context_touch(void *user, const BurinTouchPoint *point) {
+    (void)point;
+    ++*(int *)user;
+}
+
 static void android_admission_frame(void *ud, uint32_t sid, uint32_t w, uint32_t h, float scale,
                                     uint64_t dt, uint8_t *pixels, const BurinInstance **instances, uint32_t *count) {
     (void)sid; (void)scale; (void)dt;
@@ -528,9 +533,15 @@ static int check_cpu_admission(void) {
     s = burin_android_session_create(&cfg, NULL);
     BURIN_CHECK(s && s->rgba_cap == 2048U * 2049U * 4U);
     ctx.session = s;
-    int other_user = 0;
-    burin_android_session_set_callbacks(s, &cb, &other_user);
-    BURIN_CHECK(s->cb.on_frame == NULL && s->cfg.user_data == &ctx);
+    int old_user = 0, new_user = 0;
+    BurinMobileCallbacks replacement = {.on_touch = android_context_touch};
+    burin_android_session_set_callbacks(s, &replacement, &old_user);
+    replacement.on_frame = android_admission_frame;
+    burin_android_session_set_callbacks(s, &replacement, &new_user);
+    BURIN_CHECK(burin_android_session_on_touch(s, 1, BURIN_TOUCH_PHASE_BEGAN, 1, 2, 3, 1, 1) == 0);
+    BURIN_CHECK(old_user == 0 && new_user == 1);
+    BURIN_CHECK(burin_android_session_step_frame(s, 1) == -2);
+    BURIN_CHECK(s->cb.on_frame == android_admission_frame && s->cfg.user_data == &new_user);
     BURIN_CHECK(burin_android_session_set_physical_callback_framebuffer(s, 1) == 0);
     burin_android_session_set_callbacks(s, &cb, &ctx);
     BURIN_CHECK(s->cb.on_frame == android_admission_frame);

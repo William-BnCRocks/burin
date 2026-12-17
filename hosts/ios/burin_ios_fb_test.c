@@ -325,6 +325,28 @@ static int test_present_completion(void) {
     BURIN_CHECK(!burin_ios_session_needs_frame(s));
     BURIN_CHECK(!burin_ios_present_complete(&state, generation, old, 0));
     BURIN_CHECK(state.retries == 3);
+    /* A succeeds while newer B is pending. That real GPU recovery must reset
+     * the exhausted budget so B's later failure can request another frame. */
+    uint64_t a = ++state.submitted;
+    uint64_t b = ++state.submitted;
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, a, 0));
+    BURIN_CHECK(!state.retries);
+    BURIN_CHECK(burin_ios_present_complete(&state, generation, b, 1));
+    BURIN_CHECK(state.retries == 1);
+    /* Duplicate callbacks cannot grant another retry or reset its budget. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, b, 1));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, a, 0));
+    BURIN_CHECK(state.retries == 1);
+    a = ++state.submitted;
+    b = ++state.submitted;
+    BURIN_CHECK(burin_ios_present_complete(&state, generation, b, 1));
+    BURIN_CHECK(state.retries == 2);
+    /* A success that arrives after a newer failure is stale. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, a, 0));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, b + 1, 0));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation + 1, b, 0));
+    BURIN_CHECK(state.retries == 2);
+    latest = ++state.submitted;
     BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 0));
     BURIN_CHECK(!state.retries);
     /* Detach/rebind invalidates a queued completion even if ticket IDs repeat. */
@@ -333,6 +355,8 @@ static int test_present_completion(void) {
     BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 1));
     BURIN_CHECK(!burin_ios_session_needs_frame(s) && !state.retries);
     BURIN_CHECK(burin_ios_present_complete(&state, state.generation, latest, 1));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 0));
+    BURIN_CHECK(state.retries == 1);
     burin_ios_session_destroy(s);
     return 0;
 }

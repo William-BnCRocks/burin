@@ -12,6 +12,10 @@ trap 'rm -rf "$tmp"' EXIT
     sed -n '/^private class ResizeProbe/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_RESIZE/,$d'
     sed -n '/    override fun surfaceChanged(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
+    sed -n '/    override fun surfaceRedrawNeededAsync(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
+    sed -n '/    override fun surfaceDestroyed(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
     sed -n '/    fun onLifecycle(/,/^    }$/p' hosts/android/BurinHostView.kt
     sed -n '/    private fun fallbackToCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
