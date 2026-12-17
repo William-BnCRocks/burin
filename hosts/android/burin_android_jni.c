@@ -1248,11 +1248,13 @@ int burin_android_session_replay_command_log(
         BurinMobileTraceEvent ev;
         (void)burin_mobile_trace_decode_frame(wire_bytes + (size_t)i * 128U, &ev);
         switch (ev.kind) {
-            case BURIN_TRACE_EVENT_RESIZE:
-                (void)burin_android_session_resize_internal(
-                    s, ev.width, ev.height, ev.scale_factor, ev.orientation, 0);
+            case BURIN_TRACE_EVENT_RESIZE: {
+                // Frame callbacks can change rendering mode after preflight.
+                if (burin_android_session_resize_internal(
+                        s, ev.width, ev.height, ev.scale_factor, ev.orientation, 0) != 0) return -2;
                 cmds++;
                 break;
+            }
             case BURIN_TRACE_EVENT_SAFE_AREA:
                 // A preceding frame callback can switch a GPU session to CPU
                 // after preflight, or release the pre-grown CPU buffer entirely.

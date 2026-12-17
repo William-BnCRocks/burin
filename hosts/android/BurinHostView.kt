@@ -58,7 +58,32 @@ class BurinHostView(context: Context) : SurfaceView(context),
         redrawPending = true
     }
 
-    override fun surfaceRedrawNeeded(holder: SurfaceHolder) = requestRedraw()
+    private val redrawCompletions = BurinRedrawCompletions()
+
+    override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) {
+        if (!running || nativeHandle == 0L || !holder.surface.isValid) {
+            drawingFinished.run() // No live surface remains to redraw.
+            return
+        }
+        redrawCompletions.request(drawingFinished)
+        requestRedraw()
+    }
+
+    // Legacy platforms have no asynchronous completion contract. Post a CPU
+    // frame immediately when available; keep a GPU redraw pending for its
+    // worker rather than blocking this UI callback behind a stalled swap.
+    override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+        requestRedraw()
+        val handle = nativeHandle
+        if (!running || handle == 0L || !holder.surface.isValid ||
+            nativeIsGpuMode(handle) == 1 || gpuRenderer?.retire() == false) return
+        gpuRenderer = null
+        val completion = redrawCompletions.snapshot()
+        if (nativeStepFrame(handle, 0L) >= 0 && presentCurrentFramebuffer(handle)) {
+            redrawPending = false
+            redrawCompletions.presented(completion)
+        }
+    }
     private var cumulativePinchScale: Float = 1.0f
 
     private var fbWidth: Int = 1
@@ -176,6 +201,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
      */
     fun attachNativeSession(sessionHandle: Long, takeOwnership: Boolean = false) {
         val prev = nativeHandle
+        if (prev != sessionHandle) redrawCompletions.cancel()
         if (prev != 0L && prev != sessionHandle) {
             if (ownsNativeSession) {
                 nativeDestroy(prev)
@@ -270,6 +296,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         running = false
+        redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
@@ -289,6 +316,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     fun destroy() {
         running = false
+        redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
         gpuRenderer = null
@@ -316,6 +344,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) {
             running = false
+            redrawCompletions.cancel()
             Choreographer.getInstance().removeFrameCallback(this)
         } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && holder.surface?.isValid == true && handle != 0L) {
             running = true
@@ -367,6 +396,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 if (renderer != null && nativeIsGpuMode(handle) == 1 &&
                     (redrawPending || renderer.needsAttention)) {
                     if (!presentGpuInstanced(handle, renderer)) {
+                        redrawPending = true
                         nativeSetGpuMode(handle, false)
                         renderer.retire()
                     }
@@ -376,7 +406,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 gpuRenderer = null
                 if (!nativeGpu && redrawPending) {
                     // Retain damage when a surface is temporarily unable to post.
+                    val completion = redrawCompletions.snapshot()
                     redrawPending = !presentCurrentFramebuffer(handle)
+                    if (!redrawPending) redrawCompletions.presented(completion)
                 }
             }
         }
@@ -429,6 +461,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val drawCount = instCount
         instanceBuffer.position(0)
         instanceBuffer.limit(drawCount * INSTANCE_STRIDE_BYTES)
+        val completion = redrawCompletions.snapshot()
+        val onPresented: (() -> Unit)? = if (completion == null) null else {
+            {
+                // EGL success is posted only for an outstanding framework redraw.
+                post { redrawCompletions.presented(completion) }
+                Unit
+            }
+        }
         renderer.submit(
             surfacePxWidth,
             surfacePxHeight,
@@ -437,7 +477,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
             instanceBuffer,
             drawCount,
             if (atlasChanged == 1) atlasBuffer else null,
-            atlasMeta
+            atlasMeta,
+            onPresented
         )
         redrawPending = false
         return true
@@ -1079,7 +1120,8 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
 
     // Single producer on the view thread, exactly one snapshot outstanding.
     fun submit(pxW: Int, pxH: Int, logicalW: Float, logicalH: Float,
-               instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray) {
+               instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray,
+               presented: (() -> Unit)? = null) {
         check(!retiring && state == BurinGles3Renderer.Admission.READY)
         enqueue {
             when (renderer.beginFrame()) {
@@ -1096,7 +1138,9 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
                         uploadedAtlasGen = meta[2]
                     }
                     retry = false
-                    renderer.drawFrame(pxW, pxH, logicalW, logicalH, instances, count)
+                    val ok = renderer.drawFrame(pxW, pxH, logicalW, logicalH, instances, count)
+                    if (ok) presented?.invoke()
+                    ok
                 }
             }
         }
@@ -1418,5 +1462,34 @@ private class BurinGles3Renderer {
                 }
             }
         }
+    }
+}
+
+/** View-thread completion tickets. Surface cancellation invalidates in-flight swaps. */
+internal class BurinRedrawCompletions {
+    data class Ticket(val surface: Long, val request: Long)
+    private var surface = 0L
+    private var request = 0L
+    private val pending = ArrayList<Pair<Long, Runnable>>()
+
+    fun request(callback: Runnable) {
+        pending.add(++request to callback)
+    }
+
+    fun snapshot(): Ticket? = if (pending.isEmpty()) null else Ticket(surface, request)
+
+    fun presented(ticket: Ticket?) {
+        if (ticket == null || ticket.surface != surface) return
+        val completed = pending.takeWhile { it.first <= ticket.request }
+        pending.subList(0, completed.size).clear()
+        // Remove before invoking callbacks so reentrant requests survive.
+        for ((_, callback) in completed) callback.run()
+    }
+
+    fun cancel() {
+        surface++
+        val canceled = pending.toList()
+        pending.clear()
+        for ((_, callback) in canceled) callback.run()
     }
 }

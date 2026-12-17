@@ -23,6 +23,8 @@ typedef struct {
     BurinInstance        insts[2];
     int                  saw_null_fb;
     int                  switch_to_gpu_in_frame;
+    int                  switch_to_cpu_in_frame;
+    int                  switch_to_cpu_result;
     int                  calls;
 } AndroidGpuCtx;
 
@@ -49,6 +51,10 @@ static void android_gpu_on_frame(
     }
     if (ctx->switch_to_gpu_in_frame && ctx->session) {
         (void)burin_android_session_set_gpu_mode(ctx->session, 1U);
+    }
+    if (ctx->switch_to_cpu_in_frame && ctx->session) {
+        ctx->switch_to_cpu_in_frame = 0;
+        ctx->switch_to_cpu_result = burin_android_session_set_gpu_mode(ctx->session, 0U);
     }
     *out_instances      = ctx->insts;
     *out_instance_count = 2U;
@@ -274,6 +280,81 @@ static int check_physical_framebuffer(void) {
     BURIN_CHECK(burin_android_session_resize(s, 40, 20, 3, 1) == 0);
     BURIN_CHECK(burin_android_session_set_gpu_mode(s, 0) == 0);
     BURIN_CHECK(burin_android_session_framebuffer_rgba(s, &bytes) && bytes == 120U * 60U * 4U);
+    /* Ordinary host calls allow omitted density. The wire protocol requires
+     * an explicit finite density in [0.5,4] on every resize/safe-area event. */
+    BURIN_CHECK(burin_android_session_resize(s, 40, 20, 0, 1) == 0);
+    BURIN_CHECK(s->rt.scale_factor == 3);
+    burin_android_session_apply_safe_area(s, &safe, 1, 0);
+    BURIN_CHECK(s->rt.scale_factor == 3);
+    BURIN_CHECK(burin_android_session_resize(s, 40, 20, NAN, 1) == -1);
+    const float invalid_scales[] = {0, -1, 0.25f, 4.5f, NAN, INFINITY};
+    for (size_t i = 0; i < sizeof invalid_scales / sizeof *invalid_scales; ++i) {
+        BURIN_CHECK(burin_mobile_trace_encode_resize(1, 40, 20, invalid_scales[i], 1, wire) == -2);
+        BURIN_CHECK(burin_mobile_trace_encode_safe_area(1, &safe, 1, invalid_scales[i], wire) == -2);
+    }
+    /* Exercise the decoder and replay entry point too, using real encoded
+     * frames with only the density bytes changed to an omitted zero. */
+    for (int kind = 0; kind < 2; ++kind) {
+        float encoded_scale = 2.625f;
+        BURIN_CHECK((kind
+            ? burin_mobile_trace_encode_safe_area(1, &safe, 1, encoded_scale, wire)
+            : burin_mobile_trace_encode_resize(1, 40, 20, encoded_scale, 1, wire)) == 0);
+        BurinMobileTraceEvent decoded;
+        BURIN_CHECK(burin_mobile_trace_decode_frame(wire, &decoded) == 0);
+        BURIN_CHECK(decoded.scale_factor == encoded_scale);
+        unsigned changed = 0;
+        for (size_t off = 0; off + 4 <= 128; ++off) {
+            if (!memcmp(wire + off, &encoded_scale, 4)) {
+                memset(wire + off, 0, 4);
+                ++changed;
+            }
+        }
+        BURIN_CHECK(changed == 1);
+        BURIN_CHECK(burin_mobile_trace_decode_frame(wire, &decoded) == -2);
+        uint64_t prior_hash = burin_mobile_state_hash(s->mobile);
+        BURIN_CHECK(burin_android_session_replay_command_log(s, wire, 128, NULL, NULL, NULL) == -2);
+        BURIN_CHECK(burin_mobile_state_hash(s->mobile) == prior_hash);
+        BURIN_CHECK(s->rt.width == 40 && s->rt.height == 20 && s->rt.scale_factor == 3);
+    }
+    uint8_t scales_wire[3 * 128];
+    safe.top = 2;
+    BURIN_CHECK(burin_mobile_trace_encode_resize(1, 30, 40, 2, 1, scales_wire) == 0);
+    BURIN_CHECK(burin_mobile_trace_encode_safe_area(2, &safe, 1, 3, scales_wire + 128) == 0);
+    BURIN_CHECK(burin_mobile_trace_encode_resize(3, 20, 40, 0.5f, 0, scales_wire + 256) == 0);
+    uint32_t commands = 0;
+    BURIN_CHECK(burin_android_session_replay_command_log(s, scales_wire, sizeof scales_wire, &commands, NULL, NULL) == 0);
+    BURIN_CHECK(commands == 3 && s->rt.width == 20 && s->rt.height == 40 && s->rt.scale_factor == 0.5f);
+    BURIN_CHECK(s->rt.safe_area.top == 2);
+    BURIN_CHECK(burin_android_session_framebuffer_rgba(s, &bytes) && bytes == 10U * 20U * 4U);
+    /* GPU preflight cannot reserve for a CPU mode selected by a tick callback.
+     * Resize and safe-area failures must still terminate replay at execution. */
+    ctx.session = s;
+    for (int kind = 0; kind < 3; ++kind) {
+        BURIN_CHECK(burin_android_session_set_gpu_mode(s, 1) == 0);
+        BURIN_CHECK(burin_android_session_resize(s, 2048, 513, 1, 1) == 0);
+        ctx.switch_to_cpu_in_frame = 1;
+        ctx.switch_to_cpu_result = -99;
+        BURIN_CHECK(burin_mobile_trace_encode_tick(1, 16666667, wire) == 0);
+        if (kind == 1) {
+            BURIN_CHECK(burin_mobile_trace_encode_safe_area(2, &safe, 1, 4, wire + 128) == 0);
+        } else {
+            BURIN_CHECK(burin_mobile_trace_encode_resize(2, kind ? 20 : 2048,
+                                                        kind ? 10 : 513, kind ? 2 : 4, 1, wire + 128) == 0);
+        }
+        commands = 99;
+        uint32_t ticks = 99;
+        int rc = burin_android_session_replay_command_log(s, wire, sizeof wire, &commands, &ticks, NULL);
+        BURIN_CHECK(ctx.switch_to_cpu_result == 0 && s->gpu_instanced == 0);
+        if (kind < 2) {
+            BURIN_CHECK(rc == -2 && commands == 99 && ticks == 99);
+            BURIN_CHECK(s->rt.width == 2048 && s->rt.height == 513 && s->rt.scale_factor == 1);
+            BURIN_CHECK(burin_android_session_framebuffer_rgba(s, &bytes) && bytes == 2048U * 513U * 4U);
+        } else {
+            BURIN_CHECK(rc == 0 && commands == 2 && ticks == 1);
+            BURIN_CHECK(s->rt.width == 20 && s->rt.height == 10 && s->rt.scale_factor == 2);
+            BURIN_CHECK(burin_android_session_framebuffer_rgba(s, &bytes) && bytes == 40U * 20U * 4U);
+        }
+    }
     burin_android_session_destroy(s);
     return 0;
 }

@@ -181,6 +181,10 @@ uint64_t burin_android_a11y_content_hash(const BurinAndroidSession *session);
 /* Returns the currently accessibility-focused action_id (independent of input focus), or 0 if none. */
 uint32_t burin_android_a11y_focused_action_id(const BurinAndroidSession *session);
 
+/* A successful replay returns zero and writes the optional outputs. Wire validation
+ * runs before dispatch. If a callback changes rendering mode, a later resize may
+ * exceed the CPU framebuffer budget and fail during dispatch. Earlier callbacks
+ * and state changes are not rolled back. */
 int  burin_android_session_replay_command_log(
     BurinAndroidSession *s,
     const uint8_t       *wire_bytes,

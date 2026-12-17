@@ -28,6 +28,9 @@
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
+@protocol BurinIOSViewLifetime
+- (void)burinDetachResetSession:(BurinIOSSession *)session;
+@end
 #endif
 #endif
 
@@ -230,6 +233,9 @@ static void burin_ios_clamp_view_budget(
 
 static void burin_ios_session_reset_fields(BurinIOSSession *s) {
     if (!s) return;
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+    if (s->view) [(id<BurinIOSViewLifetime>)s->view burinDetachResetSession:s];
+#endif
     if (s->rgba) {
         free(s->rgba);
         s->rgba = NULL;
@@ -512,6 +518,31 @@ void burin_ios_session_set_render_on_demand(BurinIOSSession *s, uint8_t enabled)
 }
 
 #if defined(BURIN_IOS_FB_TEST) || (defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE)
+/* Only the most recent submission can request a retry. Rebinding invalidates
+ * queued completions, and a broken device gets at most three automatic retries. */
+typedef struct {
+    uint64_t generation, submitted;
+    uint8_t retries;
+} BurinIOSPresentState;
+
+static inline void burin_ios_present_bind(BurinIOSPresentState *state) {
+    ++state->generation;
+    state->submitted = 0;
+    state->retries = 0;
+}
+
+static inline int burin_ios_present_complete(BurinIOSPresentState *state,
+    uint64_t generation, uint64_t ticket, int failed) {
+    if (generation != state->generation || !ticket || ticket != state->submitted) return 0;
+    if (!failed) {
+        state->retries = 0;
+        return 0;
+    }
+    if (state->retries >= 3) return 0;
+    ++state->retries;
+    return 1;
+}
+
 /* Both Metal paths can temporarily lack a ring slot or drawable. Rebuild on
  * retry, since callback-owned GPU instances need not survive to another tick. */
 static inline int burin_ios_can_idle_after_present(BurinIOSSession *s, int submitted) {
@@ -1750,6 +1781,7 @@ typedef struct {
     uint32_t _uploadTexW[BURIN_IOS_FRAME_RING];
     uint32_t _uploadTexH[BURIN_IOS_FRAME_RING];
     uint32_t _frameRingIdx;
+    BurinIOSPresentState _presentation;
     dispatch_semaphore_t _frameSema;
     NSString *_markedText;
     NSRange _markedRange;
@@ -1815,6 +1847,7 @@ typedef struct {
         cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
     }
     const BurinMobileCallbacks *cb_ptr = g_ios_has_default_cb ? &g_ios_default_cb : NULL;
+    burin_ios_present_bind(&_presentation);
     _session = burin_ios_session_create(&cfg, cb_ptr);
     _ownsSession = (_session != NULL);
     if (_session) {
@@ -1835,6 +1868,7 @@ typedef struct {
 }
 
 - (void)attachSession:(nullable BurinIOSSession *)session takeOwnership:(BOOL)takeOwnership {
+    burin_ios_present_bind(&_presentation);
     if (_session && _session->view == self) {
         _session->view = nil;
         if (_session->paused_for_idle) self.paused = NO;
@@ -2449,6 +2483,34 @@ typedef struct {
     }
 }
 
+// Session teardown and Metal completion state are owned by the view thread.
+- (void)burinDetachResetSession:(BurinIOSSession *)session {
+    if (_session != session) return;
+    burin_ios_present_bind(&_presentation);
+    session->view = nil;
+    session->paused_for_idle = 0U;
+    _session = NULL;
+    _ownsSession = NO;
+}
+
+- (void)burinTrackCompletion:(id<MTLCommandBuffer>)buffer semaphore:(dispatch_semaphore_t)sema {
+    uint64_t generation = _presentation.generation;
+    uint64_t ticket = ++_presentation.submitted;
+    __weak BurinIOSMetalView *weakSelf = self;
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (sema) dispatch_semaphore_signal(sema);
+        BOOL failed = completed.status == MTLCommandBufferStatusError;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BurinIOSMetalView *owner = weakSelf;
+            if (!owner || generation != owner->_presentation.generation) return;
+            BurinIOSSession *live = owner->_session;
+            if (!live || !live->initialized || live->view != owner) return;
+            if (burin_ios_present_complete(&owner->_presentation, generation, ticket, failed))
+                burin_ios_session_request_frame(live);
+        });
+    }];
+}
+
 - (void)drawInMTKView:(MTKView *)view {
     BurinIOSSession *s = [self burinEnsureSession];
     if (!burin_ios_session_needs_frame(s)) return;
@@ -2583,12 +2645,7 @@ typedef struct {
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawCount];
         }
         [enc endEncoding];
-        if (sema) {
-            [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
-                (void)cb;
-                dispatch_semaphore_signal(sema);
-            }];
-        }
+        [self burinTrackCompletion:cmdBuf semaphore:sema];
         [cmdBuf presentDrawable:drawable];
         [cmdBuf commit];
         _frameRingIdx += 1U;
@@ -2659,12 +2716,7 @@ typedef struct {
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
     }
-    if (sema) {
-        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
-            (void)cb;
-            dispatch_semaphore_signal(sema);
-        }];
-    }
+    [self burinTrackCompletion:cmdBuf semaphore:sema];
     [cmdBuf presentDrawable:drawable];
     [cmdBuf commit];
     _frameRingIdx += 1U;

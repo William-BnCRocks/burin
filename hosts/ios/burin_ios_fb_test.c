@@ -297,7 +297,48 @@ static int test_on_demand(uint8_t gpu) {
     return 0;
 }
 
+static int test_present_completion(void) {
+    BurinMobileConfig cfg = {.width = 64, .height = 64, .scale_factor = 1};
+    BurinIOSSession *s = burin_ios_session_create(&cfg, NULL);
+    BURIN_CHECK(s);
+    burin_ios_session_set_render_on_demand(s, 1);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) >= 0);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BurinIOSPresentState state = {0};
+    burin_ios_present_bind(&state);
+    uint64_t generation = state.generation;
+    uint64_t old = ++state.submitted;
+    uint64_t latest = ++state.submitted;
+    /* Older failures must not wake a session with newer work in flight. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, old, 1));
+    BURIN_CHECK(!burin_ios_session_needs_frame(s) && !state.retries);
+    for (unsigned i = 0; i < 3; ++i) {
+        BURIN_CHECK(burin_ios_present_complete(&state, generation, latest, 1));
+        burin_ios_session_request_frame(s);
+        BURIN_CHECK(burin_ios_session_needs_frame(s) && state.retries == i + 1);
+        BURIN_CHECK(burin_ios_session_step_frame(s, 1) >= 0);
+        BURIN_CHECK(!burin_ios_session_needs_frame(s));
+        latest = ++state.submitted;
+    }
+    /* Failed retry submissions eventually sleep instead of spinning forever. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 1));
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, old, 0));
+    BURIN_CHECK(state.retries == 3);
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 0));
+    BURIN_CHECK(!state.retries);
+    /* Detach/rebind invalidates a queued completion even if ticket IDs repeat. */
+    burin_ios_present_bind(&state);
+    state.submitted = latest;
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 1));
+    BURIN_CHECK(!burin_ios_session_needs_frame(s) && !state.retries);
+    BURIN_CHECK(burin_ios_present_complete(&state, state.generation, latest, 1));
+    burin_ios_session_destroy(s);
+    return 0;
+}
+
 int main(void) {
+    BURIN_CHECK(test_present_completion() == 0);
     BURIN_CHECK(test_on_demand(0) == 0);
     BURIN_CHECK(test_on_demand(1) == 0);
     uint32_t pw = 0, ph = 0;
