@@ -88,6 +88,11 @@ jobs:
         run: |
           zig build web-workloads -Dsluice=false -Doptimize=ReleaseFast
           node tests/web_workloads/replay.mjs
+      - name: Replay live Etch swaps over TCP
+        run: |
+          sh tests/live_modules.sh
+          sh tests/live_refresh/native.sh linux
+          python3 -B tests/live_refresh/check.py "$RUNNER_TEMP/libwasmtime.so"
       - name: Build freestanding wasm32 module
         run: zig build wasm
       - name: Check script-free HTML studies

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+mkdir -p out
+for n in 1 2 3 4 5; do
+    echo "pub const revision: u32 = $n;" >out/settings-$n.zig
+    zig build-exe -target wasm32-freestanding -OReleaseSmall -fno-entry -rdynamic --dep replacement --dep settings -Mroot=tests/live_behavior.zig -Mreplacement=src/replacement.zig -Msettings=out/settings-$n.zig -femit-bin=out/live-$n.wasm
+done
+zig build-exe -target wasm32-freestanding -OReleaseSmall -fno-entry -rdynamic src/replacement_wasm.zig -femit-bin=out/policy.wasm
+zig build-exe -target wasm32-freestanding -OReleaseFast -fno-entry -rdynamic src/web_workloads.zig -femit-bin=out/workload.wasm
+ls -l out/*.wasm
+cp tests/live_refresh/live.h tests/live_refresh/live_socket.c tests/live_refresh/modules.zig out/
+python3 - <<'PY'
+from pathlib import Path
+for i, line in enumerate(Path("tests/live_refresh/offers.hex").read_text().splitlines(), 1):
+    Path(f"out/offer-{i}.bin").write_bytes(bytes.fromhex(line))
+PY
