@@ -72,7 +72,7 @@ pub const SpatialGrid = struct {
         if (k != .backdrop_blur and inst.fill_rgba[3] <= 0.001 and inst.border_rgba[3] <= 0.001 and inst.shadow_rgba[3] <= 0.001) {
             return null;
         }
-        const pad = inst.border_width + inst.shadow_blur * 1.5 + @abs(inst.shadow_offset_x) + @abs(inst.shadow_offset_y) + 2.0;
+        const pad = if (k == .rect) inst.rectVisualPad() else inst.border_width + inst.shadow_blur * 1.5 + @abs(inst.shadow_offset_x) + @abs(inst.shadow_offset_y) + 2.0;
         var bx0: f32 = 0;
         var by0: f32 = 0;
         var bx1: f32 = 0;

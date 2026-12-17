@@ -165,7 +165,7 @@ pub const DamageTracker = struct {
 
 fn instanceBounds(inst: *const instance.Instance) RectF {
     const k = std.enums.fromInt(instance.Kind, inst.kind) orelse .rect;
-    const pad = inst.border_width + inst.shadow_blur * 2.5 + @max(@abs(inst.shadow_offset_x), @abs(inst.shadow_offset_y)) + 2.0;
+    const pad = if (k == .rect) inst.rectVisualPad() else inst.border_width + inst.shadow_blur * 2.5 + @max(@abs(inst.shadow_offset_x), @abs(inst.shadow_offset_y)) + 2.0;
     return switch (k) {
         .segment => blk: {
             const seg_pad = @max(0.5, inst.border_width * 0.5) + inst.shadow_blur + 2.0;

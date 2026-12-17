@@ -616,9 +616,8 @@ fn drawRect(fb: *Framebuffer, inst: *const instance.Instance) void {
 
     const grad = inst.gradientEnabled();
     const spec = inst.specularRimEnabled();
-    const shadow_ox = if (grad) 0.0 else inst.shadow_offset_x;
-    const shadow_oy = if (spec) 0.0 else inst.shadow_offset_y;
-    const pad: f32 = inst.shadow_blur * 2.5 + @max(@abs(shadow_ox), @abs(shadow_oy)) + 2.0;
+    const shadow_ox, const shadow_oy = inst.rectShadowOffset();
+    const pad = inst.rectVisualPad();
 
     const b = computeClippedBounds(
         fb,
@@ -2199,4 +2198,64 @@ test "desktop damage observes atlas edits, external clears and full redraw trans
     const taller = PixelRect{ .x0 = 0, .y0 = 0, .x1 = 57, .y1 = 83 };
     try std.testing.expectEqualSlices(PixelRect, &.{taller}, renderer.draw(&fb, &.{quad}, bg, null, images, null));
     try std.testing.expectEqualSlices(PixelRect, &.{taller}, renderer.draw(&fb, &.{quad}, theme.DARK.bg, null, images, null));
+}
+
+test "tile coverage preserves offset shadows and excludes gradient metadata" {
+    const gpa = std.testing.allocator;
+    const grid = try gpa.create(spatial_grid.SpatialGrid);
+    defer gpa.destroy(grid);
+    const w = 160;
+    const h = 160;
+    grid.* = spatial_grid.SpatialGrid.init(w, h);
+    const reference = try gpa.alloc(u8, w * h * 4);
+    defer gpa.free(reference);
+    const actual = try gpa.alloc(u8, w * h * 4);
+    defer gpa.free(actual);
+    var full = Framebuffer.init(w, h, reference);
+    var tiled = Framebuffer.init(w, h, actual);
+    var damage: damage_mod.DamageTracker = .{};
+    var previous: [1]instance.Instance = .{.{}};
+    damage.markFull(w, h);
+    _ = rasterizeTiledDamageWithAtlas(&tiled, &.{}, theme.DARK.bg, null, null, grid, &damage);
+    for ([_]f32{ 0.25, 1, 5.5, 16, 33 }) |blur| {
+        for ([_]f32{ -24.75, 0, 18.5 }) |offset| {
+            for ([_]u32{ 0, instance.Instance.FLAG_GRADIENT, instance.Instance.FLAG_SPECULAR_RIM }) |flags| {
+                const current = [_]instance.Instance{.{
+                    .rect = .{ 65.25, 61.5, 23, 17 },
+                    .fill_rgba = .{ 0.3, 0.4, 0.5, 1 },
+                    .shadow_rgba = .{ 1, 0, 0, 1 },
+                    .shadow_blur = blur,
+                    .shadow_offset_x = offset,
+                    .shadow_offset_y = -offset,
+                    .flags = flags,
+                }};
+                damage.diffInstances(&previous, &current, w, h);
+                _ = rasterizeTiledDamageWithAtlas(&tiled, &current, theme.DARK.bg, null, null, grid, &damage);
+                rasterizeWithAtlas(&full, &current, theme.DARK.bg, null, null);
+                try std.testing.expectEqualSlices(u8, reference, actual);
+                // Both render paths share the pad. Check an actual red shadow
+                // sample 24 pixels past the displaced right edge separately.
+                if (blur == 33 and offset == 18.5 and flags == 0)
+                    try std.testing.expect(actual[(50 * w + 131) * 4] > 32);
+                previous = current;
+            }
+        }
+    }
+    rasterizeWithAtlas(&tiled, &.{}, theme.DARK.bg, null, null);
+    const gradient = [_]instance.Instance{.{
+        .rect = .{ 70, 70, 19, 19 },
+        .fill_rgba = .{ 1, 0, 0, 1 },
+        .border_rgba = .{ 0, 1, 0, 1 },
+        .flags = instance.Instance.FLAG_GRADIENT | instance.Instance.FLAG_SPECULAR_RIM,
+        .shadow_rgba = .{ 1, 0, 0, 1 },
+        .shadow_blur = 1,
+        .shadow_offset_x = 6.0,
+        .shadow_offset_y = 1.0,
+    }};
+    damage.diffInstances(&.{}, &gradient, w, h);
+    const tiles = rasterizeTiledDamageWithAtlas(&tiled, &gradient, theme.DARK.bg, null, null, grid, &damage);
+    rasterizeWithAtlas(&full, &gradient, theme.DARK.bg, null, null);
+    try std.testing.expectEqualSlices(u8, reference, actual);
+    try std.testing.expectEqual(1, tiles);
+    try std.testing.expectEqual(0, grid.queryTile(1, 2).len);
 }
