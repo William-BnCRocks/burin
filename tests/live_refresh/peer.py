@@ -6,8 +6,8 @@ import struct
 import zlib
 import sys
 
-def remote_packet(offer, wasm):
-    if len(offer) != 96 or not 0 < len(wasm) <= 65536:
+def remote_packet(offer, wasm, limit=65536):
+    if len(offer) != 96 or not 0 < len(wasm) <= limit:
         raise ValueError('invalid benchmark artifact')
     record = bytearray(offer + wasm)
     struct.pack_into('<II', record, 12, len(record) - 64, 0)
@@ -40,7 +40,7 @@ class Trial(socketserver.BaseRequestHandler):
         for seq, packet in enumerate(offers, 1):
             if exact(self.request, 1) != bytes([seq]):
                 raise ValueError('wrong sequence')
-            self.request.sendall(remote_packet(packet, modules[seq-1]) if modules else packet)
+            self.request.sendall(remote_packet(packet, modules[seq-1], getattr(self.server, "limit", 65536)) if modules else packet)
             if exact(self.request, 96) != ack_for(packet, seq):
                 raise ValueError('incorrect live generation')
         print('verified four acks', flush=True)

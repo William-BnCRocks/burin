@@ -146,6 +146,7 @@ pub fn Host(comptime engine: type) type {
         const Policy = runtime.Session(Descriptor);
 
         pub const Session = struct {
+            pub const supports_worker = @hasDecl(engine, "supports_worker") and engine.supports_worker;
             const Pending = struct { offer: Offer, instances: Instances };
 
             vm: *Engine,
@@ -238,7 +239,7 @@ pub fn Host(comptime engine: type) type {
             /// engine serial prevents reuse after a session is destroyed and
             /// reconstructed at the same address.
             pub fn beginPreparation(self: *Session) !Preparation {
-                if (!@hasDecl(engine, "supports_worker") or !engine.supports_worker) return error.WorkerUnsupported;
+                if (!supports_worker) return error.WorkerUnsupported;
                 if (self.pending != null) return error.Busy;
                 const serial = &self.vm.preparation_serial;
                 var n = serial.load(.monotonic);

@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-// One session per benchmark process. Only the UI thread touches the VM.
+// One session per benchmark process. Only the UI thread touches the active VM.
 #define LIVE_REMOTE 1
 #include "live_socket.c.inc"
 #include <pthread.h>
@@ -8,10 +8,17 @@
 #include <stdint.h>
 #include <time.h>
 
+#ifdef LIVE_SCENE
+extern int live_prepare(const unsigned char *, unsigned, unsigned);
+#define MODULE_LIMIT 131072
+#else
+#define MODULE_LIMIT 65536
+#endif
+
 static struct {
     pthread_t thread;
     int fd, started;
-    unsigned char seq, packet[96 + 65536], ack[96];
+    unsigned char seq, packet[96 + MODULE_LIMIT], ack[96];
     unsigned len;
     atomic_int state;
     double transfer_ms;
@@ -40,6 +47,9 @@ static void *worker(void *unused) {
     (void)unused;
     for (;;) {
         if (fetch()) break;
+#ifdef LIVE_SCENE
+        if (live_prepare(job.packet, job.len, job.seq)) break;
+#endif
         int expected = READING;
         if (!atomic_compare_exchange_strong(&job.state, &expected, READY)) return NULL;
         while (atomic_load(&job.state) == READY) {

@@ -19,12 +19,17 @@
     // Only the latest navigation can publish. A pending POST is never
     // retried automatically, even when the connection fails after a write.
     let active;
+    let displayed = location.pathname + location.search;
+    // History entries can be revisited in either direction. Remember which
+    // regions changed in this document, without serializing input or HTML.
+    const changed = new Set();
     const posting = new Set();
     const notice = document.createElement("p");
     notice.setAttribute("role", "alert");
 
     async function visit(target, url, body = null, back = false) {
         const id = target.id;
+        const initialFocus = document.activeElement;
         const post = body !== null;
         if (post) posting.add(id);
         active?.abort();
@@ -41,19 +46,49 @@
                 throw Error();
             const doc = new DOMParser().parseFromString(await response.text(), "text/html");
             if (active !== request || !target.isConnected) return;
-            const replacement = region(doc, id);
-            if (!replacement || doc.querySelector("base") || replacement.matches("script") ||
-                replacement.querySelector("script")) throw Error();
+            const swaps = [];
+            // Validate all replacements before publishing any of them. When
+            // moving through history the departing and arriving regions can differ.
+            for (const key of back ? changed : [id]) {
+                const old = region(document, key);
+                const fresh = region(doc, key);
+                if (!old || !fresh || doc.querySelector("base") || fresh.matches("script") ||
+                    fresh.querySelector("script")) {
+                    // A successful redirect can end on a normal document.
+                    // Visit its destination, never retry the original submission.
+                    if (post && response.redirected) return location.assign(next);
+                    throw Error();
+                }
+                swaps.push([old, fresh]);
+            }
+            // A parent replacement already contains the new descendants.
+            // Moving an inner node first would remove it from the parsed parent.
+            // A change in nesting requires a whole-document navigation.
+            const roots = swaps.filter(([old, fresh]) => !swaps.some(([parent, nextParent]) => {
+                if (parent === old) return false;
+                if (parent.contains(old) !== nextParent.contains(fresh)) throw Error();
+                return parent.contains(old);
+            }));
             // POST endpoints are not necessarily safe to visit via GET.
             // Only a redirect supplies a destination for browser history.
             if (!back && (!post || response.redirected) && next.href !== location.href) {
                 history.replaceState({ ...history.state, burinFragment: id }, "");
                 history.pushState({ burinFragment: id }, "", next);
             }
-            target.replaceWith(replacement);
+            const focus = document.activeElement;
+            const moveFocus = focus === document.body || swaps.some(([old]) => old.contains(focus)) ||
+                (!back && focus === initialFocus);
+            changed.add(id);
+            for (const [old, fresh] of roots) {
+                if (old.isConnected) old.replaceWith(fresh);
+            }
+            displayed = location.pathname + location.search;
             if (doc.title) document.title = doc.title;
-            if (!replacement.hasAttribute("tabindex")) replacement.tabIndex = -1;
-            replacement.focus({ preventScroll: true });
+            const replacement = region(document, id);
+            if (moveFocus && replacement) {
+                if (!replacement.hasAttribute("tabindex")) replacement.tabIndex = -1;
+                replacement.focus({ preventScroll: true });
+            }
         } catch {
             if (active !== request || !target.isConnected) return;
             if (back) location.reload();
@@ -111,6 +146,10 @@
         const target = region(document, event.state?.burinFragment);
         active?.abort();
         active = null;
-        if (target && !location.hash) visit(target, new URL(location.href), null, true);
+        if (displayed === location.pathname + location.search) return;
+        if (!target || !changed.size) return location.reload();
+        const url = new URL(location.href);
+        url.hash = "";
+        visit(target, url, null, true);
     });
 })();

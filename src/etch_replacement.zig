@@ -481,6 +481,7 @@ pub fn WorkerReceiver(comptime Native: type) type {
         }
 
         fn prepare(self: *Self, bytes: []const u8, approved: Native.Set) !void {
+            if (!Native.Session.supports_worker) return self.session.prepare(bytes, approved);
             self.job = try self.session.beginPreparation();
             errdefer {
                 self.job.deinit();

@@ -3,7 +3,7 @@
 const std = @import("std");
 const burin = @import("burin");
 const wire = burin.etch_replacement;
-const native = burin.replacement_native;
+const native = if (@hasDecl(@import("root"), "use_interpreter")) burin.replacement_native.interpreted() else burin.replacement_native;
 const net = std.Io.net;
 const t = std.testing;
 
