@@ -89,9 +89,10 @@ def run(args, fixture, evidence):
         record_comparison(proc, evidence, expected)
 
     compare(pixels, True)
-    # Invert alpha on the first scanline only. 160 bad pixels exceed the
+    # Start with the CPU oracle so tolerated GPU differences cannot change
+    # the control count. Invert alpha on the first scanline only. 160 bad pixels exceed the
     # shared 0.5% tolerance. Require pixel rejection, not an arbitrary error.
-    changed = bytearray(pixels.read_bytes())
+    changed = bytearray((fixture / "cpu.rgba").read_bytes())
     for i in range(3, 160 * 4, 4):
         changed[i] ^= 255
     negative = fixture.parent / "wrong-alpha.rgba"

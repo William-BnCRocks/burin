@@ -32,7 +32,7 @@ CI archives the actual top-down RGBA8 readback and `evidence.json`. The
 report includes the input digest, device details, shader or fixture hashes,
 pixel metrics and a separate negative control. A pixel mismatches when a
 channel differs by more than two. Over 0.5% mismatches fails. Flipping all
-160 alpha bytes in the first row must trigger that exact pixel rejection.
+160 alpha bytes in the first row of the CPU oracle must trigger that exact pixel rejection.
 A failed build, stale fixture or driver error cannot satisfy this control.
 
 Without a Metal device the command fails by default. Hosted CI passes
