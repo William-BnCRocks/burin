@@ -83,7 +83,7 @@ pub const wasm_etch_dom = @import("wasm_etch_dom.zig");
 pub const replacement = @import("replacement.zig");
 /// Native engine support is opt-in. Freestanding and web builds keep the pure policy.
 pub const replacement_native = switch (builtin.os.tag) {
-    .linux, .macos, .windows => @import("replacement_native.zig"),
+    .linux, .macos, .windows, .ios => @import("replacement_native.zig"),
     else => struct {},
 };
 pub const wasm_island = @import("wasm_island.zig");

@@ -38,6 +38,12 @@ jobs:
           zig build test-replacement-native test-etch-replacement -Dwasmtime-lib="$RUNNER_TEMP/libwasmtime.so" -Dsluice=false
       - name: Run Sinebar verification and adversarial trace replay matrix
         run: zig build audit-sinebar -Denable-audit=true -Dsluice=false --summary all
+      - name: Run the shared Wasm behavior suite with the mobile interpreter
+        run: |
+          export WASM3_DIR="$RUNNER_TEMP/wasm3"
+          git clone --depth 1 --branch v0.5.0 https://github.com/wasm3/wasm3.git "$WASM3_DIR"
+          test "$(git -C "$WASM3_DIR" rev-parse HEAD)" = 6b8bcb1e07bf26ebef09a7211b0a37a446eafd52
+          sh tests/mobile_interpreter.sh
       - name: Check Metal fixture round trips and rejection thresholds
         run: sh tests/metal_parity.sh --test
       - name: Run live D-Bus Linux tray test

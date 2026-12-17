@@ -1,6 +1,7 @@
 //! Arguments: wasm-c-api library and shared replacement fixtures in variant order.
 const std = @import("std");
-const host = @import("replacement_native");
+const native = @import("replacement_native");
+const host = if (@hasDecl(@import("root"), "use_interpreter")) native.interpreted() else native;
 const t = std.testing;
 
 fn packet(set: host.Set, generation: u32) ![32]u8 {

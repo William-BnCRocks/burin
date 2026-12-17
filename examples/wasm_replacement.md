@@ -93,3 +93,32 @@ Call beginEffect with the current generation and retain the entire returned
 receipt for finishEffect. Reusing a region and incarnation after restart
 invalidates receipt isolation. A Busy activation leaves the candidate ready
 for retry. Migration or validation errors discard it and preserve the old ack.
+
+## Bundled mobile behavior
+
+On Android and iOS the same native Session uses a statically linked wasm3
+interpreter. Select from trusted modules packaged with the app. Keep each
+module's immutable bytes alive until the instance is destroyed. No network
+payload is treated as code. Keep rendering, input, navigation, and native
+view identity on the host. Apply the update between two UI passes and use
+the new generation when invoking the next pass. The same selected value can
+drive native controls, a mixed UI or the GPU instance stream.
+
+Pass an empty string to Engine.open on mobile. The host links wasm3 core
+sources, excluding m3_api_* adapters. Compile all interpreter objects with
+`-Dd_m3MaxDuplicateFunctionImpl=16`. The compiler can fold multiple identical
+functions into one, including the four constant exports in the initial
+fixture. A three-alias engine loses the fourth name and fails validation.
+
+Run the native migration suite with the mobile backend on a development host.
+
+```sh
+git clone --branch v0.5.0 --depth 1 https://github.com/wasm3/wasm3.git zig-out/wasm3
+WASM3_DIR="$PWD/zig-out/wasm3" sh tests/mobile_interpreter.sh
+```
+
+The desktop parity run uses `burin.replacement_native.interpreted()`. It
+requires a C compiler, Zig 0.17.1 and the same static engine as mobile.
+Applications that do not use the interpreter need no additional library.
+The interpreter path is for bounded, trusted, bundled modules. It does not
+provide execution deadlines or a general remote plugin loader.

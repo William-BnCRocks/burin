@@ -126,6 +126,8 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, "etch_replacement.zig")) return "zig build test-etch-replacement";
         if (std.mem.eql(u8, name, "replacement.zig")) return "zig build test-replacement";
         if (std.mem.eql(u8, name, "replacement_native.zig")) return "zig build test-replacement-native";
+        if (std.mem.eql(u8, name, "replacement_session.zig")) return "zig build test-replacement-native";
+        if (std.mem.eql(u8, name, "replacement_mobile_engine.zig")) return "sh tests/mobile_interpreter.sh";
         if (std.mem.eql(u8, name, "replacement_native_engine.zig")) return "zig build test-replacement-native";
         if (std.mem.eql(u8, name, "replacement_wasm.zig")) return "zig build test-replacement";
         if (std.mem.eql(u8, name, "navigation.js")) return "zig build navigation";
@@ -292,6 +294,7 @@ fn isOsBoundaryFile(rel_path: []const u8) bool {
 
 fn isExternBoundaryFile(rel_path: []const u8) bool {
     return isOsBoundaryFile(rel_path) or
+        std.mem.eql(u8, rel_path, "src/replacement_mobile_engine.zig") or
         std.mem.eql(u8, rel_path, "src/c_api.zig") or
         std.mem.eql(u8, rel_path, "src/wasm_api.zig");
 }
