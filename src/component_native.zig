@@ -402,7 +402,10 @@ const Frame = struct {
             if (across) offset += cell + gap;
             const top = y - shift + pad + if (across) @as(f32, 0) else h;
             const had_focus = self.focus_measured;
-            self.inherited = if (across and height > 0) @max(0, height - 2 * pad) else if (vertical and (track.fixed != null or track.weight != null)) blk: {
+            // A weight shares a finite budget. In natural flow the child's
+            // intrinsic height must reach the page scroller instead.
+            const bounded_track = track.fixed != null or (track.weight != null and height > 0);
+            self.inherited = if (across and height > 0) @max(0, height - 2 * pad) else if (vertical and bounded_track) blk: {
                 if (!self.paint and !self.resolving) self.deferred = self.previous != null;
                 break :blk if (self.paint or self.resolving) heights[i] else 0;
             } else null;
@@ -425,7 +428,13 @@ const Frame = struct {
                 const extra = size - extent.*;
                 extent.* = size;
                 h += extra;
-                if (i < focus_child) self.reveal += extra;
+                if (i < focus_child) {
+                    self.reveal += extra;
+                    // Retained focus is revealed from measured coordinates,
+                    // including expansion from a minimum-only sibling.
+                    self.focus_top += extra;
+                    self.focus_bottom += extra;
+                }
             }
         }
         const full = @max(dp(s.min_height), height, h + 2 * pad);
@@ -1020,4 +1029,44 @@ test "nested scrollports reveal from inside out, chain at edges and publish atom
     try t.expectEqual(outer + 10, scrolls.get(88).?.offset);
     try t.expectEqual(6, actions.focused_action_id);
     try t.expectEqual(0, b.clip_depth);
+}
+
+test "unbounded weighted columns keep scrolling children at their natural height" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{ .name = "Natural", .show_name = false, .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .tracks = &.{.{ .weight = 1 }} }, .{ .column = &.{
+            ui.arrange(.{ .scroll = true, .scroll_id = 90 }, links(1)),
+        } }),
+    } }} };
+    var actions = a11y.ActionSurface.init(1);
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    var scrolls: ScrollState = .{};
+    const root = try drawWithScroll(app, &.{}, try viewport.ViewportMetrics.desktop(620, 180, 1), &b, &actions, &scrolls);
+    try t.expectEqual(0, scrolls.get(90).?.max_offset);
+    try t.expect(root.max_offset > 100);
+    try t.expectEqual(44, actions.findById(2).?.rect[3]);
+}
+
+test "focus reveal accounts for a minimum-only track before the target" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{ .name = "Minimum", .show_name = false, .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .tracks = &.{ .{ .min = 300 }, .{} } }, .{ .column = &.{
+            .{ .text = "Intro" },
+            .{ .link = .{ .id = 1, .path = "/", .label = "Target" } },
+        } }),
+    } }} };
+    var actions = a11y.ActionSurface.init(1);
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    var scrolls: ScrollState = .{};
+    const root = try drawWithScroll(app, &.{ .focus = 1 }, try viewport.ViewportMetrics.desktop(620, 180, 1), &b, &actions, &scrolls);
+    try t.expect(root.offset > 140);
+    try t.expectEqual(44, actions.findById(1).?.rect[3]);
 }

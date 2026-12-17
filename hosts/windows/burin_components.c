@@ -24,6 +24,7 @@ typedef struct {
     RECT clip;
     int label_height, preferred, width, natural, height, left, top;
     int offset, limit, wheel;
+    int x_offset, x_limit, x_wheel;
     BOOL collapsed, row, tracked;
     WCHAR *text;
     HWND label, control;
@@ -113,7 +114,7 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     View *view = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
     BOOL editor = it->s.role == BURIN_TEXTAREA;
     if (view && !view->building) {
-        if (msg == WM_MOUSEWHEEL && editor) {
+        if (msg == WM_MOUSEWHEEL && !(wp & MK_SHIFT) && editor) {
             POINT screen = {(short)LOWORD(lp), (short)HIWORD(lp)};
             SCROLLINFO si = {.cbSize = sizeof si, .fMask = SIF_ALL};
             if (WindowFromPoint(screen) == h && GetScrollInfo(h, SB_VERT, &si) &&
@@ -121,7 +122,7 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 si.nPos > si.nMin : si.nPos + (int)si.nPage <= si.nMax))
                 return CallWindowProcW(it->control_proc, h, msg, wp, lp);
         }
-        if ((msg == WM_MOUSEWHEEL || (msg == WM_KEYDOWN && !editor)) &&
+        if ((msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL || (msg == WM_KEYDOWN && !editor)) &&
             route(view, (unsigned)(it-view->items), msg, wp, lp)) return 0;
         // Clicking a link focuses its BUTTON before BN_CLICKED reaches the view.
         if (msg == WM_KILLFOCUS && editor) {
@@ -131,7 +132,7 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (editor && msg == WM_IME_STARTCOMPOSITION) it->composing = TRUE;
     LRESULT result = CallWindowProcW(it->control_proc, h, msg, wp, lp);
-    if (!editor && msg == WM_GETDLGCODE && (wp == VK_UP || wp == VK_DOWN))
+    if (!editor && msg == WM_GETDLGCODE && (wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT))
         return result | DLGC_WANTARROWS;
     if (editor && msg == WM_IME_ENDCOMPOSITION && (Item *)GetWindowLongPtrW(h, GWLP_USERDATA) == it) {
         it->composing = FALSE;
@@ -154,6 +155,10 @@ static void clear(View *v) {
     free(v->sizes);
     free(v->page);
     free(v->items);
+    v->tracks = NULL;
+    v->sizes = NULL;
+    v->page = NULL;
+    v->active = 0;
     v->items = NULL;
     v->count = 0;
 }
@@ -218,6 +223,8 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
             if (old->spec.scroll_id != it->spec.scroll_id) continue;
             it->offset = old->offset;
             it->wheel = old->wheel;
+            it->x_offset = old->x_offset;
+            it->x_wheel = old->x_wheel;
             if (previous->active == i) v->active = index;
             break;
         }
@@ -280,8 +287,10 @@ static void fonts(View *v) {
     v->dpi = GetDpiForWindow(v->window);
     if (old_dpi && old_dpi != v->dpi) {
         v->offset = MulDiv(v->offset, v->dpi, old_dpi);
-        for (unsigned i = 0; i < v->count; ++i)
+        for (unsigned i = 0; i < v->count; ++i) {
             v->items[i].offset = MulDiv(v->items[i].offset, v->dpi, old_dpi);
+            v->items[i].x_offset = MulDiv(v->items[i].x_offset, v->dpi, old_dpi);
+        }
     }
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
@@ -381,7 +390,9 @@ static void measure(View *v, HDC dc, unsigned index) {
     } else if (it->children) {
         int cell = (inner + gap)/(int)it->children - gap;
         if (!it->spec.arranged && cell < px(v, 80)) it->row = FALSE;
-        if (it->row && it->tracked) distribute(v, index, TRUE, inner);
+        int extent = it->row && it->tracked ? distribute(v, index, TRUE, inner) : inner;
+        it->x_limit = it->spec.scroll ? max(0, extent - inner) : 0;
+        if (it->x_limit) it->x_offset = min(it->x_offset, it->x_limit);
         int x = pad;
         CHILDREN(j) {
             Item *child = &v->items[j];
@@ -450,6 +461,7 @@ static void place(View *v, unsigned index, int x, int y, RECT clip) {
     RECT r = it->box = (RECT){x, y, x+it->width, y+it->height};
     IntersectRect(&it->clip, &r, &clip);
     if (!it->text) {
+        if (it->x_limit) x -= it->x_offset;
         if (it->limit) y -= it->offset;
         CHILDREN(j) place(v, j, x, y, it->clip);
         return;
@@ -491,35 +503,38 @@ static void arrange(View *v, int offset) {
 
 static unsigned pane_at(View *v, POINT pt) {
     for (unsigned i = v->count; i-- > 0;)
-        if (v->items[i].limit && PtInRect(&v->items[i].clip, pt)) return i;
+        if ((v->items[i].limit || v->items[i].x_limit) && PtInRect(&v->items[i].clip, pt)) return i;
     return 0;
 }
 
 static BOOL route(View *v, unsigned index, UINT msg, WPARAM wp, LPARAM lp) {
     if (v->building || !v->count) return FALSE;
     int delta = 0;
-    if (msg == WM_MOUSEWHEEL) {
+    BOOL wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
+    BOOL horizontal = wheel ? msg == WM_MOUSEHWHEEL || (wp & MK_SHIFT) : wp == VK_LEFT || wp == VK_RIGHT;
+    if (wheel) {
         POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
         ScreenToClient(v->window, &pt);
         index = pane_at(v, pt);
-        delta = -GET_WHEEL_DELTA_WPARAM(wp);
+        // Tilt-wheel positive is right, Shift+wheel-down is also right.
+        delta = GET_WHEEL_DELTA_WPARAM(wp) * (msg == WM_MOUSEHWHEEL ? 1 : -1);
     } else {
         switch (wp) {
-        case VK_HOME: case VK_PRIOR: case VK_UP: delta = -1; break;
-        case VK_END: case VK_NEXT: case VK_DOWN: delta = 1; break;
+        case VK_HOME: case VK_PRIOR: case VK_UP: case VK_LEFT: delta = -1; break;
+        case VK_END: case VK_NEXT: case VK_DOWN: case VK_RIGHT: delta = 1; break;
         default: return FALSE;
         }
     }
     for (;;) {
         Item *it = &v->items[index];
-        int limit = index ? it->limit : max(0, it->height-v->height);
-        int *offset = index ? &it->offset : &v->offset;
+        int limit = horizontal ? it->x_limit : index ? it->limit : max(0, it->height-v->height);
+        int *offset = horizontal ? &it->x_offset : index ? &it->offset : &v->offset;
         if ((delta < 0 && *offset > 0 && limit) || (delta > 0 && *offset < limit)) {
-            if (msg == WM_MOUSEWHEEL) {
-                int *wheel = index ? &it->wheel : &v->wheel;
-                *wheel += delta;
-                *offset += *wheel / WHEEL_DELTA * px(v, 48);
-                *wheel %= WHEEL_DELTA;
+            if (wheel) {
+                int *remainder = horizontal ? &it->x_wheel : index ? &it->wheel : &v->wheel;
+                *remainder += delta;
+                *offset += *remainder / WHEEL_DELTA * px(v, 48);
+                *remainder %= WHEEL_DELTA;
             } else if (wp == VK_HOME || wp == VK_END) *offset = delta < 0 ? 0 : limit;
             else if (wp == VK_PRIOR || wp == VK_NEXT) *offset += delta * (index ? it->height : v->height);
             else *offset += delta * px(v, 16);
@@ -538,6 +553,13 @@ static void reveal(View *v, unsigned index) {
     while (index) {
         index = v->items[index].parent;
         Item *it = &v->items[index];
+        if (it->x_limit) {
+            int delta = min(r.left-it->box.left, max(0, r.right-it->box.right));
+            int next = max(0, min(it->x_limit, it->x_offset+delta));
+            OffsetRect(&r, it->x_offset-next, 0);
+            moved |= next != it->x_offset;
+            it->x_offset = next;
+        }
         if (index && !it->limit) continue;
         int top = index ? it->box.top : 0;
         int bottom = index ? it->box.bottom : v->height;
@@ -633,7 +655,7 @@ static BOOL rebuild(View *v) {
         if (!v->tracks || !v->sizes || !build(v, &previous, tree, 0, GetSysColor(COLOR_WINDOW), 0) || v->items->next != count)
             clear(v);
     }
-    BOOL navigation = previous.page && (!v->page || wcscmp(v->page, previous.page));
+    BOOL navigation = v->count && previous.page && (!v->page || wcscmp(v->page, previous.page));
     if (navigation) v->offset = v->wheel = 0;
     clear(&previous);
     fonts(v);
@@ -714,7 +736,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetFocus(h);
         }
         return 0;
-    case WM_KEYDOWN: case WM_MOUSEWHEEL: {
+    case WM_KEYDOWN: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
         Item *focus = msg == WM_KEYDOWN ? current_item(v, GetFocus()) : NULL;
         unsigned index = focus ? (unsigned)(focus-v->items) : v->active;
         if (route(v, index, msg, wp, lp)) return 0;

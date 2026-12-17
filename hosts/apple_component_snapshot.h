@@ -9,6 +9,7 @@ static NSString *String(const char *s) {
 
 @interface BurinSnapshot : NSObject
 @property(nonatomic, readonly) NSRange pageRange;
+@property(nonatomic, readonly, copy) NSString *pagePath;
 - (instancetype)initWithItems:(const BurinElement *)items count:(uint32_t)count;
 - (void)commit:(NSString *)text forField:(uint32_t)field;
 - (BOOL)matchesShell:(BurinSnapshot *)other;
@@ -34,6 +35,7 @@ static NSString *String(const char *s) {
         if (e.role == BURIN_PAGE) ++pages;
         if (e.role == BURIN_PAGE && depth == 1) {
             _pageRange.location = i;
+            _pagePath = [String(e.value) copy];
             [shell addObject:NSNull.null];
             target = page;
         }
@@ -62,7 +64,10 @@ static NSString *String(const char *s) {
     }
     // Only one direct page can be replaced independently. Siblings or
     // nested pages still participate in equality, but refresh as a full tree.
-    if (pages != 1) _pageRange = NSMakeRange(0, 0);
+    if (pages != 1) {
+        _pageRange = NSMakeRange(0, 0);
+        _pagePath = nil;
+    }
     _shell = shell;
     _page = page;
     return self;
@@ -140,7 +145,7 @@ typedef NSStackView BurinStack;
     CGFloat _padding, _gap, _minHeight;
     BOOL _row;
     NSNumber *_key;
-    NSNumber *_restore;
+    NSValue *_restore;
     __weak BurinScroll *_viewport;
     BurinScroll *_scroll;
     BurinView *_document;
@@ -159,12 +164,12 @@ typedef NSStackView BurinStack;
         if (!group->_scroll) continue;
 #if TARGET_OS_IOS
         if (![group isDescendantOfView:viewport]) continue;
-        CGFloat offset = group->_scroll.contentOffset.y;
+        CGPoint offset = group->_scroll.contentOffset;
 #else
         if (![group isDescendantOf:viewport]) continue;
-        CGFloat offset = group->_scroll.contentView.bounds.origin.y;
+        CGPoint offset = group->_scroll.contentView.bounds.origin;
 #endif
-        result[group->_key] = group->_restore ?: @(offset);
+        result[group->_key] = group->_restore ?: [NSValue valueWithBytes:&offset objCType:@encode(CGPoint)];
     }
     return result;
 }
@@ -193,6 +198,7 @@ typedef NSStackView BurinStack;
         [_scroll addSubview:_document];
 #else
         _scroll.hasVerticalScroller = YES;
+        _scroll.hasHorizontalScroller = _row;
         _scroll.autohidesScrollers = YES;
         _scroll.drawsBackground = NO;
         _document = [BurinDocument new];
@@ -261,7 +267,7 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     CGFloat main = row ? width : height;
     const BurinLayout *tracks = _tracks.bytes;
     BOOL tracked = count && tracks[0].tracked && !collapsed;
-    BOOL wrap = row && !tracked;
+    BOOL wrap = row && !tracked && !_scroll;
     NSMutableData *scratch = [NSMutableData dataWithLength:sizeof(float) * count];
     float *sizes = scratch.mutableBytes;
     CGFloat naturalWidth = 0;
@@ -301,19 +307,34 @@ static CGSize Measure(BurinView *slot, CGFloat width) {
     if (place) {
         if (_scroll) {
             _scroll.frame = CGRectMake(0, 0, width, height);
-            _document.frame = CGRectMake(0, 0, width, MAX(height, content));
+            CGSize document = CGSizeMake(row ? MAX(width, extent) : width, MAX(height, content));
+            _document.frame = (CGRect){ .size = document };
 #if TARGET_OS_IOS
-            _scroll.contentSize = _document.frame.size;
-            if (_restore) _scroll.contentOffset = CGPointMake(0, MIN(_restore.doubleValue, MAX(0, content - height)));
+            _scroll.contentSize = document;
+            CGSize visible = _scroll.bounds.size;
 #else
-            inner = MAX(0, _scroll.contentSize.width - 2 * _padding);
-            if (_restore) [_scroll.contentView scrollToPoint:NSMakePoint(0, MIN(_restore.doubleValue, MAX(0, content - height)))];
+            CGSize visible = _scroll.contentSize;
+            inner = MAX(0, visible.width - 2 * _padding);
 #endif
-            if (height > 0) _restore = nil;
+            if (_restore && visible.width > 0 && visible.height > 0) {
+                CGPoint point;
+                [_restore getValue:&point size:sizeof(point)];
+                point.x = MIN(MAX(0, point.x), MAX(0, document.width - visible.width));
+                point.y = MIN(MAX(0, point.y), MAX(0, document.height - visible.height));
+#if TARGET_OS_IOS
+                _scroll.contentOffset = point;
+#else
+                [_scroll.contentView scrollToPoint:point];
+                [_scroll reflectScrolledClipView:_scroll.contentView];
+#endif
+                _restore = nil;
+            }
         }
+        CGFloat rowHeight = MAX(0, height - 2 * _padding);
+        if (_scroll && row) rowHeight = MAX(rowHeight, cross);
         CGFloat cursor = _padding;
         for (NSUInteger i = 0; !wrap && i < count; ++i) {
-            _slots[i].frame = row ? CGRectMake(cursor, _padding, sizes[i], MAX(0, height - 2 * _padding))
+            _slots[i].frame = row ? CGRectMake(cursor, _padding, sizes[i], rowHeight)
                                   : CGRectMake(_padding, cursor, inner, sizes[i]);
             cursor += sizes[i] + _gap;
         }

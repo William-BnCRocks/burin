@@ -200,6 +200,10 @@ jobs:
           zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows_layout.c hosts/windows/burin_components.c -luser32 -lgdi32 -o layout-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\layout-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -Os -DBURIN_TEST_OOM -Iinclude tests/components_windows_layout.c -luser32 -lgdi32 -o oom-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\oom-test.exe
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run native Etch frame and input roundtrip

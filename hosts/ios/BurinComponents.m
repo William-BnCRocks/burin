@@ -157,7 +157,9 @@ static UILabel *Label(BurinElement e) {
     if (sameShell && _root && _page && _snapshot.pageRange.length && next.pageRange.length)
         pageIndex = [_root.arrangedSubviews indexOfObjectIdenticalTo:_page];
     BOOL pageOnly = pageIndex != NSNotFound;
-    NSDictionary *offsets = [BurinFlow offsetsIn:_scroll];
+    // Structural indices and explicit scroll IDs are scoped to the current page.
+    NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
+        ? [BurinFlow offsetsIn:_scroll] : nil;
     _snapshot = next;
     NSMutableArray *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.

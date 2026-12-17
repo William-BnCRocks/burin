@@ -619,12 +619,19 @@ static void burin_gtk_render(BurinGtkView *view) {
     GtkWidget *root = gtk_widget_get_parent(view->scroll);
     if (cursor && count && cursor->role == BURIN_APP) {
         const BurinElement *end = cursor + count;
+        const BurinElement *page = cursor;
+        while (page != end && page->role != BURIN_PAGE) page++;
+        const char *path = page != end ? page->value : NULL;
         const BurinLayout *layouts = burin_ui_layouts();
         GtkWidget *app = burin_gtk_element(root, old, &cursor, end, &layouts);
         if (app && cursor == end) {
             if (app != old) {
                 if (old) gtk_widget_destroy(old);
                 gtk_container_add(GTK_CONTAINER(view->viewport), app);
+            }
+            // APP survives route changes. Keep a copy beyond the ABI snapshot.
+            if (app != old || g_strcmp0(path, g_object_get_data(G_OBJECT(app), "burin-page-path"))) {
+                g_object_set_data_full(G_OBJECT(app), "burin-page-path", g_strdup(path), g_free);
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->scroll)), 0);
             }
             gtk_widget_show_all(view->scroll);

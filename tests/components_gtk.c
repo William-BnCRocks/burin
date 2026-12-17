@@ -31,7 +31,18 @@ int main(int argc, char **argv) {
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWidget *root = burin_component_view(effect);
     gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_window_set_default_size(GTK_WINDOW(window), 640, 240);
     gtk_widget_show_all(window);
+    GtkWidget *outer = gtk_widget_get_ancestor(find_widget(root, "Sent"), GTK_TYPE_SCROLLED_WINDOW);
+    GtkAdjustment *scroll = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(outer));
+    for (int i = 0; i < 3; i++) {
+        gtk_adjustment_set_value(scroll, 80);
+        g_assert_cmpfloat(gtk_adjustment_get_value(scroll), ==, 80);
+        gtk_button_clicked(GTK_BUTTON(find_widget(root, i == 2 ? "Inbox" : "Sent")));
+        g_assert_nonnull(find_widget(root, i == 2 ? "First light, final proofs" : "Re: Winter issue"));
+        // Only the middle click refreshes the current route.
+        g_assert_cmpfloat(gtk_adjustment_get_value(scroll), ==, (i == 1 ? 80 : 0));
+    }
     gtk_button_clicked(GTK_BUTTON(find_widget(root, "Send")));
     g_assert_cmpint(submitted, ==, 0);
     GtkWidget *editor = find_widget(root, NULL);

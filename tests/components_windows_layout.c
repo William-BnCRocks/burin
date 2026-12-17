@@ -8,9 +8,11 @@
 #include <stdio.h>
 #include "burin_components.h"
 
+#ifndef BURIN_TEST_OOM
 typedef void (*Effect)(void *, int, const char *, const char *);
 HWND burin_components_create(HWND, Effect, void *);
-static int changed, horizontal, vertical;
+#endif
+static int changed, horizontal, vertical, wide_row;
 static BurinElement tree[32];
 static BurinLayout specs[32];
 static unsigned count;
@@ -26,6 +28,16 @@ const BurinElement *burin_ui_elements(uint32_t *n) {
     count = 0;
     add(BURIN_APP, 0, "", 0);
     add(BURIN_PAGE, 0, "", 0);
+    if (wide_row) {
+        *add(BURIN_ROW, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=13, .height=80};
+        *add(BURIN_LINK, 5, "First", 120) = (BurinLayout){.tracked=1, .fixed=300};
+        *add(BURIN_LINK, 6, "Second", 120) = (BurinLayout){.tracked=1, .fixed=300};
+        add(BURIN_END, 0, "", 0);
+        add(BURIN_END, 0, "", 0);
+        add(BURIN_END, 0, "", 0);
+        *n = count;
+        return tree;
+    }
     if (changed) {
         add(BURIN_COLUMN, 0, "", 0);
         add(BURIN_END, 0, "", 0);
@@ -58,7 +70,10 @@ const BurinElement *burin_ui_elements(uint32_t *n) {
 const BurinLayout *burin_ui_layouts(void) { return specs; }
 int burin_ui_distribute(const BurinLayout *t, float *s, uint32_t n, float room) {
     assert(n == 2 && t[0].tracked && t[1].tracked);
-    if (t[0].fixed) {
+    if (wide_row) {
+        assert(t[0].fixed == 300 && t[1].fixed == 300);
+        s[0] = s[1] = 300;
+    } else if (t[0].fixed) {
         assert(t[0].fixed == 200 && t[1].weight == 2 && t[1].min_size == 150);
         s[0] = 200;
         if (room >= 0) {
@@ -97,6 +112,25 @@ static void wheel(HWND view, HWND recipient, int x, int y) {
 }
 static int dpi;
 #define DP(x) MulDiv((x), dpi, 96)
+// Optional deterministic allocation-failure run: compile this fixture alone
+// with -DBURIN_TEST_OOM. Keep fault injection out of the production host.
+#ifdef BURIN_TEST_OOM
+#include <stdlib.h>
+static int fail_sizes, failed_sizes, reported;
+static void *test_calloc(size_t n, size_t size) {
+    if (fail_sizes && n == count && size == sizeof(float)) {
+        failed_sizes++;
+        return NULL;
+    }
+    return calloc(n, size);
+}
+#define calloc test_calloc
+#define MessageBoxW(owner, text, title, flags) ((void)(owner), (void)(text), ++reported)
+#include "../hosts/windows/burin_components.c"
+#undef MessageBoxW
+#undef calloc
+#endif
+
 int main(void) {
     HWND parent = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         0, 0, 960, 720, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -151,6 +185,43 @@ int main(void) {
     MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
     assert(bounds(view, last).bottom == DP(400));
     assert(bounds(view, edit).top == c.top-DP(48));
+#ifdef BURIN_TEST_OOM
+    fail_sizes = 1;
+    SendMessageW(change, BM_CLICK, 0, 0);
+    assert(failed_sizes == 1 && reported == 1);
+    View *failed = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
+    assert(failed && !failed->items && !failed->tracks && !failed->sizes && !failed->page && !failed->count);
+    fail_sizes = 0;
+    puts("Win32 failed sizes allocation cleared all projection storage");
+#endif
+    DestroyWindow(view);
+
+    // Two fixed tracks exceed the viewport. Wheel axes have independent
+    // remainders. Focus must reveal the entire trailing edge in either direction.
+    wide_row = 1;
+    view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(400), DP(400), TRUE);
+    GetClientRect(view, &client);
+    HWND first = FindWindowExW(view, NULL, L"BUTTON", L"First");
+    HWND second = FindWindowExW(view, NULL, L"BUTTON", L"Second");
+    assert(bounds(view, second).right == DP(600));
+    POINT pt = {DP(10), DP(10)};
+    ClientToScreen(view, &pt);
+    LPARAM where = MAKELPARAM(pt.x, pt.y);
+    SendMessageW(first, WM_MOUSEHWHEEL, MAKEWPARAM(0, WHEEL_DELTA/2), where);
+    wheel(view, first, DP(10), DP(10));
+    assert(bounds(view, first).top == -DP(40) && bounds(view, first).left == 0);
+    SendMessageW(view, WM_MOUSEWHEEL, MAKEWPARAM(MK_SHIFT, -WHEEL_DELTA/2), where);
+    assert(bounds(view, first).left == -DP(48));
+    SendMessageW(first, WM_KEYDOWN, VK_RIGHT, 0);
+    assert(bounds(view, first).left == -DP(48)-DP(16));
+    SendMessageW(first, WM_KEYDOWN, VK_LEFT, 0);
+    assert(bounds(view, first).left == -DP(48));
+    SetFocus(second);
+    assert(GetFocus() == second && bounds(view, second).right == client.right);
+    SetFocus(first);
+    assert(GetFocus() == first && bounds(view, first).left == 0);
     DestroyWindow(parent);
     puts("Win32 layout, scrolling, clipping and partial projection passed");
     return 0;

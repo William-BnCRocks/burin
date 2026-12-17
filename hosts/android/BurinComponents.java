@@ -305,7 +305,10 @@ public final class BurinComponents extends ScrollView {
         rebuild();
     }
 
+    private String pagePath;
+
     private void rebuild() {
+        String previousPath = pagePath;
         rememberScroll(this);
         rendering = true;
         boolean ok;
@@ -315,7 +318,11 @@ public final class BurinComponents extends ScrollView {
             offsets.clear();
             rendering = false;
         }
-        if (!ok) {
+        if (ok) {
+            // The outer ScrollView survives navigation. Pane offsets are independent.
+            if (!java.util.Objects.equals(previousPath, pagePath)) scrollTo(0, 0);
+        } else {
+            pagePath = null;
             rejected.clear();
             parents.clear();
             removeAllViews();
@@ -423,6 +430,7 @@ public final class BurinComponents extends ScrollView {
         Context context = getContext();
         String label = new String(text, UTF_8);
         String data = new String(value, UTF_8);
+        if (role == PAGE) pagePath = data;
         Slot parent = parents.peek();
         ViewGroup container = parent == null ? this : parent.box;
         int index = parent == null ? 0 : parent.next++;
