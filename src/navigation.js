@@ -113,9 +113,9 @@
             started = performance.now();
             function schedule() {
                 timer = setTimeout(() => {
-                    const elapsed = Math.floor(performance.now() - started);
-                    started += elapsed;
-                    dispatch(6, Math.min(elapsed, 0xffffffff));
+                    if (sequence !== next) return;
+                    advanceNotices();
+                    refreshToast();
                     if (sequence === next) schedule();
                 }, Math.min(0x7fffffff, Math.max(1, get(8, 0))));
             }
@@ -195,12 +195,33 @@
             list.children[selected]?.scrollIntoView({ block: "nearest" });
         }
 
+        function advanceNotices() {
+            const elapsed = Math.floor(performance.now() - started);
+            if (elapsed > 0) {
+                send(6, Math.min(elapsed, 0xffffffff), 0, 0);
+                started += elapsed;
+            }
+        }
+
         function dispatch(kind, arg = 0, ptr = 0, size = 0) {
+            if (sequence && (kind === 3 || kind === 5 || kind === 7)) {
+                advanceNotices();
+                if (kind === 7 && get(5, 0) !== sequence) {
+                    refreshToast();
+                    return true;
+                }
+                refreshToast();
+            }
             const result = send(kind, arg, ptr, size);
             if (!result) return false;
             const action = result === 2 && control(get(10, 0));
             refresh();
-            if (action && action.getClientRects().length && !action.closest("[inert]")) action.click();
+            if (action && action.getClientRects().length && !action.closest("[inert]") && !action.disabled) {
+                if (action instanceof HTMLSelectElement && action.options.length) {
+                    action.selectedIndex = (action.selectedIndex + 1) % action.options.length;
+                    action.dispatchEvent(new Event("change", { bubbles: true }));
+                } else action.click();
+            }
             return true;
         }
         launcher.onclick = () => dispatch(1);

@@ -26,6 +26,8 @@ def commands(browser):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.route("**/*", serve)
+        if live:
+            page.clock.install()
         page.goto(origin)
         launcher = page.get_by_role("button", name="Commands", exact=True)
         if not live:
@@ -114,7 +116,28 @@ def commands(browser):
         expect(launcher).to_be_focused()
         page.keyboard.press("Control+n")
         expect(toast).to_contain_text("Saved")
-        expect(toast).to_be_hidden(timeout=5000)
+        page.clock.fast_forward(2000)
+        page.keyboard.press("Control+n")
+        page.clock.fast_forward(500)
+        toast.get_by_role("button").click()
+        expect(toast).to_be_visible()
+        page.clock.fast_forward(600)
+        expect(toast).to_be_hidden()
+        # Reuse the existing action ID to exercise the host's select adapter.
+        page.evaluate("""() => {
+            const select = document.createElement("select");
+            select.dataset.burinId = "2";
+            select.add(new Option("Alpha", "a"));
+            select.add(new Option("Bravo", "b"));
+            window.changes = [];
+            select.onchange = () => window.changes.push(select.value);
+            document.body.prepend(select);
+        }""")
+        launcher.focus()
+        page.keyboard.press("Control+j")
+        page.keyboard.press("Control+j")
+        assert page.evaluate("window.changes") == ["b", "a"]
+        page.evaluate("document.body.firstElementChild.remove()")
         page.keyboard.press("Control+k")
         query.fill("arch")
         query.press("Enter")

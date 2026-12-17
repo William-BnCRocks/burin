@@ -116,8 +116,13 @@ static int dpi;
 // with -DBURIN_TEST_OOM. Keep fault injection out of the production host.
 #ifdef BURIN_TEST_OOM
 #include <stdlib.h>
-static int fail_sizes, failed_sizes, reported;
+static int fail_sizes, failed_sizes, reported, fail_timer, fail_restore, fail_read;
+static ULONGLONG clock_ms;
+#define GetWindowTextW(h,s,n) (fail_read ? 0 : GetWindowTextW(h,s,n))
+#define GetTickCount64() clock_ms
+#define SetTimer(h,id,ms,proc) (fail_timer ? 0 : SetTimer(h,id,ms,proc))
 static void *test_calloc(size_t n, size_t size) {
+    if (fail_restore && size == sizeof(WCHAR)) return NULL;
     if (fail_sizes && n == count && size == sizeof(float)) {
         failed_sizes++;
         return NULL;
@@ -127,6 +132,9 @@ static void *test_calloc(size_t n, size_t size) {
 #define calloc test_calloc
 #define MessageBoxW(owner, text, title, flags) ((void)(owner), (void)(text), ++reported)
 #include "../hosts/windows/burin_components.c"
+#undef GetWindowTextW
+#undef GetTickCount64
+#undef SetTimer
 #undef MessageBoxW
 #undef calloc
 #endif
@@ -135,7 +143,15 @@ static void *test_calloc(size_t n, size_t size) {
 // The same host must leave ordinary apps untouched, then mount commands for
 // a second app without application-defined windows or a special message loop.
 static unsigned commands_enabled, mode, selected, notice, opener, action, ticks;
-static char query[128];
+static char query[257];
+static const char *description = "Apply changes?";
+static unsigned sequence, remaining, previous_notice, previous_ms, duration = 100, dismissals;
+
+static void pop_notice(void) {
+    notice = previous_notice;
+    remaining = previous_ms;
+    previous_notice = previous_ms = 0;
+}
 
 uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
     switch (kind) {
@@ -147,7 +163,7 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
     case 5: return notice;
     case 6: return 1;
     case 7: return 2;
-    case 8: return notice ? 100 : 0;
+    case 8: return remaining;
     case 9: return opener;
     case 10: return action;
     default: assert(0); return 0;
@@ -161,7 +177,7 @@ const char *burin_ui_command_text(uint32_t kind, uint32_t index) {
     case 2: return index ? "Update" : mode == 1 ? "More" : "Continue";
     case 3: return index == 2 ? "Ctrl+U" : "";
     case 4: return "Done";
-    case 5: return "Apply changes?";
+    case 5: return description;
     case 6: return query;
     default: assert(0); return "";
     }
@@ -182,6 +198,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *s, uint32_t 
     switch (kind) {
     case 1: opener = arg; mode = 1; selected = 0; return 1;
     case 2:
+        if (len == 1 && *s == '!') return 0;
         assert(len < sizeof query);
         memcpy(query, s, len);
         query[len] = 0;
@@ -191,11 +208,20 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *s, uint32_t 
         if (mode == 1 && !arg) { mode = 2; return 1; }
         action = 2;
         mode = 0;
-        notice++;
+        previous_notice = notice;
+        previous_ms = remaining;
+        notice = ++sequence;
+        remaining = duration;
         return 2;
     case 4: mode = 0; return 1;
-    case 6: ticks += arg; notice = 0; return 1;
-    case 7: notice = 0; return 1;
+    case 6:
+        ticks += arg;
+        if (previous_ms <= arg) previous_notice = previous_ms = 0;
+        else previous_ms -= arg;
+        if (remaining <= arg) pop_notice();
+        else remaining -= arg;
+        return 1;
+    case 7: dismissals++; pop_notice(); return 1;
     case 8: selected = arg; return 1;
     default: assert(0); return 0;
     }
@@ -241,18 +267,64 @@ static void test_commands(HWND parent) {
     assert(SendMessageW(list, LB_GETCOUNT, 0, 0) == 3);
     SetWindowTextW(input, L"caf\u00e9");
     assert(!strcmp(query, "caf\xc3\xa9"));
+    WCHAR restored[32];
+    SetWindowTextW(input, L"!");
+    assert(GetWindowTextW(input, restored, 32) == 4 && !wcscmp(restored, L"caf\u00e9"));
+    WCHAR invalid[] = {0xd800, 0};
+    SetWindowTextW(input, invalid);
+    assert(GetWindowTextW(input, restored, 32) == 4 && !wcscmp(restored, L"caf\u00e9"));
+#ifdef BURIN_TEST_OOM
+    fail_read = 1;
+    SetWindowTextW(input, L"unread");
+    fail_read = 0;
+    assert(GetWindowTextW(input, restored, 32) == 4 && !wcscmp(restored, L"caf\u00e9"));
+    fail_restore = 1;
+    SetWindowTextW(input, L"!");
+    fail_restore = 0;
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+    SendMessageW(list, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+    assert(mode == 1 && !changed);
+    SetWindowTextW(input, L"ok");
+    assert(!strcmp(query, "ok"));
+#endif
     SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
     assert(SendMessageW(list, LB_GETCURSEL, 0, 0) == 2);
     SendMessageW(input, WM_KEYDOWN, VK_UP, 0);
     assert(SendMessageW(list, LB_GETCURSEL, 0, 0) == 0);
     SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
     assert(!mode && GetFocus() == change_button && !shown(input));
-    SetFocus(editor);
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(view, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(1, DP(350)));
+    assert(!mode && GetFocus() == view && !shown(list));
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+    SendMessageW(editor, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+    assert(!mode && GetFocus() == editor && !shown(list));
+    selected = 0;
+    SendMessageW(editor, WM_KEYDOWN, VK_DOWN, 0);
+    assert(!selected);
     SendMessageW(launcher, BM_CLICK, 0, 0);
     assert(mode == 1 && GetFocus() == input);
     SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
     assert(mode == 2 && GetFocus() == list && !shown(input));
-    assert(shown(FindWindowExW(view, NULL, L"STATIC", L"Apply changes?")));
+    HWND body = FindWindowExW(view, NULL, L"EDIT", NULL);
+    while (body && !(GetWindowLongW(body, GWL_STYLE) & ES_READONLY))
+        body = FindWindowExW(view, body, L"EDIT", NULL);
+    WCHAR content[32];
+    assert(body && GetWindowTextW(body, content, 32) == 14 && !wcscmp(content, L"Apply changes?"));
+    assert(shown(body));
+    RECT short_body = bounds(view, body);
+    SendMessageW(list, WM_KEYDOWN, VK_ESCAPE, 0);
+    description = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20";
+    SetFocus(editor);
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    RECT long_body = bounds(view, body);
+    assert(long_body.bottom-long_body.top == (DP(400)-DP(32))/3);
+    assert(short_body.bottom-short_body.top < long_body.bottom-long_body.top);
+    SendMessageW(body, EM_LINESCROLL, 0, 5);
+    assert(SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0) > 0 && mode == 2);
     SendMessageW(list, WM_KEYDOWN, VK_RETURN, 0);
     assert(!mode && changed == 1 && GetFocus() == editor && notice);
     HWND toast = FindWindowExW(view, NULL, L"STATIC", L"Done");
@@ -269,9 +341,57 @@ static void test_commands(HWND parent) {
     SendMessageW(list, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, row.top+2));
     SendMessageW(list, WM_LBUTTONUP, 0, MAKELPARAM(4, row.top+2));
     assert(!mode && notice && changed == 2);
-    Sleep(110);
+#ifdef BURIN_TEST_OOM
+    clock_ms += 110;
+#else
+    Sleep(130);
+#endif
     SendMessageW(view, WM_TIMER, 1, 0);
     assert(!notice && ticks >= 100 && !shown(toast));
+#ifdef BURIN_TEST_OOM
+    HWND dismiss = FindWindowExW(view, NULL, L"BUTTON", L"Dismiss");
+    duration = 500;
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    unsigned first = notice, prior = dismissals;
+    assert(first && shown(toast));
+    duration = 50;
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    clock_ms += 80;
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    assert(previous_notice == first && previous_ms == 420 && remaining == 50);
+    clock_ms += 60;
+    SendMessageW(dismiss, BM_CLICK, 0, 0);
+    assert(dismissals == prior && notice == first && remaining == 360 && shown(toast));
+    // A timer can also fire between mouse down and the button notification.
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(dismiss, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+    clock_ms += 70;
+    SendMessageW(view, WM_TIMER, 1, 0);
+    SendMessageW(dismiss, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+    assert(dismissals == prior && notice == first && remaining == 290);
+    SendMessageW(dismiss, BM_CLICK, 0, 0);
+    assert(!notice && !shown(toast));
+    fail_timer = 1;
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    assert(!notice && !shown(toast));
+    fail_timer = 0;
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    assert(notice && shown(toast));
+    notice = remaining = 0;
+    fail_sizes = 1;
+    SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Updated"), BM_CLICK, 0, 0);
+    assert(reported == 2 && failed_sizes == 2 && !shown(toast) && !shown(dismiss));
+    fail_sizes = 0;
+#endif
     DestroyWindow(view);
     puts("Win32 commands, search, IME, keyboard, popover, click, focus and toast passed");
 }

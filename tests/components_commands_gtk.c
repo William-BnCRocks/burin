@@ -76,6 +76,21 @@ int main(int argc, char **argv) {
     g_assert_cmpint(atk_object_get_role(gtk_widget_get_accessible(notice)), ==, ATK_ROLE_STATUSBAR);
     GtkWidget *toast = gtk_widget_get_parent(notice);
     g_assert_true(gtk_widget_get_visible(toast));
+    guint first = burin_ui_command_get(5, 0);
+    guint lifetime = burin_ui_command_get(8, 0);
+    g_usleep(150000);
+    key(window, GDK_KEY_n, GDK_CONTROL_MASK);
+    g_assert_cmpuint(burin_ui_command_get(5, 0), !=, first);
+    g_assert_cmpuint(burin_ui_command_get(8, 0), ==, lifetime);
+    g_usleep(150000);
+    gtk_button_clicked(GTK_BUTTON(find(toast, GTK_TYPE_BUTTON, NULL)));
+    g_assert_cmpuint(burin_ui_command_get(5, 0), ==, first);
+    g_assert_cmpuint(burin_ui_command_get(8, 0), <=, lifetime - 300);
+    // Simulate the displayed notice disappearing before its click is delivered.
+    key(window, GDK_KEY_n, GDK_CONTROL_MASK);
+    g_assert_true(burin_ui_command_event(7, 0, NULL, 0));
+    gtk_button_clicked(GTK_BUTTON(find(toast, GTK_TYPE_BUTTON, NULL)));
+    g_assert_cmpuint(burin_ui_command_get(5, 0), ==, first);
     gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
     while (gtk_widget_get_visible(toast) && g_get_monotonic_time() < deadline) {
         settle();

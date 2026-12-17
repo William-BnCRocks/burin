@@ -26,6 +26,16 @@ public final class AndroidCommandsSmoke extends Activity {
         }
     }
 
+    private static int remaining() {
+        try {
+            java.lang.reflect.Method get = BurinComponents.class.getDeclaredMethod("commandGet", int.class, int.class);
+            get.setAccessible(true);
+            return (Integer)get.invoke(null, 8, 0);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private View panel(String name) {
         PopupWindow window = (PopupWindow)field(field(root, "commands"), name);
         return window == null ? null : window.getContentView();
@@ -102,19 +112,39 @@ public final class AndroidCommandsSmoke extends Activity {
         View overlay = panel("popup");
         if (find(overlay, "Saved locally.") == null) throw new AssertionError("popover");
         find(overlay, "Send notice").performClick();
+        root.postDelayed(this::replaceNotice, 150);
+    }
+
+    private void replaceNotice() {
+        if (find(panel("notice"), "Saved") == null) throw new AssertionError("toast");
+        int lifetime = remaining();
+        Object commands = field(root, "commands");
+        Object first = field(commands, "sequence");
+        key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+        if (first.equals(field(commands, "sequence")) || remaining() != lifetime)
+            throw new AssertionError("new notice lifetime");
+        root.postDelayed(() -> {
+            find(panel("notice"), "Saved").performClick();
+            if (!first.equals(field(commands, "sequence")) || remaining() > lifetime - 300)
+                throw new AssertionError("restored notice lifetime");
+            root.postDelayed(this::navigate, 3300);
+        }, 150);
+    }
+
+    private void navigate() {
+        if (panel("notice") != null) throw new AssertionError("timeout");
+        key(root, KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON);
         root.post(() -> {
-            if (find(panel("notice"), "Saved") == null) throw new AssertionError("toast");
-            root.postDelayed(() -> {
-                if (panel("notice") != null) throw new AssertionError("timeout");
-                key(root, KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON);
-                root.post(() -> {
-                    find(panel("popup"), "Open archive").performClick();
-                    if (panel("popup") != null || !"/archive.html".equals(field(root, "pagePath")))
-                        throw new AssertionError("navigation");
-                    android.util.Log.i("BurinSmoke", "Android commands passed");
-                    finish();
-                });
-            }, 3300);
+            find(panel("popup"), "Open archive").performClick();
+            if (panel("popup") != null || !"/archive.html".equals(field(root, "pagePath")))
+                throw new AssertionError("navigation");
+            key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+            if (panel("notice") == null) throw new AssertionError("archive notice");
+            find(root, "Inbox").performClick();
+            if (panel("notice") != null || !"/".equals(field(root, "pagePath")))
+                throw new AssertionError("ordinary navigation kept stale notice");
+            android.util.Log.i("BurinSmoke", "Android commands passed");
+            finish();
         });
     }
 }

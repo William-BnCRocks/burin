@@ -62,6 +62,7 @@ static UIView *CommandResponder(UIView *view) {
     __weak BurinView *_previous;
     uint32_t _mode, _sequence, _selected;
     NSTimer *_expiry;
+    uint64_t _lastTick;
     BOOL _reveal;
 }
 
@@ -93,6 +94,7 @@ static UIView *CommandResponder(UIView *view) {
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
+    _lastTick = (uint64_t)(NSProcessInfo.processInfo.systemUptime * 1000);
     _launcher = [self button:CommandString(0, 0) action:@selector(open:)];
     _dismiss = [self button:NSLocalizedString(@"Close", nil) action:@selector(dismiss:)];
     _closeToast = [self button:NSLocalizedString(@"Dismiss", nil) action:@selector(dismissToast:)];
@@ -138,7 +140,22 @@ static UIView *CommandResponder(UIView *view) {
     [_expiry invalidate];
 }
 
+- (void)advanceNotices {
+    uint64_t now = (uint64_t)(NSProcessInfo.processInfo.systemUptime * 1000);
+    uint32_t elapsed = (uint32_t)MIN(now - _lastTick, UINT32_MAX);
+    _lastTick = now;
+    if (burin_ui_command_get(5, 0)) burin_ui_command_event(6, elapsed, NULL, 0);
+}
+
 - (BOOL)send:(uint32_t)event argument:(uint32_t)arg {
+    if (event == 3 || event == 5 || event == 7) {
+        uint32_t clicked = _sequence;
+        [self advanceNotices];
+        if (clicked != burin_ui_command_get(5, 0)) {
+            [self refresh];
+            if (event == 7) return YES;
+        }
+    }
     int result = burin_ui_command_event(event, arg, NULL, 0);
     if (!result) return NO;
     if (result == 2 && self.activate) self.activate(burin_ui_command_get(10, 0));
@@ -216,7 +233,10 @@ static UIView *CommandResponder(UIView *view) {
 
 - (void)refreshToast {
     uint32_t sequence = burin_ui_command_get(5, 0);
-    if (_sequence == sequence && sequence) return;
+    if (_sequence == sequence && sequence) {
+        if (!_expiry) [self scheduleExpiry];
+        return;
+    }
     _sequence = sequence;
     [_expiry invalidate];
     _expiry = nil;
@@ -234,14 +254,19 @@ static UIView *CommandResponder(UIView *view) {
         @{NSAccessibilityAnnouncementKey: message,
           NSAccessibilityPriorityKey: @(urgent ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium)});
 #endif
+    [self scheduleExpiry];
+}
+
+- (void)scheduleExpiry {
     uint32_t remaining = burin_ui_command_get(8, 0);
     if (!remaining) return;
     __weak BurinCommandSurface *weakSelf = self;
     _expiry = [NSTimer scheduledTimerWithTimeInterval:remaining / 1000.0 repeats:NO block:^(NSTimer *timer) {
-        (void)timer;
         BurinCommandSurface *surface = weakSelf;
-        if (!surface || sequence != burin_ui_command_get(5, 0)) return;
-        [surface send:6 argument:remaining];
+        if (!surface || timer != surface->_expiry) return;
+        surface->_expiry = nil;
+        [surface advanceNotices];
+        [surface refresh];
     }];
 }
 

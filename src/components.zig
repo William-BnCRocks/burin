@@ -512,7 +512,6 @@ pub fn validateStatic(app: App) !void {
 
 pub fn validate(app: App) !void {
     try name(app.name);
-    try interactions.validate(app);
     for (app.styles) |rule| try validStyle(rule.style);
     if (app.pages.len == 0) return error.MissingPage;
     var c = Check{ .app = app };
@@ -524,6 +523,8 @@ pub fn validate(app: App) !void {
         try c.walk(p.children, 0, false);
     }
     try c.walk(app.panel, 0, false);
+    // Command targets use recursive lookup only after the depth check.
+    try interactions.validate(app);
 }
 
 const Control = struct { node: Node, form: ?Form = null };
@@ -1145,4 +1146,12 @@ test {
     _ = command_draw;
     _ = commands;
     _ = overlays;
+}
+
+test "validate tree depth before traversing command targets" {
+    var nodes: [15]Node = undefined;
+    nodes[0] = .{ .text = "leaf" };
+    for (1..nodes.len) |i| nodes[i] = .{ .column = nodes[i - 1 .. i] };
+    const app: App = .{ .name = "Deep", .pages = &.{.{ .title = "Page", .path = "/", .children = nodes[14..] }}, .commands = &.{.{ .id = 9, .title = "Action", .action = .{ .activate = 7 } }} };
+    try std.testing.expectError(error.TooDeep, validate(app));
 }

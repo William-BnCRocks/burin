@@ -351,14 +351,19 @@ public final class BurinComponents extends ScrollView {
         private LinearLayout results;
         private EditText search;
         private int mode, sequence;
-        private long lastTick;
+        private long lastTick = SystemClock.uptimeMillis();
         private final Runnable tick = () -> {
             if (!live(BurinComponents.this) || notice == null) return;
+            advanceNotices();
+            updateNotice();
+        };
+
+        private void advanceNotices() {
             long now = SystemClock.uptimeMillis();
             int elapsed = (int)Math.min(0xffffffffL, now - lastTick);
             lastTick = now;
-            send(TICK, elapsed, null);
-        };
+            if (commandGet(5, 0) != 0) commandEvent(TICK, elapsed, null);
+        }
 
         private String text(int kind, int index) {
             return new String(commandText(kind, index), UTF_8);
@@ -393,11 +398,16 @@ public final class BurinComponents extends ScrollView {
 
         private boolean send(int kind, int arg, byte[] data) {
             if (!live(BurinComponents.this)) return false;
+            if (kind == CHOOSE || kind == KEY || kind == DISMISS_NOTICE) {
+                advanceNotices();
+                if (sequence != commandGet(5, 0)) updateNotice();
+                if (kind == DISMISS_NOTICE && arg != sequence) return false;
+            }
             int effect = commandEvent(kind, arg, data);
             if (effect == 0) return false;
             if (effect == 2) perform(commandGet(10, 0));
             if (live(BurinComponents.this)) {
-                if (kind == TICK || kind == DISMISS_NOTICE) updateNotice();
+                if (kind == DISMISS_NOTICE) updateNotice();
                 else if (kind == KEY && mode != 0 && ((arg & 255) == 38 || (arg & 255) == 40))
                     updateSelection();
                 else {
@@ -611,7 +621,10 @@ public final class BurinComponents extends ScrollView {
 
         private void updateNotice() {
             int current = commandGet(5, 0);
-            if (current == sequence) return;
+            if (current == sequence) {
+                if (current != 0) scheduleTick();
+                return;
+            }
             clearNotice();
             if (current == 0) return;
             sequence = current;
@@ -621,12 +634,17 @@ public final class BurinComponents extends ScrollView {
             message.setAccessibilityLiveRegion(commandGet(6, 0) != 0
                     ? ACCESSIBILITY_LIVE_REGION_ASSERTIVE : ACCESSIBILITY_LIVE_REGION_POLITE);
             message.setText(text(4, 0));
-            message.setOnClickListener(v -> { if (live(v)) send(DISMISS_NOTICE, 0, null); });
+            message.setOnClickListener(v -> { if (live(v)) send(DISMISS_NOTICE, current, null); });
             box.addView(message, MATCH_PARENT, WRAP_CONTENT);
             notice = new PopupWindow(box, MATCH_PARENT, WRAP_CONTENT, false);
             notice.showAtLocation(BurinComponents.this, Gravity.BOTTOM, 0, 0);
-            lastTick = SystemClock.uptimeMillis();
-            postDelayed(tick, Math.max(1L, Integer.toUnsignedLong(commandGet(8, 0))));
+            scheduleTick();
+        }
+
+        private void scheduleTick() {
+            removeCallbacks(tick);
+            long deadline = lastTick + Integer.toUnsignedLong(commandGet(8, 0));
+            postDelayed(tick, Math.max(1L, deadline - SystemClock.uptimeMillis()));
         }
     }
 
@@ -667,7 +685,10 @@ public final class BurinComponents extends ScrollView {
         int action = activate(id);
         switch (action) {
             case 0: return;
-            case 1: rebuild(); return;
+            case 1:
+                rebuild();
+                if (commands != null) commands.refresh();
+                return;
             case 2: case 3:
                 effects.handle(action, new String(payload(false), UTF_8),
                         action == 3 ? new String(payload(true), UTF_8) : null);

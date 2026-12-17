@@ -49,6 +49,25 @@ int main(void) {
         if (!HasText(surface, @"Details") || !HasText(surface, @"Saved locally.")) return 3;
         [Button(surface, @"Send notice") performClick:nil];
         if (!HasText(surface, @"Saved") || !burin_ui_command_get(5, 0)) return 4;
+        uint32_t first = burin_ui_command_get(5, 0);
+        uint32_t lifetime = burin_ui_command_get(8, 0);
+        [NSThread sleepForTimeInterval:0.15];
+        [launcher performClick:nil];
+        [Button(surface, @"Send notice") performClick:nil];
+        if (burin_ui_command_get(5, 0) == first || burin_ui_command_get(8, 0) != lifetime) return 10;
+        [NSThread sleepForTimeInterval:0.15];
+        [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
+        if (burin_ui_command_get(5, 0) != first || burin_ui_command_get(8, 0) > lifetime - 300) return 11;
+        // Leave the close button targeting a notice already removed from the model.
+        [launcher performClick:nil];
+        [Button(surface, @"Send notice") performClick:nil];
+        if (!burin_ui_command_event(7, 0, NULL, 0)) return 13;
+        [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
+        if (burin_ui_command_get(5, 0) != first) return 14;
+        NSTimer *early = [surface valueForKey:@"expiry"];
+        [early fire];
+        if (burin_ui_command_get(5, 0) != first || early == [surface valueForKey:@"expiry"]) return 12;
+        [NSThread sleepForTimeInterval:burin_ui_command_get(8, 0) / 1000.0 + 0.05];
         [(NSTimer *)[surface valueForKey:@"expiry"] fire];
         if (HasText(surface, @"Saved") || burin_ui_command_get(5, 0)) return 5;
 

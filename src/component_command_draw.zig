@@ -18,7 +18,6 @@ const Text = []const u8;
 pub const launcher = 1;
 pub const dismiss = 2;
 pub const query = 3;
-pub const toast = 4;
 pub const body = 5;
 pub const first_result = 6;
 // Result IDs occupy first_result + the command index. Keep pagination
@@ -33,6 +32,7 @@ pub const Controller = struct {
     body_start: usize = 0,
     body_end: usize = 0,
     page_back: bool = false,
+    last_ms: ?u64 = null,
     pressed: ?u32 = null,
     launcher_focused: bool = false,
 
@@ -47,6 +47,14 @@ pub const Controller = struct {
     /// Schedule ticks only while this is nonzero.
     pub fn remainingMs(self: *const Controller, app: ui.App) u32 {
         return self.commands.get(app, 8, 0);
+    }
+
+    /// Call before dispatching input and on timer wakeups, using one monotonic
+    /// clock. Sample even when idle so a new notice starts at the push time.
+    pub fn advanceTo(self: *Controller, in: *Input, now_ms: u64) !?ui.Effect {
+        const previous = self.last_ms orelse now_ms;
+        self.last_ms = @max(previous, now_ms);
+        return self.tick(in, std.math.cast(u32, now_ms -| previous) orelse std.math.maxInt(u32));
     }
 
     pub fn tick(self: *Controller, in: *Input, delta_ms: u32) !?ui.Effect {
@@ -133,11 +141,15 @@ pub const Controller = struct {
     pub fn invoke(self: *Controller, in: *Input, id: u32) !?ui.Effect {
         const item = self.actions.findById(id) orelse return null;
         if (!item.enabled) return .none;
-        if (id == toast and self.commands.get(in.app, 5, 0) == 0) return .none;
+        // Notice actions follow the fixed IDs. Event 7 always removes the
+        // front notice, which may have changed since publication.
+        if (id > next_page) {
+            if (id - next_page != self.commands.get(in.app, 5, 0)) return .none;
+            return self.event(in, 7, 0, "");
+        }
         switch (id) {
             launcher => return self.event(in, 1, 0, ""),
             dismiss => return self.event(in, 4, 0, ""),
-            toast => return self.event(in, 7, 0, ""),
             previous_page, next_page => {
                 self.page_back = id == previous_page;
                 if (!self.page_back) self.body_start = self.body_end;
@@ -147,7 +159,8 @@ pub const Controller = struct {
                 return .none;
             },
             query, body => return .none,
-            else => return self.event(in, 3, id - first_result, ""),
+            first_result...previous_page - 1 => return self.event(in, 3, id - first_result, ""),
+            else => return null,
         }
     }
 
@@ -282,7 +295,7 @@ pub const Controller = struct {
             const top = if (below + height > area[1] + area[3] and anchor[1] - height >= area[1]) anchor[1] - height else below;
             var y = area[1] + std.math.clamp(top - area[1], 0, area[3] - height);
             try f.box(0, .{ x, y, width, height }, ui.resolve(app, .panel, .{}));
-            try f.cell(dismiss, .{ x, y, width, h }, button, c.text(app, 1, 0), "Close", true, m == 2 and count == 0);
+            try f.cell(dismiss, .{ x, y, width, h }, button, c.text(app, 1, 0), "Close", true, m == 2 and c.get(app, 4, selected) == 0);
             y += h;
             if (m == 1) {
                 try f.cell(query, .{ x, y, width, h }, ui.resolve(app, .input, .{}), c.text(app, 6, 0), "", true, true);
@@ -296,7 +309,7 @@ pub const Controller = struct {
                     var start: usize = 0;
                     while (true) {
                         const end = start + f.bodyBytes(description[start..], body_style, width, 2 * h);
-                        if (end >= self.body_start) break;
+                        if (end == start or end >= self.body_start) break;
                         start = end;
                     }
                     self.body_start = start;
@@ -307,7 +320,7 @@ pub const Controller = struct {
                 y += 2 * h;
                 if (paged) {
                     const prev = self.body_start != 0;
-                    const next = self.body_end < description.len;
+                    const next = self.body_end > self.body_start and self.body_end < description.len;
                     const disabled = ui.resolve(app, .caption, .{});
                     try f.cell(previous_page, .{ x, y, width / 2, h }, if (prev) button else disabled, "Previous", "", prev, false);
                     try f.cell(next_page, .{ x + width / 2, y, width / 2, h }, if (next) button else disabled, "Next", "", next, false);
@@ -332,7 +345,8 @@ pub const Controller = struct {
             const s = ui.resolve(app, if (c.get(app, 6, 0) != 0) .alert else .status, .{});
             const h = toast_h;
             if (m != 0) area[3] += h;
-            try f.cell(toast, .{ area[0], area[1] + area[3] - h, area[2], h }, s, c.text(app, 4, 0), "Dismiss", true, false);
+            const notice_action = try std.math.add(u32, next_page, c.get(app, 5, 0));
+            try f.cell(notice_action, .{ area[0], area[1] + area[3] - h, area[2], h }, s, c.text(app, 4, 0), "Dismiss", true, false);
         }
         if (b.truncated) return error.BufferFull;
         self.actions.publish(f.items[0..f.n]);
@@ -364,17 +378,26 @@ const Frame = struct {
     fn box(self: *Frame, id: u32, r: Rect, s: ui.Resolved) !void {
         try self.b.rectId(r[0], r[1], r[2], r[3], color(s.background), color(s.border), dp(s.border_width), dp(s.radius), id);
     }
+    // On short viewports fit one line by reducing only the description font.
+    fn bodyStyle(self: *Frame, s: ui.Resolved, height: f32) atlas.TextStyle {
+        var t = self.style(s);
+        if (dp(t.px_height) > height + 0.5)
+            t.px_height = atlas.clampFontPxHeight(@intFromFloat(@max(0, @floor(height))));
+        return t;
+    }
+
     // Use the same glyph advances, word boundaries and line height as
     // DrawBuilder.paragraph. Keep every visible page within its accessibility
     // label and make progress even when one glyph exceeds the available width.
     fn bodyBytes(self: *Frame, text: Text, s: ui.Resolved, width: f32, height: f32) usize {
-        const t = self.style(s);
+        const t = self.bodyStyle(s, height);
         const line = @max(dp(t.px_height) + 4, t.lineHeightPx());
         const w = width - 2 * @min(dp(s.padding), width / 4);
+        if (w <= 4 or height <= 4) return 0;
         const limit = a11y.utf8SafePrefixLen(text, @sizeOf(@FieldType(Item, "label")));
         var pos: usize = 0;
         var y: f32 = 0;
-        while (pos < limit and (pos == 0 or y + dp(t.px_height) <= height + 0.5) and y < 8 * line) : (y += line) {
+        while (pos < limit and y + dp(t.px_height) <= height + 0.5 and y < 8 * line) : (y += line) {
             while (pos < limit and text[pos] == ' ') pos += 1;
             const start = pos;
             var word = pos;
@@ -401,7 +424,7 @@ const Frame = struct {
         const r = kit.intersectRects(bounds, self.b.currentClip().?);
         if (r[2] <= 0 or r[3] <= 0) return;
         try self.box(id, r, s);
-        const t = self.style(s);
+        const t = if (id == body) self.bodyStyle(s, r[3]) else self.style(s);
         const pad = @min(dp(s.padding), r[2] / 4);
         const width = r[2] - 2 * pad;
         const tail = @min(width * 0.45, self.b.atlas.measureTextStyled(hint, t));
@@ -427,7 +450,7 @@ const Frame = struct {
         const prefix: Text = switch (id) {
             query => "Search ",
             dismiss => "Close ",
-            toast => "Dismiss ",
+            next_page + 1...std.math.maxInt(u32) => "Dismiss ",
             else => "",
         };
         @memcpy(buf[0..prefix.len], prefix);
@@ -550,4 +573,85 @@ test "touch and keyboard page a long popover without losing UTF-8, focus or the 
     _ = try c.key(&in, 13, 0, false);
     try t.expectEqual(0, c.mode(in.app));
     try t.expect(c.remainingMs(in.app) > 0);
+}
+
+test "raw keys open and close a disabled popover with a fitted description line" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var vp = try @import("viewport.zig").ViewportMetrics.desktop(240, 60, 1);
+    vp.font_scale = 2;
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }},
+        .commands = &.{
+            .{ .id = 1, .title = "Details", .action = .{ .popover = .{ .title = "Details", .body = "First\nSecond", .items = &.{2} } } },
+            .{ .id = 2, .title = "Save", .enabled = false, .action = .{ .toast = .{ .title = "Saved" } } },
+        },
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    _ = try c.key(&in, 'k', @import("platform.zig").MOD_CTRL, false);
+    _ = try c.key(&in, 13, 0, false);
+    for ([_]Text{ "First\n", "Second" }, 0..) |expected, i| {
+        if (i != 0) _ = try c.key(&in, 34, 0, false);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, .{ 0, 0, 120, 44 });
+        try t.expect(c.actions.findById(dismiss).?.focused);
+        try t.expect(!c.actions.findById(first_result).?.enabled);
+        const part = c.actions.findById(body).?;
+        try t.expectEqualStrings(expected, part.labelSlice());
+        var f: Frame = .{ .app = in.app, .b = &b, .scale = vp.font_scale };
+        const s = ui.resolve(in.app, .text, .{});
+        try t.expectEqual(0, f.bodyBytes(expected, s, 240, 5));
+        const size = try b.paragraph(0, 0, 240, part.rect[3], expected, f.bodyStyle(s, part.rect[3]), 8);
+        try t.expect(size[0] > 0);
+    }
+    _ = try c.key(&in, 27, 0, false);
+    try t.expectEqual(0, c.mode(in.app));
+}
+
+test "notice expiry before release cannot dismiss the older notice" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 200, 1);
+    const slot: Rect = .{ 0, 0, 120, 44 };
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }},
+        .commands = &.{
+            .{ .id = 1, .title = "Long", .action = .{ .toast = .{ .title = "Same", .ttl_ms = 500 } } },
+            .{ .id = 2, .title = "Short", .action = .{ .toast = .{ .title = "Same", .ttl_ms = 50 } } },
+        },
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    for (0..2) |i| {
+        _ = try c.advanceTo(&in, 1000 + i * 100);
+        _ = try c.event(&in, 1, 0, "");
+        _ = try c.event(&in, 3, @intCast(i), "");
+    }
+    try c.draw(&in, vp, &b, slot);
+    const stale = c.actions.slice()[1].action_id;
+    const p = c.actions.slice()[1].centerLogical();
+    _ = try c.desktop(&in, .{ .pointer_down = .{ .x = p[0], .y = p[1], .button = 0 } }, false);
+    _ = try c.advanceTo(&in, 1150);
+    _ = try c.invoke(&in, stale);
+    try t.expectEqual(350, c.remainingMs(in.app));
+    try c.draw(&in, vp, &b, slot);
+    const current = c.actions.slice()[1].action_id;
+    try t.expect(current != stale);
+    _ = try c.desktop(&in, .{ .pointer_up = .{ .x = p[0], .y = p[1], .button = 0 } }, false);
+    try t.expectEqual(350, c.remainingMs(in.app));
+    _ = try c.advanceTo(&in, 1160);
+    _ = try c.invoke(&in, current);
+    try t.expectEqual(0, c.remainingMs(in.app));
 }

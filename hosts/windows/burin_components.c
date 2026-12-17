@@ -41,9 +41,9 @@ enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1 };
 typedef struct {
     HWND widget[CommandCount];
     WNDPROC proc[CommandCount];
-    unsigned mode, toast, opener;
+    unsigned mode, toast, opener, dismiss_target;
     ULONGLONG tick;
-    BOOL syncing, composing;
+    BOOL syncing, composing, stale_query;
 } Commands;
 
 typedef struct {
@@ -63,6 +63,7 @@ typedef struct {
     HWND editor, next_focus;
 } View;
 
+static void command_press(View *, UINT);
 static BOOL command_key(View *, UINT, WPARAM, LPARAM, BOOL);
 static void command_layout(View *);
 static void command_refresh(View *);
@@ -131,6 +132,7 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     View *view = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
     BOOL editor = it->s.role == BURIN_TEXTAREA;
     if (view && !view->building) {
+        command_press(view, msg);
         if (!it->composing && command_key(view, msg, wp, lp, editor)) return 0;
         if (msg == WM_MOUSEWHEEL && !(wp & MK_SHIFT) && editor) {
             POINT screen = {(short)LOWORD(lp), (short)HIWORD(lp)};
@@ -681,6 +683,7 @@ static BOOL rebuild(View *v) {
     fonts(v);
     v->building = FALSE;
     if (!v->count) {
+        command_refresh(v);
         InvalidateRect(v->window, NULL, TRUE);
         error(v, L"Could not display the component tree.");
         return FALSE;
@@ -766,8 +769,27 @@ static void command_layout(View *v) {
     if (!c->mode) return;
     int panel = min(width, px(v, c->mode == 1 ? 520 : 380));
     int x = (width-panel)/2, y = line;
-    int body = c->mode == 1 ? line : command_lines(v, w[Body], panel);
-    if (c->mode != 1) body = min(v->height/3, body);
+    int body = line;
+    if (c->mode != 1) {
+        HWND description = w[Body];
+        int cap = v->height/3;
+        body = 0;
+        if (cap && GetWindowTextLengthW(description)) {
+            // Measure the edit's actual wrapping at the available width.
+            SetWindowPos(description, NULL, 0, 0, panel, cap,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            HDC dc = GetDC(description);
+            HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(description, WM_GETFONT, 0, 0));
+            TEXTMETRICW metrics;
+            body = cap;
+            if (GetTextMetricsW(dc, &metrics)) {
+                int lines = (int)SendMessageW(description, EM_GETLINECOUNT, 0, 0);
+                body = min(cap, lines * metrics.tmHeight + px(v, 8));
+            }
+            SelectObject(dc, old);
+            ReleaseDC(description, dc);
+        } else ShowWindow(description, SW_HIDE);
+    }
     int rows = min(9, max(1, (int)burin_ui_command_get(2, 0)));
     int list = min(max(1, v->height-line-body), rows*(int)SendMessageW(w[Results], LB_GETITEMHEIGHT, 0, 0)+4);
     if (c->mode == 2) {
@@ -788,26 +810,47 @@ static void command_layout(View *v) {
     command_place(w[Title], x, y, panel-close, line);
 }
 
-static void command_label(HWND h, unsigned kind) {
-    WCHAR *label = wide(burin_ui_command_text(kind, 0), FALSE);
-    SetWindowTextW(h, label ? label : L"");
+static BOOL command_label(HWND h, unsigned kind) {
+    WCHAR *label = wide(burin_ui_command_text(kind, 0), kind == 5);
+    BOOL ok = SetWindowTextW(h, label ? label : L"") && label;
     free(label);
+    return ok;
+}
+
+// The model ages the whole queue together. Settle elapsed time before
+// changing membership, even when the visible sequence will stay the same.
+static void command_advance(Commands *c) {
+    if (!c->toast) return;
+    ULONGLONG now = GetTickCount64(), elapsed = now - c->tick;
+    if (!elapsed) return;
+    c->tick = now;
+    burin_ui_command_event(6, (unsigned)min(elapsed, UINT_MAX), NULL, 0);
 }
 
 static void command_notice(View *v) {
     Commands *c = &v->commands;
     unsigned seq = burin_ui_command_get(5, 0);
     if (seq == c->toast) return;
-    c->toast = seq;
     KillTimer(v->window, COMMAND_TIMER);
+    if (!c->toast && seq) c->tick = GetTickCount64();
+    // A failed timer must not strand this notice or any queued behind it.
+    while (seq) {
+        c->toast = seq;
+        if (!burin_ui_command_get(8, 0) || SetTimer(v->window, COMMAND_TIMER, 100, NULL)) break;
+        command_advance(c);
+        if (seq == burin_ui_command_get(5, 0) && !burin_ui_command_event(7, 0, NULL, 0)) {
+            seq = 0;
+            break;
+        }
+        seq = burin_ui_command_get(5, 0);
+    }
+    c->toast = seq;
     if (!seq) {
         if (GetFocus() == c->widget[Dismiss]) SetFocus(c->widget[Launcher]);
         ShowWindow(c->widget[Dismiss], SW_HIDE);
         ShowWindow(c->widget[Notice], SW_HIDE);
     } else {
         command_label(c->widget[Notice], 4);
-        c->tick = GetTickCount64();
-        if (burin_ui_command_get(8, 0)) SetTimer(v->window, COMMAND_TIMER, 100, NULL);
         command_layout(v);
         NotifyWinEvent(burin_ui_command_get(6, 0) ? EVENT_SYSTEM_ALERT : EVENT_OBJECT_NAMECHANGE,
                        c->widget[Notice], OBJID_CLIENT, CHILDID_SELF);
@@ -829,14 +872,13 @@ static void command_refresh(View *v) {
                 WCHAR *cue = wide(burin_ui_command_text(1, 0), FALSE);
                 if (cue) SendMessageW(w[Query], EM_SETCUEBANNER, TRUE, (LPARAM)cue);
                 free(cue);
-                command_label(w[Query], 6);
+                c->stale_query = !command_label(w[Query], 6);
                 SendMessageW(w[Query], EM_SETSEL, 0, -1);
             }
             ShowWindow(w[Body], SW_HIDE);
         } else {
             ShowWindow(w[Query], SW_HIDE);
             command_label(w[Body], 5);
-            if (!GetWindowTextLengthW(w[Body])) ShowWindow(w[Body], SW_HIDE);
         }
         HWND list = w[Results];
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
@@ -862,6 +904,7 @@ static void command_refresh(View *v) {
         }
         SendMessageW(list, LB_SETCURSEL, burin_ui_command_get(3, 0), 0);
     } else if (old) {
+        c->composing = FALSE;
         for (int i = Title; i <= Close; ++i) ShowWindow(w[i], SW_HIDE);
         uint32_t restore = burin_ui_command_get(9, 0);
         SetFocus(command_target(v, restore ? restore : c->opener));
@@ -874,10 +917,19 @@ static void command_refresh(View *v) {
 }
 
 static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text, unsigned len) {
+    Commands *c = &v->commands;
+    if (c->mode == 1 && c->stale_query && (kind == 3 || (kind == 5 && (arg & 255) == VK_RETURN)))
+        return TRUE;
+    if (kind == 3 || kind == 5 || kind == 7) {
+        unsigned before = c->toast;
+        command_advance(c);
+        command_notice(v);
+        if (kind == 7 && (!before || before != c->toast)) return TRUE;
+    }
     int result = burin_ui_command_event(kind, arg, text, len);
     if (!result) return FALSE;
     uint32_t action = result == 2 ? burin_ui_command_get(10, 0) : 0;
-    if (kind == 6 || kind == 7) command_notice(v);
+    if (kind == 7) command_notice(v);
     else command_refresh(v);
     // Effects may destroy the entire view synchronously.
     if (action) activate(v, action);
@@ -905,27 +957,40 @@ static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor
     return command_event(v, 5, code, NULL, 0);
 }
 
+static void command_press(View *v, UINT msg) {
+    if (!v->commands.mode || v->commands.syncing) return;
+    switch (msg) {
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+    case WM_NCLBUTTONDOWN: case WM_NCRBUTTONDOWN: case WM_NCMBUTTONDOWN: case WM_NCXBUTTONDOWN:
+        command_event(v, 4, 0, NULL, 0);
+    }
+}
+
 static void command_query(View *v) {
-    HWND h = v->commands.widget[Query];
+    Commands *c = &v->commands;
+    HWND h = c->widget[Query];
+    // The command ABI accepts at most 256 UTF-8 bytes. Read one extra
+    // UTF-16 unit to detect truncation without allocating a draft buffer.
+    WCHAR draft[258];
+    char utf8[256];
+    SetLastError(0);
     int len = GetWindowTextLengthW(h);
-    if (len == INT_MAX) return;
-    WCHAR *s = calloc((size_t)len + 1, sizeof *s);
-    if (!s) return;
-    int n = GetWindowTextW(h, s, len+1);
-    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, n, NULL, 0, NULL, NULL);
-    char *utf8 = malloc((size_t)size+1);
-    if (utf8 && (!len || (n == len && size && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-            s, n, utf8, size, NULL, NULL))))
-        if (!command_event(v, 2, 0, utf8, size)) {
-            // A rejected query must not leave a stale result set under a
-            // different visible filter. Restore the last accepted query.
-            v->commands.syncing = TRUE;
-            command_label(h, 6);
-            SendMessageW(h, EM_SETSEL, -1, -1);
-            v->commands.syncing = FALSE;
+    if ((len || !GetLastError()) && len <= 256) {
+        SetLastError(0);
+        int n = GetWindowTextW(h, draft, 258);
+        if (n == len && (n || !GetLastError())) {
+            int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, draft, n,
+                                           utf8, sizeof utf8, NULL, NULL);
+            if ((!n || size) && command_event(v, 2, 0, utf8, size)) {
+                c->stale_query = FALSE;
+                return;
+            }
         }
-    free(utf8);
-    free(s);
+    }
+    c->syncing = TRUE;
+    c->stale_query = !command_label(h, 6);
+    SendMessageW(h, EM_SETSEL, -1, -1);
+    c->syncing = FALSE;
 }
 
 static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -935,6 +1000,15 @@ static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     int i = GetDlgCtrlID(h)-COMMAND_BASE;
     WNDPROC original = c->proc[i];
     if (!v->building && !c->syncing) {
+        if (i == Dismiss) {
+            if (msg == WM_LBUTTONDOWN || (msg == WM_KEYDOWN && wp == VK_SPACE && !(lp & (1L << 30))))
+                c->dismiss_target = c->toast;
+            if (msg == WM_LBUTTONUP || (msg == WM_KEYUP && wp == VK_SPACE)) {
+                LRESULT result = CallWindowProcW(original, h, msg, wp, lp);
+                c->dismiss_target = 0;
+                return result;
+            }
+        }
         if (i == Query && msg == WM_IME_STARTCOMPOSITION) c->composing = TRUE;
         if (i == Query && msg == WM_IME_ENDCOMPOSITION) {
             LRESULT result = CallWindowProcW(original, h, msg, wp, lp);
@@ -981,12 +1055,12 @@ static BOOL command_create(View *v) {
     Commands *c = &v->commands;
     static const struct { LPCWSTR type, caption; DWORD style; } controls[] = {
         {L"BUTTON", L"", WS_TABSTOP},
-        {L"STATIC", L"", SS_NOPREFIX | SS_CENTERIMAGE},
+        {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX | SS_CENTERIMAGE},
         {L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL},
-        {L"STATIC", L"", SS_NOPREFIX},
+        {L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL},
         {L"LISTBOX", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT},
         {L"BUTTON", L"Close", WS_TABSTOP},
-        {L"STATIC", L"", SS_NOPREFIX},
+        {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX},
         {L"BUTTON", L"Dismiss", WS_TABSTOP},
     };
     for (int i = 0; i < CommandCount; ++i) {
@@ -1018,7 +1092,8 @@ static void command_notify(View *v, HWND h, int event) {
             c->opener = from ? from->s.id : 0;
             command_event(v, 1, c->opener, NULL, 0);
         } else if (h == c->widget[Close]) command_event(v, 4, 0, NULL, 0);
-        else if (h == c->widget[Dismiss]) command_event(v, 7, 0, NULL, 0);
+        else if (h == c->widget[Dismiss] && (!c->dismiss_target || c->dismiss_target == c->toast))
+            command_event(v, 7, 0, NULL, 0);
     }
 }
 
@@ -1032,15 +1107,16 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)v);
     }
     if (!v) return DefWindowProcW(h, msg, wp, lp);
-    if (!v->building && command_key(v, msg, wp, lp, FALSE)) return 0;
+    if (!v->building) {
+        command_press(v, msg);
+        if (command_key(v, msg, wp, lp, FALSE)) return 0;
+    }
     switch (msg) {
     case WM_CREATE: return command_create(v) && rebuild(v) ? 0 : -1;
     case WM_TIMER:
         if (wp == COMMAND_TIMER && v->commands.toast) {
-            ULONGLONG now = GetTickCount64();
-            ULONGLONG elapsed = now-v->commands.tick;
-            v->commands.tick = now;
-            command_event(v, 6, (unsigned)min(elapsed, UINT_MAX), NULL, 0);
+            command_advance(&v->commands);
+            command_notice(v);
             return 0;
         }
         break;

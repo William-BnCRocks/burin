@@ -696,9 +696,26 @@ static GtkWidget *control(GtkWidget *widget, guint id) {
     return found;
 }
 
+// The whole stack ages together, including notices behind the visible one.
+static void advance_notices(BurinGtkView *v) {
+    gint64 now = g_get_monotonic_time() / 1000;
+    guint elapsed = MIN(now - v->last_tick, G_MAXUINT32);
+    v->last_tick = now;
+    if (burin_ui_command_get(GTK_CMD_SEQUENCE, 0))
+        burin_ui_command_event(GTK_CMD_TICK, elapsed, NULL, 0);
+}
+
 static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text) {
     gsize len = text ? strlen(text) : 0;
     if (v->syncing || len > G_MAXUINT32) return FALSE;
+    if (kind == GTK_CMD_CHOOSE || kind == GTK_CMD_KEY || kind == GTK_CMD_CLEAR) {
+        guint clicked = v->sequence;
+        advance_notices(v);
+        if (clicked != burin_ui_command_get(GTK_CMD_SEQUENCE, 0)) {
+            refresh_toast(v);
+            if (kind == GTK_CMD_CLEAR) return TRUE;
+        }
+    }
     int result = burin_ui_command_event(kind, arg, text, (uint32_t)len);
     if (!result) return FALSE;
     if (result == 2 && !v->rejected) {
@@ -753,13 +770,9 @@ static void select_row(GtkListBox *box, GtkListBoxRow *row, BurinGtkView *v) {
 
 static gboolean tick(gpointer data) {
     BurinGtkView *v = data;
-    gint64 now = g_get_monotonic_time();
-    guint elapsed = MIN((now - v->last_tick) / 1000, G_MAXUINT32);
     v->timer = 0;
-    v->last_tick += (gint64)elapsed * 1000;
-    if (!burin_ui_command_get(GTK_CMD_SEQUENCE, 0) ||
-        !command(v, GTK_CMD_TICK, elapsed, NULL))
-        refresh_toast(v);
+    advance_notices(v);
+    refresh_toast(v);
     return G_SOURCE_REMOVE;
 }
 
@@ -769,7 +782,6 @@ static void refresh_toast(BurinGtkView *v) {
         if (v->timer) g_source_remove(v->timer);
         v->timer = 0;
         v->sequence = sequence;
-        v->last_tick = g_get_monotonic_time();
         gtk_widget_hide(v->toast);
         if (sequence) {
             AtkObject *accessible = gtk_widget_get_accessible(v->notice);
@@ -997,6 +1009,7 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *)) {
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     BurinGtkView *view = g_new0(BurinGtkView, 1);
+    view->last_tick = g_get_monotonic_time() / 1000;
     g_object_set_data_full(G_OBJECT(root), "burin-view", view, g_free);
     view->effect = effect;
     view->message = burin_gtk_label(NULL, 0);

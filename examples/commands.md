@@ -26,6 +26,12 @@ The palette accepts 128 commands. An empty query lists them all in declaration o
 
 ## Custom canvas and GPU surfaces
 
-Keep a `ui.command_draw.Controller.init(surface_id)` beside each mounted `ui.input.Input`. Give its action surface a distinct ID. Draw it after the content with a logical launcher rectangle. Send desktop events through `desktop`, touch releases through `tap`, and committed text through `edit`. Only forward an event to content if the controller returns null. Use `tick` with elapsed milliseconds while `remainingMs` is nonzero. Redraw after handled input. While the palette or popover is open, expose its action surface to accessibility instead of the obscured content.
+Keep a `ui.command_draw.Controller.init(surface_id)` beside each mounted `ui.input.Input`. Give its action surface a distinct ID. Draw it after the content with a logical launcher rectangle.
+
+Before each input or accessibility action, call `controller.advanceTo(&input, now_ms)` with monotonic milliseconds, even when no notice is visible. This sends elapsed time through event 6 before a command can push or dismiss a notice. Use the same call on timer wakeups while `remainingMs` is nonzero. Avoid double counting by skipping separate `tick` calls. Pass the published action ID to `invoke` after validating the surface generation.
+
+Route events represented by `DesktopEvent` through `controller.desktop`. Its shortcut enum lacks Ctrl+K, Enter and Escape. For those raw keydowns call `controller.key(&input, code, mods, editable)` exactly once per press, ignoring repeats and composition. Use `'k'` with `platform.MOD_CTRL`, `13` for Enter and `27` for Escape. Pass the actual modifiers and whether a base text control owns focus. Do not dispatch the same press through both paths.
+
+Send completed touch taps through `tap` and mobile text commits through `edit`. Forward input to content only if the input handler returns null. Redraw if either time advancement or input returns a non-null effect. While the palette or popover is open, expose its action surface to accessibility instead of the obscured content.
 
 The canvas [controller test](../src/component_command_draw.zig) demonstrates drawing and activation. Widget hosts and the browser provide their own platform controls around the same Zig interaction state.
