@@ -167,7 +167,14 @@ const Frame = struct {
         try self.b.rectId(r[0], r[1], r[2], r[3], rgba(s.background), rgba(s.border), dp(s.border_width), dp(s.radius), id);
     }
 
-    fn preferred(self: *Frame, raw: ui.Node) f32 {
+    const StyledNode = struct {
+        node: ui.Node,
+        style: ui.Style,
+        layout: ?ui.Layout,
+    };
+
+    // Intrinsic measurement and drawing must use the same resolved wrappers.
+    fn unwrap(self: *const Frame, raw: ui.Node) ?StyledNode {
         var node = raw;
         var style: ui.Style = .{};
         var arrangement: ?ui.Layout = null;
@@ -176,8 +183,16 @@ const Frame = struct {
             style = node.styled.style.overlay(style);
             node = node.styled.child.*;
         }
-        if (node == .hidden) return 0;
+        if (node == .hidden) return null;
         style = if (node == .link) ui.linkOverrides(self.app, node.link, style) else ui.nodeStyle(node).overlay(style);
+        return .{ .node = node, .style = style, .layout = arrangement };
+    }
+
+    fn preferred(self: *Frame, raw: ui.Node) f32 {
+        const resolved = self.unwrap(raw) orelse return 0;
+        const node = resolved.node;
+        const arrangement = resolved.layout;
+        const style = resolved.style;
         const role = ui.nodeRole(node);
         const r = ui.resolve(self.app, role, style);
         const pad = 2 * dp(r.padding);
@@ -285,16 +300,10 @@ const Frame = struct {
     }
 
     fn render(self: *Frame, raw: ui.Node, x: f32, y: f32, w: f32) !f32 {
-        var node = raw;
-        var arrangement: ?ui.Layout = null;
-        var overrides: ui.Style = .{};
-        while (node == .styled) {
-            if (arrangement == null) arrangement = node.styled.layout;
-            overrides = node.styled.style.overlay(overrides);
-            node = node.styled.child.*;
-        }
-        if (node == .hidden) return 0;
-        overrides = if (node == .link) ui.linkOverrides(self.app, node.link, overrides) else ui.nodeStyle(node).overlay(overrides);
+        const resolved = self.unwrap(raw) orelse return 0;
+        const node = resolved.node;
+        const arrangement = resolved.layout;
+        const overrides = resolved.style;
         const role = ui.nodeRole(node);
         switch (node) {
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
@@ -676,4 +685,38 @@ test "content tracks measure nested fixed widths and collapse the inner row inde
     try draw(app, &.{}, try viewport.ViewportMetrics.desktop(640, 800, 1), &b, &actions);
     try std.testing.expect(actions.findById(2).?.rect[1] > actions.findById(1).?.rect[1]);
     try std.testing.expectEqual(actions.findById(1).?.rect[1], actions.findById(4).?.rect[1]);
+}
+
+test "active links measure and draw like explicit weights in navigation and content" {
+    const alloc = std.testing.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    const vp = try viewport.ViewportMetrics.desktop(900, 600, 1);
+    const rules = [_]ui.Rule{.{ .role = .link, .style = .{ .weight = 400 } }};
+    for ([_]u16{ 700, 400 }) |weight| {
+        var nav = [_]ui.Link{.{ .id = 1, .path = "/", .label = "Inventory", .active = true }};
+        var children = [_]ui.Node{.{ .link = .{ .id = 2, .path = "/", .label = "Warehouse", .active = true } }};
+        const pages = [_]ui.Page{.{ .title = "Home", .path = "/", .children = &children }};
+        var app: ui.App = .{ .name = "Store", .pages = &pages, .navigation = &nav, .styles = if (weight == 400) &rules else &.{} };
+        var actions = a11y.ActionSurface.init(1);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try draw(app, &.{}, vp, &b, &actions);
+        const nav_rect = actions.findById(1).?.rect;
+        const content_rect = actions.findById(2).?.rect;
+        const actual = try alloc.dupe(@import("instance.zig").Instance, b.slice());
+        defer alloc.free(actual);
+
+        app.styles = &.{};
+        nav[0].active = false;
+        nav[0].style.weight = weight;
+        children[0].link.active = false;
+        children[0].link.style.weight = weight;
+        b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try draw(app, &.{}, vp, &b, &actions);
+        try std.testing.expectEqual(nav_rect, actions.findById(1).?.rect);
+        try std.testing.expectEqual(content_rect, actions.findById(2).?.rect);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(actual), std.mem.sliceAsBytes(b.slice()));
+    }
 }
