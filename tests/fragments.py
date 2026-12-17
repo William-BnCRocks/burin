@@ -55,6 +55,8 @@ class Handler(BaseHTTPRequestHandler):
         path = escape(self.path)
         # Use the real Zig-rendered page. Only the extra test routes are synthetic.
         probe = f"""<h2>{path}</h2>
+              <div id="nested" data-burin-region>{path}</div>
+              <a href="/inner" data-burin-fragment="nested">Inner</a>
               <a href="/slow" data-burin-fragment="thread">Slow</a>
               <a href="/plain" data-burin-fragment="thread">Plain</a>
               <a href="/native">Native</a>
@@ -130,6 +132,17 @@ def check(browser, origin, enabled):
 
 def history_and_focus(browser, origin):
     page = browser.new_page()
+    # Update a descendant before its ancestor. Restore both from one document.
+    page.goto(origin)
+    page.get_by_role("link", name="Inner").click()
+    expect(page.locator("#thread #nested")).to_have_text("/inner")
+    page.get_by_text("Next").click()
+    expect(page.locator("#thread #nested")).to_have_text("/next")
+    page.go_back()
+    expect(page.locator("h2")).to_have_text("/inner")
+    expect(page.locator("#thread #nested")).to_have_text("/inner")
+    page.go_forward()
+    expect(page.locator("#thread #nested")).to_have_text("/next")
     page.goto(origin + "/#latest")
     page.locator("#outside").fill("draft")
     page.get_by_text("Next").click()

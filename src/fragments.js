@@ -61,6 +61,14 @@
                 }
                 swaps.push([old, fresh]);
             }
+            // A parent replacement already contains the new descendants.
+            // Moving an inner node first would remove it from the parsed parent.
+            // A change in nesting requires a whole-document navigation.
+            const roots = swaps.filter(([old, fresh]) => !swaps.some(([parent, nextParent]) => {
+                if (parent === old) return false;
+                if (parent.contains(old) !== nextParent.contains(fresh)) throw Error();
+                return parent.contains(old);
+            }));
             // POST endpoints are not necessarily safe to visit via GET.
             // Only a redirect supplies a destination for browser history.
             if (!back && (!post || response.redirected) && next.href !== location.href) {
@@ -71,7 +79,7 @@
             const moveFocus = focus === document.body || swaps.some(([old]) => old.contains(focus)) ||
                 (!back && focus === initialFocus);
             changed.add(id);
-            for (const [old, fresh] of swaps) {
+            for (const [old, fresh] of roots) {
                 if (old.isConnected) old.replaceWith(fresh);
             }
             displayed = location.pathname + location.search;
