@@ -559,7 +559,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (burinClampFrame(fw, fh, canvas.width, canvas.height, resources.displayMetrics.density)) {
                 canvas.drawPaint(pixelPaint)
             } else {
-                // A replay may intentionally render a different viewport.
+                // A replay can resize the framebuffer independently of the surface.
                 canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
             }
             posted = true
