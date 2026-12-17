@@ -72,10 +72,8 @@ button[data-burin-commands] {
   font: inherit;
   padding: .35em .75em;
 }
-body > [data-burin-commands="launcher"] {
-  position: fixed;
-  inset: .5rem .5rem auto auto;
-  max-width: calc(100% - 1rem);
+.burin > [data-burin-commands="launcher"] {
+  align-self: flex-end;
 }
 dialog[data-burin-commands], [data-burin-commands="toast"] {
   color: CanvasText;

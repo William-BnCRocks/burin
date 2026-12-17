@@ -143,6 +143,19 @@ int main(int argc, char **argv) {
     g_assert_false(gtk_widget_get_sensitive(GTK_WIDGET(disabled)));
     g_signal_emit_by_name(list, "row-activated", disabled);
     g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 1);
+    GtkListBoxRow *first_row = gtk_list_box_get_row_at_index(list, 0);
+    GtkListBoxRow *second_row = gtk_list_box_get_row_at_index(list, 1);
+    gtk_widget_grab_focus(GTK_WIDGET(first_row));
+    g_assert_true(gtk_window_get_focus(window) == GTK_WIDGET(first_row));
+    key(window, GDK_KEY_Down, 0);
+    g_assert_true(gtk_list_box_get_selected_row(list) == second_row);
+    g_assert_true(gtk_window_get_focus(window) == GTK_WIDGET(second_row));
+    g_assert_true(gtk_widget_activate(gtk_window_get_focus(window)));
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 2);
+    key(window, GDK_KEY_Escape, 0);
+    gtk_widget_grab_focus(inbox);
+    key(window, GDK_KEY_k, GDK_CONTROL_MASK);
+    g_assert_true(gtk_window_get_focus(window) == entry);
     // Escape during preedit must stay inside the native editor.
     g_signal_emit_by_name(entry, "preedit-changed", "composing");
     key(window, GDK_KEY_Escape, 0);

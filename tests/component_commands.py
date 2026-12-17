@@ -204,13 +204,13 @@ def unique_command_ids(page):
     }""")
 
 
-def high_ids(browser):
+def fixture_page(browser, name, width):
     subprocess.run([
-        "zig", "build", "navigation", "-Dcomponent-app=tests/components_high_ids.zig",
-        "-Dout-dir=high-ids", "-Dbase-path=./", "-Dsluice=false", "-j2",
+        "zig", "build", "navigation", f"-Dcomponent-app=tests/components_{name}.zig",
+        f"-Dout-dir={name}", "-Dbase-path=./", "-Dsluice=false", "-j2",
     ], check=True)
-    root = Path("zig-out/high-ids")
-    page = browser.new_page(viewport={"width": 400, "height": 700})
+    root = Path("zig-out") / name
+    page = browser.new_page(viewport={"width": width, "height": 700})
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -224,6 +224,26 @@ def high_ids(browser):
 
     page.route("**/*", serve)
     page.goto("http://localhost/")
+    return page, errors
+
+
+def headerless(browser):
+    page, errors = fixture_page(browser, "headerless", 240)
+    launcher = page.locator('[data-burin-commands="launcher"]')
+    expect(launcher).to_be_visible()
+    note = page.locator('input[name="note"]')
+    assert note.evaluate("""el => {
+        const r = el.getBoundingClientRect();
+        return document.elementFromPoint(r.right - 8, r.y + r.height / 2) === el;
+    }""")
+    launcher.click()
+    expect(page.get_by_role("combobox")).to_be_focused()
+    assert not errors, errors
+    page.close()
+
+
+def high_ids(browser):
+    page, errors = fixture_page(browser, "high_ids", 400)
     page.evaluate("window.sameHighIdDocument = true")
     launcher = page.get_by_role("button", name="Commands", exact=True)
     expect(launcher).to_be_visible()
@@ -336,6 +356,7 @@ if __name__ == "__main__":
         args = ["--use-gl=angle", "--use-angle=swiftshader"] if os.getenv("GITHUB_ACTIONS") == "true" else []
         browser = driver.chromium.launch(executable_path=os.getenv("CHROME"), args=args)
         commands(browser)
+        headerless(browser)
         high_ids(browser)
         mismatched_commands(browser)
         browser.close()

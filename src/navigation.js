@@ -90,8 +90,9 @@
             return node.id;
         }
         const control = id => id && document.querySelector(`[data-burin-id="${id}"]`);
-        const header = document.querySelector(".burin > header");
-        const launcher = element("button", "launcher", header || document.body);
+        const header = scope.querySelector(":scope > header");
+        const launcher = element("button", "launcher", header || scope);
+        if (!header) scope.prepend(launcher);
         launcher.setAttribute("aria-haspopup", "dialog");
         const dialog = element("dialog", "overlay", document.body);
         const title = element("h2", "title", dialog);

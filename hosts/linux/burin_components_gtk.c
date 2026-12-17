@@ -933,7 +933,11 @@ static void refresh_commands(BurinGtkView *v) {
     GtkListBoxRow *selected = gtk_list_box_get_row_at_index(list, burin_ui_command_get(GTK_CMD_SELECTED, 0));
     gtk_list_box_select_row(list, selected);
     if (!previous) gtk_popover_popup(GTK_POPOVER(v->popup));
-    if (previous != v->mode) {
+    GtkWidget *focused = v->window ? gtk_window_get_focus(GTK_WINDOW(v->window)) : NULL;
+    if (previous == v->mode && selected && gtk_widget_is_sensitive(GTK_WIDGET(selected)) &&
+        GTK_IS_LIST_BOX_ROW(focused) && gtk_widget_get_parent(focused) == v->list) {
+        gtk_widget_grab_focus(GTK_WIDGET(selected));
+    } else if (previous != v->mode) {
         if (v->mode == 1) gtk_widget_grab_focus(v->query);
         else if (selected) gtk_widget_grab_focus(GTK_WIDGET(selected));
         else gtk_widget_grab_focus(v->body);
