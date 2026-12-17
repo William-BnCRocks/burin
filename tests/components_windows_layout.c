@@ -116,6 +116,8 @@ static int dpi;
 // with -DBURIN_TEST_OOM. Keep fault injection out of the production host.
 #ifdef BURIN_TEST_OOM
 #include <stdlib.h>
+static int fail_add;
+#define SendMessageW(h,m,w,l) (fail_add && (m) == LB_ADDSTRING ? LB_ERRSPACE : SendMessageW(h,m,w,l))
 static int fail_sizes, failed_sizes, reported, fail_timer, fail_restore, fail_read;
 static ULONGLONG clock_ms;
 #define GetWindowTextW(h,s,n) (fail_read ? 0 : GetWindowTextW(h,s,n))
@@ -132,6 +134,7 @@ static void *test_calloc(size_t n, size_t size) {
 #define calloc test_calloc
 #define MessageBoxW(owner, text, title, flags) ((void)(owner), (void)(text), ++reported)
 #include "../hosts/windows/burin_components.c"
+#undef SendMessageW
 #undef GetWindowTextW
 #undef GetTickCount64
 #undef SetTimer
@@ -157,7 +160,7 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
     switch (kind) {
     case 0: return commands_enabled;
     case 1: return mode;
-    case 2: return mode == 1 ? 3 : 1;
+    case 2: return mode == 1 && strcmp(query, "more") ? 3 : 1;
     case 3: return selected;
     case 4: return index != 1;
     case 5: return notice;
@@ -315,6 +318,16 @@ static void test_commands(HWND parent) {
     assert(!selected);
     SendMessageW(launcher, BM_CLICK, 0, 0);
     assert(mode == 1 && GetFocus() == input);
+#ifdef BURIN_TEST_OOM
+    fail_add = 1;
+    SetWindowTextW(input, L"more");
+    fail_add = 0;
+    assert(!strcmp(query, "more") && selected == 0 && !SendMessageW(list, LB_GETCOUNT, 0, 0));
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    assert(mode == 1 && !changed);
+    SetWindowTextW(input, L"");
+    assert(SendMessageW(list, LB_GETCURSEL, 0, 0) == 0);
+#endif
     SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
     assert(mode == 2 && GetFocus() == list && !shown(input));
     HWND body = FindWindowExW(view, NULL, L"EDIT", NULL);
@@ -325,6 +338,16 @@ static void test_commands(HWND parent) {
     assert(shown(body));
     RECT short_body = bounds(view, body);
     SendMessageW(list, WM_KEYDOWN, VK_ESCAPE, 0);
+    description = "";
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    HWND close_button = FindWindowExW(view, NULL, L"BUTTON", L"Close");
+    assert(mode == 2 && !shown(body) && close_button);
+    SendMessageW(list, WM_KEYDOWN, VK_TAB, 0);
+    assert(GetFocus() == close_button);
+    SendMessageW(close_button, WM_KEYDOWN, VK_TAB, 0);
+    assert(GetFocus() == list);
+    SendMessageW(list, WM_KEYDOWN, VK_ESCAPE, 0);
     description = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20";
     SetFocus(editor);
     SendMessageW(launcher, BM_CLICK, 0, 0);
@@ -332,10 +355,27 @@ static void test_commands(HWND parent) {
     RECT long_body = bounds(view, body);
     assert(long_body.bottom-long_body.top == (DP(400)-DP(32))/3);
     assert(short_body.bottom-short_body.top < long_body.bottom-long_body.top);
-    SendMessageW(body, EM_LINESCROLL, 0, 5);
+    BYTE shift[256] = {0};
+    shift[VK_SHIFT] = 0x80;
+    SetKeyboardState(shift);
+    SendMessageW(list, WM_KEYDOWN, VK_TAB, 0);
+    SetKeyboardState(keys);
+    assert(GetFocus() == body);
+    SendMessageW(GetFocus(), WM_KEYDOWN, VK_NEXT, 1);
     assert(SendMessageW(body, EM_GETFIRSTVISIBLELINE, 0, 0) > 0 && mode == 2);
-    SendMessageW(list, WM_KEYDOWN, VK_RETURN, 0);
+    SendMessageW(body, WM_KEYDOWN, VK_TAB, 0);
+    assert(GetFocus() == list);
+    LPARAM enter = MAKELPARAM(1, 0x1c), repeat = enter | (1L << 30);
+    SendMessageW(list, WM_KEYDOWN, VK_RETURN, enter);
     assert(!mode && changed == 1 && GetFocus() == editor && notice);
+    int length = GetWindowTextLengthW(editor);
+    SendMessageW(editor, WM_KEYDOWN, VK_RETURN, repeat);
+    SendMessageW(editor, WM_CHAR, VK_RETURN, repeat);
+    assert(GetWindowTextLengthW(editor) == length && changed == 1);
+    SendMessageW(editor, WM_KEYUP, VK_RETURN, repeat | (1UL << 31));
+    SendMessageW(editor, WM_KEYDOWN, VK_RETURN, enter);
+    SendMessageW(editor, WM_CHAR, VK_RETURN, enter);
+    assert(GetWindowTextLengthW(editor) > length);
     HWND toast = FindWindowExW(view, NULL, L"STATIC", L"Done");
     assert(toast && shown(toast));
     SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Dismiss"), BM_CLICK, 0, 0);

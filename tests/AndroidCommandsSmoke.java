@@ -43,7 +43,7 @@ public final class AndroidCommandsSmoke extends Activity {
 
     private static TextView find(View view, String label) {
         if (label == null && view instanceof EditText) return (EditText)view;
-        if (label != null && view instanceof TextView &&
+        if (label != null && view instanceof TextView && !(view instanceof EditText) &&
                 ((TextView)view).getText().toString().startsWith(label)) return (TextView)view;
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup)view;
@@ -89,6 +89,11 @@ public final class AndroidCommandsSmoke extends Activity {
         key(overlay, KeyEvent.KEYCODE_DPAD_DOWN, 0);
         if (!((RadioButton)find(overlay, "Show details")).isChecked())
             throw new AssertionError("keyboard selection");
+        query.setText("Unavailable");
+        key(overlay, KeyEvent.KEYCODE_DPAD_DOWN, 0);
+        RadioButton only = (RadioButton)find(overlay, "Unavailable");
+        if (only.isEnabled() || only.isChecked() || !query.hasFocus())
+            throw new AssertionError("disabled-only search");
         query.setText("世界");
         if (find(overlay, "Show details") != null) throw new AssertionError("UTF-8 filter");
         query.setText("archive");
@@ -104,14 +109,56 @@ public final class AndroidCommandsSmoke extends Activity {
         TextView launcher = find(root, "Commands");
         launcher.setFocusableInTouchMode(true);
         launcher.requestFocus();
-        key(root, KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON);
-        root.post(this::details);
+        key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+        key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+        launcher.performClick();
+        if (panel("popup") == null || panel("notice") == null)
+            throw new AssertionError("missing predecessor session");
+        replaceRoot(true);
+    }
+
+    private void replaceRoot(boolean overlap) {
+        BurinComponents old = root;
+        ViewGroup parent = (ViewGroup)old.getParent();
+        if (!overlap) parent.removeView(old);
+        root = new BurinComponents(this, (kind, path, body) -> { throw new AssertionError(path); });
+        parent.addView(root);
+        root.post(() -> {
+            if (panel("popup") != null || panel("notice") != null || remaining() != 0)
+                throw new AssertionError("inherited command session");
+            if (!"my draft".contentEquals(find(root, null).getText()))
+                throw new AssertionError("lost draft");
+            TextView launcher = find(root, "Commands");
+            launcher.setFocusableInTouchMode(true);
+            launcher.requestFocus();
+            if (overlap) {
+                Object previous = field(old, "commands");
+                if (field(previous, "popup") != null || field(previous, "notice") != null)
+                    throw new AssertionError("predecessor still showing commands");
+                key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+                parent.removeView(old);
+                if (remaining() == 0) throw new AssertionError("late detach cleared successor");
+                replaceRoot(false);
+            } else {
+                key(root, KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON);
+                root.post(this::details);
+            }
+        });
     }
 
     private void details() {
         View overlay = panel("popup");
         if (find(overlay, "Saved locally.") == null) throw new AssertionError("popover");
-        find(overlay, "Send notice").performClick();
+        // The example has one enabled popover action. Exercise the Android
+        // selection pass with that sole row disabled, then restore the fixture.
+        RadioButton action = (RadioButton)find(overlay, "Send notice");
+        action.setEnabled(false);
+        key(overlay, KeyEvent.KEYCODE_DPAD_DOWN, 0);
+        Object commands = field(root, "commands");
+        if (action.isChecked() || !((View)field(commands, "close")).hasFocus())
+            throw new AssertionError("disabled popover selection or focus");
+        action.setEnabled(true);
+        action.performClick();
         root.postDelayed(this::replaceNotice, 150);
     }
 

@@ -52,7 +52,7 @@ pub fn validate(app: ui.App) !void {
         switch (c.action) {
             .activate => |id| {
                 for (0..app.pages.len) |page| {
-                    if (ui.State.canActivate(app, page, id)) break;
+                    if (ui.State.activationVisibility(app, page, id) != null) break;
                 } else return error.UnknownControl;
             },
             .toast => |t| if (t.ttl_ms == 0 or t.title.len == 0 or !valid(t.title, 36) or !valid(t.detail, 48)) return error.InvalidNotification,
@@ -76,6 +76,8 @@ pub const State = struct {
     query_len: usize = 0,
     ids: [fuzzy.MAX_COMMANDS]u32 = undefined,
     count: u32 = 0,
+    visibility: [fuzzy.MAX_COMMANDS]?bool = @splat(null),
+    announcement: ?overlays.Announcement = null,
     notices: overlays.Notifications = .{},
     message: [86]u8 = undefined,
     message_len: usize = 0,
@@ -106,6 +108,10 @@ pub const State = struct {
             8 => if (notices.len > 0) self.notices.remaining_ms[0] else 0,
             9 => self.opener,
             10 => self.activation,
+            11 => if (self.announcement) |a| a.id else 0,
+            12 => @intFromBool(self.announcement != null and self.announcement.?.urgent),
+            13 => @intCast(app.commands.len),
+            14 => if (index < app.commands.len and app.commands[index].action == .activate) app.commands[index].action.activate else 0,
             else => 0,
         };
     }
@@ -118,11 +124,17 @@ pub const State = struct {
             4 => self.message[0..self.message_len],
             5 => if (self.popupSpec(app)) |c| c.action.popover.body else "",
             6 => self.query[0..self.query_len],
+            7 => if (self.announcement) |*a| a.text[0..a.len] else "",
             else => "",
         };
     }
     fn enabled(self: *const State, app: ui.App, c: Command) bool {
-        return c.enabled and (c.action != .activate or ui.State.canActivate(app, self.page, c.action.activate));
+        if (!c.enabled or c.action != .activate) return c.enabled;
+        const visible = ui.State.activationVisibility(app, self.page, c.action.activate) orelse return false;
+        for (app.commands, 0..) |cmd, i| {
+            if (cmd.id == c.id) return self.visibility[i] orelse visible;
+        }
+        return false;
     }
     fn selectNext(self: *State, app: ui.App, first: u32, reverse: bool) void {
         const n = self.get(app, 2, 0);
@@ -188,7 +200,7 @@ pub const State = struct {
             },
             .toast => |t| {
                 if (self.notices.items().len == @import("toast.zig").MAX_TOASTS) _ = self.notices.dismiss(self.notices.items()[self.notices.items().len - 1].id);
-                _ = self.notices.push(t.severity, t.title, t.detail, t.ttl_ms) catch return 0;
+                self.announcement = self.notices.push(t.severity, t.title, t.detail, t.ttl_ms) catch return 0;
                 self.syncToast();
                 self.close(state);
             },
@@ -197,6 +209,7 @@ pub const State = struct {
     }
     pub fn event(self: *State, app: ui.App, state: *ui.State, kind: u32, arg: u32, data: Text) u32 {
         if (app.commands.len == 0) return 0;
+        if (self.page != state.page) self.visibility = @splat(null);
         self.page = state.page;
         self.activation = 0;
         switch (kind) {
@@ -250,6 +263,18 @@ pub const State = struct {
             8 => {
                 if (self.get(app, 4, arg) == 0) return 0;
                 self.selected = arg;
+            },
+            // Hosts can report native focus before a shortcut, including no control.
+            9 => {
+                if (self.mode != 0) return 0;
+                state.focus = arg;
+            },
+            // Runtime disclosure state belongs to the host. Never override page membership.
+            10, 11 => {
+                if (app.commands.len > fuzzy.MAX_COMMANDS) return 0;
+                for (app.commands, 0..) |cmd, i| {
+                    if (cmd.action == .activate and cmd.action.activate == arg) self.visibility[i] = kind == 11;
+                }
             },
             else => return 0,
         }
@@ -307,4 +332,56 @@ test "empty search exposes every command even with identical titles" {
     items[0].binding = null;
     items[0].action = .{ .activate = 99 };
     try std.testing.expectError(error.UnknownControl, ui.validate(app));
+}
+
+test "expiry and dismissal reveal older notices without publishing them again" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }}, .commands = &.{
+        .{ .id = 1, .title = "Long", .binding = .{ .key = 'l' }, .action = .{ .toast = .{ .title = "Long", .ttl_ms = 500 } } },
+        .{ .id = 2, .title = "Short", .binding = .{ .key = 's' }, .action = .{ .toast = .{ .title = "Short", .detail = "Alert", .severity = .alert, .ttl_ms = 50 } } },
+    } };
+    var state: ui.State = .{};
+    var c: State = .{};
+    try t.expectEqual(1, c.event(app, &state, 5, 512 | 'l', ""));
+    const first = c.get(app, 5, 0);
+    try t.expectEqual(1, c.event(app, &state, 6, 100, ""));
+    var last = first;
+    for ([_]u32{ 6, 7 }) |kind| {
+        try t.expectEqual(1, c.event(app, &state, 5, 512 | 's', ""));
+        try t.expect(c.get(app, 11, 0) != last);
+        last = c.get(app, 11, 0);
+        try t.expectEqual(1, c.event(app, &state, kind, 50, ""));
+        try t.expectEqual(first, c.get(app, 5, 0));
+        try t.expectEqualStrings("Long", c.text(app, 4, 0));
+        try t.expectEqual(last, c.get(app, 11, 0));
+        try t.expectEqual(1, c.get(app, 12, 0));
+        try t.expectEqualStrings("Short: Alert", c.text(app, 7, 0));
+    }
+}
+
+test "native focus and disclosure visibility override stale state" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .link = .{ .id = 3, .label = "Home", .path = "/" } },
+        .{ .disclosure = .{ .summary = "More", .children = &.{.{ .link = .{ .id = 2, .label = "Hidden", .path = "/" } }} } },
+    } }}, .commands = &.{
+        .{ .id = 1, .title = "Hidden", .binding = .{ .key = 'j' }, .action = .{ .activate = 2 } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{ .focus = 2 };
+    var c: State = .{};
+    try t.expect(!ui.State.canActivate(app, 0, 2));
+    try t.expectEqual(0, c.event(app, &state, 5, 512 | 'j', ""));
+    try t.expectEqual(1, c.event(app, &state, 9, 3, ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 512 | 'k', ""));
+    try t.expectEqual(0, c.get(app, 4, 0));
+    try t.expectEqual(0, c.event(app, &state, 3, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 27, ""));
+    try t.expectEqual(3, state.focus);
+    try t.expectEqual(1, c.get(app, 13, 0));
+    try t.expectEqual(2, c.get(app, 14, 0));
+    try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+    try t.expectEqual(2, c.event(app, &state, 5, 512 | 'j', ""));
+    try t.expectEqual(1, c.event(app, &state, 10, 2, ""));
+    try t.expectEqual(0, c.event(app, &state, 5, 512 | 'j', ""));
 }

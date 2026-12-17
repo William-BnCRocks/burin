@@ -31,6 +31,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -68,8 +69,7 @@ public final class BurinComponents extends ScrollView {
     private final HashSet<EditText> rejected = new HashSet<>();
     // The native ABI owns one UI-thread model. Never let a superseded Activity
     // or a removed control write into its successor, even during a rebuild.
-    private static Object activeOwner;
-    private final Object owner = new Object();
+    private static WeakReference<BurinComponents> activeOwner = new WeakReference<>(null);
     private boolean rendering;
 
     private int viewportWidth, viewportHeight;
@@ -252,18 +252,25 @@ public final class BurinComponents extends ScrollView {
 
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        activeOwner = owner;
+        BurinComponents previous = activeOwner.get();
+        if (previous != null && previous != this) previous.retire();
+        activeOwner = new WeakReference<>(this);
         if (commands != null) post(commands::refresh);
     }
 
     @Override protected void onDetachedFromWindow() {
-        if (activeOwner == owner) activeOwner = null;
-        if (commands != null) commands.detach();
+        retire();
         super.onDetachedFromWindow();
     }
 
+    private void retire() {
+        if (activeOwner.get() != this) return;
+        activeOwner.clear();
+        if (commands != null) commands.detach();
+    }
+
     private boolean live(View view) {
-        return !rendering && activeOwner == owner && view.isAttachedToWindow();
+        return !rendering && activeOwner.get() == this && view.isAttachedToWindow();
     }
 
     // Each mounted child owns its render inputs. A changed ancestor (including
@@ -345,7 +352,7 @@ public final class BurinComponents extends ScrollView {
     private final class Commands {
         private static final int OPEN = 1, QUERY = 2, CHOOSE = 3, DISMISS = 4,
                 KEY = 5, TICK = 6, DISMISS_NOTICE = 7;
-        private Button launcher;
+        private Button launcher, close;
         private View previousFocus;
         private PopupWindow popup, notice;
         private LinearLayout results;
@@ -471,6 +478,7 @@ public final class BurinComponents extends ScrollView {
                 popup.dismiss();
                 popup = null;
             }
+            close = null;
             results = null;
             search = null;
         }
@@ -480,6 +488,11 @@ public final class BurinComponents extends ScrollView {
             mode = 0;
             previousFocus = null;
             clearNotice();
+            // Retire only transient state. Dismissing one notice can reveal another.
+            if (commandGet(1, 0) != 0) commandEvent(DISMISS, 0, null);
+            while (commandGet(5, 0) != 0) {
+                if (commandEvent(DISMISS_NOTICE, 0, null) == 0) break;
+            }
         }
 
         void refresh() {
@@ -543,7 +556,7 @@ public final class BurinComponents extends ScrollView {
             ScrollView scroll = new ScrollView(getContext());
             scroll.addView(results, MATCH_PARENT, WRAP_CONTENT);
             box.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1));
-            Button close = new Button(getContext());
+            close = new Button(getContext());
             close.setText(android.R.string.cancel);
             close.setOnClickListener(v -> { if (live(v)) send(DISMISS, 0, null); });
             box.addView(close, MATCH_PARENT, WRAP_CONTENT);
@@ -602,13 +615,19 @@ public final class BurinComponents extends ScrollView {
         private void updateSelection() {
             int selected = commandGet(3, 0);
             int offset = mode == 2 ? 1 : 0;
+            boolean hasEnabled = false;
             for (int i = offset; i < results.getChildCount(); i++) {
                 RadioButton item = (RadioButton)results.getChildAt(i);
-                item.setChecked(i - offset == selected);
+                hasEnabled |= item.isEnabled();
+                item.setChecked(item.isEnabled() && i - offset == selected);
                 if (item.isChecked()) item.post(() -> {
                     if (live(item) && item.isChecked()) item.requestRectangleOnScreen(
                             new android.graphics.Rect(0, 0, item.getWidth(), item.getHeight()), true);
                 });
+            }
+            if (mode == 2 && !hasEnabled) {
+                close.setFocusableInTouchMode(true);
+                close.requestFocus();
             }
         }
 

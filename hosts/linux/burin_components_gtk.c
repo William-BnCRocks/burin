@@ -11,7 +11,7 @@ typedef struct {
     guint rejected;
     GtkWidget *root, *window, *launcher, *popup, *opener;
     GtkWidget *title, *query, *body, *results, *list, *toast, *notice;
-    guint mode, sequence, timer;
+    guint mode, sequence, timer, key_snooper;
     gint64 last_tick;
     gboolean syncing;
     guint8 pressed[256];
@@ -696,14 +696,37 @@ static GtkWidget *control(GtkWidget *widget, guint id) {
     return found;
 }
 
+#ifdef BURIN_GTK_TEST_CLOCK
+extern gint64 burin_gtk_test_now_ms(void);
+#define command_now_ms burin_gtk_test_now_ms
+#else
+static gint64 command_now_ms(void) { return g_get_monotonic_time() / 1000; }
+#endif
+
+static gboolean anchor_visible(BurinGtkView *v, GtkWidget *anchor) {
+    gint x, y;
+    return anchor && gtk_widget_get_mapped(anchor) &&
+        gtk_widget_translate_coordinates(anchor, v->scroll, 0, 0, &x, &y) &&
+        x < gtk_widget_get_allocated_width(v->scroll) &&
+        y < gtk_widget_get_allocated_height(v->scroll) &&
+        x + gtk_widget_get_allocated_width(anchor) > 0 &&
+        y + gtk_widget_get_allocated_height(anchor) > 0;
+}
+
 // The whole stack ages together, including notices behind the visible one.
 static void advance_notices(BurinGtkView *v) {
-    gint64 now = g_get_monotonic_time() / 1000;
+    gint64 now = command_now_ms();
     guint elapsed = MIN(now - v->last_tick, G_MAXUINT32);
     v->last_tick = now;
     if (burin_ui_command_get(GTK_CMD_SEQUENCE, 0))
         burin_ui_command_event(GTK_CMD_TICK, elapsed, NULL, 0);
 }
+
+#ifdef BURIN_GTK_TEST_CLOCK
+gboolean burin_gtk_test_anchor_visible(GtkWidget *root, GtkWidget *anchor) {
+    return anchor_visible(g_object_get_data(G_OBJECT(root), "burin-view"), anchor);
+}
+#endif
 
 static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text) {
     gsize len = text ? strlen(text) : 0;
@@ -812,7 +835,9 @@ static void refresh_commands(BurinGtkView *v) {
             guint id = burin_ui_command_get(GTK_CMD_RESTORE, 0);
             gtk_widget_hide(v->popup);
             GtkWidget *focus = control(v->scroll, id);
-            if (!focus) focus = v->opener;
+            // Native Tab navigation can be newer than the Zig focus snapshot.
+            if (v->opener && gtk_widget_is_ancestor(v->opener, v->root))
+                focus = v->opener;
             gtk_widget_grab_focus(focus ? focus : v->launcher);
             if (v->opener)
                 g_object_remove_weak_pointer(G_OBJECT(v->opener), (gpointer *)&v->opener);
@@ -827,7 +852,7 @@ static void refresh_commands(BurinGtkView *v) {
             g_object_add_weak_pointer(G_OBJECT(v->opener), (gpointer *)&v->opener);
     }
     GtkWidget *anchor = control(v->scroll, burin_ui_command_get(GTK_CMD_ANCHOR, 0));
-    gtk_popover_set_relative_to(GTK_POPOVER(v->popup), anchor ? anchor : v->launcher);
+    gtk_popover_set_relative_to(GTK_POPOVER(v->popup), anchor_visible(v, anchor) ? anchor : v->launcher);
     gtk_label_set_text(GTK_LABEL(v->title), burin_ui_command_text(GTK_CMD_TITLE, 0));
     const char *title = gtk_label_get_text(GTK_LABEL(v->title));
     atk_object_set_name(gtk_widget_get_accessible(v->popup), title);
@@ -885,7 +910,7 @@ static void refresh_commands(BurinGtkView *v) {
     v->syncing = FALSE;
 }
 
-static gboolean key_event(GtkWindow *window, GdkEventKey *event, BurinGtkView *v) {
+static gboolean dispatch_key(GtkWindow *window, GdkEventKey *event, BurinGtkView *v) {
     guint code = event->hardware_keycode;
     if (code >= G_N_ELEMENTS(v->pressed)) code = 0;
     if (event->type == GDK_KEY_RELEASE) {
@@ -896,7 +921,13 @@ static gboolean key_event(GtkWindow *window, GdkEventKey *event, BurinGtkView *v
     if (!focus && !v->mode) return FALSE;
     if (focus && focus != v->popup && !gtk_widget_is_ancestor(focus, v->root) &&
         !gtk_widget_is_ancestor(focus, v->popup)) return FALSE;
-    if (focus && g_object_get_data(G_OBJECT(focus), "burin-composing")) return FALSE;
+    if (focus && g_object_get_data(G_OBJECT(focus), "burin-composing")) {
+        if (event->keyval == GDK_KEY_Escape) {
+            if (GTK_IS_ENTRY(focus)) gtk_entry_reset_im_context(GTK_ENTRY(focus));
+            return TRUE;
+        }
+        return FALSE;
+    }
     guint key = gdk_keyval_to_lower(event->keyval);
     guint state = event->state;
     guint mods = (state & GDK_SHIFT_MASK ? 256 : 0) |
@@ -919,8 +950,27 @@ static gboolean key_event(GtkWindow *window, GdkEventKey *event, BurinGtkView *v
     }
     if (code && v->pressed[code]) return TRUE;
     gboolean handled = command(v, GTK_CMD_KEY, key | mods, NULL);
-    if (code && handled) v->pressed[code] = TRUE;
+    if (code && handled && !v->syncing && v->window) v->pressed[code] = TRUE;
     return handled;
+}
+
+static gboolean key_event(GtkWidget *widget, GdkEventKey *event, BurinGtkView *v) {
+    (void)widget;
+    if (!v->window || v->syncing) return FALSE;
+    // An effect may destroy the root during nested clicked dispatch.
+    GtkWidget *root = g_object_ref(v->root);
+    gboolean handled = dispatch_key(GTK_WINDOW(v->window), event, v);
+    g_object_unref(root);
+    return handled;
+}
+
+static gint modal_key(GtkWidget *widget, GdkEventKey *event, gpointer data) {
+    BurinGtkView *v = data;
+    if (!v->window) return FALSE;
+    GtkWidget *top = widget ? gtk_widget_get_toplevel(widget) : NULL;
+    if (top != v->window && widget != v->popup &&
+        (!widget || !gtk_widget_is_ancestor(widget, v->popup))) return FALSE;
+    return key_event(widget, event, v);
 }
 
 static gboolean clear_keys(GtkWidget *window, GdkEventFocus *event, BurinGtkView *v) {
@@ -945,6 +995,9 @@ static void hierarchy(GtkWidget *root, GtkWidget *old, BurinGtkView *v) {
 static void cleanup(GtkWidget *root, BurinGtkView *v) {
     (void)root;
     v->syncing = TRUE;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    if (v->key_snooper) gtk_key_snooper_remove(v->key_snooper);
+    G_GNUC_END_IGNORE_DEPRECATIONS
     if (v->window) g_signal_handlers_disconnect_by_data(v->window, v);
     v->window = NULL;
     if (v->timer) g_source_remove(v->timer);
@@ -999,6 +1052,9 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
     g_signal_connect(root, "destroy", G_CALLBACK(cleanup), v);
     g_signal_connect(v->launcher, "clicked", G_CALLBACK(command_click), v);
     g_signal_connect(close, "clicked", G_CALLBACK(command_click), v);
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    v->key_snooper = gtk_key_snooper_install(modal_key, v);
+    G_GNUC_END_IGNORE_DEPRECATIONS
     g_signal_connect(v->popup, "closed", G_CALLBACK(closed), v);
     g_signal_connect(v->query, "changed", G_CALLBACK(query_changed), v);
     g_signal_connect(v->query, "preedit-changed", G_CALLBACK(preedit), NULL);
@@ -1009,7 +1065,7 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *)) {
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     BurinGtkView *view = g_new0(BurinGtkView, 1);
-    view->last_tick = g_get_monotonic_time() / 1000;
+    view->last_tick = command_now_ms();
     g_object_set_data_full(G_OBJECT(root), "burin-view", view, g_free);
     view->effect = effect;
     view->message = burin_gtk_label(NULL, 0);

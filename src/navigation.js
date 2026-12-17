@@ -12,8 +12,15 @@
     const portable = script?.getAttribute("src")?.startsWith("./");
     const root = portable ? new URL("../", script.src) : new URL("/", location.href);
     if (root.origin !== location.origin || !location.pathname.startsWith(root.pathname)) return;
-    const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL("_burin/views.wasm", root)));
+    // Bind persistent controls and the initial view to the exact command module.
+    // Fetch integrity works on HTTP too. Invalid metadata can be ignored by Fetch.
+    const integrity = main.closest(".burin")?.getAttribute("data-burin-wasm");
+    if (integrity != null && (!/^sha256-[A-Za-z0-9+/]{43}=$/.test(integrity) ||
+        !("integrity" in Request.prototype))) return;
+    const response = fetch(new URL("_burin/views.wasm", root), integrity ? { integrity } : {});
+    const { instance } = await WebAssembly.instantiateStreaming(response);
     const app = instance.exports;
+    if (app.burin_ui_command_get && !integrity) return;
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const encoder = new TextEncoder();
     const bytes = (ptr, len) => new Uint8Array(app.memory.buffer, ptr, len);
@@ -93,23 +100,32 @@
         };
         input.setAttribute("aria-controls", list.id);
         const toast = element("div", "toast", document.body);
-        const status = element("span", "message", toast, "status");
-        const alert = element("span", "urgent", toast, "alert");
+        const message = element("span", "message", toast);
+        const status = element("span", "announcement", document.body, "status");
+        const alert = element("span", "urgent", document.body, "alert");
+        for (const region of [status, alert]) {
+            region.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
+        }
         const dismiss = element("button", "dismiss", toast);
         dismiss.textContent = "×";
         dismiss.setAttribute("aria-label", "Dismiss notification");
 
         let mode = 0, opener, composing = false;
-        let sequence, timer, started;
+        let sequence, timer, started, announced = 0;
         function refreshToast() {
+            const push = get(11, 0);
+            if (push !== announced) {
+                announced = push;
+                status.textContent = alert.textContent = "";
+                if (push) (get(12, 0) ? alert : status).textContent = text(7);
+            }
             const next = get(5, 0);
             if (sequence === next) return;
             clearTimeout(timer);
             sequence = next;
-            status.textContent = alert.textContent = "";
+            message.textContent = next ? text(4) : "";
             dismiss.hidden = !next;
             if (!next) return;
-            (get(6, 0) ? alert : status).textContent = text(4);
             started = performance.now();
             function schedule() {
                 timer = setTimeout(() => {
@@ -135,7 +151,6 @@
         function refresh() {
             const label = text(0);
             if (launcher.textContent !== label) launcher.textContent = label;
-            refreshToast();
             const previous = mode;
             mode = get(1, 0);
             launcher.setAttribute("aria-expanded", String(!!mode));
@@ -143,11 +158,14 @@
                 if (previous) {
                     composing = false;
                     dialog.close();
-                    const target = control(get(9, 0)) || opener;
+                    const target = opener?.isConnected ? opener : control(get(9, 0));
                     (target?.isConnected && target !== document.body ? target : launcher).focus();
                 }
+                // Live regions outside the modal are available again after close.
+                refreshToast();
                 return;
             }
+            refreshToast();
             if (!previous) opener = document.activeElement;
             // A toast tick must leave an in-progress composition untouched.
             if (composing && previous === mode) return;
@@ -203,6 +221,24 @@
             }
         }
 
+        function reachable(node) {
+            return node && node.getClientRects().length && !node.closest("[inert], details:not([open])") &&
+                !node.matches(":disabled") && getComputedStyle(node).visibility === "visible";
+        }
+        function syncTargets() {
+            const count = get(13, 0);
+            for (let i = 0; i < count; i++) {
+                const id = get(14, i);
+                if (id) send(reachable(control(id)) ? 11 : 10, id, 0, 0);
+            }
+        }
+        document.addEventListener("toggle", event => {
+            if (mode && event.target instanceof HTMLDetailsElement) {
+                syncTargets();
+                refresh();
+            }
+        }, true);
+
         function dispatch(kind, arg = 0, ptr = 0, size = 0) {
             if (sequence && (kind === 3 || kind === 5 || kind === 7)) {
                 advanceNotices();
@@ -212,11 +248,13 @@
                 }
                 refreshToast();
             }
+            if (kind === 1 || kind === 3 || kind === 5) syncTargets();
+            if (!mode && kind === 5) send(9, Number(document.activeElement?.dataset.burinId) || 0, 0, 0);
             const result = send(kind, arg, ptr, size);
             if (!result) return false;
             const action = result === 2 && control(get(10, 0));
             refresh();
-            if (action && action.getClientRects().length && !action.closest("[inert]") && !action.disabled) {
+            if (reachable(action)) {
                 if (action instanceof HTMLSelectElement && action.options.length) {
                     action.selectedIndex = (action.selectedIndex + 1) % action.options.length;
                     action.dispatchEvent(new Event("change", { bubbles: true }));

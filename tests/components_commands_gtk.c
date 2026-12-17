@@ -5,6 +5,21 @@
 
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *));
 
+#ifdef BURIN_GTK_TEST_CLOCK
+gboolean burin_gtk_test_anchor_visible(GtkWidget *, GtkWidget *);
+static gint64 fake_ms = 1000000;
+static gint64 offset_ms;
+static gboolean real_time;
+gint64 burin_gtk_test_now_ms(void) {
+    return real_time ? g_get_monotonic_time() / 1000 + offset_ms : fake_ms;
+}
+#endif
+
+static void destroy_after_click(GtkButton *button, GtkWidget *root) {
+    (void)button;
+    gtk_widget_destroy(root);
+}
+
 static GtkWidget *find(GtkWidget *root, GType type, const char *name) {
     if (g_type_is_a(G_OBJECT_TYPE(root), type)) {
         const char *s = GTK_IS_BUTTON(root) ? gtk_button_get_label(GTK_BUTTON(root)) :
@@ -20,10 +35,23 @@ static GtkWidget *find(GtkWidget *root, GType type, const char *name) {
 }
 
 static void key(GtkWindow *window, guint keyval, guint modifiers) {
-    GdkEventKey e = { .type = GDK_KEY_PRESS, .keyval = keyval, .state = modifiers };
-    gboolean handled = FALSE;
-    g_signal_emit_by_name(window, "key-press-event", &e, &handled);
-    g_assert_true(handled);
+    GdkEvent *event = gdk_event_new(GDK_KEY_PRESS);
+    GtkWidget *grab = gtk_grab_get_current();
+    GtkWidget *target = grab ? grab : GTK_WIDGET(window);
+    event->key.window = g_object_ref(gtk_widget_get_window(target));
+    event->key.send_event = TRUE;
+    event->key.time = GDK_CURRENT_TIME;
+    event->key.keyval = keyval;
+    event->key.hardware_keycode = 38;
+    event->key.state = modifiers;
+    GdkSeat *seat = gdk_display_get_default_seat(gdk_display_get_default());
+    gdk_event_set_device(event, gdk_seat_get_keyboard(seat));
+    gtk_main_do_event(event);
+    event->key.type = GDK_KEY_RELEASE;
+    g_object_unref(event->key.window);
+    event->key.window = g_object_ref(gtk_widget_get_window(GTK_WIDGET(window)));
+    gtk_main_do_event(event);
+    gdk_event_free(event);
 }
 
 static void settle(void) {
@@ -43,6 +71,16 @@ int main(int argc, char **argv) {
     g_assert_nonnull(launcher);
     g_assert_nonnull(inbox);
     g_assert_nonnull(find(root, GTK_TYPE_TEXT_VIEW, NULL));
+#ifdef BURIN_GTK_TEST_CLOCK
+    g_assert_true(burin_gtk_test_anchor_visible(root, inbox));
+    GtkAllocation original, offscreen;
+    gtk_widget_get_allocation(inbox, &original);
+    offscreen = original;
+    offscreen.y += 10000;
+    gtk_widget_size_allocate(inbox, &offscreen);
+    g_assert_false(burin_gtk_test_anchor_visible(root, inbox));
+    gtk_widget_size_allocate(inbox, &original);
+#endif
     gtk_widget_grab_focus(inbox);
     key(window, GDK_KEY_k, GDK_CONTROL_MASK);
     GtkWidget *entry = gtk_window_get_focus(window);
@@ -55,8 +93,20 @@ int main(int argc, char **argv) {
     g_assert_false(gtk_widget_get_sensitive(GTK_WIDGET(disabled)));
     g_signal_emit_by_name(list, "row-activated", disabled);
     g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 1);
+    // Escape during preedit must stay inside the native editor.
+    g_signal_emit_by_name(entry, "preedit-changed", "composing");
+    key(window, GDK_KEY_Escape, 0);
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 1);
+    g_assert_true(gtk_widget_get_visible(popup));
+    g_signal_emit_by_name(entry, "preedit-changed", "");
     key(window, GDK_KEY_Escape, 0);
     g_assert_true(gtk_window_get_focus(window) == inbox);
+    // Native focus can move without activating a Zig control.
+    GtkWidget *editor = find(root, GTK_TYPE_BUTTON, "Archive");
+    gtk_widget_grab_focus(editor);
+    key(window, GDK_KEY_k, GDK_CONTROL_MASK);
+    key(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(window) == editor);
     gtk_button_clicked(GTK_BUTTON(launcher));
     gtk_entry_set_text(GTK_ENTRY(entry), "details");
     g_assert_cmpuint(burin_ui_command_get(2, 0), ==, 1);
@@ -78,11 +128,19 @@ int main(int argc, char **argv) {
     g_assert_true(gtk_widget_get_visible(toast));
     guint first = burin_ui_command_get(5, 0);
     guint lifetime = burin_ui_command_get(8, 0);
+#ifdef BURIN_GTK_TEST_CLOCK
+    fake_ms += 150;
+#else
     g_usleep(150000);
+#endif
     key(window, GDK_KEY_n, GDK_CONTROL_MASK);
     g_assert_cmpuint(burin_ui_command_get(5, 0), !=, first);
     g_assert_cmpuint(burin_ui_command_get(8, 0), ==, lifetime);
+#ifdef BURIN_GTK_TEST_CLOCK
+    fake_ms += 150;
+#else
     g_usleep(150000);
+#endif
     gtk_button_clicked(GTK_BUTTON(find(toast, GTK_TYPE_BUTTON, NULL)));
     g_assert_cmpuint(burin_ui_command_get(5, 0), ==, first);
     g_assert_cmpuint(burin_ui_command_get(8, 0), <=, lifetime - 300);
@@ -91,6 +149,10 @@ int main(int argc, char **argv) {
     g_assert_true(burin_ui_command_event(7, 0, NULL, 0));
     gtk_button_clicked(GTK_BUTTON(find(toast, GTK_TYPE_BUTTON, NULL)));
     g_assert_cmpuint(burin_ui_command_get(5, 0), ==, first);
+#ifdef BURIN_GTK_TEST_CLOCK
+    offset_ms = fake_ms - g_get_monotonic_time() / 1000;
+    real_time = TRUE;
+#endif
     gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
     while (gtk_widget_get_visible(toast) && g_get_monotonic_time() < deadline) {
         settle();
@@ -105,6 +167,15 @@ int main(int argc, char **argv) {
     g_assert_null(find(root, GTK_TYPE_TEXT_VIEW, NULL));
     g_assert_nonnull(find(root, GTK_TYPE_LABEL, "Archive"));
     g_assert_false(gtk_widget_get_visible(popup));
+    // Retain the root through nested button effects and skip post-destroy writes.
+    gtk_button_clicked(GTK_BUTTON(find(root, GTK_TYPE_BUTTON, "Inbox")));
+    GtkWidget *archive = find(root, GTK_TYPE_BUTTON, "Archive");
+    g_assert_nonnull(archive);
+    g_signal_connect(archive, "clicked", G_CALLBACK(destroy_after_click), root);
+    gtk_widget_grab_focus(find(root, GTK_TYPE_BUTTON, "Inbox"));
+    g_object_add_weak_pointer(G_OBJECT(root), (gpointer *)&root);
+    key(window, GDK_KEY_j, GDK_CONTROL_MASK);
+    g_assert_null(root);
     gtk_widget_destroy(GTK_WIDGET(window));
     settle();
     g_print("GTK commands.zig search, popover, focus, toast and navigation passed\n");

@@ -75,7 +75,7 @@ jobs:
       - name: Exercise shared commands with the GTK host
         run: |
           zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix commands-out
-          cc -Iinclude -Wall -Wextra -Werror tests/components_commands_gtk.c hosts/linux/burin_components_gtk.c \
+          cc -Iinclude -Wall -Wextra -Werror -DBURIN_GTK_TEST_CLOCK tests/components_commands_gtk.c hosts/linux/burin_components_gtk.c \
             commands-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/command-test"
           G_DEBUG=fatal-warnings xvfb-run -a dbus-run-session -- "$RUNNER_TEMP/command-test"
       - name: Build static mail and test local Wasm navigation and HTML fallback
@@ -260,6 +260,12 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
             zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-command-test"
           "$RUNNER_TEMP/apple-command-test"
+          # Keep the shared example and exercise a popover with no available actions.
+          sed 's/items = &\.{12}/items = \&.{13}/' examples/commands.zig > examples/commands-disabled.zig
+          zig build components -Dcomponent-app=examples/commands-disabled.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -DBURIN_DISABLED_COMMANDS -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
+            zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-disabled-test"
+          "$RUNNER_TEMP/apple-disabled-test"
       - name: Compile the offscreen Metal parity harness
         run: xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal_parity.m -o "$RUNNER_TEMP/metal-parity"
       - name: Run test suite

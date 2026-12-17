@@ -527,13 +527,17 @@ pub fn validate(app: App) !void {
     try interactions.validate(app);
 }
 
-const Control = struct { node: Node, form: ?Form = null };
+const Control = struct { node: Node, form: ?Form = null, hidden: bool = false };
 fn find(nodes: []const Node, id: u32, form: ?Form) ?Control {
     for (nodes) |n| switch (n) {
         .styled => |s| if (find(s.child[0..1], id, form)) |hit| return hit,
         .card, .column, .row, .list, .list_row => |children| if (find(children, id, form)) |hit| return hit,
         .fragment => |f| if (find(f.children, id, form)) |hit| return hit,
-        .disclosure => |d| if (find(d.children, id, form)) |hit| return hit,
+        .disclosure => |d| if (find(d.children, id, form)) |hit| {
+            var child = hit;
+            child.hidden = child.hidden or !d.open;
+            return child;
+        },
         .form => |f| if (find(f.children, id, f)) |hit| return hit,
         .link => |l| if (l.id == id) return .{ .node = n },
         .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
@@ -597,12 +601,16 @@ pub const State = struct {
     }
     /// Commands can only invoke controls on the active page or persistent shell.
     pub fn canActivate(app: App, page: usize, id: u32) bool {
-        if (id == 0 or page >= app.pages.len) return false;
+        return activationVisibility(app, page, id) orelse false;
+    }
+    /// Null means the control is not an activation target on this page.
+    pub fn activationVisibility(app: App, page: usize, id: u32) ?bool {
+        if (id == 0 or page >= app.pages.len) return null;
         for (app.navigation) |l| if (l.id == id) return true;
-        const hit = find(app.pages[page].children, id, null) orelse find(app.panel, id, null) orelse return false;
+        const hit = find(app.pages[page].children, id, null) orelse find(app.panel, id, null) orelse return null;
         return switch (hit.node) {
-            .link, .checkbox, .select, .submit => true,
-            else => false,
+            .link, .checkbox, .select, .submit => !hit.hidden,
+            else => null,
         };
     }
     fn visible(self: *const State, app: App, id: u32) ?Control {
@@ -1144,6 +1152,7 @@ test "512 unique actions and 64 edited fields coexist without aliasing" {
 }
 test {
     _ = command_draw;
+    _ = interactions;
     _ = commands;
     _ = overlays;
 }

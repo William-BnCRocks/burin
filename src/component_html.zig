@@ -8,6 +8,7 @@ const Text = []const u8;
 pub const DocumentOptions = struct {
     navigation: bool = false,
     fragments: bool = false,
+    wasm_sha256: ?[32]u8 = null,
 };
 
 pub fn document(app: ui.App, state: *const ui.State, out: *Writer) !void {
@@ -26,7 +27,12 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         .stylesheet = "/_burin/components.css",
     };
     try doc.begin(out);
-    try out.writeAll("<div class=\"burin\">");
+    try out.writeAll("<div class=\"burin\"");
+    if (options.wasm_sha256) |digest| {
+        var encoded: [44]u8 = undefined;
+        try out.print(" data-burin-wasm=\"sha256-{s}\"", .{std.base64.standard.Encoder.encode(&encoded, &digest)});
+    }
+    try out.writeAll(">");
     if (app.show_name or app.navigation.len != 0) {
         try out.writeAll("<header>");
         if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "b", app.name);

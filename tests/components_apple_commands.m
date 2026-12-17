@@ -48,6 +48,22 @@ int main(void) {
         [launcher performClick:nil];
         [host layoutSubtreeIfNeeded];
         NSView *surface = [host valueForKey:@"commands"];
+#ifdef BURIN_DISABLED_COMMANDS
+        // Build this fixture with Show details pointing only at Unavailable.
+        [Button(surface, @"Show details") performClick:nil];
+        NSButton *unavailable = Button(surface, @"Unavailable");
+        NSButton *close = Button(surface, @"Close");
+        if (burin_ui_command_get(1, 0) != 2 || !unavailable || unavailable.enabled ||
+            unavailable.accessibilitySelected || unavailable.bezelColor ||
+            !close || window.firstResponder != close) return 30;
+        [window sendEvent:Key(window, 125, [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey])];
+        [window sendEvent:Key(window, 126, [NSString stringWithFormat:@"%C", (unichar)NSUpArrowFunctionKey])];
+        if (unavailable.accessibilitySelected || unavailable.bezelColor ||
+            window.firstResponder != close || burin_ui_command_get(5, 0)) return 31;
+        [window sendEvent:Key(window, 53, @"\033")];
+        if (burin_ui_command_get(1, 0) || window.firstResponder != launcher) return 32;
+        return 0;
+#endif
         NSButton *disabled = Button(surface, @"Unavailable");
         if (!disabled || disabled.enabled || burin_ui_command_get(2, 0) != 4) return 2;
         // Exercise AppKit's normal dispatch with a command button as responder.
@@ -63,8 +79,14 @@ int main(void) {
         if (burin_ui_command_get(3, 0) != 1) return 21;
         [window sendEvent:up];
         if (burin_ui_command_get(3, 0) != 0) return 22;
+        NSEvent *unbound = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:window.windowNumber context:nil
+            characters:@"q" charactersIgnoringModifiers:@"q" isARepeat:NO keyCode:12];
+        if ([host performKeyEquivalent:unbound] || burin_ui_command_get(1, 0) != 1 ||
+            burin_ui_command_get(3, 0) != 0 || burin_ui_command_get(5, 0)) return 33;
         // Embedders may deliver keyDown: directly to the first responder.
-        [window.firstResponder keyDown:down];
+        if (![window makeFirstResponder:archive] || window.firstResponder != archive) return 29;
+        [archive keyDown:down];
         if (burin_ui_command_get(3, 0) != 1) return 23;
         [window sendEvent:enter];
         if (burin_ui_command_get(1, 0) != 2 || Archive()) return 24;

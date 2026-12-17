@@ -44,6 +44,7 @@ typedef struct {
     unsigned mode, toast, opener, dismiss_target;
     ULONGLONG tick;
     BOOL syncing, composing, stale_query;
+    BYTE handled[512];
 } Commands;
 
 typedef struct {
@@ -920,6 +921,10 @@ static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text
     Commands *c = &v->commands;
     if (c->mode == 1 && c->stale_query && (kind == 3 || (kind == 5 && (arg & 255) == VK_RETURN)))
         return TRUE;
+    if (c->mode && kind == 5 && (arg & 255) == VK_RETURN) {
+        LRESULT row = SendMessageW(c->widget[Results], LB_GETCURSEL, 0, 0);
+        if (row == LB_ERR || row != burin_ui_command_get(3, 0)) return TRUE;
+    }
     if (kind == 3 || kind == 5 || kind == 7) {
         unsigned before = c->toast;
         command_advance(c);
@@ -936,10 +941,23 @@ static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text
     return TRUE;
 }
 
+// Translated characters retain the scan code even when modifiers change
+// the character. Synthetic messages may only supply the key value.
+static unsigned command_scan(WPARAM key, LPARAM flags) {
+    unsigned scan = HIWORD(flags) & 0x1ff;
+    return scan ? scan : (key & 255);
+}
+
 static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor) {
     Commands *c = &v->commands;
-    if (!c->widget[Launcher] || c->syncing || c->composing || (flags & (1L << 30)) ||
-        (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN)) return FALSE;
+    if (!c->widget[Launcher] || c->syncing) return FALSE;
+    BYTE *held = &c->handled[command_scan(key, flags)];
+    if (msg == WM_CHAR || msg == WM_SYSCHAR) return *held;
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) *held = FALSE;
+    if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) return FALSE;
+    if (flags & (1L << 30)) return *held;
+    *held = FALSE; // A release may have gone to another window.
+    if (c->composing) return FALSE;
     unsigned code;
     if (key >= 'A' && key <= 'Z') code = (unsigned)key + ('a'-'A');
     else if ((key >= '0' && key <= '9') || key == VK_RETURN || key == VK_ESCAPE ||
@@ -954,7 +972,11 @@ static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor
         Item *focus = current_item(v, GetFocus());
         c->opener = focus ? focus->s.id : 0;
     }
-    return command_event(v, 5, code, NULL, 0);
+    // A handled event can destroy the view before it returns.
+    *held = TRUE;
+    if (command_event(v, 5, code, NULL, 0)) return TRUE;
+    *held = FALSE;
+    return FALSE;
 }
 
 static BOOL command_press(View *v, UINT msg) {
@@ -1024,17 +1046,20 @@ static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                           wp == VK_UP || wp == VK_DOWN))
                 return DLGC_WANTMESSAGE | CallWindowProcW(original, h, msg, wp, lp);
             if (msg == WM_KEYDOWN && wp == VK_TAB) {
-                int order[] = { Query, Results, Close };
-                int k = i == Query ? 0 : i == Results ? 1 : 2;
+                int order[] = { c->mode == 1 ? Query : Body, Results, Close };
+                int k = i == order[0] ? 0 : i == Results ? 1 : 2;
                 do k = (k + (GetKeyState(VK_SHIFT) < 0 ? 2 : 1)) % 3;
-                while (k == 0 && c->mode != 1);
+                while (k == 0 && !(GetWindowLongW(c->widget[order[0]], GWL_STYLE) & WS_VISIBLE));
                 SetFocus(c->widget[order[k]]);
                 return 0;
             }
             if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB)) return 0;
         }
         if (!c->composing && msg == WM_KEYDOWN && wp == VK_RETURN && (i == Close || i == Dismiss || i == Launcher)) {
-            if (!(lp & (1L << 30))) SendMessageW(h, BM_CLICK, 0, 0);
+            if (!(lp & (1L << 30))) {
+                c->handled[command_scan(wp, lp)] = TRUE;
+                SendMessageW(h, BM_CLICK, 0, 0);
+            }
             return 0;
         }
         if (command_key(v, msg, wp, lp, i == Query)) return 0;
@@ -1060,7 +1085,7 @@ static BOOL command_create(View *v) {
         {L"BUTTON", L"", WS_TABSTOP},
         {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX | SS_CENTERIMAGE},
         {L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL},
-        {L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL},
+        {L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL},
         {L"LISTBOX", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT},
         {L"BUTTON", L"Close", WS_TABSTOP},
         {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX},

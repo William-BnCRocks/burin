@@ -113,6 +113,11 @@ pub const Controller = struct {
             34, 39 => return try self.invoke(in, next_page) orelse ui.Effect.none,
             else => {},
         };
+        if (code == 13 and mods == 0) {
+            if (self.actions.findById(dismiss)) |close| {
+                if (close.focused) return self.invoke(in, dismiss);
+            }
+        }
         if (self.browsing_results and code == 13 and
             (self.commands.get(in.app, 3, 0) < self.first or
                 self.commands.get(in.app, 3, 0) >= self.first + self.page_size)) return .none;
@@ -133,7 +138,7 @@ pub const Controller = struct {
             else => return .none,
         }
         const old = self.commands.text(in.app, 6, 0);
-        var buf: [ui.max_value_bytes]u8 = undefined;
+        var buf: @TypeOf(self.commands.query) = undefined;
         var n = old.len;
         if (n > buf.len) return error.TextTooLong;
         @memcpy(buf[0..n], old);
@@ -806,4 +811,67 @@ test "touch pages every palette and popover result including disabled pages" {
     _ = try c.tap(&in, p[0], p[1]);
     try t.expectEqual(0, c.mode(in.app));
     try t.expect(c.remainingMs(in.app) > 0);
+}
+
+test "Enter invokes focused Close for empty and disabled popovers and enabled results" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 220, 1);
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var commands = [_]ui.Command{
+        .{ .id = 1, .title = "Details", .action = .{ .popover = .{ .title = "Details", .items = &.{} } } },
+        .{ .id = 2, .title = "Save", .enabled = false, .action = .{ .toast = .{ .title = "Saved" } } },
+    };
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }},
+        .commands = &commands,
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    for (0..3) |variant| {
+        if (variant > 0) commands[0].action.popover.items = &.{2};
+        commands[1].enabled = variant == 2;
+        _ = try c.event(&in, 1, 0, "");
+        _ = try c.event(&in, 3, 0, "");
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, .{ 0, 0, 100, 44 });
+        try t.expectEqual(variant != 2, c.actions.findById(dismiss).?.focused);
+        _ = try c.key(&in, 13, 0, false);
+        try t.expectEqual(0, c.mode(in.app));
+        try t.expectEqual(variant == 2, c.remainingMs(in.app) > 0);
+    }
+}
+
+test "canvas edits reject oversize queries and preserve valid Unicode edits" {
+    const t = std.testing;
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }},
+        .commands = &.{.{ .id = 1, .title = "Entry", .action = .{ .toast = .{ .title = "Done" } } }},
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    _ = try c.event(&in, 1, 0, "");
+    const oversized: [257]u8 = @splat('x');
+    try t.expectError(error.TextTooLong, c.edit(&in, &oversized));
+    try t.expectEqualStrings("", c.commands.text(in.app, 6, 0));
+    try t.expectEqual(1, c.commands.get(in.app, 2, 0));
+    var boundary: [256]u8 = @splat('a');
+    boundary[254] = 0xc3;
+    boundary[255] = 0xa9;
+    _ = try c.edit(&in, &boundary);
+    try t.expectEqualStrings(&boundary, c.commands.text(in.app, 6, 0));
+    try t.expectError(error.TextTooLong, c.edit(&in, "z"));
+    try t.expectEqualStrings(&boundary, c.commands.text(in.app, 6, 0));
+    _ = try c.edit(&in, null);
+    try t.expectEqualStrings(boundary[0..254], c.commands.text(in.app, 6, 0));
+    _ = try c.edit(&in, "z");
+    try t.expectEqual(255, c.commands.text(in.app, 6, 0).len);
+    try t.expectError(error.InvalidUtf8, c.edit(&in, "\xff"));
+    try t.expectEqual(255, c.commands.text(in.app, 6, 0).len);
 }

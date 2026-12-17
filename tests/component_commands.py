@@ -114,6 +114,13 @@ def commands(browser):
         expect(query).to_be_focused()
         query.press("Escape")
         expect(launcher).to_be_focused()
+        page.evaluate("""() => {
+            window.pushes = [];
+            new MutationObserver(records => {
+                for (const record of records)
+                    for (const node of record.addedNodes) pushes.push(node.textContent);
+            }).observe(document.querySelector('[data-burin-commands="announcement"]'), {childList: true});
+        }""")
         page.keyboard.press("Control+n")
         expect(toast).to_contain_text("Saved")
         page.clock.fast_forward(2000)
@@ -123,6 +130,26 @@ def commands(browser):
         expect(toast).to_be_visible()
         page.clock.fast_forward(600)
         expect(toast).to_be_hidden()
+        assert page.evaluate("pushes") == ["Saved", "Saved"]
+
+        archive = page.locator('[data-burin-id="2"]')
+        archive.focus()
+        page.keyboard.press("Control+k")
+        query.press("Escape")
+        expect(archive).to_be_focused()
+        archive.evaluate("""link => {
+            const details = document.createElement("details");
+            link.before(details);
+            details.append(link);
+        }""")
+        launcher.click()
+        expect(items.first).to_have_attribute("aria-disabled", "true")
+        query.press("Escape")
+        archive.evaluate("link => link.parentElement.open = true")
+        launcher.click()
+        expect(items.first).to_have_attribute("aria-selected", "true")
+        query.press("Escape")
+        archive.evaluate("link => link.parentElement.replaceWith(link)")
         # Reuse the existing action ID to exercise the host's select adapter.
         page.evaluate("""() => {
             const select = document.createElement("select");
@@ -156,8 +183,41 @@ def commands(browser):
         page.close()
 
 
+def mismatched_commands(browser):
+    root = Path("zig-out/commands")
+    html = (root / "index.html").read_text()
+    script = (root / "_burin/navigation-v1.js").read_text()
+    wasm = (root / "_burin/views.wasm").read_bytes()
+    # Same valid module layout and control ID, different command description.
+    other = wasm.replace(b"Open archive", b"Open account")
+    assert other != wasm
+    for document, module in ((html, other), (html.replace("data-burin-wasm", "data-old"), wasm)):
+        page = browser.new_page()
+
+        def serve(route):
+            path = route.request.url.split("/", 3)[-1]
+            if not path:
+                return route.fulfill(body=document, content_type="text/html")
+            if path == "_burin/views.wasm":
+                return route.fulfill(body=module, content_type="application/wasm")
+            if path == "_burin/navigation-v1.js":
+                # Await the entire bootstrap before asserting absence.
+                return route.fulfill(body="window.bootstrap = " + script, content_type="text/javascript")
+            route.fulfill(path=root / path)
+
+        page.route("**/*", serve)
+        with page.expect_request("**/views.wasm"):
+            page.goto("http://localhost/")
+        page.evaluate("window.bootstrap")
+        expect(page.locator("[data-burin-commands], [data-burin-ready]")).to_have_count(0)
+        page.locator('[data-burin-id="2"]').click()
+        expect(page).to_have_title("Archive")
+        page.close()
+
+
 if __name__ == "__main__":
     with sync_playwright() as driver:
         browser = driver.chromium.launch(executable_path=os.getenv("CHROME"))
         commands(browser)
+        mismatched_commands(browser)
         browser.close()

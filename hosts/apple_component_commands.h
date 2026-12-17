@@ -347,17 +347,17 @@ static UIView *CommandResponder(UIView *view) {
 #if TARGET_OS_IOS
         [button setTitle:label forState:UIControlStateNormal];
         button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-        button.selected = i == _selected;
+        button.selected = button.enabled && i == _selected;
         button.backgroundColor = button.selected ? UIColor.tertiarySystemFillColor : UIColor.clearColor;
 #else
         button.title = label;
         button.alignment = NSTextAlignmentLeft;
-        button.bezelColor = i == _selected ? NSColor.controlAccentColor : nil;
-        [button setAccessibilitySelected:i == _selected];
+        button.bezelColor = button.enabled && i == _selected ? NSColor.controlAccentColor : nil;
+        [button setAccessibilitySelected:button.enabled && i == _selected];
 #endif
     }
     _reveal = YES;
-    if (previous == _mode && previousSelection != _selected && _selected < count) {
+    if (previous == _mode && previousSelection != _selected && _selected < count && _items[_selected].enabled) {
         NSString *name = CommandString(2, _selected);
 #if TARGET_OS_IOS
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, name);
@@ -368,7 +368,7 @@ static UIView *CommandResponder(UIView *view) {
     }
     if (previous != _mode) {
         BurinView *target = _mode == 1 ? (BurinView *)_search :
-            _selected < count ? (BurinView *)_items[_selected] : _dismiss;
+            _selected < count && _items[_selected].enabled ? (BurinView *)_items[_selected] : _dismiss;
 #if TARGET_OS_IOS
         if (_mode != 1) [_search resignFirstResponder];
         [target becomeFirstResponder];
