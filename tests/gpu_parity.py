@@ -30,6 +30,24 @@ def gles3(fixture, binary):
     return subprocess.run([binary], cwd=fixture, capture_output=True, text=True, env=env)
 
 
+def record_comparison(proc, evidence, expected):
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("metal-parity: PASS=")]
+    if len(lines) != 1:
+        raise RuntimeError(f"Missing or ambiguous comparator result: {proc.stdout}")
+    fields = dict(pair.split("=", 1) for pair in lines[0].split()[1:])
+    if fields["PASS"] not in ("true", "false"):
+        raise RuntimeError(f"Invalid comparator result: {lines[0]}")
+    actual = fields["PASS"] == "true"
+    metrics = {"passed": actual, "pixels": int(fields["pixels"]),
+               "mismatched": int(fields["mismatched"]), "max_delta": int(fields["max_delta"]),
+               "mae": float(fields["mae"])}
+    # Preserve the measured result in the failure report before enforcing the contract.
+    evidence["parity" if expected else "negative_control"] = metrics
+    if (actual != expected or metrics["pixels"] != 15360 or (proc.returncode == 0) != actual
+            or (not expected and (metrics["mismatched"] != 160 or "MetalParityFailed" not in proc.stdout))):
+        raise RuntimeError(f"Unexpected comparator result: {proc.stdout}")
+
+
 def run(args, fixture, evidence):
     # The existing Zig comparator is named --compare-metal but accepts either
     # backend's top-down RGBA8 data, validating the oracle and inputs anew.
@@ -68,17 +86,9 @@ def run(args, fixture, evidence):
     def compare(path, expected):
         proc = subprocess.run([*oracle, "--compare-metal", fixture, path],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        prefix = f"metal-parity: PASS={str(expected).lower()} pixels=15360 "
-        matches = [line for line in proc.stdout.splitlines() if line.startswith(prefix)]
-        if len(matches) != 1 or (proc.returncode == 0) != expected or (
-                not expected and "MetalParityFailed" not in proc.stdout):
-            raise RuntimeError(f"{args.api} unexpected comparator result:\n{proc.stdout}")
-        fields = dict(pair.split("=", 1) for pair in matches[0].split()[1:])
-        return {"passed": expected, "pixels": int(fields["pixels"]),
-                "mismatched": int(fields["mismatched"]), "max_delta": int(fields["max_delta"]),
-                "mae": float(fields["mae"])}
+        record_comparison(proc, evidence, expected)
 
-    evidence["parity"] = compare(pixels, True)
+    compare(pixels, True)
     # Invert alpha on the first scanline only. 160 bad pixels exceed the
     # shared 0.5% tolerance. Require pixel rejection, not an arbitrary error.
     changed = bytearray(pixels.read_bytes())
@@ -86,7 +96,7 @@ def run(args, fixture, evidence):
         changed[i] ^= 255
     negative = fixture.parent / "wrong-alpha.rgba"
     negative.write_bytes(changed)
-    evidence["negative_control"] = compare(negative, False)
+    compare(negative, False)
     evidence["status"] = "passed"
 
 

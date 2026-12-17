@@ -53,6 +53,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+          python3 tests/gpu_parity_test.py
           python3 tests/gpu_parity.py gles3 "$RUNNER_TEMP/gles3-parity"
       - uses: actions/upload-artifact@v4
         if: always()
