@@ -17,6 +17,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+
+  parity-gles3:
+    name: GLES3 pixel parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Check Metal fixture round trips and rejection thresholds
+        run: sh tests/metal_parity.sh --test
+      - name: Exercise native GLES3 parity with Mesa software rendering
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
+          python3 tests/gpu_parity_test.py
+          python3 tests/gpu_parity.py gles3 "$RUNNER_TEMP/gles3-parity"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gles3-parity
+          path: ${{ runner.temp }}/gles3-parity
+
+  parity-metal:
+    name: Metal pixel parity
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Run offscreen Metal parity when a device is available
+        run: python3 tests/gpu_parity.py metal "$RUNNER_TEMP/metal-parity" --allow-missing-metal
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal-parity
+          path: ${{ runner.temp }}/metal-parity
+
   audit-linux:
     name: Linux Audit & WASM
     runs-on: ubuntu-latest
@@ -44,8 +86,6 @@ jobs:
           git clone --depth 1 --branch v0.5.0 https://github.com/wasm3/wasm3.git "$WASM3_DIR"
           test "$(git -C "$WASM3_DIR" rev-parse HEAD)" = 6b8bcb1e07bf26ebef09a7211b0a37a446eafd52
           sh tests/mobile_interpreter.sh
-      - name: Check Metal fixture round trips and rejection thresholds
-        run: sh tests/metal_parity.sh --test
       - name: Run live D-Bus Linux tray test
         run: zig build test-linux-tray-dbus
       - name: Check authoring tools and copyable Zig examples
@@ -250,8 +290,6 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_pages.m \
             -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/page-refresh-test"
           "$RUNNER_TEMP/page-refresh-test"
-      - name: Compile the offscreen Metal parity harness
-        run: xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal tests/metal_parity.m -o "$RUNNER_TEMP/metal-parity"
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)

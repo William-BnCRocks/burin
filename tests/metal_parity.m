@@ -80,7 +80,13 @@ int main(int argc, const char *argv[]) {
         }
 
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) fail(@"no Metal device");
+        if (!device) {
+            fprintf(stderr, "metal-parity: no Metal device\n");
+            return 77;
+        }
+        printf("renderer=%s\nregistry_id=%llu\nos=%s\n", device.name.UTF8String,
+               (unsigned long long)device.registryID,
+               NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
         NSError *error = nil;
         NSString *source = [[NSString alloc] initWithData:shader encoding:NSUTF8StringEncoding];
         if (!source) fail(@"invalid Metal source encoding");
