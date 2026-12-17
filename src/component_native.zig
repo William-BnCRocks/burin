@@ -176,9 +176,8 @@ const Frame = struct {
             style = node.styled.style.overlay(style);
             node = node.styled.child.*;
         }
-        if (node == .link) style = node.link.style.overlay(style);
         if (node == .hidden) return 0;
-        style = ui.nodeStyle(node).overlay(style);
+        style = if (node == .link) ui.linkOverrides(self.app, node.link, style) else ui.nodeStyle(node).overlay(style);
         const role = ui.nodeRole(node);
         const r = ui.resolve(self.app, role, style);
         const pad = 2 * dp(r.padding);
@@ -294,9 +293,8 @@ const Frame = struct {
             overrides = node.styled.style.overlay(overrides);
             node = node.styled.child.*;
         }
-        if (node == .link) overrides = node.link.style.overlay(overrides);
         if (node == .hidden) return 0;
-        overrides = ui.nodeStyle(node).overlay(overrides);
+        overrides = if (node == .link) ui.linkOverrides(self.app, node.link, overrides) else ui.nodeStyle(node).overlay(overrides);
         const role = ui.nodeRole(node);
         switch (node) {
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),

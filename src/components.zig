@@ -264,6 +264,19 @@ pub fn nodeRole(node: Node) Role {
         inline else => |_, tag| @field(Role, @tagName(tag)),
     };
 }
+/// Active emphasis is a default. Role rules, Link.style and enclosing
+/// styled nodes can override it, in that order, on every host.
+pub fn linkOverrides(app: App, link: Link, wrappers: Style) Style {
+    var base = nodeStyle(.{ .link = link });
+    if (link.active) for (app.styles) |rule| {
+        if (rule.role == .link and rule.style.weight != null) {
+            base.weight = null;
+            break;
+        }
+    };
+    return base.overlay(link.style).overlay(wrappers);
+}
+
 pub fn nodeStyle(node: Node) Style {
     return switch (node) {
         .badge => .{ .radius = 12, .padding = 4, .weight = 600, .border_width = 1, .border = 0x809090ff },
