@@ -55,6 +55,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var lifecycleTerminated = false
     private var surfaceAttached = false
     private var redrawPending = true
+    private var cpuFallbackPending = false
+    private var asyncFailureStartedNs = 0L
     /** Last terminal presentation failure. Creating a new surface permits a retry. */
     var presentationError: String? = null
         private set
@@ -150,6 +152,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         while (live()) {
             if (presentCurrentFramebuffer(handle)) {
                 redrawPending = false
+                cpuFallbackPending = false
+                asyncFailureStartedNs = 0L
                 redrawCompletions.presented(completion)
                 return
             }
@@ -281,6 +285,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     fun attachNativeSession(sessionHandle: Long, takeOwnership: Boolean = false) {
         val prev = nativeHandle
         if (prev != sessionHandle) {
+            cpuFallbackPending = false
+            asyncFailureStartedNs = 0L
             // The surface still exists. Its redraw waiters belong to the next
             // session frame, while an old in-flight swap must not finish them.
             if (sessionHandle != 0L && surfaceAttached) redrawCompletions.invalidate()
@@ -318,6 +324,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        cpuFallbackPending = false
+        asyncFailureStartedNs = 0L
         presentationError = null
         surfaceAttached = false
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
@@ -385,6 +393,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         fbWidth = logicalW
         fbHeight = logicalH
         val retry = presentationError != null
+        cpuFallbackPending = false
+        asyncFailureStartedNs = 0L
         presentationError = null
         requestRedraw()
         if (retry && lifecycleActive && surfaceAttached && holder.surface.isValid) {
@@ -449,6 +459,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             nativeOnLifecycle(handle, lifecycleState)
         }
         if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) {
+            asyncFailureStartedNs = 0L
             running = false
             if (lifecycleState == LIFECYCLE_TERMINATED) redrawCompletions.cancel()
             Choreographer.getInstance().removeFrameCallback(this)
@@ -480,8 +491,22 @@ class BurinHostView(context: Context) : SurfaceView(context),
         lastFrameNs = frameTimeNanos
         // Keep polling live embedders, springs and accessibility. Only output
         // work is conditional, including the tick on which a spring settles.
+        if (!holder.surface.isValid) {
+            failPresentation("Presentation surface became invalid")
+            return
+        }
         val stepped = nativeStepFrame(handle, dtNs)
-        if (stepped >= 0) redrawPending = nativeTakeDamage(handle, redrawPending)
+        if (stepped < 0) {
+            failPresentation("Native frame preparation failed")
+            return
+        }
+        if (cpuFallbackPending && asyncFailureStartedNs == 0L) asyncFailureStartedNs = System.nanoTime()
+        if (cpuFallbackPending && nativeIsGpuMode(handle) == 1) {
+            failPresentation("Application selected GPU again before CPU fallback was presented")
+            return
+        }
+        if (!cpuFallbackPending && nativeIsGpuMode(handle) == 1) asyncFailureStartedNs = 0L
+        redrawPending = nativeTakeDamage(handle, redrawPending)
         val a11yGen = nativeA11yGetGeneration(handle)
         val a11yHash = nativeA11yGetContentHash(handle)
         if (a11yGen != lastA11yGen || a11yHash != lastA11yContentHash) {
@@ -493,7 +518,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         }
         val surface = holder.surface
-        if (stepped >= 0 && surface != null && surface.isValid) {
+        if (surface != null && surface.isValid) {
             val nativeGpu = nativeIsGpuMode(handle) == 1
             if (nativeGpu && gpuRenderer?.retiring != true) {
                 if (gpuRenderer == null && !initGpuRenderer(handle, surface)) {
@@ -514,9 +539,20 @@ class BurinHostView(context: Context) : SurfaceView(context),
                     // Retain damage when a surface is temporarily unable to post.
                     val completion = redrawCompletions.snapshot()
                     redrawPending = !presentCurrentFramebuffer(handle)
-                    if (!redrawPending) redrawCompletions.presented(completion)
+                    if (!redrawPending) {
+                        cpuFallbackPending = false
+                        asyncFailureStartedNs = 0L
+                        redrawCompletions.presented(completion)
+                    } else if (asyncFailureStartedNs == 0L) {
+                        asyncFailureStartedNs = System.nanoTime()
+                    }
                 }
             }
+        }
+        if (asyncFailureStartedNs != 0L &&
+            System.nanoTime() - asyncFailureStartedNs >= TimeUnit.SECONDS.toNanos(2)) {
+            failPresentation("CPU presentation recovery watchdog expired")
+            return
         }
         if (running) Choreographer.getInstance().postFrameCallback(this)
     }
@@ -536,6 +572,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private fun fallbackToCpu(handle: Long): Boolean {
         gpuRenderer?.retire()
         if (nativeSetGpuMode(handle, false) == 0) {
+            cpuFallbackPending = true
+            if (asyncFailureStartedNs == 0L) asyncFailureStartedNs = System.nanoTime()
             redrawPending = true
             return true
         }

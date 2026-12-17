@@ -51,6 +51,7 @@ private class LegacyRenderer {
         return retired
     }
     var failed = false
+    val needsAttention get() = failed
     val state get() = if (failed) BurinGles3Renderer.Admission.FAILED else BurinGles3Renderer.Admission.READY
     fun awaitAdmission(ms: Long): BurinGles3Renderer.Admission {
         if (!idle) {
@@ -108,6 +109,8 @@ private class PostProbe {
     // INSERT_POST
 }
 private class ResizeProbe {
+    var cpuFallbackPending = false
+    var asyncFailureStartedNs = 0L
     val pixelPaint = Paint()
     var presentBitmap: Bitmap? = null
     var detached = 0
@@ -145,7 +148,65 @@ private class ResizeProbe {
     }
     // INSERT_RESIZE
 }
+private object AccessibilityEvent { const val TYPE_WINDOW_CONTENT_CHANGED = 2048 }
+private class FrameProbe {
+    fun requestRedraw() { redrawPending = true }
+    val holder = LegacyHolder()
+    var running = true
+    var lifecycleActive = true
+    var lifecycleTerminated = false
+    var surfaceAttached = true
+    var presentationError: String? = null
+    var nativeHandle = 1L
+    var lastFrameNs = 0L
+    var redrawPending = true
+    var cpuFallbackPending = false
+    var asyncFailureStartedNs = 0L
+    val redrawCompletions = BurinRedrawCompletions()
+    var lastA11yGen = 0L
+    var lastA11yContentHash = 0L
+    var a11yBindingGen = 0L
+    var gpu = false
+    var gpuOnEveryFrame: Boolean? = null
+    var gpuRenderer: LegacyRenderer? = null
+    var steps = 0
+    var stepResult = 1
+    var failedInit = false
+    var created = 0
+    var fallbacks = 0
+    var copy = true
+    var failures = 0
+    var posts = 0
+    fun nativeStepFrame(handle: Long, dt: Long): Int {
+        steps++
+        gpuOnEveryFrame?.let { gpu = it }
+        return stepResult
+    }
+    fun nativeTakeDamage(handle: Long, requested: Boolean) = requested
+    fun nativeA11yGetGeneration(handle: Long) = 0L
+    fun nativeA11yGetContentHash(handle: Long) = 0L
+    fun retireA11yVirtualBindings(generation: Long) {}
+    fun sendAccessibilityEvent(kind: Int) {}
+    fun nativeIsGpuMode(handle: Long) = if (gpu) 1 else 0
+    fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int { gpu = enabled; fallbacks++; return 0 }
+    fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean {
+        created++
+        if (failedInit) return false
+        gpuRenderer = LegacyRenderer()
+        return true
+    }
+    fun presentGpuInstanced(handle: Long, renderer: LegacyRenderer): Boolean { redrawPending = false; return true }
+    fun presentCurrentFramebuffer(handle: Long): Boolean {
+        check(!gpu)
+        if (failures > 0) { failures--; return false }
+        if (copy) posts++
+        return copy
+    }
+    // INSERT_FRAME
+}
 private class LegacyProbe {
+    var cpuFallbackPending = false
+    var asyncFailureStartedNs = 0L
     var lifecycleActive = true
     var surfaceAttached = true
     var copyReadyAt = 0L
@@ -240,7 +301,9 @@ fun main() {
     var lifecycleFinished = 0
     lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
     val inFlight = lifecycle.redrawCompletions.snapshot()
+    lifecycle.asyncFailureStartedNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
     lifecycle.onLifecycle(lifecycle.LIFECYCLE_BACKGROUND)
+    check(lifecycle.asyncFailureStartedNs == 0L)
     check(lifecycleFinished == 0 && !lifecycle.running)
     lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
     check(lifecycleFinished == 0) // New requests also wait through background.
@@ -271,6 +334,67 @@ fun main() {
     lifecycle.nativeHandle = 0
     lifecycle.surfaceRedrawNeededAsync(lifecycle.holder, Runnable { lifecycleFinished++ })
     check(lifecycleFinished == 8)
+
+    val negativeFrame = FrameProbe()
+    var negativeDone = 0
+    negativeFrame.redrawCompletions.request(Runnable { negativeDone++ })
+    negativeFrame.stepResult = -1
+    negativeFrame.doFrame(1L)
+    negativeFrame.doFrame(2L)
+    check(!negativeFrame.running && negativeDone == 1 && negativeFrame.steps == 1)
+    negativeFrame.surfaceRedrawNeededAsync(negativeFrame.holder, Runnable { negativeDone++ })
+    check(negativeDone == 2)
+    val invalidSurface = FrameProbe()
+    var invalidDone = 0
+    invalidSurface.redrawCompletions.request(Runnable { invalidDone++ })
+    invalidSurface.holder.surface.isValid = false
+    invalidSurface.doFrame(1L)
+    invalidSurface.doFrame(2L)
+    check(invalidDone == 1 && invalidSurface.steps == 0 && !invalidSurface.running)
+    val repeatGpu = FrameProbe()
+    var repeatDone = 0
+    repeatGpu.redrawCompletions.request(Runnable { repeatDone++ })
+    repeatGpu.gpu = true
+    repeatGpu.gpuOnEveryFrame = true
+    repeatGpu.failedInit = true
+    repeatGpu.doFrame(1L)
+    check(repeatGpu.cpuFallbackPending && repeatGpu.running && repeatDone == 0)
+    repeatGpu.doFrame(2L)
+    repeatGpu.doFrame(3L)
+    check(!repeatGpu.running && repeatGpu.created == 1 && repeatDone == 1 && repeatGpu.posts == 0)
+    val transientPost = FrameProbe()
+    var transientDone = 0
+    transientPost.redrawCompletions.request(Runnable { transientDone++ })
+    transientPost.failures = 1
+    transientPost.doFrame(1L)
+    check(transientDone == 0 && transientPost.running && transientPost.asyncFailureStartedNs != 0L)
+    transientPost.doFrame(2L)
+    check(transientDone == 1 && transientPost.posts == 1 && transientPost.asyncFailureStartedNs == 0L)
+    val persistentPost = FrameProbe()
+    var persistentDone = 0
+    persistentPost.redrawCompletions.request(Runnable { persistentDone++ })
+    persistentPost.copy = false
+    persistentPost.doFrame(1L)
+    persistentPost.asyncFailureStartedNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
+    persistentPost.doFrame(2L)
+    persistentPost.doFrame(3L)
+    check(persistentDone == 1 && !persistentPost.running && persistentPost.steps == 2)
+    val switchedRenderer = FrameProbe()
+    switchedRenderer.failures = 1
+    switchedRenderer.doFrame(1L)
+    check(switchedRenderer.asyncFailureStartedNs != 0L)
+    switchedRenderer.gpuOnEveryFrame = true
+    switchedRenderer.doFrame(2L)
+    check(switchedRenderer.running && switchedRenderer.asyncFailureStartedNs == 0L)
+
+    val recoveredCpu = FrameProbe()
+    var recoveredDone = 0
+    recoveredCpu.redrawCompletions.request(Runnable { recoveredDone++ })
+    recoveredCpu.gpu = true
+    recoveredCpu.failedInit = true
+    recoveredCpu.doFrame(1L)
+    recoveredCpu.doFrame(2L)
+    check(recoveredCpu.posts == 1 && recoveredDone == 1 && !recoveredCpu.cpuFallbackPending && recoveredCpu.running)
 
     val holder = LegacyHolder()
     val cpuDelay = LegacyProbe()

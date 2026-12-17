@@ -20,6 +20,14 @@ trap 'rm -rf "$tmp"' EXIT
     sed -n '/    private fun fallbackToCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     echo '}'
+    sed -n '/^private object AccessibilityEvent/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_FRAME/,$d'
+    sed -n '/    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'
+    sed -n '/    override fun surfaceRedrawNeededAsync(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
+    sed -n '/    private fun fallbackToCpu(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/private fun/fun/'
+    sed -n '/    private fun failPresentation(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/; s/android.util.Log.e("Burin", message)/println(message)/'
+    echo '}'
     sed -n '/^private class LegacyProbe/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_LEGACY/,$d'
     sed -n '/    override fun surfaceRedrawNeeded(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
