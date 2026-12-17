@@ -217,7 +217,9 @@ def mismatched_commands(browser):
 
 if __name__ == "__main__":
     with sync_playwright() as driver:
-        browser = driver.chromium.launch(executable_path=os.getenv("CHROME"))
+        # Hosted workers need an explicit WebGL backend. These are correctness tests.
+        args = ["--use-gl=angle", "--use-angle=swiftshader"] if os.getenv("GITHUB_ACTIONS") == "true" else []
+        browser = driver.chromium.launch(executable_path=os.getenv("CHROME"), args=args)
         commands(browser)
         mismatched_commands(browser)
         browser.close()
