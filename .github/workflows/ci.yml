@@ -62,6 +62,10 @@ jobs:
           cc -Iinclude -Wall -Wextra -Werror tests/components_gtk.c hosts/linux/burin_components_gtk.c \
             zig-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/component-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/component-test"
+          cc -Iinclude -Wall -Wextra -Werror tests/components_layout_gtk.c hosts/linux/burin_components_gtk.c \
+            $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/layout-test"
+          G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/layout-test"
+          GTK_OVERLAY_SCROLLING=0 G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/layout-test"
       - name: Check Android JNI frame cleanup on allocation and callback failures
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
@@ -80,6 +84,7 @@ jobs:
           CHROME="$(command -v google-chrome)" zig build verify-wasm preview-bundle preview-screenshots -Dsluice=false -Dwidths=1280,390 -j2
           CHROME="$(command -v google-chrome)" python tests/component_preview.py
           zig build navigation verify-wasm -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false -j2
+          zig build navigation -Dcomponent-app=tests/scroll_regions.zig -Dout-dir=regions -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_layout.py
           zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > "$RUNNER_TEMP/choices.html"
           CHROME="$(command -v google-chrome)" python tests/fragments.py "$RUNNER_TEMP/choices.html"
@@ -191,6 +196,14 @@ jobs:
           zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows.c hosts/windows/burin_components.c zig-out/lib/burin-components.lib -luser32 -lgdi32 -o widget-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\widget-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows_layout.c hosts/windows/burin_components.c -luser32 -lgdi32 -o layout-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\layout-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -Os -DBURIN_TEST_OOM -Iinclude tests/components_windows_layout.c -luser32 -lgdi32 -o oom-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\oom-test.exe
       - name: Run test suite
         run: zig build test -j2 --summary all
       - name: Run native Etch frame and input roundtrip

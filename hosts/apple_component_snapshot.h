@@ -9,6 +9,7 @@ static NSString *String(const char *s) {
 
 @interface BurinSnapshot : NSObject
 @property(nonatomic, readonly) NSRange pageRange;
+@property(nonatomic, readonly, copy) NSString *pagePath;
 - (instancetype)initWithItems:(const BurinElement *)items count:(uint32_t)count;
 - (void)commit:(NSString *)text forField:(uint32_t)field;
 - (BOOL)matchesShell:(BurinSnapshot *)other;
@@ -27,12 +28,14 @@ static NSString *String(const char *s) {
     NSMutableArray *shell = [NSMutableArray array];
     NSMutableArray *page = [NSMutableArray array];
     NSMutableArray *target = shell;
+    const BurinLayout *layouts = burin_ui_layouts();
     unsigned depth = 0, pages = 0;
     for (uint32_t i = 0; i < count; ++i) {
         BurinElement e = items[i];
         if (e.role == BURIN_PAGE) ++pages;
         if (e.role == BURIN_PAGE && depth == 1) {
             _pageRange.location = i;
+            _pagePath = [String(e.value) copy];
             [shell addObject:NSNull.null];
             target = page;
         }
@@ -45,6 +48,7 @@ static NSString *String(const char *s) {
         [target addObject:@[@(e.role), @(e.id), String(e.text), value,
             @(e.foreground), @(e.background), @(e.border), @(e.font_size), @(e.weight),
             @(e.padding), @(e.gap), @(e.radius), @(e.border_width), @(e.min_height), @(e.align)]];
+        [target addObject:[NSData dataWithBytes:&layouts[i] length:sizeof(BurinLayout)]];
         switch (e.role) {
             case BURIN_APP: case BURIN_NAV: case BURIN_PAGE: case BURIN_PANEL:
             case BURIN_COLUMN: case BURIN_ROW: case BURIN_CARD: case BURIN_FORM:
@@ -60,7 +64,10 @@ static NSString *String(const char *s) {
     }
     // Only one direct page can be replaced independently. Siblings or
     // nested pages still participate in equality, but refresh as a full tree.
-    if (pages != 1) _pageRange = NSMakeRange(0, 0);
+    if (pages != 1) {
+        _pageRange = NSMakeRange(0, 0);
+        _pagePath = nil;
+    }
     _shell = shell;
     _page = page;
     return self;
@@ -78,5 +85,301 @@ static NSString *String(const char *s) {
 
 - (BOOL)matchesPage:(BurinSnapshot *)other {
     return [_page isEqual:other->_page] && [_pageValues isEqual:other->_pageValues];
+}
+@end
+
+// Ordinary groups keep their platform stack. Only an explicitly arranged group
+// owns frames. A slot is a native stack so a label + editor is still one track.
+#if TARGET_OS_IOS
+typedef UIView BurinView;
+typedef UIScrollView BurinScroll;
+typedef UIStackView BurinStack;
+#else
+typedef NSView BurinView;
+typedef NSScrollView BurinScroll;
+typedef NSStackView BurinStack;
+@interface BurinDocument : NSView
+@end
+@implementation BurinDocument
+- (BOOL)isFlipped { return YES; }
+@end
+#endif
+
+// A keyboard or window resize can change only the viewport height while a
+// document-sized child retains its old frame. Notify those groups explicitly.
+@interface BurinViewport : BurinScroll
+@property(nonatomic, readonly) NSHashTable<BurinView *> *groups;
+@end
+@implementation BurinViewport
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    _groups = [NSHashTable weakObjectsHashTable];
+    return self;
+}
+#if TARGET_OS_IOS
+- (void)setBounds:(CGRect)bounds {
+    CGSize previous = self.bounds.size;
+    [super setBounds:bounds];
+    if (!CGSizeEqualToSize(previous, self.bounds.size))
+        for (BurinView *group in _groups) [group setNeedsLayout];
+}
+#else
+- (void)setFrameSize:(NSSize)size {
+    CGSize previous = self.frame.size;
+    [super setFrameSize:size];
+    if (!CGSizeEqualToSize(previous, self.frame.size))
+        for (BurinView *group in _groups) group.needsLayout = YES;
+}
+#endif
+@end
+
+@interface BurinFlow : BurinView
++ (NSDictionary *)offsetsIn:(BurinViewport *)viewport;
+- (instancetype)initWithElement:(BurinElement)e layout:(BurinLayout)layout viewport:(BurinViewport *)viewport
+                         index:(uint32_t)index offsets:(NSDictionary *)offsets;
+- (void)addSlot:(BurinView *)slot track:(BurinLayout)track;
+@end
+
+@implementation BurinFlow {
+    BurinLayout _layout;
+    CGFloat _padding, _gap, _minHeight;
+    BOOL _row;
+    NSNumber *_key;
+    NSValue *_restore;
+    __weak BurinScroll *_viewport;
+    BurinScroll *_scroll;
+    BurinView *_document;
+    NSMutableArray<BurinView *> *_slots;
+    NSMutableData *_tracks;
+    CGSize _lastBounds;
+    CGSize _natural, _naturalViewport;
+    BOOL _hasNatural;
+    CGFloat _lastWidth;
+    NSLayoutConstraint *_height;
+}
+
++ (NSDictionary *)offsetsIn:(BurinViewport *)viewport {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    for (BurinFlow *group in viewport.groups) {
+        if (!group->_scroll) continue;
+#if TARGET_OS_IOS
+        if (![group isDescendantOfView:viewport]) continue;
+        CGPoint offset = group->_scroll.contentOffset;
+#else
+        if (![group isDescendantOf:viewport]) continue;
+        CGPoint offset = group->_scroll.contentView.bounds.origin;
+#endif
+        result[group->_key] = group->_restore ?: [NSValue valueWithBytes:&offset objCType:@encode(CGPoint)];
+    }
+    return result;
+}
+
+- (instancetype)initWithElement:(BurinElement)e layout:(BurinLayout)layout viewport:(BurinViewport *)viewport
+                         index:(uint32_t)index offsets:(NSDictionary *)offsets {
+    if (!(self = [super initWithFrame:CGRectZero])) return nil;
+    _layout = layout;
+    _row = e.role == BURIN_ROW;
+    _padding = e.padding;
+    _gap = e.gap;
+    _minHeight = e.min_height;
+    _viewport = viewport;
+    [viewport.groups addObject:self];
+    _slots = [NSMutableArray array];
+    _tracks = [NSMutableData data];
+    if (layout.scroll) {
+        // Negative projection indexes cannot collide with explicit unsigned keys.
+        _key = layout.scroll_id ? @(layout.scroll_id) : @(-1LL - index);
+        _restore = offsets[_key];
+        _scroll = [BurinScroll new];
+        [self addSubview:_scroll];
+#if TARGET_OS_IOS
+        _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+        _document = [UIView new];
+        [_scroll addSubview:_document];
+#else
+        _scroll.hasVerticalScroller = YES;
+        _scroll.hasHorizontalScroller = _row;
+        _scroll.autohidesScrollers = YES;
+        _scroll.drawsBackground = NO;
+        _document = [BurinDocument new];
+        _scroll.documentView = _document;
+#endif
+    }
+    return self;
+}
+
+- (void)addSlot:(BurinView *)slot track:(BurinLayout)track {
+    _hasNatural = NO;
+    [_tracks appendBytes:&track length:sizeof(track)];
+    [_slots addObject:slot];
+    [(_document ?: self) addSubview:slot];
+}
+
+#if !TARGET_OS_IOS
+// The compressed fitting size of an AppKit wrapping label can be zero wide.
+// For auto tracks and wrap decisions use the single-line intrinsic width.
+static CGFloat NaturalWidth(NSView *view) {
+    if (![view isKindOfClass:NSStackView.class]) return MAX(0, view.intrinsicContentSize.width);
+    NSStackView *stack = (NSStackView *)view;
+    BOOL row = stack.orientation == NSUserInterfaceLayoutOrientationHorizontal;
+    CGFloat width = 0;
+    for (NSView *child in stack.arrangedSubviews) {
+        CGFloat childWidth = NaturalWidth(child);
+        width = row ? width + childWidth + (width ? stack.spacing : 0) : MAX(width, childWidth);
+    }
+    return width + stack.edgeInsets.left + stack.edgeInsets.right;
+}
+#endif
+
+static CGSize Measure(BurinView *slot, CGFloat width) {
+    if ([slot isKindOfClass:BurinFlow.class])
+        return [(BurinFlow *)slot measureWidth:width height:0 place:NO];
+#if TARGET_OS_IOS
+    return [slot systemLayoutSizeFittingSize:CGSizeMake(MAX(0, width), 0)
+            withHorizontalFittingPriority:width > 0 ? UILayoutPriorityRequired : UILayoutPriorityFittingSizeLevel
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+#else
+    NSSize size = slot.fittingSize;
+    if (!width) size.width = MAX(size.width, NaturalWidth(slot));
+    // An AppKit wrapping label only knows its line count at a concrete width.
+    if (width > 0 && slot.frame.size.width != width) {
+        [slot setFrameSize:NSMakeSize(width, size.height)];
+        [slot layoutSubtreeIfNeeded];
+        size = slot.fittingSize;
+    }
+    return size;
+#endif
+}
+
+- (CGSize)measureWidth:(CGFloat)width height:(CGFloat)height place:(BOOL)place {
+    // A row first asks for each natural width, then for the wrapped height
+    // at the chosen width. Reuse the unconstrained result inside nested rows
+    // so a chain of auto tracks does not double its work at every level.
+    BOOL natural = !place && !width && !height;
+    CGSize viewport = _viewport.bounds.size;
+    if (natural && _hasNatural && CGSizeEqualToSize(viewport, _naturalViewport)) return _natural;
+    NSUInteger count = _slots.count;
+    CGFloat gap = count ? _gap * (count - 1) : 0;
+    BOOL collapsed = _viewport.bounds.size.width < _layout.collapse_below;
+    BOOL row = _row && !collapsed;
+    if (!collapsed && !height) height = _layout.viewport ? _viewport.bounds.size.height : _layout.height;
+    CGFloat inner = MAX(0, width - 2 * _padding);
+    CGFloat main = row ? width : height;
+    const BurinLayout *tracks = _tracks.bytes;
+    BOOL tracked = count && tracks[0].tracked && !collapsed;
+    BOOL wrap = row && !tracked && !_scroll;
+    NSMutableData *scratch = [NSMutableData dataWithLength:sizeof(float) * count];
+    float *sizes = scratch.mutableBytes;
+    CGFloat naturalWidth = 0;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (tracked && main > 0 && (tracks[i].fixed || tracks[i].weight)) continue;
+        CGSize size = Measure(_slots[i], row ? 0 : inner);
+        naturalWidth = row ? naturalWidth + size.width : MAX(naturalWidth, size.width);
+        sizes[i] = row ? size.width : size.height;
+    }
+    if (tracked) {
+        CGFloat available = main > 0 ? MAX(0, main - 2 * _padding - gap) : -1;
+        burin_ui_distribute(tracks, sizes, (uint32_t)count, available);
+    }
+    CGFloat lineWidth = 0, lineHeight = 0, lineTop = _padding;
+    CGFloat cross = 0, extent = gap + 2 * _padding;
+    for (NSUInteger i = 0; i < count; ++i) {
+        extent += sizes[i];
+        if (wrap) {
+            CGFloat itemWidth = inner ? MIN(inner, sizes[i]) : sizes[i];
+            if (inner && lineWidth && lineWidth + _gap + itemWidth > inner) {
+                lineTop += lineHeight + _gap;
+                lineHeight = lineWidth = 0;
+            }
+            CGFloat itemHeight = Measure(_slots[i], itemWidth).height;
+            if (lineWidth) lineWidth += _gap;
+            if (place) _slots[i].frame = CGRectMake(_padding + lineWidth, lineTop, itemWidth, itemHeight);
+            lineWidth += itemWidth;
+            lineHeight = MAX(lineHeight, itemHeight);
+            cross = lineTop - _padding + lineHeight;
+        } else if (row && (!height || _scroll)) {
+            cross = MAX(cross, Measure(_slots[i], sizes[i]).height);
+        }
+    }
+    CGFloat content = row ? cross + 2 * _padding : extent;
+    if (!height) height = MAX(_minHeight, content);
+    if (!width) width = row ? extent : naturalWidth + 2 * _padding;
+    if (place) {
+        if (_scroll) {
+            _scroll.frame = CGRectMake(0, 0, width, height);
+            CGSize document = CGSizeMake(row ? MAX(width, extent) : width, MAX(height, content));
+            _document.frame = (CGRect){ .size = document };
+#if TARGET_OS_IOS
+            _scroll.contentSize = document;
+            CGSize visible = _scroll.bounds.size;
+#else
+            CGSize visible = _scroll.contentSize;
+            inner = MAX(0, visible.width - 2 * _padding);
+#endif
+            if (_restore && visible.width > 0 && visible.height > 0) {
+                CGPoint point;
+                [_restore getValue:&point size:sizeof(point)];
+                point.x = MIN(MAX(0, point.x), MAX(0, document.width - visible.width));
+                point.y = MIN(MAX(0, point.y), MAX(0, document.height - visible.height));
+#if TARGET_OS_IOS
+                _scroll.contentOffset = point;
+#else
+                [_scroll.contentView scrollToPoint:point];
+                [_scroll reflectScrolledClipView:_scroll.contentView];
+#endif
+                _restore = nil;
+            }
+        }
+        CGFloat rowHeight = MAX(0, height - 2 * _padding);
+        if (_scroll && row) rowHeight = MAX(rowHeight, cross);
+        CGFloat cursor = _padding;
+        for (NSUInteger i = 0; !wrap && i < count; ++i) {
+            _slots[i].frame = row ? CGRectMake(cursor, _padding, sizes[i], rowHeight)
+                                  : CGRectMake(_padding, cursor, inner, sizes[i]);
+            cursor += sizes[i] + _gap;
+        }
+    }
+    if (natural) {
+        _natural = CGSizeMake(width, height);
+        _naturalViewport = viewport;
+        _hasNatural = YES;
+    }
+    return CGSizeMake(width, height);
+}
+
+- (CGSize)intrinsicContentSize {
+    return CGSizeMake(-1, [self measureWidth:self.bounds.size.width height:0 place:NO].height);
+}
+
+#if TARGET_OS_IOS
+- (void)layoutSubviews {
+    [super layoutSubviews];
+#else
+- (BOOL)isFlipped { return YES; }
+- (void)setFrameSize:(NSSize)size {
+    BOOL changed = !NSEqualSizes(self.frame.size, size);
+    [super setFrameSize:size];
+    if (changed) self.needsLayout = YES;
+}
+- (void)layout {
+    [super layout];
+#endif
+    CGSize size = self.bounds.size;
+    if (!size.width) return;
+    CGSize key = _viewport.bounds.size;
+    if (!CGSizeEqualToSize(key, _lastBounds) || _lastWidth != size.width) {
+        _lastWidth = size.width;
+        _lastBounds = key;
+        if (![self.superview isKindOfClass:BurinFlow.class] && !self.translatesAutoresizingMaskIntoConstraints) {
+            CGFloat natural = [self measureWidth:size.width height:0 place:NO].height;
+            if (!_height) {
+                _height = [self.heightAnchor constraintEqualToConstant:natural];
+                _height.priority = 999;
+                _height.active = YES;
+            } else _height.constant = natural;
+        }
+        [self invalidateIntrinsicContentSize];
+    }
+    [self measureWidth:size.width height:size.height place:YES];
 }
 @end

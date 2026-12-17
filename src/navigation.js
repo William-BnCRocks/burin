@@ -60,22 +60,60 @@
     }
     const notice = document.createElement("p");
     notice.setAttribute("role", "alert");
-    function save() {
-        history.replaceState({ ...history.state, burin: [scrollX, scrollY] }, "");
+    // popstate fires after the history index changes. Remember the outgoing
+    // view by entry, not URL, so Forward can restore it even on repeated routes.
+    let entry = history.state?.burinEntry ?? 0;
+    const recent = new Map();
+    const panes = () => main.querySelectorAll("[data-burin-scroll]");
+    function snapshot() {
+        const active = document.activeElement;
+        return {
+            viewport: [scrollX, scrollY],
+            panes: Array.from(panes(), el => [el.dataset.burinScroll, [el.scrollLeft, el.scrollTop]]),
+            control: main.contains(active) ? active.dataset.burinId : undefined,
+            pane: main.contains(active) ? active.dataset.burinScroll : undefined,
+        };
+    }
+    function restore(saved) {
+        // History entries from an older bundle only stored the page offset.
+        if (Array.isArray(saved)) saved = { viewport: saved };
+        let target = main;
+        if (saved) {
+            const offsets = new Map(saved.panes);
+            for (const el of panes()) {
+                const pos = offsets.get(el.dataset.burinScroll);
+                if (pos) el.scrollTo(...pos);
+                if (el.dataset.burinScroll === saved.pane) target = el;
+            }
+            if (saved.control) {
+                for (const el of main.querySelectorAll("[data-burin-id]"))
+                    if (el.dataset.burinId === saved.control) target = el;
+            }
+        }
+        main.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        scrollTo(...(saved?.viewport || [0, 0]));
     }
 
     function visit(url, back = false) {
         try {
             if (!back && url.href === location.href) return true;
-            if (!back) save();
+            const outgoing = snapshot();
+            if (!back) history.replaceState({ ...history.state, burin: outgoing }, "");
             if (!render(url)) return false;
-            if (!back) history.pushState(null, "", url);
+            if (back) {
+                recent.delete(entry);
+                recent.set(entry, outgoing);
+                if (recent.size > 50) recent.delete(recent.keys().next().value);
+                entry = history.state?.burinEntry ?? 0;
+            } else {
+                recent.delete(entry);
+                entry = performance.timeOrigin + ":" + generation;
+                history.pushState({ burinEntry: entry }, "", url);
+            }
             generation++;
             displayed = location.href;
-            main.tabIndex = -1;
-            main.focus({ preventScroll: true });
-            const position = back && history.state?.burin;
-            scrollTo(...(position || [0, 0]));
+            restore(back ? recent.get(entry) || history.state?.burin : null);
             return true;
         } catch {
             return false;

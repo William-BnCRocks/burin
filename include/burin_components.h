@@ -19,6 +19,20 @@ typedef struct BurinElement {
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
 // Count includes all END records. NULL indicates invalid or oversized tree.
 const BurinElement *burin_ui_elements(uint32_t *count);
+// Parallel to the most recent successful element projection. Copy layout
+// records together with the elements before the next call to burin_ui_elements.
+// Parent and child properties are independent: a group can occupy a track
+// in its parent and arrange its own children. Dimensions are logical units.
+typedef struct BurinLayout {
+    uint32_t scroll_id; // Zero uses the host's structural identity.
+    uint16_t arranged, scroll, collapse_below, viewport, height;
+    uint16_t tracked, fixed, weight, min_size, max_size;
+} BurinLayout;
+const BurinLayout *burin_ui_layouts(void);
+// Pass contiguous direct children and their measured sizes in logical units.
+// Available excludes gaps and padding. A negative value means unconstrained.
+// Returns nonzero on success. No implicit shrinking below declared minima.
+int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t count, float available);
 // Nonzero for secure text fields. Query before creating an editor.
 int burin_ui_password(uint32_t id);
 // Nonzero on success. Pass byte count, no NUL required.

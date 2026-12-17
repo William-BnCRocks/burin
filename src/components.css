@@ -60,3 +60,4 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin button { cursor: pointer; min-width: min(100%, 5rem) }
 .burin button:hover { box-shadow: 0 0 0 2px currentColor, 0 0 0 3px CanvasText }
 .burin :focus-visible { outline: 3px solid CanvasText; outline-offset: 3px }
+.burin [data-burin-scroll]:focus-visible { outline-offset: -3px }

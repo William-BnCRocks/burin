@@ -23,17 +23,84 @@ pub const Scroll = struct { offset: f32, max_offset: f32 };
 
 /// Start at the top, revealing the focused control if necessary.
 pub fn draw(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface) !void {
-    _ = try frame(app, state, vp, builder, actions, null);
+    _ = try frame(app, state, vp, builder, actions, null, null);
 }
 
 /// Pass the previous offset plus the wheel or drag delta. Explicit scrolling
 /// takes precedence over focus, including while a textarea owns the keyboard.
 pub fn drawScrolled(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: f32) !Scroll {
     if (!std.math.isFinite(offset)) return error.InvalidScroll;
-    return frame(app, state, vp, builder, actions, offset);
+    return frame(app, state, vp, builder, actions, offset, null);
 }
 
-fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32) !Scroll {
+/// One retained value per mounted component surface. No caller-owned node or
+/// frame pointers survive drawWithScroll. Explicit IDs survive sibling reordering.
+/// Without an ID a region is identified by its page and scroll-group ordinal.
+pub const ScrollState = struct {
+    const Entry = struct {
+        id: ?u32,
+        clip: Rect = @splat(0),
+        scroll: Scroll = .{ .offset = 0, .max_offset = 0 },
+    };
+    const capacity = @import("scroll.zig").MAX_SCROLL_VIEWPORTS;
+    entries: [capacity]Entry = undefined,
+    count: usize = 0,
+    page: ?usize = null,
+    focus: u32 = 0,
+    root: Scroll = .{ .offset = 0, .max_offset = 0 },
+    area: Rect = @splat(0),
+
+    pub fn get(self: *const ScrollState, id: u32) ?Scroll {
+        if (id == 0) return self.root;
+        for (self.entries[0..self.count]) |e| if (e.id == id) return e.scroll;
+        return null;
+    }
+
+    fn move(target: *Scroll, delta: f32) bool {
+        if (!std.math.isFinite(delta)) return false;
+        const old = target.offset;
+        target.offset = std.math.clamp(old + delta, 0, target.max_offset);
+        return old != target.offset;
+    }
+
+    /// Target an explicit scroll_id, or zero for the document.
+    pub fn scrollBy(self: *ScrollState, id: u32, delta: f32) bool {
+        if (id == 0) return move(&self.root, delta);
+        for (self.entries[0..self.count]) |*e| if (e.id == id) return move(&e.scroll, delta);
+        return false;
+    }
+
+    fn contains(r: Rect, x: f32, y: f32) bool {
+        return x >= r[0] and y >= r[1] and x < r[0] + r[2] and y < r[1] + r[3];
+    }
+
+    /// Route logical dp at a point to the innermost visible scrollport.
+    /// When it reaches an edge the next gesture can move an ancestor.
+    pub fn scrollAt(self: *ScrollState, x: f32, y: f32, delta: f32) bool {
+        if (!contains(self.area, x, y)) return false;
+        var i = self.count;
+        while (i > 0) {
+            i -= 1;
+            const e = &self.entries[i];
+            if (contains(e.clip, x, y) and move(&e.scroll, delta)) return true;
+        }
+        return move(&self.root, delta);
+    }
+};
+
+/// Retain scrolls alongside State and give Input.scroll_state the same pointer.
+/// Legacy draw/drawScrolled keep the single document scroll fallback.
+pub fn drawWithScroll(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: *ScrollState) !Scroll {
+    return frame(app, state, vp, builder, actions, null, scrolls);
+}
+
+fn revealOffset(old: f32, top: f32, bottom: f32, height: f32) f32 {
+    if (top < old or bottom - top >= height) return top;
+    if (bottom > old + height) return @max(top, bottom - height + 8);
+    return old;
+}
+
+fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32, retained: ?*ScrollState) !Scroll {
     try ui.validate(app);
     if (state.page >= app.pages.len) return error.InvalidPage;
     var area = try vp.usableRect();
@@ -43,11 +110,37 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     defer b.popClip();
     const palette = app.tokens orelse ui.Tokens{};
     var f: Frame = .{ .app = app, .state = state, .b = b, .focus_color = rgba(palette.focusColor()), .scale = vp.font_scale, .clip = b.currentClip().? };
+    f.viewport_clip = f.clip;
+    f.previous = retained;
+    f.next.area = f.clip;
+    f.next.page = state.page;
+    f.next.focus = state.focus;
+    var base: f32 = 0;
+    if (retained) |old| {
+        if (old.page == state.page) base = old.root.offset;
+        f.reveal_focus = old.page != state.page or old.focus != state.focus or !std.meta.eql(old.area, f.clip);
+    }
     const height = try f.layout(area);
+    if (f.deferred) {
+        // Vertical flex allocation is known only after intrinsic measurement.
+        // Resolve those scrollports against their final track sizes.
+        f.resolving = true;
+        f.focus_measured = false;
+        f.box_index = 0;
+        f.track_index = 0;
+        f.scroll_index = 0;
+        _ = try f.layout(area);
+    }
+    if (retained != null) {
+        if (f.focus_measured and f.reveal_focus) base = revealOffset(base, f.focus_top - area[1], f.focus_bottom - area[1], area[3]);
+        f.reveal = base;
+    }
     const limit = @max(0, height - area[3]);
     const scroll = std.math.clamp(offset orelse f.reveal, 0, limit);
     try f.decorate(area, ui.resolve(app, .app, .{}), 0);
     f.paint = true;
+    f.next.count = f.scroll_index;
+    f.scroll_index = 0;
     f.box_index = 0;
     f.track_index = 0;
     area[1] -= scroll;
@@ -56,7 +149,9 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     actions.publish(f.items[0..f.count]);
     actions.clearFocus();
     if (actions.findById(state.focus) != null) try actions.focusById(state.focus);
-    return .{ .offset = scroll, .max_offset = limit };
+    f.next.root = .{ .offset = scroll, .max_offset = limit };
+    if (retained) |old| old.* = f.next;
+    return f.next.root;
 }
 
 fn dp(n: u16) f32 {
@@ -74,22 +169,12 @@ fn rgba(v: u32) theme.Color {
 }
 
 fn clampTrack(t: ui.Track, value: f32) f32 {
-    return @max(dp(t.min), if (t.max) |limit| @min(value, dp(limit)) else value);
+    return t.clamp(value);
 }
 
 // Monotone bounded solve redistributes space when a track reaches a limit.
 fn trackUnit(tracks: []const ui.Track, available: f32, measured: ?[]const f32) f32 {
-    var low: f32 = 0;
-    var high = available;
-    for (0..32) |_| {
-        const unit = (low + high) * 0.5;
-        var used: f32 = 0;
-        for (tracks, 0..) |track, i| {
-            if (track.weight) |weight| used += @max(if (measured) |sizes| sizes[i] else 0, clampTrack(track, unit * dp(weight)));
-        }
-        if (used > available) high = unit else low = unit;
-    }
-    return low;
+    return ui.Track.unit(tracks, available, measured);
 }
 
 const Frame = struct {
@@ -112,6 +197,16 @@ const Frame = struct {
     track_heights: [2048]f32 = undefined,
     track_index: usize = 0,
     focus_measured: bool = false,
+    focus_top: f32 = 0,
+    focus_bottom: f32 = 0,
+    viewport_clip: Rect = undefined,
+    previous: ?*const ScrollState = null,
+    next: ScrollState = .{},
+    scroll_index: usize = 0,
+    reveal_focus: bool = false,
+    resolving: bool = false,
+    deferred: bool = false,
+    inherited: ?f32 = null,
 
     fn px(self: *Frame, size: f32) u16 {
         return atlas.clampFontPxHeight(@intFromFloat(std.math.clamp(@round(size * self.scale), 8, 64)));
@@ -200,7 +295,7 @@ const Frame = struct {
             .column, .row, .card, .list, .list_row => |children| {
                 var width: f32 = 0;
                 const spec = arrangement orelse ui.Layout{};
-                const row = role == .row and self.clip[2] >= dp(spec.collapse_below);
+                const row = role == .row and self.viewport_clip[2] >= dp(spec.collapse_below);
                 for (children, 0..) |child, i| {
                     const track = if (row and spec.tracks.len != 0) spec.tracks[i] else ui.Track{};
                     const size = clampTrack(track, if (track.fixed) |fixed| dp(fixed) else self.preferred(child));
@@ -236,11 +331,44 @@ const Frame = struct {
         const n: f32 = @floatFromInt(children.len);
         const layout_spec = arrangement orelse ui.Layout{};
         const tracks = layout_spec.tracks;
-        const collapsed = self.clip[2] < dp(layout_spec.collapse_below);
+        const collapsed = self.viewport_clip[2] < dp(layout_spec.collapse_below);
         const height = if (collapsed) 0 else switch (layout_spec.height) {
             .natural => @as(f32, 0),
             .fixed => |value| dp(value),
-            .viewport => self.clip[3],
+            .viewport => self.viewport_clip[3],
+        };
+        const captured = !self.focus_measured;
+        const inherited = self.inherited;
+        self.inherited = null;
+        const old_clip = self.clip;
+        var lane: ?*ScrollState.Entry = null;
+        var shift: f32 = 0;
+        var port_height = height;
+        if (self.previous) |old| if (layout_spec.scroll and !collapsed) {
+            if (self.scroll_index == self.next.entries.len) return error.TooManyScrollports;
+            const i = self.scroll_index;
+            self.scroll_index += 1;
+            const e = &self.next.entries[i];
+            lane = e;
+            if (height == 0) port_height = inherited orelse 0;
+            if (self.paint) {
+                if (self.b.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipDepthExceeded;
+                self.b.pushClip(.{ x, y, w, bounds.height });
+                self.clip = self.b.currentClip().?;
+                e.clip = self.clip;
+                shift = e.scroll.offset;
+            } else {
+                e.* = .{ .id = layout_spec.scroll_id };
+                if (old.page == self.state.page) {
+                    if (e.id) |id| {
+                        if (old.get(id)) |prior| e.scroll.offset = prior.offset;
+                    } else if (i < old.count and old.entries[i].id == null) e.scroll.offset = old.entries[i].scroll.offset;
+                }
+            }
+        };
+        defer if (lane != null and self.paint) {
+            self.b.popClip();
+            self.clip = old_clip;
         };
         const vertical = role == .column and tracks.len > 0 and !collapsed;
         var across = !collapsed and (role == .row or role == .nav) and n > 0;
@@ -272,17 +400,25 @@ const Frame = struct {
             const cell = if (across) clampTrack(track, if (track.weight) |weight| unit * dp(weight) else if (track.fixed) |v| dp(v) else self.preferred(node)) else inner;
             const left = x + pad + offset;
             if (across) offset += cell + gap;
-            const top = y + pad + if (across) @as(f32, 0) else h;
+            const top = y - shift + pad + if (across) @as(f32, 0) else h;
             const had_focus = self.focus_measured;
+            // A weight shares a finite budget. In natural flow the child's
+            // intrinsic height must reach the page scroller instead.
+            const bounded_track = track.fixed != null or (track.weight != null and height > 0);
+            self.inherited = if (across and height > 0) @max(0, height - 2 * pad) else if (vertical and bounded_track) blk: {
+                if (!self.paint and !self.resolving) self.deferred = self.previous != null;
+                break :blk if (self.paint or self.resolving) heights[i] else 0;
+            } else null;
             const size = try self.render(node, left, top, cell);
-            if (vertical and !self.paint) {
+            self.inherited = null;
+            if (vertical and !self.paint and !self.resolving) {
                 if (!had_focus and self.focus_measured) focus_child = i;
                 heights[i] = size;
                 if (track.weight == null) natural += @max(size, clampTrack(track, if (track.fixed) |v| dp(v) else size));
             }
-            h = if (across) @max(h, size) else h + (if (vertical and self.paint) heights[i] else size);
+            h = if (across) @max(h, size) else h + (if (vertical and (self.paint or self.resolving)) heights[i] else size);
         }
-        if (vertical and !self.paint) {
+        if (vertical and !self.paint and !self.resolving) {
             // Resolve once, after every intrinsic height is known. Honor the
             // page scroller's guarantee that content remains reachable.
             const scale = trackUnit(tracks, @max(0, available - natural), heights);
@@ -292,10 +428,33 @@ const Frame = struct {
                 const extra = size - extent.*;
                 extent.* = size;
                 h += extra;
-                if (i < focus_child) self.reveal += extra;
+                if (i < focus_child) {
+                    self.reveal += extra;
+                    // Retained focus is revealed from measured coordinates,
+                    // including expansion from a minimum-only sibling.
+                    self.focus_top += extra;
+                    self.focus_bottom += extra;
+                }
             }
         }
-        bounds.height = @max(dp(s.min_height), height, h + 2 * pad);
+        const full = @max(dp(s.min_height), height, h + 2 * pad);
+        bounds.height = full;
+        if (lane) |e| {
+            // An exhausted vertical track cannot provide a usable scrollport.
+            // Keep its minimum reachable rather than clipping it to zero.
+            if (height != 0 or inherited != null) bounds.height = @max(1, port_height);
+            if (!self.paint) {
+                const limit = @max(0, full - bounds.height);
+                const focused = captured and self.focus_measured;
+                var pos = e.scroll.offset;
+                if (focused and self.reveal_focus) pos = revealOffset(pos, self.focus_top - y, self.focus_bottom - y, bounds.height);
+                e.scroll = .{ .offset = std.math.clamp(pos, 0, limit), .max_offset = limit };
+                if (focused) {
+                    self.focus_top -= e.scroll.offset;
+                    self.focus_bottom -= e.scroll.offset;
+                }
+            }
+        }
         return bounds.height;
     }
 
@@ -373,6 +532,8 @@ const Frame = struct {
         bounds.height = @max(if (id != 0) @as(f32, 44) else 0, dp(s.min_height), 2 * pad + text_h);
         if (!self.paint and id != 0 and id == self.state.focus) {
             self.focus_measured = true;
+            self.focus_top = top;
+            self.focus_bottom = top + bounds.height;
             self.reveal = top + bounds.height + 8 - self.clip[1] - self.clip[3];
         }
         return top - y + bounds.height;
@@ -719,4 +880,193 @@ test "active links measure and draw like explicit weights in navigation and cont
         try std.testing.expectEqual(content_rect, actions.findById(2).?.rect);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(actual), std.mem.sliceAsBytes(b.slice()));
     }
+}
+
+fn links(comptime base: u32) ui.Node {
+    const Static = struct {
+        const items = blk: {
+            var nodes: [6]ui.Node = undefined;
+            for (&nodes, 0..) |*node, i| node.* = .{ .link = .{ .id = base + @as(u32, @intCast(i)), .path = "/", .label = "Open" } };
+            break :blk nodes;
+        };
+    };
+    return .{ .column = &Static.items };
+}
+
+test "component scroll regions clip independent actions and route wheel, focus and drag" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const left = comptime ui.arrange(.{ .scroll = true, .scroll_id = 90 }, links(1));
+    const right = comptime ui.arrange(.{ .scroll = true, .scroll_id = 91 }, links(11));
+    const layout: ui.Layout = .{ .height = .viewport, .collapse_below = 500, .tracks = &.{ .{ .weight = 1 }, .{ .weight = 1 } } };
+    const app: ui.App = .{ .name = "Lanes", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }}, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        ui.arrange(layout, .{ .row = &.{ left, right } }),
+    } }} };
+    const vp = try viewport.ViewportMetrics.desktop(610, 126, 1);
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    var state: ui.State = .{};
+    var input: ui.input.Input = .{ .app = app, .state = &state, .surface = &actions, .scroll_state = &scrolls };
+    const root = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqual(0, root.max_offset);
+    try t.expectEqual(18, actions.findById(3).?.rect[3]);
+    try t.expect(actions.findById(4) == null and actions.findById(14) == null);
+    try t.expect(!scrolls.scrollAt(-1, 0, 10));
+    try t.expect(!scrolls.scrollBy(90, std.math.nan(f32)));
+    _ = try input.desktop(.{ .pointer_move = .{ .x = 24, .y = 24 } });
+    _ = try input.desktop(.{ .scroll_wheel = .{ .dy = 54, .dx = 0, .vx = 0, .vy = 0, .node_id = 0 } });
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqual(54, scrolls.get(90).?.offset);
+    try t.expectEqual(0, scrolls.get(91).?.offset);
+    try t.expect(actions.findById(1) == null and actions.findById(11) != null);
+    try t.expectEqual(2, b.hitTest(24, 24).?);
+    state.focus = 16;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqual(16, actions.focused_action_id);
+    try t.expectEqual(54, scrolls.get(90).?.offset);
+    try t.expectEqual(scrolls.get(91).?.max_offset, scrolls.get(91).?.offset);
+    var device: @import("mobile.zig").MobileState = .{};
+    const Phase = @import("mobile.zig").TouchPhase;
+    for ([_]Phase{ .began, .moved, .ended }, [_]f32{ 20, 60, 80 }) |phase, y| {
+        const effect = try input.touch(&device, .{ .surface_id = 1, .touch_id = 5, .phase = @backingInt(phase), .logical_x = 420, .logical_y = y });
+        try t.expect(effect == .none);
+    }
+    try t.expectEqual(scrolls.get(91).?.max_offset - 60, scrolls.get(91).?.offset);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expect(actions.findById(16) == null);
+    state.focus = 11;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqual(0, scrolls.get(91).?.offset);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const swapped: ui.App = .{
+        .name = app.name,
+        .show_name = app.show_name,
+        .styles = app.styles,
+        .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+            ui.arrange(layout, .{ .row = &.{ right, left } }),
+        } }},
+    };
+    _ = try drawWithScroll(swapped, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqual(11, b.hitTest(24, 24).?);
+    try t.expectEqual(2, b.hitTest(420, 24).?);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const narrow = try drawWithScroll(app, &state, try viewport.ViewportMetrics.desktop(390, 126, 1), &b, &actions, &scrolls);
+    try t.expect(narrow.max_offset > 0);
+    try t.expectEqual(0, scrolls.get(90).?.max_offset);
+    try t.expectEqual(0, scrolls.get(90).?.offset);
+    try t.expectEqual(11, actions.focused_action_id);
+}
+
+test "weighted vertical tracks constrain scrolling children and preserve footer" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{ .name = "Column", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }}, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        ui.arrange(.{ .height = .viewport, .tracks = &.{ .{ .weight = 1 }, .{ .fixed = 44 } } }, .{ .column = &.{
+            ui.arrange(.{ .scroll = true, .scroll_id = 91 }, links(1)),
+            .{ .link = .{ .id = 7, .path = "/", .label = "Footer" } },
+        } }),
+    } }} };
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    const root = try drawWithScroll(app, &.{ .focus = 6 }, try viewport.ViewportMetrics.desktop(610, 180, 1), &b, &actions, &scrolls);
+    try t.expectApproxEqAbs(@as(f32, 0), root.max_offset, 0.001);
+    try t.expectEqual(6, actions.focused_action_id);
+    try t.expectApproxEqAbs(@as(f32, 136), actions.findById(7).?.rect[1], 0.001);
+    try t.expect(actions.findById(1) == null);
+    try t.expectEqual(7, b.hitTest(24, 155).?);
+}
+
+test "nested scrollports reveal from inside out, chain at edges and publish atomically" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{
+        .name = "Nested",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+            ui.arrange(.{ .scroll = true, .scroll_id = 88, .height = .{ .fixed = 180 } }, .{ .column = &.{
+                links(11),
+                ui.arrange(.{ .scroll = true, .scroll_id = 89, .height = .{ .fixed = 100 } }, links(1)),
+                links(21),
+            } }),
+        } }},
+    };
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    const state: ui.State = .{ .focus = 6 };
+    const vp = try viewport.ViewportMetrics.desktop(500, 360, 1);
+    _ = try drawWithScroll(app, &state, vp, &b, &actions, &scrolls);
+    try t.expectEqual(6, actions.focused_action_id);
+    const hit = actions.findById(6).?.rect;
+    try t.expect(hit[1] >= 0 and hit[1] + hit[3] <= 180);
+    const outer = scrolls.get(88).?.offset;
+    const inner = scrolls.get(89).?.offset;
+    try t.expect(outer > 0 and inner > 0);
+    try t.expect(scrolls.scrollAt(5, hit[1] + 1, -10));
+    try t.expectEqual(outer, scrolls.get(88).?.offset);
+    try t.expectEqual(inner - 10, scrolls.get(89).?.offset);
+    try t.expect(scrolls.scrollBy(89, 1e6));
+    try t.expect(scrolls.scrollAt(5, hit[1] + 1, 10));
+    try t.expectEqual(outer + 10, scrolls.get(88).?.offset);
+    b = kit.DrawBuilder.init(buf[0..1], &theme.LIGHT, ga);
+    try t.expectError(error.BufferFull, drawWithScroll(app, &.{ .focus = 11 }, vp, &b, &actions, &scrolls));
+    try t.expectEqual(outer + 10, scrolls.get(88).?.offset);
+    try t.expectEqual(6, actions.focused_action_id);
+    try t.expectEqual(0, b.clip_depth);
+}
+
+test "unbounded weighted columns keep scrolling children at their natural height" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{ .name = "Natural", .show_name = false, .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .tracks = &.{.{ .weight = 1 }} }, .{ .column = &.{
+            ui.arrange(.{ .scroll = true, .scroll_id = 90 }, links(1)),
+        } }),
+    } }} };
+    var actions = a11y.ActionSurface.init(1);
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    var scrolls: ScrollState = .{};
+    const root = try drawWithScroll(app, &.{}, try viewport.ViewportMetrics.desktop(620, 180, 1), &b, &actions, &scrolls);
+    try t.expectEqual(0, scrolls.get(90).?.max_offset);
+    try t.expect(root.max_offset > 100);
+    try t.expectEqual(44, actions.findById(2).?.rect[3]);
+}
+
+test "focus reveal accounts for a minimum-only track before the target" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{ .name = "Minimum", .show_name = false, .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .tracks = &.{ .{ .min = 300 }, .{} } }, .{ .column = &.{
+            .{ .text = "Intro" },
+            .{ .link = .{ .id = 1, .path = "/", .label = "Target" } },
+        } }),
+    } }} };
+    var actions = a11y.ActionSurface.init(1);
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    var scrolls: ScrollState = .{};
+    const root = try drawWithScroll(app, &.{ .focus = 1 }, try viewport.ViewportMetrics.desktop(620, 180, 1), &b, &actions, &scrolls);
+    try t.expect(root.offset > 140);
+    try t.expectEqual(44, actions.findById(1).?.rect[3]);
 }
