@@ -217,6 +217,15 @@ export declare class BurinWebGL2Island {
   resume(): boolean;
   uploadGlyphAtlasR8(width: number, height: number, r8Bytes: Uint8Array | null): void;
   uploadImageAtlasRgba(width: number, height: number, rgbaBytes: Uint8Array | null): void;
+  /** Offer the latest animation frame. False means skipped; retry with fresh bytes next tick.
+   * At most two submissions are outstanding. Never retains a view into Wasm memory. */
+  tryDrawInstances(
+    logicalW: number,
+    logicalH: number,
+    instanceBytes: Uint8Array,
+    clearRgba?: [number, number, number, number],
+  ): boolean;
+  /** Immediate draw for snapshots and callers that manage their own submission policy. */
   drawInstances(
     logicalW: number,
     logicalH: number,

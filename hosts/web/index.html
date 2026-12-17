@@ -500,7 +500,11 @@
           if (island) {
             const ptr = ex.burin_wasm_etch_island_instances_ptr();
             const instBytes = mem().subarray(ptr, ptr + count * 128);
-            island.drawInstances(w, h, instBytes, [0.05, 0.07, 0.10, 1.0]);
+            // State and input advance even if the GPU is full. The next tick
+            // offers fresh instances instead of retaining this Wasm view.
+            const clear = [0.05, 0.07, 0.10, 1.0];
+            if (snapshotMode) island.drawInstances(w, h, instBytes, clear);
+            else island.tryDrawInstances(w, h, instBytes, clear);
           } else if (ctx2d && typeof ex.burin_wasm_island_rasterize_tile_rgba === "function") {
             const dpr = clampedDpr();
             const physW = Math.max(1, Math.round(w * dpr));

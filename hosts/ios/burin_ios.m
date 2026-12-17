@@ -1640,6 +1640,8 @@ typedef struct {
     float atlas_size[2];
 } BurinIOSViewportUniform;
 
+#define BURIN_IOS_FRAME_RING 2U
+
 @class BurinIOSMetalView;
 
 @interface BurinIOSAccessibilityElement : UIAccessibilityElement
@@ -1652,19 +1654,19 @@ typedef struct {
     BurinIOSSession *_session;
     BOOL _ownsSession;
     id<MTLRenderPipelineState> _gpuPipeline;
-    id<MTLBuffer> _instanceBufs[3];
-    uint32_t _instanceBufCaps[3];
+    id<MTLBuffer> _instanceBufs[BURIN_IOS_FRAME_RING];
+    uint32_t _instanceBufCaps[BURIN_IOS_FRAME_RING];
     id<MTLBuffer> _emptyCurveBuf;
     id<MTLBuffer> _emptyBandBuf;
-    id<MTLTexture> _atlasTex[3];
-    uint32_t _atlasTexW[3];
-    uint32_t _atlasTexH[3];
-    uint32_t _uploadedAtlasGen[3];
+    id<MTLTexture> _atlasTex[BURIN_IOS_FRAME_RING];
+    uint32_t _atlasTexW[BURIN_IOS_FRAME_RING];
+    uint32_t _atlasTexH[BURIN_IOS_FRAME_RING];
+    uint32_t _uploadedAtlasGen[BURIN_IOS_FRAME_RING];
     id<MTLTexture> _imageTex;
     id<MTLSamplerState> _sampler;
-    id<MTLTexture> _uploadTextures[3];
-    uint32_t _uploadTexW[3];
-    uint32_t _uploadTexH[3];
+    id<MTLTexture> _uploadTextures[BURIN_IOS_FRAME_RING];
+    uint32_t _uploadTexW[BURIN_IOS_FRAME_RING];
+    uint32_t _uploadTexH[BURIN_IOS_FRAME_RING];
     uint32_t _frameRingIdx;
     dispatch_semaphore_t _frameSema;
     NSString *_markedText;
@@ -1799,7 +1801,7 @@ typedef struct {
     _gpuPipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!_gpuPipeline) return;
 
-    for (uint32_t i = 0; i < 3U; ++i) {
+    for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) {
         _instanceBufCaps[i] = 4096U;
         _instanceBufs[i] = [device newBufferWithLength:(NSUInteger)_instanceBufCaps[i] * sizeof(BurinInstance)
                                                options:MTLResourceStorageModeShared];
@@ -1823,7 +1825,7 @@ typedef struct {
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
     _sampler = [device newSamplerStateWithDescriptor:sd];
-    for (uint32_t i = 0; i < 3U; ++i) { _uploadedAtlasGen[i] = 0U; }
+    for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) { _uploadedAtlasGen[i] = 0U; }
 }
 
 - (instancetype)initWithFrame:(CGRect)frameRect device:(id<MTLDevice>)device {
@@ -1838,7 +1840,7 @@ typedef struct {
         self.lastFrameTime = CACurrentMediaTime();
         self.primaryTouchPtr = 0;
         _frameRingIdx = 0;
-        _frameSema = dispatch_semaphore_create(3);
+        _frameSema = dispatch_semaphore_create(BURIN_IOS_FRAME_RING);
         _markedText = nil;
         _markedRange = NSMakeRange(NSNotFound, 0);
         _selectedRange = NSMakeRange(0, 0);
@@ -2384,13 +2386,17 @@ typedef struct {
     if (_gpuPipeline && burin_ios_session_is_gpu_mode(s) && self.commandQueue && self.device) {
         const BurinMobileRuntime *rt = burin_ios_session_runtime_state(s);
         if (!rt || rt->width == 0U || rt->height == 0U) return;
+        // State, accessibility and input advance above. Never wait for the GPU
+        // on the UI thread or acquire a drawable without a free ring slot.
+        dispatch_semaphore_t sema = _frameSema;
+        if (sema && dispatch_semaphore_wait(sema, DISPATCH_TIME_NOW) != 0) return;
         MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
         id<CAMetalDrawable> drawable = view.currentDrawable;
-        if (!rpd || !drawable) return;
-
-        dispatch_semaphore_t sema = _frameSema;
-        if (sema) dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
-        uint32_t ringSlot = _frameRingIdx % 3U;
+        if (!rpd || !drawable) {
+            if (sema) dispatch_semaphore_signal(sema);
+            return;
+        }
+        uint32_t ringSlot = _frameRingIdx % BURIN_IOS_FRAME_RING;
 
         uint32_t aw = 0U, ah = 0U, agen = 0U;
         const uint8_t *atlasPx = burin_atlas_pixels_r8(burin_ios_session_atlas(s), &aw, &ah, &agen);
@@ -2487,15 +2493,14 @@ typedef struct {
     if (view.drawableSize.width != (CGFloat)fw || view.drawableSize.height != (CGFloat)fh) {
         view.drawableSize = CGSizeMake((CGFloat)fw, (CGFloat)fh);
     }
-    id<CAMetalDrawable> drawable = view.currentDrawable;
-    if (!drawable) return;
-    if (drawable.texture.width != (NSUInteger)fw || drawable.texture.height != (NSUInteger)fh) return;
-
     dispatch_semaphore_t sema = _frameSema;
-    if (sema) {
-        dispatch_semaphore_wait(sema, DISPATCH_TIME_FOREVER);
+    if (sema && dispatch_semaphore_wait(sema, DISPATCH_TIME_NOW) != 0) return;
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (!drawable || drawable.texture.width != (NSUInteger)fw || drawable.texture.height != (NSUInteger)fh) {
+        if (sema) dispatch_semaphore_signal(sema);
+        return;
     }
-    uint32_t ringSlot = _frameRingIdx % 3U;
+    uint32_t ringSlot = _frameRingIdx % BURIN_IOS_FRAME_RING;
 
     if (!_uploadTextures[ringSlot] || _uploadTexW[ringSlot] != fw || _uploadTexH[ringSlot] != fh) {
         MTLTextureDescriptor *desc =

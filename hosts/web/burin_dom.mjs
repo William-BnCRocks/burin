@@ -251,11 +251,16 @@ export class BurinWebGL2Island {
     this.imageSize = [512, 512];
     this._lastGlyphBytes = null;
     this._lastImageBytes = null;
+    this._frameFences = [];
+    this._needsBarrier = false;
     this._initGlResources();
 
     this._onContextLost = (ev) => {
       ev.preventDefault?.();
       this.contextLost = true;
+      // WebGL invalidates every sync in the old context.
+      this._frameFences.length = 0;
+      this._needsBarrier = false;
       this._glResourcesAllocated = false;
       this._lossEventPending = false;
       if (this._restoreQueued && !this.destroyed && !this.suspended && this._loseContextExt && typeof this._loseContextExt.restoreContext === "function") {
@@ -340,6 +345,11 @@ export class BurinWebGL2Island {
   }
 
   _releaseGlResources() {
+    if (this.gl && !this.contextLost && !this.gl.isContextLost?.()) {
+      for (const fence of this._frameFences) this.gl.deleteSync(fence);
+    }
+    this._frameFences.length = 0;
+    this._needsBarrier = false;
     if (!this._glResourcesAllocated || this.contextLost || !this.gl) {
       this._glResourcesAllocated = false;
       return;
@@ -530,6 +540,44 @@ export class BurinWebGL2Island {
     gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, this._lastImageBytes);
+  }
+
+  // Each fence covers every command before it. If the driver fails to
+  // create or query one, establish a replacement barrier before drawing
+  // again. Never turn a failed poll into unlimited submissions.
+  _trackFrame() {
+    const gl = this.gl;
+    const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    this._needsBarrier = !fence;
+    if (fence) {
+      this._frameFences.push(fence);
+      gl.flush();
+    }
+  }
+
+  // Animation callers offer the current frame on every tick. No view into
+  // Wasm memory survives this call, even when both slots are busy.
+  tryDrawInstances(logicalW, logicalH, instanceBytes, clearRgba) {
+    const gl = this.gl;
+    if (!gl || this.suspended || !this._glResourcesAllocated || this.contextLost || gl.isContextLost()) return false;
+    const pending = this._frameFences;
+    while (pending.length) {
+      const status = gl.clientWaitSync(pending[0], 0, 0);
+      if (status === gl.TIMEOUT_EXPIRED) break;
+      gl.deleteSync(pending.shift());
+      if (status !== gl.ALREADY_SIGNALED && status !== gl.CONDITION_SATISFIED) {
+        this._needsBarrier = true;
+        return false;
+      }
+    }
+    if (this._needsBarrier) {
+      if (!pending.length) this._trackFrame();
+      return false;
+    }
+    if (pending.length >= 2) return false;
+    this.drawInstances(logicalW, logicalH, instanceBytes, clearRgba);
+    this._trackFrame();
+    return true;
   }
 
   drawInstances(logicalW, logicalH, instanceBytes, clearRgba = [0.07, 0.08, 0.09, 1.0]) {

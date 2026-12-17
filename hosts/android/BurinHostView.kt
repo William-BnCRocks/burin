@@ -342,7 +342,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 }
                 val renderer = gpuRenderer
                 if (renderer != null && nativeIsGpuMode(handle) == 1) {
-                    presentGpuInstanced(handle, renderer)
+                    if (!presentGpuInstanced(handle, renderer)) {
+                        renderer.release()
+                        gpuRenderer = null
+                        uploadedAtlasGen = 0
+                        nativeSetGpuMode(handle, false)
+                    }
                 }
             } else {
                 if (gpuRenderer != null) {
@@ -386,7 +391,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return true
     }
 
-    private fun presentGpuInstanced(handle: Long, renderer: BurinGles3Renderer) {
+    private fun presentGpuInstanced(handle: Long, renderer: BurinGles3Renderer): Boolean {
+        // Leave atlas generation and instance buffers untouched when busy.
+        // doFrame still advances input, accessibility and the next callback.
+        when (renderer.beginFrame()) {
+            BurinGles3Renderer.Admission.BUSY -> return true
+            BurinGles3Renderer.Admission.FAILED -> return false
+            BurinGles3Renderer.Admission.READY -> Unit
+        }
         val atlasChanged = nativeCopyAtlasR8IfChanged(handle, uploadedAtlasGen, atlasBuffer, atlasMeta)
         if (atlasChanged == 1) {
             val aw = atlasMeta[0]
@@ -414,7 +426,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val drawCount = if (instCount > 0) instCount else 0
         instanceBuffer.position(0)
         instanceBuffer.limit(drawCount * INSTANCE_STRIDE_BYTES)
-        renderer.drawFrame(
+        return renderer.drawFrame(
             surfacePxWidth,
             surfacePxHeight,
             fbWidth.toFloat(),
@@ -1014,6 +1026,30 @@ class BurinHostView(context: Context) : SurfaceView(context),
  * 128-byte `BurinInstance[]` stream and R8 `GlyphAtlas` texture directly on the GPU.
  */
 private class BurinGles3Renderer {
+    enum class Admission { READY, BUSY, FAILED }
+
+    // The next slot is either unused or the oldest outstanding submission.
+    private val fences = LongArray(2)
+    private var nextSlot = 0
+
+    fun beginFrame(): Admission {
+        if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE ||
+            context == EGL14.EGL_NO_CONTEXT || !EGL14.eglMakeCurrent(display, surface, surface, context)
+        ) return Admission.FAILED
+        val fence = fences[nextSlot]
+        if (fence != 0L) {
+            when (GLES30.glClientWaitSync(fence, 0, 0L)) {
+                GLES30.GL_TIMEOUT_EXPIRED -> return Admission.BUSY
+                GLES30.GL_ALREADY_SIGNALED, GLES30.GL_CONDITION_SATISFIED -> {
+                    GLES30.glDeleteSync(fence)
+                    fences[nextSlot] = 0L
+                }
+                else -> return Admission.FAILED
+            }
+        }
+        return Admission.READY
+    }
+
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var context: EGLContext = EGL14.EGL_NO_CONTEXT
     private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -1159,9 +1195,8 @@ private class BurinGles3Renderer {
         logicalH: Float,
         instances: ByteBuffer,
         instanceCount: Int
-    ) {
-        if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE || context == EGL14.EGL_NO_CONTEXT) return
-        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return
+    ): Boolean {
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return false
 
         GLES30.glViewport(0, 0, pxW.coerceAtLeast(1), pxH.coerceAtLeast(1))
         GLES30.glClearColor(0.067f, 0.075f, 0.090f, 1.0f)
@@ -1199,12 +1234,18 @@ private class BurinGles3Renderer {
             GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLES, 0, 6, instanceCount)
             GLES30.glBindVertexArray(0)
         }
-        EGL14.eglSwapBuffers(display, surface)
+        val fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+        if (fence == 0L) return false
+        fences[nextSlot] = fence
+        nextSlot = (nextSlot + 1) % fences.size
+        // Buffer swap implicitly flushes the frame and its completion fence.
+        return EGL14.eglSwapBuffers(display, surface)
     }
 
     fun release() {
         if (display != EGL14.EGL_NO_DISPLAY && context != EGL14.EGL_NO_CONTEXT && surface != EGL14.EGL_NO_SURFACE) {
             if (EGL14.eglMakeCurrent(display, surface, surface, context)) {
+                for (fence in fences) if (fence != 0L) GLES30.glDeleteSync(fence)
                 if (program != 0) GLES30.glDeleteProgram(program)
                 if (vao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
                 if (instanceVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(instanceVbo), 0)
@@ -1213,6 +1254,8 @@ private class BurinGles3Renderer {
                 }
             }
         }
+        fences.fill(0L)
+        nextSlot = 0
         program = 0
         vao = 0
         instanceVbo = 0

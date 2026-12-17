@@ -18,7 +18,7 @@
 #include "burin_macos_host.h"
 
 #define BURIN_MACOS_MAX_FB_DIM 8192U
-#define BURIN_MACOS_FRAME_RING 3U
+#define BURIN_MACOS_FRAME_RING 2U
 
 typedef struct {
     float size[2];
@@ -536,8 +536,6 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     uint32_t max_kernel_insts = has_cpu_frame ? 4095U : 4096U;
     if (count > max_kernel_insts) count = max_kernel_insts;
 
-    _frameSlot = (_frameSlot + 1U) % BURIN_MACOS_FRAME_RING;
-
     BurinInstance *dst = (BurinInstance *)curBuf.contents;
     uint32_t total_count = 0;
     if (has_cpu_frame) {
@@ -597,6 +595,8 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     [enc endEncoding];
     [cmd presentDrawable:drawable];
     [cmd commit];
+    // A failed allocation must not advance onto a slot still in flight.
+    _frameSlot = (_frameSlot + 1U) % BURIN_MACOS_FRAME_RING;
 }
 
 /* --- AppKit Mouse & Keyboard Forwarding --- */
