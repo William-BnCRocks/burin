@@ -111,8 +111,36 @@ public final class AndroidCommandsSmoke extends Activity {
             // Native focus changed without updating the old Zig opener.
             modelFocus(2);
             find(root, "Commands").performClick();
-            root.post(this::search);
+            root.post(() -> activateSelected(KeyEvent.KEYCODE_DPAD_CENTER));
+
         });
+    }
+
+    private void activateSelected(int activation) {
+        View overlay = panel("popup");
+        RadioButton first = (RadioButton)find(overlay, "Open archive");
+        first.setFocusableInTouchMode(true);
+        if (!first.requestFocus()) throw new AssertionError("initial row focus");
+        key(overlay, KeyEvent.KEYCODE_DPAD_DOWN, 0);
+        RadioButton selected = (RadioButton)find(overlay, "Show details");
+        if (!selected.isChecked() || !selected.hasFocus())
+            throw new AssertionError("DPAD checked row must own native focus");
+        key(overlay, activation, 0);
+        overlay.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, activation));
+        // Native DPAD_CENTER posts the focused button's click on key-up.
+        root.postDelayed(() -> {
+            View details = panel("popup");
+            if (details == null || find(details, "Saved locally.") == null)
+                throw new AssertionError("wrong command activated by " + activation);
+            key(details, KeyEvent.KEYCODE_ESCAPE, 0);
+            EditText note = (EditText)find(root, null);
+            note.requestFocus();
+            note.setSelection(2, 5);
+            find(root, "Commands").performClick();
+            if (activation == KeyEvent.KEYCODE_DPAD_CENTER)
+                root.post(() -> activateSelected(KeyEvent.KEYCODE_ENTER));
+            else root.post(this::search);
+        }, 150);
     }
 
     private void search() {
@@ -121,12 +149,12 @@ public final class AndroidCommandsSmoke extends Activity {
         if (disabled == null || disabled.isEnabled()) throw new AssertionError("disabled action");
         EditText query = (EditText)find(overlay, null);
         key(overlay, KeyEvent.KEYCODE_DPAD_DOWN, 0);
-        if (!((RadioButton)find(overlay, "Show details")).isChecked())
+        if (!query.hasFocus() || !((RadioButton)find(overlay, "Show details")).isChecked())
             throw new AssertionError("keyboard selection");
         query.setText("Unavailable");
         key(overlay, KeyEvent.KEYCODE_DPAD_DOWN, 0);
         RadioButton only = (RadioButton)find(overlay, "Unavailable");
-        if (only.isEnabled() || only.isChecked() || !query.hasFocus())
+        if (only.isEnabled() || only.isChecked() || only.hasFocus() || !query.hasFocus())
             throw new AssertionError("disabled-only search");
         query.setText("世界");
         if (find(overlay, "Show details") != null) throw new AssertionError("UTF-8 filter");

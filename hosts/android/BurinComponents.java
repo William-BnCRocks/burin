@@ -618,7 +618,8 @@ public final class BurinComponents extends ScrollView {
                 item.setOnFocusChangeListener((v, focused) -> {
                     // Native Tab traversal and the model's Enter target must agree.
                     if (focused && live(v) && v.getParent() == results
-                            && commandEvent(8, index, null) != 0) updateSelection();
+                            && commandGet(3, 0) != index && commandEvent(8, index, null) != 0)
+                        updateSelection();
                 });
                 item.setOnClickListener(v -> {
                     if (live(v) && v.getParent() == results) send(CHOOSE, index, null);
@@ -632,15 +633,22 @@ public final class BurinComponents extends ScrollView {
             int selected = commandGet(3, 0);
             int offset = mode == 2 ? 1 : 0;
             boolean hasEnabled = false;
+            View checked = null;
             for (int i = offset; i < results.getChildCount(); i++) {
                 RadioButton item = (RadioButton)results.getChildAt(i);
                 hasEnabled |= item.isEnabled();
                 item.setChecked(item.isEnabled() && i - offset == selected);
-                if (item.isChecked()) item.post(() -> {
+                if (!item.isChecked()) continue;
+                checked = item;
+                item.post(() -> {
                     if (live(item) && item.isChecked()) item.requestRectangleOnScreen(
                             new android.graphics.Rect(0, 0, item.getWidth(), item.getHeight()), true);
                 });
             }
+            // Center clicks the focused button, while Enter uses Zig's selection.
+            // Follow arrows within the rows without taking focus from search.
+            if (checked != null && results.findFocus() instanceof RadioButton && !checked.hasFocus())
+                checked.requestFocusFromTouch();
             if (mode == 2 && !hasEnabled) {
                 close.setFocusableInTouchMode(true);
                 close.requestFocus();

@@ -313,19 +313,23 @@ pub const Controller = struct {
             const has_body = description.len != 0;
             const width = @min(area[2], row * 12);
             const body_style = ui.resolve(app, .text, .{});
-            var header: f32 = if (m == 1) 2 else if (has_body) 3 else 1;
-            var h = @min(row, area[3] / (header + 1));
-            const paged = has_body and f.bodyBytes(description, body_style, width, 2 * h) < description.len;
-            if (paged) {
-                header += 1;
-                h = @min(row, area[3] / (header + 1));
-            }
-            var capacity: u32 = @intFromFloat(std.math.clamp(@floor(area[3] / h - header + 0.001), 1, dp(a11y.MAX_SURFACE_ACTIONS - 7)));
-            const paged_results = count > capacity;
-            if (paged_results) {
-                header += 1;
+            const base_header: f32 = if (m == 1) 2 else if (has_body) 3 else 1;
+            var header: f32 = undefined;
+            var h: f32 = undefined;
+            var capacity: u32 = undefined;
+            var paged = false;
+            var paged_results = false;
+            // Either pager can reduce body space and require the other pager.
+            // Each reservation is added at most once, then layout is stable.
+            while (true) {
+                header = base_header + @as(f32, if (paged) 1 else 0) + @as(f32, if (paged_results) 1 else 0);
                 h = @min(row, area[3] / (header + 1));
                 capacity = @intFromFloat(std.math.clamp(@floor(area[3] / h - header + 0.001), 1, dp(a11y.MAX_SURFACE_ACTIONS - 7)));
+                const needs_body_pager = paged or (has_body and f.bodyBytes(description, body_style, width, 2 * h) < description.len);
+                const needs_result_pager = paged_results or count > capacity;
+                if (needs_body_pager == paged and needs_result_pager == paged_results) break;
+                paged = needs_body_pager;
+                paged_results = needs_result_pager;
             }
             const visible = @min(count, capacity);
             self.page_size = @max(visible, 1);
@@ -905,4 +909,53 @@ test "canvas shortcuts reach all controls in nested closed disclosures while web
         try t.expectEqual(2, canvas.commands.event(app, &state, 5, key, ""));
         try t.expectEqual(cmd.action.activate, canvas.commands.activation);
     }
+}
+
+test "short popover body remains reachable after result pager reduces row height" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [2048]@import("instance.zig").Instance = undefined;
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    const description = "One\nTwo\nThree";
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }},
+        .commands = &.{
+            .{ .id = 1, .title = "Details", .action = .{ .popover = .{ .title = "Details", .body = description, .items = &.{ 2, 3, 4 } } } },
+            .{ .id = 2, .title = "First", .action = .{ .toast = .{ .title = "Done" } } },
+            .{ .id = 3, .title = "Second", .action = .{ .toast = .{ .title = "Done" } } },
+            .{ .id = 4, .title = "Third", .action = .{ .toast = .{ .title = "Done" } } },
+        },
+    }, .state = &state, .surface = &surface };
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 130, 1);
+    var c = Controller.init(2);
+    _ = try c.event(&in, 1, 0, "");
+    _ = try c.event(&in, 3, 0, "");
+    var offset: usize = 0;
+    var pages: usize = 0;
+    while (true) {
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, .{ 0, 0, 100, 44 });
+        try t.expect(c.actions.findById(next_results) != null);
+        const label = c.actions.findById(body).?.labelSlice();
+        try t.expect(label.len != 0);
+        try t.expectEqualStrings(description[offset..][0..label.len], label);
+        offset += label.len;
+        pages += 1;
+        if (offset == description.len) break;
+        const next = c.actions.findById(next_page) orelse return error.MissingDescriptionPager;
+        try t.expect(next.enabled);
+        const point = next.centerLogical();
+        _ = try c.tap(&in, point[0], point[1]);
+        try t.expect(pages < description.len);
+    }
+    try t.expect(pages > 1);
+    const point = c.actions.findById(previous_page).?.centerLogical();
+    _ = try c.tap(&in, point[0], point[1]);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, .{ 0, 0, 100, 44 });
+    try t.expectEqual(0, c.body_start);
 }
