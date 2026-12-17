@@ -21,7 +21,8 @@ BurinAndroidSession *burin_android_session_create(
     const BurinMobileCallbacks *cb
 );
 void burin_android_session_destroy(BurinAndroidSession *session);
-/* Replaces the callback table and user data together, even when a new logical
+/* Replaces the callback table and user data together and resets physical
+ * callback opt-in to the default logical layout, even when a new logical
  * writer cannot fit the current viewport. In that case input stays active and
  * step_frame returns -2 until resize, physical opt-in or a renderer change. */
 void burin_android_session_set_callbacks(
@@ -192,7 +193,10 @@ uint32_t burin_android_a11y_focused_action_id(const BurinAndroidSession *session
  * buffer before each callback and scales it to the physical display buffer.
  * Instance output is always rasterized at physical density.
  * Opt-in physical writers retain logical callback width/height, and obtain
- * their actual pixel row stride from framebuffer_dimensions. Shared ABI unchanged. */
+ * their actual pixel row stride from framebuffer_dimensions. Every
+ * burin_android_session_set_callbacks call clears opt-in, so callers must opt
+ * in explicitly after installing the intended writer for it to persist.
+ * Shared ABI unchanged. */
 int burin_android_session_set_physical_callback_framebuffer(BurinAndroidSession *session, uint8_t enabled);
 int burin_android_session_framebuffer_dimensions(const BurinAndroidSession *session, uint32_t *width, uint32_t *height);
 

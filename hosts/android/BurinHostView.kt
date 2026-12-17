@@ -53,23 +53,85 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var running: Boolean = false
     private var lifecycleActive = true
     private var lifecycleTerminated = false
+    private var surfaceExists = false
     private var surfaceAttached = false
     private var redrawPending = true
     private var cpuFallbackPending = false
-    private var asyncFailureStartedNs = 0L
-    /** Last terminal presentation failure. Creating a new surface permits a retry. */
+    private var eglRetireStartedNs = 0L
+    private var gpuWaitElapsedNs = 0L
+    private var gpuWaitSampleNs = 0L
+    private var lastGpuPresentCount = 0L
+    /** Last terminal presentation failure. Creating a new surface, replacing the session, or an explicit [requestRedraw] after repair permits a retry. */
     var presentationError: String? = null
         private set
+    /**
+     * Last non-fatal legacy synchronous redraw unavailability reason. GPU-selected
+     * `surfaceRedrawNeeded` records unavailability here and defers to async presentation
+     * without poisoning [presentationError] or stopping modern rendering.
+     */
+    var legacyRedrawError: String? = null
+        private set
 
-    /** Re-present retained content on the next active tick (view thread). */
-    fun requestRedraw() {
+    private fun markRedrawPending() {
         redrawPending = true
+    }
+
+    private fun clearGpuWaitState() {
+        gpuWaitElapsedNs = 0L
+        gpuWaitSampleNs = 0L
+        lastGpuPresentCount = gpuRenderer?.completedPresents ?: 0L
+    }
+
+    private fun pauseGpuWait() {
+        if (gpuWaitSampleNs != 0L) {
+            gpuWaitElapsedNs += (System.nanoTime() - gpuWaitSampleNs).coerceAtLeast(0L)
+            gpuWaitSampleNs = 0L
+        }
+    }
+
+    private fun clearRecoveryState() {
+        cpuFallbackPending = false
+        eglRetireStartedNs = 0L
+        clearGpuWaitState()
+        presentationError = null
+        legacyRedrawError = null
+    }
+
+    private fun trackGpuWaitExpired(): Boolean {
+        val now = System.nanoTime()
+        if (gpuWaitSampleNs == 0L) {
+            gpuWaitSampleNs = now
+        } else {
+            gpuWaitElapsedNs += (now - gpuWaitSampleNs).coerceAtLeast(0L)
+            gpuWaitSampleNs = now
+        }
+        return gpuWaitElapsedNs >= TimeUnit.SECONDS.toNanos(2)
+    }
+
+    /**
+     * Re-present retained content on the next active tick (view thread).
+     * When presentation previously stopped on a fatal error and the caller repaired
+     * native state without resizing, an explicit call clears recovery state and
+     * retries on the existing admitted surface.
+     */
+    fun requestRedraw() {
+        markRedrawPending()
+        if (presentationError == null) return
+        val handle = nativeHandle
+        if (handle == 0L || !surfaceExists || !surfaceAttached || lifecycleTerminated ||
+            holder.surface?.isValid != true) return
+        clearRecoveryState()
+        if (lifecycleActive && !running) {
+            running = true
+            lastFrameNs = System.nanoTime()
+            Choreographer.getInstance().postFrameCallback(this)
+        }
     }
 
     private val redrawCompletions = BurinRedrawCompletions()
 
     override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) {
-        if (nativeHandle == 0L || !surfaceAttached || !holder.surface.isValid ||
+        if (nativeHandle == 0L || !surfaceExists || !surfaceAttached || !holder.surface.isValid ||
             lifecycleTerminated || presentationError != null) {
             drawingFinished.run() // The session ended or cannot present.
             return
@@ -77,17 +139,30 @@ class BurinHostView(context: Context) : SurfaceView(context),
         // Paused surfaces still owe the framework a frame. Foregrounding
         // requests a fresh presentation that completes these same waiters.
         redrawCompletions.request(drawingFinished)
-        requestRedraw()
+        markRedrawPending()
     }
 
-    // Callback2 acknowledges a redraw on return. Wait in short slices so
-    // ordinary driver delays do not acknowledge stale pixels. A wedged driver
-    // exits through explicit failure after the terminal watchdog.
+    // Callback2 acknowledges a synchronous redraw on return.
+    // - CPU-selected sessions may post synchronously only after any predecessor
+    //   EGL owner has safely retired and CPU framebuffer admission is valid.
+    // - GPU-selected sessions cannot safely cancel an in-flight native
+    //   eglSwapBuffers before surfaceDestroyed returns, and lockCanvas connects
+    //   a CPU producer until Surface destruction (preventing later GLES on the
+    //   same Surface per AOSP SurfaceHolder/Canvas docs). Preserve GPU mode and
+    //   the async renderer, record synchronous unavailability in
+    //   legacyRedrawError, and request normal async invalidation without
+    //   poisoning presentationError, stopping modern rendering, or canceling
+    //   valid async redraw promises.
+    // - Watchdogs bound view-side waiting and failure reporting, not native
+    //   driver teardown: a genuinely stuck existing native swap can still
+    //   require surfaceDestroyed/destroy lifecycle teardown to wait for EGL
+    //   ownership before returning.
     override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
-        requestRedraw()
+        markRedrawPending()
         val handle = nativeHandle
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-        fun live() = running && lifecycleActive && surfaceAttached && nativeHandle == handle &&
+        fun live() = running && lifecycleActive && surfaceExists && surfaceAttached &&
+            presentationError == null && nativeHandle == handle &&
             holder.surface.isValid && !Thread.currentThread().isInterrupted && System.nanoTime() < deadline
         fun abort() = failPresentation(
             if (Thread.currentThread().isInterrupted) "Legacy redraw interrupted"
@@ -98,62 +173,34 @@ class BurinHostView(context: Context) : SurfaceView(context),
             return
         }
 
-        // A session replacement may have retired its predecessor. Preserve GPU
-        // mode and acquire a fresh presenter only after its EGL owner has ended.
-        val predecessor = gpuRenderer
-        if (predecessor?.retiring == true) {
-            while (live() && !predecessor.retireWithin(100)) {}
-            if (!live()) { abort(); return }
-            gpuRenderer = null
-        }
         if (nativeStepFrame(handle, 0L) < 0) {
             failPresentation("Legacy frame preparation failed")
             return
         }
-        // on_frame can select either renderer. Reuse this prepared frame when
-        // that happens, rather than deciding from the mode before the callback.
-        fun prepareCpuFallback(): Boolean {
-            if (!fallbackToCpu(handle)) return false
-            // GPU frames have no CPU backing store. Allocating fallback storage
-            // requires preparing its contents once before attempting a post.
-            if (nativeStepFrame(handle, 0L) < 0) {
-                failPresentation("Legacy CPU fallback preparation failed")
-                return false
-            }
-            if (nativeIsGpuMode(handle) == 1) {
-                failPresentation("Application selected GPU again during CPU fallback")
-                return false
-            }
-            return true
+        if (cpuFallbackPending && nativeIsGpuMode(handle) == 1) {
+            failPresentation("Application selected GPU again before CPU fallback was presented")
+            return
         }
+        redrawPending = nativeTakeDamage(handle, redrawPending)
+        // on_frame can select either renderer. Decide after stepping rather than
+        // from the mode before the callback.
         if (nativeIsGpuMode(handle) == 1) {
-            if (gpuRenderer == null && !initGpuRenderer(handle, holder.surface) && !prepareCpuFallback()) return
-            val renderer = gpuRenderer
-            if (nativeIsGpuMode(handle) == 1 && renderer != null) {
-                var admission = BurinGles3Renderer.Admission.BUSY
-                while (live() && admission == BurinGles3Renderer.Admission.BUSY)
-                    admission = renderer.awaitAdmission(100)
-                if (!live()) { abort(); return }
-                when (admission) {
-                    BurinGles3Renderer.Admission.BUSY -> { abort(); return }
-                    BurinGles3Renderer.Admission.FAILED -> if (!prepareCpuFallback()) return
-                    BurinGles3Renderer.Admission.READY -> {
-                        if (presentGpuInstanced(handle, renderer, synchronous = true, keepWaiting = ::live)) return
-                        if (!live()) { abort(); return }
-                        if (!prepareCpuFallback()) return
-                    }
-                }
-            }
+            legacyRedrawError = "Synchronous legacy redraw is unavailable in GPU mode; deferred to async presentation"
+            markRedrawPending()
+            return
         }
+
         while (live() && gpuRenderer?.retireWithin(100) == false) {}
         if (!live()) { abort(); return }
         gpuRenderer = null
+        eglRetireStartedNs = 0L
+        clearGpuWaitState()
         val completion = redrawCompletions.snapshot()
         while (live()) {
             if (presentCurrentFramebuffer(handle)) {
                 redrawPending = false
                 cpuFallbackPending = false
-                asyncFailureStartedNs = 0L
+                legacyRedrawError = null
                 redrawCompletions.presented(completion)
                 return
             }
@@ -284,29 +331,35 @@ class BurinHostView(context: Context) : SurfaceView(context),
      */
     fun attachNativeSession(sessionHandle: Long, takeOwnership: Boolean = false) {
         val prev = nativeHandle
+        val liveSurface = surfaceExists && surfaceAttached && holder.surface?.isValid == true
         if (prev != sessionHandle) {
-            cpuFallbackPending = false
-            asyncFailureStartedNs = 0L
+            clearRecoveryState()
             // The surface still exists. Its redraw waiters belong to the next
             // session frame, while an old in-flight swap must not finish them.
-            if (sessionHandle != 0L && surfaceAttached) redrawCompletions.invalidate()
+            if (sessionHandle != 0L && liveSurface && !lifecycleTerminated) redrawCompletions.invalidate()
             else redrawCompletions.cancel()
-        }
-        if (prev != 0L && prev != sessionHandle) {
-            if (ownsNativeSession) {
-                nativeDestroy(prev)
-            } else {
-                nativeSurfaceDetach(prev)
+            if (prev != 0L) {
+                if (ownsNativeSession) {
+                    nativeDestroy(prev)
+                } else {
+                    nativeSurfaceDetach(prev)
+                }
             }
-        }
-        requestRedraw()
-        nativeHandle = sessionHandle
-        ownsNativeSession = takeOwnership
-        if (prev != sessionHandle) {
             // Atlas generation numbers belong to one native session.
             gpuRenderer?.retire()
             systemFontsLoaded = false
             resetA11yProjectionState(notify = prev != 0L || sessionHandle != 0L)
+        }
+        nativeHandle = sessionHandle
+        ownsNativeSession = takeOwnership
+        markRedrawPending()
+        if (sessionHandle == 0L) {
+            running = false
+            Choreographer.getInstance().removeFrameCallback(this)
+        } else if (prev != sessionHandle && liveSurface && lifecycleActive && !lifecycleTerminated && !running) {
+            running = true
+            lastFrameNs = System.nanoTime()
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
@@ -323,15 +376,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return nativeHandle
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        cpuFallbackPending = false
-        asyncFailureStartedNs = 0L
-        presentationError = null
-        surfaceAttached = false
+    private fun admitSurface(holder: SurfaceHolder, pxWidth: Int, pxHeight: Int) {
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
-        val logicalW = (width / dpr).toInt().coerceAtLeast(1)
-        val logicalH = (height / dpr).toInt().coerceAtLeast(1)
-        val handle = ensureNativeSession(logicalW, logicalH, dpr)
+        val logicalW = (pxWidth / dpr).toInt().coerceAtLeast(1)
+        val logicalH = (pxHeight / dpr).toInt().coerceAtLeast(1)
+        val handle = if (nativeHandle != 0L) nativeHandle
+            else if (ownsNativeSession) ensureNativeSession(logicalW, logicalH, dpr)
+            else 0L
         if (handle == 0L) {
             failPresentation("Native surface session creation failed")
             return
@@ -344,8 +395,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         surfaceAttached = true
         fbWidth = logicalW
         fbHeight = logicalH
-        surfacePxWidth = width.coerceAtLeast(1)
-        surfacePxHeight = height.coerceAtLeast(1)
+        surfacePxWidth = pxWidth.coerceAtLeast(1)
+        surfacePxHeight = pxHeight.coerceAtLeast(1)
 
         if (ownsNativeSession && !systemFontsLoaded) {
             nativeLoadSystemFonts(handle)
@@ -353,6 +404,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         gpuRenderer?.release()
         gpuRenderer = null
+        clearRecoveryState()
         val wantGpu = preferGpuInstanced || nativeIsGpuMode(handle) == 1
         if (wantGpu) {
             if (!initGpuRenderer(handle, holder.surface)) {
@@ -371,15 +423,30 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 cachedImeVisible
             )
         }
-        requestRedraw()
-        running = lifecycleActive
-        lastFrameNs = System.nanoTime()
-        if (running) Choreographer.getInstance().postFrameCallback(this)
+        markRedrawPending()
+        running = lifecycleActive && !lifecycleTerminated && holder.surface.isValid
+        if (running) {
+            lastFrameNs = System.nanoTime()
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        clearRecoveryState()
+        surfaceExists = true
+        surfaceAttached = false
+        admitSurface(holder, width, height)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (!surfaceExists || !holder.surface.isValid) return
+        if (!surfaceAttached) {
+            if (nativeHandle == 0L && !ownsNativeSession) return
+            admitSurface(holder, width, height)
+            return
+        }
         val handle = nativeHandle
-        if (handle == 0L || !surfaceAttached) return
+        if (handle == 0L) return
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         val logicalW = (width / dpr).toInt().coerceAtLeast(1)
         val logicalH = (height / dpr).toInt().coerceAtLeast(1)
@@ -393,11 +460,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
         fbWidth = logicalW
         fbHeight = logicalH
         val retry = presentationError != null
-        cpuFallbackPending = false
-        asyncFailureStartedNs = 0L
-        presentationError = null
-        requestRedraw()
-        if (retry && lifecycleActive && surfaceAttached && holder.surface.isValid) {
+        if (retry) clearRecoveryState()
+        else cpuFallbackPending = false
+        markRedrawPending()
+        if (retry && lifecycleActive && !lifecycleTerminated && surfaceAttached && !running) {
             running = true
             lastFrameNs = System.nanoTime()
             Choreographer.getInstance().postFrameCallback(this)
@@ -405,8 +471,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceExists = false
         surfaceAttached = false
         running = false
+        eglRetireStartedNs = 0L
+        clearGpuWaitState()
         redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
@@ -426,8 +495,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     fun destroy() {
+        surfaceExists = false
         surfaceAttached = false
         running = false
+        eglRetireStartedNs = 0L
+        clearGpuWaitState()
         redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
@@ -453,17 +525,19 @@ class BurinHostView(context: Context) : SurfaceView(context),
         else if (lifecycleState == LIFECYCLE_FOREGROUND) lifecycleTerminated = false
         if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) lifecycleActive = false
         else if (lifecycleState == LIFECYCLE_FOREGROUND) lifecycleActive = true
-        if (lifecycleState == LIFECYCLE_FOREGROUND) requestRedraw()
+        if (lifecycleState == LIFECYCLE_FOREGROUND) markRedrawPending()
         val handle = nativeHandle
         if (handle != 0L) {
             nativeOnLifecycle(handle, lifecycleState)
         }
         if (lifecycleState == LIFECYCLE_BACKGROUND || lifecycleState == LIFECYCLE_TERMINATED) {
-            asyncFailureStartedNs = 0L
+            eglRetireStartedNs = 0L
+            if (lifecycleState == LIFECYCLE_BACKGROUND) pauseGpuWait()
+            else clearGpuWaitState()
             running = false
             if (lifecycleState == LIFECYCLE_TERMINATED) redrawCompletions.cancel()
             Choreographer.getInstance().removeFrameCallback(this)
-        } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && surfaceAttached &&
+        } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && surfaceExists && surfaceAttached &&
             presentationError == null && holder.surface?.isValid == true && handle != 0L) {
             running = true
             lastFrameNs = System.nanoTime()
@@ -486,7 +560,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     override fun doFrame(frameTimeNanos: Long) {
         val handle = nativeHandle
-        if (!running || !lifecycleActive || !surfaceAttached || presentationError != null || handle == 0L) return
+        if (!running || !lifecycleActive || !surfaceExists || !surfaceAttached ||
+            presentationError != null || handle == 0L) return
         val dtNs = (frameTimeNanos - lastFrameNs).coerceIn(0L, 100_000_000L)
         lastFrameNs = frameTimeNanos
         // Keep polling live embedders, springs and accessibility. Only output
@@ -500,12 +575,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
             failPresentation("Native frame preparation failed")
             return
         }
-        if (cpuFallbackPending && asyncFailureStartedNs == 0L) asyncFailureStartedNs = System.nanoTime()
         if (cpuFallbackPending && nativeIsGpuMode(handle) == 1) {
             failPresentation("Application selected GPU again before CPU fallback was presented")
             return
         }
-        if (!cpuFallbackPending && nativeIsGpuMode(handle) == 1) asyncFailureStartedNs = 0L
         redrawPending = nativeTakeDamage(handle, redrawPending)
         val a11yGen = nativeA11yGetGeneration(handle)
         val a11yHash = nativeA11yGetContentHash(handle)
@@ -521,38 +594,71 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (surface != null && surface.isValid) {
             val nativeGpu = nativeIsGpuMode(handle) == 1
             if (nativeGpu && gpuRenderer?.retiring != true) {
+                eglRetireStartedNs = 0L
                 if (gpuRenderer == null && !initGpuRenderer(handle, surface)) {
+                    clearGpuWaitState()
                     if (!fallbackToCpu(handle)) return
                 }
                 val renderer = gpuRenderer
-                if (renderer != null && nativeIsGpuMode(handle) == 1 &&
-                    (redrawPending || renderer.needsAttention)) {
-                    if (!presentGpuInstanced(handle, renderer)) {
-                        redrawPending = true
-                        if (!fallbackToCpu(handle)) return
+                if (renderer != null && nativeIsGpuMode(handle) == 1) {
+                    val presents = renderer.completedPresents
+                    if (presents != lastGpuPresentCount) {
+                        lastGpuPresentCount = presents
+                        gpuWaitElapsedNs = 0L
+                        gpuWaitSampleNs = 0L
+                    }
+                    val waitingBefore = renderer.state != BurinGles3Renderer.Admission.FAILED &&
+                        (redrawPending || renderer.needsAttention ||
+                            renderer.state == BurinGles3Renderer.Admission.BUSY ||
+                            redrawCompletions.hasPending())
+                    if (waitingBefore && trackGpuWaitExpired()) {
+                        if (renderer.retire()) gpuRenderer = null
+                        clearGpuWaitState()
+                        failPresentation("GPU presentation watchdog expired")
+                        return
+                    }
+                    if (redrawPending || renderer.needsAttention) {
+                        if (!presentGpuInstanced(handle, renderer)) {
+                            redrawPending = true
+                            clearGpuWaitState()
+                            if (!fallbackToCpu(handle)) return
+                        }
+                    }
+                    if (gpuRenderer === renderer && !renderer.retiring && nativeIsGpuMode(handle) == 1) {
+                        val waitingAfter = renderer.state != BurinGles3Renderer.Admission.FAILED &&
+                            (redrawPending || renderer.needsAttention ||
+                                renderer.state == BurinGles3Renderer.Admission.BUSY ||
+                                redrawCompletions.hasPending())
+                        if (waitingAfter) {
+                            if (gpuWaitSampleNs == 0L) gpuWaitSampleNs = System.nanoTime()
+                        } else {
+                            gpuWaitElapsedNs = 0L
+                            gpuWaitSampleNs = 0L
+                        }
                     }
                 }
             } else if (gpuRenderer?.retire() != false) {
                 // Never lock the CPU canvas while EGL still owns this surface.
                 gpuRenderer = null
+                eglRetireStartedNs = 0L
+                clearGpuWaitState()
                 if (!nativeGpu && redrawPending) {
-                    // Retain damage when a surface is temporarily unable to post.
+                    // Retain damage and completion tickets across valid CPU-post outages.
                     val completion = redrawCompletions.snapshot()
                     redrawPending = !presentCurrentFramebuffer(handle)
                     if (!redrawPending) {
                         cpuFallbackPending = false
-                        asyncFailureStartedNs = 0L
                         redrawCompletions.presented(completion)
-                    } else if (asyncFailureStartedNs == 0L) {
-                        asyncFailureStartedNs = System.nanoTime()
                     }
                 }
+            } else {
+                clearGpuWaitState()
+                if (eglRetireStartedNs == 0L) eglRetireStartedNs = System.nanoTime()
+                if (System.nanoTime() - eglRetireStartedNs >= TimeUnit.SECONDS.toNanos(2)) {
+                    failPresentation("EGL retirement watchdog expired")
+                    return
+                }
             }
-        }
-        if (asyncFailureStartedNs != 0L &&
-            System.nanoTime() - asyncFailureStartedNs >= TimeUnit.SECONDS.toNanos(2)) {
-            failPresentation("CPU presentation recovery watchdog expired")
-            return
         }
         if (running) Choreographer.getInstance().postFrameCallback(this)
     }
@@ -573,7 +679,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
         gpuRenderer?.retire()
         if (nativeSetGpuMode(handle, false) == 0) {
             cpuFallbackPending = true
-            if (asyncFailureStartedNs == 0L) asyncFailureStartedNs = System.nanoTime()
             redrawPending = true
             return true
         }
@@ -597,11 +702,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (vsSrc.isNullOrEmpty() || fsSrc.isNullOrEmpty()) return false
         if (nativeIsGpuMode(handle) != 1 && nativeSetGpuMode(handle, true) != 0) return false
         gpuRenderer = BurinGpuPresenter(surface, vsSrc, fsSrc)
+        lastGpuPresentCount = 0L
         return true
     }
 
-    private fun presentGpuInstanced(handle: Long, renderer: BurinGpuPresenter, synchronous: Boolean = false,
-                                    keepWaiting: () -> Boolean = { false }): Boolean {
+    private fun presentGpuInstanced(handle: Long, renderer: BurinGpuPresenter): Boolean {
         // A busy worker owns both direct buffers. Skip the snapshot, not input
         // or accessibility. The next available tick copies current state.
         when (renderer.state) {
@@ -633,15 +738,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 post { redrawCompletions.presented(completion) }
                 Unit
             }
-        }
-        if (synchronous) {
-            val ok = renderer.submitAndWait(surfacePxWidth, surfacePxHeight, fbWidth.toFloat(), fbHeight.toFloat(),
-                instanceBuffer, drawCount, if (atlasChanged == 1) atlasBuffer else null, atlasMeta, 100, keepWaiting)
-            if (ok) {
-                redrawPending = false
-                redrawCompletions.presented(completion)
-            }
-            return ok
         }
         renderer.submit(
             surfacePxWidth,
@@ -1273,6 +1369,8 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
     private val renderer = BurinGles3Renderer()
     @Volatile var state = BurinGles3Renderer.Admission.BUSY
         private set
+    @Volatile var completedPresents = 0L
+        private set
     // Published by the volatile READY transition. A fence timeout returns
     // the buffer lease without delivering the submitted snapshot.
     private var retry = false
@@ -1327,7 +1425,10 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
                     }
                     retry = false
                     val ok = renderer.drawFrame(pxW, pxH, logicalW, logicalH, instances, count)
-                    if (ok) presented?.invoke()
+                    if (ok) {
+                        completedPresents++
+                        presented?.invoke()
+                    }
                     ok
                 }
             }
@@ -1399,6 +1500,9 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
 
     // SurfaceHolder requires all drawing to end before surfaceDestroyed returns.
     // Only the lifecycle barrier waits. The worker never waits for the UI.
+    // Redraw and retirement watchdogs do not bound native driver teardown: if an
+    // existing eglSwapBuffers is genuinely wedged, release() must still wait for
+    // EGL thread ownership to finish before surfaceDestroyed returns.
     fun release() {
         retire()
         var interrupted = false
@@ -1717,6 +1821,8 @@ internal class BurinRedrawCompletions {
     fun request(callback: Runnable) {
         pending.add(++request to callback)
     }
+
+    fun hasPending(): Boolean = pending.isNotEmpty()
 
     fun snapshot(): Ticket? = if (pending.isEmpty()) null else Ticket(surface, request)
 

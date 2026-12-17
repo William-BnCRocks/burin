@@ -168,6 +168,7 @@ static void burin_android_session_reset_fields(BurinAndroidSession *s) {
     if (s->rgba) {
         free(s->rgba);
         s->rgba = NULL;
+        s->rgba_generation++;
     }
     s->rgba_cap = 0;
     s->physical_callback_framebuffer = 0;
@@ -239,6 +240,7 @@ static int burin_android_session_init_in_place(
     memset(&s->cb, 0, sizeof(s->cb));
     s->low_memory = 0;
     s->surface_attached = 0;
+    s->physical_callback_framebuffer = 0;
 
     if (cfg) s->cfg = *cfg;
     if (cb) {
@@ -305,6 +307,7 @@ static int burin_android_session_init_in_place(
             burin_android_session_reset_fields(s);
             return -2;
         }
+        s->rgba_generation++;
     }
 
     s->surface_attached = 1U;
@@ -340,9 +343,11 @@ void burin_android_session_set_callbacks(
     void                       *user_data
 ) {
     if (!session || !session->initialized) return;
-    // Replacement ends the previous context's lifetime unconditionally.
+    // Replacement ends the previous context's lifetime unconditionally and
+    // clears any prior physical framebuffer opt-in so a new writer starts logical.
     // step_frame checks the new writer's capacity before handing out pixels.
     session->history_valid = 0;
+    session->physical_callback_framebuffer = 0;
     if (cb) {
         session->cb = *cb;
     } else {
@@ -505,8 +510,15 @@ int burin_android_session_framebuffer_dimensions(const BurinAndroidSession *s, u
  * same buffer. Write backwards when expanding and forwards when shrinking. */
 static void burin_android_expand_callback(BurinAndroidSession *s, uint32_t lw, uint32_t lh) {
     uint32_t pw, ph;
-    if (!burin_android_cpu_size(s, &pw, &ph)) return;
+    size_t physical_bytes = burin_android_cpu_size(s, &pw, &ph);
+    size_t logical_bytes = burin_android_framebuffer_size(lw, lh, 1, NULL, NULL);
+    if (!physical_bytes || !logical_bytes || !s->rgba ||
+        physical_bytes > s->rgba_cap || logical_bytes > s->rgba_cap) return;
     if (pw == lw && ph == lh) return;
+    if (!((pw >= lw && ph >= lh) || (pw <= lw && ph <= lh))) {
+        burin_android_raster(s, NULL, 0U);
+        return;
+    }
     size_t count = (size_t)pw * ph;
     for (size_t step = 0; step < count; ++step) {
         size_t pixel = pw >= lw && ph >= lh ? count - step - 1 : step;
@@ -528,17 +540,21 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
     if (s->cb.on_frame) {
         uint8_t *cpu_fb = NULL;
         const uint32_t callback_w = s->rt.width, callback_h = s->rt.height;
+        uint32_t callback_pw = 0, callback_ph = 0;
         const int logical_pixels = !s->physical_callback_framebuffer;
         if (!s->gpu_instanced) {
-            uint32_t pw, ph;
-            if (!burin_android_cpu_size(s, &pw, &ph)) return -2;
+            size_t physical_bytes = burin_android_cpu_size(s, &callback_pw, &callback_ph);
+            if (!physical_bytes) return -2;
             if (logical_pixels) {
                 size_t logical_bytes = burin_android_framebuffer_size(callback_w, callback_h, 1, NULL, NULL);
-                if (burin_android_reserve_rgba(s, logical_bytes) != 0) return -2;
+                if (!logical_bytes) return -2;
+                size_t needed = logical_bytes > physical_bytes ? logical_bytes : physical_bytes;
+                if (burin_android_reserve_rgba(s, needed) != 0) return -2;
                 cpu_fb = s->rgba;
                 (void)burin_rasterize_instances_rgba_for_display(NULL, 0, s->atlas, cpu_fb,
                     callback_w, callback_h, 1, 0.067f, 0.075f, 0.090f, 1.0f);
             } else {
+                if (burin_android_reserve_rgba(s, physical_bytes) != 0) return -2;
                 cpu_fb = s->rgba;
                 burin_android_raster(s, NULL, 0U);
             }
@@ -557,9 +573,21 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
         );
         if (!s->gpu_instanced && s->rgba && instances && instance_count > 0) {
             burin_android_raster(s, instances, instance_count);
-        } else if (!s->gpu_instanced && s->rgba && logical_pixels) {
-            if (cpu_fb == s->rgba && callback_buffer_generation == s->rgba_generation) burin_android_expand_callback(s, callback_w, callback_h);
-            else burin_android_raster(s, NULL, 0U);
+        } else if (!s->gpu_instanced && s->rgba) {
+            uint32_t current_pw = 0, current_ph = 0;
+            const int same_geometry = cpu_fb != NULL &&
+                cpu_fb == s->rgba &&
+                callback_buffer_generation == s->rgba_generation &&
+                s->rt.width == callback_w &&
+                s->rt.height == callback_h &&
+                burin_android_cpu_size(s, &current_pw, &current_ph) != 0 &&
+                current_pw == callback_pw &&
+                current_ph == callback_ph;
+            if (!same_geometry) {
+                burin_android_raster(s, NULL, 0U);
+            } else if (logical_pixels) {
+                burin_android_expand_callback(s, callback_w, callback_h);
+            }
         }
         /* CPU callbacks may paint arbitrary pixels without any instances. */
         if (!s->gpu_instanced || burin_android_draw_changed(s, instances, instance_count))
