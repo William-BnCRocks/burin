@@ -94,7 +94,7 @@ fn renderHtml(s: Scene) !void {
     html_size = @intCast(end - start);
 }
 
-export fn init(scene_id: u32) u32 {
+pub export fn init(scene_id: u32) u32 {
     scene = null;
     previous = 0;
     html_size = 0;
@@ -114,7 +114,7 @@ fn setText(id: u32, text: []const u8) void {
     patch_count += 1;
 }
 
-export fn frame(tick: u32, selection: u32, x_permille: u32, y_permille: u32, width: u32, height: u32) u32 {
+pub export fn frame(tick: u32, selection: u32, x_permille: u32, y_permille: u32, width: u32, height: u32) u32 {
     patch_count = 0;
     const s = scene orelse return 0;
     if (selection >= 4 or width == 0 or height == 0) return 0;
@@ -531,4 +531,15 @@ test "standalone workloads project an Etch island and stream bounded draw lists 
         }
         try expect(frame(0, 0, 0, 0, 0, 480) == 0 and patches_len() == 0);
     }
+}
+
+pub fn currentName(selection: u32) []const u8 {
+    return name(scene.?, selection);
+}
+pub fn currentMetric() []const u8 {
+    const p = &patches[patch_count - 1];
+    return p.text[0..p.text_len];
+}
+pub fn records() [*]const Instance {
+    return &instances;
 }

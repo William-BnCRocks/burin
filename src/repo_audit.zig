@@ -150,6 +150,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         {
             return "zig build test-wasm";
         }
+        if (std.mem.eql(u8, name, "live_workload.zig")) return "sh tests/live_refresh/native.sh linux";
         if (std.mem.eql(u8, name, "web_workloads.zig")) return "zig build web-workloads";
         if (std.mem.eql(u8, name, "bench.zig")) {
             return "zig build bench";
@@ -169,6 +170,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
     }
     if (std.mem.startsWith(u8, rel_path, "hosts/web/")) return "zig build test-web";
     if (std.mem.startsWith(u8, rel_path, "hosts/windows/")) return "zig build audit (win32-c11)";
+    if (std.mem.eql(u8, rel_path, "hosts/apple_live.h") or std.mem.eql(u8, rel_path, "hosts/apple_live.m")) return "bash tests/apple_live.sh mac pilot";
     if (std.mem.eql(u8, rel_path, "hosts/apple_component_snapshot.h")) return "ci: macos-objc + ios-simulator-objc";
     if (std.mem.eql(u8, rel_path, "hosts/ios/burin_ios_fb_test.c")) return "zig build audit (ios-fb-test)";
     if (std.mem.startsWith(u8, rel_path, "hosts/ios/")) return "ci: ios-simulator-objc";
