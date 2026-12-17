@@ -43,3 +43,27 @@ to post, and the changed label on offer ticks. Durations are nanoseconds.
 The report emits p50, p95, p99 and max in milliseconds, excluding the
 absent first interval and non-offer exchanges. TextView layout and
 composition happen later. Callback rates describe the emulator as run.
+
+## Remote delivery
+
+Build with `LIVE_REMOTE=1 sh tests/live_modules.sh` and
+`sh tests/live_refresh/native.sh android` using the same mobile interpreter.
+Run `python3 tests/live_refresh/peer.py out 19301 --remote` with the same
+fixtures on the serving runner. Forward the test host's loopback port to
+that peer. Keep the emulator's device-side port 18904 reserved for this run.
+
+```sh
+LIVE_REMOTE=1 STAGED=true PEER_PORT=19301 RESULTS=out/android-staged \
+    SURFACE_WIDTH=2560 SURFACE_HEIGHT=1440 sh tests/android_live/run.sh
+```
+
+Repeat with STAGED=false for blocking delivery and a different results
+directory. To test UHD, use 3840×2160. Android must allocate the requested
+Surface buffer dimensions, though the compositor scales it to the window.
+A remote run uses the initial embedded behavior and receives subsequent
+Wasm bytes through the socket. With staging, a worker requests a module
+32 ticks before each offer. The callback checks readiness and installs the
+module, then the worker sends the acknowledgement. Late data fails the run.
+Each sample appends launch cost in nanoseconds and network transfer time
+in milliseconds. Transfer overlaps work in staged mode. Callback misses
+use 255 intervals per run, including refresh rate limits and emulator load.

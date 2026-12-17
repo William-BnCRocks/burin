@@ -77,6 +77,7 @@ static gboolean advance(GtkWidget *widget, GdkFrameClock *clock, gpointer data) 
     if (pending || tick == 256)
         return G_SOURCE_CONTINUE;
     started = g_get_monotonic_time();
+    if (fd >= 0 && tick % 64 == 0 && getenv("LIVE_STAGED") && live_begin(fd)) g_error("Prefetch failed");
     offer = fd >= 0 && tick % 64 == 32;
     if (offer && live_exchange(fd) != 0)
         g_error("Exchange failed at %u", tick);
@@ -138,7 +139,7 @@ int main(int argc, char **argv) {
     gtk_init(&argc, &argv);
     if (live_init(argv[1], scene, width, height))
         g_error("Could not initialize");
-    if (changing && (fd = live_connect(18905)) < 0)
+    if (changing && (fd = live_connect(getenv("LIVE_PORT") ? atoi(getenv("LIVE_PORT")) : 18905)) < 0)
         g_error("Peer");
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_decorated(GTK_WINDOW(window), FALSE);
@@ -178,6 +179,7 @@ int main(int argc, char **argv) {
     puts(
         "tick,generation,count,offer,start_us,exchange_us,step_us,paint_us,work_us,interval_us,end_us");
     gtk_main();
+    if (fd >= 0 && getenv("LIVE_STAGED") && live_end(fd)) g_error("ACK failed");
     if (fd >= 0)
         close(fd);
     live_close();

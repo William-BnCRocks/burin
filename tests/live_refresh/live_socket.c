@@ -1,4 +1,4 @@
-// Blocking loopback benchmark only. Count the entire exchange against the slot.
+// Common transport for resident and remote benchmark modes.
 #include "live.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -9,6 +9,13 @@
 int live_connect(unsigned port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one)) {
+        close(fd);
+        return -1;
+    }
+#endif
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
@@ -24,8 +31,12 @@ int live_connect(unsigned port) {
 }
 
 static int transfer(int fd, unsigned char *buf, size_t n, int writing) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags = MSG_NOSIGNAL;
+#endif
     while (n) {
-        ssize_t result = writing ? send(fd, buf, n, 0) : recv(fd, buf, n, 0);
+        ssize_t result = writing ? send(fd, buf, n, flags) : recv(fd, buf, n, 0);
         if (result < 0 && errno == EINTR) continue;
         if (result <= 0) return -1;
         buf += result;
@@ -34,6 +45,11 @@ static int transfer(int fd, unsigned char *buf, size_t n, int writing) {
     return 0;
 }
 
+#ifndef LIVE_REMOTE
+int live_begin(int fd) { (void)fd; return -1; }
+int live_end(int fd) { (void)fd; return 0; }
+double live_transfer_ms(void) { return 0; }
+
 int live_exchange(int fd) {
     unsigned char packet[96], ack[96], seq = (unsigned char)live_generation();
     if (transfer(fd, &seq, 1, 1) || transfer(fd, packet, sizeof packet, 0)) return -1;
@@ -41,3 +57,4 @@ int live_exchange(int fd) {
     if (status) return status;
     return transfer(fd, ack, sizeof ack, 1);
 }
+#endif

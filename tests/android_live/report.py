@@ -25,8 +25,16 @@ for line in Path(sys.argv[1]).read_text().splitlines():
             raise ValueError(f"bad state at {key}, tick {tick}")
         if bool(s[9]) != offer or (s[5] > 0) != offer:
             raise ValueError(f"bad exchange at {key}, tick {tick}")
+        expected_launch = row["delivery"] == "staged" and tick % 64 == 0
+        if (s[10] > 0) != expected_launch:
+            raise ValueError(f"bad staging at {key}, tick {tick}")
+    row["network_ms"] = [round(s[11], 3) for s in samples if s[11]]
+    launches = [s[10] for s in samples if s[10]]
+    row["launch"] = summary(launches) if launches else []
     intervals = [s[3] for s in samples[1:]]
     row["callbacksPerSecond"] = round(1e9 * len(intervals) / sum(intervals), 2)
+    row["interval_over_120"] = sum(ns * 120 > 1e9 for ns in intervals)
+    row["interval_over_144"] = sum(ns * 144 > 1e9 for ns in intervals)
     row["interval"] = summary(intervals)
     for i, name in enumerate(("dispatch", "exchange", "step", "canvas", "slot"), 4):
         values = [s[i] for s in samples if i != 5 or s[5]]

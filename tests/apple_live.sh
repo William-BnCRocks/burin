@@ -21,5 +21,5 @@ case "${1:-}" in
       "${flags[@]}" "$dir/liblive-wasm-ios.a" -framework UIKit -o "$dest/ios"
     xcrun simctl spawn "$SIMULATOR_ID" "$(cd "$dest" && pwd)/ios" "${params[@]}"
     ;;
-  *) echo 'usage: bash tests/apple_live.sh mac|ios [pilot|full]' >&2; exit 1 ;;
+  *) echo 'usage: bash tests/apple_live.sh mac|ios [pilot|full|remote|remote-pilot]' >&2; exit 1 ;;
 esac

@@ -34,8 +34,7 @@
 #define LOAD(f)                                                                                        \
     __typeof__(&f) f##_ptr = (__typeof__(&f))GetProcAddress(library, #f);                              \
     REQUIRE(f##_ptr)
-#define WIDTH 1920
-#define HEIGHT 1080
+static unsigned WIDTH = 1920, HEIGHT = 1080, adapter = 0;
 
 typedef struct {
     float rect[4], radii[4], color[4], border[4], shadow[4], clip[4];
@@ -59,7 +58,7 @@ static void transfer(SOCKET s, unsigned char *data, int size, int writing) {
     }
 }
 
-static SOCKET connect_peer(void) {
+static SOCKET connect_peer(unsigned short port) {
     WSADATA data;
     REQUIRE(!WSAStartup(MAKEWORD(2, 2), &data));
     SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -69,10 +68,32 @@ static SOCKET connect_peer(void) {
     REQUIRE(!setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (char *)&ms, sizeof ms));
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(18906);
+    addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     REQUIRE(!connect(fd, (struct sockaddr *)&addr, sizeof addr));
     return fd;
+}
+
+// Only this worker reads from the socket. All VM actions stay on the owner thread.
+typedef struct {
+    SOCKET fd;
+    unsigned char seq;
+    unsigned char packet[96 + 65536];
+    unsigned size;
+    int64_t network_us;
+} Delivery;
+static DWORD WINAPI fetch(void *arg) {
+    Delivery *job = arg;
+    int64_t started = micros();
+    transfer(job->fd, &job->seq, 1, 1);
+    transfer(job->fd, job->packet, 64, 0);
+    uint32_t len;
+    memcpy(&len, job->packet + 12, sizeof len);
+    REQUIRE(len > 32 && len <= sizeof job->packet - 64);
+    transfer(job->fd, job->packet + 64, (int)len, 0);
+    job->size = 64 + len;
+    job->network_us = micros() - started;
+    return 0;
 }
 
 static HWND window, title, entry;
@@ -118,7 +139,17 @@ static void update_controls(const WCHAR *text) {
 #include "draw.inc"
 
 int main(int argc, char **argv) {
-    REQUIRE(argc == 6);
+    REQUIRE(argc == 6 || argc == 10);
+    int remote = argc == 10;
+    int port = 18906;
+    if (remote) {
+        WIDTH = (unsigned)atoi(argv[6]);
+        HEIGHT = (unsigned)atoi(argv[7]);
+        adapter = (unsigned)atoi(argv[8]);
+        port = atoi(argv[9]);
+        REQUIRE(WIDTH > 0 && WIDTH <= 3840 && HEIGHT > 0 && HEIGHT <= 2160);
+        REQUIRE(port > 0 && port <= 65535);
+    }
     REQUIRE(QueryPerformanceFrequency(&frequency));
     HMODULE library = LoadLibraryA(argv[1]);
     REQUIRE(library);
@@ -129,9 +160,15 @@ int main(int argc, char **argv) {
     LOAD(live_label);
     LOAD(live_metric);
     LOAD(live_close);
-    LOAD(live_offer);
+    __typeof__(&live_offer) local_offer =
+        (__typeof__(&live_offer))GetProcAddress(library, "live_offer");
+    __typeof__(&live_deliver) deliver =
+        (__typeof__(&live_deliver))GetProcAddress(library, "live_deliver");
+    REQUIRE(remote ? deliver != NULL : local_offer != NULL);
     LOAD(live_calls);
     int scene = atoi(argv[3]), mode = atoi(argv[4]), changing = atoi(argv[5]);
+    REQUIRE(scene >= 0 && scene <= 1 && mode >= 0 && mode <= 2);
+    REQUIRE(changing >= 0 && changing <= (remote ? 2 : 1));
     REQUIRE(live_init_ptr(argv[2], scene, WIDTH, HEIGHT) == 0);
     if (mode != 2)
         create_controls();
@@ -139,19 +176,43 @@ int main(int argc, char **argv) {
         init_d2d(mode);
     else
         init_gdi();
-    SOCKET fd = changing ? connect_peer() : INVALID_SOCKET;
-    puts(
-        "tick,generation,count,offer,start_us,exchange_us,step_us,paint_us,work_us,interval_us,end_us");
+    SOCKET fd = changing ? connect_peer((unsigned short)port) : INVALID_SOCKET;
+    Delivery job = {.fd = fd};
+    HANDLE worker = NULL;
+    int staged = remote && changing == 2;
+    puts("tick,generation,count,offer,start_us,exchange_us,step_us,paint_us,work_us,interval_us,end_us,"
+         "launch_us,network_us");
     int64_t last = 0;
     char old[96] = {0};
     for (unsigned tick = 0; tick < 256; tick++) {
         int64_t start = micros();
+        int64_t launch_us = 0, network_us = 0;
+        if (staged && tick % 64 == 0) {
+            job.seq = (unsigned char)live_generation_ptr();
+            worker = CreateThread(NULL, 0, fetch, &job, 0, NULL);
+            REQUIRE(worker);
+            launch_us = micros() - start;
+        }
         int offer = changing && tick % 64 == 32;
         if (offer) {
-            unsigned char seq = (unsigned char)live_generation_ptr(), request[96], ack[96];
-            transfer(fd, &seq, 1, 1);
-            transfer(fd, request, 96, 0);
-            REQUIRE(!live_offer_ptr(request, ack));
+            unsigned char ack[96];
+            if (remote) {
+                if (staged) {
+                    REQUIRE(WaitForSingleObject(worker, 0) == WAIT_OBJECT_0);
+                    CloseHandle(worker);
+                    worker = NULL;
+                } else {
+                    job.seq = (unsigned char)live_generation_ptr();
+                    fetch(&job);
+                }
+                network_us = job.network_us;
+                REQUIRE(!deliver(job.packet, job.size, ack));
+            } else {
+                unsigned char seq = (unsigned char)live_generation_ptr(), request[96];
+                transfer(fd, &seq, 1, 1);
+                transfer(fd, request, 96, 0);
+                REQUIRE(!local_offer(request, ack));
+            }
             transfer(fd, ack, 96, 1);
         }
         int64_t ready = micros();
@@ -174,8 +235,9 @@ int main(int argc, char **argv) {
         else
             draw_gdi(records, n);
         int64_t end = micros();
-        printf("%u,%u,%u,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", tick, gen, n, offer, start,
-               ready - start, step - ready, end - step, end - start, last ? end - last : 0, end);
+        printf("%u,%u,%u,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", tick, gen, n, offer, start,
+               ready - start, step - ready, end - step, end - start, last ? end - last : 0, end,
+               launch_us, network_us);
         last = end;
     }
     if (changing) {

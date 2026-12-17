@@ -24,6 +24,7 @@ import org.json.JSONObject;
 public final class Refresh extends Activity implements SurfaceHolder.Callback, Choreographer.FrameCallback {
     static { System.loadLibrary("refresh"); }
     static native int open(int scene, int width, int height, boolean live);
+    static native int stage();
     static native int exchange();
     static native int step(int tick);
     static native ByteBuffer records();
@@ -31,7 +32,8 @@ public final class Refresh extends Activity implements SurfaceHolder.Callback, C
     static native String metric();
     static native int generation();
     static native int calls();
-    static native void finishRun();
+    static native int finishRun();
+    static native double transferMs();
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private SurfaceHolder holder;
@@ -40,7 +42,7 @@ public final class Refresh extends Activity implements SurfaceHolder.Callback, C
     private int run, tick, width, height, mode;
     private long previous;
     private String lastLabel;
-    private boolean active, hardware;
+    private boolean active, hardware, staged;
     private JSONArray samples;
     private BufferedWriter output;
 
@@ -52,12 +54,15 @@ public final class Refresh extends Activity implements SurfaceHolder.Callback, C
         mode = getIntent().getIntExtra("mode", 0);
         int w = getIntent().getIntExtra("width", 640);
         int h = getIntent().getIntExtra("height", 360);
-        root.addView(surface, new FrameLayout.LayoutParams(w, h));
+        staged = getIntent().getBooleanExtra("staged", false);
+        if (w <= 0 || h <= 0 || w > 3840 || h > 2160) throw new IllegalArgumentException("resolution");
+        surface.getHolder().setFixedSize(w, h);
+        root.addView(surface, new FrameLayout.LayoutParams(-1, -1));
         title = new TextView(this);
         title.setTextColor(Color.WHITE);
         title.setBackgroundColor(0xd0101923);
         title.setPadding(12, 8, 12, 8);
-        root.addView(title, new FrameLayout.LayoutParams(w, -2));
+        root.addView(title, new FrameLayout.LayoutParams(-1, -2));
         setContentView(root);
         try {
             output = new BufferedWriter(new FileWriter(new File(getFilesDir(), "refresh-" + mode + ".jsonl")));
@@ -71,6 +76,8 @@ public final class Refresh extends Activity implements SurfaceHolder.Callback, C
             if (w != width || h != height) throw new IllegalStateException("surface resized");
             return;
         }
+        if (w != getIntent().getIntExtra("width", 640) || h != getIntent().getIntExtra("height", 360))
+            throw new IllegalStateException("requested surface was not allocated");
         width = w;
         height = h;
         if (run == 0) begin();
@@ -128,8 +135,14 @@ public final class Refresh extends Activity implements SurfaceHolder.Callback, C
         if (!active) return;
         try {
             long start = System.nanoTime();
+            boolean prefetch = staged && live() && tick % 64 == 0;
+            if (prefetch && stage() != 0) throw new IllegalStateException("staging failed");
+            long launched = prefetch ? System.nanoTime() - start : 0;
             boolean offer = live() && tick % 64 == 32;
-            if (offer && exchange() != 0) throw new IllegalStateException("exchange failed");
+            if (offer) {
+                int result = exchange();
+                if (result != 0) throw new IllegalStateException("exchange " + result + " at tick " + tick);
+            }
             long ready = System.nanoTime();
             int count = step(tick);
             int expected = live() ? 1 + (tick + 32) / 64 : 1;
@@ -148,15 +161,17 @@ public final class Refresh extends Activity implements SurfaceHolder.Callback, C
             samples.put(new JSONArray().put(tick).put(expected).put(count)
                 .put(previous == 0 ? 0 : frameTime - previous).put(start - frameTime)
                 .put(offer ? ready - start : 0).put(prepared - ready).put(posted - prepared)
-                .put(posted - frameTime).put(offer ? name : ""));
+                .put(posted - frameTime).put(offer ? name : "").put(launched)
+                .put(offer ? transferMs() : 0.0));
             previous = frameTime;
             if (++tick < 256) {
                 Choreographer.getInstance().postFrameCallback(this);
                 return;
             }
             active = false;
-            finishRun();
+            if (finishRun() != 0) throw new IllegalStateException("delivery did not finish");
             output.write(new JSONObject().put("scene", run / 2).put("mode", mode()).put("live", live())
+                .put("delivery", live() ? (staged ? "staged" : "blocking") : "control")
                 .put("viewportWidth", getWindow().getDecorView().getWidth())
                 .put("viewportHeight", getWindow().getDecorView().getHeight())
                 .put("width", width).put("height", height).put("hardwareCanvas", hardware)

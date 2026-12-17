@@ -78,16 +78,38 @@ export fn live_step(tick: u32) u32 {
 }
 
 export fn live_offer(packet: *const [96]u8, ack: *[96]u8) c_int {
+    if (@hasDecl(modules, "pins")) return 5;
+    return deliver(packet, ack);
+}
+
+// Keep the approved bytes alive as long as any interpreter can reference them.
+var storage: [4][65536]u8 = undefined;
+
+export fn live_deliver(ptr: [*]const u8, len: u32, ack: *[96]u8) c_int {
+    if (!@hasDecl(modules, "pins") or len <= 96 or len > 96 + 65536) return 5;
+    return deliver(ptr[0..len], ack);
+}
+
+fn deliver(packet: []const u8, ack: *[96]u8) c_int {
     if (!active) return 5;
     const header = v2.MultiplexHeader.fromBytes(packet[0..64], packet[64..]) catch return 6;
     if (header.track != @backingInt(v2.TrackKind.reliable_input) or header.surface_id != 7 or
         header.frame.surface_incarnation != 11 or header.frame.presentation_frame_id != 0 or
         header.frame.hit_test_snapshot_id != 0 or header.frame.action_gen != 0 or header.seq != generation) return 6;
-    const offer = native.Offer.decode(packet[64..]) catch return 6;
+    const offer = native.Offer.decode(packet[64..96]) catch return 6;
     const id = offer.set_id;
     if (offer.region != 9 or offer.incarnation != 42 or offer.expected_generation != generation or id != generation + 1 or id > 5 or
         offer.version.core != 1 or offer.version.schema != 1 or offer.version.revision != id) return 7;
-    session.prepare(packet[64..], .{ .set_id = id, .version = offer.version, .modules = &.{.{ .name = "view", .bytes = modules.bytes[id - 1] }} }) catch return 8;
+    const code = if (@hasDecl(modules, "pins")) blk: {
+        const bytes = packet[96..];
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        if (!std.mem.eql(u8, &digest, &modules.pins[id - 2])) return 12;
+        const dest = storage[id - 2][0..bytes.len];
+        @memcpy(dest, bytes);
+        break :blk dest;
+    } else modules.bytes[id - 1];
+    session.prepare(packet[64..96], .{ .set_id = id, .version = offer.version, .modules = &.{.{ .name = "view", .bytes = code }} }) catch return 8;
     _ = session.activate() catch return 9;
     generation = session.generation();
     const payload = session.acknowledgement() catch return 10;

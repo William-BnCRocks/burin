@@ -52,9 +52,23 @@ static void init_d2d(int mode) {
     HR(CoInitializeEx(NULL, COINIT_MULTITHREADED));
     ID3D11Device *device;
     D3D_FEATURE_LEVEL level;
-    HR(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
-                         D3D11_SDK_VERSION, &device, &level, &context));
-    fprintf(stderr, "D3D11 WARP (software), feature level 0x%x\n", level);
+    IDXGIAdapter1 *selected = NULL;
+    if (adapter) {
+        IDXGIFactory1 *adapters;
+        HR(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&adapters));
+        HR(IDXGIFactory1_EnumAdapters1(adapters, adapter - 1, &selected));
+        DXGI_ADAPTER_DESC1 details;
+        HR(IDXGIAdapter1_GetDesc1(selected, &details));
+        REQUIRE(!(details.Flags & DXGI_ADAPTER_FLAG_SOFTWARE));
+        fprintf(stderr, "D3D11 adapter %u: %ls\n", adapter, details.Description);
+        IDXGIFactory1_Release(adapters);
+    }
+    HR(D3D11CreateDevice(
+        (IDXGIAdapter *)selected, selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP, NULL,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &device, &level, &context));
+    fprintf(stderr, "D3D11 %s, feature level 0x%x\n", selected ? "hardware" : "WARP (software)", level);
+    if (selected)
+        IDXGIAdapter1_Release(selected);
     D3D11_TEXTURE2D_DESC desc = {.Width = WIDTH,
                                  .Height = HEIGHT,
                                  .MipLevels = 1,
