@@ -442,3 +442,82 @@ test "stream parsing preserves packet boundaries and rejects invalid lengths bef
     var bad = std.Io.Reader.fixed(&header);
     try t.expectError(error.InvalidSize, readPacket(&bad));
 }
+
+/// One outstanding offer per route. Pin this value, its session and the
+/// approved registry storage until deinit. Only the worker touches the ticket
+/// between spawn and join. All public methods run on the session owner.
+pub fn WorkerReceiver(comptime Native: type) type {
+    return struct {
+        const Self = @This();
+        channel: Receiver,
+        session: *Native.Session,
+        thread: ?std.Thread = null,
+        ready: std.atomic.Value(bool) = .init(false),
+        job: Native.Session.Preparation = undefined,
+        offer: [replacement.CONTROL_BYTES]u8 = undefined,
+        approved: Native.Set = undefined,
+
+        pub fn init(route: Route, session: *Native.Session) !Self {
+            return .{ .channel = try Receiver.init(route, session), .session = session };
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (self.thread) |thread| {
+                thread.join();
+                self.job.deinit();
+            }
+            if (self.channel.pending != null) self.session.cancel();
+            self.* = undefined;
+        }
+
+        fn acknowledgement(self: *const Self) ![replacement.CONTROL_BYTES]u8 {
+            return self.session.acknowledgement();
+        }
+
+        fn run(self: *Self) void {
+            defer self.ready.store(true, .release);
+            // A failed job has no candidate. The owner reports the live ACK.
+            self.job.run(&self.offer, self.approved) catch return;
+        }
+
+        fn prepare(self: *Self, bytes: []const u8, approved: Native.Set) !void {
+            self.job = try self.session.beginPreparation();
+            errdefer {
+                self.job.deinit();
+                self.session.cancel();
+            }
+            self.offer = bytes[0..replacement.CONTROL_BYTES].*;
+            self.approved = approved;
+            self.ready.store(false, .monotonic);
+            self.thread = try std.Thread.spawn(.{}, run, .{self});
+        }
+
+        /// Returns pending while compilation or activation is outstanding.
+        pub fn receive(self: *Self, registry: anytype, bytes: []const u8) !Receipt {
+            const result = try self.channel.receive(self, registry, bytes);
+            return if (result == .prepared) .pending else result;
+        }
+
+        pub fn reconnect(self: *const Self) !?Packet {
+            return self.channel.reconnect(self.session);
+        }
+
+        /// Poll once between frames. A null result leaves the live UI usable.
+        pub fn frame(self: *Self) !?Reply {
+            const request = self.channel.pending orelse return null;
+            if (self.thread) |thread| {
+                if (!self.ready.load(.acquire)) return null;
+                thread.join();
+                self.thread = null;
+                defer self.job.deinit();
+                self.session.acceptPrepared(&self.job) catch {
+                    return try self.channel.settle(request, try descriptor(self.session), false);
+                };
+            }
+            return self.channel.frame(self.session) catch |err| switch (err) {
+                error.Busy => null,
+                else => return err,
+            };
+        }
+    };
+}

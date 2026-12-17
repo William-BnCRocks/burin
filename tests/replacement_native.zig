@@ -49,6 +49,7 @@ pub fn main(init: std.process.Init) !void {
         .{ .name = "right", .bytes = wasm[3] },
     } };
     const options: host.Options = .{ .region = 7, .incarnation = 11, .allow_cold = true };
+    if (host == native) try exerciseWorker(&vm, options, initial, hot, cold);
     if (argv.len == 7) {
         var malformed = initial;
         malformed.core_module = try std.Io.Dir.cwd().readFileAlloc(init.io, argv[6], allocator, .limited(1024 * 1024));
@@ -159,4 +160,79 @@ pub fn main(init: std.process.Init) !void {
     try t.expectEqual(33, try value(&tight, "$core"));
     try t.expectEqual(10, try value(&tight, "right"));
     std.debug.print("Native Wasm hot and cold migration, rollback, generation and effects passed.\n", .{});
+}
+
+const Worker = struct {
+    ticket: host.Session.Preparation,
+    offer: [32]u8,
+    approved: host.Set,
+    failure: ?anyerror = null,
+
+    fn run(self: *Worker) void {
+        self.ticket.run(&self.offer, self.approved) catch |err| {
+            self.failure = err;
+        };
+    }
+};
+
+fn exerciseWorker(vm: *host.Engine, options: host.Options, initial: host.Set, hot: host.Set, cold: host.Set) !void {
+    const offer = try packet(hot, 1);
+    var s = try host.Session.init(vm, options, initial);
+    // Jobs survive session shutdown, but not engine shutdown. Reusing the
+    // same address and identical metadata must never revive an old ticket.
+    var orphan = s.beginPreparation() catch |err| {
+        s.deinit();
+        return err;
+    };
+    defer orphan.deinit();
+    s.deinit();
+    try orphan.run(&offer, hot);
+    s = try host.Session.init(vm, options, initial);
+    defer s.deinit();
+    var cancelled = try s.beginPreparation();
+    defer cancelled.deinit();
+    try t.expectError(error.StalePreparation, s.acceptPrepared(&orphan));
+    s.cancel();
+    try cancelled.run(&offer, hot);
+    try t.expectError(error.StalePreparation, s.acceptPrepared(&cancelled));
+    try t.expectError(error.AlreadyStarted, cancelled.run(&offer, hot));
+
+    var old = Worker{ .ticket = try s.beginPreparation(), .offer = offer, .approved = hot };
+    defer old.ticket.deinit();
+    var current = Worker{ .ticket = try s.beginPreparation(), .offer = offer, .approved = hot };
+    defer current.ticket.deinit();
+    try t.expectError(error.NoCandidate, s.acceptPrepared(&current.ticket));
+    {
+        const first = try std.Thread.spawn(.{}, Worker.run, .{&old});
+        defer first.join();
+        const second = try std.Thread.spawn(.{}, Worker.run, .{&current});
+        defer second.join();
+        try t.expectEqual(7, try s.call(1, "left", "add", &.{7}));
+    }
+    if (old.failure) |err| return err;
+    if (current.failure) |err| return err;
+    try t.expectError(error.StalePreparation, s.acceptPrepared(&old.ticket));
+    try s.acceptPrepared(&current.ticket);
+    try t.expectError(error.NoCandidate, s.acceptPrepared(&current.ticket));
+    try t.expectError(error.Busy, s.beginPreparation());
+    const receipt = try s.beginEffect(1);
+    try t.expectError(error.Busy, s.activate());
+    try s.finishEffect(receipt);
+    try t.expectEqual(9, try s.call(1, "left", "add", &.{2}));
+    try t.expectEqual(host.Plan.hot, try s.activate());
+    try t.expectEqual(19, try value(&s, "left"));
+    try t.expectError(error.StaleGeneration, s.moduleBytes(1, "left", "add", 0));
+    try t.expectError(error.ReservedOperation, s.moduleBytes(2, "left", "burin_buffer", 0));
+    try t.expectError(error.InvalidSignature, s.moduleBytes(2, "left", "add", 0));
+    try t.expectError(error.InvalidTransfer, s.moduleBytes(2, "left", "state_ptr", std.math.maxInt(u32)));
+    try t.expectEqualSlices(u8, &.{ 19, 0, 0, 0 }, try s.moduleBytes(2, "left", "state_ptr", 4));
+
+    var next = Worker{ .ticket = try s.beginPreparation(), .offer = try packet(cold, 2), .approved = cold };
+    defer next.ticket.deinit();
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&next});
+    thread.join();
+    if (next.failure) |err| return err;
+    try s.acceptPrepared(&next.ticket);
+    try t.expectEqual(host.Plan.cold, try s.activate());
+    try t.expectEqual(119, try value(&s, "left"));
 }

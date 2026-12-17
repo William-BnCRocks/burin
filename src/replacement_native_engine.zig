@@ -3,6 +3,10 @@
 //! The host supplies a trusted library path and pre-approved, terminating Wasm.
 const std = @import("std");
 
+// Wasmtime permits shared engine access across threads. Each store has
+// exactly one owner, including through a synchronized worker handoff.
+pub const supports_worker = true;
+
 const Handle = *anyopaque;
 // Zig 0.17's std.DynLib does not implement Windows. Resolve the supplied
 // path once and look for dependencies only beside the DLL or in System32.
@@ -76,11 +80,13 @@ const Api = struct {
     memory_data_size: *const fn (Handle) callconv(.c) usize,
 };
 
-/// Keep the engine at a stable address until all sessions have been destroyed.
+/// Keep the engine at a stable address until all sessions and preparation jobs are destroyed.
 pub const Engine = struct {
     lib: Library,
     api: Api,
     engine: Handle,
+    // Session addresses may be reused while a prior job is still running.
+    preparation_serial: std.atomic.Value(u64) = .init(0),
 
     pub fn open(path: []const u8) !Engine {
         var lib = try Library.open(path);
@@ -106,7 +112,7 @@ pub const Instance = struct {
     names: Handles,
     exports: Handles,
 
-    pub fn init(engine: *Engine, bytes: []const u8) !Instance {
+    pub fn init(engine: *const Engine, bytes: []const u8) !Instance {
         const api = &engine.api;
         const store = api.store_new(engine.engine) orelse return error.StoreFailed;
         errdefer api.store_delete(store);
@@ -175,6 +181,15 @@ pub const Instance = struct {
             return error.WasmTrap;
         }
         return output[0].of.word;
+    }
+
+    /// Borrow a range at an exported address until the next instance call.
+    pub fn moduleBytes(self: *const Instance, pointer_export: []const u8, size: u32) ![]const u8 {
+        const ptr = try self.call(pointer_export, &.{});
+        const memory = self.api.extern_as_memory(try self.lookup("memory")) orelse return error.InvalidMemory;
+        const len = self.api.memory_data_size(memory);
+        if (ptr > len or size > len - ptr) return error.InvalidTransfer;
+        return self.api.memory_data(memory)[ptr..][0..size];
     }
 
     /// No further calls into this instance until the returned slice is consumed.
