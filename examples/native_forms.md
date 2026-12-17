@@ -50,3 +50,50 @@ ignores all other fields, and returns fixed HTML. It never logs or echoes
 submitted values, saves drafts, or delivers mail. Browser validation is for
 this demonstration only. A real application must validate submissions on
 the server.
+
+## Offer choices in a discussion
+
+The [trip planner](response_blocks.zig) renders a complete page from Zig.
+To try it, run the following commands from the repository root with
+Playwright and Chromium available. Set CHROME to the browser executable
+when using an installed copy of Chrome.
+
+```sh
+mkdir -p zig-out
+zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > zig-out/choices.html
+python tests/fragments.py zig-out/choices.html
+```
+
+A consumer importing Burin can use `const html = @import("burin").html;`.
+Map each choice to an `html.OptionCard` with a stable key, label, optional
+summary and recommendation flag. Write an `html.ResponseBlock` to the
+page's existing writer. The default mode uses native submit buttons. A
+click on **By bike** submits `option=bike` with the note and hidden
+`id=42`. The `.radio` mode requires a choice and a separate confirmation.
+Arrow keys move selection without posting. A recommendation is only a badge.
+
+The application owns the meaning of a choice. Validate the thread, current
+options and user on POST. Include the application's normal CSRF field in
+`.hidden` when needed. Neither the note nor the label determines the action.
+Style the generated controls with `[data-burin-option]`,
+`[data-burin-summary]` and `[data-burin-recommended]` in your own stylesheet.
+
+### Update a region without reloading the page
+
+1. Give an `html.Fragment` a stable, unique ID. Wrap the replaceable
+   content in its `begin` and `end` calls. Use `fragment.link` for links
+   or set `.fragment = fragment.id` on a form or option block.
+2. Set `html.Document.fragments` to true and serve the GET asset returned
+   by `html.navigationAsset`, including its content type. No application
+   JavaScript is required. A page using Burin's local Wasm view router
+   keeps that router in charge.
+3. Return a full, trusted, same-origin HTML document with the same marked
+   region. Keep scripts outside the region. A direct successful POST
+   updates the region at the current URL. Use a 303 redirect after POST
+   when the result has its own GET URL. A failed POST shows an alert
+   instead of resubmitting. Unmarked links and forms keep native behavior.
+
+With scripting disabled, the browser navigates normally and displays the
+complete response. Keep editable drafts outside the replaced region if they
+should survive enhanced navigation. Full-page fallback still needs ordinary
+application persistence for unsaved drafts.
