@@ -118,6 +118,9 @@ static int dpi;
 #include <stdlib.h>
 static unsigned announcements;
 #define NotifyWinEvent(event, hwnd, obj, id) ((void)(event), (void)(hwnd), ++announcements)
+static HWND fail_label;
+static int fail_body_alloc;
+#define SetWindowTextW(h,s) ((h) == fail_label ? FALSE : SetWindowTextW(h,s))
 static int fail_add;
 #define SendMessageW(h,m,w,l) (fail_add && (m) == LB_ADDSTRING ? LB_ERRSPACE : SendMessageW(h,m,w,l))
 static int fail_sizes, failed_sizes, reported, fail_timer, fail_restore, fail_read;
@@ -126,6 +129,8 @@ static ULONGLONG clock_ms;
 #define GetTickCount64() clock_ms
 #define SetTimer(h,id,ms,proc) (fail_timer ? 0 : SetTimer(h,id,ms,proc))
 static void *test_calloc(size_t n, size_t size) {
+    // The multiline UTF-16 buffer for "Apply changes?" has 30 code units.
+    if (fail_body_alloc && n == 30 && size == sizeof(WCHAR)) return NULL;
     if (fail_restore && size == sizeof(WCHAR)) return NULL;
     if (fail_sizes && n == count && size == sizeof(float)) {
         failed_sizes++;
@@ -136,6 +141,7 @@ static void *test_calloc(size_t n, size_t size) {
 #define calloc test_calloc
 #define MessageBoxW(owner, text, title, flags) ((void)(owner), (void)(text), ++reported)
 #include "../hosts/windows/burin_components.c"
+#undef SetWindowTextW
 #undef NotifyWinEvent
 #undef SendMessageW
 #undef GetWindowTextW
@@ -347,6 +353,22 @@ static void test_commands(HWND parent) {
     assert(shown(body));
     RECT short_body = bounds(view, body);
     SendMessageW(list, WM_KEYDOWN, VK_ESCAPE, 0);
+#ifdef BURIN_TEST_OOM
+    // Neither stale text nor an empty label may expose a confirmation action.
+    View *native = (View *)GetWindowLongPtrW(view, GWLP_USERDATA);
+    for (int fault = 0; fault < 3; ++fault) {
+        SetFocus(launcher);
+        SendMessageW(launcher, BM_CLICK, 0, 0);
+        assert(mode == 1 && shown(list));
+        fail_label = fault == 0 ? native->commands.widget[Title] : fault == 1 ? body : NULL;
+        fail_body_alloc = fault == 2;
+        SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+        fail_label = NULL;
+        fail_body_alloc = 0;
+        assert(!mode && !shown(list) && !shown(body) && !changed);
+        assert(GetFocus() == command_target(native, opener) && !SendMessageW(list, LB_GETCOUNT, 0, 0));
+    }
+#endif
     description = "";
     SendMessageW(launcher, BM_CLICK, 0, 0);
     SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);

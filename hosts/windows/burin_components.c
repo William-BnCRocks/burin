@@ -873,8 +873,16 @@ static void command_refresh(View *v) {
     c->mode = burin_ui_command_get(1, 0);
     c->syncing = TRUE;
     command_label(w[Launcher], 0);
+    // Never expose a command under a missing title or stale confirmation.
+    // Dismiss in the shared model too, so Enter cannot invoke a hidden row.
+    if (c->mode && (!command_label(w[Title], 1) ||
+                    (c->mode == 2 && !command_label(w[Body], 5)))) {
+        burin_ui_command_event(4, 0, NULL, 0);
+        SendMessageW(w[Results], LB_RESETCONTENT, 0, 0);
+        old = c->mode;
+        c->mode = 0;
+    }
     if (c->mode) {
-        command_label(w[Title], 1);
         if (c->mode == 1) {
             if (old != c->mode) {
                 WCHAR *cue = wide(burin_ui_command_text(1, 0), FALSE);
@@ -886,7 +894,6 @@ static void command_refresh(View *v) {
             ShowWindow(w[Body], SW_HIDE);
         } else {
             ShowWindow(w[Query], SW_HIDE);
-            command_label(w[Body], 5);
         }
         HWND list = w[Results];
         SendMessageW(list, LB_RESETCONTENT, 0, 0);

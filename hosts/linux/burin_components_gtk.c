@@ -734,6 +734,9 @@ static void advance_notices(BurinGtkView *v) {
 }
 
 #ifdef BURIN_GTK_TEST_CLOCK
+void burin_gtk_test_refresh_commands(GtkWidget *root) {
+    refresh_commands(g_object_get_data(G_OBJECT(root), "burin-view"));
+}
 gboolean burin_gtk_test_anchor_visible(GtkWidget *root, GtkWidget *anchor) {
     return anchor_visible(g_object_get_data(G_OBJECT(root), "burin-view"), anchor);
 }
@@ -873,7 +876,9 @@ static void refresh_commands(BurinGtkView *v) {
     }
     GtkWidget *anchor = control(v->scroll, burin_ui_command_get(GTK_CMD_ANCHOR, 0));
     gtk_popover_set_relative_to(GTK_POPOVER(v->popup), anchor_visible(v, anchor) ? anchor : v->launcher);
-    gtk_label_set_text(GTK_LABEL(v->title), burin_ui_command_text(GTK_CMD_TITLE, 0));
+    const char *heading = burin_ui_command_text(GTK_CMD_TITLE, 0);
+    gboolean new_content = previous != v->mode || g_strcmp0(heading, gtk_label_get_text(GTK_LABEL(v->title)));
+    gtk_label_set_text(GTK_LABEL(v->title), heading);
     const char *title = gtk_label_get_text(GTK_LABEL(v->title));
     atk_object_set_name(gtk_widget_get_accessible(v->popup), title);
     atk_object_set_name(gtk_widget_get_accessible(v->query), title);
@@ -883,10 +888,18 @@ static void refresh_commands(BurinGtkView *v) {
         if (g_strcmp0(query, gtk_entry_get_text(GTK_ENTRY(v->query))))
             gtk_entry_set_text(GTK_ENTRY(v->query), query ? query : "");
     }
-    if (v->mode == 2) gtk_label_set_text(GTK_LABEL(v->body), burin_ui_command_text(GTK_CMD_BODY, 0));
+    if (v->mode == 2) {
+        // Nested popovers reuse mode 2. A selection refresh on the same
+        // content must leave a partially read description in place.
+        const char *body = burin_ui_command_text(GTK_CMD_BODY, 0);
+        if (g_strcmp0(body, gtk_label_get_text(GTK_LABEL(v->body)))) {
+            new_content = TRUE;
+            gtk_label_set_text(GTK_LABEL(v->body), body);
+        }
+    }
     gboolean described = v->mode == 2 && *gtk_label_get_text(GTK_LABEL(v->body));
     gtk_widget_set_visible(v->description, described);
-    if (previous != v->mode && described)
+    if (new_content && described)
         gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->description)), 0);
     guint count = burin_ui_command_get(GTK_CMD_COUNT, 0);
     GtkListBox *list = GTK_LIST_BOX(v->list);

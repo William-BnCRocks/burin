@@ -7,6 +7,7 @@ GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *))
 
 #ifdef BURIN_GTK_TEST_CLOCK
 guint burin_gtk_test_shortcut_key(GdkKeymap *, const GdkEventKey *);
+void burin_gtk_test_refresh_commands(GtkWidget *);
 gboolean burin_gtk_test_anchor_visible(GtkWidget *, GtkWidget *);
 static gint64 fake_ms = 1000000;
 static gint64 offset_ms;
@@ -188,6 +189,17 @@ int main(int argc, char **argv) {
     g_assert_cmpint(natural.height, <, 480);
     g_assert_cmpint(gtk_widget_get_allocated_height(GTK_WIDGET(list)), >, 0);
     g_assert_false(gtk_widget_is_ancestor(GTK_WIDGET(list), description));
+#ifdef BURIN_GTK_TEST_CLOCK
+    // Model an already scrolled outer description. Both popovers use mode 2.
+    GtkAdjustment *reading = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(description));
+    gtk_adjustment_configure(reading, 120, 0, 800, 1, 100, 100);
+    burin_gtk_test_refresh_commands(root);
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(body)), ==, "Saved locally.");
+    g_assert_cmpfloat(gtk_adjustment_get_value(reading), ==, 0);
+    gtk_adjustment_configure(reading, 120, 0, 800, 1, 100, 100);
+    burin_gtk_test_refresh_commands(root);
+    g_assert_cmpfloat(gtk_adjustment_get_value(reading), ==, 120);
+#endif
     g_signal_emit_by_name(list, "row-activated", gtk_list_box_get_row_at_index(list, 0));
     GtkWidget *notice = find(root, GTK_TYPE_LABEL, "Saved");
     g_assert_nonnull(notice);

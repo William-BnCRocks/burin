@@ -338,7 +338,7 @@
                 if (!/^[a-z0-9]$/i.test(binding)) return;
                 code = binding.toLowerCase().charCodeAt(0);
             } else if (!mode || (target === close && key !== "Escape")) return;
-            const editable = target.isContentEditable || target.matches?.("input, textarea, select");
+            const editable = target.isContentEditable || target.matches?.("input:not([type=checkbox]), textarea, select");
             if (dispatch(5, code | shiftKey << 8 | ctrlKey << 9 | altKey << 10 |
                 metaKey << 11 | editable << 12)) event.preventDefault();
         });
