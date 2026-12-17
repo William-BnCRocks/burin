@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.mjs"), "etch_v2_bridge.mjs");
     _ = web_files.addCopyFile(b.path("hosts/web/etch_v2_bridge.d.mts"), "etch_v2_bridge.d.mts");
 
-    inline for (.{ "replacement.mjs", "replacement.d.mts" }) |file| {
+    inline for (.{ "replacement.mjs", "replacement.d.mts", "etch_replacement.mjs", "etch_replacement.d.mts" }) |file| {
         _ = web_files.addCopyFile(b.path("hosts/web/" ++ file), file);
     }
 
@@ -473,7 +473,10 @@ pub fn build(b: *std.Build) void {
     _ = web_files.addCopyFile(replacement.getEmittedBin(), "replacement.wasm");
     const replacement_step = b.step("replacement", "Build the isolated Wasm replacement host and policy");
     replacement_step.dependOn(&b.addInstallFileWithDir(replacement.getEmittedBin(), .{ .custom = "web" }, "replacement.wasm").step);
-    inline for (.{ "replacement.mjs", "replacement.d.mts" }) |file| {
+    inline for (.{ "etch_v2_bridge.mjs", "etch_v2_bridge.d.mts" }) |file| {
+        replacement_step.dependOn(&b.addInstallFileWithDir(b.path("hosts/web/" ++ file), .{ .custom = "web" }, file).step);
+    }
+    inline for (.{ "replacement.mjs", "replacement.d.mts", "etch_replacement.mjs", "etch_replacement.d.mts" }) |file| {
         replacement_step.dependOn(&b.addInstallFileWithDir(b.path("hosts/web/" ++ file), .{ .custom = "web" }, file).step);
     }
     web_host_step.dependOn(replacement_step);
@@ -1382,7 +1385,50 @@ pub fn build(b: *std.Build) void {
     run_replacement.addFileArg(b.path("tests/web_replacement.mjs"));
     run_replacement.addArtifactArg(replacement);
     const native_step = b.step("test-replacement-native", "Exercise the native Wasm engine with -Dwasmtime-lib=<absolute path>");
-    const native_runner: ?*std.Build.Step.Run = if (b.option([]const u8, "wasmtime-lib", "Absolute path to the native Wasmtime shared library")) |engine_path| blk: {
+    const etch_replacement_step = b.step("test-etch-replacement", "Check reliable replacement framing and optional native TCP loopback");
+    const wire_module = b.createModule(.{
+        .root_source_file = b.path("src/etch_replacement.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const wire_tests = b.addRunArtifact(b.addTest(.{ .root_module = wire_module }));
+    etch_replacement_step.dependOn(&wire_tests.step);
+    const peer = b.addExecutable(.{
+        .name = "etch-replacement-peer",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/etch_replacement_peer.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    peer.root_module.addImport("etch_replacement", wire_module);
+    etch_replacement_step.dependOn(&peer.step);
+    const peer_step = b.step("etch-replacement-peer", "Install the Etch replacement packet utility");
+    peer_step.dependOn(&b.addInstallArtifact(peer, .{}).step);
+    const wasmtime_lib = b.option([]const u8, "wasmtime-lib", "Absolute path to the native Wasmtime shared library");
+    const loopback_runner: ?*std.Build.Step.Run = if (wasmtime_lib) |engine_path| blk: {
+        const loopback = b.addExecutable(.{
+            .name = "etch-replacement-loopback",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/etch_replacement_loopback.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        const host_lib = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        });
+        host_lib.addOptions("burin_build_options", purity_build_options);
+        loopback.root_module.addImport("burin", host_lib);
+        const run = b.addRunArtifact(loopback);
+        run.addArg(engine_path);
+        etch_replacement_step.dependOn(&run.step);
+        break :blk run;
+    } else null;
+    const native_runner: ?*std.Build.Step.Run = if (wasmtime_lib) |engine_path| blk: {
         const harness = b.addExecutable(.{
             .name = "test-replacement-native",
             .root_module = b.createModule(.{
@@ -1422,6 +1468,7 @@ pub fn build(b: *std.Build) void {
         fixture.rdynamic = true;
         run_replacement.addArtifactArg(fixture);
         if (native_runner) |run| run.addArtifactArg(fixture);
+        if (loopback_runner) |run| run.addArtifactArg(fixture);
     }
     const test_replacement = b.step("test-replacement", "Exercise live Wasm module replacement");
     test_replacement.dependOn(&run_replacement.step);
