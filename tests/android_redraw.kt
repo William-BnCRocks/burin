@@ -8,16 +8,18 @@ private class Surface {
     val release = CountDownLatch(1)
     var skip = false
     var fail = false
+    var delayMs = 0L
 }
 private class BurinGles3Renderer {
     enum class Admission { READY, BUSY, FAILED }
     lateinit var surface: Surface
-    fun init(s: Surface, vs: String, fs: String): Boolean { surface = s; return true }
-    fun beginFrame() = if (surface.skip) Admission.BUSY else Admission.READY
+    fun init(s: Surface, vs: String, fs: String): Boolean { surface = s; return vs != "fail" }
+    fun beginFrame(timeoutNs: Long = 0L) = if (surface.skip) Admission.BUSY else Admission.READY
     fun uploadGlyphAtlasR8(w: Int, h: Int, bytes: ByteBuffer) = true
     fun drawFrame(w: Int, h: Int, lw: Float, lh: Float, bytes: ByteBuffer, count: Int): Boolean {
         surface.entered.countDown()
         check(surface.release.await(3, TimeUnit.SECONDS))
+        if (surface.delayMs > 0) Thread.sleep(surface.delayMs)
         return !surface.fail
     }
     fun release() {}
@@ -36,7 +38,10 @@ private class LegacyRenderer {
     var idle = true
     fun retire() = retired
     fun retireWithin(ms: Long) = retired
-    fun awaitIdle(ms: Long) = idle
+    var failed = false
+    val state get() = if (failed) BurinGles3Renderer.Admission.FAILED else BurinGles3Renderer.Admission.READY
+    fun awaitAdmission(ms: Long) = if (failed) BurinGles3Renderer.Admission.FAILED else
+        if (idle) BurinGles3Renderer.Admission.READY else BurinGles3Renderer.Admission.BUSY
 }
 private class Metrics { val density = 1f }
 private class Resources { val displayMetrics = Metrics() }
@@ -126,15 +131,22 @@ private class LegacyProbe {
     var gpu = false
     var copy = true
     var posts = 0
+    var failures = 0
     fun requestRedraw() { redrawPending = true }
     fun nativeIsGpuMode(handle: Long) = if (gpu) 1 else 0
     fun nativeStepFrame(handle: Long, dt: Long) = 1
-    fun presentCurrentFramebuffer(handle: Long): Boolean { if (copy) posts++; return copy }
+    fun presentCurrentFramebuffer(handle: Long): Boolean {
+        if (failures > 0) { failures--; return false }
+        if (copy) posts++
+        return copy
+    }
     var error: String? = null
+    var deferred = false
+    fun deferLegacyPresentation(message: String) { deferred = true; redrawPending = true }
     var swap = true
     fun failPresentation(message: String) { error = message; running = false; redrawCompletions.cancel() }
     fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean { gpuRenderer = LegacyRenderer(); return true }
-    fun fallbackToCpu(handle: Long) = false
+    fun fallbackToCpu(handle: Long): Boolean { gpu = false; gpuRenderer?.retired = true; return true }
     fun presentGpuInstanced(handle: Long, renderer: LegacyRenderer, synchronous: Boolean): Boolean {
         check(synchronous)
         if (swap) posts++
@@ -189,28 +201,35 @@ fun main() {
     val holder = LegacyHolder()
     legacy.gpuRenderer = LegacyRenderer()
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 0 && legacy.redrawPending && !legacy.running && legacy.error != null)
+    check(legacy.posts == 0 && legacy.redrawPending && legacy.running && legacy.deferred)
     legacy.running = true
+    legacy.gpu = true
+    legacy.gpuRenderer = LegacyRenderer().apply { idle = false }
+    legacy.surfaceRedrawNeeded(holder)
+    check(legacy.running && legacy.deferred && legacy.redrawPending && legacy.posts == 0)
     legacy.gpuRenderer = null
     legacy.gpu = true
     legacy.surfaceRedrawNeeded(holder)
     check(legacy.posts == 1) // A legacy GPU redraw waits for successful presentation.
     legacy.swap = false
+    legacy.gpuRenderer!!.failed = true
+    legacy.failures = 2
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 1 && !legacy.running && legacy.error != null)
+    check(legacy.posts == 2 && legacy.running && !legacy.gpu && legacy.failures == 0)
     legacy.running = true
     legacy.gpu = false
     legacy.gpuRenderer = null
     holder.surface.isValid = false
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 1 && legacy.redrawPending)
+    check(legacy.posts == 2 && legacy.redrawPending)
     holder.surface.isValid = true
     legacy.copy = false
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 1 && legacy.redrawPending)
+    check(legacy.posts == 2 && legacy.redrawPending)
     legacy.copy = true
+    legacy.running = true
     legacy.surfaceRedrawNeeded(holder)
-    check(legacy.posts == 2 && !legacy.redrawPending)
+    check(legacy.posts == 3 && !legacy.redrawPending)
 
     val q = BurinRedrawCompletions()
     check(q.snapshot() == null) // Idle frames allocate no completion ticket.
@@ -244,6 +263,25 @@ fun main() {
     check(delivered.last() == 6)
     q.presented(q.snapshot())
     check(delivered.last() == 7)
+
+    val failedInit = BurinGpuPresenter(Surface(), "fail", "fs")
+    try {
+        check(failedInit.awaitAdmission(1000) == BurinGles3Renderer.Admission.FAILED)
+    } finally {
+        failedInit.release()
+    }
+    val fastSurface = Surface()
+    fastSurface.delayMs = 1
+    fastSurface.release.countDown()
+    val fast = BurinGpuPresenter(fastSurface, "vs", "fs")
+    try {
+        check(fast.awaitIdle(1000))
+        repeat(1000) {
+            check(fast.submitAndWait(1,1,1f,1f,ByteBuffer.allocateDirect(128),1,null,IntArray(3),1000))
+        }
+    } finally {
+        fast.release()
+    }
 
     val delayedSurface = Surface()
     val delayed = BurinGpuPresenter(delayedSurface, "vs", "fs")

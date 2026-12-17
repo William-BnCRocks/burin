@@ -85,26 +85,61 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (gpuRenderer == null && !initGpuRenderer(handle, holder.surface) && !fallbackToCpu(handle)) return
             val renderer = gpuRenderer
             if (nativeIsGpuMode(handle) == 1 && renderer != null) {
-                if (!renderer.awaitIdle(100)) {
-                    failPresentation("Timed out waiting for legacy EGL ownership")
-                } else if (nativeStepFrame(handle, 0L) < 0 ||
-                    !presentGpuInstanced(handle, renderer, synchronous = true)) {
-                    failPresentation("Timed out or failed to post legacy GPU redraw")
+                when (renderer.awaitAdmission(100)) {
+                    BurinGles3Renderer.Admission.BUSY -> {
+                        deferLegacyPresentation("Legacy EGL ownership is still pending")
+                        return
+                    }
+                    BurinGles3Renderer.Admission.FAILED -> if (!fallbackToCpu(handle)) return
+                    BurinGles3Renderer.Admission.READY -> {
+                        if (nativeStepFrame(handle, 0L) >= 0 &&
+                            presentGpuInstanced(handle, renderer, synchronous = true)) return
+                        if (renderer.state == BurinGles3Renderer.Admission.BUSY) {
+                            deferLegacyPresentation("Legacy GPU post is still pending")
+                            return
+                        }
+                        if (!fallbackToCpu(handle)) return
+                    }
                 }
-                return
             }
         }
         if (gpuRenderer?.retireWithin(100) == false) {
-            failPresentation("EGL retirement delayed legacy CPU redraw")
+            deferLegacyPresentation("EGL retirement delayed legacy CPU redraw")
             return
         }
         gpuRenderer = null
         val completion = redrawCompletions.snapshot()
-        if (nativeStepFrame(handle, 0L) >= 0 && presentCurrentFramebuffer(handle)) {
-            redrawPending = false
-            redrawCompletions.presented(completion)
+        if (nativeStepFrame(handle, 0L) < 0) {
+            failPresentation("Legacy CPU frame preparation failed")
+            return
         }
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)
+        do {
+            if (presentCurrentFramebuffer(handle)) {
+                redrawPending = false
+                redrawCompletions.presented(completion)
+                return
+            }
+            try {
+                Thread.sleep(1)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+        } while (holder.surface.isValid && System.nanoTime() < deadline)
+        deferLegacyPresentation("Legacy CPU post is still pending")
     }
+    private fun deferLegacyPresentation(message: String) {
+        // The driver still owns the surface or a post is temporarily unavailable.
+        // Keep the normal frame callback alive to finish without another resize.
+        requestRedraw()
+        if (running && lifecycleActive && surfaceAttached) {
+            Choreographer.getInstance().removeFrameCallback(this)
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+        android.util.Log.w("Burin", message)
+    }
+
     private var cumulativePinchScale: Float = 1.0f
 
     private var fbWidth: Int = 1
@@ -553,7 +588,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             drawCount,
             if (atlasChanged == 1) atlasBuffer else null,
             atlasMeta,
-            onPresented
+            presented = onPresented
         )
         redrawPending = false
         return true
@@ -1191,7 +1226,7 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
         enqueue { renderer.init(surface, vs, fs) }
     }
 
-    private fun enqueue(work: () -> Boolean) {
+    private fun enqueue(completion: java.util.concurrent.ArrayBlockingQueue<Boolean>? = null, work: () -> Boolean) {
         state = BurinGles3Renderer.Admission.BUSY
         worker.execute {
             val ok = try {
@@ -1202,16 +1237,18 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
                 false
             }
             state = if (ok) BurinGles3Renderer.Admission.READY else BurinGles3Renderer.Admission.FAILED
+            completion?.offer(ok && !retry)
         }
     }
 
     // Single producer on the view thread, exactly one snapshot outstanding.
     fun submit(pxW: Int, pxH: Int, logicalW: Float, logicalH: Float,
                instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray,
-               presented: (() -> Unit)? = null) {
+               completion: java.util.concurrent.ArrayBlockingQueue<Boolean>? = null,
+               fenceTimeoutNs: Long = 0L, presented: (() -> Unit)? = null) {
         check(!retiring && state == BurinGles3Renderer.Admission.READY)
-        enqueue {
-            when (renderer.beginFrame()) {
+        enqueue(completion) {
+            when (renderer.beginFrame(fenceTimeoutNs)) {
                 BurinGles3Renderer.Admission.BUSY -> {
                     retry = true
                     true
@@ -1233,20 +1270,22 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
         }
     }
 
-    fun awaitIdle(timeoutMs: Long): Boolean {
-        if (retiring) return false
+    fun awaitIdle(timeoutMs: Long) = awaitAdmission(timeoutMs) == BurinGles3Renderer.Admission.READY
+
+    fun awaitAdmission(timeoutMs: Long): BurinGles3Renderer.Admission {
+        if (retiring) return BurinGles3Renderer.Admission.FAILED
         return try {
             worker.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
-            state == BurinGles3Renderer.Admission.READY && !retiring
+            state
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            false
+            BurinGles3Renderer.Admission.BUSY
         } catch (_: java.util.concurrent.TimeoutException) {
-            false
+            BurinGles3Renderer.Admission.BUSY
         } catch (_: java.util.concurrent.ExecutionException) {
-            false
+            BurinGles3Renderer.Admission.FAILED
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            false
+            BurinGles3Renderer.Admission.FAILED
         }
     }
 
@@ -1254,19 +1293,11 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
                       instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray,
                       timeoutMs: Long): Boolean {
         if (retiring || state != BurinGles3Renderer.Admission.READY) return false
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        val result = java.util.concurrent.ArrayBlockingQueue<Boolean>(1)
+        submit(pxW, pxH, logicalW, logicalH, instances, count, atlas, meta,
+            completion = result, fenceTimeoutNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs))
         return try {
-            do {
-                val posted = java.util.concurrent.CountDownLatch(1)
-                submit(pxW, pxH, logicalW, logicalH, instances, count, atlas, meta) { posted.countDown() }
-                do {
-                    if (posted.await(1, TimeUnit.MILLISECONDS)) return true
-                    if (state == BurinGles3Renderer.Admission.FAILED) return false
-                } while (state == BurinGles3Renderer.Admission.BUSY && System.nanoTime() < deadline)
-                // A busy GL fence returns the buffer lease without swapping.
-                // Retry only while this synchronous callback still owns its budget.
-            } while (state == BurinGles3Renderer.Admission.READY && retry && System.nanoTime() < deadline)
-            false
+            result.poll(timeoutMs, TimeUnit.MILLISECONDS) == true
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
@@ -1319,13 +1350,13 @@ private class BurinGles3Renderer {
     private val fences = LongArray(2)
     private var nextSlot = 0
 
-    fun beginFrame(): Admission {
+    fun beginFrame(timeoutNs: Long = 0L): Admission {
         if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE ||
             context == EGL14.EGL_NO_CONTEXT || !EGL14.eglMakeCurrent(display, surface, surface, context)
         ) return Admission.FAILED
         val fence = fences[nextSlot]
         if (fence != 0L) {
-            when (GLES30.glClientWaitSync(fence, 0, 0L)) {
+            when (GLES30.glClientWaitSync(fence, 0, timeoutNs)) {
                 GLES30.GL_TIMEOUT_EXPIRED -> return Admission.BUSY
                 GLES30.GL_ALREADY_SIGNALED, GLES30.GL_CONDITION_SATISFIED -> {
                     GLES30.glDeleteSync(fence)
