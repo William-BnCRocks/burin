@@ -261,7 +261,7 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_pages.m \
             -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/page-refresh-test"
           "$RUNNER_TEMP/page-refresh-test"
-      - name: Exercise offscreen Metal parity when a device is present
+      - name: Compile the offscreen Metal parity harness
         run: python3 tests/gpu_parity.py metal "$RUNNER_TEMP/metal-parity" --allow-missing-metal
       - uses: actions/upload-artifact@v4
         if: always()
