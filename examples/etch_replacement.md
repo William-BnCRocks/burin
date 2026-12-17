@@ -80,7 +80,7 @@ with `worker.reconnect()` to report the last settled generation.
 Keep approved module slices, names and bytes immutable and alive until the
 job finishes. Shut down the receiver before the session and engine. Shutdown
 joins the worker and discards an unfinished replacement, so it can wait for
-a slow compiler. Use the synchronous receiver on interpreter hosts.
+a slow compiler. On interpreter hosts the same receiver prepares synchronously and still activates at a frame boundary. No interpreter store crosses threads.
 
 ## Wire layout
 

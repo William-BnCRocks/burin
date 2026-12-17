@@ -19,3 +19,8 @@ zig build-exe -OReleaseSafe -lc -lm "$dir"/m3_*.o --dep replacement_native \
     -Mroot=tests/interpreter_main.zig -Mreplacement_native=src/replacement_native.zig \
     -femit-bin="$dir/check"
 "$dir/check" "" "$dir/0.wasm" "$dir/1.wasm" "$dir/2.wasm" "$dir/3.wasm" "$dir/4.wasm"
+echo 'pub const enable_sluice = false;' > "$dir/options.zig"
+zig build-exe -OReleaseSafe -lc -lm "$dir"/m3_*.o --dep burin \
+    -Mroot=tests/interpreter_loopback.zig --dep burin_build_options -Mburin=src/root.zig \
+    -Mburin_build_options="$dir/options.zig" -femit-bin="$dir/loopback"
+"$dir/loopback" "" "$dir/0.wasm" "$dir/1.wasm" "$dir/2.wasm" "$dir/3.wasm" "$dir/4.wasm"

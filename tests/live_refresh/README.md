@@ -231,3 +231,26 @@ preparation of revision two in the staged trial. The final receipt drain
 is separate. Revisions three through five arrive while earlier revisions
 continue rendering. Record the connection topology alongside these
 numbers because a forwarded connection can add multiple transport hops.
+
+### Paired full-scene preparation trial (Linux)
+
+Run `sh tests/live_refresh/scene.sh /path/to/libwasmtime.so` from the root.
+This replaces the generated files in `out/`. Regenerate the normal fixtures
+with `sh tests/live_modules.sh` before other trials. Only this mode raises
+the artifact cap to 128 KiB. It includes the market and transit scene
+generator in each revision and verifies every 128-byte draw record against
+native Zig, as well as checking state continuity and all peer ACKs.
+
+Both lanes prefetch identical pinned modules over loopback TCP. The control
+prepares on the owner at the target tick. The worker lane snapshots on the
+owner, prepares on the socket thread and consumes the job after READY.
+A late preparation leaves the old generation live until the next eligible
+tick. In `out/scene.csv`, worker 0 is the control, worker 1 is background
+preparation. The lanes alternate order by rate across 1440p and 2160p.
+The summary counts absolute CPU deadline misses on the first 256 ticks of
+each trial, deferred activations, target deadlines met and p95 owner time in
+the successful exchange call. A swap meets its target when the new generation
+runs on the requested tick and that tick finishes by its deadline.
+A synchronous swap can start on its target
+tick and still stall later ticks. Draw verification counts toward the CPU
+deadline. The trial measures neither display scanout nor GPU time.
