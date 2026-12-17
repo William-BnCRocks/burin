@@ -506,7 +506,7 @@ fn writeLayout(out: *Writer, key: Cursor, role: ui.Role, layout: ui.Layout) !voi
 }
 
 fn linkStyle(app: ui.App, out: *Writer, l: ui.Link, overrides: ui.Style) !void {
-    const style = l.style.overlay(overrides);
+    const style = ui.linkOverrides(app, l, overrides);
     if (std.meta.eql(style, ui.Style{})) return;
     try out.print(".burin [data-burin-id=\"{d}\"]", .{l.id});
     try declarations(out, .link, ui.resolve(app, .link, style));
@@ -806,4 +806,28 @@ test "custom tracks use the same layout in a page and a routed view" {
         group = ui.arrangeRuntime(layout, &child);
         try std.testing.expectError(error.InvalidTracks, ui.validate(app));
     }
+}
+
+test "active link emphasis reaches navigation and page CSS without defeating overrides" {
+    const active = ui.Link{ .id = 1, .label = "Home", .path = "/", .active = true };
+    var app: ui.App = .{
+        .name = "Links",
+        .navigation = &.{active},
+        .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+            .{ .link = .{ .id = 2, .label = "Page", .path = "/", .active = true } },
+            .{ .link = .{ .id = 3, .label = "Custom", .path = "/", .active = true, .style = .{ .weight = 500 } } },
+            ui.styled(.{ .weight = 800 }, .{ .link = .{ .id = 4, .label = "Wrapped", .path = "/", .active = true, .style = .{ .weight = 400 } } }),
+        } }},
+    };
+    var buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    inline for (.{ "700", "700", "500", "800" }, 1..) |weight, id| {
+        const selector = std.fmt.comptimePrint(".burin [data-burin-id=\"{d}\"]", .{id});
+        const pos = std.mem.find(u8, out.buffered(), selector) orelse return error.MissingStyle;
+        const rule = std.mem.sliceTo(out.buffered()[pos..], '}');
+        try std.testing.expect(std.mem.find(u8, rule, "font-weight:" ++ weight ++ ";") != null);
+    }
+    app.styles = &.{.{ .role = .link, .style = .{ .weight = 400 } }};
+    try std.testing.expectEqual(400, ui.resolve(app, .link, ui.linkOverrides(app, active, .{})).weight);
 }

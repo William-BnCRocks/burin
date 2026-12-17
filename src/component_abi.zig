@@ -36,7 +36,7 @@ fn end() !void {
     try emit(.end, 0, "", "", .{});
 }
 fn link(l: ui.Link, style: ui.Style) !void {
-    try emit(.link, l.id, l.label, l.path, l.style.overlay(style));
+    try emit(.link, l.id, l.label, l.path, ui.linkOverrides(app, l, style));
 }
 fn walk(nodes: []const ui.Node) !void {
     for (nodes) |initial| {
@@ -46,7 +46,7 @@ fn walk(nodes: []const ui.Node) !void {
             style = n.styled.style.overlay(style);
             n = n.styled.child.*;
         }
-        style = ui.nodeStyle(n).overlay(style);
+        if (n != .link) style = ui.nodeStyle(n).overlay(style);
         switch (n) {
             .styled => unreachable,
             .hidden => {},
@@ -327,4 +327,19 @@ test "GET URL and POST include hidden data, default textarea and the chosen key"
     _ = try activate(example, 3);
     try t.expectEqual(3, try activate(example, 4));
     try t.expectEqualStrings("option=a", std.mem.span(burin_ui_body()));
+}
+
+test "navigation and content links share active emphasis and explicit weights" {
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const active = ui.Link{ .id = 1, .label = "Nav", .path = "/", .active = true };
+    try link(active, .{});
+    try link(.{ .id = 2, .label = "Default", .path = "/" }, .{});
+    try walk(&.{
+        .{ .link = active },
+        .{ .link = .{ .id = 3, .label = "Custom", .path = "/", .active = true, .style = .{ .weight = 500 } } },
+        ui.styled(.{ .weight = 800 }, .{ .link = .{ .id = 4, .label = "Wrapped", .path = "/", .active = true, .style = .{ .weight = 400 } } }),
+    });
+    try std.testing.expectEqual(5, used);
+    for ([_]u16{ 700, 600, 700, 500, 800 }, 0..) |weight, index| try std.testing.expectEqual(weight, items[index].style.weight);
 }
