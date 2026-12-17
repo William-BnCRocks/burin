@@ -32,6 +32,8 @@ Before each input or accessibility action, call `controller.advanceTo(&input, no
 
 Route events represented by `DesktopEvent` through `controller.desktop`. Its shortcut enum lacks Ctrl+K, Enter and Escape. For those raw keydowns call `controller.key(&input, code, mods, editable)` exactly once per press, ignoring repeats and composition. Use `'k'` with `platform.MOD_CTRL`, `13` for Enter and `27` for Escape. Pass the actual modifiers and whether a base text control owns focus. Do not dispatch the same press through both paths.
 
+Overflowing canvas palettes and popover action lists expose **Previous results** and **Next results** buttons. These also appear in accessibility. Page Up and Page Down browse palette results. In popovers those keys and Left/Right continue paging the description independently.
+
 Send completed touch taps through `tap` and mobile text commits through `edit`. Forward input to content only if the input handler returns null. Redraw if either time advancement or input returns a non-null effect. While the palette or popover is open, expose its action surface to accessibility instead of the obscured content.
 
 The canvas [controller test](../src/component_command_draw.zig) demonstrates drawing and activation. Widget hosts and the browser provide their own platform controls around the same Zig interaction state.

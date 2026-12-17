@@ -24,11 +24,15 @@ pub const first_result = 6;
 // outside that range, including for a full 128-item popover.
 pub const previous_page = first_result + @import("fuzzy.zig").MAX_COMMANDS;
 pub const next_page = previous_page + 1;
+pub const previous_results = next_page + 1;
+pub const next_results = previous_results + 1;
 
 pub const Controller = struct {
     commands: ui.CommandState = .{},
     actions: a11y.ActionSurface,
     first: u32 = 0,
+    page_size: u32 = 1,
+    browsing_results: bool = false,
     body_start: usize = 0,
     body_end: usize = 0,
     page_back: bool = false,
@@ -71,6 +75,7 @@ pub const Controller = struct {
         if (result == 0) return null;
         const current = self.mode(app);
         if (kind != 6 and kind != 7) {
+            self.browsing_results = false;
             self.pressed = null;
             in.press = null;
             if (old != current or kind == 2) self.first = 0;
@@ -108,6 +113,14 @@ pub const Controller = struct {
             34, 39 => return try self.invoke(in, next_page) orelse ui.Effect.none,
             else => {},
         };
+        if (self.browsing_results and code == 13 and
+            (self.commands.get(in.app, 3, 0) < self.first or
+                self.commands.get(in.app, 3, 0) >= self.first + self.page_size)) return .none;
+        if (self.mode(in.app) == 1 and mods == 0) switch (code) {
+            33 => return try self.invoke(in, previous_results) orelse ui.Effect.none,
+            34 => return try self.invoke(in, next_results) orelse ui.Effect.none,
+            else => {},
+        };
         const arg = @as(u32, code) | (@as(u32, mods & 15) << 8) | @as(u32, if (editable) 4096 else 0);
         return try self.event(in, 5, arg, "") orelse if (open) ui.Effect.none else null;
     }
@@ -143,13 +156,30 @@ pub const Controller = struct {
         if (!item.enabled) return .none;
         // Notice actions follow the fixed IDs. Event 7 always removes the
         // front notice, which may have changed since publication.
-        if (id > next_page) {
-            if (id - next_page != self.commands.get(in.app, 5, 0)) return .none;
+        if (id > next_results) {
+            if (id - next_results != self.commands.get(in.app, 5, 0)) return .none;
             return self.event(in, 7, 0, "");
         }
         switch (id) {
             launcher => return self.event(in, 1, 0, ""),
             dismiss => return self.event(in, 4, 0, ""),
+            previous_results, next_results => {
+                const count = self.commands.get(in.app, 2, 0);
+                const start = if (id == previous_results) self.first -| self.page_size else @min(self.first + self.page_size, count -| self.page_size);
+                const end = @min(count, start + self.page_size);
+                for (start..end) |i| {
+                    if (self.commands.get(in.app, 4, @intCast(i)) != 0) {
+                        _ = try self.event(in, 8, @intCast(i), "");
+                        break;
+                    }
+                }
+                self.first = start;
+                self.browsing_results = true;
+                self.pressed = null;
+                in.press = null;
+                self.actions.publish(&.{});
+                return .none;
+            },
             previous_page, next_page => {
                 self.page_back = id == previous_page;
                 if (!self.page_back) self.body_start = self.body_end;
@@ -285,10 +315,20 @@ pub const Controller = struct {
                 header += 1;
                 h = @min(row, area[3] / (header + 1));
             }
-            const capacity: u32 = @intFromFloat(std.math.clamp(@floor(area[3] / h - header + 0.001), 1, dp(a11y.MAX_SURFACE_ACTIONS - 5)));
+            var capacity: u32 = @intFromFloat(std.math.clamp(@floor(area[3] / h - header + 0.001), 1, dp(a11y.MAX_SURFACE_ACTIONS - 7)));
+            const paged_results = count > capacity;
+            if (paged_results) {
+                header += 1;
+                h = @min(row, area[3] / (header + 1));
+                capacity = @intFromFloat(std.math.clamp(@floor(area[3] / h - header + 0.001), 1, dp(a11y.MAX_SURFACE_ACTIONS - 7)));
+            }
             const visible = @min(count, capacity);
-            self.first = @min(self.first, count - visible, selected);
-            if (selected < count and selected >= self.first + visible) self.first = selected - visible + 1;
+            self.page_size = @max(visible, 1);
+            self.first = @min(self.first, count - visible);
+            if (!self.browsing_results) {
+                self.first = @min(self.first, selected);
+                if (selected < count and selected >= self.first + visible) self.first = selected - visible + 1;
+            }
             const height = @min(area[3], h * (header + dp(visible)));
             const x = area[0] + std.math.clamp(anchor[0] - area[0], 0, area[2] - width);
             const below = anchor[1] + anchor[3];
@@ -340,12 +380,19 @@ pub const Controller = struct {
                 try f.cell(first_result + i, .{ x, y, width, h }, s, copy[0..n], if (enabled) c.text(app, 3, i) else "", enabled, active);
                 y += h;
             }
+            if (paged_results) {
+                const prev = self.first > 0;
+                const next = self.first + visible < count;
+                const disabled = ui.resolve(app, .caption, .{});
+                try f.cell(previous_results, .{ x, y, width / 2, h }, if (prev) button else disabled, "Previous results", "", prev, false);
+                try f.cell(next_results, .{ x + width / 2, y, width / 2, h }, if (next) button else disabled, "Next results", "", next, false);
+            }
         }
         if (toast_h > 0) {
             const s = ui.resolve(app, if (c.get(app, 6, 0) != 0) .alert else .status, .{});
             const h = toast_h;
             if (m != 0) area[3] += h;
-            const notice_action = try std.math.add(u32, next_page, c.get(app, 5, 0));
+            const notice_action = try std.math.add(u32, next_results, c.get(app, 5, 0));
             try f.cell(notice_action, .{ area[0], area[1] + area[3] - h, area[2], h }, s, c.text(app, 4, 0), "Dismiss", true, false);
         }
         if (b.truncated) return error.BufferFull;
@@ -450,7 +497,7 @@ const Frame = struct {
         const prefix: Text = switch (id) {
             query => "Search ",
             dismiss => "Close ",
-            next_page + 1...std.math.maxInt(u32) => "Dismiss ",
+            next_results + 1...std.math.maxInt(u32) => "Dismiss ",
             else => "",
         };
         @memcpy(buf[0..prefix.len], prefix);
@@ -654,4 +701,109 @@ test "notice expiry before release cannot dismiss the older notice" {
     _ = try c.advanceTo(&in, 1160);
     _ = try c.invoke(&in, current);
     try t.expectEqual(0, c.remainingMs(in.app));
+}
+
+test "touch pages every palette and popover result including disabled pages" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [2048]@import("instance.zig").Instance = undefined;
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 140, 1);
+    const slot: Rect = .{ 0, 0, 100, 44 };
+    var commands: [128]ui.Command = undefined;
+    var ids: [127]u32 = undefined;
+    for (&commands, 0..) |*cmd, i| {
+        cmd.* = .{ .id = @intCast(i + 1), .title = "Entry", .enabled = i == 0 or i > 8, .action = .{ .toast = .{ .title = "Done" } } };
+        if (i > 0) ids[i - 1] = @intCast(i + 1);
+    }
+    commands[0].action = .{ .popover = .{ .title = "Details", .body = "One\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight", .items = &ids } };
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }},
+        .commands = &commands,
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    _ = try c.event(&in, 1, 0, "");
+    for (0..2) |variant| {
+        if (variant == 1) _ = try c.event(&in, 3, 0, "");
+        const count: usize = if (variant == 0) 128 else 127;
+        // Initial keyboard selection can skip disabled leading entries.
+        // Touch can still inspect those entries by paging backward.
+        while (true) {
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            try c.draw(&in, vp, &b, slot);
+            const prev = c.actions.findById(previous_results).?;
+            if (!prev.enabled) break;
+            const p = prev.centerLogical();
+            _ = try c.tap(&in, p[0], p[1]);
+        }
+        if (variant == 0) {
+            _ = try c.key(&in, 34, 0, false);
+            try t.expect(c.first > 0);
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            try c.draw(&in, vp, &b, slot);
+            _ = try c.key(&in, 33, 0, false);
+            try t.expectEqual(0, c.first);
+        } else {
+            const p = c.actions.findById(next_page).?.centerLogical();
+            _ = try c.tap(&in, p[0], p[1]);
+            try t.expect(c.body_start > 0);
+        }
+        const description_start = c.body_start;
+        var seen: [128]bool = @splat(false);
+        var pages: usize = 0;
+        while (true) {
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            try c.draw(&in, vp, &b, slot);
+            for (c.actions.slice()) |item| {
+                try t.expect(item.rect[1] + item.rect[3] <= 140.01);
+                if (item.action_id >= first_result and item.action_id < previous_page)
+                    seen[item.action_id - first_result] = true;
+            }
+            try t.expectEqual(description_start, c.body_start);
+            const next = c.actions.findById(next_results).?;
+            try t.expect(next.canInvoke() == next.enabled);
+            const selected = c.commands.get(in.app, 3, 0);
+            if (selected < c.first or selected >= c.first + c.page_size) {
+                _ = try c.key(&in, 13, 0, false);
+                try t.expectEqual(@as(u32, @intCast(variant + 1)), c.mode(in.app));
+            }
+            pages += 1;
+            if (!next.enabled) break;
+            const p = next.centerLogical();
+            _ = try c.tap(&in, p[0], p[1]);
+            try t.expectEqual(@as(u32, @intCast(variant + 1)), c.mode(in.app));
+            try t.expectEqual(0, c.remainingMs(in.app));
+            try t.expect(pages <= 128);
+        }
+        for (seen[0..count]) |visited| try t.expect(visited);
+        // Move back by touch, then return keyboard selection to the visible page.
+        const old = c.first;
+        const prev = c.actions.findById(previous_results).?.centerLogical();
+        _ = try c.tap(&in, prev[0], prev[1]);
+        try t.expect(c.first < old);
+        _ = try c.key(&in, 38, 0, false);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, slot);
+        const selected = c.commands.get(in.app, 3, 0);
+        try t.expect(c.actions.findById(first_result + selected).?.focused or variant == 0);
+        if (variant == 0) {
+            // A new query resets browsing and pagination to the filtered list.
+            _ = try c.event(&in, 2, 0, "Missing");
+            b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            try c.draw(&in, vp, &b, slot);
+            try t.expectEqual(0, c.first);
+            try t.expect(c.actions.findById(next_results) == null);
+            _ = try c.event(&in, 2, 0, "");
+        }
+    }
+    // Touch activates the final popover item without a keyboard or wheel.
+    const selected = c.commands.get(in.app, 3, 0);
+    const p = c.actions.findById(first_result + selected).?.centerLogical();
+    _ = try c.tap(&in, p[0], p[1]);
+    try t.expectEqual(0, c.mode(in.app));
+    try t.expect(c.remainingMs(in.app) > 0);
 }

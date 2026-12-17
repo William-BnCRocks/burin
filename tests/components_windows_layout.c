@@ -295,12 +295,21 @@ static void test_commands(HWND parent) {
     SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
     assert(!mode && GetFocus() == change_button && !shown(input));
     SendMessageW(launcher, BM_CLICK, 0, 0);
+    // Dismissal must not arm or activate the button behind the overlay.
+    SendMessageW(change_button, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+    SendMessageW(change_button, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+    assert(!mode && !changed && !shown(list));
+    SendMessageW(launcher, BM_CLICK, 0, 0);
     SendMessageW(view, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(1, DP(350)));
-    assert(!mode && GetFocus() == view && !shown(list));
+    assert(!mode && GetFocus() == launcher && !shown(list));
     SendMessageW(launcher, BM_CLICK, 0, 0);
     SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
     SendMessageW(editor, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
-    assert(!mode && GetFocus() == editor && !shown(list));
+    assert(!mode && GetFocus() == launcher && !shown(list));
+    // A fresh press after dismissal still reaches the editor.
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+    SendMessageW(editor, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+    assert(GetFocus() == editor);
     selected = 0;
     SendMessageW(editor, WM_KEYDOWN, VK_DOWN, 0);
     assert(!selected);

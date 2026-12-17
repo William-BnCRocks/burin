@@ -29,6 +29,12 @@ static BOOL Archive(void) {
     return NO;
 }
 
+static NSEvent *Key(NSWindow *window, unsigned short code, NSString *characters) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:0 windowNumber:window.windowNumber context:nil characters:characters
+        charactersIgnoringModifiers:characters isARepeat:NO keyCode:code];
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -44,12 +50,41 @@ int main(void) {
         NSView *surface = [host valueForKey:@"commands"];
         NSButton *disabled = Button(surface, @"Unavailable");
         if (!disabled || disabled.enabled || burin_ui_command_get(2, 0) != 4) return 2;
+        // Exercise AppKit's normal dispatch with a command button as responder.
+        // Calling performKeyEquivalent: directly would bypass this path.
+        NSButton *archive = Button(surface, @"Open archive");
+        if (![window makeFirstResponder:archive] || window.firstResponder != archive ||
+            burin_ui_command_get(3, 0) != 0) return 20;
+        NSEvent *down = Key(window, 125, [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey]);
+        NSEvent *up = Key(window, 126, [NSString stringWithFormat:@"%C", (unichar)NSUpArrowFunctionKey]);
+        NSEvent *escape = Key(window, 53, @"\033");
+        NSEvent *enter = Key(window, 36, @"\r");
+        [window sendEvent:down];
+        if (burin_ui_command_get(3, 0) != 1) return 21;
+        [window sendEvent:up];
+        if (burin_ui_command_get(3, 0) != 0) return 22;
+        // Embedders may deliver keyDown: directly to the first responder.
+        [window.firstResponder keyDown:down];
+        if (burin_ui_command_get(3, 0) != 1) return 23;
+        [window sendEvent:enter];
+        if (burin_ui_command_get(1, 0) != 2 || Archive()) return 24;
+        if (![window.firstResponder isKindOfClass:NSButton.class]) return 25;
+        // This fixture has one popover action. Arrows must preserve its
+        // selection, Return must activate once, and Escape must close it.
+        [window sendEvent:down];
+        [window sendEvent:up];
+        if (burin_ui_command_get(1, 0) != 2 || burin_ui_command_get(3, 0) != 0 ||
+            burin_ui_command_get(5, 0)) return 26;
+        [window sendEvent:escape];
+        if (burin_ui_command_get(1, 0) || window.firstResponder != launcher) return 27;
+        [launcher performClick:nil];
         [Button(surface, @"Show details") performClick:nil];
         [host layoutSubtreeIfNeeded];
         if (!HasText(surface, @"Details") || !HasText(surface, @"Saved locally.")) return 3;
-        [Button(surface, @"Send notice") performClick:nil];
+        [window sendEvent:enter];
         if (!HasText(surface, @"Saved") || !burin_ui_command_get(5, 0)) return 4;
         uint32_t first = burin_ui_command_get(5, 0);
+        if (first != 1 || burin_ui_command_get(1, 0)) return 28;
         uint32_t lifetime = burin_ui_command_get(8, 0);
         [NSThread sleepForTimeInterval:0.15];
         [launcher performClick:nil];
@@ -76,10 +111,7 @@ int main(void) {
         if (!search.currentEditor || window.firstResponder != search.currentEditor) return 6;
         [search.currentEditor insertText:@"archive"];
         if (burin_ui_command_get(2, 0) != 1 || !Button(surface, @"Open archive")) return 7;
-        NSEvent *enter = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
-            timestamp:0 windowNumber:window.windowNumber context:nil characters:@"\r"
-            charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
-        if (![host performKeyEquivalent:enter]) return 9;
+        [window sendEvent:enter];
         if (!Archive() || burin_ui_command_get(1, 0) || !surface.hidden) return 8;
         return 0;
     }

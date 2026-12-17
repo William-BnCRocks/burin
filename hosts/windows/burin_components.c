@@ -63,7 +63,7 @@ typedef struct {
     HWND editor, next_focus;
 } View;
 
-static void command_press(View *, UINT);
+static BOOL command_press(View *, UINT);
 static BOOL command_key(View *, UINT, WPARAM, LPARAM, BOOL);
 static void command_layout(View *);
 static void command_refresh(View *);
@@ -132,7 +132,7 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     View *view = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
     BOOL editor = it->s.role == BURIN_TEXTAREA;
     if (view && !view->building) {
-        command_press(view, msg);
+        if (command_press(view, msg)) return 0;
         if (!it->composing && command_key(view, msg, wp, lp, editor)) return 0;
         if (msg == WM_MOUSEWHEEL && !(wp & MK_SHIFT) && editor) {
             POINT screen = {(short)LOWORD(lp), (short)HIWORD(lp)};
@@ -957,12 +957,15 @@ static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor
     return command_event(v, 5, code, NULL, 0);
 }
 
-static void command_press(View *v, UINT msg) {
-    if (!v->commands.mode || v->commands.syncing) return;
+static BOOL command_press(View *v, UINT msg) {
+    if (!v->commands.mode || v->commands.syncing) return FALSE;
     switch (msg) {
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
     case WM_NCLBUTTONDOWN: case WM_NCRBUTTONDOWN: case WM_NCMBUTTONDOWN: case WM_NCXBUTTONDOWN:
+        // Consume the dismissing press before a child can capture or activate.
         command_event(v, 4, 0, NULL, 0);
+        return TRUE;
+    default: return FALSE;
     }
 }
 
@@ -1108,7 +1111,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (!v) return DefWindowProcW(h, msg, wp, lp);
     if (!v->building) {
-        command_press(v, msg);
+        if (command_press(v, msg)) return 0;
         if (command_key(v, msg, wp, lp, FALSE)) return 0;
     }
     switch (msg) {
