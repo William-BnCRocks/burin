@@ -13,8 +13,17 @@ def summarize(rows):
         values = sorted(e[key] for e in changes)
         return round(values[math.ceil(.95 * len(values)) - 1], 4)
 
+    extra = {}
+    if rows[0].get("remote"):
+        def p95_case(key):
+            values = sorted(row[key] for row in rows)
+            return round(values[math.ceil(.95 * len(values)) - 1], 4)
+        extra = dict(primeP95ms=p95_case("primeMs"), startupP95ms=p95_case("startupMs"),
+                     receiptDrainP95ms=p95_case("receiptDrainMs"), verifyP95ms=p95("verifyMs"),
+                     compileP95ms=p95("compileMs"), arrivalP95ms=p95("arrivalMs"),
+                     moduleBytes=sum(e["byteLength"] for e in changes))
     return dict(
-        ticks=256 * len(rows), swaps=len(changes),
+        **extra, ticks=256 * len(rows), swaps=len(changes),
         late=sum(r["overBudget"] for r in rows),
         lateSwaps=sum(r["raw"]["late"][e["tick"]] > 1000 / r["rate"]
                       for r in rows for e in r["events"]),
@@ -26,6 +35,10 @@ def summarize(rows):
 
 root = Path(sys.argv[1])
 rows = []
+manifest = json.loads((root / "manifest.json").read_text())
+pins = manifest.get("pins")
+if pins and any(f"/live-{n}.wasm" in manifest["hashes"] for n in range(2, 6)):
+    raise ValueError("client contains replacement assets")
 for staged in sorted(root.glob("*-prestage.json")):
     pair = [json.loads(p.read_text()) for p in (
         staged.with_name(staged.name.replace("prestage", "live")), staged)]
@@ -36,6 +49,11 @@ for staged in sorted(root.glob("*-prestage.json")):
             raise ValueError("expected paired paced live runs")
         if [e["tick"] for e in row["events"]] != [32, 96, 160, 224] or len(row["raw"]["late"]) != 256:
             raise ValueError("bad update schedule")
+        if bool(pins) != row.get("remote", False):
+            raise ValueError("mixed delivery modes")
+        if pins and ([e["digest"] for e in row["events"]] != pins or
+                     not all(0 < e["byteLength"] <= 65536 for e in row["events"])):
+            raise ValueError("unexpected delivered modules")
         if row["mode"] != "semantic" and (row["invalid"] or len(row["raw"]["gpu"]) != 256):
             raise ValueError("incomplete GPU timing")
     rows.extend(pair)

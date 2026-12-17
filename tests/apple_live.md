@@ -64,3 +64,41 @@ counts draws completed after the next scheduled slot. The latter includes
 scheduler jitter and backlog. The harness retains every frame for comparison.
 A late frame can therefore affect more than one slot. Compare the two counts
 before attributing a miss to the renderer.
+
+## Remote delivery comparison
+
+Use the socket shim and native library built with verified module delivery.
+The port can be bound to a forwarded peer. Record the actual transport path,
+including any tunnel or proxy. Use a fresh peer acknowledgement log for each
+run. A successful local send alone cannot prove the peer accepted an update.
+
+```sh
+bash tests/apple_live.sh mac remote >mac-remote.csv
+python3 tests/apple_live.py mac-remote.csv mac-peer.log >mac-remote-summary.csv
+bash tests/apple_live.sh ios remote >ios-remote.csv
+python3 tests/apple_live.py ios-remote.csv ios-peer.log >ios-remote-summary.csv
+```
+
+Use `remote-pilot` for a single three-condition smoke test. Remote trials
+measure 120 and 144 Hz schedules at 2560×1440 and 3840×2160, plus the
+simulator's native landscape pixel size if it differs. Additional simulator
+sizes are offscreen stress targets. The three delivery conditions rotate order.
+
+* **0, control.** No module changes or network activity.
+* **1, blocking.** Start transfer, validate and switch during the scheduled tick.
+* **2, staged.** Request the bytes on a worker 32 ticks early. Keep activation
+  on the main thread at the same tick as blocking. The worker sends the ACK.
+
+The probe deliberately holds the logical tick when staged data is late, for
+up to one second. It counts that readiness miss in `not_ready` and
+`late_offers`, and charges all wait time to the tick. A draw past the next
+slot also counts in `late_offers`, once per offer. `slot_miss` measures draw
+deadlines independently. A production app can continue the previous generation
+until a later boundary instead. A failed exchange or ACK worker aborts the run.
+The audit compares staged samples and record counts to the blocking run.
+
+The raw `transfer` duration records request through receipt of the module.
+The `launched` timestamp follows any worker launch. Exchange time spans the
+scheduled activation call including a blocking transfer or any extra wait.
+It excludes the asynchronous ACK worker's final join. These durations overlap
+in different ways across conditions and should not be added together.

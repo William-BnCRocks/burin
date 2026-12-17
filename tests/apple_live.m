@@ -14,11 +14,13 @@
 #include <unistd.h>
 
 enum { ticks = 256 };
+typedef NS_ENUM(unsigned, Delivery) { Control, Blocking, Staged };
 
 typedef struct {
-    uint64_t due, start, updated, stepped, drawn, gpu;
+    uint64_t due, start, launched, updated, stepped, drawn, gpu;
     unsigned generation, calls, count, sample;
-    bool offered;
+    bool offered, waited;
+    uint64_t transfer;
 } Measurement;
 
 static uint64_t now(void) {
@@ -26,7 +28,7 @@ static uint64_t now(void) {
 }
 
 static int trial(AppleLiveSurface *surface, const char *library, unsigned width, unsigned height,
-                 unsigned scene, AppleLiveTier tier, unsigned hz, unsigned port) {
+                 unsigned scene, AppleLiveTier tier, unsigned hz, unsigned port, Delivery delivery) {
     Measurement rows[ticks] = {0};
     mach_timebase_info_data_t clock;
     mach_timebase_info(&clock);
@@ -49,12 +51,28 @@ static int trial(AppleLiveSurface *surface, const char *library, unsigned width,
             uint64_t t = now();
             if (t < r->due) mach_wait_until(mach_absolute_time() + (r->due - t) * clock.denom / clock.numer);
             r->start = now();
-            r->offered = port && i % 64 == 32;
-            if (r->offered && (status = live_exchange(fd))) {
-                fprintf(stderr, "live_exchange failed %d at %u\n", status, i);
+            if (delivery == Staged && i % 64 == 0 && (status = live_begin(fd))) {
+                fprintf(stderr, "live_begin failed %d at %u\n", status, i);
                 break;
             }
+            r->launched = now();
+            r->offered = port && i % 64 == 32;
+            if (r->offered) {
+                // Do not advance a generation or silently discard a late update.
+                // Count the full wait against the scheduled activation slot.
+                status = live_exchange(fd);
+                while (status == -2 && delivery == Staged && now() - r->start < 1000000000ULL) {
+                    r->waited = true;
+                    usleep(500);
+                    status = live_exchange(fd);
+                }
+                if (status) {
+                    fprintf(stderr, "live_exchange failed %d at %u\n", status, i);
+                    break;
+                }
+            }
             r->updated = now();
+            if (r->offered) r->transfer = (uint64_t)(live_transfer_ms() * 1e6);
             r->count = live_step(i);
             if (!r->count) {
                 status = 3;
@@ -78,32 +96,36 @@ static int trial(AppleLiveSurface *surface, const char *library, unsigned width,
         }
     }
     uint64_t elapsed = now() - begin;
-    if (port) close(fd);
+    if (port) {
+        if (live_end(fd) && !status) status = 5;
+        close(fd);
+    }
     live_close();
     if (status) return status;
     for (unsigned i = 0; i < ticks; ++i) {
         const Measurement *r = &rows[i];
-        printf("%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+        printf("%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%llu,%llu,%u\n",
                width, height, scene, tier, hz, port != 0, i, r->offered, r->generation, r->calls, r->count, r->sample,
-               r->due - begin, r->start - begin, r->updated - begin, r->stepped - begin, r->drawn - begin, r->gpu, elapsed);
+               r->due - begin, r->start - begin, r->updated - begin, r->stepped - begin, r->drawn - begin, r->gpu, elapsed, delivery, r->launched - begin, r->transfer, r->waited);
     }
     fflush(stdout);
-    fprintf(stderr, "%u x %u scene %u tier %u hz %u live %d generation %u calls %u duration %.3f\n",
-            width, height, scene, tier, hz, port != 0, rows[ticks-1].generation, rows[ticks-1].calls, elapsed / 1e9);
+    fprintf(stderr, "%u x %u scene %u tier %u hz %u delivery %u generation %u calls %u duration %.3f\n",
+            width, height, scene, tier, hz, delivery, rows[ticks-1].generation, rows[ticks-1].calls, elapsed / 1e9);
     return 0;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 5) {
-            fprintf(stderr, "usage: apple_live shader-path wasm-library port pilot|full\n");
+            fprintf(stderr, "usage: apple_live shader-path wasm-library port pilot|full|remote|remote-pilot\n");
             return 1;
         }
         signal(SIGPIPE, SIG_IGN);
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         unsigned port = (unsigned)strtoul(argv[3], NULL, 10);
-        BOOL pilot = !strcmp(argv[4], "pilot");
-        if (!port || port > UINT16_MAX || (!pilot && strcmp(argv[4], "full"))) return 1;
+        BOOL pilot = !strcmp(argv[4], "pilot") || !strcmp(argv[4], "remote-pilot");
+        BOOL remote = !strcmp(argv[4], "remote") || !strcmp(argv[4], "remote-pilot");
+        if (!port || port > UINT16_MAX || (!pilot && !remote && strcmp(argv[4], "full"))) return 1;
 #if TARGET_OS_IOS
         const char *library = NULL;
         // A simctl command-line process has no UIWindowScene.
@@ -111,7 +133,8 @@ int main(int argc, char **argv) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         CGRect display = UIScreen.mainScreen.nativeBounds;
 #pragma clang diagnostic pop
-        unsigned sizes[][2] = {{ (unsigned)CGRectGetHeight(display), (unsigned)CGRectGetWidth(display) }};
+        unsigned sizes[][2] = {{ (unsigned)CGRectGetHeight(display), (unsigned)CGRectGetWidth(display) },
+                               {2560, 1440}, {3840, 2160}};
         fprintf(stderr, "UIKit simulator, interpreted Wasm (wasm3)\n");
 #else
         [NSApplication sharedApplication];
@@ -122,10 +145,15 @@ int main(int argc, char **argv) {
         NSString *shader = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:NULL];
         if (!shader.length) return 1;
         const unsigned rates[] = {0, 120, 144};
-        puts("width,height,scene,tier,hz,live,tick,offer,generation,calls,count,sample,due,start,updated,stepped,drawn,gpu,wall");
+        puts("width,height,scene,tier,hz,live,tick,offer,generation,calls,count,sample,due,start,updated,stepped,drawn,gpu,wall,delivery,launched,transfer,waited");
         for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
             @autoreleasepool {
                 unsigned width = sizes[i][0], height = sizes[i][1];
+#if TARGET_OS_IOS
+                if (i && (!remote || (width == sizes[0][0] && height == sizes[0][1]))) continue;
+#else
+                if (remote && height == 1080) continue;
+#endif
                 AppleLiveSurface *surface = [[AppleLiveSurface alloc] initWithWidth:width height:height shader:shader];
                 if (!surface) return 1;
                 // Prove that both native overlays rasterize changing text before
@@ -142,11 +170,13 @@ int main(int argc, char **argv) {
                 }
                 for (unsigned scene = 0; scene < 2; ++scene) {
                     for (unsigned tier = 0; tier < 3; ++tier) {
-                        for (unsigned rate = 0; rate < 3; ++rate) {
-                            for (unsigned side = 0; side < 2; ++side) {
-                                // Alternate ordering to avoid always giving live a warm surface.
-                                BOOL live = (side + tier + rate + scene + i) % 2;
-                                int status = trial(surface, library, width, height, scene, tier, rates[rate], live ? port : 0);
+                        for (unsigned rate = remote ? 1 : 0; rate < 3; ++rate) {
+                            unsigned lanes = remote ? 3 : 2;
+                            for (unsigned side = 0; side < lanes; ++side) {
+                                // Rotate the first lane so controls do not always pay cold start.
+                                Delivery delivery = (side + tier + rate + scene + i) % lanes;
+                                int status = trial(surface, library, width, height, scene, tier, rates[rate],
+                                                   delivery == Control ? 0 : port, delivery);
                                 if (status) return 1;
                             }
                             if (pilot) return 0;

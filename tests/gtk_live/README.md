@@ -34,3 +34,18 @@ Throughput is 256 divided by elapsed seconds from first tick to final
 after-paint. Frame intervals exclude the first sample. Neither measurement
 establishes hardware scanout or input-to-photon latency. Record the renderer
 reported on stderr, especially on Xvfb where Mesa may use a software backend.
+
+## Remote matrix
+
+With the remote Linux library built and port forwarded as described in
+[the shared guide](../live_refresh/README.md), run on a display at least
+3840×2232 with scale 1. The peer owes twelve verified sessions.
+
+```sh
+LIVE_PORT=19301 sh tests/gtk_live/remote.sh
+```
+
+Both resolutions use the GTK frame clock with matched resident controls
+and staged deliveries. The worker starts each request 32 ticks early.
+An unavailable offer at its scheduled tick fails this strict comparison.
+Callback misses count the 255 intervals against both target budgets.

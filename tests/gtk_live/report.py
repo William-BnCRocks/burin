@@ -23,13 +23,13 @@ def check(rows, change):
             raise ValueError(f"invalid sample at {n}")
 
 
-def collect(directory):
+def collect(directory, width=1920):
     out = []
     for scene in range(2):
         for live in range(2):
             reference = None
             for mode in range(3):
-                path = directory / f"run-1920-{scene}-{mode}-{live}.csv"
+                path = directory / f"run-{width}-{scene}-{mode}-{live}.csv"
                 with path.open(newline="") as source:
                     rows = [{k: int(v) for k, v in r.items()} for r in csv.DictReader(source)]
                 check(rows, live)
@@ -40,13 +40,15 @@ def collect(directory):
                 updates = [row for row in rows if row["offer"]]
                 seconds = (rows[-1]["end_us"] - rows[0]["start_us"]) / 1e6
                 out.append(dict(
-                    scene=scene, mode=mode, live=bool(live), width=1920, height=1080, ticks=256,
+                    scene=scene, mode=mode, live=bool(live), width=width, height=width * 9 // 16, ticks=256,
                     fps=round(len(rows) / seconds, 2), elapsed_s=round(seconds, 3),
                     work_p50_ms=percentile(rows, "work_us", .50),
                     work_p95_ms=percentile(rows, "work_us", .95),
                     work_p99_ms=percentile(rows, "work_us", .99),
                     interval_p50_ms=percentile(rows[1:], "interval_us", .50),
                     interval_p95_ms=percentile(rows[1:], "interval_us", .95),
+                    callback_miss={str(hz): sum(r["interval_us"] * hz > 1000000 for r in rows[1:])
+                                   for hz in (120, 144)},
                     swap_ms=[r["exchange_us"] / 1000 for r in updates],
                     swap_work_ms=[r["work_us"] / 1000 for r in updates],
                     count_min=min(counts), count_max=max(counts),
@@ -56,6 +58,7 @@ def collect(directory):
 
 if __name__ == "__main__":
     directory = Path(sys.argv[1])
-    summary = json.dumps(collect(directory), indent=2)
+    widths = (2560, 3840) if "--remote" in sys.argv else (1920,)
+    summary = json.dumps([trial for w in widths for trial in collect(directory, w)], indent=2)
     (directory / "summary.json").write_text(summary + "\n")
     print(summary)

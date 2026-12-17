@@ -15,6 +15,20 @@ JNIEXPORT jint JNI(open)(JNIEnv *env, jclass cls, jint scene, jint width, jint h
     return 0;
 }
 
+JNIEXPORT jint JNI(stage)(JNIEnv *env, jclass cls) {
+#ifdef LIVE_REMOTE
+    return live_begin(fd);
+#else
+    return -1;
+#endif
+}
+JNIEXPORT jdouble JNI(transferMs)(JNIEnv *env, jclass cls) {
+#ifdef LIVE_REMOTE
+    return live_transfer_ms();
+#else
+    return 0;
+#endif
+}
 JNIEXPORT jint JNI(exchange)(JNIEnv *env, jclass cls) { return live_exchange(fd); }
 JNIEXPORT jint JNI(step)(JNIEnv *env, jclass cls, jint tick) { return live_step(tick); }
 JNIEXPORT jint JNI(generation)(JNIEnv *env, jclass cls) { return live_generation(); }
@@ -28,8 +42,15 @@ JNIEXPORT jstring JNI(label)(JNIEnv *env, jclass cls) {
 JNIEXPORT jstring JNI(metric)(JNIEnv *env, jclass cls) {
     return (*env)->NewStringUTF(env, live_metric());
 }
-JNIEXPORT void JNI(finishRun)(JNIEnv *env, jclass cls) {
-    if (fd >= 0) close(fd);
+JNIEXPORT jint JNI(finishRun)(JNIEnv *env, jclass cls) {
+    int status = 0;
+    if (fd >= 0) {
+#ifdef LIVE_REMOTE
+        status = live_end(fd);
+#endif
+        close(fd);
+    }
     fd = -1;
     live_close();
+    return status;
 }

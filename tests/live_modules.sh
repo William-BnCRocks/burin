@@ -14,3 +14,8 @@ from pathlib import Path
 for i, line in enumerate(Path("tests/live_refresh/offers.hex").read_text().splitlines(), 1):
     Path(f"out/offer-{i}.bin").write_bytes(bytes.fromhex(line))
 PY
+if [ "${LIVE_REMOTE:-0}" = 1 ]; then
+    python3 tests/live_refresh/pins.py
+    cp tests/live_refresh/live_socket.c out/live_socket.c.inc
+    cp tests/live_refresh/remote_socket.c out/live_socket.c
+fi

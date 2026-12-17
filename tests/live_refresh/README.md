@@ -29,6 +29,69 @@ Report the renderer, resolution, sample count and timing boundary. GPU
 completion, a window callback and a submitted canvas measure different
 events. Keep the paired controls and avoid inferring scanout from them.
 
+## Remote native delivery
+
+For remote trials build the same five Zig variants on a trusted runner.
+Run these commands instead of the resident build above.
+
+```sh
+LIVE_REMOTE=1 sh tests/live_modules.sh
+sh tests/live_refresh/native.sh linux
+```
+
+Use the desired native target in the second command. Rebuild the library
+when changing modes. The remote library embeds revision one and four
+SHA-256 digests. Only the sender needs the four replacement files at
+runtime. Do not ship the entire build folder to the receiver.
+
+On a second runner with the matching fixture output, run
+`python3 tests/live_refresh/peer.py out 19301 --remote`. Forward the
+receiver's loopback port to this listener through SSH. Follow the host
+instructions above, using one peer log per matrix. Check the expected
+number of complete four-ACK sessions against the output of the sender.
+The forward, proxy hops and any queueing contribute to transfer time.
+
+The fixture uses a dedicated Etch v2 reliable stream. A one-byte harness
+request elicits a single record with a 32-byte BUR1 offer followed by
+1–65536 bytes of Wasm. The length and CRC cover the extended payload.
+The receiver checks the route, sequence, offer and local pin before
+loading the bytes. Each reply is the standard 96-byte BUA1 packet.
+The extended payload is specific to this benchmark. Existing production
+selection-only channels keep their original contract. The workload
+modules are tiny, about 460 bytes each. Larger download times, module
+authorisation and production distribution are outside this experiment.
+
+For a native Zig sender instead of Python use the two-session smoke trial.
+Build it with `zig build etch-replacement-peer -Dsluice=false` on the sender
+and run `zig-out/bin/etch-replacement-peer deliver out 19301`. Connect from
+the Linux receiver with the forward in place.
+
+```sh
+cc -O2 -Iout tests/live_refresh/smoke.c out/live_socket.c out/x86_64-linux-gnu.a \
+    -lm -ldl -pthread -o out/dual
+out/dual "$WASMTIME_LIB" 19301
+```
+
+The sender must report both scenes at generation five. This proves direct
+exchange between two native processes with the same fixed workload.
+
+### Recovery under delayed delivery
+
+Run `python3 -B tests/live_refresh/recovery.py ci "$WASMTIME_LIB"` after
+the remote Linux build. To include real network traffic use
+`python3 tests/live_refresh/recovery.py serve 19304` on the peer and
+`python3 tests/live_refresh/recovery.py run 19304 "$WASMTIME_LIB"` on
+the receiver through a separate forward. Start with a fresh peer.
+
+Each session rejects a truncated record, invalid CRC and the wrong module
+with valid CRC, reconnecting without resetting the VM. The peer then
+delays the first good response by 350 ms. From the scheduled swap tick
+onward the receiver polls once per tick, continuing to execute the
+previous generation until the bytes arrive. It verifies all 256 calls,
+generation transitions and four acknowledgements. This test times CPU
+scene generation only. A deferred update can still meet its frame deadline.
+The strict rendering trials separately measure fixed-tick activation.
+
 ## Chrome
 
 Run the shared fixture builder and ask the Etch peer for four replacement
@@ -113,3 +176,58 @@ acknowledgement. `exchangeMs` is time spent on the scheduled boundary,
 including any wait for readiness and, in the blocking case, the peer's
 confirmation. These timings exclude the draw. `lateSwaps` checks the
 entire submission against its deadline at those four ticks.
+
+## Delivering the Wasm over a separate connection
+
+Build the fixture once on a trusted runner. Provision digests through
+the build artifact channel before opening any update connection. Do
+not obtain the allowlist from the running peer. Python websockets 15
+is needed on both runners. In the trusted build directory run
+
+```sh
+python tests/live_refresh/web_peer.py out --pins > out/pins.json
+```
+
+Copy only pins.json, policy.wasm, workload.wasm and live-1.wasm into
+a clean client output directory. Use the same repository revision on
+both hosts. The sender needs the four offers and live-2.wasm through
+live-5.wasm in its output directory. Start the sender with
+
+```sh
+python tests/live_refresh/web_peer.py out
+```
+
+Forward loopback port 27381 from the client to the sender with SSH.
+The browser runner uses a separate local HTTP origin on port 27382.
+Both listeners are restricted to IPv4 loopback. Then run on the client
+
+```sh
+python tests/live_refresh/run.py --prestage --remote-port 27381 --widths 2560 3840 --rates 120 144 --results zig-out/delivery
+python tests/live_refresh/compare.py zig-out/delivery
+```
+
+In this mode each offer contains the 32-byte selector followed by
+the actual Wasm module. The receiver bounds the module at 64 KiB and
+checks the CRC, exact route, sequence, selector and independent SHA-256
+pin before compiling. Only the known view slot is replaced. Every
+96-byte receipt is checked at the peer. Each event reports the module
+size, digest, verification and asynchronous compilation time, including
+browser scheduling. Chrome can reuse compiled code across trials.
+
+The blocking case fetches, prepares and confirms each change on its
+scheduled tick. The staged case primes the first update before the
+timed loop and requests later revisions immediately after the previous
+receipt is confirmed. An unready candidate invalidates the run, never
+delaying the scheduled commit or substituting a different tick. The
+final receipt is checked after timing. The results compare render-loop
+costs. Include the first delivery's arrival and preparation times when
+assessing startup. This is a benchmark for a fixed set of trusted,
+terminating fixtures. It does not authorize arbitrary remote modules.
+
+The summary reports p95 startup from session creation through the
+first scheduled tick, including socket connection, warm-up draws and
+initial priming. Priming covers transfer, validation, compilation and
+preparation of revision two in the staged trial. The final receipt drain
+is separate. Revisions three through five arrive while earlier revisions
+continue rendering. Record the connection topology alongside these
+numbers because a forwarded connection can add multiple transport hops.

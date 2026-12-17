@@ -33,10 +33,12 @@ fn sequence(io: std.Io, dir: []const u8, count: u32) !void {
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "deliver"))
+        return @import("live_refresh/sender.zig").serve(init, args[2], try number(u16, args[3]));
     if (args.len == 4 and std.mem.eql(u8, args[1], "sequence"))
         return sequence(init.io, args[2], try number(u32, args[3]));
     if (args.len != 13) {
-        std.debug.print("peer sequence DIR COUNT\npeer offer|ack|check FILE surface surfaceInc seq region incarnation generation core schema revision setId\n", .{});
+        std.debug.print("peer deliver DIR PORT\npeer sequence DIR COUNT\npeer offer|ack|check FILE surface surfaceInc seq region incarnation generation core schema revision setId\n", .{});
         return error.InvalidArguments;
     }
     const route: wire.Route = .{

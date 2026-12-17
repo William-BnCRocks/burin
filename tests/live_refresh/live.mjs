@@ -5,7 +5,9 @@ import { decodeMultiplexPacket, encodeMultiplexPacket, TrackKind } from './etch_
 const check = (ok, msg) => { if (!ok) throw Error(msg); };
 const now = () => performance.now();
 const raf = () => new Promise(requestAnimationFrame);
-const assets = await Promise.all(['workload', 'policy', ...[1,2,3,4,5].map(i => 'live-' + i)]
+const remote = new URL(import.meta.url).searchParams.has('remote');
+const revisions = remote ? [1] : [1,2,3,4,5];
+const assets = await Promise.all(['workload', 'policy', ...revisions.map(i => 'live-' + i)]
   .map(name => WebAssembly.compileStreaming(fetch(name + '.wasm'))));
 const [workload, policy, ...modules] = assets;
 const sets = modules.map((view, i) => ({
@@ -20,22 +22,42 @@ function event(socket, name) {
   });
 }
 
-async function prepare(socket, channel, n) {
+async function prepare(socket, channel, n, session, pins) {
   const start = now();
   const received = event(socket, 'message');
   socket.send('next');
   const bytes = await received;
   const arrived = now();
+  if (remote) check(bytes instanceof ArrayBuffer && bytes.byteLength <= 96 + 65536, 'oversized delivery');
   const pkt = decodeMultiplexPacket(bytes);
   const f = pkt.frame;
   check(pkt.track === TrackKind.RELIABLE_INPUT && pkt.surfaceId === 7 && pkt.seq === BigInt(n)
     && f.surfaceIncarnation === 11n && !f.presentationFrameId && !f.actionGen && !f.hitTestSnapshotId, 'offer route');
-  check(channel.receive(pkt.payload), 'offer rejected');
-  return { pkt, start, arrived, ready: now() };
+  let delivery;
+  if (remote) {
+    // Validate the complete selector against this fixture's fixed sequence.
+    // The client's digest list is provisioned independently of the socket.
+    const view = new DataView(pkt.payload.buffer, pkt.payload.byteOffset, pkt.payload.length);
+    const revision = n + 1;
+    const expected = [0x31525542, 9, 42, n, 1, 1, revision, revision];
+    check(pkt.payload.length > 32 && expected.every((v, i) => view.getUint32(4*i, true) === v), 'selector mismatch');
+    const wasm = pkt.payload.subarray(32);
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', wasm));
+    const digest = Array.from(hash, b => b.toString(16).padStart(2, '0')).join('');
+    check(digest === pins[n-1], 'unapproved Wasm digest');
+    const verified = now();
+    const module = await WebAssembly.compile(wasm);
+    delivery = { byteLength: wasm.length, digest, verifyMs: verified - arrived, compileMs: now() - verified };
+    channel = new ReplacementChannel(session, [{
+      core: 1, schema: 1, revision, setId: revision, modules: {view: module},
+    }]);
+  }
+  check(channel.receive(remote ? pkt.payload.subarray(0, 32) : pkt.payload), 'offer rejected');
+  return { pkt, start, arrived, ready: now(), channel, delivery };
 }
 
-function commit(socket, channel, prepared) {
-  const { pkt, start, arrived, ready } = prepared;
+function commit(socket, prepared) {
+  const { pkt, start, arrived, ready, channel, delivery } = prepared;
   const activated = now();
   const { result, ack } = channel.frame();
   check(result === 'hot', result);
@@ -45,7 +67,7 @@ function commit(socket, channel, prepared) {
   socket.send(reply);
   return {
     confirmation: confirmed.then(value => check(value === 'ok', 'ack rejected')),
-    timing: { arrivalMs: arrived - start, prepareMs: ready - arrived,
+    timing: { ...delivery, arrivalMs: arrived - start, prepareMs: ready - arrived,
       activationMs: committed - activated, requestAt: start },
   };
 }
@@ -184,7 +206,8 @@ function stats(a) {
   return { n: a.length, p50: at(.50), p95: at(.95), p99: at(.99), max: at(1) };
 }
 
-export async function run({ scene, mode, rate, live, url, prestage = null }) {
+export async function run({ scene, mode, rate, live, url, pins, prestage = null }) {
+  const openedAt = now();
   const session = new BurinWasmSession({region: 9, incarnation: 42, policy, initial: sets[0]});
   const channel = new ReplacementChannel(session, sets.slice(1));
   const target = renderTarget(scene, mode);
@@ -201,8 +224,7 @@ export async function run({ scene, mode, rate, live, url, prestage = null }) {
     previous = ts;
     requestAnimationFrame(sample);
   }
-  requestAnimationFrame(sample);
-  let records = 0, candidate, confirmation;
+  let records = 0, candidate, confirmation, staged;
   // Install the rejection handler immediately. Any asynchronous failure is
   // rethrown at the next boundary, even if it precedes the scheduled tick.
   const observe = p => p.catch(error => ({error}));
@@ -211,6 +233,14 @@ export async function run({ scene, mode, rate, live, url, prestage = null }) {
     if (result?.error) throw result.error;
     return result;
   }
+  // Prime only the first update before starting the measured schedule.
+  // Further offers begin after the preceding receipt, leaving up to 64 ticks.
+  if (remote && prestage) {
+    staged = await prepare(socket, channel, 1, session, pins);
+    previous = await raf();
+  }
+  const primeMs = staged ? staged.ready - staged.start : 0;
+  requestAnimationFrame(sample);
   const start = now();
   for (let i = 0; i < 256; ++i) {
     const due = rate ? start + i * 1000 / rate : 0;
@@ -221,16 +251,30 @@ export async function run({ scene, mode, rate, live, url, prestage = null }) {
     const old = session.generation;
     const offer = live && i % 64 === 32;
     let exchangeStats;
-    if (live && prestage && i % 64 === 0) {
+    if (live && prestage && !remote && i % 64 === 0) {
       // Only one offer or receipt may be in flight on this ordered stream.
-      candidate = observe(checked(confirmation).then(() => prepare(socket, channel, old)));
+      candidate = observe(checked(confirmation).then(() => prepare(socket, channel, old, session, pins)));
     }
     if (offer) {
       const boundary = now();
-      const prepared = prestage ? await checked(candidate) : await prepare(socket, channel, old);
+      let prepared;
+      if (remote && prestage) {
+        // A late candidate cannot stall a scheduled draw or silently change
+        // the tested schedule. Reject that trial rather than comparing it.
+        check(staged, 'remote candidate missed scheduled commit ' + i);
+        if (staged.error) throw staged.error;
+        prepared = staged;
+      } else {
+        prepared = prestage ? await checked(candidate) : await prepare(socket, channel, old, session, pins);
+      }
       const waitMs = now() - boundary;
-      const result = commit(socket, channel, prepared);
+      const result = commit(socket, prepared);
       confirmation = observe(result.confirmation);
+      if (remote && prestage && old < 4) {
+        staged = null;
+        observe(checked(confirmation).then(() => prepare(socket, channel, old + 1, session, pins)))
+          .then(next => { staged = next; });
+      }
       if (!prestage) await checked(confirmation);
       const {requestAt, ...timing} = result.timing;
       // Retain the original combined preparation/activation field for
@@ -258,6 +302,7 @@ export async function run({ scene, mode, rate, live, url, prestage = null }) {
   const elapsed = now() - start;
   active = false;
   await checked(confirmation);
+  const receiptDrainMs = now() - start - elapsed;
   const gpu = timer && await timer.finish();
   check(session.generation === (live ? 5 : 1) && session.call(session.generation,'view','calls') === 256, 'migration');
   target.verify();
@@ -275,7 +320,7 @@ export async function run({ scene, mode, rate, live, url, prestage = null }) {
   // Keep the proof frame available to the screenshot runner.
   await raf();
   target.destroy();
-  return {scene, mode, rate, live, ...(prestage === null ? {} : {prestage}), width: innerWidth, height: innerHeight, renderer: target.renderer,
+  return {scene, mode, rate, live, ...(remote ? {remote, primeMs, startupMs: start - openedAt, receiptDrainMs} : {}), ...(prestage === null ? {} : {prestage}), width: innerWidth, height: innerHeight, renderer: target.renderer,
     elapsed, updatesPerSecond: 256000 / elapsed, records, events, proof,
     workMs: stats(work), gpuMs: stats(gpu?.samples || []), invalid: gpu?.invalid, rAFMs: stats(rAF),
     overBudget: rate && late.filter(t => t > 1000/rate).length, lateMs: stats(late),

@@ -42,12 +42,22 @@ def main():
     parser.add_argument("--prestage", action="store_true",
                         help="pair blocking live runs with preparation 32 ticks ahead")
     parser.add_argument("--headed", action="store_true")
+    parser.add_argument("--remote-port", type=int,
+                        help="forwarded loopback peer port; requires paced --prestage and local pins")
+    parser.add_argument("--client-port", type=int, default=27382)
     args = parser.parse_args()
+    remote = args.remote_port is not None
+    if remote and (not args.prestage or not all(rate > 0 for rate in args.rates)):
+        parser.error("remote trials require --prestage and positive --rates")
+    pins = json.loads((args.assets / "pins.json").read_text()) if remote else None
+    if remote and (not isinstance(pins, list) or len(pins) != 4 or
+                   any(not isinstance(pin, str) or len(pin) != 64 for pin in pins)):
+        parser.error("expected four pinned SHA-256 digests")
     out = args.results
     out.mkdir(exist_ok=True, parents=True)
-    offers = [(args.assets / f"offer-{n}.bin").read_bytes() for n in range(1, 5)]
+    offers = [] if remote else [(args.assets / f"offer-{n}.bin").read_bytes() for n in range(1, 5)]
     files = {"/": ("text/html", HTML.encode())}
-    for name in ["workload", "policy", *(f"live-{i}" for i in range(1, 6))]:
+    for name in ["workload", "policy", *(f"live-{i}" for i in range(1, 2 if remote else 6))]:
         files[f"/{name}.wasm"] = ("application/wasm", (args.assets / f"{name}.wasm").read_bytes())
     for path in [WEB / (n + ".mjs") for n in ("replacement", "burin_dom", "etch_v2_bridge")] + [Path(__file__).with_name("live.mjs")]:
         files["/" + path.name] = ("text/javascript", path.read_bytes())
@@ -63,25 +73,28 @@ def main():
             socket.send("ok")
 
     def assets(connection, request):
-        if request.path == "/live" and request.headers.get("Origin") == origin:
+        if not remote and request.path == "/live" and request.headers.get("Origin") == origin:
             return None
-        if request.path not in files:
+        path = request.path.removesuffix("?remote")
+        if path not in files:
             return connection.respond(404, "Not found")
-        mime, data = files[request.path]
+        mime, data = files[path]
         return Response(200, "OK", Headers({
             "Content-Type": mime, "Content-Length": str(len(data)), "Connection": "close",
             "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp"}), data)
 
-    with serve(peer, "127.0.0.1", 0, process_request=assets, max_size=96, compression=None) as server, sync_playwright() as pw:
+    with serve(peer, "127.0.0.1", args.client_port if remote else 0, process_request=assets, max_size=96, compression=None) as server, sync_playwright() as pw:
         port = server.socket.getsockname()[1]
         origin = f"http://127.0.0.1:{port}"
-        url = f"ws://127.0.0.1:{port}/live"
+        url = f"ws://127.0.0.1:{args.remote_port if remote else port}/live"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         browser = pw.chromium.launch(channel="chrome", headless=not args.headed,
             args=["--enable-gpu", "--disable-software-rasterizer"])
         features = browser.new_browser_cdp_session().send("SystemInfo.getInfo")["gpu"]["featureStatus"]
         manifest = dict(browser=browser.version, headed=args.headed, features=features,
             hashes={name: hashlib.sha256(b).hexdigest() for name, (_, b) in files.items()})
+        if remote:
+            manifest["pins"] = pins
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
         for width in args.widths:
@@ -96,8 +109,8 @@ def main():
                         trial = None
                         for variant in cases:
                             live = variant != "base"
-                            data = page.evaluate("async options => (await import('./live.mjs')).run(options)",
-                                dict(scene=scene, mode=mode, live=live, rate=rate, url=url,
+                            data = page.evaluate("async options => (await import(options.pins ? './live.mjs?remote' : './live.mjs')).run(options)",
+                                dict(scene=scene, mode=mode, live=live, rate=rate, url=url, pins=pins,
                                      prestage=(variant == "prestage") if args.prestage else None))
                             if args.prestage:
                                 proof = (data["records"], data["proof"], [
