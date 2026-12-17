@@ -59,6 +59,13 @@ Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_burin_ui_BurinComponents_password(JNIEnv *env, jclass cls, jint id) {
+    (void)env;
+    (void)cls;
+    return burin_ui_password((uint32_t)id) != 0;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_burin_ui_BurinComponents_edit(JNIEnv *env, jclass cls, jint id, jbyteArray data) {
     (void)cls;
     jsize n = (*env)->GetArrayLength(env, data);

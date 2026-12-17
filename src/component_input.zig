@@ -30,7 +30,8 @@ const Controls = struct {
     fn walk(self: *Controls, nodes: []const ui.Node) void {
         for (nodes) |node| switch (node) {
             .styled => |s| self.walk(s.child[0..1]),
-            .card, .column, .row => |children| self.walk(children),
+            .card, .column, .row, .list, .list_row => |children| self.walk(children),
+            .fragment => |f| self.walk(f.children),
             .form => |form| self.walk(form.children),
             inline .textarea, .input => |field| self.add(field.id, .field),
             inline .select, .checkbox => |field| self.add(field.id, .command),

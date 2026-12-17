@@ -217,8 +217,9 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
             free(value);
             return TRUE;
         }
-        it->control = widget(v, it, L"EDIT", value, WS_TABSTOP | WS_VSCROLL |
-            ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN |
+        DWORD mode = burin_ui_password(s.id) ? ES_PASSWORD | ES_AUTOHSCROLL :
+            WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
+        it->control = widget(v, it, L"EDIT", value, WS_TABSTOP | mode |
             (s.align == 1 ? ES_CENTER : s.align == 2 ? ES_RIGHT : ES_LEFT));
         free(value);
         if (!it->control) return FALSE;

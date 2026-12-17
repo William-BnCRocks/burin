@@ -529,7 +529,11 @@ pub fn build(b: *std.Build) void {
 
     // Generate ordinary HTML and compile the very same view code for the browser.
     const navigation_step = b.step("navigation", "Install a static HTML + client Wasm mail demo in zig-out/mail");
-    const mail_dir: std.Build.InstallDir = .{ .custom = "mail" };
+    const output = b.option([]const u8, "out-dir", "Component directory under the install prefix") orelse "mail";
+    if (output.len == 0 or std.fs.path.isAbsolute(output) or std.mem.find(u8, output, "..") != null or std.mem.findAny(u8, output, ":\\") != null) @panic("Expected an install-relative output directory");
+    const mail_dir: std.Build.InstallDir = .{ .custom = output };
+    const base = b.option([]const u8, "base-path", "Component site base (/ or ./)") orelse "/";
+    const widths = b.option([]const u8, "widths", "Preview widths, comma-separated") orelse "1280,390";
     const app_source = b.path(b.option([]const u8, "component-app", "Zig source exporting a ui.App") orelse "examples/navigation.zig");
     const views = b.addExecutable(.{ .name = "views", .root_module = componentModule(b, app_source, "src/component_wasm.zig", b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }), .ReleaseSmall) });
     views.entry = .disabled;
@@ -538,9 +542,37 @@ pub fn build(b: *std.Build) void {
     const page_gen = b.addExecutable(.{ .name = "mail-pages", .root_module = componentModule(b, app_source, "scripts/component_site.zig", b.graph.host, optimize) });
     const gen = b.addRunArtifact(page_gen);
     const site = gen.addOutputDirectoryArg("site");
+    gen.addArg(base);
     navigation_step.dependOn(&b.addInstallDirectory(.{ .source_dir = site, .install_dir = mail_dir, .install_subdir = "" }).step);
     navigation_step.dependOn(&b.addInstallFileWithDir(views.getEmittedBin(), mail_dir, "_burin/views.wasm").step);
     navigation_step.dependOn(&b.addInstallFileWithDir(b.path("src/navigation.js"), mail_dir, "_burin/navigation-v1.js").step);
+    // Preview targets consume the exact generated site rather than a possibly stale install tree.
+    const portable = b.addRunArtifact(page_gen);
+    const portable_site = portable.addOutputDirectoryArg("portable");
+    portable.addArg("./");
+    const smoke = b.addSystemCommand(&.{"node"});
+    smoke.addFileArg(b.path("scripts/verify_views.mjs"));
+    smoke.addDirectoryArg(portable_site);
+    smoke.addFileArg(views.getEmittedBin());
+    b.step("verify-wasm", "Render and compare every static component route in Wasm").dependOn(&smoke.step);
+    const preview_dir: std.Build.InstallDir = .{ .custom = "preview" };
+    for ([_]bool{ false, true }) |capture| {
+        const step = if (capture) b.step("preview-screenshots", "Capture all routes at -Dwidths using Chromium") else b.step("preview-bundle", "Package a relocatable HTML/Wasm component site");
+        const tool = b.addSystemCommand(&.{"python3"});
+        tool.addFileArg(b.path("scripts/component_preview.py"));
+        tool.addDirectoryArg(portable_site);
+        tool.addFileArg(views.getEmittedBin());
+        tool.addFileArg(b.path("src/navigation.js"));
+        tool.addFileArg(app_source);
+        if (capture) {
+            tool.addArg(widths);
+            const screens = tool.addOutputDirectoryArg("screenshots");
+            step.dependOn(&b.addInstallDirectory(.{ .source_dir = screens, .install_dir = preview_dir, .install_subdir = "screenshots" }).step);
+        } else {
+            const archive = tool.addOutputFileArg("preview.zip");
+            step.dependOn(&b.addInstallFileWithDir(archive, preview_dir, "preview.zip").step);
+        }
+    }
     const native_components = b.addLibrary(.{ .name = "burin-components", .linkage = .static, .root_module = componentModule(b, app_source, "src/component_abi.zig", target, optimize) });
     native_components.root_module.pic = true;
     native_components.bundle_compiler_rt = true;

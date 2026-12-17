@@ -1492,3 +1492,19 @@ test "LayoutArena matches placement width precedence for wrapped text and initia
     const single_line_h = measureTextDefault("ABCDE", 0.0, 10.0, 0).height_pt;
     try std.testing.expect(arena.nodes[tight_idx].target_rect[3] - 120.0 > single_line_h);
 }
+
+test "deep pending siblings retain depth, paint order and hit targets" {
+    const arena = try std.testing.allocator.create(LayoutArena);
+    defer std.testing.allocator.destroy(arena);
+    arena.reset();
+    for (1..258) |i| {
+        _ = try arena.upsertNode(@intCast(i), @intCast(i - 1), .{ .position = .absolute, .width = 32, .height = 32 }, "");
+    }
+    const first = try arena.upsertNode(258, 257, .{ .position = .absolute, .width = 10, .height = 10, .pos_x = 2 }, "");
+    const second = try arena.upsertNode(259, 257, .{ .position = .absolute, .width = 10, .height = 10, .pos_x = 18 }, "");
+    const child = try arena.upsertNode(260, 258, .{ .position = .absolute, .width = 5, .height = 5, .pos_x = 1 }, "");
+    arena.computeLayout(32, 32);
+    try std.testing.expectEqualSlices(u32, &.{ first, child, second }, arena.visualOrder()[257..]);
+    try std.testing.expectEqual(@as(?u32, 260), arena.hitTest(4, 2));
+    try std.testing.expectEqual(@as(?u32, 259), arena.hitTest(20, 2));
+}

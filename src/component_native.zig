@@ -49,6 +49,7 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     try f.decorate(area, ui.resolve(app, .app, .{}), 0);
     f.paint = true;
     f.box_index = 0;
+    f.track_index = 0;
     area[1] -= scroll;
     _ = try f.layout(area);
     if (b.truncated) return error.BufferFull;
@@ -72,6 +73,25 @@ fn rgba(v: u32) theme.Color {
     return color;
 }
 
+fn clampTrack(t: ui.Track, value: f32) f32 {
+    return @max(dp(t.min), if (t.max) |limit| @min(value, dp(limit)) else value);
+}
+
+// Monotone bounded solve redistributes space when a track reaches a limit.
+fn trackUnit(tracks: []const ui.Track, available: f32, measured: ?[]const f32) f32 {
+    var low: f32 = 0;
+    var high = available;
+    for (0..32) |_| {
+        const unit = (low + high) * 0.5;
+        var used: f32 = 0;
+        for (tracks, 0..) |track, i| {
+            if (track.weight) |weight| used += @max(if (measured) |sizes| sizes[i] else 0, clampTrack(track, unit * dp(weight)));
+        }
+        if (used > available) high = unit else low = unit;
+    }
+    return low;
+}
+
 const Frame = struct {
     const Box = struct { height: f32, text_height: f32 };
     app: ui.App,
@@ -88,6 +108,10 @@ const Frame = struct {
     // without remeasuring subtrees at every nesting level.
     boxes: [2048]Box = undefined,
     box_index: usize = 0,
+    // Reserve contiguous child extents before descending into nested columns.
+    track_heights: [2048]f32 = undefined,
+    track_index: usize = 0,
+    focus_measured: bool = false,
 
     fn px(self: *Frame, size: f32) u16 {
         return atlas.clampFontPxHeight(@intFromFloat(std.math.clamp(@round(size * self.scale), 8, 64)));
@@ -97,13 +121,18 @@ const Frame = struct {
         const root = ui.resolve(self.app, .app, .{});
         const pad = padding(root, area[2]);
         const gap = dp(root.gap);
-        const w = @min(1200, area[2] - 2 * pad);
+        const limit = self.app.max_width orelse 0;
+        const w = if (limit == 0) area[2] - 2 * pad else @min(dp(limit), area[2] - 2 * pad);
         const x = area[0] + (area[2] - w) / 2;
         var y = area[1] + pad;
         const nav = self.app.navigation;
-        const n: f32 = @floatFromInt(nav.len);
-        const beside = self.app.show_name and w >= 720 and w >= n * 120 + gap + 240 and n > 0;
-        const nav_w = if (beside) n * 120 else w;
+        var nav_width: f32 = 0;
+        for (nav, 0..) |link, i| {
+            if (i > 0) nav_width += dp(ui.resolve(self.app, .nav, .{}).gap);
+            nav_width += self.preferred(.{ .link = link });
+        }
+        const beside = self.app.show_name and nav.len > 0 and w >= nav_width + gap + atlas.GlyphAtlas.measureWidth(self.app.name, self.px(dp(root.font_size)));
+        const nav_w = if (beside) nav_width else w;
         const brand = if (!self.app.show_name) 0 else try self.paragraph(self.app.name, x, y, if (beside) w - nav_w - gap else w, root);
         if (nav.len > 0) {
             const nav_y = if (beside or !self.app.show_name) y else y + brand + gap;
@@ -111,13 +140,17 @@ const Frame = struct {
             y = @max(y + brand, nav_y + nav_h);
         } else y += brand;
         if (self.app.show_name or nav.len > 0) y += gap;
-        const side = w >= 760 + gap and self.app.panel.len > 0;
-        const panel_w = if (side) @min(400, (w - gap) * 0.36) else w;
+        const panel_width = dp(self.app.panel_width orelse 0);
+        const side = panel_width > 0 and area[2] >= dp(self.app.panel_collapse_below) and
+            w > panel_width + gap and self.app.panel.len > 0;
+        const panel_w = if (side) panel_width else w;
         const main_w = if (side) w - panel_w - gap else w;
-        var bottom = y + try self.group(self.app.pages[self.state.page].children, .page, .{}, x, y, main_w);
+        const leading = side and self.app.panel_side == .start;
+        const main_x = if (leading) x + panel_w + gap else x;
+        var bottom = y + try self.group(self.app.pages[self.state.page].children, .page, .{}, main_x, y, main_w);
         if (self.app.panel.len > 0) {
             const top = if (side) y else bottom + gap;
-            bottom = @max(bottom, top + try self.group(self.app.panel, .panel, .{}, x + w - panel_w, top, panel_w));
+            bottom = @max(bottom, top + try self.group(self.app.panel, .panel, .{}, if (leading) x else x + w - panel_w, top, panel_w));
         }
         return @max(dp(root.min_height), bottom + pad - area[1]);
     }
@@ -134,11 +167,52 @@ const Frame = struct {
         try self.b.rectId(r[0], r[1], r[2], r[3], rgba(s.background), rgba(s.border), dp(s.border_width), dp(s.radius), id);
     }
 
-    fn group(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
-        return self.groupWithSummary(children, role, overrides, x, y, w, null);
+    fn preferred(self: *Frame, raw: ui.Node) f32 {
+        var node = raw;
+        var style: ui.Style = .{};
+        var arrangement: ?ui.Layout = null;
+        while (node == .styled) {
+            if (arrangement == null) arrangement = node.styled.layout;
+            style = node.styled.style.overlay(style);
+            node = node.styled.child.*;
+        }
+        if (node == .link) style = node.link.style.overlay(style);
+        if (node == .hidden) return 0;
+        style = ui.nodeStyle(node).overlay(style);
+        const role = ui.nodeRole(node);
+        const r = ui.resolve(self.app, role, style);
+        const pad = 2 * dp(r.padding);
+        const text = switch (node) {
+            .column, .row, .card, .list, .list_row => |children| {
+                var width: f32 = 0;
+                const spec = arrangement orelse ui.Layout{};
+                const row = role == .row and self.clip[2] >= dp(spec.collapse_below);
+                for (children, 0..) |child, i| {
+                    const track = if (row and spec.tracks.len != 0) spec.tracks[i] else ui.Track{};
+                    const size = clampTrack(track, if (track.fixed) |fixed| dp(fixed) else self.preferred(child));
+                    width = if (row) width + size + (if (i == 0) @as(f32, 0) else dp(r.gap)) else @max(width, size);
+                }
+                return width + pad;
+            },
+            inline .heading, .title, .caption, .text, .alert, .status, .badge => |v| v,
+            inline .link, .input, .textarea, .checkbox, .select, .submit => |v| v.label,
+            .disclosure => |v| v.summary,
+            inline .form, .fragment => |form| {
+                var width: f32 = 0;
+                for (form.children) |child| width = @max(width, self.preferred(child));
+                return width + pad;
+            },
+            .divider => return @max(1, dp(r.border_width)),
+            .hidden, .styled => unreachable,
+        };
+        return pad + self.b.atlas.measureWidthWeighted(text, self.px(dp(r.font_size)), if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular);
     }
 
-    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Text) anyerror!f32 {
+    fn group(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
+        return self.groupWithSummary(children, role, overrides, x, y, w, null, null);
+    }
+
+    fn groupWithSummary(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32, summary: ?Text, arrangement: ?ui.Layout) anyerror!f32 {
         const s = ui.resolve(self.app, role, overrides);
         const bounds = try self.box();
         if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
@@ -146,36 +220,88 @@ const Frame = struct {
         const gap = dp(s.gap);
         const inner = w - 2 * pad;
         const n: f32 = @floatFromInt(children.len);
-        const across = (role == .row or role == .nav) and n > 0 and inner + gap >= n * (80 + gap);
-        const cell = if (across) (inner + gap) / n - gap else inner;
+        const layout_spec = arrangement orelse ui.Layout{};
+        const tracks = layout_spec.tracks;
+        const collapsed = self.clip[2] < dp(layout_spec.collapse_below);
+        const height = if (collapsed) 0 else switch (layout_spec.height) {
+            .natural => @as(f32, 0),
+            .fixed => |value| dp(value),
+            .viewport => self.clip[3],
+        };
+        const vertical = role == .column and tracks.len > 0 and !collapsed;
+        var across = !collapsed and (role == .row or role == .nav) and n > 0;
+        const available = @max(0, (if (across) inner else height - 2 * pad) - (n - 1) * gap);
+        var natural: f32 = 0;
+        var minimum: f32 = 0;
+        if (across) for (children, 0..) |child, i| {
+            const node: ui.Node = if (@TypeOf(child) == ui.Link) .{ .link = child } else child;
+            const t = if (tracks.len == 0) ui.Track{} else tracks[i];
+            if (t.weight != null) {
+                minimum += @max(1, dp(t.min));
+                continue;
+            }
+            natural += clampTrack(t, if (t.fixed) |v| dp(v) else self.preferred(node));
+        };
+        if (across and (natural + minimum > available or available <= 0)) across = false;
+        const unit = if (across and minimum > 0) trackUnit(tracks, @max(0, available - natural), null) else 0;
+        const slots = if (vertical) children.len else 0;
+        if (slots > self.track_heights.len - self.track_index) return error.TooManyBoxes;
+        const heights = self.track_heights[self.track_index..][0..slots];
+        self.track_index += slots;
+        var focus_child: usize = 0;
+        var offset: f32 = 0;
         var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, s) else 0;
         for (children, 0..) |child, i| {
             if (!across and (i > 0 or summary != null)) h += gap;
-            const left = x + pad + if (across) @as(f32, @floatFromInt(i)) * (cell + gap) else 0;
-            const top = y + pad + if (across) @as(f32, 0) else h;
+            const track = if (tracks.len == 0) ui.Track{} else tracks[i];
             const node: ui.Node = if (@TypeOf(child) == ui.Link) .{ .link = child } else child;
+            const cell = if (across) clampTrack(track, if (track.weight) |weight| unit * dp(weight) else if (track.fixed) |v| dp(v) else self.preferred(node)) else inner;
+            const left = x + pad + offset;
+            if (across) offset += cell + gap;
+            const top = y + pad + if (across) @as(f32, 0) else h;
+            const had_focus = self.focus_measured;
             const size = try self.render(node, left, top, cell);
-            h = if (across) @max(h, size) else h + size;
+            if (vertical and !self.paint) {
+                if (!had_focus and self.focus_measured) focus_child = i;
+                heights[i] = size;
+                if (track.weight == null) natural += @max(size, clampTrack(track, if (track.fixed) |v| dp(v) else size));
+            }
+            h = if (across) @max(h, size) else h + (if (vertical and self.paint) heights[i] else size);
         }
-        bounds.height = @max(dp(s.min_height), h + 2 * pad);
+        if (vertical and !self.paint) {
+            // Resolve once, after every intrinsic height is known. Honor the
+            // page scroller's guarantee that content remains reachable.
+            const scale = trackUnit(tracks, @max(0, available - natural), heights);
+            for (tracks, heights, 0..) |track, *extent, i| {
+                const basis = if (track.weight) |weight| scale * dp(weight) else if (track.fixed) |v| dp(v) else extent.*;
+                const size = @max(extent.*, clampTrack(track, basis));
+                const extra = size - extent.*;
+                extent.* = size;
+                h += extra;
+                if (i < focus_child) self.reveal += extra;
+            }
+        }
+        bounds.height = @max(dp(s.min_height), height, h + 2 * pad);
         return bounds.height;
     }
 
     fn render(self: *Frame, raw: ui.Node, x: f32, y: f32, w: f32) !f32 {
         var node = raw;
+        var arrangement: ?ui.Layout = null;
         var overrides: ui.Style = .{};
         while (node == .styled) {
+            if (arrangement == null) arrangement = node.styled.layout;
             overrides = node.styled.style.overlay(overrides);
             node = node.styled.child.*;
         }
         if (node == .link) overrides = node.link.style.overlay(overrides);
-        const role: ui.Role = switch (node) {
-            .styled => unreachable,
-            inline else => |_, tag| @field(ui.Role, @tagName(tag)),
-        };
+        if (node == .hidden) return 0;
+        overrides = ui.nodeStyle(node).overlay(overrides);
+        const role = ui.nodeRole(node);
         switch (node) {
-            .column, .row, .card => |children| return self.group(children, role, overrides, x, y, w),
-            .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary),
+            .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
+            .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
+            .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary, null),
             .form => |form| return self.group(form.children, role, overrides, x, y, w),
             else => {},
         }
@@ -190,7 +316,8 @@ const Frame = struct {
             else => 0,
         };
         const label = switch (node) {
-            .heading, .title, .text, .caption, .alert, .status => |v| v,
+            .divider => "",
+            .badge, .heading, .title, .text, .caption, .alert, .status => |v| v,
             inline .textarea, .input, .select, .checkbox => |v| v.label,
             .submit => |v| v.label,
             .link => |v| v.label,
@@ -202,7 +329,8 @@ const Frame = struct {
             else => Item.DEFAULT_UI_BUTTON_CAPS,
         };
         const value = switch (node) {
-            .textarea, .input => self.state.fieldValue(node),
+            .textarea => |f| if (self.state.fieldValue(node).len == 0) f.placeholder else self.state.fieldValue(node),
+            .input => |f| if (f.kind == .password and self.state.fieldValue(node).len != 0) "********" else self.state.fieldValue(node),
             .checkbox => if (self.state.fieldValue(node).len > 0) "[x]" else "[ ]",
             .select => |f| blk: {
                 for (f.options) |o| if (std.mem.eql(u8, o.value, self.state.fieldValue(node))) break :blk o.label;
@@ -236,7 +364,10 @@ const Frame = struct {
         const text_h = try self.paragraph(value, x + pad, content_y, inner, s);
         bounds.text_height = text_h;
         bounds.height = @max(if (id != 0) @as(f32, 44) else 0, dp(s.min_height), 2 * pad + text_h);
-        if (!self.paint and id != 0 and id == self.state.focus) self.reveal = @max(0, top + bounds.height + 8 - self.clip[1] - self.clip[3]);
+        if (!self.paint and id != 0 and id == self.state.focus) {
+            self.focus_measured = true;
+            self.reveal = top + bounds.height + 8 - self.clip[1] - self.clip[3];
+        }
         return top - y + bounds.height;
     }
 
@@ -298,7 +429,7 @@ const Frame = struct {
 test "native components responsive Postmark, focus and keyboard scroll" {
     const message = "A longer message that wraps at phone width and stays within the bounds of the card. ";
     const content: []const ui.Node = &.{ .{ .caption = "Today" }, .{ .title = "Welcome" }, .{ .text = message ++ message ++ message } };
-    var app: ui.App = .{ .name = "Postmark", .navigation = &.{
+    var app: ui.App = .{ .name = "Postmark", .panel_width = 400, .panel_collapse_below = 768, .navigation = &.{
         .{ .id = 1, .label = "Inbox", .path = "/index.html" },
         .{ .id = 2, .label = "Sent", .path = "/sent.html" },
         .{ .id = 3, .label = "Account", .path = "/account.html" },
@@ -436,4 +567,115 @@ test "expanded disclosure summary uses its resolved foreground" {
     try draw(app, &.{}, try viewport.ViewportMetrics.desktop(390, 844, 1), &b, &actions);
     for (b.slice()) |inst| if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x123456ff))) return;
     return error.MissingSummaryColor;
+}
+
+test "native arbitrary tracks redistribute clamped space and collapse at the app breakpoint" {
+    const app: ui.App = .{
+        .name = "Tracks",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.arrange(.{ .collapse_below = 640, .tracks = &.{ .{ .fixed = 140 }, .{ .weight = 1, .max = 200 }, .{ .weight = 2 }, .{ .weight = 1 } } }, .{ .row = &.{
+                .{ .link = .{ .id = 1, .path = "/", .label = "A" } }, .{ .link = .{ .id = 2, .path = "/", .label = "B" } },
+                .{ .link = .{ .id = 3, .path = "/", .label = "C" } }, .{ .link = .{ .id = 4, .path = "/", .label = "D" } },
+            } }),
+        } }},
+    };
+    const alloc = std.testing.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    const state: ui.State = .{};
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, try viewport.ViewportMetrics.desktop(1570, 800, 1), &b, &actions);
+    for ([_]f32{ 140, 200, 800, 400 }, 1..) |width, id| try std.testing.expectApproxEqAbs(width, actions.findById(@intCast(id)).?.rect[2], 0.01);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, try viewport.ViewportMetrics.desktop(639, 800, 1), &b, &actions);
+    try std.testing.expectEqual(639, actions.findById(1).?.rect[2]);
+    try std.testing.expect(actions.findById(4).?.rect[1] > actions.findById(1).?.rect[1]);
+}
+
+test "intrinsic badge and nested list contribute width before a weighted track in either order" {
+    const alloc = std.testing.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    const list = ui.Node{ .list = &.{.{ .list_row = &.{
+        .{ .badge = "Ready" },
+        .{ .link = .{ .id = 1, .path = "/", .label = "One" } },
+    } }} };
+    const link = ui.Node{ .link = .{ .id = 2, .path = "/", .label = "Two" } };
+    const one = comptime ui.arrange(.{ .tracks = &.{.{ .weight = 1 }} }, .{ .row = &.{link} });
+    for ([_]bool{ false, true }) |reverse| {
+        const pair = if (reverse) ui.arrange(.{ .tracks = &.{ .{ .weight = 1 }, .{} }, .collapse_below = 400 }, .{ .row = &.{ one, list } }) else ui.arrange(.{ .tracks = &.{ .{}, .{ .weight = 1 } }, .collapse_below = 400 }, .{ .row = &.{ list, one } });
+        const app: ui.App = .{ .name = "Intrinsic", .show_name = false, .pages = &.{.{ .path = "/", .title = "Tracks", .children = &.{pair} }} };
+        for ([_]u32{ 320, 720, 1920 }) |width| {
+            var actions = a11y.ActionSurface.init(1);
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            try draw(app, &.{}, try viewport.ViewportMetrics.desktop(@floatFromInt(width), 700, 1), &b, &actions);
+            const first = (actions.findById(1) orelse return error.MissingListLink).rect;
+            const second = (actions.findById(2) orelse return error.MissingWeightedLink).rect;
+            try std.testing.expect(first[2] > 0 and second[2] > 0);
+            if (width < 400) {
+                try std.testing.expect((first[1] > second[1]) == reverse);
+                try std.testing.expectEqual(@as(f32, @floatFromInt(width - 32)), second[2]);
+            } else {
+                try std.testing.expectEqual(first[1], second[1]);
+                try std.testing.expect((first[0] > second[0]) == reverse);
+                const start = if (reverse) second[0] + second[2] + 10 else 16;
+                try std.testing.expect(first[0] > start + 16);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(width - 16)), @max(first[0] + first[2], second[0] + second[2]), 0.1);
+            }
+        }
+    }
+}
+
+test "vertical tracks reserve natural content before sharing bounded remaining height" {
+    const alloc = std.testing.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    const app: ui.App = .{ .name = "Vertical", .show_name = false, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        ui.arrange(.{ .height = .{ .fixed = 500 }, .tracks = &.{ .{}, .{ .weight = 1, .max = 80 }, .{ .weight = 2 }, .{ .fixed = 50 } } }, .{ .column = &.{
+            .{ .link = .{ .id = 1, .path = "/", .label = "First" } },
+            .{ .link = .{ .id = 2, .path = "/", .label = "Second" } },
+            .{ .link = .{ .id = 3, .path = "/", .label = "Third" } },
+            .{ .link = .{ .id = 4, .path = "/", .label = "Last" } },
+        } }),
+    } }} };
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const result = try drawScrolled(app, &.{}, try viewport.ViewportMetrics.desktop(720, 532, 1), &b, &actions, 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), result.max_offset, 0.01);
+    try std.testing.expectEqual(16 + 44 + 10 + 80 + 10, actions.findById(3).?.rect[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, 466), actions.findById(4).?.rect[1], 0.01);
+}
+
+test "content tracks measure nested fixed widths and collapse the inner row independently" {
+    const alloc = std.testing.allocator;
+    const ga = try alloc.create(atlas.GlyphAtlas);
+    defer alloc.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    const app: ui.App = .{ .name = "Nested", .show_name = false, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        ui.arrange(.{ .tracks = &.{ .{}, .{ .weight = 1 }, .{ .weight = 1, .min = 180 } } }, .{ .row = &.{
+            ui.arrange(.{ .collapse_below = 650, .tracks = &.{ .{ .fixed = 100 }, .{ .fixed = 140 } } }, .{ .row = &.{
+                .{ .link = .{ .id = 1, .path = "/", .label = "A" } }, .{ .link = .{ .id = 2, .path = "/", .label = "B" } },
+            } }),
+            .{ .link = .{ .id = 3, .path = "/", .label = "C" } },
+            .{ .link = .{ .id = 4, .path = "/", .label = "D" } },
+        } }),
+    } }} };
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &.{}, try viewport.ViewportMetrics.desktop(652, 800, 1), &b, &actions);
+    for ([_]f32{ 100, 140, 170, 180 }, 1..) |w, id| try std.testing.expectApproxEqAbs(w, actions.findById(@intCast(id)).?.rect[2], 0.01);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &.{}, try viewport.ViewportMetrics.desktop(640, 800, 1), &b, &actions);
+    try std.testing.expect(actions.findById(2).?.rect[1] > actions.findById(1).?.rect[1]);
+    try std.testing.expectEqual(actions.findById(1).?.rect[1], actions.findById(4).?.rect[1]);
 }

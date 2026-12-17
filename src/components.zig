@@ -16,11 +16,16 @@ pub const Tokens = struct {
         return self.focus orelse self.accent;
     }
 };
-pub const Link = struct { id: u32, label: Text, path: Text, external: bool = false, style: Style = .{} };
-pub const Field = struct { id: u32, name: Text, label: Text, required: bool = false };
-pub const Button = struct { id: u32, label: Text, name: Text, value: Text, validate: bool = true };
-pub const Form = struct { action: Text, children: []const Node };
-pub const InputKind = enum { text, email, search };
+pub const Link = struct { id: u32, label: Text, path: Text, external: bool = false, active: bool = false, style: Style = .{} };
+pub const Field = struct { id: u32, name: Text, label: Text, value: Text = "", placeholder: Text = "", required: bool = false };
+pub const Button = struct { id: u32, label: Text, name: Text, value: Text, validate: bool = true, include_value: bool = true, variant: enum { primary, secondary, danger } = .primary };
+pub const Method = enum { post, get };
+pub const Hidden = struct { name: Text, value: Text };
+pub const Fragment = struct { id: Text, children: []const Node };
+pub const List = []const Node;
+pub const ListRow = []const Node;
+pub const Form = struct { action: Text, method: Method = .post, fragment: ?Text = null, children: []const Node };
+pub const InputKind = enum { text, email, search, password };
 pub const Input = struct { id: u32, name: Text, label: Text, kind: InputKind = .text, value: Text = "", required: bool = false };
 pub const Option = struct { value: Text, label: Text, selected: bool = false };
 pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false };
@@ -45,12 +50,23 @@ pub const Node = union(enum) {
     disclosure: Disclosure,
     alert: Text,
     status: Text,
+    badge: Text,
+    divider,
+    list: List,
+    list_row: ListRow,
+    fragment: Fragment,
+    hidden: Hidden,
 };
 pub const Page = struct { path: Text, title: Text, children: []const Node };
 pub const App = struct {
     name: Text,
     tokens: ?Tokens = null,
     styles: []const Rule = &.{},
+    /// Omit or set to zero for the entire available width.
+    max_width: ?u16 = null,
+    panel_width: ?u16 = null,
+    panel_collapse_below: u16 = 0,
+    panel_side: enum { start, end } = .end,
     show_name: bool = true,
     navigation: []const Link = &.{},
     pages: []const Page,
@@ -94,7 +110,51 @@ pub const Resolved = extern struct {
     alignment: Align = .start,
 };
 pub const Rule = struct { role: Role, style: Style };
-pub const Styled = struct { style: Style, child: *const Node };
+pub const Styled = struct { style: Style, child: *const Node, layout: ?Layout = null };
+
+/// Select fixed logical units, a share of remaining space, or content
+/// sizing (neither field supplied). Min and max constrain the result.
+pub const Track = struct {
+    fixed: ?u16 = null,
+    weight: ?u16 = null,
+    min: u16 = 0,
+    max: ?u16 = null,
+};
+
+/// Optional geometry for arbitrary rows and columns. The layout borrows
+/// its tracks, with one entry per child when specified.
+/// A narrow viewport restores vertical document flow and natural height.
+pub const Layout = struct {
+    tracks: []const Track = &.{},
+    collapse_below: u16 = 0,
+    height: union(enum) { natural, viewport, fixed: u16 } = .natural,
+    scroll: bool = false,
+
+    fn check(self: Layout, node: Node) !void {
+        const children = switch (node) {
+            .row, .column => |items| items,
+            else => return error.ExpectedLayoutGroup,
+        };
+        if (self.tracks.len != 0 and self.tracks.len != children.len) return error.InvalidTracks;
+        for (self.tracks) |track| {
+            if ((track.weight orelse 1) == 0 or (track.fixed orelse 1) == 0 or
+                (track.weight != null and track.fixed != null) or (track.max orelse 65535) < @max(1, track.min)) return error.InvalidTracks;
+        }
+        if (self.height == .fixed and self.height.fixed == 0) return error.InvalidHeight;
+    }
+};
+
+/// Compose layout and visual style independently. The outermost layout wins.
+pub fn arrange(layout: Layout, comptime node: Node) Node {
+    const Static = struct {
+        const child = node;
+    };
+    return arrangeRuntime(layout, &Static.child);
+}
+
+pub fn arrangeRuntime(layout: Layout, child: *const Node) Node {
+    return .{ .styled = .{ .style = .{}, .child = child, .layout = layout } };
+}
 
 pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
     const palette = app.tokens orelse Tokens{};
@@ -191,8 +251,33 @@ pub const Effect = union(enum) {
     none,
     navigate: Text,
     external: Text,
-    submit: struct { action: Text, button: Button, fields: []const Node },
+    submit: struct { action: Text, method: Method = .post, button: Button, fields: []const Node },
 };
+
+pub fn nodeRole(node: Node) Role {
+    return switch (node) {
+        .styled, .hidden => unreachable,
+        .badge => .caption,
+        .divider => .text,
+        .list, .fragment => .column,
+        .list_row => .row,
+        inline else => |_, tag| @field(Role, @tagName(tag)),
+    };
+}
+pub fn nodeStyle(node: Node) Style {
+    return switch (node) {
+        .badge => .{ .radius = 12, .padding = 4, .weight = 600, .border_width = 1, .border = 0x809090ff },
+        .divider => .{ .min_height = 1, .border_width = 1, .border = 0x809090ff, .padding = 0 },
+        .list, .list_row => .{ .gap = 4, .padding = 0 },
+        .link => |l| if (l.active) .{ .weight = 700 } else .{},
+        .submit => |b| switch (b.variant) {
+            .primary => .{},
+            .secondary => .{ .background = 0xe7efebff, .foreground = 0x172e35ff },
+            .danger => .{ .background = 0x982c20ff, .foreground = 0xffffffff },
+        },
+        else => .{},
+    };
+}
 
 pub fn pageFor(app: App, path: Text) ?usize {
     const base = std.mem.sliceTo(path, '?');
@@ -203,8 +288,8 @@ pub fn pageFor(app: App, path: Text) ?usize {
     return null;
 }
 
-const max_fields = 8;
-const max_ids = 128;
+pub const max_fields = 64;
+pub const max_ids = 512;
 pub const max_value_bytes = 4096;
 fn checkText(s: Text) !void {
     if (!std.unicode.utf8ValidateSlice(s) or std.mem.findScalar(u8, s, 0) != null) return error.InvalidText;
@@ -220,11 +305,17 @@ fn local(path: Text) !void {
     while (parts.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
 }
 
+fn validateFragment(id: Text) !void {
+    try name(id);
+    for (id) |c| if (c <= ' ' or c == 127) return error.InvalidFragment;
+}
+
 const Check = struct {
     app: App,
     ids: [max_ids]u32 = undefined,
     count: usize = 0,
     fields: usize = 0,
+    method: Method = .post,
     fn add(self: *Check, id: u32, label: Text) !void {
         try name(label);
         if (id == 0 or std.mem.findScalar(u32, self.ids[0..self.count], id) != null) return error.InvalidId;
@@ -254,10 +345,31 @@ const Check = struct {
         for (nodes) |n| switch (n) {
             .styled => |s| {
                 try validStyle(s.style);
+                if (s.layout) |layout| {
+                    var child = s.child;
+                    var remaining: usize = 12;
+                    while (child.* == .styled) {
+                        if (remaining == 0) return error.TooDeep;
+                        remaining -= 1;
+                        child = child.styled.child;
+                    }
+                    try layout.check(child.*);
+                }
                 try self.walk(s.child[0..1], depth + 1, in_form);
             },
-            .heading, .title, .text, .caption, .alert, .status => |s| try checkText(s),
-            .card, .column, .row => |group| try self.walk(group, depth + 1, in_form),
+            .divider => {},
+            .fragment => |f| {
+                try validateFragment(f.id);
+                try self.walk(f.children, depth + 1, in_form);
+            },
+            .hidden => |f| {
+                if (!in_form) return error.MissingForm;
+                try name(f.name);
+                try checkText(f.value);
+                if (f.value.len > max_value_bytes) return error.ValueTooLong;
+            },
+            .badge, .heading, .title, .text, .caption, .alert, .status => |s| try checkText(s),
+            .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, in_form),
             .disclosure => |d| {
                 try name(d.summary);
                 try self.walk(d.children, depth + 1, in_form);
@@ -266,10 +378,18 @@ const Check = struct {
             .form => |f| {
                 if (in_form) return error.NestedForm;
                 try local(f.action);
+                self.method = f.method;
+                if (f.fragment) |id| try validateFragment(id);
                 try self.walk(f.children, depth + 1, true);
             },
-            .textarea => |f| try self.field(f.id, f.label, f.name, in_form),
+            .textarea => |f| {
+                try self.field(f.id, f.label, f.name, in_form);
+                try checkText(f.value);
+                try checkText(f.placeholder);
+                if (f.value.len > max_value_bytes) return error.ValueTooLong;
+            },
             .input => |f| {
+                if (f.kind == .password and (f.value.len != 0 or self.method == .get)) return error.InvalidPasswordField;
                 try self.field(f.id, f.label, f.name, in_form);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try checkText(f.value);
@@ -295,7 +415,7 @@ const Check = struct {
             .submit => |b| {
                 if (!in_form) return error.MissingForm;
                 try self.add(b.id, b.label);
-                try name(b.name);
+                if (b.include_value) try name(b.name);
                 try checkText(b.value);
             },
         };
@@ -341,7 +461,8 @@ const Control = struct { node: Node, form: ?Form = null };
 fn find(nodes: []const Node, id: u32, form: ?Form) ?Control {
     for (nodes) |n| switch (n) {
         .styled => |s| if (find(s.child[0..1], id, form)) |hit| return hit,
-        .card, .column, .row => |children| if (find(children, id, form)) |hit| return hit,
+        .card, .column, .row, .list, .list_row => |children| if (find(children, id, form)) |hit| return hit,
+        .fragment => |f| if (find(f.children, id, form)) |hit| return hit,
         .disclosure => |d| if (find(d.children, id, form)) |hit| return hit,
         .form => |f| if (find(f.children, id, f)) |hit| return hit,
         .link => |l| if (l.id == id) return .{ .node = n },
@@ -385,7 +506,7 @@ pub const State = struct {
     /// Value used for rendering and submission, including declared defaults.
     pub fn fieldValue(self: *const State, node: Node) Text {
         return switch (node) {
-            .textarea => |f| self.value(f.id),
+            .textarea => |f| self.edited(f.id) orelse f.value,
             .input => |f| self.edited(f.id) orelse f.value,
             .select => |f| self.edited(f.id) orelse selectedValue(f),
             .checkbox => |f| self.edited(f.id) orelse if (f.checked) f.value else "",
@@ -395,6 +516,10 @@ pub const State = struct {
     pub fn currentValue(self: *const State, app: App, id: u32) Text {
         const hit = self.visible(app, id) orelse return "";
         return self.fieldValue(hit.node);
+    }
+    pub fn isPassword(self: *const State, app: App, id: u32) bool {
+        const hit = self.visible(app, id) orelse return false;
+        return hit.node == .input and hit.node.input.kind == .password;
     }
     pub fn isChoice(self: *const State, app: App, id: u32) bool {
         const hit = self.visible(app, id) orelse return false;
@@ -434,7 +559,8 @@ pub const State = struct {
     fn required(self: *const State, nodes: []const Node) ?u32 {
         for (nodes) |n| switch (n) {
             .styled => |s| if (self.required(s.child[0..1])) |hit| return hit,
-            .textarea => |f| if (f.required and self.value(f.id).len == 0) return f.id,
+            .fragment => |f| if (self.required(f.children)) |hit| return hit,
+            .textarea => |f| if (f.required and self.fieldValue(n).len == 0) return f.id,
             .input => |f| if (f.required and (self.edited(f.id) orelse f.value).len == 0) return f.id,
             .select => |f| {
                 // Only the first option can be the empty placeholder.
@@ -445,7 +571,7 @@ pub const State = struct {
                 const checked = if (self.edited(f.id)) |v| v.len != 0 else f.checked;
                 if (f.required and !checked) return f.id;
             },
-            .card, .column, .row => |children| if (self.required(children)) |id| return id,
+            .card, .column, .row, .list, .list_row => |children| if (self.required(children)) |id| return id,
             .disclosure => |d| if (self.required(d.children)) |id| return id,
             else => {},
         };
@@ -456,7 +582,14 @@ pub const State = struct {
         switch (hit.node) {
             .link => |l| {
                 if (l.external) return .{ .external = l.path };
-                self.page = pageFor(app, l.path) orelse return error.UnknownRoute;
+                const next_page = pageFor(app, l.path) orelse return error.UnknownRoute;
+                for (&self.entries) |*entry| {
+                    if (entry.id != 0 and self.isPassword(app, entry.id)) {
+                        @memset(&entry.text, 0);
+                        entry.len = 0;
+                    }
+                }
+                self.page = next_page;
                 self.focus = 0;
                 return .{ .navigate = l.path };
             },
@@ -486,7 +619,7 @@ pub const State = struct {
                     return error.Required;
                 };
                 self.focus = id;
-                return .{ .submit = .{ .action = form.action, .button = b, .fields = form.children } };
+                return .{ .submit = .{ .action = form.action, .method = form.method, .button = b, .fields = form.children } };
             },
             else => return error.UnknownControl,
         }
@@ -512,6 +645,59 @@ pub fn styled(style: Style, comptime node: Node) Node {
         const child = node;
     };
     return styledRuntime(style, &Static.child);
+}
+
+/// Lower an HTML choice contract to ordinary shared controls. Reserve a
+/// contiguous ID range from first_id for the optional note and controls.
+/// Radio mode is a required choice followed by an unnamed confirmation.
+pub fn optionCards(comptime first_id: u32, comptime cards: @import("html.zig").OptionCards) Node {
+    comptime cards.validate() catch |err| @compileError(@errorName(err));
+    const Content = struct {
+        const choices = blk: {
+            var values: [cards.options.len + 1]Option = undefined;
+            values[0] = .{ .value = "", .label = cards.prompt };
+            for (cards.options, 1..) |card, i| {
+                values[i] = .{ .value = card.key, .label = choiceLabel(card) };
+            }
+            break :blk values;
+        };
+        fn choiceLabel(comptime card: @import("html.zig").OptionCard) Text {
+            return card.label ++ (if (card.recommended) " (recommended)" else "") ++
+                (if (card.summary.len != 0) " — " ++ card.summary else "");
+        }
+        const children = blk: {
+            @setEvalBranchQuota(100000);
+            var items: [1 + cards.hidden.len + @as(usize, @intFromBool(cards.note != null)) + (if (cards.mode == .radio) 2 else cards.options.len)]Node = undefined;
+            items[0] = .{ .title = cards.prompt };
+            var at: usize = 1;
+            var id = first_id;
+            for (cards.hidden) |field| {
+                items[at] = .{ .hidden = .{ .name = field.name, .value = field.value } };
+                at += 1;
+            }
+            if (cards.note) |note| {
+                items[at] = .{ .textarea = .{ .id = id, .label = if (note.label.len == 0) note.name else note.label, .name = note.name, .value = note.value, .required = note.required } };
+                at += 1;
+                id += 1;
+            }
+            if (cards.mode == .radio) {
+                items[at] = .{ .select = .{ .id = id, .label = cards.prompt, .name = cards.name, .required = true, .options = &choices } };
+                items[at + 1] = .{ .submit = .{ .id = id + 1, .label = cards.submit_label, .name = "", .value = "", .include_value = false } };
+            } else for (cards.options, 0..) |card, i| {
+                items[at + i] = .{ .submit = .{ .id = id + @as(u32, @intCast(i)), .label = choiceLabel(card), .name = cards.name, .value = card.key } };
+            }
+            break :blk items;
+        };
+        const nodes = [_]Node{.{ .form = .{ .action = cards.action, .fragment = cards.fragment, .children = &children } }};
+    };
+    if (cards.fragment) |id| return .{ .fragment = .{ .id = id, .children = &Content.nodes } };
+    return Content.nodes[0];
+}
+
+pub fn responseBlock(comptime first_id: u32, comptime block: @import("html.zig").ResponseBlock) Node {
+    return switch (block) {
+        .options => |cards| optionCards(first_id, cards),
+    };
 }
 
 pub const web = @import("component_html.zig");
@@ -806,4 +992,73 @@ test "single line defaults fit the native edit buffer" {
     var state: State = .{};
     try state.edit(app, 1, state.currentValue(app, 1)[0 .. max_value_bytes - 1]);
     try std.testing.expectEqual(max_value_bytes - 1, state.value(1).len);
+}
+
+test "shared choice blocks preserve one successful key and explicit confirmation" {
+    const t = std.testing;
+    const app: App = .{ .name = "Choices", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        responseBlock(1, .{ .options = .{ .action = "/choose", .prompt = "Choose", .fragment = "choices", .options = &.{.{ .key = "a", .label = "Alpha", .recommended = true, .summary = "One" }}, .note = .{ .name = "note", .value = "hello" }, .hidden = &.{.{ .name = "thread", .value = "42" }} } }),
+        optionCards(3, .{ .action = "/select", .prompt = "Pick", .mode = .radio, .options = &.{.{ .key = "b", .label = "Bravo" }} }),
+    } }} };
+    try validate(app);
+    var state: State = .{};
+    try t.expectEqualStrings("hello", state.currentValue(app, 1));
+    try t.expectEqualStrings("a", (try state.activate(app, 2)).submit.button.value);
+    try t.expectError(error.Required, state.activate(app, 4));
+    _ = try state.activate(app, 3);
+    try t.expectEqualStrings("b", state.currentValue(app, 3));
+    try t.expect(!(try state.activate(app, 4)).submit.button.include_value);
+    var buffer: [8192]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try web.documentWithOptions(app, &state, &out, .{ .fragments = true });
+    for ([_]Text{ "fragments-v1.js", "<section data-burin-region id=\"choices\"", "data-burin-fragment=\"choices\"", "type=\"hidden\" name=\"thread\" value=\"42\"", "Alpha (recommended)", "<select", " selected" }) |expected| try t.expect(std.mem.find(u8, out.buffered(), expected) != null);
+}
+
+test "larger apps, active links, list semantics and password defaults" {
+    const t = std.testing;
+    const controls = [_]Node{
+        .{ .input = .{ .kind = .password, .id = 1, .name = "password", .label = "Password" } },
+        .{ .textarea = .{ .id = 2, .name = "note", .label = "Note", .value = "hello", .placeholder = "Write", .required = true } },
+        .{ .submit = .{ .id = 3, .label = "Remove", .name = "cmd", .value = "remove", .variant = .danger } },
+    };
+    var children = [_]Node{
+        .{ .form = .{ .action = "/post", .children = &controls } },
+        .{ .list = &.{.{ .list_row = &.{ .{ .link = .{ .id = 4, .active = true, .label = "Home", .path = "/" } }, .{ .badge = "New" } } }} },
+        .divider,
+    };
+    const app: App = .{ .name = "Example", .pages = &.{.{ .path = "/", .title = "Home", .children = &children }} };
+    try validate(app);
+    var state: State = .{};
+    try state.edit(app, 1, "sensitive");
+    try t.expect(state.isPassword(app, 1));
+    _ = try state.activate(app, 3);
+    var buffer: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try web.document(app, &state, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "sensitive") == null);
+    for ([_]Text{ "type=\"password\"", "placeholder=\"Write\"", ">hello</textarea>", "aria-current=\"page\"", "role=\"listitem\"", "class=\"badge\"", "<hr" }) |expected| try t.expect(std.mem.find(u8, out.buffered(), expected) != null);
+    _ = try state.activate(app, 4);
+    try t.expectEqualStrings("", state.currentValue(app, 1));
+    children[0].form.method = .get;
+    try t.expectError(error.InvalidPasswordField, validate(app));
+    try t.expect(max_fields >= 64 and max_ids >= 512);
+}
+
+test "512 unique actions and 64 edited fields coexist without aliasing" {
+    const t = std.testing;
+    var items: [max_ids + 1]Node = undefined;
+    for (&items, 0..) |*n, i| {
+        const id: u32 = @intCast(i + 1);
+        n.* = if (i < max_fields) .{ .input = .{ .id = id, .name = "input", .label = "Input" } } else .{ .submit = .{ .id = id, .name = "choice", .label = "Send", .value = "value" } };
+    }
+    var form = [_]Node{.{ .form = .{ .action = "/submit", .children = items[0..max_ids] } }};
+    const app: App = .{ .name = "Scale", .pages = &.{.{ .path = "/", .title = "Home", .children = &form }} };
+    try validate(app);
+    var state: State = .{};
+    for (1..max_fields + 1) |i| try state.edit(app, @intCast(i), if (i == 1) "first" else "other");
+    try t.expectEqualStrings("first", state.currentValue(app, 1));
+    try t.expectEqualStrings("other", state.currentValue(app, max_fields));
+    try t.expectEqual(max_ids, (try state.activate(app, max_ids)).submit.button.id);
+    form[0].form.children = &items;
+    try t.expectError(error.TooManyActions, validate(app));
 }

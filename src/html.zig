@@ -245,7 +245,7 @@ pub const OptionCards = struct {
     note: ?Control = null,
     fragment: ?[]const u8 = null,
 
-    fn validate(self: OptionCards) !void {
+    pub fn validate(self: OptionCards) !void {
         try validateAction(self.action);
         if (self.fragment) |id| try validateFragment(id);
         if (self.name.len == 0) return error.InvalidName;

@@ -19,6 +19,8 @@ typedef struct BurinElement {
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
 // Count includes all END records. NULL indicates invalid or oversized tree.
 const BurinElement *burin_ui_elements(uint32_t *count);
+// Nonzero for secure text fields. Query before creating an editor.
+int burin_ui_password(uint32_t id);
 // Nonzero on success. Pass byte count, no NUL required.
 int burin_ui_edit(uint32_t id, const char *utf8, uint32_t length);
 // 0 none, 1 rerender after navigation or choice change, 2 open external path, 3 submit,

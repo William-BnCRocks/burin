@@ -206,6 +206,12 @@ static UILabel *Label(BurinElement e) {
                 [parent addArrangedSubview:Label(e)];
                 UITextView *field = [UITextView new];
                 field.tag = e.id;
+                if (burin_ui_password(e.id)) {
+                    field.secureTextEntry = YES;
+                    field.textContentType = UITextContentTypePassword;
+                    field.autocorrectionType = UITextAutocorrectionTypeNo;
+                    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+                }
                 field.accessibilityLabel = text;
                 field.text = String(e.value);
                 field.font = Font(e);

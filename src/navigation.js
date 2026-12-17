@@ -5,14 +5,22 @@
         document.querySelector("base") || !window.WebAssembly ||
         !WebAssembly.instantiateStreaming || !window.SubmitEvent ||
         !("submitter" in SubmitEvent.prototype)) return;
-    const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/views.wasm"));
+    // The static documents already have working relative links under file://.
+    // Browsers restrict file fetches, so leave navigation to those documents.
+    if (location.protocol === "file:") return;
+    const script = document.currentScript;
+    const portable = script?.getAttribute("src")?.startsWith("./");
+    const root = portable ? new URL("../", script.src) : new URL("/", location.href);
+    if (root.origin !== location.origin || !location.pathname.startsWith(root.pathname)) return;
+    const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL("_burin/views.wasm", root)));
     const app = instance.exports;
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const encoder = new TextEncoder();
     const bytes = (ptr, len) => new Uint8Array(app.memory.buffer, ptr, len);
 
     function render(url) {
-        const path = encoder.encode(url.pathname + url.search);
+        if (!url.pathname.startsWith(root.pathname)) return false;
+        const path = encoder.encode("/" + url.pathname.slice(root.pathname.length) + url.search);
         if (path.length > app.route_cap()) return false;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
@@ -22,9 +30,23 @@
         const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
         main.innerHTML = html;
         document.title = title;
+        if (portable) pin(main);
         return true;
     }
 
+    // pushState changes how relative links resolve, including the header and
+    // any form in the persistent panel. Pin these before the first transition.
+    function pin(scope) {
+        for (const el of scope.querySelectorAll("a[href], form[action]")) {
+            const key = el.tagName === "A" ? "href" : "action";
+            const raw = el.getAttribute(key);
+            if (raw.startsWith("/") && !raw.startsWith("//"))
+                el.setAttribute(key, new URL(raw.slice(1) || "index.html", root).href);
+            else if (raw.startsWith("./"))
+                el.setAttribute(key, new URL(raw, location.href).href);
+        }
+    }
+    if (portable) pin(document);
     let displayed = location.href;
     let generation = 0;
     // Page content is replaced on navigation. Generated keys are scoped by

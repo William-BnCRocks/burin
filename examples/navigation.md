@@ -7,6 +7,8 @@ Neither needs an application stylesheet, template, script or platform-specific U
 
 ## Build
 
+See [portable previews](preview.md) for subpaths, offline ZIPs, screenshots and Wasm verification.
+
 Zig 0.17.1. Serve the contents of `zig-out/mail` at an origin root.
 Any static file host with the HTML, CSS, JavaScript and WebAssembly MIME types
 works. No Burin process runs at request time.
@@ -143,9 +145,9 @@ path and URL-encoded body before deferring work. The example has no delivery ser
 This first control set covers headings, text, captions, cards, rows, columns,
 links, forms, multiline fields and submit buttons. Native fonts, wrapping
 and appearance vary by platform. It supports one active native tree per
-linked library, 128 distinct action IDs, eight 4096-byte UTF-8 fields,
+linked library, 512 distinct action IDs, 64 independent 4096-byte UTF-8 fields,
 12 nesting levels and 2048 native records including end markers.
-Use stable nonzero IDs across the whole app. The widget stream owns 256 KiB
+Use stable nonzero IDs across the whole app. The widget stream owns 512 KiB
 of string storage. Oversized trees fail instead of rendering partial controls.
 
 ### Keeping a draft open across navigation
@@ -252,3 +254,54 @@ The native adapters currently show disclosure content expanded, use their
 existing text editor for single-line data and offer buttons to cycle choices
 and toggle checkboxes. Browser email validation and live-region announcements
 are HTML features. Validate data in the receiving application on every target.
+
+### Dense content, forms and choices
+
+Use `.list` and `.list_row` for compact groups, `.badge` for a short label,
+and `.divider` between sections. Set `.active = true` on the current link to
+emit `aria-current="page"`. Submit buttons accept `.primary`, `.secondary`
+and `.danger` variants. Wrap a node in `ui.styled` for local overrides.
+
+```zig
+const ui = @import("burin").ui;
+const search: ui.Node = .{ .form = .{
+    .action = "/search",
+    .method = .get,
+    .children = &.{
+        .{ .hidden = .{ .name = "scope", .value = "all" } },
+        .{ .input = .{ .id = 1, .label = "Query", .name = "q", .kind = .search } },
+        .{ .submit = .{ .id = 2, .label = "Search", .name = "intent", .value = "search" } },
+    },
+} };
+const choice = ui.responseBlock(10, .{ .options = .{
+    .action = "/choose",
+    .prompt = "Choose a view",
+    .fragment = "choices",
+    .options = &.{
+        .{ .key = "agenda", .label = "Agenda" },
+        .{ .key = "month", .label = "Month" },
+    },
+} });
+```
+
+A GET submission reports native action 2 with a query string. POST remains
+the default and reports action 3 with a body. Hidden data is part of the
+submission and must be validated by the destination. A textarea accepts
+`.value` and `.placeholder`. For sensitive input use `.kind = .password`
+inside a POST form. Password defaults and GET passwords fail validation.
+The HTML renderer omits edited passwords. Keep credentials out of logs.
+
+`ui.optionCards(first_id, cards)` and `ui.responseBlock(first_id, block)`
+take compile-time declarations from `burin.html`. IDs start at `first_id`
+and advance through the optional note and each choice button. Radio mode
+uses a required select and a separate confirmation control on every target.
+A fragment ID wraps the choices in a matching region. For a custom region,
+use `.fragment = .{ .id = "choices", .children = ... }`. Use
+`ui.web.documentWithOptions` with `.{ .fragments = true }` for server
+fragment updates and serve the asset through `burin.html.navigationAsset`.
+The Wasm navigation and fragment routers are mutually exclusive.
+
+The application module can raise the default 64 KiB Wasm view capacity by
+exporting `pub const views_capacity: usize = 256 * 1024;`. A response larger
+than this buffer falls back to a browser navigation. This setting does not
+change the per-control edit limit.

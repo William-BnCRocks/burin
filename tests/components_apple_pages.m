@@ -23,6 +23,7 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     *count = used;
     return tree;
 }
+int burin_ui_password(uint32_t id) { (void)id; return 0; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t len) {
     (void)id; (void)text; (void)len;
     return 0;

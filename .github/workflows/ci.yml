@@ -77,6 +77,10 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/components_probe.c \
             zig-out/lib/libburin-components.a -o "$RUNNER_TEMP/component-probe"
           BURIN_COMPONENT_PROBE="$RUNNER_TEMP/component-probe" CHROME="$(command -v google-chrome)" python tests/navigation.py
+          CHROME="$(command -v google-chrome)" zig build verify-wasm preview-bundle preview-screenshots -Dsluice=false -Dwidths=1280,390 -j2
+          CHROME="$(command -v google-chrome)" python tests/component_preview.py
+          zig build navigation verify-wasm -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/component_layout.py
           zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > "$RUNNER_TEMP/choices.html"
           CHROME="$(command -v google-chrome)" python tests/fragments.py "$RUNNER_TEMP/choices.html"
       - name: Run hostile consumer smoke tests (1MB stack)
