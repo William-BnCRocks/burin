@@ -10,6 +10,8 @@ fn save(init: std.process.Init, root: []const u8, name: []const u8, data: []cons
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
+    const portable = std.mem.eql(u8, args[2], "./");
+    if (!portable and !std.mem.eql(u8, args[2], "/")) return error.InvalidBasePath;
     try ui.validateStatic(app);
     for (app.pages, 0..) |page, i| {
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -17,7 +19,25 @@ pub fn main(init: std.process.Init) !void {
         const state: ui.State = .{ .page = i };
         try ui.web.document(app, &state, &out.writer);
         const name = ui.staticName(page.path);
-        try save(init, args[1], name, out.written());
+        if (portable) {
+            // Only the component serializer emits literal quotes here. Values
+            // and text are escaped. Rebase local URLs, leaving HTTPS links alone.
+            var root: std.Io.Writer.Allocating = .init(alloc);
+            defer root.deinit();
+            try root.writer.writeAll("./");
+            for (name) |ch| if (ch == '/') {
+                try root.writer.writeAll("../");
+            };
+            var body = out.written();
+            inline for (.{ "href", "action", "src" }) |attr| {
+                const key = " " ++ attr ++ "=\"";
+                const prefix = try std.mem.concat(alloc, u8, &.{ key, root.written() });
+                const home = try std.mem.concat(alloc, u8, &.{ prefix, "index.html\"" });
+                body = try std.mem.replaceOwned(u8, alloc, body, key ++ "/\"", home);
+                body = try std.mem.replaceOwned(u8, alloc, body, key ++ "/", prefix);
+            }
+            try save(init, args[1], name, body);
+        } else try save(init, args[1], name, out.written());
     }
     var css: std.Io.Writer.Allocating = .init(alloc);
     defer css.deinit();

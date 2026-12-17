@@ -44,6 +44,7 @@ public final class BurinComponents extends ScrollView {
             PAD = 5, GAP = 6, RADIUS = 7, STROKE = 8, MIN_HEIGHT = 9, ALIGN = 10;
 
     private native boolean render();
+    private static native boolean password(int id);
     private static native boolean edit(int id, byte[] value);
     private static native int activate(int id);
     private static native byte[] payload(boolean body);
@@ -274,7 +275,13 @@ public final class BurinComponents extends ScrollView {
             case TEXTAREA:
                 EditText field = new EditText(context);
                 field.setId(View.generateViewId());
-                field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+                if (password(id)) {
+                    field.setSingleLine(true);
+                    field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                    field.setSaveEnabled(false);
+                } else {
+                    field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+                }
                 slot.editor = field;
                 field.setText(data);
                 style(field, s);

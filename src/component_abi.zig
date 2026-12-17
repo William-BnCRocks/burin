@@ -7,7 +7,7 @@ const Element = extern struct { role: ui.Role, id: u32, text: [*:0]const u8, val
 var state: ui.State = .{};
 var items: [2048]Element = undefined;
 var used: usize = 0;
-var strings: [256 * 1024]u8 = undefined;
+var strings: [512 * 1024]u8 = undefined;
 var pos: usize = 0;
 fn copy(parts: []const Text) ![*:0]const u8 {
     const start = pos;
@@ -46,10 +46,15 @@ fn walk(nodes: []const ui.Node) !void {
             style = n.styled.style.overlay(style);
             n = n.styled.child.*;
         }
+        style = ui.nodeStyle(n).overlay(style);
         switch (n) {
             .styled => unreachable,
+            .hidden => {},
+            .badge => |v| try emit(.caption, 0, v, "", style),
+            .divider => try emit(.text, 0, "", "", style),
+            .fragment => |f| try walk(f.children),
             .link => |l| try link(l, style),
-            .textarea => |f| try emit(.textarea, f.id, f.label, state.value(f.id), style),
+            .textarea => |f| try emit(.textarea, f.id, f.label, state.fieldValue(n), style),
             // Existing platform adapters can project these controls without new ABI tags.
             .input => |f| {
                 try emit(.textarea, f.id, f.label, state.fieldValue(n), style);
@@ -79,8 +84,8 @@ fn walk(nodes: []const ui.Node) !void {
                 try walk(f.children);
                 try end();
             },
-            inline .column, .card, .row => |group, tag| {
-                try emit(@field(ui.Role, @tagName(tag)), 0, "", "", style);
+            .column, .card, .row, .list, .list_row => |group| {
+                try emit(ui.nodeRole(n), 0, "", "", style);
                 try walk(group);
                 try end();
             },
@@ -119,13 +124,16 @@ export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = @intCast(used);
     return &items;
 }
+export fn burin_ui_password(id: u32) c_int {
+    return @intFromBool(state.isPassword(app, id));
+}
 export fn burin_ui_edit(id: u32, data: ?[*]const u8, len: u32) c_int {
     if (len > ui.max_value_bytes or (data == null and len != 0)) return 0;
     state.edit(app, id, if (data) |ptr| ptr[0..len] else "") catch return 0;
     return 1;
 }
-var path: [8192]u8 = @splat(0);
-var body: [256 * 1024]u8 = @splat(0);
+var path: [2 * 1024 * 1024]u8 = @splat(0);
+var body: [2 * 1024 * 1024]u8 = @splat(0);
 fn encode(out: *std.Io.Writer, s: Text) !void {
     const hex = "0123456789ABCDEF";
     for (s, 0..) |c, i| {
@@ -144,7 +152,9 @@ fn pair(out: *std.Io.Writer, key: Text, value: Text) !void {
 fn fields(out: *std.Io.Writer, nodes: []const ui.Node) std.Io.Writer.Error!void {
     for (nodes) |n| switch (n) {
         .styled => |s| try fields(out, s.child[0..1]),
-        .column, .row, .card => |group| try fields(out, group),
+        .column, .row, .card, .list, .list_row => |group| try fields(out, group),
+        .fragment => |f| try fields(out, f.children),
+        .hidden => |f| try pair(out, f.name, f.value),
         .disclosure => |d| try fields(out, d.children),
         inline .textarea, .input => |f| try pair(out, f.name, state.fieldValue(n)),
         .select => |f| if (f.options.len != 0) try pair(out, f.name, state.fieldValue(n)),
@@ -168,8 +178,16 @@ fn activate(application: ui.App, id: u32) !c_int {
         .submit => |f| {
             var out = std.Io.Writer.fixed(&body);
             try fields(&out, f.fields);
-            try pair(&out, f.button.name, f.button.value);
+            if (f.button.include_value) try pair(&out, f.button.name, f.button.value);
             try out.writeByte(0);
+            if (f.method == .get) {
+                var url = std.Io.Writer.fixed(&path);
+                try url.writeAll(f.action);
+                try url.writeByte('?');
+                try url.writeAll(out.buffered());
+                body[0] = 0;
+                return 2;
+            }
             try target(f.action);
             return 3;
         },
@@ -288,4 +306,25 @@ test "native choice labels use the element string pool, independent of edit limi
     try std.testing.expectEqualStrings("", std.mem.span(items[1].value));
     pos = strings.len - 4;
     try std.testing.expectError(error.Capacity, walk(&controls));
+}
+
+test "GET URL and POST include hidden data, default textarea and the chosen key" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Demo", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .form = .{ .action = "/search", .method = .get, .children = &.{
+            .{ .hidden = .{ .name = "list", .value = "1 & 2" } },
+            .{ .textarea = .{ .name = "q", .id = 1, .label = "Query", .value = "first" } },
+            .{ .submit = .{ .id = 2, .name = "intent", .label = "Search", .value = "go" } },
+        } } },
+        ui.optionCards(3, .{ .prompt = "Choose", .fragment = "choices", .action = "/pick", .mode = .radio, .options = &.{.{ .key = "a", .label = "A" }} }),
+    } }} };
+    try ui.validate(example);
+    try t.expectEqual(2, try activate(example, 2));
+    try t.expectEqualStrings("/search?list=1+%26+2&q=first&intent=go", std.mem.span(burin_ui_path()));
+    try t.expectEqualStrings("", std.mem.span(burin_ui_body()));
+    _ = try activate(example, 3);
+    try t.expectEqual(3, try activate(example, 4));
+    try t.expectEqualStrings("option=a", std.mem.span(burin_ui_body()));
 }

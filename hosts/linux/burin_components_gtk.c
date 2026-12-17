@@ -51,25 +51,34 @@ static void burin_gtk_style(GtkWidget *widget, const BurinElement *e) {
         gtk_widget_set_size_request(widget, -1, e->min_height);
 }
 
-static void burin_gtk_changed(GtkTextBuffer *buffer, GtkWidget *root) {
+static void burin_gtk_record(GObject *buffer, GtkWidget *root, const char *text) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
-    guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(buffer), "burin-id"));
-    GtkTextIter start, end;
-    gtk_text_buffer_get_bounds(buffer, &start, &end);
-    char *text = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
-    gboolean rejected = !burin_ui_edit(id, text, (uint32_t)strlen(text));
-    g_free(text);
-
+    guint id = GPOINTER_TO_UINT(g_object_get_data(buffer, "burin-id"));
+    gsize len = strlen(text);
+    gboolean rejected = len > G_MAXUINT32 || !burin_ui_edit(id, text, (uint32_t)len);
     // Keep rejected text editable, but never submit an older accepted value.
-    gboolean previous = g_object_get_data(G_OBJECT(buffer), "burin-rejected") != NULL;
+    gboolean previous = g_object_get_data(buffer, "burin-rejected") != NULL;
     if (previous != rejected) {
         if (rejected)
             view->rejected++;
         else
             view->rejected--;
-        g_object_set_data(G_OBJECT(buffer), "burin-rejected", GINT_TO_POINTER(rejected));
+        g_object_set_data(buffer, "burin-rejected", GINT_TO_POINTER(rejected));
     }
     burin_gtk_message(view, view->rejected ? "Could not save the edit. Shorten the text and try again." : NULL);
+}
+
+static void burin_gtk_changed(GtkTextBuffer *buffer, GtkWidget *root) {
+    GtkTextIter start, end;
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+    char *text = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
+    burin_gtk_record(G_OBJECT(buffer), root, text);
+    g_free(text);
+}
+
+static void burin_gtk_password_changed(GtkEntry *entry, GtkWidget *root) {
+    if (gtk_widget_is_ancestor(GTK_WIDGET(entry), root))
+        burin_gtk_record(G_OBJECT(entry), root, gtk_entry_get_text(entry));
 }
 
 static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
@@ -118,13 +127,41 @@ static GtkWidget *burin_gtk_label(const char *text, guint align) {
 // A retained text buffer can outlive its editor. Retire its edit connection
 // on destruction, even if a queued input event still holds the buffer.
 static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
-    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
-    g_signal_handlers_disconnect_by_func(buffer, burin_gtk_changed, root);
+    GObject *record;
+    if (GTK_IS_ENTRY(editor)) {
+        record = G_OBJECT(editor);
+        g_signal_handlers_disconnect_by_func(editor, burin_gtk_password_changed, root);
+    } else {
+        GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+        record = G_OBJECT(buffer);
+        g_signal_handlers_disconnect_by_func(buffer, burin_gtk_changed, root);
+    }
+    if (g_object_get_data(record, "burin-rejected")) {
+        BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+        g_object_set_data(record, "burin-rejected", NULL);
+        if (view && view->rejected) view->rejected--;
+    }
 }
 
 static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
     GtkWidget *label = burin_gtk_label(e->text, e->align);
+    if (burin_ui_password(e->id)) {
+        GtkWidget *entry = gtk_entry_new();
+        gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
+        gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_PASSWORD);
+        gtk_entry_set_alignment(GTK_ENTRY(entry), e->align == 1 ? 0.5f : e->align == 2 ? 1.f : 0.f);
+        gtk_entry_set_text(GTK_ENTRY(entry), e->value ? e->value : "");
+        gtk_label_set_mnemonic_widget(GTK_LABEL(label), entry);
+        gtk_box_pack_start(GTK_BOX(box), label, FALSE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(box), entry, TRUE, TRUE, 0);
+        burin_gtk_style(entry, e);
+        g_object_set_data(G_OBJECT(entry), "burin-id", GUINT_TO_POINTER(e->id));
+        g_signal_connect_object(entry, "changed", G_CALLBACK(burin_gtk_password_changed), root, 0);
+        g_signal_connect_object(entry, "destroy", G_CALLBACK(burin_gtk_retire), root, 0);
+        g_object_set_data(G_OBJECT(box), "burin-password", entry);
+        return box;
+    }
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     GtkWidget *editor = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(editor), GTK_WRAP_WORD_CHAR);
@@ -176,6 +213,10 @@ static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e) {
         key->align != e->align) return FALSE;
     if (e->role != BURIN_TEXTAREA)
         return !g_strcmp0(key->value, e->value);
+    GtkEntry *entry = g_object_get_data(G_OBJECT(widget), "burin-password");
+    if (entry)
+        return burin_ui_password(e->id) && !g_strcmp0(gtk_entry_get_text(entry), e->value ? e->value : "");
+    if (burin_ui_password(e->id)) return FALSE;
     GtkTextBuffer *buffer = g_object_get_data(G_OBJECT(widget), "burin-buffer");
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds(buffer, &start, &end);

@@ -81,7 +81,7 @@ static NSTextField *Label(BurinElement e) {
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface BurinComponentView : NSView <NSTextViewDelegate>
+@interface BurinComponentView : NSView <NSTextViewDelegate, NSTextFieldDelegate>
 @property(nonatomic, copy) BurinEffect effect;
 @end
 
@@ -91,6 +91,7 @@ static NSTextField *Label(BurinElement e) {
     NSStackView *_root;
     NSMutableArray<BurinEditor *> *_fields;
     NSMutableSet<BurinEditor *> *_rejectedFields;
+    NSMutableArray<NSSecureTextField *> *_secureFields;
     BOOL _showingEditError;
     BurinSnapshot *_snapshot;
     NSStackView *_page;
@@ -157,8 +158,30 @@ static NSTextField *Label(BurinElement e) {
     [self save:field];
 }
 
+- (BOOL)saveSecure:(NSSecureTextField *)field {
+    if (![_secureFields containsObject:field] || ![field isDescendantOf:_root]) return NO;
+    NSTextView *editor = (NSTextView *)field.currentEditor;
+    if (editor.hasMarkedText) return NO;
+    NSString *value = editor ? editor.string : field.stringValue;
+    NSData *bytes = [value dataUsingEncoding:NSUTF8StringEncoding];
+    if (!bytes || bytes.length > UINT32_MAX ||
+        !burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length)) return NO;
+    [_snapshot commit:value forField:(uint32_t)field.tag];
+    return YES;
+}
+
+- (void)controlTextDidChange:(NSNotification *)note {
+    if ([note.object isKindOfClass:NSSecureTextField.class]) [self saveSecure:note.object];
+}
+
 - (void)activate:(NSButton *)sender {
     if (!_root || ![sender isDescendantOf:_root]) return;
+    for (NSSecureTextField *field in _secureFields) {
+        if (![self saveSecure:field]) {
+            [self feedback:@"Finish editing the secure field before continuing."];
+            return;
+        }
+    }
     for (BurinEditor *field in _fields) {
         if (![self save:field]) {
             if (field.hasMarkedText) [self feedback:@"Finish composing text first."];
@@ -192,6 +215,11 @@ static NSTextField *Label(BurinElement e) {
     _snapshot = next;
     NSMutableArray<NSStackView *> *parents = [NSMutableArray array];
     // Clear outgoing delegates before detaching controls can end editing.
+    for (NSSecureTextField *field in [_secureFields copy]) {
+        if (pageOnly && ![field isDescendantOf:_page]) continue;
+        field.delegate = nil;
+        [_secureFields removeObject:field];
+    }
     for (BurinEditor *field in [_fields copy]) {
         if (pageOnly && ![field isDescendantOf:_page]) continue;
         field.delegate = nil;
@@ -206,6 +234,7 @@ static NSTextField *Label(BurinElement e) {
         _root = nil;
         _scroll.documentView = nil;
         _fields = [NSMutableArray array];
+        _secureFields = [NSMutableArray array];
         _rejectedFields = [NSMutableSet set];
     }
     _page = nil;
@@ -235,6 +264,20 @@ static NSTextField *Label(BurinElement e) {
             }
             case BURIN_TEXTAREA: {
                 Add(parent, Label(e));
+                if (burin_ui_password(e.id)) {
+                    NSSecureTextField *secure = [NSSecureTextField new];
+                    secure.tag = e.id;
+                    secure.stringValue = String(e.value);
+                    secure.font = Font(e);
+                    secure.textColor = Color(e.foreground);
+                    secure.alignment = Alignment(e);
+                    [secure setAccessibilityLabel:text];
+                    secure.delegate = self;
+                    BurinApplyStyle(secure, e);
+                    [_secureFields addObject:secure];
+                    Add(parent, secure);
+                    break;
+                }
                 NSScrollView *box = [NSScrollView new];
                 box.hasVerticalScroller = YES;
                 box.autohidesScrollers = YES;

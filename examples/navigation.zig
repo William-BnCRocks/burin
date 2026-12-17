@@ -18,6 +18,9 @@ fn letter(comptime from: []const u8, comptime subject: []const u8, comptime body
 
 pub const app: ui.App = .{
     .name = "Postmark",
+    .max_width = 1120,
+    .panel_width = 400,
+    .panel_collapse_below = 768,
     .tokens = .{ .paper = stationery.parchment, .panel = stationery.mint, .accent = stationery.stamp },
     .styles = &.{
         .{ .role = .submit, .style = .{ .radius = 14 } },

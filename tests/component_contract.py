@@ -25,7 +25,10 @@ def audit(files):
     for path in ENTRIES:
         if build.count(f'componentModule(b,app_source,"{path}",') != 1:
             errors.append("different app source for " + path)
-        code = re.sub(r'\s+', '', files[path])
+        # Ignore only top-level Zig test bodies. Production declarations
+        # after tests remain in scope and are covered by the mutation below.
+        runtime = re.sub(r'^test "[^"\n]+" \{\n.*?^\}\s*$', '', files[path], flags=re.M | re.S)
+        code = re.sub(r'\s+', '', runtime)
         if 'constapp=@import("application").app;' not in code or '.pages=&.' in code:
             errors.append("local UI tree in " + path)
     if 'constapp=b.createModule(.{.root_source_file=source,' not in build or \
@@ -83,6 +86,7 @@ def main():
         (APPS[0], files[APPS[0]] + '\nconst view = @import("ios.zig");', "platform-specific"),
         ("hosts/ios/Fork.swift", 'Text("Postmark")', "app-specific platform file"),
         (HOSTS[4], files[HOSTS[4]] + '\nbutton.setText("Inbox");', "app literal"),
+        (ENTRIES[2], files[ENTRIES[2]] + '\nconst second = ui.App{ .pages = &.{} };', "local UI"),
         (ENTRIES[0], files[ENTRIES[0]] + '\nconst fork = ui.App{ .pages = &.{} };', "local UI"),
     ]
     for path, mutant, reason in mutations:

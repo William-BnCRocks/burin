@@ -7,6 +7,7 @@ const Text = []const u8;
 /// Script-free by default. Enable only when serving the Burin navigation and Wasm assets.
 pub const DocumentOptions = struct {
     navigation: bool = false,
+    fragments: bool = false,
 };
 
 pub fn document(app: ui.App, state: *const ui.State, out: *Writer) !void {
@@ -17,9 +18,11 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
     try ui.validate(app);
     if (state.page >= app.pages.len) return error.NativeRoute;
     const page = app.pages[state.page];
+    if (options.navigation and options.fragments) return error.ConflictingRouters;
     const doc: html.Document = .{
         .title = page.title,
         .navigation = options.navigation,
+        .fragments = options.fragments,
         .stylesheet = "/_burin/components.css",
     };
     try doc.begin(out);
@@ -34,7 +37,7 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         }
         try out.writeAll("</header>");
     }
-    try out.writeAll("<div class=\"workspace\"><main data-burin-view>");
+    try out.writeAll(if (options.fragments) "<div class=\"workspace\"><main>" else "<div class=\"workspace\"><main data-burin-view>");
     var cursor = Cursor{ .scope = state.page, .navigation = options.navigation };
     try nodes(out, page.children, state, &cursor);
     try out.writeAll("</main>");
@@ -63,6 +66,39 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
         const item = cursor.next(child);
         switch (item.node) {
             .styled => unreachable,
+            .hidden => |f| {
+                try out.writeAll("<input type=\"hidden\"");
+                try attribute(out, "name", f.name);
+                try attribute(out, "value", f.value);
+                try out.writeAll(">");
+            },
+            .fragment => |f| {
+                try out.writeAll("<section data-burin-region");
+                try attribute(out, "id", f.id);
+                try item.attributeStyle(out);
+                try out.writeAll(">");
+                try nodes(out, f.children, state, cursor);
+                try out.writeAll("</section>");
+            },
+            .divider => {
+                try out.writeAll("<hr");
+                try item.attributeStyle(out);
+                try out.writeAll(">");
+            },
+            .badge => |v| {
+                try out.writeAll("<span class=\"badge\"");
+                try item.attributeStyle(out);
+                try out.writeAll(">");
+                try escape(out, v);
+                try out.writeAll("</span>");
+            },
+            inline .list, .list_row => |items, tag| {
+                try out.writeAll(if (tag == .list) "<div class=\"column list\" role=\"list\"" else "<div class=\"row list-row\" role=\"listitem\"");
+                try item.attributeStyle(out);
+                try out.writeAll(">");
+                try nodes(out, items, state, cursor);
+                try out.writeAll("</div>");
+            },
             .heading => |s| try element(out, item, "h1", s),
             .title => |s| try element(out, item, "h2", s),
             .text => |s| try element(out, item, "p", s),
@@ -83,7 +119,8 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
             },
             .link => |l| try link(out, l, cursor.navigation),
             .form => |form| {
-                try out.writeAll("<form method=\"post\"");
+                try out.writeAll(if (form.method == .get) "<form method=\"get\"" else "<form method=\"post\"");
+                if (form.fragment) |id| try attribute(out, "data-burin-fragment", id);
                 try item.attributeStyle(out);
                 try attribute(out, "action", form.action);
                 cursor.forms += 1;
@@ -96,12 +133,13 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll("<label>");
                 try escape(out, if (field.label.len == 0) field.name else field.label);
                 try out.writeAll("<textarea");
+                if (field.placeholder.len != 0) try attribute(out, "placeholder", field.placeholder);
                 try item.attributeStyle(out);
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
                 if (field.required) try out.writeAll(" required");
                 try out.writeAll(">");
-                const value = if (state) |s| s.value(field.id) else "";
+                const value = if (state) |s| s.fieldValue(item.node) else field.value;
                 // The HTML parser discards the first normalized newline in a textarea.
                 if (value.len != 0 and (value[0] == '\n' or value[0] == '\r')) try out.writeAll("\n");
                 try escape(out, value);
@@ -111,8 +149,10 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try out.writeAll("<button type=\"submit\"");
                 try item.attributeStyle(out);
                 try identity(out, button.id);
-                try attribute(out, "name", button.name);
-                try attribute(out, "value", button.value);
+                if (button.include_value) {
+                    try attribute(out, "name", button.name);
+                    try attribute(out, "value", button.value);
+                }
                 if (!button.validate) try out.writeAll(" formnovalidate");
                 try out.writeAll(">");
                 try escape(out, button.label);
@@ -127,7 +167,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 try identity(out, field.id);
                 try attribute(out, "name", field.name);
                 const edited = if (state) |s| s.edited(field.id) else null;
-                try attribute(out, "value", edited orelse field.value);
+                if (field.kind != .password) try attribute(out, "value", edited orelse field.value);
                 if (field.required) try out.writeAll(" required");
                 try out.writeAll("></label>");
             },
@@ -191,6 +231,7 @@ fn link(out: *Writer, item: ui.Link, navigation: bool) !void {
     try out.writeAll("<a");
     try attribute(out, "href", item.path);
     try identity(out, item.id);
+    if (item.active) try out.writeAll(" aria-current=\"page\"");
     if (navigation) try out.writeAll(if (item.external) " data-burin-reload" else " data-burin-nav");
     try out.writeAll(">");
     try escape(out, item.label);
@@ -307,9 +348,18 @@ const Cursor = struct {
             item.key = self.*;
             while (item.node == .styled) {
                 const wrapper = item.node.styled;
+                if (item.layout == null) item.layout = wrapper.layout;
                 item.style = wrapper.style.overlay(item.style);
                 item.node = wrapper.child.*;
             }
+        }
+        const base = ui.nodeStyle(item.node);
+        if (item.node != .link and !std.meta.eql(base, ui.Style{})) {
+            if (item.key == null) {
+                self.ordinal += 1;
+                item.key = self.*;
+            }
+            item.style = base.overlay(item.style);
         }
         return item;
     }
@@ -318,6 +368,7 @@ const Cursor = struct {
 const Item = struct {
     node: ui.Node,
     key: ?Cursor = null,
+    layout: ?ui.Layout = null,
     style: ui.Style = .{},
 
     fn attributeStyle(self: Item, out: *Writer) !void {
@@ -335,6 +386,23 @@ fn keyAttribute(out: *Writer, key: Cursor) !void {
 pub fn stylesheet(app: ui.App, out: *Writer) !void {
     try ui.validate(app);
     try out.writeAll(@embedFile("components.css"));
+    if (app.max_width) |width| {
+        try out.writeAll(".burin :is(header,.workspace){width:100%;");
+        if (width > 0) try out.print("max-width:{d}px;", .{width});
+        try out.writeAll("}\n");
+    }
+    if (app.panel_width) |width| {
+        if (width > 0 and app.panel.len > 0) {
+            const start = app.panel_side == .start;
+            const gap = ui.resolve(app, .app, .{}).gap;
+            const at = @max(app.panel_collapse_below, @as(u32, width) + gap + 2 * @as(u32, ui.resolve(app, .app, .{}).padding) + 1);
+            try out.print("@media (min-width:{d}px){{.burin .workspace{{grid-template-columns:", .{at});
+            if (!start) try out.writeAll("minmax(0,1fr) ");
+            try out.print("{d}px", .{width});
+            if (start) try out.writeAll(" minmax(0,1fr)}.burin .workspace>aside{grid-column:1;grid-row:1}.burin .workspace>main{grid-column:2;grid-row:1");
+            try out.writeAll("}}\n");
+        }
+    }
     const palette = app.tokens orelse ui.Tokens{};
     try out.print(".burin :focus-visible{{outline-color:#{x:0>8};}}\n", .{palette.focusColor()});
     inline for (.{
@@ -369,23 +437,72 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             try linkStyle(app, out, item.node.link, item.style);
             continue;
         }
+        if (item.node == .hidden) continue;
         if (item.key) |key| {
-            const role: ui.Role = switch (item.node) {
-                .styled => unreachable,
-                inline else => |_, tag| @field(ui.Role, @tagName(tag)),
-            };
+            const role = ui.nodeRole(item.node);
             try out.writeAll(".burin [");
             try keyAttribute(out, key);
             try out.writeAll("]");
             try declarations(out, role, ui.resolve(app, role, item.style));
+            if (item.layout) |layout| try writeLayout(out, key, role, layout);
         }
         switch (item.node) {
-            .row, .column, .card => |items| try styles(app, out, items, cursor),
+            .row, .column, .card, .list, .list_row => |items| try styles(app, out, items, cursor),
+            .fragment => |f| try styles(app, out, f.children, cursor),
             .form => |form| try styles(app, out, form.children, cursor),
             .disclosure => |disclosure| try styles(app, out, disclosure.children, cursor),
             else => {},
         }
     }
+}
+
+fn writeLayout(out: *Writer, key: Cursor, role: ui.Role, layout: ui.Layout) !void {
+    if (layout.collapse_below > 0) {
+        try out.writeAll(".burin [");
+        try keyAttribute(out, key);
+        try out.writeAll("]{display:flex;flex-flow:column nowrap;align-items:stretch}\n");
+        try out.writeAll(".burin [");
+        try keyAttribute(out, key);
+        try out.writeAll("]>*{flex:none}\n");
+        try out.print("@media (min-width:{d}px){{", .{layout.collapse_below});
+    }
+    try out.writeAll(".burin [");
+    try keyAttribute(out, key);
+    try out.writeAll("]{min-width:0;");
+    if (layout.scroll) try out.writeAll("overflow:auto;min-height:0;overscroll-behavior:contain;");
+    switch (layout.height) {
+        .natural => {},
+        .viewport => try out.writeAll("height:100vh;height:100dvh;"),
+        .fixed => |size| try out.print("height:{d}px;", .{size}),
+    }
+    if (layout.tracks.len == 0 and layout.collapse_below > 0 and role == .row)
+        try out.writeAll("flex-flow:row wrap;");
+    if (layout.tracks.len > 0) {
+        try out.writeAll("display:flex;align-items:stretch;flex-flow:");
+        try out.writeAll(if (role == .row) "row nowrap;" else "column nowrap;");
+    }
+    try out.writeAll("}");
+    if (layout.scroll) {
+        try out.writeAll(".burin [");
+        try keyAttribute(out, key);
+        try out.writeAll("]>*{flex-shrink:0}");
+    }
+    const axis: Text = if (role == .row) "width" else "height";
+    for (layout.tracks, 1..) |track, i| {
+        try out.writeAll(".burin [");
+        try keyAttribute(out, key);
+        try out.print("]>:nth-child({d}){{flex:", .{i});
+        if (track.weight) |weight| {
+            try out.print("{d} 1 0px;", .{weight});
+        } else if (track.fixed) |size| {
+            try out.print("0 0 {d}px;", .{size});
+        } else try out.writeAll("0 1 auto;");
+        try out.print("min-{s}:{d}px;", .{ axis, track.min });
+        if (track.max) |size| try out.print("max-{s}:{d}px;", .{ axis, size });
+        try out.writeAll("}");
+    }
+    if (layout.collapse_below > 0) try out.writeAll("}");
+    try out.writeAll("\n");
 }
 
 fn linkStyle(app: ui.App, out: *Writer, l: ui.Link, overrides: ui.Style) !void {
@@ -667,4 +784,26 @@ test "new roles and disclosure descendants share stylesheet preorder" {
     }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
     try std.testing.expectEqual(1, std.mem.count(u8, out.buffered(), "<form "));
     try std.testing.expect(std.mem.find(u8, out.buffered(), " style=") == null);
+}
+
+test "custom tracks use the same layout in a page and a routed view" {
+    const child = ui.Node{ .column = &.{ .{ .text = "One" }, .{ .text = "Two" } } };
+    var group = ui.arrangeRuntime(.{ .tracks = &.{ .{}, .{ .weight = 2, .min = 50, .max = 220 } }, .height = .{ .fixed = 480 }, .scroll = true }, &child);
+    const app: ui.App = .{ .name = "Layout", .pages = &.{.{ .path = "/", .title = "Home", .children = (&group)[0..1] }} };
+    var buf: [16384]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    for ([_]Text{ "flex:0 1 auto;", "flex:2 1 0px;min-height:50px;max-height:220px;", "height:480px;", "overflow:auto;" }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
+    out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-style=\"0-1\"") != null);
+    for ([_]ui.Layout{
+        .{ .tracks = &.{.{ .fixed = 10 }} },
+        .{ .tracks = &.{ .{}, .{ .weight = 0 } } },
+        .{ .tracks = &.{ .{}, .{ .fixed = 10, .weight = 1 } } },
+        .{ .tracks = &.{ .{}, .{ .min = 200, .max = 100 } } },
+    }) |layout| {
+        group = ui.arrangeRuntime(layout, &child);
+        try std.testing.expectError(error.InvalidTracks, ui.validate(app));
+    }
 }
