@@ -3,10 +3,21 @@
 #define _POSIX_C_SOURCE 200809L
 #include "live.h"
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+// Force the first ACK to remain outstanding through the next live_begin.
+// The recovery subprocess timeout also catches a blocking join here.
+static atomic_int release_ack;
+void wait_for_next_request(void) {
+    while (!atomic_load(&release_ack)) {
+        struct timespec pause = {0, 500000};
+        nanosleep(&pause, NULL);
+    }
+}
 
 static long long now_ns(void) {
     struct timespec t;
@@ -39,6 +50,11 @@ int main(int argc, char **argv) {
         CHECK(!clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL));
         if (seq < 4 && !reading && tick >= seq * 64) {
             CHECK(live_begin(fd) == 0);
+            if (seq == 1) {
+                CHECK(live_begin(fd) == -1);
+                CHECK(live_exchange(fd) == -2);
+                atomic_store(&release_ack, 1);
+            }
             reading = 1;
         }
         if (reading && tick >= seq * 64 + 32) {

@@ -32,7 +32,7 @@ class Faults(socketserver.BaseRequestHandler):
 
 
 def run(port, lib):
-    subprocess.run(["cc", "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Iout",
+    subprocess.run(["cc", "-O2", "-std=c11", "-DLIVE_TEST_ACK_GATE", "-Wall", "-Wextra", "-Werror", "-Iout",
                     "tests/live_refresh/recovery.c", "out/live_socket.c", "out/x86_64-linux-gnu.a",
                     "-lm", "-ldl", "-pthread", "-o", "out/recovery"], check=True)
     for width in (2560, 3840):

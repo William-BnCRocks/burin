@@ -35,21 +35,29 @@ static int fetch(void) {
     return 0;
 }
 
-enum { READING, READY, SEND_ACK, FINISHED, FAILED, CANCEL };
+enum { READING, READY, SEND_ACK, ACK_THEN_FETCH, FINISHED, FAILED, CANCEL };
 static void *worker(void *unused) {
     (void)unused;
-    if (fetch()) {
-        atomic_store(&job.state, FAILED);
-        return NULL;
+    for (;;) {
+        if (fetch()) break;
+        int expected = READING;
+        if (!atomic_compare_exchange_strong(&job.state, &expected, READY)) return NULL;
+        while (atomic_load(&job.state) == READY) {
+            struct timespec pause = {0, 500000};
+            nanosleep(&pause, NULL);
+        }
+#ifdef LIVE_TEST_ACK_GATE
+        extern void wait_for_next_request(void);
+        wait_for_next_request();
+#endif
+        if (atomic_load(&job.state) == CANCEL) return NULL;
+        if (transfer(job.fd, job.ack, 96, 1)) break;
+        expected = SEND_ACK;
+        if (atomic_compare_exchange_strong(&job.state, &expected, FINISHED)) return NULL;
+        expected = ACK_THEN_FETCH;
+        if (!atomic_compare_exchange_strong(&job.state, &expected, READING)) return NULL;
     }
-    int expected = READING;
-    if (!atomic_compare_exchange_strong(&job.state, &expected, READY)) return NULL;
-    while (atomic_load(&job.state) == READY) {
-        struct timespec pause = {0, 500000};
-        nanosleep(&pause, NULL);
-    }
-    if (atomic_load(&job.state) == SEND_ACK)
-        atomic_store(&job.state, transfer(job.fd, job.ack, 96, 1) ? FAILED : FINISHED);
+    atomic_store(&job.state, FAILED);
     return NULL;
 }
 
@@ -57,7 +65,7 @@ int live_end(int fd) {
     if (!job.started) return 0;
     if (fd != job.fd) return -1;
     int state = atomic_load(&job.state);
-    if (state == READY || state == READING) {
+    if (state == READY || state == READING || state == ACK_THEN_FETCH) {
         atomic_store(&job.state, CANCEL);
         shutdown(fd, SHUT_RDWR);
     }
@@ -67,7 +75,17 @@ int live_end(int fd) {
 }
 
 int live_begin(int fd) {
-    if (job.started && (atomic_load(&job.state) != FINISHED || live_end(fd))) return -1;
+    if (job.started) {
+        if (fd != job.fd) return -1;
+        int state = atomic_load(&job.state);
+        if (state == SEND_ACK) {
+            // The worker has stopped reading seq. Publish the next request
+            // without waiting on the socket or overwriting its pending ACK.
+            job.seq = (unsigned char)live_generation();
+            if (atomic_compare_exchange_strong(&job.state, &state, ACK_THEN_FETCH)) return 0;
+        }
+        if (state != FINISHED || live_end(fd)) return -1;
+    }
     job.fd = fd;
     job.seq = (unsigned char)live_generation();
     atomic_store(&job.state, READING);
