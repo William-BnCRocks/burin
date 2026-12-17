@@ -1,5 +1,6 @@
 """Fault-injected delivery test. Use 'serve PORT' and 'run PORT LIB' across runners."""
 import pathlib
+import socket
 import socketserver
 import subprocess
 import sys
@@ -26,9 +27,13 @@ class Faults(socketserver.BaseRequestHandler):
             else:
                 s.sendall(peer.remote_packet(first, peer.modules[1]))
             return
+        # Leave the sequence byte for Trial to validate.
+        if s.recv(1, socket.MSG_PEEK) != bytes([1]):
+            raise ValueError("missing first recovery request")
         time.sleep(.35)
         peer.Trial(self.request, self.client_address, self.server)
         self.server.completed += 1
+        s.sendall(b"V")  # All four acknowledgements verified by this peer.
 
 
 def run(port, lib):

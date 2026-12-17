@@ -71,6 +71,8 @@ int main(int argc, char **argv) {
         missed += now_ns() > target + 1000000000LL / rate;
     }
     CHECK(live_end(fd) == 0 && seq == 4 && deferred > 0);
+    char receipt;
+    CHECK(read(fd, &receipt, 1) == 1 && receipt == 'V');
     printf("width %u scene %u rate %u ticks 256 deferred %u missed %u\n", width, scene, rate, deferred, missed);
     close(fd);
     live_close();
