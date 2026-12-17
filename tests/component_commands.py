@@ -1,5 +1,6 @@
 """Exercise the generated commands example with its real Zig Wasm router."""
 import os
+import subprocess
 from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
@@ -186,6 +187,70 @@ def commands(browser):
         page.close()
 
 
+def high_ids(browser):
+    subprocess.run([
+        "zig", "build", "navigation", "-Dcomponent-app=tests/components_high_ids.zig",
+        "-Dout-dir=high-ids", "-Dbase-path=./", "-Dsluice=false", "-j2",
+    ], check=True)
+    root = Path("zig-out/high-ids")
+    page = browser.new_page(viewport={"width": 400, "height": 700})
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+
+    def serve(route):
+        path = route.request.url.split("/", 3)[-1] or "index.html"
+        types = {".wasm": "application/wasm", ".js": "text/javascript"}
+        target = root / path
+        if not target.is_file():
+            return route.fulfill(status=404)
+        route.fulfill(path=target, content_type=types.get(target.suffix))
+
+    page.route("**/*", serve)
+    page.goto("http://localhost/")
+    page.evaluate("window.sameHighIdDocument = true")
+    launcher = page.get_by_role("button", name="Commands", exact=True)
+    expect(launcher).to_be_visible()
+    items = page.get_by_role("option")
+    launcher.click()
+    expect(items.nth(0)).not_to_have_attribute("aria-disabled", "true")
+    expect(items.nth(1)).not_to_have_attribute("aria-disabled", "true")
+    items.nth(1).click()
+    enabled = page.locator('[data-burin-id="2147483649"]')
+    expect(enabled).to_be_checked()
+    launcher.focus()
+    page.keyboard.press("Control+e")
+    expect(enabled).not_to_be_checked()
+    # High IDs must also survive native focus synchronization and anchoring.
+    note = page.locator('[data-burin-id="4294967295"]')
+    note.focus()
+    launcher.evaluate("el => el.click()")
+    page.get_by_role("combobox").press("Escape")
+    expect(note).to_be_focused()
+    launcher.focus()
+    page.keyboard.press("Control+d")
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_have_accessible_name("Details")
+    anchor = note.bounding_box()
+    box = dialog.bounding_box()
+    assert abs(box["x"] - max(8, min(anchor["x"], 400 - box["width"] - 8))) <= 1
+    below = anchor["y"] + anchor["height"] + 8
+    top = below if below + box["height"] <= 692 else anchor["y"] - box["height"] - 8
+    assert abs(box["y"] - max(8, min(top, 700 - box["height"] - 8))) <= 1
+    page.keyboard.press("Escape")
+    launcher.click()
+    items.first.click()
+    expect(page).to_have_title("Archive")
+    assert page.evaluate("window.sameHighIdDocument")
+    page.go_back()
+    expect(page).to_have_title("Home")
+    launcher.focus()
+    page.keyboard.press("Control+j")
+    expect(page).to_have_title("Archive")
+    assert page.evaluate("window.sameHighIdDocument")
+    assert not errors, errors
+    page.close()
+
+
 def mismatched_commands(browser):
     root = Path("zig-out/commands")
     html = (root / "index.html").read_text()
@@ -224,5 +289,6 @@ if __name__ == "__main__":
         args = ["--use-gl=angle", "--use-angle=swiftshader"] if os.getenv("GITHUB_ACTIONS") == "true" else []
         browser = driver.chromium.launch(executable_path=os.getenv("CHROME"), args=args)
         commands(browser)
+        high_ids(browser)
         mismatched_commands(browser)
         browser.close()

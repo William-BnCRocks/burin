@@ -158,7 +158,9 @@ static NSTextField *Label(BurinElement e) {
                 ((flags & NSEventModifierFlagCommand) ? 2048 : 0);
             uint32_t code = event.keyCode == 126 ? 38 : event.keyCode == 125 ? 40 :
                 event.keyCode == 53 ? 27 : (event.keyCode == 36 || event.keyCode == 76) ? 13 : 0;
-            if ([_commands handleKey:code text:event.charactersIgnoringModifiers
+            // AppKit charactersIgnoringModifiers still applies Shift. Ask the
+            // current keyboard layout for the base key, retaining modifier flags.
+            if ([_commands handleKey:code text:[event charactersByApplyingModifiers:0]
                            modifiers:modifiers editing:editor.isEditable]) return YES;
         }
     }

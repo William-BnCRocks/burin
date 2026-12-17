@@ -71,6 +71,27 @@ int main(void) {
         [launcher performClick:nil];
         [host layoutSubtreeIfNeeded];
         NSView *surface = [host valueForKey:@"commands"];
+#ifdef BURIN_KEY_COMMANDS
+        // Use commands-keys.zig: Show details has Send notice, Unavailable,
+        // Second notice. Send notice binds Ctrl+Shift+1.
+        [Button(surface, @"Show details") performClick:nil];
+        NSButton *firstAction = Button(surface, @"Send notice");
+        NSButton *second = Button(surface, @"Second notice");
+        if (!firstAction || !second || window.firstResponder != firstAction) return 60;
+        [window sendEvent:Key(window, 125, [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey])];
+        if (burin_ui_command_get(3, 0) != 2 || window.firstResponder != second) return 61;
+        // The CI window cannot become key in a headless login. Verify the
+        // native action on the actual responder that a Space press targets.
+        [(NSButton *)window.firstResponder performClick:nil];
+        if (burin_ui_command_get(1, 0) || strcmp(burin_ui_command_text(4, 0), "Second")) return 62;
+        NSEvent *digit = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+            modifierFlags:NSEventModifierFlagControl | NSEventModifierFlagShift
+            timestamp:0 windowNumber:window.windowNumber context:nil characters:@"!"
+            charactersIgnoringModifiers:@"!" isARepeat:NO keyCode:18];
+        if (![host performKeyEquivalent:digit] || strcmp(burin_ui_command_text(4, 0), "Saved") ||
+            noticeAnnouncements != 1) return 63;
+        return 0;
+#endif
 #ifdef BURIN_DISABLED_COMMANDS
         // Build this fixture with Show details pointing only at Unavailable.
         [Button(surface, @"Show details") performClick:nil];

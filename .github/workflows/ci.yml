@@ -260,6 +260,16 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
             zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-command-test"
           "$RUNNER_TEMP/apple-command-test"
+          awk '
+            /id = 11,/ { sub(/[{]12[}]/, "{12, 13, 14}") }
+            /id = 12,/ { sub(/key = .n./, "key = \0471\047, .mods = 3") }
+            /id = 13,/ { print "        .{ .id = 14, .title = \"Second notice\", .action = .{ .toast = .{ .title = \"Second\" } } }," }
+            { print }
+          ' examples/commands.zig > examples/commands-keys.zig
+          zig build components -Dcomponent-app=examples/commands-keys.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -DBURIN_KEY_COMMANDS -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
+            zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-keys-test"
+          "$RUNNER_TEMP/apple-keys-test"
           # Keep the shared example and exercise a popover with no available actions.
           sed 's/items = &\.{12}/items = \&.{13}/' examples/commands.zig > examples/commands-disabled.zig
           zig build components -Dcomponent-app=examples/commands-disabled.zig -Doptimize=ReleaseSmall -Dsluice=false -j2

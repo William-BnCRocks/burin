@@ -57,11 +57,13 @@
     let displayed = location.href;
     let generation = 0;
     function mountCommands() {
-        const { burin_ui_command_get: get, burin_ui_command_event: send,
+        const { burin_ui_command_get: rawGet, burin_ui_command_event: send,
             burin_ui_command_len: length, burin_ui_command_text: pointer,
             burin_ui_command_page: page } = app;
-        if (!get?.(0, 0) || !send || !length || !pointer || !page ||
+        if (!rawGet?.(0, 0) || !send || !length || !pointer || !page ||
             !window.HTMLDialogElement?.prototype.showModal) return;
+        // Wasm i32 results carry u32 identifiers as signed JavaScript numbers.
+        const get = (kind, index) => rawGet(kind, index) >>> 0;
         function text(kind, index = 0) {
             const size = length(kind, index);
             return decoder.decode(bytes(pointer(kind, index), size));

@@ -158,6 +158,7 @@ static UILabel *Label(BurinElement e) {
                 key.keyCode == UIKeyboardHIDUsageKeyboardDownArrow ? 40 :
                 key.keyCode == UIKeyboardHIDUsageKeyboardEscape ? 27 :
                 key.keyCode == UIKeyboardHIDUsageKeyboardReturnOrEnter ? 13 : 0;
+            // UIKey's platform mapping excludes Shift as well as other modifiers.
             if ([_commands handleKey:code text:key.charactersIgnoringModifiers
                            modifiers:modifiers editing:editing]) return;
         }

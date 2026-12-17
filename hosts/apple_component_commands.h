@@ -390,6 +390,7 @@ static UIView *CommandResponder(UIView *view) {
 #if TARGET_OS_IOS
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, name);
 #else
+        if (_mode == 2) [self.window makeFirstResponder:_items[_selected]];
         NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
             @{NSAccessibilityAnnouncementKey: name, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
 #endif
