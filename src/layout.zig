@@ -252,7 +252,8 @@ pub const LayoutArena = struct {
     has_visual_order: bool = false,
     order_stale: bool = false,
     stack_buf: [MAX_NODES]u32 = @splat(INVALID_INDEX),
-    depth_buf: [MAX_NODES]u8 = @splat(0),
+    // The traversal guard also computes the depth one past the deepest node.
+    depth_buf: [MAX_NODES]std.math.IntFittingRange(0, MAX_DEPTH) = @splat(0),
     avail_w_buf: [MAX_NODES]f32 = @splat(0.0),
     text_measurer: TextMeasurer = .{},
 
@@ -1069,6 +1070,32 @@ test "iterative column and absolute layout positions children accurately" {
     try std.testing.expectEqual(@as(?u32, 3), arena.hitTest(160.0, 95.0));
     // Hit test inside switch outside knob returns node 2.
     try std.testing.expectEqual(@as(?u32, 2), arena.hitTest(220.0, 95.0));
+}
+
+test "layout preserves the full nested preorder through arena capacity" {
+    const arena = try std.testing.allocator.create(LayoutArena);
+    defer std.testing.allocator.destroy(arena);
+    arena.reset();
+
+    var parent: u32 = ROOT_PARENT_ID;
+    for ([_]u32{ 255, 256, 257, MAX_NODES }) |count| {
+        while (parent < count) : (parent += 1) {
+            _ = try arena.upsertNode(parent + 1, parent, .{
+                .position = .absolute,
+                .width = 32,
+                .height = 32,
+                .pos_x = 1,
+            }, "");
+        }
+        arena.computeLayout(32, 32);
+        const order = arena.visualOrder();
+        try std.testing.expectEqual(count, order.len);
+        for (order, 1..) |idx, id| {
+            try std.testing.expectEqual(id, arena.nodes[idx].id);
+        }
+        const leaf = arena.nodes[order[order.len - 1]];
+        try std.testing.expectEqual(@as(f32, @floatFromInt(count)), leaf.target_rect[0]);
+    }
 }
 
 test "visual order moves whole subtrees without changing logical layout or sibling order" {
