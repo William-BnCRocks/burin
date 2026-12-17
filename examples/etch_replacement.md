@@ -53,6 +53,35 @@ version. The transport carries no URLs, executable bytes or loader instructions.
    outstanding offer, resend `sender.retry()` verbatim. An exact duplicate of
    the last settled request returns its report without another migration.
 
+## Prepare on a desktop worker
+
+For Wasmtime, use the same registry and sender with a worker receiver. Keep
+the receiver at a stable address and give it exclusive control of replacement
+on the session. Ordinary input and effect completion stay on the UI thread.
+
+```zig
+var worker = try channel.WorkerReceiver(native).init(route, &session);
+defer worker.deinit();
+
+// When a packet arrives, forward any immediate refusal or replay.
+const receipt = try worker.receive(&registry, &packet);
+if (receipt == .reply) try send(receipt.reply.packet);
+
+// Once between frames, forward the result if it is ready.
+if (try worker.frame()) |reply| try send(reply.packet);
+```
+
+A pending offer starts at most one worker. Repeated packets share that job.
+While the worker compiles and validates isolated stores, keep drawing and
+accepting input. A null frame result means there is no reply yet. Activation
+samples the latest state only when pending effects have finished. Reconnect
+with `worker.reconnect()` to report the last settled generation.
+
+Keep approved module slices, names and bytes immutable and alive until the
+job finishes. Shut down the receiver before the session and engine. Shutdown
+joins the worker and discards an unfinished replacement, so it can wait for
+a slow compiler. Use the synchronous receiver on interpreter hosts.
+
 ## Wire layout
 
 All integers use little-endian order. Each packet is the existing 64-byte

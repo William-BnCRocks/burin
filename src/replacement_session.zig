@@ -37,6 +37,29 @@ pub fn Host(comptime engine: type) type {
             }
         };
 
+        // A worker may inspect slot names, never the current stores or their state.
+        const Shape = struct {
+            names: [max_slots][max_name]u8 = undefined,
+            lengths: [max_slots]usize = undefined,
+            count: usize,
+
+            fn capture(live: *const Instances) Shape {
+                var result: Shape = .{ .count = live.count };
+                for (live.slots[0..live.count], 0..) |*slot, i| {
+                    result.lengths[i] = slot.len;
+                    @memcpy(result.names[i][0..slot.len], slot.name());
+                }
+                return result;
+            }
+
+            fn contains(self: *const Shape, name: []const u8) bool {
+                for (0..self.count) |i| {
+                    if (std.mem.eql(u8, self.names[i][0..self.lengths[i]], name)) return true;
+                }
+                return false;
+            }
+        };
+
         const Instances = struct {
             core: ?engine.Instance = null,
             slots: [max_slots]Slot = undefined,
@@ -55,7 +78,7 @@ pub fn Host(comptime engine: type) type {
                 return null;
             }
 
-            fn load(vm: *Engine, set: Set, live: ?*const Instances, hot: bool) !Instances {
+            fn load(vm: *Engine, set: Set, live: ?*const Shape, hot: bool) !Instances {
                 if (set.modules.len == 0 or set.modules.len > max_slots) return error.InvalidSlots;
                 if (live) |prior| if (prior.count != set.modules.len) return error.InvalidSlots;
                 var result: Instances = .{};
@@ -70,7 +93,7 @@ pub fn Host(comptime engine: type) type {
                     const name = module.name;
                     if (name.len == 0 or name.len > max_name or std.mem.eql(u8, name, "$core") or
                         result.find(name) != null) return error.InvalidSlots;
-                    if (live) |prior| if (prior.find(name) == null) return error.InvalidSlots;
+                    if (live) |prior| if (!prior.contains(name)) return error.InvalidSlots;
                     const slot = &result.slots[result.count];
                     slot.* = .{ .instance = try engine.Instance.init(vm, module.bytes), .len = name.len };
                     result.count += 1;
@@ -130,6 +153,7 @@ pub fn Host(comptime engine: type) type {
             policy: Policy,
             live: Instances,
             pending: ?Pending = null,
+            latest_preparation: ?u64 = null,
 
             pub fn init(vm: *Engine, options: Options, initial: Set) !Session {
                 if (options.region == 0 or options.incarnation == 0 or options.max_state_bytes == 0) return error.InvalidOptions;
@@ -159,26 +183,102 @@ pub fn Host(comptime engine: type) type {
                 return ack.encode();
             }
 
-            /// Compiles and checks the complete candidate set. No state is sampled
-            /// here. Input may continue on the old generation until activate().
+            /// Single-owner ticket. Move it to the worker, run once and hand it
+            /// back through a synchronized queue or join. Always deinit after
+            /// the worker stops, even if cancelled. The engine must outlive all
+            /// tickets. No reference to the originating session is retained.
+            pub const Preparation = struct {
+                vm: *Engine,
+                serial: u64,
+                options: Options,
+                current: Policy.Active,
+                shape: Shape,
+                started: bool = false,
+                result: ?Pending = null,
+
+                /// Only locally approved modules may be instantiated. Wasmtime
+                /// consumes the supplied bytes before this call returns.
+                pub fn run(job: *Preparation, bytes: []const u8, approved: Set) !void {
+                    if (job.started) return error.AlreadyStarted;
+                    job.started = true;
+                    const offer = try Offer.decode(bytes);
+                    if (offer.region != job.options.region or offer.incarnation != job.options.incarnation)
+                        return error.WrongRegion;
+                    if (job.current.generation != offer.expected_generation) return error.StaleGeneration;
+                    if (offer.set_id != approved.set_id or !std.meta.eql(offer.version, approved.version))
+                        return error.UnapprovedSet;
+                    if (offer.set_id == job.current.instance or offer.version.revision <= job.current.version.revision)
+                        return error.StaleRevision;
+                    const hot = offer.version.core == job.current.version.core;
+                    if (!hot and !job.options.allow_cold) return error.ColdDisabled;
+                    // Publish only after load succeeds and its partial cleanup is disarmed.
+                    const instances = try Instances.load(job.vm, approved, &job.shape, hot);
+                    job.result = .{ .offer = offer, .instances = instances };
+                }
+
+                pub fn deinit(job: *Preparation) void {
+                    if (job.result) |*candidate| candidate.instances.deinit();
+                    job.result = null;
+                    job.started = true;
+                }
+            };
+
+            fn snapshot(self: *Session, serial: u64) Preparation {
+                self.latest_preparation = serial;
+                return .{
+                    .vm = self.vm,
+                    .serial = serial,
+                    .options = self.options,
+                    .current = self.policy.active,
+                    .shape = Shape.capture(&self.live),
+                };
+            }
+
+            /// Owner only. A new ticket supersedes earlier in-flight work. The
+            /// engine serial prevents reuse after a session is destroyed and
+            /// reconstructed at the same address.
+            pub fn beginPreparation(self: *Session) !Preparation {
+                if (!@hasDecl(engine, "supports_worker") or !engine.supports_worker) return error.WorkerUnsupported;
+                if (self.pending != null) return error.Busy;
+                const serial = &self.vm.preparation_serial;
+                var n = serial.load(.monotonic);
+                while (n != std.math.maxInt(u64)) {
+                    if (serial.cmpxchgWeak(n, n + 1, .monotonic, .monotonic)) |actual| {
+                        n = actual;
+                    } else return self.snapshot(n + 1);
+                }
+                return error.PreparationExhausted;
+            }
+
+            /// Owner only, after synchronization. Moves the candidate into
+            /// pending on success. A rejected ticket still owns its resources.
+            /// activate() performs migration using the latest state at the
+            /// boundary and retains the candidate while effects remain busy.
+            pub fn acceptPrepared(self: *Session, job: *Preparation) !void {
+                const candidate = job.result orelse return error.NoCandidate;
+                if (job.vm != self.vm or self.latest_preparation != job.serial or
+                    !std.meta.eql(job.options, self.options) or !std.meta.eql(job.current, self.policy.active))
+                    return error.StalePreparation;
+                if (self.pending != null) return error.Busy;
+                try self.policy.check(candidate.offer.expected_generation);
+                self.pending = candidate;
+                job.result = null;
+                self.latest_preparation = null;
+            }
+
+            /// Synchronous fallback, including interpreters retaining borrowed
+            /// module bytes. Supersedes any outstanding worker ticket.
             pub fn prepare(self: *Session, bytes: []const u8, approved: Set) !void {
                 if (self.pending != null) return error.Busy;
-                const offer = try Offer.decode(bytes);
-                if (offer.region != self.options.region or offer.incarnation != self.options.incarnation)
-                    return error.WrongRegion;
-                try self.policy.check(offer.expected_generation);
-                if (offer.set_id != approved.set_id or !std.meta.eql(offer.version, approved.version))
-                    return error.UnapprovedSet;
-                const current = self.policy.active;
-                if (offer.set_id == current.instance or offer.version.revision <= current.version.revision)
-                    return error.StaleRevision;
-                const hot = offer.version.core == current.version.core;
-                if (!hot and !self.options.allow_cold) return error.ColdDisabled;
-                const instances = try Instances.load(self.vm, approved, &self.live, hot);
-                self.pending = .{ .offer = offer, .instances = instances };
+                var job = self.snapshot(0);
+                defer job.deinit();
+                defer self.latest_preparation = null;
+                try job.run(bytes, approved);
+                try self.acceptPrepared(&job);
             }
 
             pub fn cancel(self: *Session) void {
+                self.latest_preparation = null;
                 if (self.pending) |*candidate| candidate.instances.deinit();
                 self.pending = null;
             }
@@ -212,6 +312,16 @@ pub fn Host(comptime engine: type) type {
                 self.live = next.*;
                 self.pending = null;
                 return path;
+            }
+
+            /// Borrow a desktop module's output until the next guest call or
+            /// session mutation. Copy it before retaining a frame.
+            pub fn moduleBytes(self: *Session, expected: u32, name: []const u8, pointer_export: []const u8, size: u32) ![]const u8 {
+                try self.policy.check(expected);
+                if (std.mem.startsWith(u8, pointer_export, "burin_")) return error.ReservedOperation;
+                const instance = self.live.find(name) orelse return error.UnknownSlot;
+                if (!@hasDecl(engine.Instance, "moduleBytes")) return error.UnsupportedOperation;
+                return instance.moduleBytes(pointer_export, size);
             }
 
             /// Invoke a host-selected operation with up to eight i32 arguments and

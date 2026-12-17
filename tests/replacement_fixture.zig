@@ -3,6 +3,10 @@ const std = @import("std");
 const variant = @import("settings").variant;
 var state: u32 = 0;
 
+export fn state_ptr() u32 {
+    return @intCast(@intFromPtr(&state));
+}
+
 export fn add(n: u32) u32 {
     state +%= n;
     return state;
