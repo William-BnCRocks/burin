@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
 import signal
@@ -238,8 +239,12 @@ class Device:
 
     def run(self, *args, check=True, timeout=60):
         try:
+            # Terminal SIGINT reaches the entire foreground group. While the parent
+            # defers it, let the bounded package operation finish independently.
+            isolated = os.name == "posix" and _Signals.shield > 0
             p = subprocess.run([self.adb, "-s", self.serial, *args], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                               start_new_session=isolated)
         except subprocess.TimeoutExpired:
             raise Failure(f"adb {' '.join(args)} timed out after {timeout}s") from None
         if check and p.returncode != 0:

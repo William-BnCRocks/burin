@@ -32,10 +32,20 @@ EMULATOR = {"ro.build.version.sdk": "35", "ro.product.cpu.abi": "x86_64", "ro.ke
 PHONE = {"ro.build.version.sdk": "35", "ro.product.cpu.abi": "arm64-v8a", "ro.kernel.qemu": "",
          "ro.boot.qemu": "", "ro.product.cpu.abilist": "arm64-v8a", "ro.hardware": "tensor",
          "ro.product.model": "Lab Phone", "ro.product.device": "labphone", "ro.build.characteristics": "nosdcard"}
-# Answers target, package and install queries; everything else (am, screencap) fails naming the serial.
+# Only tests that provide a synthetic control frame can complete a mode.
 FAKE_ADB = """#!/bin/sh
 echo "$*" >> "$FAKE_DIR/log"
 eval "last=\\${$#}"
+pause_operation() {
+    trap 'exit 99' INT TERM
+    touch "$FAKE_DIR/$1"
+    tries=0
+    while [ ! -f "$FAKE_DIR/resume" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 500 ] || exit 98
+        sleep 0.02
+    done
+}
 case "$*" in
     *" get-state") echo device; exit 0 ;;
     *" get-devpath") echo "$FAKE_DEVPATH"; exit 0 ;;
@@ -43,11 +53,28 @@ case "$*" in
     *"pm list packages"*) [ -f "$FAKE_DIR/list_fail" ] && exit 1
         [ -f "$FAKE_DIR/present" ] && echo "package:%s"; exit 0 ;;
     *" install "*) [ -n "$FAKE_INSTALL_FAIL" ] && exit 1
-        [ -n "$FAKE_SLOW_INSTALL" ] && { touch "$FAKE_DIR/installing"; sleep 1; }; touch "$FAKE_DIR/present"
+        [ -n "$FAKE_SLOW_INSTALL" ] && pause_operation installing
+        touch "$FAKE_DIR/present"
         [ -n "$FAKE_LIST_FAIL_AFTER_INSTALL" ] && touch "$FAKE_DIR/list_fail"; exit 0 ;;
-    *" uninstall "*) [ -n "$FAKE_UNINSTALL_FAIL" ] && exit 1; rm -f "$FAKE_DIR/present"; exit 0 ;;
+    *" uninstall "*) [ -n "$FAKE_SLOW_UNINSTALL" ] && pause_operation uninstalling
+        [ -n "$FAKE_UNINSTALL_FAIL" ] && exit 1; rm -f "$FAKE_DIR/present"; exit 0 ;;
     *" shell am start "*) [ -n "$FAKE_HANG_ON_START" ] && { touch "$FAKE_DIR/started"; exec sleep 30; } ;;
 esac
+if [ -f "$FAKE_DIR/frame" ]; then
+    case "$*" in
+        *" shell am start "*)
+            while [ "$#" -gt 1 ] && [ "$1" != nonce ]; do shift; done
+            sed "s/NONCE/$2/g" "$FAKE_DIR/initial" > "$FAKE_DIR/ack"
+            echo "Status: ok"; exit 0 ;;
+        *" shell am broadcast "*)
+            while [ "$#" -gt 1 ] && [ "$1" != nonce ]; do shift; done
+            sed "s/NONCE/$2/g" "$FAKE_DIR/finish" > "$FAKE_DIR/ack"
+            echo "Broadcast completed"; exit 0 ;;
+        *" shell logcat "*) cat "$FAKE_DIR/ack"; exit 0 ;;
+        *" exec-out screencap") cat "$FAKE_DIR/frame"; exit 0 ;;
+        *" logcat "*|*" shell am force-stop "*) exit 0 ;;
+    esac
+fi
 echo "error: device '$2' refused" >&2
 exit 1
 """ % PKG
@@ -61,7 +88,7 @@ echo "package: name='${FAKE_AAPT_PACKAGE:-%s}' versionCode='1' versionName='1'"
 echo "sdkVersion:'30'"
 """ % PKG
 FAKE_ENV = ("FAKE_INSTALL_FAIL", "FAKE_LIST_FAIL_AFTER_INSTALL", "FAKE_UNINSTALL_FAIL", "FAKE_SLOW_INSTALL",
-            "FAKE_HANG_ON_START", "FAKE_AAPT_FAIL", "FAKE_AAPT_OUTPUT", "FAKE_AAPT_PACKAGE")
+            "FAKE_SLOW_UNINSTALL", "FAKE_HANG_ON_START", "FAKE_AAPT_FAIL", "FAKE_AAPT_OUTPUT", "FAKE_AAPT_PACKAGE")
 
 
 # Run the actual callback and ACK serializer with a stand-in for the JNI string sink.
@@ -192,6 +219,20 @@ class Geometry(unittest.TestCase):
             check.sample_points(dict(ack, native=bad))
 
 
+def control_frame(nonce):
+    ack = dict(nonce=nonce, mode="gpu", seq=0, ok=True, boundAtlas=False, noAtlasControl=True,
+               view=dict(width=48, height=64, top=0, left=0),
+               native=dict(width=48, height=64, scale=1, gpu=1, lastError=None, created=0,
+                           destroyed=0, generations=[], background=[200, 180, 150, 255],
+                           footer=[60, 90, 120, 255], tint=[1]*4, palettes={},
+                           layout=dict(width=48, height=64, normal=[4, 18], multiply=[26, 18],
+                                       quadTop=12, quadHeight=21, footerTop=43, footerHeight=5)))
+    native = ack["native"]
+    raw = struct.pack("<III", 48, 64, 1) + b"".join(
+        bytes(native["footer" if 43 <= row < 48 else "background"]) * 48 for row in range(64))
+    return ack, raw
+
+
 class Deadlines(unittest.TestCase):
     def setUp(self):
         self.now = 0
@@ -201,16 +242,7 @@ class Deadlines(unittest.TestCase):
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.object(check, "time", clock))
         self.screens = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        self.ack = dict(nonce="n", mode="gpu", seq=0, ok=True, boundAtlas=False, noAtlasControl=True,
-                        view=dict(width=48, height=64, top=0, left=0),
-                        native=dict(width=48, height=64, scale=1, gpu=1, lastError=None, created=0,
-                                    destroyed=0, generations=[], background=[200, 180, 150, 255],
-                                    footer=[60, 90, 120, 255], tint=[1]*4, palettes={},
-                                    layout=dict(width=48, height=64, normal=[4, 18], multiply=[26, 18],
-                                                quadTop=12, quadHeight=21, footerTop=43, footerHeight=5)))
-        native = self.ack["native"]
-        self.raw = struct.pack("<III", 48, 64, 1) + b"".join(
-            bytes(native["footer" if 43 <= row < 48 else "background"]) * 48 for row in range(64))
+        self.ack, self.raw = control_frame("n")
 
     def advance(self, seconds):
         self.now += seconds
@@ -483,6 +515,18 @@ class FakeAdb(unittest.TestCase):
         self.assertEqual(record, {"install_flags": ["--no-incremental", "-R"],
                                   "installed_by_run": True, "uninstalled": True})
 
+    def test_shielded_calls_keep_timeouts_and_restore_normal_launch(self):
+        with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            with check.fresh_install(self.dev, PKG, "x.apk", {}):
+                self.assertTrue(check.package_present(self.dev, PKG))
+            self.assertFalse(check.package_present(self.dev, PKG))
+        self.assertEqual([(call.args[0][3], call.kwargs["timeout"], call.kwargs["start_new_session"])
+                          for call in run.call_args_list], [
+            ("shell", 60, False), ("install", 300, True),
+            ("shell", 60, False), ("shell", 60, False),
+            ("uninstall", 120, True), ("shell", 60, True), ("shell", 60, False),
+        ])
+
     def test_failed_install_is_not_uninstalled(self):
         os.environ["FAKE_INSTALL_FAIL"] = "1"
         record = {}
@@ -505,17 +549,42 @@ class FakeAdb(unittest.TestCase):
         self.assertFalse(record["uninstalled"])
         self.assertIn("uninstall_error", record)
 
+    def passing_control(self):
+        initial, frame = control_frame("NONCE")
+        finish = dict(initial, seq=1, result=dict(created=0, destroyed=0, liveAtCleanup=0))
+        for name, ack in (("initial", initial), ("finish", finish)):
+            (self.dir / name).write_text("ACK " + json.dumps(dict(ack, stage=name)) + "\n")
+        (self.dir / "frame").write_bytes(frame)
+
     def test_failed_cleanup_fails_emulator_run(self):
-        os.environ["FAKE_UNINSTALL_FAIL"] = "1"
         self.props(EMULATOR)
-        status, out, text = self.main("emulator-5554", "--package", PKG, "--install", lab=False)
-        evidence = json.loads(text)
-        self.assertEqual(status, 1)
-        self.assertEqual(evidence["result"], "fail")
-        self.assertTrue(evidence["installed_by_run"])
-        self.assertFalse(evidence["uninstalled"])
-        self.assertIn("uninstall_error", evidence)
-        self.assertIn("-s emulator-5554 install --no-incremental -R " + str(self.apk), self.calls())
+        self.passing_control()
+        for fail in (False, True):
+            with self.subTest(fail=fail), mock.patch.dict(os.environ, FAKE_UNINSTALL_FAIL="1" if fail else ""):
+                (self.dir / "log").unlink(missing_ok=True)
+                status, _, text = self.main("emulator-5554", "--package", PKG, "--install",
+                                            "--control-no-atlas", lab=False)
+                evidence = json.loads(text)
+                mode = evidence["modes"]["gpu"]
+                self.assertEqual(mode["result"], "pass")
+                self.assertEqual((mode["stages_executed"], mode["stages_planned"]), (1, 1))
+                self.assertTrue(mode["stages"][0]["pixels"]["pass"])
+                self.assertTrue(mode["finish"]["ok"])
+                self.assertTrue(evidence["installed_by_run"])
+                self.assertEqual(self.touched("install", "uninstall"), [
+                    f"-s emulator-5554 install --no-incremental -R {self.apk}",
+                    f"-s emulator-5554 uninstall {PKG}",
+                ])
+                self.assertEqual((self.dir / "present").exists(), fail)
+                self.assertEqual(evidence["uninstalled"], not fail)
+                if fail:
+                    self.assertEqual((status, evidence["result"]), (1, "fail"))
+                    self.assertIn(f"adb uninstall {PKG} exited 1", evidence["uninstall_error"])
+                    self.assertEqual(evidence["error"], f"could not uninstall {PKG} after the run")
+                else:
+                    self.assertEqual((status, evidence["result"]), (0, "pass"))
+                    self.assertNotIn("uninstall_error", evidence)
+                    self.assertNotIn("error", evidence)
 
     def test_direct_emulator_mode_without_install(self):
         self.props(EMULATOR)
@@ -580,12 +649,15 @@ class FakeAdb(unittest.TestCase):
                     self.assertIn(error, json.loads(text)["error"])
         self.assertEqual(self.calls(), [])
 
-    def terminate_during(self, marker, signum=signal.SIGTERM):
-        """Runs check.py in its own process, signals only that process once marker appears."""
+    def terminate_during(self, marker, signum=signal.SIGTERM, *, group=False):
+        """Signal only the new checker process or its private foreground group."""
+        (self.dir / "resume").unlink(missing_ok=True)
+        extras = ["--control-no-atlas"] if (self.dir / "frame").exists() else []
         self.props(EMULATOR)
         (self.dir / "log").unlink(missing_ok=True)
         proc = subprocess.Popen([sys.executable, "-I", "-B", str(HERE / "check.py"),
-                                 *self.argv("emulator-5554", "--package", PKG, "--install", lab=False)],
+                                 *self.argv("emulator-5554", "--package", PKG, "--install", *extras, lab=False)],
+                                start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             deadline = time.monotonic() + 20
@@ -593,9 +665,17 @@ class FakeAdb(unittest.TestCase):
                 self.assertIsNone(proc.poll(), f"check.py exited before {marker}")
                 self.assertLess(time.monotonic(), deadline, f"no {marker} within 20 s")
                 time.sleep(0.02)
-            proc.send_signal(signum)
+            if group:
+                self.assertEqual(os.getsid(proc.pid), proc.pid)
+                self.assertEqual(os.getpgid(proc.pid), proc.pid)
+                self.assertNotEqual(os.getpgrp(), proc.pid)
+                os.killpg(proc.pid, signum)
+            else:
+                proc.send_signal(signum)
+            (self.dir / "resume").touch()
             proc.communicate(timeout=30)
         finally:
+            (self.dir / "resume").touch()
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=10)
@@ -623,20 +703,53 @@ class FakeAdb(unittest.TestCase):
         self.assertFalse(self.touched("start"))
         self.assertFalse((self.dir / "present").exists())
 
+    def test_group_sigint_during_protected_operations(self):
+        self.passing_control()
+        for marker, flag in (("installing", "FAKE_SLOW_INSTALL"), ("uninstalling", "FAKE_SLOW_UNINSTALL")):
+            with self.subTest(marker=marker), mock.patch.dict(os.environ, {flag: "1"}):
+                status, evidence = self.terminate_during(marker, signal.SIGINT, group=True)
+                self.assertEqual(status, 130)
+                self.assertEqual(evidence["error"], "interrupted by SIGINT")
+                self.assertEqual(evidence["result"], "fail")
+                self.assertTrue(evidence.get("installed_by_run"))
+                self.assertTrue(evidence["uninstalled"])
+                self.assertNotIn("uninstall_error", evidence)
+                self.assertEqual(len(self.touched("uninstall")), 1)
+                self.assertFalse((self.dir / "present").exists())
+                if marker == "installing":
+                    self.assertFalse(self.touched("start"))
+                else:
+                    self.assertEqual(evidence["modes"]["gpu"]["result"], "pass")
+        status, _, text = self.main("emulator-5554", "--package", PKG, "--install",
+                                    "--control-no-atlas", lab=False)
+        self.assertEqual(status, 0)
+        self.assertTrue(json.loads(text)["uninstalled"])
+
     def run_sh(self, *args):
-        return subprocess.run(["sh", str(HERE / "run.sh"), "--adb", str(self.adb), *args],
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        return subprocess.run(["sh", str(HERE / "run.sh"), "--adb", str(self.adb),
+                               "--sdk", str(self.dir / "missing-sdk"), *args],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
 
     def test_run_sh_refuses_before_any_adb_call(self):
         out = str(self.dir / "out")
-        for args in (["--lab-arm64", "--serial", "LAB123", "--out", out],
-                     ["--abi", "arm64-v8a", "--serial", "LAB123", "--out", out],
-                     ["--build-only", "--serial", "LAB123", "--out", out],
-                     ["--build-only", "--lab-arm64", "--abi", "arm64-v8a", "--out", out],
-                     ["--abi", "mips", "--build-only", "--out", out],
-                     ["--lab-arm64", "--abi", "arm64-v8a", "--out", out]):
+        build_only = "--build-only takes no --serial or --lab-arm64"
+        cases = [
+            (["--lab-arm64", "--serial", "LAB123"], "--lab-arm64 requires --abi arm64-v8a"),
+            (["--abi", "arm64-v8a", "--serial", "LAB123"],
+             "device runs with --abi arm64-v8a need --lab-arm64 (or use --build-only)"),
+            (["--build-only", "--serial", "LAB123"], build_only),
+            (["--build-only", "--lab-arm64", "--abi", "arm64-v8a"], build_only),
+            (["--abi", "mips", "--build-only"], "--abi takes x86_64 or arm64-v8a"),
+        ]
+        for args, diagnostic in cases:
             with self.subTest(args=args):
-                self.assertNotEqual(self.run_sh(*args).returncode, 0)
+                result = self.run_sh(*args, "--out", out)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), "android_image_runtime: " + diagnostic)
+        missing_serial = self.run_sh("--lab-arm64", "--abi", "arm64-v8a", "--out", out)
+        self.assertEqual(missing_serial.returncode, 2)
+        self.assertTrue(missing_serial.stderr.startswith("usage: sh tests/android_image_runtime/run.sh "))
+        self.assertIn("--lab-arm64 --abi arm64-v8a --serial S --out DIR", missing_serial.stderr)
         self.assertEqual(self.calls(), [])
         self.assertFalse(Path(out).exists())
 
