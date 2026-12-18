@@ -34,7 +34,7 @@ private fun ready(p: BurinGpuPresenter) {
     }
 }
 private class LegacyHolder { val surface = LegacySurface() }
-private class LegacySurface { var isValid = true }
+private class LegacySurface { @Volatile var isValid = true }
 private class LegacyRenderer {
     var retired = true
     var retiring = false
@@ -109,8 +109,10 @@ private class PostHolder {
     var failLock = false
     var nullLock = false
     var failPost = false
+    var lockCalls = 0
     var canvas = Canvas()
     fun lockCanvas(): Canvas? {
+        lockCalls++
         if (failLock) throw IllegalArgumentException("lost")
         if (nullLock) return null
         return canvas
@@ -126,7 +128,9 @@ private class PostProbe {
     val pixelPaint = Paint()
     var w = 96
     var h = 64
+    var failCopy = false
     fun nativeCopyFramebufferArgb(handle: Long, pixels: IntArray, dims: IntArray): Int {
+        if (failCopy) return -1
         dims[0] = w; dims[1] = h
         return if (pixels.size < w*h) -2 else w*h
     }
@@ -356,25 +360,26 @@ private class LegacyProbe {
     var gpuWaitElapsedNs = 0L
     var gpuWaitSampleNs = 0L
     var lastGpuPresentCount = 0L
-    var lifecycleActive = true
-    var surfaceExists = true
-    var surfaceAttached = true
+    @Volatile var lifecycleActive = true
+    @Volatile var surfaceExists = true
+    @Volatile var surfaceAttached = true
     var surfaceCpuOnly = false
     var copyReadyAt = 0L
     var created = 0
     var fallbacks = 0
-    var running = true
+    @Volatile var running = true
     var nativeHandle = 1L
     var lastFrameNs = 0L
-    var redrawPending = false
+    @Volatile var redrawPending = false
     val redrawCompletions = BurinRedrawCompletions()
     var lastA11yGen = 0L
     var lastA11yContentHash = 0L
     var a11yBindingGen = 0L
     var gpuRenderer: LegacyRenderer? = null
     var gpu = false
-    var copy = true
-    var posts = 0
+    @Volatile var copy = true
+    @Volatile var copyResult: BurinCpuPresentResult? = null
+    @Volatile var posts = 0
     var gpuPosts = 0
     var failures = 0
     var nativeDamage = false
@@ -410,17 +415,23 @@ private class LegacyProbe {
         gpu = enabled
         return 0
     }
-    fun presentCurrentFramebuffer(handle: Long): Boolean {
+    fun presentCurrentFramebufferResult(handle: Long): BurinCpuPresentResult {
         check(!gpu)
         onPresentAttempt?.invoke()
-        if (System.nanoTime() < copyReadyAt) return false
-        if (failures > 0) { failures--; return false }
-        if (copy) posts++
-        return copy
+        copyResult?.let { return it }
+        if (System.nanoTime() < copyReadyAt) return BurinCpuPresentResult.CANVAS_UNAVAILABLE
+        if (failures > 0) { failures--; return BurinCpuPresentResult.CANVAS_UNAVAILABLE }
+        if (copy) {
+            posts++
+            return BurinCpuPresentResult.POSTED
+        }
+        return BurinCpuPresentResult.CANVAS_UNAVAILABLE
     }
-    var error: String? = null
-    var presentationError: String? = null
-    var legacyRedrawError: String? = null
+    fun presentCurrentFramebuffer(handle: Long): Boolean =
+        presentCurrentFramebufferResult(handle) == BurinCpuPresentResult.POSTED
+    @Volatile var error: String? = null
+    @Volatile var presentationError: String? = null
+    @Volatile var legacyRedrawError: String? = null
     var swap = true
     fun failPresentation(message: String) {
         error = message
@@ -462,6 +473,21 @@ fun main() {
     check(post.presentCurrentFramebuffer(1) && post.holder.canvas.clamped)
     post.w = 48; post.h = 32
     check(post.presentCurrentFramebuffer(1) && post.holder.canvas.fitted)
+    val locksBeforeCopyFail = post.holder.lockCalls
+    post.failCopy = true
+    check(post.presentCurrentFramebufferResult(1) == BurinCpuPresentResult.NATIVE_COPY_FAILED &&
+        !post.presentCurrentFramebuffer(1) && post.holder.lockCalls == locksBeforeCopyFail)
+    post.failCopy = false
+    post.holder.nullLock = true
+    check(post.presentCurrentFramebufferResult(1) == BurinCpuPresentResult.CANVAS_UNAVAILABLE)
+    post.holder.nullLock = false
+    post.holder.failLock = true
+    check(post.presentCurrentFramebufferResult(1) == BurinCpuPresentResult.SURFACE_ERROR)
+    post.holder.failLock = false
+    post.holder.failPost = true
+    check(post.presentCurrentFramebufferResult(1) == BurinCpuPresentResult.SURFACE_ERROR)
+    post.holder.failPost = false
+    check(post.presentCurrentFramebufferResult(1) == BurinCpuPresentResult.POSTED)
 
     val resize = ResizeProbe()
     val resizeHolder = LegacyHolder()
@@ -1285,6 +1311,166 @@ fun main() {
             api25LegacyRejectCpu.created == 0 && api25LegacyRejectCpu.gpuRenderer == null &&
             !api25LegacyRejectCpu.running && api25LegacyRejectCpu.presentationError != null &&
             api25LegacyRejectDone == 1)
+
+        // API 25 synchronous Callback2: recoverable lockCanvas() == null for 2.1s keeps
+        // retrying synchronously with backoff while session/surface remain valid, does NOT
+        // return on a 2s timeout, and returns only once the frame is actually posted.
+        val api25NullCanvas = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            copy = false
+        }
+        val api25NullEntered = CountDownLatch(1)
+        val api25NullFinished = CountDownLatch(1)
+        val api25NullAttempts = AtomicInteger(0)
+        val api25NullDone = AtomicInteger(0)
+        var api25NullFailure: Throwable? = null
+        api25NullCanvas.onPresentAttempt = {
+            api25NullAttempts.incrementAndGet()
+            api25NullEntered.countDown()
+        }
+        api25NullCanvas.redrawCompletions.request(Runnable {
+            check(api25NullCanvas.posts == 1)
+            api25NullDone.incrementAndGet()
+        })
+        val api25NullStart = System.nanoTime()
+        val api25NullThread = Thread {
+            try {
+                api25NullCanvas.surfaceRedrawNeeded(api25NullCanvas.holder)
+            } catch (t: Throwable) {
+                api25NullFailure = t
+            } finally {
+                api25NullFinished.countDown()
+            }
+        }
+        api25NullThread.start()
+        try {
+            check(api25NullEntered.await(1, TimeUnit.SECONDS))
+            check(!api25NullFinished.await(2100, TimeUnit.MILLISECONDS))
+            check(api25NullCanvas.posts == 0 && api25NullDone.get() == 0 &&
+                api25NullCanvas.presentationError == null && api25NullCanvas.legacyRedrawError == null &&
+                api25NullCanvas.running)
+            api25NullCanvas.copy = true
+            check(api25NullFinished.await(1, TimeUnit.SECONDS))
+        } finally {
+            api25NullCanvas.copy = true
+            if (api25NullFinished.count > 0L) api25NullThread.interrupt()
+            api25NullThread.join(1000)
+        }
+        val api25NullElapsed = System.nanoTime() - api25NullStart
+        check(api25NullFailure == null &&
+            api25NullElapsed >= TimeUnit.MILLISECONDS.toNanos(2100) &&
+            api25NullCanvas.posts == 1 && api25NullDone.get() == 1 &&
+            api25NullCanvas.presentationError == null && api25NullCanvas.legacyRedrawError == null &&
+            api25NullCanvas.running && !api25NullCanvas.redrawPending &&
+            !api25NullCanvas.gpu && api25NullCanvas.created == 0 && api25NullCanvas.gpuRenderer == null &&
+            api25NullAttempts.get() in 2..500)
+
+        // API 25 synchronous Callback2: interruption during null-canvas retry exits promptly.
+        val api25Interrupted = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            copy = false
+        }
+        val api25IntEntered = CountDownLatch(1)
+        val api25IntFinished = CountDownLatch(1)
+        val api25IntDone = AtomicInteger(0)
+        val api25IntFlagPreserved = AtomicInteger(0)
+        var api25IntFailure: Throwable? = null
+        api25Interrupted.onPresentAttempt = { api25IntEntered.countDown() }
+        api25Interrupted.redrawCompletions.request(Runnable { api25IntDone.incrementAndGet() })
+        val api25IntThread = Thread {
+            try {
+                api25Interrupted.surfaceRedrawNeeded(api25Interrupted.holder)
+                if (Thread.interrupted()) api25IntFlagPreserved.set(1)
+            } catch (t: Throwable) {
+                api25IntFailure = t
+            } finally {
+                api25IntFinished.countDown()
+            }
+        }
+        api25IntThread.start()
+        try {
+            check(api25IntEntered.await(1, TimeUnit.SECONDS))
+            Thread.sleep(25)
+            val intStart = System.nanoTime()
+            api25IntThread.interrupt()
+            check(api25IntFinished.await(1, TimeUnit.SECONDS))
+            check(System.nanoTime() - intStart < TimeUnit.MILLISECONDS.toNanos(500))
+        } finally {
+            if (api25IntFinished.count > 0L) api25IntThread.interrupt()
+            api25IntThread.join(1000)
+        }
+        check(api25IntFailure == null && api25IntFlagPreserved.get() == 1 &&
+            api25Interrupted.posts == 0 && !api25Interrupted.running &&
+            api25Interrupted.error?.contains("interrupted") == true &&
+            api25Interrupted.presentationError?.contains("interrupted") == true &&
+            api25IntDone.get() == 1)
+
+        // API 25 synchronous Callback2: surface invalidation during null-canvas retry exits promptly.
+        val api25Invalidated = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            copy = false
+        }
+        val api25InvEntered = CountDownLatch(1)
+        val api25InvFinished = CountDownLatch(1)
+        val api25InvDone = AtomicInteger(0)
+        var api25InvFailure: Throwable? = null
+        api25Invalidated.onPresentAttempt = { api25InvEntered.countDown() }
+        api25Invalidated.redrawCompletions.request(Runnable { api25InvDone.incrementAndGet() })
+        val api25InvThread = Thread {
+            try {
+                api25Invalidated.surfaceRedrawNeeded(api25Invalidated.holder)
+            } catch (t: Throwable) {
+                api25InvFailure = t
+            } finally {
+                api25InvFinished.countDown()
+            }
+        }
+        api25InvThread.start()
+        try {
+            check(api25InvEntered.await(1, TimeUnit.SECONDS))
+            Thread.sleep(25)
+            val invStart = System.nanoTime()
+            api25Invalidated.holder.surface.isValid = false
+            check(api25InvFinished.await(1, TimeUnit.SECONDS))
+            check(System.nanoTime() - invStart < TimeUnit.MILLISECONDS.toNanos(500))
+        } finally {
+            api25Invalidated.holder.surface.isValid = false
+            if (api25InvFinished.count > 0L) api25InvThread.interrupt()
+            api25InvThread.join(1000)
+        }
+        check(api25InvFailure == null && api25Invalidated.posts == 0 && !api25Invalidated.running &&
+            api25Invalidated.presentationError?.contains("invalid") == true &&
+            api25InvDone.get() == 1)
+
+        // API 25 synchronous Callback2: native copy failure fails terminally on first attempt (no endless retry).
+        val api25CopyFail = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            copyResult = BurinCpuPresentResult.NATIVE_COPY_FAILED
+        }
+        var api25CopyFailAttempts = 0
+        var api25CopyFailDone = 0
+        api25CopyFail.onPresentAttempt = { api25CopyFailAttempts++ }
+        api25CopyFail.redrawCompletions.request(Runnable { api25CopyFailDone++ })
+        val copyFailStart = System.nanoTime()
+        api25CopyFail.surfaceRedrawNeeded(api25CopyFail.holder)
+        check(System.nanoTime() - copyFailStart < TimeUnit.MILLISECONDS.toNanos(500) &&
+            api25CopyFailAttempts == 1 && api25CopyFail.posts == 0 && !api25CopyFail.running &&
+            api25CopyFail.presentationError?.contains("copy") == true && api25CopyFailDone == 1)
+
+        // API 25 synchronous Callback2: terminal surface lock/post error fails immediately without retry.
+        val api25SurfErr = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            copyResult = BurinCpuPresentResult.SURFACE_ERROR
+        }
+        var api25SurfErrAttempts = 0
+        var api25SurfErrDone = 0
+        api25SurfErr.onPresentAttempt = { api25SurfErrAttempts++ }
+        api25SurfErr.redrawCompletions.request(Runnable { api25SurfErrDone++ })
+        val surfErrStart = System.nanoTime()
+        api25SurfErr.surfaceRedrawNeeded(api25SurfErr.holder)
+        check(System.nanoTime() - surfErrStart < TimeUnit.MILLISECONDS.toNanos(500) &&
+            api25SurfErrAttempts == 1 && api25SurfErr.posts == 0 && !api25SurfErr.running &&
+            api25SurfErr.presentationError != null && api25SurfErrDone == 1)
     } finally {
         Build.VERSION.SDK_INT = 26
     }

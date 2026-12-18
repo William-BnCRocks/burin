@@ -68,9 +68,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
     /**
      * Last non-fatal legacy synchronous redraw unavailability reason. GPU-selected
      * `surfaceRedrawNeeded` on API 26+ records unavailability here and defers to async
-     * presentation, and a recoverable CPU `surfaceRedrawNeeded` post outage past its
-     * 2s deadline records the timeout here while keeping normal frame callbacks alive
-     * without poisoning [presentationError].
+     * presentation, and a direct API 26+ CPU `surfaceRedrawNeeded` diagnostic call
+     * whose recoverable `lockCanvas() == null` outage outlasts its 2s deadline records
+     * the timeout here while keeping normal frame callbacks alive without poisoning
+     * [presentationError]. On API < 26, `surfaceRedrawNeeded` cannot time out and
+     * return early on a valid recoverable null canvas without falsely acknowledging
+     * `SurfaceHolder.Callback2` completion.
      */
     var legacyRedrawError: String? = null
         private set
@@ -161,20 +164,32 @@ class BurinHostView(context: Context) : SurfaceView(context),
     //   admitted in CPU mode for their entire surface lifetime BEFORE EGL
     //   ownership (explicitly rejecting if CPU mode is unavailable) and never
     //   mix CPU and EGL producers on one Surface.
+    // - On API < 26, returning from surfaceRedrawNeeded tells the framework a
+    //   frame has been posted; there is no async completion Runnable or
+    //   deferral contract. While the session and Surface remain valid and
+    //   lockCanvas() transiently returns null, surfaceRedrawNeeded must keep
+    //   retrying synchronously with capped backoff rather than expiring on an
+    //   arbitrary timeout. Terminal failures (native framebuffer copy failure,
+    //   lock/post surface exceptions, native frame step failure, surface
+    //   invalidation, or thread interruption) still abort immediately.
+    // - Blocking limitation of Callback2 (API < 26): Android invokes
+    //   surfaceRedrawNeeded synchronously on the main/UI thread. Retrying a
+    //   recoverable null canvas therefore blocks the UI thread until posting
+    //   succeeds, the native Surface becomes invalid, a terminal error occurs,
+    //   or the thread is interrupted; main-thread lifecycle callbacks
+    //   (surfaceDestroyed, onLifecycle, Choreographer) cannot run while
+    //   blocked, so a permanent platform lockCanvas() == null stall on a
+    //   still-valid Surface can trigger an ANR.
+    // - On API 26+, Android's normal path is surfaceRedrawNeededAsync. Direct
+    //   diagnostic calls to surfaceRedrawNeeded on API 26+ preserve GPU mode
+    //   (recording synchronous unavailability in legacyRedrawError without
+    //   touching EGL or lockCanvas, and deferring to normal async presentation),
+    //   while CPU-selected direct diagnostic calls bound recoverable null-canvas
+    //   waiting at 2s, record legacyRedrawError, preserve pending damage and
+    //   async completions, and resume normal Choreographer callbacks without
+    //   poisoning presentationError.
     // - CPU-selected sessions may post synchronously only after any predecessor
     //   EGL owner has safely retired and CPU framebuffer admission is valid.
-    //   A recoverable CPU lockCanvas/post outage past the 2s deadline bounds
-    //   blocking, records legacyRedrawError, preserves pending damage and async
-    //   completions, and resumes normal Choreographer callbacks without
-    //   poisoning presentationError.
-    // - GPU-selected sessions on API 26+ cannot safely cancel an in-flight
-    //   native eglSwapBuffers before surfaceDestroyed returns, and lockCanvas
-    //   connects a CPU producer until Surface destruction (preventing later
-    //   GLES on the same Surface per AOSP SurfaceHolder/Canvas docs). Preserve
-    //   GPU mode and the async renderer, record synchronous unavailability in
-    //   legacyRedrawError, and request normal async invalidation without
-    //   poisoning presentationError, stopping modern rendering, or canceling
-    //   valid async redraw promises.
     // - Watchdogs bound view-side waiting and failure reporting, not native
     //   driver teardown: a genuinely stuck existing native swap can still
     //   require surfaceDestroyed/destroy lifecycle teardown to wait for EGL
@@ -182,10 +197,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
     override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
         markRedrawPending()
         val handle = nativeHandle
+        val mustCompleteSync = requiresSyncRedrawCpu()
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         fun sessionLive() = running && lifecycleActive && surfaceExists && surfaceAttached &&
             presentationError == null && nativeHandle == handle && holder.surface.isValid
-        fun live() = sessionLive() && !Thread.currentThread().isInterrupted && System.nanoTime() < deadline
+        fun liveWithinDeadline() = sessionLive() && !Thread.currentThread().isInterrupted && System.nanoTime() < deadline
+        fun canContinuePresent() = sessionLive() && !Thread.currentThread().isInterrupted &&
+            (mustCompleteSync || System.nanoTime() < deadline)
         fun abortFatal() {
             if (Thread.currentThread().isInterrupted) {
                 failPresentation("Legacy redraw interrupted")
@@ -193,12 +211,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 running && lifecycleActive && presentationError == null && !holder.surface.isValid
             ) {
                 failPresentation("Presentation surface became invalid")
-            } else if (sessionLive() && System.nanoTime() >= deadline) {
-                failPresentation("Legacy redraw watchdog expired")
             }
         }
-        if (handle == 0L || !live()) {
-            if (Thread.currentThread().isInterrupted) failPresentation("Legacy redraw interrupted")
+        if (Thread.currentThread().isInterrupted) {
+            failPresentation("Legacy redraw interrupted")
+            return
+        }
+        if (handle == 0L || !sessionLive()) {
+            if (handle != 0L) abortFatal()
             return
         }
 
@@ -233,25 +253,64 @@ class BurinHostView(context: Context) : SurfaceView(context),
             redrawPending = nativeTakeDamage(handle, redrawPending)
         }
 
-        while (live() && gpuRenderer?.retireWithin(100) == false) {}
-        if (!live()) { abortFatal(); return }
-        gpuRenderer = null
+        val predecessor = gpuRenderer
+        if (predecessor != null) {
+            var retired = predecessor.retireWithin(0)
+            while (!retired && liveWithinDeadline()) {
+                retired = predecessor.retireWithin(100)
+            }
+            if (!retired) {
+                if (sessionLive() && !Thread.currentThread().isInterrupted && System.nanoTime() >= deadline) {
+                    failPresentation("Legacy redraw watchdog expired")
+                } else {
+                    abortFatal()
+                }
+                return
+            }
+            gpuRenderer = null
+        }
         eglRetireStartedNs = 0L
         clearGpuWaitState()
         val completion = redrawCompletions.snapshot()
-        while (live()) {
-            if (presentCurrentFramebuffer(handle)) {
-                redrawPending = false
-                cpuFallbackPending = false
-                legacyRedrawError = null
-                redrawCompletions.presented(completion)
-                return
-            }
-            try {
-                Thread.sleep(1)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                break
+        var retryDelayMs = 1L
+        while (canContinuePresent()) {
+            when (presentCurrentFramebufferResult(handle)) {
+                BurinCpuPresentResult.POSTED -> {
+                    redrawPending = false
+                    cpuFallbackPending = false
+                    legacyRedrawError = null
+                    redrawCompletions.presented(completion)
+                    return
+                }
+                BurinCpuPresentResult.NATIVE_COPY_FAILED -> {
+                    failPresentation("Native CPU framebuffer copy failed")
+                    return
+                }
+                BurinCpuPresentResult.SURFACE_ERROR -> {
+                    failPresentation(
+                        if (!holder.surface.isValid) "Presentation surface became invalid"
+                        else "Legacy CPU surface presentation failed"
+                    )
+                    return
+                }
+                BurinCpuPresentResult.CANVAS_UNAVAILABLE -> {
+                    if (!canContinuePresent()) break
+                    val sleepMs = if (mustCompleteSync) {
+                        retryDelayMs
+                    } else {
+                        val remainingNs = deadline - System.nanoTime()
+                        if (remainingNs <= 0L) break
+                        val remainingMs = (remainingNs + 999_999L) / 1_000_000L
+                        retryDelayMs.coerceAtMost(remainingMs)
+                    }
+                    try {
+                        Thread.sleep(sleepMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                    retryDelayMs = (retryDelayMs * 2L).coerceAtMost(16L)
+                }
             }
         }
         if (Thread.currentThread().isInterrupted || !sessionLive()) {
@@ -844,18 +903,25 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return true
     }
 
-    private fun presentCurrentFramebuffer(handle: Long): Boolean {
+    private fun presentCurrentFramebufferResult(handle: Long): BurinCpuPresentResult {
         // Query the actual backing size on growth, including density-only changes.
         // Native validates its 64 MiB budget before reporting these dimensions.
         var copied = nativeCopyFramebufferArgb(handle, presentPixels, presentDims)
         if (copied == -2) {
-            presentPixels = IntArray(presentDims[0] * presentDims[1])
+            val neededW = presentDims[0]
+            val neededH = presentDims[1]
+            if (neededW <= 0 || neededH <= 0) return BurinCpuPresentResult.NATIVE_COPY_FAILED
+            val neededPixels = neededW.toLong() * neededH.toLong()
+            if (neededPixels <= 0L || neededPixels > Int.MAX_VALUE) {
+                return BurinCpuPresentResult.NATIVE_COPY_FAILED
+            }
+            presentPixels = IntArray(neededPixels.toInt())
             copied = nativeCopyFramebufferArgb(handle, presentPixels, presentDims)
         }
-        if (copied <= 0) return false
+        if (copied <= 0) return BurinCpuPresentResult.NATIVE_COPY_FAILED
         val fw = presentDims[0]
         val fh = presentDims[1]
-        if (fw <= 0 || fh <= 0) return false
+        if (fw <= 0 || fh <= 0) return BurinCpuPresentResult.NATIVE_COPY_FAILED
 
         var bmp = presentBitmap
         if (bmp == null || bmp.width != fw || bmp.height != fh) {
@@ -865,8 +931,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
             pixelPaint.shader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         }
         bmp.setPixels(presentPixels, 0, fw, 0, 0, fw, fh)
-        val canvas = try { holder.lockCanvas() } catch (_: IllegalArgumentException) { null } ?: return false
-        var posted = false
+        val canvas = try {
+            holder.lockCanvas()
+        } catch (_: IllegalArgumentException) {
+            return BurinCpuPresentResult.SURFACE_ERROR
+        } catch (_: IllegalStateException) {
+            return BurinCpuPresentResult.SURFACE_ERROR
+        } ?: return BurinCpuPresentResult.CANVAS_UNAVAILABLE
+        var result = BurinCpuPresentResult.SURFACE_ERROR
         try {
             // The logical viewport is integer dp. At fractional density the
             // surface can have an extra edge pixel. Extend the last texel
@@ -877,15 +949,21 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 // A replay can resize the framebuffer independently of the surface.
                 canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
             }
-            posted = true
+            result = BurinCpuPresentResult.POSTED
         } finally {
             try {
                 holder.unlockCanvasAndPost(canvas)
             } catch (_: IllegalArgumentException) {
-                posted = false
+                result = BurinCpuPresentResult.SURFACE_ERROR
+            } catch (_: IllegalStateException) {
+                result = BurinCpuPresentResult.SURFACE_ERROR
             }
         }
-        return posted
+        return result
+    }
+
+    private fun presentCurrentFramebuffer(handle: Long): Boolean {
+        return presentCurrentFramebufferResult(handle) == BurinCpuPresentResult.POSTED
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -1899,6 +1977,13 @@ private class BurinGles3Renderer {
             }
         }
     }
+}
+
+internal enum class BurinCpuPresentResult {
+    POSTED,
+    CANVAS_UNAVAILABLE,
+    NATIVE_COPY_FAILED,
+    SURFACE_ERROR
 }
 
 /** View-thread completion tickets. Surface cancellation invalidates in-flight swaps. */

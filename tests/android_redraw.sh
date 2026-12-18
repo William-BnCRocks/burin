@@ -6,6 +6,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 {
     sed '/    \/\/ INSERT_POST/,$d' tests/android_redraw.kt
+    sed -n '/^    private fun presentCurrentFramebufferResult(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     sed -n '/^    private fun presentCurrentFramebuffer(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     echo '}'
@@ -85,6 +87,7 @@ trap 'rm -rf "$tmp"' EXIT
     echo '}'
     sed -n '/^private class BurinGpuPresenter(/,/^}$/p' hosts/android/BurinHostView.kt |
         sed 's/android.util.Log.w("Burin", "EGL presentation failed", e)/println(e.message)/'
+    sed -n '/^internal enum class BurinCpuPresentResult {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^internal class BurinRedrawCompletions {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^internal fun burinClampFrame(/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^fun main()/,$p' tests/android_redraw.kt

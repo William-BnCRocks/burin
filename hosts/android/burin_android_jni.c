@@ -559,6 +559,7 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
                 burin_android_raster(s, NULL, 0U);
             }
         }
+        const int had_cpu_fb = cpu_fb != NULL;
         const uint64_t callback_buffer_generation = s->rgba_generation;
         s->cb.on_frame(
             s->cfg.user_data,
@@ -575,8 +576,7 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
             burin_android_raster(s, instances, instance_count);
         } else if (!s->gpu_instanced && s->rgba) {
             uint32_t current_pw = 0, current_ph = 0;
-            const int same_geometry = cpu_fb != NULL &&
-                cpu_fb == s->rgba &&
+            const int same_geometry = had_cpu_fb &&
                 callback_buffer_generation == s->rgba_generation &&
                 s->rt.width == callback_w &&
                 s->rt.height == callback_h &&
