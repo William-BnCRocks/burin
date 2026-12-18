@@ -58,6 +58,7 @@ case "$*" in
         [ -n "$FAKE_LIST_FAIL_AFTER_INSTALL" ] && touch "$FAKE_DIR/list_fail"; exit 0 ;;
     *" uninstall "*) [ -n "$FAKE_SLOW_UNINSTALL" ] && pause_operation uninstalling
         [ -n "$FAKE_UNINSTALL_FAIL" ] && exit 1; rm -f "$FAKE_DIR/present"; exit 0 ;;
+    *" shell am force-stop "*) [ -f "$FAKE_DIR/stop_fail" ] && { echo denied >&2; exit 7; } ;;
     *" shell am start "*) [ -n "$FAKE_HANG_ON_START" ] && { touch "$FAKE_DIR/started"; exec sleep 30; } ;;
 esac
 if [ -f "$FAKE_DIR/frame" ]; then
@@ -81,6 +82,7 @@ exit 1
 # Prints a badging line naming $FAKE_AAPT_PACKAGE (default the fixture), or $FAKE_AAPT_OUTPUT verbatim.
 FAKE_AAPT = """#!/bin/sh
 echo "aapt $*" >> "$FAKE_DIR/aapt_log"
+[ "$1" = link ] && exit 0
 [ "$1 $2" = "dump badging" ] || exit 2
 [ -n "$FAKE_AAPT_FAIL" ] && exit 1
 if [ -n "$FAKE_AAPT_OUTPUT" ]; then printf '%%s\\n' "$FAKE_AAPT_OUTPUT"; exit 0; fi
@@ -345,6 +347,16 @@ class Deadlines(unittest.TestCase):
         self.assertEqual(self.now, 1)
         self.assertEqual(self.dev.shell.call_count, 2)
 
+    def test_broadcast_at_deadline_leaves_no_time_for_ack(self):
+        def shell(*args, timeout):
+            self.advance(timeout)
+            return "Broadcast completed"
+        self.dev.shell.side_effect = shell
+        check.broadcast(self.dev, PKG, "n", "resize", 6, 1)
+        with self.assertRaisesRegex(check.Failure, "logcat.*deadline"):
+            check.wait_ack(self.dev, PKG, "n", "gpu", 6, 1)
+        self.dev.shell.assert_called_once()
+
     def test_broadcast_completion(self):
         def shell(*args, timeout):
             self.assertEqual(timeout, 0.25)
@@ -355,12 +367,14 @@ class Deadlines(unittest.TestCase):
         with self.assertRaisesRegex(check.Failure, "deadline"):
             check.broadcast(self.dev, PKG, "n", "resize", 6, 1)
 
-    def run_control(self, replies):
+    def run_control(self, replies, stop_error=None):
         args = mock.Mock(control_no_atlas=True, package=PKG, lab_arm64=True, stage_timeout=1)
         replies = iter(replies)
 
         def shell(command, *args, timeout=None, **kwargs):
             if args[0] == "force-stop":
+                if stop_error:
+                    raise check.Failure(stop_error)
                 return ""
             name, budget, elapsed, reply = next(replies)
             self.assertEqual((command, timeout), (name, budget))
@@ -384,7 +398,19 @@ class Deadlines(unittest.TestCase):
         self.assertEqual(record["stages"][0]["late_ack"], self.ack)
         self.assertEqual(record["finish"], cleanup)
         self.dev.run.assert_not_called()
-        self.dev.shell.assert_called_with("am", "force-stop", PKG, check=False)
+        self.dev.shell.assert_called_with("am", "force-stop", PKG)
+
+    def test_stop_timeout_keeps_late_ack_and_primary_failure(self):
+        record = self.run_control([
+            ("am", 1, 0.25, "Status: ok"),
+            ("logcat", 0.75, 1, "ACK " + json.dumps(self.ack)),
+            ("am", 10, 0, "Broadcast completed"),
+            ("logcat", 10, 0, "ACK " + json.dumps(dict(self.ack, seq=101))),
+        ], "adb shell am force-stop timed out")
+        self.assertEqual(record["result"], "fail")
+        self.assertIn("late acknowledgement", record["error"])
+        self.assertEqual(record["stages"][0]["late_ack"], self.ack)
+        self.assertIn("force-stop timed out", record["force_stop_error"])
 
     def test_launch_and_finish_share_each_stage_budget(self):
         finish = dict(self.ack, seq=1, result=dict(created=0, destroyed=0, liveAtCleanup=0))
@@ -484,14 +510,14 @@ class FakeAdb(unittest.TestCase):
     def touched(self, *words):
         return [c for c in self.calls() if any(w in c.split() for w in words)]
 
-    def argv(self, serial, *args, lab=True, aapt=True):
+    def argv(self, serial, *args, lab=True, aapt=True, stage_timeout=1):
         return ["--adb", str(self.adb), "--serial", serial, "--out", str(self.dir / "out"), "--apk", str(self.apk),
-                "--modes", "gpu", "--stage-timeout", "1", *(["--lab-arm64"] if lab else []),
+                "--modes", "gpu", "--stage-timeout", str(stage_timeout), *(["--lab-arm64"] if lab else []),
                 *(["--aapt", str(self.aapt)] if aapt else []), *args]
 
-    def main(self, serial, *args, lab=True, aapt=True):
+    def main(self, serial, *args, lab=True, aapt=True, stage_timeout=1):
         out = self.dir / "out"
-        argv = ["check.py", *self.argv(serial, *args, lab=lab, aapt=aapt)]
+        argv = ["check.py", *self.argv(serial, *args, lab=lab, aapt=aapt, stage_timeout=stage_timeout)]
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             status = check.main()
@@ -536,6 +562,26 @@ class FakeAdb(unittest.TestCase):
         self.assertFalse(self.touched("uninstall"))
         self.assertNotIn("installed_by_run", record)
 
+    def test_install_timeout_leaves_unknown_package_alone(self):
+        run = subprocess.run
+
+        def timeout_install(cmd, **kwargs):
+            if cmd[3:4] == ["install"]:
+                (self.dir / "present").touch()
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return run(cmd, **kwargs)
+
+        with mock.patch.object(subprocess, "run", timeout_install):
+            status, _, text = self.main("LAB123", "--package", PKG, "--install")
+        evidence = json.loads(text)
+        self.assertEqual(status, 1)
+        self.assertIn("timed out", evidence["error"])
+        self.assertEqual(evidence["install_result"], "unknown")
+        self.assertNotIn("installed_by_run", evidence)
+        self.assertNotIn("uninstalled", evidence)
+        self.assertTrue((self.dir / "present").exists())
+        self.assertFalse(self.touched("uninstall", "start", "force-stop"))
+
     def test_faulting_presence_check_still_uninstalls(self):
         os.environ["FAKE_LIST_FAIL_AFTER_INSTALL"] = "1"
         record = {}
@@ -556,6 +602,31 @@ class FakeAdb(unittest.TestCase):
             (self.dir / name).write_text("ACK " + json.dumps(dict(ack, stage=name)) + "\n")
         (self.dir / "frame").write_bytes(frame)
 
+    def test_force_stop_failure_after_passing_and_failing_stage(self):
+        self.passing_control()
+        (self.dir / "stop_fail").touch()
+        for ok in (True, False):
+            with self.subTest(ok=ok):
+                if not ok:
+                    initial = self.dir / "initial"
+                    ack = json.loads(initial.read_text()[4:])
+                    ack.update(ok=False, error="stage failed")
+                    finish = self.dir / "finish"
+                    finish.write_text("ACK " + json.dumps(dict(ack, seq=101)))
+                    initial.write_text("ACK " + json.dumps(ack))
+                status, _, text = self.main("LAB123", "--package", PKG, "--install", "--control-no-atlas")
+                evidence = json.loads(text)
+                mode = evidence["modes"]["gpu"]
+                self.assertEqual((status, mode["result"]), (1, "fail"))
+                self.assertIn(f"force-stop {PKG} exited 7: denied", mode["force_stop_error"])
+                self.assertEqual(mode["stages_executed"], int(ok))
+                if ok:
+                    self.assertTrue(mode["stages"][0]["pixels"]["pass"])
+                    self.assertTrue(mode["finish"]["ok"])
+                else:
+                    self.assertIn("stage failed", mode["error"])
+                self.assertTrue(evidence["uninstalled"])
+
     def test_failed_cleanup_fails_emulator_run(self):
         self.props(EMULATOR)
         self.passing_control()
@@ -563,7 +634,7 @@ class FakeAdb(unittest.TestCase):
             with self.subTest(fail=fail), mock.patch.dict(os.environ, FAKE_UNINSTALL_FAIL="1" if fail else ""):
                 (self.dir / "log").unlink(missing_ok=True)
                 status, _, text = self.main("emulator-5554", "--package", PKG, "--install",
-                                            "--control-no-atlas", lab=False)
+                                            "--control-no-atlas", lab=False, stage_timeout=10)
                 evidence = json.loads(text)
                 mode = evidence["modes"]["gpu"]
                 self.assertEqual(mode["result"], "pass")
@@ -649,16 +720,48 @@ class FakeAdb(unittest.TestCase):
                     self.assertIn(error, json.loads(text)["error"])
         self.assertEqual(self.calls(), [])
 
-    def terminate_during(self, marker, signum=signal.SIGTERM, *, group=False):
+    def wrapper_command(self):
+        # Stub every build tool. Exercise the actual shell, checker and ELF gate.
+        sdk = self.dir
+        jar = sdk / "platforms/android-35/android.jar"
+        jar.parent.mkdir(parents=True)
+        jar.touch()
+        (sdk / "lib.so").write_bytes(elf(62, [16384]))
+        for name in ("zig", "d8", "apksigner", "zipalign", "kotlinc", "bin/java", "bin/keytool",
+                     "toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android30-clang"):
+            tool = sdk / name
+            tool.parent.mkdir(parents=True, exist_ok=True)
+            tool.write_text("""#!/bin/sh
+case "$1" in version) echo 0.17.1 ;; esac
+while [ "$#" -gt 1 ]; do
+    case "$1" in
+        --prefix) mkdir -p "$2/lib"; touch "$2/lib/libburin.a" ;;
+        --output) touch "$2/classes.dex" ;;
+        --out) touch "$2" ;;
+        -o) cp "$FAKE_DIR/lib.so" "$2" ;;
+    esac
+    shift
+done
+""")
+            tool.chmod(0o755)
+        os.environ.update(KOTLIN_COMPILE=str(sdk / "kotlinc"), KOTLIN_STDLIB=str(jar))
+        return ["sh", str(HERE / "run.sh"), "--sdk", str(sdk), "--ndk", str(sdk),
+                "--build-tools", str(sdk), "--java-home", str(sdk), "--zig", str(sdk / "zig"),
+                "--python", sys.executable, "--adb", str(self.adb), "--serial", "emulator-5554",
+                "--out", str(sdk / "out"), "--modes", "gpu", "--control-no-atlas", "--stage-timeout", "5"]
+
+    def terminate_during(self, marker, signum=signal.SIGTERM, *, group=False, wrapper=False):
         """Signal only the new checker process or its private foreground group."""
         (self.dir / "resume").unlink(missing_ok=True)
         extras = ["--control-no-atlas"] if (self.dir / "frame").exists() else []
         self.props(EMULATOR)
         (self.dir / "log").unlink(missing_ok=True)
-        proc = subprocess.Popen([sys.executable, "-I", "-B", str(HERE / "check.py"),
-                                 *self.argv("emulator-5554", "--package", PKG, "--install", *extras, lab=False)],
+        cmd = self.wrapper_command() if wrapper else [
+            sys.executable, "-I", "-B", str(HERE / "check.py"),
+            *self.argv("emulator-5554", "--package", PKG, "--install", *extras, lab=False)]
+        proc = subprocess.Popen(cmd,
                                 start_new_session=True,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 20
             while not (self.dir / marker).exists():
@@ -673,7 +776,9 @@ class FakeAdb(unittest.TestCase):
             else:
                 proc.send_signal(signum)
             (self.dir / "resume").touch()
-            proc.communicate(timeout=30)
+            # Inherited pipes can stay open after an early wrapper exit.
+            proc.wait(timeout=30)
+            self.assertTrue((self.dir / "out/evidence.json").is_file())
         finally:
             (self.dir / "resume").touch()
             if proc.poll() is None:
@@ -681,6 +786,37 @@ class FakeAdb(unittest.TestCase):
                 proc.wait(timeout=10)
         (self.dir / marker).unlink()
         return proc.returncode, json.loads((self.dir / "out" / "evidence.json").read_text())
+
+    def check_wrapper_interrupt(self, marker, sig):
+        self.passing_control()
+        status, evidence = self.terminate_during(marker, sig, group=sig == signal.SIGINT, wrapper=True)
+        self.assertEqual(status, 128 + sig)
+        self.assertEqual(evidence["error"], f"interrupted by {sig.name}")
+        self.assertTrue(evidence["installed_by_run"] and evidence["uninstalled"])
+        self.assertEqual(len(self.touched("uninstall")), 1)
+        self.assertFalse((self.dir / "out/tmp").exists())
+
+    def test_wrapper_returns_checker_failure_and_keeps_requested_scratch(self):
+        self.props(EMULATOR)
+        self.passing_control()
+        (self.dir / "stop_fail").touch()
+        result = subprocess.run([*self.wrapper_command(), "--keep-build"], capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        out = self.dir / "out"
+        evidence = json.loads((out / "evidence.json").read_text())
+        self.assertIn("denied", evidence["modes"]["gpu"]["force_stop_error"])
+        self.assertTrue(evidence["uninstalled"])
+        self.assertTrue((out / "tmp/signed.apk").exists())
+
+    def test_wrapper_pid_term(self):
+        os.environ["FAKE_HANG_ON_START"] = "1"
+        self.check_wrapper_interrupt("started", signal.SIGTERM)
+
+    def test_wrapper_group_interrupt_during_install(self):
+        os.environ["FAKE_SLOW_INSTALL"] = "1"
+        self.check_wrapper_interrupt("installing", signal.SIGINT)
+        self.assertFalse(self.touched("start"))
 
     def test_signal_during_active_run_unwinds_through_cleanup(self):
         os.environ["FAKE_HANG_ON_START"] = "1"

@@ -30,11 +30,20 @@ appeared after the absence check. Only an install that this run completed is
 uninstalled. Cleanup also covers a failed post-install presence check.
 `evidence.json` records `installed_by_run`, `uninstalled` and any
 `uninstall_error`, and a failed uninstall fails the run.
+If install times out, `install_result` is `unknown` and `install_error`
+records the timeout. Inspect the package manually. Its presence alone cannot
+establish ownership, so the checker leaves it untouched.
+A failed or timed-out final force-stop fails the mode and records
+`force_stop_error` alongside stage evidence and any primary error.
+The checker still removes a confirmed install.
+
 Before installing, the checker reads the signed APK with `aapt dump badging`.
 The build passes the same `aapt2` or `aapt` executable it used to package
 the fixture. The check requires exactly one manifest package matching
 `--package`. Missing tools, malformed output and mismatches fail the run.
 
+During the device run, `run.sh` forwards SIGTERM sent only to its PID and
+waits for the checker to exit before removing scratch and returning its status.
 On SIGTERM or Ctrl-C the checker finishes any active installation or
 uninstallation, cleans up its fixture and records the interruption in
 `evidence.json`. It returns 143 for SIGTERM or 130 for SIGINT. Forced
@@ -107,7 +116,8 @@ the run, lab evidence without serial, logcat or screenshots for a digits-only
 serial, the 16 KiB ELF check, and refusal of a wrong, unreadable or
 ambiguous APK manifest package (fake aapt) before any adb call. They also
 send SIGTERM and SIGINT to a separate `check.py` process during a hanging fake
-`am start`, and SIGTERM during a slow fake install. Each case must exit
+`am start`, and SIGTERM during a slow fake install. The wrapper tests also cover PID-only SIGTERM and
+group SIGINT during installation with stub build tools. Each case must exit
 unsuccessfully and uninstall exactly once.
 The script fails up front if the tree lacks `BurinHostView.setImageAtlas` or
 `burin_android_session_set_image_atlas`.
@@ -191,7 +201,9 @@ and inside their regions, including in the no-atlas control.
 
 Each stage shares one monotonic deadline across launch or broadcast, ACK
 polling and pixel checks. A result completed exactly at the deadline counts.
-No new call starts with zero time left. Late matches fail and retain the
+Starting another operation, including polling for an ACK after broadcast,
+requires positive time remaining.
+Late matches fail and retain the
 late ACK or last evaluated frame in the evidence, subject to the lab privacy
 rules. Cleanup has a separate budget. Failing regions are labelled `blank`,
 `poison`, `stale:<palette>`, `nonuniform` or `mismatch`. A failed

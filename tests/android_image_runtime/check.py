@@ -63,6 +63,10 @@ class Failure(Exception):
     pass
 
 
+class AdbTimeout(Failure):
+    """The client timed out without confirming the device-side result."""
+
+
 class LateAck(Failure):
     """A matched ACK retained for diagnostics only."""
 
@@ -204,7 +208,12 @@ def fresh_install(dev, package, apk, record):
     installed = False
     try:
         with shielded():
-            dev.run("install", *INSTALL_FLAGS, apk, timeout=300)
+            try:
+                dev.run("install", *INSTALL_FLAGS, apk, timeout=300)
+            except AdbTimeout as e:
+                record["install_result"] = "unknown"
+                record["install_error"] = f"{e} (outcome unknown, inspect {package} manually)"
+                raise Failure(record["install_error"]) from None
             installed = True
             record["installed_by_run"], record["uninstalled"] = True, False
         if not package_present(dev, package):
@@ -246,7 +255,7 @@ class Device:
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
                                start_new_session=isolated)
         except subprocess.TimeoutExpired:
-            raise Failure(f"adb {' '.join(args)} timed out after {timeout}s") from None
+            raise AdbTimeout(f"adb {' '.join(args)} timed out after {timeout}s") from None
         if check and p.returncode != 0:
             raise Failure(f"adb {' '.join(args)} exited {p.returncode}: "
                           f"{p.stderr.decode(errors='replace').strip()}")
@@ -569,7 +578,8 @@ def broadcast(dev, package, nonce, stage, seq, deadline):
     out = dev.shell("am", "broadcast", "-a", ACTION, "-p", package, "--es", "nonce", nonce,
                     "--es", "stage", stage, "--ei", "seq", str(seq),
                     timeout=remaining(deadline, stage))
-    remaining(deadline, stage)
+    if time.monotonic() > deadline:
+        raise Failure(f"{stage}: broadcast completed after stage deadline")
     if "Broadcast completed" not in out:
         raise Failure(f"{stage}: broadcast not delivered: {out.strip()}")
 
@@ -661,7 +671,11 @@ def run_mode(dev, args, mode, nonce, out):
                 log.write_bytes(dev.run("logcat", "-d", "-v", "threadtime", *selector, check=False))
             except Failure as e:
                 record["log_error"] = e.args[0]
-        dev.shell("am", "force-stop", args.package, check=False)
+        try:
+            dev.shell("am", "force-stop", args.package)
+        except Failure as e:
+            record["force_stop_error"] = e.args[0]
+            record["result"] = "fail"
     return record
 
 
@@ -777,6 +791,8 @@ def main():
     for mode, record in evidence["modes"].items():
         print(redact(f"{mode}: {record['result']} ({record['stages_executed']}/{record['stages_planned']} "
                      f"stages)" + (f" - {record['error']}" if "error" in record else "")))
+        if "force_stop_error" in record:
+            print(redact(f"{mode}: {record['force_stop_error']}"), file=sys.stderr)
     if "error" in evidence:
         print(redact(f"error: {evidence['error']}"), file=sys.stderr)
     kind = " (no-atlas GPU control, not the atlas test)" if args.control_no_atlas else ""

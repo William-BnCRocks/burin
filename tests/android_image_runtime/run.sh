@@ -211,4 +211,21 @@ set -- --adb "$adb" --serial "$serial" --out "$out" --package "$pkg" --apk "$tmp
     --modes "$modes" --stage-timeout "$stage_timeout" $lab_flag
 if [ "$skip_surface" = 1 ]; then set -- "$@" --skip-surface; fi
 if [ "$control" = 1 ]; then set -- "$@" --control-no-atlas; fi
-"$python" -I "$here/check.py" "$@"
+# A foreground command delays shell traps. Forward cancellation from an
+# interruptible wait, then reap the checker before EXIT removes its scratch.
+checker=
+pending=
+cancel_checker() {
+    pending=$1
+    [ -n "$checker" ] || return 0
+    trap '' INT TERM
+    kill -s "$pending" "$checker" 2>/dev/null || :
+    wait "$checker" || exit "$?"
+    exit 0
+}
+trap 'cancel_checker TERM' TERM
+trap 'cancel_checker INT' INT
+"$python" -I "$here/check.py" "$@" &
+checker=$!
+if [ -n "$pending" ]; then cancel_checker "$pending"; fi
+wait "$checker"
