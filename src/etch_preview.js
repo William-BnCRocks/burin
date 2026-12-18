@@ -8,7 +8,7 @@
     const patience = 5000;
     let views = [], verification = 0, pending = "";
     const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/tester.wasm"),
-        {host: {mount, field, present, summary, request}});
+        {host: {mount, field, highlight, present, summary, request}});
     const etch = instance.exports;
     const text = (ptr, len) => decoder.decode(new Uint8Array(etch.memory.buffer, ptr, len));
     function send(first, second = "") {
@@ -99,6 +99,11 @@
             else dot.removeAttribute("aria-current");
         }
     }
+    function highlight(id, control) {
+        const root = views[id-1].root;
+        root.querySelector("[data-etch-focus]")?.removeAttribute("data-etch-focus");
+        if (control) root.querySelector('[data-burin-id="' + (control >>> 0) + '"]')?.setAttribute("data-etch-focus", "");
+    }
     function field(id, key, klen, ptr, len, checked) {
         const doc = views[id-1].frame.contentDocument;
         const control = doc.querySelector('[data-etch-key="' + CSS.escape(text(key,klen)) + '"]');
@@ -121,15 +126,25 @@
             sheet.addEventListener("load", () => resolve(true), {once: true});
             sheet.addEventListener("error", () => resolve(false), {once: true});
         }))).then(results => results.every(Boolean));
+        // A retired document can blur synchronously while its replacement mounts.
+        views[id-1].root = root;
         doc.replaceChild(root, doc.documentElement);
         root.querySelectorAll("form input,form select,form textarea").forEach((node, i) => {
             node.dataset.etchKey = node.dataset.burinId || "slot-" + i;
         });
         root.querySelectorAll("details").forEach((node, i) => { node.dataset.etchKey = "details-" + i; });
+        const current = node => views[id-1]?.root === root && root.contains(node);
+        const focus = event => {
+            const node = event.target;
+            if (!current(node) || !node.dataset.etchKey || !node.dataset.burinId) return;
+            requirePeer(etch.focus(id, revision, Number(node.dataset.burinId), event.type === "focusin"));
+        };
+        root.addEventListener("focusin", focus);
+        root.addEventListener("focusout", focus);
         const edit = node => {
             const key = node.dataset.etchKey;
             // A queued event can outlive its document or its pane.
-            if (!key || views[id-1]?.frame.contentDocument?.documentElement !== root || !root.contains(node)) return;
+            if (!key || !current(node)) return;
             const details = node.localName === "details";
             requirePeer(etch.input(id, revision, ...send(key, details ? "" : node.value), details ? node.open : node.checked));
         };
@@ -163,6 +178,7 @@
     }
     function configure() {
         requirePeer(etch.connect());
+        views = [];
         stage.replaceChildren();
         let left = 0;
         views = $("#sizes").value.split(", ").map((size, i) => {
@@ -182,6 +198,10 @@
             doc.open();
             doc.write("<!doctype html><html></html>");
             doc.close();
+            // Reuse the app's focus tokens without affecting focus, selection or scroll.
+            const ring = new frame.contentWindow.CSSStyleSheet();
+            ring.replaceSync(".burin [data-etch-focus]{outline:var(--burin-focus-ring,3px solid CanvasText);outline-offset:var(--burin-focus-offset,3px)}");
+            doc.adoptedStyleSheets = [ring];
             requirePeer(etch.attach(i+1, left, width, height));
             left += width;
             return {id:i+1, section, heading, frame, width, height};

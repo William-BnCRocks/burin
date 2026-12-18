@@ -76,8 +76,11 @@ the generated Wasm, its returned content type and policy, and
   the path (including query) and HTML must fit together. The same combined
   limit applies to a path and form body or a field key and value.
 - The local host loads generated pages and CSS at startup, up to 16 MiB per file.
-- Scrolling, focus and unfinished IME composition stay local to each viewport.
-  Committed text, disclosure state, history and the slideshow clock are shared.
+- Focusing a field highlights the same control in the linked views. Only the
+  originating view has keyboard focus, caret, selection, scroll and unfinished
+  IME composition. A new document or a change of viewport preset clears the
+  highlight. Committed text, disclosure state, history and the slideshow clock
+  are shared.
   Reduced motion stops automatic advances.
 - An app request times out after five seconds. The current document stays
   mounted and can be used while you retry. Check whether a submitted form

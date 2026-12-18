@@ -505,7 +505,7 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
         }
     }
     const palette = app.tokens orelse ui.Tokens{};
-    try out.print(".burin :focus-visible{{outline-color:#{x:0>8};}}\n", .{palette.focusColor()});
+    try out.print(".burin{{--burin-focus-ring:3px solid #{x:0>8};--burin-focus-offset:3px}}\n", .{palette.focusColor()});
     inline for (.{
         .{ ui.Role.app, ".burin" },                           .{ ui.Role.nav, ".burin nav" },
         .{ ui.Role.page, ".burin main" },                     .{ ui.Role.panel, ".burin aside" },

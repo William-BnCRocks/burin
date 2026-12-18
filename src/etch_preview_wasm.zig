@@ -17,6 +17,7 @@ fn session() *html.Session {
 var scratch: [4 * 1024 * 1024]u8 = undefined;
 extern "host" fn mount(id: u32, revision: u64, ptr: [*]const u8, len: usize) void;
 extern "host" fn field(id: u32, key: [*]const u8, klen: usize, ptr: [*]const u8, len: usize, checked: bool) void;
+extern "host" fn highlight(id: u32, control: u32) void;
 extern "host" fn present(id: u32, index: u32) void;
 extern "host" fn summary(revision: u64, index: u32, count: u32, path: [*]const u8, len: usize) void;
 extern "host" fn request(path: [*]const u8, len: usize, body: [*]const u8, size: usize, post: bool) void;
@@ -27,6 +28,9 @@ const sink = struct {
     }
     pub fn field(id: u32, f: html.Field) void {
         api.field(id, f.key.ptr, f.key.len, f.value.ptr, f.value.len, f.checked);
+    }
+    pub fn highlight(id: u32, control: u32) void {
+        api.highlight(id, control);
     }
     pub fn present(id: u32, index: u32) void {
         api.present(id, index);
@@ -71,6 +75,12 @@ export fn commit(plen: usize, len: usize, count: u32, first: u32, interval: u32,
     if (plen > scratch.len or len > scratch.len - plen) return false;
     session().commit(scratch[0..plen], scratch[plen..][0..len], count, first, interval, now) catch return false;
     return flush();
+}
+export fn focus(id: u32, rev: u64, control: u32, active: bool) bool {
+    const app = session();
+    app.focus(id, rev, control, active) catch return false;
+    app.flush(sink) catch return false;
+    return true;
 }
 export fn input(id: u32, rev: u64, klen: usize, len: usize, checked: bool) bool {
     if (klen > scratch.len or len > scratch.len - klen) return false;
