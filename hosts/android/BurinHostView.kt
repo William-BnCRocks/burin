@@ -414,9 +414,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private val imageAtlasMeta = IntArray(4)
     // Binding requested before the view created its own session; applied once on creation.
     private var pendingImageAtlas: Long = 0L
-    // Non-zero atlas this view bound to the current session. An embedder session outlives the
-    // view's use of it, and surface detach keeps its binding, so it is unbound when relinquished.
+    // Non-zero atlas this view bound to the current session, with the native serial of that bind.
+    // An embedder session outlives the view's use of it, and surface detach keeps its binding, so
+    // it is unbound when relinquished, unless the embedder or another view has rebound it since.
     private var installedImageAtlas: Long = 0L
+    private var installedImageBinding: Long = 0L
     private var surfacePxWidth: Int = 1
     private var surfacePxHeight: Int = 1
     private var surfaceDpr: Float = 1f
@@ -535,11 +537,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 if (ownsNativeSession) {
                     nativeDestroy(prev)
                 } else {
-                    if (installedImageAtlas != 0L) nativeReleaseImageAtlas(prev, installedImageAtlas)
+                    if (installedImageAtlas != 0L) nativeReleaseImageAtlas(prev, installedImageAtlas, installedImageBinding)
                     if (surfaceAttached) nativeSurfaceDetach(prev)
                 }
             }
             installedImageAtlas = 0L
+            installedImageBinding = 0L
             surfaceAttached = false
             // Atlas generation numbers belong to one native session.
             gpuRenderer?.retire()
@@ -571,7 +574,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
             nativeHandle = nativeCreateWithMode(logicalW, logicalH, dpr, preferGpuInstanced && !requiresSyncRedrawCpu())
             ownsNativeSession = true
             if (nativeHandle != 0L && pendingImageAtlas != 0L) {
-                if (nativeSetImageAtlas(nativeHandle, pendingImageAtlas) == 0) installedImageAtlas = pendingImageAtlas
+                val binding = nativeBindImageAtlas(nativeHandle, pendingImageAtlas)
+                if (binding > 0L) {
+                    installedImageAtlas = pendingImageAtlas
+                    installedImageBinding = binding
+                }
                 pendingImageAtlas = 0L
             }
         }
@@ -770,11 +777,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (ownsNativeSession) {
                 nativeDestroy(handle)
             } else {
-                if (installedImageAtlas != 0L) nativeReleaseImageAtlas(handle, installedImageAtlas)
+                if (installedImageAtlas != 0L) nativeReleaseImageAtlas(handle, installedImageAtlas, installedImageBinding)
                 if (wasAttached) nativeSurfaceDetach(handle)
             }
         }
         installedImageAtlas = 0L
+        installedImageBinding = 0L
     }
 
     fun onLifecycle(lifecycleState: Int) {
@@ -997,7 +1005,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * so the atlas may be destroyed once unbound, after [destroy], or after [attachNativeSession]
      * replaces the session; a new session starts unbound. Surface detach keeps the binding, so an
      * embedder session this view relinquishes, even one already detached, first has the atlas bound
-     * through this view unbound; bindings this view did not install are left to the embedder.
+     * through this view unbound. Any later bind, by the embedder or another view sharing the
+     * session, even of the same handle, is left in place, as are bindings this view did not install.
      * Before this view creates its own session the binding is held and applied to that session
      * once; attaching an embedder session drops it.
      * Returns 0, or -1 when no session exists or will be created by this view.
@@ -1010,12 +1019,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
             return 0
         }
         pendingImageAtlas = 0L
-        val rc = nativeSetImageAtlas(handle, imageAtlasHandle)
-        if (rc == 0) {
-            installedImageAtlas = imageAtlasHandle
-            markRedrawPending()
-        }
-        return rc
+        val binding = nativeBindImageAtlas(handle, imageAtlasHandle)
+        if (binding < 0L) return -1
+        installedImageAtlas = imageAtlasHandle
+        installedImageBinding = if (imageAtlasHandle == 0L) 0L else binding
+        markRedrawPending()
+        return 0
     }
 
     private fun fallbackToCpu(
@@ -1692,7 +1701,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
         outMeta: IntArray
     ): Int
     external fun nativeSetImageAtlas(handle: Long, imageAtlas: Long): Int
-    private external fun nativeReleaseImageAtlas(handle: Long, expected: Long)
+    // Binds like nativeSetImageAtlas, returning the serial of this bind (> 0) or -1.
+    private external fun nativeBindImageAtlas(handle: Long, imageAtlas: Long): Long
+    private external fun nativeReleaseImageAtlas(handle: Long, expected: Long, binding: Long)
     external fun nativeCopyImageAtlasIfChanged(
         handle: Long,
         lastBinding: Int,

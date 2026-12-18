@@ -31,6 +31,28 @@ public final class FontSmoke extends Activity {
             throw new AssertionError("Unexpected font for " + label);
     }
 
+    // A view registered while another owns the model applies its fonts when attached, including
+    // a mapping that equals the owner's or its own, and never restyles the owner.
+    private void inactiveView(BurinComponents owner) {
+        owner.registerFont("DejaVu Sans Mono", Typeface.SERIF);
+        BurinComponents other = new BurinComponents(this, (kind, path, body) -> {},
+                Map.of("DejaVu Sans Mono", Typeface.MONOSPACE));
+        other.registerFont("DejaVu Sans Mono", Typeface.SERIF);
+        other.registerFont("dejavu sans mono", Typeface.SERIF);
+        other.registerFont("DejaVu Serif", Typeface.MONOSPACE);
+        expect(owner, "Body", Typeface.SERIF);
+        expect(owner, "Override", Typeface.SERIF);
+        setContentView(other);
+        other.post(() -> {
+            expect(other, "Body", Typeface.SERIF);
+            expect(other, "Override", Typeface.MONOSPACE);
+            owner.registerFont("DejaVu Sans Mono", Typeface.MONOSPACE);
+            expect(other, "Body", Typeface.SERIF);
+            android.util.Log.i("BurinFonts", "PASS");
+            finish();
+        });
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         BurinComponents root = new BurinComponents(this, (kind, path, body) -> {},
@@ -44,8 +66,7 @@ public final class FontSmoke extends Activity {
             root.registerFont("DejaVu Sans Mono", null);
             expect(root, "Body", Typeface.DEFAULT);
             expect(root, "Override", Typeface.SERIF);
-            android.util.Log.i("BurinFonts", "PASS");
-            finish();
+            inactiveView(root);
         });
     }
 }

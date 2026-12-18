@@ -1456,6 +1456,89 @@ static int test_image_atlas_binding(void) {
     return 0;
 }
 
+/* Each view bind returns its own serial; a release unbinds only while handle and serial both match. */
+static int test_view_image_atlas_release(void) {
+    BurinImageAtlasHandle *a = burin_image_atlas_create();
+    BurinImageAtlasHandle *b = burin_image_atlas_create();
+    BURIN_CHECK(a != NULL && b != NULL);
+    BurinMobileConfig cfg = {.width = 16U, .height = 16U, .scale_factor = 1.0f};
+    BurinAndroidSession *s = burin_android_session_create(&cfg, NULL);
+    BURIN_CHECK(s != NULL);
+
+    /* Two views share one session and bind the same handle in turn. The first view's late
+     * release must not clear the second view's bind; the second view's release does. */
+    const int64_t first = burin_android_view_bind_image_atlas(s, a);
+    const int64_t second = burin_android_view_bind_image_atlas(s, a);
+    BURIN_CHECK(first > 0 && second > 0 && first != second && s->image_atlas_binding == (uint32_t)second);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)first);
+    BURIN_CHECK(s->image_atlas == a && s->image_atlas_binding == (uint32_t)second);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)second);
+    BURIN_CHECK(s->image_atlas == NULL);
+    /* A repeated release, or the first view's after the unbind, changes nothing. */
+    const uint32_t unbound = s->image_atlas_binding;
+    burin_android_view_release_image_atlas(s, a, (uint32_t)second);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)first);
+    BURIN_CHECK(s->image_atlas == NULL && s->image_atlas_binding == unbound);
+
+    /* The second view replaces, unbinds and rebinds the handle; only its latest serial releases. */
+    const int64_t replaced = burin_android_view_bind_image_atlas(s, b);
+    const int64_t cleared = burin_android_view_bind_image_atlas(s, NULL);
+    const int64_t rebound = burin_android_view_bind_image_atlas(s, a);
+    BURIN_CHECK(replaced > 0 && cleared > 0 && rebound > 0 && s->image_atlas == a);
+    burin_android_view_release_image_atlas(s, b, (uint32_t)replaced);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)replaced);
+    burin_android_view_release_image_atlas(s, b, (uint32_t)rebound);
+    BURIN_CHECK(s->image_atlas == a && s->image_atlas_binding == (uint32_t)rebound);
+
+    /* The embedder rebinding the same handle, or replacing and returning to it, is not the view's. */
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, a) == 0);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)rebound);
+    BURIN_CHECK(s->image_atlas == a);
+    const int64_t mine = burin_android_view_bind_image_atlas(s, a);
+    BURIN_CHECK(mine > 0);
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, b) == 0 && burin_android_session_set_image_atlas(s, a) == 0);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)mine);
+    BURIN_CHECK(s->image_atlas == a);
+    /* Likewise an embedder unbind followed by a rebind of the same handle. */
+    const int64_t again = burin_android_view_bind_image_atlas(s, a);
+    BURIN_CHECK(again > 0);
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, NULL) == 0 && burin_android_session_set_image_atlas(s, a) == 0);
+    const uint32_t owner_binding = s->image_atlas_binding;
+    burin_android_view_release_image_atlas(s, a, (uint32_t)again);
+    BURIN_CHECK(s->image_atlas == a && s->image_atlas_binding == owner_binding);
+
+    /* Rejected binds and releases leave the session unchanged; serial 0 never matches. */
+    BURIN_CHECK(burin_android_view_bind_image_atlas(NULL, a) == -1);
+    burin_android_view_release_image_atlas(NULL, a, owner_binding);
+    burin_android_view_release_image_atlas(s, NULL, owner_binding);
+    burin_android_view_release_image_atlas(s, a, 0U);
+    BURIN_CHECK(s->image_atlas == a && s->image_atlas_binding == owner_binding);
+
+    /* The serial wraps past UINT32_MAX to 1, never 0, and still identifies the latest bind. */
+    s->image_atlas_binding = UINT32_MAX - 1U;
+    const int64_t top = burin_android_view_bind_image_atlas(s, a);
+    const int64_t wrapped = burin_android_view_bind_image_atlas(s, a);
+    BURIN_CHECK(top == (int64_t)UINT32_MAX && wrapped == 1);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)top);
+    BURIN_CHECK(s->image_atlas == a);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)wrapped);
+    BURIN_CHECK(s->image_atlas == NULL);
+
+    /* A reset advances the serial, so a bind made before it can no longer release. */
+    const int64_t stale = burin_android_view_bind_image_atlas(s, a);
+    BURIN_CHECK(stale > 0);
+    burin_android_session_reset_fields(s);
+    BURIN_CHECK(burin_android_session_init_in_place(s, &cfg, NULL) == 0);
+    BURIN_CHECK(s->image_atlas == NULL && s->image_atlas_binding != (uint32_t)stale);
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, a) == 0);
+    burin_android_view_release_image_atlas(s, a, (uint32_t)stale);
+    BURIN_CHECK(s->image_atlas == a);
+    burin_android_session_destroy(s);
+    burin_image_atlas_destroy(a);
+    burin_image_atlas_destroy(b);
+    return 0;
+}
+
 static int test_image_atlas_damage(void) {
     uint8_t red[4 * 4 * 4], green[4 * 4 * 4];
     android_fill_texels(red, 16U, 255U, 0U, 0U, 255U);
@@ -1539,6 +1622,7 @@ static int test_image_atlas_damage(void) {
 
 int main(void) {
     BURIN_CHECK(test_image_atlas_binding() == 0);
+    BURIN_CHECK(test_view_image_atlas_release() == 0);
     BURIN_CHECK(test_image_atlas_damage() == 0);
     BURIN_CHECK(check_sparse_redraw() == 0);
     BURIN_CHECK(check_physical_framebuffer() == 0);

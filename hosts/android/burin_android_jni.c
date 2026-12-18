@@ -1119,6 +1119,31 @@ int burin_android_session_set_image_atlas(BurinAndroidSession *s, const BurinIma
     return 0;
 }
 
+/* Binds for a host view, returning the serial of this bind (never 0) or -1 with the session
+ * unchanged. Each view keeps the serial with its handle, so on a session shared by several views,
+ * or rebound by its embedder, a release can only undo the bind that returned it. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static int64_t burin_android_view_bind_image_atlas(BurinAndroidSession *s, const BurinImageAtlasHandle *images) {
+    if (burin_android_session_set_image_atlas(s, images) != 0) return -1;
+    return (int64_t)s->image_atlas_binding;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static void burin_android_view_release_image_atlas(
+    BurinAndroidSession         *s,
+    const BurinImageAtlasHandle *expected,
+    uint32_t                     binding
+) {
+    if (!s || !s->initialized || !expected || binding == 0U) return;
+    if (s->image_atlas == expected && s->image_atlas_binding == binding) {
+        (void)burin_android_session_set_image_atlas(s, NULL);
+    }
+}
+
 #define BURIN_ANDROID_IMAGE_ATLAS_BYTES ((size_t)BURIN_IMAGE_ATLAS_W * (size_t)BURIN_IMAGE_ATLAS_H * 4U)
 
 /* Snapshots the bound image atlas into dst when (binding, generation) differs from the caller's last
@@ -2361,21 +2386,34 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeSetImageAtlas(
         s, (const BurinImageAtlasHandle *)(intptr_t)image_atlas);
 }
 
+/* Returns the serial of this bind (1..UINT32_MAX), which the view passes back on release, or -1. */
+JNIEXPORT jlong JNICALL Java_dev_burin_host_BurinHostView_nativeBindImageAtlas(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jlong image_atlas
+) {
+    (void)env;
+    (void)thiz;
+    return (jlong)burin_android_view_bind_image_atlas(
+        burin_android_from_jlong(handle), (const BurinImageAtlasHandle *)(intptr_t)image_atlas);
+}
+
 /* Returns 1 with out_meta = {width, height, generation, binding} (width 0 = unbound), 0 if unchanged,
  * -1 on invalid input, or -BURIN_ANDROID_IMAGE_ATLAS_BYTES when out_direct_buf is NULL or too small. */
-/* A borrowed session may have been rebound by its owner since the view last set its atlas. */
+/* Unbinds only the bind that returned `binding`: the embedder or another view may have rebound since. */
 JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeReleaseImageAtlas(
     JNIEnv *env,
     jobject thiz,
     jlong handle,
-    jlong expected
+    jlong expected,
+    jlong binding
 ) {
     (void)env;
     (void)thiz;
-    BurinAndroidSession *s = burin_android_from_jlong(handle);
-    if (s && s->initialized && s->image_atlas && (intptr_t)s->image_atlas == (intptr_t)expected) {
-        (void)burin_android_session_set_image_atlas(s, NULL);
-    }
+    if (binding <= 0 || binding > (jlong)UINT32_MAX) return;
+    burin_android_view_release_image_atlas(
+        burin_android_from_jlong(handle), (const BurinImageAtlasHandle *)(intptr_t)expected, (uint32_t)binding);
 }
 
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyImageAtlasIfChanged(

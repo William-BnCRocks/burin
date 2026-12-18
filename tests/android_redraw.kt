@@ -13,6 +13,21 @@ private class Surface {
     val imageUploads = AtomicInteger()
     var delayMs = 0L
 }
+// Mirrors burin_android_session_set_image_atlas: every bind, unbind or reset advances a session's
+// serial, wrapping past UINT32_MAX to 1, never 0.
+private class ImageSessions {
+    private val atlas = HashMap<Long, Long>()
+    private val serial = HashMap<Long, Long>()
+    fun bind(handle: Long, images: Long): Long {
+        val next = (serial[handle] ?: 0L).let { if (it == 0xFFFF_FFFFL) 1L else it + 1L }
+        atlas[handle] = images
+        serial[handle] = next
+        return next
+    }
+    fun bound(handle: Long): Pair<Long, Long> = (atlas[handle] ?: 0L) to (serial[handle] ?: 0L)
+    fun seed(handle: Long, binding: Long) { serial[handle] = binding }
+}
+
 // Same shape as the production snapshot the view hands to the presenter.
 private class BurinImageAtlasUpdate(
     val pixels: ByteBuffer?,
@@ -251,17 +266,18 @@ private class ResizeProbe {
     fun resetA11yProjectionState(notify: Boolean) { a11yResets++ }
     var pendingImageAtlas = 0L
     var installedImageAtlas = 0L
+    var installedImageBinding = 0L
     var imageAtlasAccepted = true
     val imageBindings = ArrayList<Pair<Long, Long>>()
-    var boundSessionImage = 0L
-    fun nativeReleaseImageAtlas(handle: Long, expected: Long) {
-        if (boundSessionImage == expected) nativeSetImageAtlas(handle, 0L)
+    // Native image bindings per session handle. Views probing one shared session share one instance.
+    var imageSessions = ImageSessions()
+    fun nativeReleaseImageAtlas(handle: Long, expected: Long, binding: Long) {
+        if (imageSessions.bound(handle) == (expected to binding)) nativeBindImageAtlas(handle, 0L)
     }
-    fun nativeSetImageAtlas(handle: Long, images: Long): Int {
-        if (imageAtlasAccepted) boundSessionImage = images
+    fun nativeBindImageAtlas(handle: Long, images: Long): Long {
         imageBindings.add(handle to images)
         sessionCalls.add("image $handle $images")
-        return if (imageAtlasAccepted) 0 else -1
+        return if (imageAtlasAccepted) imageSessions.bind(handle, images) else -1L
     }
 
     var redrawPending = false
@@ -3283,9 +3299,62 @@ fun main() {
     val replacedBinding = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false }
     replacedBinding.attachNativeSession(5L, takeOwnership = false)
     check(replacedBinding.setImageAtlas(77L) == 0)
-    replacedBinding.boundSessionImage = 81L
+    replacedBinding.imageSessions.bind(5L, 81L)
     replacedBinding.destroy()
-    check(replacedBinding.boundSessionImage == 81L)
+    check(replacedBinding.imageSessions.bound(5L).first == 81L)
+    // The embedder rebinding the view's own handle is not the view's bind either.
+    val ownerRebind = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false }
+    ownerRebind.attachNativeSession(5L, takeOwnership = false)
+    check(ownerRebind.setImageAtlas(77L) == 0)
+    val ownerSerial = ownerRebind.imageSessions.bind(5L, 77L)
+    ownerRebind.destroy()
+    check(ownerRebind.imageSessions.bound(5L) == (77L to ownerSerial))
+    // An unbind and rebind of the same handle, or a replacement and return, by the embedder too.
+    val ownerCycle = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false }
+    ownerCycle.attachNativeSession(5L, takeOwnership = false)
+    check(ownerCycle.setImageAtlas(77L) == 0)
+    ownerCycle.imageSessions.bind(5L, 0L)
+    ownerCycle.imageSessions.bind(5L, 77L)
+    ownerCycle.imageSessions.bind(5L, 81L)
+    val cycleSerial = ownerCycle.imageSessions.bind(5L, 77L)
+    ownerCycle.attachNativeSession(6L, takeOwnership = false)
+    check(ownerCycle.imageSessions.bound(5L) == (77L to cycleSerial))
+
+    // Two borrowed views on one session bind the same handle in turn. Each holds the serial of
+    // its own bind, so the first view's late release never clears the second view's bind.
+    val sharedImages = ImageSessions()
+    val firstView = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false; imageSessions = sharedImages }
+    val secondView = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false; imageSessions = sharedImages }
+    firstView.attachNativeSession(5L, takeOwnership = false)
+    secondView.attachNativeSession(5L, takeOwnership = false)
+    check(firstView.setImageAtlas(77L) == 0 && secondView.setImageAtlas(77L) == 0)
+    check(firstView.installedImageBinding != secondView.installedImageBinding)
+    check(sharedImages.bound(5L) == (77L to secondView.installedImageBinding))
+    firstView.destroy()
+    check(sharedImages.bound(5L) == (77L to secondView.installedImageBinding))
+    check(firstView.sessionCalls.none { it == "image 5 0" })
+    // The second view replaces, unbinds and rebinds; only its latest serial releases.
+    check(secondView.setImageAtlas(78L) == 0 && secondView.setImageAtlas(0L) == 0)
+    check(secondView.installedImageAtlas == 0L && secondView.installedImageBinding == 0L)
+    check(secondView.setImageAtlas(77L) == 0 && sharedImages.bound(5L) == (77L to secondView.installedImageBinding))
+    // A third view's rejected bind leaves both its state and the session unchanged.
+    val thirdView = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false; imageSessions = sharedImages }
+    thirdView.attachNativeSession(5L, takeOwnership = false)
+    val beforeReject = sharedImages.bound(5L)
+    thirdView.imageAtlasAccepted = false
+    check(thirdView.setImageAtlas(77L) == -1 && thirdView.installedImageAtlas == 0L && thirdView.installedImageBinding == 0L)
+    thirdView.destroy()
+    check(sharedImages.bound(5L) == beforeReject)
+    secondView.destroy()
+    check(sharedImages.bound(5L).first == 0L && secondView.sessionCalls.last() == "detach 5")
+    // The serial wraps past UINT32_MAX to 1, never 0, and still identifies the latest bind.
+    val wrapped = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    wrapped.imageSessions.seed(5L, 0xFFFF_FFFEL)
+    wrapped.attachNativeSession(5L, takeOwnership = false)
+    check(wrapped.setImageAtlas(77L) == 0 && wrapped.installedImageBinding == 0xFFFF_FFFFL)
+    check(wrapped.setImageAtlas(77L) == 0 && wrapped.installedImageBinding == 1L)
+    wrapped.destroy()
+    check(wrapped.imageSessions.bound(5L).first == 0L)
 
     val borrowedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
     check(borrowedImage.setImageAtlas(77L) == -1 && borrowedImage.pendingImageAtlas == 0L)

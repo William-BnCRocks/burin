@@ -283,7 +283,7 @@ public final class BurinComponents extends ScrollView {
     private static final class Slot {
         final int role, id;
         final String label, value, fontFamily;
-        final Typeface registeredFont;
+        Typeface registeredFont;
         final int[] style;
         ViewGroup box;
         EditText editor;
@@ -727,10 +727,44 @@ public final class BurinComponents extends ScrollView {
     public void registerFont(String family, Typeface typeface) {
         String key = familyKey(family);
         if (key == null) return;
-        Typeface previous = typeface == null ? fonts.remove(key) : fonts.put(key, typeface);
-        BurinComponents active = activeOwner.get();
-        if (!Objects.equals(previous, typeface) && !rendering && (active == null || active == this)) {
-            rebuild();
+        if (typeface == null) fonts.remove(key);
+        else fonts.put(key, typeface);
+        // Restyle mounted text in place without the shared model, so an inactive view is current
+        // when attached and editors keep their text, selection and rejected state. A render in
+        // progress may already hold stale faces; it restyles once it finishes.
+        if (rendering) fontsPending = true;
+        else restyleFonts();
+    }
+
+    private boolean fontsPending;
+
+    private void restyleFonts() {
+        fontsPending = false;
+        ArrayDeque<View> pending = new ArrayDeque<>();
+        pending.push(this);
+        while (!pending.isEmpty()) {
+            View view = pending.pop();
+            if (view.getTag() instanceof Slot) {
+                Slot slot = (Slot)view.getTag();
+                Typeface registered = registeredFont(slot.fontFamily);
+                if (slot.fontFamily != null && !Objects.equals(slot.registeredFont, registered)) {
+                    slot.registeredFont = registered;
+                    int weight = slot.style[WEIGHT];
+                    if (slot.editor != null) {
+                        applyTypeface(slot.editor, slot.fontFamily, registered, weight);
+                        // A labelled editor is mounted in a group led by its caption.
+                        if (view != slot.editor)
+                            applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
+                                    slot.fontFamily, registered, weight);
+                    } else if (view instanceof TextView) {
+                        applyTypeface((TextView)view, slot.fontFamily, registered, weight);
+                    }
+                }
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup)view;
+                for (int i = 0; i < group.getChildCount(); i++) pending.push(group.getChildAt(i));
+            }
         }
     }
 
@@ -747,6 +781,7 @@ public final class BurinComponents extends ScrollView {
             offsets.clear();
             rendering = false;
         }
+        if (fontsPending) restyleFonts();
         if (ok) {
             // The outer ScrollView survives navigation. Pane offsets are independent.
             if (!java.util.Objects.equals(previousPath, pagePath)) scrollTo(0, 0);
