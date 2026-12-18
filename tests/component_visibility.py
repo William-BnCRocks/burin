@@ -5,6 +5,7 @@ Build first with:
 """
 import os
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -107,6 +108,48 @@ def commands(page):
     page.keyboard.press("Escape")
 
 
+def submissions(page, origin, live):
+    draft = page.locator('[name="draft"]')
+    note = page.locator('[name="note"]')
+    compact = page.locator('[name="compact"]')
+    save = page.get_by_role("button", name="Save")
+    draft_text = "Draft + revisions"
+    note_text = "Inspector & café = ready"
+    resize(page, 900)
+    note.fill(note_text)
+    draft.fill(draft_text)
+
+    for checked in (True, False):
+        resize(page, 600)
+        compact.set_checked(checked)
+        for width in (599, 600, 899, 900):
+            # Keep focus on a field that survives every breakpoint.
+            draft.focus()
+            resize(page, width)
+            expect(draft).to_be_focused()
+            if live and width in (599, 900):
+                save.focus()
+                page.keyboard.press("Control+j")
+                expect(save).to_be_focused()
+            assert compact.is_checked() == checked
+            assert draft.input_value() == draft_text
+            assert note.input_value() == note_text
+
+            expected = [("workspace", "main")]
+            if checked:
+                expected.append(("compact", "yes"))
+            expected.extend([("draft", draft_text), ("note", note_text), ("action", "save")])
+            with page.expect_response(lambda r: r.request.method == "POST") as sent:
+                save.click()
+            response = sent.value
+            request = response.request
+            assert request.url == origin and response.status == 204
+            assert request.resource_type == ("fetch" if live else "document")
+            fields = parse_qsl(request.post_data, keep_blank_values=True, strict_parsing=True)
+            assert fields == expected, (width, checked, fields)
+            expect(page.locator("form")).not_to_have_attribute("aria-busy", "true")
+
+
 def check(browser, live, scale):
     root = Path("zig-out/visibility")
     origin = "http://localhost/"
@@ -114,6 +157,9 @@ def check(browser, live, scale):
     files[origin] = files[origin + "?start"] = root / "index.html"
 
     def serve(route):
+        # No replacement document or redirect. Reuse the edits across submissions.
+        if route.request.method == "POST" and route.request.url == origin:
+            return route.fulfill(status=204)
         path = files.get(route.request.url)
         if not path:
             return route.fulfill(status=404)
@@ -171,6 +217,7 @@ def check(browser, live, scale):
             expect(focused).to_be_focused()
     if live:
         commands(page)
+    submissions(page, origin, live)
     assert not errors, errors
     page.close()
     print("Visibility passed", "Wasm" if live else "HTML", "scale", scale)
