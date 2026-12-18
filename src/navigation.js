@@ -141,7 +141,15 @@
         unwatch();
         pending = new Map();
     }
-    addEventListener("pagehide", () => unfollow());
+    // Manual restoration also stops the browser restoring this entry when a
+    // full navigation returns to it without bfcache, so keep where it was left.
+    addEventListener("pagehide", () => {
+        unfollow();
+        if (history.scrollRestoration !== "manual") return;
+        try {
+            history.replaceState({ ...history.state, burin: snapshot() }, "");
+        } catch { /* A document that is no longer active cannot update its entry. */ }
+    });
     function restore(saved) {
         // History entries from an older bundle only stored the page offset.
         if (Array.isArray(saved)) saved = { viewport: saved };
@@ -271,5 +279,6 @@
             form.removeAttribute("aria-busy");
         }
     });
+    if (history.scrollRestoration === "manual" && history.state?.burin) restore(history.state.burin);
     main.setAttribute("data-burin-ready", "");
 })().catch(() => { /* Static links and forms remain usable without Wasm. */ });

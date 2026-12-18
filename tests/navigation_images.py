@@ -219,6 +219,41 @@ def exercise(browser, origin):
     page.close()
 
 
+def full_navigation(browser, origin):
+    # Without bfcache, Back from a full page loads the document again, yet its
+    # entry still opts out of browser restoration after a Wasm visit.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/assets/*.png", lambda route: route.fulfill(content_type="image/png", body=IMAGE))
+
+    def wait_for(expression):
+        deadline = time.monotonic() + 5
+        while not page.evaluate(expression):
+            assert time.monotonic() < deadline, page.evaluate(f"[scrollY, document.querySelector('{PANE}')?.scrollTop]")
+            page.wait_for_timeout(10)
+
+    page.route("**/external", lambda route: route.fulfill(content_type="text/html", body="<title>External</title>"))
+    page.goto(origin + "/")
+    expect(page.locator("main")).to_have_attribute("data-burin-ready", "")
+    page.get_by_role("link", name="Other", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Other")
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    wait_for("[...document.images].every(img => img.complete && img.naturalHeight)")
+    page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
+    page.goto(origin + "/external")
+    expect(page).to_have_title("External")
+    page.go_back()
+    expect(page).to_have_title("Overview")
+    expect(page.locator("main")).to_have_attribute("data-burin-ready", "")
+    wait_for(f"scrollY === 900 && document.querySelector('{PANE}').scrollTop === 700")
+    print("full navigation without bfcache passed")
+    assert not errors, errors
+    page.close()
+
+
 class Files(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Content-Security-Policy",
@@ -234,9 +269,10 @@ if __name__ == "__main__":
     site = sys.argv[1] if len(sys.argv) > 1 else "zig-out/images"
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Files, directory=site)) as server, sync_playwright() as pw:
         Thread(target=server.serve_forever, daemon=True).start()
-        browser = pw.chromium.launch(executable_path=os.getenv("CHROME"))
+        browser = pw.chromium.launch(executable_path=os.getenv("CHROME"), args=["--disable-back-forward-cache"])
         try:
             exercise(browser, f"http://127.0.0.1:{server.server_port}")
+            full_navigation(browser, f"http://127.0.0.1:{server.server_port}")
         finally:
             browser.close()
             server.shutdown()

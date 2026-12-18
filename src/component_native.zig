@@ -516,7 +516,13 @@ const Frame = struct {
         const inner = w - 2 * pad;
         const img = fig.image;
         var h: f32 = 0;
-        if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
+        // Content reaches into a border wider than the padding. Fill beneath
+        // it and stroke the border once above, so opaque media hides no edge.
+        const overlay = dp(s.border_width) > pad and s.border & 255 != 0;
+        const painted = self.paint and self.visible(y, bounds.height);
+        var fill = s;
+        if (overlay) fill.border_width = 0;
+        if (painted) try self.decorate(.{ x, y, w, bounds.height }, fill, 0);
         if (self.lookup(img)) |entry| {
             const ratio = entry.aspect();
             const width = @min(inner, if (img.width) |width| dp(width) else dp(img.height orelse entry.h) * ratio);
@@ -530,6 +536,7 @@ const Frame = struct {
         } else {
             h = @max(dp(img.height orelse 0), try self.paragraph(img.alt, x + pad, y + pad, inner, s));
         }
+        if (painted and overlay) try self.b.rectId(x, y, w, bounds.height, rgba(0), rgba(s.border), dp(s.border_width), dp(s.radius), 0);
         // Like <figcaption>, the caption follows the decorated media box and
         // shares the ordinary caption's box, decoration and text path.
         bounds.height = @max(dp(s.min_height), 2 * pad + h);
@@ -1387,6 +1394,85 @@ test "styled figure decorates and pads only its media, leaving the caption outsi
     try t.expectEqual(@as(usize, 1), decorations);
     try t.expectEqual(@as(usize, 1), quads);
     try t.expectEqual(@as(usize, 7), glyphs);
+}
+
+test "unpadded opaque media keeps a single translucent border visible on all four edges" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const raster = @import("cpu_raster.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    var blue: [32 * 16 * 4]u8 = undefined;
+    for (0..32 * 16) |i| blue[i * 4 ..][0..4].* = .{ 0, 0, 255, 255 };
+    const assets = [_]ImageAsset{.{ .src = "/assets/blue.png", .entry = (try img_atlas.uploadRgba(32, 16, &blue)).* }};
+    const app: ui.App = .{
+        .name = "Border",
+        .show_name = false,
+        .styles = &.{
+            .{ .role = .app, .style = .{ .padding = 0 } },
+            .{ .role = .caption, .style = .{ .padding = 0, .foreground = 0x224466ff } },
+        },
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .padding = 0, .background = 0x00ff00ff, .border_width = 3, .border = 0xff000080 }, .{ .figure = .{ .image = .{ .src = "/assets/blue.png", .alt = "", .width = 64 }, .caption = "Figure 1" } }),
+        } }},
+    };
+    // The viewport matches the media so the image reaches every border edge.
+    const vp = try viewport.ViewportMetrics.desktop(64, 96, 1);
+    var buf: [256]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    var strokes: usize = 0;
+    var quads: usize = 0;
+    var glyphs: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind == @backingInt(ins.Kind.image)) {
+            try t.expectEqual([4]f32{ 0, 0, 64, 32 }, inst.rect);
+            try t.expectEqual(@as(f32, 0), inst.border_width);
+            quads += 1;
+        } else if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x00ff00ff))) {
+            try t.expectEqual([4]f32{ 0, 0, 64, 32 }, inst.rect);
+            try t.expectEqual(@as(f32, 0), inst.border_width);
+        } else if (inst.kind == @backingInt(ins.Kind.rect) and inst.border_width > 0) {
+            try t.expectEqual([4]f32{ 0, 0, 64, 32 }, inst.rect);
+            try t.expectEqual(rgba(0), inst.fill_rgba);
+            try t.expectEqual(rgba(0xff000080), inst.border_rgba);
+            try t.expectEqual(@as(f32, 3), inst.border_width);
+            try t.expectEqual(@as(usize, 1), quads);
+            strokes += 1;
+        } else if (inst.kind == @backingInt(ins.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &rgba(0x224466ff))) {
+            try t.expectApproxEqAbs(@as(f32, 32), inst.clip_rect[1], 0.01);
+            glyphs += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 1), quads);
+    try t.expectEqual(@as(usize, 1), strokes);
+    try t.expectEqual(@as(usize, 7), glyphs);
+
+    const pixels = try t.allocator.alloc(u8, 64 * 96 * 4);
+    defer t.allocator.free(pixels);
+    var fb = raster.Framebuffer.init(64, 96, pixels);
+    raster.rasterizeWithAtlases(&fb, b.slice(), .{ 1, 1, 1, 1 }, ga, img_atlas, null);
+    const Probe = struct {
+        fn expect(frame_buffer: *const raster.Framebuffer, x: usize, y: usize, want: [3]u8) !void {
+            const px = frame_buffer.pixels[(y * 64 + x) * 4 ..][0..4];
+            for (want, px[0..3]) |w, got| try std.testing.expect(@abs(@as(i16, w) - got) <= 2);
+            try std.testing.expectEqual(@as(u8, 255), px[3]);
+        }
+    };
+    // Half-opaque red stroked once over opaque blue; a second stroke would give 191.
+    const ring = [3]u8{ 128, 0, 127 };
+    try Probe.expect(&fb, 32, 1, ring);
+    try Probe.expect(&fb, 32, 30, ring);
+    try Probe.expect(&fb, 1, 16, ring);
+    try Probe.expect(&fb, 62, 16, ring);
+    // Inside the 3 dp ring the media is untouched by fill or border.
+    for ([_][2]usize{ .{ 32, 3 }, .{ 32, 28 }, .{ 3, 16 }, .{ 60, 16 }, .{ 32, 16 } }) |p| try Probe.expect(&fb, p[0], p[1], .{ 0, 0, 255 });
 }
 
 test "sprites use declared cell aspect for contain, cover and auto-sizing without changing plain images" {
