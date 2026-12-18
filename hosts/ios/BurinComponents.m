@@ -116,7 +116,6 @@ static UILabel *Label(const BurinElement *element) {
         _commands.controls = _scroll;
         __weak BurinComponentView *owner = self;
         _commands.activate = ^(uint32_t identity) { [owner activateControl:identity]; };
-        [layout insertArrangedSubview:_commands.launcher atIndex:0];
         _commands.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:_commands];
         [NSLayoutConstraint activateConstraints:@[
@@ -290,7 +289,8 @@ static UILabel *Label(const BurinElement *element) {
     if (result == 1) {
         _focusTarget = 0;
         [self render];
-    } else if ((result == 2 || result == 3) && self.effect)
+    } else if (result == 4) [_commands openedFrom:identity];
+    else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
     else if (result < 0)
         [self feedback:result == -2 ? @"Complete all required fields." :

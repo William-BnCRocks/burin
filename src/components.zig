@@ -65,6 +65,10 @@ pub const Image = struct {
     }
 };
 pub const Figure = struct { image: Image, caption: Text = "" };
+/// Ordinary push control that opens the command palette. Place and style it
+/// anywhere, any number of times. Requires App.commands and cannot itself be
+/// a command target. Apps without one keep keyboard access to the palette.
+pub const PaletteButton = struct { id: u32, label: Text };
 pub const Node = union(enum) {
     styled: Styled,
     heading: Text,
@@ -92,6 +96,7 @@ pub const Node = union(enum) {
     hidden: Hidden,
     image: Image,
     figure: Figure,
+    palette_button: PaletteButton,
 
     /// Resolve a validated wrapper chain using the outermost layout.
     pub fn viewportContent(self: Node, width: ?f32) ?Node {
@@ -130,8 +135,10 @@ pub const overlays = @import("component_overlays.zig");
 pub const App = struct {
     font_faces: []const FontFace = &.{},
     commands: []const Command = &.{},
+    /// Command dialog title.
     command_label: Text = "Commands",
     palette_key: ?u8 = 'k',
+    /// Host metadata such as the window or document title.
     name: Text,
     tokens: ?Tokens = null,
     styles: []const Rule = &.{},
@@ -140,7 +147,9 @@ pub const App = struct {
     panel_width: ?u16 = null,
     panel_collapse_below: u16 = 0,
     panel_side: enum { start, end } = .end,
-    show_name: bool = true,
+    /// Compatibility shorthand for one plain text control before navigation.
+    /// Apps otherwise place every visible control in their own tree.
+    show_name: bool = false,
     navigation: []const Link = &.{},
     pages: []const Page,
     panel: []const Node = &.{},
@@ -333,13 +342,7 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
     const paper = palette.paper;
     var r: Resolved = .{ .foreground = ink };
     switch (role) {
-        .app => {
-            r.background = paper;
-            r.padding = 16;
-            r.gap = 16;
-            r.font_size = 23;
-            r.weight = 700;
-        },
+        .app => r.background = paper,
         .row, .column, .nav, .page, .form => r.gap = 10,
         .card, .panel => {
             r.background = if (role == .panel) palette.panel else palette.card;
@@ -451,6 +454,7 @@ pub fn nodeRole(node: Node) Role {
         .styled, .hidden => unreachable,
         .badge => .caption,
         .divider, .image, .figure => .text,
+        .palette_button => .submit,
         .list, .fragment => .column,
         .list_row => .row,
         inline else => |_, tag| @field(Role, @tagName(tag)),
@@ -728,6 +732,10 @@ const Check = struct {
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try name(f.value);
             },
+            .palette_button => |b| {
+                if (self.app.commands.len == 0) return error.MissingCommands;
+                try self.add(b.id, b.label);
+            },
             .submit => |b| {
                 if (!in_form) return error.MissingForm;
                 try self.add(b.id, b.label);
@@ -810,7 +818,7 @@ fn find(nodes: []const Node, id: u32, form: ?Form, width: ?f32) ?Control {
             .input => |f| if (f.id == id) return .{ .node = n, .form = form },
             .select => |f| if (f.id == id) return .{ .node = n, .form = form },
             .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
-            .submit => |b| if (b.id == id) return .{ .node = n, .form = form },
+            inline .submit, .palette_button => |b| if (b.id == id) return .{ .node = n, .form = form },
             else => {},
         }
     }
@@ -869,6 +877,11 @@ pub const State = struct {
     pub fn isPassword(self: *const State, app: App, id: u32) bool {
         const hit = self.visible(app, id) orelse return false;
         return hit.node == .input and hit.node.input.kind == .password;
+    }
+    /// Hosts open the palette for these IDs instead of calling activate.
+    pub fn isPaletteButton(self: *const State, app: App, id: u32) bool {
+        const hit = self.visible(app, id) orelse return false;
+        return hit.node == .palette_button;
     }
     pub fn isChoice(self: *const State, app: App, id: u32) bool {
         const hit = self.visible(app, id) orelse return false;
@@ -1770,5 +1783,65 @@ test "viewport ranges never hide validation or passwords inside a submittable fo
     for (cases) |case| {
         const app: App = .{ .name = "Forms", .pages = &.{.{ .path = "/", .title = "Home", .children = case.children }} };
         if (case.err) |err| try t.expectError(err, validate(app)) else try validate(app);
+}
+
+test "apps own every visible control and the app root has no implicit chrome" {
+    const t = std.testing;
+    const app: App = .{ .name = "Bare", .pages = &.{.{ .path = "/", .title = "One", .children = &.{.{ .text = "Hello" }} }} };
+    try validate(app);
+    try t.expect(!app.show_name);
+    const root = resolve(app, .app, .{});
+    try t.expectEqual((Tokens{}).paper, root.background);
+    try t.expectEqual(@as(u16, 0), root.padding);
+    try t.expectEqual(@as(u16, 0), root.gap);
+    const text = resolve(app, .text, .{});
+    try t.expectEqual(text.font_size, root.font_size);
+    try t.expectEqual(text.weight, root.weight);
+    var empty = app;
+    empty.name = " ";
+    try t.expectError(error.EmptyName, validate(empty));
+}
+
+test "palette buttons are ordinary submit-styled controls that open commands" {
+    const t = std.testing;
+    const cmds = [_]Command{.{ .id = 1, .title = "Save", .action = .{ .activate = 3 } }};
+    const page_one = [_]Node{
+        styled(.{ .radius = 2 }, .{ .palette_button = .{ .id = 4, .label = "Commands" } }),
+        .{ .heading = "One" },
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .palette_button = .{ .id = 6, .label = "More" } },
+            .{ .submit = .{ .id = 3, .label = "Save", .name = "", .value = "", .include_value = false } },
+        } } },
+    };
+    const page_two = [_]Node{.{ .palette_button = .{ .id = 5, .label = "Commands" } }};
+    const pages = [_]Page{ .{ .path = "/", .title = "One", .children = &page_one }, .{ .path = "/two.html", .title = "Two", .children = &page_two } };
+    var app: App = .{ .name = "Cmd", .commands = &cmds, .pages = &pages };
+    try validate(app);
+    try t.expectEqual(Role.submit, nodeRole(.{ .palette_button = .{ .id = 4, .label = "Commands" } }));
+    var state: State = .{};
+    try t.expect(state.isPaletteButton(app, 4) and state.isPaletteButton(app, 6));
+    try t.expect(!state.isPaletteButton(app, 5) and !state.isPaletteButton(app, 3) and !state.isPaletteButton(app, 0));
+    // Never a submit or command target, so activation cannot recurse.
+    try t.expectError(error.UnknownControl, state.activate(app, 6));
+    try t.expect(State.activationVisibility(app, 0, 4) == null);
+    try t.expect((try state.activate(app, 3)) == .submit);
+    state.page = 1;
+    try t.expect(state.isPaletteButton(app, 5) and !state.isPaletteButton(app, 4));
+
+    app.commands = &.{};
+    try t.expectError(error.MissingCommands, validate(app));
+    app.commands = &.{.{ .id = 1, .title = "Open", .action = .{ .activate = 4 } }};
+    try t.expectError(error.UnknownControl, validate(app));
+    app.commands = &cmds;
+    const bad = [_][]const Node{
+        &.{.{ .palette_button = .{ .id = 0, .label = "Commands" } }},
+        &.{.{ .palette_button = .{ .id = 4, .label = " " } }},
+        &.{ .{ .palette_button = .{ .id = 4, .label = "A" } }, .{ .palette_button = .{ .id = 4, .label = "B" } } },
+        &.{ .{ .palette_button = .{ .id = 4, .label = "A" } }, .{ .link = .{ .id = 4, .label = "B", .path = "/" } } },
+    };
+    for (bad, [_]anyerror{ error.InvalidId, error.EmptyName, error.InvalidId, error.InvalidId }) |nodes, expected| {
+        const note = [_]Command{.{ .id = 1, .title = "Note", .action = .{ .toast = .{ .title = "Hi" } } }};
+        try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = &.{} }}, .panel = nodes }));
+        try t.expectError(expected, validate(.{ .name = "Cmd", .commands = &note, .pages = &.{.{ .path = "/", .title = "One", .children = nodes }} }));
     }
 }

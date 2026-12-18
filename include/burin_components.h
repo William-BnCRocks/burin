@@ -17,6 +17,7 @@ typedef struct BurinElement {
 // Containers (APP, NAV, PAGE, PANEL, COLUMN, ROW, CARD, FORM) terminated by END.
 // APP text=name, value is empty. Colors are resolved by Zig. PAGE text=title value=path. LINK text=label value=path.
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
+// A command palette button is a SUBMIT with an empty value; activate it normally.
 // Count includes all END records. NULL indicates invalid or oversized tree.
 // Before mounting or resizing, pass the usable width in logical units.
 // Nonzero means the visible tree changed and needs a fresh projection.
@@ -47,6 +48,7 @@ int burin_ui_password(uint32_t id);
 // Nonzero on success. Pass byte count, no NUL required.
 int burin_ui_edit(uint32_t id, const char *utf8, uint32_t length);
 // 0 none, 1 rerender after navigation or choice change, 2 open external path, 3 submit,
+// 4 command palette opened: refresh command UI only, opener is command_get(9, 0),
 // -1 invalid action, -2 required field missing, -3 capacity exceeded.
 int burin_ui_activate(uint32_t id);
 // On 2 or 3 path is valid until next activation. Body is URL encoded for 3.
@@ -54,6 +56,8 @@ const char *burin_ui_path(void);
 const char *burin_ui_body(void);
 void burin_ui_reset(void);
 // Commands share the mounted view lifetime. All calls run on the UI thread.
+// Apps may show no palette button; open(0) or the palette key then anchors the
+// palette to the mounted view or the focused control and returns focus there.
 // Events: 1 open(opener), 2 filter(UTF-8), 3 choose(index), 4 dismiss,
 // 5 key, 6 advance(ms), 7 dismiss notice, 8 select(index),
 // 9 report focus before a shortcut (ID or zero), 10/11 hide/show target(ID).

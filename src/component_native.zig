@@ -254,21 +254,8 @@ const Frame = struct {
         const w = if (limit == 0) area[2] - 2 * pad else @min(dp(limit), area[2] - 2 * pad);
         const x = area[0] + (area[2] - w) / 2;
         var y = area[1] + pad;
-        const nav = self.app.navigation;
-        var nav_width: f32 = 0;
-        for (nav, 0..) |link, i| {
-            if (i > 0) nav_width += dp(ui.resolve(self.app, .nav, .{}).gap);
-            nav_width += self.preferred(.{ .link = link });
-        }
-        const beside = self.app.show_name and nav.len > 0 and w >= nav_width + gap + self.b.atlas.measureTextStyled(self.app.name, self.textStyle(root, .heading, .{}));
-        const nav_w = if (beside) nav_width else w;
-        const brand = if (!self.app.show_name) 0 else try self.paragraph(self.app.name, x, y, if (beside) w - nav_w - gap else w, self.textStyle(root, .heading, .{}), root.alignment);
-        if (nav.len > 0) {
-            const nav_y = if (beside or !self.app.show_name) y else y + brand + gap;
-            const nav_h = try self.group(nav, .nav, .{}, x + w - nav_w, nav_y, nav_w);
-            y = @max(y + brand, nav_y + nav_h);
-        } else y += brand;
-        if (self.app.show_name or nav.len > 0) y += gap;
+        if (self.app.show_name) y += try self.render(.{ .text = self.app.name }, x, y, w) + gap;
+        if (self.app.navigation.len > 0) y += try self.group(self.app.navigation, .nav, .{}, x, y, w) + gap;
         const panel_width = dp(self.app.panel_width orelse 0);
         const side = panel_width > 0 and area[2] >= dp(self.app.panel_collapse_below) and
             w > panel_width + gap and self.app.panel.len > 0;
@@ -350,7 +337,7 @@ const Frame = struct {
                 return width + pad;
             },
             inline .heading, .title, .caption, .text, .alert, .status, .badge => |v| v,
-            inline .link, .input, .textarea, .checkbox, .select, .submit => |v| v.label,
+            inline .link, .input, .textarea, .checkbox, .select, .submit, .palette_button => |v| v.label,
             .disclosure => |v| v.summary,
             inline .form, .fragment => |form| {
                 var width: f32 = 0;
@@ -610,7 +597,7 @@ const Frame = struct {
         const inner = w - 2 * pad;
         const id: u32 = switch (node) {
             inline .textarea, .input, .select, .checkbox => |v| v.id,
-            .submit => |v| v.id,
+            inline .submit, .palette_button => |v| v.id,
             .link => |v| v.id,
             else => 0,
         };
@@ -618,7 +605,7 @@ const Frame = struct {
             .divider => "",
             .badge, .heading, .title, .text, .caption, .alert, .status => |v| v,
             inline .textarea, .input, .select, .checkbox => |v| v.label,
-            .submit => |v| v.label,
+            inline .submit, .palette_button => |v| v.label,
             .link => |v| v.label,
             else => unreachable,
         };
@@ -658,7 +645,7 @@ const Frame = struct {
                     try self.b.rectId(x, top + bounds.height - 2, w, 2, rgba(s.foreground), rgba(s.foreground), 0, 1, id);
             }
         }
-        const center = node == .submit or node == .link;
+        const center = node == .submit or node == .palette_button or node == .link;
         const content_y = if (self.paint and center) top + (bounds.height - bounds.text_height) / 2 else top + pad;
         const text_h = try self.paragraph(value, x + pad, content_y, inner, self.textStyle(s, role, overrides), s.alignment);
         bounds.text_height = text_h;
@@ -924,7 +911,7 @@ test "intrinsic badge and nested list contribute width before a weighted track i
     const one = comptime ui.arrange(.{ .tracks = &.{.{ .weight = 1 }} }, .{ .row = &.{link} });
     for ([_]bool{ false, true }) |reverse| {
         const pair = if (reverse) ui.arrange(.{ .tracks = &.{ .{ .weight = 1 }, .{} }, .collapse_below = 400 }, .{ .row = &.{ one, list } }) else ui.arrange(.{ .tracks = &.{ .{}, .{ .weight = 1 } }, .collapse_below = 400 }, .{ .row = &.{ list, one } });
-        const app: ui.App = .{ .name = "Intrinsic", .show_name = false, .pages = &.{.{ .path = "/", .title = "Tracks", .children = &.{pair} }} };
+        const app: ui.App = .{ .name = "Intrinsic", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 16 } }}, .pages = &.{.{ .path = "/", .title = "Tracks", .children = &.{pair} }} };
         for ([_]u32{ 320, 720, 1920 }) |width| {
             var actions = a11y.ActionSurface.init(1);
             var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
@@ -952,7 +939,7 @@ test "vertical tracks reserve natural content before sharing bounded remaining h
     defer alloc.destroy(ga);
     ga.initInPlace();
     var buf: [512]@import("instance.zig").Instance = undefined;
-    const app: ui.App = .{ .name = "Vertical", .show_name = false, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+    const app: ui.App = .{ .name = "Vertical", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 16 } }}, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
         ui.arrange(.{ .height = .{ .fixed = 500 }, .tracks = &.{ .{}, .{ .weight = 1, .max = 80 }, .{ .weight = 2 }, .{ .fixed = 50 } } }, .{ .column = &.{
             .{ .link = .{ .id = 1, .path = "/", .label = "First" } },
             .{ .link = .{ .id = 2, .path = "/", .label = "Second" } },
@@ -974,7 +961,7 @@ test "content tracks measure nested fixed widths and collapse the inner row inde
     defer alloc.destroy(ga);
     ga.initInPlace();
     var buf: [256]@import("instance.zig").Instance = undefined;
-    const app: ui.App = .{ .name = "Nested", .show_name = false, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+    const app: ui.App = .{ .name = "Nested", .show_name = false, .styles = &.{.{ .role = .app, .style = .{ .padding = 16 } }}, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
         ui.arrange(.{ .tracks = &.{ .{}, .{ .weight = 1 }, .{ .weight = 1, .min = 180 } } }, .{ .row = &.{
             ui.arrange(.{ .collapse_below = 650, .tracks = &.{ .{ .fixed = 100 }, .{ .fixed = 140 } } }, .{ .row = &.{
                 .{ .link = .{ .id = 1, .path = "/", .label = "A" } }, .{ .link = .{ .id = 2, .path = "/", .label = "B" } },
@@ -1359,7 +1346,7 @@ test "figure captions share ordinary caption decoration, padding, minimum height
     const ga = try t.allocator.create(atlas.GlyphAtlas);
     defer t.allocator.destroy(ga);
     ga.initInPlace();
-    const rules = [_]ui.Rule{.{ .role = .caption, .style = .{ .padding = 6, .min_height = 60, .background = 0x334455ff, .border_width = 1, .border = 0x998877ff, .foreground = 0x224466ff } }};
+    const rules = [_]ui.Rule{ .{ .role = .app, .style = .{ .padding = 16 } }, .{ .role = .caption, .style = .{ .padding = 6, .min_height = 60, .background = 0x334455ff, .border_width = 1, .border = 0x998877ff, .foreground = 0x224466ff } } };
     const vp = try viewport.ViewportMetrics.desktop(400, 300, 1);
     var buf: [256]ins.Instance = undefined;
     var ordinary: []const ins.Instance = &.{};
@@ -2026,4 +2013,29 @@ test "canvas bounds explicit tracks and measured boxes independently" {
     children[2048] = .divider;
     try t.expectError(error.TooManyBoxes, draw(app, &state, vp, &b, &actions));
     try t.expectEqual(0, b.clip_depth);
+}
+
+test "opt-in app name uses ordinary text before full-width navigation" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const app: ui.App = .{
+        .name = "Store",
+        .show_name = true,
+        .styles = &.{
+            .{ .role = .app, .style = .{ .padding = 0, .gap = 0 } },
+            .{ .role = .text, .style = .{ .min_height = 72 } },
+        },
+        .navigation = &.{.{ .id = 1, .label = "Home", .path = "/" }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{.{ .link = .{ .id = 2, .label = "Next", .path = "/" } }} }},
+    };
+    try draw(app, &.{}, try viewport.ViewportMetrics.desktop(900, 600, 1), &b, &actions);
+    const nav = actions.findById(1).?.rect;
+    try t.expectEqual(72, nav[1]);
+    try t.expectEqual(0, nav[0]);
+    try t.expectEqual(nav[1] + nav[3], actions.findById(2).?.rect[1]);
 }

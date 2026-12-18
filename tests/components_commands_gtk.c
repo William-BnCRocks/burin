@@ -99,6 +99,8 @@ int main(int argc, char **argv) {
     GtkWidget *launcher = find(root, GTK_TYPE_BUTTON, "Commands");
     GtkWidget *inbox = find(root, GTK_TYPE_BUTTON, "Inbox");
     g_assert_nonnull(launcher);
+    g_assert_cmpuint(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(launcher), "burin-id")), ==, 4);
+    g_assert_nonnull(gtk_widget_get_ancestor(launcher, GTK_TYPE_SCROLLED_WINDOW));
     g_assert_nonnull(inbox);
     g_assert_nonnull(find(root, GTK_TYPE_TEXT_VIEW, NULL));
 #ifdef BURIN_GTK_TEST_CLOCK
@@ -177,6 +179,20 @@ int main(int argc, char **argv) {
     key(window, GDK_KEY_k, GDK_CONTROL_MASK);
     key(window, GDK_KEY_Escape, 0);
     g_assert_true(gtk_window_get_focus(window) == editor);
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    g_assert_cmpuint(burin_ui_command_get(9, 0), ==, 4);
+    g_assert_true(gtk_popover_get_relative_to(GTK_POPOVER(popup)) == launcher);
+    g_assert_true(find(root, GTK_TYPE_TEXT_VIEW, NULL) == text_editor);
+    g_assert_null(find(root, GTK_TYPE_LABEL, "This action is unavailable."));
+    key(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(window) == launcher);
+    gtk_widget_hide(launcher);
+    gtk_widget_grab_focus(inbox);
+    key(window, GDK_KEY_k, GDK_CONTROL_MASK);
+    g_assert_true(gtk_window_get_focus(window) == entry);
+    key(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(window) == inbox);
+    gtk_widget_show(launcher);
     gtk_button_clicked(GTK_BUTTON(launcher));
     gtk_entry_set_text(GTK_ENTRY(entry), "details");
     g_assert_cmpuint(burin_ui_command_get(2, 0), ==, 1);
@@ -275,6 +291,8 @@ int main(int argc, char **argv) {
     key(window, GDK_KEY_n, GDK_CONTROL_MASK);
     g_assert_cmpuint(burin_ui_command_get(11, 0), ==, 1);
     g_assert_cmpuint(announcements, ==, 5);
+    launcher = find(root, GTK_TYPE_BUTTON, "Commands");
+    g_assert_nonnull(launcher);
     gtk_button_clicked(GTK_BUTTON(launcher));
     gtk_entry_set_text(GTK_ENTRY(entry), "archive");
     key(window, GDK_KEY_Return, 0);
@@ -282,6 +300,12 @@ int main(int argc, char **argv) {
     g_assert_null(find(root, GTK_TYPE_TEXT_VIEW, NULL));
     g_assert_nonnull(find(root, GTK_TYPE_LABEL, "Archive"));
     g_assert_false(gtk_widget_get_visible(popup));
+    launcher = find(root, GTK_TYPE_BUTTON, "Commands");
+    g_assert_nonnull(launcher);
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    g_assert_cmpuint(burin_ui_command_get(9, 0), ==, 5);
+    g_assert_true(gtk_window_get_focus(window) == entry);
+    key(window, GDK_KEY_Escape, 0);
     // Retain the root through nested button effects and skip post-destroy writes.
     gtk_button_clicked(GTK_BUTTON(find(root, GTK_TYPE_BUTTON, "Inbox")));
     GtkWidget *archive = find(root, GTK_TYPE_BUTTON, "Archive");

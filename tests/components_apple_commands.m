@@ -55,6 +55,14 @@ static NSView *Control(NSView *view, NSInteger identity) {
     return nil;
 }
 
+// The opener is an ordinary authored control, recreated by rebuilds. Exactly
+// one must exist on each page, with no host-inserted launcher beside it.
+static NSButton *Launcher(NSView *host, NSInteger identity) {
+    NSView *control = Control(host, identity);
+    NSButton *button = [control isKindOfClass:NSButton.class] ? (NSButton *)control : nil;
+    return [button.title isEqual:@"Commands"] && Button(host, @"Commands") == button ? button : nil;
+}
+
 static BOOL Archive(void) {
     uint32_t count = 0;
     const BurinElement *items = burin_ui_elements(&count);
@@ -77,9 +85,8 @@ int main(void) {
         NSView *host = BurinCreateComponentView(nil);
         window.contentView = host;
         [host layoutSubtreeIfNeeded];
-        NSButton *launcher = Button(host, @"Commands");
-        if (!launcher || Archive()) return 1;
-        [launcher performClick:nil];
+        if (!Launcher(host, 4) || Archive() || Button([host valueForKey:@"commands"], @"Commands")) return 1;
+        [Launcher(host, 4) performClick:nil];
         [host layoutSubtreeIfNeeded];
         NSView *surface = [host valueForKey:@"commands"];
 #ifdef BURIN_KEY_COMMANDS
@@ -116,7 +123,7 @@ int main(void) {
         if (unavailable.accessibilitySelected || unavailable.bezelColor ||
             window.firstResponder != close || burin_ui_command_get(5, 0)) return 31;
         [window sendEvent:Key(window, 53, @"\033")];
-        if (burin_ui_command_get(1, 0) || window.firstResponder != launcher) return 32;
+        if (burin_ui_command_get(1, 0) || window.firstResponder != Launcher(host, 4)) return 32;
         return 0;
 #endif
         NSButton *disabled = Button(surface, @"Unavailable");
@@ -168,8 +175,8 @@ int main(void) {
         if (burin_ui_command_get(1, 0) != 2 || burin_ui_command_get(3, 0) != 0 ||
             burin_ui_command_get(5, 0)) return 26;
         [window sendEvent:escape];
-        if (burin_ui_command_get(1, 0) || window.firstResponder != launcher) return 27;
-        [launcher performClick:nil];
+        if (burin_ui_command_get(1, 0) || window.firstResponder != Launcher(host, 4)) return 27;
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Show details") performClick:nil];
         [host layoutSubtreeIfNeeded];
         if (!HasText(surface, @"Details") || !HasText(surface, @"Saved locally.")) return 3;
@@ -181,7 +188,7 @@ int main(void) {
         NSButton *previousDismiss = [surface valueForKey:@"closeToast"];
         uint32_t lifetime = burin_ui_command_get(8, 0);
         [NSThread sleepForTimeInterval:0.15];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(5, 0) == first || burin_ui_command_get(8, 0) != lifetime) return 10;
         uint32_t announced = burin_ui_command_get(11, 0);
@@ -193,7 +200,7 @@ int main(void) {
         if (burin_ui_command_get(5, 0) != first || burin_ui_command_get(8, 0) > lifetime - 300) return 11;
         if (noticeAnnouncements != 2) return 42;
         // Leave the close button targeting a notice already removed from the model.
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         announced = burin_ui_command_get(11, 0);
         if (!burin_ui_command_event(7, 0, NULL, 0)) return 13;
@@ -205,7 +212,7 @@ int main(void) {
         // Constrain the viewport so the action is well below the description.
         // A redundant refresh must not cancel the pending opening reveal.
         [window setContentSize:NSMakeSize(240, 102)];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Show details") performClick:nil];
         [surface performSelector:@selector(refresh)];
         [host layoutSubtreeIfNeeded];
@@ -247,24 +254,25 @@ int main(void) {
         [window sendEvent:escape];
         if (window.firstResponder != note) return 49;
 
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         NSSearchField *search = [surface valueForKey:@"search"];
         if (!search.currentEditor || window.firstResponder != search.currentEditor) return 6;
         [search.currentEditor insertText:@"archive"];
         if (burin_ui_command_get(2, 0) != 1 || !Button(surface, @"Open archive")) return 7;
         [window sendEvent:enter];
         if (!Archive() || burin_ui_command_get(1, 0) || !surface.hidden) return 8;
+        if (!Launcher(host, 5) || Control(host, 4)) return 9;
 
         // Navigation clears command state and restarts announcement IDs. A
         // reused insertion ID must still reach the OS announcement API.
         [Button(host, @"Inbox") performClick:nil];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(11, 0) != 1 || noticeAnnouncements != 4) return 50;
         [Button(host, @"Archive") performClick:nil];
         if (burin_ui_command_get(11, 0)) return 51;
         [Button(host, @"Inbox") performClick:nil];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(11, 0) != 1 || noticeAnnouncements != 5) return 52;
 

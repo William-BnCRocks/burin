@@ -38,7 +38,7 @@ const Controls = struct {
             inline .select, .checkbox => |field| self.add(field.id, .command),
             .disclosure => |d| self.walk(d.children),
             .link => |link| self.add(link.id, .command),
-            .submit => |button| self.add(button.id, .command),
+            inline .submit, .palette_button => |button| self.add(button.id, .command),
             else => {},
         };
     }
@@ -60,6 +60,8 @@ pub const Input = struct {
     state: *ui.State,
     surface: *a11y.ActionSurface,
     press: ?Press = null,
+    /// Borrowed for the lifetime of this input. Leave null without a command host.
+    command_state: ?*ui.CommandState = null,
     /// Share with ui.draw.drawWithScroll. Redraw after consuming a wheel or drag.
     scroll_state: ?*ui.draw.ScrollState = null,
     pointer: ?[2]f32 = null,
@@ -114,6 +116,11 @@ pub const Input = struct {
     fn activate(self: *Input, id: u32) !ui.Effect {
         self.press = null;
         defer self.syncFocus();
+        if (self.state.isPaletteButton(self.app, id)) {
+            const commands = self.command_state orelse return .none;
+            _ = commands.event(self.app, self.state, 1, id, "");
+            return .none;
+        }
         return self.state.activate(self.app, id);
     }
 

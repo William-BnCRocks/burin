@@ -52,6 +52,7 @@ int burin_ui_edit(uint32_t id, const char *text, uint32_t len) {
 static uint32_t enabled, mode, selected, sequence, opener, activated;
 static NSString *query;
 int burin_ui_activate(uint32_t id) {
+    if (id == 78 && enabled) return burin_ui_command_event(1, id, NULL, 0) ? 4 : 0;
     activated = id;
     return 1;
 }
@@ -64,7 +65,8 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
         case 4: return index != 1;
         case 5: return sequence;
         case 6: return 1;
-        case 7: case 9: return opener;
+        case 7: return mode == 2 ? 77 : 0;
+        case 9: return opener;
         case 8: return 5000;
         case 10: return 77;
         default: return 0;
@@ -88,13 +90,13 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
     if (kind == 5 && (arg & 255) == 13) { kind = 3; arg = selected; }
     if (kind == 5 && (arg & 255) == 40) { selected = 2; return 1; }
     switch (kind) {
-        case 1: mode = 1; selected = 0; return 1;
+        case 1: mode = 1; opener = arg; selected = 0; return 1;
         case 2:
             query = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
             return 1;
         case 3:
             if (arg == 1) return 0;
-            if (mode == 1 && arg == 0) { mode = 2; opener = 77; return 1; }
+            if (mode == 1 && arg == 0) { mode = 2; return 1; }
             mode = 0;
             sequence = 1;
             return 2;
@@ -385,6 +387,13 @@ static BOOL CheckCommands(void) {
     Push(BURIN_END, "");
     if ([BurinCreateComponentView(nil) valueForKey:@"commands"]) return NO;
     enabled = 1;
+    View *plain = BurinCreateComponentView(nil);
+    if (![plain valueForKey:@"commands"] || [plain viewWithTag:78]) return NO;
+    used -= 2;
+    Push(BURIN_SUBMIT, "Open commands");
+    tree[3].id = 78;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
     View *host = BurinCreateComponentView(nil);
 #if !TARGET_OS_IOS
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 520)
@@ -393,10 +402,11 @@ static BOOL CheckCommands(void) {
 #endif
     Resize(host, 540, 520);
     View *surface = [host valueForKey:@"commands"];
-    TestButton *launcher = [surface valueForKey:@"launcher"];
+    TestButton *launcher = (TestButton *)[host viewWithTag:78];
     TestSearch *search = [surface valueForKey:@"search"];
-    if (!launcher || !surface.hidden) return NO;
+    if (![launcher isKindOfClass:[TestButton class]] || !surface.hidden) return NO;
     Click(launcher);
+    if (opener != 78) return NO;
     Resize(host, 540, 520);
     NSArray<TestButton *> *items = [surface valueForKey:@"items"];
 #if !TARGET_OS_IOS
@@ -418,7 +428,8 @@ static BOOL CheckCommands(void) {
     Click([surface valueForKey:@"dismiss"]);
     if (mode || !surface.hidden) return NO;
 #if !TARGET_OS_IOS
-    if (window.firstResponder != [host viewWithTag:77]) return NO;
+    // The popover points to File, but focus returns to the button that opened it.
+    if (window.firstResponder != launcher || opener != 78) return NO;
 #endif
 #if TARGET_OS_IOS
     Click(launcher);
@@ -440,6 +451,8 @@ static BOOL CheckCommands(void) {
     if (activated != 77 || mode || !sequence || !FindLabel(surface, @"Saved")) return NO;
     Click([surface valueForKey:@"closeToast"]);
     if (sequence || !surface.hidden) return NO;
+    launcher = (TestButton *)[host viewWithTag:78];
+    if (!launcher) return NO;
     Click(launcher);
     Click(items[2]);
     [(NSTimer *)[surface valueForKey:@"expiry"] fire];

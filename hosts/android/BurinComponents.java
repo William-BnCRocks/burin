@@ -396,10 +396,6 @@ public final class BurinComponents extends ScrollView {
 
     private void enter(Slot slot) {
         slot.next = 0;
-        if (slot.role == APP && commands != null) {
-            commands.mount(slot.box);
-            slot.next++;
-        }
         parents.push(slot);
     }
 
@@ -414,9 +410,9 @@ public final class BurinComponents extends ScrollView {
     // The Zig model owns filtering, enabled state, routing, shortcuts and timeouts.
     // Keep Android's input connection alive as results change under the query.
     private final class Commands {
-        private static final int OPEN = 1, QUERY = 2, CHOOSE = 3, DISMISS = 4,
+        private static final int QUERY = 2, CHOOSE = 3, DISMISS = 4,
                 KEY = 5, TICK = 6, DISMISS_NOTICE = 7;
-        private Button launcher, close;
+        private Button close;
         private View previousFocus;
         private PopupWindow popup, notice;
         private LinearLayout results;
@@ -438,17 +434,6 @@ public final class BurinComponents extends ScrollView {
 
         private String text(int kind, int index) {
             return new String(commandText(kind, index), UTF_8);
-        }
-
-        void mount(ViewGroup parent) {
-            if (launcher != null && launcher.getParent() == parent) return;
-            launcher = new Button(getContext());
-            launcher.setText(text(0, 0));
-            launcher.setAllCaps(false);
-            launcher.setOnClickListener(v -> {
-                if (live(v)) send(OPEN, 0, null);
-            });
-            parent.addView(launcher, 0, new LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
         }
 
         private View control(View view, int id) {
@@ -474,6 +459,17 @@ public final class BurinComponents extends ScrollView {
                 view = view.getParent() instanceof View ? (View)view.getParent() : null;
             }
             return 0;
+        }
+
+        // Apps place any number of openers in the tree, or none. Without a
+        // visible opener, use the focused control or the mounted view.
+        private View opener() {
+            int id = commandGet(9, 0);
+            View view = id == 0 ? null : control(BurinComponents.this, id);
+            if (canRestore(view)) return view;
+            view = findFocus();
+            if (view != null) return view;
+            return getChildCount() == 1 ? getChildAt(0) : BurinComponents.this;
         }
 
         private boolean canRestore(View view) {
@@ -588,11 +584,8 @@ public final class BurinComponents extends ScrollView {
                 if (next != 0) {
                     openPopup();
                 } else {
-                    int id = commandGet(9, 0);
-                    View target = canRestore(previousFocus) ? previousFocus
-                            : id == 0 ? null : control(BurinComponents.this, id);
-                    if (!canRestore(target)) target = launcher;
-                    if (target != null) target.requestFocus();
+                    View target = canRestore(previousFocus) ? previousFocus : opener();
+                    if (canRestore(target) || findFocus() == null) target.requestFocus();
                     previousFocus = null;
                 }
             }
@@ -665,7 +658,7 @@ public final class BurinComponents extends ScrollView {
             } else {
                 int id = commandGet(7, 0);
                 View anchor = id == 0 ? null : control(BurinComponents.this, id);
-                popup.showAsDropDown(anchor != null ? anchor : launcher);
+                popup.showAsDropDown(anchor != null && anchor.isShown() ? anchor : opener());
             }
         }
 
@@ -931,6 +924,10 @@ public final class BurinComponents extends ScrollView {
                 // Only navigation invalidates dormant editors (including passwords).
                 if (slot.role == LINK) retained.clear();
                 rebuild();
+                if (commands != null) commands.refresh();
+                return;
+            case 4:
+                // A palette button opened the command UI without changing the tree.
                 if (commands != null) commands.refresh();
                 return;
             case 2: case 3:
