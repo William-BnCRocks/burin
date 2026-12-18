@@ -143,9 +143,9 @@ sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
 zig_build() {
     local log=$1
     shift
-    # Options precede "$@" so they never land after a `--` meant for the program.
-    (cd "$root" && "$zig" build -Dsluice=false -j4 \
-        --cache-dir "$work/zig-cache" --global-cache-dir "$work/zig-global" "$@") >>"$out/$log" 2>&1
+    # Zig 0.17.1 reads the cache locations from the environment.
+    (cd "$root" && ZIG_LOCAL_CACHE_DIR="$work/zig-cache" ZIG_GLOBAL_CACHE_DIR="$work/zig-global" \
+        "$zig" build -Dsluice=false -j4 "$@") >>"$out/$log" 2>&1
 }
 
 say "building libraries for $zig_target"
