@@ -1018,8 +1018,9 @@ static void command_refresh(View *v) {
         c->composing = FALSE;
         for (int i = Title; i <= Close; ++i) ShowWindow(w[i], SW_HIDE);
         command_focus(v, c->opener ? c->opener : burin_ui_command_get(9, 0));
-        c->opener = 0;
     }
+    // A key opener only outlives the keydown that opened the palette.
+    if (!c->mode) c->opener = 0;
     command_notice(v);
     command_layout(v);
     if (old != c->mode && c->mode) SetFocus(w[c->mode == 1 ? Query : Results]);
@@ -1091,6 +1092,7 @@ static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor
     *held = TRUE;
     if (command_event(v, 5, code, NULL, 0)) return TRUE;
     *held = FALSE;
+    if (!c->mode) c->opener = 0;
     return FALSE;
 }
 

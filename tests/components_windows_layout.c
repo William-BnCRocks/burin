@@ -383,6 +383,15 @@ static void test_commands(HWND parent) {
     assert(mode == 1 && opener == 8 && builds == built && GetFocus() == input && shown(list));
     SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
     assert(!mode && GetFocus() == other && !changed);
+    // Typing in the editor must not leave an opener for a later button.
+    SetFocus(editor);
+    SendMessageW(editor, WM_KEYDOWN, 'A', 0);
+    SendMessageW(editor, WM_KEYUP, 'A', 0);
+    SetFocus(other);
+    SendMessageW(other, BM_CLICK, 0, 0);
+    assert(mode == 1 && opener == 8 && builds == built && GetFocus() == input);
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == other && !changed);
     SendMessageW(launcher, BM_CLICK, 0, 0);
     assert(mode == 1 && opener == 7 && builds == built && GetFocus() == input);
     // Dismissal must not arm or activate the button behind the overlay.
