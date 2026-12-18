@@ -67,6 +67,8 @@ trap 'rm -rf "$tmp"' EXIT
     sed -n '/^    private fun fallbackToCpu(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/private fun/fun/'
     sed -n '/^    private fun failPresentation(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/; s/android.util.Log.e("Burin", message)/println(message)/'
+    sed -n '/^    private fun settleGpuSubmission(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     echo '}'
     sed -n '/^private class LegacyProbe/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_LEGACY/,$d'
     sed -n '/^    private fun requiresSyncRedrawCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -79,8 +81,13 @@ trap 'rm -rf "$tmp"' EXIT
         sed 's/private fun/fun/'
     sed -n '/^    private fun trackGpuWaitExpired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
+    sed -n '/^    private fun clearRecoveryState(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
+    sed -n '/^    fun requestRedraw(/,/^    }$/p' hosts/android/BurinHostView.kt
     sed -n '/^    private fun fallbackToCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
+    sed -n '/^    private fun failPresentation(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/; s/android.util.Log.e("Burin", message)/println(message)/'
     sed -n '/^    override fun surfaceRedrawNeeded(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
     sed -n '/^    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'

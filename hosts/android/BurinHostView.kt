@@ -62,7 +62,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var gpuWaitElapsedNs = 0L
     private var gpuWaitSampleNs = 0L
     private var lastGpuPresentCount = 0L
-    /** Last terminal presentation failure. Creating a new surface, replacing the session, or an explicit [requestRedraw] after repair permits a retry. */
+    // Redraw waiters carried by the outstanding EGL submission until it settles.
+    private var gpuInFlightTicket: BurinRedrawCompletions.Ticket? = null
+    /**
+     * Last terminal presentation failure. Creating a new surface, replacing the session, or an explicit [requestRedraw] after repair permits a retry.
+     * Failure releases pending redraw waiters, except those carried by an in-flight EGL swap:
+     * only that swap's success, its unsuccessful settlement, or surface loss finishes them.
+     */
     var presentationError: String? = null
         private set
     /**
@@ -71,9 +77,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * presentation, and a direct API 26+ CPU `surfaceRedrawNeeded` diagnostic call
      * whose recoverable `lockCanvas() == null` outage outlasts its 2s deadline records
      * the timeout here while keeping normal frame callbacks alive without poisoning
-     * [presentationError]. On API < 26, `surfaceRedrawNeeded` cannot time out and
-     * return early on a valid recoverable null canvas without falsely acknowledging
-     * `SurfaceHolder.Callback2` completion.
+     * [presentationError]. On API < 26 a recoverable null canvas is retried within an
+     * absolute 3s UI safety budget; exhausting it is reported in [presentationError].
      */
     var legacyRedrawError: String? = null
         private set
@@ -167,19 +172,21 @@ class BurinHostView(context: Context) : SurfaceView(context),
     // - On API < 26, returning from surfaceRedrawNeeded tells the framework a
     //   frame has been posted; there is no async completion Runnable or
     //   deferral contract. While the session and Surface remain valid and
-    //   lockCanvas() transiently returns null, surfaceRedrawNeeded must keep
-    //   retrying synchronously with capped backoff rather than expiring on an
-    //   arbitrary timeout. Terminal failures (native framebuffer copy failure,
-    //   lock/post surface exceptions, native frame step failure, surface
-    //   invalidation, or thread interruption) still abort immediately.
-    // - Blocking limitation of Callback2 (API < 26): Android invokes
-    //   surfaceRedrawNeeded synchronously on the main/UI thread. Retrying a
-    //   recoverable null canvas therefore blocks the UI thread until posting
-    //   succeeds, the native Surface becomes invalid, a terminal error occurs,
-    //   or the thread is interrupted; main-thread lifecycle callbacks
-    //   (surfaceDestroyed, onLifecycle, Choreographer) cannot run while
-    //   blocked, so a permanent platform lockCanvas() == null stall on a
-    //   still-valid Surface can trigger an ANR.
+    //   lockCanvas() transiently returns null, surfaceRedrawNeeded keeps
+    //   retrying synchronously with capped backoff, so outages shorter than
+    //   the budget below still post before returning. Terminal failures
+    //   (native framebuffer copy failure, lock/post surface exceptions, native
+    //   frame step failure, surface invalidation, or thread interruption)
+    //   still abort immediately.
+    // - UI safety budget of Callback2 (API < 26): Android invokes
+    //   surfaceRedrawNeeded synchronously on the main/UI thread, where
+    //   surfaceDestroyed, onLifecycle and Choreographer cannot run. Retrying
+    //   is therefore bounded by an absolute 3s budget measured from entry.
+    //   Exhausting it fails presentation explicitly with presentationError,
+    //   keeps damage pending, and leaves redraw waiters uncompleted (no frame
+    //   was posted). The platform still treats the return as completion; that
+    //   cannot be avoided on API < 26. requestRedraw, a surface change or a
+    //   new surface retries once lockCanvas() recovers.
     // - On API 26+, Android's normal path is surfaceRedrawNeededAsync. Direct
     //   diagnostic calls to surfaceRedrawNeeded on API 26+ preserve GPU mode
     //   (recording synchronous unavailability in legacyRedrawError without
@@ -193,17 +200,20 @@ class BurinHostView(context: Context) : SurfaceView(context),
     // - Watchdogs bound view-side waiting and failure reporting, not native
     //   driver teardown: a genuinely stuck existing native swap can still
     //   require surfaceDestroyed/destroy lifecycle teardown to wait for EGL
-    //   ownership before returning.
+    //   ownership before returning. A watchdog fault never finishes waiters
+    //   carried by a swap still in flight; see presentationError.
     override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
         markRedrawPending()
         val handle = nativeHandle
         val mustCompleteSync = requiresSyncRedrawCpu()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        val start = System.nanoTime()
+        val deadline = start + TimeUnit.SECONDS.toNanos(2)
+        val presentDeadline = if (mustCompleteSync) start + TimeUnit.SECONDS.toNanos(3) else deadline
         fun sessionLive() = running && lifecycleActive && surfaceExists && surfaceAttached &&
             presentationError == null && nativeHandle == handle && holder.surface.isValid
         fun liveWithinDeadline() = sessionLive() && !Thread.currentThread().isInterrupted && System.nanoTime() < deadline
         fun canContinuePresent() = sessionLive() && !Thread.currentThread().isInterrupted &&
-            (mustCompleteSync || System.nanoTime() < deadline)
+            System.nanoTime() < presentDeadline
         fun abortFatal() {
             if (Thread.currentThread().isInterrupted) {
                 failPresentation("Legacy redraw interrupted")
@@ -295,16 +305,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 }
                 BurinCpuPresentResult.CANVAS_UNAVAILABLE -> {
                     if (!canContinuePresent()) break
-                    val sleepMs = if (mustCompleteSync) {
-                        retryDelayMs
-                    } else {
-                        val remainingNs = deadline - System.nanoTime()
-                        if (remainingNs <= 0L) break
-                        val remainingMs = (remainingNs + 999_999L) / 1_000_000L
-                        retryDelayMs.coerceAtMost(remainingMs)
-                    }
+                    val remainingNs = presentDeadline - System.nanoTime()
+                    if (remainingNs <= 0L) break
+                    val remainingMs = (remainingNs + 999_999L) / 1_000_000L
                     try {
-                        Thread.sleep(sleepMs)
+                        Thread.sleep(retryDelayMs.coerceAtMost(remainingMs))
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         break
@@ -315,6 +320,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         if (Thread.currentThread().isInterrupted || !sessionLive()) {
             abortFatal()
+            return
+        }
+        if (mustCompleteSync) {
+            // Nothing was posted. Keep the damage and the waiters for a real post.
+            markRedrawPending()
+            failPresentation("Legacy CPU synchronous redraw exceeded its 3s UI safety budget", completion)
             return
         }
         legacyRedrawError = "Legacy CPU synchronous redraw timed out; deferred to frame callbacks"
@@ -610,6 +621,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         running = false
         eglRetireStartedNs = 0L
         clearGpuWaitState()
+        // Surface loss releases every waiter, including any carried by a swap.
+        gpuInFlightTicket = null
         redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
@@ -635,6 +648,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         running = false
         eglRetireStartedNs = 0L
         clearGpuWaitState()
+        gpuInFlightTicket = null
         redrawCompletions.cancel()
         Choreographer.getInstance().removeFrameCallback(this)
         gpuRenderer?.release()
@@ -757,6 +771,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
                             renderer.state == BurinGles3Renderer.Admission.BUSY ||
                             redrawCompletions.hasPending())
                     if (waitingBefore && trackGpuWaitExpired()) {
+                        // Report the fault now. A swap cannot be canceled, so its
+                        // waiters stay with it however long it takes to settle.
                         if (renderer.retire()) gpuRenderer = null
                         clearGpuWaitState()
                         failPresentation("GPU presentation watchdog expired")
@@ -837,12 +853,22 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return false
     }
 
-    private fun failPresentation(message: String) {
+    // Releases waiters not covered by [retain]. By default that is the in-flight
+    // swap, which may still present them after the failure is reported.
+    private fun failPresentation(message: String, retain: BurinRedrawCompletions.Ticket? = gpuInFlightTicket) {
         presentationError = message
         running = false
         Choreographer.getInstance().removeFrameCallback(this)
-        redrawCompletions.cancel()
+        redrawCompletions.cancel(retain)
         android.util.Log.e("Burin", message)
+    }
+
+    // Posted after presentGpuInstanced's swap ends, behind its success completion.
+    private fun settleGpuSubmission(ticket: BurinRedrawCompletions.Ticket) {
+        if (gpuInFlightTicket !== ticket) return
+        gpuInFlightTicket = null
+        // A failed session kept these waiters only for this swap's outcome.
+        if (presentationError != null) redrawCompletions.cancel()
     }
 
     private fun initGpuRenderer(handle: Long, surface: Surface): Boolean {
@@ -888,6 +914,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 Unit
             }
         }
+        val onSettled: (() -> Unit)? = if (completion == null) null else {
+            {
+                post { settleGpuSubmission(completion) }
+                Unit
+            }
+        }
+        gpuInFlightTicket = completion
         renderer.submit(
             surfacePxWidth,
             surfacePxHeight,
@@ -897,6 +930,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             drawCount,
             if (atlasChanged == 1) atlasBuffer else null,
             atlasMeta,
+            settled = onSettled,
             presented = onPresented
         )
         redrawPending = false
@@ -1556,7 +1590,8 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
         enqueue { renderer.init(surface, vs, fs) }
     }
 
-    private fun enqueue(completion: java.util.concurrent.ArrayBlockingQueue<Boolean>? = null, work: () -> Boolean) {
+    private fun enqueue(completion: java.util.concurrent.ArrayBlockingQueue<Boolean>? = null,
+                        settled: (() -> Unit)? = null, work: () -> Boolean) {
         state = BurinGles3Renderer.Admission.BUSY
         worker.execute {
             val ok = try {
@@ -1568,16 +1603,20 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
             }
             state = if (ok) BurinGles3Renderer.Admission.READY else BurinGles3Renderer.Admission.FAILED
             completion?.offer(ok && !retry)
+            settled?.invoke()
         }
     }
 
     // Single producer on the view thread, exactly one snapshot outstanding.
+    // `presented` runs only after a successful swap. `settled` runs after it,
+    // whatever the outcome, even when retirement was requested meanwhile.
     fun submit(pxW: Int, pxH: Int, logicalW: Float, logicalH: Float,
                instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray,
                completion: java.util.concurrent.ArrayBlockingQueue<Boolean>? = null,
-               fenceTimeoutNs: Long = 0L, presented: (() -> Unit)? = null) {
+               fenceTimeoutNs: Long = 0L, settled: (() -> Unit)? = null,
+               presented: (() -> Unit)? = null) {
         check(!retiring && state == BurinGles3Renderer.Admission.READY)
-        enqueue(completion) {
+        enqueue(completion, settled) {
             when (renderer.beginFrame(fenceTimeoutNs)) {
                 BurinGles3Renderer.Admission.BUSY -> {
                     retry = true
@@ -2013,7 +2052,15 @@ internal class BurinRedrawCompletions {
         surface++
     }
 
-    fun cancel() {
+    /** Releases waiters, except those an in-flight swap of [retain] may still present. */
+    fun cancel(retain: Ticket? = null) {
+        if (retain != null && retain.surface == surface) {
+            val kept = pending.count { it.first <= retain.request }
+            val canceled = pending.drop(kept)
+            pending.subList(kept, pending.size).clear()
+            for ((_, callback) in canceled) callback.run()
+            return
+        }
         invalidate()
         val canceled = pending.toList()
         pending.clear()
