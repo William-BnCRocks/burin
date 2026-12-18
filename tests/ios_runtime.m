@@ -158,11 +158,11 @@ static void RunFixture(BurinRuntimeProbeView *probe, NSString *dir) {
     [images replaceRegion:MTLRegionMake2D(0, 0, ImageSize, ImageSize) mipmapLevel:0 withBytes:image.bytes bytesPerRow:ImageSize * 4];
     id<MTLBuffer> draws = [device newBufferWithBytes:records.bytes length:records.length options:MTLResourceStorageModeShared];
     id<MTLBuffer> empty = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
-    memset(empty.contents, 0, 256);
     // Same format as the host drawable, so the host's pipeline states are valid here.
     id<MTLTexture> target = RenderTarget(device, FixtureWidth, FixtureHeight);
-    if (!Expect(glyphs && images && draws && empty && target && probe.colorPixelFormat == MTLPixelFormatBGRA8Unorm,
+    if (!Expect(glyphs && images && draws && empty.contents && target && probe.colorPixelFormat == MTLPixelFormatBGRA8Unorm,
                 name, @"Metal resources")) return;
+    memset(empty.contents, 0, 256);
 
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = target;
@@ -320,7 +320,16 @@ static int DrawGpuFrame(BurinRuntimeProbeView *probe, const Palette *p, BOOL bou
         *where = @"host did not submit a frame";
         return -1;
     }
+    if (probe.target.width != ProbeWidth || probe.target.height != ProbeHeight) {
+        *where = [NSString stringWithFormat:@"unexpected GPU target %lux%lu",
+                  (unsigned long)probe.target.width, (unsigned long)probe.target.height];
+        return -1;
+    }
     NSData *bgra = ReadBack(probe.commandQueue, probe.target);
+    if (bgra.length != ProbeWidth * ProbeHeight * 4) {
+        *where = @"GPU readback failed or returned an incomplete frame";
+        return -1;
+    }
     RunFor(0.02); // Let the host's completion handler run on the main queue.
     return CheckFrame(bgra.bytes, ProbeWidth * 4, p, bound, where);
 }
