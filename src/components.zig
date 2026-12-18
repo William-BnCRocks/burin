@@ -223,17 +223,32 @@ pub const Track = struct {
     }
 };
 
+/// Script-free web slideshow. Put one clock on a common ancestor of
+/// image, caption and control groups with exactly `count` children each.
+/// A rendered page, together with the shared panel, holds at most one
+/// clock, and slide groups never nest inside one another or wrap a clock.
+/// Controls take nonblank plain captions as accessible labels, stay outside
+/// forms, and at most one control group per clock selects an initial slide.
+/// The full cycle, `count * interval_ms`, fits in 32 bits.
+/// Other projections retain ordinary groups.
+pub const Slides = union(enum) {
+    clock: struct { count: u8, interval_ms: u32 = 6000, fade_ms: u16 = 400 },
+    images,
+    captions,
+    dots: struct { initial: ?u8 = null },
+};
+
 /// Optional geometry for arbitrary rows and columns. The layout borrows
 /// its tracks, with one entry per child when specified.
 /// A narrow viewport restores vertical document flow and natural height.
 pub const Layout = struct {
     tracks: []const Track = &.{},
     collapse_below: u16 = 0,
+    slides: ?Slides = null,
     /// Logical viewport width, inclusive lower bound and exclusive upper bound.
-    /// Neither bound is required. Content stays mounted outside this range.
+    /// Both are optional. Hiding a group preserves its values and form membership.
     visible_from: ?u16 = null,
     visible_below: ?u16 = null,
-
     height: union(enum) { natural, viewport, fixed: u16 } = .natural,
     scroll: bool = false,
     /// Optional stable key for independent scrolling across sibling reorders.
@@ -254,6 +269,20 @@ pub const Layout = struct {
         const children = switch (node) {
             .row, .column => |items| items,
             else => return error.ExpectedLayoutGroup,
+        };
+        if (self.slides) |slides| switch (slides) {
+            .clock => |c| {
+                if (c.count < 2 or c.count > 32 or c.fade_ms >= c.interval_ms) return error.InvalidSlides;
+                _ = std.math.mul(u32, c.count, c.interval_ms) catch return error.InvalidSlides;
+            },
+            .dots => |d| {
+                if (d.initial) |i| if (i >= children.len) return error.InvalidSlides;
+                for (children) |child| {
+                    if (child != .caption) return error.InvalidSlides;
+                    try name(child.caption);
+                }
+            },
+            else => {},
         };
         if (self.tracks.len != 0 and self.tracks.len != children.len) return error.InvalidTracks;
         for (self.tracks) |track| {
@@ -481,8 +510,34 @@ fn validateFragment(id: Text) !void {
     for (id) |c| if (c <= ' ' or c == 127) return error.InvalidFragment;
 }
 
+/// Slideshow facts for one rendered document: a page plus the shared panel.
+const SlideDocument = struct {
+    clocks: u8 = 0,
+    selected: bool = false,
+
+    fn clock(self: *SlideDocument) !void {
+        if (self.clocks != 0) return error.CompetingSlideClocks;
+        self.clocks = 1;
+    }
+    /// Radios share one name per document, so only one may start checked.
+    fn initial(self: *SlideDocument) !void {
+        if (self.selected) return error.DuplicateInitialSlide;
+        self.selected = true;
+    }
+    /// Pages share no document with each other, only with the panel.
+    fn combine(pages: SlideDocument, panel: SlideDocument) !void {
+        if (pages.clocks != 0 and panel.clocks != 0) return error.CompetingSlideClocks;
+    }
+};
+
 const Check = struct {
     app: App,
+    slides: SlideDocument = .{},
+    /// Child count of the enclosing clock, if any.
+    clock: ?u8 = null,
+    in_slide_group: bool = false,
+    /// The renderer applies only the outermost layout of a styled chain.
+    shadowed: bool = false,
     ids: [max_ids]u32 = undefined,
     scroll_ids: [max_ids]u32 = undefined,
     scroll_count: usize = 0,
@@ -513,11 +568,43 @@ const Check = struct {
         try local(l.path);
         if (!l.external and pageFor(self.app, l.path) == null) return error.UnknownRoute;
     }
+    fn slide(self: *Check, slides: Slides, group: Node, shadowed: bool, in_form: bool) !void {
+        if (shadowed or self.in_slide_group) return error.MisplacedSlides;
+        switch (slides) {
+            .clock => |c| {
+                if (self.clock != null) return error.MisplacedSlides;
+                try self.slides.clock();
+                self.clock = c.count;
+            },
+            .images, .captions, .dots => {
+                const count = self.clock orelse return error.MisplacedSlides;
+                const items = switch (group) {
+                    .row, .column => |items| items,
+                    else => unreachable,
+                };
+                if (items.len != count) return error.InvalidSlides;
+                if (slides == .dots) {
+                    // Native radios would otherwise join the form submission.
+                    if (in_form) return error.MisplacedSlides;
+                    if (slides.dots.initial != null) try self.slides.initial();
+                }
+                self.in_slide_group = true;
+            },
+        }
+    }
     fn walk(self: *Check, nodes: []const Node, depth: usize, in_form: bool) !void {
         if (depth > 12) return error.TooDeep;
         for (nodes) |n| switch (n) {
             .styled => |s| {
                 try validStyle(s.style);
+                const shadowed = self.shadowed;
+                const outer_clock = self.clock;
+                const outer_group = self.in_slide_group;
+                defer {
+                    self.shadowed = shadowed;
+                    self.clock = outer_clock;
+                    self.in_slide_group = outer_group;
+                }
                 if (s.layout) |layout| {
                     var child = s.child;
                     var remaining: usize = 12;
@@ -533,7 +620,9 @@ const Check = struct {
                         self.scroll_ids[self.scroll_count] = id;
                         self.scroll_count += 1;
                     }
+                    if (layout.slides) |slides| try self.slide(slides, child.*, shadowed, in_form);
                 }
+                self.shadowed = s.child.* == .styled and (shadowed or s.layout != null);
                 try self.walk(s.child[0..1], depth + 1, in_form);
             },
             .divider => {},
@@ -643,13 +732,18 @@ pub fn validate(app: App) !void {
     if (app.pages.len == 0) return error.MissingPage;
     var c = Check{ .app = app };
     for (app.navigation) |l| try c.link(l);
+    var pages: SlideDocument = .{};
     for (app.pages, 0..) |p, i| {
         try local(p.path);
         try name(p.title);
         if (pageFor(app, p.path) != i or std.mem.eql(u8, p.path, "/index.html")) return error.DuplicatePage;
+        c.slides = .{};
         try c.walk(p.children, 0, false);
+        pages.clocks |= c.slides.clocks;
     }
+    c.slides = .{};
     try c.walk(app.panel, 0, false);
+    try pages.combine(c.slides);
     // Command targets use recursive lookup only after the depth check.
     try interactions.validate(app);
 }
@@ -1482,4 +1576,99 @@ test "bounded group retains edit, rejects empty ranges and clears hidden focus" 
     state.setViewportWidth(app, 859.9);
     try t.expectEqualStrings("Draft", state.currentValue(app, 9));
     try t.expectError(error.InvalidVisibility, (Layout{ .visible_from = 420, .visible_below = 420 }).check(.{ .row = &.{} }));
+}
+
+test "slideshows validate per rendered document and keep ordinary apps unchanged" {
+    const t = std.testing;
+    @setEvalBranchQuota(10000);
+    const labels = comptime [_]Node{ .{ .caption = "One" }, .{ .caption = "Two" } };
+    const layers = comptime [_]Node{ .{ .image = .{ .src = "/a.png", .alt = "A" } }, .{ .image = .{ .src = "/b.png", .alt = "B" } } };
+    const images = comptime arrange(.{ .slides = .images }, .{ .column = &layers });
+    const captions = comptime arrange(.{ .slides = .captions }, .{ .column = &labels });
+    const dots = comptime arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &labels });
+    const first = comptime arrange(.{ .slides = .{ .dots = .{ .initial = 0 } } }, .{ .row = &labels });
+    const clock: Layout = .{ .slides = .{ .clock = .{ .count = 2 } } };
+    // Two responsive presentations share one clock; only one selects a slide.
+    const show = comptime arrange(clock, .{ .column = &.{
+        arrange(.{ .collapse_below = 600 }, .{ .row = &.{ images, .{ .column = &.{ captions, first } } } }),
+        .{ .card = &.{ images, captions, dots } },
+    } });
+    const fragment = comptime Node{ .fragment = .{ .id = "burin-frame-0", .children = &.{} } };
+    var one: [1]Page = undefined;
+    const page = struct {
+        fn app(pages: *[1]Page, children: []const Node, panel: []const Node) App {
+            pages[0] = .{ .path = "/", .title = "S", .children = children };
+            return .{ .name = "S", .pages = pages, .panel = panel };
+        }
+    }.app;
+    try validate(page(&one, &.{show}, &.{}));
+    try validate(page(&one, &.{.{ .disclosure = .{ .summary = "More", .children = &.{show} } }}, &.{.{ .text = "Panel" }}));
+    try validate(.{ .name = "S", .pages = &.{
+        .{ .path = "/", .title = "A", .children = &.{show} },
+        .{ .path = "/b", .title = "B", .children = &.{show} },
+    } });
+    // Slides reserve no fragment IDs, with or without a clock.
+    try validate(page(&one, &.{fragment}, &.{fragment}));
+    try validate(page(&one, &.{ fragment, show }, &.{fragment}));
+    try validate(page(&one, &.{fragment}, &.{show}));
+    try validate(page(&one, &.{arrange(.{ .slides = .{ .clock = .{ .count = 2, .interval_ms = std.math.maxInt(u32) / 2 } } }, .{ .row = &.{} })}, &.{}));
+
+    const misplaced = [_][]const Node{
+        &.{captions},
+        &.{arrange(clock, .{ .row = &.{arrange(clock, .{ .row = &.{} })} })},
+        &.{arrange(clock, .{ .row = &.{arrange(.{ .slides = .captions }, .{ .column = &.{ captions, .{ .caption = "Two" } } })} })},
+        &.{arrange(clock, .{ .row = &.{arrange(.{ .collapse_below = 600 }, captions)} })},
+        &.{arrange(clock, .{ .row = &.{.{ .form = .{ .action = "/", .children = &.{dots} } }} })},
+    };
+    for (misplaced) |children| try t.expectError(error.MisplacedSlides, validate(page(&one, children, &.{})));
+    const invalid = [_]Node{
+        arrange(clock, .{ .row = &.{arrange(.{ .slides = .captions }, .{ .column = labels[0..1] })} }),
+        arrange(.{ .slides = .{ .clock = .{ .count = 3 } } }, .{ .row = &.{dots} }),
+        arrange(.{ .slides = .{ .clock = .{ .count = 32, .interval_ms = std.math.maxInt(u32) / 16, .fade_ms = 0 } } }, .{ .row = &.{} }),
+        arrange(.{ .slides = .{ .clock = .{ .count = 2, .fade_ms = 6000 } } }, .{ .row = &.{} }),
+        arrange(clock, .{ .row = &.{arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &.{ styled(.{}, .{ .caption = "One" }), .{ .caption = "Two" } } })} }),
+    };
+    for (invalid) |node| try t.expectError(error.InvalidSlides, validate(page(&one, &.{node}, &.{})));
+    try t.expectError(error.EmptyName, validate(page(&one, &.{arrange(clock, .{ .row = &.{arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &.{ .{ .caption = " " }, .{ .caption = "Two" } } })} })}, &.{})));
+    try t.expectError(error.CompetingSlideClocks, validate(page(&one, &.{ show, show }, &.{})));
+    try t.expectError(error.CompetingSlideClocks, validate(page(&one, &.{show}, &.{show})));
+    try t.expectError(error.DuplicateInitialSlide, validate(page(&one, &.{arrange(clock, .{ .row = &.{ first, first } })}, &.{})));
+    // A clock on one page competes with a panel clock on every route.
+    try t.expectError(error.CompetingSlideClocks, validate(.{ .name = "S", .pages = &.{
+        .{ .path = "/", .title = "A", .children = &.{} },
+        .{ .path = "/b", .title = "B", .children = &.{show} },
+    }, .panel = &.{arrange(clock, .{ .row = &.{} })} }));
+}
+
+test "seeded slideshow timing and lengths match their arithmetic contract" {
+    var prng = std.Random.DefaultPrng.init(0x51_1de5);
+    const random = prng.random();
+    var labels: [40]Node = undefined;
+    for (&labels) |*label| label.* = .{ .caption = "Slide" };
+    for (0..2000) |_| {
+        const count = random.uintAtMost(u8, 40);
+        const interval = switch (random.uintLessThan(u8, 3)) {
+            0 => random.int(u32),
+            1 => random.uintAtMost(u32, 20000),
+            else => std.math.maxInt(u32) / @max(1, @as(u32, count)) +| random.uintAtMost(u32, 1),
+        };
+        const fade = random.int(u16);
+        const length = if (random.boolean()) @min(count, 40) else random.uintAtMost(u8, 40);
+        const initial: ?u8 = if (random.boolean()) random.uintAtMost(u8, 41) else null;
+        const group = Node{ .row = labels[0..length] };
+        const dots = arrangeRuntime(.{ .slides = .{ .dots = .{ .initial = initial } } }, &group);
+        const body = Node{ .column = (&dots)[0..1] };
+        const show = arrangeRuntime(.{ .slides = .{ .clock = .{ .count = count, .interval_ms = interval, .fade_ms = fade } } }, &body);
+        const app: App = .{ .name = "S", .pages = &.{.{ .path = "/", .title = "S", .children = (&show)[0..1] }} };
+        const cycle = @as(u64, count) * interval;
+        const ok = count >= 2 and count <= 32 and fade < interval and cycle <= std.math.maxInt(u32) and
+            length == count and (initial orelse 0) < length;
+        const first = validate(app);
+        // Validation is pure, so a replay reports the same outcome.
+        try std.testing.expectEqual(first, validate(app));
+        if (first) |_| try std.testing.expect(ok) else |err| {
+            try std.testing.expect(!ok);
+            try std.testing.expectEqual(error.InvalidSlides, err);
+        }
+    }
 }
