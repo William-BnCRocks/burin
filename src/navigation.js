@@ -74,7 +74,7 @@
     // Offsets still clamped by images without dimensions, and where each region
     // was left. Until the reader moves one, leaving the view keeps its target.
     let pending = new Map();
-    let unfollow = () => {};
+    let unfollow = () => {}, unwatch = () => {};
     const position = el => el === window ? [scrollX, scrollY] : [el.scrollLeft, el.scrollTop];
     const near = (a, b) => Math.abs(a[0] - b[0]) < 1 && Math.abs(a[1] - b[1]) < 1;
     function snapshot() {
@@ -97,31 +97,48 @@
             if (near(clamped.at, clamped.pos)) pending.delete(el);
         }
     }
-    // Retry as this view's images load or fail. Reader input, the last image
-    // or ten seconds stop it. Leaving the view or a fragment also forgets it.
+    // Scrolling input states where the reader wants to be even when nothing
+    // can move, such as a wheel at a clamped edge or a pan the browser took.
+    const scrolling = event => event.type === "wheel" || event.type === "pointercancel" ||
+        event.type === "keydown" && !event.altKey && !event.ctrlKey && !event.metaKey &&
+        /^(Arrow(Up|Down|Left|Right)|Page(Up|Down)|Home|End| )$/.test(event.key) &&
+        !event.target.closest?.("input, textarea, select, button, [contenteditable]");
+    // Retry as this view's images load or fail. The last image or ten seconds
+    // stop it, as does any reader input, so the view holds still under it.
+    // Scrolling input also drops the targets. Other input keeps them, so a
+    // link activated or Back taken before anything moves still saves them.
+    // Leaving the view or a fragment forgets them as well.
     function follow() {
+        if (!pending.size) return;
         const images = Array.from(main.querySelectorAll("img"));
-        if (!pending.size || images.every(img => img.complete)) return;
-        const done = new AbortController();
-        const options = { capture: true, passive: true, signal: done.signal };
+        const watch = new AbortController(), wait = new AbortController();
+        const options = { capture: true, passive: true };
+        let timer;
         const stop = () => {
             clearTimeout(timer);
-            done.abort();
+            wait.abort();
         };
-        const timer = setTimeout(stop, 10000);
         const loaded = event => {
             if (!(event.target instanceof HTMLImageElement)) return;
             settle();
-            if (!pending.size || images.every(img => img.complete)) stop();
+            if (!pending.size) forget();
+            else if (images.every(img => img.complete)) stop();
         };
-        for (const type of ["keydown", "pointerdown", "touchstart", "wheel"])
-            addEventListener(type, stop, options);
-        main.addEventListener("load", loaded, options);
-        main.addEventListener("error", loaded, options);
+        for (const type of ["keydown", "pointerdown", "pointercancel", "wheel"])
+            addEventListener(type, event => scrolling(event) ? forget() : stop(), { ...options, signal: watch.signal });
+        if (images.some(img => !img.complete)) {
+            timer = setTimeout(stop, 10000);
+            main.addEventListener("load", loaded, { ...options, signal: wait.signal });
+            main.addEventListener("error", loaded, { ...options, signal: wait.signal });
+        }
         unfollow = stop;
+        unwatch = () => {
+            stop();
+            watch.abort();
+        };
     }
     function forget() {
-        unfollow();
+        unwatch();
         pending = new Map();
     }
     addEventListener("pagehide", () => unfollow());
@@ -156,6 +173,9 @@
             forget();
             if (!back) history.replaceState({ ...history.state, burin: outgoing }, "");
             if (!render(url)) return false;
+            // Once Wasm replaces the view, Burin restores both the page and its panes.
+            // Browser restoration after popstate would overwrite a canceled offset.
+            history.scrollRestoration = "manual";
             if (back) {
                 recent.delete(entry);
                 recent.set(entry, outgoing);

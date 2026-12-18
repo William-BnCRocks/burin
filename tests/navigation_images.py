@@ -144,6 +144,65 @@ def exercise(browser, origin):
     wait_for(f"scrollY === 900 && document.querySelector('{PANE}').scrollTop === 700")
     print("stale route and saved history state passed")
 
+    # Scrolling input at the clamped top drops the targets though nothing
+    # moved. Leaving again saves where the reader is, so Back with the images
+    # now cached does not revive the old offsets.
+    for kind, gesture in (("wheel", lambda: page.mouse.wheel(0, -40)), ("keydown", lambda: page.keyboard.press("Home"))):
+        scrolled()
+        back_pending()
+        assert offsets() == [0, 0], offsets()
+        page.mouse.move(400, 400)
+        page.evaluate("type => { window.sawInput = false; addEventListener(type, () => sawInput = true, {once: true, capture: true}) }", kind)
+        gesture()
+        wait_for("sawInput")
+        page.evaluate("settled = 0")
+        release("tall.png")
+        release("pane.png")
+        wait_for("settled >= 2")
+        quiet()
+        assert offsets() == [0, 0], (kind, offsets())
+        page.get_by_role("link", name="Other", exact=True).evaluate("a => a.click()")
+        expect(page).to_have_title("Other")
+        page.go_back()
+        expect(page).to_have_title("Overview")
+        wait_for("[...document.images].every(img => img.complete && img.naturalHeight)")
+        quiet()
+        assert offsets() == [0, 0], (kind, offsets())
+    print("scrolling input at the clamped top passed")
+
+    # Other input only stops following. Leaving before anything moves, here by
+    # a pointer activating a link, keeps the intended offsets for Back.
+    scrolled()
+    back_pending()
+    page.get_by_role("link", name="Other", exact=True).click()
+    expect(page).to_have_title("Other")
+    release("tall.png")
+    release("pane.png")
+    page.go_back()
+    expect(page).to_have_title("Overview")
+    wait_for(f"scrollY === 900 && document.querySelector('{PANE}').scrollTop === 700")
+    print("pointer link activation passed")
+
+    # Likewise for input that starts Back: the shortcut's keydown or the mouse
+    # Back button. Untrusted copies stand in so the browser itself stays put.
+    for event in ("new KeyboardEvent('keydown', {key: 'ArrowLeft', altKey: true, bubbles: true})",
+                  "new PointerEvent('pointerdown', {button: 3, buttons: 8, bubbles: true})"):
+        page.get_by_role("link", name="Other", exact=True).evaluate("a => a.click()")
+        expect(page).to_have_title("Other")
+        page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+        expect(page).to_have_title("Overview")
+        scrolled()
+        back_pending()
+        page.evaluate(f"document.activeElement.dispatchEvent({event})")
+        page.go_back()
+        expect(page).to_have_title("Other")
+        release("tall.png")
+        release("pane.png")
+        page.go_forward()
+        expect(page).to_have_title("Overview")
+        wait_for(f"scrollY === 900 && document.querySelector('{PANE}').scrollTop === 700")
+    print("input before Back passed")
+
     # A failed image ends its own wait without blocking the other region.
     back_pending()
     page.evaluate("settled = 0")

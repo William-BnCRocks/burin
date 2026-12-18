@@ -42,6 +42,34 @@ const panel_photo = ui.Node{ .image = .{
     .height = 32,
 } };
 
+// A length an image leaves out follows its own ratio, never the flex line.
+// The wide image is 160x80 and the banner 800x400. The cell is declared 2:1.
+const wide = "/assets/wide.webp";
+const wide_cell: ui.Sprite = .{ .columns = 4, .rows = 3, .column = 3, .row = 2, .cell_width = 2, .cell_height = 1 };
+
+const sizing_column = ui.arrange(.{ .tracks = &.{ .{ .fixed = 400 }, .{ .weight = 1 } }, .collapse_below = 700 }, .{ .row = &.{
+    .{ .column = &.{
+        .{ .image = .{ .src = wide, .alt = "Cover by height", .height = 40, .fit = .cover } },
+        .{ .image = .{ .src = wide, .alt = "Contain by height", .height = 40 } },
+        .{ .image = .{ .src = wide, .alt = "By width", .width = 100 } },
+        .{ .image = .{ .src = wide, .alt = "Natural" } },
+        .{ .image = .{ .src = "/assets/banner.webp", .alt = "Clamped natural" } },
+        .{ .image = .{ .src = "/assets/icons.webp", .alt = "Sprite by height", .height = 40, .fit = .cover, .sprite = wide_cell } },
+        .{ .image = .{ .src = "/assets/icons.webp", .alt = "Sprite by width", .width = 60, .sprite = wide_cell } },
+    } },
+    .{ .text = "Images keep their ratio in a 400px column." },
+} });
+
+const sizing_tracks = ui.arrange(.{ .tracks = &.{ .{ .fixed = 120 }, .{ .weight = 1 } }, .collapse_below = 700 }, .{ .row = &.{
+    .{ .image = .{ .src = wide, .alt = "Track natural" } },
+    .{ .image = .{ .src = wide, .alt = "Track by height", .height = 100 } },
+} });
+
+const sizing_row = ui.Node{ .row = &.{
+    .{ .image = .{ .src = wide, .alt = "Row by width", .width = 40 } },
+    .{ .image = .{ .src = wide, .alt = "Row by height", .height = 80 } },
+} };
+
 pub const app: ui.App = .{
     .name = "Media",
     .max_width = 960,
@@ -64,6 +92,10 @@ pub const app: ui.App = .{
             sample_image,
             icon_figure,
             route_sprite,
+            .{ .title = "Sizing" },
+            sizing_column,
+            sizing_tracks,
+            sizing_row,
         } },
         .{ .path = "/gallery/detail.html", .title = "Detail", .children = &.{
             .{ .heading = "Detail" },

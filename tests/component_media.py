@@ -1,4 +1,4 @@
-"""Verify Burin WebP media, WOFF2 font faces, letter spacing, and SVG sprites in real Chromium.
+"""Verify Burin WebP media, ratio sizing, WOFF2 font faces, letter spacing, and SVG sprites in real Chromium.
 
 Requires pip dependencies:
     pip install playwright Pillow fonttools brotli
@@ -26,6 +26,7 @@ ROOT_SPRITE_RGB = (212, 154, 26)
 GALLERY_SPRITE_RGB = (138, 52, 201)
 ROOT_PANEL_PHOTO_RGB = (28, 148, 138)
 GALLERY_PANEL_PHOTO_RGB = (196, 62, 148)
+WIDE_RGB = (52, 120, 88)
 CELL_COLORS = (
     "#c93838", "#3b6fc2", "#c88a22", "#6b47b8",
     "#b8478a", "#3f7d8c", "#9c5a2d", "#55606e",
@@ -111,6 +112,8 @@ def stage_site(source, dest):
     write_icons_webp(gallery_assets / "sprite.webp", GALLERY_SPRITE_RGB)
     write_solid_webp(assets / "panel.webp", (32, 32), ROOT_PANEL_PHOTO_RGB)
     write_solid_webp(gallery_assets / "panel.webp", (32, 32), GALLERY_PANEL_PHOTO_RGB)
+    write_solid_webp(assets / "wide.webp", (160, 80), WIDE_RGB)
+    write_solid_webp(assets / "banner.webp", (800, 400), WIDE_RGB)
     transcode_woff2(find_dejavu(("DejaVuSerif.ttf", "DejaVuSans.ttf", "DejaVuSansMono.ttf")), fonts / "book.woff2")
     transcode_woff2(find_dejavu(("DejaVuSans-Bold.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSans.ttf")), fonts / "display.woff2")
 
@@ -286,6 +289,79 @@ def check_media(page, origin):
             assert all(abs(a - b) <= 2 for a, b in zip(rgb, LAST_CELL_RGB)), ((x, y), rgb, LAST_CELL_RGB)
 
 
+def check_sizing(page, tracked):
+    """A missing length follows the image's ratio, not the flex line, without
+    breaking tracks, row alignment or narrow columns."""
+    page.wait_for_function("[...document.querySelectorAll('main img')].every(img => img.complete && img.naturalWidth)")
+    boxes = page.evaluate("""() => {
+        const out = {};
+        for (const el of document.querySelectorAll("main [data-burin-fit]")) {
+            const r = el.getBoundingClientRect();
+            const p = el.parentElement, pr = p.getBoundingClientRect(), cs = getComputedStyle(p);
+            const name = el.getAttribute("alt") ?? el.getAttribute("aria-label");
+            out[name] = {
+                left: r.left, top: r.top, width: r.width, height: r.height,
+                fit: getComputedStyle(el).objectFit,
+                parent: {
+                    left: pr.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft),
+                    top: pr.top + parseFloat(cs.borderTopWidth) + parseFloat(cs.paddingTop),
+                    width: p.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight),
+                },
+            };
+        }
+        return out;
+    }""")
+
+    def close(a, b):
+        return abs(a - b) < 0.5
+
+    def size(name, width, height):
+        box = boxes[name]
+        assert close(box["width"], width) and close(box["height"], height), (name, box, width, height)
+        return box
+
+    # The column is far wider than the image, so a stretched box would show.
+    cover = size("Cover by height", 80, 40)
+    column = cover["parent"]
+    assert close(column["width"], 400) if tracked else column["width"] > 300, column
+    assert cover["fit"] == "cover", cover
+    size("Contain by height", 80, 40)
+    size("By width", 100, 50)
+    size("Natural", 160, 80)
+    size("Sprite by height", 80, 40)
+    size("Sprite by width", 60, 30)
+    # A natural size wider than the column shrinks to it at the same ratio.
+    clamped = size("Clamped natural", column["width"], column["width"] / 2)
+    assert column["width"] < 800, column
+    for name in ("Cover by height", "Contain by height", "By width", "Natural", "Clamped natural",
+                 "Sprite by height", "Sprite by width"):
+        assert close(boxes[name]["left"], column["left"]), (name, boxes[name])
+    assert clamped["parent"] == column, clamped
+
+    # Tracks still size their own axis. Collapsed, they are natural again.
+    track = size("Track natural", 120 if tracked else 160, 60 if tracked else 80)
+    assert close(track["left"], track["parent"]["left"]) and close(track["top"], track["parent"]["top"]), track
+    tall = boxes["Track by height"]
+    assert close(tall["height"], 100), tall
+    if tracked:
+        row = track["parent"]
+        assert close(tall["left"] + tall["width"], row["left"] + row["width"]) and tall["width"] > 200, tall
+    else:
+        size("Track by height", 200, 100)
+
+    # An ordinary row still centres its items across the line.
+    small = size("Row by width", 40, 20)
+    large = size("Row by height", 160, 80)
+    assert close(small["top"] + 10, large["top"] + 40), (small, large)
+
+    sprite = page.locator("main").get_by_role("img", name="Sprite by height", exact=True)
+    with Image.open(BytesIO(sprite.screenshot(animations="disabled"))) as shot:
+        assert shot.size[0] in (80, 81) and shot.size[1] in (40, 41), shot.size
+        rgb_shot = shot.convert("RGB")
+        for point in ((4, 4), (40, 20), (75, 35)):
+            assert rgb_close(rgb_shot.getpixel(point), LAST_CELL_RGB), (point, rgb_shot.getpixel(point))
+
+
 def exercise(browser, origin, mode, label, viewport):
     enhanced = mode == "enhanced-wasm"
     page = browser.new_page(
@@ -316,6 +392,8 @@ def exercise(browser, origin, mode, label, viewport):
     if enhanced:
         expect(main).to_have_attribute("data-burin-ready", "")
     check_media(page, origin)
+    tracked = viewport["width"] >= 700
+    check_sizing(page, tracked)
 
     required = {
         "/_burin/components.css": "text/css",
@@ -363,6 +441,7 @@ def exercise(browser, origin, mode, label, viewport):
     expect(main).to_contain_text("Media specimen")
     page.wait_for_load_state("load")
     check_media(page, origin)
+    check_sizing(page, tracked)
 
     capture_pixels(panel, 32, [(16, 16)], ROOT_PANEL_PHOTO_RGB)
     assert not errors, errors

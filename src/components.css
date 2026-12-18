@@ -63,5 +63,10 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 .burin [data-burin-scroll]:focus-visible { outline-offset: -3px }
 .burin figure { margin: 0; min-width: 0 }
 .burin [data-burin-fit] { display: block; max-width: 100%; overflow: hidden; object-fit: contain }
+/* A flex line would stretch a missing length. Derive it from the natural
+   ratio instead, as an auto size would outside flex. A sprite has only its
+   viewBox ratio, so it needs the other length to have a size at all. */
+.burin [data-burin-fit]:is(img, [height]):not([width]) { width: fit-content }
+.burin [data-burin-fit]:is(img, [width]):not([height]) { height: fit-content }
 .burin [data-burin-fit="cover"] { object-fit: cover }
 .burin [data-burin-blend="multiply"] { mix-blend-mode: multiply }
