@@ -86,6 +86,8 @@ export fn burin_ui_distribute(children: ?[*]const Layout, sizes: ?[*]f32, count:
 var used: usize = 0;
 var strings: [512 * 1024]u8 = undefined;
 var pos: usize = 0;
+// Sizes a projection through the same walker without touching any buffer.
+var measuring = false;
 fn copy(parts: []const Text) ![*:0]const u8 {
     const start = pos;
     var cursor = start;
@@ -104,6 +106,16 @@ fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void 
 }
 fn emitStyled(role: ui.Role, style_role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui.Style) !void {
     if (used == items.len) return error.Capacity;
+    if (measuring) {
+        // Mirror copy's budget: each of the three strings needs its NUL.
+        const family = if (role == .end) null else ui.typography(app, style_role, style).family;
+        var need = value.len + 2 + if (family) |name| name.len + 1 else 0;
+        for (parts) |part| need += part.len;
+        if (need > strings.len - pos) return error.Capacity;
+        pos += need;
+        used += 1;
+        return;
+    }
     const start = pos;
     errdefer pos = start;
     const text = try copy(parts);
@@ -179,7 +191,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             },
             .column, .card, .row, .list, .list_row => |group| {
                 try emit(ui.nodeRole(n), 0, "", "", style);
-                if (arrangement) |spec| {
+                if (arrangement) |spec| if (!measuring) {
                     layouts[first] = .{
                         .arranged = 1,
                         .scroll_id = spec.scroll_id orelse 0,
@@ -188,37 +200,40 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
                         .viewport = @intFromBool(spec.height == .viewport),
                         .height = if (spec.height == .fixed) spec.height.fixed else 0,
                     };
-                }
+                };
                 try walkTracks(group, if (arrangement) |spec| spec.tracks else &.{});
                 try end();
             },
             inline .text, .title, .caption, .heading => |s, tag| try emit(@field(ui.Role, @tagName(tag)), 0, s, "", style),
         }
         if (wrap) try end();
-        if (used > first and tracks.len != 0) layouts[first].setTrack(tracks[index]);
+        if (used > first and tracks.len != 0 and !measuring) layouts[first].setTrack(tracks[index]);
     }
 }
-fn build() !void {
-    try ui.validate(app);
+fn build(application: ui.App) !void {
+    try ui.validate(application);
+    try project(application);
+}
+fn project(application: ui.App) error{Capacity}!void {
     used = 0;
     pos = 0;
-    try emit(.app, 0, app.name, "", .{});
-    if (app.show_name) {
+    try emit(.app, 0, application.name, "", .{});
+    if (application.show_name) {
         const root = ui.resolve(app, .app, .{});
-        try emit(.text, 0, app.name, "", .{ .foreground = root.foreground, .weight = root.weight, .font_size = root.font_size, .font_family = ui.typography(app, .heading, .{}).family, .alignment = root.alignment });
+        try emit(.text, 0, application.name, "", .{ .foreground = root.foreground, .weight = root.weight, .font_size = root.font_size, .font_family = ui.typography(app, .heading, .{}).family, .alignment = root.alignment });
     }
-    if (app.navigation.len > 0) {
+    if (application.navigation.len > 0) {
         try emit(.nav, 0, "", "", .{});
-        for (app.navigation) |l| try link(l, .{});
+        for (application.navigation) |l| try link(l, .{});
         try end();
     }
-    const p = app.pages[state.page];
+    const p = application.pages[state.page];
     try emit(.page, 0, p.title, p.path, .{});
     try walk(p.children);
     try end();
-    if (app.panel.len > 0) {
+    if (application.panel.len > 0) {
         try emit(.panel, 0, "", "", .{});
-        try walk(app.panel);
+        try walk(application.panel);
         try end();
     }
     try end();
@@ -243,16 +258,33 @@ export fn burin_ui_set_viewport_width(width: f32) c_int {
     return setViewportWidth(app, width);
 }
 fn setViewportWidth(application: ui.App, width: f32) c_int {
+    return resize(application, width) catch 0;
+}
+/// Capacity means the width was rejected and nothing changed: the previous
+/// width, focus, commands and element projection all remain current.
+fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     if (!std.math.isFinite(width) or width <= 0 or state.viewport_width == width) return 0;
     if (state.page >= application.pages.len) return 0;
     ui.validate(application) catch return 0;
     const old = state.viewport_width;
+    const dirty = changed(application.pages[state.page].children, old, width) or changed(application.panel, old, width);
+    if (dirty) try fits(application, width);
     command_host.current.resize(application, &state, width);
-    return @intFromBool(changed(application.pages[state.page].children, old, width) or changed(application.panel, old, width));
+    return @intFromBool(dirty);
+}
+fn fits(application: ui.App, width: f32) error{Capacity}!void {
+    const saved = .{ state.viewport_width, used, pos };
+    defer {
+        state.viewport_width, used, pos = saved;
+        measuring = false;
+    }
+    state.viewport_width = width;
+    measuring = true;
+    try project(application);
 }
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
-    build() catch {
+    build(app) catch {
         used = 0;
         pos = 0;
         return null;
@@ -452,7 +484,7 @@ test "choices redraw before building elements and preserve empty successful opti
     var example = app;
     example.panel = &.{.{ .form = .{ .action = "/save", .children = &controls } }};
     try ui.validate(example);
-    try build();
+    try build(app);
     burin_ui_reset();
     defer burin_ui_reset();
     try t.expect(used == 0 and pos == 0);
@@ -734,4 +766,111 @@ test "required controls validate at every width like browser constraint validati
     try state.edit(example, 1, "x");
     try t.expectEqual(3, try activate(example, 3));
     try t.expectEqualStrings("q=x&go=1", std.mem.span(burin_ui_body()));
+}
+
+const Oversized = struct {
+    const narrow: ui.Node = .{ .column = &.{.{ .form = .{ .action = "/", .children = &.{
+        .{ .link = .{ .id = 1, .label = "Narrow", .path = "/" } },
+        .{ .input = .{ .id = 2, .name = "q", .label = "Query" } },
+    } } }} };
+    var texts: [items.len]ui.Node = @splat(.{ .text = "x" });
+    var label: [strings.len]u8 = undefined;
+    var wide: ui.Node = undefined;
+    var children: [2]ui.Node = undefined;
+    var pages: [1]ui.Page = undefined;
+
+    /// A narrow interactive column and a wide group of `count` texts whose
+    /// last one carries `bytes` bytes.
+    fn tree(count: usize, bytes: usize) ui.App {
+        @memset(&label, 'w');
+        texts = @splat(.{ .text = "x" });
+        if (count != 0) texts[count - 1] = .{ .text = label[0..bytes] };
+        wide = .{ .column = texts[0..count] };
+        children = .{
+            ui.arrangeRuntime(.{ .visible_below = 800 }, &narrow),
+            ui.arrangeRuntime(.{ .visible_from = 800 }, &wide),
+        };
+        pages = .{.{ .path = "/", .title = "Page", .children = &children }};
+        return .{ .name = "Test", .pages = &pages, .commands = &.{.{ .id = 9, .title = "Go", .action = .{ .activate = 1 } }} };
+    }
+    /// Records and string bytes the wide projection needs.
+    fn need(example: ui.App) struct { usize, usize } {
+        const saved = .{ state.viewport_width, used, pos };
+        defer state.viewport_width, used, pos = saved;
+        state.viewport_width = 800;
+        measuring = true;
+        defer measuring = false;
+        project(example) catch return .{ items.len + 1, strings.len + 1 };
+        return .{ used, pos };
+    }
+    /// Mount narrow with focus, an edit and an open palette, reject 800,
+    /// then accept 800 once the wide group shrinks to `fit` texts of `bytes`.
+    /// Returns the records and string bytes of that accepted projection.
+    fn reject(count: usize, bytes: usize, fit: usize, fit_bytes: usize) !struct { usize, usize } {
+        const t = std.testing;
+        burin_ui_reset();
+        const example = tree(count, bytes);
+        try t.expectEqual(1, setViewportWidth(example, 400));
+        try state.edit(example, 2, "kept");
+        const c = &command_host.current;
+        try t.expectEqual(1, c.event(example, &state, 1, 0, ""));
+        state.focus = 1;
+        try build(example);
+        const records = used;
+        const strings_used = pos;
+        var before: [16]Element = undefined;
+        @memcpy(before[0..records], items[0..records]);
+        var text_before: [1024]u8 = undefined;
+        @memcpy(text_before[0..strings_used], strings[0..strings_used]);
+        var layout_before: [16]Layout = undefined;
+        @memcpy(layout_before[0..records], layouts[0..records]);
+        const family = burin_ui_font_family(&items[5]);
+        const palette = .{ c.mode, c.count, c.selected, c.opener, c.activation, c.viewport_width };
+
+        try t.expectError(error.Capacity, resize(example, 800));
+        try t.expectEqual(0, setViewportWidth(example, 800));
+        try t.expectEqual(400, state.viewport_width.?);
+        try t.expectEqual(1, state.focus);
+        try t.expectEqualStrings("kept", state.value(2));
+        try t.expectEqual(palette, .{ c.mode, c.count, c.selected, c.opener, c.activation, c.viewport_width });
+        try t.expect(records == used and strings_used == pos and !measuring);
+        try t.expectEqualSlices(Element, before[0..records], items[0..records]);
+        try t.expectEqualSlices(u8, text_before[0..strings_used], strings[0..strings_used]);
+        try t.expectEqualSlices(Layout, layout_before[0..records], layouts[0..records]);
+        try t.expectEqualStrings("Narrow", std.mem.span(items[5].text));
+        try t.expectEqualStrings("kept", std.mem.span(items[6].value));
+        try t.expectEqual(family, burin_ui_font_family(&items[5]));
+
+        // The narrow tree stays interactive and a later fitting width applies.
+        try t.expectEqual(1, c.event(example, &state, 4, 0, ""));
+        try t.expectEqual(1, try activate(example, 1));
+        try state.edit(example, 2, "again");
+        try t.expectEqual(0, setViewportWidth(example, 700));
+        _ = tree(fit, fit_bytes);
+        try t.expectEqual(1, setViewportWidth(example, 800));
+        try build(example);
+        const accepted = .{ used, pos };
+        try t.expectEqual(ui.Role.end, items[used - 1].role);
+        try t.expectEqual(1, setViewportWidth(example, 400));
+        try build(example);
+        try t.expectEqualStrings("again", std.mem.span(items[6].value));
+        return accepted;
+    }
+};
+
+test "an oversized width is rejected before any mounted state changes" {
+    const t = std.testing;
+    defer burin_ui_reset();
+    burin_ui_reset();
+    // Containers add their END records: the limit counts every record.
+    const records, _ = Oversized.need(Oversized.tree(0, 1));
+    const fit = items.len - records;
+    try t.expectEqual(items.len, (try Oversized.reject(fit + 1, 1, fit, 1))[0]);
+    try t.expectEqual(items.len, (try Oversized.reject(items.len, 1, fit, 1))[0]);
+
+    // String bytes include every NUL, so the largest label fills the pool.
+    _, const bytes = Oversized.need(Oversized.tree(1, 0));
+    const room = strings.len - bytes;
+    try t.expectEqual(strings.len, (try Oversized.reject(1, room + 1, 1, room))[1]);
+    try t.expectEqual(strings.len, (try Oversized.reject(1, strings.len, 1, room))[1]);
 }

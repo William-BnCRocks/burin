@@ -20,6 +20,8 @@ typedef struct BurinElement {
 // Count includes all END records. NULL indicates invalid or oversized tree.
 // Before mounting or resizing, pass the usable width in logical units.
 // Nonzero means the visible tree changed and needs a fresh projection.
+// Zero also rejects a width whose projection would not fit: the previous
+// width, focus, commands and element projection all stay current.
 int burin_ui_set_viewport_width(float width);
 const BurinElement *burin_ui_elements(uint32_t *count);
 // Parallel to the most recent successful element projection. Copy layout
