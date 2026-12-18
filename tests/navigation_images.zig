@@ -2,6 +2,7 @@ const ui = @import("burin").ui;
 
 // Images without dimensions have no height until they load, so a restored
 // offset is clamped both in the viewport and inside the data scroll region.
+// The persistent panel below the view adds its own image to the page height.
 pub const app: ui.App = .{
     .name = "Delayed images",
     .navigation = &.{
@@ -22,5 +23,8 @@ pub const app: ui.App = .{
             .{ .heading = "Other" },
             .{ .image = .{ .src = "/assets/other.png", .alt = "" } },
         } },
+    },
+    .panel = &.{
+        .{ .image = .{ .src = "/assets/aside.png", .alt = "" } },
     },
 };
