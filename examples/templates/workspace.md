@@ -21,6 +21,22 @@ Back to try client navigation. The native library and C header are in
 `zig-out/field/lib` and `zig-out/field/include`. See the [host guide](../navigation.md)
 for mounting the same app on desktop or mobile.
 
+## See three widths at once
+
+```sh
+zig build etch-preview-serve "-Dcomponent-app=examples/templates/workspace.zig" -Dsluice=false
+```
+
+Open the printed address. Expand **Field checklist** in one pane, then choose
+**Sites** in another. All three panes share the disclosure state and route.
+The 390-pixel pane puts controls above the entries. The 768- and 1440-pixel
+panes put them alongside. This [development tool](../etch_preview.md) uses
+Wasm and a browser adapter. The ordinary site above still works without them.
+
+The web checklist can collapse. Native widgets and canvas currently keep
+the checklist expanded. Use a column of text for an always-open checklist
+on every target.
+
 ## Move the controls
 
 By default the controls sit beside the entries in a track 240 to 320 units
