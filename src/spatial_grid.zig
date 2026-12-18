@@ -43,10 +43,15 @@ pub const SpatialGrid = struct {
     entry_count: u32 = 0,
     instance_count: u32 = 0,
 
+    fn tileCount(extent: u32, limit: u32) u32 {
+        assert(extent > 0);
+        return @min(limit, 1 + (extent - 1) / TILE_SIZE);
+    }
+
     pub fn init(viewport_w: u32, viewport_h: u32) SpatialGrid {
         assert(viewport_w > 0 and viewport_h > 0);
-        const cols: u32 = @min(GRID_COLS, (viewport_w + TILE_SIZE - 1) / TILE_SIZE);
-        const rows: u32 = @min(GRID_ROWS, (viewport_h + TILE_SIZE - 1) / TILE_SIZE);
+        const cols: u32 = tileCount(viewport_w, GRID_COLS);
+        const rows: u32 = tileCount(viewport_h, GRID_ROWS);
         assert(cols > 0 and rows > 0);
         assert(@as(usize, cols) * @as(usize, rows) <= MAX_CELLS);
         return .{
@@ -58,14 +63,14 @@ pub const SpatialGrid = struct {
     }
 
     /// Retargets the grid to a new viewport in place, keeping atlas baselines.
-    /// Returns true when the size changed; the bins are then emptied.
+    /// A size change empties the bins and returns true.
     pub fn setViewport(self: *SpatialGrid, viewport_w: u32, viewport_h: u32) bool {
         assert(viewport_w > 0 and viewport_h > 0);
         if (viewport_w == self.viewport_w and viewport_h == self.viewport_h) return false;
         self.viewport_w = viewport_w;
         self.viewport_h = viewport_h;
-        self.cols = @min(GRID_COLS, (viewport_w + TILE_SIZE - 1) / TILE_SIZE);
-        self.rows = @min(GRID_ROWS, (viewport_h + TILE_SIZE - 1) / TILE_SIZE);
+        self.cols = tileCount(viewport_w, GRID_COLS);
+        self.rows = tileCount(viewport_h, GRID_ROWS);
         self.reset();
         return true;
     }
@@ -303,7 +308,7 @@ test "spatial grid viewport retarget respects the cap and empties stale bins" {
     try std.testing.expectEqual(@as(u32, 2), grid.rows);
     try std.testing.expectEqual(@as(usize, 0), grid.queryTile(3, 2).len);
     try std.testing.expect(grid.has_atlas_baseline);
-    try std.testing.expect(grid.setViewport(4000, 3000));
+    try std.testing.expect(grid.setViewport(std.math.maxInt(u32), std.math.maxInt(u32)));
     try std.testing.expectEqual(GRID_COLS, grid.cols);
     try std.testing.expectEqual(GRID_ROWS, grid.rows);
     try std.testing.expect(grid.setViewport(129, 99));
