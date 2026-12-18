@@ -192,8 +192,13 @@ int main(void) {
     assert(GetFocus() == command_target(v, 6) && submitted == saved);
     check(v, 950, expected);
     submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
+    // BM_CLICK presses the native button, which takes focus like a real click.
+    assert(GetFocus() == command_target(v, 4));
+    // A focused palette button keeps its control and focus across a reflow.
+    HWND palette = command_target(v, 6);
+    SetFocus(palette);
     check(v, 599, ++expected);
-    assert(GetFocus() == command_target(v, 6));
+    assert(command_target(v, 6) == palette && GetFocus() == palette);
     key('J', TRUE);
     assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == command_target(v, 6));
     // Paging from the palette button scrolls at most; it never activates.
