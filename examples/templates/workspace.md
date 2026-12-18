@@ -1,67 +1,51 @@
-# Workspace template
+# A workspace you can copy
 
-[workspace.zig](workspace.zig) is a two-page field journal: a heading, page links and a
-note form, then the page's entries. It uses only `@import("burin").ui`, so you can copy
-the file into any project that depends on Burin and own it from then on. It needs no
-HTML, CSS or JavaScript of your own.
+[workspace.zig](workspace.zig) is an editable field journal with two pages, links,
+a checklist and a set of entries. Copy the file into a project that imports
+Burin. Its `page` and `controls` functions are ordinary Zig functions. They belong
+to the example. You can rename or delete them.
 
-## Build and serve
+## Run it
 
-From a Burin checkout with Zig 0.17.1:
+From the Burin checkout with Zig 0.17.1, build the website and native library
+from the same file.
 
 ```sh
-zig build navigation components -Dcomponent-app=examples/templates/workspace.zig -Dsluice=false -j2 --prefix zig-out/journal
-python3 -m http.server 8765 --bind 127.0.0.1 --directory zig-out/journal/mail
+zig build navigation components -Dcomponent-app=examples/templates/workspace.zig -Dout-dir=journal -Dsluice=false -j2 --prefix zig-out/field
+python3 -m http.server 8765 --bind 127.0.0.1 --directory zig-out/field/journal
 ```
 
-Visit http://127.0.0.1:8765/ and http://127.0.0.1:8765/sites.html. The same command
-installs the native library in `zig-out/journal/lib` and its header in `zig-out/journal/include`.
-Use a fresh `--prefix` for each app. The form posts to `/notes`, which a
-static host can't save. Point `action` at your own endpoint.
+Open [Today](http://127.0.0.1:8765/) and follow **Sites**. Both pages work on
+a static host with scripts disabled. With Wasm loaded, follow a link and use
+Back to try client navigation. The native library and C header are in
+`zig-out/field/lib` and `zig-out/field/include`. See the [host guide](../navigation.md)
+for mounting the same app on desktop or mobile.
 
-## Copy
+## Move the controls
 
-1. Copy `workspace.zig` into your project and import Burin as the `burin` module.
-2. Rename `app.name`, the routes, the palette constants and the entries.
-3. Keep `pub const app: ui.App`. The build reads only that declaration.
+By default the controls sit beside the entries in a track 240 to 320 units
+wide. Below 720 units they stack above the entries. To use a different layout,
+replace the `ui.arrange(...)` line inside `page` with one of these expressions.
 
-## Change
+| Placement | Replacement after the heading |
+| --- | --- |
+| Above | `controls(here), .{ .column = content },` |
+| Below | `.{ .column = content }, controls(here),` |
+| Omit | `.{ .column = content },` |
 
-Everything is ordinary Zig data in the file:
+To put the controls on the right, swap both the tracks and the children of
+the row. They then follow the entries on narrow screens. Reading and keyboard
+order follow the tree. For different layouts on the two pages, write either
+`ui.Page` inline. A page without any links still has its own URL.
 
-* **Palette and spacing.** `moss`, `bark`, `lichen` and `space` are plain constants. `app.tokens`
-  and `app.styles` set the outer padding, gaps, minimum heights and radii explicitly, so
-  changes to Burin's defaults don't move the layout.
-* **Pages.** Add a `Route` with its own `id` block, for example `.id = 30`, and add a
-  `page(...)` call. Then give `controls` a third link at `here.id + 5`. Each page derives
-  IDs from its own block, so the controls are declared once and still get distinct IDs.
-  A clash fails the build with `error: InvalidId` before any pages are written.
-* **Placement.** `page` places the controls beside the content in a start track of
-  240 to 320 units. Below 720 units the row collapses into a single column with the
-  controls on top. To move them, replace the `ui.arrange(...)` line in `page`:
+## Change the design
 
-  | Placement | Line after `.{ .heading = heading },` |
-  | --- | --- |
-  | Beside (as shipped) | `ui.arrange(.{ .collapse_below = 720, .tracks = ... }, .{ .row = &.{ controls(here), .{ .column = content } } }),` |
-  | Above | `controls(here), .{ .column = content },` |
-  | Below | `.{ .column = content }, controls(here),` |
-  | Omitted | `.{ .column = content },` |
-
-  To put them beside the content on the end side, swap both the row children and the two
-  tracks. On narrow screens they then stack below the content.
-  Keyboard and reading order follow source order: heading, links, note field,
-  button, then entries. In "below" the entries come first.
-  You can lay out each page differently by giving `page` a second composition or building its `ui.Page` inline.
-
-## Remove
-
-* Delete a page by removing its `Route`, its `page(...)` call and its link in `controls`.
-* Drop the form by deleting the `.form` node. The links stay.
-* Drop all controls with the "Omitted" line above. `controls` and `link` then go unused
-  and can be deleted.
-
-## Limits
-
-* Each page owns its own note field, so a draft does not carry over when you switch pages.
-* `app.name` is still shown above the page in this Burin version. It is expected to become
-  metadata only, which would leave the page heading as the top visible heading.
+- Edit the colors and spacing at the top of the file. The hover rule applies
+  to web links. Keyboard focus keeps its own outline.
+- Replace the `.heading` node with your own row, logo, links or other controls,
+  or remove it entirely. The app name supplies metadata.
+- To add a page, give its `Route` a free block of IDs such as 30, add a
+  `page(...)` to `app.pages`, then add a link with `here.id + 3` in `controls`.
+  The existing links use offsets 1 and 2. Burin rejects duplicate control IDs.
+- To start with a blank page, keep `name`, `pages`, one page's `path` and
+  `title`, and an empty `children = &.{}`. All styles and tokens are optional.

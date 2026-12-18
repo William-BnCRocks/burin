@@ -1,4 +1,4 @@
-//! Two-page field journal workspace. Copy, rename and edit; see workspace.md.
+//! Copy the field journal and edit its layout. See workspace.md.
 const ui = @import("burin").ui;
 
 // Project-owned palette and spacing. Nothing outside this file reads them.
@@ -7,8 +7,7 @@ const bark = 0x7a5530ff;
 const lichen = 0xe3ece6ff;
 const space = 16;
 
-/// A page and the first of the ten IDs it owns. Its links use id + 1 and
-/// id + 2, its form id + 3 and id + 4, so every page gets distinct IDs.
+/// Each page reserves ten IDs. Its two links use id + 1 and id + 2.
 const Route = struct { id: u32, path: []const u8, label: []const u8 };
 const today: Route = .{ .id = 10, .path = "/", .label = "Today" };
 const sites: Route = .{ .id = 20, .path = "/sites.html", .label = "Sites" };
@@ -17,14 +16,12 @@ fn link(comptime id: u32, comptime to: Route, comptime here: Route) ui.Node {
     return .{ .link = .{ .id = id, .label = to.label, .path = to.path, .active = to.id == here.id } };
 }
 
-/// Links to both pages and a note form, declared once for every page.
+/// Move this group anywhere on either page, or leave it out.
 fn controls(comptime here: Route) ui.Node {
     return ui.styled(.{ .background = lichen, .padding = space, .radius = 12, .gap = 12 }, .{ .column = &.{
         .{ .row = &.{ link(here.id + 1, today, here), link(here.id + 2, sites, here) } },
-        .{ .form = .{ .action = "/notes", .children = &.{
-            .{ .hidden = .{ .name = "page", .value = here.label } },
-            .{ .textarea = .{ .id = here.id + 3, .name = "note", .label = "New note", .placeholder = "What did you see?", .required = true } },
-            .{ .submit = .{ .id = here.id + 4, .label = "Add note", .name = "intent", .value = "add" } },
+        .{ .disclosure = .{ .summary = "Field checklist", .children = &.{
+            .{ .text = "Pack binoculars, a notebook and a tide table. Stay on the paths near nesting birds." },
         } } },
     } });
 }
@@ -56,9 +53,7 @@ pub const app: ui.App = .{
         .{ .role = .heading, .style = .{ .font_size = 30 } },
         .{ .role = .column, .style = .{ .gap = 12, .padding = 0 } },
         .{ .role = .card, .style = .{ .padding = space, .radius = 12, .gap = 6 } },
-        .{ .role = .link, .style = .{ .min_height = 44 } },
-        .{ .role = .textarea, .style = .{ .min_height = 96, .padding = 10 } },
-        .{ .role = .submit, .style = .{ .min_height = 44, .radius = 8 } },
+        .{ .role = .link, .style = .{ .min_height = 44, .padding = 8, .radius = 6, .underline = true, .hover = .{ .foreground = 0xffffffff, .background = moss, .underline = false } } },
     },
     .pages = &.{
         page(today, "Today at the marsh", &.{

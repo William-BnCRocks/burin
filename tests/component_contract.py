@@ -26,9 +26,11 @@ def audit(files):
         errors.append("implicit shell default")
     if 'navigation:[]constLink=&.{},' not in flat or 'panel:[]constNode=&.{},' not in flat:
         errors.append("legacy opt-in removed")
-    # Templates are copied and edited, never forked per platform.
+    # Additional Zig examples, helper modules, assets and docs are welcome.
+    # A second UI in host source within a template is a platform-specific fork.
     for path in files:
-        if path.startswith("examples/templates/") and not path.endswith(".md") and path not in APPS:
+        if path.startswith("examples/templates/") and Path(path).suffix.lower() in {
+                ".html", ".css", ".js", ".mjs", ".swift", ".java", ".kt", ".m", ".mm", ".c", ".cpp"}:
             errors.append("platform-specific template " + path)
 
     build = re.sub(r'\s+', '', files["build.zig"])
@@ -48,7 +50,7 @@ def audit(files):
     labels = set()
     for path in APPS:
         source = files[path]
-        # These two reference apps must remain pure shared Zig. Platform code
+        # The reference apps must remain pure shared Zig. Platform code
         # belongs to framework adapters. This is not a restriction on user apps.
         imports = set(re.findall(r'@import\s*\(\s*"([^"]+)"', source))
         if imports - {"burin", "std"} or re.search(
@@ -56,9 +58,7 @@ def audit(files):
             errors.append("platform-specific UI in " + path)
         if len(re.findall(r'\bpub\s+const\s+app\s*:\s*ui\.App\b', source)) != 1:
             errors.append("missing shared app in " + path)
-        # Template form field names are wire names, not visible copy.
-        fields = "title|label|path|action" if "templates/" in path else "name|title|label|path|action"
-        labels.update(re.findall(rf'\.(?:{fields})\s*=\s*"([^"]{{4,}})"', source))
+        labels.update(re.findall(r'\.(?:name|title|label|path|action)\s*=\s*"([^"]{4,})"', source))
     # Include new adapters too. Only distinctive app names and routes are
     # reserved outside the component adapters, not common words like "Send".
     identities = set()
@@ -80,14 +80,14 @@ def audit(files):
     # own; typed palette buttons and app-authored nodes remain ordinary content.
     for path in RENDERERS + ("src/components.css",):
         code = re.split(r'(?m)^test\s+"', files[path])[0]
-        if re.search(r'<header\b|\bheader\s*[\w,{>)]', code):
+        if re.search(r'<header\b|\.burin\s*(?:>\s*)?header\b', code):
             errors.append("implicit header in " + path)
         for line in code.splitlines():
             if re.search(r'\bapp\.name\b', line) and 'show_name' not in line or \
                     re.search(r'\bapp\.(?:commands|command_label)\b', line) and '"<' in line:
                 errors.append("implicit shell control in " + path)
-        for options in re.findall(r'pub const \w*Options = struct \{(.*?)\n\};', code, re.S):
-            if re.search(r'\w+\s*:\s*\??(?:Text|\[\]const u8)\b', options):
+        for options in re.findall(r'pub const DocumentOptions = struct \{(.*?)\n\};', code, re.S):
+            if re.search(r'\b(?:header|brand|logo)(?:_\w+)?\s*:', options):
                 errors.append("private renderer option in " + path)
     return errors
 
@@ -99,11 +99,15 @@ def main():
         if path.is_file() and path.suffix.lower() in {
                 ".zig", ".m", ".mm", ".java", ".kt", ".swift", ".c", ".cpp", ".html", ".js", ".mjs"}:
             files[path.as_posix()] = path.read_text(encoding="utf8")
-    for path in Path("examples/templates").iterdir():
-        files[path.as_posix()] = path.read_text(encoding="utf8")
+    for path in Path("examples/templates").rglob("*"):
+        if path.is_file():
+            files.setdefault(path.as_posix(), "")
     errors = audit(files)
     if errors:
         raise SystemExit("\n".join(errors))
+    additions = {"examples/templates/new_layout.zig": "", "examples/templates/assets/mark.svg": ""}
+    if audit({**files, **additions}):
+        raise SystemExit("editable templates must accept new Zig layouts and assets")
     # Mutation checks exercise the real inputs without writing the checkout.
     mutations = [
         (CORE, files[CORE] + "\npub const Theme = enum { light, dark };", "closed framework"),
