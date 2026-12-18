@@ -17,6 +17,11 @@ class Preview(SimpleHTTPRequestHandler):
         # A late stylesheet must not be reported as a permanent visual mismatch.
         if self.path == "/_burin/components.css":
             time.sleep(0.4)
+            try:
+                return super().do_GET()
+            except (BrokenPipeError, ConnectionResetError):
+                # Reprojection can discard a pane while its sheet is delayed.
+                return
         # The first visit outlives the tester's bound and the retry succeeds.
         if self.path == "/slow.html":
             if Preview.stalls:
