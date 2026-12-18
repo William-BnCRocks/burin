@@ -317,6 +317,11 @@ const Frame = struct {
         return .{ .node = node, .style = style, .layout = arrangement };
     }
 
+    fn groupChildVisible(self: *const Frame, child: anytype, mask: []const bool, i: usize) bool {
+        if (@TypeOf(child) == ui.Link) return true;
+        return if (mask.len != 0) mask[i] else self.occupiesSpace(child);
+    }
+
     fn occupiesSpace(self: *const Frame, raw: ui.Node) bool {
         return (raw.viewportContent(self.viewport_clip[2]) orelse return false) != .hidden;
     }
@@ -383,16 +388,22 @@ const Frame = struct {
         const pad = padding(s, w);
         const gap = dp(s.gap);
         const inner = w - 2 * pad;
-        var count: usize = 0;
-        var mask: [2048]bool = undefined;
-        if (children.len > mask.len) return error.TooManyBoxes;
-        for (children, 0..) |child, i| {
-            mask[i] = @TypeOf(child) == ui.Link or self.occupiesSpace(child);
-            if (mask[i]) count += 1;
-        }
-        const n: f32 = @floatFromInt(count);
         const layout_spec = arrangement orelse ui.Layout{};
         const tracks = layout_spec.tracks;
+        // Explicit tracks retain their source indices, including dormant cells.
+        // Ordinary groups can stream past hidden fields without storing a mask.
+        var storage: [2048]bool = undefined;
+        if (tracks.len > storage.len) return error.TooManyBoxes;
+        const mask = storage[0..tracks.len];
+        var count: usize = 0;
+        if (tracks.len != 0 or role == .row or role == .nav) {
+            for (children, 0..) |child, i| {
+                const occupies = @TypeOf(child) == ui.Link or self.occupiesSpace(child);
+                if (tracks.len != 0) mask[i] = occupies;
+                if (occupies) count += 1;
+            }
+        }
+        const n: f32 = @floatFromInt(count);
         const collapsed = self.viewport_clip[2] < dp(layout_spec.collapse_below);
         const height = if (collapsed) 0 else switch (layout_spec.height) {
             .natural => @as(f32, 0),
@@ -438,7 +449,7 @@ const Frame = struct {
         var natural: f32 = 0;
         var minimum: f32 = 0;
         if (across) for (children, 0..) |child, i| {
-            if (!mask[i]) continue;
+            if (!self.groupChildVisible(child, mask, i)) continue;
             const node: ui.Node = if (@TypeOf(child) == ui.Link) .{ .link = child } else child;
             const t = if (tracks.len == 0) ui.Track{} else tracks[i];
             if (t.weight != null) {
@@ -448,7 +459,7 @@ const Frame = struct {
             natural += clampTrack(t, if (t.fixed) |v| dp(v) else self.preferred(node));
         };
         if (across and (natural + minimum > available or available <= 0)) across = false;
-        const unit = if (across and minimum > 0) ui.Track.unitVisible(tracks, @max(0, available - natural), null, &mask) else 0;
+        const unit = if (across and minimum > 0) ui.Track.unitVisible(tracks, @max(0, available - natural), null, mask) else 0;
         const slots = if (vertical) children.len else 0;
         if (slots > self.track_heights.len - self.track_index) return error.TooManyBoxes;
         const heights = self.track_heights[self.track_index..][0..slots];
@@ -458,7 +469,7 @@ const Frame = struct {
         var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment) else 0;
         var seen = summary != null;
         for (children, 0..) |child, i| {
-            if (!mask[i]) continue;
+            if (!self.groupChildVisible(child, mask, i)) continue;
             if (!across and seen) h += gap;
             seen = true;
             const track = if (tracks.len == 0) ui.Track{} else tracks[i];
@@ -487,7 +498,7 @@ const Frame = struct {
         if (vertical and !self.paint and !self.resolving) {
             // Resolve once, after every intrinsic height is known. Honor the
             // page scroller's guarantee that content remains reachable.
-            const scale = ui.Track.unitVisible(tracks, @max(0, available - natural), heights, &mask);
+            const scale = ui.Track.unitVisible(tracks, @max(0, available - natural), heights, mask);
             for (tracks, heights, 0..) |track, *extent, i| {
                 if (!mask[i]) continue;
                 const basis = if (track.weight) |weight| scale * dp(weight) else if (track.fixed) |v| dp(v) else extent.*;
@@ -1944,4 +1955,75 @@ test "dormant media in a form does not inflate a content track or shift the last
         try t.expectEqual(w >= 700, actions.findById(2) != null);
         if (w < 700) try t.expect(last[0] < 200);
     }
+}
+
+test "hidden form metadata leaves submit geometry and the editor budget intact" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const fields = try t.allocator.alloc(ui.Node, 2048 + ui.max_fields + 1);
+    defer t.allocator.free(fields);
+    @memset(fields[0..2048], .{ .hidden = .{ .name = "key", .value = "value" } });
+    fields[2048] = .{ .submit = .{ .id = 1, .label = "Send", .name = "intent", .value = "send" } };
+    var nodes = [_]ui.Node{.{ .form = .{ .action = "/", .children = fields[2048..2049] } }};
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Page", .path = "/", .children = &nodes }} };
+    const vp = try viewport.ViewportMetrics.desktop(480, 500, 1);
+    var actions = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    const rect = actions.findById(1).?.rect;
+    nodes[0].form.children = fields[0..2049];
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    try t.expectEqual(1, actions.count);
+    try t.expectEqual(rect, actions.findById(1).?.rect);
+
+    for (fields[2048..], 1..) |*field, id| {
+        field.* = .{ .input = .{ .id = @intCast(id), .name = "field", .label = "Field" } };
+    }
+    nodes[0].form.children = fields[0 .. fields.len - 1];
+    try state.edit(app, 1, "edited");
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    const count = actions.count;
+    nodes[0].form.children = fields;
+    try t.expectError(error.TooManyFields, draw(app, &state, vp, &b, &actions));
+    try t.expectEqual(count, actions.count);
+    try t.expectEqualStrings("edited", state.value(1));
+}
+
+test "canvas bounds explicit tracks and measured boxes independently" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const children = try t.allocator.alloc(ui.Node, 2049);
+    defer t.allocator.free(children);
+    @memset(children, .{ .hidden = .{ .name = "key", .value = "value" } });
+    const tracks: [2049]ui.Track = @splat(.{ .weight = 1 });
+    var column: ui.Node = .{ .column = children[0..2048] };
+    var group = [_]ui.Node{ui.arrangeRuntime(.{ .tracks = tracks[0..2048] }, &column)};
+    var nodes = [_]ui.Node{.{ .form = .{ .action = "/", .children = &group } }};
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Page", .path = "/", .children = &nodes }} };
+    const vp = try viewport.ViewportMetrics.desktop(480, 500, 1);
+    var actions = a11y.ActionSurface.init(1);
+    const state: ui.State = .{};
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    column.column = children;
+    group[0] = ui.arrangeRuntime(.{ .tracks = &tracks }, &column);
+    try t.expectError(error.TooManyBoxes, draw(app, &state, vp, &b, &actions));
+
+    // The page and form each consume one of the 2048 boxes.
+    @memset(children[0..2046], .divider);
+    nodes[0].form.children = children;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &state, vp, &b, &actions);
+    children[2048] = .divider;
+    try t.expectError(error.TooManyBoxes, draw(app, &state, vp, &b, &actions));
+    try t.expectEqual(0, b.clip_depth);
 }
