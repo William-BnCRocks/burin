@@ -59,8 +59,10 @@ static void check(GtkWidget *root, int width, unsigned expected) {
     if (option)
         g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(option)), ==,
                         compact ? "Compact: [x]" : "Compact: [ ]");
-    g_assert_cmpuint(controls(root), ==, 2u + 2u * (width >= 600));
+    // Commands, Draft and Save stay mounted in every band.
+    g_assert_cmpuint(controls(root), ==, 3u + 2u * (width >= 600));
     g_assert_true(GTK_IS_BUTTON(control(root, 4)));
+    g_assert_true(GTK_IS_BUTTON(control(root, 6)));
     GtkWidget *editor = control(root, 2);
     g_assert_true(GTK_IS_TEXT_VIEW(editor));
     GtkWidget *row = gtk_widget_get_ancestor(editor, burin_group_get_type());
@@ -234,8 +236,8 @@ int main(int argc, char **argv) {
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "draft", -1);
 
     // Viewport visibility does not affect which form fields are submitted.
-    GtkWidget *launcher = find(root, GTK_TYPE_BUTTON);
-    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(launcher)), !=, "Save");
+    GtkWidget *launcher = control(root, 6);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(launcher)), ==, "Commands");
     expected += band(700) != band(previous);
     check(root, 700, expected);
     gtk_widget_grab_focus(editor);
@@ -295,6 +297,22 @@ int main(int argc, char **argv) {
     g_assert_true(launcher == gtk_window_get_focus(GTK_WINDOW(window)));
     expect_text(editor, "draft");
     expect_text(control(root, 2), "draft");
+
+    // An opener that leaves the projection falls back to the view, and the
+    // disabled item cannot activate the hidden option on the way out.
+    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+    gtk_widget_grab_focus(control(root, 5));
+    key(GTK_WINDOW(window), GDK_KEY_d, GDK_CONTROL_MASK);
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 2);
+    check(root, 900, ++expected);
+    g_assert_null(view->opener);
+    key(GTK_WINDOW(window), GDK_KEY_Return, 0);
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 2);
+    key(GTK_WINDOW(window), GDK_KEY_Escape, 0);
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 0);
+    g_assert_true(view->scroll == gtk_window_get_focus(GTK_WINDOW(window)));
+    check(root, 600, ++expected);
+    g_assert_true(view->scroll == gtk_window_get_focus(GTK_WINDOW(window)));
     check_siblings(root, GTK_WINDOW(window));
     gtk_widget_destroy(window);
     g_free(body);
