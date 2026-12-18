@@ -93,7 +93,7 @@
             clock.style.setProperty("--burin-visibility-" + i, i === index ? "visible" : "hidden", "important");
             clock.style.setProperty("--burin-pointer-" + i, i === index ? "auto" : "none", "important");
         }
-        for (const dot of clock.querySelectorAll("input[name=burin-slide]")) {
+        for (const dot of clock.querySelectorAll("input[data-burin-slide]")) {
             dot.checked = Number(dot.value) === index * 2;
             if ((Number(dot.value) >> 1) === index) dot.setAttribute("aria-current", "true");
             else dot.removeAttribute("aria-current");
@@ -141,7 +141,7 @@
         root.addEventListener("compositionend", event => edit(event.target));
         root.addEventListener("toggle", event => edit(event.target), true);
         root.onclick = event => {
-            const dot = event.target.closest("input[name=burin-slide]");
+            const dot = event.target.closest("input[data-burin-slide]");
             if (dot) {
                 requirePeer(etch.select(id, revision, Number(dot.value) >> 1, performance.now()));
                 return;
@@ -221,7 +221,7 @@
             const url = local(response.url);
             const clock = doc.querySelector("[data-burin-clock]");
             const [count, interval] = clock ? clock.dataset.burinClock.split(",").map(Number) : [0,0];
-            const initial = Number(doc.querySelector("input[name=burin-slide]:checked")?.value || 0) >> 1;
+            const initial = Number(doc.querySelector("input[data-burin-slide]:checked")?.value || 0) >> 1;
             path.blur();
             pending = "";
             requirePeer(etch.commit(...send(url.pathname + url.search, raw), count, initial, interval, performance.now()));

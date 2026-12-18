@@ -148,7 +148,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                         // Alternate two native targets so selecting the last manually
                         // chosen slide again after an automatic advance restarts it.
                         for (0..2) |bank| {
-                            try out.print("<label><input type=\"radio\" name=\"burin-slide\" value=\"{d}\"", .{index * 2 + bank});
+                            try out.print("<label><input type=\"radio\" data-burin-slide name=\"burin-slide\" value=\"{d}\"", .{index * 2 + bank});
                             try attribute(out, "aria-label", label.caption);
                             if (bank == 0 and slides.?.dots.initial != null and slides.?.dots.initial.? == index) try out.writeAll(" checked");
                             try out.writeAll("></label>");
@@ -593,12 +593,12 @@ fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, count: usize, accen
             // Without a checked radio start in the alternate bank so the
             // first explicit choice of zero also restarts the timeline.
             try slideSelector(out, key);
-            try out.writeAll(":not(:has(input[name=burin-slide]:checked)){--burin-step:0;");
+            try out.writeAll(":not(:has(input[data-burin-slide]:checked)){--burin-step:0;");
             try slideState(out, 0, true);
             try out.writeAll("}");
             for (0..2 * n) |choice| {
                 try slideSelector(out, key);
-                try out.print(":has(input[name=burin-slide][value=\"{d}\"]:checked){{--burin-step:{d};animation-name:burin-cycle-{d}-{d}-{d};", .{ choice, choice / 2, key.scope, key.ordinal, choice });
+                try out.print(":has(input[data-burin-slide][value=\"{d}\"]:checked){{--burin-step:{d};animation-name:burin-cycle-{d}-{d}-{d};", .{ choice, choice / 2, key.scope, key.ordinal, choice });
                 try slideState(out, choice / 2, true);
                 try out.writeAll("}");
                 try out.print("@keyframes burin-cycle-{d}-{d}-{d}{{", .{ key.scope, key.ordinal, choice });
@@ -617,7 +617,7 @@ fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, count: usize, accen
             // Keyboard navigation reflects the actual radio selection. Hold
             // the current frame while focus is inside its interactive content.
             try slideSelector(out, key);
-            try out.writeAll(":has(input[name=burin-slide]:focus-visible){animation:none!important}");
+            try out.writeAll(":has(input[data-burin-slide]:focus-visible){animation:none!important}");
             try slideSelector(out, key);
             try out.writeAll(":has(:is([data-burin-layer=images],[data-burin-layer=captions]):focus-within){animation-play-state:paused}");
             try out.writeAll("@media(prefers-reduced-motion:reduce){");
@@ -646,16 +646,14 @@ fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, count: usize, accen
                 try slideSelector(out, key);
                 try out.writeAll(">span>label:has(:checked){pointer-events:none}");
             } else {
-                try out.writeAll("{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:center;gap:0;");
-                if (slides == .images) try out.writeAll("mix-blend-mode:multiply;");
-                try out.writeAll("}");
+                try out.writeAll("{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:center;gap:0;}");
             }
             for (0..count) |i| {
                 try slideSelector(out, key);
                 try out.print(">:nth-child({d})", .{i + 1});
                 if (slides == .dots) try out.print("::before{{content:'';width:12px;height:12px;border-radius:50%;background:#{x:0>8};pointer-events:none;", .{accent}) else {
                     try out.print("{{grid-area:1/1;visibility:var(--burin-visibility-{d});pointer-events:var(--burin-pointer-{d});", .{ i, i });
-                    if (slides == .images) try out.writeAll("width:100%;height:100%;min-height:0;object-fit:contain;");
+                    if (slides == .images) try out.writeAll("width:100%;height:100%;min-height:0;");
                 }
                 try out.print("--burin-delta:calc(var(--burin-step,0) - {d});--burin-on:max(0,1 - max(var(--burin-delta),0 - var(--burin-delta)));", .{i});
                 try out.writeAll(if (slides == .dots) "opacity:calc(.28 + .72 * var(--burin-on));" else "opacity:var(--burin-on);");
@@ -1376,7 +1374,7 @@ test "script-free slideshow emits a shared clock and stable accessible controls"
     // Two radio banks per dot share one label.
     try t.expectEqual(2, std.mem.count(u8, out.written(), "aria-label=\"A &amp; B\""));
     try stylesheet(app, &out.writer);
-    try t.expect(std.mem.find(u8, out.written(), ":has(input[name=burin-slide][value=\"3\"]:checked){--burin-step:1;") != null);
+    try t.expect(std.mem.find(u8, out.written(), ":has(input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;") != null);
     try t.expect(std.mem.find(u8, out.written(), "transition:opacity") != null);
     const grid = std.mem.find(u8, out.written(), "{display:grid;grid-template-columns:minmax(0,1fr)") orelse return error.MissingGrid;
     const dots = std.mem.find(u8, out.written(), "{display:flex;justify-content:center;gap:0}") orelse return error.MissingDots;
@@ -1415,8 +1413,8 @@ test "slideshow controls are native radios only and preserve style ordinals" {
     defer css.deinit();
     try stylesheet(app, &css.writer);
     for ([_]Text{
-        ".burin [data-burin-style=\"0-1\"]:has(input[name=burin-slide][value=\"3\"]:checked){--burin-step:1;animation-name:burin-cycle-0-1-3;--burin-visibility-1:visible;--burin-pointer-1:auto;}",
-        ".burin [data-burin-style=\"0-1\"]:has(input[name=burin-slide]:focus-visible){animation:none!important}",
+        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;animation-name:burin-cycle-0-1-3;--burin-visibility-1:visible;--burin-pointer-1:auto;}",
+        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide]:focus-visible){animation:none!important}",
         "[data-burin-style=\"0-3\"]>:nth-child(2){grid-area:1/1;visibility:var(--burin-visibility-1);pointer-events:var(--burin-pointer-1)",
         "[data-burin-style=\"0-4\"]>span:has(:focus-visible){outline:",
         "[data-burin-style=\"0-4\"]>span:has(:checked)>label>input:not(:checked){display:none}",
@@ -1425,8 +1423,54 @@ test "slideshow controls are native radios only and preserve style ordinals" {
         ":has(:is([data-burin-layer=images],[data-burin-layer=captions]):focus-within){animation-play-state:paused}",
     }) |rule| try t.expect(std.mem.find(u8, css.written(), rule) != null);
     for ([_]Text{ ":target", "burin-frame", ">a{", ":is(label,a)" }) |gone| try t.expect(std.mem.find(u8, css.written(), gone) == null);
-    try t.expect(std.mem.find(u8, css.written(), ".burin input[name=burin-slide]") == null);
+    try t.expect(std.mem.find(u8, css.written(), ".burin input[data-burin-slide]") == null);
     try t.expect(std.mem.find(u8, css.written(), "input:checked{display:none}") == null);
+}
+
+test "slide controls ignore same-name fields and image layers keep image choices" {
+    const labels = [_]ui.Node{ .{ .caption = "First" }, .{ .caption = "Last" } };
+    const app: ui.App = .{ .name = "Gallery", .pages = &.{.{ .title = "Gallery", .path = "/", .children = &.{
+        ui.arrange(.{ .slides = .{ .clock = .{ .count = 2 } } }, .{ .column = &.{
+            ui.arrange(.{ .slides = .images }, .{ .column = &.{
+                .{ .image = .{ .src = "a.png", .alt = "A", .fit = .cover } },
+                .{ .image = .{ .src = "b.png", .alt = "B" } },
+            } }),
+            ui.arrange(.{ .slides = .{ .dots = .{ .initial = 1 } } }, .{ .row = &labels }),
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .checkbox = .{ .id = 1, .name = "burin-slide", .label = "Pick", .value = "0", .checked = true } },
+                .{ .input = .{ .id = 2, .name = "burin-slide", .label = "Note" } },
+            } } },
+        } }),
+    } }} };
+    const t = std.testing;
+    var markup = std.Io.Writer.Allocating.init(t.allocator);
+    defer markup.deinit();
+    _ = try view(app, "/", &markup.writer);
+    // Only the generated radios carry the marker; caller fields keep their names.
+    try t.expectEqual(4, std.mem.count(u8, markup.written(), "data-burin-slide"));
+    try t.expectEqual(4, std.mem.count(u8, markup.written(), "<input type=\"radio\" data-burin-slide name=\"burin-slide\""));
+    try t.expect(std.mem.find(u8, markup.written(), "<input type=\"checkbox\" data-burin-id=\"1\" name=\"burin-slide\" value=\"0\" checked>") != null);
+    try t.expect(std.mem.find(u8, markup.written(), "value=\"2\" aria-label=\"Last\" checked></label>") != null);
+    try t.expect(std.mem.find(u8, markup.written(), "data-burin-fit=\"cover\" src=\"a.png\"") != null);
+
+    var css = std.Io.Writer.Allocating.init(t.allocator);
+    defer css.deinit();
+    try stylesheet(app, &css.writer);
+    const sheet = css.written();
+    for ([_]Text{
+        ".burin [data-burin-style=\"0-1\"]:not(:has(input[data-burin-slide]:checked)){--burin-step:0;",
+        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide][value=\"0\"]:checked){--burin-step:0;",
+        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide]:focus-visible){animation:none!important}",
+        "[data-burin-style=\"0-2\"]{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:center;gap:0;}",
+        "[data-burin-style=\"0-2\"]>:nth-child(1){grid-area:1/1;visibility:var(--burin-visibility-0);pointer-events:var(--burin-pointer-0);width:100%;height:100%;min-height:0;--burin-delta:",
+    }) |rule| try t.expect(std.mem.find(u8, sheet, rule) != null);
+    // A caller field named burin-slide can neither stop nor select a slide.
+    try t.expect(std.mem.find(u8, sheet, "name=burin-slide") == null);
+    // Fit and blend come only from each image's own data-burin-fit and data-burin-blend.
+    try t.expectEqual(1, std.mem.count(u8, sheet, "mix-blend-mode"));
+    try t.expectEqual(2, std.mem.count(u8, sheet, "object-fit"));
+    try t.expect(std.mem.find(u8, sheet, ".burin [data-burin-blend=\"multiply\"] { mix-blend-mode: multiply }") != null);
+    try t.expect(std.mem.find(u8, sheet, ".burin [data-burin-fit=\"cover\"] { object-fit: cover }") != null);
 }
 
 test "slide clocks keep separate timelines and use wide durations" {
