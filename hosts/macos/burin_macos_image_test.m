@@ -19,7 +19,10 @@
 #define ATLAS_BYTES ((size_t)BURIN_IMAGE_ATLAS_W * (size_t)BURIN_IMAGE_ATLAS_H * 4U)
 
 @interface BurinMetalView (ImageAtlasTest)
+- (MTLRenderPassDescriptor *)test_pass;
+- (void)test_rejectIncompleteRenderer;
 - (void)test_expectRed:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue;
+- (void)test_expectRed:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue alpha:(uint8_t)alpha;
 - (void)test_setDrawnGeneration:(uint32_t)gen ring:(uint32_t)ring;
 - (uint64_t)test_uploadedEpochForRing:(uint32_t)ring;
 - (uint64_t)test_bindingEpoch;
@@ -28,8 +31,7 @@
 
 @implementation BurinMetalView (ImageAtlasTest)
 /* Use the normal ring, pipeline, bindings and command queue with a readable target. */
-- (void)test_expectRed:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue {
-    CHECK(self.pipeline && self.kernel && self.queue);
+- (MTLRenderPassDescriptor *)test_pass {
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.colorPixelFormat
                                                                                    width:32 height:16 mipmapped:NO];
     desc.usage = MTLTextureUsageRenderTarget;
@@ -39,6 +41,34 @@
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    return pass;
+}
+
+- (void)test_rejectIncompleteRenderer {
+    CHECK(![self rendererReady]);
+    MTLRenderPassDescriptor *pass = [self test_pass];
+    uint32_t slot = _frameSlot;
+    uint64_t step = _lastStepNs;
+    CHECK(dispatch_semaphore_wait(_frameSema, DISPATCH_TIME_NOW) == 0);
+    CHECK([self renderFrame:pass drawable:nil] == nil);
+    CHECK(_frameSlot == slot && _lastStepNs == step);
+    // No command was submitted. Exactly the original permits must remain.
+    for (unsigned i = 0; i < BURIN_MACOS_FRAME_RING; ++i)
+        CHECK(dispatch_semaphore_wait(_frameSema, DISPATCH_TIME_NOW) == 0);
+    CHECK(dispatch_semaphore_wait(_frameSema, DISPATCH_TIME_NOW) != 0);
+    for (unsigned i = 0; i < BURIN_MACOS_FRAME_RING; ++i)
+        dispatch_semaphore_signal(_frameSema);
+}
+
+- (void)test_expectRed:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue {
+    [self test_expectRed:red green:green blue:blue alpha:255];
+}
+
+- (void)test_expectRed:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue alpha:(uint8_t)alpha {
+    CHECK([self rendererReady]);
+    MTLRenderPassDescriptor *pass = [self test_pass];
+    id<MTLTexture> target = pass.colorAttachments[0].texture;
     CHECK(dispatch_semaphore_wait(_frameSema, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
     id<MTLCommandBuffer> frame = [self renderFrame:pass drawable:nil];
     [frame waitUntilCompleted];
@@ -55,7 +85,7 @@
     [copy waitUntilCompleted];
     CHECK(copy.status == MTLCommandBufferStatusCompleted);
     const uint8_t *p = pixel.contents;
-    CHECK(p && p[0] == blue && p[1] == green && p[2] == red && p[3] == 255);
+    CHECK(p && p[0] == blue && p[1] == green && p[2] == red && p[3] == alpha);
 }
 
 - (void)test_setDrawnGeneration:(uint32_t)gen ring:(uint32_t)ring {
@@ -69,6 +99,27 @@
 }
 - (const BurinImageAtlasHandle *)test_boundAtlas {
     return _imageBinding.atlas;
+}
+@end
+
+// Drop one real pipeline during the host initializer, before it checks readiness.
+@interface MissingPassView : BurinMetalView
+@end
+
+@implementation MissingPassView
+- (void)setPipelineMultiplyPass1:(id<MTLRenderPipelineState>)state {
+    if (self.surfaceId == 1) {
+        CHECK(state);
+        return;
+    }
+    [super setPipelineMultiplyPass1:state];
+}
+- (void)setPipelineMultiplyPass2:(id<MTLRenderPipelineState>)state {
+    if (self.surfaceId == 2) {
+        CHECK(state);
+        return;
+    }
+    [super setPipelineMultiplyPass2:state];
 }
 @end
 
@@ -141,6 +192,7 @@ static void run_binding_checks_without_metal(void) {
     BurinMetalView *v2 = [[BurinMetalView alloc] initWithFrame:NSMakeRect(0, 0, 32, 16) device:nil surfaceId:22U];
     CHECK(v1 != nil && v2 != nil);
     CHECK(v1.device == nil && v2.device == nil);
+    CHECK(![v1 rendererReady] && ![v2 rendererReady]);
     CHECK(!any_surface_alive());
     g_surfaces[0].alive = 1;
     g_surfaces[0].surface_id = 21U;
@@ -206,8 +258,12 @@ static void unexpected_frame(void *data, uint32_t id, uint8_t *pixels, uint32_t 
 
 static void test_submitted_frames(id<MTLDevice> device) {
     NSRect bounds = NSMakeRect(0, 0, 32, 16);
+    for (uint32_t missing = 1; missing <= 2; ++missing) {
+        CHECK([[MissingPassView alloc] initWithFrame:bounds device:device surfaceId:missing] == nil);
+    }
     BurinMetalView *first = [[BurinMetalView alloc] initWithFrame:bounds device:device surfaceId:31];
     BurinMetalView *peer = [[BurinMetalView alloc] initWithFrame:bounds device:device surfaceId:32];
+    CHECK([first rendererReady] && [peer rendererReady]);
     first.paused = YES;
     peer.paused = YES;
     alloc_surface_slot(31)->metal_view = first;
@@ -220,8 +276,37 @@ static void test_submitted_frames(id<MTLDevice> device) {
         { .rect = {0, 0, 8, 8}, .radii = {r.x, r.y, r.x + r.w, r.y + r.h},
           .fill_rgba = {1, 1, 1, 1}, .kind = BURIN_INSTANCE_KIND_IMAGE }
     };
-    CHECK(burin_macos_set_surface_instances(31, list, 2) == 0);
     CHECK(burin_macos_set_surface_instances(32, list, 1) == 0);
+    BurinInstance blend[3] = { list[0], list[1], list[0] };
+    blend[0].fill_rgba[3] = 0.4f;
+    blend[1].flags |= BURIN_INSTANCE_FLAG_BLEND_MULTIPLY;
+    blend[1].fill_rgba[3] = 2.0f / 3.0f;
+    blend[2].fill_rgba[1] = 0;
+    blend[2].fill_rgba[2] = 1;
+    CHECK(burin_macos_set_surface_image_atlas(31, atlas) == 0);
+    CHECK(burin_macos_set_surface_image_atlas(32, atlas) == 0);
+    // Check a complete renderer, each missing pass, and both unavailable.
+    CHECK(burin_macos_set_surface_instances(31, blend, 2) == 0);
+    id<MTLRenderPipelineState> normal = first.pipeline;
+    first.pipeline = nil;
+    [first test_rejectIncompleteRenderer];
+    first.pipeline = normal;
+    id<MTLRenderPipelineState> pass1 = first.pipelineMultiplyPass1;
+    id<MTLRenderPipelineState> pass2 = first.pipelineMultiplyPass2;
+    first.pipelineMultiplyPass1 = nil;
+    [first test_rejectIncompleteRenderer];
+    first.pipelineMultiplyPass2 = nil;
+    [first test_rejectIncompleteRenderer];
+    first.pipelineMultiplyPass1 = pass1;
+    [first test_rejectIncompleteRenderer];
+    first.pipelineMultiplyPass2 = pass2;
+    // Red at 2/3 multiplied over green at 2/5 on transparent black.
+    // Premultiplied RGBA = (2/5, 2/15, 0, 4/5).
+    [first test_expectRed:102 green:34 blue:0 alpha:204];
+    CHECK(burin_macos_set_surface_instances(31, blend, 3) == 0);
+    [first test_expectRed:0 green:0 blue:255];
+
+    CHECK(burin_macos_set_surface_instances(31, list, 2) == 0);
     memset(list, 0, sizeof(list));
     list[1].rect[0] = NAN;
     CHECK(burin_macos_set_surface_instances(31, list, 2) == -1);
@@ -230,8 +315,6 @@ static void test_submitted_frames(id<MTLDevice> device) {
     g_callbacks.on_frame = unexpected_frame;
     CHECK(burin_macos_set_surface_instances(31, list, 1) == -1);
     g_callbacks.on_frame = NULL;
-    CHECK(burin_macos_set_surface_image_atlas(31, atlas) == 0);
-    CHECK(burin_macos_set_surface_image_atlas(32, atlas) == 0);
     [first test_expectRed:255 green:0 blue:0];
     [peer test_expectRed:0 green:255 blue:0];
     burin_image_atlas_reset(atlas);
@@ -442,6 +525,6 @@ int main(int argc, char **argv) {
         CHECK(!any_surface_alive());
     }
     printf("burin-macos-image-test: PASS (RGBA8 upload, per-ring copies, rebind, reset, unbind, teardown, "
-           "allocation failure, shared atlas)\n");
+           "allocation failure, shared atlas, pipeline rejection, multiply alpha)\n");
     return 0;
 }

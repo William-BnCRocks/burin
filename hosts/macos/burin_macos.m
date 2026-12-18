@@ -347,6 +347,11 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 }
 @end
 
+static int image_uses_multiply(const BurinInstance *instance) {
+    return instance->kind == BURIN_INSTANCE_KIND_IMAGE &&
+           (instance->flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U;
+}
+
 @interface BurinMetalView : MTKView <MTKViewDelegate, NSTextInputClient> {
     id<MTLBuffer>        _instanceBufs[BURIN_MACOS_FRAME_RING];
     id<MTLTexture>       _cpuFrameTexs[BURIN_MACOS_FRAME_RING];
@@ -374,6 +379,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 @property (nonatomic, strong) id<MTLTexture> atlasTex;
 @property (nonatomic, strong) id<MTLTexture> emptyImageTex;
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
+- (BOOL)rendererReady;
 - (int)bindImageAtlas:(const BurinImageAtlasHandle *)atlas;
 - (id<MTLCommandBuffer>)renderFrame:(MTLRenderPassDescriptor *)pass drawable:(id<CAMetalDrawable>)drawable;
 - (void)dropImageTextures;
@@ -383,12 +389,17 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 
 @implementation BurinMetalView
 
+- (BOOL)rendererReady {
+    return self.kernel && self.device && self.queue && _frameSema &&
+           self.pipeline && self.pipelineMultiplyPass1 && self.pipelineMultiplyPass2 &&
+           self.atlasTex && self.emptyImageTex && self.sampler && _emptyCurveBuf && _emptyBandBuf;
+}
+
 - (instancetype)initWithFrame:(NSRect)frameRect device:(id<MTLDevice>)device surfaceId:(uint32_t)sid {
     self = [super initWithFrame:frameRect device:device];
     if (!self) return nil;
 
     self.surfaceId = sid;
-    self.delegate = self;
     self.preferredFramesPerSecond = 120;
     self.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
     self.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
@@ -405,22 +416,25 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     uint32_t h = (uint32_t)(frameRect.size.height > 0 ? frameRect.size.height : 540);
     self.kernel = burin_kernel_create(w, h);
 
+    // Device-free views support binding checks only. A Metal view must be
+    // complete before it can receive callbacks or replace a live surface.
     if (device) {
+        if (!self.kernel || !_frameSema) return nil;
         self.queue = [device newCommandQueue];
+        if (!self.queue) return nil;
         for (uint32_t i = 0; i < BURIN_MACOS_FRAME_RING; ++i) {
             _instanceBufs[i] = [device newBufferWithLength:(BURIN_DESKTOP_INSTANCE_LIMIT * sizeof(BurinInstance))
                                                    options:MTLResourceStorageModeShared];
+            if (!_instanceBufs[i].contents) return nil;
         }
         _emptyCurveBuf = [device newBufferWithLength:64
                                              options:MTLResourceStorageModeShared];
-        if (_emptyCurveBuf && _emptyCurveBuf.contents) {
-            memset(_emptyCurveBuf.contents, 0, 64);
-        }
+        if (!_emptyCurveBuf.contents) return nil;
+        memset(_emptyCurveBuf.contents, 0, 64);
         _emptyBandBuf = [device newBufferWithLength:256
                                             options:MTLResourceStorageModeShared];
-        if (_emptyBandBuf && _emptyBandBuf.contents) {
-            memset(_emptyBandBuf.contents, 0, 256);
-        }
+        if (!_emptyBandBuf.contents) return nil;
+        memset(_emptyBandBuf.contents, 0, 256);
 
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
                                                                                       width:512
@@ -456,6 +470,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                 MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
                 pd.vertexFunction = [lib newFunctionWithName:@"vs_main"];
                 pd.fragmentFunction = [lib newFunctionWithName:@"fs_main"];
+                if (!pd.vertexFunction || !pd.fragmentFunction) return nil;
                 pd.colorAttachments[0].pixelFormat = self.colorPixelFormat;
                 pd.colorAttachments[0].blendingEnabled = YES;
                 pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -463,12 +478,14 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                 pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
                 pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
                 self.pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+                if (!self.pipeline) return nil;
 
                 pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
                 pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
                 pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
                 pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
                 self.pipelineMultiplyPass1 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+                if (!self.pipelineMultiplyPass1) return nil;
 
                 pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
                 pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
@@ -477,6 +494,8 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                 self.pipelineMultiplyPass2 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
             }
         }
+        if (![self rendererReady]) return nil;
+        self.delegate = self;
     }
     return self;
 }
@@ -557,7 +576,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 }
 
 - (void)drawInMTKView:(MTKView *)view {
-    if (!self.kernel || !self.device || !self.pipeline || !self.queue) return;
+    if (![self rendererReady]) return;
     if (_frameSema && dispatch_semaphore_wait(_frameSema, DISPATCH_TIME_NOW) != 0) {
         return;
     }
@@ -573,6 +592,10 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 /* The caller holds one frame-ring permit. Offscreen passes have no drawable. */
 - (id<MTLCommandBuffer>)renderFrame:(MTLRenderPassDescriptor *)rpd drawable:(id<CAMetalDrawable>)drawable {
     dispatch_semaphore_t sema = _frameSema;
+    if (!rpd || ![self rendererReady]) {
+        if (sema) dispatch_semaphore_signal(sema);
+        return nil;
+    }
 
     NSSize logical = self.bounds.size;
     uint32_t lw = (uint32_t)(logical.width > 1.0 ? logical.width : 960);
@@ -626,6 +649,10 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                 has_cpu_frame = 1;
             }
         }
+        if (!has_cpu_frame) {
+            dispatch_semaphore_signal(sema);
+            return nil;
+        }
     }
 
     // Sample only when stepping. A busy ring or unavailable drawable leaves
@@ -666,7 +693,11 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         total_count = 1U;
     }
     uint32_t kernel_start = total_count;
-    if (count > 0 && insts) {
+    if (count > 0 && !insts) {
+        dispatch_semaphore_signal(sema);
+        return nil;
+    }
+    if (count > 0) {
         memcpy(dst + total_count, insts, (size_t)count * sizeof(BurinInstance));
         total_count += count;
     }
@@ -685,7 +716,8 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     }
 
     id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
-    if (!cmd) {
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+    if (!enc) {
         if (sema) dispatch_semaphore_signal(sema);
         return nil;
     }
@@ -695,8 +727,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
             dispatch_semaphore_signal(sema);
         }];
     }
-    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
-    if (self.pipeline && total_count > 0) {
+    if (total_count > 0) {
         ViewportUniform vp = {
             .size = { (float)lw, (float)lh },
             .atlas_size = { 512.0f, 512.0f },
@@ -724,10 +755,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
             runStart = 1U;
         }
         while (runStart < total_count) {
-            int isMul = (dst[runStart].kind == BURIN_INSTANCE_KIND_IMAGE &&
-                         (dst[runStart].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U &&
-                         self.pipelineMultiplyPass1 && self.pipelineMultiplyPass2);
-            if (isMul) {
+            if (image_uses_multiply(&dst[runStart])) {
                 [enc setRenderPipelineState:self.pipelineMultiplyPass1];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
                         vertexStart:0
@@ -744,10 +772,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                 runStart += 1U;
             } else {
                 uint32_t runEnd = runStart + 1U;
-                while (runEnd < total_count &&
-                       !(dst[runEnd].kind == BURIN_INSTANCE_KIND_IMAGE &&
-                         (dst[runEnd].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U &&
-                         self.pipelineMultiplyPass1 && self.pipelineMultiplyPass2)) {
+                while (runEnd < total_count && !image_uses_multiply(&dst[runEnd])) {
                     runEnd += 1U;
                 }
                 [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
@@ -1060,12 +1085,17 @@ int burin_macos_create_surface_window(uint32_t surface_id, const BurinDesktopSur
     if (![NSThread isMainThread]) return -4;
     (void)[NSApplication sharedApplication];
 
+    NSRect frame = NSMakeRect(0, 0, (CGFloat)w, (CGFloat)h);
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return -2;
+    BurinMetalView *view = [[BurinMetalView alloc] initWithFrame:frame device:dev surfaceId:surface_id];
+    if (!view) return -2;
+
     MacSurfaceSlot *slot = alloc_surface_slot(surface_id);
     if (!slot) return -2;
     slot->cfg = *cfg;
     slot->is_focused = 1;
 
-    NSRect frame = NSMakeRect(0, 0, (CGFloat)w, (CGFloat)h);
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
     BOOL isPanelRole = (cfg->role == BURIN_SURFACE_ROLE_HUD_PANEL ||
                         cfg->role == BURIN_SURFACE_ROLE_POPOVER_FLYOUT ||
@@ -1095,8 +1125,6 @@ int burin_macos_create_surface_window(uint32_t surface_id, const BurinDesktopSur
     fx.material = isPanelRole ? NSVisualEffectMaterialHUDWindow : NSVisualEffectMaterialUnderWindowBackground;
     fx.state = NSVisualEffectStateActive;
 
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    BurinMetalView *view = [[BurinMetalView alloc] initWithFrame:frame device:dev surfaceId:surface_id];
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [fx addSubview:view];
     win.contentView = fx;
@@ -1309,21 +1337,6 @@ int burin_macos_host_run(
 
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
-        ensure_hotkey_monitors_installed();
-
-        if (@available(macOS 12.0, *)) {
-            if (!g_power_observer) {
-                g_power_observer = [[NSNotificationCenter defaultCenter]
-                    addObserverForName:NSProcessInfoPowerStateDidChangeNotification
-                                object:nil
-                                 queue:[NSOperationQueue mainQueue]
-                            usingBlock:^(NSNotification *note) {
-                                (void)note;
-                                refresh_all_surface_backdrops();
-                            }];
-            }
-        }
-
         BurinDesktopSurfaceConfig default_cfg;
         memset(&default_cfg, 0, sizeof(default_cfg));
         default_cfg.title_utf8 = "Burin Metal Host";
@@ -1339,6 +1352,21 @@ int burin_macos_host_run(
             g_host_running = 0;
             return -1;
         }
+        ensure_hotkey_monitors_installed();
+
+        if (@available(macOS 12.0, *)) {
+            if (!g_power_observer) {
+                g_power_observer = [[NSNotificationCenter defaultCenter]
+                    addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                                object:nil
+                                 queue:[NSOperationQueue mainQueue]
+                            usingBlock:^(NSNotification *note) {
+                                (void)note;
+                                refresh_all_surface_backdrops();
+                            }];
+            }
+        }
+
         MacSurfaceSlot *slot = find_surface_slot(1);
         if (slot && slot->window) {
             [slot->window center];
