@@ -168,7 +168,12 @@ static NSTextField *Label(const BurinElement *element) {
 - (BOOL)adoptViewportWidth {
     NSEdgeInsets insets = self.safeAreaInsets;
     CGFloat width = NSWidth(self.bounds) - insets.left - insets.right;
+    _viewportPending = NO;
     if (width <= 0 || width == _viewportWidth) return NO;
+    // Composition belongs to the mounted editor, so its control must stay
+    // available until it commits. Install the new bounds after that.
+    _viewportPending = [self composing];
+    if (_viewportPending) return NO;
     _viewportWidth = width;
     return burin_ui_set_viewport_width((float)width) != 0;
 }
@@ -180,15 +185,13 @@ static NSTextField *Label(const BurinElement *element) {
 }
 
 - (void)layout {
-    if ([self adoptViewportWidth]) _viewportPending = YES;
-    if (!_viewportPending) {
+    NSPoint origin = _scroll.contentView.bounds.origin;
+    if (![self adoptViewportWidth]) {
         [super layout];
         return;
     }
-    NSPoint origin = _scroll.contentView.bounds.origin;
     [self reprojectViewport];
     [super layout];
-    if (_viewportPending) return;
     // AppKit can reset the clip origin when it lays out the replacement document.
     [_scroll layoutSubtreeIfNeeded];
     if (!NSEqualPoints(origin, _scroll.contentView.bounds.origin)) {
@@ -205,9 +208,6 @@ static NSTextField *Label(const BurinElement *element) {
 }
 
 - (void)reprojectViewport {
-    // Composition belongs to the mounted editor. Retry after it commits.
-    if ([self composing]) return;
-    _viewportPending = NO;
     NSResponder *first = self.window.firstResponder;
     NSTextView *editor = [first isKindOfClass:NSTextView.class] ? (NSTextView *)first : nil;
     id focused = editor.isFieldEditor ? (id)editor.delegate : first;
@@ -218,11 +218,10 @@ static NSTextField *Label(const BurinElement *element) {
         _focusTarget = 0;
     }
     // Committed values stay in the model while their controls are hidden.
-    // Rejected drafts are carried to the replacement editor unchanged.
-    for (NSSecureTextField *field in _secureFields) [self saveSecure:field];
+    // Each accepted edit was saved while its control was available; saving
+    // now would target the new bounds. Rejected drafts are carried unchanged.
     NSMutableDictionary<NSNumber *, NSString *> *drafts = [NSMutableDictionary dictionary];
-    for (BurinEditor *field in _fields)
-        if (![self save:field]) drafts[@(field.elementID)] = [field.string copy];
+    for (BurinEditor *field in _rejectedFields) drafts[@(field.elementID)] = [field.string copy];
     [self render];
     NSView *target = nil;
     for (BurinEditor *field in _fields) {

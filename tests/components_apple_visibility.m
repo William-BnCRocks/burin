@@ -19,6 +19,23 @@ typedef NSTextView Editor;
 View *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 
 static NSString *body;
+static NSString *const rejected = @"Could not save this edit.";
+static unsigned rejections;
+
+// Count rejection announcements made through the OS API. Every edit
+// feedback message is both displayed and announced.
+#if TARGET_OS_IOS
+void UIAccessibilityPostNotification(UIAccessibilityNotifications name, id argument) {
+    if (name == UIAccessibilityAnnouncementNotification && [argument isEqual:rejected]) ++rejections;
+}
+#else
+void NSAccessibilityPostNotificationWithUserInfo(id element, NSAccessibilityNotificationName name,
+    NSDictionary<NSAccessibilityNotificationUserInfoKey, id> *info) {
+    (void)element;
+    if ([name isEqual:NSAccessibilityAnnouncementRequestedNotification] &&
+        [info[NSAccessibilityAnnouncementKey] isEqual:rejected]) ++rejections;
+}
+#endif
 
 static BOOL Projected(uint32_t id) {
     uint32_t count = 0;
@@ -61,6 +78,39 @@ static id Button(View *host, NSString *title) {
     return nil;
 }
 
+// Command rows and the launcher carry plain titles rather than configurations.
+static id Titled(View *host, NSString *prefix) {
+#if TARGET_OS_IOS
+    for (UIButton *button in All(host, UIButton.class))
+        if ([[button titleForState:UIControlStateNormal] hasPrefix:prefix]) return button;
+#else
+    for (NSButton *button in All(host, NSButton.class))
+        if ([button.title hasPrefix:prefix]) return button;
+#endif
+    return nil;
+}
+
+// Dispatch the native action, as a release does, even for a detached button.
+static void Press(id button) {
+#if TARGET_OS_IOS
+    Tap(button);
+#else
+    NSButton *control = button;
+    [NSApp sendAction:control.action to:control.target from:control];
+#endif
+}
+
+static BOOL Rejected(View *host) {
+#if TARGET_OS_IOS
+    for (UILabel *label in All(host, UILabel.class))
+        if (!label.hidden && [label.text isEqual:rejected]) return YES;
+#else
+    for (NSTextField *label in All(host, NSTextField.class))
+        if (!label.hidden && [label.stringValue isEqual:rejected]) return YES;
+#endif
+    return NO;
+}
+
 static NSString *Text(Editor *field) {
 #if TARGET_OS_IOS
     return field.text;
@@ -76,6 +126,26 @@ static void Type(Editor *field, NSString *text) {
 #else
     field.string = text;
     [field didChangeText];
+#endif
+}
+
+static BOOL Compose(Editor *field, NSString *text) {
+#if TARGET_OS_IOS
+    [field setMarkedText:text selectedRange:NSMakeRange(text.length, 0)];
+    return field.markedTextRange != nil;
+#else
+    [field setMarkedText:text selectedRange:NSMakeRange(text.length, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    return field.hasMarkedText;
+#endif
+}
+
+static void Commit(View *host, Editor *field, NSString *text) {
+    [field unmarkText];
+    Type(field, text);
+#if TARGET_OS_IOS
+    [host layoutIfNeeded];
+#else
+    [host layoutSubtreeIfNeeded];
 #endif
 }
 
@@ -209,6 +279,7 @@ static int Check(void) {
             if ((before == after) != (Visible(width) == Visible(next))) return 31;
             if (![Text(after) isEqual:@"alpha"]) return 32;
             if (focus && !Focused(after, NSMakeRange(2, 1))) return 33;
+            if (Rejected(host) || rejections) return 35;
             width = next;
         }
         // Replaced groups must not stay registered for viewport resizes.
@@ -224,6 +295,7 @@ static int Check(void) {
         @autoreleasepool {
             Resize(host, 700 - 60 * cycle, 90);
             if (!Matches(host, 700 - 60 * cycle) || Field(host, @"Inspector")) return 41;
+            if (Rejected(host) || rejections) return 47;
             if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=beta&action=save"]) return 42;
             Resize(host, 900 + 40 * cycle, 90);
             inspector = Field(host, @"Inspector");
@@ -233,6 +305,57 @@ static int Check(void) {
         }
         if (!Observed(host)) return 46;
     }
+
+    // Hiding a healthy editor at the exact bound is not a rejected edit.
+    Resize(host, 900, 90);
+    inspector = Field(host, @"Inspector");
+    Type(inspector, @"gamma");
+    Resize(host, 899, 90);
+    if (!Matches(host, 899) || Rejected(host) || rejections) return 48;
+    if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=gamma&action=save"]) return 49;
+
+    // A rejected draft stays rejected across a transition without a new
+    // announcement, and still blocks submission.
+    Resize(host, 1000, 90);
+    Type(Field(host, @"Draft"), @"x\ny");
+    if (!Rejected(host) || rejections != 1) return 55;
+    Resize(host, 899, 90);
+    if (!Matches(host, 899) || ![Text(Field(host, @"Draft")) isEqual:@"x\ny"] || !Rejected(host) ||
+        rejections != 1) return 56;
+    if (Submit(host) || rejections != 2) return 57;
+    Type(Field(host, @"Draft"), @"alpha");
+    if (Rejected(host)) return 58;
+    rejections = 0;
+
+    // Composition keeps its editor mounted. The commit is saved before the
+    // pending bounds hide it, so no transient rejection is shown.
+    Resize(host, 1000, 90);
+    inspector = Field(host, @"Inspector");
+    if (focus && Focus(inspector, NSMakeRange(5, 0)) && Compose(inspector, @"de")) {
+        Resize(host, 700, 90);
+        if (Field(host, @"Inspector") != inspector || Rejected(host) || rejections) return 60;
+        Commit(host, inspector, @"delta");
+        if (!Matches(host, 700) || Field(host, @"Inspector") || Rejected(host) || rejections) return 61;
+        if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=delta&action=save"]) return 62;
+    }
+
+    // A press begun on the first palette result must not choose the command
+    // that replaces it after a width change filters that result out.
+    Resize(host, 700, 90);
+    View *surface = [host valueForKey:@"commands"];
+    Press(Titled(host, @"Commands"));
+    id pressed = Titled(surface, @"Toggle compact");
+    if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 2 || !pressed) return 70;
+    Resize(host, 1000, 90);
+    id replacement = Titled(surface, @"Draft options");
+    if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 1 || !replacement ||
+        replacement == pressed) return 71;
+    Press(pressed);
+    if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 1) return 72;
+    Press(replacement);
+    if (burin_ui_command_get(1, 0) != 2) return 73;
+    Press(Titled(surface, @"Close"));
+    if (burin_ui_command_get(1, 0)) return 74;
 
     // The outer offset survives a transition while the content still scrolls.
     Resize(host, 1000, 148);

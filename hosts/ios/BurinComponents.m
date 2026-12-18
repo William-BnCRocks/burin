@@ -136,14 +136,18 @@ static UILabel *Label(const BurinElement *element) {
 - (BOOL)adoptViewportWidth {
     UIEdgeInsets insets = self.safeAreaInsets;
     CGFloat width = CGRectGetWidth(self.bounds) - insets.left - insets.right;
+    _viewportPending = NO;
     if (width <= 0 || width == _viewportWidth) return NO;
+    // Composition belongs to the mounted editor, so its control must stay
+    // available until it commits. Install the new bounds after that.
+    for (UITextView *field in _fields) if (field.markedTextRange) _viewportPending = YES;
+    if (_viewportPending) return NO;
     _viewportWidth = width;
     return burin_ui_set_viewport_width((float)width) != 0;
 }
 
 - (void)layoutSubviews {
-    if ([self adoptViewportWidth]) _viewportPending = YES;
-    if (_viewportPending) [self reprojectViewport];
+    if ([self adoptViewportWidth]) [self reprojectViewport];
     [super layoutSubviews];
 }
 
@@ -153,9 +157,6 @@ static UILabel *Label(const BurinElement *element) {
 }
 
 - (void)reprojectViewport {
-    // Composition belongs to the mounted editor. Retry after it commits.
-    for (UITextView *field in _fields) if (field.markedTextRange) return;
-    _viewportPending = NO;
     UIView *focused = CommandResponder(self);
     if ([_fields containsObject:(UITextView *)focused]) {
         _focusTarget = (uint32_t)focused.tag;
@@ -164,10 +165,10 @@ static UILabel *Label(const BurinElement *element) {
         _focusTarget = 0;
     }
     // Committed values stay in the model while their controls are hidden.
-    // Rejected drafts are carried to the replacement editor unchanged.
+    // Each accepted edit was saved while its control was available; saving
+    // now would target the new bounds. Rejected drafts are carried unchanged.
     NSMutableDictionary<NSNumber *, NSString *> *drafts = [NSMutableDictionary dictionary];
-    for (UITextView *field in _fields)
-        if (![self save:field]) drafts[@(field.tag)] = [field.text copy];
+    for (UITextView *field in _rejectedFields) drafts[@(field.tag)] = [field.text copy];
     CGPoint offset = _scroll.contentOffset;
     [self render];
     if (!CGPointEqualToPoint(offset, _scroll.contentOffset)) _scroll.contentOffset = offset;

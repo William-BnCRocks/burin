@@ -373,23 +373,42 @@ static UIView *CommandResponder(UIView *view) {
         NSString *shortcut = CommandString(3, i);
         NSString *label = shortcut.length ? [NSString stringWithFormat:@"%@   %@", name, shortcut] : name;
         BOOL enabled = burin_ui_command_get(4, i) != 0;
-        if (i == _items.count) {
+        BurinCommandButton *stale = i < _items.count ? _items[i] : nil;
+#if TARGET_OS_IOS
+        NSString *shown = [stale titleForState:UIControlStateNormal];
+#else
+        NSString *shown = stale.title;
+#endif
+        // Rows dispatch by index. A row now showing another command gets a new
+        // target, so a press begun on the previous command cannot choose it.
+        if (!stale || ![shown isEqualToString:label]) {
             BurinCommandButton *button = [self button:label action:@selector(choose:)];
             button.tag = i;
-            [_content addSubview:button];
-            [_items addObject:button];
+            changed = YES;
+            if (!stale) {
+                [_content addSubview:button];
+                [_items addObject:button];
+            } else {
+#if TARGET_OS_IOS
+                [_content insertSubview:button aboveSubview:stale];
+                [stale removeFromSuperview];
+#else
+                BOOL focused = self.window.firstResponder == stale;
+                [_content replaceSubview:stale with:button];
+                if (focused) [self.window makeFirstResponder:button];
+#endif
+                _items[i] = button;
+            }
         }
         BurinCommandButton *button = _items[i];
         if (button.enabled != enabled) changed = YES;
         button.enabled = enabled;
 #if TARGET_OS_IOS
-        if (![[button titleForState:UIControlStateNormal] isEqualToString:label]) changed = YES;
         [button setTitle:label forState:UIControlStateNormal];
         button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
         button.selected = button.enabled && i == _selected;
         button.backgroundColor = button.selected ? UIColor.tertiarySystemFillColor : UIColor.clearColor;
 #else
-        if (![button.title isEqualToString:label]) changed = YES;
         button.title = label;
         button.alignment = NSTextAlignmentLeft;
         button.bezelColor = button.enabled && i == _selected ? NSColor.controlAccentColor : nil;

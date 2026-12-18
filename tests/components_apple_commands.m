@@ -267,6 +267,23 @@ int main(void) {
         [launcher performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(11, 0) != 1 || noticeAnnouncements != 5) return 52;
+
+        // A press begun on the first result before filtering must not choose
+        // the command that replaces it at the same index.
+        [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
+        [launcher performClick:nil];
+        NSButton *pressed = Button(surface, @"Open archive");
+        if (burin_ui_command_get(1, 0) != 1 || !pressed || burin_ui_command_get(3, 0) != 0 ||
+            !search.currentEditor || window.firstResponder != search.currentEditor) return 53;
+        [search.currentEditor insertText:@"notice"];
+        if (burin_ui_command_get(2, 0) != 1 || strcmp(burin_ui_command_text(2, 0), "Send notice")) return 54;
+        NSButton *replacement = Button(surface, @"Send notice");
+        if (!replacement || replacement == pressed || pressed.superview) return 55;
+        [NSApp sendAction:pressed.action to:pressed.target from:pressed];
+        if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(5, 0) || Archive() ||
+            noticeAnnouncements != 5) return 56;
+        [NSApp sendAction:replacement.action to:replacement.target from:replacement];
+        if (burin_ui_command_get(1, 0) || !burin_ui_command_get(5, 0) || noticeAnnouncements != 6) return 57;
         return 0;
     }
 }
