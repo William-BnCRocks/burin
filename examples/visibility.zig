@@ -33,6 +33,7 @@ const workspace: ui.Node = .{ .form = .{
 
 pub const app: ui.App = .{
     .name = "Visibility",
+    .tokens = .{ .body_font = "Source Sans 3" },
     .pages = &.{.{
         .path = "/",
         .title = "Workspace",

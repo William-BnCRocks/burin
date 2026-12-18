@@ -102,20 +102,6 @@ public final class ComponentsVisibility extends Activity {
         check(java.util.Objects.equals(body, submitted), "submission: " + submitted);
     }
 
-    // The visibility app has no font token. Simulate a named family on the
-    // mounted slot, then let the next real projection restore the app default.
-    private static void namedFamily(EditText field) {
-        Object slot = ((View)field.getParent()).getTag();
-        try {
-            java.lang.reflect.Method update = slot.getClass().getDeclaredMethod(
-                    "updateFont", String.class, Typeface.class);
-            update.setAccessible(true);
-            update.invoke(slot, "Visibility Test", null);
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError(e);
-        }
-    }
-
     private boolean toggleShortcut() {
         return root.dispatchKeyEvent(new KeyEvent(0, 0, KeyEvent.ACTION_DOWN,
                 KeyEvent.KEYCODE_J, 0, KeyEvent.META_CTRL_ON));
@@ -143,17 +129,16 @@ public final class ComponentsVisibility extends Activity {
         check(rebuilds == before, "rebuild without a visibility change");
         Typeface original = draft.getTypeface();
         Typeface originalNote = note.getTypeface();
-        namedFamily(draft);
-        namedFamily(note);
-        root.registerFont("visibility test", Typeface.MONOSPACE);
+        root.registerFont("source sans 3", Typeface.MONOSPACE);
         check(!original.equals(draft.getTypeface()) && !originalNote.equals(note.getTypeface()),
                 "registered font on both editors");
         check(draft.getTypeface().equals(((TextView)find(root, "Draft")).getTypeface()),
                 "registered caption");
         expectSelection(draft, 1, 3);
         size(root, px(900, density) - 1);
+        check(!original.equals(draft.getTypeface()), "mounted font retained");
+        root.registerFont("Source Sans 3", null);
         check(original.equals(draft.getTypeface()), "mounted font restored");
-        root.registerFont("visibility test", null);
         check(find(root, "Inspector") == null && find(root, "Sidebar") != null, "below 900");
         check(tracks(draft).getChildCount() == 2, "middle tracks");
         expectSelection(draft, 1, 3);
