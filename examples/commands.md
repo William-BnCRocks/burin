@@ -35,6 +35,19 @@ title. Set `palette_key = null` to leave opening to buttons and other explicit
 triggers. In static HTML these controls stay hidden until the matching Wasm
 module is ready. Links and forms still work.
 
+### When an edit is too long
+
+The built-in native hosts leave the draft in the editor. The user can
+open the palette to look up an action. A link, form submission or command
+that would use the previous value stays blocked until the draft is corrected.
+The host keeps its normal input-method composition rules.
+
+A custom widget host can call `burin_ui_is_palette_button(id)` before
+activating a control. This read-only check uses the current page and width.
+Two controls can share a label and a submit style and still have different
+actions. On activation, result `4` means the palette opened. Refresh the
+command UI and leave the editor in place. See the [C API](../include/burin_components.h).
+
 ## Serving command pages yourself
 
 `zig build navigation` pairs each generated command page with the exact Wasm file it serves.

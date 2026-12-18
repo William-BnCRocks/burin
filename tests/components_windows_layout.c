@@ -650,7 +650,9 @@ static void test_rejected_draft(HWND parent) {
     assert(editor && launcher && other && ordinary && list);
     LPCWSTR overlong = L"far too long for the field";
     SetFocus(editor);
-    SetWindowTextW(editor, overlong);
+    // Type through the edit control so multiline widgets notify the host.
+    SendMessageW(editor, EM_SETSEL, 0, -1);
+    SendMessageW(editor, EM_REPLACESEL, FALSE, (LPARAM)overlong);
     unsigned rejected = rejected_edits;
     int warned = reported;
     int built = builds, done = changed;
@@ -692,7 +694,8 @@ static void test_rejected_draft(HWND parent) {
     assert(rejected_edits > rejected && !*field && draft_is(editor, overlong));
 
     // Once corrected, the same ordinary action proceeds and keeps the text.
-    SetWindowTextW(editor, L"short");
+    SendMessageW(editor, EM_SETSEL, 0, -1);
+    SendMessageW(editor, EM_REPLACESEL, FALSE, (LPARAM)L"short");
     assert(!strcmp(field, "short"));
     SendMessageW(ordinary, BM_CLICK, 0, 0);
     assert(changed == done+1 && builds == built+1 && reported == warned+3 && !mode);
