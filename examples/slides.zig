@@ -27,7 +27,6 @@ const dots = [images.len]ui.Node{
 
 pub const app: ui.App = .{
     .name = "Pocket atlas",
-    .show_name = false,
     .max_width = 464,
     .tokens = .{ .paper = 0xf5f2eaff, .ink = 0x162c40ff, .accent = 0x175776ff },
     .pages = &.{
