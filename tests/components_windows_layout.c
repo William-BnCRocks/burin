@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include "burin_components.h"
+#include "../hosts/windows/burin_windows_fonts.h"
 
 #ifndef BURIN_TEST_OOM
 typedef void (*Effect)(void *, int, const char *, const char *);
@@ -16,6 +17,12 @@ static int changed, horizontal, vertical, wide_row;
 static BurinElement tree[32];
 static BurinLayout specs[32];
 static unsigned count;
+const char *burin_ui_font_family(const BurinElement *element) {
+    for (unsigned i = 0; i < count; ++i)
+        if (element == &tree[i] && element->role == BURIN_LINK && element->id == 1)
+            return "Courier New";
+    return NULL;
+}
 
 static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned height) {
     tree[count] = (BurinElement){.role=role, .id=id, .text=text, .value="",
@@ -524,6 +531,10 @@ int main(void) {
     ZeroMemory(specs, sizeof specs); // projection storage is borrowed
     MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
     HWND inner = FindWindowExW(view, NULL, L"BUTTON", L"Inner");
+    LOGFONTW actual = {0};
+    HFONT font = (HFONT)SendMessageW(inner, WM_GETFONT, 0, 0);
+    assert(font && GetObjectW(font, sizeof actual, &actual));
+    assert(lstrcmpiW(actual.lfFaceName, L"Courier New") == 0);
     HWND change = FindWindowExW(view, NULL, L"BUTTON", L"Change");
     HWND edit = FindWindowExW(view, NULL, L"EDIT", NULL);
     RECT client;

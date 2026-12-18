@@ -1,0 +1,443 @@
+"""Drive the Android image atlas runtime fixture on one emulator and judge composited pixels.
+
+Every adb call reads stdin from /dev/null. Exit status is zero only when every requested
+mode ran every stage and each stage matched its reference on consecutive screenshots.
+"""
+import argparse
+import gzip
+import hashlib
+import json
+import secrets
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TAG = "BurinAtlasRT"
+ACTION = "dev.burin.imageatlasruntime.STAGE"
+ACTIVITY = ".AtlasRuntimeActivity"
+STAGES = ("initial", "regen", "rebind", "unbind", "recover", "hide_show", "resize")
+SURFACE_STAGES = ("hide_show", "resize")
+# Palette each stage must show; None means no atlas is bound.
+PALETTE = {"initial": "initial", "regen": "regen", "rebind": "rebind", "unbind": None,
+           "recover": "recover", "hide_show": "recover", "resize": "recover"}
+# Fixture-owned atlases (created, live) after each stage, proving retirement really freed.
+ATLASES = {"initial": (1, 1), "regen": (1, 1), "rebind": (2, 1), "unbind": (2, 0),
+           "recover": (3, 1), "hide_show": (3, 1), "resize": (3, 1)}
+TOLERANCE = 2
+STABLE_CAPTURES = 2
+# The host clear color and an unpresented black surface.
+BLANK = ((17, 19, 23), (0, 0, 0))
+GRID = (0.3, 0.5, 0.7)
+
+
+class Failure(Exception):
+    pass
+
+
+class Device:
+    def __init__(self, adb, serial):
+        self.adb = adb
+        self.serial = serial
+
+    def run(self, *args, check=True, timeout=60):
+        try:
+            p = subprocess.run([self.adb, "-s", self.serial, *args], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Failure(f"adb {' '.join(args)} timed out after {timeout}s") from None
+        if check and p.returncode != 0:
+            raise Failure(f"adb {' '.join(args)} exited {p.returncode}: "
+                          f"{p.stderr.decode(errors='replace').strip()}")
+        return p.stdout
+
+    def shell(self, *args, check=True, timeout=60):
+        return self.run("shell", *args, check=check, timeout=timeout).decode(errors="replace")
+
+    def prop(self, name):
+        return self.shell("getprop", name).strip()
+
+
+class Frame:
+    def __init__(self, raw):
+        if len(raw) < 12:
+            raise Failure(f"screencap returned {len(raw)} bytes")
+        self.width, self.height, self.format = struct.unpack_from("<III", raw)
+        self.header = len(raw) - self.width * self.height * 4
+        if not self.width or not self.height or self.header not in (12, 16):
+            raise Failure(f"screencap size {len(raw)} does not fit {self.width}x{self.height} RGBA")
+        if self.format not in (1, 2):
+            raise Failure(f"screencap pixel format {self.format} is not RGBA_8888 or RGBX_8888")
+        self.raw = raw
+
+    def rgb(self, x, y):
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            raise Failure(f"sample ({x}, {y}) lies outside the {self.width}x{self.height} screenshot")
+        o = self.header + (y * self.width + x) * 4
+        return tuple(self.raw[o:o + 3])
+
+
+def composite(texel, tint, background, multiply):
+    """Straight texel times tint over an opaque background: source-over or W3C multiply."""
+    s = [texel[i] / 255 * tint[i] for i in range(4)]
+    a = s[3]
+    b = [c / 255 for c in background[:3]]
+    if multiply:
+        out = [s[i] * b[i] * a + b[i] * (1 - a) for i in range(3)]
+    else:
+        out = [s[i] * a + b[i] * (1 - a) for i in range(3)]
+    return tuple(round(c * 255) for c in out)
+
+
+def close(observed, expected):
+    return all(abs(o - e) <= TOLERANCE for o, e in zip(observed, expected))
+
+
+def expectations(stage, mode, native, control=False):
+    background = tuple(native["background"][:3])
+    if native["background"][3] != 255:
+        raise Failure("fixture background must be opaque for the reference")
+    tint = native["tint"]
+    want = {"background": [("background", background)], "footer": [("footer", tuple(native["footer"][:3]))]}
+    if control:
+        # No image instance exists, so the former quad positions must show plain background.
+        want["normal"] = [("background", background)]
+        want["multiply"] = [("background", background)]
+        return want
+    palette = PALETTE[stage]
+    if palette:
+        normal, multiply = native["palettes"][palette]
+        want["normal"] = [(palette, composite(normal, tint, background, False))]
+        want["multiply"] = [(palette, composite(multiply, tint, background, True))]
+        return want
+    # Unbound: the GPU host samples an empty texture and the quads vanish. The CPU rasterizer may
+    # instead keep its legacy no-atlas path, which paints the tint (white here) as the texel.
+    want["normal"] = [("empty", background)]
+    want["multiply"] = [("empty", background)]
+    if mode == "cpu":
+        white = (255, 255, 255, 255)
+        want["normal"].append(("tint-fallback", composite(white, tint, background, False)))
+        want["multiply"].append(("tint-fallback", composite(white, tint, background, True)))
+    return want
+
+
+def sample_points(ack):
+    native, view, layout = ack["native"], ack["view"], ack["native"]["layout"]
+    w, h = native["width"], native["height"]
+    if not w or not h or view["width"] <= 0 or view["height"] <= 0:
+        raise Failure(f"no laid-out viewport: native {w}x{h}, view {view}")
+    top, height = layout["quadTop"], layout["quadHeight"]
+    footer = h - layout["footerFromBottom"]
+    if footer < top + height + 80:
+        raise Failure(f"logical viewport {w}x{h} is too small for the fixture layout")
+    sx, sy = view["width"] / w, view["height"] / h
+
+    def at(region, lx, ly):
+        return region, int(view["left"] + lx * sx), int(view["top"] + ly * sy)
+
+    points = []
+    for region in ("normal", "multiply"):
+        fx, fw = layout[region]
+        points += [at(region, (fx + fw * gx) * w, top + height * gy) for gx in GRID for gy in GRID]
+    middle = top + height / 2
+    points += [at("background", lx * w, ly) for lx, ly in
+               ((0.5, middle), (0.04, middle), (0.96, middle), (0.5, top - 60), (0.5, top + height + 40))]
+    points += [at("footer", fx * w, footer + layout["footerHeight"] / 2) for fx in (0.25, 0.5, 0.75)]
+    return points
+
+
+def describe(values, region, native):
+    """Names what a failing region shows instead: blank, poison, a stale palette, or neither."""
+    if all(any(close(v, b) for b in BLANK) for v in values):
+        return "blank"
+    if region in ("normal", "multiply"):
+        half = 0 if region == "normal" else 1
+        background = native["background"]
+        for name, pair in native["palettes"].items():
+            c = composite(pair[half], native["tint"], background, region == "multiply")
+            if all(close(v, c) for v in values):
+                return "poison" if name == "poison" else f"stale:{name}"
+    if len(set(values)) > 1:
+        return f"nonuniform:{sorted(set(values))[:4]}"
+    return f"mismatch:{values[0]}"
+
+
+def evaluate(frame, ack, stage, mode, control=False):
+    want = expectations(stage, mode, ack["native"], control)
+    groups, samples = {}, []
+    for region, x, y in sample_points(ack):
+        rgb = frame.rgb(x, y)
+        groups.setdefault(region, []).append(rgb)
+        samples.append({"region": region, "x": x, "y": y, "rgb": list(rgb)})
+    regions = {}
+    for region, values in groups.items():
+        match = next((name for name, c in want[region] if all(close(v, c) for v in values)), None)
+        regions[region] = {"matched": match,
+                           "expected": {name: list(c) for name, c in want[region]},
+                           "observed": describe(values, region, ack["native"]) if match is None else match}
+    return all(r["matched"] is not None for r in regions.values()), regions, samples
+
+
+def save_frame(frame, path):
+    with gzip.open(path, "wb", compresslevel=6) as f:
+        f.write(frame.raw)
+    return path.name
+
+
+def verify_pixels(dev, ack, stage, mode, deadline, screens, control=False):
+    """Polls screenshots until STABLE_CAPTURES consecutive ones match, or the deadline passes."""
+    started = time.monotonic()
+    captures, stable, history = 0, 0, []
+    while True:
+        frame = Frame(dev.run("exec-out", "screencap", timeout=30))
+        captures += 1
+        ok, regions, samples = evaluate(frame, ack, stage, mode, control)
+        history.append({r: v["observed"] for r, v in regions.items()})
+        stable = stable + 1 if ok else 0
+        expired = time.monotonic() > deadline
+        if stable >= STABLE_CAPTURES or expired:
+            label = f"{mode}-control" if control else mode
+            name = f"{label}-{stage}{'' if ok else '-fail'}.screencap.gz"
+            result = {"pass": stable >= STABLE_CAPTURES, "captures": captures,
+                      "elapsed_s": round(time.monotonic() - started, 3),
+                      "screen": [frame.width, frame.height], "regions": regions, "samples": samples,
+                      "history": history[-8:], "screenshot": save_frame(frame, screens / name)}
+            if not result["pass"]:
+                seen = ", ".join(f"{r}={v['observed']}" for r, v in regions.items() if v["matched"] is None)
+                raise Failure(f"{stage}: pixels did not match within the deadline ({seen})", result)
+            return result
+
+
+def check_ack(ack, stage, mode, previous):
+    if not ack["ok"]:
+        raise Failure(f"{stage}: fixture reported {ack['error']}")
+    if ack.get("presentationError"):
+        raise Failure(f"{stage}: BurinHostView presentationError {ack['presentationError']}")
+    native = ack.get("native")
+    if not native or "error" in native:
+        raise Failure(f"{stage}: no fixture state in acknowledgement")
+    if native["lastError"]:
+        raise Failure(f"{stage}: fixture error {native['lastError']}")
+    if native["gpu"] != (1 if mode == "gpu" else 0):
+        raise Failure(f"{stage}: session gpu mode {native['gpu']} does not match {mode}")
+    created, live = ATLASES[stage]
+    if native["created"] != created or native["created"] - native["destroyed"] != live:
+        raise Failure(f"{stage}: fixture atlases created/destroyed {native['created']}/"
+                      f"{native['destroyed']}, expected {created} created and {live} live")
+    if ack["boundAtlas"] != (PALETTE[stage] is not None):
+        raise Failure(f"{stage}: unexpected binding state {ack['boundAtlas']}")
+    if stage == "hide_show" and not (ack["surface"]["destroys"] > previous["surface"]["destroys"]
+                                     and ack["surface"]["creates"] > previous["surface"]["creates"]):
+        raise Failure(f"{stage}: surface was not recreated ({previous['surface']} -> {ack['surface']})")
+    if stage == "resize" and (ack["view"]["height"] == previous["view"]["height"]
+                              or ack["surface"]["height"] != ack["view"]["height"]):
+        raise Failure(f"{stage}: view/surface not resized ({previous['view']} -> {ack['view']}, "
+                      f"surface {ack['surface']})")
+    if stage == "regen" and native["generations"] == previous["native"]["generations"]:
+        raise Failure(f"{stage}: atlas generation did not advance")
+
+
+def check_control_ack(ack, stage):
+    """The no-atlas control: a GPU session that never created, bound or drew an image atlas."""
+    if ack.get("noAtlasControl") is not True:
+        raise Failure(f"{stage}: fixture did not run as the no-atlas control")
+    if not ack["ok"]:
+        raise Failure(f"{stage}: fixture reported {ack['error']}")
+    if ack.get("presentationError"):
+        raise Failure(f"{stage}: BurinHostView presentationError {ack['presentationError']}")
+    native = ack.get("native")
+    if not native or "error" in native:
+        raise Failure(f"{stage}: no fixture state in acknowledgement")
+    if native["lastError"]:
+        raise Failure(f"{stage}: fixture error {native['lastError']}")
+    if native["gpu"] != 1:
+        raise Failure(f"{stage}: session gpu mode {native['gpu']}, control requires 1")
+    if native["created"] != 0 or native["destroyed"] != 0 or native["generations"]:
+        raise Failure(f"{stage}: control touched image atlases (created {native['created']}, "
+                      f"destroyed {native['destroyed']})")
+    if ack["boundAtlas"]:
+        raise Failure(f"{stage}: control reports a bound atlas")
+
+
+def find_ack(dev, nonce, mode, seq):
+    out = dev.shell("logcat", "-d", "-v", "raw", "-s", f"{TAG}:I")
+    for line in out.splitlines():
+        if not line.startswith("ACK "):
+            continue
+        try:
+            ack = json.loads(line[4:])
+        except ValueError:
+            continue
+        if ack.get("nonce") == nonce and ack.get("mode") == mode and ack.get("seq") == seq:
+            return ack
+    return None
+
+
+def wait_ack(dev, package, nonce, mode, seq, deadline):
+    while True:
+        ack = find_ack(dev, nonce, mode, seq)
+        if ack is not None:
+            return ack
+        if not dev.shell("pidof", package, check=False).strip():
+            ack = find_ack(dev, nonce, mode, seq)
+            if ack is not None:
+                return ack
+            raise Failure(f"test process exited before acknowledging sequence {seq}")
+        if time.monotonic() > deadline:
+            raise Failure(f"no acknowledgement for sequence {seq} before the deadline")
+        time.sleep(0.2)
+
+
+def broadcast(dev, package, nonce, stage, seq):
+    out = dev.shell("am", "broadcast", "-a", ACTION, "-p", package, "--es", "nonce", nonce,
+                    "--es", "stage", stage, "--ei", "seq", str(seq))
+    if "Broadcast completed" not in out:
+        raise Failure(f"{stage}: broadcast not delivered: {out.strip()}")
+
+
+def run_mode(dev, args, mode, nonce, out):
+    control = args.control_no_atlas
+    record = {"mode": mode, "control_no_atlas": control, "stages": [], "result": "fail"}
+    if control:
+        stages = ["initial"]
+    else:
+        stages = [s for s in STAGES if not (args.skip_surface and s in SURFACE_STAGES)]
+    extras = ["--ez", "noAtlasControl", "true"] if control else []
+    pid = None
+    finished = False
+    try:
+        start = dev.shell("am", "start", "-W", "-S", "-n", f"{args.package}/{ACTIVITY}",
+                          "--es", "mode", mode, "--es", "nonce", nonce, *extras)
+        record["start"] = start.strip().splitlines()
+        if "Error" in start or "Status: ok" not in start:
+            raise Failure(f"activity did not start: {start.strip()}")
+        previous = None
+        for seq, stage in enumerate(stages):
+            entry = {"stage": stage, "seq": seq}
+            record["stages"].append(entry)
+            deadline = time.monotonic() + args.stage_timeout
+            if seq:
+                broadcast(dev, args.package, nonce, stage, seq)
+            ack = wait_ack(dev, args.package, nonce, mode, seq, deadline)
+            entry["ack"] = ack
+            pid = ack.get("pid", pid)
+            if control:
+                check_control_ack(ack, stage)
+            else:
+                check_ack(ack, stage, mode, previous)
+            if stage == "rebind":
+                entry["generation_matches_replaced_atlas"] = \
+                    ack["native"]["generations"] == previous["native"]["generations"]
+            try:
+                entry["pixels"] = verify_pixels(dev, ack, stage, mode, deadline, out / "screens", control)
+            except Failure as e:
+                if len(e.args) > 1:
+                    entry["pixels"] = e.args[1]
+                raise
+            entry["result"] = "pass"
+            previous = ack
+        seq = len(stages)
+        broadcast(dev, args.package, nonce, "finish", seq)
+        ack = wait_ack(dev, args.package, nonce, mode, seq, time.monotonic() + args.stage_timeout)
+        finished = True
+        record["finish"] = ack
+        if not ack["ok"]:
+            raise Failure(f"finish: {ack['error']}")
+        if control:
+            result = ack.get("result", {})
+            if (ack.get("noAtlasControl") is not True or result.get("created") != 0 or
+                    result.get("destroyed") != 0 or result.get("liveAtCleanup") != 0):
+                raise Failure(f"finish: control cleanup touched image atlases: {result}")
+        record["result"] = "pass"
+    except Failure as e:
+        record["error"] = e.args[0]
+        if record["stages"] and "result" not in record["stages"][-1]:
+            record["stages"][-1]["result"] = "fail"
+        if not finished:
+            try:
+                seq = len(record["stages"]) + 100
+                broadcast(dev, args.package, nonce, "finish", seq)
+                record["finish"] = wait_ack(dev, args.package, nonce, mode, seq, time.monotonic() + 10)
+            except Failure as cleanup:
+                record["finish_error"] = cleanup.args[0]
+    finally:
+        record["stages_executed"] = sum(1 for s in record["stages"] if s.get("result") == "pass")
+        record["stages_planned"] = len(stages)
+        log = out / "logs" / f"{mode}{'-control' if control else ''}-logcat.txt"
+        try:
+            selector = [f"--pid={pid}"] if pid else ["-s", f"{TAG}:V", "Burin:V", "AndroidRuntime:E"]
+            log.write_bytes(dev.run("logcat", "-d", "-v", "threadtime", *selector, check=False))
+        except Failure as e:
+            record["log_error"] = e.args[0]
+        dev.shell("am", "force-stop", args.package, check=False)
+    return record
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adb", required=True)
+    parser.add_argument("--serial", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--package", required=True)
+    parser.add_argument("--apk")
+    parser.add_argument("--modes", default="cpu,gpu")
+    parser.add_argument("--stage-timeout", type=float, default=30.0)
+    parser.add_argument("--skip-surface", action="store_true")
+    parser.add_argument("--control-no-atlas", action="store_true",
+                        help="GPU session without any image atlas: initial and finish only")
+    args = parser.parse_args()
+    modes = [m for m in args.modes.split(",") if m]
+    if not modes or any(m not in ("cpu", "gpu") for m in modes) or len(set(modes)) != len(modes):
+        parser.error("--modes takes cpu, gpu or cpu,gpu")
+    if args.control_no_atlas and modes != ["gpu"]:
+        parser.error("--control-no-atlas requires --modes gpu")
+    out = Path(args.out)
+    (out / "logs").mkdir(parents=True, exist_ok=True)
+    (out / "screens").mkdir(parents=True, exist_ok=True)
+    dev = Device(args.adb, args.serial)
+    nonce = secrets.token_hex(8)
+    evidence = {"serial": args.serial, "package": args.package, "nonce": nonce, "modes": {},
+                "tolerance_lsb": TOLERANCE, "stable_captures": STABLE_CAPTURES,
+                "stage_timeout_s": args.stage_timeout, "control_no_atlas": args.control_no_atlas,
+                "result": "fail"}
+    if args.apk:
+        evidence["apk_sha256"] = hashlib.sha256(Path(args.apk).read_bytes()).hexdigest()
+    status = 1
+    try:
+        qemu = dev.prop("ro.kernel.qemu") == "1" or dev.prop("ro.boot.qemu") == "1"
+        evidence["device"] = {k: dev.prop(k) for k in
+                              ("ro.build.version.sdk", "ro.product.model", "ro.product.cpu.abi",
+                               "ro.build.fingerprint")}
+        if not qemu:
+            raise Failure(f"{args.serial} does not report an emulator property")
+        for mode in modes:
+            record = run_mode(dev, args, mode, nonce, out)
+            evidence["modes"][mode] = record
+            label = f"{mode}-control" if args.control_no_atlas else mode
+            with open(out / "logs" / f"{label}-stages.jsonl", "w") as f:
+                for entry in record["stages"]:
+                    f.write(json.dumps(entry) + "\n")
+        planned = sum(r["stages_planned"] for r in evidence["modes"].values())
+        executed = sum(r["stages_executed"] for r in evidence["modes"].values())
+        evidence["checks_planned"], evidence["checks_executed"] = planned, executed
+        passed = (len(evidence["modes"]) == len(modes) and executed > 0 and executed == planned and
+                  all(r["result"] == "pass" for r in evidence["modes"].values()))
+        evidence["result"] = "pass" if passed else "fail"
+        status = 0 if passed else 1
+    except Failure as e:
+        evidence["error"] = e.args[0]
+    finally:
+        (out / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    for mode, record in evidence["modes"].items():
+        print(f"{mode}: {record['result']} ({record['stages_executed']}/{record['stages_planned']} stages)"
+              + (f" - {record['error']}" if "error" in record else ""))
+    if "error" in evidence:
+        print(f"error: {evidence['error']}", file=sys.stderr)
+    kind = " (no-atlas GPU control, not the atlas test)" if args.control_no_atlas else ""
+    print(f"overall{kind}: {evidence['result']} - evidence in {out / 'evidence.json'}")
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

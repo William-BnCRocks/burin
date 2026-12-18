@@ -43,8 +43,20 @@ const Layout = extern struct {
     }
 };
 var layouts: [items.len]Layout = undefined;
+var font_families: [items.len]?[*:0]const u8 = @splat(null);
 export fn burin_ui_layouts() [*]const Layout {
     return &layouts;
+}
+export fn burin_ui_font_family(element: ?*align(1) const Element) ?[*:0]const u8 {
+    const ptr = element orelse return null;
+    const base = @intFromPtr(&items[0]);
+    const addr = @intFromPtr(ptr);
+    if (addr < base) return null;
+    const offset = addr - base;
+    if (offset % @sizeOf(Element) != 0) return null;
+    const index = offset / @sizeOf(Element);
+    if (index >= used) return null;
+    return font_families[index];
 }
 
 export fn burin_ui_distribute(children: ?[*]const Layout, sizes: ?[*]f32, count: u32, available: f32) c_int {
@@ -88,14 +100,18 @@ fn copy(parts: []const Text) ![*:0]const u8 {
     return strings[start..cursor :0].ptr;
 }
 fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void {
-    try emitParts(role, id, &.{text}, value, style);
+    try emitStyled(role, role, id, &.{text}, value, style);
 }
-fn emitParts(role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui.Style) !void {
+fn emitStyled(role: ui.Role, style_role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui.Style) !void {
     if (used == items.len) return error.Capacity;
     const start = pos;
     errdefer pos = start;
-    items[used] = .{ .role = role, .id = id, .text = try copy(parts), .value = try copy(&.{value}), .style = ui.resolve(app, role, style) };
+    const text = try copy(parts);
+    const val = try copy(&.{value});
+    const family: ?[*:0]const u8 = if (role == .end) null else if (ui.typography(app, style_role, style).family) |name| try copy(&.{name}) else null;
+    items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(app, style_role, style) };
     layouts[used] = .{};
+    font_families[used] = family;
     used += 1;
 }
 fn end() !void {
@@ -131,6 +147,8 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             .image => |img| if (img.alt.len != 0 or tracks.len != 0) try emit(.text, 0, img.alt, "", style),
             .figure => |fig| {
                 if (fig.image.alt.len != 0) try emit(.text, 0, fig.image.alt, "", style);
+                // Like canvas and HTML, the caption keeps its own role style
+                // and family instead of inheriting the figure override.
                 if (fig.caption.len != 0) try emit(.caption, 0, fig.caption, "", .{});
             },
             .divider => try emit(.text, 0, "", "", style),
@@ -138,27 +156,19 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             .link => |l| try link(l, style),
             .textarea => |f| try emit(.textarea, f.id, f.label, state.fieldValue(n), style),
             // Existing platform adapters can project these controls without new ABI tags.
-            .input => |f| {
-                try emit(.textarea, f.id, f.label, state.fieldValue(n), style);
-                items[used - 1].style = ui.resolve(app, .input, style);
-            },
+            .input => |f| try emitStyled(.textarea, .input, f.id, &.{f.label}, state.fieldValue(n), style),
             .disclosure => |d| {
-                try emit(.title, 0, d.summary, "", style);
-                items[used - 1].style = ui.resolve(app, .disclosure, style);
+                try emitStyled(.title, .disclosure, 0, &.{d.summary}, "", style);
                 try walk(d.children);
             },
-            inline .alert, .status => |s, tag| {
-                try emit(.text, 0, s, "", style);
-                items[used - 1].style = ui.resolve(app, @field(ui.Role, @tagName(tag)), style);
-            },
+            inline .alert, .status => |s, tag| try emitStyled(.text, @field(ui.Role, @tagName(tag)), 0, &.{s}, "", style),
             inline .checkbox, .select => |f, tag| {
                 const v = state.fieldValue(n);
                 const choice = if (tag == .checkbox) (if (v.len == 0) "[ ]" else "[x]") else blk: {
                     for (f.options) |o| if (std.mem.eql(u8, o.value, v)) break :blk o.label;
                     break :blk "";
                 };
-                try emitParts(.submit, f.id, &.{ f.label, ": ", choice }, "", style);
-                items[used - 1].style = ui.resolve(app, @field(ui.Role, @tagName(tag)), style);
+                try emitStyled(.submit, @field(ui.Role, @tagName(tag)), f.id, &.{ f.label, ": ", choice }, "", style);
             },
             .submit => |b| try emit(.submit, b.id, b.label, b.value, style),
             .form => |f| {
@@ -194,7 +204,7 @@ fn build() !void {
     try emit(.app, 0, app.name, "", .{});
     if (app.show_name) {
         const root = ui.resolve(app, .app, .{});
-        try emit(.text, 0, app.name, "", .{ .foreground = root.foreground, .weight = root.weight, .font_size = root.font_size, .alignment = root.alignment });
+        try emit(.text, 0, app.name, "", .{ .foreground = root.foreground, .weight = root.weight, .font_size = root.font_size, .font_family = ui.typography(app, .heading, .{}).family, .alignment = root.alignment });
     }
     if (app.navigation.len > 0) {
         try emit(.nav, 0, "", "", .{});
@@ -214,7 +224,11 @@ fn build() !void {
 }
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
-    build() catch return null;
+    build() catch {
+        used = 0;
+        pos = 0;
+        return null;
+    };
     count.* = @intCast(used);
     return &items;
 }
@@ -314,6 +328,7 @@ export fn burin_ui_reset() void {
     state = .{};
     used = 0;
     pos = 0;
+    font_families = @splat(null);
     path[0] = 0;
     body[0] = 0;
 }
@@ -535,17 +550,21 @@ test "widget ABI keeps figure overrides off the caption record" {
     const t = std.testing;
     burin_ui_reset();
     defer burin_ui_reset();
-    try walk(&.{ui.styled(.{ .foreground = 0x123456ff, .padding = 9 }, .{ .figure = .{
-        .image = .{ .src = "/assets/fig.png", .alt = "Alt" },
-        .caption = "Cap",
-    } })});
+    try walk(&.{ui.styled(.{ .foreground = 0x123456ff, .padding = 9, .font_family = "Figure Serif" }, .{
+        .figure = .{ .image = .{ .src = "/assets/fig.png", .alt = "Alt" }, .caption = "Cap" },
+    })});
     try t.expectEqual(@as(usize, 2), used);
-    try t.expectEqualStrings("Alt", std.mem.span(items[0].text));
     try t.expectEqual(@as(u32, 0x123456ff), items[0].style.foreground);
     try t.expectEqual(@as(u16, 9), items[0].style.padding);
+    try t.expectEqualStrings("Alt", std.mem.span(items[0].text));
     try t.expectEqual(ui.Role.caption, items[1].role);
     try t.expectEqualStrings("Cap", std.mem.span(items[1].text));
+    try t.expectEqualStrings("Figure Serif", std.mem.span(burin_ui_font_family(&items[0]).?));
     try t.expectEqual(ui.resolve(app, .caption, .{}), items[1].style);
+    const family = burin_ui_font_family(&items[1]);
+    if (ui.typography(app, .caption, .{}).family) |name| {
+        try t.expectEqualStrings(name, std.mem.span(family.?));
+    } else try t.expect(family == null);
 }
 
 test "widget commands reach rendered disclosure children after host reset" {

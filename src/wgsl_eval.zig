@@ -1210,7 +1210,9 @@ pub const WgslProgram = struct {
     }
 
     /// Evaluates `vs_main` and `fs_main` from the parsed WGSL program across all instances
-    /// and composites them into `fb` using Porter-Duff `SRC_ALPHA, ONE_MINUS_SRC_ALPHA`.
+    /// and composites them into `fb` (straight RGBA8). Normal instances use Porter-Duff
+    /// `SRC_ALPHA, ONE_MINUS_SRC_ALPHA`; `Kind.image` instances with `FLAG_BLEND_MULTIPLY`
+    /// output premultiplied RGB and run the exact two-pass 8-bit UNORM GPU multiply blend.
     pub fn rasterize(
         self: *const WgslProgram,
         fb: *cpu_raster.Framebuffer,
@@ -1219,7 +1221,46 @@ pub const WgslProgram = struct {
         glyph_atlas: ?*const atlas_mod.GlyphAtlas,
         image_atlas: ?*const image_atlas_mod.ImageAtlas,
     ) EvalError!void {
-        fb.clear(clear_color);
+        return self.rasterizeWithTarget(false, fb, instances, clear_color, glyph_atlas, image_atlas);
+    }
+
+    /// Same as `rasterize`, but keeps `fb` in premultiplied 8-bit UNORM throughout the frame
+    /// to match hardware GPU render targets (`RGBA8Unorm`/`BGRA8Unorm`) end-to-end.
+    pub fn rasterizePremulUnorm8(
+        self: *const WgslProgram,
+        fb: *cpu_raster.Framebuffer,
+        instances: []const instance.Instance,
+        clear_color: theme.Color,
+        glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+        image_atlas: ?*const image_atlas_mod.ImageAtlas,
+    ) EvalError!void {
+        return self.rasterizeWithTarget(true, fb, instances, clear_color, glyph_atlas, image_atlas);
+    }
+
+    fn rasterizeWithTarget(
+        self: *const WgslProgram,
+        comptime premul_target: bool,
+        fb: *cpu_raster.Framebuffer,
+        instances: []const instance.Instance,
+        clear_color: theme.Color,
+        glyph_atlas: ?*const atlas_mod.GlyphAtlas,
+        image_atlas: ?*const image_atlas_mod.ImageAtlas,
+    ) EvalError!void {
+        if (premul_target) {
+            const ca = safeClampF32(clear_color[3], 0.0, 1.0);
+            const px: [4]u8 = .{
+                unorm8ToU8(safeClampF32(clear_color[0], 0.0, 1.0) * ca),
+                unorm8ToU8(safeClampF32(clear_color[1], 0.0, 1.0) * ca),
+                unorm8ToU8(safeClampF32(clear_color[2], 0.0, 1.0) * ca),
+                unorm8ToU8(ca),
+            };
+            var off: usize = 0;
+            while (off + 4 <= fb.pixels.len) : (off += 4) {
+                fb.pixels[off..][0..4].* = px;
+            }
+        } else {
+            fb.clear(clear_color);
+        }
         const vs_i = self.vs_idx orelse return error.InvalidCall;
         const fs_i = self.fs_idx orelse return error.InvalidCall;
 
@@ -1304,6 +1345,7 @@ pub const WgslProgram = struct {
             const x1: u32 = @intFromFloat(@ceil(max_x));
             const y1: u32 = @intFromFloat(@ceil(max_y));
             const fs_inst_idx = quad_inst_idx orelse iid;
+            const is_mul_img = inst_rec.kind == @backingInt(instance.Kind.image) and inst_rec.multiplyBlendEnabled();
 
             var py: u32 = y0;
             while (py < y1) : (py += 1) {
@@ -1332,15 +1374,60 @@ pub const WgslProgram = struct {
                             const db = @as(f32, @floatFromInt(fb.pixels[off + 2])) / 255.0;
                             const da = @as(f32, @floatFromInt(fb.pixels[off + 3])) / 255.0;
                             const inv_sa = 1.0 - sa;
-                            const out_a = sa + da * inv_sa;
-                            if (out_a <= 0.0001) continue;
-                            const out_r = (src[0] * sa + dr * da * inv_sa) / out_a;
-                            const out_g = (src[1] * sa + dg * da * inv_sa) / out_a;
-                            const out_b = (src[2] * sa + db * da * inv_sa) / out_a;
-                            fb.pixels[off + 0] = @intFromFloat(safeClampF32(out_r, 0.0, 1.0) * 255.0 + 0.5);
-                            fb.pixels[off + 1] = @intFromFloat(safeClampF32(out_g, 0.0, 1.0) * 255.0 + 0.5);
-                            fb.pixels[off + 2] = @intFromFloat(safeClampF32(out_b, 0.0, 1.0) * 255.0 + 0.5);
-                            fb.pixels[off + 3] = @intFromFloat(safeClampF32(out_a, 0.0, 1.0) * 255.0 + 0.5);
+                            if (premul_target) {
+                                if (is_mul_img) {
+                                    const sp_r = safeClampF32(src[0], 0.0, 1.0);
+                                    const sp_g = safeClampF32(src[1], 0.0, 1.0);
+                                    const sp_b = safeClampF32(src[2], 0.0, 1.0);
+                                    // Pass 1: RGB (DST_COLOR, ONE_MINUS_SRC_ALPHA), A (ZERO, ONE).
+                                    const p1_r = quantizeUnorm8(sp_r * dr + dr * inv_sa);
+                                    const p1_g = quantizeUnorm8(sp_g * dg + dg * inv_sa);
+                                    const p1_b = quantizeUnorm8(sp_b * db + db * inv_sa);
+                                    // Pass 2: RGB (ONE_MINUS_DST_ALPHA, ONE), A (ONE, ONE_MINUS_SRC_ALPHA).
+                                    const inv_da = 1.0 - da;
+                                    fb.pixels[off + 0] = unorm8ToU8(sp_r * inv_da + p1_r);
+                                    fb.pixels[off + 1] = unorm8ToU8(sp_g * inv_da + p1_g);
+                                    fb.pixels[off + 2] = unorm8ToU8(sp_b * inv_da + p1_b);
+                                    fb.pixels[off + 3] = unorm8ToU8(sa + da * inv_sa);
+                                } else {
+                                    fb.pixels[off + 0] = unorm8ToU8(src[0] * sa + dr * inv_sa);
+                                    fb.pixels[off + 1] = unorm8ToU8(src[1] * sa + dg * inv_sa);
+                                    fb.pixels[off + 2] = unorm8ToU8(src[2] * sa + db * inv_sa);
+                                    fb.pixels[off + 3] = unorm8ToU8(sa + da * inv_sa);
+                                }
+                            } else if (is_mul_img) {
+                                const sp_r = safeClampF32(src[0], 0.0, 1.0);
+                                const sp_g = safeClampF32(src[1], 0.0, 1.0);
+                                const sp_b = safeClampF32(src[2], 0.0, 1.0);
+                                const dp_r = quantizeUnorm8(dr * da);
+                                const dp_g = quantizeUnorm8(dg * da);
+                                const dp_b = quantizeUnorm8(db * da);
+                                // Pass 1: RGB (DST_COLOR, ONE_MINUS_SRC_ALPHA), A (ZERO, ONE).
+                                const p1_r = quantizeUnorm8(sp_r * dp_r + dp_r * inv_sa);
+                                const p1_g = quantizeUnorm8(sp_g * dp_g + dp_g * inv_sa);
+                                const p1_b = quantizeUnorm8(sp_b * dp_b + dp_b * inv_sa);
+                                // Pass 2: RGB (ONE_MINUS_DST_ALPHA, ONE), A (ONE, ONE_MINUS_SRC_ALPHA).
+                                const inv_da = 1.0 - da;
+                                const p2_r = quantizeUnorm8(sp_r * inv_da + p1_r);
+                                const p2_g = quantizeUnorm8(sp_g * inv_da + p1_g);
+                                const p2_b = quantizeUnorm8(sp_b * inv_da + p1_b);
+                                const p2_a = quantizeUnorm8(sa + da * inv_sa);
+                                if (p2_a <= 0.0001) continue;
+                                fb.pixels[off + 0] = unorm8ToU8(p2_r / p2_a);
+                                fb.pixels[off + 1] = unorm8ToU8(p2_g / p2_a);
+                                fb.pixels[off + 2] = unorm8ToU8(p2_b / p2_a);
+                                fb.pixels[off + 3] = unorm8ToU8(p2_a);
+                            } else {
+                                const out_a = sa + da * inv_sa;
+                                if (out_a <= 0.0001) continue;
+                                const out_r = (src[0] * sa + dr * da * inv_sa) / out_a;
+                                const out_g = (src[1] * sa + dg * da * inv_sa) / out_a;
+                                const out_b = (src[2] * sa + db * da * inv_sa) / out_a;
+                                fb.pixels[off + 0] = unorm8ToU8(out_r);
+                                fb.pixels[off + 1] = unorm8ToU8(out_g);
+                                fb.pixels[off + 2] = unorm8ToU8(out_b);
+                                fb.pixels[off + 3] = unorm8ToU8(out_a);
+                            }
                         },
                         else => return error.InvalidCall,
                     }
@@ -1724,6 +1811,14 @@ fn evalBuiltin(name: []const u8, args: []const Value, ctx: *const EvalContext) E
 
 inline fn safeClampF32(x: f32, lo: f32, hi: f32) f32 {
     return @min(@max(x, lo), hi);
+}
+
+inline fn unorm8ToU8(v: f32) u8 {
+    return @intFromFloat(safeClampF32(v, 0.0, 1.0) * 255.0 + 0.5);
+}
+
+inline fn quantizeUnorm8(v: f32) f32 {
+    return @as(f32, @floatFromInt(unorm8ToU8(v))) / 255.0;
 }
 
 inline fn srgbToLinear(c: f32) f32 {

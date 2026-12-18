@@ -46,7 +46,7 @@ static NSString *String(const char *s) {
             value = @"";
         }
         [target addObject:@[@(e.role), @(e.id), String(e.text), value,
-            @(e.foreground), @(e.background), @(e.border), @(e.font_size), @(e.weight),
+            @(e.foreground), @(e.background), @(e.border), @(e.font_size), @(e.weight), String(burin_ui_font_family(&items[i])),
             @(e.padding), @(e.gap), @(e.radius), @(e.border_width), @(e.min_height), @(e.align)]];
         [target addObject:[NSData dataWithBytes:&layouts[i] length:sizeof(BurinLayout)]];
         switch (e.role) {

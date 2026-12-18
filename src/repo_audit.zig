@@ -170,9 +170,13 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         return null;
     }
     if (std.mem.startsWith(u8, rel_path, "hosts/web/")) return "zig build test-web";
+    if (std.mem.eql(u8, rel_path, "hosts/burin_desktop_image_atlas.h")) return "zig build test-linux-wayland-image + test-win32-image + ci: macos-objc";
+    if (std.mem.eql(u8, rel_path, "hosts/linux/burin_wayland_image_test.c")) return "zig build test-linux-wayland-image";
+    if (std.mem.eql(u8, rel_path, "hosts/windows/burin_win32_image_test.c")) return "zig build test-win32-image";
     if (std.mem.startsWith(u8, rel_path, "hosts/windows/")) return "zig build audit (win32-c11)";
     if (std.mem.eql(u8, rel_path, "hosts/apple_live.h") or std.mem.eql(u8, rel_path, "hosts/apple_live.m")) return "bash tests/apple_live.sh mac pilot";
-    if (std.mem.eql(u8, rel_path, "hosts/apple_component_snapshot.h") or std.mem.eql(u8, rel_path, "hosts/apple_component_commands.h")) return "ci: macos-objc + ios-simulator-objc";
+    if (std.mem.eql(u8, rel_path, "hosts/apple_component_fonts.h") or
+        std.mem.eql(u8, rel_path, "hosts/apple_component_snapshot.h") or std.mem.eql(u8, rel_path, "hosts/apple_component_commands.h")) return "ci: macos-objc + ios-simulator-objc";
     if (std.mem.eql(u8, rel_path, "hosts/ios/burin_ios_fb_test.c")) return "zig build audit (ios-fb-test)";
     if (std.mem.startsWith(u8, rel_path, "hosts/ios/")) return "ci: ios-simulator-objc";
     if (std.mem.startsWith(u8, rel_path, "hosts/macos/")) return "ci: macos-objc";
@@ -777,10 +781,18 @@ test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {
     try std.testing.expectEqualStrings("zig build test-web", mapPathToTarget("hosts/web/burin_dom.mjs").?);
     try std.testing.expectEqualStrings("zig build shader-parity", mapPathToTarget("shaders/uber.wgsl").?);
     try std.testing.expectEqualStrings("zig build test-blueprints", mapPathToTarget("blueprints/all_tests.zig").?);
+    try std.testing.expectEqualStrings("ci: macos-objc + ios-simulator-objc", mapPathToTarget("hosts/apple_component_fonts.h").?);
     try std.testing.expectEqualStrings("ci: macos-objc + ios-simulator-objc", mapPathToTarget("hosts/apple_component_snapshot.h").?);
     try std.testing.expectEqualStrings("zig build audit (ios-fb-test)", mapPathToTarget("hosts/ios/burin_ios_fb_test.c").?);
     try std.testing.expectEqualStrings("ci: ios-simulator-objc", mapPathToTarget("hosts/ios/burin_ios.m").?);
     try std.testing.expectEqualStrings("ci: macos-objc", mapPathToTarget("hosts/macos/burin_macos.m").?);
     try std.testing.expectEqualStrings("zig build audit (linux-wayland-c11)", mapPathToTarget("hosts/linux/burin_wayland.c").?);
+    try std.testing.expectEqualStrings(
+        "zig build test-linux-wayland-image + test-win32-image + ci: macos-objc",
+        mapPathToTarget("hosts/burin_desktop_image_atlas.h").?,
+    );
+    try std.testing.expectEqualStrings("zig build test-linux-wayland-image", mapPathToTarget("hosts/linux/burin_wayland_image_test.c").?);
+    try std.testing.expectEqualStrings("zig build test-win32-image", mapPathToTarget("hosts/windows/burin_win32_image_test.c").?);
+    try std.testing.expectEqualStrings("ci: macos-objc", mapPathToTarget("hosts/macos/burin_macos_image_test.m").?);
     try std.testing.expect(mapPathToTarget("src/unregistered_new_file.zig") == null);
 }

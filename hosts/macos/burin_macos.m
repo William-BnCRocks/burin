@@ -17,6 +17,7 @@
 #include <string.h>
 #include <time.h>
 #include "burin_macos_host.h"
+#include "../burin_desktop_image_atlas.h"
 
 #define BURIN_MACOS_MAX_FB_DIM 8192U
 #define BURIN_MACOS_FRAME_RING 2U
@@ -140,8 +141,11 @@ static void stop_app_if_no_surfaces_alive(void) {
     }
 }
 
+static void release_view_image_atlas(MTKView *view);
+
 static void clear_surface_slot(MacSurfaceSlot *slot, int close_window) {
     if (!slot) return;
+    release_view_image_atlas(slot->metal_view);
     NSWindow *win = slot->window;
     slot->window = nil;
     slot->effect_view = nil;
@@ -344,6 +348,10 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 @interface BurinMetalView : MTKView <MTKViewDelegate, NSTextInputClient> {
     id<MTLBuffer>        _instanceBufs[BURIN_MACOS_FRAME_RING];
     id<MTLTexture>       _cpuFrameTexs[BURIN_MACOS_FRAME_RING];
+    id<MTLTexture>       _imageTexs[BURIN_MACOS_FRAME_RING];
+    uint64_t             _imageTexEpochs[BURIN_MACOS_FRAME_RING];
+    uint32_t             _imageTexGens[BURIN_MACOS_FRAME_RING];
+    BurinDesktopImageBinding _imageBinding;
     id<MTLBuffer>        _emptyCurveBuf;
     id<MTLBuffer>        _emptyBandBuf;
     dispatch_semaphore_t _frameSema;
@@ -359,9 +367,15 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 @property (nonatomic, assign) BurinHandle *kernel;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLRenderPipelineState> pipeline;
+@property (nonatomic, strong) id<MTLRenderPipelineState> pipelineMultiplyPass1;
+@property (nonatomic, strong) id<MTLRenderPipelineState> pipelineMultiplyPass2;
 @property (nonatomic, strong) id<MTLTexture> atlasTex;
-@property (nonatomic, strong) id<MTLTexture> imageTex;
+@property (nonatomic, strong) id<MTLTexture> emptyImageTex;
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
+- (int)bindImageAtlas:(const BurinImageAtlasHandle *)atlas;
+- (void)dropImageTextures;
+- (id<MTLTexture>)makeImageAtlasTexture;
+- (id<MTLTexture>)imageTexForRing:(uint32_t)ringIdx;
 @end
 
 @implementation BurinMetalView
@@ -374,7 +388,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     self.delegate = self;
     self.preferredFramesPerSecond = 120;
     self.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
-    self.clearColor = MTLClearColorMake(0.031, 0.039, 0.055, 0.0);
+    self.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
     self.layer.opaque = NO;
     _frameSema = dispatch_semaphore_create(BURIN_MACOS_FRAME_RING);
     _frameSlot = 0;
@@ -411,11 +425,18 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                                                                                   mipmapped:NO];
         self.atlasTex = [device newTextureWithDescriptor:td];
 
-        MTLTextureDescriptor *itd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                       width:512
-                                                                                      height:512
+        MTLTextureDescriptor *itd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                       width:1
+                                                                                      height:1
                                                                                    mipmapped:NO];
-        self.imageTex = [device newTextureWithDescriptor:itd];
+        self.emptyImageTex = [device newTextureWithDescriptor:itd];
+        if (self.emptyImageTex) {
+            const uint8_t transparent[4] = { 0, 0, 0, 0 };
+            [self.emptyImageTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                                  mipmapLevel:0
+                                    withBytes:transparent
+                                  bytesPerRow:4];
+        }
 
         MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
         sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -439,6 +460,18 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
                 pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
                 pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
                 self.pipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+                pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+                self.pipelineMultiplyPass1 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+
+                pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+                pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+                pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+                pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                self.pipelineMultiplyPass2 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
             }
         }
     }
@@ -454,6 +487,56 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         burin_kernel_destroy(self.kernel);
         self.kernel = NULL;
     }
+}
+
+- (int)bindImageAtlas:(const BurinImageAtlasHandle *)atlas {
+    if (burin_desktop_image_bind(&_imageBinding, atlas) != 0) return -1;
+    if (!atlas) [self dropImageTextures];
+    return 0;
+}
+
+// Committed command buffers retain the textures they sample, so dropping ours is safe.
+- (void)dropImageTextures {
+    for (uint32_t i = 0; i < BURIN_MACOS_FRAME_RING; ++i) {
+        _imageTexs[i] = nil;
+        _imageTexEpochs[i] = 0U;
+        _imageTexGens[i] = 0U;
+    }
+}
+
+- (id<MTLTexture>)makeImageAtlasTexture {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:BURIN_IMAGE_ATLAS_W
+                                                                                height:BURIN_IMAGE_ATLAS_H
+                                                                             mipmapped:NO];
+    return [self.device newTextureWithDescriptor:d];
+}
+
+/* The transparent fallback only when unbound. A bound atlas without a texture for ringIdx returns
+ * nil and leaves that slot's upload key pending, so the caller drops the frame and retries. */
+- (id<MTLTexture>)imageTexForRing:(uint32_t)ringIdx {
+    uint32_t gen = 0U;
+    const uint8_t *texels = burin_desktop_image_texels(&_imageBinding, &gen);
+    if (!texels) return self.emptyImageTex;
+    if (ringIdx >= BURIN_MACOS_FRAME_RING || !self.device) return nil;
+    id<MTLTexture> tex = _imageTexs[ringIdx];
+    if (tex && _imageTexEpochs[ringIdx] == _imageBinding.epoch && _imageTexGens[ringIdx] == gen) {
+        return tex;
+    }
+    if (!tex) {
+        tex = [self makeImageAtlasTexture];
+        if (!tex) return nil;
+        _imageTexs[ringIdx] = tex;
+    }
+    // The frame semaphore admitted ringIdx, so its previous command buffer no longer samples tex
+    // (the same guarantee _instanceBufs and _cpuFrameTexs rely on).
+    [tex replaceRegion:MTLRegionMake2D(0, 0, BURIN_IMAGE_ATLAS_W, BURIN_IMAGE_ATLAS_H)
+           mipmapLevel:0
+             withBytes:texels
+           bytesPerRow:(NSUInteger)BURIN_IMAGE_ATLAS_W * 4U];
+    _imageTexEpochs[ringIdx] = _imageBinding.epoch;
+    _imageTexGens[ringIdx] = gen;
+    return tex;
 }
 
 - (BOOL)acceptsFirstResponder {
@@ -564,9 +647,23 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         dst[0] = bg;
         total_count = 1U;
     }
+    uint32_t kernel_start = total_count;
     if (count > 0 && insts) {
         memcpy(dst + total_count, insts, (size_t)count * sizeof(BurinInstance));
         total_count += count;
+    }
+    int kernel_has_image = 0;
+    for (uint32_t i = kernel_start; i < total_count; ++i) {
+        if (dst[i].kind == BURIN_INSTANCE_KIND_IMAGE) {
+            kernel_has_image = 1;
+            break;
+        }
+    }
+    id<MTLTexture> atlasImageTex = kernel_has_image ? [self imageTexForRing:ringIdx] : self.emptyImageTex;
+    if (kernel_has_image && !atlasImageTex) {
+        // Presenting images as blank would acknowledge content that never reached the GPU.
+        if (sema) dispatch_semaphore_signal(sema);
+        return;
     }
 
     id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
@@ -586,7 +683,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
             .size = { (float)lw, (float)lh },
             .atlas_size = { 512.0f, 512.0f },
         };
-        id<MTLTexture> activeImageTex = (has_cpu_frame && curCpuTex) ? curCpuTex : self.imageTex;
+        id<MTLTexture> activeImageTex = (has_cpu_frame && curCpuTex) ? curCpuTex : atlasImageTex;
         [enc setRenderPipelineState:self.pipeline];
         [enc setVertexBytes:&vp length:sizeof(vp) atIndex:0];
         [enc setVertexBuffer:curBuf offset:0 atIndex:1];
@@ -597,7 +694,52 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         [enc setFragmentTexture:self.atlasTex atIndex:0];
         [enc setFragmentTexture:activeImageTex atIndex:1];
         [enc setFragmentSamplerState:self.sampler atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:total_count];
+        uint32_t runStart = 0U;
+        if (has_cpu_frame && kernel_has_image) {
+            // The CPU frame and atlas images share texture(1); split so each samples its own texture.
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                    vertexStart:0
+                    vertexCount:4
+                  instanceCount:1
+                   baseInstance:0];
+            [enc setFragmentTexture:atlasImageTex atIndex:1];
+            runStart = 1U;
+        }
+        while (runStart < total_count) {
+            int isMul = (dst[runStart].kind == BURIN_INSTANCE_KIND_IMAGE &&
+                         (dst[runStart].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U &&
+                         self.pipelineMultiplyPass1 && self.pipelineMultiplyPass2);
+            if (isMul) {
+                [enc setRenderPipelineState:self.pipelineMultiplyPass1];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                        vertexStart:0
+                        vertexCount:4
+                      instanceCount:1
+                       baseInstance:runStart];
+                [enc setRenderPipelineState:self.pipelineMultiplyPass2];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                        vertexStart:0
+                        vertexCount:4
+                      instanceCount:1
+                       baseInstance:runStart];
+                [enc setRenderPipelineState:self.pipeline];
+                runStart += 1U;
+            } else {
+                uint32_t runEnd = runStart + 1U;
+                while (runEnd < total_count &&
+                       !(dst[runEnd].kind == BURIN_INSTANCE_KIND_IMAGE &&
+                         (dst[runEnd].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U &&
+                         self.pipelineMultiplyPass1 && self.pipelineMultiplyPass2)) {
+                    runEnd += 1U;
+                }
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                        vertexStart:0
+                        vertexCount:4
+                      instanceCount:(runEnd - runStart)
+                       baseInstance:runStart];
+                runStart = runEnd;
+            }
+        }
     }
     [enc endEncoding];
     [cmd presentDrawable:drawable];
@@ -805,6 +947,19 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 
 @end
 
+static void release_view_image_atlas(MTKView *view) {
+    if ([view isKindOfClass:[BurinMetalView class]]) {
+        (void)[(BurinMetalView *)view bindImageAtlas:NULL];
+    }
+}
+
+int burin_macos_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas) {
+    if (![NSThread isMainThread]) return -4;
+    MacSurfaceSlot *slot = find_surface_slot(surface_id);
+    if (!slot || ![slot->metal_view isKindOfClass:[BurinMetalView class]]) return -1;
+    return [(BurinMetalView *)slot->metal_view bindImageAtlas:atlas];
+}
+
 void burin_macos_set_dark_mode(uint32_t surface_id, int dark_mode) {
     if (![NSThread isMainThread]) return;
     MacSurfaceSlot *slot = find_surface_slot(surface_id);
@@ -858,7 +1013,7 @@ void burin_macos_apply_vibrancy_backdrop(
             slot->effect_view.state = NSVisualEffectStateActive;
         }
         if (slot->metal_view) {
-            slot->metal_view.clearColor = MTLClearColorMake(0.031, 0.039, 0.055, 0.0);
+            slot->metal_view.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             slot->metal_view.layer.opaque = NO;
         }
     }

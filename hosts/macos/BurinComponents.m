@@ -12,12 +12,22 @@ static NSColor *Color(uint32_t rgba) {
                            blue:((rgba >> 8) & 255) / 255.0 alpha:(rgba & 255) / 255.0];
 }
 
-static NSFont *Font(BurinElement e) {
+static NSFont *Font(const BurinElement *element) {
+    BurinElement e = *element;
     const NSFontWeight weights[] = { NSFontWeightRegular, NSFontWeightUltraLight, NSFontWeightThin,
         NSFontWeightLight, NSFontWeightRegular, NSFontWeightMedium, NSFontWeightSemibold,
         NSFontWeightBold, NSFontWeightHeavy, NSFontWeightBlack };
-    return [NSFont systemFontOfSize:e.font_size ?: NSFont.systemFontSize
-                             weight:weights[MIN(9, (e.weight + 50) / 100)]];
+    CGFloat size = e.font_size ?: NSFont.systemFontSize;
+    NSFontWeight weight = weights[MIN(9, (e.weight + 50) / 100)];
+    NSString *family = String(burin_ui_font_family(element));
+    if (family.length) {
+        NSFontDescriptor *descriptor = [NSFontDescriptor fontDescriptorWithFontAttributes:@{
+            NSFontFamilyAttribute: family, NSFontTraitsAttribute: @{NSFontWeightTrait: @(weight)}
+        }];
+        NSFont *font = [NSFont fontWithDescriptor:descriptor size:size];
+        if (font && [font.familyName caseInsensitiveCompare:family] == NSOrderedSame) return font;
+    }
+    return [NSFont systemFontOfSize:size weight:weight];
 }
 
 static NSTextAlignment Alignment(BurinElement e) {
@@ -60,9 +70,10 @@ static void Add(NSStackView *stack, NSView *view) {
     Insert(stack, view, stack.arrangedSubviews.count);
 }
 
-static NSTextField *Label(BurinElement e) {
+static NSTextField *Label(const BurinElement *element) {
+    BurinElement e = *element;
     NSTextField *label = [NSTextField wrappingLabelWithString:String(e.text)];
-    label.font = Font(e);
+    label.font = Font(element);
     label.textColor = Color(e.foreground);
     label.alignment = Alignment(e);
     if (e.role == BURIN_HEADING || e.role == BURIN_TITLE)
@@ -341,12 +352,12 @@ static NSTextField *Label(BurinElement e) {
                 break;
             }
             case BURIN_TEXTAREA: {
-                Add(parent, Label(e));
+                Add(parent, Label(&items[i]));
                 if (burin_ui_password(e.id)) {
                     NSSecureTextField *secure = [NSSecureTextField new];
                     secure.tag = e.id;
                     secure.stringValue = String(e.value);
-                    secure.font = Font(e);
+                    secure.font = Font(&items[i]);
                     secure.textColor = Color(e.foreground);
                     secure.alignment = Alignment(e);
                     [secure setAccessibilityLabel:text];
@@ -372,7 +383,7 @@ static NSTextField *Label(BurinElement e) {
                 field.textContainer.lineFragmentPadding = 0;
                 field.textContainerInset = NSMakeSize(e.padding, e.padding);
                 field.string = String(e.value);
-                field.font = Font(e);
+                field.font = Font(&items[i]);
                 field.textColor = Color(e.foreground);
                 field.insertionPointColor = field.textColor;
                 field.alignment = Alignment(e);
@@ -388,7 +399,7 @@ static NSTextField *Label(BurinElement e) {
             case BURIN_LINK: case BURIN_SUBMIT: {
                 NSButton *button = [NSButton buttonWithTitle:text target:self action:@selector(activate:)];
                 button.bordered = NO;
-                button.font = Font(e);
+                button.font = Font(&items[i]);
                 NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
                 paragraph.alignment = Alignment(e);
                 paragraph.firstLineHeadIndent = paragraph.headIndent = e.padding;
@@ -413,7 +424,7 @@ static NSTextField *Label(BurinElement e) {
             }
             default: {
                 NSStackView *box = Stack(e);
-                Add(box, Label(e));
+                Add(box, Label(&items[i]));
                 Add(parent, box);
                 break;
             }

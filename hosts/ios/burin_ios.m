@@ -55,6 +55,10 @@ struct BurinIOSSession {
     BurinHandle         *kernel;
     EtchHandle          *etch;
     BurinAtlasHandle    *atlas;
+    /* Borrowed; never destroyed here. The binding serial changes on every bind, unbind, and reset
+     * so (binding, generation) identifies texels even when two handles share a generation. */
+    const BurinImageAtlasHandle *image_atlas;
+    uint32_t                     image_atlas_binding;
     BurinMobileHandle        *mobile;
     BurinActionSurfaceHandle *action_surface;
     uint8_t             *rgba;
@@ -231,11 +235,17 @@ static void burin_ios_clamp_view_budget(
     if (out_scale) *out_scale = sc;
 }
 
+static uint32_t burin_ios_next_image_binding(uint32_t binding) {
+    return (binding == UINT32_MAX) ? 1U : binding + 1U;
+}
+
 static void burin_ios_session_reset_fields(BurinIOSSession *s) {
     if (!s) return;
 #if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
     if (s->view) [(id<BurinIOSViewLifetime>)s->view burinDetachResetSession:s];
 #endif
+    s->image_atlas = NULL;
+    s->image_atlas_binding = burin_ios_next_image_binding(s->image_atlas_binding);
     if (s->rgba) {
         free(s->rgba);
         s->rgba = NULL;
@@ -378,6 +388,7 @@ static int burin_ios_session_init_in_place(
     if (s->initialized) {
         burin_ios_session_reset_fields(s);
     }
+    next.image_atlas_binding = burin_ios_next_image_binding(s->image_atlas_binding);
     *s = next;
     if (s->cb.on_init) {
         s->cb.on_init(s->cfg.user_data);
@@ -573,10 +584,11 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
     if (s->cb.on_frame) {
         uint8_t *cpu_fb = s->gpu_instanced ? NULL : s->rgba;
         if (cpu_fb) {
-            (void)burin_rasterize_instances_bgra_premul(
+            (void)burin_rasterize_instances_bgra_premul_with_atlases(
                 NULL,
                 0U,
                 s->atlas,
+                s->image_atlas,
                 cpu_fb,
                 fb_w,
                 fb_h,
@@ -596,10 +608,11 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
             &instance_count
         );
         if (!s->gpu_instanced && s->rgba && s->fb_w > 0U && s->fb_h > 0U && instances && instance_count > 0) {
-            (void)burin_rasterize_instances_bgra_premul(
+            (void)burin_rasterize_instances_bgra_premul_with_atlases(
                 instances,
                 instance_count,
                 s->atlas,
+                s->image_atlas,
                 s->rgba,
                 s->fb_w,
                 s->fb_h,
@@ -610,7 +623,20 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
     } else if (s->kernel) {
         instance_count = burin_kernel_step(s->kernel, dt_ns);
         instances      = burin_kernel_draw_list_ptr(s->kernel);
-        if (!s->gpu_instanced && s->rgba) {
+        if (!s->gpu_instanced && s->rgba && s->image_atlas) {
+            /* The kernel raster has no image atlas input; rasterize its draw list instead. */
+            (void)burin_rasterize_instances_bgra_premul_with_atlases(
+                instances,
+                instances ? instance_count : 0U,
+                s->atlas,
+                s->image_atlas,
+                s->rgba,
+                fb_w,
+                fb_h,
+                s->rt.scale_factor,
+                0.067f, 0.075f, 0.090f, 1.0f
+            );
+        } else if (!s->gpu_instanced && s->rgba) {
             (void)burin_kernel_rasterize_bgra_premul_with_atlas(
                 s->kernel,
                 s->atlas,
@@ -1043,6 +1069,51 @@ const BurinInstance *burin_ios_session_instances(
 BurinAtlasHandle *burin_ios_session_atlas(BurinIOSSession *s) {
     if (!s || !s->initialized) return NULL;
     return s->atlas;
+}
+
+int burin_ios_session_set_image_atlas(BurinIOSSession *s, const BurinImageAtlasHandle *images) {
+    if (!s || !s->initialized) return -1;
+    s->image_atlas = images;
+    s->image_atlas_binding = burin_ios_next_image_binding(s->image_atlas_binding);
+    burin_ios_session_request_frame(s);
+    return 0;
+}
+
+/* Image atlas contents resident in one GPU frame-ring texture. uploaded == 0 after allocation,
+ * session replacement, or unbind, so the next bound frame always re-uploads. */
+typedef struct BurinIOSImageSlotKey {
+    uint32_t binding;
+    uint32_t generation;
+    uint8_t  uploaded;
+} BurinIOSImageSlotKey;
+
+/* Selects the image atlas for one ring slot. Returns -1 when unbound (sample the empty texture),
+ * -2 when a bound atlas is unreadable (never substitute the empty texture), 1 when the slot must
+ * upload *out_px (straight RGBA8, *out_w x *out_h) and then store *out_key, or 0 when the slot
+ * already holds this binding and generation. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static int burin_ios_image_slot_select(
+    const BurinIOSSession      *s,
+    const BurinIOSImageSlotKey *slot,
+    const uint8_t             **out_px,
+    uint32_t                   *out_w,
+    uint32_t                   *out_h,
+    BurinIOSImageSlotKey       *out_key
+) {
+    if (!s || !s->initialized || !s->image_atlas) return -1;
+    if (!slot || !out_px || !out_w || !out_h || !out_key) return -2;
+    uint32_t w = 0U, h = 0U, gen = 0U;
+    const uint8_t *px = burin_image_atlas_pixels_rgba(s->image_atlas, &w, &h, &gen);
+    if (!px || w == 0U || h == 0U || w > BURIN_IMAGE_ATLAS_W || h > BURIN_IMAGE_ATLAS_H) return -2;
+    *out_px = px;
+    *out_w = w;
+    *out_h = h;
+    out_key->binding = s->image_atlas_binding;
+    out_key->generation = gen;
+    out_key->uploaded = 1U;
+    return (slot->uploaded && slot->binding == out_key->binding && slot->generation == gen) ? 0 : 1;
 }
 
 BurinMobileHandle *burin_ios_session_mobile(BurinIOSSession *s) {
@@ -1674,6 +1745,10 @@ BurinAtlasHandle *burin_ios_host_atlas(void) {
     return burin_ios_session_atlas(&g_ios_default_session);
 }
 
+int burin_ios_host_set_image_atlas(const BurinImageAtlasHandle *images) {
+    return burin_ios_session_set_image_atlas(&g_ios_default_session, images);
+}
+
 int burin_ios_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len) {
     return burin_ios_session_load_ttf(&g_ios_default_session, weight, ttf_bytes, ttf_len);
 }
@@ -1777,6 +1852,8 @@ typedef struct {
     BurinIOSSession *_session;
     BOOL _ownsSession;
     id<MTLRenderPipelineState> _gpuPipeline;
+    id<MTLRenderPipelineState> _gpuPipelineMultiplyPass1;
+    id<MTLRenderPipelineState> _gpuPipelineMultiplyPass2;
     id<MTLBuffer> _instanceBufs[BURIN_IOS_FRAME_RING];
     uint32_t _instanceBufCaps[BURIN_IOS_FRAME_RING];
     id<MTLBuffer> _emptyCurveBuf;
@@ -1786,6 +1863,8 @@ typedef struct {
     uint32_t _atlasTexH[BURIN_IOS_FRAME_RING];
     uint32_t _uploadedAtlasGen[BURIN_IOS_FRAME_RING];
     id<MTLTexture> _imageTex;
+    id<MTLTexture> _imageAtlasTex[BURIN_IOS_FRAME_RING];
+    BurinIOSImageSlotKey _imageSlotKey[BURIN_IOS_FRAME_RING];
     id<MTLSamplerState> _sampler;
     id<MTLTexture> _uploadTextures[BURIN_IOS_FRAME_RING];
     uint32_t _uploadTexW[BURIN_IOS_FRAME_RING];
@@ -1836,6 +1915,13 @@ typedef struct {
     );
 }
 
+// Binding serials belong to one session, so a replacement must never match a resident upload.
+- (void)burinInvalidateImageSlots {
+    for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) {
+        _imageSlotKey[i].uploaded = 0U;
+    }
+}
+
 - (BurinIOSSession *)burinEnsureSession {
     if (_session && _session->initialized) {
         return _session;
@@ -1860,6 +1946,7 @@ typedef struct {
     burin_ios_present_bind(&_presentation);
     _session = burin_ios_session_create(&cfg, cb_ptr);
     _ownsSession = (_session != NULL);
+    [self burinInvalidateImageSlots];
     if (_session) {
         _session->view = self;
         (void)burin_ios_load_system_fonts(burin_ios_session_atlas(_session));
@@ -1889,6 +1976,7 @@ typedef struct {
     }
     _session = session;
     _ownsSession = takeOwnership;
+    [self burinInvalidateImageSlots];
     if (_session) {
         _session->view = self;
         burin_ios_session_request_frame(_session);
@@ -1937,6 +2025,18 @@ typedef struct {
     _gpuPipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!_gpuPipeline) return;
 
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    _gpuPipelineMultiplyPass1 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+
+    pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+    pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+    pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    _gpuPipelineMultiplyPass2 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+
     for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) {
         _instanceBufCaps[i] = 4096U;
         _instanceBufs[i] = [device newBufferWithLength:(NSUInteger)_instanceBufCaps[i] * sizeof(BurinInstance)
@@ -1962,6 +2062,7 @@ typedef struct {
     sd.magFilter = MTLSamplerMinMagFilterLinear;
     _sampler = [device newSamplerStateWithDescriptor:sd];
     for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) { _uploadedAtlasGen[i] = 0U; }
+    [self burinInvalidateImageSlots];
 }
 
 - (instancetype)initWithFrame:(CGRect)frameRect device:(id<MTLDevice>)device {
@@ -2504,6 +2605,7 @@ typedef struct {
     session->paused_for_idle = 0U;
     _session = NULL;
     _ownsSession = NO;
+    [self burinInvalidateImageSlots];
 }
 
 - (void)burinTrackCompletion:(id<MTLCommandBuffer>)buffer semaphore:(dispatch_semaphore_t)sema {
@@ -2600,6 +2702,46 @@ typedef struct {
             }
         }
 
+        // Holding the semaphore means this slot's previous command buffer has completed,
+        // so its RGBA8 image texture can be rewritten. replaceRegion copies the borrowed
+        // texels synchronously; no GPU work ever references the caller's atlas.
+        id<MTLTexture> imageTex = _imageTex;
+        const uint8_t *imagePx = NULL;
+        uint32_t iw = 0U, ih = 0U;
+        BurinIOSImageSlotKey imageKey = { 0U, 0U, 0U };
+        int imageSel = burin_ios_image_slot_select(s, &_imageSlotKey[ringSlot], &imagePx, &iw, &ih, &imageKey);
+        if (imageSel == -1) {
+            _imageAtlasTex[ringSlot] = nil;
+            _imageSlotKey[ringSlot].uploaded = 0U;
+        } else {
+            if (imageSel >= 0 && (!_imageAtlasTex[ringSlot] || _imageAtlasTex[ringSlot].width != (NSUInteger)iw ||
+                                  _imageAtlasTex[ringSlot].height != (NSUInteger)ih)) {
+                MTLTextureDescriptor *itd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                               width:iw
+                                                                                              height:ih
+                                                                                           mipmapped:NO];
+                itd.usage = MTLTextureUsageShaderRead;
+                _imageAtlasTex[ringSlot] = [self.device newTextureWithDescriptor:itd];
+                _imageSlotKey[ringSlot].uploaded = 0U;
+                imageSel = 1;
+            }
+            // A bound atlas never presents through the empty texture. Release the ring slot
+            // unsubmitted and retry on a later tick with the slot marked stale.
+            if (imageSel < 0 || !_imageAtlasTex[ringSlot]) {
+                _imageSlotKey[ringSlot].uploaded = 0U;
+                if (sema) dispatch_semaphore_signal(sema);
+                return NO;
+            }
+            if (imageSel == 1) {
+                [_imageAtlasTex[ringSlot] replaceRegion:MTLRegionMake2D(0, 0, iw, ih)
+                                            mipmapLevel:0
+                                              withBytes:imagePx
+                                            bytesPerRow:(NSUInteger)iw * 4U];
+                _imageSlotKey[ringSlot] = imageKey;
+            }
+            imageTex = _imageAtlasTex[ringSlot];
+        }
+
         uint32_t instCount = 0U;
         uint32_t drawCount = 0U;
         const BurinInstance *insts = burin_ios_session_instances(s, &instCount);
@@ -2632,7 +2774,7 @@ typedef struct {
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.067, 0.075, 0.090, 1.0);
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
         if (!enc || (instCount && (!insts || !_instanceBufs[ringSlot].contents)) ||
-            (drawCount && (!_atlasTex[ringSlot] || !_imageTex || !_sampler))) {
+            (drawCount && (!_atlasTex[ringSlot] || !imageTex || !_sampler))) {
             [enc endEncoding];
             if (sema) dispatch_semaphore_signal(sema);
             return NO;
@@ -2653,9 +2795,47 @@ typedef struct {
             [enc setFragmentBuffer:_emptyCurveBuf offset:0 atIndex:2];
             [enc setFragmentBuffer:_emptyBandBuf offset:0 atIndex:3];
             [enc setFragmentTexture:_atlasTex[ringSlot] atIndex:0];
-            [enc setFragmentTexture:_imageTex atIndex:1];
+            [enc setFragmentTexture:imageTex atIndex:1];
             [enc setFragmentSamplerState:_sampler atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawCount];
+            const BurinInstance *drawInsts = (const BurinInstance *)_instanceBufs[ringSlot].contents;
+            if (drawInsts && _gpuPipelineMultiplyPass1 && _gpuPipelineMultiplyPass2) {
+                uint32_t runStart = 0U;
+                while (runStart < drawCount) {
+                    int isMul = (drawInsts[runStart].kind == BURIN_INSTANCE_KIND_IMAGE &&
+                                 (drawInsts[runStart].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U);
+                    if (isMul) {
+                        [enc setRenderPipelineState:_gpuPipelineMultiplyPass1];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                                vertexStart:0
+                                vertexCount:4
+                              instanceCount:1
+                               baseInstance:runStart];
+                        [enc setRenderPipelineState:_gpuPipelineMultiplyPass2];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                                vertexStart:0
+                                vertexCount:4
+                              instanceCount:1
+                               baseInstance:runStart];
+                        [enc setRenderPipelineState:_gpuPipeline];
+                        runStart += 1U;
+                    } else {
+                        uint32_t runEnd = runStart + 1U;
+                        while (runEnd < drawCount &&
+                               !(drawInsts[runEnd].kind == BURIN_INSTANCE_KIND_IMAGE &&
+                                 (drawInsts[runEnd].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U)) {
+                            runEnd += 1U;
+                        }
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                                vertexStart:0
+                                vertexCount:4
+                              instanceCount:(runEnd - runStart)
+                               baseInstance:runStart];
+                        runStart = runEnd;
+                    }
+                }
+            } else {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawCount];
+            }
         }
         [enc endEncoding];
         [self burinTrackCompletion:cmdBuf semaphore:sema];

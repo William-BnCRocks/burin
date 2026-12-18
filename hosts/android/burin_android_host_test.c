@@ -4,10 +4,15 @@
 #include <string.h>
 #include "burin_android_host.h"
 static unsigned raster_calls;
+static const BurinImageAtlasHandle *raster_images;
 #define burin_rasterize_instances_rgba_for_display(...) \
     (++raster_calls, burin_rasterize_instances_rgba_for_display(__VA_ARGS__))
+#define burin_rasterize_instances_rgba_for_display_with_atlases(insts, count, glyphs, images, ...) \
+    (++raster_calls, raster_images = (images),                                                   \
+     burin_rasterize_instances_rgba_for_display_with_atlases(insts, count, glyphs, images, __VA_ARGS__))
 #include "burin_android_jni.c"
 #undef burin_rasterize_instances_rgba_for_display
+#undef burin_rasterize_instances_rgba_for_display_with_atlases
 #include "burin_android_text_measure.c"
 
 #define BURIN_CHECK(cond)                                                                    \
@@ -1293,7 +1298,248 @@ static int check_sparse_redraw(void) {
     return 0;
 }
 
+typedef struct {
+    BurinInstance insts[2];
+} AndroidImageCtx;
+
+static void android_image_on_frame(void *ud, uint32_t sid, uint32_t w, uint32_t h, float scale,
+                                   uint64_t dt, uint8_t *pixels, const BurinInstance **instances, uint32_t *count) {
+    (void)sid; (void)w; (void)h; (void)scale; (void)dt; (void)pixels;
+    AndroidImageCtx *ctx = ud;
+    *instances = ctx->insts;
+    *count = 2U;
+}
+
+static void android_fill_texels(uint8_t *px, uint32_t count, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (uint32_t i = 0; i < count; ++i) {
+        px[i * 4U + 0U] = r;
+        px[i * 4U + 1U] = g;
+        px[i * 4U + 2U] = b;
+        px[i * 4U + 3U] = a;
+    }
+}
+
+static void android_image_quad(BurinInstance *inst, float x, const BurinImageRegion *r) {
+    memset(inst, 0, sizeof(*inst));
+    inst->rect[0] = x;
+    inst->rect[1] = 8.0f;
+    inst->rect[2] = 16.0f;
+    inst->rect[3] = 16.0f;
+    inst->radii[0] = (float)r->x;
+    inst->radii[1] = (float)r->y;
+    inst->radii[2] = (float)(r->x + r->w);
+    inst->radii[3] = (float)(r->y + r->h);
+    for (int i = 0; i < 4; ++i) inst->fill_rgba[i] = 1.0f;
+    inst->kind = BURIN_INSTANCE_KIND_IMAGE;
+}
+
+static int android_rgba_at(const BurinAndroidSession *s, uint32_t x, uint32_t y, uint8_t out[4]) {
+    uint32_t len = 0U, w = 0U, h = 0U;
+    const uint8_t *fb = burin_android_session_framebuffer_rgba(s, &len);
+    if (!fb || burin_android_session_framebuffer_dimensions(s, &w, &h) != 0 || x >= w || y >= h) return -1;
+    size_t off = ((size_t)y * w + x) * 4U;
+    if (off + 4U > len) return -1;
+    memcpy(out, fb + off, 4U);
+    return 0;
+}
+
+/* Bilinear sampling of a uniform region may round one step either way. */
+static int android_near(const uint8_t a[4], const uint8_t b[4]) {
+    for (int i = 0; i < 4; ++i)
+        if (a[i] > b[i] + 1 || b[i] > a[i] + 1) return 0;
+    return 1;
+}
+
+static int test_image_atlas_binding(void) {
+    static uint8_t snapshot[BURIN_ANDROID_IMAGE_ATLAS_BYTES];
+    static uint8_t scratch[BURIN_ANDROID_IMAGE_ATLAS_BYTES];
+    uint8_t red[4 * 4 * 4], blue[4 * 4 * 4], green[4 * 4 * 4];
+    android_fill_texels(red, 16U, 255U, 0U, 0U, 255U);
+    android_fill_texels(blue, 16U, 0U, 0U, 255U, 128U);
+    android_fill_texels(green, 16U, 0U, 255U, 0U, 255U);
+
+    BurinImageAtlasHandle *a = burin_image_atlas_create();
+    BurinImageAtlasHandle *b = burin_image_atlas_create();
+    BURIN_CHECK(a != NULL && b != NULL);
+    BurinImageRegion ra = {0}, rb = {0}, rg = {0}, again = {0};
+    BURIN_CHECK(burin_image_atlas_upload_rgba(a, 4U, 4U, red, sizeof(red), &ra) == 0);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(a, 4U, 4U, blue, sizeof(blue), &rb) == 0);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(b, 4U, 4U, green, sizeof(green), &rg) == 0);
+    BURIN_CHECK(rg.x == ra.x && rg.y == ra.y);
+
+    /* 16x16 logical quads at 2x are 32x32 px over 4x4 texels; centers sample interior texels only. */
+    AndroidImageCtx ctx;
+    android_image_quad(&ctx.insts[0], 8.0f, &ra);
+    android_image_quad(&ctx.insts[1], 32.0f, &rb);
+    BurinMobileConfig cfg = {.width = 64U, .height = 32U, .scale_factor = 2.0f, .user_data = &ctx};
+    BurinMobileCallbacks cb = {.on_frame = android_image_on_frame};
+    BurinAndroidSession *s = burin_android_session_create(&cfg, &cb);
+    BURIN_CHECK(s != NULL && burin_android_session_is_gpu_mode(s) == 0U);
+    uint32_t pw = 0U, ph = 0U;
+    BURIN_CHECK(burin_android_session_framebuffer_dimensions(s, &pw, &ph) == 0 && pw == 128U && ph == 64U);
+    BURIN_CHECK(burin_android_session_set_image_atlas(NULL, a) == -1);
+
+    uint8_t px[4], bg[4];
+    const uint8_t clear[4] = { 17U, 19U, 23U, 255U };
+    const uint8_t white[4] = { 255U, 255U, 255U, 255U };
+    const uint8_t opaque_red[4] = { 255U, 0U, 0U, 255U };
+    const uint8_t opaque_green[4] = { 0U, 255U, 0U, 255U };
+
+    /* Unbound sessions keep the legacy path: image quads draw their white tint. */
+    BURIN_CHECK(burin_android_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(android_rgba_at(s, 32U, 32U, px) == 0 && memcmp(px, white, 4) == 0);
+
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, a) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(android_rgba_at(s, 2U, 2U, bg) == 0 && memcmp(bg, clear, 4) == 0);
+    BURIN_CHECK(android_rgba_at(s, 32U, 32U, px) == 0 && android_near(px, opaque_red));
+    /* Straight alpha 128 blue composited over the opaque clear color. */
+    BURIN_CHECK(android_rgba_at(s, 80U, 32U, px) == 0);
+    BURIN_CHECK(px[2] >= 130U && px[2] <= 150U && px[0] <= 12U && px[3] == 255U);
+
+    uint32_t key[4] = { 0U, 0U, 0U, 0U };
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, 0U, 0U, snapshot, sizeof(snapshot), key) == 1);
+    BURIN_CHECK(key[0] == BURIN_IMAGE_ATLAS_W && key[1] == BURIN_IMAGE_ATLAS_H && key[3] != 0U);
+    const size_t red_off = ((size_t)(ra.y + 1U) * BURIN_IMAGE_ATLAS_W + ra.x + 1U) * 4U;
+    BURIN_CHECK(memcmp(snapshot + red_off, opaque_red, 4) == 0);
+    /* Unchanged frames never reach the copy: no buffer is needed. */
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, key[3], key[2], NULL, 0U, key) == 0);
+
+    /* Rebinding the same handle keeps the generation but is a new identity. */
+    uint32_t rebound[4] = { 0U, 0U, 0U, 0U };
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, a) == 0);
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, key[3], key[2], NULL, 0U, rebound) == -2);
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, key[3], key[2], scratch, sizeof(scratch), rebound) == 1);
+    BURIN_CHECK(rebound[2] == key[2] && rebound[3] != key[3]);
+
+    /* Reset with unchanged instances: the next frame and the GPU key both see it. */
+    burin_image_atlas_reset(a);
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, rebound[3], rebound[2], NULL, 0U, rebound) == -2);
+    BURIN_CHECK(burin_android_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(android_rgba_at(s, 32U, 32U, px) == 0 && memcmp(px, bg, 4) == 0);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(a, 4U, 4U, red, sizeof(red), &again) == 0);
+    BURIN_CHECK(again.x == ra.x && again.y == ra.y);
+    BURIN_CHECK(burin_android_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(android_rgba_at(s, 32U, 32U, px) == 0 && android_near(px, opaque_red));
+
+    /* A different handle under identical instances, detected even against its own generation. */
+    uint32_t gen_b = 0U;
+    BURIN_CHECK(burin_image_atlas_pixels_rgba(b, NULL, NULL, &gen_b) != NULL);
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, b) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(android_rgba_at(s, 32U, 32U, px) == 0 && android_near(px, opaque_green));
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, rebound[3], gen_b, NULL, 0U, rebound) == -2);
+
+    /* A replacement presenter (EGL loss) starts from (0, 0) and must re-upload. A failed copy
+     * leaves the caller's key untouched, so the next attempt still sees the change. */
+    uint32_t lost[4] = { 7U, 7U, 7U, 7U };
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, 0U, 0U, scratch, sizeof(scratch) - 1U, lost) == -2);
+    BURIN_CHECK(lost[0] == 7U && lost[1] == 7U && lost[2] == 7U && lost[3] == 7U);
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, 0U, 0U, scratch, sizeof(scratch), lost) == 1);
+    BURIN_CHECK(lost[2] == gen_b && memcmp(scratch + red_off, opaque_green, 4) == 0);
+
+    /* Unbind publishes an empty texture without bytes, then settles. */
+    uint32_t empty[4] = { 7U, 7U, 7U, 7U };
+    BURIN_CHECK(burin_android_session_set_image_atlas(s, NULL) == 0);
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, lost[3], lost[2], NULL, 0U, empty) == 1);
+    BURIN_CHECK(empty[0] == 0U && empty[1] == 0U && empty[2] == 0U && empty[3] != lost[3]);
+    BURIN_CHECK(burin_android_copy_image_atlas_if_changed(s, empty[3], 0U, NULL, 0U, empty) == 0);
+
+    /* Caller-owned atlases may be destroyed once unbound; copied snapshots stay intact. */
+    burin_image_atlas_destroy(a);
+    burin_image_atlas_destroy(b);
+    BURIN_CHECK(burin_android_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(android_rgba_at(s, 32U, 32U, px) == 0 && memcmp(px, white, 4) == 0);
+    BURIN_CHECK(memcmp(snapshot + red_off, opaque_red, 4) == 0);
+    BURIN_CHECK(memcmp(scratch + red_off, opaque_green, 4) == 0);
+    burin_android_session_destroy(s);
+    return 0;
+}
+
+static int test_image_atlas_damage(void) {
+    uint8_t red[4 * 4 * 4], green[4 * 4 * 4];
+    android_fill_texels(red, 16U, 255U, 0U, 0U, 255U);
+    android_fill_texels(green, 16U, 0U, 255U, 0U, 255U);
+    BurinImageAtlasHandle *c = burin_image_atlas_create();
+    BURIN_CHECK(c != NULL);
+    BurinImageRegion rc = {0};
+    BURIN_CHECK(burin_image_atlas_upload_rgba(c, 4U, 4U, red, sizeof(red), &rc) == 0);
+
+    /* GPU on_frame sessions: image-only changes damage with byte-identical instances. */
+    AndroidImageCtx ctx;
+    android_image_quad(&ctx.insts[0], 8.0f, &rc);
+    android_image_quad(&ctx.insts[1], 32.0f, &rc);
+    BurinMobileConfig cfg = {.width = 64U, .height = 32U, .scale_factor = 2.0f, .user_data = &ctx,
+                             .render_mode = BURIN_MOBILE_RENDER_GPU_INSTANCED};
+    BurinMobileCallbacks cb = {.on_frame = android_image_on_frame};
+    BurinAndroidSession *gs = burin_android_session_create(&cfg, &cb);
+    BURIN_CHECK(gs && gs->gpu_instanced);
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && burin_android_take_damage(gs, 0));
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && !burin_android_take_damage(gs, 0));
+    BURIN_CHECK(burin_android_session_set_image_atlas(gs, c) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && burin_android_take_damage(gs, 0));
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && !burin_android_take_damage(gs, 0));
+    BURIN_CHECK(burin_image_atlas_upload_rgba(c, 4U, 4U, green, sizeof(green), &rc) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && burin_android_take_damage(gs, 0));
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && !burin_android_take_damage(gs, 0));
+    BURIN_CHECK(burin_android_session_set_image_atlas(gs, c) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && burin_android_take_damage(gs, 0));
+    /* A binding change while backgrounded produces no frame or damage until foreground. */
+    burin_android_session_on_lifecycle(gs, BURIN_MOBILE_LIFECYCLE_BACKGROUND);
+    BURIN_CHECK(burin_android_session_set_image_atlas(gs, NULL) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 0 && !burin_android_take_damage(gs, 0));
+    burin_android_session_on_lifecycle(gs, BURIN_MOBILE_LIFECYCLE_FOREGROUND);
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && burin_android_take_damage(gs, 0));
+    /* An explicit view request still survives an image-driven frame. */
+    BURIN_CHECK(burin_android_session_set_image_atlas(gs, c) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(gs, 16666667ULL) == 2 && burin_android_take_damage(gs, 1));
+    BURIN_CHECK(!burin_android_take_damage(gs, 0));
+    /* Teardown with a live binding releases nothing the caller owns. */
+    burin_android_session_destroy(gs);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(c, 4U, 4U, red, sizeof(red), &rc) == 0);
+
+    /* Kernel sessions rasterize through the bound atlas and re-rasterize only on image changes. */
+    BurinMobileConfig kcfg = {.width = 32U, .height = 16U, .scale_factor = 2.0f};
+    BurinAndroidSession *ks = burin_android_session_create(&kcfg, NULL);
+    BURIN_CHECK(ks && !ks->cb.on_frame && ks->rgba);
+    BURIN_CHECK(burin_android_session_step_frame(ks, 16666667ULL) >= 0 && burin_android_take_damage(ks, 0));
+    raster_calls = 0U;
+    BURIN_CHECK(burin_android_session_step_frame(ks, 16666667ULL) >= 0 && !burin_android_take_damage(ks, 0));
+    BURIN_CHECK(raster_calls == 0U);
+    BURIN_CHECK(burin_android_session_set_image_atlas(ks, c) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(ks, 16666667ULL) >= 0 && burin_android_take_damage(ks, 0));
+    BURIN_CHECK(raster_calls == 1U && raster_images == c);
+    BURIN_CHECK(burin_android_session_step_frame(ks, 16666667ULL) >= 0 && !burin_android_take_damage(ks, 0));
+    BURIN_CHECK(raster_calls == 1U);
+    burin_image_atlas_reset(c);
+    BURIN_CHECK(burin_android_session_step_frame(ks, 16666667ULL) >= 0 && burin_android_take_damage(ks, 0));
+    BURIN_CHECK(raster_calls == 2U && raster_images == c);
+    BURIN_CHECK(burin_android_session_set_image_atlas(ks, NULL) == 0);
+    BURIN_CHECK(burin_android_session_step_frame(ks, 16666667ULL) >= 0 && burin_android_take_damage(ks, 0));
+    BURIN_CHECK(raster_calls == 3U && raster_images == NULL);
+    BURIN_CHECK(burin_android_session_set_image_atlas(ks, c) == 0);
+    burin_android_session_destroy(ks);
+
+    /* Re-initializing or shutting down the default session drops the binding under a new identity. */
+    BurinMobileConfig def_cfg = {.width = 64U, .height = 32U, .scale_factor = 1.0f};
+    BURIN_CHECK(burin_android_host_init(&def_cfg, NULL) == 0);
+    BURIN_CHECK(burin_android_host_set_image_atlas(c) == 0);
+    const uint32_t bound = g_and_default_session.image_atlas_binding;
+    BURIN_CHECK(burin_android_host_init(&def_cfg, NULL) == 0);
+    BURIN_CHECK(g_and_default_session.image_atlas == NULL && g_and_default_session.image_atlas_binding != bound);
+    BURIN_CHECK(burin_android_host_set_image_atlas(c) == 0);
+    burin_android_host_shutdown();
+    BURIN_CHECK(g_and_default_session.image_atlas == NULL);
+    BURIN_CHECK(burin_android_host_set_image_atlas(c) == -1);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(c, 4U, 4U, green, sizeof(green), &rc) == 0);
+    burin_image_atlas_destroy(c);
+    raster_calls = 0U;
+    return 0;
+}
+
 int main(void) {
+    BURIN_CHECK(test_image_atlas_binding() == 0);
+    BURIN_CHECK(test_image_atlas_damage() == 0);
     BURIN_CHECK(check_sparse_redraw() == 0);
     BURIN_CHECK(check_physical_framebuffer() == 0);
     BURIN_CHECK(check_raw_callback_stride() == 0);

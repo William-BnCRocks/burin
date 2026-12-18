@@ -4,7 +4,13 @@
 #include <string.h>
 #include "burin_ios_host.h"
 #define BURIN_IOS_FB_TEST 1
+static unsigned ios_image_raster_calls;
+static const BurinImageAtlasHandle *ios_raster_images;
+#define burin_rasterize_instances_bgra_premul_with_atlases(insts, count, glyphs, images, ...) \
+    (++ios_image_raster_calls, ios_raster_images = (images),                                \
+     burin_rasterize_instances_bgra_premul_with_atlases(insts, count, glyphs, images, __VA_ARGS__))
 #include "burin_ios.m"
+#undef burin_rasterize_instances_bgra_premul_with_atlases
 #include "burin_ios_text_measure.m"
 
 #define BURIN_CHECK(cond)                                                           \
@@ -391,7 +397,245 @@ static int test_clear_accessibility_focus_wakes_idle(void) {
     return 0;
 }
 
+typedef struct {
+    BurinInstance insts[2];
+} IosImageCtx;
+
+static void ios_image_on_frame(void *ud, uint32_t sid, uint32_t w, uint32_t h, float scale,
+                               uint64_t dt, uint8_t *pixels, const BurinInstance **instances, uint32_t *count) {
+    (void)sid; (void)w; (void)h; (void)scale; (void)dt; (void)pixels;
+    IosImageCtx *ctx = ud;
+    *instances = ctx->insts;
+    *count = 2U;
+}
+
+static void ios_fill_texels(uint8_t *px, uint32_t count, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    for (uint32_t i = 0; i < count; ++i) {
+        px[i * 4U + 0U] = r;
+        px[i * 4U + 1U] = g;
+        px[i * 4U + 2U] = b;
+        px[i * 4U + 3U] = a;
+    }
+}
+
+static void ios_image_quad(BurinInstance *inst, float x, const BurinImageRegion *r) {
+    memset(inst, 0, sizeof(*inst));
+    inst->rect[0] = x;
+    inst->rect[1] = 8.0f;
+    inst->rect[2] = 16.0f;
+    inst->rect[3] = 16.0f;
+    inst->radii[0] = (float)r->x;
+    inst->radii[1] = (float)r->y;
+    inst->radii[2] = (float)(r->x + r->w);
+    inst->radii[3] = (float)(r->y + r->h);
+    for (int i = 0; i < 4; ++i) inst->fill_rgba[i] = 1.0f;
+    inst->kind = BURIN_INSTANCE_KIND_IMAGE;
+}
+
+static int ios_bgra_at(const BurinIOSSession *s, uint32_t x, uint32_t y, uint8_t out[4]) {
+    uint32_t w = 0U, h = 0U;
+    size_t cap = 0U;
+    const uint8_t *fb = burin_ios_session_framebuffer_bgra(s, &w, &h, &cap);
+    size_t off = ((size_t)y * w + x) * 4U;
+    if (!fb || x >= w || y >= h || off + 4U > cap) return -1;
+    memcpy(out, fb + off, 4U);
+    return 0;
+}
+
+/* Bilinear sampling of a uniform region may round one step either way. */
+static int ios_near(const uint8_t a[4], const uint8_t b[4]) {
+    for (int i = 0; i < 4; ++i)
+        if (a[i] > b[i] + 1 || b[i] > a[i] + 1) return 0;
+    return 1;
+}
+
+static int test_image_atlas_binding(void) {
+    uint8_t red[4 * 4 * 4], blue[4 * 4 * 4], green[4 * 4 * 4];
+    ios_fill_texels(red, 16U, 255U, 0U, 0U, 255U);
+    ios_fill_texels(blue, 16U, 0U, 0U, 255U, 128U);
+    ios_fill_texels(green, 16U, 0U, 255U, 0U, 255U);
+
+    BurinImageAtlasHandle *a = burin_image_atlas_create();
+    BurinImageAtlasHandle *b = burin_image_atlas_create();
+    BURIN_CHECK(a != NULL && b != NULL);
+    BurinImageRegion ra = {0}, rb = {0}, rg = {0}, again = {0};
+    BURIN_CHECK(burin_image_atlas_upload_rgba(a, 4U, 4U, red, sizeof(red), &ra) == 0);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(a, 4U, 4U, blue, sizeof(blue), &rb) == 0);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(b, 4U, 4U, green, sizeof(green), &rg) == 0);
+    BURIN_CHECK(rg.x == ra.x && rg.y == ra.y);
+
+    /* 16x16 pt quads at 2x are 32x32 px over 4x4 texels; centers sample interior texels only. */
+    IosImageCtx ctx;
+    ios_image_quad(&ctx.insts[0], 8.0f, &ra);
+    ios_image_quad(&ctx.insts[1], 32.0f, &rb);
+    BurinMobileConfig cfg = {0};
+    cfg.width        = 64U;
+    cfg.height       = 32U;
+    cfg.scale_factor = 2.0f;
+    cfg.user_data    = &ctx;
+    BurinMobileCallbacks cb = {0};
+    cb.on_frame = ios_image_on_frame;
+    BurinIOSSession *s = burin_ios_session_create(&cfg, &cb);
+    BURIN_CHECK(s != NULL && burin_ios_session_is_gpu_mode(s) == 0U && s->fb_w == 128U && s->fb_h == 64U);
+    BURIN_CHECK(burin_ios_session_set_image_atlas(NULL, a) == -1);
+
+    uint8_t px[4], bg[4];
+    const uint8_t clear[4] = { 23U, 19U, 17U, 255U };
+    const uint8_t white[4] = { 255U, 255U, 255U, 255U };
+    const uint8_t opaque_red[4] = { 0U, 0U, 255U, 255U };
+    const uint8_t opaque_green[4] = { 0U, 255U, 0U, 255U };
+
+    /* Unbound sessions keep the legacy path: image quads draw their white tint. */
+    BURIN_CHECK(burin_ios_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(ios_bgra_at(s, 32U, 32U, px) == 0 && memcmp(px, white, 4) == 0);
+
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, a) == 0);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(ios_bgra_at(s, 2U, 2U, bg) == 0 && memcmp(bg, clear, 4) == 0);
+    BURIN_CHECK(ios_bgra_at(s, 32U, 32U, px) == 0 && ios_near(px, opaque_red));
+    /* Straight alpha 128 blue composited over the opaque clear color, stored BGRA premultiplied. */
+    BURIN_CHECK(ios_bgra_at(s, 80U, 32U, px) == 0);
+    BURIN_CHECK(px[0] >= 130U && px[0] <= 150U && px[2] <= 12U && px[3] == 255U);
+
+    /* Ring slots upload only on identity or generation change. */
+    BurinIOSImageSlotKey slots[2];
+    memset(slots, 0, sizeof(slots));
+    const uint8_t *upx = NULL;
+    uint32_t uw = 0U, uh = 0U, gen_a = 0U;
+    BurinIOSImageSlotKey next = { 0U, 0U, 0U };
+    const uint8_t *a_px = burin_image_atlas_pixels_rgba(a, NULL, NULL, &gen_a);
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 1);
+    BURIN_CHECK(upx == a_px && uw == BURIN_IMAGE_ATLAS_W && uh == BURIN_IMAGE_ATLAS_H && next.generation == gen_a);
+    slots[0] = next;
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 0);
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[1], &upx, &uw, &uh, &next) == 1);
+    slots[1] = next;
+    /* A bound atlas that cannot be selected is an error, never the unbound empty texture. */
+    BURIN_CHECK(burin_ios_image_slot_select(s, NULL, &upx, &uw, &uh, &next) == -2);
+
+    /* Same handle and generation rebound: a new identity for every slot. */
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, a) == 0);
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 1);
+    BURIN_CHECK(next.generation == slots[0].generation && next.binding != slots[0].binding);
+    slots[0] = next;
+    slots[1] = next;
+
+    /* Reset with unchanged instances: the next frame and both slots see it. */
+    burin_image_atlas_reset(a);
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 1);
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[1], &upx, &uw, &uh, &next) == 1);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(ios_bgra_at(s, 32U, 32U, px) == 0 && memcmp(px, bg, 4) == 0);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(a, 4U, 4U, red, sizeof(red), &again) == 0);
+    BURIN_CHECK(again.x == ra.x && again.y == ra.y);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(ios_bgra_at(s, 32U, 32U, px) == 0 && ios_near(px, opaque_red));
+
+    /* A different handle under identical instances, detected even against its own generation. */
+    uint32_t gen_b = 0U;
+    BURIN_CHECK(burin_image_atlas_pixels_rgba(b, NULL, NULL, &gen_b) != NULL);
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, b) == 0);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(ios_bgra_at(s, 32U, 32U, px) == 0 && ios_near(px, opaque_green));
+    BurinIOSImageSlotKey stale = { slots[0].binding, gen_b, 1U };
+    BURIN_CHECK(burin_ios_image_slot_select(s, &stale, &upx, &uw, &uh, &next) == 1);
+    slots[0] = next;
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 0);
+    /* Texture reallocation, context loss or session replacement clears uploaded and re-uploads. */
+    slots[0].uploaded = 0U;
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == 1);
+
+    /* Unbind selects the empty texture; caller-owned atlases may then be destroyed. */
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, NULL) == 0);
+    BURIN_CHECK(burin_ios_image_slot_select(s, &slots[0], &upx, &uw, &uh, &next) == -1);
+    burin_image_atlas_destroy(a);
+    burin_image_atlas_destroy(b);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 16666667ULL) == 2);
+    BURIN_CHECK(ios_bgra_at(s, 32U, 32U, px) == 0 && memcmp(px, white, 4) == 0);
+    burin_ios_session_destroy(s);
+
+    /* Re-initializing a session drops the borrowed atlas under a new identity. */
+    BurinImageAtlasHandle *c = burin_image_atlas_create();
+    BURIN_CHECK(c != NULL);
+    BurinMobileConfig def_cfg = {0};
+    def_cfg.width        = 64U;
+    def_cfg.height       = 32U;
+    def_cfg.scale_factor = 2.0f;
+    BURIN_CHECK(burin_ios_host_init(&def_cfg, NULL) == 0);
+    BURIN_CHECK(burin_ios_host_set_image_atlas(c) == 0);
+    const uint32_t bound = g_ios_default_session.image_atlas_binding;
+    BURIN_CHECK(burin_ios_host_init(&def_cfg, NULL) == 0);
+    BURIN_CHECK(g_ios_default_session.image_atlas == NULL && g_ios_default_session.image_atlas_binding != bound);
+    BURIN_CHECK(burin_ios_host_set_image_atlas(c) == 0);
+    burin_ios_host_shutdown();
+    BURIN_CHECK(g_ios_default_session.image_atlas == NULL);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(c, 4U, 4U, green, sizeof(green), &again) == 0);
+    burin_image_atlas_destroy(c);
+    return 0;
+}
+
+static int test_image_atlas_kernel(void) {
+    uint8_t red[4 * 4 * 4];
+    ios_fill_texels(red, 16U, 255U, 0U, 0U, 255U);
+    BurinImageAtlasHandle *c = burin_image_atlas_create();
+    BURIN_CHECK(c != NULL);
+    BurinImageRegion rc = {0};
+    BURIN_CHECK(burin_image_atlas_upload_rgba(c, 4U, 4U, red, sizeof(red), &rc) == 0);
+
+    BurinMobileConfig cfg = {.width = 48U, .height = 32U, .scale_factor = 2.0f};
+    BurinIOSSession *s = burin_ios_session_create(&cfg, NULL);
+    BURIN_CHECK(s && !s->cb.on_frame && s->rgba && s->fb_w == 96U && s->fb_h == 64U);
+    BurinFrame node = {0};
+    node.header.magic = BURIN_ETCH_MAGIC;
+    node.header.version = BURIN_ETCH_VERSION;
+    node.header.opcode = BURIN_OP_UPSERT_NODE;
+    node.header.seq = 2;
+    node.payload[0] = 1;
+    float size = 32, alpha = 1;
+    memcpy(node.payload + 8, &size, 4);
+    memcpy(node.payload + 12, &size, 4);
+    memcpy(node.payload + 60, &alpha, 4);
+    node.header.checksum = burin_ios_crc32c_frame((const uint8_t *)&node);
+    BURIN_CHECK(burin_kernel_ingest(s->kernel, (const uint8_t *)&node) == 0);
+
+    /* A bound kernel session rasterizes its own draw list through the image atlas,
+     * pixel-identical to the kernel raster for non-image content. */
+    static uint8_t oracle[96 * 64 * 4];
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, c) == 0);
+    ios_image_raster_calls = 0U;
+    ios_raster_images = NULL;
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1);
+    BURIN_CHECK(ios_image_raster_calls == 1U && ios_raster_images == c);
+    BURIN_CHECK(burin_kernel_rasterize_bgra_premul_with_atlas(s->kernel, s->atlas, oracle, 96U, 64U, 2.0f, 1.0f) != 0U);
+    BURIN_CHECK(memcmp(s->rgba, oracle, sizeof(oracle)) == 0);
+
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, NULL) == 0);
+    ios_image_raster_calls = 0U;
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1);
+    BURIN_CHECK(ios_image_raster_calls == 0U && memcmp(s->rgba, oracle, sizeof(oracle)) == 0);
+
+    /* Binding wakes a settled render-on-demand session exactly once. */
+    burin_ios_session_set_render_on_demand(s, 1);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1 && !burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, c) == 0 && burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1 && !burin_ios_session_needs_frame(s));
+    BURIN_CHECK(ios_raster_images == c);
+    /* Backgrounded sessions stay asleep across a binding change. */
+    burin_ios_session_set_lifecycle(s, BURIN_MOBILE_LIFECYCLE_BACKGROUND);
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, NULL) == 0 && !burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 0);
+
+    /* Teardown with a live binding releases nothing the caller owns. */
+    BURIN_CHECK(burin_ios_session_set_image_atlas(s, c) == 0);
+    burin_ios_session_destroy(s);
+    BURIN_CHECK(burin_image_atlas_upload_rgba(c, 2U, 2U, red, 16U, &rc) == 0);
+    burin_image_atlas_destroy(c);
+    return 0;
+}
+
 int main(void) {
+    BURIN_CHECK(test_image_atlas_kernel() == 0);
+    BURIN_CHECK(test_image_atlas_binding() == 0);
     BURIN_CHECK(test_clear_accessibility_focus_wakes_idle() == 0);
     BURIN_CHECK(test_present_completion() == 0);
     BURIN_CHECK(test_on_demand(0) == 0);

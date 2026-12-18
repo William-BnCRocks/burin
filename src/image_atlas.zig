@@ -20,6 +20,12 @@ pub const ImageFit = enum(u8) {
     contain = 2,
 };
 
+/// Compositing blend mode for `Kind.image` textured quads.
+pub const ImageBlend = enum(u8) {
+    normal = 0,
+    multiply = 1,
+};
+
 pub const FittedImageQuad = struct {
     rect: [4]f32,
     uv: [4]f32,
@@ -38,11 +44,28 @@ pub const FittedImageQuad = struct {
         node_id: u32,
         z_order: u32,
     ) instance.Instance {
+        return self.toInstanceWithBlend(.normal, corner_radius, tint, border_color, border_width, clip_rect, node_id, z_order);
+    }
+
+    pub fn toInstanceWithBlend(
+        self: FittedImageQuad,
+        blend: ImageBlend,
+        corner_radius: f32,
+        tint: theme.Color,
+        border_color: theme.Color,
+        border_width: f32,
+        clip_rect: ?[4]f32,
+        node_id: u32,
+        z_order: u32,
+    ) instance.Instance {
         var flags: u32 = 0;
         var clip: [4]f32 = .{ 0, 0, 0, 0 };
         if (clip_rect) |cr| {
             flags |= instance.Instance.FLAG_CLIP_ENABLED;
             clip = cr;
+        }
+        if (blend == .multiply) {
+            flags |= instance.Instance.FLAG_BLEND_MULTIPLY;
         }
         if (!std.mem.allEqual(f32, &self.taps, 0)) flags |= instance.Instance.FLAG_IMAGE_TAPS;
         return .{
@@ -136,7 +159,8 @@ fn fitImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) Fitte
         .cover => {
             if (dst_aspect > src_aspect) {
                 // Destination is wider than source: crop top/bottom of source UV.
-                const crop_h = sh * (src_aspect / dst_aspect);
+                // Keep a representable interval even for extreme sprite ratios.
+                const crop_h = @max(sh * (src_aspect / dst_aspect), (v_min + sh) * std.math.floatEps(f32));
                 const y_inset = (sh - crop_h) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -144,7 +168,7 @@ fn fitImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) Fitte
                 };
             } else {
                 // Destination is taller than source: crop left/right of source UV.
-                const crop_w = sw * (dst_aspect / src_aspect);
+                const crop_w = @max(sw * (dst_aspect / src_aspect), (u_min + sw) * std.math.floatEps(f32));
                 const x_inset = (sw - crop_w) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -564,4 +588,51 @@ test "sprite cells carry texel-center taps without squeezing fitted UVs" {
     const q = computeFittedImageQuad(.{ 0, 0, 20, 20 }, &one, .stretch);
     try std.testing.expectEqual([4]f32{ 9, 3, 10, 4 }, q.uv);
     try std.testing.expectEqual([4]f32{ 0.5, 0.5, 0.5, 0.5 }, q.taps);
+}
+
+test "sprite cover keeps a representable crop for extreme logical aspect ratios" {
+    // A 2048:1 cell covering 2x128 needs a 2^-17 crop, below half an ulp at 300.
+    const wide: ImageEntry = .{ .occupied = true, .x = 300, .y = 0, .w = 1, .h = 1, .source_aspect = 2048.0, .sprite = true };
+    const tall: ImageEntry = .{ .occupied = true, .x = 0, .y = 300, .w = 1, .h = 1, .source_aspect = 1.0 / 2048.0, .sprite = true };
+    const cases = [_]struct { entry: ImageEntry, dst: [4]f32, axis: usize }{
+        .{ .entry = wide, .dst = .{ 0, 0, 2, 128 }, .axis = 0 },
+        .{ .entry = tall, .dst = .{ 0, 0, 128, 2 }, .axis = 1 },
+    };
+    for (cases) |c| {
+        const q = computeFittedImageQuad(c.dst, &c.entry, .cover);
+        try std.testing.expectEqual(c.dst, q.rect);
+        for (0..2) |axis| {
+            const lo = q.uv[axis];
+            const span = q.uv[axis + 2] - lo;
+            const center: f32 = if (axis == c.axis) 300.5 else 0.5;
+            try std.testing.expect(std.math.isFinite(span) and span > 0.0);
+            // The crop stays on the texel center, within one span.
+            try std.testing.expect(@abs((lo + q.uv[axis + 2]) * 0.5 - center) <= span);
+            // Both tap bounds resolve to that single texel center.
+            try std.testing.expectEqual(center, lo + q.taps[axis] * span);
+            try std.testing.expectEqual(center, lo + (1.0 - q.taps[axis + 2]) * span);
+        }
+    }
+}
+
+test "FittedImageQuad.toInstanceWithBlend encodes multiply flag without altering ABI or normal path" {
+    const entry: ImageEntry = .{ .occupied = true, .x = 8, .y = 12, .w = 32, .h = 16 };
+    const quad = computeFittedImageQuad(.{ 10, 20, 64, 32 }, &entry, .cover);
+    const clip: [4]f32 = .{ 0, 0, 100, 100 };
+
+    const normal = quad.toInstance(6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, clip, 42, 7);
+    const explicit_normal = quad.toInstanceWithBlend(.normal, 6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, clip, 42, 7);
+    const multiplied = quad.toInstanceWithBlend(.multiply, 6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, clip, 42, 7);
+
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(instance.Instance));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&normal), std.mem.asBytes(&explicit_normal));
+    try std.testing.expect(!normal.multiplyBlendEnabled());
+    try std.testing.expect(multiplied.multiplyBlendEnabled());
+    try std.testing.expect(multiplied.clipEnabled());
+    try std.testing.expectEqual(normal.flags | instance.Instance.FLAG_BLEND_MULTIPLY, multiplied.flags);
+    try std.testing.expectEqual(normal.rect, multiplied.rect);
+    try std.testing.expectEqual(normal.radii, multiplied.radii);
+    try std.testing.expectEqual(normal.clip_rect, multiplied.clip_rect);
+    try std.testing.expectEqual(normal.shadow_offset_x, multiplied.shadow_offset_x);
+    multiplied.assertValid();
 }

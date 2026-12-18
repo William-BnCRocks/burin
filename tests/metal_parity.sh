@@ -73,14 +73,33 @@ if [ "$#" -eq 1 ] && [ "$1" = --test ]; then
     cp "$out" "$cpu"
     cp "$fixture/glyph.r8" "$fixture/image.rgba"
     reject InvalidMetalFixture --compare-metal "$fixture" "$out"
+
+    multiply="$tmp/multiply"
+    ref="$multiply/reference.rgba"
+    reject MissingMetalPath --compare-multiply "$multiply"
+    accept --export-multiply "$multiply"
+    reject PathAlreadyExists --export-multiply "$multiply"
+    cp "$ref" "$out"
+    accept --compare-multiply "$multiply" "$out"
+    grep -F 'metal-parity: PASS=true pixels=15360 mismatched=0 max_delta=0 mae=0.0000' "$tmp/log"
+    # The last pixel is outside every draw, so it has no rounding budget.
+    { head -c 61439 "$ref"; printf '\001'; } >"$out"
+    reject MetalParityFailed --compare-multiply "$multiply" "$out"
+    grep -F 'metal-parity: PASS=false pixels=15360 mismatched=1 max_delta=1' "$tmp/log"
+    cp "$cpu" "$out"
+    reject InvalidMetalFixture --compare-multiply "$fixture" "$out"
+    reject InvalidMetalFixture --compare-metal "$multiply" "$out"
+    cp "$ref" "$out"
+    { printf '\001'; tail -c +2 "$out"; } >"$ref"
+    reject InvalidMetalFixture --compare-multiply "$multiply" "$out"
     echo 'Metal fixture tests passed'
     exit 0
 fi
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: $0 FIXTURE_DIR OUTPUT.rgba | --test" >&2
+if [ "$#" -ne 2 ] && ! { [ "$#" -eq 3 ] && [ "$3" = --multiply ]; }; then
+    echo "usage: $0 FIXTURE_DIR OUTPUT.rgba [--multiply] | --test" >&2
     exit 1
 fi
 xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal \
     tests/metal_parity.m -o "$tmp/metal_parity"
-"$tmp/metal_parity" "$1" "$2"
+"$tmp/metal_parity" "$@"

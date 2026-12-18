@@ -28,6 +28,7 @@ typedef struct {
     int x_offset, x_limit, x_wheel;
     BOOL collapsed, row, tracked;
     WCHAR *text;
+    WCHAR font_family[LF_FACESIZE];
     HWND label, control;
     HFONT font;
     HBRUSH brush;
@@ -101,6 +102,26 @@ static WCHAR *wide(const char *str, BOOL multiline) {
         }
     }
     return w;
+}
+
+static void copy_font_family(const char *family, WCHAR out[LF_FACESIZE]) {
+    out[0] = 0;
+    if (!family) return;
+    size_t len = 0;
+    BOOL has_content = FALSE;
+    for (const unsigned char *p = (const unsigned char *)family; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) return;
+        if (*p > 0x20) has_content = TRUE;
+        if (++len > (size_t)(LF_FACESIZE - 1) * 3) return;
+    }
+    if (!has_content) return;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family, (int)len, NULL, 0);
+    if (n <= 0 || n >= LF_FACESIZE) return;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family, (int)len, out, n) != n) {
+        out[0] = 0;
+        return;
+    }
+    out[n] = 0;
 }
 
 static BOOL save_edit(Item *it) {
@@ -273,6 +294,7 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
         return FALSE;
     }
     if (!s.role || s.role > BURIN_SUBMIT || !(it->text = wide(s.text, FALSE))) return FALSE;
+    copy_font_family(burin_ui_font_family(&tree[index]), it->font_family);
     if (s.role == BURIN_LINK || s.role == BURIN_SUBMIT) {
         if (reuse_control(v, previous, it, NULL)) return TRUE;
         it->control = widget(v, it, L"BUTTON", it->text, WS_TABSTOP | BS_OWNERDRAW | BS_NOTIFY);
@@ -304,6 +326,32 @@ static BOOL build(View *v, View *previous, const BurinElement *tree, unsigned in
     return TRUE;
 }
 
+static HFONT make_font(View *v, const Item *it, LPCWSTR face) {
+    return CreateFontW(-px(v, it->s.font_size), 0, 0, 0, it->s.weight,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, DEFAULT_QUALITY, 0, face);
+}
+
+static HFONT resolve_font(View *v, HDC dc, const Item *it) {
+    if (dc && it->font_family[0]) {
+        // Private memory fonts are not enumerable. Check the realized face
+        // on this device rather than trusting CreateFontW's substitution.
+        HFONT custom = make_font(v, it, it->font_family);
+        if (custom) {
+            HGDIOBJ prev = SelectObject(dc, custom);
+            WCHAR actual[LF_FACESIZE + 1] = {0};
+            if (prev && prev != HGDI_ERROR) {
+                int n = GetTextFaceW(dc, LF_FACESIZE + 1, actual);
+                SelectObject(dc, prev);
+                if (n > 0 && n <= LF_FACESIZE &&
+                    CompareStringOrdinal(actual, -1, it->font_family, -1, TRUE) == CSTR_EQUAL)
+                    return custom;
+            }
+            DeleteObject(custom);
+        }
+    }
+    return make_font(v, it, L"Segoe UI");
+}
+
 static void fonts(View *v) {
     int old_dpi = v->dpi;
     v->dpi = GetDpiForWindow(v->window);
@@ -314,16 +362,22 @@ static void fonts(View *v) {
             v->items[i].x_offset = MulDiv(v->items[i].x_offset, v->dpi, old_dpi);
         }
     }
+    HDC dc = NULL;
+    BOOL tried_dc = FALSE;
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
         if (!it->text) continue;
+        if (it->font_family[0] && !tried_dc) {
+            dc = GetDC(v->window);
+            tried_dc = TRUE;
+        }
         HFONT old = it->font;
-        it->font = CreateFontW(-px(v, it->s.font_size), 0, 0, 0, it->s.weight,
-            FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, DEFAULT_QUALITY, 0, L"Segoe UI");
+        it->font = resolve_font(v, dc, it);
         if (it->label) SendMessageW(it->label, WM_SETFONT, (WPARAM)it->font, TRUE);
         if (it->control) SendMessageW(it->control, WM_SETFONT, (WPARAM)it->font, TRUE);
         if (old) DeleteObject(old);
     }
+    if (dc) ReleaseDC(v->window, dc);
 }
 
 #define TEXT_FLAGS (DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX)

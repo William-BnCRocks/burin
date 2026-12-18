@@ -1,13 +1,15 @@
 // Native EGL pbuffer, not WebGL. Inputs and output live in a private fixture
-// directory. Use the production 128-byte instance ABI and straight alpha.
+// directory. Use the production 128-byte instance ABI and straight alpha for
+// normal draws.
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../include/burin_instance.h"
 
-enum { W = 160, H = 96, N = 9 };
+enum { W = 160, H = 96, N = 9, NM = 11 };
 static void check(int ok, const char *message) {
     if (!ok) {
         fprintf(stderr, "gles3-parity: %s\n", message);
@@ -68,7 +70,19 @@ static void atlas(GLuint program, int unit, const char *name, const char *size,
     free(data);
 }
 
-int main(void) {
+// GLES3 has no base instance, so the Android host rebinds the attribute offsets per run.
+static void bind_instances(GLuint base) {
+    for (GLuint i = 0; i < 8; ++i) {
+        const void *offset = (const void *)(uintptr_t)(base*sizeof(BurinInstance) + i*16);
+        if (i == 7) glVertexAttribIPointer(i, 4, GL_UNSIGNED_INT, sizeof(BurinInstance), offset);
+        else glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, sizeof(BurinInstance), offset);
+    }
+}
+
+int main(int argc, char **argv) {
+    const int multiply = argc == 2 && !strcmp(argv[1], "--multiply");
+    check(argc == 1 || multiply, "usage: gles3_parity [--multiply]");
+    const GLuint n = multiply ? NM : N;
     EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (d == EGL_NO_DISPLAY || !eglInitialize(d, NULL, NULL)) {
         fprintf(stderr, "gles3-parity: EGL initialization failed (0x%x)\n", eglGetError());
@@ -108,6 +122,7 @@ int main(void) {
     glUseProgram(program);
     float *p = load("params.bin", 8*sizeof(float));
     check(p[0] == W && p[1] == H && p[2] == 1024 && p[3] == 1024, "unexpected viewport");
+    check(p[4] <= p[7] && p[5] <= p[7] && p[6] <= p[7], "clear color is not premultiplied");
     glViewport(0, 0, W, H);
     glUniform2f(uniform(program, "u_viewport"), W, H);
     glDisable(GL_DITHER);
@@ -120,20 +135,46 @@ int main(void) {
     GLuint buf;
     glGenBuffers(1, &buf);
     glBindBuffer(GL_ARRAY_BUFFER, buf);
-    const size_t bytes = N*sizeof(BurinInstance);
-    void *instances = load("instances.bin", bytes);
+    const size_t bytes = n*sizeof(BurinInstance);
+    BurinInstance *instances = load("instances.bin", bytes);
+    int multiplied[NM] = {0}, multiplied_count = 0;
+    for (GLuint i = 0; i < n; ++i) {
+        multiplied[i] = instances[i].kind == BURIN_INSTANCE_KIND_IMAGE &&
+                        (instances[i].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U;
+        multiplied_count += multiplied[i];
+    }
+    check(multiply == (multiplied_count > 0), "fixture mode does not match multiply images");
     glBufferData(GL_ARRAY_BUFFER, bytes, instances, GL_STATIC_DRAW);
     free(instances);
     for (GLuint i = 0; i < 8; ++i) {
         glEnableVertexAttribArray(i);
-        const void *offset = (const void *)(uintptr_t)(i*16);
-        if (i == 7) glVertexAttribIPointer(i, 4, GL_UNSIGNED_INT, sizeof(BurinInstance), offset);
-        else glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, sizeof(BurinInstance), offset);
         glVertexAttribDivisor(i, 1);
     }
+    bind_instances(0);
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glDrawArraysInstanced(GL_TRIANGLES, 0, 6, N);
+    if (!multiplied_count) {
+        glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)n);
+    } else {
+        // Same ordered runs and two passes as hosts/android; the shader emits premultiplied RGB.
+        for (GLuint start = 0; start < n;) {
+            bind_instances(start);
+            if (multiplied[start]) {
+                glBlendFuncSeparate(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+                glDrawArraysInstanced(GL_TRIANGLES, 0, 6, 1);
+                glBlendFuncSeparate(GL_ONE_MINUS_DST_ALPHA, GL_ONE, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                glDrawArraysInstanced(GL_TRIANGLES, 0, 6, 1);
+                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                start += 1;
+            } else {
+                GLuint end = start + 1;
+                while (end < n && !multiplied[end]) end += 1;
+                glDrawArraysInstanced(GL_TRIANGLES, 0, 6, (GLsizei)(end - start));
+                start = end;
+            }
+        }
+        bind_instances(0);
+    }
     uint8_t pixels[H][W*4];
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     check(glGetError() == GL_NO_ERROR, "GL error during draw/readback");

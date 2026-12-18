@@ -20,6 +20,16 @@ int   burin_macos_show_surface_window(uint32_t surface_id, int show);
 int   burin_macos_destroy_surface_window(uint32_t surface_id);
 void *burin_macos_get_surface_nswindow(uint32_t surface_id);
 
+/* Binds a caller-owned image atlas sampled by BURIN_INSTANCE_KIND_IMAGE kernel instances; NULL
+ * unbinds and restores the transparent fallback texture. One atlas may be bound to several surfaces.
+ * Each frame-ring slot keeps its own RGBA8 Metal copy, re-uploaded only when the binding or atlas
+ * generation changes; the continuously drawing view picks up mutations on its next frame. A frame
+ * with image instances whose copy cannot be allocated is dropped unpresented and retried. The host
+ * only reads the atlas and never frees it: keep it alive until it is unbound or the surface is
+ * destroyed, and call this and mutate the atlas on the main thread. Returns 0, -1 for an unknown
+ * surface or a rejected atlas (previous binding kept), or -4 off the main thread. */
+int   burin_macos_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas);
+
 /* NSVisualEffectView HUD vibrancy + NSAppearance dark mode + Low Power Mode / inactive solid fallback. */
 void  burin_macos_set_dark_mode(uint32_t surface_id, int dark_mode);
 void  burin_macos_apply_vibrancy_backdrop(

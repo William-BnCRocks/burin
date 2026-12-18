@@ -1,0 +1,316 @@
+#!/bin/bash
+# iOS Simulator runtime verification for this Burin snapshot. Run on a Mac with
+# Xcode, an installed iOS Simulator runtime and Zig 0.17.1, from anywhere:
+#   bash tests/ios_runtime.sh
+#
+# Isolation: the simulator is created in a private device set under the output
+# directory (simctl --set), so the default device set, its devices and their
+# state are never listed, booted, modified or erased. No runtime is downloaded.
+# The app uses a unique bundle ID per run. Zig caches and build products stay
+# in the work directory; nothing is written into the source tree.
+#
+# Checks:
+#   components   tests/components_ios.m against the default component app
+#   fonts        tests/components_fonts_apple.m against tests/components_fonts.zig
+#   font-render  tests/ios_runtime_fonts.m: registered face drawn, release, re-register
+#   app          tests/ios_runtime.m in a real app: host multiply pixel oracle,
+#                atlas mutation/unbind/release, real background/foreground
+#   fixture      Simulator readback vs `shader-parity --compare-multiply` oracle
+#
+# Environment (all optional):
+#   ZIG                 zig binary (default: zig on PATH)
+#   BURIN_IOS_OUT          existing output parent (default: $TMPDIR)
+#   BURIN_IOS_RUNTIME      simctl runtime identifier to use (default: newest installed iOS)
+#   BURIN_IOS_DEVICE_TYPE  simctl device type identifier (default: newest iPhone the runtime supports)
+#   BURIN_IOS_FONT         DejaVuSansMono.ttf (default: tests/fixtures/DejaVuSansMono.ttf)
+# Exit status is 0 only if every check passed. See summary.txt in the run directory
+# and the *.log files next to it.
+set -u
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+run_id="$(date +%Y%m%d%H%M%S)-$$-$RANDOM"
+out=$(mktemp -d "${BURIN_IOS_OUT:-${TMPDIR:-/tmp}}/burin-ios.XXXXXXXX") || exit 2
+out="${out%/}"
+work="$out/work"
+devset="$out/devices"
+zig="${ZIG:-zig}"
+font="${BURIN_IOS_FONT:-$root/tests/fixtures/DejaVuSansMono.ttf}"
+bundle_id="dev.burin.runtime.harness.r$(echo "$run_id" | tr -cd '0-9')"
+min_ios=18.0
+udid=""
+results=""
+
+mkdir -p "$out" "$work" "$devset" || exit 2
+out=$(cd "$out" && pwd) || exit 2
+work="$out/work"
+devset="$out/devices"
+summary="$out/summary.txt"
+: >"$summary"
+
+say() { echo "[burin-ios] $*" | tee -a "$summary"; }
+record() {
+    # record NAME PASS|FAIL|SKIP DETAIL
+    results="$results$1 $2
+"
+    say "$2 $1${3:+ - $3}"
+}
+die() { say "FATAL $*"; exit 2; }
+
+# Runs a command with a time limit (no coreutils timeout on macOS).
+with_timeout() {
+    local limit=$1
+    shift
+    "$@" &
+    local pid=$! waited=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$limit" ]; then
+            kill -TERM "$pid" 2>/dev/null
+            sleep 2
+            kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+}
+
+sim() { xcrun simctl --set "$devset" "$@"; }
+
+cleanup() {
+    local status=$?
+    if [ -n "$udid" ]; then
+        with_timeout 30 xcrun simctl --set "$devset" terminate "$udid" "$bundle_id" >/dev/null 2>&1
+        with_timeout 120 xcrun simctl --set "$devset" shutdown "$udid" >/dev/null 2>&1
+        with_timeout 120 xcrun simctl --set "$devset" delete "$udid" >>"$out/simulator.log" 2>&1 &&
+            echo "[burin-ios] deleted private simulator $udid" >>"$summary"
+    fi
+    rmdir "$devset" 2>/dev/null || true
+    # Preserve compiler outputs alongside the logs for diagnosis.
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# ---------------------------------------------------------------------------
+say "run $run_id, output $out"
+[ "$(uname -s)" = Darwin ] || die "needs macOS with Xcode"
+xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1 || die "no iphonesimulator SDK (xcode-select an Xcode)"
+command -v "$zig" >/dev/null 2>&1 || die "zig not found; set ZIG=/path/to/zig (0.17.1)"
+command -v python3 >/dev/null 2>&1 || die "python3 not found (it ships with Xcode)"
+[ -f "$font" ] || die "font fixture missing: $font"
+say "xcode: $(xcodebuild -version 2>/dev/null | tr '\n' ' ')"
+say "sdk: $(xcrun --sdk iphonesimulator --show-sdk-version)  zig: $("$zig" version)"
+
+case "$(uname -m)" in
+    arm64) zig_target=aarch64-ios-simulator; arch=arm64 ;;
+    x86_64) zig_target=x86_64-ios-simulator; arch=x86_64 ;;
+    *) die "unsupported host architecture $(uname -m)" ;;
+esac
+clang_target="$arch-apple-ios$min_ios-simulator"
+sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
+
+# ---------------------------------------------------------------------------
+# Builds. --prefix and both cache dirs keep zig-out and .zig-cache out of the tree.
+zig_build() {
+    local log=$1
+    shift
+    # Options precede "$@" so they never land after a `--` meant for the program.
+    (cd "$root" && "$zig" build -Dsluice=false -j4 \
+        --cache-dir "$work/zig-cache" --global-cache-dir "$work/zig-global" "$@") >>"$out/$log" 2>&1
+}
+
+say "building libraries for $zig_target"
+zig_build build.log lib -Doptimize=ReleaseSmall -Dtarget="$zig_target" --prefix "$work/host" ||
+    die "zig build lib failed, see $out/build.log"
+zig_build build.log components -Dtarget="$zig_target" -Doptimize=ReleaseSmall --prefix "$work/nav" ||
+    die "zig build components failed, see $out/build.log"
+zig_build build.log components -Dcomponent-app=tests/components_fonts.zig -Dtarget="$zig_target" \
+    -Doptimize=ReleaseSmall --prefix "$work/fonts" ||
+    die "zig build components (fonts) failed, see $out/build.log"
+
+say "exporting the multiply pixel oracle"
+fixture="$work/multiply"
+zig_build oracle.log shader-parity -- --export-multiply "$fixture" ||
+    die "shader-parity --export-multiply failed, see $out/oracle.log"
+
+cc_sim() {
+    xcrun --sdk iphonesimulator clang -target "$clang_target" -isysroot "$sdk" \
+        -fobjc-arc -Wall -Wextra -I"$root/include" "$@"
+}
+
+bin="$work/bin"
+mkdir -p "$bin"
+say "compiling simulator probes"
+{
+    cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_ios.m" \
+        "$work/nav/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
+        -o "$bin/components-ios" &&
+    cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_fonts_apple.m" \
+        "$work/fonts/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
+        -o "$bin/fonts-apple" &&
+    cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/ios_runtime_fonts.m" \
+        "$work/fonts/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
+        -o "$bin/fonts-render"
+} >>"$out/compile.log" 2>&1 || die "probe compile failed, see $out/compile.log"
+
+app="$work/BurinRuntimeHarness.app"
+mkdir -p "$app"
+cc_sim -I"$root/hosts/ios" "$root/tests/ios_runtime.m" "$work/host/lib/libburin.a" \
+    -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework Metal -framework MetalKit -framework QuartzCore \
+    -o "$app/BurinRuntimeHarness" >>"$out/compile.log" 2>&1 ||
+    die "app compile failed, see $out/compile.log"
+cp -R "$fixture" "$app/multiply"
+cat >"$app/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>$bundle_id</string>
+  <key>CFBundleExecutable</key><string>BurinRuntimeHarness</string>
+  <key>CFBundleName</key><string>BurinRuntimeHarness</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+  <key>MinimumOSVersion</key><string>$min_ios</string>
+  <key>LSRequiresIPhoneOS</key><true/>
+  <key>UIDeviceFamily</key><array><integer>1</integer></array>
+  <key>UILaunchScreen</key><dict/>
+</dict>
+</plist>
+EOF
+plutil -lint "$app/Info.plist" >>"$out/compile.log" 2>&1 || die "invalid Info.plist"
+codesign --force --sign - --timestamp=none "$app" >>"$out/compile.log" 2>&1 || die "ad-hoc signing failed"
+
+# ---------------------------------------------------------------------------
+# Private simulator from an already installed runtime.
+pick=$(with_timeout 60 xcrun simctl --set "$devset" list -j runtimes available 2>>"$out/simulator.log" |
+    BURIN_IOS_RUNTIME="${BURIN_IOS_RUNTIME:-}" BURIN_IOS_DEVICE_TYPE="${BURIN_IOS_DEVICE_TYPE:-}" MIN_IOS="$min_ios" \
+    python3 -I -c '
+import json, os, sys
+want_rt, want_dt = os.environ["BURIN_IOS_RUNTIME"], os.environ["BURIN_IOS_DEVICE_TYPE"]
+minimum = tuple(int(x) for x in os.environ["MIN_IOS"].split("."))
+def version(r):
+    return tuple(int(x) for x in r.get("version", "0").split(".") if x.isdigit())
+runtimes = [r for r in json.load(sys.stdin)["runtimes"]
+            if r.get("isAvailable") and r.get("platform", "iOS") == "iOS"
+            and r["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS")
+            and version(r) >= minimum]
+if want_rt:
+    runtimes = [r for r in runtimes if r["identifier"] == want_rt]
+if not runtimes:
+    sys.exit("no installed iOS runtime >= %s%s" % (os.environ["MIN_IOS"], " matching " + want_rt if want_rt else ""))
+runtime = max(runtimes, key=version)
+types = [t for t in runtime.get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
+if want_dt:
+    dt = want_dt
+elif types:
+    dt = types[-1]["identifier"]
+else:
+    sys.exit("runtime lists no iPhone device types; set BURIN_IOS_DEVICE_TYPE")
+print(runtime["identifier"], dt, runtime.get("version", "?"))
+') || die "cannot choose a simulator runtime: $pick"
+set -- $pick
+runtime_id=$1 devtype_id=$2 runtime_version=$3
+say "runtime $runtime_id ($runtime_version), device type $devtype_id"
+
+udid=$(sim create "burin-ios-$run_id" "$devtype_id" "$runtime_id" 2>>"$out/simulator.log") ||
+    die "simctl create failed, see $out/simulator.log"
+say "private simulator $udid in $devset"
+with_timeout 300 xcrun simctl --set "$devset" bootstatus "$udid" -b >>"$out/simulator.log" 2>&1 ||
+    die "simulator did not boot, see $out/simulator.log"
+
+# ---------------------------------------------------------------------------
+# Spawned probes. Paths on the Mac are visible inside the simulator.
+spawn_check() {
+    local name=$1 expect=$2
+    shift 2
+    local log="$out/$name.log"
+    with_timeout 180 xcrun simctl --set "$devset" spawn "$udid" "$@" >"$log" 2>&1
+    local status=$?
+    if [ "$status" -eq 0 ] && grep -Fq "$expect" "$log"; then
+        record "$name" PASS "$(grep -F "$expect" "$log" | head -1)"
+    else
+        record "$name" FAIL "exit $status, see $log"
+    fi
+}
+
+spawn_check components "UIKit palette, navigation and submission passed" "$bin/components-ios"
+# components_fonts_apple.m prints nothing on success; its exit status is the verdict.
+with_timeout 180 xcrun simctl --set "$devset" spawn "$udid" "$bin/fonts-apple" "$font" >"$out/fonts.log" 2>&1
+status=$?
+if [ "$status" -eq 0 ]; then record fonts PASS "DejaVu selected while registered, fallback after release"
+else record fonts FAIL "exit $status, see $out/fonts.log"; fi
+spawn_check font-render "UIKit font registration, drawing and release passed" "$bin/fonts-render" "$font"
+
+# ---------------------------------------------------------------------------
+# App: install, launch, drive a real background/foreground round trip.
+app_log="$out/app.log"
+: >"$app_log"
+wait_for() {
+    # wait_for PATTERN SECONDS
+    local waited=0
+    while [ "$waited" -lt "$2" ]; do
+        grep -Fq "$1" "$app_log" 2>/dev/null && return 0
+        grep -Fq "burin-ios: RESULT" "$app_log" 2>/dev/null && return 1
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 1
+}
+
+if sim install "$udid" "$app" >>"$out/simulator.log" 2>&1 &&
+   container=$(sim get_app_container "$udid" "$bundle_id" data 2>>"$out/simulator.log") &&
+   [ -n "$container" ] &&
+   sim launch --terminate-running-process "$udid" "$bundle_id" >>"$out/simulator.log" 2>&1; then
+    # Host /var paths can map into the simulated filesystem. Read the app's own log.
+    app_log="$container/Documents/runtime.log"
+    if wait_for "burin-ios: STAGE ready-background" 120; then
+        sim launch "$udid" com.apple.Preferences >>"$out/simulator.log" 2>&1 ||
+            say "note: could not launch Settings to background the app"
+        if wait_for "burin-ios: STAGE background" 60; then
+            sleep 2
+            sim launch "$udid" "$bundle_id" >>"$out/simulator.log" 2>&1
+        fi
+    fi
+    wait_for "burin-ios: RESULT" 240
+    cp "$app_log" "$out/app.log" || die "missing runtime log"
+    grep '^burin-ios: \(PASS\|FAIL\)' "$app_log" | while read -r _ verdict name detail; do
+        echo "[burin-ios]   app $verdict $name${detail:+ - $detail}"
+    done | tee -a "$summary"
+    if grep -Fq "burin-ios: RESULT PASS" "$app_log"; then
+        record app PASS "$(grep -c '^burin-ios: PASS' "$app_log") checks"
+    else
+        record app FAIL "$(grep '^burin-ios: \(FAIL\|RESULT\)' "$app_log" | tr '\n' ';')"
+    fi
+else
+    record app FAIL "install or launch failed, see $out/simulator.log"
+fi
+
+# Pixel oracle comparison of the simulator readback.
+container=$(sim get_app_container "$udid" "$bundle_id" data 2>>"$out/simulator.log")
+readback="$out/multiply-ios-sim.rgba"
+if [ -n "$container" ] && [ -f "$container/Documents/multiply.rgba" ]; then
+    cp "$container/Documents/multiply.rgba" "$readback"
+    [ -f "$container/Documents/result.txt" ] && cp "$container/Documents/result.txt" "$out/app-result.txt"
+    if zig_build oracle.log shader-parity -- --compare-multiply "$fixture" "$readback"; then
+        record fixture PASS "$(grep -F 'metal-parity: PASS=' "$out/oracle.log" | tail -1)"
+    else
+        record fixture FAIL "$(grep -F 'metal-parity: PASS=' "$out/oracle.log" | tail -1), see $out/oracle.log"
+    fi
+else
+    record fixture FAIL "no readback in the app container"
+fi
+
+# ---------------------------------------------------------------------------
+say "summary:"
+printf '%s' "$results" | tee -a "$summary"
+if printf '%s' "$results" | grep -q ' FAIL$'; then
+    say "FAILED (logs in $out)"
+    exit 1
+fi
+say "ALL PASSED (logs in $out)"
+exit 0

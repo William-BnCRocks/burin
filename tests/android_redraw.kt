@@ -9,14 +9,28 @@ private class Surface {
     val release = CountDownLatch(1)
     var skip = false
     var fail = false
+    var imageFail = false
+    val imageUploads = AtomicInteger()
     var delayMs = 0L
 }
+// Same shape as the production snapshot the view hands to the presenter.
+private class BurinImageAtlasUpdate(
+    val pixels: ByteBuffer?,
+    val width: Int,
+    val height: Int,
+    val generation: Int,
+    val binding: Int
+)
 private class BurinGles3Renderer {
     enum class Admission { READY, BUSY, FAILED }
     lateinit var surface: Surface
     fun init(s: Surface, vs: String, fs: String): Boolean { surface = s; return vs != "fail" }
     fun beginFrame(timeoutNs: Long = 0L) = if (surface.skip) Admission.BUSY else Admission.READY
     fun uploadGlyphAtlasR8(w: Int, h: Int, bytes: ByteBuffer) = true
+    fun uploadImageAtlasRgba(w: Int, h: Int, bytes: ByteBuffer?): Boolean {
+        surface.imageUploads.incrementAndGet()
+        return !surface.imageFail
+    }
     fun drawFrame(w: Int, h: Int, lw: Float, lh: Float, bytes: ByteBuffer, count: Int): Boolean {
         surface.draws.incrementAndGet()
         surface.entered.countDown()
@@ -222,6 +236,9 @@ private class ResizeProbe {
     }
     var a11yResets = 0
     fun resetA11yProjectionState(notify: Boolean) { a11yResets++ }
+    var pendingImageAtlas = 0L
+    val imageBindings = ArrayList<Pair<Long, Long>>()
+    fun nativeSetImageAtlas(handle: Long, images: Long): Int { imageBindings.add(handle to images); return 0 }
 
     var redrawPending = false
     var nativeHandle = 1L
@@ -3042,5 +3059,69 @@ fun main() {
         bad.release()
     }
     check(badRetired.get() == 1) // A failed swap presents nothing; its presenter still retires once.
+
+    // A failed image upload keeps the presenter's key, draws nothing and acknowledges nothing.
+    // A fence retry uploads nothing either, so the view copies the same snapshot again.
+    val imagePixels = ByteBuffer.allocateDirect(16)
+    val imagePresented = AtomicInteger()
+    val imageSurface = Surface()
+    imageSurface.release.countDown()
+    val imaged = BurinGpuPresenter(imageSurface, "vs", "fs")
+    try {
+        ready(imaged)
+        check(imaged.uploadedImageBinding == 0 && imaged.uploadedImageGen == 0)
+        imageSurface.skip = true
+        imaged.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3),
+            BurinImageAtlasUpdate(imagePixels, 2, 2, 7, 3)) { imagePresented.incrementAndGet() }
+        ready(imaged)
+        check(imaged.needsAttention && imageSurface.imageUploads.get() == 0 && imaged.uploadedImageGen == 0)
+        imageSurface.skip = false
+        imageSurface.imageFail = true
+        imaged.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3),
+            BurinImageAtlasUpdate(imagePixels, 2, 2, 7, 3)) { imagePresented.incrementAndGet() }
+        ready(imaged)
+        check(imaged.state == BurinGles3Renderer.Admission.FAILED && imageSurface.imageUploads.get() == 1)
+        check(imaged.uploadedImageBinding == 0 && imaged.uploadedImageGen == 0)
+        check(imagePresented.get() == 0 && imaged.completedPresents == 0L && imageSurface.draws.get() == 0)
+    } finally {
+        imaged.release()
+    }
+    // A replacement presenter starts at (0, 0), re-uploads, and records the key with its swap.
+    val freshSurface = Surface()
+    freshSurface.release.countDown()
+    val fresh = BurinGpuPresenter(freshSurface, "vs", "fs")
+    try {
+        ready(fresh)
+        check(fresh.uploadedImageBinding == 0 && fresh.uploadedImageGen == 0)
+        fresh.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3),
+            BurinImageAtlasUpdate(imagePixels, 2, 2, 7, 3)) { imagePresented.incrementAndGet() }
+        ready(fresh)
+        check(fresh.uploadedImageBinding == 3 && fresh.uploadedImageGen == 7)
+        check(imagePresented.get() == 1 && fresh.completedPresents == 1L)
+        // Unchanged frames carry no snapshot and upload nothing.
+        fresh.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3)) {
+            imagePresented.incrementAndGet()
+        }
+        ready(fresh)
+        check(freshSurface.imageUploads.get() == 1 && imagePresented.get() == 2 && fresh.uploadedImageGen == 7)
+    } finally {
+        fresh.release()
+    }
+
+    // A binding requested before the view owns a session applies once to the session it creates;
+    // attaching an embedder session drops it instead.
+    val pendingImage = ResizeProbe().apply {
+        nativeHandle = 0L
+        pendingImageAtlas = 77L
+    }
+    check(pendingImage.ensureNativeSession(96, 64, 1f) == 10L)
+    check(pendingImage.imageBindings == listOf(10L to 77L) && pendingImage.pendingImageAtlas == 0L)
+    check(pendingImage.ensureNativeSession(96, 64, 1f) == 10L && pendingImage.imageBindings.size == 1)
+    val droppedImage = ResizeProbe().apply {
+        nativeHandle = 0L
+        pendingImageAtlas = 77L
+    }
+    droppedImage.attachNativeSession(5L, takeOwnership = false)
+    check(droppedImage.nativeHandle == 5L && droppedImage.pendingImageAtlas == 0L && droppedImage.imageBindings.isEmpty())
     println("PASS redraw tickets, admission retry, teardown guard, session replacement and reattach, explicit repair, GPU timeout, slow swap acknowledgement, stall recovery, legacy GPU policy, CPU legacy, API 25 UI budget, nonblocking retirement")
 }

@@ -22,6 +22,7 @@ pub const FLAG_GRADIENT: u32 = instance.Instance.FLAG_GRADIENT;
 pub const FLAG_SPECULAR_RIM: u32 = instance.Instance.FLAG_SPECULAR_RIM;
 /// Reserved legacy bitflag re-exported from `Instance` (ignored by single-pass source-over shaders).
 pub const FLAG_ADDITIVE: u32 = instance.Instance.FLAG_ADDITIVE;
+pub const FLAG_BLEND_MULTIPLY: u32 = instance.Instance.FLAG_BLEND_MULTIPLY;
 pub const NUM_BANDS: u32 = 8;
 
 pub const Target = enum {
@@ -204,6 +205,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
+        \\const FLAG_BLEND_MULTIPLY: u32 = {d}u;
         \\const NUM_BANDS: u32 = {d}u;
         \\
         \\struct VsOut {{
@@ -424,6 +426,9 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\                out_col = porter_duff_over(out_col, inst.border_rgba, ring);
         \\            }}
         \\        }}
+        \\        if ((inst.flags & FLAG_BLEND_MULTIPLY) != 0u) {{
+        \\            return vec4<f32>(out_col.rgb * out_col.a, out_col.a);
+        \\        }}
         \\        return out_col;
         \\    }}
         \\
@@ -584,6 +589,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         NUM_BANDS,
         imageUvGuard(.native_wgsl),
         imageTapClamp(.native_wgsl),
@@ -647,6 +653,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\constant uint FLAG_CLIP_ENABLED = {d}u;
         \\constant uint FLAG_GRADIENT     = {d}u;
         \\constant uint FLAG_SPECULAR_RIM = {d}u;
+        \\constant uint FLAG_BLEND_MULTIPLY = {d}u;
         \\constant uint NUM_BANDS         = {d}u;
         \\
         \\struct VsOut {{
@@ -887,6 +894,9 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\                out_col = porter_duff_over(out_col, inst.border_rgba, ring);
         \\            }}
         \\        }}
+        \\        if ((inst.flags & FLAG_BLEND_MULTIPLY) != 0u) {{
+        \\            return float4(out_col.rgb * out_col.a, out_col.a);
+        \\        }}
         \\        return out_col;
         \\    }}
         \\
@@ -1047,6 +1057,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         NUM_BANDS,
         imageUvGuard(.native_metal),
         imageTapClamp(.native_metal),
@@ -1166,6 +1177,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\const uint FLAG_CLIP_ENABLED = {d}u;
         \\const uint FLAG_GRADIENT = {d}u;
         \\const uint FLAG_SPECULAR_RIM = {d}u;
+        \\const uint FLAG_BLEND_MULTIPLY = {d}u;
         \\float sdRoundedBox(vec2 p, vec2 b, float r) {{
         \\    vec2 q = abs(p) - b + r;
         \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
@@ -1323,6 +1335,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
         \\        }}
         \\        if (out_col.a <= 0.001) discard;
+        \\        if ((v_flags & FLAG_BLEND_MULTIPLY) != 0u) out_col = vec4(out_col.rgb * out_col.a, out_col.a);
         \\        fragColor = out_col;
         \\    }} else {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
@@ -1381,6 +1394,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         imageUvGuard(.webgl2_fragment),
         imageTapClamp(.webgl2_fragment),
     });
@@ -1419,6 +1433,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
+        \\const FLAG_BLEND_MULTIPLY: u32 = {d}u;
         \\fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {{
         \\    let q = abs(p) - b + vec2<f32>(r, r);
         \\    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
@@ -1544,6 +1559,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\            let ring = max(0.0, cov - inner);
         \\            if (ring > 0.001) {{ out_col = porter_duff_over(out_col, inst.border_rgba, ring); }}
         \\        }}
+        \\        if ((flags & FLAG_BLEND_MULTIPLY) != 0u) {{ return vec4<f32>(out_col.rgb * out_col.a, out_col.a); }}
         \\        return out_col;
         \\    }}
         \\    if (kind == KIND_GLOW) {{
@@ -1671,6 +1687,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         imageUvGuard(.webgpu_wgsl),
         imageTapClamp(.webgpu_wgsl),
     });
@@ -1681,12 +1698,16 @@ test "shader_gen emits all 5 shader targets with synchronized ABI constants and 
 
     const wgsl = try emitToBuf(.native_wgsl, &buf);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "const FLAG_SPECULAR_RIM: u32 = 4u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "const FLAG_BLEND_MULTIPLY: u32 = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "return vec4<f32>(out_col.rgb * out_col.a, out_col.a);") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn porter_duff_over(") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow)") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "KIND_BEZIER_GLYPH") != null);
 
     const metal = try emitToBuf(.native_metal, &buf);
     try std.testing.expect(std.mem.indexOf(u8, metal, "constant uint FLAG_SPECULAR_RIM = 4u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "constant uint FLAG_BLEND_MULTIPLY = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "return float4(out_col.rgb * out_col.a, out_col.a);") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "porter_duff_over(") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "KIND_BEZIER_GLYPH") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "eval_bezier_coverage(") != null);
@@ -1695,9 +1716,13 @@ test "shader_gen emits all 5 shader targets with synchronized ABI constants and 
     try std.testing.expect(std.mem.indexOf(u8, gl_vs, "#version 300 es") != null);
 
     const gl_fs = try emitToBuf(.webgl2_fragment, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, gl_fs, "const uint FLAG_BLEND_MULTIPLY = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gl_fs, "if ((v_flags & FLAG_BLEND_MULTIPLY) != 0u) out_col = vec4(out_col.rgb * out_col.a, out_col.a);") != null);
     try std.testing.expect(std.mem.indexOf(u8, gl_fs, "vec4 porterDuffOver(") != null);
 
     const wgpu = try emitToBuf(.webgpu_wgsl, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, wgpu, "const FLAG_BLEND_MULTIPLY: u32 = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgpu, "if ((flags & FLAG_BLEND_MULTIPLY) != 0u) { return vec4<f32>(out_col.rgb * out_col.a, out_col.a); }") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgpu, "fn porter_duff_over(") != null);
 }
 

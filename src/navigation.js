@@ -434,7 +434,11 @@
                     seen(saved);
                 }
             }
-        } catch { return null; }
+        } catch (error) {
+            // Malformed data in our own key can be replaced. A failed
+            // storage read cannot establish whether earlier data is valid.
+            if (!(error instanceof SyntaxError)) return null;
+        }
         return list;
     }
     let recent = load() ?? new Map();
@@ -463,6 +467,12 @@
             const oldest = recent.keys().next().value;
             recent.delete(oldest);
             dirty.delete(oldest);
+        }
+        // Only failed writes hold drops for long. A record one leaves behind
+        // loses to the entry's newer state, so past fifty forget the oldest.
+        if (drop) {
+            const drops = Array.from(dirty.keys()).filter(id => !dirty.get(id).viewport);
+            if (drops.length > 50) dirty.delete(drops[0]);
         }
     }
     function merged() {

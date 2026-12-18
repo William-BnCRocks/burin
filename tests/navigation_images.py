@@ -412,6 +412,7 @@ def reloads(browser, origin):
     page.go_back()
     expect(page).to_have_title("Other")
     previous = page.evaluate("history.state.burinEntry")
+    page.evaluate("sessionStorage.setItem('burin-history:' + location.origin + '/', '{invalid')")
     page.reload()
     ready(page)
     page.go_forward()
@@ -617,8 +618,9 @@ def overlong_link(browser, origin):
     }""", origin + "/other.html?" + "x" * 3000)
     expect(page).to_have_title("Other")
     ready(page)
-    # The navigation canceled the held requests.
-    held.clear()
+    # Finish the intercepted routes after the old document has left.
+    while held:
+        held.pop().abort()
     page.go_back()
     expect(page).to_have_title("Overview")
     ready(page)
@@ -1129,6 +1131,58 @@ def startup_focus(browser, origin):
     page.close()
 
 
+def bounded_drops(browser, origin):
+    # Entries left by a link after Back and Forward are dropped from storage.
+    # While writes fail those drops are held, and must stay bounded.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    cdp = page.context.new_cdp_session(page)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/assets/*.png", serve)
+    key = "burin-history:" + origin + "/"
+
+    def transition(kind):
+        page.evaluate(f"dispatchEvent(new PageTransitionEvent('{kind}', {{persisted: true}}))")
+
+    def drops():
+        # Held drops are the only records with a version and nothing else.
+        maps = cdp.send("Runtime.evaluate", {"expression": "Map.prototype"})["result"]["objectId"]
+        found = cdp.send("Runtime.queryObjects", {"prototypeObjectId": maps})["objects"]["objectId"]
+        return cdp.send("Runtime.callFunctionOn", {"objectId": found, "returnByValue": True, "functionDeclaration": """
+            function () {
+                const drop = v => v && typeof v === "object" && Object.keys(v).join() === "version";
+                return Math.max(0, ...this.map(m => [...m.values()].filter(drop).length));
+            }"""})["result"]["value"]
+
+    def click(title):
+        page.get_by_role("link", name=title, exact=True).evaluate("a => a.click()")
+        expect(page).to_have_title(title)
+
+    page.goto(origin + "/other.html")
+    ready(page)
+    click("Overview")
+    click("Other")
+    page.evaluate("""() => {
+        Storage.prototype.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
+    }""")
+    for _ in range(60):
+        page.go_back()
+        expect(page).to_have_title("Overview")
+        page.go_forward()
+        expect(page).to_have_title("Other")
+        click("Overview")
+        click("Other")
+        transition("pagehide")
+        transition("pageshow")
+    assert page.evaluate("key => sessionStorage.getItem(key)", key) is None
+    count = drops()
+    assert 0 < count <= 50, count
+    print("bounded drops passed")
+    assert not errors, errors
+    page.close()
+
+
 class Files(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Content-Security-Policy",
@@ -1161,6 +1215,7 @@ if __name__ == "__main__":
             lifecycle(browser, f"http://127.0.0.1:{server.server_port}")
             storage_failures(browser, f"http://127.0.0.1:{server.server_port}")
             startup_focus(browser, f"http://127.0.0.1:{server.server_port}")
+            bounded_drops(browser, f"http://127.0.0.1:{server.server_port}")
         finally:
             browser.close()
             server.shutdown()

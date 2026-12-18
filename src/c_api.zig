@@ -6,6 +6,7 @@ const instance = @import("instance.zig");
 const hit_test = @import("hit_test.zig");
 const cpu_raster = @import("cpu_raster.zig");
 const atlas_mod = @import("atlas.zig");
+const image_atlas_mod = @import("image_atlas.zig");
 const ttf = @import("ttf.zig");
 const theme = @import("theme.zig");
 const layout = @import("layout.zig");
@@ -23,6 +24,31 @@ pub const EtchHandle = opaque {};
 
 /// Stable C-ABI handle for a multi-weight HiDPI glyph atlas (zero-I/O TTF slice + host glyph upload seam).
 pub const BurinAtlasHandle = opaque {};
+
+/// Stable C-ABI handle for a fixed-capacity 512x512 straight RGBA8 `ImageAtlas`.
+/// Handles from `burin_image_atlas_create` are C-owned and must be released with
+/// `burin_image_atlas_destroy`. Handles from `borrowImageAtlas` are read-only borrows.
+pub const BurinImageAtlasHandle = opaque {};
+
+/// Texel rectangle of an uploaded image inside the image atlas (not normalized).
+pub const BurinImageRegion = extern struct {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+};
+
+comptime {
+    if (@sizeOf(BurinImageRegion) != 8) @compileError("BurinImageRegion must be 8 bytes");
+}
+
+/// Projects a Zig-owned `ImageAtlas` as a read-only C handle without copying.
+/// The result is a BORROW: never pass it to `burin_image_atlas_destroy`,
+/// `burin_image_atlas_reset`, or `burin_image_atlas_upload_rgba`. It stays valid
+/// while `atlas` stays alive at the same address.
+pub fn borrowImageAtlas(atlas: *const image_atlas_mod.ImageAtlas) *const BurinImageAtlasHandle {
+    return @ptrCast(atlas);
+}
 
 const mobile_mod = @import("mobile.zig");
 const mobile_trace = @import("mobile_trace.zig");
@@ -105,12 +131,26 @@ pub export fn burin_kernel_rasterize_rgba(
     height: u32,
 ) u64 {
     const h = handle orelse return 0;
-    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    if (!validFramebufferDims(width, height)) return 0;
     const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
     const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
     var fb = cpu_raster.Framebuffer.init(width, height, out_rgba[0..byte_len]);
     cpu_raster.rasterize(&fb, k.drawList(), theme.DARK.bg);
     return fb.hash64();
+}
+
+fn validFramebufferDims(width: u32, height: u32) bool {
+    return width != 0 and height != 0 and width <= cpu_raster.MAX_FB_DIM and height <= cpu_raster.MAX_FB_DIM;
+}
+
+/// Non-finite scale falls back to 1.0; finite scale clamps to `[0.5, 4.0]`.
+fn sanitizeScale(scale_factor: f32) f32 {
+    return if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
+}
+
+/// Non-finite channel falls back to `fallback`; finite channel clamps to `[0, 1]`.
+fn sanitizeUnit(v: f32, fallback: f32) f32 {
+    return if (std.math.isFinite(v)) std.math.clamp(v, 0.0, 1.0) else fallback;
 }
 
 /// Rasterizes the current draw list into a caller-owned premultiplied BGRA8 pixel buffer
@@ -123,12 +163,11 @@ pub export fn burin_kernel_rasterize_bgra_premul(
     clear_a: f32,
 ) u64 {
     const h = handle orelse return 0;
-    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    if (!validFramebufferDims(width, height)) return 0;
     const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
     const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
     var fb = cpu_raster.Framebuffer.init(width, height, out_bgra[0..byte_len]);
-    const alpha = if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0;
-    const clear: theme.Color = .{ theme.DARK.bg[0], theme.DARK.bg[1], theme.DARK.bg[2], alpha };
+    const clear: theme.Color = .{ theme.DARK.bg[0], theme.DARK.bg[1], theme.DARK.bg[2], sanitizeUnit(clear_a, 1.0) };
     cpu_raster.rasterize(&fb, k.drawList(), clear);
     fb.toBgraPremulInPlace();
     return fb.hash64();
@@ -146,17 +185,59 @@ pub export fn burin_kernel_rasterize_bgra_premul_with_atlas(
     clear_a: f32,
 ) u64 {
     const h = handle orelse return 0;
-    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
+    if (!validFramebufferDims(width, height)) return 0;
     const k: *kernel_mod.Kernel = @ptrCast(@alignCast(h));
     const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
     const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
-    const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
-    var fb = cpu_raster.Framebuffer.initScaled(width, height, scale, out_bgra[0..byte_len]);
-    const alpha = if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0;
-    const clear: theme.Color = .{ theme.DARK.bg[0], theme.DARK.bg[1], theme.DARK.bg[2], alpha };
+    var fb = cpu_raster.Framebuffer.initScaled(width, height, sanitizeScale(scale_factor), out_bgra[0..byte_len]);
+    const clear: theme.Color = .{ theme.DARK.bg[0], theme.DARK.bg[1], theme.DARK.bg[2], sanitizeUnit(clear_a, 1.0) };
     cpu_raster.rasterizeWithAtlas(&fb, k.drawList(), clear, ga, null);
     fb.toBgraPremulInPlace();
     return fb.hash64();
+}
+
+const InstanceRasterFormat = enum { rgba, bgra_premul };
+
+/// Shared body of every `burin_rasterize_instances_*` export. Rejects bad dimensions,
+/// a null output buffer, a nonzero count with null input, or any malformed `Instance`
+/// before touching `out_pixels`. Both atlases are optional and only read.
+/// With `hash` it returns the FNV-1a hash (0 on rejection); without, 1/0 and no FNV pass.
+fn rasterizeInstances(
+    comptime format: InstanceRasterFormat,
+    comptime hash: bool,
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    glyph_handle: ?*const BurinAtlasHandle,
+    image_handle: ?*const BurinImageAtlasHandle,
+    out_pixels: ?[*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) if (hash) u64 else c_int {
+    if (!validFramebufferDims(width, height)) return 0;
+    const out = out_pixels orelse return 0;
+    if (instance_count > 0 and instances_ptr == null) return 0;
+    const slice: []const instance.Instance = if (instance_count > 0) instances_ptr.?[0..instance_count] else &.{};
+    for (slice) |*inst| {
+        if (!inst.isValid()) return 0;
+    }
+    const ga: ?*const atlas_mod.GlyphAtlas = if (glyph_handle) |gh| @ptrCast(@alignCast(gh)) else null;
+    const ia: ?*const image_atlas_mod.ImageAtlas = if (image_handle) |ih| @ptrCast(@alignCast(ih)) else null;
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    var fb = cpu_raster.Framebuffer.initScaled(width, height, sanitizeScale(scale_factor), out[0..byte_len]);
+    const clear: theme.Color = .{
+        sanitizeUnit(clear_r, 0.0),
+        sanitizeUnit(clear_g, 0.0),
+        sanitizeUnit(clear_b, 0.0),
+        sanitizeUnit(clear_a, 1.0),
+    };
+    cpu_raster.rasterizeWithAtlases(&fb, slice, clear, ga, ia, null);
+    if (format == .bgra_premul) fb.toBgraPremulInPlace();
+    return if (hash) fb.hash64() else 1;
 }
 
 /// Rasterizes a caller-supplied slice of 128-byte `Instance` records directly into
@@ -174,25 +255,7 @@ pub export fn burin_rasterize_instances_bgra_premul(
     clear_b: f32,
     clear_a: f32,
 ) u64 {
-    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
-    if (instance_count > 0 and instances_ptr == null) return 0;
-    const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
-    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
-    const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
-    var fb = cpu_raster.Framebuffer.initScaled(width, height, scale, out_bgra[0..byte_len]);
-    const clear: theme.Color = .{
-        if (std.math.isFinite(clear_r)) std.math.clamp(clear_r, 0.0, 1.0) else 0.0,
-        if (std.math.isFinite(clear_g)) std.math.clamp(clear_g, 0.0, 1.0) else 0.0,
-        if (std.math.isFinite(clear_b)) std.math.clamp(clear_b, 0.0, 1.0) else 0.0,
-        if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0,
-    };
-    const slice: []const instance.Instance = if (instance_count > 0) instances_ptr.?[0..instance_count] else &.{};
-    for (slice) |*inst| {
-        if (!inst.isValid()) return 0;
-    }
-    cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
-    fb.toBgraPremulInPlace();
-    return fb.hash64();
+    return rasterizeInstances(.bgra_premul, true, instances_ptr, instance_count, atlas_handle, null, out_bgra, width, height, scale_factor, clear_r, clear_g, clear_b, clear_a);
 }
 
 /// Rasterizes a caller-supplied slice of 128-byte `Instance` records directly into
@@ -210,22 +273,7 @@ pub export fn burin_rasterize_instances_rgba(
     clear_b: f32,
     clear_a: f32,
 ) u64 {
-    if (burin_rasterize_instances_rgba_for_display(
-        instances_ptr,
-        instance_count,
-        atlas_handle,
-        out_rgba,
-        width,
-        height,
-        scale_factor,
-        clear_r,
-        clear_g,
-        clear_b,
-        clear_a,
-    ) == 0) return 0;
-    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
-    const fb = cpu_raster.Framebuffer.init(width, height, out_rgba[0..byte_len]);
-    return fb.hash64();
+    return rasterizeInstances(.rgba, true, instances_ptr, instance_count, atlas_handle, null, out_rgba, width, height, scale_factor, clear_r, clear_g, clear_b, clear_a);
 }
 
 /// Same validation and pixels as the hashed API, without the serial FNV pass.
@@ -242,24 +290,64 @@ pub export fn burin_rasterize_instances_rgba_for_display(
     clear_b: f32,
     clear_a: f32,
 ) c_int {
-    if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
-    if (instance_count > 0 and instances_ptr == null) return 0;
-    const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
-    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
-    const scale = if (std.math.isFinite(scale_factor)) std.math.clamp(scale_factor, 0.5, 4.0) else 1.0;
-    var fb = cpu_raster.Framebuffer.initScaled(width, height, scale, out_rgba[0..byte_len]);
-    const clear: theme.Color = .{
-        if (std.math.isFinite(clear_r)) std.math.clamp(clear_r, 0.0, 1.0) else 0.0,
-        if (std.math.isFinite(clear_g)) std.math.clamp(clear_g, 0.0, 1.0) else 0.0,
-        if (std.math.isFinite(clear_b)) std.math.clamp(clear_b, 0.0, 1.0) else 0.0,
-        if (std.math.isFinite(clear_a)) std.math.clamp(clear_a, 0.0, 1.0) else 1.0,
-    };
-    const slice: []const instance.Instance = if (instance_count > 0) instances_ptr.?[0..instance_count] else &.{};
-    for (slice) |*inst| {
-        if (!inst.isValid()) return 0;
-    }
-    cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
-    return 1;
+    return rasterizeInstances(.rgba, false, instances_ptr, instance_count, atlas_handle, null, out_rgba, width, height, scale_factor, clear_r, clear_g, clear_b, clear_a);
+}
+
+/// `burin_rasterize_instances_bgra_premul` plus an optional `ImageAtlas` for `Kind.image`
+/// instances. `images` may be C-owned or a `borrowImageAtlas` borrow; it is only read.
+pub export fn burin_rasterize_instances_bgra_premul_with_atlases(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    atlas_handle: ?*const BurinAtlasHandle,
+    images: ?*const BurinImageAtlasHandle,
+    out_bgra: ?[*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) u64 {
+    return rasterizeInstances(.bgra_premul, true, instances_ptr, instance_count, atlas_handle, images, out_bgra, width, height, scale_factor, clear_r, clear_g, clear_b, clear_a);
+}
+
+/// `burin_rasterize_instances_rgba` plus an optional `ImageAtlas` for `Kind.image`
+/// instances. `images` may be C-owned or a `borrowImageAtlas` borrow; it is only read.
+pub export fn burin_rasterize_instances_rgba_with_atlases(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    atlas_handle: ?*const BurinAtlasHandle,
+    images: ?*const BurinImageAtlasHandle,
+    out_rgba: ?[*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) u64 {
+    return rasterizeInstances(.rgba, true, instances_ptr, instance_count, atlas_handle, images, out_rgba, width, height, scale_factor, clear_r, clear_g, clear_b, clear_a);
+}
+
+/// `burin_rasterize_instances_rgba_with_atlases` without the serial FNV pass, for
+/// mobile display workers. Returns 1 on success, 0 on rejection.
+pub export fn burin_rasterize_instances_rgba_for_display_with_atlases(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    atlas_handle: ?*const BurinAtlasHandle,
+    images: ?*const BurinImageAtlasHandle,
+    out_rgba: ?[*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) c_int {
+    return rasterizeInstances(.rgba, false, instances_ptr, instance_count, atlas_handle, images, out_rgba, width, height, scale_factor, clear_r, clear_g, clear_b, clear_a);
 }
 
 pub export fn burin_atlas_create() ?*BurinAtlasHandle {
@@ -404,6 +492,72 @@ pub export fn burin_atlas_pixels_r8(
     if (out_h) |ph| ph.* = atlas_mod.ATLAS_H;
     if (out_generation) |pg| pg.* = ga.generation;
     return &ga.pixels;
+}
+
+/// Allocates a C-owned image atlas. Release with `burin_image_atlas_destroy`.
+pub export fn burin_image_atlas_create() ?*BurinImageAtlasHandle {
+    const a = std.heap.page_allocator.create(image_atlas_mod.ImageAtlas) catch return null;
+    a.reset();
+    return @ptrCast(a);
+}
+
+/// Frees a handle from `burin_image_atlas_create`. Never pass a `borrowImageAtlas` borrow.
+pub export fn burin_image_atlas_destroy(handle: ?*BurinImageAtlasHandle) void {
+    const h = handle orelse return;
+    const a: *image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
+    std.heap.page_allocator.destroy(a);
+}
+
+/// Clears every image in place and advances the generation. Previously returned regions become stale.
+pub export fn burin_image_atlas_reset(handle: ?*BurinImageAtlasHandle) void {
+    const h = handle orelse return;
+    const a: *image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
+    a.reset();
+}
+
+/// Uploads tightly packed straight RGBA8 `rgba[0 .. width * height * 4]` and writes its texel rect
+/// to `out_region`. Identical content and size returns the existing region without bumping the generation.
+/// Returns 0 on success, -1 on null input, -2 on invalid dims, -3 on short buffer, -4 on atlas full.
+/// The atlas and `out_region` are unchanged on failure.
+pub export fn burin_image_atlas_upload_rgba(
+    handle: ?*BurinImageAtlasHandle,
+    width: u32,
+    height: u32,
+    rgba: ?[*]const u8,
+    rgba_len: usize,
+    out_region: ?*BurinImageRegion,
+) i32 {
+    const h = handle orelse return -1;
+    const src = rgba orelse return -1;
+    const dst = out_region orelse return -1;
+    if (width == 0 or height == 0 or width > image_atlas_mod.IMG_ATLAS_W or height > image_atlas_mod.IMG_ATLAS_H) return -2;
+    const needed: usize = @as(usize, width) * @as(usize, height) * 4;
+    if (rgba_len < needed) return -3;
+    const a: *image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
+    const entry = a.uploadRgba(@intCast(width), @intCast(height), src[0..needed]) catch |err| switch (err) {
+        error.InvalidImageDimensions, error.ImageTooLarge, error.InvalidImageStride => return -2,
+        error.InvalidImageBuffer => return -3,
+        error.ImageAtlasEntriesFull, error.ImageAtlasPixelsFull => return -4,
+    };
+    dst.* = .{ .x = entry.x, .y = entry.y, .w = entry.w, .h = entry.h };
+    return 0;
+}
+
+/// Returns a borrowed pointer to the straight RGBA8 image atlas texture (`out_width * out_height * 4` bytes)
+/// and populates optional `out_width`, `out_height`, and `out_generation`. Valid until the next
+/// upload, reset, or destroy of that atlas.
+pub export fn burin_image_atlas_pixels_rgba(
+    handle: ?*const BurinImageAtlasHandle,
+    out_width: ?*u32,
+    out_height: ?*u32,
+    out_generation: ?*u32,
+) ?[*]const u8 {
+    const h = handle orelse return null;
+    const ia: *const image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
+    if (out_width) |pw| pw.* = image_atlas_mod.IMG_ATLAS_W;
+    if (out_height) |ph| ph.* = image_atlas_mod.IMG_ATLAS_H;
+    if (out_generation) |pg| pg.* = ia.generation;
+    return &ia.pixels;
 }
 
 const METAL_UBER_SHADER_Z: [:0]const u8 = shader_gen.comptimeEmit(.native_metal) ++ "\x00";
@@ -2022,4 +2176,115 @@ test "c abi mobile trace replay and harvested OS reality fixtures match native h
     const h2 = burin_mobile_create(390, 844, 3.0) orelse return error.TestUnexpectedResult;
     defer burin_mobile_destroy(h2);
     try std.testing.expect(burin_mobile_trace_replay_bytes(h2, &wire, written, null, null, null) < 0);
+}
+
+test "c abi image atlas uploads, dedups, and rejects bad input without mutation" {
+    const h = burin_image_atlas_create() orelse return error.OutOfMemory;
+    defer burin_image_atlas_destroy(h);
+
+    const texels: [2 * 2 * 4]u8 = @splat(0x80);
+    var region: BurinImageRegion = undefined;
+    try std.testing.expectEqual(@as(i32, 0), burin_image_atlas_upload_rgba(h, 2, 2, &texels, texels.len, &region));
+    const pad: u16 = image_atlas_mod.IMG_PADDING;
+    try std.testing.expectEqual(BurinImageRegion{ .x = pad, .y = pad, .w = 2, .h = 2 }, region);
+
+    var w: u32 = 0;
+    var ht: u32 = 0;
+    var gen: u32 = 0;
+    _ = burin_image_atlas_pixels_rgba(h, &w, &ht, &gen) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(image_atlas_mod.IMG_ATLAS_W, w);
+    try std.testing.expectEqual(image_atlas_mod.IMG_ATLAS_H, ht);
+
+    // Identical content dedups to the same region without bumping the generation.
+    var again: BurinImageRegion = undefined;
+    try std.testing.expectEqual(@as(i32, 0), burin_image_atlas_upload_rgba(h, 2, 2, &texels, texels.len, &again));
+    try std.testing.expectEqual(region, again);
+    var gen_after: u32 = 0;
+    _ = burin_image_atlas_pixels_rgba(h, null, null, &gen_after);
+    try std.testing.expectEqual(gen, gen_after);
+
+    var untouched: BurinImageRegion = .{ .x = 7, .y = 7, .w = 7, .h = 7 };
+    try std.testing.expectEqual(@as(i32, -1), burin_image_atlas_upload_rgba(null, 2, 2, &texels, texels.len, &untouched));
+    try std.testing.expectEqual(@as(i32, -1), burin_image_atlas_upload_rgba(h, 2, 2, null, texels.len, &untouched));
+    try std.testing.expectEqual(@as(i32, -1), burin_image_atlas_upload_rgba(h, 2, 2, &texels, texels.len, null));
+    try std.testing.expectEqual(@as(i32, -2), burin_image_atlas_upload_rgba(h, 0, 2, &texels, texels.len, &untouched));
+    try std.testing.expectEqual(@as(i32, -2), burin_image_atlas_upload_rgba(h, std.math.maxInt(u32), 2, &texels, texels.len, &untouched));
+    // In-bounds width that cannot fit beside the padding gutter.
+    const wide_row: [image_atlas_mod.IMG_ATLAS_W * 4]u8 = @splat(0x80);
+    try std.testing.expectEqual(@as(i32, -2), burin_image_atlas_upload_rgba(h, image_atlas_mod.IMG_ATLAS_W, 1, &wide_row, wide_row.len, &untouched));
+    try std.testing.expectEqual(@as(i32, -3), burin_image_atlas_upload_rgba(h, 2, 2, &texels, texels.len - 1, &untouched));
+    try std.testing.expectEqual(BurinImageRegion{ .x = 7, .y = 7, .w = 7, .h = 7 }, untouched);
+    _ = burin_image_atlas_pixels_rgba(h, null, null, &gen_after);
+    try std.testing.expectEqual(gen, gen_after);
+    const ia: *const image_atlas_mod.ImageAtlas = @ptrCast(@alignCast(h));
+    try std.testing.expectEqual(@as(u32, 1), ia.entry_count);
+
+    burin_image_atlas_reset(h);
+    try std.testing.expectEqual(@as(u32, 0), ia.entry_count);
+    _ = burin_image_atlas_pixels_rgba(h, null, null, &gen_after);
+    try std.testing.expect(gen_after != gen);
+    try std.testing.expectEqual(@as(?[*]const u8, null), burin_image_atlas_pixels_rgba(null, null, null, null));
+}
+
+test "c abi borrowImageAtlas projects a Zig atlas without copying into the image raster path" {
+    const ia = try std.testing.allocator.create(image_atlas_mod.ImageAtlas);
+    defer std.testing.allocator.destroy(ia);
+    ia.reset();
+    var texels: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |i| texels[i * 4 ..][0..4].* = .{ 0xC0, 0x40, 0x20, 0xFF };
+    const entry = try ia.uploadRgba(4, 4, &texels);
+
+    const borrowed = borrowImageAtlas(ia);
+    try std.testing.expectEqual(@intFromPtr(ia), @intFromPtr(borrowed));
+    var gen: u32 = 0;
+    const px = burin_image_atlas_pixels_rgba(borrowed, null, null, &gen) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromPtr(&ia.pixels), @intFromPtr(px));
+    try std.testing.expectEqual(ia.generation, gen);
+
+    const insts = [_]instance.Instance{
+        image_atlas_mod.computeFittedImageQuad(.{ 4, 4, 8, 8 }, entry, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 1, 0),
+    };
+    var c_px: [16 * 16 * 4]u8 = undefined;
+    var z_px: [16 * 16 * 4]u8 = undefined;
+    const c_hash = burin_rasterize_instances_rgba_with_atlases(&insts, insts.len, null, borrowed, &c_px, 16, 16, 1.0, 0, 0, 0, 1);
+    var fb = cpu_raster.Framebuffer.init(16, 16, &z_px);
+    cpu_raster.rasterizeWithAtlases(&fb, &insts, .{ 0, 0, 0, 1 }, null, ia, null);
+    try std.testing.expectEqual(fb.hash64(), c_hash);
+    try std.testing.expectEqualSlices(u8, &z_px, &c_px);
+    const center: usize = (8 * 16 + 8) * 4;
+    try std.testing.expectApproxEqAbs(@as(f32, 0xC0), @as(f32, @floatFromInt(c_px[center])), 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0x40), @as(f32, @floatFromInt(c_px[center + 1])), 1.0);
+}
+
+test "c abi legacy instance rasterizers match the null-image with_atlases path and share rejection" {
+    const insts = [_]instance.Instance{
+        .{ .rect = .{ 2, 2, 20, 12 }, .fill_rgba = .{ 0.9, 0.3, 0.1, 0.75 }, .node_id = 1 },
+        .{ .rect = .{ 10, 6, 14, 14 }, .radii = @splat(4), .fill_rgba = .{ 0.1, 0.5, 0.9, 1.0 }, .node_id = 2 },
+    };
+    var old_px: [32 * 32 * 4]u8 = undefined;
+    var new_px: [32 * 32 * 4]u8 = undefined;
+    const nan = std.math.nan(f32);
+    for ([_]f32{ 1.0, 2.0, nan, 9.0 }) |scale| {
+        const old_rgba = burin_rasterize_instances_rgba(&insts, insts.len, null, &old_px, 32, 32, scale, 0.2, nan, 3.0, 0.5);
+        const new_rgba = burin_rasterize_instances_rgba_with_atlases(&insts, insts.len, null, null, &new_px, 32, 32, scale, 0.2, nan, 3.0, 0.5);
+        try std.testing.expect(old_rgba != 0);
+        try std.testing.expectEqual(old_rgba, new_rgba);
+        try std.testing.expectEqualSlices(u8, &old_px, &new_px);
+
+        const old_bgra = burin_rasterize_instances_bgra_premul(&insts, insts.len, null, &old_px, 32, 32, scale, 0.2, nan, 3.0, nan);
+        const new_bgra = burin_rasterize_instances_bgra_premul_with_atlases(&insts, insts.len, null, null, &new_px, 32, 32, scale, 0.2, nan, 3.0, nan);
+        try std.testing.expect(old_bgra != 0);
+        try std.testing.expectEqual(old_bgra, new_bgra);
+        try std.testing.expectEqualSlices(u8, &old_px, &new_px);
+    }
+
+    var bad = insts;
+    bad[1].kind = 99;
+    try std.testing.expectEqual(@as(u64, 0), burin_rasterize_instances_rgba_with_atlases(&insts, insts.len, null, null, null, 32, 32, 1, 0, 0, 0, 1));
+    try std.testing.expectEqual(@as(u64, 0), burin_rasterize_instances_bgra_premul_with_atlases(&insts, insts.len, null, null, null, 32, 32, 1, 0, 0, 0, 1));
+    try std.testing.expectEqual(@as(u64, 0), burin_rasterize_instances_rgba_with_atlases(&bad, bad.len, null, null, &new_px, 32, 32, 1, 0, 0, 0, 1));
+    try std.testing.expectEqual(@as(u64, 0), burin_rasterize_instances_bgra_premul_with_atlases(&bad, bad.len, null, null, &new_px, 32, 32, 1, 0, 0, 0, 1));
+    try std.testing.expectEqual(@as(u64, 0), burin_rasterize_instances_rgba_with_atlases(null, 1, null, null, &new_px, 32, 32, 1, 0, 0, 0, 1));
+    try std.testing.expectEqual(@as(u64, 0), burin_rasterize_instances_bgra_premul_with_atlases(null, 1, null, null, &new_px, 32, 32, 1, 0, 0, 0, 1));
+    try std.testing.expect(burin_rasterize_instances_rgba_with_atlases(null, 0, null, null, &new_px, 32, 32, 1, 0, 0, 0, 1) != 0);
 }

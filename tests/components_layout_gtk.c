@@ -47,6 +47,7 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     return elements;
 }
 const BurinLayout *burin_ui_layouts(void) { return layouts; }
+const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_password(uint32_t id) { return id != 1; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
     return id == 1 && strlen(text) == length;

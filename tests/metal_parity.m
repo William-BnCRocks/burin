@@ -7,7 +7,7 @@
 #include <string.h>
 #include "../include/burin_instance.h"
 
-enum { Width = 160, Height = 96, GlyphSize = 1024, ImageSize = 512, InstanceCount = 9 };
+enum { Width = 160, Height = 96, GlyphSize = 1024, ImageSize = 512, InstanceCount = 9, MultiplyInstanceCount = 11 };
 
 static void fail(NSString *message) {
     fprintf(stderr, "metal-parity: %s\n", message.UTF8String);
@@ -38,13 +38,15 @@ static id<MTLTexture> atlas(id<MTLDevice> device, NSData *data, MTLPixelFormat f
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc != 3) fail(@"usage: metal_parity FIXTURE_DIR OUTPUT.rgba");
+        const BOOL multiply = argc == 4 && !strcmp(argv[3], "--multiply");
+        if (argc != 3 && !multiply) fail(@"usage: metal_parity FIXTURE_DIR OUTPUT.rgba [--multiply]");
         NSString *dir = [NSString stringWithUTF8String:argv[1]];
         NSString *output = [NSString stringWithUTF8String:argv[2]];
         if (!dir.length || !output.length) fail(@"invalid path");
+        const NSUInteger count = multiply ? MultiplyInstanceCount : InstanceCount;
 
         NSData *params = readExact(dir, @"params.bin", 8 * sizeof(float));
-        NSData *records = readExact(dir, @"instances.bin", InstanceCount * sizeof(BurinInstance));
+        NSData *records = readExact(dir, @"instances.bin", count * sizeof(BurinInstance));
         NSData *glyph = readExact(dir, @"glyph.r8", GlyphSize * GlyphSize);
         NSData *image = readExact(dir, @"image.rgba", ImageSize * ImageSize * 4);
         NSData *expected = readExact(dir, @"inputs.sha256", CC_SHA256_DIGEST_LENGTH);
@@ -71,13 +73,21 @@ int main(int argc, const char *argv[]) {
             fail(@"incompatible viewport");
         for (int i = 4; i < 8; ++i)
             if (!isfinite(p[i]) || p[i] < 0 || p[i] > 1) fail(@"invalid clear color");
+        // The target stores premultiplied color, so the clear must be a valid premultiplied value.
+        if (p[4] > p[7] || p[5] > p[7] || p[6] > p[7]) fail(@"clear color is not premultiplied");
         // This scene has no curve data. Never allow a band lookup against the empty bindings.
         const BurinInstance *instances = records.bytes;
-        for (int i = 0; i < InstanceCount; ++i) {
+        BOOL multiplied[MultiplyInstanceCount] = {NO};
+        NSUInteger multiplyCount = 0;
+        for (NSUInteger i = 0; i < count; ++i) {
             uint32_t kind = instances[i].kind;
             if (kind == BURIN_INSTANCE_KIND_BEZIER_GLYPH || kind == BURIN_INSTANCE_KIND_BACKDROP_BLUR ||
                 kind > BURIN_INSTANCE_KIND_SHARD) fail(@"unsupported instance kind");
+            multiplied[i] = kind == BURIN_INSTANCE_KIND_IMAGE &&
+                            (instances[i].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U;
+            multiplyCount += multiplied[i] ? 1 : 0;
         }
+        if (multiply != (multiplyCount > 0)) fail(@"fixture mode does not match multiply images");
 
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) {
@@ -105,6 +115,20 @@ int main(int argc, const char *argv[]) {
         color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
         if (!state) fail(error.localizedDescription ?: @"cannot create render pipeline");
+        // Same two passes as hosts/macos: pass 1 RGB = src*dst + dst*(1-as), alpha kept;
+        // pass 2 RGB += src*(1-ab), alpha = as + ab*(1-as). The shader emits premultiplied RGB.
+        color.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        color.sourceAlphaBlendFactor = MTLBlendFactorZero;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        id<MTLRenderPipelineState> multiplyPass1 = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+        if (!multiplyPass1) fail(error.localizedDescription ?: @"cannot create multiply pass 1");
+        color.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+        color.destinationRGBBlendFactor = MTLBlendFactorOne;
+        color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        id<MTLRenderPipelineState> multiplyPass2 = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+        if (!multiplyPass2) fail(error.localizedDescription ?: @"cannot create multiply pass 2");
 
         id<MTLTexture> glyphs = atlas(device, glyph, MTLPixelFormatR8Unorm, GlyphSize);
         id<MTLTexture> images = atlas(device, image, MTLPixelFormatRGBA8Unorm, ImageSize);
@@ -142,7 +166,28 @@ int main(int argc, const char *argv[]) {
         [enc setFragmentTexture:glyphs atIndex:0];
         [enc setFragmentTexture:images atIndex:1];
         [enc setFragmentSamplerState:sampler atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:InstanceCount];
+        if (!multiplyCount) {
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:count];
+        } else {
+            for (NSUInteger start = 0; start < count;) {
+                if (multiplied[start]) {
+                    [enc setRenderPipelineState:multiplyPass1];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+                          instanceCount:1 baseInstance:start];
+                    [enc setRenderPipelineState:multiplyPass2];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+                          instanceCount:1 baseInstance:start];
+                    [enc setRenderPipelineState:state];
+                    start += 1;
+                } else {
+                    NSUInteger end = start + 1;
+                    while (end < count && !multiplied[end]) end += 1;
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4
+                          instanceCount:end - start baseInstance:start];
+                    start = end;
+                }
+            }
+        }
         [enc endEncoding];
 
         id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];

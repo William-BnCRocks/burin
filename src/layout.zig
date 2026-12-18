@@ -948,7 +948,7 @@ pub const LayoutArena = struct {
 pub const FLAG_LAYOUT_HIT: u32 = 1 << 4;
 comptime {
     const I = instance.Instance;
-    assert(FLAG_LAYOUT_HIT & (I.FLAG_CLIP_ENABLED | I.FLAG_GRADIENT | I.FLAG_SPECULAR_RIM | I.FLAG_ADDITIVE | I.FLAG_GLYPH_CP_MASK) == 0);
+    assert(FLAG_LAYOUT_HIT & (I.FLAG_CLIP_ENABLED | I.FLAG_GRADIENT | I.FLAG_SPECULAR_RIM | I.FLAG_ADDITIVE | I.FLAG_BLEND_MULTIPLY | I.FLAG_GLYPH_CP_MASK) == 0);
 }
 
 pub const HitEdges = enum {

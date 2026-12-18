@@ -13,7 +13,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def gles3(fixture, binary):
+def gles3(fixture, binary, mode):
     # The WebGL2 literals are byte-for-byte the GLSL ES generated for Android.
     # tests/web_parity.mjs checks this against Zig's exported shader strings.
     lines = Path("hosts/web/burin_dom.mjs").read_text(encoding="utf8").splitlines()
@@ -27,7 +27,18 @@ def gles3(fixture, binary):
     env = os.environ.copy()
     if platform.system() == "Darwin" and env.get("BURIN_ANGLE_DIR"):
         env["DYLD_LIBRARY_PATH"] = env["BURIN_ANGLE_DIR"]
-    return subprocess.run([binary], cwd=fixture, capture_output=True, text=True, env=env)
+    return subprocess.run([binary, *mode], cwd=fixture, capture_output=True, text=True, env=env)
+
+
+def record_budget(proc, evidence):
+    # Every multiply-* line reports the same metrics against the continuous reference.
+    for line in proc.stdout.splitlines():
+        label, sep, rest = line.partition(": PASS=")
+        if sep and label.startswith("multiply-"):
+            fields = dict(pair.split("=", 1) for pair in ("PASS=" + rest).split())
+            evidence.setdefault("multiply", {})[label] = {
+                key: (value == "true" if key == "PASS" else float(value) if key == "mae" else int(value))
+                for key, value in fields.items()}
 
 
 def record_comparison(proc, evidence, expected):
@@ -53,12 +64,24 @@ def run(args, fixture, evidence):
     # backend's top-down RGBA8 data, validating the oracle and inputs anew.
     oracle = [args.oracle.resolve()] if args.oracle else [
         "zig", "build", "shader-parity", "-Dsluice=false", "-j2", "--"]
-    subprocess.run([*oracle, "--export-metal", fixture], check=True)
+    multiply = args.fixture == "multiply"
+    # The multiply fixture is checked against a premultiplied continuous reference
+    # with a budget of 1 LSB per blend operation that touched each pixel.
+    suffix = "multiply" if multiply else "metal"
+    mode = ["--multiply"] if multiply else []
+    expected = fixture / ("reference.rgba" if multiply else "cpu.rgba")
+    exported = subprocess.run([*oracle, f"--export-{suffix}", fixture],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    print(exported.stdout, flush=True)
+    exported.check_returncode()
+    record_budget(exported, evidence)
     evidence["inputs_sha256"] = (fixture / "inputs.sha256").read_bytes().hex()
     evidence["cpu_sha256"] = digest(fixture / "cpu.rgba")
-    pixels = args.output / f"{args.api}.rgba"
+    if multiply:
+        evidence["reference_sha256"] = digest(expected)
+    pixels = args.output / (f"{args.api}-multiply.rgba" if multiply else f"{args.api}.rgba")
     if args.api == "metal":
-        renderer = subprocess.run(["sh", "tests/metal_parity.sh", fixture, pixels],
+        renderer = subprocess.run(["sh", "tests/metal_parity.sh", fixture, pixels, *mode],
                                   capture_output=True, text=True)
         if renderer.returncode == 77 and renderer.stderr.strip() == "metal-parity: no Metal device":
             evidence.update(status="no_device", device_class="absent")
@@ -66,7 +89,7 @@ def run(args, fixture, evidence):
                 print("::warning::No Metal device. Metal pixel parity was not measured.")
                 return
     else:
-        renderer = gles3(fixture, fixture.parent / "gles3")
+        renderer = gles3(fixture, fixture.parent / "gles3", mode)
         evidence["glsl_sha256"] = {p.name: digest(p) for p in fixture.glob("*.glsl")}
     print(renderer.stdout, renderer.stderr, flush=True)
     renderer.check_returncode()
@@ -83,16 +106,20 @@ def run(args, fixture, evidence):
         pixels.write_bytes((fixture / "gles3.rgba").read_bytes())
     evidence["readback_sha256"] = digest(pixels)
 
-    def compare(path, expected):
-        proc = subprocess.run([*oracle, "--compare-metal", fixture, path],
+    def compare(path, passing):
+        proc = subprocess.run([*oracle, f"--compare-{suffix}", fixture, path],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        record_comparison(proc, evidence, expected)
+        if passing:
+            print(proc.stdout, flush=True)
+            record_budget(proc, evidence)
+        record_comparison(proc, evidence, passing)
 
     compare(pixels, True)
-    # Start with the CPU oracle so tolerated GPU differences cannot change
+    # Start with the expected image so tolerated GPU differences cannot change
     # the control count. Invert alpha on the first scanline only. 160 bad pixels exceed the
-    # shared 0.5% tolerance. Require pixel rejection, not an arbitrary error.
-    changed = bytearray((fixture / "cpu.rgba").read_bytes())
+    # shared 0.5% tolerance and every per-pixel multiply budget. Require pixel rejection,
+    # not an arbitrary error.
+    changed = bytearray(expected.read_bytes())
     for i in range(3, 160 * 4, 4):
         changed[i] ^= 255
     negative = fixture.parent / "wrong-alpha.rgba"
@@ -107,10 +134,11 @@ def main():
     parser.add_argument("output", type=Path, help="new evidence directory")
     parser.add_argument("--oracle", type=Path, help="prebuilt burin-shader-parity executable")
     parser.add_argument("--allow-missing-metal", action="store_true")
+    parser.add_argument("--fixture", choices=("normal", "multiply"), default="normal")
     args = parser.parse_args()
     args.output.mkdir(parents=True)
-    evidence = {"api": args.api, "host": platform.platform(), "status": "failed",
-                "revision": os.environ.get("GITHUB_SHA")}
+    evidence = {"api": args.api, "fixture": args.fixture, "host": platform.platform(),
+                "status": "failed", "revision": os.environ.get("GITHUB_SHA")}
     try:
         with tempfile.TemporaryDirectory() as tmp:
             run(args, Path(tmp).resolve() / "fixture", evidence)

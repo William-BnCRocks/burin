@@ -231,6 +231,16 @@ int  burin_win32_configure_surface_anchor(
 );
 int  burin_win32_show_surface_window(uint32_t surface_id, int show);
 int  burin_win32_invalidate_surface(uint32_t surface_id);
+/* Binds a caller-owned image atlas sampled by BURIN_INSTANCE_KIND_IMAGE instances in the built-in
+ * kernel raster path (on_frame surfaces are left untouched). NULL unbinds. One atlas may be bound to
+ * several surfaces. The host only reads the atlas and never frees it: keep it alive until it is
+ * unbound or the surface is destroyed, and call this and mutate the atlas on the surface's UI thread.
+ * Binding marks the surface dirty and repaints it. The host does not poll the atlas: a later upload
+ * or reset is drawn by the next paint, so after mutating outside a host-invalidated input path call
+ * burin_win32_invalidate_surface for each surface showing the atlas, or an idle demand-driven surface
+ * keeps its previous frame. Returns 1, or 0 for an unknown surface or a rejected atlas, leaving the
+ * previous binding in place. */
+int  burin_win32_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas);
 int  burin_win32_set_surface_animating(uint32_t surface_id, int animating);
 int  burin_win32_reposition_anchored_surface(uint32_t surface_id);
 int  burin_win32_destroy_surface_window(uint32_t surface_id);

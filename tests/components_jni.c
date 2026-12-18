@@ -3,10 +3,12 @@
 #include <assert.h>
 #include <jni.h>
 #include <stdio.h>
+#include <string.h>
 
 JNIEXPORT jboolean JNICALL Java_com_burin_ui_BurinComponents_render(JNIEnv *, jobject);
 static unsigned step, fail_at, pushed, popped, appended;
 static jboolean pending;
+static unsigned with_family;
 static char token;
 
 static int failed(void) {
@@ -21,13 +23,15 @@ static jclass get_class(JNIEnv *env, jobject obj) {
 }
 
 static jmethodID method(JNIEnv *env, jclass cls, const char *name, const char *sig) {
-    (void)env; (void)cls; (void)name; (void)sig;
+    (void)env; (void)cls;
+    assert(strcmp(name, "append") == 0 && strcmp(sig, "(II[B[B[I[B)V") == 0);
     return (jmethodID)&token;
 }
 
 static jint push(JNIEnv *env, jint capacity) {
     (void)env;
-    assert(capacity >= 3);
+    assert(capacity == 3 || capacity == 4);
+    if (capacity == 4) ++with_family;
     if (failed()) return JNI_ERR;
     pushed++;
     return JNI_OK;
@@ -80,8 +84,13 @@ int main(void) {
     };
     JNIEnv env = &methods;
     uint32_t count = 0;
-    assert(burin_ui_elements(&count) && count);
+    const BurinElement *tree = burin_ui_elements(&count);
+    assert(tree && count);
+    unsigned families = 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (burin_ui_font_family(tree + i)) ++families;
     assert(Java_com_burin_ui_BurinComponents_render(&env, NULL));
+    assert(with_family == families);
     assert(pushed == count && popped == count && appended == count);
     const unsigned operations = step;
     for (fail_at = 1; fail_at <= operations; fail_at++) {

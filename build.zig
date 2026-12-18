@@ -857,6 +857,18 @@ pub fn build(b: *std.Build) void {
     }) });
     author_check.dependOn(&b.addRunArtifact(copied_test).step);
 
+    const image_abi = b.addExecutable(.{
+        .name = "burin-image-atlas-abi",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    image_abi.root_module.addIncludePath(b.path("include"));
+    image_abi.root_module.addCSourceFile(.{
+        .file = b.path("tests/image_atlas_abi.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    image_abi.root_module.linkLibrary(lib);
+    const run_image_abi = b.addRunArtifact(image_abi);
+
     const win32_c_self_test_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -926,6 +938,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_wasm_tests.step);
     if (!is_freestanding) {
+        test_step.dependOn(&run_image_abi.step);
         test_step.dependOn(&run_win32_c_self_test.step);
         test_step.dependOn(&run_ios_fb_test.step);
         test_step.dependOn(&run_android_host_test.step);
@@ -1060,6 +1073,43 @@ pub fn build(b: *std.Build) void {
         break :blk null;
     };
 
+    // Linux Wayland per-surface image atlas binding pixel tests against the real libburin rasterizer.
+    const linux_image_native = target.result.os.tag == .linux and !is_freestanding;
+    const linux_wayland_image_test_mod = b.createModule(.{
+        .target = if (linux_image_native) target else linux_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    linux_wayland_image_test_mod.addIncludePath(b.path("include"));
+    linux_wayland_image_test_mod.addIncludePath(b.path("hosts/linux"));
+    linux_wayland_image_test_mod.addCSourceFiles(.{
+        .files = &.{
+            "hosts/linux/burin_wayland_image_test.c",
+            "hosts/linux/burin_linux_tray.c",
+        },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    linux_wayland_image_test_mod.linkLibrary(if (linux_image_native) lib else addCAbiLibrary(b, "burin-linux-image-c-lib", linux_target, optimize));
+    linux_wayland_image_test_mod.linkSystemLibrary("dl", .{});
+    linux_wayland_image_test_mod.linkSystemLibrary("m", .{});
+    linux_wayland_image_test_mod.linkSystemLibrary("pthread", .{});
+    const linux_wayland_image_test_exe = b.addExecutable(.{
+        .name = "burin-wayland-image-test",
+        .root_module = linux_wayland_image_test_mod,
+    });
+    const test_linux_wayland_image_step = b.step(
+        "test-linux-wayland-image",
+        "Run Linux Wayland per-surface image atlas binding pixel tests against libburin",
+    );
+    const run_linux_wayland_image_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
+        const run_wi = b.addRunArtifact(linux_wayland_image_test_exe);
+        test_linux_wayland_image_step.dependOn(&run_wi.step);
+        break :blk run_wi;
+    } else blk: {
+        test_linux_wayland_image_step.dependOn(&linux_wayland_image_test_exe.step);
+        break :blk null;
+    };
+
     const run_linux_tray_test: ?*std.Build.Step.Run = if (can_run_linux_tray) blk: {
         const run_t = b.addRunArtifact(linux_tray_test_exe);
         test_linux_tray_step.dependOn(&run_t.step);
@@ -1166,6 +1216,38 @@ pub fn build(b: *std.Build) void {
         break :blk run_test;
     } else blk: {
         win32_d3d12_step.dependOn(&win32_d3d12_etch_demo.step);
+        break :blk null;
+    };
+
+    // Win32 per-surface image atlas binding pixel/state tests (cross-compiled & linked on all OSes, executed on Windows).
+    const win32_image_test_mod = b.createModule(.{
+        .target = win32_d3d12_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    win32_image_test_mod.addIncludePath(b.path("include"));
+    win32_image_test_mod.addIncludePath(b.path("hosts/windows"));
+    win32_image_test_mod.addCSourceFile(.{
+        .file = b.path("hosts/windows/burin_win32_image_test.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    win32_image_test_mod.linkLibrary(win32_d3d12_c_lib);
+    win32_image_test_mod.linkSystemLibrary("user32", .{});
+    win32_image_test_mod.linkSystemLibrary("gdi32", .{});
+    win32_image_test_mod.linkSystemLibrary("dwmapi", .{});
+    const win32_image_test = b.addExecutable(.{
+        .name = "burin-win32-image-test",
+        .root_module = win32_image_test_mod,
+    });
+    // Without a Run consumer the cross build would stop at -fno-emit-bin; force a real link.
+    _ = win32_image_test.getEmittedBin();
+    const test_win32_image_step = b.step("test-win32-image", "Build (and run on Windows) the Win32 per-surface image atlas binding tests");
+    const run_win32_image_test: ?*std.Build.Step.Run = if (target.result.os.tag == .windows and b.graph.host.result.os.tag == .windows and target.result.cpu.arch == b.graph.host.result.cpu.arch) blk: {
+        const run_wimg = b.addRunArtifact(win32_image_test);
+        test_win32_image_step.dependOn(&run_wimg.step);
+        break :blk run_wimg;
+    } else blk: {
+        test_win32_image_step.dependOn(&win32_image_test.step);
         break :blk null;
     };
 
@@ -1320,11 +1402,12 @@ pub fn build(b: *std.Build) void {
         "src/games3d.zig",
         "src/profiler.zig",
     });
-    _ = addPackageTestStep(b, target, "test-c-api", "Run C-ABI, shell, and platform tests", &.{
+    const test_c_api = addPackageTestStep(b, target, "test-c-api", "Run C-ABI, shell, and platform tests", &.{
         "src/c_api.zig",
         "src/shell.zig",
         "src/platform.zig",
     });
+    if (!is_freestanding) test_c_api.dependOn(&run_image_abi.step);
     _ = addPackageTestStep(b, target, "test-wasm", "Run WASM API and WASM bridge tests", &.{
         "src/wasm_api.zig",
         "src/wasm_bridge.zig",
@@ -1548,6 +1631,10 @@ pub fn build(b: *std.Build) void {
     if (run_linux_wayland_test) |rlw| {
         audit_step.dependOn(&rlw.step);
     }
+    audit_step.dependOn(&linux_wayland_image_test_exe.step);
+    if (run_linux_wayland_image_test) |rlwi| {
+        audit_step.dependOn(&rlwi.step);
+    }
     audit_step.dependOn(&run_mobile_demo.step);
     audit_step.dependOn(&screen_tests.step);
     audit_step.dependOn(&b.addRunArtifact(screens).step);
@@ -1567,11 +1654,14 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(&win32_c_self_test_cross_check.step);
     audit_step.dependOn(&win32_d3d12_etch_demo.step);
     if (run_win32_d3d12_test) |r| audit_step.dependOn(&r.step);
+    audit_step.dependOn(&win32_image_test.step);
+    if (run_win32_image_test) |r| audit_step.dependOn(&r.step);
     audit_step.dependOn(&win32_x86_lib.step);
     audit_step.dependOn(&win32_x86_etch_v2_lib.step);
     audit_step.dependOn(&run_c_abi_archive_audit_tests.step);
     audit_step.dependOn(&run_android_c_abi_audit.step);
     if (!is_freestanding) {
+        audit_step.dependOn(&run_image_abi.step);
         audit_step.dependOn(&run_win32_c_self_test.step);
         audit_step.dependOn(&run_ios_fb_test.step);
         audit_step.dependOn(&run_android_host_test.step);

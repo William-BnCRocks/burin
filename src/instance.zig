@@ -63,6 +63,8 @@ pub const Instance = extern struct {
     pub const FLAG_ADDITIVE: u32 = 1 << 3;
     /// `image` only: `shadow_rgba` holds a sprite cell's sampling span. Clear means unconstrained.
     pub const FLAG_IMAGE_TAPS: u32 = 1 << 6;
+    /// Compositing flag for `Kind.image`: W3C multiply over Porter-Duff source-over (bit 4 is `layout.FLAG_LAYOUT_HIT`).
+    pub const FLAG_BLEND_MULTIPLY: u32 = 1 << 5;
     /// Upper bits [8..28] of `flags` carry an optional 21-bit Unicode codepoint tag
     /// on `.glyph` instances so vector/SVG exporters and diagnostics can identify text
     /// without holding a live `GlyphAtlas` pointer.
@@ -131,6 +133,10 @@ pub const Instance = extern struct {
     pub fn additiveEnabled(self: *const Instance) bool {
         return (self.flags & FLAG_ADDITIVE) != 0;
     }
+
+    pub fn multiplyBlendEnabled(self: *const Instance) bool {
+        return (self.flags & FLAG_BLEND_MULTIPLY) != 0;
+    }
 };
 
 comptime {
@@ -165,4 +171,19 @@ test "instance layout is exactly 128 bytes across all primitive kinds" {
     inst.assertValid();
     try std.testing.expect(!inst.clipEnabled());
     try std.testing.expect(inst.specularRimEnabled());
+    try std.testing.expect(!inst.multiplyBlendEnabled());
+
+    const mul_img: Instance = .{
+        .rect = .{ 0, 0, 32, 32 },
+        .radii = .{ 0, 0, 32, 32 },
+        .fill_rgba = .{ 1, 1, 1, 1 },
+        .kind = @backingInt(Kind.image),
+        .flags = Instance.FLAG_CLIP_ENABLED | Instance.FLAG_BLEND_MULTIPLY,
+        .node_id = 8,
+        .z_order = 2,
+    };
+    mul_img.assertValid();
+    try std.testing.expect(mul_img.clipEnabled());
+    try std.testing.expect(mul_img.multiplyBlendEnabled());
+    try std.testing.expectEqual(@as(u32, 0), Instance.FLAG_BLEND_MULTIPLY & (Instance.FLAG_CLIP_ENABLED | Instance.FLAG_GRADIENT | Instance.FLAG_SPECULAR_RIM | Instance.FLAG_ADDITIVE | Instance.FLAG_GLYPH_CP_MASK));
 }
