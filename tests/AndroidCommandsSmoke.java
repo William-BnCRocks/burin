@@ -28,6 +28,18 @@ public final class AndroidCommandsSmoke extends Activity {
 
     private static int remaining() { return modelGet(8); }
 
+    // Move the host's notice clock baseline back so its next native event
+    // reports exactly this much more elapsed time, however late the thread runs.
+    private static void age(Object commands, long ms) {
+        try {
+            java.lang.reflect.Field f = commands.getClass().getDeclaredField("lastTick");
+            f.setAccessible(true);
+            f.setLong(commands, f.getLong(commands) - ms);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private static int modelGet(int kind) {
         try {
             java.lang.reflect.Method get = BurinComponents.class.getDeclaredMethod("commandGet", int.class, int.class);
@@ -237,9 +249,12 @@ public final class AndroidCommandsSmoke extends Activity {
             throw new AssertionError("disabled popover selection or focus");
         action.setEnabled(true);
         action.performClick();
-        root.postDelayed(this::replaceNotice, 150);
+        replaceNotice();
     }
 
+    // Replace and restore in one synchronous run so a loaded device cannot
+    // let the real 3 s timer expire the hidden first notice mid-script. The
+    // only aging between the two native events is the explicit 300 ms below.
     private void replaceNotice() {
         if (find(panel("notice"), "Saved") == null) throw new AssertionError("toast");
         announcement(true);
@@ -250,13 +265,14 @@ public final class AndroidCommandsSmoke extends Activity {
         if (first.equals(field(commands, "sequence")) || remaining() != lifetime)
             throw new AssertionError("new notice lifetime");
         announcement(true);
-        root.postDelayed(() -> {
-            find(panel("notice"), "Saved").performClick();
-            announcement(false);
-            if (!first.equals(field(commands, "sequence")) || remaining() > lifetime - 300)
-                throw new AssertionError("restored notice lifetime");
-            root.postDelayed(this::navigate, 3300);
-        }, 150);
+        age(commands, 300);
+        find(panel("notice"), "Saved").performClick();
+        if (panel("notice") == null) throw new AssertionError("restored notice expired");
+        announcement(false);
+        if (!first.equals(field(commands, "sequence")) || remaining() > lifetime - 300)
+            throw new AssertionError("restored notice lifetime");
+        // The host's real timer must still retire the restored notice.
+        root.postDelayed(this::navigate, 3300);
     }
 
     private void escapeAttachedPalette() {
