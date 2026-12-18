@@ -831,7 +831,7 @@ test "app font assets, role families and per-node tracking are optional" {
     try t.expectEqual(0, out.buffered().len);
 }
 
-test "sidebar headings yield to custom typography, tokens propagate with precedence and invalid spacing fails cleanly" {
+test "base headings, captions and cards carry no demo typography; tokens propagate with precedence and invalid spacing fails cleanly" {
     const t = std.testing;
     var buf: [24000]u8 = undefined;
     var out = Writer.fixed(&buf);
@@ -842,8 +842,16 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     };
     try stylesheet(default_app, &out);
     const base_css = out.buffered();
-    try t.expect(std.mem.find(u8, base_css, ".burin :where(aside > h2) { font-family: Georgia, serif }") != null);
-    try t.expect(std.mem.find(u8, base_css, ".burin aside > h2") == null);
+    for ([_]Text{ "Georgia", "aside > h2", "letter-spacing", "#102b28", "margin-bottom" }) |demo| {
+        try t.expect(std.mem.find(u8, base_css, demo) == null);
+    }
+    for ([_]Text{
+        ".burin :is(h1, h2, p) { margin: 0 }",
+        ".burin h1 { line-height: 1.15 }",
+        ".burin h2 { line-height: 1.3 }",
+        ".burin button:hover { box-shadow: 0 0 0 2px currentColor, 0 0 0 3px CanvasText }",
+        ".burin :focus-visible { outline: var(--burin-focus-ring",
+    }) |kept| try t.expect(std.mem.find(u8, base_css, kept) != null);
     const default_h2_pos = std.mem.find(u8, base_css, ".burin h2{") orelse return error.MissingStyle;
     const default_h2 = std.mem.sliceTo(base_css[default_h2_pos..], '}');
     try t.expect(std.mem.find(u8, default_h2, "font-family:") == null);
@@ -885,10 +893,10 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     };
     try stylesheet(app, &out);
     const css = out.buffered();
-    const sidebar_default_pos = std.mem.find(u8, css, ".burin :where(aside > h2) { font-family: Georgia, serif }") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, css, "Georgia") == null);
     const h2_pos = std.mem.find(u8, css, ".burin h2{") orelse return error.MissingStyle;
     const override_pos = std.mem.find(u8, css, ".burin [data-burin-style=\"1-1\"]{") orelse return error.MissingStyle;
-    try t.expect(sidebar_default_pos < h2_pos and h2_pos < override_pos);
+    try t.expect(h2_pos < override_pos);
 
     const expected = [_][2]Text{
         .{ ".burin h1{", "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.03em;" },
