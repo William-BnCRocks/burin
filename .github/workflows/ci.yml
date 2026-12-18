@@ -37,6 +37,7 @@ jobs:
           sudo apt-get install -y libegl-dev libgles-dev libgl1-mesa-dri
           python3 tests/gpu_parity_test.py
           python3 tests/gpu_parity.py gles3 "$RUNNER_TEMP/gles3-parity"
+          python3 tests/gpu_parity.py gles3 "$RUNNER_TEMP/gles3-parity/multiply" --fixture multiply
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -52,7 +53,9 @@ jobs:
         with:
           version: 0.17.1
       - name: Run offscreen Metal parity when a device is available
-        run: python3 tests/gpu_parity.py metal "$RUNNER_TEMP/metal-parity" --allow-missing-metal
+        run: |
+          python3 tests/gpu_parity.py metal "$RUNNER_TEMP/metal-parity" --allow-missing-metal
+          python3 tests/gpu_parity.py metal "$RUNNER_TEMP/metal-parity/multiply" --allow-missing-metal --fixture multiply
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -69,6 +72,10 @@ jobs:
           version: 0.17.1
       - name: Reject platform-specific UI forks and closed component palettes
         run: python3 tests/component_contract.py
+      - name: Verify private simulator timeouts and cleanup with simulated failures
+        run: bash tests/ios_runtime_cleanup.sh
+      - name: Check Android image runtime device selection and cleanup
+        run: python3 -I -B tests/android_image_runtime/test_offline.py
       - name: Run full audit suite
         run: zig build audit -j2 --summary all
       - name: Exercise native Wasm replacement with a pinned Wasmtime C API
@@ -106,12 +113,25 @@ jobs:
             $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/layout-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/layout-test"
           GTK_OVERLAY_SCROLLING=0 G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/layout-test"
+          zig build components -Dcomponent-app=tests/components_fonts.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/fonts"
+          cc -Iinclude -Wall -Wextra -Werror tests/components_fonts_gtk.c hosts/linux/burin_components_gtk.c \
+            "$RUNNER_TEMP/fonts/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0 pangofc fontconfig) -o "$RUNNER_TEMP/font-test"
+          G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/font-test" \
+            /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf /usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf
+          zig build components -Dcomponent-app=tests/components_field_fonts_gtk.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/field-fonts"
+          cc -Iinclude -Wall -Wextra -Werror tests/components_field_fonts_gtk.c hosts/linux/burin_components_gtk.c \
+            "$RUNNER_TEMP/field-fonts/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/field-font-test"
+          G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/field-font-test"
       - name: Check Android JNI frame cleanup on allocation and callback failures
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
             hosts/android/burin_components_jni.c tests/components_jni.c zig-out/lib/libburin-components.a \
             -o "$RUNNER_TEMP/component-jni"
           "$RUNNER_TEMP/component-jni"
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            hosts/android/burin_components_jni.c tests/components_jni.c "$RUNNER_TEMP/fonts/lib/libburin-components.a" \
+            -o "$RUNNER_TEMP/font-jni"
+          "$RUNNER_TEMP/font-jni"
       - name: Exercise shared commands with the GTK host
         run: |
           zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix commands-out
@@ -178,6 +198,8 @@ jobs:
           zig build site-studies -Dsluice=false -Doptimize=ReleaseFast
           zig test src/study_pages.zig
           zig test scripts/study_trace.zig
+      - name: Check WebGL multiply shader contracts and frame admission
+        run: node tests/web_multiply.mjs
       - name: Run web host adversarial driver
         run: node tests/web_adversary.mjs
       - name: Link the Android JNI host with the NDK for devices and emulators
@@ -188,7 +210,7 @@ jobs:
             ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           fi
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
-          javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java tests/ComponentSmoke.java
+          javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java tests/ComponentSmoke.java tests/FontSmoke.java
           for arch in aarch64 x86_64; do
             zig build components -Dtarget="$arch-linux-android" -Doptimize=ReleaseSmall -Dsluice=false
             "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
@@ -264,6 +286,8 @@ jobs:
           .\oom-test.exe
       - name: Run test suite
         run: zig build test -j2 --summary all
+      - name: Exercise Win32 per-surface image atlas binding
+        run: zig build test-win32-image -j2 --summary all
       - name: Run native Etch frame and input roundtrip
         run: zig build etch-windows -Dsluice=false -j2 --summary all
       - name: Run hostile consumer smoke tests (1MB stack)
@@ -348,3 +372,11 @@ jobs:
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
             -Iinclude -Ihosts/macos hosts/macos/burin_macos.m hosts/macos/BurinComponents.m
+      - name: Exercise macOS Metal per-surface image atlas binding
+        run: |
+          zig build lib -Dsluice=false
+          xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -Iinclude -Ihosts/macos \
+            hosts/macos/burin_macos_image_test.m zig-out/lib/libburin.a \
+            -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore \
+            -o "$RUNNER_TEMP/macos-image-test"
+          "$RUNNER_TEMP/macos-image-test" --allow-missing-metal

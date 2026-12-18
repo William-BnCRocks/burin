@@ -11,12 +11,22 @@ static UIColor *Color(uint32_t rgba) {
                            blue:((rgba >> 8) & 255) / 255.0 alpha:(rgba & 255) / 255.0];
 }
 
-static UIFont *Font(BurinElement e) {
+static UIFont *Font(const BurinElement *element) {
+    BurinElement e = *element;
     const UIFontWeight weights[] = { UIFontWeightRegular, UIFontWeightUltraLight, UIFontWeightThin,
         UIFontWeightLight, UIFontWeightRegular, UIFontWeightMedium, UIFontWeightSemibold,
         UIFontWeightBold, UIFontWeightHeavy, UIFontWeightBlack };
-    return [UIFont systemFontOfSize:e.font_size ?: UIFont.systemFontSize
-                             weight:weights[MIN(9, (e.weight + 50) / 100)]];
+    CGFloat size = e.font_size ?: UIFont.systemFontSize;
+    UIFontWeight weight = weights[MIN(9, (e.weight + 50) / 100)];
+    NSString *family = String(burin_ui_font_family(element));
+    if (family.length) {
+        UIFontDescriptor *descriptor = [UIFontDescriptor fontDescriptorWithFontAttributes:@{
+            UIFontDescriptorFamilyAttribute: family, UIFontDescriptorTraitsAttribute: @{UIFontWeightTrait: @(weight)}
+        }];
+        UIFont *font = [UIFont fontWithDescriptor:descriptor size:size];
+        if (font && [font.familyName caseInsensitiveCompare:family] == NSOrderedSame) return font;
+    }
+    return [UIFont systemFontOfSize:size weight:weight];
 }
 
 static NSTextAlignment Alignment(BurinElement e) {
@@ -47,11 +57,12 @@ static UIStackView *Stack(BurinElement e) {
     return stack;
 }
 
-static UILabel *Label(BurinElement e) {
+static UILabel *Label(const BurinElement *element) {
+    BurinElement e = *element;
     UILabel *label = [UILabel new];
     label.text = String(e.text);
     label.numberOfLines = 0;
-    label.font = Font(e);
+    label.font = Font(element);
     label.textColor = Color(e.foreground);
     label.textAlignment = Alignment(e);
     if (e.role == BURIN_HEADING || e.role == BURIN_TITLE)
@@ -301,7 +312,7 @@ static UILabel *Label(BurinElement e) {
                 break;
             }
             case BURIN_TEXTAREA: {
-                [parent addArrangedSubview:Label(e)];
+                [parent addArrangedSubview:Label(&items[i])];
                 UITextView *field = [UITextView new];
                 field.tag = e.id;
                 if (burin_ui_password(e.id)) {
@@ -312,7 +323,7 @@ static UILabel *Label(BurinElement e) {
                 }
                 field.accessibilityLabel = text;
                 field.text = String(e.value);
-                field.font = Font(e);
+                field.font = Font(&items[i]);
                 field.textColor = Color(e.foreground);
                 field.textAlignment = Alignment(e);
                 field.tintColor = field.textColor;
@@ -332,7 +343,7 @@ static UILabel *Label(BurinElement e) {
                 config.background.cornerRadius = e.radius;
                 config.baseForegroundColor = Color(e.foreground);
                 config.attributedTitle = [[NSAttributedString alloc] initWithString:text
-                    attributes:@{NSFontAttributeName: Font(e)}];
+                    attributes:@{NSFontAttributeName: Font(&items[i])}];
                 CGFloat p = e.padding;
                 config.contentInsets = NSDirectionalEdgeInsetsMake(p, p, p, p);
                 UIButton *button = [UIButton buttonWithConfiguration:config primaryAction:nil];
@@ -347,7 +358,7 @@ static UILabel *Label(BurinElement e) {
             }
             default: {
                 UIStackView *box = Stack(e);
-                [box addArrangedSubview:Label(e)];
+                [box addArrangedSubview:Label(&items[i])];
                 [parent addArrangedSubview:box];
                 break;
             }

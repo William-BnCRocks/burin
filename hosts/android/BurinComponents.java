@@ -34,8 +34,11 @@ import android.widget.Toast;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -67,6 +70,7 @@ public final class BurinComponents extends ScrollView {
     private final Effects effects;
     private final ArrayDeque<Slot> parents = new ArrayDeque<>();
     private final HashSet<EditText> rejected = new HashSet<>();
+    private final HashMap<String, Typeface> fonts = new HashMap<>();
     // The native ABI owns one UI-thread model. Never let a superseded Activity
     // or a removed control write into its successor, even during a rebuild.
     private static WeakReference<BurinComponents> activeOwner = new WeakReference<>(null);
@@ -278,18 +282,22 @@ public final class BurinComponents extends ScrollView {
     // sibling keeps its native identity, selection and InputConnection.
     private static final class Slot {
         final int role, id;
-        final String label, value;
+        final String label, value, fontFamily;
+        Typeface registeredFont;
         final int[] style;
         ViewGroup box;
         EditText editor;
         int next;
 
-        Slot(int role, int id, String label, String value, int[] style) {
+        Slot(int role, int id, String label, String value, int[] style,
+                String fontFamily, Typeface registeredFont) {
             this.role = role;
             this.id = id;
             this.label = label;
             this.value = role == TEXTAREA ? null : value;
             this.style = style;
+            this.fontFamily = fontFamily;
+            this.registeredFont = registeredFont;
         }
 
         boolean compatible(int[] incoming) {
@@ -299,17 +307,33 @@ public final class BurinComponents extends ScrollView {
             return true;
         }
 
-        boolean matches(int role, int id, String label, String value, int[] style) {
+        boolean matches(int role, int id, String label, String value, int[] style,
+                String fontFamily, Typeface registeredFont) {
             return this.role == role && this.id == id && this.label.equals(label)
+                    && Objects.equals(this.fontFamily, fontFamily)
+                    && Objects.equals(this.registeredFont, registeredFont)
                     && compatible(style)
                     && (editor == null ? value.equals(this.value) : value.contentEquals(editor.getText()));
         }
     }
 
     public BurinComponents(Context context, Effects effects) {
+        this(context, effects, null);
+    }
+
+    /** Optional caller-owned Typefaces keyed by native family name, with native fallback. */
+    public BurinComponents(Context context, Effects effects, Map<String, Typeface> fonts) {
         super(context);
         this.effects = effects;
         commands = commandGet(0, 0) == 0 ? null : new Commands();
+        if (fonts != null) {
+            for (Map.Entry<String, Typeface> entry : fonts.entrySet()) {
+                String key = familyKey(entry.getKey());
+                if (key != null && entry.getValue() != null) {
+                    this.fonts.put(key, entry.getValue());
+                }
+            }
+        }
         setFillViewport(true);
         if (Build.VERSION.SDK_INT >= 30) {
             setOnApplyWindowInsetsListener((view, insets) -> {
@@ -699,6 +723,51 @@ public final class BurinComponents extends ScrollView {
         }
     }
 
+    /** Register a caller-owned Typeface for a family name, or pass null to restore native fallback. */
+    public void registerFont(String family, Typeface typeface) {
+        String key = familyKey(family);
+        if (key == null) return;
+        if (typeface == null) fonts.remove(key);
+        else fonts.put(key, typeface);
+        // Restyle mounted text in place without the shared model, so an inactive view is current
+        // when attached and editors keep their text, selection and rejected state. A render in
+        // progress may already hold stale faces; it restyles once it finishes.
+        if (rendering) fontsPending = true;
+        else restyleFonts();
+    }
+
+    private boolean fontsPending;
+
+    private void restyleFonts() {
+        fontsPending = false;
+        ArrayDeque<View> pending = new ArrayDeque<>();
+        pending.push(this);
+        while (!pending.isEmpty()) {
+            View view = pending.pop();
+            if (view.getTag() instanceof Slot) {
+                Slot slot = (Slot)view.getTag();
+                Typeface registered = registeredFont(slot.fontFamily);
+                if (slot.fontFamily != null && !Objects.equals(slot.registeredFont, registered)) {
+                    slot.registeredFont = registered;
+                    int weight = slot.style[WEIGHT];
+                    if (slot.editor != null) {
+                        applyTypeface(slot.editor, slot.fontFamily, registered, weight);
+                        // A labelled editor is mounted in a group led by its caption.
+                        if (view != slot.editor)
+                            applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
+                                    slot.fontFamily, registered, weight);
+                    } else if (view instanceof TextView) {
+                        applyTypeface((TextView)view, slot.fontFamily, registered, weight);
+                    }
+                }
+            }
+            if (view instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup)view;
+                for (int i = 0; i < group.getChildCount(); i++) pending.push(group.getChildAt(i));
+            }
+        }
+    }
+
     private String pagePath;
 
     private void rebuild() {
@@ -712,6 +781,7 @@ public final class BurinComponents extends ScrollView {
             offsets.clear();
             rendering = false;
         }
+        if (fontsPending) restyleFonts();
         if (ok) {
             // The outer ScrollView survives navigation. Pane offsets are independent.
             if (!java.util.Objects.equals(previousPath, pagePath)) scrollTo(0, 0);
@@ -759,7 +829,68 @@ public final class BurinComponents extends ScrollView {
         return align == 1 ? Gravity.CENTER_HORIZONTAL : align == 2 ? Gravity.END : Gravity.START;
     }
 
-    private void style(View view, int[] s) {
+    private static boolean isTextRole(int role) {
+        switch (role) {
+            case HEADING: case TITLE: case TEXT: case CAPTION:
+            case LINK: case SUBMIT: case TEXTAREA:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static String normalizeFamily(String family) {
+        if (family == null) return null;
+        int start = 0, end = family.length();
+        while (start < end && (family.charAt(start) <= 0x20 || family.charAt(start) == 0x7f)) start++;
+        while (end > start && (family.charAt(end - 1) <= 0x20 || family.charAt(end - 1) == 0x7f)) end--;
+        if (start == end) return null;
+        for (int i = start; i < end; i++) {
+            char c = family.charAt(i);
+            if (c < 0x20 || c == 0x7f) return null;
+        }
+        return family.substring(start, end);
+    }
+
+    private static String familyKey(String family) {
+        String normalized = normalizeFamily(family);
+        return normalized == null ? null : normalized.toLowerCase(Locale.ROOT);
+    }
+
+    private Typeface registeredFont(String family) {
+        if (family == null || fonts.isEmpty()) return null;
+        return fonts.get(family.toLowerCase(Locale.ROOT));
+    }
+
+    private static Typeface baseTypeface(String family, Typeface registered) {
+        if (registered != null) return registered;
+        if (family == null) return Typeface.DEFAULT;
+        Typeface nativeFace = Typeface.create(family, Typeface.NORMAL);
+        if (nativeFace == null || nativeFace.equals(Typeface.DEFAULT)) {
+            String lower = family.toLowerCase(Locale.ROOT);
+            if (!lower.equals(family)) {
+                Typeface lowerFace = Typeface.create(lower, Typeface.NORMAL);
+                if (lowerFace != null) nativeFace = lowerFace;
+            }
+        }
+        return nativeFace != null ? nativeFace : Typeface.DEFAULT;
+    }
+
+    private static void applyTypeface(TextView text, String family, Typeface registered, int rawWeight) {
+        int weight = Math.max(1, Math.min(1000, rawWeight));
+        Typeface base = baseTypeface(family, registered);
+        if (Build.VERSION.SDK_INT >= 28) {
+            text.setTypeface(Typeface.create(base, weight, base != null && base.isItalic()));
+        } else if (base == null || base.equals(Typeface.DEFAULT)) {
+            text.setTypeface(weight >= 600 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        } else {
+            int faceStyle = (weight >= 600 ? Typeface.BOLD : Typeface.NORMAL)
+                    | (base.isItalic() ? Typeface.ITALIC : Typeface.NORMAL);
+            text.setTypeface(base, faceStyle);
+        }
+    }
+
+    private void style(View view, int[] s, String fontFamily, Typeface registeredFont) {
         GradientDrawable shape = new GradientDrawable();
         int foreground = Integer.rotateRight(s[FG], 8);
         shape.setColor(Integer.rotateRight(s[BG], 8));
@@ -783,10 +914,7 @@ public final class BurinComponents extends ScrollView {
             text.setMinHeight(dp(s[MIN_HEIGHT]));
             text.setTextColor(foreground);
             text.setTextSize(s[SIZE]);
-            int weight = Math.max(1, Math.min(1000, s[WEIGHT]));
-            text.setTypeface(Build.VERSION.SDK_INT >= 28
-                    ? Typeface.create(Typeface.DEFAULT, weight, false)
-                    : weight >= 600 ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            applyTypeface(text, fontFamily, registeredFont, s[WEIGHT]);
             text.setGravity(gravity(s[ALIGN]) |
                     (view instanceof EditText ? Gravity.TOP : Gravity.CENTER_VERTICAL));
         }
@@ -817,7 +945,7 @@ public final class BurinComponents extends ScrollView {
     }
 
     // JNI supplies fresh arrays for every element. No native references escape.
-    private void append(int role, int id, byte[] text, byte[] value, int[] s) {
+    private void append(int role, int id, byte[] text, byte[] value, int[] s, byte[] fontFamily) {
         if (role == END) {
             Slot parent = parents.pop();
             int extra = parent.box.getChildCount() - parent.next;
@@ -827,6 +955,9 @@ public final class BurinComponents extends ScrollView {
         Context context = getContext();
         String label = new String(text, UTF_8);
         String data = new String(value, UTF_8);
+        String family = isTextRole(role) && fontFamily != null && fontFamily.length > 0
+                ? normalizeFamily(new String(fontFamily, UTF_8)) : null;
+        Typeface registered = registeredFont(family);
         if (role == PAGE) pagePath = data;
         Slot parent = parents.peek();
         ViewGroup container = parent == null ? this : parent.box;
@@ -835,7 +966,7 @@ public final class BurinComponents extends ScrollView {
         if (previous != null) {
             if (previous.getTag() instanceof Slot) {
                 Slot old = (Slot)previous.getTag();
-                if (old.matches(role, id, label, data, s)) {
+                if (old.matches(role, id, label, data, s, family, registered)) {
                     if (!Arrays.equals(old.style, s)) {
                         System.arraycopy(s, 0, old.style, 0, s.length);
                         previous.requestLayout();
@@ -849,13 +980,13 @@ public final class BurinComponents extends ScrollView {
             }
             container.removeViewAt(index);
         }
-        Slot slot = new Slot(role, id, label, data, s);
+        Slot slot = new Slot(role, id, label, data, s, family, registered);
         switch (role) {
             case APP: case NAV: case PAGE: case PANEL: case COLUMN: case ROW: case CARD: case FORM:
                 if (s[ARRANGED] != 0) {
                     Tracks tracks = new Tracks(slot);
                     slot.box = tracks;
-                    style(tracks, s);
+                    style(tracks, s, null, null);
                     attach(s[SCROLL] != 0 ? new Pane(tracks) : tracks, slot);
                     enter(slot);
                     return;
@@ -873,7 +1004,7 @@ public final class BurinComponents extends ScrollView {
                 } else if (role == APP) {
                     setBackground(null);
                 }
-                style(box, s);
+                style(box, s, null, null);
                 if (role == PAGE && Build.VERSION.SDK_INT >= 28) box.setAccessibilityPaneTitle(label);
                 if (horizontal) {
                     HorizontalScrollView scroll = new HorizontalScrollView(context);
@@ -897,7 +1028,7 @@ public final class BurinComponents extends ScrollView {
                 }
                 slot.editor = field;
                 field.setText(data);
-                style(field, s);
+                style(field, s, family, registered);
                 field.addTextChangedListener(new TextWatcher() {
                     public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
                     public void onTextChanged(CharSequence t, int start, int before, int count) {}
@@ -922,7 +1053,7 @@ public final class BurinComponents extends ScrollView {
                     caption.setLabelFor(field.getId());
                     caption.setTextColor(field.getCurrentTextColor());
                     caption.setTextSize(s[SIZE]);
-                    caption.setTypeface(field.getTypeface());
+                    applyTypeface(caption, family, registered, s[WEIGHT]);
                     caption.setGravity(gravity(s[ALIGN]));
                     group.addView(caption, MATCH_PARENT, WRAP_CONTENT);
                     LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
@@ -936,7 +1067,7 @@ public final class BurinComponents extends ScrollView {
                 Button button = new Button(context);
                 button.setAllCaps(false);
                 button.setText(label);
-                style(button, s);
+                style(button, s, family, registered);
                 button.setOnClickListener(v -> {
                     if (live(v)) perform(id);
                 });
@@ -945,7 +1076,7 @@ public final class BurinComponents extends ScrollView {
             case HEADING: case TITLE: case TEXT: case CAPTION:
                 TextView leaf = new TextView(context);
                 leaf.setText(label);
-                style(leaf, s);
+                style(leaf, s, family, registered);
                 if (Build.VERSION.SDK_INT >= 28 && (role == HEADING || role == TITLE))
                     leaf.setAccessibilityHeading(true);
                 attach(leaf, slot);

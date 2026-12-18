@@ -40,6 +40,10 @@ struct BurinAndroidSession {
     BurinHandle         *kernel;
     EtchHandle          *etch;
     BurinAtlasHandle    *atlas;
+    /* Borrowed; never destroyed here. The binding serial changes on every bind, unbind, and reset
+     * so (binding, generation) identifies texels even when two handles share a generation. */
+    const BurinImageAtlasHandle *image_atlas;
+    uint32_t                     image_atlas_binding;
     BurinMobileHandle        *mobile;
     BurinActionSurfaceHandle *action_surface;
     uint32_t             a11y_focused_action_id;
@@ -52,6 +56,7 @@ struct BurinAndroidSession {
     uint32_t             last_instance_count;
     BurinInstance       *history;
     uint32_t             history_count, history_capacity, history_atlas;
+    uint32_t             history_image_binding, history_image;
     uint8_t              history_valid, damage_pending;
 };
 
@@ -203,8 +208,14 @@ static void burin_android_send_pointer(BurinAndroidSession *s, uint8_t kind, flo
     (void)burin_kernel_ingest(s->kernel, (const uint8_t *)&frame);
 }
 
+static uint32_t burin_android_next_image_binding(uint32_t binding) {
+    return (binding == UINT32_MAX) ? 1U : binding + 1U;
+}
+
 static void burin_android_session_reset_fields(BurinAndroidSession *s) {
     if (!s) return;
+    s->image_atlas = NULL;
+    s->image_atlas_binding = burin_android_next_image_binding(s->image_atlas_binding);
     if (s->rgba) {
         burin_android_retire_rgba(s, s->rgba);
         s->rgba = NULL;
@@ -488,24 +499,28 @@ static void burin_android_raster(BurinAndroidSession *s, const BurinInstance *in
     uint32_t w, h;
     size_t bytes = burin_android_cpu_size(s, &w, &h);
     if (!bytes || bytes > s->rgba_cap || !s->rgba) return;
-    (void)burin_rasterize_instances_rgba_for_display(
-        instances, count, s->atlas, s->rgba, w, h, s->rt.scale_factor,
+    (void)burin_rasterize_instances_rgba_for_display_with_atlases(
+        instances, count, s->atlas, s->image_atlas, s->rgba, w, h, s->rt.scale_factor,
         0.067f, 0.075f, 0.090f, 1.0f
     );
 }
 
 /* Same zero-damage test as DamageTracker.diffInstancesWithAtlases. The
  * kernel and embedders both mutate draw lists in place. Keep owned history,
- * never a borrowed pointer or a hash that could lose the settled frame. */
+ * never a borrowed pointer or a hash that could lose the settled frame.
+ * The image key is (binding, generation): rebinding or swapping handles
+ * repaints even when two atlases share a generation. */
 static int burin_android_draw_changed(BurinAndroidSession *s, const BurinInstance *list, uint32_t count) {
-    uint32_t w, h, generation = 0;
+    uint32_t w, h, generation = 0, image_generation = 0;
     (void)burin_atlas_pixels_r8(s->atlas, &w, &h, &generation);
+    if (s->image_atlas) (void)burin_image_atlas_pixels_rgba(s->image_atlas, NULL, NULL, &image_generation);
     if (count > BURIN_ANDROID_MAX_INSTANCES || (count && !list)) {
         s->history_valid = 0;
         return 1;
     }
     size_t bytes = (size_t)count * sizeof(*list);
     if (s->history_valid && count == s->history_count && generation == s->history_atlas &&
+        s->image_atlas_binding == s->history_image_binding && image_generation == s->history_image &&
         (!bytes || memcmp(s->history, list, bytes) == 0)) return 0;
     if (count > s->history_capacity) {
         BurinInstance *next = realloc(s->history, bytes);
@@ -519,6 +534,8 @@ static int burin_android_draw_changed(BurinAndroidSession *s, const BurinInstanc
     if (bytes) memcpy(s->history, list, bytes);
     s->history_count = count;
     s->history_atlas = generation;
+    s->history_image_binding = s->image_atlas_binding;
+    s->history_image = image_generation;
     s->history_valid = 1;
     return 1;
 }
@@ -1093,6 +1110,78 @@ uint8_t burin_android_session_is_gpu_mode(const BurinAndroidSession *s) {
 BurinAtlasHandle *burin_android_session_atlas(BurinAndroidSession *s) {
     if (!s || !s->initialized) return NULL;
     return s->atlas;
+}
+
+int burin_android_session_set_image_atlas(BurinAndroidSession *s, const BurinImageAtlasHandle *images) {
+    if (!s || !s->initialized) return -1;
+    s->image_atlas = images;
+    s->image_atlas_binding = burin_android_next_image_binding(s->image_atlas_binding);
+    return 0;
+}
+
+/* Binds for a host view, returning the serial of this bind (never 0) or -1 with the session
+ * unchanged. Each view keeps the serial with its handle, so on a session shared by several views,
+ * or rebound by its embedder, a release can only undo the bind that returned it. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static int64_t burin_android_view_bind_image_atlas(BurinAndroidSession *s, const BurinImageAtlasHandle *images) {
+    if (burin_android_session_set_image_atlas(s, images) != 0) return -1;
+    return (int64_t)s->image_atlas_binding;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static void burin_android_view_release_image_atlas(
+    BurinAndroidSession         *s,
+    const BurinImageAtlasHandle *expected,
+    uint32_t                     binding
+) {
+    if (!s || !s->initialized || !expected || binding == 0U) return;
+    if (s->image_atlas == expected && s->image_atlas_binding == binding) {
+        (void)burin_android_session_set_image_atlas(s, NULL);
+    }
+}
+
+#define BURIN_ANDROID_IMAGE_ATLAS_BYTES ((size_t)BURIN_IMAGE_ATLAS_W * (size_t)BURIN_IMAGE_ATLAS_H * 4U)
+
+/* Snapshots the bound image atlas into dst when (binding, generation) differs from the caller's last
+ * copy, writing out_meta = {width, height, generation, binding} together with the bytes. width == 0
+ * means unbound: sample an empty texture. Returns 1 if changed, 0 if unchanged, -1 on invalid input
+ * or an unreadable bound atlas (never reported as unbound), or -2 if dst cannot hold
+ * BURIN_ANDROID_IMAGE_ATLAS_BYTES. Nothing is written on failure. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
+static int burin_android_copy_image_atlas_if_changed(
+    const BurinAndroidSession *s,
+    uint32_t                   last_binding,
+    uint32_t                   last_generation,
+    uint8_t                   *dst,
+    size_t                     dst_cap,
+    uint32_t                   out_meta[4]
+) {
+    if (!s || !s->initialized || !out_meta) return -1;
+    if (!s->image_atlas) {
+        if (last_binding == s->image_atlas_binding && last_generation == 0U) return 0;
+        out_meta[0] = 0U;
+        out_meta[1] = 0U;
+        out_meta[2] = 0U;
+        out_meta[3] = s->image_atlas_binding;
+        return 1;
+    }
+    uint32_t w = 0U, h = 0U, gen = 0U;
+    const uint8_t *px = burin_image_atlas_pixels_rgba(s->image_atlas, &w, &h, &gen);
+    if (!px || w == 0U || h == 0U || w > BURIN_IMAGE_ATLAS_W || h > BURIN_IMAGE_ATLAS_H) return -1;
+    if (last_binding == s->image_atlas_binding && last_generation == gen) return 0;
+    if (!dst || dst_cap < BURIN_ANDROID_IMAGE_ATLAS_BYTES) return -2;
+    memcpy(dst, px, (size_t)w * (size_t)h * 4U);
+    out_meta[0] = w;
+    out_meta[1] = h;
+    out_meta[2] = gen;
+    out_meta[3] = s->image_atlas_binding;
+    return 1;
 }
 
 BurinMobileHandle *burin_android_session_mobile(BurinAndroidSession *s) {
@@ -1813,6 +1902,10 @@ BurinAtlasHandle *burin_android_host_atlas(void) {
     return burin_android_session_atlas(&g_and_default_session);
 }
 
+int burin_android_host_set_image_atlas(const BurinImageAtlasHandle *images) {
+    return burin_android_session_set_image_atlas(&g_and_default_session, images);
+}
+
 int burin_android_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len) {
     return burin_android_session_load_ttf(&g_and_default_session, weight, ttf_bytes, ttf_len);
 }
@@ -2277,6 +2370,83 @@ JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyAtlasR8IfChan
         (*env)->SetIntArrayRegion(env, out_meta, 0, 3, meta);
     }
     return 1;
+}
+
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeSetImageAtlas(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jlong image_atlas
+) {
+    (void)env;
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!s) return -1;
+    return (jint)burin_android_session_set_image_atlas(
+        s, (const BurinImageAtlasHandle *)(intptr_t)image_atlas);
+}
+
+/* Returns the serial of this bind (1..UINT32_MAX), which the view passes back on release, or -1. */
+JNIEXPORT jlong JNICALL Java_dev_burin_host_BurinHostView_nativeBindImageAtlas(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jlong image_atlas
+) {
+    (void)env;
+    (void)thiz;
+    return (jlong)burin_android_view_bind_image_atlas(
+        burin_android_from_jlong(handle), (const BurinImageAtlasHandle *)(intptr_t)image_atlas);
+}
+
+/* Unbinds only the bind that returned `binding`: the embedder or another view may have rebound since. */
+JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeReleaseImageAtlas(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jlong expected,
+    jlong binding
+) {
+    (void)env;
+    (void)thiz;
+    if (binding <= 0 || binding > (jlong)UINT32_MAX) return;
+    burin_android_view_release_image_atlas(
+        burin_android_from_jlong(handle), (const BurinImageAtlasHandle *)(intptr_t)expected, (uint32_t)binding);
+}
+
+/* Returns 1 with out_meta = {width, height, generation, binding} (width 0 = unbound), 0 if unchanged,
+ * -1 on invalid input, or -BURIN_ANDROID_IMAGE_ATLAS_BYTES when out_direct_buf is NULL or too small. */
+JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyImageAtlasIfChanged(
+    JNIEnv *env,
+    jobject thiz,
+    jlong handle,
+    jint last_binding,
+    jint last_gen,
+    jobject out_direct_buf,
+    jintArray out_meta
+) {
+    (void)thiz;
+    BurinAndroidSession *s = burin_android_from_jlong(handle);
+    if (!env || !s || !out_meta || (*env)->GetArrayLength(env, out_meta) < 4) return -1;
+    uint8_t *dst = NULL;
+    size_t cap = 0U;
+    if (out_direct_buf) {
+        jlong c = (*env)->GetDirectBufferCapacity(env, out_direct_buf);
+        void *p = (*env)->GetDirectBufferAddress(env, out_direct_buf);
+        if (p && c > 0) {
+            dst = (uint8_t *)p;
+            cap = (size_t)c;
+        }
+    }
+    uint32_t meta[4] = { 0U, 0U, 0U, 0U };
+    int rc = burin_android_copy_image_atlas_if_changed(
+        s, (uint32_t)last_binding, (uint32_t)last_gen, dst, cap, meta);
+    if (rc == -2) return -(jint)BURIN_ANDROID_IMAGE_ATLAS_BYTES;
+    if (rc == 1) {
+        jint jmeta[4] = { (jint)meta[0], (jint)meta[1], (jint)meta[2], (jint)meta[3] };
+        (*env)->SetIntArrayRegion(env, out_meta, 0, 4, jmeta);
+    }
+    return (jint)rc;
 }
 
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeLoadSystemFonts(

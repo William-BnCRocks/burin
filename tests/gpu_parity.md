@@ -35,6 +35,17 @@ channel differs by more than two. Over 0.5% mismatches fails. Flipping all
 160 alpha bytes in the first row of the CPU oracle must trigger that exact pixel rejection.
 A failed build, stale fixture or driver error cannot satisfy this control.
 
+`--fixture multiply` exports a separate 11-instance scene (`--export-multiply`)
+over opaque, semitransparent and transparent destinations. It draws each
+multiply image in the same two ordered passes as the macOS, iOS, Android and
+web hosts. The premultiplied readback is compared with `reference.rgba`, a
+continuous premultiplied reference independent of the two-pass blend. Each
+pixel may differ by 1 per channel for each blend operation that touched it.
+Untouched pixels must match exactly. The `multiply-gpu` line reports the
+maximum delta for pixels with 0, 1 and 2 or more multiply operations. The
+`multiply-cpu` and `multiply-two-pass-model` lines report the CPU models
+against the same budget. The normal fixture is unchanged.
+
 Without a Metal device the command fails by default. Hosted CI passes
 `--allow-missing-metal` to publish a warning and a `no_device` report
 without pixel results. Software and virtual runs are identified separately.

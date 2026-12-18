@@ -744,9 +744,28 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
             border_width: f32,
             node_id: u32,
         ) !void {
+            return self.imageQuadBlended(x, y, w, h, entry, fit, .normal, corner_radius, tint, border_color, border_width, node_id);
+        }
+
+        /// Emits a `Kind.image` textured quad with explicit compositing `blend` (`.normal` or `.multiply`).
+        pub fn imageQuadBlended(
+            self: *Self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            entry: *const image_atlas_mod.ImageEntry,
+            fit: image_atlas_mod.ImageFit,
+            blend: image_atlas_mod.ImageBlend,
+            corner_radius: f32,
+            tint: theme.Color,
+            border_color: theme.Color,
+            border_width: f32,
+            node_id: u32,
+        ) !void {
             const fitted = image_atlas_mod.computeFittedImageQuad(.{ x, y, w, h }, entry, fit);
             if (fitted.rect[2] <= 0.0 or fitted.rect[3] <= 0.0) return;
-            try self.push(fitted.toInstance(corner_radius, tint, border_color, border_width, self.currentClip(), node_id, self.len));
+            try self.push(fitted.toInstanceWithBlend(blend, corner_radius, tint, border_color, border_width, self.currentClip(), node_id, self.len));
         }
 
         /// Emits an outer keyboard-navigation focus ring around `(x, y, w, h)`.
@@ -1675,4 +1694,28 @@ test "remaining columns accept scrolled origins and preserve fractional grid fit
     ui.endStack();
     ui.endStack();
     ui.endStack();
+}
+
+test "imageQuadBlended encodes normal and multiply flags while preserving order and clip" {
+    var buf: [8]instance.Instance = undefined;
+    var b = HeadlessDrawBuilder.init(&buf, &theme.DARK);
+    const entry: image_atlas_mod.ImageEntry = .{ .occupied = true, .x = 4, .y = 6, .w = 20, .h = 10 };
+
+    b.pushClip(.{ 2, 3, 120, 80 });
+    try b.imageQuad(10, 10, 40, 20, &entry, .contain, 4.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, 1);
+    try b.imageQuadBlended(12, 12, 40, 20, &entry, .cover, .multiply, 5.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, 2);
+    try b.imageQuadBlended(14, 14, 40, 20, &entry, .stretch, .normal, 6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, 3);
+    b.popClip();
+
+    const out = b.slice();
+    try std.testing.expectEqual(@as(usize, 3), out.len);
+    try std.testing.expect(!out[0].multiplyBlendEnabled());
+    try std.testing.expect(out[1].multiplyBlendEnabled());
+    try std.testing.expect(!out[2].multiplyBlendEnabled());
+    for (out, 0..) |inst, i| {
+        try std.testing.expectEqual(@backingInt(instance.Kind.image), inst.kind);
+        try std.testing.expect(inst.clipEnabled());
+        try std.testing.expectEqual([4]f32{ 2, 3, 120, 80 }, inst.clip_rect);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), inst.z_order);
+    }
 }

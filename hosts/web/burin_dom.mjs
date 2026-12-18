@@ -182,8 +182,8 @@ export function decodePatchBuffer(bytes, limits = null) {
   return out;
 }
 
-export const WEBGL2_UBER_VERTEX_GLSL = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec4 i_rect;\nlayout(location = 1) in vec4 i_radii;\nlayout(location = 2) in vec4 i_fill_rgba;\nlayout(location = 3) in vec4 i_border_rgba;\nlayout(location = 4) in vec4 i_shadow_rgba;\nlayout(location = 5) in vec4 i_clip_rect;\nlayout(location = 6) in vec4 i_params;\nlayout(location = 7) in uvec4 i_meta;\nuniform vec2 u_viewport;\nout vec2 v_logical_pos;\nflat out vec4 v_rect;\nflat out vec4 v_radii;\nflat out vec4 v_fill_rgba;\nflat out vec4 v_border_rgba;\nflat out vec4 v_shadow_rgba;\nflat out vec4 v_clip_rect;\nflat out vec4 v_params;\nflat out uint v_kind;\nflat out uint v_flags;\nvoid main() {\n    vec2 corners[6] = vec2[6](\n        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),\n        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)\n    );\n    vec2 uv = corners[gl_VertexID % 6];\n    bool grad = (i_meta.y & 2u) != 0u;\n    bool spec = (i_meta.y & 4u) != 0u;\n    float shadow_ox = grad ? 0.0 : i_params.z;\n    float shadow_oy = spec ? 0.0 : i_params.w;\n    float pad = (i_meta.x == 0u) ? (i_params.y * 2.5 + max(abs(shadow_ox), abs(shadow_oy)) + 2.0) : 2.0;\n    vec2 box_min = (i_meta.x == 4u) ? (min(i_rect.xy, i_rect.zw) - vec2(max(0.5, i_params.x * 0.5) + i_params.y + 2.0))\n                 : (i_meta.x == 5u) ? (i_rect.xy - vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + 2.0))\n                 : (i_meta.x == 8u) ? (min(min(i_rect.xy, i_rect.zw), i_radii.xy) - vec2(max(0.5, i_params.x * 0.5) + 2.0))\n                 : (i_rect.xy - vec2(pad));\n    vec2 box_max = (i_meta.x == 4u) ? (max(i_rect.xy, i_rect.zw) + vec2(max(0.5, i_params.x * 0.5) + i_params.y + 2.0))\n                 : (i_meta.x == 5u) ? (i_rect.xy + vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + 2.0))\n                 : (i_meta.x == 8u) ? (max(max(i_rect.xy, i_rect.zw), i_radii.xy) + vec2(max(0.5, i_params.x * 0.5) + 2.0))\n                 : (i_rect.xy + i_rect.zw + vec2(pad));\n    if (i_meta.x == 8u && (i_meta.y & 1u) != 0u) {\n        if (i_clip_rect.z <= 0.0 || i_clip_rect.w <= 0.0) {\n            box_max = box_min;\n        } else {\n            vec2 c0 = i_clip_rect.xy;\n            vec2 c1 = c0 + i_clip_rect.zw;\n            box_min = max(box_min, c0);\n            box_max = max(box_min, min(box_max, c1));\n        }\n    }\n    vec2 p = mix(box_min, box_max, uv);\n    vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);\n    gl_Position = vec4(ndc, 0.0, 1.0);\n    v_logical_pos = p;\n    v_rect = i_rect;\n    v_radii = i_radii;\n    v_fill_rgba = i_fill_rgba;\n    v_border_rgba = i_border_rgba;\n    v_shadow_rgba = i_shadow_rgba;\n    v_clip_rect = i_clip_rect;\n    v_params = i_params;\n    v_kind = i_meta.x;\n    v_flags = i_meta.y;\n}\n";
-export const WEBGL2_UBER_FRAGMENT_GLSL = "#version 300 es\nprecision highp float;\nin vec2 v_logical_pos;\nflat in vec4 v_rect;\nflat in vec4 v_radii;\nflat in vec4 v_fill_rgba;\nflat in vec4 v_border_rgba;\nflat in vec4 v_shadow_rgba;\nflat in vec4 v_clip_rect;\nflat in vec4 v_params;\nflat in uint v_kind;\nflat in uint v_flags;\nuniform sampler2D u_glyph_atlas;\nuniform sampler2D u_image_atlas;\nuniform vec2 u_glyph_atlas_size;\nuniform vec2 u_image_atlas_size;\nout vec4 fragColor;\nconst uint KIND_GLYPH = 1u;\nconst uint KIND_BACKDROP = 2u;\nconst uint KIND_GLOW = 3u;\nconst uint KIND_SEGMENT = 4u;\nconst uint KIND_ARC = 5u;\nconst uint KIND_IMAGE = 6u;\nconst uint KIND_SHARD = 8u;\nconst uint FLAG_CLIP_ENABLED = 1u;\nconst uint FLAG_GRADIENT = 2u;\nconst uint FLAG_SPECULAR_RIM = 4u;\nfloat sdRoundedBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + r;\n    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n}\nfloat sdRoundedBox4(vec2 p, vec2 b, vec4 radii) {\n    vec2 rx = (p.x > 0.0) ? radii.yz : radii.xw;\n    float r = (p.y > 0.0) ? rx.y : rx.x;\n    return sdRoundedBox(p, b, r);\n}\nfloat sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {\n    vec2 e0 = p1 - p0;\n    vec2 e1 = p2 - p1;\n    vec2 e2 = p0 - p2;\n    vec2 v0 = p - p0;\n    vec2 v1 = p - p1;\n    vec2 v2 = p - p2;\n    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);\n    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);\n    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);\n    float s = ((e0.x * e2.y - e0.y * e2.x) >= 0.0) ? 1.0 : -1.0;\n    vec2 d0 = vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));\n    vec2 d1 = vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));\n    vec2 d2 = vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));\n    vec2 d = min(min(d0, d1), d2);\n    return -sqrt(d.x) * ((d.y >= 0.0) ? 1.0 : -1.0);\n}\nfloat sdSegment(vec2 p, vec2 a, vec2 b) {\n    vec2 pa = p - a, ba = b - a;\n    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);\n    return length(pa - ba * h);\n}\nvec4 porterDuffOver(vec4 dst, vec4 src, float cov) {\n    float sa = clamp(src.a * cov, 0.0, 1.0);\n    if (sa <= 0.0001) return dst;\n    float inv_sa = 1.0 - sa;\n    float out_a = sa + dst.a * inv_sa;\n    if (out_a <= 0.0001) return vec4(0.0);\n    vec3 out_rgb = (src.rgb * sa + dst.rgb * dst.a * inv_sa) / out_a;\n    return vec4(out_rgb, out_a);\n}\nvoid main() {\n    if ((v_flags & FLAG_CLIP_ENABLED) != 0u) {\n        if (v_clip_rect.z <= 0.0 || v_clip_rect.w <= 0.0 ||\n            v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||\n            v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {\n            discard;\n        }\n    }\n    if (v_kind == KIND_GLYPH) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 t = (v_logical_pos - v_rect.xy) / v_rect.zw;\n        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;\n        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_glyph_atlas_size, vec2(1.0));\n        float cov = texture(u_glyph_atlas, uv).r;\n        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);\n    } else if (v_kind == KIND_BACKDROP) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float max_r = min(half_ext.x, half_ext.y);\n        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(max_r));\n        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float cov = clamp(0.5 - sd, 0.0, 1.0);\n        if (cov <= 0.001) discard;\n        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);\n        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);\n        vec4 out_col = vec4(0.0);\n        if (col.a > 0.001) out_col = porterDuffOver(out_col, col, cov);\n        if (v_params.x > 0.001 && v_border_rgba.a > 0.001) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, cov - inner);\n            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_GLOW) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float d = length((v_logical_pos - center) / max(half_ext, vec2(1e-4)));\n        float t = clamp(1.0 - d, 0.0, 1.0);\n        float falloff = t * t * (3.0 - 2.0 * t);\n        if (falloff <= 0.001) discard;\n        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);\n    } else if (v_kind == KIND_SHARD) {\n        vec2 p0 = v_rect.xy;\n        vec2 p1 = v_rect.zw;\n        vec2 p2 = v_radii.xy;\n        vec2 e0 = p1 - p0;\n        vec2 e2 = p0 - p2;\n        if (abs(e0.x * e2.y - e0.y * e2.x) <= 1e-4) discard;\n        float d = sdTriangle(v_logical_pos, p0, p1, p2);\n        vec4 out_col = vec4(0.0);\n        float cov = clamp(0.5 - d, 0.0, 1.0);\n        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);\n        if (v_params.x > 0.05 && v_border_rgba.a > 0.001) {\n            float bcov = clamp(0.5 - (abs(d) - v_params.x * 0.5), 0.0, 1.0);\n            if (bcov > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, bcov);\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_SEGMENT) {\n        float r = max(0.5, v_params.x * 0.5);\n        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);\n        vec4 out_col = vec4(0.0);\n        if (v_params.y > 0.1 && v_shadow_rgba.a > 0.001 && d < r + v_params.y) {\n            float gt = clamp(1.0 - (d - r) / v_params.y, 0.0, 1.0);\n            out_col = porterDuffOver(out_col, v_shadow_rgba, gt * gt);\n        }\n        float cov = clamp(0.5 + (r - d), 0.0, 1.0);\n        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_ARC) {\n        float sweep = clamp(v_radii.y, 0.0, 6.2831853);\n        if (v_rect.z <= 0.5 || sweep <= 0.001) discard;\n        vec2 d = v_logical_pos - v_rect.xy;\n        float radius = v_rect.z;\n        float half_t = max(0.5, v_rect.w * 0.5);\n        float rel = mod(atan(d.y, d.x) - v_radii.x, 6.2831853);\n        float arc_d = abs(length(d) - radius);\n        if (rel > sweep) {\n            vec2 c0 = vec2(cos(v_radii.x), sin(v_radii.x)) * radius;\n            float end_a = v_radii.x + sweep;\n            vec2 c1 = vec2(cos(end_a), sin(end_a)) * radius;\n            arc_d = min(length(d - c0), length(d - c1));\n        }\n        vec4 out_col = vec4(0.0);\n        float glow = v_radii.z;\n        if (glow > 0.1 && v_shadow_rgba.a > 0.001 && arc_d < half_t + glow) {\n            float gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);\n            out_col = porterDuffOver(out_col, v_shadow_rgba, gt * gt);\n        }\n        float cov = clamp(0.5 + (half_t - arc_d), 0.0, 1.0);\n        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_IMAGE) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        // Test unscaled UV order and compare half-spans to half of f32 max to avoid overflow.\n        vec2 half_uv_span = v_radii.zw * 0.5f - v_radii.xy * 0.5f;\n        if (!(v_radii.z > v_radii.x && v_radii.w > v_radii.y &&\n              half_uv_span.x <= 1.7014117e38f && half_uv_span.y <= 1.7014117e38f)) { discard; }\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));\n        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);\n        float cov = clamp(0.5 - sd, 0.0, 1.0);\n        if (cov <= 0.001) discard;\n        vec2 t = clamp((v_logical_pos - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n        vec4 taps = (v_flags & 64u) != 0u ? v_shadow_rgba : vec4(0.0);\n        vec2 tap = min(max(t, taps.xy), vec2(1.0) - taps.zw);\n        vec2 uv = mix(v_radii.xy, v_radii.zw, tap) / max(u_image_atlas_size, vec2(1.0));\n        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;\n        vec4 out_col = porterDuffOver(vec4(0.0), tex, cov);\n        if (v_params.x > 0.001 && v_border_rgba.a > 0.001) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, cov - inner);\n            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float max_r = min(half_ext.x, half_ext.y);\n        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(max_r));\n        bool is_grad = (v_flags & FLAG_GRADIENT) != 0u;\n        bool spec = (v_flags & FLAG_SPECULAR_RIM) != 0u;\n        float shadow_ox = is_grad ? 0.0 : v_params.z;\n        float shadow_oy = spec ? 0.0 : v_params.w;\n        vec4 out_col = vec4(0.0);\n        if (v_shadow_rgba.a > 0.001 && v_params.y > 0.001) {\n            float sd_shadow = sdRoundedBox4(v_logical_pos - (center + vec2(shadow_ox, shadow_oy)), half_ext, r4);\n            float sigma = max(0.5, v_params.y * 0.5);\n            float s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);\n            if (s_cov > 0.001) out_col = porterDuffOver(out_col, v_shadow_rgba, s_cov);\n        }\n        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float fill_cov = clamp(0.5 - sd, 0.0, 1.0);\n        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);\n        if (fill_cov > 0.001) {\n            vec4 col = v_fill_rgba;\n            if (is_grad) {\n                float nx = (v_logical_pos.x - v_rect.x) / max(1.0, v_rect.z);\n                float ang = v_params.z;\n                float gt = clamp((nx - 0.5) * cos(ang) + (ny - 0.5) * sin(ang) + 0.5, 0.0, 1.0);\n                col = mix(v_fill_rgba, v_border_rgba, gt);\n            }\n            if (col.a > 0.001) out_col = porterDuffOver(out_col, col, fill_cov);\n        }\n        if (!is_grad && v_params.x > 0.001 && v_border_rgba.a > 0.001 && fill_cov > 0.001) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, fill_cov - inner);\n            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);\n        }\n        if (spec && fill_cov > 0.001) {\n            float inner = clamp(0.5 - (sd + 1.4), 0.0, 1.0);\n            float rim = max(0.0, fill_cov - inner);\n            float top_bias = clamp(1.25 - ny * 1.6, 0.15, 1.0);\n            if (rim > 0.001) out_col = porterDuffOver(out_col, vec4(1.0, 1.0, 1.0, 0.45 * top_bias), rim);\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    }\n}\n";
+export const WEBGL2_UBER_VERTEX_GLSL = "#version 300 es\nprecision highp float;\nlayout(location = 0) in vec4 i_rect;\nlayout(location = 1) in vec4 i_radii;\nlayout(location = 2) in vec4 i_fill_rgba;\nlayout(location = 3) in vec4 i_border_rgba;\nlayout(location = 4) in vec4 i_shadow_rgba;\nlayout(location = 5) in vec4 i_clip_rect;\nlayout(location = 6) in vec4 i_params;\nlayout(location = 7) in uvec4 i_meta;\nuniform vec2 u_viewport;\nout vec2 v_logical_pos;\nflat out vec4 v_rect;\nflat out vec4 v_radii;\nflat out vec4 v_fill_rgba;\nflat out vec4 v_border_rgba;\nflat out vec4 v_shadow_rgba;\nflat out vec4 v_clip_rect;\nflat out vec4 v_params;\nflat out uint v_kind;\nflat out uint v_flags;\nvoid main() {\n    int corner = gl_VertexID % 6;\n    vec2 uv = vec2((corner == 1 || corner == 4 || corner == 5) ? 1.0 : 0.0,\n                   (corner == 2 || corner == 3 || corner == 5) ? 1.0 : 0.0);\n    bool grad = (i_meta.y & 2u) != 0u;\n    bool spec = (i_meta.y & 4u) != 0u;\n    float shadow_ox = grad ? 0.0 : i_params.z;\n    float shadow_oy = spec ? 0.0 : i_params.w;\n    float pad = (i_meta.x == 0u) ? (i_params.y * 2.5 + max(abs(shadow_ox), abs(shadow_oy)) + 2.0) : 2.0;\n    vec2 box_min = (i_meta.x == 4u) ? (min(i_rect.xy, i_rect.zw) - vec2(max(0.5, i_params.x * 0.5) + i_params.y + 2.0))\n                 : (i_meta.x == 5u) ? (i_rect.xy - vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + 2.0))\n                 : (i_meta.x == 8u) ? (min(min(i_rect.xy, i_rect.zw), i_radii.xy) - vec2(max(0.5, i_params.x * 0.5) + 2.0))\n                 : (i_rect.xy - vec2(pad));\n    vec2 box_max = (i_meta.x == 4u) ? (max(i_rect.xy, i_rect.zw) + vec2(max(0.5, i_params.x * 0.5) + i_params.y + 2.0))\n                 : (i_meta.x == 5u) ? (i_rect.xy + vec2(i_rect.z + max(0.5, i_rect.w * 0.5) + i_radii.z + 2.0))\n                 : (i_meta.x == 8u) ? (max(max(i_rect.xy, i_rect.zw), i_radii.xy) + vec2(max(0.5, i_params.x * 0.5) + 2.0))\n                 : (i_rect.xy + i_rect.zw + vec2(pad));\n    if (i_meta.x == 8u && (i_meta.y & 1u) != 0u) {\n        if (i_clip_rect.z <= 0.0 || i_clip_rect.w <= 0.0) {\n            box_max = box_min;\n        } else {\n            vec2 c0 = i_clip_rect.xy;\n            vec2 c1 = c0 + i_clip_rect.zw;\n            box_min = max(box_min, c0);\n            box_max = max(box_min, min(box_max, c1));\n        }\n    }\n    vec2 p = mix(box_min, box_max, uv);\n    vec2 ndc = vec2((p.x / u_viewport.x) * 2.0 - 1.0, 1.0 - (p.y / u_viewport.y) * 2.0);\n    gl_Position = vec4(ndc, 0.0, 1.0);\n    v_logical_pos = p;\n    v_rect = i_rect;\n    v_radii = i_radii;\n    v_fill_rgba = i_fill_rgba;\n    v_border_rgba = i_border_rgba;\n    v_shadow_rgba = i_shadow_rgba;\n    v_clip_rect = i_clip_rect;\n    v_params = i_params;\n    v_kind = i_meta.x;\n    v_flags = i_meta.y;\n}\n";
+export const WEBGL2_UBER_FRAGMENT_GLSL = "#version 300 es\nprecision highp float;\nin vec2 v_logical_pos;\nflat in vec4 v_rect;\nflat in vec4 v_radii;\nflat in vec4 v_fill_rgba;\nflat in vec4 v_border_rgba;\nflat in vec4 v_shadow_rgba;\nflat in vec4 v_clip_rect;\nflat in vec4 v_params;\nflat in uint v_kind;\nflat in uint v_flags;\nuniform sampler2D u_glyph_atlas;\nuniform sampler2D u_image_atlas;\nuniform vec2 u_glyph_atlas_size;\nuniform vec2 u_image_atlas_size;\nout vec4 fragColor;\nconst uint KIND_GLYPH = 1u;\nconst uint KIND_BACKDROP = 2u;\nconst uint KIND_GLOW = 3u;\nconst uint KIND_SEGMENT = 4u;\nconst uint KIND_ARC = 5u;\nconst uint KIND_IMAGE = 6u;\nconst uint KIND_SHARD = 8u;\nconst uint FLAG_CLIP_ENABLED = 1u;\nconst uint FLAG_GRADIENT = 2u;\nconst uint FLAG_SPECULAR_RIM = 4u;\nconst uint FLAG_BLEND_MULTIPLY = 32u;\nfloat sdRoundedBox(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + r;\n    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n}\nfloat sdRoundedBox4(vec2 p, vec2 b, vec4 radii) {\n    vec2 rx = (p.x > 0.0) ? radii.yz : radii.xw;\n    float r = (p.y > 0.0) ? rx.y : rx.x;\n    return sdRoundedBox(p, b, r);\n}\nfloat sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {\n    vec2 e0 = p1 - p0;\n    vec2 e1 = p2 - p1;\n    vec2 e2 = p0 - p2;\n    vec2 v0 = p - p0;\n    vec2 v1 = p - p1;\n    vec2 v2 = p - p2;\n    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);\n    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);\n    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);\n    float s = ((e0.x * e2.y - e0.y * e2.x) >= 0.0) ? 1.0 : -1.0;\n    vec2 d0 = vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));\n    vec2 d1 = vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));\n    vec2 d2 = vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));\n    vec2 d = min(min(d0, d1), d2);\n    return -sqrt(d.x) * ((d.y >= 0.0) ? 1.0 : -1.0);\n}\nfloat sdSegment(vec2 p, vec2 a, vec2 b) {\n    vec2 pa = p - a, ba = b - a;\n    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);\n    return length(pa - ba * h);\n}\nvec4 porterDuffOver(vec4 dst, vec4 src, float cov) {\n    float sa = clamp(src.a * cov, 0.0, 1.0);\n    if (sa <= 0.0001) return dst;\n    float inv_sa = 1.0 - sa;\n    float out_a = sa + dst.a * inv_sa;\n    if (out_a <= 0.0001) return vec4(0.0);\n    vec3 out_rgb = (src.rgb * sa + dst.rgb * dst.a * inv_sa) / out_a;\n    return vec4(out_rgb, out_a);\n}\nvoid main() {\n    if ((v_flags & FLAG_CLIP_ENABLED) != 0u) {\n        if (v_clip_rect.z <= 0.0 || v_clip_rect.w <= 0.0 ||\n            v_logical_pos.x < v_clip_rect.x || v_logical_pos.y < v_clip_rect.y ||\n            v_logical_pos.x > v_clip_rect.x + v_clip_rect.z || v_logical_pos.y > v_clip_rect.y + v_clip_rect.w) {\n            discard;\n        }\n    }\n    if (v_kind == KIND_GLYPH) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 t = (v_logical_pos - v_rect.xy) / v_rect.zw;\n        if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) discard;\n        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_glyph_atlas_size, vec2(1.0));\n        float cov = texture(u_glyph_atlas, uv).r;\n        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * cov);\n    } else if (v_kind == KIND_BACKDROP) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float max_r = min(half_ext.x, half_ext.y);\n        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(max_r));\n        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float cov = clamp(0.5 - sd, 0.0, 1.0);\n        if (cov <= 0.001) discard;\n        float ty = clamp((v_logical_pos.y - v_rect.y) / max(v_rect.w, 1.0), 0.0, 1.0);\n        vec4 col = mix(v_fill_rgba, vec4(v_fill_rgba.rgb * 0.92 + v_shadow_rgba.rgb * 0.08, v_fill_rgba.a), ty);\n        vec4 out_col = vec4(0.0);\n        if (col.a > 0.001) out_col = porterDuffOver(out_col, col, cov);\n        if (v_params.x > 0.001 && v_border_rgba.a > 0.001) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, cov - inner);\n            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_GLOW) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float d = length((v_logical_pos - center) / max(half_ext, vec2(1e-4)));\n        float t = clamp(1.0 - d, 0.0, 1.0);\n        float falloff = t * t * (3.0 - 2.0 * t);\n        if (falloff <= 0.001) discard;\n        fragColor = vec4(v_fill_rgba.rgb, v_fill_rgba.a * falloff);\n    } else if (v_kind == KIND_SHARD) {\n        vec2 p0 = v_rect.xy;\n        vec2 p1 = v_rect.zw;\n        vec2 p2 = v_radii.xy;\n        vec2 e0 = p1 - p0;\n        vec2 e2 = p0 - p2;\n        if (abs(e0.x * e2.y - e0.y * e2.x) <= 1e-4) discard;\n        float d = sdTriangle(v_logical_pos, p0, p1, p2);\n        vec4 out_col = vec4(0.0);\n        float cov = clamp(0.5 - d, 0.0, 1.0);\n        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);\n        if (v_params.x > 0.05 && v_border_rgba.a > 0.001) {\n            float bcov = clamp(0.5 - (abs(d) - v_params.x * 0.5), 0.0, 1.0);\n            if (bcov > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, bcov);\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_SEGMENT) {\n        float r = max(0.5, v_params.x * 0.5);\n        float d = sdSegment(v_logical_pos, v_rect.xy, v_rect.zw);\n        vec4 out_col = vec4(0.0);\n        if (v_params.y > 0.1 && v_shadow_rgba.a > 0.001 && d < r + v_params.y) {\n            float gt = clamp(1.0 - (d - r) / v_params.y, 0.0, 1.0);\n            out_col = porterDuffOver(out_col, v_shadow_rgba, gt * gt);\n        }\n        float cov = clamp(0.5 + (r - d), 0.0, 1.0);\n        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_ARC) {\n        float sweep = clamp(v_radii.y, 0.0, 6.2831853);\n        if (v_rect.z <= 0.5 || sweep <= 0.001) discard;\n        vec2 d = v_logical_pos - v_rect.xy;\n        float radius = v_rect.z;\n        float half_t = max(0.5, v_rect.w * 0.5);\n        float rel = mod(atan(d.y, d.x) - v_radii.x, 6.2831853);\n        float arc_d = abs(length(d) - radius);\n        if (rel > sweep) {\n            vec2 c0 = vec2(cos(v_radii.x), sin(v_radii.x)) * radius;\n            float end_a = v_radii.x + sweep;\n            vec2 c1 = vec2(cos(end_a), sin(end_a)) * radius;\n            arc_d = min(length(d - c0), length(d - c1));\n        }\n        vec4 out_col = vec4(0.0);\n        float glow = v_radii.z;\n        if (glow > 0.1 && v_shadow_rgba.a > 0.001 && arc_d < half_t + glow) {\n            float gt = clamp(1.0 - (arc_d - half_t) / glow, 0.0, 1.0);\n            out_col = porterDuffOver(out_col, v_shadow_rgba, gt * gt);\n        }\n        float cov = clamp(0.5 + (half_t - arc_d), 0.0, 1.0);\n        if (cov > 0.001) out_col = porterDuffOver(out_col, v_fill_rgba, cov);\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    } else if (v_kind == KIND_IMAGE) {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        // Test unscaled UV order and compare half-spans to half of f32 max to avoid overflow.\n        vec2 half_uv_span = v_radii.zw * 0.5 - v_radii.xy * 0.5;\n        if (!(v_radii.z > v_radii.x && v_radii.w > v_radii.y &&\n              half_uv_span.x <= 1.7014117e38 && half_uv_span.y <= 1.7014117e38)) { discard; }\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float r = clamp(v_params.z, 0.0, min(half_ext.x, half_ext.y));\n        float sd = sdRoundedBox(v_logical_pos - center, half_ext, r);\n        float cov = clamp(0.5 - sd, 0.0, 1.0);\n        if (cov <= 0.001) discard;\n        vec2 t = clamp((v_logical_pos - v_rect.xy) / v_rect.zw, 0.0, 1.0);\n        vec4 taps = (v_flags & 64u) != 0u ? v_shadow_rgba : vec4(0.0);\n        vec2 tap = min(max(t, taps.xy), vec2(1.0) - taps.zw);\n        vec2 uv = mix(v_radii.xy, v_radii.zw, tap) / max(u_image_atlas_size, vec2(1.0));\n        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;\n        vec4 out_col = porterDuffOver(vec4(0.0), tex, cov);\n        if (v_params.x > 0.001 && v_border_rgba.a > 0.001) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, cov - inner);\n            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);\n        }\n        if (out_col.a <= 0.001) discard;\n        if ((v_flags & FLAG_BLEND_MULTIPLY) != 0u) out_col = vec4(out_col.rgb * out_col.a, out_col.a);\n        fragColor = out_col;\n    } else {\n        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;\n        vec2 half_ext = v_rect.zw * 0.5;\n        vec2 center = v_rect.xy + half_ext;\n        float max_r = min(half_ext.x, half_ext.y);\n        vec4 r4 = clamp(v_radii, vec4(0.0), vec4(max_r));\n        bool is_grad = (v_flags & FLAG_GRADIENT) != 0u;\n        bool spec = (v_flags & FLAG_SPECULAR_RIM) != 0u;\n        float shadow_ox = is_grad ? 0.0 : v_params.z;\n        float shadow_oy = spec ? 0.0 : v_params.w;\n        vec4 out_col = vec4(0.0);\n        if (v_shadow_rgba.a > 0.001 && v_params.y > 0.001) {\n            float sd_shadow = sdRoundedBox4(v_logical_pos - (center + vec2(shadow_ox, shadow_oy)), half_ext, r4);\n            float sigma = max(0.5, v_params.y * 0.5);\n            float s_cov = 1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow);\n            if (s_cov > 0.001) out_col = porterDuffOver(out_col, v_shadow_rgba, s_cov);\n        }\n        float sd = sdRoundedBox4(v_logical_pos - center, half_ext, r4);\n        float fill_cov = clamp(0.5 - sd, 0.0, 1.0);\n        float ny = (v_logical_pos.y - v_rect.y) / max(1.0, v_rect.w);\n        if (fill_cov > 0.001) {\n            vec4 col = v_fill_rgba;\n            if (is_grad) {\n                float nx = (v_logical_pos.x - v_rect.x) / max(1.0, v_rect.z);\n                float ang = v_params.z;\n                float gt = clamp((nx - 0.5) * cos(ang) + (ny - 0.5) * sin(ang) + 0.5, 0.0, 1.0);\n                col = mix(v_fill_rgba, v_border_rgba, gt);\n            }\n            if (col.a > 0.001) out_col = porterDuffOver(out_col, col, fill_cov);\n        }\n        if (!is_grad && v_params.x > 0.001 && v_border_rgba.a > 0.001 && fill_cov > 0.001) {\n            float inner = clamp(0.5 - (sd + v_params.x), 0.0, 1.0);\n            float ring = max(0.0, fill_cov - inner);\n            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);\n        }\n        if (spec && fill_cov > 0.001) {\n            float inner = clamp(0.5 - (sd + 1.4), 0.0, 1.0);\n            float rim = max(0.0, fill_cov - inner);\n            float top_bias = clamp(1.25 - ny * 1.6, 0.15, 1.0);\n            if (rim > 0.001) out_col = porterDuffOver(out_col, vec4(1.0, 1.0, 1.0, 0.45 * top_bias), rim);\n        }\n        if (out_col.a <= 0.001) discard;\n        fragColor = out_col;\n    }\n}\n";
 const DEFAULT_VERT_GLSL = WEBGL2_UBER_VERTEX_GLSL;
 const DEFAULT_FRAG_GLSL = WEBGL2_UBER_FRAGMENT_GLSL;
 
@@ -211,13 +211,40 @@ export function readWasmWebGL2Shaders(wasmExports) {
   };
 }
 
+const DEFAULT_CLEAR_RGBA = [0.07, 0.08, 0.09, 1.0];
+
+function isMultiplyImageBytes(bytes, idx) {
+  const off = idx * 128;
+  return (
+    bytes[off + 112] === 6 &&
+    bytes[off + 113] === 0 &&
+    bytes[off + 114] === 0 &&
+    bytes[off + 115] === 0 &&
+    (bytes[off + 116] & 32) !== 0
+  );
+}
+
+function isMultiplyImageView(view, idx) {
+  const off = idx * 128;
+  return (
+    view.getUint8(off + 112) === 6 &&
+    view.getUint8(off + 113) === 0 &&
+    view.getUint8(off + 114) === 0 &&
+    view.getUint8(off + 115) === 0 &&
+    (view.getUint8(off + 116) & 32) !== 0
+  );
+}
+
 /**
  * Instanced WebGL2 renderer for `<canvas>` islands.
  * By default (`premultipliedFragmentOutput = false`), `drawInstances` blends straight-alpha fragment
  * output (`fragColor = vec4(rgb, a)`) into the `premultipliedAlpha: true` WebGL2 framebuffer using
  * `gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)`.
  * Pass `{ premultipliedFragmentOutput: true }` when supplying a custom `fragmentGlsl` that already
- * outputs premultiplied RGBA (`fragColor = vec4(rgb * a, a)`).
+ * outputs premultiplied RGBA (`fragColor = vec4(rgb * a, a)`) for every instance.
+ * Multiply images require premultiplied output. The built-in fragment shader does this
+ * selectively. Both draw methods throw before submission for custom straight-alpha
+ * shaders (including positional fragment sources) if any image requests multiply.
  */
 export class BurinWebGL2Island {
   constructor(canvas, vertexGlsl = DEFAULT_VERT_GLSL, fragmentGlsl = DEFAULT_FRAG_GLSL) {
@@ -319,6 +346,7 @@ export class BurinWebGL2Island {
   _initGlResources() {
     const gl = this.gl;
     this.program = this._compileProgram(gl, this.vertexGlsl, this.fragmentGlsl);
+    this._builtinFragment = this.fragmentGlsl === DEFAULT_FRAG_GLSL;
     this.vao = gl.createVertexArray();
     this.instanceBuf = gl.createBuffer();
     this.glyphTex = this._createTexture(gl, gl.TEXTURE0, false);
@@ -557,8 +585,13 @@ export class BurinWebGL2Island {
   // Animation callers offer the current frame on every tick. No view into
   // Wasm memory survives this call, even when both slots are busy.
   tryDrawInstances(logicalW, logicalH, instanceBytes, clearRgba) {
+    if (!this._drawInstances(logicalW, logicalH, instanceBytes, clearRgba, true)) return false;
+    this._trackFrame();
+    return true;
+  }
+
+  _canSubmitFrame() {
     const gl = this.gl;
-    if (!gl || this.suspended || !this._glResourcesAllocated || this.contextLost || gl.isContextLost()) return false;
     const pending = this._frameFences;
     while (pending.length) {
       const status = gl.clientWaitSync(pending[0], 0, 0);
@@ -579,26 +612,64 @@ export class BurinWebGL2Island {
       if (!pending.length) this._trackFrame();
       return false;
     }
-    if (pending.length >= 2) return false;
-    this.drawInstances(logicalW, logicalH, instanceBytes, clearRgba);
-    this._trackFrame();
-    return true;
+    return pending.length < 2;
   }
 
-  drawInstances(logicalW, logicalH, instanceBytes, clearRgba = [0.07, 0.08, 0.09, 1.0]) {
-    if (this.suspended || !this._glResourcesAllocated || this.contextLost) return;
+  _bindInstanceAttribOffset(gl, baseIndex) {
+    const stride = 128;
+    const baseByte = baseIndex * stride;
+    for (let loc = 0; loc < 7; loc++) {
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, baseByte + loc * 16);
+    }
+    gl.vertexAttribIPointer(7, 4, gl.UNSIGNED_INT, stride, baseByte + 112);
+  }
+
+  drawInstances(logicalW, logicalH, instanceBytes, clearRgba) {
+    this._drawInstances(logicalW, logicalH, instanceBytes, clearRgba, false);
+  }
+
+  _drawInstances(logicalW, logicalH, instanceBytes, clearRgba = DEFAULT_CLEAR_RGBA, queued) {
     const gl = this.gl;
-    if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
+    if (!gl || this.suspended || !this._glResourcesAllocated || this.contextLost) return false;
+    if (typeof gl.isContextLost === "function" && gl.isContextLost()) return false;
+    const hasSeparateBlend = typeof gl.blendFuncSeparate === "function";
+    const supportsMultiply = hasSeparateBlend && (this._builtinFragment || this.premultipliedFragmentOutput);
+    // Keep busy frames cheap unless we must validate before retiring fences.
+    if (queued && supportsMultiply && !this._canSubmitFrame()) return false;
     const count = Math.floor(instanceBytes.byteLength / 128);
+    const isByteArray = instanceBytes instanceof Uint8Array || instanceBytes instanceof Uint8ClampedArray;
+    const isDataView = !isByteArray && instanceBytes instanceof DataView;
+    const scanBytes = isByteArray
+      ? instanceBytes
+      : isDataView
+        ? null
+        : ArrayBuffer.isView(instanceBytes)
+          ? new Uint8Array(instanceBytes.buffer, instanceBytes.byteOffset, count * 128)
+          : new Uint8Array(instanceBytes, 0, count * 128);
+    let hasMultiply = false;
+    for (let i = 0; i < count; i++) {
+      if (scanBytes !== null ? isMultiplyImageBytes(scanBytes, i) : isMultiplyImageView(instanceBytes, i)) {
+        hasMultiply = true;
+        break;
+      }
+    }
+    if (!supportsMultiply) {
+      if (hasMultiply) {
+        if (!hasSeparateBlend) throw new Error("Multiply images require blendFuncSeparate");
+        throw new TypeError("Multiply images require the built-in fragment shader or a premultiplied custom shader with premultipliedFragmentOutput: true");
+      }
+      if (queued && !this._canSubmitFrame()) return false;
+    }
+
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     const ca = clearRgba[3] ?? 1.0;
     gl.clearColor((clearRgba[0] ?? 0.0) * ca, (clearRgba[1] ?? 0.0) * ca, (clearRgba[2] ?? 0.0) * ca, ca);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (count === 0) return;
+    if (count === 0) return true;
 
     gl.enable(gl.BLEND);
     const srcRgbFactor = this.premultipliedFragmentOutput ? gl.ONE : gl.SRC_ALPHA;
-    if (typeof gl.blendFuncSeparate === "function") {
+    if (hasSeparateBlend) {
       gl.blendFuncSeparate(srcRgbFactor, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     } else {
       gl.blendFunc(srcRgbFactor, gl.ONE_MINUS_SRC_ALPHA);
@@ -613,8 +684,44 @@ export class BurinWebGL2Island {
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf);
     gl.bufferData(gl.ARRAY_BUFFER, instanceBytes, gl.STREAM_DRAW);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+
+    if (!hasMultiply) {
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+    } else {
+      let i = 0;
+      while (i < count) {
+        const isMul = scanBytes !== null
+          ? isMultiplyImageBytes(scanBytes, i)
+          : isMultiplyImageView(instanceBytes, i);
+        if (isMul) {
+          this._bindInstanceAttribOffset(gl, i);
+          // Pass 1: RGB = Cs*as * (Cb*ab) + (Cb*ab)*(1-as), A = ab.
+          gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+          // Pass 2: RGB = Cs*as*(1-ab) + RGB1, A = as + ab*(1-as).
+          gl.blendFuncSeparate(gl.ONE_MINUS_DST_ALPHA, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1);
+          gl.blendFuncSeparate(srcRgbFactor, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+          i += 1;
+        } else {
+          let j = i + 1;
+          while (
+            j < count &&
+            !(scanBytes !== null
+              ? isMultiplyImageBytes(scanBytes, j)
+              : isMultiplyImageView(instanceBytes, j))
+          ) {
+            j += 1;
+          }
+          this._bindInstanceAttribOffset(gl, i);
+          gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, j - i);
+          i = j;
+        }
+      }
+      this._bindInstanceAttribOffset(gl, 0);
+    }
     gl.bindVertexArray(null);
+    return true;
   }
 
   destroy() {

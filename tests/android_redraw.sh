@@ -46,6 +46,8 @@ fi
     sed -n '/^    private fun resizeToObservedViewport(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    fun attachNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/^    fun destroy(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/^    fun setImageAtlas(/,/^    }$/p' hosts/android/BurinHostView.kt
     sed -n '/^    private fun ensureNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    private fun observeSurface(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -69,6 +71,10 @@ fi
     sed -n '/^    private fun trackGpuWaitExpired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'
+    for fn in rendererRetired rendererUnstalled resumeAfterStall; do
+        sed -n "/^    private fun $fn(/,/^    }\$/p" hosts/android/BurinHostView.kt |
+            sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    done
     echo '}'
     sed -n '/^private object AccessibilityEvent/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_FRAME/,$d'
     sed -n '/^    private fun requiresSyncRedrawCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -97,6 +103,10 @@ fi
         sed 's/private fun/fun/; s/android.util.Log.e("Burin", message)/println(message)/'
     sed -n '/^    private fun rendererRetired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun rendererUnstalled(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun resumeAfterStall(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     echo '}'
     sed -n '/^private class LegacyProbe/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_LEGACY/,$d'
     sed -n '/^    private fun requiresSyncRedrawCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -122,12 +132,17 @@ fi
     sed -n '/^    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'
     sed -n '/^    private fun rendererRetired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun rendererUnstalled(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun resumeAfterStall(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     echo '}'
     sed -n '/^private class BurinGpuPresenter(/,/^}$/p' hosts/android/BurinHostView.kt |
         sed 's/android.util.Log.w("Burin", "EGL presentation failed", e)/println(e.message)/'
     sed -n '/^internal enum class BurinCpuPresentResult {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^internal class BurinRedrawCompletions {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^internal fun burinClampFrame(/,/^}$/p' hosts/android/BurinHostView.kt
+    sed -n '/^internal class BurinBufferCycle {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^fun main()/,$p' tests/android_redraw.kt
 } > "$tmp/Redraw.kt"
 "$compiler" "$tmp/Redraw.kt" -d "$tmp/tests.jar"

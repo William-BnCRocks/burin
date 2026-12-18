@@ -737,6 +737,71 @@ async function checkWasmAndDomHostParity() {
   assert.deepEqual(blendCalls[1], [100, 102, 100, 102], "premultipliedFragmentOutput: true must select premultiplied blendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)");
   premultIsland.destroy();
 
+  // Verify two-pass multiply batching preserves normal -> multiply -> multiply -> normal order and restores normal state.
+  assert.ok(dom.WEBGL2_UBER_FRAGMENT_GLSL.includes("const uint FLAG_BLEND_MULTIPLY = 32u;"), "WEBGL2_UBER_FRAGMENT_GLSL must define FLAG_BLEND_MULTIPLY");
+  const mulOps = [];
+  let curBaseOffset = 0;
+  const mulGl = Object.assign({}, fakeGl, {
+    ZERO: 103,
+    DST_COLOR: 104,
+    ONE_MINUS_DST_ALPHA: 105,
+    vertexAttribPointer: (loc, _size, _type, _norm, _stride, offset) => {
+      if (loc === 0) curBaseOffset = offset;
+    },
+    vertexAttribIPointer: () => {},
+    blendFuncSeparate: (...args) => { mulOps.push({ op: "blend", args }); },
+    drawArraysInstanced: (_mode, _first, _count, instCount) => {
+      mulOps.push({ op: "draw", base: curBaseOffset, instCount });
+    },
+  });
+  const mulIsland = new dom.BurinWebGL2Island({ width: 120, height: 80, getContext: () => mulGl }, { wasmExports: ex });
+  // Normal frame on Uint8Array must keep single-draw fast path without allocating DataView.
+  const normalInsts = new Uint8Array(3 * 128);
+  const OrigDataView = globalThis.DataView;
+  let dataViewAllocs = 0;
+  globalThis.DataView = function CountingDataView(...args) {
+    dataViewAllocs += 1;
+    return new OrigDataView(...args);
+  };
+  try {
+    mulIsland.drawInstances(120, 80, normalInsts, [0.2, 0.4, 0.8, 1.0]);
+  } finally {
+    globalThis.DataView = OrigDataView;
+  }
+  assert.equal(dataViewAllocs, 0, "Normal Uint8Array frame must not allocate DataView for multiply detection");
+  assert.deepEqual(mulOps, [
+    { op: "blend", args: [101, 102, 100, 102] },
+    { op: "draw", base: 0, instCount: 3 },
+  ], "Normal frame must remain a single instanced draw call");
+  mulOps.length = 0;
+
+  const mixedInsts = new Uint8Array(4 * 128);
+  const mixedDv = new DataView(mixedInsts.buffer);
+  mixedDv.setUint32(0 * 128 + 112, 0, true); // normal rect
+  mixedDv.setUint32(1 * 128 + 112, 6, true); // multiply image #1
+  mixedDv.setUint32(1 * 128 + 116, 32, true);
+  mixedDv.setUint32(2 * 128 + 112, 6, true); // overlapping multiply image #2
+  mixedDv.setUint32(2 * 128 + 116, 32, true);
+  mixedDv.setUint32(3 * 128 + 112, 6, true); // trailing normal image
+  mulIsland.drawInstances(120, 80, mixedInsts, [0.2, 0.4, 0.8, 1.0]);
+  assert.deepEqual(mulOps, [
+    { op: "blend", args: [101, 102, 100, 102] },
+    { op: "draw", base: 0, instCount: 1 },
+    { op: "blend", args: [104, 102, 103, 100] },
+    { op: "draw", base: 128, instCount: 1 },
+    { op: "blend", args: [105, 100, 100, 102] },
+    { op: "draw", base: 128, instCount: 1 },
+    { op: "blend", args: [101, 102, 100, 102] },
+    { op: "blend", args: [104, 102, 103, 100] },
+    { op: "draw", base: 256, instCount: 1 },
+    { op: "blend", args: [105, 100, 100, 102] },
+    { op: "draw", base: 256, instCount: 1 },
+    { op: "blend", args: [101, 102, 100, 102] },
+    { op: "draw", base: 384, instCount: 1 },
+  ], "BurinWebGL2Island must run 2-pass multiply per multiply image and restore normal blend immediately");
+  assert.equal(curBaseOffset, 0, "BurinWebGL2Island must restore VAO base attrib offset to 0 after multiply frame");
+  mulIsland.destroy();
+
   unmountedIslands = [];
   assert.ok(host.islands.has(16), "Island 16 must remain mounted before destroy()");
   host.destroy();

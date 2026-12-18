@@ -109,6 +109,13 @@ const BurinInstance *burin_ios_session_instances(
     uint32_t              *out_count
 );
 BurinAtlasHandle  *burin_ios_session_atlas(BurinIOSSession *session);
+/* Borrows a caller-owned image atlas sampled by BURIN_INSTANCE_KIND_IMAGE instances (NULL unbinds).
+ * Keep it alive until unbound or the session is destroyed or re-initialized (both unbind), and
+ * mutate it only on the session (main) thread between frames. Binding requests a frame; in
+ * render-on-demand mode call burin_ios_session_request_frame after mutating a bound atlas. The host
+ * copies it per frame-ring slot into RGBA8Unorm textures and never destroys it, so the caller may
+ * destroy it once unbound. Returns 0, or -1 on an invalid session. */
+int  burin_ios_session_set_image_atlas(BurinIOSSession *session, const BurinImageAtlasHandle *images);
 BurinMobileHandle *burin_ios_session_mobile(BurinIOSSession *session);
 int  burin_ios_session_load_ttf(
     BurinIOSSession *session,
@@ -205,6 +212,7 @@ const BurinMobileRuntime *burin_ios_host_runtime_state(void);
 int      burin_ios_host_set_gpu_mode(uint8_t enabled);
 const BurinInstance *burin_ios_host_instances(uint32_t *out_count);
 BurinAtlasHandle    *burin_ios_host_atlas(void);
+int      burin_ios_host_set_image_atlas(const BurinImageAtlasHandle *images);
 int      burin_ios_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len);
 int      burin_ios_host_load_system_fonts(void);
 BurinActionSurfaceHandle *burin_ios_host_action_surface(void);

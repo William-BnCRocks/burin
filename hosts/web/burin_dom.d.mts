@@ -101,7 +101,7 @@ export declare const ROLE_NAME: Readonly<{
 
 export declare const WEBGL2_UBER_VERTEX_GLSL: string;
 /**
- * Default WebGL2 GLSL ES 3.00 fragment shader emitting straight RGBA (`vec4(rgb, a)`).
+ * Default WebGL2 fragment shader. Only multiply images emit premultiplied RGBA.
  */
 export declare const WEBGL2_UBER_FRAGMENT_GLSL: string;
 
@@ -118,11 +118,7 @@ export interface BurinDecodedPatch {
 
 export interface BurinWebGL2Shaders {
   vertexGlsl: string;
-  /**
-   * Fragment shader source. Outputs straight RGBA (`fragColor = vec4(rgb, a)`) by default,
-   * or premultiplied RGBA (`fragColor = vec4(rgb * a, a)`) when `premultipliedFragmentOutput: true`
-   * is configured on `BurinWebGL2Island`.
-   */
+  /** Source as supplied by Wasm or the built-in fallback. Blend options do not rewrite it. */
   fragmentGlsl: string;
 }
 
@@ -141,13 +137,17 @@ export interface BurinWebGL2IslandOptions {
    * Custom WebGL2 fragment shader source. By default (`premultipliedFragmentOutput = false`),
    * `BurinWebGL2Island` blends straight-alpha fragment output (`fragColor = vec4(rgb, a)`) using
    * `gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)`.
-   * Set `premultipliedFragmentOutput: true` for custom shaders that already output premultiplied RGBA.
+   * Both draw methods throw TypeError before submitting a frame containing multiply images
+   * with a custom straight-alpha shader. This also applies to positional and Wasm sources.
+   * The exact built-in source supports multiply by premultiplying only those images.
    */
   fragmentGlsl?: string;
   /**
    * When `false` (the default), `drawInstances` blends with `gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA`
    * expecting straight-alpha RGBA fragment output. Set to `true` for custom `fragmentGlsl`
-   * shaders that output premultiplied RGBA (`fragColor = vec4(rgb * a, a)`).
+   * shaders that output premultiplied RGBA (`fragColor = vec4(rgb * a, a)`) for every
+   * instance, including multiply images. This selects ONE for ordinary RGB blending.
+   * Leave false for the built-in shader.
    */
   premultipliedFragmentOutput?: boolean;
 }

@@ -29,6 +29,10 @@ typedef struct BurinLayout {
     uint16_t tracked, fixed, weight, min_size, max_size;
 } BurinLayout;
 const BurinLayout *burin_ui_layouts(void);
+// Optional resolved font family for an element from the most recent successful
+// projection. Returns NULL when unset or when element is not a live element.
+// Valid until the next call to burin_ui_elements or burin_ui_reset.
+const char *burin_ui_font_family(const BurinElement *element);
 // Pass contiguous direct children and their measured sizes in logical units.
 // Available excludes gaps and padding. A negative value means unconstrained.
 // Returns nonzero on success. No implicit shrinking below declared minima.

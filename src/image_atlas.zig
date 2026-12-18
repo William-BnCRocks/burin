@@ -20,6 +20,12 @@ pub const ImageFit = enum(u8) {
     contain = 2,
 };
 
+/// Compositing blend mode for `Kind.image` textured quads.
+pub const ImageBlend = enum(u8) {
+    normal = 0,
+    multiply = 1,
+};
+
 pub const FittedImageQuad = struct {
     rect: [4]f32,
     uv: [4]f32,
@@ -38,11 +44,28 @@ pub const FittedImageQuad = struct {
         node_id: u32,
         z_order: u32,
     ) instance.Instance {
+        return self.toInstanceWithBlend(.normal, corner_radius, tint, border_color, border_width, clip_rect, node_id, z_order);
+    }
+
+    pub fn toInstanceWithBlend(
+        self: FittedImageQuad,
+        blend: ImageBlend,
+        corner_radius: f32,
+        tint: theme.Color,
+        border_color: theme.Color,
+        border_width: f32,
+        clip_rect: ?[4]f32,
+        node_id: u32,
+        z_order: u32,
+    ) instance.Instance {
         var flags: u32 = 0;
         var clip: [4]f32 = .{ 0, 0, 0, 0 };
         if (clip_rect) |cr| {
             flags |= instance.Instance.FLAG_CLIP_ENABLED;
             clip = cr;
+        }
+        if (blend == .multiply) {
+            flags |= instance.Instance.FLAG_BLEND_MULTIPLY;
         }
         if (!std.mem.allEqual(f32, &self.taps, 0)) flags |= instance.Instance.FLAG_IMAGE_TAPS;
         return .{
@@ -136,7 +159,8 @@ fn fitImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) Fitte
         .cover => {
             if (dst_aspect > src_aspect) {
                 // Destination is wider than source: crop top/bottom of source UV.
-                const crop_h = sh * (src_aspect / dst_aspect);
+                // Keep a representable interval even for extreme sprite ratios.
+                const crop_h = @max(sh * (src_aspect / dst_aspect), (v_min + sh) * std.math.floatEps(f32));
                 const y_inset = (sh - crop_h) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -144,7 +168,7 @@ fn fitImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) Fitte
                 };
             } else {
                 // Destination is taller than source: crop left/right of source UV.
-                const crop_w = sw * (dst_aspect / src_aspect);
+                const crop_w = @max(sw * (dst_aspect / src_aspect), (u_min + sw) * std.math.floatEps(f32));
                 const x_inset = (sw - crop_w) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -185,11 +209,19 @@ pub const ImageAtlas = struct {
     shelf_h: u32 = 0,
     generation: u32 = 1,
 
-    var next_img_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+    // Starts past the default field value so a fresh atlas's first mutation is observable.
+    var next_img_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(2);
 
-    fn nextGeneration() u32 {
-        const g = next_img_atlas_gen.fetchAdd(1, .monotonic);
-        return if (g == 0) next_img_atlas_gen.fetchAdd(1, .monotonic) else g;
+    /// Returns a stamp that is nonzero and differs from `current`, including across wrap.
+    fn advanceGeneration(counter: *std.atomic.Value(u32), current: u32) u32 {
+        while (true) {
+            const g = counter.fetchAdd(1, .monotonic);
+            if (g != 0 and g != current) return g;
+        }
+    }
+
+    fn nextGeneration(self: *const ImageAtlas) u32 {
+        return advanceGeneration(&next_img_atlas_gen, self.generation);
     }
 
     pub fn reset(self: *ImageAtlas) void {
@@ -199,7 +231,8 @@ pub const ImageAtlas = struct {
         self.shelf_x = IMG_PADDING;
         self.shelf_y = IMG_PADDING;
         self.shelf_h = 0;
-        self.generation = nextGeneration();
+        // reset also initializes raw allocator storage. Never read the previous generation here.
+        self.generation = advanceGeneration(&next_img_atlas_gen, 1);
     }
 
     const LinearAxis = struct {
@@ -370,7 +403,7 @@ pub const ImageAtlas = struct {
             .h = height,
         };
         self.entry_count += 1;
-        self.generation = nextGeneration();
+        self.generation = self.nextGeneration();
         return &self.entries[idx];
     }
 };
@@ -504,6 +537,53 @@ test "ImageAtlas rejects invalid dimensions, stride, and truncated buffers witho
     try std.testing.expectEqual(@as(u32, 1), atlas.entry_count);
 }
 
+test "ImageAtlas first upload into a default atlas changes generation and pixels" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    atlas.* = .{};
+
+    const before_gen = atlas.generation;
+    try std.testing.expect(before_gen != 0);
+    var px: [2 * 2 * 4]u8 = @splat(0xC3);
+    const entry = try atlas.uploadRgba(2, 2, &px);
+    try std.testing.expect(atlas.generation != 0);
+    try std.testing.expect(atlas.generation != before_gen);
+    const off = (@as(usize, entry.y) * @as(usize, IMG_ATLAS_W) + @as(usize, entry.x)) * 4;
+    try std.testing.expectEqual(@as(u8, 0xC3), atlas.pixels[off]);
+
+    // Duplicate uploads and rejections are no-ops for the generation.
+    const uploaded_gen = atlas.generation;
+    _ = try atlas.uploadRgba(2, 2, &px);
+    try std.testing.expectError(error.InvalidImageDimensions, atlas.uploadRgba(0, 2, &px));
+    try std.testing.expectEqual(uploaded_gen, atlas.generation);
+
+    // Reset clears pixels and still advances.
+    atlas.reset();
+    try std.testing.expect(atlas.generation != 0);
+    try std.testing.expect(atlas.generation != uploaded_gen);
+    try std.testing.expectEqual(@as(u8, 0), atlas.pixels[off]);
+    try std.testing.expectEqual(@as(u32, 0), atlas.entry_count);
+}
+
+test "ImageAtlas generation stamps skip zero and the current value across wrap" {
+    const default_gen = (ImageAtlas{}).generation;
+    // A counter in its initial state never hands out the default stamp first.
+    var fresh = std.atomic.Value(u32).init(2);
+    try std.testing.expectEqual(@as(u32, 3), ImageAtlas.advanceGeneration(&fresh, 2));
+    fresh.raw = 2;
+    const first = ImageAtlas.advanceGeneration(&fresh, default_gen);
+    try std.testing.expect(first != 0 and first != default_gen);
+    // Distinct atlases draw distinct stamps from one counter.
+    try std.testing.expect(ImageAtlas.advanceGeneration(&fresh, default_gen) != first);
+
+    // Wrap skips zero, and skips a stamp equal to the current one.
+    var wrap = std.atomic.Value(u32).init(std.math.maxInt(u32));
+    try std.testing.expectEqual(@as(u32, 1), ImageAtlas.advanceGeneration(&wrap, std.math.maxInt(u32)));
+    wrap.raw = 0;
+    try std.testing.expectEqual(@as(u32, 2), ImageAtlas.advanceGeneration(&wrap, 1));
+}
+
 test "computeFittedImageQuad honors source_aspect override with proportional UV cropping" {
     const base: ImageEntry = .{ .occupied = true, .x = 22, .y = 4, .w = 20, .h = 10 };
 
@@ -564,4 +644,51 @@ test "sprite cells carry texel-center taps without squeezing fitted UVs" {
     const q = computeFittedImageQuad(.{ 0, 0, 20, 20 }, &one, .stretch);
     try std.testing.expectEqual([4]f32{ 9, 3, 10, 4 }, q.uv);
     try std.testing.expectEqual([4]f32{ 0.5, 0.5, 0.5, 0.5 }, q.taps);
+}
+
+test "sprite cover keeps a representable crop for extreme logical aspect ratios" {
+    // A 2048:1 cell covering 2x128 needs a 2^-17 crop, below half an ulp at 300.
+    const wide: ImageEntry = .{ .occupied = true, .x = 300, .y = 0, .w = 1, .h = 1, .source_aspect = 2048.0, .sprite = true };
+    const tall: ImageEntry = .{ .occupied = true, .x = 0, .y = 300, .w = 1, .h = 1, .source_aspect = 1.0 / 2048.0, .sprite = true };
+    const cases = [_]struct { entry: ImageEntry, dst: [4]f32, axis: usize }{
+        .{ .entry = wide, .dst = .{ 0, 0, 2, 128 }, .axis = 0 },
+        .{ .entry = tall, .dst = .{ 0, 0, 128, 2 }, .axis = 1 },
+    };
+    for (cases) |c| {
+        const q = computeFittedImageQuad(c.dst, &c.entry, .cover);
+        try std.testing.expectEqual(c.dst, q.rect);
+        for (0..2) |axis| {
+            const lo = q.uv[axis];
+            const span = q.uv[axis + 2] - lo;
+            const center: f32 = if (axis == c.axis) 300.5 else 0.5;
+            try std.testing.expect(std.math.isFinite(span) and span > 0.0);
+            // The crop stays on the texel center, within one span.
+            try std.testing.expect(@abs((lo + q.uv[axis + 2]) * 0.5 - center) <= span);
+            // Both tap bounds resolve to that single texel center.
+            try std.testing.expectEqual(center, lo + q.taps[axis] * span);
+            try std.testing.expectEqual(center, lo + (1.0 - q.taps[axis + 2]) * span);
+        }
+    }
+}
+
+test "FittedImageQuad.toInstanceWithBlend encodes multiply flag without altering ABI or normal path" {
+    const entry: ImageEntry = .{ .occupied = true, .x = 8, .y = 12, .w = 32, .h = 16 };
+    const quad = computeFittedImageQuad(.{ 10, 20, 64, 32 }, &entry, .cover);
+    const clip: [4]f32 = .{ 0, 0, 100, 100 };
+
+    const normal = quad.toInstance(6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, clip, 42, 7);
+    const explicit_normal = quad.toInstanceWithBlend(.normal, 6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, clip, 42, 7);
+    const multiplied = quad.toInstanceWithBlend(.multiply, 6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0.0, clip, 42, 7);
+
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(instance.Instance));
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&normal), std.mem.asBytes(&explicit_normal));
+    try std.testing.expect(!normal.multiplyBlendEnabled());
+    try std.testing.expect(multiplied.multiplyBlendEnabled());
+    try std.testing.expect(multiplied.clipEnabled());
+    try std.testing.expectEqual(normal.flags | instance.Instance.FLAG_BLEND_MULTIPLY, multiplied.flags);
+    try std.testing.expectEqual(normal.rect, multiplied.rect);
+    try std.testing.expectEqual(normal.radii, multiplied.radii);
+    try std.testing.expectEqual(normal.clip_rect, multiplied.clip_rect);
+    try std.testing.expectEqual(normal.shadow_offset_x, multiplied.shadow_offset_x);
+    multiplied.assertValid();
 }

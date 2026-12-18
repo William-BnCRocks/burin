@@ -194,6 +194,8 @@ static inline BOOL InvalidateRect(HWND hwnd, const RECT *rc, BOOL erase) {
 
 #endif /* BURIN_TRAY_HEADLESS */
 
+#include "../burin_desktop_image_atlas.h"
+
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
 #endif
@@ -348,6 +350,8 @@ typedef struct BurinWin32SurfaceSlot {
     uint32_t                     pending_uia_focus_action_id;
     uint64_t                     surface_epoch;
     BurinWin32ActionSurfaceState action_surface;
+    BurinDesktopImageBinding     image_atlas;
+    BurinDesktopScene         scene;
 } BurinWin32SurfaceSlot;
 
 typedef struct BurinWin32TrayMenuSlot {

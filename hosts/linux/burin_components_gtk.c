@@ -35,8 +35,38 @@ static void burin_gtk_color(GString *css, uint32_t rgba) {
                            (rgba >> 16) & 255, (rgba >> 8) & 255, alpha);
 }
 
+static void burin_gtk_font_family(GString *css, const char *family) {
+    if (!family) return;
+    gboolean has_content = FALSE;
+    for (const unsigned char *p = (const unsigned char *)family; *p; p++) {
+        if (*p > 0x20 && *p != 0x7f) {
+            has_content = TRUE;
+            break;
+        }
+    }
+    if (!has_content) return;
+    g_string_append(css, "font-family: \"");
+    for (const unsigned char *p = (const unsigned char *)family; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) continue;
+        if (*p == '\\' || *p == '"') g_string_append_c(css, '\\');
+        g_string_append_c(css, (char)*p);
+    }
+    g_string_append(css, "\";");
+}
+
 // Scope styles to this widget so two instances never share theme overrides.
-static void burin_gtk_style(GtkWidget *widget, const BurinElement *e) {
+static void burin_gtk_apply_css(GtkWidget *widget, GString *css) {
+    g_string_append(css, "}");
+    GtkCssProvider *provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(provider, css->str, -1, NULL);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(widget),
+                                   GTK_STYLE_PROVIDER(provider),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
+    g_string_free(css, TRUE);
+}
+
+static void burin_gtk_style(GtkWidget *widget, const BurinElement *e, const char *font_family) {
     GString *css = g_string_new("* { background-image: none; color: ");
     burin_gtk_color(css, e->foreground);
     g_string_append(css, "background-color: ");
@@ -49,14 +79,8 @@ static void burin_gtk_style(GtkWidget *widget, const BurinElement *e) {
     // GTK3 CSS accepts numeric weights in steps of 100.
     if (e->weight)
         g_string_append_printf(css, "font-weight: %d;", CLAMP((e->weight + 50) / 100, 1, 9) * 100);
-    g_string_append(css, "}");
-    GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(provider, css->str, -1, NULL);
-    gtk_style_context_add_provider(gtk_widget_get_style_context(widget),
-                                   GTK_STYLE_PROVIDER(provider),
-                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(provider);
-    g_string_free(css, TRUE);
+    burin_gtk_font_family(css, font_family);
+    burin_gtk_apply_css(widget, css);
     if (e->min_height)
         gtk_widget_set_size_request(widget, -1, e->min_height);
 }
@@ -161,9 +185,14 @@ static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
     }
 }
 
-static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
+static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const char *font_family) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
     GtkWidget *label = burin_gtk_label(e->text, e->align);
+    if (font_family) {
+        GString *css = g_string_new("* {");
+        burin_gtk_font_family(css, font_family);
+        burin_gtk_apply_css(label, css);
+    }
     if (burin_ui_password(e->id)) {
         GtkWidget *entry = gtk_entry_new();
         g_signal_connect(entry, "preedit-changed", G_CALLBACK(preedit), NULL);
@@ -174,7 +203,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
         gtk_label_set_mnemonic_widget(GTK_LABEL(label), entry);
         gtk_box_pack_start(GTK_BOX(box), label, FALSE, TRUE, 0);
         gtk_box_pack_start(GTK_BOX(box), entry, TRUE, TRUE, 0);
-        burin_gtk_style(entry, e);
+        burin_gtk_style(entry, e, font_family);
         g_object_set_data(G_OBJECT(entry), "burin-id", GUINT_TO_POINTER(e->id));
         g_signal_connect_object(entry, "changed", G_CALLBACK(burin_gtk_password_changed), root, 0);
         g_signal_connect_object(entry, "destroy", G_CALLBACK(burin_gtk_retire), root, 0);
@@ -191,7 +220,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
     gtk_container_add(GTK_CONTAINER(scroll), editor);
     gtk_box_pack_start(GTK_BOX(box), label, FALSE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(box), scroll, TRUE, TRUE, 0);
-    burin_gtk_style(editor, e);
+    burin_gtk_style(editor, e, font_family);
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), e->min_height);
 
     g_object_set_data(G_OBJECT(editor), "burin-id", GUINT_TO_POINTER(e->id));
@@ -210,18 +239,21 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e) {
 typedef struct {
     BurinElement element;
     BurinLayout layout;
+    char *font_family;
 } BurinKey;
 
 static void burin_gtk_free_key(gpointer data) {
     BurinKey *key = data;
     g_free((gpointer)key->element.text);
     g_free((gpointer)key->element.value);
+    g_free(key->font_family);
     g_free(key);
 }
 
-static void burin_gtk_remember(GtkWidget *widget, const BurinElement *e, BurinLayout layout) {
+static void burin_gtk_remember(GtkWidget *widget, const BurinElement *e, BurinLayout layout, const char *font_family) {
     BurinKey *record = g_new(BurinKey, 1);
     record->layout = layout;
+    record->font_family = g_strdup(font_family);
     BurinElement *key = &record->element;
     *key = *e;
     key->text = g_strdup(e->text);
@@ -229,12 +261,14 @@ static void burin_gtk_remember(GtkWidget *widget, const BurinElement *e, BurinLa
     g_object_set_data_full(G_OBJECT(widget), "burin-key", record, burin_gtk_free_key);
 }
 
-static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e) {
+static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, const char *font_family) {
     if (!widget) return FALSE;
     const BurinKey *record = g_object_get_data(G_OBJECT(widget), "burin-key");
+    if (!record) return FALSE;
     const BurinElement *key = &record->element;
     if (key->role != e->role || key->id != e->id ||
-        g_strcmp0(key->text, e->text) || key->foreground != e->foreground ||
+        g_strcmp0(key->text, e->text) || g_strcmp0(record->font_family, font_family) ||
+        key->foreground != e->foreground ||
         key->background != e->background || key->border != e->border ||
         key->font_size != e->font_size || key->weight != e->weight ||
         key->padding != e->padding || key->gap != e->gap || key->radius != e->radius ||
@@ -511,9 +545,10 @@ static void burin_pane_class_init(BurinPaneClass *klass) {
 static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const BurinElement **cursor,
                                     const BurinElement *end, const BurinLayout **layouts) {
     const BurinElement *e = (*cursor)++;
+    const char *font_family = burin_ui_font_family(e);
     BurinLayout layout = *layouts ? *(*layouts)++ : (BurinLayout){0};
     BurinLayout *previous = old ? burin_gtk_layout(old) : NULL;
-    gboolean reuse = burin_gtk_matches(old, e) &&
+    gboolean reuse = burin_gtk_matches(old, e, font_family) &&
         previous->arranged == layout.arranged && previous->scroll == layout.scroll &&
         previous->scroll_id == layout.scroll_id;
     if (reuse && memcmp(previous, &layout, sizeof layout)) {
@@ -602,7 +637,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
     }
     case BURIN_TEXTAREA:
         if (reuse) return old;
-        widget = burin_gtk_field(root, e);
+        widget = burin_gtk_field(root, e, font_family);
         break;
     case BURIN_LINK:
     case BURIN_SUBMIT:
@@ -623,13 +658,13 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
         return NULL;
     }
     if (reuse) return old;
-    if (e->role != BURIN_TEXTAREA) burin_gtk_style(widget, e);
+    if (e->role != BURIN_TEXTAREA) burin_gtk_style(widget, e, font_family);
     if (layout.scroll) {
         GtkWidget *pane = g_object_new(burin_pane_get_type(), NULL);
         gtk_container_add(GTK_CONTAINER(pane), widget);
         widget = pane;
     }
-    burin_gtk_remember(widget, e, layout);
+    burin_gtk_remember(widget, e, layout, font_family);
     return widget;
 }
 

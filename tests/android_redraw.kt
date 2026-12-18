@@ -9,14 +9,43 @@ private class Surface {
     val release = CountDownLatch(1)
     var skip = false
     var fail = false
+    var imageFail = false
+    val imageUploads = AtomicInteger()
     var delayMs = 0L
 }
+// Mirrors burin_android_session_set_image_atlas: every bind, unbind or reset advances a session's
+// serial, wrapping past UINT32_MAX to 1, never 0.
+private class ImageSessions {
+    private val atlas = HashMap<Long, Long>()
+    private val serial = HashMap<Long, Long>()
+    fun bind(handle: Long, images: Long): Long {
+        val next = (serial[handle] ?: 0L).let { if (it == 0xFFFF_FFFFL) 1L else it + 1L }
+        atlas[handle] = images
+        serial[handle] = next
+        return next
+    }
+    fun bound(handle: Long): Pair<Long, Long> = (atlas[handle] ?: 0L) to (serial[handle] ?: 0L)
+    fun seed(handle: Long, binding: Long) { serial[handle] = binding }
+}
+
+// Same shape as the production snapshot the view hands to the presenter.
+private class BurinImageAtlasUpdate(
+    val pixels: ByteBuffer?,
+    val width: Int,
+    val height: Int,
+    val generation: Int,
+    val binding: Int
+)
 private class BurinGles3Renderer {
     enum class Admission { READY, BUSY, FAILED }
     lateinit var surface: Surface
     fun init(s: Surface, vs: String, fs: String): Boolean { surface = s; return vs != "fail" }
     fun beginFrame(timeoutNs: Long = 0L) = if (surface.skip) Admission.BUSY else Admission.READY
     fun uploadGlyphAtlasR8(w: Int, h: Int, bytes: ByteBuffer) = true
+    fun uploadImageAtlasRgba(w: Int, h: Int, bytes: ByteBuffer?): Boolean {
+        surface.imageUploads.incrementAndGet()
+        return !surface.imageFail
+    }
     fun drawFrame(w: Int, h: Int, lw: Float, lh: Float, bytes: ByteBuffer, count: Int): Boolean {
         surface.draws.incrementAndGet()
         surface.entered.countDown()
@@ -45,17 +74,45 @@ private class LegacyRenderer {
     var presentReads = 0
     var advanceOnRead = 0
     var onAdvance: (() -> Unit)? = null
-    var completedPresents = 0L
+    // Worker interleaving over every view read of state or completedPresents: before the read
+    // numbered countOnAccess returns, the swap is counted and onCount runs; before the read
+    // numbered readyOnAccess returns, the job publishes READY. Production orders count first.
+    var accesses = 0
+    var countOnAccess = 0
+    var readyOnAccess = 0
+    var onCount: (() -> Unit)? = null
+    private fun access() {
+        if (++accesses == countOnAccess) {
+            presents++
+            onCount?.invoke()
+        }
+        if (accesses == readyOnAccess) busy = false
+    }
+    private var presents = 0L
+    var completedPresents: Long
         get() {
+            access()
             if (++presentReads == advanceOnRead) {
-                field++
+                presents++
                 onAdvance?.invoke()
             }
-            return field
+            return presents
         }
+        set(value) { presents = value }
     var readyAt = 0L
     var releaseAt = 0L
     fun release() { retired = true }
+    // Mirrors the production hand-off: the callback runs now if the job already ended.
+    var unstalled: (() -> Unit)? = null
+    fun onUnstalled(callback: () -> Unit) {
+        if (busy) unstalled = callback else callback()
+    }
+    // The blocked job ends on the worker.
+    fun unstall(ok: Boolean = true) {
+        busy = false
+        failed = !ok
+        unstalled?.also { unstalled = null }?.invoke()
+    }
     fun retire(): Boolean {
         retiring = true
         return retired
@@ -69,11 +126,15 @@ private class LegacyRenderer {
         return retired
     }
     var failed = false
-    val state get() = when {
-        failed -> BurinGles3Renderer.Admission.FAILED
-        busy -> BurinGles3Renderer.Admission.BUSY
-        else -> BurinGles3Renderer.Admission.READY
-    }
+    val state: BurinGles3Renderer.Admission
+        get() {
+            access()
+            return when {
+                failed -> BurinGles3Renderer.Admission.FAILED
+                busy -> BurinGles3Renderer.Admission.BUSY
+                else -> BurinGles3Renderer.Admission.READY
+            }
+        }
     val needsAttention get() = when (state) {
         BurinGles3Renderer.Admission.READY -> retry
         BurinGles3Renderer.Admission.FAILED -> true
@@ -186,8 +247,10 @@ private class ResizeProbe {
     var destroyed = 0
     val detachedHandles = ArrayList<Long>()
     val destroyedHandles = ArrayList<Long>()
-    fun nativeSurfaceDetach(handle: Long) { detached++; detachedHandles.add(handle) }
-    fun nativeDestroy(handle: Long) { destroyed++; destroyedHandles.add(handle) }
+    // Ordered image atlas binding, detach and destroy calls.
+    val sessionCalls = ArrayList<String>()
+    fun nativeSurfaceDetach(handle: Long) { detached++; detachedHandles.add(handle); sessionCalls.add("detach $handle") }
+    fun nativeDestroy(handle: Long) { destroyed++; destroyedHandles.add(handle); sessionCalls.add("destroy $handle") }
     var lifecycleTerminated = false
     val holder = LegacyHolder()
     var lifecycleActive = true
@@ -222,6 +285,21 @@ private class ResizeProbe {
     }
     var a11yResets = 0
     fun resetA11yProjectionState(notify: Boolean) { a11yResets++ }
+    var pendingImageAtlas = 0L
+    var installedImageAtlas = 0L
+    var installedImageBinding = 0L
+    var imageAtlasAccepted = true
+    val imageBindings = ArrayList<Pair<Long, Long>>()
+    // Native image bindings per session handle. Views probing one shared session share one instance.
+    var imageSessions = ImageSessions()
+    fun nativeReleaseImageAtlas(handle: Long, expected: Long, binding: Long) {
+        if (imageSessions.bound(handle) == (expected to binding)) nativeBindImageAtlas(handle, 0L)
+    }
+    fun nativeBindImageAtlas(handle: Long, images: Long): Long {
+        imageBindings.add(handle to images)
+        sessionCalls.add("image $handle $images")
+        return if (imageAtlasAccepted) imageSessions.bind(handle, images) else -1L
+    }
 
     var redrawPending = false
     var nativeHandle = 1L
@@ -326,6 +404,8 @@ private class ResizeProbe {
         cpuPosts++
         return BurinCpuPresentResult.POSTED
     }
+    val posted = ArrayList<() -> Unit>()
+    fun post(action: () -> Unit): Boolean = posted.add(action)
     // INSERT_RESIZE
 }
 private object AccessibilityEvent { const val TYPE_WINDOW_CONTENT_CHANGED = 2048 }
@@ -464,6 +544,10 @@ private class FrameProbe {
         posts++
         return BurinCpuPresentResult.POSTED
     }
+    // Stands in for View.post: runs only when a test drains it.
+    val posted = ArrayList<() -> Unit>()
+    fun post(action: () -> Unit): Boolean = posted.add(action)
+    fun drainPosts() { while (posted.isNotEmpty()) posted.removeAt(0)() }
     // INSERT_FRAME
 }
 private class LegacyProbe {
@@ -581,6 +665,8 @@ private class LegacyProbe {
         }
         return swap
     }
+    val posted = ArrayList<() -> Unit>()
+    fun post(action: () -> Unit): Boolean = posted.add(action)
     // INSERT_LEGACY
 }
 fun main() {
@@ -1612,8 +1698,9 @@ fun main() {
     check(nullCanvasDone == 1 && nullCanvas.posts == 1 && !nullCanvas.redrawPending && nullCanvas.running)
 
     // Finding 4a: Watchdog before any submission (init stuck in BUSY) reports a fault without stealing
-    // EGL ownership or acknowledging the redraw. Once init unblocks and the presenter retires,
-    // a fresh presenter is created once and its first successful swap completes every waiter.
+    // EGL ownership or acknowledging the redraw. The presenter is kept: once its init succeeds,
+    // presentation resumes on it, not on a cold fresh presenter, and its first successful swap
+    // completes every waiter.
     val initialBusyGpu = FrameProbe()
     var initialBusyDone = 0
     initialBusyGpu.gpu = true
@@ -1628,18 +1715,48 @@ fun main() {
     val initialBusyOwner = initialBusyGpu.gpuRenderer!!
     check(initialBusyDone == 0 && !initialBusyGpu.running && initialBusyGpu.posts == 0 &&
         initialBusyGpu.presentationError?.contains("watchdog") == true &&
-        initialBusyOwner.retiring && initialBusyGpu.stalledRenderer === initialBusyOwner &&
-        initialBusyGpu.redrawCompletions.hasPending())
+        !initialBusyOwner.retiring && initialBusyGpu.stalledRenderer === initialBusyOwner &&
+        initialBusyGpu.gpuRenderer === initialBusyOwner && initialBusyGpu.redrawCompletions.hasPending())
     initialBusyGpu.surfaceRedrawNeededAsync(initialBusyGpu.holder, Runnable { initialBusyDone++ })
     check(initialBusyDone == 0) // Requests during the fault wait as well.
-    initialBusyOwner.busy = false
-    initialBusyOwner.retired = true
-    initialBusyGpu.rendererRetired(initialBusyOwner)
+    check(initialBusyGpu.posted.isEmpty())
+    initialBusyOwner.unstall()
+    check(initialBusyGpu.presentationError != null && initialBusyGpu.posted.size == 1) // The worker only posts.
+    initialBusyGpu.drainPosts()
     check(initialBusyGpu.running && initialBusyGpu.presentationError == null &&
-        initialBusyGpu.gpuRenderer == null && initialBusyDone == 0 && initialBusyGpu.created == 0)
+        initialBusyGpu.gpuRenderer === initialBusyOwner && !initialBusyOwner.retiring &&
+        initialBusyGpu.stalledRenderer == null && initialBusyDone == 0 && initialBusyGpu.created == 0)
     initialBusyGpu.doFrame(4L)
-    check(initialBusyDone == 2 && initialBusyGpu.created == 1 && initialBusyGpu.gpuSubmits == 1 &&
-        initialBusyGpu.gpuRenderer !== initialBusyOwner && initialBusyGpu.running)
+    check(initialBusyDone == 2 && initialBusyGpu.created == 0 && initialBusyGpu.gpuSubmits == 1 &&
+        initialBusyGpu.gpuRenderer === initialBusyOwner && initialBusyGpu.running)
+    // Init fails once it unblocks: that presenter retires, and its retirement resumes
+    // presentation on a fresh one, whose first successful swap completes the waiter.
+    val failedBusyGpu = FrameProbe()
+    var failedBusyDone = 0
+    failedBusyGpu.gpu = true
+    failedBusyGpu.gpuRenderer = LegacyRenderer().apply { busy = true; retired = false }
+    failedBusyGpu.surfaceRedrawNeededAsync(failedBusyGpu.holder, Runnable { failedBusyDone++ })
+    failedBusyGpu.doFrame(1L)
+    failedBusyGpu.gpuWaitSampleNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
+    failedBusyGpu.doFrame(2L)
+    val failedBusyOwner = failedBusyGpu.gpuRenderer!!
+    check(failedBusyGpu.presentationError?.contains("watchdog") == true && !failedBusyOwner.retiring &&
+        failedBusyGpu.stalledRenderer === failedBusyOwner)
+    failedBusyOwner.unstall(ok = false)
+    failedBusyGpu.drainPosts()
+    check(failedBusyOwner.retiring && !failedBusyGpu.running && failedBusyDone == 0 &&
+        failedBusyGpu.presentationError?.contains("watchdog") == true &&
+        failedBusyGpu.stalledRenderer === failedBusyOwner && failedBusyGpu.gpuRenderer === failedBusyOwner)
+    failedBusyOwner.retired = true
+    failedBusyGpu.rendererRetired(failedBusyOwner)
+    check(failedBusyGpu.running && failedBusyGpu.presentationError == null &&
+        failedBusyGpu.gpuRenderer == null && failedBusyDone == 0 && failedBusyGpu.created == 0)
+    failedBusyGpu.doFrame(3L)
+    check(failedBusyDone == 1 && failedBusyGpu.created == 1 && failedBusyGpu.gpuSubmits == 1 &&
+        failedBusyGpu.gpuRenderer !== failedBusyOwner && failedBusyGpu.running)
+    // A stall notice for a presenter that is no longer the stalled one changes nothing.
+    failedBusyGpu.rendererUnstalled(failedBusyOwner)
+    check(failedBusyGpu.running && failedBusyGpu.presentationError == null && failedBusyGpu.created == 1)
     // Init turns READY just before the expiring tick: the healthy presenter submits, not retires.
     val lateReadyGpu = FrameProbe()
     var lateReadyDone = 0
@@ -1659,7 +1776,7 @@ fun main() {
 
     // Finding 4b: Blocked GPU swap after a prior successful swap times out. The watchdog reports
     // the fault but cannot acknowledge the redraw the swap carries; only the swap's success does,
-    // exactly once, and a repeated stale completion does not re-fire. Retirement then recovers.
+    // exactly once, and a repeated stale completion does not re-fire. The same presenter then recovers.
     val blockedSwapGpu = FrameProbe()
     var blockedSwapDone = 0
     blockedSwapGpu.gpu = true
@@ -1678,15 +1795,15 @@ fun main() {
     blockedSwapGpu.doFrame(3L)
     check(blockedSwapDone == 0 && !blockedSwapGpu.running && blockedSwapGpu.posts == 0 &&
         blockedSwapGpu.presentationError?.contains("watchdog") == true &&
-        blockedOwner.retiring && blockedSwapGpu.stalledRenderer === blockedOwner)
+        !blockedOwner.retiring && blockedSwapGpu.stalledRenderer === blockedOwner)
     blockedSwapGpu.redrawCompletions.presented(blockedTicket) // The late swap succeeded.
     check(blockedSwapDone == 1 && blockedSwapGpu.presentationError != null)
     blockedSwapGpu.redrawCompletions.presented(blockedTicket) // Stale completion must not re-fire.
     check(blockedSwapDone == 1)
-    blockedOwner.busy = false
-    blockedOwner.retired = true
-    blockedSwapGpu.rendererRetired(blockedOwner)
-    check(blockedSwapDone == 1 && blockedSwapGpu.running && blockedSwapGpu.presentationError == null)
+    blockedOwner.unstall()
+    blockedSwapGpu.drainPosts()
+    check(blockedSwapDone == 1 && blockedSwapGpu.running && blockedSwapGpu.presentationError == null &&
+        blockedSwapGpu.gpuRenderer === blockedOwner && !blockedOwner.retiring && blockedSwapGpu.created == 0)
     // The blocked swap completes on the worker after the tick sampled completedPresents but
     // before the expiry decision: the re-read sees progress, resets the budget and keeps the presenter.
     val lateSwapGpu = FrameProbe()
@@ -1713,6 +1830,75 @@ fun main() {
         !lateSwapOwner.retiring && lateSwapGpu.stalledRenderer == null && lateSwapGpu.created == 0 &&
         lateSwapGpu.gpuSubmits == 2 && lateSwapGpu.lastGpuPresentCount == 2L &&
         lateSwapGpu.gpuWaitElapsedNs == 0L && lateSwapGpu.gpuWaitSampleNs == 0L)
+    // Every interleaving of a successful blocked swap with the expiring tick: the worker counts
+    // the swap, then publishes READY, at any of the tick's reads or after it. Whether the tick
+    // sees progress or a stall, the same presenter keeps EGL and presents again, never retired
+    // as an idle presenter without progress.
+    fun expiringSwap(): Pair<FrameProbe, IntArray> {
+        val probe = FrameProbe()
+        val done = IntArray(1)
+        probe.gpu = true
+        probe.gpuRenderer = LegacyRenderer().apply { retired = false }
+        probe.doFrame(1L)
+        probe.gpuSubmitMode = 1
+        probe.surfaceRedrawNeededAsync(probe.holder, Runnable { done[0]++ })
+        probe.doFrame(2L)
+        check(done[0] == 0 && probe.gpuRenderer!!.busy && probe.lastGpuPresentCount == 1L)
+        probe.gpuWaitSampleNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
+        probe.gpuRenderer!!.accesses = 0
+        return probe to done
+    }
+    val (readProbe, _) = expiringSwap()
+    readProbe.doFrame(3L)
+    val tickReads = readProbe.gpuRenderer!!.accesses
+    check(tickReads >= 2 && readProbe.stalledRenderer != null)
+    var interleavings = 0
+    for (countAt in 1..tickReads + 1) {
+        for (readyAt in countAt..tickReads + 1) {
+            val (probe, done) = expiringSwap()
+            val owner = probe.gpuRenderer!!
+            val ticket = probe.submitted!!
+            owner.countOnAccess = countAt
+            owner.readyOnAccess = readyAt
+            owner.onCount = { probe.redrawCompletions.presented(ticket) }
+            probe.doFrame(3L)
+            check(probe.gpuRenderer === owner && !owner.retiring) { "retired at $countAt/$readyAt" }
+            // The rest of the worker's job runs after the tick.
+            owner.countOnAccess = 0
+            owner.readyOnAccess = 0
+            if (owner.accesses < countAt) {
+                owner.completedPresents++
+                probe.redrawCompletions.presented(ticket)
+            }
+            if (owner.busy) owner.unstall()
+            probe.drainPosts()
+            check(done[0] == 1 && probe.running && probe.presentationError == null &&
+                probe.gpuRenderer === owner && !owner.retiring && probe.stalledRenderer == null &&
+                probe.created == 0) { "lost presenter at $countAt/$readyAt" }
+            interleavings++
+        }
+    }
+    check(interleavings == (tickReads + 1) * (tickReads + 2) / 2)
+    // Normal failure: a blocked job that ends in failure is a stall, then retirement.
+    val (failedJob, failedDone) = expiringSwap()
+    val failedOwner = failedJob.gpuRenderer!!
+    failedJob.doFrame(3L)
+    check(!failedJob.running && failedJob.presentationError?.contains("watchdog") == true &&
+        failedJob.stalledRenderer === failedOwner && !failedOwner.retiring)
+    failedOwner.unstall(ok = false)
+    failedJob.drainPosts()
+    check(failedDone[0] == 0 && failedOwner.retiring && failedJob.redrawCompletions.hasPending())
+    failedOwner.retired = true // The worker released EGL; its retirement resumes on a fresh presenter.
+    failedJob.rendererRetired(failedOwner)
+    check(failedJob.running && failedJob.presentationError == null && failedJob.gpuRenderer == null &&
+        failedJob.stalledRenderer == null && failedJob.redrawCompletions.hasPending())
+    // A job that ended before the tick without a swap is idle without progress: still retired.
+    val (idleJob, idleDone) = expiringSwap()
+    val idleOwner = idleJob.gpuRenderer!!
+    idleOwner.busy = false
+    idleJob.doFrame(3L)
+    check(idleDone[0] == 0 && !idleJob.running && idleJob.presentationError?.contains("watchdog") == true &&
+        idleOwner.retiring && idleJob.stalledRenderer == null && idleJob.redrawCompletions.hasPending())
 
     // Finding 4c: Repeated fence admission (READY + retry) never progresses and expires without stealing
     // EGL ownership. An idle presenter that never progresses is a lasting outage: its retirement
@@ -1779,25 +1965,24 @@ fun main() {
     Thread.sleep(200) // Active foreground wait now pushes total active wait past 2.0s.
     bgPausedGpu.doFrame(3L)
     check(!bgPausedGpu.running && bgPausedGpu.presentationError?.contains("watchdog") == true &&
-        bgPausedDone == 0 && bgPausedGpu.gpuRenderer != null && bgPausedGpu.gpuRenderer!!.retiring &&
+        bgPausedDone == 0 && bgPausedGpu.gpuRenderer != null && !bgPausedGpu.gpuRenderer!!.retiring &&
         bgPausedGpu.stalledRenderer === bgPausedGpu.gpuRenderer)
-    // The stalled presenter retires while paused: the fault clears, but pause holds until foreground.
+    // The stalled presenter unblocks while paused: the fault clears, but pause holds until foreground.
     val bgOwner = bgPausedGpu.gpuRenderer!!
     bgPausedGpu.onLifecycle(bgPausedGpu.LIFECYCLE_BACKGROUND)
-    bgOwner.busy = false
-    bgOwner.retired = true
-    bgPausedGpu.rendererRetired(bgOwner)
+    bgOwner.unstall()
+    bgPausedGpu.drainPosts()
     check(!bgPausedGpu.running && bgPausedGpu.presentationError == null && bgPausedDone == 0)
     bgPausedGpu.onLifecycle(bgPausedGpu.LIFECYCLE_FOREGROUND)
     bgPausedGpu.doFrame(4L)
-    check(bgPausedGpu.running && bgPausedDone == 1)
+    check(bgPausedGpu.running && bgPausedDone == 1 && bgPausedGpu.gpuRenderer === bgOwner)
 
     // Finding 4f (review of 7a8d8f45): A valid swap taking >2500ms of real time. Request A rides the
     // swap; request B arrives after submission; request C arrives during the fault. The watchdog
     // reports a bounded fault at 2s without waiting on the UI thread and acknowledges none of them.
-    // The late swap completes A alone. The presenter's retirement, queued behind that swap on its
-    // worker, then resumes presentation without requestRedraw, and the first successful swap of a
-    // fresh presenter completes B and C exactly once.
+    // The late swap completes A alone. The end of that job on its worker then resumes presentation
+    // on the same presenter without requestRedraw, and its next successful swap completes B and C
+    // exactly once.
     val slowSwap = FrameProbe()
     var slowDone = 0
     var slowLateDone = 0
@@ -1816,7 +2001,7 @@ fun main() {
     val swapRelease = CountDownLatch(1)
     val swapEnded = CountDownLatch(1)
     val uiQueue = LinkedBlockingQueue<Runnable>() // Stands in for View.post to the UI thread.
-    // Stands in for the presenter worker: the swap's success, then the release queued by retire().
+    // Stands in for the presenter worker: the swap's success, then the end of that job.
     val egl = Thread {
         if (swapRelease.await(10, TimeUnit.SECONDS)) {
             uiQueue.put(Runnable {
@@ -1825,9 +2010,8 @@ fun main() {
             })
         }
         uiQueue.put(Runnable {
-            slowRenderer.busy = false
-            slowRenderer.retired = true
-            slowSwap.rendererRetired(slowRenderer)
+            slowRenderer.unstall()
+            slowSwap.drainPosts()
         })
         swapEnded.countDown()
     }
@@ -1838,7 +2022,7 @@ fun main() {
         slowSwap.doFrame(2L)
         check(System.nanoTime() - watchdogStart < TimeUnit.MILLISECONDS.toNanos(100)) // No UI wait.
         check(!slowSwap.running && slowSwap.presentationError?.contains("watchdog") == true &&
-            slowDone == 0 && slowLateDone == 0 && slowRenderer.retiring && slowSwap.gpuRenderer === slowRenderer &&
+            slowDone == 0 && slowLateDone == 0 && !slowRenderer.retiring && slowSwap.gpuRenderer === slowRenderer &&
             slowSwap.stalledRenderer === slowRenderer)
         slowSwap.surfaceRedrawNeededAsync(slowSwap.holder, Runnable { slowFaultDone++ })
         check(slowDone == 0 && slowLateDone == 0 && slowFaultDone == 0)
@@ -1857,18 +2041,18 @@ fun main() {
         egl.join(1000)
     }
     check(System.nanoTime() - slowStart >= TimeUnit.MILLISECONDS.toNanos(2500) &&
-        slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer == null &&
+        slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer === slowRenderer &&
         slowSwap.stalledRenderer == null && slowDone == 1 && slowLateDone == 0 && slowFaultDone == 0)
-    slowSwap.doFrame(3L) // No requestRedraw: a fresh presenter swaps.
-    check(slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer !== slowRenderer &&
-        slowSwap.created == 1 && slowSwap.gpuRenderer!!.completedPresents == 1L &&
+    slowSwap.doFrame(3L) // No requestRedraw: the warm presenter swaps again.
+    check(slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer === slowRenderer &&
+        slowSwap.created == 0 && slowRenderer.completedPresents == 2L &&
         slowDone == 1 && slowLateDone == 1 && slowFaultDone == 1)
     slowSwap.redrawCompletions.presented(slowTicket) // The stale swap result cannot re-fire.
     slowSwap.doFrame(4L)
-    check(slowDone == 1 && slowLateDone == 1 && slowFaultDone == 1 && slowSwap.created == 1)
+    check(slowDone == 1 && slowLateDone == 1 && slowFaultDone == 1 && slowSwap.created == 0)
 
-    // Finding 4g: The stalled swap actually fails. A requestRedraw while the presenter still retires
-    // hits the EGL retirement watchdog, which keeps the redraw as well. The failed swap posts no
+    // Finding 4g: The stalled swap actually fails. A requestRedraw while the presenter is still blocked
+    // hits the GPU watchdog again, which keeps the redraw as well. The failed swap posts no
     // presented(), so nothing is acknowledged until the presenter retires, presentation resumes by
     // itself, and a fresh presenter's successful swap completes the redraw.
     val failedSlowSwap = FrameProbe()
@@ -1886,14 +2070,18 @@ fun main() {
     failedSlowSwap.requestRedraw()
     check(failedSlowSwap.stalledRenderer == null)
     failedSlowSwap.doFrame(3L)
-    check(failedSlowSwap.running && failedSlowSwap.eglRetireStartedNs != 0L && failedSlowDone == 0)
-    failedSlowSwap.eglRetireStartedNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
+    check(failedSlowSwap.running && failedSlowSwap.gpuWaitSampleNs != 0L && failedSlowDone == 0 &&
+        failedSlowSwap.eglRetireStartedNs == 0L && !failedSlowOwner.retiring)
+    failedSlowSwap.gpuWaitSampleNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
     failedSlowSwap.doFrame(4L)
-    check(!failedSlowSwap.running && failedSlowSwap.presentationError?.contains("EGL retirement") == true &&
+    check(!failedSlowSwap.running && failedSlowSwap.presentationError?.contains("GPU presentation watchdog") == true &&
         failedSlowDone == 0 && failedSlowSwap.stalledRenderer === failedSlowOwner)
-    // Swap failed: no presented() was posted. The worker then releases EGL and reports retirement.
-    failedSlowOwner.busy = false
-    failedSlowOwner.failed = true
+    // Swap failed: no presented() was posted. The end of the job retires the presenter.
+    failedSlowOwner.unstall(ok = false)
+    failedSlowSwap.drainPosts()
+    check(failedSlowOwner.retiring && !failedSlowSwap.running && failedSlowDone == 0 &&
+        failedSlowSwap.stalledRenderer === failedSlowOwner)
+    // The worker then releases EGL and reports retirement.
     failedSlowOwner.retired = true
     failedSlowSwap.gpuSubmitMode = 0
     failedSlowSwap.rendererRetired(failedSlowOwner)
@@ -2966,6 +3154,31 @@ fun main() {
         stalledSurface.release.countDown()
         stalled.release()
     }
+    // The stall hand-off runs once, on the worker after the blocked job, or at once when that job
+    // has already ended. Later frames post nothing.
+    val unstallSurface = Surface()
+    val unstall = BurinGpuPresenter(unstallSurface, "vs", "fs")
+    try {
+        check(unstall.awaitIdle(1000))
+        val notices = AtomicInteger()
+        val noticed = CountDownLatch(1)
+        unstall.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3))
+        check(unstallSurface.entered.await(1, TimeUnit.SECONDS))
+        unstall.onUnstalled { notices.incrementAndGet(); noticed.countDown() }
+        check(notices.get() == 0 && unstall.state == BurinGles3Renderer.Admission.BUSY)
+        unstallSurface.release.countDown()
+        check(noticed.await(1, TimeUnit.SECONDS) && unstall.awaitIdle(1000))
+        check(notices.get() == 1 && unstall.completedPresents == 1L)
+        unstall.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3))
+        check(unstall.awaitIdle(1000) && unstall.completedPresents == 2L && notices.get() == 1)
+        unstall.onUnstalled { notices.incrementAndGet() }
+        check(notices.get() == 2)
+        unstall.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3))
+        check(unstall.awaitIdle(1000) && unstall.completedPresents == 3L && notices.get() == 2)
+    } finally {
+        unstallSurface.release.countDown()
+        unstall.release()
+    }
 
     val surface = Surface()
     val p = BurinGpuPresenter(surface, "vs", "fs")
@@ -3042,5 +3255,259 @@ fun main() {
         bad.release()
     }
     check(badRetired.get() == 1) // A failed swap presents nothing; its presenter still retires once.
+
+    // A failed image upload keeps the presenter's key, draws nothing and acknowledges nothing.
+    // A fence retry uploads nothing either, so the view copies the same snapshot again.
+    val imagePixels = ByteBuffer.allocateDirect(16)
+    val imagePresented = AtomicInteger()
+    val imageSurface = Surface()
+    imageSurface.release.countDown()
+    val imaged = BurinGpuPresenter(imageSurface, "vs", "fs")
+    try {
+        ready(imaged)
+        check(imaged.uploadedImageBinding == 0 && imaged.uploadedImageGen == 0)
+        imageSurface.skip = true
+        imaged.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3),
+            BurinImageAtlasUpdate(imagePixels, 2, 2, 7, 3)) { imagePresented.incrementAndGet() }
+        ready(imaged)
+        check(imaged.needsAttention && imageSurface.imageUploads.get() == 0 && imaged.uploadedImageGen == 0)
+        imageSurface.skip = false
+        imageSurface.imageFail = true
+        imaged.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3),
+            BurinImageAtlasUpdate(imagePixels, 2, 2, 7, 3)) { imagePresented.incrementAndGet() }
+        ready(imaged)
+        check(imaged.state == BurinGles3Renderer.Admission.FAILED && imageSurface.imageUploads.get() == 1)
+        check(imaged.uploadedImageBinding == 0 && imaged.uploadedImageGen == 0)
+        check(imagePresented.get() == 0 && imaged.completedPresents == 0L && imageSurface.draws.get() == 0)
+    } finally {
+        imaged.release()
+    }
+    // A replacement presenter starts at (0, 0), re-uploads, and records the key with its swap.
+    val freshSurface = Surface()
+    freshSurface.release.countDown()
+    val fresh = BurinGpuPresenter(freshSurface, "vs", "fs")
+    try {
+        ready(fresh)
+        check(fresh.uploadedImageBinding == 0 && fresh.uploadedImageGen == 0)
+        fresh.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3),
+            BurinImageAtlasUpdate(imagePixels, 2, 2, 7, 3)) { imagePresented.incrementAndGet() }
+        ready(fresh)
+        check(fresh.uploadedImageBinding == 3 && fresh.uploadedImageGen == 7)
+        check(imagePresented.get() == 1 && fresh.completedPresents == 1L)
+        // Unchanged frames carry no snapshot and upload nothing.
+        fresh.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3)) {
+            imagePresented.incrementAndGet()
+        }
+        ready(fresh)
+        check(freshSurface.imageUploads.get() == 1 && imagePresented.get() == 2 && fresh.uploadedImageGen == 7)
+    } finally {
+        fresh.release()
+    }
+
+    // A binding requested before the view owns a session applies once to the session it creates;
+    // attaching an embedder session drops it instead.
+    val pendingImage = ResizeProbe().apply {
+        nativeHandle = 0L
+        pendingImageAtlas = 77L
+    }
+    check(pendingImage.ensureNativeSession(96, 64, 1f) == 10L)
+    check(pendingImage.imageBindings == listOf(10L to 77L) && pendingImage.pendingImageAtlas == 0L)
+    check(pendingImage.ensureNativeSession(96, 64, 1f) == 10L && pendingImage.imageBindings.size == 1)
+    val droppedImage = ResizeProbe().apply {
+        nativeHandle = 0L
+        pendingImageAtlas = 77L
+    }
+    droppedImage.attachNativeSession(5L, takeOwnership = false)
+    check(droppedImage.nativeHandle == 5L && droppedImage.pendingImageAtlas == 0L && droppedImage.imageBindings.isEmpty())
+
+    // The production stale back buffer decision drawFrame makes before each frame. The query
+    // stands in for eglQuerySurface and reports the size of the buffer EGL will hand out.
+    class EglSize : BurinBufferCycle.SizeQuery {
+        var w = 96
+        var h = 64
+        var fail = false
+        var queries = 0
+        override fun query(out: IntArray): Boolean {
+            queries += 1
+            if (fail) return false
+            out[0] = w; out[1] = h
+            return true
+        }
+    }
+    val eglSize = EglSize()
+    val cycle = BurinBufferCycle()
+    // Steady size: one query for the target, none on later frames, never an extra swap.
+    check(!cycle.stale(96, 64, eglSize) && eglSize.queries == 1)
+    repeat(100) { check(!cycle.stale(96, 64, eglSize)) }
+    check(eglSize.queries == 1)
+    // A failed query decides nothing: no extra swap, and the next frame queries again.
+    eglSize.fail = true
+    check(!cycle.stale(48, 32, eglSize) && !cycle.stale(48, 32, eglSize) && eglSize.queries == 3)
+    eglSize.fail = false
+    eglSize.w = 48; eglSize.h = 32
+    check(!cycle.stale(48, 32, eglSize) && eglSize.queries == 4)
+    check(!cycle.stale(48, 32, eglSize) && eglSize.queries == 4)
+    // A transient stale buffer cycles exactly once, then the target is settled.
+    eglSize.w = 48; eglSize.h = 32
+    check(cycle.stale(200, 100, eglSize) && cycle.bufferHeight == 32 && eglSize.queries == 5)
+    eglSize.w = 200; eglSize.h = 100
+    repeat(10) { check(!cycle.stale(200, 100, eglSize)) }
+    check(eglSize.queries == 5)
+    // A stale, B correctly sized, A stale again: the second A also cycles. A is 64x96, B 96x64.
+    val aba = BurinBufferCycle()
+    eglSize.w = 96; eglSize.h = 64 // A arrives while EGL still hands out B-sized buffers.
+    val abaCallsBefore = eglSize.queries
+    check(aba.stale(64, 96, eglSize) && aba.bufferHeight == 64)
+    eglSize.w = 64; eglSize.h = 96 // The extra swap dequeued an A buffer.
+    check(!aba.stale(64, 96, eglSize))
+    eglSize.w = 96; eglSize.h = 64 // B arrives once its buffer is already B-sized.
+    check(!aba.stale(96, 64, eglSize) && !aba.stale(96, 64, eglSize))
+    check(aba.stale(64, 96, eglSize) && aba.bufferHeight == 64) // A arrives stale again.
+    eglSize.w = 64; eglSize.h = 96
+    check(!aba.stale(64, 96, eglSize))
+    check(eglSize.queries == abaCallsBefore + 3)
+    // A failed query at B must not hide a subsequent stale A.
+    eglSize.fail = true
+    check(!aba.stale(96, 64, eglSize))
+    eglSize.fail = false
+    eglSize.w = 96; eglSize.h = 64
+    check(aba.stale(64, 96, eglSize))
+    // A new EGL surface re-checks the same target.
+    val callsBeforeReset = eglSize.queries
+    aba.reset()
+    eglSize.w = 96; eglSize.h = 64
+    check(aba.stale(64, 96, eglSize) && eglSize.queries == callsBeforeReset + 1)
+    // Neither settled frames nor target changes allocate.
+    val threads = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+    val noAlloc = BurinBufferCycle()
+    repeat(20_000) { noAlloc.stale(if (it % 3 == 0) 96 else 64, 64, eglSize) }
+    val allocatedBefore = threads.getThreadAllocatedBytes(Thread.currentThread().id)
+    repeat(20_000) { noAlloc.stale(if (it % 3 == 0) 96 else 64, 64, eglSize) }
+    check(threads.getThreadAllocatedBytes(Thread.currentThread().id) - allocatedBefore < 1024)
+    // An embedder session outlives the view's use of it, so an atlas the view bound is unbound
+    // before the session is replaced or the view is destroyed, ahead of any surface detach.
+    val replacedBinding = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false }
+    replacedBinding.attachNativeSession(5L, takeOwnership = false)
+    check(replacedBinding.setImageAtlas(77L) == 0)
+    replacedBinding.imageSessions.bind(5L, 81L)
+    replacedBinding.destroy()
+    check(replacedBinding.imageSessions.bound(5L).first == 81L)
+    // The embedder rebinding the view's own handle is not the view's bind either.
+    val ownerRebind = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false }
+    ownerRebind.attachNativeSession(5L, takeOwnership = false)
+    check(ownerRebind.setImageAtlas(77L) == 0)
+    val ownerSerial = ownerRebind.imageSessions.bind(5L, 77L)
+    ownerRebind.destroy()
+    check(ownerRebind.imageSessions.bound(5L) == (77L to ownerSerial))
+    // An unbind and rebind of the same handle, or a replacement and return, by the embedder too.
+    val ownerCycle = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false }
+    ownerCycle.attachNativeSession(5L, takeOwnership = false)
+    check(ownerCycle.setImageAtlas(77L) == 0)
+    ownerCycle.imageSessions.bind(5L, 0L)
+    ownerCycle.imageSessions.bind(5L, 77L)
+    ownerCycle.imageSessions.bind(5L, 81L)
+    val cycleSerial = ownerCycle.imageSessions.bind(5L, 77L)
+    ownerCycle.attachNativeSession(6L, takeOwnership = false)
+    check(ownerCycle.imageSessions.bound(5L) == (77L to cycleSerial))
+
+    // Two borrowed views on one session bind the same handle in turn. Each holds the serial of
+    // its own bind, so the first view's late release never clears the second view's bind.
+    val sharedImages = ImageSessions()
+    val firstView = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false; imageSessions = sharedImages }
+    val secondView = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false; imageSessions = sharedImages }
+    firstView.attachNativeSession(5L, takeOwnership = false)
+    secondView.attachNativeSession(5L, takeOwnership = false)
+    check(firstView.setImageAtlas(77L) == 0 && secondView.setImageAtlas(77L) == 0)
+    check(firstView.installedImageBinding != secondView.installedImageBinding)
+    check(sharedImages.bound(5L) == (77L to secondView.installedImageBinding))
+    firstView.destroy()
+    check(sharedImages.bound(5L) == (77L to secondView.installedImageBinding))
+    check(firstView.sessionCalls.none { it == "image 5 0" })
+    // The second view replaces, unbinds and rebinds; only its latest serial releases.
+    check(secondView.setImageAtlas(78L) == 0 && secondView.setImageAtlas(0L) == 0)
+    check(secondView.installedImageAtlas == 0L && secondView.installedImageBinding == 0L)
+    check(secondView.setImageAtlas(77L) == 0 && sharedImages.bound(5L) == (77L to secondView.installedImageBinding))
+    // A third view's rejected bind leaves both its state and the session unchanged.
+    val thirdView = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false; imageSessions = sharedImages }
+    thirdView.attachNativeSession(5L, takeOwnership = false)
+    val beforeReject = sharedImages.bound(5L)
+    thirdView.imageAtlasAccepted = false
+    check(thirdView.setImageAtlas(77L) == -1 && thirdView.installedImageAtlas == 0L && thirdView.installedImageBinding == 0L)
+    thirdView.destroy()
+    check(sharedImages.bound(5L) == beforeReject)
+    secondView.destroy()
+    check(sharedImages.bound(5L).first == 0L && secondView.sessionCalls.last() == "detach 5")
+    // The serial wraps past UINT32_MAX to 1, never 0, and still identifies the latest bind.
+    val wrapped = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    wrapped.imageSessions.seed(5L, 0xFFFF_FFFEL)
+    wrapped.attachNativeSession(5L, takeOwnership = false)
+    check(wrapped.setImageAtlas(77L) == 0 && wrapped.installedImageBinding == 0xFFFF_FFFFL)
+    check(wrapped.setImageAtlas(77L) == 0 && wrapped.installedImageBinding == 1L)
+    wrapped.destroy()
+    check(wrapped.imageSessions.bound(5L).first == 0L)
+
+    val borrowedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    check(borrowedImage.setImageAtlas(77L) == -1 && borrowedImage.pendingImageAtlas == 0L)
+    borrowedImage.attachNativeSession(5L, takeOwnership = false)
+    check(borrowedImage.surfaceAttached && borrowedImage.setImageAtlas(77L) == 0)
+    borrowedImage.attachNativeSession(5L, takeOwnership = false) // Same session: nothing relinquished.
+    check(borrowedImage.sessionCalls == listOf("image 5 77"))
+    borrowedImage.attachNativeSession(6L, takeOwnership = false)
+    check(borrowedImage.sessionCalls == listOf("image 5 77", "image 5 0", "detach 5"))
+    check(borrowedImage.surfaceAttached && borrowedImage.setImageAtlas(78L) == 0)
+    borrowedImage.destroy()
+    check(borrowedImage.nativeHandle == 0L && borrowedImage.sessionCalls ==
+        listOf("image 5 77", "image 5 0", "detach 5", "image 6 78", "image 6 0", "detach 6"))
+
+    // Surface loss detaches the session but keeps its binding, so relinquishing it later still unbinds.
+    val detachedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    detachedImage.attachNativeSession(5L, takeOwnership = false)
+    check(detachedImage.setImageAtlas(77L) == 0)
+    detachedImage.surfaceDestroyed(detachedImage.holder)
+    check(detachedImage.sessionCalls == listOf("image 5 77", "detach 5"))
+    detachedImage.attachNativeSession(0L)
+    check(detachedImage.sessionRemoved && detachedImage.sessionCalls == listOf("image 5 77", "detach 5", "image 5 0"))
+    val detachedDestroy = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    detachedDestroy.attachNativeSession(5L, takeOwnership = false)
+    check(detachedDestroy.setImageAtlas(77L) == 0)
+    detachedDestroy.surfaceDestroyed(detachedDestroy.holder)
+    detachedDestroy.destroy()
+    check(detachedDestroy.sessionCalls == listOf("image 5 77", "detach 5", "image 5 0"))
+
+    // Bindings the view did not install are the embedder's: reusing a session, an explicit unbind
+    // through the view or a rejected bind leaves nothing for the view to unbind.
+    val reusedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    reusedImage.attachNativeSession(5L, takeOwnership = false)
+    check(reusedImage.setImageAtlas(77L) == 0)
+    reusedImage.attachNativeSession(6L, takeOwnership = false)
+    reusedImage.attachNativeSession(5L, takeOwnership = false)
+    reusedImage.attachNativeSession(6L, takeOwnership = false)
+    reusedImage.destroy()
+    check(reusedImage.sessionCalls ==
+        listOf("image 5 77", "image 5 0", "detach 5", "detach 6", "detach 5", "detach 6"))
+    val unboundImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    unboundImage.attachNativeSession(5L, takeOwnership = false)
+    check(unboundImage.setImageAtlas(77L) == 0 && unboundImage.setImageAtlas(0L) == 0)
+    unboundImage.destroy()
+    check(unboundImage.sessionCalls == listOf("image 5 77", "image 5 0", "detach 5"))
+    val rejectedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    rejectedImage.attachNativeSession(5L, takeOwnership = false)
+    rejectedImage.imageAtlasAccepted = false
+    check(rejectedImage.setImageAtlas(77L) == -1)
+    rejectedImage.imageAtlasAccepted = true
+    rejectedImage.attachNativeSession(6L, takeOwnership = false)
+    check(rejectedImage.sessionCalls == listOf("image 5 77", "detach 5"))
+
+    // A view-owned session is destroyed with its binding. Once handed back as borrowed, the binding
+    // the view installed at creation is unbound before the session is relinquished.
+    val ownedImage = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false; pendingImageAtlas = 77L }
+    check(ownedImage.ensureNativeSession(96, 64, 1f) == 10L)
+    ownedImage.destroy()
+    check(ownedImage.sessionCalls == listOf("image 10 77", "destroy 10"))
+    val lentImage = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false; pendingImageAtlas = 77L }
+    check(lentImage.ensureNativeSession(96, 64, 1f) == 10L)
+    lentImage.attachNativeSession(10L, takeOwnership = false)
+    lentImage.attachNativeSession(0L)
+    check(lentImage.sessionCalls == listOf("image 10 77", "image 10 0", "detach 10"))
     println("PASS redraw tickets, admission retry, teardown guard, session replacement and reattach, explicit repair, GPU timeout, slow swap acknowledgement, stall recovery, legacy GPU policy, CPU legacy, API 25 UI budget, nonblocking retirement")
 }

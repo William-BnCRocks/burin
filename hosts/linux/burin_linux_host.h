@@ -39,6 +39,22 @@ int burin_linux_create_surface_window(uint32_t surface_id, const BurinDesktopSur
 int burin_linux_show_surface_window(uint32_t surface_id, int show);
 int burin_linux_destroy_surface_window(uint32_t surface_id);
 
+/* Binds a caller-owned image atlas sampled by BURIN_INSTANCE_KIND_IMAGE instances in the built-in
+ * kernel raster path (surfaces drawn by on_frame are left untouched). NULL unbinds. One atlas may be
+ * bound to several surfaces. The host only reads the atlas and never frees it: keep it alive until it
+ * is unbound or the surface is destroyed, and call this, mutate the atlas, and run the host loop on
+ * the same thread. Rebinding the same handle forces a redraw; generation changes are detected by the
+ * redraw pass that follows every dispatched event, so mutations made from host callbacks are drawn
+ * without polling.
+ * Returns BURIN_LINUX_OK, or BURIN_LINUX_ERR_INVALID_ARG for an unknown surface or a rejected
+ * atlas, leaving the previous binding in place. */
+int burin_linux_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas);
+
+/* On the surface UI thread, copy 1..4096 logical-space instances for subsequent frames.
+ * NULL, 0 restores kernel drawing. Same success convention as the atlas setter.
+ * Invalid input and raw on_frame surfaces leave the previous scene unchanged. */
+int burin_linux_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count);
+
 /* Backdrop blur / dark-mode / low-power solid-tint fallback state. */
 void burin_linux_set_dark_mode(uint32_t surface_id, int dark_mode);
 void burin_linux_apply_backdrop(

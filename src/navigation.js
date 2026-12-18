@@ -421,20 +421,23 @@
     const store = "burin-history:" + root.href;
     function load() {
         const list = new Map();
-        try {
-            const pair = value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
-            const records = JSON.parse(sessionStorage.getItem(store));
-            if (Array.isArray(records)) for (const record of records.slice(-50)) {
-                if (!Array.isArray(record)) continue;
-                const [id, saved] = record;
-                if (typeof id === "string" && pair(saved?.viewport) && Array.isArray(saved.panes) &&
-                    (saved.version === undefined || Number.isFinite(saved.version)) &&
-                    saved.panes.every(p => Array.isArray(p) && typeof p[0] === "string" && pair(p[1]))) {
-                    list.set(id, saved);
-                    seen(saved);
-                }
+        let raw, records;
+        try { raw = sessionStorage.getItem(store); }
+        catch { return null; }
+        // Only malformed JSON in a successful read can be replaced.
+        try { records = JSON.parse(raw); }
+        catch (error) { return error instanceof SyntaxError ? list : null; }
+        const pair = value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
+        if (Array.isArray(records)) for (const record of records.slice(-50)) {
+            if (!Array.isArray(record)) continue;
+            const [id, saved] = record;
+            if (typeof id === "string" && pair(saved?.viewport) && Array.isArray(saved.panes) &&
+                (saved.version === undefined || Number.isFinite(saved.version)) &&
+                saved.panes.every(p => Array.isArray(p) && typeof p[0] === "string" && pair(p[1]))) {
+                list.set(id, saved);
+                seen(saved);
             }
-        } catch { return null; }
+        }
         return list;
     }
     let recent = load() ?? new Map();
@@ -463,6 +466,12 @@
             const oldest = recent.keys().next().value;
             recent.delete(oldest);
             dirty.delete(oldest);
+        }
+        // Only failed writes hold drops for long. A record one leaves behind
+        // loses to the entry's newer state, so past fifty forget the oldest.
+        if (drop) {
+            const drops = Array.from(dirty.keys()).filter(id => !dirty.get(id).viewport);
+            if (drops.length > 50) dirty.delete(drops[0]);
         }
     }
     function merged() {

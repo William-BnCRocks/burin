@@ -222,6 +222,7 @@ typedef enum BurinFontWeight {
 typedef struct BurinHandle      BurinHandle;
 typedef struct EtchHandle       EtchHandle;
 typedef struct BurinAtlasHandle BurinAtlasHandle;
+typedef struct BurinImageAtlasHandle BurinImageAtlasHandle;
 
 /* =========================================================================
  * Kernel C-ABI (Low-Level Rendering Kernel)
@@ -312,6 +313,56 @@ int          burin_rasterize_instances_rgba_for_display(
     float                   clear_a
 );
 
+/* Same as burin_rasterize_instances_bgra_premul / burin_rasterize_instances_rgba, plus an
+ * optional image atlas sampled by BURIN_INSTANCE_KIND_IMAGE instances. atlas and images may each be
+ * NULL; both are only read. With images == NULL the result is identical to the legacy call.
+ * Returns 0 on NULL output, invalid dimensions, a malformed BurinInstance, or a nonzero
+ * instance_count with NULL instances_ptr. */
+uint64_t     burin_rasterize_instances_bgra_premul_with_atlases(
+    const BurinInstance         *instances_ptr,
+    uint32_t                     instance_count,
+    const BurinAtlasHandle      *atlas,
+    const BurinImageAtlasHandle *images,
+    uint8_t                     *out_bgra,
+    uint32_t                     width,
+    uint32_t                     height,
+    float                        scale_factor,
+    float                        clear_r,
+    float                        clear_g,
+    float                        clear_b,
+    float                        clear_a
+);
+uint64_t     burin_rasterize_instances_rgba_with_atlases(
+    const BurinInstance         *instances_ptr,
+    uint32_t                     instance_count,
+    const BurinAtlasHandle      *atlas,
+    const BurinImageAtlasHandle *images,
+    uint8_t                     *out_rgba,
+    uint32_t                     width,
+    uint32_t                     height,
+    float                        scale_factor,
+    float                        clear_r,
+    float                        clear_g,
+    float                        clear_b,
+    float                        clear_a
+);
+/* Identical validation and RGBA pixels to burin_rasterize_instances_rgba_with_atlases without
+ * hashing the framebuffer. Returns 1 on success, 0 on rejected input. */
+int          burin_rasterize_instances_rgba_for_display_with_atlases(
+    const BurinInstance         *instances_ptr,
+    uint32_t                     instance_count,
+    const BurinAtlasHandle      *atlas,
+    const BurinImageAtlasHandle *images,
+    uint8_t                     *out_rgba,
+    uint32_t                     width,
+    uint32_t                     height,
+    float                        scale_factor,
+    float                        clear_r,
+    float                        clear_g,
+    float                        clear_b,
+    float                        clear_a
+);
+
 /* =========================================================================
  * Multi-Weight HiDPI Glyph Atlas C-ABI (Host Font & Glyph Injection Seam)
  * ========================================================================= */
@@ -383,6 +434,63 @@ const uint8_t    *burin_atlas_pixels_r8(
     uint32_t               *out_w,
     uint32_t               *out_h,
     uint32_t               *out_generation
+);
+
+/* =========================================================================
+ * Fixed-Capacity RGBA8 Image Atlas C-ABI (matches src/image_atlas.zig)
+ * ========================================================================= */
+
+#define BURIN_IMAGE_ATLAS_W 512U
+#define BURIN_IMAGE_ATLAS_H 512U
+
+/* Texel rectangle inside the image atlas (not normalized). */
+typedef struct BurinImageRegion {
+    uint16_t x;
+    uint16_t y;
+    uint16_t w;
+    uint16_t h;
+} BurinImageRegion;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BurinImageRegion) == 8, "BurinImageRegion must be 8 bytes");
+#elif defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(BurinImageRegion) == 8, "BurinImageRegion must be 8 bytes");
+#endif
+
+/* Ownership: burin_image_atlas_create returns a C-owned handle that the caller must release
+ * exactly once with burin_image_atlas_destroy. Zig embedders may instead pass a read-only
+ * borrow of their own atlas (c_api.borrowImageAtlas) to the same functions without copying;
+ * a borrowed handle must never be destroyed, reset, or uploaded to. */
+BurinImageAtlasHandle *burin_image_atlas_create(void);
+void                   burin_image_atlas_destroy(BurinImageAtlasHandle *atlas);
+
+/* Clears every image in place and advances the generation. Previously returned regions become stale. */
+void                   burin_image_atlas_reset(BurinImageAtlasHandle *atlas);
+
+/* Uploads tightly packed straight RGBA8 rgba[0 .. width * height * 4] and writes its texel
+ * rectangle to *out_region. Identical content and size returns the existing region without
+ * advancing the generation.
+ * Returns 0 on success, -1 on NULL atlas/rgba/out_region, -2 on invalid or oversized dimensions,
+ * -3 when rgba_len is too short, or -4 when the atlas is full. Nothing is modified on failure. */
+int32_t                burin_image_atlas_upload_rgba(
+    BurinImageAtlasHandle *atlas,
+    uint32_t               width,
+    uint32_t               height,
+    const uint8_t         *rgba,
+    size_t                 rgba_len,
+    BurinImageRegion      *out_region
+);
+
+/* Borrowed pointer to the straight RGBA8 atlas texture (BURIN_IMAGE_ATLAS_W * BURIN_IMAGE_ATLAS_H * 4
+ * bytes), valid until the next upload, reset, or destroy of that atlas. out_width, out_height, and
+ * out_generation are optional. Cache by atlas identity and generation.
+ * Serialize mutations and destruction against reads. Copy bytes before asynchronous GPU use.
+ * Returns NULL on NULL atlas. */
+const uint8_t         *burin_image_atlas_pixels_rgba(
+    const BurinImageAtlasHandle *atlas,
+    uint32_t                    *out_width,
+    uint32_t                    *out_height,
+    uint32_t                    *out_generation
 );
 
 /* Embedded single-source GPU uber-quad shaders (null-terminated UTF-8, byte length in *out_len). */

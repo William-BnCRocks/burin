@@ -41,6 +41,50 @@ uint64_t burin_kernel_rasterize_bgra_premul(
 void burin_kernel_destroy(BurinHandle *handle) {
     (void)handle;
 }
+const BurinInstance *burin_kernel_draw_list_ptr(BurinHandle *handle) {
+    (void)handle;
+    return NULL;
+}
+const uint8_t *burin_image_atlas_pixels_rgba(
+    const BurinImageAtlasHandle *atlas,
+    uint32_t                    *out_width,
+    uint32_t                    *out_height,
+    uint32_t                    *out_generation
+) {
+    (void)atlas;
+    (void)out_width;
+    (void)out_height;
+    (void)out_generation;
+    return NULL;
+}
+uint64_t burin_rasterize_instances_bgra_premul_with_atlases(
+    const BurinInstance         *instances_ptr,
+    uint32_t                     instance_count,
+    const BurinAtlasHandle      *atlas,
+    const BurinImageAtlasHandle *images,
+    uint8_t                     *out_bgra,
+    uint32_t                     width,
+    uint32_t                     height,
+    float                        scale_factor,
+    float                        clear_r,
+    float                        clear_g,
+    float                        clear_b,
+    float                        clear_a
+) {
+    (void)instances_ptr;
+    (void)instance_count;
+    (void)atlas;
+    (void)images;
+    (void)out_bgra;
+    (void)width;
+    (void)height;
+    (void)scale_factor;
+    (void)clear_r;
+    (void)clear_g;
+    (void)clear_b;
+    (void)clear_a;
+    return 0;
+}
 int burin_atlas_load_ttf_slice(
     BurinAtlasHandle *atlas,
     uint8_t           weight,
@@ -295,10 +339,42 @@ static void test_shm_allocation_hardening_and_recovery(void) {
     CHECK(slot.shm_fd == -1 && slot.shm_data == NULL);
 }
 
+static void test_image_atlas_setter_rejects_without_side_effects(void) {
+    memset(&g_wl, 0, sizeof(g_wl));
+    BurinDesktopSurfaceConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.width = 16U;
+    cfg.height = 8U;
+    CHECK(burin_linux_create_surface_window(7U, &cfg) == BURIN_LINUX_OK);
+    LinuxSurfaceSlot *slot = find_surface(7U);
+    CHECK(slot != NULL);
+    uint64_t epoch = slot->image_atlas.epoch;
+
+    CHECK(burin_linux_set_surface_image_atlas(99U, NULL) == BURIN_LINUX_ERR_INVALID_ARG);
+    CHECK(slot->image_atlas.epoch == epoch);
+
+    /* The stubbed C API reports no texels for any handle, so every non-NULL atlas is rejected. */
+    const BurinImageAtlasHandle *bogus = (const BurinImageAtlasHandle *)(uintptr_t)0x4000U;
+    slot->needs_redraw = 0;
+    CHECK(burin_linux_set_surface_image_atlas(7U, bogus) == BURIN_LINUX_ERR_INVALID_ARG);
+    CHECK(slot->image_atlas.atlas == NULL);
+    CHECK(slot->image_atlas.epoch == epoch);
+    CHECK(slot->needs_redraw == 0);
+
+    CHECK(burin_linux_set_surface_image_atlas(7U, NULL) == BURIN_LINUX_OK);
+    CHECK(slot->image_atlas.epoch == epoch + 1U);
+    CHECK(slot->needs_redraw == 1);
+    CHECK(burin_desktop_image_stale(&slot->image_atlas));
+
+    CHECK(burin_linux_destroy_surface_window(7U) == BURIN_LINUX_OK);
+    CHECK(find_surface(7U) == NULL);
+}
+
 int main(void) {
     test_clipboard_nonblocking_fast_and_utf8_cap();
     test_clipboard_overall_deadline_and_cancel();
     test_shm_allocation_hardening_and_recovery();
-    printf("burin-linux-wayland-test: PASS (nonblocking clipboard + hardened shm allocation)\n");
+    test_image_atlas_setter_rejects_without_side_effects();
+    printf("burin-linux-wayland-test: PASS (nonblocking clipboard + hardened shm allocation + image atlas binding)\n");
     return 0;
 }

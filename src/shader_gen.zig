@@ -22,6 +22,7 @@ pub const FLAG_GRADIENT: u32 = instance.Instance.FLAG_GRADIENT;
 pub const FLAG_SPECULAR_RIM: u32 = instance.Instance.FLAG_SPECULAR_RIM;
 /// Reserved legacy bitflag re-exported from `Instance` (ignored by single-pass source-over shaders).
 pub const FLAG_ADDITIVE: u32 = instance.Instance.FLAG_ADDITIVE;
+pub const FLAG_BLEND_MULTIPLY: u32 = instance.Instance.FLAG_BLEND_MULTIPLY;
 pub const NUM_BANDS: u32 = 8;
 
 pub const Target = enum {
@@ -83,10 +84,13 @@ pub fn comptimeEmit(comptime target: Target) []const u8 {
 fn imageUvGuard(comptime target: Target) []const u8 {
     return std.fmt.comptimePrint(
         \\        // Test unscaled UV order and compare half-spans to half of f32 max to avoid overflow.
-        \\        {[decl]s} half_uv_span = {[uv]s}.zw * 0.5f - {[uv]s}.xy * 0.5f;
+        \\        {[decl]s} half_uv_span = {[uv]s}.zw * 0.5{[f]s} - {[uv]s}.xy * 0.5{[f]s};
         \\        if (!({[uv]s}.z > {[uv]s}.x && {[uv]s}.w > {[uv]s}.y &&
-        \\              half_uv_span.x <= {[limit]e}f && half_uv_span.y <= {[limit]e}f)) {{ {[reject]s} }}
+        \\              half_uv_span.x <= {[limit]e}{[f]s} && half_uv_span.y <= {[limit]e}{[f]s})) {{ {[reject]s} }}
     , .{
+        // GLSL ES 3.00 allows the f suffix, but the Android emulator's SwiftShader GLES
+        // translator then fails this guard and discards every image fragment.
+        .f = if (target == .webgl2_fragment) "" else "f",
         .decl = switch (target) {
             .native_wgsl, .webgpu_wgsl => "let",
             .native_metal => "float2",
@@ -204,6 +208,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
+        \\const FLAG_BLEND_MULTIPLY: u32 = {d}u;
         \\const NUM_BANDS: u32 = {d}u;
         \\
         \\struct VsOut {{
@@ -424,6 +429,9 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\                out_col = porter_duff_over(out_col, inst.border_rgba, ring);
         \\            }}
         \\        }}
+        \\        if ((inst.flags & FLAG_BLEND_MULTIPLY) != 0u) {{
+        \\            return vec4<f32>(out_col.rgb * out_col.a, out_col.a);
+        \\        }}
         \\        return out_col;
         \\    }}
         \\
@@ -584,6 +592,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         NUM_BANDS,
         imageUvGuard(.native_wgsl),
         imageTapClamp(.native_wgsl),
@@ -647,6 +656,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\constant uint FLAG_CLIP_ENABLED = {d}u;
         \\constant uint FLAG_GRADIENT     = {d}u;
         \\constant uint FLAG_SPECULAR_RIM = {d}u;
+        \\constant uint FLAG_BLEND_MULTIPLY = {d}u;
         \\constant uint NUM_BANDS         = {d}u;
         \\
         \\struct VsOut {{
@@ -887,6 +897,9 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\                out_col = porter_duff_over(out_col, inst.border_rgba, ring);
         \\            }}
         \\        }}
+        \\        if ((inst.flags & FLAG_BLEND_MULTIPLY) != 0u) {{
+        \\            return float4(out_col.rgb * out_col.a, out_col.a);
+        \\        }}
         \\        return out_col;
         \\    }}
         \\
@@ -1047,6 +1060,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         NUM_BANDS,
         imageUvGuard(.native_metal),
         imageTapClamp(.native_metal),
@@ -1055,6 +1069,8 @@ pub fn emitNativeMetal(writer: anytype) !void {
 
 /// Emits the WebGL2 GLSL ES 3.00 instanced vertex shader.
 pub fn emitWebGl2Vertex(writer: anytype) !void {
+    // Quad corners come from comparisons, not a dynamically indexed local array: the Android
+    // emulator's SwiftShader GLES translator turns that lookup into degenerate triangles.
     try writer.print(
         \\#version 300 es
         \\precision highp float;
@@ -1078,11 +1094,9 @@ pub fn emitWebGl2Vertex(writer: anytype) !void {
         \\flat out uint v_kind;
         \\flat out uint v_flags;
         \\void main() {{
-        \\    vec2 corners[6] = vec2[6](
-        \\        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
-        \\        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
-        \\    );
-        \\    vec2 uv = corners[gl_VertexID % 6];
+        \\    int corner = gl_VertexID % 6;
+        \\    vec2 uv = vec2((corner == 1 || corner == 4 || corner == 5) ? 1.0 : 0.0,
+        \\                   (corner == 2 || corner == 3 || corner == 5) ? 1.0 : 0.0);
         \\    bool grad = (i_meta.y & {d}u) != 0u;
         \\    bool spec = (i_meta.y & {d}u) != 0u;
         \\    float shadow_ox = grad ? 0.0 : i_params.z;
@@ -1166,6 +1180,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\const uint FLAG_CLIP_ENABLED = {d}u;
         \\const uint FLAG_GRADIENT = {d}u;
         \\const uint FLAG_SPECULAR_RIM = {d}u;
+        \\const uint FLAG_BLEND_MULTIPLY = {d}u;
         \\float sdRoundedBox(vec2 p, vec2 b, float r) {{
         \\    vec2 q = abs(p) - b + r;
         \\    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
@@ -1323,6 +1338,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\            if (ring > 0.001) out_col = porterDuffOver(out_col, v_border_rgba, ring);
         \\        }}
         \\        if (out_col.a <= 0.001) discard;
+        \\        if ((v_flags & FLAG_BLEND_MULTIPLY) != 0u) out_col = vec4(out_col.rgb * out_col.a, out_col.a);
         \\        fragColor = out_col;
         \\    }} else {{
         \\        if (v_rect.z <= 0.0 || v_rect.w <= 0.0) discard;
@@ -1381,6 +1397,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         imageUvGuard(.webgl2_fragment),
         imageTapClamp(.webgl2_fragment),
     });
@@ -1419,6 +1436,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\const FLAG_CLIP_ENABLED: u32 = {d}u;
         \\const FLAG_GRADIENT: u32 = {d}u;
         \\const FLAG_SPECULAR_RIM: u32 = {d}u;
+        \\const FLAG_BLEND_MULTIPLY: u32 = {d}u;
         \\fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {{
         \\    let q = abs(p) - b + vec2<f32>(r, r);
         \\    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - r;
@@ -1544,6 +1562,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\            let ring = max(0.0, cov - inner);
         \\            if (ring > 0.001) {{ out_col = porter_duff_over(out_col, inst.border_rgba, ring); }}
         \\        }}
+        \\        if ((flags & FLAG_BLEND_MULTIPLY) != 0u) {{ return vec4<f32>(out_col.rgb * out_col.a, out_col.a); }}
         \\        return out_col;
         \\    }}
         \\    if (kind == KIND_GLOW) {{
@@ -1671,6 +1690,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         FLAG_CLIP_ENABLED,
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
+        FLAG_BLEND_MULTIPLY,
         imageUvGuard(.webgpu_wgsl),
         imageTapClamp(.webgpu_wgsl),
     });
@@ -1681,12 +1701,16 @@ test "shader_gen emits all 5 shader targets with synchronized ABI constants and 
 
     const wgsl = try emitToBuf(.native_wgsl, &buf);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "const FLAG_SPECULAR_RIM: u32 = 4u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "const FLAG_BLEND_MULTIPLY: u32 = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgsl, "return vec4<f32>(out_col.rgb * out_col.a, out_col.a);") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "fn porter_duff_over(") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "1.0 - smoothstep(-sigma * 0.5, sigma * 2.0, sd_shadow)") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgsl, "KIND_BEZIER_GLYPH") != null);
 
     const metal = try emitToBuf(.native_metal, &buf);
     try std.testing.expect(std.mem.indexOf(u8, metal, "constant uint FLAG_SPECULAR_RIM = 4u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "constant uint FLAG_BLEND_MULTIPLY = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, metal, "return float4(out_col.rgb * out_col.a, out_col.a);") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "porter_duff_over(") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "KIND_BEZIER_GLYPH") != null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "eval_bezier_coverage(") != null);
@@ -1695,10 +1719,32 @@ test "shader_gen emits all 5 shader targets with synchronized ABI constants and 
     try std.testing.expect(std.mem.indexOf(u8, gl_vs, "#version 300 es") != null);
 
     const gl_fs = try emitToBuf(.webgl2_fragment, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, gl_fs, "const uint FLAG_BLEND_MULTIPLY = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gl_fs, "if ((v_flags & FLAG_BLEND_MULTIPLY) != 0u) out_col = vec4(out_col.rgb * out_col.a, out_col.a);") != null);
     try std.testing.expect(std.mem.indexOf(u8, gl_fs, "vec4 porterDuffOver(") != null);
 
     const wgpu = try emitToBuf(.webgpu_wgsl, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, wgpu, "const FLAG_BLEND_MULTIPLY: u32 = 32u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wgpu, "if ((flags & FLAG_BLEND_MULTIPLY) != 0u) { return vec4<f32>(out_col.rgb * out_col.a, out_col.a); }") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgpu, "fn porter_duff_over(") != null);
+}
+
+test "webgl2 GLSL avoids constructs the Android emulator's SwiftShader GLES miscompiles" {
+    var buf: [24 * 1024]u8 = undefined;
+    inline for (.{ Target.webgl2_vertex, Target.webgl2_fragment }) |target| {
+        const src = try emitToBuf(target, &buf);
+        // Array constructors are the only way to build a local array to index dynamically.
+        try std.testing.expect(std.mem.indexOf(u8, src, "[6](") == null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "gl_VertexID % 6]") == null);
+        // No float literal carries an f suffix.
+        for (src, 0..) |c, i| {
+            if (c != 'f' or i == 0 or !std.ascii.isDigit(src[i - 1])) continue;
+            var start = i - 1;
+            while (start > 0 and (std.ascii.isAlphanumeric(src[start - 1]) or src[start - 1] == '_' or
+                src[start - 1] == '.')) start -= 1;
+            try std.testing.expect(!std.ascii.isDigit(src[start]) and src[start] != '.');
+        }
+    }
 }
 
 test "each image fragment path rejects invalid UVs before sampling" {

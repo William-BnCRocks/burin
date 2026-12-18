@@ -2,7 +2,7 @@
 from subprocess import CompletedProcess
 import unittest
 
-from gpu_parity import record_comparison
+from gpu_parity import record_budget, record_comparison
 
 
 def failure(count, error="MetalParityFailed"):
@@ -23,6 +23,16 @@ class ParityReport(unittest.TestCase):
         for result in (failure(159), failure(161), failure(160, "DriverError")):
             with self.assertRaises(RuntimeError):
                 record_comparison(result, {}, False)
+
+    def test_record_multiply_budget(self):
+        report = ("metal-parity: PASS=false pixels=15360 mismatched=2 max_delta=3 mae=0.01\n"
+                  "multiply-gpu: PASS=false pixels=15360 over_budget=2 max_delta=3 max_excess=1 "
+                  "max_delta_mul0=1 max_delta_mul1=3 max_delta_mul2=2 mae=0.0100\n")
+        evidence = {}
+        record_budget(CompletedProcess([], 1, stdout=report), evidence)
+        self.assertEqual(evidence, {"multiply": {"multiply-gpu": dict(
+            PASS=False, pixels=15360, over_budget=2, max_delta=3, max_excess=1,
+            max_delta_mul0=1, max_delta_mul1=3, max_delta_mul2=2, mae=0.01)}})
 
 
 if __name__ == "__main__":

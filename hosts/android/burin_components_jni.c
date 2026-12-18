@@ -20,7 +20,7 @@ static jbyteArray bytes(JNIEnv *env, const char *s) {
 
 // The caller owns the frame, including all early returns and pending exceptions.
 static jboolean append_element(JNIEnv *env, jobject view, jmethodID append, const BurinElement *e,
-                               const BurinLayout *l) {
+                               const BurinLayout *l, const char *family) {
     const jint style[] = {
         (jint)e->foreground, (jint)e->background, (jint)e->border,
         e->font_size, e->weight, e->padding, e->gap, e->radius,
@@ -34,11 +34,16 @@ static jboolean append_element(JNIEnv *env, jobject view, jmethodID append, cons
     if (!value || (*env)->ExceptionCheck(env)) return JNI_FALSE;
     jsize n = sizeof(style) / sizeof(style[0]);
     jintArray fields = (*env)->NewIntArray(env, n);
-    if (!fields) return JNI_FALSE;
+    if (!fields || (*env)->ExceptionCheck(env)) return JNI_FALSE;
     (*env)->SetIntArrayRegion(env, fields, 0, n, style);
     if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    jbyteArray font = NULL;
+    if (family && *family) {
+        font = bytes(env, family);
+        if (!font || (*env)->ExceptionCheck(env)) return JNI_FALSE;
+    }
     (*env)->CallVoidMethod(env, view, append, (jint)e->role, (jint)e->id,
-                           text, value, fields);
+                           text, value, fields, font);
     return JNI_TRUE;
 }
 
@@ -46,7 +51,7 @@ JNIEXPORT jboolean JNICALL
 Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
     jclass cls = (*env)->GetObjectClass(env, view);
     if (!cls) return JNI_FALSE;
-    jmethodID append = (*env)->GetMethodID(env, cls, "append", "(II[B[B[I)V");
+    jmethodID append = (*env)->GetMethodID(env, cls, "append", "(II[B[B[I[B)V");
     if (!append) return JNI_FALSE;
 
     uint32_t count = 0;
@@ -56,8 +61,9 @@ Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
     if (!layouts) return JNI_FALSE;
     for (uint32_t i = 0; i < count; ++i) {
         const BurinElement *e = &tree[i];
-        if ((*env)->PushLocalFrame(env, 3) < 0) return JNI_FALSE;
-        jboolean ok = append_element(env, view, append, e, &layouts[i]);
+        const char *family = burin_ui_font_family(e);
+        if ((*env)->PushLocalFrame(env, family && *family ? 4 : 3) < 0) return JNI_FALSE;
+        jboolean ok = append_element(env, view, append, e, &layouts[i], family);
         (*env)->PopLocalFrame(env, NULL);
         if (!ok || (*env)->ExceptionCheck(env)) return JNI_FALSE;
     }

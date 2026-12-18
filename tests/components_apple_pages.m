@@ -10,6 +10,7 @@ typedef NSView View;
 typedef NSStackView Stack;
 #endif
 #include "burin_components.h"
+#import "../hosts/apple_component_fonts.h"
 
 @protocol Refresh
 - (void)render;
@@ -33,6 +34,10 @@ int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t coun
 }
 
 static uint32_t used;
+static const char *shellFamily = "Courier New";
+const char *burin_ui_font_family(const BurinElement *element) {
+    return element == &tree[1] && element->role == BURIN_TEXT ? shellFamily : NULL;
+}
 
 const BurinElement *burin_ui_elements(uint32_t *count) {
     *count = used;
@@ -138,6 +143,11 @@ static BOOL Check(enum Layout layout) {
     View *host = BurinCreateComponentView(nil);
     View *shell = FindLabel(host, @"Shell");
     if (!shell || !FindLabel(host, @"Before")) return NO;
+#if TARGET_OS_IOS
+    if (![[(UILabel *)shell font].familyName isEqualToString:@"Courier New"]) return NO;
+#else
+    if (![[(NSTextField *)shell font].familyName isEqualToString:@"Courier New"]) return NO;
+#endif
     [(id<Refresh>)host render];
     if (shell != FindLabel(host, @"Shell")) return NO;
     if (layout == Detached) {
@@ -152,6 +162,13 @@ static BOOL Check(enum Layout layout) {
     View *updated = FindLabel(host, @"Shell");
     if (!updated || (shell == updated) != (layout == Single)) return NO;
     if (layout == Siblings && !FindLabel(host, @"Sibling")) return NO;
+    if (layout == Single) {
+        shellFamily = "Helvetica";
+        [(id<Refresh>)host render];
+        View *refreshed = FindLabel(host, @"Shell");
+        shellFamily = "Courier New";
+        if (!refreshed || refreshed == updated) return NO;
+    }
     return FindLabel(host, @"After") && !FindLabel(host, @"Before");
 }
 

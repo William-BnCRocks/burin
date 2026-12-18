@@ -1192,6 +1192,7 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
     const cy = inst.rect[1] + half_h;
     const corner_r = std.math.clamp(inst.shadow_offset_x, 0.0, @min(half_w, half_h));
     const has_border = inst.border_width > 0.001 and inst.border_rgba[3] > 0.001;
+    const is_multiply = inst.multiplyBlendEnabled();
 
     const inv_rw = 1.0 / inst.rect[2];
     const inv_rh = 1.0 / inst.rect[3];
@@ -1221,14 +1222,31 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
             } else inst.fill_rgba;
 
             const pix_off = row_off + @as(usize, px) * 4;
-            if (tex_col[3] > 0.001) {
-                blendPixel(fb.pixels[pix_off..][0..4], tex_col, cov);
-            }
-            if (has_border) {
-                const inner_cov = std.math.clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
-                const ring_cov = @max(0.0, cov - inner_cov);
-                if (ring_cov > 0.001) {
-                    blendPixel(fb.pixels[pix_off..][0..4], inst.border_rgba, ring_cov);
+            if (is_multiply) {
+                var out_col: theme.Color = .{ 0.0, 0.0, 0.0, 0.0 };
+                if (tex_col[3] > 0.001) {
+                    out_col = porterDuffOverColor(out_col, tex_col, cov);
+                }
+                if (has_border) {
+                    const inner_cov = std.math.clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
+                    const ring_cov = @max(0.0, cov - inner_cov);
+                    if (ring_cov > 0.001) {
+                        out_col = porterDuffOverColor(out_col, inst.border_rgba, ring_cov);
+                    }
+                }
+                if (out_col[3] > 0.0001) {
+                    blendMultiplyPixel(fb.pixels[pix_off..][0..4], out_col, 1.0);
+                }
+            } else {
+                if (tex_col[3] > 0.001) {
+                    blendPixel(fb.pixels[pix_off..][0..4], tex_col, cov);
+                }
+                if (has_border) {
+                    const inner_cov = std.math.clamp(0.5 - (sd + inst.border_width), 0.0, 1.0);
+                    const ring_cov = @max(0.0, cov - inner_cov);
+                    if (ring_cov > 0.001) {
+                        blendPixel(fb.pixels[pix_off..][0..4], inst.border_rgba, ring_cov);
+                    }
                 }
             }
         }
@@ -1291,6 +1309,55 @@ fn blendPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
     dst[0] = floatToU8((src[0] * sa + dr * dst_w) * inv_out_a);
     dst[1] = floatToU8((src[1] * sa + dg * dst_w) * inv_out_a);
     dst[2] = floatToU8((src[2] * sa + db * dst_w) * inv_out_a);
+    dst[3] = floatToU8(out_a);
+}
+
+fn porterDuffOverColor(dst: theme.Color, src: theme.Color, coverage: f32) theme.Color {
+    const sa = std.math.clamp(src[3] * coverage, 0.0, 1.0);
+    if (sa <= 0.0001) return dst;
+    const inv_sa = 1.0 - sa;
+    const out_a = sa + dst[3] * inv_sa;
+    if (out_a <= 0.0001) return .{ 0.0, 0.0, 0.0, 0.0 };
+    const inv_out_a = 1.0 / out_a;
+    return .{
+        (src[0] * sa + dst[0] * dst[3] * inv_sa) * inv_out_a,
+        (src[1] * sa + dst[1] * dst[3] * inv_sa) * inv_out_a,
+        (src[2] * sa + dst[2] * dst[3] * inv_sa) * inv_out_a,
+        out_a,
+    };
+}
+
+/// W3C Compositing & Blending Level 1 `multiply` over Porter-Duff `source-over`
+/// on straight RGBA8 destination pixels:
+///   out_a = as + ab * (1 - as)
+///   Co * out_a = (Cs * Cb) * as * ab + Cs * as * (1 - ab) + Cb * ab * (1 - as)
+fn blendMultiplyPixel(dst: *[4]u8, src: theme.Color, coverage: f32) void {
+    const sa = std.math.clamp(src[3] * coverage, 0.0, 1.0);
+    if (sa <= 0.0) return;
+    const inv_sa = 1.0 - sa;
+
+    const dr = @as(f32, @floatFromInt(dst[0])) / 255.0;
+    const dg = @as(f32, @floatFromInt(dst[1])) / 255.0;
+    const db = @as(f32, @floatFromInt(dst[2])) / 255.0;
+    const da = @as(f32, @floatFromInt(dst[3])) / 255.0;
+
+    const out_a = sa + da * inv_sa;
+    if (out_a <= 1e-6) {
+        dst.* = .{ 0, 0, 0, 0 };
+        return;
+    }
+    const inv_da = 1.0 - da;
+    const sr = std.math.clamp(src[0], 0.0, 1.0);
+    const sg = std.math.clamp(src[1], 0.0, 1.0);
+    const sb = std.math.clamp(src[2], 0.0, 1.0);
+    const sa_da = sa * da;
+    const src_only = sa * inv_da;
+    const dst_only = da * inv_sa;
+    const inv_out_a = 1.0 / out_a;
+
+    dst[0] = floatToU8(((sr * dr) * sa_da + sr * src_only + dr * dst_only) * inv_out_a);
+    dst[1] = floatToU8(((sg * dg) * sa_da + sg * src_only + dg * dst_only) * inv_out_a);
+    dst[2] = floatToU8(((sb * db) * sa_da + sb * src_only + db * dst_only) * inv_out_a);
     dst[3] = floatToU8(out_a);
 }
 
@@ -1833,6 +1900,19 @@ test "magnified sprite cells sample only their own texel centers while plain ima
     };
     var pixels: [20 * 20 * 4]u8 = undefined;
     var fb = Framebuffer.init(20, 20, &pixels);
+
+    // At a large atlas coordinate a sub-ULP crop used to round to zero.
+    var strip: [320 * 4]u8 = undefined;
+    for (0..320) |i| strip[i * 4 ..][0..4].* = if (i == 300) blue else red;
+    var tiny = (try ia.uploadRgba(320, 1, &strip)).*;
+    tiny.x += 300;
+    tiny.w = 1;
+    tiny.sprite = true;
+    tiny.source_aspect = 4096;
+    const narrow = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 1, 32 }, &tiny, .cover).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    rasterizeWithAtlases(&fb, &.{narrow}, @splat(0), null, ia, null);
+    try std.testing.expectEqual(blue, Probe.at(&pixels, 0, 16));
+    ia.reset();
 
     // 4x2 sheet, red left and blue right. Cells share the unpadded seam.
     var sheet_px: [4 * 2 * 4]u8 = undefined;
@@ -2388,4 +2468,99 @@ test "tile coverage preserves offset shadows and excludes gradient metadata" {
     try std.testing.expectEqualSlices(u8, reference, actual);
     try std.testing.expectEqual(1, tiles);
     try std.testing.expectEqual(0, grid.queryTile(1, 2).len);
+}
+
+test "CPU image multiply matches W3C multiply + source-over reference pixels across alpha, ordering, overlap, and clip" {
+    const gpa = std.testing.allocator;
+    const ia = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(ia);
+    ia.reset();
+
+    const makeSolid = struct {
+        fn upload(atlas: *image_atlas_mod.ImageAtlas, rgba: [4]u8) !image_atlas_mod.ImageEntry {
+            var px: [4 * 4 * 4]u8 = undefined;
+            for (0..16) |i| px[i * 4 ..][0..4].* = rgba;
+            return (try atlas.uploadRgba(4, 4, &px)).*;
+        }
+    }.upload;
+
+    const e_opaque = try makeSolid(ia, .{ 128, 255, 102, 255 });
+    const e_partial = try makeSolid(ia, .{ 153, 51, 255, 102 });
+    const e_opaque_src2 = try makeSolid(ia, .{ 153, 51, 255, 255 });
+    const e_transparent = try makeSolid(ia, .{ 51, 255, 0, 0 });
+    const e_norm1 = try makeSolid(ia, .{ 51, 255, 204, 102 });
+    const e_mul_mid = try makeSolid(ia, .{ 153, 102, 204, 255 });
+    const e_norm3 = try makeSolid(ia, .{ 255, 0, 51, 102 });
+    const e_ov_a = try makeSolid(ia, .{ 153, 51, 255, 153 });
+    const e_ov_b = try makeSolid(ia, .{ 102, 204, 51, 102 });
+
+    var pix: [16 * 16 * 4]u8 = undefined;
+    var fb = Framebuffer.init(16, 16, &pix);
+    const center = (8 * 16 + 8) * 4;
+
+    // 1. Opaque colored destination + opaque colored source: Cs * Cb.
+    const q1 = image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_opaque, .stretch).toInstanceWithBlend(.multiply, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 1, 0);
+    rasterizeWithAtlases(&fb, &.{q1}, .{ 200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0, 1.0 }, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 100, 100, 20, 255 }, pix[center..][0..4]);
+
+    // 2. Partial source alpha (0.4) over opaque destination (0.8, 0.6, 0.4, 1.0).
+    const q2 = image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_partial, .stretch).toInstanceWithBlend(.multiply, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 2, 0);
+    rasterizeWithAtlases(&fb, &.{q2}, .{ 204.0 / 255.0, 153.0 / 255.0, 102.0 / 255.0, 1.0 }, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 171, 104, 102, 255 }, pix[center..][0..4]);
+
+    // 3. Opaque source over partial destination alpha (0.6).
+    const q3 = image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_opaque_src2, .stretch).toInstanceWithBlend(.multiply, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 3, 0);
+    rasterizeWithAtlases(&fb, &.{q3}, .{ 204.0 / 255.0, 153.0 / 255.0, 102.0 / 255.0, 153.0 / 255.0 }, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 135, 39, 163, 255 }, pix[center..][0..4]);
+
+    // 4. Partial source alpha (0.4) over partial destination alpha (0.8).
+    rasterizeWithAtlases(&fb, &.{q2}, .{ 204.0 / 255.0, 153.0 / 255.0, 102.0 / 255.0, 204.0 / 255.0 }, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 170, 99, 116, 224 }, pix[center..][0..4]);
+
+    // 5. Fully transparent source leaves translucent destination byte-for-byte unchanged.
+    const q5 = image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_transparent, .stretch).toInstanceWithBlend(.multiply, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 5, 0);
+    rasterizeWithAtlases(&fb, &.{q5}, .{ 204.0 / 255.0, 153.0 / 255.0, 102.0 / 255.0, 153.0 / 255.0 }, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 204, 153, 102, 153 }, pix[center..][0..4]);
+
+    // 6. Colored translucent source over fully transparent destination emits source straight RGBA.
+    rasterizeWithAtlases(&fb, &.{q2}, .{ 200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0, 0.0 }, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 153, 51, 255, 102 }, pix[center..][0..4]);
+
+    // 7. Mixed normal -> multiply -> normal ordering.
+    const seq = [_]instance.Instance{
+        image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_norm1, .stretch).toInstanceWithBlend(.normal, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 10, 0),
+        image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_mul_mid, .stretch).toInstanceWithBlend(.multiply, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 11, 1),
+        image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_norm3, .stretch).toInstanceWithBlend(.normal, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 12, 2),
+    };
+    rasterizeWithAtlases(&fb, &seq, .{ 204.0 / 255.0, 153.0 / 255.0, 102.0 / 255.0, 1.0 }, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 154, 47, 89, 255 }, pix[center..][0..4]);
+
+    // 8. Overlapping multiply images (A-only, overlap A->B, B-only) + clip + corner radius.
+    const ov = [_]instance.Instance{
+        image_atlas_mod.computeFittedImageQuad(.{ 1, 1, 12, 14 }, &e_ov_a, .stretch).toInstanceWithBlend(.multiply, 6.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, [4]f32{ 1, 1, 14, 14 }, 20, 0),
+        image_atlas_mod.computeFittedImageQuad(.{ 6, 0, 10, 16 }, &e_ov_b, .stretch).toInstanceWithBlend(.multiply, 0.0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, [4]f32{ 1, 1, 14, 14 }, 21, 1),
+    };
+    const bg: theme.Color = .{ 204.0 / 255.0, 204.0 / 255.0, 204.0 / 255.0, 1.0 };
+    rasterizeWithAtlases(&fb, &ov, bg, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &.{ 204, 204, 204, 255 }, pix[(0 * 16 + 8) * 4 ..][0..4]); // clipped out of B
+    try std.testing.expectEqualSlices(u8, &.{ 204, 204, 204, 255 }, pix[(1 * 16 + 1) * 4 ..][0..4]); // outside radius 6 corner of A
+    try std.testing.expectEqualSlices(u8, &.{ 155, 106, 204, 255 }, pix[(8 * 16 + 3) * 4 ..][0..4]); // A-only
+    try std.testing.expectEqualSlices(u8, &.{ 118, 98, 139, 255 }, pix[(8 * 16 + 8) * 4 ..][0..4]); // A then B overlap
+    try std.testing.expectEqualSlices(u8, &.{ 155, 188, 139, 255 }, pix[(8 * 16 + 13) * 4 ..][0..4]); // B-only
+
+    // 9. DamageRenderer matches full raster when toggling normal <-> multiply.
+    var dmg_pix: [16 * 16 * 4]u8 = undefined;
+    var dmg_fb = Framebuffer.init(16, 16, &dmg_pix);
+    var history: [1]instance.Instance = undefined;
+    var renderer = DamageRenderer{ .history = &history };
+    const norm_q = image_atlas_mod.computeFittedImageQuad(.{ 2, 2, 12, 12 }, &e_opaque, .stretch).toInstanceWithBlend(.normal, 0, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, 0, null, 1, 0);
+    _ = renderer.draw(&dmg_fb, &.{norm_q}, bg, null, ia, null);
+    const dmg_to_mul = renderer.draw(&dmg_fb, &.{q1}, bg, null, ia, null);
+    try std.testing.expect(dmg_to_mul.len > 0);
+    rasterizeWithAtlases(&fb, &.{q1}, bg, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &pix, &dmg_pix);
+    const dmg_to_norm = renderer.draw(&dmg_fb, &.{norm_q}, bg, null, ia, null);
+    try std.testing.expect(dmg_to_norm.len > 0);
+    rasterizeWithAtlases(&fb, &.{norm_q}, bg, null, ia, null);
+    try std.testing.expectEqualSlices(u8, &pix, &dmg_pix);
 }

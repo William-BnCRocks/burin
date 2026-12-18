@@ -52,6 +52,7 @@ constant uint KIND_SHARD        = 8u;
 constant uint FLAG_CLIP_ENABLED = 1u;
 constant uint FLAG_GRADIENT     = 2u;
 constant uint FLAG_SPECULAR_RIM = 4u;
+constant uint FLAG_BLEND_MULTIPLY = 32u;
 constant uint NUM_BANDS         = 8u;
 
 struct VsOut {
@@ -295,6 +296,9 @@ fragment float4 fs_main(
             if (ring > 0.001f) {
                 out_col = porter_duff_over(out_col, inst.border_rgba, ring);
             }
+        }
+        if ((inst.flags & FLAG_BLEND_MULTIPLY) != 0u) {
+            return float4(out_col.rgb * out_col.a, out_col.a);
         }
         return out_col;
     }

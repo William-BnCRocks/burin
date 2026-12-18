@@ -9,6 +9,21 @@
 extern "C" {
 #endif
 
+/* Copy 1..4096 logical-space instances on the surface UI thread. NULL, 0 restores kernel
+ * drawing. Returns 0 on success, a negative value on rejection (including raw on_frame surfaces). */
+#if defined(_WIN32)
+int burin_win32_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count);
+static inline int burin_desktop_set_surface_instances(uint32_t id, const BurinInstance *items, uint32_t count) {
+    return burin_win32_set_surface_instances(id, items, count) ? 0 : -1;
+}
+#elif defined(__APPLE__)
+int burin_macos_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count);
+#define burin_desktop_set_surface_instances burin_macos_set_surface_instances
+#elif defined(__linux__)
+int burin_linux_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count);
+#define burin_desktop_set_surface_instances burin_linux_set_surface_instances
+#endif
+
 /* Maximum concurrent top-level desktop window/panel surfaces per host runtime. */
 #define BURIN_DESKTOP_MAX_SURFACES     8U
 /* Maximum static status-bar / system-tray menu items. */

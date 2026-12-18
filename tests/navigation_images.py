@@ -3,6 +3,7 @@
 Requires the same pip dependencies as tests/component_media.py. Build the site first:
     zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false
 """
+import json
 import os
 import struct
 import sys
@@ -412,6 +413,7 @@ def reloads(browser, origin):
     page.go_back()
     expect(page).to_have_title("Other")
     previous = page.evaluate("history.state.burinEntry")
+    page.evaluate("sessionStorage.setItem('burin-history:' + location.origin + '/', '{invalid')")
     page.reload()
     ready(page)
     page.go_forward()
@@ -617,8 +619,9 @@ def overlong_link(browser, origin):
     }""", origin + "/other.html?" + "x" * 3000)
     expect(page).to_have_title("Other")
     ready(page)
-    # The navigation canceled the held requests.
-    held.clear()
+    # Finish the intercepted routes after the old document has left.
+    while held:
+        held.pop().abort()
     page.go_back()
     expect(page).to_have_title("Overview")
     ready(page)
@@ -993,7 +996,10 @@ def storage_failures(browser, origin):
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.route("**/assets/*.png", serve)
     key = "burin-history:" + origin + "/"
-    existing = [[f"e{i}", {"viewport": [0, i], "panes": []}] for i in range(2)]
+    existing = [
+        ["e0", {"viewport": [0, 120], "panes": [], "control": "1"}],
+        ["e1", {"viewport": [0, 340], "panes": [], "control": "2"}],
+    ]
 
     def transition(kind):
         page.evaluate(f"dispatchEvent(new PageTransitionEvent('{kind}', {{persisted: true}}))")
@@ -1027,22 +1033,34 @@ def storage_failures(browser, origin):
     page.evaluate("([key, records]) => sessionStorage.setItem(key, JSON.stringify(records))", [key, existing])
     revisit(900)
 
-    # A read blocked once, with writes still working, must not drop them.
-    page.evaluate("""() => {
-        const proto = Storage.prototype, get = proto.getItem;
-        window.blocked = 0;
-        proto.getItem = function () {
-            proto.getItem = get;
-            blocked++;
-            throw new DOMException("blocked", "SecurityError");
-        };
-    }""")
+    # A storage exception, even SyntaxError, says nothing about the stored JSON.
+    for name in ("SecurityError", "SyntaxError"):
+        page.evaluate("""([key, name]) => {
+            const proto = Storage.prototype;
+            const { getItem, setItem, removeItem } = proto;
+            window.calls = { reads: 0, writes: 0 };
+            proto.getItem = function (k) {
+                if (this !== sessionStorage || k !== key) return getItem.call(this, k);
+                calls.reads++;
+                if (name === "SyntaxError") throw new SyntaxError("blocked");
+                throw new DOMException("blocked", name);
+            };
+            for (const method of ["setItem", "removeItem"]) {
+                const original = proto[method];
+                proto[method] = function (k, ...args) {
+                    if (this === sessionStorage && k === key) calls.writes++;
+                    return original.call(this, k, ...args);
+                };
+            }
+            window.unpatch = () => Object.assign(proto, { getItem, setItem, removeItem });
+        }""", [key, name])
+        transition("pagehide")
+        calls = page.evaluate("unpatch(), calls")
+        assert calls == {"reads": 1, "writes": 0}, (name, calls)
+        assert json.loads(raw()) == existing
+        transition("pageshow")
     transition("pagehide")
-    assert page.evaluate("blocked") == 1
-    assert ids()[:2] == ["e0", "e1"], ids()
-    transition("pageshow")
-    transition("pagehide")
-    assert ids()[:2] == ["e0", "e1"], ids()
+    assert json.loads(raw())[:2] == existing
     assert overview in ids(), ids()
     transition("pageshow")
     print("blocked storage read passed")
@@ -1129,6 +1147,58 @@ def startup_focus(browser, origin):
     page.close()
 
 
+def bounded_drops(browser, origin):
+    # Entries left by a link after Back and Forward are dropped from storage.
+    # While writes fail those drops are held, and must stay bounded.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    cdp = page.context.new_cdp_session(page)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/assets/*.png", serve)
+    key = "burin-history:" + origin + "/"
+
+    def transition(kind):
+        page.evaluate(f"dispatchEvent(new PageTransitionEvent('{kind}', {{persisted: true}}))")
+
+    def drops():
+        # Held drops are the only records with a version and nothing else.
+        maps = cdp.send("Runtime.evaluate", {"expression": "Map.prototype"})["result"]["objectId"]
+        found = cdp.send("Runtime.queryObjects", {"prototypeObjectId": maps})["objects"]["objectId"]
+        return cdp.send("Runtime.callFunctionOn", {"objectId": found, "returnByValue": True, "functionDeclaration": """
+            function () {
+                const drop = v => v && typeof v === "object" && Object.keys(v).join() === "version";
+                return Math.max(0, ...this.map(m => [...m.values()].filter(drop).length));
+            }"""})["result"]["value"]
+
+    def click(title):
+        page.get_by_role("link", name=title, exact=True).evaluate("a => a.click()")
+        expect(page).to_have_title(title)
+
+    page.goto(origin + "/other.html")
+    ready(page)
+    click("Overview")
+    click("Other")
+    page.evaluate("""() => {
+        Storage.prototype.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
+    }""")
+    for _ in range(60):
+        page.go_back()
+        expect(page).to_have_title("Overview")
+        page.go_forward()
+        expect(page).to_have_title("Other")
+        click("Overview")
+        click("Other")
+        transition("pagehide")
+        transition("pageshow")
+    assert page.evaluate("key => sessionStorage.getItem(key)", key) is None
+    count = drops()
+    assert 0 < count <= 50, count
+    print("bounded drops passed")
+    assert not errors, errors
+    page.close()
+
+
 class Files(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Content-Security-Policy",
@@ -1161,6 +1231,7 @@ if __name__ == "__main__":
             lifecycle(browser, f"http://127.0.0.1:{server.server_port}")
             storage_failures(browser, f"http://127.0.0.1:{server.server_port}")
             startup_focus(browser, f"http://127.0.0.1:{server.server_port}")
+            bounded_drops(browser, f"http://127.0.0.1:{server.server_port}")
         finally:
             browser.close()
             server.shutdown()

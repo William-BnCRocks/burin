@@ -128,6 +128,16 @@ const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroid
 int     burin_android_session_set_gpu_mode(BurinAndroidSession *session, uint8_t enabled);
 uint8_t burin_android_session_is_gpu_mode(const BurinAndroidSession *session);
 BurinAtlasHandle  *burin_android_session_atlas(BurinAndroidSession *session);
+/* Borrows a caller-owned image atlas sampled by BURIN_INSTANCE_KIND_IMAGE instances (NULL unbinds).
+ * Keep it alive until unbound or the session is destroyed or re-initialized (both unbind), and
+ * mutate it only on the session thread between frames; the next step repaints on any bind, unbind,
+ * or generation change, even with unchanged instances. The host copies texels before GPU use and
+ * never destroys it, so the caller may destroy it once unbound. Returns 0, or -1 on an invalid
+ * session. */
+int     burin_android_session_set_image_atlas(
+    BurinAndroidSession         *session,
+    const BurinImageAtlasHandle *images
+);
 BurinMobileHandle *burin_android_session_mobile(BurinAndroidSession *session);
 int     burin_android_session_load_ttf(
     BurinAndroidSession *session,
@@ -255,6 +265,7 @@ const BurinInstance      *burin_android_host_instances(uint32_t *out_count);
 const BurinMobileRuntime *burin_android_host_runtime_state(void);
 int               burin_android_host_set_gpu_mode(uint8_t enabled);
 BurinAtlasHandle *burin_android_host_atlas(void);
+int               burin_android_host_set_image_atlas(const BurinImageAtlasHandle *images);
 int               burin_android_host_load_ttf(uint8_t weight, const uint8_t *ttf_bytes, uint32_t ttf_len);
 int               burin_android_host_load_system_fonts(void);
 BurinActionSurfaceHandle *burin_android_host_action_surface(void);

@@ -23,14 +23,14 @@ pub const Scroll = struct { offset: f32, max_offset: f32 };
 
 /// Start at the top, revealing the focused control if necessary.
 pub fn draw(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface) !void {
-    _ = try frame(app, state, vp, builder, actions, null, null, &.{});
+    _ = try frame(app, state, vp, builder, actions, null, null, &.{}, &.{});
 }
 
 /// Pass the previous offset plus the wheel or drag delta. Explicit scrolling
 /// takes precedence over focus, including while a textarea owns the keyboard.
 pub fn drawScrolled(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: f32) !Scroll {
     if (!std.math.isFinite(offset)) return error.InvalidScroll;
-    return frame(app, state, vp, builder, actions, offset, null, &.{});
+    return frame(app, state, vp, builder, actions, offset, null, &.{}, &.{});
 }
 
 /// One retained value per mounted component surface. No caller-owned node or
@@ -96,7 +96,7 @@ pub const ScrollState = struct {
 /// Retain scrolls alongside State and give Input.scroll_state the same pointer.
 /// Legacy draw/drawScrolled keep the single document scroll fallback.
 pub fn drawWithScroll(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: *ScrollState) !Scroll {
-    return frame(app, state, vp, builder, actions, null, scrolls, &.{});
+    return frame(app, state, vp, builder, actions, null, scrolls, &.{}, &.{});
 }
 
 const images = @import("image_atlas.zig");
@@ -104,10 +104,18 @@ const images = @import("image_atlas.zig");
 /// The renderer borrows this table only for the duration of the draw.
 pub const ImageAsset = struct { src: Text, entry: images.ImageEntry };
 
-/// The atlas backend uses normal blending. Missing entries, uneven sprite
-/// grids and unoccupied slots fall back to the accessible description.
+/// Supports normal and multiply image compositing via the atlas backend. Missing entries,
+/// uneven sprite grids and unoccupied slots fall back to the accessible description.
 pub fn drawWithImages(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: ?*ScrollState, assets: []const ImageAsset) !Scroll {
-    return frame(app, state, vp, builder, actions, null, scrolls, assets);
+    return frame(app, state, vp, builder, actions, null, scrolls, assets, &.{});
+}
+
+pub const FontAsset = @import("component_fonts.zig").FontAsset;
+
+/// Use the same family declarations as HTML. The caller parses static TTF bytes into
+/// resident storage once, independently of frame construction and image uploads.
+pub fn drawWithAssets(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: ?*ScrollState, assets: []const ImageAsset, fonts: []const FontAsset) !Scroll {
+    return frame(app, state, vp, builder, actions, null, scrolls, assets, fonts);
 }
 
 fn revealOffset(old: f32, top: f32, bottom: f32, height: f32) f32 {
@@ -116,7 +124,7 @@ fn revealOffset(old: f32, top: f32, bottom: f32, height: f32) f32 {
     return old;
 }
 
-fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32, retained: ?*ScrollState, assets: []const ImageAsset) !Scroll {
+fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32, retained: ?*ScrollState, assets: []const ImageAsset, fonts: []const FontAsset) !Scroll {
     try ui.validate(app);
     if (state.page >= app.pages.len) return error.InvalidPage;
     var area = try vp.usableRect();
@@ -127,6 +135,7 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     const palette = app.tokens orelse ui.Tokens{};
     var f: Frame = .{ .app = app, .state = state, .b = b, .focus_color = rgba(palette.focusColor()), .scale = vp.font_scale, .clip = b.currentClip().? };
     f.assets = assets;
+    f.fonts = fonts;
     f.viewport_clip = f.clip;
     f.previous = retained;
     f.next.area = f.clip;
@@ -199,6 +208,7 @@ const Frame = struct {
     app: ui.App,
     state: *const ui.State,
     assets: []const ImageAsset = &.{},
+    fonts: []const FontAsset = &.{},
     b: *kit.DrawBuilder,
     focus_color: theme.Color,
     scale: f32,
@@ -244,9 +254,9 @@ const Frame = struct {
             if (i > 0) nav_width += dp(ui.resolve(self.app, .nav, .{}).gap);
             nav_width += self.preferred(.{ .link = link });
         }
-        const beside = self.app.show_name and nav.len > 0 and w >= nav_width + gap + atlas.GlyphAtlas.measureWidth(self.app.name, self.px(dp(root.font_size)));
+        const beside = self.app.show_name and nav.len > 0 and w >= nav_width + gap + self.b.atlas.measureTextStyled(self.app.name, self.textStyle(root, .heading, .{}));
         const nav_w = if (beside) nav_width else w;
-        const brand = if (!self.app.show_name) 0 else try self.paragraph(self.app.name, x, y, if (beside) w - nav_w - gap else w, root);
+        const brand = if (!self.app.show_name) 0 else try self.paragraph(self.app.name, x, y, if (beside) w - nav_w - gap else w, self.textStyle(root, .heading, .{}), root.alignment);
         if (nav.len > 0) {
             const nav_y = if (beside or !self.app.show_name) y else y + brand + gap;
             const nav_h = try self.group(nav, .nav, .{}, x + w - nav_w, nav_y, nav_w);
@@ -301,10 +311,6 @@ const Frame = struct {
         return .{ .node = node, .style = style, .layout = arrangement };
     }
 
-    fn textWidth(self: *Frame, text: Text, r: ui.Resolved) f32 {
-        return self.b.atlas.measureWidthWeighted(text, self.px(dp(r.font_size)), if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular);
-    }
-
     fn preferred(self: *Frame, raw: ui.Node) f32 {
         const resolved = self.unwrap(raw) orelse return 0;
         const node = resolved.node;
@@ -338,7 +344,7 @@ const Frame = struct {
                 const img_w = if (self.lookup(img)) |entry|
                     if (img.width) |width| dp(width) else dp(img.height orelse entry.h) * entry.aspect()
                 else
-                    @max(dp(img.width orelse 0), self.textWidth(img.alt, r));
+                    @max(dp(img.width orelse 0), self.b.atlas.measureTextStyled(img.alt, self.textStyle(r, role, style)));
                 const cap_w: f32 = if (node == .figure and node.figure.caption.len != 0)
                     self.preferred(.{ .caption = node.figure.caption })
                 else
@@ -348,7 +354,7 @@ const Frame = struct {
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled => unreachable,
         };
-        return pad + self.textWidth(text, r);
+        return pad + self.b.atlas.measureTextStyled(text, self.textStyle(r, role, style));
     }
 
     fn group(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
@@ -426,7 +432,7 @@ const Frame = struct {
         self.track_index += slots;
         var focus_child: usize = 0;
         var offset: f32 = 0;
-        var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, s) else 0;
+        var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment) else 0;
         for (children, 0..) |child, i| {
             if (!across and (i > 0 or summary != null)) h += gap;
             const track = if (tracks.len == 0) ui.Track{} else tracks[i];
@@ -511,7 +517,7 @@ const Frame = struct {
         return null;
     }
 
-    fn media(self: *Frame, fig: ui.Figure, s: ui.Resolved, x: f32, y: f32, w: f32) anyerror!f32 {
+    fn media(self: *Frame, fig: ui.Figure, s: ui.Resolved, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
         const bounds = try self.box();
         const pad = padding(s, w);
         const inner = w - 2 * pad;
@@ -533,9 +539,9 @@ const Frame = struct {
                 .center => (inner - width) / 2,
                 .end => inner - width,
             };
-            if (self.paint and self.visible(y + pad, h)) try self.b.imageQuad(x + pad + dx, y + pad, width, h, &entry, if (img.fit == .cover) .cover else .contain, dp(s.radius), rgba(0xffffffff), rgba(0), 0, 0);
+            if (self.paint and self.visible(y + pad, h)) try self.b.imageQuadBlended(x + pad + dx, y + pad, width, h, &entry, if (img.fit == .cover) .cover else .contain, if (img.blend == .multiply) .multiply else .normal, dp(s.radius), rgba(0xffffffff), rgba(0), 0, 0);
         } else {
-            h = @max(dp(img.height orelse 0), try self.paragraph(img.alt, x + pad, y + pad, inner, s));
+            h = @max(dp(img.height orelse 0), try self.paragraph(img.alt, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment));
         }
         if (painted and overlay) try self.b.rectId(x, y, w, bounds.height, rgba(0), rgba(s.border), dp(s.border_width), dp(s.radius), 0);
         // Like <figcaption>, the caption follows the decorated media box and
@@ -552,8 +558,8 @@ const Frame = struct {
         const overrides = resolved.style;
         const role = ui.nodeRole(node);
         switch (node) {
-            .image => |img| return self.media(.{ .image = img }, ui.resolve(self.app, role, overrides), x, y, w),
-            .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), x, y, w),
+            .image => |img| return self.media(.{ .image = img }, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
+            .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), role, overrides, x, y, w),
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
             .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
             .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary, null),
@@ -600,8 +606,8 @@ const Frame = struct {
                 else => unreachable,
             };
             const mark = if (required) @min(w / 3, dp(s.font_size) * self.scale) else 0;
-            const lh = try self.paragraph(label, x, y, w - mark, s);
-            if (mark > 0) _ = try self.paragraph("*", x + w - mark, y, mark, s);
+            const lh = try self.paragraph(label, x, y, w - mark, self.textStyle(s, role, overrides), s.alignment);
+            if (mark > 0) _ = try self.paragraph("*", x + w - mark, y, mark, self.textStyle(s, role, overrides), s.alignment);
             top += lh + @max(4, dp(s.gap));
         }
         if (self.paint and self.visible(top, bounds.height)) {
@@ -616,7 +622,7 @@ const Frame = struct {
         }
         const center = node == .submit or node == .link;
         const content_y = if (self.paint and center) top + (bounds.height - bounds.text_height) / 2 else top + pad;
-        const text_h = try self.paragraph(value, x + pad, content_y, inner, s);
+        const text_h = try self.paragraph(value, x + pad, content_y, inner, self.textStyle(s, role, overrides), s.alignment);
         bounds.text_height = text_h;
         bounds.height = @max(if (id != 0) @as(f32, 44) else 0, dp(s.min_height), 2 * pad + text_h);
         if (!self.paint and id != 0 and id == self.state.focus) {
@@ -632,10 +638,21 @@ const Frame = struct {
         return y + h > self.clip[1] and y < self.clip[1] + self.clip[3];
     }
 
-    // Use the same atlas advances for measurement and painting. Always
-    // consume a whole codepoint, even when a single glyph exceeds the column.
-    fn paragraph(self: *Frame, s: Text, x: f32, y: f32, w: f32, r: ui.Resolved) !f32 {
-        const style: atlas.TextStyle = .{ .px_height = self.px(dp(r.font_size)), .color = rgba(r.foreground), .weight = if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular };
+    fn textStyle(self: *Frame, r: ui.Resolved, role: ui.Role, overrides: ui.Style) atlas.TextStyle {
+        const typography = ui.typography(self.app, role, overrides);
+        const px_height = self.px(dp(r.font_size));
+        const weight: atlas.FontWeight = if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular;
+        return .{
+            .px_height = px_height,
+            .color = rgba(r.foreground),
+            .weight = weight,
+            .face = FontAsset.resolve(self.fonts, typography.family, r.weight),
+            .tracking_px = (typography.letter_spacing orelse 0) * dp(px_height),
+        };
+    }
+
+    // Measure and paint with one resolved style.
+    fn paragraph(self: *Frame, s: Text, x: f32, y: f32, w: f32, style: atlas.TextStyle, alignment: ui.Align) !f32 {
         const line = style.lineHeightPx();
         var pos: usize = 0;
         var h: f32 = 0;
@@ -657,7 +674,7 @@ const Frame = struct {
             }
             if (self.paint and self.visible(y + h, line) and pos > start) {
                 const remaining = @max(0, w - self.b.atlas.measureTextStyled(s[start..pos], style));
-                const dx = switch (r.alignment) {
+                const dx = switch (alignment) {
                     .start => 0,
                     .center => remaining / 2,
                     .end => remaining,
@@ -1717,4 +1734,116 @@ test "missing narrow image sizes to its alternative before the next link" {
         count += 1;
     }
     try t.expectEqual(@as(usize, 3), count);
+}
+
+test "component fonts choose caller TTFs by family and preserve an unbound fallback" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const fonts = try t.allocator.alloc(FontAsset, 5);
+    defer t.allocator.free(fonts);
+    var bytes: [512]u8 = undefined;
+    const len = @import("ttf.zig").buildSyntheticTestTtf(&bytes);
+    const app: ui.App = .{
+        .name = "Test",
+        .show_name = false,
+        .font_faces = &.{
+            .{ .family = "Book", .src = "/book.ttf" },
+            .{ .family = "Book", .src = "/book-heavy.ttf", .weight = 800 },
+            .{ .family = "Display", .src = "/display.woff2" },
+            .{ .family = "Mono", .src = "/mono.ttf" },
+            .{ .family = "Extra", .src = "/extra.ttf" },
+        },
+        .tokens = .{ .body_font = "Book", .display_font = "Display" },
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .text = "AV" },
+            ui.styled(.{ .weight = 400, .font_size = 16 }, .{ .heading = "A" }),
+            ui.styled(.{ .font_family = "System", .weight = 800 }, .{ .text = "V" }),
+        } }},
+    };
+    for (app.font_faces, fonts) |face, *asset| try asset.initInPlace(face, bytes[0..len]);
+    @memset(&bytes, 0);
+    try t.expect(FontAsset.resolve(fonts, "book", 700) == &fonts[1].resident);
+    try t.expect(FontAsset.resolve(fonts, "Book", 600) == &fonts[0].resident);
+    try t.expect(FontAsset.resolve(fonts, null, 700) == null);
+    try t.expect(FontAsset.resolve(fonts, "Extra", 400) == &fonts[4].resident);
+    var storage: [256]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&storage, &theme.LIGHT, ga);
+    var actions = a11y.ActionSurface.init(1);
+    const vp = try viewport.ViewportMetrics.desktop(480, 400, 1);
+    _ = try drawWithAssets(app, &.{}, vp, &b, &actions, null, &.{}, fonts);
+    var body = false;
+    var heading = false;
+    var fallback = false;
+    for (ga.entries[0..ga.entry_count]) |entry| {
+        if (entry.key.codepoint == 'A') {
+            if (entry.key.face_id == fonts[0].resident.id) body = true;
+            if (entry.key.face_id == fonts[2].resident.id) heading = true;
+        }
+        if (entry.key.codepoint == 'V' and entry.key.weight == .bold and entry.key.face_id == 0) fallback = true;
+    }
+    try t.expect(body and heading and fallback);
+}
+
+test "native images propagate normal and multiply blend per instance while preserving order, fit, sprite, radius, and clip" {
+    const t = std.testing;
+    const inst_mod = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const px_a: [32 * 16 * 4]u8 = @splat(0xcc);
+    const px_b: [48 * 24 * 4]u8 = @splat(0x88);
+    const entry_a = (try img_atlas.uploadRgba(32, 16, &px_a)).*;
+    const entry_b = (try img_atlas.uploadRgba(48, 24, &px_b)).*;
+    const assets = [_]ImageAsset{
+        .{ .src = "/assets/a.png", .entry = entry_a },
+        .{ .src = "/assets/b.png", .entry = entry_b },
+    };
+    const cell: ui.Sprite = .{ .columns = 4, .rows = 3, .column = 2, .row = 1, .cell_width = 12, .cell_height = 8 };
+    const app: ui.App = .{
+        .name = "Blend",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .radius = 4 }, .{ .image = .{ .src = "/assets/a.png", .alt = "First", .width = 64, .blend = .normal } }),
+            ui.styled(.{ .radius = 8 }, .{ .figure = .{ .image = .{ .src = "/assets/b.png", .alt = "Second", .width = 96, .height = 32, .fit = .cover, .blend = .multiply, .sprite = cell }, .caption = "" } }),
+            ui.styled(.{ .radius = 5 }, .{ .image = .{ .src = "/assets/b.png", .alt = "Third", .width = 96, .height = 32, .fit = .contain, .blend = .normal, .sprite = cell } }),
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(320, 300, 1);
+    var buf: [256]inst_mod.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    var quads: [4]inst_mod.Instance = undefined;
+    var quad_count: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind == @backingInt(inst_mod.Kind.image)) {
+            quads[quad_count] = inst;
+            quad_count += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 3), quad_count);
+    try t.expect(!quads[0].multiplyBlendEnabled());
+    try t.expect(quads[1].multiplyBlendEnabled());
+    try t.expect(!quads[2].multiplyBlendEnabled());
+
+    // Preserve paint order, clip, radius, sprite UVs, and cover/contain fitting.
+    try t.expect(quads[0].z_order < quads[1].z_order and quads[1].z_order < quads[2].z_order);
+    try t.expect(quads[0].clipEnabled() and quads[1].clipEnabled() and quads[2].clipEnabled());
+    try t.expectEqual(@as(f32, 4), quads[0].shadow_offset_x);
+    try t.expectEqual(@as(f32, 8), quads[1].shadow_offset_x);
+    try t.expectEqual(@as(f32, 5), quads[2].shadow_offset_x);
+
+    const bx: f32 = @floatFromInt(entry_b.x);
+    const by: f32 = @floatFromInt(entry_b.y);
+    try t.expectEqual([4]f32{ bx + 24, by + 10, bx + 36, by + 14 }, quads[1].radii);
+    try t.expectEqual([4]f32{ bx + 24, by + 8, bx + 36, by + 16 }, quads[2].radii);
+    try t.expectEqual(@as(f32, 96), quads[1].rect[2]);
+    try t.expectEqual(@as(f32, 48), quads[2].rect[2]);
 }

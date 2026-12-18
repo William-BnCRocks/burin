@@ -57,6 +57,7 @@ const KIND_SHARD: u32 = 8u;
 const FLAG_CLIP_ENABLED: u32 = 1u;
 const FLAG_GRADIENT: u32 = 2u;
 const FLAG_SPECULAR_RIM: u32 = 4u;
+const FLAG_BLEND_MULTIPLY: u32 = 32u;
 const NUM_BANDS: u32 = 8u;
 
 struct VsOut {
@@ -280,6 +281,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             if (ring > 0.001) {
                 out_col = porter_duff_over(out_col, inst.border_rgba, ring);
             }
+        }
+        if ((inst.flags & FLAG_BLEND_MULTIPLY) != 0u) {
+            return vec4<f32>(out_col.rgb * out_col.a, out_col.a);
         }
         return out_col;
     }

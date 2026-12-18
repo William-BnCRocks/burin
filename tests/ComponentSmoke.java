@@ -1,6 +1,7 @@
 package com.burin.ui;
 
 import android.app.Activity;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.View;
@@ -13,6 +14,7 @@ import android.widget.EditText;
 import android.widget.TextView;
 
 import java.lang.reflect.Method;
+import java.util.Arrays;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -71,6 +73,7 @@ public final class ComponentSmoke extends Activity {
                 shape.getCornerRadius() != Math.round(14 * getResources().getDisplayMetrics().density))
             throw new AssertionError("stamp style");
         expectSubmission("Blue+%26+gold");
+        rejectedEditSurvivesFonts(field);
 
         // Simulate an independent model edit via the real JNI binding. Postmark's body id is 4.
         try {
@@ -88,6 +91,30 @@ public final class ComponentSmoke extends Activity {
         expectSubmission("changed");
         priorEditor = editor();
         recreate();
+    }
+
+    // A 4097-byte value exceeds the model's limit. Registering a font must not replace the
+    // rejected editor, and correcting it must unblock submission.
+    private void rejectedEditSurvivesFonts(EditText field) {
+        char[] chars = new char[4097];
+        Arrays.fill(chars, 'x');
+        String oversized = new String(chars);
+        field.setText(oversized);
+        field.setSelection(10, 20);
+        if (field.getError() == null) throw new AssertionError("oversized edit accepted");
+        root.registerFont("serif", Typeface.SERIF);
+        root.registerFont("serif", Typeface.SERIF);
+        if (field != editor() || !field.isAttachedToWindow() || !oversized.contentEquals(field.getText()) ||
+                field.getSelectionStart() != 10 || field.getSelectionEnd() != 20 || field.getError() == null)
+            throw new AssertionError("font registration replaced the rejected editor");
+        submitted = null;
+        find(root, "Send").performClick();
+        if (submitted != null) throw new AssertionError("rejected edit submitted");
+        field.setText("Blue & gold");
+        if (field.getError() != null) throw new AssertionError("corrected edit still rejected");
+        root.registerFont("serif", null);
+        if (field != editor()) throw new AssertionError("font removal replaced the editor");
+        expectSubmission("Blue+%26+gold");
     }
 
     @Override public Object onRetainNonConfigurationInstance() { return priorEditor; }

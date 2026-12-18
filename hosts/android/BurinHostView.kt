@@ -67,7 +67,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     /**
      * Last terminal presentation failure. Creating a new surface, replacing the session, re-attaching a
      * session whose admission was rejected, or an explicit [requestRedraw] after repair permits a retry.
-     * A watchdog fault caused by a stalled EGL worker clears itself once that worker unblocks and retires.
+     * A watchdog fault caused by a stalled EGL worker clears itself once that worker unblocks: presentation
+     * resumes on the same presenter if its blocked job succeeded, otherwise once that presenter retires.
      * Failure never finishes redraw waiters on an attached surface: only a post or swap that
      * includes them, surface loss, or session loss does.
      */
@@ -407,6 +408,17 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var instanceBuffer: ByteBuffer = ByteBuffer.allocateDirect(4096 * INSTANCE_STRIDE_BYTES).order(ByteOrder.nativeOrder())
     private val atlasBuffer: ByteBuffer = ByteBuffer.allocateDirect(1024 * 1024).order(ByteOrder.nativeOrder())
     private val atlasMeta = IntArray(3)
+    // Allocated on the first bound image atlas. Written only while the EGL worker is idle (READY)
+    // and any predecessor presenter has released, so no queued upload can still read it.
+    private var imageAtlasBuffer: ByteBuffer? = null
+    private val imageAtlasMeta = IntArray(4)
+    // Binding requested before the view created its own session; applied once on creation.
+    private var pendingImageAtlas: Long = 0L
+    // Non-zero atlas this view bound to the current session, with the native serial of that bind.
+    // An embedder session outlives the view's use of it, and surface detach keeps its binding, so
+    // it is unbound when relinquished, unless the embedder or another view has rebound it since.
+    private var installedImageAtlas: Long = 0L
+    private var installedImageBinding: Long = 0L
     private var surfacePxWidth: Int = 1
     private var surfacePxHeight: Int = 1
     private var surfaceDpr: Float = 1f
@@ -524,14 +536,18 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (prev != 0L) {
                 if (ownsNativeSession) {
                     nativeDestroy(prev)
-                } else if (surfaceAttached) {
-                    nativeSurfaceDetach(prev)
+                } else {
+                    if (installedImageAtlas != 0L) nativeReleaseImageAtlas(prev, installedImageAtlas, installedImageBinding)
+                    if (surfaceAttached) nativeSurfaceDetach(prev)
                 }
             }
+            installedImageAtlas = 0L
+            installedImageBinding = 0L
             surfaceAttached = false
             // Atlas generation numbers belong to one native session.
             gpuRenderer?.retire()
             systemFontsLoaded = false
+            pendingImageAtlas = 0L
             resetA11yProjectionState(notify = prev != 0L || sessionHandle != 0L)
         }
         sessionRemoved = sessionHandle == 0L && (prev != 0L || sessionRemoved)
@@ -557,6 +573,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (nativeHandle == 0L) {
             nativeHandle = nativeCreateWithMode(logicalW, logicalH, dpr, preferGpuInstanced && !requiresSyncRedrawCpu())
             ownsNativeSession = true
+            if (nativeHandle != 0L && pendingImageAtlas != 0L) {
+                val binding = nativeBindImageAtlas(nativeHandle, pendingImageAtlas)
+                if (binding > 0L) {
+                    installedImageAtlas = pendingImageAtlas
+                    installedImageBinding = binding
+                }
+                pendingImageAtlas = 0L
+            }
         }
         return nativeHandle
     }
@@ -745,16 +769,20 @@ class BurinHostView(context: Context) : SurfaceView(context),
         presentBitmap?.recycle()
         presentBitmap = null
         systemFontsLoaded = false
+        pendingImageAtlas = 0L
         resetA11yProjectionState(notify = false)
         val handle = nativeHandle
         if (handle != 0L) {
             nativeHandle = 0L
             if (ownsNativeSession) {
                 nativeDestroy(handle)
-            } else if (wasAttached) {
-                nativeSurfaceDetach(handle)
+            } else {
+                if (installedImageAtlas != 0L) nativeReleaseImageAtlas(handle, installedImageAtlas, installedImageBinding)
+                if (wasAttached) nativeSurfaceDetach(handle)
             }
         }
+        installedImageAtlas = 0L
+        installedImageBinding = 0L
     }
 
     fun onLifecycle(lifecycleState: Int) {
@@ -859,7 +887,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
                             renderer.state == BurinGles3Renderer.Admission.BUSY ||
                             redrawCompletions.hasPending())
                     var expired = waitingBefore && trackGpuWaitExpired()
+                    // Admission snapshot for the expiry decision, read before the count: the
+                    // worker counts a swap before publishing its end, so a settled admission is
+                    // never paired with a stale count. Only this thread starts jobs, so a
+                    // settled snapshot stays current; a BUSY one is resolved by onUnstalled.
+                    var admission = BurinGles3Renderer.Admission.BUSY
                     if (expired) {
+                        admission = renderer.state
                         // The worker may have completed a swap since the sample above:
                         // that is progress under a fresh budget, not a stall.
                         val latest = renderer.completedPresents
@@ -871,20 +905,26 @@ class BurinHostView(context: Context) : SurfaceView(context),
                         }
                     }
                     if (expired && redrawPending && !renderer.needsAttention &&
-                        renderer.state == BurinGles3Renderer.Admission.READY) {
+                        admission == BurinGles3Renderer.Admission.READY) {
                         // Admission just turned READY without a fence retry: submit
                         // now under a fresh budget instead of retiring a healthy presenter.
                         clearGpuWaitState()
                     } else if (expired) {
                         // Report the fault now, keeping every waiter. A presenter
-                        // blocked in init or swap resumes presentation once it
-                        // unblocks and retires. One idle without progress is an
+                        // blocked in init or swap keeps its EGL context: once that
+                        // job succeeds, presentation resumes on it, so a driver that
+                        // compiles pipelines on first use (software GLES takes many
+                        // seconds) is not sent back to a cold start. A failed job
+                        // retires it first. One idle without progress is an
                         // outage that needs a new surface, session or requestRedraw.
-                        val stalled = renderer.state == BurinGles3Renderer.Admission.BUSY
-                        if (renderer.retire()) gpuRenderer = null
+                        val stalled = admission == BurinGles3Renderer.Admission.BUSY
+                        if (!stalled && renderer.retire()) gpuRenderer = null
                         clearGpuWaitState()
                         failPresentation("GPU presentation watchdog expired")
-                        if (stalled) stalledRenderer = renderer
+                        if (stalled) {
+                            stalledRenderer = renderer
+                            renderer.onUnstalled { post { rendererUnstalled(renderer) } }
+                        }
                         return
                     }
                     if (redrawPending || renderer.needsAttention) {
@@ -964,6 +1004,36 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return nativeLoadTtf(handle, weight, ttfBytes)
     }
 
+    /**
+     * Binds a caller-owned `BurinImageAtlasHandle*` (`0L` unbinds) to the current native session,
+     * which borrows it and never destroys it. Mutate it only on this view's thread. Binding,
+     * unbinding or changing the generation repaints on the next frame. GPU frames use a copy.
+     *
+     * Destroy the atlas only after every borrowing session has unbound it or been destroyed,
+     * and no view holds a pending binding. Surface detach keeps the binding. [destroy] and
+     * [attachNativeSession] release only the binding this view installed. A later bind by an
+     * embedder or another view, even of the same handle, remains active.
+     *
+     * Before this view creates its own session it holds the binding for that session.
+     * Attaching an embedder session drops the pending binding.
+     * Returns 0, or -1 when no session exists or will be created by this view.
+     */
+    fun setImageAtlas(imageAtlasHandle: Long): Int {
+        val handle = nativeHandle
+        if (handle == 0L) {
+            if (!ownsNativeSession) return -1
+            pendingImageAtlas = imageAtlasHandle
+            return 0
+        }
+        pendingImageAtlas = 0L
+        val binding = nativeBindImageAtlas(handle, imageAtlasHandle)
+        if (binding < 0L) return -1
+        installedImageAtlas = imageAtlasHandle
+        installedImageBinding = if (imageAtlasHandle == 0L) 0L else binding
+        markRedrawPending()
+        return 0
+    }
+
     private fun fallbackToCpu(
         handle: Long,
         reason: String = "GPU presentation failed and CPU fallback was rejected"
@@ -997,6 +1067,24 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (stalledRenderer !== renderer) return
         stalledRenderer = null
         if (gpuRenderer === renderer) gpuRenderer = null
+        resumeAfterStall()
+    }
+
+    // Posted once the job a stalled presenter was blocked in has ended. If that
+    // stall caused the current fault and the job succeeded, presentation resumes
+    // on the same presenter without requestRedraw. A failed job retires it, and
+    // its retirement resumes on a fresh presenter.
+    private fun rendererUnstalled(renderer: BurinGpuPresenter) {
+        if (stalledRenderer !== renderer || gpuRenderer !== renderer || renderer.retiring) return
+        if (renderer.state != BurinGles3Renderer.Admission.READY || renderer.needsAttention) {
+            if (renderer.retire()) rendererRetired(renderer)
+            return
+        }
+        stalledRenderer = null
+        resumeAfterStall()
+    }
+
+    private fun resumeAfterStall() {
         if (nativeHandle == 0L || !surfaceExists || !surfaceAttached || lifecycleTerminated ||
             holder.surface?.isValid != true) return
         clearRecoveryState()
@@ -1032,6 +1120,17 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val atlasChanged = nativeCopyAtlasR8IfChanged(handle, renderer.uploadedAtlasGen, atlasBuffer, atlasMeta)
 
         if (atlasChanged < 0) return false
+        // A bound atlas that cannot be copied never degrades to the empty texture: no frame is
+        // submitted, the upload key stays, and the CPU fallback rasterizes the real image.
+        val imageChanged = copyImageAtlasIfChanged(handle, renderer)
+        if (imageChanged < 0) return false
+        val image = if (imageChanged == 0) null else BurinImageAtlasUpdate(
+            if (imageAtlasMeta[0] == 0) null else imageAtlasBuffer,
+            imageAtlasMeta[0],
+            imageAtlasMeta[1],
+            imageAtlasMeta[2],
+            imageAtlasMeta[3]
+        )
         var instCount = nativeCopyInstancesBytes(handle, instanceBuffer)
         if (instCount < -1) {
             val neededBytes = -instCount
@@ -1063,10 +1162,34 @@ class BurinHostView(context: Context) : SurfaceView(context),
             drawCount,
             if (atlasChanged == 1) atlasBuffer else null,
             atlasMeta,
+            image,
             presented = onPresented
         )
         redrawPending = false
         return true
+    }
+
+    // Returns 1 with imageAtlasMeta = {width, height, generation, binding} (width 0 = unbound),
+    // 0 when the presenter already holds this (binding, generation), or -1 on failure. Unchanged
+    // frames copy and allocate nothing; a fresh presenter starts at (0, 0) and re-uploads.
+    private fun copyImageAtlasIfChanged(handle: Long, renderer: BurinGpuPresenter): Int {
+        val binding = renderer.uploadedImageBinding
+        val gen = renderer.uploadedImageGen
+        var rc = nativeCopyImageAtlasIfChanged(handle, binding, gen, imageAtlasBuffer, imageAtlasMeta)
+        if (rc == -IMAGE_ATLAS_BYTES && imageAtlasBuffer == null) {
+            imageAtlasBuffer = try {
+                ByteBuffer.allocateDirect(IMAGE_ATLAS_BYTES).order(ByteOrder.nativeOrder())
+            } catch (_: OutOfMemoryError) {
+                return -1
+            }
+            rc = nativeCopyImageAtlasIfChanged(handle, binding, gen, imageAtlasBuffer, imageAtlasMeta)
+        }
+        if (rc != 1) return if (rc == 0) 0 else -1
+        val w = imageAtlasMeta[0]
+        val h = imageAtlasMeta[1]
+        if (w == 0) return 1
+        val pixels = imageAtlasBuffer ?: return -1
+        return if (w > 0 && h > 0 && w.toLong() * h * 4 <= pixels.capacity()) 1 else -1
     }
 
     private fun presentCurrentFramebufferResult(handle: Long): BurinCpuPresentResult {
@@ -1584,6 +1707,17 @@ class BurinHostView(context: Context) : SurfaceView(context),
         outDirectBuf: ByteBuffer,
         outMeta: IntArray
     ): Int
+    external fun nativeSetImageAtlas(handle: Long, imageAtlas: Long): Int
+    // Binds like nativeSetImageAtlas, returning the serial of this bind (> 0) or -1.
+    private external fun nativeBindImageAtlas(handle: Long, imageAtlas: Long): Long
+    private external fun nativeReleaseImageAtlas(handle: Long, expected: Long, binding: Long)
+    external fun nativeCopyImageAtlasIfChanged(
+        handle: Long,
+        lastBinding: Int,
+        lastGen: Int,
+        outDirectBuf: ByteBuffer?,
+        outMeta: IntArray
+    ): Int
     external fun nativeLoadSystemFonts(handle: Long): Int
     external fun nativeLoadTtf(handle: Long, weight: Int, ttfBytes: ByteArray): Int
     external fun nativeReplayCommandLog(handle: Long, wireBytes: ByteArray, outSummary: LongArray?): Int
@@ -1614,6 +1748,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         const val LIFECYCLE_TERMINATED = 3
         private const val INSTANCE_STRIDE_BYTES = 128
         private const val MAX_INSTANCE_BUFFER_BYTES = 16384 * INSTANCE_STRIDE_BYTES
+        private const val IMAGE_ATLAS_BYTES = 512 * 512 * 4
 
         /**
          * Binds a Tier 1 native Android View to Burin's stable `burin.node.<actionId>`
@@ -1693,6 +1828,15 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 }
 
+/** Image atlas snapshot for the EGL worker. `pixels == null` selects the empty texture. */
+private class BurinImageAtlasUpdate(
+    val pixels: ByteBuffer?,
+    val width: Int,
+    val height: Int,
+    val generation: Int,
+    val binding: Int
+)
+
 /**
  * One surface, one EGL owner. Even a signaled GL fence cannot guarantee that
  * Android's compositor has returned a buffer, so swap never runs on the UI
@@ -1717,10 +1861,18 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
         }
     var uploadedAtlasGen = 0
         private set
+    // Image atlas key of the texture this worker last uploaded successfully. A new presenter
+    // (session replacement, CPU fallback or EGL loss) starts at (0, 0) and therefore re-uploads.
+    var uploadedImageBinding = 0
+        private set
+    var uploadedImageGen = 0
+        private set
     val retiring: Boolean get() = worker.isShutdown
     // Runs on the worker once EGL is released, after any swap in flight.
     var retired: (() -> Unit)? = null
     @Volatile private var released = false
+    // Taken exactly once: by the worker when the job in flight ends, or by [onUnstalled].
+    private val unstalled = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
 
     init {
         enqueue { renderer.init(surface, vs, fs) }
@@ -1739,7 +1891,15 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
             }
             state = if (ok) BurinGles3Renderer.Admission.READY else BurinGles3Renderer.Admission.FAILED
             completion?.offer(ok && !retry)
+            unstalled.getAndSet(null)?.invoke()
         }
+    }
+
+    // Runs [callback] once the job in flight has ended: on the worker, or right here when it
+    // already has. Only the view's stall watchdog asks, so frames post no UI callbacks.
+    fun onUnstalled(callback: () -> Unit) {
+        unstalled.set(callback)
+        if (state != BurinGles3Renderer.Admission.BUSY && unstalled.compareAndSet(callback, null)) callback()
     }
 
     // Single producer on the view thread, exactly one snapshot outstanding.
@@ -1747,6 +1907,7 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
     // requested meanwhile.
     fun submit(pxW: Int, pxH: Int, logicalW: Float, logicalH: Float,
                instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray,
+               image: BurinImageAtlasUpdate? = null,
                completion: java.util.concurrent.ArrayBlockingQueue<Boolean>? = null,
                fenceTimeoutNs: Long = 0L, presented: (() -> Unit)? = null) {
         check(!retiring && state == BurinGles3Renderer.Admission.READY)
@@ -1763,6 +1924,12 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
                         atlas.limit(meta[0] * meta[1])
                         if (!renderer.uploadGlyphAtlasR8(meta[0], meta[1], atlas)) return@enqueue false
                         uploadedAtlasGen = meta[2]
+                    }
+                    if (image != null) {
+                        // A failed upload keeps the old key, fails this frame and never presents.
+                        if (!renderer.uploadImageAtlasRgba(image.width, image.height, image.pixels)) return@enqueue false
+                        uploadedImageBinding = image.binding
+                        uploadedImageGen = image.generation
                     }
                     retry = false
                     val ok = renderer.drawFrame(pxW, pxH, logicalW, logicalH, instances, count)
@@ -1797,12 +1964,13 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
 
     fun submitAndWait(pxW: Int, pxH: Int, logicalW: Float, logicalH: Float,
                       instances: ByteBuffer, count: Int, atlas: ByteBuffer?, meta: IntArray,
-                      timeoutMs: Long, keepWaiting: () -> Boolean = { false }): Boolean {
+                      timeoutMs: Long, image: BurinImageAtlasUpdate? = null,
+                      keepWaiting: () -> Boolean = { false }): Boolean {
         try {
             do {
                 if (retiring || state != BurinGles3Renderer.Admission.READY) return false
                 val result = java.util.concurrent.ArrayBlockingQueue<Boolean>(1)
-                submit(pxW, pxH, logicalW, logicalH, instances, count, atlas, meta,
+                submit(pxW, pxH, logicalW, logicalH, instances, count, atlas, meta, image,
                     completion = result, fenceTimeoutNs = TimeUnit.MILLISECONDS.toNanos(timeoutMs))
                 var posted: Boolean?
                 do {
@@ -1903,8 +2071,18 @@ private class BurinGles3Renderer {
     private var instanceVbo: Int = 0
     private var glyphAtlasTex: Int = 0
     private var imageAtlasTex: Int = 0
+    private var imageAtlasWidth: Int = 1
+    private var imageAtlasHeight: Int = 1
+    private val emptyImagePixel: ByteBuffer = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
     private var atlasWidth: Int = 1024
     private var atlasHeight: Int = 1024
+    // Size checks belong to the EGL surface: release() resets them, so a new surface re-checks.
+    private val bufferCycle = BurinBufferCycle()
+    // Created once; reads the current display and surface on each call.
+    private val querySurfaceSize = BurinBufferCycle.SizeQuery { out ->
+        EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, out, 0) &&
+            EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, out, 1)
+    }
 
     private var uViewport: Int = -1
     private var uGlyphAtlas: Int = -1
@@ -1999,15 +2177,50 @@ private class BurinGles3Renderer {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
-        val dummy = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, imageAtlasTex)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, dummy)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, emptyImagePixel)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        imageAtlasWidth = 1
+        imageAtlasHeight = 1
 
+        return true
+    }
+
+    // Straight RGBA8 texels, or null to restore the transparent 1x1 texture after unbind.
+    // GL reports allocation failure only through glGetError, so a stale flag is drained first.
+    fun uploadImageAtlasRgba(width: Int, height: Int, pixelsRgba: ByteBuffer?): Boolean {
+        if (display == EGL14.EGL_NO_DISPLAY || context == EGL14.EGL_NO_CONTEXT || imageAtlasTex == 0) return false
+        if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return false
+        var drained = 0
+        while (drained < 8 && GLES30.glGetError() != GLES30.GL_NO_ERROR) drained++
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, imageAtlasTex)
+        val w: Int
+        val h: Int
+        if (pixelsRgba == null || width <= 0 || height <= 0) {
+            w = 1
+            h = 1
+            emptyImagePixel.position(0)
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, 1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, emptyImagePixel)
+        } else {
+            w = width
+            h = height
+            pixelsRgba.position(0)
+            pixelsRgba.limit(width * height * 4)
+            if (width == imageAtlasWidth && height == imageAtlasHeight) {
+                GLES30.glTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelsRgba)
+            } else {
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, pixelsRgba)
+            }
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        if (GLES30.glGetError() != GLES30.GL_NO_ERROR) return false
+        imageAtlasWidth = w
+        imageAtlasHeight = h
         return true
     }
 
@@ -2042,8 +2255,32 @@ private class BurinGles3Renderer {
         instanceCount: Int
     ): Boolean {
         if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return false
+        // An EGL that dequeues the next buffer inside swap (the Android emulator's) hands the
+        // first frame after a resize a buffer of the old size, which the compositor crops.
+        // Present the frame top-aligned in it once per target change, then draw a fresh buffer.
+        if (bufferCycle.stale(pxW, pxH, querySurfaceSize)) {
+            encodeFrame(bufferCycle.bufferHeight - pxH, pxW, pxH, logicalW, logicalH, instances, instanceCount)
+            if (!EGL14.eglSwapBuffers(display, surface)) return false
+        }
+        encodeFrame(0, pxW, pxH, logicalW, logicalH, instances, instanceCount)
+        val fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+        if (fence == 0L) return false
+        fences[nextSlot] = fence
+        nextSlot = (nextSlot + 1) % fences.size
+        // Buffer swap implicitly flushes the frame and its completion fence.
+        return EGL14.eglSwapBuffers(display, surface)
+    }
 
-        GLES30.glViewport(0, 0, pxW.coerceAtLeast(1), pxH.coerceAtLeast(1))
+    private fun encodeFrame(
+        viewportY: Int,
+        pxW: Int,
+        pxH: Int,
+        logicalW: Float,
+        logicalH: Float,
+        instances: ByteBuffer,
+        instanceCount: Int
+    ) {
+        GLES30.glViewport(0, viewportY, pxW.coerceAtLeast(1), pxH.coerceAtLeast(1))
         GLES30.glClearColor(0.067f, 0.075f, 0.090f, 1.0f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
@@ -2058,7 +2295,7 @@ private class BurinGles3Renderer {
             GLES30.glUseProgram(program)
             GLES30.glUniform2f(uViewport, logicalW.coerceAtLeast(1f), logicalH.coerceAtLeast(1f))
             GLES30.glUniform2f(uGlyphAtlasSize, atlasWidth.toFloat(), atlasHeight.toFloat())
-            GLES30.glUniform2f(uImageAtlasSize, 1f, 1f)
+            GLES30.glUniform2f(uImageAtlasSize, imageAtlasWidth.toFloat(), imageAtlasHeight.toFloat())
 
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glyphAtlasTex)
@@ -2076,15 +2313,75 @@ private class BurinGles3Renderer {
                 instances,
                 GLES30.GL_STREAM_DRAW
             )
-            GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLES, 0, 6, instanceCount)
+            val basePos = instances.position()
+            var hasMultiply = false
+            for (i in 0 until instanceCount) {
+                if (isMultiplyImage(instances, basePos, i)) {
+                    hasMultiply = true
+                    break
+                }
+            }
+            if (!hasMultiply) {
+                GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLES, 0, 6, instanceCount)
+            } else {
+                var runStart = 0
+                while (runStart < instanceCount) {
+                    if (isMultiplyImage(instances, basePos, runStart)) {
+                        bindInstanceAttribOffset(runStart)
+                        // Pass 1: RGB = Cs*as * (Cb*ab) + (Cb*ab)*(1-as), A = ab.
+                        GLES30.glBlendFuncSeparate(
+                            GLES30.GL_DST_COLOR,
+                            GLES30.GL_ONE_MINUS_SRC_ALPHA,
+                            GLES30.GL_ZERO,
+                            GLES30.GL_ONE
+                        )
+                        GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLES, 0, 6, 1)
+                        // Pass 2: RGB = Cs*as*(1-ab) + RGB1, A = as + ab*(1-as).
+                        GLES30.glBlendFuncSeparate(
+                            GLES30.GL_ONE_MINUS_DST_ALPHA,
+                            GLES30.GL_ONE,
+                            GLES30.GL_ONE,
+                            GLES30.GL_ONE_MINUS_SRC_ALPHA
+                        )
+                        GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLES, 0, 6, 1)
+                        GLES30.glBlendFuncSeparate(
+                            GLES30.GL_SRC_ALPHA,
+                            GLES30.GL_ONE_MINUS_SRC_ALPHA,
+                            GLES30.GL_ONE,
+                            GLES30.GL_ONE_MINUS_SRC_ALPHA
+                        )
+                        runStart += 1
+                    } else {
+                        var runEnd = runStart + 1
+                        while (runEnd < instanceCount && !isMultiplyImage(instances, basePos, runEnd)) {
+                            runEnd += 1
+                        }
+                        bindInstanceAttribOffset(runStart)
+                        GLES30.glDrawArraysInstanced(GLES30.GL_TRIANGLES, 0, 6, runEnd - runStart)
+                        runStart = runEnd
+                    }
+                }
+                bindInstanceAttribOffset(0)
+            }
             GLES30.glBindVertexArray(0)
         }
-        val fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
-        if (fence == 0L) return false
-        fences[nextSlot] = fence
-        nextSlot = (nextSlot + 1) % fences.size
-        // Buffer swap implicitly flushes the frame and its completion fence.
-        return EGL14.eglSwapBuffers(display, surface)
+    }
+
+    private fun isMultiplyImage(instances: ByteBuffer, basePos: Int, idx: Int): Boolean {
+        val off = basePos + idx * 128
+        return instances.get(off + 112).toInt() == 6 &&
+            instances.get(off + 113).toInt() == 0 &&
+            instances.get(off + 114).toInt() == 0 &&
+            instances.get(off + 115).toInt() == 0 &&
+            (instances.get(off + 116).toInt() and 32) != 0
+    }
+
+    private fun bindInstanceAttribOffset(baseInstance: Int) {
+        val baseByte = baseInstance * 128
+        for (loc in 0..6) {
+            GLES30.glVertexAttribPointer(loc, 4, GLES30.GL_FLOAT, false, 128, baseByte + loc * 16)
+        }
+        GLES30.glVertexAttribIPointer(7, 4, GLES30.GL_UNSIGNED_INT, 128, baseByte + 112)
     }
 
     fun release() {
@@ -2101,11 +2398,14 @@ private class BurinGles3Renderer {
         }
         fences.fill(0L)
         nextSlot = 0
+        bufferCycle.reset()
         program = 0
         vao = 0
         instanceVbo = 0
         glyphAtlasTex = 0
         imageAtlasTex = 0
+        imageAtlasWidth = 1
+        imageAtlasHeight = 1
         if (display != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
@@ -2157,6 +2457,40 @@ private class BurinGles3Renderer {
                 }
             }
         }
+    }
+}
+
+/**
+ * Decides, per EGL surface, when drawFrame must present one extra frame into a back buffer of
+ * the previous size. Each target size is queried once after it becomes the target, whether its
+ * buffer turned out stale or not, so returning to an earlier stale size is checked again. A
+ * failed query decides nothing and is retried on the next frame. Allocates nothing per frame.
+ */
+internal class BurinBufferCycle {
+    fun interface SizeQuery { fun query(out: IntArray): Boolean }
+
+    private val size = IntArray(2)
+    private var checkedWidth = 0
+    private var checkedHeight = 0
+
+    /** Height of the stale buffer, valid after [stale] returned true. */
+    val bufferHeight: Int get() = size[1]
+
+    fun stale(pxW: Int, pxH: Int, query: SizeQuery): Boolean {
+        if (checkedWidth == pxW && checkedHeight == pxH) return false
+        if (!query.query(size)) {
+            // An intervening target may have received a new buffer despite the failed query.
+            reset()
+            return false
+        }
+        checkedWidth = pxW
+        checkedHeight = pxH
+        return size[0] != pxW || size[1] != pxH
+    }
+
+    fun reset() {
+        checkedWidth = 0
+        checkedHeight = 0
     }
 }
 
