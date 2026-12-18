@@ -623,7 +623,8 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
                     }
                     const dots = "...";
                     const dots_w = self.atlas.measureWidthWeighted(dots, px_height, .regular);
-                    if (dots_w >= w) {
+                    if (dots_w > w) return;
+                    if (dots_w == w) {
                         try self.emitTextChecked(dots, x, y, px_height, color, base_clip);
                         return;
                     }
@@ -891,7 +892,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
         }
 
         pub fn badge(self: *Self, x: f32, y: f32, label: []const u8, accent: theme.Color) !void {
-            const tw = atlas_mod.GlyphAtlas.measureWidth(label, 12);
+            const tw = self.atlas.measureWidthWeighted(label, 12, .regular);
             const w = tw + 20.0;
             try self.push(.{
                 .rect = .{ x, y, w, 24.0 },
@@ -1076,7 +1077,7 @@ pub fn DrawBuilderFor(comptime AtlasField: type) type {
             });
 
             const pad_x: f32 = 12.0;
-            const trailing_w: f32 = if (trailing.len > 0) @min(w * 0.35, atlas_mod.GlyphAtlas.measureWidth(trailing, 12) + 22.0) else 0.0;
+            const trailing_w: f32 = if (trailing.len > 0) @min(w * 0.35, self.atlas.measureWidthWeighted(trailing, 11, .regular) + 22.0) else 0.0;
             const text_w = @max(16.0, w - pad_x * 2.0 - if (trailing_w > 0.0) trailing_w + 8.0 else 0.0);
 
             if (subtitle.len > 0) {
@@ -1717,5 +1718,37 @@ test "imageQuadBlended encodes normal and multiply flags while preserving order 
         try std.testing.expect(inst.clipEnabled());
         try std.testing.expectEqual([4]f32{ 2, 3, 120, 80 }, inst.clip_rect);
         try std.testing.expectEqual(@as(u32, @intCast(i)), inst.z_order);
+    }
+}
+
+test "variable width controls honor uploaded advances and UTF-8 ellipsis boundaries" {
+    const ga = try std.testing.allocator.create(atlas_mod.GlyphAtlas);
+    defer std.testing.allocator.destroy(ga);
+    ga.initInPlace();
+    _ = try ga.uploadGlyphR8('i', 12, .regular, 1, 1, 17, &.{255}, 1);
+    _ = try ga.uploadGlyphR8('i', 11, .regular, 1, 1, 19, &.{255}, 1);
+    var buf: [32]instance.Instance = undefined;
+    const dark = theme.resolve(true);
+    var ui = DrawBuilder.init(&buf, dark, ga);
+    try ui.badge(0, 0, "ii", dark.accent);
+    try std.testing.expectEqual(54, buf[0].rect[2]);
+    const row = ui.len;
+    try ui.listRow(0, 0, 400, 40, 0, "", "", "ii", false, false);
+    try std.testing.expectEqual(60, buf[row + 1].rect[2]);
+
+    const label = "·—🙂WWWW";
+    const dots = ga.measureWidthWeighted("...", 12, .regular);
+    ui.len = 0;
+    const generation = ga.generation;
+    try ui.textBox(0, 0, dots - 0.01, 16, label, 12, dark.accent, .ellipsis, 0);
+    try std.testing.expectEqual(0, ui.len);
+    try std.testing.expectEqual(generation, ga.generation);
+    const cps = [_]u21{ '·', '—', '🙂' };
+    for ([_][]const u8{ "", "·", "·—", "·—🙂" }, 0..) |prefix, n| {
+        ui.len = 0;
+        const width = ga.measureWidthWeighted(prefix, 12, .regular) + dots;
+        try ui.textBox(0, 0, width, 16, label, 12, dark.accent, .ellipsis, 0);
+        try std.testing.expectEqual(n + 3, ui.len);
+        for (buf[0..ui.len], 0..) |glyph, i| try std.testing.expectEqual(if (i < n) cps[i] else @as(u21, '.'), glyph.glyphCodepoint());
     }
 }
