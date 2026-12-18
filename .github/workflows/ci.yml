@@ -97,7 +97,7 @@ jobs:
       - name: Exercise GTK controls against the Zig application
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libgtk-3-dev xvfb xauth
+          sudo apt-get install -y libgtk-3-dev xvfb xauth fonts-dejavu-core
           zig build components -Doptimize=ReleaseSmall -Dsluice=false -j2
           cc -Iinclude -Wall -Wextra -Werror tests/components_gtk.c hosts/linux/burin_components_gtk.c \
             zig-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/component-test"
@@ -117,7 +117,7 @@ jobs:
           zig build navigation test-components -Dsluice=false -j2
           python3 -m venv "$RUNNER_TEMP/burin-browser"
           . "$RUNNER_TEMP/burin-browser/bin/activate"
-          python -m pip install playwright==1.56.0
+          python -m pip install playwright==1.56.0 Pillow==13.0.0 fonttools==4.69.1 brotli==1.2.1
           cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/components_probe.c \
             zig-out/lib/libburin-components.a -o "$RUNNER_TEMP/component-probe"
           BURIN_COMPONENT_PROBE="$RUNNER_TEMP/component-probe" CHROME="$(command -v google-chrome)" python tests/navigation.py
@@ -126,6 +126,12 @@ jobs:
           zig build navigation verify-wasm -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false -j2
           zig build navigation -Dcomponent-app=tests/scroll_regions.zig -Dout-dir=regions -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_layout.py
+          zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/navigation_images.py
+          zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=media -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/component_media.py zig-out/media
+          zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=mounted -Dbase-path=./ -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/component_media.py zig-out/mounted --mounted
           zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > "$RUNNER_TEMP/choices.html"
           CHROME="$(command -v google-chrome)" python tests/fragments.py "$RUNNER_TEMP/choices.html"
       - name: Run hostile consumer smoke tests (1MB stack)

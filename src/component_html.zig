@@ -102,6 +102,17 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
             .heading => |s| try element(out, item, "h1", s),
             .title => |s| try element(out, item, "h2", s),
             .text => |s| try element(out, item, "p", s),
+            .image => |img| try media(out, item, img),
+            .figure => |fig| {
+                try out.writeAll("<figure>");
+                try media(out, item, fig.image);
+                if (fig.caption.len != 0) {
+                    try out.writeAll("<figcaption>");
+                    try escape(out, fig.caption);
+                    try out.writeAll("</figcaption>");
+                }
+                try out.writeAll("</figure>");
+            },
             .caption => |s| try element(out, item, "small", s),
             .card => |items| {
                 try out.writeAll("<article");
@@ -240,6 +251,42 @@ fn link(out: *Writer, item: ui.Link, navigation: bool) !void {
 
 fn identity(out: *Writer, id: u32) !void {
     try out.print(" data-burin-id=\"{d}\"", .{id});
+}
+
+fn media(out: *Writer, item: Item, img: ui.Image) !void {
+    try out.writeAll(if (img.sprite == null) "<img" else "<svg");
+    try item.attributeStyle(out);
+    try attribute(out, "data-burin-fit", @tagName(img.fit));
+    if (img.blend != .normal) try attribute(out, "data-burin-blend", @tagName(img.blend));
+    if (img.width) |w| try out.print(" width=\"{d}\"", .{w});
+    if (img.height) |h| try out.print(" height=\"{d}\"", .{h});
+    if (img.sprite) |grid| {
+        if (img.alt.len == 0) {
+            try out.writeAll(" aria-hidden=\"true\"");
+        } else {
+            try out.writeAll(" role=\"img\"");
+            try attribute(out, "aria-label", img.alt);
+        }
+        const w: u32 = grid.cell_width;
+        const h: u32 = grid.cell_height;
+        try out.print(" viewBox=\"0 0 {d} {d}\"", .{ w, h });
+        try attribute(out, "preserveAspectRatio", if (img.fit == .cover) "xMidYMid slice" else "xMidYMid meet");
+        // A nested viewport clips neighbours even in contain's letterbox.
+        // Clipping happens after filtering, so a smoothed sheet has already
+        // blended neighbouring texels into the cell's edges, and mipmapped
+        // downscales blend whole regions. Nearest sampling takes every pixel
+        // whose centre lies in the cell from the cell alone, at any scale.
+        // The tradeoff is blocky magnification and aliased downscales instead
+        // of smooth ones. The attribute is a presentation hint, not inline
+        // style, so it needs no CSP allowance.
+        try out.print("><svg width=\"{d}\" height=\"{d}\" overflow=\"hidden\"><image x=\"-{d}\" y=\"-{d}\" width=\"{d}\" height=\"{d}\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\"", .{ w, h, w * grid.column, h * grid.row, w * grid.columns, h * grid.rows });
+        try attribute(out, "href", img.src);
+        try out.writeAll("/></svg></svg>");
+    } else {
+        try attribute(out, "src", img.src);
+        try attribute(out, "alt", img.alt);
+        try out.writeAll(">");
+    }
 }
 
 fn element(out: *Writer, item: Item, comptime tag: Text, value: Text) !void {
@@ -396,6 +443,20 @@ fn keyAttribute(out: *Writer, key: Cursor) !void {
 pub fn stylesheet(app: ui.App, out: *Writer) !void {
     try ui.validate(app);
     try out.writeAll(@embedFile("components.css"));
+    for (app.font_faces) |face| {
+        try out.print("@font-face{{font-family:\"{s}\";src:url(\"{s}\");font-weight:{d}", .{ face.family, face.src, face.weight });
+        if (face.max_weight) |last| if (last != face.weight) {
+            try out.print(" {d}", .{last});
+        };
+        try out.writeAll(if (face.italic) ";font-style:italic;" else ";font-style:normal;");
+        try out.writeAll("font-display:swap;}\n");
+    }
+    const brand = ui.typography(app, .heading, .{});
+    if (brand.family != null or brand.letter_spacing != null) {
+        try out.writeAll(".burin header b{");
+        try writeTypography(out, brand);
+        try out.writeAll("}\n");
+    }
     if (app.max_width) |width| {
         try out.writeAll(".burin :is(header,.workspace){width:100%;");
         if (width > 0) try out.print("max-width:{d}px;", .{width});
@@ -416,21 +477,22 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
     const palette = app.tokens orelse ui.Tokens{};
     try out.print(".burin :focus-visible{{outline-color:#{x:0>8};}}\n", .{palette.focusColor()});
     inline for (.{
-        .{ ui.Role.app, ".burin" },                      .{ ui.Role.nav, ".burin nav" },
-        .{ ui.Role.page, ".burin main" },                .{ ui.Role.panel, ".burin aside" },
-        .{ ui.Role.column, ".burin .column" },           .{ ui.Role.row, ".burin .row" },
-        .{ ui.Role.card, ".burin article" },             .{ ui.Role.heading, ".burin h1" },
-        .{ ui.Role.title, ".burin h2" },                 .{ ui.Role.text, ".burin p" },
-        .{ ui.Role.caption, ".burin small" },            .{ ui.Role.link, ".burin a" },
-        .{ ui.Role.form, ".burin form" },                .{ ui.Role.textarea, ".burin textarea" },
-        .{ ui.Role.submit, ".burin button" },            .{ ui.Role.input, ".burin input:where(:not([type=\"checkbox\"]))" },
-        .{ ui.Role.select, ".burin select" },            .{ ui.Role.checkbox, ".burin input:where([type=\"checkbox\"])" },
-        .{ ui.Role.disclosure, ".burin details" },       .{ ui.Role.alert, ".burin [role=\"alert\"]" },
+        .{ ui.Role.app, ".burin" },                           .{ ui.Role.nav, ".burin nav" },
+        .{ ui.Role.page, ".burin main" },                     .{ ui.Role.panel, ".burin aside" },
+        .{ ui.Role.column, ".burin .column" },                .{ ui.Role.row, ".burin .row" },
+        .{ ui.Role.card, ".burin article" },                  .{ ui.Role.heading, ".burin h1" },
+        .{ ui.Role.title, ".burin h2" },                      .{ ui.Role.text, ".burin [data-burin-fit],.burin p" },
+        .{ ui.Role.caption, ".burin :is(small,figcaption)" }, .{ ui.Role.link, ".burin a" },
+        .{ ui.Role.form, ".burin form" },                     .{ ui.Role.textarea, ".burin textarea" },
+        .{ ui.Role.submit, ".burin button" },                 .{ ui.Role.input, ".burin input:where(:not([type=\"checkbox\"]))" },
+        .{ ui.Role.select, ".burin select" },                 .{ ui.Role.checkbox, ".burin input:where([type=\"checkbox\"])" },
+        .{ ui.Role.disclosure, ".burin details" },            .{ ui.Role.alert, ".burin [role=\"alert\"]" },
         .{ ui.Role.status, ".burin [role=\"status\"]" },
     }) |entry| {
         try out.writeAll(entry[1]);
-        try declarations(out, entry[0], ui.resolve(app, entry[0], .{}));
+        try declarations(app, out, entry[0], .{});
     }
+    try checkboxLabel(app, out, null, .{});
     for (app.navigation) |l| try linkStyle(app, out, l, .{});
     for (app.pages, 0..) |page, index| {
         var cursor = Cursor{ .scope = index };
@@ -453,7 +515,8 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             try out.writeAll(".burin [");
             try keyAttribute(out, key);
             try out.writeAll("]");
-            try declarations(out, role, ui.resolve(app, role, item.style));
+            try declarations(app, out, role, item.style);
+            if (item.node == .checkbox) try checkboxLabel(app, out, key, item.style);
             if (item.layout) |layout| try writeLayout(out, key, role, layout);
         }
         switch (item.node) {
@@ -522,21 +585,163 @@ fn linkStyle(app: ui.App, out: *Writer, l: ui.Link, overrides: ui.Style) !void {
     const style = ui.linkOverrides(app, l, overrides);
     if (std.meta.eql(style, ui.Style{})) return;
     try out.print(".burin [data-burin-id=\"{d}\"]", .{l.id});
-    try declarations(out, .link, ui.resolve(app, .link, style));
+    try declarations(app, out, .link, style);
 }
 
-fn declarations(out: *Writer, role: ui.Role, r: ui.Resolved) !void {
+fn writeTypography(out: *Writer, font: ui.Typography) Writer.Error!void {
+    if (font.family) |family| try out.print("font-family:\"{s}\",system-ui,sans-serif;", .{family});
+    if (font.letter_spacing) |spacing| try out.print("letter-spacing:{d}em;", .{spacing});
+}
+
+// The visible checkbox label is the enclosing label's text, not the box.
+// Carry only typography there so decoration stays on the box alone.
+fn checkboxLabel(app: ui.App, out: *Writer, key: ?Cursor, overrides: ui.Style) !void {
+    const font = ui.typography(app, .checkbox, overrides);
+    if (font.family == null and font.letter_spacing == null) return;
+    try out.writeAll(".burin label:has(>");
+    if (key) |k| {
+        try out.writeAll("[");
+        try keyAttribute(out, k);
+        try out.writeAll("]");
+    } else try out.writeAll("input:where([type=\"checkbox\"])");
+    try out.writeAll("){");
+    try writeTypography(out, font);
+    try out.writeAll("}\n");
+}
+
+fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !void {
+    const r = ui.resolve(app, role, overrides);
     try out.print("{{color:#{x:0>8};background-color:#{x:0>8};border:{d}px solid #{x:0>8};", .{
         r.foreground, r.background, r.border_width, r.border,
     });
     try out.print("font-size:{d}px;font-weight:{d};padding:{d}px;gap:{d}px;border-radius:{d}px;min-height:{d}px;text-align:{s};", .{
         r.font_size, r.weight, r.padding, r.gap, r.radius, r.min_height, @tagName(r.alignment),
     });
+    try writeTypography(out, ui.typography(app, role, overrides));
     switch (role) {
         .row, .nav, .link => try out.print("justify-content:{s};", .{@tagName(r.alignment)}),
         else => {},
     }
     try out.writeAll("}\n");
+}
+
+test "app font assets, role families and per-node tracking are optional" {
+    const t = std.testing;
+    var buf: [24000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    var app: ui.App = .{
+        .name = "Archive",
+        .tokens = .{ .body_font = "Book", .display_font = "Display" },
+        .font_faces = &.{ .{ .family = "Book", .src = "/fonts/book.woff2", .weight = 200, .max_weight = 800 }, .{ .family = "Display", .src = "/fonts/display.woff2", .weight = 700 } },
+        .styles = &.{.{ .role = .heading, .style = .{ .letter_spacing = -0.045 } }},
+        .pages = &.{.{ .title = "Index", .path = "/", .children = &.{
+            ui.styled(.{ .font_family = "Book", .letter_spacing = 0 }, .{ .heading = "First" }),
+        } }},
+    };
+    try stylesheet(app, &out);
+    for ([_]Text{
+        "@font-face{font-family:\"Book\";src:url(\"/fonts/book.woff2\");font-weight:200 800;",
+        "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.045em;",
+        "font-family:\"Book\",system-ui,sans-serif;letter-spacing:0em;",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+    out = Writer.fixed(&buf);
+    app.font_faces = &.{.{ .family = "Book", .src = "/../bad" }};
+    try t.expectError(error.InvalidPath, stylesheet(app, &out));
+    app.font_faces = &.{.{ .family = "Book", .src = "/font", .weight = 700, .max_weight = 400 }};
+    try t.expectError(error.InvalidStyle, stylesheet(app, &out));
+    app.font_faces = &.{};
+    app.tokens = .{ .body_font = "Bad\"Name" };
+    try t.expectError(error.InvalidStyle, stylesheet(app, &out));
+    try t.expectEqual(0, out.buffered().len);
+}
+
+test "sidebar headings yield to custom typography, tokens propagate with precedence and invalid spacing fails cleanly" {
+    const t = std.testing;
+    var buf: [24000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    const default_app: ui.App = .{
+        .name = "Archive",
+        .pages = &.{.{ .title = "Index", .path = "/", .children = &.{.{ .text = "Body" }} }},
+        .panel = &.{.{ .title = "Tools" }},
+    };
+    try stylesheet(default_app, &out);
+    const base_css = out.buffered();
+    try t.expect(std.mem.find(u8, base_css, ".burin :where(aside > h2) { font-family: Georgia, serif }") != null);
+    try t.expect(std.mem.find(u8, base_css, ".burin aside > h2") == null);
+    const default_h2_pos = std.mem.find(u8, base_css, ".burin h2{") orelse return error.MissingStyle;
+    const default_h2 = std.mem.sliceTo(base_css[default_h2_pos..], '}');
+    try t.expect(std.mem.find(u8, default_h2, "font-family:") == null);
+
+    out = Writer.fixed(&buf);
+    const body_only: ui.App = .{
+        .name = "Archive",
+        .tokens = .{ .body_font = "Book" },
+        .pages = &.{.{ .title = "Index", .path = "/", .children = &.{ .{ .heading = "Main" }, .{ .title = "Sub" }, .{ .text = "Copy" } } }},
+        .panel = &.{.{ .title = "Tools" }},
+    };
+    try stylesheet(body_only, &out);
+    const body_css = out.buffered();
+    for ([_]Text{ ".burin{", ".burin header b{", ".burin h1{", ".burin h2{", ".burin p{" }) |selector| {
+        const pos = std.mem.find(u8, body_css, selector) orelse return error.MissingStyle;
+        const rule = std.mem.sliceTo(body_css[pos..], '}');
+        try t.expect(std.mem.find(u8, rule, "font-family:\"Book\",system-ui,sans-serif;") != null);
+    }
+
+    out = Writer.fixed(&buf);
+    var app: ui.App = .{
+        .name = "Archive",
+        .tokens = .{ .body_font = "Book", .display_font = "Display" },
+        .styles = &.{
+            .{ .role = .heading, .style = .{ .letter_spacing = -0.03 } },
+            .{ .role = .title, .style = .{ .font_family = "Editorial", .letter_spacing = 0.02 } },
+        },
+        .pages = &.{.{ .title = "Index", .path = "/", .children = &.{
+            .{ .heading = "Main" },
+            .{ .title = "Sub" },
+            .{ .text = "Copy" },
+        } }},
+        .panel = &.{
+            .{ .title = "Sidebar" },
+            ui.styled(.{ .font_family = "Mono", .letter_spacing = 0 }, .{ .title = "Override" }),
+        },
+    };
+    try stylesheet(app, &out);
+    const css = out.buffered();
+    const sidebar_default_pos = std.mem.find(u8, css, ".burin :where(aside > h2) { font-family: Georgia, serif }") orelse return error.MissingStyle;
+    const h2_pos = std.mem.find(u8, css, ".burin h2{") orelse return error.MissingStyle;
+    const override_pos = std.mem.find(u8, css, ".burin [data-burin-style=\"1-1\"]{") orelse return error.MissingStyle;
+    try t.expect(sidebar_default_pos < h2_pos and h2_pos < override_pos);
+
+    const expected = [_][2]Text{
+        .{ ".burin header b{", "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.03em;" },
+        .{ ".burin h1{", "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.03em;" },
+        .{ ".burin h2{", "font-family:\"Editorial\",system-ui,sans-serif;letter-spacing:0.02em;" },
+        .{ ".burin p{", "font-family:\"Book\",system-ui,sans-serif;" },
+        .{ ".burin [data-burin-style=\"1-1\"]{", "font-family:\"Mono\",system-ui,sans-serif;letter-spacing:0em;" },
+    };
+    for (expected) |entry| {
+        const pos = std.mem.find(u8, css, entry[0]) orelse return error.MissingStyle;
+        const rule = std.mem.sliceTo(css[pos..], '}');
+        try t.expect(std.mem.find(u8, rule, entry[1]) != null);
+    }
+    const p_pos = std.mem.find(u8, css, ".burin p{") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(css[p_pos..], '}'), "letter-spacing:") == null);
+
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        const bad_rules = [_]ui.Rule{.{ .role = .title, .style = .{ .letter_spacing = bad } }};
+        app.styles = &bad_rules;
+        app.panel = &.{};
+        out = Writer.fixed(&buf);
+        try t.expectError(error.InvalidStyle, stylesheet(app, &out));
+        try t.expectEqual(0, out.buffered().len);
+
+        app.styles = &.{};
+        const bad_panel = [_]ui.Node{ui.styled(.{ .letter_spacing = bad }, .{ .title = "Bad" })};
+        app.panel = &bad_panel;
+        out = Writer.fixed(&buf);
+        try t.expectError(error.InvalidStyle, stylesheet(app, &out));
+        try t.expectEqual(0, out.buffered().len);
+    }
 }
 
 test "external stylesheet covers every route, merged links and individual controls" {
@@ -799,6 +1004,61 @@ test "new roles and disclosure descendants share stylesheet preorder" {
     try std.testing.expect(std.mem.find(u8, out.buffered(), " style=") == null);
 }
 
+test "checkbox role and node typography reach the visible label without repeating box decoration" {
+    const t = std.testing;
+    const children = [_]ui.Node{.{ .form = .{ .action = "/save", .children = &.{
+        ui.styled(.{ .font_family = "Serif", .letter_spacing = 0, .background = 0x112233ff }, .{ .checkbox = .{ .id = 1, .name = "check", .label = "Check" } }),
+        ui.styled(.{ .foreground = 0x060606ff }, .{ .link = .{ .id = 2, .path = "/", .label = "Home" } }),
+        ui.styled(.{ .foreground = 0x070707ff }, .{ .text = "After" }),
+        .{ .input = .{ .id = 3, .name = "text", .label = "Text" } },
+    } } }};
+    var app: ui.App = .{
+        .name = "Type",
+        .styles = &.{.{ .role = .checkbox, .style = .{ .font_family = "Mono", .letter_spacing = 0.04 } }},
+        .pages = &.{.{ .path = "/", .title = "Type", .children = &children }},
+    };
+    var buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    const css = out.buffered();
+    const role_label = ".burin label:has(>input:where([type=\"checkbox\"])){font-family:\"Mono\",system-ui,sans-serif;letter-spacing:0.04em;}\n";
+    const node_label = ".burin label:has(>[data-burin-style=\"0-1\"]){font-family:\"Serif\",system-ui,sans-serif;letter-spacing:0em;}\n";
+    const box_role = std.mem.find(u8, css, ".burin input:where([type=\"checkbox\"]){") orelse return error.MissingStyle;
+    const role_pos = std.mem.find(u8, css, role_label) orelse return error.MissingLabelStyle;
+    const node_pos = std.mem.find(u8, css, node_label) orelse return error.MissingLabelStyle;
+    try t.expect(box_role < role_pos and role_pos < node_pos);
+    try t.expectEqual(2, std.mem.count(u8, css, "label:has("));
+    // The box keeps its own decoration and typography exactly once.
+    try t.expectEqual(1, std.mem.count(u8, css, "background-color:#112233ff;"));
+    const box_pos = std.mem.find(u8, css, ".burin [data-burin-style=\"0-1\"]{") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(css[box_pos..], '}'), "font-family:\"Serif\"") != null);
+    // Following nodes keep their preorder keys and their own typography.
+    const link_pos = std.mem.find(u8, css, ".burin [data-burin-id=\"2\"]{color:#060606ff;") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(css[link_pos..], '}'), "font-family:") == null);
+    try t.expect(std.mem.find(u8, css, ".burin [data-burin-style=\"0-3\"]{color:#070707ff;") != null);
+    const input_pos = std.mem.find(u8, css, ".burin input:where(:not([type=\"checkbox\"])){") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(css[input_pos..], '}'), "font-family:") == null);
+
+    out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    for ([_]Text{
+        "<label><input type=\"checkbox\" data-burin-style=\"0-1\" data-burin-id=\"1\" name=\"check\" value=\"on\">Check</label>",
+        "<a href=\"/\" data-burin-id=\"2\" data-burin-nav>Home</a>",
+        "<p data-burin-style=\"0-3\">After</p>",
+        "<label>Text<input type=\"text\" data-burin-id=\"3\" name=\"text\" value=\"\"></label>",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    // Without checkbox typography no label rule is emitted.
+    app.styles = &.{};
+    const plain = [_]ui.Node{.{ .form = .{ .action = "/save", .children = &.{
+        ui.styled(.{ .foreground = 0x010101ff }, .{ .checkbox = .{ .id = 1, .name = "check", .label = "Check" } }),
+    } } }};
+    app.pages = &.{.{ .path = "/", .title = "Type", .children = &plain }};
+    out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "label:has(") == null);
+}
+
 test "custom tracks use the same layout in a page and a routed view" {
     const child = ui.Node{ .column = &.{ .{ .text = "One" }, .{ .text = "Two" } } };
     var group = ui.arrangeRuntime(.{ .tracks = &.{ .{}, .{ .weight = 2, .min = 50, .max = 220 } }, .height = .{ .fixed = 480 }, .scroll = true }, &child);
@@ -848,4 +1108,81 @@ test "active link emphasis reaches navigation and page CSS without defeating ove
     }
     app.styles = &.{.{ .role = .link, .style = .{ .weight = 400 } }};
     try std.testing.expectEqual(400, ui.resolve(app, .link, ui.linkOverrides(app, active, .{})).weight);
+}
+
+test "images, figures and non-square sprites share script-free document and view parity" {
+    const t = std.testing;
+    const app: ui.App = .{
+        .name = "Media",
+        .styles = &.{.{ .role = .caption, .style = .{ .foreground = 0x224466ff, .font_size = 13 } }},
+        .pages = &.{.{ .path = "/", .title = "Gallery", .children = &.{
+            .{ .image = .{ .src = "/assets/dot.png", .alt = "" } },
+            .{ .image = .{ .src = "/assets/icons.png", .alt = "", .width = 32, .height = 16, .sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0, .cell_width = 16, .cell_height = 8 } } },
+            .{ .figure = .{ .image = .{ .src = "assets/hero.png", .alt = "A <B> & \"C\" 'D'", .width = 120, .height = 60, .fit = .cover, .blend = .multiply }, .caption = "Cap <1> & \"2\" '3'" } },
+            .{ .figure = .{ .image = .{ .src = "/assets/sheet.png", .alt = "Cell <3,2> & \"last\"", .width = 96, .height = 32, .fit = .cover, .sprite = .{ .columns = 4, .rows = 3, .column = 3, .row = 2, .cell_width = 24, .cell_height = 16 } } } },
+        } }},
+    };
+    var doc_buf: [8192]u8 = undefined;
+    var doc_out = Writer.fixed(&doc_buf);
+    try documentWithOptions(app, &.{}, &doc_out, .{});
+    try t.expect(std.mem.find(u8, doc_out.buffered(), "<script") == null);
+
+    var view_buf: [4096]u8 = undefined;
+    var view_out = Writer.fixed(&view_buf);
+    try t.expectEqualStrings("Gallery", try view(app, "/", &view_out));
+
+    const marker = "<main data-burin-view>";
+    const start = (std.mem.find(u8, doc_out.buffered(), marker) orelse return error.MissingMain) + marker.len;
+    const end = std.mem.find(u8, doc_out.buffered()[start..], "</main>") orelse return error.MissingMainEnd;
+    try t.expectEqualStrings(view_out.buffered(), doc_out.buffered()[start..][0..end]);
+
+    const expected =
+        "<img data-burin-fit=\"contain\" src=\"/assets/dot.png\" alt=\"\">" ++
+        "<svg data-burin-fit=\"contain\" width=\"32\" height=\"16\" aria-hidden=\"true\" viewBox=\"0 0 16 8\" preserveAspectRatio=\"xMidYMid meet\"><svg width=\"16\" height=\"8\" overflow=\"hidden\"><image x=\"-16\" y=\"-0\" width=\"32\" height=\"8\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\" href=\"/assets/icons.png\"/></svg></svg>" ++
+        "<figure><img data-burin-fit=\"cover\" data-burin-blend=\"multiply\" width=\"120\" height=\"60\" src=\"assets/hero.png\" alt=\"A &lt;B&gt; &amp; &quot;C&quot; &#39;D&#39;\"><figcaption>Cap &lt;1&gt; &amp; &quot;2&quot; &#39;3&#39;</figcaption></figure>" ++
+        "<figure><svg data-burin-fit=\"cover\" width=\"96\" height=\"32\" role=\"img\" aria-label=\"Cell &lt;3,2&gt; &amp; &quot;last&quot;\" viewBox=\"0 0 24 16\" preserveAspectRatio=\"xMidYMid slice\"><svg width=\"24\" height=\"16\" overflow=\"hidden\"><image x=\"-72\" y=\"-32\" width=\"96\" height=\"48\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\" href=\"/assets/sheet.png\"/></svg></svg></figure>";
+    try t.expectEqualStrings(expected, view_out.buffered());
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, view_out.buffered(), "<figcaption>"));
+
+    var css_buf: [16384]u8 = undefined;
+    var css_out = Writer.fixed(&css_buf);
+    try stylesheet(app, &css_out);
+    const cap_sel = ".burin :is(small,figcaption){";
+    const cap_pos = std.mem.find(u8, css_out.buffered(), cap_sel) orelse return error.MissingFigcaptionStyle;
+    const cap_rule = std.mem.sliceTo(css_out.buffered()[cap_pos..], '}');
+    try t.expect(std.mem.find(u8, cap_rule, "color:#224466ff;") != null);
+    try t.expect(std.mem.find(u8, cap_rule, "font-size:13px;font-weight:600;") != null);
+}
+
+test "media shares text role styles with empty wrappers and preserves explicit overrides" {
+    const bitmap: ui.Node = .{ .image = .{ .src = "/photo.webp", .alt = "Photo" } };
+    const sprite: ui.Node = .{ .figure = .{ .image = .{
+        .src = "/icons.webp",
+        .alt = "Icon",
+        .sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0 },
+    } } };
+    var app: ui.App = .{
+        .name = "Media",
+        .tokens = .{ .body_font = "Book" },
+        .pages = &.{.{ .path = "/", .title = "Media", .children = &.{
+            bitmap, ui.styled(.{}, bitmap), sprite, ui.styled(.{}, sprite), ui.styled(.{ .radius = 3 }, sprite),
+        } }},
+    };
+    var buf: [16384]u8 = undefined;
+    for ([_]Text{ "border-radius:0px;", "border-radius:12px;" }) |radius| {
+        var out = Writer.fixed(&buf);
+        try stylesheet(app, &out);
+        var css = std.mem.splitSequence(u8, out.buffered(), ".burin [data-burin-fit],.burin p{");
+        _ = css.first();
+        const rules = css.next() orelse return error.MissingMediaRule;
+        const base = std.mem.sliceTo(rules, '}');
+        try std.testing.expect(std.mem.find(u8, base, radius) != null);
+        inline for (.{ "1", "2", "3" }) |n| {
+            const key = ".burin [data-burin-style=\"0-" ++ n ++ "\"]{";
+            const pos = std.mem.find(u8, rules, key) orelse return error.MissingMediaStyle;
+            const local = std.mem.sliceTo(rules[pos + key.len ..], '}');
+            if (n[0] == '3') try std.testing.expect(std.mem.find(u8, local, "border-radius:3px;") != null) else try std.testing.expectEqualStrings(base, local);
+        }
+        app.styles = &.{.{ .role = .text, .style = .{ .radius = 12 } }};
+    }
 }

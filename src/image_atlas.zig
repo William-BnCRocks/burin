@@ -23,6 +23,10 @@ pub const ImageFit = enum(u8) {
 pub const FittedImageQuad = struct {
     rect: [4]f32,
     uv: [4]f32,
+    /// Quad-space span `t` may sample, as `[lo_x, lo_y, 1 - hi_x, 1 - hi_y]`.
+    /// Carried in the image instance's otherwise unused `shadow_rgba` lane,
+    /// marked by `FLAG_IMAGE_TAPS`. The zero default leaves `t` unconstrained.
+    taps: [4]f32 = @splat(0),
 
     pub fn toInstance(
         self: FittedImageQuad,
@@ -40,11 +44,13 @@ pub const FittedImageQuad = struct {
             flags |= instance.Instance.FLAG_CLIP_ENABLED;
             clip = cr;
         }
+        if (!std.mem.allEqual(f32, &self.taps, 0)) flags |= instance.Instance.FLAG_IMAGE_TAPS;
         return .{
             .rect = self.rect,
             .radii = self.uv,
             .fill_rgba = tint,
             .border_rgba = border_color,
+            .shadow_rgba = self.taps,
             .border_width = border_width,
             .shadow_offset_x = @max(0.0, corner_radius),
             .clip_rect = clip,
@@ -63,11 +69,48 @@ pub const ImageEntry = struct {
     y: u16 = 0,
     w: u16 = 0,
     h: u16 = 0,
+    /// Logical width/height for a sprite viewport. The packed texel
+    /// rectangle stays unchanged when the sheet uses a different ratio.
+    source_aspect: ?f32 = null,
+    /// A cell sliced from a sheet. Its neighbors share an unpadded edge,
+    /// so bilinear taps stay on this rectangle's own texel centers.
+    sprite: bool = false,
+
+    pub fn aspect(self: ImageEntry) f32 {
+        if (self.source_aspect) |ratio| if (std.math.isFinite(ratio) and ratio > 0) return ratio;
+        return @as(f32, @floatFromInt(@max(1, self.w))) / @as(f32, @floatFromInt(@max(1, self.h)));
+    }
 };
 
 /// Computes the destination screen quad `[x, y, w, h]` and atlas UV box `[u_min, v_min, u_max, v_max]`
 /// for rendering `entry` inside `dst_rect` using `fit` (`.stretch`, `.cover`, or `.contain`).
+/// Sprite cells also carry their texel-center span; the UV box itself is never shrunk.
 pub fn computeFittedImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) FittedImageQuad {
+    var quad = fitImageQuad(dst_rect, entry, fit);
+    if (entry.sprite) quad.taps = spriteTaps(entry, quad.uv);
+    return quad;
+}
+
+/// Maps the first and last texel centers of `entry` into the quad space of `uv`.
+/// Cropped axes whose centers fall outside the box clamp to a no-op 0 or 1,
+/// and a one-texel axis collapses onto its single center.
+fn spriteTaps(entry: *const ImageEntry, uv: [4]f32) [4]f32 {
+    const x0: f32 = @floatFromInt(entry.x);
+    const y0: f32 = @floatFromInt(entry.y);
+    const sw: f32 = @max(1.0, @as(f32, @floatFromInt(entry.w)));
+    const sh: f32 = @max(1.0, @as(f32, @floatFromInt(entry.h)));
+    const uw = uv[2] - uv[0];
+    const vh = uv[3] - uv[1];
+    if (!(uw > 0.0 and vh > 0.0)) return @splat(0);
+    return .{
+        std.math.clamp((x0 + 0.5 - uv[0]) / uw, 0.0, 1.0),
+        std.math.clamp((y0 + 0.5 - uv[1]) / vh, 0.0, 1.0),
+        1.0 - std.math.clamp((x0 + sw - 0.5 - uv[0]) / uw, 0.0, 1.0),
+        1.0 - std.math.clamp((y0 + sh - 0.5 - uv[1]) / vh, 0.0, 1.0),
+    };
+}
+
+fn fitImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: ImageFit) FittedImageQuad {
     const dx = dst_rect[0];
     const dy = dst_rect[1];
     const dw = @max(0.0, dst_rect[2]);
@@ -86,14 +129,14 @@ pub fn computeFittedImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: I
     }
 
     const dst_aspect = dw / dh;
-    const src_aspect = sw / sh;
+    const src_aspect = entry.aspect();
 
     switch (fit) {
         .stretch => unreachable,
         .cover => {
             if (dst_aspect > src_aspect) {
                 // Destination is wider than source: crop top/bottom of source UV.
-                const crop_h = sw / dst_aspect;
+                const crop_h = sh * (src_aspect / dst_aspect);
                 const y_inset = (sh - crop_h) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -101,7 +144,7 @@ pub fn computeFittedImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: I
                 };
             } else {
                 // Destination is taller than source: crop left/right of source UV.
-                const crop_w = sh * dst_aspect;
+                const crop_w = sw * (dst_aspect / src_aspect);
                 const x_inset = (sw - crop_w) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -459,4 +502,66 @@ test "ImageAtlas rejects invalid dimensions, stride, and truncated buffers witho
     try std.testing.expectEqual(@as(u16, 2), entry.w);
     try std.testing.expectEqual(@as(u16, 2), entry.h);
     try std.testing.expectEqual(@as(u32, 1), atlas.entry_count);
+}
+
+test "computeFittedImageQuad honors source_aspect override with proportional UV cropping" {
+    const base: ImageEntry = .{ .occupied = true, .x = 22, .y = 4, .w = 20, .h = 10 };
+
+    // Default (null) uses pixel aspect 2:1.
+    const plain_contain = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &base, .contain);
+    try std.testing.expectEqual([4]f32{ 0, 8, 32, 16 }, plain_contain.rect);
+    try std.testing.expectEqual([4]f32{ 22, 4, 42, 14 }, plain_contain.uv);
+    const plain_cover = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &base, .cover);
+    try std.testing.expectEqual([4]f32{ 0, 0, 32, 32 }, plain_cover.rect);
+    try std.testing.expectEqual([4]f32{ 27, 4, 37, 14 }, plain_cover.uv);
+
+    // Square override (1:1) on 20x10 texels fills 32x32 contain and crops proportionally for cover.
+    var square = base;
+    square.source_aspect = 1.0;
+    const sq_contain = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &square, .contain);
+    try std.testing.expectEqual([4]f32{ 0, 0, 32, 32 }, sq_contain.rect);
+    try std.testing.expectEqual([4]f32{ 22, 4, 42, 14 }, sq_contain.uv);
+    const sq_wide_cover = computeFittedImageQuad(.{ 0, 0, 64, 32 }, &square, .cover);
+    try std.testing.expectEqual([4]f32{ 0, 0, 64, 32 }, sq_wide_cover.rect);
+    try std.testing.expectEqual([4]f32{ 22, 6.5, 42, 11.5 }, sq_wide_cover.uv);
+    const sq_tall_cover = computeFittedImageQuad(.{ 0, 0, 32, 64 }, &square, .cover);
+    try std.testing.expectEqual([4]f32{ 0, 0, 32, 64 }, sq_tall_cover.rect);
+    try std.testing.expectEqual([4]f32{ 27, 4, 37, 14 }, sq_tall_cover.uv);
+
+    // Invalid overrides fall back to pixel aspect safely.
+    for ([_]f32{ 0.0, -1.0, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        var entry = base;
+        entry.source_aspect = bad;
+        const q = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &entry, .contain);
+        try std.testing.expectEqual([4]f32{ 0, 8, 32, 16 }, q.rect);
+        try std.testing.expectEqual([4]f32{ 22, 4, 42, 14 }, q.uv);
+    }
+}
+
+test "sprite cells carry texel-center taps without squeezing fitted UVs" {
+    // Plain images keep unconstrained taps and their normal gutter filtering.
+    const plain: ImageEntry = .{ .occupied = true, .x = 22, .y = 4, .w = 2, .h = 2 };
+    const plain_quad = computeFittedImageQuad(.{ 0, 0, 20, 20 }, &plain, .stretch);
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 0 }, plain_quad.taps);
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 0 }, plain_quad.toInstance(0, @splat(1), @splat(0), 0, null, 0, 0).shadow_rgba);
+
+    // A 2x2 cell keeps its full UV box; only taps stop at the outer centers.
+    var cell = plain;
+    cell.sprite = true;
+    for ([_]ImageFit{ .stretch, .contain }) |fit| {
+        const q = computeFittedImageQuad(.{ 0, 0, 20, 20 }, &cell, fit);
+        try std.testing.expectEqual([4]f32{ 22, 4, 24, 6 }, q.uv);
+        try std.testing.expectEqual([4]f32{ 0.25, 0.25, 0.25, 0.25 }, q.taps);
+        try std.testing.expectEqual(q.taps, q.toInstance(0, @splat(1), @splat(0), 0, null, 0, 0).shadow_rgba);
+    }
+    // Cover crops Y to [4.5, 5.5]; both centers lie on its edges, X keeps its inset.
+    const covered = computeFittedImageQuad(.{ 0, 0, 40, 20 }, &cell, .cover);
+    try std.testing.expectEqual([4]f32{ 22, 4.5, 24, 5.5 }, covered.uv);
+    try std.testing.expectEqual([4]f32{ 0.25, 0, 0.25, 0 }, covered.taps);
+
+    // A one-texel cell collapses onto its single center.
+    const one: ImageEntry = .{ .occupied = true, .x = 9, .y = 3, .w = 1, .h = 1, .sprite = true };
+    const q = computeFittedImageQuad(.{ 0, 0, 20, 20 }, &one, .stretch);
+    try std.testing.expectEqual([4]f32{ 9, 3, 10, 4 }, q.uv);
+    try std.testing.expectEqual([4]f32{ 0.5, 0.5, 0.5, 0.5 }, q.taps);
 }
