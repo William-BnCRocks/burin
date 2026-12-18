@@ -93,7 +93,8 @@ def check(browser, base):
     # Re-select the current slide to run verification on a damaged projection.
     views[1].locator('[data-burin-layer="captions"]:visible').get_by_text("Mint").evaluate(
         "node => node.textContent = 'Changed'")
-    views[0].get_by_role("radio", name="Mint").click()
+    # The active dot uses its other label to restart the native radio timeline.
+    views[0].locator('[data-burin-layer="dots"]:visible > span').first.click()
     expect(page.locator("footer")).to_contain_text("Mismatch at 860px · captions")
     initial = [("GET", "/")]
     assert requests == initial, requests

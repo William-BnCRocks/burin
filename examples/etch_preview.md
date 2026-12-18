@@ -3,6 +3,21 @@
 A development-only tester that shows one live app at several viewport widths.
 Keep it out of production builds.
 
+For a working demonstration, run
+
+    zig build etch-preview-serve -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false
+
+Open the printed address. Edit **Title** in the wide pane, **Note** in the middle pane and **Keep**
+in the narrow pane. All three views update. Choose a color, then switch to the 859, 860 and 861 pixel
+preset. Only the middle pane shows **Boundary**. The title, note, checkbox and selected color survive.
+Click **Save** for a single GET navigation. Use **Back** in the tester to return.
+
+[HtmlSession](../src/etch_html.zig) keeps the source bytes, route history, field values and slide
+deadline in Zig/Wasm. Each attached viewer consumes its own updates. The browser adapter translates
+native events, fetches the next page, updates the addressed DOM and checks the rendered layers.
+[The Chromium trace](../tests/etch_preview.py) deliberately changes one caption to confirm that the
+tester reports a mismatch. [The hosted four-pane example](README.md#live-browser-demo) is a separate demo.
+
 ## Run locally
 
     zig build etch-preview-serve -Dcomponent-app=examples/navigation.zig -Dsluice=false -j1
