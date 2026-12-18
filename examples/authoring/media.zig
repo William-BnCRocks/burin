@@ -63,6 +63,7 @@ pub const app: ui.App = .{
             .{ .text = "Typography, blended images, and sprite figures." },
             sample_image,
             icon_figure,
+            route_sprite,
         } },
         .{ .path = "/gallery/detail.html", .title = "Detail", .children = &.{
             .{ .heading = "Detail" },

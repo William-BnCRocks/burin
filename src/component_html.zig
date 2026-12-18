@@ -474,7 +474,7 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
         .{ ui.Role.page, ".burin main" },                     .{ ui.Role.panel, ".burin aside" },
         .{ ui.Role.column, ".burin .column" },                .{ ui.Role.row, ".burin .row" },
         .{ ui.Role.card, ".burin article" },                  .{ ui.Role.heading, ".burin h1" },
-        .{ ui.Role.title, ".burin h2" },                      .{ ui.Role.text, ".burin p" },
+        .{ ui.Role.title, ".burin h2" },                      .{ ui.Role.text, ".burin [data-burin-fit],.burin p" },
         .{ ui.Role.caption, ".burin :is(small,figcaption)" }, .{ ui.Role.link, ".burin a" },
         .{ ui.Role.form, ".burin form" },                     .{ ui.Role.textarea, ".burin textarea" },
         .{ ui.Role.submit, ".burin button" },                 .{ ui.Role.input, ".burin input:where(:not([type=\"checkbox\"]))" },
@@ -1072,4 +1072,37 @@ test "images, figures and non-square sprites share script-free document and view
     const cap_rule = std.mem.sliceTo(css_out.buffered()[cap_pos..], '}');
     try t.expect(std.mem.find(u8, cap_rule, "color:#224466ff;") != null);
     try t.expect(std.mem.find(u8, cap_rule, "font-size:13px;font-weight:600;") != null);
+}
+
+test "media shares text role styles with empty wrappers and preserves explicit overrides" {
+    const bitmap: ui.Node = .{ .image = .{ .src = "/photo.webp", .alt = "Photo" } };
+    const sprite: ui.Node = .{ .figure = .{ .image = .{
+        .src = "/icons.webp",
+        .alt = "Icon",
+        .sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0 },
+    } } };
+    var app: ui.App = .{
+        .name = "Media",
+        .tokens = .{ .body_font = "Book" },
+        .pages = &.{.{ .path = "/", .title = "Media", .children = &.{
+            bitmap, ui.styled(.{}, bitmap), sprite, ui.styled(.{}, sprite), ui.styled(.{ .radius = 3 }, sprite),
+        } }},
+    };
+    var buf: [16384]u8 = undefined;
+    for ([_]Text{ "border-radius:0px;", "border-radius:12px;" }) |radius| {
+        var out = Writer.fixed(&buf);
+        try stylesheet(app, &out);
+        var css = std.mem.splitSequence(u8, out.buffered(), ".burin [data-burin-fit],.burin p{");
+        _ = css.first();
+        const rules = css.next() orelse return error.MissingMediaRule;
+        const base = std.mem.sliceTo(rules, '}');
+        try std.testing.expect(std.mem.find(u8, base, radius) != null);
+        inline for (.{ "1", "2", "3" }) |n| {
+            const key = ".burin [data-burin-style=\"0-" ++ n ++ "\"]{";
+            const pos = std.mem.find(u8, rules, key) orelse return error.MissingMediaStyle;
+            const local = std.mem.sliceTo(rules[pos + key.len ..], '}');
+            if (n[0] == '3') try std.testing.expect(std.mem.find(u8, local, "border-radius:3px;") != null) else try std.testing.expectEqualStrings(base, local);
+        }
+        app.styles = &.{.{ .role = .text, .style = .{ .radius = 12 } }};
+    }
 }

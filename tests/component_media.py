@@ -342,7 +342,8 @@ def exercise(browser, origin, mode, label, viewport):
     check_media(page, origin)
 
     # Route-relative images must resolve against the incoming page even
-    # before pushState. The previous directory contains valid decoys.
+    # before pushState. The overview already loaded its different sprite.webp,
+    # so reusing the cached outgoing sprite shows the wrong color.
     for name, filename, size, rgb in (
         ("Route photo", "photo.webp", 48, GALLERY_PHOTO_RGB),
         ("Route sprite", "sprite.webp", 32, GALLERY_SPRITE_RGB),

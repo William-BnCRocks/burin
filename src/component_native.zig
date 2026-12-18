@@ -47,6 +47,9 @@ pub const ScrollState = struct {
     count: usize = 0,
     page: ?usize = null,
     focus: u32 = 0,
+    // Preserve fully visible focus across late layout changes. A manual
+    // offset change takes precedence until the next painted frame.
+    focus_visible: bool = false,
     root: Scroll = .{ .offset = 0, .max_offset = 0 },
     area: Rect = @splat(0),
 
@@ -56,17 +59,19 @@ pub const ScrollState = struct {
         return null;
     }
 
-    fn move(target: *Scroll, delta: f32) bool {
+    fn move(self: *ScrollState, target: *Scroll, delta: f32) bool {
         if (!std.math.isFinite(delta)) return false;
         const old = target.offset;
         target.offset = std.math.clamp(old + delta, 0, target.max_offset);
-        return old != target.offset;
+        if (old == target.offset) return false;
+        self.focus_visible = false;
+        return true;
     }
 
     /// Target an explicit scroll_id, or zero for the document.
     pub fn scrollBy(self: *ScrollState, id: u32, delta: f32) bool {
-        if (id == 0) return move(&self.root, delta);
-        for (self.entries[0..self.count]) |*e| if (e.id == id) return move(&e.scroll, delta);
+        if (id == 0) return self.move(&self.root, delta);
+        for (self.entries[0..self.count]) |*e| if (e.id == id) return self.move(&e.scroll, delta);
         return false;
     }
 
@@ -82,9 +87,9 @@ pub const ScrollState = struct {
         while (i > 0) {
             i -= 1;
             const e = &self.entries[i];
-            if (contains(e.clip, x, y) and move(&e.scroll, delta)) return true;
+            if (contains(e.clip, x, y) and self.move(&e.scroll, delta)) return true;
         }
-        return move(&self.root, delta);
+        return self.move(&self.root, delta);
     }
 };
 
@@ -130,7 +135,7 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     var base: f32 = 0;
     if (retained) |old| {
         if (old.page == state.page) base = old.root.offset;
-        f.reveal_focus = old.page != state.page or old.focus != state.focus or !std.meta.eql(old.area, f.clip);
+        f.reveal_focus = old.focus_visible or old.page != state.page or old.focus != state.focus or !std.meta.eql(old.area, f.clip);
     }
     const height = try f.layout(area);
     if (f.deferred) {
@@ -296,6 +301,10 @@ const Frame = struct {
         return .{ .node = node, .style = style, .layout = arrangement };
     }
 
+    fn textWidth(self: *Frame, text: Text, r: ui.Resolved) f32 {
+        return self.b.atlas.measureWidthWeighted(text, self.px(dp(r.font_size)), if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular);
+    }
+
     fn preferred(self: *Frame, raw: ui.Node) f32 {
         const resolved = self.unwrap(raw) orelse return 0;
         const node = resolved.node;
@@ -326,12 +335,10 @@ const Frame = struct {
             },
             .image, .figure => {
                 const img = if (node == .image) node.image else node.figure.image;
-                const img_w = if (img.width) |width|
-                    dp(width)
-                else if (self.lookup(img)) |entry|
-                    dp(img.height orelse entry.h) * entry.aspect()
+                const img_w = if (self.lookup(img)) |entry|
+                    if (img.width) |width| dp(width) else dp(img.height orelse entry.h) * entry.aspect()
                 else
-                    self.b.atlas.measureWidthWeighted(img.alt, self.px(dp(r.font_size)), .regular);
+                    @max(dp(img.width orelse 0), self.textWidth(img.alt, r));
                 const cap_w: f32 = if (node == .figure and node.figure.caption.len != 0)
                     self.preferred(.{ .caption = node.figure.caption })
                 else
@@ -341,7 +348,7 @@ const Frame = struct {
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled => unreachable,
         };
-        return pad + self.b.atlas.measureWidthWeighted(text, self.px(dp(r.font_size)), if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular);
+        return pad + self.textWidth(text, r);
     }
 
     fn group(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
@@ -660,6 +667,7 @@ const Frame = struct {
         if (self.count == self.items.len) return error.TooManyActions;
         var end = @min(label.len, 64);
         while (end > 0 and end < label.len and label[end] & 0xc0 == 0x80) end -= 1;
+        if (id == self.state.focus) self.next.focus_visible = hit[3] >= r[3] - 0.01;
         self.items[self.count] = Item.initWithCaps(id, label[0..end], caps, true, hit);
         self.count += 1;
         return true;
@@ -1370,4 +1378,74 @@ test "sprites use declared cell aspect for contain, cover and auto-sizing withou
     try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[8].radii);
     try t.expectEqual([4]f32{ 0, 360, 20, 10 }, quads[9].rect);
     try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[9].radii);
+}
+
+test "late image geometry follows visible focus but respects manual scroll" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    const vp = try viewport.ViewportMetrics.desktop(400, 180, 1);
+    const children = &[_]ui.Node{
+        .{ .image = .{ .src = "/photo.webp", .alt = "", .width = 320 } },
+        .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+        .{ .image = .{ .src = "/tail.webp", .alt = "", .height = 700 } },
+    };
+    const state: ui.State = .{ .focus = 1 };
+    const assets = [_]ImageAsset{.{ .src = "/photo.webp", .entry = .{ .occupied = true, .w = 32, .h = 48 } }};
+    for ([_]u32{ 0, 87 }) |id| {
+        const app: ui.App = .{ .name = "Media", .show_name = false, .pages = &.{.{
+            .title = "Media",
+            .path = "/",
+            .children = if (id == 0) children else &.{ui.arrange(.{ .height = .{ .fixed = 128 }, .scroll = true, .scroll_id = 87 }, .{ .column = children })},
+        }} };
+        var scrolls: ScrollState = .{};
+        for ([_][]const ImageAsset{ &.{}, &assets, &.{} }) |table| {
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            _ = try drawWithImages(app, &state, vp, &b, &actions, &scrolls, table);
+            try t.expectEqual(1, actions.focused_action_id);
+            try t.expectEqual(@as(f32, 44), actions.findById(1).?.rect[3]);
+        }
+        try t.expect(scrolls.scrollBy(id, 90));
+        const manual = scrolls.get(id).?.offset;
+        for (0..2) |_| {
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            _ = try drawWithImages(app, &state, vp, &b, &actions, &scrolls, &assets);
+            try t.expectEqual(manual, scrolls.get(id).?.offset);
+            try t.expect(actions.findById(1) == null);
+        }
+    }
+}
+
+test "missing narrow image sizes to its alternative before the next link" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    const vp = try viewport.ViewportMetrics.desktop(400, 180, 1);
+    const app: ui.App = .{ .name = "Media", .show_name = false, .pages = &.{.{ .path = "/", .title = "Map", .children = &.{
+        .{ .row = &.{
+            ui.styled(.{ .weight = 700, .font_size = 20, .foreground = 0x123456ff }, .{ .image = .{ .src = "/map.webp", .alt = "Map", .width = 1 } }),
+            .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+        } },
+    } }} };
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &.{}, vp, &b, &actions);
+    const measured = ga.measureWidthWeighted("Map", 20, .bold);
+    const link = actions.findById(1).?.rect;
+    const pad = dp(ui.resolve(app, .app, .{}).padding);
+    const gap = dp(ui.resolve(app, .row, .{}).gap);
+    try t.expectApproxEqAbs(pad + measured + gap, link[0], 0.01);
+    var count: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind != @backingInt(ins.Kind.glyph) or !std.mem.eql(f32, &inst.fill_rgba, &rgba(0x123456ff))) continue;
+        try t.expect(inst.clip_rect[2] >= measured - 0.01 and inst.rect[0] + inst.rect[2] <= link[0]);
+        count += 1;
+    }
+    try t.expectEqual(@as(usize, 3), count);
 }
