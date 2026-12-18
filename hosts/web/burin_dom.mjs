@@ -211,6 +211,8 @@ export function readWasmWebGL2Shaders(wasmExports) {
   };
 }
 
+const DEFAULT_CLEAR_RGBA = [0.07, 0.08, 0.09, 1.0];
+
 function isMultiplyImageBytes(bytes, idx) {
   const off = idx * 128;
   return (
@@ -239,7 +241,10 @@ function isMultiplyImageView(view, idx) {
  * output (`fragColor = vec4(rgb, a)`) into the `premultipliedAlpha: true` WebGL2 framebuffer using
  * `gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)`.
  * Pass `{ premultipliedFragmentOutput: true }` when supplying a custom `fragmentGlsl` that already
- * outputs premultiplied RGBA (`fragColor = vec4(rgb * a, a)`).
+ * outputs premultiplied RGBA (`fragColor = vec4(rgb * a, a)`) for every instance.
+ * Multiply images require premultiplied output. The built-in fragment shader does this
+ * selectively. Both draw methods throw before submission for custom straight-alpha
+ * shaders (including positional fragment sources) if any image requests multiply.
  */
 export class BurinWebGL2Island {
   constructor(canvas, vertexGlsl = DEFAULT_VERT_GLSL, fragmentGlsl = DEFAULT_FRAG_GLSL) {
@@ -341,6 +346,7 @@ export class BurinWebGL2Island {
   _initGlResources() {
     const gl = this.gl;
     this.program = this._compileProgram(gl, this.vertexGlsl, this.fragmentGlsl);
+    this._builtinFragment = this.fragmentGlsl === DEFAULT_FRAG_GLSL;
     this.vao = gl.createVertexArray();
     this.instanceBuf = gl.createBuffer();
     this.glyphTex = this._createTexture(gl, gl.TEXTURE0, false);
@@ -579,8 +585,13 @@ export class BurinWebGL2Island {
   // Animation callers offer the current frame on every tick. No view into
   // Wasm memory survives this call, even when both slots are busy.
   tryDrawInstances(logicalW, logicalH, instanceBytes, clearRgba) {
+    if (!this._drawInstances(logicalW, logicalH, instanceBytes, clearRgba, true)) return false;
+    this._trackFrame();
+    return true;
+  }
+
+  _canSubmitFrame() {
     const gl = this.gl;
-    if (!gl || this.suspended || !this._glResourcesAllocated || this.contextLost || gl.isContextLost()) return false;
     const pending = this._frameFences;
     while (pending.length) {
       const status = gl.clientWaitSync(pending[0], 0, 0);
@@ -601,10 +612,7 @@ export class BurinWebGL2Island {
       if (!pending.length) this._trackFrame();
       return false;
     }
-    if (pending.length >= 2) return false;
-    this.drawInstances(logicalW, logicalH, instanceBytes, clearRgba);
-    this._trackFrame();
-    return true;
+    return pending.length < 2;
   }
 
   _bindInstanceAttribOffset(gl, baseIndex) {
@@ -616,20 +624,51 @@ export class BurinWebGL2Island {
     gl.vertexAttribIPointer(7, 4, gl.UNSIGNED_INT, stride, baseByte + 112);
   }
 
-  drawInstances(logicalW, logicalH, instanceBytes, clearRgba = [0.07, 0.08, 0.09, 1.0]) {
-    if (this.suspended || !this._glResourcesAllocated || this.contextLost) return;
+  drawInstances(logicalW, logicalH, instanceBytes, clearRgba) {
+    this._drawInstances(logicalW, logicalH, instanceBytes, clearRgba, false);
+  }
+
+  _drawInstances(logicalW, logicalH, instanceBytes, clearRgba = DEFAULT_CLEAR_RGBA, queued) {
     const gl = this.gl;
-    if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
+    if (!gl || this.suspended || !this._glResourcesAllocated || this.contextLost) return false;
+    if (typeof gl.isContextLost === "function" && gl.isContextLost()) return false;
+    const hasSeparateBlend = typeof gl.blendFuncSeparate === "function";
+    const supportsMultiply = hasSeparateBlend && (this._builtinFragment || this.premultipliedFragmentOutput);
+    // Keep busy frames cheap unless we must validate before retiring fences.
+    if (queued && supportsMultiply && !this._canSubmitFrame()) return false;
     const count = Math.floor(instanceBytes.byteLength / 128);
+    const isByteArray = instanceBytes instanceof Uint8Array || instanceBytes instanceof Uint8ClampedArray;
+    const isDataView = !isByteArray && instanceBytes instanceof DataView;
+    const scanBytes = isByteArray
+      ? instanceBytes
+      : isDataView
+        ? null
+        : ArrayBuffer.isView(instanceBytes)
+          ? new Uint8Array(instanceBytes.buffer, instanceBytes.byteOffset, count * 128)
+          : new Uint8Array(instanceBytes, 0, count * 128);
+    let hasMultiply = false;
+    for (let i = 0; i < count; i++) {
+      if (scanBytes !== null ? isMultiplyImageBytes(scanBytes, i) : isMultiplyImageView(instanceBytes, i)) {
+        hasMultiply = true;
+        break;
+      }
+    }
+    if (!supportsMultiply) {
+      if (hasMultiply) {
+        if (!hasSeparateBlend) throw new Error("Multiply images require blendFuncSeparate");
+        throw new TypeError("Multiply images require the built-in fragment shader or a premultiplied custom shader with premultipliedFragmentOutput: true");
+      }
+      if (queued && !this._canSubmitFrame()) return false;
+    }
+
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     const ca = clearRgba[3] ?? 1.0;
     gl.clearColor((clearRgba[0] ?? 0.0) * ca, (clearRgba[1] ?? 0.0) * ca, (clearRgba[2] ?? 0.0) * ca, ca);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    if (count === 0) return;
+    if (count === 0) return true;
 
     gl.enable(gl.BLEND);
     const srcRgbFactor = this.premultipliedFragmentOutput ? gl.ONE : gl.SRC_ALPHA;
-    const hasSeparateBlend = typeof gl.blendFuncSeparate === "function";
     if (hasSeparateBlend) {
       gl.blendFuncSeparate(srcRgbFactor, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     } else {
@@ -645,34 +684,6 @@ export class BurinWebGL2Island {
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuf);
     gl.bufferData(gl.ARRAY_BUFFER, instanceBytes, gl.STREAM_DRAW);
-
-    const isByteArray = instanceBytes instanceof Uint8Array || instanceBytes instanceof Uint8ClampedArray;
-    const isDataView = !isByteArray && instanceBytes instanceof DataView;
-    const scanBytes = isByteArray
-      ? instanceBytes
-      : isDataView
-        ? null
-        : ArrayBuffer.isView(instanceBytes)
-          ? new Uint8Array(instanceBytes.buffer, instanceBytes.byteOffset, count * 128)
-          : new Uint8Array(instanceBytes, 0, count * 128);
-    let hasMultiply = false;
-    if (hasSeparateBlend) {
-      if (scanBytes !== null) {
-        for (let i = 0; i < count; i++) {
-          if (isMultiplyImageBytes(scanBytes, i)) {
-            hasMultiply = true;
-            break;
-          }
-        }
-      } else {
-        for (let i = 0; i < count; i++) {
-          if (isMultiplyImageView(instanceBytes, i)) {
-            hasMultiply = true;
-            break;
-          }
-        }
-      }
-    }
 
     if (!hasMultiply) {
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
@@ -710,6 +721,7 @@ export class BurinWebGL2Island {
       this._bindInstanceAttribOffset(gl, 0);
     }
     gl.bindVertexArray(null);
+    return true;
   }
 
   destroy() {

@@ -55,6 +55,17 @@ static void burin_gtk_font_family(GString *css, const char *family) {
 }
 
 // Scope styles to this widget so two instances never share theme overrides.
+static void burin_gtk_apply_css(GtkWidget *widget, GString *css) {
+    g_string_append(css, "}");
+    GtkCssProvider *provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(provider, css->str, -1, NULL);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(widget),
+                                   GTK_STYLE_PROVIDER(provider),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(provider);
+    g_string_free(css, TRUE);
+}
+
 static void burin_gtk_style(GtkWidget *widget, const BurinElement *e, const char *font_family) {
     GString *css = g_string_new("* { background-image: none; color: ");
     burin_gtk_color(css, e->foreground);
@@ -69,14 +80,7 @@ static void burin_gtk_style(GtkWidget *widget, const BurinElement *e, const char
     if (e->weight)
         g_string_append_printf(css, "font-weight: %d;", CLAMP((e->weight + 50) / 100, 1, 9) * 100);
     burin_gtk_font_family(css, font_family);
-    g_string_append(css, "}");
-    GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(provider, css->str, -1, NULL);
-    gtk_style_context_add_provider(gtk_widget_get_style_context(widget),
-                                   GTK_STYLE_PROVIDER(provider),
-                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(provider);
-    g_string_free(css, TRUE);
+    burin_gtk_apply_css(widget, css);
     if (e->min_height)
         gtk_widget_set_size_request(widget, -1, e->min_height);
 }
@@ -184,6 +188,11 @@ static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
 static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const char *font_family) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, e->gap);
     GtkWidget *label = burin_gtk_label(e->text, e->align);
+    if (font_family) {
+        GString *css = g_string_new("* {");
+        burin_gtk_font_family(css, font_family);
+        burin_gtk_apply_css(label, css);
+    }
     if (burin_ui_password(e->id)) {
         GtkWidget *entry = gtk_entry_new();
         g_signal_connect(entry, "preedit-changed", G_CALLBACK(preedit), NULL);
