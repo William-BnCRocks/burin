@@ -19,6 +19,7 @@
 #define ATLAS_BYTES ((size_t)BURIN_IMAGE_ATLAS_W * (size_t)BURIN_IMAGE_ATLAS_H * 4U)
 
 @interface BurinMetalView (ImageAtlasTest)
+- (void)test_expectRed:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue;
 - (void)test_setDrawnGeneration:(uint32_t)gen ring:(uint32_t)ring;
 - (uint64_t)test_uploadedEpochForRing:(uint32_t)ring;
 - (uint64_t)test_bindingEpoch;
@@ -26,6 +27,37 @@
 @end
 
 @implementation BurinMetalView (ImageAtlasTest)
+/* Use the normal ring, pipeline, bindings and command queue with a readable target. */
+- (void)test_expectRed:(uint8_t)red green:(uint8_t)green blue:(uint8_t)blue {
+    CHECK(self.pipeline && self.kernel && self.queue);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:self.colorPixelFormat
+                                                                                   width:32 height:16 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [self.device newTextureWithDescriptor:desc];
+    CHECK(target);
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    CHECK(dispatch_semaphore_wait(_frameSema, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
+    id<MTLCommandBuffer> frame = [self renderFrame:pass drawable:nil];
+    [frame waitUntilCompleted];
+    CHECK(frame.status == MTLCommandBufferStatusCompleted);
+
+    id<MTLBuffer> pixel = [self.device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> copy = [self.queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [copy blitCommandEncoder];
+    [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(2, 2, 0)
+               sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixel destinationOffset:0
+     destinationBytesPerRow:256 destinationBytesPerImage:256];
+    [blit endEncoding];
+    [copy commit];
+    [copy waitUntilCompleted];
+    CHECK(copy.status == MTLCommandBufferStatusCompleted);
+    const uint8_t *p = pixel.contents;
+    CHECK(p && p[0] == blue && p[1] == green && p[2] == red && p[3] == 255);
+}
+
 - (void)test_setDrawnGeneration:(uint32_t)gen ring:(uint32_t)ring {
     _imageTexGens[ring] = gen;
 }
@@ -116,6 +148,13 @@ static void run_binding_checks_without_metal(void) {
     g_surfaces[1].alive = 1;
     g_surfaces[1].surface_id = 22U;
     g_surfaces[1].metal_view = v2;
+    BurinInstance rect = { .rect = {0, 0, 32, 16}, .fill_rgba = {0, 1, 0, 1} };
+    CHECK(burin_macos_set_surface_instances(21, &rect, 1) == 0);
+    rect.kind = UINT32_MAX;
+    CHECK(burin_macos_set_surface_instances(21, &rect, 1) == -1);
+    CHECK(burin_macos_set_surface_instances(21, &rect, 4097) == -1);
+    CHECK(g_surfaces[0].scene.items[0].kind == BURIN_INSTANCE_KIND_RECT);
+    CHECK(g_surfaces[1].scene.count == 0);
 
     BurinImageAtlasHandle *a = burin_image_atlas_create();
     BurinImageAtlasHandle *b = burin_image_atlas_create();
@@ -158,6 +197,56 @@ static void run_binding_checks_without_metal(void) {
     CHECK(!any_surface_alive());
 }
 
+static void unexpected_frame(void *data, uint32_t id, uint8_t *pixels, uint32_t width, uint32_t height,
+                             float scale, int focused, int low_power) {
+    (void)data; (void)id; (void)pixels; (void)width; (void)height;
+    (void)scale; (void)focused; (void)low_power;
+    abort();
+}
+
+static void test_submitted_frames(id<MTLDevice> device) {
+    NSRect bounds = NSMakeRect(0, 0, 32, 16);
+    BurinMetalView *first = [[BurinMetalView alloc] initWithFrame:bounds device:device surfaceId:31];
+    BurinMetalView *peer = [[BurinMetalView alloc] initWithFrame:bounds device:device surfaceId:32];
+    first.paused = YES;
+    peer.paused = YES;
+    alloc_surface_slot(31)->metal_view = first;
+    alloc_surface_slot(32)->metal_view = peer;
+    BurinImageAtlasHandle *atlas = burin_image_atlas_create();
+    CHECK(atlas);
+    BurinImageRegion r = upload_solid(atlas, 255, 0, 0, 255);
+    BurinInstance list[2] = {
+        { .rect = {0, 0, 32, 16}, .fill_rgba = {0, 1, 0, 1} },
+        { .rect = {0, 0, 8, 8}, .radii = {r.x, r.y, r.x + r.w, r.y + r.h},
+          .fill_rgba = {1, 1, 1, 1}, .kind = BURIN_INSTANCE_KIND_IMAGE }
+    };
+    CHECK(burin_macos_set_surface_instances(31, list, 2) == 0);
+    CHECK(burin_macos_set_surface_instances(32, list, 1) == 0);
+    memset(list, 0, sizeof(list));
+    list[1].rect[0] = NAN;
+    CHECK(burin_macos_set_surface_instances(31, list, 2) == -1);
+    CHECK(burin_macos_set_surface_instances(31, list, 4097) == -1);
+    CHECK(burin_macos_set_surface_instances(31, NULL, 1) == -1);
+    g_callbacks.on_frame = unexpected_frame;
+    CHECK(burin_macos_set_surface_instances(31, list, 1) == -1);
+    g_callbacks.on_frame = NULL;
+    CHECK(burin_macos_set_surface_image_atlas(31, atlas) == 0);
+    CHECK(burin_macos_set_surface_image_atlas(32, atlas) == 0);
+    [first test_expectRed:255 green:0 blue:0];
+    [peer test_expectRed:0 green:255 blue:0];
+    burin_image_atlas_reset(atlas);
+    (void)upload_solid(atlas, 0, 0, 255, 255);
+    [first test_expectRed:0 green:0 blue:255];
+    CHECK(burin_macos_set_surface_image_atlas(31, NULL) == 0);
+    [first test_expectRed:0 green:255 blue:0];
+    CHECK(burin_macos_destroy_surface_window(31) == 0);
+    CHECK(burin_macos_set_surface_instances(31, list, 1) == -1);
+    [peer test_expectRed:0 green:255 blue:0];
+    CHECK(burin_macos_set_surface_instances(32, NULL, 0) == 0);
+    CHECK(burin_macos_destroy_surface_window(32) == 0);
+    burin_image_atlas_destroy(atlas);
+}
+
 int main(int argc, char **argv) {
     int allow_missing_metal = 0;
     for (int i = 1; i < argc; ++i) {
@@ -178,6 +267,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         CHECK(dev != nil);
+        test_submitted_frames(dev);
         BurinMetalView *view = [[BurinMetalView alloc] initWithFrame:NSMakeRect(0, 0, 64, 32) device:dev surfaceId:11U];
         CHECK(view != nil);
 

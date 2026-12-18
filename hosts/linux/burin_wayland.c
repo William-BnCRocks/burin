@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <limits.h>
 #include <stdint.h>
@@ -330,6 +331,8 @@ typedef struct {
     size_t                    shm_bytes;
     int                       shm_fd;
     BurinDesktopImageBinding  image_atlas;
+    BurinDesktopScene         scene;
+    pthread_t                 owner;
 } LinuxSurfaceSlot;
 
 typedef struct {
@@ -540,7 +543,9 @@ static LinuxSurfaceSlot *alloc_surface(uint32_t surface_id) {
     LinuxSurfaceSlot *existing = find_surface(surface_id);
     if (existing) {
         release_surface_wayland_resources(existing);
+        free(existing->scene.items);
         memset(existing, 0, sizeof(*existing));
+        existing->owner = pthread_self();
         existing->alive = 1;
         existing->surface_id = surface_id;
         existing->scale_factor = 1.0f;
@@ -550,6 +555,7 @@ static LinuxSurfaceSlot *alloc_surface(uint32_t surface_id) {
     for (size_t i = 0; i < BURIN_DESKTOP_MAX_SURFACES; ++i) {
         if (!g_surfaces[i].alive) {
             memset(&g_surfaces[i], 0, sizeof(g_surfaces[i]));
+            g_surfaces[i].owner = pthread_self();
             g_surfaces[i].alive = 1;
             g_surfaces[i].surface_id = surface_id;
             g_surfaces[i].scale_factor = 1.0f;
@@ -1778,19 +1784,20 @@ static uint64_t rasterize_slot_instances(
 ) {
     uint64_t hash = burin_desktop_image_rasterize_bgra_premul(
         &slot->image_atlas,
+        &slot->scene,
         instances,
         instance_count,
         NULL,
         bgra,
         slot->width,
         slot->height,
-        1.0f,
+        slot->scene.count ? slot->scale_factor : 1.0f,
         BURIN_DESKTOP_KERNEL_CLEAR_R,
         BURIN_DESKTOP_KERNEL_CLEAR_G,
         BURIN_DESKTOP_KERNEL_CLEAR_B,
         slot->scale_factor
     );
-    if (hash != 0U) return hash;
+    if (slot->scene.count || hash != 0U) return hash;
     return burin_kernel_rasterize_bgra_premul(kernel, bgra, slot->width, slot->height, slot->scale_factor);
 }
 
@@ -1815,6 +1822,9 @@ static int render_slot_pixels(LinuxSurfaceSlot *slot, uint8_t *bgra) {
             burin_linux_is_low_power_mode_active()
         );
         return BURIN_LINUX_OK;
+    }
+    if (slot->scene.count) {
+        return rasterize_slot_instances(slot, NULL, NULL, 0, bgra) ? BURIN_LINUX_OK : BURIN_LINUX_ERR_BACKEND;
     }
     BurinHandle *kernel = burin_kernel_create(w, h);
     if (!kernel) return BURIN_LINUX_ERR_BACKEND;
@@ -1980,6 +1990,14 @@ int burin_linux_show_surface_window(uint32_t surface_id, int show) {
     return BURIN_LINUX_OK;
 }
 
+int burin_linux_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count) {
+    LinuxSurfaceSlot *slot = find_surface(surface_id);
+    if (!slot || !pthread_equal(slot->owner, pthread_self()) || g_callbacks.on_frame ||
+        burin_desktop_scene_set(&slot->scene, instances, count) != 0) return BURIN_LINUX_ERR_INVALID_ARG;
+    slot->needs_redraw = 1;
+    return BURIN_LINUX_OK;
+}
+
 int burin_linux_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas) {
     LinuxSurfaceSlot *slot = find_surface(surface_id);
     if (!slot) return BURIN_LINUX_ERR_INVALID_ARG;
@@ -1992,6 +2010,7 @@ int burin_linux_destroy_surface_window(uint32_t surface_id) {
     LinuxSurfaceSlot *slot = find_surface(surface_id);
     if (!slot) return BURIN_LINUX_ERR_INVALID_ARG;
     release_surface_wayland_resources(slot);
+    free(slot->scene.items);
     memset(slot, 0, sizeof(*slot));
     slot->shm_fd = -1;
     return BURIN_LINUX_OK;

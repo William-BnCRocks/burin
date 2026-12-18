@@ -50,6 +50,11 @@ int burin_linux_destroy_surface_window(uint32_t surface_id);
  * atlas, leaving the previous binding in place. */
 int burin_linux_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas);
 
+/* On the surface UI thread, copy 1..4096 logical-space instances for subsequent frames.
+ * NULL, 0 restores kernel drawing. Same success convention as the atlas setter.
+ * Invalid input and raw on_frame surfaces leave the previous scene unchanged. */
+int burin_linux_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count);
+
 /* Backdrop blur / dark-mode / low-power solid-tint fallback state. */
 void burin_linux_set_dark_mode(uint32_t surface_id, int dark_mode);
 void burin_linux_apply_backdrop(

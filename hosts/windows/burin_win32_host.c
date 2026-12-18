@@ -153,6 +153,7 @@ static void burin_win32_rasterize_kernel_frame(
 ) {
     uint64_t hash = burin_desktop_image_rasterize_bgra_premul(
         &slot->image_atlas,
+        &slot->scene,
         instances,
         instance_count,
         g_atlas,
@@ -165,7 +166,7 @@ static void burin_win32_rasterize_kernel_frame(
         BURIN_DESKTOP_KERNEL_CLEAR_B,
         g_clear_alpha
     );
-    if (hash != 0U) return;
+    if (slot->scene.count || hash != 0U) return;
     (void)burin_kernel_rasterize_bgra_premul_with_atlas(
         g_kernel,
         g_atlas,
@@ -178,7 +179,7 @@ static void burin_win32_rasterize_kernel_frame(
 }
 
 static int burin_win32_image_atlas_needs_redraw(const BurinWin32SurfaceSlot *slot) {
-    if (!slot || !g_kernel || (g_has_custom_callbacks && g_callbacks.on_frame)) return 0;
+    if (!slot || (!g_kernel && !slot->scene.count) || (g_has_custom_callbacks && g_callbacks.on_frame)) return 0;
     return burin_desktop_image_stale(&slot->image_atlas);
 }
 
@@ -1200,6 +1201,8 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         slot->is_focused,
                         g_battery_saver_active
                     );
+                } else if (slot->scene.count) {
+                    burin_win32_rasterize_kernel_frame(slot, NULL, 0);
                 } else if (g_kernel) {
                     uint64_t dt_ns = 16666666ULL;
                     LARGE_INTEGER now_qpc;
@@ -1228,6 +1231,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     burin_win32_release_layered_dib(slot);
                     burin_win32_action_surface_deinit(&slot->action_surface);
                     uint8_t *bgra_to_free = slot->bgra;
+                    free(slot->scene.items);
                     memset(slot, 0, sizeof(*slot));
                     ReleaseSRWLockExclusive(&g_uia_lock);
                     free(bgra_to_free);
@@ -1395,6 +1399,7 @@ static LRESULT CALLBACK burin_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     burin_win32_release_layered_dib(slot);
                     burin_win32_action_surface_deinit(&slot->action_surface);
                     uint8_t *bgra_to_free = slot->bgra;
+                    free(slot->scene.items);
                     memset(slot, 0, sizeof(*slot));
                     ReleaseSRWLockExclusive(&g_uia_lock);
                     free(bgra_to_free);
@@ -1533,6 +1538,15 @@ int burin_win32_invalidate_surface(uint32_t surface_id) {
         InvalidateRect(slot->hwnd, NULL, FALSE);
     }
     return 1;
+}
+
+int burin_win32_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count) {
+    BurinWin32SurfaceSlot *slot = burin_find_surface_by_id(surface_id);
+    if (!slot || slot->pending_destroy || !slot->hwnd ||
+        GetWindowThreadProcessId(slot->hwnd, NULL) != GetCurrentThreadId() ||
+        (g_has_custom_callbacks && g_callbacks.on_frame) ||
+        burin_desktop_scene_set(&slot->scene, instances, count) != 0) return 0;
+    return burin_win32_invalidate_surface(surface_id);
 }
 
 int burin_win32_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas) {
@@ -1707,6 +1721,7 @@ int burin_win32_create_surface_window_ex(
     if (!hwnd) {
         AcquireSRWLockExclusive(&g_uia_lock);
         burin_win32_action_surface_deinit(&slot->action_surface);
+        free(slot->scene.items);
         memset(slot, 0, sizeof(*slot));
         ReleaseSRWLockExclusive(&g_uia_lock);
         free(bgra);
@@ -1874,6 +1889,7 @@ int burin_win32_run(const BurinWin32Config *cfg, const BurinWin32Callbacks *cb) 
         }
         burin_retire_slot_uia_providers_locked(i);
         uint8_t *bgra_to_free = slot->bgra;
+        free(slot->scene.items);
         memset(slot, 0, sizeof(*slot));
         ReleaseSRWLockExclusive(&g_uia_lock);
         if (bgra_to_free) {

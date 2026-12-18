@@ -30,6 +30,11 @@ void *burin_macos_get_surface_nswindow(uint32_t surface_id);
  * surface or a rejected atlas (previous binding kept), or -4 off the main thread. */
 int   burin_macos_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas);
 
+/* On the surface UI thread, copy 1..4096 logical-space instances for subsequent frames.
+ * NULL, 0 restores kernel drawing. Same success convention as the atlas setter.
+ * Invalid input and raw on_frame surfaces leave the previous scene unchanged. */
+int burin_macos_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count);
+
 /* NSVisualEffectView HUD vibrancy + NSAppearance dark mode + Low Power Mode / inactive solid fallback. */
 void  burin_macos_set_dark_mode(uint32_t surface_id, int dark_mode);
 void  burin_macos_apply_vibrancy_backdrop(

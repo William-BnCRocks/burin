@@ -41,6 +41,7 @@ typedef struct {
     int                       using_solid_fallback;
     int                       force_solid_fallback;
     float                     ime_caret_rect[3];
+    BurinDesktopScene         scene;
 } MacSurfaceSlot;
 
 typedef struct {
@@ -146,6 +147,7 @@ static void release_view_image_atlas(MTKView *view);
 static void clear_surface_slot(MacSurfaceSlot *slot, int close_window) {
     if (!slot) return;
     release_view_image_atlas(slot->metal_view);
+    free(slot->scene.items);
     NSWindow *win = slot->window;
     slot->window = nil;
     slot->effect_view = nil;
@@ -373,6 +375,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 @property (nonatomic, strong) id<MTLTexture> emptyImageTex;
 @property (nonatomic, strong) id<MTLSamplerState> sampler;
 - (int)bindImageAtlas:(const BurinImageAtlasHandle *)atlas;
+- (id<MTLCommandBuffer>)renderFrame:(MTLRenderPassDescriptor *)pass drawable:(id<CAMetalDrawable>)drawable;
 - (void)dropImageTextures;
 - (id<MTLTexture>)makeImageAtlasTexture;
 - (id<MTLTexture>)imageTexForRing:(uint32_t)ringIdx;
@@ -405,7 +408,7 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     if (device) {
         self.queue = [device newCommandQueue];
         for (uint32_t i = 0; i < BURIN_MACOS_FRAME_RING; ++i) {
-            _instanceBufs[i] = [device newBufferWithLength:(4096 * sizeof(BurinInstance))
+            _instanceBufs[i] = [device newBufferWithLength:(BURIN_DESKTOP_INSTANCE_LIMIT * sizeof(BurinInstance))
                                                    options:MTLResourceStorageModeShared];
         }
         _emptyCurveBuf = [device newBufferWithLength:64
@@ -558,6 +561,17 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     if (_frameSema && dispatch_semaphore_wait(_frameSema, DISPATCH_TIME_NOW) != 0) {
         return;
     }
+    MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
+    id<CAMetalDrawable> drawable = view.currentDrawable;
+    if (!pass || !drawable) {
+        if (_frameSema) dispatch_semaphore_signal(_frameSema);
+        return;
+    }
+    [self renderFrame:pass drawable:drawable];
+}
+
+/* The caller holds one frame-ring permit. Offscreen passes have no drawable. */
+- (id<MTLCommandBuffer>)renderFrame:(MTLRenderPassDescriptor *)rpd drawable:(id<CAMetalDrawable>)drawable {
     dispatch_semaphore_t sema = _frameSema;
 
     NSSize logical = self.bounds.size;
@@ -571,11 +585,9 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
 
     uint32_t ringIdx = _frameSlot % BURIN_MACOS_FRAME_RING;
     id<MTLBuffer> curBuf = _instanceBufs[ringIdx];
-    MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
-    id<CAMetalDrawable> drawable = view.currentDrawable;
-    if (!rpd || !drawable || !curBuf || !curBuf.contents) {
+    if (!curBuf || !curBuf.contents) {
         if (sema) dispatch_semaphore_signal(sema);
-        return;
+        return nil;
     }
 
     MacSurfaceSlot *slot = find_surface_slot(self.surfaceId);
@@ -621,9 +633,15 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t elapsed = _lastStepNs ? now - _lastStepNs : 8333333ULL;
     _lastStepNs = now;
-    uint32_t count = burin_kernel_step(self.kernel, elapsed);
-    const BurinInstance *insts = burin_kernel_draw_list_ptr(self.kernel);
-    uint32_t max_kernel_insts = has_cpu_frame ? 4095U : 4096U;
+    uint32_t count;
+    const BurinInstance *insts;
+    if (slot && slot->metal_view == self && !g_callbacks.on_frame && slot->scene.count) {
+        insts = burin_desktop_scene_list(&slot->scene, _imageBinding.atlas != NULL, &count);
+    } else {
+        count = burin_kernel_step(self.kernel, elapsed);
+        insts = burin_kernel_draw_list_ptr(self.kernel);
+    }
+    uint32_t max_kernel_insts = BURIN_DESKTOP_INSTANCE_LIMIT - (has_cpu_frame ? 1U : 0U);
     if (count > max_kernel_insts) count = max_kernel_insts;
 
     BurinInstance *dst = (BurinInstance *)curBuf.contents;
@@ -663,13 +681,13 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
     if (kernel_has_image && !atlasImageTex) {
         // Presenting images as blank would acknowledge content that never reached the GPU.
         if (sema) dispatch_semaphore_signal(sema);
-        return;
+        return nil;
     }
 
     id<MTLCommandBuffer> cmd = [self.queue commandBuffer];
     if (!cmd) {
         if (sema) dispatch_semaphore_signal(sema);
-        return;
+        return nil;
     }
     if (sema) {
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
@@ -742,10 +760,11 @@ static void send_kernel_viewport(BurinHandle *kernel, uint32_t w, uint32_t h, fl
         }
     }
     [enc endEncoding];
-    [cmd presentDrawable:drawable];
+    if (drawable) [cmd presentDrawable:drawable];
     [cmd commit];
     // A failed allocation must not advance onto a slot still in flight.
     _frameSlot = (_frameSlot + 1U) % BURIN_MACOS_FRAME_RING;
+    return cmd;
 }
 
 /* --- AppKit Mouse & Keyboard Forwarding --- */
@@ -953,11 +972,22 @@ static void release_view_image_atlas(MTKView *view) {
     }
 }
 
+int burin_macos_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count) {
+    if (![NSThread isMainThread]) return -4;
+    MacSurfaceSlot *slot = find_surface_slot(surface_id);
+    if (!slot || ![slot->metal_view isKindOfClass:[BurinMetalView class]] || g_callbacks.on_frame ||
+        burin_desktop_scene_set(&slot->scene, instances, count) != 0) return -1;
+    [slot->metal_view setNeedsDisplay:YES];
+    return 0;
+}
+
 int burin_macos_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas) {
     if (![NSThread isMainThread]) return -4;
     MacSurfaceSlot *slot = find_surface_slot(surface_id);
     if (!slot || ![slot->metal_view isKindOfClass:[BurinMetalView class]]) return -1;
-    return [(BurinMetalView *)slot->metal_view bindImageAtlas:atlas];
+    int result = [(BurinMetalView *)slot->metal_view bindImageAtlas:atlas];
+    if (!result) [slot->metal_view setNeedsDisplay:YES];
+    return result;
 }
 
 void burin_macos_set_dark_mode(uint32_t surface_id, int dark_mode) {

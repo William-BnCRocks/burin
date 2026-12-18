@@ -241,6 +241,11 @@ int  burin_win32_invalidate_surface(uint32_t surface_id);
  * keeps its previous frame. Returns 1, or 0 for an unknown surface or a rejected atlas, leaving the
  * previous binding in place. */
 int  burin_win32_set_surface_image_atlas(uint32_t surface_id, const BurinImageAtlasHandle *atlas);
+
+/* On the surface UI thread, copy 1..4096 logical-space instances for subsequent frames.
+ * NULL, 0 restores kernel drawing. Same success convention as the atlas setter.
+ * Invalid input and raw on_frame surfaces leave the previous scene unchanged. */
+int burin_win32_set_surface_instances(uint32_t surface_id, const BurinInstance *instances, uint32_t count);
 int  burin_win32_set_surface_animating(uint32_t surface_id, int animating);
 int  burin_win32_reposition_anchored_surface(uint32_t surface_id);
 int  burin_win32_destroy_surface_window(uint32_t surface_id);

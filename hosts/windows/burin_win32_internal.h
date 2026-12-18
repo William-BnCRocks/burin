@@ -351,6 +351,7 @@ typedef struct BurinWin32SurfaceSlot {
     uint64_t                     surface_epoch;
     BurinWin32ActionSurfaceState action_surface;
     BurinDesktopImageBinding     image_atlas;
+    BurinDesktopScene         scene;
 } BurinWin32SurfaceSlot;
 
 typedef struct BurinWin32TrayMenuSlot {

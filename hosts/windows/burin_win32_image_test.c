@@ -122,8 +122,16 @@ int main(void) {
     CHECK(slot->is_dirty == 1);
     CHECK(burin_win32_image_atlas_needs_redraw(slot));
 
+    BurinInstance copy = inst;
+    CHECK(!burin_win32_set_surface_instances(4, &copy, 1));
+    CHECK(burin_win32_set_surface_instances(3, &copy, 1));
+    copy.kind = UINT32_MAX;
+    CHECK(!burin_win32_set_surface_instances(3, &copy, 1));
+    CHECK(!burin_win32_set_surface_instances(3, NULL, 1));
+    CHECK(!burin_win32_set_surface_instances(3, &inst, 4097));
+
     /* Bound atlas: opaque and translucent texels reach the retained BGRA frame. */
-    burin_win32_rasterize_kernel_frame(slot, &inst, 1U);
+    (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
     uint8_t *ref = reference_draw(&inst, a, slot->width, slot->height, slot->scale);
     CHECK(frame_is(slot, ref));
     CHECK(pixel_is(slot, 0U, 0U, 10U, 30U, 220U, 255U));
@@ -139,7 +147,7 @@ int main(void) {
     slot->is_dirty = 0;
     (void)SendMessageW(slot->hwnd, WM_TIMER, (WPARAM)slot->surface_id, 0);
     CHECK(slot->is_dirty == 1);
-    burin_win32_rasterize_kernel_frame(slot, &inst, 1U);
+    (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
     for (uint32_t y = 0; y < IMG; ++y) {
         for (uint32_t x = 0; x < IMG; ++x) {
             CHECK(pixel_is(slot, x, y, 230U, 40U, 20U, 255U));
@@ -156,7 +164,7 @@ int main(void) {
     CHECK(burin_image_atlas_pixels_rgba(b, NULL, NULL, &gen_b) != NULL);
     slot->image_atlas.drawn_generation = gen_b;
     CHECK(burin_win32_image_atlas_needs_redraw(slot));
-    burin_win32_rasterize_kernel_frame(slot, &inst, 1U);
+    (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
     CHECK(pixel_is(slot, 0U, 0U, 10U, 30U, 220U, 255U));
 
     /* Resize and DPI-scale storm keeps parity with the core rasterizer in physical pixels. */
@@ -174,7 +182,7 @@ int main(void) {
         slot->width = w;
         slot->height = h;
         slot->scale = scales[i % 5U];
-        burin_win32_rasterize_kernel_frame(slot, &inst, 1U);
+        (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
         ref = reference_draw(&inst, b, w, h, slot->scale);
         CHECK(frame_is(slot, ref));
         CHECK(!burin_win32_image_atlas_needs_redraw(slot));
@@ -186,6 +194,7 @@ int main(void) {
     slot->height = own_h;
     slot->scale = 1.0f;
 
+    CHECK(burin_win32_set_surface_instances(3, NULL, 0));
     /* Real WM_PAINT: the kernel draw list has no image instances, so it matches the legacy frame. */
     memset(slot->bgra, 0xCD, (size_t)slot->width * (size_t)slot->height * 4U);
     (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
@@ -197,6 +206,7 @@ int main(void) {
     /* on_frame surfaces own their raw pixels: a bound, stale atlas never rasterizes over them. */
     g_has_custom_callbacks = 1;
     g_callbacks.on_frame = paint_sentinel;
+    CHECK(!burin_win32_set_surface_instances(3, &inst, 1));
     fill_image(red, 221U, 30U, 10U, 255U);
     (void)upload(b, red);
     CHECK(burin_desktop_image_stale(&slot->image_atlas));
@@ -208,17 +218,27 @@ int main(void) {
     g_has_custom_callbacks = 0;
     g_callbacks.on_frame = NULL;
 
-    /* Unbind restores the legacy image-free frame; then the caller frees both atlases. */
+    BurinInstance list[2] = {
+        { .rect = {0, 0, 16, 16}, .fill_rgba = {0, 1, 0, 1} }, inst
+    };
+    CHECK(burin_win32_set_surface_instances(3, list, 2));
+    (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
+    CHECK(pixel_is(slot, 0, 0, 10, 30, 220, 255));
     CHECK(burin_win32_set_surface_image_atlas(3U, NULL) == 1);
     CHECK(slot->image_atlas.atlas == NULL);
     CHECK(burin_win32_image_atlas_needs_redraw(slot));
-    burin_win32_rasterize_kernel_frame(slot, &inst, 1U);
+    (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
+    CHECK(pixel_is(slot, 0, 0, 0, 255, 0, 255));
+    CHECK(burin_win32_set_surface_instances(3, NULL, 0));
+    (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
     legacy = legacy_kernel_draw(slot->width, slot->height, slot->scale);
     CHECK(frame_is(slot, legacy));
     CHECK(!burin_win32_image_atlas_needs_redraw(slot));
+    free(legacy);
     burin_image_atlas_destroy(a);
     burin_image_atlas_destroy(b);
-    burin_win32_rasterize_kernel_frame(slot, &inst, 1U);
+    (void)SendMessageW(slot->hwnd, WM_PAINT, 0, 0);
+    legacy = legacy_kernel_draw(slot->width, slot->height, slot->scale);
     CHECK(frame_is(slot, legacy));
     free(legacy);
 
@@ -228,6 +248,7 @@ int main(void) {
     CHECK(c != NULL);
     (void)upload(c, blue);
     CHECK(burin_win32_set_surface_image_atlas(3U, c) == 1);
+    CHECK(burin_win32_set_surface_instances(3, &inst, 1));
     CHECK(burin_win32_destroy_surface_window(3U) == 1);
     CHECK(burin_find_surface_by_id(3U) == NULL);
     CHECK(burin_win32_set_surface_image_atlas(3U, c) == 0);
@@ -248,6 +269,9 @@ int main(void) {
     CHECK(s != NULL);
     BurinImageRegion rs = upload(s, red);
     BurinInstance sinst = image_instance(rs);
+    CHECK(!idle->scene.count && !peer->scene.count);
+    CHECK(burin_win32_set_surface_instances(5, list, 1));
+    CHECK(burin_win32_set_surface_instances(6, &sinst, 1));
     CHECK(burin_win32_set_surface_image_atlas(5U, s) == 1);
     CHECK(burin_win32_set_surface_image_atlas(6U, s) == 1);
     CHECK(burin_win32_set_surface_image_atlas(0U, NULL) == 0);
@@ -265,6 +289,7 @@ int main(void) {
     (void)SendMessageW(idle->hwnd, WM_PAINT, 0, 0);
     CHECK(idle->is_dirty == 0 && idle->timer_armed == 0);
     CHECK(!burin_win32_image_atlas_needs_redraw(idle));
+    CHECK(pixel_is(idle, 2, 2, 0, 255, 0, 255));
 
     /* The host does not poll: a mutation alone leaves the idle surface asleep, and the documented
      * burin_win32_invalidate_surface call wakes it for exactly one repaint. */
@@ -304,7 +329,7 @@ int main(void) {
 
     /* The peer still samples the shared atlas after the other surface is destroyed. */
     CHECK(burin_win32_destroy_surface_window(5U) == 1);
-    burin_win32_rasterize_kernel_frame(peer, &sinst, 1U);
+    (void)SendMessageW(peer->hwnd, WM_PAINT, 0, 0);
     ref = reference_draw(&sinst, s, peer->width, peer->height, peer->scale);
     CHECK(frame_is(peer, ref));
     CHECK(pixel_is(peer, 0U, 0U, 10U, 30U, 221U, 255U));

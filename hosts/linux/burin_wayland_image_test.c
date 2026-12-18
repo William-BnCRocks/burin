@@ -100,13 +100,9 @@ static uint8_t *alloc_frame(uint32_t w, uint32_t h) {
     return buf;
 }
 
-static uint8_t *host_draw(LinuxSurfaceSlot *slot, const BurinInstance *insts, uint32_t count) {
+static uint8_t *host_draw(LinuxSurfaceSlot *slot) {
     uint8_t *buf = alloc_frame(slot->width, slot->height);
-    BurinHandle *k = burin_kernel_create(slot->width, slot->height);
-    CHECK(k != NULL);
-    (void)burin_kernel_step(k, 16666666ULL);
-    CHECK(rasterize_slot_instances(slot, k, insts, count, buf) != 0U);
-    burin_kernel_destroy(k);
+    CHECK(render_slot_pixels(slot, buf) == BURIN_LINUX_OK);
     return buf;
 }
 
@@ -130,7 +126,7 @@ static uint8_t *reference_draw(
 ) {
     uint8_t *buf = alloc_frame(w, h);
     CHECK(burin_rasterize_instances_bgra_premul_with_atlases(
-        insts, count, NULL, images, buf, w, h, 1.0f,
+        insts, count, NULL, images, buf, w, h, clear_a,
         BURIN_DESKTOP_KERNEL_CLEAR_R, BURIN_DESKTOP_KERNEL_CLEAR_G, BURIN_DESKTOP_KERNEL_CLEAR_B, clear_a) != 0U);
     return buf;
 }
@@ -186,7 +182,8 @@ static void test_bind_mutate_rebind_unbind_free(void) {
     CHECK(slot->image_atlas.atlas == a);
     CHECK(slot->needs_redraw == 1);
     CHECK(burin_desktop_image_stale(&slot->image_atlas));
-    uint8_t *got = host_draw(slot, &inst, 1U);
+    CHECK(burin_linux_set_surface_instances(slot->surface_id, &inst, 1) == 0);
+    uint8_t *got = host_draw(slot);
     uint8_t *ref = reference_draw(&inst, 1U, a, W, H, slot->scale_factor);
     uint8_t *clear = reference_draw(NULL, 0U, NULL, W, H, slot->scale_factor);
     CHECK(frames_equal(got, ref, W, H));
@@ -214,7 +211,7 @@ static void test_bind_mutate_rebind_unbind_free(void) {
     slot->needs_redraw = 0;
     CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
     CHECK(slot->needs_redraw == 1);
-    got = host_draw(slot, &inst, 1U);
+    got = host_draw(slot);
     for (uint32_t y = 0; y < IMG; ++y) {
         for (uint32_t x = 0; x < IMG; ++x) {
             CHECK(pixel_is(got, W, x, y, 230U, 40U, 20U, 255U));
@@ -228,7 +225,7 @@ static void test_bind_mutate_rebind_unbind_free(void) {
     /* Reset alone leaves transparent texels: no stale blue or red remains. */
     burin_image_atlas_reset(a);
     CHECK(burin_desktop_image_stale(&slot->image_atlas));
-    got = host_draw(slot, &inst, 1U);
+    got = host_draw(slot);
     ref = reference_draw(&inst, 1U, a, W, H, slot->scale_factor);
     CHECK(frames_equal(got, ref, W, H));
     for (uint32_t y = 0; y < IMG; ++y) {
@@ -250,7 +247,7 @@ static void test_bind_mutate_rebind_unbind_free(void) {
     CHECK(burin_image_atlas_pixels_rgba(b, NULL, NULL, &gen_b) != NULL);
     slot->image_atlas.drawn_generation = gen_b;
     CHECK(burin_desktop_image_stale(&slot->image_atlas));
-    got = host_draw(slot, &inst, 1U);
+    got = host_draw(slot);
     CHECK(pixel_is(got, W, 0U, 0U, 10U, 30U, 220U, 255U));
     ref = reference_draw(&inst, 1U, b, W, H, slot->scale_factor);
     CHECK(frames_equal(got, ref, W, H));
@@ -264,10 +261,9 @@ static void test_bind_mutate_rebind_unbind_free(void) {
         slot->width = sizes[i % 5U][0];
         slot->height = sizes[i % 5U][1];
         slot->scale_factor = scales[i % 4U];
-        got = host_draw(slot, &inst, 1U);
+        got = host_draw(slot);
         ref = reference_draw(&inst, 1U, b, slot->width, slot->height, slot->scale_factor);
         CHECK(frames_equal(got, ref, slot->width, slot->height));
-        CHECK(pixel_is(got, slot->width, 0U, 0U, 10U, 30U, 220U, 255U));
         CHECK(!burin_desktop_image_stale(&slot->image_atlas));
         free(got);
         free(ref);
@@ -276,18 +272,18 @@ static void test_bind_mutate_rebind_unbind_free(void) {
     slot->height = H;
     slot->scale_factor = 1.0f;
 
-    /* Unbind restores the legacy image-free kernel frame, then both atlases may be freed. */
+    CHECK(burin_linux_set_surface_instances(5, NULL, 0) == 0);
     CHECK(burin_linux_set_surface_image_atlas(5U, NULL) == BURIN_LINUX_OK);
     CHECK(slot->image_atlas.atlas == NULL);
     CHECK(burin_desktop_image_stale(&slot->image_atlas));
     uint8_t *legacy = legacy_draw(W, H, slot->scale_factor);
-    got = host_draw(slot, &inst, 1U);
+    got = host_draw(slot);
     CHECK(frames_equal(got, legacy, W, H));
     CHECK(!burin_desktop_image_stale(&slot->image_atlas));
     free(got);
     burin_image_atlas_destroy(a);
     burin_image_atlas_destroy(b);
-    got = host_draw(slot, &inst, 1U);
+    got = host_draw(slot);
     CHECK(frames_equal(got, legacy, W, H));
     free(got);
     free(legacy);
@@ -304,15 +300,27 @@ static void test_destroy_surface_while_bound(void) {
     fill_image(px, 1U, 2U, 3U, 255U);
     BurinInstance inst = image_instance(upload(c, px));
     CHECK(burin_linux_set_surface_image_atlas(6U, c) == BURIN_LINUX_OK);
-    uint8_t *got = host_draw(slot, &inst, 1U);
+    BurinInstance *full = calloc(4096, sizeof(*full));
+    CHECK(full);
+    full[4095] = inst;
+    CHECK(burin_linux_set_surface_instances(6, full, 4096) == 0);
+    free(full);
+    uint8_t *got = host_draw(slot);
     CHECK(pixel_is(got, 8U, 0U, 0U, 3U, 2U, 1U, 255U));
     free(got);
     CHECK(burin_linux_destroy_surface_window(6U) == BURIN_LINUX_OK);
     burin_image_atlas_destroy(c);
     slot = make_surface(6U, 8U, 8U);
+    CHECK(slot->scene.count == 0);
     CHECK(slot->image_atlas.epoch == 0U);
     CHECK(!burin_desktop_image_stale(&slot->image_atlas));
     CHECK(burin_linux_destroy_surface_window(6U) == BURIN_LINUX_OK);
+}
+
+static void *try_clear_from_worker(void *unused) {
+    (void)unused;
+    CHECK(burin_linux_set_surface_instances(8, NULL, 0) == BURIN_LINUX_ERR_INVALID_ARG);
+    return NULL;
 }
 
 static void test_redraw_pass_presents_after_atlas_only_change(void) {
@@ -334,7 +342,7 @@ static void test_redraw_pass_presents_after_atlas_only_change(void) {
     CHECK(d != NULL);
     uint8_t px[IMG * IMG * 4U];
     fill_image(px, 90U, 80U, 70U, 255U);
-    (void)upload(d, px);
+    BurinInstance image = image_instance(upload(d, px));
     CHECK(burin_linux_set_surface_image_atlas(8U, d) == BURIN_LINUX_OK);
     CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
     CHECK(slot->shm_data != NULL && slot->buf_w == 24U && slot->buf_h == 12U);
@@ -345,15 +353,40 @@ static void test_redraw_pass_presents_after_atlas_only_change(void) {
     uint8_t *legacy = legacy_draw(24U, 12U, slot->scale_factor);
     CHECK(frames_equal(slot->shm_data, legacy, 24U, 12U));
 
+    image.flags = BURIN_INSTANCE_FLAG_IMAGE_TAPS;
+    image.shadow_rgba[0] = image.shadow_rgba[1] = 0.125f;
+    image.shadow_rgba[2] = image.shadow_rgba[3] = 0.125f;
+    image.z_order = 17;
+    BurinInstance list[2] = {
+        { .rect = {0, 0, 24, 12}, .fill_rgba = {0, 1, 0, 1} }, image
+    };
+    CHECK(burin_desktop_set_surface_instances(8, list, 2) == 0);
+    CHECK(memcmp(slot->scene.items, list, sizeof(list)) == 0);
+    memset(list, 0, sizeof(list));
+    list[1].kind = UINT32_MAX;
+    CHECK(burin_linux_set_surface_instances(8, list, 2) == -1);
+    CHECK(burin_linux_set_surface_instances(8, list, 4097) == -1);
+    CHECK(burin_linux_set_surface_instances(8, NULL, 1) == -1);
+    CHECK(burin_linux_set_surface_instances(8, list, 0) == -1);
+    CHECK(burin_linux_set_surface_instances(99, list, 1) == -1);
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, try_clear_from_worker, NULL) == 0);
+    CHECK(pthread_join(worker, NULL) == 0);
+    CHECK(slot->needs_redraw);
+    CHECK(redraw_dirty_wayland_surfaces() == 0);
+    CHECK(pixel_is(slot->shm_data, 24, 1, 1, 70, 80, 90, 255));
+    CHECK(pixel_is(slot->shm_data, 24, 8, 5, 0, 255, 0, 255));
+
     /* An image-only change re-presents the retained shm frame on the next redraw pass. */
     memset(slot->shm_data, 0xCD, slot->shm_bytes);
     fill_image(px, 91U, 80U, 70U, 255U);
+    burin_image_atlas_reset(d);
     (void)upload(d, px);
     CHECK(burin_desktop_image_stale(&slot->image_atlas));
     CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
     CHECK(slot->needs_redraw == 0);
     CHECK(!burin_desktop_image_stale(&slot->image_atlas));
-    CHECK(frames_equal(slot->shm_data, legacy, 24U, 12U));
+    CHECK(pixel_is(slot->shm_data, 24, 1, 1, 70, 80, 91, 255));
 
     /* Unchanged atlas: nothing is redrawn. */
     memset(slot->shm_data, 0xCD, slot->shm_bytes);
@@ -363,6 +396,9 @@ static void test_redraw_pass_presents_after_atlas_only_change(void) {
     CHECK(burin_linux_set_surface_image_atlas(8U, NULL) == BURIN_LINUX_OK);
     burin_image_atlas_destroy(d);
     CHECK(redraw_dirty_wayland_surfaces() == BURIN_LINUX_OK);
+    CHECK(pixel_is(slot->shm_data, 24, 1, 1, 0, 255, 0, 255));
+    CHECK(burin_linux_set_surface_instances(8, NULL, 0) == 0);
+    CHECK(redraw_dirty_wayland_surfaces() == 0);
     CHECK(frames_equal(slot->shm_data, legacy, 24U, 12U));
     free(legacy);
 
@@ -395,12 +431,14 @@ static void test_shared_atlas_and_raw_frames(void) {
     CHECK(burin_linux_set_surface_image_atlas(10U, s) == BURIN_LINUX_OK);
 
     /* Each surface tracks its own drawn state over the one shared atlas. */
-    uint8_t *got = host_draw(first, &inst, 1U);
+    CHECK(burin_linux_set_surface_instances(9, &inst, 1) == 0);
+    CHECK(burin_linux_set_surface_instances(10, &inst, 1) == 0);
+    uint8_t *got = host_draw(first);
     CHECK(pixel_is(got, 8U, 0U, 0U, 20U, 10U, 200U, 255U));
     free(got);
     CHECK(!burin_desktop_image_stale(&first->image_atlas));
     CHECK(burin_desktop_image_stale(&second->image_atlas));
-    got = host_draw(second, &inst, 1U);
+    got = host_draw(second);
     CHECK(pixel_is(got, 12U, 0U, 0U, 20U, 10U, 200U, 255U));
     free(got);
 
@@ -411,7 +449,9 @@ static void test_shared_atlas_and_raw_frames(void) {
     CHECK(burin_desktop_image_stale(&second->image_atlas));
 
     /* on_frame surfaces keep their raw pixels; the bound atlas never rasterizes over them. */
+    CHECK(burin_linux_set_surface_instances(10, &inst2, 1) == 0);
     g_callbacks.on_frame = paint_sentinel;
+    CHECK(burin_linux_set_surface_instances(10, &inst, 1) == -1);
     uint8_t *raw = alloc_frame(first->width, first->height);
     CHECK(render_slot_pixels(first, raw) == BURIN_LINUX_OK);
     for (size_t i = 0; i < (size_t)first->width * (size_t)first->height * 4U; ++i) {
@@ -424,7 +464,7 @@ static void test_shared_atlas_and_raw_frames(void) {
     /* Destroying one surface leaves the other bound to the shared atlas. */
     CHECK(burin_linux_destroy_surface_window(9U) == BURIN_LINUX_OK);
     CHECK(second->image_atlas.atlas == s);
-    got = host_draw(second, &inst2, 1U);
+    got = host_draw(second);
     uint8_t *ref = reference_draw(&inst2, 1U, s, second->width, second->height, second->scale_factor);
     CHECK(frames_equal(got, ref, second->width, second->height));
     free(got);
