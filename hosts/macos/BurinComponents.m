@@ -144,7 +144,6 @@ static NSTextField *Label(const BurinElement *element) {
         _commands.controls = _scroll;
         __weak BurinComponentView *owner = self;
         _commands.activate = ^(uint32_t identity) { [owner activateControl:identity]; };
-        [layout insertArrangedSubview:_commands.launcher atIndex:0];
         _commands.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:_commands];
         [NSLayoutConstraint activateConstraints:@[
@@ -255,6 +254,7 @@ static NSTextField *Label(const BurinElement *element) {
     [self feedback:nil];
     int result = burin_ui_activate(identity);
     if (result == 1) [self render];
+    else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
     else if (result < 0)

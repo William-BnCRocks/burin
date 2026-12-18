@@ -44,10 +44,10 @@ static UIView *CommandResponder(UIView *view) {
 #endif
 
 @interface BurinCommandSurface : BurinView <BURIN_SEARCH_DELEGATE>
-@property(nonatomic, readonly) BurinCommandButton *launcher;
 @property(nonatomic, weak) BurinView *controls;
 @property(nonatomic, copy) void (^activate)(uint32_t);
 - (void)refresh;
+- (void)openedFrom:(uint32_t)identity;
 - (BOOL)handleKey:(uint32_t)code text:(NSString *)text modifiers:(uint32_t)modifiers editing:(BOOL)editing;
 - (BOOL)send:(uint32_t)event argument:(uint32_t)arg;
 @end
@@ -60,7 +60,7 @@ static UIView *CommandResponder(UIView *view) {
     BurinCommandLabel *_title, *_body, *_toast;
     NSMutableArray<BurinCommandButton *> *_items;
     __weak BurinView *_previous;
-    uint32_t _mode, _sequence, _selected, _announcement, _anchor;
+    uint32_t _opener, _mode, _sequence, _selected, _announcement, _anchor;
     NSTimer *_expiry;
     uint64_t _lastTick;
     BOOL _reveal;
@@ -95,7 +95,6 @@ static UIView *CommandResponder(UIView *view) {
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _lastTick = (uint64_t)(NSProcessInfo.processInfo.systemUptime * 1000);
-    _launcher = [self button:CommandString(0, 0) action:@selector(open:)];
     _dismiss = [self button:NSLocalizedString(@"Close", nil) action:@selector(dismiss:)];
     _closeToast = [self button:NSLocalizedString(@"Dismiss", nil) action:@selector(dismissToast:)];
     _items = [NSMutableArray array];
@@ -138,6 +137,13 @@ static UIView *CommandResponder(UIView *view) {
 
 - (void)dealloc {
     [_expiry invalidate];
+}
+
+// Zig already opened the UI for this authored control. Restore focus to it.
+- (void)openedFrom:(uint32_t)identity {
+    _opener = identity;
+    [self refresh];
+    _opener = 0;
 }
 
 - (void)advanceNotices {
@@ -189,7 +195,6 @@ static UIView *CommandResponder(UIView *view) {
     return [self send:5 argument:code | modifiers | (editing ? 4096 : 0)];
 }
 
-- (void)open:(id)sender { (void)sender; [self send:1 argument:0]; }
 - (void)dismiss:(id)sender { (void)sender; [self send:4 argument:0]; }
 - (void)dismissToast:(id)sender { if (sender == _closeToast) [self send:7 argument:0]; }
 - (void)choose:(BurinCommandButton *)button {
@@ -327,18 +332,20 @@ static UIView *CommandResponder(UIView *view) {
             if ([_previous isDescendantOfView:self.controls]) restore = _previous;
             if (!restore) restore = CommandControl(self.controls, burin_ui_command_get(9, 0));
             if (![restore becomeFirstResponder]) [self.superview becomeFirstResponder];
-            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, restore ?: _launcher);
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, restore ?: self.controls);
 #else
             if ([_previous isDescendantOf:self.controls]) restore = _previous;
             if (!restore) restore = CommandControl(self.controls, burin_ui_command_get(9, 0));
-            [self.window makeFirstResponder:restore ?: _launcher];
-            NSAccessibilityPostNotification(restore ?: _launcher, NSAccessibilityFocusedUIElementChangedNotification);
+            // Without a live opener the window keeps key equivalents routed here.
+            [self.window makeFirstResponder:restore];
+            NSAccessibilityPostNotification(restore ?: self.controls, NSAccessibilityFocusedUIElementChangedNotification);
 #endif
             _previous = nil;
         }
         return;
     }
-    if (!previous) _previous = [self nativeFocus];
+    // An authored opener control takes focus back over the prior native focus.
+    if (!previous) _previous = CommandControl(self.controls, _opener) ?: [self nativeFocus];
     NSString *title = CommandString(1, 0);
     NSString *body = CommandString(5, 0);
     NSString *query = CommandString(6, 0);
@@ -477,7 +484,7 @@ static CGFloat CommandHeight(BurinCommandLabel *label, CGFloat width) {
     CGFloat h = MIN(y + margin, MAX(0, height - 2 * margin));
     CGFloat top = (height - h) / 2;
     if (_mode == 2) {
-        BurinView *anchor = CommandControl(self.controls, burin_ui_command_get(7, 0)) ?: _launcher;
+        BurinView *anchor = CommandControl(self.controls, burin_ui_command_get(7, 0)) ?: _previous ?: self.controls;
         CGRect bounds = [anchor convertRect:anchor.bounds toView:self];
         x = MAX(margin, MIN(CGRectGetMinX(bounds), width - w - margin));
         CGFloat below = CGRectGetMaxY(bounds);
