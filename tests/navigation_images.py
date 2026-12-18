@@ -586,6 +586,87 @@ def static_fallback(browser, origin):
     page.close()
 
 
+def overlong_link(browser, origin):
+    # A link whose route overflows the Wasm buffer loads in full. Leaving while
+    # images still clamp the view must save its targets, not the clamped offsets.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    cdp = page.context.new_cdp_session(page)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    held, hold, wait_held, release = held_images(page)
+    page.goto(origin + "/")
+    ready(page)
+    wait_for(page, LOADED)
+    page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
+    page.get_by_role("link", name="Other", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Other")
+    wait_for(page, LOADED)
+    hold[0] = True
+    cdp.send("Network.clearBrowserCache")
+    page.go_back()
+    expect(page).to_have_title("Overview")
+    wait_held(2)
+    hold[0] = False
+    assert offsets(page) == [0, 0], offsets(page)
+    page.evaluate("""href => {
+        const a = Object.assign(document.createElement("a"), { href, textContent: "Long" });
+        a.dataset.burinNav = "";
+        document.body.append(a);
+        a.click();
+    }""", origin + "/other.html?" + "x" * 3000)
+    expect(page).to_have_title("Other")
+    ready(page)
+    # The navigation canceled the held requests.
+    held.clear()
+    page.go_back()
+    expect(page).to_have_title("Overview")
+    ready(page)
+    wait_for(page, f"{LOADED} && {TARGET}")
+    quiet(page)
+    assert offsets(page) == [900, 700], offsets(page)
+    print("overlong link during delayed images passed")
+    assert not errors, errors
+    page.close()
+
+
+def stale_storage(browser, origin):
+    # A record left in storage by a failed write must not win over the newer
+    # offsets the entry's own history state holds.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/assets/*.png", serve)
+    key = "burin-history:" + origin + "/"
+    page.goto(origin + "/other.html")
+    ready(page)
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    wait_for(page, LOADED)
+    page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
+    page.reload()
+    ready(page)
+    wait_for(page, f"{LOADED} && {TARGET}")
+    quiet(page)
+    page.evaluate("scrollTo(0, 500)")
+    page.get_by_role("link", name="Other", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Other")
+    page.evaluate("() => { Storage.prototype.setItem = () => { throw new DOMException('denied', 'QuotaExceededError') }; }")
+    page.reload()
+    ready(page)
+    stale = page.evaluate("key => JSON.parse(sessionStorage.getItem(key)).map(([, s]) => s.viewport)", key)
+    assert stale == [[0, 900]], stale
+    page.go_back()
+    expect(page).to_have_title("Overview")
+    wait_for(page, f"{LOADED} && scrollY === 500")
+    quiet(page)
+    assert offsets(page) == [500, 700], offsets(page)
+    print("stale storage after failed write passed")
+    assert not errors, errors
+    page.close()
+
+
 def fonts(browser, origin):
     # The text page has no image of its own. Its web font alone makes the
     # saved offsets reachable, and only once it swaps in after layout.
@@ -1072,6 +1153,8 @@ if __name__ == "__main__":
             reloads(browser, f"http://127.0.0.1:{server.server_port}")
             full_storage(browser, f"http://127.0.0.1:{server.server_port}")
             static_fallback(browser, f"http://127.0.0.1:{server.server_port}")
+            overlong_link(browser, f"http://127.0.0.1:{server.server_port}")
+            stale_storage(browser, f"http://127.0.0.1:{server.server_port}")
             fonts(browser, f"http://127.0.0.1:{server.server_port}")
             fragments(browser, f"http://127.0.0.1:{server.server_port}")
             startup(browser, f"http://127.0.0.1:{server.server_port}")

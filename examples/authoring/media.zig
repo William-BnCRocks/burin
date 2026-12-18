@@ -60,6 +60,27 @@ const sizing_column = ui.arrange(.{ .tracks = &.{ .{ .fixed = 400 }, .{ .weight 
     .{ .text = "Images keep their ratio in a 400px column." },
 } });
 
+// Two-cell red|blue sheets: 1px cells magnify and 64px cells downscale.
+// Sprites sample nearest texels, so every pixel stays its own cell's colour
+// at the cost of smoothing: magnified cells are blocky, downscales alias.
+const pair = "/assets/pair.webp";
+const pair_large = "/assets/pair-large.webp";
+const red: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 0, .row = 0 };
+const blue: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0 };
+const wide_red: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 0, .row = 0, .cell_width = 2, .cell_height = 1 };
+const wide_blue: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0, .cell_width = 2, .cell_height = 1 };
+
+const sprite_edges = ui.Node{ .column = &.{
+    .{ .image = .{ .src = pair, .alt = "Red cell", .width = 100, .height = 100, .sprite = red } },
+    .{ .image = .{ .src = pair, .alt = "Blue cell", .width = 100, .height = 100, .sprite = blue } },
+    .{ .image = .{ .src = pair, .alt = "Odd blue cell", .width = 37, .height = 37, .sprite = blue } },
+    .{ .image = .{ .src = pair, .alt = "Wide blue contain", .width = 100, .height = 100, .sprite = wide_blue } },
+    .{ .image = .{ .src = pair, .alt = "Wide red cover", .width = 100, .height = 100, .fit = .cover, .sprite = wide_red } },
+    .{ .image = .{ .src = pair, .alt = "Wide red by width", .width = 100, .sprite = wide_red } },
+    .{ .image = .{ .src = pair_large, .alt = "Downscaled blue cell", .width = 16, .height = 16, .sprite = blue } },
+    .{ .image = .{ .src = pair_large, .alt = "Downscaled wide red", .width = 32, .height = 32, .sprite = wide_red } },
+} };
+
 const sizing_tracks = ui.arrange(.{ .tracks = &.{ .{ .fixed = 120 }, .{ .weight = 1 } }, .collapse_below = 700 }, .{ .row = &.{
     .{ .image = .{ .src = wide, .alt = "Track natural" } },
     .{ .image = .{ .src = wide, .alt = "Track by height", .height = 100 } },
@@ -96,6 +117,8 @@ pub const app: ui.App = .{
             sizing_column,
             sizing_tracks,
             sizing_row,
+            .{ .title = "Sprite edges" },
+            sprite_edges,
         } },
         .{ .path = "/gallery/detail.html", .title = "Detail", .children = &.{
             .{ .heading = "Detail" },

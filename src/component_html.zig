@@ -272,7 +272,14 @@ fn media(out: *Writer, item: Item, img: ui.Image) !void {
         try out.print(" viewBox=\"0 0 {d} {d}\"", .{ w, h });
         try attribute(out, "preserveAspectRatio", if (img.fit == .cover) "xMidYMid slice" else "xMidYMid meet");
         // A nested viewport clips neighbours even in contain's letterbox.
-        try out.print("><svg width=\"{d}\" height=\"{d}\" overflow=\"hidden\"><image x=\"-{d}\" y=\"-{d}\" width=\"{d}\" height=\"{d}\" preserveAspectRatio=\"none\"", .{ w, h, w * grid.column, h * grid.row, w * grid.columns, h * grid.rows });
+        // Clipping happens after filtering, so a smoothed sheet has already
+        // blended neighbouring texels into the cell's edges, and mipmapped
+        // downscales blend whole regions. Nearest sampling takes every pixel
+        // whose centre lies in the cell from the cell alone, at any scale.
+        // The tradeoff is blocky magnification and aliased downscales instead
+        // of smooth ones. The attribute is a presentation hint, not inline
+        // style, so it needs no CSP allowance.
+        try out.print("><svg width=\"{d}\" height=\"{d}\" overflow=\"hidden\"><image x=\"-{d}\" y=\"-{d}\" width=\"{d}\" height=\"{d}\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\"", .{ w, h, w * grid.column, h * grid.row, w * grid.columns, h * grid.rows });
         try attribute(out, "href", img.src);
         try out.writeAll("/></svg></svg>");
     } else {
@@ -1131,9 +1138,9 @@ test "images, figures and non-square sprites share script-free document and view
 
     const expected =
         "<img data-burin-fit=\"contain\" src=\"/assets/dot.png\" alt=\"\">" ++
-        "<svg data-burin-fit=\"contain\" width=\"32\" height=\"16\" aria-hidden=\"true\" viewBox=\"0 0 16 8\" preserveAspectRatio=\"xMidYMid meet\"><svg width=\"16\" height=\"8\" overflow=\"hidden\"><image x=\"-16\" y=\"-0\" width=\"32\" height=\"8\" preserveAspectRatio=\"none\" href=\"/assets/icons.png\"/></svg></svg>" ++
+        "<svg data-burin-fit=\"contain\" width=\"32\" height=\"16\" aria-hidden=\"true\" viewBox=\"0 0 16 8\" preserveAspectRatio=\"xMidYMid meet\"><svg width=\"16\" height=\"8\" overflow=\"hidden\"><image x=\"-16\" y=\"-0\" width=\"32\" height=\"8\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\" href=\"/assets/icons.png\"/></svg></svg>" ++
         "<figure><img data-burin-fit=\"cover\" data-burin-blend=\"multiply\" width=\"120\" height=\"60\" src=\"assets/hero.png\" alt=\"A &lt;B&gt; &amp; &quot;C&quot; &#39;D&#39;\"><figcaption>Cap &lt;1&gt; &amp; &quot;2&quot; &#39;3&#39;</figcaption></figure>" ++
-        "<figure><svg data-burin-fit=\"cover\" width=\"96\" height=\"32\" role=\"img\" aria-label=\"Cell &lt;3,2&gt; &amp; &quot;last&quot;\" viewBox=\"0 0 24 16\" preserveAspectRatio=\"xMidYMid slice\"><svg width=\"24\" height=\"16\" overflow=\"hidden\"><image x=\"-72\" y=\"-32\" width=\"96\" height=\"48\" preserveAspectRatio=\"none\" href=\"/assets/sheet.png\"/></svg></svg></figure>";
+        "<figure><svg data-burin-fit=\"cover\" width=\"96\" height=\"32\" role=\"img\" aria-label=\"Cell &lt;3,2&gt; &amp; &quot;last&quot;\" viewBox=\"0 0 24 16\" preserveAspectRatio=\"xMidYMid slice\"><svg width=\"24\" height=\"16\" overflow=\"hidden\"><image x=\"-72\" y=\"-32\" width=\"96\" height=\"48\" preserveAspectRatio=\"none\" image-rendering=\"pixelated\" href=\"/assets/sheet.png\"/></svg></svg></figure>";
     try t.expectEqualStrings(expected, view_out.buffered());
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, view_out.buffered(), "<figcaption>"));
 

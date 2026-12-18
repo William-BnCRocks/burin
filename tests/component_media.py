@@ -1,5 +1,7 @@
 """Verify Burin WebP media, ratio sizing, WOFF2 font faces, letter spacing, and SVG sprites in real Chromium.
 
+Sprite cells are checked pixel by pixel for bleed from neighbouring cells.
+
 Requires pip dependencies:
     pip install playwright Pillow fonttools brotli
 """
@@ -7,6 +9,7 @@ import argparse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+import math
 import os
 from pathlib import Path
 import shutil
@@ -27,6 +30,20 @@ GALLERY_SPRITE_RGB = (138, 52, 201)
 ROOT_PANEL_PHOTO_RGB = (28, 148, 138)
 GALLERY_PANEL_PHOTO_RGB = (196, 62, 148)
 WIDE_RGB = (52, 120, 88)
+PAIR_RED = (255, 0, 0)
+PAIR_BLUE = (0, 0, 255)
+# Name, CSS box, cell colour and the box rows the cell covers (contain
+# letterboxes a wide cell). Every covered pixel must be the cell colour exactly.
+SPRITE_EDGES = (
+    ("Red cell", (100, 100), PAIR_RED, (0, 100)),
+    ("Blue cell", (100, 100), PAIR_BLUE, (0, 100)),
+    ("Odd blue cell", (37, 37), PAIR_BLUE, (0, 37)),
+    ("Wide blue contain", (100, 100), PAIR_BLUE, (25, 75)),
+    ("Wide red cover", (100, 100), PAIR_RED, (0, 100)),
+    ("Wide red by width", (100, 50), PAIR_RED, (0, 50)),
+    ("Downscaled blue cell", (16, 16), PAIR_BLUE, (0, 16)),
+    ("Downscaled wide red", (32, 32), PAIR_RED, (8, 24)),
+)
 CELL_COLORS = (
     "#c93838", "#3b6fc2", "#c88a22", "#6b47b8",
     "#b8478a", "#3f7d8c", "#9c5a2d", "#55606e",
@@ -67,6 +84,12 @@ def write_icons_webp(dest, last_cell_rgb=LAST_CELL_RGB):
             x0, y0 = col * 32, row * 32
             fill = last_cell_rgb if (row, col) == (2, 3) else CELL_COLORS[row * 4 + col]
             draw.rectangle((x0, y0, x0 + 31, y0 + 31), fill=fill)
+    image.save(dest, format="WEBP", lossless=True)
+
+
+def write_pair_webp(dest, cell):
+    image = Image.new("RGB", (2 * cell, cell), PAIR_RED)
+    image.paste(PAIR_BLUE, (cell, 0, 2 * cell, cell))
     image.save(dest, format="WEBP", lossless=True)
 
 
@@ -114,6 +137,8 @@ def stage_site(source, dest):
     write_solid_webp(gallery_assets / "panel.webp", (32, 32), GALLERY_PANEL_PHOTO_RGB)
     write_solid_webp(assets / "wide.webp", (160, 80), WIDE_RGB)
     write_solid_webp(assets / "banner.webp", (800, 400), WIDE_RGB)
+    write_pair_webp(assets / "pair.webp", 1)
+    write_pair_webp(assets / "pair-large.webp", 64)
     transcode_woff2(find_dejavu(("DejaVuSerif.ttf", "DejaVuSans.ttf", "DejaVuSansMono.ttf")), fonts / "book.woff2")
     transcode_woff2(find_dejavu(("DejaVuSans-Bold.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSans.ttf")), fonts / "display.woff2")
 
@@ -251,6 +276,7 @@ def check_media(page, origin):
                 width: img.getAttribute("width"),
                 height: img.getAttribute("height"),
                 preserveAspectRatio: img.getAttribute("preserveAspectRatio"),
+                imageRendering: getComputedStyle(img).imageRendering,
                 href: img.getAttribute("href"),
             } : null,
         };
@@ -277,6 +303,7 @@ def check_media(page, origin):
         "width": "4",
         "height": "3",
         "preserveAspectRatio": "none",
+        "imageRendering": "pixelated",
     }, sprite
 
     with Image.open(BytesIO(icon.screenshot(animations="disabled"))) as shot:
@@ -362,6 +389,50 @@ def check_sizing(page, tracked):
             assert rgb_close(rgb_shot.getpixel(point), LAST_CELL_RGB), (point, rgb_shot.getpixel(point))
 
 
+def snapped_shot(page, locator, width, height):
+    """Capture exactly the device pixels replaced content paints into.
+
+    Element screenshots round fractional clip edges outwards, which would
+    mix page pixels into an edge row. Chromium pixel-snaps a replaced box by
+    rounding its edges, so clip the page to that same rounded rectangle."""
+    locator.scroll_into_view_if_needed()
+    left, top, right, bottom = locator.evaluate(
+        "el => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; }"
+    )
+    assert abs(right - left - width) < 0.01 and abs(bottom - top - height) < 0.01, (left, top, right, bottom)
+    x, y = math.floor(left + 0.5), math.floor(top + 0.5)
+    clip = {"x": x, "y": y, "width": math.floor(right + 0.5) - x, "height": math.floor(bottom + 0.5) - y}
+    assert (clip["width"], clip["height"]) == (width, height), clip
+    with Image.open(BytesIO(page.screenshot(clip=clip, animations="disabled"))) as shot:
+        assert shot.size == (width, height), shot.size
+        return shot.convert("RGB")
+
+
+def check_sprite_edges(page, timeout=2.0):
+    """Magnified, odd-scaled, aspect-fitted and downscaled cells of a red|blue
+    sheet keep every pixel, edges included, exactly their own colour. Smoothed
+    sampling blends the neighbour across the whole 1px cell and mipmapped
+    downscales blend the shared edge, so any bleed leaves a stray colour."""
+    main = page.locator("main")
+    for name, (width, height), rgb, (top, bottom) in SPRITE_EDGES:
+        locator = main.get_by_role("img", name=name, exact=True)
+        expect(locator).to_have_count(1)
+        assert locator.evaluate("el => getComputedStyle(el.querySelector('image')).imageRendering") == "pixelated", name
+        deadline = time.monotonic() + timeout
+        while True:
+            shot = snapped_shot(page, locator, width, height)
+            pixels = shot.load()
+            stray = {pixels[x, y] for y in range(top, bottom) for x in range(width)} - {rgb}
+            # Contain's letterbox shows only the backdrop, untouched by either cell.
+            letterbox = {pixels[x, y] for y in (*range(top), *range(bottom, height)) for x in range(width)}
+            clean = not stray and len(letterbox) <= 1 and not letterbox & {PAIR_RED, PAIR_BLUE}
+            if clean:
+                break
+            if time.monotonic() >= deadline:
+                assert False, (name, rgb, sorted(stray)[:8], len(stray), sorted(letterbox)[:8])
+            time.sleep(0.05)
+
+
 def exercise(browser, origin, mode, label, viewport):
     enhanced = mode == "enhanced-wasm"
     page = browser.new_page(
@@ -394,6 +465,7 @@ def exercise(browser, origin, mode, label, viewport):
     check_media(page, origin)
     tracked = viewport["width"] >= 700
     check_sizing(page, tracked)
+    check_sprite_edges(page)
 
     required = {
         "/_burin/components.css": "text/css",
@@ -401,6 +473,8 @@ def exercise(browser, origin, mode, label, viewport):
         "/fonts/display.woff2": "font/woff2",
         "/assets/sample.webp": "image/webp",
         "/assets/icons.webp": "image/webp",
+        "/assets/pair.webp": "image/webp",
+        "/assets/pair-large.webp": "image/webp",
     }
     if enhanced:
         required["/_burin/navigation-v1.js"] = "text/javascript"
@@ -442,6 +516,8 @@ def exercise(browser, origin, mode, label, viewport):
     page.wait_for_load_state("load")
     check_media(page, origin)
     check_sizing(page, tracked)
+    # Enhanced mode has now re-rendered the overview through the wasm view.
+    check_sprite_edges(page)
 
     capture_pixels(panel, 32, [(16, 16)], ROOT_PANEL_PHOTO_RGB)
     assert not errors, errors

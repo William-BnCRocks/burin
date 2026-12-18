@@ -103,6 +103,14 @@
         return id;
     }
     let entry = current();
+    // Each snapshot is stamped with a version: the time in milliseconds, raised
+    // past every version this document has seen, so it grows across loads too.
+    // Of two kept for an entry the higher is newer. History from an older
+    // bundle has none, so it loses to any stamped one.
+    let clock = 0;
+    const version = saved => Number.isFinite(saved?.version) ? saved.version : -Infinity;
+    const seen = saved => { clock = Math.max(clock, version(saved)); };
+    const stamp = () => clock = Math.max(clock + 1, Math.floor(performance.timeOrigin + performance.now()));
     // A reload drops this document but keeps the tab's history. Carry entries
     // left by popstate, whose own state can no longer change, in this tab's
     // storage for this bundle. Without storage they last as long as the page.
@@ -116,24 +124,36 @@
                 if (!Array.isArray(record)) continue;
                 const [id, saved] = record;
                 if (typeof id === "string" && pair(saved?.viewport) && Array.isArray(saved.panes) &&
-                    saved.panes.every(p => Array.isArray(p) && typeof p[0] === "string" && pair(p[1])))
+                    (saved.version === undefined || Number.isFinite(saved.version)) &&
+                    saved.panes.every(p => Array.isArray(p) && typeof p[0] === "string" && pair(p[1]))) {
                     list.set(id, saved);
+                    seen(saved);
+                }
             }
         } catch { return null; }
         return list;
     }
     let recent = load() ?? new Map();
-    // This document's changes since it last wrote storage, null where it
-    // dropped an entry. Other loads in this tab, such as those after this page
-    // went into the back-forward cache, write too, so only these go over theirs.
+    // Storage and the entry's own state can each be stale, after a failed
+    // write or a popstate that could not update the state, so the newer wins.
+    function kept(id) {
+        const record = recent.get(id), state = history.state?.burin;
+        seen(record);
+        seen(state);
+        return record && version(record) >= version(state) ? record : state;
+    }
+    // This document's changes since it last wrote storage, only a version where
+    // it dropped an entry. Other loads in this tab, such as those after this
+    // page went into the back-forward cache, write too, so only these go over
+    // theirs, and only where theirs are older.
     const dirty = new Map();
-    function remember(id, saved) {
+    function remember(id, saved, drop = false) {
         // Storage can only hold an entry dropped here if this page has it.
-        if (!saved && !recent.has(id)) return;
+        if (drop && !recent.has(id)) return;
         recent.delete(id);
         dirty.delete(id);
-        dirty.set(id, saved);
-        if (saved) recent.set(id, saved);
+        dirty.set(id, drop ? { version: saved.version } : saved);
+        if (!drop) recent.set(id, saved);
         if (recent.size > 50) {
             // Fifty newer changes here would push it out of storage as well.
             const oldest = recent.keys().next().value;
@@ -145,8 +165,9 @@
         const list = load();
         if (!list) return null;
         for (const [id, saved] of dirty) {
+            if (version(list.get(id)) > version(saved)) continue;
             list.delete(id);
-            if (saved) list.set(id, saved);
+            if (saved.viewport) list.set(id, saved);
         }
         while (list.size > 50) list.delete(list.keys().next().value);
         return list;
@@ -181,6 +202,7 @@
             panes: Array.from(panes(), el => [el.dataset.burinScroll, offset(el)]),
             control: main.contains(active) ? active.dataset.burinId : undefined,
             pane: main.contains(active) ? active.dataset.burinScroll : undefined,
+            version: stamp(),
         };
     }
     const extent = el => el === window
@@ -268,7 +290,7 @@
                 history.replaceState({ ...history.state, burin: saved }, "");
                 // Reload may already have copied the old history state. Keep
                 // the last offsets for the new document in the tab as well.
-                remember(entry, event.persisted ? null : saved);
+                remember(entry, saved, event.persisted);
             } catch {
                 remember(entry, saved);
             }
@@ -318,12 +340,14 @@
         try {
             if (!back && url.href === location.href) return true;
             const outgoing = snapshot();
-            forget();
             // History has already moved on popstate, so keep the entry left
             // before rendering. A failure, even midway, then reloads with it.
             if (back) remember(entry, outgoing);
             else history.replaceState({ ...history.state, burin: outgoing }, "");
+            // Only a replaced view drops the targets. One still shown after a
+            // failure keeps them for the pagehide of the full navigation.
             if (!render(url)) return false;
+            forget();
             shown = true;
             // Once Wasm replaces the view, Burin restores both the page and its panes.
             // Browser restoration after popstate would overwrite a canceled offset.
@@ -331,13 +355,13 @@
             if (back) {
                 entry = current();
             } else {
-                remember(entry, null);
+                remember(entry, outgoing, true);
                 entry = fresh();
                 history.pushState({ burinEntry: entry }, "", url);
             }
             generation++;
             displayed = location.href;
-            restore(back ? recent.get(entry) || history.state?.burin : null);
+            restore(back ? kept(entry) : null);
             return true;
         } catch {
             // The full navigation that follows must not save the new view
@@ -362,7 +386,7 @@
             generation++;
             displayed = url.href;
             entry = current();
-            const saved = recent.get(entry) || history.state?.burin;
+            const saved = kept(entry);
             if (history.scrollRestoration === "manual" && saved) restore(saved);
             else forget();
             return;
@@ -435,7 +459,7 @@
         }
     });
     early.abort();
-    const left = recent.get(entry) || history.state?.burin;
+    const left = kept(entry);
     if (history.scrollRestoration === "manual" && left) {
         // A reader may already be typing in the static document without
         // having scrolled. Keep that control visible and focused.
