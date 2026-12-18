@@ -78,7 +78,7 @@ static id Button(View *host, NSString *title) {
     return nil;
 }
 
-// Command rows and the launcher carry plain titles rather than configurations.
+// Command rows carry plain titles rather than configurations.
 static id Titled(View *host, NSString *prefix) {
 #if TARGET_OS_IOS
     for (UIButton *button in All(host, UIButton.class))
@@ -341,9 +341,13 @@ static int Check(void) {
 
     // A press begun on the first palette result must not choose the command
     // that replaces it after a width change filters that result out.
+    // The app places the palette button in flow like any other submit, so it
+    // is reacquired from the remounted page rather than the command surface.
     Resize(host, 700, 90);
     View *surface = [host valueForKey:@"commands"];
-    Press(Titled(host, @"Commands"));
+    id launch = Button(host, @"Commands");
+    if (!Projected(6) || !launch || [launch tag] != 6 || [launch isDescendantOfView:surface]) return 69;
+    Press(launch);
     id pressed = Titled(surface, @"Toggle compact");
     if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 2 || !pressed ||
         [pressed tag] != 10 || burin_ui_command_get(15, 0) != 10) return 70;
