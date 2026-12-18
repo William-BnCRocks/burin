@@ -2399,8 +2399,6 @@ JNIEXPORT jlong JNICALL Java_dev_burin_host_BurinHostView_nativeBindImageAtlas(
         burin_android_from_jlong(handle), (const BurinImageAtlasHandle *)(intptr_t)image_atlas);
 }
 
-/* Returns 1 with out_meta = {width, height, generation, binding} (width 0 = unbound), 0 if unchanged,
- * -1 on invalid input, or -BURIN_ANDROID_IMAGE_ATLAS_BYTES when out_direct_buf is NULL or too small. */
 /* Unbinds only the bind that returned `binding`: the embedder or another view may have rebound since. */
 JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeReleaseImageAtlas(
     JNIEnv *env,
@@ -2416,6 +2414,8 @@ JNIEXPORT void JNICALL Java_dev_burin_host_BurinHostView_nativeReleaseImageAtlas
         burin_android_from_jlong(handle), (const BurinImageAtlasHandle *)(intptr_t)expected, (uint32_t)binding);
 }
 
+/* Returns 1 with out_meta = {width, height, generation, binding} (width 0 = unbound), 0 if unchanged,
+ * -1 on invalid input, or -BURIN_ANDROID_IMAGE_ATLAS_BYTES when out_direct_buf is NULL or too small. */
 JNIEXPORT jint JNICALL Java_dev_burin_host_BurinHostView_nativeCopyImageAtlasIfChanged(
     JNIEnv *env,
     jobject thiz,

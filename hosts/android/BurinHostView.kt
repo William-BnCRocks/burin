@@ -1006,17 +1006,16 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     /**
      * Binds a caller-owned `BurinImageAtlasHandle*` (`0L` unbinds) to the current native session,
-     * which borrows it and never destroys it. Mutate it only on this view's thread; any bind,
-     * unbind or generation change repaints on the next frame. GPU frames upload a copied snapshot,
-     * so the caller may destroy the atlas only once every session that borrows it has stopped:
-     * each was unbound, destroyed or relinquished. A new session starts unbound. Surface detach
-     * keeps the binding. [destroy] or [attachNativeSession] releases only the original binding
-     * this view installed, so an embedder session this view relinquishes, even one already
-     * detached, has that binding unbound first. Any later bind, by the embedder or another view
-     * sharing the session, even of the same handle, is left in place and keeps the atlas borrowed,
-     * as are bindings this view did not install.
-     * Before this view creates its own session the binding is held and applied to that session
-     * once; attaching an embedder session drops it.
+     * which borrows it and never destroys it. Mutate it only on this view's thread. Binding,
+     * unbinding or changing the generation repaints on the next frame. GPU frames use a copy.
+     *
+     * Destroy the atlas only after every borrowing session has unbound it or been destroyed,
+     * and no view holds a pending binding. Surface detach keeps the binding. [destroy] and
+     * [attachNativeSession] release only the binding this view installed. A later bind by an
+     * embedder or another view, even of the same handle, remains active.
+     *
+     * Before this view creates its own session it holds the binding for that session.
+     * Attaching an embedder session drops the pending binding.
      * Returns 0, or -1 when no session exists or will be created by this view.
      */
     fun setImageAtlas(imageAtlasHandle: Long): Int {
