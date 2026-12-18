@@ -12,10 +12,6 @@
 
 #define SIDE 16U
 #define MAX_ATLASES 4U
-#define QUAD_TOP 200.0f
-#define QUAD_HEIGHT 160.0f
-#define FOOTER_FROM_BOTTOM 140.0f
-#define FOOTER_HEIGHT 40.0f
 
 enum { PALETTE_INITIAL, PALETTE_REGEN, PALETTE_REBIND, PALETTE_RECOVER, PALETTE_POISON, PALETTE_COUNT };
 
@@ -32,10 +28,15 @@ static const char *const kPaletteNames[PALETTE_COUNT] = {"initial", "regen", "re
 static const uint8_t kBackground[4] = {200, 180, 150, 255};
 static const uint8_t kFooter[4] = {60, 90, 120, 255};
 static const float kTint[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-/* {x, width} of each quad as fractions of the logical viewport width. Heights are fixed logical
- * units, and the footer is anchored to the bottom, so a stretched or cropped pre-resize buffer
- * cannot pass for a post-resize frame. */
-static const float kQuadX[2][2] = {{0.08f, 0.38f}, {0.54f, 0.38f}};
+
+/* Mirrors Layout in frame.zig. */
+typedef struct Layout {
+    uint32_t width, height, left, right, quad_width, top, quad_height, footer_top, footer_height;
+} Layout;
+
+extern void atlas_layout(uint32_t, uint32_t, Layout *);
+extern void atlas_on_frame(void *, uint32_t, uint32_t, uint32_t, float, uint64_t, uint8_t *,
+                           const BurinInstance **, uint32_t *);
 
 typedef struct Fixture {
     BurinAndroidSession   *session;
@@ -84,11 +85,11 @@ static void rect(BurinInstance *q, float x, float y, float w, float h, const uin
     q->z_order = id;
 }
 
-static void image(BurinInstance *q, int which, float w, BurinImageRegion r, uint32_t flags, uint32_t id) {
-    q->rect[0] = kQuadX[which][0] * w;
-    q->rect[1] = QUAD_TOP;
-    q->rect[2] = kQuadX[which][1] * w;
-    q->rect[3] = QUAD_HEIGHT;
+static void image(BurinInstance *q, const Layout *l, uint32_t x, BurinImageRegion r, uint32_t flags, uint32_t id) {
+    q->rect[0] = (float)x;
+    q->rect[1] = (float)l->top;
+    q->rect[2] = (float)l->quad_width;
+    q->rect[3] = (float)l->quad_height;
     q->radii[0] = (float)r.x;
     q->radii[1] = (float)r.y;
     q->radii[2] = (float)r.x + (float)r.w;
@@ -101,22 +102,17 @@ static void image(BurinInstance *q, int which, float w, BurinImageRegion r, uint
 }
 
 /* Rebuilt from scratch each frame so an unchanged viewport yields byte-identical instances. */
-static void on_frame(void *user, uint32_t surface_id, uint32_t width, uint32_t height, float scale,
-                     uint64_t dt_ns, uint8_t *pixels, const BurinInstance **out, uint32_t *count) {
-    (void)surface_id;
-    (void)scale;
-    (void)dt_ns;
-    (void)pixels;
+void atlas_emit(void *user, const Layout *l, const BurinInstance **out, uint32_t *count) {
     Fixture *f = user;
-    const float w = (float)width, h = (float)height;
+    const float w = (float)l->width, h = (float)l->height;
     uint32_t n = 0;
     f->frames++;
     memset(f->draw, 0, sizeof f->draw);
     rect(&f->draw[n++], 0.0f, 0.0f, w, h, kBackground, 1);
-    rect(&f->draw[n++], 0.0f, h - FOOTER_FROM_BOTTOM, w, FOOTER_HEIGHT, kFooter, 2);
+    rect(&f->draw[n++], 0.0f, (float)l->footer_top, w, (float)l->footer_height, kFooter, 2);
     if (f->has_regions) {
-        image(&f->draw[n++], 0, w, f->regions[0], 0, 3);
-        image(&f->draw[n++], 1, w, f->regions[1], BURIN_INSTANCE_FLAG_BLEND_MULTIPLY, 4);
+        image(&f->draw[n++], l, l->left, f->regions[0], 0, 3);
+        image(&f->draw[n++], l, l->right, f->regions[1], BURIN_INSTANCE_FLAG_BLEND_MULTIPLY, 4);
     }
     *out = f->draw;
     *count = n;
@@ -182,7 +178,7 @@ JNIEXPORT jlong FIXTURE(create)(JNIEnv *env, jobject self, jboolean gpu, jint wi
     cfg.scale_factor = density;
     cfg.render_mode = gpu ? BURIN_MOBILE_RENDER_GPU_INSTANCED : BURIN_MOBILE_RENDER_CPU_FB;
     cfg.user_data = f;
-    cb.on_frame = on_frame;
+    cb.on_frame = atlas_on_frame;
     f->session = burin_android_session_create(&cfg, &cb);
     if (!f->session) {
         free(f);
@@ -288,7 +284,7 @@ JNIEXPORT jstring FIXTURE(info)(JNIEnv *env, jobject self, jlong handle) {
     memset(&j, 0, sizeof j);
     if (!f) return (*env)->NewStringUTF(env, "{\"error\":\"no fixture\"}");
     const BurinMobileRuntime *rt = burin_android_session_runtime_state(f->session);
-    put(&j, "{\"frames\":%llu,\"width\":%u,\"height\":%u,\"scale\":%.4f,\"gpu\":%u,",
+    put(&j, "{\"frames\":%llu,\"width\":%u,\"height\":%u,\"scale\":%.9g,\"gpu\":%u,",
         (unsigned long long)f->frames, rt ? rt->width : 0U, rt ? rt->height : 0U,
         rt ? (double)rt->scale_factor : 0.0, (unsigned)burin_android_session_is_gpu_mode(f->session));
     if (f->last_error) put(&j, "\"lastError\":\"%s\",", f->last_error);
@@ -310,10 +306,12 @@ JNIEXPORT jstring FIXTURE(info)(JNIEnv *env, jobject self, jlong handle) {
     put_rgba(&j, "footer", kFooter);
     put(&j, "\"tint\":[%.4f,%.4f,%.4f,%.4f],", (double)kTint[0], (double)kTint[1], (double)kTint[2],
         (double)kTint[3]);
-    put(&j, "\"layout\":{\"normal\":[%.4f,%.4f],\"multiply\":[%.4f,%.4f],\"quadTop\":%.1f,"
-            "\"quadHeight\":%.1f,\"footerFromBottom\":%.1f,\"footerHeight\":%.1f},",
-        (double)kQuadX[0][0], (double)kQuadX[0][1], (double)kQuadX[1][0], (double)kQuadX[1][1],
-        (double)QUAD_TOP, (double)QUAD_HEIGHT, (double)FOOTER_FROM_BOTTOM, (double)FOOTER_HEIGHT);
+    Layout layout;
+    atlas_layout(rt ? rt->width : 0U, rt ? rt->height : 0U, &layout);
+    put(&j, "\"layout\":{\"width\":%u,\"height\":%u,\"normal\":[%u,%u],\"multiply\":[%u,%u],"
+            "\"quadTop\":%u,\"quadHeight\":%u,\"footerTop\":%u,\"footerHeight\":%u},",
+        layout.width, layout.height, layout.left, layout.quad_width, layout.right, layout.quad_width,
+        layout.top, layout.quad_height, layout.footer_top, layout.footer_height);
     put(&j, "\"palettes\":{");
     for (int p = 0; p < PALETTE_COUNT; ++p) {
         put(&j, "%s\"%s\":[", p ? "," : "", kPaletteNames[p]);

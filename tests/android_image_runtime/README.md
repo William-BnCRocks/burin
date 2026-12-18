@@ -87,8 +87,19 @@ screenshots or logcat on lab units. It replaces the serial with `<lab-unit>`
 in output strings without altering JSON numbers, including when the serial
 contains only digits.
 
-Offline guards (no device, no SDK, a fake adb script):
-`python3 -I tests/android_image_runtime/test_offline.py`. They cover target
+Run the offline guards with a host C compiler and Zig 0.17.1 on Linux.
+
+```sh
+ZIG=/path/to/zig python3 -IB tests/android_image_runtime/test_offline.py
+```
+
+The geometry test links the Zig callback to the fixture's C emitter with a
+stand-in JNI string sink. It compares the emitted rectangles and ACK JSON
+against synthetic pixel samples across resize cycles, densities and both
+orientations. A fake clock exercises stage deadlines. These tests require
+no Android SDK or device and cannot verify Android presentation.
+
+The fake adb tests cover target
 selection including `get-devpath`, `run.sh` argument refusals before any adb
 call, lab argument refusals, refusal of a preexisting package, the literal
 `-R` install, cleanup after a faulting presence check, failed cleanup failing
@@ -166,13 +177,23 @@ pass does not pass the atlas test. Evidence files carry a `-control` suffix.
 
 Screenshots come from raw `adb exec-out screencap`: a 12- or 16-byte header,
 then width × height RGBA. The actual dimensions are used. Sample points are
-mapped from logical coordinates through the view bounds the Activity
-reports, so system bars never shift them. Each quad has a 3 × 3 grid
+computed from the same logical rectangles as the Zig frame callback.
+The CPU path uses display density and the GPU path maps the integer logical
+viewport to the full Surface. Both add the view's screen offset. The
+footer inset stays fixed or halves on a 70% resize so a stretched frame
+moves the bar away from its expected center. Each quad has a 3 × 3 grid
 inside its center. Five background points and three footer points detect
 blank frames and a stretched or cropped pre-resize buffer. References are
 straight texel × tint source-over, and W3C multiply over the opaque
 background, with a 2 LSB tolerance. A stage passes after two consecutive
-matching captures before its deadline. Failing regions are labelled `blank`,
+matching captures evaluated by its deadline. All 26 samples must be distinct
+and inside their regions, including in the no-atlas control.
+
+Each stage shares one monotonic deadline across launch or broadcast, ACK
+polling and pixel checks. A result completed exactly at the deadline counts.
+No new call starts with zero time left. Late matches fail and retain the
+late ACK or last evaluated frame in the evidence, subject to the lab privacy
+rules. Cleanup has a separate budget. Failing regions are labelled `blank`,
 `poison`, `stale:<palette>`, `nonuniform` or `mismatch`. A failed
 acknowledgement, `presentationError`, a renderer that fell back from GPU, a
 timeout or zero executed stages fails the run.

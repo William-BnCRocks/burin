@@ -10,6 +10,7 @@ import contextlib
 import gzip
 import hashlib
 import json
+import math
 import re
 import secrets
 import signal
@@ -59,6 +60,10 @@ PAGE_16K = 16384
 
 class Failure(Exception):
     pass
+
+
+class LateAck(Failure):
+    """A matched ACK retained for diagnostics only."""
 
 
 class Interrupted(BaseException):
@@ -315,25 +320,51 @@ def expectations(stage, mode, native, control=False):
 def sample_points(ack):
     native, view, layout = ack["native"], ack["view"], ack["native"]["layout"]
     w, h = native["width"], native["height"]
-    if not w or not h or view["width"] <= 0 or view["height"] <= 0:
-        raise Failure(f"no laid-out viewport: native {w}x{h}, view {view}")
-    top, height = layout["quadTop"], layout["quadHeight"]
-    footer = h - layout["footerFromBottom"]
-    if footer < top + height + 80:
-        raise Failure(f"logical viewport {w}x{h} is too small for the fixture layout")
-    sx, sy = view["width"] / w, view["height"] / h
 
-    def at(region, lx, ly):
-        return region, int(view["left"] + lx * sx), int(view["top"] + ly * sy)
+    # Match the host's Float division and truncation, including aligned edges.
+    def f32(value):
+        return struct.unpack("f", struct.pack("f", value))[0]
+
+    scale = f32(native["scale"])
+    if not math.isfinite(scale) or scale < 1 or any(
+            size <= 0 or layout[axis] != size or size != int(f32(view[axis] / scale))
+            for axis, size in (("width", w), ("height", h))):
+        raise Failure(f"inconsistent viewport: native {w}x{h} at {scale}, view {view}")
+    # GLES maps the logical viewport to the entire Surface. CPU presentation
+    # clamps leftover edge pixels without stretching the interior.
+    sx, sy = (view["width"] / w, view["height"] / h) if native["gpu"] else (scale, scale)
+    top, height = layout["quadTop"], layout["quadHeight"]
+    footer, bar = layout["footerTop"], layout["footerHeight"]
+    left, first = layout["normal"]
+    right, second = layout["multiply"]
+    if not (0 < left < left + first < right < right + second < w and
+            0 < top < top + height < footer < footer + bar <= h):
+        raise Failure(f"invalid fixture layout: {layout}")
 
     points = []
+
+    def sample(region, x, y, width, height, fx, fy):
+        # Require the actual pixel center to be strictly inside the intended box.
+        px, py = int((x + width * fx) * sx), int((y + height * fy) * sy)
+        if not (x * sx < px + 0.5 < (x + width) * sx and
+                y * sy < py + 0.5 < (y + height) * sy and
+                0 <= px < view["width"] and 0 <= py < view["height"]):
+            raise Failure(f"no interior {region} sample at {w}x{h} scale {scale}")
+        points.append((region, view["left"] + px, view["top"] + py))
+
     for region in ("normal", "multiply"):
-        fx, fw = layout[region]
-        points += [at(region, (fx + fw * gx) * w, top + height * gy) for gx in GRID for gy in GRID]
-    middle = top + height / 2
-    points += [at("background", lx * w, ly) for lx, ly in
-               ((0.5, middle), (0.04, middle), (0.96, middle), (0.5, top - 60), (0.5, top + height + 40))]
-    points += [at("footer", fx * w, footer + layout["footerHeight"] / 2) for fx in (0.25, 0.5, 0.75)]
+        x, width = layout[region]
+        for gx in GRID:
+            for gy in GRID:
+                sample(region, x, top, width, height, gx, gy)
+    for start, end in ((left + first, right), (0, left), (right + second, w)):
+        sample("background", start, top, end - start, height, 0.5, 0.5)
+    for start, end in ((0, top), (top + height, footer)):
+        sample("background", 0, start, w, end - start, 0.5, 0.5)
+    for fx in (0.25, 0.5, 0.75):
+        sample("footer", 0, footer, w, bar, fx, 0.5)
+    if len({(x, y) for _, x, y in points}) != len(points):
+        raise Failure(f"viewport {w}x{h} too small for distinct samples")
     return points
 
 
@@ -375,30 +406,50 @@ def save_frame(frame, path):
     return path.name
 
 
+def remaining(deadline, operation, limit=60):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise Failure(f"{operation}: stage deadline reached")
+    return min(limit, seconds)
+
+
 def verify_pixels(dev, ack, stage, mode, deadline, screens, control=False):
-    """Polls screenshots until STABLE_CAPTURES consecutive ones match, or the deadline passes."""
+    """Keep the last evaluated frame even if the next capture times out."""
     started = time.monotonic()
     captures, stable, history = 0, 0, []
     while True:
-        frame = Frame(dev.run("exec-out", "screencap", timeout=30))
+        try:
+            frame = Frame(dev.run("exec-out", "screencap", timeout=remaining(deadline, stage, 30)))
+        except Failure as exc:
+            if not captures:
+                raise
+            error = exc.args[0]
+            completed = time.monotonic()
+            break
         captures += 1
         ok, regions, samples = evaluate(frame, ack, stage, mode, control)
         history.append({r: v["observed"] for r, v in regions.items()})
+        history = history[-8:]
         stable = stable + 1 if ok else 0
-        expired = time.monotonic() > deadline
-        if stable >= STABLE_CAPTURES or expired:
-            label = f"{mode}-control" if control else mode
-            name = f"{label}-{stage}{'' if ok else '-fail'}.screencap.gz"
-            result = {"pass": stable >= STABLE_CAPTURES, "captures": captures,
-                      "elapsed_s": round(time.monotonic() - started, 3),
-                      "screen": [frame.width, frame.height], "regions": regions, "samples": samples,
-                      "history": history[-8:],
-                      # Lab units keep only the samples: no full screenshot leaves memory.
-                      "screenshot": save_frame(frame, screens / name) if screens else None}
-            if not result["pass"]:
-                seen = ", ".join(f"{r}={v['observed']}" for r, v in regions.items() if v["matched"] is None)
-                raise Failure(f"{stage}: pixels did not match within the deadline ({seen})", result)
-            return result
+        completed = time.monotonic()
+        if completed > deadline:
+            error = f"{stage}: pixels evaluated after stage deadline"
+            break
+        if stable >= STABLE_CAPTURES:
+            error = None
+            break
+
+    label = f"{mode}-control" if control else mode
+    name = f"{label}-{stage}{'-fail' if error else ''}.screencap.gz"
+    result = {"pass": error is None, "captures": captures,
+              "elapsed_s": round(completed - started, 3),
+              "screen": [frame.width, frame.height], "regions": regions, "samples": samples,
+              "history": history,
+              "screenshot": save_frame(frame, screens / name) if screens else None}
+    if error:
+        seen = ", ".join(f"{r}={v['observed']}" for r, v in regions.items() if v["matched"] is None)
+        raise Failure(f"{error} ({seen})" if seen else error, result)
+    return result
 
 
 def check_size(ack, stage, previous, earlier):
@@ -479,8 +530,9 @@ def check_control_ack(ack, stage):
         raise Failure(f"{stage}: control reports a bound atlas")
 
 
-def find_ack(dev, nonce, mode, seq):
-    out = dev.shell("logcat", "-d", "-v", "raw", "-s", f"{TAG}:I")
+def find_ack(dev, nonce, mode, seq, deadline):
+    out = dev.shell("logcat", "-d", "-v", "raw", "-s", f"{TAG}:I",
+                    timeout=remaining(deadline, "logcat"))
     for line in out.splitlines():
         if not line.startswith("ACK "):
             continue
@@ -489,28 +541,30 @@ def find_ack(dev, nonce, mode, seq):
         except ValueError:
             continue
         if ack.get("nonce") == nonce and ack.get("mode") == mode and ack.get("seq") == seq:
+            if time.monotonic() > deadline:
+                raise LateAck(f"late acknowledgement for sequence {seq} after deadline", ack)
             return ack
     return None
 
 
 def wait_ack(dev, package, nonce, mode, seq, deadline):
     while True:
-        ack = find_ack(dev, nonce, mode, seq)
+        ack = find_ack(dev, nonce, mode, seq, deadline)
         if ack is not None:
             return ack
-        if not dev.shell("pidof", package, check=False).strip():
-            ack = find_ack(dev, nonce, mode, seq)
+        if not dev.shell("pidof", package, check=False, timeout=remaining(deadline, "pidof")).strip():
+            ack = find_ack(dev, nonce, mode, seq, deadline)
             if ack is not None:
                 return ack
             raise Failure(f"test process exited before acknowledging sequence {seq}")
-        if time.monotonic() > deadline:
-            raise Failure(f"no acknowledgement for sequence {seq} before the deadline")
-        time.sleep(0.2)
+        time.sleep(remaining(deadline, "ACK poll", 0.2))
 
 
-def broadcast(dev, package, nonce, stage, seq):
+def broadcast(dev, package, nonce, stage, seq, deadline):
     out = dev.shell("am", "broadcast", "-a", ACTION, "-p", package, "--es", "nonce", nonce,
-                    "--es", "stage", stage, "--ei", "seq", str(seq))
+                    "--es", "stage", stage, "--ei", "seq", str(seq),
+                    timeout=remaining(deadline, stage))
+    remaining(deadline, stage)
     if "Broadcast completed" not in out:
         raise Failure(f"{stage}: broadcast not delivered: {out.strip()}")
 
@@ -526,8 +580,10 @@ def run_mode(dev, args, mode, nonce, out):
     pid = None
     finished = False
     try:
+        deadline = time.monotonic() + args.stage_timeout
         start = dev.shell("am", "start", "-W", "-S", "-n", f"{args.package}/{ACTIVITY}",
-                          "--es", "mode", mode, "--es", "nonce", nonce, *extras)
+                          "--es", "mode", mode, "--es", "nonce", nonce, *extras,
+                          timeout=remaining(deadline, "initial"))
         record["start"] = start.strip().splitlines()
         if "Error" in start or "Status: ok" not in start:
             raise Failure(f"activity did not start: {start.strip()}")
@@ -535,9 +591,9 @@ def run_mode(dev, args, mode, nonce, out):
         for seq, stage in enumerate(stages):
             entry = {"stage": stage, "seq": seq}
             record["stages"].append(entry)
-            deadline = time.monotonic() + args.stage_timeout
             if seq:
-                broadcast(dev, args.package, nonce, stage, seq)
+                deadline = time.monotonic() + args.stage_timeout
+                broadcast(dev, args.package, nonce, stage, seq, deadline)
             ack = wait_ack(dev, args.package, nonce, mode, seq, deadline)
             entry["ack"] = ack
             pid = ack.get("pid", pid)
@@ -558,8 +614,9 @@ def run_mode(dev, args, mode, nonce, out):
             entry["result"] = "pass"
             previous = earlier[stage] = ack
         seq = len(stages)
-        broadcast(dev, args.package, nonce, "finish", seq)
-        ack = wait_ack(dev, args.package, nonce, mode, seq, time.monotonic() + args.stage_timeout)
+        deadline = time.monotonic() + args.stage_timeout
+        broadcast(dev, args.package, nonce, "finish", seq, deadline)
+        ack = wait_ack(dev, args.package, nonce, mode, seq, deadline)
         finished = True
         record["finish"] = ack
         if not ack["ok"]:
@@ -572,13 +629,18 @@ def run_mode(dev, args, mode, nonce, out):
         record["result"] = "pass"
     except Failure as e:
         record["error"] = e.args[0]
+        failed = record
         if record["stages"] and "result" not in record["stages"][-1]:
-            record["stages"][-1]["result"] = "fail"
+            failed = record["stages"][-1]
+            failed["result"] = "fail"
+        if isinstance(e, LateAck):
+            failed["late_ack"] = e.args[1]
         if not finished:
             try:
                 seq = len(record["stages"]) + 100
-                broadcast(dev, args.package, nonce, "finish", seq)
-                record["finish"] = wait_ack(dev, args.package, nonce, mode, seq, time.monotonic() + 10)
+                deadline = time.monotonic() + 10
+                broadcast(dev, args.package, nonce, "finish", seq, deadline)
+                record["finish"] = wait_ack(dev, args.package, nonce, mode, seq, deadline)
             except Failure as cleanup:
                 record["finish_error"] = cleanup.args[0]
     finally:
@@ -620,6 +682,8 @@ def main():
     parser.add_argument("--control-no-atlas", action="store_true",
                         help="GPU session without any image atlas: initial and finish only")
     args = parser.parse_args()
+    if not math.isfinite(args.stage_timeout) or args.stage_timeout <= 0:
+        parser.error("--stage-timeout must be finite and positive")
     if args.check_elf:
         problem = elf_problem(Path(args.check_elf).read_bytes(), args.abi)
         if problem:

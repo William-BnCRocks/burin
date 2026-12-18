@@ -3,10 +3,12 @@
 python3 -I tests/android_image_runtime/test_offline.py
 """
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
 import os
+import random
 import signal
 import struct
 import subprocess
@@ -60,6 +62,310 @@ echo "sdkVersion:'30'"
 """ % PKG
 FAKE_ENV = ("FAKE_INSTALL_FAIL", "FAKE_LIST_FAIL_AFTER_INSTALL", "FAKE_UNINSTALL_FAIL", "FAKE_SLOW_INSTALL",
             "FAKE_HANG_ON_START", "FAKE_AAPT_FAIL", "FAKE_AAPT_OUTPUT", "FAKE_AAPT_PACKAGE")
+
+
+# Run the actual callback and ACK serializer with a stand-in for the JNI string sink.
+JNI = """
+#define JNIEXPORT
+#define JNICALL
+typedef long long jlong;
+typedef int jint;
+typedef unsigned char jboolean;
+typedef float jfloat;
+typedef void *jobject, *jstring;
+typedef const struct Methods *JNIEnv;
+struct Methods { jstring (*NewStringUTF)(JNIEnv *, const char *); };
+"""
+PROBE = """
+#include "atlas_runtime.c"
+static BurinMobileRuntime rt;
+const BurinMobileRuntime *burin_android_session_runtime_state(const BurinAndroidSession *s) { return &rt; }
+uint8_t burin_android_session_is_gpu_mode(const BurinAndroidSession *s) { return 1; }
+const uint8_t *burin_image_atlas_pixels_rgba(const BurinImageAtlasHandle *a, uint32_t *w,
+                                            uint32_t *h, uint32_t *gen) { abort(); }
+static jstring report(JNIEnv *env, const char *json) { puts(json); return NULL; }
+int main(void) {
+    struct Methods methods = {report};
+    JNIEnv env = &methods;
+    Fixture f = {0};
+    unsigned width, height;
+    while (scanf("%u%u%f%d", &width, &height, &rt.scale_factor, &f.has_regions) == 4) {
+        rt.width = (uint32_t)((float)width / rt.scale_factor);
+        rt.height = (uint32_t)((float)height / rt.scale_factor);
+        FIXTURE(info)(&env, NULL, (jlong)(intptr_t)&f);
+        const BurinInstance *draw = NULL;
+        uint32_t n = 0;
+        atlas_on_frame(&f, 0, rt.width, rt.height, rt.scale_factor, 0, NULL, &draw, &n);
+        if (n != (f.has_regions ? 4U : 2U)) return 1;
+        for (uint32_t i = 0; i < n; i++) {
+            const float *r = draw[i].rect;
+            printf("[%g,%g,%g,%g]\\n", r[0], r[1], r[2], r[3]);
+        }
+    }
+}
+"""
+
+
+class Geometry(unittest.TestCase):
+    def test_callback_and_oracle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / "jni.h").write_text(JNI)
+            (tmp / "probe.c").write_text(PROBE)
+            subprocess.run([os.getenv("ZIG", "zig"), "build-obj", "-j2", HERE / "frame.zig", "-O", "ReleaseSafe",
+                            "-fPIC", "-femit-bin=frame.o", "--cache-dir", "cache"], cwd=tmp, check=True)
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                            "-ffunction-sections", "-Wl,--gc-sections", "-I.", "-I", HERE,
+                            "-I", HERE.parents[1] / "hosts/android", "-I", HERE.parents[1] / "include",
+                            "probe.c", "frame.o", "-o", "probe"], cwd=tmp, check=True)
+            rng = random.Random(197)
+            sizes = [(400, 800, 1), (1081, 2101, 2.625), (800, 360, 1), (641, 321, 1.5),
+                     (48, 64, 1), (72, 96, 1.5), (24, 32, 1), (1050, 2100, 2.625),
+                     (352, 880, 1.1), (1080, 1920, 2.4)]
+            sizes += [(rng.randrange(120, 2400), rng.randrange(160, 2400),
+                       rng.choice((1, 1.25, 1.5, 2.625, 3.5))) for _ in range(20)]
+            cases = [(w, h, density, control, full)
+                     for w, full, density in sizes
+                     for h in (full, full * 7 // 10, full, full * 7 // 10)
+                     for control in (False, True)]
+            data = "".join(f"{w} {h} {d} {int(not c)}\n" for w, h, d, c, _ in cases)
+            lines = iter(subprocess.check_output([tmp / "probe"], input=data, text=True).splitlines())
+            previous = {}
+            for w, h, d, control, full in cases:
+                native = json.loads(next(lines))
+                rects = [json.loads(next(lines)) for _ in range(2 if control else 4)]
+                for mode in (("gpu",) if control else ("cpu", "gpu")):
+                    with self.subTest(width=w, height=h, density=d, control=control, mode=mode):
+                        native["gpu"] = int(mode == "gpu")
+                        key = w, full, d, control, mode
+                        self.check_frame(native, rects, w, h, d, control, mode, previous.get(key))
+                        previous[key] = rects, h
+            self.assertIsNone(next(lines, None))
+
+    def check_frame(self, native, rects, w, h, d, control, mode, previous):
+        ack = dict(native=native, view=dict(width=w, height=h, left=7, top=13))
+        d = struct.unpack("f", struct.pack("f", d))[0]
+        self.assertEqual(rects[0], [0, 0, native["width"], native["height"]])
+        if (w, h) == (352, 880):
+            self.assertEqual(rects[0], [0, 0, 320, 800])
+        if (w, h) == (1080, 1920):
+            self.assertEqual(rects[0], [0, 0, 449, 799])
+        layout = native["layout"]
+        self.assertEqual(rects[1], [0, layout["footerTop"], native["width"], layout["footerHeight"]])
+        for name, rect in zip(("normal", "multiply"), rects[2:]):
+            x, width = layout[name]
+            self.assertEqual(rect, [x, layout["quadTop"], width, layout["quadHeight"]])
+        points = check.sample_points(ack)
+        self.assertEqual(len(set((x, y) for _, x, y in points)), 26)
+        self.assertCountEqual([r for r, _, _ in points],
+                              ["normal"] * 9 + ["multiply"] * 9 + ["background"] * 5 + ["footer"] * 3)
+        # Classify pixel centers against the emitted boxes, independently of sampling.
+        colors = check.expectations("initial", mode, native, control)
+
+        class Synthetic:
+            def __init__(self, boxes, height, stretch=1):
+                self.boxes = boxes
+                self.sx = w / boxes[0][2] if mode == "gpu" else d
+                self.sy = (height / boxes[0][3] if mode == "gpu" else d) * stretch
+
+            def rgb(self, x, y):
+                lx, ly = (x - 7 + 0.5) / self.sx, (y - 13 + 0.5) / self.sy
+                color = (0, 0, 0)
+                for name, (a, b, rw, rh) in zip(("background", "footer", "normal", "multiply"), self.boxes):
+                    if a < lx < a + rw and b < ly < b + rh:
+                        color = colors[name][0][1]
+                return color
+
+        frame = Synthetic(rects, h)
+        self.assertTrue(check.evaluate(frame, ack, "initial", mode, control)[0])
+        self.assertEqual(points[-1], ("footer", 7 + int(native["width"] * 0.75 * frame.sx),
+                                      13 + int((rects[1][1] + rects[1][3] / 2) * frame.sy)))
+        for _, x, y in points:
+            self.assertTrue(7 <= x < w + 7 and 13 <= y < h + 13)
+        if previous:
+            old, old_h = previous
+            for stretch in (1, h / old_h):
+                stale = Synthetic(old, old_h, stretch)
+                self.assertFalse(check.evaluate(stale, ack, "initial", mode, control)[0])
+        bad = dict(native, layout=dict(layout, footerTop=layout["quadTop"] + layout["quadHeight"]))
+        with self.assertRaises(check.Failure):
+            check.sample_points(dict(ack, native=bad))
+
+
+class Deadlines(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.dev = mock.Mock()
+        clock = mock.Mock(monotonic=lambda: self.now, sleep=self.advance)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(check, "time", clock))
+        self.screens = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.ack = dict(nonce="n", mode="gpu", seq=0, ok=True, boundAtlas=False, noAtlasControl=True,
+                        view=dict(width=48, height=64, top=0, left=0),
+                        native=dict(width=48, height=64, scale=1, gpu=1, lastError=None, created=0,
+                                    destroyed=0, generations=[], background=[200, 180, 150, 255],
+                                    footer=[60, 90, 120, 255], tint=[1]*4, palettes={},
+                                    layout=dict(width=48, height=64, normal=[4, 18], multiply=[26, 18],
+                                                quadTop=12, quadHeight=21, footerTop=43, footerHeight=5)))
+        native = self.ack["native"]
+        self.raw = struct.pack("<III", 48, 64, 1) + b"".join(
+            bytes(native["footer" if 43 <= row < 48 else "background"]) * 48 for row in range(64))
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def pixels(self, durations, screens=None):
+        times = iter(durations)
+
+        def capture(*args, timeout):
+            self.assertEqual(timeout, 1 - self.now)
+            duration = next(times)
+            if isinstance(duration, Exception):
+                raise duration
+            self.advance(duration)
+            return self.raw
+
+        self.dev.run.side_effect = capture
+        return check.verify_pixels(self.dev, self.ack, "initial", "gpu", 1, screens, True)
+
+    def test_insufficient_space_and_stale_size_fail_explicitly(self):
+        layout = self.ack["native"]["layout"]
+        layout["quadHeight"] = 2
+        with self.assertRaisesRegex(check.Failure, "distinct"):
+            check.sample_points(self.ack)
+        self.ack["view"]["height"] = 80
+        with self.assertRaisesRegex(check.Failure, "inconsistent"):
+            check.sample_points(self.ack)
+
+    def test_capture_boundary(self):
+        self.assertTrue(self.pixels([0.25, 0.75])["pass"])
+        with self.assertRaisesRegex(check.Failure, "deadline"):
+            self.pixels([])
+        self.assertEqual(self.dev.run.call_count, 2)
+
+    def test_late_match_keeps_evidence(self):
+        with self.assertRaisesRegex(check.Failure, "deadline") as caught:
+            self.pixels([0.25, 0.751], self.screens)
+        detail = caught.exception.args[1]
+        self.assertFalse(detail["pass"])
+        self.assertEqual((detail["captures"], len(detail["samples"]), len(detail["history"])), (2, 26, 2))
+        self.assertTrue(all(r["matched"] for r in detail["regions"].values()))
+        self.assertEqual(detail["screenshot"], "gpu-control-initial-fail.screencap.gz")
+        self.assertEqual(gzip.decompress((self.screens / detail["screenshot"]).read_bytes()), self.raw)
+
+    def test_single_match_at_deadline_cannot_start_second_capture(self):
+        with self.assertRaisesRegex(check.Failure, "deadline") as caught:
+            self.pixels([1])
+        self.assertEqual(caught.exception.args[1]["captures"], 1)
+        self.assertFalse(caught.exception.args[1]["pass"])
+        self.dev.run.assert_called_once()
+
+    def test_timeout_retains_previous_frame(self):
+        with self.assertRaisesRegex(check.Failure, "timed out") as caught:
+            self.pixels([0.75, check.Failure("capture timed out")], self.screens)
+        detail = caught.exception.args[1]
+        self.assertEqual(detail["captures"], 1)
+        self.assertTrue((self.screens / detail["screenshot"]).exists())
+
+    def test_evaluation_counts_and_lab_has_no_screenshot(self):
+        evaluate = check.evaluate
+
+        def slow(*args):
+            self.advance(0.125)
+            return evaluate(*args)
+
+        with mock.patch.object(check, "evaluate", slow), self.assertRaises(check.Failure) as caught:
+            self.pixels([0.25, 0.625])
+        self.assertIsNone(caught.exception.args[1]["screenshot"])
+        self.assertEqual(caught.exception.args[1]["captures"], 2)
+
+    def wait(self):
+        return check.wait_ack(self.dev, PKG, "n", "gpu", 0, 1)
+
+    def test_ack_boundary_and_late_exit_race(self):
+        for retry in (True, False):
+            for end in (1, 1.001):
+                with self.subTest(retry=retry, end=end):
+                    self.now = 0
+                    steps = iter([("logcat", 0.25), ("pidof", 0.5)] * retry + [("logcat", end)])
+
+                    def shell(command, *args, timeout, **kwargs):
+                        expected, done = next(steps)
+                        self.assertEqual(command, expected)
+                        self.assertEqual(timeout, 1 - self.now)
+                        self.now = done
+                        return "ACK " + json.dumps(self.ack) if done == end else ""
+
+                    self.dev.shell.side_effect = shell
+                    if end == 1:
+                        self.assertEqual(self.wait(), self.ack)
+                    else:
+                        with self.assertRaisesRegex(check.Failure, "late acknowledgement") as caught:
+                            self.wait()
+                        self.assertEqual(caught.exception.args[1], self.ack)
+
+    def test_poll_sleep_cannot_start_another_call(self):
+        self.now = 0.875
+        self.dev.shell.side_effect = ["", "12"]
+        with self.assertRaisesRegex(check.Failure, "deadline"):
+            self.wait()
+        self.assertEqual(self.now, 1)
+        self.assertEqual(self.dev.shell.call_count, 2)
+
+    def test_broadcast_completion(self):
+        def shell(*args, timeout):
+            self.assertEqual(timeout, 0.25)
+            self.advance(0.5)
+            return "Broadcast completed"
+        self.now = 0.75
+        self.dev.shell.side_effect = shell
+        with self.assertRaisesRegex(check.Failure, "deadline"):
+            check.broadcast(self.dev, PKG, "n", "resize", 6, 1)
+
+    def run_control(self, replies):
+        args = mock.Mock(control_no_atlas=True, package=PKG, lab_arm64=True, stage_timeout=1)
+        replies = iter(replies)
+
+        def shell(command, *args, timeout=None, **kwargs):
+            if args[0] == "force-stop":
+                return ""
+            name, budget, elapsed, reply = next(replies)
+            self.assertEqual((command, timeout), (name, budget))
+            self.advance(elapsed)
+            return reply
+
+        self.dev.shell.side_effect = shell
+        self.dev.run.return_value = self.raw
+        return check.run_mode(self.dev, args, "gpu", "n", self.screens)
+
+    def test_late_ack_fails_stage_and_cleanup_has_own_budget(self):
+        cleanup = dict(self.ack, seq=101)
+        record = self.run_control([
+            ("am", 1, 0.25, "Status: ok"),
+            ("logcat", 0.75, 1, "ACK " + json.dumps(self.ack)),
+            ("am", 10, 0.25, "Broadcast completed"),
+            ("logcat", 9.75, 0, "ACK " + json.dumps(cleanup)),
+        ])
+        self.assertEqual(record["result"], "fail")
+        self.assertEqual(record["stages_executed"], 0)
+        self.assertEqual(record["stages"][0]["late_ack"], self.ack)
+        self.assertEqual(record["finish"], cleanup)
+        self.dev.run.assert_not_called()
+        self.dev.shell.assert_called_with("am", "force-stop", PKG, check=False)
+
+    def test_launch_and_finish_share_each_stage_budget(self):
+        finish = dict(self.ack, seq=1, result=dict(created=0, destroyed=0, liveAtCleanup=0))
+        record = self.run_control([
+            ("am", 1, 0.25, "Status: ok"),
+            ("logcat", 0.75, 0.25, "ACK " + json.dumps(self.ack)),
+            ("am", 1, 0.25, "Broadcast completed"),
+            ("logcat", 0.75, 0.25, "ACK " + json.dumps(finish)),
+        ])
+        self.assertEqual(record["result"], "pass")
+        self.assertEqual([c.kwargs["timeout"] for c in self.dev.run.call_args_list], [0.5, 0.5])
+        self.assertEqual(record["stages_executed"], 1)
+        self.assertEqual(record["finish"], finish)
 
 
 class Target(unittest.TestCase):

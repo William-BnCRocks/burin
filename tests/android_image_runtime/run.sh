@@ -149,7 +149,7 @@ trap 'exit 130' INT TERM
 mkdir -p "$tmp/dex" "$tmp/obj"
 
 echo "==> libburin.a ($zig_target)" >&2
-"$zig" build lib -Dtarget="$zig_target" -Dsluice=false -Doptimize=ReleaseSafe \
+"$zig" build lib -j2 -Dtarget="$zig_target" -Dsluice=false -Doptimize=ReleaseSafe \
     --prefix "$tmp/zig-out" --cache-dir "$tmp/zig-cache" </dev/null
 archive=$tmp/zig-out/lib/libburin.a
 [ -f "$archive" ] || die "zig build produced no $archive"
@@ -159,8 +159,10 @@ echo "==> lib$lib_name.so" >&2
     -o "$tmp/obj/burin_android_jni.o"
 "$cc" -std=c11 -fPIC -O2 -Wall -Wextra -Werror -Iinclude -Ihosts/android \
     -c "$here/atlas_runtime.c" -o "$tmp/obj/atlas_runtime.o"
+"$zig" build-obj -j2 "$here/frame.zig" -target "$zig_target" -O ReleaseSafe -fPIC \
+    --cache-dir "$tmp/zig-cache" -femit-bin="$tmp/obj/frame.o" </dev/null
 "$cc" -shared -o "$tmp/lib$lib_name.so" "$tmp/obj/burin_android_jni.o" "$tmp/obj/atlas_runtime.o" \
-    "$archive" -Wl,--no-undefined -Wl,-z,max-page-size=16384 -lm
+    "$tmp/obj/frame.o" "$archive" -Wl,--no-undefined -Wl,-z,max-page-size=16384 -lm
 # 16 KiB page devices: every LOAD segment must be 16 KiB aligned, and the ELF must match --abi.
 "$python" -I "$here/check.py" --check-elf "$tmp/lib$lib_name.so" --abi "$abi" || die "lib$lib_name.so rejected"
 
