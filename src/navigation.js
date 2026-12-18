@@ -251,9 +251,13 @@
                 }
                 const shortcut = text(3, i);
                 if (shortcut) element("kbd", "shortcut", option).textContent = shortcut;
-                option.onclick = () => dispatch(3, i);
+                // Composition keeps this list while a resize can refilter the
+                // results, so act only if this position still holds this command.
+                const id = get(15, i);
+                const current = () => option.parentNode === list && get(15, i) === id;
+                option.onclick = () => { if (current()) dispatch(3, i); };
                 option.onpointermove = event => {
-                    if (event.pointerType === "mouse" && (event.movementX || event.movementY) && i !== selected) dispatch(8, i);
+                    if (event.pointerType === "mouse" && (event.movementX || event.movementY) && i !== selected && current()) dispatch(8, i);
                 };
                 if (i === selected) owner.setAttribute("aria-activedescendant", option.id);
             }
