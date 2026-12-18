@@ -93,12 +93,13 @@ fn copy(parts: []const Text) ![*:0]const u8 {
     var cursor = start;
     for (parts) |part| {
         if (part.len >= strings.len - cursor) return error.Capacity;
-        @memcpy(strings[cursor..][0..part.len], part);
+        if (!measuring) @memcpy(strings[cursor..][0..part.len], part);
         cursor += part.len;
     }
     if (cursor == strings.len) return error.Capacity;
-    strings[cursor] = 0;
     pos = cursor + 1;
+    if (measuring) return "";
+    strings[cursor] = 0;
     return strings[start..cursor :0].ptr;
 }
 fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void {
@@ -106,24 +107,16 @@ fn emit(role: ui.Role, id: u32, text: Text, value: Text, style: ui.Style) !void 
 }
 fn emitStyled(role: ui.Role, style_role: ui.Role, id: u32, parts: []const Text, value: Text, style: ui.Style) !void {
     if (used == items.len) return error.Capacity;
-    if (measuring) {
-        // Mirror copy's budget: each of the three strings needs its NUL.
-        const family = if (role == .end) null else ui.typography(app, style_role, style).family;
-        var need = value.len + 2 + if (family) |name| name.len + 1 else 0;
-        for (parts) |part| need += part.len;
-        if (need > strings.len - pos) return error.Capacity;
-        pos += need;
-        used += 1;
-        return;
-    }
     const start = pos;
     errdefer pos = start;
     const text = try copy(parts);
     const val = try copy(&.{value});
     const family: ?[*:0]const u8 = if (role == .end) null else if (ui.typography(app, style_role, style).family) |name| try copy(&.{name}) else null;
-    items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(app, style_role, style) };
-    layouts[used] = .{};
-    font_families[used] = family;
+    if (!measuring) {
+        items[used] = .{ .role = role, .id = id, .text = text, .value = val, .style = ui.resolve(app, style_role, style) };
+        layouts[used] = .{};
+        font_families[used] = family;
+    }
     used += 1;
 }
 fn end() !void {
@@ -260,8 +253,7 @@ export fn burin_ui_set_viewport_width(width: f32) c_int {
 fn setViewportWidth(application: ui.App, width: f32) c_int {
     return resize(application, width) catch 0;
 }
-/// Capacity means the width was rejected and nothing changed: the previous
-/// width, focus, commands and element projection all remain current.
+/// A rejected width preserves focus, commands and the mounted projection.
 fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     if (!std.math.isFinite(width) or width <= 0 or state.viewport_width == width) return 0;
     if (state.page >= application.pages.len) return 0;
