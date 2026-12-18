@@ -46,11 +46,14 @@ static void check(View *v, int width, unsigned expected) {
     if (expected != 1) assert(MoveWindow(h, 0, 0, target + frame, px(v, 420), TRUE));
     assert(GetClientRect(h, &client) && client.right == target);
     assert(projections == expected);
-    assert(!!command_target(v, 1) == (width >= 600));
-    assert(!!command_target(v, 3) == (width >= 900));
-    assert(command_target(v, 4));
+    // Inactive command targets resolve to the launcher, never a stale control.
+    HWND launcher = v->commands.widget[Launcher];
+    assert(launcher);
+    assert((command_target(v, 1) != launcher) == (width >= 600));
+    assert((command_target(v, 3) != launcher) == (width >= 900));
+    assert(command_target(v, 4) != launcher);
     HWND option = command_target(v, 5);
-    assert((option != v->commands.widget[Launcher]) == (band(width) == 1));
+    assert((option != launcher) == (band(width) == 1));
     if (band(width) == 1) {
         WCHAR label[32];
         assert(GetWindowTextW(option, label, 32) &&
