@@ -181,8 +181,20 @@ static NSTextField *Label(const BurinElement *element) {
 
 - (void)layout {
     if ([self adoptViewportWidth]) _viewportPending = YES;
-    if (_viewportPending) [self reprojectViewport];
+    if (!_viewportPending) {
+        [super layout];
+        return;
+    }
+    NSPoint origin = _scroll.contentView.bounds.origin;
+    [self reprojectViewport];
     [super layout];
+    if (_viewportPending) return;
+    // AppKit can reset the clip origin when it lays out the replacement document.
+    [_scroll layoutSubtreeIfNeeded];
+    if (!NSEqualPoints(origin, _scroll.contentView.bounds.origin)) {
+        [_scroll.contentView scrollToPoint:origin];
+        [_scroll reflectScrolledClipView:_scroll.contentView];
+    }
 }
 
 - (BOOL)composing {
@@ -211,12 +223,7 @@ static NSTextField *Label(const BurinElement *element) {
     NSMutableDictionary<NSNumber *, NSString *> *drafts = [NSMutableDictionary dictionary];
     for (BurinEditor *field in _fields)
         if (![self save:field]) drafts[@(field.elementID)] = [field.string copy];
-    NSPoint origin = _scroll.contentView.bounds.origin;
     [self render];
-    if (!NSEqualPoints(origin, _scroll.contentView.bounds.origin)) {
-        [_scroll.contentView scrollToPoint:origin];
-        [_scroll reflectScrolledClipView:_scroll.contentView];
-    }
     NSView *target = nil;
     for (BurinEditor *field in _fields) {
         NSString *draft = drafts[@(field.elementID)];
@@ -381,6 +388,10 @@ static NSTextField *Label(const BurinElement *element) {
         field.delegate = nil;
         [_fields removeObject:field];
         [_rejectedFields removeObject:field];
+    }
+    // Weak entries can outlive a resize until the next autorelease pool drains.
+    for (NSView *group in _scroll.groups.allObjects) {
+        if (!pageOnly || [group isDescendantOf:_page]) [_scroll.groups removeObject:group];
     }
     if (pageOnly) {
         [_root removeArrangedSubview:_page];

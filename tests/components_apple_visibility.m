@@ -40,7 +40,7 @@ static NSArray *All(View *host, Class kind) {
 
 static Editor *Field(View *host, NSString *label) {
     Editor *hit = nil;
-    for (Editor *field in All(host, Editor.class)) {
+    for (Editor *field in All(host, [Editor class])) {
         NSString *name = field.accessibilityLabel;
         if (![name isEqual:label]) continue;
         if (hit) return nil; // A stale duplicate is a failure.
@@ -168,7 +168,7 @@ static int Check(void) {
     if (!Projected(1) || !Projected(3)) return 10;
     if (burin_ui_set_viewport_width(0) || burin_ui_set_viewport_width(-1) || burin_ui_set_viewport_width(NAN) ||
         burin_ui_set_viewport_width(INFINITY) || !Projected(1) || !Projected(3)) return 11;
-    if (burin_ui_set_viewport_width(1000) || burin_ui_set_viewport_width(950)) return 12;
+    if (!burin_ui_set_viewport_width(1000) || Projected(5) || burin_ui_set_viewport_width(950)) return 12;
     if (!burin_ui_set_viewport_width(899) || Projected(3) || !Projected(1)) return 13;
     if (burin_ui_set_viewport_width(600) || !burin_ui_set_viewport_width(599) || Projected(1)) return 14;
     if (!burin_ui_set_viewport_width(900) || !Projected(1) || !Projected(3)) return 15;
@@ -191,8 +191,7 @@ static int Check(void) {
 #if !TARGET_OS_IOS
     if (!focus) return 21;
 #endif
-    if (!Submit(host) || ![body containsString:@"workspace=main"] || ![body containsString:@"draft=alpha"] ||
-        [body containsString:@"note="]) return 22;
+    if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=&action=save"]) return 22;
 
     // Seeded replay straddling both bounds. Only a transition replaces controls.
     uint32_t seed = 0x2400u;
@@ -224,23 +223,23 @@ static int Check(void) {
         @autoreleasepool {
             Resize(host, 700 - 60 * cycle, 90);
             if (!Matches(host, 700 - 60 * cycle) || Field(host, @"Inspector")) return 41;
-            if (!Submit(host) || [body containsString:@"note="] || ![body containsString:@"draft=alpha"]) return 42;
+            if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=beta&action=save"]) return 42;
             Resize(host, 900 + 40 * cycle, 90);
             inspector = Field(host, @"Inspector");
             if (!Matches(host, 900 + 40 * cycle) || ![Text(inspector) isEqual:@"beta"]) return 43;
             if (focus && !Focused(inspector, NSMakeRange(4, 0))) return 44;
-            if (!Submit(host) || ![body containsString:@"note=beta"] || ![body containsString:@"draft=alpha"]) return 45;
+            if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=beta&action=save"]) return 45;
         }
         if (!Observed(host)) return 46;
     }
 
     // The outer offset survives a transition while the content still scrolls.
-    Resize(host, 1000, 40);
+    Resize(host, 1000, 148);
     Scroll *outer = All(host, NSClassFromString(@"BurinViewport")).firstObject;
     ScrollTo(outer, 12);
     CGFloat offset = Offset(outer);
     if (offset < 1) return 50;
-    Resize(host, 650, 40);
+    Resize(host, 650, 148);
     if (!Matches(host, 650) || fabs(Offset(outer) - offset) > 0.5) return 51;
     return 0;
 }

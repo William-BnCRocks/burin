@@ -327,6 +327,10 @@ static UILabel *Label(const BurinElement *element) {
         [_fields removeObject:field];
         [_rejectedFields removeObject:field];
     }
+    // Weak entries can outlive a resize until the next autorelease pool drains.
+    for (UIView *group in _scroll.groups.allObjects) {
+        if (!pageOnly || [group isDescendantOfView:_page]) [_scroll.groups removeObject:group];
+    }
     if (pageOnly) {
         [_root removeArrangedSubview:_page];
         [_page removeFromSuperview];
