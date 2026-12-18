@@ -64,7 +64,8 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
         case 4: return index != 1;
         case 5: return sequence;
         case 6: return 1;
-        case 7: case 9: return opener;
+        case 7: return mode == 2 ? 77 : 0;
+        case 9: return opener;
         case 8: return 5000;
         case 10: return 77;
         default: return 0;
@@ -94,7 +95,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
             return 1;
         case 3:
             if (arg == 1) return 0;
-            if (mode == 1 && arg == 0) { mode = 2; opener = 77; return 1; }
+            if (mode == 1 && arg == 0) { mode = 2; return 1; }
             mode = 0;
             sequence = 1;
             return 2;
@@ -426,7 +427,8 @@ static BOOL CheckCommands(void) {
     Click([surface valueForKey:@"dismiss"]);
     if (mode || !surface.hidden) return NO;
 #if !TARGET_OS_IOS
-    if (window.firstResponder != [host viewWithTag:77]) return NO;
+    // The popover points to File, but focus returns to the button that opened it.
+    if (window.firstResponder != launcher || opener != 78) return NO;
 #endif
 #if TARGET_OS_IOS
     Click(launcher);
