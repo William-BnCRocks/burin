@@ -299,11 +299,13 @@ public final class AndroidCommandsSmoke extends Activity {
         key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
         if (modelGet(11) != 1) throw new AssertionError("inbox notice did not reuse ID 1");
         announcement(true);
-        // A touch open has no native focus. Closing must not move focus
-        // into the mounted tree when the opener is no longer visible.
-        View held = root.findFocus();
-        if (held != null) held.clearFocus();
-        if (root.findFocus() != null) throw new AssertionError("touch mode focus");
+        // Open without keyboard focus inside Burin. clearFocus() alone can
+        // refocus the first child on devices with hardware keyboards.
+        View outside = new View(this);
+        outside.setFocusableInTouchMode(true);
+        addContentView(outside, new android.view.ViewGroup.LayoutParams(1, 1));
+        if (!outside.requestFocus() || root.findFocus() != null)
+            throw new AssertionError("failed to move focus outside the component tree");
         TextView touched = opener(4);
         touched.performClick();
         if (panel("popup") == null || modelGet(9) != 4)
@@ -311,7 +313,7 @@ public final class AndroidCommandsSmoke extends Activity {
         panel("popup").post(() -> {
             touched.setVisibility(View.INVISIBLE);
             escapeAttachedPalette();
-            if (panel("popup") != null || root.findFocus() != null)
+            if (panel("popup") != null || root.findFocus() != null || !outside.hasFocus())
                 throw new AssertionError("touch close focused a hidden opener or descendant");
             touched.setVisibility(View.VISIBLE);
             android.util.Log.i("BurinSmoke", "Android commands passed");

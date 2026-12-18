@@ -279,7 +279,7 @@ int main(void) {
         // A press begun on the first result before filtering must not choose
         // the command that replaces it at the same index.
         [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         NSButton *pressed = Button(surface, @"Open archive");
         if (burin_ui_command_get(1, 0) != 1 || !pressed || burin_ui_command_get(3, 0) != 0 ||
             !search.currentEditor || window.firstResponder != search.currentEditor) return 53;
