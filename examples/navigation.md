@@ -44,7 +44,6 @@ fn status(comptime label: []const u8, comptime active: bool) ui.Node {
 
 pub const app: ui.App = .{
     .name = "Station",
-    .show_name = false,
     .pages = &.{.{
         .path = "/",
         .title = "Station",
@@ -59,7 +58,42 @@ overrides. An outer wrapper wins when two wrappers set the same property.
 Zero is an explicit value, including transparent black. Omit `tokens` entirely
 for the framework defaults. A partial `ui.Tokens` inherits the omitted fields.
 The client owns names, extra tokens and selection. No theme registration is needed.
-Use `.show_name = false` and omit navigation and panel for a bare page.
+### Own the entire page
+
+`App.name` supplies host metadata. A page with one text node displays one
+text node. The root adds no padding, gap, header, navigation or command
+button. Use `.styles` on the `.app` role for outer spacing. The optional
+`.navigation` and `.panel` fields still render the content you give them.
+
+For a starting point, copy the [field journal](templates/workspace.md).
+A header can be a function in your own file. Use it in `page.children` on
+the pages where you want it. Pass a unique control ID for each instance.
+
+```zig
+fn masthead(comptime home_id: u32) ui.Node {
+    return ui.styled(.{ .padding = 12, .gap = 16 }, .{ .row = &.{
+        .{ .heading = "Station" },
+        .{ .link = .{
+            .id = home_id,
+            .label = "Departures",
+            .path = "/",
+            .style = .{ .underline = false, .hover = .{ .underline = true } },
+        } },
+    } });
+}
+```
+
+Use the same primitives for a footer, sidebar or a page with no surrounding
+controls. Edit their position directly in the tree. On the web, `.underline`
+and `.hover` apply to role, link and node styles. Hover colors and underline
+cascade individually. Keyboard focus and the Etch focus outline remain
+independent. Native widgets keep their platform pointer behavior.
+
+**Migrating an existing app.** Place a heading wherever you want it.
+For a plain text copy of the app name before navigation, set
+`.show_name = true`. Set your own padding and gap. If you previously relied
+on a generated Commands button, add a [palette button](commands.md)
+where it belongs. The keyboard shortcut works without a button.
 
 ### Runtime styles
 

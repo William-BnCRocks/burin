@@ -55,6 +55,7 @@ Each file exports one `pub const app: ui.App`. Pass it with `"-Dcomponent-app=ex
 
 | Source | Label | What it shows |
 | --- | --- | --- |
+| [templates/workspace.zig](templates/workspace.zig) | Site | [Copy and rearrange a field journal](templates/workspace.md). Page links above, beside, below or omitted |
 | [navigation.zig](navigation.zig) | Site | Postmark mail reader and compose form. The default app |
 | [departures.zig](departures.zig) | Site | Departure board with its own colors, type scale and rows |
 | [commands.zig](commands.zig) | Site | Command palette, details popover and notice |
