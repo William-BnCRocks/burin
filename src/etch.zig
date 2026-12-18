@@ -1,3 +1,4 @@
+pub const HtmlSession = @import("etch_html.zig").Session;
 const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("protocol.zig");

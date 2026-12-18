@@ -1,0 +1,210 @@
+// Etch browser adapter. Each write targets exactly the surface named by Wasm.
+(async () => {
+    const $ = selector => document.querySelector(selector);
+    const status = $("footer"), stage = $("main"), path = $("#path");
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    const encoder = new TextEncoder(), decoder = new TextDecoder();
+    let views = [], verification;
+    const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/tester.wasm"),
+        {host: {mount, field, present, summary, request}});
+    const etch = instance.exports;
+    const text = (ptr, len) => decoder.decode(new Uint8Array(etch.memory.buffer, ptr, len));
+    function send(first, second = "") {
+        const a = encoder.encode(first), b = encoder.encode(second);
+        if (a.length + b.length > etch.capacity()) throw Error("Etch input exceeds the transfer buffer.");
+        const dest = new Uint8Array(etch.memory.buffer, etch.buffer(), a.length + b.length);
+        dest.set(a);
+        dest.set(b, a.length);
+        return [a.length, b.length];
+    }
+    function requirePeer(ok) {
+        if (!ok) throw Error("Etch rejected a viewport operation.");
+    }
+    function layout() {
+        const total = views.reduce((sum, v) => sum + v.width, 0);
+        const tallest = Math.max(...views.map(v => v.height));
+        const scale = $("#fit").checked ? Math.max(.1, Math.min(1,
+            (stage.clientWidth - 16 * (views.length + 1)) / total,
+            (stage.clientHeight - 54) / tallest)) : 1;
+        stage.style.setProperty("--scale", scale);
+        for (const v of views) {
+            v.section.style.setProperty("--w", v.width * scale + "px");
+            v.section.style.setProperty("--h", v.height * scale + "px");
+            v.heading.textContent = v.width + " × " + v.height + "   ·   " + Math.round(scale * 100) + "%";
+        }
+    }
+    // Check the rendered result, not just the producer's frame number.
+    function verify(expected) {
+        const signatures = new Map();
+        for (const view of views) {
+            const doc = view.frame.contentDocument;
+            for (const group of doc.querySelectorAll("[data-burin-clock] [data-burin-layer]")) {
+                if (!group.getClientRects().length) continue;
+                const type = group.dataset.burinLayer;
+                const active = [...group.children].filter(child => {
+                    const painted = doc.defaultView.getComputedStyle(child, type === "dots" ? "::before" : null);
+                    return child.getClientRects().length && painted.visibility === "visible" && Number(painted.opacity) > .99;
+                });
+                const node = active[0];
+                const signature = node?.getAttribute("src") || node?.innerText;
+                if (active.length !== 1 || node !== group.children[expected] ||
+                    (signatures.has(type) && signatures.get(type) !== signature)) {
+                    status.textContent = "Mismatch at " + view.width + "px · " + type +
+                        " · expected slide " + (expected + 1);
+                    return;
+                }
+                signatures.set(type, signature);
+            }
+        }
+        if (signatures.size) status.textContent += "  ·  Verified";
+    }
+    function summary(revision, index, count, ptr, len) {
+        clearTimeout(verification);
+        if (document.activeElement !== path) path.value = text(ptr, len);
+        status.textContent = "Etch  ·  " + views.length + " linked views  ·  Document " + revision +
+            (count ? "  ·  Slide " + (index + 1) + " of " + count : "");
+        if (count) {
+            const clock = views[0].frame.contentDocument.querySelector("[data-burin-clock]");
+            const delay = parseFloat(getComputedStyle(clock).getPropertyValue("--burin-fade")) || 0;
+            verification = setTimeout(() => verify(index), delay + 180);
+        }
+    }
+    function present(id, index) {
+        const clock = views[id-1].frame.contentDocument.querySelector("[data-burin-clock]");
+        clock.style.setProperty("animation", "none", "important");
+        clock.style.setProperty("--burin-step", index, "important");
+        // A clock can drive images and captions without any radio controls.
+        const count = Number(clock.dataset.burinClock.split(",")[0]);
+        for (let i = 0; i < count; ++i) {
+            clock.style.setProperty("--burin-visibility-" + i, i === index ? "visible" : "hidden", "important");
+            clock.style.setProperty("--burin-pointer-" + i, i === index ? "auto" : "none", "important");
+        }
+        for (const dot of clock.querySelectorAll("input[name=burin-slide]")) {
+            dot.checked = Number(dot.value) === index * 2;
+            if ((Number(dot.value) >> 1) === index) dot.setAttribute("aria-current", "true");
+            else dot.removeAttribute("aria-current");
+        }
+    }
+    function field(id, key, klen, ptr, len, checked) {
+        const doc = views[id-1].frame.contentDocument;
+        const control = doc.querySelector('[data-etch-key="' + CSS.escape(text(key,klen)) + '"]');
+        if (!control) throw Error("Etch control is missing.");
+        if (control.type === "radio" || control.type === "checkbox") control.checked = !!checked;
+        else {
+            const value = text(ptr,len);
+            if (control.value !== value) control.value = value;
+        }
+    }
+    function mount(id, revision, ptr, len) {
+        const frame = views[id-1].frame, doc = frame.contentDocument;
+        const parsed = new DOMParser().parseFromString(text(ptr, len), "text/html");
+        const root = doc.importNode(parsed.documentElement, true);
+        doc.replaceChild(root, doc.documentElement);
+        root.querySelectorAll("form input,form select,form textarea").forEach((node, i) => {
+            node.dataset.etchKey = node.dataset.burinId || "slot-" + i;
+        });
+        root.oninput = root.onchange = event => {
+            const node = event.target, key = node.dataset.etchKey;
+            if (!key || node.type === "file" || node.type === "hidden" || event.isComposing) return;
+            requirePeer(etch.input(id, revision, ...send(key, node.value), !!node.checked));
+        };
+        root.onclick = event => {
+            const dot = event.target.closest("input[name=burin-slide]");
+            if (dot) {
+                requirePeer(etch.select(id, revision, Number(dot.value) >> 1, performance.now()));
+                return;
+            }
+            const link = event.target.closest("a[href]");
+            if (!link) return;
+            event.preventDefault();
+            visit(link.getAttribute("href"));
+        };
+        root.onsubmit = event => {
+            event.preventDefault();
+            const form = event.target;
+            const data = new URLSearchParams(new FormData(form, event.submitter));
+            const action = form.getAttribute("action") || path.value;
+            if (form.method === "post") visit(action, data.toString());
+            else visit(action.split("?")[0] + "?" + data);
+        };
+        frame.contentWindow.scrollTo(0,0);
+    }
+    function configure() {
+        requirePeer(etch.connect());
+        stage.replaceChildren();
+        let left = 0;
+        views = $("#sizes").value.split(", ").map((size, i) => {
+            const [width, height] = size.split("×").map(Number);
+            const section = document.createElement("section"), heading = document.createElement("h2");
+            const box = document.createElement("div"), frame = document.createElement("iframe");
+            frame.title = size;
+            frame.width = width;
+            frame.height = height;
+            frame.sandbox = "allow-same-origin allow-forms";
+            box.append(frame);
+            section.append(heading, box);
+            stage.append(section);
+            // An initial about:blank is in quirks mode. Initialize the empty
+            // shell once, before importing any generated document nodes.
+            const doc = frame.contentDocument;
+            doc.open();
+            doc.write("<!doctype html><html></html>");
+            doc.close();
+            requirePeer(etch.attach(i+1, left, width, height));
+            left += width;
+            return {id:i+1, section, heading, frame, width, height};
+        });
+        layout();
+        requirePeer(etch.flush());
+    }
+    function local(value) {
+        const url = new URL(value, location.origin + "/");
+        if (url.origin !== location.origin || url.username || url.password ||
+            url.pathname.startsWith("/_burin/")) throw Error("Choose a local app path.");
+        return url;
+    }
+    function visit(value, body) {
+        try {
+            const url = local(value);
+            etch.visit(0, ...send(url.pathname + url.search, body), body !== undefined);
+        } catch (err) { status.textContent = err.message; }
+    }
+    async function request(ptr, len, data, size, post) {
+        try {
+            const response = await fetch(local(text(ptr,len)), {
+                method: post ? "POST" : "GET", body: post ? new URLSearchParams(text(data,size)) : undefined,
+                mode:"same-origin", cache:"no-store", headers:{Accept:"text/html"}});
+            if (!response.headers.get("Content-Type")?.includes("text/html"))
+                throw Error("The app returned HTTP " + response.status + " without an HTML view.");
+            const raw = await response.text();
+            const doc = new DOMParser().parseFromString(raw, "text/html");
+            if (!doc.querySelector(".burin") || doc.querySelector("base,script,iframe,object,embed"))
+                throw Error("Expected a script-free Burin document.");
+            const url = local(response.url);
+            const clock = doc.querySelector("[data-burin-clock]");
+            const [count, interval] = clock ? clock.dataset.burinClock.split(",").map(Number) : [0,0];
+            const initial = Number(doc.querySelector("input[name=burin-slide]:checked")?.value || 0) >> 1;
+            path.blur();
+            requirePeer(etch.commit(...send(url.pathname + url.search, raw), count, initial, interval, performance.now()));
+        } catch (err) {
+            etch.cancel();
+            status.textContent = err.message;
+        }
+    }
+    $("#home").onclick = () => visit("/");
+    $("#back").onclick = () => etch.visit(1,0,0,false);
+    $("#refresh").onclick = () => etch.visit(2,0,0,false);
+    path.onkeydown = e => { if (e.key === "Enter") visit(path.value); };
+    $("#fit").onchange = layout;
+    $("#sizes").onchange = configure;
+    new ResizeObserver(layout).observe(stage);
+    motion.onchange = () => etch.motion(motion.matches, performance.now());
+    configure();
+    motion.onchange();
+    visit("/");
+    function tick(now) {
+        requirePeer(etch.tick(now));
+        requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+})().catch(error => { document.querySelector("footer").textContent = error.message; });

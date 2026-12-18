@@ -557,6 +557,20 @@ pub fn build(b: *std.Build) void {
     smoke.addDirectoryArg(portable_site);
     smoke.addFileArg(views.getEmittedBin());
     b.step("verify-wasm", "Render and compare every static component route in Wasm").dependOn(&smoke.step);
+    // Development-only HTML tester. The generated tree is served by a separate loopback host.
+    const etch_tester = b.addExecutable(.{ .name = "etch-preview", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/etch_preview_wasm.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+        .optimize = .ReleaseSmall,
+    }) });
+    etch_tester.entry = .disabled;
+    etch_tester.rdynamic = true;
+    etch_tester.stack_size = 2 * 1024 * 1024;
+    const etch_gen = b.addRunArtifact(b.addExecutable(.{ .name = "etch-preview-gen", .root_module = componentModule(b, app_source, "scripts/etch_preview_gen.zig", b.graph.host, optimize) }));
+    const etch_site = etch_gen.addOutputDirectoryArg("etch-preview");
+    etch_gen.addArtifactArg(etch_tester);
+    b.step("etch-preview", "Generate the Etch HTML tester and a script-free -Dcomponent-app in zig-out/etch-preview")
+        .dependOn(&b.addInstallDirectory(.{ .source_dir = etch_site, .install_dir = .{ .custom = "etch-preview" }, .install_subdir = "" }).step);
     const preview_dir: std.Build.InstallDir = .{ .custom = "preview" };
     for ([_]bool{ false, true }) |capture| {
         const step = if (capture) b.step("preview-screenshots", "Capture all routes at -Dwidths using Chromium") else b.step("preview-bundle", "Package a relocatable HTML/Wasm component site");
@@ -1331,6 +1345,8 @@ pub fn build(b: *std.Build) void {
     });
     const test_etch_step = addPackageTestStep(b, target, "test-etch", "Run Etch compositor, DOM patch, and v2 tests", &.{
         "src/etch.zig",
+        "src/etch_html.zig",
+        "src/etch_preview.zig",
         "src/etch_dom_patch.zig",
         "src/etch_v2.zig",
         "src/etch_v2_bridge.zig",
