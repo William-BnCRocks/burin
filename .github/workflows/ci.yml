@@ -111,6 +111,11 @@ jobs:
           cc -Iinclude -Wall -Wextra -Werror tests/components_gtk.c hosts/linux/burin_components_gtk.c \
             zig-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/component-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/component-test"
+          zig build components -Dcomponent-app=examples/visibility.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/visibility"
+          cc -Iinclude -Wall -Wextra -Werror tests/components_visibility_gtk.c \
+            "$RUNNER_TEMP/visibility/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/visibility-test"
+          G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/visibility-test"
+          GTK_OVERLAY_SCROLLING=0 G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/visibility-test"
           cc -Iinclude -Wall -Wextra -Werror tests/components_layout_gtk.c hosts/linux/burin_components_gtk.c \
             $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/layout-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/layout-test"
@@ -154,6 +159,12 @@ jobs:
           zig build navigation verify-wasm -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false -j2
           zig build navigation -Dcomponent-app=tests/scroll_regions.zig -Dout-dir=regions -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_layout.py
+          zig build navigation verify-wasm -Dcomponent-app=examples/visibility.zig -Dout-dir=visibility -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/component_visibility.py
+          zig build navigation verify-wasm -Dcomponent-app=examples/slides.zig -Dout-dir=slides -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/component_slides.py
+          zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/etch_preview.py
           zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/navigation_images.py
           zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=media -Dsluice=false -j2
@@ -212,7 +223,7 @@ jobs:
             ndk=$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           fi
           jar=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
-          javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java tests/ComponentSmoke.java tests/FontSmoke.java
+          javac -cp "$jar" -d "$RUNNER_TEMP" hosts/android/BurinComponents.java tests/ComponentSmoke.java tests/FontSmoke.java tests/ComponentsVisibility.java
           for arch in aarch64 x86_64; do
             zig build components -Dtarget="$arch-linux-android" -Doptimize=ReleaseSmall -Dsluice=false
             "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$arch-linux-android30-clang" \
@@ -283,6 +294,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\layout-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig build components -Dcomponent-app=examples/visibility.zig -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix visibility-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows_visibility.c visibility-out/lib/burin-components.lib -luser32 -lgdi32 -o visibility-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\visibility-test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           zig cc -target x86_64-windows-gnu -Os -DBURIN_TEST_OOM -Iinclude tests/components_windows_layout.c -luser32 -lgdi32 -o oom-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\oom-test.exe
@@ -328,6 +345,10 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
             zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-command-test"
           "$RUNNER_TEMP/apple-command-test"
+          zig build components -Dcomponent-app=examples/visibility.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/visibility"
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_visibility.m \
+            "$RUNNER_TEMP/visibility/lib/libburin-components.a" -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-visibility-test"
+          "$RUNNER_TEMP/apple-visibility-test"
           awk '
             /id = 11,/ { sub(/[{]12[}]/, "{12, 13, 14}") }
             /id = 12,/ { sub(/key = .n./, "key = \0471\047, .mods = 3") }
@@ -369,7 +390,7 @@ jobs:
       - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m tests/ios_resize.m
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m tests/components_apple_visibility.m tests/ios_resize.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \

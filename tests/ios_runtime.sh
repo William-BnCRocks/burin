@@ -11,6 +11,7 @@
 #
 # Checks:
 #   components   tests/components_ios.m against the default component app
+#   visibility   tests/components_apple_visibility.m against examples/visibility.zig
 #   fonts        tests/components_fonts_apple.m against tests/components_fonts.zig
 #   font-render  tests/ios_runtime_fonts.m: registered face drawn, release, re-register
 #   app          tests/ios_runtime.m in a real app: host multiply pixel oracle,
@@ -200,6 +201,9 @@ zig_build build.log lib -Doptimize=ReleaseSmall -Dtarget="$zig_target" --prefix 
     die "zig build lib failed, see $out/build.log"
 zig_build build.log components -Dtarget="$zig_target" -Doptimize=ReleaseSmall --prefix "$work/nav" ||
     die "zig build components failed, see $out/build.log"
+zig_build build.log components -Dcomponent-app=examples/visibility.zig -Dtarget="$zig_target" \
+    -Doptimize=ReleaseSmall --prefix "$work/visibility" ||
+    die "zig build components (visibility) failed, see $out/build.log"
 zig_build build.log components -Dcomponent-app=tests/components_fonts.zig -Dtarget="$zig_target" \
     -Doptimize=ReleaseSmall --prefix "$work/fonts" ||
     die "zig build components (fonts) failed, see $out/build.log"
@@ -221,6 +225,9 @@ say "compiling simulator probes"
     cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_ios.m" \
         "$work/nav/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
         -o "$bin/components-ios" &&
+    cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_apple_visibility.m" \
+        "$work/visibility/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
+        -o "$bin/visibility-ios" &&
     cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_fonts_apple.m" \
         "$work/fonts/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
         -o "$bin/fonts-apple" &&
@@ -333,6 +340,7 @@ spawn_check() {
 }
 
 spawn_check components "UIKit palette, navigation and submission passed" "$bin/components-ios"
+spawn_check visibility "Viewport visibility and retained edits passed" "$bin/visibility-ios"
 # components_fonts_apple.m prints nothing on success; its exit status is the verdict.
 sim 180 spawn "$udid" "$bin/fonts-apple" "$font" >"$out/fonts.log" 2>&1
 status=$?

@@ -116,6 +116,7 @@ xcrun() {
             case $op in
                 spawn)
                     echo 'UIKit palette, navigation and submission passed'
+                  echo 'Viewport visibility and retained edits passed'
                     echo 'UIKit font registration, drawing and release passed' ;;
                 get_app_container)
                     if [[ -f $work/queried ]]; then op=readback; fi
@@ -160,7 +161,7 @@ device_check() {
         if [[ $status == 0 ]]; then
             grep -Fq 'ALL PASSED' "$run/summary.txt"
             grep -Fq 'PASS fixture' "$run/summary.txt"
-            [[ $(cat "$run/calls") == $'list\ncreate\nbootstatus\nspawn\nspawn\nspawn\ninstall\nget_app_container\ninitial\nsettings\nforeground\nreadback\nterminate\nshutdown\ndelete' ]]
+            [[ $(cat "$run/calls") == $'list\ncreate\nbootstatus\nspawn\nspawn\nspawn\nspawn\ninstall\nget_app_container\ninitial\nsettings\nforeground\nreadback\nterminate\nshutdown\ndelete' ]]
         else
             grep -Fq "exit $status" "$run/summary.txt"
             if grep -Fq 'ALL PASSED' "$run/summary.txt"; then exit 1; fi

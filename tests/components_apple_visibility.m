@@ -251,6 +251,7 @@ int main(void) {
 #endif
         int failure = Check();
         if (failure) fprintf(stderr, "visibility check %d failed\n", failure);
+        else puts("Viewport visibility and retained edits passed");
         return failure;
     }
 }
