@@ -28,6 +28,11 @@ static BurinLayout layouts[G_N_ELEMENTS(elements)];
 static int fixed = 180;
 static gboolean swapped;
 static guint activations;
+int burin_ui_set_viewport_width(float width) {
+    (void)width;
+    return 0;
+}
+
 const BurinElement *burin_ui_elements(uint32_t *count) {
     *count = G_N_ELEMENTS(elements);
     layouts[1] = (BurinLayout){ .arranged = 1, .viewport = 1, .collapse_below = 600 };

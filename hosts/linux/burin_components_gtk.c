@@ -669,7 +669,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
     return widget;
 }
 
-static void burin_gtk_project(BurinGtkView *view) {
+static gboolean burin_gtk_project(BurinGtkView *view) {
     GtkWidget *old = gtk_bin_get_child(GTK_BIN(view->viewport));
     uint32_t count = 0;
     const BurinElement *cursor = burin_ui_elements(&count);
@@ -679,6 +679,7 @@ static void burin_gtk_project(BurinGtkView *view) {
         const BurinElement *page = cursor;
         while (page != end && page->role != BURIN_PAGE) page++;
         const char *path = page != end ? page->value : NULL;
+        gboolean same_page = old && !g_strcmp0(path, g_object_get_data(G_OBJECT(old), "burin-page-path"));
         const BurinLayout *layouts = burin_ui_layouts();
         GtkWidget *app = burin_gtk_element(root, old, &cursor, end, &layouts);
         if (app && cursor == end) {
@@ -687,18 +688,19 @@ static void burin_gtk_project(BurinGtkView *view) {
                 gtk_container_add(GTK_CONTAINER(view->viewport), app);
             }
             // APP survives route changes. Keep a copy beyond the ABI snapshot.
-            if (app != old || g_strcmp0(path, g_object_get_data(G_OBJECT(app), "burin-page-path"))) {
+            if (app != old || !same_page) {
                 g_object_set_data_full(G_OBJECT(app), "burin-page-path", g_strdup(path), g_free);
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->scroll)), 0);
             }
             gtk_widget_show_all(view->scroll);
-            return;
+            return same_page;
         }
         if (app && app != old)
             g_object_unref(g_object_ref_sink(app));
     }
     if (old) gtk_widget_destroy(old);
     burin_gtk_message(view, "Unable to display this page.");
+    return FALSE;
 }
 
 // GTK has no usable width until the first allocation. Project before GtkBox
@@ -707,22 +709,19 @@ typedef GtkBox BurinRoot;
 typedef GtkBoxClass BurinRootClass;
 G_DEFINE_TYPE(BurinRoot, burin_root, GTK_TYPE_BOX)
 
-#if defined(__GNUC__)
-// Older unbounded ABI providers have no viewport setter.
-#pragma weak burin_ui_set_viewport_width
-#endif
-
 static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
     if (view->projecting || width <= 0 || (!force && width == view->width)) return;
     view->projecting = TRUE;
     gboolean mount = !view->width;
     view->width = width;
-    gboolean changed = burin_ui_set_viewport_width && burin_ui_set_viewport_width(width);
+    gboolean changed = burin_ui_set_viewport_width(width);
     if (force || mount || changed) {
         GtkWidget *top = gtk_widget_get_toplevel(view->scroll);
         GtkWidget *focus = GTK_IS_WINDOW(top) ? gtk_window_get_focus(GTK_WINDOW(top)) : NULL;
-        guint id = changed && focus && gtk_widget_is_ancestor(focus, view->scroll) ?
+        // A command can remount a control even when the width is unchanged.
+        guint id = focus && gtk_widget_is_ancestor(focus, view->scroll) ?
             GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(focus), "burin-id")) : 0;
+        GType type = id ? G_OBJECT_TYPE(focus) : G_TYPE_INVALID;
         // A projection change can replace the anchor and focus target.
         if (view->popup && view->mode) {
             view->syncing = TRUE;
@@ -730,10 +729,11 @@ static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
             view->syncing = FALSE;
         }
         guint rejected = view->rejected;
-        burin_gtk_project(view);
+        gboolean same_page = burin_gtk_project(view);
         if (rejected && !view->rejected) burin_gtk_message(view, NULL);
-        GtkWidget *target = control(view->scroll, id);
-        if (target && target != gtk_window_get_focus(GTK_WINDOW(top))) gtk_widget_grab_focus(target);
+        GtkWidget *target = same_page ? control(view->scroll, id) : NULL;
+        if (target && G_OBJECT_TYPE(target) == type && target != gtk_window_get_focus(GTK_WINDOW(top)))
+            gtk_widget_grab_focus(target);
         if (!force) refresh_commands(view);
     }
     view->projecting = FALSE;

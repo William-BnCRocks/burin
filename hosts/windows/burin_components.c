@@ -759,11 +759,6 @@ static BOOL project(View *v, BOOL activation) {
     return TRUE;
 }
 
-#if defined(__GNUC__)
-// Older unbounded ABI providers have no viewport setter.
-extern int burin_ui_set_viewport_width(float) __attribute__((weak));
-#endif
-
 static BOOL update_view(View *v, BOOL force) {
     if (v->building || v->updating) return TRUE;
     v->updating = TRUE;
@@ -773,10 +768,7 @@ static BOOL update_view(View *v, BOOL force) {
     // The child client excludes the native scrollbar. WM_SIZE's packed
     // dimensions are truncated and unavailable during creation or DPI changes.
     if (dpi && GetClientRect(v->window, &client) && client.right > 0) {
-#if defined(__GNUC__)
-        if (burin_ui_set_viewport_width)
-#endif
-            changed = burin_ui_set_viewport_width(client.right * 96.0f / dpi);
+        changed = burin_ui_set_viewport_width(client.right * 96.0f / dpi);
     }
     BOOL ok = TRUE;
     if (force || changed) {

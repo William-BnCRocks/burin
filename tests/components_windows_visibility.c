@@ -153,8 +153,7 @@ int main(void) {
     }
     edit_text(editor, L"draft");
 
-    // Compact is visible only in [600, 900). Hidden state is retained but
-    // never submitted, while the hidden workspace entry is always submitted.
+    // Viewport visibility does not affect which form fields are submitted.
     HWND launcher = v->commands.widget[Launcher];
     expected += band(700) != band(previous);
     check(v, 700, expected);
@@ -162,25 +161,25 @@ int main(void) {
     key('J', TRUE);
     check(v, 700, expected);
     assert(GetFocus() == editor);
-    submit(v, "workspace=main&draft=draft&action=save");
+    submit(v, "workspace=main&draft=draft&note=note&action=save");
     HWND option = command_target(v, 5);
     SetFocus(option);
     key('J', TRUE);
     compact = TRUE;
     check(v, 700, ++expected);
     assert(command_target(v, 5) == option && GetFocus() == option);
-    submit(v, "workspace=main&compact=yes&draft=draft&action=save");
+    submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(v, 900, ++expected);
     SetFocus(launcher);
     key('J', TRUE);
     assert(burin_ui_activate(5) == -1);
     check(v, 950, expected);
-    submit(v, "workspace=main&draft=draft&note=note&action=save");
+    submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(v, 599, ++expected);
     key('J', TRUE);
-    submit(v, "workspace=main&draft=draft&action=save");
+    submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(v, 600, ++expected);
-    submit(v, "workspace=main&compact=yes&draft=draft&action=save");
+    submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
 
     // The anchored popover tracks the option's availability across bands.
     SetFocus(launcher);

@@ -165,8 +165,7 @@ int main(int argc, char **argv) {
     }
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "draft", -1);
 
-    // Compact is visible only in [600, 900). Hidden state is retained but
-    // never submitted, while the hidden workspace entry is always submitted.
+    // Viewport visibility does not affect which form fields are submitted.
     GtkWidget *launcher = find(root, GTK_TYPE_BUTTON);
     g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(launcher)), !=, "Save");
     expected += band(700) != band(previous);
@@ -175,23 +174,30 @@ int main(int argc, char **argv) {
     key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
     check(root, 700, expected);
     g_assert_true(editor == gtk_window_get_focus(GTK_WINDOW(window)));
-    submit(root, "workspace=main&draft=draft&action=save");
+    // A remounted checkbox must accept the next shortcut without refocusing.
     gtk_widget_grab_focus(control(root, 5));
+    for (int i = 0; i < 2; ++i) {
+        key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
+        compact = !compact;
+        check(root, 700, ++expected);
+        g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == control(root, 5));
+    }
+    submit(root, "workspace=main&draft=draft&note=note&action=save");
     key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
     compact = TRUE;
     check(root, 700, ++expected);
-    submit(root, "workspace=main&compact=yes&draft=draft&action=save");
+    submit(root, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(root, 900, ++expected);
     gtk_widget_grab_focus(launcher);
     key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
     g_assert_cmpint(burin_ui_activate(5), ==, -1);
     check(root, 950, expected);
-    submit(root, "workspace=main&draft=draft&note=note&action=save");
+    submit(root, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(root, 599, ++expected);
     key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
-    submit(root, "workspace=main&draft=draft&action=save");
+    submit(root, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(root, 600, ++expected);
-    submit(root, "workspace=main&compact=yes&draft=draft&action=save");
+    submit(root, "workspace=main&compact=yes&draft=draft&note=note&action=save");
 
     // The anchored popover tracks the option's availability across bands.
     gtk_widget_grab_focus(launcher);

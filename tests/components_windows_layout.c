@@ -31,6 +31,11 @@ static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned h
     return &specs[count++];
 }
 
+int burin_ui_set_viewport_width(float width) {
+    (void)width;
+    return 0;
+}
+
 const BurinElement *burin_ui_elements(uint32_t *n) {
     count = 0;
     add(BURIN_APP, 0, "", 0);
