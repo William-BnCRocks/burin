@@ -485,6 +485,7 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
         try out.writeAll(entry[1]);
         try declarations(app, out, entry[0], .{});
     }
+    try checkboxLabel(app, out, null, .{});
     for (app.navigation) |l| try linkStyle(app, out, l, .{});
     for (app.pages, 0..) |page, index| {
         var cursor = Cursor{ .scope = index };
@@ -508,6 +509,7 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             try keyAttribute(out, key);
             try out.writeAll("]");
             try declarations(app, out, role, item.style);
+            if (item.node == .checkbox) try checkboxLabel(app, out, key, item.style);
             if (item.layout) |layout| try writeLayout(out, key, role, layout);
         }
         switch (item.node) {
@@ -582,6 +584,22 @@ fn linkStyle(app: ui.App, out: *Writer, l: ui.Link, overrides: ui.Style) !void {
 fn writeTypography(out: *Writer, font: ui.Typography) Writer.Error!void {
     if (font.family) |family| try out.print("font-family:\"{s}\",system-ui,sans-serif;", .{family});
     if (font.letter_spacing) |spacing| try out.print("letter-spacing:{d}em;", .{spacing});
+}
+
+// The visible checkbox label is the enclosing label's text, not the box.
+// Carry only typography there so decoration stays on the box alone.
+fn checkboxLabel(app: ui.App, out: *Writer, key: ?Cursor, overrides: ui.Style) !void {
+    const font = ui.typography(app, .checkbox, overrides);
+    if (font.family == null and font.letter_spacing == null) return;
+    try out.writeAll(".burin label:has(>");
+    if (key) |k| {
+        try out.writeAll("[");
+        try keyAttribute(out, k);
+        try out.writeAll("]");
+    } else try out.writeAll("input:where([type=\"checkbox\"])");
+    try out.writeAll("){");
+    try writeTypography(out, font);
+    try out.writeAll("}\n");
 }
 
 fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !void {
@@ -977,6 +995,61 @@ test "new roles and disclosure descendants share stylesheet preorder" {
     }) |part| try std.testing.expect(std.mem.find(u8, out.buffered(), part) != null);
     try std.testing.expectEqual(1, std.mem.count(u8, out.buffered(), "<form "));
     try std.testing.expect(std.mem.find(u8, out.buffered(), " style=") == null);
+}
+
+test "checkbox role and node typography reach the visible label without repeating box decoration" {
+    const t = std.testing;
+    const children = [_]ui.Node{.{ .form = .{ .action = "/save", .children = &.{
+        ui.styled(.{ .font_family = "Serif", .letter_spacing = 0, .background = 0x112233ff }, .{ .checkbox = .{ .id = 1, .name = "check", .label = "Check" } }),
+        ui.styled(.{ .foreground = 0x060606ff }, .{ .link = .{ .id = 2, .path = "/", .label = "Home" } }),
+        ui.styled(.{ .foreground = 0x070707ff }, .{ .text = "After" }),
+        .{ .input = .{ .id = 3, .name = "text", .label = "Text" } },
+    } } }};
+    var app: ui.App = .{
+        .name = "Type",
+        .styles = &.{.{ .role = .checkbox, .style = .{ .font_family = "Mono", .letter_spacing = 0.04 } }},
+        .pages = &.{.{ .path = "/", .title = "Type", .children = &children }},
+    };
+    var buf: [32768]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    const css = out.buffered();
+    const role_label = ".burin label:has(>input:where([type=\"checkbox\"])){font-family:\"Mono\",system-ui,sans-serif;letter-spacing:0.04em;}\n";
+    const node_label = ".burin label:has(>[data-burin-style=\"0-1\"]){font-family:\"Serif\",system-ui,sans-serif;letter-spacing:0em;}\n";
+    const box_role = std.mem.find(u8, css, ".burin input:where([type=\"checkbox\"]){") orelse return error.MissingStyle;
+    const role_pos = std.mem.find(u8, css, role_label) orelse return error.MissingLabelStyle;
+    const node_pos = std.mem.find(u8, css, node_label) orelse return error.MissingLabelStyle;
+    try t.expect(box_role < role_pos and role_pos < node_pos);
+    try t.expectEqual(2, std.mem.count(u8, css, "label:has("));
+    // The box keeps its own decoration and typography exactly once.
+    try t.expectEqual(1, std.mem.count(u8, css, "background-color:#112233ff;"));
+    const box_pos = std.mem.find(u8, css, ".burin [data-burin-style=\"0-1\"]{") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(css[box_pos..], '}'), "font-family:\"Serif\"") != null);
+    // Following nodes keep their preorder keys and their own typography.
+    const link_pos = std.mem.find(u8, css, ".burin [data-burin-id=\"2\"]{color:#060606ff;") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(css[link_pos..], '}'), "font-family:") == null);
+    try t.expect(std.mem.find(u8, css, ".burin [data-burin-style=\"0-3\"]{color:#070707ff;") != null);
+    const input_pos = std.mem.find(u8, css, ".burin input:where(:not([type=\"checkbox\"])){") orelse return error.MissingStyle;
+    try t.expect(std.mem.find(u8, std.mem.sliceTo(css[input_pos..], '}'), "font-family:") == null);
+
+    out = Writer.fixed(&buf);
+    _ = try view(app, "/", &out);
+    for ([_]Text{
+        "<label><input type=\"checkbox\" data-burin-style=\"0-1\" data-burin-id=\"1\" name=\"check\" value=\"on\">Check</label>",
+        "<a href=\"/\" data-burin-id=\"2\" data-burin-nav>Home</a>",
+        "<p data-burin-style=\"0-3\">After</p>",
+        "<label>Text<input type=\"text\" data-burin-id=\"3\" name=\"text\" value=\"\"></label>",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+
+    // Without checkbox typography no label rule is emitted.
+    app.styles = &.{};
+    const plain = [_]ui.Node{.{ .form = .{ .action = "/save", .children = &.{
+        ui.styled(.{ .foreground = 0x010101ff }, .{ .checkbox = .{ .id = 1, .name = "check", .label = "Check" } }),
+    } } }};
+    app.pages = &.{.{ .path = "/", .title = "Type", .children = &plain }};
+    out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "label:has(") == null);
 }
 
 test "custom tracks use the same layout in a page and a routed view" {

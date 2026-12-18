@@ -510,7 +510,7 @@ const Frame = struct {
         return null;
     }
 
-    fn media(self: *Frame, fig: ui.Figure, s: ui.Resolved, x: f32, y: f32, w: f32) !f32 {
+    fn media(self: *Frame, fig: ui.Figure, s: ui.Resolved, x: f32, y: f32, w: f32) anyerror!f32 {
         const bounds = try self.box();
         const pad = padding(s, w);
         const inner = w - 2 * pad;
@@ -530,7 +530,8 @@ const Frame = struct {
         } else {
             h = @max(dp(img.height orelse 0), try self.paragraph(img.alt, x + pad, y + pad, inner, s));
         }
-        if (fig.caption.len != 0) h += try self.paragraph(fig.caption, x + pad, y + pad + h, inner, ui.resolve(self.app, .caption, .{}));
+        // Share the ordinary caption's box, decoration and text path.
+        if (fig.caption.len != 0) h += try self.render(.{ .caption = fig.caption }, x + pad, y + pad + h, inner);
         bounds.height = @max(dp(s.min_height), 2 * pad + h);
         return bounds.height;
     }
@@ -1286,6 +1287,52 @@ test "intrinsic row figures reserve caption width without atlas or when image wi
         visible[@intFromBool(inst.rect[1] >= second[1])] += 1;
     }
     try t.expectEqual([2]usize{ 7, 7 }, visible);
+}
+
+test "figure captions share ordinary caption decoration, padding, minimum height and following link offset" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const rules = [_]ui.Rule{.{ .role = .caption, .style = .{ .padding = 6, .min_height = 60, .background = 0x334455ff, .border_width = 1, .border = 0x998877ff, .foreground = 0x224466ff } }};
+    const vp = try viewport.ViewportMetrics.desktop(400, 300, 1);
+    var buf: [256]ins.Instance = undefined;
+    var ordinary: []const ins.Instance = &.{};
+    defer t.allocator.free(ordinary);
+    var link_rects: [2][4]f32 = undefined;
+    const firsts = [_]ui.Node{
+        .{ .caption = "Figure 1" },
+        .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "" }, .caption = "Figure 1" } },
+    };
+    for (firsts, 0..) |first, i| {
+        const app: ui.App = .{ .name = "Captions", .show_name = false, .styles = &rules, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+            first,
+            .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+        } }} };
+        var actions = a11y.ActionSurface.init(1);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &.{});
+        link_rects[i] = actions.findById(1).?.rect;
+        var decorated = false;
+        var glyphs: usize = 0;
+        for (b.slice()) |inst| {
+            if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x334455ff))) {
+                try t.expectEqual([4]f32{ 16, 16, 368, 60 }, inst.rect);
+                try t.expectEqual(@as(f32, 1), inst.border_width);
+                decorated = true;
+            } else if (inst.kind == @backingInt(ins.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &rgba(0x224466ff))) {
+                try t.expectApproxEqAbs(@as(f32, 22), inst.clip_rect[0], 0.01);
+                try t.expectApproxEqAbs(@as(f32, 22), inst.clip_rect[1], 0.01);
+                glyphs += 1;
+            }
+        }
+        try t.expect(decorated);
+        try t.expectEqual(@as(usize, 7), glyphs);
+        if (i == 0) ordinary = try t.allocator.dupe(ins.Instance, b.slice()) else try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ordinary), std.mem.sliceAsBytes(b.slice()));
+    }
+    try t.expectEqual(@as(f32, 16 + 60 + 10), link_rects[0][1]);
+    try t.expectEqual(link_rects[0], link_rects[1]);
 }
 
 test "sprites use declared cell aspect for contain, cover and auto-sizing without changing plain images" {
