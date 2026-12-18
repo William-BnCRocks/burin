@@ -72,6 +72,8 @@ jobs:
           version: 0.17.1
       - name: Reject platform-specific UI forks and closed component palettes
         run: python3 tests/component_contract.py
+      - name: Check Android image runtime device selection and cleanup
+        run: python3 -I -B tests/android_image_runtime/test_offline.py
       - name: Run full audit suite
         run: zig build audit -j2 --summary all
       - name: Exercise native Wasm replacement with a pinned Wasmtime C API

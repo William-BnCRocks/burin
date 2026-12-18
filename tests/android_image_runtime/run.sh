@@ -1,13 +1,20 @@
 #!/bin/sh
 # Builds a debug APK around the production BurinHostView, JNI shim and Zig static library,
-# installs it on one explicitly named emulator, runs check.py and uninstalls it again.
+# and hands it to check.py, which installs it (adb install -R, only if absent) on one explicitly
+# named x86_64 emulator or opted-in USB lab unit, judges the stages and uninstalls only that install.
+# --build-only stops after signing and never touches adb.
 set -eu
 
 usage() {
     cat >&2 <<'EOF'
 usage: sh tests/android_image_runtime/run.sh --serial emulator-NNNN --out DIR [options]
-  --serial S         adb serial of a running emulator (required, never auto-selected)
+       sh tests/android_image_runtime/run.sh --build-only [--abi arm64-v8a] --out DIR [options]
+       sh tests/android_image_runtime/run.sh --lab-arm64 --abi arm64-v8a --serial S --out DIR [options]
+  --serial S         adb serial of the emulator or lab unit (required, never auto-selected)
   --out DIR          new or empty directory for evidence and build scratch (required)
+  --abi A            x86_64 (default) or arm64-v8a
+  --build-only       build and sign DIR/burin-atlas-runtime-ABI.apk; no adb, no device
+  --lab-arm64        physical arm64-v8a lab unit named by --serial instead of an emulator
   --sdk DIR          Android SDK (default $ANDROID_HOME, then $ANDROID_SDK_ROOT)
   --ndk DIR          Android NDK (default $ANDROID_NDK_HOME, $ANDROID_NDK_ROOT, newest SDK ndk/*)
   --build-tools DIR  build-tools (default SDK build-tools/35.0.0, else newest 35.*)
@@ -32,12 +39,14 @@ die() {
 }
 
 serial= out= sdk= ndk= bt= java_home= zig=${ZIG:-zig} adb= python=${PYTHON:-python3}
-modes=cpu,gpu skip_surface=0 control=0 stage_timeout=30 keep=0
+modes=cpu,gpu skip_surface=0 control=0 stage_timeout=30 keep=0 abi=x86_64 build_only=0 lab=0
 while [ $# -gt 0 ]; do
     case $1 in
         --skip-surface) skip_surface=1; shift; continue ;;
         --control-no-atlas) control=1; shift; continue ;;
         --keep-build) keep=1; shift; continue ;;
+        --build-only) build_only=1; shift; continue ;;
+        --lab-arm64) lab=1; shift; continue ;;
         -h|--help) usage ;;
     esac
     [ $# -ge 2 ] || usage
@@ -53,11 +62,27 @@ while [ $# -gt 0 ]; do
         --python) python=$2 ;;
         --modes) modes=$2 ;;
         --stage-timeout) stage_timeout=$2 ;;
+        --abi) abi=$2 ;;
         *) usage ;;
     esac
     shift 2
 done
-[ -n "$serial" ] && [ -n "$out" ] || usage
+[ -n "$out" ] || usage
+case $abi in
+    x86_64) zig_target=x86_64-linux-android clang_triple=x86_64-linux-android30 ;;
+    arm64-v8a) zig_target=aarch64-linux-android clang_triple=aarch64-linux-android30 ;;
+    *) die "--abi takes x86_64 or arm64-v8a" ;;
+esac
+if [ "$build_only" = 1 ]; then
+    [ -z "$serial" ] && [ "$lab" = 0 ] || die "--build-only takes no --serial or --lab-arm64"
+else
+    [ -n "$serial" ] || usage
+    if [ "$lab" = 1 ]; then
+        [ "$abi" = arm64-v8a ] || die "--lab-arm64 requires --abi arm64-v8a"
+    else
+        [ "$abi" = x86_64 ] || die "device runs with --abi $abi need --lab-arm64 (or use --build-only)"
+    fi
+fi
 [ "$control" = 0 ] || [ "$modes" = gpu ] || die "--control-no-atlas requires --modes gpu"
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -85,7 +110,7 @@ fi
 for tool in d8 zipalign apksigner; do [ -x "$bt/$tool" ] || die "missing $bt/$tool"; done
 [ -n "$ndk" ] || ndk=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}
 [ -n "$ndk" ] || ndk=$(newest "$sdk"/ndk/*)
-cc=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android30-clang
+cc=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$clang_triple-clang
 [ -x "$cc" ] || die "missing NDK clang $cc"
 [ -n "$java_home" ] || java_home=${JAVA_HOME:-}
 [ -n "$java_home" ] || java_home=$(newest "$(dirname "$sdk")"/jdk*)
@@ -94,7 +119,7 @@ JAVA_HOME=$java_home
 PATH=$java_home/bin:$PATH
 export JAVA_HOME PATH
 [ -n "$adb" ] || adb=$sdk/platform-tools/adb
-[ -x "$adb" ] || die "missing adb $adb"
+[ "$build_only" = 1 ] || [ -x "$adb" ] || die "missing adb $adb"
 case $("$zig" version) in 0.17.*) ;; *) die "Zig 0.17.x required at $zig" ;; esac
 kotlinc=${KOTLIN_COMPILE:-kotlinc}
 kotlinc_path=$(command -v "$kotlinc") || die "set KOTLIN_COMPILE or put kotlinc on PATH"
@@ -102,28 +127,20 @@ stdlib=${KOTLIN_STDLIB:-$(dirname "$(readlink -f "$kotlinc_path")")/../lib/kotli
 [ -f "$stdlib" ] || die "set KOTLIN_STDLIB to a kotlin-stdlib jar (looked for $stdlib)"
 command -v "$python" >/dev/null || die "missing $python"
 
-adb_() {
-    "$adb" -s "$serial" "$@" </dev/null
-}
-prop() {
-    adb_ shell getprop "$1" | tr -d '\r'
-}
-[ "$(adb_ get-state 2>/dev/null)" = device ] || die "$serial is not an attached device on this adb server"
-[ "$(prop ro.kernel.qemu)" = 1 ] || [ "$(prop ro.boot.qemu)" = 1 ] || die "$serial is not an emulator"
-api=$(prop ro.build.version.sdk)
-[ "$api" -ge 35 ] 2>/dev/null || die "$serial reports API $api, API 35 or later required"
-[ "$(prop ro.product.cpu.abi)" = x86_64 ] || die "$serial is not an x86_64 emulator"
+lab_flag=
+[ "$lab" = 0 ] || lab_flag=--lab-arm64
+if [ "$build_only" = 0 ]; then
+    # check.py owns every target rule (emulator or lab unit) and refuses an installed test package.
+    "$python" -I "$here/check.py" --preflight $lab_flag --adb "$adb" --serial "$serial" --package "$pkg" ||
+        die "preflight refused the target"
+fi
 
 if [ -e "$out" ] && [ -n "$(ls -A "$out")" ]; then die "--out $out is not empty"; fi
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 tmp=$out/tmp
-installed=0
 cleanup() {
     status=$?
-    if [ "$installed" = 1 ]; then
-        adb_ uninstall "$pkg" >/dev/null 2>&1 || echo "android_image_runtime: could not uninstall $pkg" >&2
-    fi
     [ "$keep" = 1 ] || rm -rf "$tmp"
     exit "$status"
 }
@@ -131,8 +148,8 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 mkdir -p "$tmp/dex" "$tmp/obj"
 
-echo "==> libburin.a (x86_64-linux-android)" >&2
-"$zig" build lib -Dtarget=x86_64-linux-android -Dsluice=false -Doptimize=ReleaseSafe \
+echo "==> libburin.a ($zig_target)" >&2
+"$zig" build lib -Dtarget="$zig_target" -Dsluice=false -Doptimize=ReleaseSafe \
     --prefix "$tmp/zig-out" --cache-dir "$tmp/zig-cache" </dev/null
 archive=$tmp/zig-out/lib/libburin.a
 [ -f "$archive" ] || die "zig build produced no $archive"
@@ -143,7 +160,9 @@ echo "==> lib$lib_name.so" >&2
 "$cc" -std=c11 -fPIC -O2 -Wall -Wextra -Werror -Iinclude -Ihosts/android \
     -c "$here/atlas_runtime.c" -o "$tmp/obj/atlas_runtime.o"
 "$cc" -shared -o "$tmp/lib$lib_name.so" "$tmp/obj/burin_android_jni.o" "$tmp/obj/atlas_runtime.o" \
-    "$archive" -Wl,--no-undefined -lm
+    "$archive" -Wl,--no-undefined -Wl,-z,max-page-size=16384 -lm
+# 16 KiB page devices: every LOAD segment must be 16 KiB aligned, and the ELF must match --abi.
+"$python" -I "$here/check.py" --check-elf "$tmp/lib$lib_name.so" --abi "$abi" || die "lib$lib_name.so rejected"
 
 echo "==> classes.dex" >&2
 "$kotlinc" -classpath "$jar:$stdlib" -jvm-target 11 -no-reflect -d "$tmp/classes.jar" \
@@ -165,8 +184,8 @@ apk, dex, lib, name = sys.argv[1:5]
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
     for f in sorted(pathlib.Path(dex).glob("classes*.dex")):
         z.write(f, f.name)
-    z.write(lib, "lib/x86_64/" + name)
-' "$tmp/unsigned.apk" "$tmp/dex" "$tmp/lib$lib_name.so" "lib$lib_name.so"
+    z.write(lib, name)
+' "$tmp/unsigned.apk" "$tmp/dex" "$tmp/lib$lib_name.so" "lib/$abi/lib$lib_name.so"
 "$bt/zipalign" -f -p 4 "$tmp/unsigned.apk" "$tmp/aligned.apk"
 keytool -genkeypair -keystore "$tmp/debug.keystore" -storepass android -keypass android \
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 2 \
@@ -174,14 +193,16 @@ keytool -genkeypair -keystore "$tmp/debug.keystore" -storepass android -keypass 
 "$bt/apksigner" sign --ks "$tmp/debug.keystore" --ks-pass pass:android --key-pass pass:android \
     --out "$tmp/signed.apk" "$tmp/aligned.apk" </dev/null
 
-echo "==> install $pkg on $serial" >&2
-if adb_ shell pm path "$pkg" 2>/dev/null | grep -q '^package:'; then adb_ uninstall "$pkg" >/dev/null; fi
-installed=1
-adb_ install --no-incremental "$tmp/signed.apk" >/dev/null
+if [ "$build_only" = 1 ]; then
+    cp "$tmp/signed.apk" "$out/burin-atlas-runtime-$abi.apk"
+    echo "built $out/burin-atlas-runtime-$abi.apk (no device touched)" >&2
+    exit 0
+fi
 
-echo "==> run" >&2
-set -- --adb "$adb" --serial "$serial" --out "$out" --package "$pkg" --apk "$tmp/signed.apk" \
-    --modes "$modes" --stage-timeout "$stage_timeout"
+# check.py installs with -R only if $pkg is absent and uninstalls only what it installed.
+echo "==> install and run" >&2
+set -- --adb "$adb" --serial "$serial" --out "$out" --package "$pkg" --apk "$tmp/signed.apk" --install \
+    --modes "$modes" --stage-timeout "$stage_timeout" $lab_flag
 if [ "$skip_surface" = 1 ]; then set -- "$@" --skip-surface; fi
 if [ "$control" = 1 ]; then set -- "$@" --control-no-atlas; fi
 "$python" -I "$here/check.py" "$@"

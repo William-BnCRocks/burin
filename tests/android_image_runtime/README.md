@@ -1,11 +1,10 @@
 # Android image atlas runtime smoke
 
-Builds a debug APK (`dev.burin.imageatlasruntime`) from the production
-`hosts/android/BurinHostView.kt`, `hosts/android/burin_android_jni.c` and the
-real `libburin.a` (`zig build lib -Dtarget=x86_64-linux-android -Dsluice=false`),
-plus the fixture Activity and JNI helper in this directory. It runs on one
-explicitly named x86_64 API 35 emulator and judges composited screenshots.
-Nothing is rendered by the test itself: every pixel comes from the host view.
+Build a debug APK with the production `BurinHostView`, JNI bridge and Zig
+library. The fixture drives the host and checks its composited pixels.
+By default the test runs on one explicitly named x86_64 emulator running
+API 35 or later. The ARM64 section covers building without a device and
+testing on a dedicated physical lab unit.
 
 ```sh
 ADB_SERVER_SOCKET=tcp:127.0.0.1:5037 \
@@ -15,10 +14,69 @@ sh tests/android_image_runtime/run.sh --serial emulator-5554 --out /tmp/atlas-ru
 ```
 
 `sh tests/android_image_runtime/run.sh --help` lists every option. The script
-refuses a non-empty `--out`, a device without an emulator property, or an
-API below 35. It never selects a device, starts or stops an emulator, or
-restarts adb. It installs only the test package and uninstalls it on exit.
+refuses a non-empty `--out`, and `check.py --preflight` (the only place target
+rules live) requires API 35 or above and defaults to an x86_64 emulator.
+It never selects a device, starts or stops an emulator, or restarts adb. It
+refuses to run if the test package is already installed (including for
+another user or with data kept). Every install is
+`adb install --no-incremental -R`, so `pm` refuses to replace a package that
+appeared after the absence check. Only an install that this run completed is
+uninstalled. Cleanup also covers a failed post-install presence check.
+`evidence.json` records `installed_by_run`, `uninstalled` and any
+`uninstall_error`, and a failed uninstall fails the run.
 Scratch files live in `OUT/tmp` and are removed unless `--keep-build` is set.
+Calling `check.py --apk` without `--install` drives an emulator whose fixture
+was installed externally. It leaves the installation in place.
+
+## ABIs, build-only and physical lab units
+
+`--abi x86_64` (default) or `--abi arm64-v8a` selects the Zig target
+(`x86_64-linux-android` / `aarch64-linux-android`), the NDK
+`<triple>30-clang` and the APK path `lib/<abi>/`. The JNI library is linked
+with `-Wl,-z,max-page-size=16384`, and the build fails unless every `PT_LOAD`
+segment is 16 KiB aligned and the ELF machine matches the ABI
+(`check.py --check-elf`). The library is stored compressed and extracted
+(`extractNativeLibs="true"`), so the APK needs no 16 KiB zip alignment.
+
+```sh
+# Device-free arm64 APK, signed without contacting adb.
+sh tests/android_image_runtime/run.sh --build-only --abi arm64-v8a --out /tmp/atlas-arm64
+# OUT/burin-atlas-runtime-arm64-v8a.apk
+
+# One approved, dedicated lab unit, named explicitly.
+sh tests/android_image_runtime/run.sh --lab-arm64 --abi arm64-v8a --serial SERIAL --out /tmp/atlas-lab
+```
+
+Device runs with `--abi arm64-v8a` require `--lab-arm64`, and `--lab-arm64`
+requires `--abi arm64-v8a` and `--serial`. The emulator path stays x86_64.
+`check.py` (`target_problem`) accepts a lab unit only when the serial is not
+`emulator-*` or `host:port`, `adb -s SERIAL get-devpath` starts with `usb:`,
+the API is 35 or later, `ro.product.cpu.abi` is
+`arm64-v8a` and listed in `abilist`, both qemu properties are empty or `0`,
+hardware, model and device are readable, and none of hardware, model, device
+or characteristics names an emulator or virtual board (`generic`, `ranchu`,
+`cuttlefish`, ...). Unreadable properties or adb errors fail closed. The target
+is checked by `check.py --preflight` before the build and again before install
+and before each mode.
+
+Use a dedicated, authorized lab unit with the screen already on and unlocked.
+The test leaves power, lock state and system settings alone. Lab mode accepts
+only the fixture package `dev.burin.imageatlasruntime` and requires `--install`.
+It refuses an existing installation and cleans up the one it creates.
+
+The checker evaluates captures in memory. It keeps the sampled pixels,
+acknowledgements, model, ABI, API level and build fingerprint. It saves no
+screenshots or logcat on lab units. It replaces the serial with `<lab-unit>`
+in output strings without altering JSON numbers, including when the serial
+contains only digits.
+
+Offline guards (no device, no SDK, a fake adb script):
+`python3 -I tests/android_image_runtime/test_offline.py`. They cover target
+selection including `get-devpath`, `run.sh` argument refusals before any adb
+call, lab argument refusals, refusal of a preexisting package, the literal
+`-R` install, cleanup after a faulting presence check, failed cleanup failing
+the run, lab evidence without serial, logcat or screenshots for a digits-only
+serial, and the 16 KiB ELF check.
 The script fails up front if the tree lacks `BurinHostView.setImageAtlas` or
 `burin_android_session_set_image_atlas`.
 
@@ -99,13 +157,21 @@ acknowledgement, `presentationError`, a renderer that fell back from GPU, a
 timeout or zero executed stages fails the run.
 
 `OUT/evidence.json` holds acknowledgements, samples and verdicts.
-`OUT/logs/` has per-mode logcat from the test process and per-stage JSONL.
-`OUT/screens/` keeps the last raw capture of each stage, gzip-compressed.
+`OUT/logs/` has per-mode logcat from the test process (emulator only) and
+per-stage JSONL. `OUT/screens/` (emulator only) keeps the last raw capture of
+each stage, gzip-compressed.
 
 ## Limitations
 
-- Emulator composition only. GPU mode may run on a software GLES driver.
-  Elapsed times are diagnostic, not frame-rate measurements.
+- By default, emulator composition only. GPU mode may run on a software GLES driver.
+  Elapsed times are diagnostic, not frame-rate measurements. Neither an emulator
+  property nor the GPU mode is evidence about hardware performance, and a lab
+  pass shows pixel correctness on that unit only, not performance.
+- No physical lab unit has run the arm64-v8a path yet, so no hardware result
+  exists. A `--build-only` APK shows only that it builds, links and signs.
+- Emulator detection by properties is a heuristic. Lab mode refuses anything
+  that looks virtual, including GSI builds named `generic`. Whether a unit is a
+  dedicated lab unit is up to the operator; properties cannot show it.
 - Solid 16 × 16 images are sampled at their centers. Filtering, edges and
   rounded corners are not checked.
 - A freed atlas read after `free` is undefined behaviour. Poisoning makes it
