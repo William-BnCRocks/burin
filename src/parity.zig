@@ -229,6 +229,11 @@ pub const BlendOps = struct {
     multiply: u8 = 0,
 };
 
+fn physicalReferenceInstance(raw: *const instance.Instance, scale: f32) ?instance.Instance {
+    if (scale == 1) return raw.*;
+    return cpu_raster.tryScaleInstanceForFb(raw, scale);
+}
+
 /// `rasterizeContinuousPremulRef` that also records, per pixel, how many normal and multiply
 /// operations contributed. `ops` must hold `fb.width * fb.height` entries when non-null.
 pub fn rasterizeContinuousPremulRefOps(
@@ -239,15 +244,16 @@ pub fn rasterizeContinuousPremulRefOps(
     image_atlas: ?*const image_atlas_mod.ImageAtlas,
 ) !void {
     if (ops) |o| assert(o.len == @as(usize, fb.width) * @as(usize, fb.height));
-    for (instances) |inst| {
-        if (inst.kind == @backingInt(instance.Kind.rect)) {
+    for (instances) |*raw| {
+        if (raw.kind == @backingInt(instance.Kind.rect)) {
+            const inst = physicalReferenceInstance(raw, fb.scale_factor) orelse continue;
             if ((inst.flags & (instance.Instance.FLAG_GRADIENT | instance.Instance.FLAG_SPECULAR_RIM)) != 0) {
                 return error.UnsupportedReferenceFeature;
             }
             if (inst.shadow_rgba[3] > 0.001 and inst.shadow_blur > 0.001) {
                 return error.UnsupportedReferenceFeature;
             }
-        } else if (inst.kind != @backingInt(instance.Kind.image)) {
+        } else if (raw.kind != @backingInt(instance.Kind.image)) {
             return error.UnsupportedReferenceKind;
         }
     }
@@ -273,7 +279,7 @@ pub fn rasterizeContinuousPremulRefOps(
             for (instances) |*raw| {
                 // Share only the logical-to-physical geometry conversion. Keep the
                 // unit-scale path free of repeated validation for every pixel.
-                const inst = if (fb.scale_factor == 1) raw.* else cpu_raster.tryScaleInstanceForFb(raw, fb.scale_factor) orelse continue;
+                const inst = physicalReferenceInstance(raw, fb.scale_factor) orelse continue;
                 const rx: f64 = inst.rect[0];
                 const ry: f64 = inst.rect[1];
                 const rw: f64 = inst.rect[2];
@@ -1175,6 +1181,31 @@ test "continuous reference op counts drive a strict 1 LSB per blend operation bu
     try std.testing.expect(!beyond.passed);
     try std.testing.expectEqual(@as(u32, 1), beyond.over_budget_pixels);
     try std.testing.expectEqual(@as(u8, 1), beyond.max_excess);
+}
+
+test "continuous reference preflights physical rectangle shadows before writing pixels" {
+    const untouched: [16]u8 = @splat(0xa5);
+    const untouched_ops: [4]BlendOps = @splat(.{ .normal = 7, .multiply = 9 });
+    for ([_]f32{ 1, 2 }) |scale| {
+        const rect = instance.Instance{
+            .kind = @backingInt(instance.Kind.rect),
+            .rect = .{ 0, 0, 2 / scale, 2 / scale },
+            .fill_rgba = .{ 0, 1, 0, 1 },
+        };
+        var scene = [_]instance.Instance{ rect, rect };
+        scene[1].shadow_rgba = .{ 1, 0, 0, 1 };
+        scene[1].shadow_blur = 0.0015 / scale;
+        var pixels = untouched;
+        var ops = untouched_ops;
+        var fb = cpu_raster.Framebuffer.initScaled(2, 2, scale, &pixels);
+        try std.testing.expectError(error.UnsupportedReferenceFeature, rasterizeContinuousPremulRefOps(&fb, &ops, &scene, @splat(0), null));
+        try std.testing.expectEqualSlices(u8, &untouched, &pixels);
+        try std.testing.expectEqualSlices(BlendOps, &untouched_ops, &ops);
+
+        scene[1].shadow_blur = 0;
+        try rasterizeContinuousPremulRefOps(&fb, &ops, &scene, @splat(0), null);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, pixels[0..4]);
+    }
 }
 
 test "continuous reference scales clipped rounded geometry and blend counts" {
