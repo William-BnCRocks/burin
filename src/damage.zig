@@ -207,16 +207,32 @@ pub const DamageTracker = struct {
         self.last_glyph_atlas_gen = glyph_atlas_gen;
         self.last_image_atlas_gen = image_atlas_gen;
         if (glyph_changed or image_changed) {
-            for (curr) |*inst| {
-                const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
-                if ((glyph_changed and k == .glyph) or (image_changed and k == .image)) {
-                    self.addRect(instanceBounds(inst), viewport_w, viewport_h);
-                }
+            self.addAtlasDamage(curr, glyph_changed, image_changed, viewport_w, viewport_h);
+        } else {
+            self.invalidateBackdrops(curr[head..], viewport_w, viewport_h);
+        }
+    }
+
+    /// Adds the bounds of every `Kind.glyph` or `Kind.image` instance in `list`
+    /// whose atlas content changed, plus any glass that samples the result.
+    /// Does not touch the diff baseline. Bounded by `list.len` times the rect count.
+    pub fn addAtlasDamage(
+        self: *DamageTracker,
+        list: []const instance.Instance,
+        glyphs: bool,
+        images: bool,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) void {
+        for (list) |*inst| {
+            const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+            if ((glyphs and k == .glyph) or (images and k == .image)) {
+                self.addRect(instanceBounds(inst), viewport_w, viewport_h);
             }
         }
-        // Atlas content may change under any glass, not only after `head`.
-        const first = if (glyph_changed or image_changed) 0 else head;
-        self.invalidateBackdrops(curr[first..], viewport_w, viewport_h);
+        // Atlas content may change under any glass, not only after the
+        // unchanged leading run.
+        self.invalidateBackdrops(list, viewport_w, viewport_h);
     }
 
     pub fn damageRatio(self: *const DamageTracker, viewport_w: f32, viewport_h: f32) f32 {

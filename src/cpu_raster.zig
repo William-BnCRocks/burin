@@ -404,7 +404,7 @@ pub fn rasterizeTiledDamageWithAtlases(
     grid: *spatial_grid.SpatialGrid,
     damage: *const damage_mod.DamageTracker,
 ) u32 {
-    return tiledDamage(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels, grid, damage, null).tiles;
+    return tiledDamage(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels, grid, damage).tiles;
 }
 
 /// Tiles rasterized plus the framebuffer pixels to upload, borrowed from `out`.
@@ -429,23 +429,28 @@ pub fn rasterizeTiledDamageAndUploads(
     out: []PixelRect,
 ) error{BufferTooSmall}!TiledUploads {
     if (out.len == 0) return error.BufferTooSmall;
-    return tiledDamage(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels, grid, damage, out);
+    const r = tiledDamage(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels, grid, damage);
+    if (r.all) {
+        out[0] = .{ .x0 = 0, .y0 = 0, .x1 = fb.width, .y1 = fb.height };
+        return .{ .tiles = r.tiles, .rects = out[0..1] };
+    }
+    const rects = if (!r.glyphs and !r.images)
+        damagePixelRects(damage, fb.width, fb.height, fb.scale_factor, out)
+    else blk: {
+        // The caller's diff may not know about the atlas, so add its users to
+        // a copy. Tiles outside them were repainted with identical pixels.
+        var touched = damage.*;
+        const w = @as(f32, @floatFromInt(fb.width)) / fb.scale_factor;
+        const h = @as(f32, @floatFromInt(fb.height)) / fb.scale_factor;
+        touched.addAtlasDamage(instances, r.glyphs, r.images, w, h);
+        break :blk damagePixelRects(&touched, fb.width, fb.height, fb.scale_factor, out);
+    };
+    return .{ .tiles = r.tiles, .rects = rects catch unreachable };
 }
 
-fn pushUpload(out: []PixelRect, n: *usize, r: PixelRect) void {
-    if (n.* < out.len) {
-        out[n.*] = r;
-        n.* += 1;
-        return;
-    }
-    const last = &out[out.len - 1];
-    last.* = .{
-        .x0 = @min(last.x0, r.x0),
-        .y0 = @min(last.y0, r.y0),
-        .x1 = @max(last.x1, r.x1),
-        .y1 = @max(last.y1, r.y1),
-    };
-}
+/// What one tiled call repainted beyond `damage`: everything, or the users of
+/// a glyph or image atlas whose generation or identity changed.
+const Repaint = struct { tiles: u32, all: bool = false, glyphs: bool = false, images: bool = false };
 
 fn tiledDamage(
     fb: *Framebuffer,
@@ -456,9 +461,7 @@ fn tiledDamage(
     scratch_pixels: ?[]u8,
     grid: *spatial_grid.SpatialGrid,
     damage: *const damage_mod.DamageTracker,
-    uploads: ?[]PixelRect,
-) TiledUploads {
-    const out: []PixelRect = uploads orelse &.{};
+) Repaint {
     const cur_glyph_gen: u32 = if (glyph_atlas) |ga| ga.generation else 0;
     const cur_image_gen: u32 = if (image_atlas) |ia| ia.generation else 0;
     const cur_glyph_ptr: usize = if (glyph_atlas) |ga| @intFromPtr(ga) else 0;
@@ -476,7 +479,8 @@ fn tiledDamage(
     const resized = grid.setViewport(fb.width, fb.height);
 
     const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed or resized;
-    if (damage.count == 0 and !force_full) return .{ .tiles = 0, .rects = out[0..0] };
+    if (damage.count == 0 and !force_full) return .{ .tiles = 0 };
+    const repaint: Repaint = .{ .tiles = grid.cols * grid.rows, .all = resized, .glyphs = glyph_gen_changed, .images = image_gen_changed };
 
     var has_backdrop_blur = false;
     if (scratch_pixels != null) {
@@ -496,16 +500,17 @@ fn tiledDamage(
         has_backdrop_blur)
     {
         rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
-        return fullRedraw(fb, grid, damage, force_full or has_backdrop_blur, out);
+        var r = repaint;
+        r.all = r.all or has_backdrop_blur; // blur samples outside its bounds
+        return r;
     }
     grid.build(instances) catch {
         rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
-        return fullRedraw(fb, grid, damage, force_full, out);
+        return repaint;
     };
 
     const ts: u32 = spatial_grid.TILE_SIZE;
     var dirty_tiles: u32 = 0;
-    var n: usize = 0;
 
     var tr: u32 = 0;
     while (tr < grid.rows) : (tr += 1) {
@@ -538,12 +543,6 @@ fn tiledDamage(
             if (!is_dirty) continue;
 
             dirty_tiles += 1;
-            if (!force_full and out.len > 0) {
-                // Extend a run of dirty tiles in the same row.
-                if (n > 0 and out[n - 1].x1 == tx0 and out[n - 1].y0 == ty0 and out[n - 1].y1 == ty1) {
-                    out[n - 1].x1 = tx1;
-                } else pushUpload(out, &n, .{ .x0 = tx0, .y0 = ty0, .x1 = tx1, .y1 = ty1 });
-            }
             fb.clearRect(tx0, ty0, tx1, ty1, clear_color);
 
             const bucket = grid.queryTile(tc, tr);
@@ -553,28 +552,9 @@ fn tiledDamage(
             }
         }
     }
-    return .{ .tiles = dirty_tiles, .rects = if (force_full) wholeFrame(fb, out) else out[0..n] };
-}
-
-fn wholeFrame(fb: *const Framebuffer, out: []PixelRect) []const PixelRect {
-    if (out.len == 0 or fb.width == 0 or fb.height == 0) return out[0..0];
-    out[0] = .{ .x0 = 0, .y0 = 0, .x1 = fb.width, .y1 = fb.height };
-    return out[0..1];
-}
-
-/// A full software redraw only changes pixels outside the declared damage when
-/// the grid forced it or blur sampled them.
-fn fullRedraw(
-    fb: *const Framebuffer,
-    grid: *const spatial_grid.SpatialGrid,
-    damage: *const damage_mod.DamageTracker,
-    upload_all: bool,
-    out: []PixelRect,
-) TiledUploads {
-    const tiles = grid.cols * grid.rows;
-    if (upload_all or out.len == 0) return .{ .tiles = tiles, .rects = wholeFrame(fb, out) };
-    const rects = damagePixelRects(damage, fb.width, fb.height, fb.scale_factor, out) catch unreachable;
-    return .{ .tiles = tiles, .rects = rects };
+    var r = repaint;
+    r.tiles = dirty_tiles;
+    return r;
 }
 
 /// Rasterizes `instances` and converts the framebuffer in-place to premultiplied BGRA8.
@@ -2277,8 +2257,11 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
             self.list = next;
             return up;
         }
+        // Damage is in logical units, the framebuffer and uploads in pixels.
         fn diff(self: *@This(), next: []const instance.Instance) void {
-            self.damage.diffInstances(self.list, next, @floatFromInt(self.width), @floatFromInt(self.height));
+            const w = @as(f32, @floatFromInt(self.width)) / self.scale;
+            const h = @as(f32, @floatFromInt(self.height)) / self.scale;
+            self.damage.diffInstances(self.list, next, w, h);
         }
         fn isWhole(self: *const @This(), up: TiledUploads) bool {
             return up.rects.len == 1 and std.meta.eql(up.rects[0], PixelRect{ .x0 = 0, .y0 = 0, .x1 = self.width, .y1 = self.height });
@@ -2287,6 +2270,11 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
             var sum: u64 = 0;
             for (up.rects) |r| sum += @as(u64, r.x1 - r.x0) * (r.y1 - r.y0);
             return sum;
+        }
+        // Pixels of the image's padded logical bounds, 6..26 on both axes.
+        fn imageArea(self: *const @This()) u64 {
+            const span: u64 = @intFromFloat(@ceil(26 * self.scale) - @floor(6 * self.scale));
+            return span * span;
         }
     };
     const bufs = [3][]u8{ host, actual, reference };
@@ -2306,23 +2294,28 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
     const sparse = try h.frame(bufs, grid, a, &shifted, 8);
     try std.testing.expect(sparse.rects.len > 0 and Host.area(sparse) < 64 * 64);
 
-    // Same draw list, new atlas contents: the submitted diff is empty, so
-    // converting it misses the repaint while the tiled output does not.
+    // Same draw list, new atlas stamp on the same atlas: the submitted diff is
+    // empty, so converting it misses the repaint. The upload covers the image
+    // and nothing else, and the host copy matches a full render byte for byte.
     _ = try Solid.fill(a, .{ 20, 80, 255, 255 });
     h.diff(&shifted);
     try std.testing.expectEqual(@as(usize, 0), (try damagePixelRects(&h.damage, 64, 64, 1, &h.slots)).len);
-    try std.testing.expect(h.isWhole(try h.frame(bufs, grid, a, &shifted, 8)));
+    const restamped = try h.frame(bufs, grid, a, &shifted, 8);
+    try std.testing.expectEqual(@as(u32, 4), restamped.tiles);
+    try std.testing.expect(restamped.rects.len > 0 and Host.area(restamped) <= h.imageArea());
 
-    // An unrelated diff does not narrow an atlas repaint.
+    // An unrelated simultaneous edit is uploaded with the atlas repaint.
     _ = try Solid.fill(a, .{ 0, 200, 0, 255 });
     h.diff(&base);
-    try std.testing.expect(h.isWhole(try h.frame(bufs, grid, a, &base, 8)));
+    const both = try h.frame(bufs, grid, a, &base, 8);
+    try std.testing.expect(Host.area(both) > Host.area(restamped) and Host.area(both) * 4 < 64 * 64);
 
     // Another atlas that shares the generation stamp.
     _ = try Solid.fill(b, .{ 200, 0, 200, 255 });
     b.generation = a.generation;
     h.diff(&base);
-    try std.testing.expect(h.isWhole(try h.frame(bufs, grid, b, &base, 8)));
+    const swapped = try h.frame(bufs, grid, b, &base, 8);
+    try std.testing.expect(swapped.rects.len > 0 and Host.area(swapped) <= h.imageArea());
 
     // Missing storage is rejected before anything changes, so the pending
     // atlas switch is still reported by the next call.
@@ -2331,12 +2324,19 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
     var probe = Framebuffer.init(64, 64, actual[0 .. 64 * 64 * 4]);
     try std.testing.expectError(error.BufferTooSmall, rasterizeTiledDamageAndUploads(&probe, &base, theme.DARK.bg, null, a, null, grid, &h.damage, h.slots[0..0]));
     try std.testing.expectEqualSlices(u8, reference[0 .. 64 * 64 * 4], actual[0 .. 64 * 64 * 4]);
-    try std.testing.expect(h.isWhole(try h.frame(bufs, grid, a, &base, 8)));
+    const pending = try h.frame(bufs, grid, a, &base, 8);
+    try std.testing.expect(pending.rects.len > 0 and Host.area(pending) <= h.imageArea());
 
     // Short storage merges into its last slot and still covers the change.
     h.diff(&split);
     const merged = try h.frame(bufs, grid, a, &split, 1);
     try std.testing.expectEqual(@as(usize, 1), merged.rects.len);
+
+    // One slot also holds an atlas repaint together with an edit.
+    _ = try Solid.fill(a, .{ 90, 90, 9, 255 });
+    h.diff(&shifted);
+    const one = try h.frame(bufs, grid, a, &shifted, 1);
+    try std.testing.expect(one.rects.len == 1 and !h.isWhole(one));
 
     // A resize with an empty diff uploads the new frame.
     h.width = 40;
@@ -2345,12 +2345,14 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
     h.damage.reset();
     try std.testing.expect(h.isWhole(try h.frame(bufs, grid, a, &split, 8)));
 
-    // A full software redraw caused by 2x scale or a size past the grid cap
-    // still uploads only the declared damage.
-    for ([_][3]u32{ .{ 128, 128, 2 }, .{ 1000, 600, 1 } }) |size| {
-        h.width = size[0];
-        h.height = size[1];
-        h.scale = @floatFromInt(size[2]);
+    // A full software redraw caused by a fractional or 2x scale or a size past
+    // the grid cap still uploads only the declared damage and atlas users.
+    // 96 px at 1.5x and 128 px at 2x share a 64 unit viewport, so only the
+    // pixel size tells the second one apart.
+    for ([_][3]f32{ .{ 64, 64, 0.5 }, .{ 96, 96, 1.5 }, .{ 128, 128, 2 }, .{ 1000, 600, 1 } }) |size| {
+        h.width = @intFromFloat(size[0]);
+        h.height = @intFromFloat(size[1]);
+        h.scale = size[2];
         h.diff(&base);
         try std.testing.expect(h.isWhole(try h.frame(bufs, grid, a, &base, 8)));
         h.diff(&shifted);
@@ -2358,6 +2360,10 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
         try std.testing.expect(partial.rects.len > 0 and Host.area(partial) * 8 < @as(u64, h.width) * h.height);
         h.diff(&shifted);
         try std.testing.expectEqual(@as(usize, 0), (try h.frame(bufs, grid, a, &shifted, 8)).rects.len);
+        _ = try Solid.fill(a, .{ 255, 255, 255, 255 });
+        h.diff(&shifted);
+        const refill = try h.frame(bufs, grid, a, &shifted, 8);
+        try std.testing.expect(refill.rects.len > 0 and Host.area(refill) <= h.imageArea());
     }
 }
 
