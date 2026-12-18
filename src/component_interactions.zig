@@ -116,6 +116,7 @@ pub const State = struct {
             12 => @intFromBool(self.announcement != null and self.announcement.?.urgent),
             13 => @intCast(app.commands.len),
             14 => if (index < app.commands.len and app.commands[index].action == .activate) app.commands[index].action.activate else 0,
+            15 => if (self.item(app, index)) |c| c.id else 0,
             else => 0,
         };
     }
@@ -483,6 +484,28 @@ test "visibility follows the target across command reordering and expires on nav
     state.page = 0;
     _ = c.event(app, &state, 8, 1, "");
     try t.expectEqual(0, c.get(app, 4, 1));
+}
+
+test "filtered command identity is independent of title and index" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Project", .path = "/" } }} }),
+        .{ .link = .{ .id = 3, .label = "Folder", .path = "/" } },
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Open", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "Open", .action = .{ .activate = 3 } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    c.resize(app, &state, 600);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(10, c.get(app, 15, 0));
+    try t.expectEqual(11, c.get(app, 15, 1));
+    c.resize(app, &state, 599);
+    try t.expectEqualStrings("Open", c.text(app, 2, 0));
+    try t.expectEqual(11, c.get(app, 15, 0));
+    try t.expectEqual(0, c.get(app, 15, 1));
 }
 
 test "resizing removes hidden targets from open search and shortcuts" {

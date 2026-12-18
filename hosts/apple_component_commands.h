@@ -193,8 +193,10 @@ static UIView *CommandResponder(UIView *view) {
 - (void)dismiss:(id)sender { (void)sender; [self send:4 argument:0]; }
 - (void)dismissToast:(id)sender { if (sender == _closeToast) [self send:7 argument:0]; }
 - (void)choose:(BurinCommandButton *)button {
-    if (!_mode || !button.enabled || ![_items containsObject:button]) return;
-    [self send:3 argument:(uint32_t)button.tag];
+    if (!_mode || !button.enabled) return;
+    NSUInteger index = [_items indexOfObjectIdenticalTo:button];
+    if (index == NSNotFound || button.tag != burin_ui_command_get(15, (uint32_t)index)) return;
+    [self send:3 argument:(uint32_t)index];
 }
 
 - (void)query:(id)sender {
@@ -374,16 +376,12 @@ static UIView *CommandResponder(UIView *view) {
         NSString *label = shortcut.length ? [NSString stringWithFormat:@"%@   %@", name, shortcut] : name;
         BOOL enabled = burin_ui_command_get(4, i) != 0;
         BurinCommandButton *stale = i < _items.count ? _items[i] : nil;
-#if TARGET_OS_IOS
-        NSString *shown = [stale titleForState:UIControlStateNormal];
-#else
-        NSString *shown = stale.title;
-#endif
-        // Rows dispatch by index. A row now showing another command gets a new
-        // target, so a press begun on the previous command cannot choose it.
-        if (!stale || ![shown isEqualToString:label]) {
+        // Titles and shortcuts need not be unique. A released press must still
+        // target the same command even when a resize filters the result list.
+        uint32_t command = burin_ui_command_get(15, i);
+        if (!stale || stale.tag != command) {
             BurinCommandButton *button = [self button:label action:@selector(choose:)];
-            button.tag = i;
+            button.tag = command;
             changed = YES;
             if (!stale) {
                 [_content addSubview:button];

@@ -62,7 +62,8 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
 // 0 enabled, 1 mode (0 closed, 1 palette, 2 popover), 2 count, 3 selected,
 // 4 enabled[index], 5 notice ID, 6 urgent, 7 anchor, 8 remaining ms,
 // 9 focus return ID, 10 activation target, 11 last announcement ID,
-// 12 last announcement urgent, 13 command count, 14 activation ID[index].
+// 12 last announcement urgent, 13 command count, 14 activation ID[index],
+// 15 stable command ID for visible result[index] (zero when absent).
 uint32_t burin_ui_command_get(uint32_t kind, uint32_t index);
 // Borrow until next text call. 0 launcher, 1 heading, 2 row, 3 binding,
 // 4 visible notice, 5 popover body, 6 current query, 7 last announcement.
