@@ -21,6 +21,19 @@ Back to try client navigation. The native library and C header are in
 `zig-out/field/lib` and `zig-out/field/include`. See the [host guide](../navigation.md)
 for mounting the same app on desktop or mobile.
 
+## Export a portable copy
+
+```sh
+zig build preview-bundle verify-wasm "-Dcomponent-app=examples/templates/workspace.zig" -Dsluice=false
+```
+
+This checks both routes against the Wasm renderer and writes
+`zig-out/preview/preview.zip`. Extract the entire archive to keep links and
+styles together. Open `index.html` to read the static pages or serve that
+directory over HTTP to use client navigation. The editable source is in
+`source/workspace.zig`. Rebuild after editing it. Other templates that import
+local files also need those files copied separately.
+
 ## See three widths at once
 
 ```sh

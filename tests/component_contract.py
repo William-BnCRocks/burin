@@ -3,7 +3,10 @@ from pathlib import Path
 import re
 
 APPS = ("examples/navigation.zig", "examples/departures.zig", "examples/templates/workspace.zig")
-ENTRIES = ("src/component_wasm.zig", "scripts/component_site.zig", "src/component_abi.zig")
+ENTRIES = ("src/component_wasm.zig", "scripts/component_site.zig", "src/component_abi.zig",
+           "scripts/etch_preview_gen.zig")
+PREVIEW = ("scripts/component_preview.py", "scripts/verify_views.mjs", "tests/etch_preview_fixture.zig",
+           "tests/etch_preview_wasm.mjs", "examples/templates/workspace.md")
 CORE = "src/components.zig"
 HOSTS = ("hosts/windows/burin_components.c", "hosts/linux/burin_components_gtk.c",
          "hosts/macos/BurinComponents.m", "hosts/ios/BurinComponents.m",
@@ -32,6 +35,14 @@ def audit(files):
         if path.startswith("examples/templates/") and Path(path).suffix.lower() in {
                 ".html", ".css", ".js", ".mjs", ".swift", ".java", ".kt", ".m", ".mm", ".c", ".cpp"}:
             errors.append("platform-specific template " + path)
+
+    # Zig packages contain only the files and directory trees in .paths.
+    # Keep the documented commands usable after fetching a release.
+    section = re.search(r"\.paths\s*=\s*\.\{([^}]*)\}", files["build.zig.zon"])
+    shipped = set(re.findall(r'^\s*"([^"]+)"\s*,', section[1], re.M)) if section else set()
+    for path in APPS + ENTRIES + PREVIEW:
+        if not any(path == root or path.startswith(root + "/") for root in shipped):
+            errors.append("missing package input " + path)
 
     build = re.sub(r'\s+', '', files["build.zig"])
     for path in ENTRIES:
@@ -94,7 +105,7 @@ def audit(files):
 
 def main():
     files = {p: Path(p).read_text(encoding="utf8") for p in
-             APPS + ENTRIES + HOSTS + RENDERERS + (CORE, "build.zig")}
+             APPS + ENTRIES + PREVIEW + HOSTS + RENDERERS + (CORE, "build.zig", "build.zig.zon")}
     for path in Path("hosts").rglob("*"):
         if path.is_file() and path.suffix.lower() in {
                 ".zig", ".m", ".mm", ".java", ".kt", ".swift", ".c", ".cpp", ".html", ".js", ".mjs"}:
@@ -110,6 +121,9 @@ def main():
         raise SystemExit("editable templates must accept new Zig layouts and assets")
     # Mutation checks exercise the real inputs without writing the checkout.
     mutations = [
+        ("build.zig.zon", files["build.zig.zon"].replace('"scripts/etch_preview_gen.zig"', '"missing"'),
+         "missing package input scripts/etch_preview_gen.zig"),
+        (ENTRIES[3], files[ENTRIES[3]] + '\nconst fork = ui.App{ .pages = &.{} };', "local UI"),
         (CORE, files[CORE] + "\npub const Theme = enum { light, dark };", "closed framework"),
         (CORE, files[CORE].replace("?Tokens = null", "Tokens = .{}"), "tokens must"),
         ("build.zig", files["build.zig"].replace('app_source, "src/component_abi.zig"',
