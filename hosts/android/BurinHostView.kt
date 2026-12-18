@@ -134,7 +134,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * Re-present retained content on the next active tick (view thread).
      * When presentation previously stopped on a fatal error and the caller repaired
      * native state without resizing, an explicit call clears recovery state and
-     * retries on the existing admitted surface.
+     * retries on the existing admitted surface. If a rejected resize left the
+     * accepted viewport behind the surface, the latest observed geometry must be
+     * accepted first; presentation never resumes at the smaller viewport.
      */
     fun requestRedraw() {
         markRedrawPending()
@@ -142,6 +144,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val handle = nativeHandle
         if (handle == 0L || !surfaceExists || !surfaceAttached || lifecycleTerminated ||
             holder.surface?.isValid != true) return
+        if (!resizeToObservedViewport(handle)) return
         if (isSurfaceCpuOnly() && nativeIsGpuMode(handle) == 1 &&
             (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
         ) return
@@ -151,6 +154,24 @@ class BurinHostView(context: Context) : SurfaceView(context),
             lastFrameNs = System.nanoTime()
             Choreographer.getInstance().postFrameCallback(this)
         }
+    }
+
+    // Resizes the attached session to the latest observed surface geometry if a
+    // rejected resize left the accepted viewport behind it. Accepted geometry
+    // changes only when native accepts.
+    private fun resizeToObservedViewport(handle: Long): Boolean {
+        if (observedPxWidth == surfacePxWidth && observedPxHeight == surfacePxHeight &&
+            observedDpr == surfaceDpr) return true
+        val logicalW = (observedPxWidth / observedDpr).toInt().coerceAtLeast(1)
+        val logicalH = (observedPxHeight / observedDpr).toInt().coerceAtLeast(1)
+        val orientation = if (observedPxWidth > observedPxHeight) 1 else 0
+        if (nativeResize(handle, logicalW, logicalH, observedDpr, orientation) != 0) return false
+        surfacePxWidth = observedPxWidth
+        surfacePxHeight = observedPxHeight
+        fbWidth = logicalW
+        fbHeight = logicalH
+        surfaceDpr = observedDpr
+        return true
     }
 
     private val redrawCompletions = BurinRedrawCompletions()
@@ -375,6 +396,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
     // fbWidth/fbHeight/surfaceDpr were accepted for the current surface, even
     // if a later session replacement left no session attached to it.
     private var surfaceViewportAccepted = false
+    // Latest valid geometry the OS delivered for the current surface, with the
+    // density of that event. A rejected resize leaves it ahead of the accepted
+    // surfacePxWidth/surfacePxHeight/surfaceDpr.
+    private var observedPxWidth: Int = 1
+    private var observedPxHeight: Int = 1
+    private var observedDpr: Float = 1f
     private data class A11yVirtualBinding(val actionId: Long, val generation: Long)
 
     private var lastA11yGen: Long = 0L
@@ -492,9 +519,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
             return
         }
         if (prev != sessionHandle && liveSurface) {
-            // The new session has never seen this surface. Give it the last
-            // accepted viewport before its first frame.
-            if (nativeSurfaceAttach(sessionHandle, fbWidth, fbHeight, surfaceDpr) < 0) {
+            // The new session has never seen this surface. Give it the latest
+            // observed geometry before its first frame, which a rejected resize
+            // may have left ahead of the accepted viewport.
+            val logicalW = (observedPxWidth / observedDpr).toInt().coerceAtLeast(1)
+            val logicalH = (observedPxHeight / observedDpr).toInt().coerceAtLeast(1)
+            if (nativeSurfaceAttach(sessionHandle, logicalW, logicalH, observedDpr) < 0) {
                 // No session holds the surface, but its viewport stays accepted
                 // so a later replacement can reattach and finish redraw waiters.
                 surfaceAttached = false
@@ -502,6 +532,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 return
             }
             surfaceAttached = true
+            surfacePxWidth = observedPxWidth
+            surfacePxHeight = observedPxHeight
+            fbWidth = logicalW
+            fbHeight = logicalH
+            surfaceDpr = observedDpr
             if (takeOwnership && !systemFontsLoaded) {
                 nativeLoadSystemFonts(sessionHandle)
                 systemFontsLoaded = true
@@ -551,6 +586,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val cpuOnly = requiresSyncRedrawCpu()
         surfaceCpuOnly = cpuOnly
         surfaceViewportAccepted = false
+        observedPxWidth = pxWidth.coerceAtLeast(1)
+        observedPxHeight = pxHeight.coerceAtLeast(1)
+        observedDpr = dpr
         val handle = if (nativeHandle != 0L) nativeHandle
             else if (ownsNativeSession) ensureNativeSession(logicalW, logicalH, dpr)
             else 0L
@@ -621,6 +659,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (!surfaceExists || !holder.surface.isValid) return
+        val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
+        // Recorded even when no session accepts it, for the next one to attach at.
+        observedPxWidth = width.coerceAtLeast(1)
+        observedPxHeight = height.coerceAtLeast(1)
+        observedDpr = dpr
         if (!surfaceAttached) {
             if (nativeHandle == 0L && !ownsNativeSession) return
             admitSurface(holder, width, height)
@@ -628,11 +671,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         val handle = nativeHandle
         if (handle == 0L) return
-        val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         val logicalW = (width / dpr).toInt().coerceAtLeast(1)
         val logicalH = (height / dpr).toInt().coerceAtLeast(1)
         val orientation = if (width > height) 1 else 0
         if (nativeResize(handle, logicalW, logicalH, dpr, orientation) != 0) {
+            // Frames already in flight show the old viewport and cannot answer
+            // redraws of this one.
+            redrawCompletions.invalidate()
             failPresentation("Native surface resize was rejected")
             return
         }

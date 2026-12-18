@@ -33,6 +33,8 @@ fi
     sed -n '/^    private fun clearRecoveryState(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    fun requestRedraw(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/^    private fun resizeToObservedViewport(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     sed -n '/^    fun attachNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt
     sed -n '/^    private fun ensureNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
@@ -68,6 +70,8 @@ fi
     sed -n '/^    private fun trackGpuWaitExpired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    fun requestRedraw(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/^    private fun resizeToObservedViewport(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     sed -n '/^    fun onLifecycle(/,/^    }$/p' hosts/android/BurinHostView.kt
     sed -n '/^    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'
     sed -n '/^    override fun surfaceRedrawNeededAsync(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -92,6 +96,8 @@ fi
     sed -n '/^    private fun clearRecoveryState(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    fun requestRedraw(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/^    private fun resizeToObservedViewport(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     sed -n '/^    private fun fallbackToCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    private fun failPresentation(/,/^    }$/p' hosts/android/BurinHostView.kt |

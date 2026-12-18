@@ -231,6 +231,9 @@ private class ResizeProbe {
     var surfaceDpr = 1f
     var fbWidth = 96
     var fbHeight = 64
+    var observedPxWidth = 96
+    var observedPxHeight = 64
+    var observedDpr = 1f
     var presentationError: String? = null
     var running = true
     var lastFrameNs = 0L
@@ -264,8 +267,10 @@ private class ResizeProbe {
         if (attachSelectsGpu) gpu = true
         return 0
     }
+    val resizes = ArrayList<List<Number>>()
     fun nativeResize(handle: Long, w: Int, h: Int, scale: Float, orientation: Int): Int {
         resizeCalls++
+        resizes.add(listOf(handle, w, h, scale, orientation))
         if (!accepted) return -1
         if (resizeSelectsGpu) gpu = true
         return 0
@@ -307,6 +312,16 @@ private class FrameProbe {
     var gpuWaitSampleNs = 0L
     var lastGpuPresentCount = 0L
     var stalledRenderer: LegacyRenderer? = null
+    // Accepted and observed geometry agree here, so requestRedraw never resizes.
+    var surfacePxWidth = 96
+    var surfacePxHeight = 64
+    var surfaceDpr = 1f
+    var fbWidth = 96
+    var fbHeight = 64
+    var observedPxWidth = 96
+    var observedPxHeight = 64
+    var observedDpr = 1f
+    fun nativeResize(handle: Long, w: Int, h: Int, scale: Float, orientation: Int): Int = error("unexpected resize")
     // Waiters the last blocked swap was submitted with, as production snapshots them.
     var submitted: BurinRedrawCompletions.Ticket? = null
     val LIFECYCLE_FOREGROUND = 1
@@ -493,6 +508,16 @@ private class LegacyProbe {
     @Volatile var legacyRedrawError: String? = null
     var lifecycleTerminated = false
     var stalledRenderer: LegacyRenderer? = null
+    // Accepted and observed geometry agree here, so requestRedraw never resizes.
+    var surfacePxWidth = 96
+    var surfacePxHeight = 64
+    var surfaceDpr = 1f
+    var fbWidth = 96
+    var fbHeight = 64
+    var observedPxWidth = 96
+    var observedPxHeight = 64
+    var observedDpr = 1f
+    fun nativeResize(handle: Long, w: Int, h: Int, scale: Float, orientation: Int): Int = error("unexpected resize")
     var swap = true
     fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean {
         created++
@@ -733,6 +758,8 @@ fun main() {
         surfacePxHeight = 800
         fbWidth = 400
         fbHeight = 800
+        observedPxWidth = 400
+        observedPxHeight = 800
     }
     var invalidPromiseDone = 0
     replaceInvalid.surfaceRedrawNeededAsync(replaceInvalid.holder, Runnable { invalidPromiseDone++ })
@@ -842,6 +869,100 @@ fun main() {
     // Only the actual surface loss releases the waiter.
     rejectedAttach.surfaceDestroyed(rejectedAttach.holder)
     check(rejectedAttach.detachedHandles == listOf(7L, 8L) && rejectedAttachDone == 1)
+
+    // Review of #114: the OS grows the surface at the current density and native rejects the resize
+    // (CPU out of budget). Accepted geometry stays at the old viewport. A replacement GPU session with
+    // no further surfaceChanged attaches at the latest observed geometry and event density, not the
+    // accepted one and not a later density, and an old in-flight frame cannot answer the new viewport.
+    val grown = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = true
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+        width = 400
+        height = 800
+    }
+    grown.resources.displayMetrics.density = 2f
+    grown.surfaceCreated(grown.holder)
+    val grownFirst = grown.nativeHandle
+    check(grown.attaches == listOf(listOf<Number>(grownFirst, 200, 400, 2f)) && grown.running)
+    var grownDone = 0
+    grown.surfaceRedrawNeededAsync(grown.holder, Runnable { grownDone++ })
+    val grownOldTicket = grown.redrawCompletions.snapshot() // Session A's swap at 400x800 px.
+    grown.resources.displayMetrics.density = 2.5f
+    grown.accepted = false
+    grown.surfaceChanged(grown.holder, 0, 1000, 2000)
+    check(grown.resizes == listOf(listOf<Number>(grownFirst, 400, 800, 2.5f, 0)) &&
+        grown.presentationError?.contains("resize") == true && !grown.running &&
+        grown.fbWidth == 200 && grown.fbHeight == 400 && grown.surfaceDpr == 2f &&
+        grown.surfacePxWidth == 400 && grown.surfacePxHeight == 800 &&
+        grown.surfaceAttached && grown.surfaceViewportAccepted && grownDone == 0)
+    grown.surfaceRedrawNeededAsync(grown.holder, Runnable { grownDone++ })
+    // Session A's delayed post lands after the rejection: neither waiter is acknowledged.
+    grown.redrawCompletions.presented(grownOldTicket)
+    check(grownDone == 0 && grown.redrawCompletions.hasPending())
+    grown.resources.displayMetrics.density = 4f // A later resource change no surface event delivered.
+    grown.accepted = true
+    grown.attachSelectsGpu = true
+    val grownCbBefore = Choreographer.callbacks
+    grown.attachNativeSession(60L, takeOwnership = true)
+    check(grown.attaches.size == 2 && grown.attaches[1] == listOf<Number>(60L, 400, 800, 2.5f) &&
+        grown.resizes.size == 1 && grown.nativeIsGpuMode(60L) == 1 &&
+        grown.fbWidth == 400 && grown.fbHeight == 800 && grown.surfaceDpr == 2.5f &&
+        grown.surfacePxWidth == 1000 && grown.surfacePxHeight == 2000 &&
+        grown.destroyedHandles == listOf(grownFirst) && grown.surfaceAttached &&
+        grown.running && grown.presentationError == null && grown.redrawPending &&
+        Choreographer.callbacks == grownCbBefore + 1 && grownDone == 0)
+    // Still delayed past the replacement: the old frame cannot acknowledge the new geometry.
+    grown.redrawCompletions.presented(grownOldTicket)
+    check(grownDone == 0 && grown.redrawCompletions.hasPending())
+    grown.redrawCompletions.presented(grown.redrawCompletions.snapshot())
+    check(grownDone == 2 && !grown.redrawCompletions.hasPending())
+    // A later repair of the replacement does not resize again: its viewport is current.
+    grown.failPresentation("replacement failed")
+    grown.requestRedraw()
+    check(grown.resizes.size == 1 && grown.presentationError == null && grown.running)
+
+    // The same rejected growth repaired by requestRedraw without a new surfaceChanged retries the
+    // observed viewport instead of presenting stale smaller frames, and only native success accepts it.
+    val grownRepair = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = true
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+        width = 400
+        height = 800
+    }
+    grownRepair.resources.displayMetrics.density = 2f
+    grownRepair.surfaceCreated(grownRepair.holder)
+    val grownRepairHandle = grownRepair.nativeHandle
+    grownRepair.resources.displayMetrics.density = 2.5f
+    grownRepair.accepted = false
+    grownRepair.surfaceChanged(grownRepair.holder, 0, 2000, 1000)
+    var grownRepairDone = 0
+    grownRepair.surfaceRedrawNeededAsync(grownRepair.holder, Runnable { grownRepairDone++ })
+    grownRepair.resources.displayMetrics.density = 4f
+    grownRepair.requestRedraw() // Still out of budget.
+    check(grownRepair.resizes.size == 2 &&
+        grownRepair.resizes[1] == listOf<Number>(grownRepairHandle, 800, 400, 2.5f, 1) &&
+        grownRepair.presentationError != null && !grownRepair.running &&
+        grownRepair.fbWidth == 200 && grownRepair.fbHeight == 400 && grownRepair.surfaceDpr == 2f &&
+        grownRepair.surfacePxWidth == 400 && grownRepair.surfacePxHeight == 800 &&
+        grownRepair.attaches.size == 1 && grownRepairDone == 0)
+    grownRepair.accepted = true
+    val grownRepairCbBefore = Choreographer.callbacks
+    grownRepair.requestRedraw()
+    check(grownRepair.resizes.size == 3 &&
+        grownRepair.resizes[2] == listOf<Number>(grownRepairHandle, 800, 400, 2.5f, 1) &&
+        grownRepair.presentationError == null && grownRepair.running && grownRepair.redrawPending &&
+        grownRepair.fbWidth == 800 && grownRepair.fbHeight == 400 && grownRepair.surfaceDpr == 2.5f &&
+        grownRepair.surfacePxWidth == 2000 && grownRepair.surfacePxHeight == 1000 &&
+        grownRepair.attaches.size == 1 && Choreographer.callbacks == grownRepairCbBefore + 1 &&
+        grownRepairDone == 0)
+    grownRepair.redrawCompletions.presented(grownRepair.redrawCompletions.snapshot())
+    check(grownRepairDone == 1)
 
     // Finding 3: Explicit caller requestRedraw recovers after native-only repair without resizing,
     // while internal invalidation and foregrounding do not reset fatal state.
