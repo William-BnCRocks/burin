@@ -259,6 +259,12 @@ public final class AndroidCommandsSmoke extends Activity {
         }, 150);
     }
 
+    private void escapeAttachedPalette() {
+        View popup = panel("popup");
+        if (popup == null || !popup.isAttachedToWindow()) throw new AssertionError("detached palette");
+        key(popup, KeyEvent.KEYCODE_ESCAPE, 0);
+    }
+
     private void navigate() {
         if (panel("notice") != null) throw new AssertionError("timeout");
         key(root, KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON);
@@ -269,34 +275,42 @@ public final class AndroidCommandsSmoke extends Activity {
             opener(5).performClick();
             if (panel("popup") == null || modelGet(9) != 5)
                 throw new AssertionError("second palette button");
-            key(panel("popup"), KeyEvent.KEYCODE_ESCAPE, 0);
-            if (panel("popup") != null) throw new AssertionError("second palette Escape");
-            key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
-            if (panel("notice") == null) throw new AssertionError("archive notice");
-            if (modelGet(11) != 1) throw new AssertionError("archive notice did not restart IDs");
-            announcement(true);
-            find(root, "Inbox").performClick();
-            if (panel("notice") != null || !"/".equals(field(root, "pagePath")))
-                throw new AssertionError("ordinary navigation kept stale notice");
-            // Navigation resets the model even if no notice was currently visible.
-            find(root, "Archive").performClick();
-            find(root, "Inbox").performClick();
-            find(root, "Commands").setFocusableInTouchMode(true);
-            find(root, "Commands").requestFocus();
-            key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
-            if (modelGet(11) != 1) throw new AssertionError("inbox notice did not reuse ID 1");
-            announcement(true);
-            // A touch open has no native focus. Closing must not move focus
-            // into the mounted tree when the opener is no longer visible.
-            View held = root.findFocus();
-            if (held != null) held.clearFocus();
-            if (root.findFocus() != null) throw new AssertionError("touch mode focus");
-            TextView touched = opener(4);
-            touched.performClick();
-            if (panel("popup") == null || modelGet(9) != 4)
-                throw new AssertionError("touch palette button");
+            // PopupWindow attaches its content on the next traversal. Send
+            // Escape to that same live view, as a hardware keyboard would.
+            panel("popup").post(this::closeArchivePalette);
+        });
+    }
+
+    private void closeArchivePalette() {
+        escapeAttachedPalette();
+        if (panel("popup") != null) throw new AssertionError("second palette Escape");
+        key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+        if (panel("notice") == null) throw new AssertionError("archive notice");
+        if (modelGet(11) != 1) throw new AssertionError("archive notice did not restart IDs");
+        announcement(true);
+        find(root, "Inbox").performClick();
+        if (panel("notice") != null || !"/".equals(field(root, "pagePath")))
+            throw new AssertionError("ordinary navigation kept stale notice");
+        // Navigation resets the model even if no notice was currently visible.
+        find(root, "Archive").performClick();
+        find(root, "Inbox").performClick();
+        find(root, "Commands").setFocusableInTouchMode(true);
+        find(root, "Commands").requestFocus();
+        key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+        if (modelGet(11) != 1) throw new AssertionError("inbox notice did not reuse ID 1");
+        announcement(true);
+        // A touch open has no native focus. Closing must not move focus
+        // into the mounted tree when the opener is no longer visible.
+        View held = root.findFocus();
+        if (held != null) held.clearFocus();
+        if (root.findFocus() != null) throw new AssertionError("touch mode focus");
+        TextView touched = opener(4);
+        touched.performClick();
+        if (panel("popup") == null || modelGet(9) != 4)
+            throw new AssertionError("touch palette button");
+        panel("popup").post(() -> {
             touched.setVisibility(View.INVISIBLE);
-            key(panel("popup"), KeyEvent.KEYCODE_ESCAPE, 0);
+            escapeAttachedPalette();
             if (panel("popup") != null || root.findFocus() != null)
                 throw new AssertionError("touch close focused a hidden opener or descendant");
             touched.setVisibility(View.VISIBLE);
