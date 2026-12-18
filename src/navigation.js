@@ -115,10 +115,8 @@
             return node.id;
         }
         const control = id => id && document.querySelector(`[data-burin-id="${id}"]`);
-        const header = scope.querySelector(":scope > header");
-        const launcher = element("button", "launcher", header || scope);
-        if (!header) scope.prepend(launcher);
-        launcher.setAttribute("aria-haspopup", "dialog");
+        // Controls belong to the app. Only enhance buttons in the mounted tree.
+        let launchers = [];
         const dialog = element("dialog", "overlay", document.body);
         const title = element("h2", "title", dialog);
         identify(title, "title");
@@ -187,7 +185,8 @@
 
         function position() {
             if (mode !== 2) return;
-            const anchor = (control(get(7, 0)) || launcher).getBoundingClientRect();
+            const target = control(get(7, 0)) || control(get(9, 0));
+            const anchor = (reachable(target) ? target : main).getBoundingClientRect();
             const { width, height } = dialog.getBoundingClientRect();
             const below = anchor.bottom + 8;
             const top = below + height <= innerHeight - 8 ? below : anchor.top - height - 8;
@@ -201,19 +200,22 @@
             const listId = identify(list, "results");
             for (const node of [dialog, input, list]) node.setAttribute("aria-labelledby", titleId);
             input.setAttribute("aria-controls", listId);
-            const label = text(0);
-            if (launcher.textContent !== label) launcher.textContent = label;
             const previous = mode;
             mode = get(1, 0);
-            launcher.setAttribute("aria-expanded", String(!!mode));
+            for (const button of launchers) button.setAttribute("aria-expanded", String(!!mode));
             if (!mode) {
                 list.replaceChildren();
                 for (const node of [input, list]) node.removeAttribute("aria-activedescendant");
                 if (previous) {
                     composing = false;
                     dialog.close();
-                    const target = opener?.isConnected ? opener : control(get(9, 0));
-                    (target?.isConnected && target !== document.body ? target : launcher).focus();
+                    const target = opener !== document.body && reachable(opener) ? opener : control(get(9, 0));
+                    opener = null;
+                    if (reachable(target)) target.focus();
+                    else {
+                        main.tabIndex = -1;
+                        main.focus({ preventScroll: true });
+                    }
                 }
                 // Live regions outside the modal are available again after close.
                 refreshToast();
@@ -316,7 +318,6 @@
             }
             return true;
         }
-        launcher.onclick = () => dispatch(1);
         close.onclick = () => dispatch(4);
         dialog.oncancel = event => {
             event.preventDefault();
@@ -374,6 +375,13 @@
             const ptr = app.route_ptr();
             bytes(ptr, path.length).set(path);
             page(ptr, path.length);
+            launchers = scope.querySelectorAll('button[data-burin-commands="launcher"][data-burin-id]');
+            for (const button of launchers) {
+                button.hidden = false;
+                button.onclick = () => {
+                    if (scope.contains(button) && reachable(button)) dispatch(1, Number(button.dataset.burinId));
+                };
+            }
             refresh();
         };
     }

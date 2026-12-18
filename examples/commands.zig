@@ -3,8 +3,8 @@ pub const app: ui.App = .{
     .name = "Mailbox",
     .navigation = &.{ .{ .id = 1, .label = "Inbox", .path = "/" }, .{ .id = 2, .label = "Archive", .path = "/archive.html" } },
     .pages = &.{
-        .{ .path = "/", .title = "Inbox", .children = &.{ .{ .heading = "Inbox" }, .{ .form = .{ .action = "/", .children = &.{.{ .input = .{ .id = 3, .name = "note", .label = "Note" } }} } } } },
-        .{ .path = "/archive.html", .title = "Archive", .children = &.{.{ .heading = "Archive" }} },
+        .{ .path = "/", .title = "Inbox", .children = &.{ .{ .palette_button = .{ .id = 4, .label = "Commands" } }, .{ .heading = "Inbox" }, .{ .form = .{ .action = "/", .children = &.{.{ .input = .{ .id = 3, .name = "note", .label = "Note" } }} } } } },
+        .{ .path = "/archive.html", .title = "Archive", .children = &.{ .{ .heading = "Archive" }, .{ .palette_button = .{ .id = 5, .label = "Commands" } } } },
     },
     .commands = &.{
         .{ .id = 10, .title = "Open archive", .shortcut = "Ctrl+J", .binding = .{ .key = 'j' }, .action = .{ .activate = 2 } },
