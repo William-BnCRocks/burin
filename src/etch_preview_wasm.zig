@@ -2,7 +2,18 @@
 const std = @import("std");
 const html = @import("etch_html.zig");
 const Text = []const u8;
-var app: html.Session = .{ .allocator = std.heap.wasm_allocator };
+// Keep the empty compositor and its buffers out of the Wasm data segment.
+// Reconnecting must preserve the retained document and its edits.
+var state: html.Session = undefined;
+var initialized = false;
+fn session() *html.Session {
+    if (!initialized) {
+        state = .{ .allocator = std.heap.wasm_allocator };
+        initialized = true;
+    }
+    return &state;
+}
+
 var scratch: [4 * 1024 * 1024]u8 = undefined;
 extern "host" fn mount(id: u32, revision: u64, ptr: [*]const u8, len: usize) void;
 extern "host" fn field(id: u32, key: [*]const u8, klen: usize, ptr: [*]const u8, len: usize, checked: bool) void;
@@ -30,21 +41,22 @@ export fn capacity() usize {
     return scratch.len;
 }
 export fn connect() bool {
-    app.connect() catch return false;
+    session().connect() catch return false;
     return true;
 }
 export fn attach(id: u32, x: u32, w: u32, h: u32) bool {
-    app.attach(id, x, w, h) catch return false;
+    session().attach(id, x, w, h) catch return false;
     return true;
 }
 export fn flush() bool {
+    const app = session();
     app.flush(sink) catch return false;
     if (app.revision != 0) summary(app.revision, app.slide, app.count, app.path.ptr, app.path.len);
     return true;
 }
 export fn visit(intent: u32, plen: usize, size: usize, post: bool) bool {
     if (plen > scratch.len or size > scratch.len - plen or intent > 2) return false;
-    const url = app.begin(switch (intent) {
+    const url = session().begin(switch (intent) {
         0 => .visit,
         1 => .back,
         else => .refresh,
@@ -53,28 +65,30 @@ export fn visit(intent: u32, plen: usize, size: usize, post: bool) bool {
     return true;
 }
 export fn cancel() void {
-    app.loading = false;
+    session().loading = false;
 }
 export fn commit(plen: usize, len: usize, count: u32, first: u32, interval: u32, now: f64) bool {
     if (plen > scratch.len or len > scratch.len - plen) return false;
-    app.commit(scratch[0..plen], scratch[plen..][0..len], count, first, interval, now) catch return false;
+    session().commit(scratch[0..plen], scratch[plen..][0..len], count, first, interval, now) catch return false;
     return flush();
 }
 export fn input(id: u32, rev: u64, klen: usize, len: usize, checked: bool) bool {
     if (klen > scratch.len or len > scratch.len - klen) return false;
+    const app = session();
     app.edit(id, rev, scratch[0..klen], scratch[klen..][0..len], checked) catch return false;
     app.flush(sink) catch return false;
     return true;
 }
 export fn select(id: u32, rev: u64, index: u32, now: f64) bool {
-    app.select(id, rev, index, now) catch return false;
+    session().select(id, rev, index, now) catch return false;
     return flush();
 }
 export fn motion(reduced: bool, now: f64) void {
+    const app = session();
     app.reduced = reduced;
     app.due = now + @as(f64, @floatFromInt(app.interval));
 }
 export fn tick(now: f64) bool {
-    if (app.tick(now) catch return false) return flush();
+    if (session().tick(now) catch return false) return flush();
     return true;
 }
