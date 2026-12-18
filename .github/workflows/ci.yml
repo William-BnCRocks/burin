@@ -161,7 +161,7 @@ jobs:
           CHROME="$(command -v google-chrome)" python tests/component_layout.py
           zig build navigation verify-wasm -Dcomponent-app=examples/visibility.zig -Dout-dir=visibility -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_visibility.py
-          zig build navigation verify-wasm -Dcomponent-app=examples/slides.zig -Dout-dir=slides -Dsluice=false -j2
+          zig build navigation verify-wasm -Dcomponent-app=examples/slides.zig -Dout-dir=slides -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_slides.py
           zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/etch_preview.py

@@ -106,7 +106,10 @@ static void key(WPARAM code, BOOL ctrl) {
 }
 
 int main(void) {
-    assert(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
+    // The launcher may have already established process-wide DPI awareness.
+    DPI_AWARENESS_CONTEXT prior = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    assert(prior && AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(),
+                                                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
     HWND parent = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_VISIBLE, 0, 0,
         1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
     assert(parent);
@@ -204,6 +207,7 @@ int main(void) {
     assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == launcher);
     expect_text(editor, L"draft");
     DestroyWindow(parent);
+    assert(SetThreadDpiAwarenessContext(prior));
     printf("Win32 visibility passed (%u projections, %u DPI)\n", projections, dpi);
     return 0;
 }

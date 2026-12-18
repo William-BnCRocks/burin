@@ -165,7 +165,8 @@ public final class ComponentsVisibility extends Activity {
         returning.performClick();
         draft.requestFocus();
         draft.setSelection(1, 3);
-        size(root, px(599, density));
+        // At 0.75x the first whole pixel at 599dp also reaches 600dp.
+        size(root, px(600, density) - 1);
         expectNarrow(draft);
         expectSelection(draft, 1, 3);
         save(SAVED);
@@ -191,9 +192,11 @@ public final class ComponentsVisibility extends Activity {
         for (int step = 0; step < 24; step++) {
             seed = seed * 1664525 + 1013904223;
             int width = 500 + (seed >>> 1) % 500;
-            int next = width < 600 ? 0 : width < 900 ? 1 : 2;
+            int pixels = px(width, density);
+            float logical = pixels / density;
+            int next = logical < 600 ? 0 : logical < 900 ? 1 : 2;
             before = rebuilds;
-            size(root, px(width, density));
+            size(root, pixels);
             check(rebuilds == before + (next == band ? 0 : 1), "projection at " + width);
             check(editor("Draft") == draft && tracks(draft).getChildCount() == next + 1,
                     "retained tracks at " + width);

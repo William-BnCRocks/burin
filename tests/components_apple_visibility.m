@@ -2,6 +2,7 @@
 #import <TargetConditionals.h>
 #if TARGET_OS_IOS
 #import <UIKit/UIKit.h>
+#import "ios_test_tap.h"
 typedef UIView View;
 typedef UIScrollView Scroll;
 typedef UITextView Editor;
@@ -101,7 +102,7 @@ static BOOL Submit(View *host) {
     body = nil;
     id save = Button(host, @"Save");
 #if TARGET_OS_IOS
-    [save sendActionsForControlEvents:UIControlEventTouchUpInside];
+    Tap(save);
 #else
     [save performClick:nil];
 #endif
