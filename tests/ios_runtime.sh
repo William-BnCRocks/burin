@@ -38,6 +38,10 @@ font="${BURIN_IOS_FONT:-$root/tests/fixtures/DejaVuSansMono.ttf}"
 bundle_id="dev.burin.runtime.harness.r$(echo "$run_id" | tr -cd '0-9')"
 min_ios=18.0
 udid=""
+# simctl create can commit a device without printing its ID (failure, timeout
+# or interrupt). This run-unique name is the only key cleanup may look it up by.
+created_name="burin-ios-$run_id"
+create_pending=0
 results=""
 first_failure=0
 
@@ -94,9 +98,55 @@ sim_failed() {
     exit "$status"
 }
 
+# Accepts only the canonical 8-4-4-4-12 hexadecimal device ID.
+is_udid() {
+    case $1 in
+        *[!0-9A-Fa-f-]*) return 1 ;;
+        ????????-????-????-????-????????????) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints the ID of the single device named $created_name in the private set.
+# Returns 3 if there is none, and 1 if the list is unavailable, unparsable,
+# ambiguous or holds a malformed ID, so the outcome is unknown.
+find_created() {
+    local listed="$out/created-devices.json" found
+    sim 60 list -j devices >"$listed" 2>>"$out/simulator.log" || return 1
+    found=$(NAME="$created_name" python3 -I -c '
+import json, os, sys
+found = [d["udid"] for ds in json.load(sys.stdin)["devices"].values()
+         for d in ds if d["name"] == os.environ["NAME"]]
+if not found:
+    sys.exit(3)
+if len(found) != 1 or not isinstance(found[0], str):
+    sys.exit(1)
+print(found[0])
+' <"$listed" 2>>"$out/simulator.log")
+    case $? in
+        0) ;;
+        3) return 3 ;;
+        *) return 1 ;;
+    esac
+    is_udid "$found" || return 1
+    echo "$found"
+}
+
 cleanup() {
-    local status=$? delete_status
+    local status=$? delete_status found
     if [ "$first_failure" -ne 0 ]; then status=$first_failure; fi
+    if [ -z "$udid" ] && [ "$create_pending" -ne 0 ]; then
+        found=$(find_created)
+        case $? in
+            0)
+                udid=$found
+                say "found private simulator $udid named $created_name" ;;
+            3) say "no private simulator named $created_name in $devset" ;;
+            *)
+                say "FAIL UNKNOWN whether private simulator $created_name remains in $devset, see $out/simulator.log"
+                if [ "$status" -eq 0 ]; then status=1; fi ;;
+        esac
+    fi
     if [ -n "$udid" ]; then
         sim 30 terminate "$udid" "$bundle_id" >/dev/null 2>&1
         sim 120 shutdown "$udid" >/dev/null 2>&1
@@ -260,10 +310,12 @@ set -- $pick
 runtime_id=$1 devtype_id=$2 runtime_version=$3
 say "runtime $runtime_id ($runtime_version), device type $devtype_id"
 
-created=$(sim 120 create "burin-ios-$run_id" "$devtype_id" "$runtime_id" 2>>"$out/simulator.log") ||
+create_pending=1
+created=$(sim 120 create "$created_name" "$devtype_id" "$runtime_id" 2>>"$out/simulator.log") ||
     sim_failed create
-[ -n "$created" ] || die "simctl create returned no device ID"
+is_udid "$created" || die "simctl create returned no valid device ID"
 udid=$created
+create_pending=0
 say "private simulator $udid in $devset"
 sim 300 bootstatus "$udid" -b >>"$out/simulator.log" 2>&1 ||
     sim_failed bootstatus

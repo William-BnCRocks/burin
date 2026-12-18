@@ -60,6 +60,12 @@ cat >>"$tmp/devices" <<'PROBE'
 fail_at=$1
 failure=$2
 delete_result=$3
+create_mode=$4
+mine=0A1B2C3D-0000-4000-8000-00000000C0DE
+# Unrelated devices share the set; generic, prefixed and suffixed names must never match.
+devices="$work/fake-devices"
+printf '%s\n' '0A1B2C3D-0000-4000-8000-000000000001 burin-ios' \
+    '0A1B2C3D-0000-4000-8000-000000000002 burin-ios-other' >"$devices"
 bin=$work/bin app=$work/app fixture=$work/fixture
 data="$work/container with spaces"
 mkdir -p "$data/Documents"
@@ -75,11 +81,37 @@ xcrun() {
     shift 3
     local op=$1
     case $op in
-        list) echo '{"runtimes":[{"isAvailable":true,"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-18-0","version":"18.0","supportedDeviceTypes":[{"productFamily":"iPhone","identifier":"phone"}]}]}' ;;
-        create) echo private-123 ;;
+        list)
+            if [[ $3 == devices ]]; then
+                op=list-devices
+                [[ $create_mode != listfail ]] || { echo list-devices >>"$out/calls"; return 5; }
+                printf '{"devices":{"rt":['
+                local id name sep=''
+                while read -r id name; do
+                    printf '%s{"name":"%s","udid":"%s"}' "$sep" "$name" "$id"
+                    sep=,
+                done <"$devices"
+                echo ']}}'
+            else
+                echo '{"runtimes":[{"isAvailable":true,"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-18-0","version":"18.0","supportedDeviceTypes":[{"productFamily":"iPhone","identifier":"phone"}]}]}'
+            fi ;;
+        create)
+            [[ $2 == burin-ios-?* && $2 == "$created_name" ]] || exit 95
+            echo "x$2 0A1B2C3D-0000-4000-8000-000000000003" >>"$devices"
+            echo "0A1B2C3D-0000-4000-8000-000000000004 $2x" >>"$devices"
+            case $create_mode in
+                nocommit) ;;
+                badid) echo '$(touch${IFS}pwned)' "$2" >>"$devices" ;;
+                dup) printf '%s\n' "0A1B2C3D-0000-4000-8000-00000000C0DF $2" "$mine $2" >>"$devices" ;;
+                *) echo "$mine $2" >>"$devices" ;;
+            esac
+            case $create_mode in
+                ok) echo "$mine" ;;
+                garbage) echo 'Invalid device type: phone' ;;
+            esac ;;
         *)
             if [[ $2 == --terminate-running-process ]]; then shift; op=initial; fi
-            [[ $2 == private-123 ]] || exit 98
+            [[ $2 == "$mine" ]] || { echo "touched $2" >>"$out/calls"; exit 98; }
             case $op in
                 spawn)
                     echo 'UIKit palette, navigation and submission passed'
@@ -109,14 +141,20 @@ device_check() {
     local parent="$tmp/$1-$2-$3" status=0 run
     mkdir "$parent"
     BURIN_IOS_OUT="$parent" BURIN_IOS_RUNTIME='' BURIN_IOS_DEVICE_TYPE='' \
-        bash "$tmp/devices" "$1" "$2" "$3" >"$parent/output" || status=$?
+        bash "$tmp/devices" "$1" "$2" "$3" ok >"$parent/output" || status=$?
     [[ $status == "$4" ]] || { echo "FAIL $1 $2 expected $4 got $status"; cat "$parent/output"; exit 1; }
     for run in "$parent"/burin-ios.*; do
-        if [[ $1 == create || $1 == list ]]; then
+        if grep -q touched "$run/calls"; then exit 1; fi
+        if [[ $1 == list ]]; then
             [[ $(tail -1 "$run/calls") == "$1" ]]
         else
             [[ $(tail -3 "$run/calls") == $'terminate\nshutdown\ndelete' ]]
-            grep -Fq 'private simulator private-123' "$run/summary.txt"
+            grep -Fq 'private simulator 0A1B2C3D-0000-4000-8000-00000000C0DE' "$run/summary.txt"
+        fi
+        # create committed the device but failed: cleanup finds it by exact name.
+        if [[ $1 == create ]]; then
+            [[ $(cat "$run/calls") == $'list\ncreate\nlist-devices\nterminate\nshutdown\ndelete' ]]
+            grep -Fq 'found private simulator' "$run/summary.txt"
         fi
         if [[ $status == 0 ]]; then
             grep -Fq 'ALL PASSED' "$run/summary.txt"
@@ -140,3 +178,31 @@ device_check settings timeout 0 0
 device_check spawn 41 9 41
 device_check foreground 37 9 37
 device_check readback timeout 9 124
+device_check create 37 9 37
+device_check create timeout 9 124
+
+# create commits the device and exits 0 without a usable ID, or the lookup is
+# unsafe. Only the exactly named device may be deleted; otherwise fail closed.
+create_check() {
+    local parent="$tmp/create-$1-$2" status=0 run
+    mkdir "$parent"
+    BURIN_IOS_OUT="$parent" BURIN_IOS_RUNTIME='' BURIN_IOS_DEVICE_TYPE='' \
+        bash "$tmp/devices" none 0 "$2" "$1" >"$parent/output" || status=$?
+    [[ $status == "$3" ]] || { echo "FAIL create $1 expected $3 got $status"; cat "$parent/output"; exit 1; }
+    for run in "$parent"/burin-ios.*; do
+        [[ $(cat "$run/calls") == "$4" ]] || { echo "FAIL create $1 calls"; cat "$run/calls"; exit 1; }
+        grep -Fq "$5" "$run/summary.txt"
+        grep -Fq 'no valid device ID' "$run/summary.txt"
+        if grep -Fq 'ALL PASSED' "$run/summary.txt"; then exit 1; fi
+        [[ ! -e pwned && ! -e $run/pwned && ! -e $run/work/pwned ]]
+    done
+    echo "PASS create=$1 delete=$2 exit=$status"
+}
+deleted=$'list\ncreate\nlist-devices\nterminate\nshutdown\ndelete'
+create_check nouuid 0 2 "$deleted" 'deleted private simulator 0A1B2C3D-0000-4000-8000-00000000C0DE'
+create_check garbage 0 2 "$deleted" 'deleted private simulator 0A1B2C3D-0000-4000-8000-00000000C0DE'
+create_check nouuid 9 2 "$deleted" 'FAIL delete private simulator 0A1B2C3D-0000-4000-8000-00000000C0DE (exit 9)'
+create_check nocommit 0 2 $'list\ncreate\nlist-devices' 'no private simulator named burin-ios-'
+create_check dup 0 2 $'list\ncreate\nlist-devices' 'FAIL UNKNOWN whether private simulator burin-ios-'
+create_check badid 0 2 $'list\ncreate\nlist-devices' 'FAIL UNKNOWN whether private simulator burin-ios-'
+create_check listfail 0 2 $'list\ncreate\nlist-devices' 'FAIL UNKNOWN whether private simulator burin-ios-'
