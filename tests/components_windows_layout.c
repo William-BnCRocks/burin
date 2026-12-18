@@ -13,7 +13,8 @@
 typedef void (*Effect)(void *, int, const char *, const char *);
 HWND burin_components_create(HWND, Effect, void *);
 #endif
-static int changed, horizontal, vertical, wide_row;
+static int changed, horizontal, vertical, wide_row, builds;
+static unsigned commands_enabled, palettes;
 static BurinElement tree[32];
 static BurinLayout specs[32];
 static unsigned count;
@@ -33,8 +34,11 @@ static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned h
 
 const BurinElement *burin_ui_elements(uint32_t *n) {
     count = 0;
+    builds++;
     add(BURIN_APP, 0, "", 0);
     add(BURIN_PAGE, 0, "", 0);
+    // Command triggers are ordinary app controls with app-chosen IDs.
+    if (commands_enabled && palettes) add(BURIN_SUBMIT, 7, "Commands", 32);
     if (wide_row) {
         *add(BURIN_ROW, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=13, .height=80};
         *add(BURIN_LINK, 5, "First", 120) = (BurinLayout){.tracked=1, .fixed=300};
@@ -59,6 +63,7 @@ const BurinElement *burin_ui_elements(uint32_t *n) {
     add(BURIN_SUBMIT, 2, changed ? "Updated" : "Change", 60);
     add(BURIN_TEXT, 0, "Overflow", 450);
     add(BURIN_LINK, 3, "Last", 48);
+    if (commands_enabled && palettes > 1) add(BURIN_SUBMIT, 8, "Commands", 32);
     add(BURIN_END, 0, "", 0);
     *add(BURIN_COLUMN, 0, "", 0) = (BurinLayout){.arranged=1, .tracked=1, .weight=2, .min_size=150};
     add(BURIN_TITLE, 0, "Natural", 40)->tracked = 1;
@@ -99,7 +104,17 @@ int burin_ui_distribute(const BurinLayout *t, float *s, uint32_t n, float room) 
 }
 int burin_ui_password(uint32_t id) { (void)id; return 0; }
 int burin_ui_edit(uint32_t id, const char *s, uint32_t n) { (void)id; (void)s; (void)n; return 1; }
-int burin_ui_activate(uint32_t id) { assert(id == 2); changed++; return 1; }
+int burin_ui_command_event(uint32_t, uint32_t, const char *, uint32_t);
+int burin_ui_activate(uint32_t id) {
+    if (id == 7 || id == 8) {
+        // Zig opens commands itself and tells the host to refresh only.
+        assert(commands_enabled && burin_ui_command_event(1, id, "", 0) == 1);
+        return 4;
+    }
+    assert(id == 2);
+    changed++;
+    return 1;
+}
 const char *burin_ui_path(void) { return ""; }
 const char *burin_ui_body(void) { return ""; }
 static void effect(void *p, int k, const char *s, const char *b) {
@@ -162,7 +177,7 @@ static void *test_calloc(size_t n, size_t size) {
 // The same host must leave ordinary apps untouched, then mount commands for
 // a second app without application-defined windows or a special message loop.
 static unsigned native_focus = 1; // Zig last edited the field before native Tab to Change.
-static unsigned commands_enabled, mode, selected, notice, opener, action, ticks;
+static unsigned mode, selected, notice, opener, action, ticks;
 static char query[257];
 static const char *description = "Apply changes?";
 static unsigned sequence, remaining, previous_notice, previous_ms, duration = 100, dismissals;
@@ -256,8 +271,15 @@ static BOOL shown(HWND h) {
     return h && (GetWindowLongPtrW(h, GWL_STYLE) & WS_VISIBLE);
 }
 
+static unsigned buttons(HWND view, LPCWSTR text) {
+    unsigned n = 0;
+    for (HWND h = FindWindowExW(view, NULL, L"BUTTON", text); h; h = FindWindowExW(view, h, L"BUTTON", text)) ++n;
+    return n;
+}
+
 static void test_commands(HWND parent) {
     commands_enabled = 1;
+    palettes = 2;
     wide_row = changed = 0;
     HWND view = burin_components_create(parent, effect, NULL);
     assert(view);
@@ -266,7 +288,10 @@ static void test_commands(HWND parent) {
     while (editor && !shown(editor)) editor = FindWindowExW(view, editor, L"EDIT", NULL);
     HWND change_button = FindWindowExW(view, NULL, L"BUTTON", L"Change");
     HWND launcher = FindWindowExW(view, NULL, L"BUTTON", L"Commands");
-    assert(editor && change_button && launcher && shown(launcher));
+    HWND other = FindWindowExW(view, launcher, L"BUTTON", L"Commands");
+    assert(editor && change_button && launcher && shown(launcher) && other);
+    // No host launcher or reserved bar. The app's first control starts at the top.
+    assert(buttons(view, L"Commands") == 2 && bounds(view, launcher).top == 0);
     SetFocus(editor);
     BYTE keys[256], ctrl[256] = {0};
     GetKeyboardState(keys);
@@ -347,7 +372,14 @@ static void test_commands(HWND parent) {
     assert(SendMessageW(list, LB_GETCURSEL, 0, 0) == 0);
     SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
     assert(!mode && GetFocus() == change_button && !shown(input));
+    int built = builds;
+    SetFocus(other);
+    SendMessageW(other, BM_CLICK, 0, 0);
+    assert(mode == 1 && opener == 8 && builds == built && GetFocus() == input && shown(list));
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == other && !changed);
     SendMessageW(launcher, BM_CLICK, 0, 0);
+    assert(mode == 1 && opener == 7 && builds == built && GetFocus() == input);
     // Dismissal must not arm or activate the button behind the overlay.
     SendMessageW(change_button, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
     SendMessageW(change_button, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
@@ -419,7 +451,7 @@ static void test_commands(HWND parent) {
     SendMessageW(launcher, BM_CLICK, 0, 0);
     SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
     RECT long_body = bounds(view, body);
-    assert(long_body.bottom-long_body.top == (DP(400)-DP(32))/3);
+    assert(long_body.bottom-long_body.top == DP(400)/3);
     assert(short_body.bottom-short_body.top < long_body.bottom-long_body.top);
     BYTE shift[256] = {0};
     shift[VK_SHIFT] = 0x80;
@@ -433,7 +465,8 @@ static void test_commands(HWND parent) {
     assert(GetFocus() == list);
     LPARAM enter = MAKELPARAM(1, 0x1c), repeat = enter | (1L << 30);
     SendMessageW(list, WM_KEYDOWN, VK_RETURN, enter);
-    assert(!mode && changed == 1 && GetFocus() == editor && notice);
+    assert(!mode && changed == 1 && GetFocus() == launcher && notice);
+    SetFocus(editor);
     int length = GetWindowTextLengthW(editor);
     SendMessageW(editor, WM_KEYDOWN, VK_RETURN, repeat);
     SendMessageW(editor, WM_CHAR, VK_RETURN, repeat);
@@ -517,6 +550,36 @@ static void test_commands(HWND parent) {
     assert(reported == 2 && failed_sizes == 2 && !shown(toast) && !shown(dismiss));
     fail_sizes = 0;
 #endif
+    DestroyWindow(view);
+
+    // Commands stay keyboard-reachable with no trigger placed anywhere.
+    palettes = 0;
+    mode = notice = remaining = 0;
+    view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    assert(!buttons(view, L"Commands"));
+    change_button = FindWindowExW(view, NULL, L"BUTTON", L"Updated");
+    assert(change_button);
+    SetKeyboardState(ctrl);
+    SetFocus(change_button);
+    SendMessageW(change_button, WM_KEYDOWN, 'K', 0);
+    SetKeyboardState(keys);
+    input = GetFocus();
+    list = FindWindowExW(view, NULL, L"LISTBOX", NULL);
+    assert(mode == 1 && opener == 2 && shown(list) && input != change_button);
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == change_button);
+    // Without any opener the view anchors the popup and takes focus back.
+    SetFocus(view);
+    SetKeyboardState(ctrl);
+    SendMessageW(view, WM_KEYDOWN, 'K', 0);
+    SetKeyboardState(keys);
+    RECT client, popup = bounds(view, list);
+    GetClientRect(view, &client);
+    assert(mode == 1 && !opener && shown(list) && popup.top >= 0 && popup.bottom <= client.bottom);
+    SendMessageW(GetFocus(), WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == view);
     DestroyWindow(view);
     puts("Win32 commands, search, IME, keyboard, popover, click, focus and toast passed");
 }
