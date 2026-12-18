@@ -20,6 +20,28 @@ const icon_figure = ui.Node{ .figure = .{
     .caption = "Selected icon",
 } };
 
+const route_photo = ui.Node{ .image = .{
+    .src = "assets/photo.webp",
+    .alt = "Route photo",
+    .width = 48,
+    .height = 48,
+} };
+
+const route_sprite = ui.Node{ .image = .{
+    .src = "assets/sprite.webp",
+    .alt = "Route sprite",
+    .width = 32,
+    .height = 32,
+    .sprite = .{ .columns = 4, .rows = 3, .column = 3, .row = 2 },
+} };
+
+const panel_photo = ui.Node{ .image = .{
+    .src = "assets/panel.webp",
+    .alt = "Panel photo",
+    .width = 32,
+    .height = 32,
+} };
+
 pub const app: ui.App = .{
     .name = "Media",
     .max_width = 960,
@@ -33,7 +55,7 @@ pub const app: ui.App = .{
     },
     .navigation = &.{
         .{ .id = 1, .label = "Overview", .path = "/" },
-        .{ .id = 2, .label = "Detail", .path = "/detail.html" },
+        .{ .id = 2, .label = "Detail", .path = "/gallery/detail.html" },
     },
     .pages = &.{
         .{ .path = "/", .title = "Media", .children = &.{
@@ -42,11 +64,17 @@ pub const app: ui.App = .{
             sample_image,
             icon_figure,
         } },
-        .{ .path = "/detail.html", .title = "Detail", .children = &.{
+        .{ .path = "/gallery/detail.html", .title = "Detail", .children = &.{
             .{ .heading = "Detail" },
             .{ .text = "Client-rendered media route." },
             sample_image,
             icon_figure,
+            route_photo,
+            route_sprite,
         } },
+    },
+    .panel = &.{
+        .{ .title = "Persistent" },
+        panel_photo,
     },
 };

@@ -63,6 +63,14 @@ pub const ImageEntry = struct {
     y: u16 = 0,
     w: u16 = 0,
     h: u16 = 0,
+    /// Logical width/height for a sprite viewport. The packed texel
+    /// rectangle stays unchanged when the sheet uses a different ratio.
+    source_aspect: ?f32 = null,
+
+    pub fn aspect(self: ImageEntry) f32 {
+        if (self.source_aspect) |ratio| if (std.math.isFinite(ratio) and ratio > 0) return ratio;
+        return @as(f32, @floatFromInt(@max(1, self.w))) / @as(f32, @floatFromInt(@max(1, self.h)));
+    }
 };
 
 /// Computes the destination screen quad `[x, y, w, h]` and atlas UV box `[u_min, v_min, u_max, v_max]`
@@ -86,14 +94,14 @@ pub fn computeFittedImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: I
     }
 
     const dst_aspect = dw / dh;
-    const src_aspect = sw / sh;
+    const src_aspect = entry.aspect();
 
     switch (fit) {
         .stretch => unreachable,
         .cover => {
             if (dst_aspect > src_aspect) {
                 // Destination is wider than source: crop top/bottom of source UV.
-                const crop_h = sw / dst_aspect;
+                const crop_h = sh * (src_aspect / dst_aspect);
                 const y_inset = (sh - crop_h) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -101,7 +109,7 @@ pub fn computeFittedImageQuad(dst_rect: [4]f32, entry: *const ImageEntry, fit: I
                 };
             } else {
                 // Destination is taller than source: crop left/right of source UV.
-                const crop_w = sh * dst_aspect;
+                const crop_w = sw * (dst_aspect / src_aspect);
                 const x_inset = (sw - crop_w) * 0.5;
                 return .{
                     .rect = .{ dx, dy, dw, dh },
@@ -459,4 +467,38 @@ test "ImageAtlas rejects invalid dimensions, stride, and truncated buffers witho
     try std.testing.expectEqual(@as(u16, 2), entry.w);
     try std.testing.expectEqual(@as(u16, 2), entry.h);
     try std.testing.expectEqual(@as(u32, 1), atlas.entry_count);
+}
+
+test "computeFittedImageQuad honors source_aspect override with proportional UV cropping" {
+    const base: ImageEntry = .{ .occupied = true, .x = 22, .y = 4, .w = 20, .h = 10 };
+
+    // Default (null) uses pixel aspect 2:1.
+    const plain_contain = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &base, .contain);
+    try std.testing.expectEqual([4]f32{ 0, 8, 32, 16 }, plain_contain.rect);
+    try std.testing.expectEqual([4]f32{ 22, 4, 42, 14 }, plain_contain.uv);
+    const plain_cover = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &base, .cover);
+    try std.testing.expectEqual([4]f32{ 0, 0, 32, 32 }, plain_cover.rect);
+    try std.testing.expectEqual([4]f32{ 27, 4, 37, 14 }, plain_cover.uv);
+
+    // Square override (1:1) on 20x10 texels fills 32x32 contain and crops proportionally for cover.
+    var square = base;
+    square.source_aspect = 1.0;
+    const sq_contain = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &square, .contain);
+    try std.testing.expectEqual([4]f32{ 0, 0, 32, 32 }, sq_contain.rect);
+    try std.testing.expectEqual([4]f32{ 22, 4, 42, 14 }, sq_contain.uv);
+    const sq_wide_cover = computeFittedImageQuad(.{ 0, 0, 64, 32 }, &square, .cover);
+    try std.testing.expectEqual([4]f32{ 0, 0, 64, 32 }, sq_wide_cover.rect);
+    try std.testing.expectEqual([4]f32{ 22, 6.5, 42, 11.5 }, sq_wide_cover.uv);
+    const sq_tall_cover = computeFittedImageQuad(.{ 0, 0, 32, 64 }, &square, .cover);
+    try std.testing.expectEqual([4]f32{ 0, 0, 32, 64 }, sq_tall_cover.rect);
+    try std.testing.expectEqual([4]f32{ 27, 4, 37, 14 }, sq_tall_cover.uv);
+
+    // Invalid overrides fall back to pixel aspect safely.
+    for ([_]f32{ 0.0, -1.0, std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        var entry = base;
+        entry.source_aspect = bad;
+        const q = computeFittedImageQuad(.{ 0, 0, 32, 32 }, &entry, .contain);
+        try std.testing.expectEqual([4]f32{ 0, 8, 32, 16 }, q.rect);
+        try std.testing.expectEqual([4]f32{ 22, 4, 42, 14 }, q.uv);
+    }
 }

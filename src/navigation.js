@@ -28,31 +28,31 @@
         // The Zig app owns this markup and must escape untrusted text.
         const html = decoder.decode(bytes(app.body_ptr(), size));
         const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
-        if (portable) {
-            const template = document.createElement("template");
-            template.innerHTML = html;
-            pin(template.content);
-            main.replaceChildren(template.content);
-        } else {
-            main.innerHTML = html;
-        }
+        const template = document.createElement("template");
+        template.innerHTML = html;
+        pin(template.content, url);
+        main.replaceChildren(template.content);
         document.title = title;
         return true;
     }
 
-    // pushState changes how relative links resolve, including the header and
-    // any form in the persistent panel. Pin these before the first transition.
-    function pin(scope) {
-        for (const el of scope.querySelectorAll("a[href], form[action], img[src], svg image[href]")) {
+    // pushState changes how relative URLs resolve, including persistent chrome
+    // and newly rendered views before the URL updates. Resolve them explicitly.
+    function pin(scope, base) {
+        const selector = portable
+            ? "a[href], form[action], img[src], svg image[href]"
+            : "img[src], svg image[href]";
+        for (const el of scope.querySelectorAll(selector)) {
+            const media = el.localName === "img" || el.localName === "image";
             const key = el.localName === "form" ? "action" : el.localName === "img" ? "src" : "href";
             const raw = el.getAttribute(key);
-            if (raw.startsWith("/") && !raw.startsWith("//"))
+            if (portable && raw.startsWith("/") && !raw.startsWith("//"))
                 el.setAttribute(key, new URL(raw.slice(1) || "index.html", root).href);
-            else if (raw.startsWith("./"))
-                el.setAttribute(key, new URL(raw, location.href).href);
+            else if (raw.startsWith("./") || (media && !raw.startsWith("/")))
+                el.setAttribute(key, new URL(raw, base).href);
         }
     }
-    if (portable) pin(document);
+    pin(document, location.href);
     let displayed = location.href;
     let generation = 0;
     // Page content is replaced on navigation. Generated keys are scoped by

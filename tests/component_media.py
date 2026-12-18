@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from threading import Thread
+import time
 from urllib.parse import urljoin, urlparse
 
 from fontTools.ttLib import TTFont
@@ -19,6 +20,12 @@ from PIL import Image, ImageDraw
 from playwright.sync_api import expect, sync_playwright
 
 LAST_CELL_RGB = (24, 184, 96)
+ROOT_PHOTO_RGB = (217, 72, 72)
+GALLERY_PHOTO_RGB = (40, 100, 216)
+ROOT_SPRITE_RGB = (212, 154, 26)
+GALLERY_SPRITE_RGB = (138, 52, 201)
+ROOT_PANEL_PHOTO_RGB = (28, 148, 138)
+GALLERY_PANEL_PHOTO_RGB = (196, 62, 148)
 CELL_COLORS = (
     "#c93838", "#3b6fc2", "#c88a22", "#6b47b8",
     "#b8478a", "#3f7d8c", "#9c5a2d", "#55606e",
@@ -46,13 +53,19 @@ def write_sample_webp(dest):
     image.save(dest, format="WEBP", lossless=True)
 
 
-def write_icons_webp(dest):
+def write_solid_webp(dest, size, rgb):
+    image = Image.new("RGB", size, rgb)
+    image.save(dest, format="WEBP", lossless=True)
+
+
+def write_icons_webp(dest, last_cell_rgb=LAST_CELL_RGB):
     image = Image.new("RGB", (128, 96))
     draw = ImageDraw.Draw(image)
     for row in range(3):
         for col in range(4):
             x0, y0 = col * 32, row * 32
-            draw.rectangle((x0, y0, x0 + 31, y0 + 31), fill=CELL_COLORS[row * 4 + col])
+            fill = last_cell_rgb if (row, col) == (2, 3) else CELL_COLORS[row * 4 + col]
+            draw.rectangle((x0, y0, x0 + 31, y0 + 31), fill=fill)
     image.save(dest, format="WEBP", lossless=True)
 
 
@@ -85,17 +98,46 @@ def transcode_woff2(source, dest):
 def stage_site(source, dest):
     shutil.copytree(source, dest)
     assets = dest / "assets"
+    gallery_assets = dest / "gallery" / "assets"
     fonts = dest / "fonts"
     assets.mkdir(parents=True, exist_ok=True)
+    gallery_assets.mkdir(parents=True, exist_ok=True)
     fonts.mkdir(parents=True, exist_ok=True)
     write_sample_webp(assets / "sample.webp")
-    write_icons_webp(assets / "icons.webp")
+    write_icons_webp(assets / "icons.webp", LAST_CELL_RGB)
+    write_solid_webp(assets / "photo.webp", (48, 48), ROOT_PHOTO_RGB)
+    write_solid_webp(gallery_assets / "photo.webp", (48, 48), GALLERY_PHOTO_RGB)
+    write_icons_webp(assets / "sprite.webp", ROOT_SPRITE_RGB)
+    write_icons_webp(gallery_assets / "sprite.webp", GALLERY_SPRITE_RGB)
+    write_solid_webp(assets / "panel.webp", (32, 32), ROOT_PANEL_PHOTO_RGB)
+    write_solid_webp(gallery_assets / "panel.webp", (32, 32), GALLERY_PANEL_PHOTO_RGB)
     transcode_woff2(find_dejavu(("DejaVuSerif.ttf", "DejaVuSans.ttf", "DejaVuSansMono.ttf")), fonts / "book.woff2")
     transcode_woff2(find_dejavu(("DejaVuSans-Bold.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSans.ttf")), fonts / "display.woff2")
 
 
 def first_family(css_value):
     return css_value.split(",")[0].strip(" \"'")
+
+
+def rgb_close(actual, expected, tolerance=2):
+    return all(abs(a - b) <= tolerance for a, b in zip(actual, expected))
+
+
+def capture_pixels(locator, expected_size, points, expected_rgb, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    last_pixels = None
+    while True:
+        with Image.open(BytesIO(locator.screenshot(animations="disabled"))) as shot:
+            # CSS dimensions are exact above. Chromium rounds screenshot clip
+            # edges outwards when the origin lands between device pixels.
+            assert all(size in (expected_size, expected_size + 1) for size in shot.size), (shot.size, expected_size)
+            rgb_shot = shot.convert("RGB")
+            last_pixels = tuple(rgb_shot.getpixel(point) for point in points)
+        if all(rgb_close(rgb, expected_rgb) for rgb in last_pixels):
+            return last_pixels
+        if time.monotonic() >= deadline:
+            assert False, (points, last_pixels, expected_rgb)
+        time.sleep(0.05)
 
 
 def check_media(page, origin):
@@ -290,20 +332,38 @@ def exercise(browser, origin, mode, label, viewport):
         assert statuses.get(asset) == 200, (asset, statuses)
         assert mime_types.get(asset) == expected_mime, (asset, mime_types.get(asset), expected_mime)
 
+    before = len(requests)
     page.get_by_role("link", name="Detail", exact=True).click()
     expect(page).to_have_title("Detail")
     expect(main).to_contain_text("Detail")
     page.wait_for_load_state("load")
-    detail_nav = any(r.is_navigation_request() and r.url.endswith("/detail.html") for r in requests)
+    detail_nav = any(r.is_navigation_request() and r.url.endswith("/gallery/detail.html") for r in requests)
     assert detail_nav != enhanced, (mode, detail_nav)
     check_media(page, origin)
 
+    # Route-relative images must resolve against the incoming page even
+    # before pushState. The previous directory contains valid decoys.
+    for name, filename, size, rgb in (
+        ("Route photo", "photo.webp", 48, GALLERY_PHOTO_RGB),
+        ("Route sprite", "sprite.webp", 32, GALLERY_SPRITE_RGB),
+    ):
+        locator = main.get_by_role("img", name=name, exact=True)
+        capture_pixels(locator, size, [(size // 2, size // 2)], rgb)
+        expected = origin + "/gallery/assets/" + filename
+        fetched = [r.url for r in requests[before:] if r.url.endswith("/" + filename)]
+        assert fetched and set(fetched) == {expected}, fetched
+
+    # The enhanced panel survives navigation while a hard load creates
+    # a new panel whose relative URL belongs to the destination.
+    panel = page.locator("aside").get_by_role("img", name="Panel photo")
+    capture_pixels(panel, 32, [(16, 16)], ROOT_PANEL_PHOTO_RGB if enhanced else GALLERY_PANEL_PHOTO_RGB)
     page.go_back()
     expect(page).to_have_title("Media")
     expect(main).to_contain_text("Media specimen")
     page.wait_for_load_state("load")
     check_media(page, origin)
 
+    capture_pixels(panel, 32, [(16, 16)], ROOT_PANEL_PHOTO_RGB)
     assert not errors, errors
     assert not failed, failed
     assert not bad, bad

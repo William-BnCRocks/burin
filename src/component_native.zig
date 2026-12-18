@@ -326,9 +326,17 @@ const Frame = struct {
             },
             .image, .figure => {
                 const img = if (node == .image) node.image else node.figure.image;
-                if (img.width) |width| return pad + dp(width);
-                if (self.lookup(img)) |entry| return pad + dp(img.height orelse entry.h) * dp(entry.w) / dp(entry.h);
-                return pad + self.b.atlas.measureWidthWeighted(img.alt, self.px(dp(r.font_size)), .regular);
+                const img_w = if (img.width) |width|
+                    dp(width)
+                else if (self.lookup(img)) |entry|
+                    dp(img.height orelse entry.h) * entry.aspect()
+                else
+                    self.b.atlas.measureWidthWeighted(img.alt, self.px(dp(r.font_size)), .regular);
+                const cap_w: f32 = if (node == .figure and node.figure.caption.len != 0)
+                    self.preferred(.{ .caption = node.figure.caption })
+                else
+                    0;
+                return pad + @max(img_w, cap_w);
             },
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled => unreachable,
@@ -488,6 +496,7 @@ const Frame = struct {
                 entry.h /= grid.rows;
                 entry.x += entry.w * grid.column;
                 entry.y += entry.h * grid.row;
+                entry.source_aspect = dp(grid.cell_width) / dp(grid.cell_height);
             }
             return entry;
         }
@@ -502,7 +511,7 @@ const Frame = struct {
         var h: f32 = 0;
         if (self.paint and self.visible(y, bounds.height)) try self.decorate(.{ x, y, w, bounds.height }, s, 0);
         if (self.lookup(img)) |entry| {
-            const ratio = dp(entry.w) / dp(entry.h);
+            const ratio = entry.aspect();
             const width = @min(inner, if (img.width) |width| dp(width) else dp(img.height orelse entry.h) * ratio);
             h = if (img.height) |height| dp(height) else width / ratio;
             const dx = switch (s.alignment) {
@@ -1225,4 +1234,140 @@ test "native images emit atlas imageQuads for plain and 4x3 sprite cells and fal
         }
     }
     try t.expect(alt_glyphs > 0 and cap_glyphs > 0);
+}
+
+test "intrinsic row figures reserve caption width without atlas or when image width is narrower" {
+    const t = std.testing;
+    const inst_mod = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{
+        .name = "Figures",
+        .show_name = false,
+        .styles = &.{
+            .{ .role = .app, .style = .{ .padding = 0 } },
+            .{ .role = .caption, .style = .{ .foreground = 0x224466ff } },
+        },
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .row = &.{
+                .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "" }, .caption = "Figure 1" } },
+                .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+            } },
+            .{ .row = &.{
+                .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "", .width = 8 }, .caption = "Figure 1" } },
+                .{ .link = .{ .id = 2, .path = "/", .label = "After" } },
+            } },
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 300, 1);
+    var buf: [256]inst_mod.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &.{});
+
+    const caption = ui.resolve(app, .caption, .{});
+    const expected = ga.measureWidthWeighted("Figure 1", caption.font_size, .semibold);
+    const first = actions.findById(1).?.rect;
+    const second = actions.findById(2).?.rect;
+    try t.expect(first[0] >= expected and first[0] == second[0] and second[1] > first[1]);
+    var visible = [_]usize{ 0, 0 };
+    for (b.slice()) |inst| {
+        if (inst.kind != @backingInt(inst_mod.Kind.glyph) or !std.mem.eql(f32, &inst.fill_rgba, &rgba(caption.foreground))) continue;
+        try t.expect(inst.rect[2] > 0 and inst.clip_rect[2] >= expected - 0.01);
+        visible[@intFromBool(inst.rect[1] >= second[1])] += 1;
+    }
+    try t.expectEqual([2]usize{ 7, 7 }, visible);
+}
+
+test "sprites use declared cell aspect for contain, cover and auto-sizing without changing plain images" {
+    const t = std.testing;
+    const inst_mod = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const sheet_px: [40 * 10 * 4]u8 = @splat(0xaa);
+    const plain_px: [20 * 10 * 4]u8 = @splat(0x55);
+    const sheet = (try img_atlas.uploadRgba(40, 10, &sheet_px)).*;
+    const plain = (try img_atlas.uploadRgba(20, 10, &plain_px)).*;
+    const assets = [_]ImageAsset{
+        .{ .src = "/assets/sheet.png", .entry = sheet },
+        .{ .src = "/assets/plain.png", .entry = plain },
+    };
+    const square_col1: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0 };
+    const tall_col0: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 0, .row = 0, .cell_width = 1, .cell_height = 2 };
+    const wide_col1: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0, .cell_width = 4, .cell_height = 1 };
+    const app: ui.App = .{
+        .name = "Sprites",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .contain, .sprite = square_col1 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .cover, .sprite = tall_col0 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .contain, .sprite = tall_col0 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .cover, .sprite = wide_col1 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .contain, .sprite = wide_col1 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 24, .sprite = square_col1 } },
+            .{ .row = &.{
+                .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .height = 24, .sprite = tall_col0 } },
+                .{ .link = .{ .id = 1, .path = "/", .label = "Side" } },
+            } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .sprite = square_col1 } },
+            .{ .image = .{ .src = "/assets/plain.png", .alt = "", .width = 32, .height = 32, .fit = .contain } },
+            .{ .image = .{ .src = "/assets/plain.png", .alt = "" } },
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 500, 1);
+    var buf: [256]inst_mod.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    try t.expect(sheet.source_aspect == null and plain.source_aspect == null);
+    var quads: [16]inst_mod.Instance = undefined;
+    var quad_count: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind == @backingInt(inst_mod.Kind.image)) {
+            quads[quad_count] = inst;
+            quad_count += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 10), quad_count);
+
+    const sx: f32 = @floatFromInt(sheet.x);
+    const sy: f32 = @floatFromInt(sheet.y);
+    const px: f32 = @floatFromInt(plain.x);
+    const py: f32 = @floatFromInt(plain.y);
+
+    // 40x10 2-column sheet, default square sprite into 32x32 contain fills 32x32 and samples 20x10 UV.
+    try t.expectEqual([4]f32{ 0, 0, 32, 32 }, quads[0].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[0].radii);
+    // Declared 1:2 portrait sprite into 32x32: cover crops Y proportionally, contain pillarboxes X.
+    try t.expectEqual([4]f32{ 0, 42, 32, 32 }, quads[1].rect);
+    try t.expectEqual([4]f32{ sx, sy + 2.5, sx + 20, sy + 7.5 }, quads[1].radii);
+    try t.expectEqual([4]f32{ 8, 84, 16, 32 }, quads[2].rect);
+    try t.expectEqual([4]f32{ sx, sy, sx + 20, sy + 10 }, quads[2].radii);
+    // Declared 4:1 wide sprite into 32x32: cover crops X proportionally, contain letterboxes Y.
+    try t.expectEqual([4]f32{ 0, 126, 32, 32 }, quads[3].rect);
+    try t.expectEqual([4]f32{ sx + 27.5, sy, sx + 32.5, sy + 10 }, quads[3].radii);
+    try t.expectEqual([4]f32{ 0, 180, 32, 8 }, quads[4].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[4].radii);
+    // Auto-height (width only), auto-width in intrinsic row (height only), and full auto-size honor declared cell aspect.
+    try t.expectEqual([4]f32{ 0, 210, 24, 24 }, quads[5].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[5].radii);
+    try t.expectEqual([4]f32{ 0, 244, 12, 24 }, quads[6].rect);
+    try t.expectEqual([4]f32{ sx, sy, sx + 20, sy + 10 }, quads[6].radii);
+    const side = actions.findById(1).?.rect;
+    try t.expectEqual(@as(f32, 22), side[0]);
+    try t.expectEqual(@as(f32, 244), side[1]);
+    try t.expectEqual([4]f32{ 0, 298, 10, 10 }, quads[7].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[7].radii);
+    // Plain 20x10 non-sprite retains its 2:1 pixel aspect for both contain and auto-sizing.
+    try t.expectEqual([4]f32{ 0, 326, 32, 16 }, quads[8].rect);
+    try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[8].radii);
+    try t.expectEqual([4]f32{ 0, 360, 20, 10 }, quads[9].rect);
+    try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[9].radii);
 }
