@@ -504,8 +504,6 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
             try out.writeAll("}}\n");
         }
     }
-    const palette = app.tokens orelse ui.Tokens{};
-    try out.print(".burin{{--burin-focus-ring:3px solid #{x:0>8};--burin-focus-offset:3px}}\n", .{palette.focusColor()});
     inline for (.{
         .{ ui.Role.app, ".burin" },                           .{ ui.Role.nav, ".burin nav" },
         .{ ui.Role.page, ".burin main" },                     .{ ui.Role.panel, ".burin aside" },
@@ -767,6 +765,7 @@ fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !
     });
     try writeTypography(out, ui.typography(app, role, overrides));
     switch (role) {
+        .app => try out.print("--burin-focus-ring:3px solid #{x:0>8};--burin-focus-offset:3px;", .{(app.tokens orelse ui.Tokens{}).focusColor()}),
         .row, .nav, .link => try out.print("justify-content:{s};", .{@tagName(r.alignment)}),
         else => {},
     }
@@ -829,6 +828,8 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     };
     try stylesheet(body_only, &out);
     const body_css = out.buffered();
+    try t.expectEqual(1, std.mem.count(u8, body_css, ".burin{"));
+    try t.expectEqual(1, std.mem.count(u8, body_css, "--burin-focus-ring:3px solid #"));
     for ([_]Text{ ".burin{", ".burin header b{", ".burin h1{", ".burin h2{", ".burin p{" }) |selector| {
         const pos = std.mem.find(u8, body_css, selector) orelse return error.MissingStyle;
         const rule = std.mem.sliceTo(body_css[pos..], '}');
