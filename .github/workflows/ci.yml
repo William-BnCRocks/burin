@@ -72,6 +72,8 @@ jobs:
           version: 0.17.1
       - name: Reject platform-specific UI forks and closed component palettes
         run: python3 tests/component_contract.py
+      - name: Verify private simulator timeouts and cleanup with simulated failures
+        run: bash tests/ios_runtime_cleanup.sh
       - name: Check Android image runtime device selection and cleanup
         run: python3 -I -B tests/android_image_runtime/test_offline.py
       - name: Run full audit suite
@@ -116,6 +118,10 @@ jobs:
             "$RUNNER_TEMP/fonts/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0 pangofc fontconfig) -o "$RUNNER_TEMP/font-test"
           G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/font-test" \
             /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf /usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf
+          zig build components -Dcomponent-app=tests/components_field_fonts_gtk.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/field-fonts"
+          cc -Iinclude -Wall -Wextra -Werror tests/components_field_fonts_gtk.c hosts/linux/burin_components_gtk.c \
+            "$RUNNER_TEMP/field-fonts/lib/libburin-components.a" $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/field-font-test"
+          G_DEBUG=fatal-criticals xvfb-run -a "$RUNNER_TEMP/field-font-test"
       - name: Check Android JNI frame cleanup on allocation and callback failures
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Iinclude -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
@@ -192,6 +198,8 @@ jobs:
           zig build site-studies -Dsluice=false -Doptimize=ReleaseFast
           zig test src/study_pages.zig
           zig test scripts/study_trace.zig
+      - name: Check WebGL multiply shader contracts and frame admission
+        run: node tests/web_multiply.mjs
       - name: Run web host adversarial driver
         run: node tests/web_adversary.mjs
       - name: Link the Android JNI host with the NDK for devices and emulators
