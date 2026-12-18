@@ -46,23 +46,26 @@ static void check(View *v, int width, unsigned expected) {
     if (expected != 1) assert(MoveWindow(h, 0, 0, target + frame, px(v, 420), TRUE));
     assert(GetClientRect(h, &client) && client.right == target);
     assert(projections == expected);
-    // Inactive command targets resolve to the launcher, never a stale control.
-    HWND launcher = v->commands.widget[Launcher];
-    assert(launcher);
-    assert((command_target(v, 1) != launcher) == (width >= 600));
-    assert((command_target(v, 3) != launcher) == (width >= 900));
-    assert(command_target(v, 4) != launcher);
+    // The app-placed palette button precedes the workspace in every band.
+    Item *launcher = current_item(v, command_target(v, 6));
+    assert(launcher && launcher->s.role == BURIN_SUBMIT);
+    WCHAR label[32];
+    assert(GetWindowTextW(launcher->control, label, 32) && !wcscmp(label, L"Commands"));
+    Item *save = current_item(v, command_target(v, 4));
+    assert(save && save->s.role == BURIN_SUBMIT && launcher < save);
+    // Inactive IDs have no target, never a fallback to another control.
+    assert(!!command_target(v, 1) == (width >= 600));
+    assert(!!command_target(v, 3) == (width >= 900));
     HWND option = command_target(v, 5);
-    assert((option != launcher) == (band(width) == 1));
-    if (band(width) == 1) {
-        WCHAR label[32];
+    assert(!!option == (band(width) == 1));
+    if (option) {
         assert(GetWindowTextW(option, label, 32) &&
                !wcscmp(label, compact ? L"Compact: [x]" : L"Compact: [ ]"));
     }
     // The hidden workspace entry is metadata only and never becomes a control.
     unsigned controls = 0;
     for (unsigned i = 0; i < v->count; ++i) controls += v->items[i].control != NULL;
-    assert(controls == 2u + 2u * (width >= 600));
+    assert(controls == 3u + 2u * (width >= 600));
     Item *editor = current_item(v, command_target(v, 2));
     assert(editor && editor->s.role == BURIN_TEXTAREA);
     Item *column = &v->items[editor->parent];
@@ -160,7 +163,6 @@ int main(void) {
     edit_text(editor, L"draft");
 
     // Viewport visibility does not affect which form fields are submitted.
-    HWND launcher = v->commands.widget[Launcher];
     expected += band(700) != band(previous);
     check(v, 700, expected);
     SetFocus(editor);
@@ -175,22 +177,68 @@ int main(void) {
     check(v, 700, ++expected);
     assert(command_target(v, 5) == option && GetFocus() == option);
     submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
+    HWND stale = option;
+    int stale_id = GetDlgCtrlID(stale);
     check(v, 900, ++expected);
-    SetFocus(launcher);
+    // A retired control's notification never reaches whatever now owns its slot.
+    assert(!IsWindow(stale) && !command_target(v, 5));
+    int saved = submitted;
+    SendMessageW(h, WM_COMMAND, MAKEWPARAM(stale_id, BN_CLICKED), (LPARAM)stale);
+    assert(submitted == saved && burin_ui_command_get(1, 0) == 0);
+    // A binding to a hidden control dispatches nothing, even from the palette button.
+    SetFocus(command_target(v, 6));
     key('J', TRUE);
-    assert(burin_ui_activate(5) == -1);
+    assert(burin_ui_activate(5) == -1 && burin_ui_command_get(1, 0) == 0);
+    assert(GetFocus() == command_target(v, 6) && submitted == saved);
     check(v, 950, expected);
     submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(v, 599, ++expected);
+    assert(GetFocus() == command_target(v, 6));
     key('J', TRUE);
+    assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == command_target(v, 6));
+    // Paging from the palette button scrolls at most; it never activates.
+    for (int i = 0; i < 2; ++i) {
+        key(i ? VK_HOME : VK_NEXT, FALSE);
+        assert(v->offset >= 0 && v->offset <= max(0, v->items->height - v->height));
+        assert(GetFocus() == command_target(v, 6) && burin_ui_command_get(1, 0) == 0);
+    }
+    assert(v->offset == 0);
     submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     check(v, 600, ++expected);
     submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
 
+    // The palette button opens commands without submitting and is the opener.
+    int before = submitted;
+    SendMessageW(command_target(v, 6), BM_CLICK, 0, 0);
+    assert(submitted == before && burin_ui_command_get(1, 0) == 1);
+    assert(burin_ui_command_get(9, 0) == 6 && GetFocus() == v->commands.widget[Query]);
+    check(v, 900, ++expected);
+    check(v, 600, ++expected);
+    key(VK_ESCAPE, FALSE);
+    assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == command_target(v, 6));
+    assert(submitted == before);
+
+    // A hidden opener restores to its reacquired control, else the view root.
+    for (int pass = 0; pass < 2; ++pass) {
+        HWND opener = command_target(v, 5);
+        assert(opener);
+        SetFocus(opener);
+        key('D', TRUE);
+        assert(burin_ui_command_get(1, 0) == 2 && burin_ui_command_get(9, 0) == 5);
+        check(v, 900, ++expected);
+        assert(!IsWindow(opener) && !burin_ui_command_get(9, 0));
+        if (pass) check(v, 600, ++expected);
+        key(VK_ESCAPE, FALSE);
+        assert(burin_ui_command_get(1, 0) == 0 && submitted == before);
+        assert(GetFocus() == (pass ? command_target(v, 5) : h));
+        if (!pass) check(v, 600, ++expected);
+    }
+
     // The anchored popover tracks the option's availability across bands.
-    SetFocus(launcher);
+    SetFocus(command_target(v, 6));
     key('D', TRUE);
     assert(burin_ui_command_get(1, 0) == 2 && burin_ui_command_get(7, 0) == 2);
+    assert(burin_ui_command_get(9, 0) == 6);
     assert(GetFocus() == v->commands.widget[Results]);
     int widths[] = {899, 599, 900, 600};
     for (unsigned i = 0; i < sizeof widths / sizeof *widths; ++i) {
@@ -207,7 +255,7 @@ int main(void) {
     key(VK_RETURN, FALSE);
     compact = FALSE;
     check(v, 600, ++expected);
-    assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == launcher);
+    assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == command_target(v, 6));
     expect_text(editor, L"draft");
     DestroyWindow(parent);
     assert(SetThreadDpiAwarenessContext(prior));
