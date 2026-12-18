@@ -156,8 +156,19 @@ pub const App = struct {
 };
 pub const Role = enum(u32) { end, app, nav, page, panel, column, row, card, heading, title, text, caption, link, form, textarea, submit, input, select, checkbox, disclosure, alert, status };
 pub const Align = enum(u16) { start, center, end };
+/// Web pointer feedback. Supplying a hover style replaces the default button
+/// shadow. Focus-visible and linked-viewer focus remain independent.
+pub const Hover = struct {
+    foreground: ?u32 = null,
+    background: ?u32 = null,
+    underline: ?bool = null,
+};
+
 /// Packed colors are 0xRRGGBBAA. Dimensions are logical units.
 pub const Style = struct {
+    /// Optional web text decoration and pointer feedback. Omit for host defaults.
+    underline: ?bool = null,
+    hover: ?Hover = null,
     foreground: ?u32 = null,
     background: ?u32 = null,
     border: ?u32 = null,
@@ -335,6 +346,15 @@ pub fn arrangeRuntime(layout: Layout, child: *const Node) Node {
     return .{ .styled = .{ .style = .{}, .child = child, .layout = layout } };
 }
 
+/// Merge role rules in order, then apply the node's explicit overrides.
+pub fn cascadedStyle(app: App, role: Role, overrides: Style) Style {
+    var result: Style = .{};
+    for (app.styles) |rule| if (rule.role == role) {
+        result = result.overlay(rule.style);
+    };
+    return result.overlay(overrides);
+}
+
 pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
     const palette = app.tokens orelse Tokens{};
     const ink = palette.ink;
@@ -409,11 +429,7 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
         },
         else => {},
     }
-    var style: Style = .{};
-    for (app.styles) |rule| if (rule.role == role) {
-        style = style.overlay(rule.style);
-    };
-    style = style.overlay(overrides);
+    const style = cascadedStyle(app, role, overrides);
     inline for (@typeInfo(Resolved).@"struct".field_names) |f| {
         if (@field(style, f)) |v| @field(r, f) = v;
     }

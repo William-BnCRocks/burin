@@ -521,7 +521,10 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
         .{ ui.Role.status, ".burin [role=\"status\"]" },
     }) |entry| {
         try out.writeAll(entry[1]);
-        try declarations(app, out, entry[0], .{});
+        if (try declarations(app, out, entry[0], .{})) |hover| {
+            try out.print(":is({s}):hover", .{entry[1]});
+            try hoverDeclarations(out, entry[0], hover);
+        }
     }
     try checkboxLabel(app, out, null, .{});
     for (app.navigation) |l| try linkStyle(app, out, l, .{});
@@ -546,7 +549,11 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             try out.writeAll(".burin [");
             try keyAttribute(out, key);
             try out.writeAll("]");
-            try declarations(app, out, role, item.style);
+            if (try declarations(app, out, role, item.style)) |hover| {
+                try styleSelector(out, key);
+                try out.writeAll(":hover");
+                try hoverDeclarations(out, role, hover);
+            }
             if (item.node == .checkbox) try checkboxLabel(app, out, key, item.style);
             if (item.layout) |layout| {
                 try writeLayout(out, key, role, layout);
@@ -567,7 +574,7 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
     }
 }
 
-fn slideSelector(out: *Writer, key: Cursor) !void {
+fn styleSelector(out: *Writer, key: Cursor) !void {
     try out.writeAll(".burin [");
     try keyAttribute(out, key);
     try out.writeAll("]");
@@ -586,19 +593,19 @@ fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, count: usize, accen
             // distinguish clocks with different periods and slide counts.
             const n: usize = clock.count;
             const duration = @as(u64, clock.count) * clock.interval_ms;
-            try slideSelector(out, key);
+            try styleSelector(out, key);
             try out.print("{{--burin-fade:{d}ms;animation:burin-cycle-{d}-{d}-1 {d}ms steps(1,end) infinite;", .{ clock.fade_ms, key.scope, key.ordinal, duration });
             for (0..n) |i| try slideState(out, i, false);
             try out.writeAll("}");
 
             // Without a checked radio start in the alternate bank so the
             // first explicit choice of zero also restarts the timeline.
-            try slideSelector(out, key);
+            try styleSelector(out, key);
             try out.writeAll(":not(:has(input[data-burin-slide]:checked)){--burin-step:0;");
             try slideState(out, 0, true);
             try out.writeAll("}");
             for (0..2 * n) |choice| {
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.print(":has(input[data-burin-slide][value=\"{d}\"]:checked){{--burin-step:{d};animation-name:burin-cycle-{d}-{d}-{d};", .{ choice, choice / 2, key.scope, key.ordinal, choice });
                 try slideState(out, choice / 2, true);
                 try out.writeAll("}");
@@ -617,40 +624,40 @@ fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, count: usize, accen
             }
             // Keyboard navigation reflects the actual radio selection. Hold
             // the current frame while focus is inside its interactive content.
-            try slideSelector(out, key);
+            try styleSelector(out, key);
             try out.writeAll(":has(input[data-burin-slide]:focus-visible){animation:none!important}");
-            try slideSelector(out, key);
+            try styleSelector(out, key);
             try out.writeAll(":has(:is([data-burin-layer=images],[data-burin-layer=captions]):focus-within){animation-play-state:paused}");
             try out.writeAll("@media(prefers-reduced-motion:reduce){");
-            try slideSelector(out, key);
+            try styleSelector(out, key);
             try out.writeAll("{animation:none!important;--burin-fade:0ms}}");
         },
         .images, .captions, .dots => {
-            try slideSelector(out, key);
+            try styleSelector(out, key);
             if (slides == .dots) {
                 try out.writeAll("{display:flex;justify-content:center;gap:0}");
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.writeAll(">span{display:grid;position:relative;width:44px;height:44px;place-items:center}");
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.writeAll(">span>label,");
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.writeAll(">span>label>input{appearance:none;padding:0;position:absolute;inset:0;cursor:pointer;opacity:0;width:100%;height:100%;margin:0}");
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.writeAll(">span:has(:focus-visible){outline:2px solid currentColor;border-radius:50%}");
                 // Expose exactly one native radio per dot. An empty label
                 // over the checked dot can still activate the other bank
                 // without adding a duplicate to keyboard or screen reader order.
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.writeAll(">span:not(:has(:checked))>label:nth-child(2){display:none}");
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.writeAll(">span:has(:checked)>label>input:not(:checked){display:none}");
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.writeAll(">span>label:has(:checked){pointer-events:none}");
             } else {
                 try out.writeAll("{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:center;gap:0;}");
             }
             for (0..count) |i| {
-                try slideSelector(out, key);
+                try styleSelector(out, key);
                 try out.print(">:nth-child({d})", .{i + 1});
                 if (slides == .dots) try out.print("::before{{content:'';width:12px;height:12px;border-radius:50%;background:#{x:0>8};pointer-events:none;", .{accent}) else {
                     try out.print("{{grid-area:1/1;visibility:var(--burin-visibility-{d});pointer-events:var(--burin-pointer-{d});", .{ i, i });
@@ -734,7 +741,10 @@ fn linkStyle(app: ui.App, out: *Writer, l: ui.Link, overrides: ui.Style) !void {
     const style = ui.linkOverrides(app, l, overrides);
     if (std.meta.eql(style, ui.Style{})) return;
     try out.print(".burin [data-burin-id=\"{d}\"]", .{l.id});
-    try declarations(app, out, .link, style);
+    if (try declarations(app, out, .link, style)) |hover| {
+        try out.print(".burin [data-burin-id=\"{d}\"]:hover", .{l.id});
+        try hoverDeclarations(out, .link, hover);
+    }
 }
 
 fn writeTypography(out: *Writer, font: ui.Typography) Writer.Error!void {
@@ -758,7 +768,20 @@ fn checkboxLabel(app: ui.App, out: *Writer, key: ?Cursor, overrides: ui.Style) !
     try out.writeAll("}\n");
 }
 
-fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !void {
+fn underlineDeclaration(out: *Writer, underline: ?bool) Writer.Error!void {
+    if (underline) |enabled| try out.writeAll(if (enabled) "text-decoration-line:underline;" else "text-decoration-line:none;");
+}
+
+fn hoverDeclarations(out: *Writer, role: ui.Role, hover: ui.Hover) Writer.Error!void {
+    try out.writeAll("{");
+    if (role == .submit) try out.writeAll("box-shadow:none;");
+    if (hover.foreground) |color| try out.print("color:#{x:0>8};", .{color});
+    if (hover.background) |color| try out.print("background-color:#{x:0>8};", .{color});
+    try underlineDeclaration(out, hover.underline);
+    try out.writeAll("}\n");
+}
+
+fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !?ui.Hover {
     const r = ui.resolve(app, role, overrides);
     try out.print("{{color:#{x:0>8};background-color:#{x:0>8};border:{d}px solid #{x:0>8};", .{
         r.foreground, r.background, r.border_width, r.border,
@@ -767,12 +790,15 @@ fn declarations(app: ui.App, out: *Writer, role: ui.Role, overrides: ui.Style) !
         r.font_size, r.weight, r.padding, r.gap, r.radius, r.min_height, @tagName(r.alignment),
     });
     try writeTypography(out, ui.typography(app, role, overrides));
+    const style = ui.cascadedStyle(app, role, overrides);
+    try underlineDeclaration(out, style.underline);
     switch (role) {
         .app => try out.print("--burin-focus-ring:3px solid #{x:0>8};--burin-focus-offset:3px;", .{(app.tokens orelse ui.Tokens{}).focusColor()}),
         .row, .nav, .link => try out.print("justify-content:{s};", .{@tagName(r.alignment)}),
         else => {},
     }
     try out.writeAll("}\n");
+    return style.hover;
 }
 
 test "app font assets, role families and per-node tracking are optional" {
@@ -1573,4 +1599,28 @@ test "a content width too narrow for the side panel stays one column" {
         try t.expect(std.mem.find(u8, out.buffered(), ".burin>:is(p,nav,.workspace){width:100%;") != null);
         try t.expectEqual(width != 300, std.mem.find(u8, out.buffered(), "grid-template-columns:minmax(0,1fr) 280px") != null);
     }
+}
+
+test "typed hover and underline styles preserve focus and unstyled host defaults" {
+    var buf: [32000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    const app: ui.App = .{
+        .name = "Catalogue",
+        .styles = &.{.{ .role = .link, .style = .{ .underline = false, .hover = .{ .foreground = 0x117755ff } } }},
+        .pages = &.{.{ .title = "Index", .path = "/", .children = &.{
+            .{ .link = .{ .id = 1, .path = "/", .label = "Index", .style = .{ .underline = true, .hover = .{ .foreground = 0x102030ff, .underline = false } } } },
+            .{ .form = .{ .action = "/save", .children = &.{
+                ui.styled(.{ .hover = .{ .background = 0xdeadbeff } }, .{ .submit = .{ .id = 2, .name = "save", .value = "1", .label = "Save" } }),
+            } } },
+        } }},
+    };
+    try stylesheet(app, &out);
+    for ([_]Text{
+        ":is(.burin a):hover{color:#117755ff;}",
+        "text-decoration-line:underline;",
+        "[data-burin-id=\"1\"]:hover{color:#102030ff;text-decoration-line:none;}",
+        "[data-burin-style=\"0-1\"]:hover{box-shadow:none;background-color:#deadbeff;}",
+        "button:hover { box-shadow: 0 0 0 2px",
+        ".burin :focus-visible { outline: var(--burin-focus-ring,",
+    }) |fragment| try std.testing.expect(std.mem.find(u8, out.buffered(), fragment) != null);
 }
