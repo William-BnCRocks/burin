@@ -39,6 +39,9 @@ pub const DamageTracker = struct {
     has_atlas_baseline: bool = false,
     last_glyph_atlas_gen: u32 = 0,
     last_image_atlas_gen: u32 = 0,
+    /// Viewport of the last diff or full mark. A different size invalidates
+    /// every retained pixel, so the next diff reports full damage.
+    last_viewport: ?[2]f32 = null,
 
     pub fn reset(self: *DamageTracker) void {
         self.count = 0;
@@ -49,6 +52,7 @@ pub const DamageTracker = struct {
         self.rects[0] = .{ .x = 0, .y = 0, .w = viewport_w, .h = viewport_h };
         self.count = 1;
         self.full_damage = true;
+        self.last_viewport = .{ viewport_w, viewport_h };
     }
 
     pub fn addRect(self: *DamageTracker, raw: RectF, viewport_w: f32, viewport_h: f32) void {
@@ -105,23 +109,32 @@ pub const DamageTracker = struct {
         viewport_h: f32,
     ) void {
         self.reset();
-        const min_len = @min(prev.len, curr.len);
-        var i: usize = 0;
-        while (i < min_len) : (i += 1) {
-            const a = std.mem.asBytes(&prev[i]);
-            const b = std.mem.asBytes(&curr[i]);
-            if (!std.mem.eql(u8, a, b)) {
-                self.addRect(instanceBounds(&prev[i]), viewport_w, viewport_h);
-                self.addRect(instanceBounds(&curr[i]), viewport_w, viewport_h);
+        if (self.last_viewport) |vp| {
+            if (vp[0] != viewport_w or vp[1] != viewport_h) {
+                self.markFull(viewport_w, viewport_h);
+                return;
             }
         }
-        while (i < prev.len) : (i += 1) {
-            self.addRect(instanceBounds(&prev[i]), viewport_w, viewport_h);
+        self.last_viewport = .{ viewport_w, viewport_h };
+        // Unchanged leading and trailing runs paint the same pixels in the
+        // same order, so an insertion or removal only damages the middle.
+        const min_len = @min(prev.len, curr.len);
+        var head: usize = 0;
+        while (head < min_len and sameBytes(&prev[head], &curr[head])) head += 1;
+        var tail: usize = 0;
+        while (tail < min_len - head and
+            sameBytes(&prev[prev.len - 1 - tail], &curr[curr.len - 1 - tail])) tail += 1;
+        const old = prev[head .. prev.len - tail];
+        const new = curr[head .. curr.len - tail];
+        const pairs = @min(old.len, new.len);
+        for (old[0..pairs], new[0..pairs]) |*a, *b| {
+            if (!sameBytes(a, b)) {
+                self.addRect(instanceBounds(a), viewport_w, viewport_h);
+                self.addRect(instanceBounds(b), viewport_w, viewport_h);
+            }
         }
-        i = min_len;
-        while (i < curr.len) : (i += 1) {
-            self.addRect(instanceBounds(&curr[i]), viewport_w, viewport_h);
-        }
+        for (old[pairs..]) |*a| self.addRect(instanceBounds(a), viewport_w, viewport_h);
+        for (new[pairs..]) |*b| self.addRect(instanceBounds(b), viewport_w, viewport_h);
     }
 
     /// Computes damaged rects between previous and current draw lists, and also invalidates
@@ -162,6 +175,10 @@ pub const DamageTracker = struct {
         return @min(1.0, total / vp_area);
     }
 };
+
+fn sameBytes(a: *const instance.Instance, b: *const instance.Instance) bool {
+    return std.mem.eql(u8, std.mem.asBytes(a), std.mem.asBytes(b));
+}
 
 fn instanceBounds(inst: *const instance.Instance) RectF {
     const k = std.enums.fromInt(instance.Kind, inst.kind) orelse .rect;
@@ -238,6 +255,165 @@ test "overflow keeps distant edits separate and covers every input rectangle" {
     for (inputs) |r| {
         for (tracker.rects[0..tracker.count]) |b| {
             if (b.x <= r.x and b.y <= r.y and b.x + b.w >= r.x + r.w and b.y + b.h >= r.y + r.h) break;
+        } else return error.DamageLost;
+    }
+}
+
+const ReplayHud = struct {
+    const cpu_raster = @import("cpu_raster.zig");
+    const spatial_grid = @import("spatial_grid.zig");
+    const theme = @import("theme.zig");
+    const W: u32 = 640;
+    const H: u32 = 360;
+
+    var tiled: [W * H * 4]u8 = undefined;
+    var full: [W * H * 4]u8 = undefined;
+
+    /// Background, shadowed cards with labels, a shadowed transparent cutout,
+    /// an optional toast before the status labels, and one mutable label.
+    fn build(buf: []instance.Instance, seed: u64, toast: ?f32, label: f32) []instance.Instance {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var n: usize = 0;
+        buf[n] = .{ .rect = .{ 0, 0, W, H }, .fill_rgba = .{ 0.05, 0.06, 0.08, 1 } };
+        n += 1;
+        for (0..4) |c| {
+            const x = 12 + @as(f32, @floatFromInt(c)) * 156;
+            buf[n] = .{
+                .rect = .{ x, 12, 140, 64 },
+                .radii = @splat(8),
+                .fill_rgba = .{ 0.12, 0.14, 0.2, 0.92 },
+                .shadow_rgba = .{ 0, 0, 0, 0.5 },
+                .shadow_blur = 10,
+                .shadow_offset_y = 4,
+            };
+            buf[n + 1] = .{
+                .kind = @backingInt(instance.Kind.segment),
+                .rect = .{ x + 10, 60, x + 10 + random.float(f32) * 100, 52 },
+                .border_width = 2,
+                .fill_rgba = .{ 0.3, 0.8, 0.5, 1 },
+            };
+            n += 2;
+        }
+        buf[n] = .{
+            .rect = .{ 260, 140, 120, 80 },
+            .radii = @splat(12),
+            .border_rgba = .{ 0.6, 0.7, 1, 1 },
+            .border_width = 2,
+            .shadow_rgba = .{ 0, 0, 0, 0.6 },
+            .shadow_blur = 14,
+        };
+        n += 1;
+        if (toast) |y| {
+            buf[n] = .{
+                .rect = .{ 460, y, 160, 40 },
+                .radii = @splat(6),
+                .fill_rgba = .{ 0.2, 0.25, 0.35, 0.95 },
+                .shadow_rgba = .{ 0, 0, 0, 0.4 },
+                .shadow_blur = 8,
+                .shadow_offset_y = 3,
+            };
+            n += 1;
+        }
+        for (0..20) |g| {
+            buf[n] = .{
+                .rect = .{ 16 + @as(f32, @floatFromInt(g)) * 30, 330, 24, 14 },
+                .radii = @splat(3),
+                .fill_rgba = .{ if (g == 3) label else 0.8, 0.8, 0.8, 1 },
+            };
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    fn dirtyArea(tracker: *const DamageTracker) f32 {
+        var total: f32 = 0;
+        for (tracker.rects[0..tracker.count]) |r| total += r.area();
+        return total;
+    }
+
+    fn render(
+        tracker: *const DamageTracker,
+        grid: *spatial_grid.SpatialGrid,
+        insts: []const instance.Instance,
+        w: u32,
+        h: u32,
+    ) !void {
+        var fb_tiled = cpu_raster.Framebuffer.init(w, h, tiled[0 .. w * h * 4]);
+        var fb_full = cpu_raster.Framebuffer.init(w, h, full[0 .. w * h * 4]);
+        _ = cpu_raster.rasterizeTiledDamageWithAtlas(&fb_tiled, insts, theme.DARK.bg, null, null, grid, tracker);
+        cpu_raster.rasterizeWithAtlas(&fb_full, insts, theme.DARK.bg, null, null);
+        try std.testing.expectEqualSlices(u8, fb_full.pixels, fb_tiled.pixels);
+    }
+};
+
+test "seeded HUD insert, remove and resize keep damage local and match a full raster" {
+    var a: [64]instance.Instance = undefined;
+    var b: [64]instance.Instance = undefined;
+    var tracker: DamageTracker = .{};
+    var grid = ReplayHud.spatial_grid.SpatialGrid.init(ReplayHud.W, ReplayHud.H);
+    const w: f32 = @floatFromInt(ReplayHud.W);
+    const h: f32 = @floatFromInt(ReplayHud.H);
+    var prng = std.Random.DefaultPrng.init(0xD4A6);
+    const random = prng.random();
+    for (0..8) |round| {
+        const seed = random.int(u64);
+        const toast_y = 200 + random.float(f32) * 80;
+        const label = random.float(f32);
+        tracker.markFull(w, h);
+        const base = ReplayHud.build(&a, seed, null, label);
+        try ReplayHud.render(&tracker, &grid, base, ReplayHud.W, ReplayHud.H);
+
+        // Insertion before the status labels damages only the toast.
+        const shown = ReplayHud.build(&b, seed, toast_y, label);
+        tracker.diffInstances(base, shown, w, h);
+        try std.testing.expectEqual(@as(u32, 1), tracker.count);
+        try std.testing.expect(ReplayHud.dirtyArea(&tracker) <= 187 * 67);
+        try ReplayHud.render(&tracker, &grid, shown, ReplayHud.W, ReplayHud.H);
+
+        // Removal restores the same pixels the toast covered.
+        tracker.diffInstances(shown, base, w, h);
+        try std.testing.expectEqual(@as(u32, 1), tracker.count);
+        try ReplayHud.render(&tracker, &grid, base, ReplayHud.W, ReplayHud.H);
+
+        // One label colour change stays within the label and its AA margin.
+        const mutated = ReplayHud.build(&b, seed, null, 1 - label);
+        tracker.diffInstances(base, mutated, w, h);
+        try std.testing.expect(ReplayHud.dirtyArea(&tracker) <= 29 * 19);
+        try ReplayHud.render(&tracker, &grid, mutated, ReplayHud.W, ReplayHud.H);
+
+        // A new viewport has no retained pixels, even for the same draw list.
+        const rw: u32 = if (round % 2 == 0) 600 else ReplayHud.W;
+        const rh: u32 = if (round % 2 == 0) 340 else ReplayHud.H - 1;
+        var resized = ReplayHud.spatial_grid.SpatialGrid.init(rw, rh);
+        tracker.diffInstances(mutated, mutated, @floatFromInt(rw), @floatFromInt(rh));
+        try std.testing.expect(tracker.full_damage);
+        try ReplayHud.render(&tracker, &resized, mutated, rw, rh);
+        tracker.diffInstances(mutated, mutated, @floatFromInt(rw), @floatFromInt(rh));
+        try std.testing.expectEqual(@as(u32, 0), tracker.count);
+        tracker.diffInstances(mutated, mutated, w, h);
+        try std.testing.expect(tracker.full_damage);
+    }
+}
+
+test "prefix and suffix trimming still pairs every changed middle instance" {
+    var tracker: DamageTracker = .{};
+    const red: [4]f32 = .{ 1, 0, 0, 1 };
+    const prev = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 10, 10 }, .fill_rgba = red },
+        .{ .rect = .{ 100, 0, 10, 10 }, .fill_rgba = red },
+        .{ .rect = .{ 200, 0, 10, 10 }, .fill_rgba = red },
+    };
+    // Same tail as head: the trimmed runs must not cross.
+    const curr = [_]instance.Instance{ prev[0], prev[0] };
+    tracker.diffInstances(&prev, &curr, 400, 100);
+    try std.testing.expect(tracker.count >= 1);
+    for ([_]instance.Instance{ prev[1], prev[2], curr[1] }) |inst| {
+        const r = instanceBounds(&inst);
+        const x0 = @max(0, r.x);
+        const y0 = @max(0, r.y);
+        for (tracker.rects[0..tracker.count]) |d| {
+            if (d.x <= x0 and d.y <= y0 and d.x + d.w >= r.x + r.w and d.y + d.h >= r.y + r.h) break;
         } else return error.DamageLost;
     }
 }
