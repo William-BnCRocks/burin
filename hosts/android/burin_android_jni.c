@@ -21,6 +21,13 @@
 #define BURIN_ANDROID_MAX_DIM 8192U
 #define BURIN_ANDROID_MAX_INSTANCES 16384U
 
+/* A CPU buffer lent to an on_frame callback, linked through reentrant frames. */
+typedef struct BurinAndroidLoan {
+    uint8_t                 *pixels;
+    uint8_t                  retired;
+    struct BurinAndroidLoan *outer;
+} BurinAndroidLoan;
+
 struct BurinAndroidSession {
     BurinMobileRuntime   rt;
     BurinMobileConfig    cfg;
@@ -39,6 +46,7 @@ struct BurinAndroidSession {
     uint8_t             *rgba;
     size_t               rgba_cap;
     uint64_t             rgba_generation;
+    BurinAndroidLoan    *rgba_loans;
     uint8_t              physical_callback_framebuffer;
     const BurinInstance *last_instances;
     uint32_t             last_instance_count;
@@ -91,11 +99,43 @@ static size_t burin_android_session_cpu_admission(const BurinAndroidSession *s, 
     return burin_android_cpu_admission(w, h, scale, s->cb.on_frame && !s->physical_callback_framebuffer);
 }
 
+/* An inset-only safe-area event keeps the physical framebuffer, so it needs no
+ * logical backing; density changes and the next tick still check the writer. */
+static size_t burin_android_safe_area_admission(
+    const BurinAndroidSession *s, uint32_t w, uint32_t h, float scale, float next_scale
+) {
+    uint32_t pw = 0, ph = 0, next_pw = 0, next_ph = 0;
+    size_t physical = burin_android_framebuffer_size(w, h, scale, &pw, &ph);
+    size_t next = burin_android_framebuffer_size(w, h, next_scale, &next_pw, &next_ph);
+    if (physical && next && pw == next_pw && ph == next_ph) return next;
+    return burin_android_session_cpu_admission(s, w, h, next_scale);
+}
+
+static int burin_android_rgba_lent(const BurinAndroidSession *s, const uint8_t *pixels) {
+    for (const BurinAndroidLoan *loan = s->rgba_loans; pixels && loan; loan = loan->outer)
+        if (loan->pixels == pixels) return 1;
+    return 0;
+}
+
+/* A callback may keep writing its buffer after replacing it. Defer the free
+ * until every frame borrowing it returns; generation checks drop its pixels. */
+static void burin_android_retire_rgba(BurinAndroidSession *s, uint8_t *pixels) {
+    int lent = 0;
+    for (BurinAndroidLoan *loan = s->rgba_loans; pixels && loan; loan = loan->outer)
+        if (loan->pixels == pixels) lent = loan->retired = 1;
+    if (!lent) free(pixels);
+}
+
 static int burin_android_reserve_rgba(BurinAndroidSession *s, size_t bytes) {
     if (!bytes || bytes > BURIN_ANDROID_MAX_FRAMEBUFFER_BYTES) return -1;
     if (bytes <= s->rgba_cap) return 0;
-    uint8_t *next = (uint8_t *)realloc(s->rgba, bytes);
+    const int lent = burin_android_rgba_lent(s, s->rgba);
+    uint8_t *next = (uint8_t *)(lent ? malloc(bytes) : realloc(s->rgba, bytes));
     if (!next) return -2;
+    if (lent) {
+        memcpy(next, s->rgba, s->rgba_cap);
+        burin_android_retire_rgba(s, s->rgba);
+    }
     // A copy immediately after resize must never expose uninitialized pixels.
     memset(next + s->rgba_cap, 0, bytes - s->rgba_cap);
     s->rgba = next;
@@ -166,7 +206,7 @@ static void burin_android_send_pointer(BurinAndroidSession *s, uint8_t kind, flo
 static void burin_android_session_reset_fields(BurinAndroidSession *s) {
     if (!s) return;
     if (s->rgba) {
-        free(s->rgba);
+        burin_android_retire_rgba(s, s->rgba);
         s->rgba = NULL;
         s->rgba_generation++;
     }
@@ -561,6 +601,8 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
         }
         const int had_cpu_fb = cpu_fb != NULL;
         const uint64_t callback_buffer_generation = s->rgba_generation;
+        BurinAndroidLoan loan = {cpu_fb, 0, s->rgba_loans};
+        if (had_cpu_fb) s->rgba_loans = &loan;
         s->cb.on_frame(
             s->cfg.user_data,
             s->rt.surface_id,
@@ -572,17 +614,22 @@ int burin_android_session_step_frame(BurinAndroidSession *s, uint64_t dt_ns) {
             &instances,
             &instance_count
         );
+        if (had_cpu_fb) {
+            s->rgba_loans = loan.outer;
+            if (loan.retired) burin_android_retire_rgba(s, cpu_fb);
+        }
         if (!s->gpu_instanced && s->rgba && instances && instance_count > 0) {
             burin_android_raster(s, instances, instance_count);
         } else if (!s->gpu_instanced && s->rgba) {
+            /* Logical pixels survive a density change in the same buffer and are
+             * resampled to the current physical size; physical rows must match. */
             uint32_t current_pw = 0, current_ph = 0;
             const int same_geometry = had_cpu_fb &&
                 callback_buffer_generation == s->rgba_generation &&
                 s->rt.width == callback_w &&
                 s->rt.height == callback_h &&
                 burin_android_cpu_size(s, &current_pw, &current_ph) != 0 &&
-                current_pw == callback_pw &&
-                current_ph == callback_ph;
+                (logical_pixels || (current_pw == callback_pw && current_ph == callback_ph));
             if (!same_geometry) {
                 burin_android_raster(s, NULL, 0U);
             } else if (logical_pixels) {
@@ -1020,7 +1067,7 @@ int burin_android_session_set_gpu_mode(BurinAndroidSession *s, uint8_t enabled) 
     if (!!enabled != !!s->gpu_instanced) s->history_valid = 0;
     if (enabled) {
         if (s->rgba) {
-            free(s->rgba);
+            burin_android_retire_rgba(s, s->rgba);
             s->rgba = NULL;
             s->rgba_generation++;
         }
@@ -1304,6 +1351,8 @@ int burin_android_session_replay_command_log(
     /* Pre-check Android framebuffer bounds and pre-grow CPU buffer before mutating session state. */
     size_t max_fb_needed = 0U;
     uint32_t sim_w = s->rt.width, sim_h = s->rt.height;
+    float sim_scale = s->rt.scale_factor;
+    int sim_background = 0;
     int mode_may_change = 0;
     for (uint32_t i = 0U; i < frame_count; ++i) {
         BurinMobileTraceEvent ev;
@@ -1316,12 +1365,27 @@ int burin_android_session_replay_command_log(
             sim_w = ev.width;
             sim_h = ev.height;
         }
-        // A safe-area event can change density without a logical resize.
-        if (!s->gpu_instanced && !mode_may_change && (ev.kind == BURIN_TRACE_EVENT_RESIZE ||
-                                  ev.kind == BURIN_TRACE_EVENT_SAFE_AREA)) {
-            size_t needed = burin_android_session_cpu_admission(s, sim_w, sim_h, ev.scale_factor);
+        // A safe-area event can change density without a logical resize, and
+        // a foreground tick must fit its writer before any state is mutated.
+        if (!s->gpu_instanced && !mode_may_change) {
+            size_t needed = SIZE_MAX;
+            if (ev.kind == BURIN_TRACE_EVENT_RESIZE) {
+                needed = burin_android_session_cpu_admission(s, sim_w, sim_h, ev.scale_factor);
+            } else if (ev.kind == BURIN_TRACE_EVENT_SAFE_AREA) {
+                needed = burin_android_safe_area_admission(s, sim_w, sim_h, sim_scale, ev.scale_factor);
+            } else if (ev.kind == BURIN_TRACE_EVENT_TICK && !sim_background) {
+                needed = burin_android_session_cpu_admission(s, sim_w, sim_h, sim_scale);
+            }
             if (!needed) return -2;
-            if (needed > max_fb_needed) max_fb_needed = needed;
+            if (needed != SIZE_MAX && needed > max_fb_needed) max_fb_needed = needed;
+        }
+        if (ev.kind == BURIN_TRACE_EVENT_RESIZE || ev.kind == BURIN_TRACE_EVENT_SAFE_AREA) {
+            sim_scale = ev.scale_factor;
+        } else if (ev.kind == BURIN_TRACE_EVENT_LIFECYCLE &&
+                   ev.lifecycle_state != (uint8_t)BURIN_MOBILE_LIFECYCLE_LOW_MEMORY &&
+                   ev.lifecycle_state <= (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) {
+            sim_background = ev.lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND ||
+                             ev.lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED;
         }
         // Once application code can run, only dispatch knows the render mode.
         switch (ev.kind) {
@@ -1379,8 +1443,8 @@ int burin_android_session_replay_command_log(
                 // A preceding frame callback can switch a GPU session to CPU
                 // after preflight, or release the pre-grown CPU buffer entirely.
                 if (!s->gpu_instanced && burin_android_reserve_rgba(s,
-                        burin_android_session_cpu_admission(s, s->rt.width, s->rt.height,
-                                                             ev.scale_factor)) != 0) {
+                        burin_android_safe_area_admission(s, s->rt.width, s->rt.height,
+                                                          s->rt.scale_factor, ev.scale_factor)) != 0) {
                     replay_result = -2;
                     goto notify_resets;
                 }
