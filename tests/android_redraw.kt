@@ -301,6 +301,7 @@ private class FrameProbe {
     var surfaceAttached = true
     var sessionRemoved = false
     var surfaceCpuOnly = false
+    var ownsNativeSession = true
     var presentationError: String? = null
     var legacyRedrawError: String? = null
     var nativeHandle = 1L
@@ -438,7 +439,9 @@ private class LegacyProbe {
     @Volatile var lifecycleActive = true
     @Volatile var surfaceExists = true
     @Volatile var surfaceAttached = true
+    var sessionRemoved = false
     var surfaceCpuOnly = false
+    var ownsNativeSession = true
     var copyReadyAt = 0L
     var clock = LegacyClock()
     var created = 0
@@ -691,6 +694,104 @@ fun main() {
     check(viewOwnedReject.surfaceExists && viewOwnedReject.surfaceAttached &&
         viewOwnedReject.nativeHandle != 0L && viewOwnedReject.running &&
         viewOwnedReject.presentationError == null && viewOwnedReject.fbWidth == 40)
+
+    // View-owned creation fails on surfaceCreated and surfaceChanged. An explicit requestRedraw
+    // after repair retries creation on the live surface at the observed geometry and density;
+    // the pending waiter completes exactly once, on the new session's presentation.
+    fun failedCreation(active: Boolean) = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = true
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+        lifecycleActive = active
+        createAccepted = false
+    }
+    val createRetry = failedCreation(active = true)
+    createRetry.surfaceCreated(createRetry.holder)
+    var createRetryDone = 0
+    createRetry.surfaceRedrawNeededAsync(createRetry.holder, Runnable { createRetryDone++ })
+    createRetry.resources.displayMetrics.density = 2f
+    createRetry.surfaceChanged(createRetry.holder, 0, 80, 60)
+    check(createRetry.createdSessions == 2 && createRetry.nativeHandle == 0L &&
+        !createRetry.surfaceAttached && !createRetry.running && createRetry.presentationError != null &&
+        createRetryDone == 0 && createRetry.redrawCompletions.hasPending())
+    createRetry.requestRedraw() // Not repaired yet: fails again, waiter kept.
+    check(createRetry.createdSessions == 3 && createRetry.nativeHandle == 0L && !createRetry.running &&
+        createRetry.presentationError != null && createRetryDone == 0 && createRetry.redrawCompletions.hasPending())
+    createRetry.createAccepted = true
+    val createRetryCbBefore = Choreographer.callbacks
+    createRetry.requestRedraw()
+    val createdHandle = createRetry.nativeHandle
+    check(createRetry.createdSessions == 4 && createdHandle != 0L && createRetry.ownsNativeSession &&
+        createRetry.attaches == listOf(listOf<Number>(createdHandle, 40, 30, 2f)) &&
+        createRetry.surfaceAttached && createRetry.running && createRetry.presentationError == null &&
+        createRetry.fbWidth == 40 && createRetry.surfacePxWidth == 80 && createRetry.surfaceDpr == 2f &&
+        Choreographer.callbacks == createRetryCbBefore + 1 &&
+        createRetryDone == 0 && createRetry.redrawCompletions.hasPending())
+    createRetry.redrawCompletions.presented(createRetry.redrawCompletions.snapshot())
+    createRetry.redrawCompletions.presented(createRetry.redrawCompletions.snapshot())
+    check(createRetryDone == 1 && !createRetry.redrawCompletions.hasPending())
+    // The same healthy handle is idempotent.
+    createRetry.requestRedraw()
+    check(createRetry.createdSessions == 4 && createRetry.nativeHandle == createdHandle &&
+        createRetry.attaches.size == 1 && Choreographer.callbacks == createRetryCbBefore + 1)
+    // Paused: the retry creates and admits without unpausing; foreground resumes.
+    val createPaused = failedCreation(active = false)
+    createPaused.surfaceCreated(createPaused.holder)
+    var createPausedDone = 0
+    createPaused.surfaceRedrawNeededAsync(createPaused.holder, Runnable { createPausedDone++ })
+    createPaused.surfaceChanged(createPaused.holder, 0, 96, 64)
+    createPaused.createAccepted = true
+    val createPausedCbBefore = Choreographer.callbacks
+    createPaused.requestRedraw()
+    check(createPaused.createdSessions == 3 && createPaused.nativeHandle != 0L && createPaused.surfaceAttached &&
+        !createPaused.running && createPaused.presentationError == null &&
+        Choreographer.callbacks == createPausedCbBefore && createPausedDone == 0)
+    createPaused.onLifecycle(createPaused.LIFECYCLE_FOREGROUND)
+    check(createPaused.running && Choreographer.callbacks == createPausedCbBefore + 1 && createPausedDone == 0)
+    // A borrowed session not provided yet is never fabricated.
+    val createBorrowed = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = false
+        surfaceAttached = false
+        running = false
+        presentationError = "borrowed fault"
+    }
+    createBorrowed.requestRedraw()
+    check(createBorrowed.createdSessions == 0 && createBorrowed.attachCalls == 0 &&
+        createBorrowed.nativeHandle == 0L && !createBorrowed.running)
+    // Explicit removal, an invalid surface, a destroyed surface or termination never create.
+    val createRemoved = failedCreation(active = true)
+    createRemoved.createAccepted = true
+    createRemoved.surfaceCreated(createRemoved.holder)
+    createRemoved.attachNativeSession(0L)
+    createRemoved.failPresentation("removed")
+    createRemoved.requestRedraw()
+    check(createRemoved.createdSessions == 1 && createRemoved.nativeHandle == 0L &&
+        createRemoved.attachCalls == 1 && !createRemoved.running)
+    val createInvalid = failedCreation(active = true)
+    createInvalid.surfaceCreated(createInvalid.holder)
+    createInvalid.createAccepted = true
+    createInvalid.holder.surface.isValid = false
+    createInvalid.requestRedraw()
+    check(createInvalid.createdSessions == 1 && createInvalid.nativeHandle == 0L && !createInvalid.running)
+    val createDestroyed = failedCreation(active = true)
+    createDestroyed.surfaceCreated(createDestroyed.holder)
+    var createDestroyedDone = 0
+    createDestroyed.surfaceRedrawNeededAsync(createDestroyed.holder, Runnable { createDestroyedDone++ })
+    createDestroyed.surfaceDestroyed(createDestroyed.holder)
+    createDestroyed.createAccepted = true
+    createDestroyed.requestRedraw()
+    check(createDestroyed.createdSessions == 1 && createDestroyed.nativeHandle == 0L &&
+        !createDestroyed.running && createDestroyedDone == 1)
+    val createTerminated = failedCreation(active = true)
+    createTerminated.surfaceCreated(createTerminated.holder)
+    createTerminated.onLifecycle(createTerminated.LIFECYCLE_TERMINATED)
+    createTerminated.createAccepted = true
+    createTerminated.requestRedraw()
+    check(createTerminated.createdSessions == 1 && createTerminated.nativeHandle == 0L &&
+        !createTerminated.running)
 
     // Finding 2: Attaching healthy session B after session A failed on a live admitted surface.
     val replaceFailed = ResizeProbe().apply {

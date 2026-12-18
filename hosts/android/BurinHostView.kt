@@ -144,12 +144,15 @@ class BurinHostView(context: Context) : SurfaceView(context),
         markRedrawPending()
         if (presentationError == null) return
         val handle = nativeHandle
-        if (handle == 0L || !surfaceExists || lifecycleTerminated ||
-            holder.surface?.isValid != true) return
+        if (!surfaceExists || lifecycleTerminated || holder.surface?.isValid != true) return
         if (!surfaceAttached) {
-            admitSurface()
+            // A view-owned session whose creation failed is created again. A
+            // borrowed session not provided yet, or an explicitly removed one,
+            // is never fabricated.
+            if (handle != 0L || (ownsNativeSession && !sessionRemoved)) admitSurface()
             return
         }
+        if (handle == 0L) return
         if (!resizeToObservedViewport(handle)) return
         if (isSurfaceCpuOnly() && nativeIsGpuMode(handle) == 1 &&
             (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
@@ -219,7 +222,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
     //   retry as API 26+ does. doFrame keeps retrying the null canvas and only
     //   a successful post clears legacyRedrawError and completes waiters. The
     //   platform still treats the return as completion; that cannot be avoided
-    //   on API < 26.
+    //   on API < 26: Android 7.1.2 SurfaceView calls finishDrawing in a finally
+    //   block right after the synchronous callback
+    //   (https://github.com/aosp-mirror/platform_frameworks_base/blob/android-7.1.2_r39/core/java/android/view/SurfaceView.java#L592-L605),
+    //   so during a permanent null canvas the bound avoids an indefinite UI
+    //   wait and automatic frame retries continue instead.
     // - On API 26+, Android's normal path is surfaceRedrawNeededAsync. Direct
     //   diagnostic calls to surfaceRedrawNeeded on API 26+ preserve GPU mode
     //   (recording synchronous unavailability in legacyRedrawError without
