@@ -1922,6 +1922,10 @@ typedef struct {
     }
 }
 
+- (BOOL)burinGpuPipelinesReady {
+    return _gpuPipeline && _gpuPipelineMultiplyPass1 && _gpuPipelineMultiplyPass2;
+}
+
 - (BurinIOSSession *)burinEnsureSession {
     if (_session && _session->initialized) {
         return _session;
@@ -1939,7 +1943,7 @@ typedef struct {
     if (g_ios_has_default_cb) {
         cfg.user_data = g_ios_default_user_data;
     }
-    if (_preferGpuInstanced && _gpuPipeline) {
+    if (_preferGpuInstanced && [self burinGpuPipelinesReady]) {
         cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
     }
     const BurinMobileCallbacks *cb_ptr = g_ios_has_default_cb ? &g_ios_default_cb : NULL;
@@ -2022,46 +2026,64 @@ typedef struct {
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
     pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    _gpuPipeline = [device newRenderPipelineStateWithDescriptor:pd error:&err];
-    if (!_gpuPipeline) return;
+    // Keep setup local under ARC so any failure leaves the CPU path intact.
+    id<MTLRenderPipelineState> normal = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!normal) return;
 
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
     pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
-    _gpuPipelineMultiplyPass1 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    id<MTLRenderPipelineState> multiply1 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!multiply1) return;
 
     pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
     pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
     pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
     pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    _gpuPipelineMultiplyPass2 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    id<MTLRenderPipelineState> multiply2 = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!multiply2) return;
 
+    const uint32_t capacity = 4096U;
+    id<MTLBuffer> buffers[BURIN_IOS_FRAME_RING];
     for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) {
-        _instanceBufCaps[i] = 4096U;
-        _instanceBufs[i] = [device newBufferWithLength:(NSUInteger)_instanceBufCaps[i] * sizeof(BurinInstance)
-                                               options:MTLResourceStorageModeShared];
+        buffers[i] = [device newBufferWithLength:(NSUInteger)capacity * sizeof(BurinInstance)
+                                         options:MTLResourceStorageModeShared];
+        if (!buffers[i].contents) return;
     }
-    _emptyCurveBuf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
-    if (_emptyCurveBuf && _emptyCurveBuf.contents) memset(_emptyCurveBuf.contents, 0, 64);
-    _emptyBandBuf = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
-    if (_emptyBandBuf && _emptyBandBuf.contents) memset(_emptyBandBuf.contents, 0, 256);
+    id<MTLBuffer> curve = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> band = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!curve.contents || !band.contents) return;
+    memset(curve.contents, 0, 64);
+    memset(band.contents, 0, 256);
 
     MTLTextureDescriptor *itd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                    width:1
                                                                                   height:1
                                                                                mipmapped:NO];
     itd.usage = MTLTextureUsageShaderRead;
-    _imageTex = [device newTextureWithDescriptor:itd];
-    if (_imageTex) {
-        uint8_t zeroPx[4] = { 0, 0, 0, 0 };
-        [_imageTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:zeroPx bytesPerRow:4];
-    }
+    id<MTLTexture> image = [device newTextureWithDescriptor:itd];
+    if (!image) return;
+    uint8_t zeroPx[4] = { 0, 0, 0, 0 };
+    [image replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:zeroPx bytesPerRow:4];
     MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
-    _sampler = [device newSamplerStateWithDescriptor:sd];
-    for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) { _uploadedAtlasGen[i] = 0U; }
+    id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sd];
+    if (!sampler) return;
+
+    for (uint32_t i = 0; i < BURIN_IOS_FRAME_RING; ++i) {
+        _instanceBufs[i] = buffers[i];
+        _instanceBufCaps[i] = capacity;
+        _uploadedAtlasGen[i] = 0U;
+    }
+    _emptyCurveBuf = curve;
+    _emptyBandBuf = band;
+    _imageTex = image;
+    _sampler = sampler;
+    _gpuPipelineMultiplyPass1 = multiply1;
+    _gpuPipelineMultiplyPass2 = multiply2;
+    _gpuPipeline = normal;
     [self burinInvalidateImageSlots];
 }
 
@@ -2084,7 +2106,7 @@ typedef struct {
         _tokenizer = [[UITextInputStringTokenizer alloc] initWithTextInput:self];
         if (device) {
             self.commandQueue = [device newCommandQueue];
-            [self burinInitGpuPipeline:device];
+            if (self.commandQueue) [self burinInitGpuPipeline:device];
         }
         (void)[self burinEnsureSession];
 
@@ -2635,7 +2657,7 @@ typedef struct {
     if (dt > 0.1) dt = 0.1;
     self.lastFrameTime = now;
 
-    if (!_gpuPipeline && burin_ios_session_is_gpu_mode(s)) {
+    if (![self burinGpuPipelinesReady] && burin_ios_session_is_gpu_mode(s)) {
         if (burin_ios_session_set_gpu_mode(s, 0U) != 0) return;
     }
 
@@ -2664,7 +2686,8 @@ typedef struct {
 }
 
 - (BOOL)burinPresentSession:(BurinIOSSession *)s inView:(MTKView *)view {
-    if (_gpuPipeline && burin_ios_session_is_gpu_mode(s) && self.commandQueue && self.device) {
+    if (burin_ios_session_is_gpu_mode(s)) {
+        if (![self burinGpuPipelinesReady] || !self.commandQueue || !self.device) return NO;
         const BurinMobileRuntime *rt = burin_ios_session_runtime_state(s);
         if (!rt || rt->width == 0U || rt->height == 0U) return NO;
         // State, accessibility and input advance above. Never wait for the GPU
@@ -2744,6 +2767,7 @@ typedef struct {
 
         uint32_t instCount = 0U;
         uint32_t drawCount = 0U;
+        BurinInstance *drawInsts = NULL;
         const BurinInstance *insts = burin_ios_session_instances(s, &instCount);
         if (instCount > BURIN_IOS_MAX_INSTANCES) instCount = BURIN_IOS_MAX_INSTANCES;
         if (instCount > 0U && insts) {
@@ -2753,13 +2777,13 @@ typedef struct {
                                                                    options:MTLResourceStorageModeShared];
                 _instanceBufCaps[ringSlot] = _instanceBufs[ringSlot] ? nextCap : 0U;
             }
-            if (_instanceBufs[ringSlot] && _instanceBufs[ringSlot].contents) {
-                BurinInstance *dst = (BurinInstance *)_instanceBufs[ringSlot].contents;
+            drawInsts = (BurinInstance *)_instanceBufs[ringSlot].contents;
+            if (drawInsts) {
                 for (uint32_t i = 0U; i < instCount; ++i) {
                     uint32_t k = insts[i].kind;
                     /* Filter out bezier_glyph (7, requires populated curve/band buffers) and unknown kinds (>8). */
                     if (k <= 8U && k != 7U) {
-                        dst[drawCount++] = insts[i];
+                        drawInsts[drawCount++] = insts[i];
                     }
                 }
             }
@@ -2773,7 +2797,7 @@ typedef struct {
         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.067, 0.075, 0.090, 1.0);
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-        if (!enc || (instCount && (!insts || !_instanceBufs[ringSlot].contents)) ||
+        if (!enc || (instCount && !drawInsts) ||
             (drawCount && (!_atlasTex[ringSlot] || !imageTex || !_sampler))) {
             [enc endEncoding];
             if (sema) dispatch_semaphore_signal(sema);
@@ -2797,44 +2821,39 @@ typedef struct {
             [enc setFragmentTexture:_atlasTex[ringSlot] atIndex:0];
             [enc setFragmentTexture:imageTex atIndex:1];
             [enc setFragmentSamplerState:_sampler atIndex:0];
-            const BurinInstance *drawInsts = (const BurinInstance *)_instanceBufs[ringSlot].contents;
-            if (drawInsts && _gpuPipelineMultiplyPass1 && _gpuPipelineMultiplyPass2) {
-                uint32_t runStart = 0U;
-                while (runStart < drawCount) {
-                    int isMul = (drawInsts[runStart].kind == BURIN_INSTANCE_KIND_IMAGE &&
-                                 (drawInsts[runStart].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U);
-                    if (isMul) {
-                        [enc setRenderPipelineState:_gpuPipelineMultiplyPass1];
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                                vertexStart:0
-                                vertexCount:4
-                              instanceCount:1
-                               baseInstance:runStart];
-                        [enc setRenderPipelineState:_gpuPipelineMultiplyPass2];
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                                vertexStart:0
-                                vertexCount:4
-                              instanceCount:1
-                               baseInstance:runStart];
-                        [enc setRenderPipelineState:_gpuPipeline];
-                        runStart += 1U;
-                    } else {
-                        uint32_t runEnd = runStart + 1U;
-                        while (runEnd < drawCount &&
-                               !(drawInsts[runEnd].kind == BURIN_INSTANCE_KIND_IMAGE &&
-                                 (drawInsts[runEnd].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U)) {
-                            runEnd += 1U;
-                        }
-                        [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                                vertexStart:0
-                                vertexCount:4
-                              instanceCount:(runEnd - runStart)
-                               baseInstance:runStart];
-                        runStart = runEnd;
+            uint32_t runStart = 0U;
+            while (runStart < drawCount) {
+                int isMul = (drawInsts[runStart].kind == BURIN_INSTANCE_KIND_IMAGE &&
+                             (drawInsts[runStart].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U);
+                if (isMul) {
+                    [enc setRenderPipelineState:_gpuPipelineMultiplyPass1];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                            vertexStart:0
+                            vertexCount:4
+                          instanceCount:1
+                           baseInstance:runStart];
+                    [enc setRenderPipelineState:_gpuPipelineMultiplyPass2];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                            vertexStart:0
+                            vertexCount:4
+                          instanceCount:1
+                           baseInstance:runStart];
+                    [enc setRenderPipelineState:_gpuPipeline];
+                    runStart += 1U;
+                } else {
+                    uint32_t runEnd = runStart + 1U;
+                    while (runEnd < drawCount &&
+                           !(drawInsts[runEnd].kind == BURIN_INSTANCE_KIND_IMAGE &&
+                             (drawInsts[runEnd].flags & BURIN_INSTANCE_FLAG_BLEND_MULTIPLY) != 0U)) {
+                        runEnd += 1U;
                     }
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                            vertexStart:0
+                            vertexCount:4
+                          instanceCount:(runEnd - runStart)
+                           baseInstance:runStart];
+                    runStart = runEnd;
                 }
-            } else {
-                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawCount];
             }
         }
         [enc endEncoding];

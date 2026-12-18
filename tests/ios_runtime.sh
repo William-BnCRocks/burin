@@ -79,14 +79,24 @@ with_timeout() {
 sim() { xcrun simctl --set "$devset" "$@"; }
 
 cleanup() {
-    local status=$?
+    local status=$? delete_status
     if [ -n "$udid" ]; then
         with_timeout 30 xcrun simctl --set "$devset" terminate "$udid" "$bundle_id" >/dev/null 2>&1
         with_timeout 120 xcrun simctl --set "$devset" shutdown "$udid" >/dev/null 2>&1
-        with_timeout 120 xcrun simctl --set "$devset" delete "$udid" >>"$out/simulator.log" 2>&1 &&
-            echo "[burin-ios] deleted private simulator $udid" >>"$summary"
+        if with_timeout 120 xcrun simctl --set "$devset" delete "$udid" >>"$out/simulator.log" 2>&1; then
+            say "deleted private simulator $udid"
+        else
+            delete_status=$?
+            if [ "$delete_status" -eq 124 ]; then
+                say "FAIL delete private simulator $udid timed out (exit 124), see $out/simulator.log"
+            else
+                say "FAIL delete private simulator $udid (exit $delete_status), see $out/simulator.log"
+            fi
+            if [ "$status" -eq 0 ]; then status=1; fi
+        fi
     fi
     rmdir "$devset" 2>/dev/null || true
+    if [ "$status" -eq 0 ]; then say "ALL PASSED (logs in $out)"; fi
     # Preserve compiler outputs alongside the logs for diagnosis.
     exit "$status"
 }
@@ -326,5 +336,4 @@ if printf '%s' "$results" | grep -q ' FAIL$'; then
     say "FAILED (logs in $out)"
     exit 1
 fi
-say "ALL PASSED (logs in $out)"
 exit 0
