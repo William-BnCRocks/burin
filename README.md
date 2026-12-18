@@ -148,7 +148,21 @@ for (rects) |r| {
 `uploadRegion` is your texture upload function. The upper edges are exclusive.
 An empty result skips the upload. Extra rectangles merge into the final slot,
 so a smaller buffer can increase the area copied. A viewport resize requires a
-full upload. To check a transparent opening, compare the rendered RGBA8 pixels
+full upload.
+
+This converts the damage you declared. The tiled rasterizer can repaint more
+than that, for example after a resize or an atlas change, even when the diff is
+empty. To upload what it actually rewrote, ask it directly.
+
+```zig
+var slots: [16]burin.cpu_raster.PixelRect = undefined;
+const drawn = try burin.cpu_raster.rasterizeTiledDamageAndUploads(
+    &fb, draw_list, clear, glyphs, images, null, &grid, &tracker, &slots,
+);
+for (drawn.rects) |r| {
+    try uploadRegion(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+}
+``` To check a transparent opening, compare the rendered RGBA8 pixels
 against a separate frame without the overlay using
 `burin.ui_verifier.firstCutoutChange`. Use `burin.screen_test.verify` to
 check that the intended actions receive input at their centers.
