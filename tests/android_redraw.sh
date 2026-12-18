@@ -38,8 +38,10 @@ fi
     sed -n '/^    fun attachNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt
     sed -n '/^    private fun ensureNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
+    sed -n '/^    private fun observeSurface(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     sed -n '/^    private fun admitSurface(/,/^    }$/p' hosts/android/BurinHostView.kt |
-        sed 's/private fun/fun/; s/SurfaceHolder/LegacyHolder/'
+        sed 's/private fun/fun/'
     sed -n '/^    override fun surfaceCreated(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/override fun/fun/; s/SurfaceHolder/LegacyHolder/'
     sed -n '/^    override fun surfaceChanged(holder:/,/^    }$/p' hosts/android/BurinHostView.kt |

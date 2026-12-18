@@ -65,7 +65,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     // Presenter whose stall caused the current fault. Its retirement resumes presentation.
     private var stalledRenderer: BurinGpuPresenter? = null
     /**
-     * Last terminal presentation failure. Creating a new surface, replacing the session, or an explicit [requestRedraw] after repair permits a retry.
+     * Last terminal presentation failure. Creating a new surface, replacing the session, re-attaching a
+     * session whose admission was rejected, or an explicit [requestRedraw] after repair permits a retry.
      * A watchdog fault caused by a stalled EGL worker clears itself once that worker unblocks and retires.
      * Failure never finishes redraw waiters on an attached surface: only a post or swap that
      * includes them, surface loss, or session loss does.
@@ -134,16 +135,21 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * Re-present retained content on the next active tick (view thread).
      * When presentation previously stopped on a fatal error and the caller repaired
      * native state without resizing, an explicit call clears recovery state and
-     * retries on the existing admitted surface. If a rejected resize left the
-     * accepted viewport behind the surface, the latest observed geometry must be
-     * accepted first; presentation never resumes at the smaller viewport.
+     * retries on the existing admitted surface. A session whose admission was
+     * rejected retries it at the latest observed geometry. If a rejected resize
+     * left the accepted viewport behind the surface, the latest observed geometry
+     * must be accepted first; presentation never resumes at the smaller viewport.
      */
     fun requestRedraw() {
         markRedrawPending()
         if (presentationError == null) return
         val handle = nativeHandle
-        if (handle == 0L || !surfaceExists || !surfaceAttached || lifecycleTerminated ||
+        if (handle == 0L || !surfaceExists || lifecycleTerminated ||
             holder.surface?.isValid != true) return
+        if (!surfaceAttached) {
+            admitSurface()
+            return
+        }
         if (!resizeToObservedViewport(handle)) return
         if (isSurfaceCpuOnly() && nativeIsGpuMode(handle) == 1 &&
             (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
@@ -177,14 +183,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private val redrawCompletions = BurinRedrawCompletions()
 
     override fun surfaceRedrawNeededAsync(holder: SurfaceHolder, drawingFinished: Runnable) {
-        if (nativeHandle == 0L || !surfaceExists || !(surfaceAttached || surfaceViewportAccepted) ||
-            !holder.surface.isValid || lifecycleTerminated) {
-            drawingFinished.run() // No session holds a surface that could present.
+        if (!surfaceExists || !holder.surface.isValid || lifecycleTerminated ||
+            (nativeHandle == 0L && sessionRemoved)) {
+            drawingFinished.run() // No session can ever present to this surface.
             return
         }
-        // Paused or faulted surfaces still owe the framework a frame. Only a
-        // presentation that includes these waiters, or surface or session loss,
-        // completes them.
+        // Paused, faulted or not yet admitted surfaces still owe the framework a
+        // frame. Only a presentation that includes these waiters, or surface or
+        // session loss, completes them.
         redrawCompletions.request(drawingFinished)
         markRedrawPending()
     }
@@ -393,12 +399,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var surfacePxWidth: Int = 1
     private var surfacePxHeight: Int = 1
     private var surfaceDpr: Float = 1f
-    // fbWidth/fbHeight/surfaceDpr were accepted for the current surface, even
-    // if a later session replacement left no session attached to it.
-    private var surfaceViewportAccepted = false
+    // The embedder explicitly removed its session. Until another is attached,
+    // the surface has no future presentation, unlike a borrowed session that
+    // has not been provided yet.
+    private var sessionRemoved = false
     // Latest valid geometry the OS delivered for the current surface, with the
-    // density of that event. A rejected resize leaves it ahead of the accepted
-    // surfacePxWidth/surfacePxHeight/surfaceDpr.
+    // density of that event, whether or not any session accepted it. A
+    // rejection leaves it ahead of the accepted
+    // surfacePxWidth/surfacePxHeight/surfaceDpr, which only matter while attached.
     private var observedPxWidth: Int = 1
     private var observedPxHeight: Int = 1
     private var observedDpr: Float = 1f
@@ -488,10 +496,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
     /**
      * Attaches an embedder-created `BurinAndroidSession*` native handle (created via
      * `burin_android_session_create(&cfg, &cb)`) to this view before or during surface setup.
+     * Attaching `0L` with a previous session is an explicit final removal. Re-attaching the
+     * current handle is idempotent unless its admission to the live surface was rejected,
+     * which it then retries.
      */
     fun attachNativeSession(sessionHandle: Long, takeOwnership: Boolean = false) {
         val prev = nativeHandle
-        val liveSurface = surfaceExists && surfaceViewportAccepted && holder.surface?.isValid == true
+        val liveSurface = surfaceExists && holder.surface?.isValid == true
         if (prev != sessionHandle) {
             clearRecoveryState()
             // The surface still exists. Its redraw waiters belong to the next
@@ -501,69 +512,28 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (prev != 0L) {
                 if (ownsNativeSession) {
                     nativeDestroy(prev)
-                } else {
+                } else if (surfaceAttached) {
                     nativeSurfaceDetach(prev)
                 }
             }
+            surfaceAttached = false
             // Atlas generation numbers belong to one native session.
             gpuRenderer?.retire()
             systemFontsLoaded = false
             resetA11yProjectionState(notify = prev != 0L || sessionHandle != 0L)
         }
+        sessionRemoved = sessionHandle == 0L && (prev != 0L || sessionRemoved)
         nativeHandle = sessionHandle
         ownsNativeSession = takeOwnership
         markRedrawPending()
-        if (sessionHandle == 0L) {
+        if (sessionHandle == 0L || !liveSurface) {
             running = false
             Choreographer.getInstance().removeFrameCallback(this)
             return
         }
-        if (prev != sessionHandle && liveSurface) {
-            // The new session has never seen this surface. Give it the latest
-            // observed geometry before its first frame, which a rejected resize
-            // may have left ahead of the accepted viewport.
-            val logicalW = (observedPxWidth / observedDpr).toInt().coerceAtLeast(1)
-            val logicalH = (observedPxHeight / observedDpr).toInt().coerceAtLeast(1)
-            if (nativeSurfaceAttach(sessionHandle, logicalW, logicalH, observedDpr) < 0) {
-                // No session holds the surface, but its viewport stays accepted
-                // so a later replacement can reattach and finish redraw waiters.
-                surfaceAttached = false
-                failPresentation("Native surface attachment was rejected")
-                return
-            }
-            surfaceAttached = true
-            surfacePxWidth = observedPxWidth
-            surfacePxHeight = observedPxHeight
-            fbWidth = logicalW
-            fbHeight = logicalH
-            surfaceDpr = observedDpr
-            if (takeOwnership && !systemFontsLoaded) {
-                nativeLoadSystemFonts(sessionHandle)
-                systemFontsLoaded = true
-            }
-            if (hasCachedInsets) {
-                nativeSetWindowInsets(
-                    sessionHandle,
-                    cachedSafeTop,
-                    cachedSafeRight,
-                    cachedSafeBottom,
-                    cachedSafeLeft,
-                    cachedImeBottom,
-                    cachedImeVisible
-                )
-            }
-        }
-        if (prev != sessionHandle && liveSurface && isSurfaceCpuOnly() && nativeIsGpuMode(sessionHandle) == 1 &&
-            (nativeSetGpuMode(sessionHandle, false) != 0 || nativeIsGpuMode(sessionHandle) == 1)
-        ) {
-            failPresentation("Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")
-            return
-        }
-        if (prev != sessionHandle && liveSurface && lifecycleActive && !lifecycleTerminated && !running) {
-            running = true
-            lastFrameNs = System.nanoTime()
-            Choreographer.getInstance().postFrameCallback(this)
-        }
+        // A new session has never seen this surface, and the same one retries
+        // a rejected admission without waiting for another surface event.
+        if (!surfaceAttached) admitSurface()
     }
 
     /**
@@ -579,21 +549,30 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return nativeHandle
     }
 
-    private fun admitSurface(holder: SurfaceHolder, pxWidth: Int, pxHeight: Int) {
-        val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
-        val logicalW = (pxWidth / dpr).toInt().coerceAtLeast(1)
-        val logicalH = (pxHeight / dpr).toInt().coerceAtLeast(1)
-        val cpuOnly = requiresSyncRedrawCpu()
-        surfaceCpuOnly = cpuOnly
-        surfaceViewportAccepted = false
+    // Records the latest valid geometry the OS delivered for the current
+    // surface, with the density of that event, whether or not any session
+    // accepts it.
+    private fun observeSurface(pxWidth: Int, pxHeight: Int) {
         observedPxWidth = pxWidth.coerceAtLeast(1)
         observedPxHeight = pxHeight.coerceAtLeast(1)
-        observedDpr = dpr
-        val handle = if (nativeHandle != 0L) nativeHandle
-            else if (ownsNativeSession) ensureNativeSession(logicalW, logicalH, dpr)
-            else 0L
+        observedDpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
+    }
+
+    // The only admission path: attaches the current session, creating a
+    // view-owned one if needed, to the live surface at the latest observed
+    // geometry. Accepted geometry changes only when native accepts, so a
+    // rejection leaves nothing stale and a later surface event, replacement,
+    // same-handle attach or requestRedraw retries it.
+    private fun admitSurface() {
+        val dpr = observedDpr
+        val logicalW = (observedPxWidth / dpr).toInt().coerceAtLeast(1)
+        val logicalH = (observedPxHeight / dpr).toInt().coerceAtLeast(1)
+        val cpuOnly = isSurfaceCpuOnly()
+        val handle = if (nativeHandle != 0L || !ownsNativeSession) nativeHandle
+            else ensureNativeSession(logicalW, logicalH, dpr)
         if (handle == 0L) {
-            failPresentation("Native surface session creation failed")
+            // A borrowed session not provided yet is admitted when it is attached.
+            if (ownsNativeSession) failPresentation("Native surface session creation failed")
             return
         }
 
@@ -601,9 +580,6 @@ class BurinHostView(context: Context) : SurfaceView(context),
             failPresentation("Native surface attachment was rejected")
             return
         }
-        gpuRenderer?.release()
-        gpuRenderer = null
-        clearRecoveryState()
         if (cpuOnly && nativeIsGpuMode(handle) == 1 &&
             (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
         ) {
@@ -611,20 +587,23 @@ class BurinHostView(context: Context) : SurfaceView(context),
             failPresentation("Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")
             return
         }
+        clearRecoveryState()
+        // Frames in flight belong to another session or viewport.
+        redrawCompletions.invalidate()
         surfaceAttached = true
         fbWidth = logicalW
         fbHeight = logicalH
         surfaceDpr = dpr
-        surfaceViewportAccepted = true
-        surfacePxWidth = pxWidth.coerceAtLeast(1)
-        surfacePxHeight = pxHeight.coerceAtLeast(1)
+        surfacePxWidth = observedPxWidth
+        surfacePxHeight = observedPxHeight
 
         if (ownsNativeSession && !systemFontsLoaded) {
             nativeLoadSystemFonts(handle)
             systemFontsLoaded = true
         }
         val wantGpu = !cpuOnly && (preferGpuInstanced || nativeIsGpuMode(handle) == 1)
-        if (wantGpu) {
+        // A retiring predecessor still owns EGL. doFrame creates the presenter once it retires.
+        if (wantGpu && gpuRenderer == null) {
             if (!initGpuRenderer(handle, holder.surface)) {
                 if (!fallbackToCpu(handle)) return
             }
@@ -642,8 +621,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
             )
         }
         markRedrawPending()
-        running = lifecycleActive && !lifecycleTerminated && holder.surface.isValid
-        if (running) {
+        if (lifecycleActive && !lifecycleTerminated && !running) {
+            running = true
             lastFrameNs = System.nanoTime()
             Choreographer.getInstance().postFrameCallback(this)
         }
@@ -654,26 +633,31 @@ class BurinHostView(context: Context) : SurfaceView(context),
         surfaceExists = true
         surfaceAttached = false
         surfaceCpuOnly = requiresSyncRedrawCpu()
-        admitSurface(holder, width, height)
+        // A presenter of an earlier Surface can never draw to this one.
+        gpuRenderer?.release()
+        gpuRenderer = null
+        observeSurface(width, height)
+        admitSurface()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (!surfaceExists || !holder.surface.isValid) return
-        val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         // Recorded even when no session accepts it, for the next one to attach at.
-        observedPxWidth = width.coerceAtLeast(1)
-        observedPxHeight = height.coerceAtLeast(1)
-        observedDpr = dpr
+        observeSurface(width, height)
         if (!surfaceAttached) {
-            if (nativeHandle == 0L && !ownsNativeSession) return
-            admitSurface(holder, width, height)
+            admitSurface()
             return
         }
+        val dpr = observedDpr
         val handle = nativeHandle
         if (handle == 0L) return
         val logicalW = (width / dpr).toInt().coerceAtLeast(1)
         val logicalH = (height / dpr).toInt().coerceAtLeast(1)
         val orientation = if (width > height) 1 else 0
+        // Frames in flight show the accepted viewport. They cannot answer
+        // redraws of a different one, even once native accepts it.
+        if (observedPxWidth != surfacePxWidth || observedPxHeight != surfacePxHeight ||
+            observedDpr != surfaceDpr) redrawCompletions.invalidate()
         if (nativeResize(handle, logicalW, logicalH, dpr, orientation) != 0) {
             // Frames already in flight show the old viewport and cannot answer
             // redraws of this one.
@@ -704,6 +688,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        val wasAttached = surfaceAttached
         surfaceExists = false
         surfaceAttached = false
         surfaceCpuOnly = false
@@ -719,7 +704,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         presentBitmap?.recycle()
         presentBitmap = null
         val handle = nativeHandle
-        if (handle != 0L) {
+        // A session whose admission was rejected holds nothing to detach.
+        if (handle != 0L && wasAttached) {
             nativeSurfaceDetach(handle)
         }
     }
@@ -730,6 +716,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     fun destroy() {
+        val wasAttached = surfaceAttached
         surfaceExists = false
         surfaceAttached = false
         surfaceCpuOnly = false
@@ -750,7 +737,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             nativeHandle = 0L
             if (ownsNativeSession) {
                 nativeDestroy(handle)
-            } else {
+            } else if (wasAttached) {
                 nativeSurfaceDetach(handle)
             }
         }

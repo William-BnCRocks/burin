@@ -403,13 +403,14 @@ int burin_android_session_attach_surface(
     float                scale_factor
 ) {
     if (!session || !session->initialized) return -1;
-    session->surface_attached = 1U;
     if (width > 0 && height > 0) {
         uint8_t orientation = (width > height)
                                   ? (uint8_t)BURIN_ORIENTATION_LANDSCAPE_LEFT
                                   : (uint8_t)BURIN_ORIENTATION_PORTRAIT;
-        return burin_android_session_resize(session, width, height, scale_factor, orientation);
+        const int rc = burin_android_session_resize(session, width, height, scale_factor, orientation);
+        if (rc != 0) return rc;
     }
+    session->surface_attached = 1U;
     return 0;
 }
 

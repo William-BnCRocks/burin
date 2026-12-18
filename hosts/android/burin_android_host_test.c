@@ -607,6 +607,12 @@ static int check_cpu_admission(void) {
     cfg.height = 4096;
     s = burin_android_session_create(&cfg, &cb);
     BURIN_CHECK(s && s->rgba_cap == 64U * 1024U * 1024U);
+    burin_android_session_detach_surface(s);
+    BURIN_CHECK(!s->surface_attached);
+    BURIN_CHECK(burin_android_session_attach_surface(s, 4096U, 4097U, 1.0f) < 0);
+    BURIN_CHECK(!s->surface_attached);
+    BURIN_CHECK(burin_android_session_attach_surface(s, cfg.width, cfg.height, cfg.scale_factor) == 0);
+    BURIN_CHECK(s->surface_attached);
     ctx.session = s;
     ctx.physical = 0;
     BURIN_CHECK(burin_android_session_step_frame(s, 1) == 0 && ctx.calls == 4);

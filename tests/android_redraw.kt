@@ -193,7 +193,7 @@ private class ResizeProbe {
     var lifecycleActive = true
     var surfaceExists = true
     var surfaceAttached = true
-    var surfaceViewportAccepted = true
+    var sessionRemoved = false
     var surfaceCpuOnly = false
     var ownsNativeSession = true
     var preferGpuInstanced = false
@@ -299,7 +299,7 @@ private class FrameProbe {
     var lifecycleTerminated = false
     var surfaceExists = true
     var surfaceAttached = true
-    var surfaceViewportAccepted = true
+    var sessionRemoved = false
     var surfaceCpuOnly = false
     var presentationError: String? = null
     var legacyRedrawError: String? = null
@@ -322,6 +322,8 @@ private class FrameProbe {
     var observedPxHeight = 64
     var observedDpr = 1f
     fun nativeResize(handle: Long, w: Int, h: Int, scale: Float, orientation: Int): Int = error("unexpected resize")
+    // Attached throughout, so requestRedraw never readmits.
+    fun admitSurface(): Unit = error("unexpected admission")
     // Waiters the last blocked swap was submitted with, as production snapshots them.
     var submitted: BurinRedrawCompletions.Ticket? = null
     val LIFECYCLE_FOREGROUND = 1
@@ -518,6 +520,8 @@ private class LegacyProbe {
     var observedPxHeight = 64
     var observedDpr = 1f
     fun nativeResize(handle: Long, w: Int, h: Int, scale: Float, orientation: Int): Int = error("unexpected resize")
+    // Attached throughout, so requestRedraw never readmits.
+    fun admitSurface(): Unit = error("unexpected admission")
     var swap = true
     fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean {
         created++
@@ -637,12 +641,13 @@ fun main() {
         initialReject.attachCalls == 1 && initialReject.fbWidth == 96)
     initialReject.onLifecycle(initialReject.LIFECYCLE_FOREGROUND)
     check(!initialReject.running && initialReject.presentationError != null)
-    initialReject.requestRedraw()
-    check(!initialReject.running && !initialReject.surfaceAttached && initialReject.presentationError != null)
+    initialReject.requestRedraw() // Retries admission at the observed size, rejected again.
+    check(!initialReject.running && !initialReject.surfaceAttached && initialReject.presentationError != null &&
+        initialReject.attachCalls == 2)
     // Still-too-large surfaceChanged stays rejected.
     initialReject.surfaceChanged(initialReject.holder, 0, 50000, 50000)
     check(initialReject.surfaceExists && !initialReject.surfaceAttached &&
-        !initialReject.running && initialReject.presentationError != null && initialReject.attachCalls == 2)
+        !initialReject.running && initialReject.presentationError != null && initialReject.attachCalls == 3)
     // Smaller valid surfaceChanged admits and restarts when active.
     initialReject.attachAccepted = true
     val admitCallbacksBefore = Choreographer.callbacks
@@ -650,7 +655,7 @@ fun main() {
     check(initialReject.surfaceExists && initialReject.surfaceAttached && initialReject.running &&
         initialReject.presentationError == null && initialReject.fbWidth == 48 &&
         initialReject.fbHeight == 32 && initialReject.surfacePxWidth == 48 &&
-        initialReject.surfacePxHeight == 32 && initialReject.attachCalls == 3 &&
+        initialReject.surfacePxHeight == 32 && initialReject.attachCalls == 4 &&
         Choreographer.callbacks == admitCallbacksBefore + 1)
     // Background pause preserved when smaller retry succeeds while paused.
     val bgReject = ResizeProbe().apply {
@@ -736,21 +741,25 @@ fun main() {
     check(replaceBg.presentationError == null && !replaceBg.running)
     replaceBg.onLifecycle(replaceBg.LIFECYCLE_FOREGROUND)
     check(replaceBg.running)
-    // Does not schedule B if surface is not yet admitted.
+    // A live surface that never admitted A still admits B at its observed geometry. A held nothing,
+    // so it is not detached.
     val replaceUnadmitted = ResizeProbe().apply {
         ownsNativeSession = false
         nativeHandle = 1L
         surfaceExists = true
         surfaceAttached = false
-        surfaceViewportAccepted = false
         presentationError = "attach failed"
         running = false
     }
+    val unadmittedCbBefore = Choreographer.callbacks
     replaceUnadmitted.attachNativeSession(2L, takeOwnership = false)
-    check(replaceUnadmitted.presentationError == null && !replaceUnadmitted.running &&
-        replaceUnadmitted.attaches.isEmpty())
-    // A rejected replacement keeps the accepted 400x800 viewport and its waiters; a later
-    // healthy session reattaches without surfaceChanged and only its presentation completes them.
+    check(replaceUnadmitted.presentationError == null && replaceUnadmitted.running &&
+        replaceUnadmitted.surfaceAttached && replaceUnadmitted.detachedHandles.isEmpty() &&
+        replaceUnadmitted.attaches == listOf(listOf<Number>(2L, 96, 64, 1f)) &&
+        Choreographer.callbacks == unadmittedCbBefore + 1)
+    // A rejected replacement keeps the waiters of the observed 400x800 surface; a later healthy
+    // session attaches without surfaceChanged, the rejected one is not detached, and only the
+    // new session's presentation completes them.
     val replaceInvalid = ResizeProbe().apply {
         ownsNativeSession = false
         nativeHandle = 1L
@@ -766,7 +775,7 @@ fun main() {
     replaceInvalid.attachAccepted = false
     replaceInvalid.attachNativeSession(2L, takeOwnership = false)
     check(replaceInvalid.nativeHandle == 2L && !replaceInvalid.surfaceAttached &&
-        replaceInvalid.surfaceViewportAccepted && replaceInvalid.presentationError != null &&
+        replaceInvalid.detachedHandles == listOf(1L) && replaceInvalid.presentationError != null &&
         !replaceInvalid.running && replaceInvalid.attaches.last().subList(0, 3) == listOf<Number>(2L, 400, 800) &&
         invalidPromiseDone == 0 && replaceInvalid.redrawCompletions.hasPending())
     replaceInvalid.surfaceRedrawNeededAsync(replaceInvalid.holder, Runnable { invalidPromiseDone++ })
@@ -776,7 +785,7 @@ fun main() {
     val invalidCbBefore = Choreographer.callbacks
     replaceInvalid.attachNativeSession(3L, takeOwnership = false)
     check(replaceInvalid.nativeHandle == 3L && replaceInvalid.surfaceAttached &&
-        replaceInvalid.surfaceViewportAccepted && replaceInvalid.presentationError == null &&
+        replaceInvalid.detachedHandles == listOf(1L) && replaceInvalid.presentationError == null &&
         replaceInvalid.running && replaceInvalid.attaches.last().subList(0, 3) == listOf<Number>(3L, 400, 800) &&
         replaceInvalid.fbWidth == 400 && replaceInvalid.fbHeight == 800 &&
         replaceInvalid.resizeCalls == 0 && invalidPromiseDone == 0 &&
@@ -832,9 +841,10 @@ fun main() {
     viewport.surfaceCreated(viewport.holder)
     check(viewport.attaches.size == 3 && viewport.attaches[2] == listOf<Number>(51L, 266, 533, 3f))
 
-    // Rejected attach of a replacement: the previous session is released once and the same handle is
-    // not retried. The surface keeps its accepted viewport, so its waiter stays pending until the
-    // surface is actually lost. A valid surfaceChanged admits the replacement and presentation resumes.
+    // Rejected attach of a replacement: the previous session is released once. Re-attaching the same
+    // handle and requestRedraw each retry admission at the identical viewport; while native keeps
+    // rejecting, the waiter stays pending until the surface is actually lost. A valid surfaceChanged
+    // also admits the replacement and presentation resumes.
     val rejectedAttach = ResizeProbe().apply {
         nativeHandle = 7L
         ownsNativeSession = false
@@ -857,12 +867,14 @@ fun main() {
         rejectedAttachDone == 0 && rejectedAttach.redrawCompletions.hasPending())
     rejectedAttach.attachNativeSession(8L, takeOwnership = false)
     rejectedAttach.requestRedraw()
-    check(rejectedAttach.attaches.size == 2 && rejectedAttach.detachedHandles == listOf(7L) &&
+    check(rejectedAttach.attaches.size == 4 &&
+        rejectedAttach.attaches.drop(1).all { it == listOf<Number>(8L, 400, 800, 1f) } &&
+        rejectedAttach.detachedHandles == listOf(7L) && !rejectedAttach.surfaceAttached &&
         !rejectedAttach.running && rejectedAttach.presentationError != null &&
         rejectedAttachDone == 0 && rejectedAttach.redrawCompletions.hasPending())
     rejectedAttach.attachAccepted = true
     rejectedAttach.surfaceChanged(rejectedAttach.holder, 0, 400, 800)
-    check(rejectedAttach.attaches.size == 3 && rejectedAttach.attaches[2] == listOf<Number>(8L, 400, 800, 1f) &&
+    check(rejectedAttach.attaches.size == 5 && rejectedAttach.attaches[4] == listOf<Number>(8L, 400, 800, 1f) &&
         rejectedAttach.surfaceAttached && rejectedAttach.running && rejectedAttach.presentationError == null &&
         rejectedAttach.detachedHandles == listOf(7L) &&
         rejectedAttachDone == 0 && rejectedAttach.redrawCompletions.hasPending())
@@ -897,7 +909,7 @@ fun main() {
         grown.presentationError?.contains("resize") == true && !grown.running &&
         grown.fbWidth == 200 && grown.fbHeight == 400 && grown.surfaceDpr == 2f &&
         grown.surfacePxWidth == 400 && grown.surfacePxHeight == 800 &&
-        grown.surfaceAttached && grown.surfaceViewportAccepted && grownDone == 0)
+        grown.surfaceAttached && grownDone == 0)
     grown.surfaceRedrawNeededAsync(grown.holder, Runnable { grownDone++ })
     // Session A's delayed post lands after the rejection: neither waiter is acknowledged.
     grown.redrawCompletions.presented(grownOldTicket)
@@ -963,6 +975,236 @@ fun main() {
         grownRepairDone == 0)
     grownRepair.redrawCompletions.presented(grownRepair.redrawCompletions.snapshot())
     check(grownRepairDone == 1)
+
+    // Review of #114: a swap submitted before an accepted resize to a different size or density lands
+    // late. It cannot acknowledge waiters before the new geometry is presented, nor after native accepted
+    // it but CPU-only enforcement failed. An identical successful surfaceChanged keeps the ticket.
+    val late = ResizeProbe()
+    var lateDone = 0
+    late.surfaceRedrawNeededAsync(late.holder, Runnable { lateDone++ })
+    val lateSame = late.redrawCompletions.snapshot()
+    late.surfaceChanged(late.holder, 0, 96, 64)
+    check(late.resizes.size == 1 && late.presentationError == null && lateDone == 0)
+    late.redrawCompletions.presented(lateSame)
+    check(lateDone == 1 && !late.redrawCompletions.hasPending())
+    late.surfaceRedrawNeededAsync(late.holder, Runnable { lateDone++ })
+    val lateSize = late.redrawCompletions.snapshot()
+    late.surfaceChanged(late.holder, 0, 48, 32)
+    check(late.resizes.size == 2 && late.presentationError == null && late.surfacePxWidth == 48)
+    late.redrawCompletions.presented(lateSize)
+    check(lateDone == 1 && late.redrawCompletions.hasPending())
+    val lateDensity = late.redrawCompletions.snapshot()
+    late.resources.displayMetrics.density = 2f
+    late.surfaceChanged(late.holder, 0, 48, 32)
+    check(late.resizes.size == 3 && late.presentationError == null && late.surfaceDpr == 2f)
+    late.redrawCompletions.presented(lateDensity)
+    check(lateDone == 1 && late.redrawCompletions.hasPending())
+    val lateCpu = late.redrawCompletions.snapshot()
+    late.surfaceCpuOnly = true
+    late.gpu = true
+    late.cpuModeAccepted = false
+    late.surfaceChanged(late.holder, 0, 64, 48)
+    check(late.resizes.size == 4 && late.presentationError?.contains("CPU mode") == true && !late.running)
+    late.redrawCompletions.presented(lateCpu)
+    check(lateDone == 1 && late.redrawCompletions.hasPending())
+    late.redrawCompletions.presented(late.redrawCompletions.snapshot())
+    late.redrawCompletions.presented(late.redrawCompletions.snapshot())
+    check(lateDone == 2 && !late.redrawCompletions.hasPending())
+
+    // #114: an oversize first admission of the view-owned CPU session is rejected, and so is the
+    // same-size surfaceChanged. No viewport was ever accepted, yet a GPU replacement with no further
+    // surface event attaches at the latest observed geometry and event density, creates its
+    // presenter and presents to the waiters held since before any admission.
+    val oversize = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = true
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+        width = 5000
+        height = 9000
+        attachAccepted = false
+        hasCachedInsets = true
+    }
+    oversize.resources.displayMetrics.density = 2f
+    oversize.surfaceCreated(oversize.holder)
+    val oversizeCpu = oversize.nativeHandle
+    var oversizeDone = 0
+    oversize.surfaceRedrawNeededAsync(oversize.holder, Runnable { oversizeDone++ })
+    oversize.resources.displayMetrics.density = 2.5f
+    oversize.surfaceChanged(oversize.holder, 0, 5000, 9000)
+    check(oversize.lastCreatedGpuMode == false && oversize.attaches == listOf(
+            listOf<Number>(oversizeCpu, 2500, 4500, 2f), listOf<Number>(oversizeCpu, 2000, 3600, 2.5f)) &&
+        oversize.resizes.isEmpty() && !oversize.surfaceAttached && !oversize.running &&
+        oversize.presentationError?.contains("rejected") == true && oversize.fontLoads.isEmpty() &&
+        oversize.insetHandles.isEmpty() && oversizeDone == 0 && oversize.redrawCompletions.hasPending())
+    val oversizeStale = oversize.redrawCompletions.snapshot()
+    oversize.resources.displayMetrics.density = 4f // No surface event delivered it.
+    oversize.attachAccepted = true
+    oversize.attachSelectsGpu = true
+    val oversizeCbBefore = Choreographer.callbacks
+    oversize.attachNativeSession(70L, takeOwnership = true)
+    check(oversize.attaches.size == 3 && oversize.attaches[2] == listOf<Number>(70L, 2000, 3600, 2.5f) &&
+        oversize.destroyedHandles == listOf(oversizeCpu) && oversize.detachedHandles.isEmpty() &&
+        oversize.surfaceAttached && oversize.running && oversize.presentationError == null &&
+        oversize.nativeIsGpuMode(70L) == 1 && oversize.initGpuCalls == 1 && oversize.gpuRenderer != null &&
+        oversize.fbWidth == 2000 && oversize.fbHeight == 3600 && oversize.surfaceDpr == 2.5f &&
+        oversize.surfacePxWidth == 5000 && oversize.surfacePxHeight == 9000 &&
+        oversize.fontLoads == listOf(70L) && oversize.insetHandles == listOf(70L) &&
+        oversize.redrawPending && Choreographer.callbacks == oversizeCbBefore + 1 && oversizeDone == 0)
+    oversize.redrawCompletions.presented(oversizeStale)
+    check(oversizeDone == 0) // Predates the session that now presents.
+    oversize.redrawCompletions.presented(oversize.redrawCompletions.snapshot())
+    check(oversizeDone == 1)
+    oversize.surfaceDestroyed(oversize.holder)
+    check(oversize.detachedHandles == listOf(70L) && oversize.destroyedHandles == listOf(oversizeCpu))
+
+    // A surface created before the borrowed session is provided holds its waiters (attaching 0L
+    // before any session is not a removal) and admits that session at the latest observed geometry.
+    val preHandle = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = false
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+        width = 300
+        height = 600
+        hasCachedInsets = true
+    }
+    preHandle.resources.displayMetrics.density = 1.5f
+    preHandle.surfaceCreated(preHandle.holder)
+    var preDone = 0
+    preHandle.surfaceRedrawNeededAsync(preHandle.holder, Runnable { preDone++ })
+    preHandle.attachNativeSession(0L)
+    preHandle.resources.displayMetrics.density = 2f
+    preHandle.surfaceChanged(preHandle.holder, 0, 400, 800)
+    preHandle.requestRedraw()
+    check(preHandle.surfaceExists && !preHandle.surfaceAttached && !preHandle.running &&
+        preHandle.presentationError == null && preHandle.attaches.isEmpty() &&
+        preHandle.createdSessions == 0 && preDone == 0 && preHandle.redrawCompletions.hasPending())
+    val preCbBefore = Choreographer.callbacks
+    preHandle.attachNativeSession(80L)
+    check(preHandle.attaches == listOf(listOf<Number>(80L, 200, 400, 2f)) && preHandle.surfaceAttached &&
+        preHandle.running && preHandle.presentationError == null && preHandle.fbWidth == 200 &&
+        preHandle.surfacePxHeight == 800 && preHandle.insetHandles == listOf(80L) &&
+        preHandle.fontLoads.isEmpty() && preHandle.detachedHandles.isEmpty() &&
+        preHandle.destroyedHandles.isEmpty() && Choreographer.callbacks == preCbBefore + 1 && preDone == 0)
+    preHandle.redrawCompletions.presented(preHandle.redrawCompletions.snapshot())
+    check(preDone == 1)
+    // Pause holds across admission of a replacement. An explicit final removal releases the waiters
+    // and answers new requests at once, until another session is attached and admitted.
+    preHandle.onLifecycle(preHandle.LIFECYCLE_BACKGROUND)
+    preHandle.surfaceRedrawNeededAsync(preHandle.holder, Runnable { preDone++ })
+    val pausedCbBefore = Choreographer.callbacks
+    preHandle.attachNativeSession(81L)
+    check(preHandle.attaches.size == 2 && preHandle.attaches[1] == listOf<Number>(81L, 200, 400, 2f) &&
+        preHandle.detachedHandles == listOf(80L) && preHandle.surfaceAttached && !preHandle.running &&
+        Choreographer.callbacks == pausedCbBefore && preDone == 1)
+    preHandle.onLifecycle(preHandle.LIFECYCLE_FOREGROUND)
+    check(preHandle.running && Choreographer.callbacks == pausedCbBefore + 1 && preDone == 1)
+    preHandle.attachNativeSession(0L)
+    check(preDone == 2 && !preHandle.running && !preHandle.surfaceAttached &&
+        preHandle.detachedHandles == listOf(80L, 81L))
+    preHandle.surfaceRedrawNeededAsync(preHandle.holder, Runnable { preDone++ })
+    check(preDone == 3)
+    preHandle.attachNativeSession(82L)
+    preHandle.surfaceRedrawNeededAsync(preHandle.holder, Runnable { preDone++ })
+    check(preHandle.attaches.last() == listOf<Number>(82L, 200, 400, 2f) && preHandle.running && preDone == 3)
+    preHandle.surfaceDestroyed(preHandle.holder)
+    check(preDone == 4 && preHandle.detachedHandles == listOf(80L, 81L, 82L))
+
+    // A replacement whose attachment is rejected is repaired in place and recovered either by
+    // requestRedraw or by re-attaching the same handle, with no surface event. Repeated failed
+    // retries at the identical viewport keep every waiter; old tickets never answer the new session.
+    for (viaAttach in listOf(false, true)) {
+        val same = ResizeProbe().apply {
+            nativeHandle = 0L
+            ownsNativeSession = true
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+            width = 600
+            height = 300
+        }
+        same.resources.displayMetrics.density = 1.5f
+        same.surfaceCreated(same.holder)
+        val sameFirst = same.nativeHandle
+        var sameDone = 0
+        same.surfaceRedrawNeededAsync(same.holder, Runnable { sameDone++ })
+        val sameStale = same.redrawCompletions.snapshot()
+        same.attachAccepted = false
+        same.attachNativeSession(90L)
+        same.surfaceRedrawNeededAsync(same.holder, Runnable { sameDone++ })
+        repeat(2) { if (viaAttach) same.attachNativeSession(90L) else same.requestRedraw() }
+        check(same.attaches.size == 4 &&
+            same.attaches.drop(1).all { it == listOf<Number>(90L, 400, 200, 1.5f) } &&
+            !same.surfaceAttached && !same.running && same.presentationError != null &&
+            same.destroyedHandles == listOf(sameFirst) && same.detachedHandles.isEmpty() &&
+            same.resizes.isEmpty() && sameDone == 0 && same.redrawCompletions.hasPending())
+        same.resources.displayMetrics.density = 3f // No surface event delivered it.
+        same.attachAccepted = true
+        same.attachSelectsGpu = true
+        val sameCbBefore = Choreographer.callbacks
+        if (viaAttach) same.attachNativeSession(90L) else same.requestRedraw()
+        check(same.attaches.size == 5 && same.attaches[4] == listOf<Number>(90L, 400, 200, 1.5f) &&
+            same.surfaceAttached && same.running && same.presentationError == null &&
+            same.fbWidth == 400 && same.fbHeight == 200 && same.surfaceDpr == 1.5f &&
+            same.surfacePxWidth == 600 && same.nativeIsGpuMode(90L) == 1 && same.gpuRenderer != null &&
+            Choreographer.callbacks == sameCbBefore + 1 && sameDone == 0)
+        same.redrawCompletions.presented(sameStale)
+        check(sameDone == 0)
+        // The same healthy handle is idempotent through either route.
+        same.attachNativeSession(90L)
+        same.requestRedraw()
+        check(same.attaches.size == 5 && same.detachedHandles.isEmpty() && same.running &&
+            Choreographer.callbacks == sameCbBefore + 1)
+        same.redrawCompletions.presented(same.redrawCompletions.snapshot())
+        check(sameDone == 2)
+        same.surfaceDestroyed(same.holder)
+        check(same.detachedHandles == listOf(90L) && same.destroyedHandles == listOf(sameFirst))
+    }
+
+    // A destroyed surface's observations are never inherited: the next surface is admitted at its own
+    // creation geometry and density, also when that admission is first rejected and then retried.
+    // A surface whose session was never admitted is lost without detaching anything.
+    val recreate = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = true
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+        width = 800
+        height = 400
+    }
+    recreate.resources.displayMetrics.density = 2f
+    recreate.surfaceCreated(recreate.holder)
+    val recreateHandle = recreate.nativeHandle
+    recreate.resources.displayMetrics.density = 4f
+    recreate.accepted = false
+    recreate.surfaceChanged(recreate.holder, 0, 2000, 1000)
+    recreate.surfaceDestroyed(recreate.holder)
+    check(recreate.detachedHandles == listOf(recreateHandle) && !recreate.surfaceExists)
+    recreate.accepted = true
+    recreate.width = 640
+    recreate.height = 320
+    recreate.resources.displayMetrics.density = 1f
+    recreate.attachAccepted = false
+    recreate.surfaceCreated(recreate.holder)
+    var recreateDone = 0
+    recreate.surfaceRedrawNeededAsync(recreate.holder, Runnable { recreateDone++ })
+    recreate.attachAccepted = true
+    recreate.requestRedraw()
+    check(recreate.attaches.size == 3 && recreate.attaches[1] == listOf<Number>(recreateHandle, 640, 320, 1f) &&
+        recreate.attaches[2] == recreate.attaches[1] && recreate.resizes.size == 1 &&
+        recreate.surfaceAttached && recreate.running && recreate.presentationError == null &&
+        recreate.fbWidth == 640 && recreate.surfacePxWidth == 640 && recreate.surfaceDpr == 1f &&
+        recreateDone == 0)
+    recreate.surfaceDestroyed(recreate.holder)
+    recreate.attachAccepted = false
+    recreate.surfaceCreated(recreate.holder)
+    recreate.surfaceDestroyed(recreate.holder)
+    check(recreate.detachedHandles == listOf(recreateHandle, recreateHandle) && recreateDone == 1 &&
+        recreate.destroyedHandles.isEmpty())
 
     // Finding 3: Explicit caller requestRedraw recovers after native-only repair without resizing,
     // while internal invalidation and foregrounding do not reset fatal state.
