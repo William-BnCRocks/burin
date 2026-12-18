@@ -8,8 +8,13 @@ const Text = []const u8;
 pub const DocumentOptions = struct {
     navigation: bool = false,
     fragments: bool = false,
+    /// For command-enabled navigation, hash the exact served _burin/views.wasm bytes.
+    /// Omitting the digest keeps the static HTML fallback and disables client activation.
+    wasm_sha256: ?[32]u8 = null,
 };
 
+/// For apps with commands, use documentWithOptions and supply wasm_sha256
+/// to enable client navigation and shortcuts. See examples/commands.md.
 pub fn document(app: ui.App, state: *const ui.State, out: *Writer) !void {
     try documentWithOptions(app, state, out, .{ .navigation = true });
 }
@@ -26,7 +31,13 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         .stylesheet = "/_burin/components.css",
     };
     try doc.begin(out);
-    try out.writeAll("<div class=\"burin\">");
+    try out.writeAll("<div class=\"burin\"");
+    if (app.commands.len != 0) try out.writeAll(" data-burin-command-ui");
+    if (options.wasm_sha256) |digest| {
+        var encoded: [44]u8 = undefined;
+        try out.print(" data-burin-wasm=\"sha256-{s}\"", .{std.base64.standard.Encoder.encode(&encoded, &digest)});
+    }
+    try out.writeAll(">");
     if (app.show_name or app.navigation.len != 0) {
         try out.writeAll("<header>");
         if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "b", app.name);
@@ -1185,4 +1196,22 @@ test "media shares text role styles with empty wrappers and preserves explicit o
         }
         app.styles = &.{.{ .role = .text, .style = .{ .radius = 12 } }};
     }
+}
+
+test "command document intent survives an omitted digest" {
+    const app: ui.App = .{
+        .name = "Commands",
+        .pages = &.{.{ .path = "/", .title = "Home", .children = &.{} }},
+        .commands = &.{.{ .id = 1, .title = "Notice", .action = .{ .toast = .{ .title = "Done" } } }},
+    };
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-wasm") == null);
+    out = Writer.fixed(&buf);
+    var plain = app;
+    plain.commands = &.{};
+    try document(plain, &.{}, &out);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui") == null);
 }

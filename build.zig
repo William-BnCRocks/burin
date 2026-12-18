@@ -543,6 +543,7 @@ pub fn build(b: *std.Build) void {
     const gen = b.addRunArtifact(page_gen);
     const site = gen.addOutputDirectoryArg("site");
     gen.addArg(base);
+    gen.addFileArg(views.getEmittedBin());
     navigation_step.dependOn(&b.addInstallDirectory(.{ .source_dir = site, .install_dir = mail_dir, .install_subdir = "" }).step);
     navigation_step.dependOn(&b.addInstallFileWithDir(views.getEmittedBin(), mail_dir, "_burin/views.wasm").step);
     navigation_step.dependOn(&b.addInstallFileWithDir(b.path("src/navigation.js"), mail_dir, "_burin/navigation-v1.js").step);
@@ -550,6 +551,7 @@ pub fn build(b: *std.Build) void {
     const portable = b.addRunArtifact(page_gen);
     const portable_site = portable.addOutputDirectoryArg("portable");
     portable.addArg("./");
+    portable.addFileArg(views.getEmittedBin());
     const smoke = b.addSystemCommand(&.{"node"});
     smoke.addFileArg(b.path("scripts/verify_views.mjs"));
     smoke.addDirectoryArg(portable_site);

@@ -7,6 +7,7 @@
 // returning (body is NULL for external paths). One live tree per UI thread.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <commctrl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
@@ -35,7 +36,21 @@ typedef struct {
     BOOL composing, dirty;
 } Item;
 
+enum { Launcher, Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
+enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1 };
 typedef struct {
+    HWND widget[CommandCount];
+    WNDPROC proc[CommandCount];
+    unsigned mode, toast, announced, opener, dismiss_target;
+    ULONGLONG tick;
+    BOOL syncing, composing, stale_query;
+    WCHAR pending_high;
+    BYTE handled[512];
+} Commands;
+
+typedef struct {
+    Commands commands;
+    int bar;
     HWND window;
     BurinEffect effect;
     void *context;
@@ -49,6 +64,11 @@ typedef struct {
     BOOL building, restoring;
     HWND editor, next_focus;
 } View;
+
+static BOOL command_press(View *, UINT);
+static BOOL command_key(View *, UINT, WPARAM, LPARAM, BOOL);
+static void command_layout(View *);
+static void command_refresh(View *);
 
 static int px(View *v, int points) {
     return MulDiv(points, v->dpi, 96);
@@ -114,6 +134,8 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     View *view = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
     BOOL editor = it->s.role == BURIN_TEXTAREA;
     if (view && !view->building) {
+        if (command_press(view, msg)) return 0;
+        if (!it->composing && command_key(view, msg, wp, lp, editor)) return 0;
         if (msg == WM_MOUSEWHEEL && !(wp & MK_SHIFT) && editor) {
             POINT screen = {(short)LOWORD(lp), (short)HIWORD(lp)};
             SCROLLINFO si = {.cbSize = sizeof si, .fMask = SIF_ALL};
@@ -164,7 +186,7 @@ static void clear(View *v) {
 }
 
 static HWND widget(View *v, Item *it, LPCWSTR kind, LPCWSTR text, DWORD style) {
-    HWND h = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style,
+    HWND h = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
         0, 0, 0, 0, v->window, (HMENU)(UINT_PTR)(100 + 2*(it-v->items) + !!it->label),
         GetModuleHandleW(NULL), NULL);
     if (h) SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it);
@@ -482,7 +504,8 @@ static void position(View *v, int offset) {
     SCROLLINFO si = {sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
                      0, max(0, v->items->height-1), (UINT)v->height, offset, 0};
     v->offset = SetScrollInfo(v->window, SB_VERT, &si, TRUE);
-    place(v, 0, 0, -v->offset, (RECT){0, 0, v->width, v->height});
+    place(v, 0, 0, v->bar-v->offset, (RECT){0, v->bar, v->width, v->bar+v->height});
+    command_layout(v);
     RedrawWindow(v->window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
@@ -491,7 +514,8 @@ static void arrange(View *v, int offset) {
     RECT r;
     GetClientRect(v->window, &r);
     v->width = v->items->width = r.right;
-    v->height = r.bottom;
+    v->bar = v->commands.widget[Launcher] ? min(px(v, 32), r.bottom) : 0;
+    v->height = r.bottom-v->bar;
     HDC dc = GetDC(v->window);
     if (!dc) return;
     preferred(v, dc, 0);
@@ -561,8 +585,8 @@ static void reveal(View *v, unsigned index) {
             it->x_offset = next;
         }
         if (index && !it->limit) continue;
-        int top = index ? it->box.top : 0;
-        int bottom = index ? it->box.bottom : v->height;
+        int top = index ? it->box.top : v->bar;
+        int bottom = index ? it->box.bottom : v->bar+v->height;
         int delta = min(r.top-top, max(0, r.bottom-bottom));
         int *offset = index ? &it->offset : &v->offset;
         int limit = index ? it->limit : max(0, it->height-v->height);
@@ -661,11 +685,13 @@ static BOOL rebuild(View *v) {
     fonts(v);
     v->building = FALSE;
     if (!v->count) {
+        command_refresh(v);
         InvalidateRect(v->window, NULL, TRUE);
         error(v, L"Could not display the component tree.");
         return FALSE;
     }
     arrange(v, v->offset);
+    command_refresh(v);
     Item *editor = current_item(v, restore);
     if (editor && editor->s.role == BURIN_TEXTAREA) {
         v->restoring = !navigation;
@@ -701,6 +727,444 @@ static void activate(View *v, uint32_t id) {
     }
 }
 
+// Commands use the same model as the other hosts. Only the edit control owns
+// a draft while IME composition is active. All result identity stays in Zig.
+static HWND command_target(View *v, uint32_t id) {
+    if (id) for (unsigned i = 0; i < v->count; ++i)
+        if (v->items[i].s.id == id && v->items[i].control) return v->items[i].control;
+    return v->commands.widget[Launcher];
+}
+
+static void command_place(HWND h, int x, int y, int w, int height) {
+    SetWindowPos(h, HWND_TOP, x, y, max(1, w), max(1, height), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static int command_lines(View *v, HWND h, int width) {
+    int n = GetWindowTextLengthW(h);
+    if (!n) return 0;
+    WCHAR *s = calloc((size_t)n + 1, sizeof *s);
+    if (!s) return px(v, 32);
+    GetWindowTextW(h, s, n+1);
+    HDC dc = GetDC(h);
+    HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(h, WM_GETFONT, 0, 0));
+    RECT r = {0, 0, max(1, width), 0};
+    DrawTextW(dc, s, n, &r, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(h, dc);
+    free(s);
+    return r.bottom + px(v, 8);
+}
+
+static void command_layout(View *v) {
+    Commands *c = &v->commands;
+    HWND *w = c->widget;
+    if (!w[Launcher]) return;
+    int width = v->width, line = v->bar, close = min(px(v, 76), width/3);
+    command_place(w[Launcher], 0, 0, width, line);
+    if (c->toast) {
+        int lines = command_lines(v, w[Notice], width-close);
+        int height = max(line, min(v->height/2, lines));
+        int y = max(line, line + v->height-height);
+        command_place(w[Notice], 0, y, width-close, height);
+        command_place(w[Dismiss], width-close, y, close, height);
+    }
+    if (!c->mode) return;
+    int panel = min(width, px(v, c->mode == 1 ? 520 : 380));
+    int x = (width-panel)/2, y = line;
+    int body = line;
+    if (c->mode != 1) {
+        HWND description = w[Body];
+        int cap = v->height/3;
+        body = 0;
+        if (cap && GetWindowTextLengthW(description)) {
+            // Measure the edit's actual wrapping at the available width.
+            SetWindowPos(description, NULL, 0, 0, panel, cap,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            HDC dc = GetDC(description);
+            HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(description, WM_GETFONT, 0, 0));
+            TEXTMETRICW metrics;
+            body = cap;
+            if (GetTextMetricsW(dc, &metrics)) {
+                int lines = (int)SendMessageW(description, EM_GETLINECOUNT, 0, 0);
+                body = min(cap, lines * metrics.tmHeight + px(v, 8));
+            }
+            SelectObject(dc, old);
+            ReleaseDC(description, dc);
+        } else ShowWindow(description, SW_HIDE);
+    }
+    int rows = min(9, max(1, (int)burin_ui_command_get(2, 0)));
+    int list = min(max(1, v->height-line-body), rows*(int)SendMessageW(w[Results], LB_GETITEMHEIGHT, 0, 0)+4);
+    if (c->mode == 2) {
+        HWND anchor = command_target(v, burin_ui_command_get(7, 0));
+        RECT r;
+        GetWindowRect(anchor, &r);
+        MapWindowPoints(NULL, v->window, (POINT *)&r, 2);
+        x = max(0, min(width-panel, r.left));
+        int height = line + body + list;
+        y = max(line, min(line+v->height-height, r.bottom+height <= line+v->height ? r.bottom : r.top-height));
+    }
+    close = min(close, panel/3);
+    // Insert in reverse traversal order. Win32 associates an edit control
+    // with the static label immediately preceding it in the child order.
+    command_place(w[Close], x+panel-close, y, close, line);
+    command_place(w[Results], x, y+line+body, panel, list);
+    if (body) command_place(w[c->mode == 1 ? Query : Body], x, y+line, panel, body);
+    command_place(w[Title], x, y, panel-close, line);
+}
+
+static BOOL command_label(HWND h, unsigned kind) {
+    WCHAR *label = wide(burin_ui_command_text(kind, 0), kind == 5);
+    BOOL ok = SetWindowTextW(h, label ? label : L"") && label;
+    free(label);
+    return ok;
+}
+
+// The model ages the whole queue together. Settle elapsed time before
+// changing membership, even when the visible sequence will stay the same.
+static void command_advance(Commands *c) {
+    if (!c->toast) return;
+    ULONGLONG now = GetTickCount64(), elapsed = now - c->tick;
+    if (!elapsed) return;
+    c->tick = now;
+    burin_ui_command_event(6, (unsigned)min(elapsed, UINT_MAX), NULL, 0);
+}
+
+static void command_notice(View *v) {
+    Commands *c = &v->commands;
+    unsigned seq = burin_ui_command_get(5, 0);
+    unsigned push = burin_ui_command_get(11, 0);
+    if (!push) c->announced = 0; // Navigation restarts notice IDs at one.
+    if (seq == c->toast) return;
+    KillTimer(v->window, COMMAND_TIMER);
+    if (!c->toast && seq) c->tick = GetTickCount64();
+    // A failed timer must not strand this notice or any queued behind it.
+    while (seq) {
+        c->toast = seq;
+        if (!burin_ui_command_get(8, 0) || SetTimer(v->window, COMMAND_TIMER, 100, NULL)) break;
+        command_advance(c);
+        if (seq == burin_ui_command_get(5, 0) && !burin_ui_command_event(7, 0, NULL, 0)) {
+            seq = 0;
+            break;
+        }
+        seq = burin_ui_command_get(5, 0);
+    }
+    c->toast = seq;
+    if (!seq) {
+        if (GetFocus() == c->widget[Dismiss]) SetFocus(c->widget[Launcher]);
+        ShowWindow(c->widget[Dismiss], SW_HIDE);
+        ShowWindow(c->widget[Notice], SW_HIDE);
+    } else {
+        // Revealing a queued notice changes its label without a new announcement.
+        BOOL announce = push == seq && push != c->announced;
+        BOOL labeled = command_label(c->widget[Notice], announce ? 7 : 4);
+        command_layout(v);
+        if (announce && labeled) {
+            c->announced = push;
+            NotifyWinEvent(burin_ui_command_get(12, 0) ? EVENT_SYSTEM_ALERT : EVENT_OBJECT_NAMECHANGE,
+                           c->widget[Notice], OBJID_CLIENT, CHILDID_SELF);
+        }
+    }
+}
+
+static void command_refresh(View *v) {
+    Commands *c = &v->commands;
+    HWND *w = c->widget;
+    if (!w[Launcher]) return;
+    unsigned old = c->mode;
+    c->mode = burin_ui_command_get(1, 0);
+    if (old != c->mode) c->pending_high = 0;
+    c->syncing = TRUE;
+    command_label(w[Launcher], 0);
+    // Never expose a command under a missing title or stale confirmation.
+    // Dismiss in the shared model too, so Enter cannot invoke a hidden row.
+    if (c->mode && (!command_label(w[Title], 1) ||
+                    (c->mode == 2 && !command_label(w[Body], 5)))) {
+        burin_ui_command_event(4, 0, NULL, 0);
+        SendMessageW(w[Results], LB_RESETCONTENT, 0, 0);
+        old = c->mode;
+        c->mode = 0;
+    }
+    if (c->mode) {
+        if (c->mode == 1) {
+            if (old != c->mode) {
+                WCHAR *cue = wide(burin_ui_command_text(1, 0), FALSE);
+                if (cue) SendMessageW(w[Query], EM_SETCUEBANNER, TRUE, (LPARAM)cue);
+                free(cue);
+                c->stale_query = !command_label(w[Query], 6);
+                SendMessageW(w[Query], EM_SETSEL, 0, -1);
+            }
+            ShowWindow(w[Body], SW_HIDE);
+        } else {
+            ShowWindow(w[Query], SW_HIDE);
+        }
+        HWND list = w[Results];
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        unsigned count = burin_ui_command_get(2, 0);
+        for (unsigned i = 0; i < count; ++i) {
+            WCHAR *title = wide(burin_ui_command_text(2, i), FALSE);
+            WCHAR *hint = wide(burin_ui_command_text(3, i), FALSE);
+            BOOL enabled = burin_ui_command_get(4, i);
+            BOOL added = FALSE;
+            if (title && hint) {
+                size_t cap = wcslen(title)+wcslen(hint)+32;
+                WCHAR *s = calloc(cap, sizeof *s);
+                if (s) {
+                    swprintf(s, cap, L"%ls%ls%ls%ls", title, *hint ? L"    " : L"", hint,
+                             enabled ? L"" : L" (unavailable)");
+                    added = SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)s) == i;
+                    free(s);
+                }
+            }
+            free(title);
+            free(hint);
+            if (!added) break; // Never shift model indexes after an allocation failure.
+        }
+        SendMessageW(list, LB_SETCURSEL, burin_ui_command_get(3, 0), 0);
+    } else if (old) {
+        c->composing = FALSE;
+        for (int i = Title; i <= Close; ++i) ShowWindow(w[i], SW_HIDE);
+        uint32_t restore = burin_ui_command_get(9, 0);
+        SetFocus(command_target(v, c->opener ? c->opener : restore));
+        c->opener = 0;
+    }
+    command_notice(v);
+    command_layout(v);
+    if (old != c->mode && c->mode) SetFocus(w[c->mode == 1 ? Query : Results]);
+    c->syncing = FALSE;
+}
+
+static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text, unsigned len) {
+    Commands *c = &v->commands;
+    if (c->mode == 1 && c->stale_query && (kind == 3 || (kind == 5 && (arg & 255) == VK_RETURN)))
+        return TRUE;
+    if (c->mode && kind == 5 && (arg & 255) == VK_RETURN) {
+        LRESULT row = SendMessageW(c->widget[Results], LB_GETCURSEL, 0, 0);
+        if (row == LB_ERR || row != burin_ui_command_get(3, 0)) return TRUE;
+    }
+    if (kind == 3 || kind == 5 || kind == 7) {
+        unsigned before = c->toast;
+        command_advance(c);
+        command_notice(v);
+        if (kind == 7 && (!before || before != c->toast)) return TRUE;
+    }
+    int result = burin_ui_command_event(kind, arg, text, len);
+    if (!result) return FALSE;
+    uint32_t action = result == 2 ? burin_ui_command_get(10, 0) : 0;
+    if (kind == 7) command_notice(v);
+    else command_refresh(v);
+    // Effects may destroy the entire view synchronously.
+    if (action) activate(v, action);
+    return TRUE;
+}
+
+// Translated characters retain the scan code even when modifiers change
+// the character. Synthetic messages may only supply the key value.
+static unsigned command_scan(WPARAM key, LPARAM flags) {
+    unsigned scan = HIWORD(flags) & 0x1ff;
+    return scan ? scan : (key & 255);
+}
+
+static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor) {
+    Commands *c = &v->commands;
+    if (!c->widget[Launcher] || c->syncing) return FALSE;
+    BYTE *held = &c->handled[command_scan(key, flags)];
+    if (msg == WM_CHAR || msg == WM_SYSCHAR) return *held;
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) *held = FALSE;
+    if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) return FALSE;
+    if (flags & (1L << 30)) return *held;
+    *held = FALSE; // A release may have gone to another window.
+    if (c->composing) return FALSE;
+    unsigned code;
+    if (key >= 'A' && key <= 'Z') code = (unsigned)key + ('a'-'A');
+    else if ((key >= '0' && key <= '9') || key == VK_RETURN || key == VK_ESCAPE ||
+             key == VK_UP || key == VK_DOWN) code = (unsigned)key;
+    else return FALSE;
+    if (GetKeyState(VK_SHIFT) < 0) code |= 256;
+    if (GetKeyState(VK_CONTROL) < 0) code |= 512;
+    if (GetKeyState(VK_MENU) < 0) code |= 1024;
+    if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) code |= 2048;
+    if (editor) code |= 4096;
+    if (!c->mode) {
+        Item *focus = current_item(v, GetFocus());
+        c->opener = focus ? focus->s.id : 0;
+        // Tab focus can move without any edit or activation reaching Zig.
+        burin_ui_command_event(9, c->opener, NULL, 0);
+    }
+    // A handled event can destroy the view before it returns.
+    *held = TRUE;
+    if (command_event(v, 5, code, NULL, 0)) return TRUE;
+    *held = FALSE;
+    return FALSE;
+}
+
+static BOOL command_press(View *v, UINT msg) {
+    if (!v->commands.mode || v->commands.syncing) return FALSE;
+    switch (msg) {
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+    case WM_NCLBUTTONDOWN: case WM_NCRBUTTONDOWN: case WM_NCMBUTTONDOWN: case WM_NCXBUTTONDOWN:
+        // Consume the dismissing press before a child can capture or activate.
+        command_event(v, 4, 0, NULL, 0);
+        return TRUE;
+    default: return FALSE;
+    }
+}
+
+static void command_query(View *v) {
+    Commands *c = &v->commands;
+    HWND h = c->widget[Query];
+    // The command ABI accepts at most 256 UTF-8 bytes. Read one extra
+    // UTF-16 unit to detect truncation without allocating a draft buffer.
+    WCHAR draft[258];
+    char utf8[256];
+    SetLastError(0);
+    int len = GetWindowTextLengthW(h);
+    if ((len || !GetLastError()) && len <= 256) {
+        SetLastError(0);
+        int n = GetWindowTextW(h, draft, 258);
+        if (n == len && (n || !GetLastError())) {
+            int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, draft, n,
+                                           utf8, sizeof utf8, NULL, NULL);
+            if ((!n || size) && command_event(v, 2, 0, utf8, size)) {
+                c->stale_query = FALSE;
+                return;
+            }
+        }
+    }
+    c->syncing = TRUE;
+    c->stale_query = !command_label(h, 6);
+    SendMessageW(h, EM_SETSEL, -1, -1);
+    c->syncing = FALSE;
+}
+
+static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    View *v = (View *)GetWindowLongPtrW(GetParent(h), GWLP_USERDATA);
+    if (!v) return DefWindowProcW(h, msg, wp, lp);
+    Commands *c = &v->commands;
+    int i = GetDlgCtrlID(h)-COMMAND_BASE;
+    WNDPROC original = c->proc[i];
+    if (i == Query && (msg == WM_KILLFOCUS || msg == WM_IME_STARTCOMPOSITION ||
+        msg == WM_SETTEXT || msg == EM_SETSEL || msg == EM_REPLACESEL ||
+        (msg == WM_KEYDOWN && wp != VK_PACKET) || msg == WM_LBUTTONDOWN || msg == WM_PASTE ||
+        msg == WM_CUT || msg == WM_CLEAR || msg == WM_UNDO))
+        c->pending_high = 0;
+    if (!v->building && !c->syncing) {
+        if (i == Dismiss) {
+            if (msg == WM_LBUTTONDOWN || (msg == WM_KEYDOWN && wp == VK_SPACE && !(lp & (1L << 30))))
+                c->dismiss_target = c->toast;
+            if (msg == WM_LBUTTONUP || (msg == WM_KEYUP && wp == VK_SPACE)) {
+                LRESULT result = CallWindowProcW(original, h, msg, wp, lp);
+                c->dismiss_target = 0;
+                return result;
+            }
+        }
+        if (i == Query && msg == WM_IME_STARTCOMPOSITION) c->composing = TRUE;
+        if (i == Query && msg == WM_IME_ENDCOMPOSITION) {
+            LRESULT result = CallWindowProcW(original, h, msg, wp, lp);
+            c->composing = FALSE;
+            command_query(v);
+            return result;
+        }
+        if (c->mode && !c->composing) {
+            if (msg == WM_GETDLGCODE && (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB ||
+                                          wp == VK_UP || wp == VK_DOWN))
+                return DLGC_WANTMESSAGE | CallWindowProcW(original, h, msg, wp, lp);
+            if (msg == WM_KEYDOWN && wp == VK_TAB) {
+                int order[] = { c->mode == 1 ? Query : Body, Results, Close };
+                int k = i == order[0] ? 0 : i == Results ? 1 : 2;
+                do k = (k + (GetKeyState(VK_SHIFT) < 0 ? 2 : 1)) % 3;
+                while (k == 0 && !(GetWindowLongW(c->widget[order[0]], GWL_STYLE) & WS_VISIBLE));
+                SetFocus(c->widget[order[k]]);
+                return 0;
+            }
+            if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB)) return 0;
+        }
+        if (!c->composing && msg == WM_KEYDOWN && wp == VK_RETURN && (i == Close || i == Dismiss || i == Launcher)) {
+            if (!(lp & (1L << 30))) {
+                c->handled[command_scan(wp, lp)] = TRUE;
+                SendMessageW(h, BM_CLICK, 0, 0);
+            }
+            return 0;
+        }
+        if (command_key(v, msg, wp, lp, i == Query)) return 0;
+        if (i == Query && msg == WM_CHAR && c->mode == 1 && !c->composing) {
+            // The edit sends EN_CHANGE per UTF-16 unit. Keep a high surrogate
+            // out of the draft until the entire scalar can be inserted at once.
+            WCHAR high = c->pending_high;
+            c->pending_high = 0;
+            if (IS_HIGH_SURROGATE(wp)) {
+                c->pending_high = (WCHAR)wp;
+                return 0;
+            }
+            if (IS_LOW_SURROGATE(wp)) {
+                if (high) {
+                    WCHAR pair[] = {high, (WCHAR)wp, 0};
+                    SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)pair);
+                }
+                return 0;
+            }
+        }
+        if (i == Results && msg == WM_LBUTTONUP && GetCapture() == h) {
+            DWORD hit = (DWORD)SendMessageW(h, LB_ITEMFROMPOINT, 0, lp);
+            RECT row;
+            POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
+            BOOL choose = !HIWORD(hit) && SendMessageW(h, LB_GETITEMRECT, LOWORD(hit), (LPARAM)&row) != LB_ERR &&
+                          PtInRect(&row, pt);
+            LRESULT result = CallWindowProcW(original, h, msg, wp, lp);
+            if (choose && burin_ui_command_get(4, LOWORD(hit)))
+                command_event(v, 3, LOWORD(hit), NULL, 0);
+            return result;
+        }
+    }
+    return CallWindowProcW(original, h, msg, wp, lp);
+}
+
+static BOOL command_create(View *v) {
+    if (!burin_ui_command_get(0, 0)) return TRUE;
+    Commands *c = &v->commands;
+    static const struct { LPCWSTR type, caption; DWORD style; } controls[] = {
+        {L"BUTTON", L"", WS_TABSTOP},
+        {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX | SS_CENTERIMAGE},
+        {L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL},
+        {L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL},
+        {L"LISTBOX", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT},
+        {L"BUTTON", L"Close", WS_TABSTOP},
+        {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX},
+        {L"BUTTON", L"Dismiss", WS_TABSTOP},
+    };
+    for (int i = 0; i < CommandCount; ++i) {
+        HWND h = CreateWindowExW(0, controls[i].type, controls[i].caption,
+            WS_CHILD | WS_CLIPSIBLINGS | controls[i].style, 0, 0, 0, 0, v->window,
+            (HMENU)(UINT_PTR)(COMMAND_BASE+i), GetModuleHandleW(NULL), NULL);
+        if (!h) return FALSE;
+        c->widget[i] = h;
+        SendMessageW(h, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), FALSE);
+        c->proc[i] = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)command_proc);
+        if (!c->proc[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+static void command_notify(View *v, HWND h, int event) {
+    Commands *c = &v->commands;
+    if (c->syncing || v->building) return;
+    if (h == c->widget[Query] && event == EN_CHANGE && !c->composing && c->mode == 1) {
+        command_query(v);
+    } else if (h == c->widget[Results] && event == LBN_SELCHANGE && c->mode) {
+        LRESULT selection = SendMessageW(h, LB_GETCURSEL, 0, 0);
+        if (selection != LB_ERR && burin_ui_command_get(4, (unsigned)selection))
+            burin_ui_command_event(8, (unsigned)selection, NULL, 0);
+        SendMessageW(h, LB_SETCURSEL, burin_ui_command_get(3, 0), 0);
+    } else if (event == BN_CLICKED) {
+        if (h == c->widget[Launcher]) {
+            Item *from = current_item(v, v->next_focus == h ? v->editor : GetFocus());
+            c->opener = from ? from->s.id : 0;
+            command_event(v, 1, c->opener, NULL, 0);
+        } else if (h == c->widget[Close]) command_event(v, 4, 0, NULL, 0);
+        else if (h == c->widget[Dismiss] && (!c->dismiss_target || c->dismiss_target == c->toast))
+            command_event(v, 7, 0, NULL, 0);
+    }
+}
+
 static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     View *v = (View *)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (msg == WM_NCCREATE) {
@@ -711,9 +1175,21 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)v);
     }
     if (!v) return DefWindowProcW(h, msg, wp, lp);
+    if (!v->building) {
+        if (command_press(v, msg)) return 0;
+        if (command_key(v, msg, wp, lp, FALSE)) return 0;
+    }
     switch (msg) {
-    case WM_CREATE: return rebuild(v) ? 0 : -1;
+    case WM_CREATE: return command_create(v) && rebuild(v) ? 0 : -1;
+    case WM_TIMER:
+        if (wp == COMMAND_TIMER && v->commands.toast) {
+            command_advance(&v->commands);
+            command_notice(v);
+            return 0;
+        }
+        break;
     case WM_DESTROY:
+        KillTimer(h, COMMAND_TIMER);
         v->building = TRUE;
         clear(v);
         return 0;
@@ -790,6 +1266,11 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)it->brush;
     }
     case WM_COMMAND: {
+        unsigned slot = LOWORD(wp) - COMMAND_BASE;
+        if (slot < CommandCount && lp && v->commands.widget[slot] == (HWND)lp) {
+            command_notify(v, (HWND)lp, HIWORD(wp));
+            return 0;
+        }
         Item *it = current_item(v, (HWND)lp);
         if (!it || it->control != (HWND)lp || LOWORD(wp) != GetDlgCtrlID(it->control)) return 0;
         int event = HIWORD(wp);

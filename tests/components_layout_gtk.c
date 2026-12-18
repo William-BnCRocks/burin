@@ -27,6 +27,7 @@ static BurinElement elements[] = {
 static BurinLayout layouts[G_N_ELEMENTS(elements)];
 static int fixed = 180;
 static gboolean swapped;
+static guint activations;
 const BurinElement *burin_ui_elements(uint32_t *count) {
     *count = G_N_ELEMENTS(elements);
     layouts[1] = (BurinLayout){ .arranged = 1, .viewport = 1, .collapse_below = 600 };
@@ -54,6 +55,7 @@ const char *burin_ui_path(void) { return NULL; }
 const char *burin_ui_body(void) { return NULL; }
 int burin_ui_activate(uint32_t id) {
     g_assert_cmpuint(id, ==, 2);
+    activations++;
     if (swapped) {
         elements[4].text = "Updated again";
         return 1;
@@ -110,6 +112,154 @@ static void resize(GtkWidget *window, int width) {
         while (gtk_events_pending()) gtk_main_iteration();
         g_usleep(1000);
     }
+}
+
+static guint mode, sequence, pushed, remaining, selected, last_key;
+static gboolean enabled;
+static guint key_events;
+static char *query;
+
+uint32_t burin_ui_command_get(uint32_t kind, uint32_t i) {
+    switch (kind) {
+    case 0: return enabled;
+    case 1: return mode;
+    case 2: return mode == 1 ? 3 : 0;
+    case 3: return selected;
+    case 4: return i != 1;
+    case 5: return sequence;
+    case 6: return 1;
+    case 7: return mode == 2 ? 2 : 0;
+    case 8: return remaining;
+    case 9: return 1;
+    case 10: return 2;
+    case 11: return pushed;
+    case 12: return 1;
+    default: g_assert_not_reached();
+    }
+}
+
+const char *burin_ui_command_text(uint32_t kind, uint32_t i) {
+    switch (kind) {
+    case 0: return "Find";
+    case 1: return "Commands";
+    case 2: return i == 0 ? "Details" : i == 1 ? "Unavailable" : "Update";
+    case 3: g_assert_cmpuint(i, !=, 1); return "Ctrl+U";
+    case 4: case 7: return "Updated";
+    case 5: return "Details here";
+    case 6: return query ? query : "";
+    default: g_assert_not_reached();
+    }
+}
+
+int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32_t len) {
+    switch (kind) {
+    case 1: mode = 1; selected = 0; break;
+    case 2:
+        g_assert_cmpuint(strlen(text), ==, len);
+        g_free(query);
+        query = g_strdup(text);
+        break;
+    case 3:
+        g_assert_cmpuint(arg, !=, 1);
+        if (!arg) mode = 2;
+        else {
+            mode = 0;
+            sequence = ++pushed;
+            remaining = 150;
+            return 2;
+        }
+        break;
+    case 4: mode = 0; break;
+    case 5:
+        key_events++;
+        last_key = arg;
+        if (arg == (4096 | 512 | 'k')) return burin_ui_command_event(1, 0, NULL, 0);
+        if ((arg & 255) == 40) selected = 2;
+        else if ((arg & 255) == 27) mode = 0;
+        else if ((arg & 255) == 13) return burin_ui_command_event(3, selected, NULL, 0);
+        else return 0;
+        break;
+    case 6:
+        g_assert_cmpuint(sequence, !=, 0);
+        remaining -= MIN(remaining, arg);
+        if (!remaining) sequence = 0;
+        break;
+    case 7: sequence = 0; break;
+    case 8: selected = arg; break;
+    default: g_assert_not_reached();
+    }
+    return 1;
+}
+
+static void press(GtkWidget *window, guint key, guint state) {
+    GdkEventKey event = { .type = GDK_KEY_PRESS, .keyval = key, .state = state };
+    gboolean handled = FALSE;
+    g_signal_emit_by_name(window, "key-press-event", &event, &handled);
+    g_assert_true(handled);
+}
+
+static void test_commands(void) {
+    enabled = TRUE;
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, 900);
+    GtkWidget *launcher = child(root, 1);
+    GtkWidget *toast = child(root, 3);
+    GtkWidget *row = child(content(child(root, 2)), 0);
+    GtkWidget *button = child(content(child(row, 0)), 0);
+    GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(content(child(row, 1)), 0), 1)));
+    gtk_widget_grab_focus(editor);
+    GdkEventKey event = { .type = GDK_KEY_PRESS, .keyval = GDK_KEY_k,
+                          .hardware_keycode = 45, .state = GDK_CONTROL_MASK };
+    gboolean handled = FALSE;
+    for (int i = 0; i < 2; i++) {
+        g_signal_emit_by_name(window, "key-press-event", &event, &handled);
+        g_assert_true(handled);
+    }
+    g_assert_cmpuint(key_events, ==, 1);
+    g_assert_cmpuint(last_key, ==, (4096 | 512 | 'k'));
+    GtkWidget *entry = gtk_window_get_focus(GTK_WINDOW(window));
+    g_assert_true(GTK_IS_ENTRY(entry));
+    gtk_entry_set_text(GTK_ENTRY(entry), "é日");
+    g_assert_cmpstr(query, ==, "é日");
+    GtkWidget *popup = gtk_widget_get_ancestor(entry, GTK_TYPE_POPOVER);
+    GtkWidget *box = gtk_bin_get_child(GTK_BIN(popup));
+    GtkWidget *list = content(child(box, 3));
+    g_assert_false(gtk_widget_get_sensitive(child(list, 1)));
+    g_signal_emit_by_name(list, "row-activated", child(list, 0));
+    g_assert_true(gtk_popover_get_relative_to(GTK_POPOVER(popup)) == button);
+    g_assert_true(gtk_widget_get_visible(child(box, 2)));
+    gtk_popover_popdown(GTK_POPOVER(popup));
+    resize(window, 900);
+    g_assert_cmpuint(mode, ==, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    gtk_list_box_select_row(GTK_LIST_BOX(list), GTK_LIST_BOX_ROW(child(list, 2)));
+    g_assert_cmpuint(selected, ==, 2);
+    gtk_list_box_select_row(GTK_LIST_BOX(list), GTK_LIST_BOX_ROW(child(list, 0)));
+    g_assert_cmpuint(selected, ==, 0);
+    press(window, GDK_KEY_Down, 0);
+    g_assert_cmpuint(selected, ==, 2);
+    guint prior = activations;
+    press(window, GDK_KEY_Return, 0);
+    g_assert_cmpuint(activations, ==, prior + 1);
+    g_assert_true(gtk_widget_get_visible(toast));
+    g_assert_cmpint(atk_object_get_role(gtk_widget_get_accessible(child(toast, 0))), ==, ATK_ROLE_ALERT);
+    resize(window, 900);
+    resize(window, 900);
+    g_assert_false(gtk_widget_get_visible(toast));
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    press(window, GDK_KEY_Down, 0);
+    press(window, GDK_KEY_Return, 0);
+    gtk_button_clicked(GTK_BUTTON(child(toast, 2)));
+    g_assert_false(gtk_widget_get_visible(toast));
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    press(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
+    gtk_widget_destroy(window);
+    g_free(query);
 }
 
 int main(int argc, char **argv) {
@@ -179,5 +329,6 @@ int main(int argc, char **argv) {
     g_assert_cmpint(gtk_widget_get_allocated_width(right), ==, 190);
     g_assert_cmpint(gtk_widget_get_allocated_height(row), ==, 400);
     gtk_widget_destroy(window);
+    test_commands();
     return 0;
 }

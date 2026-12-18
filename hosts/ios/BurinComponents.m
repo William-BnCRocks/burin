@@ -2,6 +2,7 @@
 // Link UIKit and the Zig ABI. Install BurinCreateComponentView(effect) on the main thread.
 #import <UIKit/UIKit.h>
 #import "../apple_component_snapshot.h"
+#import "../apple_component_commands.h"
 
 typedef void (^BurinEffect)(int, NSString *, NSString *);
 
@@ -60,10 +61,12 @@ static UILabel *Label(BurinElement e) {
 
 @interface BurinComponentView : UIView <UITextViewDelegate>
 @property(nonatomic, copy) BurinEffect effect;
+- (void)activateControl:(uint32_t)identity;
 @end
 
 @implementation BurinComponentView {
     BurinViewport *_scroll;
+    BurinCommandSurface *_commands;
     UILabel *_error;
     UIStackView *_root;
     NSMutableArray<UITextView *> *_fields;
@@ -93,8 +96,74 @@ static UILabel *Label(BurinElement e) {
         [layout.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [layout.bottomAnchor constraintEqualToAnchor:self.keyboardLayoutGuide.topAnchor],
     ]];
+    if (burin_ui_command_get(0, 0)) {
+        _commands = [[BurinCommandSurface alloc] initWithFrame:CGRectZero];
+        _commands.controls = _scroll;
+        __weak BurinComponentView *owner = self;
+        _commands.activate = ^(uint32_t identity) { [owner activateControl:identity]; };
+        [layout insertArrangedSubview:_commands.launcher atIndex:0];
+        _commands.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_commands];
+        [NSLayoutConstraint activateConstraints:@[
+            [_commands.leadingAnchor constraintEqualToAnchor:layout.leadingAnchor],
+            [_commands.trailingAnchor constraintEqualToAnchor:layout.trailingAnchor],
+            [_commands.topAnchor constraintEqualToAnchor:layout.topAnchor],
+            [_commands.bottomAnchor constraintEqualToAnchor:layout.bottomAnchor],
+        ]];
+    }
     [self render];
     return self;
+}
+
+- (BOOL)canBecomeFirstResponder { return _commands != nil; }
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (_commands && self.window && !CommandResponder(self.window)) [self becomeFirstResponder];
+}
+
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    if (!_commands || !burin_ui_command_get(1, 0)) return [super keyCommands];
+    UIView *field = CommandResponder(self);
+    if ([field conformsToProtocol:@protocol(UITextInput)] && [(id<UITextInput>)field markedTextRange])
+        return [super keyCommands];
+    NSMutableArray *commands = [NSMutableArray array];
+    for (NSString *input in @[UIKeyInputUpArrow, UIKeyInputDownArrow, UIKeyInputEscape]) {
+        UIKeyCommand *key = [UIKeyCommand keyCommandWithInput:input modifierFlags:0 action:@selector(overlayKey:)];
+        key.wantsPriorityOverSystemBehavior = YES;
+        [commands addObject:key];
+    }
+    return commands;
+}
+
+- (void)overlayKey:(UIKeyCommand *)key {
+    uint32_t code = [key.input isEqual:UIKeyInputUpArrow] ? 38 :
+        [key.input isEqual:UIKeyInputDownArrow] ? 40 : 27;
+    [_commands send:5 argument:code];
+}
+
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (_commands && presses.count == 1) {
+        UIPress *press = presses.anyObject;
+        UIKey *key = press.key;
+        UIView *editor = CommandResponder(self);
+        BOOL editing = [editor conformsToProtocol:@protocol(UITextInput)];
+        BOOL marked = editing && [(id<UITextInput>)editor markedTextRange] != nil;
+        if (key && press.phase == UIPressPhaseBegan && !marked) {
+            UIKeyModifierFlags flags = key.modifierFlags;
+            uint32_t modifiers = ((flags & UIKeyModifierShift) ? 256 : 0) |
+                ((flags & UIKeyModifierControl) ? 512 : 0) | ((flags & UIKeyModifierAlternate) ? 1024 : 0) |
+                ((flags & UIKeyModifierCommand) ? 2048 : 0);
+            uint32_t code = key.keyCode == UIKeyboardHIDUsageKeyboardUpArrow ? 38 :
+                key.keyCode == UIKeyboardHIDUsageKeyboardDownArrow ? 40 :
+                key.keyCode == UIKeyboardHIDUsageKeyboardEscape ? 27 :
+                key.keyCode == UIKeyboardHIDUsageKeyboardReturnOrEnter ? 13 : 0;
+            // UIKey's platform mapping excludes Shift as well as other modifiers.
+            if ([_commands handleKey:code text:key.charactersIgnoringModifiers
+                           modifiers:modifiers editing:editing]) return;
+        }
+    }
+    [super pressesBegan:presses withEvent:event];
 }
 
 - (void)feedback:(NSString *)message {
@@ -127,6 +196,10 @@ static UILabel *Label(BurinElement e) {
 
 - (void)activate:(UIButton *)sender {
     if (!_root || ![sender isDescendantOfView:_root]) return;
+    [self activateControl:(uint32_t)sender.tag];
+}
+
+- (void)activateControl:(uint32_t)identity {
     for (UITextView *field in _fields) {
         if (![self save:field]) {
             if (field.markedTextRange) [self feedback:@"Finish composing text first."];
@@ -134,7 +207,7 @@ static UILabel *Label(BurinElement e) {
         }
     }
     [self feedback:nil];
-    int result = burin_ui_activate((uint32_t)sender.tag);
+    int result = burin_ui_activate(identity);
     if (result == 1) [self render];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
@@ -144,6 +217,11 @@ static UILabel *Label(BurinElement e) {
 }
 
 - (void)render {
+    [self renderProjection];
+    [_commands refresh];
+}
+
+- (void)renderProjection {
     uint32_t count = 0;
     const BurinElement *items = burin_ui_elements(&count);
     if (!items || !count) {

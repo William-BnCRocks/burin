@@ -13,11 +13,19 @@ pub fn main(init: std.process.Init) !void {
     const portable = std.mem.eql(u8, args[2], "./");
     if (!portable and !std.mem.eql(u8, args[2], "/")) return error.InvalidBasePath;
     try ui.validateStatic(app);
+    var options: ui.web.DocumentOptions = .{ .navigation = true };
+    if (app.commands.len != 0) {
+        const wasm = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], alloc, .unlimited);
+        defer alloc.free(wasm);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(wasm, &digest, .{});
+        options.wasm_sha256 = digest;
+    }
     for (app.pages, 0..) |page, i| {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         const state: ui.State = .{ .page = i };
-        try ui.web.document(app, &state, &out.writer);
+        try ui.web.documentWithOptions(app, &state, &out.writer, options);
         const name = ui.staticName(page.path);
         if (portable) {
             // Only the component serializer emits literal quotes here. Values

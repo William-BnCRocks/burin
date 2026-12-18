@@ -103,8 +103,17 @@ pub const FontFace = struct {
     italic: bool = false,
 };
 
+pub const interactions = @import("component_interactions.zig");
+pub const command_draw = @import("component_command_draw.zig");
+pub const Command = interactions.Command;
+pub const CommandState = interactions.State;
+pub const commands = @import("component_commands.zig");
+pub const overlays = @import("component_overlays.zig");
 pub const App = struct {
     font_faces: []const FontFace = &.{},
+    commands: []const Command = &.{},
+    command_label: Text = "Commands",
+    palette_key: ?u8 = 'k',
     name: Text,
     tokens: ?Tokens = null,
     styles: []const Rule = &.{},
@@ -605,15 +614,21 @@ pub fn validate(app: App) !void {
         try c.walk(p.children, 0, false);
     }
     try c.walk(app.panel, 0, false);
+    // Command targets use recursive lookup only after the depth check.
+    try interactions.validate(app);
 }
 
-const Control = struct { node: Node, form: ?Form = null };
+const Control = struct { node: Node, form: ?Form = null, hidden: bool = false };
 fn find(nodes: []const Node, id: u32, form: ?Form) ?Control {
     for (nodes) |n| switch (n) {
         .styled => |s| if (find(s.child[0..1], id, form)) |hit| return hit,
         .card, .column, .row, .list, .list_row => |children| if (find(children, id, form)) |hit| return hit,
         .fragment => |f| if (find(f.children, id, form)) |hit| return hit,
-        .disclosure => |d| if (find(d.children, id, form)) |hit| return hit,
+        .disclosure => |d| if (find(d.children, id, form)) |hit| {
+            var child = hit;
+            child.hidden = child.hidden or !d.open;
+            return child;
+        },
         .form => |f| if (find(f.children, id, f)) |hit| return hit,
         .link => |l| if (l.id == id) return .{ .node = n },
         .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
@@ -674,6 +689,20 @@ pub const State = struct {
     pub fn isChoice(self: *const State, app: App, id: u32) bool {
         const hit = self.visible(app, id) orelse return false;
         return hit.node == .checkbox or hit.node == .select;
+    }
+    /// Commands can only invoke controls on the active page or persistent shell.
+    pub fn canActivate(app: App, page: usize, id: u32) bool {
+        return activationVisibility(app, page, id) orelse false;
+    }
+    /// Null means the control is not an activation target on this page.
+    pub fn activationVisibility(app: App, page: usize, id: u32) ?bool {
+        if (id == 0 or page >= app.pages.len) return null;
+        for (app.navigation) |l| if (l.id == id) return true;
+        const hit = find(app.pages[page].children, id, null) orelse find(app.panel, id, null) orelse return null;
+        return switch (hit.node) {
+            .link, .checkbox, .select, .submit => !hit.hidden,
+            else => null,
+        };
     }
     fn visible(self: *const State, app: App, id: u32) ?Control {
         if (self.page >= app.pages.len or id == 0) return null;
@@ -1357,4 +1386,19 @@ test "image and figure append node tags and validate paths, sizes, sprites and t
         const nodes = [_]Node{bad_text};
         try t.expectError(error.InvalidText, validate(.{ .name = "M", .pages = &.{.{ .path = "/", .title = "H", .children = &nodes }} }));
     }
+}
+
+test {
+    _ = command_draw;
+    _ = interactions;
+    _ = commands;
+    _ = overlays;
+}
+
+test "validate tree depth before traversing command targets" {
+    var nodes: [15]Node = undefined;
+    nodes[0] = .{ .text = "leaf" };
+    for (1..nodes.len) |i| nodes[i] = .{ .column = nodes[i - 1 .. i] };
+    const app: App = .{ .name = "Deep", .pages = &.{.{ .title = "Page", .path = "/", .children = nodes[14..] }}, .commands = &.{.{ .id = 9, .title = "Action", .action = .{ .activate = 7 } }} };
+    try std.testing.expectError(error.TooDeep, validate(app));
 }

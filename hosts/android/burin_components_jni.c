@@ -130,3 +130,32 @@ done:
     free(children);
     return ok;
 }
+
+// Commands use the same UI-thread model as the component tree. Copy the
+// borrowed text before returning to Java or making another model call.
+JNIEXPORT jint JNICALL
+Java_com_burin_ui_BurinComponents_commandGet(JNIEnv *env, jclass cls, jint kind, jint index) {
+    (void)env;
+    (void)cls;
+    return (jint)burin_ui_command_get((uint32_t)kind, (uint32_t)index);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_burin_ui_BurinComponents_commandText(JNIEnv *env, jclass cls, jint kind, jint index) {
+    (void)cls;
+    return bytes(env, burin_ui_command_text((uint32_t)kind, (uint32_t)index));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_burin_ui_BurinComponents_commandEvent(JNIEnv *env, jclass cls, jint kind, jint arg,
+                                              jbyteArray text) {
+    (void)cls;
+    jsize n = text ? (*env)->GetArrayLength(env, text) : 0;
+    if (!n) return burin_ui_command_event((uint32_t)kind, (uint32_t)arg, text ? "" : NULL, 0);
+    jbyte *data = (*env)->GetByteArrayElements(env, text, NULL);
+    if (!data) return 0;
+    int result = burin_ui_command_event((uint32_t)kind, (uint32_t)arg,
+                                        (const char *)data, (uint32_t)n);
+    (*env)->ReleaseByteArrayElements(env, text, data, JNI_ABORT);
+    return result;
+}

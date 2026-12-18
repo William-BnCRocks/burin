@@ -1,0 +1,443 @@
+//! Shared command reducer. The app owns descriptors. State retains only values
+//! and stable IDs, never references into a previous component tree.
+const std = @import("std");
+const ui = @import("components.zig");
+const commands = @import("component_commands.zig");
+const overlays = @import("component_overlays.zig");
+const keymap = @import("keymap.zig");
+const fuzzy = @import("fuzzy.zig");
+const Text = []const u8;
+
+pub const Binding = struct { key: u8, mods: u8 = 2 };
+pub const Command = struct {
+    id: u32,
+    title: Text,
+    shortcut: Text = "",
+    binding: ?Binding = null,
+    enabled: bool = true,
+    action: union(enum) {
+        activate: u32,
+        toast: struct { title: Text, detail: Text = "", ttl_ms: u32 = 3000, severity: @import("toast.zig").Severity = .info },
+        popover: struct { title: Text, body: Text = "", anchor: u32 = 0, items: []const u32 = &.{} },
+    },
+};
+
+fn find(app: ui.App, id: u32) ?Command {
+    for (app.commands) |c| if (c.id == id) return c;
+    return null;
+}
+fn key(k: u8) ?keymap.KeyCode {
+    return switch (k) {
+        'a'...'z' => @fromBackingInt(@intCast(k - 'a' + 1)),
+        '0'...'9' => @fromBackingInt(@intCast(k - '0' + 30)),
+        else => null,
+    };
+}
+fn valid(s: Text, cap: usize) bool {
+    return s.len <= cap and std.unicode.utf8ValidateSlice(s) and std.mem.findScalar(u8, s, 0) == null;
+}
+pub fn validate(app: ui.App) !void {
+    if (app.commands.len == 0) return;
+    if (app.commands.len > fuzzy.MAX_COMMANDS or app.command_label.len == 0 or !valid(app.command_label, 256)) return error.InvalidCommand;
+    for (app.commands, 0..) |c, i| {
+        if (c.id == 0 or c.title.len == 0 or !valid(c.title, 48) or !valid(c.shortcut, 16)) return error.InvalidCommand;
+        if (c.binding) |b| {
+            if (key(b.key) == null or b.mods & 14 == 0 or b.mods & ~keymap.MOD_MASK != 0) return error.InvalidShortcut;
+            if (app.palette_key) |k| if (b.key == k and (b.mods == 2 or b.mods == 8)) return error.DuplicateShortcut;
+        }
+        for (app.commands[0..i]) |other| {
+            if (c.id == other.id) return error.DuplicateCommand;
+            if (c.binding != null and std.meta.eql(c.binding, other.binding)) return error.DuplicateShortcut;
+        }
+        switch (c.action) {
+            .activate => |id| {
+                for (0..app.pages.len) |page| {
+                    if (ui.State.activationVisibility(app, page, id) != null) break;
+                } else return error.UnknownControl;
+            },
+            .toast => |t| if (t.ttl_ms == 0 or t.title.len == 0 or !valid(t.title, 36) or !valid(t.detail, 48)) return error.InvalidNotification,
+            .popover => |p| {
+                if (p.title.len == 0 or !valid(p.title, 256) or !valid(p.body, 4096) or p.items.len > fuzzy.MAX_COMMANDS) return error.InvalidPopover;
+                for (p.items) |id| if (find(app, id) == null) return error.UnknownCommand;
+            },
+        }
+    }
+    if (app.palette_key) |k| if (key(k) == null) return error.InvalidShortcut;
+}
+
+pub const State = struct {
+    mode: u32 = 0,
+    page: usize = 0,
+    selected: u32 = 0,
+    opener: u32 = 0,
+    popup: u32 = 0,
+    activation: u32 = 0,
+    query: [256]u8 = undefined,
+    query_len: usize = 0,
+    ids: [fuzzy.MAX_COMMANDS]u32 = undefined,
+    count: u32 = 0,
+    // Canvas and native widgets always render disclosure children.
+    native_projection: bool = false,
+    visibility: [fuzzy.MAX_COMMANDS]struct { target: u32, visible: bool } = undefined,
+    visibility_count: usize = 0,
+    announcement: ?overlays.Announcement = null,
+    notices: overlays.Notifications = .{},
+    message: [86]u8 = undefined,
+    message_len: usize = 0,
+
+    fn popupSpec(self: *const State, app: ui.App) ?Command {
+        const c = find(app, self.popup) orelse return null;
+        return if (self.mode == 2 and c.action == .popover) c else null;
+    }
+    fn results(self: *const State, app: ui.App) []const u32 {
+        if (self.popupSpec(app)) |c| return c.action.popover.items;
+        return if (self.mode == 1) self.ids[0..self.count] else &.{};
+    }
+    fn item(self: *const State, app: ui.App, index: u32) ?Command {
+        const ids = self.results(app);
+        return if (index < ids.len) find(app, ids[index]) else null;
+    }
+    pub fn get(self: *const State, app: ui.App, kind: u32, index: u32) u32 {
+        const notices = self.notices.items();
+        return switch (kind) {
+            0 => @intFromBool(app.commands.len != 0),
+            1 => self.mode,
+            2 => @intCast(self.results(app).len),
+            3 => self.selected,
+            4 => if (self.item(app, index)) |c| @intFromBool(self.enabled(app, c)) else 0,
+            5 => if (notices.len > 0) notices[0].id else 0,
+            6 => @intFromBool(notices.len > 0 and notices[0].severity == .alert),
+            7 => if (self.popupSpec(app)) |c| c.action.popover.anchor else 0,
+            8 => if (notices.len > 0) self.notices.remaining_ms[0] else 0,
+            9 => self.opener,
+            10 => self.activation,
+            11 => if (self.announcement) |a| a.id else 0,
+            12 => @intFromBool(self.announcement != null and self.announcement.?.urgent),
+            13 => @intCast(app.commands.len),
+            14 => if (index < app.commands.len and app.commands[index].action == .activate) app.commands[index].action.activate else 0,
+            else => 0,
+        };
+    }
+    pub fn text(self: *const State, app: ui.App, kind: u32, index: u32) Text {
+        return switch (kind) {
+            0 => app.command_label,
+            1 => if (self.popupSpec(app)) |c| c.action.popover.title else app.command_label,
+            2 => if (self.item(app, index)) |c| c.title else "",
+            3 => if (self.item(app, index)) |c| c.shortcut else "",
+            4 => self.message[0..self.message_len],
+            5 => if (self.popupSpec(app)) |c| c.action.popover.body else "",
+            6 => self.query[0..self.query_len],
+            7 => if (self.announcement) |*a| a.text[0..a.len] else "",
+            else => "",
+        };
+    }
+    fn enabled(self: *const State, app: ui.App, c: Command) bool {
+        if (!c.enabled or c.action != .activate) return c.enabled;
+        const visible = ui.State.activationVisibility(app, self.page, c.action.activate) orelse return false;
+        for (self.visibility[0..self.visibility_count]) |report| {
+            if (report.target == c.action.activate) return report.visible;
+        }
+        return self.native_projection or visible;
+    }
+    fn targets(app: ui.App, id: u32) bool {
+        for (app.commands) |cmd| {
+            if (cmd.action == .activate and cmd.action.activate == id) return true;
+        }
+        return false;
+    }
+    fn reportVisibility(self: *State, app: ui.App, target: u32, visible: bool) void {
+        if (!targets(app, target)) return;
+        for (self.visibility[0..self.visibility_count]) |*report| {
+            if (report.target == target) {
+                report.visible = visible;
+                return;
+            }
+        }
+        if (self.visibility_count == self.visibility.len) {
+            // A new target in a bounded command list implies a stale entry.
+            for (&self.visibility) |*report| {
+                if (!targets(app, report.target)) {
+                    report.* = .{ .target = target, .visible = visible };
+                    return;
+                }
+            }
+            return;
+        }
+        self.visibility[self.visibility_count] = .{ .target = target, .visible = visible };
+        self.visibility_count += 1;
+    }
+    fn selectNext(self: *State, app: ui.App, first: u32, reverse: bool) void {
+        const n = self.get(app, 2, 0);
+        self.selected = 0;
+        for (0..n) |step| {
+            const delta: u32 = @intCast(step);
+            const i = (first + if (reverse) n - delta else delta) % n;
+            if (self.get(app, 4, i) != 0) {
+                self.selected = i;
+                return;
+            }
+        }
+    }
+    fn filter(self: *State, app: ui.App, query: Text) u32 {
+        if (!valid(query, self.query.len) or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
+        if (query.len == 0) {
+            self.query_len = 0;
+            self.count = @intCast(app.commands.len);
+            for (app.commands, 0..) |c, i| self.ids[i] = c.id;
+            self.selectNext(app, 0, false);
+            return 1;
+        }
+        var descriptors: [fuzzy.MAX_COMMANDS]commands.Command = undefined;
+        for (app.commands, 0..) |c, i| descriptors[i] = .{ .id = c.id, .title = c.title, .shortcut = c.shortcut, .enabled = c.enabled };
+        var palette = commands.Adapter.init(descriptors[0..app.commands.len]) catch return 0;
+        const matches = palette.filter(query);
+        @memmove(self.query[0..query.len], query);
+        self.query_len = query.len;
+        self.count = @intCast(matches.len);
+        for (matches, 0..) |m, i| self.ids[i] = m.id;
+        self.selectNext(app, 0, false);
+        return 1;
+    }
+    fn close(self: *State, state: *ui.State) void {
+        if (self.mode != 0) state.focus = self.opener;
+        self.mode = 0;
+        self.popup = 0;
+        self.selected = 0;
+        self.query_len = 0;
+    }
+    fn syncToast(self: *State) void {
+        self.message_len = 0;
+        if (self.notices.items().len == 0) return;
+        const t = &self.notices.items()[0];
+        const s = std.fmt.bufPrint(&self.message, "{s}{s}{s}", .{ t.titleSlice(), if (t.detail_len != 0) ": " else "", t.detailSlice() }) catch return;
+        self.message_len = s.len;
+    }
+    fn execute(self: *State, app: ui.App, state: *ui.State, c: Command) u32 {
+        if (!self.enabled(app, c)) return 0;
+        if (self.mode == 0) self.opener = state.focus;
+        switch (c.action) {
+            .activate => |id| {
+                self.close(state);
+                self.activation = id;
+                return 2;
+            },
+            .popover => {
+                self.popup = c.id;
+                self.mode = 2;
+                self.selectNext(app, 0, false);
+                self.query_len = 0;
+                state.focus = 0;
+            },
+            .toast => |t| {
+                if (self.notices.items().len == @import("toast.zig").MAX_TOASTS) _ = self.notices.dismiss(self.notices.items()[self.notices.items().len - 1].id);
+                self.announcement = self.notices.push(t.severity, t.title, t.detail, t.ttl_ms) catch return 0;
+                self.syncToast();
+                self.close(state);
+            },
+        }
+        return 1;
+    }
+    pub fn event(self: *State, app: ui.App, state: *ui.State, kind: u32, arg: u32, data: Text) u32 {
+        if (app.commands.len == 0) return 0;
+        if (self.page != state.page) self.visibility_count = 0;
+        self.page = state.page;
+        self.activation = 0;
+        switch (kind) {
+            1 => {
+                if (self.mode != 0 or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
+                self.opener = arg;
+                self.mode = 1;
+                _ = self.filter(app, "");
+                state.focus = 0;
+            },
+            2 => return if (self.mode == 1) self.filter(app, data) else 0,
+            3 => return self.execute(app, state, self.item(app, arg) orelse return 0),
+            4 => {
+                if (self.mode == 0) return 0;
+                self.close(state);
+            },
+            5 => {
+                if (arg & ~@as(u32, 8191) != 0) return 0;
+                const k: u8 = @truncate(arg);
+                const mods: u8 = @truncate((arg >> 8) & 15);
+                if (self.mode != 0) {
+                    if (mods != 0) return 0;
+                    const n = self.get(app, 2, 0);
+                    switch (k) {
+                        27 => self.close(state),
+                        13 => return self.event(app, state, 3, self.selected, ""),
+                        38, 40 => if (n != 0) {
+                            self.selectNext(app, self.selected + if (k == 38) n - 1 else @as(u32, 1), k == 38);
+                        },
+                        else => return 0,
+                    }
+                } else {
+                    if (arg & 4096 != 0) return 0;
+                    if (app.palette_key == k and (mods == 2 or mods == 8)) return self.event(app, state, 1, state.focus, "");
+                    const code = key(k) orelse return 0;
+                    var keys = keymap.KeymapStack.init();
+                    for (app.commands) |c| if (c.binding) |b| {
+                        keys.bindSingle(0, b.mods, key(b.key) orelse return 0, c.id) catch return 0;
+                    };
+                    return switch (keys.resolve(.{ .key = code, .mods = mods })) {
+                        .matched => |m| self.execute(app, state, find(app, m.action_id) orelse return 0),
+                        else => 0,
+                    };
+                }
+            },
+            6, 7 => {
+                if (self.notices.items().len == 0) return 0;
+                if (kind == 6) self.notices.advance(arg) else _ = self.notices.dismiss(self.notices.items()[0].id);
+                self.syncToast();
+            },
+            8 => {
+                if (self.get(app, 4, arg) == 0) return 0;
+                self.selected = arg;
+            },
+            // Hosts can report native focus before a shortcut, including no control.
+            9 => {
+                if (self.mode != 0) return 0;
+                state.focus = arg;
+            },
+            // Runtime disclosure state belongs to the host. Never override page membership.
+            10, 11 => {
+                if (app.commands.len > fuzzy.MAX_COMMANDS) return 0;
+                self.reportVisibility(app, arg, kind == 11);
+            },
+            else => return 0,
+        }
+        return 1;
+    }
+};
+
+test "palette skips disabled and off-page actions including shortcuts" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Commands", .pages = &.{
+        .{ .title = "One", .path = "/", .children = &.{.{ .link = .{ .id = 4, .label = "Next", .path = "/two" } }} },
+        .{ .title = "Two", .path = "/two", .children = &.{} },
+    }, .commands = &.{
+        .{ .id = 1, .title = "Disabled", .enabled = false, .action = .{ .activate = 4 } },
+        .{ .id = 2, .title = "Next", .binding = .{ .key = 'j' }, .action = .{ .activate = 4 } },
+        .{ .id = 3, .title = "Notice", .action = .{ .toast = .{ .title = "Done", .ttl_ms = 100 } } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{ .focus = 4 };
+    var c: State = .{};
+    try t.expectEqual(0, c.event(app, &state, 5, 4096 | 512 | 'k', ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 512 | 'k', ""));
+    try t.expectEqual(1, c.selected);
+    try t.expectEqual(0, c.event(app, &state, 8, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 38, ""));
+    try t.expectEqual(2, c.selected);
+    try t.expectEqual(1, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(4, state.focus);
+    try t.expectEqualStrings("Done", c.text(app, 4, 0));
+    try t.expectEqual(1, c.event(app, &state, 6, 100, ""));
+    try t.expectEqual(0, c.get(app, 5, 0));
+    try t.expectEqual(2, c.event(app, &state, 5, 512 | 'j', ""));
+    _ = try state.activate(app, c.get(app, 10, 0));
+    try t.expectEqual(0, c.event(app, &state, 5, 512 | 'j', ""));
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(2, c.selected);
+    try t.expectEqual(0, c.event(app, &state, 3, 1, ""));
+    try t.expectEqual(1, c.event(app, &state, 2, 0, "Next"));
+    try t.expectEqual(0, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(1, c.mode);
+}
+
+test "empty search exposes every command even with identical titles" {
+    var items: [40]Command = undefined;
+    for (&items, 0..) |*c, i| c.* = .{ .id = @intCast(i + 1), .title = "Repeat", .action = .{ .toast = .{ .title = "Ready" } } };
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }}, .commands = &items };
+    var state: ui.State = .{};
+    var c: State = .{};
+    try std.testing.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try std.testing.expectEqual(40, c.get(app, 2, 0));
+    try std.testing.expectEqual(1, c.event(app, &state, 3, 39, ""));
+    items[0].binding = .{ .key = 'x', .mods = 0 };
+    try std.testing.expectError(error.InvalidShortcut, ui.validate(app));
+    items[0].binding = null;
+    items[0].action = .{ .activate = 99 };
+    try std.testing.expectError(error.UnknownControl, ui.validate(app));
+}
+
+test "expiry and dismissal reveal older notices without publishing them again" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{} }}, .commands = &.{
+        .{ .id = 1, .title = "Long", .binding = .{ .key = 'l' }, .action = .{ .toast = .{ .title = "Long", .ttl_ms = 500 } } },
+        .{ .id = 2, .title = "Short", .binding = .{ .key = 's' }, .action = .{ .toast = .{ .title = "Short", .detail = "Alert", .severity = .alert, .ttl_ms = 50 } } },
+    } };
+    var state: ui.State = .{};
+    var c: State = .{};
+    try t.expectEqual(1, c.event(app, &state, 5, 512 | 'l', ""));
+    const first = c.get(app, 5, 0);
+    try t.expectEqual(1, c.event(app, &state, 6, 100, ""));
+    var last = first;
+    for ([_]u32{ 6, 7 }) |kind| {
+        try t.expectEqual(1, c.event(app, &state, 5, 512 | 's', ""));
+        try t.expect(c.get(app, 11, 0) != last);
+        last = c.get(app, 11, 0);
+        try t.expectEqual(1, c.event(app, &state, kind, 50, ""));
+        try t.expectEqual(first, c.get(app, 5, 0));
+        try t.expectEqualStrings("Long", c.text(app, 4, 0));
+        try t.expectEqual(last, c.get(app, 11, 0));
+        try t.expectEqual(1, c.get(app, 12, 0));
+        try t.expectEqualStrings("Short: Alert", c.text(app, 7, 0));
+    }
+}
+
+test "native focus and disclosure visibility override stale state" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .link = .{ .id = 3, .label = "Home", .path = "/" } },
+        .{ .disclosure = .{ .summary = "More", .children = &.{.{ .link = .{ .id = 2, .label = "Hidden", .path = "/" } }} } },
+    } }}, .commands = &.{
+        .{ .id = 1, .title = "Hidden", .binding = .{ .key = 'j' }, .action = .{ .activate = 2 } },
+    } };
+    try ui.validate(app);
+    var state: ui.State = .{ .focus = 2 };
+    var c: State = .{};
+    try t.expect(!ui.State.canActivate(app, 0, 2));
+    try t.expectEqual(0, c.event(app, &state, 5, 512 | 'j', ""));
+    try t.expectEqual(1, c.event(app, &state, 9, 3, ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 512 | 'k', ""));
+    try t.expectEqual(0, c.get(app, 4, 0));
+    try t.expectEqual(0, c.event(app, &state, 3, 0, ""));
+    try t.expectEqual(1, c.event(app, &state, 5, 27, ""));
+    try t.expectEqual(3, state.focus);
+    try t.expectEqual(1, c.get(app, 13, 0));
+    try t.expectEqual(2, c.get(app, 14, 0));
+    try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+    try t.expectEqual(2, c.event(app, &state, 5, 512 | 'j', ""));
+    try t.expectEqual(1, c.event(app, &state, 10, 2, ""));
+    try t.expectEqual(0, c.event(app, &state, 5, 512 | 'j', ""));
+}
+
+test "visibility follows the target across command reordering and expires on navigation" {
+    const t = std.testing;
+    var items = [_]Command{
+        .{ .id = 10, .title = "A", .action = .{ .activate = 2 } },
+        .{ .id = 11, .title = "B", .action = .{ .activate = 3 } },
+    };
+    const app: ui.App = .{ .name = "Test", .pages = &.{
+        .{ .title = "Home", .path = "/", .children = &.{.{ .disclosure = .{ .summary = "More", .children = &.{
+            .{ .link = .{ .id = 2, .label = "A", .path = "/" } },
+            .{ .link = .{ .id = 3, .label = "B", .path = "/" } },
+        } } }} },
+        .{ .title = "Other", .path = "/other", .children = &.{} },
+    }, .commands = &items };
+    var state: ui.State = .{};
+    var c: State = .{};
+    try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+    std.mem.swap(Command, &items[0], &items[1]);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(0, c.get(app, 4, 0));
+    try t.expectEqual(1, c.get(app, 4, 1));
+    state.page = 1;
+    _ = c.event(app, &state, 11, 2, "");
+    try t.expectEqual(0, c.get(app, 4, 1));
+    state.page = 0;
+    _ = c.event(app, &state, 8, 1, "");
+    try t.expectEqual(0, c.get(app, 4, 1));
+}

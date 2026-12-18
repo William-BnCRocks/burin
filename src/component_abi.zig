@@ -5,6 +5,10 @@ const app = @import("application").app;
 const Text = []const u8;
 const Element = extern struct { role: ui.Role, id: u32, text: [*:0]const u8, value: [*:0]const u8, style: ui.Resolved };
 var state: ui.State = .{};
+const command_host = @import("component_command_exports.zig").ProjectedHost(&state, true);
+comptime {
+    command_host.expose(false);
+}
 var items: [2048]Element = undefined;
 // Keep the original BurinElement stride. A group can both occupy a track
 // and independently control the layout of its own children.
@@ -286,6 +290,10 @@ fn activate(application: ui.App, id: u32) !c_int {
 export fn burin_ui_activate(id: u32) c_int {
     path[0] = 0;
     body[0] = 0;
+    const old_page = state.page;
+    defer if (state.page != old_page) {
+        command_host.reset();
+    };
     return activate(app, id) catch |err| {
         body[0] = 0;
         return switch (err) {
@@ -302,6 +310,7 @@ export fn burin_ui_body() [*:0]const u8 {
     return @ptrCast(&body);
 }
 export fn burin_ui_reset() void {
+    command_host.reset();
     state = .{};
     used = 0;
     pos = 0;
@@ -537,4 +546,21 @@ test "widget ABI keeps figure overrides off the caption record" {
     try t.expectEqual(ui.Role.caption, items[1].role);
     try t.expectEqualStrings("Cap", std.mem.span(items[1].text));
     try t.expectEqual(ui.resolve(app, .caption, .{}), items[1].style);
+}
+
+test "widget commands reach rendered disclosure children after host reset" {
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        .{ .disclosure = .{ .summary = "More", .children = &.{
+            .{ .link = .{ .id = 2, .label = "Home", .path = "/" } },
+        } } },
+    } }}, .commands = &.{.{ .id = 1, .title = "Home", .action = .{ .activate = 2 } }} };
+    try walk(example.pages[0].children);
+    try std.testing.expectEqual(2, items[1].id);
+    const c = &command_host.current;
+    try std.testing.expectEqual(1, c.event(example, &state, 1, 0, ""));
+    try std.testing.expectEqual(1, c.get(example, 4, 0));
+    try std.testing.expectEqual(2, c.event(example, &state, 3, 0, ""));
+    try std.testing.expectEqual(items[1].id, c.activation);
 }

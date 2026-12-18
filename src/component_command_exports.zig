@@ -1,0 +1,51 @@
+const std = @import("std");
+const ui = @import("burin").ui;
+const app = @import("application").app;
+
+pub fn Host(comptime state: *ui.State) type {
+    return ProjectedHost(state, false);
+}
+
+pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
+    return struct {
+        const initial: ui.CommandState = .{ .native_projection = native };
+        pub var current = initial;
+        pub fn reset() void {
+            current = initial;
+        }
+        var buffer: [4097]u8 = undefined;
+        fn event(kind: u32, arg: u32, data: ?[*]const u8, len: u32) callconv(.c) c_int {
+            if (len > 256 or (len > 0 and data == null)) return 0;
+            return @intCast(current.event(app, state, kind, arg, if (data) |p| p[0..len] else ""));
+        }
+        fn get(kind: u32, index: u32) callconv(.c) u32 {
+            return current.get(app, kind, index);
+        }
+        fn text(kind: u32, index: u32) callconv(.c) [*:0]const u8 {
+            const s = current.text(app, kind, index);
+            if (s.len >= buffer.len) return "";
+            @memcpy(buffer[0..s.len], s);
+            buffer[s.len] = 0;
+            return buffer[0..s.len :0].ptr;
+        }
+        fn lenText(kind: u32, index: u32) callconv(.c) u32 {
+            return @intCast(current.text(app, kind, index).len);
+        }
+        fn page(data: ?[*]const u8, len: u32) callconv(.c) void {
+            const path = data orelse return;
+            state.page = ui.pageFor(app, path[0..len]) orelse 0;
+            state.focus = 0;
+            reset();
+        }
+        pub fn expose(comptime web: bool) void {
+            if (web and app.commands.len == 0) return;
+            @export(&event, .{ .name = "burin_ui_command_event" });
+            @export(&get, .{ .name = "burin_ui_command_get" });
+            @export(&text, .{ .name = "burin_ui_command_text" });
+            if (web) {
+                @export(&lenText, .{ .name = "burin_ui_command_len" });
+                @export(&page, .{ .name = "burin_ui_command_page" });
+            }
+        }
+    };
+}

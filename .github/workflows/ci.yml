@@ -97,7 +97,7 @@ jobs:
       - name: Exercise GTK controls against the Zig application
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libgtk-3-dev xvfb xauth fonts-dejavu-core
+          sudo apt-get install -y libgtk-3-dev xvfb xauth fonts-dejavu-core at-spi2-core dbus-daemon
           zig build components -Doptimize=ReleaseSmall -Dsluice=false -j2
           cc -Iinclude -Wall -Wextra -Werror tests/components_gtk.c hosts/linux/burin_components_gtk.c \
             zig-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/component-test"
@@ -112,6 +112,12 @@ jobs:
             hosts/android/burin_components_jni.c tests/components_jni.c zig-out/lib/libburin-components.a \
             -o "$RUNNER_TEMP/component-jni"
           "$RUNNER_TEMP/component-jni"
+      - name: Exercise shared commands with the GTK host
+        run: |
+          zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix commands-out
+          cc -Iinclude -Wall -Wextra -Werror -DBURIN_GTK_TEST_CLOCK tests/components_commands_gtk.c hosts/linux/burin_components_gtk.c \
+            commands-out/lib/libburin-components.a $(pkg-config --cflags --libs gtk+-3.0) -o "$RUNNER_TEMP/command-test"
+          G_DEBUG=fatal-warnings xvfb-run -a dbus-run-session -- "$RUNNER_TEMP/command-test"
       - name: Build static mail and test local Wasm navigation and HTML fallback
         run: |
           zig build navigation test-components -Dsluice=false -j2
@@ -132,6 +138,8 @@ jobs:
           CHROME="$(command -v google-chrome)" python tests/component_media.py zig-out/media
           zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=mounted -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_media.py zig-out/mounted --mounted
+          zig build navigation -Dcomponent-app=examples/commands.zig -Dout-dir=commands -Dbase-path=./ -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/component_commands.py
           zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > "$RUNNER_TEMP/choices.html"
           CHROME="$(command -v google-chrome)" python tests/fragments.py "$RUNNER_TEMP/choices.html"
       - name: Run hostile consumer smoke tests (1MB stack)
@@ -286,6 +294,28 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+      - name: Exercise AppKit command focus and keyboard routing
+        run: |
+          zig build components -Dcomponent-app=examples/commands.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
+            zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-command-test"
+          "$RUNNER_TEMP/apple-command-test"
+          awk '
+            /id = 11,/ { sub(/[{]12[}]/, "{12, 13, 14}") }
+            /id = 12,/ { sub(/key = .n./, "key = \0471\047, .mods = 3") }
+            /id = 13,/ { print "        .{ .id = 14, .title = \"Second notice\", .action = .{ .toast = .{ .title = \"Second\" } } }," }
+            { print }
+          ' examples/commands.zig > examples/commands-keys.zig
+          zig build components -Dcomponent-app=examples/commands-keys.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -DBURIN_KEY_COMMANDS -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
+            zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-keys-test"
+          "$RUNNER_TEMP/apple-keys-test"
+          # Keep the shared example and exercise a popover with no available actions.
+          sed 's/items = &\.{12}/items = \&.{13}/' examples/commands.zig > examples/commands-disabled.zig
+          zig build components -Dcomponent-app=examples/commands-disabled.zig -Doptimize=ReleaseSmall -Dsluice=false -j2
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -DBURIN_DISABLED_COMMANDS -Iinclude hosts/macos/BurinComponents.m tests/components_apple_commands.m \
+            zig-out/lib/libburin-components.a -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-disabled-test"
+          "$RUNNER_TEMP/apple-disabled-test"
       - name: Exercise AppKit controls against the Zig application
         run: |
           zig build components -Doptimize=ReleaseSmall -Dsluice=false -j2
