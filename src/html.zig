@@ -529,7 +529,7 @@ test "an empty client view succeeds and a failed render never reuses its status"
             switch (path[0]) {
                 'e' => return "Empty",
                 'b' => try out.writeAll("beyond capacity"),
-                't' => return "x" ** 513,
+                't' => return &@as([513]u8, @splat('x')),
                 'v' => try out.writeAll("ok"),
                 else => return error.NativeRoute,
             }
