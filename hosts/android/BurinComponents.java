@@ -295,7 +295,8 @@ public final class BurinComponents extends ScrollView {
     // sibling keeps its native identity, selection and InputConnection.
     private static final class Slot {
         final int role, id;
-        final String label, value, fontFamily;
+        final String value;
+        String label, fontFamily;
         Typeface registeredFont;
         final int[] style;
         ViewGroup box;
@@ -322,13 +323,20 @@ public final class BurinComponents extends ScrollView {
             return true;
         }
 
-        boolean matches(int role, int id, String label, String value, int[] style,
-                String fontFamily, Typeface registeredFont) {
-            return this.role == role && this.id == id && this.label.equals(label)
-                    && Objects.equals(this.fontFamily, fontFamily)
-                    && Objects.equals(this.registeredFont, registeredFont)
-                    && compatible(style)
-                    && (editor == null ? value.equals(this.value) : value.contentEquals(editor.getText()));
+        // A font change is presentation only. Keep the native input connection
+        // and apply the current registration even after the editor was hidden.
+        void updateFont(String family, Typeface registered) {
+            if (Objects.equals(fontFamily, family) && Objects.equals(registeredFont, registered)) return;
+            fontFamily = family;
+            registeredFont = registered;
+            if (editor != null) {
+                applyTypeface(editor, family, registered, style[WEIGHT]);
+                if (view != editor)
+                    applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
+                            family, registered, style[WEIGHT]);
+            } else if (view instanceof TextView) {
+                applyTypeface((TextView)view, family, registered, style[WEIGHT]);
+            }
         }
     }
 
@@ -466,7 +474,11 @@ public final class BurinComponents extends ScrollView {
             if (kind == KEY && mode == 0) commandEvent(9, nativeFocusId(findFocus()), null);
             int effect = commandEvent(kind, arg, data);
             if (effect == 0) return false;
-            if (effect == 2) perform(commandGet(10, 0));
+            if (effect == 2) {
+                int id = commandGet(10, 0);
+                View target = id == 0 ? null : control(BurinComponents.this, id);
+                if (target != null) perform(target);
+            }
             if (live(BurinComponents.this)) {
                 if (kind == DISMISS_NOTICE) updateNotice();
                 else if (kind == KEY && mode != 0 && ((arg & 255) == 38 || (arg & 255) == 40))
@@ -761,20 +773,7 @@ public final class BurinComponents extends ScrollView {
             View view = pending.pop();
             if (view.getTag() instanceof Slot) {
                 Slot slot = (Slot)view.getTag();
-                Typeface registered = registeredFont(slot.fontFamily);
-                if (slot.fontFamily != null && !Objects.equals(slot.registeredFont, registered)) {
-                    slot.registeredFont = registered;
-                    int weight = slot.style[WEIGHT];
-                    if (slot.editor != null) {
-                        applyTypeface(slot.editor, slot.fontFamily, registered, weight);
-                        // A labelled editor is mounted in a group led by its caption.
-                        if (view != slot.editor)
-                            applyTypeface((TextView)((ViewGroup)view).getChildAt(0),
-                                    slot.fontFamily, registered, weight);
-                    } else if (view instanceof TextView) {
-                        applyTypeface((TextView)view, slot.fontFamily, registered, weight);
-                    }
-                }
+                slot.updateFont(slot.fontFamily, registeredFont(slot.fontFamily));
             }
             if (view instanceof ViewGroup) {
                 ViewGroup group = (ViewGroup)view;
@@ -882,26 +881,33 @@ public final class BurinComponents extends ScrollView {
         if (focused != null && !mounted(focused)) {
             getContext().getSystemService(InputMethodManager.class)
                     .hideSoftInputFromWindow(getWindowToken(), 0);
-        } else if (focused != null) {
-            if (!focused.hasFocus()) focused.requestFocus();
+        } else if (focus != null && mounted(focus) && !focus.hasFocus()) {
+            focus.requestFocus();
+        }
+        if (focused != null && mounted(focused)) {
             int length = focused.length();
             if (start >= 0 && end >= 0) focused.setSelection(Math.min(start, length), Math.min(end, length));
         }
         if (commands != null) commands.refresh();
     }
 
-    private void perform(int id) {
+    private void perform(View target) {
+        if (!(target instanceof Button) || !live(target) || !mounted(target)
+                || !(target.getTag() instanceof Slot)) return;
+        Slot slot = (Slot)target.getTag();
+        if (slot.view != target || (slot.role != LINK && slot.role != SUBMIT)) return;
         if (!rejected.isEmpty()) {
             EditText field = rejected.iterator().next();
             field.requestFocus();
             field.setError("Could not save this edit.");
             return;
         }
-        int action = activate(id);
+        int action = activate(slot.id);
         switch (action) {
             case 0: return;
             case 1:
-                retained.clear();
+                // Only navigation invalidates dormant editors (including passwords).
+                if (slot.role == LINK) retained.clear();
                 rebuild();
                 if (commands != null) commands.refresh();
                 return;
@@ -1041,15 +1047,21 @@ public final class BurinComponents extends ScrollView {
     }
 
     // A refused edit stays in its editor until the user changes it.
-    private boolean same(Slot old, int role, int id, String label, String value, int[] s,
-            String family, Typeface registered) {
-        return old.matches(role, id, label, value, s, family, registered) || old.editor != null
-                && rejected.contains(old.editor)
-                && old.matches(role, id, label, old.editor.getText().toString(), s, family, registered);
+    private boolean same(Slot old, int role, int id, String label, String value, int[] s) {
+        // Choice controls project their current selection into the button label.
+        return old.role == role && old.id == id && old.compatible(s)
+                && (old.label.equals(label) || (role == SUBMIT && id != 0))
+                && (old.editor == null ? value.equals(old.value)
+                        : rejected.contains(old.editor) || value.contentEquals(old.editor.getText()));
     }
 
-    private void reuse(Slot old, int[] s) {
+    private void reuse(Slot old, String label, int[] s, String family, Typeface registered) {
         View view = old.view;
+        old.updateFont(family, registered);
+        if (!old.label.equals(label)) {
+            old.label = label;
+            ((Button)view).setText(label);
+        }
         if (!Arrays.equals(old.style, s)) {
             System.arraycopy(s, 0, old.style, 0, s.length);
             view.requestLayout();
@@ -1079,21 +1091,21 @@ public final class BurinComponents extends ScrollView {
         View previous = container.getChildAt(index);
         if (previous != null) {
             Slot old = previous.getTag() instanceof Slot ? (Slot)previous.getTag() : null;
-            boolean match = old != null && same(old, role, id, label, data, s, family, registered);
+            boolean match = old != null && same(old, role, id, label, data, s);
             // Siblings that left the viewport go; the next identical subtree
             // stays mounted with its focus and input connection.
             for (int j = index + 1; resizing && parent != null && !(match && Arrays.equals(old.style, s))
                     && j < container.getChildCount(); j++) {
                 Object tag = container.getChildAt(j).getTag();
                 if (tag instanceof Slot && Arrays.equals(((Slot)tag).style, s)
-                        && same((Slot)tag, role, id, label, data, s, family, registered)) {
+                        && same((Slot)tag, role, id, label, data, s)) {
                     container.removeViews(index, j - index);
-                    reuse((Slot)tag, s);
+                    reuse((Slot)tag, label, s, family, registered);
                     return;
                 }
             }
             if (match) {
-                reuse(old, s);
+                reuse(old, label, s, family, registered);
                 return;
             }
             // While resizing, a returning subtree is inserted before the
@@ -1105,6 +1117,7 @@ public final class BurinComponents extends ScrollView {
                 && (kept.refused || data.contentEquals(kept.editor.getText()))) {
             if (kept.view.getParent() != null) ((ViewGroup)kept.view.getParent()).removeView(kept.view);
             System.arraycopy(s, 0, kept.style, 0, s.length);
+            kept.updateFont(family, registered);
             if (kept.refused) {
                 rejected.add(kept.editor);
                 kept.editor.setError("Could not save this edit.");
@@ -1166,7 +1179,7 @@ public final class BurinComponents extends ScrollView {
                     public void onTextChanged(CharSequence t, int start, int before, int count) {}
                     public void afterTextChanged(Editable t) {
                         // Forward composing text without replacing the Editable or its spans.
-                        if (!live(field)) return;
+                        if (!live(field) || !mounted(field)) return;
                         if (edit(id, t.toString().getBytes(UTF_8))) {
                             if (rejected.remove(field)) field.setError(null);
                         } else {
@@ -1200,9 +1213,7 @@ public final class BurinComponents extends ScrollView {
                 button.setAllCaps(false);
                 button.setText(label);
                 style(button, s, family, registered);
-                button.setOnClickListener(v -> {
-                    if (live(v)) perform(id);
-                });
+                button.setOnClickListener(this::perform);
                 attach(button, slot);
                 return;
             case HEADING: case TITLE: case TEXT: case CAPTION:

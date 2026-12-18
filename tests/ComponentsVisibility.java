@@ -1,11 +1,14 @@
 package com.burin.ui;
 
 import android.app.Activity;
+import android.graphics.Typeface;
 import android.util.DisplayMetrics;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.TextView;
 
@@ -14,6 +17,8 @@ public final class ComponentsVisibility extends Activity {
     static { System.loadLibrary("burinui"); }
 
     private static final float[] DENSITIES = { 0.75f, 1f, 1.5f, 2f, 2.625f, 3.5f, 4f };
+    private static final String SAVED = "workspace=main&draft=kept&note=note&action=save";
+    private static final String CHECKED = "workspace=main&compact=yes&draft=kept&note=note&action=save";
     private BurinComponents root;
     private String submitted;
     private int rebuilds;
@@ -97,6 +102,25 @@ public final class ComponentsVisibility extends Activity {
         check(java.util.Objects.equals(body, submitted), "submission: " + submitted);
     }
 
+    // The visibility app has no font token. Simulate a named family on the
+    // mounted slot, then let the next real projection restore the app default.
+    private static void namedFamily(EditText field) {
+        Object slot = ((View)field.getParent()).getTag();
+        try {
+            java.lang.reflect.Method update = slot.getClass().getDeclaredMethod(
+                    "updateFont", String.class, Typeface.class);
+            update.setAccessible(true);
+            update.invoke(slot, "Visibility Test", null);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private boolean toggleShortcut() {
+        return root.dispatchKeyEvent(new KeyEvent(0, 0, KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_J, 0, KeyEvent.META_CTRL_ON));
+    }
+
     private void exercise(float density) {
         DisplayMetrics metrics = getResources().getDisplayMetrics();
         metrics.density = density;
@@ -117,20 +141,56 @@ public final class ComponentsVisibility extends Activity {
         size(root, px(900, density));
         expectWide(draft, "note");
         check(rebuilds == before, "rebuild without a visibility change");
+        Typeface original = draft.getTypeface();
+        Typeface originalNote = note.getTypeface();
+        namedFamily(draft);
+        namedFamily(note);
+        root.registerFont("visibility test", Typeface.MONOSPACE);
+        check(!original.equals(draft.getTypeface()) && !originalNote.equals(note.getTypeface()),
+                "registered font on both editors");
+        check(draft.getTypeface().equals(((TextView)find(root, "Draft")).getTypeface()),
+                "registered caption");
+        expectSelection(draft, 1, 3);
         size(root, px(900, density) - 1);
+        check(original.equals(draft.getTypeface()), "mounted font restored");
+        root.registerFont("visibility test", null);
         check(find(root, "Inspector") == null && find(root, "Sidebar") != null, "below 900");
         check(tracks(draft).getChildCount() == 2, "middle tracks");
         expectSelection(draft, 1, 3);
         size(root, px(600, density));
         check(find(root, "Sidebar") != null, "at 600");
+        View compact = find(root, "Compact: [ ]");
+        check(compact instanceof Button, "compact button");
+        compact.setFocusableInTouchMode(true);
+        check(compact.requestFocus() && toggleShortcut(), "focus and toggle");
+        check(find(root, "Compact: [x]") == compact && compact.hasFocus(), "choice focus");
+        View saveButton = find(root, "Save");
+        saveButton.setFocusableInTouchMode(true);
+        check(saveButton.requestFocus(), "focus save");
         size(root, px(600, density) - 1);
+        check(find(root, "Save") == saveButton && saveButton.hasFocus(), "retained save focus");
+        check(!compact.isAttachedToWindow(), "compact detached");
+        toggleShortcut();
+        save(CHECKED);
+        size(root, px(700, density));
+        View returning = find(root, "Compact: [x]");
+        check(returning instanceof Button && returning != compact, "compact returns checked");
+        compact.performClick();
+        save(CHECKED);
+        returning.performClick();
+        draft.requestFocus();
+        draft.setSelection(1, 3);
+        size(root, px(599, density));
         expectNarrow(draft);
         expectSelection(draft, 1, 3);
-        save("workspace=main&draft=kept&action=save");
+        save(SAVED);
 
         for (int i = 0; i < 3; i++) {
             size(root, px(1000, density));
             expectWide(draft, "note");
+            check(editor("Inspector") == note && originalNote.equals(note.getTypeface())
+                    && originalNote.equals(((TextView)find(root, "Inspector")).getTypeface()),
+                    "restored editor and caption font");
             expectSelection(draft, 1, 3);
             before = rebuilds;
             size(root, px(1000, density) + 7);
@@ -139,6 +199,25 @@ public final class ComponentsVisibility extends Activity {
             expectNarrow(draft);
             expectSelection(draft, 1, 3);
         }
+
+        // Replay a mix of crossings and same-band resizes with one focused editor.
+        int seed = 17;
+        int band = 0;
+        for (int step = 0; step < 24; step++) {
+            seed = seed * 1664525 + 1013904223;
+            int width = 500 + (seed >>> 1) % 500;
+            int next = width < 600 ? 0 : width < 900 ? 1 : 2;
+            before = rebuilds;
+            size(root, px(width, density));
+            check(rebuilds == before + (next == band ? 0 : 1), "projection at " + width);
+            check(editor("Draft") == draft && tracks(draft).getChildCount() == next + 1,
+                    "retained tracks at " + width);
+            check((find(root, "Compact: [ ]") instanceof Button) == (next == 1),
+                    "compact visibility at " + width);
+            expectSelection(draft, 1, 3);
+            band = next;
+        }
+        size(root, px(320, density));
 
         // A visible refused edit survives resizing and still blocks actions.
         draft.setText("x\ny");
@@ -150,20 +229,20 @@ public final class ComponentsVisibility extends Activity {
         draft.setText("kept");
         check(draft.getError() == null, "accepted draft");
 
-        // A hidden refused edit neither blocks nor submits, and returns intact.
+        // A hidden refusal leaves the last accepted model value successful.
         note = editor("Inspector");
         note.setText("a\nb");
         check(note.getError() != null, "refused note");
-        note.requestFocus();
+        check(note.requestFocus(), "focus inspector");
         size(root, px(320, density));
         check(!note.isAttachedToWindow() && root.findFocus() != note, "hidden focus");
-        save("workspace=main&draft=kept&action=save");
+        save(SAVED);
         size(root, px(1000, density));
         check(editor("Inspector") == note && "a\nb".contentEquals(note.getText())
                 && note.getError() != null, "refused note returns");
         save(null);
         note.setText("note");
-        save("workspace=main&draft=kept&note=note&action=save");
+        save(SAVED);
         draft.requestFocus();
         draft.setSelection(1, 3);
     }
@@ -171,6 +250,8 @@ public final class ComponentsVisibility extends Activity {
     // A superseded view must not move the shared model or rebuild itself.
     private void supersede(float density) {
         BurinComponents old = root;
+        View staleSave = find(old, "Save");
+        EditText staleDraft = editor("Draft");
         int narrow = px(320, density);
         root = mount();
         root.post(() -> {
@@ -181,7 +262,11 @@ public final class ComponentsVisibility extends Activity {
             old.layout(0, 0, narrow, 2000);
             old.getViewTreeObserver().dispatchOnPreDraw();
             check(old.getChildAt(0) == tree, "inactive rebuild");
-            save("workspace=main&draft=kept&note=note&action=save");
+            submitted = null;
+            staleDraft.setText("stale");
+            staleSave.performClick();
+            check(submitted == null, "retired submit");
+            save(SAVED);
             size(root, narrow);
             check(find(root, "Sidebar") == null, "new owner narrow");
             android.util.Log.i("BurinVisibility", "Android viewport visibility passed");
