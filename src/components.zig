@@ -247,6 +247,8 @@ pub const Layout = struct {
     slides: ?Slides = null,
     /// Logical viewport width, inclusive lower bound and exclusive upper bound.
     /// Both are optional. Hiding a group preserves its values and form membership.
+    /// Keep required, email and password fields visible whenever their form is
+    /// visible. Wrap the whole form to hide those fields at a breakpoint.
     visible_from: ?u16 = null,
     visible_below: ?u16 = null,
     height: union(enum) { natural, viewport, fixed: u16 } = .natural,
@@ -259,6 +261,13 @@ pub const Layout = struct {
         if (self.visible_from) |min| if (w < @as(f32, @floatFromInt(min))) return false;
         if (self.visible_below) |max| if (w >= @as(f32, @floatFromInt(max))) return false;
         return true;
+    }
+
+    fn narrow(self: Layout, range: Range) Range {
+        var out = range;
+        if (self.visible_from) |min| out.from = @max(out.from, min);
+        if (self.visible_below) |max| out.below = @min(out.below, max);
+        return out;
     }
 
     fn check(self: Layout, node: Node) !void {
@@ -530,14 +539,30 @@ const SlideDocument = struct {
     }
 };
 
+/// Effective viewport range, inclusive from and exclusive below.
+const Range = struct {
+    from: u16 = 0,
+    below: u32 = std.math.maxInt(u16) + 1,
+
+    fn narrower(self: Range, outer: Range) bool {
+        return self.from > outer.from or self.below < outer.below;
+    }
+};
+
+/// Walk context. Only the outermost layout of a wrapper chain applies,
+/// matching `Node.viewportContent`.
+const Scope = struct {
+    form: ?Range = null,
+    range: Range = .{},
+    chained: bool = false,
+};
+
 const Check = struct {
     app: App,
     slides: SlideDocument = .{},
     /// Child count of the enclosing clock, if any.
     clock: ?u8 = null,
     in_slide_group: bool = false,
-    /// The renderer applies only the outermost layout of a styled chain.
-    shadowed: bool = false,
     ids: [max_ids]u32 = undefined,
     scroll_ids: [max_ids]u32 = undefined,
     scroll_count: usize = 0,
@@ -551,8 +576,8 @@ const Check = struct {
         self.ids[self.count] = id;
         self.count += 1;
     }
-    fn field(self: *Check, id: u32, label: Text, field_name: Text, in_form: bool) !void {
-        if (!in_form) return error.MissingForm;
+    fn field(self: *Check, id: u32, label: Text, field_name: Text, scope: Scope) !void {
+        if (scope.form == null) return error.MissingForm;
         try self.add(id, label);
         try name(field_name);
         self.fields += 1;
@@ -592,16 +617,23 @@ const Check = struct {
             },
         }
     }
-    fn walk(self: *Check, nodes: []const Node, depth: usize, in_form: bool) !void {
+    /// Reject a validation-capable control that a narrower range than its
+    /// form's could hide while the form still submits.
+    fn conditional(scope: Scope, validates: bool, comptime err: anyerror) !void {
+        const form = scope.form orelse return;
+        if (validates and scope.range.narrower(form)) return err;
+    }
+    fn walk(self: *Check, nodes: []const Node, depth: usize, scope: Scope) !void {
         if (depth > 12) return error.TooDeep;
+        var inner = scope;
+        inner.chained = false;
+        const in_form = scope.form != null;
         for (nodes) |n| switch (n) {
             .styled => |s| {
                 try validStyle(s.style);
-                const shadowed = self.shadowed;
                 const outer_clock = self.clock;
                 const outer_group = self.in_slide_group;
                 defer {
-                    self.shadowed = shadowed;
                     self.clock = outer_clock;
                     self.in_slide_group = outer_group;
                 }
@@ -620,10 +652,14 @@ const Check = struct {
                         self.scroll_ids[self.scroll_count] = id;
                         self.scroll_count += 1;
                     }
-                    if (layout.slides) |slides| try self.slide(slides, child.*, shadowed, in_form);
+                    if (layout.slides) |slides| try self.slide(slides, child.*, scope.chained, in_form);
                 }
-                self.shadowed = s.child.* == .styled and (shadowed or s.layout != null);
-                try self.walk(s.child[0..1], depth + 1, in_form);
+                var chain = scope;
+                if (!scope.chained) if (s.layout) |layout| {
+                    chain.range = layout.narrow(scope.range);
+                };
+                chain.chained = (scope.chained or s.layout != null) and s.child.* == .styled;
+                try self.walk(s.child[0..1], depth + 1, chain);
             },
             .divider => {},
             .image => |img| try img.check(),
@@ -633,7 +669,7 @@ const Check = struct {
             },
             .fragment => |f| {
                 try validateFragment(f.id);
-                try self.walk(f.children, depth + 1, in_form);
+                try self.walk(f.children, depth + 1, inner);
             },
             .hidden => |f| {
                 if (!in_form) return error.MissingForm;
@@ -642,10 +678,10 @@ const Check = struct {
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
             },
             .badge, .heading, .title, .text, .caption, .alert, .status => |s| try checkText(s),
-            .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, in_form),
+            .card, .column, .row, .list, .list_row => |group| try self.walk(group, depth + 1, inner),
             .disclosure => |d| {
                 try name(d.summary);
-                try self.walk(d.children, depth + 1, in_form);
+                try self.walk(d.children, depth + 1, inner);
             },
             .link => |l| try self.link(l),
             .form => |f| {
@@ -653,23 +689,29 @@ const Check = struct {
                 try local(f.action);
                 self.method = f.method;
                 if (f.fragment) |id| try validateFragment(id);
-                try self.walk(f.children, depth + 1, true);
+                var body = inner;
+                body.form = inner.range;
+                try self.walk(f.children, depth + 1, body);
             },
             .textarea => |f| {
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.required, error.ConditionalValidation);
                 try checkText(f.value);
                 try checkText(f.placeholder);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
             },
             .input => |f| {
                 if (f.kind == .password and (f.value.len != 0 or self.method == .get)) return error.InvalidPasswordField;
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.kind == .password, error.ConditionalPassword);
+                try conditional(scope, f.required or f.kind == .email, error.ConditionalValidation);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try checkText(f.value);
                 if (std.mem.findAny(u8, f.value, "\r\n") != null) return error.InvalidValue;
             },
             .select => |f| {
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.required, error.ConditionalValidation);
                 for (f.options, 0..) |option, i| {
                     if (option.value.len > max_value_bytes) return error.ValueTooLong;
                     try checkText(option.value);
@@ -681,7 +723,8 @@ const Check = struct {
                 }
             },
             .checkbox => |f| {
-                try self.field(f.id, f.label, f.name, in_form);
+                try self.field(f.id, f.label, f.name, scope);
+                try conditional(scope, f.required, error.ConditionalValidation);
                 if (f.value.len > max_value_bytes) return error.ValueTooLong;
                 try name(f.value);
             },
@@ -738,11 +781,11 @@ pub fn validate(app: App) !void {
         try name(p.title);
         if (pageFor(app, p.path) != i or std.mem.eql(u8, p.path, "/index.html")) return error.DuplicatePage;
         c.slides = .{};
-        try c.walk(p.children, 0, false);
+        try c.walk(p.children, 0, .{});
         pages.clocks |= c.slides.clocks;
     }
     c.slides = .{};
-    try c.walk(app.panel, 0, false);
+    try c.walk(app.panel, 0, .{});
     try pages.combine(c.slides);
     // Command targets use recursive lookup only after the depth check.
     try interactions.validate(app);
@@ -885,9 +928,11 @@ pub const State = struct {
         }
         return error.TooManyFields;
     }
+    /// Like browser constraint validation, this ignores viewport ranges.
+    /// `validate` rejects forms where that could block on an unseen control.
     fn required(self: *const State, nodes: []const Node) ?u32 {
         for (nodes) |raw| {
-            const n = raw.viewportContent(self.viewport_width) orelse continue;
+            const n = raw.viewportContent(null).?;
             switch (n) {
                 .styled => unreachable,
                 .fragment => |f| if (self.required(f.children)) |hit| return hit,
@@ -949,7 +994,8 @@ pub const State = struct {
             .submit => |b| {
                 const form = hit.form orelse return error.MissingForm;
                 if (b.validate) if (self.required(form.children)) |field| {
-                    self.focus = field;
+                    // Never focus a control the current viewport hides.
+                    self.focus = if (self.visible(app, field) != null) field else id;
                     return error.Required;
                 };
                 self.focus = id;
@@ -1670,5 +1716,59 @@ test "seeded slideshow timing and lengths match their arithmetic contract" {
             try std.testing.expect(!ok);
             try std.testing.expectEqual(error.InvalidSlides, err);
         }
+    }
+}
+
+test "viewport ranges never hide validation or passwords inside a submittable form" {
+    const t = std.testing;
+    const wide: Layout = .{ .visible_from = 600 };
+    const Case = struct { children: []const Node, err: ?anyerror = null };
+    const required: Node = .{ .input = .{ .id = 1, .name = "q", .label = "Query", .required = true } };
+    const cases = [_]Case{
+        .{ .children = &.{arrange(wide, .{ .row = &.{.{ .form = .{ .action = "/", .children = &.{required} } }} })} },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{required} })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(.{ .visible_below = 900 }, .{ .column = &.{
+            .{ .fragment = .{ .id = "f", .children = &.{.{ .disclosure = .{ .summary = "More", .children = &.{
+                .{ .input = .{ .id = 1, .name = "mail", .label = "Mail", .kind = .email } },
+            } } }} } },
+        } })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .input = .{ .id = 1, .name = "secret", .label = "Secret", .kind = .password } },
+        } })} } }}, .err = error.ConditionalPassword },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .textarea = .{ .id = 1, .name = "t", .label = "T", .required = true } },
+        } })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .select = .{ .id = 1, .name = "s", .label = "S", .required = true, .options = &.{.{ .value = "a", .label = "A" }} } },
+        } })} } }}, .err = error.ConditionalValidation },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .checkbox = .{ .id = 1, .name = "c", .label = "C", .required = true } },
+        } })} } }}, .err = error.ConditionalValidation },
+        // Equal and enclosing ranges inside a conditional form change nothing.
+        .{ .children = &.{arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .column = &.{.{ .form = .{ .action = "/", .children = &.{
+            arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .row = &.{arrange(.{ .visible_from = 400 }, .{ .row = &.{required} })} }),
+        } } }} })} },
+        // Only the outermost layout of a wrapper chain applies.
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{
+            styled(.{}, arrange(.{}, styled(.{}, arrange(wide, .{ .row = &.{required} })))),
+        } } }} },
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{
+            styled(.{}, arrange(wide, styled(.{}, arrange(.{}, .{ .row = &.{required} })))),
+        } } }}, .err = error.ConditionalValidation },
+        // Optional ordinary edits, checkboxes and submits may be conditional.
+        .{ .children = &.{.{ .form = .{ .action = "/", .children = &.{arrange(wide, .{ .row = &.{
+            .{ .input = .{ .id = 1, .name = "q", .label = "Q", .kind = .search } },
+            .{ .textarea = .{ .id = 2, .name = "t", .label = "T" } },
+            .{ .checkbox = .{ .id = 3, .name = "c", .label = "C", .checked = true } },
+            .{ .select = .{ .id = 4, .name = "s", .label = "S", .options = &.{.{ .value = "a", .label = "A" }} } },
+            .{ .hidden = .{ .name = "h", .value = "<&\"" } },
+            .{ .submit = .{ .id = 5, .label = "Go", .name = "go", .value = "1" } },
+        } })} } }} },
+        // Unrelated layout outside forms is unaffected.
+        .{ .children = &.{ arrange(wide, .{ .row = &.{.{ .text = "Wide" }} }), .{ .form = .{ .action = "/", .children = &.{required} } } } },
+    };
+    for (cases) |case| {
+        const app: App = .{ .name = "Forms", .pages = &.{.{ .path = "/", .title = "Home", .children = case.children }} };
+        if (case.err) |err| try t.expectError(err, validate(app)) else try validate(app);
     }
 }

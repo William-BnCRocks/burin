@@ -413,19 +413,22 @@ test "component input touch cannot revive a lost contact or a cancelled drag" {
 
 test "stacked layouts use the rendered range for Tab, stale hits and password lifetime" {
     const t = std.testing;
+    const form: ui.Node = .{ .form = .{ .action = "/", .children = &.{
+        .{ .input = .{ .id = 2, .name = "p", .label = "Field", .kind = .password, .required = true } },
+        .{ .submit = .{ .id = 3, .label = "Save", .name = "go", .value = "1" } },
+    } } };
+    // The outer layout controls the whole form. The inner range is shadowed.
+    const section = comptime ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{form} });
     const app: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
         .{ .link = .{ .id = 1, .label = "Home", .path = "/" } },
-        .{ .form = .{ .action = "/", .children = &.{
-            ui.arrange(.{ .visible_from = 500 }, ui.styled(.{}, ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{
-                .{ .input = .{ .id = 2, .name = "p", .label = "Field", .kind = .password, .required = true } },
-            } }))),
-            .{ .submit = .{ .id = 3, .label = "Save", .name = "go", .value = "1" } },
-        } } },
+        ui.arrange(.{ .visible_from = 500 }, ui.styled(.{}, section)),
+        .{ .link = .{ .id = 4, .label = "Help", .path = "/" } },
     } }} };
     try ui.validate(app);
     var state: ui.State = .{};
     var surface = a11y.ActionSurface.init(1);
-    surface.publish(&actions);
+    const visible_actions = actions ++ [_]a11y.ActionItem{.init(4, "Help", true, .{ 60, 0, 10, 10 })};
+    surface.publish(&visible_actions);
     var input: Input = .{ .app = app, .state = &state, .surface = &surface };
     surface.component_width = 500;
     for ([_]u32{ 1, 2, 3 }) |id| {
@@ -438,7 +441,7 @@ test "stacked layouts use the rendered range for Tab, stale hits and password li
     _ = try input.desktop(.{ .pointer_down = .{ .x = 25, .y = 5, .button = 0 } });
     _ = try input.desktop(.{ .pointer_up = .{ .x = 25, .y = 5, .button = 0 } });
     try t.expectEqual(0, state.focus);
-    for ([_]u32{ 3, 1, 3 }) |id| {
+    for ([_]u32{ 4, 1, 4 }) |id| {
         _ = try input.desktop(.{ .tab_key = .{ .shift = true } });
         try t.expectEqual(id, state.focus);
     }

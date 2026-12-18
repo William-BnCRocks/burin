@@ -285,22 +285,19 @@ fn pair(out: *std.Io.Writer, key: Text, value: Text) !void {
     try out.writeByte('=');
     try encode(out, value);
 }
+/// Serialize every successful named control in form order. Viewport ranges
+/// only govern presentation and interaction, so edits made at one width are
+/// submitted at every width, as HTML submits undisplayed controls.
 fn fields(out: *std.Io.Writer, nodes: []const ui.Node) std.Io.Writer.Error!void {
-    try collectFields(out, nodes, true);
-}
-fn collectFields(out: *std.Io.Writer, nodes: []const ui.Node, active: bool) std.Io.Writer.Error!void {
     for (nodes) |raw| {
-        // Explicit hidden inputs are form metadata even inside a dormant group.
-        const content = raw.viewportContent(state.viewport_width);
-        const visible = active and content != null;
-        const n = content orelse raw.viewportContent(null).?;
+        const n = raw.viewportContent(null).?;
         switch (n) {
-            .column, .row, .card, .list, .list_row => |group| try collectFields(out, group, visible),
-            inline .fragment, .disclosure => |f| try collectFields(out, f.children, visible),
+            .column, .row, .card, .list, .list_row => |group| try fields(out, group),
+            inline .fragment, .disclosure => |f| try fields(out, f.children),
             .hidden => |f| try pair(out, f.name, f.value),
-            inline .textarea, .input => |f| if (visible) try pair(out, f.name, state.fieldValue(n)),
-            .select => |f| if (visible and f.options.len != 0) try pair(out, f.name, state.fieldValue(n)),
-            .checkbox => |f| if (visible and state.fieldValue(n).len != 0) try pair(out, f.name, f.value),
+            inline .textarea, .input => |f| try pair(out, f.name, state.fieldValue(n)),
+            .select => |f| if (f.options.len != 0) try pair(out, f.name, state.fieldValue(n)),
+            .checkbox => |f| if (state.fieldValue(n).len != 0) try pair(out, f.name, f.value),
             else => {},
         }
     }
@@ -663,30 +660,78 @@ test "seeded resizes invalidate only visible changes and retain original track i
     }
 }
 
-test "dormant controls skip validation and submission while hidden metadata survives" {
+test "every width submits the same successful controls in declaration order" {
     const t = std.testing;
     burin_ui_reset();
     defer burin_ui_reset();
     const example: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Page", .children = &.{
         .{ .form = .{ .action = "/", .children = &.{
-            ui.arrange(.{ .visible_below = 600 }, .{ .row = &.{
-                .{ .hidden = .{ .name = "key", .value = "a b" } },
-                .{ .input = .{ .id = 1, .name = "q", .label = "Query", .required = true } },
-                .{ .checkbox = .{ .id = 2, .name = "flag", .label = "Flag", .checked = true } },
+            .{ .hidden = .{ .name = "workspace", .value = "main" } },
+            ui.arrange(.{ .tracks = &.{ .{ .fixed = 140 }, .{ .weight = 1 }, .{ .fixed = 190 } } }, .{ .row = &.{
+                ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{
+                    .{ .link = .{ .id = 1, .label = "Sidebar", .path = "/" } },
+                    ui.styled(.{}, ui.arrange(.{ .visible_below = 900 }, .{ .column = &.{
+                        .{ .checkbox = .{ .id = 5, .name = "compact", .label = "Compact", .value = "yes" } },
+                        .{ .hidden = .{ .name = "tag", .value = "a&b=c d" } },
+                    } })),
+                } }),
+                .{ .column = &.{.{ .input = .{ .id = 2, .name = "draft", .label = "Draft" } }} },
+                ui.arrange(.{ .visible_from = 900 }, .{ .column = &.{
+                    .{ .fragment = .{ .id = "inspector", .children = &.{.{ .input = .{ .id = 3, .name = "note", .label = "Inspector" } }} } },
+                } }),
             } }),
-            .{ .submit = .{ .id = 3, .name = "go", .value = "1", .label = "Go" } },
+            .{ .submit = .{ .id = 4, .label = "Save", .name = "action", .value = "save" } },
         } } },
     } }} };
     try ui.validate(example);
-    try t.expectError(error.Required, activate(example, 3));
-    try t.expectEqual(1, setViewportWidth(example, 600));
-    try t.expectEqual(3, try activate(example, 3));
-    try t.expectEqualStrings("key=a+b&go=1", std.mem.span(burin_ui_body()));
-    _ = setViewportWidth(example, 599);
-    try state.edit(example, 1, "edited");
+    _ = setViewportWidth(example, 1000);
+    try state.edit(example, 2, "kept");
+    try state.edit(example, 3, "note");
+    try t.expectEqual(3, try activate(example, 4));
+    const unchecked = "workspace=main&tag=a%26b%3Dc+d&draft=kept&note=note&action=save";
+    try t.expectEqualStrings(unchecked, std.mem.span(burin_ui_body()));
+    for ([_]f32{ 599, 600, 899, 900, 320 }) |w| {
+        _ = setViewportWidth(example, w);
+        try t.expectEqual(3, try activate(example, 4));
+        try t.expectEqualStrings(unchecked, std.mem.span(burin_ui_body()));
+    }
+    // Hidden controls stay non-interactive while their values persist.
+    try t.expectError(error.UnknownControl, state.edit(example, 3, "lost"));
+    try t.expectError(error.UnknownControl, activate(example, 5));
     _ = setViewportWidth(example, 600);
-    try t.expectError(error.UnknownControl, state.edit(example, 1, "lost"));
+    try t.expectEqual(1, try activate(example, 5));
+    const checked = "workspace=main&compact=yes&tag=a%26b%3Dc+d&draft=kept&note=note&action=save";
+    for ([_]f32{ 599, 600, 899, 900, 1000 }) |w| {
+        _ = setViewportWidth(example, w);
+        try t.expectEqual(3, try activate(example, 4));
+        try t.expectEqualStrings(checked, std.mem.span(burin_ui_body()));
+    }
+    _ = setViewportWidth(example, 899);
+    _ = try activate(example, 5);
     _ = setViewportWidth(example, 599);
+    try t.expectEqual(3, try activate(example, 4));
+    try t.expectEqualStrings(unchecked, std.mem.span(burin_ui_body()));
+}
+
+test "required controls validate at every width like browser constraint validation" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Page", .children = &.{
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .form = .{ .action = "/", .children = &.{
+            ui.arrange(.{ .visible_from = 500 }, .{ .row = &.{
+                .{ .input = .{ .id = 1, .name = "q", .label = "Query", .required = true } },
+            } }),
+            .{ .submit = .{ .id = 3, .name = "go", .value = "1", .label = "Go" } },
+        } } }} }),
+    } }} };
+    try ui.validate(example);
+    _ = setViewportWidth(example, 599);
+    try t.expectError(error.UnknownControl, activate(example, 3));
+    _ = setViewportWidth(example, 600);
+    try t.expectError(error.Required, activate(example, 3));
+    try t.expectEqual(1, state.focus);
+    try state.edit(example, 1, "x");
     try t.expectEqual(3, try activate(example, 3));
-    try t.expectEqualStrings("key=a+b&q=edited&flag=on&go=1", std.mem.span(burin_ui_body()));
+    try t.expectEqualStrings("q=x&go=1", std.mem.span(burin_ui_body()));
 }
