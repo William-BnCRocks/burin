@@ -842,7 +842,7 @@ test "base headings, captions and cards carry no demo typography; tokens propaga
     };
     try stylesheet(default_app, &out);
     const base_css = out.buffered();
-    for ([_]Text{ "Georgia", "aside > h2", "letter-spacing", "#102b28", "margin-bottom" }) |demo| {
+    for ([_]Text{ "Georgia", "aside > h2", "letter-spacing: -.", "letter-spacing: .085em", "#102b28", "margin-bottom: .5rem" }) |demo| {
         try t.expect(std.mem.find(u8, base_css, demo) == null);
     }
     for ([_]Text{

@@ -346,7 +346,9 @@ static int Check(void) {
     Resize(host, 700, 90);
     View *surface = [host valueForKey:@"commands"];
     id launch = Button(host, @"Commands");
-    if (!Projected(6) || !launch || [launch tag] != 6 || [launch isDescendantOfView:surface]) return 69;
+    if (!Projected(6) || !launch || [launch tag] != 6) return 69;
+    for (View *parent = [launch superview]; parent; parent = parent.superview)
+        if (parent == surface) return 69;
     Press(launch);
     id pressed = Titled(surface, @"Toggle compact");
     if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 2 || !pressed ||
