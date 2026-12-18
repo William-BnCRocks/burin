@@ -38,15 +38,12 @@ pub fn documentWithOptions(app: ui.App, state: *const ui.State, out: *Writer, op
         try out.print(" data-burin-wasm=\"sha256-{s}\"", .{std.base64.standard.Encoder.encode(&encoded, &digest)});
     }
     try out.writeAll(">");
-    if (app.show_name or app.navigation.len != 0) {
-        try out.writeAll("<header>");
-        if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "b", app.name);
-        if (app.navigation.len != 0) {
-            try out.writeAll("<nav>");
-            for (app.navigation) |item| try link(out, item, options.navigation);
-            try out.writeAll("</nav>");
-        }
-        try out.writeAll("</header>");
+    // Apps author every visible control. These legacy fields are plain content.
+    if (app.show_name) try element(out, .{ .node = .{ .text = app.name } }, "p", app.name);
+    if (app.navigation.len != 0) {
+        try out.writeAll("<nav>");
+        for (app.navigation) |item| try link(out, item, options.navigation);
+        try out.writeAll("</nav>");
     }
     try out.writeAll(if (options.fragments) "<div class=\"workspace\"><main>" else "<div class=\"workspace\"><main data-burin-view>");
     var cursor = Cursor{ .scope = state.page, .navigation = options.navigation };
@@ -166,6 +163,15 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
                 if (value.len != 0 and (value[0] == '\n' or value[0] == '\r')) try out.writeAll("\n");
                 try escape(out, value);
                 try out.writeAll("</textarea></label>");
+            },
+            // Navigation reveals it once the command UI can open.
+            .palette_button => |button| {
+                try out.writeAll("<button type=\"button\" data-burin-commands=\"launcher\"");
+                try item.attributeStyle(out);
+                try identity(out, button.id);
+                try out.writeAll(" aria-haspopup=\"dialog\" hidden>");
+                try escape(out, button.label);
+                try out.writeAll("</button>");
             },
             .submit => |button| {
                 try out.writeAll("<button type=\"submit\"");
@@ -335,6 +341,7 @@ fn escape(out: *Writer, value: Text) !void {
 test "document and routed view share escaped main content and keep the shell separate" {
     const app: ui.App = .{
         .name = "A&B",
+        .show_name = true,
         .tokens = .{ .paper = 0x0c0914ff },
         .navigation = &.{
             .{ .id = 1, .path = "/", .label = "Home" },
@@ -365,7 +372,7 @@ test "document and routed view share escaped main content and keep the shell sep
     const content = "<h1>A &lt; B</h1><div class=\"column\"><div class=\"row\"><article><small>C</small><h2>D</h2><p>E &amp; F</p></article></div></div>";
     for ([_]Text{
         "<title>A &lt; B</title>",
-        "class=\"burin\"><header><b>A&amp;B</b><nav>",
+        "class=\"burin\"><p>A&amp;B</p><nav>",
         "data-burin-id=\"1\" data-burin-nav>Home",
         "href=\"https://example.org/other.html?a=1&amp;b=2\" data-burin-id=\"2\" data-burin-reload>&lt;Other&gt;",
         "<main data-burin-view>" ++ content ++ "</main><aside>",
@@ -462,21 +469,17 @@ pub fn stylesheet(app: ui.App, out: *Writer) !void {
         try out.writeAll(if (face.italic) ";font-style:italic;" else ";font-style:normal;");
         try out.writeAll("font-display:swap;}\n");
     }
-    const brand = ui.typography(app, .heading, .{});
-    if (brand.family != null or brand.letter_spacing != null) {
-        try out.writeAll(".burin header b{");
-        try writeTypography(out, brand);
-        try out.writeAll("}\n");
-    }
-    if (app.max_width) |width| {
-        try out.writeAll(".burin :is(header,.workspace){width:100%;");
-        if (width > 0) try out.print("max-width:{d}px;", .{width});
+    const limit = app.max_width orelse 0;
+    if (app.max_width != null) {
+        try out.writeAll(".burin>:is(p,nav,.workspace){width:100%;");
+        if (limit > 0) try out.print("max-width:{d}px;", .{limit});
         try out.writeAll("}\n");
     }
     if (app.panel_width) |width| {
-        if (width > 0 and app.panel.len > 0) {
+        const gap = ui.resolve(app, .app, .{}).gap;
+        // As on native, content narrower than both columns never splits.
+        if (width > 0 and app.panel.len > 0 and (limit == 0 or limit > @as(u32, width) + gap)) {
             const start = app.panel_side == .start;
-            const gap = ui.resolve(app, .app, .{}).gap;
             const at = @max(app.panel_collapse_below, @as(u32, width) + gap + 2 * @as(u32, ui.resolve(app, .app, .{}).padding) + 1);
             try out.print("@media (min-width:{d}px){{.burin .workspace{{grid-template-columns:", .{at});
             if (!start) try out.writeAll("minmax(0,1fr) ");
@@ -692,7 +695,7 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     };
     try stylesheet(body_only, &out);
     const body_css = out.buffered();
-    for ([_]Text{ ".burin{", ".burin header b{", ".burin h1{", ".burin h2{", ".burin p{" }) |selector| {
+    for ([_]Text{ ".burin{", ".burin h1{", ".burin h2{", ".burin p{" }) |selector| {
         const pos = std.mem.find(u8, body_css, selector) orelse return error.MissingStyle;
         const rule = std.mem.sliceTo(body_css[pos..], '}');
         try t.expect(std.mem.find(u8, rule, "font-family:\"Book\",system-ui,sans-serif;") != null);
@@ -724,7 +727,6 @@ test "sidebar headings yield to custom typography, tokens propagate with precede
     try t.expect(sidebar_default_pos < h2_pos and h2_pos < override_pos);
 
     const expected = [_][2]Text{
-        .{ ".burin header b{", "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.03em;" },
         .{ ".burin h1{", "font-family:\"Display\",system-ui,sans-serif;letter-spacing:-0.03em;" },
         .{ ".burin h2{", "font-family:\"Editorial\",system-ui,sans-serif;letter-spacing:0.02em;" },
         .{ ".burin p{", "font-family:\"Book\",system-ui,sans-serif;" },
@@ -1214,4 +1216,82 @@ test "command document intent survives an omitted digest" {
     plain.commands = &.{};
     try document(plain, &.{}, &out);
     try std.testing.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui") == null);
+}
+
+test "commands add no shell controls and an authored launcher is an ordinary node" {
+    const t = std.testing;
+    var app: ui.App = .{
+        .name = "Commands",
+        .pages = &.{.{ .path = "/", .title = "Home", .children = &.{.{ .text = "Only" }} }},
+        .commands = &.{.{ .id = 1, .title = "Notice", .binding = .{ .key = 'n' }, .action = .{ .toast = .{ .title = "Done" } } }},
+    };
+    var buf: [24000]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "data-burin-command-ui><div class=\"workspace\"><main data-burin-view><p>Only</p></main></div></div>") != null);
+    for ([_]Text{ "<header", "<nav", "<button", "data-burin-commands", ">Commands<" }) |absent|
+        try t.expect(std.mem.find(u8, out.buffered(), absent) == null);
+
+    app.pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .row = &.{ .{ .text = "Lead" }, ui.styled(.{ .radius = 3 }, .{ .palette_button = .{ .id = 4, .label = "<Run & \"go\">" } }) } },
+        .{ .form = .{ .action = "/save", .children = &.{.{ .palette_button = .{ .id = 5, .label = "Commands" } }} } },
+    } }};
+    out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    for ([_]Text{
+        "<div class=\"row\"><p>Lead</p><button type=\"button\" data-burin-commands=\"launcher\" data-burin-style=\"0-1\" data-burin-id=\"4\" aria-haspopup=\"dialog\" hidden>&lt;Run &amp; &quot;go&quot;&gt;</button></div>",
+        "data-burin-form=\"0-1\"><button type=\"button\" data-burin-commands=\"launcher\" data-burin-id=\"5\" aria-haspopup=\"dialog\" hidden>Commands</button></form>",
+    }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
+    out = Writer.fixed(&buf);
+    try stylesheet(app, &out);
+    const css = out.buffered();
+    const pos = std.mem.find(u8, css, ".burin [data-burin-style=\"0-1\"]{") orelse return error.MissingStyle;
+    const rule = std.mem.sliceTo(css[pos..], '}');
+    const submit = ui.resolve(app, .submit, .{});
+    var expected: [64]u8 = undefined;
+    try t.expect(std.mem.find(u8, rule, try std.fmt.bufPrint(&expected, "background-color:#{x:0>8};", .{submit.background})) != null);
+    try t.expect(std.mem.find(u8, rule, "border-radius:3px;") != null);
+    try t.expect(std.mem.find(u8, css, "header") == null);
+}
+
+test "legacy name and navigation are plain content without a header" {
+    const t = std.testing;
+    var app: ui.App = .{
+        .name = "A&B <\"x\">",
+        .show_name = false,
+        .navigation = &.{.{ .id = 1, .path = "/", .label = "<Home>" }},
+        .pages = &.{.{ .path = "/", .title = "T", .children = &.{} }},
+    };
+    var buf: [4096]u8 = undefined;
+    var out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "class=\"burin\"><nav><a href=\"/\" data-burin-id=\"1\" data-burin-nav>&lt;Home&gt;</a></nav><div class=\"workspace\">") != null);
+    try t.expect(std.mem.find(u8, out.buffered(), "A&amp;B") == null);
+    app.show_name = true;
+    app.navigation = &.{};
+    out = Writer.fixed(&buf);
+    try document(app, &.{}, &out);
+    try t.expect(std.mem.find(u8, out.buffered(), "class=\"burin\"><p>A&amp;B &lt;&quot;x&quot;&gt;</p><div class=\"workspace\">") != null);
+    try t.expect(std.mem.find(u8, out.buffered(), "<header") == null);
+}
+
+test "a content width too narrow for the side panel stays one column" {
+    const t = std.testing;
+    var app: ui.App = .{
+        .name = "Narrow",
+        .max_width = 300,
+        .panel_width = 280,
+        .panel_collapse_below = 200,
+        .styles = &.{.{ .role = .app, .style = .{ .gap = 20 } }},
+        .pages = &.{.{ .path = "/", .title = "T", .children = &.{} }},
+        .panel = &.{.{ .text = "Side" }},
+    };
+    var buf: [16384]u8 = undefined;
+    for ([_]u16{ 300, 301, 0 }) |width| {
+        app.max_width = width;
+        var out = Writer.fixed(&buf);
+        try stylesheet(app, &out);
+        try t.expect(std.mem.find(u8, out.buffered(), ".burin>:is(p,nav,.workspace){width:100%;") != null);
+        try t.expectEqual(width != 300, std.mem.find(u8, out.buffered(), "grid-template-columns:minmax(0,1fr) 280px") != null);
+    }
 }

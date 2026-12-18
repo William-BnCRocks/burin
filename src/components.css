@@ -7,26 +7,14 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.burin :is(header, .workspace) {
+.burin > :is(p, nav, .workspace) {
   width: 100%;
   margin-inline: auto;
 }
-.burin :is(header, nav, .row) {
+.burin :is(nav, .row) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-}
-.burin header {
-  justify-content: space-between;
-  gap: inherit;
-  border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent);
-  padding: .5rem 0 1.25rem;
-}
-.burin header b {
-  font: inherit;
-  font-family: Georgia, serif;
-  font-style: italic;
-  letter-spacing: -.045em;
 }
 .burin a {
   display: inline-flex;
@@ -44,7 +32,7 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
 }
 .burin main:only-child { grid-column: 1 / -1 }
 .burin :is(main, aside, form, .column, article) { display: flex; flex-direction: column }
-.burin :is(.row, header, nav, .workspace) > * { min-width: 0 }
+.burin :is(.row, nav, .workspace) > * { min-width: 0 }
 .burin .workspace > * { min-width: 0 }
 .burin :is(h1, h2, p) { margin: 0 }
 .burin h1 { line-height: 1.15; letter-spacing: -.045em; margin-bottom: .5rem }
@@ -76,14 +64,13 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
   box-sizing: border-box;
   overflow-wrap: anywhere;
 }
-button[data-burin-commands] {
+button[data-burin-commands]:not([data-burin-commands="launcher"]) {
   cursor: pointer;
   font: inherit;
   padding: .35em .75em;
 }
-.burin > [data-burin-commands="launcher"] {
-  align-self: flex-end;
-}
+/* Authored launchers stay inert until navigation can open the command UI. */
+.burin [data-burin-commands="launcher"][hidden] { display: none !important }
 dialog[data-burin-commands], [data-burin-commands="toast"] {
   color: CanvasText;
   background: Canvas;
