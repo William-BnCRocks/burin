@@ -3,12 +3,19 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import os
 import re
+import time
 from threading import Thread
 
 from playwright.sync_api import expect, sync_playwright
 
 
 class Preview(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        # A late stylesheet must not be reported as a permanent visual mismatch.
+        if self.path == "/_burin/components.css":
+            time.sleep(0.4)
+        return super().do_GET()
+
     def guess_type(self, path):
         if path.endswith("/_burin/tester"):
             return "text/html"

@@ -4,7 +4,7 @@
     const status = $("footer"), stage = $("main"), path = $("#path");
     const motion = matchMedia("(prefers-reduced-motion: reduce)");
     const encoder = new TextEncoder(), decoder = new TextDecoder();
-    let views = [], verification;
+    let views = [], verification = 0;
     const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/tester.wasm"),
         {host: {mount, field, present, summary, request}});
     const etch = instance.exports;
@@ -58,16 +58,28 @@
         }
         if (signatures.size) status.textContent += "  ·  Verified";
     }
+    async function verifyPaint(index, generation) {
+        // A stylesheet can finish long after another pane has painted.
+        const loaded = await Promise.all(views.map(view => view.stylesReady));
+        if (generation !== verification) return;
+        if (loaded.includes(false)) {
+            status.textContent = "Stylesheet failed at " + views[loaded.indexOf(false)].width + "px";
+            return;
+        }
+        await new Promise(requestAnimationFrame);
+        if (generation !== verification) return;
+        const fades = views.flatMap(view => view.frame.contentDocument
+            .querySelector("[data-burin-clock]").getAnimations({subtree: true})
+            .filter(animation => animation.transitionProperty === "opacity"));
+        await Promise.allSettled(fades.map(fade => fade.finished));
+        if (generation === verification) verify(index);
+    }
     function summary(revision, index, count, ptr, len) {
-        clearTimeout(verification);
+        verification++;
         if (document.activeElement !== path) path.value = text(ptr, len);
         status.textContent = "Etch  ·  " + views.length + " linked views  ·  Document " + revision +
             (count ? "  ·  Slide " + (index + 1) + " of " + count : "");
-        if (count) {
-            const clock = views[0].frame.contentDocument.querySelector("[data-burin-clock]");
-            const delay = parseFloat(getComputedStyle(clock).getPropertyValue("--burin-fade")) || 0;
-            verification = setTimeout(() => verify(index), delay + 180);
-        }
+        if (count) verifyPaint(index, verification);
     }
     function present(id, index) {
         const clock = views[id-1].frame.contentDocument.querySelector("[data-burin-clock]");
@@ -99,6 +111,12 @@
         const frame = views[id-1].frame, doc = frame.contentDocument;
         const parsed = new DOMParser().parseFromString(text(ptr, len), "text/html");
         const root = doc.importNode(parsed.documentElement, true);
+        // Install the listeners before attaching even a cached stylesheet.
+        const sheets = [...root.querySelectorAll('link[rel~="stylesheet"]')];
+        views[id-1].stylesReady = Promise.all(sheets.map(sheet => new Promise(resolve => {
+            sheet.addEventListener("load", () => resolve(true), {once: true});
+            sheet.addEventListener("error", () => resolve(false), {once: true});
+        }))).then(results => results.every(Boolean));
         doc.replaceChild(root, doc.documentElement);
         root.querySelectorAll("form input,form select,form textarea").forEach((node, i) => {
             node.dataset.etchKey = node.dataset.burinId || "slot-" + i;
