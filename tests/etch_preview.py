@@ -1,6 +1,7 @@
 """Run after zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j1."""
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import os
 import re
 import time
@@ -21,6 +22,7 @@ class Preview(SimpleHTTPRequestHandler):
             if Preview.stalls:
                 Preview.stalls -= 1
                 time.sleep(6.5)
+                return  # The client aborted. Do not write to the closed socket.
             self.path = "/saved.html"
         return super().do_GET()
 
@@ -86,14 +88,13 @@ def disclosures(views, details, credits):
 
 
 def compose(view, text):
-    # The final edit arrives only through compositionend, then focus leaves.
+    # Confirm the final edit without a noncomposing input or a blur.
     view.get_by_label("Title").evaluate("""(node, text) => {
         node.focus();
         node.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true}));
         node.value = text;
         node.dispatchEvent(new InputEvent("input", {bubbles: true, isComposing: true, data: text}));
         node.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true, data: text}));
-        node.blur();
     }""", text)
 
 
@@ -124,9 +125,10 @@ def check(browser, base):
     # Delivered states must not echo back into another round of toggles.
     page.wait_for_timeout(300)
     disclosures(views, True, False)
-    compose(views[1], "Sam")
+    compose(views[1], "東京")
     for view in views:
-        expect(view.get_by_label("Title")).to_have_value("Sam")
+        expect(view.get_by_label("Title")).to_have_value("東京")
+    expect(views[1].get_by_label("Title")).to_be_focused()
     views[0].get_by_label("Title").fill("Sample")
     views[1].get_by_label("Note").fill("A & B")
     views[2].get_by_label("Keep").check()
@@ -211,7 +213,11 @@ def check(browser, base):
 
 
 if __name__ == "__main__":
-    handler = partial(Preview, directory="zig-out/etch-preview")
+    root = Path("zig-out/etch-preview")
+    # Initializing the compositor statically used to ship 1.5 MB of empty storage.
+    wasm = (root / "_burin/tester.wasm").read_bytes()
+    assert bytes(1024 * 1024) not in wasm, "The preview embeds a zero-filled session"
+    handler = partial(Preview, directory=str(root))
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, sync_playwright() as pw:
         Thread(target=server.serve_forever, daemon=True).start()
         try:

@@ -76,9 +76,12 @@ the generated Wasm, its returned content type and policy, and
   the path (including query) and HTML must fit together. The same combined
   limit applies to a path and form body or a field key and value.
 - The local host loads generated pages and CSS at startup, up to 16 MiB per file.
-- Scrolling, focus and IME composition stay local to each viewport.
-  Edits, history and the slideshow clock are shared, and reduced motion
-  stops automatic advances.
+- Scrolling, focus and unfinished IME composition stay local to each viewport.
+  Committed text, disclosure state, history and the slideshow clock are shared.
+  Reduced motion stops automatic advances.
+- An app request times out after five seconds. The current document stays
+  mounted and can be used while you retry. Check whether a submitted form
+  was processed before submitting it again.
 
 Run the offline session trace with
 `zig test src/etch_html.zig --test-filter "retained HTML"`.
