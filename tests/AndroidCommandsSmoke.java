@@ -87,6 +87,16 @@ public final class AndroidCommandsSmoke extends Activity {
         return null;
     }
 
+    // The opener is an ordinary tree control, never an injected host button.
+    private TextView opener(int id) {
+        TextView button = find(root, "Commands");
+        Object slot = button == null ? null : button.getTag();
+        if (slot == null || !"Slot".equals(slot.getClass().getSimpleName())
+                || (Integer)field(slot, "id") != id)
+            throw new AssertionError("palette button " + id);
+        return button;
+    }
+
     private static void key(View target, int code, int modifiers) {
         KeyEvent down = new KeyEvent(0, 0, KeyEvent.ACTION_DOWN, code, 0, modifiers);
         if (!target.dispatchKeyEvent(down)) throw new AssertionError("unhandled key " + code);
@@ -110,7 +120,8 @@ public final class AndroidCommandsSmoke extends Activity {
             if (panel("popup") != null) throw new AssertionError("editable shortcut");
             // Native focus changed without updating the old Zig opener.
             modelFocus(2);
-            find(root, "Commands").performClick();
+            opener(4).performClick();
+            if (panel("popup") == null || modelGet(9) != 4) throw new AssertionError("palette button");
             root.post(() -> activateSelected(KeyEvent.KEYCODE_DPAD_CENTER));
 
         });
@@ -252,6 +263,11 @@ public final class AndroidCommandsSmoke extends Activity {
             find(panel("popup"), "Open archive").performClick();
             if (panel("popup") != null || !"/archive.html".equals(field(root, "pagePath")))
                 throw new AssertionError("navigation");
+            opener(5).performClick();
+            if (panel("popup") == null || modelGet(9) != 5)
+                throw new AssertionError("second palette button");
+            key(panel("popup"), KeyEvent.KEYCODE_ESCAPE, 0);
+            if (panel("popup") != null) throw new AssertionError("second palette Escape");
             key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
             if (panel("notice") == null) throw new AssertionError("archive notice");
             if (modelGet(11) != 1) throw new AssertionError("archive notice did not restart IDs");
