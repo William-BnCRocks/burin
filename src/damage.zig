@@ -57,6 +57,13 @@ pub const DamageTracker = struct {
 
     pub fn addRect(self: *DamageTracker, raw: RectF, viewport_w: f32, viewport_h: f32) void {
         if (self.full_damage) return;
+        // An unusable viewport cannot bound the rect, so damage everything.
+        if (!(viewport_w >= 0.0 and viewport_w <= std.math.floatMax(f32)) or
+            !(viewport_h >= 0.0 and viewport_h <= std.math.floatMax(f32)))
+        {
+            self.markFull(viewport_w, viewport_h);
+            return;
+        }
         const x0 = std.math.clamp(raw.x, 0.0, viewport_w);
         const y0 = std.math.clamp(raw.y, 0.0, viewport_h);
         const x1 = std.math.clamp(raw.x + raw.w, 0.0, viewport_w);
@@ -149,8 +156,9 @@ pub const DamageTracker = struct {
         image_atlas_gen: u32,
     ) void {
         self.diffInstances(prev, curr, viewport_w, viewport_h);
-        const glyph_changed = self.has_atlas_baseline and self.last_glyph_atlas_gen != glyph_atlas_gen;
-        const image_changed = self.has_atlas_baseline and self.last_image_atlas_gen != image_atlas_gen;
+        // Without a baseline (e.g. after markFull) atlas content is unknown.
+        const glyph_changed = !self.has_atlas_baseline or self.last_glyph_atlas_gen != glyph_atlas_gen;
+        const image_changed = !self.has_atlas_baseline or self.last_image_atlas_gen != image_atlas_gen;
         self.has_atlas_baseline = true;
         self.last_glyph_atlas_gen = glyph_atlas_gen;
         self.last_image_atlas_gen = image_atlas_gen;
@@ -394,6 +402,25 @@ test "seeded HUD insert, remove and resize keep damage local and match a full ra
         tracker.diffInstances(mutated, mutated, w, h);
         try std.testing.expect(tracker.full_damage);
     }
+}
+
+test "first atlas diff after a full mark invalidates atlas-backed instances" {
+    var tracker: DamageTracker = .{};
+    const list = [_]instance.Instance{
+        .{ .rect = .{ 10, 10, 20, 20 }, .fill_rgba = @splat(1) },
+        .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 60, 10, 8, 12 }, .fill_rgba = @splat(1) },
+    };
+    tracker.markFull(100, 40);
+    // The atlas may have changed since the full frame was drawn.
+    tracker.diffInstancesWithAtlases(&list, &list, 100, 40, 7, 3);
+    try std.testing.expectEqual(@as(u32, 1), tracker.count);
+    try std.testing.expect(tracker.rects[0].x < 60 and tracker.rects[0].x + tracker.rects[0].w > 68);
+    tracker.diffInstancesWithAtlases(&list, &list, 100, 40, 7, 3);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+    tracker.diffInstancesWithAtlases(&list, &list, 100, 40, 7, 4);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+    tracker.diffInstancesWithAtlases(&list, &list, 100, 40, 8, 4);
+    try std.testing.expectEqual(@as(u32, 1), tracker.count);
 }
 
 test "prefix and suffix trimming still pairs every changed middle instance" {

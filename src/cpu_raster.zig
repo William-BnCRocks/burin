@@ -202,6 +202,66 @@ fn drawClipped(
 /// Half-open, integer framebuffer coordinates suitable for partial texture uploads.
 pub const PixelRect = extern struct { x0: u32, y0: u32, x1: u32, y1: u32 };
 
+/// Converts tracker damage in logical units into half-open framebuffer pixels
+/// at `scale`, rounding outward and clipping to `width` x `height`. Writes only
+/// `out` and returns the used prefix. An empty slice means no pixel changed.
+/// Full damage, a non-finite rect or an invalid scale reports the whole frame.
+/// Empty rects are skipped. Rects may overlap; copy them in any order. When
+/// `out` is shorter than the damage, the excess is merged into its last slot.
+pub fn damagePixelRects(
+    damage: *const damage_mod.DamageTracker,
+    width: u32,
+    height: u32,
+    scale: f32,
+    out: []PixelRect,
+) error{BufferTooSmall}![]const PixelRect {
+    if (width == 0 or height == 0 or damage.count == 0) return out[0..0];
+    if (out.len == 0) return error.BufferTooSmall;
+    const all = PixelRect{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height };
+    if (damage.full_damage or !std.math.isFinite(scale) or scale <= 0) {
+        out[0] = all;
+        return out[0..1];
+    }
+    var n: usize = 0;
+    for (damage.rects[0..@min(damage.count, damage_mod.MAX_DAMAGE_RECTS)]) |rect| {
+        const x0 = rect.x * scale;
+        const y0 = rect.y * scale;
+        const x1 = (rect.x + rect.w) * scale;
+        const y1 = (rect.y + rect.h) * scale;
+        if (!std.math.isFinite(x0) or !std.math.isFinite(y0) or
+            !std.math.isFinite(x1) or !std.math.isFinite(y1))
+        {
+            out[0] = all;
+            return out[0..1];
+        }
+        const r = PixelRect{
+            .x0 = pixelEdge(@floor(x0), width),
+            .y0 = pixelEdge(@floor(y0), height),
+            .x1 = pixelEdge(@ceil(x1), width),
+            .y1 = pixelEdge(@ceil(y1), height),
+        };
+        if (r.x0 >= r.x1 or r.y0 >= r.y1) continue;
+        if (n < out.len) {
+            out[n] = r;
+            n += 1;
+        } else {
+            const last = &out[out.len - 1];
+            last.* = .{
+                .x0 = @min(last.x0, r.x0),
+                .y0 = @min(last.y0, r.y0),
+                .x1 = @max(last.x1, r.x1),
+                .y1 = @max(last.y1, r.y1),
+            };
+        }
+    }
+    return out[0..n];
+}
+
+fn pixelEdge(v: f32, limit: u32) u32 {
+    const clamped = std.math.clamp(v, 0, @as(f32, @floatFromInt(limit)));
+    return @intCast(@min(@as(u64, limit), @as(u64, @intFromFloat(clamped))));
+}
+
 /// A retained straight-RGBA8 surface with memory bounded by draw list size.
 /// For small, sparse overlays this avoids a tile grid even at desktop sizes.
 /// Keep history storage alive and unmodified while retained. Use setHistory
@@ -302,14 +362,8 @@ pub const DamageRenderer = struct {
 
         // Replay in painter's order for each rectangle. Always clear before
         // replaying so overlaps never accumulate a second layer of alpha.
-        for (self.damage.rects[0..self.damage.count], 0..) |rect, i| {
-            const r = PixelRect{
-                .x0 = @intFromFloat(@floor(rect.x)),
-                .y0 = @intFromFloat(@floor(rect.y)),
-                .x1 = @min(fb.width, @as(u32, @intFromFloat(@ceil(rect.x + rect.w)))),
-                .y1 = @min(fb.height, @as(u32, @intFromFloat(@ceil(rect.y + rect.h)))),
-            };
-            self.regions[i] = r;
+        const regions = damagePixelRects(&self.damage, fb.width, fb.height, 1, &self.regions) catch unreachable;
+        for (regions) |r| {
             fb.clearRect(r.x0, r.y0, r.x1, r.y1, clear_color);
             const clip = damage_mod.RectF{
                 .x = @floatFromInt(r.x0),
@@ -319,7 +373,7 @@ pub const DamageRenderer = struct {
             };
             for (instances) |inst| drawClipped(fb, inst, clip, glyph_atlas, image_atlas);
         }
-        return self.regions[0..self.damage.count];
+        return regions;
     }
 };
 
@@ -2563,4 +2617,190 @@ test "CPU image multiply matches W3C multiply + source-over reference pixels acr
     try std.testing.expect(dmg_to_norm.len > 0);
     rasterizeWithAtlases(&fb, &.{norm_q}, bg, null, ia, null);
     try std.testing.expectEqualSlices(u8, &pix, &dmg_pix);
+}
+
+test "damage pixel rects cover reset, full, fractional, non-finite and capacity cases" {
+    var dt: damage_mod.DamageTracker = .{};
+    var out: [damage_mod.MAX_DAMAGE_RECTS]PixelRect = undefined;
+    const all = PixelRect{ .x0 = 0, .y0 = 0, .x1 = 50, .y1 = 30 };
+    try std.testing.expectEqual(0, (try damagePixelRects(&dt, 50, 30, 1, &out)).len);
+    try std.testing.expectEqual(0, (try damagePixelRects(&dt, 50, 30, 1, out[0..0])).len);
+
+    dt.addRect(.{ .x = 2.25, .y = 3.75, .w = 4.5, .h = 0.5 }, 50, 30);
+    dt.addRect(.{ .x = 40.5, .y = 20, .w = 100, .h = 100 }, 50, 30);
+    try std.testing.expectEqualSlices(PixelRect, &.{
+        .{ .x0 = 2, .y0 = 3, .x1 = 7, .y1 = 5 },
+        .{ .x0 = 40, .y0 = 20, .x1 = 50, .y1 = 30 },
+    }, try damagePixelRects(&dt, 50, 30, 1, &out));
+    // Density scaling rounds outward and clips to the physical surface.
+    try std.testing.expectEqualSlices(PixelRect, &.{
+        .{ .x0 = 3, .y0 = 5, .x1 = 11, .y1 = 7 },
+        .{ .x0 = 60, .y0 = 30, .x1 = 64, .y1 = 40 },
+    }, try damagePixelRects(&dt, 64, 40, 1.5, &out));
+    // Excess merges into the last slot instead of being dropped.
+    try std.testing.expectEqualSlices(PixelRect, &.{
+        .{ .x0 = 2, .y0 = 3, .x1 = 50, .y1 = 30 },
+    }, try damagePixelRects(&dt, 50, 30, 1, out[0..1]));
+    const before = out;
+    try std.testing.expectError(error.BufferTooSmall, damagePixelRects(&dt, 50, 30, 1, out[0..0]));
+    try std.testing.expectEqualSlices(PixelRect, &before, &out);
+    for ([_]f32{ 0, -1, std.math.nan(f32), std.math.inf(f32) }) |scale| {
+        try std.testing.expectEqualSlices(PixelRect, &.{all}, try damagePixelRects(&dt, 50, 30, scale, &out));
+    }
+    try std.testing.expectEqual(0, (try damagePixelRects(&dt, 0, 30, 1, &out)).len);
+
+    // Overflow to infinity and a NaN viewport both widen to the whole frame.
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, try damagePixelRects(&dt, 50, 30, 3e38, &out));
+    dt.reset();
+    dt.addRect(.{ .x = 1, .y = 1, .w = 2, .h = 2 }, std.math.nan(f32), 30);
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, try damagePixelRects(&dt, 50, 30, 1, &out));
+
+    // Degenerate input reports nothing; full damage ignores stored rects.
+    dt.reset();
+    dt.addRect(.{ .x = 60, .y = 1, .w = 2, .h = 2 }, 50, 30);
+    dt.addRect(.{ .x = 1, .y = 1, .w = 0, .h = 2 }, 50, 30);
+    try std.testing.expectEqual(0, (try damagePixelRects(&dt, 50, 30, 1, &out)).len);
+    dt.markFull(10, 10);
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, try damagePixelRects(&dt, 50, 30, 1, &out));
+    dt.reset();
+    try std.testing.expectEqual(0, (try damagePixelRects(&dt, 50, 30, 1, &out)).len);
+}
+
+const PatchOracle = struct {
+    const W: u32 = 192;
+    const H: u32 = 120;
+    const MAX_SCALE: u32 = 2;
+    const CAP = MAX_SCALE * W * (MAX_SCALE * H + 5) * 4;
+
+    var reference: [CAP]u8 = undefined;
+    var patched: [CAP]u8 = undefined;
+
+    /// Cards with shadows, an image tile, an optional toast overlapping the
+    /// last card, and labels; `labels` flips one bit per changed label.
+    fn build(buf: []instance.Instance, seed: u64, toast: bool, labels: u32, tex: [4]f32) []const instance.Instance {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var n: usize = 0;
+        buf[n] = .{ .rect = .{ 0, 0, W, H }, .fill_rgba = .{ 0.05, 0.06, 0.08, 1 } };
+        n += 1;
+        for (0..3) |c| {
+            buf[n] = .{
+                .rect = .{ 6 + @as(f32, @floatFromInt(c)) * 62 + random.float(f32), 8.5, 54, 40 },
+                .radii = @splat(6),
+                .fill_rgba = .{ 0.12, 0.14, 0.2, 0.9 },
+                .shadow_rgba = .{ 0, 0, 0, 0.5 },
+                .shadow_blur = 6,
+                .shadow_offset_y = 3,
+            };
+            n += 1;
+        }
+        buf[n] = .{ .kind = @backingInt(instance.Kind.image), .rect = .{ 20.5, 58, 24, 24 }, .radii = tex, .fill_rgba = @splat(1) };
+        n += 1;
+        if (toast) {
+            buf[n] = .{
+                .rect = .{ 120 + random.float(f32) * 8, 36.25, 64, 28 },
+                .radii = @splat(5),
+                .fill_rgba = .{ 0.2, 0.25, 0.35, 0.85 },
+                .shadow_rgba = .{ 0, 0, 0, 0.4 },
+                .shadow_blur = 5,
+                .shadow_offset_y = 2,
+            };
+            n += 1;
+        }
+        for (0..20) |g| {
+            const on = (labels >> @intCast(g)) & 1 == 1;
+            buf[n] = .{
+                .rect = .{ 4 + @as(f32, @floatFromInt(g % 10)) * 18.5, 92 + @as(f32, @floatFromInt(g / 10)) * 13, 14, 9 },
+                .radii = @splat(2),
+                .fill_rgba = .{ if (on) 0.3 else 0.8, 0.8, 0.8, 1 },
+            };
+            n += 1;
+        }
+        return buf[0..n];
+    }
+};
+
+test "only exported damage pixels patch a retained buffer to match a full raster" {
+    const a = std.testing.allocator;
+    const images = try a.create(image_atlas_mod.ImageAtlas);
+    defer a.destroy(images);
+    var lists: [2][32]instance.Instance = undefined;
+    var history: [32]instance.Instance = undefined;
+    var out: [damage_mod.MAX_DAMAGE_RECTS]PixelRect = undefined;
+    var prng = std.Random.DefaultPrng.init(0x5EED_0211);
+    const random = prng.random();
+    var full_bytes: u64 = 0;
+    var patch_bytes: u64 = 0;
+    for (0..12) |round| {
+        const seed = random.int(u64);
+        const scale: u32 = if (round % 3 == 2) 2 else 1;
+        const capacity: usize = switch (round % 4) {
+            0 => damage_mod.MAX_DAMAGE_RECTS,
+            1 => 1,
+            else => 3,
+        };
+        images.reset();
+        const tex = try images.uploadRgba(1, 1, &.{ 255, 51, 42, 255 });
+        const uv: [4]f32 = .{ @floatFromInt(tex.x), @floatFromInt(tex.y), @floatFromInt(tex.x + 1), @floatFromInt(tex.y + 1) };
+        var dt: damage_mod.DamageTracker = .{};
+        var renderer = DamageRenderer{ .history = &history };
+        var prev: []const instance.Instance = &.{};
+        var w = PatchOracle.W * scale;
+        var h = PatchOracle.H * scale;
+        @memset(&PatchOracle.patched, 0xA5);
+        const labels = random.int(u20);
+        // base, insert toast, remove toast, one label, many labels, atlas
+        // re-upload, idle, then a size change and an idle frame at that size.
+        for (0..9) |frame| {
+            const list = PatchOracle.build(&lists[frame % 2], seed, frame == 1, switch (frame) {
+                0...2 => labels,
+                3 => labels ^ 1,
+                else => labels ^ 0xFFFFE,
+            }, uv);
+            if (frame == 5) {
+                images.reset();
+                _ = try images.uploadRgba(1, 1, &.{ 35, 78, 255, 255 });
+            }
+            if (frame == 7) {
+                w -= 7;
+                h += 5;
+            }
+            const vw: f32 = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(scale));
+            const vh: f32 = @as(f32, @floatFromInt(h)) / @as(f32, @floatFromInt(scale));
+            if (frame == 0) dt.markFull(vw, vh) else dt.diffInstancesWithAtlases(prev, list, vw, vh, 0, images.generation);
+
+            var ref_fb = Framebuffer.initScaled(w, h, @floatFromInt(scale), &PatchOracle.reference);
+            rasterizeWithAtlases(&ref_fb, list, theme.DARK.bg, null, images, null);
+            const n = w * h * 4;
+            if (frame == 7) @memset(PatchOracle.patched[0..n], 0x5A);
+            const regions = try damagePixelRects(&dt, w, h, @floatFromInt(scale), out[0..capacity]);
+            switch (frame) {
+                0, 7 => try std.testing.expectEqualSlices(PixelRect, &.{.{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h }}, regions),
+                6, 8 => try std.testing.expectEqual(0, regions.len),
+                else => try std.testing.expect(regions.len > 0 and regions.len <= capacity),
+            }
+            for (regions) |r| {
+                try std.testing.expect(r.x0 < r.x1 and r.x1 <= w and r.y0 < r.y1 and r.y1 <= h);
+                patch_bytes += @as(u64, r.x1 - r.x0) * (r.y1 - r.y0) * 4;
+                for (r.y0..r.y1) |y| {
+                    const start = (y * w + r.x0) * 4;
+                    const end = (y * w + r.x1) * 4;
+                    @memcpy(PatchOracle.patched[start..end], PatchOracle.reference[start..end]);
+                }
+            }
+            full_bytes += n;
+            try std.testing.expectEqualSlices(u8, PatchOracle.reference[0..n], PatchOracle.patched[0..n]);
+
+            // The retained renderer reports the same pixels from its own tracker
+            // once both have an atlas baseline; markFull alone does not set one.
+            if (scale == 1 and capacity == damage_mod.MAX_DAMAGE_RECTS) {
+                var fb = Framebuffer.init(w, h, &PatchOracle.patched);
+                const drawn = renderer.draw(&fb, list, theme.DARK.bg, null, images, null);
+                if (frame != 1) try std.testing.expectEqualSlices(PixelRect, regions, drawn);
+                try std.testing.expectEqualSlices(u8, PatchOracle.reference[0..n], PatchOracle.patched[0..n]);
+            }
+            prev = list;
+        }
+    }
+    try std.testing.expect(patch_bytes * 3 < full_bytes);
 }
