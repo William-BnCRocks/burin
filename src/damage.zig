@@ -115,11 +115,24 @@ pub const DamageTracker = struct {
         viewport_w: f32,
         viewport_h: f32,
     ) void {
+        const head = self.diffLists(prev, curr, viewport_w, viewport_h);
+        // The unchanged leading run has no earlier change to sample.
+        self.invalidateBackdrops(curr[head..], viewport_w, viewport_h);
+    }
+
+    /// Diffs the draw lists and returns the length of the unchanged leading run.
+    fn diffLists(
+        self: *DamageTracker,
+        prev: []const instance.Instance,
+        curr: []const instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) usize {
         self.reset();
         if (self.last_viewport) |vp| {
             if (vp[0] != viewport_w or vp[1] != viewport_h) {
                 self.markFull(viewport_w, viewport_h);
-                return;
+                return curr.len;
             }
         }
         self.last_viewport = .{ viewport_w, viewport_h };
@@ -142,6 +155,37 @@ pub const DamageTracker = struct {
         }
         for (old[pairs..]) |*a| self.addRect(instanceBounds(a), viewport_w, viewport_h);
         for (new[pairs..]) |*b| self.addRect(instanceBounds(b), viewport_w, viewport_h);
+        return head;
+    }
+
+    /// Real backdrop blur reads pixels around its body, so an unchanged
+    /// glass instance repaints when damage reaches its sampled area. Damage
+    /// only grows, so one pass in draw order also covers stacked glass.
+    /// Bounded by `list.len` times the rect count.
+    fn invalidateBackdrops(
+        self: *DamageTracker,
+        list: []const instance.Instance,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) void {
+        for (list) |*inst| {
+            if (self.full_damage or self.count == 0) return;
+            if (inst.kind != @backingInt(instance.Kind.backdrop_blur)) continue;
+            const body = instanceBounds(inst);
+            const reach = @max(1.0, inst.shadow_blur) + 1.0;
+            const sampled: RectF = .{
+                .x = body.x - reach,
+                .y = body.y - reach,
+                .w = body.w + reach * 2.0,
+                .h = body.h + reach * 2.0,
+            };
+            for (self.rects[0..self.count]) |d| {
+                if (d.intersects(sampled)) {
+                    self.addRect(body, viewport_w, viewport_h);
+                    break;
+                }
+            }
+        }
     }
 
     /// Computes damaged rects between previous and current draw lists, and also invalidates
@@ -155,7 +199,7 @@ pub const DamageTracker = struct {
         glyph_atlas_gen: u32,
         image_atlas_gen: u32,
     ) void {
-        self.diffInstances(prev, curr, viewport_w, viewport_h);
+        const head = self.diffLists(prev, curr, viewport_w, viewport_h);
         // Without a baseline (e.g. after markFull) atlas content is unknown.
         const glyph_changed = !self.has_atlas_baseline or self.last_glyph_atlas_gen != glyph_atlas_gen;
         const image_changed = !self.has_atlas_baseline or self.last_image_atlas_gen != image_atlas_gen;
@@ -170,6 +214,9 @@ pub const DamageTracker = struct {
                 }
             }
         }
+        // Atlas content may change under any glass, not only after `head`.
+        const first = if (glyph_changed or image_changed) 0 else head;
+        self.invalidateBackdrops(curr[first..], viewport_w, viewport_h);
     }
 
     pub fn damageRatio(self: *const DamageTracker, viewport_w: f32, viewport_h: f32) f32 {
@@ -443,4 +490,210 @@ test "prefix and suffix trimming still pairs every changed middle instance" {
             if (d.x <= x0 and d.y <= y0 and d.x + d.w >= r.x + r.w and d.y + d.h >= r.y + r.h) break;
         } else return error.DamageLost;
     }
+}
+
+const GlassOracle = struct {
+    const cpu_raster = @import("cpu_raster.zig");
+    const image_atlas = @import("image_atlas.zig");
+    const theme = @import("theme.zig");
+    const W: u32 = 64;
+    const H: u32 = 32;
+
+    var before: [W * H * 4]u8 = undefined;
+    var after: [W * H * 4]u8 = undefined;
+    var scratch: [W * H * 4]u8 = undefined;
+
+    const backdrop: instance.Instance = .{ .rect = .{ 0, 0, W, H }, .fill_rgba = .{ 0.1, 0.1, 0.1, 1 } };
+
+    fn glass(rect: [4]f32, blur: f32) instance.Instance {
+        return .{ .kind = @backingInt(instance.Kind.backdrop_blur), .rect = rect, .shadow_blur = blur, .fill_rgba = .{ 1, 1, 1, 0.1 } };
+    }
+
+    /// Full raster with real blur into `before` or `after`.
+    fn paint(into: *[W * H * 4]u8, list: []const instance.Instance, images: ?*const image_atlas.ImageAtlas) void {
+        var fb = cpu_raster.Framebuffer.init(W, H, into);
+        cpu_raster.rasterizeWithAtlases(&fb, list, theme.DARK.bg, null, images, &scratch);
+    }
+
+    /// Changed pixels between the two rasters that no exported damage rect covers.
+    fn missed(tracker: *const DamageTracker) !u32 {
+        var out: [MAX_DAMAGE_RECTS]cpu_raster.PixelRect = undefined;
+        const rects = try cpu_raster.damagePixelRects(tracker, W, H, 1, &out);
+        var n: u32 = 0;
+        for (0..H) |y| for (0..W) |x| {
+            const o = (y * W + x) * 4;
+            if (std.mem.eql(u8, before[o..][0..4], after[o..][0..4])) continue;
+            for (rects) |r| {
+                if (x >= r.x0 and x < r.x1 and y >= r.y0 and y < r.y1) break;
+            } else n += 1;
+        };
+        return n;
+    }
+
+    fn diff(tracker: *DamageTracker, prev: []const instance.Instance, curr: []const instance.Instance) !u32 {
+        tracker.diffInstances(prev, curr, W, H);
+        paint(&before, prev, null);
+        paint(&after, curr, null);
+        return missed(tracker);
+    }
+
+    fn covers(tracker: *const DamageTracker, inst: *const instance.Instance) bool {
+        const r = instanceBounds(inst);
+        const x0 = @max(0, r.x);
+        const y0 = @max(0, r.y);
+        const x1 = @min(@as(f32, W), r.x + r.w);
+        const y1 = @min(@as(f32, H), r.y + r.h);
+        for (tracker.rects[0..tracker.count]) |d| {
+            if (d.x <= x0 and d.y <= y0 and d.x + d.w >= x1 and d.y + d.h >= y1) return true;
+        }
+        return false;
+    }
+};
+
+test "unchanged trailing glass repaints when an earlier instance changes under its blur" {
+    const glass = GlassOracle.glass(.{ 20, 4, 30, 24 }, 6);
+    const toast: instance.Instance = .{ .rect = .{ 10, 8, 12, 6 }, .fill_rgba = .{ 1, 0, 0, 1 } };
+    var moved = toast;
+    moved.rect[0] = 14;
+    var tinted = toast;
+    tinted.fill_rgba = .{ 0, 1, 0, 1 };
+    const base = [_]instance.Instance{ GlassOracle.backdrop, glass };
+    const shown = [_]instance.Instance{ GlassOracle.backdrop, toast, glass };
+    const shifted = [_]instance.Instance{ GlassOracle.backdrop, moved, glass };
+    const recolored = [_]instance.Instance{ GlassOracle.backdrop, tinted, glass };
+    var tracker: DamageTracker = .{};
+    tracker.markFull(GlassOracle.W, GlassOracle.H);
+    const steps = [_][2][]const instance.Instance{
+        .{ &base, &shown }, .{ &shown, &shifted }, .{ &shifted, &recolored }, .{ &recolored, &base },
+    };
+    for (steps) |s| {
+        try std.testing.expectEqual(@as(u32, 0), try GlassOracle.diff(&tracker, s[0], s[1]));
+        try std.testing.expect(GlassOracle.covers(&tracker, &glass));
+    }
+    // A static frame with glass stays idle.
+    tracker.diffInstances(&shown, &shown, GlassOracle.W, GlassOracle.H);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+}
+
+test "glass damage stays local for later or distant changes and follows stacked glass" {
+    var tracker: DamageTracker = .{};
+    tracker.markFull(GlassOracle.W, GlassOracle.H);
+    const glass = GlassOracle.glass(.{ 40, 4, 20, 20 }, 2);
+    const far: instance.Instance = .{ .rect = .{ 2, 2, 8, 8 }, .fill_rgba = .{ 1, 0, 0, 1 } };
+    const top: instance.Instance = .{ .rect = .{ 44, 10, 6, 6 }, .fill_rgba = .{ 0, 0, 1, 1 } };
+    const base = [_]instance.Instance{ GlassOracle.backdrop, glass };
+    // A distant earlier change is outside the sampled area.
+    const distant = [_]instance.Instance{ GlassOracle.backdrop, far, glass };
+    try std.testing.expectEqual(@as(u32, 0), try GlassOracle.diff(&tracker, &base, &distant));
+    try std.testing.expect(!GlassOracle.covers(&tracker, &glass));
+    try std.testing.expectEqual(@as(u32, 1), tracker.count);
+    // A change drawn after the glass is not sampled by it.
+    const above = [_]instance.Instance{ GlassOracle.backdrop, glass, top };
+    try std.testing.expectEqual(@as(u32, 0), try GlassOracle.diff(&tracker, &base, &above));
+    try std.testing.expect(!GlassOracle.covers(&tracker, &glass));
+
+    // The first pane repaints, so the pane sampling it repaints too.
+    const left = GlassOracle.glass(.{ 4, 4, 34, 20 }, 4);
+    const right = GlassOracle.glass(.{ 36, 6, 24, 18 }, 4);
+    const edge: instance.Instance = .{ .rect = .{ 2, 12, 4, 4 }, .fill_rgba = .{ 1, 1, 0, 1 } };
+    const panes = [_]instance.Instance{ GlassOracle.backdrop, left, right };
+    const lit = [_]instance.Instance{ GlassOracle.backdrop, edge, left, right };
+    try std.testing.expect(!instanceBounds(&edge).intersects(instanceBounds(&right)));
+    try std.testing.expectEqual(@as(u32, 0), try GlassOracle.diff(&tracker, &panes, &lit));
+    try std.testing.expect(GlassOracle.covers(&tracker, &left) and GlassOracle.covers(&tracker, &right));
+    try std.testing.expectEqual(@as(u32, 0), try GlassOracle.diff(&tracker, &lit, &panes));
+    tracker.diffInstances(&lit, &lit, GlassOracle.W, GlassOracle.H);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+}
+
+test "atlas content under unchanged glass repaints the glass" {
+    const a = std.testing.allocator;
+    const images = try a.create(GlassOracle.image_atlas.ImageAtlas);
+    defer a.destroy(images);
+    images.reset();
+    const tex = try images.uploadRgba(1, 1, &.{ 255, 40, 40, 255 });
+    const quad: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.image),
+        .rect = .{ 26, 10, 10, 10 },
+        .radii = .{ @floatFromInt(tex.x), @floatFromInt(tex.y), @floatFromInt(tex.x + 1), @floatFromInt(tex.y + 1) },
+        .fill_rgba = @splat(1),
+    };
+    const glass = GlassOracle.glass(.{ 16, 4, 32, 24 }, 6);
+    const list = [_]instance.Instance{ GlassOracle.backdrop, quad, glass };
+    var tracker: DamageTracker = .{};
+    tracker.markFull(GlassOracle.W, GlassOracle.H);
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 1, images.generation);
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 1, images.generation);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+
+    GlassOracle.paint(&GlassOracle.before, &list, images);
+    images.reset();
+    const again = try images.uploadRgba(1, 1, &.{ 30, 200, 90, 255 });
+    try std.testing.expectEqual(tex.x, again.x);
+    GlassOracle.paint(&GlassOracle.after, &list, images);
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 1, images.generation);
+    try std.testing.expect(GlassOracle.covers(&tracker, &glass));
+    try std.testing.expectEqual(@as(u32, 0), try GlassOracle.missed(&tracker));
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 1, images.generation);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+}
+
+test "seeded glass edits, inserts and removals keep exported damage over every changed pixel" {
+    var lists: [2][12]instance.Instance = undefined;
+    var lens: [2]usize = undefined;
+    var tracker: DamageTracker = .{};
+    var prng = std.Random.DefaultPrng.init(0x6A55);
+    const random = prng.random();
+    const Gen = struct {
+        fn item(r: std.Random) instance.Instance {
+            const rect: [4]f32 = .{ r.float(f32) * 56 - 4, r.float(f32) * 26 - 4, 4 + r.float(f32) * 30, 4 + r.float(f32) * 20 };
+            if (r.uintLessThan(u8, 3) == 0) return GlassOracle.glass(rect, 1 + r.float(f32) * 9);
+            return .{ .rect = rect, .radii = @splat(r.float(f32) * 3), .fill_rgba = .{ r.float(f32), r.float(f32), r.float(f32), 0.4 + r.float(f32) * 0.6 } };
+        }
+    };
+    var checked_glass: u32 = 0;
+    for (0..64) |round| {
+        const cur = round % 2;
+        const nxt = 1 - cur;
+        if (round % 16 == 0) {
+            lists[cur][0] = GlassOracle.backdrop;
+            lens[cur] = 1 + random.uintLessThan(usize, 8);
+            for (lists[cur][1..lens[cur]]) |*inst| inst.* = Gen.item(random);
+            tracker.markFull(GlassOracle.W, GlassOracle.H);
+        }
+        const prev = lists[cur][0..lens[cur]];
+        var n = prev.len;
+        @memcpy(lists[nxt][0..n], prev);
+        const next = &lists[nxt];
+        const at = 1 + random.uintLessThan(usize, n);
+        switch (random.uintLessThan(u8, 5)) {
+            0 => if (n < next.len) {
+                std.mem.copyBackwards(instance.Instance, next[at + 1 .. n + 1], next[at..n]);
+                next[at] = Gen.item(random);
+                n += 1;
+            },
+            1 => if (at < n) {
+                std.mem.copyForwards(instance.Instance, next[at .. n - 1], next[at + 1 .. n]);
+                n -= 1;
+            },
+            2 => if (at < n) {
+                next[at].fill_rgba[0] = 1 - next[at].fill_rgba[0];
+            },
+            3 => if (at < n) {
+                next[at].rect[0] += random.float(f32) * 8 - 4;
+                next[at].rect[1] += random.float(f32) * 8 - 4;
+            },
+            else => {},
+        }
+        lens[nxt] = n;
+        const curr = next[0..n];
+        try std.testing.expectEqual(@as(u32, 0), try GlassOracle.diff(&tracker, prev, curr));
+        for (curr) |*inst| {
+            if (inst.kind == @backingInt(instance.Kind.backdrop_blur)) checked_glass += 1;
+        }
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(prev), std.mem.sliceAsBytes(curr))) {
+            try std.testing.expectEqual(@as(u32, 0), tracker.count);
+        }
+    }
+    try std.testing.expect(checked_glass > 0);
 }
