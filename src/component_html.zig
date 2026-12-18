@@ -553,6 +553,7 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
                     .row, .column => |items| items.len,
                     else => 0,
                 }, (app.tokens orelse ui.Tokens{}).accent);
+                try writeVisibility(out, key, layout);
             }
         }
         switch (item.node) {
@@ -713,7 +714,10 @@ fn writeLayout(out: *Writer, key: Cursor, role: ui.Role, layout: ui.Layout) !voi
         try out.writeAll("}");
     }
     if (layout.collapse_below > 0) try out.writeAll("}");
-    // Emit last so the visibility range also wins over collapse and tracks.
+}
+
+// Visibility must win over every display rule, including slide grids and dots.
+fn writeVisibility(out: *Writer, key: Cursor, layout: ui.Layout) !void {
     if (layout.visible_from) |min| {
         try out.print("@media not all and (min-width:{d}px){{.burin [", .{min});
         try keyAttribute(out, key);
@@ -1355,8 +1359,8 @@ test "script-free slideshow emits a shared clock and stable accessible controls"
     const labels = [_]ui.Node{ .{ .caption = "A & B" }, .{ .caption = "Other" } };
     const app: ui.App = .{ .name = "Slides", .pages = &.{.{ .title = "Slides", .path = "/", .children = &.{
         ui.arrange(.{ .slides = .{ .clock = .{ .count = 2 } } }, .{ .column = &.{
-            ui.arrange(.{ .slides = .captions }, .{ .column = &labels }),
-            ui.arrange(.{ .slides = .{ .dots = .{ .initial = 1 } } }, .{ .row = &labels }),
+            ui.arrange(.{ .slides = .captions, .visible_below = 860 }, .{ .column = &labels }),
+            ui.arrange(.{ .slides = .{ .dots = .{ .initial = 1 } }, .visible_from = 600 }, .{ .row = &labels }),
         } }),
     } }} };
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
@@ -1374,6 +1378,11 @@ test "script-free slideshow emits a shared clock and stable accessible controls"
     try stylesheet(app, &out.writer);
     try t.expect(std.mem.find(u8, out.written(), ":has(input[name=burin-slide][value=\"3\"]:checked){--burin-step:1;") != null);
     try t.expect(std.mem.find(u8, out.written(), "transition:opacity") != null);
+    const grid = std.mem.find(u8, out.written(), "{display:grid;grid-template-columns:minmax(0,1fr)") orelse return error.MissingGrid;
+    const dots = std.mem.find(u8, out.written(), "{display:flex;justify-content:center;gap:0}") orelse return error.MissingDots;
+    const below = std.mem.find(u8, out.written(), "@media (min-width:860px)") orelse return error.MissingUpperBound;
+    const from = std.mem.find(u8, out.written(), "@media not all and (min-width:600px)") orelse return error.MissingLowerBound;
+    try t.expect(grid < below and below < dots and dots < from);
 }
 
 test "slideshow controls are native radios only and preserve style ordinals" {
