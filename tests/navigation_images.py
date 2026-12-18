@@ -3,6 +3,7 @@
 Requires the same pip dependencies as tests/component_media.py. Build the site first:
     zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false
 """
+import json
 import os
 import struct
 import sys
@@ -995,7 +996,10 @@ def storage_failures(browser, origin):
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.route("**/assets/*.png", serve)
     key = "burin-history:" + origin + "/"
-    existing = [[f"e{i}", {"viewport": [0, i], "panes": []}] for i in range(2)]
+    existing = [
+        ["e0", {"viewport": [0, 120], "panes": [], "control": "1"}],
+        ["e1", {"viewport": [0, 340], "panes": [], "control": "2"}],
+    ]
 
     def transition(kind):
         page.evaluate(f"dispatchEvent(new PageTransitionEvent('{kind}', {{persisted: true}}))")
@@ -1029,22 +1033,34 @@ def storage_failures(browser, origin):
     page.evaluate("([key, records]) => sessionStorage.setItem(key, JSON.stringify(records))", [key, existing])
     revisit(900)
 
-    # A read blocked once, with writes still working, must not drop them.
-    page.evaluate("""() => {
-        const proto = Storage.prototype, get = proto.getItem;
-        window.blocked = 0;
-        proto.getItem = function () {
-            proto.getItem = get;
-            blocked++;
-            throw new DOMException("blocked", "SecurityError");
-        };
-    }""")
+    # A storage exception, even SyntaxError, says nothing about the stored JSON.
+    for name in ("SecurityError", "SyntaxError"):
+        page.evaluate("""([key, name]) => {
+            const proto = Storage.prototype;
+            const { getItem, setItem, removeItem } = proto;
+            window.calls = { reads: 0, writes: 0 };
+            proto.getItem = function (k) {
+                if (this !== sessionStorage || k !== key) return getItem.call(this, k);
+                calls.reads++;
+                if (name === "SyntaxError") throw new SyntaxError("blocked");
+                throw new DOMException("blocked", name);
+            };
+            for (const method of ["setItem", "removeItem"]) {
+                const original = proto[method];
+                proto[method] = function (k, ...args) {
+                    if (this === sessionStorage && k === key) calls.writes++;
+                    return original.call(this, k, ...args);
+                };
+            }
+            window.unpatch = () => Object.assign(proto, { getItem, setItem, removeItem });
+        }""", [key, name])
+        transition("pagehide")
+        calls = page.evaluate("unpatch(), calls")
+        assert calls == {"reads": 1, "writes": 0}, (name, calls)
+        assert json.loads(raw()) == existing
+        transition("pageshow")
     transition("pagehide")
-    assert page.evaluate("blocked") == 1
-    assert ids()[:2] == ["e0", "e1"], ids()
-    transition("pageshow")
-    transition("pagehide")
-    assert ids()[:2] == ["e0", "e1"], ids()
+    assert json.loads(raw())[:2] == existing
     assert overview in ids(), ids()
     transition("pageshow")
     print("blocked storage read passed")
