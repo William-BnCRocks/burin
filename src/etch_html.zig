@@ -57,6 +57,8 @@ pub const Session = struct {
     reduced: bool = false,
     loading: bool = false,
     going_back: bool = false,
+    /// Viewers, bit `id - 1`, whose last delivery failed in the host.
+    failed: u8 = 0,
 
     fn validRoute(path: Text) bool {
         return std.mem.startsWith(u8, path, "/") and @import("etch_dom_patch.zig").isSafeUrlWithMax(path, max_route);
@@ -70,6 +72,7 @@ pub const Session = struct {
         // Fresh fixed storage, an empty hub and one producer need no
         // allocations. Never expose old client IDs during initialization.
         self.viewers = @splat(.{});
+        self.failed = 0;
         self.focus_control = 0;
         self.focus_owner = 0;
         self.producer = 0;
@@ -148,6 +151,11 @@ pub const Session = struct {
         self.going_back = intent == .back;
         self.loading = true;
         return url;
+    }
+
+    /// Abandon a visit. The current page is unchanged.
+    pub fn cancel(self: *Session) void {
+        self.loading = false;
     }
 
     pub fn commit(self: *Session, path: Text, html: Text, count: u32, first: u32, interval: u32, now: f64) !void {
@@ -253,6 +261,12 @@ pub const Session = struct {
         self.due = due;
     }
 
+    /// Restart the slide interval from `now` with the given preference.
+    pub fn motion(self: *Session, reduced: bool, now: f64) !void {
+        self.due = try deadline(now, @floatFromInt(self.interval));
+        self.reduced = reduced;
+    }
+
     pub fn tick(self: *Session, now: f64) !bool {
         if (!std.math.isFinite(now) or !std.math.isFinite(self.due)) return error.InvalidTime;
         if (self.reduced or self.count < 2 or now < self.due) return false;
@@ -312,26 +326,48 @@ pub const Session = struct {
         for (&self.viewers, 1..) |*v, i| {
             if (v.client == 0 or (only != null and only.? != i)) continue;
             const id: u32 = @intCast(i);
-            if (v.document != rev) {
-                sink.mount(id, rev, self.html);
-                v.document = rev;
-                v.edits = 0;
-                v.slide = null;
-                v.highlight = 0;
-            }
-            if (v.edits != edits) {
-                for (self.fields.items) |field| if (field.version > v.edits) sink.field(id, field);
-                v.edits = edits;
-            }
-            if (@hasDecl(Sink, "highlight") and v.highlight != self.focus_control) {
-                sink.highlight(id, self.focus_control);
-                v.highlight = self.focus_control;
-            }
-            if (self.count > 0 and (v.slide == null or v.slide.? != slide)) {
-                sink.present(id, slide);
-                v.slide = slide;
+            const bit = @as(u8, 1) << @intCast(i - 1);
+            const delivered = project: {
+                if (v.document != rev) {
+                    if (!projected(sink.mount(id, rev, self.html))) break :project false;
+                    v.document = rev;
+                    v.edits = 0;
+                    v.slide = null;
+                    v.highlight = 0;
+                }
+                if (v.edits != edits) {
+                    for (self.fields.items) |field| if (field.version > v.edits and !projected(sink.field(id, field))) break :project false;
+                    v.edits = edits;
+                }
+                if (@hasDecl(Sink, "highlight") and v.highlight != self.focus_control) {
+                    if (!projected(sink.highlight(id, self.focus_control))) break :project false;
+                    v.highlight = self.focus_control;
+                }
+                if (self.count > 0 and (v.slide == null or v.slide.? != slide)) {
+                    if (!projected(sink.present(id, slide))) break :project false;
+                    v.slide = slide;
+                }
+                break :project true;
+            };
+            // A partial projection leaves the host document unknown. Its next
+            // delivery remounts and replays every retained edit; until then
+            // its input is stale and other peers continue.
+            if (delivered) {
+                self.failed &= ~bit;
+            } else {
+                v.* = .{ .client = v.client };
+                self.failed |= bit;
             }
         }
+    }
+
+    /// A sink method returns void, or false when the host could not project.
+    fn projected(result: anytype) bool {
+        return switch (@TypeOf(result)) {
+            void => true,
+            bool => result,
+            else => @compileError("an Etch sink returns void or bool"),
+        };
     }
 };
 
@@ -784,4 +820,75 @@ test "retained HTML: logical highlight follows its owner without moving edits or
     try t.expectEqual(0, trace.rings[0]);
     try t.expectEqual(5, trace.calls[0]);
     try t.expectError(error.StaleInput, app.focus(1, 1, 6, false));
+}
+
+test "retained HTML: a failed projection keeps its peer retryable without blocking later peers" {
+    const t = std.testing;
+    const Flaky = struct {
+        broken: u32 = 1,
+        mounts: [3]u32 = @splat(0),
+        writes: [3]u32 = @splat(0),
+        slides: [3]u32 = @splat(9),
+        fn mount(self: *@This(), id: u32, _: u64, _: Text) void {
+            self.mounts[id - 1] += 1;
+        }
+        // A host can lose a control target. Later peers must still receive it.
+        fn field(self: *@This(), id: u32, _: Field) bool {
+            if (id == self.broken) return false;
+            self.writes[id - 1] += 1;
+            return true;
+        }
+        fn present(self: *@This(), id: u32, index: u32) bool {
+            self.slides[id - 1] = index;
+            return true;
+        }
+    };
+    const app = try testSession();
+    defer std.testing.allocator.destroy(app);
+    defer app.deinit();
+    try app.connect();
+    for (1..4) |id| try app.attach(@intCast(id), 0, 100, 100);
+    _ = try app.begin(.visit, "/");
+    try app.commit("/", "doc", 2, 0, 1000, 0);
+    var sink: Flaky = .{};
+    try app.flush(&sink);
+    try t.expectEqual(0, app.failed);
+    try app.edit(2, 1, "k", "v", false);
+    try app.flush(&sink);
+    // Committed input reached the healthy peers; the failed one is visible.
+    try t.expectEqual(1, app.edits);
+    try t.expectEqual(0b001, app.failed);
+    try t.expectEqualSlices(u32, &.{ 0, 1, 1 }, &sink.writes);
+    try t.expectError(error.StaleInput, app.edit(1, 1, "k", "w", false));
+    // Without a new publication, a failing peer is not retried.
+    try t.expect(!try app.tick(500));
+    try t.expect(try app.tick(1000));
+    try app.flush(&sink);
+    try t.expectEqual(0b001, app.failed);
+    try t.expectEqualSlices(u32, &.{ 2, 1, 1 }, &sink.mounts);
+    try t.expectEqualSlices(u32, &.{ 0, 1, 1 }, &sink.slides);
+    // The next delivery remounts the recovered peer with every retained edit.
+    sink.broken = 0;
+    try app.select(3, 1, 0, 1500);
+    try app.flush(&sink);
+    try t.expectEqual(0, app.failed);
+    try t.expectEqualSlices(u32, &.{ 3, 1, 1 }, &sink.mounts);
+    try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, &sink.writes);
+    try t.expectEqualSlices(u32, &.{ 0, 0, 0 }, &sink.slides);
+    try app.edit(1, 1, "k", "w", false);
+}
+
+test "retained HTML: cancel and reduced motion stay in the session" {
+    const t = std.testing;
+    const app = try testSession();
+    defer std.testing.allocator.destroy(app);
+    defer app.deinit();
+    _ = try app.begin(.visit, "/");
+    app.cancel();
+    try t.expect(!app.loading);
+    try t.expectError(error.InvalidTime, app.motion(true, std.math.nan(f64)));
+    try t.expect(!app.reduced);
+    try app.motion(true, 10);
+    try t.expect(app.reduced);
+    try t.expectEqual(10, app.due);
 }

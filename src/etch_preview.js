@@ -8,7 +8,8 @@
     const patience = 5000;
     let views = [], verification = 0, pending = "";
     const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/tester.wasm"),
-        {host: {mount, field, highlight, present, summary, request}});
+        {host: {mount: project(mount), field: project(field), highlight: project(highlight),
+            present: project(present), summary, request}});
     const etch = instance.exports;
     const text = (ptr, len) => decoder.decode(new Uint8Array(etch.memory.buffer, ptr, len));
     function send(first, second = "") {
@@ -18,6 +19,12 @@
         dest.set(a);
         dest.set(b, a.length);
         return [a.length, b.length];
+    }
+    // Etch keeps a failed view's cursor and remounts it on a later delivery.
+    function project(write) {
+        return (...args) => {
+            try { write(...args); return true; } catch { return false; }
+        };
     }
     function requirePeer(ok) {
         if (!ok) throw Error("Etch rejected a viewport operation.");
@@ -76,12 +83,15 @@
         await Promise.allSettled(fades.map(fade => fade.finished));
         if (generation === verification) verify(index);
     }
-    function summary(revision, index, count, ptr, len) {
+    function summary(revision, index, count, ptr, len, failed) {
         verification++;
         if (document.activeElement !== path) path.value = text(ptr, len);
         status.textContent = "Etch  ·  " + views.length + " linked views  ·  Document " + revision +
             (count ? "  ·  Slide " + (index + 1) + " of " + count : "") + (pending ? "  ·  Loading " + pending + "…" : "");
-        if (count) verifyPaint(index, verification);
+        // The producer committed, but these views show an older state until a later delivery succeeds.
+        if (failed) status.textContent += "  ·  Projection failed at " + views.filter(v => failed >> (v.id - 1) & 1)
+            .map(v => v.width + "px").join(", ") + "; retrying on the next update";
+        else if (count) verifyPaint(index, verification);
     }
     function present(id, index) {
         const clock = views[id-1].frame.contentDocument.querySelector("[data-burin-clock]");
@@ -266,9 +276,10 @@
     configure();
     motion.onchange();
     visit("/");
+    // Report a rejected frame and keep the clock running.
     function tick(now) {
-        requirePeer(etch.tick(now));
         requestAnimationFrame(tick);
+        if (!etch.tick(now)) status.textContent = "Etch rejected an animation frame.";
     }
     requestAnimationFrame(tick);
 })().catch(error => { document.querySelector("footer").textContent = error.message; });
