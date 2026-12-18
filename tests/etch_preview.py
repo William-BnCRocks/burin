@@ -10,11 +10,22 @@ from playwright.sync_api import expect, sync_playwright
 
 
 class Preview(SimpleHTTPRequestHandler):
+    stalls = 1
+
     def do_GET(self):
         # A late stylesheet must not be reported as a permanent visual mismatch.
         if self.path == "/_burin/components.css":
             time.sleep(0.4)
+        # The first visit outlives the tester's bound and the retry succeeds.
+        if self.path == "/slow.html":
+            if Preview.stalls:
+                Preview.stalls -= 1
+                time.sleep(6.5)
+            self.path = "/saved.html"
         return super().do_GET()
+
+    def log_message(self, *args):
+        pass
 
     def guess_type(self, path):
         if path.endswith("/_burin/tester"):
@@ -33,6 +44,10 @@ def panes(page, widths):
         expect(captions).to_have_count(2)
         expect(captions.nth(int(width >= 860))).to_be_visible()
         expect(captions.nth(int(width < 860))).to_be_hidden()
+        # Exactly one caption layer paints its text on either side of the bound.
+        shown = view.locator('[data-burin-layer="captions"] > *').evaluate_all("""nodes => nodes.filter(n =>
+            n.checkVisibility({opacityProperty: true, visibilityProperty: true})).map(n => n.innerText)""")
+        assert len(shown) == 1 and shown[0] in ("Mint", "Rose", "Sky"), (width, shown)
         boundary = view.get_by_text("Boundary", exact=True)
         expect(boundary).to_have_count(1)
         expect(boundary).to_be_visible(visible=width == 860)
@@ -62,6 +77,26 @@ def edits(views):
         expect(view.get_by_label("Keep")).to_be_checked()
 
 
+def disclosures(views, details, credits):
+    for view in views:
+        expect(view.locator("details").nth(0)).to_have_js_property("open", details)
+        expect(view.locator("details").nth(1)).to_have_js_property("open", credits)
+        expect(view.get_by_text("Swatch notes")).to_be_visible(visible=details)
+        expect(view.get_by_text("Palette credits")).to_be_visible(visible=credits)
+
+
+def compose(view, text):
+    # The final edit arrives only through compositionend, then focus leaves.
+    view.get_by_label("Title").evaluate("""(node, text) => {
+        node.focus();
+        node.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true}));
+        node.value = text;
+        node.dispatchEvent(new InputEvent("input", {bubbles: true, isComposing: true, data: text}));
+        node.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true, data: text}));
+        node.blur();
+    }""", text)
+
+
 def check(browser, base):
     page = browser.new_page(reduced_motion="reduce")
     requests, errors = [], []
@@ -81,6 +116,17 @@ def check(browser, base):
     expect(page.locator("footer")).to_contain_text("Verified")
     views = panes(page, [1440, 768, 390])
     slide(page, views, 0)
+    disclosures(views, False, True)
+    views[0].get_by_text("Details", exact=True).click()
+    disclosures(views, True, True)
+    views[2].get_by_text("Credits", exact=True).click()
+    disclosures(views, True, False)
+    # Delivered states must not echo back into another round of toggles.
+    page.wait_for_timeout(300)
+    disclosures(views, True, False)
+    compose(views[1], "Sam")
+    for view in views:
+        expect(view.get_by_label("Title")).to_have_value("Sam")
     views[0].get_by_label("Title").fill("Sample")
     views[1].get_by_label("Note").fill("A & B")
     views[2].get_by_label("Keep").check()
@@ -91,11 +137,17 @@ def check(browser, base):
     page.locator("#sizes").select_option(label="859×900, 860×900, 861×900")
     views = panes(page, [859, 860, 861])
     edits(views)
+    disclosures(views, True, False)
     slide(page, views, 1)
+    # The clock verifies each pane as it advances. Inspect after it stops so a
+    # later step cannot race the per-pane checks.
+    footer = page.locator("footer")
     page.emulate_media(reduced_motion="no-preference")
-    slide(page, views, 2)
-    slide(page, views, 0)
+    expect(footer).to_have_text(re.compile(r"Slide 3 of 3.*Verified"))
+    expect(footer).to_have_text(re.compile(r"Slide 1 of 3.*Verified"))
     page.emulate_media(reduced_motion="reduce")
+    views[2].locator('[data-burin-layer="dots"]:visible > span').first.click()
+    slide(page, views, 0)
 
     # Re-select the current slide to run verification on a damaged projection.
     views[1].locator('[data-burin-layer="captions"]:visible').get_by_text("Mint").evaluate(
@@ -133,8 +185,27 @@ def check(browser, base):
     for view in views:
         expect(view.get_by_text("Rose", exact=True)).to_be_visible()
         expect(view.get_by_text("Mint", exact=True)).to_be_hidden()
-    assert requests == initial + [("GET", saved), ("GET", "/"), ("GET", "/missing.html"),
-                                  ("GET", "/automatic.html")], requests
+    history = initial + [("GET", saved), ("GET", "/"), ("GET", "/missing.html"), ("GET", "/automatic.html")]
+    assert requests == history, requests
+
+    # A stuck visit shows that it is busy, refuses overlapping visits, then
+    # gives up within its bound and leaves the current page for a retry.
+    path.fill("/slow.html")
+    path.press("Enter")
+    expect(footer).to_contain_text("Loading /slow.html")
+    expect(page.locator("main")).to_have_attribute("aria-busy", "true")
+    page.get_by_role("button", name="Home").click()
+    expect(footer).to_contain_text("Still loading /slow.html")
+    expect(footer).to_contain_text("Timed out loading /slow.html", timeout=8000)
+    expect(page.locator("main")).not_to_have_attribute("aria-busy", "true")
+    for view in views:
+        expect(view.get_by_text("Rose", exact=True)).to_be_visible()
+    assert requests == history + [("GET", "/slow.html")], requests
+    path.press("Enter")
+    for view in views:
+        expect(view.get_by_role("heading", name="Saved")).to_be_visible()
+    expect(footer).not_to_contain_text("Loading")
+    assert requests == history + [("GET", "/slow.html")] * 2, requests
     assert not errors, errors
     page.close()
 

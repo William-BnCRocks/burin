@@ -4,7 +4,9 @@
     const status = $("footer"), stage = $("main"), path = $("#path");
     const motion = matchMedia("(prefers-reduced-motion: reduce)");
     const encoder = new TextEncoder(), decoder = new TextDecoder();
-    let views = [], verification = 0;
+    // A visit that outlives this bound is abandoned and Etch keeps the current page.
+    const patience = 5000;
+    let views = [], verification = 0, pending = "";
     const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/tester.wasm"),
         {host: {mount, field, present, summary, request}});
     const etch = instance.exports;
@@ -78,7 +80,7 @@
         verification++;
         if (document.activeElement !== path) path.value = text(ptr, len);
         status.textContent = "Etch  ·  " + views.length + " linked views  ·  Document " + revision +
-            (count ? "  ·  Slide " + (index + 1) + " of " + count : "");
+            (count ? "  ·  Slide " + (index + 1) + " of " + count : "") + (pending ? "  ·  Loading " + pending + "…" : "");
         if (count) verifyPaint(index, verification);
     }
     function present(id, index) {
@@ -101,7 +103,9 @@
         const doc = views[id-1].frame.contentDocument;
         const control = doc.querySelector('[data-etch-key="' + CSS.escape(text(key,klen)) + '"]');
         if (!control) throw Error("Etch control is missing.");
-        if (control.type === "radio" || control.type === "checkbox") control.checked = !!checked;
+        // Toggle events from this write report the delivered state, which Etch ignores.
+        if (control.localName === "details") control.open = !!checked;
+        else if (control.type === "radio" || control.type === "checkbox") control.checked = !!checked;
         else {
             const value = text(ptr,len);
             if (control.value !== value) control.value = value;
@@ -121,11 +125,21 @@
         root.querySelectorAll("form input,form select,form textarea").forEach((node, i) => {
             node.dataset.etchKey = node.dataset.burinId || "slot-" + i;
         });
-        root.oninput = root.onchange = event => {
-            const node = event.target, key = node.dataset.etchKey;
-            if (!key || node.type === "file" || node.type === "hidden" || event.isComposing) return;
-            requirePeer(etch.input(id, revision, ...send(key, node.value), !!node.checked));
+        root.querySelectorAll("details").forEach((node, i) => { node.dataset.etchKey = "details-" + i; });
+        const edit = node => {
+            const key = node.dataset.etchKey;
+            // A queued event can outlive its document or its pane.
+            if (!key || views[id-1]?.frame.contentDocument?.documentElement !== root || !root.contains(node)) return;
+            const details = node.localName === "details";
+            requirePeer(etch.input(id, revision, ...send(key, details ? "" : node.value), details ? node.open : node.checked));
         };
+        root.oninput = root.onchange = event => {
+            if (event.target.type === "file" || event.target.type === "hidden" || event.isComposing) return;
+            edit(event.target);
+        };
+        // Some IMEs commit with compositionend and no later noncomposing input.
+        root.addEventListener("compositionend", event => edit(event.target));
+        root.addEventListener("toggle", event => edit(event.target), true);
         root.onclick = event => {
             const dot = event.target.closest("input[name=burin-slide]");
             if (dot) {
@@ -181,17 +195,23 @@
             url.pathname.startsWith("/_burin/")) throw Error("Choose a local app path.");
         return url;
     }
-    function visit(value, body) {
+    function visit(value, body, intent = 0) {
         try {
-            const url = local(value);
-            etch.visit(0, ...send(url.pathname + url.search, body), body !== undefined);
+            const url = intent ? null : local(value);
+            if (!etch.visit(intent, ...send(url ? url.pathname + url.search : "", body), body !== undefined))
+                throw Error(pending ? "Still loading " + pending + "…" : "Etch rejected this navigation.");
         } catch (err) { status.textContent = err.message; }
     }
     async function request(ptr, len, data, size, post) {
+        const target = text(ptr,len), abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), patience);
+        pending = target;
+        stage.setAttribute("aria-busy", "true");
+        status.textContent = "Loading " + target + "…";
         try {
-            const response = await fetch(local(text(ptr,len)), {
+            const response = await fetch(local(target), {
                 method: post ? "POST" : "GET", body: post ? new URLSearchParams(text(data,size)) : undefined,
-                mode:"same-origin", cache:"no-store", headers:{Accept:"text/html"}});
+                mode:"same-origin", cache:"no-store", headers:{Accept:"text/html"}, signal: abort.signal});
             if (!response.headers.get("Content-Type")?.includes("text/html"))
                 throw Error("The app returned HTTP " + response.status + " without an HTML view.");
             const raw = await response.text();
@@ -203,15 +223,21 @@
             const [count, interval] = clock ? clock.dataset.burinClock.split(",").map(Number) : [0,0];
             const initial = Number(doc.querySelector("input[name=burin-slide]:checked")?.value || 0) >> 1;
             path.blur();
+            pending = "";
             requirePeer(etch.commit(...send(url.pathname + url.search, raw), count, initial, interval, performance.now()));
         } catch (err) {
             etch.cancel();
-            status.textContent = err.message;
+            status.textContent = abort.signal.aborted ? "Timed out loading " + target + " after " +
+                patience / 1000 + " s. The current page is unchanged; try again." : err.message;
+        } finally {
+            clearTimeout(timer);
+            pending = "";
+            stage.removeAttribute("aria-busy");
         }
     }
     $("#home").onclick = () => visit("/");
-    $("#back").onclick = () => etch.visit(1,0,0,false);
-    $("#refresh").onclick = () => etch.visit(2,0,0,false);
+    $("#back").onclick = () => visit("", undefined, 1);
+    $("#refresh").onclick = () => visit("", undefined, 2);
     path.onkeydown = e => { if (e.key === "Enter") visit(path.value); };
     $("#fit").onchange = layout;
     $("#sizes").onchange = configure;

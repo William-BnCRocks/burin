@@ -2,6 +2,9 @@ const ui = @import("burin").ui;
 
 const labels = [_]ui.Node{ .{ .caption = "Mint" }, .{ .caption = "Rose" }, .{ .caption = "Sky" } };
 const captions = ui.arrange(.{ .slides = .captions }, .{ .column = &labels });
+// The breakpoint applies to the slide layer itself rather than to a wrapper.
+const narrow = ui.arrange(.{ .slides = .captions, .visible_below = 860 }, .{ .column = &labels });
+const wide = ui.arrange(.{ .slides = .captions, .visible_from = 860 }, .{ .column = &labels });
 
 fn swatch(color: u32) ui.Node {
     return ui.styled(.{ .background = color, .padding = 32 }, .{ .text = "" });
@@ -15,13 +18,13 @@ pub const app: ui.App = .{
                 ui.arrange(.{ .slides = .images }, .{ .column = &.{
                     swatch(0xbcead5ff), swatch(0xf8c8dcff), swatch(0x87ceebff),
                 } }),
-                ui.arrange(.{ .visible_below = 860 }, .{ .column = &.{captions} }),
-                ui.arrange(.{ .visible_from = 860 }, .{ .row = &.{
-                    captions,
-                    ui.arrange(.{ .visible_below = 861 }, .{ .column = &.{.{ .text = "Boundary" }} }),
-                } }),
+                narrow,
+                wide,
+                ui.arrange(.{ .visible_from = 860, .visible_below = 861 }, .{ .column = &.{.{ .text = "Boundary" }} }),
                 ui.arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &labels }),
             } }),
+            .{ .disclosure = .{ .summary = "Details", .children = &.{.{ .text = "Swatch notes" }} } },
+            .{ .disclosure = .{ .summary = "Credits", .open = true, .children = &.{.{ .text = "Palette credits" }} } },
             .{ .form = .{ .method = .get, .action = "/saved.html", .children = &.{
                 .{ .input = .{ .id = 1, .name = "title", .label = "Title" } },
                 .{ .textarea = .{ .id = 2, .name = "note", .label = "Note" } },
