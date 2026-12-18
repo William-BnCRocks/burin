@@ -343,7 +343,7 @@ const Frame = struct {
                     self.preferred(.{ .caption = node.figure.caption })
                 else
                     0;
-                return pad + @max(img_w, cap_w);
+                return @max(pad + img_w, cap_w);
             },
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled => unreachable,
@@ -530,10 +530,11 @@ const Frame = struct {
         } else {
             h = @max(dp(img.height orelse 0), try self.paragraph(img.alt, x + pad, y + pad, inner, s));
         }
-        // Share the ordinary caption's box, decoration and text path.
-        if (fig.caption.len != 0) h += try self.render(.{ .caption = fig.caption }, x + pad, y + pad + h, inner);
+        // Like <figcaption>, the caption follows the decorated media box and
+        // shares the ordinary caption's box, decoration and text path.
         bounds.height = @max(dp(s.min_height), 2 * pad + h);
-        return bounds.height;
+        const caption: f32 = if (fig.caption.len != 0) try self.render(.{ .caption = fig.caption }, x, y + bounds.height, w) else 0;
+        return bounds.height + caption;
     }
 
     fn render(self: *Frame, raw: ui.Node, x: f32, y: f32, w: f32) !f32 {
@@ -1333,6 +1334,59 @@ test "figure captions share ordinary caption decoration, padding, minimum height
     }
     try t.expectEqual(@as(f32, 16 + 60 + 10), link_rects[0][1]);
     try t.expectEqual(link_rects[0], link_rects[1]);
+}
+
+test "styled figure decorates and pads only its media, leaving the caption outside" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const px: [32 * 16 * 4]u8 = @splat(0xff);
+    const assets = [_]ImageAsset{.{ .src = "/assets/plain.png", .entry = (try img_atlas.uploadRgba(32, 16, &px)).* }};
+    const app: ui.App = .{
+        .name = "Figure",
+        .show_name = false,
+        .styles = &.{
+            .{ .role = .app, .style = .{ .padding = 0 } },
+            .{ .role = .caption, .style = .{ .padding = 0, .foreground = 0x224466ff } },
+        },
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .padding = 8, .background = 0x334455ff, .border_width = 2, .border = 0x998877ff }, .{ .figure = .{ .image = .{ .src = "/assets/plain.png", .alt = "", .width = 64 }, .caption = "Figure 1" } }),
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 300, 1);
+    var buf: [256]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    var decorations: usize = 0;
+    var quads: usize = 0;
+    var glyphs: usize = 0;
+    for (b.slice()) |inst| {
+        if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x334455ff))) {
+            // 64x32 media plus 8px padding on each side; caption excluded.
+            try t.expectEqual(@as(f32, 0), inst.rect[1]);
+            try t.expectEqual(@as(f32, 48), inst.rect[3]);
+            try t.expectEqual(@as(f32, 2), inst.border_width);
+            decorations += 1;
+        } else if (inst.kind == @backingInt(ins.Kind.image)) {
+            try t.expectEqual([4]f32{ 8, 8, 64, 32 }, inst.rect);
+            quads += 1;
+        } else if (inst.kind == @backingInt(ins.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &rgba(0x224466ff))) {
+            // The caption starts below the media box, unpadded by the figure.
+            try t.expectApproxEqAbs(@as(f32, 0), inst.clip_rect[0], 0.01);
+            try t.expectApproxEqAbs(@as(f32, 48), inst.clip_rect[1], 0.01);
+            glyphs += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 1), decorations);
+    try t.expectEqual(@as(usize, 1), quads);
+    try t.expectEqual(@as(usize, 7), glyphs);
 }
 
 test "sprites use declared cell aspect for contain, cover and auto-sizing without changing plain images" {

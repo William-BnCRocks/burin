@@ -126,6 +126,8 @@ jobs:
           zig build navigation verify-wasm -Dcomponent-app=examples/tracks.zig -Dout-dir=proofs -Dbase-path=./ -Dsluice=false -j2
           zig build navigation -Dcomponent-app=tests/scroll_regions.zig -Dout-dir=regions -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_layout.py
+          zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false -j2
+          CHROME="$(command -v google-chrome)" python tests/navigation_images.py
           zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=media -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_media.py zig-out/media
           zig build navigation -Dcomponent-app=examples/authoring/media.zig -Dout-dir=mounted -Dbase-path=./ -Dsluice=false -j2

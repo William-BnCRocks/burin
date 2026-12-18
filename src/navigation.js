@@ -71,24 +71,70 @@
     let entry = history.state?.burinEntry ?? 0;
     const recent = new Map();
     const panes = () => main.querySelectorAll("[data-burin-scroll]");
+    // Offsets still clamped by images without dimensions, and where each region
+    // was left. Until the reader moves one, leaving the view keeps its target.
+    let pending = new Map();
+    let unfollow = () => {};
+    const position = el => el === window ? [scrollX, scrollY] : [el.scrollLeft, el.scrollTop];
+    const near = (a, b) => Math.abs(a[0] - b[0]) < 1 && Math.abs(a[1] - b[1]) < 1;
     function snapshot() {
         const active = document.activeElement;
+        const offset = el => {
+            const at = position(el), clamped = pending.get(el);
+            return clamped && near(at, clamped.at) ? clamped.pos : at;
+        };
         return {
-            viewport: [scrollX, scrollY],
-            panes: Array.from(panes(), el => [el.dataset.burinScroll, [el.scrollLeft, el.scrollTop]]),
+            viewport: offset(window),
+            panes: Array.from(panes(), el => [el.dataset.burinScroll, offset(el)]),
             control: main.contains(active) ? active.dataset.burinId : undefined,
             pane: main.contains(active) ? active.dataset.burinScroll : undefined,
         };
     }
+    function settle() {
+        for (const [el, clamped] of pending) {
+            el.scrollTo(...clamped.pos);
+            clamped.at = position(el);
+            if (near(clamped.at, clamped.pos)) pending.delete(el);
+        }
+    }
+    // Retry as this view's images load or fail. Reader input, the last image
+    // or ten seconds stop it. Leaving the view or a fragment also forgets it.
+    function follow() {
+        const images = Array.from(main.querySelectorAll("img"));
+        if (!pending.size || images.every(img => img.complete)) return;
+        const done = new AbortController();
+        const options = { capture: true, passive: true, signal: done.signal };
+        const stop = () => {
+            clearTimeout(timer);
+            done.abort();
+        };
+        const timer = setTimeout(stop, 10000);
+        const loaded = event => {
+            if (!(event.target instanceof HTMLImageElement)) return;
+            settle();
+            if (!pending.size || images.every(img => img.complete)) stop();
+        };
+        for (const type of ["keydown", "pointerdown", "touchstart", "wheel"])
+            addEventListener(type, stop, options);
+        main.addEventListener("load", loaded, options);
+        main.addEventListener("error", loaded, options);
+        unfollow = stop;
+    }
+    function forget() {
+        unfollow();
+        pending = new Map();
+    }
+    addEventListener("pagehide", () => unfollow());
     function restore(saved) {
         // History entries from an older bundle only stored the page offset.
         if (Array.isArray(saved)) saved = { viewport: saved };
         let target = main;
+        pending = new Map();
         if (saved) {
             const offsets = new Map(saved.panes);
             for (const el of panes()) {
                 const pos = offsets.get(el.dataset.burinScroll);
-                if (pos) el.scrollTo(...pos);
+                if (pos) pending.set(el, { pos });
                 if (el.dataset.burinScroll === saved.pane) target = el;
             }
             if (saved.control) {
@@ -98,13 +144,16 @@
         }
         main.tabIndex = -1;
         target.focus({ preventScroll: true });
-        scrollTo(...(saved?.viewport || [0, 0]));
+        pending.set(window, { pos: saved?.viewport || [0, 0] });
+        settle();
+        if (saved) follow();
     }
 
     function visit(url, back = false) {
         try {
             if (!back && url.href === location.href) return true;
             const outgoing = snapshot();
+            forget();
             if (!back) history.replaceState({ ...history.state, burin: outgoing }, "");
             if (!render(url)) return false;
             if (back) {
@@ -134,6 +183,7 @@
     addEventListener("popstate", () => {
         const url = new URL(location.href);
         if (displayed.split("#")[0] === url.href.split("#")[0]) {
+            forget();
             generation++;
             displayed = url.href;
             return;
