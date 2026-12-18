@@ -171,6 +171,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
                 try emitStyled(.submit, @field(ui.Role, @tagName(tag)), f.id, &.{ f.label, ": ", choice }, "", style);
             },
             .submit => |b| try emit(.submit, b.id, b.label, b.value, style),
+            .palette_button => |b| try emit(.submit, b.id, b.label, "", style),
             .form => |f| {
                 try emit(.form, 0, "", f.action, style);
                 try walk(f.children);
@@ -198,26 +199,27 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
     }
 }
 fn build() !void {
-    try ui.validate(app);
+    try buildFor(app);
+}
+/// Styles still resolve against the mounted app.
+fn buildFor(root: ui.App) !void {
+    try ui.validate(root);
     used = 0;
     pos = 0;
-    try emit(.app, 0, app.name, "", .{});
-    if (app.show_name) {
-        const root = ui.resolve(app, .app, .{});
-        try emit(.text, 0, app.name, "", .{ .foreground = root.foreground, .weight = root.weight, .font_size = root.font_size, .font_family = ui.typography(app, .heading, .{}).family, .alignment = root.alignment });
-    }
-    if (app.navigation.len > 0) {
+    try emit(.app, 0, root.name, "", .{});
+    if (root.show_name) try emit(.text, 0, root.name, "", .{});
+    if (root.navigation.len > 0) {
         try emit(.nav, 0, "", "", .{});
-        for (app.navigation) |l| try link(l, .{});
+        for (root.navigation) |l| try link(l, .{});
         try end();
     }
-    const p = app.pages[state.page];
+    const p = root.pages[state.page];
     try emit(.page, 0, p.title, p.path, .{});
     try walk(p.children);
     try end();
-    if (app.panel.len > 0) {
+    if (root.panel.len > 0) {
         try emit(.panel, 0, "", "", .{});
-        try walk(app.panel);
+        try walk(root.panel);
         try end();
     }
     try end();
@@ -276,6 +278,11 @@ fn target(s: Text) !void {
     path[s.len] = 0;
 }
 fn activate(application: ui.App, id: u32) !c_int {
+    // Opening the palette is never a submit or navigation. The button is
+    // the opener, so dismissal returns focus to it.
+    if (state.isPaletteButton(application, id)) {
+        return if (command_host.current.event(application, &state, 1, id, "") == 0) 0 else 4;
+    }
     switch (try state.activate(application, id)) {
         .none => return @intFromBool(state.isChoice(application, id)),
         .navigate => return 1,
@@ -582,4 +589,61 @@ test "widget commands reach rendered disclosure children after host reset" {
     try std.testing.expectEqual(1, c.get(example, 4, 0));
     try std.testing.expectEqual(2, c.event(example, &state, 3, 0, ""));
     try std.testing.expectEqual(items[1].id, c.activation);
+}
+
+test "bare apps project only authored content and opt-in name text" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    var bare: ui.App = .{ .name = "Bare", .pages = &.{.{ .path = "/", .title = "One", .children = &.{.{ .text = "Hello" }} }} };
+    try buildFor(bare);
+    try t.expectEqual(5, used);
+    for ([_]ui.Role{ .app, .page, .text, .end, .end }, items[0..used]) |role, item| try t.expectEqual(role, item.role);
+    try t.expectEqualStrings("Bare", std.mem.span(items[0].text));
+    try t.expectEqualStrings("Hello", std.mem.span(items[2].text));
+    bare.show_name = true;
+    bare.navigation = &.{.{ .id = 1, .label = "One", .path = "/" }};
+    try buildFor(bare);
+    try t.expectEqual(ui.Role.text, items[1].role);
+    try t.expectEqualStrings("Bare", std.mem.span(items[1].text));
+    try t.expectEqual(ui.resolve(app, .text, .{}), items[1].style);
+    try t.expectEqual(ui.Role.nav, items[2].role);
+}
+
+test "palette buttons project as submits and open commands without submitting" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const cmds = [_]ui.Command{.{ .id = 1, .title = "Save", .action = .{ .activate = 3 } }};
+    const example: ui.App = .{ .name = "Cmd", .commands = &cmds, .pages = &.{.{ .path = "/", .title = "One", .children = &.{
+        ui.styled(.{ .radius = 3 }, .{ .palette_button = .{ .id = 4, .label = "Commands" } }),
+        .{ .form = .{ .action = "/save", .children = &.{
+            .{ .palette_button = .{ .id = 6, .label = "More" } },
+            .{ .submit = .{ .id = 3, .label = "Save", .name = "do", .value = "save" } },
+        } } },
+    } }} };
+    try buildFor(example);
+    try t.expectEqual(ui.Role.submit, items[2].role);
+    try t.expectEqual(4, items[2].id);
+    try t.expectEqualStrings("Commands", std.mem.span(items[2].text));
+    try t.expectEqualStrings("", std.mem.span(items[2].value));
+    try t.expectEqual(ui.resolve(app, .submit, .{ .radius = 3 }), items[2].style);
+    try t.expectEqual(ui.Role.submit, items[4].role);
+    try t.expectEqual(6, items[4].id);
+    const c = &command_host.current;
+    for ([_]u32{ 4, 6 }) |id| {
+        state.focus = 3;
+        try t.expectEqual(4, try activate(example, id));
+        try t.expectEqualStrings("", std.mem.span(burin_ui_body()));
+        try t.expectEqual(1, c.get(example, 1, 0));
+        try t.expectEqual(id, c.get(example, 9, 0));
+        try t.expectEqual(0, try activate(example, id));
+        try t.expectEqual(1, c.event(example, &state, 4, 0, ""));
+        try t.expectEqual(id, state.focus);
+    }
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(3, try activate(example, 3));
+    try t.expectEqualStrings("do=save", std.mem.span(burin_ui_body()));
+    try t.expectEqual(0, c.get(example, 1, 0));
+    try t.expectError(error.UnknownControl, activate(example, 5));
 }
