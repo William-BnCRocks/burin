@@ -69,7 +69,10 @@ printf '%s\n' '0A1B2C3D-0000-4000-8000-000000000001 burin-ios' \
 bin=$work/bin app=$work/app fixture=$work/fixture
 data="$work/container with spaces"
 mkdir -p "$data/Documents"
-printf 'burin-ios: %s\n' 'STAGE ready-background' 'STAGE background' 'RESULT PASS' >"$data/Documents/runtime.log"
+{
+    if [[ $fail_at != missing-pages ]]; then echo 'burin-ios: PASS component-pages ok'; fi
+    printf 'burin-ios: %s\n' 'STAGE ready-background' 'STAGE background' 'RESULT PASS'
+} >"$data/Documents/runtime.log"
 echo pixels >"$data/Documents/multiply.rgba"
 zig_build() {
     [[ $(cat "$readback") == pixels ]] || return 1
@@ -163,7 +166,11 @@ device_check() {
             grep -Fq 'PASS fixture' "$run/summary.txt"
             [[ $(cat "$run/calls") == $'list\ncreate\nbootstatus\nspawn\nspawn\nspawn\nspawn\ninstall\nget_app_container\ninitial\nsettings\nforeground\nreadback\nterminate\nshutdown\ndelete' ]]
         else
-            grep -Fq "exit $status" "$run/summary.txt"
+            if [[ $1 == missing-pages ]]; then
+                grep -Fq 'FAIL app - page checks failed or did not run' "$run/summary.txt"
+            else
+                grep -Fq "exit $status" "$run/summary.txt"
+            fi
             if grep -Fq 'ALL PASSED' "$run/summary.txt"; then exit 1; fi
         fi
         if [[ $3 != 0 ]]; then grep -Fq 'FAIL delete' "$run/summary.txt"; fi
@@ -171,6 +178,8 @@ device_check() {
     echo "PASS operation=$1 result=$2 delete=$3 exit=$status"
 }
 device_check none 0 0 0
+# A generic success line cannot cover a missing component-page fixture.
+device_check missing-pages 0 0 1
 for op in list create bootstatus install get_app_container initial foreground readback; do
     device_check "$op" 37 0 37
     device_check "$op" timeout 0 124

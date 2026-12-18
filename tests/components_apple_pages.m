@@ -198,9 +198,22 @@ static Scroll *Pane(View *label) {
     return nil;
 }
 
+#if TARGET_OS_IOS
+// The app mounts the fixture inside the window's safe area. A detached view
+// has no keyboard geometry and cannot dispatch button or search events.
+static __weak UIView *pageStage;
+#endif
+
 static void Resize(View *host, CGFloat width, CGFloat height) {
+#if TARGET_OS_IOS
+    if (host.superview != pageStage) {
+        for (UIView *old in pageStage.subviews) [old removeFromSuperview];
+        [pageStage addSubview:host];
+    }
+#endif
     host.frame = CGRectMake(0, 0, width, height);
 #if TARGET_OS_IOS
+    [pageStage.window layoutIfNeeded];
     [host layoutIfNeeded];
 #else
     [host.window setContentSize:CGSizeMake(width, height)];
@@ -584,7 +597,12 @@ static BOOL CheckRefusedDraft(void) {
     return YES;
 }
 
+#if TARGET_OS_IOS
+int BurinCheckComponentPages(UIView *stage) {
+    pageStage = stage;
+#else
 int main(void) {
+#endif
     @autoreleasepool {
 #if !TARGET_OS_IOS
         [NSApplication sharedApplication];

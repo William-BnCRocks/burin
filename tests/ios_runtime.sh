@@ -14,7 +14,8 @@
 #   visibility   tests/components_apple_visibility.m against examples/visibility.zig
 #   fonts        tests/components_fonts_apple.m against tests/components_fonts.zig
 #   font-render  tests/ios_runtime_fonts.m: registered face drawn, release, re-register
-#   app          tests/ios_runtime.m in a real app: host multiply pixel oracle,
+#   app          tests/components_apple_pages.m in a live UIKit window, then
+#                tests/ios_runtime.m for the host multiply pixel oracle,
 #                atlas mutation/unbind/release, real background/foreground
 #   fixture      Simulator readback vs `shader-parity --compare-multiply` oracle
 #
@@ -238,7 +239,8 @@ say "compiling simulator probes"
 
 app="$work/BurinRuntimeHarness.app"
 mkdir -p "$app"
-cc_sim -I"$root/hosts/ios" "$root/tests/ios_runtime.m" "$work/host/lib/libburin.a" \
+cc_sim -I"$root/hosts/ios" "$root/tests/ios_runtime.m" "$root/hosts/ios/BurinComponents.m" \
+    "$root/tests/components_apple_pages.m" "$work/host/lib/libburin.a" \
     -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework Metal -framework MetalKit -framework QuartzCore \
     -o "$app/BurinRuntimeHarness" >>"$out/compile.log" 2>&1 ||
     die "app compile failed, see $out/compile.log"
@@ -387,7 +389,9 @@ cp "$app_log" "$out/app.log" || die "missing runtime log"
 grep '^burin-ios: \(PASS\|FAIL\)' "$app_log" | while read -r _ verdict name detail; do
     echo "[burin-ios]   app $verdict $name${detail:+ - $detail}"
 done | tee -a "$summary"
-if grep -Fq "burin-ios: RESULT PASS" "$app_log"; then
+if ! grep -Fq "burin-ios: PASS component-pages " "$app_log"; then
+    record app FAIL "page checks failed or did not run, see $app_log"
+elif grep -Fq "burin-ios: RESULT PASS" "$app_log"; then
     record app PASS "$(grep -c '^burin-ios: PASS' "$app_log") checks"
 else
     record app FAIL "$(grep '^burin-ios: \(FAIL\|RESULT\)' "$app_log" | tr '\n' ';')"
