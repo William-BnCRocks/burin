@@ -133,7 +133,8 @@ history alive across frames. Its `draw` method returns the pixel rectangles to
 upload. Call `invalidate()` if another writer touches the surface.
 
 For a retained **tiled** surface, keep the grid, tracker and pixels across
-frames. The grid follows framebuffer resizes. Diff the draw lists using
+frames. Use a separate grid and history for each retained pixel buffer.
+The grid follows framebuffer resizes. Diff the draw lists using
 the logical dimensions of your scene. After diffing, call
 `tracker.markFull(width, height)` on the first frame, when replacing the pixel
 buffer or when changing the background. Use logical units for both dimensions.
@@ -156,6 +157,9 @@ last slot, so a smaller buffer can increase the area copied.
 
 If you already track every change in your own renderer, convert the tracker's
 logical damage to physical pixels directly. This only covers declared damage.
+The tracker compares atlas generations. When replacing an atlas with one
+that reuses the same generation, mark the frame dirty or use the tiled
+upload helper above, which also checks atlas identity.
 
 ```zig
 var slots: [16]burin.cpu_raster.PixelRect = undefined;

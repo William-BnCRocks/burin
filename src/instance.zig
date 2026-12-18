@@ -17,7 +17,8 @@ pub const Kind = enum(u32) {
 /// 128-byte fixed-layout draw record shared verbatim between the deterministic CPU
 /// reference rasterizer and GPU instanced uber-quad shaders.
 pub const Instance = extern struct {
-    /// Device-pixel bounding box: [x, y, width, height].
+    /// [x, y, width, height] in draw-list units. Scaled framebuffers take
+    /// logical coordinates and convert them to device pixels for rasterization.
     /// For `segment`: [x0, y0, x1, y1].
     /// For `arc`: [cx, cy, radius, thickness].
     /// For `shard`: [x0, y0, x1, y1] (first two 2D triangle vertices).
@@ -35,7 +36,7 @@ pub const Instance = extern struct {
     /// Shadow color for `rect`, or glow/secondary tint for `segment` / `arc` / `backdrop_blur`.
     /// For `image` with FLAG_IMAGE_TAPS: quad-space sampling span `[lo_x, lo_y, 1 - hi_x, 1 - hi_y]`.
     shadow_rgba: [4]f32 = .{ 0, 0, 0, 0 },
-    /// Clip rectangle in device pixels: [x, y, width, height].
+    /// Clip rectangle [x, y, width, height] in the same units as rect.
     clip_rect: [4]f32 = .{ 0, 0, 0, 0 },
     /// Stroke width (rect/backdrop/image) or segment thickness (segment).
     border_width: f32 = 0,
