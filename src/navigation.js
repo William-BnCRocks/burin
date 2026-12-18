@@ -53,7 +53,8 @@
         if (path.length > app.route_cap()) return false;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
-        if (!size) return false;
+        // Older modules use zero exclusively for native fallback.
+        if (!size && app.view_ok?.() !== 1) return false;
         // The Zig app owns this markup and must escape untrusted text.
         const html = decoder.decode(bytes(app.body_ptr(), size));
         const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));

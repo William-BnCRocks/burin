@@ -466,15 +466,13 @@ test "form opts into navigation" {
     , out.buffered());
 }
 
-/// Export a client-rendered view from a freestanding Zig application.
-/// The callback gets the local path + query and writes trusted main content.
-/// Return a title on success. Unknown routes or exhausted buffers stay native.
-pub fn exportViews(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, comptime capacity: usize) void {
-    const Client = struct {
+fn ViewClient(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, comptime capacity: usize) type {
+    return struct {
         var route: [2048]u8 = undefined;
         var content: [capacity]u8 = undefined;
         var title: [512]u8 = undefined;
         var title_len: usize = 0;
+        var rendered = false;
 
         fn routePtr() callconv(.c) usize {
             return @intFromPtr(&route);
@@ -491,22 +489,71 @@ pub fn exportViews(comptime render: fn ([]const u8, *Writer) anyerror![]const u8
         fn titleLen() callconv(.c) usize {
             return title_len;
         }
+        fn viewOk() callconv(.c) u32 {
+            return @intFromBool(rendered);
+        }
         fn view(len: usize) callconv(.c) usize {
+            rendered = false;
+            title_len = 0;
             if (len == 0 or len > route.len) return 0;
             var out = Writer.fixed(&content);
             const name = render(route[0..len], &out) catch return 0;
             if (name.len > title.len) return 0;
             @memcpy(title[0..name.len], name);
             title_len = name.len;
+            rendered = true;
             return out.buffered().len;
         }
     };
+}
+
+/// Export a client-rendered view from a freestanding Zig application.
+/// The callback gets the local path + query and writes trusted main content.
+/// Return a title on success. Unknown routes or exhausted buffers stay native.
+/// render_view returns a byte count. view_ok disambiguates a successful
+/// empty page from an error without adding a placeholder to the document.
+pub fn exportViews(comptime render: fn ([]const u8, *Writer) anyerror![]const u8, comptime capacity: usize) void {
+    const Client = ViewClient(render, capacity);
     @export(&Client.routePtr, .{ .name = "route_ptr" });
     @export(&Client.routeCap, .{ .name = "route_cap" });
     @export(&Client.bodyPtr, .{ .name = "body_ptr" });
     @export(&Client.titlePtr, .{ .name = "title_ptr" });
     @export(&Client.titleLen, .{ .name = "title_len" });
     @export(&Client.view, .{ .name = "render_view" });
+    @export(&Client.viewOk, .{ .name = "view_ok" });
+}
+
+test "an empty client view succeeds and a failed render never reuses its status" {
+    const Fixture = struct {
+        fn render(path: []const u8, out: *Writer) ![]const u8 {
+            switch (path[0]) {
+                'e' => return "Empty",
+                'b' => try out.writeAll("beyond capacity"),
+                't' => return "x" ** 513,
+                'v' => try out.writeAll("ok"),
+                else => return error.NativeRoute,
+            }
+            return "Page";
+        }
+    };
+    const Client = ViewClient(Fixture.render, 2);
+    const t = std.testing;
+    for ("bt?") |bad| {
+        Client.route[0] = 'e';
+        try t.expectEqual(0, Client.view(1));
+        try t.expectEqual(1, Client.viewOk());
+        try t.expectEqualStrings("Empty", Client.title[0..Client.titleLen()]);
+        Client.route[0] = bad;
+        try t.expectEqual(0, Client.view(1));
+        try t.expectEqual(0, Client.viewOk());
+        try t.expectEqual(0, Client.titleLen());
+    }
+    Client.route[0] = 'v';
+    try t.expectEqual(2, Client.view(1));
+    try t.expectEqual(1, Client.viewOk());
+    try t.expectEqualStrings("ok", &Client.content);
+    try t.expectEqual(0, Client.view(Client.routeCap() + 1));
+    try t.expectEqual(0, Client.viewOk());
 }
 
 test "response blocks escape app data and submit exactly one immediate choice" {
