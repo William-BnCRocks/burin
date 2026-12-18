@@ -85,6 +85,10 @@ static UILabel *Label(const BurinElement *element) {
     BOOL _showingEditError;
     BurinSnapshot *_snapshot;
     UIStackView *_page;
+    CGFloat _viewportWidth;
+    BOOL _viewportPending;
+    uint32_t _focusTarget;
+    NSRange _focusSelection;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -122,8 +126,70 @@ static UILabel *Label(const BurinElement *element) {
             [_commands.bottomAnchor constraintEqualToAnchor:layout.bottomAnchor],
         ]];
     }
+    [self adoptViewportWidth];
     [self render];
     return self;
+}
+
+// Visibility bounds use the logical usable width. Nonzero means a bound was
+// crossed and the projection is stale; other resizes keep mounted controls.
+- (BOOL)adoptViewportWidth {
+    UIEdgeInsets insets = self.safeAreaInsets;
+    CGFloat width = CGRectGetWidth(self.bounds) - insets.left - insets.right;
+    if (width <= 0 || width == _viewportWidth) return NO;
+    _viewportWidth = width;
+    return burin_ui_set_viewport_width((float)width) != 0;
+}
+
+- (void)layoutSubviews {
+    if ([self adoptViewportWidth]) _viewportPending = YES;
+    if (_viewportPending) [self reprojectViewport];
+    [super layoutSubviews];
+}
+
+- (void)safeAreaInsetsDidChange {
+    [super safeAreaInsetsDidChange];
+    [self setNeedsLayout];
+}
+
+- (void)reprojectViewport {
+    // Composition belongs to the mounted editor. Retry after it commits.
+    for (UITextView *field in _fields) if (field.markedTextRange) return;
+    _viewportPending = NO;
+    UIView *focused = CommandResponder(self);
+    if ([_fields containsObject:(UITextView *)focused]) {
+        _focusTarget = (uint32_t)focused.tag;
+        _focusSelection = ((UITextView *)focused).selectedRange;
+    } else if (focused && focused != self) {
+        _focusTarget = 0;
+    }
+    // Committed values stay in the model while their controls are hidden.
+    // Rejected drafts are carried to the replacement editor unchanged.
+    NSMutableDictionary<NSNumber *, NSString *> *drafts = [NSMutableDictionary dictionary];
+    for (UITextView *field in _fields)
+        if (![self save:field]) drafts[@(field.tag)] = [field.text copy];
+    CGPoint offset = _scroll.contentOffset;
+    [self render];
+    if (!CGPointEqualToPoint(offset, _scroll.contentOffset)) _scroll.contentOffset = offset;
+    UITextView *target = nil;
+    for (UITextView *field in _fields) {
+        NSString *draft = drafts[@(field.tag)];
+        if (draft) {
+            field.text = draft;
+            [_rejectedFields addObject:field];
+        }
+        if (_focusTarget && (uint32_t)field.tag == _focusTarget) target = field;
+    }
+    // A hidden target is remembered until another control takes focus.
+    if (!target) {
+        if (_commands && self.window && !CommandResponder(self)) [self becomeFirstResponder];
+        return;
+    }
+    if (![target becomeFirstResponder]) return;
+    NSUInteger length = target.text.length;
+    NSUInteger location = MIN(_focusSelection.location, length);
+    target.selectedRange = NSMakeRange(location, MIN(_focusSelection.length, length - location));
+    _focusTarget = 0;
 }
 
 - (BOOL)canBecomeFirstResponder { return _commands != nil; }
@@ -203,6 +269,7 @@ static UILabel *Label(const BurinElement *element) {
 
 - (void)textViewDidChange:(UITextView *)field {
     [self save:field];
+    if (_viewportPending) [self setNeedsLayout];
 }
 
 - (void)activate:(UIButton *)sender {
@@ -219,8 +286,10 @@ static UILabel *Label(const BurinElement *element) {
     }
     [self feedback:nil];
     int result = burin_ui_activate(identity);
-    if (result == 1) [self render];
-    else if ((result == 2 || result == 3) && self.effect)
+    if (result == 1) {
+        _focusTarget = 0;
+        [self render];
+    } else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
     else if (result < 0)
         [self feedback:result == -2 ? @"Complete all required fields." :

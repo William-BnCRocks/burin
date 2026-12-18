@@ -78,6 +78,7 @@ pub const State = struct {
     count: u32 = 0,
     // Canvas and native widgets always render disclosure children.
     native_projection: bool = false,
+    viewport_width: ?f32 = null,
     visibility: [fuzzy.MAX_COMMANDS]struct { target: u32, visible: bool } = undefined,
     visibility_count: usize = 0,
     announcement: ?overlays.Announcement = null,
@@ -131,9 +132,36 @@ pub const State = struct {
             else => "",
         };
     }
+    fn outsideViewport(self: *const State, app: ui.App, c: Command) bool {
+        if (self.viewport_width == null or c.action != .activate) return false;
+        const id = c.action.activate;
+        return ui.State.activationVisibility(app, self.page, id) != null and
+            ui.State.activationVisibilityAt(app, self.page, id, self.viewport_width) == null;
+    }
+
+    pub fn resize(self: *State, app: ui.App, state: *ui.State, width: ?f32) void {
+        if (width) |w| if (!std.math.isFinite(w) or w <= 0) return;
+        state.setViewportWidth(app, width);
+        if (self.viewport_width == width and self.page == state.page) return;
+        self.viewport_width = width;
+        self.page = state.page;
+        self.visibility_count = 0;
+        if (self.activation != 0 and !state.hasControl(app, self.activation)) self.activation = 0;
+        if (self.opener != 0 and !state.hasControl(app, self.opener)) self.opener = 0;
+        if (self.mode == 1) {
+            const selected = if (self.selected < self.count) self.ids[self.selected] else 0;
+            _ = self.filter(app, self.query[0..self.query_len]);
+            if (std.mem.findScalar(u32, self.ids[0..self.count], selected)) |i| {
+                if (self.get(app, 4, @intCast(i)) != 0) self.selected = @intCast(i);
+            }
+        } else if (self.mode == 2 and self.get(app, 4, self.selected) == 0) {
+            self.selectNext(app, 0, false);
+        }
+    }
+
     fn enabled(self: *const State, app: ui.App, c: Command) bool {
         if (!c.enabled or c.action != .activate) return c.enabled;
-        const visible = ui.State.activationVisibility(app, self.page, c.action.activate) orelse return false;
+        const visible = ui.State.activationVisibilityAt(app, self.page, c.action.activate, self.viewport_width) orelse return false;
         for (self.visibility[0..self.visibility_count]) |report| {
             if (report.target == c.action.activate) return report.visible;
         }
@@ -182,19 +210,32 @@ pub const State = struct {
         if (!valid(query, self.query.len) or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
         if (query.len == 0) {
             self.query_len = 0;
-            self.count = @intCast(app.commands.len);
-            for (app.commands, 0..) |c, i| self.ids[i] = c.id;
+            self.count = 0;
+            for (app.commands) |c| {
+                if (self.outsideViewport(app, c)) continue;
+                self.ids[self.count] = c.id;
+                self.count += 1;
+            }
             self.selectNext(app, 0, false);
             return 1;
         }
         var descriptors: [fuzzy.MAX_COMMANDS]commands.Command = undefined;
-        for (app.commands, 0..) |c, i| descriptors[i] = .{ .id = c.id, .title = c.title, .shortcut = c.shortcut, .enabled = c.enabled };
-        var palette = commands.Adapter.init(descriptors[0..app.commands.len]) catch return 0;
+        // Exclude dormant targets before the bounded fuzzy ranking.
+        var count: usize = 0;
+        for (app.commands) |c| {
+            if (self.outsideViewport(app, c)) continue;
+            descriptors[count] = .{ .id = c.id, .title = c.title, .shortcut = c.shortcut, .enabled = c.enabled };
+            count += 1;
+        }
+        var palette = commands.Adapter.init(descriptors[0..count]) catch return 0;
         const matches = palette.filter(query);
         @memmove(self.query[0..query.len], query);
         self.query_len = query.len;
-        self.count = @intCast(matches.len);
-        for (matches, 0..) |m, i| self.ids[i] = m.id;
+        self.count = 0;
+        for (matches) |m| {
+            self.ids[self.count] = m.id;
+            self.count += 1;
+        }
         self.selectNext(app, 0, false);
         return 1;
     }
@@ -239,13 +280,14 @@ pub const State = struct {
     }
     pub fn event(self: *State, app: ui.App, state: *ui.State, kind: u32, arg: u32, data: Text) u32 {
         if (app.commands.len == 0) return 0;
+        if (self.viewport_width != state.viewport_width) self.resize(app, state, state.viewport_width);
         if (self.page != state.page) self.visibility_count = 0;
         self.page = state.page;
         self.activation = 0;
         switch (kind) {
             1 => {
                 if (self.mode != 0 or app.commands.len > fuzzy.MAX_COMMANDS) return 0;
-                self.opener = arg;
+                self.opener = if (state.viewport_width == null or state.hasControl(app, arg)) arg else 0;
                 self.mode = 1;
                 _ = self.filter(app, "");
                 state.focus = 0;
@@ -297,6 +339,7 @@ pub const State = struct {
             // Hosts can report native focus before a shortcut, including no control.
             9 => {
                 if (self.mode != 0) return 0;
+                if (arg != 0 and state.viewport_width != null and !state.hasControl(app, arg)) return 0;
                 state.focus = arg;
             },
             // Runtime disclosure state belongs to the host. Never override page membership.
@@ -440,4 +483,58 @@ test "visibility follows the target across command reordering and expires on nav
     state.page = 0;
     _ = c.event(app, &state, 8, 1, "");
     try t.expectEqual(0, c.get(app, 4, 1));
+}
+
+test "resizing removes hidden targets from open search and shortcuts" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "More", .path = "/" } }} }),
+    } }}, .commands = &.{.{ .id = 1, .title = "More", .binding = .{ .key = 'j' }, .action = .{ .activate = 2 } }} };
+    var state: ui.State = .{ .focus = 2 };
+    var c: State = .{ .native_projection = true };
+    c.resize(app, &state, 600);
+    try t.expectEqual(1, c.event(app, &state, 1, 2, ""));
+    try t.expectEqual(1, c.event(app, &state, 2, 0, "mor"));
+    try t.expectEqual(1, c.count);
+    c.resize(app, &state, 599);
+    try t.expectEqual(0, c.count);
+    try t.expectEqual(1, c.event(app, &state, 4, 0, ""));
+    try t.expectEqual(0, state.focus);
+    try t.expectEqual(0, c.event(app, &state, 5, 512 | 'j', ""));
+    c.resize(app, &state, 601);
+    try t.expectEqual(2, c.event(app, &state, 5, 512 | 'j', ""));
+    c.resize(app, &state, std.math.nan(f32));
+    try t.expectEqual(601, state.viewport_width.?);
+    try t.expectEqual(601, c.viewport_width.?);
+    try t.expectEqual(2, c.activation);
+    c.resize(app, &state, 599);
+    try t.expectEqual(0, c.activation);
+}
+
+test "hidden matches cannot crowd out visible commands or restore stale focus" {
+    const t = std.testing;
+    var list: [fuzzy.MAX_MATCHES + 1]Command = undefined;
+    for (&list, 0..) |*cmd, i| cmd.* = .{ .id = @intCast(i + 1), .title = "Find", .action = .{ .activate = 7 } };
+    list[fuzzy.MAX_MATCHES] = .{ .id = 100, .title = "Find more", .action = .{ .activate = 8 } };
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .link = .{ .id = 7, .label = "More", .path = "/" } }} }),
+        .{ .link = .{ .id = 8, .label = "Home", .path = "/" } },
+    } }}, .commands = &list };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var c: State = .{};
+    c.resize(app, &state, 599);
+    try t.expectEqual(0, c.event(app, &state, 9, 7, ""));
+    try t.expectEqual(1, c.event(app, &state, 1, 7, ""));
+    try t.expectEqual(1, c.event(app, &state, 2, 0, "Find"));
+    for (0..3) |_| {
+        c.resize(app, &state, 600);
+        try t.expectEqual(fuzzy.MAX_MATCHES, c.count);
+        c.resize(app, &state, 599);
+        try t.expectEqual(1, c.count);
+        try t.expectEqualStrings("Find more", c.text(app, 2, 0));
+    }
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(8, c.activation);
+    try t.expectEqual(0, state.focus);
 }

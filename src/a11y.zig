@@ -723,6 +723,7 @@ pub const ActionSurface = struct {
     pub const MAX_RETIRED_INCARNATIONS: usize = 64;
     pub const MAX_PENDING_RESERVATIONS: usize = 64;
 
+    component_width: ?f32 = null,
     surface_id: u32 = 1,
     generation: u64 = 0,
     focused_action_id: u32 = 0,
@@ -751,6 +752,7 @@ pub const ActionSurface = struct {
     /// Initializes a caller-allocated (possibly undefined) `ActionSurface` in place
     /// without materializing the full action array on the stack.
     pub fn initInPlace(self: *ActionSurface, surface_id: u32) void {
+        self.component_width = null;
         self.surface_id = if (surface_id != 0) surface_id else 1;
         self.generation = 0;
         self.focused_action_id = 0;
@@ -1934,4 +1936,12 @@ test "ActionSurface supports >32 actions up to 128, tracks overflow truncation, 
     surf.publish(&dup_over);
     try std.testing.expect(surf.truncated);
     try std.testing.expectEqual(@as(u32, 1), surf.dropped_count);
+}
+
+test "reinitializing a component action surface unsets the previous viewport" {
+    var surface = ActionSurface.init(1);
+    try std.testing.expect(surface.component_width == null);
+    surface.component_width = 480;
+    surface.initInPlace(2);
+    try std.testing.expect(surface.component_width == null);
 }

@@ -589,6 +589,17 @@ fn writeLayout(out: *Writer, key: Cursor, role: ui.Role, layout: ui.Layout) !voi
         try out.writeAll("}");
     }
     if (layout.collapse_below > 0) try out.writeAll("}");
+    // Emit last so the visibility range also wins over collapse and tracks.
+    if (layout.visible_from) |min| {
+        try out.print("@media not all and (min-width:{d}px){{.burin [", .{min});
+        try keyAttribute(out, key);
+        try out.writeAll("]{display:none}}");
+    }
+    if (layout.visible_below) |max| {
+        try out.print("@media (min-width:{d}px){{.burin [", .{max});
+        try keyAttribute(out, key);
+        try out.writeAll("]{display:none}}");
+    }
     try out.writeAll("\n");
 }
 

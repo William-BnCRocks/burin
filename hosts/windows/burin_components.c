@@ -62,7 +62,7 @@ typedef struct {
     WCHAR *page;
     unsigned active;
     int dpi, offset, wheel, width, height;
-    BOOL building, restoring;
+    BOOL building, restoring, updating;
     HWND editor, next_focus;
 } View;
 
@@ -238,7 +238,11 @@ static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value)
         if (old->s.role != it->s.role || old->s.id != it->s.id ||
             old->s.align != it->s.align || !old->control) continue;
         HWND h = old->control;
-        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old || (value && !matches_value(h, value))) return FALSE;
+        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return FALSE;
+        // A resize can arrive while the editor still owns a rejected or composing draft.
+        if (value && !old->dirty && !old->composing && !matches_value(h, value)) return FALSE;
+        it->dirty = old->dirty;
+        it->composing = old->composing;
         // The new page may have a different number of preceding siblings.
         if (!SetWindowLongPtrW(h, GWLP_ID, 100 + !!it->label + 2*(it-v->items))) return FALSE;
         if (!SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
@@ -708,10 +712,10 @@ static void error(View *v, LPCWSTR message) {
     MessageBoxW(v->window, message, L"Burin", MB_OK | MB_ICONWARNING);
 }
 
-static BOOL rebuild(View *v) {
+static BOOL project(View *v, BOOL activation) {
     v->building = TRUE;
     View previous = *v;
-    HWND restore = v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
+    HWND restore = activation && v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
     v->editor = v->next_focus = NULL;
     v->items = NULL;
     v->tracks = NULL;
@@ -755,6 +759,36 @@ static BOOL rebuild(View *v) {
     return TRUE;
 }
 
+#if defined(__GNUC__)
+// Older unbounded ABI providers have no viewport setter.
+extern int burin_ui_set_viewport_width(float) __attribute__((weak));
+#endif
+
+static BOOL update_view(View *v, BOOL force) {
+    if (v->building || v->updating) return TRUE;
+    v->updating = TRUE;
+    RECT client;
+    UINT dpi = GetDpiForWindow(v->window);
+    BOOL changed = FALSE;
+    // The child client excludes the native scrollbar. WM_SIZE's packed
+    // dimensions are truncated and unavailable during creation or DPI changes.
+    if (dpi && GetClientRect(v->window, &client) && client.right > 0) {
+#if defined(__GNUC__)
+        if (burin_ui_set_viewport_width)
+#endif
+            changed = burin_ui_set_viewport_width(client.right * 96.0f / dpi);
+    }
+    BOOL ok = TRUE;
+    if (force || changed) {
+        ok = project(v, force);
+    } else {
+        if (dpi && dpi != (UINT)v->dpi) fonts(v);
+        arrange(v, v->offset);
+    }
+    v->updating = FALSE;
+    return ok;
+}
+
 static void activate(View *v, uint32_t id) {
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
@@ -771,7 +805,7 @@ static void activate(View *v, uint32_t id) {
     int action = burin_ui_activate(id);
     switch (action) {
     case 0: break;
-    case 1: rebuild(v); break;
+    case 1: update_view(v, TRUE); break;
     case 2: case 3:
         v->effect(v->context, action, burin_ui_path(), action == 3 ? burin_ui_body() : NULL);
         break;
@@ -1007,7 +1041,11 @@ static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text
     if (kind == 7) command_notice(v);
     else command_refresh(v);
     // Effects may destroy the entire view synchronously.
-    if (action) activate(v, action);
+    if (action) {
+        Item *target = current_item(v, command_target(v, action));
+        if (target && (target->s.role == BURIN_LINK || target->s.role == BURIN_SUBMIT))
+            activate(v, action);
+    }
     return TRUE;
 }
 
@@ -1234,7 +1272,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (command_key(v, msg, wp, lp, FALSE)) return 0;
     }
     switch (msg) {
-    case WM_CREATE: return command_create(v) && rebuild(v) ? 0 : -1;
+    case WM_CREATE: return command_create(v) && update_view(v, TRUE) ? 0 : -1;
     case WM_TIMER:
         if (wp == COMMAND_TIMER && v->commands.toast) {
             command_advance(&v->commands);
@@ -1252,11 +1290,8 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         free(v);
         break;
     case WM_DPICHANGED_AFTERPARENT:
-        fonts(v);
-        arrange(v, v->offset);
-        return 0;
     case WM_SIZE:
-        arrange(v, v->offset);
+        update_view(v, FALSE);
         return 0;
     case WM_GETDLGCODE: return DLGC_WANTARROWS;
     case WM_LBUTTONDOWN:

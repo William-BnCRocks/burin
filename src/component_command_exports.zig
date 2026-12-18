@@ -37,6 +37,9 @@ pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
             state.focus = 0;
             reset();
         }
+        fn width(value: f32) callconv(.c) void {
+            if (std.math.isFinite(value) and value > 0) current.resize(app, state, value);
+        }
         pub fn expose(comptime web: bool) void {
             if (web and app.commands.len == 0) return;
             @export(&event, .{ .name = "burin_ui_command_event" });
@@ -44,6 +47,7 @@ pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
             @export(&text, .{ .name = "burin_ui_command_text" });
             if (web) {
                 @export(&lenText, .{ .name = "burin_ui_command_len" });
+                @export(&width, .{ .name = "burin_ui_command_width" });
                 @export(&page, .{ .name = "burin_ui_command_page" });
             }
         }

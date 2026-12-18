@@ -66,11 +66,22 @@ pub const Controller = struct {
         return self.event(in, 6, delta_ms, "");
     }
 
+    fn resize(self: *Controller, in: *Input, width: f32) void {
+        // Result action IDs are indices. A resize can rebind an index even
+        // when the new list has the same length and enabled flags.
+        if (self.commands.viewport_width != width) {
+            self.pressed = null;
+            self.actions.publish(&.{});
+        }
+        self.commands.resize(in.app, in.state, width);
+    }
+
     /// Raw command protocol. Send event 2 for a complete query replacement.
     pub fn event(self: *Controller, in: *Input, kind: u32, arg: u32, bytes: Text) !?ui.Effect {
         const app = in.app;
         if (self.commands.get(app, 0, 0) == 0) return null;
         const old = self.mode(app);
+        if (in.surface.component_width) |width| self.resize(in, width);
         const result = self.commands.event(app, in.state, kind, arg, bytes);
         if (result == 0) return null;
         const current = self.mode(app);
@@ -157,6 +168,12 @@ pub const Controller = struct {
 
     /// Invoke a current action after the host validates its generation.
     pub fn invoke(self: *Controller, in: *Input, id: u32) !?ui.Effect {
+        if (in.surface.component_width) |width| {
+            if (self.commands.viewport_width != width) {
+                self.resize(in, width);
+                return .none;
+            }
+        }
         const item = self.actions.findById(id) orelse return null;
         if (!item.enabled) return .none;
         // Notice actions follow the fixed IDs. Event 7 always removes the
@@ -298,6 +315,7 @@ pub const Controller = struct {
         if (area[2] <= 0 or area[3] <= 0) return self.actions.publish(&.{});
         var f: Frame = .{ .app = app, .b = b, .scale = vp.font_scale };
         const c = &self.commands;
+        self.resize(in, area[2]);
         const m = self.mode(app);
 
         const button = ui.resolve(app, .submit, .{});
@@ -1003,4 +1021,29 @@ test "Tab retains the only launcher or moves once to the nearest canvas control"
             try t.expectEqual(id == 0, c.launcher_focused);
         }
     }
+}
+
+test "a pressed result cannot activate the replacement at its index after resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 500 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Wide", .path = "/" } }} }),
+        ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Narrow", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Wide", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Narrow", .action = .{ .activate = 2 } },
+    } };
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = app, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    surface.component_width = 500;
+    _ = try c.event(&in, 1, 0, "");
+    c.actions.publish(&.{Item.init(first_result, "Wide", true, .{ 0, 0, 20, 20 })});
+    _ = try c.desktop(&in, .{ .pointer_down = .{ .x = 5, .y = 5, .button = 0 } }, false);
+    try t.expectEqual(first_result, c.pressed.?);
+    surface.component_width = 499;
+    _ = try c.desktop(&in, .{ .pointer_up = .{ .x = 5, .y = 5, .button = 0 } }, false);
+    try t.expectEqual(1, c.mode(app));
+    try t.expectEqualStrings("Narrow", c.commands.text(app, 2, 0));
+    try t.expectEqual(0, c.actions.count);
 }

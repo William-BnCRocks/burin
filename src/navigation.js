@@ -213,7 +213,7 @@
                     composing = false;
                     dialog.close();
                     const target = opener?.isConnected ? opener : control(get(9, 0));
-                    (target?.isConnected && target !== document.body ? target : launcher).focus();
+                    (target && target !== document.body && target.getClientRects().length ? target : launcher).focus();
                 }
                 // Live regions outside the modal are available again after close.
                 refreshToast();
@@ -331,7 +331,13 @@
                 dispatch(4);
             }
         };
-        addEventListener("resize", position);
+        addEventListener("resize", () => {
+            app.burin_ui_command_width?.(innerWidth);
+            if (mode) {
+                syncTargets();
+                refresh();
+            }
+        });
         document.addEventListener("scroll", position, true);
         function query() {
             const value = encoder.encode(input.value);
@@ -374,6 +380,7 @@
             const ptr = app.route_ptr();
             bytes(ptr, path.length).set(path);
             page(ptr, path.length);
+            app.burin_ui_command_width?.(innerWidth);
             refresh();
         };
     }
@@ -640,6 +647,8 @@
         }
         if (!skip.size) {
             main.tabIndex = -1;
+            // A saved control or pane may now be outside its viewport range.
+            if (target !== main && !target.getClientRects().length) target = main;
             target.focus({ preventScroll: true });
         }
         if (!skip.has(window)) pending.set(window, { pos: saved?.viewport || [0, 0] });

@@ -18,6 +18,9 @@ typedef struct BurinElement {
 // APP text=name, value is empty. Colors are resolved by Zig. PAGE text=title value=path. LINK text=label value=path.
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
 // Count includes all END records. NULL indicates invalid or oversized tree.
+// Before mounting or resizing, pass the usable width in logical units.
+// Nonzero means the visible tree changed and needs a fresh projection.
+int burin_ui_set_viewport_width(float width);
 const BurinElement *burin_ui_elements(uint32_t *count);
 // Parallel to the most recent successful element projection. Copy layout
 // records together with the elements before the next call to burin_ui_elements.

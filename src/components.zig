@@ -92,6 +92,24 @@ pub const Node = union(enum) {
     hidden: Hidden,
     image: Image,
     figure: Figure,
+
+    /// Resolve a validated wrapper chain using the outermost layout.
+    pub fn viewportContent(self: Node, width: ?f32) ?Node {
+        var current = self;
+        var arranged = false;
+        while (current == .styled) {
+            if (!arranged) if (current.styled.layout) |layout| {
+                if (!layout.includes(width)) return null;
+                arranged = true;
+            };
+            current = current.styled.child.*;
+        }
+        return current;
+    }
+
+    pub fn inViewport(self: Node, width: ?f32) bool {
+        return self.viewportContent(width) != null;
+    }
 };
 pub const Page = struct { path: Text, title: Text, children: []const Node };
 /// Host-served asset. Use a root-relative path so every route loads the same face.
@@ -186,12 +204,17 @@ pub const Track = struct {
     /// Split the space left after fixed and content tracks. Saturated
     /// tracks stop growing so other siblings receive the remainder.
     pub fn unit(tracks: []const Track, available: f32, measured: ?[]const f32) f32 {
+        return unitVisible(tracks, available, measured, null);
+    }
+
+    pub fn unitVisible(tracks: []const Track, available: f32, measured: ?[]const f32, visible: ?[]const bool) f32 {
         var low: f32 = 0;
         var high = available;
         for (0..32) |_| {
             const share = low + (high - low) * 0.5;
             var used: f32 = 0;
             for (tracks, 0..) |track, i| {
+                if (visible) |mask| if (!mask[i]) continue;
                 if (track.weight) |weight| used += @max(if (measured) |sizes| sizes[i] else 0, track.clamp(share * @as(f32, @floatFromInt(weight))));
             }
             if (used > available) high = share else low = share;
@@ -206,12 +229,25 @@ pub const Track = struct {
 pub const Layout = struct {
     tracks: []const Track = &.{},
     collapse_below: u16 = 0,
+    /// Logical viewport width, inclusive lower bound and exclusive upper bound.
+    /// Neither bound is required. Content stays mounted outside this range.
+    visible_from: ?u16 = null,
+    visible_below: ?u16 = null,
+
     height: union(enum) { natural, viewport, fixed: u16 } = .natural,
     scroll: bool = false,
     /// Optional stable key for independent scrolling across sibling reorders.
     scroll_id: ?u32 = null,
 
+    pub fn includes(self: Layout, width: ?f32) bool {
+        const w = width orelse return true;
+        if (self.visible_from) |min| if (w < @as(f32, @floatFromInt(min))) return false;
+        if (self.visible_below) |max| if (w >= @as(f32, @floatFromInt(max))) return false;
+        return true;
+    }
+
     fn check(self: Layout, node: Node) !void {
+        if (self.visible_below) |max| if (max <= (self.visible_from orelse 0)) return error.InvalidVisibility;
         if (self.scroll_id) |id| {
             if (!self.scroll or id == 0) return error.InvalidScrollId;
         }
@@ -619,25 +655,28 @@ pub fn validate(app: App) !void {
 }
 
 const Control = struct { node: Node, form: ?Form = null, hidden: bool = false };
-fn find(nodes: []const Node, id: u32, form: ?Form) ?Control {
-    for (nodes) |n| switch (n) {
-        .styled => |s| if (find(s.child[0..1], id, form)) |hit| return hit,
-        .card, .column, .row, .list, .list_row => |children| if (find(children, id, form)) |hit| return hit,
-        .fragment => |f| if (find(f.children, id, form)) |hit| return hit,
-        .disclosure => |d| if (find(d.children, id, form)) |hit| {
-            var child = hit;
-            child.hidden = child.hidden or !d.open;
-            return child;
-        },
-        .form => |f| if (find(f.children, id, f)) |hit| return hit,
-        .link => |l| if (l.id == id) return .{ .node = n },
-        .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .input => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .select => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
-        .submit => |b| if (b.id == id) return .{ .node = n, .form = form },
-        else => {},
-    };
+fn find(nodes: []const Node, id: u32, form: ?Form, width: ?f32) ?Control {
+    for (nodes) |raw| {
+        const n = raw.viewportContent(width) orelse continue;
+        switch (n) {
+            .styled => unreachable,
+            .card, .column, .row, .list, .list_row => |children| if (find(children, id, form, width)) |hit| return hit,
+            .fragment => |f| if (find(f.children, id, form, width)) |hit| return hit,
+            .disclosure => |d| if (find(d.children, id, form, width)) |hit| {
+                var child = hit;
+                child.hidden = child.hidden or !d.open;
+                return child;
+            },
+            .form => |f| if (find(f.children, id, f, width)) |hit| return hit,
+            .link => |l| if (l.id == id) return .{ .node = n },
+            .textarea => |f| if (f.id == id) return .{ .node = n, .form = form },
+            .input => |f| if (f.id == id) return .{ .node = n, .form = form },
+            .select => |f| if (f.id == id) return .{ .node = n, .form = form },
+            .checkbox => |f| if (f.id == id) return .{ .node = n, .form = form },
+            .submit => |b| if (b.id == id) return .{ .node = n, .form = form },
+            else => {},
+        }
+    }
     return null;
 }
 
@@ -656,9 +695,17 @@ const Entry = struct { id: u32 = 0, len: usize = 0, text: [max_value_bytes]u8 = 
 /// Bind a state to a validated application. IDs, not positions, own edits.
 /// Initial values remain in declarations; entries contain only edits.
 pub const State = struct {
+    viewport_width: ?f32 = null,
     page: usize = 0,
     focus: u32 = 0,
     entries: [max_fields]Entry = @splat(.{}),
+
+    /// Reset focus when the target leaves the layout. Edits remain keyed by ID.
+    pub fn setViewportWidth(self: *State, app: App, width: ?f32) void {
+        if (width) |w| if (!std.math.isFinite(w) or w <= 0) return;
+        self.viewport_width = width;
+        if (self.focus != 0 and self.visible(app, self.focus) == null) self.focus = 0;
+    }
 
     pub fn value(self: *const State, id: u32) Text {
         return self.edited(id) orelse "";
@@ -696,18 +743,27 @@ pub const State = struct {
     }
     /// Null means the control is not an activation target on this page.
     pub fn activationVisibility(app: App, page: usize, id: u32) ?bool {
+        return activationVisibilityAt(app, page, id, null);
+    }
+    pub fn activationVisibilityAt(app: App, page: usize, id: u32, width: ?f32) ?bool {
         if (id == 0 or page >= app.pages.len) return null;
         for (app.navigation) |l| if (l.id == id) return true;
-        const hit = find(app.pages[page].children, id, null) orelse find(app.panel, id, null) orelse return null;
+        const hit = find(app.pages[page].children, id, null, width) orelse find(app.panel, id, null, width) orelse return null;
         return switch (hit.node) {
             .link, .checkbox, .select, .submit => !hit.hidden,
             else => null,
         };
     }
+    pub fn hasControl(self: *const State, app: App, id: u32) bool {
+        return self.visible(app, id) != null;
+    }
     fn visible(self: *const State, app: App, id: u32) ?Control {
+        return self.lookup(app, id, self.viewport_width);
+    }
+    fn lookup(self: *const State, app: App, id: u32, width: ?f32) ?Control {
         if (self.page >= app.pages.len or id == 0) return null;
         for (app.navigation) |l| if (l.id == id) return .{ .node = .{ .link = l } };
-        return find(app.pages[self.page].children, id, null) orelse find(app.panel, id, null);
+        return find(app.pages[self.page].children, id, null, width) orelse find(app.panel, id, null, width);
     }
     pub fn edit(self: *State, app: App, id: u32, text: Text) !void {
         const hit = self.visible(app, id) orelse return error.UnknownControl;
@@ -736,24 +792,27 @@ pub const State = struct {
         return error.TooManyFields;
     }
     fn required(self: *const State, nodes: []const Node) ?u32 {
-        for (nodes) |n| switch (n) {
-            .styled => |s| if (self.required(s.child[0..1])) |hit| return hit,
-            .fragment => |f| if (self.required(f.children)) |hit| return hit,
-            .textarea => |f| if (f.required and self.fieldValue(n).len == 0) return f.id,
-            .input => |f| if (f.required and (self.edited(f.id) orelse f.value).len == 0) return f.id,
-            .select => |f| {
-                // Only the first option can be the empty placeholder.
-                if (f.required and (f.options.len == 0 or
-                    (f.options[0].value.len == 0 and self.fieldValue(n).len == 0))) return f.id;
-            },
-            .checkbox => |f| {
-                const checked = if (self.edited(f.id)) |v| v.len != 0 else f.checked;
-                if (f.required and !checked) return f.id;
-            },
-            .card, .column, .row, .list, .list_row => |children| if (self.required(children)) |id| return id,
-            .disclosure => |d| if (self.required(d.children)) |id| return id,
-            else => {},
-        };
+        for (nodes) |raw| {
+            const n = raw.viewportContent(self.viewport_width) orelse continue;
+            switch (n) {
+                .styled => unreachable,
+                .fragment => |f| if (self.required(f.children)) |hit| return hit,
+                .textarea => |f| if (f.required and self.fieldValue(n).len == 0) return f.id,
+                .input => |f| if (f.required and (self.edited(f.id) orelse f.value).len == 0) return f.id,
+                .select => |f| {
+                    // Only the first option can be the empty placeholder.
+                    if (f.required and (f.options.len == 0 or
+                        (f.options[0].value.len == 0 and self.fieldValue(n).len == 0))) return f.id;
+                },
+                .checkbox => |f| {
+                    const checked = if (self.edited(f.id)) |v| v.len != 0 else f.checked;
+                    if (f.required and !checked) return f.id;
+                },
+                .card, .column, .row, .list, .list_row => |children| if (self.required(children)) |id| return id,
+                .disclosure => |d| if (self.required(d.children)) |id| return id,
+                else => {},
+            }
+        }
         return null;
     }
     pub fn activate(self: *State, app: App, id: u32) !Effect {
@@ -763,7 +822,9 @@ pub const State = struct {
                 if (l.external) return .{ .external = l.path };
                 const next_page = pageFor(app, l.path) orelse return error.UnknownRoute;
                 for (&self.entries) |*entry| {
-                    if (entry.id != 0 and self.isPassword(app, entry.id)) {
+                    // Navigation clears passwords even in a dormant group.
+                    const control = self.lookup(app, entry.id, null) orelse continue;
+                    if (control.node == .input and control.node.input.kind == .password) {
                         @memset(&entry.text, 0);
                         entry.len = 0;
                     }
@@ -1401,4 +1462,24 @@ test "validate tree depth before traversing command targets" {
     for (1..nodes.len) |i| nodes[i] = .{ .column = nodes[i - 1 .. i] };
     const app: App = .{ .name = "Deep", .pages = &.{.{ .title = "Page", .path = "/", .children = nodes[14..] }}, .commands = &.{.{ .id = 9, .title = "Action", .action = .{ .activate = 7 } }} };
     try std.testing.expectError(error.TooDeep, validate(app));
+}
+
+test "bounded group retains edit, rejects empty ranges and clears hidden focus" {
+    const t = std.testing;
+    const app: App = .{ .name = "Edit", .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        arrange(.{ .visible_from = 420, .visible_below = 860 }, .{ .column = &.{.{ .form = .{ .action = "/", .children = &.{
+            .{ .input = .{ .id = 9, .name = "title", .label = "Title" } },
+        } } }} }),
+    } }} };
+    try validate(app);
+    var state: State = .{};
+    state.setViewportWidth(app, 420);
+    try state.edit(app, 9, "Draft");
+    state.focus = 9;
+    state.setViewportWidth(app, 860);
+    try t.expectEqual(0, state.focus);
+    try t.expectError(error.UnknownControl, state.edit(app, 9, "Hidden"));
+    state.setViewportWidth(app, 859.9);
+    try t.expectEqualStrings("Draft", state.currentValue(app, 9));
+    try t.expectError(error.InvalidVisibility, (Layout{ .visible_from = 420, .visible_below = 420 }).check(.{ .row = &.{} }));
 }

@@ -125,6 +125,7 @@ fn walk(nodes: []const ui.Node) error{Capacity}!void {
 }
 fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
     for (nodes, 0..) |initial, index| {
+        if (!initial.inViewport(state.viewport_width)) continue;
         const first = used;
         var n = initial;
         var style: ui.Style = .{};
@@ -222,6 +223,33 @@ fn build() !void {
     }
     try end();
 }
+// A host can avoid rebuilding its widgets unless a group actually changed.
+fn changed(nodes: []const ui.Node, old: ?f32, width: f32) bool {
+    for (nodes) |node| {
+        const content = node.viewportContent(width);
+        if (node.inViewport(old) != (content != null)) return true;
+        const n = content orelse continue;
+        const children = switch (n) {
+            .column, .row, .card, .list, .list_row => |nodes_in_group| nodes_in_group,
+            inline .fragment, .disclosure, .form => |v| v.children,
+            else => continue,
+        };
+        if (changed(children, old, width)) return true;
+    }
+    return false;
+}
+
+export fn burin_ui_set_viewport_width(width: f32) c_int {
+    return setViewportWidth(app, width);
+}
+fn setViewportWidth(application: ui.App, width: f32) c_int {
+    if (!std.math.isFinite(width) or width <= 0 or state.viewport_width == width) return 0;
+    if (state.page >= application.pages.len) return 0;
+    ui.validate(application) catch return 0;
+    const old = state.viewport_width;
+    command_host.current.resize(application, &state, width);
+    return @intFromBool(changed(application.pages[state.page].children, old, width) or changed(application.panel, old, width));
+}
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
     build() catch {
@@ -258,17 +286,24 @@ fn pair(out: *std.Io.Writer, key: Text, value: Text) !void {
     try encode(out, value);
 }
 fn fields(out: *std.Io.Writer, nodes: []const ui.Node) std.Io.Writer.Error!void {
-    for (nodes) |n| switch (n) {
-        .styled => |s| try fields(out, s.child[0..1]),
-        .column, .row, .card, .list, .list_row => |group| try fields(out, group),
-        .fragment => |f| try fields(out, f.children),
-        .hidden => |f| try pair(out, f.name, f.value),
-        .disclosure => |d| try fields(out, d.children),
-        inline .textarea, .input => |f| try pair(out, f.name, state.fieldValue(n)),
-        .select => |f| if (f.options.len != 0) try pair(out, f.name, state.fieldValue(n)),
-        .checkbox => |f| if (state.fieldValue(n).len != 0) try pair(out, f.name, f.value),
-        else => {},
-    };
+    try collectFields(out, nodes, true);
+}
+fn collectFields(out: *std.Io.Writer, nodes: []const ui.Node, active: bool) std.Io.Writer.Error!void {
+    for (nodes) |raw| {
+        // Explicit hidden inputs are form metadata even inside a dormant group.
+        const content = raw.viewportContent(state.viewport_width);
+        const visible = active and content != null;
+        const n = content orelse raw.viewportContent(null).?;
+        switch (n) {
+            .column, .row, .card, .list, .list_row => |group| try collectFields(out, group, visible),
+            inline .fragment, .disclosure => |f| try collectFields(out, f.children, visible),
+            .hidden => |f| try pair(out, f.name, f.value),
+            inline .textarea, .input => |f| if (visible) try pair(out, f.name, state.fieldValue(n)),
+            .select => |f| if (visible and f.options.len != 0) try pair(out, f.name, state.fieldValue(n)),
+            .checkbox => |f| if (visible and state.fieldValue(n).len != 0) try pair(out, f.name, f.value),
+            else => {},
+        }
+    }
 }
 fn target(s: Text) !void {
     if (s.len >= path.len) return error.Capacity;
@@ -582,4 +617,76 @@ test "widget commands reach rendered disclosure children after host reset" {
     try std.testing.expectEqual(1, c.get(example, 4, 0));
     try std.testing.expectEqual(2, c.event(example, &state, 3, 0, ""));
     try std.testing.expectEqual(items[1].id, c.activation);
+}
+
+test "seeded resizes invalidate only visible changes and retain original track indices" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const tree = comptime [_]ui.Node{ui.arrange(.{ .tracks = &.{ .{ .fixed = 31 }, .{ .weight = 3 }, .{ .fixed = 97 } } }, .{ .row = &.{
+        .{ .text = "First" },
+        ui.styled(.{}, ui.arrange(.{ .visible_from = 400 }, .{ .column = &.{
+            ui.arrange(.{ .visible_below = 500 }, .{ .row = &.{.{ .text = "Nested" }} }),
+        } })),
+        .{ .figure = .{ .image = .{ .src = "/image.png", .alt = "Last" }, .caption = "Caption" } },
+    } })};
+    const example: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Page", .children = &tree }}, .panel = &.{
+        ui.arrange(.{ .visible_from = 300 }, .{ .column = &.{
+            ui.arrange(.{ .visible_from = 200 }, .{ .row = &.{} }),
+        } }),
+    } };
+    try ui.validate(example);
+    var seed: u32 = 41;
+    var previous: usize = 5;
+    for (0..96) |_| {
+        seed = seed *% 1664525 +% 1013904223;
+        const widths = [_]f32{ 399.5, 400, 401, 499.5, 500, 501 };
+        const w = widths[(seed >> 16) % widths.len];
+        const offset: usize = if (w < 400) 0 else if (w < 500) 5 else 2;
+        try t.expectEqual(@as(c_int, @intFromBool(previous != offset)), setViewportWidth(example, w));
+        try t.expectEqual(0, setViewportWidth(example, w));
+        previous = offset;
+        used = 0;
+        pos = 0;
+        try walk(&tree);
+        try t.expectEqual(7 + offset, used);
+        try t.expectEqual(97, layouts[2 + offset].fixed);
+        try t.expectEqualStrings("Last", std.mem.span(items[3 + offset].text));
+    }
+    _ = setViewportWidth(example, 299);
+    try t.expectEqual(0, setViewportWidth(example, 199));
+    try t.expectEqual(1, setViewportWidth(example, 300));
+    const old = state.viewport_width;
+    for ([_]f32{ 0, -1, std.math.nan(f32), std.math.inf(f32) }) |w| {
+        try t.expectEqual(0, burin_ui_set_viewport_width(w));
+        try t.expectEqual(old, state.viewport_width);
+    }
+}
+
+test "dormant controls skip validation and submission while hidden metadata survives" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Page", .children = &.{
+        .{ .form = .{ .action = "/", .children = &.{
+            ui.arrange(.{ .visible_below = 600 }, .{ .row = &.{
+                .{ .hidden = .{ .name = "key", .value = "a b" } },
+                .{ .input = .{ .id = 1, .name = "q", .label = "Query", .required = true } },
+                .{ .checkbox = .{ .id = 2, .name = "flag", .label = "Flag", .checked = true } },
+            } }),
+            .{ .submit = .{ .id = 3, .name = "go", .value = "1", .label = "Go" } },
+        } } },
+    } }} };
+    try ui.validate(example);
+    try t.expectError(error.Required, activate(example, 3));
+    try t.expectEqual(1, setViewportWidth(example, 600));
+    try t.expectEqual(3, try activate(example, 3));
+    try t.expectEqualStrings("key=a+b&go=1", std.mem.span(burin_ui_body()));
+    _ = setViewportWidth(example, 599);
+    try state.edit(example, 1, "edited");
+    _ = setViewportWidth(example, 600);
+    try t.expectError(error.UnknownControl, state.edit(example, 1, "lost"));
+    _ = setViewportWidth(example, 599);
+    try t.expectEqual(3, try activate(example, 3));
+    try t.expectEqualStrings("key=a+b&q=edited&flag=on&go=1", std.mem.span(burin_ui_body()));
 }

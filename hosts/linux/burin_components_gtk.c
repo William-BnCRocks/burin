@@ -13,11 +13,13 @@ typedef struct {
     GtkWidget *title, *query, *body, *description, *results, *list, *toast, *notice, *announcer;
     guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
-    gboolean syncing;
+    gboolean syncing, projecting;
+    int width;
     guint8 pressed[256];
 } BurinGtkView;
 
-static void burin_gtk_render(BurinGtkView *view);
+static void burin_gtk_update(BurinGtkView *view, int width, gboolean force);
+static GtkWidget *control(GtkWidget *widget, guint id);
 
 static void refresh_commands(BurinGtkView *v);
 static void refresh_toast(BurinGtkView *v);
@@ -117,20 +119,12 @@ static void burin_gtk_password_changed(GtkEntry *entry, GtkWidget *root) {
 
 static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
-    if (view->rejected || !gtk_widget_is_ancestor(GTK_WIDGET(button), root))
+    if (view->projecting || view->rejected || !gtk_widget_is_ancestor(GTK_WIDGET(button), root))
         return;
     guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "burin-id"));
     int action = burin_ui_activate(id);
     burin_gtk_message(view, NULL);
-    if (action == 1) {
-        // A route change can replace the anchor and focus target.
-        if (view->popup && view->mode) {
-            view->syncing = TRUE;
-            gtk_popover_set_relative_to(GTK_POPOVER(view->popup), view->launcher);
-            view->syncing = FALSE;
-        }
-        burin_gtk_render(view);
-    }
+    if (action == 1) burin_gtk_update(view, view->width, TRUE);
     refresh_commands(view);
     switch (action) {
     case 0:
@@ -278,9 +272,11 @@ static gboolean burin_gtk_matches(GtkWidget *widget, const BurinElement *e, cons
         return !g_strcmp0(key->value, e->value);
     GtkEntry *entry = g_object_get_data(G_OBJECT(widget), "burin-password");
     if (entry)
-        return burin_ui_password(e->id) && !g_strcmp0(gtk_entry_get_text(entry), e->value ? e->value : "");
+        return burin_ui_password(e->id) && (g_object_get_data(G_OBJECT(entry), "burin-rejected") ||
+            !g_strcmp0(gtk_entry_get_text(entry), e->value ? e->value : ""));
     if (burin_ui_password(e->id)) return FALSE;
     GtkTextBuffer *buffer = g_object_get_data(G_OBJECT(widget), "burin-buffer");
+    if (g_object_get_data(G_OBJECT(buffer), "burin-rejected")) return TRUE;
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds(buffer, &start, &end);
     char *text = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
@@ -600,8 +596,13 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
             // the widget keeps its native adjustments and focused descendants.
             guint id = *layouts ? (*layouts)->scroll_id : 0;
             GList *match = slot;
-            while (match && burin_gtk_layout(match->data)->scroll_id != id)
+            while (match) {
+                BurinKey *key = g_object_get_data(G_OBJECT(match->data), "burin-key");
+                if (key->layout.scroll_id == id && (id ||
+                    (key->element.role == (*cursor)->role && key->element.id == (*cursor)->id &&
+                     key->layout.arranged == (*layouts ? (*layouts)->arranged : 0)))) break;
                 match = match->next;
+            }
             GtkWidget *prior = match ? match->data : NULL;
             GtkWidget *child = burin_gtk_element(root, prior, cursor, end, layouts);
             if (!child) {
@@ -668,7 +669,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
     return widget;
 }
 
-static void burin_gtk_render(BurinGtkView *view) {
+static void burin_gtk_project(BurinGtkView *view) {
     GtkWidget *old = gtk_bin_get_child(GTK_BIN(view->viewport));
     uint32_t count = 0;
     const BurinElement *cursor = burin_ui_elements(&count);
@@ -698,6 +699,58 @@ static void burin_gtk_render(BurinGtkView *view) {
     }
     if (old) gtk_widget_destroy(old);
     burin_gtk_message(view, "Unable to display this page.");
+}
+
+// GTK has no usable width until the first allocation. Project before GtkBox
+// measures its children, outside the scroller's own allocation traversal.
+typedef GtkBox BurinRoot;
+typedef GtkBoxClass BurinRootClass;
+G_DEFINE_TYPE(BurinRoot, burin_root, GTK_TYPE_BOX)
+
+#if defined(__GNUC__)
+// Older unbounded ABI providers have no viewport setter.
+#pragma weak burin_ui_set_viewport_width
+#endif
+
+static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
+    if (view->projecting || width <= 0 || (!force && width == view->width)) return;
+    view->projecting = TRUE;
+    gboolean mount = !view->width;
+    view->width = width;
+    gboolean changed = burin_ui_set_viewport_width && burin_ui_set_viewport_width(width);
+    if (force || mount || changed) {
+        GtkWidget *top = gtk_widget_get_toplevel(view->scroll);
+        GtkWidget *focus = GTK_IS_WINDOW(top) ? gtk_window_get_focus(GTK_WINDOW(top)) : NULL;
+        guint id = changed && focus && gtk_widget_is_ancestor(focus, view->scroll) ?
+            GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(focus), "burin-id")) : 0;
+        // A projection change can replace the anchor and focus target.
+        if (view->popup && view->mode) {
+            view->syncing = TRUE;
+            gtk_popover_set_relative_to(GTK_POPOVER(view->popup), view->launcher);
+            view->syncing = FALSE;
+        }
+        guint rejected = view->rejected;
+        burin_gtk_project(view);
+        if (rejected && !view->rejected) burin_gtk_message(view, NULL);
+        GtkWidget *target = control(view->scroll, id);
+        if (target && target != gtk_window_get_focus(GTK_WINDOW(top))) gtk_widget_grab_focus(target);
+        if (!force) refresh_commands(view);
+    }
+    view->projecting = FALSE;
+}
+
+static void burin_root_allocate(GtkWidget *root, GtkAllocation *allocation) {
+    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+    burin_gtk_update(view, allocation->width, FALSE);
+    GTK_WIDGET_CLASS(burin_root_parent_class)->size_allocate(root, allocation);
+}
+
+static void burin_root_init(BurinRoot *root) {
+    gtk_orientable_set_orientation(GTK_ORIENTABLE(root), GTK_ORIENTATION_VERTICAL);
+}
+
+static void burin_root_class_init(BurinRootClass *klass) {
+    GTK_WIDGET_CLASS(klass)->size_allocate = burin_root_allocate;
 }
 
 // Numeric selectors for command_get, command_text and command_event respectively.
@@ -779,7 +832,7 @@ gboolean burin_gtk_test_anchor_visible(GtkWidget *root, GtkWidget *anchor) {
 
 static gboolean command(BurinGtkView *v, guint kind, guint arg, const char *text) {
     gsize len = text ? strlen(text) : 0;
-    if (v->syncing || len > G_MAXUINT32) return FALSE;
+    if (v->projecting || v->syncing || len > G_MAXUINT32) return FALSE;
     if (kind == GTK_CMD_CHOOSE || kind == GTK_CMD_KEY || kind == GTK_CMD_CLEAR) {
         guint clicked = v->sequence;
         advance_notices(v);
@@ -1177,7 +1230,7 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
 }
 
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *)) {
-    GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *root = g_object_new(burin_root_get_type(), NULL);
     BurinGtkView *view = g_new0(BurinGtkView, 1);
     view->last_tick = command_now_ms();
     g_object_set_data_full(G_OBJECT(root), "burin-view", view, g_free);
@@ -1191,7 +1244,5 @@ GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *))
     gtk_box_pack_start(GTK_BOX(root), view->message, FALSE, TRUE, 0);
     if (burin_ui_command_get(GTK_CMD_PRESENT, 0)) setup_commands(root, view);
     gtk_box_pack_start(GTK_BOX(root), view->scroll, TRUE, TRUE, 0);
-    burin_gtk_render(view);
-    refresh_commands(view);
     return root;
 }
