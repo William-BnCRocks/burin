@@ -39,6 +39,7 @@ bundle_id="dev.burin.runtime.harness.r$(echo "$run_id" | tr -cd '0-9')"
 min_ios=18.0
 udid=""
 results=""
+first_failure=0
 
 mkdir -p "$out" "$work" "$devset" || exit 2
 out=$(cd "$out" && pwd) || exit 2
@@ -49,7 +50,11 @@ summary="$out/summary.txt"
 
 say() { echo "[burin-ios] $*" | tee -a "$summary"; }
 record() {
-    # record NAME PASS|FAIL|SKIP DETAIL
+    # record NAME PASS|FAIL|SKIP DETAIL [EXIT_STATUS]
+    if [ "$2" = FAIL ] && [ "$first_failure" -eq 0 ]; then
+        first_failure=${4:-1}
+        if [ "$first_failure" -eq 0 ]; then first_failure=1; fi
+    fi
     results="$results$1 $2
 "
     say "$2 $1${3:+ - $3}"
@@ -76,14 +81,26 @@ with_timeout() {
     wait "$pid"
 }
 
-sim() { xcrun simctl --set "$devset" "$@"; }
+# Time the executable directly so a timeout reaches xcrun even in $(...).
+sim() {
+    local limit=$1
+    shift
+    with_timeout "$limit" xcrun simctl --set "$devset" "$@"
+}
+
+sim_failed() {
+    local status=$?
+    say "FAIL simctl $* (exit $status), see $out/simulator.log"
+    exit "$status"
+}
 
 cleanup() {
     local status=$? delete_status
+    if [ "$first_failure" -ne 0 ]; then status=$first_failure; fi
     if [ -n "$udid" ]; then
-        with_timeout 30 xcrun simctl --set "$devset" terminate "$udid" "$bundle_id" >/dev/null 2>&1
-        with_timeout 120 xcrun simctl --set "$devset" shutdown "$udid" >/dev/null 2>&1
-        if with_timeout 120 xcrun simctl --set "$devset" delete "$udid" >>"$out/simulator.log" 2>&1; then
+        sim 30 terminate "$udid" "$bundle_id" >/dev/null 2>&1
+        sim 120 shutdown "$udid" >/dev/null 2>&1
+        if sim 120 delete "$udid" >>"$out/simulator.log" 2>&1; then
             say "deleted private simulator $udid"
         else
             delete_status=$?
@@ -211,7 +228,9 @@ codesign --force --sign - --timestamp=none "$app" >>"$out/compile.log" 2>&1 || d
 
 # ---------------------------------------------------------------------------
 # Private simulator from an already installed runtime.
-pick=$(with_timeout 60 xcrun simctl --set "$devset" list -j runtimes available 2>>"$out/simulator.log" |
+sim 60 list -j runtimes available >"$work/runtimes.json" 2>>"$out/simulator.log" ||
+    sim_failed list
+pick=$(
     BURIN_IOS_RUNTIME="${BURIN_IOS_RUNTIME:-}" BURIN_IOS_DEVICE_TYPE="${BURIN_IOS_DEVICE_TYPE:-}" MIN_IOS="$min_ios" \
     python3 -I -c '
 import json, os, sys
@@ -236,16 +255,18 @@ elif types:
 else:
     sys.exit("runtime lists no iPhone device types; set BURIN_IOS_DEVICE_TYPE")
 print(runtime["identifier"], dt, runtime.get("version", "?"))
-') || die "cannot choose a simulator runtime: $pick"
+' <"$work/runtimes.json") || die "cannot choose a simulator runtime: $pick"
 set -- $pick
 runtime_id=$1 devtype_id=$2 runtime_version=$3
 say "runtime $runtime_id ($runtime_version), device type $devtype_id"
 
-udid=$(sim create "burin-ios-$run_id" "$devtype_id" "$runtime_id" 2>>"$out/simulator.log") ||
-    die "simctl create failed, see $out/simulator.log"
+created=$(sim 120 create "burin-ios-$run_id" "$devtype_id" "$runtime_id" 2>>"$out/simulator.log") ||
+    sim_failed create
+[ -n "$created" ] || die "simctl create returned no device ID"
+udid=$created
 say "private simulator $udid in $devset"
-with_timeout 300 xcrun simctl --set "$devset" bootstatus "$udid" -b >>"$out/simulator.log" 2>&1 ||
-    die "simulator did not boot, see $out/simulator.log"
+sim 300 bootstatus "$udid" -b >>"$out/simulator.log" 2>&1 ||
+    sim_failed bootstatus
 
 # ---------------------------------------------------------------------------
 # Spawned probes. Paths on the Mac are visible inside the simulator.
@@ -253,21 +274,21 @@ spawn_check() {
     local name=$1 expect=$2
     shift 2
     local log="$out/$name.log"
-    with_timeout 180 xcrun simctl --set "$devset" spawn "$udid" "$@" >"$log" 2>&1
+    sim 180 spawn "$udid" "$@" >"$log" 2>&1
     local status=$?
     if [ "$status" -eq 0 ] && grep -Fq "$expect" "$log"; then
         record "$name" PASS "$(grep -F "$expect" "$log" | head -1)"
     else
-        record "$name" FAIL "exit $status, see $log"
+        record "$name" FAIL "exit $status, see $log" "$status"
     fi
 }
 
 spawn_check components "UIKit palette, navigation and submission passed" "$bin/components-ios"
 # components_fonts_apple.m prints nothing on success; its exit status is the verdict.
-with_timeout 180 xcrun simctl --set "$devset" spawn "$udid" "$bin/fonts-apple" "$font" >"$out/fonts.log" 2>&1
+sim 180 spawn "$udid" "$bin/fonts-apple" "$font" >"$out/fonts.log" 2>&1
 status=$?
 if [ "$status" -eq 0 ]; then record fonts PASS "DejaVu selected while registered, fallback after release"
-else record fonts FAIL "exit $status, see $out/fonts.log"; fi
+else record fonts FAIL "exit $status, see $out/fonts.log" "$status"; fi
 spawn_check font-render "UIKit font registration, drawing and release passed" "$bin/fonts-render" "$font"
 
 # ---------------------------------------------------------------------------
@@ -286,36 +307,38 @@ wait_for() {
     return 1
 }
 
-if sim install "$udid" "$app" >>"$out/simulator.log" 2>&1 &&
-   container=$(sim get_app_container "$udid" "$bundle_id" data 2>>"$out/simulator.log") &&
-   [ -n "$container" ] &&
-   sim launch --terminate-running-process "$udid" "$bundle_id" >>"$out/simulator.log" 2>&1; then
-    # Host /var paths can map into the simulated filesystem. Read the app's own log.
-    app_log="$container/Documents/runtime.log"
-    if wait_for "burin-ios: STAGE ready-background" 120; then
-        sim launch "$udid" com.apple.Preferences >>"$out/simulator.log" 2>&1 ||
-            say "note: could not launch Settings to background the app"
-        if wait_for "burin-ios: STAGE background" 60; then
-            sleep 2
-            sim launch "$udid" "$bundle_id" >>"$out/simulator.log" 2>&1
-        fi
+sim 180 install "$udid" "$app" >>"$out/simulator.log" 2>&1 ||
+    sim_failed install
+container=$(sim 30 get_app_container "$udid" "$bundle_id" data 2>>"$out/simulator.log") ||
+    sim_failed get_app_container
+[ -n "$container" ] || die "missing app container"
+sim 60 launch --terminate-running-process "$udid" "$bundle_id" >>"$out/simulator.log" 2>&1 ||
+    sim_failed launch
+# Host /var paths can map into the simulated filesystem. Read the app's own log.
+app_log="$container/Documents/runtime.log"
+if wait_for "burin-ios: STAGE ready-background" 120; then
+    sim 30 launch "$udid" com.apple.Preferences >>"$out/simulator.log" 2>&1 ||
+        say "note: could not launch Settings to background the app"
+    if wait_for "burin-ios: STAGE background" 60; then
+        sleep 2
+        sim 60 launch "$udid" "$bundle_id" >>"$out/simulator.log" 2>&1 ||
+            sim_failed "launch (foreground)"
     fi
-    wait_for "burin-ios: RESULT" 240
-    cp "$app_log" "$out/app.log" || die "missing runtime log"
-    grep '^burin-ios: \(PASS\|FAIL\)' "$app_log" | while read -r _ verdict name detail; do
-        echo "[burin-ios]   app $verdict $name${detail:+ - $detail}"
-    done | tee -a "$summary"
-    if grep -Fq "burin-ios: RESULT PASS" "$app_log"; then
-        record app PASS "$(grep -c '^burin-ios: PASS' "$app_log") checks"
-    else
-        record app FAIL "$(grep '^burin-ios: \(FAIL\|RESULT\)' "$app_log" | tr '\n' ';')"
-    fi
+fi
+wait_for "burin-ios: RESULT" 240
+cp "$app_log" "$out/app.log" || die "missing runtime log"
+grep '^burin-ios: \(PASS\|FAIL\)' "$app_log" | while read -r _ verdict name detail; do
+    echo "[burin-ios]   app $verdict $name${detail:+ - $detail}"
+done | tee -a "$summary"
+if grep -Fq "burin-ios: RESULT PASS" "$app_log"; then
+    record app PASS "$(grep -c '^burin-ios: PASS' "$app_log") checks"
 else
-    record app FAIL "install or launch failed, see $out/simulator.log"
+    record app FAIL "$(grep '^burin-ios: \(FAIL\|RESULT\)' "$app_log" | tr '\n' ';')"
 fi
 
 # Pixel oracle comparison of the simulator readback.
-container=$(sim get_app_container "$udid" "$bundle_id" data 2>>"$out/simulator.log")
+container=$(sim 30 get_app_container "$udid" "$bundle_id" data 2>>"$out/simulator.log") ||
+    sim_failed "get_app_container (readback)"
 readback="$out/multiply-ios-sim.rgba"
 if [ -n "$container" ] && [ -f "$container/Documents/multiply.rgba" ]; then
     cp "$container/Documents/multiply.rgba" "$readback"

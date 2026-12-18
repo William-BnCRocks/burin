@@ -8,6 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 # Stop at the trap registrations, before platform checks or builds.
 sed '/^trap .* INT TERM HUP$/q' ios_runtime.sh >"$tmp/probe"
 [[ $(tail -1 "$tmp/probe") == 'trap '*" INT TERM HUP" ]]
+cp "$tmp/probe" "$tmp/devices"
 cat >>"$tmp/probe" <<'PROBE'
 udid=fake-device
 sleep() { /bin/sleep 0.01; }
@@ -52,3 +53,90 @@ check 9 2 2 'FAIL delete private simulator fake-device (exit 9)'
 check timeout 0 1 'timed out (exit 124)'
 check 0 130 130 'deleted private simulator fake-device'
 check timeout 130 130 'timed out (exit 124)'
+
+# Run the real device section and EXIT trap with builds and xcrun replaced.
+# Emit valid stdout even on failure to catch callers that trust partial output.
+cat >>"$tmp/devices" <<'PROBE'
+fail_at=$1
+failure=$2
+delete_result=$3
+bin=$work/bin app=$work/app fixture=$work/fixture
+data="$work/container with spaces"
+mkdir -p "$data/Documents"
+printf 'burin-ios: %s\n' 'STAGE ready-background' 'STAGE background' 'RESULT PASS' >"$data/Documents/runtime.log"
+echo pixels >"$data/Documents/multiply.rgba"
+zig_build() {
+    [[ $(cat "$readback") == pixels ]] || return 1
+    echo 'metal-parity: PASS=1' >"$out/oracle.log"
+}
+sleep() { /bin/sleep 0.005; }
+xcrun() {
+    [[ $1 == simctl && $2 == --set && $3 == "$out/devices" ]] || exit 99
+    shift 3
+    local op=$1
+    case $op in
+        list) echo '{"runtimes":[{"isAvailable":true,"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-18-0","version":"18.0","supportedDeviceTypes":[{"productFamily":"iPhone","identifier":"phone"}]}]}' ;;
+        create) echo private-123 ;;
+        *)
+            if [[ $2 == --terminate-running-process ]]; then shift; op=initial; fi
+            [[ $2 == private-123 ]] || exit 98
+            case $op in
+                spawn)
+                    echo 'UIKit palette, navigation and submission passed'
+                    echo 'UIKit font registration, drawing and release passed' ;;
+                get_app_container)
+                    if [[ -f $work/queried ]]; then op=readback; fi
+                    : >"$work/queried"
+                    echo "$data" ;;
+                launch)
+                    if [[ $3 == com.apple.Preferences ]]; then op=settings; else op=foreground; fi ;;
+                initial|install|bootstatus|terminate|shutdown|delete) ;;
+                *) exit 97 ;;
+            esac ;;
+    esac
+    echo "$op" >>"$out/calls"
+    if [[ $op == delete ]]; then return "$delete_result"; fi
+    if [[ $op == "$fail_at" ]]; then
+        if [[ $failure == timeout ]]; then exec /bin/sleep 15; fi
+        return "$failure"
+    fi
+    return 0
+}
+PROBE
+sed -n '/^# Private simulator from an already installed runtime/,$p' ios_runtime.sh >>"$tmp/devices"
+
+device_check() {
+    local parent="$tmp/$1-$2-$3" status=0 run
+    mkdir "$parent"
+    BURIN_IOS_OUT="$parent" BURIN_IOS_RUNTIME='' BURIN_IOS_DEVICE_TYPE='' \
+        bash "$tmp/devices" "$1" "$2" "$3" >"$parent/output" || status=$?
+    [[ $status == "$4" ]] || { echo "FAIL $1 $2 expected $4 got $status"; cat "$parent/output"; exit 1; }
+    for run in "$parent"/burin-ios.*; do
+        if [[ $1 == create || $1 == list ]]; then
+            [[ $(tail -1 "$run/calls") == "$1" ]]
+        else
+            [[ $(tail -3 "$run/calls") == $'terminate\nshutdown\ndelete' ]]
+            grep -Fq 'private simulator private-123' "$run/summary.txt"
+        fi
+        if [[ $status == 0 ]]; then
+            grep -Fq 'ALL PASSED' "$run/summary.txt"
+            grep -Fq 'PASS fixture' "$run/summary.txt"
+            [[ $(cat "$run/calls") == $'list\ncreate\nbootstatus\nspawn\nspawn\nspawn\ninstall\nget_app_container\ninitial\nsettings\nforeground\nreadback\nterminate\nshutdown\ndelete' ]]
+        else
+            grep -Fq "exit $status" "$run/summary.txt"
+            if grep -Fq 'ALL PASSED' "$run/summary.txt"; then exit 1; fi
+        fi
+        if [[ $3 != 0 ]]; then grep -Fq 'FAIL delete' "$run/summary.txt"; fi
+    done
+    echo "PASS operation=$1 result=$2 delete=$3 exit=$status"
+}
+device_check none 0 0 0
+for op in list create bootstatus install get_app_container initial foreground readback; do
+    device_check "$op" 37 0 37
+    device_check "$op" timeout 0 124
+done
+device_check settings 37 0 0
+device_check settings timeout 0 0
+device_check spawn 41 9 41
+device_check foreground 37 9 37
+device_check readback timeout 9 124
