@@ -566,11 +566,18 @@ pub fn build(b: *std.Build) void {
     etch_tester.entry = .disabled;
     etch_tester.rdynamic = true;
     etch_tester.stack_size = 2 * 1024 * 1024;
-    const etch_gen = b.addRunArtifact(b.addExecutable(.{ .name = "etch-preview-gen", .root_module = componentModule(b, app_source, "scripts/etch_preview_gen.zig", b.graph.host, optimize) }));
+    const etch_host = b.addExecutable(.{ .name = "etch-preview-gen", .root_module = componentModule(b, app_source, "scripts/etch_preview_gen.zig", b.graph.host, optimize) });
+    const etch_gen = b.addRunArtifact(etch_host);
     const etch_site = etch_gen.addOutputDirectoryArg("etch-preview");
     etch_gen.addArtifactArg(etch_tester);
     b.step("etch-preview", "Generate the Etch HTML tester and a script-free -Dcomponent-app in zig-out/etch-preview")
         .dependOn(&b.addInstallDirectory(.{ .source_dir = etch_site, .install_dir = .{ .custom = "etch-preview" }, .install_subdir = "" }).step);
+    const etch_serve = b.addRunArtifact(etch_host);
+    etch_serve.stdio = .inherit;
+    etch_serve.addArg("--serve");
+    etch_serve.addDirectoryArg(etch_site);
+    etch_serve.addArg(b.fmt("{d}", .{b.option(u16, "etch-port", "Loopback preview port (0 selects a free port)") orelse 8080}));
+    b.step("etch-preview-serve", "Serve the Etch HTML tester on loopback").dependOn(&etch_serve.step);
     const preview_dir: std.Build.InstallDir = .{ .custom = "preview" };
     for ([_]bool{ false, true }) |capture| {
         const step = if (capture) b.step("preview-screenshots", "Capture all routes at -Dwidths using Chromium") else b.step("preview-bundle", "Package a relocatable HTML/Wasm component site");
