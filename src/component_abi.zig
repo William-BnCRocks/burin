@@ -127,7 +127,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             .image => |img| if (img.alt.len != 0 or tracks.len != 0) try emit(.text, 0, img.alt, "", style),
             .figure => |fig| {
                 if (fig.image.alt.len != 0) try emit(.text, 0, fig.image.alt, "", style);
-                if (fig.caption.len != 0) try emit(.caption, 0, fig.caption, "", style);
+                if (fig.caption.len != 0) try emit(.caption, 0, fig.caption, "", .{});
             },
             .divider => try emit(.text, 0, "", "", style),
             .fragment => |f| try walk(f.children),
@@ -520,4 +520,21 @@ test "widget ABI preserves image/figure tracks and captions without leaking asse
     try t.expectEqual(@as(c_int, 1), burin_ui_distribute(&cells, &sizes, 3, 664));
     for (sizes, [_]f32{ 64, 180, 420 }) |actual, expected|
         try t.expectApproxEqAbs(expected, actual, 0.001);
+}
+
+test "widget ABI keeps figure overrides off the caption record" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    try walk(&.{ui.styled(.{ .foreground = 0x123456ff, .padding = 9 }, .{ .figure = .{
+        .image = .{ .src = "/assets/fig.png", .alt = "Alt" },
+        .caption = "Cap",
+    } })});
+    try t.expectEqual(@as(usize, 2), used);
+    try t.expectEqualStrings("Alt", std.mem.span(items[0].text));
+    try t.expectEqual(@as(u32, 0x123456ff), items[0].style.foreground);
+    try t.expectEqual(@as(u16, 9), items[0].style.padding);
+    try t.expectEqual(ui.Role.caption, items[1].role);
+    try t.expectEqualStrings("Cap", std.mem.span(items[1].text));
+    try t.expectEqual(ui.resolve(app, .caption, .{}), items[1].style);
 }
