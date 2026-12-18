@@ -12,6 +12,16 @@ if ! grep -q 'clock\.sleep(' "$tmp/legacy.kt" || grep -q 'System\.nanoTime()\|Th
     echo "surfaceRedrawNeeded time seam substitution failed" >&2
     exit 1
 fi
+# ResizeProbe runs the production initGpuRenderer with a substitute presenter, so the native mode
+# it leaves behind cannot drift from production.
+sed -n '/^    private fun initGpuRenderer(/,/^    }$/p' hosts/android/BurinHostView.kt |
+    sed 's/private fun initGpuRenderer(handle: Long, surface: Surface)/fun productionInitGpuRenderer(handle: Long, surface: LegacySurface)/' |
+    sed 's/BurinGpuPresenter(surface, vsSrc, fsSrc)/LegacyRenderer()/; /presenter\.retired = /d' > "$tmp/init.kt"
+if ! grep -q 'fun productionInitGpuRenderer(' "$tmp/init.kt" || ! grep -q 'LegacyRenderer()' "$tmp/init.kt" ||
+    grep -q 'BurinGpuPresenter\|presenter\.retired' "$tmp/init.kt"; then
+    echo "initGpuRenderer substitution failed" >&2
+    exit 1
+fi
 {
     sed '/    \/\/ INSERT_POST/,$d' tests/android_redraw.kt
     sed -n '/^    private fun presentCurrentFramebufferResult(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -55,6 +65,10 @@ fi
         sed 's/private fun/fun/'
     sed -n '/^    private fun failPresentation(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/; s/android.util.Log.e("Burin", message)/println(message)/'
+    cat "$tmp/init.kt"
+    sed -n '/^    private fun trackGpuWaitExpired(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
+    sed -n '/^    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'
     echo '}'
     sed -n '/^private object AccessibilityEvent/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_FRAME/,$d'
     sed -n '/^    private fun requiresSyncRedrawCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |

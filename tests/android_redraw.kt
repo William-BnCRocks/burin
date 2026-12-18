@@ -243,6 +243,8 @@ private class ResizeProbe {
     var attachSelectsGpu = false
     var resizeSelectsGpu = false
     var createAccepted = true
+    // Native may create a CPU session even when GPU mode was requested.
+    var createFallsBackToCpu = false
     var lastCreatedGpuMode: Boolean? = null
     var nextCreatedHandle = 10L
     var attachCalls = 0
@@ -256,7 +258,7 @@ private class ResizeProbe {
     fun nativeCreateWithMode(w: Int, h: Int, scale: Float, gpuMode: Boolean): Long {
         createdSessions++
         lastCreatedGpuMode = gpuMode
-        if (createAccepted) gpu = gpuMode
+        if (createAccepted) gpu = gpuMode && !createFallsBackToCpu
         return if (createAccepted) nextCreatedHandle++ else 0L
     }
     val attaches = ArrayList<List<Number>>()
@@ -276,18 +278,53 @@ private class ResizeProbe {
         return 0
     }
     fun nativeIsGpuMode(handle: Long) = if (gpu) 1 else 0
+    // CPU sessions the host itself switched into GPU mode. Native then releases the framebuffer
+    // a raw CPU callback draws into.
+    var cpuFramebufferReleases = 0
     fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int {
         val allow = if (!enabled) (cpuModeAccepted ?: accepted) else accepted
         if (!allow) return -1
+        if (enabled && !gpu) cpuFramebufferReleases++
         gpu = enabled
         return 0
     }
+    // The script inserts the production initGpuRenderer as productionInitGpuRenderer, so the
+    // mode it leaves behind is the production one. Failed EGL setup surfaces as missing shaders.
     fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean {
         initGpuCalls++
-        if (!initGpuOk) return false
-        gpuRenderer = LegacyRenderer()
-        lastGpuPresentCount = 0L
+        return productionInitGpuRenderer(handle, surface)
+    }
+    fun nativeGetGles3VertexShader(): String? = if (initGpuOk) "vs" else null
+    fun nativeGetGles3FragmentShader(): String? = "fs"
+    // Mode of each nativeStepFrame. A CPU step is where the raw CPU callback draws.
+    val stepModes = ArrayList<Boolean>()
+    fun nativeStepFrame(handle: Long, dt: Long): Int {
+        stepModes.add(gpu)
+        return 1
+    }
+    fun nativeTakeDamage(handle: Long, requested: Boolean) = requested
+    var lastA11yGen = 0L
+    var lastA11yContentHash = 0L
+    var a11yBindingGen = 0L
+    fun nativeA11yGetGeneration(handle: Long) = 0L
+    fun nativeA11yGetContentHash(handle: Long) = 0L
+    fun retireA11yVirtualBindings(generation: Long) {}
+    fun sendAccessibilityEvent(kind: Int) {}
+    var gpuSubmits = 0
+    var cpuPosts = 0
+    fun presentGpuInstanced(handle: Long, renderer: LegacyRenderer): Boolean {
+        check(gpu)
+        if (renderer.state == BurinGles3Renderer.Admission.FAILED) return false
+        gpuSubmits++
+        renderer.completedPresents++
+        redrawPending = false
+        redrawCompletions.presented(redrawCompletions.snapshot())
         return true
+    }
+    fun presentCurrentFramebufferResult(handle: Long): BurinCpuPresentResult {
+        check(!gpu)
+        cpuPosts++
+        return BurinCpuPresentResult.POSTED
     }
     // INSERT_RESIZE
 }
@@ -2134,6 +2171,224 @@ fun main() {
         api26Gpu.gpu && api26Gpu.initGpuCalls == 1 && api26Gpu.gpuRenderer != null &&
         api26Gpu.running && api26Gpu.presentationError == null)
 
+    // #114: preferGpuInstanced only requests a mode at view-owned creation. A session supplied through
+    // attachNativeSession keeps native's mode through admission before or after the surface, either
+    // ownership, resize, repeated attach, explicit repair, lifecycle and a new surface. A CPU session is
+    // never switched to GPU, so its first frame steps in CPU mode and posts the CPU framebuffer.
+    fun checkFrame(p: ResizeProbe, gpu: Boolean) {
+        val steps = p.stepModes.size
+        val cpuPosts = p.cpuPosts
+        val gpuSubmits = p.gpuSubmits
+        p.doFrame(1L)
+        check(p.stepModes.size == steps + 1 && p.stepModes.last() == gpu && p.running &&
+            p.presentationError == null && p.cpuFramebufferReleases == 0)
+        if (gpu) check(p.gpuSubmits == gpuSubmits + 1 && p.cpuPosts == cpuPosts)
+        else check(p.cpuPosts == cpuPosts + 1 && p.gpuSubmits == gpuSubmits && p.gpuRenderer == null)
+    }
+    fun checkMode(p: ResizeProbe, gpu: Boolean, inits: Int) {
+        check(p.surfaceAttached && p.running && p.presentationError == null && p.gpu == gpu &&
+            p.cpuFramebufferReleases == 0 && p.initGpuCalls == inits && (p.gpuRenderer != null) == gpu)
+    }
+    for (prefer in listOf(false, true)) for (externalGpu in listOf(false, true))
+    for (surfaceFirst in listOf(false, true)) for (own in listOf(false, true)) {
+        val ext = ResizeProbe().apply {
+            nativeHandle = 0L
+            // A borrowed session not provided yet: the surface must not create one.
+            ownsNativeSession = false
+            preferGpuInstanced = prefer
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+        }
+        ext.gpu = externalGpu // The mode native created the embedder's session in.
+        if (surfaceFirst) ext.surfaceCreated(ext.holder)
+        ext.attachNativeSession(100L, takeOwnership = own)
+        if (!surfaceFirst) ext.surfaceCreated(ext.holder)
+        val inits = if (externalGpu) 1 else 0
+        checkMode(ext, externalGpu, inits)
+        check(ext.createdSessions == 0 && ext.lastCreatedGpuMode == null && ext.stepModes.isEmpty() &&
+            ext.attaches == listOf(listOf<Number>(100L, 96, 64, 1f)))
+        checkFrame(ext, externalGpu)
+        ext.surfaceChanged(ext.holder, 0, 48, 32)
+        checkMode(ext, externalGpu, inits)
+        checkFrame(ext, externalGpu)
+        // Repeated attach of the admitted handle is idempotent.
+        repeat(2) { ext.attachNativeSession(100L, takeOwnership = own) }
+        checkMode(ext, externalGpu, inits)
+        check(ext.attaches.size == 1 && ext.detachedHandles.isEmpty() && ext.destroyedHandles.isEmpty())
+        // Explicit repair retries on the admitted surface without touching the mode.
+        ext.failPresentation("embedder fault")
+        ext.requestRedraw()
+        checkMode(ext, externalGpu, inits)
+        checkFrame(ext, externalGpu)
+        ext.onLifecycle(ext.LIFECYCLE_BACKGROUND)
+        ext.onLifecycle(ext.LIFECYCLE_FOREGROUND)
+        checkMode(ext, externalGpu, inits)
+        checkFrame(ext, externalGpu)
+        // A new surface admits the same session in the same mode.
+        ext.surfaceDestroyed(ext.holder)
+        ext.surfaceCreated(ext.holder)
+        checkMode(ext, externalGpu, if (externalGpu) 2 else 0)
+        check(ext.attaches.size == 2 && ext.detachedHandles == listOf(100L) && ext.destroyedHandles.isEmpty())
+        checkFrame(ext, externalGpu)
+    }
+
+    // A rejected admission of a supplied session, repaired by re-attaching the same handle, by
+    // requestRedraw or by a replacement, admits in native's mode. The replacement may change mode.
+    for (prefer in listOf(false, true)) for (firstGpu in listOf(false, true))
+    for (nextGpu in listOf(false, true)) for (own in listOf(false, true)) for (route in 0..2) {
+        if (route != 2 && nextGpu != firstGpu) continue
+        val rej = ResizeProbe().apply {
+            nativeHandle = 0L
+            ownsNativeSession = false
+            preferGpuInstanced = prefer
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+            attachAccepted = false
+        }
+        rej.surfaceCreated(rej.holder)
+        rej.gpu = firstGpu
+        rej.attachNativeSession(110L, takeOwnership = own)
+        check(!rej.surfaceAttached && !rej.running && rej.presentationError != null && rej.gpu == firstGpu &&
+            rej.initGpuCalls == 0 && rej.gpuRenderer == null && rej.cpuFramebufferReleases == 0)
+        rej.attachAccepted = true
+        when (route) {
+            0 -> rej.attachNativeSession(110L, takeOwnership = own)
+            1 -> rej.requestRedraw()
+            else -> {
+                rej.gpu = nextGpu
+                rej.attachNativeSession(111L, takeOwnership = own)
+            }
+        }
+        checkMode(rej, nextGpu, if (nextGpu) 1 else 0)
+        check(rej.createdSessions == 0 && rej.detachedHandles.isEmpty() &&
+            rej.destroyedHandles == (if (route == 2 && own) listOf(110L) else emptyList<Long>()))
+        checkFrame(rej, nextGpu)
+        repeat(2) { rej.attachNativeSession(rej.nativeHandle, takeOwnership = own) }
+        checkMode(rej, nextGpu, if (nextGpu) 1 else 0)
+        check(rej.attaches.size == 2)
+    }
+
+    // Replacing an admitted session switches renderer with native's mode in both directions.
+    for (prefer in listOf(false, true)) for (firstGpu in listOf(false, true)) for (own in listOf(false, true)) {
+        val swap = ResizeProbe().apply {
+            nativeHandle = 0L
+            ownsNativeSession = false
+            preferGpuInstanced = prefer
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+        }
+        swap.surfaceCreated(swap.holder)
+        swap.gpu = firstGpu
+        swap.attachNativeSession(120L, takeOwnership = own)
+        checkMode(swap, firstGpu, if (firstGpu) 1 else 0)
+        checkFrame(swap, firstGpu)
+        val first = swap.gpuRenderer
+        swap.gpu = !firstGpu
+        swap.attachNativeSession(121L, takeOwnership = own)
+        check(swap.surfaceAttached && swap.running && swap.presentationError == null && swap.gpu == !firstGpu &&
+            swap.cpuFramebufferReleases == 0 && swap.initGpuCalls == 1 && first?.retiring != false)
+        checkFrame(swap, !firstGpu)
+        check(swap.initGpuCalls == 1 && (swap.gpuRenderer != null) == !firstGpu)
+    }
+
+    // A view-created session keeps the mode native returned for preferGpuInstanced, including a
+    // native CPU fallback, and the first frame runs in that mode.
+    for (prefer in listOf(false, true)) for (nativeFallback in listOf(false, true)) {
+        val owned = ResizeProbe().apply {
+            nativeHandle = 0L
+            ownsNativeSession = true
+            preferGpuInstanced = prefer
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+            createFallsBackToCpu = nativeFallback
+        }
+        owned.surfaceCreated(owned.holder)
+        val gpu = prefer && !nativeFallback
+        check(owned.createdSessions == 1 && owned.lastCreatedGpuMode == prefer)
+        checkMode(owned, gpu, if (gpu) 1 else 0)
+        checkFrame(owned, gpu)
+        owned.surfaceChanged(owned.holder, 0, 48, 32)
+        checkMode(owned, gpu, if (gpu) 1 else 0)
+        checkFrame(owned, gpu)
+    }
+
+    // Native selection on attach and resize is honored for supplied sessions without preferGpuInstanced.
+    val attachGpu = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = false
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+        attachSelectsGpu = true
+    }
+    attachGpu.surfaceCreated(attachGpu.holder)
+    attachGpu.attachNativeSession(130L)
+    checkMode(attachGpu, true, 1)
+    checkFrame(attachGpu, true)
+    val resizeGpu = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = false
+        preferGpuInstanced = true
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+    }
+    resizeGpu.surfaceCreated(resizeGpu.holder)
+    resizeGpu.attachNativeSession(131L)
+    checkMode(resizeGpu, false, 0)
+    resizeGpu.resizeSelectsGpu = true
+    resizeGpu.surfaceChanged(resizeGpu.holder, 0, 48, 32)
+    check(resizeGpu.gpu && resizeGpu.initGpuCalls == 0 && resizeGpu.gpuRenderer == null)
+    checkFrame(resizeGpu, true) // The next tick creates the presenter native's selection needs.
+    check(resizeGpu.initGpuCalls == 1 && resizeGpu.gpuRenderer != null)
+
+    // GPU sessions still fall back to CPU where native permits: a failed presenter init at admission
+    // (supplied or view-created) and a presenter that fails later. Rejected CPU fails explicitly.
+    for (owned in listOf(false, true)) for (cpuAccepted in listOf(true, false)) {
+        val fb = ResizeProbe().apply {
+            nativeHandle = 0L
+            ownsNativeSession = owned
+            preferGpuInstanced = owned
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+            initGpuOk = false
+            cpuModeAccepted = cpuAccepted
+        }
+        if (!owned) fb.gpu = true
+        fb.surfaceCreated(fb.holder)
+        if (!owned) fb.attachNativeSession(140L)
+        check(fb.initGpuCalls == 1 && fb.gpuRenderer == null && fb.cpuFramebufferReleases == 0)
+        if (cpuAccepted) {
+            check(!fb.gpu && fb.cpuFallbackPending && fb.surfaceAttached && fb.running &&
+                fb.presentationError == null)
+            checkFrame(fb, false)
+            check(!fb.cpuFallbackPending)
+        } else {
+            check(fb.gpu && !fb.running && fb.presentationError?.contains("CPU fallback was rejected") == true)
+        }
+    }
+    val lateFail = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = false
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+    }
+    lateFail.gpu = true
+    lateFail.surfaceCreated(lateFail.holder)
+    lateFail.attachNativeSession(141L)
+    checkMode(lateFail, true, 1)
+    lateFail.gpuRenderer!!.failed = true
+    lateFail.doFrame(1L)
+    check(!lateFail.gpu && lateFail.cpuFallbackPending && lateFail.running && lateFail.gpuSubmits == 0 &&
+        lateFail.stepModes == listOf(true) && lateFail.cpuFramebufferReleases == 0)
+    checkFrame(lateFail, false)
+
     // Android API < 26 lacks surfaceRedrawNeededAsync: admit CPU for the surface lifetime
     // BEFORE EGL ownership, explicitly reject if CPU is unavailable, and account for native
     // callbacks reselecting GPU without ever creating EGL or mixing producers.
@@ -2241,6 +2496,47 @@ fun main() {
         api25Callbacks.attachNativeSession(3L, takeOwnership = false)
         check(api25Callbacks.presentationError == null && !api25Callbacks.gpu &&
             api25Callbacks.running && api25Callbacks.initGpuCalls == 0)
+
+        // #114 on API < 26: preferGpuInstanced never selects GPU for any session, supplied GPU sessions
+        // still switch to CPU before EGL, and the first frame posts the CPU framebuffer.
+        for (prefer in listOf(false, true)) for (externalGpu in listOf(false, true))
+        for (surfaceFirst in listOf(false, true)) for (own in listOf(false, true)) {
+            val ext25 = ResizeProbe().apply {
+                nativeHandle = 0L
+                ownsNativeSession = false
+                preferGpuInstanced = prefer
+                surfaceExists = false
+                surfaceAttached = false
+                running = false
+            }
+            ext25.gpu = externalGpu
+            if (surfaceFirst) ext25.surfaceCreated(ext25.holder)
+            ext25.attachNativeSession(150L, takeOwnership = own)
+            if (!surfaceFirst) ext25.surfaceCreated(ext25.holder)
+            check(ext25.surfaceCpuOnly && ext25.createdSessions == 0)
+            checkMode(ext25, false, 0)
+            checkFrame(ext25, false)
+            ext25.attachNativeSession(150L, takeOwnership = own)
+            ext25.surfaceChanged(ext25.holder, 0, 48, 32)
+            checkMode(ext25, false, 0)
+            checkFrame(ext25, false)
+            check(ext25.attaches.size == 1)
+        }
+        for (nativeFallback in listOf(false, true)) {
+            val owned25 = ResizeProbe().apply {
+                nativeHandle = 0L
+                ownsNativeSession = true
+                preferGpuInstanced = true
+                surfaceExists = false
+                surfaceAttached = false
+                running = false
+                createFallsBackToCpu = nativeFallback
+            }
+            owned25.surfaceCreated(owned25.holder)
+            check(owned25.lastCreatedGpuMode == false && owned25.surfaceCpuOnly)
+            checkMode(owned25, false, 0)
+            checkFrame(owned25, false)
+        }
 
         // API < 26 doFrame: native on_frame reselecting GPU never creates EGL.
         val api25FrameOnce = FrameProbe().apply {

@@ -395,7 +395,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private val presentDims = IntArray(2)
     private val pixelPaint = Paint().apply { isFilterBitmap = false }
 
-    /** Opt-in flag to enable GLES3 GPU instanced mode on view-owned sessions (CPU FB remains the default). */
+    /**
+     * Opt-in flag requesting GLES3 GPU instanced mode when this view creates its own session
+     * (CPU FB remains the default). It is read only at that creation: native may still select
+     * CPU, and sessions supplied through [attachNativeSession] keep the mode native selected.
+     */
     var preferGpuInstanced: Boolean = false
 
     private var gpuRenderer: BurinGpuPresenter? = null
@@ -505,7 +509,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * `burin_android_session_create(&cfg, &cb)`) to this view before or during surface setup.
      * Attaching `0L` with a previous session is an explicit final removal. Re-attaching the
      * current handle is idempotent unless its admission to the live surface was rejected,
-     * which it then retries.
+     * which it then retries. The session is presented in the mode native selected for it;
+     * [preferGpuInstanced] does not apply, and only API < 26 surfaces force CPU.
      */
     fun attachNativeSession(sessionHandle: Long, takeOwnership: Boolean = false) {
         val prev = nativeHandle
@@ -608,7 +613,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
             nativeLoadSystemFonts(handle)
             systemFontsLoaded = true
         }
-        val wantGpu = !cpuOnly && (preferGpuInstanced || nativeIsGpuMode(handle) == 1)
+        // Native owns the mode: preferGpuInstanced only requested it at view-owned creation,
+        // and switching a CPU session here would release the framebuffer its first frame draws.
+        val wantGpu = !cpuOnly && nativeIsGpuMode(handle) == 1
         // A retiring predecessor still owns EGL. doFrame creates the presenter once it retires.
         if (wantGpu && gpuRenderer == null) {
             if (!initGpuRenderer(handle, holder.surface)) {
@@ -1001,11 +1008,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
     }
 
+    // Presents a session native already put in GPU mode. Never selects GPU itself.
     private fun initGpuRenderer(handle: Long, surface: Surface): Boolean {
+        if (nativeIsGpuMode(handle) != 1) return false
         val vsSrc = nativeGetGles3VertexShader()
         val fsSrc = nativeGetGles3FragmentShader()
         if (vsSrc.isNullOrEmpty() || fsSrc.isNullOrEmpty()) return false
-        if (nativeIsGpuMode(handle) != 1 && nativeSetGpuMode(handle, true) != 0) return false
         val presenter = BurinGpuPresenter(surface, vsSrc, fsSrc)
         presenter.retired = { post { rendererRetired(presenter) } }
         gpuRenderer = presenter
