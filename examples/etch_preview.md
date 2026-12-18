@@ -15,6 +15,11 @@ Click **Save** for a single GET navigation. Use **Back** in the tester to return
 [HtmlSession](../src/etch_html.zig) keeps the source bytes, route history, field values and slide
 deadline in Zig/Wasm. Each attached viewer consumes its own updates. The browser adapter translates
 native events, fetches the next page, updates the addressed DOM and checks the rendered layers.
+A failed projection identifies the affected width. The other views keep receiving
+updates. On the next delivery Etch remounts the failed view and replays its
+current state. It rejects input from that view until delivery succeeds.
+[The Wasm test](../tests/etch_preview_wasm.mjs) exercises this with a failed
+field update, a late viewer and a delayed blur from the previous focus owner.
 [The Chromium trace](../tests/etch_preview.py) deliberately changes one caption to confirm that the
 tester reports a mismatch. [The hosted four-pane example](README.md#live-browser-demo) is a separate demo.
 
@@ -75,6 +80,8 @@ the generated Wasm, its returned content type and policy, and
 - The browser and Wasm share a 4 MiB transfer buffer. The UTF-8 bytes of
   the path (including query) and HTML must fit together. The same combined
   limit applies to a path and form body or a field key and value.
+  Each route including its query is limited to 2,048 UTF-8 bytes. The current
+  route plus 64 history entries can retain at most 130 KiB of route data.
 - The local host loads generated pages and CSS at startup, up to 16 MiB per file.
 - Focusing a field highlights the same control in the linked views. Only the
   originating view has keyboard focus, caret, selection, scroll and unfinished

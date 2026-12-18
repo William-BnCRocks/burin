@@ -164,6 +164,7 @@ jobs:
           zig build navigation verify-wasm -Dcomponent-app=examples/slides.zig -Dout-dir=slides -Dbase-path=./ -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/component_slides.py
           zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j2
+          node tests/etch_preview_wasm.mjs
           CHROME="$(command -v google-chrome)" python tests/etch_preview.py
           zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false -j2
           CHROME="$(command -v google-chrome)" python tests/navigation_images.py
