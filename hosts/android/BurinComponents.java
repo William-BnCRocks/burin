@@ -584,8 +584,10 @@ public final class BurinComponents extends ScrollView {
                 if (next != 0) {
                     openPopup();
                 } else {
+                    // Touch opens leave no native focus. Never let a container
+                    // pass focus to an arbitrary descendant such as an editor.
                     View target = canRestore(previousFocus) ? previousFocus : opener();
-                    if (canRestore(target) || findFocus() == null) target.requestFocus();
+                    if (canRestore(target)) target.requestFocus();
                     previousFocus = null;
                 }
             }

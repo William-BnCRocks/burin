@@ -213,9 +213,12 @@ public final class AndroidCommandsSmoke extends Activity {
                 if (remaining() == 0) throw new AssertionError("late detach cleared successor");
                 replaceRoot(false);
             } else {
+                // The focused launcher is the app's palette button, so the
+                // shortcut reports it as the opener instead of stale editor 3.
+                if (!opener(4).hasFocus()) throw new AssertionError("launcher focus");
                 modelFocus(3);
                 key(root, KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON);
-                if (modelGet(9) != 0) throw new AssertionError("shortcut kept stale model focus");
+                if (modelGet(9) != 4) throw new AssertionError("shortcut kept stale model focus");
                 root.post(this::details);
             }
         });
@@ -283,6 +286,20 @@ public final class AndroidCommandsSmoke extends Activity {
             key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
             if (modelGet(11) != 1) throw new AssertionError("inbox notice did not reuse ID 1");
             announcement(true);
+            // A touch open has no native focus. Closing must not move focus
+            // into the mounted tree when the opener is no longer visible.
+            View held = root.findFocus();
+            if (held != null) held.clearFocus();
+            if (root.findFocus() != null) throw new AssertionError("touch mode focus");
+            TextView touched = opener(4);
+            touched.performClick();
+            if (panel("popup") == null || modelGet(9) != 4)
+                throw new AssertionError("touch palette button");
+            touched.setVisibility(View.INVISIBLE);
+            key(panel("popup"), KeyEvent.KEYCODE_ESCAPE, 0);
+            if (panel("popup") != null || root.findFocus() != null)
+                throw new AssertionError("touch close focused a hidden opener or descendant");
+            touched.setVisibility(View.VISIBLE);
             android.util.Log.i("BurinSmoke", "Android commands passed");
             finish();
         });
