@@ -209,11 +209,19 @@ pub const ImageAtlas = struct {
     shelf_h: u32 = 0,
     generation: u32 = 1,
 
-    var next_img_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+    // Starts past the default field value so a fresh atlas's first mutation is observable.
+    var next_img_atlas_gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(2);
 
-    fn nextGeneration() u32 {
-        const g = next_img_atlas_gen.fetchAdd(1, .monotonic);
-        return if (g == 0) next_img_atlas_gen.fetchAdd(1, .monotonic) else g;
+    /// Returns a stamp that is nonzero and differs from `current`, including across wrap.
+    fn advanceGeneration(counter: *std.atomic.Value(u32), current: u32) u32 {
+        while (true) {
+            const g = counter.fetchAdd(1, .monotonic);
+            if (g != 0 and g != current) return g;
+        }
+    }
+
+    fn nextGeneration(self: *const ImageAtlas) u32 {
+        return advanceGeneration(&next_img_atlas_gen, self.generation);
     }
 
     pub fn reset(self: *ImageAtlas) void {
@@ -223,7 +231,8 @@ pub const ImageAtlas = struct {
         self.shelf_x = IMG_PADDING;
         self.shelf_y = IMG_PADDING;
         self.shelf_h = 0;
-        self.generation = nextGeneration();
+        // reset also initializes raw allocator storage. Never read the previous generation here.
+        self.generation = advanceGeneration(&next_img_atlas_gen, 1);
     }
 
     const LinearAxis = struct {
@@ -394,7 +403,7 @@ pub const ImageAtlas = struct {
             .h = height,
         };
         self.entry_count += 1;
-        self.generation = nextGeneration();
+        self.generation = self.nextGeneration();
         return &self.entries[idx];
     }
 };
@@ -526,6 +535,53 @@ test "ImageAtlas rejects invalid dimensions, stride, and truncated buffers witho
     try std.testing.expectEqual(@as(u16, 2), entry.w);
     try std.testing.expectEqual(@as(u16, 2), entry.h);
     try std.testing.expectEqual(@as(u32, 1), atlas.entry_count);
+}
+
+test "ImageAtlas first upload into a default atlas changes generation and pixels" {
+    const gpa = std.testing.allocator;
+    const atlas = try gpa.create(ImageAtlas);
+    defer gpa.destroy(atlas);
+    atlas.* = .{};
+
+    const before_gen = atlas.generation;
+    try std.testing.expect(before_gen != 0);
+    var px: [2 * 2 * 4]u8 = @splat(0xC3);
+    const entry = try atlas.uploadRgba(2, 2, &px);
+    try std.testing.expect(atlas.generation != 0);
+    try std.testing.expect(atlas.generation != before_gen);
+    const off = (@as(usize, entry.y) * @as(usize, IMG_ATLAS_W) + @as(usize, entry.x)) * 4;
+    try std.testing.expectEqual(@as(u8, 0xC3), atlas.pixels[off]);
+
+    // Duplicate uploads and rejections are no-ops for the generation.
+    const uploaded_gen = atlas.generation;
+    _ = try atlas.uploadRgba(2, 2, &px);
+    try std.testing.expectError(error.InvalidImageDimensions, atlas.uploadRgba(0, 2, &px));
+    try std.testing.expectEqual(uploaded_gen, atlas.generation);
+
+    // Reset clears pixels and still advances.
+    atlas.reset();
+    try std.testing.expect(atlas.generation != 0);
+    try std.testing.expect(atlas.generation != uploaded_gen);
+    try std.testing.expectEqual(@as(u8, 0), atlas.pixels[off]);
+    try std.testing.expectEqual(@as(u32, 0), atlas.entry_count);
+}
+
+test "ImageAtlas generation stamps skip zero and the current value across wrap" {
+    const default_gen = (ImageAtlas{}).generation;
+    // A counter in its initial state never hands out the default stamp first.
+    var fresh = std.atomic.Value(u32).init(2);
+    try std.testing.expectEqual(@as(u32, 3), ImageAtlas.advanceGeneration(&fresh, 2));
+    fresh.raw = 2;
+    const first = ImageAtlas.advanceGeneration(&fresh, default_gen);
+    try std.testing.expect(first != 0 and first != default_gen);
+    // Distinct atlases draw distinct stamps from one counter.
+    try std.testing.expect(ImageAtlas.advanceGeneration(&fresh, default_gen) != first);
+
+    // Wrap skips zero, and skips a stamp equal to the current one.
+    var wrap = std.atomic.Value(u32).init(std.math.maxInt(u32));
+    try std.testing.expectEqual(@as(u32, 1), ImageAtlas.advanceGeneration(&wrap, std.math.maxInt(u32)));
+    wrap.raw = 0;
+    try std.testing.expectEqual(@as(u32, 2), ImageAtlas.advanceGeneration(&wrap, 1));
 }
 
 test "computeFittedImageQuad honors source_aspect override with proportional UV cropping" {

@@ -40,12 +40,23 @@ logcat tag `BurinAtlasRT`.
 | recover | bind atlas C | recover palette |
 | hide_show | `GONE` then `VISIBLE` until the Surface is destroyed and recreated | recover palette |
 | resize | shrink the view to 70% height | recover palette, new geometry |
+| restore_size | return the view to full height (`MATCH_PARENT`) | recover palette, hide_show's size |
+| resize_again | shrink the view to 70% height again | recover palette, resize's size |
 | finish | `TERMINATED`, `destroy()`, then free the session and atlases | no leaked atlases |
 
 `regen` keeps instance bytes identical, so only the atlas generation can
 signal the change. B normally has the same regions and generation as A, so
 only handle identity distinguishes them. Retired atlases are overwritten with
 magenta before being freed, so a host still sampling them shows poison.
+
+The height thus goes 100% → 70% → 100% → 70%. `restore_size` and
+`resize_again` return to sizes already used, so agreement between view and
+Surface is not enough: the view and Surface width and height must equal
+exactly those captured by `hide_show` and `resize` respectively. They must
+also differ in height from the previous stage, come from the same foreground
+process with one live Surface, and pass the same atlas, binding and pixel
+checks as `resize`. `--skip-surface` omits `hide_show` and all three resize
+stages; the no-atlas control runs none of them.
 
 Fallback after unbinding: GPU samples an empty texture, so both quads show
 the background. CPU may do that too, or keep the legacy no-atlas path in which

@@ -17,14 +17,20 @@ from pathlib import Path
 TAG = "BurinAtlasRT"
 ACTION = "dev.burin.imageatlasruntime.STAGE"
 ACTIVITY = ".AtlasRuntimeActivity"
-STAGES = ("initial", "regen", "rebind", "unbind", "recover", "hide_show", "resize")
-SURFACE_STAGES = ("hide_show", "resize")
+STAGES = ("initial", "regen", "rebind", "unbind", "recover", "hide_show", "resize", "restore_size",
+          "resize_again")
+SURFACE_STAGES = ("hide_show", "resize", "restore_size", "resize_again")
 # Palette each stage must show; None means no atlas is bound.
 PALETTE = {"initial": "initial", "regen": "regen", "rebind": "rebind", "unbind": None,
-           "recover": "recover", "hide_show": "recover", "resize": "recover"}
+           "recover": "recover", "hide_show": "recover", "resize": "recover", "restore_size": "recover",
+           "resize_again": "recover"}
 # Fixture-owned atlases (created, live) after each stage, proving retirement really freed.
 ATLASES = {"initial": (1, 1), "regen": (1, 1), "rebind": (2, 1), "unbind": (2, 0),
-           "recover": (3, 1), "hide_show": (3, 1), "resize": (3, 1)}
+           "recover": (3, 1), "hide_show": (3, 1), "resize": (3, 1), "restore_size": (3, 1),
+           "resize_again": (3, 1)}
+# Stages that return to a size used before must report exactly the view and Surface dimensions
+# that earlier stage captured, not merely any size on which view and Surface agree.
+SAME_SIZE_AS = {"restore_size": "hide_show", "resize_again": "resize"}
 TOLERANCE = 2
 STABLE_CAPTURES = 2
 # The host clear color and an unpresented black surface.
@@ -209,7 +215,32 @@ def verify_pixels(dev, ack, stage, mode, deadline, screens, control=False):
             return result
 
 
-def check_ack(ack, stage, mode, previous):
+def check_size(ack, stage, previous, earlier):
+    """A return to an earlier size: same view and Surface dimensions, same live process and Surface."""
+    name = SAME_SIZE_AS[stage]
+    reference = earlier.get(name)
+    if reference is None:
+        raise Failure(f"{stage}: no {name} capture to compare the size against")
+    view, surface = ack["view"], ack["surface"]
+
+    def size(d):
+        return d["width"], d["height"]
+
+    if view["height"] == previous["view"]["height"]:
+        raise Failure(f"{stage}: view height stayed {view['height']}")
+    if size(view) != size(reference["view"]) or size(surface) != size(reference["surface"]):
+        raise Failure(f"{stage}: view {size(view)} and surface {size(surface)} differ from {name}'s "
+                      f"view {size(reference['view'])} and surface {size(reference['surface'])}")
+    if size(surface) != size(view):
+        raise Failure(f"{stage}: surface {size(surface)} does not match view {size(view)}")
+    if ack["pid"] != reference["pid"] or not ack["foreground"]:
+        raise Failure(f"{stage}: process {ack['pid']} (foreground {ack['foreground']}) is not "
+                      f"{name}'s foreground process {reference['pid']}")
+    if surface["creates"] - surface["destroys"] != 1:
+        raise Failure(f"{stage}: no single live surface ({surface})")
+
+
+def check_ack(ack, stage, mode, previous, earlier=None):
     if not ack["ok"]:
         raise Failure(f"{stage}: fixture reported {ack['error']}")
     if ack.get("presentationError"):
@@ -234,6 +265,8 @@ def check_ack(ack, stage, mode, previous):
                               or ack["surface"]["height"] != ack["view"]["height"]):
         raise Failure(f"{stage}: view/surface not resized ({previous['view']} -> {ack['view']}, "
                       f"surface {ack['surface']})")
+    if stage in SAME_SIZE_AS:
+        check_size(ack, stage, previous, earlier or {})
     if stage == "regen" and native["generations"] == previous["native"]["generations"]:
         raise Failure(f"{stage}: atlas generation did not advance")
 
@@ -312,7 +345,7 @@ def run_mode(dev, args, mode, nonce, out):
         record["start"] = start.strip().splitlines()
         if "Error" in start or "Status: ok" not in start:
             raise Failure(f"activity did not start: {start.strip()}")
-        previous = None
+        previous, earlier = None, {}
         for seq, stage in enumerate(stages):
             entry = {"stage": stage, "seq": seq}
             record["stages"].append(entry)
@@ -325,7 +358,7 @@ def run_mode(dev, args, mode, nonce, out):
             if control:
                 check_control_ack(ack, stage)
             else:
-                check_ack(ack, stage, mode, previous)
+                check_ack(ack, stage, mode, previous, earlier)
             if stage == "rebind":
                 entry["generation_matches_replaced_atlas"] = \
                     ack["native"]["generations"] == previous["native"]["generations"]
@@ -336,7 +369,7 @@ def run_mode(dev, args, mode, nonce, out):
                     entry["pixels"] = e.args[1]
                 raise
             entry["result"] = "pass"
-            previous = ack
+            previous = earlier[stage] = ack
         seq = len(stages)
         broadcast(dev, args.package, nonce, "finish", seq)
         ack = wait_ack(dev, args.package, nonce, mode, seq, time.monotonic() + args.stage_timeout)

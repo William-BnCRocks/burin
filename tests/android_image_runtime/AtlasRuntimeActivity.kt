@@ -200,16 +200,8 @@ class AtlasRuntimeActivity : Activity() {
                 }
                 view.visibility = View.GONE
             }
-            "resize" -> {
-                val target = root.height * 7 / 10
-                if (target <= 0 || target == view.height) {
-                    ack(stage, seq, "cannot resize from ${view.height} to $target")
-                    return
-                }
-                await(stage, seq) { surfaceHeight == target && view.height == target }
-                view.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, target,
-                    Gravity.CENTER)
-            }
+            "resize", "resize_again" -> resize(stage, seq, root.height * 7 / 10)
+            "restore_size" -> resize(stage, seq, root.height, FrameLayout.LayoutParams.MATCH_PARENT)
             "finish" -> {
                 val before = gpuDiagnostic(stage)
                 val result = teardown()
@@ -245,6 +237,18 @@ class AtlasRuntimeActivity : Activity() {
         bound = next
         val retired = if (previous == 0L) 0 else AtlasNative.retire(fixture, previous)
         ack(stage, seq, if (retired == 0) null else "retire returned $retired")
+    }
+
+    // Requests layout height (pixels or MATCH_PARENT) and settles only once both the view and its
+    // Surface report exactly target pixels.
+    private fun resize(stage: String, seq: Int, target: Int, height: Int = target) {
+        if (target <= 0 || target == view.height) {
+            ack(stage, seq, "cannot resize from ${view.height} to $target")
+            return
+        }
+        await(stage, seq) { surfaceHeight == target && view.height == target }
+        view.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, height,
+            Gravity.CENTER)
     }
 
     private fun await(stage: String, seq: Int, ready: () -> Boolean) {
