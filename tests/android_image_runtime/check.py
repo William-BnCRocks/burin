@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import secrets
+import signal
 import struct
 import subprocess
 import sys
@@ -58,6 +59,66 @@ PAGE_16K = 16384
 
 class Failure(Exception):
     pass
+
+
+class Interrupted(BaseException):
+    """SIGTERM or SIGINT. Not a Failure, so run_mode cannot absorb it and every cleanup unwinds."""
+
+
+class _Signals:
+    shield = 0
+    pending = None
+    raised = False
+
+
+def _on_signal(signum, frame):
+    if _Signals.raised or _Signals.pending:
+        return  # Already unwinding: a repeated signal must not cut cleanup short.
+    if _Signals.shield:
+        _Signals.pending = signum
+        return
+    _Signals.raised = True
+    raise Interrupted(signum)
+
+
+@contextlib.contextmanager
+def shielded():
+    """Defers SIGTERM/SIGINT until an install or uninstall has finished and been recorded."""
+    _Signals.shield += 1
+    try:
+        yield
+    finally:
+        _Signals.shield -= 1
+        if not _Signals.shield and _Signals.pending and not _Signals.raised:
+            _Signals.raised = True
+            raise Interrupted(_Signals.pending)
+
+
+@contextlib.contextmanager
+def interruptible():
+    """Turns SIGTERM and SIGINT into Interrupted for the duration, then restores the handlers."""
+    _Signals.shield, _Signals.pending, _Signals.raised = 0, None, False
+    previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+
+
+def apk_package(aapt, apk):
+    """The manifest package of apk from `aapt dump badging` (aapt or aapt2). Fails closed."""
+    try:
+        p = subprocess.run([aapt, "dump", "badging", apk], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Failure(f"aapt dump badging failed: {e}") from None
+    if p.returncode != 0:
+        raise Failure(f"aapt dump badging exited {p.returncode}: {p.stderr.decode(errors='replace').strip()}")
+    names = re.findall(r"^package: name='([^']+)'", p.stdout.decode(errors="replace"), re.M)
+    if len(names) != 1:
+        raise Failure(f"aapt dump badging reported {len(names)} package names, expected one")
+    return names[0]
 
 
 def target_problem(serial, props, lab, devpath=""):
@@ -129,22 +190,28 @@ def package_present(dev, package):
 @contextlib.contextmanager
 def fresh_install(dev, package, apk, record):
     """Installs only when package is absent, never replacing (-R), and uninstalls exactly an
-    install this call completed, even when the following presence check faults."""
+    install this call completed, even when the following presence check faults. A signal during
+    install or uninstall is deferred until that call returns, then unwinds through the cleanup."""
     if package_present(dev, package):
         raise Failure(f"{package} is already installed; refusing to replace it (remove it by hand)")
     record["install_flags"] = list(INSTALL_FLAGS)
-    dev.run("install", *INSTALL_FLAGS, apk, timeout=300)
-    record["installed_by_run"], record["uninstalled"] = True, False
+    installed = False
     try:
+        with shielded():
+            dev.run("install", *INSTALL_FLAGS, apk, timeout=300)
+            installed = True
+            record["installed_by_run"], record["uninstalled"] = True, False
         if not package_present(dev, package):
             raise Failure(f"install reported success but {package} is absent")
         yield
     finally:
-        try:
-            dev.run("uninstall", package, timeout=120)
-            record["uninstalled"] = not package_present(dev, package)
-        except Failure as e:
-            record["uninstall_error"] = e.args[0]
+        if installed:
+            with shielded():
+                try:
+                    dev.run("uninstall", package, timeout=120)
+                    record["uninstalled"] = not package_present(dev, package)
+                except Failure as e:
+                    record["uninstall_error"] = e.args[0]
 
 
 def scrub(value, serial):
@@ -540,6 +607,7 @@ def main():
     parser.add_argument("--out")
     parser.add_argument("--package")
     parser.add_argument("--apk")
+    parser.add_argument("--aapt", help="aapt or aapt2 used to read the --apk manifest package before --install")
     parser.add_argument("--lab-arm64", action="store_true",
                         help="target a named physical arm64-v8a lab unit instead of an emulator")
     parser.add_argument("--preflight", action="store_true",
@@ -559,8 +627,8 @@ def main():
         return 1 if problem else 0
     if not (args.adb and args.serial and args.package and (args.out or args.preflight)):
         parser.error("--adb, --serial, --package and --out are required")
-    if args.install and not args.apk:
-        parser.error("--install requires --apk")
+    if args.install and not (args.apk and args.aapt):
+        parser.error("--install requires --apk and --aapt")
     if args.lab_arm64 and (args.package != PACKAGE or not (args.install or args.preflight)):
         # Only a fixture install made by this run may be started, force-stopped or removed.
         parser.error(f"--lab-arm64 requires --package {PACKAGE} and --install")
@@ -599,35 +667,44 @@ def main():
     if args.apk:
         evidence["apk_sha256"] = hashlib.sha256(Path(args.apk).read_bytes()).hexdigest()
     status = 1
-    try:
-        verify_target(dev, args.lab_arm64)
-        evidence["device"] = {k: dev.prop(k) for k in
-                              ("ro.build.version.sdk", "ro.product.model", "ro.product.cpu.abi",
-                               "ro.build.fingerprint")}
-        with contextlib.ExitStack() as stack:
+    with interruptible():
+        try:
             if args.install:
-                stack.enter_context(fresh_install(dev, args.package, args.apk, evidence))
-            for mode in modes:
-                verify_target(dev, args.lab_arm64)
-                record = run_mode(dev, args, mode, nonce, out)
-                evidence["modes"][mode] = record
-                label = f"{mode}-control" if args.control_no_atlas else mode
-                with open(out / "logs" / f"{label}-stages.jsonl", "w") as f:
-                    for entry in record["stages"]:
-                        f.write(json.dumps(redact(entry)) + "\n")
-        if args.install and not evidence.get("uninstalled"):
-            raise Failure(f"could not uninstall {args.package} after the run")
-        planned = sum(r["stages_planned"] for r in evidence["modes"].values())
-        executed = sum(r["stages_executed"] for r in evidence["modes"].values())
-        evidence["checks_planned"], evidence["checks_executed"] = planned, executed
-        passed = (len(evidence["modes"]) == len(modes) and executed > 0 and executed == planned and
-                  all(r["result"] == "pass" for r in evidence["modes"].values()))
-        evidence["result"] = "pass" if passed else "fail"
-        status = 0 if passed else 1
-    except Failure as e:
-        evidence["error"] = e.args[0]
-    finally:
-        (out / "evidence.json").write_text(json.dumps(redact(evidence), indent=2) + "\n")
+                # Only the package that cleanup will remove may be installed: check the manifest first.
+                evidence["apk_package"] = apk_package(args.aapt, args.apk)
+                if evidence["apk_package"] != args.package:
+                    raise Failure(f"APK manifest package {evidence['apk_package']!r} is not {args.package}")
+            verify_target(dev, args.lab_arm64)
+            evidence["device"] = {k: dev.prop(k) for k in
+                                  ("ro.build.version.sdk", "ro.product.model", "ro.product.cpu.abi",
+                                   "ro.build.fingerprint")}
+            with contextlib.ExitStack() as stack:
+                if args.install:
+                    stack.enter_context(fresh_install(dev, args.package, args.apk, evidence))
+                for mode in modes:
+                    verify_target(dev, args.lab_arm64)
+                    record = run_mode(dev, args, mode, nonce, out)
+                    evidence["modes"][mode] = record
+                    label = f"{mode}-control" if args.control_no_atlas else mode
+                    with open(out / "logs" / f"{label}-stages.jsonl", "w") as f:
+                        for entry in record["stages"]:
+                            f.write(json.dumps(redact(entry)) + "\n")
+            if args.install and not evidence.get("uninstalled"):
+                raise Failure(f"could not uninstall {args.package} after the run")
+            planned = sum(r["stages_planned"] for r in evidence["modes"].values())
+            executed = sum(r["stages_executed"] for r in evidence["modes"].values())
+            evidence["checks_planned"], evidence["checks_executed"] = planned, executed
+            passed = (len(evidence["modes"]) == len(modes) and executed > 0 and executed == planned and
+                      all(r["result"] == "pass" for r in evidence["modes"].values()))
+            evidence["result"] = "pass" if passed else "fail"
+            status = 0 if passed else 1
+        except Failure as e:
+            evidence["error"] = e.args[0]
+        except Interrupted as e:
+            evidence["error"] = f"interrupted by {signal.Signals(e.args[0]).name}"
+            status = 128 + e.args[0]
+        finally:
+            (out / "evidence.json").write_text(json.dumps(redact(evidence), indent=2) + "\n")
     for mode, record in evidence["modes"].items():
         print(redact(f"{mode}: {record['result']} ({record['stages_executed']}/{record['stages_planned']} "
                      f"stages)" + (f" - {record['error']}" if "error" in record else "")))

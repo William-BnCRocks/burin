@@ -6,11 +6,17 @@ By default the test runs on one explicitly named x86_64 emulator running
 API 35 or later. The ARM64 section covers building without a device and
 testing on a dedicated physical lab unit.
 
+For a reproducible build, use Zig 0.17.1, JDK 17, Android platform 35,
+Build Tools 36.0.0 and matching Kotlin compiler and standard library
+versions (2.1.21). This combination lets D8 read and write Kotlin metadata.
+Select the Build Tools directory explicitly when several versions coexist.
+
 ```sh
 ADB_SERVER_SOCKET=tcp:127.0.0.1:5037 \
 KOTLIN_COMPILE=/path/to/kotlinc KOTLIN_STDLIB=/path/to/kotlin-stdlib.jar \
 sh tests/android_image_runtime/run.sh --serial emulator-5554 --out /tmp/atlas-run \
-    --sdk "$ANDROID_HOME" --java-home /path/to/jdk-17 --zig /path/to/zig
+    --sdk "$ANDROID_HOME" --build-tools "$ANDROID_HOME/build-tools/36.0.0" \
+    --java-home /path/to/jdk-17 --zig /path/to/zig
 ```
 
 `sh tests/android_image_runtime/run.sh --help` lists every option. The script
@@ -24,9 +30,20 @@ appeared after the absence check. Only an install that this run completed is
 uninstalled. Cleanup also covers a failed post-install presence check.
 `evidence.json` records `installed_by_run`, `uninstalled` and any
 `uninstall_error`, and a failed uninstall fails the run.
+Before installing, the checker reads the signed APK with `aapt dump badging`.
+The build passes the same `aapt2` or `aapt` executable it used to package
+the fixture. The check requires exactly one manifest package matching
+`--package`. Missing tools, malformed output and mismatches fail the run.
+
+On SIGTERM or Ctrl-C the checker finishes any active installation or
+uninstallation, cleans up its fixture and records the interruption in
+`evidence.json`. It returns 143 for SIGTERM or 130 for SIGINT. Forced
+termination with SIGKILL prevents cleanup.
+
 Scratch files live in `OUT/tmp` and are removed unless `--keep-build` is set.
 Calling `check.py --apk` without `--install` drives an emulator whose fixture
-was installed externally. It leaves the installation in place.
+was installed externally. It leaves the installation in place and needs no
+`--aapt`.
 
 ## ABIs, build-only and physical lab units
 
@@ -76,7 +93,11 @@ selection including `get-devpath`, `run.sh` argument refusals before any adb
 call, lab argument refusals, refusal of a preexisting package, the literal
 `-R` install, cleanup after a faulting presence check, failed cleanup failing
 the run, lab evidence without serial, logcat or screenshots for a digits-only
-serial, and the 16 KiB ELF check.
+serial, the 16 KiB ELF check, and refusal of a wrong, unreadable or
+ambiguous APK manifest package (fake aapt) before any adb call. They also
+send SIGTERM and SIGINT to a separate `check.py` process during a hanging fake
+`am start`, and SIGTERM during a slow fake install. Each case must exit
+unsuccessfully and uninstall exactly once.
 The script fails up front if the tree lacks `BurinHostView.setImageAtlas` or
 `burin_android_session_set_image_atlas`.
 

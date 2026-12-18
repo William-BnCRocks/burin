@@ -172,9 +172,11 @@ echo "==> classes.dex" >&2
 
 echo "==> APK" >&2
 if [ -x "$bt/aapt2" ]; then
-    "$bt/aapt2" link -o "$tmp/unsigned.apk" -I "$jar" --manifest "$here/AndroidManifest.xml" </dev/null
+    aapt=$bt/aapt2
+    "$aapt" link -o "$tmp/unsigned.apk" -I "$jar" --manifest "$here/AndroidManifest.xml" </dev/null
 elif [ -x "$bt/aapt" ]; then
-    "$bt/aapt" package -f -M "$here/AndroidManifest.xml" -I "$jar" -F "$tmp/unsigned.apk" </dev/null
+    aapt=$bt/aapt
+    "$aapt" package -f -M "$here/AndroidManifest.xml" -I "$jar" -F "$tmp/unsigned.apk" </dev/null
 else
     die "missing $bt/aapt2 and $bt/aapt"
 fi
@@ -199,9 +201,11 @@ if [ "$build_only" = 1 ]; then
     exit 0
 fi
 
-# check.py installs with -R only if $pkg is absent and uninstalls only what it installed.
+# check.py reads the APK manifest package with $aapt (dump badging), installs with -R only if
+# $pkg is absent and matches it, and uninstalls only what it installed.
 echo "==> install and run" >&2
 set -- --adb "$adb" --serial "$serial" --out "$out" --package "$pkg" --apk "$tmp/signed.apk" --install \
+    --aapt "$aapt" \
     --modes "$modes" --stage-timeout "$stage_timeout" $lab_flag
 if [ "$skip_surface" = 1 ]; then set -- "$@" --skip-surface; fi
 if [ "$control" = 1 ]; then set -- "$@" --control-no-atlas; fi

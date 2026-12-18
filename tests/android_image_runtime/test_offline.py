@@ -7,10 +7,12 @@ import importlib.util
 import io
 import json
 import os
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -38,14 +40,26 @@ case "$*" in
     *" shell getprop "*) sed -n "s/^$last=//p" "$FAKE_DIR/props"; exit 0 ;;
     *"pm list packages"*) [ -f "$FAKE_DIR/list_fail" ] && exit 1
         [ -f "$FAKE_DIR/present" ] && echo "package:%s"; exit 0 ;;
-    *" install "*) [ -n "$FAKE_INSTALL_FAIL" ] && exit 1; touch "$FAKE_DIR/present"
+    *" install "*) [ -n "$FAKE_INSTALL_FAIL" ] && exit 1
+        [ -n "$FAKE_SLOW_INSTALL" ] && { touch "$FAKE_DIR/installing"; sleep 1; }; touch "$FAKE_DIR/present"
         [ -n "$FAKE_LIST_FAIL_AFTER_INSTALL" ] && touch "$FAKE_DIR/list_fail"; exit 0 ;;
     *" uninstall "*) [ -n "$FAKE_UNINSTALL_FAIL" ] && exit 1; rm -f "$FAKE_DIR/present"; exit 0 ;;
+    *" shell am start "*) [ -n "$FAKE_HANG_ON_START" ] && { touch "$FAKE_DIR/started"; exec sleep 30; } ;;
 esac
 echo "error: device '$2' refused" >&2
 exit 1
 """ % PKG
-FAKE_ENV = ("FAKE_INSTALL_FAIL", "FAKE_LIST_FAIL_AFTER_INSTALL", "FAKE_UNINSTALL_FAIL")
+# Prints a badging line naming $FAKE_AAPT_PACKAGE (default the fixture), or $FAKE_AAPT_OUTPUT verbatim.
+FAKE_AAPT = """#!/bin/sh
+echo "aapt $*" >> "$FAKE_DIR/aapt_log"
+[ "$1 $2" = "dump badging" ] || exit 2
+[ -n "$FAKE_AAPT_FAIL" ] && exit 1
+if [ -n "$FAKE_AAPT_OUTPUT" ]; then printf '%%s\\n' "$FAKE_AAPT_OUTPUT"; exit 0; fi
+echo "package: name='${FAKE_AAPT_PACKAGE:-%s}' versionCode='1' versionName='1'"
+echo "sdkVersion:'30'"
+""" % PKG
+FAKE_ENV = ("FAKE_INSTALL_FAIL", "FAKE_LIST_FAIL_AFTER_INSTALL", "FAKE_UNINSTALL_FAIL", "FAKE_SLOW_INSTALL",
+            "FAKE_HANG_ON_START", "FAKE_AAPT_FAIL", "FAKE_AAPT_OUTPUT", "FAKE_AAPT_PACKAGE")
 
 
 class Target(unittest.TestCase):
@@ -101,10 +115,18 @@ class Elf(unittest.TestCase):
 @unittest.skipIf(os.name == "nt", "fake adb is a POSIX shell script")
 class FakeAdb(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.dir = Path(scratch.name)
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
         self.adb = self.dir / "adb"
         self.adb.write_text(FAKE_ADB)
         self.adb.chmod(0o755)
+        self.aapt = self.dir / "aapt2"
+        self.aapt.write_text(FAKE_AAPT)
+        self.aapt.chmod(0o755)
         self.apk = self.dir / "x.apk"
         self.apk.write_bytes(b"apk")
         os.environ["FAKE_DIR"] = str(self.dir)
@@ -124,10 +146,14 @@ class FakeAdb(unittest.TestCase):
     def touched(self, *words):
         return [c for c in self.calls() if any(w in c.split() for w in words)]
 
-    def main(self, serial, *args, lab=True):
+    def argv(self, serial, *args, lab=True, aapt=True):
+        return ["--adb", str(self.adb), "--serial", serial, "--out", str(self.dir / "out"), "--apk", str(self.apk),
+                "--modes", "gpu", "--stage-timeout", "1", *(["--lab-arm64"] if lab else []),
+                *(["--aapt", str(self.aapt)] if aapt else []), *args]
+
+    def main(self, serial, *args, lab=True, aapt=True):
         out = self.dir / "out"
-        argv = ["check.py", "--adb", str(self.adb), "--serial", serial, "--out", str(out), "--apk", str(self.apk),
-                "--modes", "gpu", "--stage-timeout", "1", *(["--lab-arm64"] if lab else []), *args]
+        argv = ["check.py", *self.argv(serial, *args, lab=lab, aapt=aapt)]
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             status = check.main()
@@ -217,12 +243,79 @@ class FakeAdb(unittest.TestCase):
         self.assertIn("'<lab-unit>'", evidence["modes"]["gpu"]["error"])
         self.assertNotIn("'2'", text)
         self.assertTrue(evidence["installed_by_run"] and evidence["uninstalled"])
+        self.assertEqual(evidence["apk_package"], PKG)
         self.assertFalse((out / "screens").exists())
         self.assertFalse(list((out / "logs").glob("*logcat*")))
         self.assertFalse([c for c in self.calls() if "logcat" in c and "threadtime" in c])
         calls = self.calls()
         install = calls.index(f"-s 2 install --no-incremental -R {self.apk}")
         self.assertFalse([c for c in calls[:install] if "force-stop" in c or " am " in f" {c} "])
+
+    def test_install_needs_fixture_manifest_before_any_adb_call(self):
+        self.props(EMULATOR)
+        with self.assertRaises(SystemExit):
+            self.main("emulator-5554", "--package", PKG, "--install", lab=False, aapt=False)
+        cases = [({"FAKE_AAPT_PACKAGE": "com.example.other"}, "manifest package 'com.example.other'"),
+                 ({"FAKE_AAPT_FAIL": "1"}, "exited 1"),
+                 ({"FAKE_AAPT_OUTPUT": "sdkVersion:'30'"}, "0 package names"),
+                 ({"FAKE_AAPT_OUTPUT": f"package: name='{PKG}'\npackage: name='x'"}, "2 package names"),
+                 ({"missing": "1"}, "dump badging failed")]
+        for env, error in cases:
+            for lab, serial in ((False, "emulator-5554"), (True, "LAB123")):
+                with self.subTest(env=env, lab=lab), mock.patch.dict(os.environ, env):
+                    if "missing" in env:
+                        self.aapt.rename(self.dir / "gone")
+                    try:
+                        status, out, text = self.main(serial, "--package", PKG, "--install", lab=lab)
+                    finally:
+                        if "missing" in env:
+                            (self.dir / "gone").rename(self.aapt)
+                    self.assertEqual(status, 1)
+                    self.assertIn(error, json.loads(text)["error"])
+        self.assertEqual(self.calls(), [])
+
+    def terminate_during(self, marker, signum=signal.SIGTERM):
+        """Runs check.py in its own process, signals only that process once marker appears."""
+        self.props(EMULATOR)
+        (self.dir / "log").unlink(missing_ok=True)
+        proc = subprocess.Popen([sys.executable, "-I", "-B", str(HERE / "check.py"),
+                                 *self.argv("emulator-5554", "--package", PKG, "--install", lab=False)],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 20
+            while not (self.dir / marker).exists():
+                self.assertIsNone(proc.poll(), f"check.py exited before {marker}")
+                self.assertLess(time.monotonic(), deadline, f"no {marker} within 20 s")
+                time.sleep(0.02)
+            proc.send_signal(signum)
+            proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+        (self.dir / marker).unlink()
+        return proc.returncode, json.loads((self.dir / "out" / "evidence.json").read_text())
+
+    def test_signal_during_active_run_unwinds_through_cleanup(self):
+        os.environ["FAKE_HANG_ON_START"] = "1"
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name):
+                status, evidence = self.terminate_during("started", signum)
+                self.assertEqual(status, 128 + signum)
+                self.assertEqual(evidence["error"], f"interrupted by {signum.name}")
+                self.assertEqual(evidence["result"], "fail")
+                self.assertTrue(evidence["installed_by_run"] and evidence["uninstalled"])
+                self.assertEqual(len(self.touched("uninstall")), 1)
+                self.assertFalse((self.dir / "present").exists())
+
+    def test_sigterm_while_installing_still_uninstalls(self):
+        os.environ["FAKE_SLOW_INSTALL"] = "1"
+        status, evidence = self.terminate_during("installing")
+        self.assertEqual(status, 128 + signal.SIGTERM)
+        self.assertTrue(evidence["installed_by_run"] and evidence["uninstalled"])
+        self.assertEqual(len(self.touched("uninstall")), 1)
+        self.assertFalse(self.touched("start"))
+        self.assertFalse((self.dir / "present").exists())
 
     def run_sh(self, *args):
         return subprocess.run(["sh", str(HERE / "run.sh"), "--adb", str(self.adb), *args],
