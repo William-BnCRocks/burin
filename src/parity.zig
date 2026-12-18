@@ -270,7 +270,10 @@ pub fn rasterizeContinuousPremulRefOps(
             var acc = clear_pm;
             var pix_ops: BlendOps = .{};
 
-            for (instances) |inst| {
+            for (instances) |*raw| {
+                // Share only the logical-to-physical geometry conversion. Keep the
+                // unit-scale path free of repeated validation for every pixel.
+                const inst = if (fb.scale_factor == 1) raw.* else cpu_raster.tryScaleInstanceForFb(raw, fb.scale_factor) orelse continue;
                 const rx: f64 = inst.rect[0];
                 const ry: f64 = inst.rect[1];
                 const rw: f64 = inst.rect[2];
@@ -332,8 +335,11 @@ pub fn rasterizeContinuousPremulRefOps(
                     const sd = sdRoundedBoxF64(sx - cx, sy - cy, half_w, half_h, r);
                     const cov = clamp01F64(0.5 - sd);
                     if (cov <= 0.001) continue;
-                    const tx = clamp01F64((sx - rx) / rw);
-                    const ty = clamp01F64((sy - ry) / rh);
+                    // Limits are distances from the fitted quad edges, before
+                    // mapping through the (possibly cropped) atlas UV box.
+                    const taps: [4]f32 = if (inst.flags & instance.Instance.FLAG_IMAGE_TAPS != 0) inst.shadow_rgba else @splat(0);
+                    const tx = @min(@max(clamp01F64((sx - rx) / rw), taps[0]), 1.0 - @as(f64, taps[2]));
+                    const ty = @min(@max(clamp01F64((sy - ry) / rh), taps[1]), 1.0 - @as(f64, taps[3]));
                     const sampled = if (image_atlas) |ia|
                         sampleImageAtlasBilinearF64(ia, uv_min_x + (uv_max_x - uv_min_x) * tx, uv_min_y + (uv_max_y - uv_min_y) * ty)
                     else
@@ -1169,4 +1175,92 @@ test "continuous reference op counts drive a strict 1 LSB per blend operation bu
     try std.testing.expect(!beyond.passed);
     try std.testing.expectEqual(@as(u32, 1), beyond.over_budget_pixels);
     try std.testing.expectEqual(@as(u8, 1), beyond.max_excess);
+}
+
+test "continuous reference scales clipped rounded geometry and blend counts" {
+    const logical = [_]instance.Instance{
+        .{
+            .kind = @backingInt(instance.Kind.rect),
+            .rect = .{ 1, 1, 5, 5 },
+            .radii = @splat(2),
+            .fill_rgba = .{ 1, 0, 0, 1 },
+            .border_rgba = .{ 0, 1, 0, 1 },
+            .border_width = 1,
+        },
+        .{
+            .kind = @backingInt(instance.Kind.image),
+            .rect = .{ 3, 3, 5, 5 },
+            .radii = .{ 0, 0, 1, 1 },
+            .shadow_offset_x = 2,
+            .fill_rgba = @splat(1),
+            .border_rgba = .{ 0, 0, 1, 1 },
+            .border_width = 1,
+            .flags = instance.Instance.FLAG_CLIP_ENABLED | instance.Instance.FLAG_BLEND_MULTIPLY,
+            .clip_rect = .{ 3, 3, 4, 4 },
+        },
+    };
+    var physical = logical;
+    physical[0].rect = .{ 2, 2, 10, 10 };
+    physical[0].radii = @splat(4);
+    physical[0].border_width = 2;
+    physical[1].rect = .{ 6, 6, 10, 10 };
+    physical[1].shadow_offset_x = 4;
+    physical[1].border_width = 2;
+    physical[1].clip_rect = .{ 6, 6, 8, 8 };
+
+    var expected: [16 * 16 * 4]u8 = undefined;
+    var actual: [expected.len]u8 = undefined;
+    var expected_ops: [16 * 16]BlendOps = undefined;
+    var actual_ops: [expected_ops.len]BlendOps = undefined;
+    var plain = cpu_raster.Framebuffer.init(16, 16, &expected);
+    try rasterizeContinuousPremulRefOps(&plain, &expected_ops, &physical, @splat(0), null);
+    for ([_]f32{ 1, 2 }) |scale| {
+        var fb = cpu_raster.Framebuffer.initScaled(16, 16, scale, &actual);
+        try rasterizeContinuousPremulRefOps(&fb, &actual_ops, if (scale == 1) &physical else &logical, @splat(0), null);
+        try std.testing.expectEqualSlices(u8, &expected, &actual);
+        try std.testing.expectEqualSlices(BlendOps, &expected_ops, &actual_ops);
+    }
+}
+
+test "continuous reference isolates magnified sprite taps and preserves raw filtering" {
+    const ia = try std.testing.allocator.create(image_atlas_mod.ImageAtlas);
+    defer std.testing.allocator.destroy(ia);
+    ia.reset();
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    const sheet = try ia.uploadRgba(2, 2, &(red ++ red ++ red ++ blue));
+    var cell = sheet.*;
+    cell.x += 1;
+    cell.y += 1;
+    cell.w = 1;
+    cell.h = 1;
+    cell.sprite = true;
+    var pixels: [8 * 4 * 4]u8 = undefined;
+    for ([_]f32{ 1, 2 }) |scale| {
+        var fb = cpu_raster.Framebuffer.initScaled(8, 4, scale, &pixels);
+        for ([_]image_atlas_mod.ImageFit{ .stretch, .cover }) |fit| {
+            const quad = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 8 / scale, 4 / scale }, &cell, fit);
+            const sprite = quad.toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+            try rasterizeContinuousPremulRef(&fb, &.{sprite}, @splat(0), ia);
+            for (0..32) |i| try std.testing.expectEqual(blue, pixels[i * 4 ..][0..4].*);
+            var cpu_pixels: [pixels.len]u8 = undefined;
+            var cpu = cpu_raster.Framebuffer.initScaled(8, 4, scale, &cpu_pixels);
+            cpu_raster.rasterizeWithAtlases(&cpu, &.{sprite}, @splat(0), null, ia, null);
+            try std.testing.expectEqualSlices(u8, &cpu_pixels, &pixels);
+        }
+    }
+    var plain = cpu_raster.Framebuffer.init(8, 4, &pixels);
+    var raw = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 8, 4 }, sheet, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    raw.shadow_rgba = @splat(0.5);
+    try rasterizeContinuousPremulRef(&plain, &.{raw}, @splat(0), ia);
+    // Bottom row, x=3 maps 3/8 of the way from red to blue.
+    try std.testing.expectEqual([4]u8{ 159, 0, 96, 255 }, pixels[27 * 4 ..][0..4].*);
+
+    // Fractional supplied bounds select [3/8, 5/8] in x. On the
+    // bottom row these endpoints give blue weights of 1/4 and 3/4.
+    raw.flags |= instance.Instance.FLAG_IMAGE_TAPS;
+    raw.shadow_rgba = .{ 0.375, 0, 0.375, 0 };
+    try rasterizeContinuousPremulRef(&plain, &.{raw}, @splat(0), ia);
+    try std.testing.expectEqual([4]u8{ 191, 0, 64, 255 }, pixels[24 * 4 ..][0..4].*);
+    try std.testing.expectEqual([4]u8{ 64, 0, 191, 255 }, pixels[31 * 4 ..][0..4].*);
 }
