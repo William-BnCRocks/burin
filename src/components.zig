@@ -1783,6 +1783,7 @@ test "viewport ranges never hide validation or passwords inside a submittable fo
     for (cases) |case| {
         const app: App = .{ .name = "Forms", .pages = &.{.{ .path = "/", .title = "Home", .children = case.children }} };
         if (case.err) |err| try t.expectError(err, validate(app)) else try validate(app);
+    }
 }
 
 test "apps own every visible control and the app root has no implicit chrome" {
