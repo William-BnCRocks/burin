@@ -101,6 +101,7 @@ xcrun() {
             echo "0A1B2C3D-0000-4000-8000-000000000004 $2x" >>"$devices"
             case $create_mode in
                 nocommit) ;;
+                baddash) echo "0A1B2C3D-0000-4000-8000-0000000-C0DE $2" >>"$devices" ;;
                 badid) echo '$(touch${IFS}pwned)' "$2" >>"$devices" ;;
                 dup) printf '%s\n' "0A1B2C3D-0000-4000-8000-00000000C0DF $2" "$mine $2" >>"$devices" ;;
                 *) echo "$mine $2" >>"$devices" ;;
@@ -205,4 +206,5 @@ create_check nouuid 9 2 "$deleted" 'FAIL delete private simulator 0A1B2C3D-0000-
 create_check nocommit 0 2 $'list\ncreate\nlist-devices' 'no private simulator named burin-ios-'
 create_check dup 0 2 $'list\ncreate\nlist-devices' 'FAIL UNKNOWN whether private simulator burin-ios-'
 create_check badid 0 2 $'list\ncreate\nlist-devices' 'FAIL UNKNOWN whether private simulator burin-ios-'
+create_check baddash 0 2 $'list\ncreate\nlist-devices' 'FAIL UNKNOWN whether private simulator burin-ios-'
 create_check listfail 0 2 $'list\ncreate\nlist-devices' 'FAIL UNKNOWN whether private simulator burin-ios-'

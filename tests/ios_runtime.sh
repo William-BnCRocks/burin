@@ -100,11 +100,8 @@ sim_failed() {
 
 # Accepts only the canonical 8-4-4-4-12 hexadecimal device ID.
 is_udid() {
-    case $1 in
-        *[!0-9A-Fa-f-]*) return 1 ;;
-        ????????-????-????-????-????????????) return 0 ;;
-    esac
-    return 1
+    local pattern='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
+    [[ $1 =~ $pattern ]]
 }
 
 # Prints the ID of the single device named $created_name in the private set.
