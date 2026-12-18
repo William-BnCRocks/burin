@@ -321,12 +321,14 @@ pub const Controller = struct {
     /// For hosts that explicitly reserve an extra launcher in logical coordinates.
     pub fn draw(self: *Controller, in: *Input, vp: @import("viewport.zig").ViewportMetrics, b: *kit.DrawBuilder, slot: Rect) !void {
         const app = in.app;
+        // Failed and zero-area frames present nothing but keep the focus
+        // claim. Only a successful frame without the slot releases it.
         self.launcher_present = false;
-        defer if (!self.launcher_present) {
-            self.launcher_focused = false;
-        };
         errdefer self.actions.publish(&.{});
-        if (self.commands.get(app, 0, 0) == 0) return self.actions.publish(&.{});
+        if (self.commands.get(app, 0, 0) == 0) {
+            self.launcher_focused = false;
+            return self.actions.publish(&.{});
+        }
         var area = try vp.usableRect();
         if (try vp.foldPanes()) |panes| area = panes[0];
         if (b.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipDepthExceeded;
@@ -1145,4 +1147,99 @@ test "authored palette buttons share command input without a launcher or form su
     }
     _ = try in.desktop(tab);
     try t.expect(try in.activateFocused() == .submit);
+}
+
+test "launcher focus survives failed and zero-area frames but not an intentional removal" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var tiny: [1]@import("instance.zig").Instance = undefined;
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 140, 1);
+    var hidden = vp;
+    hidden.keyboard_inset = 140;
+    const slot: Rect = .{ 10, 10, 120, 44 };
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{.{ .heading = "Read only" }} }},
+        .commands = &.{.{ .id = 1, .title = "Entry", .action = .{ .toast = .{ .title = "Done" } } }},
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    const tab = @import("shell.zig").DesktopEvent{ .tab_key = .{ .shift = false } };
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(try c.desktop(&in, tab, false) != null);
+    try t.expect(c.launcher_focused);
+
+    var small = kit.DrawBuilder.init(&tiny, &theme.LIGHT, ga);
+    try t.expectError(error.BufferFull, c.draw(&in, vp, &small, slot));
+    try t.expectEqual(0, c.actions.count);
+    // Nothing is presented, so neither Enter nor Tab reaches the launcher.
+    try t.expect(try c.key(&in, 13, 0, false) == null);
+    try t.expect(try c.desktop(&in, tab, false) == null);
+    try t.expectEqual(0, c.mode(in.app));
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(c.launcher_focused);
+    try t.expectEqual(launcher, c.actions.focused_action_id);
+
+    // A keyboard covering the view fails, and an empty clip has no area.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try t.expectError(error.InvalidInsets, c.draw(&in, hidden, &b, slot));
+    try t.expectEqual(0, c.actions.count);
+    try t.expect(try c.key(&in, ' ', 0, false) == null);
+    b.pushClip(.{ 0, 0, 0, 0 });
+    try c.draw(&in, vp, &b, slot);
+    b.popClip();
+    try t.expectEqual(0, c.actions.count);
+    try t.expect(try c.key(&in, ' ', 0, false) == null);
+    try t.expect(c.launcher_focused);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(c.launcher_focused);
+    try t.expect(try c.key(&in, 13, 0, false) != null);
+    try t.expectEqual(1, c.mode(in.app));
+    _ = try c.key(&in, 27, 0, false);
+    try t.expect(c.launcher_focused);
+
+    // Focus taken elsewhere during a failed frame is released, not regained.
+    small = kit.DrawBuilder.init(&tiny, &theme.LIGHT, ga);
+    try t.expectError(error.BufferFull, c.draw(&in, vp, &small, slot));
+    in.app.navigation = &.{.{ .id = 2, .label = "Home", .path = "/" }};
+    state.focus = 2;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expectEqual(2, state.focus);
+    try t.expect(!c.launcher_focused);
+    in.app.navigation = &.{};
+    state.focus = 0;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
+    try t.expect(try c.desktop(&in, tab, false) != null);
+    try t.expect(c.launcher_focused);
+
+    // A successful frame without the slot releases focus for good.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.drawOverlay(&in, vp, &b);
+    try t.expect(!c.launcher_focused);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
+
+    // So does removing every command.
+    try t.expect(try c.desktop(&in, tab, false) != null);
+    try t.expect(c.launcher_focused);
+    const commands = in.app.commands;
+    in.app.commands = &.{};
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
+    in.app.commands = commands;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
 }
