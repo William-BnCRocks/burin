@@ -335,6 +335,8 @@ typedef struct BurinMobileTraceEvent {
     uint8_t             lifecycle_state;
     uint32_t            width;
     uint32_t            height;
+    /* RESIZE and SAFE_AREA frames require a finite scale in [0.5, 4].
+     * To preserve density, encode the current scale explicitly. Zero is invalid. */
     float               scale_factor;
     float               keyboard_bottom_inset_pt;
     BurinSafeAreaInsets safe_area;

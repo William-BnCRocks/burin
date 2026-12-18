@@ -210,6 +210,38 @@ pub export fn burin_rasterize_instances_rgba(
     clear_b: f32,
     clear_a: f32,
 ) u64 {
+    if (burin_rasterize_instances_rgba_for_display(
+        instances_ptr,
+        instance_count,
+        atlas_handle,
+        out_rgba,
+        width,
+        height,
+        scale_factor,
+        clear_r,
+        clear_g,
+        clear_b,
+        clear_a,
+    ) == 0) return 0;
+    const byte_len: usize = @as(usize, width) * @as(usize, height) * 4;
+    const fb = cpu_raster.Framebuffer.init(width, height, out_rgba[0..byte_len]);
+    return fb.hash64();
+}
+
+/// Same validation and pixels as the hashed API, without the serial FNV pass.
+pub export fn burin_rasterize_instances_rgba_for_display(
+    instances_ptr: ?[*]const instance.Instance,
+    instance_count: u32,
+    atlas_handle: ?*const BurinAtlasHandle,
+    out_rgba: [*]u8,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+) c_int {
     if (width == 0 or height == 0 or width > cpu_raster.MAX_FB_DIM or height > cpu_raster.MAX_FB_DIM) return 0;
     if (instance_count > 0 and instances_ptr == null) return 0;
     const ga: ?*const atlas_mod.GlyphAtlas = if (atlas_handle) |ah| @ptrCast(@alignCast(ah)) else null;
@@ -227,7 +259,7 @@ pub export fn burin_rasterize_instances_rgba(
         if (!inst.isValid()) return 0;
     }
     cpu_raster.rasterizeWithAtlas(&fb, slice, clear, ga, null);
-    return fb.hash64();
+    return 1;
 }
 
 pub export fn burin_atlas_create() ?*BurinAtlasHandle {

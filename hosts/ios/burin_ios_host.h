@@ -42,6 +42,16 @@ int  burin_ios_session_resize(
     float            scale_factor,
     uint8_t          orientation
 );
+/* Continuous by default. Opt in only when the producer can identify changes.
+ * Call on the session's owning thread (main thread for an attached Metal view).
+ * Host input, viewport and lifecycle changes invalidate automatically. Request a
+ * frame after external mutations (including direct kernel/atlas access), or from
+ * on_frame while animating until the final settled frame. Requests coalesce.
+ * An idle step returns zero without discarding the last framebuffer/draw list.
+ * needs_frame distinguishes idle from a new frame with zero instances. */
+void burin_ios_session_set_render_on_demand(BurinIOSSession *session, uint8_t enabled);
+void burin_ios_session_request_frame(BurinIOSSession *session);
+int  burin_ios_session_needs_frame(const BurinIOSSession *session);
 int  burin_ios_session_step_frame(BurinIOSSession *session, uint64_t dt_ns);
 int  burin_ios_session_inject_touch(BurinIOSSession *session, const BurinTouchPoint *touch);
 int  burin_ios_session_inject_pinch(BurinIOSSession *session, const BurinPinchGesture *pinch);
@@ -174,6 +184,9 @@ int      burin_ios_host_init(const BurinMobileConfig *cfg, const BurinMobileCall
 void     burin_ios_host_set_default_callbacks(const BurinMobileCallbacks *cb, void *user_data);
 void     burin_ios_host_shutdown(void);
 int      burin_ios_host_resize(uint32_t width, uint32_t height, float scale_factor, uint8_t orientation);
+void     burin_ios_host_set_render_on_demand(uint8_t enabled);
+void     burin_ios_host_request_frame(void);
+int      burin_ios_host_needs_frame(void);
 int      burin_ios_host_step_frame(uint64_t dt_ns);
 int      burin_ios_host_inject_touch(const BurinTouchPoint *touch);
 int      burin_ios_host_inject_pinch(const BurinPinchGesture *pinch);

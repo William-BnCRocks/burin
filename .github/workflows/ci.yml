@@ -231,6 +231,8 @@ jobs:
           ANDROID_JAR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/platforms" -name android.jar 2>/dev/null | sort -V | tail -n 1 || true)
           test -n "$ANDROID_JAR" && test -f "$ANDROID_JAR"
           kotlinc -classpath "$ANDROID_JAR" hosts/android/BurinHostView.kt -d /tmp/burin_host_view_kt.jar
+      - name: Verify Android redraw completion across swap delays and surface changes
+        run: sh tests/android_redraw.sh
 
   test-windows:
     name: Windows Tests
@@ -341,7 +343,7 @@ jobs:
       - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m tests/ios_resize.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \

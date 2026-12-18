@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "burin_ios_host.h"
+#define BURIN_IOS_FB_TEST 1
 #include "burin_ios.m"
 #include "burin_ios_text_measure.m"
 
@@ -197,7 +198,204 @@ static int test_ime_replay(BurinIOSSession *s, uint32_t count, int with_callback
     return 0;
 }
 
+typedef struct {
+    BurinIOSSession *session;
+    BurinInstance rect;
+    unsigned calls;
+    unsigned remaining;
+    int clear;
+} DemandTest;
+
+static void demand_frame(void *user, uint32_t sid, uint32_t w, uint32_t h, float scale,
+                         uint64_t dt, uint8_t *pixels, const BurinInstance **instances,
+                         uint32_t *count) {
+    (void)sid; (void)w; (void)h; (void)scale; (void)dt; (void)pixels;
+    DemandTest *ctx = user;
+    ctx->calls++;
+    if (ctx->remaining) {
+        ctx->rect.rect[0] += 2.0f;
+        if (--ctx->remaining) burin_ios_session_request_frame(ctx->session);
+    }
+    *instances = ctx->clear ? NULL : &ctx->rect;
+    *count = ctx->clear ? 0U : 1U;
+}
+
+static int test_on_demand(uint8_t gpu) {
+    DemandTest ctx = {0};
+    ctx.rect.rect[2] = ctx.rect.rect[3] = 16.0f;
+    ctx.rect.fill_rgba[0] = ctx.rect.fill_rgba[3] = 1.0f;
+    BurinMobileConfig cfg = {0};
+    cfg.width = 96U;
+    cfg.height = 64U;
+    cfg.scale_factor = 1.0f;
+    cfg.user_data = &ctx;
+    cfg.render_mode = gpu ? BURIN_MOBILE_RENDER_GPU_INSTANCED : BURIN_MOBILE_RENDER_CPU_FB;
+    BurinMobileCallbacks cb = {0};
+    cb.on_frame = demand_frame;
+    BurinIOSSession *s = ctx.session = burin_ios_session_create(&cfg, &cb);
+    BURIN_CHECK(s && burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1 && ctx.calls == 2);
+    ctx.remaining = 3;
+    burin_ios_session_set_render_on_demand(s, 1);
+    for (int i = 0; i < 3; i++) {
+        BURIN_CHECK(burin_ios_session_needs_frame(s));
+        BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1);
+        BURIN_CHECK(burin_ios_can_idle_after_present(s, 1) == (i == 2));
+    }
+    uint8_t settled[96 * 64 * 4];
+    if (!gpu) memcpy(settled, s->rgba, sizeof(settled));
+    for (int i = 0; i < 100; i++) {
+        BURIN_CHECK(!burin_ios_session_needs_frame(s));
+        BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 0);
+    }
+    uint32_t count = 0;
+    BURIN_CHECK(ctx.calls == 5 && ctx.rect.rect[0] == 6.0f);
+    BURIN_CHECK(burin_ios_session_instances(s, &count) == &ctx.rect && count == 1U);
+    if (!gpu) BURIN_CHECK(memcmp(settled, s->rgba, sizeof(settled)) == 0);
+
+    /* Empty frames must still present, including after transient backpressure. */
+    ctx.clear = 1;
+    burin_ios_session_request_frame(s);
+    burin_ios_session_request_frame(s);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 0 && ctx.calls == 6);
+    BURIN_CHECK(!burin_ios_can_idle_after_present(s, 0));
+    BURIN_CHECK(burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 0 && ctx.calls == 7);
+    BURIN_CHECK(burin_ios_can_idle_after_present(s, 1));
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    if (!gpu) BURIN_CHECK(memcmp(settled, s->rgba, sizeof(settled)) != 0);
+    ctx.clear = 0;
+
+#define EXPECT_WAKE(event) do { \
+    event; \
+    BURIN_CHECK(burin_ios_session_needs_frame(s)); \
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1); \
+    BURIN_CHECK(!burin_ios_session_needs_frame(s)); \
+} while (0)
+    BurinTouchPoint point = {0};
+    point.touch_id = 1;
+    point.surface_id = s->rt.surface_id;
+    EXPECT_WAKE(burin_ios_session_inject_touch(s, &point));
+    EXPECT_WAKE(burin_ios_session_set_ime_preedit(s, (const uint8_t *)"a", 1, 1));
+    EXPECT_WAKE(burin_ios_session_set_ime_commit(s, (const uint8_t *)"a", 1));
+    EXPECT_WAKE(burin_ios_session_delete_committed_ime(s, 1, 1));
+    EXPECT_WAKE(burin_ios_session_set_keyboard_inset(s, 20, 1));
+    EXPECT_WAKE(burin_ios_session_set_safe_area_insets(s, 1, 2, 3, 4, 0, 1));
+    EXPECT_WAKE(burin_ios_session_resize(s, 100, 72, 1, 0));
+    EXPECT_WAKE(burin_ios_session_set_gpu_mode(s, !gpu));
+    burin_ios_session_set_lifecycle(s, BURIN_MOBILE_LIFECYCLE_BACKGROUND);
+    burin_ios_session_request_frame(s);
+    burin_ios_session_set_lifecycle(s, BURIN_MOBILE_LIFECYCLE_LOW_MEMORY);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 0);
+    EXPECT_WAKE(burin_ios_session_set_lifecycle(s, BURIN_MOBILE_LIFECYCLE_FOREGROUND));
+#undef EXPECT_WAKE
+    burin_ios_session_set_render_on_demand(s, 0);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) == 1 && burin_ios_session_needs_frame(s));
+    burin_ios_session_destroy(s);
+    return 0;
+}
+
+static int test_present_completion(void) {
+    BurinMobileConfig cfg = {.width = 64, .height = 64, .scale_factor = 1};
+    BurinIOSSession *s = burin_ios_session_create(&cfg, NULL);
+    BURIN_CHECK(s);
+    burin_ios_session_set_render_on_demand(s, 1);
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) >= 0);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BurinIOSPresentState state = {0};
+    burin_ios_present_bind(&state);
+    uint64_t generation = state.generation;
+    uint64_t old = ++state.submitted;
+    uint64_t latest = ++state.submitted;
+    /* Older failures must not wake a session with newer work in flight. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, old, 1));
+    BURIN_CHECK(!burin_ios_session_needs_frame(s) && !state.retries);
+    for (unsigned i = 0; i < 3; ++i) {
+        BURIN_CHECK(burin_ios_present_complete(&state, generation, latest, 1));
+        burin_ios_session_request_frame(s);
+        BURIN_CHECK(burin_ios_session_needs_frame(s) && state.retries == i + 1);
+        BURIN_CHECK(burin_ios_session_step_frame(s, 1) >= 0);
+        BURIN_CHECK(!burin_ios_session_needs_frame(s));
+        latest = ++state.submitted;
+    }
+    /* Failed retry submissions eventually sleep instead of spinning forever. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 1));
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, old, 0));
+    BURIN_CHECK(state.retries == 3);
+    /* A succeeds while newer B is pending. That real GPU recovery must reset
+     * the exhausted budget so B's later failure can request another frame. */
+    uint64_t a = ++state.submitted;
+    uint64_t b = ++state.submitted;
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, a, 0));
+    BURIN_CHECK(!state.retries);
+    BURIN_CHECK(burin_ios_present_complete(&state, generation, b, 1));
+    BURIN_CHECK(state.retries == 1);
+    /* Duplicate callbacks cannot grant another retry or reset its budget. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, b, 1));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, a, 0));
+    BURIN_CHECK(state.retries == 1);
+    a = ++state.submitted;
+    b = ++state.submitted;
+    BURIN_CHECK(burin_ios_present_complete(&state, generation, b, 1));
+    BURIN_CHECK(state.retries == 2);
+    /* A success that arrives after a newer failure is stale. */
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, a, 0));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, b + 1, 0));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation + 1, b, 0));
+    BURIN_CHECK(state.retries == 2);
+    latest = ++state.submitted;
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 0));
+    BURIN_CHECK(!state.retries);
+    /* Detach/rebind invalidates a queued completion even if ticket IDs repeat. */
+    burin_ios_present_bind(&state);
+    state.submitted = latest;
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 1));
+    BURIN_CHECK(!burin_ios_session_needs_frame(s) && !state.retries);
+    BURIN_CHECK(burin_ios_present_complete(&state, state.generation, latest, 1));
+    BURIN_CHECK(!burin_ios_present_complete(&state, generation, latest, 0));
+    BURIN_CHECK(state.retries == 1);
+    burin_ios_session_destroy(s);
+    return 0;
+}
+
+static int test_clear_accessibility_focus_wakes_idle(void) {
+    BurinMobileConfig cfg = {.width = 64, .height = 64, .scale_factor = 1};
+    BurinIOSSession *s = burin_ios_session_create(&cfg, NULL);
+    BURIN_CHECK(s);
+    burin_ios_session_set_render_on_demand(s, 1);
+    BurinActionDesc action = {0};
+    action.action_id = 10;
+    action.enabled = 1;
+    action.width = action.height = 20;
+    action.label_utf8 = "Save";
+    BURIN_CHECK(burin_ios_session_publish_actions(s, &action, 1) == 0);
+    uint64_t generation = burin_action_surface_generation(s->action_surface);
+    BURIN_CHECK(burin_ios_a11y_focus(s, 10, generation) == 1);
+    /* Model a settled on-demand view while retaining the published surface. */
+    s->frame_requested = 0;
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_a11y_focus(s, 0, generation + 1) == 0);
+    BURIN_CHECK(burin_action_surface_focused_id(s->action_surface) == 10);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_a11y_focus(s, 999, generation) == 0);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_a11y_focus(s, 0, generation) == 0);
+    BURIN_CHECK(burin_action_surface_focused_id(s->action_surface) == 0);
+    BURIN_CHECK(burin_ios_session_needs_frame(s));
+    BURIN_CHECK(burin_ios_session_step_frame(s, 1) >= 0);
+    BURIN_CHECK(!burin_ios_session_needs_frame(s));
+    burin_ios_session_destroy(s);
+    return 0;
+}
+
 int main(void) {
+    BURIN_CHECK(test_clear_accessibility_focus_wakes_idle() == 0);
+    BURIN_CHECK(test_present_completion() == 0);
+    BURIN_CHECK(test_on_demand(0) == 0);
+    BURIN_CHECK(test_on_demand(1) == 0);
     uint32_t pw = 0, ph = 0;
     size_t bytes = 0;
 

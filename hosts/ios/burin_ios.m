@@ -28,6 +28,9 @@
 #import <MetalKit/MetalKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
+@protocol BurinIOSViewLifetime
+- (void)burinDetachResetSession:(BurinIOSSession *)session;
+@end
 #endif
 #endif
 
@@ -40,6 +43,14 @@ struct BurinIOSSession {
     BurinMobileConfig    cfg;
     BurinMobileCallbacks cb;
     uint8_t              initialized;
+    uint8_t              render_on_demand;
+    uint8_t              frame_requested;
+    uint8_t              in_frame;
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+    /* One view per session. The view detaches before releasing its session. */
+    __unsafe_unretained MTKView *view;
+    uint8_t              paused_for_idle;
+#endif
 
     BurinHandle         *kernel;
     EtchHandle          *etch;
@@ -222,6 +233,9 @@ static void burin_ios_clamp_view_budget(
 
 static void burin_ios_session_reset_fields(BurinIOSSession *s) {
     if (!s) return;
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+    if (s->view) [(id<BurinIOSViewLifetime>)s->view burinDetachResetSession:s];
+#endif
     if (s->rgba) {
         free(s->rgba);
         s->rgba = NULL;
@@ -404,6 +418,7 @@ void burin_ios_session_set_callbacks(
         memset(&session->cb, 0, sizeof(session->cb));
     }
     session->cfg.user_data = user_data;
+    burin_ios_session_request_frame(session);
 }
 
 static int burin_ios_session_resize_internal(
@@ -464,6 +479,7 @@ static int burin_ios_session_resize_internal(
             );
         }
     }
+    burin_ios_session_request_frame(s);
     return 0;
 }
 
@@ -477,13 +493,76 @@ int burin_ios_session_resize(
     return burin_ios_session_resize_internal(s, width, height, scale_factor, orientation, 1);
 }
 
-int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
-    if (!s || !s->initialized) return -1;
-    /* Pause rendering ticks while backgrounded or terminated. */
-    if (s->rt.lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND ||
-        s->rt.lifecycle_state == (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED) {
+int burin_ios_session_needs_frame(const BurinIOSSession *s) {
+    return s && s->initialized &&
+        s->rt.lifecycle_state != (uint8_t)BURIN_MOBILE_LIFECYCLE_BACKGROUND &&
+        s->rt.lifecycle_state != (uint8_t)BURIN_MOBILE_LIFECYCLE_TERMINATED &&
+        (!s->render_on_demand || s->frame_requested);
+}
+
+void burin_ios_session_request_frame(BurinIOSSession *s) {
+    if (!s || !s->initialized) return;
+    s->frame_requested = 1U;
+#if defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE
+    if (s->paused_for_idle && burin_ios_session_needs_frame(s)) {
+        s->paused_for_idle = 0U;
+        s->view.paused = NO;
+    }
+#endif
+}
+
+void burin_ios_session_set_render_on_demand(BurinIOSSession *s, uint8_t enabled) {
+    if (!s || !s->initialized) return;
+    s->render_on_demand = enabled ? 1U : 0U;
+    burin_ios_session_request_frame(s);
+}
+
+#if defined(BURIN_IOS_FB_TEST) || (defined(__APPLE__) && defined(__OBJC__) && TARGET_OS_IPHONE)
+/* Only the most recent submission can request a retry. A success newer than
+ * any observed completion restores the budget even while later work is pending.
+ * Rebinding invalidates queued completions; duplicate or stale completions cannot
+ * grant retries or refill the budget. */
+typedef struct {
+    uint64_t generation, submitted, completed;
+    uint8_t retries;
+} BurinIOSPresentState;
+
+static inline void burin_ios_present_bind(BurinIOSPresentState *state) {
+    ++state->generation;
+    state->submitted = 0;
+    state->completed = 0;
+    state->retries = 0;
+}
+
+static inline int burin_ios_present_complete(BurinIOSPresentState *state,
+    uint64_t generation, uint64_t ticket, int failed) {
+    if (generation != state->generation || !ticket || ticket > state->submitted ||
+        ticket <= state->completed) return 0;
+    state->completed = ticket;
+    if (!failed) {
+        state->retries = 0;
         return 0;
     }
+    if (ticket != state->submitted || state->retries >= 3) return 0;
+    ++state->retries;
+    return 1;
+}
+
+/* Both Metal paths can temporarily lack a ring slot or drawable. Rebuild on
+ * retry, since callback-owned GPU instances need not survive to another tick. */
+static inline int burin_ios_can_idle_after_present(BurinIOSSession *s, int submitted) {
+    if (!s->render_on_demand) return 0;
+    if (!submitted) burin_ios_session_request_frame(s);
+    return submitted && !s->frame_requested;
+}
+#endif
+
+int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
+    if (!s || !s->initialized) return -1;
+    if (!burin_ios_session_needs_frame(s)) return 0;
+    /* Consume before invoking app code so its next request survives. */
+    s->frame_requested = 0U;
+    s->in_frame = 1U;
 
     uint32_t fb_w = s->fb_w ? s->fb_w : s->rt.width;
     uint32_t fb_h = s->fb_h ? s->fb_h : s->rt.height;
@@ -546,6 +625,7 @@ int burin_ios_session_step_frame(BurinIOSSession *s, uint64_t dt_ns) {
     s->last_instances      = instances;
     s->last_instance_count = instance_count;
     burin_ios_drain_etch(s);
+    s->in_frame = 0U;
     return (int)instance_count;
 }
 
@@ -609,6 +689,7 @@ int burin_ios_session_inject_touch(BurinIOSSession *s, const BurinTouchPoint *to
         burin_ios_send_pointer(s, pkind, touch->logical_x, touch->logical_y);
     }
 
+    burin_ios_session_request_frame(s);
     if (s->cb.on_touch) {
         s->cb.on_touch(s->cfg.user_data, touch);
     }
@@ -626,6 +707,7 @@ int burin_ios_session_inject_pinch(BurinIOSSession *s, const BurinPinchGesture *
     if (s->mobile) {
         (void)burin_mobile_inject_pinch(s->mobile, pinch);
     }
+    burin_ios_session_request_frame(s);
     if (s->cb.on_pinch) {
         s->cb.on_pinch(s->cfg.user_data, pinch);
     }
@@ -642,6 +724,7 @@ int burin_ios_session_inject_pan(BurinIOSSession *s, const BurinPanGesture *pan)
     if (s->mobile) {
         (void)burin_mobile_inject_pan(s->mobile, pan);
     }
+    burin_ios_session_request_frame(s);
     if (s->cb.on_pan) {
         s->cb.on_pan(s->cfg.user_data, pan);
     }
@@ -703,6 +786,7 @@ void burin_ios_session_set_safe_area_insets(
         );
     }
     (void)burin_ios_send_viewport(s, s->rt.width, s->rt.height, s->rt.scale_factor);
+    burin_ios_session_request_frame(s);
     if (s->cb.on_safe_area_changed) {
         s->cb.on_safe_area_changed(
             s->cfg.user_data,
@@ -729,6 +813,7 @@ void burin_ios_session_set_keyboard_inset(
             s->rt.keyboard_visible
         );
     }
+    burin_ios_session_request_frame(s);
     if (s->cb.on_keyboard_inset) {
         s->cb.on_keyboard_inset(
             s->cfg.user_data,
@@ -751,6 +836,7 @@ void burin_ios_session_set_ime_preedit(
             return;
         }
     }
+    burin_ios_session_request_frame(s);
     if (s->cb.on_ime_preedit) {
         s->cb.on_ime_preedit(s->cfg.user_data, utf8, len, cursor_offset);
     }
@@ -777,6 +863,7 @@ void burin_ios_session_set_ime_commit(
         }
         if (rc < 0) return;
     }
+    burin_ios_session_request_frame(s);
     if (s->cb.on_ime_commit) {
         s->cb.on_ime_commit(s->cfg.user_data, utf8, len);
         if (s->mobile) {
@@ -795,6 +882,7 @@ void burin_ios_session_delete_committed_ime(
     if (s->mobile) {
         (void)burin_mobile_delete_committed_ime(s->mobile, before_count, cp_flag);
     }
+    burin_ios_session_request_frame(s);
     if (s->cb.on_ime_delete) {
         s->cb.on_ime_delete(s->cfg.user_data, before_count, 0U, cp_flag);
     }
@@ -823,6 +911,7 @@ void burin_ios_session_set_lifecycle(BurinIOSSession *s, uint8_t lifecycle_state
     if (s->mobile) {
         (void)burin_mobile_set_lifecycle(s->mobile, lifecycle_state);
     }
+    burin_ios_session_request_frame(s);
     if (s->cb.on_lifecycle) {
         s->cb.on_lifecycle(s->cfg.user_data, lifecycle_state);
     }
@@ -834,6 +923,9 @@ void burin_ios_session_set_ime_caret(BurinIOSSession *s, float x, float y, float
         !burin_ios_is_finite(w) || !burin_ios_is_finite(h)) {
         return;
     }
+    if (s->rt.ime_caret_rect[0] == x && s->rt.ime_caret_rect[1] == y &&
+        s->rt.ime_caret_rect[2] == w && s->rt.ime_caret_rect[3] == h) return;
+    burin_ios_session_request_frame(s);
     s->rt.ime_caret_rect[0] = x;
     s->rt.ime_caret_rect[1] = y;
     s->rt.ime_caret_rect[2] = w;
@@ -897,6 +989,7 @@ const BurinMobileRuntime *burin_ios_session_runtime_state(const BurinIOSSession 
 int burin_ios_session_set_gpu_mode(BurinIOSSession *s, uint8_t enabled) {
     if (!s || !s->initialized) return -1;
     if (enabled) {
+        if (!s->gpu_instanced) burin_ios_session_request_frame(s);
         if (s->rgba) {
             free(s->rgba);
             s->rgba = NULL;
@@ -924,6 +1017,7 @@ int burin_ios_session_set_gpu_mode(BurinIOSSession *s, uint8_t enabled) {
         s->fb_w = pw;
         s->fb_h = ph;
     }
+    if (s->gpu_instanced) burin_ios_session_request_frame(s);
     s->gpu_instanced   = 0U;
     s->cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_CPU_FB;
     return 0;
@@ -963,7 +1057,9 @@ int burin_ios_session_load_ttf(
     uint32_t         ttf_len
 ) {
     if (!s || !s->initialized || !s->atlas || !ttf_bytes || ttf_len == 0U) return -1;
-    return (int)burin_atlas_load_ttf_slice(s->atlas, weight, ttf_bytes, ttf_len);
+    int rc = (int)burin_atlas_load_ttf_slice(s->atlas, weight, ttf_bytes, ttf_len);
+    if (rc >= 0) burin_ios_session_request_frame(s);
+    return rc;
 }
 
 int burin_ios_load_system_fonts(BurinAtlasHandle *atlas) {
@@ -1040,7 +1136,10 @@ int burin_ios_session_publish_actions(
 ) {
     if (!s || !s->initialized || !s->action_surface) return -1;
     if (!actions && action_count > 0U) return -1;
-    return (burin_action_surface_publish(s->action_surface, actions, action_count) == 1) ? 0 : -1;
+    if (burin_action_surface_publish(s->action_surface, actions, action_count) != 1) return -1;
+    /* In-frame publication is projected by the current draw. */
+    if (!s->in_frame) burin_ios_session_request_frame(s);
+    return 0;
 }
 
 int burin_ios_session_poll_action(
@@ -1201,6 +1300,8 @@ int burin_ios_session_replay_command_log(
                 cmds++;
                 break;
             case BURIN_TRACE_EVENT_TICK:
+                /* Explicit replay ticks must never coalesce. */
+                burin_ios_session_request_frame(s);
                 (void)burin_ios_session_step_frame(s, ev.dt_ns);
                 cmds++;
                 ticks++;
@@ -1237,6 +1338,7 @@ int burin_ios_session_replay_command_log(
         s->cb.on_keyboard_inset(s->cfg.user_data, 0.0f, 0U);
     }
 
+    burin_ios_session_request_frame(s);
     if (out_commands_applied) *out_commands_applied = cmds;
     if (out_frames_ticked) *out_frames_ticked = ticks;
     if (out_state_hash) *out_state_hash = burin_mobile_state_hash(s->mobile);
@@ -1359,7 +1461,9 @@ int burin_ios_a11y_activate(
 ) {
     if (!s || !s->initialized || !s->action_surface || action_id == 0U) return -1;
     if (burin_action_surface_generation(s->action_surface) != expected_generation) return 0;
-    return (burin_action_surface_invoke_by_id(s->action_surface, action_id, 2U) == 1) ? 1 : 0;
+    if (burin_action_surface_invoke_by_id(s->action_surface, action_id, 2U) != 1) return 0;
+    burin_ios_session_request_frame(s);
+    return 1;
 }
 
 int burin_ios_a11y_focus(
@@ -1369,7 +1473,14 @@ int burin_ios_a11y_focus(
 ) {
     if (!s || !s->initialized || !s->action_surface) return -1;
     if (burin_action_surface_generation(s->action_surface) != expected_generation) return 0;
-    return (burin_action_surface_focus_by_id(s->action_surface, action_id) == 1) ? 1 : 0;
+    int focused = burin_action_surface_focus_by_id(s->action_surface, action_id);
+    if (action_id == 0U) {
+        burin_ios_session_request_frame(s);
+        return 0;
+    }
+    if (focused != 1) return 0;
+    burin_ios_session_request_frame(s);
+    return 1;
 }
 
 /* =========================================================================
@@ -1419,6 +1530,18 @@ void burin_ios_host_shutdown(void) {
 
 int burin_ios_host_resize(uint32_t width, uint32_t height, float scale_factor, uint8_t orientation) {
     return burin_ios_session_resize(&g_ios_default_session, width, height, scale_factor, orientation);
+}
+
+void burin_ios_host_set_render_on_demand(uint8_t enabled) {
+    burin_ios_session_set_render_on_demand(&g_ios_default_session, enabled);
+}
+
+void burin_ios_host_request_frame(void) {
+    burin_ios_session_request_frame(&g_ios_default_session);
+}
+
+int burin_ios_host_needs_frame(void) {
+    return burin_ios_session_needs_frame(&g_ios_default_session);
 }
 
 int burin_ios_host_step_frame(uint64_t dt_ns) {
@@ -1668,6 +1791,7 @@ typedef struct {
     uint32_t _uploadTexW[BURIN_IOS_FRAME_RING];
     uint32_t _uploadTexH[BURIN_IOS_FRAME_RING];
     uint32_t _frameRingIdx;
+    BurinIOSPresentState _presentation;
     dispatch_semaphore_t _frameSema;
     NSString *_markedText;
     NSRange _markedRange;
@@ -1733,9 +1857,11 @@ typedef struct {
         cfg.render_mode = (uint8_t)BURIN_MOBILE_RENDER_GPU_INSTANCED;
     }
     const BurinMobileCallbacks *cb_ptr = g_ios_has_default_cb ? &g_ios_default_cb : NULL;
+    burin_ios_present_bind(&_presentation);
     _session = burin_ios_session_create(&cfg, cb_ptr);
     _ownsSession = (_session != NULL);
     if (_session) {
+        _session->view = self;
         (void)burin_ios_load_system_fonts(burin_ios_session_atlas(_session));
         _lastFailedW = 0U;
         _lastFailedH = 0U;
@@ -1752,11 +1878,21 @@ typedef struct {
 }
 
 - (void)attachSession:(nullable BurinIOSSession *)session takeOwnership:(BOOL)takeOwnership {
+    burin_ios_present_bind(&_presentation);
+    if (_session && _session->view == self) {
+        _session->view = nil;
+        if (_session->paused_for_idle) self.paused = NO;
+        _session->paused_for_idle = 0U;
+    }
     if (_session && _session != session && _ownsSession) {
         burin_ios_session_destroy(_session);
     }
     _session = session;
     _ownsSession = takeOwnership;
+    if (_session) {
+        _session->view = self;
+        burin_ios_session_request_frame(_session);
+    }
     _lastFailedW = 0U;
     _lastFailedH = 0U;
     _lastFailedScale = 0.0f;
@@ -1888,6 +2024,10 @@ typedef struct {
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    if (_session && _session->view == self) {
+        _session->view = nil;
+        _session->paused_for_idle = 0U;
+    }
     if (_session && _ownsSession) {
         burin_ios_session_destroy(_session);
     }
@@ -2347,15 +2487,46 @@ typedef struct {
     (void)burin_ios_session_resize(s, clamped_w, clamped_h, clamped_scale, [self burinCurrentOrientation]);
     if (s->fb_w > 0U && s->fb_h > 0U) {
         CGSize clamped = CGSizeMake((CGFloat)s->fb_w, (CGFloat)s->fb_h);
-        if (view.drawableSize.width != clamped.width || view.drawableSize.height != clamped.height) {
+        // MetalKit can notify before its getter reflects the incoming size.
+        // Comparing the getter here can recursively set the same size.
+        if (!CGSizeEqualToSize(size, clamped)) {
             view.drawableSize = clamped;
         }
     }
 }
 
+// Session teardown and Metal completion state are owned by the view thread.
+- (void)burinDetachResetSession:(BurinIOSSession *)session {
+    if (_session != session) return;
+    burin_ios_present_bind(&_presentation);
+    session->view = nil;
+    if (session->paused_for_idle) self.paused = NO;
+    session->paused_for_idle = 0U;
+    _session = NULL;
+    _ownsSession = NO;
+}
+
+- (void)burinTrackCompletion:(id<MTLCommandBuffer>)buffer semaphore:(dispatch_semaphore_t)sema {
+    uint64_t generation = _presentation.generation;
+    uint64_t ticket = ++_presentation.submitted;
+    __weak BurinIOSMetalView *weakSelf = self;
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (sema) dispatch_semaphore_signal(sema);
+        BOOL failed = completed.status == MTLCommandBufferStatusError;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BurinIOSMetalView *owner = weakSelf;
+            if (!owner || generation != owner->_presentation.generation) return;
+            BurinIOSSession *live = owner->_session;
+            if (!live || !live->initialized || live->view != owner) return;
+            if (burin_ios_present_complete(&owner->_presentation, generation, ticket, failed))
+                burin_ios_session_request_frame(live);
+        });
+    }];
+}
+
 - (void)drawInMTKView:(MTKView *)view {
     BurinIOSSession *s = [self burinEnsureSession];
-    if (!s) return;
+    if (!burin_ios_session_needs_frame(s)) return;
     CFTimeInterval now = CACurrentMediaTime();
     CFTimeInterval dt = now - self.lastFrameTime;
     if (dt < 0.0) dt = 0.0;
@@ -2383,18 +2554,26 @@ typedef struct {
         }
     }
 
+    BOOL submitted = [self burinPresentSession:s inView:view];
+    if (burin_ios_can_idle_after_present(s, submitted) && !view.paused) {
+        s->paused_for_idle = 1U;
+        view.paused = YES;
+    }
+}
+
+- (BOOL)burinPresentSession:(BurinIOSSession *)s inView:(MTKView *)view {
     if (_gpuPipeline && burin_ios_session_is_gpu_mode(s) && self.commandQueue && self.device) {
         const BurinMobileRuntime *rt = burin_ios_session_runtime_state(s);
-        if (!rt || rt->width == 0U || rt->height == 0U) return;
+        if (!rt || rt->width == 0U || rt->height == 0U) return NO;
         // State, accessibility and input advance above. Never wait for the GPU
         // on the UI thread or acquire a drawable without a free ring slot.
         dispatch_semaphore_t sema = _frameSema;
-        if (sema && dispatch_semaphore_wait(sema, DISPATCH_TIME_NOW) != 0) return;
+        if (sema && dispatch_semaphore_wait(sema, DISPATCH_TIME_NOW) != 0) return NO;
         MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
         id<CAMetalDrawable> drawable = view.currentDrawable;
         if (!rpd || !drawable) {
             if (sema) dispatch_semaphore_signal(sema);
-            return;
+            return NO;
         }
         uint32_t ringSlot = _frameRingIdx % BURIN_IOS_FRAME_RING;
 
@@ -2447,12 +2626,18 @@ typedef struct {
         id<MTLCommandBuffer> cmdBuf = [self.commandQueue commandBuffer];
         if (!cmdBuf) {
             if (sema) dispatch_semaphore_signal(sema);
-            return;
+            return NO;
         }
         rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.067, 0.075, 0.090, 1.0);
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:rpd];
-        if (enc && drawCount > 0U && _instanceBufs[ringSlot] && _atlasTex[ringSlot] && _imageTex && _sampler) {
+        if (!enc || (instCount && (!insts || !_instanceBufs[ringSlot].contents)) ||
+            (drawCount && (!_atlasTex[ringSlot] || !_imageTex || !_sampler))) {
+            [enc endEncoding];
+            if (sema) dispatch_semaphore_signal(sema);
+            return NO;
+        }
+        if (drawCount > 0U) {
             BurinIOSViewportUniform vp = {
                 .size = { (float)rt->width, (float)rt->height },
                 .atlas_size = {
@@ -2472,33 +2657,28 @@ typedef struct {
             [enc setFragmentSamplerState:_sampler atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:drawCount];
         }
-        if (enc) [enc endEncoding];
-        if (sema) {
-            [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
-                (void)cb;
-                dispatch_semaphore_signal(sema);
-            }];
-        }
+        [enc endEncoding];
+        [self burinTrackCompletion:cmdBuf semaphore:sema];
         [cmdBuf presentDrawable:drawable];
         [cmdBuf commit];
         _frameRingIdx += 1U;
-        return;
+        return YES;
     }
 
     uint32_t fw = 0, fh = 0;
     size_t rgba_cap = 0;
     const uint8_t *rgba = burin_ios_session_framebuffer_bgra(s, &fw, &fh, &rgba_cap);
-    if (!self.commandQueue || !self.device || !rgba) return;
-    if (fw == 0 || fh == 0 || (size_t)fw * (size_t)fh * 4U > rgba_cap) return;
+    if (!self.commandQueue || !self.device || !rgba) return NO;
+    if (fw == 0 || fh == 0 || (size_t)fw * (size_t)fh * 4U > rgba_cap) return NO;
     if (view.drawableSize.width != (CGFloat)fw || view.drawableSize.height != (CGFloat)fh) {
         view.drawableSize = CGSizeMake((CGFloat)fw, (CGFloat)fh);
     }
     dispatch_semaphore_t sema = _frameSema;
-    if (sema && dispatch_semaphore_wait(sema, DISPATCH_TIME_NOW) != 0) return;
+    if (sema && dispatch_semaphore_wait(sema, DISPATCH_TIME_NOW) != 0) return NO;
     id<CAMetalDrawable> drawable = view.currentDrawable;
     if (!drawable || drawable.texture.width != (NSUInteger)fw || drawable.texture.height != (NSUInteger)fh) {
         if (sema) dispatch_semaphore_signal(sema);
-        return;
+        return NO;
     }
     uint32_t ringSlot = _frameRingIdx % BURIN_IOS_FRAME_RING;
 
@@ -2516,7 +2696,7 @@ typedef struct {
     id<MTLTexture> tex = _uploadTextures[ringSlot];
     if (!tex) {
         if (sema) dispatch_semaphore_signal(sema);
-        return;
+        return NO;
     }
 
     [tex replaceRegion:MTLRegionMake2D(0, 0, fw, fh)
@@ -2527,11 +2707,15 @@ typedef struct {
     id<MTLCommandBuffer> cmdBuf = [self.commandQueue commandBuffer];
     if (!cmdBuf) {
         if (sema) dispatch_semaphore_signal(sema);
-        return;
+        return NO;
     }
 
     id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-    if (blit) {
+    if (!blit) {
+        if (sema) dispatch_semaphore_signal(sema);
+        return NO;
+    }
+    {
         NSUInteger copyW = (NSUInteger)fw < drawable.texture.width ? (NSUInteger)fw : drawable.texture.width;
         NSUInteger copyH = (NSUInteger)fh < drawable.texture.height ? (NSUInteger)fh : drawable.texture.height;
         [blit copyFromTexture:tex
@@ -2545,15 +2729,11 @@ typedef struct {
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
     }
-    if (sema) {
-        [cmdBuf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
-            (void)cb;
-            dispatch_semaphore_signal(sema);
-        }];
-    }
+    [self burinTrackCompletion:cmdBuf semaphore:sema];
     [cmdBuf presentDrawable:drawable];
     [cmdBuf commit];
     _frameRingIdx += 1U;
+    return YES;
 }
 
 /* =========================================================================
