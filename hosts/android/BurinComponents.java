@@ -86,6 +86,10 @@ public final class BurinComponents extends ScrollView {
     private boolean resizing;
     // Editors outside the viewport, by ID, with their Editable and selection.
     private final HashMap<Integer, Slot> retained = new HashMap<>();
+    // The outgoing tracks may briefly give a surviving field zero width.
+    // Android clears its focus during layout, before the pre-draw projection.
+    private View collapsedFocus;
+    private View restoreFocus;
     // Measure only records the size. The tree changes before the next draw.
     private final ViewTreeObserver.OnPreDrawListener fit = () -> !fitViewport();
 
@@ -99,6 +103,18 @@ public final class BurinComponents extends ScrollView {
             invalidateMeasures(this);
         }
         super.onMeasure(width, height);
+    }
+
+    @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+        View before = changed && live(this) ? findFocus() : null;
+        super.onLayout(changed, l, t, r, b);
+        if (before != null && before.getWidth() == 0 && !before.hasFocus())
+            collapsedFocus = before;
+        View restore = restoreFocus;
+        restoreFocus = null;
+        if (restore != null && live(restore) && mounted(restore) && restore.getWidth() > 0
+                && getRootView().findFocus() == null)
+            restore.requestFocus();
     }
 
     private static void invalidateMeasures(ViewGroup group) {
@@ -283,6 +299,7 @@ public final class BurinComponents extends ScrollView {
     private void retire() {
         if (activeOwner.get() != this) return;
         activeOwner.clear();
+        collapsedFocus = restoreFocus = null;
         if (commands != null) commands.detach();
     }
 
@@ -822,6 +839,8 @@ public final class BurinComponents extends ScrollView {
     // Runs before each draw of the active owner. Only a visibility change
     // rebuilds, so ordinary resizes and IME insets keep the mounted tree.
     private boolean fitViewport() {
+        View before = collapsedFocus;
+        collapsedFocus = null;
         float density = getResources().getDisplayMetrics().density;
         if (!live(this) || viewportWidth <= 0 || !(density > 0)) return false;
         float width = viewportWidth / density;
@@ -834,7 +853,7 @@ public final class BurinComponents extends ScrollView {
             renderedWidth = width;
             return false;
         }
-        resize();
+        resize(before);
         return true;
     }
 
@@ -858,8 +877,10 @@ public final class BurinComponents extends ScrollView {
 
     // Hidden editors leave without reserving space and return with their
     // text, selection and refused edit. Only visible edits block actions.
-    private void resize() {
+    private void resize(View before) {
         View focus = findFocus();
+        if (before != null && mounted(before) && getRootView().findFocus() == null)
+            focus = before;
         EditText focused = focus instanceof EditText ? (EditText)focus : null;
         int start = focused == null ? -1 : focused.getSelectionStart();
         int end = focused == null ? -1 : focused.getSelectionEnd();
@@ -882,7 +903,8 @@ public final class BurinComponents extends ScrollView {
             getContext().getSystemService(InputMethodManager.class)
                     .hideSoftInputFromWindow(getWindowToken(), 0);
         } else if (focus != null && mounted(focus) && !focus.hasFocus()) {
-            focus.requestFocus();
+            if (focus.getWidth() == 0) restoreFocus = focus;
+            else focus.requestFocus();
         }
         if (focused != null && mounted(focused)) {
             int length = focused.length();
