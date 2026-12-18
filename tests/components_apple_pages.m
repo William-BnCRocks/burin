@@ -402,7 +402,7 @@ static BOOL CheckCommands(void) {
     View *surface = [host valueForKey:@"commands"];
     TestButton *launcher = (TestButton *)[host viewWithTag:78];
     TestSearch *search = [surface valueForKey:@"search"];
-    if (![launcher isKindOfClass:TestButton.class] || !surface.hidden) return NO;
+    if (![launcher isKindOfClass:[TestButton class]] || !surface.hidden) return NO;
     Click(launcher);
     if (opener != 78) return NO;
     Resize(host, 540, 520);
