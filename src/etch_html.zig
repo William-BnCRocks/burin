@@ -11,6 +11,10 @@ const Text = []const u8;
 // for all retained field keys and values. Bound tiny entries as well.
 const max_bytes = 4 * 1024 * 1024;
 const max_fields = 4096;
+/// Longest accepted route, current or retained. Matches the bound Etch
+/// applies to caller-owned page URLs, so current plus 64 retained routes
+/// stay within 65 * 2 KiB = 130 KiB beside the 4 MiB document budget.
+pub const max_route = @import("etch_dom_patch.zig").MAX_META_URL_LEN;
 const Fanout = transport.EtchFanout;
 
 pub const Field = struct {
@@ -55,7 +59,7 @@ pub const Session = struct {
     going_back: bool = false,
 
     fn validRoute(path: Text) bool {
-        return std.mem.startsWith(u8, path, "/") and @import("etch_dom_patch.zig").isSafeUrlWithMax(path, max_bytes);
+        return std.mem.startsWith(u8, path, "/") and @import("etch_dom_patch.zig").isSafeUrlWithMax(path, max_route);
     }
 
     pub fn connect(self: *Session) !void {
@@ -611,6 +615,45 @@ test "retained HTML: bounded history, field storage and version counters" {
     try t.expectError(error.Overflow, app.commit(path, "other", 0, 0, 0, 0));
     try t.expectEqual(64, app.history.items.len);
     try t.expectEqualStrings("/66", app.path);
+}
+
+test "retained HTML: route bound rejects begin and commit before any change" {
+    const t = std.testing;
+    const Late = struct {
+        var html: Text = "";
+        fn mount(_: u32, _: u64, text: Text) void {
+            html = text;
+        }
+        fn field(_: u32, _: Field) void {}
+        fn present(_: u32, _: u32) void {}
+    };
+    const app = try testSession();
+    defer t.allocator.destroy(app);
+    defer app.deinit();
+    try app.connect();
+    try app.attach(1, 0, 10, 10);
+    var long: [max_route + 1]u8 = @splat('r');
+    long[0] = '/';
+    const exact = long[0..max_route];
+    _ = try app.begin(.visit, exact);
+    try app.commit(exact, "a", 0, 0, 0, 0);
+    try t.expectError(error.InvalidRoute, app.begin(.visit, &long));
+    try t.expect(!app.loading);
+    _ = try app.begin(.visit, "/b");
+    try app.commit("/b", "b", 0, 0, 0, 0);
+    try t.expectEqualStrings(exact, try app.begin(.back, ""));
+    for ([_]Text{ &long, "/b c", "//b", "" }) |bad| try t.expectError(error.InvalidDocument, app.commit(bad, "x", 0, 0, 0, 0));
+    try t.expect(app.loading and app.going_back);
+    try t.expectEqual(1, app.history.items.len);
+    try t.expectEqualStrings(exact, app.history.items[0]);
+    try t.expectEqualStrings("/b", app.path);
+    try t.expectEqual(2, app.revision);
+    try app.attach(2, 10, 10, 10);
+    try app.flush(Late);
+    try t.expectEqualStrings("b", Late.html);
+    try app.commit(exact, "a", 0, 0, 0, 0);
+    try t.expectEqual(0, app.history.items.len);
+    try t.expectEqualStrings(exact, app.path);
 }
 
 test "retained HTML: logical highlight follows its owner without moving edits or selection" {
