@@ -132,8 +132,30 @@ For a retained CPU surface, keep `burin.cpu_raster.DamageRenderer` and its
 history alive across frames. Its `draw` method returns the pixel rectangles to
 upload. Call `invalidate()` if another writer touches the surface.
 
-If your renderer already uses `burin.damage.DamageTracker`, convert its latest
-logical damage to physical pixels with caller-owned storage.
+For a retained **tiled** surface, keep the grid, tracker and pixels across
+frames. The grid follows framebuffer resizes. Diff the draw lists using
+the logical dimensions of your scene. After diffing, call
+`tracker.markFull(width, height)` on the first frame, when replacing the pixel
+buffer or when changing the background. Use logical units for both dimensions.
+
+```zig
+var slots: [16]burin.cpu_raster.PixelRect = undefined;
+const drawn = try burin.cpu_raster.rasterizeTiledDamageAndUploads(
+    &fb, ui.slice(), dark.bg, ga, null, null, &grid, &tracker, &slots,
+);
+for (drawn.rects) |r| {
+    try uploadRegion(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+}
+```
+
+`drawn.tiles` counts the rasterized tiles. The returned rectangles borrow
+`slots` and include changes detected by the grid, even if the draw list stayed
+the same. `uploadRegion` is your texture upload function. The upper edges are
+exclusive. An empty result skips the upload. Extra rectangles merge into the
+last slot, so a smaller buffer can increase the area copied.
+
+If you already track every change in your own renderer, convert the tracker's
+logical damage to physical pixels directly. This only covers declared damage.
 
 ```zig
 var slots: [16]burin.cpu_raster.PixelRect = undefined;
@@ -145,24 +167,7 @@ for (rects) |r| {
 }
 ```
 
-`uploadRegion` is your texture upload function. The upper edges are exclusive.
-An empty result skips the upload. Extra rectangles merge into the final slot,
-so a smaller buffer can increase the area copied. A viewport resize requires a
-full upload.
-
-This converts the damage you declared. The tiled rasterizer can repaint more
-than that, for example after a resize or an atlas change, even when the diff is
-empty. To upload what it actually rewrote, ask it directly.
-
-```zig
-var slots: [16]burin.cpu_raster.PixelRect = undefined;
-const drawn = try burin.cpu_raster.rasterizeTiledDamageAndUploads(
-    &fb, draw_list, clear, glyphs, images, null, &grid, &tracker, &slots,
-);
-for (drawn.rects) |r| {
-    try uploadRegion(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
-}
-``` To check a transparent opening, compare the rendered RGBA8 pixels
+To check a transparent opening, compare the rendered RGBA8 pixels
 against a separate frame without the overlay using
 `burin.ui_verifier.firstCutoutChange`. Use `burin.screen_test.verify` to
 check that the intended actions receive input at their centers.

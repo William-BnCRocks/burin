@@ -204,7 +204,8 @@ pub const PixelRect = extern struct { x0: u32, y0: u32, x1: u32, y1: u32 };
 
 /// Converts tracker damage in logical units into half-open framebuffer pixels
 /// at `scale`, rounding outward and clipping to `width` x `height`. Writes only
-/// `out` and returns the used prefix. An empty slice means no pixel changed.
+/// `out` and returns the used prefix. Only declared damage is converted here.
+/// For tile-grid invalidations use `rasterizeTiledDamageAndUploads`.
 /// Full damage, a non-finite rect or an invalid scale reports the whole frame.
 /// Empty rects are skipped. Rects may overlap; copy them in any order. When
 /// `out` is shorter than the damage, the excess is merged into its last slot.
@@ -410,10 +411,9 @@ pub fn rasterizeTiledDamageWithAtlases(
 /// Tiles rasterized plus the framebuffer pixels to upload, borrowed from `out`.
 pub const TiledUploads = struct { tiles: u32, rects: []const PixelRect };
 
-/// Same as `rasterizeTiledDamageWithAtlases`, and also reports what this call
-/// actually rewrote. Unlike `damagePixelRects`, which converts the declared
-/// damage, this covers repaints the grid adds on its own, such as a new size or
-/// a changed atlas, even when `damage` is empty. Rects are half-open and may be
+/// Renders the frame and returns the pixels a retained host needs to upload.
+/// Includes resize and atlas invalidations even when `damage` is empty. The
+/// upload can be smaller than the tiles redrawn. Rects are half-open and may be
 /// copied in any order. An empty slice means no upload. When `out` is shorter
 /// than needed, the excess is merged into its last slot. An empty `out` is
 /// rejected before the grid or framebuffer change.
@@ -445,7 +445,7 @@ pub fn rasterizeTiledDamageAndUploads(
         touched.addAtlasDamage(instances, r.glyphs, r.images, w, h);
         break :blk damagePixelRects(&touched, fb.width, fb.height, fb.scale_factor, out);
     };
-    return .{ .tiles = r.tiles, .rects = rects catch unreachable };
+    return .{ .tiles = r.tiles, .rects = try rects };
 }
 
 /// What one tiled call repainted beyond `damage`: everything, or the users of
@@ -2289,10 +2289,10 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
     try std.testing.expectEqual(@as(u32, 0), idle.tiles);
     try std.testing.expectEqual(@as(usize, 0), idle.rects.len);
 
-    // Sparse damage uploads only the touched tiles.
+    // A small edit within one tile needs only the changed bounds.
     h.diff(&shifted);
     const sparse = try h.frame(bufs, grid, a, &shifted, 8);
-    try std.testing.expect(sparse.rects.len > 0 and Host.area(sparse) < 64 * 64);
+    try std.testing.expect(sparse.rects.len > 0 and Host.area(sparse) <= 16 * 8);
 
     // Same draw list, new atlas stamp on the same atlas: the submitted diff is
     // empty, so converting it misses the repaint. The upload covers the image
@@ -2302,13 +2302,14 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
     try std.testing.expectEqual(@as(usize, 0), (try damagePixelRects(&h.damage, 64, 64, 1, &h.slots)).len);
     const restamped = try h.frame(bufs, grid, a, &shifted, 8);
     try std.testing.expectEqual(@as(u32, 4), restamped.tiles);
-    try std.testing.expect(restamped.rects.len > 0 and Host.area(restamped) <= h.imageArea());
+    const restamped_area = Host.area(restamped); // The next call reuses the same output slots.
+    try std.testing.expect(restamped.rects.len > 0 and restamped_area <= h.imageArea());
 
     // An unrelated simultaneous edit is uploaded with the atlas repaint.
     _ = try Solid.fill(a, .{ 0, 200, 0, 255 });
     h.diff(&base);
     const both = try h.frame(bufs, grid, a, &base, 8);
-    try std.testing.expect(Host.area(both) > Host.area(restamped) and Host.area(both) * 4 < 64 * 64);
+    try std.testing.expect(Host.area(both) > restamped_area and Host.area(both) * 4 < 64 * 64);
 
     // Another atlas that shares the generation stamp.
     _ = try Solid.fill(b, .{ 200, 0, 200, 255 });
@@ -2360,11 +2361,27 @@ test "tiled uploads keep a host copy equal to a full render when the grid repain
         try std.testing.expect(partial.rects.len > 0 and Host.area(partial) * 8 < @as(u64, h.width) * h.height);
         h.diff(&shifted);
         try std.testing.expectEqual(@as(usize, 0), (try h.frame(bufs, grid, a, &shifted, 8)).rects.len);
-        _ = try Solid.fill(a, .{ 255, 255, 255, 255 });
+        const channel: u8 = if (h.scale < 1 or h.scale == 2) 255 else 0;
+        _ = try Solid.fill(a, .{ channel, 255, 255, 255 });
         h.diff(&shifted);
         const refill = try h.frame(bufs, grid, a, &shifted, 8);
         try std.testing.expect(refill.rects.len > 0 and Host.area(refill) <= h.imageArea());
     }
+
+    // At half scale the last visible logical units are beyond the physical
+    // viewport dimensions. Clipping in pixel units would lose this upload.
+    var edge = image;
+    edge.rect = .{ 108, 108, 16, 16 };
+    const at_edge = [_]instance.Instance{edge};
+    h.width = 64;
+    h.height = 64;
+    h.scale = 0.5;
+    h.diff(&at_edge);
+    _ = try h.frame(bufs, grid, a, &at_edge, 1);
+    _ = try Solid.fill(a, .{ 240, 10, 20, 255 });
+    h.diff(&at_edge);
+    const edge_change = try h.frame(bufs, grid, a, &at_edge, 1);
+    try std.testing.expectEqualSlices(PixelRect, &.{.{ .x0 = 53, .y0 = 53, .x1 = 63, .y1 = 63 }}, edge_change.rects);
 }
 
 test "opaque rect fast path leaves zero interior pixel holes on 10x10 square" {
