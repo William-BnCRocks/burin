@@ -2,6 +2,17 @@
 #import <AppKit/AppKit.h>
 #include "burin_components.h"
 
+// An embedding responder may consume keys before they reach NSWindow.
+@interface EmbeddingResponder : NSResponder
+@property(nonatomic) NSUInteger forwarded;
+@end
+@implementation EmbeddingResponder
+- (void)keyDown:(NSEvent *)event {
+    (void)event;
+    self.forwarded++;
+}
+@end
+
 // Capture calls made by the host to the OS announcement API. Selection
 // announcements remain distinct from the fixture's Saved notifications.
 static unsigned noticeAnnouncements;
@@ -131,6 +142,16 @@ int main(void) {
         // Embedders may deliver keyDown: directly to the first responder.
         if (![window makeFirstResponder:archive] || window.firstResponder != archive ||
             burin_ui_command_get(3, 0) != 0) return 29;
+        EmbeddingResponder *embedding = [EmbeddingResponder new];
+        NSResponder *next = host.nextResponder;
+        host.nextResponder = embedding;
+        [archive keyDown:down];
+        if (burin_ui_command_get(3, 0) != 1 || embedding.forwarded) return 86;
+        [host keyDown:up];
+        if (burin_ui_command_get(3, 0) != 0 || embedding.forwarded) return 87;
+        [host keyDown:unbound];
+        if (embedding.forwarded != 1) return 88;
+        host.nextResponder = next;
         [archive keyDown:down];
         if (burin_ui_command_get(3, 0) != 1 || window.firstResponder != archive) return 23;
         [window.firstResponder keyDown:down];

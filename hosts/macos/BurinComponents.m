@@ -147,7 +147,7 @@ static NSTextField *Label(BurinElement e) {
     return self;
 }
 
-- (BOOL)performKeyEquivalent:(NSEvent *)event {
+- (BOOL)handleCommandKey:(NSEvent *)event {
     if (_commands && event.type == NSEventTypeKeyDown && !event.isARepeat) {
         NSResponder *responder = self.window.firstResponder;
         NSTextView *editor = [responder isKindOfClass:NSTextView.class] ? (NSTextView *)responder : nil;
@@ -164,7 +164,17 @@ static NSTextField *Label(BurinElement e) {
                            modifiers:modifiers editing:editor.isEditable]) return YES;
         }
     }
-    return [super performKeyEquivalent:event];
+    return NO;
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    return [self handleCommandKey:event] || [super performKeyEquivalent:event];
+}
+
+- (void)keyDown:(NSEvent *)event {
+    // A container can intercept the responder chain before NSWindow gets
+    // a chance to try key equivalents. Consume handled commands here.
+    if (![self handleCommandKey:event]) [super keyDown:event];
 }
 
 - (void)feedback:(NSString *)message {
