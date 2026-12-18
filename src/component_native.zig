@@ -23,14 +23,14 @@ pub const Scroll = struct { offset: f32, max_offset: f32 };
 
 /// Start at the top, revealing the focused control if necessary.
 pub fn draw(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface) !void {
-    _ = try frame(app, state, vp, builder, actions, null, null);
+    _ = try frame(app, state, vp, builder, actions, null, null, &.{});
 }
 
 /// Pass the previous offset plus the wheel or drag delta. Explicit scrolling
 /// takes precedence over focus, including while a textarea owns the keyboard.
 pub fn drawScrolled(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: f32) !Scroll {
     if (!std.math.isFinite(offset)) return error.InvalidScroll;
-    return frame(app, state, vp, builder, actions, offset, null);
+    return frame(app, state, vp, builder, actions, offset, null, &.{});
 }
 
 /// One retained value per mounted component surface. No caller-owned node or
@@ -47,6 +47,9 @@ pub const ScrollState = struct {
     count: usize = 0,
     page: ?usize = null,
     focus: u32 = 0,
+    // Preserve fully visible focus across late layout changes. A manual
+    // offset change takes precedence until the next painted frame.
+    focus_visible: bool = false,
     root: Scroll = .{ .offset = 0, .max_offset = 0 },
     area: Rect = @splat(0),
 
@@ -56,17 +59,19 @@ pub const ScrollState = struct {
         return null;
     }
 
-    fn move(target: *Scroll, delta: f32) bool {
+    fn move(self: *ScrollState, target: *Scroll, delta: f32) bool {
         if (!std.math.isFinite(delta)) return false;
         const old = target.offset;
         target.offset = std.math.clamp(old + delta, 0, target.max_offset);
-        return old != target.offset;
+        if (old == target.offset) return false;
+        self.focus_visible = false;
+        return true;
     }
 
     /// Target an explicit scroll_id, or zero for the document.
     pub fn scrollBy(self: *ScrollState, id: u32, delta: f32) bool {
-        if (id == 0) return move(&self.root, delta);
-        for (self.entries[0..self.count]) |*e| if (e.id == id) return move(&e.scroll, delta);
+        if (id == 0) return self.move(&self.root, delta);
+        for (self.entries[0..self.count]) |*e| if (e.id == id) return self.move(&e.scroll, delta);
         return false;
     }
 
@@ -82,16 +87,27 @@ pub const ScrollState = struct {
         while (i > 0) {
             i -= 1;
             const e = &self.entries[i];
-            if (contains(e.clip, x, y) and move(&e.scroll, delta)) return true;
+            if (contains(e.clip, x, y) and self.move(&e.scroll, delta)) return true;
         }
-        return move(&self.root, delta);
+        return self.move(&self.root, delta);
     }
 };
 
 /// Retain scrolls alongside State and give Input.scroll_state the same pointer.
 /// Legacy draw/drawScrolled keep the single document scroll fallback.
 pub fn drawWithScroll(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: *ScrollState) !Scroll {
-    return frame(app, state, vp, builder, actions, null, scrolls);
+    return frame(app, state, vp, builder, actions, null, scrolls, &.{});
+}
+
+const images = @import("image_atlas.zig");
+/// Bind existing atlas entries by the same asset path used on the web.
+/// The renderer borrows this table only for the duration of the draw.
+pub const ImageAsset = struct { src: Text, entry: images.ImageEntry };
+
+/// The atlas backend uses normal blending. Missing entries, uneven sprite
+/// grids and unoccupied slots fall back to the accessible description.
+pub fn drawWithImages(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, builder: *kit.DrawBuilder, actions: *a11y.ActionSurface, scrolls: ?*ScrollState, assets: []const ImageAsset) !Scroll {
+    return frame(app, state, vp, builder, actions, null, scrolls, assets);
 }
 
 fn revealOffset(old: f32, top: f32, bottom: f32, height: f32) f32 {
@@ -100,7 +116,7 @@ fn revealOffset(old: f32, top: f32, bottom: f32, height: f32) f32 {
     return old;
 }
 
-fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32, retained: ?*ScrollState) !Scroll {
+fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *kit.DrawBuilder, actions: *a11y.ActionSurface, offset: ?f32, retained: ?*ScrollState, assets: []const ImageAsset) !Scroll {
     try ui.validate(app);
     if (state.page >= app.pages.len) return error.InvalidPage;
     var area = try vp.usableRect();
@@ -110,6 +126,7 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     defer b.popClip();
     const palette = app.tokens orelse ui.Tokens{};
     var f: Frame = .{ .app = app, .state = state, .b = b, .focus_color = rgba(palette.focusColor()), .scale = vp.font_scale, .clip = b.currentClip().? };
+    f.assets = assets;
     f.viewport_clip = f.clip;
     f.previous = retained;
     f.next.area = f.clip;
@@ -118,7 +135,7 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     var base: f32 = 0;
     if (retained) |old| {
         if (old.page == state.page) base = old.root.offset;
-        f.reveal_focus = old.page != state.page or old.focus != state.focus or !std.meta.eql(old.area, f.clip);
+        f.reveal_focus = old.focus_visible or old.page != state.page or old.focus != state.focus or !std.meta.eql(old.area, f.clip);
     }
     const height = try f.layout(area);
     if (f.deferred) {
@@ -181,6 +198,7 @@ const Frame = struct {
     const Box = struct { height: f32, text_height: f32 };
     app: ui.App,
     state: *const ui.State,
+    assets: []const ImageAsset = &.{},
     b: *kit.DrawBuilder,
     focus_color: theme.Color,
     scale: f32,
@@ -283,6 +301,10 @@ const Frame = struct {
         return .{ .node = node, .style = style, .layout = arrangement };
     }
 
+    fn textWidth(self: *Frame, text: Text, r: ui.Resolved) f32 {
+        return self.b.atlas.measureWidthWeighted(text, self.px(dp(r.font_size)), if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular);
+    }
+
     fn preferred(self: *Frame, raw: ui.Node) f32 {
         const resolved = self.unwrap(raw) orelse return 0;
         const node = resolved.node;
@@ -311,10 +333,22 @@ const Frame = struct {
                 for (form.children) |child| width = @max(width, self.preferred(child));
                 return width + pad;
             },
+            .image, .figure => {
+                const img = if (node == .image) node.image else node.figure.image;
+                const img_w = if (self.lookup(img)) |entry|
+                    if (img.width) |width| dp(width) else dp(img.height orelse entry.h) * entry.aspect()
+                else
+                    @max(dp(img.width orelse 0), self.textWidth(img.alt, r));
+                const cap_w: f32 = if (node == .figure and node.figure.caption.len != 0)
+                    self.preferred(.{ .caption = node.figure.caption })
+                else
+                    0;
+                return @max(pad + img_w, cap_w);
+            },
             .divider => return @max(1, dp(r.border_width)),
             .hidden, .styled => unreachable,
         };
-        return pad + self.b.atlas.measureWidthWeighted(text, self.px(dp(r.font_size)), if (r.weight >= 700) .bold else if (r.weight >= 600) .semibold else if (r.weight >= 500) .medium else .regular);
+        return pad + self.textWidth(text, r);
     }
 
     fn group(self: *Frame, children: anytype, role: ui.Role, overrides: ui.Style, x: f32, y: f32, w: f32) anyerror!f32 {
@@ -458,6 +492,59 @@ const Frame = struct {
         return bounds.height;
     }
 
+    fn lookup(self: *const Frame, img: ui.Image) ?images.ImageEntry {
+        for (self.assets) |asset| {
+            if (!std.mem.eql(u8, asset.src, img.src)) continue;
+            var entry = asset.entry;
+            if (!entry.occupied or entry.w == 0 or entry.h == 0 or @as(u32, entry.x) + entry.w > images.IMG_ATLAS_W or @as(u32, entry.y) + entry.h > images.IMG_ATLAS_H) return null;
+            if (img.sprite) |grid| {
+                if (entry.w % grid.columns != 0 or entry.h % grid.rows != 0) return null;
+                entry.w /= grid.columns;
+                entry.h /= grid.rows;
+                entry.x += entry.w * grid.column;
+                entry.y += entry.h * grid.row;
+                entry.source_aspect = dp(grid.cell_width) / dp(grid.cell_height);
+                entry.sprite = true;
+            }
+            return entry;
+        }
+        return null;
+    }
+
+    fn media(self: *Frame, fig: ui.Figure, s: ui.Resolved, x: f32, y: f32, w: f32) anyerror!f32 {
+        const bounds = try self.box();
+        const pad = padding(s, w);
+        const inner = w - 2 * pad;
+        const img = fig.image;
+        var h: f32 = 0;
+        // Content reaches into a border wider than the padding. Fill beneath
+        // it and stroke the border once above, so opaque media hides no edge.
+        const overlay = dp(s.border_width) > pad and s.border & 255 != 0;
+        const painted = self.paint and self.visible(y, bounds.height);
+        var fill = s;
+        if (overlay) fill.border_width = 0;
+        if (painted) try self.decorate(.{ x, y, w, bounds.height }, fill, 0);
+        if (self.lookup(img)) |entry| {
+            const ratio = entry.aspect();
+            const width = @min(inner, if (img.width) |width| dp(width) else dp(img.height orelse entry.h) * ratio);
+            h = if (img.height) |height| dp(height) else width / ratio;
+            const dx = switch (s.alignment) {
+                .start => 0,
+                .center => (inner - width) / 2,
+                .end => inner - width,
+            };
+            if (self.paint and self.visible(y + pad, h)) try self.b.imageQuad(x + pad + dx, y + pad, width, h, &entry, if (img.fit == .cover) .cover else .contain, dp(s.radius), rgba(0xffffffff), rgba(0), 0, 0);
+        } else {
+            h = @max(dp(img.height orelse 0), try self.paragraph(img.alt, x + pad, y + pad, inner, s));
+        }
+        if (painted and overlay) try self.b.rectId(x, y, w, bounds.height, rgba(0), rgba(s.border), dp(s.border_width), dp(s.radius), 0);
+        // Like <figcaption>, the caption follows the decorated media box and
+        // shares the ordinary caption's box, decoration and text path.
+        bounds.height = @max(dp(s.min_height), 2 * pad + h);
+        const caption: f32 = if (fig.caption.len != 0) try self.render(.{ .caption = fig.caption }, x, y + bounds.height, w) else 0;
+        return bounds.height + caption;
+    }
+
     fn render(self: *Frame, raw: ui.Node, x: f32, y: f32, w: f32) !f32 {
         const resolved = self.unwrap(raw) orelse return 0;
         const node = resolved.node;
@@ -465,6 +552,8 @@ const Frame = struct {
         const overrides = resolved.style;
         const role = ui.nodeRole(node);
         switch (node) {
+            .image => |img| return self.media(.{ .image = img }, ui.resolve(self.app, role, overrides), x, y, w),
+            .figure => |fig| return self.media(fig, ui.resolve(self.app, role, overrides), x, y, w),
             .fragment => |fragment| return self.group(fragment.children, role, overrides, x, y, w),
             .column, .row, .card, .list, .list_row => |children| return self.groupWithSummary(children, role, overrides, x, y, w, null, arrangement),
             .disclosure => |d| return self.groupWithSummary(d.children, role, overrides, x, y, w, d.summary, null),
@@ -588,6 +677,7 @@ const Frame = struct {
         if (self.count == self.items.len) return error.TooManyActions;
         var end = @min(label.len, 64);
         while (end > 0 and end < label.len and label[end] & 0xc0 == 0x80) end -= 1;
+        if (id == self.state.focus) self.next.focus_visible = hit[3] >= r[3] - 0.01;
         self.items[self.count] = Item.initWithCaps(id, label[0..end], caps, true, hit);
         self.count += 1;
         return true;
@@ -1069,4 +1159,562 @@ test "focus reveal accounts for a minimum-only track before the target" {
     const root = try drawWithScroll(app, &.{ .focus = 1 }, try viewport.ViewportMetrics.desktop(620, 180, 1), &b, &actions, &scrolls);
     try t.expect(root.offset > 140);
     try t.expectEqual(44, actions.findById(1).?.rect[3]);
+}
+
+test "native images emit atlas imageQuads for plain and 4x3 sprite cells and fall back when absent" {
+    const t = std.testing;
+    const inst_mod = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const plain_px: [32 * 16 * 4]u8 = @splat(0xff);
+    const sheet_px: [48 * 24 * 4]u8 = @splat(0xaa);
+    const plain = (try img_atlas.uploadRgba(32, 16, &plain_px)).*;
+    const sheet = (try img_atlas.uploadRgba(48, 24, &sheet_px)).*;
+    const assets = [_]ImageAsset{
+        .{ .src = "/assets/plain.png", .entry = plain },
+        .{ .src = "/assets/sheet.png", .entry = sheet },
+        .{ .src = "/assets/empty.png", .entry = .{ .occupied = false, .x = 0, .y = 0, .w = 16, .h = 16 } },
+    };
+    const last_cell: ui.Sprite = .{ .columns = 4, .rows = 3, .column = 3, .row = 2, .cell_width = 12, .cell_height = 8 };
+    const app: ui.App = .{
+        .name = "Media",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .radius = 6 }, .{ .image = .{ .src = "/assets/plain.png", .alt = "Plain", .width = 128 } }),
+            .{ .figure = .{ .image = .{ .src = "/assets/sheet.png", .alt = "Cover", .width = 96, .height = 32, .fit = .cover, .sprite = last_cell }, .caption = "Last cell" } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 96, .height = 32, .fit = .contain, .sprite = last_cell } },
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 400, 1);
+    var buf: [256]inst_mod.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    var quads: [4]inst_mod.Instance = undefined;
+    var quad_count: usize = 0;
+    var has_caption_glyph = false;
+    const caption_color = rgba(ui.resolve(app, .caption, .{}).foreground);
+    for (b.slice()) |inst| {
+        if (inst.kind == @backingInt(inst_mod.Kind.image)) {
+            quads[quad_count] = inst;
+            quad_count += 1;
+        } else if (inst.kind == @backingInt(inst_mod.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &caption_color)) {
+            has_caption_glyph = true;
+        }
+    }
+    try t.expectEqual(@as(usize, 3), quad_count);
+    try t.expect(has_caption_glyph);
+
+    const px: f32 = @floatFromInt(plain.x);
+    const py: f32 = @floatFromInt(plain.y);
+    const sx: f32 = @floatFromInt(sheet.x);
+    const sy: f32 = @floatFromInt(sheet.y);
+    // Plain 32x16 image scaled to width 128 keeps 2:1 aspect (128x64) and corner radius.
+    try t.expectEqual([4]f32{ 0, 0, 128, 64 }, quads[0].rect);
+    try t.expectEqual([4]f32{ px, py, px + 32, py + 16 }, quads[0].radii);
+    try t.expectEqual(@as(f32, 6), quads[0].shadow_offset_x);
+    // 4x3 last cell (12x8) in 96x32 viewport: cover crops vertically, contain pillarboxes horizontally.
+    try t.expectEqual([4]f32{ 0, 74, 96, 32 }, quads[1].rect);
+    try t.expectEqual([4]f32{ sx + 36, sy + 18, sx + 48, sy + 22 }, quads[1].radii);
+    try t.expectEqual(@as(f32, 24), quads[2].rect[0]);
+    try t.expectEqual(@as(f32, 48), quads[2].rect[2]);
+    try t.expectEqual(@as(f32, 32), quads[2].rect[3]);
+    try t.expectEqual([4]f32{ sx + 36, sy + 16, sx + 48, sy + 24 }, quads[2].radii);
+
+    // Absent assets, uneven sprite grids and unoccupied slots fall back without emitting image quads.
+    const fallback: ui.App = .{
+        .name = "Fallback",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "Fallback alt", .height = 40 }, .caption = "Fallback cap" } },
+            .{ .image = .{ .src = "/assets/plain.png", .alt = "Uneven", .sprite = .{ .columns = 3, .rows = 2, .column = 2, .row = 1 } } },
+            .{ .image = .{ .src = "/assets/empty.png", .alt = "" } },
+        } }},
+    };
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(fallback, &.{}, vp, &b, &actions, null, &assets);
+    var alt_glyphs: usize = 0;
+    var cap_glyphs: usize = 0;
+    const text_color = rgba(ui.resolve(fallback, .text, .{}).foreground);
+    const fb_cap_color = rgba(ui.resolve(fallback, .caption, .{}).foreground);
+    for (b.slice()) |inst| {
+        try t.expect(inst.kind != @backingInt(inst_mod.Kind.image));
+        if (inst.kind == @backingInt(inst_mod.Kind.glyph)) {
+            if (std.mem.eql(f32, &inst.fill_rgba, &text_color)) alt_glyphs += 1;
+            if (std.mem.eql(f32, &inst.fill_rgba, &fb_cap_color)) cap_glyphs += 1;
+        }
+    }
+    try t.expect(alt_glyphs > 0 and cap_glyphs > 0);
+}
+
+test "intrinsic row figures reserve caption width without atlas or when image width is narrower" {
+    const t = std.testing;
+    const inst_mod = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const app: ui.App = .{
+        .name = "Figures",
+        .show_name = false,
+        .styles = &.{
+            .{ .role = .app, .style = .{ .padding = 0 } },
+            .{ .role = .caption, .style = .{ .foreground = 0x224466ff } },
+        },
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .row = &.{
+                .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "" }, .caption = "Figure 1" } },
+                .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+            } },
+            .{ .row = &.{
+                .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "", .width = 8 }, .caption = "Figure 1" } },
+                .{ .link = .{ .id = 2, .path = "/", .label = "After" } },
+            } },
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 300, 1);
+    var buf: [256]inst_mod.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &.{});
+
+    const caption = ui.resolve(app, .caption, .{});
+    const expected = ga.measureWidthWeighted("Figure 1", caption.font_size, .semibold);
+    const first = actions.findById(1).?.rect;
+    const second = actions.findById(2).?.rect;
+    try t.expect(first[0] >= expected and first[0] == second[0] and second[1] > first[1]);
+    var visible = [_]usize{ 0, 0 };
+    for (b.slice()) |inst| {
+        if (inst.kind != @backingInt(inst_mod.Kind.glyph) or !std.mem.eql(f32, &inst.fill_rgba, &rgba(caption.foreground))) continue;
+        try t.expect(inst.rect[2] > 0 and inst.clip_rect[2] >= expected - 0.01);
+        visible[@intFromBool(inst.rect[1] >= second[1])] += 1;
+    }
+    try t.expectEqual([2]usize{ 7, 7 }, visible);
+}
+
+test "figure captions share ordinary caption decoration, padding, minimum height and following link offset" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const rules = [_]ui.Rule{.{ .role = .caption, .style = .{ .padding = 6, .min_height = 60, .background = 0x334455ff, .border_width = 1, .border = 0x998877ff, .foreground = 0x224466ff } }};
+    const vp = try viewport.ViewportMetrics.desktop(400, 300, 1);
+    var buf: [256]ins.Instance = undefined;
+    var ordinary: []const ins.Instance = &.{};
+    defer t.allocator.free(ordinary);
+    var link_rects: [2][4]f32 = undefined;
+    const firsts = [_]ui.Node{
+        .{ .caption = "Figure 1" },
+        .{ .figure = .{ .image = .{ .src = "/assets/missing.png", .alt = "" }, .caption = "Figure 1" } },
+    };
+    for (firsts, 0..) |first, i| {
+        const app: ui.App = .{ .name = "Captions", .show_name = false, .styles = &rules, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+            first,
+            .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+        } }} };
+        var actions = a11y.ActionSurface.init(1);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &.{});
+        link_rects[i] = actions.findById(1).?.rect;
+        var decorated = false;
+        var glyphs: usize = 0;
+        for (b.slice()) |inst| {
+            if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x334455ff))) {
+                try t.expectEqual([4]f32{ 16, 16, 368, 60 }, inst.rect);
+                try t.expectEqual(@as(f32, 1), inst.border_width);
+                decorated = true;
+            } else if (inst.kind == @backingInt(ins.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &rgba(0x224466ff))) {
+                try t.expectApproxEqAbs(@as(f32, 22), inst.clip_rect[0], 0.01);
+                try t.expectApproxEqAbs(@as(f32, 22), inst.clip_rect[1], 0.01);
+                glyphs += 1;
+            }
+        }
+        try t.expect(decorated);
+        try t.expectEqual(@as(usize, 7), glyphs);
+        if (i == 0) ordinary = try t.allocator.dupe(ins.Instance, b.slice()) else try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ordinary), std.mem.sliceAsBytes(b.slice()));
+    }
+    try t.expectEqual(@as(f32, 16 + 60 + 10), link_rects[0][1]);
+    try t.expectEqual(link_rects[0], link_rects[1]);
+}
+
+test "styled figure decorates and pads only its media, leaving the caption outside" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const px: [32 * 16 * 4]u8 = @splat(0xff);
+    const assets = [_]ImageAsset{.{ .src = "/assets/plain.png", .entry = (try img_atlas.uploadRgba(32, 16, &px)).* }};
+    const app: ui.App = .{
+        .name = "Figure",
+        .show_name = false,
+        .styles = &.{
+            .{ .role = .app, .style = .{ .padding = 0 } },
+            .{ .role = .caption, .style = .{ .padding = 0, .foreground = 0x224466ff } },
+        },
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .padding = 8, .background = 0x334455ff, .border_width = 2, .border = 0x998877ff }, .{ .figure = .{ .image = .{ .src = "/assets/plain.png", .alt = "", .width = 64 }, .caption = "Figure 1" } }),
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 300, 1);
+    var buf: [256]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    var decorations: usize = 0;
+    var quads: usize = 0;
+    var glyphs: usize = 0;
+    for (b.slice()) |inst| {
+        if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x334455ff))) {
+            // 64x32 media plus 8px padding on each side; caption excluded.
+            try t.expectEqual(@as(f32, 0), inst.rect[1]);
+            try t.expectEqual(@as(f32, 48), inst.rect[3]);
+            try t.expectEqual(@as(f32, 2), inst.border_width);
+            decorations += 1;
+        } else if (inst.kind == @backingInt(ins.Kind.image)) {
+            try t.expectEqual([4]f32{ 8, 8, 64, 32 }, inst.rect);
+            quads += 1;
+        } else if (inst.kind == @backingInt(ins.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &rgba(0x224466ff))) {
+            // The caption starts below the media box, unpadded by the figure.
+            try t.expectApproxEqAbs(@as(f32, 0), inst.clip_rect[0], 0.01);
+            try t.expectApproxEqAbs(@as(f32, 48), inst.clip_rect[1], 0.01);
+            glyphs += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 1), decorations);
+    try t.expectEqual(@as(usize, 1), quads);
+    try t.expectEqual(@as(usize, 7), glyphs);
+}
+
+test "unpadded opaque media keeps a single translucent border visible on all four edges" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const raster = @import("cpu_raster.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    var blue: [32 * 16 * 4]u8 = undefined;
+    for (0..32 * 16) |i| blue[i * 4 ..][0..4].* = .{ 0, 0, 255, 255 };
+    const assets = [_]ImageAsset{.{ .src = "/assets/blue.png", .entry = (try img_atlas.uploadRgba(32, 16, &blue)).* }};
+    const app: ui.App = .{
+        .name = "Border",
+        .show_name = false,
+        .styles = &.{
+            .{ .role = .app, .style = .{ .padding = 0 } },
+            .{ .role = .caption, .style = .{ .padding = 0, .foreground = 0x224466ff } },
+        },
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .padding = 0, .background = 0x00ff00ff, .border_width = 3, .border = 0xff000080 }, .{ .figure = .{ .image = .{ .src = "/assets/blue.png", .alt = "", .width = 64 }, .caption = "Figure 1" } }),
+        } }},
+    };
+    // The viewport matches the media so the image reaches every border edge.
+    const vp = try viewport.ViewportMetrics.desktop(64, 96, 1);
+    var buf: [256]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    var strokes: usize = 0;
+    var quads: usize = 0;
+    var glyphs: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind == @backingInt(ins.Kind.image)) {
+            try t.expectEqual([4]f32{ 0, 0, 64, 32 }, inst.rect);
+            try t.expectEqual(@as(f32, 0), inst.border_width);
+            quads += 1;
+        } else if (std.mem.eql(f32, &inst.fill_rgba, &rgba(0x00ff00ff))) {
+            try t.expectEqual([4]f32{ 0, 0, 64, 32 }, inst.rect);
+            try t.expectEqual(@as(f32, 0), inst.border_width);
+        } else if (inst.kind == @backingInt(ins.Kind.rect) and inst.border_width > 0) {
+            try t.expectEqual([4]f32{ 0, 0, 64, 32 }, inst.rect);
+            try t.expectEqual(rgba(0), inst.fill_rgba);
+            try t.expectEqual(rgba(0xff000080), inst.border_rgba);
+            try t.expectEqual(@as(f32, 3), inst.border_width);
+            try t.expectEqual(@as(usize, 1), quads);
+            strokes += 1;
+        } else if (inst.kind == @backingInt(ins.Kind.glyph) and std.mem.eql(f32, &inst.fill_rgba, &rgba(0x224466ff))) {
+            try t.expectApproxEqAbs(@as(f32, 32), inst.clip_rect[1], 0.01);
+            glyphs += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 1), quads);
+    try t.expectEqual(@as(usize, 1), strokes);
+    try t.expectEqual(@as(usize, 7), glyphs);
+
+    const pixels = try t.allocator.alloc(u8, 64 * 96 * 4);
+    defer t.allocator.free(pixels);
+    var fb = raster.Framebuffer.init(64, 96, pixels);
+    raster.rasterizeWithAtlases(&fb, b.slice(), .{ 1, 1, 1, 1 }, ga, img_atlas, null);
+    const Probe = struct {
+        fn expect(frame_buffer: *const raster.Framebuffer, x: usize, y: usize, want: [3]u8) !void {
+            const px = frame_buffer.pixels[(y * 64 + x) * 4 ..][0..4];
+            for (want, px[0..3]) |w, got| try std.testing.expect(@abs(@as(i16, w) - got) <= 2);
+            try std.testing.expectEqual(@as(u8, 255), px[3]);
+        }
+    };
+    // Half-opaque red stroked once over opaque blue; a second stroke would give 191.
+    const ring = [3]u8{ 128, 0, 127 };
+    try Probe.expect(&fb, 32, 1, ring);
+    try Probe.expect(&fb, 32, 30, ring);
+    try Probe.expect(&fb, 1, 16, ring);
+    try Probe.expect(&fb, 62, 16, ring);
+    // Inside the 3 dp ring the media is untouched by fill or border.
+    for ([_][2]usize{ .{ 32, 3 }, .{ 32, 28 }, .{ 3, 16 }, .{ 60, 16 }, .{ 32, 16 } }) |p| try Probe.expect(&fb, p[0], p[1], .{ 0, 0, 255 });
+}
+
+test "sprites use declared cell aspect for contain, cover and auto-sizing without changing plain images" {
+    const t = std.testing;
+    const inst_mod = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const sheet_px: [40 * 10 * 4]u8 = @splat(0xaa);
+    const plain_px: [20 * 10 * 4]u8 = @splat(0x55);
+    const sheet = (try img_atlas.uploadRgba(40, 10, &sheet_px)).*;
+    const plain = (try img_atlas.uploadRgba(20, 10, &plain_px)).*;
+    const assets = [_]ImageAsset{
+        .{ .src = "/assets/sheet.png", .entry = sheet },
+        .{ .src = "/assets/plain.png", .entry = plain },
+    };
+    const square_col1: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0 };
+    const tall_col0: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 0, .row = 0, .cell_width = 1, .cell_height = 2 };
+    const wide_col1: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0, .cell_width = 4, .cell_height = 1 };
+    const app: ui.App = .{
+        .name = "Sprites",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .contain, .sprite = square_col1 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .cover, .sprite = tall_col0 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .contain, .sprite = tall_col0 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .cover, .sprite = wide_col1 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 32, .height = 32, .fit = .contain, .sprite = wide_col1 } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 24, .sprite = square_col1 } },
+            .{ .row = &.{
+                .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .height = 24, .sprite = tall_col0 } },
+                .{ .link = .{ .id = 1, .path = "/", .label = "Side" } },
+            } },
+            .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .sprite = square_col1 } },
+            .{ .image = .{ .src = "/assets/plain.png", .alt = "", .width = 32, .height = 32, .fit = .contain } },
+            .{ .image = .{ .src = "/assets/plain.png", .alt = "" } },
+        } }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(400, 500, 1);
+    var buf: [256]inst_mod.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    try t.expect(sheet.source_aspect == null and plain.source_aspect == null);
+    var quads: [16]inst_mod.Instance = undefined;
+    var quad_count: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind == @backingInt(inst_mod.Kind.image)) {
+            quads[quad_count] = inst;
+            quad_count += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 10), quad_count);
+
+    const sx: f32 = @floatFromInt(sheet.x);
+    const sy: f32 = @floatFromInt(sheet.y);
+    const px: f32 = @floatFromInt(plain.x);
+    const py: f32 = @floatFromInt(plain.y);
+
+    // 40x10 2-column sheet, default square sprite into 32x32 contain fills 32x32 and samples 20x10 UV.
+    try t.expectEqual([4]f32{ 0, 0, 32, 32 }, quads[0].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[0].radii);
+    // Declared 1:2 portrait sprite into 32x32: cover crops Y proportionally, contain pillarboxes X.
+    try t.expectEqual([4]f32{ 0, 42, 32, 32 }, quads[1].rect);
+    try t.expectEqual([4]f32{ sx, sy + 2.5, sx + 20, sy + 7.5 }, quads[1].radii);
+    try t.expectEqual([4]f32{ 8, 84, 16, 32 }, quads[2].rect);
+    try t.expectEqual([4]f32{ sx, sy, sx + 20, sy + 10 }, quads[2].radii);
+    // Declared 4:1 wide sprite into 32x32: cover crops X proportionally, contain letterboxes Y.
+    try t.expectEqual([4]f32{ 0, 126, 32, 32 }, quads[3].rect);
+    try t.expectEqual([4]f32{ sx + 27.5, sy, sx + 32.5, sy + 10 }, quads[3].radii);
+    try t.expectEqual([4]f32{ 0, 180, 32, 8 }, quads[4].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[4].radii);
+    // Auto-height (width only), auto-width in intrinsic row (height only), and full auto-size honor declared cell aspect.
+    try t.expectEqual([4]f32{ 0, 210, 24, 24 }, quads[5].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[5].radii);
+    try t.expectEqual([4]f32{ 0, 244, 12, 24 }, quads[6].rect);
+    try t.expectEqual([4]f32{ sx, sy, sx + 20, sy + 10 }, quads[6].radii);
+    const side = actions.findById(1).?.rect;
+    try t.expectEqual(@as(f32, 22), side[0]);
+    try t.expectEqual(@as(f32, 244), side[1]);
+    try t.expectEqual([4]f32{ 0, 298, 10, 10 }, quads[7].rect);
+    try t.expectEqual([4]f32{ sx + 20, sy, sx + 40, sy + 10 }, quads[7].radii);
+    // Plain 20x10 non-sprite retains its 2:1 pixel aspect for both contain and auto-sizing.
+    try t.expectEqual([4]f32{ 0, 326, 32, 16 }, quads[8].rect);
+    try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[8].radii);
+    try t.expectEqual([4]f32{ 0, 360, 20, 10 }, quads[9].rect);
+    try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[9].radii);
+}
+
+test "magnified sprite cells in images and figures never bleed from neighboring cells" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const raster = @import("cpu_raster.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    // 4x2 opaque sheet, red left and blue right, plus a 2x1 sheet of one-texel cells.
+    var sheet_px: [4 * 2 * 4]u8 = undefined;
+    for (0..8) |i| sheet_px[i * 4 ..][0..4].* = if (i % 4 < 2) red else blue;
+    const assets = [_]ImageAsset{
+        .{ .src = "/assets/sheet.png", .entry = (try img_atlas.uploadRgba(4, 2, &sheet_px)).* },
+        .{ .src = "/assets/pair.png", .entry = (try img_atlas.uploadRgba(2, 1, &(red ++ blue))).* },
+    };
+    const right: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0 };
+    const app: ui.App = .{
+        .name = "Sheet",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{
+            .title = "Home",
+            .path = "/",
+            .children = &.{
+                ui.styled(.{ .padding = 0 }, .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 20, .height = 20, .sprite = right } }),
+                ui.styled(.{ .padding = 0 }, .{ .figure = .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 20, .height = 20, .sprite = right } } }),
+                ui.styled(.{ .padding = 0 }, .{ .image = .{ .src = "/assets/pair.png", .alt = "", .width = 20, .height = 20, .sprite = right } }),
+                // Control: the whole sheet as an ordinary image keeps bilinear filtering.
+                ui.styled(.{ .padding = 0 }, .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 20 } }),
+            },
+        }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(40, 200, 1);
+    var buf: [64]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    const pixels = try t.allocator.alloc(u8, 40 * 200 * 4);
+    defer t.allocator.free(pixels);
+    var fb = raster.Framebuffer.init(40, 200, pixels);
+    raster.rasterizeWithAtlases(&fb, b.slice(), .{ 1, 1, 1, 1 }, ga, img_atlas, null);
+    const Probe = struct {
+        fn at(frame_buffer: *const raster.Framebuffer, x: usize, y: usize) [4]u8 {
+            return frame_buffer.pixels[(y * 40 + x) * 4 ..][0..4].*;
+        }
+    };
+
+    var quads: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind != @backingInt(ins.Kind.image)) continue;
+        const r = inst.rect;
+        // Only fully covered pixel centers; the quad's edge pixels are included.
+        const x0: usize = @intFromFloat(@ceil(r[0]));
+        const y0: usize = @intFromFloat(@ceil(r[1]));
+        const x1: usize = @intFromFloat(@floor(r[0] + r[2]));
+        const y1: usize = @intFromFloat(@floor(r[1] + r[3]));
+        try t.expectEqual(@as(usize, 20), x1 - x0);
+        if (quads < 3) {
+            try t.expect(y1 - y0 >= 19);
+            for (y0..y1) |y| {
+                for (x0..x1) |x| try t.expectEqual(blue, Probe.at(&fb, x, y));
+            }
+        } else {
+            try t.expectEqual([4]f32{ 0, 0, 0, 0 }, inst.shadow_rgba);
+            const mid = (y0 + y1) / 2;
+            try t.expectEqual(red, Probe.at(&fb, x0, mid));
+            try t.expectEqual(blue, Probe.at(&fb, x1 - 1, mid));
+            // 40% of the way from the last red center to the first blue one.
+            const blend = Probe.at(&fb, x0 + 9, mid);
+            try t.expect(@abs(@as(i16, 153) - blend[0]) <= 1 and @abs(@as(i16, 102) - blend[2]) <= 1);
+        }
+        quads += 1;
+    }
+    try t.expectEqual(@as(usize, 4), quads);
+}
+
+test "late image geometry follows visible focus but respects manual scroll" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    const vp = try viewport.ViewportMetrics.desktop(400, 180, 1);
+    const children = &[_]ui.Node{
+        .{ .image = .{ .src = "/photo.webp", .alt = "", .width = 320 } },
+        .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+        .{ .image = .{ .src = "/tail.webp", .alt = "", .height = 700 } },
+    };
+    const state: ui.State = .{ .focus = 1 };
+    const assets = [_]ImageAsset{.{ .src = "/photo.webp", .entry = .{ .occupied = true, .w = 32, .h = 48 } }};
+    for ([_]u32{ 0, 87 }) |id| {
+        const app: ui.App = .{ .name = "Media", .show_name = false, .pages = &.{.{
+            .title = "Media",
+            .path = "/",
+            .children = if (id == 0) children else &.{ui.arrange(.{ .height = .{ .fixed = 128 }, .scroll = true, .scroll_id = 87 }, .{ .column = children })},
+        }} };
+        var scrolls: ScrollState = .{};
+        for ([_][]const ImageAsset{ &.{}, &assets, &.{} }) |table| {
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            _ = try drawWithImages(app, &state, vp, &b, &actions, &scrolls, table);
+            try t.expectEqual(1, actions.focused_action_id);
+            try t.expectEqual(@as(f32, 44), actions.findById(1).?.rect[3]);
+        }
+        try t.expect(scrolls.scrollBy(id, 90));
+        const manual = scrolls.get(id).?.offset;
+        for (0..2) |_| {
+            var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+            _ = try drawWithImages(app, &state, vp, &b, &actions, &scrolls, &assets);
+            try t.expectEqual(manual, scrolls.get(id).?.offset);
+            try t.expect(actions.findById(1) == null);
+        }
+    }
+}
+
+test "missing narrow image sizes to its alternative before the next link" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [256]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    const vp = try viewport.ViewportMetrics.desktop(400, 180, 1);
+    const app: ui.App = .{ .name = "Media", .show_name = false, .pages = &.{.{ .path = "/", .title = "Map", .children = &.{
+        .{ .row = &.{
+            ui.styled(.{ .weight = 700, .font_size = 20, .foreground = 0x123456ff }, .{ .image = .{ .src = "/map.webp", .alt = "Map", .width = 1 } }),
+            .{ .link = .{ .id = 1, .path = "/", .label = "Next" } },
+        } },
+    } }} };
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try draw(app, &.{}, vp, &b, &actions);
+    const measured = ga.measureWidthWeighted("Map", 20, .bold);
+    const link = actions.findById(1).?.rect;
+    const pad = dp(ui.resolve(app, .app, .{}).padding);
+    const gap = dp(ui.resolve(app, .row, .{}).gap);
+    try t.expectApproxEqAbs(pad + measured + gap, link[0], 0.01);
+    var count: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind != @backingInt(ins.Kind.glyph) or !std.mem.eql(f32, &inst.fill_rgba, &rgba(0x123456ff))) continue;
+        try t.expect(inst.clip_rect[2] >= measured - 0.01 and inst.rect[0] + inst.rect[2] <= link[0]);
+        count += 1;
+    }
+    try t.expectEqual(@as(usize, 3), count);
 }

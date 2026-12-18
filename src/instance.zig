@@ -33,6 +33,7 @@ pub const Instance = extern struct {
     /// Border color for `rect` / `backdrop_blur` / `image`, or secondary gradient color when FLAG_GRADIENT is set.
     border_rgba: [4]f32 = .{ 0, 0, 0, 0 },
     /// Shadow color for `rect`, or glow/secondary tint for `segment` / `arc` / `backdrop_blur`.
+    /// For `image` with FLAG_IMAGE_TAPS: quad-space sampling span `[lo_x, lo_y, 1 - hi_x, 1 - hi_y]`.
     shadow_rgba: [4]f32 = .{ 0, 0, 0, 0 },
     /// Clip rectangle in device pixels: [x, y, width, height].
     clip_rect: [4]f32 = .{ 0, 0, 0, 0 },
@@ -60,6 +61,8 @@ pub const Instance = extern struct {
     pub const FLAG_SPECULAR_RIM: u32 = 1 << 2;
     /// Reserved legacy bitflag (ignored by the single-pass Porter-Duff source-over CPU and GPU pipelines).
     pub const FLAG_ADDITIVE: u32 = 1 << 3;
+    /// `image` only: `shadow_rgba` holds a sprite cell's sampling span. Clear means unconstrained.
+    pub const FLAG_IMAGE_TAPS: u32 = 1 << 6;
     /// Upper bits [8..28] of `flags` carry an optional 21-bit Unicode codepoint tag
     /// on `.glyph` instances so vector/SVG exporters and diagnostics can identify text
     /// without holding a live `GlyphAtlas` pointer.
@@ -106,6 +109,22 @@ pub const Instance = extern struct {
 
     pub fn specularRimEnabled(self: *const Instance) bool {
         return (self.flags & FLAG_SPECULAR_RIM) != 0;
+    }
+
+    /// Gradient angle and rim strength occupy the corresponding offset lanes.
+    pub fn rectShadowOffset(self: *const Instance) [2]f32 {
+        return .{
+            if (self.gradientEnabled()) 0 else self.shadow_offset_x,
+            if (self.specularRimEnabled()) 0 else self.shadow_offset_y,
+        };
+    }
+
+    /// The rounded-box shadow smoothstep ends at 2 * sigma, where sigma
+    /// is max(0.5, blur / 2). Borders are inset. Retain two pixels for AA.
+    pub fn rectVisualPad(self: *const Instance) f32 {
+        if (self.shadow_rgba[3] <= 0.001 or self.shadow_blur <= 0.001) return 2;
+        const offset = self.rectShadowOffset();
+        return @max(1, self.shadow_blur) + @max(@abs(offset[0]), @abs(offset[1])) + 2;
     }
 
     /// Returns whether the reserved `FLAG_ADDITIVE` bit is set (ignored by single-pass source-over rendering).

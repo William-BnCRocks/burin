@@ -1265,6 +1265,11 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path("src/etch_server.zig"),
                 .target = target,
             });
+            const host_smoke = b.addTest(.{
+                .root_module = etch_server_mod,
+                .filters = &.{"EtchV2Host native push"},
+            });
+            b.step("test-etch-v2-host", "Exercise native sans-IO Etch v2 WebSocket delivery").dependOn(&b.addRunArtifact(host_smoke).step);
             etch_server_mod.addImport("core_io", sluice_dep.module("core_io"));
             etch_server_mod.addImport("realtime", sluice_dep.module("realtime"));
             test_etch_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = etch_server_mod })).step);

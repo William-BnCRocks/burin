@@ -50,5 +50,9 @@ pub fn main(init: std.process.Init) !void {
     var css: std.Io.Writer.Allocating = .init(alloc);
     defer css.deinit();
     try ui.web.stylesheet(app, &css.writer);
-    try save(init, args[1], "_burin/components.css", css.written());
+    const styles = if (portable)
+        try std.mem.replaceOwned(u8, alloc, css.written(), "src:url(\"/", "src:url(\"../")
+    else
+        css.written();
+    try save(init, args[1], "_burin/components.css", styles);
 }

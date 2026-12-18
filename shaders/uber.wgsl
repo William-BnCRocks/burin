@@ -268,8 +268,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let cov = clamp(0.5 - sd, 0.0, 1.0);
         if (cov <= 0.001) { discard; }
         let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+        let taps = select(vec4<f32>(0.0, 0.0, 0.0, 0.0), inst.shadow_rgba, (inst.flags & 64u) != 0u);
+        let tap = min(max(t, taps.xy), vec2<f32>(1.0, 1.0) - taps.zw);
         let tex_dims = vec2<f32>(textureDimensions(image_atlas));
-        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, vec2<f32>(1.0, 1.0));
+        let uv = mix(inst.radii.xy, inst.radii.zw, tap) / max(tex_dims, vec2<f32>(1.0, 1.0));
         let col = textureSampleLevel(image_atlas, glyph_sampler, uv, 0.0) * inst.fill_rgba;
         var out_col = porter_duff_over(vec4<f32>(0.0, 0.0, 0.0, 0.0), col, cov);
         if (inst.border_width > 0.001 && inst.border_rgba.a > 0.001) {

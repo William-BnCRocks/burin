@@ -99,6 +99,49 @@ fn imageUvGuard(comptime target: Target) []const u8 {
     });
 }
 
+/// Mirrors cpu_raster drawImage: sprite cells keep bilinear taps on their own
+/// texel centers. With FLAG_IMAGE_TAPS, image `shadow_rgba` holds `[lo, 1 - hi]`;
+/// otherwise the span is zero, a no-op.
+fn imageTapClamp(comptime target: Target) []const u8 {
+    const src = if (target == .webgl2_fragment) "v_shadow_rgba" else "inst.shadow_rgba";
+    const flags = switch (target) {
+        .native_wgsl, .native_metal => "inst.flags",
+        .webgpu_wgsl => "flags",
+        .webgl2_fragment => "v_flags",
+        .webgl2_vertex => unreachable,
+    };
+    const on = std.fmt.comptimePrint("({s} & {d}u) != 0u", .{ flags, instance.Instance.FLAG_IMAGE_TAPS });
+    return std.fmt.comptimePrint(
+        \\        {[decl4]s} taps = {[taps]s};
+        \\        {[decl]s} tap = min(max(t, taps.xy), {[one]s} - taps.zw);
+    , .{
+        .decl4 = switch (target) {
+            .native_wgsl, .webgpu_wgsl => "let",
+            .native_metal => "float4",
+            .webgl2_fragment => "vec4",
+            .webgl2_vertex => unreachable,
+        },
+        .taps = switch (target) {
+            .native_wgsl, .webgpu_wgsl => "select(vec4<f32>(0.0, 0.0, 0.0, 0.0), " ++ src ++ ", " ++ on ++ ")",
+            .native_metal => on ++ " ? " ++ src ++ " : float4(0.0f)",
+            .webgl2_fragment => on ++ " ? " ++ src ++ " : vec4(0.0)",
+            .webgl2_vertex => unreachable,
+        },
+        .decl = switch (target) {
+            .native_wgsl, .webgpu_wgsl => "let",
+            .native_metal => "float2",
+            .webgl2_fragment => "vec2",
+            .webgl2_vertex => unreachable,
+        },
+        .one = switch (target) {
+            .native_wgsl, .webgpu_wgsl => "vec2<f32>(1.0, 1.0)",
+            .native_metal => "float2(1.0f)",
+            .webgl2_fragment => "vec2(1.0)",
+            .webgl2_vertex => unreachable,
+        },
+    });
+}
+
 /// Emits the standalone native WGSL uber-shader (`shaders/uber.wgsl`).
 pub fn emitNativeWgsl(writer: anytype) !void {
     try writer.print(
@@ -369,8 +412,9 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) {{ discard; }}
         \\        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
+        \\{s}
         \\        let tex_dims = vec2<f32>(textureDimensions(image_atlas));
-        \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, vec2<f32>(1.0, 1.0));
+        \\        let uv = mix(inst.radii.xy, inst.radii.zw, tap) / max(tex_dims, vec2<f32>(1.0, 1.0));
         \\        let col = textureSampleLevel(image_atlas, glyph_sampler, uv, 0.0) * inst.fill_rgba;
         \\        var out_col = porter_duff_over(vec4<f32>(0.0, 0.0, 0.0, 0.0), col, cov);
         \\        if (inst.border_width > 0.001 && inst.border_rgba.a > 0.001) {{
@@ -542,6 +586,7 @@ pub fn emitNativeWgsl(writer: anytype) !void {
         FLAG_SPECULAR_RIM,
         NUM_BANDS,
         imageUvGuard(.native_wgsl),
+        imageTapClamp(.native_wgsl),
     });
 }
 
@@ -830,8 +875,9 @@ pub fn emitNativeMetal(writer: anytype) !void {
         \\        float cov = clamp(0.5f - sd, 0.0f, 1.0f);
         \\        if (cov <= 0.001f) {{ discard_fragment(); }}
         \\        float2 t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, float2(0.0f), float2(1.0f));
+        \\{s}
         \\        float2 tex_dims = float2(image_atlas.get_width(), image_atlas.get_height());
-        \\        float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, float2(1.0f));
+        \\        float2 uv = mix(inst.radii.xy, inst.radii.zw, tap) / max(tex_dims, float2(1.0f));
         \\        float4 col = image_atlas.sample(glyph_sampler, uv) * inst.fill_rgba;
         \\        float4 out_col = porter_duff_over(float4(0.0f), col, cov);
         \\        if (inst.border_width > 0.001f && inst.border_rgba.a > 0.001f) {{
@@ -1003,6 +1049,7 @@ pub fn emitNativeMetal(writer: anytype) !void {
         FLAG_SPECULAR_RIM,
         NUM_BANDS,
         imageUvGuard(.native_metal),
+        imageTapClamp(.native_metal),
     });
 }
 
@@ -1266,7 +1313,8 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         \\        float cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) discard;
         \\        vec2 t = clamp((v_logical_pos - v_rect.xy) / v_rect.zw, 0.0, 1.0);
-        \\        vec2 uv = mix(v_radii.xy, v_radii.zw, t) / max(u_image_atlas_size, vec2(1.0));
+        \\{s}
+        \\        vec2 uv = mix(v_radii.xy, v_radii.zw, tap) / max(u_image_atlas_size, vec2(1.0));
         \\        vec4 tex = texture(u_image_atlas, uv) * v_fill_rgba;
         \\        vec4 out_col = porterDuffOver(vec4(0.0), tex, cov);
         \\        if (v_params.x > 0.001 && v_border_rgba.a > 0.001) {{
@@ -1334,6 +1382,7 @@ pub fn emitWebGl2Fragment(writer: anytype) !void {
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
         imageUvGuard(.webgl2_fragment),
+        imageTapClamp(.webgl2_fragment),
     });
 }
 
@@ -1486,7 +1535,8 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         \\        let cov = clamp(0.5 - sd, 0.0, 1.0);
         \\        if (cov <= 0.001) {{ discard; }}
         \\        let t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-        \\        let uv = mix(inst.radii.xy, inst.radii.zw, t) / max(vec2<f32>(textureDimensions(image_tex)), vec2<f32>(1.0, 1.0));
+        \\{s}
+        \\        let uv = mix(inst.radii.xy, inst.radii.zw, tap) / max(vec2<f32>(textureDimensions(image_tex)), vec2<f32>(1.0, 1.0));
         \\        let col = textureSampleLevel(image_tex, linear_samp, uv, 0.0) * inst.fill_rgba;
         \\        var out_col = porter_duff_over(vec4<f32>(0.0, 0.0, 0.0, 0.0), col, cov);
         \\        if (inst.params.x > 0.001 && inst.border_rgba.a > 0.001) {{
@@ -1622,6 +1672,7 @@ pub fn emitWebGpuWgsl(writer: anytype) !void {
         FLAG_GRADIENT,
         FLAG_SPECULAR_RIM,
         imageUvGuard(.webgpu_wgsl),
+        imageTapClamp(.webgpu_wgsl),
     });
 }
 
@@ -1663,5 +1714,29 @@ test "each image fragment path rejects invalid UVs before sampling" {
         };
         const end = std.mem.indexOfPos(u8, src, image, sample) orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.mem.indexOf(u8, src[image..end], imageUvGuard(target)) != null);
+    }
+}
+
+test "each image fragment path keeps sprite taps on texel centers like cpu_raster" {
+    var buf: [24 * 1024]u8 = undefined;
+    inline for (.{ Target.native_wgsl, Target.webgpu_wgsl, Target.native_metal, Target.webgl2_fragment }) |target| {
+        const src = try emitToBuf(target, &buf);
+        const image = std.mem.indexOf(u8, src, "== KIND_IMAGE)") orelse return error.TestUnexpectedResult;
+        const sample = switch (target) {
+            .native_wgsl, .webgpu_wgsl => "textureSampleLevel(",
+            .native_metal => "image_atlas.sample(",
+            .webgl2_fragment => "texture(u_image_atlas",
+            .webgl2_vertex => unreachable,
+        };
+        const end = std.mem.indexOfPos(u8, src, image, sample) orelse return error.TestUnexpectedResult;
+        const body = src[image..end];
+        // The clamp lands after the full-coverage t and before the UV interpolation that samples.
+        const clamp_at = std.mem.indexOf(u8, body, imageTapClamp(target)) orelse return error.TestUnexpectedResult;
+        // Raw image callers may fill shadow_rgba, so the span only applies under FLAG_IMAGE_TAPS.
+        const gate = std.fmt.comptimePrint(" & {d}u) != 0u", .{instance.Instance.FLAG_IMAGE_TAPS});
+        try std.testing.expect(std.mem.indexOf(u8, imageTapClamp(target), gate) != null);
+        const mix_at = std.mem.indexOf(u8, body, "zw, tap)") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(clamp_at < mix_at);
+        try std.testing.expect(std.mem.indexOf(u8, body, "zw, t)") == null);
     }
 }

@@ -188,6 +188,47 @@ test "emitted WGSL discards bordered images with invalid UV spans and draws the 
     }
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, cand[(width + valid_x + 1) * 4 ..][0..4]);
 
+    // Sprite cells: emitted WGSL and the CPU oracle both keep magnified taps on the
+    // cell's own texel centers, including one-texel cells and partial clips.
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    var sheet_px: [4 * 2 * 4]u8 = undefined;
+    for (0..8) |i| sheet_px[i * 4 ..][0..4].* = if (i % 4 < 2) red else blue;
+    const sheet = try ia.uploadRgba(4, 2, &sheet_px);
+    var right = sheet.*;
+    right.x += 2;
+    right.w = 2;
+    right.sprite = true;
+    var one = (try ia.uploadRgba(2, 1, &(red ++ blue))).*;
+    one.x += 1;
+    one.w = 1;
+    one.sprite = true;
+    const sprites = [_]instance.Instance{
+        image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, &right, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0),
+        image_atlas_mod.computeFittedImageQuad(.{ 20, 0, 20, 20 }, &one, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 1),
+        image_atlas_mod.computeFittedImageQuad(.{ 40, 0, 20, 20 }, &right, .cover).toInstance(0, @splat(1), @splat(0), 0, .{ 40, 0, 7, 20 }, 0, 2),
+    };
+    var sprite_ref: [60 * 20 * 4]u8 = undefined;
+    var sprite_cand: [sprite_ref.len]u8 = undefined;
+    const sprite_report = try verifyWgslSourceParity(prog, src, 60, 20, &sprite_ref, &sprite_cand, &sprites, @splat(0), null, ia, 0, 0);
+    try std.testing.expect(sprite_report.passed);
+    for (0..20) |y| {
+        for (0..47) |x| try std.testing.expectEqualSlices(u8, &blue, sprite_cand[(y * 60 + x) * 4 ..][0..4]);
+    }
+
+    // Raw image callers may leave legacy data in shadow_rgba. Without FLAG_IMAGE_TAPS
+    // both paths ignore it; a span pinning t to [0.4, 0.6] would blend the edge columns.
+    var legacy = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, sheet, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    legacy.shadow_rgba = @splat(0.4);
+    var legacy_ref: [20 * 20 * 4]u8 = undefined;
+    var legacy_cand: [legacy_ref.len]u8 = undefined;
+    const legacy_report = try verifyWgslSourceParity(prog, src, 20, 20, &legacy_ref, &legacy_cand, &.{legacy}, @splat(0), null, ia, 0, 0);
+    try std.testing.expect(legacy_report.passed);
+    for (0..20) |y| {
+        try std.testing.expectEqualSlices(u8, &red, legacy_cand[(y * 20) * 4 ..][0..4]);
+        try std.testing.expectEqualSlices(u8, &blue, legacy_cand[(y * 20 + 19) * 4 ..][0..4]);
+    }
+
     // Turn the UV discard into a visible return. A host-side skip would hide it.
     const guard = std.mem.indexOf(u8, src, "let half_uv_span") orelse return error.TestUnexpectedResult;
     const pos = std.mem.indexOfPos(u8, src, guard, "discard;") orelse return error.TestUnexpectedResult;

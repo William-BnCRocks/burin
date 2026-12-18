@@ -28,6 +28,8 @@ typedef enum BurinInstanceKind {
 #define BURIN_INSTANCE_FLAG_ADDITIVE       (1U << 3)
 /* Kernel layout rectangles exclude their right and bottom edges when picking. */
 #define BURIN_INSTANCE_FLAG_LAYOUT_HIT     (1U << 4)
+/* Image shadow_rgba holds a sprite cell's sampling span; clear means unconstrained. */
+#define BURIN_INSTANCE_FLAG_IMAGE_TAPS     (1U << 6)
 #define BURIN_INSTANCE_FLAG_GLYPH_CP_SHIFT 8U
 #define BURIN_INSTANCE_FLAG_GLYPH_CP_MASK  (0x1FFFFFU << BURIN_INSTANCE_FLAG_GLYPH_CP_SHIFT)
 

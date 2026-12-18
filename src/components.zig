@@ -11,6 +11,8 @@ pub const Tokens = struct {
     accent: u32 = 0x165d53ff,
     on_accent: u32 = 0xffffffff,
     focus: ?u32 = null,
+    body_font: ?Text = null,
+    display_font: ?Text = null,
 
     pub fn focusColor(self: Tokens) u32 {
         return self.focus orelse self.accent;
@@ -31,6 +33,38 @@ pub const Option = struct { value: Text, label: Text, selected: bool = false };
 pub const Select = struct { id: u32, name: Text, label: Text, options: []const Option, required: bool = false };
 pub const Checkbox = struct { id: u32, name: Text, label: Text, value: Text = "on", checked: bool = false, required: bool = false };
 pub const Disclosure = struct { summary: Text, children: []const Node, open: bool = false };
+/// Zero-based cell in a regular sprite sheet. Cell aspect is width:height
+/// (square icons by default), independent of the requested display size.
+pub const Sprite = struct {
+    columns: u8,
+    rows: u8,
+    column: u8,
+    row: u8,
+    cell_width: u16 = 1,
+    cell_height: u16 = 1,
+};
+
+/// Same-origin static asset path. An empty alt explicitly marks decoration.
+pub const Image = struct {
+    src: Text,
+    alt: Text,
+    width: ?u16 = null,
+    height: ?u16 = null,
+    fit: enum { contain, cover } = .contain,
+    blend: enum { normal, multiply } = .normal,
+    sprite: ?Sprite = null,
+
+    fn check(self: Image) !void {
+        try checkText(self.alt);
+        if (self.src.len == 0 or self.src[self.src.len - 1] == '/') return error.InvalidPath;
+        try assetPath(self.src);
+        if (self.width == 0 or self.height == 0) return error.InvalidImageSize;
+        if (self.sprite) |grid| {
+            if (grid.column >= grid.columns or grid.row >= grid.rows or grid.cell_width == 0 or grid.cell_height == 0) return error.InvalidSprite;
+        }
+    }
+};
+pub const Figure = struct { image: Image, caption: Text = "" };
 pub const Node = union(enum) {
     styled: Styled,
     heading: Text,
@@ -56,8 +90,19 @@ pub const Node = union(enum) {
     list_row: ListRow,
     fragment: Fragment,
     hidden: Hidden,
+    image: Image,
+    figure: Figure,
 };
 pub const Page = struct { path: Text, title: Text, children: []const Node };
+/// Host-served asset. Use a root-relative path so every route loads the same face.
+pub const FontFace = struct {
+    family: Text,
+    src: Text,
+    weight: u16 = 400,
+    max_weight: ?u16 = null,
+    italic: bool = false,
+};
+
 pub const interactions = @import("component_interactions.zig");
 pub const command_draw = @import("component_command_draw.zig");
 pub const Command = interactions.Command;
@@ -65,6 +110,7 @@ pub const CommandState = interactions.State;
 pub const commands = @import("component_commands.zig");
 pub const overlays = @import("component_overlays.zig");
 pub const App = struct {
+    font_faces: []const FontFace = &.{},
     commands: []const Command = &.{},
     command_label: Text = "Commands",
     palette_key: ?u8 = 'k',
@@ -89,6 +135,9 @@ pub const Style = struct {
     background: ?u32 = null,
     border: ?u32 = null,
     font_size: ?u16 = null,
+    font_family: ?Text = null,
+    /// Relative to the current type size, in em. Zero explicitly clears tracking.
+    letter_spacing: ?f32 = null,
     weight: ?u16 = null,
     padding: ?u16 = null,
     gap: ?u16 = null,
@@ -288,10 +337,32 @@ pub fn resolve(app: App, role: Role, overrides: Style) Resolved {
         style = style.overlay(rule.style);
     };
     style = style.overlay(overrides);
-    inline for (@typeInfo(Style).@"struct".field_names) |f| {
+    inline for (@typeInfo(Resolved).@"struct".field_names) |f| {
         if (@field(style, f)) |v| @field(r, f) = v;
     }
     return r;
+}
+
+/// Borrowed text stays out of the fixed-size C style record.
+pub const Typography = struct { family: ?Text, letter_spacing: ?f32 };
+
+pub fn typography(app: App, role: Role, overrides: Style) Typography {
+    const tokens = app.tokens orelse Tokens{};
+    var result = Typography{
+        .family = switch (role) {
+            .heading, .title => tokens.display_font orelse tokens.body_font,
+            else => tokens.body_font,
+        },
+        .letter_spacing = null,
+    };
+    for (app.styles) |rule| {
+        if (rule.role != role) continue;
+        if (rule.style.font_family) |family| result.family = family;
+        if (rule.style.letter_spacing) |spacing| result.letter_spacing = spacing;
+    }
+    if (overrides.font_family) |family| result.family = family;
+    if (overrides.letter_spacing) |spacing| result.letter_spacing = spacing;
+    return result;
 }
 
 pub const Effect = union(enum) {
@@ -305,7 +376,7 @@ pub fn nodeRole(node: Node) Role {
     return switch (node) {
         .styled, .hidden => unreachable,
         .badge => .caption,
-        .divider => .text,
+        .divider, .image, .figure => .text,
         .list, .fragment => .column,
         .list_row => .row,
         inline else => |_, tag| @field(Role, @tagName(tag)),
@@ -359,7 +430,11 @@ fn name(s: Text) !void {
     try checkText(s);
 }
 fn local(path: Text) !void {
-    if (path.len == 0 or path[0] != '/' or std.mem.find(u8, path, "//") != null) return error.InvalidPath;
+    if (path.len == 0 or path[0] != '/') return error.InvalidPath;
+    try assetPath(path);
+}
+fn assetPath(path: Text) !void {
+    if (std.mem.find(u8, path, "//") != null) return error.InvalidPath;
     for (path) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "-_./", ch) == null) return error.InvalidPath;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
@@ -426,6 +501,11 @@ const Check = struct {
                 try self.walk(s.child[0..1], depth + 1, in_form);
             },
             .divider => {},
+            .image => |img| try img.check(),
+            .figure => |fig| {
+                try fig.image.check();
+                try checkText(fig.caption);
+            },
             .fragment => |f| {
                 try validateFragment(f.id);
                 try self.walk(f.children, depth + 1, in_form);
@@ -512,6 +592,17 @@ pub fn validateStatic(app: App) !void {
 
 pub fn validate(app: App) !void {
     try name(app.name);
+    if (app.tokens) |tokens| {
+        if (tokens.body_font) |family| try validFamily(family);
+        if (tokens.display_font) |family| try validFamily(family);
+    }
+    for (app.font_faces) |face| {
+        try validFamily(face.family);
+        try local(face.src);
+        if (face.src[face.src.len - 1] == '/') return error.InvalidPath;
+        const last = face.max_weight orelse face.weight;
+        if (face.weight == 0 or last < face.weight or last > 1000) return error.InvalidStyle;
+    }
     for (app.styles) |rule| try validStyle(rule.style);
     if (app.pages.len == 0) return error.MissingPage;
     var c = Check{ .app = app };
@@ -714,7 +805,17 @@ pub const State = struct {
     }
 };
 
+fn validFamily(family: Text) !void {
+    if (std.mem.trim(u8, family, " ").len == 0 or !std.unicode.utf8ValidateSlice(family)) return error.InvalidStyle;
+    for (family) |c| switch (c) {
+        0...31, 127, '"', '\\', '<', '>' => return error.InvalidStyle,
+        else => {},
+    };
+}
+
 fn validStyle(s: Style) !void {
+    if (s.font_family) |family| try validFamily(family);
+    if (s.letter_spacing) |spacing| if (!std.math.isFinite(spacing)) return error.InvalidStyle;
     if (s.font_size) |size| if (size == 0 or size > 512) return error.InvalidStyle;
     if (s.weight) |weight| if (weight == 0 or weight > 1000) return error.InvalidStyle;
     for ([_]?u16{ s.padding, s.gap, s.radius, s.border_width, s.min_height }) |size| if ((size orelse 0) > 8192) return error.InvalidStyle;
@@ -827,6 +928,79 @@ test "optional client tokens compose with role rules and local styles" {
     const local_style = resolve(app, .submit, .{ .background = 0 });
     try t.expectEqual(@as(u16, 11), local_style.radius);
     try t.expectEqual(@as(u32, 0), local_style.background);
+}
+
+test "typography precedence composes optional tokens, role rules and local overrides and rejects invalid spacing" {
+    const t = std.testing;
+    const base_pages = [_]Page{.{ .path = "/", .title = "Home", .children = &.{} }};
+    var app: App = .{ .name = "Type", .pages = &base_pages };
+    try validate(app);
+    for ([_]Role{ .app, .heading, .title, .text }) |role| {
+        const default_type = typography(app, role, .{});
+        try t.expect(default_type.family == null);
+        try t.expect(default_type.letter_spacing == null);
+    }
+
+    app.tokens = .{ .body_font = "Book" };
+    try validate(app);
+    for ([_]Role{ .app, .heading, .title, .text }) |role| {
+        const body_only = typography(app, role, .{});
+        try t.expectEqualStrings("Book", body_only.family.?);
+        try t.expect(body_only.letter_spacing == null);
+    }
+
+    app.tokens = .{ .display_font = "Display" };
+    try validate(app);
+    try t.expectEqualStrings("Display", typography(app, .heading, .{}).family.?);
+    try t.expectEqualStrings("Display", typography(app, .title, .{}).family.?);
+    try t.expect(typography(app, .text, .{}).family == null);
+
+    app.tokens = .{ .body_font = "Book", .display_font = "Display" };
+    app.styles = &.{
+        .{ .role = .title, .style = .{ .font_family = "Editorial", .letter_spacing = -0.02 } },
+        .{ .role = .title, .style = .{ .font_family = "Serif" } },
+    };
+    try validate(app);
+    try t.expectEqualStrings("Display", typography(app, .heading, .{}).family.?);
+    try t.expect(typography(app, .heading, .{}).letter_spacing == null);
+    try t.expectEqualStrings("Book", typography(app, .text, .{}).family.?);
+    const title_role = typography(app, .title, .{});
+    try t.expectEqualStrings("Serif", title_role.family.?);
+    try t.expectEqual(@as(?f32, -0.02), title_role.letter_spacing);
+
+    const cleared = typography(app, .title, .{ .letter_spacing = 0 });
+    try t.expectEqualStrings("Serif", cleared.family.?);
+    try t.expectEqual(@as(?f32, 0), cleared.letter_spacing);
+
+    const local_override = typography(app, .title, .{ .font_family = "Mono", .letter_spacing = 0.05 });
+    try t.expectEqualStrings("Mono", local_override.family.?);
+    try t.expectEqual(@as(?f32, 0.05), local_override.letter_spacing);
+
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
+        const bad_rules = [_]Rule{.{ .role = .title, .style = .{ .letter_spacing = bad } }};
+        try t.expectError(error.InvalidStyle, validate(.{
+            .name = "Type",
+            .styles = &bad_rules,
+            .pages = &base_pages,
+        }));
+        const bad_nodes = [_]Node{styled(.{ .letter_spacing = bad }, .{ .title = "Bad" })};
+        const bad_pages = [_]Page{.{ .path = "/", .title = "Home", .children = &bad_nodes }};
+        try t.expectError(error.InvalidStyle, validate(.{
+            .name = "Type",
+            .pages = &bad_pages,
+        }));
+        try t.expectError(error.InvalidStyle, validate(.{
+            .name = "Type",
+            .pages = &base_pages,
+            .panel = &bad_nodes,
+        }));
+        const bad_nav = [_]Link{.{ .id = 1, .label = "Home", .path = "/", .style = .{ .letter_spacing = bad } }};
+        try t.expectError(error.InvalidStyle, validate(.{
+            .name = "Type",
+            .navigation = &bad_nav,
+            .pages = &base_pages,
+        }));
+    }
 }
 
 test "static generation rejects case aliases and file-directory collisions before writing" {
@@ -1150,6 +1324,70 @@ test "512 unique actions and 64 edited fields coexist without aliasing" {
     form[0].form.children = &items;
     try t.expectError(error.TooManyActions, validate(app));
 }
+
+test "image and figure append node tags and validate paths, sizes, sprites and text" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 24), @as(usize, @backingInt(std.meta.activeTag(@as(Node, .{ .image = .{ .src = "/a.png", .alt = "" } })))));
+    try t.expectEqual(@as(usize, 25), @as(usize, @backingInt(std.meta.activeTag(@as(Node, .{ .figure = .{ .image = .{ .src = "/a.png", .alt = "" } } })))));
+    const ok: App = .{ .name = "Media", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .image = .{ .src = "/assets/dot.png", .alt = "" } },
+        .{ .image = .{ .src = "assets/sheet_1-2.webp", .alt = "Tile", .width = 96, .height = 32, .fit = .cover, .blend = .multiply, .sprite = .{ .columns = 4, .rows = 3, .column = 3, .row = 2, .cell_width = 24, .cell_height = 16 } } },
+        .{ .figure = .{ .image = .{ .src = "/assets/photo.png", .alt = "" } } },
+        .{ .figure = .{ .image = .{ .src = "/assets/photo.png", .alt = "View" }, .caption = "Figure 1" } },
+    } }} };
+    try validate(ok);
+
+    for ([_]Text{
+        "",
+        "/",
+        "assets/",
+        "https://evil.example/a.png",
+        "//evil.example/a.png",
+        "javascript:alert(1)",
+        "data:image/svg+xml,<svg/>",
+        "../secret.png",
+        "/assets/../secret.png",
+        "./dot.png",
+        "/a/./b.png",
+        "/assets//a.png",
+        "/a.png?x=1",
+        "/a.png#top",
+        "/a b.png",
+        "/a\"b.png",
+        "assets\\a.png",
+    }) |bad_src| {
+        const nodes = [_]Node{.{ .image = .{ .src = bad_src, .alt = "x" } }};
+        try t.expectError(error.InvalidPath, validate(.{ .name = "M", .pages = &.{.{ .path = "/", .title = "H", .children = &nodes }} }));
+    }
+    for ([_]Image{
+        .{ .src = "/a.png", .alt = "", .width = 0 },
+        .{ .src = "/a.png", .alt = "", .height = 0 },
+    }) |bad_size| {
+        const nodes = [_]Node{.{ .figure = .{ .image = bad_size } }};
+        try t.expectError(error.InvalidImageSize, validate(.{ .name = "M", .pages = &.{.{ .path = "/", .title = "H", .children = &nodes }} }));
+    }
+    for ([_]Sprite{
+        .{ .columns = 0, .rows = 1, .column = 0, .row = 0 },
+        .{ .columns = 1, .rows = 0, .column = 0, .row = 0 },
+        .{ .columns = 4, .rows = 3, .column = 4, .row = 0 },
+        .{ .columns = 4, .rows = 3, .column = 0, .row = 3 },
+        .{ .columns = 4, .rows = 3, .column = 0, .row = 0, .cell_width = 0 },
+        .{ .columns = 4, .rows = 3, .column = 0, .row = 0, .cell_height = 0 },
+    }) |bad_sprite| {
+        const nodes = [_]Node{.{ .image = .{ .src = "/sheet.png", .alt = "s", .sprite = bad_sprite } }};
+        try t.expectError(error.InvalidSprite, validate(.{ .name = "M", .pages = &.{.{ .path = "/", .title = "H", .children = &nodes }} }));
+    }
+    for ([_]Node{
+        .{ .image = .{ .src = "/a.png", .alt = "\x00" } },
+        .{ .image = .{ .src = "/a.png", .alt = "\xff" } },
+        .{ .figure = .{ .image = .{ .src = "/a.png", .alt = "" }, .caption = "\x00" } },
+        .{ .figure = .{ .image = .{ .src = "/a.png", .alt = "" }, .caption = "\xff" } },
+    }) |bad_text| {
+        const nodes = [_]Node{bad_text};
+        try t.expectError(error.InvalidText, validate(.{ .name = "M", .pages = &.{.{ .path = "/", .title = "H", .children = &nodes }} }));
+    }
+}
+
 test {
     _ = command_draw;
     _ = interactions;
