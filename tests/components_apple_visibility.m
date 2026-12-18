@@ -345,11 +345,12 @@ static int Check(void) {
     View *surface = [host valueForKey:@"commands"];
     Press(Titled(host, @"Commands"));
     id pressed = Titled(surface, @"Toggle compact");
-    if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 2 || !pressed) return 70;
+    if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 2 || !pressed ||
+        [pressed tag] != 10 || burin_ui_command_get(15, 0) != 10) return 70;
     Resize(host, 1000, 90);
     id replacement = Titled(surface, @"Draft options");
     if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 1 || !replacement ||
-        replacement == pressed) return 71;
+        replacement == pressed || [replacement tag] != 11 || burin_ui_command_get(15, 0) != 11) return 71;
     Press(pressed);
     if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(2, 0) != 1) return 72;
     Press(replacement);
