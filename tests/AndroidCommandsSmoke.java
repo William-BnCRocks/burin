@@ -28,13 +28,13 @@ public final class AndroidCommandsSmoke extends Activity {
 
     private static int remaining() { return modelGet(8); }
 
-    // Move the host's notice clock baseline back so its next native event
-    // reports exactly this much more elapsed time, however late the thread runs.
-    private static void age(Object commands, long ms) {
+    // Stage the elapsed time the next key or click should report. Exercise
+    // the normal host dispatch and Zig timer without sleeping between events.
+    private static void stageElapsed(Object commands, long ms) {
         try {
             java.lang.reflect.Field f = commands.getClass().getDeclaredField("lastTick");
             f.setAccessible(true);
-            f.setLong(commands, f.getLong(commands) - ms);
+            f.setLong(commands, android.os.SystemClock.uptimeMillis() - ms);
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }
@@ -252,27 +252,33 @@ public final class AndroidCommandsSmoke extends Activity {
         replaceNotice();
     }
 
-    // Replace and restore in one synchronous run so a loaded device cannot
-    // let the real 3 s timer expire the hidden first notice mid-script. The
-    // only aging between the two native events is the explicit 300 ms below.
     private void replaceNotice() {
         if (find(panel("notice"), "Saved") == null) throw new AssertionError("toast");
         announcement(true);
         int lifetime = remaining();
         Object commands = field(root, "commands");
         Object first = field(commands, "sequence");
+        stageElapsed(commands, 150);
         key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
         if (first.equals(field(commands, "sequence")) || remaining() != lifetime)
             throw new AssertionError("new notice lifetime");
         announcement(true);
-        age(commands, 300);
-        find(panel("notice"), "Saved").performClick();
-        if (panel("notice") == null) throw new AssertionError("restored notice expired");
-        announcement(false);
-        if (!first.equals(field(commands, "sequence")) || remaining() > lifetime - 300)
-            throw new AssertionError("restored notice lifetime");
-        // The host's real timer must still retire the restored notice.
-        root.postDelayed(this::navigate, 3300);
+        // A PopupWindow can exist before its button is attached. Exclude
+        // window attachment time from this controlled 150 + 150 ms trace.
+        root.removeCallbacks((Runnable)field(commands, "tick"));
+        TextView message = find(panel("notice"), "Saved");
+        message.post(() -> {
+            if (!message.isAttachedToWindow()) throw new AssertionError("detached notice");
+            stageElapsed(commands, 150);
+            message.performClick();
+            if (panel("notice") == null || !first.equals(field(commands, "sequence")))
+                throw new AssertionError("first notice was not restored");
+            announcement(false);
+            if (remaining() <= 0 || remaining() > lifetime - 300)
+                throw new AssertionError("restored notice lifetime");
+            // Dismissal must have armed the real timer for the restored notice.
+            root.postDelayed(this::navigate, 3300);
+        });
     }
 
     private void escapeAttachedPalette() {
