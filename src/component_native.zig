@@ -504,6 +504,7 @@ const Frame = struct {
                 entry.x += entry.w * grid.column;
                 entry.y += entry.h * grid.row;
                 entry.source_aspect = dp(grid.cell_width) / dp(grid.cell_height);
+                entry.sprite = true;
             }
             return entry;
         }
@@ -1565,6 +1566,87 @@ test "sprites use declared cell aspect for contain, cover and auto-sizing withou
     try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[8].radii);
     try t.expectEqual([4]f32{ 0, 360, 20, 10 }, quads[9].rect);
     try t.expectEqual([4]f32{ px, py, px + 20, py + 10 }, quads[9].radii);
+}
+
+test "magnified sprite cells in images and figures never bleed from neighboring cells" {
+    const t = std.testing;
+    const ins = @import("instance.zig");
+    const raster = @import("cpu_raster.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const img_atlas = try t.allocator.create(images.ImageAtlas);
+    defer t.allocator.destroy(img_atlas);
+    img_atlas.* = .{};
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    // 4x2 opaque sheet, red left and blue right, plus a 2x1 sheet of one-texel cells.
+    var sheet_px: [4 * 2 * 4]u8 = undefined;
+    for (0..8) |i| sheet_px[i * 4 ..][0..4].* = if (i % 4 < 2) red else blue;
+    const assets = [_]ImageAsset{
+        .{ .src = "/assets/sheet.png", .entry = (try img_atlas.uploadRgba(4, 2, &sheet_px)).* },
+        .{ .src = "/assets/pair.png", .entry = (try img_atlas.uploadRgba(2, 1, &(red ++ blue))).* },
+    };
+    const right: ui.Sprite = .{ .columns = 2, .rows = 1, .column = 1, .row = 0 };
+    const app: ui.App = .{
+        .name = "Sheet",
+        .show_name = false,
+        .styles = &.{.{ .role = .app, .style = .{ .padding = 0 } }},
+        .pages = &.{.{
+            .title = "Home",
+            .path = "/",
+            .children = &.{
+                ui.styled(.{ .padding = 0 }, .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 20, .height = 20, .sprite = right } }),
+                ui.styled(.{ .padding = 0 }, .{ .figure = .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 20, .height = 20, .sprite = right } } }),
+                ui.styled(.{ .padding = 0 }, .{ .image = .{ .src = "/assets/pair.png", .alt = "", .width = 20, .height = 20, .sprite = right } }),
+                // Control: the whole sheet as an ordinary image keeps bilinear filtering.
+                ui.styled(.{ .padding = 0 }, .{ .image = .{ .src = "/assets/sheet.png", .alt = "", .width = 20 } }),
+            },
+        }},
+    };
+    const vp = try viewport.ViewportMetrics.desktop(40, 200, 1);
+    var buf: [64]ins.Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    _ = try drawWithImages(app, &.{}, vp, &b, &actions, null, &assets);
+
+    const pixels = try t.allocator.alloc(u8, 40 * 200 * 4);
+    defer t.allocator.free(pixels);
+    var fb = raster.Framebuffer.init(40, 200, pixels);
+    raster.rasterizeWithAtlases(&fb, b.slice(), .{ 1, 1, 1, 1 }, ga, img_atlas, null);
+    const Probe = struct {
+        fn at(frame_buffer: *const raster.Framebuffer, x: usize, y: usize) [4]u8 {
+            return frame_buffer.pixels[(y * 40 + x) * 4 ..][0..4].*;
+        }
+    };
+
+    var quads: usize = 0;
+    for (b.slice()) |inst| {
+        if (inst.kind != @backingInt(ins.Kind.image)) continue;
+        const r = inst.rect;
+        // Only fully covered pixel centers; the quad's edge pixels are included.
+        const x0: usize = @intFromFloat(@ceil(r[0]));
+        const y0: usize = @intFromFloat(@ceil(r[1]));
+        const x1: usize = @intFromFloat(@floor(r[0] + r[2]));
+        const y1: usize = @intFromFloat(@floor(r[1] + r[3]));
+        try t.expectEqual(@as(usize, 20), x1 - x0);
+        if (quads < 3) {
+            try t.expect(y1 - y0 >= 19);
+            for (y0..y1) |y| {
+                for (x0..x1) |x| try t.expectEqual(blue, Probe.at(&fb, x, y));
+            }
+        } else {
+            try t.expectEqual([4]f32{ 0, 0, 0, 0 }, inst.shadow_rgba);
+            const mid = (y0 + y1) / 2;
+            try t.expectEqual(red, Probe.at(&fb, x0, mid));
+            try t.expectEqual(blue, Probe.at(&fb, x1 - 1, mid));
+            // 40% of the way from the last red center to the first blue one.
+            const blend = Probe.at(&fb, x0 + 9, mid);
+            try t.expect(@abs(@as(i16, 153) - blend[0]) <= 1 and @abs(@as(i16, 102) - blend[2]) <= 1);
+        }
+        quads += 1;
+    }
+    try t.expectEqual(@as(usize, 4), quads);
 }
 
 test "late image geometry follows visible focus but respects manual scroll" {

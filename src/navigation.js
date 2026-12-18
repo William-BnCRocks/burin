@@ -12,7 +12,27 @@
     const portable = script?.getAttribute("src")?.startsWith("./");
     const root = portable ? new URL("../", script.src) : new URL("/", location.href);
     if (root.origin !== location.origin || !location.pathname.startsWith(root.pathname)) return;
-    const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL("_burin/views.wasm", root)));
+    // Scrolling input states where the reader wants to be even when nothing
+    // can move, such as a wheel at a clamped edge or a pan the browser took.
+    // Ctrl+Home and Ctrl+End scroll too, while Alt+Left still only goes Back.
+    const scrolling = event => event.type === "wheel" || event.type === "pointercancel" ||
+        event.type === "keydown" && !event.altKey && !event.metaKey &&
+        (event.ctrlKey ? /^(Home|End)$/ : /^(Arrow(Up|Down|Left|Right)|Page(Up|Down)|Home|End| )$/).test(event.key) &&
+        !event.target.closest?.("input, textarea, select, button, [contenteditable]");
+    // The reader can scroll before the views are ready. Startup restoration
+    // then leaves each region they moved, or tried to, and the focus to them.
+    const touched = new Set(), early = new AbortController();
+    for (const type of ["scroll", "keydown", "wheel", "pointercancel"])
+        addEventListener(type, event => {
+            const el = event.target;
+            if (event.type === "scroll") touched.add(el === document ? window : el);
+            else if (scrolling(event)) touched.add(el.closest?.("[data-burin-scroll]") || window);
+        }, { capture: true, passive: true, signal: early.signal });
+    const { instance } = await WebAssembly.instantiateStreaming(fetch(new URL("_burin/views.wasm", root)))
+        .catch(error => {
+            early.abort();
+            throw error;
+        });
     const app = instance.exports;
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const encoder = new TextEncoder();
@@ -87,32 +107,59 @@
     // left by popstate, whose own state can no longer change, in this tab's
     // storage for this bundle. Without storage they last as long as the page.
     const store = "burin-history:" + root.href;
-    const recent = new Map();
-    try {
-        const pair = value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
-        const records = JSON.parse(sessionStorage.getItem(store));
-        if (Array.isArray(records)) for (const record of records.slice(-50)) {
-            if (!Array.isArray(record)) continue;
-            const [id, saved] = record;
-            if (typeof id === "string" && pair(saved?.viewport) && Array.isArray(saved.panes) &&
-                saved.panes.every(p => Array.isArray(p) && typeof p[0] === "string" && pair(p[1])))
-                recent.set(id, saved);
-        }
-    } catch { /* Blocked or malformed storage starts empty. */ }
+    function load() {
+        const list = new Map();
+        try {
+            const pair = value => Array.isArray(value) && value.length === 2 && value.every(Number.isFinite);
+            const records = JSON.parse(sessionStorage.getItem(store));
+            if (Array.isArray(records)) for (const record of records.slice(-50)) {
+                if (!Array.isArray(record)) continue;
+                const [id, saved] = record;
+                if (typeof id === "string" && pair(saved?.viewport) && Array.isArray(saved.panes) &&
+                    saved.panes.every(p => Array.isArray(p) && typeof p[0] === "string" && pair(p[1])))
+                    list.set(id, saved);
+            }
+        } catch { /* Blocked or malformed storage reads as empty. */ }
+        return list;
+    }
+    let recent = load();
+    // This document's changes since it last wrote storage, null where it
+    // dropped an entry. Other loads in this tab, such as those after this page
+    // went into the back-forward cache, write too, so only these go over theirs.
+    const dirty = new Map();
     function remember(id, saved) {
+        // Storage can only hold an entry dropped here if this page has it.
+        if (!saved && !recent.has(id)) return;
         recent.delete(id);
-        recent.set(id, saved);
-        if (recent.size > 50) recent.delete(recent.keys().next().value);
+        dirty.delete(id);
+        dirty.set(id, saved);
+        if (saved) recent.set(id, saved);
+        if (recent.size > 50) {
+            // Fifty newer changes here would push it out of storage as well.
+            const oldest = recent.keys().next().value;
+            recent.delete(oldest);
+            dirty.delete(oldest);
+        }
+    }
+    function merged() {
+        const list = load();
+        for (const [id, saved] of dirty) {
+            list.delete(id);
+            if (saved) list.set(id, saved);
+        }
+        while (list.size > 50) list.delete(list.keys().next().value);
+        return list;
     }
     function keep() {
         // Drop the oldest half until it fits, so the latest entries survive.
+        // Report whether everything fit, so nothing left out is forgotten here.
         for (let list = Array.from(recent); ; list = list.slice(Math.ceil(list.length / 2))) {
             try {
                 if (list.length) sessionStorage.setItem(store, JSON.stringify(list));
                 else sessionStorage.removeItem(store);
-                return;
+                return list.length === recent.size;
             } catch {
-                if (!list.length) return;
+                if (!list.length) return false;
             }
         }
     }
@@ -152,15 +199,14 @@
             if (near(clamped.at, clamped.pos) && (final || near(clamped.pos, [0, 0]))) pending.delete(el);
         }
     }
-    // Scrolling input states where the reader wants to be even when nothing
-    // can move, such as a wheel at a clamped edge or a pan the browser took.
-    const scrolling = event => event.type === "wheel" || event.type === "pointercancel" ||
-        event.type === "keydown" && !event.altKey && !event.ctrlKey && !event.metaKey &&
-        /^(Arrow(Up|Down|Left|Right)|Page(Up|Down)|Home|End| )$/.test(event.key) &&
-        !event.target.closest?.("input, textarea, select, button, [contenteditable]");
+    // Web fonts swap in after the view first lays out and can reflow it as
+    // much as an image. Only layout starts their loads, so check after it.
+    const fonts = () => document.fonts?.status === "loading";
+    const loaded = () => !fonts() && Array.from(document.images).every(img => img.complete);
     // Retry as the document's images load or fail, including the persistent
-    // panel's, which a full load fetches again. The last image or ten seconds
-    // stop it, as does any reader input, so the view holds still under it.
+    // panel's, which a full load fetches again, and once the fonts loading
+    // after layout are ready. The last of these or ten seconds stop it, as
+    // does any reader input, so the view holds still under it.
     // Scrolling input also drops the targets. Other input keeps them, so a
     // link activated or Back taken before anything moves still saves them.
     // Leaving the view or a fragment forgets them as well.
@@ -169,25 +215,33 @@
         const images = Array.from(document.images);
         const watch = new AbortController(), wait = new AbortController();
         const options = { capture: true, passive: true };
-        let timer;
+        let timer, typesetting = fonts();
         const stop = () => {
             clearTimeout(timer);
             wait.abort();
         };
-        const loaded = event => {
-            if (!(event.target instanceof HTMLImageElement)) return;
-            const final = images.every(img => img.complete);
+        const update = () => {
+            const final = !typesetting && images.every(img => img.complete);
             settle(final);
             if (!pending.size) forget();
             else if (final) stop();
         };
+        const image = event => {
+            if (event.target instanceof HTMLImageElement) update();
+        };
         for (const type of ["keydown", "pointerdown", "pointercancel", "wheel"])
             addEventListener(type, event => scrolling(event) ? forget() : stop(), { ...options, signal: watch.signal });
-        if (images.some(img => !img.complete)) {
+        if (typesetting || images.some(img => !img.complete)) {
             timer = setTimeout(stop, 10000);
-            document.addEventListener("load", loaded, { ...options, signal: wait.signal });
-            document.addEventListener("error", loaded, { ...options, signal: wait.signal });
+            document.addEventListener("load", image, { ...options, signal: wait.signal });
+            document.addEventListener("error", image, { ...options, signal: wait.signal });
         }
+        // The promise cannot be removed, so a stopped wait just ignores it.
+        if (typesetting) document.fonts.ready.then(() => {
+            if (wait.signal.aborted) return;
+            typesetting = false;
+            update();
+        });
         unfollow = stop;
         unwatch = () => {
             stop();
@@ -201,21 +255,39 @@
     // Manual restoration also stops the browser restoring this entry when a
     // full navigation returns to it without bfcache, so keep where it was left.
     // Storage is written only here, once per hide, never as the reader scrolls.
-    addEventListener("pagehide", () => {
+    addEventListener("pagehide", event => {
         unfollow();
         if (history.scrollRestoration !== "manual") return;
         // The current entry's own state is newer than anything kept for it.
         // A document that is no longer active cannot update its entry, though.
-        const saved = snapshot();
-        recent.delete(entry);
-        try {
-            history.replaceState({ ...history.state, burin: saved }, "");
-        } catch {
-            remember(entry, saved);
+        // After a failed visit no entry owns the view shown, and the one it
+        // came from is already kept, so only storage is written.
+        if (entry != null) {
+            const saved = snapshot();
+            try {
+                history.replaceState({ ...history.state, burin: saved }, "");
+                // Reload may already have copied the old history state. Keep
+                // the last offsets for the new document in the tab as well.
+                remember(entry, event.persisted ? null : saved);
+            } catch {
+                remember(entry, saved);
+            }
         }
-        keep();
+        // Merge over what storage holds now, which may be newer than this page.
+        recent = merged();
+        if (keep()) dirty.clear();
     });
-    function restore(saved) {
+    // Shown again from the back-forward cache, the page picks up what other
+    // loads kept and resumes the targets the reader has not dropped.
+    addEventListener("pageshow", event => {
+        if (!event.persisted) return;
+        recent = merged();
+        unwatch();
+        settle(loaded());
+        follow();
+    });
+    // Startup skips the regions the reader touched first, and then the focus.
+    function restore(saved, skip = new Set()) {
         // History entries from an older bundle only stored the page offset.
         if (Array.isArray(saved)) saved = { viewport: saved };
         let target = main;
@@ -224,7 +296,7 @@
             const offsets = new Map(saved.panes);
             for (const el of panes()) {
                 const pos = offsets.get(el.dataset.burinScroll);
-                if (pos) pending.set(el, { pos });
+                if (pos && !skip.has(el)) pending.set(el, { pos });
                 if (el.dataset.burinScroll === saved.pane) target = el;
             }
             if (saved.control) {
@@ -232,28 +304,35 @@
                     if (el.dataset.burinId === saved.control) target = el;
             }
         }
-        main.tabIndex = -1;
-        target.focus({ preventScroll: true });
-        pending.set(window, { pos: saved?.viewport || [0, 0] });
-        settle(!saved || Array.from(document.images).every(img => img.complete));
+        if (!skip.size) {
+            main.tabIndex = -1;
+            target.focus({ preventScroll: true });
+        }
+        if (!skip.has(window)) pending.set(window, { pos: saved?.viewport || [0, 0] });
+        extent(window); // Layout first, so the view's fonts have started loading.
+        settle(!saved || loaded());
         if (saved) follow();
     }
 
     function visit(url, back = false) {
+        let shown = false;
         try {
             if (!back && url.href === location.href) return true;
             const outgoing = snapshot();
             forget();
-            if (!back) history.replaceState({ ...history.state, burin: outgoing }, "");
+            // History has already moved on popstate, so keep the entry left
+            // before rendering. A failure, even midway, then reloads with it.
+            if (back) remember(entry, outgoing);
+            else history.replaceState({ ...history.state, burin: outgoing }, "");
             if (!render(url)) return false;
+            shown = true;
             // Once Wasm replaces the view, Burin restores both the page and its panes.
             // Browser restoration after popstate would overwrite a canceled offset.
             history.scrollRestoration = "manual";
             if (back) {
-                remember(entry, outgoing);
                 entry = current();
             } else {
-                recent.delete(entry);
+                remember(entry, null);
                 entry = fresh();
                 history.pushState({ burinEntry: entry }, "", url);
             }
@@ -262,6 +341,9 @@
             restore(back ? recent.get(entry) || history.state?.burin : null);
             return true;
         } catch {
+            // The full navigation that follows must not save the new view
+            // over the entry left, whose offsets are already kept.
+            if (shown) entry = null;
             return false;
         }
     }
@@ -274,13 +356,23 @@
     addEventListener("popstate", () => {
         const url = new URL(location.href);
         if (displayed.split("#")[0] === url.href.split("#")[0]) {
-            forget();
+            // Fragment hops, #top included, stay native. Their popstate comes
+            // before the browser scrolls, so keep where the entry left was.
+            // Manual mode stops traversal restoring, so restore the one reached.
+            if (entry != null) remember(entry, snapshot());
             generation++;
             displayed = url.href;
             entry = current();
+            const saved = recent.get(entry) || history.state?.burin;
+            if (history.scrollRestoration === "manual" && saved) restore(saved);
+            else forget();
             return;
         }
-        if (!visit(url, true)) location.reload();
+        if (visit(url, true)) return;
+        // The view shown, partly replaced or not, is not the destination's,
+        // so hiding it must not save over the destination entry's state.
+        entry = null;
+        location.reload();
     });
 
     document.addEventListener("click", event => {
@@ -343,7 +435,8 @@
             form.removeAttribute("aria-busy");
         }
     });
+    early.abort();
     const left = recent.get(entry) || history.state?.burin;
-    if (history.scrollRestoration === "manual" && left) restore(left);
+    if (history.scrollRestoration === "manual" && left) restore(left, touched);
     main.setAttribute("data-burin-ready", "");
 })().catch(() => { /* Static links and forms remain usable without Wasm. */ });

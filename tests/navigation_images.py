@@ -1,6 +1,6 @@
-"""Restore Back scroll offsets clamped by delayed images, in real Chromium.
+"""Restore Back scroll offsets clamped by delayed images and fonts, in real Chromium.
 
-Build the site first:
+Requires the same pip dependencies as tests/component_media.py. Build the site first:
     zig build navigation -Dcomponent-app=tests/navigation_images.zig -Dout-dir=images -Dsluice=false
 """
 import os
@@ -10,8 +10,11 @@ import time
 import zlib
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from threading import Thread
 
+from component_media import find_dejavu
+from fontTools.ttLib import TTFont
 from playwright.sync_api import expect, sync_playwright
 
 
@@ -23,12 +26,33 @@ def png(width, height):
             chunk(b"IDAT", zlib.compress(row * height)) + chunk(b"IEND", b""))
 
 
+def wide_woff2():
+    # A real WOFF2 face whose glyphs advance five times as far as DejaVu's, so
+    # the same words wrap onto many more lines once it swaps in.
+    font = TTFont(find_dejavu(("DejaVuSans.ttf", "DejaVuSerif.ttf", "DejaVuSansMono.ttf")))
+    try:
+        metrics = font["hmtx"].metrics
+        for name, (advance, lsb) in metrics.items():
+            metrics[name] = (min(advance * 5, 0xFFFF), lsb)
+        font.flavor = "woff2"
+        out = BytesIO()
+        font.save(out)
+    finally:
+        font.close()
+    assert out.getvalue()[:4] == b"wOF2"
+    return out.getvalue()
+
+
 IMAGE = png(400, 2400)
 # Short enough that a view without its tall image still fits the viewport.
 ASIDE = png(400, 8)
+WIDE = wide_woff2()
 PANE = '[data-burin-scroll="5"]'
+TEXT_PANE = '[data-burin-scroll="6"]'
 LOADED = "[...document.images].every(img => img.complete && img.naturalHeight)"
 TARGET = f"scrollY === 900 && document.querySelector('{PANE}')?.scrollTop === 700"
+TEXT_TARGET = f"scrollY === 900 && document.querySelector('{TEXT_PANE}')?.scrollTop === 700"
+FONTS_LOADED = "document.fonts.status === 'loaded' && [...document.fonts].every(f => f.status !== 'loading')"
 
 
 # Bypass Chromium’s in-document image reuse as well as HTTP caching.
@@ -82,12 +106,12 @@ def held_images(page):
 
 
 def following(cdp):
-    # Listeners Burin adds while it follows images or watches reader input.
+    # Only Burin’s passive capture listeners. Playwright adds nonpassive pointer handlers.
     found = []
     for target, types in (("window", ("keydown", "pointerdown", "pointercancel", "wheel")), ("document", ("load", "error"))):
         handle = cdp.send("Runtime.evaluate", {"expression": target})["result"]["objectId"]
         found += [(target, l["type"]) for l in cdp.send("DOMDebugger.getEventListeners", {"objectId": handle})["listeners"]
-                  if l["type"] in types]
+                  if l["type"] in types and l["passive"] and l["useCapture"]]
     return found
 
 
@@ -213,8 +237,9 @@ def exercise(browser, origin):
 
     # Scrolling input at the clamped top drops the targets though nothing
     # moved. Leaving again saves where the reader is, so Back with the images
-    # now cached does not revive the old offsets.
-    for kind, gesture in (("wheel", lambda: page.mouse.wheel(0, -40)), ("keydown", lambda: page.keyboard.press("Home"))):
+    # now cached does not revive the old offsets. Ctrl+Home scrolls as well.
+    for kind, gesture in (("wheel", lambda: page.mouse.wheel(0, -40)), ("keydown", lambda: page.keyboard.press("Home")),
+                          ("keydown", lambda: page.keyboard.press("Control+Home"))):
         scrolled()
         back_pending()
         assert offsets() == [0, 0], offsets()
@@ -386,6 +411,7 @@ def reloads(browser, origin):
     page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
     page.go_back()
     expect(page).to_have_title("Other")
+    previous = page.evaluate("history.state.burinEntry")
     page.reload()
     ready(page)
     page.go_forward()
@@ -394,7 +420,7 @@ def reloads(browser, origin):
     stored = page.evaluate("Object.keys(sessionStorage)")
     assert stored == ["burin-history:" + origin + "/"], stored
     ids = page.evaluate(f"JSON.parse(sessionStorage.getItem({stored[0]!r})).map(([id]) => id)")
-    assert ids == [page.evaluate("history.state.burinEntry")], ids
+    assert ids == [page.evaluate("history.state.burinEntry"), previous], ids
     print("Forward after reload passed")
 
     # Rapid Back and Forward while the images are still held keep the targets.
@@ -523,6 +549,360 @@ def anchored_forward(browser, origin):
     page.close()
 
 
+def static_fallback(browser, origin):
+    # A route longer than the Wasm route buffer cannot render, so it stays a
+    # static page. Back to it reloads that page, and hiding the view left must
+    # neither save over the destination entry nor lose the view left.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    errors, loads = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("request", lambda r: loads.append(r.url) if r.is_navigation_request() else None)
+    page.route("**/assets/*.png", serve)
+    static = origin + "/other.html?" + "x" * 3000
+    page.goto(static)
+    ready(page)
+    wait_for(page, LOADED)
+    page.evaluate("scrollTo(0, 300)")
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    wait_for(page, LOADED)
+    page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
+    loads.clear()
+    page.go_back()
+    # The failed render leaves the outgoing title, so this is the reloaded page.
+    expect(page).to_have_title("Other")
+    ready(page)
+    assert loads == [static], loads
+    wait_for(page, f"{LOADED} && scrollY === 300")
+    quiet(page)
+    assert page.evaluate("scrollY") == 300
+    page.go_forward()
+    expect(page).to_have_title("Overview")
+    ready(page)
+    wait_for(page, TARGET)
+    print("static fallback on Back passed")
+    assert not errors, errors
+    page.close()
+
+
+def fonts(browser, origin):
+    # The text page has no image of its own. Its web font alone makes the
+    # saved offsets reachable, and only once it swaps in after layout.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    cdp = page.context.new_cdp_session(page)
+    errors, fonts_held, font_hold = [], [], [False]
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    held, hold, wait_held, release = held_images(page)
+    page.route("**/external", lambda route: route.fulfill(content_type="text/html", body="<title>External</title>"))
+
+    def serve_font(route):
+        route.fulfill(status=200, content_type="font/woff2", headers={"Cache-Control": "no-store"}, body=WIDE)
+
+    def font(route):
+        if font_hold[0]:
+            fonts_held.append(route)
+        else:
+            serve_font(route)
+
+    def release_font():
+        font_hold[0] = False
+        while fonts_held:
+            serve_font(fonts_held.pop())
+
+    def text_offsets():
+        return page.evaluate(f"[scrollY, document.querySelector('{TEXT_PANE}')?.scrollTop]")
+
+    def scrolled():
+        # Polling also waits for the font that makes these offsets reachable.
+        wait_for(page, f"(scrollTo(0, 900), document.querySelector('{TEXT_PANE}').scrollTop = 700, {TEXT_TARGET})")
+
+    def back_clamped(images=False):
+        # Leave by full navigation, then come Back to a load of the page whose
+        # font is held, and with it the panel's image if asked.
+        page.goto(origin + "/external")
+        expect(page).to_have_title("External")
+        font_hold[0] = True
+        hold[0] = images
+        page.go_back(wait_until="commit")
+        expect(page).to_have_title("Text")
+        deadline = time.monotonic() + 5
+        while not fonts_held or len(held) < images:
+            assert time.monotonic() < deadline, (fonts_held, held)
+            page.wait_for_timeout(10)
+        hold[0] = False
+        ready(page)
+        quiet(page)
+        at = text_offsets()
+        assert at[0] < 900 and at[1] < 700, at
+
+    page.route("**/fonts/wide.woff2", font)
+    page.goto(origin + "/")
+    ready(page)
+    page.get_by_role("link", name="Text", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Text")
+
+    # With every image already complete, the font alone retries the offsets.
+    scrolled()
+    back_clamped()
+    release_font()
+    wait_for(page, TEXT_TARGET)
+    stopped_following(page, cdp)
+    print("delayed font restoration passed")
+
+    # An image finishing first leaves the font to finish the restoration.
+    back_clamped(images=True)
+    release("aside.png")
+    wait_for(page, LOADED)
+    quiet(page)
+    at = text_offsets()
+    assert at[0] < 900 and at[1] < 700, at
+    assert following(cdp)
+    release_font()
+    wait_for(page, TEXT_TARGET)
+    stopped_following(page, cdp)
+    print("image before font passed")
+
+    # Scrolling input while the font loads drops the targets for good.
+    back_clamped()
+    page.mouse.move(400, 400)
+    page.evaluate("() => { window.sawInput = false; addEventListener('wheel', () => sawInput = true, {once: true, capture: true}) }")
+    page.mouse.wheel(0, -40)
+    wait_for(page, "sawInput")
+    stopped_following(page, cdp)
+    release_font()
+    wait_for(page, FONTS_LOADED)
+    quiet(page)
+    at = text_offsets()
+    assert at[0] < 900 and at[1] < 700, at
+    page.get_by_role("link", name="Other", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Other")
+    page.go_back()
+    expect(page).to_have_title("Text")
+    quiet(page)
+    at = text_offsets()
+    assert at[0] < 900 and at[1] < 700, at
+    print("scrolling input during font load passed")
+
+    # The next navigation stops waiting, so the font cannot replay the
+    # targets there, yet the entry left keeps them for Back.
+    scrolled()
+    back_clamped()
+    assert following(cdp)
+    page.get_by_role("link", name="Other", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Other")
+    stopped_following(page, cdp)
+    release_font()
+    wait_for(page, f"{FONTS_LOADED} && {LOADED}")
+    quiet(page)
+    assert page.evaluate("scrollY") == 0
+    page.go_back()
+    expect(page).to_have_title("Text")
+    wait_for(page, TEXT_TARGET)
+    print("navigation during font load passed")
+    assert not held, [r.request.url for r in held]
+    assert not fonts_held
+    assert not errors, errors
+    page.close()
+
+
+def fragments(browser, origin):
+    # Native fragment hops, #top included, stay the browser's own. Under manual
+    # restoration Back and Forward still find each entry's viewport and pane.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/assets/*.png", serve)
+    page.goto(origin + "/other.html")
+    ready(page)
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    wait_for(page, LOADED)
+    page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
+    prevented = page.evaluate("""() => {
+        const a = Object.assign(document.createElement("a"), { href: "#top", textContent: "Top" });
+        a.dataset.burinNav = "";
+        document.body.append(a);
+        let prevented;
+        addEventListener("click", event => prevented = event.defaultPrevented, { once: true });
+        a.click();
+        return prevented;
+    }""")
+    assert prevented is False
+    expect(page).to_have_url(origin + "/#top")
+    wait_for(page, "scrollY === 0")
+    page.evaluate(f"document.querySelector('{PANE}').scrollTop = 300")
+    assert page.evaluate("history.scrollRestoration") == "manual"
+    for _ in range(2):
+        page.go_back()
+        expect(page).to_have_url(origin + "/")
+        wait_for(page, TARGET)
+        page.go_forward()
+        expect(page).to_have_url(origin + "/#top")
+        wait_for(page, f"scrollY === 0 && document.querySelector('{PANE}').scrollTop === 300")
+    print("fragment hops passed")
+    assert not errors, errors
+    page.close()
+
+
+def startup(browser, origin):
+    # The reader can scroll before the Wasm arrives. Startup restoration then
+    # leaves each region touched, and the focus, alone and restores the rest.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    cdp = page.context.new_cdp_session(page)
+    errors, wasm, hold = [], [], [False]
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/assets/*.png", serve)
+    page.route("**/_burin/views.wasm", lambda route: wasm.append(route) if hold[0] else route.continue_())
+    pane = f"document.querySelector('{PANE}').scrollTop"
+
+    def held_reload():
+        page.evaluate(f"scrollTo(0, 900); {pane} = 700")
+        hold[0] = True
+        page.reload(wait_until="commit")
+        deadline = time.monotonic() + 5
+        while not wasm:
+            assert time.monotonic() < deadline
+            page.wait_for_timeout(10)
+        hold[0] = False
+        wait_for(page, LOADED)
+        assert following(cdp)
+
+    def moved(expression):
+        wait_for(page, f"{expression} > 0")
+        last = None
+        while last != (now := page.evaluate(expression)):
+            last = now
+            page.wait_for_timeout(50)
+        return now
+
+    page.goto(origin + "/other.html")
+    ready(page)
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    wait_for(page, LOADED)
+    page.evaluate(f"scrollTo(0, 900); {pane} = 700")
+    page.reload()
+    ready(page)
+    wait_for(page, TARGET)
+
+    for region, other in ((pane, "scrollY === 900"), ("scrollY", f"{pane} === 700")):
+        held_reload()
+        box = page.locator(PANE).bounding_box()
+        page.mouse.move(box["x"] + 100, box["y"] + (100 if region == pane else box["height"] + 50))
+        page.mouse.wheel(0, 100)
+        at = moved(region)
+        wasm.pop().continue_()
+        ready(page)
+        wait_for(page, other)
+        quiet(page)
+        assert page.evaluate(region) == at, (region, offsets(page))
+        assert page.evaluate("document.activeElement === document.body")
+    print("scrolling before startup passed")
+
+    # A failed load drops the tracking listeners.
+    held_reload()
+    wasm.pop().abort()
+    stopped_following(page, cdp)
+    assert page.evaluate("!document.querySelector('main').hasAttribute('data-burin-ready')")
+    print("startup failure cleanup passed")
+    assert not errors, errors
+    page.close()
+
+
+def lifecycle(browser, origin):
+    # bfcache is disabled here, so synthetic page transition events stand in
+    # for hiding into it and showing from it, while other loads write storage.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    cdp = page.context.new_cdp_session(page)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    held, hold, wait_held, release = held_images(page)
+    key = "burin-history:" + origin + "/"
+    watching = [("window", t) for t in ("keydown", "pointerdown", "pointercancel", "wheel")]
+
+    def transition(kind):
+        page.evaluate(f"dispatchEvent(new PageTransitionEvent('{kind}', {{persisted: true}}))")
+
+    def ids():
+        return page.evaluate("key => (JSON.parse(sessionStorage.getItem(key)) || []).map(([id]) => id)", key)
+
+    def clamped_forward():
+        page.go_back()
+        expect(page).to_have_title("Other")
+        hold[0] = True
+        cdp.send("Network.clearBrowserCache")
+        page.go_forward()
+        expect(page).to_have_title("Overview")
+        wait_held(2)
+        hold[0] = False
+        assert offsets(page) == [0, 0], offsets(page)
+
+    page.goto(origin + "/other.html")
+    ready(page)
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    wait_for(page, LOADED)
+    page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
+    overview = page.evaluate("history.state.burinEntry")
+    page.go_back()
+    expect(page).to_have_title("Other")
+    other = page.evaluate("history.state.burinEntry")
+    transition("pagehide")
+    assert ids() == [overview], ids()
+
+    # Older records from other loads come first, so this page's entry is among
+    # the 50 kept. Records written while it is shown survive its next hide too,
+    # and its own changes, the dropped entry included, land last.
+    page.evaluate("([key, records]) => sessionStorage.setItem(key, JSON.stringify("
+                  "[...records, ...JSON.parse(sessionStorage.getItem(key))]))",
+                  [key, [[f"f{i}", {"viewport": [0, i], "panes": []}] for i in range(60)]])
+    transition("pageshow")
+    page.go_forward()
+    expect(page).to_have_title("Overview")
+    wait_for(page, TARGET)
+    page.evaluate("([key, record]) => sessionStorage.setItem(key, JSON.stringify("
+                  "[...JSON.parse(sessionStorage.getItem(key)), record]))", [key, ["late", {"viewport": [0, 1], "panes": []}]])
+    transition("pagehide")
+    assert ids() == [f"f{i}" for i in range(12, 60)] + ["late", other], ids()
+    assert page.evaluate("history.state.burin.viewport") == [0, 900]
+    transition("pageshow")
+    print("pagehide storage merge passed")
+
+    # Showing the page again resumes the clamped targets with one set of listeners.
+    clamped_forward()
+    transition("pagehide")
+    assert sorted(following(cdp)) == sorted(watching), following(cdp)
+    transition("pageshow")
+    assert sorted(following(cdp)) == sorted(watching + [("document", "load"), ("document", "error")]), following(cdp)
+    release()
+    wait_for(page, TARGET)
+    stopped_following(page, cdp)
+
+    # Targets the reader dropped stay dropped.
+    clamped_forward()
+    page.mouse.move(400, 400)
+    page.evaluate("() => { window.sawInput = false; addEventListener('wheel', () => sawInput = true, {once: true, capture: true}) }")
+    page.mouse.wheel(0, -40)
+    wait_for(page, "sawInput")
+    stopped_following(page, cdp)
+    transition("pagehide")
+    transition("pageshow")
+    assert not following(cdp), following(cdp)
+    release()
+    wait_for(page, LOADED)
+    quiet(page)
+    assert offsets(page) == [0, 0], offsets(page)
+    print("pageshow rearm passed")
+    assert not held, [r.request.url for r in held]
+    assert not errors, errors
+    page.close()
+
+
 class Files(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Content-Security-Policy",
@@ -546,6 +926,11 @@ if __name__ == "__main__":
             panel_image(browser, f"http://127.0.0.1:{server.server_port}")
             reloads(browser, f"http://127.0.0.1:{server.server_port}")
             full_storage(browser, f"http://127.0.0.1:{server.server_port}")
+            static_fallback(browser, f"http://127.0.0.1:{server.server_port}")
+            fonts(browser, f"http://127.0.0.1:{server.server_port}")
+            fragments(browser, f"http://127.0.0.1:{server.server_port}")
+            startup(browser, f"http://127.0.0.1:{server.server_port}")
+            lifecycle(browser, f"http://127.0.0.1:{server.server_port}")
         finally:
             browser.close()
             server.shutdown()

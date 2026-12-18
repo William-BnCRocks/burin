@@ -1200,11 +1200,13 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
     const inv_rw = 1.0 / inst.rect[2];
     const inv_rh = 1.0 / inst.rect[3];
     if (!std.math.isFinite(inv_rw) or !std.math.isFinite(inv_rh)) return;
+    // Sprite cells keep bilinear taps on their own texel centers. Zero is a no-op.
+    const taps: [4]f32 = if (inst.flags & instance.Instance.FLAG_IMAGE_TAPS != 0) inst.shadow_rgba else @splat(0);
 
     var py: u32 = y0;
     while (py < y1) : (py += 1) {
         const sample_y: f32 = @as(f32, @floatFromInt(py)) + 0.5;
-        const ty = std.math.clamp((sample_y - inst.rect[1]) * inv_rh, 0.0, 1.0);
+        const ty = @min(@max(std.math.clamp((sample_y - inst.rect[1]) * inv_rh, 0.0, 1.0), taps[1]), 1.0 - taps[3]);
         const row = if (ia_opt) |ia| ia.linearRow(uv_y0 + ty * vh) else null;
         const row_off: usize = @as(usize, py) * @as(usize, fb.width) * 4;
 
@@ -1217,7 +1219,7 @@ fn drawImage(fb: *Framebuffer, inst: *const instance.Instance, ia_opt: ?*const i
             if (cov <= 0.001) continue;
 
             const tex_col: theme.Color = if (row) |r| blk: {
-                const tx = std.math.clamp((sample_x - inst.rect[0]) * inv_rw, 0.0, 1.0);
+                const tx = @min(@max(std.math.clamp((sample_x - inst.rect[0]) * inv_rw, 0.0, 1.0), taps[0]), 1.0 - taps[2]);
                 const rgba: @Vector(4, f32) = r.sample(uv_x0 + tx * uw);
                 break :blk rgba * @as(@Vector(4, f32), inst.fill_rgba);
             } else inst.fill_rgba;
@@ -1803,6 +1805,129 @@ test "8x8 gradient sprite magnified to 20x20 interpolates between texel centers"
     try std.testing.expectEqualSlices(u8, &.{ 166, 135, 235, 255 }, pixels[(61 * 160 + 144) * 4 ..][0..4]);
     try std.testing.expectEqualSlices(u8, &.{ 110, 170, 235, 255 }, pixels[(65 * 160 + 139) * 4 ..][0..4]);
     try std.testing.expectEqualSlices(u8, &.{ 211, 117, 235, 255 }, pixels[(59 * 160 + 148) * 4 ..][0..4]);
+}
+
+test "magnified sprite cells sample only their own texel centers while plain images keep gutter filtering" {
+    const ia = try std.testing.allocator.create(image_atlas_mod.ImageAtlas);
+    defer std.testing.allocator.destroy(ia);
+    ia.reset();
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const green = [4]u8{ 0, 255, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    const Probe = struct {
+        fn at(px: []const u8, x: usize, y: usize) [4]u8 {
+            return px[(y * 20 + x) * 4 ..][0..4].*;
+        }
+        fn all(px: []const u8, want: [4]u8) !void {
+            var i: usize = 0;
+            while (i < px.len) : (i += 4) try std.testing.expectEqual(want, px[i..][0..4].*);
+        }
+        fn near(want: [4]u8, got: [4]u8) !void {
+            for (want, got) |w, g| try std.testing.expect(@abs(@as(i16, w) - g) <= 1);
+        }
+    };
+    var pixels: [20 * 20 * 4]u8 = undefined;
+    var fb = Framebuffer.init(20, 20, &pixels);
+
+    // 4x2 sheet, red left and blue right. Cells share the unpadded seam.
+    var sheet_px: [4 * 2 * 4]u8 = undefined;
+    for (0..8) |i| sheet_px[i * 4 ..][0..4].* = if (i % 4 < 2) red else blue;
+    const sheet = try ia.uploadRgba(4, 2, &sheet_px);
+    var right = sheet.*;
+    right.x += 2;
+    right.w = 2;
+    right.sprite = true;
+    const cell = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, &right, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    rasterizeWithAtlases(&fb, &.{cell}, @splat(0), null, ia, null);
+    // Previously the first column was 45% red, 55% blue.
+    try Probe.all(&pixels, blue);
+
+    // The same sheet drawn as an ordinary image keeps normal bilinear filtering.
+    const plain = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, sheet, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 0 }, plain.shadow_rgba);
+    try std.testing.expectEqual(@as(u32, 0), plain.flags & instance.Instance.FLAG_IMAGE_TAPS);
+    rasterizeWithAtlases(&fb, &.{plain}, @splat(0), null, ia, null);
+    try std.testing.expectEqual(red, Probe.at(&pixels, 0, 10));
+    try std.testing.expectEqual(blue, Probe.at(&pixels, 19, 10));
+    // Pixel 9 sits 40% of the way from the last red center to the first blue one.
+    try Probe.near(.{ 153, 0, 102, 255 }, Probe.at(&pixels, 9, 10));
+    const plain_px: [pixels.len]u8 = pixels;
+
+    // Raw image callers may leave legacy data in shadow_rgba. Without
+    // FLAG_IMAGE_TAPS it is ignored, so a span that would pin t to [0.4, 0.6] is a no-op.
+    var legacy = plain;
+    legacy.shadow_rgba = @splat(0.4);
+    rasterizeWithAtlases(&fb, &.{legacy}, @splat(0), null, ia, null);
+    try std.testing.expectEqualSlices(u8, &plain_px, &pixels);
+
+    // A single-pixel plain image is the flat control for a one-texel sprite cell.
+    const dot = try ia.uploadRgba(1, 1, &blue);
+    const dot_inst = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, dot, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    rasterizeWithAtlases(&fb, &.{dot_inst}, @splat(0), null, ia, null);
+    try Probe.all(&pixels, blue);
+
+    // One-texel cells of a red|blue 2x1 sheet collapse onto their single center.
+    const pair = try ia.uploadRgba(2, 1, &(red ++ blue));
+    var one = pair.*;
+    one.x += 1;
+    one.w = 1;
+    one.sprite = true;
+    const one_inst = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, &one, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    rasterizeWithAtlases(&fb, &.{one_inst}, @splat(0), null, ia, null);
+    try Probe.all(&pixels, blue);
+
+    // Red|red|green|blue: the right cell still interpolates between its own centers.
+    const ramp = try ia.uploadRgba(4, 1, &(red ++ red ++ green ++ blue));
+    var ramp_cell = ramp.*;
+    ramp_cell.x += 2;
+    ramp_cell.w = 2;
+    ramp_cell.sprite = true;
+    const ramp_inst = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, &ramp_cell, .stretch).toInstance(0, @splat(1), @splat(0), 0, null, 0, 0);
+    rasterizeWithAtlases(&fb, &.{ramp_inst}, @splat(0), null, ia, null);
+    const full: [pixels.len]u8 = pixels;
+    try std.testing.expectEqual(green, Probe.at(&full, 0, 0));
+    try std.testing.expectEqual(green, Probe.at(&full, 4, 0));
+    try Probe.near(.{ 0, 140, 115, 255 }, Probe.at(&full, 9, 0));
+    try std.testing.expectEqual(blue, Probe.at(&full, 19, 0));
+
+    // Partial clipping, through either the instance clip or a damage tile, leaves
+    // the visible samples identical because the bounds live in quad space.
+    var clipped = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, &ramp_cell, .stretch).toInstance(0, @splat(1), @splat(0), 0, .{ 0, 0, 7, 20 }, 0, 0);
+    try std.testing.expectEqual(ramp_inst.shadow_rgba, clipped.shadow_rgba);
+    try std.testing.expectEqual(instance.Instance.FLAG_CLIP_ENABLED | instance.Instance.FLAG_IMAGE_TAPS, clipped.flags);
+    rasterizeWithAtlases(&fb, &.{clipped}, @splat(0), null, ia, null);
+    for (0..20) |y| {
+        for (0..20) |x| {
+            const want = if (x < 7) Probe.at(&full, x, y) else [4]u8{ 0, 0, 0, 0 };
+            try std.testing.expectEqual(want, Probe.at(&pixels, x, y));
+        }
+    }
+    @memset(&pixels, 0);
+    clipped.flags &= ~instance.Instance.FLAG_CLIP_ENABLED;
+    drawClipped(&fb, clipped, .{ .x = 5, .y = 0, .w = 10, .h = 20 }, null, ia);
+    for (0..20) |y| {
+        for (0..20) |x| {
+            const want = if (x >= 5 and x < 15) Probe.at(&full, x, y) else [4]u8{ 0, 0, 0, 0 };
+            try std.testing.expectEqual(want, Probe.at(&pixels, x, y));
+        }
+    }
+
+    // Cover crops the cell's 2:1 texels to [x + 0.5, x + 1.5] without squeezing,
+    // fills every pixel, and never reaches the red cell to its left.
+    const covered = image_atlas_mod.computeFittedImageQuad(.{ 0, 0, 20, 20 }, &ramp_cell, .cover);
+    const rx: f32 = @floatFromInt(ramp_cell.x);
+    const ry: f32 = @floatFromInt(ramp_cell.y);
+    try std.testing.expectEqual([4]f32{ rx + 0.5, ry, rx + 1.5, ry + 1 }, covered.uv);
+    rasterizeWithAtlases(&fb, &.{covered.toInstance(0, @splat(1), @splat(0), 0, null, 0, 0)}, @splat(0), null, ia, null);
+    try Probe.near(.{ 0, 249, 6, 255 }, Probe.at(&pixels, 0, 10));
+    try Probe.near(.{ 0, 6, 249, 255 }, Probe.at(&pixels, 19, 10));
+    for (0..20) |y| {
+        for (0..20) |x| {
+            const got = Probe.at(&pixels, x, y);
+            try std.testing.expectEqual(@as(u8, 0), got[0]);
+            try std.testing.expectEqual(@as(u8, 255), got[3]);
+        }
+    }
 }
 
 test "tiled damage rasterizer matches full-frame pixel parity for Kind.image with ImageAtlas" {

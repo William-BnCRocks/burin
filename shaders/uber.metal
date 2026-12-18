@@ -283,8 +283,10 @@ fragment float4 fs_main(
         float cov = clamp(0.5f - sd, 0.0f, 1.0f);
         if (cov <= 0.001f) { discard_fragment(); }
         float2 t = clamp((in.pixel_pos - inst.rect.xy) / inst.rect.zw, float2(0.0f), float2(1.0f));
+        float4 taps = (inst.flags & 64u) != 0u ? inst.shadow_rgba : float4(0.0f);
+        float2 tap = min(max(t, taps.xy), float2(1.0f) - taps.zw);
         float2 tex_dims = float2(image_atlas.get_width(), image_atlas.get_height());
-        float2 uv = mix(inst.radii.xy, inst.radii.zw, t) / max(tex_dims, float2(1.0f));
+        float2 uv = mix(inst.radii.xy, inst.radii.zw, tap) / max(tex_dims, float2(1.0f));
         float4 col = image_atlas.sample(glyph_sampler, uv) * inst.fill_rgba;
         float4 out_col = porter_duff_over(float4(0.0f), col, cov);
         if (inst.border_width > 0.001f && inst.border_rgba.a > 0.001f) {
