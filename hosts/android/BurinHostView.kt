@@ -887,7 +887,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
                             renderer.state == BurinGles3Renderer.Admission.BUSY ||
                             redrawCompletions.hasPending())
                     var expired = waitingBefore && trackGpuWaitExpired()
+                    // Admission snapshot for the expiry decision, read before the count: the
+                    // worker counts a swap before publishing its end, so a settled admission is
+                    // never paired with a stale count. Only this thread starts jobs, so a
+                    // settled snapshot stays current; a BUSY one is resolved by onUnstalled.
+                    var admission = BurinGles3Renderer.Admission.BUSY
                     if (expired) {
+                        admission = renderer.state
                         // The worker may have completed a swap since the sample above:
                         // that is progress under a fresh budget, not a stall.
                         val latest = renderer.completedPresents
@@ -899,7 +905,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                         }
                     }
                     if (expired && redrawPending && !renderer.needsAttention &&
-                        renderer.state == BurinGles3Renderer.Admission.READY) {
+                        admission == BurinGles3Renderer.Admission.READY) {
                         // Admission just turned READY without a fence retry: submit
                         // now under a fresh budget instead of retiring a healthy presenter.
                         clearGpuWaitState()
@@ -911,7 +917,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                         // seconds) is not sent back to a cold start. A failed job
                         // retires it first. One idle without progress is an
                         // outage that needs a new surface, session or requestRedraw.
-                        val stalled = renderer.state == BurinGles3Renderer.Admission.BUSY
+                        val stalled = admission == BurinGles3Renderer.Admission.BUSY
                         if (!stalled && renderer.retire()) gpuRenderer = null
                         clearGpuWaitState()
                         failPresentation("GPU presentation watchdog expired")
@@ -1002,11 +1008,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * Binds a caller-owned `BurinImageAtlasHandle*` (`0L` unbinds) to the current native session,
      * which borrows it and never destroys it. Mutate it only on this view's thread; any bind,
      * unbind or generation change repaints on the next frame. GPU frames upload a copied snapshot,
-     * so the atlas may be destroyed once unbound, after [destroy], or after [attachNativeSession]
-     * replaces the session; a new session starts unbound. Surface detach keeps the binding, so an
-     * embedder session this view relinquishes, even one already detached, first has the atlas bound
-     * through this view unbound. Any later bind, by the embedder or another view sharing the
-     * session, even of the same handle, is left in place, as are bindings this view did not install.
+     * so the caller may destroy the atlas only once every session that borrows it has stopped:
+     * each was unbound, destroyed or relinquished. A new session starts unbound. Surface detach
+     * keeps the binding. [destroy] or [attachNativeSession] releases only the original binding
+     * this view installed, so an embedder session this view relinquishes, even one already
+     * detached, has that binding unbound first. Any later bind, by the embedder or another view
+     * sharing the session, even of the same handle, is left in place and keeps the atlas borrowed,
+     * as are bindings this view did not install.
      * Before this view creates its own session the binding is held and applied to that session
      * once; attaching an embedder session drops it.
      * Returns 0, or -1 when no session exists or will be created by this view.

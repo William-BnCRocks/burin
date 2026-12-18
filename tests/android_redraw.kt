@@ -74,14 +74,31 @@ private class LegacyRenderer {
     var presentReads = 0
     var advanceOnRead = 0
     var onAdvance: (() -> Unit)? = null
-    var completedPresents = 0L
+    // Worker interleaving over every view read of state or completedPresents: before the read
+    // numbered countOnAccess returns, the swap is counted and onCount runs; before the read
+    // numbered readyOnAccess returns, the job publishes READY. Production orders count first.
+    var accesses = 0
+    var countOnAccess = 0
+    var readyOnAccess = 0
+    var onCount: (() -> Unit)? = null
+    private fun access() {
+        if (++accesses == countOnAccess) {
+            presents++
+            onCount?.invoke()
+        }
+        if (accesses == readyOnAccess) busy = false
+    }
+    private var presents = 0L
+    var completedPresents: Long
         get() {
+            access()
             if (++presentReads == advanceOnRead) {
-                field++
+                presents++
                 onAdvance?.invoke()
             }
-            return field
+            return presents
         }
+        set(value) { presents = value }
     var readyAt = 0L
     var releaseAt = 0L
     fun release() { retired = true }
@@ -109,11 +126,15 @@ private class LegacyRenderer {
         return retired
     }
     var failed = false
-    val state get() = when {
-        failed -> BurinGles3Renderer.Admission.FAILED
-        busy -> BurinGles3Renderer.Admission.BUSY
-        else -> BurinGles3Renderer.Admission.READY
-    }
+    val state: BurinGles3Renderer.Admission
+        get() {
+            access()
+            return when {
+                failed -> BurinGles3Renderer.Admission.FAILED
+                busy -> BurinGles3Renderer.Admission.BUSY
+                else -> BurinGles3Renderer.Admission.READY
+            }
+        }
     val needsAttention get() = when (state) {
         BurinGles3Renderer.Admission.READY -> retry
         BurinGles3Renderer.Admission.FAILED -> true
@@ -1809,6 +1830,75 @@ fun main() {
         !lateSwapOwner.retiring && lateSwapGpu.stalledRenderer == null && lateSwapGpu.created == 0 &&
         lateSwapGpu.gpuSubmits == 2 && lateSwapGpu.lastGpuPresentCount == 2L &&
         lateSwapGpu.gpuWaitElapsedNs == 0L && lateSwapGpu.gpuWaitSampleNs == 0L)
+    // Every interleaving of a successful blocked swap with the expiring tick: the worker counts
+    // the swap, then publishes READY, at any of the tick's reads or after it. Whether the tick
+    // sees progress or a stall, the same presenter keeps EGL and presents again, never retired
+    // as an idle presenter without progress.
+    fun expiringSwap(): Pair<FrameProbe, IntArray> {
+        val probe = FrameProbe()
+        val done = IntArray(1)
+        probe.gpu = true
+        probe.gpuRenderer = LegacyRenderer().apply { retired = false }
+        probe.doFrame(1L)
+        probe.gpuSubmitMode = 1
+        probe.surfaceRedrawNeededAsync(probe.holder, Runnable { done[0]++ })
+        probe.doFrame(2L)
+        check(done[0] == 0 && probe.gpuRenderer!!.busy && probe.lastGpuPresentCount == 1L)
+        probe.gpuWaitSampleNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
+        probe.gpuRenderer!!.accesses = 0
+        return probe to done
+    }
+    val (readProbe, _) = expiringSwap()
+    readProbe.doFrame(3L)
+    val tickReads = readProbe.gpuRenderer!!.accesses
+    check(tickReads >= 2 && readProbe.stalledRenderer != null)
+    var interleavings = 0
+    for (countAt in 1..tickReads + 1) {
+        for (readyAt in countAt..tickReads + 1) {
+            val (probe, done) = expiringSwap()
+            val owner = probe.gpuRenderer!!
+            val ticket = probe.submitted!!
+            owner.countOnAccess = countAt
+            owner.readyOnAccess = readyAt
+            owner.onCount = { probe.redrawCompletions.presented(ticket) }
+            probe.doFrame(3L)
+            check(probe.gpuRenderer === owner && !owner.retiring) { "retired at $countAt/$readyAt" }
+            // The rest of the worker's job runs after the tick.
+            owner.countOnAccess = 0
+            owner.readyOnAccess = 0
+            if (owner.accesses < countAt) {
+                owner.completedPresents++
+                probe.redrawCompletions.presented(ticket)
+            }
+            if (owner.busy) owner.unstall()
+            probe.drainPosts()
+            check(done[0] == 1 && probe.running && probe.presentationError == null &&
+                probe.gpuRenderer === owner && !owner.retiring && probe.stalledRenderer == null &&
+                probe.created == 0) { "lost presenter at $countAt/$readyAt" }
+            interleavings++
+        }
+    }
+    check(interleavings == (tickReads + 1) * (tickReads + 2) / 2)
+    // Normal failure: a blocked job that ends in failure is a stall, then retirement.
+    val (failedJob, failedDone) = expiringSwap()
+    val failedOwner = failedJob.gpuRenderer!!
+    failedJob.doFrame(3L)
+    check(!failedJob.running && failedJob.presentationError?.contains("watchdog") == true &&
+        failedJob.stalledRenderer === failedOwner && !failedOwner.retiring)
+    failedOwner.unstall(ok = false)
+    failedJob.drainPosts()
+    check(failedDone[0] == 0 && failedOwner.retiring && failedJob.redrawCompletions.hasPending())
+    failedOwner.retired = true // The worker released EGL; its retirement resumes on a fresh presenter.
+    failedJob.rendererRetired(failedOwner)
+    check(failedJob.running && failedJob.presentationError == null && failedJob.gpuRenderer == null &&
+        failedJob.stalledRenderer == null && failedJob.redrawCompletions.hasPending())
+    // A job that ended before the tick without a swap is idle without progress: still retired.
+    val (idleJob, idleDone) = expiringSwap()
+    val idleOwner = idleJob.gpuRenderer!!
+    idleOwner.busy = false
+    idleJob.doFrame(3L)
+    check(idleDone[0] == 0 && !idleJob.running && idleJob.presentationError?.contains("watchdog") == true &&
+        idleOwner.retiring && idleJob.stalledRenderer == null && idleJob.redrawCompletions.hasPending())
 
     // Finding 4c: Repeated fence admission (READY + retry) never progresses and expires without stealing
     // EGL ownership. An idle presenter that never progresses is a lasting outage: its retirement
