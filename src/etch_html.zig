@@ -24,6 +24,7 @@ const Viewer = struct {
     document: u64 = 0,
     edits: u64 = 0,
     slide: ?u32 = null,
+    highlight: u32 = 0,
 };
 
 pub const Session = struct {
@@ -40,6 +41,9 @@ pub const Session = struct {
     path: Text = "",
     history: std.ArrayList(Text) = .empty,
     fields: std.ArrayList(Field) = .empty,
+    // The shared logical highlight. Each browser keeps its own caret.
+    focus_control: u32 = 0,
+    focus_owner: u32 = 0,
     revision: u64 = 0,
     edits: u64 = 0,
     slide: u32 = 0,
@@ -62,6 +66,8 @@ pub const Session = struct {
         // Fresh fixed storage, an empty hub and one producer need no
         // allocations. Never expose old client IDs during initialization.
         self.viewers = @splat(.{});
+        self.focus_control = 0;
+        self.focus_owner = 0;
         self.producer = 0;
         self.compositor.initInPlace(32768, 8192);
         self.hub = transport.EtchHub.init(&self.compositor);
@@ -115,6 +121,8 @@ pub const Session = struct {
         }
         self.fields.clearRetainingCapacity();
         self.edits = 0;
+        self.focus_control = 0;
+        self.focus_owner = 0;
     }
     pub fn deinit(self: *Session) void {
         self.clearEdits();
@@ -208,6 +216,21 @@ pub const Session = struct {
         self.edits = version;
     }
 
+    /// Project a logical highlight, versioned with the edits. Blurs from a
+    /// former owner or control arrive late and never clear a newer one.
+    pub fn focus(self: *Session, id: u32, revision: u64, control: u32, active: bool) !void {
+        try self.checkInput(id, revision);
+        if (control == 0) return error.StaleInput;
+        const same = self.focus_owner == id and self.focus_control == control;
+        if (same == active) return;
+        const version = try std.math.add(u64, self.edits, 1);
+        _ = try self.channel.readPeers(self.producer);
+        try self.announce(self.revision, version, self.slide);
+        self.focus_control = if (active) control else 0;
+        self.focus_owner = if (active) id else 0;
+        self.edits = version;
+    }
+
     fn deadline(now: f64, interval: f64) !f64 {
         if (!std.math.isFinite(now)) return error.InvalidTime;
         const due = now + interval;
@@ -254,6 +277,8 @@ pub const Session = struct {
 
     /// Each subscriber has its own delivery cursor. Reconnecting clients get
     /// the full state. Ordinary events emit only the changed properties.
+    /// A mount clears the ring; an optional `pub fn highlight(id, control)`
+    /// receives the current one, zero for none. It must be public to be seen.
     pub fn flush(self: *Session, sink: anytype) !void {
         return self.deliver(sink, null);
     }
@@ -266,6 +291,10 @@ pub const Session = struct {
         const rev = self.revision;
         const edits = self.edits;
         const slide = self.slide;
+        const Sink = if (@TypeOf(sink) == type) sink else switch (@typeInfo(@TypeOf(sink))) {
+            .pointer => |p| p.child,
+            else => @TypeOf(sink),
+        };
         for (&self.viewers, 1..) |*v, i| {
             if (v.client == 0 or (only != null and only.? != i)) continue;
             const snapshot = try self.channel.readPeers(v.client);
@@ -284,10 +313,15 @@ pub const Session = struct {
                 v.document = rev;
                 v.edits = 0;
                 v.slide = null;
+                v.highlight = 0;
             }
             if (v.edits != edits) {
                 for (self.fields.items) |field| if (field.version > v.edits) sink.field(id, field);
                 v.edits = edits;
+            }
+            if (@hasDecl(Sink, "highlight") and v.highlight != self.focus_control) {
+                sink.highlight(id, self.focus_control);
+                v.highlight = self.focus_control;
             }
             if (self.count > 0 and (v.slide == null or v.slide.? != slide)) {
                 sink.present(id, slide);
@@ -577,4 +611,134 @@ test "retained HTML: bounded history, field storage and version counters" {
     try t.expectError(error.Overflow, app.commit(path, "other", 0, 0, 0, 0));
     try t.expectEqual(64, app.history.items.len);
     try t.expectEqualStrings("/66", app.path);
+}
+
+test "retained HTML: logical highlight follows its owner without moving edits or selection" {
+    const t = std.testing;
+    const Trace = struct {
+        rings: [8]u32 = @splat(0),
+        calls: [8]u32 = @splat(0),
+        writes: [8]u32 = @splat(0),
+        slides: [8]u32 = @splat(0),
+        // Mounting replaces the document, and with it any ring.
+        fn mount(self: *@This(), id: u32, _: u64, _: Text) void {
+            self.rings[id - 1] = 0;
+        }
+        fn field(self: *@This(), id: u32, _: Field) void {
+            self.writes[id - 1] += 1;
+        }
+        fn present(self: *@This(), id: u32, index: u32) void {
+            self.slides[id - 1] = index;
+        }
+        pub fn highlight(self: *@This(), id: u32, control: u32) void {
+            self.rings[id - 1] = control;
+            self.calls[id - 1] += 1;
+        }
+    };
+    const Old = struct {
+        writes: u32 = 0,
+        fn mount(_: *@This(), _: u32, _: u64, _: Text) void {}
+        fn field(self: *@This(), _: u32, _: Field) void {
+            self.writes += 1;
+        }
+        fn present(_: *@This(), _: u32, _: u32) void {}
+    };
+    const app = try testSession();
+    defer t.allocator.destroy(app);
+    defer app.deinit();
+    try app.connect();
+    try app.attach(1, 0, 10, 10);
+    try app.attach(2, 10, 10, 10);
+    _ = try app.begin(.visit, "/form");
+    try app.commit("/form", "form", 3, 0, 10, 0);
+    var trace: Trace = .{};
+    var old: Old = .{};
+    try app.flush(&trace);
+    try t.expectError(error.StaleInput, app.focus(1, 1, 0, true));
+    try t.expectError(error.StaleInput, app.focus(1, 2, 5, true));
+    try t.expectError(error.StaleInput, app.focus(3, 1, 5, true));
+    try t.expectError(error.StaleInput, app.focus(0, 1, 5, true));
+    try t.expectEqual(0, app.edits);
+    try app.edit(1, 1, "k", "v", false);
+    try app.select(2, 1, 2, 0);
+    var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    app.allocator = fail.allocator();
+    try app.focus(1, 1, 5, true);
+    try app.focus(1, 1, 5, true);
+    try t.expectEqual(2, app.edits);
+    try t.expectEqual(2, app.slide);
+    // Sinks without a highlight still receive every edit.
+    try app.deliver(&old, 1);
+    try app.deliver(TestSink, 1);
+    try t.expectEqual(1, old.writes);
+    try app.flush(&trace);
+    app.allocator = t.allocator;
+    try t.expect(!fail.has_induced_failure);
+    try t.expectEqualSlices(u32, &.{ 5, 5 }, trace.rings[0..2]);
+    try t.expectEqualSlices(u32, &.{ 0, 1 }, trace.writes[0..2]);
+    // A late subscriber gets the field, selection and ring once.
+    try app.attach(3, 20, 10, 10);
+    try app.flush(&trace);
+    try t.expectEqualSlices(u32, &.{ 5, 5, 5 }, trace.rings[0..3]);
+    try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, trace.calls[0..3]);
+    try t.expectEqualSlices(u32, &.{ 0, 1, 1 }, trace.writes[0..3]);
+    try t.expectEqualSlices(u32, &.{ 2, 2 }, trace.slides[1..3]);
+    try t.expectEqual(2, app.viewers[0].slide.?);
+    // Owner switch. Late blurs from the old owner or old control are no-ops.
+    try app.focus(3, 1, 7, true);
+    const edits = app.edits;
+    try app.focus(1, 1, 5, false);
+    try app.focus(1, 1, 7, false);
+    try app.focus(3, 1, 5, false);
+    try t.expectEqual(edits, app.edits);
+    // Lagging viewers coalesce to the latest ring.
+    try app.focus(3, 1, 8, true);
+    try app.focus(3, 1, 9, true);
+    try app.flush(&trace);
+    try t.expectEqualSlices(u32, &.{ 9, 9, 9 }, trace.rings[0..3]);
+    try t.expectEqualSlices(u32, &.{ 2, 2, 2 }, trace.calls[0..3]);
+    try app.focus(1, 1, 9, true);
+    try app.flush(&trace);
+    try t.expectEqualSlices(u32, &.{ 2, 2, 2 }, trace.calls[0..3]);
+    try app.focus(3, 1, 9, false);
+    try app.focus(1, 1, 9, false);
+    try app.flush(&trace);
+    try t.expectEqualSlices(u32, &.{ 0, 0, 0 }, trace.rings[0..3]);
+    try t.expectEqualSlices(u32, &.{ 0, 1, 1 }, trace.writes[0..3]);
+    // Rejected publications leave the highlight and counters untouched.
+    try app.focus(2, 1, 4, true);
+    try app.flush(&trace);
+    const before = app.edits;
+    app.edits = std.math.maxInt(u64);
+    try t.expectError(error.Overflow, app.focus(1, 1, 6, true));
+    try t.expectError(error.Overflow, app.focus(2, 1, 4, false));
+    app.edits = before;
+    app.channel.unsubscribe(app.producer);
+    try t.expectError(error.NotSubscribed, app.focus(1, 1, 6, true));
+    try t.expectError(error.NotSubscribed, app.focus(2, 1, 4, false));
+    try t.expectEqual(before, app.edits);
+    try t.expectEqual(4, app.focus_control);
+    try t.expectEqual(2, app.focus_owner);
+    // Retired viewers take the ring with them; edits are retained.
+    try app.connect();
+    try t.expectEqual(0, app.focus_control);
+    try t.expectEqual(0, app.focus_owner);
+    try t.expectEqual(1, app.fields.items.len);
+    try app.attach(1, 0, 10, 10);
+    try app.flush(&trace);
+    try t.expectEqual(0, trace.rings[0]);
+    try t.expectEqual(4, trace.calls[0]);
+    try t.expectEqual(1, trace.writes[0]);
+    try t.expectError(error.StaleInput, app.focus(2, 1, 4, false));
+    // A new document starts without a ring.
+    try app.focus(1, 1, 6, true);
+    try app.flush(&trace);
+    try t.expectEqual(6, trace.rings[0]);
+    _ = try app.begin(.visit, "/next");
+    try app.commit("/next", "next", 0, 0, 0, 0);
+    try t.expectEqual(0, app.focus_control);
+    try app.flush(&trace);
+    try t.expectEqual(0, trace.rings[0]);
+    try t.expectEqual(5, trace.calls[0]);
+    try t.expectError(error.StaleInput, app.focus(1, 1, 6, false));
 }
