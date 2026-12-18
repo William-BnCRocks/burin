@@ -17,7 +17,8 @@ typedef struct BurinElement {
 // Containers (APP, NAV, PAGE, PANEL, COLUMN, ROW, CARD, FORM) terminated by END.
 // APP text=name, value is empty. Colors are resolved by Zig. PAGE text=title value=path. LINK text=label value=path.
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
-// A command palette button is a SUBMIT with an empty value; activate it normally.
+// Activate every SUBMIT normally, including palette buttons. Only the activation
+// result distinguishes palette buttons from submits that also have empty values.
 // Count includes all END records. NULL indicates invalid or oversized tree.
 // Before mounting or resizing, pass the usable width in logical units.
 // Nonzero means the visible tree changed and needs a fresh projection.
@@ -71,7 +72,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
 // 12 last announcement urgent, 13 command count, 14 activation ID[index],
 // 15 stable command ID for visible result[index] (zero when absent).
 uint32_t burin_ui_command_get(uint32_t kind, uint32_t index);
-// Borrow until next text call. 0 launcher, 1 heading, 2 row, 3 binding,
+// Borrow until next text call. 0 palette label, 1 heading, 2 row, 3 binding,
 // 4 visible notice, 5 popover body, 6 current query, 7 last announcement.
 // Announce 7 only when get(11, 0) changes to a nonzero ID.
 const char *burin_ui_command_text(uint32_t kind, uint32_t index);

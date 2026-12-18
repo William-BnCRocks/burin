@@ -37,7 +37,7 @@ pub const app: ui.App = .{
     .pages = &.{.{
         .path = "/",
         .title = "Workspace",
-        .children = &.{workspace},
+        .children = &.{ .{ .palette_button = .{ .id = 6, .label = "Commands" } }, workspace },
     }},
     .commands = &.{
         .{

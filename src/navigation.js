@@ -185,8 +185,8 @@
 
         function position() {
             if (mode !== 2) return;
-            const target = control(get(7, 0)) || control(get(9, 0));
-            const anchor = (reachable(target) ? target : main).getBoundingClientRect();
+            const target = [control(get(7, 0)), control(get(9, 0))].find(reachable);
+            const anchor = (target || main).getBoundingClientRect();
             const { width, height } = dialog.getBoundingClientRect();
             const below = anchor.bottom + 8;
             const top = below + height <= innerHeight - 8 ? below : anchor.top - height - 8;
@@ -387,8 +387,9 @@
             bytes(ptr, path.length).set(path);
             page(ptr, path.length);
             app.burin_ui_command_width?.(innerWidth);
-            launchers = scope.querySelectorAll('button[data-burin-commands="launcher"][data-burin-id]');
+            launchers = scope.querySelectorAll('button[data-burin-palette][data-burin-id]');
             for (const button of launchers) {
+                button.dataset.burinCommands = "launcher";
                 button.hidden = false;
                 button.onclick = () => {
                     if (scope.contains(button) && reachable(button)) dispatch(1, Number(button.dataset.burinId));

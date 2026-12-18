@@ -21,8 +21,6 @@ body:has(> .burin) { margin: 0; display: grid; min-height: 100vh; grid-template-
   align-items: center;
   text-underline-offset: .3em;
 }
-.burin nav a { text-decoration: none; margin-inline: .4rem }
-.burin nav a:is(:hover, :focus-visible) { text-decoration: underline }
 
 .burin .workspace {
   display: grid;
@@ -70,7 +68,7 @@ button[data-burin-commands]:not([data-burin-commands="launcher"]) {
   padding: .35em .75em;
 }
 /* Authored launchers stay inert until navigation can open the command UI. */
-.burin [data-burin-commands="launcher"][hidden] { display: none !important }
+.burin [data-burin-palette][hidden] { display: none !important }
 dialog[data-burin-commands], [data-burin-commands="toast"] {
   color: CanvasText;
   background: Canvas;

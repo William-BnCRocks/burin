@@ -185,7 +185,7 @@ fn nodes(out: *Writer, children: []const ui.Node, state: ?*const ui.State, curso
             },
             // Navigation reveals it once the command UI can open.
             .palette_button => |button| {
-                try out.writeAll("<button type=\"button\" data-burin-commands=\"launcher\"");
+                try out.writeAll("<button type=\"button\" data-burin-palette");
                 try item.attributeStyle(out);
                 try identity(out, button.id);
                 try out.writeAll(" aria-haspopup=\"dialog\" hidden>");
@@ -1544,8 +1544,8 @@ test "commands add no shell controls and an authored launcher is an ordinary nod
     out = Writer.fixed(&buf);
     try document(app, &.{}, &out);
     for ([_]Text{
-        "<div class=\"row\"><p>Lead</p><button type=\"button\" data-burin-commands=\"launcher\" data-burin-style=\"0-1\" data-burin-id=\"4\" aria-haspopup=\"dialog\" hidden>&lt;Run &amp; &quot;go&quot;&gt;</button></div>",
-        "data-burin-form=\"0-1\"><button type=\"button\" data-burin-commands=\"launcher\" data-burin-id=\"5\" aria-haspopup=\"dialog\" hidden>Commands</button></form>",
+        "<div class=\"row\"><p>Lead</p><button type=\"button\" data-burin-palette data-burin-style=\"0-1\" data-burin-id=\"4\" aria-haspopup=\"dialog\" hidden>&lt;Run &amp; &quot;go&quot;&gt;</button></div>",
+        "data-burin-form=\"0-1\"><button type=\"button\" data-burin-palette data-burin-id=\"5\" aria-haspopup=\"dialog\" hidden>Commands</button></form>",
     }) |part| try t.expect(std.mem.find(u8, out.buffered(), part) != null);
     out = Writer.fixed(&buf);
     try stylesheet(app, &out);

@@ -133,17 +133,13 @@ static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
         return;
     guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "burin-id"));
     int action = burin_ui_activate(id);
-    if (action == 4) {
-        // Zig already opened the palette for this control.
-        refresh_commands(view);
-        return;
-    }
     burin_gtk_message(view, NULL);
     if (action == 1) burin_gtk_update(view, view->width, TRUE);
     refresh_commands(view);
     switch (action) {
     case 0:
     case 1:
+    case 4: // Zig already opened the palette for this control.
         break;
     case 2:
     case 3:
