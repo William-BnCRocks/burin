@@ -129,10 +129,18 @@ static void burin_gtk_password_changed(GtkEntry *entry, GtkWidget *root) {
 
 static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
-    if (view->projecting || view->rejected || !gtk_widget_is_ancestor(GTK_WIDGET(button), root))
+    if (view->projecting || !gtk_widget_is_ancestor(GTK_WIDGET(button), root))
         return;
     guint id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "burin-id"));
+    // A refused draft blocks every activation except opening the palette,
+    // which never submits or navigates. Only Zig knows which IDs those are.
+    if (view->rejected && !burin_ui_is_palette_button(id)) return;
     int action = burin_ui_activate(id);
+    if (view->rejected) {
+        // The draft and its error outlive the palette. Never apply another result.
+        if (action == 4) refresh_commands(view);
+        return;
+    }
     burin_gtk_message(view, NULL);
     if (action == 1) burin_gtk_update(view, view->width, TRUE);
     refresh_commands(view);

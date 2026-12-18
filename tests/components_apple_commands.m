@@ -28,6 +28,9 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSAccessibilityNoti
 }
 
 NSView *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
+@protocol Activation
+- (void)activateControl:(uint32_t)identity;
+@end
 
 static NSButton *Button(NSView *view, NSString *title) {
     if ([view isKindOfClass:NSButton.class] && [((NSButton *)view).title hasPrefix:title])
@@ -292,6 +295,41 @@ int main(void) {
             noticeAnnouncements != 5) return 56;
         [NSApp sendAction:replacement.action to:replacement.target from:replacement];
         if (burin_ui_command_get(1, 0) || !burin_ui_command_get(5, 0) || noticeAnnouncements != 6) return 57;
+
+        // A refused draft blocks navigation, links and command targets, but
+        // the app-placed palette button still opens and returns focus.
+        NSTextView *draft = (NSTextView *)Control(host, 3);
+        NSString *overlong = [@"" stringByPaddingToLength:4097 withString:@"x" startingAtIndex:0];
+        if (![draft isKindOfClass:NSTextView.class] || ![window makeFirstResponder:draft]) return 90;
+        [draft insertText:overlong replacementRange:NSMakeRange(0, draft.string.length)];
+        draft.selectedRange = NSMakeRange(5, 7);
+        if (!HasText(host, @"Could not save this edit.")) return 91;
+        [Button(host, @"Archive") performClick:nil];
+        if (Archive() || ![draft.string isEqual:overlong] || !HasText(host, @"Could not save this edit.")) return 92;
+        [Launcher(host, 4) performClick:nil];
+        if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(9, 0) != 4 || Control(host, 3) != draft ||
+            ![draft.string isEqual:overlong] || !NSEqualRanges(draft.selectedRange, NSMakeRange(5, 7)) ||
+            !HasText(host, @"Could not save this edit.")) return 93;
+        [Button(surface, @"Open archive") performClick:nil];
+        if (Archive() || Control(host, 3) != draft || ![draft.string isEqual:overlong] ||
+            !HasText(host, @"Could not save this edit.")) return 94;
+        [Launcher(host, 4) performClick:nil];
+        [window sendEvent:escape];
+        if (burin_ui_command_get(1, 0) || window.firstResponder != Launcher(host, 4) ||
+            ![draft.string isEqual:overlong]) return 95;
+        // Live composition belongs to the editor, so even the palette waits.
+        if (![window makeFirstResponder:draft]) return 96;
+        [draft setMarkedText:@"k" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+        if (!draft.hasMarkedText) return 100;
+        [Launcher(host, 4) performClick:nil];
+        if (burin_ui_command_get(1, 0) || !HasText(host, @"Finish composing text first.")) return 97;
+        [draft unmarkText];
+        [draft insertText:@"ok" replacementRange:NSMakeRange(0, draft.string.length)];
+        [Button(host, @"Archive") performClick:nil];
+        if (!Archive()) return 98;
+        // The previous page's palette ID is stale here and opens nothing.
+        [(id<Activation>)host activateControl:4];
+        if (burin_ui_command_get(1, 0) || Control(host, 4) || !HasText(host, @"Invalid action.")) return 99;
         return 0;
     }
 }

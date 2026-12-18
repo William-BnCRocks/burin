@@ -55,7 +55,7 @@ const BurinLayout *burin_ui_layouts(void) { return layouts; }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_password(uint32_t id) { return id != 1; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
-    return id == 1 && strlen(text) == length;
+    return id == 1 && strlen(text) == length && length <= 4096;
 }
 const char *burin_ui_path(void) { return NULL; }
 const char *burin_ui_body(void) { return NULL; }
@@ -141,6 +141,7 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t i) {
     case 10: return 2;
     case 11: return pushed;
     case 12: return 1;
+    case 16: return enabled && i == 3; // The app-placed palette button.
     default: g_assert_not_reached();
     }
 }
@@ -292,6 +293,43 @@ static void test_commands(void) {
     g_assert_cmpuint(opener, ==, 1);
     press(window, GDK_KEY_Escape, 0);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
+    // A refused draft stays put. The palette button still opens, while the
+    // link and the command that targets it remain blocked until corrected.
+    GtkTextBuffer *draft = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    char *overlong = g_strnfill(4097, 'x');
+    gtk_text_buffer_set_text(draft, overlong, -1);
+    GtkWidget *message = child(root, 0);
+    g_assert_true(gtk_widget_get_visible(message));
+    GtkWidget *link = child(content(child(row, 0)), 0);
+    prior = activations;
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(activations, ==, prior);
+    gtk_button_clicked(GTK_BUTTON(palette));
+    g_assert_cmpuint(mode, ==, 1);
+    g_assert_cmpuint(opener, ==, 3);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
+    g_assert_true(gtk_widget_get_visible(message));
+    press(window, GDK_KEY_Down, 0);
+    press(window, GDK_KEY_Return, 0);
+    g_assert_cmpuint(activations, ==, prior);
+    g_assert_cmpuint(mode, ==, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    gtk_button_clicked(GTK_BUTTON(palette));
+    press(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    resize(window, 700);
+    g_assert_true(gtk_bin_get_child(GTK_BIN(child(child(left, 0), 1))) == editor);
+    g_assert_true(gtk_widget_get_visible(message));
+    GtkTextIter from, to;
+    gtk_text_buffer_get_bounds(draft, &from, &to);
+    char *kept = gtk_text_buffer_get_text(draft, &from, &to, TRUE);
+    g_assert_cmpstr(kept, ==, overlong);
+    g_free(kept);
+    g_free(overlong);
+    gtk_text_buffer_set_text(draft, "draft", -1);
+    g_assert_false(gtk_widget_get_visible(message));
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(activations, ==, prior + 1);
     gtk_widget_destroy(window);
     g_free(query);
 }

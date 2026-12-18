@@ -338,8 +338,65 @@ public final class AndroidCommandsSmoke extends Activity {
             if (panel("popup") != null || root.findFocus() != null || !outside.hasFocus())
                 throw new AssertionError("touch close focused a hidden opener or descendant");
             touched.setVisibility(View.VISIBLE);
-            android.util.Log.i("BurinSmoke", "Android commands passed");
-            finish();
+            rejectedDraft();
         });
+    }
+
+    // An overlong draft stays visible, refused and outside the model. The
+    // app's palette button still opens the palette by touch and keyboard,
+    // while links and chosen commands stay blocked until the draft fits.
+    private void rejectedDraft() {
+        EditText note = (EditText)find(root, null);
+        String draft = new String(new char[4097]).replace('\0', 'x');
+        note.requestFocus();
+        note.setText(draft);
+        note.setSelection(2, 5);
+        android.view.inputmethod.BaseInputConnection.setComposingSpans(note.getText());
+        refused(note, draft);
+        opener(4).performClick();
+        if (panel("popup") == null || modelGet(9) != 4)
+            throw new AssertionError("touch palette button with a refused draft");
+        if (android.view.inputmethod.BaseInputConnection.getComposingSpanStart(note.getText()) != 0)
+            throw new AssertionError("palette button finished the composition");
+        refused(note, draft);
+        panel("popup").post(() -> {
+            escapeAttachedPalette();
+            if (panel("popup") != null || !note.hasFocus()
+                    || note.getSelectionStart() != 2 || note.getSelectionEnd() != 5)
+                throw new AssertionError("refused editor restoration");
+            refused(note, draft);
+            TextView launcher = opener(4);
+            launcher.setFocusableInTouchMode(true);
+            if (!launcher.requestFocus()) throw new AssertionError("launcher focus");
+            root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+            root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+            if (panel("popup") == null || modelGet(9) != 4)
+                throw new AssertionError("keyboard palette button with a refused draft");
+            refused(note, draft);
+            panel("popup").post(() -> {
+                find(panel("popup"), "Open archive").performClick();
+                if (panel("popup") != null || !"/".equals(field(root, "pagePath")))
+                    throw new AssertionError("refused draft allowed a chosen command");
+                refused(note, draft);
+                find(root, "Archive").performClick();
+                if (!"/".equals(field(root, "pagePath")) || !note.hasFocus())
+                    throw new AssertionError("refused draft allowed a link");
+                refused(note, draft);
+                note.setText("my draft");
+                if (note.getError() != null || ((java.util.Set<?>)field(root, "rejected")).contains(note))
+                    throw new AssertionError("corrected draft stayed refused");
+                find(root, "Archive").performClick();
+                if (!"/archive.html".equals(field(root, "pagePath")))
+                    throw new AssertionError("corrected draft still blocked a link");
+                android.util.Log.i("BurinSmoke", "Android commands passed");
+                finish();
+            });
+        });
+    }
+
+    private void refused(EditText note, String draft) {
+        if (!draft.contentEquals(note.getText()) || note.getError() == null
+                || !((java.util.Set<?>)field(root, "rejected")).contains(note) || find(root, null) != note)
+            throw new AssertionError("refused draft changed");
     }
 }

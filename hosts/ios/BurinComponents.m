@@ -278,6 +278,21 @@ static UILabel *Label(const BurinElement *element) {
 }
 
 - (void)activateControl:(uint32_t)identity {
+    // Opening the palette submits nothing, so like the palette key it leaves
+    // refused drafts and their error in place. Composition still blocks it.
+    if (_commands && burin_ui_is_palette_button(identity)) {
+        for (UITextView *field in _fields) {
+            if (field.markedTextRange) {
+                [self feedback:@"Finish composing text first."];
+                return;
+            }
+        }
+        if (!_showingEditError) [self feedback:nil];
+        int result = burin_ui_activate(identity);
+        if (result == 4) [_commands openedFrom:identity];
+        else if (result < 0) [self feedback:@"Invalid action."];
+        return;
+    }
     for (UITextView *field in _fields) {
         if (![self save:field]) {
             if (field.markedTextRange) [self feedback:@"Finish composing text first."];

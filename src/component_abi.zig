@@ -936,3 +936,55 @@ test "palette buttons project as submits and open commands without submitting" {
     try t.expectEqual(0, c.get(example, 1, 0));
     try t.expectError(error.UnknownControl, activate(example, 5));
 }
+
+test "palette query names projected palette buttons by ID without side effects" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const example: ui.App = .{ .name = "Q", .navigation = &.{.{ .id = 1, .label = "Save", .path = "/" }}, .commands = &.{.{ .id = 20, .title = "Save", .action = .{ .activate = 3 } }}, .pages = &.{
+        .{ .path = "/", .title = "One", .children = &.{.{ .form = .{ .action = "/save", .children = &.{
+            .{ .input = .{ .id = 2, .name = "note", .label = "Note" } },
+            ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .palette_button = .{ .id = 4, .label = "Save" } }} }),
+            .{ .disclosure = .{ .summary = "More", .children = &.{.{ .palette_button = .{ .id = 8, .label = "Save" } }} } },
+            .{ .submit = .{ .id = 3, .label = "Save", .name = "do", .value = "" } },
+        } } }} },
+        .{ .path = "/two.html", .title = "Two", .children = &.{.{ .palette_button = .{ .id = 7, .label = "Save" } }} },
+    } };
+    const q = command_host.query;
+    _ = setViewportWidth(example, 700);
+    try build(example);
+    try state.edit(example, 2, "draft");
+    state.focus = 2;
+    try t.expectEqual(1, command_host.current.event(example, &state, 1, 2, ""));
+    const before = state.focus;
+    // Same label and empty value: only the ID distinguishes the submit.
+    for ([_]u32{ 4, 8 }) |id| try t.expectEqual(1, q(example, 16, id));
+    for ([_]u32{ 0, 1, 2, 3, 5, 7, 20, 0x7fffffff, 0x80000000, 0xffffffff }) |id| try t.expectEqual(0, q(example, 16, id));
+    try t.expectEqual(before, state.focus);
+    try t.expectEqualStrings("", std.mem.span(burin_ui_path()));
+    try t.expectEqualStrings("", std.mem.span(burin_ui_body()));
+    try t.expectEqual(1, q(example, 1, 0));
+    try t.expectEqual(2, q(example, 9, 0));
+    try t.expectEqualStrings("draft", state.currentValue(example, 2));
+    // At 599 the track disappears. The native disclosure stays expanded.
+    try t.expectEqual(1, setViewportWidth(example, 599));
+    try t.expectEqual(0, q(example, 16, 4));
+    try t.expectEqual(1, q(example, 16, 8));
+    try t.expectEqual(1, setViewportWidth(example, 600));
+    try t.expectEqual(1, q(example, 16, 4));
+    // The ordinary submit keeps its behavior and fields.
+    try t.expectEqual(1, command_host.current.event(example, &state, 4, 0, ""));
+    try t.expectEqual(3, try activate(example, 3));
+    try t.expectEqualStrings("note=draft&do=", std.mem.span(burin_ui_body()));
+    // A stale ID from the previous page and a foreign-page ID swap answers.
+    state.page = 1;
+    command_host.reset();
+    for ([_]u32{ 4, 8, 3 }) |id| try t.expectEqual(0, q(example, 16, id));
+    try t.expectEqual(1, q(example, 16, 7));
+    try t.expectEqual(4, try activate(example, 7));
+    try t.expectEqual(7, command_host.current.get(example, 9, 0));
+    // Other kinds are unchanged.
+    try t.expectEqual(1, q(example, 0, 0));
+    try t.expectEqual(1, q(example, 13, 0));
+    try t.expectEqual(0, q(example, 17, 4));
+}

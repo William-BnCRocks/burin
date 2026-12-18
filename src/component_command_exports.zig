@@ -18,8 +18,15 @@ pub fn ProjectedHost(comptime state: *ui.State, comptime native: bool) type {
             if (len > 256 or (len > 0 and data == null)) return 0;
             return @intCast(current.event(app, state, kind, arg, if (data) |p| p[0..len] else ""));
         }
+        /// Kind 16 is a pure query on the full control ID: nonzero only for a
+        /// palette button in the current page, panel and viewport projection.
+        /// Other kinds keep their command meaning.
+        pub fn query(application: ui.App, kind: u32, index: u32) u32 {
+            if (kind == 16) return @intFromBool(state.isPaletteButton(application, index));
+            return current.get(application, kind, index);
+        }
         fn get(kind: u32, index: u32) callconv(.c) u32 {
-            return current.get(app, kind, index);
+            return query(app, kind, index);
         }
         fn text(kind: u32, index: u32) callconv(.c) [*:0]const u8 {
             const s = current.text(app, kind, index);

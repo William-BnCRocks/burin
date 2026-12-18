@@ -186,6 +186,67 @@ int main(int argc, char **argv) {
     g_assert_null(find(root, GTK_TYPE_LABEL, "This action is unavailable."));
     key(window, GDK_KEY_Escape, 0);
     g_assert_true(gtk_window_get_focus(window) == launcher);
+    // Zig refuses an overlong draft. Keep it and its error, let only the
+    // app's palette button open, and block links, submits and commands.
+    g_assert_cmpuint(burin_ui_command_get(16, 4), ==, 1);
+    g_assert_cmpuint(burin_ui_command_get(16, 5), ==, 0); // Archive page only.
+    g_assert_cmpuint(burin_ui_command_get(16, 3), ==, 0);
+    g_assert_cmpuint(burin_ui_command_get(16, 1), ==, 0);
+    g_assert_cmpuint(burin_ui_command_get(16, 0), ==, 0);
+    GtkTextBuffer *draft = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text_editor));
+    char *overlong = g_strnfill(4097, 'x');
+    gtk_text_buffer_set_text(draft, overlong, -1);
+    GtkWidget *refusal = find(root, GTK_TYPE_LABEL, "Could not save the edit. Shorten the text and try again.");
+    g_assert_nonnull(refusal);
+    g_assert_true(gtk_widget_get_visible(refusal));
+    gtk_button_clicked(GTK_BUTTON(inbox));
+    gtk_widget_grab_focus(inbox);
+    key(window, GDK_KEY_j, GDK_CONTROL_MASK);
+    g_assert_true(find(root, GTK_TYPE_TEXT_VIEW, NULL) == text_editor);
+    // Identity comes from the ID Zig projects, never from the label.
+    g_object_set_data(G_OBJECT(launcher), "burin-id", GUINT_TO_POINTER(5));
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 0);
+    g_object_set_data(G_OBJECT(launcher), "burin-id", GUINT_TO_POINTER(4));
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 1);
+    g_assert_cmpuint(burin_ui_command_get(9, 0), ==, 4);
+    g_assert_true(gtk_popover_get_relative_to(GTK_POPOVER(popup)) == launcher);
+    g_assert_true(gtk_window_get_focus(window) == entry);
+    g_assert_true(gtk_widget_get_visible(refusal));
+    // A chosen command reaches Zig but its activation stays blocked.
+    gtk_entry_set_text(GTK_ENTRY(entry), "archive");
+    key(window, GDK_KEY_Return, 0);
+    settle();
+    g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 0);
+    g_assert_true(find(root, GTK_TYPE_TEXT_VIEW, NULL) == text_editor);
+    g_assert_true(gtk_window_get_focus(window) == launcher);
+    gtk_button_clicked(GTK_BUTTON(launcher));
+    key(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(window) == launcher);
+    gtk_widget_grab_focus(inbox);
+    key(window, GDK_KEY_k, GDK_CONTROL_MASK);
+    g_assert_true(gtk_window_get_focus(window) == entry);
+    key(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(window) == inbox);
+    gtk_widget_grab_focus(text_editor);
+    gtk_window_resize(window, 420, 480);
+    settle();
+    g_assert_true(find(root, GTK_TYPE_TEXT_VIEW, NULL) == text_editor);
+    g_assert_true(gtk_widget_get_visible(refusal));
+    g_assert_true(gtk_window_get_focus(window) == text_editor);
+    GtkTextIter from, to;
+    gtk_text_buffer_get_bounds(draft, &from, &to);
+    char *kept = gtk_text_buffer_get_text(draft, &from, &to, TRUE);
+    g_assert_cmpstr(kept, ==, overlong);
+    g_free(kept);
+    g_free(overlong);
+    gtk_button_clicked(GTK_BUTTON(inbox));
+    g_assert_true(find(root, GTK_TYPE_TEXT_VIEW, NULL) == text_editor);
+    gtk_text_buffer_set_text(draft, "", -1);
+    g_assert_false(gtk_widget_get_visible(refusal));
+    gtk_window_resize(window, 640, 480);
+    settle();
     gtk_widget_hide(launcher);
     gtk_widget_grab_focus(inbox);
     key(window, GDK_KEY_k, GDK_CONTROL_MASK);

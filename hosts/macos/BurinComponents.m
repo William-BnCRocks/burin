@@ -327,6 +327,19 @@ static NSTextField *Label(const BurinElement *element) {
 }
 
 - (void)activateControl:(uint32_t)identity {
+    // Opening the palette submits nothing, so like the palette key it leaves
+    // refused drafts and their error in place. Composition still blocks it.
+    if (_commands && burin_ui_is_palette_button(identity)) {
+        if ([self composing]) {
+            [self feedback:@"Finish composing text first."];
+            return;
+        }
+        if (!_showingEditError) [self feedback:nil];
+        int result = burin_ui_activate(identity);
+        if (result == 4) [_commands openedFrom:identity];
+        else if (result < 0) [self feedback:@"Invalid action."];
+        return;
+    }
     for (NSSecureTextField *field in _secureFields) {
         if (![self saveSecure:field]) {
             [self feedback:@"Finish editing the secure field before continuing."];

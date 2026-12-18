@@ -779,14 +779,18 @@ static BOOL update_view(View *v, BOOL force) {
     return ok;
 }
 
+// A projected palette trigger only opens commands, like the palette key, so a
+// rejected draft stays dirty in its editor without blocking it. Every other
+// action, including a command's target, still requires every draft to save.
 static void activate(View *v, uint32_t id) {
+    BOOL palette = burin_ui_is_palette_button(id);
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
         if (it->composing) {
             SetFocus(it->control);
             return;
         }
-        if (!save_edit(it)) {
+        if (!palette && !save_edit(it)) {
             SetFocus(it->control);
             error(v, L"Could not save the field. Check the text and its length.");
             return;

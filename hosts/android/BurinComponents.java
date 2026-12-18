@@ -913,7 +913,9 @@ public final class BurinComponents extends ScrollView {
                 || !(target.getTag() instanceof Slot)) return;
         Slot slot = (Slot)target.getTag();
         if (slot.view != target || (slot.role != LINK && slot.role != SUBMIT)) return;
-        if (!rejected.isEmpty()) {
+        // A refused draft blocks every ordinary operation. The app's palette
+        // button may still open the palette, leaving the draft untouched.
+        if (!rejected.isEmpty() && commandGet(16, slot.id) == 0) {
             EditText field = rejected.iterator().next();
             field.requestFocus();
             field.setError("Could not save this edit.");

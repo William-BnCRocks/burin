@@ -17,8 +17,9 @@ typedef struct BurinElement {
 // Containers (APP, NAV, PAGE, PANEL, COLUMN, ROW, CARD, FORM) terminated by END.
 // APP text=name, value is empty. Colors are resolved by Zig. PAGE text=title value=path. LINK text=label value=path.
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
-// Activate every SUBMIT normally, including palette buttons. Only the activation
-// result distinguishes palette buttons from submits that also have empty values.
+// Palette buttons project as SUBMIT with an empty value. Identify them by ID
+// with burin_ui_is_palette_button, never by label or value. Activating one
+// still opens the palette (result 4) without submitting.
 // Count includes all END records. NULL indicates invalid or oversized tree.
 // Before mounting or resizing, pass the usable width in logical units.
 // Nonzero means the visible tree changed and needs a fresh projection.
@@ -70,8 +71,13 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
 // 4 enabled[index], 5 notice ID, 6 urgent, 7 anchor, 8 remaining ms,
 // 9 focus return ID, 10 activation target, 11 last announcement ID,
 // 12 last announcement urgent, 13 command count, 14 activation ID[index],
-// 15 stable command ID for visible result[index] (zero when absent).
+// 15 stable command ID for visible result[index] (zero when absent),
+// 16 nonzero when index is the full ID of a palette button in the current
+// projection (zero for other, hidden, stale or other-page IDs). 16 is a pure
+// query and is available in apps without commands. Older libraries return 0.
 uint32_t burin_ui_command_get(uint32_t kind, uint32_t index);
+// This query never opens, activates or edits anything.
+static inline int burin_ui_is_palette_button(uint32_t id) { return burin_ui_command_get(16, id) != 0; }
 // Borrow until next text call. 0 palette label, 1 heading, 2 row, 3 binding,
 // 4 visible notice, 5 popover body, 6 current query, 7 last announcement.
 // Announce 7 only when get(11, 0) changes to a nonzero ID.

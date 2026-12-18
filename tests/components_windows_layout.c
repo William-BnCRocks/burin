@@ -14,7 +14,10 @@ typedef void (*Effect)(void *, int, const char *, const char *);
 HWND burin_components_create(HWND, Effect, void *);
 #endif
 static int changed, horizontal, vertical, wide_row, builds;
-static unsigned commands_enabled, palettes;
+static unsigned commands_enabled, palettes, hidden_palette;
+// The field model holds at most 15 UTF-8 bytes and keeps its value on rejection.
+static char field[16];
+static unsigned rejected_edits;
 static BurinElement tree[32];
 static BurinLayout specs[32];
 static unsigned count;
@@ -75,6 +78,7 @@ const BurinElement *burin_ui_elements(uint32_t *n) {
     *add(BURIN_COLUMN, 0, "", 0) = (BurinLayout){.arranged=1, .scroll=1, .scroll_id=12,
         .tracked=1, .weight=1, .max_size=500};
     add(BURIN_TEXTAREA, 4, "Edit", 120);
+    tree[count-1].value = field;
     add(BURIN_TEXT, 0, "Tail", 600);
     add(BURIN_END, 0, "", 0);
     add(BURIN_END, 0, "", 0);
@@ -108,10 +112,27 @@ int burin_ui_distribute(const BurinLayout *t, float *s, uint32_t n, float room) 
     return 1;
 }
 int burin_ui_password(uint32_t id) { (void)id; return 0; }
-int burin_ui_edit(uint32_t id, const char *s, uint32_t n) { (void)id; (void)s; (void)n; return 1; }
+int burin_ui_edit(uint32_t id, const char *s, uint32_t n) {
+    assert(id == 4);
+    if (n >= sizeof field) {
+        rejected_edits++;
+        return 0;
+    }
+    memcpy(field, s, n);
+    field[n] = 0;
+    return 1;
+}
 int burin_ui_command_event(uint32_t, uint32_t, const char *, uint32_t);
+// Mirrors command_get(16, id): only a palette button in the current visible tree.
+static int palette_button(uint32_t id) {
+    if (!id || id == hidden_palette) return 0;
+    for (unsigned i = 0; i < count; ++i)
+        if (tree[i].role == BURIN_SUBMIT && tree[i].id == id) return id == 7 || id == 8;
+    return 0;
+}
 int burin_ui_activate(uint32_t id) {
     if (id == 7 || id == 8) {
+        assert(palette_button(id));
         // Zig opens commands itself and tells the host to refresh only.
         assert(commands_enabled && burin_ui_command_event(1, id, "", 0) == 1);
         return 4;
@@ -208,6 +229,7 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
     case 10: return action;
     case 11: return sequence;
     case 12: return 1;
+    case 16: return palette_button(index);
     default: assert(0); return 0;
     }
 }
@@ -598,6 +620,88 @@ static void test_commands(HWND parent) {
     puts("Win32 commands, search, IME, keyboard, popover, click, focus and toast passed");
 }
 
+#ifdef BURIN_TEST_OOM
+// Use the fixture's message-box recorder so that rejection stays observable
+// on unattended desktops and the test can check the real focus owner.
+static BOOL draft_is(HWND editor, LPCWSTR expected) {
+    WCHAR text[64];
+    int n = GetWindowTextW(editor, text, 64);
+    return n == (int)wcslen(expected) && !wcscmp(text, expected);
+}
+
+// An overlong draft must not block the app's own palette button, and must
+// still block every ordinary action until the person corrects it.
+static void test_rejected_draft(HWND parent) {
+    commands_enabled = 1;
+    palettes = 2;
+    wide_row = 0;
+    mode = notice = remaining = opener = action = hidden_palette = 0;
+    previous_notice = previous_ms = 0;
+    field[0] = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    HWND editor = FindWindowExW(view, NULL, L"EDIT", NULL);
+    while (editor && !shown(editor)) editor = FindWindowExW(view, editor, L"EDIT", NULL);
+    HWND launcher = FindWindowExW(view, NULL, L"BUTTON", L"Commands");
+    HWND other = FindWindowExW(view, launcher, L"BUTTON", L"Commands");
+    HWND ordinary = FindWindowExW(view, NULL, L"BUTTON", changed ? L"Updated" : L"Change");
+    HWND list = FindWindowExW(view, NULL, L"LISTBOX", NULL);
+    assert(editor && launcher && other && ordinary && list);
+    LPCWSTR overlong = L"far too long for the field";
+    SetFocus(editor);
+    SetWindowTextW(editor, overlong);
+    unsigned rejected = rejected_edits;
+    int warned = reported;
+    int built = builds, done = changed;
+    assert(rejected && !*field && draft_is(editor, overlong));
+
+    // An ordinary submit reports the draft and returns focus to it.
+    SendMessageW(ordinary, BM_CLICK, 0, 0);
+    assert(reported == warned+1 && changed == done && builds == built && !mode);
+    assert(GetFocus() == editor && draft_is(editor, overlong) && !*field);
+
+    // The app's palette button opens commands and leaves the draft as typed.
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    HWND input = GetFocus();
+    assert(mode == 1 && opener == 7 && reported == warned+1 && builds == built);
+    assert(input && input != editor && shown(list) && draft_is(editor, overlong) && !*field);
+    SendMessageW(input, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(!mode && GetFocus() == launcher && draft_is(editor, overlong));
+
+    // A command still runs its target through the ordinary rejected-edit check.
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(input, WM_KEYDOWN, VK_RETURN, 0);
+    assert(!mode && reported == warned+2 && changed == done && builds == built);
+    assert(GetFocus() == editor && draft_is(editor, overlong) && !*field);
+    notice = remaining = previous_notice = previous_ms = 0;
+    SendMessageW(view, WM_TIMER, 1, 0);
+
+    // A trigger the current tree no longer shows is not a palette button.
+    hidden_palette = 8;
+    SendMessageW(other, BM_CLICK, 0, 0);
+    assert(!mode && reported == warned+3 && GetFocus() == editor && draft_is(editor, overlong));
+    hidden_palette = 0;
+
+    // Live composition still defers every activation, palette included.
+    SendMessageW(editor, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(launcher, BM_CLICK, 0, 0);
+    assert(!mode && reported == warned+3 && GetFocus() == editor && draft_is(editor, overlong));
+    SendMessageW(editor, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(rejected_edits > rejected && !*field && draft_is(editor, overlong));
+
+    // Once corrected, the same ordinary action proceeds and keeps the text.
+    SetWindowTextW(editor, L"short");
+    assert(!strcmp(field, "short"));
+    SendMessageW(ordinary, BM_CLICK, 0, 0);
+    assert(changed == done+1 && builds == built+1 && reported == warned+3 && !mode);
+    assert(IsWindow(editor) && shown(editor) && draft_is(editor, L"short"));
+    DestroyWindow(view);
+    puts("Win32 rejected draft kept its text, opened the palette and blocked ordinary actions");
+}
+#endif
+
 int main(void) {
     HWND parent = CreateWindowW(L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         0, 0, 960, 720, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -695,6 +799,9 @@ int main(void) {
     assert(GetFocus() == first && bounds(view, first).left == 0);
     DestroyWindow(view);
     test_commands(parent);
+#ifdef BURIN_TEST_OOM
+    test_rejected_draft(parent);
+#endif
     DestroyWindow(parent);
     puts("Win32 layout, scrolling, clipping and partial projection passed");
     return 0;
