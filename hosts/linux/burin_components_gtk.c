@@ -3,7 +3,17 @@
 #include <string.h>
 #include "burin_components.h"
 
+// Mirrors the element capacity of the component ABI.
+enum { BURIN_GTK_ELEMENTS = 2048 };
+
 typedef struct {
+    const BurinElement *items, *end;
+    // Old element index to one-based new index, or zero for no stable ID.
+    guint16 positions[BURIN_GTK_ELEMENTS];
+} BurinProjection;
+
+typedef struct {
+    guint ids[BURIN_GTK_ELEMENTS], element_count;
     GtkWidget *message;
     GtkWidget *scroll;
     GtkWidget *viewport;
@@ -231,6 +241,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
 // ABI strings expire on the next projection. Own the comparison keys and
 // compare editable values against the live buffer, never the initial draft.
 typedef struct {
+    guint first, after; // Half-open subtree range in the mounted projection.
     BurinElement element;
     BurinLayout layout;
     char *font_family;
@@ -538,8 +549,72 @@ static void burin_pane_class_init(BurinPaneClass *klass) {
     widget->get_preferred_height_and_baseline_for_width = NULL;
 }
 
+// Keep only numeric IDs between projections. Translate once to positions in
+// the new tree, ignoring IDs that aren't unique in both snapshots.
+static void burin_gtk_index_ids(const BurinGtkView *view, BurinProjection *projection) {
+    for (guint i = 0; i < view->element_count; ++i) {
+        guint id = view->ids[i];
+        if (!id) continue;
+        guint before = 0, now = 0, position = 0;
+        for (guint j = 0; j < view->element_count; ++j)
+            before += view->ids[j] == id;
+        if (before != 1) continue;
+        for (const BurinElement *e = projection->items; e < projection->end; ++e) {
+            if (e->id == id) {
+                ++now;
+                position = e - projection->items + 1;
+            }
+        }
+        if (now == 1) projection->positions[i] = position;
+    }
+}
+
+static gboolean burin_gtk_group_role(guint role) {
+    return (role >= BURIN_APP && role <= BURIN_CARD) || role == BURIN_FORM;
+}
+
+static GList *burin_gtk_sibling(GList *slot, const BurinElement *child,
+                                const BurinLayout *layout, const BurinProjection *projection) {
+    // Explicit pane identity takes precedence, including when controls move.
+    guint id = layout ? layout->scroll_id : 0;
+    gboolean group = !id && burin_gtk_group_role(child->role);
+    const BurinElement *after = child + 1;
+    if (group && slot) {
+        guint depth = 1;
+        while (after < projection->end && depth) {
+            if (burin_gtk_group_role(after->role)) ++depth;
+            if (after->role == BURIN_END) --depth;
+            ++after;
+        }
+    }
+
+    GList *fallback = NULL;
+    for (GList *p = slot; p; p = p->next) {
+        BurinKey *key = g_object_get_data(G_OBJECT(p->data), "burin-key");
+        if (key->layout.scroll_id != id) continue;
+        if (id) return p;
+        if (key->element.role != child->role || key->element.id != child->id ||
+            key->layout.arranged != (layout ? layout->arranged : 0)) continue;
+        if (!group) return p;
+
+        // Sibling spans are disjoint. Scan at most one old projection per
+        // child, reserving groups whose controls survive in a later sibling.
+        gboolean reserved = FALSE;
+        for (guint i = key->first; i < key->after; ++i) {
+            guint pos = projection->positions[i];
+            if (!pos) continue;
+            const BurinElement *target = projection->items + pos - 1;
+            if (target >= child && target < after) return p;
+            reserved = TRUE;
+        }
+        if (!reserved && !fallback) fallback = p;
+    }
+    return fallback;
+}
+
 static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const BurinElement **cursor,
-                                    const BurinElement *end, const BurinLayout **layouts) {
+                                    const BurinProjection *projection, const BurinLayout **layouts) {
+    const BurinElement *end = projection->end;
     const BurinElement *e = (*cursor)++;
     const char *font_family = burin_ui_font_family(e);
     BurinLayout layout = *layouts ? *(*layouts)++ : (BurinLayout){0};
@@ -592,24 +667,18 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
         GList *slot = children;
         int index = 0;
         while (*cursor < end && (*cursor)->role != BURIN_END) {
-            // Match keyed panes before replacing a positional sibling. Moving
-            // the widget keeps its native adjustments and focused descendants.
-            guint id = *layouts ? (*layouts)->scroll_id : 0;
-            GList *match = slot;
-            while (match) {
-                BurinKey *key = g_object_get_data(G_OBJECT(match->data), "burin-key");
-                if (key->layout.scroll_id == id && (id ||
-                    (key->element.role == (*cursor)->role && key->element.id == (*cursor)->id &&
-                     key->layout.arranged == (*layouts ? (*layouts)->arranged : 0)))) break;
-                match = match->next;
-            }
+            const BurinElement *first = *cursor;
+            GList *match = burin_gtk_sibling(slot, first, *layouts, projection);
             GtkWidget *prior = match ? match->data : NULL;
-            GtkWidget *child = burin_gtk_element(root, prior, cursor, end, layouts);
+            GtkWidget *child = burin_gtk_element(root, prior, cursor, projection, layouts);
             if (!child) {
                 g_list_free(children);
                 if (!reuse) g_object_unref(g_object_ref_sink(widget));
                 return NULL;
             }
+            BurinKey *key = g_object_get_data(G_OBJECT(child), "burin-key");
+            key->first = first - projection->items;
+            key->after = *cursor - projection->items;
             if (child != prior) {
                 if (prior) gtk_widget_destroy(prior);
                 if (row && !layout.arranged)
@@ -674,15 +743,19 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
     uint32_t count = 0;
     const BurinElement *cursor = burin_ui_elements(&count);
     GtkWidget *root = gtk_widget_get_parent(view->scroll);
-    if (cursor && count && cursor->role == BURIN_APP) {
+    if (cursor && count && count <= BURIN_GTK_ELEMENTS && cursor->role == BURIN_APP) {
         const BurinElement *end = cursor + count;
         const BurinElement *page = cursor;
         while (page != end && page->role != BURIN_PAGE) page++;
         const char *path = page != end ? page->value : NULL;
         gboolean same_page = old && !g_strcmp0(path, g_object_get_data(G_OBJECT(old), "burin-page-path"));
         const BurinLayout *layouts = burin_ui_layouts();
-        GtkWidget *app = burin_gtk_element(root, old, &cursor, end, &layouts);
+        BurinProjection projection = { .items = cursor, .end = end };
+        burin_gtk_index_ids(view, &projection);
+        GtkWidget *app = burin_gtk_element(root, old, &cursor, &projection, &layouts);
         if (app && cursor == end) {
+            view->element_count = count;
+            for (guint i = 0; i < count; ++i) view->ids[i] = projection.items[i].id;
             if (app != old) {
                 if (old) gtk_widget_destroy(old);
                 gtk_container_add(GTK_CONTAINER(view->viewport), app);
@@ -699,6 +772,7 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
             g_object_unref(g_object_ref_sink(app));
     }
     if (old) gtk_widget_destroy(old);
+    view->element_count = 0;
     burin_gtk_message(view, "Unable to display this page.");
     return FALSE;
 }

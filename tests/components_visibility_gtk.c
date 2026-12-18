@@ -3,13 +3,29 @@
 #include "burin_components.h"
 
 static unsigned projections;
+static gboolean sibling_fixture;
+static BurinLayout fixture_layouts[32];
 static const BurinElement *count_projection(uint32_t *count) {
     ++projections;
-    return burin_ui_elements(count);
+    const BurinElement *elements = burin_ui_elements(count);
+    if (sibling_fixture) {
+        // Give Draft the same arranged column key as Sidebar and Inspector.
+        g_assert_cmpuint(*count, <=, G_N_ELEMENTS(fixture_layouts));
+        memcpy(fixture_layouts, burin_ui_layouts(), *count * sizeof(BurinLayout));
+        unsigned i = 1;
+        while (i < *count && elements[i].id != 2) ++i;
+        g_assert_cmpuint(i, <, *count);
+        g_assert_cmpuint(elements[i - 1].role, ==, BURIN_COLUMN);
+        g_assert_cmpstr(elements[i].value, ==, "draft");
+        fixture_layouts[i - 1].arranged = 1;
+    }
+    return elements;
 }
+#define burin_ui_layouts() (sibling_fixture ? fixture_layouts : burin_ui_layouts())
 #define burin_ui_elements count_projection
 #include "../hosts/linux/burin_components_gtk.c"
 #undef burin_ui_elements
+#undef burin_ui_layouts
 
 static gboolean compact;
 static int submitted;
@@ -117,7 +133,59 @@ static void submit(GtkWidget *root, const char *expected) {
     g_assert_cmpstr(body, ==, expected);
 }
 
+// Only an ID unique on both sides can disambiguate a group.
+static void check_unique_ids(void) {
+    BurinGtkView view = { .ids = {7, 7, 8, 9}, .element_count = 4 };
+    const BurinElement items[] = {{.id = 9}, {.id = 7}, {.id = 8}, {.id = 8}};
+    BurinProjection projection = { .items = items, .end = items + G_N_ELEMENTS(items) };
+    burin_gtk_index_ids(&view, &projection);
+    g_assert_cmpuint(projection.positions[0], ==, 0);
+    g_assert_cmpuint(projection.positions[1], ==, 0);
+    g_assert_cmpuint(projection.positions[2], ==, 0);
+    g_assert_cmpuint(projection.positions[3], ==, 1);
+}
+
+static void check_siblings(GtkWidget *root, GtkWindow *window) {
+    sibling_fixture = TRUE;
+    GtkAllocation allocation = {0, 0, 900, 420};
+    gtk_widget_size_allocate(root, &allocation);
+    GtkWidget *editor = control(root, 2);
+    gtk_widget_grab_focus(editor);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    GtkTextIter start, end;
+    gtk_text_buffer_get_iter_at_offset(buffer, &start, 1);
+    gtk_text_buffer_get_iter_at_offset(buffer, &end, 4);
+    gtk_text_buffer_select_range(buffer, &start, &end);
+    int widths[] = {599, 900};
+    for (unsigned i = 0; i < G_N_ELEMENTS(widths); ++i) {
+        allocation.width = widths[i];
+        gtk_widget_size_allocate(root, &allocation);
+        g_assert_true(editor == control(root, 2));
+        g_assert_true(gtk_text_buffer_get_selection_bounds(buffer, &start, &end));
+        g_assert_cmpint(gtk_text_iter_get_offset(&start), ==, 1);
+        g_assert_cmpint(gtk_text_iter_get_offset(&end), ==, 4);
+    }
+
+    int before = submitted;
+    gtk_text_buffer_get_end_iter(buffer, &end);
+    gtk_text_buffer_insert(buffer, &end, "\nlocal", -1);
+    for (unsigned i = 0; i < G_N_ELEMENTS(widths); ++i) {
+        allocation.width = widths[i];
+        gtk_widget_size_allocate(root, &allocation);
+        g_assert_cmpint(!!control(root, 1), ==, i == 1);
+        g_assert_cmpint(!!control(root, 3), ==, i == 1);
+        gtk_button_clicked(GTK_BUTTON(control(root, 4)));
+        g_assert_cmpint(submitted, ==, before);
+        g_assert_true(editor == control(root, 2));
+        g_assert_true(editor == gtk_window_get_focus(window));
+        expect_text(editor, "draft\nlocal");
+    }
+    gtk_text_buffer_set_text(buffer, "fixed", -1);
+    submit(root, "workspace=main&draft=fixed&note=note&action=save");
+}
+
 int main(int argc, char **argv) {
+    check_unique_ids();
     gtk_init(&argc, &argv);
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWidget *root = burin_component_view(effect);
@@ -227,6 +295,7 @@ int main(int argc, char **argv) {
     g_assert_true(launcher == gtk_window_get_focus(GTK_WINDOW(window)));
     expect_text(editor, "draft");
     expect_text(control(root, 2), "draft");
+    check_siblings(root, GTK_WINDOW(window));
     gtk_widget_destroy(window);
     g_free(body);
     g_print("GTK visibility passed (%u projections)\n", projections);
