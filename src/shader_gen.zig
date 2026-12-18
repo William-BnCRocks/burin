@@ -84,10 +84,13 @@ pub fn comptimeEmit(comptime target: Target) []const u8 {
 fn imageUvGuard(comptime target: Target) []const u8 {
     return std.fmt.comptimePrint(
         \\        // Test unscaled UV order and compare half-spans to half of f32 max to avoid overflow.
-        \\        {[decl]s} half_uv_span = {[uv]s}.zw * 0.5f - {[uv]s}.xy * 0.5f;
+        \\        {[decl]s} half_uv_span = {[uv]s}.zw * 0.5{[f]s} - {[uv]s}.xy * 0.5{[f]s};
         \\        if (!({[uv]s}.z > {[uv]s}.x && {[uv]s}.w > {[uv]s}.y &&
-        \\              half_uv_span.x <= {[limit]e}f && half_uv_span.y <= {[limit]e}f)) {{ {[reject]s} }}
+        \\              half_uv_span.x <= {[limit]e}{[f]s} && half_uv_span.y <= {[limit]e}{[f]s})) {{ {[reject]s} }}
     , .{
+        // GLSL ES 3.00 allows the f suffix, but the Android emulator's SwiftShader GLES
+        // translator then fails this guard and discards every image fragment.
+        .f = if (target == .webgl2_fragment) "" else "f",
         .decl = switch (target) {
             .native_wgsl, .webgpu_wgsl => "let",
             .native_metal => "float2",
@@ -1066,6 +1069,8 @@ pub fn emitNativeMetal(writer: anytype) !void {
 
 /// Emits the WebGL2 GLSL ES 3.00 instanced vertex shader.
 pub fn emitWebGl2Vertex(writer: anytype) !void {
+    // Quad corners come from comparisons, not a dynamically indexed local array: the Android
+    // emulator's SwiftShader GLES translator turns that lookup into degenerate triangles.
     try writer.print(
         \\#version 300 es
         \\precision highp float;
@@ -1089,11 +1094,9 @@ pub fn emitWebGl2Vertex(writer: anytype) !void {
         \\flat out uint v_kind;
         \\flat out uint v_flags;
         \\void main() {{
-        \\    vec2 corners[6] = vec2[6](
-        \\        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
-        \\        vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
-        \\    );
-        \\    vec2 uv = corners[gl_VertexID % 6];
+        \\    int corner = gl_VertexID % 6;
+        \\    vec2 uv = vec2((corner == 1 || corner == 4 || corner == 5) ? 1.0 : 0.0,
+        \\                   (corner == 2 || corner == 3 || corner == 5) ? 1.0 : 0.0);
         \\    bool grad = (i_meta.y & {d}u) != 0u;
         \\    bool spec = (i_meta.y & {d}u) != 0u;
         \\    float shadow_ox = grad ? 0.0 : i_params.z;
@@ -1724,6 +1727,24 @@ test "shader_gen emits all 5 shader targets with synchronized ABI constants and 
     try std.testing.expect(std.mem.indexOf(u8, wgpu, "const FLAG_BLEND_MULTIPLY: u32 = 32u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgpu, "if ((flags & FLAG_BLEND_MULTIPLY) != 0u) { return vec4<f32>(out_col.rgb * out_col.a, out_col.a); }") != null);
     try std.testing.expect(std.mem.indexOf(u8, wgpu, "fn porter_duff_over(") != null);
+}
+
+test "webgl2 GLSL avoids constructs the Android emulator's SwiftShader GLES miscompiles" {
+    var buf: [24 * 1024]u8 = undefined;
+    inline for (.{ Target.webgl2_vertex, Target.webgl2_fragment }) |target| {
+        const src = try emitToBuf(target, &buf);
+        // Array constructors are the only way to build a local array to index dynamically.
+        try std.testing.expect(std.mem.indexOf(u8, src, "[6](") == null);
+        try std.testing.expect(std.mem.indexOf(u8, src, "gl_VertexID % 6]") == null);
+        // No float literal carries an f suffix.
+        for (src, 0..) |c, i| {
+            if (c != 'f' or i == 0 or !std.ascii.isDigit(src[i - 1])) continue;
+            var start = i - 1;
+            while (start > 0 and (std.ascii.isAlphanumeric(src[start - 1]) or src[start - 1] == '_' or
+                src[start - 1] == '.')) start -= 1;
+            try std.testing.expect(!std.ascii.isDigit(src[start]) and src[start] != '.');
+        }
+    }
 }
 
 test "each image fragment path rejects invalid UVs before sampling" {

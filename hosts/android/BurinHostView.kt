@@ -67,7 +67,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
     /**
      * Last terminal presentation failure. Creating a new surface, replacing the session, re-attaching a
      * session whose admission was rejected, or an explicit [requestRedraw] after repair permits a retry.
-     * A watchdog fault caused by a stalled EGL worker clears itself once that worker unblocks and retires.
+     * A watchdog fault caused by a stalled EGL worker clears itself once that worker unblocks: presentation
+     * resumes on the same presenter if its blocked job succeeded, otherwise once that presenter retires.
      * Failure never finishes redraw waiters on an attached surface: only a post or swap that
      * includes them, surface loss, or session loss does.
      */
@@ -889,14 +890,20 @@ class BurinHostView(context: Context) : SurfaceView(context),
                         clearGpuWaitState()
                     } else if (expired) {
                         // Report the fault now, keeping every waiter. A presenter
-                        // blocked in init or swap resumes presentation once it
-                        // unblocks and retires. One idle without progress is an
+                        // blocked in init or swap keeps its EGL context: once that
+                        // job succeeds, presentation resumes on it, so a driver that
+                        // compiles pipelines on first use (software GLES takes many
+                        // seconds) is not sent back to a cold start. A failed job
+                        // retires it first. One idle without progress is an
                         // outage that needs a new surface, session or requestRedraw.
                         val stalled = renderer.state == BurinGles3Renderer.Admission.BUSY
-                        if (renderer.retire()) gpuRenderer = null
+                        if (!stalled && renderer.retire()) gpuRenderer = null
                         clearGpuWaitState()
                         failPresentation("GPU presentation watchdog expired")
-                        if (stalled) stalledRenderer = renderer
+                        if (stalled) {
+                            stalledRenderer = renderer
+                            renderer.onUnstalled { post { rendererUnstalled(renderer) } }
+                        }
                         return
                     }
                     if (redrawPending || renderer.needsAttention) {
@@ -1031,6 +1038,24 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (stalledRenderer !== renderer) return
         stalledRenderer = null
         if (gpuRenderer === renderer) gpuRenderer = null
+        resumeAfterStall()
+    }
+
+    // Posted once the job a stalled presenter was blocked in has ended. If that
+    // stall caused the current fault and the job succeeded, presentation resumes
+    // on the same presenter without requestRedraw. A failed job retires it, and
+    // its retirement resumes on a fresh presenter.
+    private fun rendererUnstalled(renderer: BurinGpuPresenter) {
+        if (stalledRenderer !== renderer || gpuRenderer !== renderer || renderer.retiring) return
+        if (renderer.state != BurinGles3Renderer.Admission.READY || renderer.needsAttention) {
+            if (renderer.retire()) rendererRetired(renderer)
+            return
+        }
+        stalledRenderer = null
+        resumeAfterStall()
+    }
+
+    private fun resumeAfterStall() {
         if (nativeHandle == 0L || !surfaceExists || !surfaceAttached || lifecycleTerminated ||
             holder.surface?.isValid != true) return
         clearRecoveryState()
@@ -1814,6 +1839,8 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
     // Runs on the worker once EGL is released, after any swap in flight.
     var retired: (() -> Unit)? = null
     @Volatile private var released = false
+    // Taken exactly once: by the worker when the job in flight ends, or by [onUnstalled].
+    private val unstalled = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
 
     init {
         enqueue { renderer.init(surface, vs, fs) }
@@ -1832,7 +1859,15 @@ private class BurinGpuPresenter(surface: Surface, vs: String, fs: String) {
             }
             state = if (ok) BurinGles3Renderer.Admission.READY else BurinGles3Renderer.Admission.FAILED
             completion?.offer(ok && !retry)
+            unstalled.getAndSet(null)?.invoke()
         }
+    }
+
+    // Runs [callback] once the job in flight has ended: on the worker, or right here when it
+    // already has. Only the view's stall watchdog asks, so frames post no UI callbacks.
+    fun onUnstalled(callback: () -> Unit) {
+        unstalled.set(callback)
+        if (state != BurinGles3Renderer.Admission.BUSY && unstalled.compareAndSet(callback, null)) callback()
     }
 
     // Single producer on the view thread, exactly one snapshot outstanding.
@@ -2009,6 +2044,9 @@ private class BurinGles3Renderer {
     private val emptyImagePixel: ByteBuffer = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
     private var atlasWidth: Int = 1024
     private var atlasHeight: Int = 1024
+    // Target size whose stale back buffer drawFrame already presented once.
+    private var cycledWidth: Int = 0
+    private var cycledHeight: Int = 0
 
     private var uViewport: Int = -1
     private var uGlyphAtlas: Int = -1
@@ -2181,8 +2219,39 @@ private class BurinGles3Renderer {
         instanceCount: Int
     ): Boolean {
         if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return false
+        // An EGL that dequeues the next buffer inside swap (the Android emulator's) hands the
+        // first frame after a resize a buffer of the old size, which the compositor crops.
+        // Present the frame top-aligned in it once per target size, then draw a fresh buffer.
+        val size = IntArray(2)
+        if ((cycledWidth != pxW || cycledHeight != pxH) &&
+            EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, size, 0) &&
+            EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, size, 1) &&
+            (size[0] != pxW || size[1] != pxH)
+        ) {
+            cycledWidth = pxW
+            cycledHeight = pxH
+            encodeFrame(size[1] - pxH, pxW, pxH, logicalW, logicalH, instances, instanceCount)
+            if (!EGL14.eglSwapBuffers(display, surface)) return false
+        }
+        encodeFrame(0, pxW, pxH, logicalW, logicalH, instances, instanceCount)
+        val fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+        if (fence == 0L) return false
+        fences[nextSlot] = fence
+        nextSlot = (nextSlot + 1) % fences.size
+        // Buffer swap implicitly flushes the frame and its completion fence.
+        return EGL14.eglSwapBuffers(display, surface)
+    }
 
-        GLES30.glViewport(0, 0, pxW.coerceAtLeast(1), pxH.coerceAtLeast(1))
+    private fun encodeFrame(
+        viewportY: Int,
+        pxW: Int,
+        pxH: Int,
+        logicalW: Float,
+        logicalH: Float,
+        instances: ByteBuffer,
+        instanceCount: Int
+    ) {
+        GLES30.glViewport(0, viewportY, pxW.coerceAtLeast(1), pxH.coerceAtLeast(1))
         GLES30.glClearColor(0.067f, 0.075f, 0.090f, 1.0f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
@@ -2267,12 +2336,6 @@ private class BurinGles3Renderer {
             }
             GLES30.glBindVertexArray(0)
         }
-        val fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
-        if (fence == 0L) return false
-        fences[nextSlot] = fence
-        nextSlot = (nextSlot + 1) % fences.size
-        // Buffer swap implicitly flushes the frame and its completion fence.
-        return EGL14.eglSwapBuffers(display, surface)
     }
 
     private fun isMultiplyImage(instances: ByteBuffer, basePos: Int, idx: Int): Boolean {

@@ -70,6 +70,17 @@ private class LegacyRenderer {
     var readyAt = 0L
     var releaseAt = 0L
     fun release() { retired = true }
+    // Mirrors the production hand-off: the callback runs now if the job already ended.
+    var unstalled: (() -> Unit)? = null
+    fun onUnstalled(callback: () -> Unit) {
+        if (busy) unstalled = callback else callback()
+    }
+    // The blocked job ends on the worker.
+    fun unstall(ok: Boolean = true) {
+        busy = false
+        failed = !ok
+        unstalled?.also { unstalled = null }?.invoke()
+    }
     fun retire(): Boolean {
         retiring = true
         return retired
@@ -343,6 +354,8 @@ private class ResizeProbe {
         cpuPosts++
         return BurinCpuPresentResult.POSTED
     }
+    val posted = ArrayList<() -> Unit>()
+    fun post(action: () -> Unit): Boolean = posted.add(action)
     // INSERT_RESIZE
 }
 private object AccessibilityEvent { const val TYPE_WINDOW_CONTENT_CHANGED = 2048 }
@@ -481,6 +494,10 @@ private class FrameProbe {
         posts++
         return BurinCpuPresentResult.POSTED
     }
+    // Stands in for View.post: runs only when a test drains it.
+    val posted = ArrayList<() -> Unit>()
+    fun post(action: () -> Unit): Boolean = posted.add(action)
+    fun drainPosts() { while (posted.isNotEmpty()) posted.removeAt(0)() }
     // INSERT_FRAME
 }
 private class LegacyProbe {
@@ -598,6 +615,8 @@ private class LegacyProbe {
         }
         return swap
     }
+    val posted = ArrayList<() -> Unit>()
+    fun post(action: () -> Unit): Boolean = posted.add(action)
     // INSERT_LEGACY
 }
 fun main() {
@@ -1629,8 +1648,9 @@ fun main() {
     check(nullCanvasDone == 1 && nullCanvas.posts == 1 && !nullCanvas.redrawPending && nullCanvas.running)
 
     // Finding 4a: Watchdog before any submission (init stuck in BUSY) reports a fault without stealing
-    // EGL ownership or acknowledging the redraw. Once init unblocks and the presenter retires,
-    // a fresh presenter is created once and its first successful swap completes every waiter.
+    // EGL ownership or acknowledging the redraw. The presenter is kept: once its init succeeds,
+    // presentation resumes on it, not on a cold fresh presenter, and its first successful swap
+    // completes every waiter.
     val initialBusyGpu = FrameProbe()
     var initialBusyDone = 0
     initialBusyGpu.gpu = true
@@ -1645,18 +1665,48 @@ fun main() {
     val initialBusyOwner = initialBusyGpu.gpuRenderer!!
     check(initialBusyDone == 0 && !initialBusyGpu.running && initialBusyGpu.posts == 0 &&
         initialBusyGpu.presentationError?.contains("watchdog") == true &&
-        initialBusyOwner.retiring && initialBusyGpu.stalledRenderer === initialBusyOwner &&
-        initialBusyGpu.redrawCompletions.hasPending())
+        !initialBusyOwner.retiring && initialBusyGpu.stalledRenderer === initialBusyOwner &&
+        initialBusyGpu.gpuRenderer === initialBusyOwner && initialBusyGpu.redrawCompletions.hasPending())
     initialBusyGpu.surfaceRedrawNeededAsync(initialBusyGpu.holder, Runnable { initialBusyDone++ })
     check(initialBusyDone == 0) // Requests during the fault wait as well.
-    initialBusyOwner.busy = false
-    initialBusyOwner.retired = true
-    initialBusyGpu.rendererRetired(initialBusyOwner)
+    check(initialBusyGpu.posted.isEmpty())
+    initialBusyOwner.unstall()
+    check(initialBusyGpu.presentationError != null && initialBusyGpu.posted.size == 1) // The worker only posts.
+    initialBusyGpu.drainPosts()
     check(initialBusyGpu.running && initialBusyGpu.presentationError == null &&
-        initialBusyGpu.gpuRenderer == null && initialBusyDone == 0 && initialBusyGpu.created == 0)
+        initialBusyGpu.gpuRenderer === initialBusyOwner && !initialBusyOwner.retiring &&
+        initialBusyGpu.stalledRenderer == null && initialBusyDone == 0 && initialBusyGpu.created == 0)
     initialBusyGpu.doFrame(4L)
-    check(initialBusyDone == 2 && initialBusyGpu.created == 1 && initialBusyGpu.gpuSubmits == 1 &&
-        initialBusyGpu.gpuRenderer !== initialBusyOwner && initialBusyGpu.running)
+    check(initialBusyDone == 2 && initialBusyGpu.created == 0 && initialBusyGpu.gpuSubmits == 1 &&
+        initialBusyGpu.gpuRenderer === initialBusyOwner && initialBusyGpu.running)
+    // Init fails once it unblocks: that presenter retires, and its retirement resumes
+    // presentation on a fresh one, whose first successful swap completes the waiter.
+    val failedBusyGpu = FrameProbe()
+    var failedBusyDone = 0
+    failedBusyGpu.gpu = true
+    failedBusyGpu.gpuRenderer = LegacyRenderer().apply { busy = true; retired = false }
+    failedBusyGpu.surfaceRedrawNeededAsync(failedBusyGpu.holder, Runnable { failedBusyDone++ })
+    failedBusyGpu.doFrame(1L)
+    failedBusyGpu.gpuWaitSampleNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
+    failedBusyGpu.doFrame(2L)
+    val failedBusyOwner = failedBusyGpu.gpuRenderer!!
+    check(failedBusyGpu.presentationError?.contains("watchdog") == true && !failedBusyOwner.retiring &&
+        failedBusyGpu.stalledRenderer === failedBusyOwner)
+    failedBusyOwner.unstall(ok = false)
+    failedBusyGpu.drainPosts()
+    check(failedBusyOwner.retiring && !failedBusyGpu.running && failedBusyDone == 0 &&
+        failedBusyGpu.presentationError?.contains("watchdog") == true &&
+        failedBusyGpu.stalledRenderer === failedBusyOwner && failedBusyGpu.gpuRenderer === failedBusyOwner)
+    failedBusyOwner.retired = true
+    failedBusyGpu.rendererRetired(failedBusyOwner)
+    check(failedBusyGpu.running && failedBusyGpu.presentationError == null &&
+        failedBusyGpu.gpuRenderer == null && failedBusyDone == 0 && failedBusyGpu.created == 0)
+    failedBusyGpu.doFrame(3L)
+    check(failedBusyDone == 1 && failedBusyGpu.created == 1 && failedBusyGpu.gpuSubmits == 1 &&
+        failedBusyGpu.gpuRenderer !== failedBusyOwner && failedBusyGpu.running)
+    // A stall notice for a presenter that is no longer the stalled one changes nothing.
+    failedBusyGpu.rendererUnstalled(failedBusyOwner)
+    check(failedBusyGpu.running && failedBusyGpu.presentationError == null && failedBusyGpu.created == 1)
     // Init turns READY just before the expiring tick: the healthy presenter submits, not retires.
     val lateReadyGpu = FrameProbe()
     var lateReadyDone = 0
@@ -1676,7 +1726,7 @@ fun main() {
 
     // Finding 4b: Blocked GPU swap after a prior successful swap times out. The watchdog reports
     // the fault but cannot acknowledge the redraw the swap carries; only the swap's success does,
-    // exactly once, and a repeated stale completion does not re-fire. Retirement then recovers.
+    // exactly once, and a repeated stale completion does not re-fire. The same presenter then recovers.
     val blockedSwapGpu = FrameProbe()
     var blockedSwapDone = 0
     blockedSwapGpu.gpu = true
@@ -1695,15 +1745,15 @@ fun main() {
     blockedSwapGpu.doFrame(3L)
     check(blockedSwapDone == 0 && !blockedSwapGpu.running && blockedSwapGpu.posts == 0 &&
         blockedSwapGpu.presentationError?.contains("watchdog") == true &&
-        blockedOwner.retiring && blockedSwapGpu.stalledRenderer === blockedOwner)
+        !blockedOwner.retiring && blockedSwapGpu.stalledRenderer === blockedOwner)
     blockedSwapGpu.redrawCompletions.presented(blockedTicket) // The late swap succeeded.
     check(blockedSwapDone == 1 && blockedSwapGpu.presentationError != null)
     blockedSwapGpu.redrawCompletions.presented(blockedTicket) // Stale completion must not re-fire.
     check(blockedSwapDone == 1)
-    blockedOwner.busy = false
-    blockedOwner.retired = true
-    blockedSwapGpu.rendererRetired(blockedOwner)
-    check(blockedSwapDone == 1 && blockedSwapGpu.running && blockedSwapGpu.presentationError == null)
+    blockedOwner.unstall()
+    blockedSwapGpu.drainPosts()
+    check(blockedSwapDone == 1 && blockedSwapGpu.running && blockedSwapGpu.presentationError == null &&
+        blockedSwapGpu.gpuRenderer === blockedOwner && !blockedOwner.retiring && blockedSwapGpu.created == 0)
     // The blocked swap completes on the worker after the tick sampled completedPresents but
     // before the expiry decision: the re-read sees progress, resets the budget and keeps the presenter.
     val lateSwapGpu = FrameProbe()
@@ -1796,25 +1846,24 @@ fun main() {
     Thread.sleep(200) // Active foreground wait now pushes total active wait past 2.0s.
     bgPausedGpu.doFrame(3L)
     check(!bgPausedGpu.running && bgPausedGpu.presentationError?.contains("watchdog") == true &&
-        bgPausedDone == 0 && bgPausedGpu.gpuRenderer != null && bgPausedGpu.gpuRenderer!!.retiring &&
+        bgPausedDone == 0 && bgPausedGpu.gpuRenderer != null && !bgPausedGpu.gpuRenderer!!.retiring &&
         bgPausedGpu.stalledRenderer === bgPausedGpu.gpuRenderer)
-    // The stalled presenter retires while paused: the fault clears, but pause holds until foreground.
+    // The stalled presenter unblocks while paused: the fault clears, but pause holds until foreground.
     val bgOwner = bgPausedGpu.gpuRenderer!!
     bgPausedGpu.onLifecycle(bgPausedGpu.LIFECYCLE_BACKGROUND)
-    bgOwner.busy = false
-    bgOwner.retired = true
-    bgPausedGpu.rendererRetired(bgOwner)
+    bgOwner.unstall()
+    bgPausedGpu.drainPosts()
     check(!bgPausedGpu.running && bgPausedGpu.presentationError == null && bgPausedDone == 0)
     bgPausedGpu.onLifecycle(bgPausedGpu.LIFECYCLE_FOREGROUND)
     bgPausedGpu.doFrame(4L)
-    check(bgPausedGpu.running && bgPausedDone == 1)
+    check(bgPausedGpu.running && bgPausedDone == 1 && bgPausedGpu.gpuRenderer === bgOwner)
 
     // Finding 4f (review of 7a8d8f45): A valid swap taking >2500ms of real time. Request A rides the
     // swap; request B arrives after submission; request C arrives during the fault. The watchdog
     // reports a bounded fault at 2s without waiting on the UI thread and acknowledges none of them.
-    // The late swap completes A alone. The presenter's retirement, queued behind that swap on its
-    // worker, then resumes presentation without requestRedraw, and the first successful swap of a
-    // fresh presenter completes B and C exactly once.
+    // The late swap completes A alone. The end of that job on its worker then resumes presentation
+    // on the same presenter without requestRedraw, and its next successful swap completes B and C
+    // exactly once.
     val slowSwap = FrameProbe()
     var slowDone = 0
     var slowLateDone = 0
@@ -1833,7 +1882,7 @@ fun main() {
     val swapRelease = CountDownLatch(1)
     val swapEnded = CountDownLatch(1)
     val uiQueue = LinkedBlockingQueue<Runnable>() // Stands in for View.post to the UI thread.
-    // Stands in for the presenter worker: the swap's success, then the release queued by retire().
+    // Stands in for the presenter worker: the swap's success, then the end of that job.
     val egl = Thread {
         if (swapRelease.await(10, TimeUnit.SECONDS)) {
             uiQueue.put(Runnable {
@@ -1842,9 +1891,8 @@ fun main() {
             })
         }
         uiQueue.put(Runnable {
-            slowRenderer.busy = false
-            slowRenderer.retired = true
-            slowSwap.rendererRetired(slowRenderer)
+            slowRenderer.unstall()
+            slowSwap.drainPosts()
         })
         swapEnded.countDown()
     }
@@ -1855,7 +1903,7 @@ fun main() {
         slowSwap.doFrame(2L)
         check(System.nanoTime() - watchdogStart < TimeUnit.MILLISECONDS.toNanos(100)) // No UI wait.
         check(!slowSwap.running && slowSwap.presentationError?.contains("watchdog") == true &&
-            slowDone == 0 && slowLateDone == 0 && slowRenderer.retiring && slowSwap.gpuRenderer === slowRenderer &&
+            slowDone == 0 && slowLateDone == 0 && !slowRenderer.retiring && slowSwap.gpuRenderer === slowRenderer &&
             slowSwap.stalledRenderer === slowRenderer)
         slowSwap.surfaceRedrawNeededAsync(slowSwap.holder, Runnable { slowFaultDone++ })
         check(slowDone == 0 && slowLateDone == 0 && slowFaultDone == 0)
@@ -1874,18 +1922,18 @@ fun main() {
         egl.join(1000)
     }
     check(System.nanoTime() - slowStart >= TimeUnit.MILLISECONDS.toNanos(2500) &&
-        slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer == null &&
+        slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer === slowRenderer &&
         slowSwap.stalledRenderer == null && slowDone == 1 && slowLateDone == 0 && slowFaultDone == 0)
-    slowSwap.doFrame(3L) // No requestRedraw: a fresh presenter swaps.
-    check(slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer !== slowRenderer &&
-        slowSwap.created == 1 && slowSwap.gpuRenderer!!.completedPresents == 1L &&
+    slowSwap.doFrame(3L) // No requestRedraw: the warm presenter swaps again.
+    check(slowSwap.running && slowSwap.presentationError == null && slowSwap.gpuRenderer === slowRenderer &&
+        slowSwap.created == 0 && slowRenderer.completedPresents == 2L &&
         slowDone == 1 && slowLateDone == 1 && slowFaultDone == 1)
     slowSwap.redrawCompletions.presented(slowTicket) // The stale swap result cannot re-fire.
     slowSwap.doFrame(4L)
-    check(slowDone == 1 && slowLateDone == 1 && slowFaultDone == 1 && slowSwap.created == 1)
+    check(slowDone == 1 && slowLateDone == 1 && slowFaultDone == 1 && slowSwap.created == 0)
 
-    // Finding 4g: The stalled swap actually fails. A requestRedraw while the presenter still retires
-    // hits the EGL retirement watchdog, which keeps the redraw as well. The failed swap posts no
+    // Finding 4g: The stalled swap actually fails. A requestRedraw while the presenter is still blocked
+    // hits the GPU watchdog again, which keeps the redraw as well. The failed swap posts no
     // presented(), so nothing is acknowledged until the presenter retires, presentation resumes by
     // itself, and a fresh presenter's successful swap completes the redraw.
     val failedSlowSwap = FrameProbe()
@@ -1903,14 +1951,18 @@ fun main() {
     failedSlowSwap.requestRedraw()
     check(failedSlowSwap.stalledRenderer == null)
     failedSlowSwap.doFrame(3L)
-    check(failedSlowSwap.running && failedSlowSwap.eglRetireStartedNs != 0L && failedSlowDone == 0)
-    failedSlowSwap.eglRetireStartedNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
+    check(failedSlowSwap.running && failedSlowSwap.gpuWaitSampleNs != 0L && failedSlowDone == 0 &&
+        failedSlowSwap.eglRetireStartedNs == 0L && !failedSlowOwner.retiring)
+    failedSlowSwap.gpuWaitSampleNs = System.nanoTime() - TimeUnit.SECONDS.toNanos(3)
     failedSlowSwap.doFrame(4L)
-    check(!failedSlowSwap.running && failedSlowSwap.presentationError?.contains("EGL retirement") == true &&
+    check(!failedSlowSwap.running && failedSlowSwap.presentationError?.contains("GPU presentation watchdog") == true &&
         failedSlowDone == 0 && failedSlowSwap.stalledRenderer === failedSlowOwner)
-    // Swap failed: no presented() was posted. The worker then releases EGL and reports retirement.
-    failedSlowOwner.busy = false
-    failedSlowOwner.failed = true
+    // Swap failed: no presented() was posted. The end of the job retires the presenter.
+    failedSlowOwner.unstall(ok = false)
+    failedSlowSwap.drainPosts()
+    check(failedSlowOwner.retiring && !failedSlowSwap.running && failedSlowDone == 0 &&
+        failedSlowSwap.stalledRenderer === failedSlowOwner)
+    // The worker then releases EGL and reports retirement.
     failedSlowOwner.retired = true
     failedSlowSwap.gpuSubmitMode = 0
     failedSlowSwap.rendererRetired(failedSlowOwner)
@@ -2982,6 +3034,31 @@ fun main() {
     } finally {
         stalledSurface.release.countDown()
         stalled.release()
+    }
+    // The stall hand-off runs once, on the worker after the blocked job, or at once when that job
+    // has already ended. Later frames post nothing.
+    val unstallSurface = Surface()
+    val unstall = BurinGpuPresenter(unstallSurface, "vs", "fs")
+    try {
+        check(unstall.awaitIdle(1000))
+        val notices = AtomicInteger()
+        val noticed = CountDownLatch(1)
+        unstall.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3))
+        check(unstallSurface.entered.await(1, TimeUnit.SECONDS))
+        unstall.onUnstalled { notices.incrementAndGet(); noticed.countDown() }
+        check(notices.get() == 0 && unstall.state == BurinGles3Renderer.Admission.BUSY)
+        unstallSurface.release.countDown()
+        check(noticed.await(1, TimeUnit.SECONDS) && unstall.awaitIdle(1000))
+        check(notices.get() == 1 && unstall.completedPresents == 1L)
+        unstall.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3))
+        check(unstall.awaitIdle(1000) && unstall.completedPresents == 2L && notices.get() == 1)
+        unstall.onUnstalled { notices.incrementAndGet() }
+        check(notices.get() == 2)
+        unstall.submit(1, 1, 1f, 1f, ByteBuffer.allocateDirect(128), 1, null, IntArray(3))
+        check(unstall.awaitIdle(1000) && unstall.completedPresents == 3L && notices.get() == 2)
+    } finally {
+        unstallSurface.release.countDown()
+        unstall.release()
     }
 
     val surface = Surface()

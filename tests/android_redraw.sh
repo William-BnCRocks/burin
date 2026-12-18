@@ -69,6 +69,10 @@ fi
     sed -n '/^    private fun trackGpuWaitExpired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'
+    for fn in rendererRetired rendererUnstalled resumeAfterStall; do
+        sed -n "/^    private fun $fn(/,/^    }\$/p" hosts/android/BurinHostView.kt |
+            sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    done
     echo '}'
     sed -n '/^private object AccessibilityEvent/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_FRAME/,$d'
     sed -n '/^    private fun requiresSyncRedrawCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -97,6 +101,10 @@ fi
         sed 's/private fun/fun/; s/android.util.Log.e("Burin", message)/println(message)/'
     sed -n '/^    private fun rendererRetired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun rendererUnstalled(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun resumeAfterStall(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     echo '}'
     sed -n '/^private class LegacyProbe/,$p' tests/android_redraw.kt | sed '/    \/\/ INSERT_LEGACY/,$d'
     sed -n '/^    private fun requiresSyncRedrawCpu(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -122,6 +130,10 @@ fi
     sed -n '/^    override fun doFrame(/,/^    }$/p' hosts/android/BurinHostView.kt | sed 's/override fun/fun/'
     sed -n '/^    private fun rendererRetired(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun rendererUnstalled(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/; s/BurinGpuPresenter/LegacyRenderer/'
+    sed -n '/^    private fun resumeAfterStall(/,/^    }$/p' hosts/android/BurinHostView.kt |
+        sed 's/private fun/fun/'
     echo '}'
     sed -n '/^private class BurinGpuPresenter(/,/^}$/p' hosts/android/BurinHostView.kt |
         sed 's/android.util.Log.w("Burin", "EGL presentation failed", e)/println(e.message)/'
