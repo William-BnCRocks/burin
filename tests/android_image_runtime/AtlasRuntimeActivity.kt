@@ -207,6 +207,7 @@ class AtlasRuntimeActivity : Activity() {
                 val result = teardown()
                 val error = when {
                     !result.optBoolean("viewReleasedSession") -> "view still holds the session after destroy"
+                    !result.optBoolean("atlasReleased") -> "borrowed session retained atlas after view destruction"
                     result.has("error") -> result.getString("error")
                     result.optInt("leaked", -1) != 0 -> "image atlases leaked"
                     else -> null
@@ -283,10 +284,15 @@ class AtlasRuntimeActivity : Activity() {
         view.onLifecycle(BurinHostView.LIFECYCLE_TERMINATED)
         view.destroy()
         val released = view.getNativeSessionHandle() == 0L
+        // Inspect the borrowed session before fixture cleanup can unbind the atlas for us.
+        val meta = IntArray(4)
+        val unbound = fixture == 0L ||
+            (view.nativeCopyImageAtlasIfChanged(AtlasNative.session(fixture), 0, -1, null, meta) == 1 &&
+                meta[0] == 0 && meta[1] == 0)
         bound = 0L
         val result = if (fixture == 0L) JSONObject().put("leaked", 0) else JSONObject(AtlasNative.cleanup(fixture))
         fixture = 0L
-        return result.put("viewReleasedSession", released)
+        return result.put("viewReleasedSession", released).put("atlasReleased", unbound)
     }
 
     private fun ack(stage: String, seq: Int, error: String?, result: JSONObject? = null,

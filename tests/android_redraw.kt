@@ -211,8 +211,10 @@ private class ResizeProbe {
     var destroyed = 0
     val detachedHandles = ArrayList<Long>()
     val destroyedHandles = ArrayList<Long>()
-    fun nativeSurfaceDetach(handle: Long) { detached++; detachedHandles.add(handle) }
-    fun nativeDestroy(handle: Long) { destroyed++; destroyedHandles.add(handle) }
+    // Ordered image atlas binding, detach and destroy calls.
+    val sessionCalls = ArrayList<String>()
+    fun nativeSurfaceDetach(handle: Long) { detached++; detachedHandles.add(handle); sessionCalls.add("detach $handle") }
+    fun nativeDestroy(handle: Long) { destroyed++; destroyedHandles.add(handle); sessionCalls.add("destroy $handle") }
     var lifecycleTerminated = false
     val holder = LegacyHolder()
     var lifecycleActive = true
@@ -248,8 +250,19 @@ private class ResizeProbe {
     var a11yResets = 0
     fun resetA11yProjectionState(notify: Boolean) { a11yResets++ }
     var pendingImageAtlas = 0L
+    var installedImageAtlas = 0L
+    var imageAtlasAccepted = true
     val imageBindings = ArrayList<Pair<Long, Long>>()
-    fun nativeSetImageAtlas(handle: Long, images: Long): Int { imageBindings.add(handle to images); return 0 }
+    var boundSessionImage = 0L
+    fun nativeReleaseImageAtlas(handle: Long, expected: Long) {
+        if (boundSessionImage == expected) nativeSetImageAtlas(handle, 0L)
+    }
+    fun nativeSetImageAtlas(handle: Long, images: Long): Int {
+        if (imageAtlasAccepted) boundSessionImage = images
+        imageBindings.add(handle to images)
+        sessionCalls.add("image $handle $images")
+        return if (imageAtlasAccepted) 0 else -1
+    }
 
     var redrawPending = false
     var nativeHandle = 1L
@@ -3200,5 +3213,142 @@ fun main() {
     }
     droppedImage.attachNativeSession(5L, takeOwnership = false)
     check(droppedImage.nativeHandle == 5L && droppedImage.pendingImageAtlas == 0L && droppedImage.imageBindings.isEmpty())
+
+    // The production stale back buffer decision drawFrame makes before each frame. The query
+    // stands in for eglQuerySurface and reports the size of the buffer EGL will hand out.
+    class EglSize : BurinBufferCycle.SizeQuery {
+        var w = 96
+        var h = 64
+        var fail = false
+        var queries = 0
+        override fun query(out: IntArray): Boolean {
+            queries += 1
+            if (fail) return false
+            out[0] = w; out[1] = h
+            return true
+        }
+    }
+    val eglSize = EglSize()
+    val cycle = BurinBufferCycle()
+    // Steady size: one query for the target, none on later frames, never an extra swap.
+    check(!cycle.stale(96, 64, eglSize) && eglSize.queries == 1)
+    repeat(100) { check(!cycle.stale(96, 64, eglSize)) }
+    check(eglSize.queries == 1)
+    // A failed query decides nothing: no extra swap, and the next frame queries again.
+    eglSize.fail = true
+    check(!cycle.stale(48, 32, eglSize) && !cycle.stale(48, 32, eglSize) && eglSize.queries == 3)
+    eglSize.fail = false
+    eglSize.w = 48; eglSize.h = 32
+    check(!cycle.stale(48, 32, eglSize) && eglSize.queries == 4)
+    check(!cycle.stale(48, 32, eglSize) && eglSize.queries == 4)
+    // A transient stale buffer cycles exactly once, then the target is settled.
+    eglSize.w = 48; eglSize.h = 32
+    check(cycle.stale(200, 100, eglSize) && cycle.bufferHeight == 32 && eglSize.queries == 5)
+    eglSize.w = 200; eglSize.h = 100
+    repeat(10) { check(!cycle.stale(200, 100, eglSize)) }
+    check(eglSize.queries == 5)
+    // A stale, B correctly sized, A stale again: the second A also cycles. A is 64x96, B 96x64.
+    val aba = BurinBufferCycle()
+    eglSize.w = 96; eglSize.h = 64 // A arrives while EGL still hands out B-sized buffers.
+    val abaCallsBefore = eglSize.queries
+    check(aba.stale(64, 96, eglSize) && aba.bufferHeight == 64)
+    eglSize.w = 64; eglSize.h = 96 // The extra swap dequeued an A buffer.
+    check(!aba.stale(64, 96, eglSize))
+    eglSize.w = 96; eglSize.h = 64 // B arrives once its buffer is already B-sized.
+    check(!aba.stale(96, 64, eglSize) && !aba.stale(96, 64, eglSize))
+    check(aba.stale(64, 96, eglSize) && aba.bufferHeight == 64) // A arrives stale again.
+    eglSize.w = 64; eglSize.h = 96
+    check(!aba.stale(64, 96, eglSize))
+    check(eglSize.queries == abaCallsBefore + 3)
+    // A failed query at B must not hide a subsequent stale A.
+    eglSize.fail = true
+    check(!aba.stale(96, 64, eglSize))
+    eglSize.fail = false
+    eglSize.w = 96; eglSize.h = 64
+    check(aba.stale(64, 96, eglSize))
+    // A new EGL surface re-checks the same target.
+    val callsBeforeReset = eglSize.queries
+    aba.reset()
+    eglSize.w = 96; eglSize.h = 64
+    check(aba.stale(64, 96, eglSize) && eglSize.queries == callsBeforeReset + 1)
+    // Neither settled frames nor target changes allocate.
+    val threads = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+    val noAlloc = BurinBufferCycle()
+    repeat(20_000) { noAlloc.stale(if (it % 3 == 0) 96 else 64, 64, eglSize) }
+    val allocatedBefore = threads.getThreadAllocatedBytes(Thread.currentThread().id)
+    repeat(20_000) { noAlloc.stale(if (it % 3 == 0) 96 else 64, 64, eglSize) }
+    check(threads.getThreadAllocatedBytes(Thread.currentThread().id) - allocatedBefore < 1024)
+    // An embedder session outlives the view's use of it, so an atlas the view bound is unbound
+    // before the session is replaced or the view is destroyed, ahead of any surface detach.
+    val replacedBinding = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false }
+    replacedBinding.attachNativeSession(5L, takeOwnership = false)
+    check(replacedBinding.setImageAtlas(77L) == 0)
+    replacedBinding.boundSessionImage = 81L
+    replacedBinding.destroy()
+    check(replacedBinding.boundSessionImage == 81L)
+
+    val borrowedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    check(borrowedImage.setImageAtlas(77L) == -1 && borrowedImage.pendingImageAtlas == 0L)
+    borrowedImage.attachNativeSession(5L, takeOwnership = false)
+    check(borrowedImage.surfaceAttached && borrowedImage.setImageAtlas(77L) == 0)
+    borrowedImage.attachNativeSession(5L, takeOwnership = false) // Same session: nothing relinquished.
+    check(borrowedImage.sessionCalls == listOf("image 5 77"))
+    borrowedImage.attachNativeSession(6L, takeOwnership = false)
+    check(borrowedImage.sessionCalls == listOf("image 5 77", "image 5 0", "detach 5"))
+    check(borrowedImage.surfaceAttached && borrowedImage.setImageAtlas(78L) == 0)
+    borrowedImage.destroy()
+    check(borrowedImage.nativeHandle == 0L && borrowedImage.sessionCalls ==
+        listOf("image 5 77", "image 5 0", "detach 5", "image 6 78", "image 6 0", "detach 6"))
+
+    // Surface loss detaches the session but keeps its binding, so relinquishing it later still unbinds.
+    val detachedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    detachedImage.attachNativeSession(5L, takeOwnership = false)
+    check(detachedImage.setImageAtlas(77L) == 0)
+    detachedImage.surfaceDestroyed(detachedImage.holder)
+    check(detachedImage.sessionCalls == listOf("image 5 77", "detach 5"))
+    detachedImage.attachNativeSession(0L)
+    check(detachedImage.sessionRemoved && detachedImage.sessionCalls == listOf("image 5 77", "detach 5", "image 5 0"))
+    val detachedDestroy = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    detachedDestroy.attachNativeSession(5L, takeOwnership = false)
+    check(detachedDestroy.setImageAtlas(77L) == 0)
+    detachedDestroy.surfaceDestroyed(detachedDestroy.holder)
+    detachedDestroy.destroy()
+    check(detachedDestroy.sessionCalls == listOf("image 5 77", "detach 5", "image 5 0"))
+
+    // Bindings the view did not install are the embedder's: reusing a session, an explicit unbind
+    // through the view or a rejected bind leaves nothing for the view to unbind.
+    val reusedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    reusedImage.attachNativeSession(5L, takeOwnership = false)
+    check(reusedImage.setImageAtlas(77L) == 0)
+    reusedImage.attachNativeSession(6L, takeOwnership = false)
+    reusedImage.attachNativeSession(5L, takeOwnership = false)
+    reusedImage.attachNativeSession(6L, takeOwnership = false)
+    reusedImage.destroy()
+    check(reusedImage.sessionCalls ==
+        listOf("image 5 77", "image 5 0", "detach 5", "detach 6", "detach 5", "detach 6"))
+    val unboundImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    unboundImage.attachNativeSession(5L, takeOwnership = false)
+    check(unboundImage.setImageAtlas(77L) == 0 && unboundImage.setImageAtlas(0L) == 0)
+    unboundImage.destroy()
+    check(unboundImage.sessionCalls == listOf("image 5 77", "image 5 0", "detach 5"))
+    val rejectedImage = ResizeProbe().apply { nativeHandle = 0L; ownsNativeSession = false; surfaceAttached = false }
+    rejectedImage.attachNativeSession(5L, takeOwnership = false)
+    rejectedImage.imageAtlasAccepted = false
+    check(rejectedImage.setImageAtlas(77L) == -1)
+    rejectedImage.imageAtlasAccepted = true
+    rejectedImage.attachNativeSession(6L, takeOwnership = false)
+    check(rejectedImage.sessionCalls == listOf("image 5 77", "detach 5"))
+
+    // A view-owned session is destroyed with its binding. Once handed back as borrowed, the binding
+    // the view installed at creation is unbound before the session is relinquished.
+    val ownedImage = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false; pendingImageAtlas = 77L }
+    check(ownedImage.ensureNativeSession(96, 64, 1f) == 10L)
+    ownedImage.destroy()
+    check(ownedImage.sessionCalls == listOf("image 10 77", "destroy 10"))
+    val lentImage = ResizeProbe().apply { nativeHandle = 0L; surfaceAttached = false; pendingImageAtlas = 77L }
+    check(lentImage.ensureNativeSession(96, 64, 1f) == 10L)
+    lentImage.attachNativeSession(10L, takeOwnership = false)
+    lentImage.attachNativeSession(0L)
+    check(lentImage.sessionCalls == listOf("image 10 77", "image 10 0", "detach 10"))
     println("PASS redraw tickets, admission retry, teardown guard, session replacement and reattach, explicit repair, GPU timeout, slow swap acknowledgement, stall recovery, legacy GPU policy, CPU legacy, API 25 UI budget, nonblocking retirement")
 }

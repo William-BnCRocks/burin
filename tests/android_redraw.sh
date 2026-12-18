@@ -46,6 +46,8 @@ fi
     sed -n '/^    private fun resizeToObservedViewport(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    fun attachNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/^    fun destroy(/,/^    }$/p' hosts/android/BurinHostView.kt
+    sed -n '/^    fun setImageAtlas(/,/^    }$/p' hosts/android/BurinHostView.kt
     sed -n '/^    private fun ensureNativeSession(/,/^    }$/p' hosts/android/BurinHostView.kt |
         sed 's/private fun/fun/'
     sed -n '/^    private fun observeSurface(/,/^    }$/p' hosts/android/BurinHostView.kt |
@@ -140,6 +142,7 @@ fi
     sed -n '/^internal enum class BurinCpuPresentResult {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^internal class BurinRedrawCompletions {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^internal fun burinClampFrame(/,/^}$/p' hosts/android/BurinHostView.kt
+    sed -n '/^internal class BurinBufferCycle {/,/^}$/p' hosts/android/BurinHostView.kt
     sed -n '/^fun main()/,$p' tests/android_redraw.kt
 } > "$tmp/Redraw.kt"
 "$compiler" "$tmp/Redraw.kt" -d "$tmp/tests.jar"

@@ -414,6 +414,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private val imageAtlasMeta = IntArray(4)
     // Binding requested before the view created its own session; applied once on creation.
     private var pendingImageAtlas: Long = 0L
+    // Non-zero atlas this view bound to the current session. An embedder session outlives the
+    // view's use of it, and surface detach keeps its binding, so it is unbound when relinquished.
+    private var installedImageAtlas: Long = 0L
     private var surfacePxWidth: Int = 1
     private var surfacePxHeight: Int = 1
     private var surfaceDpr: Float = 1f
@@ -531,10 +534,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
             if (prev != 0L) {
                 if (ownsNativeSession) {
                     nativeDestroy(prev)
-                } else if (surfaceAttached) {
-                    nativeSurfaceDetach(prev)
+                } else {
+                    if (installedImageAtlas != 0L) nativeReleaseImageAtlas(prev, installedImageAtlas)
+                    if (surfaceAttached) nativeSurfaceDetach(prev)
                 }
             }
+            installedImageAtlas = 0L
             surfaceAttached = false
             // Atlas generation numbers belong to one native session.
             gpuRenderer?.retire()
@@ -566,7 +571,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             nativeHandle = nativeCreateWithMode(logicalW, logicalH, dpr, preferGpuInstanced && !requiresSyncRedrawCpu())
             ownsNativeSession = true
             if (nativeHandle != 0L && pendingImageAtlas != 0L) {
-                nativeSetImageAtlas(nativeHandle, pendingImageAtlas)
+                if (nativeSetImageAtlas(nativeHandle, pendingImageAtlas) == 0) installedImageAtlas = pendingImageAtlas
                 pendingImageAtlas = 0L
             }
         }
@@ -764,10 +769,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
             nativeHandle = 0L
             if (ownsNativeSession) {
                 nativeDestroy(handle)
-            } else if (wasAttached) {
-                nativeSurfaceDetach(handle)
+            } else {
+                if (installedImageAtlas != 0L) nativeReleaseImageAtlas(handle, installedImageAtlas)
+                if (wasAttached) nativeSurfaceDetach(handle)
             }
         }
+        installedImageAtlas = 0L
     }
 
     fun onLifecycle(lifecycleState: Int) {
@@ -988,8 +995,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * which borrows it and never destroys it. Mutate it only on this view's thread; any bind,
      * unbind or generation change repaints on the next frame. GPU frames upload a copied snapshot,
      * so the atlas may be destroyed once unbound, after [destroy], or after [attachNativeSession]
-     * replaces the session; a new session starts unbound. Before this view creates its own session
-     * the binding is held and applied to that session once; attaching an embedder session drops it.
+     * replaces the session; a new session starts unbound. Surface detach keeps the binding, so an
+     * embedder session this view relinquishes, even one already detached, first has the atlas bound
+     * through this view unbound; bindings this view did not install are left to the embedder.
+     * Before this view creates its own session the binding is held and applied to that session
+     * once; attaching an embedder session drops it.
      * Returns 0, or -1 when no session exists or will be created by this view.
      */
     fun setImageAtlas(imageAtlasHandle: Long): Int {
@@ -1001,7 +1011,10 @@ class BurinHostView(context: Context) : SurfaceView(context),
         }
         pendingImageAtlas = 0L
         val rc = nativeSetImageAtlas(handle, imageAtlasHandle)
-        if (rc == 0) markRedrawPending()
+        if (rc == 0) {
+            installedImageAtlas = imageAtlasHandle
+            markRedrawPending()
+        }
         return rc
     }
 
@@ -1679,6 +1692,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         outMeta: IntArray
     ): Int
     external fun nativeSetImageAtlas(handle: Long, imageAtlas: Long): Int
+    private external fun nativeReleaseImageAtlas(handle: Long, expected: Long)
     external fun nativeCopyImageAtlasIfChanged(
         handle: Long,
         lastBinding: Int,
@@ -2044,9 +2058,13 @@ private class BurinGles3Renderer {
     private val emptyImagePixel: ByteBuffer = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
     private var atlasWidth: Int = 1024
     private var atlasHeight: Int = 1024
-    // Target size whose stale back buffer drawFrame already presented once.
-    private var cycledWidth: Int = 0
-    private var cycledHeight: Int = 0
+    // Size checks belong to the EGL surface: release() resets them, so a new surface re-checks.
+    private val bufferCycle = BurinBufferCycle()
+    // Created once; reads the current display and surface on each call.
+    private val querySurfaceSize = BurinBufferCycle.SizeQuery { out ->
+        EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, out, 0) &&
+            EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, out, 1)
+    }
 
     private var uViewport: Int = -1
     private var uGlyphAtlas: Int = -1
@@ -2221,16 +2239,9 @@ private class BurinGles3Renderer {
         if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return false
         // An EGL that dequeues the next buffer inside swap (the Android emulator's) hands the
         // first frame after a resize a buffer of the old size, which the compositor crops.
-        // Present the frame top-aligned in it once per target size, then draw a fresh buffer.
-        val size = IntArray(2)
-        if ((cycledWidth != pxW || cycledHeight != pxH) &&
-            EGL14.eglQuerySurface(display, surface, EGL14.EGL_WIDTH, size, 0) &&
-            EGL14.eglQuerySurface(display, surface, EGL14.EGL_HEIGHT, size, 1) &&
-            (size[0] != pxW || size[1] != pxH)
-        ) {
-            cycledWidth = pxW
-            cycledHeight = pxH
-            encodeFrame(size[1] - pxH, pxW, pxH, logicalW, logicalH, instances, instanceCount)
+        // Present the frame top-aligned in it once per target change, then draw a fresh buffer.
+        if (bufferCycle.stale(pxW, pxH, querySurfaceSize)) {
+            encodeFrame(bufferCycle.bufferHeight - pxH, pxW, pxH, logicalW, logicalH, instances, instanceCount)
             if (!EGL14.eglSwapBuffers(display, surface)) return false
         }
         encodeFrame(0, pxW, pxH, logicalW, logicalH, instances, instanceCount)
@@ -2369,6 +2380,7 @@ private class BurinGles3Renderer {
         }
         fences.fill(0L)
         nextSlot = 0
+        bufferCycle.reset()
         program = 0
         vao = 0
         instanceVbo = 0
@@ -2427,6 +2439,40 @@ private class BurinGles3Renderer {
                 }
             }
         }
+    }
+}
+
+/**
+ * Decides, per EGL surface, when drawFrame must present one extra frame into a back buffer of
+ * the previous size. Each target size is queried once after it becomes the target, whether its
+ * buffer turned out stale or not, so returning to an earlier stale size is checked again. A
+ * failed query decides nothing and is retried on the next frame. Allocates nothing per frame.
+ */
+internal class BurinBufferCycle {
+    fun interface SizeQuery { fun query(out: IntArray): Boolean }
+
+    private val size = IntArray(2)
+    private var checkedWidth = 0
+    private var checkedHeight = 0
+
+    /** Height of the stale buffer, valid after [stale] returned true. */
+    val bufferHeight: Int get() = size[1]
+
+    fun stale(pxW: Int, pxH: Int, query: SizeQuery): Boolean {
+        if (checkedWidth == pxW && checkedHeight == pxH) return false
+        if (!query.query(size)) {
+            // An intervening target may have received a new buffer despite the failed query.
+            reset()
+            return false
+        }
+        checkedWidth = pxW
+        checkedHeight = pxH
+        return size[0] != pxW || size[1] != pxH
+    }
+
+    fun reset() {
+        checkedWidth = 0
+        checkedHeight = 0
     }
 }
 
