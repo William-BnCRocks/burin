@@ -189,6 +189,16 @@ pub const Style = struct {
         inline for (@typeInfo(Style).@"struct".field_names) |f| {
             if (@field(overrides, f)) |v| @field(result, f) = v;
         }
+        // Hover declarations cascade independently, just like the resting state.
+        if (base.hover) |prior| {
+            if (overrides.hover) |next| {
+                var merged = prior;
+                inline for (@typeInfo(Hover).@"struct".field_names) |f| {
+                    if (@field(next, f)) |v| @field(merged, f) = v;
+                }
+                result.hover = merged;
+            }
+        }
         return result;
     }
 };

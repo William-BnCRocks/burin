@@ -1606,7 +1606,10 @@ test "typed hover and underline styles preserve focus and unstyled host defaults
     var out = Writer.fixed(&buf);
     const app: ui.App = .{
         .name = "Catalogue",
-        .styles = &.{.{ .role = .link, .style = .{ .underline = false, .hover = .{ .foreground = 0x117755ff } } }},
+        .styles = &.{
+            .{ .role = .link, .style = .{ .underline = false, .hover = .{ .foreground = 0x117755ff, .underline = true } } },
+            .{ .role = .link, .style = .{ .hover = .{ .background = 0x00000000 } } },
+        },
         .pages = &.{.{ .title = "Index", .path = "/", .children = &.{
             .{ .link = .{ .id = 1, .path = "/", .label = "Index", .style = .{ .underline = true, .hover = .{ .foreground = 0x102030ff, .underline = false } } } },
             .{ .form = .{ .action = "/save", .children = &.{
@@ -1616,9 +1619,9 @@ test "typed hover and underline styles preserve focus and unstyled host defaults
     };
     try stylesheet(app, &out);
     for ([_]Text{
-        ":is(.burin a):hover{color:#117755ff;}",
+        ":is(.burin a):hover{color:#117755ff;background-color:#00000000;text-decoration-line:underline;}",
         "text-decoration-line:underline;",
-        "[data-burin-id=\"1\"]:hover{color:#102030ff;text-decoration-line:none;}",
+        "[data-burin-id=\"1\"]:hover{color:#102030ff;background-color:#00000000;text-decoration-line:none;}",
         "[data-burin-style=\"0-1\"]:hover{box-shadow:none;background-color:#deadbeff;}",
         "button:hover { box-shadow: 0 0 0 2px",
         ".burin :focus-visible { outline: var(--burin-focus-ring,",

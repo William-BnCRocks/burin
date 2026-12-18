@@ -798,6 +798,12 @@ const Oversized = struct {
         project(example) catch return .{ items.len + 1, strings.len + 1 };
         return .{ used, pos };
     }
+    fn projected(id: u32) !*const Element {
+        for (items[0..used]) |*element| {
+            if (element.id == id) return element;
+        }
+        return error.MissingControl;
+    }
     /// Mount narrow with focus, an edit and an open palette, reject 800,
     /// then accept 800 once the wide group shrinks to `fit` texts of `bytes`.
     /// Returns the records and string bytes of that accepted projection.
@@ -819,7 +825,9 @@ const Oversized = struct {
         @memcpy(text_before[0..strings_used], strings[0..strings_used]);
         var layout_before: [16]Layout = undefined;
         @memcpy(layout_before[0..records], layouts[0..records]);
-        const family = burin_ui_font_family(&items[5]);
+        const link = try projected(1);
+        const query = try projected(2);
+        const family = burin_ui_font_family(link);
         const palette = .{ c.mode, c.count, c.selected, c.opener, c.activation, c.viewport_width };
 
         try t.expectError(error.Capacity, resize(example, 800));
@@ -832,9 +840,11 @@ const Oversized = struct {
         try t.expectEqualSlices(Element, before[0..records], items[0..records]);
         try t.expectEqualSlices(u8, text_before[0..strings_used], strings[0..strings_used]);
         try t.expectEqualSlices(Layout, layout_before[0..records], layouts[0..records]);
-        try t.expectEqualStrings("Narrow", std.mem.span(items[5].text));
-        try t.expectEqualStrings("kept", std.mem.span(items[6].value));
-        try t.expectEqual(family, burin_ui_font_family(&items[5]));
+        try t.expectEqual(link, try projected(1));
+        try t.expectEqual(query, try projected(2));
+        try t.expectEqualStrings("Narrow", std.mem.span(link.text));
+        try t.expectEqualStrings("kept", std.mem.span(query.value));
+        try t.expectEqual(family, burin_ui_font_family(link));
 
         // The narrow tree stays interactive and a later fitting width applies.
         try t.expectEqual(1, c.event(example, &state, 4, 0, ""));
@@ -848,7 +858,7 @@ const Oversized = struct {
         try t.expectEqual(ui.Role.end, items[used - 1].role);
         try t.expectEqual(1, setViewportWidth(example, 400));
         try build(example);
-        try t.expectEqualStrings("again", std.mem.span(items[6].value));
+        try t.expectEqualStrings("again", std.mem.span((try projected(2)).value));
         return accepted;
     }
 };

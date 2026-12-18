@@ -23,6 +23,7 @@ pub const app: ui.App = .{
     .panel_collapse_below = 768,
     .tokens = .{ .paper = stationery.parchment, .panel = stationery.mint, .accent = stationery.stamp },
     .styles = &.{
+        .{ .role = .link, .style = .{ .underline = false, .hover = .{ .underline = true } } },
         .{ .role = .submit, .style = .{ .radius = 14 } },
         .{ .role = .app, .style = .{ .padding = 20 } },
         .{ .role = .panel, .style = .{ .radius = 18 } },
