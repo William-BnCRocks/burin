@@ -5,7 +5,7 @@ Keep it out of production builds.
 
 For a working demonstration, run
 
-    zig build etch-preview-serve -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false
+    zig build etch-preview-serve "-Dcomponent-app=tests/etch_preview_fixture.zig" -Dsluice=false
 
 Open the printed address. Edit **Title** in the wide pane, **Note** in the middle pane and **Keep**
 in the narrow pane. All three views update. Choose a color, then switch to the 859, 860 and 861 pixel
@@ -20,7 +20,7 @@ tester reports a mismatch. [The hosted four-pane example](README.md#live-browser
 
 ## Run locally
 
-    zig build etch-preview-serve -Dcomponent-app=examples/navigation.zig -Dsluice=false -j1
+    zig build etch-preview-serve "-Dcomponent-app=examples/navigation.zig" -Dsluice=false -j1
 
 Omit `-Dcomponent-app` for the same navigation example. Open the printed URL,
 normally `http://127.0.0.1:8080/_burin/tester`. Add `-Detch-port=0` for a free
@@ -33,7 +33,7 @@ are allowed and do not change which static file is served.
 
 ## Build files only
 
-    zig build etch-preview -Dcomponent-app=examples/navigation.zig -Dsluice=false -j1
+    zig build etch-preview "-Dcomponent-app=examples/navigation.zig" -Dsluice=false -j1
 
 `-Dcomponent-app` accepts any Zig source exporting a `ui.App` and defaults to
 `examples/navigation.zig`. The step writes `zig-out/etch-preview`:

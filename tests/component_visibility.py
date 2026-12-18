@@ -1,7 +1,7 @@
 """Chromium coverage for generated HTML and Wasm command visibility.
 
 Build first with:
-    zig build navigation -Dcomponent-app=examples/visibility.zig -Dout-dir=visibility -Dsluice=false -j1
+    zig build navigation "-Dcomponent-app=examples/visibility.zig" -Dout-dir=visibility -Dsluice=false -j1
 """
 import os
 from pathlib import Path

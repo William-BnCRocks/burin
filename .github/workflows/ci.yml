@@ -294,7 +294,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\layout-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          zig build components -Dcomponent-app=examples/visibility.zig -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix visibility-out
+          zig build components "-Dcomponent-app=examples/visibility.zig" -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix visibility-out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           zig cc -target x86_64-windows-gnu -Os -Iinclude tests/components_windows_visibility.c visibility-out/lib/burin-components.lib -luser32 -lgdi32 -o visibility-test.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

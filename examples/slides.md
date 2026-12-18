@@ -8,9 +8,9 @@ content such as **Study tip** outside the overlapping layers.
 From the repository root with Zig 0.17.1 and Node available, run
 
 ```sh
-zig build navigation -Dcomponent-app=examples/slides.zig -Dout-dir=slides -Dbase-path=./ -Dsluice=false -j1
-zig build verify-wasm -Dcomponent-app=examples/slides.zig -Dsluice=false -j1
-zig build components -Dcomponent-app=examples/slides.zig -Dsluice=false -j1
+zig build navigation "-Dcomponent-app=examples/slides.zig" -Dout-dir=slides "-Dbase-path=./" -Dsluice=false -j1
+zig build verify-wasm "-Dcomponent-app=examples/slides.zig" -Dsluice=false -j1
+zig build components "-Dcomponent-app=examples/slides.zig" -Dsluice=false -j1
 ```
 
 Open `zig-out/slides/index.html` directly. The generated stylesheet advances

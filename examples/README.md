@@ -7,7 +7,7 @@ Run these commands from the repository root with Zig 0.17.1. For a named step in
 | I want to see | Start with | Command |
 | --- | --- | --- |
 | Four synchronized views of one app | [Adversarial Reality Compiler](#live-browser-demo) | [Open the live demo](https://william-bncrocks.github.io/burin/) |
-| One live HTML app in three linked Etch viewports | [Etch preview](etch_preview.md) and [swatch fixture](../tests/etch_preview_fixture.zig) | `zig build etch-preview-serve -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false` |
+| One live HTML app in three linked Etch viewports | [Etch preview](etch_preview.md) and [swatch fixture](../tests/etch_preview_fixture.zig) | `zig build etch-preview-serve "-Dcomponent-app=tests/etch_preview_fixture.zig" -Dsluice=false` |
 | A clickable single-file Wasm preview | [Browser previews](#browser-previews) | `zig build html-preview -Dsluice=false` |
 | One document at desktop and mobile widths | [Script-free site studies](../tests/site_studies.md) | `zig build site-studies -Dsluice=false -Doptimize=ReleaseFast` |
 | Multiple Etch viewers with independent delivery | [Peer snapshots and replay](../src/etch_fanout.zig) | `zig build test-etch -Dsluice=false` |
@@ -51,7 +51,7 @@ The source lives on [`gh-pages`](https://github.com/William-BnCRocks/burin/tree/
 
 ## Component apps
 
-Each file exports one `pub const app: ui.App`. Pass it with `-Dcomponent-app=examples/<file>.zig` to `navigation`, `verify-wasm`, `preview-bundle`, `preview-screenshots` or `components`. [preview.md](preview.md) covers portable folders, ZIP bundles and screenshots.
+Each file exports one `pub const app: ui.App`. Pass it with `"-Dcomponent-app=examples/<file>.zig"` to `navigation`, `verify-wasm`, `preview-bundle`, `preview-screenshots` or `components`. [preview.md](preview.md) covers portable folders, ZIP bundles and screenshots.
 
 | Source | Label | What it shows |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Native widget smoke tests for these apps live in [AndroidNavigationSmoke.java](.
 
 ### Viewport visibility
 
-Run `zig build etch-preview-serve -Dcomponent-app=examples/visibility.zig -Dsluice=false` and open the printed URL.
+Run `zig build etch-preview-serve "-Dcomponent-app=examples/visibility.zig" -Dsluice=false` and open the printed URL.
 At 390 logical pixels the draft stands alone. At 768 the sidebar and Compact option join it.
 At 1440 the inspector replaces Compact. Type into the draft or inspector and change viewport sizes.
 Each view projects the same edits. Use the [browser test](../tests/component_visibility.py) for actual submissions.

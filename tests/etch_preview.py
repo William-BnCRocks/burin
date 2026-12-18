@@ -1,4 +1,4 @@
-"""Run after zig build etch-preview -Dcomponent-app=tests/etch_preview_fixture.zig -Dsluice=false -j1."""
+"""Run after zig build etch-preview "-Dcomponent-app=tests/etch_preview_fixture.zig" -Dsluice=false -j1."""
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
