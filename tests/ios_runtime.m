@@ -453,6 +453,12 @@ static void LiveLifecycle(void *user, uint8_t state) {
 }
 
 @interface BurinRuntimeAppDelegate : UIResponder <UIApplicationDelegate>
+@end
+
+// The harness adopts the scene lifecycle (UIApplicationSceneManifest in
+// Info.plist). UIKit still posts the application-level background, foreground
+// and memory-warning notifications the host observes.
+@interface BurinRuntimeSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property(nonatomic, strong) UIWindow *window;
 @end
 
@@ -505,20 +511,33 @@ static void AfterForeground(void) {
     (void)application; (void)options;
     g_failures = [NSMutableArray array];
     g_transcript = [NSMutableString string];
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    return YES;
+}
+@end
+
+@implementation BurinRuntimeSceneDelegate {
+    BOOL _scheduled;
+}
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
+      options:(UISceneConnectionOptions *)options {
+    (void)session; (void)options;
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = [UIViewController new];
     self.window.rootViewController.view.backgroundColor = UIColor.blackColor;
     [self.window makeKeyAndVisible];
-    // Run-loop scheduled, not GCD: the checks spin nested run loops, and the
-    // serial main queue would not drain the host's completion blocks inside one.
-    // Wait for the actual active notification before starting the probes.
-    return YES;
 }
 
-
-- (void)applicationDidBecomeActive:(UIApplication *)application {
-    (void)application;
-    if (!g_life && !g_transcript.length) { [self performSelector:@selector(runAll) withObject:nil afterDelay:0.1]; return; }
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    (void)scene;
+    // Run-loop scheduled, not GCD: the checks spin nested run loops, and the
+    // serial main queue would not drain the host's completion blocks inside one.
+    // Wait for the actual active transition before starting the probes, once.
+    if (!_scheduled) {
+        _scheduled = YES;
+        [self performSelector:@selector(runAll) withObject:nil afterDelay:0.1];
+        return;
+    }
     if (g_life.backgrounded && !g_life.done) {
         g_life.done = YES;
         [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:NO block:^(NSTimer *timer) { (void)timer; AfterForeground(); }];
