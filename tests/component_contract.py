@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 
-APPS = ("examples/navigation.zig", "examples/departures.zig")
+APPS = ("examples/navigation.zig", "examples/departures.zig", "examples/templates/workspace.zig")
 ENTRIES = ("src/component_wasm.zig", "scripts/component_site.zig", "src/component_abi.zig")
 CORE = "src/components.zig"
 HOSTS = ("hosts/windows/burin_components.c", "hosts/linux/burin_components_gtk.c",
@@ -20,6 +20,16 @@ def audit(files):
         errors.append("closed framework palette")
     if not re.search(r'\btokens\s*:\s*\?Tokens\s*=\s*null\b', model):
         errors.append("tokens must be optional")
+    # The app name stays opt-in text. Legacy navigation and panel stay opt-in.
+    flat = re.sub(r'\s+', '', model)
+    if 'show_name:bool=false,' not in flat:
+        errors.append("implicit shell default")
+    if 'navigation:[]constLink=&.{},' not in flat or 'panel:[]constNode=&.{},' not in flat:
+        errors.append("legacy opt-in removed")
+    # Templates are copied and edited, never forked per platform.
+    for path in files:
+        if path.startswith("examples/templates/") and not path.endswith(".md") and path not in APPS:
+            errors.append("platform-specific template " + path)
 
     build = re.sub(r'\s+', '', files["build.zig"])
     for path in ENTRIES:
@@ -46,7 +56,9 @@ def audit(files):
             errors.append("platform-specific UI in " + path)
         if len(re.findall(r'\bpub\s+const\s+app\s*:\s*ui\.App\b', source)) != 1:
             errors.append("missing shared app in " + path)
-        labels.update(re.findall(r'\.(?:name|title|label|path|action)\s*=\s*"([^"]{4,})"', source))
+        # Template form field names are wire names, not visible copy.
+        fields = "title|label|path|action" if "templates/" in path else "name|title|label|path|action"
+        labels.update(re.findall(rf'\.(?:{fields})\s*=\s*"([^"]{{4,}})"', source))
     # Include new adapters too. Only distinctive app names and routes are
     # reserved outside the component adapters, not common words like "Send".
     identities = set()
@@ -64,6 +76,19 @@ def audit(files):
                 errors.append(f"app literal copied into {path}: {label}")
         if re.search(r'\bdata-theme\s*=|@tagName\(app\.theme\)', code):
             errors.append("palette identity leaked into " + path)
+    # Renderers draw app nodes. They add no header, launcher or brand of their
+    # own; typed palette buttons and app-authored nodes remain ordinary content.
+    for path in RENDERERS + ("src/components.css",):
+        code = re.split(r'(?m)^test\s+"', files[path])[0]
+        if re.search(r'<header\b|\bheader\s*[\w,{>)]', code):
+            errors.append("implicit header in " + path)
+        for line in code.splitlines():
+            if re.search(r'\bapp\.name\b', line) and 'show_name' not in line or \
+                    re.search(r'\bapp\.(?:commands|command_label)\b', line) and '"<' in line:
+                errors.append("implicit shell control in " + path)
+        for options in re.findall(r'pub const \w*Options = struct \{(.*?)\n\};', code, re.S):
+            if re.search(r'\w+\s*:\s*\??(?:Text|\[\]const u8)\b', options):
+                errors.append("private renderer option in " + path)
     return errors
 
 
@@ -74,6 +99,8 @@ def main():
         if path.is_file() and path.suffix.lower() in {
                 ".zig", ".m", ".mm", ".java", ".kt", ".swift", ".c", ".cpp", ".html", ".js", ".mjs"}:
             files[path.as_posix()] = path.read_text(encoding="utf8")
+    for path in Path("examples/templates").iterdir():
+        files[path.as_posix()] = path.read_text(encoding="utf8")
     errors = audit(files)
     if errors:
         raise SystemExit("\n".join(errors))
@@ -88,6 +115,16 @@ def main():
         (HOSTS[4], files[HOSTS[4]] + '\nbutton.setText("Inbox");', "app literal"),
         (ENTRIES[2], files[ENTRIES[2]] + '\nconst second = ui.App{ .pages = &.{} };', "local UI"),
         (ENTRIES[0], files[ENTRIES[0]] + '\nconst fork = ui.App{ .pages = &.{} };', "local UI"),
+        (CORE, files[CORE].replace("show_name: bool = false", "show_name: bool = true"), "implicit shell default"),
+        (CORE, files[CORE].replace("panel: []const Node = &.{},", ""), "legacy opt-in"),
+        (APPS[2], files[APPS[2]] + '\nconst web = @embedFile("workspace.html");', "platform-specific UI"),
+        ("examples/templates/workspace_ios.swift", 'Text("Today")', "platform-specific template"),
+        (RENDERERS[0], files[RENDERERS[0]].replace('writeAll("<nav>")', 'writeAll("<header><nav>")', 1), "implicit header"),
+        ("src/components.css", files["src/components.css"] + ".burin header b{font-weight:700}", "implicit header"),
+        (RENDERERS[0], files[RENDERERS[0]].replace('" data-burin-command-ui");', '" data-burin-command-ui");\n'
+         '    if (app.commands.len != 0) try out.writeAll("<button data-burin-commands=\\"launcher\\">");'), "implicit shell"),
+        (RENDERERS[1], files[RENDERERS[1]].replace("if (self.app.show_name) y +=", "y +="), "implicit shell"),
+        (RENDERERS[0], files[RENDERERS[0]].replace("fragments: bool = false,", "fragments: bool = false,\n    brand: Text = \"\","), "private renderer"),
     ]
     for path, mutant, reason in mutations:
         if not any(e.startswith(reason) for e in audit({**files, path: mutant})):
