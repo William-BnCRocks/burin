@@ -55,6 +55,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     private var lifecycleTerminated = false
     private var surfaceExists = false
     private var surfaceAttached = false
+    private var surfaceCpuOnly = false
     private var redrawPending = true
     private var cpuFallbackPending = false
     private var eglRetireStartedNs = 0L
@@ -66,11 +67,21 @@ class BurinHostView(context: Context) : SurfaceView(context),
         private set
     /**
      * Last non-fatal legacy synchronous redraw unavailability reason. GPU-selected
-     * `surfaceRedrawNeeded` records unavailability here and defers to async presentation
-     * without poisoning [presentationError] or stopping modern rendering.
+     * `surfaceRedrawNeeded` on API 26+ records unavailability here and defers to async
+     * presentation, and a recoverable CPU `surfaceRedrawNeeded` post outage past its
+     * 2s deadline records the timeout here while keeping normal frame callbacks alive
+     * without poisoning [presentationError].
      */
     var legacyRedrawError: String? = null
         private set
+
+    private fun requiresSyncRedrawCpu(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+    }
+
+    private fun isSurfaceCpuOnly(): Boolean {
+        return surfaceCpuOnly || requiresSyncRedrawCpu()
+    }
 
     private fun markRedrawPending() {
         redrawPending = true
@@ -120,6 +131,9 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val handle = nativeHandle
         if (handle == 0L || !surfaceExists || !surfaceAttached || lifecycleTerminated ||
             holder.surface?.isValid != true) return
+        if (isSurfaceCpuOnly() && nativeIsGpuMode(handle) == 1 &&
+            (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
+        ) return
         clearRecoveryState()
         if (lifecycleActive && !running) {
             running = true
@@ -143,13 +157,21 @@ class BurinHostView(context: Context) : SurfaceView(context),
     }
 
     // Callback2 acknowledges a synchronous redraw on return.
+    // - Android API < 26 lacks surfaceRedrawNeededAsync, so those surfaces are
+    //   admitted in CPU mode for their entire surface lifetime BEFORE EGL
+    //   ownership (explicitly rejecting if CPU mode is unavailable) and never
+    //   mix CPU and EGL producers on one Surface.
     // - CPU-selected sessions may post synchronously only after any predecessor
     //   EGL owner has safely retired and CPU framebuffer admission is valid.
-    // - GPU-selected sessions cannot safely cancel an in-flight native
-    //   eglSwapBuffers before surfaceDestroyed returns, and lockCanvas connects
-    //   a CPU producer until Surface destruction (preventing later GLES on the
-    //   same Surface per AOSP SurfaceHolder/Canvas docs). Preserve GPU mode and
-    //   the async renderer, record synchronous unavailability in
+    //   A recoverable CPU lockCanvas/post outage past the 2s deadline bounds
+    //   blocking, records legacyRedrawError, preserves pending damage and async
+    //   completions, and resumes normal Choreographer callbacks without
+    //   poisoning presentationError.
+    // - GPU-selected sessions on API 26+ cannot safely cancel an in-flight
+    //   native eglSwapBuffers before surfaceDestroyed returns, and lockCanvas
+    //   connects a CPU producer until Surface destruction (preventing later
+    //   GLES on the same Surface per AOSP SurfaceHolder/Canvas docs). Preserve
+    //   GPU mode and the async renderer, record synchronous unavailability in
     //   legacyRedrawError, and request normal async invalidation without
     //   poisoning presentationError, stopping modern rendering, or canceling
     //   valid async redraw promises.
@@ -161,15 +183,22 @@ class BurinHostView(context: Context) : SurfaceView(context),
         markRedrawPending()
         val handle = nativeHandle
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-        fun live() = running && lifecycleActive && surfaceExists && surfaceAttached &&
-            presentationError == null && nativeHandle == handle &&
-            holder.surface.isValid && !Thread.currentThread().isInterrupted && System.nanoTime() < deadline
-        fun abort() = failPresentation(
-            if (Thread.currentThread().isInterrupted) "Legacy redraw interrupted"
-            else if (System.nanoTime() >= deadline) "Legacy redraw watchdog expired"
-            else "Legacy redraw surface or session ended")
+        fun sessionLive() = running && lifecycleActive && surfaceExists && surfaceAttached &&
+            presentationError == null && nativeHandle == handle && holder.surface.isValid
+        fun live() = sessionLive() && !Thread.currentThread().isInterrupted && System.nanoTime() < deadline
+        fun abortFatal() {
+            if (Thread.currentThread().isInterrupted) {
+                failPresentation("Legacy redraw interrupted")
+            } else if (nativeHandle == handle && surfaceExists && surfaceAttached &&
+                running && lifecycleActive && presentationError == null && !holder.surface.isValid
+            ) {
+                failPresentation("Presentation surface became invalid")
+            } else if (sessionLive() && System.nanoTime() >= deadline) {
+                failPresentation("Legacy redraw watchdog expired")
+            }
+        }
         if (handle == 0L || !live()) {
-            if (Thread.currentThread().isInterrupted) abort()
+            if (Thread.currentThread().isInterrupted) failPresentation("Legacy redraw interrupted")
             return
         }
 
@@ -185,13 +214,27 @@ class BurinHostView(context: Context) : SurfaceView(context),
         // on_frame can select either renderer. Decide after stepping rather than
         // from the mode before the callback.
         if (nativeIsGpuMode(handle) == 1) {
-            legacyRedrawError = "Synchronous legacy redraw is unavailable in GPU mode; deferred to async presentation"
-            markRedrawPending()
-            return
+            if (!isSurfaceCpuOnly()) {
+                legacyRedrawError = "Synchronous legacy redraw is unavailable in GPU mode; deferred to async presentation"
+                markRedrawPending()
+                return
+            }
+            if (!fallbackToCpu(handle, "Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")) {
+                return
+            }
+            if (nativeStepFrame(handle, 0L) < 0) {
+                failPresentation("Legacy frame preparation failed")
+                return
+            }
+            if (nativeIsGpuMode(handle) == 1) {
+                failPresentation("Application selected GPU again before CPU fallback was presented")
+                return
+            }
+            redrawPending = nativeTakeDamage(handle, redrawPending)
         }
 
         while (live() && gpuRenderer?.retireWithin(100) == false) {}
-        if (!live()) { abort(); return }
+        if (!live()) { abortFatal(); return }
         gpuRenderer = null
         eglRetireStartedNs = 0L
         clearGpuWaitState()
@@ -211,7 +254,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
                 break
             }
         }
-        abort()
+        if (Thread.currentThread().isInterrupted || !sessionLive()) {
+            abortFatal()
+            return
+        }
+        legacyRedrawError = "Legacy CPU synchronous redraw timed out; deferred to frame callbacks"
+        markRedrawPending()
+        Choreographer.getInstance().removeFrameCallback(this)
+        Choreographer.getInstance().postFrameCallback(this)
     }
 
     private var cumulativePinchScale: Float = 1.0f
@@ -356,7 +406,15 @@ class BurinHostView(context: Context) : SurfaceView(context),
         if (sessionHandle == 0L) {
             running = false
             Choreographer.getInstance().removeFrameCallback(this)
-        } else if (prev != sessionHandle && liveSurface && lifecycleActive && !lifecycleTerminated && !running) {
+            return
+        }
+        if (prev != sessionHandle && liveSurface && isSurfaceCpuOnly() && nativeIsGpuMode(sessionHandle) == 1 &&
+            (nativeSetGpuMode(sessionHandle, false) != 0 || nativeIsGpuMode(sessionHandle) == 1)
+        ) {
+            failPresentation("Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")
+            return
+        }
+        if (prev != sessionHandle && liveSurface && lifecycleActive && !lifecycleTerminated && !running) {
             running = true
             lastFrameNs = System.nanoTime()
             Choreographer.getInstance().postFrameCallback(this)
@@ -370,7 +428,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
 
     private fun ensureNativeSession(logicalW: Int, logicalH: Int, dpr: Float): Long {
         if (nativeHandle == 0L) {
-            nativeHandle = nativeCreateWithMode(logicalW, logicalH, dpr, preferGpuInstanced)
+            nativeHandle = nativeCreateWithMode(logicalW, logicalH, dpr, preferGpuInstanced && !requiresSyncRedrawCpu())
             ownsNativeSession = true
         }
         return nativeHandle
@@ -380,6 +438,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val dpr = resources.displayMetrics.density.coerceAtLeast(1.0f)
         val logicalW = (pxWidth / dpr).toInt().coerceAtLeast(1)
         val logicalH = (pxHeight / dpr).toInt().coerceAtLeast(1)
+        val cpuOnly = requiresSyncRedrawCpu()
+        surfaceCpuOnly = cpuOnly
         val handle = if (nativeHandle != 0L) nativeHandle
             else if (ownsNativeSession) ensureNativeSession(logicalW, logicalH, dpr)
             else 0L
@@ -392,6 +452,16 @@ class BurinHostView(context: Context) : SurfaceView(context),
             failPresentation("Native surface attachment was rejected")
             return
         }
+        gpuRenderer?.release()
+        gpuRenderer = null
+        clearRecoveryState()
+        if (cpuOnly && nativeIsGpuMode(handle) == 1 &&
+            (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
+        ) {
+            nativeSurfaceDetach(handle)
+            failPresentation("Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")
+            return
+        }
         surfaceAttached = true
         fbWidth = logicalW
         fbHeight = logicalH
@@ -402,10 +472,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
             nativeLoadSystemFonts(handle)
             systemFontsLoaded = true
         }
-        gpuRenderer?.release()
-        gpuRenderer = null
-        clearRecoveryState()
-        val wantGpu = preferGpuInstanced || nativeIsGpuMode(handle) == 1
+        val wantGpu = !cpuOnly && (preferGpuInstanced || nativeIsGpuMode(handle) == 1)
         if (wantGpu) {
             if (!initGpuRenderer(handle, holder.surface)) {
                 if (!fallbackToCpu(handle)) return
@@ -435,6 +502,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
         clearRecoveryState()
         surfaceExists = true
         surfaceAttached = false
+        surfaceCpuOnly = requiresSyncRedrawCpu()
         admitSurface(holder, width, height)
     }
 
@@ -455,6 +523,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
             failPresentation("Native surface resize was rejected")
             return
         }
+        if (isSurfaceCpuOnly() && nativeIsGpuMode(handle) == 1 &&
+            (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
+        ) {
+            failPresentation("Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")
+            return
+        }
         surfacePxWidth = width.coerceAtLeast(1)
         surfacePxHeight = height.coerceAtLeast(1)
         fbWidth = logicalW
@@ -473,6 +547,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceExists = false
         surfaceAttached = false
+        surfaceCpuOnly = false
         running = false
         eglRetireStartedNs = 0L
         clearGpuWaitState()
@@ -497,6 +572,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
     fun destroy() {
         surfaceExists = false
         surfaceAttached = false
+        surfaceCpuOnly = false
         running = false
         eglRetireStartedNs = 0L
         clearGpuWaitState()
@@ -537,6 +613,11 @@ class BurinHostView(context: Context) : SurfaceView(context),
             running = false
             if (lifecycleState == LIFECYCLE_TERMINATED) redrawCompletions.cancel()
             Choreographer.getInstance().removeFrameCallback(this)
+        } else if (handle != 0L && surfaceExists && surfaceAttached && presentationError == null &&
+            isSurfaceCpuOnly() && nativeIsGpuMode(handle) == 1 &&
+            (nativeSetGpuMode(handle, false) != 0 || nativeIsGpuMode(handle) == 1)
+        ) {
+            failPresentation("Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")
         } else if (lifecycleState == LIFECYCLE_FOREGROUND && !running && surfaceExists && surfaceAttached &&
             presentationError == null && holder.surface?.isValid == true && handle != 0L) {
             running = true
@@ -593,7 +674,12 @@ class BurinHostView(context: Context) : SurfaceView(context),
         val surface = holder.surface
         if (surface != null && surface.isValid) {
             val nativeGpu = nativeIsGpuMode(handle) == 1
-            if (nativeGpu && gpuRenderer?.retiring != true) {
+            if (nativeGpu && isSurfaceCpuOnly()) {
+                clearGpuWaitState()
+                if (!fallbackToCpu(handle, "Synchronous redraw on Android API < 26 requires CPU mode, which was rejected")) {
+                    return
+                }
+            } else if (nativeGpu && gpuRenderer?.retiring != true) {
                 eglRetireStartedNs = 0L
                 if (gpuRenderer == null && !initGpuRenderer(handle, surface)) {
                     clearGpuWaitState()
@@ -648,6 +734,7 @@ class BurinHostView(context: Context) : SurfaceView(context),
                     redrawPending = !presentCurrentFramebuffer(handle)
                     if (!redrawPending) {
                         cpuFallbackPending = false
+                        legacyRedrawError = null
                         redrawCompletions.presented(completion)
                     }
                 }
@@ -675,16 +762,19 @@ class BurinHostView(context: Context) : SurfaceView(context),
         return nativeLoadTtf(handle, weight, ttfBytes)
     }
 
-    private fun fallbackToCpu(handle: Long): Boolean {
+    private fun fallbackToCpu(
+        handle: Long,
+        reason: String = "GPU presentation failed and CPU fallback was rejected"
+    ): Boolean {
         gpuRenderer?.retire()
-        if (nativeSetGpuMode(handle, false) == 0) {
+        if (nativeSetGpuMode(handle, false) == 0 && nativeIsGpuMode(handle) == 0) {
             cpuFallbackPending = true
             redrawPending = true
             return true
         }
         // A GPU-sized viewport may exceed the CPU allocation budget. Stop
         // recreating EGL every tick and release framework redraw waiters.
-        failPresentation("GPU presentation failed and CPU fallback was rejected")
+        failPresentation(reason)
         return false
     }
 

@@ -85,6 +85,10 @@ private object Choreographer {
     fun postFrameCallback(callback: Any) { callbacks++ }
     fun removeFrameCallback(callback: Any) {}
 }
+private object Build {
+    object VERSION { var SDK_INT = 26 }
+    object VERSION_CODES { const val O = 26 }
+}
 private class Rect(val left: Int, val top: Int, val right: Int, val bottom: Int)
 private object Shader { enum class TileMode { CLAMP } }
 private class BitmapShader(b: Bitmap, x: Shader.TileMode, y: Shader.TileMode)
@@ -103,9 +107,14 @@ private class Canvas(val width: Int = 96, val height: Int = 64) {
 }
 private class PostHolder {
     var failLock = false
+    var nullLock = false
     var failPost = false
     var canvas = Canvas()
-    fun lockCanvas(): Canvas? { if (failLock) throw IllegalArgumentException("lost"); return canvas }
+    fun lockCanvas(): Canvas? {
+        if (failLock) throw IllegalArgumentException("lost")
+        if (nullLock) return null
+        return canvas
+    }
     fun unlockCanvasAndPost(canvas: Canvas) { if (failPost) throw IllegalArgumentException("lost") }
 }
 private class PostProbe {
@@ -141,6 +150,7 @@ private class ResizeProbe {
     var lifecycleActive = true
     var surfaceExists = true
     var surfaceAttached = true
+    var surfaceCpuOnly = false
     var ownsNativeSession = true
     var preferGpuInstanced = false
     var systemFontsLoaded = false
@@ -156,7 +166,10 @@ private class ResizeProbe {
     val LIFECYCLE_BACKGROUND = 2
     val LIFECYCLE_TERMINATED = 3
     val LIFECYCLE_FOREGROUND = 1
-    fun nativeOnLifecycle(handle: Long, state: Int) {}
+    var lifecycleSelectsGpu = false
+    fun nativeOnLifecycle(handle: Long, state: Int) {
+        if (lifecycleSelectsGpu) gpu = true
+    }
     fun nativeLoadSystemFonts(handle: Long) = 0
     fun nativeSetWindowInsets(h: Long, t: Float, r: Float, b: Float, l: Float, ib: Float, iv: Int) {}
     var a11yResets = 0
@@ -173,35 +186,48 @@ private class ResizeProbe {
     var running = true
     var lastFrameNs = 0L
     var accepted = true
+    var cpuModeAccepted: Boolean? = null
     var attachAccepted = true
+    var attachSelectsGpu = false
+    var resizeSelectsGpu = false
     var createAccepted = true
+    var lastCreatedGpuMode: Boolean? = null
     var nextCreatedHandle = 10L
     var attachCalls = 0
     var resizeCalls = 0
     var createdSessions = 0
+    var initGpuCalls = 0
     var gpu = false
     var initGpuOk = true
     var gpuRenderer: LegacyRenderer? = null
     val redrawCompletions = BurinRedrawCompletions()
     fun nativeCreateWithMode(w: Int, h: Int, scale: Float, gpuMode: Boolean): Long {
         createdSessions++
+        lastCreatedGpuMode = gpuMode
+        if (createAccepted) gpu = gpuMode
         return if (createAccepted) nextCreatedHandle++ else 0L
     }
     fun nativeSurfaceAttach(handle: Long, w: Int, h: Int, scale: Float): Int {
         attachCalls++
-        return if (attachAccepted) 0 else -1
+        if (!attachAccepted) return -1
+        if (attachSelectsGpu) gpu = true
+        return 0
     }
     fun nativeResize(handle: Long, w: Int, h: Int, scale: Float, orientation: Int): Int {
         resizeCalls++
-        return if (accepted) 0 else -1
+        if (!accepted) return -1
+        if (resizeSelectsGpu) gpu = true
+        return 0
     }
     fun nativeIsGpuMode(handle: Long) = if (gpu) 1 else 0
     fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int {
-        if (!accepted) return -1
+        val allow = if (!enabled) (cpuModeAccepted ?: accepted) else accepted
+        if (!allow) return -1
         gpu = enabled
         return 0
     }
     fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean {
+        initGpuCalls++
         if (!initGpuOk) return false
         gpuRenderer = LegacyRenderer()
         lastGpuPresentCount = 0L
@@ -217,6 +243,7 @@ private class FrameProbe {
     var lifecycleTerminated = false
     var surfaceExists = true
     var surfaceAttached = true
+    var surfaceCpuOnly = false
     var presentationError: String? = null
     var legacyRedrawError: String? = null
     var nativeHandle = 1L
@@ -236,7 +263,9 @@ private class FrameProbe {
     var lastA11yContentHash = 0L
     var a11yBindingGen = 0L
     var gpu = false
+    var gpuOnFirstFrame: Boolean? = null
     var gpuOnEveryFrame: Boolean? = null
+    var acceptCpuMode = true
     var gpuRenderer: LegacyRenderer? = null
     var steps = 0
     var stepResult = 1
@@ -252,7 +281,8 @@ private class FrameProbe {
     var posts = 0
     fun nativeStepFrame(handle: Long, dt: Long): Int {
         steps++
-        gpuOnEveryFrame?.let { gpu = it }
+        val selection = gpuOnEveryFrame ?: if (steps == 1) gpuOnFirstFrame else null
+        if (selection != null) gpu = selection
         if (stepProducesDamage) nativeDamage = true
         return stepResult
     }
@@ -266,7 +296,12 @@ private class FrameProbe {
     fun retireA11yVirtualBindings(generation: Long) {}
     fun sendAccessibilityEvent(kind: Int) {}
     fun nativeIsGpuMode(handle: Long) = if (gpu) 1 else 0
-    fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int { gpu = enabled; fallbacks++; return 0 }
+    fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int {
+        if (!enabled && !acceptCpuMode) return -1
+        gpu = enabled
+        fallbacks++
+        return 0
+    }
     fun initGpuRenderer(handle: Long, surface: LegacySurface): Boolean {
         created++
         if (failedInit) return false
@@ -324,6 +359,7 @@ private class LegacyProbe {
     var lifecycleActive = true
     var surfaceExists = true
     var surfaceAttached = true
+    var surfaceCpuOnly = false
     var copyReadyAt = 0L
     var created = 0
     var fallbacks = 0
@@ -349,8 +385,11 @@ private class LegacyProbe {
     fun retireA11yVirtualBindings(generation: Long) {}
     fun sendAccessibilityEvent(kind: Int) {}
     var steps = 0
+    var stepResult = 1
     var modeOnFirstStep: Boolean? = null
     var modeOnEveryStep: Boolean? = null
+    var acceptCpuMode = true
+    var onPresentAttempt: (() -> Unit)? = null
     var failInit = false
     var rejectInit = false
     fun nativeStepFrame(handle: Long, dt: Long): Int {
@@ -358,15 +397,22 @@ private class LegacyProbe {
         val selection = modeOnEveryStep ?: if (steps == 1) modeOnFirstStep else null
         if (selection != null) gpu = selection
         if (stepProducesDamage) nativeDamage = true
-        return 1
+        return stepResult
     }
     fun nativeTakeDamage(handle: Long, requested: Boolean): Boolean {
         val pending = requested || nativeDamage
         nativeDamage = false
         return pending
     }
+    fun nativeSetGpuMode(handle: Long, enabled: Boolean): Int {
+        if (!enabled) fallbacks++
+        if (!enabled && !acceptCpuMode) return -1
+        gpu = enabled
+        return 0
+    }
     fun presentCurrentFramebuffer(handle: Long): Boolean {
         check(!gpu)
+        onPresentAttempt?.invoke()
         if (System.nanoTime() < copyReadyAt) return false
         if (failures > 0) { failures--; return false }
         if (copy) posts++
@@ -389,14 +435,6 @@ private class LegacyProbe {
         lastGpuPresentCount = 0L
         return true
     }
-    fun fallbackToCpu(handle: Long): Boolean {
-        fallbacks++
-        gpu = false
-        cpuFallbackPending = true
-        redrawPending = true
-        gpuRenderer?.retired = true
-        return true
-    }
     fun presentGpuInstanced(handle: Long, renderer: LegacyRenderer): Boolean {
         check(gpu)
         if (renderer.state == BurinGles3Renderer.Admission.FAILED) return false
@@ -415,6 +453,9 @@ fun main() {
     post.holder.failLock = true
     check(!post.presentCurrentFramebuffer(1))
     post.holder.failLock = false
+    post.holder.nullLock = true
+    check(!post.presentCurrentFramebuffer(1))
+    post.holder.nullLock = false
     post.holder.failPost = true
     check(!post.presentCurrentFramebuffer(1))
     post.holder.failPost = false
@@ -941,13 +982,70 @@ fun main() {
     unadmittedLegacy.surfaceRedrawNeeded(unadmittedLegacy.holder)
     check(unadmittedLegacy.posts == 0 && unadmittedLegacy.steps == 0 && unadmittedLegacy.presentationError == null)
 
+    // Recoverable CPU legacy lockCanvas null beyond 2s bounds blocking, records
+    // legacyRedrawError, preserves pending damage and async completions, resumes
+    // normal callbacks, and allows later doFrame success without resize.
     val watchdog = LegacyProbe()
+    var watchdogDone = 0
     watchdog.copy = false
+    watchdog.redrawCompletions.request(Runnable { watchdogDone++ })
+    val watchdogCbBefore = Choreographer.callbacks
     val watchdogStart = System.nanoTime()
     watchdog.surfaceRedrawNeeded(watchdog.holder)
-    check(watchdog.posts == 0 && watchdog.error?.contains("watchdog") == true &&
-        !watchdog.nativeDamage && watchdog.redrawPending)
-    check(System.nanoTime() - watchdogStart >= TimeUnit.MILLISECONDS.toNanos(1900))
+    val watchdogElapsed = System.nanoTime() - watchdogStart
+    check(watchdogElapsed >= TimeUnit.MILLISECONDS.toNanos(1900) &&
+        watchdogElapsed < TimeUnit.MILLISECONDS.toNanos(5000))
+    check(watchdog.posts == 0 && watchdog.error == null && watchdog.presentationError == null &&
+        watchdog.legacyRedrawError != null && watchdog.running &&
+        !watchdog.nativeDamage && watchdog.redrawPending && watchdogDone == 0 &&
+        Choreographer.callbacks == watchdogCbBefore + 1)
+    watchdog.stepProducesDamage = false
+    watchdog.doFrame(1L)
+    check(watchdog.posts == 0 && watchdog.running && watchdog.presentationError == null &&
+        watchdog.legacyRedrawError != null && watchdog.redrawPending && watchdogDone == 0)
+    watchdog.copy = true
+    watchdog.doFrame(2L)
+    check(watchdog.posts == 1 && watchdog.running && watchdog.presentationError == null &&
+        watchdog.legacyRedrawError == null && !watchdog.redrawPending && watchdogDone == 1)
+    watchdog.doFrame(3L)
+    check(watchdog.posts == 1 && watchdog.running && watchdogDone == 1)
+
+    // Real fatal errors and teardown during CPU legacy redraw still terminate promptly.
+    val stepFailLegacy = LegacyProbe()
+    var stepFailDone = 0
+    stepFailLegacy.stepResult = -1
+    stepFailLegacy.redrawCompletions.request(Runnable { stepFailDone++ })
+    stepFailLegacy.surfaceRedrawNeeded(stepFailLegacy.holder)
+    check(stepFailLegacy.posts == 0 && stepFailLegacy.presentationError != null &&
+        !stepFailLegacy.running && stepFailDone == 1)
+
+    val invalidDuringLegacy = LegacyProbe()
+    var invalidDuringDone = 0
+    invalidDuringLegacy.copy = false
+    invalidDuringLegacy.redrawCompletions.request(Runnable { invalidDuringDone++ })
+    invalidDuringLegacy.onPresentAttempt = { invalidDuringLegacy.holder.surface.isValid = false }
+    val invalidStart = System.nanoTime()
+    invalidDuringLegacy.surfaceRedrawNeeded(invalidDuringLegacy.holder)
+    check(System.nanoTime() - invalidStart < TimeUnit.SECONDS.toNanos(1) &&
+        invalidDuringLegacy.posts == 0 && invalidDuringLegacy.presentationError != null &&
+        !invalidDuringLegacy.running && invalidDuringDone == 1)
+
+    val teardownDuringLegacy = LegacyProbe()
+    var teardownDuringDone = 0
+    teardownDuringLegacy.copy = false
+    teardownDuringLegacy.redrawCompletions.request(Runnable { teardownDuringDone++ })
+    teardownDuringLegacy.onPresentAttempt = {
+        teardownDuringLegacy.surfaceExists = false
+        teardownDuringLegacy.surfaceAttached = false
+        teardownDuringLegacy.running = false
+        teardownDuringLegacy.redrawCompletions.cancel()
+    }
+    val teardownStart = System.nanoTime()
+    teardownDuringLegacy.surfaceRedrawNeeded(teardownDuringLegacy.holder)
+    check(System.nanoTime() - teardownStart < TimeUnit.SECONDS.toNanos(1) &&
+        teardownDuringLegacy.posts == 0 && teardownDuringLegacy.presentationError == null &&
+        !teardownDuringLegacy.running && teardownDuringDone == 1)
+
     val interrupted = LegacyProbe()
     Thread.currentThread().interrupt()
     interrupted.surfaceRedrawNeeded(holder)
@@ -987,6 +1085,209 @@ fun main() {
     insistGpu.surfaceRedrawNeeded(insistGpu.holder)
     check(insistGpu.posts == 0 && insistGpu.gpuPosts == 0 &&
         insistGpu.error?.contains("selected GPU again") == true && !insistGpu.running && insistGpu.steps == 1)
+
+    // API 26+ preserves GPU mode on normal admission and async route.
+    val api26Gpu = ResizeProbe().apply {
+        nativeHandle = 0L
+        ownsNativeSession = true
+        preferGpuInstanced = true
+        surfaceExists = false
+        surfaceAttached = false
+        running = false
+    }
+    api26Gpu.surfaceCreated(api26Gpu.holder)
+    check(api26Gpu.surfaceAttached && !api26Gpu.surfaceCpuOnly && api26Gpu.lastCreatedGpuMode == true &&
+        api26Gpu.gpu && api26Gpu.initGpuCalls == 1 && api26Gpu.gpuRenderer != null &&
+        api26Gpu.running && api26Gpu.presentationError == null)
+
+    // Android API < 26 lacks surfaceRedrawNeededAsync: admit CPU for the surface lifetime
+    // BEFORE EGL ownership, explicitly reject if CPU is unavailable, and account for native
+    // callbacks reselecting GPU without ever creating EGL or mixing producers.
+    try {
+        Build.VERSION.SDK_INT = 25
+
+        // View-owned session with preferGpuInstanced=true forces CPU from creation before EGL.
+        val api25Owned = ResizeProbe().apply {
+            nativeHandle = 0L
+            ownsNativeSession = true
+            preferGpuInstanced = true
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+        }
+        api25Owned.surfaceCreated(api25Owned.holder)
+        check(api25Owned.surfaceAttached && api25Owned.surfaceCpuOnly &&
+            api25Owned.lastCreatedGpuMode == false && !api25Owned.gpu &&
+            api25Owned.initGpuCalls == 0 && api25Owned.gpuRenderer == null &&
+            api25Owned.running && api25Owned.presentationError == null)
+        api25Owned.surfaceDestroyed(api25Owned.holder)
+        check(!api25Owned.surfaceCpuOnly && !api25Owned.surfaceAttached && !api25Owned.running)
+
+        // Embedder-owned GPU session switches to CPU at admission BEFORE EGL ownership.
+        val api25Embedder = ResizeProbe().apply {
+            ownsNativeSession = false
+            nativeHandle = 1L
+            gpu = true
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+        }
+        api25Embedder.surfaceCreated(api25Embedder.holder)
+        check(api25Embedder.surfaceAttached && api25Embedder.surfaceCpuOnly && !api25Embedder.gpu &&
+            api25Embedder.initGpuCalls == 0 && api25Embedder.gpuRenderer == null &&
+            api25Embedder.running && api25Embedder.presentationError == null)
+
+        // Embedder-owned GPU session when CPU mode is rejected fails explicitly before EGL,
+        // cannot be bypassed by foreground/requestRedraw, and admits on a smaller valid retry.
+        val api25Reject = ResizeProbe().apply {
+            ownsNativeSession = false
+            nativeHandle = 1L
+            gpu = true
+            cpuModeAccepted = false
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+        }
+        api25Reject.surfaceCreated(api25Reject.holder)
+        check(api25Reject.surfaceExists && !api25Reject.surfaceAttached && api25Reject.surfaceCpuOnly &&
+            api25Reject.gpu && api25Reject.initGpuCalls == 0 && api25Reject.gpuRenderer == null &&
+            api25Reject.detached == 1 && !api25Reject.running && api25Reject.presentationError != null)
+        api25Reject.onLifecycle(api25Reject.LIFECYCLE_FOREGROUND)
+        api25Reject.requestRedraw()
+        check(!api25Reject.running && !api25Reject.surfaceAttached && api25Reject.presentationError != null)
+        api25Reject.cpuModeAccepted = true
+        api25Reject.surfaceChanged(api25Reject.holder, 0, 48, 32)
+        check(api25Reject.surfaceAttached && api25Reject.surfaceCpuOnly && !api25Reject.gpu &&
+            api25Reject.initGpuCalls == 0 && api25Reject.gpuRenderer == null &&
+            api25Reject.running && api25Reject.presentationError == null && api25Reject.fbWidth == 48)
+
+        // Native callbacks reselecting GPU on API < 26 (attach, resize, lifecycle, session swap).
+        val api25Callbacks = ResizeProbe().apply {
+            ownsNativeSession = false
+            nativeHandle = 1L
+            attachSelectsGpu = true
+            surfaceExists = false
+            surfaceAttached = false
+            running = false
+        }
+        api25Callbacks.surfaceCreated(api25Callbacks.holder)
+        check(api25Callbacks.surfaceAttached && api25Callbacks.surfaceCpuOnly && !api25Callbacks.gpu &&
+            api25Callbacks.initGpuCalls == 0 && api25Callbacks.gpuRenderer == null && api25Callbacks.running)
+        api25Callbacks.resizeSelectsGpu = true
+        api25Callbacks.surfaceChanged(api25Callbacks.holder, 0, 64, 48)
+        check(!api25Callbacks.gpu && api25Callbacks.initGpuCalls == 0 && api25Callbacks.running &&
+            api25Callbacks.presentationError == null && api25Callbacks.fbWidth == 64)
+        api25Callbacks.cpuModeAccepted = false
+        api25Callbacks.surfaceChanged(api25Callbacks.holder, 0, 80, 60)
+        check(api25Callbacks.presentationError != null && !api25Callbacks.running &&
+            api25Callbacks.initGpuCalls == 0 && api25Callbacks.fbWidth == 64)
+        // requestRedraw cannot clear error while CPU mode is still rejected.
+        api25Callbacks.requestRedraw()
+        check(api25Callbacks.presentationError != null && !api25Callbacks.running)
+        api25Callbacks.cpuModeAccepted = true
+        api25Callbacks.requestRedraw()
+        check(api25Callbacks.presentationError == null && !api25Callbacks.gpu && api25Callbacks.running)
+        api25Callbacks.resizeSelectsGpu = false
+        api25Callbacks.lifecycleSelectsGpu = true
+        api25Callbacks.onLifecycle(api25Callbacks.LIFECYCLE_BACKGROUND)
+        api25Callbacks.onLifecycle(api25Callbacks.LIFECYCLE_FOREGROUND)
+        check(!api25Callbacks.gpu && api25Callbacks.running && api25Callbacks.presentationError == null &&
+            api25Callbacks.initGpuCalls == 0)
+        api25Callbacks.onLifecycle(api25Callbacks.LIFECYCLE_BACKGROUND)
+        api25Callbacks.cpuModeAccepted = false
+        api25Callbacks.onLifecycle(api25Callbacks.LIFECYCLE_FOREGROUND)
+        check(api25Callbacks.presentationError != null && !api25Callbacks.running && api25Callbacks.initGpuCalls == 0)
+        // Session replacement with a GPU-mode session enforces CPU or rejects cleanly.
+        api25Callbacks.lifecycleSelectsGpu = false
+        api25Callbacks.gpu = true
+        api25Callbacks.attachNativeSession(2L, takeOwnership = false)
+        check(api25Callbacks.presentationError != null && !api25Callbacks.running && api25Callbacks.initGpuCalls == 0)
+        api25Callbacks.cpuModeAccepted = true
+        api25Callbacks.gpu = true
+        api25Callbacks.attachNativeSession(3L, takeOwnership = false)
+        check(api25Callbacks.presentationError == null && !api25Callbacks.gpu &&
+            api25Callbacks.running && api25Callbacks.initGpuCalls == 0)
+
+        // API < 26 doFrame: native on_frame reselecting GPU never creates EGL.
+        val api25FrameOnce = FrameProbe().apply {
+            surfaceCpuOnly = true
+            gpuOnFirstFrame = true
+        }
+        api25FrameOnce.doFrame(1L)
+        check(api25FrameOnce.running && api25FrameOnce.cpuFallbackPending && !api25FrameOnce.gpu &&
+            api25FrameOnce.created == 0 && api25FrameOnce.gpuRenderer == null && api25FrameOnce.posts == 0)
+        api25FrameOnce.doFrame(2L)
+        check(api25FrameOnce.running && !api25FrameOnce.cpuFallbackPending && !api25FrameOnce.gpu &&
+            api25FrameOnce.created == 0 && api25FrameOnce.gpuRenderer == null && api25FrameOnce.posts == 1 &&
+            api25FrameOnce.presentationError == null)
+
+        val api25FrameInsist = FrameProbe().apply {
+            surfaceCpuOnly = true
+            gpuOnEveryFrame = true
+        }
+        var api25InsistDone = 0
+        api25FrameInsist.redrawCompletions.request(Runnable { api25InsistDone++ })
+        api25FrameInsist.doFrame(1L)
+        check(api25FrameInsist.running && api25FrameInsist.cpuFallbackPending &&
+            api25FrameInsist.created == 0 && api25InsistDone == 0)
+        api25FrameInsist.doFrame(2L)
+        check(!api25FrameInsist.running && api25FrameInsist.presentationError != null &&
+            api25FrameInsist.created == 0 && api25FrameInsist.gpuRenderer == null &&
+            api25FrameInsist.posts == 0 && api25InsistDone == 1)
+
+        val api25FrameRejectCpu = FrameProbe().apply {
+            surfaceCpuOnly = true
+            gpuOnFirstFrame = true
+            acceptCpuMode = false
+        }
+        var api25RejectDone = 0
+        api25FrameRejectCpu.redrawCompletions.request(Runnable { api25RejectDone++ })
+        api25FrameRejectCpu.doFrame(1L)
+        check(!api25FrameRejectCpu.running && api25FrameRejectCpu.presentationError != null &&
+            api25FrameRejectCpu.created == 0 && api25FrameRejectCpu.gpuRenderer == null &&
+            api25FrameRejectCpu.posts == 0 && api25RejectDone == 1)
+
+        // API < 26 synchronous surfaceRedrawNeeded: native on_frame reselecting GPU switches
+        // back to CPU and posts synchronously (or rejects cleanly if GPU is insisted / CPU rejected).
+        val api25LegacyOnce = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            modeOnFirstStep = true
+        }
+        var api25LegacyOnceDone = 0
+        api25LegacyOnce.redrawCompletions.request(Runnable { api25LegacyOnceDone++ })
+        api25LegacyOnce.surfaceRedrawNeeded(api25LegacyOnce.holder)
+        check(!api25LegacyOnce.gpu && api25LegacyOnce.posts == 1 && api25LegacyOnce.gpuPosts == 0 &&
+            api25LegacyOnce.created == 0 && api25LegacyOnce.gpuRenderer == null &&
+            api25LegacyOnce.presentationError == null && api25LegacyOnce.legacyRedrawError == null &&
+            !api25LegacyOnce.redrawPending && api25LegacyOnce.steps == 2 && api25LegacyOnceDone == 1)
+
+        val api25LegacyInsist = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            modeOnEveryStep = true
+        }
+        var api25LegacyInsistDone = 0
+        api25LegacyInsist.redrawCompletions.request(Runnable { api25LegacyInsistDone++ })
+        api25LegacyInsist.surfaceRedrawNeeded(api25LegacyInsist.holder)
+        check(api25LegacyInsist.posts == 0 && api25LegacyInsist.gpuPosts == 0 &&
+            api25LegacyInsist.created == 0 && api25LegacyInsist.gpuRenderer == null &&
+            !api25LegacyInsist.running && api25LegacyInsist.error?.contains("selected GPU again") == true &&
+            api25LegacyInsistDone == 1)
+
+        val api25LegacyRejectCpu = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            modeOnFirstStep = true
+            acceptCpuMode = false
+        }
+        var api25LegacyRejectDone = 0
+        api25LegacyRejectCpu.redrawCompletions.request(Runnable { api25LegacyRejectDone++ })
+        api25LegacyRejectCpu.surfaceRedrawNeeded(api25LegacyRejectCpu.holder)
+        check(api25LegacyRejectCpu.posts == 0 && api25LegacyRejectCpu.gpuPosts == 0 &&
+            api25LegacyRejectCpu.created == 0 && api25LegacyRejectCpu.gpuRenderer == null &&
+            !api25LegacyRejectCpu.running && api25LegacyRejectCpu.presentationError != null &&
+            api25LegacyRejectDone == 1)
+    } finally {
+        Build.VERSION.SDK_INT = 26
+    }
 
     val q = BurinRedrawCompletions()
     check(q.snapshot() == null) // Idle frames allocate no completion ticket.
