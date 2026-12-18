@@ -417,8 +417,10 @@ pub fn rasterizeTiledDamageWithAtlases(
     grid.last_image_atlas_gen = cur_image_gen;
     grid.last_glyph_atlas_ptr = cur_glyph_ptr;
     grid.last_image_atlas_ptr = cur_image_ptr;
+    // Retained pixels and bins are stale at a new size, whatever the diff says.
+    const resized = grid.setViewport(fb.width, fb.height);
 
-    const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed;
+    const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed or resized;
     if (damage.count == 0 and !force_full) return 0;
 
     var has_backdrop_blur = false;
@@ -2803,4 +2805,62 @@ test "only exported damage pixels patch a retained buffer to match a full raster
         }
     }
     try std.testing.expect(patch_bytes * 3 < full_bytes);
+}
+
+test "tiled damage follows framebuffer resizes on one grid" {
+    const gpa = std.testing.allocator;
+    const grid = try gpa.create(spatial_grid.SpatialGrid);
+    defer gpa.destroy(grid);
+    grid.* = spatial_grid.SpatialGrid.init(129, 99);
+    const max_bytes = 1000 * 600 * 4;
+    const reference = try gpa.alloc(u8, max_bytes);
+    defer gpa.free(reference);
+    const actual = try gpa.alloc(u8, max_bytes);
+    defer gpa.free(actual);
+    // Content reaches past every size below, so revealed edges must be drawn.
+    const scene = [_]instance.Instance{
+        .{ .rect = .{ 2, 3, 990, 590 }, .fill_rgba = .{ 0.2, 0.3, 0.4, 1 } },
+        .{ .rect = .{ 30, 33, 9, 14 }, .fill_rgba = .{ 1, 0, 0, 1 }, .radii = @splat(3) },
+        .{ .rect = .{ 35.5, 41, 120, 7 }, .fill_rgba = .{ 0, 1, 0, 0.7 } },
+        .{ .rect = .{ 100, 80, 40, 30 }, .fill_rgba = .{ 1, 1, 0, 1 }, .border_rgba = .{ 0, 0, 1, 1 }, .border_width = 2 },
+    };
+    var damage: damage_mod.DamageTracker = .{};
+    var previous: []const instance.Instance = &.{};
+    // Shrink beneath old tile origins, idle, grow within one tile, return,
+    // exceed the grid cap and come back.
+    const Step = struct { w: u32, h: u32, scene: bool, idle: bool };
+    const steps = [_]Step{
+        .{ .w = 129, .h = 99, .scene = true, .idle = false },
+        .{ .w = 33, .h = 37, .scene = true, .idle = false },
+        .{ .w = 33, .h = 37, .scene = true, .idle = true },
+        .{ .w = 40, .h = 50, .scene = true, .idle = false },
+        .{ .w = 129, .h = 99, .scene = true, .idle = false },
+        .{ .w = 129, .h = 99, .scene = true, .idle = true },
+        .{ .w = 1000, .h = 600, .scene = true, .idle = false },
+        .{ .w = 129, .h = 99, .scene = false, .idle = false },
+        .{ .w = 129, .h = 99, .scene = true, .idle = false },
+    };
+    for (steps) |step| {
+        const bytes = step.w * step.h * 4;
+        var full = Framebuffer.init(step.w, step.h, reference[0..bytes]);
+        var tiled = Framebuffer.init(step.w, step.h, actual[0..bytes]);
+        const current: []const instance.Instance = if (step.scene) &scene else &.{};
+        const vw: f32 = @floatFromInt(step.w);
+        const vh: f32 = @floatFromInt(step.h);
+        damage.diffInstances(previous, current, vw, vh);
+        const tiles = rasterizeTiledDamageWithAtlas(&tiled, current, theme.DARK.bg, null, null, grid, &damage);
+        if (step.idle) try std.testing.expectEqual(@as(u32, 0), tiles) else try std.testing.expect(tiles > 0);
+        rasterizeWithAtlas(&full, current, theme.DARK.bg, null, null);
+        try std.testing.expectEqualSlices(u8, full.pixels, tiled.pixels);
+        previous = current;
+    }
+    // A size change repaints even when the caller reports no damage.
+    var resized = Framebuffer.init(40, 50, actual[0 .. 40 * 50 * 4]);
+    @memset(resized.pixels, 0);
+    const none: damage_mod.DamageTracker = .{};
+    try std.testing.expectEqual(@as(u32, 4), rasterizeTiledDamageWithAtlas(&resized, &scene, theme.DARK.bg, null, null, grid, &none));
+    var full = Framebuffer.init(40, 50, reference[0 .. 40 * 50 * 4]);
+    rasterizeWithAtlas(&full, &scene, theme.DARK.bg, null, null);
+    try std.testing.expectEqualSlices(u8, full.pixels, resized.pixels);
+    try std.testing.expectEqual(@as(u32, 0), rasterizeTiledDamageWithAtlas(&resized, &scene, theme.DARK.bg, null, null, grid, &none));
 }

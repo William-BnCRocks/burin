@@ -57,6 +57,19 @@ pub const SpatialGrid = struct {
         };
     }
 
+    /// Retargets the grid to a new viewport in place, keeping atlas baselines.
+    /// Returns true when the size changed; the bins are then emptied.
+    pub fn setViewport(self: *SpatialGrid, viewport_w: u32, viewport_h: u32) bool {
+        assert(viewport_w > 0 and viewport_h > 0);
+        if (viewport_w == self.viewport_w and viewport_h == self.viewport_h) return false;
+        self.viewport_w = viewport_w;
+        self.viewport_h = viewport_h;
+        self.cols = @min(GRID_COLS, (viewport_w + TILE_SIZE - 1) / TILE_SIZE);
+        self.rows = @min(GRID_ROWS, (viewport_h + TILE_SIZE - 1) / TILE_SIZE);
+        self.reset();
+        return true;
+    }
+
     pub fn reset(self: *SpatialGrid) void {
         const active_cells: usize = @as(usize, self.cols) * @as(usize, self.rows);
         assert(active_cells <= MAX_CELLS);
@@ -276,4 +289,24 @@ test "spatial grid uses the same edge rule as linear picking" {
             try std.testing.expectEqual(linear.hitTest(&insts, pt[0], pt[1]).?, insts[idx].node_id);
         }
     }
+}
+
+test "spatial grid viewport retarget respects the cap and empties stale bins" {
+    const insts = [_]Instance{.{ .rect = .{ 100, 70, 20, 20 }, .fill_rgba = .{ 1, 1, 1, 1 } }};
+    var grid = SpatialGrid.init(129, 99);
+    try grid.build(&insts);
+    grid.has_atlas_baseline = true;
+    try std.testing.expect(!grid.setViewport(129, 99));
+    try std.testing.expectEqual(@as(usize, 1), grid.queryTile(3, 2).len);
+    try std.testing.expect(grid.setViewport(33, 37));
+    try std.testing.expectEqual(@as(u32, 2), grid.cols);
+    try std.testing.expectEqual(@as(u32, 2), grid.rows);
+    try std.testing.expectEqual(@as(usize, 0), grid.queryTile(3, 2).len);
+    try std.testing.expect(grid.has_atlas_baseline);
+    try std.testing.expect(grid.setViewport(4000, 3000));
+    try std.testing.expectEqual(GRID_COLS, grid.cols);
+    try std.testing.expectEqual(GRID_ROWS, grid.rows);
+    try std.testing.expect(grid.setViewport(129, 99));
+    try grid.build(&insts);
+    try std.testing.expectEqual(@as(?u16, 0), grid.hitTestTopmost(&insts, 110, 80));
 }
