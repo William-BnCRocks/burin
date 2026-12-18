@@ -4,7 +4,7 @@
 
 Instead of spinning up a browser or GPU to test an interface, Burin runs the entire UI, layout, and software rasterizer headlessly on the CPU — so you and your agents can run thousands of deterministic UI checks per second, inspect and control widgets directly, catch layout/contrast bugs automatically, and replay any session frame-by-frame.
 
-Live browser demo: **[william-bncrocks.github.io/burin](https://william-bncrocks.github.io/burin/)**
+**[Browse demos and runnable examples](examples/README.md)** · [Live four-view demo](https://william-bncrocks.github.io/burin/) · [Etch viewers and input](examples/README.md#etch-compositor-and-transport) · [Preview one UI at different sizes](examples/README.md#browser-previews)
 
 Try the [Zig authoring lab](examples/authoring/README.md) to compare poster designs, replay a layout failure, or get a tested example from the CLI.
 
