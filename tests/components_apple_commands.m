@@ -129,9 +129,14 @@ int main(void) {
         if ([host performKeyEquivalent:unbound] || burin_ui_command_get(1, 0) != 1 ||
             burin_ui_command_get(3, 0) != 0 || burin_ui_command_get(5, 0)) return 33;
         // Embedders may deliver keyDown: directly to the first responder.
-        if (![window makeFirstResponder:archive] || window.firstResponder != archive) return 29;
+        if (![window makeFirstResponder:archive] || window.firstResponder != archive ||
+            burin_ui_command_get(3, 0) != 0) return 29;
         [archive keyDown:down];
-        if (burin_ui_command_get(3, 0) != 1) return 23;
+        if (burin_ui_command_get(3, 0) != 1 || window.firstResponder != archive) return 23;
+        [window.firstResponder keyDown:down];
+        if (burin_ui_command_get(3, 0) != 2 || window.firstResponder != archive) return 34;
+        [window.firstResponder keyDown:up];
+        if (burin_ui_command_get(3, 0) != 1 || window.firstResponder != archive) return 35;
         [window sendEvent:enter];
         if (burin_ui_command_get(1, 0) != 2 || Archive()) return 24;
         if (![window.firstResponder isKindOfClass:NSButton.class]) return 25;
@@ -176,10 +181,29 @@ int main(void) {
         NSTimer *early = [surface valueForKey:@"expiry"];
         [early fire];
         if (burin_ui_command_get(5, 0) != first || early == [surface valueForKey:@"expiry"]) return 12;
+        // Constrain the viewport so the action is well below the description.
+        // A redundant refresh must not cancel the pending opening reveal.
+        [window setContentSize:NSMakeSize(240, 102)];
+        [launcher performClick:nil];
+        [Button(surface, @"Show details") performClick:nil];
+        [surface performSelector:@selector(refresh)];
+        [host layoutSubtreeIfNeeded];
+        NSScrollView *panel = [surface valueForKey:@"panel"];
+        NSButton *item = Button(surface, @"Send notice");
+        if (!item || panel.contentView.bounds.origin.y < 1) return 72;
+        [panel.contentView scrollToPoint:NSZeroPoint];
+        [panel reflectScrolledClipView:panel.contentView];
+        if (NSIntersectsRect(panel.documentVisibleRect, item.frame)) return 73;
         [NSThread sleepForTimeInterval:burin_ui_command_get(8, 0) / 1000.0 + 0.05];
         [(NSTimer *)[surface valueForKey:@"expiry"] fire];
         if (HasText(surface, @"Saved") || burin_ui_command_get(5, 0)) return 5;
         if (noticeAnnouncements != 3) return 43;
+        [host layoutSubtreeIfNeeded];
+        if (burin_ui_command_get(1, 0) != 2 || panel.contentView.bounds.origin.y > 0.5 ||
+            NSIntersectsRect(panel.documentVisibleRect, item.frame)) return 74;
+        [window sendEvent:escape];
+        [window setContentSize:NSMakeSize(600, 500)];
+        [host layoutSubtreeIfNeeded];
 
         // A shortcut must report the actual native focus before Zig captures
         // its opener, even if Zig still remembers a different control.

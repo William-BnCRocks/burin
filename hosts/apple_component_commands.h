@@ -60,7 +60,7 @@ static UIView *CommandResponder(UIView *view) {
     BurinCommandLabel *_title, *_body, *_toast;
     NSMutableArray<BurinCommandButton *> *_items;
     __weak BurinView *_previous;
-    uint32_t _mode, _sequence, _selected, _announcement;
+    uint32_t _mode, _sequence, _selected, _announcement, _anchor;
     NSTimer *_expiry;
     uint64_t _lastTick;
     BOOL _reveal;
@@ -318,6 +318,8 @@ static UIView *CommandResponder(UIView *view) {
     self.needsLayout = YES;
 #endif
     if (!_mode) {
+        _reveal = NO;
+        _anchor = 0;
         if (previous) {
             BurinView *restore = nil;
 #if TARGET_OS_IOS
@@ -340,14 +342,19 @@ static UIView *CommandResponder(UIView *view) {
     NSString *title = CommandString(1, 0);
     NSString *body = CommandString(5, 0);
     NSString *query = CommandString(6, 0);
+    uint32_t anchor = _mode == 2 ? burin_ui_command_get(7, 0) : 0;
+    BOOL changed = previous != _mode || _anchor != anchor;
+    _anchor = anchor;
     _search.hidden = _mode != 1;
     _body.hidden = !body.length;
 #if TARGET_OS_IOS
+    if (![_title.text isEqualToString:title] || ![_body.text isEqualToString:body]) changed = YES;
     _title.text = title;
     _body.text = body;
     _search.accessibilityLabel = title;
     if (!_search.markedTextRange && ![_search.text isEqualToString:query]) _search.text = query;
 #else
+    if (![_title.stringValue isEqualToString:title] || ![_body.stringValue isEqualToString:body]) changed = YES;
     _title.stringValue = title;
     _body.stringValue = body;
     _search.accessibilityLabel = title;
@@ -356,6 +363,7 @@ static UIView *CommandResponder(UIView *view) {
 #endif
     uint32_t count = burin_ui_command_get(2, 0);
     _selected = burin_ui_command_get(3, 0);
+    if (previousSelection != _selected || _items.count != count) changed = YES;
     while (_items.count > count) {
         [_items.lastObject removeFromSuperview];
         [_items removeLastObject];
@@ -364,6 +372,7 @@ static UIView *CommandResponder(UIView *view) {
         NSString *name = CommandString(2, i);
         NSString *shortcut = CommandString(3, i);
         NSString *label = shortcut.length ? [NSString stringWithFormat:@"%@   %@", name, shortcut] : name;
+        BOOL enabled = burin_ui_command_get(4, i) != 0;
         if (i == _items.count) {
             BurinCommandButton *button = [self button:label action:@selector(choose:)];
             button.tag = i;
@@ -371,20 +380,25 @@ static UIView *CommandResponder(UIView *view) {
             [_items addObject:button];
         }
         BurinCommandButton *button = _items[i];
-        button.enabled = burin_ui_command_get(4, i) != 0;
+        if (button.enabled != enabled) changed = YES;
+        button.enabled = enabled;
 #if TARGET_OS_IOS
+        if (![[button titleForState:UIControlStateNormal] isEqualToString:label]) changed = YES;
         [button setTitle:label forState:UIControlStateNormal];
         button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
         button.selected = button.enabled && i == _selected;
         button.backgroundColor = button.selected ? UIColor.tertiarySystemFillColor : UIColor.clearColor;
 #else
+        if (![button.title isEqualToString:label]) changed = YES;
         button.title = label;
         button.alignment = NSTextAlignmentLeft;
         button.bezelColor = button.enabled && i == _selected ? NSColor.controlAccentColor : nil;
         [button setAccessibilitySelected:button.enabled && i == _selected];
 #endif
     }
-    _reveal = YES;
+    // A notification refresh must neither force a scroll nor cancel a
+    // pending reveal before the next layout pass.
+    if (changed) _reveal = YES;
     if (previous == _mode && previousSelection != _selected && _selected < count && _items[_selected].enabled) {
         NSString *name = CommandString(2, _selected);
 #if TARGET_OS_IOS

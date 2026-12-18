@@ -288,6 +288,34 @@ static void test_commands(HWND parent) {
     WCHAR restored[32];
     SetWindowTextW(input, L"!");
     assert(GetWindowTextW(input, restored, 32) == 4 && !wcscmp(restored, L"caf\u00e9"));
+    // The system delivers a supplementary scalar as two WM_CHAR messages.
+    SendMessageW(input, EM_SETSEL, 1, 1);
+    SendMessageW(input, WM_CHAR, 0xd83d, 1);
+    assert(!strcmp(burin_ui_command_text(6, 0), "caf\xc3\xa9"));
+    SendMessageW(input, WM_CHAR, 0xde00, 1);
+    assert(GetWindowTextW(input, restored, 32) == 6 && !wcscmp(restored, L"c\xd83d\xde00" L"af\u00e9"));
+    assert(!strcmp(burin_ui_command_text(6, 0), "c\xf0\x9f\x98\x80" "af\xc3\xa9"));
+
+    // Unicode input injection can interleave VK_PACKET with the two units.
+    SendMessageW(input, EM_SETSEL, 1, 3);
+    SendMessageW(input, WM_CHAR, 0xd83d, 1);
+    SendMessageW(input, WM_KEYDOWN, VK_PACKET, 1);
+    SendMessageW(input, WM_CHAR, 0xde01, 1);
+    assert(GetWindowTextW(input, restored, 32) == 6 && !wcscmp(restored, L"c\xd83d\xde01" L"af\u00e9"));
+    assert(!strcmp(burin_ui_command_text(6, 0), "c\xf0\x9f\x98\x81" "af\xc3\xa9"));
+
+    WCHAR limit[254];
+    for (int n = 0; n < 253; ++n) limit[n] = L'a';
+    limit[253] = 0;
+    SetWindowTextW(input, limit);
+    SendMessageW(input, EM_SETSEL, 253, 253);
+    SendMessageW(input, WM_CHAR, 0xd83d, 1);
+    SendMessageW(input, WM_CHAR, 0xde00, 1);
+    assert(GetWindowTextLengthW(input) == 253 && strlen(burin_ui_command_text(6, 0)) == 253);
+    SendMessageW(input, WM_CHAR, 0xd83d, 1);
+    SetWindowTextW(input, L"caf\u00e9");
+    SendMessageW(input, WM_CHAR, 0xde00, 1);
+    assert(!strcmp(burin_ui_command_text(6, 0), "caf\xc3\xa9"));
     WCHAR invalid[] = {0xd800, 0};
     SetWindowTextW(input, invalid);
     assert(GetWindowTextW(input, restored, 32) == 4 && !wcscmp(restored, L"caf\u00e9"));

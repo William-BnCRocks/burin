@@ -44,6 +44,7 @@ typedef struct {
     unsigned mode, toast, announced, opener, dismiss_target;
     ULONGLONG tick;
     BOOL syncing, composing, stale_query;
+    WCHAR pending_high;
     BYTE handled[512];
 } Commands;
 
@@ -871,6 +872,7 @@ static void command_refresh(View *v) {
     if (!w[Launcher]) return;
     unsigned old = c->mode;
     c->mode = burin_ui_command_get(1, 0);
+    if (old != c->mode) c->pending_high = 0;
     c->syncing = TRUE;
     command_label(w[Launcher], 0);
     // Never expose a command under a missing title or stale confirmation.
@@ -1040,6 +1042,11 @@ static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Commands *c = &v->commands;
     int i = GetDlgCtrlID(h)-COMMAND_BASE;
     WNDPROC original = c->proc[i];
+    if (i == Query && (msg == WM_KILLFOCUS || msg == WM_IME_STARTCOMPOSITION ||
+        msg == WM_SETTEXT || msg == EM_SETSEL || msg == EM_REPLACESEL ||
+        (msg == WM_KEYDOWN && wp != VK_PACKET) || msg == WM_LBUTTONDOWN || msg == WM_PASTE ||
+        msg == WM_CUT || msg == WM_CLEAR || msg == WM_UNDO))
+        c->pending_high = 0;
     if (!v->building && !c->syncing) {
         if (i == Dismiss) {
             if (msg == WM_LBUTTONDOWN || (msg == WM_KEYDOWN && wp == VK_SPACE && !(lp & (1L << 30))))
@@ -1079,6 +1086,23 @@ static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (command_key(v, msg, wp, lp, i == Query)) return 0;
+        if (i == Query && msg == WM_CHAR && c->mode == 1 && !c->composing) {
+            // The edit sends EN_CHANGE per UTF-16 unit. Keep a high surrogate
+            // out of the draft until the entire scalar can be inserted at once.
+            WCHAR high = c->pending_high;
+            c->pending_high = 0;
+            if (IS_HIGH_SURROGATE(wp)) {
+                c->pending_high = (WCHAR)wp;
+                return 0;
+            }
+            if (IS_LOW_SURROGATE(wp)) {
+                if (high) {
+                    WCHAR pair[] = {high, (WCHAR)wp, 0};
+                    SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)pair);
+                }
+                return 0;
+            }
+        }
         if (i == Results && msg == WM_LBUTTONUP && GetCapture() == h) {
             DWORD hit = (DWORD)SendMessageW(h, LB_ITEMFROMPOINT, 0, lp);
             RECT row;
