@@ -79,7 +79,8 @@ class BurinHostView(context: Context) : SurfaceView(context),
      * whose recoverable `lockCanvas() == null` outage outlasts its 2s deadline records
      * the timeout here while keeping normal frame callbacks alive without poisoning
      * [presentationError]. On API < 26 a recoverable null canvas is retried within an
-     * absolute 3s UI safety budget; exhausting it is reported in [presentationError].
+     * absolute 3s UI safety budget; exhausting it is recorded here the same way, and
+     * frame callbacks keep retrying until a post clears it.
      */
     var legacyRedrawError: String? = null
         private set
@@ -185,11 +186,13 @@ class BurinHostView(context: Context) : SurfaceView(context),
     //   surfaceRedrawNeeded synchronously on the main/UI thread, where
     //   surfaceDestroyed, onLifecycle and Choreographer cannot run. Retrying
     //   is therefore bounded by an absolute 3s budget measured from entry.
-    //   Exhausting it fails presentation explicitly with presentationError,
-    //   keeps damage pending, and leaves redraw waiters uncompleted (no frame
-    //   was posted). The platform still treats the return as completion; that
-    //   cannot be avoided on API < 26. requestRedraw, a surface change or a
-    //   new surface retries once lockCanvas() recovers.
+    //   Exhausting it with a still-valid live session is not fatal: it records
+    //   legacyRedrawError, keeps damage pending, leaves redraw waiters
+    //   uncompleted (no frame was posted), and schedules one Choreographer
+    //   retry as API 26+ does. doFrame keeps retrying the null canvas and only
+    //   a successful post clears legacyRedrawError and completes waiters. The
+    //   platform still treats the return as completion; that cannot be avoided
+    //   on API < 26.
     // - On API 26+, Android's normal path is surfaceRedrawNeededAsync. Direct
     //   diagnostic calls to surfaceRedrawNeeded on API 26+ preserve GPU mode
     //   (recording synchronous unavailability in legacyRedrawError without
@@ -327,13 +330,14 @@ class BurinHostView(context: Context) : SurfaceView(context),
             abortFatal()
             return
         }
-        if (mustCompleteSync) {
-            // Nothing was posted. Keep the damage and the waiters for a real post.
-            markRedrawPending()
-            failPresentation("Legacy CPU synchronous redraw exceeded its 3s UI safety budget")
-            return
+        // Nothing was posted, but the session and surface are still live: a null
+        // canvas is recoverable. Keep the damage and the waiters for a real post
+        // and let one frame callback keep retrying.
+        legacyRedrawError = if (mustCompleteSync) {
+            "Legacy CPU synchronous redraw exceeded its 3s UI safety budget; deferred to frame callbacks"
+        } else {
+            "Legacy CPU synchronous redraw timed out; deferred to frame callbacks"
         }
-        legacyRedrawError = "Legacy CPU synchronous redraw timed out; deferred to frame callbacks"
         markRedrawPending()
         Choreographer.getInstance().removeFrameCallback(this)
         Choreographer.getInstance().postFrameCallback(this)

@@ -1913,10 +1913,54 @@ fun main() {
             api25Edge.posts == 1 && api25EdgeDone == 1 && !api25Edge.redrawPending &&
             api25Edge.running && api25Edge.presentationError == null && api25Edge.legacyRedrawError == null)
 
+        // API 25 synchronous Callback2: lockCanvas() == null for 3.1s on a still-valid surface.
+        // The 3s budget expires without failing presentation: legacyRedrawError is recorded,
+        // damage and the waiter are kept, exactly one frame callback is scheduled, and that
+        // callback recovers automatically without requestRedraw once the canvas returns.
+        val api25RecoverClock = ManualClock()
+        val api25Recover = LegacyProbe().apply {
+            surfaceCpuOnly = true
+            clock = api25RecoverClock
+        }
+        var api25RecoverDone = 0
+        api25Recover.redrawCompletions.request(Runnable {
+            check(api25Recover.posts == 1) // Only a real post may complete it.
+            api25RecoverDone++
+        })
+        val api25RecoverStart = api25RecoverClock.now
+        api25Recover.copyReadyAt = api25RecoverStart + TimeUnit.MILLISECONDS.toNanos(3100)
+        val api25RecoverCbBefore = Choreographer.callbacks
+        api25Recover.surfaceRedrawNeeded(api25Recover.holder)
+        val api25RecoverReturned = api25RecoverClock.now - api25RecoverStart
+        check(api25RecoverReturned >= TimeUnit.SECONDS.toNanos(3) &&
+            api25RecoverReturned < TimeUnit.MILLISECONDS.toNanos(3000 + 16) &&
+            api25RecoverClock.now < api25Recover.copyReadyAt &&
+            api25Recover.posts == 0 && api25RecoverDone == 0 && api25Recover.redrawPending &&
+            api25Recover.running && api25Recover.presentationError == null &&
+            api25Recover.legacyRedrawError?.contains("3s UI safety budget") == true &&
+            api25Recover.redrawCompletions.hasPending() &&
+            Choreographer.callbacks == api25RecoverCbBefore + 1)
+        api25Recover.stepProducesDamage = false
+        // Still inside the outage: the scheduled callback retries and stays alive.
+        api25Recover.doFrame(1L)
+        check(api25Recover.posts == 0 && api25RecoverDone == 0 && api25Recover.redrawPending &&
+            api25Recover.running && api25Recover.presentationError == null &&
+            api25Recover.legacyRedrawError != null && Choreographer.callbacks == api25RecoverCbBefore + 2)
+        // Past 3.1s of virtual time the next callback posts, clears the error and acknowledges.
+        api25RecoverClock.now = api25Recover.copyReadyAt
+        api25Recover.doFrame(2L)
+        check(api25Recover.posts == 1 && api25RecoverDone == 1 && !api25Recover.redrawPending &&
+            api25Recover.running && api25Recover.presentationError == null &&
+            api25Recover.legacyRedrawError == null && !api25Recover.redrawCompletions.hasPending() &&
+            Choreographer.callbacks == api25RecoverCbBefore + 3)
+        api25Recover.doFrame(3L)
+        check(api25Recover.posts == 1 && api25RecoverDone == 1 && api25Recover.running)
+
         // API 25 synchronous Callback2: lockCanvas() == null for 6s on a still-valid surface
         // cannot hold the UI thread indefinitely. Retrying stops at the absolute 3s budget with
-        // an explicit failure, no post, pending damage and an uncompleted waiter. requestRedraw
-        // recovers, keeps waiting while the outage lasts, and completes the waiter on a real post.
+        // a nonfatal legacyRedrawError, no post, pending damage and an uncompleted waiter. The
+        // single scheduled frame callback keeps retrying through the outage without
+        // requestRedraw and completes the waiter on a real post.
         val api25StuckClock = ManualClock()
         val api25Stuck = LegacyProbe().apply {
             surfaceCpuOnly = true
@@ -1935,6 +1979,7 @@ fun main() {
         })
         val api25StuckStart = api25StuckClock.now
         api25Stuck.copyReadyAt = api25StuckStart + TimeUnit.SECONDS.toNanos(6)
+        val api25StuckCbBefore = Choreographer.callbacks
         api25Stuck.surfaceRedrawNeeded(api25Stuck.holder)
         val api25StuckReturned = api25StuckClock.now - api25StuckStart
         // Retried right up to the budget, then returned at it rather than at a 2s timeout.
@@ -1944,24 +1989,27 @@ fun main() {
             api25StuckLastAttempt - api25StuckStart < TimeUnit.SECONDS.toNanos(3) &&
             api25StuckClock.now < api25Stuck.copyReadyAt && api25Stuck.holder.surface.isValid &&
             api25Stuck.posts == 0 && api25StuckDone == 0 && api25Stuck.redrawPending &&
-            !api25Stuck.running && api25Stuck.presentationError?.contains("3s UI safety budget") == true &&
-            api25Stuck.legacyRedrawError == null && api25Stuck.redrawCompletions.hasPending() &&
+            api25Stuck.running && api25Stuck.presentationError == null &&
+            api25Stuck.legacyRedrawError?.contains("3s UI safety budget") == true &&
+            api25Stuck.redrawCompletions.hasPending() &&
+            Choreographer.callbacks == api25StuckCbBefore + 1 &&
             !api25Stuck.gpu && api25Stuck.created == 0 && api25StuckAttempts in 2..500)
-        api25Stuck.requestRedraw()
-        check(api25Stuck.running && api25Stuck.presentationError == null)
         api25Stuck.stepProducesDamage = false
         api25Stuck.doFrame(1L)
         check(api25Stuck.posts == 0 && api25StuckDone == 0 && api25Stuck.redrawPending &&
-            api25Stuck.running && api25Stuck.presentationError == null)
+            api25Stuck.running && api25Stuck.presentationError == null &&
+            api25Stuck.legacyRedrawError != null)
         // Just before the outage expires the canvas is still unavailable.
         api25StuckClock.now = api25Stuck.copyReadyAt - 1L
         api25Stuck.doFrame(2L)
         check(api25Stuck.posts == 0 && api25StuckDone == 0 && api25Stuck.redrawPending &&
-            api25Stuck.running && api25Stuck.presentationError == null)
+            api25Stuck.running && api25Stuck.presentationError == null &&
+            api25Stuck.legacyRedrawError != null)
         api25StuckClock.now = api25Stuck.copyReadyAt
         api25Stuck.doFrame(3L)
         check(api25Stuck.posts == 1 && api25StuckDone == 1 && !api25Stuck.redrawPending &&
-            api25Stuck.running && api25Stuck.presentationError == null)
+            api25Stuck.running && api25Stuck.presentationError == null &&
+            api25Stuck.legacyRedrawError == null)
 
         // API 25 synchronous Callback2: interruption during null-canvas retry exits promptly.
         val api25Interrupted = LegacyProbe().apply {
