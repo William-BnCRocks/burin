@@ -185,4 +185,4 @@ Fixtures are [event.zig](authoring/event.zig), [family.zig](authoring/family.zig
 
 ## Keeping the index current
 
-Add a source link when adding a top-level example, package or example guide. Run `python3 tests/demo_index.py` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://william-bncrocks.github.io/burin/) and [its source](https://github.com/William-BnCRocks/burin/tree/gh-pages) together when updating that entry.
+Link every top-level example, package and example guide. Include both the Zig source and the guide for each copyable template. Run `python3 tests/demo_index.py` to check source coverage and local links offline. The hosted demo has its own branch. Check [the deployed page](https://william-bncrocks.github.io/burin/) and [its source](https://github.com/William-BnCRocks/burin/tree/gh-pages) together when updating that entry.

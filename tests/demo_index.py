@@ -52,7 +52,7 @@ def check():
         return ["missing examples/README.md"]
 
     required = {EXAMPLES / "authoring/main.zig", EXAMPLES / "screen_gallery.html"}
-    for pattern in ("*.zig", "*/README.md", "*/build.zig"):
+    for pattern in ("*.zig", "*/README.md", "*/build.zig", "templates/*.zig", "templates/*.md"):
         required.update(p for p in EXAMPLES.glob(pattern) if p.is_file())
 
     catalog = set(links(INDEX))
