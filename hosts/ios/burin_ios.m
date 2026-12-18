@@ -2487,7 +2487,9 @@ typedef struct {
     (void)burin_ios_session_resize(s, clamped_w, clamped_h, clamped_scale, [self burinCurrentOrientation]);
     if (s->fb_w > 0U && s->fb_h > 0U) {
         CGSize clamped = CGSizeMake((CGFloat)s->fb_w, (CGFloat)s->fb_h);
-        if (view.drawableSize.width != clamped.width || view.drawableSize.height != clamped.height) {
+        // MetalKit can notify before its getter reflects the incoming size.
+        // Comparing the getter here can recursively set the same size.
+        if (!CGSizeEqualToSize(size, clamped)) {
             view.drawableSize = clamped;
         }
     }

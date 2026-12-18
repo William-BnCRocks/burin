@@ -405,6 +405,71 @@ static int check_physical_framebuffer(void) {
     return 0;
 }
 
+/* Exact 40x20 logical viewport at 2x: on_frame width/height stay 40x20 in both
+ * modes. Default writers use 40-pixel rows and the host scales them 2x; opt-in
+ * writers use 80-pixel rows from framebuffer_dimensions. */
+typedef struct {
+    BurinAndroidSession *session;
+    unsigned calls;
+    uint32_t row_w, row_h;
+} AndroidQuadCtx;
+static uint32_t android_quad_rgb(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    static const uint32_t rgb[4] = {0xFF0000U, 0x00FF00U, 0x0000FFU, 0xFFFF00U};
+    return rgb[(y >= h / 2) * 2 + (x >= w / 2)];
+}
+static void android_quad_frame(void *ud, uint32_t sid, uint32_t w, uint32_t h, float scale,
+                               uint64_t dt, uint8_t *pixels, const BurinInstance **instances, uint32_t *count) {
+    (void)sid; (void)dt;
+    AndroidQuadCtx *ctx = ud;
+    uint32_t rw = w, rh = h;
+    if (ctx->session->physical_callback_framebuffer &&
+        burin_android_session_framebuffer_dimensions(ctx->session, &rw, &rh)) abort();
+    if (w != 40 || h != 20 || scale != 2.0f || !pixels) abort();
+    for (uint32_t y = 0; y < rh; ++y) for (uint32_t x = 0; x < rw; ++x) {
+        uint32_t c = android_quad_rgb(x, y, rw, rh);
+        uint8_t *p = pixels + ((size_t)y * rw + x) * 4;
+        p[0] = (uint8_t)(c >> 16); p[1] = (uint8_t)(c >> 8); p[2] = (uint8_t)c; p[3] = 255;
+    }
+    pixels[((size_t)1 * rw + 3) * 4 + 1] = 0x80; // single row-layout marker at (3, 1)
+    ctx->row_w = rw;
+    ctx->row_h = rh;
+    ctx->calls++;
+    *instances = NULL;
+    *count = 0;
+}
+static int check_exact_2x_quadrants(void) {
+    AndroidQuadCtx ctx = {0};
+    BurinMobileConfig cfg = {.width = 40, .height = 20, .scale_factor = 2.0f, .user_data = &ctx};
+    BurinMobileCallbacks cb = {.on_frame = android_quad_frame};
+    ctx.session = burin_android_session_create(&cfg, &cb);
+    BURIN_CHECK(ctx.session && !ctx.session->physical_callback_framebuffer);
+    static uint32_t argb[80 * 40];
+    for (int physical = 0; physical < 2; ++physical) {
+        if (physical) BURIN_CHECK(burin_android_session_set_physical_callback_framebuffer(ctx.session, 1) == 0);
+        BURIN_CHECK(burin_android_session_step_frame(ctx.session, 1) == 0);
+        BURIN_CHECK(ctx.calls == (unsigned)physical + 1U);
+        BURIN_CHECK(ctx.row_w == (physical ? 80U : 40U) && ctx.row_h == (physical ? 40U : 20U));
+        uint32_t fw = 0, fh = 0, aw = 0, ah = 0;
+        BURIN_CHECK(burin_android_session_framebuffer_dimensions(ctx.session, &fw, &fh) == 0);
+        BURIN_CHECK(fw == 80 && fh == 40);
+        BURIN_CHECK(burin_android_session_copy_argb8888(ctx.session, argb, 80 * 40, &aw, &ah) == 80 * 40);
+        BURIN_CHECK(aw == 80 && ah == 40);
+        for (uint32_t y = 0; y < 40; ++y) for (uint32_t x = 0; x < 80; ++x) {
+            /* Logical marker covers physical 2x2 block (6..7, 2..3); physical marker one pixel. */
+            int marked = physical ? (x == 3 && y == 1) : (x / 2 == 3 && y / 2 == 1);
+            uint32_t want = 0xFF000000U | android_quad_rgb(x, y, 80, 40);
+            if (marked) want = (want & 0xFFFF00FFU) | 0x8000U;
+            BURIN_CHECK(argb[(size_t)y * 80 + x] == want);
+        }
+    }
+    burin_android_session_set_callbacks(ctx.session, &cb, &ctx);
+    BURIN_CHECK(!ctx.session->physical_callback_framebuffer);
+    BURIN_CHECK(burin_android_session_step_frame(ctx.session, 1) == 0);
+    BURIN_CHECK(ctx.row_w == 40 && ctx.row_h == 20);
+    burin_android_session_destroy(ctx.session);
+    return 0;
+}
+
 typedef struct {
     BurinAndroidSession *session;
     unsigned calls;
@@ -1232,6 +1297,7 @@ int main(void) {
     BURIN_CHECK(check_sparse_redraw() == 0);
     BURIN_CHECK(check_physical_framebuffer() == 0);
     BURIN_CHECK(check_raw_callback_stride() == 0);
+    BURIN_CHECK(check_exact_2x_quadrants() == 0);
     BURIN_CHECK(check_cpu_admission() == 0);
     BURIN_CHECK(check_callback_framebuffer_regressions() == 0);
     /* Legacy/unzeroed render_mode defaults safely to CPU FB mode */

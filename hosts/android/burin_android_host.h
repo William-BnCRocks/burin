@@ -10,8 +10,11 @@ extern "C" {
 typedef struct BurinAndroidSession BurinAndroidSession;
 
 /* CPU backing store only. Runtime dimensions, on_frame width/height and input
- * stay logical. Only opted-in callback rows and copy_argb8888 dimensions are
- * physical: round each logical dimension times scale to the nearest pixel. */
+ * stay logical in both modes. By default on_frame rows are logical (width * 4
+ * bytes). Opted-in callback rows and the copy_argb8888/framebuffer_rgba output
+ * (in both modes) are physical: each logical dimension times scale, rounded to
+ * the nearest pixel. Example: 40x20 at 2x passes 40x20 to on_frame and copies
+ * 80x40; default rows are 40 pixels, opted-in rows 80. */
 #define BURIN_ANDROID_MAX_PHYSICAL_DIM 8192U
 #define BURIN_ANDROID_MAX_FRAMEBUFFER_BYTES (64U * 1024U * 1024U)
 
