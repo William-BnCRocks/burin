@@ -903,6 +903,151 @@ def lifecycle(browser, origin):
     page.close()
 
 
+def storage_failures(browser, origin):
+    # Storage that cannot be read or written on one hide must keep what other
+    # loads stored, and this page's changes must land once it works again.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/assets/*.png", serve)
+    key = "burin-history:" + origin + "/"
+    existing = [[f"e{i}", {"viewport": [0, i], "panes": []}] for i in range(2)]
+
+    def transition(kind):
+        page.evaluate(f"dispatchEvent(new PageTransitionEvent('{kind}', {{persisted: true}}))")
+
+    def ids():
+        return page.evaluate("key => (JSON.parse(sessionStorage.getItem(key)) || []).map(([id]) => id)", key)
+
+    def raw():
+        return page.evaluate("key => sessionStorage.getItem(key)", key)
+
+    def revisit(y):
+        # Forward and Back again, leaving Overview at y, so this page has changes to write.
+        page.go_forward()
+        expect(page).to_have_title("Overview")
+        wait_for(page, TARGET)
+        page.evaluate(f"scrollTo(0, {y})")
+        page.go_back()
+        expect(page).to_have_title("Other")
+
+    page.goto(origin + "/other.html")
+    ready(page)
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    wait_for(page, LOADED)
+    page.evaluate(f"scrollTo(0, 900); document.querySelector('{PANE}').scrollTop = 700")
+    overview = page.evaluate("history.state.burinEntry")
+    page.go_back()
+    expect(page).to_have_title("Other")
+    transition("pagehide")
+    transition("pageshow")
+    page.evaluate("([key, records]) => sessionStorage.setItem(key, JSON.stringify(records))", [key, existing])
+    revisit(900)
+
+    # A read blocked once, with writes still working, must not drop them.
+    page.evaluate("""() => {
+        const proto = Storage.prototype, get = proto.getItem;
+        window.blocked = 0;
+        proto.getItem = function () {
+            proto.getItem = get;
+            blocked++;
+            throw new DOMException("blocked", "SecurityError");
+        };
+    }""")
+    transition("pagehide")
+    assert page.evaluate("blocked") == 1
+    assert ids()[:2] == ["e0", "e1"], ids()
+    transition("pageshow")
+    transition("pagehide")
+    assert ids()[:2] == ["e0", "e1"], ids()
+    assert overview in ids(), ids()
+    transition("pageshow")
+    print("blocked storage read passed")
+
+    # Failed writes, quota or not, neither evict the key nor shrink its records.
+    revisit(500)
+    for name in ("SecurityError", "QuotaExceededError"):
+        before = raw()
+        page.evaluate("""name => {
+            const proto = Storage.prototype, set = proto.setItem, remove = proto.removeItem;
+            window.calls = { set: 0, remove: 0 };
+            proto.setItem = function () {
+                calls.set++;
+                throw new DOMException("denied", name);
+            };
+            proto.removeItem = function (...args) {
+                calls.remove++;
+                return remove.apply(this, args);
+            };
+            window.unpatch = () => Object.assign(proto, { setItem: set, removeItem: remove });
+        }""", name)
+        transition("pagehide")
+        calls = page.evaluate("unpatch(), calls")
+        assert calls["set"] >= 1 and calls["remove"] == 0, (name, calls)
+        assert raw() == before, (name, raw(), before)
+        transition("pageshow")
+
+    # Once writes work again, the held changes land over the kept records.
+    transition("pagehide")
+    assert ids()[:2] == ["e0", "e1"], ids()
+    viewport = page.evaluate("([key, id]) => JSON.parse(sessionStorage.getItem(key)).find(([k]) => k === id)?.[1].viewport",
+                             [key, overview])
+    assert viewport == [0, 500], viewport
+    print("failed storage writes passed")
+    assert not errors, errors
+    page.close()
+
+
+def startup_focus(browser, origin):
+    # The reader can focus and type into a field before the Wasm arrives.
+    # Startup restoration under manual mode then leaves that focus alone.
+    page = browser.new_page(viewport={"width": 1024, "height": 720}, device_scale_factor=1)
+    page.set_default_timeout(5000)
+    errors, wasm, hold = [], [], [False]
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    # Short images keep the page within the viewport.
+    page.route("**/assets/*.png", lambda route: route.fulfill(
+        status=200, content_type="image/png", headers={"Cache-Control": "no-store"}, body=ASIDE))
+    page.route("**/_burin/views.wasm", lambda route: wasm.append(route) if hold[0] else route.continue_())
+    field = page.locator("#early")
+
+    page.goto(origin + "/other.html")
+    ready(page)
+    page.get_by_role("link", name="Overview", exact=True).evaluate("a => a.click()")
+    expect(page).to_have_title("Overview")
+    page.go_back()
+    expect(page).to_have_title("Other")
+    hold[0] = True
+    page.reload(wait_until="commit")
+    deadline = time.monotonic() + 5
+    while not wasm:
+        assert time.monotonic() < deadline
+        page.wait_for_timeout(10)
+    hold[0] = False
+    assert page.evaluate("history.scrollRestoration") == "manual"
+    page.evaluate("""() => {
+        const input = Object.assign(document.createElement("input"), { id: "early" });
+        input.setAttribute("aria-label", "Early");
+        document.querySelector("main").prepend(input);
+        input.focus({ preventScroll: true });
+    }""")
+    expect(field).to_be_in_viewport()
+    page.keyboard.type("abc")
+    assert page.evaluate("scrollY") == 0
+    wasm.pop().continue_()
+    ready(page)
+    quiet(page)
+    expect(field).to_be_focused()
+    page.keyboard.type("def")
+    expect(field).to_have_value("abcdef")
+    assert page.evaluate("scrollY") == 0
+    print("focus before startup passed")
+    assert not errors, errors
+    page.close()
+
+
 class Files(SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Content-Security-Policy",
@@ -931,6 +1076,8 @@ if __name__ == "__main__":
             fragments(browser, f"http://127.0.0.1:{server.server_port}")
             startup(browser, f"http://127.0.0.1:{server.server_port}")
             lifecycle(browser, f"http://127.0.0.1:{server.server_port}")
+            storage_failures(browser, f"http://127.0.0.1:{server.server_port}")
+            startup_focus(browser, f"http://127.0.0.1:{server.server_port}")
         finally:
             browser.close()
             server.shutdown()

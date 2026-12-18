@@ -119,10 +119,10 @@
                     saved.panes.every(p => Array.isArray(p) && typeof p[0] === "string" && pair(p[1])))
                     list.set(id, saved);
             }
-        } catch { /* Blocked or malformed storage reads as empty. */ }
+        } catch { return null; }
         return list;
     }
-    let recent = load();
+    let recent = load() ?? new Map();
     // This document's changes since it last wrote storage, null where it
     // dropped an entry. Other loads in this tab, such as those after this page
     // went into the back-forward cache, write too, so only these go over theirs.
@@ -143,6 +143,7 @@
     }
     function merged() {
         const list = load();
+        if (!list) return null;
         for (const [id, saved] of dirty) {
             list.delete(id);
             if (saved) list.set(id, saved);
@@ -151,17 +152,16 @@
         return list;
     }
     function keep() {
-        // Drop the oldest half until it fits, so the latest entries survive.
-        // Report whether everything fit, so nothing left out is forgotten here.
-        for (let list = Array.from(recent); ; list = list.slice(Math.ceil(list.length / 2))) {
-            try {
-                if (list.length) sessionStorage.setItem(store, JSON.stringify(list));
-                else sessionStorage.removeItem(store);
-                return list.length === recent.size;
-            } catch {
-                if (!list.length) return false;
-            }
-        }
+        // A failed read gives no basis for overwriting another document's
+        // records. On write failure keep both the prior data and our edits.
+        const list = merged();
+        if (!list) return;
+        try {
+            if (list.size) sessionStorage.setItem(store, JSON.stringify(Array.from(list)));
+            else sessionStorage.removeItem(store);
+            recent = list;
+            dirty.clear();
+        } catch { /* Retry on the next hide. */ }
     }
     const panes = () => main.querySelectorAll("[data-burin-scroll]");
     // Offsets still clamped by images without dimensions, and where each region
@@ -274,14 +274,13 @@
             }
         }
         // Merge over what storage holds now, which may be newer than this page.
-        recent = merged();
-        if (keep()) dirty.clear();
+        keep();
     });
     // Shown again from the back-forward cache, the page picks up what other
     // loads kept and resumes the targets the reader has not dropped.
     addEventListener("pageshow", event => {
         if (!event.persisted) return;
-        recent = merged();
+        recent = merged() ?? recent;
         unwatch();
         settle(loaded());
         follow();
@@ -437,6 +436,16 @@
     });
     early.abort();
     const left = recent.get(entry) || history.state?.burin;
-    if (history.scrollRestoration === "manual" && left) restore(left, touched);
+    if (history.scrollRestoration === "manual" && left) {
+        // A reader may already be typing in the static document without
+        // having scrolled. Keep that control visible and focused.
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement) {
+            touched.add(window);
+            const pane = active.closest("[data-burin-scroll]");
+            if (pane) touched.add(pane);
+        }
+        restore(left, touched);
+    }
     main.setAttribute("data-burin-ready", "");
 })().catch(() => { /* Static links and forms remain usable without Wasm. */ });
