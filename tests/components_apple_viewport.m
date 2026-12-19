@@ -178,7 +178,6 @@ static void Unmark(Secure *field) {
 #endif
 }
 
-#if TARGET_OS_IOS
 // Read the model directly. Submitting would save the mounted editor again.
 static BOOL NoteEquals(NSString *expected) {
     uint32_t count = 0;
@@ -189,6 +188,23 @@ static BOOL NoteEquals(NSString *expected) {
     return NO;
 }
 
+static BOOL Focus(Editor *field) {
+#if TARGET_OS_IOS
+    return field.window && [field becomeFirstResponder];
+#else
+    return [field.window makeFirstResponder:field];
+#endif
+}
+
+static BOOL Holds(Editor *field) {
+#if TARGET_OS_IOS
+    return field.isFirstResponder;
+#else
+    return field.window.firstResponder == field;
+#endif
+}
+
+#if TARGET_OS_IOS
 static int CheckComposition(View *host) {
     Editor *note = Labelled(host, [Editor class], @"Note");
     Type(note, @"a");
@@ -313,6 +329,65 @@ static int Check(void) {
     Editor *note = Labelled(host, [Editor class], @"Note");
     if (!note || ![Text(note) isEqual:@""] || Shown(host, rejected)) return 53;
     if (!Submit(host) || ![body isEqual:@"pin=&note=&action=save"]) return 54;
+
+    // A long code leaves no room for the compact submit, so the narrow width
+    // is refused and the mounted page stays. Returning, shortening the code
+    // and crossing back installs that width and its control.
+    NSString *full = [@"" stringByPaddingToLength:4096 withString:@"7" startingAtIndex:0];
+    Editor *code = Labelled(host, [Editor class], @"Code");
+    Type(code, full);
+    if (Shown(host, rejected)) return 42;
+    Resize(host, 300, 200);
+    for (int pass = 0; pass < 2; ++pass) {
+        if (burin_ui_viewport_width() != 700 || Button(host, @"Go") || !Labelled(host, [Editor class], @"Note") ||
+            Labelled(host, [Editor class], @"Code") != code || ![Text(code) isEqual:full] || Shown(host, rejected)) return 43;
+        Settle(host);
+    }
+    Resize(host, 700, 200);
+    Type(code, @"42");
+    if (burin_ui_viewport_width() != 700 || Button(host, @"Go")) return 44;
+    Resize(host, 300, 200);
+    code = Labelled(host, [Editor class], @"Code");
+    if (burin_ui_viewport_width() != 300 || !Button(host, @"Go") || Labelled(host, [Editor class], @"Note") ||
+        ![Text(code) isEqual:@"42"]) return 45;
+
+    // Shortening at the refused width installs it without another resize,
+    // keeping the corrected value and its focus.
+    Resize(host, 700, 200);
+    code = Labelled(host, [Editor class], @"Code");
+    BOOL held = Focus(code);
+    Type(code, full);
+    Resize(host, 300, 200);
+    if (burin_ui_viewport_width() != 700 || Button(host, @"Go") || Labelled(host, [Editor class], @"Code") != code ||
+        ![Text(code) isEqual:full] || (held && !Holds(code))) return 46;
+    Type(code, @"42");
+    Settle(host);
+    code = Labelled(host, [Editor class], @"Code");
+    if (burin_ui_viewport_width() != 300 || !Button(host, @"Go") || ![Text(code) isEqual:@"42"] ||
+        (held && !Holds(code)) || Shown(host, rejected)) return 47;
+    // The installed width refuses a code that would no longer fit, and the
+    // refused draft stays until it is corrected.
+    Type(code, full);
+    if (!Shown(host, rejected) || ![Text(code) isEqual:full] || !Button(host, @"Go")) return 48;
+    Type(code, @"");
+    Resize(host, 700, 200);
+    if (Shown(host, rejected) || burin_ui_viewport_width() != 700 || Button(host, @"Go")) return 49;
+
+    // An overflow no edit can relieve is offered again after leaving and
+    // after shortening, and each refusal keeps the editor and model value.
+    note = Labelled(host, [Editor class], @"Note");
+    Type(note, @"abc");
+    Resize(host, 1000, 200);
+    Resize(host, 700, 200);
+    Resize(host, 1000, 200);
+    Type(note, @"ab");
+    for (int pass = 0; pass < 2; ++pass) {
+        Settle(host);
+        if (burin_ui_viewport_width() != 700 || Shown(host, @"Row") || Labelled(host, [Editor class], @"Note") != note ||
+            ![Text(note) isEqual:@"ab"] || !NoteEquals(@"ab") || Shown(host, rejected)) return 56;
+    }
+    Resize(host, 700, 200);
+    Type(note, @"");
 
     // A refused width keeps the mounted page and the model's width. Another
     // page is offered that width again and shows its wide-only control.

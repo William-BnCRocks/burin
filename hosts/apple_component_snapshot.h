@@ -11,7 +11,7 @@ static NSString *String(const char *s) {
 @property(nonatomic, readonly) NSRange pageRange;
 @property(nonatomic, readonly, copy) NSString *pagePath;
 - (instancetype)initWithItems:(const BurinElement *)items count:(uint32_t)count;
-- (void)commit:(NSString *)text forField:(uint32_t)field;
+- (NSString *)commit:(NSString *)text forField:(uint32_t)field;
 - (BOOL)matchesShell:(BurinSnapshot *)other;
 - (BOOL)matchesPage:(BurinSnapshot *)other;
 @end
@@ -74,9 +74,12 @@ static NSString *String(const char *s) {
 }
 
 // Never compare marked text or rejected drafts with committed model text.
-- (void)commit:(NSString *)text forField:(uint32_t)field {
+// Returns the value this commit replaces.
+- (NSString *)commit:(NSString *)text forField:(uint32_t)field {
     NSMutableDictionary *values = _pageValues[@(field)] ? _pageValues : _shellValues;
+    NSString *previous = values[@(field)];
     values[@(field)] = [text copy];
+    return previous;
 }
 
 - (BOOL)matchesShell:(BurinSnapshot *)other {

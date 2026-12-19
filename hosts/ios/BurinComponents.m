@@ -144,6 +144,8 @@ static UILabel *Label(const BurinElement *element) {
     UIEdgeInsets insets = self.safeAreaInsets;
     CGFloat width = CGRectGetWidth(self.bounds) - insets.left - insets.right;
     _viewportPending = NO;
+    // Leaving a refused width retires the refusal, so a later return offers it again.
+    if (width != _refusedWidth) _refusedWidth = 0;
     BOOL offerWidth = width > 0 && width != _viewportWidth && width != _refusedWidth;
     // Returning to the mounted width cancels the resize, but the editor
     // can still finish composition without sending an edit notification.
@@ -165,7 +167,8 @@ static UILabel *Label(const BurinElement *element) {
     BOOL changed = burin_ui_set_viewport_width((float)width) != 0;
     if (burin_ui_viewport_width() != (float)width) {
         // An overflowing projection keeps the previous bounds and controls.
-        // This projection is not offered the same width again.
+        // This projection is not offered the same width again until the
+        // view leaves it or an edit frees space.
         _refusedWidth = width;
         return NO;
     }
@@ -327,11 +330,20 @@ static UILabel *Label(const BurinElement *element) {
         [_rejectedFields addObject:field];
         [self showRefusal:YES];
     } else {
-        [_snapshot commit:field.text forField:(uint32_t)field.tag];
+        [self committed:bytes.length replacing:[_snapshot commit:field.text forField:(uint32_t)field.tag]];
         [_rejectedFields removeObject:field];
         if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
     }
     return saved;
+}
+
+// A shorter committed value frees projection space, so a width this
+// projection refused is offered again by the next layout.
+- (void)committed:(NSUInteger)length replacing:(NSString *)previous {
+    if (_refusedWidth && length < [previous lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) {
+        _refusedWidth = 0;
+        [self setNeedsLayout];
+    }
 }
 
 - (void)textViewDidChange:(UITextView *)field {
