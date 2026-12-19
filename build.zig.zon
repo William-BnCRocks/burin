@@ -28,6 +28,7 @@
         "scripts/study_trace.zig",
         "tests/site_studies.md",
         "tests/etch_preview_fixture.zig",
+        "tests/etch_preview_media.zig",
         "tests/etch_preview_wasm.mjs",
         "blueprints",
         "include",

@@ -1360,6 +1360,10 @@ pub fn build(b: *std.Build) void {
         "src/etch_h264.zig",
         "src/reflect.zig",
     });
+    const preview_tests = b.addTest(.{
+        .root_module = componentModule(b, b.path("tests/etch_preview_media.zig"), "scripts/etch_preview_gen.zig", b.graph.host, optimize),
+    });
+    test_etch_step.dependOn(&b.addRunArtifact(preview_tests).step);
     if (enable_sluice) {
         if (b.lazyDependency("sluice", .{
             .target = target,

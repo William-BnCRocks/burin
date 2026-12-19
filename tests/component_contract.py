@@ -6,7 +6,7 @@ APPS = ("examples/navigation.zig", "examples/departures.zig", "examples/template
 ENTRIES = ("src/component_wasm.zig", "scripts/component_site.zig", "src/component_abi.zig",
            "scripts/etch_preview_gen.zig")
 PREVIEW = ("scripts/component_preview.py", "scripts/verify_views.mjs", "tests/etch_preview_fixture.zig",
-           "tests/etch_preview_wasm.mjs", "examples/templates/workspace.md")
+           "tests/etch_preview_media.zig", "tests/etch_preview_wasm.mjs", "examples/templates/workspace.md")
 CORE = "src/components.zig"
 HOSTS = ("hosts/windows/burin_components.c", "hosts/linux/burin_components_gtk.c",
          "hosts/macos/BurinComponents.m", "hosts/ios/BurinComponents.m",
@@ -52,7 +52,9 @@ def audit(files):
         # after tests remain in scope and are covered by the mutation below.
         runtime = re.sub(r'^test "[^"\n]+" \{\n.*?^\}\s*$', '', files[path], flags=re.M | re.S)
         code = re.sub(r'\s+', '', runtime)
-        if 'constapp=@import("application").app;' not in code or '.pages=&.' in code:
+        shared_app = ('constapp=@import("application").app;' in code or
+                      'constapplication=@import("application");constapp=application.app;' in code)
+        if not shared_app or '.pages=&.' in code:
             errors.append("local UI tree in " + path)
     if 'constapp=b.createModule(.{.root_source_file=source,' not in build or \
             'm.addImport("application",app);' not in build:
@@ -123,6 +125,9 @@ def main():
     mutations = [
         ("build.zig.zon", files["build.zig.zon"].replace('"scripts/etch_preview_gen.zig"', '"missing"'),
          "missing package input scripts/etch_preview_gen.zig"),
+        ("build.zig.zon", files["build.zig.zon"].replace('"tests/etch_preview_media.zig"', '"missing"'),
+         "missing package input tests/etch_preview_media.zig"),
+        (ENTRIES[3], files[ENTRIES[3]].replace('@import("application")', '@import("other")'), "local UI"),
         (ENTRIES[3], files[ENTRIES[3]] + '\nconst fork = ui.App{ .pages = &.{} };', "local UI"),
         (CORE, files[CORE] + "\npub const Theme = enum { light, dark };", "closed framework"),
         (CORE, files[CORE].replace("?Tokens = null", "Tokens = .{}"), "tokens must"),
