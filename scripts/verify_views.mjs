@@ -26,6 +26,7 @@ for (const file of files) {
     assert(path.length <= app.route_cap(), route + " exceeds route capacity");
     bytes(app.route_ptr(), path.length).set(path);
     const len = app.render_view(path.length);
+    assert.equal(app.view_ok(), 1, route + " Wasm render failed");
     const body = decoder.decode(bytes(app.body_ptr(), len));
     const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
     const html = readFileSync(file, "utf8");
@@ -34,7 +35,9 @@ for (const file of files) {
         (_, attr, rest) => ' ' + attr + '="' + root + (rest || "index.html") + '"');
     const escaped = title.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
-    assert(len && html.includes("<main data-burin-view>" + rebased + "</main>"), route + " body mismatch or empty Wasm output");
+    assert(html.includes("<main data-burin-view>" + rebased + "</main>"), route + " body mismatch");
     assert(html.includes("<title>" + escaped + "</title>"), route + " title mismatch");
+    assert.equal(app.render_view(0), 0, "accepted invalid route length");
+    assert.equal(app.view_ok(), 0, "invalid route reused last render");
     console.log("verified", route, len, "bytes");
 }

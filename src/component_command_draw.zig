@@ -1,6 +1,6 @@
 //! Optional canvas layer. Keep one Controller per ui.input.Input and give
-//! actions a distinct surface ID. Draw after ui.draw, reserving launcher
-//! bounds in logical coordinates. While open, expose only this surface to
+//! actions a distinct surface ID. Use controller.input and call drawOverlay
+//! after ui.draw. While open, expose only this surface to
 //! accessibility. Route input here first and redraw on a non-null effect
 //! (including .none). Forward unhandled events to the ordinary input path.
 //! The command runtime owns filtering, bindings, selection and toast timing.
@@ -38,10 +38,17 @@ pub const Controller = struct {
     page_back: bool = false,
     last_ms: ?u64 = null,
     pressed: ?u32 = null,
+    launcher_present: bool = false,
     launcher_focused: bool = false,
 
     pub fn init(surface_id: u32) Controller {
         return .{ .actions = a11y.ActionSurface.init(surface_id) };
+    }
+
+    /// The returned input borrows this controller, state and surface. Keep
+    /// all three at stable addresses until the input is retired.
+    pub fn input(self: *Controller, app: ui.App, state: *ui.State, surface: *a11y.ActionSurface) Input {
+        return .{ .app = app, .state = state, .surface = surface, .command_state = &self.commands };
     }
 
     pub fn mode(self: *const Controller, app: ui.App) u32 {
@@ -66,11 +73,22 @@ pub const Controller = struct {
         return self.event(in, 6, delta_ms, "");
     }
 
+    fn resize(self: *Controller, in: *Input, width: f32) void {
+        // Result action IDs are indices. A resize can rebind an index even
+        // when the new list has the same length and enabled flags.
+        if (self.commands.viewport_width != width) {
+            self.pressed = null;
+            self.actions.publish(&.{});
+        }
+        self.commands.resize(in.app, in.state, width);
+    }
+
     /// Raw command protocol. Send event 2 for a complete query replacement.
     pub fn event(self: *Controller, in: *Input, kind: u32, arg: u32, bytes: Text) !?ui.Effect {
         const app = in.app;
         if (self.commands.get(app, 0, 0) == 0) return null;
         const old = self.mode(app);
+        if (in.surface.component_width) |width| self.resize(in, width);
         const result = self.commands.event(app, in.state, kind, arg, bytes);
         if (result == 0) return null;
         const current = self.mode(app);
@@ -87,7 +105,7 @@ pub const Controller = struct {
         }
         if (old != 0 and current == 0) {
             in.state.focus = self.commands.get(app, 9, 0);
-            self.launcher_focused = in.state.focus == 0 and result != 2;
+            self.launcher_focused = self.launcher_focused and in.state.focus == 0 and result != 2;
         }
         if (current != 0) in.surface.clearFocus();
         defer if (current == 0) {
@@ -157,6 +175,12 @@ pub const Controller = struct {
 
     /// Invoke a current action after the host validates its generation.
     pub fn invoke(self: *Controller, in: *Input, id: u32) !?ui.Effect {
+        if (in.surface.component_width) |width| {
+            if (self.commands.viewport_width != width) {
+                self.resize(in, width);
+                return .none;
+            }
+        }
         const item = self.actions.findById(id) orelse return null;
         if (!item.enabled) return .none;
         // Notice actions follow the fixed IDs. Event 7 always removes the
@@ -166,7 +190,11 @@ pub const Controller = struct {
             return self.event(in, 7, 0, "");
         }
         switch (id) {
-            launcher => return self.event(in, 1, 0, ""),
+            launcher => {
+                const effect = try self.event(in, 1, 0, "");
+                if (effect != null) self.launcher_focused = true;
+                return effect;
+            },
             dismiss => return self.event(in, 4, 0, ""),
             previous_results, next_results => {
                 const count = self.commands.get(in.app, 2, 0);
@@ -253,6 +281,7 @@ pub const Controller = struct {
             },
             .tab_key => |t| {
                 if (open) return self.key(in, if (t.shift) 38 else 40, 0, false);
+                if (!self.launcher_present) return null;
                 if (self.launcher_focused) {
                     // Let native Tab move once. An empty control order leaves
                     // the launcher as the only stop in either direction.
@@ -284,11 +313,22 @@ pub const Controller = struct {
         return if (open) ui.Effect.none else null;
     }
 
-    /// The base action surface supplies popover anchor bounds.
+    /// Draw dialogs and notices without reserving a separate launcher.
+    pub fn drawOverlay(self: *Controller, in: *Input, vp: @import("viewport.zig").ViewportMetrics, b: *kit.DrawBuilder) !void {
+        try self.draw(in, vp, b, .{ 0, 0, 0, 0 });
+    }
+
+    /// For hosts that explicitly reserve an extra launcher in logical coordinates.
     pub fn draw(self: *Controller, in: *Input, vp: @import("viewport.zig").ViewportMetrics, b: *kit.DrawBuilder, slot: Rect) !void {
         const app = in.app;
+        // Failed and zero-area frames present nothing but keep the focus
+        // claim. Only a successful frame without the slot releases it.
+        self.launcher_present = false;
         errdefer self.actions.publish(&.{});
-        if (self.commands.get(app, 0, 0) == 0) return self.actions.publish(&.{});
+        if (self.commands.get(app, 0, 0) == 0) {
+            self.launcher_focused = false;
+            return self.actions.publish(&.{});
+        }
         var area = try vp.usableRect();
         if (try vp.foldPanes()) |panes| area = panes[0];
         if (b.clip_depth >= kit.MAX_CLIP_DEPTH) return error.ClipDepthExceeded;
@@ -298,18 +338,25 @@ pub const Controller = struct {
         if (area[2] <= 0 or area[3] <= 0) return self.actions.publish(&.{});
         var f: Frame = .{ .app = app, .b = b, .scale = vp.font_scale };
         const c = &self.commands;
+        self.resize(in, area[2]);
         const m = self.mode(app);
 
         const button = ui.resolve(app, .submit, .{});
         const row = @max(dp(button.min_height), f.style(button).lineHeightPx() + 2 * dp(button.padding), 1);
         const launch = kit.intersectRects(slot, area);
+        const has_slot = launch[2] > 0 and launch[3] > 0;
+        const focused = has_slot and self.launcher_focused and in.state.focus == 0;
         const toast_h = if (c.get(app, 5, 0) != 0) @min(row, area[3] / 4) else 0;
         if (m == 0) {
-            try f.cell(launcher, launch, button, c.text(app, 0, 0), "", true, self.launcher_focused and in.state.focus == 0);
+            if (has_slot) try f.cell(launcher, launch, button, c.text(app, 0, 0), "", true, focused);
         } else {
             in.surface.clearFocus();
             area[3] -= toast_h;
-            const anchor = if (in.surface.findById(c.get(app, 7, 0))) |item| item.rect else launch;
+            const anchor = if (in.surface.findById(c.get(app, 7, 0))) |item|
+                item.rect
+            else if (in.surface.findById(c.get(app, 9, 0))) |opener|
+                opener.rect
+            else if (has_slot) launch else Rect{ area[0], area[1], area[2], 0 };
             const count = c.get(app, 2, 0);
             const selected = c.get(app, 3, 0);
             const description = if (m == 2) c.text(app, 5, 0) else "";
@@ -408,6 +455,8 @@ pub const Controller = struct {
             try f.cell(notice_action, .{ area[0], area[1] + area[3] - h, area[2], h }, s, c.text(app, 4, 0), "Dismiss", true, false);
         }
         if (b.truncated) return error.BufferFull;
+        self.launcher_present = has_slot;
+        self.launcher_focused = focused;
         self.actions.publish(f.items[0..f.n]);
         self.actions.clearFocus();
         if (f.focus != 0) try self.actions.focusById(f.focus);
@@ -980,13 +1029,18 @@ test "Tab retains the only launcher or moves once to the nearest canvas control"
         }, .state = &state, .surface = &surface };
         var c = Controller.init(2);
         const tab = @import("shell.zig").DesktopEvent{ .tab_key = .{ .shift = reverse } };
+        try t.expect(try c.desktop(&in, tab, false) == null);
+        _ = try c.key(&in, 'k', 2, false);
+        try t.expectEqual(1, c.mode(in.app));
+        _ = try c.key(&in, 27, 0, false);
+        try t.expect(!c.launcher_focused);
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        try c.draw(&in, vp, &b, .{ 10, 10, 120, 44 });
         for (0..2) |_| {
             if (try c.desktop(&in, tab, false) == null) _ = try in.desktop(tab);
             try t.expect(c.launcher_focused);
             try t.expectEqual(0, state.focus);
         }
-        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
-        try c.draw(&in, vp, &b, .{ 10, 10, 120, 44 });
         try t.expect(try c.key(&in, 13, 0, false) != null);
         try t.expectEqual(1, c.mode(in.app));
         _ = try c.key(&in, 27, 0, false);
@@ -1002,5 +1056,190 @@ test "Tab retains the only launcher or moves once to the nearest canvas control"
             try t.expectEqual(id, state.focus);
             try t.expectEqual(id == 0, c.launcher_focused);
         }
+        try c.drawOverlay(&in, vp, &b);
+        try t.expect(!c.launcher_focused);
+        try t.expect(try c.desktop(&in, tab, false) == null);
     }
+}
+
+test "a pressed result cannot activate the replacement at its index after resize" {
+    const t = std.testing;
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+        ui.arrange(.{ .visible_from = 500 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Wide", .path = "/" } }} }),
+        ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{.{ .link = .{ .id = 2, .label = "Narrow", .path = "/" } }} }),
+    } }}, .commands = &.{
+        .{ .id = 10, .title = "Wide", .action = .{ .activate = 1 } },
+        .{ .id = 11, .title = "Narrow", .action = .{ .activate = 2 } },
+    } };
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = app, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    surface.component_width = 500;
+    _ = try c.event(&in, 1, 0, "");
+    c.actions.publish(&.{Item.init(first_result, "Wide", true, .{ 0, 0, 20, 20 })});
+    _ = try c.desktop(&in, .{ .pointer_down = .{ .x = 5, .y = 5, .button = 0 } }, false);
+    try t.expectEqual(first_result, c.pressed.?);
+    surface.component_width = 499;
+    _ = try c.desktop(&in, .{ .pointer_up = .{ .x = 5, .y = 5, .button = 0 } }, false);
+    try t.expectEqual(1, c.mode(app));
+    try t.expectEqualStrings("Narrow", c.commands.text(app, 2, 0));
+    try t.expectEqual(0, c.actions.count);
+}
+
+test "authored palette buttons share command input without a launcher or form submission" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(600, 600, 1);
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var c = Controller.init(2);
+    var in = c.input(.{
+        .name = "Metadata",
+        .command_label = "Find an action",
+        .commands = &.{.{ .id = 10, .title = "Entry", .action = .{ .toast = .{ .title = "Done" } } }},
+        .styles = &.{.{ .role = .submit, .style = .{ .min_height = 60 } }},
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{
+            ui.styled(.{ .min_height = 72 }, .{ .palette_button = .{ .id = 4, .label = "Commands" } }),
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .palette_button = .{ .id = 5, .label = "More" } },
+                .{ .submit = .{ .id = 6, .label = "Save", .name = "intent", .value = "save" } },
+            } } },
+        } }},
+    }, &state, &surface);
+    try ui.draw.draw(in.app, &state, vp, &b, &surface);
+    try c.drawOverlay(&in, vp, &b);
+    try t.expectEqual(0, c.actions.count);
+    try t.expectEqual(3, surface.count);
+    try t.expectEqual(Rect{ 0, 0, 600, 72 }, surface.findById(4).?.rect);
+    try t.expectEqual(60, surface.findById(5).?.rect[3]);
+    try t.expectEqualStrings("Commands", surface.findById(4).?.labelSlice());
+    const tab = @import("shell.zig").DesktopEvent{ .tab_key = .{ .shift = false } };
+    try t.expect(try c.desktop(&in, tab, false) == null);
+    _ = try in.desktop(tab);
+    try t.expectEqual(4, state.focus);
+    var unbound: Input = .{ .app = in.app, .state = &state, .surface = &surface };
+    try t.expect(try unbound.activateFocused() == .none);
+    try t.expectEqual(4, state.focus);
+    try t.expectEqual(0, c.mode(in.app));
+    for ([_]u32{ 4, 5 }) |id| {
+        const r = surface.findById(id).?.rect;
+        if (id == 4) {
+            try t.expect(try in.activateFocused() == .none);
+        } else {
+            _ = try in.desktop(.{ .pointer_down = .{ .x = 10, .y = r[1] + 5, .button = 0 } });
+            try t.expect(try in.desktop(.{ .pointer_up = .{ .x = 10, .y = r[1] + 5, .button = 0 } }) == .none);
+        }
+        try t.expectEqual(1, c.mode(in.app));
+        try t.expectEqual(id, c.commands.get(in.app, 9, 0));
+        try t.expectEqual(0, surface.focused_action_id);
+        try c.drawOverlay(&in, vp, &b);
+        try t.expectEqual(r[1] + r[3], c.actions.findById(dismiss).?.rect[1]);
+        _ = try c.desktop(&in, .{ .ime_commit = "é" }, false);
+        try t.expectEqualStrings("é", c.commands.text(in.app, 6, 0));
+        _ = try c.key(&in, 27, 0, false);
+        try t.expectEqual(id, surface.focused_action_id);
+        try t.expect(!c.launcher_focused);
+    }
+    _ = try in.desktop(tab);
+    try t.expect(try in.activateFocused() == .submit);
+}
+
+test "launcher focus survives failed and zero-area frames but not an intentional removal" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    var buf: [1024]@import("instance.zig").Instance = undefined;
+    var tiny: [1]@import("instance.zig").Instance = undefined;
+    const vp = try @import("viewport.zig").ViewportMetrics.desktop(300, 140, 1);
+    var hidden = vp;
+    hidden.keyboard_inset = 140;
+    const slot: Rect = .{ 10, 10, 120, 44 };
+    var surface = a11y.ActionSurface.init(1);
+    var state: ui.State = .{};
+    var in: Input = .{ .app = .{
+        .name = "Test",
+        .pages = &.{.{ .title = "Home", .path = "/", .children = &.{.{ .heading = "Read only" }} }},
+        .commands = &.{.{ .id = 1, .title = "Entry", .action = .{ .toast = .{ .title = "Done" } } }},
+    }, .state = &state, .surface = &surface };
+    var c = Controller.init(2);
+    const tab = @import("shell.zig").DesktopEvent{ .tab_key = .{ .shift = false } };
+    var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(try c.desktop(&in, tab, false) != null);
+    try t.expect(c.launcher_focused);
+
+    var small = kit.DrawBuilder.init(&tiny, &theme.LIGHT, ga);
+    try t.expectError(error.BufferFull, c.draw(&in, vp, &small, slot));
+    try t.expectEqual(0, c.actions.count);
+    // Nothing is presented, so neither Enter nor Tab reaches the launcher.
+    try t.expect(try c.key(&in, 13, 0, false) == null);
+    try t.expect(try c.desktop(&in, tab, false) == null);
+    try t.expectEqual(0, c.mode(in.app));
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(c.launcher_focused);
+    try t.expectEqual(launcher, c.actions.focused_action_id);
+
+    // A keyboard covering the view fails, and an empty clip has no area.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try t.expectError(error.InvalidInsets, c.draw(&in, hidden, &b, slot));
+    try t.expectEqual(0, c.actions.count);
+    try t.expect(try c.key(&in, ' ', 0, false) == null);
+    b.pushClip(.{ 0, 0, 0, 0 });
+    try c.draw(&in, vp, &b, slot);
+    b.popClip();
+    try t.expectEqual(0, c.actions.count);
+    try t.expect(try c.key(&in, ' ', 0, false) == null);
+    try t.expect(c.launcher_focused);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(c.launcher_focused);
+    try t.expect(try c.key(&in, 13, 0, false) != null);
+    try t.expectEqual(1, c.mode(in.app));
+    _ = try c.key(&in, 27, 0, false);
+    try t.expect(c.launcher_focused);
+
+    // Focus taken elsewhere during a failed frame is released, not regained.
+    small = kit.DrawBuilder.init(&tiny, &theme.LIGHT, ga);
+    try t.expectError(error.BufferFull, c.draw(&in, vp, &small, slot));
+    in.app.navigation = &.{.{ .id = 2, .label = "Home", .path = "/" }};
+    state.focus = 2;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expectEqual(2, state.focus);
+    try t.expect(!c.launcher_focused);
+    in.app.navigation = &.{};
+    state.focus = 0;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
+    try t.expect(try c.desktop(&in, tab, false) != null);
+    try t.expect(c.launcher_focused);
+
+    // A successful frame without the slot releases focus for good.
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.drawOverlay(&in, vp, &b);
+    try t.expect(!c.launcher_focused);
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
+
+    // So does removing every command.
+    try t.expect(try c.desktop(&in, tab, false) != null);
+    try t.expect(c.launcher_focused);
+    const commands = in.app.commands;
+    in.app.commands = &.{};
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
+    in.app.commands = commands;
+    b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+    try c.draw(&in, vp, &b, slot);
+    try t.expect(!c.launcher_focused);
 }

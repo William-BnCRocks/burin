@@ -9,6 +9,7 @@ const mobile = @import("mobile.zig");
 const Kind = enum { field, command };
 
 const Controls = struct {
+    width: ?f32 = null,
     id: u32,
     kind: ?Kind = null,
     first: u32 = 0,
@@ -28,8 +29,8 @@ const Controls = struct {
     }
 
     fn walk(self: *Controls, nodes: []const ui.Node) void {
-        for (nodes) |node| switch (node) {
-            .styled => |s| self.walk(s.child[0..1]),
+        for (nodes) |raw| switch (raw.viewportContent(self.width) orelse continue) {
+            .styled => unreachable,
             .card, .column, .row, .list, .list_row => |children| self.walk(children),
             .fragment => |f| self.walk(f.children),
             .form => |form| self.walk(form.children),
@@ -37,7 +38,7 @@ const Controls = struct {
             inline .select, .checkbox => |field| self.add(field.id, .command),
             .disclosure => |d| self.walk(d.children),
             .link => |link| self.add(link.id, .command),
-            .submit => |button| self.add(button.id, .command),
+            inline .submit, .palette_button => |button| self.add(button.id, .command),
             else => {},
         };
     }
@@ -59,6 +60,8 @@ pub const Input = struct {
     state: *ui.State,
     surface: *a11y.ActionSurface,
     press: ?Press = null,
+    /// Borrowed for the lifetime of this input. Leave null without a command host.
+    command_state: ?*ui.CommandState = null,
     /// Share with ui.draw.drawWithScroll. Redraw after consuming a wheel or drag.
     scroll_state: ?*ui.draw.ScrollState = null,
     pointer: ?[2]f32 = null,
@@ -70,7 +73,7 @@ pub const Input = struct {
     touch_y: f32 = 0,
 
     fn controls(self: Input, id: u32) Controls {
-        var order: Controls = .{ .id = id };
+        var order: Controls = .{ .id = id, .width = self.surface.component_width orelse self.state.viewport_width };
         if (self.state.page >= self.app.pages.len) return order;
         for (self.app.navigation) |link| order.add(link.id, .command);
         order.walk(self.app.pages[self.state.page].children);
@@ -113,11 +116,17 @@ pub const Input = struct {
     fn activate(self: *Input, id: u32) !ui.Effect {
         self.press = null;
         defer self.syncFocus();
+        if (self.state.isPaletteButton(self.app, id)) {
+            const commands = self.command_state orelse return .none;
+            _ = commands.event(self.app, self.state, 1, id, "");
+            return .none;
+        }
         return self.state.activate(self.app, id);
     }
 
     /// Host Enter/Space or accessibility activation.
     pub fn activateFocused(self: *Input) !ui.Effect {
+        if (self.surface.component_width) |w| self.state.setViewportWidth(self.app, w);
         const item = self.surface.findById(self.state.focus) orelse return .none;
         if (!self.actionable(item)) return .none;
         return self.activate(item.action_id);
@@ -156,6 +165,7 @@ pub const Input = struct {
     }
 
     pub fn desktop(self: *Input, event: shell.DesktopEvent) !ui.Effect {
+        if (self.surface.component_width) |w| self.state.setViewportWidth(self.app, w);
         switch (event) {
             .pointer_move => |p| self.pointer = .{ p.x, p.y },
             .scroll_wheel => |s| if (self.scroll_state) |scrolls| {
@@ -196,6 +206,7 @@ pub const Input = struct {
 
     /// Inject each raw contact once. A second finger cannot release the first.
     pub fn touch(self: *Input, device: *mobile.MobileState, point: mobile.TouchPoint) !ui.Effect {
+        if (self.surface.component_width) |w| self.state.setViewportWidth(self.app, w);
         if (device.surface_id != self.surface.surface_id or
             (point.surface_id != 0 and point.surface_id != device.surface_id)) return .none;
         if (!device.shouldTick()) {
@@ -260,6 +271,7 @@ pub const Input = struct {
 
     /// Drain after commitIme, before dispatching a change of focus.
     pub fn committedIme(self: *Input, device: *mobile.MobileState) !ui.Effect {
+        if (self.surface.component_width) |w| self.state.setViewportWidth(self.app, w);
         if (device.surface_id != self.surface.surface_id or device.ime_committed_len == 0) return .none;
         if (!device.shouldTick()) return .none;
         defer _ = device.consumeCommittedIme(null);
@@ -404,4 +416,44 @@ test "component input touch cannot revive a lost contact or a cancelled drag" {
     _ = try input.touch(&device, testContact(2, .ended, 5));
     _ = try input.touch(&device, testContact(1, .moved, 6));
     try std.testing.expect(try input.touch(&device, end) == .navigate);
+}
+
+test "stacked layouts use the rendered range for Tab, stale hits and password lifetime" {
+    const t = std.testing;
+    const form: ui.Node = .{ .form = .{ .action = "/", .children = &.{
+        .{ .input = .{ .id = 2, .name = "p", .label = "Field", .kind = .password, .required = true } },
+        .{ .submit = .{ .id = 3, .label = "Save", .name = "go", .value = "1" } },
+    } } };
+    // The outer layout controls the whole form. The inner range is shadowed.
+    const section = comptime ui.arrange(.{ .visible_below = 500 }, .{ .column = &.{form} });
+    const app: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        .{ .link = .{ .id = 1, .label = "Home", .path = "/" } },
+        ui.arrange(.{ .visible_from = 500 }, ui.styled(.{}, section)),
+        .{ .link = .{ .id = 4, .label = "Help", .path = "/" } },
+    } }} };
+    try ui.validate(app);
+    var state: ui.State = .{};
+    var surface = a11y.ActionSurface.init(1);
+    const visible_actions = actions ++ [_]a11y.ActionItem{.init(4, "Help", true, .{ 60, 0, 10, 10 })};
+    surface.publish(&visible_actions);
+    var input: Input = .{ .app = app, .state = &state, .surface = &surface };
+    surface.component_width = 500;
+    for ([_]u32{ 1, 2, 3 }) |id| {
+        _ = try input.desktop(.{ .tab_key = .{ .shift = false } });
+        try t.expectEqual(id, state.focus);
+    }
+    try t.expectError(error.Required, input.activateFocused());
+    try state.edit(app, 2, "sample");
+    surface.component_width = 499;
+    _ = try input.desktop(.{ .pointer_down = .{ .x = 25, .y = 5, .button = 0 } });
+    _ = try input.desktop(.{ .pointer_up = .{ .x = 25, .y = 5, .button = 0 } });
+    try t.expectEqual(0, state.focus);
+    for ([_]u32{ 4, 1, 4 }) |id| {
+        _ = try input.desktop(.{ .tab_key = .{ .shift = true } });
+        try t.expectEqual(id, state.focus);
+    }
+    try t.expectEqualStrings("sample", state.value(2));
+    _ = try state.activate(app, 1);
+    state.setViewportWidth(app, null);
+    try t.expectEqualStrings("", state.currentValue(app, 2));
 }

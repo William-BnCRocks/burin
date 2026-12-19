@@ -70,6 +70,14 @@ Java_com_burin_ui_BurinComponents_render(JNIEnv *env, jobject view) {
     return JNI_TRUE;
 }
 
+// Logical width in dp. Nonzero when the visible tree changed.
+JNIEXPORT jint JNICALL
+Java_com_burin_ui_BurinComponents_viewport(JNIEnv *env, jclass cls, jfloat width) {
+    (void)env;
+    (void)cls;
+    return burin_ui_set_viewport_width(width);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_burin_ui_BurinComponents_password(JNIEnv *env, jclass cls, jint id) {
     (void)env;

@@ -14,12 +14,14 @@ typedef NSStackView Stack;
 
 @protocol Refresh
 - (void)render;
+- (void)activateControl:(uint32_t)identity;
 @end
 
 View *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 static BurinElement tree[64];
 static BurinLayout layouts[64];
 const BurinLayout *burin_ui_layouts(void) { return layouts; }
+int burin_ui_set_viewport_width(float width) { (void)width; return 0; }
 // The solver itself is tested in Zig. This fixture checks the geometry passed
 // through the host boundary and the resulting native control frames.
 int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t count, float available) {
@@ -44,13 +46,23 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     return tree;
 }
 int burin_ui_password(uint32_t id) { (void)id; return 0; }
+// Drafts over eight bytes are refused, as an overlong value would be.
 int burin_ui_edit(uint32_t id, const char *text, uint32_t len) {
-    (void)id; (void)text; (void)len;
-    return 0;
+    (void)id; (void)text;
+    return len <= 8;
 }
-static uint32_t enabled, mode, selected, sequence, opener, activated;
+static uint32_t enabled, mode, selected, sequence, opener, activated, calls;
 static NSString *query;
+static BOOL Projected(uint32_t id) {
+    for (uint32_t i = 0; id && i < used; ++i) if (tree[i].id == id) return YES;
+    return NO;
+}
+// Only the ID marks the palette button. Label and role are never consulted.
+static uint32_t paletteButton = 78;
 int burin_ui_activate(uint32_t id) {
+    ++calls;
+    if (!Projected(id)) return -1;
+    if (id == paletteButton && enabled) return burin_ui_command_event(1, id, NULL, 0) ? 4 : 0;
     activated = id;
     return 1;
 }
@@ -63,9 +75,11 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
         case 4: return index != 1;
         case 5: return sequence;
         case 6: return 1;
-        case 7: case 9: return opener;
+        case 7: return mode == 2 ? 77 : 0;
+        case 9: return opener;
         case 8: return 5000;
         case 10: return 77;
+        case 16: return index == paletteButton && Projected(index);
         default: return 0;
     }
 }
@@ -87,13 +101,13 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
     if (kind == 5 && (arg & 255) == 13) { kind = 3; arg = selected; }
     if (kind == 5 && (arg & 255) == 40) { selected = 2; return 1; }
     switch (kind) {
-        case 1: mode = 1; selected = 0; return 1;
+        case 1: mode = 1; opener = arg; selected = 0; return 1;
         case 2:
             query = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
             return 1;
         case 3:
             if (arg == 1) return 0;
-            if (mode == 1 && arg == 0) { mode = 2; opener = 77; return 1; }
+            if (mode == 1 && arg == 0) { mode = 2; return 1; }
             mode = 0;
             sequence = 1;
             return 2;
@@ -184,9 +198,22 @@ static Scroll *Pane(View *label) {
     return nil;
 }
 
+#if TARGET_OS_IOS
+// The app mounts the fixture inside the window's safe area. A detached view
+// has no keyboard geometry and cannot dispatch button or search events.
+static __weak UIView *pageStage;
+#endif
+
 static void Resize(View *host, CGFloat width, CGFloat height) {
+#if TARGET_OS_IOS
+    if (host.superview != pageStage) {
+        for (UIView *old in pageStage.subviews) [old removeFromSuperview];
+        [pageStage addSubview:host];
+    }
+#endif
     host.frame = CGRectMake(0, 0, width, height);
 #if TARGET_OS_IOS
+    [pageStage.window layoutIfNeeded];
     [host layoutIfNeeded];
 #else
     [host.window setContentSize:CGSizeMake(width, height)];
@@ -384,6 +411,13 @@ static BOOL CheckCommands(void) {
     Push(BURIN_END, "");
     if ([BurinCreateComponentView(nil) valueForKey:@"commands"]) return NO;
     enabled = 1;
+    View *plain = BurinCreateComponentView(nil);
+    if (![plain valueForKey:@"commands"] || [plain viewWithTag:78]) return NO;
+    used -= 2;
+    Push(BURIN_SUBMIT, "Open commands");
+    tree[3].id = 78;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
     View *host = BurinCreateComponentView(nil);
 #if !TARGET_OS_IOS
     NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 520)
@@ -392,10 +426,11 @@ static BOOL CheckCommands(void) {
 #endif
     Resize(host, 540, 520);
     View *surface = [host valueForKey:@"commands"];
-    TestButton *launcher = [surface valueForKey:@"launcher"];
+    TestButton *launcher = (TestButton *)[host viewWithTag:78];
     TestSearch *search = [surface valueForKey:@"search"];
-    if (!launcher || !surface.hidden) return NO;
+    if (![launcher isKindOfClass:[TestButton class]] || !surface.hidden) return NO;
     Click(launcher);
+    if (opener != 78) return NO;
     Resize(host, 540, 520);
     NSArray<TestButton *> *items = [surface valueForKey:@"items"];
 #if !TARGET_OS_IOS
@@ -417,7 +452,8 @@ static BOOL CheckCommands(void) {
     Click([surface valueForKey:@"dismiss"]);
     if (mode || !surface.hidden) return NO;
 #if !TARGET_OS_IOS
-    if (window.firstResponder != [host viewWithTag:77]) return NO;
+    // The popover points to File, but focus returns to the button that opened it.
+    if (window.firstResponder != launcher || opener != 78) return NO;
 #endif
 #if TARGET_OS_IOS
     Click(launcher);
@@ -439,13 +475,134 @@ static BOOL CheckCommands(void) {
     if (activated != 77 || mode || !sequence || !FindLabel(surface, @"Saved")) return NO;
     Click([surface valueForKey:@"closeToast"]);
     if (sequence || !surface.hidden) return NO;
+    launcher = (TestButton *)[host viewWithTag:78];
+    if (!launcher) return NO;
     Click(launcher);
     Click(items[2]);
     [(NSTimer *)[surface valueForKey:@"expiry"] fire];
     return !sequence && surface.hidden;
 }
 
+#if TARGET_OS_IOS
+typedef UITextView TestEditor;
+#else
+typedef NSTextView TestEditor;
+#endif
+
+static void Type(TestEditor *field, NSString *text) {
+#if TARGET_OS_IOS
+    field.text = text;
+    [field.delegate textViewDidChange:field];
+#else
+    field.string = text;
+    [(id<NSTextViewDelegate>)field.delegate textDidChange:
+        [NSNotification notificationWithName:NSTextDidChangeNotification object:field]];
+#endif
+}
+
+static NSString *Draft(TestEditor *field) {
+#if TARGET_OS_IOS
+    return field.text;
+#else
+    return field.string;
+#endif
+}
+
+static NSString *Message(View *host) {
+#if TARGET_OS_IOS
+    UILabel *error = [host valueForKey:@"error"];
+    return error.hidden ? nil : error.text;
+#else
+    NSTextField *error = [host valueForKey:@"error"];
+    return error.hidden ? nil : error.stringValue;
+#endif
+}
+
+// A refused draft keeps every submitting or navigating path closed, while
+// the palette button still opens without clearing the draft or its error.
+static BOOL CheckRefusedDraft(void) {
+    used = 0;
+    memset(layouts, 0, sizeof(layouts));
+    mode = sequence = opener = activated = 0;
+    enabled = 1;
+    Push(BURIN_APP, "Example");
+    Push(BURIN_PAGE, "Inbox");
+    Push(BURIN_TEXTAREA, "Note");
+    tree[used - 1].id = 79;
+    Push(BURIN_LINK, "File");
+    tree[used - 1].id = 77;
+    Push(BURIN_SUBMIT, "Send");
+    tree[used - 1].id = 80;
+    // Same role and label as an ordinary submit. Only its ID makes it a palette button.
+    Push(BURIN_SUBMIT, "Send");
+    tree[used - 1].id = 78;
+    Push(BURIN_END, "");
+    Push(BURIN_END, "");
+    View *host = BurinCreateComponentView(nil);
+#if !TARGET_OS_IOS
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 540, 520)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.contentView = host;
+#endif
+    Resize(host, 540, 520);
+    View *surface = [host valueForKey:@"commands"];
+    TestEditor *note = (TestEditor *)[host viewWithTag:79];
+    TestButton *link = (TestButton *)[host viewWithTag:77], *send = (TestButton *)[host viewWithTag:80];
+    TestButton *palette = (TestButton *)[host viewWithTag:78];
+    if (![note isKindOfClass:[TestEditor class]] || !link || !send || !palette) return NO;
+    Type(note, @"far too long");
+    note.selectedRange = NSMakeRange(4, 3);
+    NSString *refused = @"Could not save this edit.";
+    if (![Message(host) isEqual:refused]) return NO;
+    uint32_t before = calls;
+    Click(link);
+    Click(send);
+    if (calls != before || activated || ![Message(host) isEqual:refused]) return NO;
+    Click(palette);
+    if (calls != before + 1 || mode != 1 || opener != 78 || activated || surface.hidden ||
+        [host viewWithTag:79] != note || ![Draft(note) isEqual:@"far too long"] ||
+        !NSEqualRanges(note.selectedRange, NSMakeRange(4, 3)) || ![Message(host) isEqual:refused]) return NO;
+    // A command whose target is an ordinary control keeps the protection.
+    NSArray<TestButton *> *items = [surface valueForKey:@"items"];
+    if (items.count != 3) return NO;
+    Click(items[2]);
+    if (calls != before + 1 || activated || mode || ![Draft(note) isEqual:@"far too long"] ||
+        ![Message(host) isEqual:refused]) return NO;
+    Click([surface valueForKey:@"closeToast"]);
+    Click(palette);
+    Click([surface valueForKey:@"dismiss"]);
+    if (mode || calls != before + 2 || ![Message(host) isEqual:refused]) return NO;
+    // Composition blocks the palette button as it blocks the palette key.
+#if TARGET_OS_IOS
+    [note setMarkedText:@"k" selectedRange:NSMakeRange(1, 0)];
+    if (!note.markedTextRange) return NO;
+#else
+    if (window.firstResponder != palette || ![window makeFirstResponder:note]) return NO;
+    [note setMarkedText:@"k" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    if (!note.hasMarkedText) return NO;
+#endif
+    Click(palette);
+    if (mode || calls != before + 2 || ![Message(host) isEqual:@"Finish composing text first."]) return NO;
+    [note unmarkText];
+    // A stale or hidden palette ID is an ordinary activation and stays refused.
+    paletteButton = 81;
+    [(id<Refresh>)host activateControl:81];
+    paletteButton = 78;
+    if (calls != before + 2 || mode || ![Message(host) isEqual:refused]) return NO;
+    Type(note, @"short");
+    if (Message(host)) return NO;
+    Click(link);
+    if (activated != 77 || Message(host)) return NO;
+    enabled = 0;
+    return YES;
+}
+
+#if TARGET_OS_IOS
+int BurinCheckComponentPages(UIView *stage) {
+    pageStage = stage;
+#else
 int main(void) {
+#endif
     @autoreleasepool {
 #if !TARGET_OS_IOS
         [NSApplication sharedApplication];
@@ -457,6 +614,7 @@ int main(void) {
         if (!CheckScrollRow(YES)) return 7;
         if (!CheckScrollRow(NO)) return 8;
         if (!CheckCommands()) return 9;
+        if (!CheckRefusedDraft()) return 10;
         return 0;
     }
 }

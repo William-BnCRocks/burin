@@ -17,7 +17,6 @@ fn stop(comptime time: []const u8, comptime destination: []const u8, comptime pl
 
 pub const app: ui.App = .{
     .name = "Track 06",
-    .show_name = false,
     .styles = &.{
         .{ .role = .app, .style = .{ .background = ink, .padding = 12 } },
         .{ .role = .page, .style = .{ .gap = 4 } },

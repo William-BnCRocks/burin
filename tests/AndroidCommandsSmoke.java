@@ -28,6 +28,18 @@ public final class AndroidCommandsSmoke extends Activity {
 
     private static int remaining() { return modelGet(8); }
 
+    // Stage the elapsed time the next key or click should report. Exercise
+    // the normal host dispatch and Zig timer without sleeping between events.
+    private static void stageElapsed(Object commands, long ms) {
+        try {
+            java.lang.reflect.Field f = commands.getClass().getDeclaredField("lastTick");
+            f.setAccessible(true);
+            f.setLong(commands, android.os.SystemClock.uptimeMillis() - ms);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private static int modelGet(int kind) {
         try {
             java.lang.reflect.Method get = BurinComponents.class.getDeclaredMethod("commandGet", int.class, int.class);
@@ -87,6 +99,16 @@ public final class AndroidCommandsSmoke extends Activity {
         return null;
     }
 
+    // The opener is an ordinary tree control, never an injected host button.
+    private TextView opener(int id) {
+        TextView button = find(root, "Commands");
+        Object slot = button == null ? null : button.getTag();
+        if (slot == null || !"Slot".equals(slot.getClass().getSimpleName())
+                || (Integer)field(slot, "id") != id)
+            throw new AssertionError("palette button " + id);
+        return button;
+    }
+
     private static void key(View target, int code, int modifiers) {
         KeyEvent down = new KeyEvent(0, 0, KeyEvent.ACTION_DOWN, code, 0, modifiers);
         if (!target.dispatchKeyEvent(down)) throw new AssertionError("unhandled key " + code);
@@ -110,7 +132,8 @@ public final class AndroidCommandsSmoke extends Activity {
             if (panel("popup") != null) throw new AssertionError("editable shortcut");
             // Native focus changed without updating the old Zig opener.
             modelFocus(2);
-            find(root, "Commands").performClick();
+            opener(4).performClick();
+            if (panel("popup") == null || modelGet(9) != 4) throw new AssertionError("palette button");
             root.post(() -> activateSelected(KeyEvent.KEYCODE_DPAD_CENTER));
 
         });
@@ -202,9 +225,12 @@ public final class AndroidCommandsSmoke extends Activity {
                 if (remaining() == 0) throw new AssertionError("late detach cleared successor");
                 replaceRoot(false);
             } else {
+                // The focused launcher is the app's palette button, so the
+                // shortcut reports it as the opener instead of stale editor 3.
+                if (!opener(4).hasFocus()) throw new AssertionError("launcher focus");
                 modelFocus(3);
                 key(root, KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON);
-                if (modelGet(9) != 0) throw new AssertionError("shortcut kept stale model focus");
+                if (modelGet(9) != 4) throw new AssertionError("shortcut kept stale model focus");
                 root.post(this::details);
             }
         });
@@ -223,7 +249,7 @@ public final class AndroidCommandsSmoke extends Activity {
             throw new AssertionError("disabled popover selection or focus");
         action.setEnabled(true);
         action.performClick();
-        root.postDelayed(this::replaceNotice, 150);
+        replaceNotice();
     }
 
     private void replaceNotice() {
@@ -232,17 +258,33 @@ public final class AndroidCommandsSmoke extends Activity {
         int lifetime = remaining();
         Object commands = field(root, "commands");
         Object first = field(commands, "sequence");
+        stageElapsed(commands, 150);
         key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
         if (first.equals(field(commands, "sequence")) || remaining() != lifetime)
             throw new AssertionError("new notice lifetime");
         announcement(true);
-        root.postDelayed(() -> {
-            find(panel("notice"), "Saved").performClick();
+        // A PopupWindow can exist before its button is attached. Exclude
+        // window attachment time from this controlled 150 + 150 ms trace.
+        root.removeCallbacks((Runnable)field(commands, "tick"));
+        TextView message = find(panel("notice"), "Saved");
+        message.post(() -> {
+            if (!message.isAttachedToWindow()) throw new AssertionError("detached notice");
+            stageElapsed(commands, 150);
+            message.performClick();
+            if (panel("notice") == null || !first.equals(field(commands, "sequence")))
+                throw new AssertionError("first notice was not restored");
             announcement(false);
-            if (!first.equals(field(commands, "sequence")) || remaining() > lifetime - 300)
+            if (remaining() <= 0 || remaining() > lifetime - 300)
                 throw new AssertionError("restored notice lifetime");
+            // Dismissal must have armed the real timer for the restored notice.
             root.postDelayed(this::navigate, 3300);
-        }, 150);
+        });
+    }
+
+    private void escapeAttachedPalette() {
+        View popup = panel("popup");
+        if (popup == null || !popup.isAttachedToWindow()) throw new AssertionError("detached palette");
+        key(popup, KeyEvent.KEYCODE_ESCAPE, 0);
     }
 
     private void navigate() {
@@ -252,23 +294,109 @@ public final class AndroidCommandsSmoke extends Activity {
             find(panel("popup"), "Open archive").performClick();
             if (panel("popup") != null || !"/archive.html".equals(field(root, "pagePath")))
                 throw new AssertionError("navigation");
-            key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
-            if (panel("notice") == null) throw new AssertionError("archive notice");
-            if (modelGet(11) != 1) throw new AssertionError("archive notice did not restart IDs");
-            announcement(true);
-            find(root, "Inbox").performClick();
-            if (panel("notice") != null || !"/".equals(field(root, "pagePath")))
-                throw new AssertionError("ordinary navigation kept stale notice");
-            // Navigation resets the model even if no notice was currently visible.
-            find(root, "Archive").performClick();
-            find(root, "Inbox").performClick();
-            find(root, "Commands").setFocusableInTouchMode(true);
-            find(root, "Commands").requestFocus();
-            key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
-            if (modelGet(11) != 1) throw new AssertionError("inbox notice did not reuse ID 1");
-            announcement(true);
-            android.util.Log.i("BurinSmoke", "Android commands passed");
-            finish();
+            opener(5).performClick();
+            if (panel("popup") == null || modelGet(9) != 5)
+                throw new AssertionError("second palette button");
+            // PopupWindow attaches its content on the next traversal. Send
+            // Escape to that same live view, as a hardware keyboard would.
+            panel("popup").post(this::closeArchivePalette);
         });
+    }
+
+    private void closeArchivePalette() {
+        escapeAttachedPalette();
+        if (panel("popup") != null) throw new AssertionError("second palette Escape");
+        key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+        if (panel("notice") == null) throw new AssertionError("archive notice");
+        if (modelGet(11) != 1) throw new AssertionError("archive notice did not restart IDs");
+        announcement(true);
+        find(root, "Inbox").performClick();
+        if (panel("notice") != null || !"/".equals(field(root, "pagePath")))
+            throw new AssertionError("ordinary navigation kept stale notice");
+        // Navigation resets the model even if no notice was currently visible.
+        find(root, "Archive").performClick();
+        find(root, "Inbox").performClick();
+        find(root, "Commands").setFocusableInTouchMode(true);
+        find(root, "Commands").requestFocus();
+        key(root, KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON);
+        if (modelGet(11) != 1) throw new AssertionError("inbox notice did not reuse ID 1");
+        announcement(true);
+        // Open without keyboard focus inside Burin. clearFocus() alone can
+        // refocus the first child on devices with hardware keyboards.
+        View outside = new View(this);
+        outside.setFocusableInTouchMode(true);
+        addContentView(outside, new android.view.ViewGroup.LayoutParams(1, 1));
+        if (!outside.requestFocus() || root.findFocus() != null)
+            throw new AssertionError("failed to move focus outside the component tree");
+        TextView touched = opener(4);
+        touched.performClick();
+        if (panel("popup") == null || modelGet(9) != 4)
+            throw new AssertionError("touch palette button");
+        panel("popup").post(() -> {
+            touched.setVisibility(View.INVISIBLE);
+            escapeAttachedPalette();
+            if (panel("popup") != null || root.findFocus() != null || !outside.hasFocus())
+                throw new AssertionError("touch close focused a hidden opener or descendant");
+            touched.setVisibility(View.VISIBLE);
+            rejectedDraft();
+        });
+    }
+
+    // An overlong draft stays visible, refused and outside the model. The
+    // app's palette button still opens the palette by touch and keyboard,
+    // while links and chosen commands stay blocked until the draft fits.
+    private void rejectedDraft() {
+        EditText note = (EditText)find(root, null);
+        String draft = new String(new char[4097]).replace('\0', 'x');
+        note.requestFocus();
+        note.setText(draft);
+        note.setSelection(2, 5);
+        android.view.inputmethod.BaseInputConnection.setComposingSpans(note.getText());
+        refused(note, draft);
+        opener(4).performClick();
+        if (panel("popup") == null || modelGet(9) != 4)
+            throw new AssertionError("touch palette button with a refused draft");
+        if (android.view.inputmethod.BaseInputConnection.getComposingSpanStart(note.getText()) != 0)
+            throw new AssertionError("palette button finished the composition");
+        refused(note, draft);
+        panel("popup").post(() -> {
+            escapeAttachedPalette();
+            if (panel("popup") != null || !note.hasFocus()
+                    || note.getSelectionStart() != 2 || note.getSelectionEnd() != 5)
+                throw new AssertionError("refused editor restoration");
+            refused(note, draft);
+            TextView launcher = opener(4);
+            launcher.setFocusableInTouchMode(true);
+            if (!launcher.requestFocus()) throw new AssertionError("launcher focus");
+            root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+            root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+            if (panel("popup") == null || modelGet(9) != 4)
+                throw new AssertionError("keyboard palette button with a refused draft");
+            refused(note, draft);
+            panel("popup").post(() -> {
+                find(panel("popup"), "Open archive").performClick();
+                if (panel("popup") != null || !"/".equals(field(root, "pagePath")))
+                    throw new AssertionError("refused draft allowed a chosen command");
+                refused(note, draft);
+                find(root, "Archive").performClick();
+                if (!"/".equals(field(root, "pagePath")) || !note.hasFocus())
+                    throw new AssertionError("refused draft allowed a link");
+                refused(note, draft);
+                note.setText("my draft");
+                if (note.getError() != null || ((java.util.Set<?>)field(root, "rejected")).contains(note))
+                    throw new AssertionError("corrected draft stayed refused");
+                find(root, "Archive").performClick();
+                if (!"/archive.html".equals(field(root, "pagePath")))
+                    throw new AssertionError("corrected draft still blocked a link");
+                android.util.Log.i("BurinSmoke", "Android commands passed");
+                finish();
+            });
+        });
+    }
+
+    private void refused(EditText note, String draft) {
+        if (!draft.contentEquals(note.getText()) || note.getError() == null
+                || !((java.util.Set<?>)field(root, "rejected")).contains(note) || find(root, null) != note)
+            throw new AssertionError("refused draft changed");
     }
 }

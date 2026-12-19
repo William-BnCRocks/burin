@@ -17,7 +17,15 @@ typedef struct BurinElement {
 // Containers (APP, NAV, PAGE, PANEL, COLUMN, ROW, CARD, FORM) terminated by END.
 // APP text=name, value is empty. Colors are resolved by Zig. PAGE text=title value=path. LINK text=label value=path.
 // TEXTAREA text=label value=current text. SUBMIT text=label value=intent.
+// Palette buttons project as SUBMIT with an empty value. Identify them by ID
+// with burin_ui_is_palette_button, never by label or value. Activating one
+// still opens the palette (result 4) without submitting.
 // Count includes all END records. NULL indicates invalid or oversized tree.
+// Before mounting or resizing, pass the usable width in logical units.
+// Nonzero means the visible tree changed and needs a fresh projection.
+// A projection exceeding capacity returns zero and preserves the previous
+// width, focus, commands and elements.
+int burin_ui_set_viewport_width(float width);
 const BurinElement *burin_ui_elements(uint32_t *count);
 // Parallel to the most recent successful element projection. Copy layout
 // records together with the elements before the next call to burin_ui_elements.
@@ -42,6 +50,7 @@ int burin_ui_password(uint32_t id);
 // Nonzero on success. Pass byte count, no NUL required.
 int burin_ui_edit(uint32_t id, const char *utf8, uint32_t length);
 // 0 none, 1 rerender after navigation or choice change, 2 open external path, 3 submit,
+// 4 command palette opened: refresh command UI only, opener is command_get(9, 0),
 // -1 invalid action, -2 required field missing, -3 capacity exceeded.
 int burin_ui_activate(uint32_t id);
 // On 2 or 3 path is valid until next activation. Body is URL encoded for 3.
@@ -49,6 +58,8 @@ const char *burin_ui_path(void);
 const char *burin_ui_body(void);
 void burin_ui_reset(void);
 // Commands share the mounted view lifetime. All calls run on the UI thread.
+// Apps may show no palette button; open(0) or the palette key then anchors the
+// palette to the mounted view or the focused control and returns focus there.
 // Events: 1 open(opener), 2 filter(UTF-8), 3 choose(index), 4 dismiss,
 // 5 key, 6 advance(ms), 7 dismiss notice, 8 select(index),
 // 9 report focus before a shortcut (ID or zero), 10/11 hide/show target(ID).
@@ -59,9 +70,15 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
 // 0 enabled, 1 mode (0 closed, 1 palette, 2 popover), 2 count, 3 selected,
 // 4 enabled[index], 5 notice ID, 6 urgent, 7 anchor, 8 remaining ms,
 // 9 focus return ID, 10 activation target, 11 last announcement ID,
-// 12 last announcement urgent, 13 command count, 14 activation ID[index].
+// 12 last announcement urgent, 13 command count, 14 activation ID[index],
+// 15 stable command ID for visible result[index] (zero when absent),
+// 16 nonzero when index is the full ID of a palette button in the current
+// projection (zero for other, hidden, stale or other-page IDs). 16 is a pure
+// query and is available in apps without commands. Older libraries return 0.
 uint32_t burin_ui_command_get(uint32_t kind, uint32_t index);
-// Borrow until next text call. 0 launcher, 1 heading, 2 row, 3 binding,
+// This query never opens, activates or edits anything.
+static inline int burin_ui_is_palette_button(uint32_t id) { return burin_ui_command_get(16, id) != 0; }
+// Borrow until next text call. 0 palette label, 1 heading, 2 row, 3 binding,
 // 4 visible notice, 5 popover body, 6 current query, 7 last announcement.
 // Announce 7 only when get(11, 0) changes to a nonzero ID.
 const char *burin_ui_command_text(uint32_t kind, uint32_t index);

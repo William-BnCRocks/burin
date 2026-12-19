@@ -55,6 +55,7 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
         }
         if (std.mem.eql(u8, name, "etch.zig") or
             std.mem.eql(u8, name, "etch_dom_patch.zig") or
+            std.mem.eql(u8, name, "etch_html.zig") or
             std.mem.eql(u8, name, "etch_v2.zig") or
             std.mem.eql(u8, name, "etch_v2_bridge.zig") or
             std.mem.eql(u8, name, "etch_h264.zig") or
@@ -123,6 +124,10 @@ pub fn mapPathToTarget(rel_path: []const u8) ?[]const u8 {
             return "zig build test-c-api";
         }
         if (std.mem.startsWith(u8, name, "component_") or std.mem.eql(u8, name, "components.zig") or std.mem.eql(u8, name, "components.css")) return "zig build test-components navigation";
+        if (std.mem.eql(u8, name, "etch_preview.zig") or
+            std.mem.eql(u8, name, "etch_preview_wasm.zig") or
+            std.mem.eql(u8, name, "etch_preview.js") or
+            std.mem.eql(u8, name, "etch_preview.css")) return "zig build test-etch etch-preview";
         if (std.mem.eql(u8, name, "etch_replacement.zig")) return "zig build test-etch-replacement";
         if (std.mem.eql(u8, name, "replacement.zig")) return "zig build test-replacement";
         if (std.mem.eql(u8, name, "replacement_native.zig")) return "zig build test-replacement-native";
@@ -303,6 +308,7 @@ fn isExternBoundaryFile(rel_path: []const u8) bool {
     return isOsBoundaryFile(rel_path) or
         std.mem.eql(u8, rel_path, "src/replacement_mobile_engine.zig") or
         std.mem.eql(u8, rel_path, "src/c_api.zig") or
+        std.mem.eql(u8, rel_path, "src/etch_preview_wasm.zig") or
         std.mem.eql(u8, rel_path, "src/wasm_api.zig");
 }
 
@@ -771,6 +777,22 @@ test "checkSourceBoundaries ignores multiline strings and catches spaced member 
     ;
     try checkSourceBoundaries(alloc, "src/layout.zig", spaced_bad, &violations);
     try std.testing.expectEqual(@as(usize, 2), violations.items.len);
+}
+
+test "Etch preview imports stay in the Wasm host bridge" {
+    const alloc = std.testing.allocator;
+    var violations: std.ArrayList(BoundaryViolation) = .empty;
+    defer violations.deinit(alloc);
+    const source = "extern \"host\" fn present(id: u32, index: u32) void;";
+    try checkSourceBoundaries(alloc, "src/etch_preview_wasm.zig", source, &violations);
+    try std.testing.expectEqual(0, violations.items.len);
+    try checkSourceBoundaries(alloc, "src/etch_html.zig", source, &violations);
+    try std.testing.expectEqual(1, violations.items.len);
+    try std.testing.expect(!isOsBoundaryFile("src/etch_preview_wasm.zig"));
+    try std.testing.expect(!isSluiceBoundaryFile("src/etch_preview_wasm.zig"));
+    try std.testing.expectEqualStrings("zig build test-etch", mapPathToTarget("src/etch_html.zig").?);
+    for ([_][]const u8{ "src/etch_preview.js", "src/etch_preview.css", "src/etch_preview.zig", "src/etch_preview_wasm.zig" }) |path|
+        try std.testing.expectEqualStrings("zig build test-etch etch-preview", mapPathToTarget(path).?);
 }
 
 test "mapPathToTarget covers Zig, hosts, shaders, and blueprints accurately" {

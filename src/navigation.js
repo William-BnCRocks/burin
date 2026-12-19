@@ -53,7 +53,8 @@
         if (path.length > app.route_cap()) return false;
         bytes(app.route_ptr(), path.length).set(path);
         const size = app.render_view(path.length);
-        if (!size) return false;
+        // Older modules use zero exclusively for native fallback.
+        if (!size && app.view_ok?.() !== 1) return false;
         // The Zig app owns this markup and must escape untrusted text.
         const html = decoder.decode(bytes(app.body_ptr(), size));
         const title = decoder.decode(bytes(app.title_ptr(), app.title_len()));
@@ -115,10 +116,8 @@
             return node.id;
         }
         const control = id => id && document.querySelector(`[data-burin-id="${id}"]`);
-        const header = scope.querySelector(":scope > header");
-        const launcher = element("button", "launcher", header || scope);
-        if (!header) scope.prepend(launcher);
-        launcher.setAttribute("aria-haspopup", "dialog");
+        // Controls belong to the app. Only enhance buttons in the mounted tree.
+        let launchers = [];
         const dialog = element("dialog", "overlay", document.body);
         const title = element("h2", "title", dialog);
         identify(title, "title");
@@ -187,7 +186,8 @@
 
         function position() {
             if (mode !== 2) return;
-            const anchor = (control(get(7, 0)) || launcher).getBoundingClientRect();
+            const target = [control(get(7, 0)), control(get(9, 0))].find(reachable);
+            const anchor = (target || main).getBoundingClientRect();
             const { width, height } = dialog.getBoundingClientRect();
             const below = anchor.bottom + 8;
             const top = below + height <= innerHeight - 8 ? below : anchor.top - height - 8;
@@ -201,19 +201,23 @@
             const listId = identify(list, "results");
             for (const node of [dialog, input, list]) node.setAttribute("aria-labelledby", titleId);
             input.setAttribute("aria-controls", listId);
-            const label = text(0);
-            if (launcher.textContent !== label) launcher.textContent = label;
             const previous = mode;
             mode = get(1, 0);
-            launcher.setAttribute("aria-expanded", String(!!mode));
+            for (const button of launchers) button.setAttribute("aria-expanded", String(!!mode));
             if (!mode) {
                 list.replaceChildren();
                 for (const node of [input, list]) node.removeAttribute("aria-activedescendant");
                 if (previous) {
                     composing = false;
                     dialog.close();
-                    const target = opener?.isConnected ? opener : control(get(9, 0));
-                    (target?.isConnected && target !== document.body ? target : launcher).focus();
+                    const target = opener !== document.body && reachable(opener) ? opener : control(get(9, 0));
+                    opener = null;
+                    const next = reachable(target) ? target : Array.from(launchers).find(reachable);
+                    if (next) next.focus();
+                    else {
+                        main.tabIndex = -1;
+                        main.focus({ preventScroll: true });
+                    }
                 }
                 // Live regions outside the modal are available again after close.
                 refreshToast();
@@ -251,9 +255,13 @@
                 }
                 const shortcut = text(3, i);
                 if (shortcut) element("kbd", "shortcut", option).textContent = shortcut;
-                option.onclick = () => dispatch(3, i);
+                // Composition keeps this list while a resize can refilter the
+                // results, so act only if this position still holds this command.
+                const id = get(15, i);
+                const current = () => option.parentNode === list && get(15, i) === id;
+                option.onclick = () => { if (current()) dispatch(3, i); };
                 option.onpointermove = event => {
-                    if (event.pointerType === "mouse" && (event.movementX || event.movementY) && i !== selected) dispatch(8, i);
+                    if (event.pointerType === "mouse" && (event.movementX || event.movementY) && i !== selected && current()) dispatch(8, i);
                 };
                 if (i === selected) owner.setAttribute("aria-activedescendant", option.id);
             }
@@ -316,7 +324,6 @@
             }
             return true;
         }
-        launcher.onclick = () => dispatch(1);
         close.onclick = () => dispatch(4);
         dialog.oncancel = event => {
             event.preventDefault();
@@ -331,7 +338,13 @@
                 dispatch(4);
             }
         };
-        addEventListener("resize", position);
+        addEventListener("resize", () => {
+            app.burin_ui_command_width?.(innerWidth);
+            if (mode) {
+                syncTargets();
+                refresh();
+            }
+        });
         document.addEventListener("scroll", position, true);
         function query() {
             const value = encoder.encode(input.value);
@@ -374,6 +387,15 @@
             const ptr = app.route_ptr();
             bytes(ptr, path.length).set(path);
             page(ptr, path.length);
+            app.burin_ui_command_width?.(innerWidth);
+            launchers = scope.querySelectorAll('button[data-burin-palette][data-burin-id]');
+            for (const button of launchers) {
+                button.dataset.burinCommands = "launcher";
+                button.hidden = false;
+                button.onclick = () => {
+                    if (scope.contains(button) && reachable(button)) dispatch(1, Number(button.dataset.burinId));
+                };
+            }
             refresh();
         };
     }
@@ -640,6 +662,8 @@
         }
         if (!skip.size) {
             main.tabIndex = -1;
+            // A saved control or pane may now be outside its viewport range.
+            if (target !== main && !target.getClientRects().length) target = main;
             target.focus({ preventScroll: true });
         }
         if (!skip.has(window)) pending.set(window, { pos: saved?.viewport || [0, 0] });

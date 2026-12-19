@@ -28,6 +28,9 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSAccessibilityNoti
 }
 
 NSView *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
+@protocol Activation
+- (void)activateControl:(uint32_t)identity;
+@end
 
 static NSButton *Button(NSView *view, NSString *title) {
     if ([view isKindOfClass:NSButton.class] && [((NSButton *)view).title hasPrefix:title])
@@ -55,6 +58,14 @@ static NSView *Control(NSView *view, NSInteger identity) {
     return nil;
 }
 
+// The opener is an ordinary authored control, recreated by rebuilds. Exactly
+// one must exist on each page, with no host-inserted launcher beside it.
+static NSButton *Launcher(NSView *host, NSInteger identity) {
+    NSView *control = Control(host, identity);
+    NSButton *button = [control isKindOfClass:NSButton.class] ? (NSButton *)control : nil;
+    return [button.title isEqual:@"Commands"] && Button(host, @"Commands") == button ? button : nil;
+}
+
 static BOOL Archive(void) {
     uint32_t count = 0;
     const BurinElement *items = burin_ui_elements(&count);
@@ -77,9 +88,8 @@ int main(void) {
         NSView *host = BurinCreateComponentView(nil);
         window.contentView = host;
         [host layoutSubtreeIfNeeded];
-        NSButton *launcher = Button(host, @"Commands");
-        if (!launcher || Archive()) return 1;
-        [launcher performClick:nil];
+        if (!Launcher(host, 4) || Archive() || Button([host valueForKey:@"commands"], @"Commands")) return 1;
+        [Launcher(host, 4) performClick:nil];
         [host layoutSubtreeIfNeeded];
         NSView *surface = [host valueForKey:@"commands"];
 #ifdef BURIN_KEY_COMMANDS
@@ -116,7 +126,7 @@ int main(void) {
         if (unavailable.accessibilitySelected || unavailable.bezelColor ||
             window.firstResponder != close || burin_ui_command_get(5, 0)) return 31;
         [window sendEvent:Key(window, 53, @"\033")];
-        if (burin_ui_command_get(1, 0) || window.firstResponder != launcher) return 32;
+        if (burin_ui_command_get(1, 0) || window.firstResponder != Launcher(host, 4)) return 32;
         return 0;
 #endif
         NSButton *disabled = Button(surface, @"Unavailable");
@@ -168,8 +178,8 @@ int main(void) {
         if (burin_ui_command_get(1, 0) != 2 || burin_ui_command_get(3, 0) != 0 ||
             burin_ui_command_get(5, 0)) return 26;
         [window sendEvent:escape];
-        if (burin_ui_command_get(1, 0) || window.firstResponder != launcher) return 27;
-        [launcher performClick:nil];
+        if (burin_ui_command_get(1, 0) || window.firstResponder != Launcher(host, 4)) return 27;
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Show details") performClick:nil];
         [host layoutSubtreeIfNeeded];
         if (!HasText(surface, @"Details") || !HasText(surface, @"Saved locally.")) return 3;
@@ -181,7 +191,7 @@ int main(void) {
         NSButton *previousDismiss = [surface valueForKey:@"closeToast"];
         uint32_t lifetime = burin_ui_command_get(8, 0);
         [NSThread sleepForTimeInterval:0.15];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(5, 0) == first || burin_ui_command_get(8, 0) != lifetime) return 10;
         uint32_t announced = burin_ui_command_get(11, 0);
@@ -193,7 +203,7 @@ int main(void) {
         if (burin_ui_command_get(5, 0) != first || burin_ui_command_get(8, 0) > lifetime - 300) return 11;
         if (noticeAnnouncements != 2) return 42;
         // Leave the close button targeting a notice already removed from the model.
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         announced = burin_ui_command_get(11, 0);
         if (!burin_ui_command_event(7, 0, NULL, 0)) return 13;
@@ -205,7 +215,7 @@ int main(void) {
         // Constrain the viewport so the action is well below the description.
         // A redundant refresh must not cancel the pending opening reveal.
         [window setContentSize:NSMakeSize(240, 102)];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Show details") performClick:nil];
         [surface performSelector:@selector(refresh)];
         [host layoutSubtreeIfNeeded];
@@ -247,26 +257,79 @@ int main(void) {
         [window sendEvent:escape];
         if (window.firstResponder != note) return 49;
 
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         NSSearchField *search = [surface valueForKey:@"search"];
         if (!search.currentEditor || window.firstResponder != search.currentEditor) return 6;
         [search.currentEditor insertText:@"archive"];
         if (burin_ui_command_get(2, 0) != 1 || !Button(surface, @"Open archive")) return 7;
         [window sendEvent:enter];
         if (!Archive() || burin_ui_command_get(1, 0) || !surface.hidden) return 8;
+        if (!Launcher(host, 5) || Control(host, 4)) return 9;
 
         // Navigation clears command state and restarts announcement IDs. A
         // reused insertion ID must still reach the OS announcement API.
         [Button(host, @"Inbox") performClick:nil];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(11, 0) != 1 || noticeAnnouncements != 4) return 50;
         [Button(host, @"Archive") performClick:nil];
         if (burin_ui_command_get(11, 0)) return 51;
         [Button(host, @"Inbox") performClick:nil];
-        [launcher performClick:nil];
+        [Launcher(host, 4) performClick:nil];
         [Button(surface, @"Send notice") performClick:nil];
         if (burin_ui_command_get(11, 0) != 1 || noticeAnnouncements != 5) return 52;
+
+        // A press begun on the first result before filtering must not choose
+        // the command that replaces it at the same index.
+        [(NSButton *)[surface valueForKey:@"closeToast"] performClick:nil];
+        [Launcher(host, 4) performClick:nil];
+        NSButton *pressed = Button(surface, @"Open archive");
+        if (burin_ui_command_get(1, 0) != 1 || !pressed || burin_ui_command_get(3, 0) != 0 ||
+            !search.currentEditor || window.firstResponder != search.currentEditor) return 53;
+        [search.currentEditor insertText:@"notice"];
+        if (burin_ui_command_get(2, 0) != 1 || strcmp(burin_ui_command_text(2, 0), "Send notice")) return 54;
+        NSButton *replacement = Button(surface, @"Send notice");
+        if (!replacement || replacement == pressed || pressed.superview) return 55;
+        [NSApp sendAction:pressed.action to:pressed.target from:pressed];
+        if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(5, 0) || Archive() ||
+            noticeAnnouncements != 5) return 56;
+        [NSApp sendAction:replacement.action to:replacement.target from:replacement];
+        if (burin_ui_command_get(1, 0) || !burin_ui_command_get(5, 0) || noticeAnnouncements != 6) return 57;
+
+        // A refused draft blocks navigation, links and command targets, but
+        // the app-placed palette button still opens and returns focus.
+        NSTextView *draft = (NSTextView *)Control(host, 3);
+        NSString *overlong = [@"" stringByPaddingToLength:4097 withString:@"x" startingAtIndex:0];
+        if (![draft isKindOfClass:NSTextView.class] || ![window makeFirstResponder:draft]) return 90;
+        [draft insertText:overlong replacementRange:NSMakeRange(0, draft.string.length)];
+        draft.selectedRange = NSMakeRange(5, 7);
+        if (!HasText(host, @"Could not save this edit.")) return 91;
+        [Button(host, @"Archive") performClick:nil];
+        if (Archive() || ![draft.string isEqual:overlong] || !HasText(host, @"Could not save this edit.")) return 92;
+        [Launcher(host, 4) performClick:nil];
+        if (burin_ui_command_get(1, 0) != 1 || burin_ui_command_get(9, 0) != 4 || Control(host, 3) != draft ||
+            ![draft.string isEqual:overlong] || !NSEqualRanges(draft.selectedRange, NSMakeRange(5, 7)) ||
+            !HasText(host, @"Could not save this edit.")) return 93;
+        [Button(surface, @"Open archive") performClick:nil];
+        if (Archive() || Control(host, 3) != draft || ![draft.string isEqual:overlong] ||
+            !HasText(host, @"Could not save this edit.")) return 94;
+        [Launcher(host, 4) performClick:nil];
+        [window sendEvent:escape];
+        if (burin_ui_command_get(1, 0) || window.firstResponder != Launcher(host, 4) ||
+            ![draft.string isEqual:overlong]) return 95;
+        // Live composition belongs to the editor, so even the palette waits.
+        if (![window makeFirstResponder:draft]) return 96;
+        [draft setMarkedText:@"k" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+        if (!draft.hasMarkedText) return 100;
+        [Launcher(host, 4) performClick:nil];
+        if (burin_ui_command_get(1, 0) || !HasText(host, @"Finish composing text first.")) return 97;
+        [draft unmarkText];
+        [draft insertText:@"ok" replacementRange:NSMakeRange(0, draft.string.length)];
+        [Button(host, @"Archive") performClick:nil];
+        if (!Archive()) return 98;
+        // The previous page's palette ID is stale here and opens nothing.
+        [(id<Activation>)host activateControl:4];
+        if (burin_ui_command_get(1, 0) || Control(host, 4) || !HasText(host, @"Invalid action.")) return 99;
         return 0;
     }
 }

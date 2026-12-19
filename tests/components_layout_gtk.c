@@ -28,6 +28,11 @@ static BurinLayout layouts[G_N_ELEMENTS(elements)];
 static int fixed = 180;
 static gboolean swapped;
 static guint activations;
+int burin_ui_set_viewport_width(float width) {
+    (void)width;
+    return 0;
+}
+
 const BurinElement *burin_ui_elements(uint32_t *count) {
     *count = G_N_ELEMENTS(elements);
     layouts[1] = (BurinLayout){ .arranged = 1, .viewport = 1, .collapse_below = 600 };
@@ -50,11 +55,12 @@ const BurinLayout *burin_ui_layouts(void) { return layouts; }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_password(uint32_t id) { return id != 1; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
-    return id == 1 && strlen(text) == length;
+    return id == 1 && strlen(text) == length && length <= 4096;
 }
 const char *burin_ui_path(void) { return NULL; }
 const char *burin_ui_body(void) { return NULL; }
 int burin_ui_activate(uint32_t id) {
+    if (id == 3) return burin_ui_command_event(1, id, NULL, 0) ? 4 : -1;
     g_assert_cmpuint(id, ==, 2);
     activations++;
     if (swapped) {
@@ -115,7 +121,7 @@ static void resize(GtkWidget *window, int width) {
     }
 }
 
-static guint mode, sequence, pushed, remaining, selected, last_key;
+static guint mode, sequence, pushed, remaining, selected, last_key, opener, focused;
 static gboolean enabled;
 static guint key_events;
 static char *query;
@@ -131,10 +137,11 @@ uint32_t burin_ui_command_get(uint32_t kind, uint32_t i) {
     case 6: return 1;
     case 7: return mode == 2 ? 2 : 0;
     case 8: return remaining;
-    case 9: return 1;
+    case 9: return opener;
     case 10: return 2;
     case 11: return pushed;
     case 12: return 1;
+    case 16: return enabled && i == 3; // The app-placed palette button.
     default: g_assert_not_reached();
     }
 }
@@ -154,7 +161,7 @@ const char *burin_ui_command_text(uint32_t kind, uint32_t i) {
 
 int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32_t len) {
     switch (kind) {
-    case 1: mode = 1; selected = 0; break;
+    case 1: mode = 1; selected = 0; opener = arg ? arg : focused; break;
     case 2:
         g_assert_cmpuint(strlen(text), ==, len);
         g_free(query);
@@ -187,6 +194,7 @@ int burin_ui_command_event(uint32_t kind, uint32_t arg, const char *text, uint32
         break;
     case 7: sequence = 0; break;
     case 8: selected = arg; break;
+    case 9: focused = arg; break;
     default: g_assert_not_reached();
     }
     return 1;
@@ -201,16 +209,29 @@ static void press(GtkWidget *window, guint key, guint state) {
 
 static void test_commands(void) {
     enabled = TRUE;
+    // This palette button belongs to the app.
+    elements[8] = (BurinElement){ .role = BURIN_SUBMIT, .text = "Commands", .id = 3 };
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWidget *root = burin_component_view(NULL);
     gtk_container_add(GTK_CONTAINER(window), root);
     gtk_widget_show_all(window);
     resize(window, 900);
-    GtkWidget *launcher = child(root, 1);
-    GtkWidget *toast = child(root, 3);
-    GtkWidget *row = child(content(child(root, 2)), 0);
+    GList *chrome = gtk_container_get_children(GTK_CONTAINER(root));
+    g_assert_cmpuint(g_list_length(chrome), ==, 3);
+    g_list_free(chrome);
+    g_assert_true(GTK_IS_LABEL(child(root, 0)));
+    g_assert_false(gtk_widget_get_visible(child(root, 0)));
+    GtkWidget *pane = child(root, 1);
+    GtkWidget *toast = child(root, 2);
+    g_assert_true(GTK_IS_SCROLLED_WINDOW(pane));
+    g_assert_false(gtk_widget_get_visible(toast));
+    GtkWidget *row = child(content(pane), 0);
     GtkWidget *button = child(content(child(row, 0)), 0);
-    GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(content(child(row, 1)), 0), 1)));
+    GtkWidget *left = content(child(row, 1));
+    GtkWidget *editor = gtk_bin_get_child(GTK_BIN(child(child(left, 0), 1)));
+    GtkWidget *palette = child(left, 1);
+    g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(palette)), ==, "Commands");
+    g_assert_cmpuint(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(palette), "burin-id")), ==, 3);
     gtk_widget_grab_focus(editor);
     GdkEventKey event = { .type = GDK_KEY_PRESS, .keyval = GDK_KEY_k,
                           .hardware_keycode = 45, .state = GDK_CONTROL_MASK };
@@ -221,11 +242,14 @@ static void test_commands(void) {
     }
     g_assert_cmpuint(key_events, ==, 1);
     g_assert_cmpuint(last_key, ==, (4096 | 512 | 'k'));
+    g_assert_cmpuint(opener, ==, 1);
     GtkWidget *entry = gtk_window_get_focus(GTK_WINDOW(window));
     g_assert_true(GTK_IS_ENTRY(entry));
+    GtkWidget *popup = gtk_widget_get_ancestor(entry, GTK_TYPE_POPOVER);
+    // The keyboard opens the palette at the focused control.
+    g_assert_true(gtk_popover_get_relative_to(GTK_POPOVER(popup)) == editor);
     gtk_entry_set_text(GTK_ENTRY(entry), "é日");
     g_assert_cmpstr(query, ==, "é日");
-    GtkWidget *popup = gtk_widget_get_ancestor(entry, GTK_TYPE_POPOVER);
     GtkWidget *box = gtk_bin_get_child(GTK_BIN(popup));
     GtkWidget *list = content(child(box, 3));
     g_assert_false(gtk_widget_get_sensitive(child(list, 1)));
@@ -236,7 +260,11 @@ static void test_commands(void) {
     resize(window, 900);
     g_assert_cmpuint(mode, ==, 0);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
-    gtk_button_clicked(GTK_BUTTON(launcher));
+    gtk_button_clicked(GTK_BUTTON(palette));
+    g_assert_cmpuint(mode, ==, 1);
+    g_assert_cmpuint(opener, ==, 3);
+    g_assert_true(gtk_popover_get_relative_to(GTK_POPOVER(popup)) == palette);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
     gtk_list_box_select_row(GTK_LIST_BOX(list), GTK_LIST_BOX_ROW(child(list, 2)));
     g_assert_cmpuint(selected, ==, 2);
     gtk_list_box_select_row(GTK_LIST_BOX(list), GTK_LIST_BOX_ROW(child(list, 0)));
@@ -246,19 +274,62 @@ static void test_commands(void) {
     guint prior = activations;
     press(window, GDK_KEY_Return, 0);
     g_assert_cmpuint(activations, ==, prior + 1);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
     g_assert_true(gtk_widget_get_visible(toast));
     g_assert_cmpint(atk_object_get_role(gtk_widget_get_accessible(child(toast, 0))), ==, ATK_ROLE_ALERT);
     resize(window, 900);
     resize(window, 900);
     g_assert_false(gtk_widget_get_visible(toast));
-    gtk_button_clicked(GTK_BUTTON(launcher));
+    gtk_button_clicked(GTK_BUTTON(palette));
     press(window, GDK_KEY_Down, 0);
     press(window, GDK_KEY_Return, 0);
     gtk_button_clicked(GTK_BUTTON(child(toast, 2)));
     g_assert_false(gtk_widget_get_visible(toast));
-    gtk_button_clicked(GTK_BUTTON(launcher));
+    gtk_button_clicked(GTK_BUTTON(palette));
+    press(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    gtk_widget_grab_focus(editor);
+    press(window, GDK_KEY_k, GDK_CONTROL_MASK);
+    g_assert_cmpuint(opener, ==, 1);
     press(window, GDK_KEY_Escape, 0);
     g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
+    // A refused draft stays put. The palette button still opens, while the
+    // link and the command that targets it remain blocked until corrected.
+    GtkTextBuffer *draft = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    char *overlong = g_strnfill(4097, 'x');
+    gtk_text_buffer_set_text(draft, overlong, -1);
+    GtkWidget *message = child(root, 0);
+    g_assert_true(gtk_widget_get_visible(message));
+    GtkWidget *link = child(content(child(row, 0)), 0);
+    prior = activations;
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(activations, ==, prior);
+    gtk_button_clicked(GTK_BUTTON(palette));
+    g_assert_cmpuint(mode, ==, 1);
+    g_assert_cmpuint(opener, ==, 3);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == entry);
+    g_assert_true(gtk_widget_get_visible(message));
+    press(window, GDK_KEY_Down, 0);
+    press(window, GDK_KEY_Return, 0);
+    g_assert_cmpuint(activations, ==, prior);
+    g_assert_cmpuint(mode, ==, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    gtk_button_clicked(GTK_BUTTON(palette));
+    press(window, GDK_KEY_Escape, 0);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == palette);
+    resize(window, 700);
+    g_assert_true(gtk_bin_get_child(GTK_BIN(child(child(left, 0), 1))) == editor);
+    g_assert_true(gtk_widget_get_visible(message));
+    GtkTextIter from, to;
+    gtk_text_buffer_get_bounds(draft, &from, &to);
+    char *kept = gtk_text_buffer_get_text(draft, &from, &to, TRUE);
+    g_assert_cmpstr(kept, ==, overlong);
+    g_free(kept);
+    g_free(overlong);
+    gtk_text_buffer_set_text(draft, "draft", -1);
+    g_assert_false(gtk_widget_get_visible(message));
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(activations, ==, prior + 1);
     gtk_widget_destroy(window);
     g_free(query);
 }

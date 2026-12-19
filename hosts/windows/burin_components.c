@@ -37,7 +37,7 @@ typedef struct {
     BOOL composing, dirty;
 } Item;
 
-enum { Launcher, Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
+enum { Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
 enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1 };
 typedef struct {
     HWND widget[CommandCount];
@@ -51,7 +51,6 @@ typedef struct {
 
 typedef struct {
     Commands commands;
-    int bar;
     HWND window;
     BurinEffect effect;
     void *context;
@@ -62,7 +61,7 @@ typedef struct {
     WCHAR *page;
     unsigned active;
     int dpi, offset, wheel, width, height;
-    BOOL building, restoring;
+    BOOL building, restoring, updating;
     HWND editor, next_focus;
 } View;
 
@@ -238,7 +237,11 @@ static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value)
         if (old->s.role != it->s.role || old->s.id != it->s.id ||
             old->s.align != it->s.align || !old->control) continue;
         HWND h = old->control;
-        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old || (value && !matches_value(h, value))) return FALSE;
+        if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return FALSE;
+        // A resize can arrive while the editor still owns a rejected or composing draft.
+        if (value && !old->dirty && !old->composing && !matches_value(h, value)) return FALSE;
+        it->dirty = old->dirty;
+        it->composing = old->composing;
         // The new page may have a different number of preceding siblings.
         if (!SetWindowLongPtrW(h, GWLP_ID, 100 + !!it->label + 2*(it-v->items))) return FALSE;
         if (!SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)it)) return FALSE;
@@ -558,7 +561,7 @@ static void position(View *v, int offset) {
     SCROLLINFO si = {sizeof si, SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
                      0, max(0, v->items->height-1), (UINT)v->height, offset, 0};
     v->offset = SetScrollInfo(v->window, SB_VERT, &si, TRUE);
-    place(v, 0, 0, v->bar-v->offset, (RECT){0, v->bar, v->width, v->bar+v->height});
+    place(v, 0, 0, -v->offset, (RECT){0, 0, v->width, v->height});
     command_layout(v);
     RedrawWindow(v->window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -568,8 +571,7 @@ static void arrange(View *v, int offset) {
     RECT r;
     GetClientRect(v->window, &r);
     v->width = v->items->width = r.right;
-    v->bar = v->commands.widget[Launcher] ? min(px(v, 32), r.bottom) : 0;
-    v->height = r.bottom-v->bar;
+    v->height = r.bottom;
     HDC dc = GetDC(v->window);
     if (!dc) return;
     preferred(v, dc, 0);
@@ -639,8 +641,8 @@ static void reveal(View *v, unsigned index) {
             it->x_offset = next;
         }
         if (index && !it->limit) continue;
-        int top = index ? it->box.top : v->bar;
-        int bottom = index ? it->box.bottom : v->bar+v->height;
+        int top = index ? it->box.top : 0;
+        int bottom = index ? it->box.bottom : v->height;
         int delta = min(r.top-top, max(0, r.bottom-bottom));
         int *offset = index ? &it->offset : &v->offset;
         int limit = index ? it->limit : max(0, it->height-v->height);
@@ -708,10 +710,10 @@ static void error(View *v, LPCWSTR message) {
     MessageBoxW(v->window, message, L"Burin", MB_OK | MB_ICONWARNING);
 }
 
-static BOOL rebuild(View *v) {
+static BOOL project(View *v, BOOL activation) {
     v->building = TRUE;
     View previous = *v;
-    HWND restore = v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
+    HWND restore = activation && v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
     v->editor = v->next_focus = NULL;
     v->items = NULL;
     v->tracks = NULL;
@@ -755,14 +757,40 @@ static BOOL rebuild(View *v) {
     return TRUE;
 }
 
+static BOOL update_view(View *v, BOOL force) {
+    if (v->building || v->updating) return TRUE;
+    v->updating = TRUE;
+    RECT client;
+    UINT dpi = GetDpiForWindow(v->window);
+    BOOL changed = FALSE;
+    // The child client excludes the native scrollbar. WM_SIZE's packed
+    // dimensions are truncated and unavailable during creation or DPI changes.
+    if (dpi && GetClientRect(v->window, &client) && client.right > 0) {
+        changed = burin_ui_set_viewport_width(client.right * 96.0f / dpi);
+    }
+    BOOL ok = TRUE;
+    if (force || changed) {
+        ok = project(v, force);
+    } else {
+        if (dpi && dpi != (UINT)v->dpi) fonts(v);
+        arrange(v, v->offset);
+    }
+    v->updating = FALSE;
+    return ok;
+}
+
+// A projected palette trigger only opens commands, like the palette key, so a
+// rejected draft stays dirty in its editor without blocking it. Every other
+// action, including a command's target, still requires every draft to save.
 static void activate(View *v, uint32_t id) {
+    BOOL palette = burin_ui_is_palette_button(id);
     for (unsigned i = 0; i < v->count; ++i) {
         Item *it = &v->items[i];
         if (it->composing) {
             SetFocus(it->control);
             return;
         }
-        if (!save_edit(it)) {
+        if (!palette && !save_edit(it)) {
             SetFocus(it->control);
             error(v, L"Could not save the field. Check the text and its length.");
             return;
@@ -771,7 +799,8 @@ static void activate(View *v, uint32_t id) {
     int action = burin_ui_activate(id);
     switch (action) {
     case 0: break;
-    case 1: rebuild(v); break;
+    case 1: update_view(v, TRUE); break;
+    case 4: command_refresh(v); break;
     case 2: case 3:
         v->effect(v->context, action, burin_ui_path(), action == 3 ? burin_ui_body() : NULL);
         break;
@@ -783,10 +812,30 @@ static void activate(View *v, uint32_t id) {
 
 // Commands use the same model as the other hosts. Only the edit control owns
 // a draft while IME composition is active. All result identity stays in Zig.
+// Triggers are ordinary app controls, so any opener may be absent.
 static HWND command_target(View *v, uint32_t id) {
     if (id) for (unsigned i = 0; i < v->count; ++i)
         if (v->items[i].s.id == id && v->items[i].control) return v->items[i].control;
-    return v->commands.widget[Launcher];
+    return NULL;
+}
+
+static void command_focus(View *v, uint32_t id) {
+    HWND h = command_target(v, id);
+    SetFocus(h && IsWindowEnabled(h) ? h : v->window);
+}
+
+// Anchor to the opener, else the focused control, else the view itself.
+static BOOL command_anchor(View *v, uint32_t id, RECT *r) {
+    Item *focus = current_item(v, GetFocus());
+    HWND candidates[] = {command_target(v, id), focus ? focus->control : NULL};
+    RECT client = {0, 0, v->width, v->height}, seen;
+    for (int i = 0; i < 2; ++i) {
+        HWND h = candidates[i];
+        if (!h || !IsWindowVisible(h) || !GetWindowRect(h, r)) continue;
+        MapWindowPoints(NULL, v->window, (POINT *)r, 2);
+        if (IntersectRect(&seen, r, &client)) return TRUE;
+    }
+    return FALSE;
 }
 
 static void command_place(HWND h, int x, int y, int w, int height) {
@@ -812,19 +861,18 @@ static int command_lines(View *v, HWND h, int width) {
 static void command_layout(View *v) {
     Commands *c = &v->commands;
     HWND *w = c->widget;
-    if (!w[Launcher]) return;
-    int width = v->width, line = v->bar, close = min(px(v, 76), width/3);
-    command_place(w[Launcher], 0, 0, width, line);
+    if (!w[Title]) return;
+    int width = v->width, line = min(px(v, 32), v->height), close = min(px(v, 76), width/3);
     if (c->toast) {
         int lines = command_lines(v, w[Notice], width-close);
         int height = max(line, min(v->height/2, lines));
-        int y = max(line, line + v->height-height);
+        int y = max(0, v->height-height);
         command_place(w[Notice], 0, y, width-close, height);
         command_place(w[Dismiss], width-close, y, close, height);
     }
     if (!c->mode) return;
     int panel = min(width, px(v, c->mode == 1 ? 520 : 380));
-    int x = (width-panel)/2, y = line;
+    int x = (width-panel)/2, y = 0;
     int body = line;
     if (c->mode != 1) {
         HWND description = w[Body];
@@ -848,14 +896,11 @@ static void command_layout(View *v) {
     }
     int rows = min(9, max(1, (int)burin_ui_command_get(2, 0)));
     int list = min(max(1, v->height-line-body), rows*(int)SendMessageW(w[Results], LB_GETITEMHEIGHT, 0, 0)+4);
-    if (c->mode == 2) {
-        HWND anchor = command_target(v, burin_ui_command_get(7, 0));
-        RECT r;
-        GetWindowRect(anchor, &r);
-        MapWindowPoints(NULL, v->window, (POINT *)&r, 2);
+    RECT r;
+    if (command_anchor(v, burin_ui_command_get(c->mode == 2 ? 7 : 9, 0), &r)) {
         x = max(0, min(width-panel, r.left));
         int height = line + body + list;
-        y = max(line, min(line+v->height-height, r.bottom+height <= line+v->height ? r.bottom : r.top-height));
+        y = max(0, min(v->height-height, r.bottom+height <= v->height ? r.bottom : r.top-height));
     }
     close = min(close, panel/3);
     // Insert in reverse traversal order. Win32 associates an edit control
@@ -904,7 +949,7 @@ static void command_notice(View *v) {
     }
     c->toast = seq;
     if (!seq) {
-        if (GetFocus() == c->widget[Dismiss]) SetFocus(c->widget[Launcher]);
+        if (GetFocus() == c->widget[Dismiss]) command_focus(v, burin_ui_command_get(9, 0));
         ShowWindow(c->widget[Dismiss], SW_HIDE);
         ShowWindow(c->widget[Notice], SW_HIDE);
     } else {
@@ -923,12 +968,11 @@ static void command_notice(View *v) {
 static void command_refresh(View *v) {
     Commands *c = &v->commands;
     HWND *w = c->widget;
-    if (!w[Launcher]) return;
+    if (!w[Title]) return;
     unsigned old = c->mode;
     c->mode = burin_ui_command_get(1, 0);
     if (old != c->mode) c->pending_high = 0;
     c->syncing = TRUE;
-    command_label(w[Launcher], 0);
     // Never expose a command under a missing title or stale confirmation.
     // Dismiss in the shared model too, so Enter cannot invoke a hidden row.
     if (c->mode && (!command_label(w[Title], 1) ||
@@ -977,10 +1021,10 @@ static void command_refresh(View *v) {
     } else if (old) {
         c->composing = FALSE;
         for (int i = Title; i <= Close; ++i) ShowWindow(w[i], SW_HIDE);
-        uint32_t restore = burin_ui_command_get(9, 0);
-        SetFocus(command_target(v, c->opener ? c->opener : restore));
-        c->opener = 0;
+        command_focus(v, c->opener ? c->opener : burin_ui_command_get(9, 0));
     }
+    // A key opener only outlives the keydown that opened the palette.
+    if (!c->mode) c->opener = 0;
     command_notice(v);
     command_layout(v);
     if (old != c->mode && c->mode) SetFocus(w[c->mode == 1 ? Query : Results]);
@@ -1007,7 +1051,11 @@ static BOOL command_event(View *v, unsigned kind, unsigned arg, const char *text
     if (kind == 7) command_notice(v);
     else command_refresh(v);
     // Effects may destroy the entire view synchronously.
-    if (action) activate(v, action);
+    if (action) {
+        Item *target = current_item(v, command_target(v, action));
+        if (target && (target->s.role == BURIN_LINK || target->s.role == BURIN_SUBMIT))
+            activate(v, action);
+    }
     return TRUE;
 }
 
@@ -1020,7 +1068,7 @@ static unsigned command_scan(WPARAM key, LPARAM flags) {
 
 static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor) {
     Commands *c = &v->commands;
-    if (!c->widget[Launcher] || c->syncing) return FALSE;
+    if (!c->widget[Title] || c->syncing) return FALSE;
     BYTE *held = &c->handled[command_scan(key, flags)];
     if (msg == WM_CHAR || msg == WM_SYSCHAR) return *held;
     if (msg == WM_KEYUP || msg == WM_SYSKEYUP) *held = FALSE;
@@ -1048,6 +1096,7 @@ static BOOL command_key(View *v, UINT msg, WPARAM key, LPARAM flags, BOOL editor
     *held = TRUE;
     if (command_event(v, 5, code, NULL, 0)) return TRUE;
     *held = FALSE;
+    if (!c->mode) c->opener = 0;
     return FALSE;
 }
 
@@ -1132,7 +1181,7 @@ static LRESULT CALLBACK command_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB)) return 0;
         }
-        if (!c->composing && msg == WM_KEYDOWN && wp == VK_RETURN && (i == Close || i == Dismiss || i == Launcher)) {
+        if (!c->composing && msg == WM_KEYDOWN && wp == VK_RETURN && (i == Close || i == Dismiss)) {
             if (!(lp & (1L << 30))) {
                 c->handled[command_scan(wp, lp)] = TRUE;
                 SendMessageW(h, BM_CLICK, 0, 0);
@@ -1176,7 +1225,6 @@ static BOOL command_create(View *v) {
     if (!burin_ui_command_get(0, 0)) return TRUE;
     Commands *c = &v->commands;
     static const struct { LPCWSTR type, caption; DWORD style; } controls[] = {
-        {L"BUTTON", L"", WS_TABSTOP},
         {L"STATIC", L"", SS_NOTIFY | SS_NOPREFIX | SS_CENTERIMAGE},
         {L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL},
         {L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL},
@@ -1209,11 +1257,7 @@ static void command_notify(View *v, HWND h, int event) {
             burin_ui_command_event(8, (unsigned)selection, NULL, 0);
         SendMessageW(h, LB_SETCURSEL, burin_ui_command_get(3, 0), 0);
     } else if (event == BN_CLICKED) {
-        if (h == c->widget[Launcher]) {
-            Item *from = current_item(v, v->next_focus == h ? v->editor : GetFocus());
-            c->opener = from ? from->s.id : 0;
-            command_event(v, 1, c->opener, NULL, 0);
-        } else if (h == c->widget[Close]) command_event(v, 4, 0, NULL, 0);
+        if (h == c->widget[Close]) command_event(v, 4, 0, NULL, 0);
         else if (h == c->widget[Dismiss] && (!c->dismiss_target || c->dismiss_target == c->toast))
             command_event(v, 7, 0, NULL, 0);
     }
@@ -1234,7 +1278,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (command_key(v, msg, wp, lp, FALSE)) return 0;
     }
     switch (msg) {
-    case WM_CREATE: return command_create(v) && rebuild(v) ? 0 : -1;
+    case WM_CREATE: return command_create(v) && update_view(v, TRUE) ? 0 : -1;
     case WM_TIMER:
         if (wp == COMMAND_TIMER && v->commands.toast) {
             command_advance(&v->commands);
@@ -1252,11 +1296,8 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         free(v);
         break;
     case WM_DPICHANGED_AFTERPARENT:
-        fonts(v);
-        arrange(v, v->offset);
-        return 0;
     case WM_SIZE:
-        arrange(v, v->offset);
+        update_view(v, FALSE);
         return 0;
     case WM_GETDLGCODE: return DLGC_WANTARROWS;
     case WM_LBUTTONDOWN:

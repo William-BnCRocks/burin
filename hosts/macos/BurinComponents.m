@@ -110,6 +110,10 @@ static NSTextField *Label(const BurinElement *element) {
     BOOL _showingEditError;
     BurinSnapshot *_snapshot;
     NSStackView *_page;
+    CGFloat _viewportWidth;
+    BOOL _viewportPending;
+    uint32_t _focusTarget;
+    NSRange _focusSelection;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -144,7 +148,6 @@ static NSTextField *Label(const BurinElement *element) {
         _commands.controls = _scroll;
         __weak BurinComponentView *owner = self;
         _commands.activate = ^(uint32_t identity) { [owner activateControl:identity]; };
-        [layout insertArrangedSubview:_commands.launcher atIndex:0];
         _commands.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:_commands];
         [NSLayoutConstraint activateConstraints:@[
@@ -154,8 +157,90 @@ static NSTextField *Label(const BurinElement *element) {
             [_commands.bottomAnchor constraintEqualToAnchor:layout.bottomAnchor],
         ]];
     }
+    [self adoptViewportWidth];
     [self render];
     return self;
+}
+
+// Visibility bounds use the logical usable width. Nonzero means a bound was
+// crossed and the projection is stale; other resizes keep mounted controls.
+- (BOOL)adoptViewportWidth {
+    NSEdgeInsets insets = self.safeAreaInsets;
+    CGFloat width = NSWidth(self.bounds) - insets.left - insets.right;
+    _viewportPending = NO;
+    if (width <= 0 || width == _viewportWidth) return NO;
+    // Composition belongs to the mounted editor, so its control must stay
+    // available until it commits. Install the new bounds after that.
+    _viewportPending = [self composing];
+    if (_viewportPending) return NO;
+    _viewportWidth = width;
+    return burin_ui_set_viewport_width((float)width) != 0;
+}
+
+- (void)setFrameSize:(NSSize)size {
+    CGFloat previous = NSWidth(self.frame);
+    [super setFrameSize:size];
+    if (NSWidth(self.frame) != previous) self.needsLayout = YES;
+}
+
+- (void)layout {
+    NSPoint origin = _scroll.contentView.bounds.origin;
+    if (![self adoptViewportWidth]) {
+        [super layout];
+        return;
+    }
+    [self reprojectViewport];
+    [super layout];
+    // AppKit can reset the clip origin when it lays out the replacement document.
+    [_scroll layoutSubtreeIfNeeded];
+    if (!NSEqualPoints(origin, _scroll.contentView.bounds.origin)) {
+        [_scroll.contentView scrollToPoint:origin];
+        [_scroll reflectScrolledClipView:_scroll.contentView];
+    }
+}
+
+- (BOOL)composing {
+    for (BurinEditor *field in _fields) if (field.hasMarkedText) return YES;
+    for (NSSecureTextField *field in _secureFields)
+        if (((NSTextView *)field.currentEditor).hasMarkedText) return YES;
+    return NO;
+}
+
+- (void)reprojectViewport {
+    NSResponder *first = self.window.firstResponder;
+    NSTextView *editor = [first isKindOfClass:NSTextView.class] ? (NSTextView *)first : nil;
+    id focused = editor.isFieldEditor ? (id)editor.delegate : first;
+    if ([_fields containsObject:focused] || [_secureFields containsObject:focused]) {
+        _focusTarget = (uint32_t)[focused tag];
+        _focusSelection = editor.selectedRange;
+    } else if ([focused isKindOfClass:NSView.class] && focused != self && [focused isDescendantOf:self]) {
+        _focusTarget = 0;
+    }
+    // Committed values stay in the model while their controls are hidden.
+    // Each accepted edit was saved while its control was available; saving
+    // now would target the new bounds. Rejected drafts are carried unchanged.
+    NSMutableDictionary<NSNumber *, NSString *> *drafts = [NSMutableDictionary dictionary];
+    for (BurinEditor *field in _rejectedFields) drafts[@(field.elementID)] = [field.string copy];
+    [self render];
+    NSView *target = nil;
+    for (BurinEditor *field in _fields) {
+        NSString *draft = drafts[@(field.elementID)];
+        if (draft) {
+            field.string = draft;
+            [_rejectedFields addObject:field];
+        }
+        if (_focusTarget && field.elementID == _focusTarget) target = field;
+    }
+    for (NSSecureTextField *field in _secureFields)
+        if (_focusTarget && field.tag == _focusTarget) target = field;
+    // A hidden target is remembered until another control takes focus.
+    if (!target || ![self.window makeFirstResponder:target]) return;
+    NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
+        (NSTextView *)((NSSecureTextField *)target).currentEditor;
+    NSUInteger length = restored.string.length;
+    NSUInteger location = MIN(_focusSelection.location, length);
+    restored.selectedRange = NSMakeRange(location, MIN(_focusSelection.length, length - location));
+    _focusTarget = 0;
 }
 
 - (BOOL)handleCommandKey:(NSEvent *)event {
@@ -216,6 +301,7 @@ static NSTextField *Label(const BurinElement *element) {
 - (void)textDidChange:(NSNotification *)note {
     BurinEditor *field = note.object;
     [self save:field];
+    if (_viewportPending) self.needsLayout = YES;
 }
 
 - (BOOL)saveSecure:(NSSecureTextField *)field {
@@ -232,6 +318,7 @@ static NSTextField *Label(const BurinElement *element) {
 
 - (void)controlTextDidChange:(NSNotification *)note {
     if ([note.object isKindOfClass:NSSecureTextField.class]) [self saveSecure:note.object];
+    if (_viewportPending) self.needsLayout = YES;
 }
 
 - (void)activate:(NSButton *)sender {
@@ -240,6 +327,19 @@ static NSTextField *Label(const BurinElement *element) {
 }
 
 - (void)activateControl:(uint32_t)identity {
+    // Opening the palette submits nothing, so like the palette key it leaves
+    // refused drafts and their error in place. Composition still blocks it.
+    if (_commands && burin_ui_is_palette_button(identity)) {
+        if ([self composing]) {
+            [self feedback:@"Finish composing text first."];
+            return;
+        }
+        if (!_showingEditError) [self feedback:nil];
+        int result = burin_ui_activate(identity);
+        if (result == 4) [_commands openedFrom:identity];
+        else if (result < 0) [self feedback:@"Invalid action."];
+        return;
+    }
     for (NSSecureTextField *field in _secureFields) {
         if (![self saveSecure:field]) {
             [self feedback:@"Finish editing the secure field before continuing."];
@@ -254,7 +354,10 @@ static NSTextField *Label(const BurinElement *element) {
     }
     [self feedback:nil];
     int result = burin_ui_activate(identity);
-    if (result == 1) [self render];
+    if (result == 1) {
+        _focusTarget = 0;
+        [self render];
+    } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
     else if (result < 0)
@@ -297,6 +400,10 @@ static NSTextField *Label(const BurinElement *element) {
         field.delegate = nil;
         [_fields removeObject:field];
         [_rejectedFields removeObject:field];
+    }
+    // Weak entries can outlive a resize until the next autorelease pool drains.
+    for (NSView *group in _scroll.groups.allObjects) {
+        if (!pageOnly || [group isDescendantOf:_page]) [_scroll.groups removeObject:group];
     }
     if (pageOnly) {
         [_root removeArrangedSubview:_page];

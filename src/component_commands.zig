@@ -22,28 +22,6 @@ pub const KeyDown = struct {
 
 pub const Result = union(enum) { ignored, consumed, command: u32 };
 
-const Focus = enum { editable, control };
-
-// State.visible is private. Mirror its page and panel scope without activating
-// controls or modifying field values to probe editability.
-fn find(nodes: []const ui.Node, id: u32) ?Focus {
-    for (nodes) |node| switch (node) {
-        .styled => |s| if (find(s.child[0..1], id)) |hit| return hit,
-        .card, .column, .row, .list, .list_row => |children| if (find(children, id)) |hit| return hit,
-        inline .form, .fragment, .disclosure => |group| if (find(group.children, id)) |hit| return hit,
-        inline .input, .textarea => |field| if (field.id == id) return .editable,
-        inline .link, .submit, .checkbox, .select => |control| if (control.id == id) return .control,
-        else => {},
-    };
-    return null;
-}
-
-fn focusKind(app: ui.App, page: usize, id: u32) ?Focus {
-    if (id == 0 or page >= app.pages.len) return null;
-    for (app.navigation) |link| if (link.id == id) return .control;
-    return find(app.pages[page].children, id) orelse find(app.panel, id);
-}
-
 pub const Adapter = struct {
     commands: []const Command,
     palette: fuzzy.CommandPalette = .{},
@@ -78,7 +56,7 @@ pub const Adapter = struct {
     pub fn close(self: *Adapter, app: ui.App, state: *ui.State) void {
         const saved = self.saved orelse return;
         self.saved = null;
-        if (state.focus == 0 and state.page == saved.page and focusKind(app, state.page, saved.focus) != null)
+        if (state.focus == 0 and state.page == saved.page and state.hasControl(app, saved.focus))
             state.focus = saved.focus;
     }
 
@@ -116,7 +94,10 @@ pub const Adapter = struct {
             return .consumed;
         }
         if (state.page >= app.pages.len) return .ignored;
-        if (state.focus != 0 and focusKind(app, state.page, state.focus) != .control) return .ignored;
+        // Disclosure state belongs to the host. Both boolean values identify
+        // non-editable controls in the current viewport.
+        if (state.focus != 0 and ui.State.activationVisibilityAt(app, state.page, state.focus, state.viewport_width) == null)
+            return .ignored;
         return switch (keys.resolve(.{ .key = event.key, .mods = event.mods })) {
             .matched => |match| self.route(match.action_id),
             .consumed_noop => .consumed,
@@ -203,4 +184,52 @@ test "empty results cannot dispatch and plain Escape restores focus only while o
     state.focus = 2;
     adapter.close(app_fixture, &state);
     try expect(state.focus == 2);
+}
+
+test "palette restoration and focused shortcuts follow current viewport and page" {
+    const app: ui.App = .{
+        .name = "Test",
+        .pages = &.{
+            .{ .path = "/", .title = "Home", .children = &.{
+                ui.arrange(.{ .visible_from = 420 }, .{ .column = &.{
+                    ui.styled(.{}, ui.arrange(.{ .visible_below = 860 }, .{ .row = app_fixture.pages[0].children })),
+                } }),
+            } },
+            .{ .path = "/next", .title = "Next", .children = &.{} },
+        },
+        .panel = &.{ui.arrange(.{ .visible_below = 860 }, .{ .column = &.{
+            .{ .form = .{ .action = "/", .children = app_fixture.panel } },
+        } })},
+    };
+    try ui.validate(app);
+    var adapter = try Adapter.init(&.{.{ .id = 42, .title = "Open" }});
+    var keys = keymap.KeymapStack.init();
+    try keys.bindSingle(0, platform.MOD_CTRL, .k, 42);
+    const shortcut: KeyDown = .{ .key = .k, .mods = platform.MOD_CTRL };
+    var state: ui.State = .{};
+    for ([_]f32{ 419, 420, 859, 860 }) |width| {
+        const visible = width >= 420 and width < 860;
+        for ([_]u32{ 1, 2, 3 }) |id| {
+            state.setViewportWidth(app, 420);
+            state.focus = id;
+            adapter.open(&state);
+            state.setViewportWidth(app, width);
+            try expect(adapter.keyDown(app, &state, &keys, .{ .key = .enter }).command == 42);
+            const restore = if (id == 3) width < 860 else visible;
+            try expect(state.focus == if (restore) id else 0);
+
+            state.focus = id;
+            const result = adapter.keyDown(app, &state, &keys, shortcut);
+            if (id == 2 and visible) try expect(result.command == 42) else try expect(result == .ignored);
+            try expect(state.focus == id);
+        }
+    }
+    state.setViewportWidth(app, 420);
+    state.focus = 3;
+    adapter.open(&state);
+    state.page = 1;
+    try expect(adapter.keyDown(app, &state, &keys, .{ .key = .escape }) == .ignored);
+    try expect(state.focus == 0 and adapter.saved == null);
+    state.focus = 2;
+    try expect(adapter.keyDown(app, &state, &keys, shortcut) == .ignored);
 }
