@@ -16,7 +16,8 @@ fn session() *html.Session {
 
 var scratch: [4 * 1024 * 1024]u8 = undefined;
 // Projection imports return false when the host could not apply them.
-extern "host" fn mount(id: u32, revision: u64, ptr: [*]const u8, len: usize) bool;
+// `focused` names the control whose ring this view owns, zero for none.
+extern "host" fn mount(id: u32, revision: u64, ptr: [*]const u8, len: usize, focused: u32) bool;
 extern "host" fn field(id: u32, key: [*]const u8, klen: usize, ptr: [*]const u8, len: usize, checked: bool) bool;
 extern "host" fn highlight(id: u32, control: u32) bool;
 extern "host" fn present(id: u32, index: u32) bool;
@@ -25,7 +26,8 @@ extern "host" fn request(path: [*]const u8, len: usize, body: [*]const u8, size:
 const sink = struct {
     const host = @This();
     pub fn mount(id: u32, rev: u64, text: Text) bool {
-        return api.mount(id, rev, text.ptr, text.len);
+        const app = session();
+        return api.mount(id, rev, text.ptr, text.len, if (app.focus_owner == id) app.focus_control else 0);
     }
     pub fn field(id: u32, f: html.Field) bool {
         return api.field(id, f.key.ptr, f.key.len, f.value.ptr, f.value.len, f.checked);
@@ -69,24 +71,35 @@ fn deliver(app: *html.Session) bool {
     if (failed | app.failed != 0) report(app);
     return true;
 }
-export fn visit(intent: u32, plen: usize, size: usize, post: bool) bool {
-    if (plen > scratch.len or size > scratch.len - plen or intent > 2) return false;
+/// Why a visit did not start, so the host can say so. Zero means it started.
+const Refusal = enum(u32) { none, busy, stale_view, invalid_route, empty_history, rejected };
+fn refusal(err: anyerror) u32 {
+    return @backingInt(@as(Refusal, switch (err) {
+        error.Busy => .busy,
+        error.StaleInput => .stale_view,
+        error.InvalidRoute => .invalid_route,
+        error.EmptyHistory => .empty_history,
+        else => .rejected,
+    }));
+}
+export fn visit(intent: u32, plen: usize, size: usize, post: bool) u32 {
+    if (plen > scratch.len or size > scratch.len - plen or intent > 2) return refusal(error.Rejected);
     const url = session().begin(switch (intent) {
         0 => .visit,
         1 => .back,
         else => .refresh,
-    }, scratch[0..plen]) catch return false;
+    }, scratch[0..plen]) catch |err| return refusal(err);
     return start(url, plen, size, post);
 }
-// A link or form navigates only from a view that shows the current revision.
-export fn follow(id: u32, rev: u64, plen: usize, size: usize, post: bool) bool {
-    if (plen > scratch.len or size > scratch.len - plen) return false;
-    const url = session().follow(id, rev, scratch[0..plen]) catch return false;
+// A link or form navigates only from a view that is current and fully delivered.
+export fn follow(id: u32, rev: u64, plen: usize, size: usize, post: bool) u32 {
+    if (plen > scratch.len or size > scratch.len - plen) return refusal(error.Rejected);
+    const url = session().follow(id, rev, scratch[0..plen]) catch |err| return refusal(err);
     return start(url, plen, size, post);
 }
-fn start(url: Text, plen: usize, size: usize, post: bool) bool {
+fn start(url: Text, plen: usize, size: usize, post: bool) u32 {
     request(url.ptr, url.len, scratch[plen..].ptr, size, post);
-    return true;
+    return @backingInt(Refusal.none);
 }
 export fn cancel() void {
     session().cancel();

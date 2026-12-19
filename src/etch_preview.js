@@ -11,7 +11,8 @@
         {host: {mount: project(mount), field: project(field), highlight: project(highlight),
             present: project(present), summary, request}});
     const etch = instance.exports;
-    const text = (ptr, len) => decoder.decode(new Uint8Array(etch.memory.buffer, ptr, len));
+    // An empty Zig slice can carry any address, even one outside memory.
+    const text = (ptr, len) => len ? decoder.decode(new Uint8Array(etch.memory.buffer, ptr, len)) : "";
     function send(first, second = "") {
         const a = encoder.encode(first), b = encoder.encode(second);
         if (a.length + b.length > etch.capacity()) throw Error("Etch input exceeds the transfer buffer.");
@@ -128,8 +129,8 @@
             if (control.value !== value) control.value = value;
         }
     }
-    function mount(id, revision, ptr, len) {
-        const frame = views[id-1].frame, doc = frame.contentDocument;
+    function mount(id, revision, ptr, len, owned) {
+        const frame = views[id-1].frame, doc = frame.contentDocument, focused = doc.hasFocus();
         const parsed = new DOMParser().parseFromString(text(ptr, len), "text/html");
         const root = doc.importNode(parsed.documentElement, true);
         // Install the listeners before attaching even a cached stylesheet.
@@ -182,6 +183,14 @@
             if (dot) requirePeer(etch.select(id, revision, Number(dot.value) >> 1, performance.now()));
             else if (link) visit(link.getAttribute("href"), undefined, 0, [id, revision]);
         };
+        // Replacing the document drops native focus. Return it to the control
+        // whose ring this view owns while the view still has focus, or clear
+        // the ring once that control cannot take it.
+        if (owned) queueMicrotask(() => {
+            const next = current(root) && root.querySelector('[data-burin-id="' + (owned >>> 0) + '"]');
+            if (focused && next) next.focus({preventScroll: true});
+            if (!next || doc.activeElement !== next) etch.focus(id, revision, owned, false);
+        });
         root.onsubmit = event => {
             event.preventDefault();
             const form = event.target;
@@ -232,14 +241,16 @@
             url.pathname.startsWith("/_burin/")) throw Error("Choose a local app path.");
         return url;
     }
+    // Each reason Etch gives for not starting a visit, after "busy".
+    const refusals = ["This view is out of date. Use a current view or the toolbar.",
+        "The route is too long or is not a local app path.", "There is no earlier page.", "Etch rejected this navigation."];
     // A view passes its own ID and revision; Etch refuses it unless it is current.
     function visit(value, body, intent = 0, view) {
         try {
             const url = intent ? null : local(value);
             const sent = send(url ? url.pathname + url.search : "", body), post = body !== undefined;
-            if (!(view ? etch.follow(...view, ...sent, post) : etch.visit(intent, ...sent, post)))
-                throw Error(pending ? "Still loading " + pending + "…" : view ?
-                    "This view is out of date. Use a current view or the toolbar." : "Etch rejected this navigation.");
+            const refused = view ? etch.follow(...view, ...sent, post) : etch.visit(intent, ...sent, post);
+            if (refused) throw Error(refused === 1 ? "Still loading " + pending + "…" : refusals[refused - 2] ?? refusals[3]);
         } catch (err) { status.textContent = err.message; }
     }
     async function request(ptr, len, data, size, post) {

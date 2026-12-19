@@ -31,6 +31,8 @@ function send(a, b = "") {
     Buffer.from(etch.memory.buffer, etch.buffer(), data.length).set(data);
     return [Buffer.byteLength(a), Buffer.byteLength(b)];
 }
+// Why a visit did not start, as returned by visit and follow.
+const refused = {none: 0, busy: 1, stale: 2, route: 3};
 function attach(id, width) { assert(etch.attach(id, (id - 1) * 1000, width, 900)); }
 function all(property, value) {
     for (const view of views.values()) assert.deepEqual(view[property], value);
@@ -39,9 +41,10 @@ function all(property, value) {
 assert(etch.connect());
 attach(1, 859);
 attach(2, 860);
-assert(!etch.visit(0, ...send("/" + "a".repeat(2048)), false));
+assert.equal(etch.visit(0, ...send("/" + "a".repeat(2048)), false), refused.route);
 assert.equal(request, undefined);
-assert(etch.visit(0, ...send("/"), false));
+assert.equal(etch.visit(0, ...send("/"), false), refused.none);
+assert.equal(etch.visit(2, 0, 0, false), refused.busy);
 assert.equal(request, "/");
 assert(etch.commit(...send("/", "document"), 3, 0, 1000, 0));
 all("revision", 1n);
@@ -90,11 +93,12 @@ missing = 2;
 assert(etch.input(1, 1n, ...send("1", "kept"), false));
 assert.equal(failed, 0b10);
 request = undefined;
-assert(!etch.follow(2, 1n, ...send("/stale", "a=1"), true));
-assert(!etch.follow(1, 2n, ...send("/stale"), false));
-assert(!etch.follow(3, 1n, ...send("/stale"), false));
+assert.equal(etch.follow(2, 1n, ...send("/stale", "a=1"), true), refused.stale);
+assert.equal(etch.follow(1, 2n, ...send("/stale"), false), refused.stale);
+assert.equal(etch.follow(3, 1n, ...send("/stale"), false), refused.stale);
+assert.equal(etch.follow(1, 1n, ...send("/" + "a".repeat(2048)), false), refused.route);
 assert.equal(request, undefined);
-assert(etch.follow(1, 1n, ...send("/save", "method=get"), true));
+assert.equal(etch.follow(1, 1n, ...send("/save", "method=get"), true), refused.none);
 assert.deepEqual([request, posted], ["/save", "method=get"]);
 etch.cancel();
 // Restoring replays the accepted edits into that view alone.
@@ -147,6 +151,16 @@ class Element {
         return this.children.flatMap(child => [...(matches(child, selector) ? [child] : []), ...child.querySelectorAll(selector)]);
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+    // Only a mounted control that is not hidden can take focus.
+    focus() {
+        let root = this;
+        while (root.parentNode) root = root.parentNode;
+        const doc = frames.map(frame => frame.contentDocument).find(doc => doc.documentElement === root);
+        if (!doc || this.attributes.has("hidden") || doc.activeElement === this) return;
+        if (doc.activeElement) fire(doc.activeElement, "focusout");
+        doc.activeElement = this;
+        fire(this, "focusin");
+    }
 }
 function compound(node, selector) {
     const attr = name => node.attributes.get(name) ?? null;
@@ -167,7 +181,8 @@ function matches(node, selector) {
         return compound(node, last);
     });
 }
-const field = (localName, name, id) => new Element(localName, {name, "data-burin-id": String(id)});
+let hidden = "";
+const field = (localName, name, id) => new Element(localName, {name, "data-burin-id": String(id), ...(name === hidden && {hidden: ""})});
 // Named controls shadow the form's own properties, as in a browser.
 function form(attributes, controls) {
     const node = new Element("form", attributes, controls);
@@ -210,8 +225,15 @@ const document = {querySelector: selector => toolbar[selector], createElement(ta
     if (tag !== "iframe") return node;
     frames.push(node);
     node.contentWindow = {CSSStyleSheet: class { replaceSync() {} }, scrollTo() {}};
-    node.contentDocument = {open() {}, write() {}, close() {}, importNode: root => root,
-        replaceChild(root) { root.parentNode = null; this.documentElement = root; },
+    // Removing the focused control blurs it while the replacement mounts.
+    node.contentDocument = {open() {}, write() {}, close() {}, importNode: root => root, activeElement: null, focused: true,
+        hasFocus() { return this.focused; },
+        replaceChild(root) {
+            const lost = this.activeElement;
+            root.parentNode = this.activeElement = null;
+            this.documentElement = root;
+            if (lost) fire(lost, "focusout");
+        },
         querySelector(selector) { return this.documentElement.querySelector(selector); }};
     return node;
 }};
@@ -300,6 +322,46 @@ type(roots[1], "note", "unsent");
 assert.match(status.textContent, /Etch refused this edit\. The accepted value is restored\.$/);
 shown("note", "tea");
 assert(!/failed/.test(status.textContent), status.textContent);
+
+// A refused edit keeps keyboard focus on the original control. The shared
+// ring never outlives native focus or moves focus into a view that lost it.
+const settle = () => new Promise(resolve => setTimeout(resolve));
+const rings = () => panes().map(root => root.querySelector("[data-etch-focus]")?.attributes.get("name") ?? null);
+const first = frames.at(-3).contentDocument, oversized = "é".repeat(capacity / 2);
+control(panes()[0], "note").focus();
+assert.deepEqual(rings(), ["note", "note", "note"]);
+type(panes()[0], "note", oversized);
+await settle();
+assert.equal(first.activeElement, control(panes()[0], "note"));
+assert.deepEqual(rings(), ["note", "note", "note"]);
+first.focused = false;
+type(panes()[0], "note", oversized);
+await settle();
+assert.equal(first.activeElement, null);
+assert.deepEqual(rings(), [null, null, null]);
+first.focused = true;
+control(panes()[0], "note").focus();
+hidden = "note";
+type(panes()[0], "note", oversized);
+await settle();
+hidden = "";
+assert.equal(first.activeElement, null);
+assert.deepEqual(rings(), [null, null, null]);
+shown("note", "tea");
+// A current view's oversized route is reported as such, from a form or the toolbar.
+type(panes()[1], "q", "x".repeat(2048));
+fire(panes()[1].querySelectorAll("form")[1], "submit");
+assert.match(status.textContent, /^The route is too long or is not a local app path\.$/);
+const route = path.value;
+path.value = "/" + "x".repeat(2048);
+path.onkeydown({key: "Enter"});
+assert.match(status.textContent, /^The route is too long or is not a local app path\.$/);
+path.value = route;
+// Clearing a field projects an empty value everywhere.
+type(panes()[1], "q", "");
+shown("q", "");
+assert(!/failed/.test(status.textContent), status.textContent);
+assert.equal(requests.length, 3);
 
 // Retired documents stay inert after a preset change.
 const retired = panes();

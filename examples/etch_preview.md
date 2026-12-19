@@ -17,10 +17,12 @@ deadline in Zig/Wasm. Each attached viewer consumes its own updates. The browser
 native events, fetches the next page, updates the addressed DOM and checks the rendered layers.
 A failed projection identifies the affected width. The other views keep receiving
 updates. On the next delivery Etch remounts the failed view and replays its
-current state. It rejects input, links and form submissions from that view
-until delivery succeeds; the other views and the toolbar keep working. If an
-edit does not fit the transfer buffer or Etch refuses it, Etch remounts only
-that view from the accepted edits and the status line names the reason.
+current state. It rejects input from that view until delivery succeeds, and
+links and form submissions until the view has also received every accepted
+edit; the other views and the toolbar keep working. If an edit does not fit
+the transfer buffer or Etch refuses it, Etch remounts only that view from the
+accepted edits and the status line names the reason. A refused visit reports
+whether the view was out of date or the route was rejected.
 [The Wasm test](../tests/etch_preview_wasm.mjs) exercises this with a failed
 field update, a late viewer and a delayed blur from the previous focus owner,
 and drives the browser adapter itself through stand-in DOM bindings.
@@ -90,7 +92,9 @@ the generated Wasm, its returned content type and policy, and
 - Focusing a field highlights the same control in the linked views. Only the
   originating view has keyboard focus, caret, selection, scroll and unfinished
   IME composition. A new document or a change of viewport preset clears the
-  highlight. Committed text, disclosure state, history and the slideshow clock
+  highlight. When a view is remounted, keyboard focus returns to the same
+  control only if that view still has focus and the control can take it;
+  otherwise the highlight is cleared. Committed text, disclosure state, history and the slideshow clock
   are shared.
   Reduced motion stops automatic advances.
 - An app request times out after five seconds. The current document stays

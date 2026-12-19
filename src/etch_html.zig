@@ -154,9 +154,11 @@ pub const Session = struct {
     }
 
     /// Start a visit from a viewer's link or form. Only a viewer that shows
-    /// the current revision can navigate; a failed or retired one cannot.
+    /// the current revision and has received every accepted edit can
+    /// navigate; a failed, lagging or retired one cannot.
     pub fn follow(self: *Session, id: u32, revision: u64, target: Text) !Text {
         try self.checkInput(id, revision);
+        if (self.viewers[id - 1].edits != self.edits) return error.StaleInput;
         return self.begin(.visit, target);
     }
 
@@ -933,6 +935,15 @@ test "retained HTML: only current viewers navigate, and a refused edit remounts 
     try t.expectError(error.StaleInput, app.follow(2, 1, "/stale"));
     try t.expectError(error.StaleInput, app.follow(3, 2, "/stale"));
     try t.expectError(error.StaleInput, app.follow(4, 1, "/stale"));
+    // A viewer that has not yet received an accepted edit or ring cannot navigate.
+    try app.edit(1, 1, "k", "later", false);
+    try app.focus(1, 1, 7, true);
+    try app.deliver(&sink, 1);
+    try t.expectError(error.StaleInput, app.follow(3, 1, "/stale"));
+    // Late blurs publish nothing, so they never make a delivered viewer lag.
+    try app.flush(&sink);
+    try app.focus(3, 1, 7, false);
+    try app.focus(1, 1, 9, false);
     try t.expect(!app.loading);
     try t.expectEqualStrings("/next", try app.follow(3, 1, "/next"));
     try t.expectError(error.Busy, app.follow(1, 1, "/other"));
@@ -947,11 +958,11 @@ test "retained HTML: only current viewers navigate, and a refused edit remounts 
     try app.restore(&sink, 2);
     try t.expectEqual(0, app.failed);
     try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, &sink.mounts);
-    try t.expectEqualStrings("kept", sink.values[1]);
+    try t.expectEqualStrings("later", sink.values[1]);
     try app.restore(&sink, 1);
     try t.expectEqualSlices(u32, &.{ 2, 1, 1 }, &sink.mounts);
-    try t.expectEqualStrings("kept", sink.values[0]);
-    try t.expectEqual(1, app.edits);
+    try t.expectEqualStrings("later", sink.values[0]);
+    try t.expectEqual(3, app.edits);
     try t.expectError(error.InvalidViewer, app.restore(&sink, 4));
     try app.edit(2, 1, "k", "next", false);
 }
