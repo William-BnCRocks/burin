@@ -3,11 +3,16 @@
 #include "burin_components.h"
 
 static unsigned projections;
+static gboolean over_capacity;
 static gboolean sibling_fixture;
 static BurinLayout fixture_layouts[32];
 static const BurinElement *count_projection(uint32_t *count) {
     ++projections;
     const BurinElement *elements = burin_ui_elements(count);
+    if (over_capacity) {
+        *count = 0;
+        return NULL;
+    }
     if (sibling_fixture) {
         // Give Draft the same arranged column key as Sidebar and Inspector.
         g_assert_cmpuint(*count, <=, G_N_ELEMENTS(fixture_layouts));
@@ -214,9 +219,15 @@ int main(int argc, char **argv) {
     g_assert_true(editor == gtk_window_get_focus(GTK_WINDOW(window)));
     expect_text(editor, "draft");
     expect_text(control(root, 3), "note");
+    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+    GtkTextBuffer *inspector = gtk_text_view_get_buffer(GTK_TEXT_VIEW(control(root, 3)));
+    gtk_text_buffer_insert_at_cursor(inspector, "\nlocal", -1);
+    g_assert_cmpuint(view->rejected, ==, 1);
     gtk_widget_grab_focus(control(root, 3));
     check(root, 599, 7);
     g_assert_null(control(root, 3));
+    g_assert_cmpuint(view->rejected, ==, 0);
+    g_assert_false(gtk_widget_get_visible(view->message));
     // A rejected multiline edit must remain editable without entering the model.
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "a\nb", -1);
     gtk_widget_grab_focus(editor);
@@ -232,6 +243,9 @@ int main(int argc, char **argv) {
         previous = width;
         g_assert_true(editor == gtk_window_get_focus(GTK_WINDOW(window)));
         expect_text(editor, "a\nb");
+        g_assert_true(gtk_widget_get_visible(view->message));
+        g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(view->message)), ==,
+                        "Could not save the edit. Shorten the text and try again.");
     }
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "draft", -1);
 
@@ -300,7 +314,6 @@ int main(int argc, char **argv) {
 
     // An opener that leaves the projection falls back to the view, and the
     // disabled item cannot activate the hidden option on the way out.
-    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
     gtk_widget_grab_focus(control(root, 5));
     key(GTK_WINDOW(window), GDK_KEY_d, GDK_CONTROL_MASK);
     g_assert_cmpuint(burin_ui_command_get(1, 0), ==, 2);
@@ -315,6 +328,20 @@ int main(int argc, char **argv) {
     g_assert_true(view->scroll == gtk_window_get_focus(GTK_WINDOW(window)));
     check_siblings(root, GTK_WINDOW(window));
     gtk_widget_destroy(window);
+    // A wide initial projection can exceed capacity before any page mounts.
+    sibling_fixture = FALSE;
+    over_capacity = TRUE;
+    root = g_object_ref_sink(burin_component_view(effect));
+    view = g_object_get_data(G_OBJECT(root), "burin-view");
+    burin_gtk_update(view, 900, FALSE);
+    g_assert_true(gtk_widget_get_visible(view->message));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(view->message)), ==, "Unable to display this page.");
+    over_capacity = FALSE;
+    burin_gtk_update(view, 599, FALSE);
+    g_assert_nonnull(control(root, 2));
+    g_assert_false(gtk_widget_get_visible(view->message));
+    gtk_widget_destroy(root);
+    g_object_unref(root);
     g_free(body);
     g_print("GTK visibility passed (%u projections)\n", projections);
     return 0;

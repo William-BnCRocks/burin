@@ -111,6 +111,29 @@ static void key(WPARAM code, BOOL ctrl) {
     assert(SetKeyboardState(keys));
 }
 
+static void check_clipped_anchor(View *v) {
+    HWND button = command_target(v, 6);
+    Item *it = current_item(v, button);
+    RECT r, anchor;
+    assert(it && GetWindowRect(button, &r));
+    MapWindowPoints(NULL, v->window, (POINT *)&r, 2);
+    RECT clip = it->clip;
+    SetFocus(button);
+    assert(GetFocus() == button);
+    // Keep the button inside the client while a pane clips all but one row.
+    it->clip.bottom = r.top + 1;
+    move_clipped(button, r, it->clip);
+    assert(command_anchor(v, 6, &anchor) && EqualRect(&anchor, &r));
+    assert(command_anchor(v, 0, &anchor) && EqualRect(&anchor, &r));
+    SetRectEmpty(&it->clip);
+    move_clipped(button, r, it->clip);
+    assert(IsWindowVisible(button) && GetFocus() == button);
+    assert(!command_anchor(v, 6, &anchor));
+    assert(!command_anchor(v, 0, &anchor));
+    it->clip = clip;
+    move_clipped(button, r, clip);
+}
+
 int main(void) {
     // The launcher may have already established process-wide DPI awareness.
     DPI_AWARENESS_CONTEXT prior = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -142,8 +165,12 @@ int main(void) {
     assert(GetFocus() == editor && command_target(v, 2) == editor);
     expect_text(editor, L"draft");
     expect_text(command_target(v, 3), L"note");
-    SetFocus(command_target(v, 3));
+    HWND inspector = command_target(v, 3);
+    SetFocus(inspector);
+    edit_text(inspector, L"note\r\nlocal");
+    assert(current_item(v, inspector)->dirty);
     check(v, 599, 7);
+    assert(!IsWindow(inspector));
     assert(!FindWindowExW(h, NULL, L"EDIT", L"note"));
     edit_text(editor, L"a\r\nb");
     SetFocus(editor);
@@ -212,6 +239,7 @@ int main(void) {
     check(v, 600, ++expected);
     submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
 
+    check_clipped_anchor(v);
     // The palette button opens commands without submitting and is the opener.
     int before = submitted;
     SendMessageW(command_target(v, 6), BM_CLICK, 0, 0);

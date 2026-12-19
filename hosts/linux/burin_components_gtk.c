@@ -748,6 +748,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
 }
 
 static gboolean burin_gtk_project(BurinGtkView *view) {
+    gboolean clear_message = !view->element_count || view->rejected;
     GtkWidget *old = gtk_bin_get_child(GTK_BIN(view->viewport));
     uint32_t count = 0;
     const BurinElement *cursor = burin_ui_elements(&count);
@@ -774,6 +775,8 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
                 g_object_set_data_full(G_OBJECT(app), "burin-page-path", g_strdup(path), g_free);
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->scroll)), 0);
             }
+            // Only a successful projection retires a display error or the last refused edit.
+            if (clear_message && !view->rejected) burin_gtk_message(view, NULL);
             gtk_widget_show_all(view->scroll);
             return same_page;
         }
@@ -811,9 +814,7 @@ static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
             gtk_popover_set_relative_to(GTK_POPOVER(view->popup), view->scroll);
             view->syncing = FALSE;
         }
-        guint rejected = view->rejected;
         gboolean same_page = burin_gtk_project(view);
-        if (rejected && !view->rejected) burin_gtk_message(view, NULL);
         GtkWidget *target = same_page ? control(view->scroll, id) : NULL;
         if (target && G_OBJECT_TYPE(target) == type && target != gtk_window_get_focus(GTK_WINDOW(top)))
             gtk_widget_grab_focus(target);

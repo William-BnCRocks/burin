@@ -826,14 +826,14 @@ static void command_focus(View *v, uint32_t id) {
 
 // Anchor to the opener, else the focused control, else the view itself.
 static BOOL command_anchor(View *v, uint32_t id, RECT *r) {
-    Item *focus = current_item(v, GetFocus());
-    HWND candidates[] = {command_target(v, id), focus ? focus->control : NULL};
+    Item *candidates[] = {current_item(v, command_target(v, id)), current_item(v, GetFocus())};
     RECT client = {0, 0, v->width, v->height}, seen;
     for (int i = 0; i < 2; ++i) {
-        HWND h = candidates[i];
+        Item *it = candidates[i];
+        HWND h = it ? it->control : NULL;
         if (!h || !IsWindowVisible(h) || !GetWindowRect(h, r)) continue;
         MapWindowPoints(NULL, v->window, (POINT *)r, 2);
-        if (IntersectRect(&seen, r, &client)) return TRUE;
+        if (IntersectRect(&seen, r, &client) && IntersectRect(&seen, &seen, &it->clip)) return TRUE;
     }
     return FALSE;
 }
