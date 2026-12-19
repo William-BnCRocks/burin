@@ -279,6 +279,7 @@ const slides = () => new Element("html", {class: "burin"}, [new Element("body", 
         caption({"data-below": "860"}, "Narrow\n    mint", "Narrow\n    rose", "Narrow\n    sky"),
         caption({"data-from": "861"}, "Wide mint", "Wide rose", "Wide sky"),
         new Element("div", {}, [0, 2, 4].map(value => new Element("input", {type: "radio", "data-burin-slide": "", name: "burin-slide", value: String(value)})))]),
+    form({method: "POST", action: "/vote"}, [field("input", "pick", 7)]),
 ])]);
 class FormData {
     constructor(form, submitter) {
@@ -295,11 +296,16 @@ class DOMParser {
         return doc;
     }
 }
-const requests = [], frames = [];
-let failure, deadline;
+const requests = [], frames = [], media = {matches: true};
+let frame;
+// The last request's signal, and whether a response body was read.
+let failure, deadline, signal, read;
 async function fetch(url, options) {
     if (typeof url === "string") return null;
     requests.push([options.method, url.pathname + url.search, options.body?.toString()]);
+    signal = options.signal;
+    read = false;
+    const text = body => async () => { read = true; return body; };
     if (failure === "timeout") return new Promise((_, reject) => {
         options.signal.addEventListener("abort", () => reject(options.signal.reason));
     });
@@ -307,7 +313,9 @@ async function fetch(url, options) {
     if (failure === "body") return {headers: new Map([["Content-Type", "text/html"]]),
         text: async () => { throw Error("Body interrupted"); }};
     if (failure === "rejected" || failure === "redirected")
-        return {headers: new Map(), status: 405, redirected: failure === "redirected"};
+        return {headers: new Map(), status: 405, redirected: failure === "redirected", text: text("")};
+    if (failure === "outside") return {headers: new Map([["Content-Type", "text/html"]]), status: 200,
+        url: "http://elsewhere.invalid/page", text: text("/")};
     if (url.pathname === "/missing.html") throw Error("Missing page");
     if (url.pathname === "/start.html") url = new URL("/gallery/page.html?x=1", url);
     return {headers: new Map([["Content-Type", "text/html"]]), url: url.href, text: async () => url.pathname};
@@ -344,9 +352,9 @@ const scope = {document, fetch, Element, FormData, DOMParser, location: {origin:
     setTimeout(callback, delay) { deadline = {callback, delay}; return deadline; },
     clearTimeout(timer) { if (timer === deadline) deadline = null; },
     WebAssembly: {instantiateStreaming: (_, imports) => WebAssembly.instantiate(wasm, imports)},
-    matchMedia: () => ({matches: true}), CSS: {escape: String}, ResizeObserver: class { observe() {} },
-    // Slides advance only by explicit selection here, so only paint waits run.
-    requestAnimationFrame: callback => callback.name === "tick" ? 0 : setTimeout(callback)};
+    matchMedia: () => media, CSS: {escape: String}, ResizeObserver: class { observe() {} },
+    // Slides advance only when a test runs the retained frame callback.
+    requestAnimationFrame: callback => callback.name === "tick" ? (frame = callback, 0) : setTimeout(callback)};
 const startAdapter = new Function(...Object.keys(scope), await readFile("src/etch_preview.js", "utf8"));
 startAdapter(...Object.values(scope));
 async function until(done) {
@@ -623,11 +631,12 @@ const retained = panes();
 for (const [method, fault, message] of [
     ["GET", "timeout", /Timed out loading .*try again/],
     ["GET", "lost", /^Connection lost$/],
+    ["GET", "outside", /^Choose a local app path\.$/],
     ["POST", "timeout", /Timed out loading .*after 5 s/],
     ["POST", "lost", /Connection lost/],
     ["POST", "body", /Body interrupted/],
     ["POST", "rejected", /^The app returned HTTP 405 without an HTML view\.$/],
-    ["POST", "redirected", /HTTP 405 without an HTML view/],
+    ["POST", "redirected", /^The app returned HTTP 405 without an HTML view\. Check whether the submission was processed before sending again\.$/],
 ]) {
     const before = requests.length, draft = method + fault;
     type(retained[0], "note", draft);
@@ -647,6 +656,9 @@ for (const [method, fault, message] of [
         assert.doesNotMatch(status.textContent, /try again/i);
     } else assert.doesNotMatch(status.textContent, /submission/);
     assert.equal(requests.length, before + 1);
+    // A response rejected before its body is read is released unread.
+    assert(signal.aborted);
+    if (["outside", "rejected", "redirected"].includes(fault)) assert(!read, fault);
     panes().forEach((root, i) => assert.equal(root, retained[i]));
     shown("note", draft);
 }
@@ -754,6 +766,17 @@ await broken(1, () => {
     put(clock, 1, stand);
     return () => { for (const slide of put(clock, 1, old).children) slide.parentNode = old; };
 }, "Mismatch at 860px · captions");
+// A group moved past an ordinary sibling or into a new parent keeps its
+// layer order, whether this pane shows or hides it.
+for (const pane of [0, 2]) {
+    await broken(pane, exchange(clockIn(pane), 5, clockIn(pane), 6), "Mismatch at " + (859 + pane) + "px · captions");
+    await broken(pane, () => {
+        const clock = clockIn(pane), wrapper = new Element("div"), group = put(clock, 5, wrapper);
+        wrapper.children.push(group);
+        group.parentNode = wrapper;
+        return () => put(clock, 5, group);
+    }, "Mismatch at " + (859 + pane) + "px · captions");
+}
 for (const pane of [2, 0]) await broken(pane, () => {
     const clock = clockIn(pane), [gone] = clock.children.splice(5, 1);
     return () => clock.children.splice(5, 0, gone);
@@ -766,10 +789,44 @@ await verified();
     fire(dot(panes()[0], 1), "click");
     assert.match(status.textContent, /Slide 2 of 3/);
     assert.doesNotMatch(status.textContent, /failed/);
-    body.children.splice(body.children.indexOf(clock), 1);
+    const at = body.children.indexOf(clock);
+    body.children.splice(at, 1);
     await until(() => status.textContent === "Mismatch at 860px · images · expected slide 2");
-    body.children.push(clock);
+    body.children.splice(at, 0, clock);
     await verified();
+}
+// A POST whose outcome is unknown stays reported through slide advances,
+// edits and selections, until the next navigation starts.
+{
+    const uncertain = "Connection lost Check whether the submission was processed before sending again.";
+    failure = "lost";
+    fire(panes()[1].querySelector("form"), "submit");
+    await until(() => !deadline);
+    failure = undefined;
+    assert.equal(status.textContent, uncertain);
+    // The warning leads, apart from the delivery and its verification.
+    const warned = slide => new RegExp("^" + uncertain.replaceAll(".", "\\.") +
+        "  —  Etch  ·  3 linked views  ·  Document \\d+  ·  Slide " + slide + " of 3  ·  Verified$").test(status.textContent);
+    media.matches = false;
+    media.onchange();
+    frame(performance.now() + 1000);
+    await until(() => warned(3));
+    type(panes()[0], "pick", "a");
+    shown("pick", "a");
+    await until(() => warned(3));
+    fire(dot(panes()[2], 1), "click");
+    await until(() => warned(2));
+    const lateral = layer(1, 1).children;
+    lateral[2].style.setProperty("visibility", "hidden");
+    frame(performance.now() + 1000);
+    await until(() => status.textContent === uncertain + "  —  Mismatch at 860px · captions · expected slide 3");
+    lateral[2].style.props.clear();
+    media.matches = true;
+    media.onchange();
+    path.value = "/slides";
+    path.onkeydown({key: "Enter"});
+    await until(() => /^Etch .*Slide 1 of 3  ·  Verified$/.test(status.textContent));
+    assert(!status.textContent.includes("Check whether"));
 }
 // Responsive hiding is not damage: each pane shows its own groups.
 assert.deepEqual(panes().map(root => root.querySelectorAll('[data-burin-layer="captions"]')

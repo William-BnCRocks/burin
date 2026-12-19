@@ -8,7 +8,7 @@
     const encoder = new TextEncoder(), decoder = new TextDecoder();
     // A visit that outlives this bound is abandoned and Etch keeps the current page.
     const patience = 5000;
-    let views = [], verification = 0, pending = "";
+    let views = [], verification = 0, pending = "", uncertain = "";
     const { instance } = await WebAssembly.instantiateStreaming(fetch("/_burin/tester.wasm"),
         {host: {mount: project(mount), field: project(field), highlight: project(highlight),
             present: project(present), summary, request}});
@@ -31,6 +31,9 @@
     }
     // A form exposes each named control as a property that hides its own.
     const authored = (node, name) => Element.prototype.getAttribute.call(node, name);
+    // A submission whose outcome is unknown stays reported, ahead of any
+    // later status, until the next navigation or submission starts.
+    const show = message => { status.textContent = (uncertain && uncertain + "  —  ") + message; };
     function requirePeer(ok) {
         if (!ok) throw Error("Etch rejected a viewport operation.");
     }
@@ -60,10 +63,12 @@
         for (const view of views) {
             const doc = view.frame.contentDocument, groups = [...doc.querySelectorAll(slides)];
             for (let slot = 0; slot < Math.max(groups.length, view.slides.length); slot++) {
-                // Each slot must hold the group this pane mounted there, so a
-                // group that is swapped, moved, replaced or removed is found
-                // even where it is hidden.
-                const group = groups[slot], mounted = view.slides[slot], placed = group === mounted?.group;
+                // Each slot must hold the group this pane mounted there, under
+                // the same parent and at the same position among its siblings,
+                // so a group that is swapped, moved, replaced or removed is
+                // found even where it is hidden.
+                const group = groups[slot], mounted = view.slides[slot];
+                const placed = group === mounted?.group && mounted.parent.children[mounted.at] === group;
                 if (placed && !group.getClientRects().length) continue;
                 const type = (group ?? mounted.group).dataset.burinLayer;
                 const active = placed ? [...group.children].filter(child => {
@@ -76,8 +81,7 @@
                 const node = active[0];
                 if (active.length !== 1 || node !== group.children[expected] ||
                     node !== mounted.children[expected] || shows(node) !== mounted.shows[expected]) {
-                    status.textContent = "Mismatch at " + view.width + "px · " + type +
-                        " · expected slide " + (expected + 1);
+                    show("Mismatch at " + view.width + "px · " + type + " · expected slide " + (expected + 1));
                     return;
                 }
                 checked = true;
@@ -90,7 +94,7 @@
         const loaded = await Promise.all(views.map(view => view.stylesReady));
         if (generation !== verification) return;
         if (loaded.includes(false)) {
-            status.textContent = "Stylesheet failed at " + views[loaded.indexOf(false)].width + "px";
+            show("Stylesheet failed at " + views[loaded.indexOf(false)].width + "px");
             return;
         }
         await new Promise(requestAnimationFrame);
@@ -106,8 +110,8 @@
     function summary(revision, index, count, ptr, len, failed) {
         verification++;
         if (document.activeElement !== path) path.value = text(ptr, len);
-        status.textContent = "Etch  ·  " + views.length + " linked views  ·  Document " + revision +
-            (count ? "  ·  Slide " + (index + 1) + " of " + count : "") + (pending ? "  ·  Loading " + pending + "…" : "");
+        show("Etch  ·  " + views.length + " linked views  ·  Document " + revision +
+            (count ? "  ·  Slide " + (index + 1) + " of " + count : "") + (pending ? "  ·  Loading " + pending + "…" : ""));
         // The producer committed, but these views show an older state until a later delivery succeeds.
         if (failed) status.textContent += "  ·  Projection failed at " + views.filter(v => failed >> (v.id - 1) & 1)
             .map(v => v.width + "px").join(", ") + "; retrying on the next update";
@@ -189,8 +193,8 @@
             disclosed.set(node, node.open);
         });
         views[id-1].slides = [...root.querySelectorAll(slides)].map(group => {
-            const children = [...group.children];
-            return {group, children, shows: children.map(shows)};
+            const children = [...group.children], parent = group.parentNode;
+            return {group, parent, at: [...parent.children].indexOf(group), children, shows: children.map(shows)};
         });
         const current = node => views[id-1]?.root === root && root.contains(node);
         const focus = event => {
@@ -304,12 +308,13 @@
             const sent = send(url ? url.pathname + url.search : "", body), post = body !== undefined;
             const refused = view ? etch.follow(...view, ...sent, post) : etch.visit(intent, ...sent, post);
             if (refused) throw Error(refused === 1 ? "Still loading " + pending + "…" : refusals[refused - 2] ?? refusals[3]);
-        } catch (err) { status.textContent = err.message; }
+        } catch (err) { show(err.message); }
     }
     async function request(token, ptr, len, data, size, post) {
         const target = text(ptr,len), abort = new AbortController();
         const timer = setTimeout(() => abort.abort(), patience);
         pending = target;
+        uncertain = "";
         stage.setAttribute("aria-busy", "true");
         status.textContent = "Loading " + target + "…";
         let response;
@@ -319,11 +324,10 @@
                 mode:"same-origin", cache:"no-store", headers:{Accept:"text/html"}, signal: abort.signal});
             if (!response.headers.get("Content-Type")?.includes("text/html"))
                 throw Error("The app returned HTTP " + response.status + " without an HTML view.");
-            const raw = await response.text();
+            const url = local(response.url), raw = await response.text();
             const doc = new DOMParser().parseFromString(raw, "text/html");
             if (!doc.querySelector(".burin") || doc.querySelector("base,script,iframe,object,embed"))
                 throw Error("Expected a script-free Burin document.");
-            const url = local(response.url);
             const clock = doc.querySelector("[data-burin-clock]");
             const [count, interval] = clock ? clock.dataset.burinClock.split(",").map(Number) : [0,0];
             const initial = Number(doc.querySelector("input[data-burin-slide]:checked")?.value || 0) >> 1;
@@ -331,15 +335,19 @@
             pending = "";
             requirePeer(etch.commit(token, ...send(url.pathname + url.search, raw), count, initial, interval, performance.now()));
         } catch (err) {
+            // Aborting also releases a response rejected before its body was
+            // read, so whether the deadline fired is read first.
+            const expired = abort.signal.aborted;
+            abort.abort();
             etch.cancel(token);
             let message = err.message;
-            if (abort.signal.aborted) {
+            if (expired) {
                 message = "Timed out loading " + target + " after " + patience / 1000 + " s.";
                 if (!post) message += " The current page is unchanged; try again.";
             }
             // Only a direct 405 rejects the submitted method.
             if (post && (response?.status !== 405 || response.redirected))
-                message += " Check whether the submission was processed before sending again.";
+                uncertain = message += " Check whether the submission was processed before sending again.";
             status.textContent = message;
         } finally {
             clearTimeout(timer);
@@ -361,7 +369,7 @@
     // Report a rejected frame and keep the clock running.
     function tick(now) {
         requestAnimationFrame(tick);
-        if (!etch.tick(now)) status.textContent = "Etch rejected an animation frame.";
+        if (!etch.tick(now)) show("Etch rejected an animation frame.");
     }
     requestAnimationFrame(tick);
 })().catch(error => { document.querySelector("footer").textContent = error.message; });
