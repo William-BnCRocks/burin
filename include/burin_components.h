@@ -62,6 +62,12 @@ int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id);
 // -1 invalid action, -2 required field missing, -3 capacity exceeded. A link
 // whose page cannot project at the current width returns -3 and stays put.
 int burin_ui_activate(uint32_t id);
+// Like burin_ui_activate, with the host's current usable logical width. The
+// control is resolved in the mounted projection. An internal link measures
+// its page at width and opens it with that width, which the getter then
+// reports; -3 changes nothing. A zero, negative or nonfinite width, and every
+// other action, behave exactly as burin_ui_activate.
+int burin_ui_activate_at_width(uint32_t id, float width);
 // On 2 or 3 path is valid until next activation. Body is URL encoded for 3.
 const char *burin_ui_path(void);
 const char *burin_ui_body(void);

@@ -294,7 +294,7 @@ fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
 /// Even same-page navigation clears the passwords it can reach, and IDs are
 /// unique, so every password measures empty: one on another page was cleared
 /// when the host left it. Only the fit record changes, once the page fits.
-fn routes(application: ui.App, page: usize) error{Capacity}!void {
+fn routes(application: ui.App, page: usize, width: ?f32) error{Capacity}!void {
     const current = state.page;
     defer {
         state.page = current;
@@ -302,7 +302,7 @@ fn routes(application: ui.App, page: usize) error{Capacity}!void {
     }
     state.page = page;
     routing = true;
-    try fits(application, state.viewport_width);
+    try fits(application, width);
 }
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
@@ -400,6 +400,11 @@ fn target(s: Text) !void {
     path[s.len] = 0;
 }
 fn activate(application: ui.App, id: u32) !c_int {
+    return activateAt(application, id, null);
+}
+/// A finite positive `width` measures a link's page there and opens it with
+/// that width, so a page that fits only at the host's width stays reachable.
+fn activateAt(application: ui.App, id: u32, width: ?f32) !c_int {
     // Opening the palette is never a submit or navigation. The button is
     // the opener, so dismissal returns focus to it.
     if (state.isPaletteButton(application, id)) {
@@ -411,10 +416,14 @@ fn activate(application: ui.App, id: u32) !c_int {
     }
     // A page that cannot project at the current width is refused like a
     // width, so that width keeps fitting the page it reports for.
-    if (state.route(application, id)) |page| try routes(application, page);
+    const resized = if (width) |w| std.math.isFinite(w) and w > 0 else false;
+    if (state.route(application, id)) |page| try routes(application, page, if (resized) width else state.viewport_width);
     switch (try state.activate(application, id)) {
         .none => return 0,
-        .navigate => return 1,
+        .navigate => {
+            if (resized) command_host.current.resize(application, &state, width);
+            return 1;
+        },
         .external => |s| {
             try target(s);
             return 2;
@@ -443,14 +452,20 @@ export fn burin_ui_submits_editor(submit_id: u32, editor_id: u32) c_int {
 export fn burin_ui_activate(id: u32) c_int {
     return activationResult(app, id);
 }
+export fn burin_ui_activate_at_width(id: u32, width: f32) c_int {
+    return activationAt(app, id, width);
+}
 fn activationResult(application: ui.App, id: u32) c_int {
+    return activationAt(application, id, null);
+}
+fn activationAt(application: ui.App, id: u32, width: ?f32) c_int {
     path[0] = 0;
     body[0] = 0;
     const old_page = state.page;
     defer if (state.page != old_page) {
         command_host.reset();
     };
-    return activate(application, id) catch |err| {
+    return activateAt(application, id, width) catch |err| {
         body[0] = 0;
         return switch (err) {
             error.Required => -2,
@@ -1254,6 +1269,167 @@ test "a page without a width navigates only where it can project" {
     try t.expectEqual(-3, activationResult(example, 3));
     try t.expectEqual(1, state.page);
     try t.expectEqual(null, state.viewport_width);
+}
+
+const Opposite = struct {
+    var crowd: ui.Node = undefined;
+    var text: [1]ui.Node = undefined;
+    var bulk: ui.Node = undefined;
+    var first: [6]ui.Node = undefined;
+    var second: [2]ui.Node = undefined;
+    var pages: [2]ui.Page = undefined;
+    /// The first page overflows from 800 points and the second below 800.
+    fn tree() ui.App {
+        @memset(&Oversized.label, 'x');
+        Oversized.texts = @splat(.{ .text = "x" });
+        crowd = .{ .column = &Oversized.texts };
+        text = .{.{ .text = &Oversized.label }};
+        bulk = .{ .column = &text };
+        first = .{
+            ui.arrange(.{ .visible_below = 800 }, .{ .column = &.{.{ .link = .{ .id = 1, .label = "Near", .path = "/next" } }} }),
+            ui.arrange(.{ .visible_from = 800 }, .{ .column = &.{.{ .link = .{ .id = 5, .label = "Far", .path = "/next" } }} }),
+            .{ .link = .{ .id = 6, .label = "Home", .path = "/index.html" } },
+            .{ .link = .{ .id = 7, .label = "Out", .path = "https://example.com/", .external = true } },
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .input = .{ .id = 2, .name = "pin", .label = "Pin", .kind = .password } },
+                .{ .submit = .{ .id = 8, .label = "Save", .name = "do", .value = "save" } },
+            } } },
+            ui.arrangeRuntime(.{ .visible_from = 800 }, &crowd),
+        };
+        second = .{ .{ .link = .{ .id = 3, .label = "Back", .path = "/" } }, ui.arrangeRuntime(.{ .visible_below = 800 }, &bulk) };
+        pages = .{
+            .{ .path = "/", .title = "Page", .children = &first },
+            .{ .path = "/next", .title = "Next", .children = &second },
+        };
+        return .{ .name = "Test", .pages = &pages, .panel = &.{.{ .form = .{ .action = "/", .children = &.{
+            .{ .input = .{ .id = 4, .name = "note", .label = "Note" } },
+            .{ .input = .{ .id = 9, .name = "key", .label = "Key", .kind = .password } },
+        } } }}, .commands = &.{.{ .id = 20, .title = "Go", .action = .{ .activate = 1 } }} };
+    }
+    /// Draft a note and both passwords on the first page at 700 points.
+    fn mount(example: ui.App) !void {
+        const t = std.testing;
+        burin_ui_reset();
+        _ = try resize(example, 700);
+        try t.expectEqual(1, edit(example, 4, "note", 4));
+        try t.expectEqual(1, edit(example, 2, "pin", 3));
+        try t.expectEqual(1, edit(example, 9, "key", 3));
+    }
+};
+
+test "a link opens its page at the host width when no width fits both pages" {
+    const t = std.testing;
+    defer burin_ui_reset();
+    const example = Opposite.tree();
+    try Opposite.mount(example);
+    // The host is 1000 points wide. Only the second page fits there and the
+    // first refuses it, so neither call alone can reach the second page.
+    try t.expectError(error.Capacity, resize(example, 1000));
+    try t.expectEqual(-3, activationResult(example, 1));
+    // A link the mounted page hides is unknown, even where it would show.
+    try t.expectEqual(-1, activationAt(example, 5, 1000));
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(700, burin_ui_viewport_width());
+    // The mounted link opens its page at 1000, where it is itself hidden.
+    try t.expectEqual(1, activationAt(example, 1, 1000));
+    try t.expectEqual(1, state.page);
+    try t.expectEqual(1000, burin_ui_viewport_width());
+    try t.expectEqual(0, state.focus);
+    try t.expectEqualStrings("note", state.value(4));
+    try t.expectEqualStrings("", state.value(2));
+    try t.expectEqualStrings("", state.value(9));
+    const known = fittedBytes().?;
+    try build(example);
+    try t.expectEqual(known, pos);
+    // The window narrows to 700 and the way back opens the same way.
+    try t.expectError(error.Capacity, resize(example, 700));
+    try t.expectEqual(-3, activationResult(example, 3));
+    try t.expectEqual(1, activationAt(example, 3, 700));
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(700, burin_ui_viewport_width());
+    try build(example);
+    try t.expectEqual(fittedBytes().?, pos);
+
+    // A command hands its target to the host, which passes its width.
+    try Opposite.mount(example);
+    const c = &command_host.current;
+    try t.expectEqual(1, c.event(example, &state, 1, 0, ""));
+    try t.expectEqual(2, c.event(example, &state, 3, 0, ""));
+    try t.expectEqual(1, c.get(example, 10, 0));
+    try t.expectEqual(1, activationAt(example, c.get(example, 10, 0), 1000));
+    try t.expectEqual(1, state.page);
+    try t.expectEqual(1000, burin_ui_viewport_width());
+    try t.expectEqual(0, c.get(example, 1, 0));
+    try t.expectEqual(0, c.activation);
+}
+
+test "a refused or ordinary activation at a width leaves the mounted width" {
+    const t = std.testing;
+    defer burin_ui_reset();
+    const example = Opposite.tree();
+    try Opposite.mount(example);
+    const c = &command_host.current;
+    try t.expectEqual(1, c.event(example, &state, 1, 0, ""));
+    state.focus = 4;
+    try build(example);
+    const records = used;
+    const strings_used = pos;
+    var before: [32]Element = undefined;
+    @memcpy(before[0..records], items[0..records]);
+    var text_before: [256]u8 = undefined;
+    @memcpy(text_before[0..strings_used], strings[0..strings_used]);
+    const palette = .{ c.mode, c.count, c.selected, c.opener, c.activation, c.viewport_width };
+
+    // The second page does not fit just below 800, and an invalid width
+    // measures at the mounted 700 like burin_ui_activate.
+    for ([_]f32{ 799, 0, -1, -0.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |w| {
+        try t.expectEqual(-3, activationAt(example, 1, w));
+        try t.expectEqual(0, state.page);
+        try t.expectEqual(4, state.focus);
+        try t.expectEqual(700, burin_ui_viewport_width());
+        try t.expectEqualStrings("note", state.value(4));
+        try t.expectEqualStrings("pin", state.value(2));
+        try t.expectEqualStrings("key", state.value(9));
+        try t.expectEqual(palette, .{ c.mode, c.count, c.selected, c.opener, c.activation, c.viewport_width });
+        try t.expect(records == used and strings_used == pos and !measuring and !routing);
+        try t.expectEqualSlices(Element, before[0..records], items[0..records]);
+        try t.expectEqualSlices(u8, text_before[0..strings_used], strings[0..strings_used]);
+        try t.expectEqual(strings_used, fittedBytes().?);
+    }
+    // The same-page alias cannot open at 1000, where the page overflows.
+    try t.expectEqual(-3, activationAt(example, 6, 1000));
+    try t.expectEqualStrings("pin", state.value(2));
+    try t.expectEqual(1, c.event(example, &state, 4, 0, ""));
+
+    // Other actions ignore the width.
+    try t.expectEqual(0, activationAt(example, 2, 1000));
+    try t.expectEqual(2, state.focus);
+    try t.expectEqual(2, activationAt(example, 7, 1000));
+    try t.expectEqualStrings("https://example.com/", std.mem.span(burin_ui_path()));
+    try t.expectEqual(3, activationAt(example, 8, 1000));
+    try t.expectEqualStrings("pin=pin&do=save", std.mem.span(burin_ui_body()));
+    try t.expectEqual(-1, activationAt(example, 99, 1000));
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(700, burin_ui_viewport_width());
+
+    // An invalid width follows the alias like burin_ui_activate.
+    try t.expectEqual(1, activationAt(example, 6, std.math.nan(f32)));
+    try t.expectEqual(700, burin_ui_viewport_width());
+    try t.expectEqualStrings("", state.value(2));
+    // At a valid width the alias clears passwords and keeps its page, and
+    // the commands follow the new width.
+    try t.expectEqual(1, edit(example, 2, "pin", 3));
+    try t.expectEqual(1, edit(example, 9, "key", 3));
+    try t.expectEqual(1, activationAt(example, 6, 750));
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(750, burin_ui_viewport_width());
+    try t.expectEqual(750, c.viewport_width.?);
+    try t.expectEqualStrings("", state.value(2));
+    try t.expectEqualStrings("", state.value(9));
+    try t.expectEqualStrings("note", state.value(4));
+    const known = fittedBytes().?;
+    try build(example);
+    try t.expectEqual(known, pos);
 }
 
 test "the first width is measured even when it hides nothing" {
