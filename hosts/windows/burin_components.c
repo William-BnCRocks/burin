@@ -38,7 +38,7 @@ typedef struct {
 } Item;
 
 enum { Title, Query, Body, Results, Close, Notice, Dismiss, CommandCount };
-enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1 };
+enum { COMMAND_BASE = 0x7000, COMMAND_TIMER = 1, RETRY_WIDTH = WM_USER + 1 };
 typedef struct {
     HWND widget[CommandCount];
     WNDPROC proc[CommandCount];
@@ -69,7 +69,9 @@ typedef struct {
     unsigned active;
     int dpi, offset, wheel, width, height;
     // Stale when the model's width changed but its projection was not built.
-    BOOL building, restoring, updating, stale;
+    // Refused when the model kept its width, and a retry is posted after an
+    // accepted edit that may have freed the capacity it lacked.
+    BOOL building, restoring, updating, stale, refused, retry;
     HWND editor, next_focus;
     // The editor whose native message is running, and whether it changed.
     // An editor whose composition ended while a projection was being built.
@@ -161,7 +163,11 @@ static BOOL save_edit(Item *it) {
     int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, NULL, 0, NULL, NULL);
     char *str = bytes ? malloc(bytes) : NULL;
     if (str && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w, -1, str, bytes, NULL, NULL)
-            && burin_ui_edit(it->s.id, str, bytes-1)) it->dirty = FALSE;
+            && burin_ui_edit(it->s.id, str, bytes-1)) {
+        it->dirty = FALSE;
+        View *v = (View *)GetWindowLongPtrW(GetParent(it->control), GWLP_USERDATA);
+        if (v && v->refused && !v->retry) v->retry = PostMessageW(v->window, RETRY_WIDTH, 0, 0);
+    }
     free(str);
     free(w);
     return !it->dirty;
@@ -906,7 +912,9 @@ static BOOL update_view(View *v, BOOL force) {
     // The child client excludes the native scrollbar. WM_SIZE's packed
     // dimensions are truncated and unavailable during creation or DPI changes.
     if (dpi && GetClientRect(v->window, &client) && client.right > 0) {
-        changed = burin_ui_set_viewport_width(client.right * 96.0f / dpi);
+        float width = client.right * 96.0f / dpi;
+        changed = burin_ui_set_viewport_width(width);
+        v->refused = !changed && burin_ui_viewport_width() != width;
     }
     // A stale view retries once per layout, but never remounts a composing editor.
     BOOL retry = v->stale;
@@ -1444,12 +1452,25 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
-    case WM_DESTROY:
+    case RETRY_WIDTH: {
+        // A composing editor saves its outcome when composition ends, which
+        // posts again. A running update already requests the width itself.
+        v->retry = FALSE;
+        BOOL composing = FALSE;
+        for (unsigned i = 0; i < v->count; ++i) composing |= v->items[i].composing;
+        if (v->refused && !composing) update_view(v, FALSE);
+        return 0;
+    }
+    case WM_DESTROY: {
+        MSG pending;
+        PeekMessageW(&pending, h, RETRY_WIDTH, RETRY_WIDTH, PM_REMOVE);
+        v->retry = FALSE;
         KillTimer(h, COMMAND_TIMER);
         v->building = TRUE;
         clear(v);
         drop_drafts(v);
         return 0;
+    }
     case WM_NCDESTROY:
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         free(v);

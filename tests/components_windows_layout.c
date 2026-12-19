@@ -6,6 +6,7 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "burin_components.h"
 #include "../hosts/windows/burin_windows_fonts.h"
 
@@ -35,10 +36,20 @@ static BurinLayout *add(unsigned role, unsigned id, const char *text, unsigned h
     return &specs[count++];
 }
 
+// Widths below 600 fit only while the field holds at most narrow_room bytes.
+// By default every width fits and the visible tree never changes.
+static unsigned narrow_room = sizeof field, width_requests;
+static float model_width;
 int burin_ui_set_viewport_width(float width) {
-    (void)width;
-    return 0;
+    width_requests++;
+    if (width == model_width) return 0;
+    BOOL narrow = width < 600;
+    if (narrow && strlen(field) > narrow_room) return 0;
+    BOOL dirty = narrow_room < sizeof field && narrow != (model_width < 600);
+    model_width = width;
+    return dirty;
 }
+float burin_ui_viewport_width(void) { return model_width; }
 
 const BurinElement *burin_ui_elements(uint32_t *n) {
     count = 0;
@@ -625,6 +636,79 @@ static void test_commands(HWND parent) {
     puts("Win32 commands, search, IME, keyboard, popover, click, focus and toast passed");
 }
 
+static void pump(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+}
+
+static void replace_text(HWND editor, int start, int end, LPCWSTR text) {
+    SendMessageW(editor, EM_SETSEL, start, end);
+    SendMessageW(editor, EM_REPLACESEL, TRUE, (LPARAM)text);
+}
+
+// A width the model refused for capacity is retried once, after the message
+// loop resumes, when an accepted edit may have freed the space it lacked.
+static void test_capacity_retry(HWND parent) {
+    commands_enabled = palettes = 0;
+    wide_row = 0;
+    strcpy(field, "long value");
+    narrow_room = 5;
+    model_width = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    pump();
+    HWND editor = FindWindowExW(view, NULL, L"EDIT", NULL);
+    assert(editor && model_width >= 600);
+    int built = builds;
+    unsigned requests = width_requests;
+    // A narrower width that cannot fit stays refused without retrying by itself.
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    pump();
+    assert(width_requests == requests + 1 && builds == built && model_width >= 600);
+    // A longer accepted edit retries once, and the stable refusal is not retried again.
+    SetFocus(editor);
+    replace_text(editor, 10, 10, L"!");
+    assert(!strcmp(field, "long value!") && width_requests == requests + 1);
+    pump();
+    assert(width_requests == requests + 2 && builds == built && model_width >= 600);
+    pump();
+    assert(width_requests == requests + 2 && builds == built);
+    // Interim composition text measures nothing until its outcome is saved.
+    SendMessageW(editor, WM_IME_STARTCOMPOSITION, 0, 0);
+    replace_text(editor, 0, -1, L"tiny");
+    pump();
+    assert(!strcmp(field, "long value!") && width_requests == requests + 2 && builds == built);
+    SendMessageW(editor, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(!strcmp(field, "tiny") && width_requests == requests + 2 && builds == built);
+    SendMessageW(editor, EM_SETSEL, 1, 3);
+    pump();
+    // The freed space admits the width without another resize, keeping the
+    // editor, its text, selection and focus.
+    assert(width_requests == requests + 3 && builds == built + 1 && model_width < 600);
+    DWORD start = 0, end = 0;
+    SendMessageW(editor, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    WCHAR text[16];
+    assert(FindWindowExW(view, NULL, L"EDIT", NULL) == editor && GetFocus() == editor);
+    assert(start == 1 && end == 3 && GetWindowTextW(editor, text, 16) == 4 && !wcscmp(text, L"tiny"));
+    // Ordinary typing at an accepted width measures nothing.
+    replace_text(editor, 4, 4, L"s");
+    pump();
+    assert(!strcmp(field, "tinys") && width_requests == requests + 3 && builds == built + 1);
+    // Destruction cancels a pending retry.
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    replace_text(editor, 0, -1, L"long value");
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    assert(width_requests == requests + 5 && model_width >= 600);
+    replace_text(editor, 0, -1, L"tiny");
+    assert(!strcmp(field, "tiny"));
+    DestroyWindow(view);
+    pump();
+    assert(width_requests == requests + 5);
+    narrow_room = sizeof field;
+    puts("Win32 refused width converged after an edit freed capacity");
+}
+
 #ifdef BURIN_TEST_OOM
 // Use the fixture's message-box recorder so that rejection stays observable
 // on unattended desktops and the test can check the real focus owner.
@@ -807,6 +891,7 @@ int main(void) {
     assert(GetFocus() == first && bounds(view, first).left == 0);
     DestroyWindow(view);
     test_commands(parent);
+    test_capacity_retry(parent);
 #ifdef BURIN_TEST_OOM
     test_rejected_draft(parent);
 #endif
