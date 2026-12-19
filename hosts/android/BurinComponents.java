@@ -87,6 +87,10 @@ public final class BurinComponents extends ScrollView {
     // A width the model refused because its projection overflowed. It is
     // retried after a rebuild or at another width, not on every frame.
     private static float refusedWidth = Float.NaN;
+    // Edits and navigations by any view advance the model. A view whose tree
+    // is older refreshes before its next draw; one behind a navigation remounts.
+    private static int generation, navigations;
+    private int renderedGeneration, renderedNavigations;
     private boolean resizing;
     // Editors outside the viewport, by ID, with their Editable and selection.
     private final HashMap<Integer, Slot> retained = new HashMap<>();
@@ -815,6 +819,8 @@ public final class BurinComponents extends ScrollView {
         // A failed projection is not retried on every frame.
         renderedWidth = modelWidth;
         refusedWidth = Float.NaN;
+        renderedGeneration = generation;
+        renderedNavigations = navigations;
         if (ok) {
             // The outer ScrollView survives navigation. Pane offsets are independent.
             if (!java.util.Objects.equals(previousPath, pagePath)) scrollTo(0, 0);
@@ -838,6 +844,13 @@ public final class BurinComponents extends ScrollView {
         return changed;
     }
 
+    // This view's tree already shows the change, so only other views go stale.
+    private void advance(boolean navigation) {
+        if (renderedGeneration == generation) renderedGeneration++;
+        generation++;
+        if (navigation) renderedNavigations = ++navigations;
+    }
+
     private static boolean same(float a, float b) {
         return a == b || Float.isNaN(a) && Float.isNaN(b);
     }
@@ -850,13 +863,25 @@ public final class BurinComponents extends ScrollView {
         float density = getResources().getDisplayMetrics().density;
         if (!live(this) || viewportWidth <= 0 || !(density > 0)) return false;
         float width = viewportWidth / density;
-        if (width == renderedWidth && width == modelWidth) return false;
-        if (width == refusedWidth && same(renderedWidth, modelWidth)) return false;
+        boolean current = renderedGeneration == generation;
+        if (current && width == renderedWidth && width == modelWidth) return false;
+        if (current && width == refusedWidth && same(renderedWidth, modelWidth)) return false;
+        if (renderedNavigations != navigations) {
+            // No control, draft or password of the page this view showed survives.
+            if (findFocus() instanceof EditText)
+                getContext().getSystemService(InputMethodManager.class)
+                        .hideSoftInputFromWindow(getWindowToken(), 0);
+            rejected.clear();
+            retained.clear();
+            removeAllViews();
+            pagePath = null;
+            before = null;
+        }
         // Compare with this tree's bound if another owner moved the model.
         if (!Float.isNaN(renderedWidth) && renderedWidth != modelWidth) setViewport(renderedWidth);
         // A tree projected before any bound was set shows every subtree, and
         // one whose bound the model refused cannot be compared either.
-        boolean stale = !same(renderedWidth, modelWidth);
+        boolean stale = !current || !same(renderedWidth, modelWidth);
         boolean changed = setViewport(width) != 0;
         if (width != modelWidth) {
             // The model kept its previous width, focus and projection.
@@ -945,6 +970,7 @@ public final class BurinComponents extends ScrollView {
         switch (action) {
             case 0: return;
             case 1:
+                advance(slot.role == LINK);
                 // Only navigation invalidates dormant editors (including passwords).
                 if (slot.role == LINK) retained.clear();
                 rebuild();
@@ -1224,6 +1250,7 @@ public final class BurinComponents extends ScrollView {
                         // Forward composing text without replacing the Editable or its spans.
                         if (!live(field) || !mounted(field)) return;
                         if (edit(id, t.toString().getBytes(UTF_8))) {
+                            advance(false);
                             if (rejected.remove(field)) field.setError(null);
                         } else {
                             rejected.add(field);

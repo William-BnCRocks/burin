@@ -22,6 +22,11 @@ public final class ComponentsVisibility extends Activity {
     private BurinComponents root;
     private String submitted;
     private int rebuilds;
+    // The native model outlives an activity in the same process. These record
+    // the last width this test gave it; zero means it is still unbounded.
+    private static int retainedPixels;
+    private static float retainedDensity;
+    private static boolean running;
 
     private static void check(boolean ok, String what) {
         if (!ok) throw new AssertionError(what);
@@ -63,6 +68,8 @@ public final class ComponentsVisibility extends Activity {
     // the tree changed, so the next pass must settle without another rebuild.
     private void size(BurinComponents view, int width) {
         int height = MeasureSpecs.exact(2000);
+        retainedPixels = width;
+        retainedDensity = getResources().getDisplayMetrics().density;
         for (int pass = 0; pass < 3; pass++) {
             view.measure(MeasureSpecs.exact(width), height);
             view.layout(0, 0, width, 2000);
@@ -258,7 +265,38 @@ public final class ComponentsVisibility extends Activity {
             size(root, narrow);
             check(find(root, "Sidebar") == null, "new owner narrow");
             android.util.Log.i("BurinVisibility", "Android viewport visibility passed");
+            running = false;
+            recreate();
         });
+    }
+
+    // A recreated activity keeps the native model. Its first projection, before
+    // any measure, uses the width the model retained, with the saved edits.
+    private void expectRetained(float logical) {
+        check((find(root, "Sidebar") != null) == (logical >= 600)
+                && (find(root, "Inspector") != null) == (logical >= 900)
+                && (find(root, "Compact: [ ]") != null) == (logical >= 600 && logical < 900)
+                && "kept".contentEquals(editor("Draft").getText()), "retained projection at " + logical);
+    }
+
+    private void recreated() {
+        float density = getResources().getDisplayMetrics().density;
+        boolean same = density == retainedDensity;
+        float logical = retainedPixels / retainedDensity;
+        size(root, retainedPixels);
+        check(!same || rebuilds == 0, "rebuild on return");
+        if (same) expectRetained(logical);
+        EditText draft = editor("Draft");
+        draft.setShowSoftInputOnFocus(false);
+        draft.requestFocus();
+        draft.setSelection(1, 3);
+        size(root, px(1000, density));
+        expectWide(draft, "note");
+        expectSelection(draft, 1, 3);
+        save(SAVED);
+        running = false;
+        android.util.Log.i("BurinVisibility", "Android viewport visibility passed after recreation");
+        finish();
     }
 
     private BurinComponents mount() {
@@ -275,7 +313,15 @@ public final class ComponentsVisibility extends Activity {
 
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
+        // Recreation mid-run would leave edits and toggles in an unknown state.
+        check(!running || retainedPixels == 0, "recreated during a run");
+        running = true;
         root = mount();
+        if (retainedPixels != 0) {
+            expectRetained(retainedPixels / retainedDensity);
+            root.post(this::recreated);
+            return;
+        }
         // Without a bound, every pane is projected before the first measure.
         check(find(root, "Sidebar") != null && find(root, "Inspector") != null, "unbounded");
         root.post(() -> {
