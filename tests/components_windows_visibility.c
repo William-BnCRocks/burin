@@ -10,20 +10,30 @@
 
 static unsigned projections;
 static HWND mounted;
-// Simulate a total projection failure, or the same tree on another page
-// whose field 3 is secure.
-static BOOL failing, elsewhere, fail_realloc;
+// Simulate a total projection failure, or a custom model that shows the same
+// tree on another page, optionally with its own value for field 3, and may
+// make field 3 secure. The model's own value for field 3 is recorded.
+static BOOL failing, elsewhere, secure, fail_realloc;
+static const char *other_value;
+static char note_value[64];
 static BurinElement moved[64];
 static const BurinElement *count_projection(uint32_t *count) {
     ++projections;
     if (mounted) SendMessageW(mounted, WM_SIZE, SIZE_RESTORED, 0);
     const BurinElement *tree = burin_ui_elements(count);
+    for (uint32_t i = 0; tree && i < *count; ++i) {
+        if (tree[i].role != BURIN_TEXTAREA || tree[i].id != 3) continue;
+        assert(strlen(tree[i].value) < sizeof note_value);
+        strcpy(note_value, tree[i].value);
+    }
     if (failing) return NULL;
     if (!elsewhere || !tree) return tree;
     assert(*count <= sizeof moved / sizeof *moved);
     memcpy(moved, tree, *count * sizeof *moved);
-    for (uint32_t i = 0; i < *count; ++i)
+    for (uint32_t i = 0; i < *count; ++i) {
         if (moved[i].role == BURIN_PAGE) moved[i].value = "/elsewhere";
+        if (moved[i].role == BURIN_TEXTAREA && moved[i].id == 3 && other_value) moved[i].value = other_value;
+    }
     return moved;
 }
 static int warnings;
@@ -34,7 +44,7 @@ static int warn(LPCWSTR text) {
 }
 #define burin_ui_elements count_projection
 #define MessageBoxW(owner, text, title, flags) ((void)(owner), warn(text))
-#define burin_ui_password(id) (elsewhere && (id) == 3 ? 1 : burin_ui_password(id))
+#define burin_ui_password(id) (secure && (id) == 3 ? 1 : burin_ui_password(id))
 #define realloc(p, size) (fail_realloc ? NULL : realloc(p, size))
 #include "../hosts/windows/burin_components.c"
 #undef burin_ui_elements
@@ -131,6 +141,14 @@ static void submit(View *v, const char *expected) {
     int before = submitted;
     SendMessageW(command_target(v, 4), BM_CLICK, 0, 0);
     assert(submitted == before + 1 && !strcmp(body, expected));
+}
+
+// Insert at the end, so the only text change is the one appended.
+static void append_text(HWND h, const WCHAR *tail, const WCHAR *expected) {
+    int end = GetWindowTextLengthW(h);
+    SendMessageW(h, EM_SETSEL, end, end);
+    SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)tail);
+    expect_text(h, expected);
 }
 
 static void key(WPARAM code, BOOL ctrl) {
@@ -278,7 +296,7 @@ int main(void) {
     check(v, 900, ++expected);
     inspector = command_target(v, 3);
     expect_text(inspector, L"note\r\nlocal");
-    assert(current_item(v, inspector)->dirty && !v->draft_count);
+    assert(current_item(v, inspector)->dirty && !v->draft_count && !strcmp(note_value, "note"));
     SendMessageW(command_target(v, 4), BM_CLICK, 0, 0);
     assert(submitted == blocked && warnings == 2 && GetFocus() == inspector);
     assert(wcsstr(warning, L"Could not save the field"));
@@ -379,7 +397,60 @@ int main(void) {
     // than lose the draft. The field the model now hides cannot save it.
     check(v, 900, ++expected);
     HWND inspector_draft = command_target(v, 3);
+    // Replacing a selection reports an empty text before the replacement.
+    // Only the outcome reaches the model: a refused draft keeps the saved
+    // note, Undo commits the note again and a real clear still commits.
     edit_text(inspector_draft, L"note\r\nkept");
+    assert(current_item(v, inspector_draft)->dirty);
+    assert(SendMessageW(inspector_draft, WM_UNDO, 0, 0));
+    expect_text(inspector_draft, L"note");
+    assert(!current_item(v, inspector_draft)->dirty);
+    edit_text(inspector_draft, L"note\r\nkept");
+    assert(current_item(v, inspector_draft)->dirty);
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(command_target(v, 3) == inspector_draft && !strcmp(note_value, "note"));
+    SendMessageW(inspector_draft, EM_SETSEL, 0, -1);
+    SendMessageW(inspector_draft, EM_REPLACESEL, TRUE, (LPARAM)L"");
+    assert(!GetWindowTextLengthW(inspector_draft) && !current_item(v, inspector_draft)->dirty);
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(command_target(v, 3) == inspector_draft && !note_value[0]);
+    edit_text(inspector_draft, L"note");
+    assert(!current_item(v, inspector_draft)->dirty && !v->editing && !v->changed);
+    // Typing over a selection commits only its outcome too.
+    SendMessageW(inspector_draft, EM_SETSEL, 0, -1);
+    SendMessageW(inspector_draft, WM_CHAR, VK_RETURN, 0x001C0001);
+    expect_text(inspector_draft, L"\r\n");
+    assert(current_item(v, inspector_draft)->dirty && !v->editing && !v->changed);
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(command_target(v, 3) == inspector_draft && !strcmp(note_value, "note"));
+    // Composition saves nothing until it ends, then commits its outcome once,
+    // keeping the saved note when refused and replacing it when accepted.
+    SendMessageW(inspector_draft, WM_IME_STARTCOMPOSITION, 0, 0);
+    edit_text(inspector_draft, L"note\r\nime");
+    assert(current_item(v, inspector_draft)->composing && current_item(v, inspector_draft)->dirty);
+    SendMessageW(inspector_draft, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(!current_item(v, inspector_draft)->composing && current_item(v, inspector_draft)->dirty);
+    assert(!v->editing && !v->changed);
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(command_target(v, 3) == inspector_draft && !strcmp(note_value, "note"));
+    SendMessageW(inspector_draft, WM_IME_STARTCOMPOSITION, 0, 0);
+    edit_text(inspector_draft, L"memo");
+    assert(current_item(v, inspector_draft)->composing && current_item(v, inspector_draft)->dirty);
+    SendMessageW(inspector_draft, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(!current_item(v, inspector_draft)->composing && !current_item(v, inspector_draft)->dirty);
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(command_target(v, 3) == inspector_draft && !strcmp(note_value, "memo"));
+    edit_text(inspector_draft, L"note");
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(!strcmp(note_value, "note") && !v->editing && !v->changed);
+    edit_text(inspector_draft, L"note\r\nkept");
+    assert(current_item(v, inspector_draft)->dirty);
     fail_realloc = TRUE;
     resize(v, 600);
     assert(projections == expected && warnings == 3 && wcsstr(warning, L"unsaved text"));
@@ -405,28 +476,71 @@ int main(void) {
     assert(current_item(v, inspector_draft)->dirty && !v->draft_count);
 
     // After a failure, another page never receives the draft, even in a
-    // secure field with the same ID, and the draft does not come back.
+    // secure field with the same ID. That field shows only its own value,
+    // while the model keeps the last accepted note.
     check(v, 600, ++expected);
     assert(v->draft_count == 1);
     failing = TRUE;
     resize(v, 900);
     assert(projections == ++expected && !v->count && warnings == 6 && v->draft_count == 1);
     failing = FALSE;
+    elsewhere = secure = TRUE;
+    other_value = "pin";
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(!strcmp(note_value, "note"));
+    HWND secret = command_target(v, 3);
+    assert(GetWindowLongW(secret, GWL_STYLE) & ES_PASSWORD);
+    expect_text(secret, L"pin");
+    assert(!current_item(v, secret)->dirty && !v->draft_count && !v->draft_page);
+    // The draft does not come back on its own page either.
+    elsewhere = secure = FALSE;
+    other_value = NULL;
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    HWND shared = command_target(v, 3);
+    assert(shared != secret && !(GetWindowLongW(shared, GWL_STYLE) & ES_PASSWORD));
+    expect_text(shared, L"note");
+    assert(!current_item(v, shared)->dirty && !v->draft_count);
+
+    // A plain field shared across pages keeps its control and refused draft.
+    append_text(shared, L"\r\nshared", L"note\r\nshared");
+    assert(current_item(v, shared)->dirty);
     elsewhere = TRUE;
     assert(update_view(v, TRUE));
     check(v, 900, ++expected);
-    HWND secret = command_target(v, 3);
-    assert(GetWindowLongW(secret, GWL_STYLE) & ES_PASSWORD);
-    expect_text(secret, L"note");
-    assert(!current_item(v, secret)->dirty && !v->draft_count && !v->draft_page);
+    assert(command_target(v, 3) == shared && current_item(v, shared)->dirty);
+    expect_text(shared, L"note\r\nshared");
+    edit_text(shared, L"note");
+    assert(!current_item(v, shared)->dirty && !v->draft_count);
+    // Password mode never crosses a page boundary, even with an equal value.
     elsewhere = FALSE;
+    secure = TRUE;
     assert(update_view(v, TRUE));
     check(v, 900, ++expected);
+    secret = command_target(v, 3);
+    assert(secret != shared && (GetWindowLongW(secret, GWL_STYLE) & ES_PASSWORD));
+    expect_text(secret, L"note");
+    // A refused secure draft never follows navigation.
+    append_text(secret, L"\xD800", L"note\xD800");
+    assert(current_item(v, secret)->dirty);
+    elsewhere = TRUE;
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    HWND fresh = command_target(v, 3);
+    assert(fresh != secret && !IsWindow(secret) && (GetWindowLongW(fresh, GWL_STYLE) & ES_PASSWORD));
+    expect_text(fresh, L"note");
+    assert(!current_item(v, fresh)->dirty && !v->draft_count && !v->draft_page);
+    elsewhere = secure = FALSE;
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(command_target(v, 3) != fresh && !(GetWindowLongW(command_target(v, 3), GWL_STYLE) & ES_PASSWORD));
     expect_text(command_target(v, 3), L"note");
     assert(!current_item(v, command_target(v, 3))->dirty && !v->draft_count);
     sent = submitted;
     submit(v, "workspace=main&draft=draft&note=note&action=save");
     assert(submitted == sent + 1 && warnings == 6);
+    assert(!v->editing && !v->changed);
     DestroyWindow(parent);
     assert(SetThreadDpiAwarenessContext(prior) && warnings == 6);
     printf("Win32 visibility passed (%u projections, %u DPI)\n", projections, dpi);

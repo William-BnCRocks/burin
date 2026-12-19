@@ -70,6 +70,9 @@ typedef struct {
     int dpi, offset, wheel, width, height;
     BOOL building, restoring, updating;
     HWND editor, next_focus;
+    // The editor whose native message is running, and whether it changed.
+    HWND editing;
+    BOOL changed;
     Draft *drafts;
     unsigned draft_count;
     WCHAR *draft_page;
@@ -163,6 +166,7 @@ static BOOL save_edit(Item *it) {
 }
 
 static BOOL route(View *v, unsigned index, UINT msg, WPARAM wp, LPARAM lp);
+static Item *current_item(View *, HWND);
 
 static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     Item *it = (Item *)GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -188,14 +192,32 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
     if (editor && msg == WM_IME_STARTCOMPOSITION) it->composing = TRUE;
+    // One native operation can report several changes, such as the empty text
+    // between deleting a selection and inserting its replacement. Save only
+    // the outcome, once the outermost message to this editor returns.
+    HWND parent = GetParent(h), prior = view ? view->editing : NULL;
+    BOOL prior_changed = view && view->changed;
+    if (view && editor) {
+        view->editing = h;
+        view->changed = FALSE;
+    }
     LRESULT result = CallWindowProcW(it->control_proc, h, msg, wp, lp);
     if (!editor && msg == WM_GETDLGCODE && (wp == VK_UP || wp == VK_DOWN || wp == VK_LEFT || wp == VK_RIGHT))
         return result | DLGC_WANTARROWS;
-    if (editor && msg == WM_IME_ENDCOMPOSITION && (Item *)GetWindowLongPtrW(h, GWLP_USERDATA) == it) {
-        it->composing = FALSE;
-        it->dirty = TRUE;
-        save_edit(it);
+    // The message may have moved the editor to a new projection or destroyed
+    // it or the view. Resolve it again, only through the same live view.
+    if (!view || !editor || !IsWindow(parent) || (View *)GetWindowLongPtrW(parent, GWLP_USERDATA) != view)
+        return result;
+    BOOL changed = view->changed;
+    Item *now = current_item(view, h);
+    if (now && (now->control != h || now->s.role != BURIN_TEXTAREA)) now = NULL;
+    if (now && msg == WM_IME_ENDCOMPOSITION) {
+        now->composing = FALSE;
+        now->dirty = changed = TRUE;
     }
+    view->editing = prior;
+    view->changed = prior == h ? prior_changed || changed : prior_changed;
+    if (now && changed && prior != h && !now->composing) save_edit(now);
     return result;
 }
 
@@ -326,6 +348,12 @@ static BOOL reuse_control(View *v, View *previous, Item *it, const WCHAR *value)
             old->s.align != it->s.align || !old->control) continue;
         HWND h = old->control;
         if ((Item *)GetWindowLongPtrW(h, GWLP_USERDATA) != old) return FALSE;
+        // Password mode is part of a field's identity. Navigation clears
+        // passwords, so a refused secure draft never follows a page change.
+        BOOL secret = value && burin_ui_password(it->s.id);
+        if (value && !(GetWindowLongW(h, GWL_STYLE) & ES_PASSWORD) != !secret) return FALSE;
+        if (secret && old->dirty && previous->page && (!v->page || wcscmp(previous->page, v->page)))
+            return FALSE;
         // A resize can arrive while the editor still owns a rejected or composing draft.
         if (value && !old->dirty && !old->composing && !matches_value(h, value)) return FALSE;
         it->dirty = old->dirty;
@@ -1484,7 +1512,8 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             v->editor = v->next_focus = NULL;
         } else if (event == EN_CHANGE && it->s.role == BURIN_TEXTAREA) {
             it->dirty = TRUE;
-            if (!it->composing) save_edit(it);
+            if (v->editing == it->control) v->changed = TRUE;
+            else if (!it->composing) save_edit(it);
         } else if (event == BN_CLICKED && (it->s.role == BURIN_LINK || it->s.role == BURIN_SUBMIT)) {
             if (v->next_focus != it->control) v->editor = v->next_focus = NULL;
             activate(v, it->s.id);
