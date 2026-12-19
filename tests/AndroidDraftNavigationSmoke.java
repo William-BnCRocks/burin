@@ -12,8 +12,10 @@ import android.widget.TextView;
 public final class AndroidDraftNavigationSmoke extends Activity {
     static { System.loadLibrary("burinui"); }
 
+    private static final String PIN = "1234";
     private BurinComponents root;
     private String submitted;
+    private int effects;
 
     private View find(View view, String label) {
         if (label == null && view instanceof EditText) return view;
@@ -55,7 +57,7 @@ public final class AndroidDraftNavigationSmoke extends Activity {
 
     private void enterPin() {
         EditText field = pin();
-        field.setText("1234");
+        field.setText(PIN);
         if (field.getError() != null || field.length() != 4) throw new AssertionError("PIN edit");
     }
 
@@ -78,9 +80,70 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             throw new AssertionError("retry after shortening query, returned wide: " + returnToWide);
     }
 
+    private String replaceText(String label, String value) {
+        View caption = find(root, label);
+        if (caption == null) throw new AssertionError("missing " + label);
+        EditText editor = root.findViewById(caption.getLabelFor());
+        String previous = editor.getText().toString();
+        editor.setText(value);
+        if (editor.getError() != null) throw new AssertionError(label + " edit refused");
+        return previous;
+    }
+
+    private void checkHome(EditText field, View save, int before, String stage) {
+        if (pin() != field || save == null || find(root, "Save") != save || !field.hasFocus()
+                || !PIN.contentEquals(field.getText()) || field.getError() != null
+                || field.getSelectionStart() != 1 || field.getSelectionEnd() != 3 || effects != before)
+            throw new AssertionError(stage + " disturbed Home");
+    }
+
+    private void crossWidths() {
+        // Both pages fit at 800. With full editors only Home fits at 400
+        // and only Archive fits at 1000.
+        int before = effects;
+        size(800);
+        String large = new String(new char[4096]).replace('\0', 'q');
+        String note = replaceText("Note", large.replace('q', 'n'));
+        click("Archive");
+        String previous = replaceText("Query", large);
+        click("Home");
+        size(400);
+        EditText field = pin();
+        View save = find(root, "Save");
+        field.setShowSoftInputOnFocus(false);
+        enterPin();
+        if (!field.requestFocus()) throw new AssertionError("PIN focus");
+        field.setSelection(1, 3);
+        click("Archive");
+        checkHome(field, save, before, "refused Archive");
+        size(1000);
+        checkHome(field, save, before, "refused resize");
+
+        click("Archive");
+        if (find(root, "Wide archive") == null) throw new AssertionError("wide Archive missing");
+        EditText query = (EditText)find(root, null);
+        if (!large.contentEquals(query.getText())) throw new AssertionError("lost query");
+        size(400);
+        if (find(root, "Wide archive") == null || find(root, null) != query)
+            throw new AssertionError("refused resize disturbed Archive");
+        click("Home");
+        if (pin().length() != 0 || effects != before) throw new AssertionError("return to Home");
+
+        // Restore both edits for a later run in the same process.
+        size(800);
+        replaceText("Note", note);
+        click("Archive");
+        replaceText("Query", previous);
+        click("Home");
+        size(400);
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        root = new BurinComponents(this, (kind, path, body) -> submitted = body);
+        root = new BurinComponents(this, (kind, path, body) -> {
+            effects++;
+            submitted = body;
+        });
         setContentView(root);
         root.post(() -> {
             size(800);
@@ -138,6 +201,7 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             retryWidth(true);
             retryWidth(false);
             click("Home");
+            crossWidths();
             android.util.Log.i("BurinSmoke", "Android draft navigation passed");
             finish();
         });

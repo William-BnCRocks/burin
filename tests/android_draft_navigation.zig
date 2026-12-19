@@ -1,7 +1,8 @@
 const ui = @import("burin").ui;
 
-// Leave about 2 KiB of the 512 KiB projection for the filter and labels.
+// Leave about 2 KiB of the 512 KiB projection for the editor and labels.
 // Use the button value so Android only lays out a short caption.
+// The unbounded initial Home projection fits until the test fills Note.
 const payload: [510 * 1024]u8 = @splat('x');
 const compact = ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{
     .{ .submit = .{ .id = 6, .label = "Apply", .name = "filter", .value = &payload } },
@@ -20,6 +21,9 @@ pub const app: ui.App = .{
                 ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{
                     .{ .input = .{ .id = 3, .name = "note", .label = "Note" } },
                 } }),
+                ui.arrange(.{ .visible_from = 900 }, .{ .column = &.{
+                    .{ .submit = .{ .id = 9, .label = "Export", .name = "export", .value = &payload } },
+                } }),
                 .{ .submit = .{ .id = 4, .label = "Save", .name = "action", .value = "save" } },
             } } },
             ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{
@@ -30,6 +34,9 @@ pub const app: ui.App = .{
         } },
         .{ .path = "/archive", .title = "History", .children = &.{
             .{ .text = "Past entries" },
+            ui.arrange(.{ .visible_from = 900 }, .{ .column = &.{
+                .{ .text = "Wide archive" },
+            } }),
             .{ .form = .{ .action = "/archive", .children = &.{
                 .{ .input = .{ .id = 5, .name = "query", .label = "Query" } },
                 compact,
