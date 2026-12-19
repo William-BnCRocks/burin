@@ -11,6 +11,10 @@ import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.InputFilter;
+import android.text.NoCopySpan;
+import android.text.SpanWatcher;
+import android.text.Spannable;
+import android.text.Spanned;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -91,6 +95,30 @@ public final class BurinComponents extends ScrollView {
     // is older refreshes before its next draw; one behind a navigation remounts.
     private static int generation, navigations;
     private int renderedGeneration, renderedNavigations;
+    // A width that arrived while the focused editor was composing. The
+    // projection stays until composition ends, with or without a text change.
+    private boolean viewportPending;
+    private final SpanWatcher composition = new Composition();
+
+    private final class Composition implements SpanWatcher, NoCopySpan {
+        public void onSpanAdded(Spannable text, Object what, int start, int end) {}
+        public void onSpanChanged(Spannable text, Object what, int s, int e, int st, int en) {}
+        public void onSpanRemoved(Spannable text, Object what, int start, int end) {
+            if (viewportPending) invalidate();
+        }
+    }
+
+    private void watchComposition(Editable text) {
+        if (text.getSpanStart(composition) < 0)
+            text.setSpan(composition, 0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+    }
+
+    private boolean composing() {
+        View focus = findFocus();
+        return focus instanceof EditText
+                && BaseInputConnection.getComposingSpanStart(((EditText)focus).getText()) >= 0;
+    }
+
     private boolean resizing;
     // Editors outside the viewport, by ID, with their Editable and selection.
     private final HashMap<Integer, Slot> retained = new HashMap<>();
@@ -328,6 +356,8 @@ public final class BurinComponents extends ScrollView {
         View view;
         EditText editor;
         boolean refused;
+        // The action of the enclosing form, if any.
+        String form;
         int next;
 
         Slot(int role, int id, String label, String value, int[] style,
@@ -866,6 +896,8 @@ public final class BurinComponents extends ScrollView {
         boolean current = renderedGeneration == generation;
         if (current && width == renderedWidth && width == modelWidth) return false;
         if (current && width == refusedWidth && same(renderedWidth, modelWidth)) return false;
+        viewportPending = composing();
+        if (viewportPending) return false;
         if (renderedNavigations != navigations) {
             // No control, draft or password of the page this view showed survives.
             if (findFocus() instanceof EditText)
@@ -877,10 +909,9 @@ public final class BurinComponents extends ScrollView {
             pagePath = null;
             before = null;
         }
-        // Compare with this tree's bound if another owner moved the model.
-        if (!Float.isNaN(renderedWidth) && renderedWidth != modelWidth) setViewport(renderedWidth);
-        // A tree projected before any bound was set shows every subtree, and
-        // one whose bound the model refused cannot be compared either.
+        // Request this view's width once. A tree projected at another width,
+        // including another owner's or before any bound, cannot use the result
+        // and rebuilds from the width the model keeps.
         boolean stale = !current || !same(renderedWidth, modelWidth);
         boolean changed = setViewport(width) != 0;
         if (width != modelWidth) {
@@ -967,6 +998,13 @@ public final class BurinComponents extends ScrollView {
             return;
         }
         int action = activate(slot.id);
+        // A refused draft the viewport hid still belongs to its form. Never
+        // submit the last saved value in its place. Other actions proceed.
+        if ((action == 3 || action == 2 && slot.role == SUBMIT) && hiddenRefusal(slot.form)) {
+            Toast.makeText(getContext(), "A hidden field could not be saved.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         switch (action) {
             case 0: return;
             case 1:
@@ -989,6 +1027,18 @@ public final class BurinComponents extends ScrollView {
                         : action == -3 ? "Capacity exceeded." : "Invalid action.",
                         Toast.LENGTH_LONG).show();
         }
+    }
+
+    private boolean hiddenRefusal(String form) {
+        if (form == null) return false;
+        for (Slot slot : retained.values())
+            if (slot.refused && form.equals(slot.form) && !mounted(slot.editor)) return true;
+        return false;
+    }
+
+    private String enclosingForm() {
+        for (Slot parent : parents) if (parent.role == FORM) return parent.value;
+        return null;
     }
 
     private int dp(int points) {
@@ -1195,6 +1245,7 @@ public final class BurinComponents extends ScrollView {
             return;
         }
         Slot slot = new Slot(role, id, label, data, s, family, registered);
+        slot.form = enclosingForm();
         switch (role) {
             case APP: case NAV: case PAGE: case PANEL: case COLUMN: case ROW: case CARD: case FORM:
                 if (s[ARRANGED] != 0) {
@@ -1247,6 +1298,8 @@ public final class BurinComponents extends ScrollView {
                     public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
                     public void onTextChanged(CharSequence t, int start, int before, int count) {}
                     public void afterTextChanged(Editable t) {
+                        watchComposition(t);
+                        if (viewportPending) invalidate();
                         // Forward composing text without replacing the Editable or its spans.
                         if (!live(field) || !mounted(field)) return;
                         if (edit(id, t.toString().getBytes(UTF_8))) {
@@ -1258,6 +1311,7 @@ public final class BurinComponents extends ScrollView {
                         }
                     }
                 });
+                watchComposition(field.getText());
                 if (label.isEmpty()) {
                     attach(field, slot);
                 } else {

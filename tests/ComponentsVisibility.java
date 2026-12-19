@@ -6,6 +6,7 @@ import android.util.DisplayMetrics;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.Button;
@@ -224,14 +225,39 @@ public final class ComponentsVisibility extends Activity {
         draft.setText("kept");
         check(draft.getError() == null, "accepted draft");
 
-        // A hidden refusal leaves the last accepted model value successful.
+        // Composition keeps its editor mounted. The narrower width applies once
+        // composition ends, here without a text change.
         note = editor("Inspector");
+        note.setShowSoftInputOnFocus(false);
+        check(note.requestFocus(), "focus composing inspector");
+        InputConnection ime = note.onCreateInputConnection(new EditorInfo());
+        ime.setComposingRegion(0, note.length());
+        check(BaseInputConnection.getComposingSpanStart(note.getText()) == 0, "composition");
+        before = rebuilds;
+        size(root, px(800, density));
+        check(rebuilds == before && editor("Inspector") == note && note.hasFocus()
+                && BaseInputConnection.getComposingSpanStart(note.getText()) == 0, "deferred while composing");
+        ime.finishComposingText();
+        check("note".contentEquals(note.getText()), "composition ended without a change");
+        size(root, px(800, density));
+        check(rebuilds == before + 1 && find(root, "Inspector") == null, "pending width after composition");
+        size(root, px(1000, density));
+        check(editor("Inspector") == note && "note".contentEquals(note.getText()), "inspector returns");
+
+        // A hidden refusal blocks its form's submission instead of sending the
+        // last saved value. Unrelated actions still work.
         note.setText("a\nb");
         check(note.getError() != null, "refused note");
         check(note.requestFocus(), "focus inspector");
         size(root, px(320, density));
         check(!note.isAttachedToWindow() && root.findFocus() != note, "hidden focus");
-        save(SAVED);
+        save(null);
+        size(root, px(700, density));
+        find(root, "Compact: [ ]").performClick();
+        check(find(root, "Compact: [x]") != null, "choice with a hidden refusal");
+        find(root, "Compact: [x]").performClick();
+        check(find(root, "Compact: [ ]") != null, "choice restored");
+        save(null);
         size(root, px(1000, density));
         check(editor("Inspector") == note && "a\nb".contentEquals(note.getText())
                 && note.getError() != null, "refused note returns");
@@ -264,6 +290,15 @@ public final class ComponentsVisibility extends Activity {
             save(SAVED);
             size(root, narrow);
             check(find(root, "Sidebar") == null, "new owner narrow");
+            // A returning owner requests its width once. Its wide tree differs
+            // from the narrow model, so it rebuilds from the width the model keeps.
+            root = old;
+            setContentView(old);
+            int returned = rebuilds;
+            size(old, px(800, density));
+            check(rebuilds == returned + 1 && find(old, "Sidebar") != null
+                    && find(old, "Inspector") == null && "kept".contentEquals(editor("Draft").getText()),
+                    "returning owner");
             android.util.Log.i("BurinVisibility", "Android viewport visibility passed");
             running = false;
             recreate();
