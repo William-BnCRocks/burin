@@ -27,7 +27,9 @@ typedef struct {
     guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
     gboolean syncing, projecting;
-    int width;
+    // A width deferred while an editor composes, and its one-shot retry.
+    int width, pending;
+    guint retry;
     guint8 pressed[256];
 } BurinGtkView;
 
@@ -37,6 +39,7 @@ static GtkWidget *control(GtkWidget *widget, guint id);
 static void refresh_commands(BurinGtkView *v);
 static void refresh_toast(BurinGtkView *v);
 static void preedit(GtkWidget *, const char *, gpointer);
+static void burin_gtk_settle(GtkWidget *root);
 
 static void burin_gtk_message(BurinGtkView *view, const char *message) {
     gtk_label_set_text(GTK_LABEL(view->message), message ? message : "");
@@ -240,6 +243,23 @@ static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
         }
         g_hash_table_replace(view->refused, g_object_get_data(record, "burin-id"), text);
     }
+    burin_gtk_settle(root);
+}
+
+static void burin_gtk_preedit(GtkWidget *editor, const char *text, GtkWidget *root) {
+    preedit(editor, text, NULL);
+    if (!*text) burin_gtk_settle(root);
+}
+
+static void burin_gtk_unfocused(GtkWidget *editor, GParamSpec *pspec, GtkWidget *root) {
+    (void)pspec;
+    if (!gtk_widget_is_focus(editor)) burin_gtk_settle(root);
+}
+
+static void burin_gtk_watch(GtkWidget *editor, GtkWidget *root) {
+    g_signal_connect_object(editor, "preedit-changed", G_CALLBACK(burin_gtk_preedit), root, 0);
+    g_signal_connect_object(editor, "notify::is-focus", G_CALLBACK(burin_gtk_unfocused), root, 0);
+    g_signal_connect_object(editor, "destroy", G_CALLBACK(burin_gtk_retire), root, 0);
 }
 
 // Return refused drafts to editors mounted again on the same page.
@@ -285,7 +305,6 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
     }
     if (burin_ui_password(e->id)) {
         GtkWidget *entry = gtk_entry_new();
-        g_signal_connect(entry, "preedit-changed", G_CALLBACK(preedit), NULL);
         gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
         gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_PASSWORD);
         gtk_entry_set_alignment(GTK_ENTRY(entry), e->align == 1 ? 0.5f : e->align == 2 ? 1.f : 0.f);
@@ -296,7 +315,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
         burin_gtk_style(entry, e, font_family);
         g_object_set_data(G_OBJECT(entry), "burin-id", GUINT_TO_POINTER(e->id));
         g_signal_connect_object(entry, "changed", G_CALLBACK(burin_gtk_password_changed), root, 0);
-        g_signal_connect_object(entry, "destroy", G_CALLBACK(burin_gtk_retire), root, 0);
+        burin_gtk_watch(entry, root);
         g_object_set_data(G_OBJECT(box), "burin-password", entry);
         return box;
     }
@@ -314,12 +333,11 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
     gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), e->min_height);
 
     g_object_set_data(G_OBJECT(editor), "burin-id", GUINT_TO_POINTER(e->id));
-    g_signal_connect(editor, "preedit-changed", G_CALLBACK(preedit), NULL);
     GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
     gtk_text_buffer_set_text(buffer, e->value ? e->value : "", -1);
     g_object_set_data(G_OBJECT(buffer), "burin-id", GUINT_TO_POINTER(e->id));
     g_signal_connect_object(buffer, "changed", G_CALLBACK(burin_gtk_changed), root, 0);
-    g_signal_connect_object(editor, "destroy", G_CALLBACK(burin_gtk_retire), root, 0);
+    burin_gtk_watch(editor, root);
     g_object_set_data(G_OBJECT(box), "burin-buffer", buffer);
     return box;
 }
@@ -874,8 +892,39 @@ typedef GtkBox BurinRoot;
 typedef GtkBoxClass BurinRootClass;
 G_DEFINE_TYPE(BurinRoot, burin_root, GTK_TYPE_BOX)
 
+// A focused page editor with unconfirmed input method text.
+static gboolean burin_gtk_composing(BurinGtkView *view) {
+    GtkWidget *top = gtk_widget_get_toplevel(view->scroll);
+    GtkWidget *focus = GTK_IS_WINDOW(top) ? gtk_window_get_focus(GTK_WINDOW(top)) : NULL;
+    return focus && gtk_widget_is_ancestor(focus, view->scroll) &&
+           g_object_get_data(G_OBJECT(focus), "burin-composing");
+}
+
+static gboolean burin_gtk_retry(gpointer data) {
+    BurinGtkView *view = data;
+    view->retry = 0;
+    // Another composition keeps the width until it settles in turn.
+    if (!burin_gtk_composing(view)) burin_gtk_update(view, view->pending, FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+// Reproject after the input method's final commit, which can follow the end
+// of the preedit in the same dispatch.
+static void burin_gtk_settle(GtkWidget *root) {
+    BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
+    if (view && view->pending && !view->retry)
+        view->retry = g_idle_add(burin_gtk_retry, view);
+}
+
 static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
-    if (view->projecting || width <= 0 || (!force && width == view->width)) return;
+    if (view->projecting || width <= 0) return;
+    if (!force) {
+        // A breakpoint can remount the editor and discard its preedit. Keep
+        // the projection and the model at the last applied width until then.
+        gboolean composing = view->width && burin_gtk_composing(view);
+        view->pending = composing && width != view->width ? width : 0;
+        if (composing || width == view->width) return;
+    }
     view->projecting = TRUE;
     gboolean mount = !view->width;
     view->width = width;
@@ -1391,6 +1440,8 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
 
 static void burin_gtk_destroyed(GtkWidget *root, BurinGtkView *view) {
     (void)root;
+    view->pending = 0;
+    g_clear_handle_id(&view->retry, g_source_remove);
     g_clear_pointer(&view->refused, g_hash_table_destroy);
     g_clear_pointer(&view->page, g_free);
 }

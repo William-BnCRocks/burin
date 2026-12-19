@@ -28,12 +28,34 @@ static BurinLayout layouts[G_N_ELEMENTS(elements)];
 static int fixed = 180;
 static gboolean swapped;
 static guint activations;
+// A responsive page whose editor changes parent at the 600 pixel breakpoint.
+static BurinElement reflow[] = {
+    { .role = BURIN_APP },
+    { .role = BURIN_ROW },
+    { .role = BURIN_TEXTAREA, .text = "Note", .id = 1 },
+    { .role = BURIN_LINK, .text = "Other", .id = 2 },
+    {0}, {0}
+};
+static BurinLayout reflow_layouts[G_N_ELEMENTS(reflow)];
+static gboolean crossing;
+static int model_width;
+static guint width_calls;
+static char *draft;
 int burin_ui_set_viewport_width(float width) {
-    (void)width;
-    return 0;
+    if (!crossing) return 0;
+    width_calls++;
+    gboolean wide = model_width >= 600;
+    model_width = width;
+    return wide != (width >= 600);
 }
 
 const BurinElement *burin_ui_elements(uint32_t *count) {
+    if (crossing) {
+        *count = G_N_ELEMENTS(reflow);
+        reflow[1].role = model_width >= 600 ? BURIN_ROW : BURIN_COLUMN;
+        reflow[2].value = draft;
+        return reflow;
+    }
     *count = G_N_ELEMENTS(elements);
     layouts[1] = (BurinLayout){ .arranged = 1, .viewport = 1, .collapse_below = 600 };
     layouts[2] = (BurinLayout){ .arranged = 1, .scroll = 1, .scroll_id = 1,
@@ -51,11 +73,16 @@ const BurinElement *burin_ui_elements(uint32_t *count) {
     }
     return elements;
 }
-const BurinLayout *burin_ui_layouts(void) { return layouts; }
+const BurinLayout *burin_ui_layouts(void) { return crossing ? reflow_layouts : layouts; }
 const char *burin_ui_font_family(const BurinElement *element) { (void)element; return NULL; }
 int burin_ui_password(uint32_t id) { return id != 1; }
 int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
-    return id == 1 && strlen(text) == length && length <= 4096;
+    if (id != 1 || strlen(text) != length || length > 4096) return 0;
+    if (crossing) {
+        g_free(draft);
+        draft = g_strdup(text);
+    }
+    return 1;
 }
 const char *burin_ui_path(void) { return NULL; }
 const char *burin_ui_body(void) { return NULL; }
@@ -339,6 +366,119 @@ static void test_commands(void) {
     g_free(query);
 }
 
+static GtkWidget *note(GtkWidget *root) {
+    GtkWidget *group = child(content(child(root, 1)), 0);
+    return gtk_bin_get_child(GTK_BIN(child(child(group, 0), 1)));
+}
+
+static void compose(GtkWidget *editor, const char *preedit) {
+    g_signal_emit_by_name(editor, "preedit-changed", preedit);
+}
+
+static void assert_note(GtkWidget *window, GtkWidget *editor, const char *text) {
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == editor);
+    GtkTextIter start, end;
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    gtk_text_buffer_get_bounds(buffer, &start, &end);
+    char *kept = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
+    g_assert_cmpstr(kept, ==, text);
+    g_assert_cmpstr(draft, ==, text);
+    g_free(kept);
+}
+
+// An input method may keep text unconfirmed across a breakpoint. Keep that
+// editor until the composition settles, then project only the latest width.
+static void test_composition(void) {
+    crossing = TRUE;
+    enabled = FALSE;
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, 900);
+    g_assert_cmpint(model_width, ==, 900);
+    guint mounted = width_calls;
+    GtkWidget *editor = note(root);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    gtk_widget_grab_focus(editor);
+    gtk_text_buffer_set_text(buffer, "draft", -1);
+
+    // Ordinary composition without a resize never projects again.
+    compose(editor, "か");
+    gtk_text_buffer_insert_at_cursor(buffer, "か", -1);
+    compose(editor, "");
+    resize(window, 900);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted);
+    assert_note(window, editor, "draftか");
+
+    // Completion: commit arrives before the preedit ends.
+    compose(editor, "に");
+    resize(window, 700);
+    resize(window, 500);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted);
+    g_assert_cmpint(model_width, ==, 900);
+    assert_note(window, editor, "draftか");
+    gtk_text_buffer_insert_at_cursor(buffer, "日", -1);
+    compose(editor, "");
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 1);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_true(GTK_IS_TEXT_VIEW(note(root)) && note(root) != editor);
+    editor = note(root);
+    buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    assert_note(window, editor, "draftか日");
+
+    // Cancel: the preedit ends without a commit, and only the last width applies.
+    compose(editor, "ね");
+    resize(window, 900);
+    resize(window, 650);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted + 1);
+    compose(editor, "");
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 2);
+    g_assert_cmpint(model_width, ==, 650);
+    g_assert_true(note(root) != editor);
+    editor = note(root);
+    buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+    assert_note(window, editor, "draftか日");
+
+    // A width that returns before the preedit ends needs no projection.
+    compose(editor, "a");
+    resize(window, 500);
+    resize(window, 650);
+    compose(editor, "");
+    resize(window, 650);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpuint(width_calls, ==, mounted + 2);
+
+    // Moving focus also settles the composition without another resize.
+    compose(editor, "b");
+    resize(window, 500);
+    g_assert_true(note(root) == editor);
+    GtkWidget *link = child(child(content(child(root, 1)), 0), 1);
+    gtk_widget_grab_focus(link);
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 3);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_true(note(root) != editor);
+    editor = note(root);
+    g_assert_cmpstr(draft, ==, "draftか日");
+
+    // The owner can go away with a retry queued.
+    gtk_widget_grab_focus(editor);
+    compose(editor, "c");
+    resize(window, 900);
+    compose(editor, "");
+    gtk_widget_destroy(window);
+    while (gtk_events_pending()) gtk_main_iteration();
+    g_assert_cmpuint(width_calls, ==, mounted + 3);
+    crossing = FALSE;
+    g_clear_pointer(&draft, g_free);
+}
+
 int main(int argc, char **argv) {
     gtk_init(&argc, &argv);
     GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -407,5 +547,6 @@ int main(int argc, char **argv) {
     g_assert_cmpint(gtk_widget_get_allocated_height(row), ==, 400);
     gtk_widget_destroy(window);
     test_commands();
+    test_composition();
     return 0;
 }
