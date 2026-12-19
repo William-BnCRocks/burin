@@ -457,3 +457,51 @@ test "stacked layouts use the rendered range for Tab, stale hits and password li
     state.setViewportWidth(app, null);
     try t.expectEqualStrings("", state.currentValue(app, 2));
 }
+
+test "a wheel naming a dormant scrollport scrolls the pane under the pointer" {
+    const t = std.testing;
+    const kit = @import("kit.zig");
+    const atlas = @import("atlas.zig");
+    const viewport = @import("viewport.zig");
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const links = comptime blk: {
+        var nodes: [6]ui.Node = undefined;
+        for (&nodes, 0..) |*node, i| node.* = .{ .link = .{ .id = 10 + i, .path = "/", .label = "Open" } };
+        break :blk nodes;
+    };
+    const pane: ui.Layout = .{ .scroll = true, .height = .{ .fixed = 100 } };
+    const narrow = comptime ui.arrange(.{ .visible_below = 500, .scroll = true, .scroll_id = 90, .height = .{ .fixed = 100 } }, .{ .column = links[0..3] });
+    const app: ui.App = .{ .name = "Wheel", .show_name = false, .pages = &.{.{ .path = "/", .title = "Home", .children = &.{
+        narrow, comptime ui.arrange(pane, .{ .column = links[3..] }),
+    } }} };
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var surface = a11y.ActionSurface.init(1);
+    var scrolls: ui.draw.ScrollState = .{};
+    var state: ui.State = .{};
+    var input: Input = .{ .app = app, .state = &state, .surface = &surface, .scroll_state = &scrolls };
+    const wheel = shell.DesktopEvent{ .scroll_wheel = .{ .dy = 20, .dx = 0, .vx = 0, .vy = 0, .node_id = 90 } };
+    for ([_]f32{ 390, 610, 390 }, 0..) |width, step| {
+        var b = kit.DrawBuilder.init(&buf, &@import("theme.zig").LIGHT, ga);
+        _ = try ui.draw.drawWithScroll(app, &state, try viewport.ViewportMetrics.desktop(width, 600, 1), &b, &surface, &scrolls);
+        switch (step) {
+            0 => {
+                _ = try input.desktop(wheel);
+                try t.expectEqual(20, scrolls.get(90).?.offset);
+            },
+            1 => {
+                try t.expect(scrolls.get(90) == null);
+                const clip = scrolls.entries[0].clip;
+                _ = try input.desktop(.{ .pointer_move = .{ .x = clip[0] + 1, .y = clip[1] + 1 } });
+                _ = try input.desktop(wheel);
+                try t.expectEqual(20, scrolls.entries[0].scroll.offset);
+            },
+            2 => {
+                try t.expectEqual(20, scrolls.get(90).?.offset);
+                try t.expectEqual(20, scrolls.entries[1].scroll.offset);
+            },
+            else => unreachable,
+        }
+    }
+}

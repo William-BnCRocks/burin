@@ -35,17 +35,26 @@ pub fn drawScrolled(app: ui.App, state: *const ui.State, vp: viewport.ViewportMe
 
 /// One retained value per mounted component surface. No caller-owned node or
 /// frame pointers survive drawWithScroll. Explicit IDs survive sibling reordering.
-/// Without an ID a region is identified by its page and scroll-group ordinal.
+/// Without an ID a region is identified by its page and its preorder ordinal
+/// among all of the page's scroll groups, including those the width hides.
 pub const ScrollState = struct {
     const Entry = struct {
         id: ?u32,
-        dormant: bool = false,
+        ordinal: u32 = 0,
         clip: Rect = @splat(0),
         scroll: Scroll = .{ .offset = 0, .max_offset = 0 },
     };
+    /// The offset of a pane outside its visibility range or collapsed.
+    const Dormant = struct { id: ?u32, ordinal: u32, offset: f32 };
     const capacity = @import("scroll.zig").MAX_SCROLL_VIEWPORTS;
     entries: [capacity]Entry = undefined,
     count: usize = 0,
+    // Dormant offsets have their own bound, so a full set of active panes
+    // never displaces them. Panes at the top need no record. The most
+    // recently active come first. When more go dormant than fit, the pane
+    // that has been dormant longest is evicted and returns at the top.
+    dormant: [capacity]Dormant = undefined,
+    dormant_count: usize = 0,
     page: ?usize = null,
     focus: u32 = 0,
     // Preserve fully visible focus across late layout changes. A manual
@@ -54,10 +63,36 @@ pub const ScrollState = struct {
     root: Scroll = .{ .offset = 0, .max_offset = 0 },
     area: Rect = @splat(0),
 
+    /// Mounted scrollports only. A dormant pane is not a target until it is drawn again.
     pub fn get(self: *const ScrollState, id: u32) ?Scroll {
         if (id == 0) return self.root;
         for (self.entries[0..self.count]) |e| if (e.id == id) return e.scroll;
         return null;
+    }
+
+    fn same(id: ?u32, ordinal: u32, other_id: ?u32, other_ordinal: u32) bool {
+        if (id) |key| return other_id == key;
+        return other_id == null and other_ordinal == ordinal;
+    }
+
+    // Active or dormant offset for restoring a pane when it is laid out.
+    fn retained(self: *const ScrollState, id: ?u32, ordinal: u32) ?f32 {
+        for (self.entries[0..self.count]) |e| if (same(id, ordinal, e.id, e.ordinal)) return e.scroll.offset;
+        for (self.dormant[0..self.dormant_count]) |d| if (same(id, ordinal, d.id, d.ordinal)) return d.offset;
+        return null;
+    }
+
+    // Panes that left view this frame precede older dormant offsets, so
+    // truncation at the bound evicts the longest dormant first.
+    fn retire(self: *ScrollState, old: *const ScrollState) void {
+        for (old.entries[0..old.count]) |e| self.keep(e.id, e.ordinal, e.scroll.offset);
+        for (old.dormant[0..old.dormant_count]) |d| self.keep(d.id, d.ordinal, d.offset);
+    }
+
+    fn keep(self: *ScrollState, id: ?u32, ordinal: u32, offset: f32) void {
+        if (offset == 0 or self.dormant_count == self.dormant.len or self.retained(id, ordinal) != null) return;
+        self.dormant[self.dormant_count] = .{ .id = id, .ordinal = ordinal, .offset = offset };
+        self.dormant_count += 1;
     }
 
     fn move(self: *ScrollState, target: *Scroll, delta: f32) bool {
@@ -72,7 +107,7 @@ pub const ScrollState = struct {
     /// Target an explicit scroll_id, or zero for the document.
     pub fn scrollBy(self: *ScrollState, id: u32, delta: f32) bool {
         if (id == 0) return self.move(&self.root, delta);
-        for (self.entries[0..self.count]) |*e| if (!e.dormant and e.id == id) return self.move(&e.scroll, delta);
+        for (self.entries[0..self.count]) |*e| if (e.id == id) return self.move(&e.scroll, delta);
         return false;
     }
 
@@ -156,6 +191,7 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
         f.box_index = 0;
         f.track_index = 0;
         f.scroll_index = 0;
+        f.ordinal = 0;
         _ = try f.layout(area);
     }
     if (retained != null) {
@@ -179,16 +215,31 @@ fn frame(app: ui.App, state: *const ui.State, vp: viewport.ViewportMetrics, b: *
     if (actions.findById(state.focus) != null) try actions.focusById(state.focus);
     f.next.root = .{ .offset = scroll, .max_offset = limit };
     if (retained) |old| {
-        // Keep keyed panes dormant while their visibility range excludes them.
-        if (old.page == state.page) for (old.entries[0..old.count]) |entry| {
-            const id = entry.id orelse continue;
-            if (f.next.count == f.next.entries.len or f.next.get(id) != null) continue;
-            f.next.entries[f.next.count] = .{ .id = id, .scroll = entry.scroll, .dormant = true };
-            f.next.count += 1;
-        };
+        if (old.page == state.page) f.next.retire(old);
         old.* = f.next;
     }
     return f.next.root;
+}
+
+// Scroll groups in a subtree, counted as groupWithSummary would reach them.
+fn scrollports(raw: ui.Node) u32 {
+    var node = raw;
+    var arrangement: ?ui.Layout = null;
+    while (node == .styled) {
+        if (arrangement == null) arrangement = node.styled.layout;
+        node = node.styled.child.*;
+    }
+    const scroll = if (arrangement) |spec| spec.scroll else false;
+    const children: []const ui.Node, const own: u32 = switch (node) {
+        .column, .row, .card, .list, .list_row => |items| .{ items, @intFromBool(scroll) },
+        .fragment => |fragment| .{ fragment.children, 0 },
+        .form => |form| .{ form.children, 0 },
+        .disclosure => |d| .{ d.children, 0 },
+        else => return 0,
+    };
+    var n = own;
+    for (children) |child| n += scrollports(child);
+    return n;
 }
 
 fn dp(n: u16) f32 {
@@ -237,6 +288,7 @@ const Frame = struct {
     previous: ?*const ScrollState = null,
     next: ScrollState = .{},
     scroll_index: usize = 0,
+    ordinal: u32 = 0,
     reveal_focus: bool = false,
     resolving: bool = false,
     deferred: bool = false,
@@ -404,6 +456,8 @@ const Frame = struct {
         var lane: ?*ScrollState.Entry = null;
         var shift: f32 = 0;
         var port_height = height;
+        const ordinal = self.ordinal;
+        if (layout_spec.scroll) self.ordinal += 1;
         if (self.previous) |old| if (layout_spec.scroll and !collapsed) {
             if (self.scroll_index == self.next.entries.len) return error.TooManyScrollports;
             const i = self.scroll_index;
@@ -418,12 +472,10 @@ const Frame = struct {
                 e.clip = self.clip;
                 shift = e.scroll.offset;
             } else {
-                e.* = .{ .id = layout_spec.scroll_id };
-                if (old.page == self.state.page) {
-                    if (e.id) |id| {
-                        if (old.get(id)) |prior| e.scroll.offset = prior.offset;
-                    } else if (i < old.count and old.entries[i].id == null) e.scroll.offset = old.entries[i].scroll.offset;
-                }
+                e.* = .{ .id = layout_spec.scroll_id, .ordinal = ordinal };
+                if (old.page == self.state.page) if (old.retained(e.id, e.ordinal)) |prior| {
+                    e.scroll.offset = prior;
+                };
             }
         };
         defer if (lane != null and self.paint) {
@@ -456,7 +508,11 @@ const Frame = struct {
         var h: f32 = if (summary) |label| try self.paragraph(label, x + pad, y + pad, inner, self.textStyle(s, role, overrides), s.alignment) else 0;
         var seen = summary != null;
         for (children, 0..) |child, i| {
-            if (!self.groupChildVisible(child, mask, i)) continue;
+            if (!self.groupChildVisible(child, mask, i)) {
+                // Count omitted panes so later anonymous panes keep their own offsets.
+                if (@TypeOf(child) == ui.Node and self.previous != null and !self.paint) self.ordinal += scrollports(child);
+                continue;
+            }
             if (!across and seen) h += gap;
             seen = true;
             const track = if (tracks.len == 0) ui.Track{} else tracks[i];
@@ -1904,6 +1960,94 @@ test "viewport ranges omit side panes, gaps and actions at logical breakpoints" 
         if (step == 0) try t.expect(scroll.scrollBy(80, 10));
         if (step == 6) try t.expectEqual(10, scroll.get(80).?.offset);
         if (step >= 2) try t.expectEqual(0, state.focus);
+    }
+}
+
+test "anonymous scroll offsets stay with their pane when an earlier pane is hidden" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const pane: ui.Layout = .{ .scroll = true, .height = .{ .fixed = 100 } };
+    // Two anonymous panes share one hidden wrapper, so both precede the last.
+    const wide = comptime ui.arrange(.{ .visible_from = 500 }, .{ .column = &.{ ui.arrange(pane, links(1)), ui.arrange(pane, links(11)) } });
+    const app: ui.App = .{ .name = "Anonymous", .show_name = false, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        wide, ui.arrange(pane, links(21)),
+    } }} };
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    const Pass = struct {
+        fn draw(application: ui.App, glyphs: *atlas.GlyphAtlas, instances: []@import("instance.zig").Instance, surface: *a11y.ActionSurface, retained: *ScrollState, width: f32) !void {
+            var b = kit.DrawBuilder.init(instances, &theme.LIGHT, glyphs);
+            _ = try drawWithScroll(application, &.{}, try viewport.ViewportMetrics.desktop(width, 600, 1), &b, surface, retained);
+        }
+        fn scroll(retained: *ScrollState, slot: usize, delta: f32) !void {
+            const clip = retained.entries[slot].clip;
+            try std.testing.expect(retained.scrollAt(clip[0] + 1, clip[1] + 1, delta));
+        }
+    };
+    try Pass.draw(app, ga, &buf, &actions, &scrolls, 610);
+    try t.expectEqual(3, scrolls.count);
+    try Pass.scroll(&scrolls, 0, 54);
+    try Pass.scroll(&scrolls, 1, 30);
+    try Pass.draw(app, ga, &buf, &actions, &scrolls, 390);
+    try t.expectEqual(1, scrolls.count);
+    try t.expectEqual(2, scrolls.entries[0].ordinal);
+    try t.expectEqual(0, scrolls.entries[0].scroll.offset);
+    try Pass.scroll(&scrolls, 0, 20);
+    try Pass.draw(app, ga, &buf, &actions, &scrolls, 390);
+    try t.expectEqual(20, scrolls.entries[0].scroll.offset);
+    try Pass.draw(app, ga, &buf, &actions, &scrolls, 610);
+    for ([_]f32{ 54, 30, 20 }, scrolls.entries[0..3]) |want, e| try t.expectEqual(want, e.scroll.offset);
+    try t.expectEqual(0, scrolls.dormant_count);
+}
+
+test "dormant scroll offsets survive a full set of active panes and evict the oldest" {
+    const t = std.testing;
+    const ga = try t.allocator.create(atlas.GlyphAtlas);
+    defer t.allocator.destroy(ga);
+    ga.initInPlace();
+    const capacity = ScrollState.capacity;
+    const Panes = struct {
+        const items = blk: {
+            var nodes: [capacity]ui.Node = undefined;
+            for (&nodes, 0..) |*node, i| node.* = ui.arrange(.{ .scroll = true, .scroll_id = 1 + i, .height = .{ .fixed = 20 } }, .{ .column = &.{
+                .{ .link = .{ .id = 100 + i, .path = "/", .label = "Open" } },
+            } });
+            break :blk nodes;
+        };
+    };
+    const narrow = comptime ui.arrange(.{ .visible_below = 500, .scroll = true, .scroll_id = 500, .height = .{ .fixed = 100 } }, links(1));
+    const app: ui.App = .{ .name = "Many", .show_name = false, .pages = &.{.{ .title = "Main", .path = "/", .children = &.{
+        narrow, ui.arrange(.{ .visible_from = 500, .visible_below = 900 }, .{ .column = &Panes.items }),
+    } }} };
+    var buf: [512]@import("instance.zig").Instance = undefined;
+    var actions = a11y.ActionSurface.init(1);
+    var scrolls: ScrollState = .{};
+    for ([_]u16{ 400, 600, 400, 600, 900, 400, 600 }, 0..) |w, step| {
+        var b = kit.DrawBuilder.init(&buf, &theme.LIGHT, ga);
+        _ = try drawWithScroll(app, &.{}, try viewport.ViewportMetrics.desktop(dp(w), 300, 1), &b, &actions, &scrolls);
+        switch (step) {
+            0 => try t.expect(scrolls.scrollBy(500, 30)),
+            1, 3 => {
+                // The narrow pane is retained but is not an active scrollport.
+                try t.expectEqual(capacity, scrolls.count);
+                try t.expect(scrolls.get(500) == null);
+                try t.expectEqual(1, scrolls.dormant_count);
+                for (1..capacity + 1) |id| if (step == 3) try t.expect(scrolls.scrollBy(@intCast(id), 10));
+            },
+            2 => try t.expectEqual(30, scrolls.get(500).?.offset),
+            4 => {
+                // Every pane is dormant. The one that left view earliest is evicted.
+                try t.expectEqual(0, scrolls.count);
+                try t.expectEqual(capacity, scrolls.dormant_count);
+                try t.expect(scrolls.retained(500, 0) == null);
+            },
+            5 => try t.expectEqual(0, scrolls.get(500).?.offset),
+            6 => for (1..capacity + 1) |id| try t.expectEqual(10, scrolls.get(@intCast(id)).?.offset),
+            else => unreachable,
+        }
     }
 }
 
