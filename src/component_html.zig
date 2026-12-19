@@ -558,9 +558,9 @@ fn styles(app: ui.App, out: *Writer, children: []const ui.Node, cursor: *Cursor)
             if (item.layout) |layout| {
                 try writeLayout(out, key, role, layout);
                 if (layout.slides) |slides| try slideStyles(out, key, slides, switch (item.node) {
-                    .row, .column => |items| items.len,
-                    else => 0,
-                }, (app.tokens orelse ui.Tokens{}).accent);
+                    .row, .column => |items| items,
+                    else => &.{},
+                }, cursor.*, (app.tokens orelse ui.Tokens{}).accent);
                 try writeVisibility(out, key, layout);
             }
         }
@@ -586,7 +586,51 @@ fn slideState(out: *Writer, index: usize, active: bool) !void {
     });
 }
 
-fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, count: usize, accent: u32) !void {
+fn slideKeyframes(out: *Writer, name: Cursor, group: ?usize, choice: usize, n: usize) !void {
+    try out.print("@keyframes burin-cycle-{d}-{d}", .{ name.scope, name.ordinal });
+    if (group) |ordinal| try out.print("-{d}", .{ordinal});
+    try out.print("-{d}{{", .{choice});
+    for (0..n + 1) |i| {
+        const percent = @as(f64, @floatFromInt(100 * i)) / @as(f64, @floatFromInt(n));
+        const current = (i + choice / 2) % n;
+        try out.print("{d}%{{--burin-step:{d};", .{ percent, current });
+        // Only the outgoing and incoming layers change at a tick.
+        // Visibility also removes nested links from the tab order.
+        try slideState(out, (current + n - 1) % n, false);
+        try slideState(out, current, true);
+        try out.writeAll("}");
+    }
+    try out.writeAll("}");
+}
+
+/// Emits the clock choices for every dot group below the clock. Each group
+/// names its own timelines, so a group choosing the slide another group
+/// had checked still restarts the clock.
+fn slideChoices(out: *Writer, key: Cursor, n: usize, children: []const ui.Node, cursor: *Cursor) !void {
+    for (children) |child| {
+        const item = cursor.next(child);
+        if (item.layout) |layout| if (layout.slides) |slides| if (slides == .dots) {
+            const group = item.key.?.ordinal;
+            for (0..2 * n) |choice| {
+                try styleSelector(out, key);
+                try out.print(":has([data-burin-style=\"{d}-{d}\"] input[data-burin-slide][value=\"{d}\"]:checked){{--burin-step:{d};animation-name:burin-cycle-{d}-{d}-{d}-{d};", .{ key.scope, group, choice, choice / 2, key.scope, key.ordinal, group, choice });
+                try slideState(out, choice / 2, true);
+                try out.writeAll("}");
+                try slideKeyframes(out, key, group, choice, n);
+            }
+        };
+        switch (item.node) {
+            .row, .column, .card, .list, .list_row => |items| try slideChoices(out, key, n, items, cursor),
+            .fragment => |f| try slideChoices(out, key, n, f.children, cursor),
+            .form => |form| try slideChoices(out, key, n, form.children, cursor),
+            .disclosure => |disclosure| try slideChoices(out, key, n, disclosure.children, cursor),
+            else => {},
+        }
+    }
+}
+
+fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, children: []const ui.Node, cursor: Cursor, accent: u32) !void {
+    const count = children.len;
     switch (slides) {
         .clock => |clock| {
             // Styles for all pages share one stylesheet. Keyframe names must
@@ -604,24 +648,9 @@ fn slideStyles(out: *Writer, key: Cursor, slides: ui.Slides, count: usize, accen
             try out.writeAll(":not(:has(input[data-burin-slide]:checked)){--burin-step:0;");
             try slideState(out, 0, true);
             try out.writeAll("}");
-            for (0..2 * n) |choice| {
-                try styleSelector(out, key);
-                try out.print(":has(input[data-burin-slide][value=\"{d}\"]:checked){{--burin-step:{d};animation-name:burin-cycle-{d}-{d}-{d};", .{ choice, choice / 2, key.scope, key.ordinal, choice });
-                try slideState(out, choice / 2, true);
-                try out.writeAll("}");
-                try out.print("@keyframes burin-cycle-{d}-{d}-{d}{{", .{ key.scope, key.ordinal, choice });
-                for (0..n + 1) |i| {
-                    const percent = @as(f64, @floatFromInt(100 * i)) / @as(f64, @floatFromInt(n));
-                    const current = (i + choice / 2) % n;
-                    try out.print("{d}%{{--burin-step:{d};", .{ percent, current });
-                    // Only the outgoing and incoming layers change at a tick.
-                    // Visibility also removes nested links from the tab order.
-                    try slideState(out, (current + n - 1) % n, false);
-                    try slideState(out, current, true);
-                    try out.writeAll("}");
-                }
-                try out.writeAll("}");
-            }
+            try slideKeyframes(out, key, null, 1, n);
+            var groups = cursor;
+            try slideChoices(out, key, n, children, &groups);
             // Keyboard navigation reflects the actual radio selection. Hold
             // the current frame while focus is inside its interactive content.
             try styleSelector(out, key);
@@ -1411,7 +1440,7 @@ test "script-free slideshow emits a shared clock and stable accessible controls"
     // Two radio banks per dot share one label.
     try t.expectEqual(2, std.mem.count(u8, out.written(), "aria-label=\"A &amp; B\""));
     try stylesheet(app, &out.writer);
-    try t.expect(std.mem.find(u8, out.written(), ":has(input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;") != null);
+    try t.expect(std.mem.find(u8, out.written(), ":has([data-burin-style=\"0-3\"] input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;") != null);
     try t.expect(std.mem.find(u8, out.written(), "transition:opacity") != null);
     const grid = std.mem.find(u8, out.written(), "{display:grid;grid-template-columns:minmax(0,1fr)") orelse return error.MissingGrid;
     const dots = std.mem.find(u8, out.written(), "{display:flex;justify-content:center;gap:0}") orelse return error.MissingDots;
@@ -1450,7 +1479,8 @@ test "slideshow controls are native radios only and preserve style ordinals" {
     defer css.deinit();
     try stylesheet(app, &css.writer);
     for ([_]Text{
-        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;animation-name:burin-cycle-0-1-3;--burin-visibility-1:visible;--burin-pointer-1:auto;}",
+        ".burin [data-burin-style=\"0-1\"]:has([data-burin-style=\"0-2\"] input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;animation-name:burin-cycle-0-1-2-3;--burin-visibility-1:visible;--burin-pointer-1:auto;}",
+        ".burin [data-burin-style=\"0-1\"]:has([data-burin-style=\"0-4\"] input[data-burin-slide][value=\"3\"]:checked){--burin-step:1;animation-name:burin-cycle-0-1-4-3;--burin-visibility-1:visible;--burin-pointer-1:auto;}",
         ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide]:focus-visible){animation:none!important}",
         "[data-burin-style=\"0-3\"]>:nth-child(2){grid-area:1/1;visibility:var(--burin-visibility-1);pointer-events:var(--burin-pointer-1)",
         "[data-burin-style=\"0-4\"]>span:has(:focus-visible){outline:",
@@ -1496,7 +1526,7 @@ test "slide controls ignore same-name fields and image layers keep image choices
     const sheet = css.written();
     for ([_]Text{
         ".burin [data-burin-style=\"0-1\"]:not(:has(input[data-burin-slide]:checked)){--burin-step:0;",
-        ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide][value=\"0\"]:checked){--burin-step:0;",
+        ".burin [data-burin-style=\"0-1\"]:has([data-burin-style=\"0-3\"] input[data-burin-slide][value=\"0\"]:checked){--burin-step:0;",
         ".burin [data-burin-style=\"0-1\"]:has(input[data-burin-slide]:focus-visible){animation:none!important}",
         "[data-burin-style=\"0-2\"]{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:center;gap:0;}",
         "[data-burin-style=\"0-2\"]>:nth-child(1){grid-area:1/1;visibility:var(--burin-visibility-0);pointer-events:var(--burin-pointer-0);width:100%;height:100%;min-height:0;--burin-delta:",
@@ -1513,22 +1543,94 @@ test "slide controls ignore same-name fields and image layers keep image choices
 test "slide clocks keep separate timelines and use wide durations" {
     var css = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer css.deinit();
+    const labels = [_]ui.Node{ .{ .caption = "One" }, .{ .caption = "Two" }, .{ .caption = "Three" }, .{ .caption = "Four" } };
+    const dots = comptime ui.arrange(.{ .slides = .{ .dots = .{} } }, .{ .row = &labels });
     for (0..2) |scope| {
         try slideStyles(&css.writer, .{ .scope = scope, .ordinal = 1 }, .{ .clock = .{
             .count = if (scope == 0) 2 else 4,
             .interval_ms = std.math.maxInt(u32),
-        } }, 0, 0);
+        } }, &.{dots}, .{ .scope = scope, .ordinal = 1 }, 0);
     }
     for ([_]Text{
         "burin-cycle-0-1-1 8589934590ms",
         "burin-cycle-1-1-1 17179869180ms",
-        "[value=\"6\"]:checked){--burin-step:3;animation-name:burin-cycle-1-1-6;",
-        "[value=\"7\"]:checked){--burin-step:3;animation-name:burin-cycle-1-1-7;",
-        "@keyframes burin-cycle-1-1-7{0%{--burin-step:3;",
+        "[data-burin-style=\"1-2\"] input[data-burin-slide][value=\"6\"]:checked){--burin-step:3;animation-name:burin-cycle-1-1-2-6;",
+        "[data-burin-style=\"1-2\"] input[data-burin-slide][value=\"7\"]:checked){--burin-step:3;animation-name:burin-cycle-1-1-2-7;",
+        "@keyframes burin-cycle-1-1-2-7{0%{--burin-step:3;",
         "25%{--burin-step:0;--burin-visibility-3:hidden;--burin-pointer-3:none;--burin-visibility-0:visible;--burin-pointer-0:auto;",
         "100%{--burin-step:3;",
         "@media(prefers-reduced-motion:reduce){.burin [data-burin-style=\"1-1\"]{animation:none!important;--burin-fade:0ms}}",
     }) |rule| try std.testing.expect(std.mem.find(u8, css.written(), rule) != null);
+}
+
+/// The clock timeline a checked slide radio selects, as its animation-name.
+fn slideTimeline(sheet: Text, clock: Text, group: Text, value: usize) !Text {
+    var buf: [256]u8 = undefined;
+    const rule = try std.fmt.bufPrint(&buf, ".burin [data-burin-style=\"{s}\"]:has([data-burin-style=\"{s}\"] input[data-burin-slide][value=\"{d}\"]:checked){{", .{ clock, group, value });
+    try std.testing.expectEqual(1, std.mem.count(u8, sheet, rule));
+    const body = sheet[std.mem.find(u8, sheet, rule).? + rule.len ..];
+    const start = (std.mem.find(u8, body, "animation-name:") orelse return error.MissingTimeline) + "animation-name:".len;
+    const name = body[start..][0..std.mem.findScalar(u8, body[start..], ';').?];
+    // Each timeline has exactly one definition.
+    const keyframes = try std.fmt.bufPrint(&buf, "@keyframes {s}{{", .{name});
+    try std.testing.expectEqual(1, std.mem.count(u8, sheet, keyframes));
+    return name;
+}
+
+test "slide dot groups across a breakpoint restart the one clock with their own timelines" {
+    const labels = [_]ui.Node{ .{ .caption = "One" }, .{ .caption = "Two" }, .{ .caption = "Three" } };
+    const app: ui.App = .{ .name = "Slides", .pages = &.{.{ .title = "Slides", .path = "/", .children = &.{
+        ui.arrange(.{ .slides = .{ .clock = .{ .count = 3 } } }, .{ .column = &.{
+            ui.arrange(.{ .slides = .captions }, .{ .column = &labels }),
+            ui.arrange(.{ .slides = .{ .dots = .{ .initial = 0 } }, .visible_from = 700 }, .{ .row = &labels }),
+            ui.arrange(.{ .slides = .{ .dots = .{} }, .visible_below = 700 }, .{ .row = &labels }),
+        } }),
+    } }} };
+    const t = std.testing;
+    var markup = std.Io.Writer.Allocating.init(t.allocator);
+    defer markup.deinit();
+    _ = try view(app, "/", &markup.writer);
+    const page = markup.written();
+    try t.expectEqual(1, std.mem.count(u8, page, "data-burin-clock="));
+    try t.expect(std.mem.find(u8, page, "<script") == null);
+    // Both groups share one radio name, so a choice in either unchecks the other.
+    try t.expectEqual(12, std.mem.count(u8, page, "<input type=\"radio\" data-burin-slide name=\"burin-slide\""));
+    try t.expectEqual(1, std.mem.count(u8, page, " checked"));
+    const wide = std.mem.find(u8, page, "data-burin-style=\"0-3\" data-burin-layer=\"dots\"") orelse return error.MissingWide;
+    const narrow = std.mem.find(u8, page, "data-burin-style=\"0-4\" data-burin-layer=\"dots\"") orelse return error.MissingNarrow;
+    const checked = std.mem.find(u8, page, "value=\"0\" aria-label=\"One\" checked>").?;
+    try t.expect(wide < checked and checked < narrow);
+
+    var css = std.Io.Writer.Allocating.init(t.allocator);
+    defer css.deinit();
+    try stylesheet(app, &css.writer);
+    const sheet = css.written();
+    try t.expect(std.mem.find(u8, sheet, "@media (min-width:700px)") != null);
+    try t.expect(std.mem.find(u8, sheet, "@media not all and (min-width:700px)") != null);
+    // The one clock declares its period once and no rule matches a radio by value alone.
+    try t.expectEqual(1, std.mem.count(u8, sheet, "animation:burin-cycle-"));
+    try t.expect(std.mem.find(u8, sheet, ":has(input[data-burin-slide][value=") == null);
+
+    // Replay the checked radio: the wide initial choice, a resize while the
+    // clock advances, then repeated clicks on the first dot of each group.
+    // A dot exposes its second bank only while its own group holds the check.
+    const Group = enum { wide, narrow };
+    var held: Group = .wide;
+    var value: usize = 0;
+    var playing = try slideTimeline(sheet, "0-1", "0-3", value);
+    try t.expectEqualStrings("burin-cycle-0-1-3-0", playing);
+    try t.expect(!std.mem.eql(u8, playing, "burin-cycle-0-1-1"));
+    for ([_]Group{ .narrow, .narrow, .narrow, .wide, .wide, .narrow }) |clicked| {
+        value = if (clicked == held) value ^ 1 else 0;
+        held = clicked;
+        const next = try slideTimeline(sheet, "0-1", if (held == .wide) "0-3" else "0-4", value);
+        // A new animation-name is what restarts the CSS clock at this slide.
+        try t.expect(!std.mem.eql(u8, playing, next));
+        var buf: [64]u8 = undefined;
+        const start = try std.fmt.bufPrint(&buf, "@keyframes {s}{{0%{{--burin-step:0;", .{next});
+        try t.expect(std.mem.find(u8, sheet, start) != null);
+        playing = next;
+    }
 }
 
 test "commands add no shell controls and an authored launcher is an ordinary node" {
