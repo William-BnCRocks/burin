@@ -26,7 +26,8 @@ typedef struct {
     GtkWidget *title, *query, *body, *description, *results, *list, *toast, *notice, *announcer;
     guint mode, sequence, timer, key_snooper, announced;
     gint64 last_tick;
-    gboolean syncing, projecting;
+    // Refit: a shorter edit may let the model accept the width it refused.
+    gboolean syncing, projecting, refit;
     // A width deferred while an editor composes, and its one-shot retry.
     int width, pending;
     guint retry;
@@ -121,6 +122,14 @@ static void burin_gtk_record(GObject *buffer, GtkWidget *root, const char *text)
     guint id = GPOINTER_TO_UINT(g_object_get_data(buffer, "burin-id"));
     gsize len = strlen(text);
     gboolean rejected = len > G_MAXUINT32 || !burin_ui_edit(id, text, (uint32_t)len);
+    // Only a shorter accepted edit can free space for a refused width.
+    gsize before = GPOINTER_TO_SIZE(g_object_get_data(buffer, "burin-length"));
+    if (!rejected) g_object_set_data(buffer, "burin-length", GSIZE_TO_POINTER(len));
+    if (!rejected && len < before && view->width && burin_ui_viewport_width() != view->width) {
+        view->refit = TRUE;
+        if (!view->pending) view->pending = view->width;
+        burin_gtk_settle(root);
+    }
     // Keep rejected text editable, but never submit an older accepted value.
     gboolean previous = g_object_get_data(buffer, "burin-rejected") != NULL;
     if (previous != rejected) {
@@ -309,6 +318,8 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
         gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_PASSWORD);
         gtk_entry_set_alignment(GTK_ENTRY(entry), e->align == 1 ? 0.5f : e->align == 2 ? 1.f : 0.f);
         gtk_entry_set_text(GTK_ENTRY(entry), e->value ? e->value : "");
+        g_object_set_data(G_OBJECT(entry), "burin-length",
+                          GSIZE_TO_POINTER(strlen(gtk_entry_get_text(GTK_ENTRY(entry)))));
         gtk_label_set_mnemonic_widget(GTK_LABEL(label), entry);
         gtk_box_pack_start(GTK_BOX(box), label, FALSE, TRUE, 0);
         gtk_box_pack_start(GTK_BOX(box), entry, TRUE, TRUE, 0);
@@ -336,6 +347,7 @@ static GtkWidget *burin_gtk_field(GtkWidget *root, const BurinElement *e, const 
     GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
     gtk_text_buffer_set_text(buffer, e->value ? e->value : "", -1);
     g_object_set_data(G_OBJECT(buffer), "burin-id", GUINT_TO_POINTER(e->id));
+    g_object_set_data(G_OBJECT(buffer), "burin-length", GSIZE_TO_POINTER(e->value ? strlen(e->value) : 0));
     g_signal_connect_object(buffer, "changed", G_CALLBACK(burin_gtk_changed), root, 0);
     burin_gtk_watch(editor, root);
     g_object_set_data(G_OBJECT(box), "burin-buffer", buffer);
@@ -922,9 +934,11 @@ static void burin_gtk_update(BurinGtkView *view, int width, gboolean force) {
         // A breakpoint can remount the editor and discard its preedit. Keep
         // the projection and the model at the last applied width until then.
         gboolean composing = view->width && burin_gtk_composing(view);
-        view->pending = composing && width != view->width ? width : 0;
-        if (composing || width == view->width) return;
+        gboolean retry = width != view->width || view->refit;
+        view->pending = composing && retry ? width : 0;
+        if (composing || !retry) return;
     }
+    view->refit = FALSE;
     view->projecting = TRUE;
     gboolean mount = !view->width;
     view->width = width;
