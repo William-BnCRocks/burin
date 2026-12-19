@@ -20,6 +20,7 @@ View *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 
 static NSString *body;
 static NSString *const rejected = @"Could not save this edit.";
+static NSString *const hidden = @"A hidden field has an edit that could not be saved. Widen the view to correct it.";
 static unsigned rejections;
 
 // Count rejection announcements made through the OS API. Every edit
@@ -100,15 +101,19 @@ static void Press(id button) {
 #endif
 }
 
-static BOOL Rejected(View *host) {
+static BOOL Shown(View *host, NSString *message) {
 #if TARGET_OS_IOS
     for (UILabel *label in All(host, UILabel.class))
-        if (!label.hidden && [label.text isEqual:rejected]) return YES;
+        if (!label.hidden && [label.text isEqual:message]) return YES;
 #else
     for (NSTextField *label in All(host, NSTextField.class))
-        if (!label.hidden && [label.stringValue isEqual:rejected]) return YES;
+        if (!label.hidden && [label.stringValue isEqual:message]) return YES;
 #endif
     return NO;
+}
+
+static BOOL Rejected(View *host) {
+    return Shown(host, rejected);
 }
 
 static NSString *Text(Editor *field) {
@@ -337,8 +342,8 @@ static int Check(void) {
     if (Rejected(host)) return 58;
 
     // A refused draft whose editor leaves the viewport waits for it by field
-    // ID. Meanwhile its form cannot submit the accepted value, while other
-    // edits and choices stay available.
+    // ID. Meanwhile a submit that serializes it explains why it cannot send
+    // the accepted value, while other edits and choices stay available.
     Resize(host, 1000, 90);
     Type(Field(host, @"Inspector"), @"x\ny");
     if (!Rejected(host) || rejections != 3) return 75;
@@ -349,21 +354,19 @@ static int Check(void) {
     if (!Button(host, @"Compact: [x]")) return 77;
     Press(Button(host, @"Compact: [x]"));
     if (!Button(host, @"Compact: [ ]")) return 85;
-    if (Submit(host) || !Rejected(host) || rejections != 4) return 78;
+    if (Submit(host) || !Shown(host, hidden) || rejections != 3) return 78;
+    // A link back to the same page keeps the page and its refused draft.
+    Press(Button(host, @"Sidebar"));
+    if (!Matches(host, 700) || Submit(host) || !Shown(host, hidden)) return 83;
     Resize(host, 1000, 90);
     inspector = Field(host, @"Inspector");
-    if (!Matches(host, 1000) || ![Text(inspector) isEqual:@"x\ny"] || !Rejected(host) || rejections != 4) return 79;
-    if (Submit(host) || rejections != 5) return 80;
+    if (!Matches(host, 1000) || ![Text(inspector) isEqual:@"x\ny"] || !Rejected(host) || rejections != 3) return 79;
+    if (Submit(host) || rejections != 4) return 80;
     Type(inspector, @"gamma");
-    if (Rejected(host)) return 81;
+    if (Rejected(host) || Shown(host, hidden)) return 81;
     if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=gamma&action=save"]) return 82;
-
-    // Navigation, even to the same page, discards a hidden refused draft.
-    Type(Field(host, @"Inspector"), @"x\ny");
+    // Once corrected, hiding the editor blocks nothing.
     Resize(host, 700, 90);
-    Press(Button(host, @"Sidebar"));
-    Resize(host, 1000, 90);
-    if (![Text(Field(host, @"Inspector")) isEqual:@"gamma"] || Rejected(host)) return 83;
     if (!Submit(host) || ![body isEqual:@"workspace=main&draft=alpha&note=gamma&action=save"]) return 84;
     rejections = 0;
 

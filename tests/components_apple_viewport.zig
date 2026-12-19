@@ -2,6 +2,7 @@ const ui = @import("burin").ui;
 
 // More records than one projection holds, so the account page refuses every
 // width from 900. The report page fits there and shows a wide-only link.
+// Both account forms post to the same endpoint.
 const rows = blk: {
     @setEvalBranchQuota(10_000);
     var nodes: [2100]ui.Node = undefined;
@@ -22,9 +23,14 @@ pub const app: ui.App = .{
                 .{ .submit = .{ .id = 3, .label = "Save", .name = "action", .value = "save" } },
             } } },
             .{ .link = .{ .id = 4, .label = "Report", .path = "/report" } },
+            .{ .form = .{ .action = "/save", .children = &.{
+                .{ .input = .{ .id = 6, .name = "code", .label = "Code" } },
+                .{ .submit = .{ .id = 7, .label = "Send", .name = "action", .value = "send" } },
+            } } },
             ui.arrange(.{ .visible_from = 900 }, .{ .column = &rows }),
         } },
         .{ .path = "/report", .title = "Report", .children = &.{
+            .{ .link = .{ .id = 8, .label = "Account", .path = "/" } },
             ui.arrange(.{ .visible_from = 900 }, .{ .column = &.{
                 .{ .link = .{ .id = 5, .label = "Details", .path = "/" } },
             } }),

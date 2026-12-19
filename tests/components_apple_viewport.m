@@ -18,6 +18,8 @@ typedef NSSecureTextField Secure;
 View *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 
 static NSString *body;
+static NSString *const rejected = @"Could not save this edit.";
+static NSString *const hidden = @"A hidden field has an edit that could not be saved. Widen the view to correct it.";
 
 static void Collect(View *view, Class kind, NSMutableArray *out) {
     if ([view isKindOfClass:kind]) [out addObject:view];
@@ -77,6 +79,24 @@ static BOOL Submit(View *host) {
     body = nil;
     Press(Button(host, @"Save"));
     return body != nil;
+}
+
+static void Type(Editor *field, NSString *text) {
+#if TARGET_OS_IOS
+    field.text = text;
+    [field.delegate textViewDidChange:field];
+#else
+    field.string = text;
+    [field didChangeText];
+#endif
+}
+
+static NSString *Text(Editor *field) {
+#if TARGET_OS_IOS
+    return field.text;
+#else
+    return field.string;
+#endif
 }
 
 static void Resize(View *host, CGFloat width, CGFloat height) {
@@ -211,6 +231,24 @@ static int Check(void) {
         if (!Submit(host) || ![body isEqual:@"pin=56789&note=&action=save"]) return 32;
         Resize(host, 700, 200);
     }
+
+    // Two forms post to the same endpoint. A hidden refused draft blocks only
+    // the submit that serializes it; the other form still sends its fields.
+    Type(Labelled(host, [Editor class], @"Note"), @"x\ny");
+    if (!Shown(host, rejected)) return 50;
+    Resize(host, 500, 200);
+    if (Labelled(host, [Editor class], @"Note") || Submit(host) || !Shown(host, hidden)) return 51;
+    Type(Labelled(host, [Editor class], @"Code"), @"42");
+    body = nil;
+    Press(Button(host, @"Send"));
+    if (![body isEqual:@"code=42&action=send"] || Shown(host, hidden)) return 52;
+    // Leaving the page retires the hidden draft, as navigation clears the PIN.
+    Press(Button(host, @"Report"));
+    Press(Button(host, @"Account"));
+    Resize(host, 700, 200);
+    Editor *note = Labelled(host, [Editor class], @"Note");
+    if (!note || ![Text(note) isEqual:@""] || Shown(host, rejected)) return 53;
+    if (!Submit(host) || ![body isEqual:@"pin=&note=&action=save"]) return 54;
 
     // A refused width keeps the mounted page and the model's width. Another
     // page is offered that width again and shows its wide-only control.

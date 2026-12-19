@@ -115,12 +115,9 @@ static NSString *SecureValue(NSSecureTextField *field) {
     NSMutableArray<NSSecureTextField *> *_secureFields;
     NSMutableSet<NSSecureTextField *> *_rejectedSecure;
     // Refused drafts of hidden editors by field ID, until they return, the
-    // user corrects them or navigation leaves the page.
+    // user corrects them or the page changes.
     NSMutableDictionary<NSNumber *, NSString *> *_dormant;
-    // Form action by editor and submit ID, and link IDs, kept for hidden
-    // controls until navigation.
-    NSMutableDictionary<NSNumber *, NSString *> *_forms;
-    NSMutableSet<NSNumber *> *_links;
+    NSString *_pagePath;
     BOOL _showingEditError;
     BurinSnapshot *_snapshot;
     NSStackView *_page;
@@ -136,8 +133,6 @@ static NSString *SecureValue(NSSecureTextField *field) {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.wantsLayer = YES;
     _dormant = [NSMutableDictionary dictionary];
-    _forms = [NSMutableDictionary dictionary];
-    _links = [NSMutableSet set];
     _composed = [NSMutableSet set];
     _error = [NSTextField wrappingLabelWithString:@""];
     _error.textColor = NSColor.systemRedColor;
@@ -277,11 +272,13 @@ static NSString *SecureValue(NSSecureTextField *field) {
     for (NSSecureTextField *field in _rejectedSecure) _dormant[@(field.tag)] = [SecureValue(field) copy];
     [self render];
     NSView *target = nil;
+    BOOL returned = NO;
     for (BurinEditor *field in _fields) {
         NSString *draft = _dormant[@(field.elementID)];
         if (draft) {
             field.string = draft;
             [_rejectedFields addObject:field];
+            returned = YES;
             [_dormant removeObjectForKey:@(field.elementID)];
         }
         if (_focusTarget && field.elementID == _focusTarget) target = field;
@@ -291,11 +288,13 @@ static NSString *SecureValue(NSSecureTextField *field) {
         if (draft) {
             field.stringValue = draft;
             [_rejectedSecure addObject:field];
+            returned = YES;
             [_dormant removeObjectForKey:@(field.tag)];
         }
         if (_focusTarget && field.tag == _focusTarget) target = field;
     }
-    if (_rejectedFields.count && !_showingEditError) [self showRefusal:NO];
+    // A returning draft replaces any message about it being hidden.
+    if (returned || (_rejectedFields.count && !_showingEditError)) [self showRefusal:NO];
     // A hidden target is remembered until another control takes focus.
     if (!target || ![self.window makeFirstResponder:target]) return;
     NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
@@ -356,10 +355,11 @@ static NSString *SecureValue(NSSecureTextField *field) {
     _showingEditError = YES;
 }
 
-// A hidden refused draft blocks submissions of its form, whose body would
-// carry the accepted value instead. Other actions stay available.
-- (BOOL)dormantRefusalIn:(NSString *)form {
-    for (NSNumber *field in _dormant) if ([_forms[field] isEqual:form]) return YES;
+// A hidden refused draft blocks only a submit whose form serializes that
+// editor, which would send its accepted value. Other actions stay available.
+- (BOOL)submitUsesHiddenRefusal:(uint32_t)identity {
+    for (NSNumber *field in _dormant)
+        if (burin_ui_submits_editor(identity, field.unsignedIntValue)) return YES;
     return NO;
 }
 
@@ -436,20 +436,14 @@ static NSString *SecureValue(NSSecureTextField *field) {
             return;
         }
     }
-    [self feedback:nil];
-    int result = burin_ui_activate(identity);
-    NSString *form = _forms[@(identity)];
-    if ((result == 2 || result == 3) && form && [self dormantRefusalIn:form]) {
-        [self showRefusal:YES];
+    if ([self submitUsesHiddenRefusal:identity]) {
+        [self feedback:@"A hidden field has an edit that could not be saved. Widen the view to correct it."];
+        _showingEditError = YES;
         return;
     }
+    [self feedback:nil];
+    int result = burin_ui_activate(identity);
     if (result == 1) {
-        // Navigation, even to the same page, retires the drafts it refused.
-        if ([_links containsObject:@(identity)]) {
-            [_dormant removeAllObjects];
-            [_forms removeAllObjects];
-            [_links removeAllObjects];
-        }
         _focusTarget = 0;
         [self render];
     } else if (result == 4) [_commands openedFrom:identity];
@@ -472,22 +466,6 @@ static NSString *SecureValue(NSSecureTextField *field) {
         [self feedback:@"Unable to display content."];
         return;
     }
-    NSMutableArray *forms = [NSMutableArray array];
-    for (uint32_t i = 0; i < count; ++i) {
-        BurinElement e = items[i];
-        switch (e.role) {
-            case BURIN_END: [forms removeLastObject]; break;
-            case BURIN_FORM: [forms addObject:String(e.value)]; break;
-            case BURIN_APP: case BURIN_NAV: case BURIN_PAGE: case BURIN_PANEL:
-            case BURIN_COLUMN: case BURIN_ROW: case BURIN_CARD:
-                [forms addObject:forms.lastObject ?: NSNull.null];
-                break;
-            case BURIN_LINK: [_links addObject:@(e.id)]; break;
-            case BURIN_TEXTAREA: case BURIN_SUBMIT:
-                if ([forms.lastObject isKindOfClass:NSString.class]) _forms[@(e.id)] = forms.lastObject;
-                break;
-        }
-    }
     BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
     BOOL sameShell = [_snapshot matchesShell:next];
     if (sameShell && [_snapshot matchesPage:next]) return;
@@ -499,6 +477,12 @@ static NSString *SecureValue(NSSecureTextField *field) {
     NSDictionary *offsets = [_snapshot.pagePath isEqualToString:next.pagePath]
         ? [BurinFlow offsetsIn:_scroll] : nil;
     _snapshot = next;
+    // Refused drafts belong to the page that showed them.
+    NSString *path = nil;
+    for (uint32_t i = 0; i < count && !path; ++i)
+        if (items[i].role == BURIN_PAGE) path = String(items[i].value);
+    if (path != _pagePath && ![path isEqual:_pagePath]) [_dormant removeAllObjects];
+    _pagePath = path;
     // Another projection can fit a width the previous one overflowed.
     if (_refusedWidth) {
         _refusedWidth = 0;
