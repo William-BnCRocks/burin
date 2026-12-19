@@ -290,35 +290,48 @@ class FormData {
 }
 class DOMParser {
     parseFromString(raw) {
-        assert(raw.startsWith("/"));
-        const root = raw === "/slides" ? slides() : page(), doc = new Element("#document", {}, [root]);
+        assert(raw === "" || raw.startsWith("/"));
+        const root = raw === "/slides" ? slides() : raw ? page() : new Element("html"), doc = new Element("#document", {}, [root]);
         doc.documentElement = root;
         return doc;
     }
 }
 const requests = [], frames = [], media = {matches: true};
 let frame;
-// The last request's signal, and whether a response body was read.
-let failure, deadline, signal, read;
+// The last request's signal and response. Responses keep the Fetch contract:
+// ok only for 2xx, with the final URL and whether a redirect was followed.
+let failure, deadline, signal, served;
+function respond(url, body, {status = 200, type = "text/html; charset=utf-8", redirected = false, headers = {}} = {}) {
+    served = new Response(body, {status, headers: {"Content-Type": type, ...headers}});
+    return Object.defineProperties(served, {url: {value: String(url)}, redirected: {value: redirected}});
+}
 async function fetch(url, options) {
     if (typeof url === "string") return null;
     requests.push([options.method, url.pathname + url.search, options.body?.toString()]);
     signal = options.signal;
-    read = false;
-    const text = body => async () => { read = true; return body; };
+    served = undefined;
     if (failure === "timeout") return new Promise((_, reject) => {
         options.signal.addEventListener("abort", () => reject(options.signal.reason));
     });
     if (failure === "lost") throw Error("Connection lost");
-    if (failure === "body") return {headers: new Map([["Content-Type", "text/html"]]),
-        text: async () => { throw Error("Body interrupted"); }};
+    if (failure === "body") return respond(url, new ReadableStream({pull(stream) { stream.error(Error("Body interrupted")); }}));
     if (failure === "rejected" || failure === "redirected")
-        return {headers: new Map(), status: 405, redirected: failure === "redirected", text: text("")};
-    if (failure === "outside") return {headers: new Map([["Content-Type", "text/html"]]), status: 200,
-        url: "http://elsewhere.invalid/page", text: text("/")};
+        return respond(url, "", {status: 405, type: "text/plain", redirected: failure === "redirected"});
+    if (failure === "outside") return respond("http://elsewhere.invalid/page", "/");
+    // An error status can carry a valid script-free document.
+    const [code, moved] = failure?.split(" ") ?? [];
+    if (code >= 400) return respond(url, url.pathname, {status: Number(code), redirected: !!moved});
+    // A partial response whose range alone still parses as a whole page.
+    if (code === "206") return respond(url, url.pathname,
+        {status: 206, headers: {"Content-Range": "bytes 0-" + (url.pathname.length - 1) + "/4096"}});
+    if (code === "204" || code === "205") return respond(url, null, {status: Number(code)});
+    if (failure === "created") return respond(url, url.pathname, {status: 201, type: "Text/HTML; Charset=UTF-8"});
+    if (failure === "empty") return respond(url, "");
+    if (failure === "disguised") return respond(url, url.pathname, {type: "text/plain; charset=utf-8; x=text/html"});
+    if (failure === "see other") return respond(new URL("/done.html", url), "/done.html", {redirected: true});
     if (url.pathname === "/missing.html") throw Error("Missing page");
-    if (url.pathname === "/start.html") url = new URL("/gallery/page.html?x=1", url);
-    return {headers: new Map([["Content-Type", "text/html"]]), url: url.href, text: async () => url.pathname};
+    if (url.pathname === "/start.html") return respond(new URL("/gallery/page.html?x=1", url), "/gallery/page.html", {redirected: true});
+    return respond(url, url.pathname);
 }
 const status = {textContent: ""}, path = {defaultValue: "/start.html", value: "", blur() {}}, sizes = {value: "1440×900, 768×1024, 390×844"};
 const stage = {clientWidth: 3000, clientHeight: 1200, style: {setProperty() {}}, replaceChildren() {}, append() {},
@@ -632,11 +645,22 @@ for (const [method, fault, message] of [
     ["GET", "timeout", /Timed out loading .*try again/],
     ["GET", "lost", /^Connection lost$/],
     ["GET", "outside", /^Choose a local app path\.$/],
+    ["GET", "500", /^The app returned HTTP 500\.$/],
+    ["GET", "empty", /^Expected a script-free Burin document\.$/],
+    ["GET", "disguised", /^The app returned HTTP 200 without an HTML view\.$/],
     ["POST", "timeout", /Timed out loading .*after 5 s/],
     ["POST", "lost", /Connection lost/],
     ["POST", "body", /Body interrupted/],
     ["POST", "rejected", /^The app returned HTTP 405 without an HTML view\.$/],
     ["POST", "redirected", /^The app returned HTTP 405 without an HTML view\. Check whether the submission was processed before sending again\.$/],
+    ["POST", "405", /^The app returned HTTP 405\.$/],
+    ["POST", "422", /^The app returned HTTP 422\. Check whether the submission was processed before sending again\.$/],
+    ["POST", "500", /^The app returned HTTP 500\. Check whether the submission was processed before sending again\.$/],
+    ["POST", "500 redirected", /^The app returned HTTP 500\. Check whether the submission was processed before sending again\.$/],
+    ["POST", "206", /^The app returned HTTP 206\. Check whether the submission was processed before sending again\.$/],
+    ["GET", "206", /^The app returned HTTP 206\.$/],
+    ["POST", "204", /^The app returned HTTP 204\. Check whether the submission was processed before sending again\.$/],
+    ["GET", "205", /^The app returned HTTP 205\.$/],
 ]) {
     const before = requests.length, draft = method + fault;
     type(retained[0], "note", draft);
@@ -651,17 +675,52 @@ for (const [method, fault, message] of [
     await until(() => !deadline);
     failure = undefined;
     assert.match(status.textContent, message);
-    if (method === "POST" && fault !== "rejected") {
+    if (method === "POST" && fault !== "rejected" && fault !== "405") {
         assert.match(status.textContent, /Check whether the submission was processed before sending again/);
         assert.doesNotMatch(status.textContent, /try again/i);
     } else assert.doesNotMatch(status.textContent, /submission/);
     assert.equal(requests.length, before + 1);
     // A response rejected before its body is read is released unread.
     assert(signal.aborted);
-    if (["outside", "rejected", "redirected"].includes(fault)) assert(!read, fault);
+    if (served && fault !== "body" && fault !== "empty") assert(!served.bodyUsed, fault);
     panes().forEach((root, i) => assert.equal(root, retained[i]));
     shown("note", draft);
 }
+// A failed Back keeps the page, its edits, focus and history. A POST that
+// then succeeds through a redirect commits its final route, and Back returns.
+const committed = path.value, middleNote = () => control(retained[1], "note");
+middleNote().focus();
+type(retained[1], "note", "kept");
+failure = "404";
+toolbar["#back"].onclick();
+await until(() => !deadline);
+failure = undefined;
+assert.equal(status.textContent, "The app returned HTTP 404.");
+panes().forEach((root, i) => assert.equal(root, retained[i]));
+shown("note", "kept");
+assert.equal(frames.at(-2).contentDocument.activeElement, middleNote());
+assert.equal(path.value, committed);
+failure = "see other";
+fire(retained[0].querySelector("form"), "submit");
+failure = undefined;
+await loaded(requests.length);
+assert.equal(path.value, "/done.html");
+assert(panes().every((root, i) => root !== retained[i]));
+assert.match(requests.at(-1)[2], /note=kept/);
+toolbar["#back"].onclick();
+await loaded(requests.length);
+assert.deepEqual(requests.at(-1), ["GET", committed, undefined]);
+assert.equal(path.value, committed);
+// A created page whose media type differs only in case and parameters is new.
+const returned = panes();
+type(returned[2], "note", "created");
+failure = "created";
+fire(returned[0].querySelector("form"), "submit");
+failure = undefined;
+await loaded(requests.length);
+assert.deepEqual(requests.at(-1), ["POST", "/save?x=1", "method=&getAttribute=&action=&note=created"]);
+assert.equal(path.value, "/save?x=1");
+assert(panes().every((root, i) => root !== returned[i]));
 
 // Each pane checks its painted slides against what it mounted, so damage is
 // found in any pane, including the first and one where a group shows alone.

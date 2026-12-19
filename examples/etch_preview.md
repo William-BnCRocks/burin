@@ -31,6 +31,10 @@ While a visit is loading, Etch refuses changed field values and restores the
 last accepted state in the affected pane. The footer explains when to retry.
 Focus and slide selection still work. If the request fails or times out,
 the current page keeps its accepted edits and can be edited again immediately.
+A response is a new page only with a 2xx status other than 204, 205 or 206
+(no content or partial content) and a `text/html` media type.
+Any other response, including an HTML error page, fails the visit, Back or
+Refresh in the same way and the status line names its HTTP status.
 A successful visit starts a new document.
 
 Hosts pass the token from `begin` or `follow` back to `commit` or `cancel`,

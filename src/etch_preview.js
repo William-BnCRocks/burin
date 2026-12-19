@@ -322,8 +322,13 @@
             response = await fetch(local(target), {
                 method: post ? "POST" : "GET", body: post ? new URLSearchParams(text(data,size)) : undefined,
                 mode:"same-origin", cache:"no-store", headers:{Accept:"text/html"}, signal: abort.signal});
-            if (!response.headers.get("Content-Type")?.includes("text/html"))
+            // Compare the media type alone, which ignores case and parameters.
+            if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "text/html")
                 throw Error("The app returned HTTP " + response.status + " without an HTML view.");
+            // Only a 2xx response is a new page. An error page leaves this one,
+            // and so does a response without content or with only part of it.
+            if (!response.ok || [204, 205, 206].includes(response.status))
+                throw Error("The app returned HTTP " + response.status + ".");
             const url = local(response.url), raw = await response.text();
             const doc = new DOMParser().parseFromString(raw, "text/html");
             if (!doc.querySelector(".burin") || doc.querySelector("base,script,iframe,object,embed"))
