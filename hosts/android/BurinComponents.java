@@ -1016,7 +1016,8 @@ public final class BurinComponents extends ScrollView {
             return;
         }
         // The mounted page may have refused the width that fits the destination.
-        float width = slot.role == LINK ? logicalWidth() : 0;
+        // Keep the mounted width while the IME is composing, just as fitViewport does.
+        float width = slot.role == LINK && !composing() ? logicalWidth() : 0;
         int action = width > 0 ? activateAtWidth(slot.id, width) : activate(slot.id);
         switch (action) {
             case 0: return;

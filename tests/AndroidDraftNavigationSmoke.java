@@ -5,6 +5,9 @@ import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.widget.EditText;
 import android.widget.TextView;
 
@@ -59,6 +62,37 @@ public final class AndroidDraftNavigationSmoke extends Activity {
         EditText field = pin();
         field.setText(PIN);
         if (field.getError() != null || field.length() != 4) throw new AssertionError("PIN edit");
+    }
+
+    private void checkComposition(EditText note, String stage) {
+        if (find(root, null) != note || !note.hasFocus() || find(root, "PIN") != null
+                || BaseInputConnection.getComposingSpanStart(note.getText()) != 0
+                || BaseInputConnection.getComposingSpanEnd(note.getText()) != note.length())
+            throw new AssertionError(stage + " disturbed composing Note");
+    }
+
+    private void composingAlias() {
+        // The hidden PIN must clear even though Index defers the width change.
+        enterPin();
+        size(800);
+        EditText note = (EditText)find(root, null);
+        note.setShowSoftInputOnFocus(false);
+        if (!note.requestFocus()) throw new AssertionError("Note focus");
+        InputConnection ime = note.onCreateInputConnection(new EditorInfo());
+        ime.setComposingRegion(0, note.length());
+        size(400);
+        checkComposition(note, "resize");
+        click("Index");
+        checkComposition(note, "Index");
+        ime.finishComposingText();
+        size(400);
+        if (note.isAttachedToWindow() || find(root, "Note") != null || pin().length() != 0)
+            throw new AssertionError("pending resize or Index activation failed");
+        size(800);
+        if (find(root, null) != note || !"corrected".contentEquals(note.getText())
+                || BaseInputConnection.getComposingSpanStart(note.getText()) != -1)
+            throw new AssertionError("Note after composition");
+        size(400);
     }
 
     private void retryWidth(boolean returnToWide) {
@@ -202,6 +236,7 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             retryWidth(false);
             click("Home");
             crossWidths();
+            composingAlias();
             android.util.Log.i("BurinSmoke", "Android draft navigation passed");
             finish();
         });
