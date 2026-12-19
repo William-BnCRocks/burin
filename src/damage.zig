@@ -42,22 +42,30 @@ pub const DamageTracker = struct {
     /// Viewport of the last diff or full mark. A different size invalidates
     /// every retained pixel, so the next diff reports full damage.
     last_viewport: ?[2]f32 = null,
+    /// Set by `diffInstancesWithAtlases` when both lists were identical and the
+    /// only damage is atlas users added for lack of a generation baseline, as
+    /// after `markFull`. A renderer that kept its own atlas baseline may skip
+    /// it. Any later rect or full mark clears it.
+    unknown_atlas_only: bool = false,
 
     pub fn reset(self: *DamageTracker) void {
         self.count = 0;
         self.full_damage = false;
+        self.unknown_atlas_only = false;
     }
 
     pub fn markFull(self: *DamageTracker, viewport_w: f32, viewport_h: f32) void {
         self.rects[0] = .{ .x = 0, .y = 0, .w = viewport_w, .h = viewport_h };
         self.count = 1;
         self.full_damage = true;
+        self.unknown_atlas_only = false;
         self.last_viewport = .{ viewport_w, viewport_h };
         // The full frame may come from atlases this tracker never saw.
         self.has_atlas_baseline = false;
     }
 
     pub fn addRect(self: *DamageTracker, raw: RectF, viewport_w: f32, viewport_h: f32) void {
+        self.unknown_atlas_only = false;
         if (self.full_damage) return;
         // An unusable viewport cannot bound the rect, so damage everything.
         if (!(viewport_w >= 0.0 and viewport_w <= std.math.floatMax(f32)) or
@@ -233,6 +241,8 @@ pub const DamageTracker = struct {
         image_atlas_gen: u32,
     ) void {
         const head = self.diffLists(prev, curr, viewport_w, viewport_h);
+        const identical = !self.full_damage and prev.len == curr.len and head == curr.len;
+        const unknown = !self.has_atlas_baseline;
         // Without a baseline (e.g. after markFull) atlas content is unknown.
         const glyph_changed = !self.has_atlas_baseline or self.last_glyph_atlas_gen != glyph_atlas_gen;
         const image_changed = !self.has_atlas_baseline or self.last_image_atlas_gen != image_atlas_gen;
@@ -240,6 +250,7 @@ pub const DamageTracker = struct {
         self.last_glyph_atlas_gen = glyph_atlas_gen;
         self.last_image_atlas_gen = image_atlas_gen;
         self.addOrderedDamage(curr, head, glyph_changed, image_changed, viewport_w, viewport_h);
+        self.unknown_atlas_only = identical and unknown and !self.full_damage;
     }
 
     /// Adds the bounds of every `Kind.glyph` or `Kind.image` instance in `list`
@@ -940,4 +951,47 @@ test "changed atlas content repaints only glass drawn above it in painter order"
     var fresh: DamageTracker = .{};
     fresh.addAtlasDamage(&above, false, true, GlassOracle.W, GlassOracle.H);
     try std.testing.expect(!GlassOracle.covers(&fresh, &left));
+}
+
+test "only an unchanged list without an atlas baseline marks its damage as unknown atlas users" {
+    const quad: instance.Instance = .{ .kind = @backingInt(instance.Kind.image), .rect = .{ 6, 6, 12, 12 }, .fill_rgba = @splat(1) };
+    var moved = quad;
+    moved.rect[0] = 30;
+    const list = [_]instance.Instance{quad};
+    const other = [_]instance.Instance{moved};
+    var tracker: DamageTracker = .{};
+    tracker.markFull(64, 64);
+    try std.testing.expect(!tracker.unknown_atlas_only);
+    tracker.diffInstancesWithAtlases(&list, &list, 64, 64, 1, 2);
+    try std.testing.expect(tracker.unknown_atlas_only);
+    try std.testing.expect(tracker.count > 0);
+    // Once versioned, a new stamp is a known change.
+    tracker.diffInstancesWithAtlases(&list, &list, 64, 64, 1, 3);
+    try std.testing.expect(!tracker.unknown_atlas_only);
+    try std.testing.expect(tracker.count > 0);
+    tracker.diffInstancesWithAtlases(&list, &list, 64, 64, 1, 3);
+    try std.testing.expect(!tracker.unknown_atlas_only and tracker.count == 0);
+
+    tracker.markFull(64, 64);
+    tracker.diffInstancesWithAtlases(&list, &other, 64, 64, 1, 3);
+    try std.testing.expect(!tracker.unknown_atlas_only);
+
+    // Caller damage after the diff, of any kind, is declared.
+    for (0..3) |i| {
+        tracker.markFull(64, 64);
+        tracker.diffInstancesWithAtlases(&list, &list, 64, 64, 1, 3);
+        try std.testing.expect(tracker.unknown_atlas_only);
+        switch (i) {
+            0 => tracker.addRect(.{ .x = 50, .y = 50, .w = 4, .h = 4 }, 64, 64),
+            1 => tracker.addAtlasDamage(&list, false, true, 64, 64),
+            else => tracker.markFull(64, 64),
+        }
+        try std.testing.expect(!tracker.unknown_atlas_only);
+    }
+    tracker.diffInstances(&list, &list, 64, 64);
+    try std.testing.expect(!tracker.unknown_atlas_only);
+    // A resize is full damage, not atlas damage.
+    tracker.markFull(64, 64);
+    tracker.diffInstancesWithAtlases(&list, &list, 32, 32, 1, 3);
+    try std.testing.expect(tracker.full_damage and !tracker.unknown_atlas_only);
 }

@@ -431,6 +431,7 @@ pub fn rasterizeTiledDamageAndUploads(
 ) error{BufferTooSmall}!TiledUploads {
     if (out.len == 0) return error.BufferTooSmall;
     const r = tiledDamage(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels, grid, damage);
+    if (r.skipped) return .{ .tiles = 0, .rects = out[0..0] };
     if (r.all) {
         out[0] = .{ .x0 = 0, .y0 = 0, .x1 = fb.width, .y1 = fb.height };
         return .{ .tiles = r.tiles, .rects = out[0..1] };
@@ -450,8 +451,9 @@ pub fn rasterizeTiledDamageAndUploads(
 }
 
 /// What one tiled call repainted beyond `damage`: everything, or the users of
-/// a glyph or image atlas whose generation or identity changed.
-const Repaint = struct { tiles: u32, all: bool = false, glyphs: bool = false, images: bool = false };
+/// a glyph or image atlas whose generation or identity changed. `skipped`
+/// means `damage` was found redundant and nothing was drawn.
+const Repaint = struct { tiles: u32, all: bool = false, glyphs: bool = false, images: bool = false, skipped: bool = false };
 
 fn tiledDamage(
     fb: *Framebuffer,
@@ -479,6 +481,7 @@ fn tiledDamage(
     const restyled = grid.has_atlas_baseline and
         (grid.last_scale_factor != fb.scale_factor or !std.meta.eql(grid.last_clear, clear_color) or
             (blur_switched and has_backdrop));
+    const had_baseline = grid.has_atlas_baseline;
     grid.has_atlas_baseline = true;
     grid.last_glyph_atlas_gen = cur_glyph_gen;
     grid.last_image_atlas_gen = cur_image_gen;
@@ -492,6 +495,10 @@ fn tiledDamage(
 
     const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed or resized or restyled;
     if (damage.count == 0 and !force_full) return .{ .tiles = 0 };
+    // The tracker re-damages atlas users when it has no generation baseline.
+    // This grid kept its own, and an identical list drawn from the same
+    // atlases repaints the same pixels.
+    if (damage.unknown_atlas_only and had_baseline and !force_full) return .{ .tiles = 0, .skipped = true };
     const repaint: Repaint = .{ .tiles = grid.cols * grid.rows, .all = resized or restyled, .glyphs = glyph_gen_changed, .images = image_gen_changed };
 
     const has_backdrop_blur = real_blur and has_backdrop;
@@ -3505,5 +3512,130 @@ test "tiled uploads follow scale and clear color changes at one physical size" {
     }) |step| {
         try std.testing.expect(RetainedHost.isWhole(try h.frame(&scene, step.scale, step.clear, null, &none)));
         try std.testing.expectEqual(0, (try h.frame(&scene, step.scale, step.clear, null, &none)).rects.len);
+    }
+}
+
+test "an identical frame after a full mark stays idle on the tiled path at every scale" {
+    const gpa = std.testing.allocator;
+    const S = 64;
+    const N = S * S * 4;
+    const bufs = try gpa.alloc(u8, 3 * N);
+    defer gpa.free(bufs);
+    const atlases = try gpa.alloc(image_atlas_mod.ImageAtlas, 2);
+    defer gpa.free(atlases);
+    const grids = try gpa.alloc(spatial_grid.SpatialGrid, 2);
+    defer gpa.free(grids);
+    var uvs: [2][4]f32 = undefined;
+    for (atlases, &uvs, [2][4]u8{ .{ 255, 20, 40, 255 }, .{ 20, 80, 255, 255 } }) |*atlas, *uv, rgba| {
+        atlas.reset();
+        var tex: [4 * 4 * 4]u8 = undefined;
+        for (0..16) |i| @memcpy(tex[i * 4 ..][0..4], &rgba);
+        const e = try atlas.uploadRgba(4, 4, &tex);
+        uv.* = .{ @floatFromInt(e.x), @floatFromInt(e.y), @floatFromInt(e.x + e.w), @floatFromInt(e.y + e.h) };
+    }
+    try std.testing.expectEqualDeep(uvs[0], uvs[1]);
+    // Only identity tells the atlases apart.
+    atlases[1].generation = atlases[0].generation;
+    const image = instance.Instance{ .kind = @backingInt(instance.Kind.image), .rect = .{ 4, 4, 8, 8 }, .radii = uvs[0], .fill_rgba = @splat(1) };
+    const dot = instance.Instance{ .rect = .{ 14, 14, 4, 4 }, .fill_rgba = .{ 1, 1, 0, 1 } };
+    var moved = dot;
+    moved.rect[0] = 16;
+    const list = [_]instance.Instance{ image, dot };
+    const other = [_]instance.Instance{ image, moved };
+
+    const Host = struct {
+        bufs: []u8,
+        grid: *spatial_grid.SpatialGrid,
+        scale: f32,
+        gen: u32,
+        damage: damage_mod.DamageTracker = .{},
+        slots: [8]PixelRect = undefined,
+
+        fn logical(self: *const @This()) f32 {
+            return S / self.scale;
+        }
+        fn diff(self: *@This(), prev: []const instance.Instance, next: []const instance.Instance) void {
+            self.damage.diffInstancesWithAtlases(prev, next, self.logical(), self.logical(), 0, self.gen);
+        }
+        // Copies only the reported rects to the host and checks both copies
+        // against a full raster.
+        fn frame(self: *@This(), next: []const instance.Instance, atlas: *const image_atlas_mod.ImageAtlas) !TiledUploads {
+            var fb = Framebuffer.initScaled(S, S, self.scale, self.bufs[N .. 2 * N]);
+            const up = try rasterizeTiledDamageAndUploads(&fb, next, theme.DARK.bg, null, atlas, null, self.grid, &self.damage, &self.slots);
+            for (up.rects) |r| {
+                for (r.y0..r.y1) |y| @memcpy(self.bufs[(y * S + r.x0) * 4 .. (y * S + r.x1) * 4], fb.pixels[(y * S + r.x0) * 4 .. (y * S + r.x1) * 4]);
+            }
+            var full = Framebuffer.initScaled(S, S, self.scale, self.bufs[2 * N ..]);
+            rasterizeWithAtlases(&full, next, theme.DARK.bg, null, atlas, null);
+            try std.testing.expectEqualSlices(u8, full.pixels, fb.pixels);
+            try std.testing.expectEqualSlices(u8, full.pixels, self.bufs[0..N]);
+            return up;
+        }
+        fn fullFrame(self: *@This(), prev: []const instance.Instance, next: []const instance.Instance, atlas: *const image_atlas_mod.ImageAtlas) !void {
+            self.diff(prev, next);
+            self.damage.markFull(self.logical(), self.logical());
+            const up = try self.frame(next, atlas);
+            try std.testing.expect(up.rects.len == 1 and std.meta.eql(up.rects[0], PixelRect{ .x0 = 0, .y0 = 0, .x1 = S, .y1 = S }));
+        }
+        // The tracker still reports the image for direct conversion.
+        fn declared(self: *@This()) !usize {
+            return (try damagePixelRects(&self.damage, S, S, self.scale, &self.slots)).len;
+        }
+    };
+
+    for ([_]f32{ 1, 1.25, 1.5, 2, 3 }) |scale| {
+        @memset(bufs[0..N], 0);
+        grids[0] = spatial_grid.SpatialGrid.init(S, S);
+        grids[1] = spatial_grid.SpatialGrid.init(S, S);
+        var h: Host = .{ .bufs = bufs, .grid = &grids[0], .scale = scale, .gen = atlases[0].generation };
+
+        // First frame, then the same list, atlas, clear and scale.
+        try h.fullFrame(&list, &list, &atlases[0]);
+        h.diff(&list, &list);
+        try std.testing.expect(h.damage.unknown_atlas_only);
+        try std.testing.expect(try h.declared() > 0);
+        const idle = try h.frame(&list, &atlases[0]);
+        try std.testing.expectEqual(@as(u32, 0), idle.tiles);
+        try std.testing.expectEqual(@as(usize, 0), idle.rects.len);
+        h.diff(&list, &list);
+        try std.testing.expect(!h.damage.unknown_atlas_only);
+        try std.testing.expectEqual(@as(usize, 0), (try h.frame(&list, &atlases[0])).rects.len);
+
+        // Explicit damage on top is uploaded with the image.
+        try h.fullFrame(&list, &list, &atlases[0]);
+        h.diff(&list, &list);
+        h.damage.addRect(.{ .x = 0, .y = 16, .w = 2, .h = 2 }, h.logical(), h.logical());
+        try std.testing.expect(!h.damage.unknown_atlas_only);
+        const extra = try h.frame(&list, &atlases[0]);
+        try std.testing.expectEqual(@as(usize, 2), extra.rects.len);
+        const row: u32 = @intFromFloat(@floor(16 * scale));
+        for (extra.rects) |r| {
+            if (r.x0 == 0 and r.y0 <= row and row < r.y1) break;
+        } else return error.TestExpectedEqual;
+
+        // A raw full mark still repaints everything.
+        h.diff(&list, &list);
+        h.damage.full_damage = true;
+        try std.testing.expect(RetainedHost.isWhole(try h.frame(&list, &atlases[0])));
+
+        // List A, a full frame of B, then A again.
+        try h.fullFrame(&list, &other, &atlases[0]);
+        h.diff(&other, &list);
+        try std.testing.expect(!h.damage.unknown_atlas_only);
+        try std.testing.expect((try h.frame(&list, &atlases[0])).rects.len > 0);
+
+        // Atlas A, a full frame from atlas B with the same generation, then A again.
+        try h.fullFrame(&list, &list, &atlases[1]);
+        h.diff(&list, &list);
+        try std.testing.expect(h.damage.unknown_atlas_only);
+        try std.testing.expect((try h.frame(&list, &atlases[0])).tiles > 0);
+        try std.testing.expect(try h.declared() > 0);
+
+        // A grid without its own atlas baseline cannot skip the image.
+        try h.fullFrame(&list, &list, &atlases[0]);
+        h.grid = &grids[1];
+        h.diff(&list, &list);
+        try std.testing.expect(h.damage.unknown_atlas_only);
+        try std.testing.expect((try h.frame(&list, &atlases[0])).rects.len > 0);
     }
 }
