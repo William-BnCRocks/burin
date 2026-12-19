@@ -942,6 +942,12 @@ pub const State = struct {
     pub fn hasControl(self: *const State, app: App, id: u32) bool {
         return self.visible(app, id) != null;
     }
+    /// The page an internal link opens, without navigating. Null otherwise.
+    pub fn route(self: *const State, app: App, id: u32) ?usize {
+        const hit = self.visible(app, id) orelse return null;
+        if (hit.node != .link or hit.node.link.external) return null;
+        return pageFor(app, hit.node.link.path);
+    }
     fn visible(self: *const State, app: App, id: u32) ?Control {
         return self.lookup(app, id, self.viewport_width);
     }

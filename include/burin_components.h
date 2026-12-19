@@ -28,7 +28,8 @@ typedef struct BurinElement {
 int burin_ui_set_viewport_width(float width);
 // The width the model currently projects with, or zero before any accepted
 // width. Zero from burin_ui_set_viewport_width means unchanged or rejected;
-// compare this with the requested width to tell them apart.
+// compare this with the requested width to tell them apart. Navigation keeps
+// the comparison valid: a page that cannot project at this width is refused.
 float burin_ui_viewport_width(void);
 const BurinElement *burin_ui_elements(uint32_t *count);
 // Parallel to the most recent successful element projection. Copy layout
@@ -58,7 +59,8 @@ int burin_ui_edit(uint32_t id, const char *utf8, uint32_t length);
 int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id);
 // 0 none, 1 rerender after navigation or choice change, 2 open external path, 3 submit,
 // 4 command palette opened: refresh command UI only, opener is command_get(9, 0),
-// -1 invalid action, -2 required field missing, -3 capacity exceeded.
+// -1 invalid action, -2 required field missing, -3 capacity exceeded. A link
+// whose page cannot project at the current width returns -3 and stays put.
 int burin_ui_activate(uint32_t id);
 // On 2 or 3 path is valid until next activation. Body is URL encoded for 3.
 const char *burin_ui_path(void);

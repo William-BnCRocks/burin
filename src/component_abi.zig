@@ -88,6 +88,8 @@ var strings: [512 * 1024]u8 = undefined;
 var pos: usize = 0;
 // Sizes a projection through the same walker without touching any buffer.
 var measuring = false;
+// Measures a page as navigation leaves it, with every password cleared.
+var routing = false;
 
 // The mounted buffers can lag behind native edits. Track the size of the
 // current model separately, until a page or visibility change needs a walk.
@@ -173,7 +175,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
             .link => |l| try link(l, style),
             .textarea => |f| try emit(.textarea, f.id, f.label, state.fieldValue(n), style),
             // Existing platform adapters can project these controls without new ABI tags.
-            .input => |f| try emitStyled(.textarea, .input, f.id, &.{f.label}, state.fieldValue(n), style),
+            .input => |f| try emitStyled(.textarea, .input, f.id, &.{f.label}, if (routing and f.kind == .password) "" else state.fieldValue(n), style),
             .disclosure => |d| {
                 try emitStyled(.title, .disclosure, 0, &.{d.summary}, "", style);
                 try walk(d.children);
@@ -289,6 +291,19 @@ fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
     try project(application);
     projection_fit = .{ .page = state.page, .bytes = pos };
 }
+/// Even same-page navigation clears the passwords it can reach, and IDs are
+/// unique, so every password measures empty: one on another page was cleared
+/// when the host left it. Only the fit record changes, once the page fits.
+fn routes(application: ui.App, page: usize) error{Capacity}!void {
+    const current = state.page;
+    defer {
+        state.page = current;
+        routing = false;
+    }
+    state.page = page;
+    routing = true;
+    try fits(application, state.viewport_width);
+}
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
     build(app) catch {
@@ -394,13 +409,12 @@ fn activate(application: ui.App, id: u32) !c_int {
         try changeField(application, id, null);
         return 1;
     }
+    // A page that cannot project at the current width is refused like a
+    // width, so that width keeps fitting the page it reports for.
+    if (state.route(application, id)) |page| try routes(application, page);
     switch (try state.activate(application, id)) {
         .none => return 0,
-        .navigate => {
-            // Even same-page navigation clears password values.
-            projection_fit = null;
-            return 1;
-        },
+        .navigate => return 1,
         .external => |s| {
             try target(s);
             return 2;
@@ -1084,6 +1098,162 @@ test "draft edits preserve projection capacity across width and page changes" {
     state.page = pages.len;
     try t.expectEqual(0, edit(example, 2, "x", 1));
     try t.expectEqual(0, try resize(example, 900));
+}
+
+const Routed = struct {
+    var text: [1]ui.Node = undefined;
+    var wide: ui.Node = undefined;
+    var next: [2]ui.Node = undefined;
+    var pages: [2]ui.Page = undefined;
+    /// The second page shows `bytes` more text below 800 points. Both pages
+    /// share a panel with a draft and a password.
+    fn tree(bytes: usize) ui.App {
+        @memset(&Oversized.label, 'x');
+        text = .{.{ .text = Oversized.label[0..bytes] }};
+        wide = .{ .column = &text };
+        next = .{ .{ .link = .{ .id = 3, .label = "Back", .path = "/" } }, ui.arrangeRuntime(.{ .visible_below = 800 }, &wide) };
+        pages = .{
+            .{ .path = "/", .title = "Page", .children = &.{.{ .form = .{ .action = "/", .children = &.{
+                .{ .link = .{ .id = 1, .label = "Next", .path = "/next" } },
+                .{ .link = .{ .id = 6, .label = "Home", .path = "/index.html" } },
+                .{ .input = .{ .id = 2, .name = "pin", .label = "Pin", .kind = .password } },
+            } } }} },
+            .{ .path = "/next", .title = "Next", .children = &next },
+        };
+        return .{ .name = "Test", .pages = &pages, .panel = &.{.{ .form = .{ .action = "/", .children = &.{
+            .{ .input = .{ .id = 4, .name = "note", .label = "Note" } },
+            .{ .input = .{ .id = 5, .name = "key", .label = "Key", .kind = .password } },
+        } } }}, .commands = &.{.{ .id = 9, .title = "Go", .action = .{ .activate = 1 } }} };
+    }
+    /// String bytes the second page leaves free at 700 points without text.
+    fn room() usize {
+        const saved = .{ state.page, state.viewport_width, used, pos };
+        defer state.page, state.viewport_width, used, pos = saved;
+        state.page = 1;
+        state.viewport_width = 700;
+        measuring = true;
+        defer measuring = false;
+        project(tree(0)) catch unreachable;
+        return strings.len - pos;
+    }
+};
+
+test "navigation is refused when the page cannot project at the current width" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const room = Routed.room();
+    const c = &command_host.current;
+    // The page text and the panel draft share the pool on the next page. The
+    // panel password is cleared by navigation, so it never counts.
+    for ([_]bool{ false, true }) |command| for ([_]struct { usize, Text, c_int }{ .{ room + 1, "", -3 }, .{ room, "x", -3 }, .{ room, "", 1 } }) |case| {
+        const bytes, const draft, const result = case;
+        burin_ui_reset();
+        const example = Routed.tree(bytes);
+        try t.expectEqual(0, setViewportWidth(example, 700));
+        try t.expectEqual(1, edit(example, 2, "secret", 6));
+        try t.expectEqual(1, edit(example, 5, "hunter2", 7));
+        try t.expectEqual(1, edit(example, 4, draft.ptr, @intCast(draft.len)));
+        try t.expectEqual(1, c.event(example, &state, 1, 0, ""));
+        // A command closes the palette and hands its target to the host.
+        if (command) try t.expectEqual(2, c.event(example, &state, 3, 0, ""));
+        const id: u32 = if (command) c.get(example, 10, 0) else 1;
+        try t.expectEqual(1, id);
+        const mode = c.get(example, 1, 0);
+        const focus = state.focus;
+        try build(example);
+        const records = used;
+        const strings_used = pos;
+        try t.expectEqual(strings_used, fittedBytes().?);
+        var before: [16]Element = undefined;
+        @memcpy(before[0..records], items[0..records]);
+        var text_before: [256]u8 = undefined;
+        @memcpy(text_before[0..strings_used], strings[0..strings_used]);
+
+        try t.expectEqual(result, activationResult(example, id));
+        if (result == 1) {
+            // An exact fit navigates, clears both passwords and keeps the width.
+            try t.expectEqual(1, state.page);
+            try t.expectEqual(0, state.focus);
+            try t.expectEqualStrings("", state.value(2));
+            try t.expectEqualStrings("", state.value(5));
+            try t.expectEqual(strings.len, fittedBytes().?);
+            try t.expectEqual(0, setViewportWidth(example, 700));
+            try t.expectEqual(700, burin_ui_viewport_width());
+            try build(example);
+            try t.expectEqual(strings.len, pos);
+            try t.expectEqual(0, edit(example, 4, "x", 1));
+        } else {
+            // A refused page leaves the mounted page, its state and buffers.
+            try t.expectEqual(0, state.page);
+            try t.expectEqual(focus, state.focus);
+            try t.expectEqualStrings("secret", state.value(2));
+            try t.expectEqualStrings("hunter2", state.value(5));
+            try t.expectEqualStrings(draft, state.value(4));
+            try t.expectEqual(mode, c.get(example, 1, 0));
+            try t.expect(records == used and strings_used == pos and !measuring and !routing);
+            try t.expectEqualSlices(Element, before[0..records], items[0..records]);
+            try t.expectEqualSlices(u8, text_before[0..strings_used], strings[0..strings_used]);
+            // The width and the fit record still describe the mounted page.
+            try t.expectEqual(strings_used, fittedBytes().?);
+            try t.expectEqual(0, try resize(example, 700));
+            try t.expectEqual(700, burin_ui_viewport_width());
+            try t.expectEqual(1, edit(example, 2, "secret!", 7));
+            try t.expectEqual(strings_used + 1, fittedBytes().?);
+            if (draft.len != 0) {
+                // Removing the one extra byte lets the same link navigate.
+                try t.expectEqual(1, edit(example, 4, "", 0));
+                try t.expectEqual(1, activationResult(example, id));
+                try build(example);
+                try t.expectEqual(strings.len, pos);
+            } else {
+                // Where the text is hidden the page fits. Returning to 700
+                // is then refused visibly.
+                try t.expectEqual(0, try resize(example, 900));
+                try t.expectEqual(1, activationResult(example, id));
+                try t.expectEqual(0, setViewportWidth(example, 700));
+                try t.expectEqual(900, burin_ui_viewport_width());
+                try t.expectEqual(0, setViewportWidth(example, 900));
+                try t.expectEqual(900, burin_ui_viewport_width());
+            }
+        }
+        // Going back always fits. A same-page alias clears the passwords
+        // and records the page it projects.
+        try t.expectEqual(1, activationResult(example, 3));
+        try t.expectEqual(1, edit(example, 5, "hunter2", 7));
+        try t.expectEqual(1, edit(example, 2, "secret", 6));
+        try t.expectEqual(1, activationResult(example, 6));
+        try t.expectEqual(0, state.page);
+        try t.expectEqualStrings("", state.value(2));
+        try t.expectEqualStrings("", state.value(5));
+        const known = fittedBytes().?;
+        try build(example);
+        try t.expectEqual(known, pos);
+    };
+}
+
+test "a page without a width navigates only where it can project" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    const Crowded = struct {
+        var nodes: [items.len]ui.Node = @splat(.{ .text = "x" });
+    };
+    Crowded.nodes[0] = .{ .link = .{ .id = 1, .label = "Next", .path = "/next" } };
+    Crowded.nodes[1] = .{ .link = .{ .id = 2, .label = "Home", .path = "/index.html" } };
+    const example: ui.App = .{ .name = "Test", .pages = &.{
+        .{ .path = "/", .title = "Page", .children = &Crowded.nodes },
+        .{ .path = "/next", .title = "Next", .children = &.{.{ .link = .{ .id = 3, .label = "Back", .path = "/" } }} },
+    } };
+    try t.expectError(error.Capacity, build(example));
+    try t.expectEqual(-3, activationResult(example, 2));
+    try t.expectEqual(0, state.page);
+    try t.expectEqual(1, activationResult(example, 1));
+    try t.expectEqual(1, state.page);
+    try build(example);
+    try t.expectEqual(-3, activationResult(example, 3));
+    try t.expectEqual(1, state.page);
+    try t.expectEqual(null, state.viewport_width);
 }
 
 test "the first width is measured even when it hides nothing" {
