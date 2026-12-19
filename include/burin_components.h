@@ -26,6 +26,10 @@ typedef struct BurinElement {
 // A projection exceeding capacity returns zero and preserves the previous
 // width, focus, commands and elements.
 int burin_ui_set_viewport_width(float width);
+// The width the model currently projects with, or zero before any accepted
+// width. Zero from burin_ui_set_viewport_width means unchanged or rejected;
+// compare this with the requested width to tell them apart.
+float burin_ui_viewport_width(void);
 const BurinElement *burin_ui_elements(uint32_t *count);
 // Parallel to the most recent successful element projection. Copy layout
 // records together with the elements before the next call to burin_ui_elements.

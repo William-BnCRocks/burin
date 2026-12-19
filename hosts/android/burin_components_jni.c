@@ -78,6 +78,14 @@ Java_com_burin_ui_BurinComponents_viewport(JNIEnv *env, jclass cls, jfloat width
     return burin_ui_set_viewport_width(width);
 }
 
+// The width the model kept, or zero before any accepted width.
+JNIEXPORT jfloat JNICALL
+Java_com_burin_ui_BurinComponents_acceptedViewport(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return burin_ui_viewport_width();
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_burin_ui_BurinComponents_password(JNIEnv *env, jclass cls, jint id) {
     (void)env;

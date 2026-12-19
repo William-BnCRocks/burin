@@ -248,6 +248,9 @@ fn changed(nodes: []const ui.Node, old: ?f32, width: f32) bool {
 export fn burin_ui_set_viewport_width(width: f32) c_int {
     return setViewportWidth(app, width);
 }
+export fn burin_ui_viewport_width() f32 {
+    return state.viewport_width orelse 0;
+}
 fn setViewportWidth(application: ui.App, width: f32) c_int {
     return resize(application, width) catch 0;
 }
@@ -678,12 +681,16 @@ test "seeded resizes invalidate only visible changes and retain original track i
         try t.expectEqualStrings("Last", std.mem.span(items[3 + offset].text));
     }
     _ = setViewportWidth(example, 299);
+    // Zero also reports an accepted width that kept every group visible.
     try t.expectEqual(0, setViewportWidth(example, 199));
+    try t.expectEqual(199, burin_ui_viewport_width());
     try t.expectEqual(1, setViewportWidth(example, 300));
+    try t.expectEqual(300, burin_ui_viewport_width());
     const old = state.viewport_width;
     for ([_]f32{ 0, -1, std.math.nan(f32), std.math.inf(f32) }) |w| {
         try t.expectEqual(0, burin_ui_set_viewport_width(w));
         try t.expectEqual(old, state.viewport_width);
+        try t.expectEqual(300, burin_ui_viewport_width());
     }
 }
 
@@ -810,6 +817,7 @@ const Oversized = struct {
     fn reject(count: usize, bytes: usize, fit: usize, fit_bytes: usize) !struct { usize, usize } {
         const t = std.testing;
         burin_ui_reset();
+        try t.expectEqual(0, burin_ui_viewport_width());
         const example = tree(count, bytes);
         try t.expectEqual(1, setViewportWidth(example, 400));
         try state.edit(example, 2, "kept");
@@ -831,8 +839,10 @@ const Oversized = struct {
         const palette = .{ c.mode, c.count, c.selected, c.opener, c.activation, c.viewport_width };
 
         try t.expectError(error.Capacity, resize(example, 800));
+        // A retry of the same width is rejected again, not mistaken for applied.
         try t.expectEqual(0, setViewportWidth(example, 800));
         try t.expectEqual(400, state.viewport_width.?);
+        try t.expectEqual(400, burin_ui_viewport_width());
         try t.expectEqual(1, state.focus);
         try t.expectEqualStrings("kept", state.value(2));
         try t.expectEqual(palette, .{ c.mode, c.count, c.selected, c.opener, c.activation, c.viewport_width });
@@ -851,8 +861,10 @@ const Oversized = struct {
         try t.expectEqual(1, try activate(example, 1));
         try state.edit(example, 2, "again");
         try t.expectEqual(0, setViewportWidth(example, 700));
+        try t.expectEqual(700, burin_ui_viewport_width());
         _ = tree(fit, fit_bytes);
         try t.expectEqual(1, setViewportWidth(example, 800));
+        try t.expectEqual(800, burin_ui_viewport_width());
         try build(example);
         const accepted = .{ used, pos };
         try t.expectEqual(ui.Role.end, items[used - 1].role);

@@ -68,6 +68,7 @@ public final class BurinComponents extends ScrollView {
     private static native int activate(int id);
     private static native byte[] payload(boolean body);
     private static native int viewport(float width);
+    private static native float acceptedViewport();
 
     private final Effects effects;
     private final ArrayDeque<Slot> parents = new ArrayDeque<>();
@@ -83,6 +84,9 @@ public final class BurinComponents extends ScrollView {
     // the rendered value is the bound this view's tree was projected with.
     private static float modelWidth = Float.NaN;
     private float renderedWidth = Float.NaN;
+    // A width the model refused because its projection overflowed. It is
+    // retried after a rebuild or at another width, not on every frame.
+    private static float refusedWidth = Float.NaN;
     private boolean resizing;
     // Editors outside the viewport, by ID, with their Editable and selection.
     private final HashMap<Integer, Slot> retained = new HashMap<>();
@@ -810,6 +814,7 @@ public final class BurinComponents extends ScrollView {
         if (fontsPending) restyleFonts();
         // A failed projection is not retried on every frame.
         renderedWidth = modelWidth;
+        refusedWidth = Float.NaN;
         if (ok) {
             // The outer ScrollView survives navigation. Pane offsets are independent.
             if (!java.util.Objects.equals(previousPath, pagePath)) scrollTo(0, 0);
@@ -825,10 +830,16 @@ public final class BurinComponents extends ScrollView {
         }
     }
 
+    // Zero means unchanged or refused, so read back the width the model kept.
     private static int setViewport(float width) {
         int changed = viewport(width);
-        modelWidth = width;
+        float accepted = acceptedViewport();
+        modelWidth = accepted > 0 ? accepted : Float.NaN;
         return changed;
+    }
+
+    private static boolean same(float a, float b) {
+        return a == b || Float.isNaN(a) && Float.isNaN(b);
     }
 
     // Runs before each draw of the active owner. Only a visibility change
@@ -840,11 +851,20 @@ public final class BurinComponents extends ScrollView {
         if (!live(this) || viewportWidth <= 0 || !(density > 0)) return false;
         float width = viewportWidth / density;
         if (width == renderedWidth && width == modelWidth) return false;
-        // A tree projected before any bound was set shows every subtree.
-        boolean unknown = Float.isNaN(renderedWidth) && !Float.isNaN(modelWidth);
+        if (width == refusedWidth && same(renderedWidth, modelWidth)) return false;
         // Compare with this tree's bound if another owner moved the model.
         if (!Float.isNaN(renderedWidth) && renderedWidth != modelWidth) setViewport(renderedWidth);
-        if (setViewport(width) == 0 && !unknown) {
+        // A tree projected before any bound was set shows every subtree, and
+        // one whose bound the model refused cannot be compared either.
+        boolean stale = !same(renderedWidth, modelWidth);
+        boolean changed = setViewport(width) != 0;
+        if (width != modelWidth) {
+            // The model kept its previous width, focus and projection.
+            if (stale) resize(before);
+            refusedWidth = width;
+            return stale;
+        }
+        if (!changed && !stale) {
             renderedWidth = width;
             return false;
         }
