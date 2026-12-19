@@ -133,6 +133,11 @@ static int band(int width) {
     return (width >= 600) + (width >= 900);
 }
 
+static void expect_message(BurinGtkView *view, const char *text) {
+    g_assert_true(gtk_widget_get_visible(view->message));
+    g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(view->message)), ==, text);
+}
+
 static void submit(GtkWidget *root, const char *expected) {
     int before = submitted;
     gtk_button_clicked(GTK_BUTTON(control(root, 4)));
@@ -226,14 +231,49 @@ int main(int argc, char **argv) {
     gtk_widget_grab_focus(control(root, 3));
     check(root, 599, 7);
     g_assert_null(control(root, 3));
+    // The hidden refused draft withholds only the form that submits it.
+    const char *hidden = "Could not save a hidden field. Show it again and shorten the text.";
+    const char *refused = "Could not save the edit. Shorten the text and try again.";
     g_assert_cmpuint(view->rejected, ==, 0);
+    g_assert_cmpuint(g_hash_table_size(view->refused), ==, 1);
+    expect_message(view, hidden);
+    int before = submitted;
+    gtk_button_clicked(GTK_BUTTON(control(root, 4)));
+    g_assert_cmpint(submitted, ==, before);
+    expect_message(view, hidden);
+    check(root, 700, 8);
+    g_assert_null(control(root, 3));
+    gtk_button_clicked(GTK_BUTTON(control(root, 5)));
+    compact = TRUE;
+    check(root, 700, 9);
+    gtk_widget_grab_focus(control(root, 5));
+    key(GTK_WINDOW(window), GDK_KEY_j, GDK_CONTROL_MASK);
+    compact = FALSE;
+    check(root, 700, 10);
+    g_assert_true(gtk_window_get_focus(GTK_WINDOW(window)) == control(root, 5));
+    expect_message(view, hidden);
+    gtk_button_clicked(GTK_BUTTON(control(root, 4)));
+    g_assert_cmpint(submitted, ==, before);
+    // Returning restores the draft and its refusal until it is corrected.
+    check(root, 900, 11);
+    expect_text(control(root, 3), "note\nlocal");
+    g_assert_cmpuint(view->rejected, ==, 1);
+    g_assert_cmpuint(g_hash_table_size(view->refused), ==, 0);
+    expect_message(view, refused);
+    gtk_button_clicked(GTK_BUTTON(control(root, 4)));
+    g_assert_cmpint(submitted, ==, before);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(control(root, 3))), "note", -1);
+    g_assert_cmpuint(view->rejected, ==, 0);
+    g_assert_false(gtk_widget_get_visible(view->message));
+    submit(root, "workspace=main&draft=draft&note=note&action=save");
+    check(root, 599, 12);
     g_assert_false(gtk_widget_get_visible(view->message));
     // A rejected multiline edit must remain editable without entering the model.
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "a\nb", -1);
     gtk_widget_grab_focus(editor);
     uint32_t seed = 17;
     int previous = 599;
-    unsigned expected = 7;
+    unsigned expected = 12;
     for (int i = 0; i < 24; ++i) {
         seed = seed * 1664525u + 1013904223u;
         int width = 500 + (int)(seed % 500);
@@ -243,9 +283,7 @@ int main(int argc, char **argv) {
         previous = width;
         g_assert_true(editor == gtk_window_get_focus(GTK_WINDOW(window)));
         expect_text(editor, "a\nb");
-        g_assert_true(gtk_widget_get_visible(view->message));
-        g_assert_cmpstr(gtk_label_get_text(GTK_LABEL(view->message)), ==,
-                        "Could not save the edit. Shorten the text and try again.");
+        expect_message(view, refused);
     }
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "draft", -1);
 
@@ -340,7 +378,25 @@ int main(int argc, char **argv) {
     burin_gtk_update(view, 599, FALSE);
     g_assert_nonnull(control(root, 2));
     g_assert_false(gtk_widget_get_visible(view->message));
+    // A hidden refused draft retires with its page and with its view.
+    for (int i = 0; i < 2; ++i) {
+        burin_gtk_update(view, 900, FALSE);
+        expect_text(control(root, 3), "note");
+        GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(control(root, 3)));
+        gtk_text_buffer_insert_at_cursor(buffer, "\nmore", -1);
+        burin_gtk_update(view, 599, FALSE);
+        g_assert_cmpuint(g_hash_table_size(view->refused), ==, 1);
+        expect_message(view, hidden);
+        if (i) break;
+        g_free(view->page);
+        view->page = g_strdup("/elsewhere");
+        burin_gtk_update(view, 900, FALSE);
+        g_assert_cmpuint(view->rejected, ==, 0);
+        g_assert_cmpuint(g_hash_table_size(view->refused), ==, 0);
+        g_assert_false(gtk_widget_get_visible(view->message));
+    }
     gtk_widget_destroy(root);
+    g_assert_null(view->refused);
     g_object_unref(root);
     g_free(body);
     g_print("GTK visibility passed (%u projections)\n", projections);

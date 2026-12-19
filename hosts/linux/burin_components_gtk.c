@@ -19,6 +19,9 @@ typedef struct {
     GtkWidget *viewport;
     void (*effect)(int, const char *, const char *);
     guint rejected;
+    // Refused drafts whose editors left the page's projection, by editor ID.
+    GHashTable *refused;
+    char *page;
     GtkWidget *root, *window, *popup, *opener;
     GtkWidget *title, *query, *body, *description, *results, *list, *toast, *notice, *announcer;
     guint mode, sequence, timer, key_snooper, announced;
@@ -97,6 +100,19 @@ static void burin_gtk_style(GtkWidget *widget, const BurinElement *e, const char
         gtk_widget_set_size_request(widget, -1, e->min_height);
 }
 
+static const char *burin_gtk_refusal(const BurinGtkView *view) {
+    if (view->rejected) return "Could not save the edit. Shorten the text and try again.";
+    if (view->refused && g_hash_table_size(view->refused))
+        return "Could not save a hidden field. Show it again and shorten the text.";
+    return NULL;
+}
+
+// Clear secure text before releasing it.
+static void burin_gtk_forget(gpointer text) {
+    for (volatile char *p = text; *p; ++p) *p = 0;
+    g_free(text);
+}
+
 static void burin_gtk_record(GObject *buffer, GtkWidget *root, const char *text) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
     guint id = GPOINTER_TO_UINT(g_object_get_data(buffer, "burin-id"));
@@ -111,7 +127,7 @@ static void burin_gtk_record(GObject *buffer, GtkWidget *root, const char *text)
             view->rejected--;
         g_object_set_data(buffer, "burin-rejected", GINT_TO_POINTER(rejected));
     }
-    burin_gtk_message(view, view->rejected ? "Could not save the edit. Shorten the text and try again." : NULL);
+    burin_gtk_message(view, burin_gtk_refusal(view));
 }
 
 static void burin_gtk_changed(GtkTextBuffer *buffer, GtkWidget *root) {
@@ -127,6 +143,17 @@ static void burin_gtk_password_changed(GtkEntry *entry, GtkWidget *root) {
         burin_gtk_record(G_OBJECT(entry), root, gtk_entry_get_text(entry));
 }
 
+// A hidden refused draft blocks only submissions that include its editor.
+static gboolean burin_gtk_withheld(BurinGtkView *view, guint id) {
+    if (!view->refused) return FALSE;
+    GHashTableIter it;
+    gpointer editor;
+    g_hash_table_iter_init(&it, view->refused);
+    while (g_hash_table_iter_next(&it, &editor, NULL))
+        if (burin_ui_submits_editor(id, GPOINTER_TO_UINT(editor))) return TRUE;
+    return FALSE;
+}
+
 static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
     BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
     if (view->projecting || !gtk_widget_is_ancestor(GTK_WIDGET(button), root))
@@ -135,13 +162,18 @@ static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
     // A refused draft blocks every activation except opening the palette,
     // which never submits or navigates. Only Zig knows which IDs those are.
     if (view->rejected && !burin_ui_is_palette_button(id)) return;
+    if (burin_gtk_withheld(view, id)) {
+        burin_gtk_message(view, burin_gtk_refusal(view));
+        refresh_commands(view);
+        return;
+    }
     int action = burin_ui_activate(id);
     if (view->rejected) {
         // The draft and its error outlive the palette. Never apply another result.
         if (action == 4) refresh_commands(view);
         return;
     }
-    burin_gtk_message(view, NULL);
+    burin_gtk_message(view, burin_gtk_refusal(view));
     if (action == 1) burin_gtk_update(view, view->width, TRUE);
     refresh_commands(view);
     switch (action) {
@@ -180,14 +212,16 @@ static GtkWidget *burin_gtk_label(const char *text, guint align) {
 }
 
 // A retained text buffer can outlive its editor. Retire its edit connection
-// on destruction, even if a queued input event still holds the buffer.
+// on destruction, even if a queued input event still holds the buffer. Keep
+// a refused draft, never its editor, until the page changes.
 static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
     GObject *record;
+    GtkTextBuffer *buffer = NULL;
     if (GTK_IS_ENTRY(editor)) {
         record = G_OBJECT(editor);
         g_signal_handlers_disconnect_by_func(editor, burin_gtk_password_changed, root);
     } else {
-        GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+        buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
         record = G_OBJECT(buffer);
         g_signal_handlers_disconnect_by_func(buffer, burin_gtk_changed, root);
     }
@@ -195,6 +229,49 @@ static void burin_gtk_retire(GtkWidget *editor, GtkWidget *root) {
         BurinGtkView *view = g_object_get_data(G_OBJECT(root), "burin-view");
         g_object_set_data(record, "burin-rejected", NULL);
         if (view && view->rejected) view->rejected--;
+        if (!view || !view->refused) return;
+        char *text;
+        if (buffer) {
+            GtkTextIter start, end;
+            gtk_text_buffer_get_bounds(buffer, &start, &end);
+            text = gtk_text_buffer_get_text(buffer, &start, &end, TRUE);
+        } else {
+            text = g_strdup(gtk_entry_get_text(GTK_ENTRY(editor)));
+        }
+        g_hash_table_replace(view->refused, g_object_get_data(record, "burin-id"), text);
+    }
+}
+
+// Return refused drafts to editors mounted again on the same page.
+static void burin_gtk_restore(BurinGtkView *view, const char *path) {
+    GtkWidget *root = gtk_widget_get_parent(view->scroll);
+    if (!view->refused) return;
+    if (g_strcmp0(path, view->page)) {
+        g_hash_table_remove_all(view->refused);
+        g_free(view->page);
+        view->page = g_strdup(path);
+    }
+    GHashTableIter it;
+    gpointer id, text;
+    g_hash_table_iter_init(&it, view->refused);
+    while (g_hash_table_iter_next(&it, &id, &text)) {
+        GtkWidget *editor = control(view->scroll, GPOINTER_TO_UINT(id));
+        if (!editor) continue;
+        g_hash_table_iter_steal(&it);
+        // Secure text only returns to a secure field.
+        if (GTK_IS_ENTRY(editor) && burin_ui_password(GPOINTER_TO_UINT(id))) {
+            g_signal_handlers_block_by_func(editor, burin_gtk_password_changed, root);
+            gtk_entry_set_text(GTK_ENTRY(editor), text);
+            g_signal_handlers_unblock_by_func(editor, burin_gtk_password_changed, root);
+            burin_gtk_record(G_OBJECT(editor), root, text);
+        } else if (GTK_IS_TEXT_VIEW(editor) && !burin_ui_password(GPOINTER_TO_UINT(id))) {
+            GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor));
+            g_signal_handlers_block_by_func(buffer, burin_gtk_changed, root);
+            gtk_text_buffer_set_text(buffer, text, -1);
+            g_signal_handlers_unblock_by_func(buffer, burin_gtk_changed, root);
+            burin_gtk_record(G_OBJECT(buffer), root, text);
+        }
+        burin_gtk_forget(text);
     }
 }
 
@@ -748,7 +825,7 @@ static GtkWidget *burin_gtk_element(GtkWidget *root, GtkWidget *old, const Burin
 }
 
 static gboolean burin_gtk_project(BurinGtkView *view) {
-    gboolean clear_message = !view->element_count || view->rejected;
+    gboolean clear_message = !view->element_count || burin_gtk_refusal(view);
     GtkWidget *old = gtk_bin_get_child(GTK_BIN(view->viewport));
     uint32_t count = 0;
     const BurinElement *cursor = burin_ui_elements(&count);
@@ -775,8 +852,10 @@ static gboolean burin_gtk_project(BurinGtkView *view) {
                 g_object_set_data_full(G_OBJECT(app), "burin-page-path", g_strdup(path), g_free);
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(view->scroll)), 0);
             }
+            burin_gtk_restore(view, path);
             // Only a successful projection retires a display error or the last refused edit.
-            if (clear_message && !view->rejected) burin_gtk_message(view, NULL);
+            const char *refusal = burin_gtk_refusal(view);
+            if (clear_message || refusal) burin_gtk_message(view, refusal);
             gtk_widget_show_all(view->scroll);
             return same_page;
         }
@@ -1310,12 +1389,20 @@ static void setup_commands(GtkWidget *root, BurinGtkView *v) {
     g_signal_connect(v->list, "row-selected", G_CALLBACK(select_row), v);
 }
 
+static void burin_gtk_destroyed(GtkWidget *root, BurinGtkView *view) {
+    (void)root;
+    g_clear_pointer(&view->refused, g_hash_table_destroy);
+    g_clear_pointer(&view->page, g_free);
+}
+
 GtkWidget *burin_component_view(void (*effect)(int, const char *, const char *)) {
     GtkWidget *root = g_object_new(burin_root_get_type(), NULL);
     BurinGtkView *view = g_new0(BurinGtkView, 1);
     view->last_tick = command_now_ms();
     g_object_set_data_full(G_OBJECT(root), "burin-view", view, g_free);
     view->effect = effect;
+    view->refused = g_hash_table_new_full(NULL, NULL, NULL, burin_gtk_forget);
+    g_signal_connect(root, "destroy", G_CALLBACK(burin_gtk_destroyed), view);
     view->message = burin_gtk_label(NULL, 0);
     gtk_widget_set_no_show_all(view->message, TRUE);
     gtk_style_context_add_class(gtk_widget_get_style_context(view->message), GTK_STYLE_CLASS_ERROR);
