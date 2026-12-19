@@ -9,6 +9,7 @@ typedef UIStackView Stack;
 typedef NSView View;
 typedef NSStackView Stack;
 #endif
+#include <math.h>
 #include "burin_components.h"
 #import "../hosts/apple_component_fonts.h"
 
@@ -21,7 +22,12 @@ View *BurinCreateComponentView(void (^effect)(int, NSString *, NSString *));
 static BurinElement tree[64];
 static BurinLayout layouts[64];
 const BurinLayout *burin_ui_layouts(void) { return layouts; }
-int burin_ui_set_viewport_width(float width) { (void)width; return 0; }
+static float viewportWidth;
+int burin_ui_set_viewport_width(float width) {
+    if (width > 0 && isfinite(width)) viewportWidth = width;
+    return 0; // The fixture has the same elements at every width.
+}
+float burin_ui_viewport_width(void) { return viewportWidth; }
 // The solver itself is tested in Zig. This fixture checks the geometry passed
 // through the host boundary and the resulting native control frames.
 int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t count, float available) {
