@@ -909,6 +909,15 @@ pub const State = struct {
         const hit = self.visible(app, id) orelse return false;
         return hit.node == .palette_button;
     }
+    /// Match activation visibility for the button, but submission includes
+    /// all fields in its form, even those outside the current viewport.
+    pub fn submitsEditor(self: *const State, app: App, submit_id: u32, editor_id: u32) bool {
+        const hit = self.visible(app, submit_id) orelse return false;
+        if (hit.node != .submit) return false;
+        const form = hit.form orelse return false;
+        const editor = find(form.children, editor_id, form, null) orelse return false;
+        return editor.node == .input or editor.node == .textarea;
+    }
     pub fn isChoice(self: *const State, app: App, id: u32) bool {
         const hit = self.visible(app, id) orelse return false;
         return hit.node == .checkbox or hit.node == .select;
@@ -1810,6 +1819,47 @@ test "viewport ranges never hide validation or passwords inside a submittable fo
         const app: App = .{ .name = "Forms", .pages = &.{.{ .path = "/", .title = "Home", .children = case.children }} };
         if (case.err) |err| try t.expectError(err, validate(app)) else try validate(app);
     }
+}
+
+test "submit membership follows the active form even for dormant editors" {
+    const t = std.testing;
+    const page = [_]Node{
+        .{ .form = .{ .action = "/save", .children = &.{
+            arrange(.{ .visible_from = 600 }, .{ .column = &.{
+                .{ .input = .{ .id = 1, .name = "title", .label = "Title" } },
+                .{ .submit = .{ .id = 2, .name = "save", .value = "wide", .label = "Save" } },
+            } }),
+            .{ .disclosure = .{ .summary = "Actions", .children = &.{
+                .{ .submit = .{ .id = 3, .name = "save", .value = "all", .label = "Save all" } },
+            } } },
+            .{ .checkbox = .{ .id = 4, .name = "notify", .label = "Notify" } },
+            .{ .palette_button = .{ .id = 5, .label = "Commands" } },
+        } } },
+    };
+    const cmds = [_]Command{.{ .id = 1, .title = "Save", .action = .{ .activate = 7 } }};
+    const app: App = .{ .name = "Forms", .commands = &cmds, .pages = &.{
+        .{ .path = "/", .title = "Home", .children = &page },
+        .{ .path = "/other", .title = "Other", .children = &.{} },
+    }, .panel = &.{.{ .form = .{ .action = "/save", .children = &.{
+        .{ .textarea = .{ .id = 6, .name = "body", .label = "Body" } },
+        .{ .submit = .{ .id = 7, .name = "save", .value = "panel", .label = "Save" } },
+    } } }} };
+    try validate(app);
+    var state: State = .{ .viewport_width = 400 };
+    try t.expect(!state.hasControl(app, 1));
+    // Hosts can expand a disclosure without changing its initial open flag.
+    try t.expect(state.submitsEditor(app, 3, 1));
+    try t.expect(!state.submitsEditor(app, 2, 1));
+    try t.expect(!state.submitsEditor(app, 3, 6));
+    try t.expect(!state.submitsEditor(app, 7, 1));
+    try t.expect(!state.submitsEditor(app, 3, 4));
+    for ([_]u32{ 4, 5, 99 }) |id| try t.expect(!state.submitsEditor(app, id, 1));
+    try t.expect(!state.submitsEditor(app, 3, 99));
+    state.viewport_width = 800;
+    try t.expect(state.submitsEditor(app, 2, 1));
+    state.page = 1;
+    try t.expect(!state.submitsEditor(app, 3, 1));
+    try t.expect(state.submitsEditor(app, 7, 6));
 }
 
 test "apps own every visible control and the app root has no implicit chrome" {

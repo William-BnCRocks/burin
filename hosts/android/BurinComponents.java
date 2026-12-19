@@ -69,6 +69,7 @@ public final class BurinComponents extends ScrollView {
     private native boolean render();
     private static native boolean password(int id);
     private static native boolean edit(int id, byte[] value);
+    private static native boolean submitsEditor(int submitId, int editorId);
     private static native int activate(int id);
     private static native byte[] payload(boolean body);
     private static native int viewport(float width);
@@ -356,8 +357,6 @@ public final class BurinComponents extends ScrollView {
         View view;
         EditText editor;
         boolean refused;
-        // The action of the enclosing form, if any.
-        String form;
         int next;
 
         Slot(int role, int id, String label, String value, int[] style,
@@ -947,7 +946,7 @@ public final class BurinComponents extends ScrollView {
     }
 
     // Hidden editors leave without reserving space and return with their
-    // text, selection and refused edit. Only visible edits block actions.
+    // text, selection and refused edit. Hidden refusals block their own form submission.
     private void resize(View before) {
         View focus = findFocus();
         if (before != null && mounted(before) && getRootView().findFocus() == null)
@@ -997,14 +996,14 @@ public final class BurinComponents extends ScrollView {
             field.setError("Could not save this edit.");
             return;
         }
-        int action = activate(slot.id);
         // A refused draft the viewport hid still belongs to its form. Never
         // submit the last saved value in its place. Other actions proceed.
-        if ((action == 3 || action == 2 && slot.role == SUBMIT) && hiddenRefusal(slot.form)) {
+        if (slot.role == SUBMIT && hiddenRefusal(slot.id)) {
             Toast.makeText(getContext(), "A hidden field could not be saved.",
                     Toast.LENGTH_LONG).show();
             return;
         }
+        int action = activate(slot.id);
         switch (action) {
             case 0: return;
             case 1:
@@ -1029,16 +1028,10 @@ public final class BurinComponents extends ScrollView {
         }
     }
 
-    private boolean hiddenRefusal(String form) {
-        if (form == null) return false;
+    private boolean hiddenRefusal(int submitId) {
         for (Slot slot : retained.values())
-            if (slot.refused && form.equals(slot.form) && !mounted(slot.editor)) return true;
+            if (slot.refused && !mounted(slot.editor) && submitsEditor(submitId, slot.id)) return true;
         return false;
-    }
-
-    private String enclosingForm() {
-        for (Slot parent : parents) if (parent.role == FORM) return parent.value;
-        return null;
     }
 
     private int dp(int points) {
@@ -1245,7 +1238,6 @@ public final class BurinComponents extends ScrollView {
             return;
         }
         Slot slot = new Slot(role, id, label, data, s, family, registered);
-        slot.form = enclosingForm();
         switch (role) {
             case APP: case NAV: case PAGE: case PANEL: case COLUMN: case ROW: case CARD: case FORM:
                 if (s[ARRANGED] != 0) {

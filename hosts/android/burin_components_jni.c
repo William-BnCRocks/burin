@@ -105,6 +105,13 @@ Java_com_burin_ui_BurinComponents_edit(JNIEnv *env, jclass cls, jint id, jbyteAr
     return ok != 0;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_burin_ui_BurinComponents_submitsEditor(JNIEnv *env, jclass cls, jint submit_id, jint editor_id) {
+    (void)env;
+    (void)cls;
+    return burin_ui_submits_editor((uint32_t)submit_id, (uint32_t)editor_id) != 0;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_burin_ui_BurinComponents_activate(JNIEnv *env, jclass cls, jint id) {
     (void)env;

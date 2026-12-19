@@ -53,6 +53,9 @@ int burin_ui_distribute(const BurinLayout *children, float *sizes, uint32_t coun
 int burin_ui_password(uint32_t id);
 // Nonzero on success. Pass byte count, no NUL required.
 int burin_ui_edit(uint32_t id, const char *utf8, uint32_t length);
+// Nonzero if this active submit includes the editor, even when the viewport
+// hides the editor. Does not activate the control or change path or body.
+int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id);
 // 0 none, 1 rerender after navigation or choice change, 2 open external path, 3 submit,
 // 4 command palette opened: refresh command UI only, opener is command_get(9, 0),
 // -1 invalid action, -2 required field missing, -3 capacity exceeded.

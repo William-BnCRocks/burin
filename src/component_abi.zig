@@ -364,6 +364,9 @@ fn activate(application: ui.App, id: u32) !c_int {
         },
     }
 }
+export fn burin_ui_submits_editor(submit_id: u32, editor_id: u32) c_int {
+    return @intFromBool(state.submitsEditor(app, submit_id, editor_id));
+}
 export fn burin_ui_activate(id: u32) c_int {
     path[0] = 0;
     body[0] = 0;
@@ -442,6 +445,9 @@ test "Postmark widget stream, styles and browser-compatible form submission" {
     try t.expectEqual(@as(c_int, 0), burin_ui_edit(4, "\xff", 1));
     try t.expectEqual(@as(c_int, 1), burin_ui_activate(2));
     try t.expectEqual(@as(c_int, 3), burin_ui_activate(6));
+    try t.expectEqual(@as(c_int, 1), burin_ui_submits_editor(5, 4));
+    try t.expectEqual(@as(c_int, 0), burin_ui_submits_editor(3, 4));
+    try t.expectEqual(@as(u32, 6), state.focus);
     try t.expectEqualStrings("/messages", std.mem.span(burin_ui_path()));
     try t.expectEqualStrings("body=Caf%C3%A9+%2B%26%0D%0A%E7%8C%AB&intent=send", std.mem.span(burin_ui_body()));
     try t.expectEqual(@as(c_int, 2), burin_ui_activate(3));

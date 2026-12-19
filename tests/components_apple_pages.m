@@ -59,6 +59,11 @@ static BOOL Projected(uint32_t id) {
 }
 // Only the ID marks the palette button. Label and role are never consulted.
 static uint32_t paletteButton = 78;
+int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
+    (void)submit_id;
+    (void)editor_id;
+    return 0;
+}
 int burin_ui_activate(uint32_t id) {
     ++calls;
     if (!Projected(id)) return -1;

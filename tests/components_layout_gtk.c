@@ -59,6 +59,11 @@ int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
 }
 const char *burin_ui_path(void) { return NULL; }
 const char *burin_ui_body(void) { return NULL; }
+int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
+    (void)submit_id;
+    (void)editor_id;
+    return 0;
+}
 int burin_ui_activate(uint32_t id) {
     if (id == 3) return burin_ui_command_event(1, id, NULL, 0) ? 4 : -1;
     g_assert_cmpuint(id, ==, 2);

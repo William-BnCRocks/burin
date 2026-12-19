@@ -130,6 +130,11 @@ static int palette_button(uint32_t id) {
         if (tree[i].role == BURIN_SUBMIT && tree[i].id == id) return id == 7 || id == 8;
     return 0;
 }
+int burin_ui_submits_editor(uint32_t submit_id, uint32_t editor_id) {
+    (void)submit_id;
+    (void)editor_id;
+    return 0;
+}
 int burin_ui_activate(uint32_t id) {
     if (id == 7 || id == 8) {
         assert(palette_button(id));
