@@ -143,10 +143,12 @@ pub const State = struct {
     pub fn resize(self: *State, app: ui.App, state: *ui.State, width: ?f32) void {
         if (width) |w| if (!std.math.isFinite(w) or w <= 0) return;
         state.setViewportWidth(app, width);
-        if (self.viewport_width == width and self.page == state.page) return;
+        const page_changed = self.page != state.page;
+        if (self.viewport_width == width and !page_changed) return;
+        const old_width = self.viewport_width;
         self.viewport_width = width;
         self.page = state.page;
-        self.visibility_count = 0;
+        if (page_changed) self.visibility_count = 0 else self.keepProjectedReports(app, old_width);
         if (self.activation != 0 and !state.hasControl(app, self.activation)) self.activation = 0;
         if (self.opener != 0 and !state.hasControl(app, self.opener)) self.opener = 0;
         if (self.mode == 1) {
@@ -158,6 +160,20 @@ pub const State = struct {
         } else if (self.mode == 2 and self.get(app, 4, self.selected) == 0) {
             self.selectNext(app, 0, false);
         }
+    }
+
+    /// A width-only change keeps host reports for targets projected at both
+    /// widths. A target that leaves or enters the projection is rebuilt in
+    /// its declared state, so its report no longer applies.
+    fn keepProjectedReports(self: *State, app: ui.App, old_width: ?f32) void {
+        var kept: usize = 0;
+        for (self.visibility[0..self.visibility_count]) |report| {
+            if (ui.State.activationVisibilityAt(app, self.page, report.target, old_width) == null or
+                ui.State.activationVisibilityAt(app, self.page, report.target, self.viewport_width) == null) continue;
+            self.visibility[kept] = report;
+            kept += 1;
+        }
+        self.visibility_count = kept;
     }
 
     fn enabled(self: *const State, app: ui.App, c: Command) bool {
@@ -560,4 +576,64 @@ test "hidden matches cannot crowd out visible commands or restore stale focus" {
     try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
     try t.expectEqual(8, c.activation);
     try t.expectEqual(0, state.focus);
+}
+
+test "width-only resizes keep host visibility reports for targets that stay projected" {
+    const t = std.testing;
+    const more: ui.Node = .{ .disclosure = .{ .summary = "More", .children = &.{.{ .link = .{ .id = 2, .label = "Inner", .path = "/" } }} } };
+    const wide: ui.Node = ui.arrange(.{ .visible_from = 600 }, .{ .column = &.{.{ .disclosure = .{ .summary = "Wide", .children = &.{
+        .{ .link = .{ .id = 5, .label = "Wide", .path = "/" } },
+    } } }} });
+    const app: ui.App = .{ .name = "Test", .navigation = &.{.{ .id = 3, .label = "Home", .path = "/" }}, .pages = &.{
+        .{ .title = "Home", .path = "/", .children = &.{ more, wide } },
+        .{ .title = "Other", .path = "/other", .children = &.{} },
+    }, .commands = &.{
+        .{ .id = 10, .title = "Home", .action = .{ .activate = 3 } },
+        .{ .id = 11, .title = "Inner", .action = .{ .activate = 2 } },
+        .{ .id = 12, .title = "Wide", .action = .{ .activate = 5 } },
+    } };
+    try ui.validate(app);
+
+    // Native hosts render disclosure children until they report otherwise.
+    var state: ui.State = .{};
+    var c: State = .{ .native_projection = true };
+    c.resize(app, &state, 800);
+    try t.expectEqual(1, c.event(app, &state, 10, 2, ""));
+    try t.expectEqual(1, c.event(app, &state, 10, 5, ""));
+    c.resize(app, &state, 700);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(3, c.get(app, 2, 0));
+    try t.expectEqual(1, c.get(app, 4, 0));
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(0, c.get(app, 4, 2));
+    // The new width still excludes a target that leaves the projection, and
+    // its widget comes back in its declared state.
+    c.resize(app, &state, 599);
+    try t.expectEqual(2, c.count);
+    try t.expectEqual(0, c.get(app, 4, 1));
+    c.resize(app, &state, 800);
+    try t.expectEqual(3, c.count);
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(1, c.get(app, 4, 2));
+    // A page change invalidates reports even for a target on every page.
+    try t.expectEqual(1, c.event(app, &state, 10, 3, ""));
+    try t.expectEqual(0, c.get(app, 4, 0));
+    state.page = 1;
+    c.resize(app, &state, 800);
+    try t.expectEqual(1, c.get(app, 4, 0));
+
+    // Browser hosts start from the declared closed state; a user-opened
+    // disclosure keeps its selected command through a width-only resize.
+    state = .{};
+    c = .{};
+    c.resize(app, &state, 800);
+    try t.expectEqual(1, c.event(app, &state, 1, 0, ""));
+    try t.expectEqual(0, c.get(app, 4, 1));
+    try t.expectEqual(1, c.event(app, &state, 11, 2, ""));
+    try t.expectEqual(1, c.event(app, &state, 8, 1, ""));
+    c.resize(app, &state, 700);
+    try t.expectEqual(1, c.selected);
+    try t.expectEqual(1, c.get(app, 4, 1));
+    try t.expectEqual(2, c.event(app, &state, 5, 13, ""));
+    try t.expectEqual(2, c.activation);
 }

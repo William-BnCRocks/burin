@@ -261,7 +261,8 @@ fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
     ui.validate(application) catch return 0;
     const old = state.viewport_width;
     const dirty = changed(application.pages[state.page].children, old, width) or changed(application.panel, old, width);
-    if (dirty) try fits(application, width);
+    // No width has been proven to fit before the first one is accepted.
+    if (dirty or old == null) try fits(application, width);
     command_host.current.resize(application, &state, width);
     return @intFromBool(dirty);
 }
@@ -890,6 +891,41 @@ test "an oversized width is rejected before any mounted state changes" {
     const room = strings.len - bytes;
     try t.expectEqual(strings.len, (try Oversized.reject(1, room + 1, 1, room))[1]);
     try t.expectEqual(strings.len, (try Oversized.reject(1, strings.len, 1, room))[1]);
+}
+
+test "the first width is measured even when it hides nothing" {
+    const t = std.testing;
+    defer burin_ui_reset();
+    const Flat = struct {
+        var texts: [items.len]ui.Node = @splat(.{ .text = "x" });
+        var pages: [1]ui.Page = undefined;
+        fn app(count: usize) ui.App {
+            pages = .{.{ .path = "/", .title = "Page", .children = texts[0..count] }};
+            return .{ .name = "Test", .pages = &pages };
+        }
+    };
+    // APP, PAGE and two END records surround the unconditional texts.
+    const fit = items.len - 4;
+    for ([_]usize{ items.len, fit + 1 }) |count| {
+        burin_ui_reset();
+        const example = Flat.app(count);
+        try t.expectError(error.Capacity, resize(example, 800));
+        try t.expectEqual(0, setViewportWidth(example, 800));
+        try t.expectEqual(0, burin_ui_viewport_width());
+        try t.expectEqual(null, command_host.current.viewport_width);
+        try t.expectError(error.Capacity, build(example));
+
+        // A fitting tree accepts the width without asking for a new projection.
+        const fitting = Flat.app(fit);
+        try t.expectEqual(0, setViewportWidth(fitting, 800));
+        try t.expectEqual(800, burin_ui_viewport_width());
+        try t.expectEqual(800, command_host.current.viewport_width.?);
+        try t.expectEqual(0, setViewportWidth(fitting, 700));
+        try t.expectEqual(700, burin_ui_viewport_width());
+        try build(fitting);
+        try t.expectEqual(items.len, used);
+        try t.expectEqual(ui.Role.end, items[used - 1].role);
+    }
 }
 
 test "bare apps project only authored content and opt-in name text" {
