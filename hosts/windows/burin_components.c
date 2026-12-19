@@ -71,7 +71,8 @@ typedef struct {
     BOOL building, restoring, updating;
     HWND editor, next_focus;
     // The editor whose native message is running, and whether it changed.
-    HWND editing;
+    // An editor whose composition ended while a projection was being built.
+    HWND editing, ended;
     BOOL changed;
     Draft *drafts;
     unsigned draft_count;
@@ -214,7 +215,7 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (now && msg == WM_IME_ENDCOMPOSITION) {
         now->composing = FALSE;
         now->dirty = changed = TRUE;
-    }
+    } else if (msg == WM_IME_ENDCOMPOSITION && view->building) view->ended = h;
     view->editing = prior;
     view->changed = prior == h ? prior_changed || changed : prior_changed;
     if (now && changed && prior != h && !now->composing) save_edit(now);
@@ -826,6 +827,18 @@ static void error(View *v, LPCWSTR message) {
     MessageBoxW(v->window, message, L"Burin", MB_OK | MB_ICONWARNING);
 }
 
+// End a composition that ended during the projection, once, and only for the
+// same editor if it survived into the new tree.
+static void end_composition(View *v) {
+    HWND h = v->ended;
+    v->ended = NULL;
+    Item *it = current_item(v, h);
+    if (!it || it->control != h || it->s.role != BURIN_TEXTAREA || !it->composing) return;
+    it->composing = FALSE;
+    it->dirty = TRUE;
+    save_edit(it);
+}
+
 static BOOL project(View *v, BOOL activation) {
     if (!hold_drafts(v)) {
         error(v, L"Could not keep the unsaved text of a field. The layout was not updated.");
@@ -863,6 +876,7 @@ static BOOL project(View *v, BOOL activation) {
     restore_drafts(v);
     fonts(v);
     v->building = FALSE;
+    end_composition(v);
     if (!v->count) {
         command_refresh(v);
         InvalidateRect(v->window, NULL, TRUE);

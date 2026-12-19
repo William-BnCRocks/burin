@@ -17,8 +17,13 @@ static BOOL failing, elsewhere, secure, fail_realloc;
 static const char *other_value;
 static char note_value[64];
 static BurinElement moved[64];
+// An editor whose composition ends while the next projection is measured.
+static HWND end_while_measuring;
 static const BurinElement *count_projection(uint32_t *count) {
     ++projections;
+    HWND end = end_while_measuring;
+    end_while_measuring = NULL;
+    if (end) SendMessageW(end, WM_IME_ENDCOMPOSITION, 0, 0);
     if (mounted) SendMessageW(mounted, WM_SIZE, SIZE_RESTORED, 0);
     const BurinElement *tree = burin_ui_elements(count);
     for (uint32_t i = 0; tree && i < *count; ++i) {
@@ -440,7 +445,11 @@ int main(void) {
     SendMessageW(inspector_draft, WM_IME_STARTCOMPOSITION, 0, 0);
     edit_text(inspector_draft, L"memo");
     assert(current_item(v, inspector_draft)->composing && current_item(v, inspector_draft)->dirty);
-    SendMessageW(inspector_draft, WM_IME_ENDCOMPOSITION, 0, 0);
+    // The composition ends during a projection and commits to the surviving editor.
+    end_while_measuring = inspector_draft;
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    assert(!end_while_measuring && command_target(v, 3) == inspector_draft && !v->ended);
     assert(!current_item(v, inspector_draft)->composing && !current_item(v, inspector_draft)->dirty);
     assert(update_view(v, TRUE));
     check(v, 900, ++expected);
