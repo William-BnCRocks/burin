@@ -14,6 +14,7 @@ static HWND mounted;
 // tree on another page, optionally with its own value for field 3, and may
 // make field 3 secure. The model's own value for field 3 is recorded.
 static BOOL failing, elsewhere, secure, fail_realloc;
+static unsigned failed_reallocs;
 static const char *other_value;
 static char note_value[64];
 static BurinElement moved[64];
@@ -50,7 +51,7 @@ static int warn(LPCWSTR text) {
 #define burin_ui_elements count_projection
 #define MessageBoxW(owner, text, title, flags) ((void)(owner), warn(text))
 #define burin_ui_password(id) (secure && (id) == 3 ? 1 : burin_ui_password(id))
-#define realloc(p, size) (fail_realloc ? NULL : realloc(p, size))
+#define realloc(p, size) (fail_realloc ? (++failed_reallocs, (void *)NULL) : realloc(p, size))
 #include "../hosts/windows/burin_components.c"
 #undef burin_ui_elements
 #undef MessageBoxW
@@ -463,15 +464,35 @@ int main(void) {
     fail_realloc = TRUE;
     resize(v, 600);
     assert(projections == expected && warnings == 3 && wcsstr(warning, L"unsaved text"));
-    assert(current_item(v, inspector_draft)->dirty && !v->draft_count);
+    assert(current_item(v, inspector_draft)->dirty && !v->draft_count && v->stale);
     expect_text(inspector_draft, L"note\r\nkept");
     int sent = submitted;
     SendMessageW(command_target(v, 4), BM_CLICK, 0, 0);
     assert(submitted == sent && warnings == 4 && GetFocus() == inspector_draft);
+    // The model already has the new width, so an ordinary layout in the same
+    // band retries once, without another warning, and keeps the live editor.
+    unsigned failures = failed_reallocs;
+    resize(v, 650);
+    assert(failed_reallocs == failures + 1 && projections == expected && warnings == 4 && v->stale);
+    assert(current_item(v, inspector_draft)->dirty);
+    expect_text(inspector_draft, L"note\r\nkept");
+    // A composing editor is never remounted by a retry.
+    SendMessageW(inspector_draft, WM_IME_STARTCOMPOSITION, 0, 0);
+    resize(v, 640);
+    assert(failed_reallocs == failures + 1 && projections == expected && v->stale);
+    SendMessageW(inspector_draft, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(!current_item(v, inspector_draft)->composing && current_item(v, inspector_draft)->dirty);
+    assert(warnings == 4 && !v->ended);
+    // Once memory is available the next ordinary layout projects and keeps the draft.
     fail_realloc = FALSE;
-    assert(update_view(v, TRUE));
-    check(v, 600, ++expected);
+    resize(v, 620);
+    check(v, 620, ++expected);
+    assert(!v->stale && failed_reallocs == failures + 1);
     assert(!IsWindow(inspector_draft) && v->draft_count == 1);
+    // A link to the same page keeps the dormant refusal.
+    SendMessageW(command_target(v, 1), BM_CLICK, 0, 0);
+    check(v, 620, ++expected);
+    assert(v->draft_count == 1 && warnings == 4 && submitted == sent);
 
     // A failed projection keeps the draft for a retry on the same page.
     failing = TRUE;

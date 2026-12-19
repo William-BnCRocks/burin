@@ -68,7 +68,8 @@ typedef struct {
     WCHAR *page;
     unsigned active;
     int dpi, offset, wheel, width, height;
-    BOOL building, restoring, updating;
+    // Stale when the model's width changed but its projection was not built.
+    BOOL building, restoring, updating, stale;
     HWND editor, next_focus;
     // The editor whose native message is running, and whether it changed.
     // An editor whose composition ended while a projection was being built.
@@ -841,9 +842,11 @@ static void end_composition(View *v) {
 
 static BOOL project(View *v, BOOL activation) {
     if (!hold_drafts(v)) {
-        error(v, L"Could not keep the unsaved text of a field. The layout was not updated.");
+        if (!v->stale) error(v, L"Could not keep the unsaved text of a field. The layout was not updated.");
+        v->stale = TRUE;
         return FALSE;
     }
+    v->stale = FALSE;
     v->building = TRUE;
     View previous = *v;
     HWND restore = activation && v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
@@ -905,8 +908,11 @@ static BOOL update_view(View *v, BOOL force) {
     if (dpi && GetClientRect(v->window, &client) && client.right > 0) {
         changed = burin_ui_set_viewport_width(client.right * 96.0f / dpi);
     }
+    // A stale view retries once per layout, but never remounts a composing editor.
+    BOOL retry = v->stale;
+    for (unsigned i = 0; retry && i < v->count; ++i) retry = !v->items[i].composing;
     BOOL ok = TRUE;
-    if (force || changed) {
+    if (force || changed || retry) {
         ok = project(v, force);
     } else {
         if (dpi && dpi != (UINT)v->dpi) fonts(v);
