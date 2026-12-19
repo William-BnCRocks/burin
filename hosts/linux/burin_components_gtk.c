@@ -179,14 +179,17 @@ static void burin_gtk_clicked(GtkButton *button, GtkWidget *root) {
         refresh_commands(view);
         return;
     }
-    int action = burin_ui_activate(id);
+    // Navigation measures its destination at the root's current allocation
+    // and commits both together. Other actions ignore the width.
+    int width = gtk_widget_get_allocated_width(root);
+    int action = width > 0 ? burin_ui_activate_at_width(id, (float)width) : burin_ui_activate(id);
     if (view->rejected) {
         // The draft and its error outlive the palette. Never apply another result.
         if (action == 4) refresh_commands(view);
         return;
     }
     burin_gtk_message(view, burin_gtk_refusal(view));
-    if (action == 1) burin_gtk_update(view, view->width, TRUE);
+    if (action == 1) burin_gtk_update(view, width > 0 ? width : view->width, TRUE);
     refresh_commands(view);
     switch (action) {
     case 0:

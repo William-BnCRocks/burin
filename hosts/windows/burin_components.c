@@ -929,13 +929,21 @@ static BOOL project(View *v, BOOL activation) {
     return TRUE;
 }
 
-static BOOL update_view(View *v, BOOL force) {
+// The usable logical width. The child client excludes the native scrollbar.
+// WM_SIZE's packed dimensions are truncated and unavailable during creation
+// or DPI changes.
+static BOOL usable_width(View *v, float *width) {
     RECT client;
     UINT dpi = GetDpiForWindow(v->window);
-    // The child client excludes the native scrollbar. WM_SIZE's packed
-    // dimensions are truncated and unavailable during creation or DPI changes.
-    BOOL measured = dpi && GetClientRect(v->window, &client) && client.right > 0;
-    float width = measured ? client.right * 96.0f / dpi : 0;
+    if (!dpi || !GetClientRect(v->window, &client) || client.right <= 0) return FALSE;
+    *width = client.right * 96.0f / dpi;
+    return TRUE;
+}
+
+static BOOL update_view(View *v, BOOL force) {
+    UINT dpi = GetDpiForWindow(v->window);
+    float width = 0;
+    BOOL measured = usable_width(v, &width);
     if (v->building || v->updating) {
         if (measured && width != v->offered) v->deferred = TRUE;
         return TRUE;
@@ -994,7 +1002,10 @@ static void activate(View *v, uint32_t id) {
             return;
         }
     }
-    int action = burin_ui_activate(id);
+    // Navigation measures its destination at the view's current width and
+    // commits both together. Other actions ignore the width.
+    float width;
+    int action = usable_width(v, &width) ? burin_ui_activate_at_width(id, width) : burin_ui_activate(id);
     switch (action) {
     case 0: break;
     case 1: update_view(v, TRUE); break;
