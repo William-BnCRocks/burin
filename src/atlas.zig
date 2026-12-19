@@ -391,7 +391,6 @@ pub const GlyphAtlas = struct {
         const phys_px = self.physicalPxHeight(clamped_px);
         const key: GlyphKey = .{ .codepoint = codepoint, .px_height = clamped_px, .weight = weight, .face_id = if (custom) |f| f.id else 0 };
         if (self.lookup(key)) |existing| return existing;
-        if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
         const face_opt = if (custom) |f| &f.face else self.facePtr(weight);
 
@@ -413,6 +412,8 @@ pub const GlyphAtlas = struct {
         } else {
             return self.getOrRasterizeFace('?', clamped_px, weight, custom);
         }
+        // Checked after fallback resolution so an unsupported scalar can reuse a cached '?'.
+        if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
         var next = self.shelf();
         try next.reserve(w, h);
@@ -1999,4 +2000,28 @@ test "prewarm rejects batches atomically and reuses repeated fallback keys" {
     const last = std.hash.Wyhash.hash(0, std.mem.asBytes(ga));
     try std.testing.expectError(error.AtlasPixelsFull, ga.prewarm(style, request));
     try std.testing.expectEqual(last, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
+}
+
+test "unsupported scalars resolve to a cached fallback without spending a slot" {
+    const ga = try std.testing.allocator.create(GlyphAtlas);
+    defer std.testing.allocator.destroy(ga);
+    ga.initInPlace();
+    const style: TextStyle = .{ .weight = .semibold, .px_height = 14 };
+    ga.entry_count = MAX_GLYPHS - 1;
+    try std.testing.expectEqual(1, try ga.prewarm(style, .{ .codepoints = &.{'🙂'} }));
+    try std.testing.expectEqual(MAX_GLYPHS, ga.entry_count);
+    const q = &ga.entries[MAX_GLYPHS - 1];
+    try std.testing.expectEqual(@as(u21, '?'), q.key.codepoint);
+    const full = std.hash.Wyhash.hash(0, std.mem.asBytes(ga));
+    try std.testing.expectEqual(0, try ga.prewarm(style, .{ .codepoints = &.{ '界', '🙂' } }));
+    for ([_]u21{ '🙂', '界', '?' }) |cp| try std.testing.expectEqual(q, try ga.getOrRasterizeFace(cp, 14, .semibold, null));
+    var buf: [4]instance.Instance = undefined;
+    var n: u32 = 0;
+    try ga.emitTextStyled(&buf, &n, "🙂界", 0, 0, style, null);
+    try std.testing.expectEqual(2, n);
+    try std.testing.expectEqual(full, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
+    try std.testing.expectError(error.AtlasEntriesFull, ga.getOrRasterizeFace('A', 14, .semibold, null));
+    try std.testing.expectError(error.AtlasEntriesFull, ga.getOrRasterizeFace('🙂', 14, .regular, null));
+    try std.testing.expectError(error.AtlasEntriesFull, ga.prewarm(style, .{ .codepoints = &.{'A'} }));
+    try std.testing.expectEqual(full, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
 }

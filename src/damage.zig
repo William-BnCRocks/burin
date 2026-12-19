@@ -53,6 +53,8 @@ pub const DamageTracker = struct {
         self.count = 1;
         self.full_damage = true;
         self.last_viewport = .{ viewport_w, viewport_h };
+        // The full frame may come from atlases this tracker never saw.
+        self.has_atlas_baseline = false;
     }
 
     pub fn addRect(self: *DamageTracker, raw: RectF, viewport_w: f32, viewport_h: f32) void {
@@ -116,8 +118,10 @@ pub const DamageTracker = struct {
         viewport_h: f32,
     ) void {
         const head = self.diffLists(prev, curr, viewport_w, viewport_h);
+        // This frame may draw from atlases this tracker never saw.
+        self.has_atlas_baseline = false;
         // The unchanged leading run has no earlier change to sample.
-        self.invalidateBackdrops(curr[head..], viewport_w, viewport_h);
+        self.addOrderedDamage(curr, head, false, false, viewport_w, viewport_h);
     }
 
     /// Diffs the draw lists and returns the length of the unchanged leading run.
@@ -141,9 +145,19 @@ pub const DamageTracker = struct {
         const min_len = @min(prev.len, curr.len);
         var head: usize = 0;
         while (head < min_len and sameBytes(&prev[head], &curr[head])) head += 1;
+        // Painting follows list order. A builder stamps `z_order` with the list
+        // index, so the trailing run may instead shift it by the length change,
+        // provided every instance in the run shifts alike.
+        const shift = @as(u32, @truncate(curr.len)) -% @as(u32, @truncate(prev.len));
+        var shifted: ?bool = null;
         var tail: usize = 0;
-        while (tail < min_len - head and
-            sameBytes(&prev[prev.len - 1 - tail], &curr[curr.len - 1 - tail])) tail += 1;
+        while (tail < min_len - head) : (tail += 1) {
+            const a = &prev[prev.len - 1 - tail];
+            const b = &curr[curr.len - 1 - tail];
+            const moved = if (sameBytes(a, b)) false else if (sameShifted(a, b, shift)) true else break;
+            if (shifted == null) shifted = moved;
+            if (shifted != moved) break;
+        }
         const old = prev[head .. prev.len - tail];
         const new = curr[head .. curr.len - tail];
         const pairs = @min(old.len, new.len);
@@ -159,18 +173,36 @@ pub const DamageTracker = struct {
     }
 
     /// Real backdrop blur reads pixels around its body, so an unchanged
-    /// glass instance repaints when damage reaches its sampled area. Damage
-    /// only grows, so one pass in draw order also covers stacked glass.
+    /// glass instance repaints when damage drawn before it reaches its sampled
+    /// area. Walks `list` in painter order, adding the users of a changed atlas
+    /// as it meets them. Damage already in the tracker counts from `list[from]`.
     /// Bounded by `list.len` times the rect count.
-    fn invalidateBackdrops(
+    fn addOrderedDamage(
         self: *DamageTracker,
         list: []const instance.Instance,
+        from: usize,
+        glyphs: bool,
+        images: bool,
         viewport_w: f32,
         viewport_h: f32,
     ) void {
-        for (list) |*inst| {
-            if (self.full_damage or self.count == 0) return;
-            if (inst.kind != @backingInt(instance.Kind.backdrop_blur)) continue;
+        if (self.full_damage or (!glyphs and !images and self.count == 0)) return;
+        const declared = self.*;
+        // Damage under the current instance. Merges only grow it.
+        var below: DamageTracker = .{};
+        const first = if (glyphs or images) 0 else @min(from, list.len);
+        for (list[first..], first..) |*inst, i| {
+            if (self.full_damage) return;
+            if (i == from) {
+                for (declared.rects[0..declared.count]) |d| below.addRect(d, viewport_w, viewport_h);
+            }
+            const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
+            if ((glyphs and k == .glyph) or (images and k == .image)) {
+                self.addRect(instanceBounds(inst), viewport_w, viewport_h);
+                below.addRect(instanceBounds(inst), viewport_w, viewport_h);
+                continue;
+            }
+            if (k != .backdrop_blur or below.count == 0) continue;
             const body = instanceBounds(inst);
             const reach = @max(1.0, inst.shadow_blur) + 1.0;
             const sampled: RectF = .{
@@ -179,9 +211,10 @@ pub const DamageTracker = struct {
                 .w = body.w + reach * 2.0,
                 .h = body.h + reach * 2.0,
             };
-            for (self.rects[0..self.count]) |d| {
-                if (d.intersects(sampled)) {
+            for (below.rects[0..below.count]) |d| {
+                if (below.full_damage or d.intersects(sampled)) {
                     self.addRect(body, viewport_w, viewport_h);
+                    below.addRect(body, viewport_w, viewport_h);
                     break;
                 }
             }
@@ -206,16 +239,14 @@ pub const DamageTracker = struct {
         self.has_atlas_baseline = true;
         self.last_glyph_atlas_gen = glyph_atlas_gen;
         self.last_image_atlas_gen = image_atlas_gen;
-        if (glyph_changed or image_changed) {
-            self.addAtlasDamage(curr, glyph_changed, image_changed, viewport_w, viewport_h);
-        } else {
-            self.invalidateBackdrops(curr[head..], viewport_w, viewport_h);
-        }
+        self.addOrderedDamage(curr, head, glyph_changed, image_changed, viewport_w, viewport_h);
     }
 
     /// Adds the bounds of every `Kind.glyph` or `Kind.image` instance in `list`
-    /// whose atlas content changed, plus any glass that samples the result.
-    /// Does not touch the diff baseline. Bounded by `list.len` times the rect count.
+    /// whose atlas content changed, plus any glass that samples damage drawn
+    /// before it. Damage already in the tracker may come from anywhere in the
+    /// list, so it reaches every pane. Does not touch the diff baseline.
+    /// Bounded by `list.len` times the rect count.
     pub fn addAtlasDamage(
         self: *DamageTracker,
         list: []const instance.Instance,
@@ -224,15 +255,7 @@ pub const DamageTracker = struct {
         viewport_w: f32,
         viewport_h: f32,
     ) void {
-        for (list) |*inst| {
-            const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
-            if ((glyphs and k == .glyph) or (images and k == .image)) {
-                self.addRect(instanceBounds(inst), viewport_w, viewport_h);
-            }
-        }
-        // Atlas content may change under any glass, not only after the
-        // unchanged leading run.
-        self.invalidateBackdrops(list, viewport_w, viewport_h);
+        self.addOrderedDamage(list, 0, glyphs, images, viewport_w, viewport_h);
     }
 
     pub fn damageRatio(self: *const DamageTracker, viewport_w: f32, viewport_h: f32) f32 {
@@ -249,6 +272,14 @@ pub const DamageTracker = struct {
 
 fn sameBytes(a: *const instance.Instance, b: *const instance.Instance) bool {
     return std.mem.eql(u8, std.mem.asBytes(a), std.mem.asBytes(b));
+}
+
+/// Same instance except for a `z_order` moved by `shift`.
+fn sameShifted(a: *const instance.Instance, b: *const instance.Instance, shift: u32) bool {
+    if (shift == 0) return false;
+    var moved = a.*;
+    moved.z_order +%= shift;
+    return sameBytes(&moved, b);
 }
 
 fn instanceBounds(inst: *const instance.Instance) RectF {
@@ -712,4 +743,201 @@ test "seeded glass edits, inserts and removals keep exported damage over every c
         }
     }
     try std.testing.expect(checked_glass > 0);
+}
+
+test "a full mark forgets atlas generations so returning to earlier content repaints its users" {
+    const a = std.testing.allocator;
+    const first = try a.create(GlassOracle.image_atlas.ImageAtlas);
+    defer a.destroy(first);
+    const second = try a.create(GlassOracle.image_atlas.ImageAtlas);
+    defer a.destroy(second);
+    first.reset();
+    second.reset();
+    const tex = try first.uploadRgba(1, 1, &.{ 255, 40, 40, 255 });
+    const other = try second.uploadRgba(1, 1, &.{ 30, 200, 90, 255 });
+    try std.testing.expectEqual(tex.x, other.x);
+    try std.testing.expect(first.generation != second.generation);
+    const quad: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.image),
+        .rect = .{ 6, 6, 12, 12 },
+        .radii = .{ @floatFromInt(tex.x), @floatFromInt(tex.y), @floatFromInt(tex.x + 1), @floatFromInt(tex.y + 1) },
+        .fill_rgba = @splat(1),
+    };
+    const glyph: instance.Instance = .{ .kind = @backingInt(instance.Kind.glyph), .rect = .{ 40, 8, 8, 12 }, .fill_rgba = @splat(1) };
+    const list = [_]instance.Instance{ GlassOracle.backdrop, quad, glyph };
+    var tracker: DamageTracker = .{};
+    tracker.markFull(GlassOracle.W, GlassOracle.H);
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 5, first.generation);
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 5, first.generation);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+
+    // A full frame from other atlases, drawn without reporting their generations.
+    tracker.markFull(GlassOracle.W, GlassOracle.H);
+    GlassOracle.paint(&GlassOracle.before, &list, second);
+    // The same instances drawn from the first atlases again.
+    GlassOracle.paint(&GlassOracle.after, &list, first);
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 5, first.generation);
+    try std.testing.expect(!tracker.full_damage);
+    try std.testing.expect(GlassOracle.covers(&tracker, &quad));
+    try std.testing.expect(GlassOracle.covers(&tracker, &glyph));
+    try std.testing.expectEqual(@as(u32, 0), try GlassOracle.missed(&tracker));
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 5, first.generation);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+
+    // A plain diff with caller damage for the other atlases is unversioned too.
+    tracker.diffInstances(&list, &list, GlassOracle.W, GlassOracle.H);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+    tracker.addRect(instanceBounds(&quad), GlassOracle.W, GlassOracle.H);
+    tracker.addRect(instanceBounds(&glyph), GlassOracle.W, GlassOracle.H);
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 5, first.generation);
+    try std.testing.expect(GlassOracle.covers(&tracker, &quad));
+    try std.testing.expect(GlassOracle.covers(&tracker, &glyph));
+    try std.testing.expectEqual(@as(u32, 0), try GlassOracle.missed(&tracker));
+    tracker.diffInstancesWithAtlases(&list, &list, GlassOracle.W, GlassOracle.H, 5, first.generation);
+    try std.testing.expectEqual(@as(u32, 0), tracker.count);
+}
+
+const ShiftHud = struct {
+    const kit = @import("kit.zig");
+
+    /// A widget row, an optional toast and a status row, stamped by a real builder.
+    fn build(buf: []instance.Instance, toast: bool, status_tint: f32) ![]const instance.Instance {
+        var ui = kit.HeadlessDrawBuilder.initHeadless(buf, &ReplayHud.theme.DARK);
+        try ui.push(.{ .rect = .{ 0, 0, ReplayHud.W, ReplayHud.H }, .fill_rgba = .{ 0.05, 0.06, 0.08, 1 } });
+        for (0..8) |c| {
+            try ui.push(.{
+                .rect = .{ 12 + @as(f32, @floatFromInt(c)) * 76, 12, 64, 40 },
+                .radii = @splat(6),
+                .fill_rgba = .{ 0.12, 0.14, 0.2, 1 },
+            });
+        }
+        if (toast) try ui.push(.{ .rect = .{ 460, 200, 160, 40 }, .radii = @splat(6), .fill_rgba = .{ 0.2, 0.25, 0.35, 0.95 } });
+        for (0..20) |g| {
+            try ui.push(.{
+                .rect = .{ 16 + @as(f32, @floatFromInt(g)) * 30, 330, 24, 14 },
+                .radii = @splat(3),
+                .fill_rgba = .{ if (g == 2) status_tint else 0.8, 0.8, 0.8, 1 },
+            });
+        }
+        return ui.slice();
+    }
+
+    fn covers(tracker: *const DamageTracker, inst: *const instance.Instance) bool {
+        const r = instanceBounds(inst);
+        for (tracker.rects[0..tracker.count]) |d| {
+            if (d.x <= r.x and d.y <= r.y and d.x + d.w >= r.x + r.w and d.y + d.h >= r.y + r.h) return true;
+        }
+        return false;
+    }
+};
+
+test "builder insertions and removals keep the index-shifted unchanged suffix clean" {
+    var a: [64]instance.Instance = undefined;
+    var b: [64]instance.Instance = undefined;
+    var tracker: DamageTracker = .{};
+    var grid = ReplayHud.spatial_grid.SpatialGrid.init(ReplayHud.W, ReplayHud.H);
+    const w: f32 = @floatFromInt(ReplayHud.W);
+    const h: f32 = @floatFromInt(ReplayHud.H);
+    const base = try ShiftHud.build(&a, false, 0.8);
+    tracker.markFull(w, h);
+    try ReplayHud.render(&tracker, &grid, base, ReplayHud.W, ReplayHud.H);
+
+    const shown = try ShiftHud.build(&b, true, 0.8);
+    try std.testing.expect(shown[shown.len - 1].z_order == base[base.len - 1].z_order + 1);
+    tracker.diffInstances(base, shown, w, h);
+    try std.testing.expectEqual(@as(u32, 1), tracker.count);
+    try std.testing.expect(ReplayHud.dirtyArea(&tracker) <= 166 * 46);
+    try ReplayHud.render(&tracker, &grid, shown, ReplayHud.W, ReplayHud.H);
+
+    tracker.diffInstances(shown, base, w, h);
+    try std.testing.expectEqual(@as(u32, 1), tracker.count);
+    try std.testing.expect(ReplayHud.dirtyArea(&tracker) <= 166 * 46);
+    try ReplayHud.render(&tracker, &grid, base, ReplayHud.W, ReplayHud.H);
+
+    // A pixel change in the shifted suffix is still damage.
+    const tinted = try ShiftHud.build(&b, true, 0.2);
+    tracker.diffInstances(base, tinted, w, h);
+    try std.testing.expect(ShiftHud.covers(&tracker, &tinted[tinted.len - 18]));
+    try ReplayHud.render(&tracker, &grid, tinted, ReplayHud.W, ReplayHud.H);
+
+    // Swapping two widgets is a reorder, not a shift.
+    var swapped: [64]instance.Instance = undefined;
+    @memcpy(swapped[0..tinted.len], tinted);
+    std.mem.swap([4]f32, &swapped[3].rect, &swapped[6].rect);
+    tracker.diffInstances(tinted, swapped[0..tinted.len], w, h);
+    try std.testing.expect(ShiftHud.covers(&tracker, &tinted[3]) and ShiftHud.covers(&tracker, &tinted[6]));
+    try ReplayHud.render(&tracker, &grid, swapped[0..tinted.len], ReplayHud.W, ReplayHud.H);
+
+    // A painter-order key changed without a matching length change is an edit.
+    @memcpy(a[0..tinted.len], swapped[0..tinted.len]);
+    a[tinted.len - 1].z_order += 1;
+    tracker.diffInstances(swapped[0..tinted.len], a[0..tinted.len], w, h);
+    try std.testing.expect(ShiftHud.covers(&tracker, &a[tinted.len - 1]));
+    // Removing a widget shifts the suffix alike, so it stays clean.
+    const list = swapped[0..tinted.len];
+    var removed: [64]instance.Instance = undefined;
+    removed[0] = list[0];
+    @memcpy(removed[1 .. list.len - 1], list[2..]);
+    const shorter = removed[0 .. list.len - 1];
+    for (shorter[1..]) |*inst| inst.z_order -= 1;
+    tracker.diffInstances(list, shorter, w, h);
+    try std.testing.expect(!ShiftHud.covers(&tracker, &shorter[shorter.len - 2]));
+    // A suffix whose keys shift unevenly is an edit.
+    shorter[shorter.len - 1].z_order += 1;
+    tracker.diffInstances(list, shorter, w, h);
+    try std.testing.expect(ShiftHud.covers(&tracker, &shorter[shorter.len - 2]));
+}
+
+test "changed atlas content repaints only glass drawn above it in painter order" {
+    const a = std.testing.allocator;
+    const images = try a.create(GlassOracle.image_atlas.ImageAtlas);
+    defer a.destroy(images);
+    images.reset();
+    const tex = try images.uploadRgba(1, 1, &.{ 255, 40, 40, 255 });
+    const quad: instance.Instance = .{
+        .kind = @backingInt(instance.Kind.image),
+        .rect = .{ 10, 10, 8, 8 },
+        .radii = .{ @floatFromInt(tex.x), @floatFromInt(tex.y), @floatFromInt(tex.x + 1), @floatFromInt(tex.y + 1) },
+        .fill_rgba = @splat(1),
+    };
+    const left = GlassOracle.glass(.{ 4, 4, 30, 24 }, 4);
+    const right = GlassOracle.glass(.{ 32, 6, 28, 20 }, 4);
+    try std.testing.expect(!instanceBounds(&quad).intersects(instanceBounds(&right)));
+    const above = [_]instance.Instance{ GlassOracle.backdrop, left, quad };
+    const below = [_]instance.Instance{ GlassOracle.backdrop, quad, left, right };
+    var tracker: DamageTracker = .{};
+    for ([_][]const instance.Instance{ &above, &below }) |list| {
+        images.reset();
+        const old = try images.uploadRgba(1, 1, &.{ 255, 40, 40, 255 });
+        try std.testing.expectEqual(tex.x, old.x);
+        tracker.markFull(GlassOracle.W, GlassOracle.H);
+        tracker.diffInstancesWithAtlases(list, list, GlassOracle.W, GlassOracle.H, 1, images.generation);
+        GlassOracle.paint(&GlassOracle.before, list, images);
+        images.reset();
+        _ = try images.uploadRgba(1, 1, &.{ 30, 200, 90, 255 });
+        GlassOracle.paint(&GlassOracle.after, list, images);
+        tracker.diffInstancesWithAtlases(list, list, GlassOracle.W, GlassOracle.H, 1, images.generation);
+        try std.testing.expect(GlassOracle.covers(&tracker, &quad));
+        try std.testing.expectEqual(@as(u32, 0), try GlassOracle.missed(&tracker));
+    }
+    // The image sits on top of the pane, which samples nothing that changed.
+    tracker.diffInstancesWithAtlases(&above, &above, GlassOracle.W, GlassOracle.H, 1, images.generation);
+    images.reset();
+    _ = try images.uploadRgba(1, 1, &.{ 255, 40, 40, 255 });
+    tracker.diffInstancesWithAtlases(&above, &above, GlassOracle.W, GlassOracle.H, 1, images.generation);
+    try std.testing.expect(!GlassOracle.covers(&tracker, &left));
+    // Under the panes, the change reaches the left pane and through it the right one.
+    images.reset();
+    _ = try images.uploadRgba(1, 1, &.{ 30, 200, 90, 255 });
+    tracker.diffInstancesWithAtlases(&below, &below, GlassOracle.W, GlassOracle.H, 1, images.generation);
+    try std.testing.expect(GlassOracle.covers(&tracker, &left) and GlassOracle.covers(&tracker, &right));
+
+    // Caller damage of unknown order still reaches every pane it overlaps.
+    var declared: DamageTracker = .{};
+    declared.addRect(instanceBounds(&quad), GlassOracle.W, GlassOracle.H);
+    declared.addAtlasDamage(&above, false, true, GlassOracle.W, GlassOracle.H);
+    try std.testing.expect(GlassOracle.covers(&declared, &left));
+    var fresh: DamageTracker = .{};
+    fresh.addAtlasDamage(&above, false, true, GlassOracle.W, GlassOracle.H);
+    try std.testing.expect(!GlassOracle.covers(&fresh, &left));
 }

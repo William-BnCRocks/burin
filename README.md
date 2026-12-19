@@ -157,9 +157,12 @@ last slot, so a smaller buffer can increase the area copied.
 
 If you already track every change in your own renderer, convert the tracker's
 logical damage to physical pixels directly. This only covers declared damage.
-The tracker compares atlas generations. When replacing an atlas with one
-that reuses the same generation, mark the frame dirty or use the tiled
-upload helper above, which also checks atlas identity.
+`tracker.diffInstances` compares draw lists only. If an atlas can change
+between frames, diff with `tracker.diffInstancesWithAtlases` and pass each
+atlas `generation`, or add the changed area yourself. The generation check
+cannot see an atlas replaced by one that reuses the same generation. In that
+case mark the frame dirty or use the tiled upload helper above, which also
+checks atlas identity.
 
 ```zig
 var slots: [16]burin.cpu_raster.PixelRect = undefined;

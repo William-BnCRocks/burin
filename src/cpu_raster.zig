@@ -216,7 +216,7 @@ pub fn damagePixelRects(
     scale: f32,
     out: []PixelRect,
 ) error{BufferTooSmall}![]const PixelRect {
-    if (width == 0 or height == 0 or damage.count == 0) return out[0..0];
+    if (width == 0 or height == 0 or (damage.count == 0 and !damage.full_damage)) return out[0..0];
     if (out.len == 0) return error.BufferTooSmall;
     const all = PixelRect{ .x0 = 0, .y0 = 0, .x1 = width, .y1 = height };
     if (damage.full_damage or !std.math.isFinite(scale) or scale <= 0) {
@@ -412,11 +412,12 @@ pub fn rasterizeTiledDamageWithAtlases(
 pub const TiledUploads = struct { tiles: u32, rects: []const PixelRect };
 
 /// Renders the frame and returns the pixels a retained host needs to upload.
-/// Includes resize and atlas invalidations even when `damage` is empty. The
-/// upload can be smaller than the tiles redrawn. Rects are half-open and may be
-/// copied in any order. An empty slice means no upload. When `out` is shorter
-/// than needed, the excess is merged into its last slot. An empty `out` is
-/// rejected before the grid or framebuffer change.
+/// Includes resize, scale, clear color, atlas and glass blur mode invalidations
+/// even when `damage` is empty. The upload can be smaller than the tiles
+/// redrawn. Rects are half-open and may be copied in any order. An empty slice
+/// means no upload. When `out` is shorter than needed, the excess is merged
+/// into its last slot. An empty `out` is rejected before the grid or
+/// framebuffer change.
 pub fn rasterizeTiledDamageAndUploads(
     fb: *Framebuffer,
     instances: []const instance.Instance,
@@ -470,28 +471,30 @@ fn tiledDamage(
         (grid.last_glyph_atlas_gen != cur_glyph_gen or grid.last_glyph_atlas_ptr != cur_glyph_ptr);
     const image_gen_changed = grid.has_atlas_baseline and
         (grid.last_image_atlas_gen != cur_image_gen or grid.last_image_atlas_ptr != cur_image_ptr);
+    // Scratch storage turns glass into real blur; its address does not matter.
+    const real_blur = scratch_pixels != null;
+    const blur_switched = grid.has_atlas_baseline and grid.last_backdrop_scratch != real_blur;
+    const has_backdrop = (real_blur or blur_switched) and hasBackdrop(instances);
+    // Scale, clear color and the glass mode change pixels the diff cannot see.
+    const restyled = grid.has_atlas_baseline and
+        (grid.last_scale_factor != fb.scale_factor or !std.meta.eql(grid.last_clear, clear_color) or
+            (blur_switched and has_backdrop));
     grid.has_atlas_baseline = true;
     grid.last_glyph_atlas_gen = cur_glyph_gen;
     grid.last_image_atlas_gen = cur_image_gen;
     grid.last_glyph_atlas_ptr = cur_glyph_ptr;
     grid.last_image_atlas_ptr = cur_image_ptr;
+    grid.last_scale_factor = fb.scale_factor;
+    grid.last_clear = clear_color;
+    grid.last_backdrop_scratch = real_blur;
     // Retained pixels and bins are stale at a new size, whatever the diff says.
     const resized = grid.setViewport(fb.width, fb.height);
 
-    const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed or resized;
+    const force_full = damage.full_damage or glyph_gen_changed or image_gen_changed or resized or restyled;
     if (damage.count == 0 and !force_full) return .{ .tiles = 0 };
-    const repaint: Repaint = .{ .tiles = grid.cols * grid.rows, .all = resized, .glyphs = glyph_gen_changed, .images = image_gen_changed };
+    const repaint: Repaint = .{ .tiles = grid.cols * grid.rows, .all = resized or restyled, .glyphs = glyph_gen_changed, .images = image_gen_changed };
 
-    var has_backdrop_blur = false;
-    if (scratch_pixels != null) {
-        for (instances) |*inst| {
-            const k = std.enums.fromInt(instance.Kind, inst.kind) orelse continue;
-            if (k == .backdrop_blur) {
-                has_backdrop_blur = true;
-                break;
-            }
-        }
-    }
+    const has_backdrop_blur = real_blur and has_backdrop;
     const grid_max_w = grid.cols * spatial_grid.TILE_SIZE;
     const grid_max_h = grid.rows * spatial_grid.TILE_SIZE;
     if (@abs(fb.scale_factor - 1.0) > 1e-4 or
@@ -505,8 +508,13 @@ fn tiledDamage(
         return r;
     }
     grid.build(instances) catch {
+        // The replay rewrites every pixel, so report every pixel. The host
+        // then matches a full raster even where the retained pixels outside
+        // the damage did not, such as a surface last written elsewhere.
         rasterizeWithAtlases(fb, instances, clear_color, glyph_atlas, image_atlas, scratch_pixels);
-        return repaint;
+        var r = repaint;
+        r.all = true;
+        return r;
     };
 
     const ts: u32 = spatial_grid.TILE_SIZE;
@@ -555,6 +563,13 @@ fn tiledDamage(
     var r = repaint;
     r.tiles = dirty_tiles;
     return r;
+}
+
+fn hasBackdrop(instances: []const instance.Instance) bool {
+    for (instances) |*inst| {
+        if (inst.kind == @backingInt(instance.Kind.backdrop_blur)) return true;
+    }
+    return false;
 }
 
 /// Rasterizes `instances` and converts the framebuffer in-place to premultiplied BGRA8.
@@ -2982,6 +2997,10 @@ test "only exported damage pixels patch a retained buffer to match a full raster
     const a = std.testing.allocator;
     const images = try a.create(image_atlas_mod.ImageAtlas);
     defer a.destroy(images);
+    // The renderer keeps its own surface. Sharing `patched` would hide a
+    // skipped replay behind the copy the oracle has already made.
+    const retained = try a.alloc(u8, PatchOracle.CAP);
+    defer a.free(retained);
     var lists: [2][32]instance.Instance = undefined;
     var history: [32]instance.Instance = undefined;
     var out: [damage_mod.MAX_DAMAGE_RECTS]PixelRect = undefined;
@@ -3006,6 +3025,7 @@ test "only exported damage pixels patch a retained buffer to match a full raster
         var w = PatchOracle.W * scale;
         var h = PatchOracle.H * scale;
         @memset(&PatchOracle.patched, 0xA5);
+        @memset(retained, 0xC3);
         const labels = random.int(u20);
         // base, insert toast, remove toast, one label, many labels, atlas
         // re-upload, idle, then a size change and an idle frame at that size.
@@ -3052,10 +3072,12 @@ test "only exported damage pixels patch a retained buffer to match a full raster
             // The retained renderer reports the same pixels from its own tracker
             // once both have an atlas baseline; markFull alone does not set one.
             if (scale == 1 and capacity == damage_mod.MAX_DAMAGE_RECTS) {
-                var fb = Framebuffer.init(w, h, &PatchOracle.patched);
+                // Every changed frame starts stale, so only the replay can fix it.
+                try std.testing.expectEqual(regions.len == 0, std.mem.eql(u8, PatchOracle.reference[0..n], retained[0..n]));
+                var fb = Framebuffer.init(w, h, retained);
                 const drawn = renderer.draw(&fb, list, theme.DARK.bg, null, images, null);
                 if (frame != 1) try std.testing.expectEqualSlices(PixelRect, regions, drawn);
-                try std.testing.expectEqualSlices(u8, PatchOracle.reference[0..n], PatchOracle.patched[0..n]);
+                try std.testing.expectEqualSlices(u8, PatchOracle.reference[0..n], retained[0..n]);
             }
             prev = list;
         }
@@ -3119,4 +3141,369 @@ test "tiled damage follows framebuffer resizes on one grid" {
     rasterizeWithAtlas(&full, &scene, theme.DARK.bg, null, null);
     try std.testing.expectEqualSlices(u8, full.pixels, resized.pixels);
     try std.testing.expectEqual(@as(u32, 0), rasterizeTiledDamageWithAtlas(&resized, &scene, theme.DARK.bg, null, null, grid, &none));
+}
+
+test "a logical blur under the raster cutoff keeps its shadow inside damage at every scale" {
+    // 0.00075 is under the 0.001 shadow cutoff in logical units but passes it
+    // once scaled by 1.5 or more, painting the 20 unit offset shadow.
+    const plain = instance.Instance{ .rect = .{ 8, 8, 8, 8 }, .fill_rgba = .{ 0.9, 0.8, 0.7, 1 }, .shadow_rgba = .{ 0, 0, 0, 1 }, .shadow_blur = 0.00075, .shadow_offset_x = 20 };
+    // The gradient angle and the rim strength reuse one offset lane each.
+    var gradient = plain;
+    gradient.flags = instance.Instance.FLAG_GRADIENT;
+    gradient.shadow_offset_y = 20;
+    var rim = plain;
+    rim.flags = instance.Instance.FLAG_SPECULAR_RIM;
+    const gpa = std.testing.allocator;
+    const grid = try gpa.create(spatial_grid.SpatialGrid);
+    defer gpa.destroy(grid);
+    const cap = 192 * 192 * 4;
+    const host = try gpa.alloc(u8, cap);
+    defer gpa.free(host);
+    const actual = try gpa.alloc(u8, cap);
+    defer gpa.free(actual);
+    const reference = try gpa.alloc(u8, cap);
+    defer gpa.free(reference);
+    var out: [damage_mod.MAX_DAMAGE_RECTS]PixelRect = undefined;
+    const bg = theme.DARK.bg;
+    for ([_]instance.Instance{ plain, gradient, rim }) |card| {
+        var moved = card;
+        moved.rect = .{ 16, 18, 8, 8 };
+        const frames = [_][]const instance.Instance{ &.{card}, &.{moved}, &.{} };
+        for ([_]f32{ 1, 1.5, 2, 3, 4 }) |scale| {
+            const px: u32 = @intFromFloat(48 * scale);
+            const n = @as(usize, px) * px * 4;
+            grid.* = spatial_grid.SpatialGrid.init(px, px);
+            var damage: damage_mod.DamageTracker = .{};
+            damage.markFull(48, 48);
+            @memset(host[0..n], 0x5A);
+            var prev: []const instance.Instance = &.{};
+            for (frames, 0..) |list, frame| {
+                if (frame > 0) damage.diffInstances(prev, list, 48, 48);
+                var fb = Framebuffer.initScaled(px, px, scale, actual[0..n]);
+                const up = try rasterizeTiledDamageAndUploads(&fb, list, bg, null, null, null, grid, &damage, &out);
+                for (up.rects) |r| {
+                    for (r.y0..r.y1) |y| {
+                        const start = (y * px + r.x0) * 4;
+                        const end = (y * px + r.x1) * 4;
+                        @memcpy(host[start..end], fb.pixels[start..end]);
+                    }
+                }
+                var full = Framebuffer.initScaled(px, px, scale, reference[0..n]);
+                rasterizeWithAtlases(&full, list, bg, null, null, null);
+                // The shadow is really drawn where the scaled blur passes.
+                if (frame < 2) {
+                    const shadow = if (card.flags == instance.Instance.FLAG_GRADIENT) [2]f32{ list[0].rect[0] + 4, list[0].rect[1] + 24 } else [2]f32{ list[0].rect[0] + 24, list[0].rect[1] + 4 };
+                    const sx: usize = @intFromFloat(shadow[0] * scale);
+                    const sy: usize = @intFromFloat(shadow[1] * scale);
+                    const at = (sy * px + sx) * 4;
+                    try std.testing.expectEqual(scale >= 1.5, full.pixels[at] != floatToU8(bg[0]));
+                }
+                try std.testing.expectEqualSlices(u8, full.pixels, fb.pixels);
+                try std.testing.expectEqualSlices(u8, full.pixels, host[0..n]);
+                prev = list;
+            }
+        }
+    }
+}
+
+test "a failed tile build uploads the whole surface and later edits stay partial" {
+    const gpa = std.testing.allocator;
+    const grid = try gpa.create(spatial_grid.SpatialGrid);
+    defer gpa.destroy(grid);
+    const px = 96;
+    const n = px * px * 4;
+    const host = try gpa.alloc(u8, n);
+    defer gpa.free(host);
+    const actual = try gpa.alloc(u8, n);
+    defer gpa.free(actual);
+    const reference = try gpa.alloc(u8, n);
+    defer gpa.free(reference);
+    const base = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, px, px }, .fill_rgba = .{ 0.1, 0.2, 0.3, 1 } },
+        .{ .rect = .{ 70, 70, 6, 6 }, .fill_rgba = .{ 1, 1, 0, 1 } },
+    };
+    var moved = base;
+    moved[1].rect[0] = 74;
+    // Too many instances, then too many tile entries: 3000 copies that each
+    // reach six tiles. Both crowds damage well under the whole surface.
+    const crowds = [_]struct { count: usize, rect: [4]f32, err: spatial_grid.Error }{
+        .{ .count = spatial_grid.MAX_BIN_NODES + 1, .rect = .{ 10, 10, 4, 4 }, .err = error.TooManyInstances },
+        .{ .count = 3000, .rect = .{ 20, 20, 50, 20 }, .err = error.BinOverflow },
+    };
+    var slots: [8]PixelRect = undefined;
+    for (crowds) |crowd| {
+        const list = try gpa.alloc(instance.Instance, crowd.count);
+        defer gpa.free(list);
+        @memcpy(list[0..base.len], &base);
+        @memset(list[base.len..], .{ .rect = crowd.rect, .fill_rgba = .{ 0.9, 0.3, 0.2, 0.01 } });
+        grid.* = spatial_grid.SpatialGrid.init(px, px);
+        try std.testing.expectError(crowd.err, grid.build(list));
+
+        var damage: damage_mod.DamageTracker = .{};
+        damage.markFull(px, px);
+        @memset(host, 0);
+        var prev: []const instance.Instance = &.{};
+        for ([_][]const instance.Instance{ &base, list, &base, &moved }, 0..) |next, frame| {
+            if (frame > 0) damage.diffInstances(prev, next, px, px);
+            const declared = try damagePixelRects(&damage, px, px, 1, &slots);
+            const declared_area = if (declared.len == 1) (declared[0].x1 - declared[0].x0) * (declared[0].y1 - declared[0].y0) else 0;
+            // Old bytes the host still holds from earlier textures.
+            if (frame == 1) {
+                try std.testing.expect(declared.len == 1 and declared_area * 4 < px * px);
+                @memset(host, 0xA5);
+            }
+            var fb = Framebuffer.init(px, px, actual);
+            const up = try rasterizeTiledDamageAndUploads(&fb, next, theme.DARK.bg, null, null, null, grid, &damage, &slots);
+            var area: u32 = 0;
+            for (up.rects) |r| {
+                area += (r.x1 - r.x0) * (r.y1 - r.y0);
+                for (r.y0..r.y1) |y| @memcpy(host[(y * px + r.x0) * 4 .. (y * px + r.x1) * 4], fb.pixels[(y * px + r.x0) * 4 .. (y * px + r.x1) * 4]);
+            }
+            switch (frame) {
+                0, 1 => try std.testing.expectEqualSlices(PixelRect, &.{.{ .x0 = 0, .y0 = 0, .x1 = px, .y1 = px }}, up.rects),
+                // Back under the limits only the damage is uploaded.
+                2 => try std.testing.expect(area == declared_area and area * 4 < px * px),
+                else => try std.testing.expect(up.tiles == 1 and area <= 14 * 10),
+            }
+            var full = Framebuffer.init(px, px, reference);
+            rasterizeWithAtlases(&full, next, theme.DARK.bg, null, null, null);
+            try std.testing.expectEqualSlices(u8, full.pixels, fb.pixels);
+            try std.testing.expectEqualSlices(u8, full.pixels, host);
+            prev = next;
+        }
+    }
+}
+
+test "a rim-only card survives tile culling through a failed build and recovery" {
+    const gpa = std.testing.allocator;
+    const grid = try gpa.create(spatial_grid.SpatialGrid);
+    defer gpa.destroy(grid);
+    const px = 96;
+    const n = px * px * 4;
+    const host = try gpa.alloc(u8, n);
+    defer gpa.free(host);
+    const actual = try gpa.alloc(u8, n);
+    defer gpa.free(actual);
+    const reference = try gpa.alloc(u8, n);
+    defer gpa.free(reference);
+    // Every alpha is zero, yet the specular rim still paints. The control
+    // paints nothing at all, so it stays out of the bins.
+    const rim = instance.Instance{ .rect = .{ 8, 8, 24, 24 }, .radii = @splat(4), .flags = instance.Instance.FLAG_SPECULAR_RIM };
+    const noop = instance.Instance{ .rect = .{ 60, 60, 12, 12 }, .fill_rgba = .{ 1, 1, 1, 0.001 } };
+    const base = [_]instance.Instance{ rim, noop };
+    var moved = base;
+    moved[0].rect[0] = 12;
+    // More instances than the grid holds, all of them no-ops.
+    const crowd = try gpa.alloc(instance.Instance, spatial_grid.MAX_BIN_NODES + 1);
+    defer gpa.free(crowd);
+    @memcpy(crowd[0..base.len], &base);
+    @memset(crowd[base.len..], noop);
+
+    var damage: damage_mod.DamageTracker = .{};
+    damage.markFull(px, px);
+    grid.* = spatial_grid.SpatialGrid.init(px, px);
+    @memset(host, 0);
+    var slots: [8]PixelRect = undefined;
+    var prev: []const instance.Instance = &.{};
+    for ([_][]const instance.Instance{ &base, crowd, &base, &moved }, 0..) |next, frame| {
+        if (frame > 0) damage.diffInstances(prev, next, px, px);
+        var fb = Framebuffer.init(px, px, actual);
+        const up = try rasterizeTiledDamageAndUploads(&fb, next, theme.DARK.bg, null, null, null, grid, &damage, &slots);
+        var area: u32 = 0;
+        for (up.rects) |r| {
+            area += (r.x1 - r.x0) * (r.y1 - r.y0);
+            for (r.y0..r.y1) |y| @memcpy(host[(y * px + r.x0) * 4 .. (y * px + r.x1) * 4], fb.pixels[(y * px + r.x0) * 4 .. (y * px + r.x1) * 4]);
+        }
+        switch (frame) {
+            0, 1 => try std.testing.expect(area == px * px),
+            else => {
+                // Recovered: bins hold the rim and never the control.
+                try std.testing.expectEqualSlices(u16, &.{0}, grid.queryTile(0, 0));
+                try std.testing.expectEqual(0, grid.queryTile(2, 2).len);
+                try std.testing.expect(area * 8 < px * px);
+            },
+        }
+        var full = Framebuffer.init(px, px, reference);
+        rasterizeWithAtlases(&full, next, theme.DARK.bg, null, null, null);
+        try std.testing.expectEqualSlices(u8, full.pixels, fb.pixels);
+        try std.testing.expectEqualSlices(u8, full.pixels, host);
+        prev = next;
+    }
+    // The rim is really on screen and the control left the clear color.
+    var clear_px: [4]u8 = undefined;
+    var clear_fb = Framebuffer.init(1, 1, &clear_px);
+    clear_fb.clear(theme.DARK.bg);
+    try std.testing.expect(!std.mem.eql(u8, &clear_px, reference[(10 * px + 14) * 4 ..][0..4]));
+    try std.testing.expectEqualSlices(u8, &clear_px, reference[(66 * px + 66) * 4 ..][0..4]);
+}
+
+test "tile culling keeps faint layers the full raster still blends" {
+    const gpa = std.testing.allocator;
+    const glyphs = try gpa.create(atlas_mod.GlyphAtlas);
+    defer gpa.destroy(glyphs);
+    glyphs.reset();
+    _ = try glyphs.uploadGlyphR8('X', 12, .regular, 8, 8, 8, &@as([64]u8, @splat(200)), 8);
+    var text: [1]instance.Instance = undefined;
+    var count: u32 = 0;
+    const faint: theme.Color = .{ 1, 0.5, 0.2, 0.0005 };
+    try glyphs.emitText(&text, &count, "X", 10, 10, 12, faint, null);
+    const images = try gpa.create(image_atlas_mod.ImageAtlas);
+    defer gpa.destroy(images);
+    images.reset();
+    const e = try images.uploadRgba(1, 1, &.{ 255, 255, 255, 255 });
+    const uv: [4]f32 = .{ @floatFromInt(e.x), @floatFromInt(e.y), @floatFromInt(e.x + 1), @floatFromInt(e.y + 1) };
+    const K = instance.Kind;
+    // Over a transparent clear any positive fill alpha moves the color
+    // bytes of these kinds. Rect and image layers at this alpha are skipped
+    // by the raster itself, so they remain culled.
+    const cases = [_]struct { inst: instance.Instance, paints: bool }{
+        .{ .inst = text[0], .paints = true },
+        .{ .inst = .{ .kind = @backingInt(K.glow), .rect = .{ 10, 10, 20, 20 }, .fill_rgba = faint }, .paints = true },
+        .{ .inst = .{ .kind = @backingInt(K.segment), .rect = .{ 10, 10, 40, 30 }, .border_width = 3, .fill_rgba = faint }, .paints = true },
+        .{ .inst = .{ .kind = @backingInt(K.arc), .rect = .{ 30, 30, 12, 3 }, .radii = .{ 0, 3, 0, 0 }, .fill_rgba = faint }, .paints = true },
+        .{ .inst = .{ .kind = @backingInt(K.shard), .rect = .{ 10, 10, 40, 12 }, .radii = .{ 20, 40, 0, 0 }, .fill_rgba = faint }, .paints = true },
+        .{ .inst = .{ .rect = .{ 10, 10, 20, 20 }, .flags = instance.Instance.FLAG_GRADIENT, .fill_rgba = faint, .border_rgba = faint }, .paints = false },
+        .{ .inst = .{ .kind = @backingInt(K.image), .rect = .{ 10, 10, 20, 20 }, .radii = uv, .fill_rgba = faint, .flags = instance.Instance.FLAG_BLEND_MULTIPLY }, .paints = false },
+        .{ .inst = .{ .kind = @backingInt(K.glow), .rect = .{ 10, 10, 20, 20 } }, .paints = false },
+    };
+    const clear: theme.Color = @splat(0);
+    var grid = spatial_grid.SpatialGrid.init(64, 64);
+    var tiled_px: [64 * 64 * 4]u8 = undefined;
+    var full_px: [64 * 64 * 4]u8 = undefined;
+    var empty: [64 * 64 * 4]u8 = @splat(0);
+    for (cases) |c| {
+        const list = [_]instance.Instance{c.inst};
+        var damage: damage_mod.DamageTracker = .{};
+        damage.markFull(64, 64);
+        var tiled = Framebuffer.init(64, 64, &tiled_px);
+        var full = Framebuffer.init(64, 64, &full_px);
+        _ = rasterizeTiledDamageWithAtlases(&tiled, &list, clear, glyphs, images, null, &grid, &damage);
+        rasterizeWithAtlases(&full, &list, clear, glyphs, images, null);
+        try std.testing.expectEqual(c.paints, !std.mem.eql(u8, &empty, &full_px));
+        try std.testing.expectEqual(c.paints, grid.entry_count > 0);
+        try std.testing.expectEqualSlices(u8, &full_px, &tiled_px);
+    }
+}
+
+const RetainedHost = struct {
+    const S = 64;
+    const N = S * S * 4;
+
+    host: [N]u8 = @splat(0),
+    actual: [N]u8 = undefined,
+    reference: [N]u8 = undefined,
+    grid: spatial_grid.SpatialGrid = spatial_grid.SpatialGrid.init(S, S),
+    slots: [4]PixelRect = undefined,
+
+    /// Renders through the tiled path, copies only the reported rects to the
+    /// host and checks both copies against a full raster.
+    fn frame(self: *RetainedHost, list: []const instance.Instance, scale: f32, clear: theme.Color, scratch: ?[]u8, damage: *const damage_mod.DamageTracker) !TiledUploads {
+        var fb = Framebuffer.initScaled(S, S, scale, &self.actual);
+        const up = try rasterizeTiledDamageAndUploads(&fb, list, clear, null, null, scratch, &self.grid, damage, &self.slots);
+        for (up.rects) |r| {
+            for (r.y0..r.y1) |y| @memcpy(self.host[(y * S + r.x0) * 4 .. (y * S + r.x1) * 4], fb.pixels[(y * S + r.x0) * 4 .. (y * S + r.x1) * 4]);
+        }
+        var full = Framebuffer.initScaled(S, S, scale, &self.reference);
+        rasterizeWithAtlases(&full, list, clear, null, null, scratch);
+        try std.testing.expectEqualSlices(u8, &self.reference, &self.actual);
+        try std.testing.expectEqualSlices(u8, &self.reference, &self.host);
+        return up;
+    }
+
+    fn isWhole(up: TiledUploads) bool {
+        return up.rects.len == 1 and std.meta.eql(up.rects[0], PixelRect{ .x0 = 0, .y0 = 0, .x1 = S, .y1 = S });
+    }
+};
+
+test "switching backdrop scratch repaints glass once and leaves other frames idle" {
+    const gpa = std.testing.allocator;
+    const h = try gpa.create(RetainedHost);
+    defer gpa.destroy(h);
+    h.* = .{};
+    const scratch = try gpa.alloc(u8, 2 * RetainedHost.N);
+    defer gpa.free(scratch);
+    const one = scratch[0..RetainedHost.N];
+    const two = scratch[RetainedHost.N..];
+    var retained: [RetainedHost.N]u8 = undefined;
+    var history: [4]instance.Instance = undefined;
+    var renderer = DamageRenderer{ .history = &history };
+    // Stripes under the glass make real blur differ from the plain pane.
+    const glass = [_]instance.Instance{
+        .{ .rect = .{ 0, 0, 64, 32 }, .fill_rgba = .{ 0.9, 0.2, 0.1, 1 } },
+        .{ .rect = .{ 0, 32, 64, 32 }, .fill_rgba = .{ 0.1, 0.3, 0.9, 1 } },
+        .{ .kind = @backingInt(instance.Kind.backdrop_blur), .rect = .{ 12, 20, 40, 24 }, .radii = @splat(4), .shadow_blur = 6, .fill_rgba = .{ 1, 1, 1, 0.1 } },
+    };
+    const plain = glass[0..2];
+    const Step = struct { list: []const instance.Instance, scratch: ?[]u8, upload: enum { whole, partial, none } };
+    const steps = [_]Step{
+        .{ .list = &glass, .scratch = null, .upload = .whole },
+        .{ .list = &glass, .scratch = one, .upload = .whole }, // real blur on
+        .{ .list = &glass, .scratch = one, .upload = .none },
+        .{ .list = &glass, .scratch = two, .upload = .none }, // same mode, other storage
+        .{ .list = &glass, .scratch = null, .upload = .whole }, // real blur off
+        .{ .list = &glass, .scratch = null, .upload = .none },
+        .{ .list = plain, .scratch = null, .upload = .partial },
+        .{ .list = plain, .scratch = one, .upload = .none }, // no glass to change
+        .{ .list = plain, .scratch = null, .upload = .none },
+    };
+    var damage: damage_mod.DamageTracker = .{};
+    damage.markFull(64, 64);
+    var prev: []const instance.Instance = &.{};
+    for (steps, 0..) |step, i| {
+        if (i > 0) damage.diffInstances(prev, step.list, 64, 64);
+        const up = try h.frame(step.list, 1, theme.DARK.bg, step.scratch, &damage);
+        switch (step.upload) {
+            .whole => try std.testing.expect(RetainedHost.isWhole(up)),
+            .partial => try std.testing.expect(up.rects.len > 0 and !RetainedHost.isWhole(up)),
+            .none => try std.testing.expect(up.tiles == 0 and up.rects.len == 0),
+        }
+        // The retained renderer redraws real blur in full and must leave it
+        // behind once storage goes away.
+        var fb = Framebuffer.init(64, 64, &retained);
+        const drawn = renderer.draw(&fb, step.list, theme.DARK.bg, null, null, step.scratch);
+        try std.testing.expectEqualSlices(u8, &h.reference, &retained);
+        if (i == 5 or i >= 7) try std.testing.expectEqual(0, drawn.len);
+        prev = step.list;
+    }
+}
+
+test "full damage without rects still uploads the whole surface" {
+    const all = PixelRect{ .x0 = 0, .y0 = 0, .x1 = 50, .y1 = 30 };
+    var out: [2]PixelRect = undefined;
+    const full: damage_mod.DamageTracker = .{ .full_damage = true };
+    try std.testing.expectEqualSlices(PixelRect, &.{all}, try damagePixelRects(&full, 50, 30, 2, &out));
+    try std.testing.expectError(error.BufferTooSmall, damagePixelRects(&full, 50, 30, 1, out[0..0]));
+
+    const gpa = std.testing.allocator;
+    const h = try gpa.create(RetainedHost);
+    defer gpa.destroy(h);
+    h.* = .{};
+    const first = [_]instance.Instance{.{ .rect = .{ 4, 4, 10, 10 }, .fill_rgba = .{ 1, 0, 0, 1 } }};
+    const second = [_]instance.Instance{.{ .rect = .{ 40, 30, 10, 10 }, .fill_rgba = .{ 0, 1, 0, 1 } }};
+    try std.testing.expect(RetainedHost.isWhole(try h.frame(&first, 1, theme.DARK.bg, null, &full)));
+    try std.testing.expect(RetainedHost.isWhole(try h.frame(&second, 1, theme.DARK.bg, null, &full)));
+}
+
+test "tiled uploads follow scale and clear color changes at one physical size" {
+    const gpa = std.testing.allocator;
+    const h = try gpa.create(RetainedHost);
+    defer gpa.destroy(h);
+    h.* = .{};
+    const scene = [_]instance.Instance{.{ .rect = .{ 6, 6, 20, 12 }, .radii = @splat(3), .fill_rgba = .{ 0.2, 0.8, 0.4, 1 } }};
+    const none: damage_mod.DamageTracker = .{};
+    var full: damage_mod.DamageTracker = .{};
+    full.markFull(64, 64);
+    const dark = theme.DARK.bg;
+    const light: theme.Color = .{ 0.9, 0.9, 0.95, 1 };
+    try std.testing.expect(RetainedHost.isWhole(try h.frame(&scene, 1, dark, null, &full)));
+    // The draw list is unchanged, so the instance diff is empty each time.
+    for ([_]struct { scale: f32, clear: theme.Color }{
+        .{ .scale = 2, .clear = dark },
+        .{ .scale = 1, .clear = dark },
+        .{ .scale = 1, .clear = light },
+        .{ .scale = 2, .clear = dark },
+    }) |step| {
+        try std.testing.expect(RetainedHost.isWhole(try h.frame(&scene, step.scale, step.clear, null, &none)));
+        try std.testing.expectEqual(0, (try h.frame(&scene, step.scale, step.clear, null, &none)).rects.len);
+    }
 }

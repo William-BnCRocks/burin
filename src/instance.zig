@@ -124,8 +124,9 @@ pub const Instance = extern struct {
 
     /// The rounded-box shadow smoothstep ends at 2 * sigma, where sigma
     /// is max(0.5, blur / 2). Borders are inset. Retain two pixels for AA.
+    /// Any positive blur counts: the raster cutoff applies after DPI scaling.
     pub fn rectVisualPad(self: *const Instance) f32 {
-        if (self.shadow_rgba[3] <= 0.001 or self.shadow_blur <= 0.001) return 2;
+        if (self.shadow_rgba[3] <= 0.001 or self.shadow_blur <= 0) return 2;
         const offset = self.rectShadowOffset();
         return @max(1, self.shadow_blur) + @max(@abs(offset[0]), @abs(offset[1])) + 2;
     }

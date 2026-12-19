@@ -36,6 +36,10 @@ pub const SpatialGrid = struct {
     last_image_atlas_gen: u32 = 0,
     last_glyph_atlas_ptr: usize = 0,
     last_image_atlas_ptr: usize = 0,
+    /// Frame inputs outside the draw list that the retained pixels depend on.
+    last_scale_factor: f32 = 1,
+    last_clear: [4]f32 = @splat(0),
+    last_backdrop_scratch: bool = false,
     cells: [MAX_CELLS]CellRange = @splat(.{}),
     counts: [MAX_CELLS]u16 = @splat(0),
     cursors: [MAX_CELLS]u32 = @splat(0),
@@ -85,11 +89,23 @@ pub const SpatialGrid = struct {
         self.instance_count = 0;
     }
 
+    /// Whether the CPU raster leaves every pixel untouched. It skips rect and
+    /// image layers at or below 0.001 alpha, but a specular rim paints without
+    /// any of them, and other kinds blend any positive fill, which moves
+    /// color bytes over a transparent clear.
+    fn paintsNothing(inst: *const Instance, k: Kind) bool {
+        if (inst.border_rgba[3] > 0.001 or inst.shadow_rgba[3] > 0.001) return false;
+        return switch (k) {
+            .backdrop_blur => false,
+            .rect => !inst.specularRimEnabled() and inst.fill_rgba[3] <= 0.001,
+            .image => inst.fill_rgba[3] <= 0.001,
+            else => inst.fill_rgba[3] <= 0,
+        };
+    }
+
     fn expandedBounds(inst: *const Instance, vw: f32, vh: f32) ?[4]f32 {
         const k = std.enums.fromInt(Kind, inst.kind) orelse return null;
-        if (k != .backdrop_blur and inst.fill_rgba[3] <= 0.001 and inst.border_rgba[3] <= 0.001 and inst.shadow_rgba[3] <= 0.001) {
-            return null;
-        }
+        if (paintsNothing(inst, k)) return null;
         const pad = if (k == .rect) inst.rectVisualPad() else inst.border_width + inst.shadow_blur * 1.5 + @abs(inst.shadow_offset_x) + @abs(inst.shadow_offset_y) + 2.0;
         var bx0: f32 = 0;
         var by0: f32 = 0;
