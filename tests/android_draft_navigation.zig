@@ -1,5 +1,12 @@
 const ui = @import("burin").ui;
 
+// Leave about 2 KiB of the 512 KiB projection for the filter and labels.
+// Use the button value so Android only lays out a short caption.
+const payload: [510 * 1024]u8 = @splat('x');
+const compact = ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{
+    .{ .submit = .{ .id = 6, .label = "Apply", .name = "filter", .value = &payload } },
+} });
+
 pub const app: ui.App = .{
     .name = "Draft navigation",
     .navigation = &.{
@@ -15,7 +22,13 @@ pub const app: ui.App = .{
                 .{ .submit = .{ .id = 4, .label = "Save", .name = "action", .value = "save" } },
             } } },
         } },
-        .{ .path = "/archive", .title = "History", .children = &.{.{ .text = "Past entries" }} },
+        .{ .path = "/archive", .title = "History", .children = &.{
+            .{ .text = "Past entries" },
+            .{ .form = .{ .action = "/archive", .children = &.{
+                .{ .input = .{ .id = 5, .name = "query", .label = "Query" } },
+                compact,
+            } } },
+        } },
     },
     .commands = &.{
         .{ .id = 10, .title = "Go home", .shortcut = "Ctrl+J", .binding = .{ .key = 'j' }, .action = .{ .activate = 1 } },

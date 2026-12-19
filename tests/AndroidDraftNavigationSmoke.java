@@ -45,6 +45,25 @@ public final class AndroidDraftNavigationSmoke extends Activity {
         if (button == null || !button.performClick()) throw new AssertionError(label);
     }
 
+    private void retryWidth(boolean returnToWide) {
+        size(800);
+        EditText query = (EditText)find(root, null);
+        query.setShowSoftInputOnFocus(false);
+        if (!query.requestFocus()) throw new AssertionError("query focus");
+        query.setText(new String(new char[4096]).replace('\0', 'x'));
+        if (query.getError() != null) throw new AssertionError("wide edit refused");
+        size(400);
+        if (find(root, "Apply") != null || find(root, null) != query)
+            throw new AssertionError("oversized narrow projection");
+        if (returnToWide) size(800);
+        query.setText("short");
+        query.setSelection(1, 4);
+        size(400);
+        if (find(root, "Apply") == null || find(root, null) != query || query.getError() != null
+                || !query.hasFocus() || query.getSelectionStart() != 1 || query.getSelectionEnd() != 4)
+            throw new AssertionError("retry after shortening query, returned wide: " + returnToWide);
+    }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         root = new BurinComponents(this, (kind, path, body) -> submitted = body);
@@ -76,6 +95,10 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             EditText fresh = (EditText)find(root, null);
             if (fresh == note || !"saved".contentEquals(fresh.getText()) || fresh.getError() != null)
                 throw new AssertionError("obsolete draft after navigation");
+            click("Archive");
+            retryWidth(true);
+            retryWidth(false);
+            click("Home");
             android.util.Log.i("BurinSmoke", "Android draft navigation passed");
             finish();
         });

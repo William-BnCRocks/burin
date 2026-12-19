@@ -90,7 +90,7 @@ public final class BurinComponents extends ScrollView {
     private static float modelWidth = Float.NaN;
     private float renderedWidth = Float.NaN;
     // A width the model refused because its projection overflowed. It is
-    // retried after a rebuild or at another width, not on every frame.
+    // retried after an accepted edit or rebuild, not on every frame.
     private static float refusedWidth = Float.NaN;
     // Edits and navigations by any view advance the model. A view whose tree
     // is older refreshes before its next draw; one behind a navigation remounts.
@@ -877,6 +877,8 @@ public final class BurinComponents extends ScrollView {
     private void advance(boolean navigation) {
         if (renderedGeneration == generation) renderedGeneration++;
         generation++;
+        // An accepted edit can free projection space without rebuilding this view.
+        refusedWidth = Float.NaN;
         if (navigation) renderedNavigations = ++navigations;
     }
 
