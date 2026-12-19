@@ -36,6 +36,10 @@ pub const SpatialGrid = struct {
     last_image_atlas_gen: u32 = 0,
     last_glyph_atlas_ptr: usize = 0,
     last_image_atlas_ptr: usize = 0,
+    /// Frame inputs outside the draw list that the retained pixels depend on.
+    last_scale_factor: f32 = 1,
+    last_clear: [4]f32 = @splat(0),
+    last_backdrop_scratch: bool = false,
     cells: [MAX_CELLS]CellRange = @splat(.{}),
     counts: [MAX_CELLS]u16 = @splat(0),
     cursors: [MAX_CELLS]u32 = @splat(0),
@@ -43,10 +47,15 @@ pub const SpatialGrid = struct {
     entry_count: u32 = 0,
     instance_count: u32 = 0,
 
+    fn tileCount(extent: u32, limit: u32) u32 {
+        assert(extent > 0);
+        return @min(limit, 1 + (extent - 1) / TILE_SIZE);
+    }
+
     pub fn init(viewport_w: u32, viewport_h: u32) SpatialGrid {
         assert(viewport_w > 0 and viewport_h > 0);
-        const cols: u32 = @min(GRID_COLS, (viewport_w + TILE_SIZE - 1) / TILE_SIZE);
-        const rows: u32 = @min(GRID_ROWS, (viewport_h + TILE_SIZE - 1) / TILE_SIZE);
+        const cols: u32 = tileCount(viewport_w, GRID_COLS);
+        const rows: u32 = tileCount(viewport_h, GRID_ROWS);
         assert(cols > 0 and rows > 0);
         assert(@as(usize, cols) * @as(usize, rows) <= MAX_CELLS);
         return .{
@@ -55,6 +64,19 @@ pub const SpatialGrid = struct {
             .cols = cols,
             .rows = rows,
         };
+    }
+
+    /// Retargets the grid to a new viewport in place, keeping atlas baselines.
+    /// A size change empties the bins and returns true.
+    pub fn setViewport(self: *SpatialGrid, viewport_w: u32, viewport_h: u32) bool {
+        assert(viewport_w > 0 and viewport_h > 0);
+        if (viewport_w == self.viewport_w and viewport_h == self.viewport_h) return false;
+        self.viewport_w = viewport_w;
+        self.viewport_h = viewport_h;
+        self.cols = tileCount(viewport_w, GRID_COLS);
+        self.rows = tileCount(viewport_h, GRID_ROWS);
+        self.reset();
+        return true;
     }
 
     pub fn reset(self: *SpatialGrid) void {
@@ -67,11 +89,23 @@ pub const SpatialGrid = struct {
         self.instance_count = 0;
     }
 
+    /// Whether the CPU raster leaves every pixel untouched. It skips rect and
+    /// image layers at or below 0.001 alpha, but a specular rim paints without
+    /// any of them, and other kinds blend any positive fill, which moves
+    /// color bytes over a transparent clear.
+    fn paintsNothing(inst: *const Instance, k: Kind) bool {
+        if (inst.border_rgba[3] > 0.001 or inst.shadow_rgba[3] > 0.001) return false;
+        return switch (k) {
+            .backdrop_blur => false,
+            .rect => !inst.specularRimEnabled() and inst.fill_rgba[3] <= 0.001,
+            .image => inst.fill_rgba[3] <= 0.001,
+            else => inst.fill_rgba[3] <= 0,
+        };
+    }
+
     fn expandedBounds(inst: *const Instance, vw: f32, vh: f32) ?[4]f32 {
         const k = std.enums.fromInt(Kind, inst.kind) orelse return null;
-        if (k != .backdrop_blur and inst.fill_rgba[3] <= 0.001 and inst.border_rgba[3] <= 0.001 and inst.shadow_rgba[3] <= 0.001) {
-            return null;
-        }
+        if (paintsNothing(inst, k)) return null;
         const pad = if (k == .rect) inst.rectVisualPad() else inst.border_width + inst.shadow_blur * 1.5 + @abs(inst.shadow_offset_x) + @abs(inst.shadow_offset_y) + 2.0;
         var bx0: f32 = 0;
         var by0: f32 = 0;
@@ -276,4 +310,24 @@ test "spatial grid uses the same edge rule as linear picking" {
             try std.testing.expectEqual(linear.hitTest(&insts, pt[0], pt[1]).?, insts[idx].node_id);
         }
     }
+}
+
+test "spatial grid viewport retarget respects the cap and empties stale bins" {
+    const insts = [_]Instance{.{ .rect = .{ 100, 70, 20, 20 }, .fill_rgba = .{ 1, 1, 1, 1 } }};
+    var grid = SpatialGrid.init(129, 99);
+    try grid.build(&insts);
+    grid.has_atlas_baseline = true;
+    try std.testing.expect(!grid.setViewport(129, 99));
+    try std.testing.expectEqual(@as(usize, 1), grid.queryTile(3, 2).len);
+    try std.testing.expect(grid.setViewport(33, 37));
+    try std.testing.expectEqual(@as(u32, 2), grid.cols);
+    try std.testing.expectEqual(@as(u32, 2), grid.rows);
+    try std.testing.expectEqual(@as(usize, 0), grid.queryTile(3, 2).len);
+    try std.testing.expect(grid.has_atlas_baseline);
+    try std.testing.expect(grid.setViewport(std.math.maxInt(u32), std.math.maxInt(u32)));
+    try std.testing.expectEqual(GRID_COLS, grid.cols);
+    try std.testing.expectEqual(GRID_ROWS, grid.rows);
+    try std.testing.expect(grid.setViewport(129, 99));
+    try grid.build(&insts);
+    try std.testing.expectEqual(@as(?u16, 0), grid.hitTestTopmost(&insts, 110, 80));
 }

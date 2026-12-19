@@ -59,6 +59,24 @@ def record_comparison(proc, evidence, expected):
         raise RuntimeError(f"Unexpected comparator result: {proc.stdout}")
 
 
+def record_device(proc, evidence):
+    # Preserve any identity printed before a renderer failure, then enforce its exit status.
+    device = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+    if device:
+        evidence["device"] = device
+    name = device.get("renderer", "").strip().lower()
+    if name:
+        if any(s in name for s in ("swiftshader", "llvmpipe", "softpipe", "software", "swrast", "warp")):
+            evidence["device_class"] = "software"
+        elif any(s in name for s in ("virtual", "vmware", "virgl")):
+            evidence["device_class"] = "virtual"
+        else:
+            evidence["device_class"] = "device"
+    proc.check_returncode()
+    if not name:
+        raise RuntimeError(f"Missing renderer identity: {proc.stdout}")
+
+
 def run(args, fixture, evidence):
     # The existing Zig comparator is named --compare-metal but accepts either
     # backend's top-down RGBA8 data, validating the oracle and inputs anew.
@@ -92,16 +110,7 @@ def run(args, fixture, evidence):
         renderer = gles3(fixture, fixture.parent / "gles3", mode)
         evidence["glsl_sha256"] = {p.name: digest(p) for p in fixture.glob("*.glsl")}
     print(renderer.stdout, renderer.stderr, flush=True)
-    renderer.check_returncode()
-    device = dict(line.split("=", 1) for line in renderer.stdout.splitlines() if "=" in line)
-    name = device["renderer"].lower()
-    if any(s in name for s in ("swiftshader", "llvmpipe", "softpipe", "software", "swrast", "warp")):
-        device_class = "software"
-    elif any(s in name for s in ("virtual", "vmware", "virgl")):
-        device_class = "virtual"
-    else:
-        device_class = "device"
-    evidence.update(device=device, device_class=device_class)
+    record_device(renderer, evidence)
     if args.api == "gles3":
         pixels.write_bytes((fixture / "gles3.rgba").read_bytes())
     evidence["readback_sha256"] = digest(pixels)

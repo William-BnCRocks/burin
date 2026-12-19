@@ -316,6 +316,67 @@ pub const GlyphAtlas = struct {
         return self.getOrRasterizeFace(codepoint, logical_px_height, weight, null);
     }
 
+    const Shelf = struct {
+        x: u32,
+        y: u32,
+        height: u32,
+
+        fn reserve(self: *Shelf, w: u32, h: u32) error{AtlasPixelsFull}!void {
+            if (self.x + w + ATLAS_PADDING > ATLAS_W) {
+                self.x = ATLAS_PADDING;
+                self.y += self.height + ATLAS_PADDING;
+                self.height = 0;
+            }
+            if (self.y + h + ATLAS_PADDING > ATLAS_H) return error.AtlasPixelsFull;
+            self.x += w + ATLAS_PADDING;
+            self.height = @max(self.height, h);
+        }
+    };
+
+    fn shelf(self: *const GlyphAtlas) Shelf {
+        return .{ .x = self.shelf_x, .y = self.shelf_y, .height = self.shelf_h };
+    }
+
+    pub const Prewarm = struct {
+        printable_ascii: bool = false,
+        codepoints: []const u21 = &.{},
+    };
+
+    /// Call once per selected style after initialization and scale/font setup.
+    /// Up to MAX_GLYPHS inputs, counting 95 for printable ASCII before deduplication.
+    /// Returns new entries. Each call is atomic on invalid input or capacity
+    /// failure. Unsupported scalars share the normal '?' fallback.
+    pub fn prewarm(self: *GlyphAtlas, style: TextStyle, request: Prewarm) !u32 {
+        const ascii_count: usize = if (request.printable_ascii) 95 else 0;
+        if (request.codepoints.len > MAX_GLYPHS - ascii_count) return error.RequestTooLarge;
+        if (self.symbol_font.glyph_count == 0) return error.UninitializedAtlas;
+        const px = clampFontPxHeight(style.px_height);
+        const weight = effectiveWeight(style);
+        const face = if (style.face) |f| &f.face else self.facePtr(weight);
+        var key: GlyphKey = .{ .codepoint = 0, .px_height = px, .weight = weight, .face_id = if (style.face) |f| f.id else 0 };
+        var planned = self.shelf();
+        var pending: [MAX_GLYPHS]u21 = undefined;
+        var count: u32 = 0;
+        for (0..ascii_count + request.codepoints.len) |i| {
+            const cp: u21 = if (i < ascii_count) @intCast(32 + i) else request.codepoints[i - ascii_count];
+            if (cp > 0x10ffff or (cp >= 0xd800 and cp <= 0xdfff)) return error.InvalidCodepoint;
+            key.codepoint = cp;
+            if (self.lookup(key) != null) continue;
+            const metrics = self.uncachedMetrics(cp, px, face) orelse fallback: {
+                key.codepoint = '?';
+                if (self.lookup(key) != null) continue;
+                break :fallback self.uncachedMetrics('?', px, face) orelse return error.MissingFallback;
+            };
+            if (std.mem.findScalar(u21, pending[0..count], key.codepoint) != null) continue;
+            if (self.entry_count + count >= MAX_GLYPHS) return error.AtlasEntriesFull;
+            try planned.reserve(metrics.width, metrics.height);
+            pending[count] = key.codepoint;
+            count += 1;
+        }
+        for (pending[0..count]) |cp| _ = try self.getOrRasterizeFace(cp, px, weight, style.face);
+        return count;
+    }
+
     fn getOrRasterizeFace(
         self: *GlyphAtlas,
         codepoint: u21,
@@ -330,7 +391,6 @@ pub const GlyphAtlas = struct {
         const phys_px = self.physicalPxHeight(clamped_px);
         const key: GlyphKey = .{ .codepoint = codepoint, .px_height = clamped_px, .weight = weight, .face_id = if (custom) |f| f.id else 0 };
         if (self.lookup(key)) |existing| return existing;
-        if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
         const face_opt = if (custom) |f| &f.face else self.facePtr(weight);
 
@@ -352,21 +412,16 @@ pub const GlyphAtlas = struct {
         } else {
             return self.getOrRasterizeFace('?', clamped_px, weight, custom);
         }
+        // Checked after fallback resolution so an unsupported scalar can reuse a cached '?'.
+        if (self.entry_count >= MAX_GLYPHS) return error.AtlasEntriesFull;
 
-        // Shelf pack.
-        if (self.shelf_x + w + ATLAS_PADDING > ATLAS_W) {
-            self.shelf_x = ATLAS_PADDING;
-            self.shelf_y += self.shelf_h + ATLAS_PADDING;
-            self.shelf_h = 0;
-        }
-        if (self.shelf_y + h + ATLAS_PADDING > ATLAS_H) {
-            return error.AtlasPixelsFull;
-        }
-
-        const ax = self.shelf_x;
-        const ay = self.shelf_y;
-        self.shelf_x += w + ATLAS_PADDING;
-        if (h > self.shelf_h) self.shelf_h = h;
+        var next = self.shelf();
+        try next.reserve(w, h);
+        const ax = next.x - w - ATLAS_PADDING;
+        const ay = next.y;
+        self.shelf_x = next.x;
+        self.shelf_y = next.y;
+        self.shelf_h = next.height;
 
         if (sym_glyph) |vg| {
             const stroke_em: f32 = switch (weight) {
@@ -457,8 +512,23 @@ pub const GlyphAtlas = struct {
                 .advance = existing.advance,
             };
         }
-        const phys_px = self.physicalPxHeight(clamped_px);
         const face_opt = if (custom) |f| &f.face else self.facePtr(weight);
+        if (self.uncachedMetrics(codepoint, clamped_px, face_opt)) |metrics| return metrics;
+        if (codepoint != '?') {
+            return self.glyphMetricsFace('?', clamped_px, weight, custom);
+        }
+        const phys_px = self.physicalPxHeight(clamped_px);
+        const fallback_box = ttf.glyphPixelBoxForFace(face_opt, '?', phys_px);
+        const fallback_adv = ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(clamped_px));
+        return .{
+            .width = fallback_box.width,
+            .height = fallback_box.height,
+            .advance = fallback_adv,
+        };
+    }
+
+    fn uncachedMetrics(self: *const GlyphAtlas, codepoint: u21, clamped_px: u16, face_opt: ?*const ttf.TtfFace) ?GlyphMetrics {
+        const phys_px = self.physicalPxHeight(clamped_px);
         if (ttf.glyphPixelBoxForFaceCodepoint(face_opt, codepoint, phys_px)) |box| {
             const logical_adv = ttf.glyphAdvanceForFaceCodepoint(face_opt, codepoint, @floatFromInt(clamped_px)) orelse (box.advance / self.scale_factor);
             return .{
@@ -477,16 +547,7 @@ pub const GlyphAtlas = struct {
                 .advance = logical_adv,
             };
         }
-        if (codepoint != '?') {
-            return self.glyphMetricsFace('?', clamped_px, weight, custom);
-        }
-        const fallback_box = ttf.glyphPixelBoxForFace(face_opt, '?', phys_px);
-        const fallback_adv = ttf.glyphAdvanceForFace(face_opt, '?', @floatFromInt(clamped_px));
-        return .{
-            .width = fallback_box.width,
-            .height = fallback_box.height,
-            .advance = fallback_adv,
-        };
+        return null;
     }
 
     pub fn measureCodepoint(cp: u21, px_height: u16) f32 {
@@ -1866,4 +1927,101 @@ test "MetricGlyphAtlas and GlyphAtlas clamp out-of-range font heights and match 
     try ga.emitText(&full_clip_buf, &full_clip_n, "A", 0.0, 0.0, 12, .{ 1, 1, 1, 1 }, clip_1px);
     try ma.emitText(&metric_clip_buf, &metric_clip_n, "A", 0.0, 0.0, 12, .{ 1, 1, 1, 1 }, clip_1px);
     try std.testing.expectEqual(full_clip_n, metric_clip_n);
+}
+
+test "prewarm preserves cold text metrics and coverage across repeated draws" {
+    const ga = try std.testing.allocator.create(GlyphAtlas);
+    defer std.testing.allocator.destroy(ga);
+    ga.initInPlace();
+    const heights = [_]u16{ 11, 12, 13 };
+    const label = "AV Wi · — …";
+    var extras = [_]u21{ '·', '—', '…', 'A', '…' };
+    var rng = std.Random.DefaultPrng.init(0x51ef);
+    const request: GlyphAtlas.Prewarm = .{ .printable_ascii = true, .codepoints = &extras };
+    var widths: [3]f32 = undefined;
+    var coverage: [3]u64 = undefined;
+    for (0..3) |pass| {
+        if (pass == 1) ga.clearShelf();
+        const generation = ga.generation;
+        const page = std.hash.Wyhash.hash(0, &ga.pixels);
+        for (heights, 0..) |px, i| {
+            const style: TextStyle = .{ .px_height = px };
+            if (pass == 0) {
+                widths[i] = ga.measureTextStyled(label, style);
+            } else {
+                if (pass == 2) rng.random().shuffleWithIndex(u21, &extras, u32);
+                try std.testing.expectEqual(@as(u32, if (pass == 1) 98 else 0), try ga.prewarm(style, request));
+            }
+            const before = ga.entry_count;
+            const gen = ga.generation;
+            var buf: [16]instance.Instance = undefined;
+            var n: u32 = 0;
+            try ga.emitText(&buf, &n, label, 0, 0, px, theme.DARK.text_primary, null);
+            try std.testing.expectEqual(7, n);
+            try std.testing.expectEqual(@as(u32, if (pass == 0) 7 else 0), ga.entry_count - before);
+            if (pass != 0) try std.testing.expectEqual(gen, ga.generation);
+            try std.testing.expectEqual(widths[i], ga.measureTextStyled(label, style));
+            var hash = std.hash.Wyhash.init(0);
+            for (buf[0..n]) |glyph| {
+                hash.update(std.mem.asBytes(&glyph.rect));
+                const x: usize = @intFromFloat(glyph.radii[0]);
+                const end: usize = @intFromFloat(glyph.radii[2]);
+                const top: usize = @intFromFloat(glyph.radii[1]);
+                const bottom: usize = @intFromFloat(glyph.radii[3]);
+                for (top..bottom) |y| hash.update(ga.pixels[y * ATLAS_W + x .. y * ATLAS_W + end]);
+            }
+            if (pass == 0) coverage[i] = hash.final() else try std.testing.expectEqual(coverage[i], hash.final());
+        }
+        if (pass == 2) {
+            try std.testing.expectEqual(generation, ga.generation);
+            try std.testing.expectEqual(page, std.hash.Wyhash.hash(0, &ga.pixels));
+        }
+    }
+}
+
+test "prewarm rejects batches atomically and reuses repeated fallback keys" {
+    const ga = try std.testing.allocator.create(GlyphAtlas);
+    defer std.testing.allocator.destroy(ga);
+    ga.initInPlace();
+    const style: TextStyle = .{ .weight = .bold, .px_height = 12 };
+    try std.testing.expectEqual(2, try ga.prewarm(style, .{ .codepoints = &.{ 'A', 'A', '🙂', '界' } }));
+    const request: GlyphAtlas.Prewarm = .{ .codepoints = &.{ 'W', 'i' } };
+    const initial = std.hash.Wyhash.hash(0, std.mem.asBytes(ga));
+    try std.testing.expectError(error.InvalidCodepoint, ga.prewarm(style, .{ .codepoints = &.{ 'W', 0xd800 } }));
+    try std.testing.expectError(error.RequestTooLarge, ga.prewarm(style, .{ .codepoints = &(@as([MAX_GLYPHS + 1]u21, @splat('i'))) }));
+    try std.testing.expectEqual(initial, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
+    ga.entry_count = MAX_GLYPHS - 1;
+    const full = std.hash.Wyhash.hash(0, std.mem.asBytes(ga));
+    try std.testing.expectError(error.AtlasEntriesFull, ga.prewarm(style, request));
+    try std.testing.expectEqual(full, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
+    ga.clearShelf();
+    ga.shelf_y = ATLAS_H - ATLAS_PADDING - 12;
+    ga.shelf_x = ATLAS_W - ATLAS_PADDING - ga.glyphMetricsWeighted('W', 12, .bold).width;
+    const last = std.hash.Wyhash.hash(0, std.mem.asBytes(ga));
+    try std.testing.expectError(error.AtlasPixelsFull, ga.prewarm(style, request));
+    try std.testing.expectEqual(last, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
+}
+
+test "unsupported scalars resolve to a cached fallback without spending a slot" {
+    const ga = try std.testing.allocator.create(GlyphAtlas);
+    defer std.testing.allocator.destroy(ga);
+    ga.initInPlace();
+    const style: TextStyle = .{ .weight = .semibold, .px_height = 14 };
+    ga.entry_count = MAX_GLYPHS - 1;
+    try std.testing.expectEqual(1, try ga.prewarm(style, .{ .codepoints = &.{'🙂'} }));
+    try std.testing.expectEqual(MAX_GLYPHS, ga.entry_count);
+    const q = &ga.entries[MAX_GLYPHS - 1];
+    try std.testing.expectEqual(@as(u21, '?'), q.key.codepoint);
+    const full = std.hash.Wyhash.hash(0, std.mem.asBytes(ga));
+    try std.testing.expectEqual(0, try ga.prewarm(style, .{ .codepoints = &.{ '界', '🙂' } }));
+    for ([_]u21{ '🙂', '界', '?' }) |cp| try std.testing.expectEqual(q, try ga.getOrRasterizeFace(cp, 14, .semibold, null));
+    var buf: [4]instance.Instance = undefined;
+    var n: u32 = 0;
+    try ga.emitTextStyled(&buf, &n, "🙂界", 0, 0, style, null);
+    try std.testing.expectEqual(2, n);
+    try std.testing.expectEqual(full, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
+    try std.testing.expectError(error.AtlasEntriesFull, ga.getOrRasterizeFace('A', 14, .semibold, null));
+    try std.testing.expectError(error.AtlasEntriesFull, ga.getOrRasterizeFace('🙂', 14, .regular, null));
+    try std.testing.expectError(error.AtlasEntriesFull, ga.prewarm(style, .{ .codepoints = &.{'A'} }));
+    try std.testing.expectEqual(full, std.hash.Wyhash.hash(0, std.mem.asBytes(ga)));
 }

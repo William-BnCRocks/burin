@@ -1494,6 +1494,40 @@ pub fn verifyActionSurfaceFrame(
     return rep;
 }
 
+/// Supplement screen_test.verify's logical bounds and center hits with a check
+/// of the final RGBA8 samples, including antialiasing. Supply an independent
+/// full-frame reference without the overlay and a half-open physical pixel
+/// rectangle. Returns the first changed (x, y) in row order, or null.
+/// Identical composited colors cannot reveal drawing or prove hit ownership.
+pub fn firstCutoutChange(
+    actual: *const cpu_raster.Framebuffer,
+    reference: []const u8,
+    cutout: cpu_raster.PixelRect,
+) !?[2]u32 {
+    const w = actual.width;
+    const h = actual.height;
+    if (w == 0 or h == 0 or w > cpu_raster.MAX_FB_DIM or h > cpu_raster.MAX_FB_DIM)
+        return error.InvalidDimensions;
+    const len = w * h * 4;
+    if (actual.pixels.len != len or reference.len != len) return error.InvalidLength;
+    const a = @intFromPtr(actual.pixels.ptr);
+    const b = @intFromPtr(reference.ptr);
+    if (@max(a, b) - @min(a, b) < len) return error.AliasedReference;
+    if (cutout.x0 >= cutout.x1 or cutout.y0 >= cutout.y1 or cutout.x1 > w or cutout.y1 > h)
+        return error.InvalidCutout;
+
+    var y = cutout.y0;
+    while (y < cutout.y1) : (y += 1) {
+        var x = cutout.x0;
+        while (x < cutout.x1) : (x += 1) {
+            const off = (y * w + x) * 4;
+            if (!std.mem.eql(u8, actual.pixels[off..][0..4], reference[off..][0..4]))
+                return .{ x, y };
+        }
+    }
+    return null;
+}
+
 fn splitMix64(state: *u64) u64 {
     state.* +%= 0x9E3779B97F4A7C15;
     var z = state.*;
@@ -2280,4 +2314,149 @@ test "verifyActionSurfaceFrame fails closed on invalid inputs, bad safe-area/key
     });
     try std.testing.expect(sep_rep.ok());
     try std.testing.expectEqual(@as(u32, 0), sep_rep.keyboard_occlusion_violations);
+}
+
+const screen_test = @import("screen_test.zig");
+const ViewportMetrics = @import("viewport.zig").ViewportMetrics;
+
+test "interaction: draw order can block a center despite passing geometry" {
+    const t = std.testing;
+    var buf: [4]instance.Instance = undefined;
+    const dark = theme.preset(.dark);
+    var ui = kit.HeadlessDrawBuilder.initHeadless(&buf, dark);
+    try ui.rectId(10, 10, 40, 20, dark.surface, dark.border, 1, 2, 101);
+    try ui.rectId(25, 15, 20, 10, dark.accent, dark.border, 1, 2, 202);
+    try t.expect(verifyInstances(ui.slice(), 64, 64, dark.surface, 4.5).ok());
+    try t.expectEqual(@as(?u32, 202), ui.hitTest(30, 20));
+
+    const vp = try ViewportMetrics.desktop(64, 64, 1);
+    var actions = a11y.ActionSurface.init(1);
+    const back = a11y.ActionItem.init(101, "Back", true, buf[0].rect);
+    var front = a11y.ActionItem.init(202, "Front", true, buf[1].rect);
+    actions.publish(&.{ back, front });
+    try t.expectError(error.UnreachableControl, screen_test.verify(vp, ui.slice(), dark.bg, &actions));
+
+    // A disabled item still intercepts input above an enabled action.
+    front.enabled = false;
+    actions.publish(&.{ back, front });
+    try t.expectError(error.UnreachableControl, screen_test.verify(vp, ui.slice(), dark.bg, &actions));
+    actions.publish(&.{ front, back });
+    try t.expect(actions.isTopmostAtPoint(1, 30, 20));
+    try t.expectError(error.WrongHit, screen_test.verify(vp, ui.slice(), dark.bg, &actions));
+    std.mem.swap(instance.Instance, &buf[0], &buf[1]);
+    try screen_test.verify(vp, ui.slice(), dark.bg, &actions);
+    try t.expectEqual(@as(?u32, 101), ui.hitTest(30, 20));
+}
+
+test "interaction: tracked body clears inset but shadow paints inside it" {
+    const t = std.testing;
+    const shadow: instance.Instance = .{
+        .node_id = 7,
+        .rect = .{ 10, 12, 20, 10 },
+        .fill_rgba = .{ 1, 1, 1, 1 },
+        .shadow_rgba = .{ 0, 0, 0, 1 },
+        .shadow_blur = 4,
+        .shadow_offset_y = -5,
+    };
+    try t.expectEqual(0, countSafeAreaViolations(&.{shadow}, 7, 64, 64, .{ 10, 0, 0, 0 }));
+    var pixels: [64 * 64 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(64, 64, &pixels);
+    cpu_raster.rasterizeOverlayWithAtlas(&fb, &.{shadow}, null, null);
+    const reference: [64 * 64 * 4]u8 = @splat(0);
+    const top: cpu_raster.PixelRect = .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 10 };
+    try t.expect(try firstCutoutChange(&fb, &reference, top) != null);
+    try t.expect(pixels[(8 * 64 + 20) * 4 + 3] > 0);
+    try t.expectEqual(@as(?u32, null), kit.hitTest(&.{shadow}, 20, 8));
+
+    var actions = a11y.ActionSurface.init(1);
+    actions.publish(&.{a11y.ActionItem.init(7, "Open", true, shadow.rect)});
+    var vp = try ViewportMetrics.desktop(64, 64, 1);
+    vp.safe_area.top = 10;
+    const clear = [4]f32{ 0, 0, 0, 0 };
+    try t.expectError(error.UnsafeContent, screen_test.verify(vp, &.{shadow}, clear, &actions));
+    var clipped = shadow;
+    clipped.flags = instance.Instance.FLAG_CLIP_ENABLED;
+    clipped.clip_rect = .{ 0, 10, 64, 54 };
+    try screen_test.verify(vp, &.{clipped}, clear, &actions);
+    fb.clear(clear);
+    cpu_raster.rasterizeOverlayWithAtlas(&fb, &.{clipped}, null, null);
+    try t.expect(try firstCutoutChange(&fb, &reference, top) == null);
+}
+
+test "interaction: anonymous button glyph passes through, tagged glyph takes the center" {
+    const t = std.testing;
+    const clear = [4]f32{ 0, 0, 0, 1 };
+    var actions = a11y.ActionSurface.init(1);
+    actions.publish(&.{a11y.ActionItem.init(5, "X", true, .{ 10, 10, 60, 32 })});
+    for ([_]f32{ 1, 1.5, 2 }) |scale| {
+        var buf: [8]instance.Instance = undefined;
+        var ui = kit.HeadlessDrawBuilder.initHeadless(&buf, theme.preset(.dark));
+        try ui.atlas.setScaleFactor(scale);
+        try ui.button(10, 10, 60, 32, "X", 16, @splat(1), @splat(0), clear, 2, 5);
+        const vp = try ViewportMetrics.desktop(80, 64, scale);
+        try t.expectEqual(@backingInt(instance.Kind.glyph), buf[1].kind);
+        try t.expectEqual(@as(?u32, 5), ui.hitTest(40, 26));
+        try screen_test.verify(vp, ui.slice(), clear, &actions);
+        buf[1].node_id = 9;
+        try t.expectEqual(@as(?u32, 9), ui.hitTest(40, 26));
+        try t.expectError(error.WrongHit, screen_test.verify(vp, ui.slice(), clear, &actions));
+        try t.expectError(error.MissingHit, screen_test.verify(vp, &.{}, clear, &actions));
+
+        // Picking the correct ID alone cannot establish visible control ink.
+        buf[0].fill_rgba = @splat(0);
+        try t.expectEqual(@as(?u32, 5), kit.hitTest(buf[0..1], 40, 26));
+        try t.expectError(error.InvisibleControl, screen_test.verify(vp, buf[0..1], clear, &actions));
+    }
+}
+
+test "interaction: fractional inset at the nominal edge of an antialiased stroke" {
+    const t = std.testing;
+    var actions = a11y.ActionSurface.init(1);
+    const button: instance.Instance = .{ .node_id = 1, .rect = .{ 8, 24, 32, 24 }, .fill_rgba = @splat(1) };
+    actions.publish(&.{a11y.ActionItem.init(1, "Open", true, button.rect)});
+    const stroke: instance.Instance = .{ .kind = @backingInt(instance.Kind.segment), .rect = .{ 8, 10.75, 40, 10.75 }, .border_width = 2, .fill_rgba = @splat(1) };
+    const draw = [_]instance.Instance{ button, stroke };
+    var vp = try ViewportMetrics.desktop(64, 64, 1);
+    vp.safe_area.top = 10;
+    try t.expectError(error.UnsafeContent, screen_test.verify(vp, &draw, @splat(0), &actions));
+    vp.safe_area.top = 9.75;
+    try screen_test.verify(vp, &draw, @splat(0), &actions);
+    var pixels: [64 * 64 * 4]u8 = @splat(0);
+    var fb = cpu_raster.Framebuffer.init(64, 64, &pixels);
+    cpu_raster.rasterizeOverlayWithAtlas(&fb, &draw, null, null);
+    const reference: [64 * 64 * 4]u8 = @splat(0);
+    const changed = try firstCutoutChange(&fb, &reference, .{ .x0 = 20, .y0 = 0, .x1 = 40, .y1 = 10 });
+    try t.expectEqual([2]u32{ 20, 9 }, changed.?);
+    try t.expectEqual(64, pixels[(9 * 64 + 20) * 4 + 3]);
+
+    // At 2x the last sample strictly above 9.75 dp is at 9.25 dp.
+    var large: [128 * 128 * 4]u8 = @splat(0);
+    const blank = large;
+    var scaled = cpu_raster.Framebuffer.initScaled(128, 128, 2, &large);
+    cpu_raster.rasterizeOverlayWithAtlas(&scaled, &draw, null, null);
+    try t.expect(try firstCutoutChange(&scaled, &blank, .{ .x0 = 40, .y0 = 0, .x1 = 80, .y1 = 19 }) == null);
+    try t.expect(large[(19 * 128 + 40) * 4 + 3] > 0);
+}
+
+test "interaction: cutout uses physical half-open bounds and rejects invalid references" {
+    const t = std.testing;
+    var seed: u64 = 0xa8c7_061d;
+    var reference: [16 * 8 * 4]u8 = undefined;
+    for (&reference) |*v| v.* = @truncate(splitMix64(&seed));
+    var pixels = reference;
+    const fb = cpu_raster.Framebuffer.initScaled(16, 8, 2, &pixels);
+    const area: cpu_raster.PixelRect = .{ .x0 = 3, .y0 = 1, .x1 = 12, .y1 = 6 };
+    for (0..128) |_| {
+        const i: usize = @intCast(splitMix64(&seed) % pixels.len);
+        pixels[i] ^= 1;
+        const x: u32 = @intCast((i / 4) % 16);
+        const y: u32 = @intCast(i / 64);
+        const expected: ?[2]u32 = if (x >= 3 and x < 12 and y >= 1 and y < 6) .{ x, y } else null;
+        try t.expectEqual(expected, try firstCutoutChange(&fb, &reference, area));
+        pixels[i] ^= 1;
+    }
+    try t.expectError(error.AliasedReference, firstCutoutChange(&fb, &pixels, area));
+    try t.expectError(error.InvalidLength, firstCutoutChange(&fb, reference[1..], area));
+    try t.expectError(error.InvalidCutout, firstCutoutChange(&fb, &reference, .{ .x0 = 3, .x1 = 3, .y0 = 0, .y1 = 1 }));
+    try t.expectError(error.InvalidCutout, firstCutoutChange(&fb, &reference, .{ .x0 = 0, .x1 = 17, .y0 = 0, .y1 = 1 }));
 }

@@ -73,9 +73,15 @@ pub fn main() !void {
     // 1. Initialize the static-capacity TrueType/UTF-8 glyph shelf atlas.
     const ga = try gpa.create(burin.atlas.GlyphAtlas);
     defer gpa.destroy(ga);
-    ga.reset();
-    // Optional: load a custom/system .ttf byte slice (e.g. Segoe UI or Inter)
+    ga.initInPlace();
+    // Optionally load a system font from a caller-owned .ttf slice.
     // try ga.loadTtfSlice(.regular, ttf_bytes);
+
+    // Optionally prepare a known style before the first frame.
+    _ = try ga.prewarm(.{ .px_height = 12 }, .{
+        .printable_ascii = true,
+        .codepoints = &.{ '·', '—', '…' },
+    });
 
     // 2. Build a frame of 128-byte Instance draw records with DrawBuilder.
     var instances: [256]burin.instance.Instance = @splat(.{});
@@ -116,6 +122,62 @@ pub fn main() !void {
     // For Win32 StretchDIBits, convert in-place: fb.toBgraPremulInPlace();
 }
 ```
+
+### Updating a retained overlay
+
+Use `ga.prewarm` after choosing a font and scale. It returns the number of added
+entries. A failed batch leaves the atlas unchanged. Other text still loads on demand.
+
+For a retained CPU surface, keep `burin.cpu_raster.DamageRenderer` and its
+history alive across frames. Its `draw` method returns the pixel rectangles to
+upload. Call `invalidate()` if another writer touches the surface.
+
+For a retained **tiled** surface, keep the grid, tracker and pixels across
+frames. Use a separate grid and history for each retained pixel buffer.
+The grid follows framebuffer resizes. Diff the draw lists using
+the logical dimensions of your scene. After diffing, call
+`tracker.markFull(width, height)` on the first frame, when replacing the pixel
+buffer or when changing the background. Use logical units for both dimensions.
+
+```zig
+var slots: [16]burin.cpu_raster.PixelRect = undefined;
+const drawn = try burin.cpu_raster.rasterizeTiledDamageAndUploads(
+    &fb, ui.slice(), dark.bg, ga, null, null, &grid, &tracker, &slots,
+);
+for (drawn.rects) |r| {
+    try uploadRegion(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+}
+```
+
+`drawn.tiles` counts the rasterized tiles. The returned rectangles borrow
+`slots` and include changes detected by the grid, even if the draw list stayed
+the same. `uploadRegion` is your texture upload function. The upper edges are
+exclusive. An empty result skips the upload. Extra rectangles merge into the
+last slot, so a smaller buffer can increase the area copied.
+
+If you already track every change in your own renderer, convert the tracker's
+logical damage to physical pixels directly. This only covers declared damage.
+`tracker.diffInstances` compares draw lists only. If an atlas can change
+between frames, diff with `tracker.diffInstancesWithAtlases` and pass each
+atlas `generation`, or add the changed area yourself. The generation check
+cannot see an atlas replaced by one that reuses the same generation. In that
+case mark the frame dirty or use the tiled upload helper above, which also
+checks atlas identity.
+
+```zig
+var slots: [16]burin.cpu_raster.PixelRect = undefined;
+const rects = try burin.cpu_raster.damagePixelRects(
+    &tracker, fb.width, fb.height, fb.scale_factor, &slots,
+);
+for (rects) |r| {
+    try uploadRegion(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+}
+```
+
+To check a transparent opening, compare the rendered RGBA8 pixels
+against a separate frame without the overlay using
+`burin.ui_verifier.firstCutoutChange`. Use `burin.screen_test.verify` to
+check that the intended actions receive input at their centers.
 
 ### Core `Instance` Struct Layout (`burin.instance.Instance`, 128 bytes)
 
