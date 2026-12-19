@@ -17,9 +17,13 @@ deadline in Zig/Wasm. Each attached viewer consumes its own updates. The browser
 native events, fetches the next page, updates the addressed DOM and checks the rendered layers.
 A failed projection identifies the affected width. The other views keep receiving
 updates. On the next delivery Etch remounts the failed view and replays its
-current state. It rejects input from that view until delivery succeeds.
+current state. It rejects input, links and form submissions from that view
+until delivery succeeds; the other views and the toolbar keep working. If an
+edit does not fit the transfer buffer or Etch refuses it, Etch remounts only
+that view from the accepted edits and the status line names the reason.
 [The Wasm test](../tests/etch_preview_wasm.mjs) exercises this with a failed
-field update, a late viewer and a delayed blur from the previous focus owner.
+field update, a late viewer and a delayed blur from the previous focus owner,
+and drives the browser adapter itself through stand-in DOM bindings.
 [The Chromium trace](../tests/etch_preview.py) deliberately changes one caption to confirm that the
 tester reports a mismatch. [The hosted four-pane example](README.md#live-browser-demo) is a separate demo.
 

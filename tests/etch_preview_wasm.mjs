@@ -5,9 +5,9 @@ import { readFile } from "node:fs/promises";
 const wasm = await readFile("zig-out/etch-preview/_burin/tester.wasm");
 const decode = (ptr, len) => Buffer.from(etch.memory.buffer, ptr, len).toString();
 const views = new Map();
-let failed = 0, missing = 0, request, writes = 0;
+let failed = 0, missing = 0, request, posted, writes = 0;
 const host = {
-    request(path, size) { request = decode(path, size); },
+    request(path, size, body, length, post) { request = decode(path, size); posted = post && decode(body, length); },
     mount(id, revision, ptr, len) {
         views.set(id, { revision, body: decode(ptr, len), focus: 0 });
         return true;
@@ -81,4 +81,238 @@ all("body", "document");
 all("field", ["1", "next"]);
 all("slide", 1);
 all("focus", 0);
+
+// A failed or unknown view cannot start a request. A current one can.
+attach(2, 860);
+assert(etch.flush());
+const sibling = views.get(1);
+missing = 2;
+assert(etch.input(1, 1n, ...send("1", "kept"), false));
+assert.equal(failed, 0b10);
+request = undefined;
+assert(!etch.follow(2, 1n, ...send("/stale", "a=1"), true));
+assert(!etch.follow(1, 2n, ...send("/stale"), false));
+assert(!etch.follow(3, 1n, ...send("/stale"), false));
+assert.equal(request, undefined);
+assert(etch.follow(1, 1n, ...send("/save", "method=get"), true));
+assert.deepEqual([request, posted], ["/save", "method=get"]);
+etch.cancel();
+// Restoring replays the accepted edits into that view alone.
+assert(!etch.restore(2));
+assert.equal(failed, 0b10);
+missing = 0;
+assert(etch.restore(2));
+assert.equal(failed, 0);
+assert.deepEqual(views.get(2).field, ["1", "kept"]);
+assert.equal(views.get(1), sibling);
+assert(!etch.restore(9));
+// The transfer buffer and field budget count UTF-8 bytes.
+const capacity = etch.capacity();
+const fits = "é".repeat(capacity / 2 - 1) + "a";
+assert(!etch.input(1, 1n, ...send("2", fits), false));
+all("field", ["1", "kept"]);
+assert(etch.input(1, 1n, ...send("1", fits), false));
+all("field", ["1", fits]);
+assert(etch.input(2, 1n, ...send("1", "kept"), false));
+all("field", ["1", "kept"]);
 console.log("Etch Wasm delivery, focus ownership and partial projection recovery passed");
+
+// Drive the browser adapter with stand-in DOM bindings and the same Wasm.
+const dashed = key => "data-" + key.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
+class Element {
+    constructor(localName, attributes = {}, children = []) {
+        Object.assign(this, {localName, attributes: new Map(Object.entries(attributes)), children, listeners: {}});
+        this.type = attributes.type ?? localName;
+        this.value = attributes.value ?? "";
+        this.checked = this.open = false;
+        this.dataset = new Proxy({}, {
+            get: (_, key) => this.attributes.get(dashed(key)),
+            set: (_, key, value) => (this.attributes.set(dashed(key), String(value)), true),
+        });
+        for (const child of children) child.parentNode = this;
+    }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    setAttribute(name, value) { this.attributes.set(name, value); }
+    removeAttribute(name) { this.attributes.delete(name); }
+    addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener); }
+    contains(node) {
+        for (; node; node = node.parentNode) if (node === this) return true;
+        return false;
+    }
+    closest(selector) {
+        for (let node = this; node; node = node.parentNode) if (matches(node, selector)) return node;
+        return null;
+    }
+    querySelectorAll(selector) {
+        return this.children.flatMap(child => [...(matches(child, selector) ? [child] : []), ...child.querySelectorAll(selector)]);
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+}
+function compound(node, selector) {
+    const attr = name => node.attributes.get(name) ?? null;
+    return [...selector.matchAll(/^[a-z]+|\.([\w-]+)|\[([\w-]+)(?:(~?=)"([^"]*)")?\]|:checked/g)].every(([token, cls, name, op, value]) =>
+        token === ":checked" ? node.checked : cls ? attr("class")?.split(" ").includes(cls) :
+        name ? attr(name) !== null && (!op || (op === "=" ? attr(name) === value : attr(name).split(" ").includes(value))) :
+        node.localName === token);
+}
+function matches(node, selector) {
+    return selector.split(",").some(part => {
+        const [last, ...rest] = part.trim().split(/\s+/).reverse();
+        let at = compound(node, last) ? node.parentNode : null;
+        for (const step of rest) {
+            while (at && !compound(at, step)) at = at.parentNode;
+            if (!at) return false;
+            at = at.parentNode;
+        }
+        return compound(node, last);
+    });
+}
+const field = (localName, name, id) => new Element(localName, {name, "data-burin-id": String(id)});
+// Named controls shadow the form's own properties, as in a browser.
+function form(attributes, controls) {
+    const node = new Element("form", attributes, controls);
+    for (const control of controls) if (control.attributes.has("name")) node[control.attributes.get("name")] = control;
+    return node;
+}
+const page = () => new Element("html", {class: "burin"}, [new Element("body", {}, [
+    new Element("a", {href: "/next"}),
+    form({method: "POST", action: "/save?x=1"}, [field("input", "method", 1), field("input", "getAttribute", 2),
+        field("input", "action", 3), field("textarea", "note", 4), new Element("button", {name: "go", value: "1"})]),
+    form({}, [field("input", "q", 5)]),
+])]);
+class FormData {
+    constructor(form, submitter) {
+        this.entries = [...form.querySelectorAll("input,textarea"), ...(submitter ? [submitter] : [])]
+            .map(node => [node.attributes.get("name"), node.value]);
+    }
+    [Symbol.iterator]() { return this.entries[Symbol.iterator](); }
+}
+class DOMParser {
+    parseFromString(raw) {
+        assert(raw.startsWith("/"));
+        const root = page(), doc = new Element("#document", {}, [root]);
+        doc.documentElement = root;
+        return doc;
+    }
+}
+const requests = [], frames = [];
+async function fetch(url, options) {
+    if (typeof url === "string") return null;
+    requests.push([options.method, url.pathname + url.search, options.body?.toString()]);
+    return {headers: new Map([["Content-Type", "text/html"]]), url: url.href, text: async () => url.pathname};
+}
+const status = {textContent: ""}, path = {value: "", blur() {}}, sizes = {value: "1440×900, 768×1024, 390×844"};
+const stage = {clientWidth: 3000, clientHeight: 1200, style: {setProperty() {}}, replaceChildren() {}, append() {},
+    setAttribute() {}, removeAttribute() {}};
+const toolbar = {footer: status, main: stage, "#path": path, "#fit": {}, "#sizes": sizes, "#home": {}, "#back": {}, "#refresh": {}};
+const document = {querySelector: selector => toolbar[selector], createElement(tag) {
+    const node = {style: {setProperty() {}}, append() {}};
+    if (tag !== "iframe") return node;
+    frames.push(node);
+    node.contentWindow = {CSSStyleSheet: class { replaceSync() {} }, scrollTo() {}};
+    node.contentDocument = {open() {}, write() {}, close() {}, importNode: root => root,
+        replaceChild(root) { root.parentNode = null; this.documentElement = root; },
+        querySelector(selector) { return this.documentElement.querySelector(selector); }};
+    return node;
+}};
+const scope = {document, fetch, Element, FormData, DOMParser, location: {origin: "http://127.0.0.1"},
+    WebAssembly: {instantiateStreaming: (_, imports) => WebAssembly.instantiate(wasm, imports)},
+    matchMedia: () => ({matches: true}), CSS: {escape: String}, ResizeObserver: class { observe() {} },
+    requestAnimationFrame: () => 0};
+new Function(...Object.keys(scope), await readFile("src/etch_preview.js", "utf8"))(...Object.values(scope));
+async function until(done) {
+    for (let i = 0; i < 1000 && !done(); i++) await new Promise(resolve => setTimeout(resolve, 1));
+    assert(done(), status.textContent);
+}
+function fire(target, type, extra = {}) {
+    const event = {type, target, preventDefault() { this.defaultPrevented = true; }, ...extra};
+    for (let node = target; node; node = node.parentNode) {
+        for (const listener of node.listeners[type] ?? []) listener(event);
+        node["on" + type]?.(event);
+    }
+    return event;
+}
+const panes = () => frames.slice(-3).map(frame => frame.contentDocument.documentElement);
+const control = (root, name) => root.querySelector(`[name="${name}"]`);
+const type = (root, name, value) => fire(Object.assign(control(root, name), {value}), "input");
+// Report lengths so a mismatch in a 4 MiB value stays readable.
+function shown(name, value) {
+    const seen = panes().map(root => control(root, name).value);
+    assert(seen.every(text => text === value), `${name}: ${seen.map(text => text.length)} characters, expected ${value.length}`);
+}
+const loaded = async count => {
+    await until(() => requests.length === count && status.textContent.startsWith("Etch"));
+    return panes();
+};
+let roots = await loaded(1);
+assert.deepEqual(requests, [["GET", "/", undefined]]);
+
+// An oversized edit leaves the transfer buffer untouched, and only its view
+// is remounted from the accepted value. Siblings keep their documents.
+type(roots[0], "note", fits);
+shown("note", fits);
+type(roots[0], "note", "é".repeat(capacity / 2));
+assert.match(status.textContent, /exceeds the transfer buffer\. The accepted value is restored\.$/);
+assert.notEqual(panes()[0], roots[0]);
+assert(panes().slice(1).every((root, i) => root === roots[i + 1]));
+shown("note", fits);
+roots = panes();
+type(roots[1], "note", "café");
+shown("note", "café");
+// An edit that fits the buffer but not the field budget is refused the same way.
+type(roots[2], "method", "x".repeat(capacity - 4));
+assert.match(status.textContent, /Etch refused this edit\. The accepted value is restored\.$/);
+shown("method", "");
+shown("note", "café");
+assert.equal(requests.length, 1);
+
+// A failed view cannot submit or follow a link. A current one and the toolbar can.
+roots = panes();
+const breakMiddle = () => {
+    control(roots[1], "note").setAttribute("data-etch-key", "lost");
+    type(roots[0], "note", "tea");
+    assert.match(status.textContent, /Projection failed at 768px/);
+};
+breakMiddle();
+const link = roots[1].querySelector("a");
+assert(fire(link, "click").defaultPrevented);
+assert(fire(roots[1].querySelector("form"), "submit").defaultPrevented);
+assert.match(status.textContent, /This view is out of date/);
+assert.equal(requests.length, 1);
+toolbar["#home"].onclick();
+roots = await loaded(2);
+assert.deepEqual(requests[1], ["GET", "/", undefined]);
+// A field named method cannot turn a POST into a GET, and fields named
+// getAttribute or action cannot replace the authored action.
+type(roots[2], "method", "get");
+type(roots[2], "getAttribute", "x");
+type(roots[2], "action", "/elsewhere");
+breakMiddle();
+const post = roots[2].querySelector("form");
+fire(post, "submit", {submitter: control(roots[2], "go")});
+roots = await loaded(3);
+assert.deepEqual(requests[2], ["POST", "/save?x=1", "method=get&getAttribute=x&action=%2Felsewhere&note=tea&go=1"]);
+assert(!/failed/.test(status.textContent), status.textContent);
+
+// Typing into a failed view remounts it from the accepted state.
+breakMiddle();
+type(roots[1], "note", "unsent");
+assert.match(status.textContent, /Etch refused this edit\. The accepted value is restored\.$/);
+shown("note", "tea");
+assert(!/failed/.test(status.textContent), status.textContent);
+
+// Retired documents stay inert after a preset change.
+const retired = panes();
+sizes.value = "859×900, 860×900, 861×900";
+sizes.onchange();
+shown("note", "tea");
+assert(fire(retired[0].querySelector("a"), "click").defaultPrevented);
+fire(retired[1].querySelector("form"), "submit", {submitter: control(retired[1], "go")});
+type(retired[2], "note", "retired");
+shown("note", "tea");
+assert.equal(requests.length, 3);
+// A form without method or action submits a GET to the current path.
+fire(panes()[1].querySelectorAll("form")[1], "submit");
+await loaded(4);
+assert.deepEqual(requests[3], ["GET", "/save?q=", undefined]);
+console.log("Etch adapter navigation gates, authored form attributes and edit restoration passed");

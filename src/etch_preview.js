@@ -26,6 +26,8 @@
             try { write(...args); return true; } catch { return false; }
         };
     }
+    // A form exposes each named control as a property that hides its own.
+    const authored = (node, name) => Element.prototype.getAttribute.call(node, name);
     function requirePeer(ok) {
         if (!ok) throw Error("Etch rejected a viewport operation.");
     }
@@ -156,7 +158,14 @@
             // A queued event can outlive its document or its pane.
             if (!key || !current(node)) return;
             const details = node.localName === "details";
-            requirePeer(etch.input(id, revision, ...send(key, details ? "" : node.value), details ? node.open : node.checked));
+            try {
+                if (!etch.input(id, revision, ...send(key, details ? "" : node.value), details ? node.open : node.checked))
+                    throw Error("Etch refused this edit.");
+            } catch (err) {
+                // Etch remounts only this view from its accepted edits.
+                const restored = etch.restore(id);
+                status.textContent += "  ·  " + err.message + (restored ? " The accepted value is restored." : "");
+            }
         };
         root.oninput = root.onchange = event => {
             if (event.target.type === "file" || event.target.type === "hidden" || event.isComposing) return;
@@ -166,23 +175,21 @@
         root.addEventListener("compositionend", event => edit(event.target));
         root.addEventListener("toggle", event => edit(event.target), true);
         root.onclick = event => {
-            const dot = event.target.closest("input[data-burin-slide]");
-            if (dot) {
-                requirePeer(etch.select(id, revision, Number(dot.value) >> 1, performance.now()));
-                return;
-            }
             const link = event.target.closest("a[href]");
-            if (!link) return;
-            event.preventDefault();
-            visit(link.getAttribute("href"));
+            if (link) event.preventDefault();
+            if (!current(event.target)) return;
+            const dot = event.target.closest("input[data-burin-slide]");
+            if (dot) requirePeer(etch.select(id, revision, Number(dot.value) >> 1, performance.now()));
+            else if (link) visit(link.getAttribute("href"), undefined, 0, [id, revision]);
         };
         root.onsubmit = event => {
             event.preventDefault();
             const form = event.target;
+            if (!current(form)) return;
             const data = new URLSearchParams(new FormData(form, event.submitter));
-            const action = form.getAttribute("action") || path.value;
-            if (form.method === "post") visit(action, data.toString());
-            else visit(action.split("?")[0] + "?" + data);
+            const action = authored(form, "action") || path.value;
+            if (authored(form, "method")?.toLowerCase() === "post") visit(action, data.toString(), 0, [id, revision]);
+            else visit(action.split("?")[0] + "?" + data, undefined, 0, [id, revision]);
         };
         frame.contentWindow.scrollTo(0,0);
     }
@@ -225,11 +232,14 @@
             url.pathname.startsWith("/_burin/")) throw Error("Choose a local app path.");
         return url;
     }
-    function visit(value, body, intent = 0) {
+    // A view passes its own ID and revision; Etch refuses it unless it is current.
+    function visit(value, body, intent = 0, view) {
         try {
             const url = intent ? null : local(value);
-            if (!etch.visit(intent, ...send(url ? url.pathname + url.search : "", body), body !== undefined))
-                throw Error(pending ? "Still loading " + pending + "…" : "Etch rejected this navigation.");
+            const sent = send(url ? url.pathname + url.search : "", body), post = body !== undefined;
+            if (!(view ? etch.follow(...view, ...sent, post) : etch.visit(intent, ...sent, post)))
+                throw Error(pending ? "Still loading " + pending + "…" : view ?
+                    "This view is out of date. Use a current view or the toolbar." : "Etch rejected this navigation.");
         } catch (err) { status.textContent = err.message; }
     }
     async function request(ptr, len, data, size, post) {

@@ -153,6 +153,13 @@ pub const Session = struct {
         return url;
     }
 
+    /// Start a visit from a viewer's link or form. Only a viewer that shows
+    /// the current revision can navigate; a failed or retired one cannot.
+    pub fn follow(self: *Session, id: u32, revision: u64, target: Text) !Text {
+        try self.checkInput(id, revision);
+        return self.begin(.visit, target);
+    }
+
     /// Abandon a visit. The current page is unchanged.
     pub fn cancel(self: *Session) void {
         self.loading = false;
@@ -291,6 +298,19 @@ pub const Session = struct {
         std.mem.writeInt(u64, packet[8..16], edits, .little);
         std.mem.writeInt(u32, packet[16..20], slide, .little);
         try self.channel.publishPeer(self.producer, &packet);
+    }
+
+    /// Discard one viewer's host document after it could not send an edit or
+    /// Etch refused it, then remount it with every accepted edit. Other
+    /// viewers keep their documents. A failed remount retries on a later delivery.
+    pub fn restore(self: *Session, sink: anytype, id: u32) !void {
+        if (id == 0 or id > self.viewers.len or self.viewers[id - 1].client == 0) return error.InvalidViewer;
+        if (self.revision == 0) return;
+        const bit = @as(u8, 1) << @intCast(id - 1);
+        self.viewers[id - 1] = .{ .client = self.viewers[id - 1].client };
+        self.failed |= bit;
+        try self.deliver(sink, id);
+        if (self.failed & bit != 0) return error.ProjectionFailed;
     }
 
     /// Each subscriber has its own delivery cursor. Reconnecting clients get
@@ -876,6 +896,64 @@ test "retained HTML: a failed projection keeps its peer retryable without blocki
     try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, &sink.writes);
     try t.expectEqualSlices(u32, &.{ 0, 0, 0 }, &sink.slides);
     try app.edit(1, 1, "k", "w", false);
+}
+
+test "retained HTML: only current viewers navigate, and a refused edit remounts just its viewer" {
+    const t = std.testing;
+    const Flaky = struct {
+        broken: u32 = 0,
+        mounts: [3]u32 = @splat(0),
+        values: [3]Text = @splat(""),
+        fn mount(self: *@This(), id: u32, _: u64, _: Text) bool {
+            if (id == self.broken) return false;
+            self.mounts[id - 1] += 1;
+            self.values[id - 1] = "";
+            return true;
+        }
+        fn field(self: *@This(), id: u32, f: Field) bool {
+            if (id == self.broken) return false;
+            self.values[id - 1] = f.value;
+            return true;
+        }
+        fn present(_: *@This(), _: u32, _: u32) void {}
+    };
+    const app = try testSession();
+    defer std.testing.allocator.destroy(app);
+    defer app.deinit();
+    try app.connect();
+    for (1..4) |id| try app.attach(@intCast(id), 0, 100, 100);
+    _ = try app.begin(.visit, "/");
+    try app.commit("/", "doc", 0, 0, 0, 0);
+    var sink: Flaky = .{ .broken = 2 };
+    try app.flush(&sink);
+    try t.expectEqual(0b010, app.failed);
+    try app.edit(1, 1, "k", "kept", false);
+    try app.flush(&sink);
+    // A failed or unknown viewer cannot start a request; a current one can.
+    try t.expectError(error.StaleInput, app.follow(2, 1, "/stale"));
+    try t.expectError(error.StaleInput, app.follow(3, 2, "/stale"));
+    try t.expectError(error.StaleInput, app.follow(4, 1, "/stale"));
+    try t.expect(!app.loading);
+    try t.expectEqualStrings("/next", try app.follow(3, 1, "/next"));
+    try t.expectError(error.Busy, app.follow(1, 1, "/other"));
+    app.cancel();
+    // A still failing remount stays visible and keeps its input stale.
+    try t.expectError(error.ProjectionFailed, app.restore(&sink, 2));
+    try t.expectEqual(0b010, app.failed);
+    try t.expectError(error.StaleInput, app.edit(2, 1, "k", "lost", false));
+    // Recovery replays only the affected viewer from the accepted edits.
+    sink.broken = 0;
+    sink.values[0] = "unsent";
+    try app.restore(&sink, 2);
+    try t.expectEqual(0, app.failed);
+    try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, &sink.mounts);
+    try t.expectEqualStrings("kept", sink.values[1]);
+    try app.restore(&sink, 1);
+    try t.expectEqualSlices(u32, &.{ 2, 1, 1 }, &sink.mounts);
+    try t.expectEqualStrings("kept", sink.values[0]);
+    try t.expectEqual(1, app.edits);
+    try t.expectError(error.InvalidViewer, app.restore(&sink, 4));
+    try app.edit(2, 1, "k", "next", false);
 }
 
 test "retained HTML: cancel and reduced motion stay in the session" {

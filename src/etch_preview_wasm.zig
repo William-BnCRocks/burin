@@ -76,6 +76,15 @@ export fn visit(intent: u32, plen: usize, size: usize, post: bool) bool {
         1 => .back,
         else => .refresh,
     }, scratch[0..plen]) catch return false;
+    return start(url, plen, size, post);
+}
+// A link or form navigates only from a view that shows the current revision.
+export fn follow(id: u32, rev: u64, plen: usize, size: usize, post: bool) bool {
+    if (plen > scratch.len or size > scratch.len - plen) return false;
+    const url = session().follow(id, rev, scratch[0..plen]) catch return false;
+    return start(url, plen, size, post);
+}
+fn start(url: Text, plen: usize, size: usize, post: bool) bool {
     request(url.ptr, url.len, scratch[plen..].ptr, size, post);
     return true;
 }
@@ -97,6 +106,13 @@ export fn input(id: u32, rev: u64, klen: usize, len: usize, checked: bool) bool 
     const app = session();
     app.edit(id, rev, scratch[0..klen], scratch[klen..][0..len], checked) catch return false;
     return deliver(app);
+}
+// Remount one view from the accepted state after a send or an edit failed.
+export fn restore(id: u32) bool {
+    const app = session();
+    defer report(app);
+    app.restore(sink, id) catch return false;
+    return true;
 }
 export fn select(id: u32, rev: u64, index: u32, now: f64) bool {
     session().select(id, rev, index, now) catch return false;
