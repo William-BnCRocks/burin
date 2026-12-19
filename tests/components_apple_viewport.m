@@ -427,18 +427,39 @@ static int Check(void) {
     Resize(host, 700, 200);
     Type(note, @"");
 
-    // A refused width keeps the mounted page and the model's width. A link
-    // installs another page together with that width, so the press itself
-    // shows the wide-only control without waiting for a layout pass.
+    // Report overflows from 600 below 900, so at 700 its link is refused and
+    // the account page keeps its controls and a valid password.
+    pin = Labelled(host, [Secure class], @"PIN");
+    Enter(pin, @"4321");
+    Press(Button(host, @"Report"));
+    if (burin_ui_viewport_width() != 700 || Button(host, @"Account") || Labelled(host, [Secure class], @"PIN") != pin ||
+        ![Value(pin) isEqual:@"4321"] || Labelled(host, [Editor class], @"Note") != note ||
+        !Shown(host, @"The content is too large.")) return 38;
+    if (!Submit(host) || ![body isEqual:@"pin=4321&note=&action=save"]) return 39;
+
+    // Account refuses 1000 and keeps 700. The link measures Report at the
+    // view's 1000 instead, so the press installs the page and that width.
     Resize(host, 1000, 200);
-    if (burin_ui_viewport_width() != 700 || !Labelled(host, [Editor class], @"Note") ||
+    if (burin_ui_viewport_width() != 700 || Labelled(host, [Editor class], @"Note") != note ||
+        Labelled(host, [Secure class], @"PIN") != pin || ![Value(pin) isEqual:@"4321"] ||
         Shown(host, @"Row") || Shown(host, @"Unable to display content.")) return 40;
     Press(Button(host, @"Report"));
-    if (burin_ui_viewport_width() != 1000 || !Button(host, @"Details") ||
+    if (burin_ui_viewport_width() != 1000 || !Button(host, @"Details") || Shown(host, @"Row") ||
         Labelled(host, [Secure class], @"PIN") || Shown(host, @"The content is too large.")) return 41;
     Settle(host);
     if (burin_ui_viewport_width() != 1000 || !Button(host, @"Details") ||
         Labelled(host, [Secure class], @"PIN")) return 41;
+
+    // Report refuses 700 and keeps 1000. Account fits the view's 700, and
+    // the navigation that left it cleared the password.
+    Resize(host, 700, 200);
+    if (burin_ui_viewport_width() != 1000 || !Button(host, @"Details") || Shown(host, @"Row")) return 57;
+    Press(Button(host, @"Account"));
+    pin = Labelled(host, [Secure class], @"PIN");
+    if (burin_ui_viewport_width() != 700 || !pin || ![Value(pin) isEqual:@""] || Button(host, @"Details") ||
+        !Labelled(host, [Editor class], @"Note") || Shown(host, @"Row") ||
+        Shown(host, @"The content is too large.")) return 58;
+    if (!Submit(host) || ![body isEqual:@"pin=&note=&action=save"]) return 59;
     return 0;
 }
 

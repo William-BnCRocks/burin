@@ -77,6 +77,13 @@ int burin_ui_activate(uint32_t id) {
     activated = id;
     return 1;
 }
+// This model has one page at every width, so it only records the width a
+// host measured for the activation.
+static float activationWidth;
+int burin_ui_activate_at_width(uint32_t id, float width) {
+    activationWidth = width;
+    return burin_ui_activate(id);
+}
 uint32_t burin_ui_command_get(uint32_t kind, uint32_t index) {
     switch (kind) {
         case 0: return enabled;
@@ -414,6 +421,7 @@ static void Click(TestButton *button) {
 static BOOL CheckCommands(void) {
     used = 0;
     memset(layouts, 0, sizeof(layouts));
+    activationWidth = 0;
     Push(BURIN_APP, "Example");
     Push(BURIN_PAGE, "Inbox");
     Push(BURIN_LINK, "File");
@@ -483,7 +491,9 @@ static BOOL CheckCommands(void) {
     if (![host performKeyEquivalent:key(@"", 125, 0, NO)] || selected != 2) return NO;
     if (![host performKeyEquivalent:key(@"", 36, 0, NO)]) return NO;
 #endif
-    if (activated != 77 || mode || !sequence || !FindLabel(surface, @"Saved")) return NO;
+    // A command target is activated at the usable width the host offered.
+    if (activated != 77 || mode || !sequence || !FindLabel(surface, @"Saved") ||
+        activationWidth <= 0 || activationWidth != burin_ui_viewport_width()) return NO;
     Click([surface valueForKey:@"closeToast"]);
     if (sequence || !surface.hidden) return NO;
     launcher = (TestButton *)[host viewWithTag:78];
@@ -535,6 +545,7 @@ static BOOL CheckRefusedDraft(void) {
     used = 0;
     memset(layouts, 0, sizeof(layouts));
     mode = sequence = opener = activated = 0;
+    activationWidth = 0;
     enabled = 1;
     Push(BURIN_APP, "Example");
     Push(BURIN_PAGE, "Inbox");
@@ -603,7 +614,8 @@ static BOOL CheckRefusedDraft(void) {
     Type(note, @"short");
     if (Message(host)) return NO;
     Click(link);
-    if (activated != 77 || Message(host)) return NO;
+    if (activated != 77 || Message(host) || activationWidth <= 0 ||
+        activationWidth != burin_ui_viewport_width()) return NO;
     enabled = 0;
     return YES;
 }

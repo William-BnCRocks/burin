@@ -1,7 +1,8 @@
 const ui = @import("burin").ui;
 
 // More records than one projection holds, so the account page refuses every
-// width from 900. The report page fits there and shows a wide-only link.
+// width from 900. The report page fits there and shows a wide-only link, but
+// shows the same records from 600 below 900, so it fits neither there.
 // Both account forms post to the same endpoint. Below 400 the code form also
 // shows a compact submit whose value leaves about 2 KiB of string capacity,
 // so a long code refuses those widths until it is shortened.
@@ -40,6 +41,7 @@ pub const app: ui.App = .{
             ui.arrange(.{ .visible_from = 900 }, .{ .column = &.{
                 .{ .link = .{ .id = 5, .label = "Details", .path = "/" } },
             } }),
+            ui.arrange(.{ .visible_from = 600, .visible_below = 900 }, .{ .column = &rows }),
         } },
     },
 };
