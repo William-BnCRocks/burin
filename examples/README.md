@@ -65,6 +65,19 @@ Each file exports one `pub const app: ui.App`. Pass it with `"-Dcomponent-app=ex
 
 Native widget smoke tests for these apps live in [AndroidNavigationSmoke.java](../tests/AndroidNavigationSmoke.java), [AndroidCommandsSmoke.java](../tests/AndroidCommandsSmoke.java) and [AndroidTracksSmoke.java](../tests/AndroidTracksSmoke.java) (Host).
 
+### Etch preview routes and media
+
+The tester starts at `/` when declared, otherwise at the first page. Apps without local media need only `pub const app`. To include local images and fonts, export an optional list alongside it. Use the same root-relative URLs in your image and font declarations.
+
+```zig
+pub const preview_assets: []const burin.etch_preview.Media = &.{
+    .{ .path = "/images/cover.png", .body = @embedFile("images/cover.png") },
+    .{ .path = "/fonts/book.woff2", .body = @embedFile("fonts/book.woff2") },
+};
+```
+
+`zig build etch-preview` writes these files under `zig-out/etch-preview`. The loopback host serves only registered media at their exact paths. Supported extensions are PNG, JPG, JPEG, GIF, WebP, AVIF, SVG, WOFF, WOFF2, TTF and OTF. Keep paths clear of page outputs and the reserved `/_burin/` directory.
+
 ### Viewport visibility
 
 Run `zig build etch-preview-serve "-Dcomponent-app=examples/visibility.zig" -Dsluice=false` and open the printed URL.
@@ -85,7 +98,7 @@ enumeration and on resize. The supplied platform hosts handle that step.
 | Source | Label | Command |
 | --- | --- | --- |
 | [native_forms.zig](native_forms.zig) | Run | `zig build native-forms -j2` serves http://127.0.0.1:8080/ until Ctrl+C. `zig build check-native-forms` only compiles |
-| [response_blocks.zig](response_blocks.zig) | Run | `zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > zig-out/choices.html` |
+| [response_blocks.zig](response_blocks.zig) | Run | `mkdir -p zig-out && zig run --dep html -Mroot=examples/response_blocks.zig -Mhtml=src/html.zig > zig-out/choices.html` |
 | [etch_ssr_demo.zig](etch_ssr_demo.zig) | Run | `zig build` installs `zig-out/bin/burin-ssr-demo`. Server HTML projection and the DOM patch stream |
 
 ## Responsive screen checks
