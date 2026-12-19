@@ -140,11 +140,15 @@ static UILabel *Label(const BurinElement *element) {
     return self;
 }
 
+- (CGFloat)usableWidth {
+    UIEdgeInsets insets = self.safeAreaInsets;
+    return CGRectGetWidth(self.bounds) - insets.left - insets.right;
+}
+
 // Visibility bounds use the logical usable width. Nonzero means a bound was
 // crossed and the projection is stale; other resizes keep mounted controls.
 - (BOOL)adoptViewportWidth {
-    UIEdgeInsets insets = self.safeAreaInsets;
-    CGFloat width = CGRectGetWidth(self.bounds) - insets.left - insets.right;
+    CGFloat width = [self usableWidth];
     _viewportPending = NO;
     // Leaving a refused width retires the refusal, so a later return offers it again.
     if (width != _refusedWidth) _refusedWidth = 0;
@@ -388,8 +392,15 @@ static UILabel *Label(const BurinElement *element) {
         return;
     }
     [self feedback:nil];
-    int result = burin_ui_activate(identity);
+    // A link's page is measured at the width the view has now, which this
+    // page may have refused, and installed together with that width.
+    CGFloat width = [self usableWidth];
+    int result = burin_ui_activate_at_width(identity, (float)width);
     if (result == 1) {
+        if (width > 0 && burin_ui_viewport_width() == (float)width) {
+            _viewportWidth = width;
+            _refusedWidth = 0;
+        }
         [self render];
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)

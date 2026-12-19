@@ -427,12 +427,15 @@ static int Check(void) {
     Resize(host, 700, 200);
     Type(note, @"");
 
-    // A refused width keeps the mounted page and the model's width. Another
-    // page is offered that width again and shows its wide-only control.
+    // A refused width keeps the mounted page and the model's width. A link
+    // installs another page together with that width, so the press itself
+    // shows the wide-only control without waiting for a layout pass.
     Resize(host, 1000, 200);
     if (burin_ui_viewport_width() != 700 || !Labelled(host, [Editor class], @"Note") ||
         Shown(host, @"Row") || Shown(host, @"Unable to display content.")) return 40;
     Press(Button(host, @"Report"));
+    if (burin_ui_viewport_width() != 1000 || !Button(host, @"Details") ||
+        Labelled(host, [Secure class], @"PIN") || Shown(host, @"The content is too large.")) return 41;
     Settle(host);
     if (burin_ui_viewport_width() != 1000 || !Button(host, @"Details") ||
         Labelled(host, [Secure class], @"PIN")) return 41;
