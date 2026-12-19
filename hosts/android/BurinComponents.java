@@ -1007,9 +1007,9 @@ public final class BurinComponents extends ScrollView {
         switch (action) {
             case 0: return;
             case 1:
-                advance(slot.role == LINK);
-                // Only navigation invalidates dormant editors (including passwords).
-                if (slot.role == LINK) retained.clear();
+                boolean navigation = slot.role == LINK && !slot.value.equals(pagePath);
+                advance(navigation);
+                if (navigation) retained.clear();
                 rebuild();
                 if (commands != null) commands.refresh();
                 return;

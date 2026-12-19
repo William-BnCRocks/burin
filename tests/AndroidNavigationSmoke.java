@@ -80,6 +80,12 @@ public final class AndroidNavigationSmoke extends Activity {
         check("from the other view".contentEquals(draft().getText()), "current draft");
         check(show(first) == 0, "refresh repeated");
 
+        EditText current = draft();
+        show(second);
+        navigate("Inbox", "First light, final proofs", 80);
+        check(show(first) == 1 && draft() == current && first.getScrollY() == 80,
+                "same-page link by another view remounted the draft");
+
         show(second);
         navigate("Sent", "Re: Winter issue", 0);
         first.scrollTo(0, 80);

@@ -260,6 +260,8 @@ public final class ComponentsVisibility extends Activity {
         find(root, "Compact: [x]").performClick();
         check(find(root, "Compact: [ ]") != null, "choice restored");
         save(null);
+        check(find(root, "Sidebar").performClick(), "same-page link");
+        save(null);
         size(root, px(1000, density));
         check(editor("Inspector") == note && "a\nb".contentEquals(note.getText())
                 && note.getError() != null, "refused note returns");
