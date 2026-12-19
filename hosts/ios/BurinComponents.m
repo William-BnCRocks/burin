@@ -396,7 +396,7 @@ static UILabel *Label(const BurinElement *element) {
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
     else if (result < 0)
         [self feedback:result == -2 ? @"Complete all required fields." :
-                       result == -3 ? @"Input is too long." : @"Invalid action."];
+                       result == -3 ? @"The content is too large." : @"Invalid action."];
 }
 
 - (void)render {

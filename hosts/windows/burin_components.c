@@ -1003,7 +1003,7 @@ static void activate(View *v, uint32_t id) {
         v->effect(v->context, action, burin_ui_path(), action == 3 ? burin_ui_body() : NULL);
         break;
     case -2: error(v, L"Complete all required fields."); break;
-    case -3: error(v, L"The input exceeds the available capacity."); break;
+    case -3: error(v, L"The content is too large."); break;
     default: error(v, L"Invalid action."); break;
     }
 }

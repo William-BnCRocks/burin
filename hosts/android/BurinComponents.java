@@ -1027,7 +1027,7 @@ public final class BurinComponents extends ScrollView {
                 return;
             default:
                 Toast.makeText(getContext(), action == -2 ? "Complete all required fields."
-                        : action == -3 ? "Capacity exceeded." : "Invalid action.",
+                        : action == -3 ? "The content is too large." : "Invalid action.",
                         Toast.LENGTH_LONG).show();
         }
     }
