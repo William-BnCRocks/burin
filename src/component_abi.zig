@@ -88,6 +88,17 @@ var strings: [512 * 1024]u8 = undefined;
 var pos: usize = 0;
 // Sizes a projection through the same walker without touching any buffer.
 var measuring = false;
+
+// The mounted buffers can lag behind native edits. Track the size of the
+// current model separately, until a page or visibility change needs a walk.
+const Fit = struct { page: usize, bytes: usize };
+var projection_fit: ?Fit = null;
+
+fn fittedBytes() ?usize {
+    const known = projection_fit orelse return null;
+    return if (known.page == state.page) known.bytes else null;
+}
+
 fn copy(parts: []const Text) ![*:0]const u8 {
     const start = pos;
     var cursor = start;
@@ -207,6 +218,7 @@ fn walkTracks(nodes: []const ui.Node, tracks: []const ui.Track) !void {
 fn build(application: ui.App) !void {
     try ui.validate(application);
     try project(application);
+    projection_fit = .{ .page = state.page, .bytes = pos };
 }
 fn project(application: ui.App) error{Capacity}!void {
     used = 0;
@@ -256,17 +268,17 @@ fn setViewportWidth(application: ui.App, width: f32) c_int {
 }
 /// A rejected width preserves focus, commands and the mounted projection.
 fn resize(application: ui.App, width: f32) error{Capacity}!c_int {
-    if (!std.math.isFinite(width) or width <= 0 or state.viewport_width == width) return 0;
+    if (!std.math.isFinite(width) or width <= 0) return 0;
     if (state.page >= application.pages.len) return 0;
+    if (state.viewport_width == width and fittedBytes() != null) return 0;
     ui.validate(application) catch return 0;
     const old = state.viewport_width;
     const dirty = changed(application.pages[state.page].children, old, width) or changed(application.panel, old, width);
-    // No width has been proven to fit before the first one is accepted.
-    if (dirty or old == null) try fits(application, width);
+    if (dirty or old == null or fittedBytes() == null) try fits(application, width);
     command_host.current.resize(application, &state, width);
     return @intFromBool(dirty);
 }
-fn fits(application: ui.App, width: f32) error{Capacity}!void {
+fn fits(application: ui.App, width: ?f32) error{Capacity}!void {
     const saved = .{ state.viewport_width, used, pos };
     defer {
         state.viewport_width, used, pos = saved;
@@ -275,6 +287,7 @@ fn fits(application: ui.App, width: f32) error{Capacity}!void {
     state.viewport_width = width;
     measuring = true;
     try project(application);
+    projection_fit = .{ .page = state.page, .bytes = pos };
 }
 export fn burin_ui_elements(count: *u32) ?[*]const Element {
     count.* = 0;
@@ -290,9 +303,47 @@ export fn burin_ui_password(id: u32) c_int {
     return @intFromBool(state.isPassword(app, id));
 }
 export fn burin_ui_edit(id: u32, data: ?[*]const u8, len: u32) c_int {
+    return edit(app, id, data, len);
+}
+fn edit(application: ui.App, id: u32, data: ?[*]const u8, len: u32) c_int {
     if (len > ui.max_value_bytes or (data == null and len != 0)) return 0;
-    state.edit(app, id, if (data) |ptr| ptr[0..len] else "") catch return 0;
+    if (state.page >= application.pages.len) return 0;
+    const value = if (data) |ptr| ptr[0..len] else "";
+    // Editors emit their value verbatim, including the declared default
+    // before the first edit. Choices instead emit a display label.
+    if (fittedBytes()) |bytes| {
+        if (!state.isChoice(application, id)) {
+            const base = bytes - state.currentValue(application, id).len;
+            if (len > strings.len - base) return 0;
+            state.edit(application, id, value) catch return 0;
+            projection_fit.?.bytes = base + len;
+            return 1;
+        }
+    }
+
+    changeField(application, id, value) catch return 0;
     return 1;
+}
+
+// Choice activation (null) and direct edits both write through State.edit.
+// Only the first matching or unused entry and focus can change.
+fn changeField(application: ui.App, id: u32, value: ?Text) !void {
+    for (&state.entries) |*entry| {
+        if (entry.id != 0 and entry.id != id) continue;
+        const saved = entry.*;
+        const focus = state.focus;
+        if (value) |text| {
+            try state.edit(application, id, text);
+        } else {
+            _ = try state.activate(application, id);
+        }
+        errdefer {
+            entry.* = saved;
+            state.focus = focus;
+        }
+        return fits(application, state.viewport_width);
+    }
+    return error.TooManyFields;
 }
 var path: [2 * 1024 * 1024]u8 = @splat(0);
 var body: [2 * 1024 * 1024]u8 = @splat(0);
@@ -339,9 +390,17 @@ fn activate(application: ui.App, id: u32) !c_int {
     if (state.isPaletteButton(application, id)) {
         return if (command_host.current.event(application, &state, 1, id, "") == 0) 0 else 4;
     }
+    if (state.isChoice(application, id)) {
+        try changeField(application, id, null);
+        return 1;
+    }
     switch (try state.activate(application, id)) {
-        .none => return @intFromBool(state.isChoice(application, id)),
-        .navigate => return 1,
+        .none => return 0,
+        .navigate => {
+            // Even same-page navigation clears password values.
+            projection_fit = null;
+            return 1;
+        },
         .external => |s| {
             try target(s);
             return 2;
@@ -368,13 +427,16 @@ export fn burin_ui_submits_editor(submit_id: u32, editor_id: u32) c_int {
     return @intFromBool(state.submitsEditor(app, submit_id, editor_id));
 }
 export fn burin_ui_activate(id: u32) c_int {
+    return activationResult(app, id);
+}
+fn activationResult(application: ui.App, id: u32) c_int {
     path[0] = 0;
     body[0] = 0;
     const old_page = state.page;
     defer if (state.page != old_page) {
         command_host.reset();
     };
-    return activate(app, id) catch |err| {
+    return activate(application, id) catch |err| {
         body[0] = 0;
         return switch (err) {
             error.Required => -2,
@@ -392,6 +454,7 @@ export fn burin_ui_body() [*:0]const u8 {
 export fn burin_ui_reset() void {
     command_host.reset();
     state = .{};
+    projection_fit = null;
     used = 0;
     pos = 0;
     font_families = @splat(null);
@@ -897,6 +960,130 @@ test "an oversized width is rejected before any mounted state changes" {
     const room = strings.len - bytes;
     try t.expectEqual(strings.len, (try Oversized.reject(1, room + 1, 1, room))[1]);
     try t.expectEqual(strings.len, (try Oversized.reject(1, strings.len, 1, room))[1]);
+}
+
+test "choice activation rolls back a label that exceeds the remaining pool" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    @memset(&Oversized.label, 'x');
+    var children = [_]ui.Node{
+        .{ .text = "x" },
+        .{ .form = .{ .action = "/", .children = &.{
+            .{ .select = .{ .id = 1, .name = "choice", .label = "Pick", .options = &.{
+                .{ .value = "a", .label = "A" },
+                .{ .value = "b", .label = "BB" },
+                .{ .value = "c", .label = "CCC" },
+            } } },
+            .{ .input = .{ .id = 2, .name = "draft", .label = "Draft", .value = "xy" } },
+            ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{
+                .{ .input = .{ .id = 3, .name = "hidden", .label = "Hidden" } },
+            } }),
+        } } },
+    };
+    const example: ui.App = .{ .name = "Test", .pages = &.{.{ .path = "/", .title = "Page", .children = &children }} };
+    _, const bytes = Oversized.need(example);
+    children[0] = .{ .text = Oversized.label[0 .. strings.len - bytes + 1] };
+    try t.expectEqual(1, try resize(example, 800));
+    try build(example);
+    try t.expectEqual(strings.len, pos);
+    try t.expectEqual(0, try activate(example, 2));
+    try t.expectEqual(-3, activationResult(example, 1));
+    try t.expectEqual(2, state.focus);
+    try t.expectEqual(null, state.edited(1));
+    try t.expectEqualStrings("Pick: A", std.mem.span((try Oversized.projected(1)).text));
+    try build(example);
+    try t.expectEqual(strings.len, pos);
+
+    // A refused first edit leaves the declared default available as credit.
+    try t.expectEqual(0, edit(example, 2, "xyz", 3));
+    try t.expectEqual(null, state.edited(2));
+    try t.expectEqualStrings("xy", state.currentValue(example, 2));
+    try t.expectEqual(1, edit(example, 2, "x", 1));
+    for ([_]u32{ 3, 99 }) |id| {
+        try t.expectEqual(0, edit(example, id, "z", 1));
+        try t.expectEqual(null, state.edited(id));
+    }
+    try t.expectEqual(0, try resize(example, 800));
+    try t.expectEqual(0, try resize(example, 900));
+    try t.expectEqual(900, burin_ui_viewport_width());
+    try t.expectEqual(1, edit(example, 2, "xy", 2));
+    try t.expectEqual(0, edit(example, 2, "xyz", 3));
+    try t.expectEqual(1, edit(example, 2, "x", 1));
+    try t.expectEqual(1, activationResult(example, 1));
+    try t.expectEqual(-3, activationResult(example, 1));
+    try t.expectEqualStrings("b", state.value(1));
+    try t.expectEqualStrings("x", state.value(2));
+    try build(example);
+    try t.expectEqual(strings.len, pos);
+    try t.expectEqualStrings("Pick: BB", std.mem.span((try Oversized.projected(1)).text));
+    try t.expectEqual(1, edit(example, 1, "a", 1));
+    try build(example);
+    try t.expectEqual(strings.len - 1, pos);
+}
+
+test "draft edits preserve projection capacity across width and page changes" {
+    const t = std.testing;
+    burin_ui_reset();
+    defer burin_ui_reset();
+    @memset(&Oversized.label, 'x');
+    var children = [_]ui.Node{
+        .{ .text = "x" },
+        ui.arrange(.{ .visible_from = 800 }, .{ .column = &.{} }),
+    };
+    const pages = [_]ui.Page{
+        .{ .path = "/", .title = "Page", .children = &children },
+        .{ .path = "/next", .title = "Next", .children = children[0..1] },
+    };
+    const example: ui.App = .{ .name = "Test", .pages = &pages, .panel = &.{Oversized.narrow} };
+    // The empty wide column adds two records with two NULs each.
+    _, const wide = Oversized.need(example);
+    children[0] = .{ .text = Oversized.label[0 .. strings.len - wide + 1] };
+    try t.expectEqual(1, try resize(example, 400));
+    try t.expectEqual(0, edit(example, 2, null, 1));
+    try t.expectEqual(0, edit(example, 2, "x", ui.max_value_bytes + 1));
+    try t.expectEqual(1, edit(example, 2, "abc", 3));
+    try build(example);
+    try t.expectEqual(strings.len - 1, pos);
+    try t.expectEqual(1, edit(example, 2, "abcd", 4));
+    state.focus = 1;
+    try t.expectEqual(0, edit(example, 2, "abcde", 5));
+    try t.expectEqual(1, state.focus);
+    try t.expectEqualStrings("abcd", state.value(2));
+    try t.expectEqualStrings("abc", std.mem.span((try Oversized.projected(2)).value));
+    try t.expectEqual(0, try resize(example, 400));
+    try t.expectEqual(0, try resize(example, 500));
+    try t.expectEqual(500, burin_ui_viewport_width());
+    try build(example);
+    try t.expectEqual(strings.len, pos);
+    try t.expectEqualStrings("abcd", std.mem.span((try Oversized.projected(2)).value));
+    try t.expectError(error.Capacity, resize(example, 800));
+    try t.expectEqual(500, burin_ui_viewport_width());
+    try t.expectEqual(1, edit(example, 2, null, 0));
+    try t.expectEqual(1, try resize(example, 800));
+    try t.expectEqual(0, edit(example, 2, "x", 1));
+    try build(example);
+    try t.expectEqual(strings.len, pos);
+
+    try t.expectEqual(1, try resize(example, 400));
+    try t.expectEqual(1, edit(example, 2, "x", 1));
+    // The longer page path consumes the four bytes saved by hiding the column.
+    state.page = 1;
+    state.focus = 1;
+    try t.expectError(error.Capacity, resize(example, 400));
+    try t.expectError(error.Capacity, resize(example, 500));
+    try t.expectEqual(400, burin_ui_viewport_width());
+    try t.expectEqual(0, edit(example, 2, "xx", 2));
+    try t.expectEqualStrings("x", state.value(2));
+    try t.expectEqual(1, state.focus);
+    try t.expectEqual(1, edit(example, 2, null, 0));
+    try t.expectEqual(0, try resize(example, 500));
+    try t.expectEqual(500, burin_ui_viewport_width());
+    try build(example);
+    try t.expectEqual(strings.len, pos);
+    state.page = pages.len;
+    try t.expectEqual(0, edit(example, 2, "x", 1));
+    try t.expectEqual(0, try resize(example, 900));
 }
 
 test "the first width is measured even when it hides nothing" {
