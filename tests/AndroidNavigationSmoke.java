@@ -95,6 +95,8 @@ public final class AndroidNavigationSmoke extends Activity {
         navigate("Sent", "Re: Winter issue", 0);
         check(show(first) == 1 && find(first, "Re: Winter issue") != letter
                 && draft() != stale, "return to the same page remounts");
+        // Leave the shared model on Inbox, where a later run in this process starts.
+        navigate("Inbox", "First light, final proofs", 0);
     }
 
     @Override public void onCreate(Bundle state) {
