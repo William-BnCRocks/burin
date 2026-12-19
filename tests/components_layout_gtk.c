@@ -1,6 +1,7 @@
 // Standalone GTK3 adapter test. Link with hosts/linux/burin_components_gtk.c
 // and pkg-config --cflags --libs gtk+-3.0. The ABI fixture checks solver inputs.
 #include <gtk/gtk.h>
+#include <math.h>
 #include <string.h>
 #include "burin_components.h"
 
@@ -107,6 +108,18 @@ int burin_ui_edit(uint32_t id, const char *text, uint32_t length) {
         g_free(*kept);
         *kept = g_strdup(text);
     }
+    return 1;
+}
+// In the capacity fixture, link 2 opens a page that fits at any width. The
+// destination is measured at the supplied width, then page and width commit
+// together. Anything else keeps the ordinary activation.
+static guint navigations;
+static float navigated_at;
+int burin_ui_activate_at_width(uint32_t id, float width) {
+    if (!room || id != 2 || !(width > 0) || !isfinite(width)) return burin_ui_activate(id);
+    navigations++;
+    navigated_at = width;
+    model_width = width;
     return 1;
 }
 const char *burin_ui_path(void) { return NULL; }
@@ -692,6 +705,42 @@ static void test_capacity(void) {
     g_clear_pointer(&secret, g_free);
 }
 
+// A link activates at the allocated width even when the model refused it for
+// the source page, so a destination that fits there can mount.
+static void test_navigation_width(void) {
+    crossing = TRUE;
+    enabled = FALSE;
+    room = 12;
+    draft = g_strdup("0123456789xyz");
+    secret = g_strdup("ab");
+    GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *root = burin_component_view(NULL);
+    gtk_container_add(GTK_CONTAINER(window), root);
+    gtk_widget_show_all(window);
+    resize(window, 900);
+    resize(window, 500);
+    g_assert_cmpint(model_width, ==, 900);
+    g_assert_cmpint(gtk_widget_get_allocated_width(root), ==, 500);
+    GtkWidget *editor = note(root), *link = NULL;
+    GList *list = gtk_container_get_children(GTK_CONTAINER(child(content(child(root, 1)), 0)));
+    for (GList *p = list; p; p = p->next) if (GTK_IS_BUTTON(p->data)) link = p->data;
+    g_list_free(list);
+    g_assert_nonnull(link);
+    gtk_button_clicked(GTK_BUTTON(link));
+    g_assert_cmpuint(navigations, ==, 1);
+    g_assert_cmpfloat(navigated_at, ==, 500);
+    g_assert_cmpint(model_width, ==, 500);
+    g_assert_cmpuint(links(root), ==, 0);
+    g_assert_true(note(root) == editor);
+    g_assert_cmpstr(draft, ==, "0123456789xyz");
+    gtk_widget_destroy(window);
+    pump();
+    room = 0;
+    crossing = FALSE;
+    g_clear_pointer(&draft, g_free);
+    g_clear_pointer(&secret, g_free);
+}
+
 int main(int argc, char **argv) {
     // Compose sequences come from the built-in input method.
     g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", TRUE);
@@ -764,5 +813,6 @@ int main(int argc, char **argv) {
     test_commands();
     test_composition();
     test_capacity();
+    test_navigation_width();
     return 0;
 }

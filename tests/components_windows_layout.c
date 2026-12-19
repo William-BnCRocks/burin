@@ -5,6 +5,7 @@
 #include <windows.h>
 #undef NDEBUG
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include "burin_components.h"
@@ -168,6 +169,19 @@ int burin_ui_activate(uint32_t id) {
     }
     assert(id == 2);
     changed++;
+    return 1;
+}
+// Link 3 opens a page that fits at any width and link 1 one that never fits.
+// The destination is measured at the supplied width, then page and width
+// commit together. Anything else keeps the ordinary activation.
+static unsigned navigations;
+static float navigated_at;
+int burin_ui_activate_at_width(uint32_t id, float width) {
+    if ((id != 1 && id != 3) || !(width > 0) || !isfinite(width)) return burin_ui_activate(id);
+    navigated_at = width;
+    if (id == 1) return -3;
+    navigations++;
+    model_width = width;
     return 1;
 }
 const char *burin_ui_path(void) { return ""; }
@@ -774,6 +788,43 @@ static void test_capacity_retry(HWND parent) {
     puts("Win32 refused width converged after an edit freed capacity");
 }
 
+// A link activates at the view's usable width even when the model refused it
+// for the source page, so a destination that fits there can mount.
+static void test_navigation_width(HWND parent) {
+    commands_enabled = palettes = 0;
+    wide_row = 0;
+    strcpy(field, "long value");
+    narrow_room = 5;
+    model_width = 0;
+    HWND view = burin_components_create(parent, effect, NULL);
+    assert(view);
+    MoveWindow(view, 0, 0, DP(800), DP(400), TRUE);
+    MoveWindow(view, 0, 0, DP(500), DP(400), TRUE);
+    pump();
+    RECT client;
+    assert(GetClientRect(view, &client));
+    float usable = client.right * 96.0f / GetDpiForWindow(view);
+    HWND editor = FindWindowExW(view, NULL, L"EDIT", NULL);
+    HWND last = FindWindowExW(view, NULL, L"BUTTON", L"Last");
+    assert(editor && last && model_width >= 600 && usable < 600);
+    int built = builds;
+    unsigned before = navigations;
+#ifdef BURIN_TEST_OOM
+    // A destination that does not fit there keeps the mounted tree and width.
+    int warned = reported;
+    SendMessageW(FindWindowExW(view, NULL, L"BUTTON", L"Inner"), BM_CLICK, 0, 0);
+    assert(navigated_at == usable && reported == warned + 1 && navigations == before);
+    assert(builds == built && model_width >= 600 && FindWindowExW(view, NULL, L"EDIT", NULL) == editor);
+#endif
+    SendMessageW(last, BM_CLICK, 0, 0);
+    assert(navigations == before + 1 && navigated_at == usable && model_width == usable);
+    assert(builds == built + 1 && FindWindowExW(view, NULL, L"EDIT", NULL) == editor);
+    assert(!strcmp(field, "long value"));
+    DestroyWindow(view);
+    narrow_room = sizeof field;
+    puts("Win32 navigation activated at the usable width the source page refused");
+}
+
 #ifdef BURIN_TEST_OOM
 // Use the fixture's message-box recorder so that rejection stays observable
 // on unattended desktops and the test can check the real focus owner.
@@ -966,6 +1017,7 @@ int main(void) {
     DestroyWindow(view);
     test_commands(parent);
     test_capacity_retry(parent);
+    test_navigation_width(parent);
 #ifdef BURIN_TEST_OOM
     test_rejected_draft(parent);
 #endif
