@@ -694,6 +694,99 @@ await damaged(1, 0, slide => {
     image.setAttribute("src", "/c.png");
     return () => image.setAttribute("src", "/b.png");
 }, "Mismatch at 860px · images");
+// Each pane checks every slide group against the one it mounted in that slot,
+// even when the moved nodes still show what they mounted.
+const clockIn = pane => panes()[pane].querySelector("[data-burin-clock]");
+const layer = (pane, slot) => panes()[pane].querySelectorAll("[data-burin-layer]")[slot];
+function put(parent, index, node) {
+    const old = parent.children[index];
+    parent.children[index] = node;
+    node.parentNode = parent;
+    return old;
+}
+// Exchanging the same two slots again undoes it.
+const exchange = (a, i, b, j) => () => {
+    put(b, j, put(a, i, b.children[j]));
+    return () => put(b, j, put(a, i, b.children[j]));
+};
+async function broken(pane, change, expected, slide = 1) {
+    const undo = change();
+    fire(dot(panes()[pane], slide), "click");
+    await until(() => status.textContent === expected + " · expected slide " + (slide + 1));
+    undo();
+    fire(dot(panes()[pane], slide), "click");
+    await until(() => new RegExp("Slide " + (slide + 1) + " of 3.*Verified$").test(status.textContent));
+}
+// Active captions with different text, swapped between two shown groups.
+await broken(0, exchange(layer(0, 1), 1, layer(0, 2), 1), "Mismatch at 859px · captions");
+await broken(2, exchange(layer(2, 3), 1, layer(2, 5), 1), "Mismatch at 861px · captions");
+// Slides swapped while inactive paint correctly until selected in that pane.
+{
+    const undo = exchange(layer(1, 1), 2, layer(1, 2), 2)();
+    await verified();
+    fire(dot(panes()[1], 2), "click");
+    await until(() => status.textContent === "Mismatch at 860px · captions · expected slide 3");
+    undo();
+    fire(dot(panes()[1], 2), "click");
+    await until(() => /Slide 3 of 3.*Verified$/.test(status.textContent));
+}
+// Whole groups swapped, including a shown group with one this pane hides.
+await broken(1, exchange(clockIn(1), 1, clockIn(1), 2), "Mismatch at 860px · captions");
+await broken(0, exchange(clockIn(0), 3, clockIn(0), 4), "Mismatch at 859px · captions");
+// The same text in another group: one that shows from 860 px, and its slide.
+await broken(0, exchange(clockIn(0), 1, clockIn(0), 3), "Mismatch at 859px · captions");
+await broken(1, exchange(layer(1, 1), 1, layer(1, 3), 1), "Mismatch at 860px · captions");
+// A group moved, replaced or removed.
+await broken(2, () => {
+    const clock = clockIn(2), [moved] = clock.children.splice(2, 1);
+    clock.children.splice(5, 0, moved);
+    return () => clock.children.splice(2, 0, ...clock.children.splice(5, 1));
+}, "Mismatch at 861px · captions");
+await broken(2, () => {
+    const clock = clockIn(2), stand = caption({}, "One", "Rose", "Three"), old = put(clock, 2, stand);
+    return () => put(clock, 2, old);
+}, "Mismatch at 861px · captions");
+// A replacement group that hides at this width, around the mounted slides.
+await broken(1, () => {
+    const clock = clockIn(1), old = clock.children[1], stand = caption({"data-below": "860"});
+    stand.children = old.children;
+    for (const slide of old.children) slide.parentNode = stand;
+    put(clock, 1, stand);
+    return () => { for (const slide of put(clock, 1, old).children) slide.parentNode = old; };
+}, "Mismatch at 860px · captions");
+for (const pane of [2, 0]) await broken(pane, () => {
+    const clock = clockIn(pane), [gone] = clock.children.splice(5, 1);
+    return () => clock.children.splice(5, 0, gone);
+}, "Mismatch at " + (859 + pane) + "px · captions");
+await verified();
+// A clock lost after it was presented but before its fades are awaited
+// leaves its mounted slots missing.
+{
+    const clock = clockIn(1), body = clock.parentNode;
+    fire(dot(panes()[0], 1), "click");
+    assert.match(status.textContent, /Slide 2 of 3/);
+    assert.doesNotMatch(status.textContent, /failed/);
+    body.children.splice(body.children.indexOf(clock), 1);
+    await until(() => status.textContent === "Mismatch at 860px · images · expected slide 2");
+    body.children.push(clock);
+    await verified();
+}
+// Responsive hiding is not damage: each pane shows its own groups.
+assert.deepEqual(panes().map(root => root.querySelectorAll('[data-burin-layer="captions"]')
+    .filter(group => group.getClientRects().length).length), [3, 3, 4]);
+// A remount records the new panes' groups, at other widths.
+sizes.value = "861×900, 860×900, 859×900";
+status.textContent = "";
+sizes.onchange();
+fire(dot(panes()[0], 1), "click");
+await until(() => /Slide 2 of 3.*Verified$/.test(status.textContent));
+await broken(2, exchange(layer(2, 1), 1, layer(2, 2), 1), "Mismatch at 859px · captions");
+await broken(0, exchange(layer(0, 3), 1, layer(0, 5), 1), "Mismatch at 861px · captions");
+// A shown group's active caption swapped with a hidden group's.
+await broken(1, exchange(layer(1, 3), 1, layer(1, 5), 1), "Mismatch at 860px · captions");
+sizes.value = "859×900, 860×900, 861×900";
+sizes.onchange();
+await verified();
 // An unconfigured toolbar falls back to the root for startup and Home.
 path.defaultValue = "";
 const before = requests.length;

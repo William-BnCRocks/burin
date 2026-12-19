@@ -47,7 +47,6 @@
             v.heading.textContent = v.width + " × " + v.height + "   ·   " + Math.round(scale * 100) + "%";
         }
     }
-    const mountedSlides = new WeakMap();
     // The state each disclosure last showed from its mount or Etch. A toggle
     // event reporting it echoes that write, even once its view has failed.
     const disclosed = new WeakMap();
@@ -59,18 +58,24 @@
     function verify(expected) {
         let checked = false;
         for (const view of views) {
-            const doc = view.frame.contentDocument;
-            for (const group of doc.querySelectorAll(slides)) {
-                if (!group.getClientRects().length) continue;
-                const type = group.dataset.burinLayer;
-                const active = [...group.children].filter(child => {
+            const doc = view.frame.contentDocument, groups = [...doc.querySelectorAll(slides)];
+            for (let slot = 0; slot < Math.max(groups.length, view.slides.length); slot++) {
+                // Each slot must hold the group this pane mounted there, so a
+                // group that is swapped, moved, replaced or removed is found
+                // even where it is hidden.
+                const group = groups[slot], mounted = view.slides[slot], placed = group === mounted?.group;
+                if (placed && !group.getClientRects().length) continue;
+                const type = (group ?? mounted.group).dataset.burinLayer;
+                const active = placed ? [...group.children].filter(child => {
                     const painted = doc.defaultView.getComputedStyle(child, type === "dots" ? "::before" : null);
                     return child.getClientRects().length && painted.visibility === "visible" && Number(painted.opacity) > .99;
-                });
-                // The painted slide must still show what this pane mounted, so a
-                // damaged pane is found whatever its peers show.
+                }) : [];
+                // The painted slide must be the one this pane mounted at that
+                // child slot and still show it, so a damaged pane is found
+                // whatever its peers show.
                 const node = active[0];
-                if (active.length !== 1 || node !== group.children[expected] || mountedSlides.get(node) !== shows(node)) {
+                if (active.length !== 1 || node !== group.children[expected] ||
+                    node !== mounted.children[expected] || shows(node) !== mounted.shows[expected]) {
                     status.textContent = "Mismatch at " + view.width + "px · " + type +
                         " · expected slide " + (expected + 1);
                     return;
@@ -90,8 +95,10 @@
         }
         await new Promise(requestAnimationFrame);
         if (generation !== verification) return;
-        const fades = views.flatMap(view => view.frame.contentDocument
-            .querySelector("[data-burin-clock]").getAnimations({subtree: true})
+        // A pane that lost its clock has nothing to wait for. Its slots are
+        // reported as missing.
+        const fades = views.flatMap(view => (view.frame.contentDocument
+            .querySelector("[data-burin-clock]")?.getAnimations({subtree: true}) ?? [])
             .filter(animation => animation.transitionProperty === "opacity"));
         await Promise.allSettled(fades.map(fade => fade.finished));
         if (generation === verification) verify(index);
@@ -181,7 +188,10 @@
             node.dataset.etchKey = "details-" + i;
             disclosed.set(node, node.open);
         });
-        for (const group of root.querySelectorAll(slides)) for (const slide of group.children) mountedSlides.set(slide, shows(slide));
+        views[id-1].slides = [...root.querySelectorAll(slides)].map(group => {
+            const children = [...group.children];
+            return {group, children, shows: children.map(shows)};
+        });
         const current = node => views[id-1]?.root === root && root.contains(node);
         const focus = event => {
             const node = event.target;
@@ -273,7 +283,7 @@
             doc.adoptedStyleSheets = [ring];
             requirePeer(etch.attach(i+1, left, width, height));
             left += width;
-            return {id:i+1, section, heading, frame, width, height};
+            return {id:i+1, section, heading, frame, width, height, slides: []};
         });
         layout();
         requirePeer(etch.flush());
