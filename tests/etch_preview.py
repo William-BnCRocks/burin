@@ -29,6 +29,15 @@ class Preview(SimpleHTTPRequestHandler):
                 time.sleep(6.5)
                 return  # The client aborted. Do not write to the closed socket.
             self.path = "/saved.html"
+        # A successful HTML page that is not a Burin document.
+        if self.path == "/plain.html":
+            body = b"<!doctype html><title>Plain</title><p>Plain page</p>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         return super().do_GET()
 
     def log_message(self, *args):
@@ -173,12 +182,20 @@ def check(browser, base):
     page.get_by_role("button", name="Back").click()
     expect(page.locator("footer")).to_contain_text("Verified")
     assert requests[-1] == ("GET", "/")
-    path = page.get_by_label("App path")
-    path.fill("/missing.html")
-    path.press("Enter")
-    expect(page.locator("footer")).to_contain_text("Expected a script-free Burin document.")
+    views[0].get_by_label("Title").fill("Kept")
     for view in views:
-        expect(view.get_by_label("Title")).to_be_visible()
+        expect(view.get_by_label("Title")).to_have_value("Kept")
+    path = page.get_by_label("App path")
+    # Neither an error status nor a non-Burin page replaces the projection or its edit.
+    for target, message in (("/missing.html", "The app returned HTTP 404."),
+                            ("/plain.html", "Expected a script-free Burin document.")):
+        path.fill(target)
+        path.press("Enter")
+        expect(footer).to_have_text(message)
+        for view in views:
+            title = view.get_by_label("Title")
+            expect(title).to_be_visible()
+            expect(title).to_have_value("Kept")
     # A failed request keeps the previous projection usable and the clock can
     # also drive a page with no radio group to carry the active slide.
     path.fill("/automatic.html")
@@ -195,7 +212,8 @@ def check(browser, base):
         expect(view.get_by_text("Mint", exact=True)).to_be_hidden()
         expect(view.get_by_text("Two", exact=True)).to_be_visible()
         expect(view.get_by_text("One", exact=True)).to_be_hidden()
-    history = initial + [("GET", saved), ("GET", "/"), ("GET", "/missing.html"), ("GET", "/automatic.html")]
+    history = initial + [("GET", saved), ("GET", "/"), ("GET", "/missing.html"), ("GET", "/plain.html"),
+                         ("GET", "/automatic.html")]
     assert requests == history, requests
 
     # A stuck visit shows that it is busy, refuses overlapping visits, then
