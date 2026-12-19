@@ -1009,10 +1009,12 @@ public final class BurinComponents extends ScrollView {
         switch (action) {
             case 0: return;
             case 1:
-                boolean navigation = slot.role == LINK && !slot.value.equals(pagePath);
+                // A link may resolve to the page already mounted.
+                String previousPath = pagePath;
+                rebuild();
+                boolean navigation = slot.role == LINK && !Objects.equals(previousPath, pagePath);
                 advance(navigation);
                 if (navigation) retained.clear();
-                rebuild();
                 if (commands != null) commands.refresh();
                 return;
             case 4:

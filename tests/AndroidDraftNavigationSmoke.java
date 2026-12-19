@@ -45,6 +45,20 @@ public final class AndroidDraftNavigationSmoke extends Activity {
         if (button == null || !button.performClick()) throw new AssertionError(label);
     }
 
+    // Navigation clears passwords even when the destination is the current page.
+    // Look up the mounted editor again because the cleared field may be remounted.
+    private EditText pin() {
+        View caption = find(root, "PIN");
+        if (caption == null) throw new AssertionError("missing PIN");
+        return root.findViewById(caption.getLabelFor());
+    }
+
+    private void enterPin() {
+        EditText field = pin();
+        field.setText("1234");
+        if (field.getError() != null || field.length() != 4) throw new AssertionError("PIN edit");
+    }
+
     private void retryWidth(boolean returnToWide) {
         size(800);
         EditText query = (EditText)find(root, null);
@@ -75,10 +89,13 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             note.setText("a\nb");
             if (note.getError() == null) throw new AssertionError("expected refusal");
             size(400);
-            if (find(root, null) != null) throw new AssertionError("note still visible");
+            if (note.isAttachedToWindow() || find(root, "Note") != null)
+                throw new AssertionError("note still visible");
+            enterPin();
             if (!root.dispatchKeyEvent(new KeyEvent(0, 0, KeyEvent.ACTION_DOWN,
                     KeyEvent.KEYCODE_J, 0, KeyEvent.META_CTRL_ON)))
                 throw new AssertionError("Home shortcut");
+            if (pin().length() != 0) throw new AssertionError("Home shortcut did not navigate");
             click("Save");
             if (submitted != null) throw new AssertionError("stale submit " + submitted);
             size(800);
@@ -95,6 +112,28 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             EditText fresh = (EditText)find(root, null);
             if (fresh == note || !"saved".contentEquals(fresh.getText()) || fresh.getError() != null)
                 throw new AssertionError("obsolete draft after navigation");
+
+            fresh.setText("a\nb");
+            if (fresh.getError() == null) throw new AssertionError("expected refusal before alias");
+            size(400);
+            if (fresh.isAttachedToWindow() || find(root, "Note") != null)
+                throw new AssertionError("note visible before alias");
+            submitted = null;
+            for (String link : new String[] { "Index", "Home" }) {
+                enterPin();
+                click(link);
+                if (pin().length() != 0) throw new AssertionError(link + " did not navigate");
+                click("Save");
+                if (submitted != null) throw new AssertionError(link + " submitted " + submitted);
+            }
+            size(800);
+            if (find(root, null) != fresh || !"a\nb".contentEquals(fresh.getText()) || fresh.getError() == null)
+                throw new AssertionError("lost refused note after alias");
+            fresh.setText("corrected");
+            click("Save");
+            if (!"note=corrected&action=save".equals(submitted))
+                throw new AssertionError("corrected submit " + submitted);
+
             click("Archive");
             retryWidth(true);
             retryWidth(false);

@@ -11,6 +11,7 @@ pub const app: ui.App = .{
     .name = "Draft navigation",
     .navigation = &.{
         .{ .id = 1, .label = "Home", .path = "/" },
+        .{ .id = 7, .label = "Index", .path = "/index.html" },
         .{ .id = 2, .label = "Archive", .path = "/archive" },
     },
     .pages = &.{
@@ -21,6 +22,11 @@ pub const app: ui.App = .{
                 } }),
                 .{ .submit = .{ .id = 4, .label = "Save", .name = "action", .value = "save" } },
             } } },
+            ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{
+                .{ .form = .{ .action = "/unlock", .children = &.{
+                    .{ .input = .{ .id = 8, .name = "pin", .label = "PIN", .kind = .password } },
+                } } },
+            } }),
         } },
         .{ .path = "/archive", .title = "History", .children = &.{
             .{ .text = "Past entries" },
