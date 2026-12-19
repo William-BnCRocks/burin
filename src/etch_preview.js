@@ -48,6 +48,9 @@
         }
     }
     const mountedSlides = new WeakMap();
+    // The state each disclosure last showed from its mount or Etch. A toggle
+    // event reporting it echoes that write, even once its view has failed.
+    const disclosed = new WeakMap();
     const slides = "[data-burin-clock] [data-burin-layer]";
     // What a slide shows: its image sources and text, read without layout.
     const shows = node => [node, ...node.querySelectorAll("[src],[href]")]
@@ -136,8 +139,7 @@
         }
         const control = doc.querySelector('[data-etch-key="' + CSS.escape(name) + '"]');
         if (!control) throw Error("Etch control is missing.");
-        // Toggle events from this write report the delivered state, which Etch ignores.
-        if (control.localName === "details") control.open = !!checked;
+        if (control.localName === "details") disclosed.set(control, control.open = !!checked);
         else if (control.type === "radio" || control.type === "checkbox") control.checked = !!checked;
         else if (control.value !== value) control.value = value;
     }
@@ -175,7 +177,10 @@
             // that group as one field whose value is the checked member's key.
             if (node.type === "radio" && node.name) node.dataset.etchGroup = "radio-" + forms.indexOf(node.form) + "-" + node.name;
         });
-        root.querySelectorAll("details").forEach((node, i) => { node.dataset.etchKey = "details-" + i; });
+        root.querySelectorAll("details").forEach((node, i) => {
+            node.dataset.etchKey = "details-" + i;
+            disclosed.set(node, node.open);
+        });
         for (const group of root.querySelectorAll(slides)) for (const slide of group.children) mountedSlides.set(slide, shows(slide));
         const current = node => views[id-1]?.root === root && root.contains(node);
         const focus = event => {
@@ -208,7 +213,11 @@
         };
         // Some IMEs commit with compositionend and no later noncomposing input.
         root.addEventListener("compositionend", event => edit(event.target));
-        root.addEventListener("toggle", event => edit(event.target), true);
+        // One event reports every change since it was queued, so it is the
+        // user's only when the state differs from the last one shown.
+        root.addEventListener("toggle", event => {
+            if (disclosed.get(event.target) !== event.target.open) edit(event.target);
+        }, true);
         root.onclick = event => {
             const link = event.target.closest("a[href]");
             if (link) event.preventDefault();

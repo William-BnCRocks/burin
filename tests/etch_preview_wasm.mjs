@@ -144,8 +144,12 @@ console.log("Etch Wasm delivery, focus ownership and partial projection recovery
 
 // Drive the browser adapter with stand-in DOM bindings and the same Wasm.
 const dashed = key => "data-" + key.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
+// Disclosures whose toggle event is queued. A browser coalesces the changes
+// before one event into one, which reports the state when it fires.
+const toggles = [];
 class Element {
     #checked = false;
+    #open = false;
     #text;
     constructor(localName, attributes = {}, children = []) {
         Object.assign(this, {localName, attributes: new Map(Object.entries(attributes)), children, listeners: {}});
@@ -153,7 +157,6 @@ class Element {
         this.name = attributes.name ?? "";
         this.value = attributes.value ?? "";
         this.checked = "checked" in attributes;
-        this.open = false;
         this.style = {props: new Map(), setProperty(name, value) { this.props.set(name, value); }};
         this.dataset = new Proxy({}, {
             get: (_, key) => this.attributes.get(dashed(key)),
@@ -166,6 +169,12 @@ class Element {
     set textContent(text) { this.#text = text; }
     // Rendering here neither collapses whitespace nor hides text.
     get innerText() { return this.textContent; }
+    get open() { return this.#open; }
+    set open(value) {
+        if (this.#open === value) return;
+        this.#open = value;
+        if (!toggles.includes(this)) toggles.push(this);
+    }
     get checked() { return this.#checked; }
     // Checking a radio unchecks the others with the same form owner and name.
     set checked(value) {
@@ -241,6 +250,8 @@ function form(attributes, controls) {
 }
 const page = () => new Element("html", {class: "burin"}, [new Element("body", {}, [
     new Element("a", {href: "/next"}),
+    new Element("details", {}, [new Element("summary")]),
+    new Element("details", {}, [new Element("summary")]),
     new Element("img", {src: "assets/photo.webp"}),
     new Element("image", {href: "icons.png#cell"}),
     new Element("img", {src: "/fixed.png"}),
@@ -525,6 +536,75 @@ path.value = "/draft";
 fire(panes()[1].querySelectorAll("form")[1], "submit");
 await loaded(7);
 assert.deepEqual(requests[6], ["GET", "/save?q=", undefined]);
+
+// A disclosure write queues a toggle that reports the delivered state. A pane
+// whose later field keeps failing must not take that echo for an edit and
+// remount again, while a genuine toggle, even coalesced with an echo, is sent.
+const disclosures = root => root.querySelectorAll("details");
+const opened = expected => assert.deepEqual(panes().map(root => disclosures(root).map(node => node.open)), [expected, expected, expected]);
+// Bounded only so that a replay loop fails here instead of hanging.
+const drain = () => {
+    for (let i = 0; i < 8 && toggles.length; i++) fire(toggles.shift(), "toggle");
+    return toggles.length;
+};
+const toggle = (pane, index) => { const node = disclosures(panes()[pane])[index]; node.open = !node.open; };
+opened([false, false]);
+toggle(0, 0);
+toggle(2, 1);
+assert.equal(drain(), 0);
+opened([true, true]);
+const middle = frames.at(-2).contentDocument, sides = [panes()[0], panes()[2]];
+let mounts = 0, noteless = true;
+// The middle pane keeps mounting documents without the note field.
+middle.importNode = root => {
+    mounts++;
+    const note = control(root, "note");
+    if (noteless) note.parentNode.children.splice(note.parentNode.children.indexOf(note), 1);
+    return root;
+};
+control(panes()[1], "note").setAttribute("data-etch-key", "lost");
+type(panes()[0], "note", "kept");
+assert.match(status.textContent, /Projection failed at 860px;/);
+assert.equal(toggles.length, 0);
+// The next delivery remounts it, replays both disclosures and fails again.
+type(panes()[2], "note", "again");
+assert.equal(mounts, 1);
+assert.match(status.textContent, /Projection failed at 860px;/);
+assert.equal(toggles.length, 2);
+assert.equal(drain(), 0);
+assert.equal(mounts, 1);
+assert.deepEqual([panes()[0], panes()[2]], sides);
+// The first genuine toggle in that pane, coalesced with an echo, is refused
+// as stale and remounts it once.
+type(panes()[0], "note", "echo");
+assert.equal(mounts, 2);
+toggle(1, 0);
+assert.equal(toggles.length, 2);
+assert.equal(drain(), 0);
+assert.equal(mounts, 3);
+assert.match(status.textContent, /Etch refused this edit\.$/);
+// A healthy pane sends a toggle coalesced with the echo of a peer's edit.
+// Each accepted edit remounts the failing pane once more, and no echo does.
+toggle(0, 1);
+fire(toggles.shift(), "toggle");
+assert.equal(mounts, 4);
+assert(toggles.includes(disclosures(panes()[2])[1]));
+toggle(2, 1);
+assert.equal(drain(), 0);
+assert.equal(mounts, 5);
+assert.deepEqual([0, 2].map(pane => disclosures(panes()[pane]).map(node => node.open)), [[true, true], [true, true]]);
+assert.deepEqual([panes()[0], panes()[2]], sides);
+// Once the pane can mount the field, an edit elsewhere recovers it without a request.
+noteless = false;
+const fetched = requests.length;
+type(panes()[2], "note", "healed");
+assert.equal(mounts, 6);
+assert(!/failed/.test(status.textContent), status.textContent);
+assert.equal(drain(), 0);
+assert.equal(mounts, 6);
+opened([true, true]);
+shown("note", "healed");
+assert.equal(requests.length, fetched);
 
 // Each pane checks its painted slides against what it mounted, so damage is
 // found in any pane, including the first and one where a group shows alone.
