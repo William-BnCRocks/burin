@@ -6,6 +6,7 @@ import android.util.DisplayMetrics;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -24,7 +25,8 @@ public final class ComponentsVisibility extends Activity {
     private String submitted;
     private int rebuilds;
     // The native model outlives an activity in the same process. These record
-    // the last width this test gave it; zero means it is still unbounded.
+    // the last width it took, from this test or finally from the window; zero
+    // means it is still unbounded.
     private static int retainedPixels;
     private static float retainedDensity;
     private static boolean running;
@@ -300,18 +302,67 @@ public final class ComponentsVisibility extends Activity {
                     && find(old, "Inspector") == null && "kept".contentEquals(editor("Draft").getText()),
                     "returning owner");
             android.util.Log.i("BurinVisibility", "Android viewport visibility passed");
-            running = false;
-            recreate();
+            settle(() -> {
+                running = false;
+                recreate();
+            });
         });
+    }
+
+    private static float modelWidth() {
+        try {
+            java.lang.reflect.Method width = BurinComponents.class.getDeclaredMethod("acceptedViewport");
+            width.setAccessible(true);
+            return (Float)width.invoke(null);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    // Return the content area to the window. Its own pre-draw then sets the
+    // width the model keeps after this activity: the host's listener was added
+    // when the view attached, so it has applied that width when this one runs.
+    // Every later pre-draw updates the record until the activity goes.
+    private void settle(Runnable next) {
+        BurinComponents owner = root;
+        owner.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            private boolean scheduled;
+
+            @Override public boolean onPreDraw() {
+                int pixels = owner.getMeasuredWidth() - owner.getPaddingLeft() - owner.getPaddingRight();
+                float density = getResources().getDisplayMetrics().density;
+                if (pixels <= 0 || !owner.isAttachedToWindow()) return true;
+                float model = modelWidth();
+                check(model == pixels / density, "window width " + pixels + " px at density "
+                        + density + " but model at " + model);
+                retainedPixels = pixels;
+                retainedDensity = density;
+                if (!scheduled) {
+                    scheduled = true;
+                    owner.post(next);
+                }
+                return true;
+            }
+        });
+        owner.requestLayout();
     }
 
     // A recreated activity keeps the native model. Its first projection, before
     // any measure, uses the width the model retained, with the saved edits.
     private void expectRetained(float logical) {
-        check((find(root, "Sidebar") != null) == (logical >= 600)
-                && (find(root, "Inspector") != null) == (logical >= 900)
-                && (find(root, "Compact: [ ]") != null) == (logical >= 600 && logical < 900)
-                && "kept".contentEquals(editor("Draft").getText()), "retained projection at " + logical);
+        float model = modelWidth();
+        check(model == logical, "retained model width " + model + ", expected " + logical);
+        boolean sidebar = find(root, "Sidebar") != null;
+        boolean inspector = find(root, "Inspector") != null;
+        boolean clear = find(root, "Compact: [ ]") != null;
+        boolean checked = find(root, "Compact: [x]") != null;
+        check(sidebar == (logical >= 600), "sidebar " + sidebar + " at " + logical);
+        check(inspector == (logical >= 900), "inspector " + inspector + " at " + logical);
+        check(clear == (logical >= 600 && logical < 900) && !checked,
+                "compact clear " + clear + " checked " + checked + " at " + logical);
+        EditText draft = editor("Draft");
+        check(draft != null && "kept".contentEquals(draft.getText()),
+                "retained draft " + (draft == null ? "missing" : "\"" + draft.getText() + "\""));
     }
 
     private void recreated() {
@@ -329,9 +380,12 @@ public final class ComponentsVisibility extends Activity {
         expectWide(draft, "note");
         expectSelection(draft, 1, 3);
         save(SAVED);
-        running = false;
         android.util.Log.i("BurinVisibility", "Android viewport visibility passed after recreation");
-        finish();
+        // A later recreation in this process finds the width the window set.
+        settle(() -> {
+            running = false;
+            finish();
+        });
     }
 
     private BurinComponents mount() {
