@@ -125,6 +125,7 @@ console.log("Etch Wasm delivery, focus ownership and partial projection recovery
 const dashed = key => "data-" + key.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
 class Element {
     #checked = false;
+    #text;
     constructor(localName, attributes = {}, children = []) {
         Object.assign(this, {localName, attributes: new Map(Object.entries(attributes)), children, listeners: {}});
         this.type = attributes.type ?? localName;
@@ -140,6 +141,10 @@ class Element {
         for (const child of children) child.parentNode = this;
     }
     get form() { return this.parentNode?.closest("form") ?? null; }
+    get textContent() { return this.#text ?? this.children.map(child => child.textContent).join(""); }
+    set textContent(text) { this.#text = text; }
+    // Rendering here neither collapses whitespace nor hides text.
+    get innerText() { return this.textContent; }
     get checked() { return this.#checked; }
     // Checking a radio unchecks the others with the same form owner and name.
     set checked(value) {
@@ -151,7 +156,13 @@ class Element {
         for (const other of scope.querySelectorAll(`input[name="${name}"]`))
             if (other !== this && other.type === "radio" && other.form === this.form) other.#checked = false;
     }
-    getClientRects() { return [{}]; }
+    // Stands in for the generated breakpoint rules: a group can show only from
+    // or below a pane width.
+    getClientRects() {
+        const width = frames.find(frame => frame.contentDocument.documentElement?.contains(this))?.width;
+        const from = Number(this.attributes.get("data-from") ?? 0), below = Number(this.attributes.get("data-below") ?? Infinity);
+        return width >= from && width < below ? [{}] : [];
+    }
     getAnimations() { return []; }
     getAttribute(name) { return this.attributes.get(name) ?? null; }
     setAttribute(name, value) { this.attributes.set(name, value); }
@@ -218,11 +229,18 @@ const page = () => new Element("html", {class: "burin"}, [new Element("body", {}
     form({}, [new Element("input", {type: "radio", name: "choice", value: "x", checked: ""}),
         new Element("input", {type: "radio", name: "choice", value: "y"})]),
 ])]);
-// One clock drives two caption groups with different text.
-const caption = (...texts) => new Element("div", {"data-burin-layer": "captions"},
-    texts.map(innerText => Object.assign(new Element("span"), {innerText})));
+// One clock drives images and caption groups with different text. Like the
+// fixture, one group shows from 860 px and another, with multiline text,
+// below it; a third with its own wording shows only in the widest pane.
+const caption = (attributes, ...texts) => new Element("div", {"data-burin-layer": "captions", ...attributes},
+    texts.map(textContent => Object.assign(new Element("small"), {textContent})));
 const slides = () => new Element("html", {class: "burin"}, [new Element("body", {}, [
-    new Element("div", {"data-burin-clock": "3,1000"}, [caption("Mint", "Rose", "Sky"), caption("One", "Two", "Three"),
+    new Element("div", {"data-burin-clock": "3,1000"}, [
+        new Element("div", {"data-burin-layer": "images"}, ["/a.png", "/b.png", "/c.png"].map(src => new Element("figure", {}, [new Element("img", {src})]))),
+        caption({}, "Mint", "Rose", "Sky"), caption({}, "One", "Two", "Three"),
+        caption({"data-from": "860"}, "Mint", "Rose", "Sky"),
+        caption({"data-below": "860"}, "Narrow\n    mint", "Narrow\n    rose", "Narrow\n    sky"),
+        caption({"data-from": "861"}, "Wide mint", "Wide rose", "Wide sky"),
         new Element("div", {}, [0, 2, 4].map(value => new Element("input", {type: "radio", "data-burin-slide": "", name: "burin-slide", value: String(value)})))]),
 ])]);
 class FormData {
@@ -440,8 +458,8 @@ fire(panes()[1].querySelectorAll("form")[1], "submit");
 await loaded(4);
 assert.deepEqual(requests[3], ["GET", "/save?q=", undefined]);
 
-// Verification compares each layer group only with the same group in the
-// other panes, and still reports a group that disagrees.
+// Each pane checks its painted slides against what it mounted, so damage is
+// found in any pane, including the first and one where a group shows alone.
 const dot = (root, index) => root.querySelectorAll("input[data-burin-slide]")[index];
 path.value = "/slides";
 path.onkeydown({key: "Enter"});
@@ -455,9 +473,31 @@ fire(dot(panes()[0], 1), "click");
 await until(() => status.textContent === "Mismatch at 860px · captions · expected slide 2");
 late[1].style.props.clear();
 late[2].style.props.clear();
-fire(dot(panes()[0], 1), "click");
-await until(() => /Slide 2 of 3.*Verified$/.test(status.textContent));
-panes()[2].querySelectorAll('[data-burin-layer="captions"]')[0].children[1].innerText = "Changed";
-fire(dot(panes()[0], 1), "click");
-await until(() => status.textContent === "Mismatch at 861px · captions · expected slide 2");
+const verified = async () => {
+    fire(dot(panes()[0], 1), "click");
+    await until(() => /Slide 2 of 3.*Verified$/.test(status.textContent));
+};
+async function damaged(pane, group, change, expected) {
+    const slide = panes()[pane].querySelectorAll("[data-burin-layer]")[group].children[1];
+    const undo = change(slide);
+    fire(dot(panes()[0], 1), "click");
+    await until(() => status.textContent === expected + " · expected slide 2");
+    undo();
+    await verified();
+}
+await verified();
+const retext = text => slide => {
+    const before = slide.textContent;
+    slide.textContent = text;
+    return () => { slide.textContent = before; };
+};
+await damaged(0, 1, retext("Changed"), "Mismatch at 859px · captions");
+await damaged(1, 3, retext("Changed"), "Mismatch at 860px · captions");
+await damaged(2, 5, retext("Changed"), "Mismatch at 861px · captions");
+await damaged(1, 2, retext("One"), "Mismatch at 860px · captions");
+await damaged(1, 0, slide => {
+    const image = slide.querySelector("img");
+    image.setAttribute("src", "/c.png");
+    return () => image.setAttribute("src", "/b.png");
+}, "Mismatch at 860px · images");
 console.log("Etch adapter navigation gates, authored form attributes and edit restoration passed");

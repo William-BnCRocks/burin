@@ -15,8 +15,9 @@ Click **Save** for a single GET navigation. Use **Back** in the tester to return
 [HtmlSession](../src/etch_html.zig) keeps the source bytes, route history, field values and slide
 deadline in Zig/Wasm. Each attached viewer consumes its own updates. The browser adapter translates
 native events, fetches the next page, updates the addressed DOM and checks the rendered layers.
-Each slide layer group is compared only with the same group in the other views, so
-several caption or image groups can share one clock.
+Each view checks the slide it paints in every visible layer group against what it
+mounted, so several caption or image groups can share one clock and damage is
+reported for the view that has it.
 A failed projection identifies the affected width. The other views keep receiving
 updates. On the next delivery Etch remounts the failed view and replays its
 current state. It rejects input from that view until delivery succeeds, and

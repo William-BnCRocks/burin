@@ -45,31 +45,34 @@
             v.heading.textContent = v.width + " × " + v.height + "   ·   " + Math.round(scale * 100) + "%";
         }
     }
+    const slides = "[data-burin-clock] [data-burin-layer]";
+    // What a slide shows: its image sources and text, read without layout.
+    const shows = node => [node, ...node.querySelectorAll("[src],[href]")]
+        .map(n => n.getAttribute("src") ?? n.getAttribute("href") ?? "").join(" ") + " " + node.textContent;
     // Check the rendered result, not just the producer's frame number.
     function verify(expected) {
-        const signatures = new Map();
+        let checked = false;
         for (const view of views) {
             const doc = view.frame.contentDocument;
-            // Every pane mounts the same document, so a group's position identifies it.
-            for (const [slot, group] of [...doc.querySelectorAll("[data-burin-clock] [data-burin-layer]")].entries()) {
+            for (const group of doc.querySelectorAll(slides)) {
                 if (!group.getClientRects().length) continue;
                 const type = group.dataset.burinLayer;
                 const active = [...group.children].filter(child => {
                     const painted = doc.defaultView.getComputedStyle(child, type === "dots" ? "::before" : null);
                     return child.getClientRects().length && painted.visibility === "visible" && Number(painted.opacity) > .99;
                 });
+                // The painted slide must still show what this pane mounted, so a
+                // damaged pane is found whatever its peers show.
                 const node = active[0];
-                const signature = node?.getAttribute("src") || node?.innerText;
-                if (active.length !== 1 || node !== group.children[expected] ||
-                    (signatures.has(slot) && signatures.get(slot) !== signature)) {
+                if (active.length !== 1 || node !== group.children[expected] || node.dataset.etchSlide !== shows(node)) {
                     status.textContent = "Mismatch at " + view.width + "px · " + type +
                         " · expected slide " + (expected + 1);
                     return;
                 }
-                signatures.set(slot, signature);
+                checked = true;
             }
         }
-        if (signatures.size) status.textContent += "  ·  Verified";
+        if (checked) status.textContent += "  ·  Verified";
     }
     async function verifyPaint(index, generation) {
         // A stylesheet can finish long after another pane has painted.
@@ -156,6 +159,7 @@
             if (node.type === "radio" && node.name) node.dataset.etchGroup = "radio-" + forms.indexOf(node.form) + "-" + node.name;
         });
         root.querySelectorAll("details").forEach((node, i) => { node.dataset.etchKey = "details-" + i; });
+        for (const group of root.querySelectorAll(slides)) for (const slide of group.children) slide.dataset.etchSlide = shows(slide);
         const current = node => views[id-1]?.root === root && root.contains(node);
         const focus = event => {
             const node = event.target;
