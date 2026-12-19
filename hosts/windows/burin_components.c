@@ -49,6 +49,13 @@ typedef struct {
     BYTE handled[512];
 } Commands;
 
+// The text of a refused or composing edit whose editor the viewport hid.
+// Every draft belongs to the page in View.draft_page.
+typedef struct {
+    uint32_t id;
+    WCHAR *text;
+} Draft;
+
 typedef struct {
     Commands commands;
     HWND window;
@@ -63,6 +70,9 @@ typedef struct {
     int dpi, offset, wheel, width, height;
     BOOL building, restoring, updating;
     HWND editor, next_focus;
+    Draft *drafts;
+    unsigned draft_count;
+    WCHAR *draft_page;
 } View;
 
 static BOOL command_press(View *, UINT);
@@ -123,18 +133,23 @@ static void copy_font_family(const char *family, WCHAR out[LF_FACESIZE]) {
     out[n] = 0;
 }
 
-static BOOL save_edit(Item *it) {
-    if (!it->dirty) return TRUE;
-    HWND h = it->control;
+static WCHAR *control_text(HWND h) {
     SetLastError(0);
     int len = GetWindowTextLengthW(h);
-    if ((!len && GetLastError()) || len == INT_MAX) return FALSE;
+    if ((!len && GetLastError()) || len == INT_MAX) return NULL;
     WCHAR *w = calloc((size_t)len + 1, sizeof *w);
-    if (!w || (len && GetWindowTextW(h, w, len+1) != len)) {
+    if (w && len && GetWindowTextW(h, w, len+1) != len) {
         free(w);
-        return FALSE;
+        return NULL;
     }
-    int n = 0;
+    return w;
+}
+
+static BOOL save_edit(Item *it) {
+    if (!it->dirty) return TRUE;
+    WCHAR *w = control_text(it->control);
+    if (!w) return FALSE;
+    int len = (int)wcslen(w), n = 0;
     for (int i = 0; i < len; ++i)
         if (w[i] != '\r' || w[i+1] != '\n') w[n++] = w[i];
     w[n] = 0;
@@ -182,6 +197,79 @@ static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         save_edit(it);
     }
     return result;
+}
+
+// Drafts may come from secure fields. Erase them before release.
+static void forget(WCHAR *text) {
+    if (text) SecureZeroMemory(text, wcslen(text) * sizeof *text);
+    free(text);
+}
+
+// The view owns its drafts and their page, never a copy of the View.
+static void drop_draft(View *v, unsigned i) {
+    forget(v->drafts[i].text);
+    v->drafts[i] = v->drafts[--v->draft_count];
+    if (!v->draft_count) {
+        free(v->draft_page);
+        v->draft_page = NULL;
+    }
+}
+
+static void drop_drafts(View *v) {
+    while (v->draft_count) drop_draft(v, 0);
+    free(v->drafts);
+    free(v->draft_page);
+    v->drafts = NULL;
+    v->draft_page = NULL;
+}
+
+// Copy every unsaved edit before a projection can retire its editor. If any
+// copy fails, the caller keeps the current view so that no draft is lost.
+static BOOL hold_drafts(View *v) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < v->count; ++i)
+        n += v->items[i].s.role == BURIN_TEXTAREA && v->items[i].dirty && v->items[i].control;
+    if (!n) return TRUE;
+    if (!v->page) return FALSE;
+    if (v->draft_page && wcscmp(v->draft_page, v->page)) drop_drafts(v);
+    unsigned start = v->draft_count;
+    Draft *grown = realloc(v->drafts, (start + n) * sizeof *grown);
+    if (!grown) return FALSE;
+    v->drafts = grown;
+    if (!v->draft_page) {
+        size_t size = (wcslen(v->page) + 1) * sizeof *v->page;
+        if (!(v->draft_page = malloc(size))) return FALSE;
+        memcpy(v->draft_page, v->page, size);
+    }
+    for (unsigned i = 0; i < v->count; ++i) {
+        Item *it = &v->items[i];
+        if (it->s.role != BURIN_TEXTAREA || !it->dirty || !it->control) continue;
+        WCHAR *text = control_text(it->control);
+        if (!text) {
+            while (v->draft_count > start) drop_draft(v, v->draft_count - 1);
+            if (!v->draft_count) drop_drafts(v);
+            return FALSE;
+        }
+        v->drafts[v->draft_count++] = (Draft){it->s.id, text};
+    }
+    return TRUE;
+}
+
+// A returning editor on the same page shows its draft again, still unsaved.
+// An editor that survived the projection already shows its own draft.
+static void restore_drafts(View *v) {
+    if (!v->page || !v->draft_page || wcscmp(v->page, v->draft_page)) return;
+    for (unsigned i = 0; i < v->draft_count;) {
+        Item *it = NULL;
+        for (unsigned j = 0; !it && j < v->count; ++j) {
+            Item *match = &v->items[j];
+            if (match->s.id == v->drafts[i].id && match->s.role == BURIN_TEXTAREA && match->control)
+                it = match;
+        }
+        if (it && !it->dirty) it->dirty = SetWindowTextW(it->control, v->drafts[i].text);
+        if (it && it->dirty) drop_draft(v, i);
+        else ++i;
+    }
 }
 
 static void clear(View *v) {
@@ -711,6 +799,10 @@ static void error(View *v, LPCWSTR message) {
 }
 
 static BOOL project(View *v, BOOL activation) {
+    if (!hold_drafts(v)) {
+        error(v, L"Could not keep the unsaved text of a field. The layout was not updated.");
+        return FALSE;
+    }
     v->building = TRUE;
     View previous = *v;
     HWND restore = activation && v->next_focus && v->next_focus == GetFocus() ? v->editor : NULL;
@@ -730,14 +822,17 @@ static BOOL project(View *v, BOOL activation) {
             if (specs) v->items[i].spec = specs[i];
             if (tree[i].role == BURIN_PAGE && !v->page) v->page = wide(tree[i].value, FALSE);
         }
+        // Drafts belong to their page. Retire them before any editor can return.
+        if (v->page && v->draft_page && wcscmp(v->page, v->draft_page)) drop_drafts(v);
         v->tracks = calloc(count, sizeof *v->tracks);
         v->sizes = calloc(count, sizeof *v->sizes);
-        if (!v->tracks || !v->sizes || !build(v, &previous, tree, 0, GetSysColor(COLOR_WINDOW), 0) || v->items->next != count)
+        if (!v->page || !v->tracks || !v->sizes || !build(v, &previous, tree, 0, GetSysColor(COLOR_WINDOW), 0) || v->items->next != count)
             clear(v);
     }
     BOOL navigation = v->count && previous.page && (!v->page || wcscmp(v->page, previous.page));
     if (navigation) v->offset = v->wheel = 0;
     clear(&previous);
+    restore_drafts(v);
     fonts(v);
     v->building = FALSE;
     if (!v->count) {
@@ -781,7 +876,9 @@ static BOOL update_view(View *v, BOOL force) {
 
 // A projected palette trigger only opens commands, like the palette key, so a
 // rejected draft stays dirty in its editor without blocking it. Every other
-// action, including a command's target, still requires every draft to save.
+// action, including a command's target, still requires every visible draft to
+// save. A hidden draft blocks only a submission that includes its editor, so
+// the last saved value is never sent in its place.
 static void activate(View *v, uint32_t id) {
     BOOL palette = burin_ui_is_palette_button(id);
     for (unsigned i = 0; i < v->count; ++i) {
@@ -793,6 +890,13 @@ static void activate(View *v, uint32_t id) {
         if (!palette && !save_edit(it)) {
             SetFocus(it->control);
             error(v, L"Could not save the field. Check the text and its length.");
+            return;
+        }
+    }
+    for (unsigned i = 0; !palette && i < v->draft_count; ++i) {
+        if (burin_ui_submits_editor(id, v->drafts[i].id)) {
+            error(v, L"A hidden field has text that could not be saved. "
+                     L"Resize the window to show the field, then correct it.");
             return;
         }
     }
@@ -1290,6 +1394,7 @@ static LRESULT CALLBACK view_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(h, COMMAND_TIMER);
         v->building = TRUE;
         clear(v);
+        drop_drafts(v);
         return 0;
     case WM_NCDESTROY:
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);

@@ -4,19 +4,43 @@
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "burin_components.h"
 
 static unsigned projections;
 static HWND mounted;
+// Simulate a total projection failure, or the same tree on another page
+// whose field 3 is secure.
+static BOOL failing, elsewhere, fail_realloc;
+static BurinElement moved[64];
 static const BurinElement *count_projection(uint32_t *count) {
     ++projections;
     if (mounted) SendMessageW(mounted, WM_SIZE, SIZE_RESTORED, 0);
-    return burin_ui_elements(count);
+    const BurinElement *tree = burin_ui_elements(count);
+    if (failing) return NULL;
+    if (!elsewhere || !tree) return tree;
+    assert(*count <= sizeof moved / sizeof *moved);
+    memcpy(moved, tree, *count * sizeof *moved);
+    for (uint32_t i = 0; i < *count; ++i)
+        if (moved[i].role == BURIN_PAGE) moved[i].value = "/elsewhere";
+    return moved;
+}
+static int warnings;
+static const WCHAR *warning;
+static int warn(LPCWSTR text) {
+    warning = text;
+    return ++warnings;
 }
 #define burin_ui_elements count_projection
+#define MessageBoxW(owner, text, title, flags) ((void)(owner), warn(text))
+#define burin_ui_password(id) (elsewhere && (id) == 3 ? 1 : burin_ui_password(id))
+#define realloc(p, size) (fail_realloc ? NULL : realloc(p, size))
 #include "../hosts/windows/burin_components.c"
 #undef burin_ui_elements
+#undef MessageBoxW
+#undef burin_ui_password
+#undef realloc
 
 static BOOL compact;
 static int submitted;
@@ -82,6 +106,14 @@ static void check(View *v, int width, unsigned expected) {
     assert(next - px(v, row->s.gap) + inset(v, row) == row->width);
     SendMessageW(h, WM_DPICHANGED_AFTERPARENT, 0, 0);
     assert(projections == expected);
+}
+
+static void resize(View *v, int width) {
+    RECT client, outer;
+    assert(GetClientRect(v->window, &client) && GetWindowRect(v->window, &outer));
+    int frame = outer.right - outer.left - client.right;
+    assert(MoveWindow(v->window, 0, 0, pixels(width, GetDpiForWindow(v->window)) + frame,
+                      px(v, 420), TRUE));
 }
 
 static void expect_text(HWND h, const WCHAR *expected) {
@@ -170,8 +202,10 @@ int main(void) {
     edit_text(inspector, L"note\r\nlocal");
     assert(current_item(v, inspector)->dirty);
     check(v, 599, 7);
-    assert(!IsWindow(inspector));
+    // The refused draft outlives its editor as text only, not a native control.
+    assert(!IsWindow(inspector) && v->draft_count == 1);
     assert(!FindWindowExW(h, NULL, L"EDIT", L"note"));
+    assert(!FindWindowExW(h, NULL, L"EDIT", L"note\r\nlocal"));
     edit_text(editor, L"a\r\nb");
     SetFocus(editor);
     uint32_t seed = 17;
@@ -196,13 +230,38 @@ int main(void) {
     key('J', TRUE);
     check(v, 700, expected);
     assert(GetFocus() == editor);
-    submit(v, "workspace=main&draft=draft&note=note&action=save");
+    // The hidden refused draft blocks its form's submission, never sending the
+    // last saved note, while the choice outside that submission still works.
+    assert(!command_target(v, 3) && v->draft_count == 1);
+    int blocked = submitted;
+    SendMessageW(command_target(v, 4), BM_CLICK, 0, 0);
+    assert(submitted == blocked && warnings == 1 && wcsstr(warning, L"hidden field"));
+    assert(projections == expected);
     HWND option = command_target(v, 5);
     SetFocus(option);
     key('J', TRUE);
     compact = TRUE;
     check(v, 700, ++expected);
     assert(command_target(v, 5) == option && GetFocus() == option);
+    assert(warnings == 1 && v->draft_count == 1);
+    SendMessageW(command_target(v, 6), BM_CLICK, 0, 0);
+    assert(burin_ui_command_get(1, 0) == 1 && submitted == blocked && warnings == 1);
+    key(VK_ESCAPE, FALSE);
+    assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == command_target(v, 6));
+    // The returning editor shows the draft again and its visible refusal
+    // blocks every action until the text is corrected.
+    check(v, 900, ++expected);
+    inspector = command_target(v, 3);
+    expect_text(inspector, L"note\r\nlocal");
+    assert(current_item(v, inspector)->dirty && !v->draft_count);
+    SendMessageW(command_target(v, 4), BM_CLICK, 0, 0);
+    assert(submitted == blocked && warnings == 2 && GetFocus() == inspector);
+    assert(wcsstr(warning, L"Could not save the field"));
+    edit_text(inspector, L"note");
+    assert(!current_item(v, inspector)->dirty);
+    check(v, 700, ++expected);
+    assert(!v->draft_count && warnings == 2);
+    option = command_target(v, 5);
     submit(v, "workspace=main&compact=yes&draft=draft&note=note&action=save");
     HWND stale = option;
     int stale_id = GetDlgCtrlID(stale);
@@ -290,8 +349,61 @@ int main(void) {
     check(v, 600, ++expected);
     assert(burin_ui_command_get(1, 0) == 0 && GetFocus() == command_target(v, 6));
     expect_text(editor, L"draft");
+
+    // An allocation failure keeps the old view and its unsaved editor rather
+    // than lose the draft. The field the model now hides cannot save it.
+    check(v, 900, ++expected);
+    HWND inspector_draft = command_target(v, 3);
+    edit_text(inspector_draft, L"note\r\nkept");
+    fail_realloc = TRUE;
+    resize(v, 600);
+    assert(projections == expected && warnings == 3 && wcsstr(warning, L"unsaved text"));
+    assert(current_item(v, inspector_draft)->dirty && !v->draft_count);
+    expect_text(inspector_draft, L"note\r\nkept");
+    int sent = submitted;
+    SendMessageW(command_target(v, 4), BM_CLICK, 0, 0);
+    assert(submitted == sent && warnings == 4 && GetFocus() == inspector_draft);
+    fail_realloc = FALSE;
+    assert(update_view(v, TRUE));
+    check(v, 600, ++expected);
+    assert(!IsWindow(inspector_draft) && v->draft_count == 1);
+
+    // A failed projection keeps the draft for a retry on the same page.
+    failing = TRUE;
+    resize(v, 900);
+    assert(projections == ++expected && !v->count && warnings == 5 && v->draft_count == 1);
+    failing = FALSE;
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    inspector_draft = command_target(v, 3);
+    expect_text(inspector_draft, L"note\r\nkept");
+    assert(current_item(v, inspector_draft)->dirty && !v->draft_count);
+
+    // After a failure, another page never receives the draft, even in a
+    // secure field with the same ID, and the draft does not come back.
+    check(v, 600, ++expected);
+    assert(v->draft_count == 1);
+    failing = TRUE;
+    resize(v, 900);
+    assert(projections == ++expected && !v->count && warnings == 6 && v->draft_count == 1);
+    failing = FALSE;
+    elsewhere = TRUE;
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    HWND secret = command_target(v, 3);
+    assert(GetWindowLongW(secret, GWL_STYLE) & ES_PASSWORD);
+    expect_text(secret, L"note");
+    assert(!current_item(v, secret)->dirty && !v->draft_count && !v->draft_page);
+    elsewhere = FALSE;
+    assert(update_view(v, TRUE));
+    check(v, 900, ++expected);
+    expect_text(command_target(v, 3), L"note");
+    assert(!current_item(v, command_target(v, 3))->dirty && !v->draft_count);
+    sent = submitted;
+    submit(v, "workspace=main&draft=draft&note=note&action=save");
+    assert(submitted == sent + 1 && warnings == 6);
     DestroyWindow(parent);
-    assert(SetThreadDpiAwarenessContext(prior));
+    assert(SetThreadDpiAwarenessContext(prior) && warnings == 6);
     printf("Win32 visibility passed (%u projections, %u DPI)\n", projections, dpi);
     return 0;
 }
