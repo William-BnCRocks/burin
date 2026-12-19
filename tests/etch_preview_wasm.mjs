@@ -5,11 +5,11 @@ import { readFile } from "node:fs/promises";
 const wasm = await readFile("zig-out/etch-preview/_burin/tester.wasm");
 const decode = (ptr, len) => Buffer.from(etch.memory.buffer, ptr, len).toString();
 const views = new Map();
-let failed = 0, missing = 0, request, posted, writes = 0;
+let failed = 0, missing = 0, visit, request, posted, writes = 0;
 const host = {
-    request(path, size, body, length, post) { request = decode(path, size); posted = post && decode(body, length); },
-    mount(id, revision, ptr, len) {
-        views.set(id, { revision, body: decode(ptr, len), focus: 0 });
+    request(token, path, size, body, length, post) { visit = token; request = decode(path, size); posted = post && decode(body, length); },
+    mount(id, revision, token, path, size, ptr, len) {
+        views.set(id, { revision, token, path: decode(path, size), body: decode(ptr, len), focus: 0 });
         return true;
     },
     field(id, key, length, value, size) {
@@ -46,10 +46,10 @@ assert.equal(request, undefined);
 assert.equal(etch.visit(0, ...send("/"), false), refused.none);
 assert.equal(etch.visit(2, 0, 0, false), refused.busy);
 assert.equal(request, "/");
-assert(etch.commit(...send("/", "document"), 3, 0, 1000, 0));
+assert(etch.commit(visit, ...send("/", "document"), 3, 0, 1000, 0));
 all("revision", 1n);
-assert(etch.input(1, 1n, ...send("1", "café"), false));
-assert(etch.focus(1, 1n, 1, true));
+assert(etch.input(1, 1n, views.get(1).token, ...send("1", "café"), false));
+assert(etch.focus(1, 1n, views.get(1).token, 1, true));
 attach(3, 861);
 assert(etch.flush());
 all("field", ["1", "café"]);
@@ -57,17 +57,17 @@ all("focus", 1);
 assert.equal(writes, 3);
 
 // A delayed blur from another pane cannot clear the new owner's ring.
-assert(etch.focus(3, 1n, 0xffffffff, true));
-assert(etch.focus(1, 1n, 1, false));
+assert(etch.focus(3, 1n, views.get(3).token, 0xffffffff, true));
+assert(etch.focus(1, 1n, views.get(1).token, 1, false));
 all("focus", 0xffffffff);
 assert.equal(writes, 3);
-assert(!etch.focus(2, 0n, 1, true));
+assert(!etch.focus(2, 0n, views.get(2).token, 1, true));
 const healthy = views.get(3);
 missing = 2;
-assert(etch.input(1, 1n, ...send("1", "next"), false));
+assert(etch.input(1, 1n, views.get(1).token, ...send("1", "next"), false));
 assert.equal(failed, 0b010);
 assert.deepEqual(healthy.field, ["1", "next"]);
-assert(!etch.input(2, 1n, ...send("1", "stale"), false));
+assert(!etch.input(2, 1n, views.get(2).token, ...send("1", "stale"), false));
 missing = 0;
 assert(etch.tick(1000));
 assert.equal(failed, 0);
@@ -90,17 +90,17 @@ attach(2, 860);
 assert(etch.flush());
 const sibling = views.get(1);
 missing = 2;
-assert(etch.input(1, 1n, ...send("1", "kept"), false));
+assert(etch.input(1, 1n, views.get(1).token, ...send("1", "kept"), false));
 assert.equal(failed, 0b10);
 request = undefined;
-assert.equal(etch.follow(2, 1n, ...send("/stale", "a=1"), true), refused.stale);
-assert.equal(etch.follow(1, 2n, ...send("/stale"), false), refused.stale);
-assert.equal(etch.follow(3, 1n, ...send("/stale"), false), refused.stale);
-assert.equal(etch.follow(1, 1n, ...send("/" + "a".repeat(2048)), false), refused.route);
+assert.equal(etch.follow(2, 1n, views.get(2).token, ...send("/stale", "a=1"), true), refused.stale);
+assert.equal(etch.follow(1, 2n, views.get(1).token, ...send("/stale"), false), refused.stale);
+assert.equal(etch.follow(3, 1n, 0n, ...send("/stale"), false), refused.stale);
+assert.equal(etch.follow(1, 1n, views.get(1).token, ...send("/" + "a".repeat(2048)), false), refused.route);
 assert.equal(request, undefined);
-assert.equal(etch.follow(1, 1n, ...send("/save", "method=get"), true), refused.none);
+assert.equal(etch.follow(1, 1n, views.get(1).token, ...send("/save", "method=get"), true), refused.none);
 assert.deepEqual([request, posted], ["/save", "method=get"]);
-etch.cancel();
+assert(etch.cancel(visit));
 // Restoring replays the accepted edits into that view alone.
 assert(!etch.restore(2));
 assert.equal(failed, 0b10);
@@ -113,12 +113,33 @@ assert(!etch.restore(9));
 // The transfer buffer and field budget count UTF-8 bytes.
 const capacity = etch.capacity();
 const fits = "é".repeat(capacity / 2 - 1) + "a";
-assert(!etch.input(1, 1n, ...send("2", fits), false));
+assert(!etch.input(1, 1n, views.get(1).token, ...send("2", fits), false));
 all("field", ["1", "kept"]);
-assert(etch.input(1, 1n, ...send("1", fits), false));
+assert(etch.input(1, 1n, views.get(1).token, ...send("1", fits), false));
 all("field", ["1", fits]);
-assert(etch.input(2, 1n, ...send("1", "kept"), false));
+assert(etch.input(2, 1n, views.get(2).token, ...send("1", "kept"), false));
 all("field", ["1", "kept"]);
+const old = views.get(1).token;
+assert(etch.restore(1));
+const current = views.get(1).token;
+assert.notEqual(old, current);
+assert(!etch.focus(1, 1n, old, 3, true));
+assert(!etch.select(1, 1n, old, 2, 0));
+assert(!etch.input(1, 1n, old, ...send("1", "lost"), false));
+for (const post of [false, true])
+    assert.equal(etch.follow(1, 1n, old, ...send("/again"), post), refused.stale);
+assert.equal(etch.follow(1, 1n, current, ...send("/again"), false), refused.none);
+const canceled = visit;
+assert(etch.cancel(canceled));
+assert.equal(etch.follow(1, 1n, current, ...send("/again"), false), refused.none);
+assert(!etch.cancel(canceled));
+assert(!etch.commit(canceled, ...send("/again", "late"), 0, 0, 0, 0));
+assert(!etch.input(1, 1n, current, ...send("1", "busy"), false));
+assert(etch.focus(1, 1n, current, 4, true));
+assert(etch.select(1, 1n, current, 2, 0));
+all("field", ["1", "kept"]);
+assert(etch.commit(visit, ...send("/redirect", "new"), 0, 0, 0, 0));
+all("path", "/redirect");
 console.log("Etch Wasm delivery, focus ownership and partial projection recovery passed");
 
 // Drive the browser adapter with stand-in DOM bindings and the same Wasm.
@@ -220,6 +241,11 @@ function form(attributes, controls) {
 }
 const page = () => new Element("html", {class: "burin"}, [new Element("body", {}, [
     new Element("a", {href: "/next"}),
+    new Element("img", {src: "assets/photo.webp"}),
+    new Element("image", {href: "icons.png#cell"}),
+    new Element("img", {src: "/fixed.png"}),
+    new Element("image", {href: "../_burin/tester"}),
+    new Element("img", {src: "//outside.invalid/image"}),
     form({method: "POST", action: "/save?x=1"}, [field("input", "method", 1), field("input", "getAttribute", 2),
         field("input", "action", 3), field("textarea", "note", 4), new Element("button", {name: "go", value: "1"})]),
     form({}, [field("input", "q", 5)]),
@@ -262,9 +288,11 @@ const requests = [], frames = [];
 async function fetch(url, options) {
     if (typeof url === "string") return null;
     requests.push([options.method, url.pathname + url.search, options.body?.toString()]);
+    if (url.pathname === "/missing.html") throw Error("Missing page");
+    if (url.pathname === "/start.html") url = new URL("/gallery/page.html?x=1", url);
     return {headers: new Map([["Content-Type", "text/html"]]), url: url.href, text: async () => url.pathname};
 }
-const status = {textContent: ""}, path = {value: "", blur() {}}, sizes = {value: "1440×900, 768×1024, 390×844"};
+const status = {textContent: ""}, path = {defaultValue: "/start.html", value: "", blur() {}}, sizes = {value: "1440×900, 768×1024, 390×844"};
 const stage = {clientWidth: 3000, clientHeight: 1200, style: {setProperty() {}}, replaceChildren() {}, append() {},
     setAttribute() {}, removeAttribute() {}};
 const toolbar = {footer: status, main: stage, "#path": path, "#fit": {}, "#sizes": sizes, "#home": {}, "#back": {}, "#refresh": {}};
@@ -297,7 +325,8 @@ const scope = {document, fetch, Element, FormData, DOMParser, location: {origin:
     matchMedia: () => ({matches: true}), CSS: {escape: String}, ResizeObserver: class { observe() {} },
     // Slides advance only by explicit selection here, so only paint waits run.
     requestAnimationFrame: callback => callback.name === "tick" ? 0 : setTimeout(callback)};
-new Function(...Object.keys(scope), await readFile("src/etch_preview.js", "utf8"))(...Object.values(scope));
+const startAdapter = new Function(...Object.keys(scope), await readFile("src/etch_preview.js", "utf8"));
+startAdapter(...Object.values(scope));
 async function until(done) {
     for (let i = 0; i < 1000 && !done(); i++) await new Promise(resolve => setTimeout(resolve, 1));
     assert(done(), status.textContent);
@@ -319,11 +348,21 @@ function shown(name, value) {
     assert(seen.every(text => text === value), `${name}: ${seen.map(text => text.length)} characters, expected ${value.length}`);
 }
 const loaded = async count => {
-    await until(() => requests.length === count && status.textContent.startsWith("Etch"));
+    await until(() => requests.length === count && status.textContent.startsWith("Etch") && !status.textContent.includes("Loading"));
     return panes();
 };
 let roots = await loaded(1);
-assert.deepEqual(requests, [["GET", "/", undefined]]);
+assert.deepEqual(requests, [["GET", "/start.html", undefined]]);
+
+function checkMedia() {
+    for (const root of panes()) {
+        assert.deepEqual(root.querySelectorAll("img").map(n => n.getAttribute("src")),
+            ["/gallery/assets/photo.webp", "/fixed.png", null]);
+        assert.deepEqual(root.querySelectorAll("image").map(n => n.getAttribute("href")),
+            ["/gallery/icons.png#cell", null]);
+    }
+}
+checkMedia();
 
 // An oversized edit leaves the transfer buffer untouched, and only its view
 // is remounted from the accepted value. Siblings keep their documents.
@@ -357,9 +396,15 @@ assert(fire(link, "click").defaultPrevented);
 assert(fire(roots[1].querySelector("form"), "submit").defaultPrevented);
 assert.match(status.textContent, /This view is out of date/);
 assert.equal(requests.length, 1);
+path.value = "/edited";
 toolbar["#home"].onclick();
+type(roots[0], "note", "during success");
+assert.match(status.textContent, /Edit refused while loading.*accepted value is restored/);
+assert.equal(control(panes()[0], "note").value, "tea");
+checkMedia();
 roots = await loaded(2);
-assert.deepEqual(requests[1], ["GET", "/", undefined]);
+checkMedia();
+assert.deepEqual(requests[1], ["GET", "/start.html", undefined]);
 // A field named method cannot turn a POST into a GET, and fields named
 // getAttribute or action cannot replace the authored action.
 type(roots[2], "method", "get");
@@ -453,10 +498,33 @@ fire(retired[1].querySelector("form"), "submit", {submitter: control(retired[1],
 type(retired[2], "note", "retired");
 shown("note", "tea");
 assert.equal(requests.length, 3);
-// A form without method or action submits a GET to the current path.
+// A failed visit retains accepted fields and permits new edits after cancellation.
+path.value = "/missing.html";
+path.onkeydown({key: "Enter"});
+control(panes()[1], "note").focus();
+type(panes()[1], "note", "during failure");
+assert.match(status.textContent, /Edit refused while loading.*accepted value is restored/);
+shown("note", "tea");
+await until(() => status.textContent === "Missing page");
+assert.equal(frames.at(-2).contentDocument.activeElement, control(panes()[1], "note"));
+type(panes()[1], "note", "after failure");
+shown("note", "after failure");
+// Empty POST action retains the committed query even when the toolbar differs.
+path.value = "/missing.html";
+path.onkeydown({key: "Enter"});
+await until(() => status.textContent === "Missing page");
+assert.equal(path.value, "/missing.html");
+const empty = panes()[0].querySelectorAll("form")[1];
+empty.setAttribute("action", "");
+empty.setAttribute("method", "post");
+fire(empty, "submit");
+await loaded(6);
+assert.deepEqual(requests[5], ["POST", "/save?x=1", "q="]);
+// A missing GET action replaces the query of the committed page.
+path.value = "/draft";
 fire(panes()[1].querySelectorAll("form")[1], "submit");
-await loaded(4);
-assert.deepEqual(requests[3], ["GET", "/save?q=", undefined]);
+await loaded(7);
+assert.deepEqual(requests[6], ["GET", "/save?q=", undefined]);
 
 // Each pane checks its painted slides against what it mounted, so damage is
 // found in any pane, including the first and one where a group shows alone.
@@ -466,6 +534,7 @@ path.onkeydown({key: "Enter"});
 await until(() => /Slide 1 of 3.*Verified$/.test(status.textContent));
 fire(dot(panes()[2], 1), "click");
 await until(() => /Slide 2 of 3.*Verified$/.test(status.textContent));
+assert(!panes().some(root => root.querySelector("[data-etch-slide]")));
 const late = panes()[1].querySelectorAll('[data-burin-layer="captions"]')[1].children;
 late[1].style.setProperty("visibility", "hidden");
 late[2].style.setProperty("visibility", "visible");
@@ -500,4 +569,14 @@ await damaged(1, 0, slide => {
     image.setAttribute("src", "/c.png");
     return () => image.setAttribute("src", "/b.png");
 }, "Mismatch at 860px · images");
+// An unconfigured toolbar falls back to the root for startup and Home.
+path.defaultValue = "";
+const before = requests.length;
+startAdapter(...Object.values(scope));
+await loaded(before + 1);
+assert.deepEqual(requests.at(-1), ["GET", "/", undefined]);
+path.value = "/draft";
+toolbar["#home"].onclick();
+await loaded(before + 2);
+assert.deepEqual(requests.at(-1), ["GET", "/", undefined]);
 console.log("Etch adapter navigation gates, authored form attributes and edit restoration passed");

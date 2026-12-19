@@ -22,10 +22,22 @@ A failed projection identifies the affected width. The other views keep receivin
 updates. On the next delivery Etch remounts the failed view and replays its
 current state. It rejects input from that view until delivery succeeds, and
 links and form submissions until the view has also received every accepted
-edit; the other views and the toolbar keep working. If an edit does not fit
+edit. The other views and the toolbar keep working. If an edit does not fit
 the transfer buffer or Etch refuses it, Etch remounts only that view from the
 accepted edits and the status line names the reason. A refused visit reports
 whether the view was out of date or the route was rejected.
+
+While a visit is loading, Etch refuses changed field values and restores the
+last accepted state in the affected pane. The footer explains when to retry.
+Focus and slide selection still work. If the request fails or times out,
+the current page keeps its accepted edits and can be edited again immediately.
+A successful visit starts a new document.
+
+Hosts pass the token from `begin` or `follow` back to `commit` or `cancel`,
+even when retrying the same URL. A redirect can commit its final route.
+Each `mount` supplies a fresh token alongside the revision. Capture both
+with queued input so events from a replaced document cannot act on its successor.
+
 [The Wasm test](../tests/etch_preview_wasm.mjs) exercises this with a failed
 field update, a late viewer and a delayed blur from the previous focus owner,
 and drives the browser adapter itself through stand-in DOM bindings.
@@ -40,8 +52,11 @@ Omit `-Dcomponent-app` for the same navigation example. Open the printed URL,
 normally `http://127.0.0.1:8080/_burin/tester`. Add `-Detch-port=0` for a free
 port or specify a port number. Stop with Ctrl+C.
 
-The tester fetches one document from `/` and displays it in three viewports
-by default. Follow a same-origin link or enter `/sent.html` in the tester to
+Startup and **Home** use the toolbar's initial path, falling back to `/`.
+The tester displays one document in three viewports by default. Relative images
+and SVG sprites resolve against the committed page URL after redirects.
+Forms with a missing or empty action use that same URL even if the toolbar
+contains a draft or a failed destination. Follow a same-origin link or enter `/sent.html` in the tester to
 navigate all three together. The loopback host accepts GET only. Query strings
 are allowed and do not change which static file is served.
 

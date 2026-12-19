@@ -2,6 +2,8 @@
 (async () => {
     const $ = selector => document.querySelector(selector);
     const status = $("footer"), stage = $("main"), path = $("#path");
+    const appRoot = new URL(location.origin);
+    const home = path.defaultValue || "/";
     const motion = matchMedia("(prefers-reduced-motion: reduce)");
     const encoder = new TextEncoder(), decoder = new TextDecoder();
     // A visit that outlives this bound is abandoned and Etch keeps the current page.
@@ -45,6 +47,7 @@
             v.heading.textContent = v.width + " × " + v.height + "   ·   " + Math.round(scale * 100) + "%";
         }
     }
+    const mountedSlides = new WeakMap();
     const slides = "[data-burin-clock] [data-burin-layer]";
     // What a slide shows: its image sources and text, read without layout.
     const shows = node => [node, ...node.querySelectorAll("[src],[href]")]
@@ -64,7 +67,7 @@
                 // The painted slide must still show what this pane mounted, so a
                 // damaged pane is found whatever its peers show.
                 const node = active[0];
-                if (active.length !== 1 || node !== group.children[expected] || node.dataset.etchSlide !== shows(node)) {
+                if (active.length !== 1 || node !== group.children[expected] || mountedSlides.get(node) !== shows(node)) {
                     status.textContent = "Mismatch at " + view.width + "px · " + type +
                         " · expected slide " + (expected + 1);
                     return;
@@ -138,9 +141,23 @@
         else if (control.type === "radio" || control.type === "checkbox") control.checked = !!checked;
         else if (control.value !== value) control.value = value;
     }
-    function mount(id, revision, ptr, len, owned) {
+    function mount(id, revision, token, route, size, ptr, len, owned) {
         const frame = views[id-1].frame, doc = frame.contentDocument, focused = doc.hasFocus();
         const parsed = new DOMParser().parseFromString(text(ptr, len), "text/html");
+        // The iframe inherits the tester's base. Resolve media before insertion,
+        // including on replay, using the final route retained by Etch.
+        const page = local(text(route, size));
+        for (const image of parsed.querySelectorAll("img[src],image[href]")) {
+            const name = image.localName === "img" ? "src" : "href";
+            const ref = image.getAttribute(name);
+            if (!ref || ref.startsWith("#")) continue;
+            try {
+                const url = local(ref, page);
+                if (!ref.startsWith("/")) image.setAttribute(name, url.pathname + url.search + url.hash);
+            } catch {
+                image.removeAttribute(name);
+            }
+        }
         const root = doc.importNode(parsed.documentElement, true);
         // Install the listeners before attaching even a cached stylesheet.
         const sheets = [...root.querySelectorAll('link[rel~="stylesheet"]')];
@@ -159,12 +176,12 @@
             if (node.type === "radio" && node.name) node.dataset.etchGroup = "radio-" + forms.indexOf(node.form) + "-" + node.name;
         });
         root.querySelectorAll("details").forEach((node, i) => { node.dataset.etchKey = "details-" + i; });
-        for (const group of root.querySelectorAll(slides)) for (const slide of group.children) slide.dataset.etchSlide = shows(slide);
+        for (const group of root.querySelectorAll(slides)) for (const slide of group.children) mountedSlides.set(slide, shows(slide));
         const current = node => views[id-1]?.root === root && root.contains(node);
         const focus = event => {
             const node = event.target;
             if (!current(node) || !node.dataset.etchKey || !node.dataset.burinId) return;
-            requirePeer(etch.focus(id, revision, Number(node.dataset.burinId), event.type === "focusin"));
+            requirePeer(etch.focus(id, revision, token, Number(node.dataset.burinId), event.type === "focusin"));
         };
         root.addEventListener("focusin", focus);
         root.addEventListener("focusout", focus);
@@ -177,8 +194,8 @@
             const choice = group && [...root.querySelectorAll('[data-etch-group="' + CSS.escape(group) + '"]')].find(radio => radio.checked);
             const value = group ? choice?.dataset.etchKey ?? "" : details ? "" : node.value;
             try {
-                if (!etch.input(id, revision, ...send(key, value), group ? !!choice : details ? node.open : node.checked))
-                    throw Error("Etch refused this edit.");
+                if (!etch.input(id, revision, token, ...send(key, value), group ? !!choice : details ? node.open : node.checked))
+                    throw Error(pending ? "Edit refused while loading. Try again when loading finishes." : "Etch refused this edit.");
             } catch (err) {
                 // Etch remounts only this view from its accepted edits.
                 const restored = etch.restore(id);
@@ -197,8 +214,8 @@
             if (link) event.preventDefault();
             if (!current(event.target)) return;
             const dot = event.target.closest("input[data-burin-slide]");
-            if (dot) requirePeer(etch.select(id, revision, Number(dot.value) >> 1, performance.now()));
-            else if (link) visit(link.getAttribute("href"), undefined, 0, [id, revision]);
+            if (dot) requirePeer(etch.select(id, revision, token, Number(dot.value) >> 1, performance.now()));
+            else if (link) visit(link.getAttribute("href"), undefined, 0, [id, revision, token]);
         };
         // Replacing the document drops native focus. Return it to the control
         // whose ring this view owns while the view still has focus, or clear
@@ -206,16 +223,16 @@
         if (owned) queueMicrotask(() => {
             const next = current(root) && root.querySelector('[data-burin-id="' + (owned >>> 0) + '"]');
             if (focused && next) next.focus({preventScroll: true});
-            if (!next || doc.activeElement !== next) etch.focus(id, revision, owned, false);
+            if (!next || doc.activeElement !== next) etch.focus(id, revision, token, owned, false);
         });
         root.onsubmit = event => {
             event.preventDefault();
             const form = event.target;
             if (!current(form)) return;
             const data = new URLSearchParams(new FormData(form, event.submitter));
-            const action = authored(form, "action") || path.value;
-            if (authored(form, "method")?.toLowerCase() === "post") visit(action, data.toString(), 0, [id, revision]);
-            else visit(action.split("?")[0] + "?" + data, undefined, 0, [id, revision]);
+            const action = authored(form, "action") || page.pathname + page.search;
+            if (authored(form, "method")?.toLowerCase() === "post") visit(action, data.toString(), 0, [id, revision, token]);
+            else visit(action.split("?")[0] + "?" + data, undefined, 0, [id, revision, token]);
         };
         frame.contentWindow.scrollTo(0,0);
     }
@@ -252,16 +269,16 @@
         layout();
         requirePeer(etch.flush());
     }
-    function local(value) {
-        const url = new URL(value, location.origin + "/");
-        if (url.origin !== location.origin || url.username || url.password ||
-            url.pathname.startsWith("/_burin/")) throw Error("Choose a local app path.");
+    function local(value, base = appRoot) {
+        const url = new URL(value, base);
+        if (url.protocol !== appRoot.protocol || url.origin !== appRoot.origin || url.username || url.password ||
+            url.pathname.startsWith("//") || url.pathname.startsWith("/_burin/")) throw Error("Choose a local app path.");
         return url;
     }
     // Each reason Etch gives for not starting a visit, after "busy".
     const refusals = ["This view is out of date. Use a current view or the toolbar.",
         "The route is too long or is not a local app path.", "There is no earlier page.", "Etch rejected this navigation."];
-    // A view passes its own ID and revision; Etch refuses it unless it is current.
+    // A view passes its own ID, revision and mount token; Etch refuses it unless it is current.
     function visit(value, body, intent = 0, view) {
         try {
             const url = intent ? null : local(value);
@@ -270,7 +287,7 @@
             if (refused) throw Error(refused === 1 ? "Still loading " + pending + "…" : refusals[refused - 2] ?? refusals[3]);
         } catch (err) { status.textContent = err.message; }
     }
-    async function request(ptr, len, data, size, post) {
+    async function request(token, ptr, len, data, size, post) {
         const target = text(ptr,len), abort = new AbortController();
         const timer = setTimeout(() => abort.abort(), patience);
         pending = target;
@@ -292,9 +309,9 @@
             const initial = Number(doc.querySelector("input[data-burin-slide]:checked")?.value || 0) >> 1;
             path.blur();
             pending = "";
-            requirePeer(etch.commit(...send(url.pathname + url.search, raw), count, initial, interval, performance.now()));
+            requirePeer(etch.commit(token, ...send(url.pathname + url.search, raw), count, initial, interval, performance.now()));
         } catch (err) {
-            etch.cancel();
+            etch.cancel(token);
             status.textContent = abort.signal.aborted ? "Timed out loading " + target + " after " +
                 patience / 1000 + " s. The current page is unchanged; try again." : err.message;
         } finally {
@@ -303,7 +320,7 @@
             stage.removeAttribute("aria-busy");
         }
     }
-    $("#home").onclick = () => visit("/");
+    $("#home").onclick = () => visit(home);
     $("#back").onclick = () => visit("", undefined, 1);
     $("#refresh").onclick = () => visit("", undefined, 2);
     path.onkeydown = e => { if (e.key === "Enter") visit(path.value); };
@@ -313,7 +330,7 @@
     motion.onchange = () => etch.motion(motion.matches, performance.now());
     configure();
     motion.onchange();
-    visit("/");
+    visit(home);
     // Report a rejected frame and keep the clock running.
     function tick(now) {
         requestAnimationFrame(tick);
