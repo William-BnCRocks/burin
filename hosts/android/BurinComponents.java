@@ -1030,7 +1030,6 @@ public final class BurinComponents extends ScrollView {
                 else rebuild();
                 boolean navigation = slot.role == LINK && !Objects.equals(previousPath, pagePath);
                 advance(navigation);
-                if (navigation) retained.clear();
                 if (!resized && commands != null) commands.refresh();
                 return;
             case 4:
@@ -1216,7 +1215,12 @@ public final class BurinComponents extends ScrollView {
         String family = isTextRole(role) && fontFamily != null && fontFamily.length > 0
                 ? normalizeFamily(new String(fontFamily, UTF_8)) : null;
         Typeface registered = registeredFont(family);
-        if (role == PAGE) pagePath = data;
+        if (role == PAGE) {
+            // Dormant editors belong to the page that hid them. Forget them
+            // before another page's controls, including the panel, can be restored.
+            if (!data.equals(pagePath)) retained.clear();
+            pagePath = data;
+        }
         Slot parent = parents.peek();
         ViewGroup container = parent == null ? this : parent.box;
         int index = parent == null ? 0 : parent.next++;

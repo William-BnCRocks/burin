@@ -53,8 +53,12 @@ public final class AndroidDraftNavigationSmoke extends Activity {
     // Navigation clears passwords even when the destination is the current page.
     // Look up the mounted editor again because the cleared field may be remounted.
     private EditText pin() {
-        View caption = find(root, "PIN");
-        if (caption == null) throw new AssertionError("missing PIN");
+        return editor("PIN");
+    }
+
+    private EditText editor(String label) {
+        View caption = find(root, label);
+        if (caption == null) throw new AssertionError("missing " + label);
         return root.findViewById(caption.getLabelFor());
     }
 
@@ -115,9 +119,7 @@ public final class AndroidDraftNavigationSmoke extends Activity {
     }
 
     private String replaceText(String label, String value) {
-        View caption = find(root, label);
-        if (caption == null) throw new AssertionError("missing " + label);
-        EditText editor = root.findViewById(caption.getLabelFor());
+        EditText editor = editor(label);
         String previous = editor.getText().toString();
         editor.setText(value);
         if (editor.getError() != null) throw new AssertionError(label + " edit refused");
@@ -131,16 +133,31 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             throw new AssertionError(stage + " disturbed Home");
     }
 
+    // 2048 two-byte characters and one ASCII letter: 4097 UTF-8 bytes,
+    // one more than an editor value may hold.
+    private static String overLimit() {
+        return new String(new char[2048]).replace('\0', '\u00e9') + "x";
+    }
+
     private void crossWidths() {
         // Both pages fit at 800. With full editors only Home fits at 400
         // and only Archive fits at 1000.
         int before = effects;
         size(800);
         String large = new String(new char[4096]).replace('\0', 'q');
-        String note = replaceText("Note", large.replace('q', 'n'));
         click("Archive");
         String previous = replaceText("Query", large);
         click("Home");
+        // Home still fits at 1000 with its short Note. Hide a refused secure
+        // draft before the transition, without visiting another page.
+        size(1000);
+        EditText access = editor("Access code");
+        access.setText(overLimit());
+        if (access.getError() == null) throw new AssertionError("expected Access code refusal");
+        size(800);
+        if (access.isAttachedToWindow() || find(root, "Access code") != null)
+            throw new AssertionError("Access code still visible");
+        String note = replaceText("Note", large.replace('q', 'n'));
         size(400);
         EditText field = pin();
         View save = find(root, "Save");
@@ -157,6 +174,9 @@ public final class AndroidDraftNavigationSmoke extends Activity {
         if (find(root, "Wide archive") == null) throw new AssertionError("wide Archive missing");
         EditText query = (EditText)find(root, null);
         if (!large.contentEquals(query.getText())) throw new AssertionError("lost query");
+        EditText shared = editor("Access code");
+        if (shared == access || access.isAttachedToWindow() || shared.length() != 0 || shared.getError() != null)
+            throw new AssertionError("Home Access code draft followed Archive");
         size(400);
         if (find(root, "Wide archive") == null || find(root, null) != query)
             throw new AssertionError("refused resize disturbed Archive");
@@ -166,6 +186,45 @@ public final class AndroidDraftNavigationSmoke extends Activity {
         // Restore both edits for a later run in the same process.
         size(800);
         replaceText("Note", note);
+        click("Archive");
+        replaceText("Query", previous);
+        click("Home");
+        size(400);
+    }
+
+    private void panelDraft() {
+        // The panel's Memo is one control on every page, but a draft the
+        // viewport hid belongs to the page that hid it.
+        click("Archive");
+        EditText memo = editor("Memo");
+        memo.setText("a\nb");
+        if (memo.getError() == null) throw new AssertionError("expected Memo refusal");
+        size(800);
+        if (memo.isAttachedToWindow() || find(root, "Memo") != null)
+            throw new AssertionError("Memo still visible");
+        String large = new String(new char[4096]).replace('\0', 'q');
+        String previous = replaceText("Query", large);
+        size(400);
+        if (find(root, "Memo") != null || find(root, "Apply") != null)
+            throw new AssertionError("Archive accepted the narrow width");
+
+        // A link to the same page at the measured width keeps the draft.
+        replaceText("Query", "short");
+        click("Archive");
+        if (editor("Memo") != memo || !"a\nb".contentEquals(memo.getText()) || memo.getError() == null)
+            throw new AssertionError("lost Memo draft on Archive");
+
+        // A link to another page at the measured width shows a fresh Memo.
+        size(800);
+        replaceText("Query", large);
+        size(400);
+        if (find(root, "Memo") != null) throw new AssertionError("Archive accepted the narrow width");
+        click("Home");
+        EditText fresh = editor("Memo");
+        if (fresh == memo || memo.isAttachedToWindow() || fresh.length() != 0 || fresh.getError() != null)
+            throw new AssertionError("Archive Memo draft followed Home");
+
+        size(800);
         click("Archive");
         replaceText("Query", previous);
         click("Home");
@@ -236,6 +295,7 @@ public final class AndroidDraftNavigationSmoke extends Activity {
             retryWidth(false);
             click("Home");
             crossWidths();
+            panelDraft();
             composingAlias();
             android.util.Log.i("BurinSmoke", "Android draft navigation passed");
             finish();

@@ -43,6 +43,20 @@ pub const app: ui.App = .{
             } } },
         } },
     },
+    // Shared controls on every page. Memo shows only where Note is hidden,
+    // and Access code only where Home also offers Export.
+    .panel = &.{
+        ui.arrange(.{ .visible_below = 600 }, .{ .column = &.{
+            .{ .form = .{ .action = "/memo", .children = &.{
+                .{ .input = .{ .id = 11, .name = "memo", .label = "Memo" } },
+            } } },
+        } }),
+        ui.arrange(.{ .visible_from = 900 }, .{ .column = &.{
+            .{ .form = .{ .action = "/access", .children = &.{
+                .{ .input = .{ .id = 12, .name = "access", .label = "Access code", .kind = .password } },
+            } } },
+        } }),
+    },
     .commands = &.{
         .{ .id = 10, .title = "Go home", .shortcut = "Ctrl+J", .binding = .{ .key = 'j' }, .action = .{ .activate = 1 } },
     },
