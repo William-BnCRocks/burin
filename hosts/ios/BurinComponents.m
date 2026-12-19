@@ -223,20 +223,10 @@ static UILabel *Label(const BurinElement *element) {
     CGPoint offset = _scroll.contentOffset;
     [self render];
     if (!CGPointEqualToPoint(offset, _scroll.contentOffset)) _scroll.contentOffset = offset;
+    [self restoreDrafts];
     UITextView *target = nil;
-    BOOL returned = NO;
-    for (UITextView *field in _fields) {
-        NSString *draft = _dormant[@(field.tag)];
-        if (draft) {
-            field.text = draft;
-            [_rejectedFields addObject:field];
-            returned = YES;
-            [_dormant removeObjectForKey:@(field.tag)];
-        }
+    for (UITextView *field in _fields)
         if (_focusTarget && (uint32_t)field.tag == _focusTarget) target = field;
-    }
-    // A returning draft replaces any message about it being hidden.
-    if (returned || (_rejectedFields.count && !_showingEditError)) [self showRefusal:NO];
     // A hidden target is remembered until another control takes focus.
     if (!target) {
         if (_commands && self.window && !CommandResponder(self)) [self becomeFirstResponder];
@@ -247,6 +237,22 @@ static UILabel *Label(const BurinElement *element) {
     NSUInteger location = MIN(_focusSelection.location, length);
     target.selectedRange = NSMakeRange(location, MIN(_focusSelection.length, length - location));
     _focusTarget = 0;
+}
+
+// A projection that shows an editor again, after a resize or a link on the
+// same page, gives it back its refused draft.
+- (void)restoreDrafts {
+    BOOL returned = NO;
+    for (UITextView *field in _fields) {
+        NSString *draft = _dormant[@(field.tag)];
+        if (!draft) continue;
+        field.text = draft;
+        [_rejectedFields addObject:field];
+        returned = YES;
+        [_dormant removeObjectForKey:@(field.tag)];
+    }
+    // A returning draft replaces any message about it being hidden.
+    if (returned || (_rejectedFields.count && !_showingEditError)) [self showRefusal:NO];
 }
 
 - (BOOL)canBecomeFirstResponder { return _commands != nil; }
@@ -402,6 +408,7 @@ static UILabel *Label(const BurinElement *element) {
             _refusedWidth = 0;
         }
         [self render];
+        [self restoreDrafts];
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");

@@ -281,31 +281,12 @@ static NSString *SecureValue(NSSecureTextField *field) {
     for (BurinEditor *field in _rejectedFields) _dormant[@(field.elementID)] = [field.string copy];
     for (NSSecureTextField *field in _rejectedSecure) _dormant[@(field.tag)] = [SecureValue(field) copy];
     [self render];
+    [self restoreDrafts];
     NSView *target = nil;
-    BOOL returned = NO;
-    for (BurinEditor *field in _fields) {
-        NSString *draft = _dormant[@(field.elementID)];
-        if (draft) {
-            field.string = draft;
-            [_rejectedFields addObject:field];
-            returned = YES;
-            [_dormant removeObjectForKey:@(field.elementID)];
-        }
+    for (BurinEditor *field in _fields)
         if (_focusTarget && field.elementID == _focusTarget) target = field;
-    }
-    for (NSSecureTextField *field in _secureFields) {
-        NSString *draft = _dormant[@(field.tag)];
-        if (draft) {
-            field.stringValue = draft;
-            [_rejectedSecure addObject:field];
-            returned = YES;
-            [_dormant removeObjectForKey:@(field.tag)];
-        }
+    for (NSSecureTextField *field in _secureFields)
         if (_focusTarget && field.tag == _focusTarget) target = field;
-    }
-    // A returning draft replaces any message about it being hidden.
-    if (returned) [self showRefusal:NO];
-    else [self updateRefusal];
     // A hidden target is remembered until another control takes focus.
     if (!target || ![self.window makeFirstResponder:target]) return;
     NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
@@ -314,6 +295,31 @@ static NSString *SecureValue(NSSecureTextField *field) {
     NSUInteger location = MIN(_focusSelection.location, length);
     restored.selectedRange = NSMakeRange(location, MIN(_focusSelection.length, length - location));
     _focusTarget = 0;
+}
+
+// A projection that shows an editor again, after a resize or a link on the
+// same page, gives it back its refused draft.
+- (void)restoreDrafts {
+    BOOL returned = NO;
+    for (BurinEditor *field in _fields) {
+        NSString *draft = _dormant[@(field.elementID)];
+        if (!draft) continue;
+        field.string = draft;
+        [_rejectedFields addObject:field];
+        returned = YES;
+        [_dormant removeObjectForKey:@(field.elementID)];
+    }
+    for (NSSecureTextField *field in _secureFields) {
+        NSString *draft = _dormant[@(field.tag)];
+        if (!draft) continue;
+        field.stringValue = draft;
+        [_rejectedSecure addObject:field];
+        returned = YES;
+        [_dormant removeObjectForKey:@(field.tag)];
+    }
+    // A returning draft replaces any message about it being hidden.
+    if (returned) [self showRefusal:NO];
+    else [self updateRefusal];
 }
 
 - (BOOL)handleCommandKey:(NSEvent *)event {
@@ -485,6 +491,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
             _refusedWidth = 0;
         }
         [self render];
+        [self restoreDrafts];
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
         self.effect(result, String(burin_ui_path()), result == 3 ? String(burin_ui_body()) : @"");
