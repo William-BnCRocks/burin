@@ -350,6 +350,10 @@ jobs:
           xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_visibility.m \
             "$RUNNER_TEMP/visibility/lib/libburin-components.a" -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-visibility-test"
           "$RUNNER_TEMP/apple-visibility-test"
+          zig build components -Dcomponent-app=tests/components_apple_viewport.zig -Doptimize=ReleaseSmall -Dsluice=false -j2 --prefix "$RUNNER_TEMP/viewport"
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror -Iinclude hosts/macos/BurinComponents.m tests/components_apple_viewport.m \
+            "$RUNNER_TEMP/viewport/lib/libburin-components.a" -framework AppKit -framework QuartzCore -o "$RUNNER_TEMP/apple-viewport-test"
+          "$RUNNER_TEMP/apple-viewport-test"
           awk '
             /id = 11,/ { sub(/[{]12[}]/, "{12, 13, 14}") }
             /id = 12,/ { sub(/key = .n./, "key = \0471\047, .mods = 3") }
@@ -391,7 +395,7 @@ jobs:
       - name: Verify iOS Objective-C UIKit/Metal host shim compiles against iOS Simulator SDK
         run: |
           xcrun --sdk iphonesimulator clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \
-            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m tests/components_apple_visibility.m tests/ios_resize.m
+            -Iinclude -Ihosts/ios hosts/ios/burin_ios.m hosts/ios/BurinComponents.m tests/components_ios.m tests/components_apple_pages.m tests/components_apple_visibility.m tests/components_apple_viewport.m tests/ios_resize.m
       - name: Verify macOS Objective-C AppKit/Metal host shim compiles against macOS SDK
         run: |
           xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -fsyntax-only \

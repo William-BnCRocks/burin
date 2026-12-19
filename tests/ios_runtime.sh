@@ -12,6 +12,7 @@
 # Checks:
 #   components   tests/components_ios.m against the default component app
 #   visibility   tests/components_apple_visibility.m against examples/visibility.zig
+#   viewport   tests/components_apple_viewport.m against tests/components_apple_viewport.zig
 #   fonts        tests/components_fonts_apple.m against tests/components_fonts.zig
 #   font-render  tests/ios_runtime_fonts.m: registered face drawn, release, re-register
 #   app          tests/components_apple_pages.m in a live UIKit window, then
@@ -205,6 +206,9 @@ zig_build build.log components -Dtarget="$zig_target" -Doptimize=ReleaseSmall --
 zig_build build.log components -Dcomponent-app=examples/visibility.zig -Dtarget="$zig_target" \
     -Doptimize=ReleaseSmall --prefix "$work/visibility" ||
     die "zig build components (visibility) failed, see $out/build.log"
+zig_build build.log components -Dcomponent-app=tests/components_apple_viewport.zig -Dtarget="$zig_target" \
+    -Doptimize=ReleaseSmall --prefix "$work/viewport" ||
+    die "zig build components (viewport) failed, see $out/build.log"
 zig_build build.log components -Dcomponent-app=tests/components_fonts.zig -Dtarget="$zig_target" \
     -Doptimize=ReleaseSmall --prefix "$work/fonts" ||
     die "zig build components (fonts) failed, see $out/build.log"
@@ -229,6 +233,9 @@ say "compiling simulator probes"
     cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_apple_visibility.m" \
         "$work/visibility/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
         -o "$bin/visibility-ios" &&
+    cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_apple_viewport.m" \
+        "$work/viewport/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
+        -o "$bin/viewport-ios" &&
     cc_sim "$root/hosts/ios/BurinComponents.m" "$root/tests/components_fonts_apple.m" \
         "$work/fonts/lib/libburin-components.a" -framework UIKit -framework CoreGraphics -framework Foundation -framework CoreText -framework QuartzCore \
         -o "$bin/fonts-apple" &&
@@ -343,6 +350,7 @@ spawn_check() {
 
 spawn_check components "UIKit palette, navigation and submission passed" "$bin/components-ios"
 spawn_check visibility "Viewport visibility and retained edits passed" "$bin/visibility-ios"
+spawn_check viewport "Refused viewport edits and widths passed" "$bin/viewport-ios"
 # components_fonts_apple.m prints nothing on success; its exit status is the verdict.
 sim 180 spawn "$udid" "$bin/fonts-apple" "$font" >"$out/fonts.log" 2>&1
 status=$?
