@@ -146,20 +146,45 @@ static void key(WPARAM code, BOOL ctrl) {
 static void check_clipped_anchor(View *v) {
     HWND button = command_target(v, 6);
     Item *it = current_item(v, button);
-    RECT r, anchor;
-    assert(it && GetWindowRect(button, &r));
-    MapWindowPoints(NULL, v->window, (POINT *)&r, 2);
-    RECT clip = it->clip;
+    RECT r, anchor, region;
+    assert(it);
+    // Focus reveals the button, which may scroll it. Measure only afterwards.
     SetFocus(button);
-    assert(GetFocus() == button);
+    assert(GetFocus() == button && GetWindowRect(button, &r));
+    MapWindowPoints(NULL, v->window, (POINT *)&r, 2);
+    RECT clip = it->clip, client = {0, 0, v->width, v->height}, inside;
+    assert(EqualRect(&r, &it->box) && EqualRect(&clip, &r));
+    assert(IntersectRect(&inside, &r, &client) && EqualRect(&inside, &r));
+    // A noninteractive window station reports no window visible, even with
+    // WS_VISIBLE set. Geometry holds in every session; anchoring also needs
+    // the control to be shown.
+    BOOL shown = IsWindowVisible(button);
+    assert(shown == IsWindowVisible(v->window));
     // Keep the button inside the client while a pane clips all but one row.
     it->clip.bottom = r.top + 1;
     move_clipped(button, r, it->clip);
-    assert(command_anchor(v, 6, &anchor) && EqualRect(&anchor, &r));
-    assert(command_anchor(v, 0, &anchor) && EqualRect(&anchor, &r));
+    assert(GetWindowRgnBox(button, &region) == SIMPLEREGION);
+    assert(region.left == 0 && region.top == 0 && region.right == r.right - r.left && region.bottom == 1);
+    assert(anchor_area(v, it, &anchor) && EqualRect(&anchor, &r));
+    SetRectEmpty(&anchor);
+    assert(command_anchor(v, 6, &anchor) == shown && (!shown || EqualRect(&anchor, &r)));
+    SetRectEmpty(&anchor);
+    assert(command_anchor(v, 0, &anchor) == shown && (!shown || EqualRect(&anchor, &r)));
+    // An explicitly hidden control never anchors, even inside its clip.
+    SetWindowPos(button, NULL, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    assert(!(GetWindowLongW(button, GWL_STYLE) & WS_VISIBLE) && !IsWindowVisible(button));
+    assert(anchor_area(v, it, &anchor) && EqualRect(&anchor, &r));
+    assert(!command_anchor(v, 6, &anchor) && !command_anchor(v, 0, &anchor));
+    SetWindowPos(button, NULL, 0, 0, 0, 0, SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    assert(IsWindowVisible(button) == shown);
+    SetFocus(button);
+    assert(GetFocus() == button);
     SetRectEmpty(&it->clip);
     move_clipped(button, r, it->clip);
-    assert(IsWindowVisible(button) && GetFocus() == button);
+    assert(GetWindowRgnBox(button, &region) == NULLREGION);
+    // Clipping never hides the control itself.
+    assert((GetWindowLongW(button, GWL_STYLE) & WS_VISIBLE) && IsWindowVisible(button) == shown);
+    assert(GetFocus() == button && !anchor_area(v, it, &anchor));
     assert(!command_anchor(v, 6, &anchor));
     assert(!command_anchor(v, 0, &anchor));
     it->clip = clip;

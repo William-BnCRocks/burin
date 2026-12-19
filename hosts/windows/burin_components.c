@@ -928,16 +928,22 @@ static void command_focus(View *v, uint32_t id) {
     SetFocus(h && IsWindowEnabled(h) ? h : v->window);
 }
 
+// The control's rectangle in view coordinates. Nonzero when some of it lies
+// inside both the view client and its layout clip, regardless of whether the
+// window station currently shows the view.
+static BOOL anchor_area(View *v, const Item *it, RECT *r) {
+    RECT client = {0, 0, v->width, v->height}, seen;
+    if (!it || !it->control || !GetWindowRect(it->control, r)) return FALSE;
+    MapWindowPoints(NULL, v->window, (POINT *)r, 2);
+    return IntersectRect(&seen, r, &client) && IntersectRect(&seen, &seen, &it->clip);
+}
+
 // Anchor to the opener, else the focused control, else the view itself.
 static BOOL command_anchor(View *v, uint32_t id, RECT *r) {
     Item *candidates[] = {current_item(v, command_target(v, id)), current_item(v, GetFocus())};
-    RECT client = {0, 0, v->width, v->height}, seen;
     for (int i = 0; i < 2; ++i) {
         Item *it = candidates[i];
-        HWND h = it ? it->control : NULL;
-        if (!h || !IsWindowVisible(h) || !GetWindowRect(h, r)) continue;
-        MapWindowPoints(NULL, v->window, (POINT *)r, 2);
-        if (IntersectRect(&seen, r, &client) && IntersectRect(&seen, &seen, &it->clip)) return TRUE;
+        if (it && it->control && IsWindowVisible(it->control) && anchor_area(v, it, r)) return TRUE;
     }
     return FALSE;
 }
