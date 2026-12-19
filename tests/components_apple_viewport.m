@@ -272,6 +272,58 @@ static int CheckFirstMount(void) {
     return 0;
 }
 
+static BOOL Unlock(View *host) {
+    body = nil;
+    Press(Button(host, @"Unlock"));
+    return body != nil;
+}
+
+// A memo shown only below 400 keeps a refused draft while a wide width hides
+// it. A long PIN then refuses 300 for space until the lock link reopens the
+// same page at 300, clearing the PIN. That returns the memo with its draft.
+static int CheckSamePageLink(View *host) {
+    Resize(host, 1000, 200);
+    Press(Button(host, @"Report"));
+    Press(Button(host, @"Vault"));
+    Secure *pin = Labelled(host, [Secure class], @"PIN");
+    if (burin_ui_viewport_width() != 1000 || !pin || Labelled(host, [Editor class], @"Memo") ||
+        !Button(host, @"Lock") || !Button(host, @"Unlock")) return 80;
+    Resize(host, 300, 200);
+    Editor *memo = Labelled(host, [Editor class], @"Memo");
+    if (burin_ui_viewport_width() != 300 || !memo || !Button(host, @"Keep")) return 81;
+    NSString *refused = [@"" stringByPaddingToLength:4097 withString:@"7" startingAtIndex:0];
+    Type(memo, refused);
+    if (!Shown(host, rejected) || ![Text(memo) isEqual:refused]) return 82;
+    Resize(host, 700, 200);
+    if (burin_ui_viewport_width() != 700 || Labelled(host, [Editor class], @"Memo") ||
+        Unlock(host) || !Shown(host, hidden)) return 83;
+    NSString *full = [@"" stringByPaddingToLength:4096 withString:@"7" startingAtIndex:0];
+    pin = Labelled(host, [Secure class], @"PIN");
+    if (pin) Enter(pin, full);
+    if (!pin || ![Value(pin) isEqual:full] || Shown(host, rejected) || Shown(host, hidden)) return 84;
+    Resize(host, 300, 200);
+    if (burin_ui_viewport_width() != 700 || Labelled(host, [Editor class], @"Memo") || Button(host, @"Keep") ||
+        Labelled(host, [Secure class], @"PIN") != pin || ![Value(pin) isEqual:full]) return 85;
+
+    Press(Button(host, @"Lock"));
+    memo = Labelled(host, [Editor class], @"Memo");
+    pin = Labelled(host, [Secure class], @"PIN");
+    if (burin_ui_viewport_width() != 300 || !memo || !Button(host, @"Keep") || !pin ||
+        ![Value(pin) isEqual:@""]) return 86;
+    if (![Text(memo) isEqual:refused] || !Shown(host, rejected) || Shown(host, hidden)) return 87;
+    if (Unlock(host) || ![Text(memo) isEqual:refused] || !Shown(host, rejected)) return 88;
+    Type(memo, @"ok");
+    if (Shown(host, rejected) || !Unlock(host) || ![body isEqual:@"pin=&memo=ok&action=unlock"] ||
+        Shown(host, hidden)) return 89;
+    Resize(host, 700, 200);
+    if (burin_ui_viewport_width() != 700 || Labelled(host, [Editor class], @"Memo")) return 90;
+    Resize(host, 300, 200);
+    memo = Labelled(host, [Editor class], @"Memo");
+    if (burin_ui_viewport_width() != 300 || !memo || ![Text(memo) isEqual:@"ok"] || Shown(host, rejected) ||
+        !Unlock(host) || ![body isEqual:@"pin=&memo=ok&action=unlock"]) return 91;
+    return 0;
+}
+
 static int Check(void) {
     int mounted = CheckFirstMount();
     if (mounted) return mounted;
@@ -460,7 +512,7 @@ static int Check(void) {
         !Labelled(host, [Editor class], @"Note") || Shown(host, @"Row") ||
         Shown(host, @"The content is too large.")) return 58;
     if (!Submit(host) || ![body isEqual:@"pin=&note=&action=save"]) return 59;
-    return 0;
+    return CheckSamePageLink(host);
 }
 
 int main(void) {
