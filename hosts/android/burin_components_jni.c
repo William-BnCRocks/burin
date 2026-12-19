@@ -119,6 +119,13 @@ Java_com_burin_ui_BurinComponents_activate(JNIEnv *env, jclass cls, jint id) {
     return burin_ui_activate((uint32_t)id);
 }
 
+JNIEXPORT jint JNICALL
+Java_com_burin_ui_BurinComponents_activateAtWidth(JNIEnv *env, jclass cls, jint id, jfloat width) {
+    (void)env;
+    (void)cls;
+    return burin_ui_activate_at_width((uint32_t)id, width);
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_com_burin_ui_BurinComponents_payload(JNIEnv *env, jclass cls, jboolean body) {
     (void)cls;

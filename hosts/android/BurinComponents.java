@@ -71,6 +71,7 @@ public final class BurinComponents extends ScrollView {
     private static native boolean edit(int id, byte[] value);
     private static native boolean submitsEditor(int submitId, int editorId);
     private static native int activate(int id);
+    private static native int activateAtWidth(int id, float width);
     private static native byte[] payload(boolean body);
     private static native int viewport(float width);
     private static native float acceptedViewport();
@@ -868,9 +869,19 @@ public final class BurinComponents extends ScrollView {
     // Zero means unchanged or refused, so read back the width the model kept.
     private static int setViewport(float width) {
         int changed = viewport(width);
+        readViewport();
+        return changed;
+    }
+
+    private static void readViewport() {
         float accepted = acceptedViewport();
         modelWidth = accepted > 0 ? accepted : Float.NaN;
-        return changed;
+    }
+
+    private float logicalWidth() {
+        float density = getResources().getDisplayMetrics().density;
+        float width = density > 0 ? viewportWidth / density : 0;
+        return width > 0 && !Float.isInfinite(width) ? width : 0;
     }
 
     // This view's tree already shows the change, so only other views go stale.
@@ -891,9 +902,8 @@ public final class BurinComponents extends ScrollView {
     private boolean fitViewport() {
         View before = collapsedFocus;
         collapsedFocus = null;
-        float density = getResources().getDisplayMetrics().density;
-        if (!live(this) || viewportWidth <= 0 || !(density > 0)) return false;
-        float width = viewportWidth / density;
+        float width = logicalWidth();
+        if (!live(this) || width == 0) return false;
         boolean current = renderedGeneration == generation;
         if (current && width == renderedWidth && width == modelWidth) return false;
         if (current && width == refusedWidth && same(renderedWidth, modelWidth)) return false;
@@ -1005,17 +1015,22 @@ public final class BurinComponents extends ScrollView {
                     Toast.LENGTH_LONG).show();
             return;
         }
-        int action = activate(slot.id);
+        // The mounted page may have refused the width that fits the destination.
+        float width = slot.role == LINK ? logicalWidth() : 0;
+        int action = width > 0 ? activateAtWidth(slot.id, width) : activate(slot.id);
         switch (action) {
             case 0: return;
             case 1:
                 // A link may resolve to the page already mounted.
                 String previousPath = pagePath;
-                rebuild();
+                if (width > 0) readViewport();
+                boolean resized = width > 0 && !same(renderedWidth, modelWidth);
+                if (resized) resize(null);
+                else rebuild();
                 boolean navigation = slot.role == LINK && !Objects.equals(previousPath, pagePath);
                 advance(navigation);
                 if (navigation) retained.clear();
-                if (commands != null) commands.refresh();
+                if (!resized && commands != null) commands.refresh();
                 return;
             case 4:
                 // A palette button opened the command UI without changing the tree.
