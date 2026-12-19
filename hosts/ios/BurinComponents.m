@@ -87,6 +87,8 @@ static UILabel *Label(const BurinElement *element) {
     NSMutableDictionary<NSNumber *, NSString *> *_dormant;
     NSString *_pagePath;
     BOOL _showingEditError;
+    // The message shown says the last projection could not be displayed.
+    BOOL _showingDisplayError;
     BurinSnapshot *_snapshot;
     UIStackView *_page;
     CGFloat _viewportWidth;
@@ -296,6 +298,7 @@ static UILabel *Label(const BurinElement *element) {
 
 - (void)feedback:(NSString *)message {
     _showingEditError = NO;
+    _showingDisplayError = NO;
     _error.text = message;
     _error.hidden = !message.length;
     if (message.length) UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, message);
@@ -311,6 +314,7 @@ static UILabel *Label(const BurinElement *element) {
         _error.hidden = NO;
     }
     _showingEditError = YES;
+    _showingDisplayError = NO;
 }
 
 // A hidden refused draft blocks only a submit whose form serializes that
@@ -405,8 +409,10 @@ static UILabel *Label(const BurinElement *element) {
     const BurinElement *items = burin_ui_elements(&count);
     if (!items || !count) {
         [self feedback:@"Unable to display content."];
+        _showingDisplayError = YES;
         return;
     }
+    if (_showingDisplayError) [self feedback:nil];
     BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
     BOOL sameShell = [_snapshot matchesShell:next];
     if (sameShell && [_snapshot matchesPage:next]) return;

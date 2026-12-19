@@ -237,7 +237,45 @@ static int CheckComposition(View *host) {
 }
 #endif
 
+// Before any width the whole tree overflows, so a new host cannot display
+// it. The first accepted width mounts the page and retires that message,
+// but a refused draft afterwards keeps its own through later projections.
+static int CheckFirstMount(void) {
+    NSString *const unable = @"Unable to display content.";
+    NSString *refused = [@"" stringByPaddingToLength:4097 withString:@"7" startingAtIndex:0];
+    for (int draft = 0; draft < 2; ++draft) {
+        burin_ui_reset();
+        View *host = BurinCreateComponentView(^(int kind, NSString *path, NSString *data) {
+            (void)kind; (void)path; (void)data;
+        });
+        if (burin_ui_viewport_width() != 0 || !Shown(host, unable) || Labelled(host, [Secure class], @"PIN")) return 70;
+#if !TARGET_OS_IOS
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 700, 200)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        window.contentView = host;
+#endif
+        Resize(host, 700, 200);
+        Secure *pin = Labelled(host, [Secure class], @"PIN");
+        if (burin_ui_viewport_width() != 700 || Shown(host, unable) || !pin ||
+            !Labelled(host, [Editor class], @"Note") || Shown(host, rejected)) return 71;
+        if (!draft) continue;
+        Enter(pin, refused);
+        if (!Shown(host, rejected) || Shown(host, unable)) return 72;
+        Resize(host, 500, 200);
+        pin = Labelled(host, [Secure class], @"PIN");
+        if (burin_ui_viewport_width() != 500 || !pin || ![Value(pin) isEqual:refused] ||
+            !Shown(host, rejected) || Shown(host, unable)) return 73;
+        Enter(pin, @"");
+        if (Shown(host, rejected) || Shown(host, unable)) return 74;
+    }
+    burin_ui_reset();
+    return 0;
+}
+
 static int Check(void) {
+    int mounted = CheckFirstMount();
+    if (mounted) return mounted;
+
     // The account page fits 700 and overflows from 900, which keeps 700.
     burin_ui_set_viewport_width(700);
     if (burin_ui_viewport_width() != 700) return 10;

@@ -119,6 +119,8 @@ static NSString *SecureValue(NSSecureTextField *field) {
     NSMutableDictionary<NSNumber *, NSString *> *_dormant;
     NSString *_pagePath;
     BOOL _showingEditError;
+    // The message shown says the last projection could not be displayed.
+    BOOL _showingDisplayError;
     BurinSnapshot *_snapshot;
     NSStackView *_page;
     CGFloat _viewportWidth;
@@ -342,6 +344,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
 
 - (void)feedback:(NSString *)message {
     _showingEditError = NO;
+    _showingDisplayError = NO;
     _error.stringValue = message ?: @"";
     _error.hidden = !message.length;
     if (message.length) NSAccessibilityPostNotificationWithUserInfo(self, NSAccessibilityAnnouncementRequestedNotification,
@@ -358,6 +361,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
         _error.hidden = NO;
     }
     _showingEditError = YES;
+    _showingDisplayError = NO;
 }
 
 - (void)updateRefusal {
@@ -488,8 +492,10 @@ static NSString *SecureValue(NSSecureTextField *field) {
     const BurinElement *items = burin_ui_elements(&count);
     if (!items || !count) {
         [self feedback:@"Unable to display content."];
+        _showingDisplayError = YES;
         return;
     }
+    if (_showingDisplayError) [self feedback:nil];
     BurinSnapshot *next = [[BurinSnapshot alloc] initWithItems:items count:count];
     BOOL sameShell = [_snapshot matchesShell:next];
     if (sameShell && [_snapshot matchesPage:next]) return;
