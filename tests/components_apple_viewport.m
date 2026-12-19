@@ -178,6 +178,49 @@ static void Unmark(Secure *field) {
 #endif
 }
 
+#if TARGET_OS_IOS
+// Read the model directly. Submitting would save the mounted editor again.
+static BOOL NoteEquals(NSString *expected) {
+    uint32_t count = 0;
+    const BurinElement *items = burin_ui_elements(&count);
+    for (uint32_t i = 0; items && i < count; ++i)
+        if (items[i].role == BURIN_TEXTAREA && items[i].id == 2)
+            return [[NSString stringWithUTF8String:items[i].value] isEqual:expected];
+    return NO;
+}
+
+static int CheckComposition(View *host) {
+    Editor *note = Labelled(host, [Editor class], @"Note");
+    Type(note, @"a");
+    for (int cancel = 0; cancel < 2; ++cancel) {
+        NSString *before = note.text;
+        note.selectedRange = NSMakeRange(before.length, 0);
+        [note setMarkedText:@"b" selectedRange:NSMakeRange(1, 0)];
+        if (!note.markedTextRange || ![note.text isEqual:[before stringByAppendingString:@"b"]]) return 60;
+        Resize(host, 500, 200);
+        if (burin_ui_viewport_width() != 700 || Labelled(host, [Editor class], @"Note") != note ||
+            !note.markedTextRange || !NoteEquals(before)) return 61;
+        Resize(host, 700, 200);
+        if (Labelled(host, [Editor class], @"Note") != note || !note.markedTextRange ||
+            !NoteEquals(before) || ![[host valueForKey:@"viewportPending"] boolValue]) return 62;
+
+        // Simulate an IME finishing without a final delegate notification.
+        id<UITextViewDelegate> delegate = note.delegate;
+        note.delegate = nil;
+        if (cancel) [note setMarkedText:@"" selectedRange:NSMakeRange(0, 0)];
+        [note unmarkText];
+        note.delegate = delegate;
+        [host setNeedsLayout];
+        [host layoutIfNeeded];
+        if (note.markedTextRange || ![note.text isEqual:@"ab"] || !NoteEquals(@"ab") ||
+            Labelled(host, [Editor class], @"Note") != note || burin_ui_viewport_width() != 700 ||
+            [[host valueForKey:@"viewportPending"] boolValue]) return 63;
+    }
+    Type(note, @"");
+    return 0;
+}
+#endif
+
 static int Check(void) {
     // The account page fits 700 and overflows from 900, which keeps 700.
     burin_ui_set_viewport_width(700);
@@ -220,6 +263,21 @@ static int Check(void) {
     Enter(pin, @"5678");
     if (!Submit(host) || ![body isEqual:@"pin=5678&note=&action=save"]) return 28;
 
+#if !TARGET_OS_IOS
+    // Correct each kind first while the other draft is still refused.
+    Editor *ordinary = Labelled(host, [Editor class], @"Note");
+    if (!Enter(pin, refused) || !Shown(host, rejected)) return 33;
+    Type(ordinary, @"x\ny");
+    Type(ordinary, @"");
+    if (!Shown(host, rejected) || Submit(host) || !Shown(host, rejected)) return 34;
+    if (!Enter(pin, @"5678") || Shown(host, rejected)) return 35;
+    Type(ordinary, @"x\ny");
+    if (!Shown(host, rejected) || !Enter(pin, refused) || !Enter(pin, @"5678") ||
+        !Shown(host, rejected) || Submit(host)) return 36;
+    Type(ordinary, @"");
+    if (Shown(host, rejected) || !Focused(pin)) return 37;
+#endif
+
     // Secure composition that ends on the characters it shows reports no
     // edit. The pending width still follows once those characters are saved.
     if (focus && Compose(pin, @"9")) {
@@ -231,6 +289,11 @@ static int Check(void) {
         if (!Submit(host) || ![body isEqual:@"pin=56789&note=&action=save"]) return 32;
         Resize(host, 700, 200);
     }
+
+#if TARGET_OS_IOS
+    int failure = CheckComposition(host);
+    if (failure) return failure;
+#endif
 
     // Two forms post to the same endpoint. A hidden refused draft blocks only
     // the submit that serializes it; the other form still sends its fields.
@@ -244,6 +307,7 @@ static int Check(void) {
     if (![body isEqual:@"code=42&action=send"] || Shown(host, hidden)) return 52;
     // Leaving the page retires the hidden draft, as navigation clears the PIN.
     Press(Button(host, @"Report"));
+    if (!Button(host, @"Account") || Labelled(host, [Secure class], @"PIN")) return 55;
     Press(Button(host, @"Account"));
     Resize(host, 700, 200);
     Editor *note = Labelled(host, [Editor class], @"Note");

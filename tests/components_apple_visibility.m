@@ -347,6 +347,7 @@ static int Check(void) {
     Resize(host, 1000, 90);
     Type(Field(host, @"Inspector"), @"x\ny");
     if (!Rejected(host) || rejections != 3) return 75;
+    if (focus && !Focus(Field(host, @"Inspector"), NSMakeRange(1, 1))) return 86;
     Resize(host, 700, 90);
     if (!Matches(host, 700) || Field(host, @"Inspector") || rejections != 3) return 76;
     Type(Field(host, @"Draft"), @"alpha");
@@ -361,6 +362,7 @@ static int Check(void) {
     Resize(host, 1000, 90);
     inspector = Field(host, @"Inspector");
     if (!Matches(host, 1000) || ![Text(inspector) isEqual:@"x\ny"] || !Rejected(host) || rejections != 3) return 79;
+    if (focus && !Focused(inspector, NSMakeRange(1, 1))) return 87;
     if (Submit(host) || rejections != 4) return 80;
     Type(inspector, @"gamma");
     if (Rejected(host) || Shown(host, hidden)) return 81;

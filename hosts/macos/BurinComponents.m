@@ -183,10 +183,10 @@ static NSString *SecureValue(NSSecureTextField *field) {
     NSEdgeInsets insets = self.safeAreaInsets;
     CGFloat width = NSWidth(self.bounds) - insets.left - insets.right;
     _viewportPending = NO;
-    if (width <= 0 || width == _viewportWidth || width == _refusedWidth) {
-        [_composed removeAllObjects];
-        return NO;
-    }
+    BOOL offerWidth = width > 0 && width != _viewportWidth && width != _refusedWidth;
+    // Returning to the mounted width cancels the resize, but the editor
+    // can still finish composition without sending an edit notification.
+    if (!offerWidth && !_composed.count) return NO;
     // Composition belongs to the mounted editor, so its control must stay
     // available until it commits. Install the new bounds after that.
     if ([self composing]) {
@@ -202,6 +202,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
     for (BurinEditor *field in _fields) if ([_composed containsObject:@(field.elementID)]) [self save:field];
     for (NSSecureTextField *field in _secureFields) if ([_composed containsObject:@(field.tag)]) [self saveSecure:field];
     [_composed removeAllObjects];
+    if (!offerWidth) return NO;
     // Zero means unchanged or refused, so read back the width the model kept.
     BOOL changed = burin_ui_set_viewport_width((float)width) != 0;
     if (burin_ui_viewport_width() != (float)width) {
@@ -294,7 +295,8 @@ static NSString *SecureValue(NSSecureTextField *field) {
         if (_focusTarget && field.tag == _focusTarget) target = field;
     }
     // A returning draft replaces any message about it being hidden.
-    if (returned || (_rejectedFields.count && !_showingEditError)) [self showRefusal:NO];
+    if (returned) [self showRefusal:NO];
+    else [self updateRefusal];
     // A hidden target is remembered until another control takes focus.
     if (!target || ![self.window makeFirstResponder:target]) return;
     NSTextView *restored = [target isKindOfClass:NSTextView.class] ? (NSTextView *)target :
@@ -355,6 +357,14 @@ static NSString *SecureValue(NSSecureTextField *field) {
     _showingEditError = YES;
 }
 
+- (void)updateRefusal {
+    if (_rejectedFields.count || _rejectedSecure.count) {
+        if (!_showingEditError) [self showRefusal:NO];
+    } else if (_showingEditError) {
+        [self feedback:nil];
+    }
+}
+
 // A hidden refused draft blocks only a submit whose form serializes that
 // editor, which would send its accepted value. Other actions stay available.
 - (BOOL)submitUsesHiddenRefusal:(uint32_t)identity {
@@ -374,7 +384,7 @@ static NSString *SecureValue(NSSecureTextField *field) {
     } else {
         [_snapshot commit:field.string forField:field.elementID];
         [_rejectedFields removeObject:field];
-        if (_showingEditError && !_rejectedFields.count) [self feedback:nil];
+        [self updateRefusal];
     }
     return saved;
 }
@@ -393,10 +403,12 @@ static NSString *SecureValue(NSSecureTextField *field) {
     if (!bytes || bytes.length > UINT32_MAX ||
         !burin_ui_edit((uint32_t)field.tag, bytes.bytes, (uint32_t)bytes.length)) {
         [_rejectedSecure addObject:field];
+        [self showRefusal:YES];
         return NO;
     }
     [_snapshot commit:value forField:(uint32_t)field.tag];
     [_rejectedSecure removeObject:field];
+    [self updateRefusal];
     return YES;
 }
 
@@ -426,7 +438,8 @@ static NSString *SecureValue(NSSecureTextField *field) {
     }
     for (NSSecureTextField *field in _secureFields) {
         if (![self saveSecure:field]) {
-            [self feedback:@"Finish editing the secure field before continuing."];
+            if (((NSTextView *)field.currentEditor).hasMarkedText)
+                [self feedback:@"Finish editing the secure field before continuing."];
             return;
         }
     }
@@ -444,7 +457,6 @@ static NSString *SecureValue(NSSecureTextField *field) {
     [self feedback:nil];
     int result = burin_ui_activate(identity);
     if (result == 1) {
-        _focusTarget = 0;
         [self render];
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
@@ -481,7 +493,10 @@ static NSString *SecureValue(NSSecureTextField *field) {
     NSString *path = nil;
     for (uint32_t i = 0; i < count && !path; ++i)
         if (items[i].role == BURIN_PAGE) path = String(items[i].value);
-    if (path != _pagePath && ![path isEqual:_pagePath]) [_dormant removeAllObjects];
+    if (path != _pagePath && ![path isEqual:_pagePath]) {
+        [_dormant removeAllObjects];
+        _focusTarget = 0;
+    }
     _pagePath = path;
     // Another projection can fit a width the previous one overflowed.
     if (_refusedWidth) {

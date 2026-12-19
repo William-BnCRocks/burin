@@ -144,10 +144,10 @@ static UILabel *Label(const BurinElement *element) {
     UIEdgeInsets insets = self.safeAreaInsets;
     CGFloat width = CGRectGetWidth(self.bounds) - insets.left - insets.right;
     _viewportPending = NO;
-    if (width <= 0 || width == _viewportWidth || width == _refusedWidth) {
-        [_composed removeAllObjects];
-        return NO;
-    }
+    BOOL offerWidth = width > 0 && width != _viewportWidth && width != _refusedWidth;
+    // Returning to the mounted width cancels the resize, but the editor
+    // can still finish composition without sending an edit notification.
+    if (!offerWidth && !_composed.count) return NO;
     // Composition belongs to the mounted editor, so its control must stay
     // available until it commits. Install the new bounds after that.
     if ([self composing]) {
@@ -160,6 +160,7 @@ static UILabel *Label(const BurinElement *element) {
     // edit. Save them before the new bounds can hide their editor.
     for (UITextView *field in _fields) if ([_composed containsObject:@(field.tag)]) [self save:field];
     [_composed removeAllObjects];
+    if (!offerWidth) return NO;
     // Zero means unchanged or refused, so read back the width the model kept.
     BOOL changed = burin_ui_set_viewport_width((float)width) != 0;
     if (burin_ui_viewport_width() != (float)width) {
@@ -373,7 +374,6 @@ static UILabel *Label(const BurinElement *element) {
     [self feedback:nil];
     int result = burin_ui_activate(identity);
     if (result == 1) {
-        _focusTarget = 0;
         [self render];
     } else if (result == 4) [_commands openedFrom:identity];
     else if ((result == 2 || result == 3) && self.effect)
@@ -410,7 +410,10 @@ static UILabel *Label(const BurinElement *element) {
     NSString *path = nil;
     for (uint32_t i = 0; i < count && !path; ++i)
         if (items[i].role == BURIN_PAGE) path = String(items[i].value);
-    if (path != _pagePath && ![path isEqual:_pagePath]) [_dormant removeAllObjects];
+    if (path != _pagePath && ![path isEqual:_pagePath]) {
+        [_dormant removeAllObjects];
+        _focusTarget = 0;
+    }
     _pagePath = path;
     // Another projection can fit a width the previous one overflowed.
     if (_refusedWidth) {
