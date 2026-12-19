@@ -302,8 +302,9 @@
         pending = target;
         stage.setAttribute("aria-busy", "true");
         status.textContent = "Loading " + target + "…";
+        let response;
         try {
-            const response = await fetch(local(target), {
+            response = await fetch(local(target), {
                 method: post ? "POST" : "GET", body: post ? new URLSearchParams(text(data,size)) : undefined,
                 mode:"same-origin", cache:"no-store", headers:{Accept:"text/html"}, signal: abort.signal});
             if (!response.headers.get("Content-Type")?.includes("text/html"))
@@ -321,8 +322,15 @@
             requirePeer(etch.commit(token, ...send(url.pathname + url.search, raw), count, initial, interval, performance.now()));
         } catch (err) {
             etch.cancel(token);
-            status.textContent = abort.signal.aborted ? "Timed out loading " + target + " after " +
-                patience / 1000 + " s. The current page is unchanged; try again." : err.message;
+            let message = err.message;
+            if (abort.signal.aborted) {
+                message = "Timed out loading " + target + " after " + patience / 1000 + " s.";
+                if (!post) message += " The current page is unchanged; try again.";
+            }
+            // Only a direct 405 rejects the submitted method.
+            if (post && (response?.status !== 405 || response.redirected))
+                message += " Check whether the submission was processed before sending again.";
+            status.textContent = message;
         } finally {
             clearTimeout(timer);
             pending = "";

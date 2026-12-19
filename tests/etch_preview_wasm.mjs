@@ -296,9 +296,18 @@ class DOMParser {
     }
 }
 const requests = [], frames = [];
+let failure, deadline;
 async function fetch(url, options) {
     if (typeof url === "string") return null;
     requests.push([options.method, url.pathname + url.search, options.body?.toString()]);
+    if (failure === "timeout") return new Promise((_, reject) => {
+        options.signal.addEventListener("abort", () => reject(options.signal.reason));
+    });
+    if (failure === "lost") throw Error("Connection lost");
+    if (failure === "body") return {headers: new Map([["Content-Type", "text/html"]]),
+        text: async () => { throw Error("Body interrupted"); }};
+    if (failure === "rejected" || failure === "redirected")
+        return {headers: new Map(), status: 405, redirected: failure === "redirected"};
     if (url.pathname === "/missing.html") throw Error("Missing page");
     if (url.pathname === "/start.html") url = new URL("/gallery/page.html?x=1", url);
     return {headers: new Map([["Content-Type", "text/html"]]), url: url.href, text: async () => url.pathname};
@@ -332,6 +341,8 @@ const document = {querySelector: selector => toolbar[selector], createElement(ta
     return node;
 }};
 const scope = {document, fetch, Element, FormData, DOMParser, location: {origin: "http://127.0.0.1"},
+    setTimeout(callback, delay) { deadline = {callback, delay}; return deadline; },
+    clearTimeout(timer) { if (timer === deadline) deadline = null; },
     WebAssembly: {instantiateStreaming: (_, imports) => WebAssembly.instantiate(wasm, imports)},
     matchMedia: () => ({matches: true}), CSS: {escape: String}, ResizeObserver: class { observe() {} },
     // Slides advance only by explicit selection here, so only paint waits run.
@@ -605,6 +616,40 @@ assert.equal(mounts, 6);
 opened([true, true]);
 shown("note", "healed");
 assert.equal(requests.length, fetched);
+
+// Drive the request deadline without waiting for wall time. Each failure
+// leaves the same editable form mounted, with no automatic resubmission.
+const retained = panes();
+for (const [method, fault, message] of [
+    ["GET", "timeout", /Timed out loading .*try again/],
+    ["GET", "lost", /^Connection lost$/],
+    ["POST", "timeout", /Timed out loading .*after 5 s/],
+    ["POST", "lost", /Connection lost/],
+    ["POST", "body", /Body interrupted/],
+    ["POST", "rejected", /^The app returned HTTP 405 without an HTML view\.$/],
+    ["POST", "redirected", /HTTP 405 without an HTML view/],
+]) {
+    const before = requests.length, draft = method + fault;
+    type(retained[0], "note", draft);
+    failure = fault;
+    if (method === "GET") toolbar["#refresh"].onclick();
+    else fire(retained[0].querySelector("form"), "submit");
+    assert.equal(requests[before][0], method);
+    if (fault === "timeout") {
+        assert.equal(deadline.delay, 5000);
+        deadline.callback();
+    }
+    await until(() => !deadline);
+    failure = undefined;
+    assert.match(status.textContent, message);
+    if (method === "POST" && fault !== "rejected") {
+        assert.match(status.textContent, /Check whether the submission was processed before sending again/);
+        assert.doesNotMatch(status.textContent, /try again/i);
+    } else assert.doesNotMatch(status.textContent, /submission/);
+    assert.equal(requests.length, before + 1);
+    panes().forEach((root, i) => assert.equal(root, retained[i]));
+    shown("note", draft);
+}
 
 // Each pane checks its painted slides against what it mounted, so damage is
 // found in any pane, including the first and one where a group shows alone.
